@@ -315,8 +315,7 @@ fn try_decode_grid_preview(
                 bit_depth,
                 u8::depth,
                 hevc_options,
-                &mut ws.bitstream,
-                &mut ws.hevc,
+                &mut ws.decode,
             )?;
             let src_w = (work.tx0 + work.w) as usize;
             let src_h = (work.ty0 + work.h) as usize;
@@ -382,8 +381,7 @@ fn try_decode_grid_preview(
                             bit_depth,
                             u8::depth,
                             hevc_options,
-                            &mut ws.bitstream,
-                            &mut ws.hevc,
+                            &mut ws.decode,
                         )
                         .map(|(view, params)| {
                             let src_w = (work.tx0 + work.w) as usize;
