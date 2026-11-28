@@ -252,6 +252,9 @@ pub fn decode_hdr_with_options(
     }
     let transfer = Transfer::from_nclx(crate::nclx(&file, file.primary_id)?.map(|(_, t)| t));
     let sdr = decode_item_with::<u16>(&file, file.primary_id, 0, options)?;
+    if sdr.width == 0 || sdr.height == 0 {
+        return Err(Error::Invalid("image size is zero"));
+    }
     let gain = gain_map(&file, options)?.map(|mut g| {
         g.headroom = g.headroom.min(max_headroom).max(1.0);
         g
@@ -308,6 +311,9 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<GainMap>, E
     };
 
     let image = decode_item_with::<u16>(file, aux, 1, options)?;
+    if image.width == 0 || image.height == 0 {
+        return Err(Error::Invalid("gain map size is zero"));
+    }
     // Grayscale: the red channel holds the gain map samples, encoded with a 2.2 gamma.
     let max = f32::from(image.max_value());
     let data = image
