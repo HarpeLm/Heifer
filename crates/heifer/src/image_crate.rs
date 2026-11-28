@@ -49,10 +49,20 @@ use crate::{Image, ImageInfo, Metadata, Options, check_size, read_still_info};
 pub use encoder::HeifEncoder;
 
 /// File extensions handled by heifer.
-const EXTENSIONS: [&str; 3] = ["heic", "heif", "hif"];
+#[cfg(not(feature = "avif"))]
+const EXTENSIONS: &[&str] = &["heic", "heif", "hif"];
+#[cfg(feature = "avif")]
+const EXTENSIONS: &[&str] = &["heic", "heif", "hif", "avif"];
 
 /// HEVC-based HEIF brands recognised from the file content (the `ftyp` major brand).
-const BRANDS: [&[u8; 4]; 4] = [b"heic", b"heix", b"heim", b"heis"];
+const SIGNATURES: &[(&str, &[u8; 12])] = &[
+    ("heic", b"\0\0\0\0ftypheic"),
+    ("heic", b"\0\0\0\0ftypheix"),
+    ("heic", b"\0\0\0\0ftypheim"),
+    ("heic", b"\0\0\0\0ftypheis"),
+    #[cfg(feature = "avif")]
+    ("avif", b"\0\0\0\0ftypavif"),
+];
 
 /// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions and
 /// for content detection of HEVC-coded HEIF files. Returns `false` if another decoder was
@@ -83,22 +93,8 @@ pub fn register_image_decoder_hooks_with_options(options: Options) -> bool {
     }
     // Box size (4 bytes, any value) then `ftyp` and the major brand.
     const MASK: &[u8] = b"\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff";
-    static SIGNATURES: [[u8; 12]; 4] = {
-        let mut s = [[0u8; 12]; 4];
-        let mut i = 0;
-        while i < 4 {
-            let mut j = 0;
-            while j < 4 {
-                s[i][4 + j] = b"ftyp"[j];
-                s[i][8 + j] = BRANDS[i][j];
-                j += 1;
-            }
-            i += 1;
-        }
-        s
-    };
-    for signature in &SIGNATURES {
-        image::hooks::register_format_detection_hook("heic".into(), signature, Some(MASK));
+    for &(format, signature) in SIGNATURES {
+        image::hooks::register_format_detection_hook(format.into(), signature, Some(MASK));
     }
     all
 }
