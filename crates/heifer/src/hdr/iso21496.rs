@@ -56,6 +56,9 @@ pub(super) fn read_gain_map(
         return Err(Error::Invalid("ISO 21496-1 headroom is out of range"));
     }
     let map = decode_item_with::<u16>(file, gain.map, 1, options)?;
+    if map.width == 0 || map.height == 0 {
+        return Err(Error::Invalid("ISO 21496-1 gain map size is zero"));
+    }
     let max = f32::from(map.max_value());
     let data = if gain.metadata.multichannel {
         let inv_gamma = gain.metadata.gamma.map(|g| 1.0 / g);
@@ -306,6 +309,9 @@ fn apply(
     max_headroom: f32,
     transfer: Transfer,
 ) -> Result<HdrImage, Error> {
+    if base.width == 0 || base.height == 0 || map.width == 0 || map.height == 0 {
+        return Err(Error::Invalid("ISO 21496-1 image or gain map size is zero"));
+    }
     let base_log = metadata.base_headroom;
     let alternate_log = metadata.alternate_headroom;
     let low_log = base_log.min(alternate_log);
