@@ -202,3 +202,24 @@ fn preview_preserves_alpha_and_never_upscales() {
     assert!(small.width <= 64 && small.height <= 64);
     assert!(small.has_alpha);
 }
+
+#[cfg(feature = "avif")]
+#[test]
+fn avif_grid_supports_multithread_and_bounded_preview() {
+    let Some(bytes) = fixture("avif/Summer_in_Tomsk_720p_5x4_grid.avif") else {
+        return;
+    };
+    let seq = decode_rgba8(&bytes, &Options::new().with_max_threads(1)).unwrap();
+    let par = decode_rgba8(&bytes, &Options::new()).unwrap();
+    assert_eq!(seq, par);
+
+    let preview_opts = PreviewOptions::new(320, 240);
+    let preview = decode_preview_rgba8(&bytes, &preview_opts).unwrap();
+    let preview_reader = decode_reader_preview_rgba8(Cursor::new(&bytes), &preview_opts).unwrap();
+    assert_eq!(preview, preview_reader);
+    assert!(preview.width <= 320 && preview.height <= 240);
+
+    let full_srgb = decode_srgb_rgba8(&bytes, &Options::new()).unwrap();
+    let expected = reference_downscale(&full_srgb, preview.width, preview.height);
+    assert_eq!(preview.data, expected.data);
+}
