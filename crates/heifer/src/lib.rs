@@ -44,6 +44,7 @@
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate` module:
 //!   `HeifDecoder`, `HeifSequenceDecoder`, `HeifEncoder`, and `image::open` hooks).
 
+#[cfg(feature = "avif")]
 mod av1;
 pub mod color;
 pub mod depth;
@@ -123,6 +124,7 @@ pub enum Error {
     #[error("HEVC: {0}")]
     Hevc(#[from] heifer_hevc_dec::Error),
     /// An AV1 bitstream (AVIF) could not be decoded.
+    #[cfg(feature = "avif")]
     #[error("AV1: {0}")]
     Av1(heifer_av1_dec::Error),
     /// An image could not be encoded.
@@ -511,6 +513,7 @@ fn hvc1_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
 
 /// Size and bit depth of an AV1 item, from `ispe` and `av1C` (alpha comes from its auxiliary
 /// item, checked by the caller).
+#[cfg(feature = "avif")]
 fn av01_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Error> {
     let config = file
         .av1_config(id)?
@@ -522,6 +525,13 @@ fn av01_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
         return Err(Error::Invalid("image size is zero or too large"));
     }
     Ok((width, height, config.bit_depth, false))
+}
+
+#[cfg(not(feature = "avif"))]
+fn av01_info(_file: &HeifFile<'_>, _id: ItemId) -> Result<(u32, u32, u8, bool), Error> {
+    Err(Error::Unsupported(
+        "AVIF decoding requires the `avif` feature".into(),
+    ))
 }
 
 fn item_core_info(
@@ -903,6 +913,7 @@ fn nclx(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16)>, Error> {
         if let Some(colour) = vui_colour(file, item)? {
             return Ok(Some(colour));
         }
+        #[cfg(feature = "avif")]
         if let Some(colour) = av1::colour(file, item)? {
             return Ok(Some(colour));
         }
@@ -1177,6 +1188,7 @@ fn decode_hvc1<S: Sample>(
 }
 
 /// Decodes an `av01` item (AVIF), with its alpha plane if any.
+#[cfg(feature = "avif")]
 fn decode_av01<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
@@ -1218,6 +1230,17 @@ fn decode_av01<S: Sample>(
         break;
     }
     Ok(image)
+}
+
+#[cfg(not(feature = "avif"))]
+fn decode_av01<S: Sample>(
+    _file: &HeifFile<'_>,
+    _id: ItemId,
+    _options: &Options,
+) -> Result<Image<S>, Error> {
+    Err(Error::Unsupported(
+        "AVIF decoding requires the `avif` feature".into(),
+    ))
 }
 
 /// A predictively coded image item (`pred` references, ISO/IEC 23008-12 §6.4.12): the items it
@@ -1449,9 +1472,17 @@ pub(crate) fn fusable_grid_transforms(
 }
 
 /// Reusable per-worker decode buffers for plain grid tiles (`48`–`768` tiles per photo).
-pub(crate) struct GridWorkspace<S> {
+#[derive(Default)]
+pub(crate) struct TileDecodeWorkspace {
     pub(crate) bitstream: Vec<u8>,
     pub(crate) hevc: DecodeWorkspace,
+    #[cfg(feature = "avif")]
+    pub(crate) av1: Option<Frame>,
+}
+
+/// Reusable per-worker buffers for plain grid tiles (`48`–`768` tiles per photo).
+pub(crate) struct GridWorkspace<S> {
+    pub(crate) decode: TileDecodeWorkspace,
     pub(crate) color: ColorScratch,
     pub(crate) tile_rgba: Vec<S>,
 }
@@ -1459,8 +1490,7 @@ pub(crate) struct GridWorkspace<S> {
 impl<S> Default for GridWorkspace<S> {
     fn default() -> Self {
         Self {
-            bitstream: Vec::new(),
-            hevc: DecodeWorkspace::default(),
+            decode: TileDecodeWorkspace::default(),
             color: ColorScratch::default(),
             tile_rgba: Vec::new(),
         }
@@ -1591,11 +1621,22 @@ pub(crate) fn decode_plain_tile<'w>(
     bit_depth: u8,
     sample_depth: fn(u8) -> u8,
     hevc_options: DecodeOptions,
-    bitstream: &mut Vec<u8>,
-    hevc: &'w mut DecodeWorkspace,
+    ws: &'w mut TileDecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, ColorParams), Error> {
-    file.hevc_bitstream_into(tile_id, bitstream)?;
-    let (view, _) = decode_picture_view_into(bitstream, hevc_options, hevc)?;
+    #[cfg(feature = "avif")]
+    let view = if file.item(tile_id)?.item_type.0 == *b"av01" {
+        let options = Options::new().with_max_pixels(hevc_options.max_pixels);
+        let frame = ws.av1.insert(av1::decode_frame(file, tile_id, &options)?);
+        DecodedFrameView::U16(frame, frame.full_window())
+    } else {
+        file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
+        decode_picture_view_into(&ws.bitstream, hevc_options, &mut ws.hevc)?.0
+    };
+    #[cfg(not(feature = "avif"))]
+    let view = {
+        file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
+        decode_picture_view_into(&ws.bitstream, hevc_options, &mut ws.hevc)?.0
+    };
     if view.width() < tw
         || view.height() < th
         || sample_depth(view.bit_depth()[0].max(view.bit_depth()[1])) != bit_depth
@@ -1756,8 +1797,7 @@ fn decode_grid_with_transform<S: Sample>(
                     bit_depth,
                     S::depth,
                     hevc_options,
-                    &mut ws.bitstream,
-                    &mut ws.hevc,
+                    &mut ws.decode,
                 )?;
                 if xform.is_identity() && job.tx0 == 0 && job.ty0 == 0 {
                     frame_view_to_rgba_strided_with_scratch(
@@ -1866,8 +1906,7 @@ fn decode_grid_with_transform<S: Sample>(
                                 bit_depth,
                                 S::depth,
                                 hevc_options,
-                                &mut ws.bitstream,
-                                &mut ws.hevc,
+                                &mut ws.decode,
                             )?;
                             if xform.is_identity() && job.tx0 == 0 && job.ty0 == 0 {
                                 let mut out =
@@ -1961,8 +2000,7 @@ fn decode_grid_with_transform<S: Sample>(
                 bit_depth,
                 S::depth,
                 hevc_options,
-                &mut ws.bitstream,
-                &mut ws.hevc,
+                &mut ws.decode,
             )?;
             frame_view_to_rgba_strided_with_scratch(
                 &view,
@@ -2024,8 +2062,7 @@ fn decode_grid_with_transform<S: Sample>(
                 bit_depth,
                 S::depth,
                 hevc_options,
-                &mut ws.bitstream,
-                &mut ws.hevc,
+                &mut ws.decode,
             )?;
             let mut out = segments[i].lock().unwrap_or_else(|e| e.into_inner());
             frame_view_to_rgba_into_with_scratch(&view, params, &mut out, w, h, &mut ws.color);
@@ -2103,7 +2140,9 @@ fn decode_grid_with_transform<S: Sample>(
 /// Whether `id` is a coded image without transformative properties or alpha plane, so that
 /// its decoded picture can be used as is.
 pub(crate) fn is_plain_coded_image(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
-    if file.item(id)?.item_type.0 != *b"hvc1"
+    let kind = file.item(id)?.item_type.0;
+    let supported = kind == *b"hvc1" || (cfg!(feature = "avif") && kind == *b"av01");
+    if !supported
         || !file.referencing_items(id, b"auxl").is_empty()
         || !file.referenced_items(id, b"pred").is_empty()
     {
