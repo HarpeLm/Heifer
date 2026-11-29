@@ -102,10 +102,22 @@ jobs:
           with open(path, "w") as f:
               json.dump(data, f, indent=2)
               f.write("\n")
+
+          readme = "README.md"
+          with open(readme) as f:
+              text = f.read()
+          new_text = re.sub(
+              r"\*\*\d+\+ hours\*\* accumulated so far",
+              f"**{int(total)}+ hours** accumulated so far",
+              text,
+          )
+          if new_text != text:
+              with open(readme, "w") as f:
+                  f.write(new_text)
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- docs/fuzz-stats.json
+          git add -- docs/fuzz-stats.json README.md
           git diff --cached --quiet || git commit -m "chore(fuzz): update fuzzing hours [skip ci]"
           git pull --rebase origin main
           git push
