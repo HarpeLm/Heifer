@@ -395,3 +395,58 @@ fn grain_lag1_yuv444() {
 fn grain_inter() {
     check_sequence("grain_inter");
 }
+
+#[test]
+fn qm() {
+    check("qm");
+}
+
+#[test]
+fn qm_tx_types() {
+    check("qm_tx_types");
+}
+
+#[test]
+fn qm_all_tools() {
+    check("qm_all_tools");
+}
+
+#[test]
+fn qm_segmentation() {
+    check("qm_segmentation");
+}
+
+#[test]
+fn qm_monochrome() {
+    check("qm_monochrome");
+}
+
+#[test]
+fn qm_yuv444() {
+    check("qm_yuv444");
+}
+
+#[test]
+fn qm_plane_levels() {
+    check("qm_plane_levels");
+}
+
+#[test]
+fn qm_flat_luma() {
+    check("qm_flat_luma");
+}
+
+#[test]
+fn qm_lossless() {
+    check("qm_lossless");
+}
+
+#[test]
+fn qm_10() {
+    check("qm_10");
+}
+
+#[test]
+fn qm_inter() {
+    check_sequence("qm_inter");
+}
