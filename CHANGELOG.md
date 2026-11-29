@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 — 2026-11-29
+
+AV1 film grain synthesis, AV1 quantizer matrices, `.avis` sequence support in the `image` crate,
+half-memory `u32` preview accumulators, and `V4` / parallel AV1 decoding speedups.
 
 **New**
 
