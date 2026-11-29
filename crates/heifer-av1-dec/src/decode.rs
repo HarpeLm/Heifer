@@ -2111,7 +2111,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         if !self.b.skip {
             let (eob, tx_type) = self.coeffs(plane, start_x, start_y, tx)?;
             if eob > 0 {
-                self.reconstruct(plane, start_x, start_y, tx, tx_type);
+                self.reconstruct(plane, start_x, start_y, tx, tx_type, eob);
             }
         }
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
@@ -2191,7 +2191,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             max_y: max_y - 1,
             bit_depth: self.f.bit_depth,
         };
-        predict::predict_intra(&mut self.f.planes[plane], &intra);
+        predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.residual);
         if is_cfl {
             self.predict_cfl(plane, start_x, start_y, tx);
         }
@@ -2366,11 +2366,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         );
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
-        let seg_eob = if tx == TX_16X64 || tx == TX_64X16 {
-            512
-        } else {
-            (16 * w4 * h4).min(1024)
-        };
         let mut eob = 0;
         let mut cul_level = 0u32;
         let mut dc_category = 0u8;
@@ -2381,7 +2376,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 self.set_tx_types(x4, y4, tx, DCT_DCT);
             }
         } else {
-            self.quant[..seg_eob].fill(0);
             if plane == 0 {
                 self.transform_type(x4, y4, tx)?;
             }
@@ -2612,7 +2606,15 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
     }
 
     /// The reconstruct process: dequantization, inverse transform, then adding the residual.
-    fn reconstruct(&mut self, plane: usize, x: usize, y: usize, tx: usize, tx_type: u8) {
+    fn reconstruct(
+        &mut self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        tx: usize,
+        tx_type: u8,
+        eob: usize,
+    ) {
         let bd = self.f.bit_depth;
         let dq_denom = match tx {
             3 | 9 | 10 | 17 | 18 => 2,
@@ -2635,15 +2637,44 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         };
         let (dc_q, ac_q) = (lookup(&DC_QLOOKUP, dc_delta), lookup(&AC_QLOOKUP, ac_delta));
         let limit = 1i64 << (7 + bd);
+        let max = (1 << bd) - 1;
+        if eob == 1 && !self.b.lossless && tx_type == 0 {
+            let q0 = std::mem::take(&mut self.quant[0]);
+            let dq = i64::from(q0) * dc_q;
+            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
+            let mut dc = dq2.clamp(-limit, limit - 1);
+            let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
+            if log2w.abs_diff(log2h) == 1 {
+                dc = round2(dc * 2896, 12);
+            }
+            dc = round2(dc * 2896, 12);
+            let col_range = (bd + 6).max(16);
+            let (lo, hi) = (-(1i64 << (col_range - 1)), (1i64 << (col_range - 1)) - 1);
+            dc = round2(dc, u32::from(TRANSFORM_ROW_SHIFT[tx])).clamp(lo, hi);
+            dc = round2(dc * 2896, 12);
+            let dc = round2(dc, 4) as i32;
+            let out = &mut self.f.planes[plane];
+            let stride = out.stride;
+            for i in 0..h {
+                for px in &mut out.data[(y + i) * stride + x..][..w] {
+                    *px = (i32::from(*px) + dc).clamp(0, max) as u16;
+                }
+            }
+            return;
+        }
         let mut dequant = [0i32; 1024];
         let count = tw * th;
-        for (dst, &q_val) in dequant[..count].iter_mut().zip(&self.quant[..count]) {
-            let dq = i64::from(q_val) * ac_q;
-            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
-            *dst = dq2.clamp(-limit, limit - 1) as i32;
+        let q0 = self.quant[0];
+        for (dst, q_val) in dequant[..count].iter_mut().zip(&mut self.quant[..count]) {
+            let q = std::mem::take(q_val);
+            if q != 0 {
+                let dq = i64::from(q) * ac_q;
+                let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
+                *dst = dq2.clamp(-limit, limit - 1) as i32;
+            }
         }
-        if count > 0 {
-            let dq = i64::from(self.quant[0]) * dc_q;
+        if count > 0 && q0 != 0 {
+            let dq = i64::from(q0) * dc_q;
             let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
             dequant[0] = dq2.clamp(-limit, limit - 1) as i32;
         }
@@ -2659,7 +2690,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         );
         let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
         let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
-        let max = (1 << bd) - 1;
         let out = &mut self.f.planes[plane];
         let stride = out.stride;
         let res = &self.residual[..w * h];
