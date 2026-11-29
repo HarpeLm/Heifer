@@ -528,8 +528,9 @@ fn cdef_direction(p: &Plane, r: usize, c: usize, coeff_shift: u32) -> (usize, i6
     let mut partial = [[0i32; 15]; 8];
     let (x0, y0) = (c * 4, r * 4);
     for i in 0..8 {
-        for j in 0..8 {
-            let x = i32::from(p.data[(y0 + i) * p.stride + x0 + j] >> coeff_shift) - 128;
+        let row = &p.data[(y0 + i) * p.stride + x0..][..8];
+        for (j, &sample) in row.iter().enumerate() {
+            let x = i32::from(sample >> coeff_shift) - 128;
             partial[0][i + j] += x;
             partial[1][i + j / 2] += x;
             partial[2][i] += x;
