@@ -84,13 +84,29 @@ const TX_CLASS_2D: usize = 0;
 const TX_CLASS_HORIZ: usize = 1;
 const TX_CLASS_VERT: usize = 2;
 
-/// Decodes an intra frame on its own. Film grain is not applied. Frames that refer to others go
+/// Decodes an intra frame on its own, with its film grain. Frames that refer to others go
 /// through a [`Decoder`].
 pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
     if !frame.header.is_intra() || frame.header.show_existing_frame.is_some() {
         return Err(Error::Unsupported("inter frames"));
     }
-    Ok(decode_coded(frame, &Default::default())?.picture)
+    Ok(with_grain(
+        decode_coded(frame, &Default::default())?.picture,
+        frame,
+    ))
+}
+
+/// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any.
+fn with_grain(mut picture: Picture, frame: &CodedFrame<'_>) -> Picture {
+    if let Some(grain) = &frame.header.film_grain {
+        // MC_IDENTITY is 0.
+        crate::film_grain::apply(
+            &mut picture,
+            grain,
+            frame.sequence.color.matrix_coefficients == 0,
+        );
+    }
+    picture
 }
 
 /// Decodes the frames of a stream in order, keeping the eight reference slots (§7.20).
@@ -106,7 +122,8 @@ impl Decoder {
     }
 
     /// Decodes `frame`, one of the frames of [`frames`](crate::frames) in order, and returns its
-    /// picture when the frame is shown. Film grain is not applied.
+    /// picture, with its film grain, when the frame is shown. Reference frames keep the picture
+    /// without grain, as the specification requires.
     pub fn decode(&mut self, frame: &CodedFrame<'_>) -> Result<Option<Picture>, Error> {
         let fh = &frame.header;
         let current = match fh.show_existing_frame {
@@ -120,7 +137,9 @@ impl Decoder {
                 *slot = Some(current.clone());
             }
         }
-        Ok(fh.show_frame.then(|| current.picture.clone()))
+        Ok(fh
+            .show_frame
+            .then(|| with_grain(current.picture.clone(), frame)))
     }
 }
 
