@@ -1,7 +1,7 @@
 //! Decodes every AV1 item of real AVIF files and compares the pictures with dav1d's.
 //!
 //! Opt-in: set `HEIFER_DAV1D` to a dav1d binary. Uses the fixtures of
-//! `scripts/fetch-fixtures.sh` and the `.avif` files of `HEIFER_AVIF_DIR`. Film grain is left out.
+//! `scripts/fetch-fixtures.sh` and the `.avif` files of `HEIFER_AVIF_DIR`, film grain included.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +29,7 @@ fn dav1d(dav1d: &Path, obus: &[u8], dir: &Path) -> Vec<u8> {
     let status = Command::new(dav1d)
         .args([
             "--filmgrain",
-            "0",
+            "1",
             "--alllayers",
             "0",
             "--demuxer",
