@@ -9,11 +9,11 @@ description = "Compares heifer with other HEIC decoders and encoders (see run.py
 # and nothing of it ships with heifer.
 [dependencies]
 heifer = { path = "../crates/heifer" }
-heic-rs = "=0.1.4"
+heic-rs = "=0.1.5"
 heic = "=0.1.6"
 heic-decoder = "=0.1.1"
 zune-heic = "=0.5.0"
-still265 = "=0.6.0"
+still265 = "=0.6.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
