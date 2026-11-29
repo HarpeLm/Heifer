@@ -40,12 +40,13 @@ Mcol_Scan_16x16 Mcol_Scan_4x16 Mcol_Scan_16x4
 Size_Group Compound_Mode_Ctx_Map Wedge_Bits Warped_Filters Div_Lut Wedge_Codebook
 Wedge_Master_Oblique_Even Wedge_Master_Oblique_Odd Wedge_Master_Vertical
 Obmc_Mask_2 Obmc_Mask_4 Obmc_Mask_8 Obmc_Mask_16 Obmc_Mask_32 Ii_Weights_1d
-Quant_Dist_Weight Quant_Dist_Lookup Div_Mult Gaussian_Sequence
+Quant_Dist_Weight Quant_Dist_Lookup Div_Mult Gaussian_Sequence Qm_Offset Quantizer_Matrix
 """.split()
 
 spec, crate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 text = "\n".join(p.read_text() for p in sorted(spec.glob("*.md")))
 text = re.sub(r"//[^\n]*", "", text)  # comments inside tables
+text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)  # block comments (Quantizer_Matrix's sizes)
 
 # Constants: "| `NAME` | value |" rows of the symbol lists, then "| value | NAME" rows of the
 # semantics tables (block sizes, transform sizes, prediction modes…).
