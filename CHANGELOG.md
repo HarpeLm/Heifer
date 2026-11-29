@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Performance**
+
+- `decode_preview_rgba8` and `decode_reader_preview_rgba8` sum their samples in `u32` instead of
+  `u64`, halving the preview accumulator from 40 to 20 bytes per output pixel (125 MB instead of
+  250 MB for a 12 MP photo fitted to 2880×2160). Previews where one output pixel can average more
+  than 16,843,009 source pixels, which would overflow `u32`, keep `u64` sums. The output pixels
+  are unchanged.
+
 ## 0.9.1 — 2026-11-29
 
 Pure-Rust AVIF (`av01`) decoding via the newly published `heifer-av1-dec` crate (verified against
