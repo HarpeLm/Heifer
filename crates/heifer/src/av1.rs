@@ -75,6 +75,23 @@ pub(crate) fn decode_frame(
     })
 }
 
+/// Returns `(max_frame_width, max_frame_height, bit_depth)` from the first `SequenceHeader`
+/// OBU in `config_obus`, if present.
+pub(crate) fn sequence_info(config_obus: &[u8]) -> Result<Option<(u32, u32, u8)>, Error> {
+    for obu in heifer_av1_dec::obus(config_obus) {
+        let obu = obu?;
+        if obu.obu_type == ObuType::SequenceHeader {
+            let seq = SequenceHeader::parse(obu.payload)?;
+            return Ok(Some((
+                seq.max_frame_width,
+                seq.max_frame_height,
+                seq.color.bit_depth,
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// The colour primaries and transfer characteristics of an `av01` item's sequence header, when
 /// both are specified (not 2, "unspecified").
 pub(crate) fn colour(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16)>, Error> {
