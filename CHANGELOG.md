@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `decode_srgb*` converts images with ICC or `nclx` colour to sRGB in place, halving their peak
+  memory. The output pixels are unchanged.
+
 ## 0.10.0 — 2026-11-29
 
 AV1 film grain synthesis, AV1 quantizer matrices, `.avis` sequence support in the `image` crate,

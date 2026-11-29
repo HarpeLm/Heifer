@@ -301,10 +301,10 @@ impl SrgbEncoder {
 
 /// Converts an image to sRGB: linearise with `curve`, mix with `matrix`, encode with sRGB.
 fn convert<S: Sample>(
-    image: &Image<S>,
+    image: &mut Image<S>,
     matrix: [[f32; 3]; 3],
     curve: impl Fn(usize, f32) -> f32,
-) -> Image<S> {
+) {
     let max = u32::from(image.max_value());
     let in_scale = 1.0 / max as f32;
     // Linearising the code values through a table is much cheaper than a power per sample,
@@ -313,34 +313,25 @@ fn convert<S: Sample>(
         std::array::from_fn(|c| (0..=max).map(|v| curve(c, v as f32 * in_scale)).collect());
     let encode = SrgbEncoder::new(image.max_value());
 
-    let mut data = Vec::with_capacity(image.data.len());
-    for pixel in image.data.chunks_exact(4) {
+    for pixel in image.data.chunks_exact_mut(4) {
         let linear = [
             luts[0][usize::from(pixel[0].to_u16())],
             luts[1][usize::from(pixel[1].to_u16())],
             luts[2][usize::from(pixel[2].to_u16())],
         ];
         let mixed = mul(matrix, linear);
-        data.push(S::from_u16(encode.encode(mixed[0])));
-        data.push(S::from_u16(encode.encode(mixed[1])));
-        data.push(S::from_u16(encode.encode(mixed[2])));
-        data.push(pixel[3]);
-    }
-    Image {
-        width: image.width,
-        height: image.height,
-        bit_depth: image.bit_depth,
-        has_alpha: image.has_alpha,
-        data,
+        pixel[0] = S::from_u16(encode.encode(mixed[0]));
+        pixel[1] = S::from_u16(encode.encode(mixed[1]));
+        pixel[2] = S::from_u16(encode.encode(mixed[2]));
     }
 }
 
 /// Converts an image to sRGB using `nclx` colour information.
 pub(crate) fn from_primaries<S: Sample>(
-    image: &Image<S>,
+    image: &mut Image<S>,
     primaries: u16,
     transfer: u16,
-) -> Result<Image<S>, Error> {
+) -> Result<(), Error> {
     let matrix = primaries_matrix(primaries)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
     let curve = transfer_curve(transfer).ok_or_else(|| {
@@ -352,9 +343,10 @@ pub(crate) fn from_primaries<S: Sample>(
     })?;
     if matrix == IDENTITY && curve == Curve::Srgb {
         // Already sRGB: do not pay for a conversion, and leave the samples untouched.
-        return Ok(image.clone());
+        return Ok(());
     }
-    Ok(convert(image, matrix, |_, x| curve.apply(x)))
+    convert(image, matrix, |_, x| curve.apply(x));
+    Ok(())
 }
 
 /// A parsed RGB ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
@@ -415,8 +407,8 @@ impl Profile {
         Ok(Self::MatrixTrc(matrix))
     }
 
-    /// The image with its samples converted to sRGB.
-    pub(crate) fn to_srgb<S: Sample>(&self, image: &Image<S>) -> Image<S> {
+    /// Converts the image's samples to sRGB in place.
+    pub(crate) fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
         match self {
             Self::MatrixTrc(profile) => profile.to_srgb(image),
             Self::Lut(profile) => profile.to_srgb(image),
@@ -460,8 +452,8 @@ impl MatrixTrc {
         Ok(Self { curves, matrix })
     }
 
-    /// The image with its samples converted to sRGB.
-    fn to_srgb<S: Sample>(&self, image: &Image<S>) -> Image<S> {
+    /// Converts the image's samples to sRGB in place.
+    fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
         convert(image, self.matrix, |c, x| self.curves[c].apply(x))
     }
 }
@@ -483,16 +475,15 @@ pub(crate) struct LutProfile {
 }
 
 impl LutProfile {
-    /// The image with its samples converted to sRGB.
-    fn to_srgb<S: Sample>(&self, image: &Image<S>) -> Image<S> {
+    /// Converts the image's samples to sRGB in place.
+    fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
         let max = image.max_value();
         let scale = 1.0 / f32::from(max);
         let encode = SrgbEncoder::new(max);
         // The PCS is D50; sRGB is D65.
         let to_srgb = compose(XYZ_TO_SRGB, adapt(D50, D65));
 
-        let mut data = Vec::with_capacity(image.data.len());
-        for pixel in image.data.chunks_exact(4) {
+        for pixel in image.data.chunks_exact_mut(4) {
             let mut value = [
                 f32::from(pixel[0].to_u16()) * scale,
                 f32::from(pixel[1].to_u16()) * scale,
@@ -502,17 +493,9 @@ impl LutProfile {
                 value = stage.apply(value);
             }
             let linear = mul(to_srgb, self.pcs_to_xyz(value));
-            data.push(S::from_u16(encode.encode(linear[0])));
-            data.push(S::from_u16(encode.encode(linear[1])));
-            data.push(S::from_u16(encode.encode(linear[2])));
-            data.push(pixel[3]);
-        }
-        Image {
-            width: image.width,
-            height: image.height,
-            bit_depth: image.bit_depth,
-            has_alpha: image.has_alpha,
-            data,
+            pixel[0] = S::from_u16(encode.encode(linear[0]));
+            pixel[1] = S::from_u16(encode.encode(linear[1]));
+            pixel[2] = S::from_u16(encode.encode(linear[2]));
         }
     }
 
@@ -1486,10 +1469,9 @@ mod tests {
 
     /// Converts `pixels` through the parsed profile, as 8-bit RGB.
     fn convert(bytes: &[u8], pixels: &[[u16; 3]]) -> Vec<u8> {
-        Profile::parse(bytes)
-            .unwrap()
-            .to_srgb(&image(16, pixels))
-            .to_rgb8()
+        let mut image = image(16, pixels);
+        Profile::parse(bytes).unwrap().to_srgb(&mut image);
+        image.to_rgb8()
     }
 
     /// Asserts the conversion of `pixels` against `expected`, within two 8-bit levels.
@@ -1743,7 +1725,8 @@ mod tests {
             [13107, 32768, 52428],
             [58982, 6554, 19661],
         ];
-        let out = profile.to_srgb(&image(16, &pixels));
+        let mut out = image(16, &pixels);
+        profile.to_srgb(&mut out);
         let expected = [
             [65531, 65535, 65535],
             [32766, 32768, 32772],
@@ -1768,12 +1751,26 @@ mod tests {
         let bytes = profile(P3, [0.964_203, 1.0, 0.824_905], &para3());
         let profile = Profile::parse(&bytes).unwrap();
         let pixels = [[13107u16, 32768, 52428]];
-        let from_icc = profile.to_srgb(&image(16, &pixels));
-        let from_nclx = from_primaries(&image(16, &pixels), 12, 13).unwrap();
+        let (mut from_icc, mut from_nclx) = (image(16, &pixels), image(16, &pixels));
+        profile.to_srgb(&mut from_icc);
+        from_primaries(&mut from_nclx, 12, 13).unwrap();
         for c in 0..3 {
             let (a, b) = (i32::from(from_icc.data[c]), i32::from(from_nclx.data[c]));
             assert!((a - b).abs() <= 800, "channel {c}: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn in_place_conversion_matches_the_copying_one() {
+        // Samples from the conversion that built a new image, before it ran in place.
+        let bytes = profile(P3, [0.964_203, 1.0, 0.824_905], &para3());
+        let mut icc = image(16, &[[13107, 32768, 52428], [58982, 6554, 19661]]);
+        icc.data[3] = 1234;
+        let mut nclx = icc.clone();
+        Profile::parse(&bytes).unwrap().to_srgb(&mut icc);
+        from_primaries(&mut nclx, 12, 13).unwrap();
+        assert_eq!(icc.data, [0, 33301, 54020, 1234, 64432, 0, 18418, 65535]);
+        assert_eq!(nclx.data, [0, 33302, 54021, 1234, 64432, 0, 18419, 65535]);
     }
 
     #[test]
@@ -1799,11 +1796,13 @@ mod tests {
     #[test]
     fn srgb_and_unsupported_inputs() {
         let pixels = [[10u16, 20, 30]];
-        let identity = from_primaries(&image(16, &pixels), 1, 13).unwrap();
-        assert_eq!(&identity.data[..3], &[10, 20, 30]);
+        let mut input = image(16, &pixels);
+        from_primaries(&mut input, 1, 13).unwrap();
+        assert_eq!(&input.data[..3], &[10, 20, 30]);
 
-        assert!(from_primaries(&image(16, &pixels), 12, 16).is_err()); // PQ
-        assert!(from_primaries(&image(16, &pixels), 42, 13).is_err());
+        assert!(from_primaries(&mut input, 12, 16).is_err()); // PQ
+        assert!(from_primaries(&mut input, 42, 13).is_err());
+        assert_eq!(&input.data[..3], &[10, 20, 30]); // untouched on error
         assert!(Profile::parse(b"not a profile").is_err());
         assert!(Profile::parse(&[]).is_err());
     }
