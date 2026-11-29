@@ -38,6 +38,35 @@ fn content_detection_from_memory() {
     assert_eq!(img.dimensions(), (3024, 4032));
 }
 
+/// AVIF image sequences (`avis` brand, `.avis` extension) decode to their primary image.
+#[cfg(feature = "avif")]
+#[test]
+fn avif_sequences_decode_their_primary_image() {
+    heifer::image_crate::register_image_decoder_hooks();
+    let Some(p) = path("avif/fox.profile0.8bpc.yuv420.avif") else {
+        return;
+    };
+    let mut bytes = std::fs::read(&p).unwrap();
+    assert_eq!(&bytes[4..12], b"ftypavif");
+    bytes[8..12].copy_from_slice(b"avis");
+    let expected = heifer::decode_rgba8(&bytes, &heifer::Options::default()).unwrap();
+    let from_memory = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(
+        from_memory.to_rgba8().into_raw(),
+        expected.data,
+        "detected from the avis brand"
+    );
+    let file = std::env::temp_dir().join(format!("heifer-{}.avis", std::process::id()));
+    std::fs::write(&file, &bytes).unwrap();
+    let from_file = image::open(&file);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        from_file.unwrap().to_rgba8().into_raw(),
+        expected.data,
+        "opened by its extension"
+    );
+}
+
 #[test]
 fn decoder_metadata_and_orientation() {
     let Some(p) = path("real/heif_other__arrow.heic") else {
