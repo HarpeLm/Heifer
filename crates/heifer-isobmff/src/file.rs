@@ -523,17 +523,28 @@ impl<'a> HeifFile<'a> {
     /// without its own profile, the profile of its first tile is returned. Empty profiles are
     /// ignored.
     pub fn icc_profile(&self, image: ItemId) -> Result<Option<&[u8]>, Error> {
-        let own = self.item_properties(image)?.find_map(|p| match p {
-            Property::Color(boxes::ColorInfo::Icc(icc)) if !icc.is_empty() => Some(icc.as_slice()),
-            _ => None,
-        });
-        if own.is_some() {
-            return Ok(own);
+        let mut current = image;
+        let mut visited = [0u32; MAX_CONSTRUCTION_DEPTH as usize];
+        for depth in 0..visited.len() {
+            let own = self.item_properties(current)?.find_map(|p| match p {
+                Property::Color(boxes::ColorInfo::Icc(icc)) if !icc.is_empty() => {
+                    Some(icc.as_slice())
+                }
+                _ => None,
+            });
+            if own.is_some() {
+                return Ok(own);
+            }
+            visited[depth] = current;
+            let Some(&next) = self.referenced_items(current, b"dimg").first() else {
+                return Ok(None);
+            };
+            if visited[..=depth].contains(&next) {
+                return Ok(None);
+            }
+            current = next;
         }
-        match self.referenced_items(image, b"dimg").first() {
-            Some(&first) if first != image => self.icc_profile(first),
-            _ => Ok(None),
-        }
+        Ok(None)
     }
 
     /// Grid description of a `grid` item.
@@ -705,5 +716,44 @@ mod tests {
     fn annex_b_rejects_truncated_nal_units() {
         assert!(hevc_annex_b(&config(), &[0, 0, 0, 5, 0x26, 0x01]).is_err());
         assert!(hevc_annex_b(&config(), &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn icc_profile_breaks_dimg_cycles() {
+        let item = |id: ItemId| Item {
+            id,
+            item_type: FourCC(*b"grid"),
+            name: String::new(),
+            hidden: false,
+            content_type: None,
+            properties: Vec::new(),
+            location: None,
+        };
+        let file = HeifFile {
+            data: &[],
+            file_type: FileType {
+                major_brand: FourCC(*b"heic"),
+                minor_version: 0,
+                compatible_brands: Vec::new(),
+            },
+            primary_id: 1,
+            items: vec![item(1), item(2)],
+            properties: Vec::new(),
+            references: vec![
+                ItemReference {
+                    ref_type: FourCC(*b"dimg"),
+                    from: 1,
+                    to: vec![2],
+                },
+                ItemReference {
+                    ref_type: FourCC(*b"dimg"),
+                    from: 2,
+                    to: vec![1],
+                },
+            ],
+            idat: None,
+            auxiliary_subtypes: Vec::new(),
+        };
+        assert_eq!(file.icc_profile(1).unwrap(), None);
     }
 }
