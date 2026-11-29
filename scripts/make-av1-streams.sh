@@ -192,3 +192,21 @@ stream grain_lag0 small --cq-level=30 --film-grain-table="$tmp/lag0.tbl"
 stream grain_lag1_yuv444 small444 --cq-level=30 --profile=1 --film-grain-table="$tmp/lag1.tbl"
 # A new seed every frame, and parameters loaded from a reference frame (update_grain = 0).
 sequence grain_inter clip --cq-level=30 --film-grain-test=2
+
+# Quantizer matrices (§7.12.3). Flatness 0 is the steepest matrix; tx_types adds the identity
+# transforms, which take none, and all_tools the 64-sample and rectangular transforms.
+qm="--enable-qm=1 --qm-min=0 --qm-max=0"
+stream qm small --cq-level=30 $nofilters $basic $qm
+stream qm_tx_types small --cq-level=20 $nofilters $basic --use-intra-dct-only=0 $qm
+stream qm_all_tools large --cq-level=25 --enable-qm=1 --qm-min=0 --qm-max=8
+stream qm_segmentation large --cq-level=30 --aq-mode=1 --enable-qm=1 --qm-min=2 --qm-max=12
+stream qm_monochrome gray --cq-level=30 --monochrome $qm
+stream qm_yuv444 small444 --cq-level=30 --profile=1 --enable-chroma-deltaq=1 $qm
+# Each plane has its own level: 8, 7 and 7 here, then 15 (no matrix) for luma and 0 for chroma.
+stream qm_plane_levels small --cq-level=40 --allintra --enable-chroma-deltaq=1 --enable-qm=1 \
+  --qm-min=0 --qm-max=15
+stream qm_flat_luma small --cq-level=63 --enable-chroma-deltaq=1 --enable-qm=1 --qm-min=0 --qm-max=15
+# Lossless blocks take no matrix.
+stream qm_lossless small --lossless=1 $qm
+stream qm_10 small10 --cq-level=30 --bit-depth=10 --input-bit-depth=10 $qm
+sequence qm_inter clip --cq-level=30 --enable-qm=1 --qm-min=0 --qm-max=6
