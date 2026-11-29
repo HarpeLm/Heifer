@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/logo.png" alt="heifer" width="320">
+<img src="docs/images/logo-rounded.png" alt="heifer" width="320">
 
 <h1>Heifer — Pure-Rust HEIC, HEIF &amp; AVIF Decoder &amp; Encoder</h1>
 
