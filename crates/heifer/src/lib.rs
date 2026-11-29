@@ -513,25 +513,26 @@ fn hvc1_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
 
 /// Size and bit depth of an AV1 item, from `ispe` and `av1C` (alpha comes from its auxiliary
 /// item, checked by the caller).
-#[cfg(feature = "avif")]
 fn av01_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Error> {
     let config = file
         .av1_config(id)?
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
-    let (width, height) = file
-        .image_size(id)?
-        .ok_or(Error::Invalid("image has no size"))?;
+    #[cfg(feature = "avif")]
+    let seq = av1::sequence_info(&config.config_obus)?;
+    #[cfg(not(feature = "avif"))]
+    let seq: Option<(u32, u32, u8)> = None;
+    let (width, height) = match (file.image_size(id)?, seq) {
+        // `ispe` is authoritative unless malformed/oversized; decoded pixels never exceed sequence bounds.
+        (Some((w, h)), Some((sw, sh, _))) => (w.min(sw), h.min(sh)),
+        (Some((w, h)), None) => (w, h),
+        (None, Some((sw, sh, _))) => (sw, sh),
+        (None, None) => return Err(Error::Invalid("image has no size")),
+    };
     if width == 0 || height == 0 {
         return Err(Error::Invalid("image size is zero or too large"));
     }
-    Ok((width, height, config.bit_depth, false))
-}
-
-#[cfg(not(feature = "avif"))]
-fn av01_info(_file: &HeifFile<'_>, _id: ItemId) -> Result<(u32, u32, u8, bool), Error> {
-    Err(Error::Unsupported(
-        "AVIF decoding requires the `avif` feature".into(),
-    ))
+    let bit_depth = seq.map(|(_, _, bd)| bd).unwrap_or(config.bit_depth).max(8);
+    Ok((width, height, bit_depth, false))
 }
 
 fn item_core_info(
@@ -1201,6 +1202,12 @@ fn decode_av01<S: Sample>(
         Some((w, h)) => (w.min(view.width()), h.min(view.height())),
         None => (view.width(), view.height()),
     };
+    let (info_w, info_h, info_bd, _) = av01_info(file, id)?;
+    if (width, height, view.bit_depth()[0].max(8)) != (info_w, info_h, info_bd) {
+        return Err(Error::Invalid(
+            "AV1 bitstream dimensions or bit depth do not match container header",
+        ));
+    }
     check_size(width, height, options.max_pixels())?;
     let params = color_params_view(file, id, &view)?;
     let mut image = frame_view_to_rgba_sized(&view, params, width, height);
