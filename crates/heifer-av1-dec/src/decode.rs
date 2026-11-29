@@ -177,9 +177,6 @@ fn decode_coded(
     if fh.upscaled_width != fh.frame_width {
         return Err(Error::Unsupported("superres"));
     }
-    if fh.quantization.qmatrix.is_some() {
-        return Err(Error::Unsupported("quantizer matrices"));
-    }
     let cdfs = match fh.primary_ref_frame {
         Some(p) => {
             // load_cdfs()
@@ -2655,6 +2652,18 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             i64::from(t[table][(qindex + i32::from(delta)).clamp(0, 255) as usize])
         };
         let (dc_q, ac_q) = (lookup(&DC_QLOOKUP, dc_delta), lookup(&AC_QLOOKUP, ac_delta));
+        // The quantizer matrix of the block (§7.12.3): none at SegQMLevel 15, which lossless
+        // segments get, nor for the identity transforms (PlaneTxType >= IDTX).
+        let matrix = match q.qmatrix {
+            Some(levels) if !self.b.lossless && levels[plane] < 15 && tx_type < IDTX => Some(
+                &QUANTIZER_MATRIX[usize::from(levels[plane])][usize::from(plane > 0)]
+                    [usize::from(QM_OFFSET[tx])..],
+            ),
+            _ => None,
+        };
+        // q2 at position pos (i * tw + j).
+        let weighted = |q: i64, pos: usize| matrix.map_or(q, |m| (q * i64::from(m[pos]) + 16) >> 5);
+        let dc_q = weighted(dc_q, 0);
         let limit = 1i64 << (7 + bd);
         let max = (1 << bd) - 1;
         if eob == 1 && !self.b.lossless && tx_type == 0 {
@@ -2684,10 +2693,14 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         let mut dequant = [0i32; 1024];
         let count = tw * th;
         let q0 = self.quant[0];
-        for (dst, q_val) in dequant[..count].iter_mut().zip(&mut self.quant[..count]) {
+        for (pos, (dst, q_val)) in dequant[..count]
+            .iter_mut()
+            .zip(&mut self.quant[..count])
+            .enumerate()
+        {
             let q = std::mem::take(q_val);
             if q != 0 {
-                let dq = i64::from(q) * ac_q;
+                let dq = i64::from(q) * weighted(ac_q, pos);
                 let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
                 *dst = dq2.clamp(-limit, limit - 1) as i32;
             }
