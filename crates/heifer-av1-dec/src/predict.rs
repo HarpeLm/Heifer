@@ -81,8 +81,9 @@ fn sm_weights(log2: u32) -> &'static [u8] {
     }
 }
 
-/// The intra prediction process: writes the predicted block into `plane`.
-pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock) {
+/// The intra prediction process: writes the predicted block into `plane`, using `pred_buf` as
+/// scratch space (must have length at least `w * h`).
+pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock, pred_buf: &mut [i32]) {
     let (w, h) = (1usize << b.log2w, 1usize << b.log2h);
     let (x, y) = (b.x, b.y);
     let base_value = 1i32 << (b.bit_depth - 1);
@@ -120,11 +121,26 @@ pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock) {
     left[OFF - 1] = corner;
 
     let max = (1i32 << b.bit_depth) - 1;
-    let mut pred = vec![0i32; w * h];
+    if b.filter_intra_mode.is_none() && !is_directional(b.mode) && b.mode == DC_PRED {
+        let left_sum: i32 = left[OFF..OFF + h].iter().sum();
+        let above_sum: i32 = above[OFF..OFF + w].iter().sum();
+        let avg = match (b.have_left, b.have_above) {
+            (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
+            (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
+            (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
+            (false, false) => base_value,
+        } as u16;
+        let stride = plane.stride;
+        for i in 0..h {
+            plane.data[(y + i) * stride + x..][..w].fill(avg);
+        }
+        return;
+    }
+    let pred = &mut pred_buf[..w * h];
     if let Some(mode) = b.filter_intra_mode {
-        recursive(&mut pred, &above, &left, w, h, usize::from(mode), max);
+        recursive(pred, &above, &left, w, h, usize::from(mode), max);
     } else if is_directional(b.mode) {
-        directional(&mut pred, &mut above, &mut left, b, w, h, max);
+        directional(pred, &mut above, &mut left, b, w, h, max);
     } else {
         match b.mode {
             SMOOTH_PRED => {
@@ -160,17 +176,6 @@ pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock) {
                     }
                 }
             }
-            DC_PRED => {
-                let left_sum: i32 = left[OFF..OFF + h].iter().sum();
-                let above_sum: i32 = above[OFF..OFF + w].iter().sum();
-                let avg = match (b.have_left, b.have_above) {
-                    (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
-                    (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
-                    (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
-                    (false, false) => base_value,
-                };
-                pred.fill(avg);
-            }
             _ => {
                 // PAETH_PRED: the basic intra prediction process.
                 let corner = above[OFF - 1];
@@ -192,9 +197,11 @@ pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock) {
             }
         }
     }
-    for i in 0..h {
-        for j in 0..w {
-            plane.set(x + j, y + i, pred[i * w + j]);
+    let stride = plane.stride;
+    for (i, pred_row) in pred.chunks_exact(w).enumerate() {
+        let dst = &mut plane.data[(y + i) * stride + x..][..w];
+        for (d, &s) in dst.iter_mut().zip(pred_row) {
+            *d = s as u16;
         }
     }
 }
@@ -296,7 +303,7 @@ fn edge_filter(buf: &mut [i32], sz: usize, strength: usize) {
 
 /// The intra edge upsample process on `buf`, `num_px` samples.
 fn upsample(buf: &mut [i32], num_px: usize, max: i32) {
-    let mut dup = vec![0i32; num_px + 3];
+    let mut dup = [0i32; EDGE];
     dup[0] = buf[OFF - 1];
     for i in -1..num_px as isize {
         dup[(i + 2) as usize] = buf[(OFF as isize + i) as usize];
