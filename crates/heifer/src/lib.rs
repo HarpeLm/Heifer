@@ -1195,7 +1195,30 @@ fn decode_av01<S: Sample>(
     id: ItemId,
     options: &Options,
 ) -> Result<Image<S>, Error> {
-    let frame = av1::decode_frame(file, id, options)?;
+    let alpha_aux = file
+        .referencing_items(id, b"auxl")
+        .iter()
+        .copied()
+        .find(|&aux| is_alpha_item(file, aux).unwrap_or(false));
+    let alpha_is_av01 = matches!(
+        alpha_aux
+            .and_then(|aux| file.item(aux).ok())
+            .map(|i| i.item_type.0),
+        Some([b'a', b'v', b'0', b'1'])
+    );
+    let (frame, pre_decoded_alpha) = if alpha_is_av01 && options.max_threads != 1 {
+        let aux = alpha_aux.unwrap();
+        std::thread::scope(|s| {
+            let alpha_handle = s.spawn(|| av1::decode_frame(file, aux, options));
+            let frame_res = av1::decode_frame(file, id, options);
+            let alpha_res = alpha_handle
+                .join()
+                .map_err(|_| Error::Invalid("AV1 alpha worker panicked"))?;
+            Ok::<_, Error>((frame_res?, Some((aux, alpha_res?))))
+        })?
+    } else {
+        (av1::decode_frame(file, id, options)?, None)
+    };
     let view = DecodedFrameView::U16(&frame, frame.full_window());
     // `ispe` is authoritative, within the decoded picture.
     let (width, height) = match file.image_size(id)? {
@@ -1211,10 +1234,11 @@ fn decode_av01<S: Sample>(
     check_size(width, height, options.max_pixels())?;
     let params = color_params_view(file, id, &view)?;
     let mut image = frame_view_to_rgba_sized(&view, params, width, height);
-    for aux in file.referencing_items(id, b"auxl") {
-        if !is_alpha_item(file, aux)? {
-            continue;
-        }
+    if let Some((aux, alpha)) = pre_decoded_alpha {
+        let view = DecodedFrameView::U16(&alpha, alpha.full_window());
+        let range = color_params_view(file, aux, &view)?;
+        attach_alpha_view(&mut image, &view, range.full_range)?;
+    } else if let Some(aux) = alpha_aux {
         match &file.item(aux)?.item_type.0 {
             b"unci" => {
                 let alpha: Image<S> = uncompressed::decode(file, aux, options)?;
@@ -1234,7 +1258,6 @@ fn decode_av01<S: Sample>(
                 )));
             }
         }
-        break;
     }
     Ok(image)
 }
