@@ -148,18 +148,18 @@
   </header>
 
   <div class="hero">
-    <div class="tag">HEIF / HEIC / HEICS · <b class="grad">PURE RUST</b></div>
-    <h1>Open and create HEIC &amp; sequences,<br><span class="grad">right in your browser</span></h1>
-    <p class="lead">Heifer is a HEIF/HEIC/HEICS decoder and encoder written in safe Rust and compiled to WebAssembly. Drop a HEIC photo or burst sequence to view and export it, or drop a GIF, APNG, PNG, or JPEG to encode it. Your file never leaves your device.</p>
-    <div class="pills"><span class="pill">No C</span><span class="pill">No unsafe</span><span class="pill">Decoder + encoder</span><span class="pill">Image sequences</span><span class="pill">MIT / Apache-2.0</span></div>
+    <div class="tag">HEIF / HEIC / AVIF / HEICS · <b class="grad">PURE RUST</b></div>
+    <h1>Open and create HEIC &amp; view AVIF,<br><span class="grad">right in your browser</span></h1>
+    <p class="lead">Heifer is a HEIF/HEIC/AVIF/HEICS decoder and HEIC/HEICS encoder written in safe Rust and compiled to WebAssembly. Drop a HEIC, AVIF or burst sequence to view and export it, or drop a GIF, APNG, PNG, or JPEG to encode it. Your file never leaves your device.</p>
+    <div class="pills"><span class="pill">No C</span><span class="pill">No unsafe</span><span class="pill">HEIC + AVIF</span><span class="pill">Image sequences</span><span class="pill">MIT / Apache-2.0</span></div>
   </div>
 
   <label id="drop">
     <svg viewBox="0 0 24 24" fill="none" stroke="url(#g)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>
-    <strong>Drop a HEIC / HEICS, or GIF / APNG / PNG / JPEG to convert</strong>
-    <small>or click to choose files · HEIC/HEICS bursts &amp; animations ↔ GIF, APNG, PNG, JPEG, WebP</small><br>
+    <strong>Drop a HEIC / AVIF / HEICS, or GIF / APNG / PNG / JPEG to convert</strong>
+    <small>or click to choose files · HEIC/AVIF/HEICS ↔ GIF, APNG, PNG, JPEG, WebP</small><br>
     <span class="btn">Choose file(s)</span>
-    <input id="file" type="file" accept=".heic,.heif,.heics,.hif,image/heic,image/heif,image/heic-sequence,image/heif-sequence,image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+    <input id="file" type="file" accept=".heic,.heif,.heics,.hif,.avif,image/heic,image/heif,image/avif,image/heic-sequence,image/heif-sequence,image/png,image/jpeg,image/webp,image/gif" multiple hidden>
   </label>
   <p id="status">Loading the decoder…</p>
 
@@ -206,7 +206,7 @@
   <section>
     <h2>Use it in Rust</h2>
 <pre><span class="c"># Cargo.toml</span>
-heifer = <span class="s">"0.7"</span>
+heifer = <span class="s">"0.9"</span>
 
 <span class="k">let</span> bytes = std::fs::<span class="f">read</span>(<span class="s">"photo.heic"</span>)?;
 <span class="k">let</span> image = heifer::<span class="f">decode</span>(&amp;bytes)?;   <span class="c">// rotation, crop and alpha applied</span>
