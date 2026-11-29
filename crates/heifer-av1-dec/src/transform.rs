@@ -402,7 +402,8 @@ fn transform_1d(t: &mut [i32], kind: Kind, n: u32, r: u32) {
 
 /// The 2D inverse transform process: `dequant` holds the `min(32, w)` by `min(32, h)` dequantized
 /// coefficients row by row, the result is the `w` by `h` residual.
-pub(crate) fn inverse_2d(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inverse_2d_into(
     dequant: &[i32],
     log2w: u32,
     log2h: u32,
@@ -410,7 +411,8 @@ pub(crate) fn inverse_2d(
     lossless: bool,
     row_shift: u32,
     bit_depth: u32,
-) -> Vec<i32> {
+    residual: &mut [i32],
+) {
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let tw = w.min(32);
     let (row_shift, col_shift) = if lossless { (0, 0) } else { (row_shift, 4) };
@@ -426,22 +428,29 @@ pub(crate) fn inverse_2d(
         1 | 3 | 4 | 6..=8 | 12 | 14 => Kind::Adst,
         _ => Kind::Identity,
     };
-    let mut residual = vec![0i32; w * h];
-    let mut t = vec![0i32; w.max(h)];
+    let residual = &mut residual[..w * h];
+    residual.fill(0);
+    let mut t = [0i32; 64];
     let (lo, hi) = (-(1i32 << (col_range - 1)), (1i32 << (col_range - 1)) - 1);
+    let rect_scale = log2w.abs_diff(log2h) == 1;
     for i in 0..h.min(32) {
         let row = &mut t[..w];
-        for (j, v) in row.iter_mut().enumerate() {
-            *v = if j < 32 {
-                dequant.get(i * tw + j).copied().unwrap_or(0)
-            } else {
-                0
-            };
+        let src_row = &dequant[i * tw..];
+        let mut all_zero = true;
+        for (j, v) in row[..tw].iter_mut().enumerate() {
+            let x = src_row[j];
+            *v = x;
+            if x != 0 {
+                all_zero = false;
+            }
         }
-        if row.iter().all(|&v| v == 0) {
+        if w > tw {
+            row[tw..].fill(0);
+        }
+        if all_zero {
             continue;
         }
-        if log2w.abs_diff(log2h) == 1 {
+        if rect_scale {
             for v in row.iter_mut() {
                 *v = round2(i64::from(*v) * 2896, 12) as i32;
             }
@@ -451,14 +460,23 @@ pub(crate) fn inverse_2d(
         } else {
             transform_1d(row, row_kind, log2w, row_range);
         }
+        let dst_row = &mut residual[i * w..(i + 1) * w];
         for (j, &v) in row.iter().enumerate() {
-            residual[i * w + j] = (round2(i64::from(v), row_shift) as i32).clamp(lo, hi);
+            dst_row[j] = (round2(i64::from(v), row_shift) as i32).clamp(lo, hi);
         }
     }
     for j in 0..w {
         let col = &mut t[..h];
+        let mut all_zero = true;
         for (i, v) in col.iter_mut().enumerate() {
-            *v = residual[i * w + j];
+            let x = residual[i * w + j];
+            *v = x;
+            if x != 0 {
+                all_zero = false;
+            }
+        }
+        if all_zero {
+            continue;
         }
         if lossless {
             wht(col, 0);
@@ -469,6 +487,30 @@ pub(crate) fn inverse_2d(
             residual[i * w + j] = round2(i64::from(v), col_shift) as i32;
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn inverse_2d(
+    dequant: &[i32],
+    log2w: u32,
+    log2h: u32,
+    tx_type: u8,
+    lossless: bool,
+    row_shift: u32,
+    bit_depth: u32,
+) -> Vec<i32> {
+    let (w, h) = (1usize << log2w, 1usize << log2h);
+    let mut residual = vec![0i32; w * h];
+    inverse_2d_into(
+        dequant,
+        log2w,
+        log2h,
+        tx_type,
+        lossless,
+        row_shift,
+        bit_depth,
+        &mut residual,
+    );
     residual
 }
 
