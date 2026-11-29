@@ -40,7 +40,7 @@ Mcol_Scan_16x16 Mcol_Scan_4x16 Mcol_Scan_16x4
 Size_Group Compound_Mode_Ctx_Map Wedge_Bits Warped_Filters Div_Lut Wedge_Codebook
 Wedge_Master_Oblique_Even Wedge_Master_Oblique_Odd Wedge_Master_Vertical
 Obmc_Mask_2 Obmc_Mask_4 Obmc_Mask_8 Obmc_Mask_16 Obmc_Mask_32 Ii_Weights_1d
-Quant_Dist_Weight Quant_Dist_Lookup Div_Mult
+Quant_Dist_Weight Quant_Dist_Lookup Div_Mult Gaussian_Sequence
 """.split()
 
 spec, crate = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
