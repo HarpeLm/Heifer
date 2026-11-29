@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
-  <img src="docs/images/logo-light.png" alt="heifer" width="300">
-</picture>
+<img src="docs/images/logo.png" alt="heifer" width="320">
 
 <h1>Heifer — Pure-Rust HEIC, HEIF &amp; AVIF Decoder &amp; Encoder</h1>
 
