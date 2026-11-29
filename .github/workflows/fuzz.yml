@@ -71,3 +71,41 @@ jobs:
           path: |
             fuzz/artifacts
             fuzz/logs
+
+  update-fuzz-hours:
+    needs: fuzz
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Increment fuzzing hours badge
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          dur = "${{ github.event.inputs.duration || '315m' }}".strip()
+          m = re.fullmatch(r"(\d+)(d|h|m|s)?", dur)
+          add_hours = 5.25
+          if m:
+              val = int(m.group(1))
+              unit = m.group(2) or "s"
+              add_hours = val * {"d": 24.0, "h": 1.0, "m": 1.0 / 60.0, "s": 1.0 / 3600.0}[unit]
+
+          path = "docs/fuzz-stats.json"
+          with open(path) as f:
+              data = json.load(f)
+          total = round(float(data.get("hours", 525.0)) + add_hours, 2)
+          data["hours"] = total
+          data["message"] = f"{int(total)}+ hours"
+          with open(path, "w") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- docs/fuzz-stats.json
+          git diff --cached --quiet || git commit -m "chore(fuzz): update fuzzing hours [skip ci]"
+          git pull --rebase origin main
+          git push
