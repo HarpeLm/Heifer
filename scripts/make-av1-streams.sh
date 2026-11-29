@@ -153,3 +153,42 @@ sequence inter_segmentation clip --cq-level=30 --aq-mode=1
 sequence inter_resize clip --cq-level=30 --resize-mode=2
 sequence inter_10 clip10 --cq-level=30 --bit-depth=10 --input-bit-depth=10
 sequence inter_yuv444 clip444 --cq-level=30 --profile=1
+
+# Film grain (§7.18.3), which aomdec applies to its reference. Of aomenc's sixteen test vectors:
+# 1 clips to the restricted range without overlap, 3 and 16 shift the grain by 1 and 2, 15 scales
+# chroma from luma, 6 has luma grain only and 5 has many chroma points. They all use AR lags 2 and
+# 3, so two tables add lag 0 (with chroma points) and lag 1 (chroma from luma).
+cat >"$tmp/lag0.tbl" <<'TABLE'
+filmgrn1
+E 0 9223372036854775807 1 1235 1
+	p 0 7 0 10 0 1 128 192 256 128 192 256
+	sY 14 0 20 20 40 40 60 60 70 80 90 100 110 120 120 140 140 160 160 180 180 200 200 220 220 240 225 255 230
+	sCb 5 0 30 64 50 128 70 192 60 255 40
+	sCr 5 0 30 64 50 128 70 192 60 255 40
+	cY 
+	cCb 10
+	cCr -34
+TABLE
+cat >"$tmp/lag1.tbl" <<'TABLE'
+filmgrn1
+E 0 9223372036854775807 1 1247 1
+	p 1 7 0 10 1 1 128 192 256 128 192 256
+	sY 14 0 20 20 40 40 60 60 70 80 90 100 110 120 120 140 140 160 160 180 180 200 200 220 220 240 225 255 230
+	sCb 0
+	sCr 0
+	cY 7 -28 30 -32
+	cCb 32 -33 39 -14 23
+	cCr 28 14 0 19 34
+TABLE
+stream grain_restricted small --cq-level=30 --film-grain-test=1
+stream grain_shift_10 small10 --cq-level=30 --bit-depth=10 --input-bit-depth=10 --film-grain-test=3
+stream grain_shift_yuv444 small444 --cq-level=30 --profile=1 --film-grain-test=16
+stream grain_chroma_from_luma small --cq-level=30 --film-grain-test=15
+stream grain_monochrome gray --cq-level=30 --monochrome --film-grain-test=6
+stream grain_yuv422 small422 --cq-level=30 --profile=2 --film-grain-test=5
+stream grain_12 small12 --cq-level=30 --profile=2 --bit-depth=12 --input-bit-depth=12 \
+  --film-grain-test=5
+stream grain_lag0 small --cq-level=30 --film-grain-table="$tmp/lag0.tbl"
+stream grain_lag1_yuv444 small444 --cq-level=30 --profile=1 --film-grain-table="$tmp/lag1.tbl"
+# A new seed every frame, and parameters loaded from a reference frame (update_grain = 0).
+sequence grain_inter clip --cq-level=30 --film-grain-test=2
