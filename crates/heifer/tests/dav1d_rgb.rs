@@ -2,7 +2,7 @@
 //! colour conversion, grid assembly, alpha plane and `clap`/`irot`/`imir` transforms.
 //!
 //! Opt-in: set `HEIFER_DAV1D` to a dav1d binary. Uses `tests/fixtures/avif` and the `.avif`
-//! files of `HEIFER_AVIF_DIR`. Film grain is left out.
+//! files of `HEIFER_AVIF_DIR`, film grain included.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,7 +44,7 @@ fn dav1d_frame(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> Frame
     let status = Command::new(bin)
         .args([
             "--filmgrain",
-            "0",
+            "1",
             "--alllayers",
             "0",
             "--demuxer",
