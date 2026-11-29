@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 — 2026-11-29
+
+Pure-Rust AVIF (`av01`) decoding via the newly published `heifer-av1-dec` crate (verified against
+`dav1d` on all 180 files of the `av1-avif` test set), plus fuzz-hardening and 1-thread AV1 speedups.
 
 **New APIs**
 
@@ -17,7 +20,7 @@
   All 180 files of the av1-avif test set decode to exactly dav1d's pictures put through the same
   conversion (an opt-in test, `HEIFER_DAV1D`).
 - `heifer-isobmff`: new `Av1Config` (the `av1C` box) and `HeifFile::av1_config`.
-- New `heifer-av1-dec` crate (not published yet), the start of a safe-Rust AV1 decoder for AVIF:
+- New `heifer-av1-dec` crate, a safe-Rust AV1 decoder for AVIF:
   it splits AV1 bitstreams into OBUs and parses sequence headers (profile, maximum size, bit
   depth, colour configuration, enabled tools). Checked against the `av1C` box and image size of
   all 238 AV1 items in the AOMediaCodec/av1-avif test set, and fuzzed by a new `av1` target.
@@ -42,8 +45,16 @@
   streams of 8 inter frames match aomdec on every shown frame, and all 238 items of the av1-avif
   test set match dav1d.
 
-**Fixes**
+**Performance & Fixes**
 
+- `heifer-av1-dec`: LUT + unrolled stencil in SGR `box_filter`, stack `dequant` and reusable
+  `residual` buffer in `inverse_2d_into`, skipped `quant` zeroing on `txb_skip`, and inlined
+  `SymbolDecoder::read_symbol` / specialized `read_bool`.
+- `hdr` / `iso21496`: reject zero-dimension base or gain-map images cleanly instead of panicking
+  (found by the `gain_map` fuzz target).
+- `av1` / `info`: parse `SequenceHeader` from `av1C` in `av01_info` (and keep `av01_info`
+  available without the `avif` feature) and reject AV1 bitstreams whose decoded dimensions or bit
+  depth disagree with the container header (found by the `info` fuzz target).
 - Pictures with an odd width or height in 4:2:0 or 4:2:2 had their chroma read at the wrong
   scale, which garbled the colours. HEVC photos are not affected: their coded size is even.
 
