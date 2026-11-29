@@ -5,7 +5,7 @@
   <img src="docs/images/logo-light.png" alt="heifer" width="300">
 </picture>
 
-<br>
+<h1>Heifer — Pure-Rust HEIC, HEIF &amp; AVIF Decoder &amp; Encoder</h1>
 
 HEIC, HEIF, AVIF and `.heics` decoding and encoding in pure, safe Rust.<br>
 No C, no `libheif`, no `dav1d`. Runs in the browser.
@@ -126,8 +126,8 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Eleven fuzz targets run continuously on CI. Corrupted and truncated files return errors, never
-panics.
+Eleven fuzz targets run continuously on CI (**525+ hours** accumulated so far). Corrupted and
+truncated files return errors, never panics.
 
 ## Performance
 
@@ -142,6 +142,15 @@ Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
 
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| | `heifer` (`0.9`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
+|---|---|---|---|---|
+| Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
+| License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
+| Scope | HEIC dec/enc + `.heics` + `unci` + AVIF dec | HEIC + AVIF / VVC / AVC | HEIC decode | HEIC decode |
+| 12 MP Apple photo (1t / 10t) | **83 ms / 15 ms** (`decode_rgba8`) | 378 ms (`heif-convert`) | 107 ms / 19 ms | 176 ms / 177 ms |
+| Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
+| HDR gain maps (Apple + ISO) | ✓ (decode + encode) | ✓ | – | extraction only |
 
 ## Crates
 
