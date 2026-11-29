@@ -697,6 +697,19 @@ fn self_guided(src: &Source<'_>, unit: &LrUnit, b: &Region, bit_depth: u32) -> V
     out
 }
 
+const SGR_X_BY_X: [i64; 256] = {
+    let mut table = [0i64; 256];
+    table[0] = 1;
+    let mut z = 1usize;
+    while z < 255 {
+        table[z] = ((z as i64) << SGRPROJ_SGR_BITS) + (z as i64) / 2;
+        table[z] /= (z as i64) + 1;
+        z += 1;
+    }
+    table[255] = 256;
+    table
+};
+
 /// The box filter process (§7.17.3); None when the pass is unused. `sum` and `sq` are the
 /// integral images of `self_guided()`.
 fn box_filter(
@@ -718,63 +731,83 @@ fn box_filter(
     let s = ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e;
     let one_over_n = ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n;
     let gw = b.w + 2 * SGR_PAD + 1;
-    // Sum over the box of side 2r + 1 whose top left source sample is (gy, gx).
-    let boxed = |t: &[i64], gy: usize, gx: usize| {
-        let d = 2 * r + 1;
-        t[(gy + d) * gw + gx + d] - t[gy * gw + gx + d] - t[(gy + d) * gw + gx] + t[gy * gw + gx]
-    };
+    let d = 2 * r + 1;
+    let bd_shift = bit_depth - 8;
     // A and B, with one extra sample on each side.
     let (aw, ah) = (b.w + 2, b.h + 2);
     let mut aa = vec![0i64; aw * ah];
     let mut bb = vec![0i64; aw * ah];
-    for i in 0..ah {
+    // Pass 0 only samples even rows (`(i + dy) & 1 == 0`) in the blend below.
+    let row_step = if pass == 0 { 2 } else { 1 };
+    for i in (0..ah).step_by(row_step) {
+        let gy = i + SGR_PAD - 1 - r;
+        let top = &sq[gy * gw..];
+        let bot = &sq[(gy + d) * gw..];
+        let sum_top = &sum[gy * gw..];
+        let sum_bot = &sum[(gy + d) * gw..];
+        let aa_row = &mut aa[i * aw..(i + 1) * aw];
+        let bb_row = &mut bb[i * aw..(i + 1) * aw];
         for j in 0..aw {
-            // A[i - 1][j - 1] is centred on source sample (i + SGR_PAD - 1, j + SGR_PAD - 1).
-            let (gy, gx) = (i + SGR_PAD - 1 - r, j + SGR_PAD - 1 - r);
-            let (a, total) = (boxed(sq, gy, gx), boxed(sum, gy, gx));
-            let a = round2_64(a, 2 * (bit_depth - 8));
-            let d = round2_64(total, bit_depth - 8);
-            let p = (a * n - d * d).max(0);
+            let gx = j + SGR_PAD - 1 - r;
+            let a = bot[gx + d] - top[gx + d] - bot[gx] + top[gx];
+            let total = sum_bot[gx + d] - sum_top[gx + d] - sum_bot[gx] + sum_top[gx];
+            let a = round2_64(a, 2 * bd_shift);
+            let d_val = round2_64(total, bd_shift);
+            let p = (a * n - d_val * d_val).max(0);
             let z = round2_64(p * s, SGRPROJ_MTABLE_BITS);
-            let a2 = if z >= 255 {
-                256
-            } else if z == 0 {
-                1
-            } else {
-                ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1)
-            };
+            let a2 = SGR_X_BY_X[z.clamp(0, 255) as usize];
             let b2 = ((1 << SGRPROJ_SGR_BITS) - a2) * total * one_over_n;
-            aa[i * aw + j] = a2;
-            bb[i * aw + j] = round2_64(b2, SGRPROJ_RECIP_BITS);
+            aa_row[j] = a2;
+            bb_row[j] = round2_64(b2, SGRPROJ_RECIP_BITS);
         }
     }
     let mut f = vec![0i64; b.w * b.h];
-    for i in 0..b.h {
-        let shift = if pass == 0 && i & 1 == 1 { 4 } else { 5 };
-        let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
-        for j in 0..b.w {
-            let (mut a, mut total) = (0i64, 0i64);
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    let weight = if pass == 0 {
-                        // (i + dy - 1) is odd.
-                        if (i + dy) & 1 == 0 {
-                            if dx == 1 { 6 } else { 5 }
-                        } else {
-                            0
-                        }
-                    } else if dx == 1 || dy == 1 {
-                        4
-                    } else {
-                        3
-                    };
-                    let k = (i + dy) * aw + j + dx;
-                    a += weight * aa[k];
-                    total += weight * bb[k];
+    if pass == 0 {
+        for i in 0..b.h {
+            let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
+            let out_row = &mut f[i * b.w..(i + 1) * b.w];
+            if i & 1 == 0 {
+                let aa0 = &aa[i * aw..][..aw];
+                let aa2 = &aa[(i + 2) * aw..][..aw];
+                let bb0 = &bb[i * aw..][..aw];
+                let bb2 = &bb[(i + 2) * aw..][..aw];
+                let rshift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
+                for j in 0..b.w {
+                    let a = 5 * (aa0[j] + aa0[j + 2] + aa2[j] + aa2[j + 2])
+                        + 6 * (aa0[j + 1] + aa2[j + 1]);
+                    let total = 5 * (bb0[j] + bb0[j + 2] + bb2[j] + bb2[j + 2])
+                        + 6 * (bb0[j + 1] + bb2[j + 1]);
+                    out_row[j] = round2_64(a * i64::from(row[j]) + total, rshift);
+                }
+            } else {
+                let aa1 = &aa[(i + 1) * aw..][..aw];
+                let bb1 = &bb[(i + 1) * aw..][..aw];
+                let rshift = SGRPROJ_SGR_BITS + 4 - SGRPROJ_RST_BITS;
+                for j in 0..b.w {
+                    let a = 5 * (aa1[j] + aa1[j + 2]) + 6 * aa1[j + 1];
+                    let total = 5 * (bb1[j] + bb1[j + 2]) + 6 * bb1[j + 1];
+                    out_row[j] = round2_64(a * i64::from(row[j]) + total, rshift);
                 }
             }
-            let v = a * i64::from(row[j]) + total;
-            f[i * b.w + j] = round2_64(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS);
+        }
+    } else {
+        let rshift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
+        for i in 0..b.h {
+            let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
+            let out_row = &mut f[i * b.w..(i + 1) * b.w];
+            let aa0 = &aa[i * aw..][..aw];
+            let aa1 = &aa[(i + 1) * aw..][..aw];
+            let aa2 = &aa[(i + 2) * aw..][..aw];
+            let bb0 = &bb[i * aw..][..aw];
+            let bb1 = &bb[(i + 1) * aw..][..aw];
+            let bb2 = &bb[(i + 2) * aw..][..aw];
+            for j in 0..b.w {
+                let a = 3 * (aa0[j] + aa0[j + 2] + aa2[j] + aa2[j + 2])
+                    + 4 * (aa0[j + 1] + aa1[j] + aa1[j + 1] + aa1[j + 2] + aa2[j + 1]);
+                let total = 3 * (bb0[j] + bb0[j + 2] + bb2[j] + bb2[j + 2])
+                    + 4 * (bb0[j + 1] + bb1[j] + bb1[j + 1] + bb1[j + 2] + bb2[j + 1]);
+                out_row[j] = round2_64(a * i64::from(row[j]) + total, rshift);
+            }
         }
     }
     Some(f)
