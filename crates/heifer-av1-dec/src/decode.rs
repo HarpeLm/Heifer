@@ -607,6 +607,7 @@ struct TileDecoder<'h, 'f> {
     block_decoded: [[[bool; 34]; 34]; 3],
     b: Block,
     quant: Vec<i32>,
+    residual: Vec<i32>,
     /// `ColorMapY` and `ColorMapUV`, 64 entries per row.
     color_maps: [Vec<u8>; 2],
     /// `AboveSegPredContext` and `LeftSegPredContext`.
@@ -765,6 +766,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             quant: vec![0; 1024],
+            residual: vec![0; 64 * 64],
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
             above_seg_pred: vec![0; above],
             left_seg_pred: vec![0; left],
@@ -2369,7 +2371,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         } else {
             (16 * w4 * h4).min(1024)
         };
-        self.quant[..seg_eob].fill(0);
         let mut eob = 0;
         let mut cul_level = 0u32;
         let mut dc_category = 0u8;
@@ -2380,6 +2381,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 self.set_tx_types(x4, y4, tx, DCT_DCT);
             }
         } else {
+            self.quant[..seg_eob].fill(0);
             if plane == 0 {
                 self.transform_type(x4, y4, tx)?;
             }
@@ -2633,32 +2635,56 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         };
         let (dc_q, ac_q) = (lookup(&DC_QLOOKUP, dc_delta), lookup(&AC_QLOOKUP, ac_delta));
         let limit = 1i64 << (7 + bd);
-        let dequant: Vec<i32> = (0..tw * th)
-            .map(|i| {
-                let dq = i64::from(self.quant[i]) * if i == 0 { dc_q } else { ac_q };
-                let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
-                dq2.clamp(-limit, limit - 1) as i32
-            })
-            .collect();
-        let residual = transform::inverse_2d(
-            &dequant,
+        let mut dequant = [0i32; 1024];
+        let count = tw * th;
+        for (dst, &q_val) in dequant[..count].iter_mut().zip(&self.quant[..count]) {
+            let dq = i64::from(q_val) * ac_q;
+            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
+            *dst = dq2.clamp(-limit, limit - 1) as i32;
+        }
+        if count > 0 {
+            let dq = i64::from(self.quant[0]) * dc_q;
+            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
+            dequant[0] = dq2.clamp(-limit, limit - 1) as i32;
+        }
+        transform::inverse_2d_into(
+            &dequant[..count],
             log2w,
             log2h,
             tx_type,
             self.b.lossless,
             u32::from(TRANSFORM_ROW_SHIFT[tx]),
             bd,
+            &mut self.residual,
         );
         let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
         let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
         let max = (1 << bd) - 1;
         let out = &mut self.f.planes[plane];
-        for i in 0..h {
-            for j in 0..w {
-                let xx = if flip_lr { w - j - 1 } else { j };
+        let stride = out.stride;
+        let res = &self.residual[..w * h];
+        if !flip_ud && !flip_lr {
+            for i in 0..h {
+                let row = &mut out.data[(y + i) * stride + x..][..w];
+                let res_row = &res[i * w..(i + 1) * w];
+                for j in 0..w {
+                    row[j] = (i32::from(row[j]) + res_row[j]).clamp(0, max) as u16;
+                }
+            }
+        } else {
+            for i in 0..h {
                 let yy = if flip_ud { h - i - 1 } else { i };
-                let v = out.at(x + xx, y + yy) + residual[i * w + j];
-                out.set(x + xx, y + yy, v.clamp(0, max));
+                let row = &mut out.data[(y + yy) * stride + x..][..w];
+                let res_row = &res[i * w..(i + 1) * w];
+                if flip_lr {
+                    for (dst, &r) in row.iter_mut().rev().zip(res_row) {
+                        *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
+                    }
+                } else {
+                    for (dst, &r) in row.iter_mut().zip(res_row) {
+                        *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
+                    }
+                }
             }
         }
     }
