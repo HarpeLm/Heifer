@@ -42,6 +42,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// `read_symbol()`: a symbol below `N = cdf.len() - 1`, adapting `cdf`.
+    #[inline]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<usize, Error> {
         let n = cdf.len() - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
@@ -68,10 +69,18 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// `read_bool()`: one bit with even odds.
+    #[inline]
     pub fn read_bool(&mut self) -> Result<bool, Error> {
-        // A fixed CDF: its adaptation is thrown away.
-        let mut cdf = [1 << 14, 1 << 15, 0];
-        Ok(self.read_symbol(&mut cdf)? == 1)
+        let cur = ((self.range >> 8) << 7) + EC_MIN_PROB;
+        let bit = self.value < cur;
+        if bit {
+            self.range = cur;
+        } else {
+            self.range -= cur;
+            self.value -= cur;
+        }
+        self.renormalize()?;
+        Ok(bit)
     }
 
     /// `read_literal(n)`: an `n`-bit unsigned value, most significant bit first.
@@ -91,6 +100,7 @@ impl<'a> SymbolDecoder<'a> {
         Ok(())
     }
 
+    #[inline]
     fn renormalize(&mut self) -> Result<(), Error> {
         let bits = 15 - (31 - self.range.leading_zeros());
         self.range <<= bits;
@@ -104,6 +114,7 @@ impl<'a> SymbolDecoder<'a> {
 }
 
 /// The CDF update of `read_symbol()`.
+#[inline]
 fn adapt(cdf: &mut [u16], symbol: usize) {
     let n = cdf.len() - 1;
     let count = cdf[n];
