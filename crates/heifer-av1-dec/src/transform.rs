@@ -32,36 +32,97 @@ fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
 
+type V4 = [i64; 4];
+
+trait Lane: Copy {
+    fn zero() -> Self;
+    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self);
+    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self);
+}
+
+impl Lane for i32 {
+    #[inline(always)]
+    fn zero() -> Self {
+        0
+    }
+
+    #[inline(always)]
+    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self) {
+        let (ta, tb) = (i64::from(self), i64::from(b));
+        (
+            round2(ta * c - tb * s, 12) as i32,
+            round2(ta * s + tb * c, 12) as i32,
+        )
+    }
+
+    #[inline(always)]
+    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self) {
+        let (x, y) = (i64::from(self), i64::from(b));
+        ((x + y).clamp(lo, hi) as i32, (x - y).clamp(lo, hi) as i32)
+    }
+}
+
+impl Lane for V4 {
+    #[inline(always)]
+    fn zero() -> Self {
+        [0; 4]
+    }
+
+    #[inline(always)]
+    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self) {
+        let mut out_a = [0i64; 4];
+        let mut out_b = [0i64; 4];
+        for k in 0..4 {
+            let (ta, tb) = (self[k], b[k]);
+            out_a[k] = round2(ta * c - tb * s, 12);
+            out_b[k] = round2(ta * s + tb * c, 12);
+        }
+        (out_a, out_b)
+    }
+
+    #[inline(always)]
+    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self) {
+        let mut out_a = [0i64; 4];
+        let mut out_b = [0i64; 4];
+        for k in 0..4 {
+            let (x, y) = (self[k], b[k]);
+            out_a[k] = (x + y).clamp(lo, hi);
+            out_b[k] = (x - y).clamp(lo, hi);
+        }
+        (out_a, out_b)
+    }
+}
+
 /// The butterfly rotation `B( a, b, angle, flip )`.
-fn bf(t: &mut [i32], a: usize, b: usize, angle: i32, flip: bool) {
-    let (ta, tb) = (i64::from(t[a]), i64::from(t[b]));
-    let x = ta * cos128(angle) - tb * sin128(angle);
-    let y = ta * sin128(angle) + tb * cos128(angle);
-    t[a] = round2(x, 12) as i32;
-    t[b] = round2(y, 12) as i32;
+#[inline(always)]
+fn bf<L: Lane>(t: &mut [L], a: usize, b: usize, angle: i32, flip: bool) {
+    let (ta, tb) = t[a].bf(t[b], cos128(angle), sin128(angle));
+    t[a] = ta;
+    t[b] = tb;
     if flip {
         t.swap(a, b);
     }
 }
 
 /// The Hadamard rotation `H( a, b, flip, r )`.
-fn hd(t: &mut [i32], a: usize, b: usize, flip: bool, r: u32) {
+#[inline(always)]
+fn hd<L: Lane>(t: &mut [L], a: usize, b: usize, flip: bool, r: u32) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
-    let (x, y) = (i64::from(t[a]), i64::from(t[b]));
     let (lo, hi) = (-(1i64 << (r - 1)), (1i64 << (r - 1)) - 1);
-    t[a] = (x + y).clamp(lo, hi) as i32;
-    t[b] = (x - y).clamp(lo, hi) as i32;
+    let (oa, ob) = t[a].hd(t[b], lo, hi);
+    t[a] = oa;
+    t[b] = ob;
 }
 
 /// The inverse DCT process on `t` of length `1 << n`.
-fn dct(t: &mut [i32], n: u32, r: u32) {
-    let copy: Vec<i32> = t.to_vec();
+fn dct<L: Lane>(t: &mut [L], n: u32, r: u32) {
+    let mut copy = [L::zero(); 64];
+    copy[..t.len()].copy_from_slice(t);
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[brev(n, i)];
     }
-    let b = |t: &mut [i32], a: usize, b: usize, angle: usize, flip: bool| {
-        bf(t, a, b, angle as i32, flip)
-    };
+    let b =
+        |t: &mut [L], a: usize, b: usize, angle: usize, flip: bool| bf(t, a, b, angle as i32, flip);
     if n == 6 {
         for i in 0..16 {
             b(t, 32 + i, 63 - i, 63 - 4 * brev(4, i), false);
@@ -244,15 +305,17 @@ fn dct(t: &mut [i32], n: u32, r: u32) {
 }
 
 fn adst_in_permute(t: &mut [i32]) {
-    let copy: Vec<i32> = t.to_vec();
     let n0 = t.len();
+    let mut copy = [0i32; 16];
+    copy[..n0].copy_from_slice(t);
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[if i & 1 == 1 { i - 1 } else { n0 - i - 1 }];
     }
 }
 
 fn adst_out_permute(t: &mut [i32], n: u32) {
-    let copy: Vec<i32> = t.to_vec();
+    let mut copy = [0i32; 16];
+    copy[..t.len()].copy_from_slice(t);
     for (i, v) in t.iter_mut().enumerate() {
         let a = (i >> 3) & 1;
         let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
@@ -465,26 +528,58 @@ pub(crate) fn inverse_2d_into(
             dst_row[j] = (round2(i64::from(v), row_shift) as i32).clamp(lo, hi);
         }
     }
-    for j in 0..w {
-        let col = &mut t[..h];
-        let mut all_zero = true;
-        for (i, v) in col.iter_mut().enumerate() {
-            let x = residual[i * w + j];
-            *v = x;
-            if x != 0 {
-                all_zero = false;
+    if col_kind == Kind::Dct && !lossless {
+        let mut col_x4 = [[0i64; 4]; 64];
+        for j in (0..w).step_by(4) {
+            let col = &mut col_x4[..h];
+            let mut all_zero = true;
+            for (i, dst) in col.iter_mut().enumerate() {
+                let r = &residual[i * w + j..][..4];
+                let v = [
+                    i64::from(r[0]),
+                    i64::from(r[1]),
+                    i64::from(r[2]),
+                    i64::from(r[3]),
+                ];
+                *dst = v;
+                if (v[0] | v[1] | v[2] | v[3]) != 0 {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                continue;
+            }
+            dct(col, log2h, col_range);
+            for (i, v) in col.iter().enumerate() {
+                let dst = &mut residual[i * w + j..][..4];
+                dst[0] = round2(v[0], col_shift) as i32;
+                dst[1] = round2(v[1], col_shift) as i32;
+                dst[2] = round2(v[2], col_shift) as i32;
+                dst[3] = round2(v[3], col_shift) as i32;
             }
         }
-        if all_zero {
-            continue;
-        }
-        if lossless {
-            wht(col, 0);
-        } else {
-            transform_1d(col, col_kind, log2h, col_range);
-        }
-        for (i, &v) in col.iter().enumerate() {
-            residual[i * w + j] = round2(i64::from(v), col_shift) as i32;
+    } else {
+        for j in 0..w {
+            let col = &mut t[..h];
+            let mut all_zero = true;
+            for (i, v) in col.iter_mut().enumerate() {
+                let x = residual[i * w + j];
+                *v = x;
+                if x != 0 {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                continue;
+            }
+            if lossless {
+                wht(col, 0);
+            } else {
+                transform_1d(col, col_kind, log2h, col_range);
+            }
+            for (i, &v) in col.iter().enumerate() {
+                residual[i * w + j] = round2(i64::from(v), col_shift) as i32;
+            }
         }
     }
 }
