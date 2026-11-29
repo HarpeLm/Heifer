@@ -33,8 +33,8 @@ anywhere Rust builds, with nothing to install.
   depth maps, HDR gain maps, conversion to sRGB.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
   lossless, 8 or 10 bits. Files are smaller than x265 `slow` at equal quality.
-- **AVIF.** AV1 decoding with intra and inter frames, layered images, every bit depth and chroma
-  format.
+- **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
+  and chroma format.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
 
 ## Install
@@ -108,7 +108,7 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
 |---|---|---|
 | Container | grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks | |
 | HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits, 4:0:0 to 4:4:4 | extended precision |
-| AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter | film grain, encoding |
+| AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain | quantizer matrices, encoding |
 | Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB ICC profiles to sRGB | non-RGB ICC input |
 | HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light | tone mapping |
 | Metadata | EXIF, XMP, ICC, IPTC, region annotations | writing IPTC |
