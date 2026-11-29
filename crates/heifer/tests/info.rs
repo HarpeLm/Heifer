@@ -354,7 +354,11 @@ fn read_info_describes_avif_files() {
                 "{name}"
             ),
             Err(heifer::Error::Unsupported(why)) => {
-                assert!(why.contains("intra block copy"), "{name}: {why}")
+                if cfg!(feature = "avif") {
+                    assert!(why.contains("intra block copy"), "{name}: {why}");
+                } else {
+                    assert!(why.contains("`avif` feature"), "{name}: {why}");
+                }
             }
             Err(e) => panic!("{name}: {e}"),
         }
