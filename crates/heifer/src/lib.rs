@@ -881,19 +881,22 @@ fn decode_all_images<S: Sample>(
 pub(crate) fn to_srgb_with_options<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
-    image: Image<S>,
+    mut image: Image<S>,
     options: &Options,
 ) -> Result<Image<S>, Error> {
     if let Some(icc) = file.icc_profile(id)? {
         return match icc::Profile::parse(icc) {
-            Ok(profile) => Ok(profile.to_srgb(&image)),
+            Ok(profile) => {
+                profile.to_srgb(&mut image);
+                Ok(image)
+            }
             Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
             Err(e) => Err(e),
         };
     }
     match nclx(file, id)? {
-        Some((primaries, transfer)) => match icc::from_primaries(&image, primaries, transfer) {
-            Ok(converted) => Ok(converted),
+        Some((primaries, transfer)) => match icc::from_primaries(&mut image, primaries, transfer) {
+            Ok(()) => Ok(image),
             Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
             Err(e) => Err(e),
         },
