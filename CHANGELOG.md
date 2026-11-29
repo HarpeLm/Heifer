@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+**New**
+
+- AV1 film grain: AVIF images that carry film grain parameters are decoded with their grain, as
+  dav1d and libaom show them (the synthesis of §7.18.3 of the AV1 specification), instead of
+  without it. Every sample matches dav1d on the 238 AV1 items of the av1-avif test set and on 120
+  files made with all sixteen of aomenc's grain test vectors and with grain tables for the AR lags
+  they do not use, at 8, 10 and 12 bits in 4:0:0, 4:2:0, 4:2:2 and 4:4:4. `heifer-av1-dec` applies
+  it to the pictures `Decoder::decode` and `decode_frame` return; reference frames keep the
+  picture without grain, as the specification requires.
+- The `image` crate integration also opens AVIF image sequences (`.avis`, `avis` brand), which
+  decode to their primary image.
+
 **Performance**
 
 - `decode_preview_rgba8` and `decode_reader_preview_rgba8` sum their samples in `u32` instead of
