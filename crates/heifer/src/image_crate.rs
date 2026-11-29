@@ -52,7 +52,7 @@ pub use encoder::HeifEncoder;
 #[cfg(not(feature = "avif"))]
 const EXTENSIONS: &[&str] = &["heic", "heif", "hif"];
 #[cfg(feature = "avif")]
-const EXTENSIONS: &[&str] = &["heic", "heif", "hif", "avif"];
+const EXTENSIONS: &[&str] = &["heic", "heif", "hif", "avif", "avis"];
 
 /// HEVC-based HEIF brands recognised from the file content (the `ftyp` major brand).
 const SIGNATURES: &[(&str, &[u8; 12])] = &[
@@ -62,10 +62,13 @@ const SIGNATURES: &[(&str, &[u8; 12])] = &[
     ("heic", b"\0\0\0\0ftypheis"),
     #[cfg(feature = "avif")]
     ("avif", b"\0\0\0\0ftypavif"),
+    // AVIF image sequences: the primary image decodes like an `.avif` file's.
+    #[cfg(feature = "avif")]
+    ("avif", b"\0\0\0\0ftypavis"),
 ];
 
-/// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions and
-/// for content detection of HEVC-coded HEIF files. Returns `false` if another decoder was
+/// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions (and
+/// `.avif` and `.avis` with the `avif` feature) and for content detection of these files. Returns `false` if another decoder was
 /// already registered for one of these extensions.
 ///
 /// After this call, `image::open`, `image::ImageReader` and `image::load_from_memory` decode
