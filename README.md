@@ -4,13 +4,14 @@
 
 <h1>Heifer — Pure-Rust HEIC/HEIF Decoder &amp; Encoder</h1>
 
-**Pure-Rust HEIC/HEIF (and `.heics`) decoder & encoder.**<br>
-`#![forbid(unsafe_code)]` · zero C/`libheif` dependency · WASM-ready · `image` crate support.
+**Pure-Rust HEIC/HEIF, AVIF & `.heics` decoder & encoder.**<br>
+`#![forbid(unsafe_code)]` · zero C/`libheif`/`dav1d` dependency · WASM-ready · `image` crate support.
 
 [![crates.io](https://img.shields.io/crates/v/heifer.svg)](https://crates.io/crates/heifer)
 [![docs.rs](https://img.shields.io/docsrs/heifer)](https://docs.rs/heifer)
 [![CI](https://github.com/HarpeLm/Heifer/actions/workflows/ci.yml/badge.svg)](https://github.com/HarpeLm/Heifer/actions/workflows/ci.yml)
 [![Fuzz](https://github.com/HarpeLm/Heifer/actions/workflows/fuzz.yml/badge.svg)](https://github.com/HarpeLm/Heifer/actions/workflows/fuzz.yml)
+[![Fuzz Hours](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/fuzz-stats.json)](https://github.com/HarpeLm/Heifer/actions/workflows/fuzz.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 **[▶ Try it in your browser](https://harpelm.github.io/Heifer/)** — drop a `.heic` photo or `.heics` image sequence to view or play it, or convert PNG/JPEG/GIF/APNG to HEIC/HEICS; everything runs locally in heifer compiled to WebAssembly.
@@ -66,6 +67,7 @@ APIs and fills in the diffs: **[docs/MIGRATION.md](docs/MIGRATION.md)**.
 - **Complete**: alpha, overlays, crop/rotation/mirror, 8–12 bit, EXIF/XMP/ICC metadata, colour
   management to sRGB (`decode_srgb`, from the ICC profile, `nclx`, or the HEVC VUI).
 - **Encoder**: writes HEIC photos and `.heics` sequences (P, B and hierarchical B-frames, TMVP, `auxl` alpha tracks) from RGB(A) pixels, in parallel tiles like iPhone photos, in 4:2:0, 4:2:2, 4:4:4 or lossless, 8 or 10 bits, with `EncodeSpeed` presets; checked with Apple's ImageIO and ffmpeg.
+- **AVIF**: pure-Rust AV1 image decoding (`heifer-av1-dec`, behind the default `avif` feature): 8/10/12-bit, 4:2:0 / 4:2:2 / 4:4:4 / monochrome, multi-threaded grid tiles, bounded previews, `clap`/`irot`/`imir` transforms, and `dav1d`-verified pixels.
 - **Portable**: optional [`image`](https://crates.io/crates/image) integration, and it compiles to WebAssembly (≈ 250 KB).
 
 ## <img src="docs/icons/code.svg" width="24" height="24" align="top"> Quick start
@@ -89,22 +91,21 @@ heifer info IMG_1234.heic                           # size, tiles, camera, auxil
 
 ```toml
 [dependencies]
-heifer = "0.8"
+heifer = "0.9"
 ```
 
-Decoding only? Turn off the default `encoder` feature: heifer then depends on its container and
-decoder crates and `thiserror`, nothing else.
+Decoding only? Turn off the default `encoder` feature (or use `default-features = false` for minimal HEVC/ISOBMFF decoding):
 
 ```toml
 [dependencies]
-heifer = { version = "0.8", default-features = false }
+heifer = { version = "0.9", default-features = false }
 ```
 
 **Drop-in `image` crate hook (5 lines, copy-paste ready)**:
 
 ```toml
 [dependencies]
-heifer = { version = "0.8", features = ["image"] }
+heifer = { version = "0.9", features = ["image"] }
 image  = "0.25"
 ```
 
@@ -349,9 +350,9 @@ the Range Extensions:
 
 ### Robustness
 
-Six [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets with HEIF/HEVC dictionaries run
-around the clock on GitHub Actions (5h15 sessions every 6 hours): full decoding, container parsing, HEVC decoding, a parallel-vs-sequential
-differential check, a CABAC round trip and an encode-then-decode round trip. Fuzzing already found and fixed a memory exhaustion bug.
+Eleven [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets with HEIF/HEVC dictionaries run
+around the clock on GitHub Actions (5h15 sessions every 6 hours, auto-updating the [fuzzing badge](docs/fuzz-stats.json)):
+`hevc`, `decode`, `parallel`, `container`, `cabac`, `encode`, `info`, `image_decoder`, `preview`, `gain_map`, and `av1`.
 
 The encoder reconstructs pictures with the decoder's own code, and its tests check that the decoder
 reproduces the encoder's reconstruction sample for sample.
@@ -406,20 +407,20 @@ reproducible with `python3 benchmarks/run.py`.
 
 ### Comparison: `heifer` vs `libheif-rs`, `heic-rs` and `heic`
 
-| | **`heifer`** | [`libheif-rs`](https://crates.io/crates/libheif-rs) (`libheif` C/C++) | [`heic-rs`](https://crates.io/crates/heic-rs) (`0.1.4`) | [`heic`](https://crates.io/crates/heic) (`0.1.6`) |
+| | **`heifer`** | [`libheif-rs`](https://crates.io/crates/libheif-rs) (`libheif` C/C++) | [`heic-rs`](https://crates.io/crates/heic-rs) (`0.1.5`) | [`heic`](https://crates.io/crates/heic) (`0.1.6`) |
 |---|---|---|---|---|
 | Implementation & safety | **100 % safe Rust (`#![forbid(unsafe_code)]`)** | C/C++ FFI (`libheif` + `libde265` / `x265`) | Pure Rust | Pure Rust |
 | C toolchain / `wasm32-unknown-unknown` | **None · builds to WASM** | Requires C/C++ `libheif` · no `wasm32-unknown-unknown` | None | None |
 | License | **MIT OR Apache-2.0** | `LGPL-3.0` (`libheif`) / `GPL-2.0+` (`x265`) | MIT OR Apache-2.0 | `AGPL-3.0` or commercial |
-| Scope | **HEIC decode + encode + `.heics` sequences + `unci`** | HEIC + AVIF / VVC / AVC / JPEG-in-HEIF | HEIC decode only | HEIC decode only |
+| Scope | **HEIC decode + encode + `.heics` + `unci` + AVIF decode** | HEIC + AVIF / VVC / AVC / JPEG-in-HEIF | HEIC decode only | HEIC decode only |
 | `image` crate (`ImageDecoder` / `ImageEncoder` / hooks) | **✓** | ✓ | – | – |
 | Real test files decoded (of 55) | **52** (all valid files) | 52 | 43 (no 4:4:4 or `unci`) | 43 (refuses 200 MP; no `unci`) |
-| Colours vs Apple (13-file suite, median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB (4 real photos) | 43.9 / 26.4 dB | 47.0 / 32.6 dB |
+| Colours vs Apple (13-file suite, median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB (4 real photos) | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
 | Apple + ISO 21496-1 HDR gain maps | **✓** (decode + encode) | ✓ | – | extraction only |
-| Decode speed, 12 MP iPhone photo | **83 ms** (1 thread) · **85 ms** (`→ PNG`, multi-core) | `378 ms` (`heif-convert → PNG`) | 108 ms (1 thread) | 174 ms (1 thread) |
+| Decode speed, 12 MP iPhone photo | **83 ms** (1 thread) · **15 ms** (10 threads) | `378 ms` (`heif-convert → PNG`) | 107 ms (1 thread) · 19 ms (10t) | 176 ms (1 thread) |
 | Encoding size vs `libheif` (`x265`, equal PSNR) | **reference** (`-2.7%` vs `x265 slow`) | +20.5% larger on `photo12.png` | – | – |
 
-`heifer` focuses on HEVC-coded HEIF (and ISO/IEC 23001-17 `unci`); choose `libheif-rs` only if you need AVIF, VVC, AVC or JPEG-in-HEIF inside the same library.
+`heifer` covers HEVC-coded HEIF, ISO/IEC 23001-17 `unci`, and AVIF (`av01`) in 100% safe Rust; choose `libheif-rs` only if you need VVC, AVC, AVIF encoding or JPEG-in-HEIF inside the same library.
 
 ## Migrating from `libheif-rs`
 
@@ -427,7 +428,7 @@ Replace `libheif-rs` in `Cargo.toml` and drop all C build / `pkg-config` depende
 
 ```toml
 # Cargo.toml
-heifer = { version = "0.8", features = ["image"] }   # or default features without `image`
+heifer = { version = "0.9", features = ["image"] }   # or default features without `image`
 ```
 
 ```rust
@@ -480,11 +481,12 @@ See **[docs/MIGRATION.md](docs/MIGRATION.md)** for the full side-by-side guide, 
 ### Crates
 
 ```text
-heifer-cli           the `heifer` command: conversions to and from HEIC
-heifer               decode(), encode(), read_metadata(), image crate integration
-├── heifer-isobmff   HEIF container: reading and writing of boxes, items, properties, grids
+heifer-cli           the `heifer` command: conversions to and from HEIC / AVIF
+heifer               decode(), encode(), read_info(), read_metadata(), image crate integration
+├── heifer-isobmff   HEIF/AVIF container: reading and writing of boxes, items, properties, grids
 ├── heifer-hevc-dec  HEVC decoder: CABAC, intra prediction, transforms, deblocking, SAO
-└── heifer-hevc-enc  HEVC intra encoder: mode decisions, transforms, CABAC
+├── heifer-hevc-enc  HEVC intra encoder: mode decisions, transforms, CABAC
+└── heifer-av1-dec   AV1 decoder: OBUs, CDF entropy coding, intra/inter/CDEF/loop restoration
 ```
 
 The lower-level crates can be used directly, for example to extract an HEVC stream:
@@ -534,7 +536,8 @@ may not.
 - [x] **0.5**: image sequences with P and B frames in display order, as `image` animations and GIF/APNG in the CLI
 - [x] **0.6**: B-frame `.heics` encoding (`ctts`, GOP reordering), `auxl` alpha tracks, sequence size targets and keyframe intervals
 - [x] **0.7**: hierarchical B-frames, TMVP, per-slice QP offsets, `EncodeSpeed` presets, 4:2:2 / 4:4:4 / lossless & 10-bit `.heics`, `ctts` v0 + `edts`/`elst`, full `.heics` CLI support
-- [ ] **Next**: header-only `read_info` / `read_info_reader`, lazy limit-enforcing `HeifDecoder`, `#[non_exhaustive]` pre-1.0 API hardening, differential fuzz targets (`info`, `image_decoder`), and further single-thread decoding optimizations
+- [x] **0.8**: header-only `read_info` / `read_info_reader`, lazy limit-enforcing `HeifDecoder`, `#[non_exhaustive]` pre-1.0 API hardening, differential fuzz targets (`info`, `image_decoder`, `preview`, `gain_map`)
+- [x] **0.9**: pure-Rust AV1 decoder (`heifer-av1-dec`, `avif` feature) wired into `heifer` with multi-threaded grid decoding, bounded previews, `clap`/`irot`/`imir`, `image` crate support, and `dav1d`-verified pixels
 
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
@@ -587,8 +590,8 @@ cargo build --release -p heifer-hevc-dec --example decode
 **Releasing** — bump the version, update the CHANGELOG, push `main`, then tag:
 
 ```sh
-git tag -a v0.8.0 -m "0.8.0 — what changed"
-git push origin v0.8.0
+git tag -a v0.9.0 -m "0.9.0 — what changed"
+git push origin v0.9.0
 ```
 
 The `Release` workflow creates the GitHub release, with the annotation as title and the matching
