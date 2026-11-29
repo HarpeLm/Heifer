@@ -223,3 +223,64 @@ fn avif_grid_supports_multithread_and_bounded_preview() {
     let expected = reference_downscale(&full_srgb, preview.width, preview.height);
     assert_eq!(preview.data, expected.data);
 }
+
+#[cfg(feature = "encoder")]
+fn encoded_grid(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        for x in 0..width {
+            rgba.extend_from_slice(&pixel(x, y));
+        }
+    }
+    heifer::encode_rgba8(width, height, &rgba, &heifer::EncodeOptions::new()).unwrap()
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn grid_preview_matches_u64_reference_at_many_sizes() {
+    // 3 × 2 tiles of 512×512, the last column and row cut short.
+    let bytes = encoded_grid(1201, 777, |x, y| {
+        [(x * 7 + y) as u8, (x ^ y) as u8, (y * 3) as u8, 255]
+    });
+    let full = decode_rgba8(&bytes, &Options::new()).unwrap();
+    assert_eq!((full.width, full.height), (1201, 777));
+    for (max_w, max_h) in [
+        (1, 1),
+        (3, 3),
+        (97, 61),
+        (320, 320),
+        (600, 600),
+        (1200, 1200),
+    ] {
+        // A limit just under the full image makes the whole-image fallback fail, so the grid
+        // path runs.
+        let tile_limit = Options::new().with_max_pixels(1201 * 777 - 1);
+        let opts = PreviewOptions::new(max_w, max_h)
+            .with_to_srgb(false)
+            .with_decode_options(tile_limit);
+        for opts in [
+            opts,
+            opts.with_decode_options(tile_limit.with_max_threads(1)),
+        ] {
+            let preview = decode_preview_rgba8(&bytes, &opts).unwrap();
+            let expected = reference_downscale(&full, preview.width, preview.height);
+            assert!(preview.data == expected.data, "{max_w}x{max_h}");
+        }
+    }
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn grid_preview_uses_u64_sums_where_u32_would_overflow() {
+    // 4105 × 4104 = 16,846,920 pixels averaged into one: their 8-bit sums exceed `u32::MAX`.
+    let bytes = encoded_grid(4105, 4104, |_, _| [255, 255, 255, 255]);
+    let full = decode_rgba8(&bytes, &Options::new()).unwrap();
+    for (max_w, max_h) in [(1, 1), (2, 1)] {
+        let opts = PreviewOptions::new(max_w, max_h)
+            .with_to_srgb(false)
+            .with_decode_options(Options::new().with_max_pixels(512 * 512));
+        let preview = decode_preview_rgba8(&bytes, &opts).unwrap();
+        let expected = reference_downscale(&full, preview.width, preview.height);
+        assert_eq!(preview.data, expected.data, "{max_w}x{max_h}");
+    }
+}

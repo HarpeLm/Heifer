@@ -7,6 +7,7 @@
 //! tile size plus the preview rather than the full canvas — ideal for WebAssembly, photo
 //! galleries, and upload servers.
 
+use std::ops::AddAssign;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -174,38 +175,91 @@ pub(crate) fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> 
     }
 }
 
+/// Integer type of the channel sums in [`Accum`]: `u32` when it cannot overflow, `u64` otherwise.
+trait AccumSum: Copy + Default + From<u8> + AddAssign + Into<u64> {}
+impl AccumSum for u32 {}
+impl AccumSum for u64 {}
+
 #[derive(Clone, Copy, Default)]
-struct Accum {
-    r: u64,
-    g: u64,
-    b: u64,
-    a: u64,
-    count: u64,
+struct Accum<S> {
+    r: S,
+    g: S,
+    b: S,
+    a: S,
+    count: S,
 }
 
-impl Accum {
+impl<S: AccumSum> Accum<S> {
     #[inline]
     fn add(&mut self, px: &[u8]) {
-        self.r += u64::from(px[0]);
-        self.g += u64::from(px[1]);
-        self.b += u64::from(px[2]);
-        self.a += u64::from(px[3]);
-        self.count += 1;
+        self.r += S::from(px[0]);
+        self.g += S::from(px[1]);
+        self.b += S::from(px[2]);
+        self.a += S::from(px[3]);
+        self.count += S::from(1);
     }
 
     #[inline]
     fn finish(self) -> [u8; 4] {
-        if self.count == 0 {
+        let count: u64 = self.count.into();
+        if count == 0 {
             return [0, 0, 0, 255];
         }
-        let half = self.count / 2;
+        let half = count / 2;
         [
-            ((self.r + half) / self.count) as u8,
-            ((self.g + half) / self.count) as u8,
-            ((self.b + half) / self.count) as u8,
-            ((self.a + half) / self.count) as u8,
+            ((self.r.into() + half) / count) as u8,
+            ((self.g.into() + half) / count) as u8,
+            ((self.b.into() + half) / count) as u8,
+            ((self.a.into() + half) / count) as u8,
         ]
     }
+}
+
+/// Most 8-bit samples a `u32` sum can hold: 16,843,009.
+const MAX_U32_SAMPLES: u64 = (u32::MAX / 255) as u64;
+
+/// The preview accumulator, with `u32` sums (20 B per output pixel) unless one output pixel may
+/// average more than [`MAX_U32_SAMPLES`] source pixels, which only happens for tiny previews of
+/// huge canvases.
+enum Accums {
+    U32(Vec<Accum<u32>>),
+    U64(Vec<Accum<u64>>),
+}
+
+impl Accums {
+    /// Accumulator for averaging `src_w × src_h` pixels into `dst_w × dst_h`, with source
+    /// column `x` going to `x * dst_w / src_w` (and rows alike). An output column then gets at
+    /// most `ceil(src_w / dst_w)` source columns, so an output pixel at most
+    /// `ceil(src_w / dst_w) * ceil(src_h / dst_h)` source pixels.
+    fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Self {
+        let len = dst_w as usize * dst_h as usize;
+        let per_pixel =
+            u64::from(src_w.div_ceil(dst_w.max(1))) * u64::from(src_h.div_ceil(dst_h.max(1)));
+        if per_pixel <= MAX_U32_SAMPLES {
+            Self::U32(vec![Accum::default(); len])
+        } else {
+            Self::U64(vec![Accum::default(); len])
+        }
+    }
+}
+
+/// Runs `$body` with `$a` bound to the accumulator vector of either width, monomorphizing the
+/// body once per sum type so that the per-pixel loops never branch on it.
+macro_rules! with_accums {
+    ($accums:expr, $a:ident => $body:expr) => {
+        match $accums {
+            Accums::U32($a) => $body,
+            Accums::U64($a) => $body,
+        }
+    };
+}
+
+fn accum_to_rgba8<S: AccumSum>(accum: Vec<Accum<S>>) -> Vec<u8> {
+    let mut data = Vec::with_capacity(accum.len() * 4);
+    for a in accum {
+        data.extend_from_slice(&a.finish());
+    }
+    data
 }
 
 fn try_decode_grid_preview(
@@ -301,7 +355,7 @@ fn try_decode_grid_preview(
         }
     }
 
-    let mut accum = vec![Accum::default(); dst_w as usize * dst_h as usize];
+    let mut accum = Accums::new(out_w, out_h, dst_w, dst_h);
     let threads = options.decode.threads();
 
     if threads <= 1 || visible.len() <= 1 {
@@ -332,7 +386,7 @@ fn try_decode_grid_preview(
                 src_h,
                 &mut ws.color,
             );
-            accumulate_tile(
+            with_accums!(&mut accum, a => accumulate_tile(
                 &ws.tile_rgba,
                 src_w as u32,
                 work.tx0,
@@ -348,8 +402,8 @@ fn try_decode_grid_preview(
                 dst_w,
                 dst_h,
                 xform,
-                &mut accum,
-            );
+                a,
+            ));
         }
     } else {
         let worker_count = threads.min(visible.len());
@@ -419,7 +473,7 @@ fn try_decode_grid_preview(
                     Ok((idx, src_w, tile_rgba)) => {
                         if first_err.is_none() {
                             let work = &visible_ref[idx];
-                            accumulate_tile(
+                            with_accums!(&mut accum, a => accumulate_tile(
                                 &tile_rgba,
                                 src_w as u32,
                                 work.tx0,
@@ -435,8 +489,8 @@ fn try_decode_grid_preview(
                                 dst_w,
                                 dst_h,
                                 xform,
-                                &mut accum,
-                            );
+                                a,
+                            ));
                         }
                     }
                     Err(e) => {
@@ -454,10 +508,7 @@ fn try_decode_grid_preview(
         })?;
     }
 
-    let mut data = Vec::with_capacity(dst_w as usize * dst_h as usize * 4);
-    for a in accum {
-        data.extend_from_slice(&a.finish());
-    }
+    let data = with_accums!(accum, a => accum_to_rgba8(a));
     Ok(Some(Image {
         width: dst_w,
         height: dst_h,
@@ -468,7 +519,7 @@ fn try_decode_grid_preview(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_tile(
+fn accumulate_tile<S: AccumSum>(
     tile_rgba: &[u8],
     tw: u32,
     tx0: u32,
@@ -484,7 +535,7 @@ fn accumulate_tile(
     dst_w: u32,
     dst_h: u32,
     xform: GridTransform,
-    accum: &mut [Accum],
+    accum: &mut [Accum<S>],
 ) {
     let tw_usize = tw as usize;
     let dst_w_usize = dst_w as usize;
@@ -510,7 +561,18 @@ fn accumulate_tile(
 /// Area-averaging downscale of an 8-bit RGBA image to `dst_w × dst_h` (`dst_w <= src.width`,
 /// `dst_h <= src.height`).
 pub(crate) fn downscale_rgba8(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<u8> {
-    let mut accum = vec![Accum::default(); dst_w as usize * dst_h as usize];
+    let mut accum = Accums::new(src.width, src.height, dst_w, dst_h);
+    with_accums!(&mut accum, a => downscale_into(src, dst_w, dst_h, a));
+    Image {
+        width: dst_w,
+        height: dst_h,
+        bit_depth: 8,
+        has_alpha: src.has_alpha,
+        data: with_accums!(accum, a => accum_to_rgba8(a)),
+    }
+}
+
+fn downscale_into<S: AccumSum>(src: &Image<u8>, dst_w: u32, dst_h: u32, accum: &mut [Accum<S>]) {
     let src_w = src.width as usize;
     let dst_w_usize = dst_w as usize;
     let (sw64, sh64) = (u64::from(src.width), u64::from(src.height));
@@ -526,16 +588,98 @@ pub(crate) fn downscale_rgba8(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<
             accum[dst_row + ox].add(&src.data[s..s + 4]);
         }
     }
+}
 
-    let mut data = Vec::with_capacity(dst_w as usize * dst_h as usize * 4);
-    for a in accum {
-        data.extend_from_slice(&a.finish());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The accumulation before `Accum` was generic: `u64` sums for every output pixel.
+    fn downscale_u64_reference(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Vec<u8> {
+        let mut accum = vec![Accum::<u64>::default(); dst_w as usize * dst_h as usize];
+        downscale_into(src, dst_w, dst_h, &mut accum);
+        accum_to_rgba8(accum)
     }
-    Image {
-        width: dst_w,
-        height: dst_h,
-        bit_depth: 8,
-        has_alpha: src.has_alpha,
-        data,
+
+    fn pattern(width: u32, height: u32) -> Image<u8> {
+        let mut state = 0x9e37_79b9_u32;
+        let data = (0..width as usize * height as usize * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 24) as u8
+            })
+            .collect();
+        Image {
+            width,
+            height,
+            bit_depth: 8,
+            has_alpha: true,
+            data,
+        }
+    }
+
+    #[test]
+    fn accums_use_u32_sums_while_they_cannot_overflow() {
+        let narrow = |w, h, dw, dh| matches!(Accums::new(w, h, dw, dh), Accums::U32(_));
+        assert_eq!(MAX_U32_SAMPLES * 255, u64::from(u32::MAX));
+        assert!(narrow(16_843_009, 1, 1, 1));
+        assert!(!narrow(16_843_010, 1, 1, 1));
+        assert!(narrow(4104, 4104, 1, 1));
+        assert!(!narrow(4105, 4104, 1, 1));
+        // ceil(8209 / 2) = 4105 source columns can reach one output column.
+        assert!(narrow(8207, 4104, 2, 1));
+        assert!(!narrow(8209, 4104, 2, 1));
+        // A 12 MP photo fitted to 2880×2160, and the default 2^28 canvas fitted to 16×16.
+        assert!(narrow(4032, 3024, 2880, 2160));
+        assert!(narrow(1 << 14, 1 << 14, 16, 16));
+        assert!(!narrow(1 << 14, 1 << 14, 3, 3));
+    }
+
+    #[test]
+    fn u32_downscale_is_byte_identical_to_u64() {
+        let src = pattern(257, 131);
+        for (dst_w, dst_h) in [
+            (1, 1),
+            (2, 1),
+            (7, 3),
+            (64, 33),
+            (100, 51),
+            (256, 130),
+            (257, 131),
+        ] {
+            assert!(matches!(
+                Accums::new(src.width, src.height, dst_w, dst_h),
+                Accums::U32(_)
+            ));
+            let mut narrow = vec![Accum::<u32>::default(); dst_w as usize * dst_h as usize];
+            downscale_into(&src, dst_w, dst_h, &mut narrow);
+            let expected = downscale_u64_reference(&src, dst_w, dst_h);
+            assert!(accum_to_rgba8(narrow) == expected, "{dst_w}x{dst_h}");
+            let scaled = downscale_rgba8(&src, dst_w, dst_h);
+            assert!(scaled.data == expected, "{dst_w}x{dst_h}");
+            assert_eq!((scaled.width, scaled.height), (dst_w, dst_h));
+            assert!(scaled.has_alpha);
+        }
+    }
+
+    #[test]
+    fn downscale_uses_u64_sums_where_u32_would_overflow() {
+        // 4105 × 4104 = 16,846,920 pixels into one: 255 times that exceeds `u32::MAX`.
+        let (width, height) = (4105, 4104);
+        let src = Image {
+            width,
+            height,
+            bit_depth: 8,
+            has_alpha: true,
+            data: [255, 128, 1, 254].repeat(width as usize * height as usize),
+        };
+        assert!(matches!(Accums::new(width, height, 1, 1), Accums::U64(_)));
+        assert_eq!(downscale_rgba8(&src, 1, 1).data, [255, 128, 1, 254]);
+        assert_eq!(
+            downscale_rgba8(&src, 2, 1).data,
+            [255, 128, 1, 254].repeat(2)
+        );
     }
 }
