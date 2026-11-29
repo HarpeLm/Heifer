@@ -345,3 +345,53 @@ fn inter_10() {
 fn inter_yuv444() {
     check_sequence("inter_yuv444");
 }
+
+#[test]
+fn grain_restricted() {
+    check("grain_restricted");
+}
+
+#[test]
+fn grain_shift_10() {
+    check("grain_shift_10");
+}
+
+#[test]
+fn grain_shift_yuv444() {
+    check("grain_shift_yuv444");
+}
+
+#[test]
+fn grain_chroma_from_luma() {
+    check("grain_chroma_from_luma");
+}
+
+#[test]
+fn grain_monochrome() {
+    check("grain_monochrome");
+}
+
+#[test]
+fn grain_yuv422() {
+    check("grain_yuv422");
+}
+
+#[test]
+fn grain_12() {
+    check("grain_12");
+}
+
+#[test]
+fn grain_lag0() {
+    check("grain_lag0");
+}
+
+#[test]
+fn grain_lag1_yuv444() {
+    check("grain_lag1_yuv444");
+}
+
+#[test]
+fn grain_inter() {
+    check_sequence("grain_inter");
+}
