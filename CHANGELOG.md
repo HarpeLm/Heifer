@@ -11,6 +11,11 @@
   they do not use, at 8, 10 and 12 bits in 4:0:0, 4:2:0, 4:2:2 and 4:4:4. `heifer-av1-dec` applies
   it to the pictures `Decoder::decode` and `decode_frame` return; reference frames keep the
   picture without grain, as the specification requires.
+- AV1 quantizer matrices (§7.12.3): AVIF images encoded with them, which recent libaom and
+  avifenc versions do by default, are decoded instead of rejected as unsupported. They match
+  dav1d on 96 film grain files encoded with avifenc's default matrices, and aomdec on 11 new
+  streams covering different levels per plane, identity transforms, lossless blocks, 4:0:0,
+  4:4:4, 10 bits and inter frames.
 - The `image` crate integration also opens AVIF image sequences (`.avis`, `avis` brand), which
   decode to their primary image.
 
