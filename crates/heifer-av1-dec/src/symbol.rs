@@ -46,18 +46,20 @@ impl<'a> SymbolDecoder<'a> {
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<usize, Error> {
         let n = cdf.len() - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
+        let r8 = self.range >> 8;
         let mut cur = self.range;
         let mut prev;
         let mut symbol = 0;
+        let mut min_prob = EC_MIN_PROB * (n - 1) as u32;
         loop {
             prev = cur;
             let f = (1 << 15) - u32::from(cdf[symbol]);
-            cur = (((self.range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (n - symbol - 1) as u32;
+            cur = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + min_prob;
             if self.value >= cur {
                 break;
             }
             symbol += 1;
+            min_prob = min_prob.saturating_sub(EC_MIN_PROB);
         }
         self.range = prev - cur;
         self.value -= cur;
@@ -84,6 +86,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// `read_literal(n)`: an `n`-bit unsigned value, most significant bit first.
+    #[inline]
     pub fn read_literal(&mut self, n: u32) -> Result<u32, Error> {
         let mut x = 0;
         for _ in 0..n {
@@ -119,16 +122,12 @@ fn adapt(cdf: &mut [u16], symbol: usize) {
     let n = cdf.len() - 1;
     let count = cdf[n];
     let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + (n.ilog2()).min(2);
-    let mut tmp = 0u16;
-    for (i, p) in cdf[..n - 1].iter_mut().enumerate() {
-        if i == symbol {
-            tmp = 1 << 15;
-        }
-        if tmp < *p {
-            *p -= (*p - tmp) >> rate;
-        } else {
-            *p += (tmp - *p) >> rate;
-        }
+    let split = symbol.min(n - 1);
+    for p in &mut cdf[..split] {
+        *p -= *p >> rate;
+    }
+    for p in &mut cdf[split..n - 1] {
+        *p += ((1 << 15) - *p) >> rate;
     }
     cdf[n] += u16::from(count < 32);
 }
