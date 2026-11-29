@@ -4,9 +4,11 @@
 //! read by [`obu`] (OBUs), [`sequence`] (the sequence header), [`frame`] (frame headers),
 //! [`tile`] (tiles) and [`symbol`] (the symbol decoder); [`decode`] reconstructs frames, intra
 //! ones on their own with [`decode_frame`] and every frame of a stream, inter frames included,
-//! with a [`Decoder`]. Film grain is not applied.
+//! with a [`Decoder`]. Shown pictures carry their film grain (synthesis of
+//! §7.18.3).
 
 pub mod decode;
+mod film_grain;
 pub mod frame;
 pub mod obu;
 pub mod sequence;
