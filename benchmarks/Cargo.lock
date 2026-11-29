@@ -205,20 +205,28 @@ dependencies = [
 
 [[package]]
 name = "heic-rs"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8883c3bfa6b4ff19a40e52a6dc051c5612cbe21bf408fc6d4875e8dfd777cb66"
+checksum = "d49b15a89afa2dcb507a217880eb20df21aeadf04af40366a969f9b505a0c648"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "heifer"
-version = "0.7.3"
+version = "0.9.0"
 dependencies = [
+ "heifer-av1-dec",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "thiserror",
+]
+
+[[package]]
+name = "heifer-av1-dec"
+version = "0.9.0"
+dependencies = [
  "thiserror",
 ]
 
@@ -237,14 +245,14 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "0.7.3"
+version = "0.9.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "0.7.3"
+version = "0.9.0"
 dependencies = [
  "heifer-hevc-dec",
  "thiserror",
@@ -252,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-isobmff"
-version = "0.7.3"
+version = "0.9.0"
 dependencies = [
  "thiserror",
 ]
@@ -431,9 +439,9 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "still265"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cb424728deecbb07a70e83aa294880052b18458d3ffd808300b15f94d3f5bda"
+checksum = "d1413549e10b4489445d194b98d182b947488e469d96a90f39ee6e595b73a36c"
 dependencies = [
  "archmage 0.8.9",
  "safe_unaligned_simd",
