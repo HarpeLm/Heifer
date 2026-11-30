@@ -1198,11 +1198,13 @@ fn decode_av01<S: Sample>(
     id: ItemId,
     options: &Options,
 ) -> Result<Image<S>, Error> {
-    let alpha_aux = file
-        .referencing_items(id, b"auxl")
-        .iter()
-        .copied()
-        .find(|&aux| is_alpha_item(file, aux).unwrap_or(false));
+    let mut alpha_aux = None;
+    for aux in file.referencing_items(id, b"auxl") {
+        if is_alpha_item(file, aux)? {
+            alpha_aux = Some(aux);
+            break;
+        }
+    }
     let alpha_is_av01 = matches!(
         alpha_aux
             .and_then(|aux| file.item(aux).ok())
