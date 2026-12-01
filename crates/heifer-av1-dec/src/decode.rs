@@ -91,7 +91,7 @@ pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
         return Err(Error::Unsupported("inter frames"));
     }
     Ok(with_grain(
-        decode_coded(frame, &Default::default())?.picture,
+        decode_coded(frame, &Default::default(), 1)?.picture,
         frame,
     ))
 }
@@ -113,12 +113,25 @@ fn with_grain(mut picture: Picture, frame: &CodedFrame<'_>) -> Picture {
 #[derive(Default)]
 pub struct Decoder {
     slots: [Option<Arc<RefFrame>>; 8],
+    /// Threads the tiles and loop filters run on; 0 like 1.
+    threads: usize,
 }
 
 impl Decoder {
-    /// A decoder with empty reference slots.
+    /// A decoder with empty reference slots, on one thread.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decodes tiles and runs the loop filters on up to `threads` threads; `0` uses all available cores. The
+    /// pictures are the same with any number of threads.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = if threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            threads
+        };
+        self
     }
 
     /// Decodes `frame`, one of the frames of [`frames`](crate::frames) in order, and returns its
@@ -130,7 +143,7 @@ impl Decoder {
             Some(idx) => self.slots[usize::from(idx)]
                 .clone()
                 .ok_or(Error::Invalid("shows an empty reference slot"))?,
-            None => Arc::new(decode_coded(frame, &self.slots)?),
+            None => Arc::new(decode_coded(frame, &self.slots, self.threads.max(1))?),
         };
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if fh.refresh_frame_flags >> i & 1 == 1 {
@@ -172,6 +185,7 @@ struct RefFrame {
 fn decode_coded(
     frame: &CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
+    threads: usize,
 ) -> Result<RefFrame, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if fh.upscaled_width != fh.frame_width {
@@ -209,25 +223,70 @@ fn decode_coded(
         if let Some(prev) = prev
             .filter(|r| fh.segmentation.enabled && r.mi_rows == f.mi_rows && r.mi_cols == f.mi_cols)
         {
-            f.prev_segment_ids = prev.segment_ids.clone();
+            f.prev_segment_ids = Arc::new(prev.segment_ids.clone());
         }
     }
     if fh.use_ref_frame_mvs {
         f.motion_field_estimation();
     }
     let mut saved = None;
-    for (num, tile) in frame.tiles.iter().enumerate() {
-        let cdfs = TileDecoder::new(&mut f, tile)?.decode()?;
+    let keep = |num: usize| {
         // The exit process for the symbol decoder keeps one tile's CDFs.
-        if num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf {
-            saved = Some(cdfs);
+        num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf
+    };
+    // Intra block copy reads the frame at absolute positions: such frames stay on one thread.
+    if threads > 1 && frame.tiles.len() > 1 && !fh.allow_intrabc {
+        let per = frame.tiles.len().div_ceil(threads);
+        let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
+        let template = &f;
+        filter::run(
+            frame
+                .tiles
+                .chunks(per)
+                .zip(results.chunks_mut(per))
+                .collect(),
+            |(tiles, out)| {
+                for (tile, slot) in tiles.iter().zip(out) {
+                    *slot = Some(template.decode_tile(tile));
+                }
+            },
+        );
+        for (num, result) in results.into_iter().enumerate() {
+            let (tile, cdfs) = result.expect("every tile is decoded")?;
+            f.merge(&tile);
+            if keep(num) {
+                saved = Some(cdfs);
+            }
+        }
+    } else {
+        for (num, tile) in frame.tiles.iter().enumerate() {
+            let cdfs = TileDecoder::new(&mut f, tile)?.decode()?;
+            if keep(num) {
+                saved = Some(cdfs);
+            }
         }
     }
     if let Some(cdfs) = saved {
         f.cdfs = cdfs; // frame_end_update_cdf()
     }
-    f.apply_filters();
+    f.apply_filters(threads);
     Ok(f.into_ref_frame())
+}
+
+/// Copies `rows` × `cols` of `src` to `dst`, each given as (stride, first row, first column).
+fn copy_rect<T: Copy>(
+    dst: &mut [T],
+    (dst_stride, dst_row, dst_col): (usize, usize, usize),
+    src: &[T],
+    (src_stride, src_row, src_col): (usize, usize, usize),
+    rows: &std::ops::Range<usize>,
+    cols: &std::ops::Range<usize>,
+) {
+    for row in rows.clone() {
+        let d = (row - dst_row) * dst_stride + cols.start - dst_col;
+        let s = (row - src_row) * src_stride + cols.start - src_col;
+        dst[d..d + cols.len()].copy_from_slice(&src[s..s + cols.len()]);
+    }
 }
 
 /// State shared by the tiles of a frame: the reconstructed planes and what blocks leave behind
@@ -243,6 +302,12 @@ struct FrameState<'h> {
     bit_depth: u32,
     mi_rows: usize,
     mi_cols: usize,
+    /// First unit the arrays and planes cover: not 0 in the state of one tile.
+    mi_row0: usize,
+    mi_col0: usize,
+    /// `MiRowEnd` and `MiColEnd` of the tile in the state of one tile, else `MiRows`, `MiCols`.
+    mi_row_end: usize,
+    mi_col_end: usize,
     /// Row stride of the per-unit arrays, which cover whole superblocks.
     mi_stride: usize,
     planes: Vec<Plane>,
@@ -265,9 +330,9 @@ struct FrameState<'h> {
     /// The reference frames, indexed by `LAST_FRAME`…`ALTREF_FRAME`.
     refs: [Option<Arc<RefFrame>>; 8],
     /// `PrevSegmentIds`: empty when they are all 0.
-    prev_segment_ids: Vec<u8>,
+    prev_segment_ids: Arc<Vec<u8>>,
     /// `MotionFieldMvs` per reference frame, `mi_cols >> 1` entries per row.
-    motion_field: Vec<Vec<[i32; 2]>>,
+    motion_field: Arc<Vec<Vec<[i32; 2]>>>,
     tx_types: Vec<u8>,
     /// `PaletteSizes` and `PaletteColors` for Y and U.
     palette_sizes: [Vec<u8>; 2],
@@ -294,9 +359,26 @@ struct LrUnit {
 
 impl<'h> FrameState<'h> {
     fn new(seq: &'h SequenceHeader, fh: &'h FrameHeader, cdfs: Box<Cdfs>) -> Self {
+        Self::with_area(
+            seq,
+            fh,
+            cdfs,
+            0..fh.mi_rows as usize,
+            0..fh.mi_cols as usize,
+        )
+    }
+
+    /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks.
+    fn with_area(
+        seq: &'h SequenceHeader,
+        fh: &'h FrameHeader,
+        cdfs: Box<Cdfs>,
+        area_rows: std::ops::Range<usize>,
+        area_cols: std::ops::Range<usize>,
+    ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
-        let mi_stride = mi_cols.next_multiple_of(32);
-        let rows = mi_rows.next_multiple_of(32);
+        let mi_stride = area_cols.len().next_multiple_of(32);
+        let rows = area_rows.len().next_multiple_of(32);
         let num_planes = if seq.color.monochrome { 1 } else { 3 };
         let (sub_x, sub_y) = (
             usize::from(seq.color.subsampling_x),
@@ -309,6 +391,8 @@ impl<'h> FrameState<'h> {
                 Plane {
                     data: vec![0; stride * ((rows * 4) >> sy)],
                     stride,
+                    x0: (area_cols.start * 4) >> sx,
+                    y0: (area_rows.start * 4) >> sy,
                 }
             })
             .collect();
@@ -323,6 +407,10 @@ impl<'h> FrameState<'h> {
             bit_depth: u32::from(seq.color.bit_depth),
             mi_rows,
             mi_cols,
+            mi_row0: area_rows.start,
+            mi_col0: area_cols.start,
+            mi_row_end: area_rows.end,
+            mi_col_end: area_cols.end,
             mi_stride,
             planes,
             y_modes: vec![0; units],
@@ -339,8 +427,8 @@ impl<'h> FrameState<'h> {
             comp_group_idxs: vec![0; units],
             compound_idxs: vec![0; units],
             refs: Default::default(),
-            prev_segment_ids: Vec::new(),
-            motion_field: Vec::new(),
+            prev_segment_ids: Arc::default(),
+            motion_field: Arc::default(),
             tx_types: vec![0; units],
             palette_sizes: [vec![0; units], vec![0; units]],
             palette_colors: [vec![[0; 8]; units], vec![[0; 8]; units]],
@@ -378,7 +466,99 @@ impl<'h> FrameState<'h> {
     }
 
     fn mi(&self, row: usize, col: usize) -> usize {
-        row * self.mi_stride + col
+        (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
+    }
+
+    /// Decodes a tile into a state of its own, for `merge()`.
+    fn decode_tile(&self, tile: &Tile<'h>) -> Result<(Self, Box<Cdfs>), Error> {
+        let info = &self.fh.tile_info;
+        let (row, col) = (tile.row as usize, tile.col as usize);
+        let at = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
+        let mut t = Self::with_area(
+            self.seq,
+            self.fh,
+            self.cdfs.clone(),
+            at(&info.mi_row_starts, row),
+            at(&info.mi_col_starts, col),
+        );
+        t.refs.clone_from(&self.refs);
+        t.prev_segment_ids = Arc::clone(&self.prev_segment_ids);
+        t.motion_field = Arc::clone(&self.motion_field);
+        let cdfs = TileDecoder::new(&mut t, tile)?.decode()?;
+        Ok((t, cdfs))
+    }
+
+    /// Copies what a tile decoded into its own state (`decode_tile()`) into the frame state.
+    fn merge(&mut self, t: &Self) {
+        // Nothing reads what blocks write past the frame.
+        let (rows, cols) = (t.mi_row0..t.mi_row_end, t.mi_col0..t.mi_col_end);
+        let (dst, src) = ((self.mi_stride, 0, 0), (t.mi_stride, t.mi_row0, t.mi_col0));
+        macro_rules! copy {
+            ($($field:ident $([$i:literal])?),*) => {$(
+                copy_rect(&mut self.$field$([$i])?, dst, &t.$field$([$i])?, src, &rows, &cols);
+            )*};
+        }
+        copy!(
+            y_modes,
+            uv_modes,
+            mi_sizes,
+            skips,
+            segment_ids,
+            tx_sizes,
+            is_inters,
+            skip_modes,
+            ref_frames,
+            mvs,
+            interp_filters,
+            comp_group_idxs,
+            compound_idxs,
+            tx_types,
+            palette_sizes[0],
+            palette_sizes[1],
+            palette_colors[0],
+            palette_colors[1],
+            delta_lfs
+        );
+        let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
+        for plane in 0..self.num_planes {
+            let (sx, sy) = self.sub(plane);
+            copy_rect(
+                &mut self.lf_tx_sizes[plane],
+                (self.mi_stride, 0, 0),
+                &t.lf_tx_sizes[plane],
+                (t.mi_stride, t.mi_row0 >> sy, t.mi_col0 >> sx),
+                &scaled(&rows, 1 << sy),
+                &scaled(&cols, 1 << sx),
+            );
+            let (out, p) = (&mut self.planes[plane], &t.planes[plane]);
+            copy_rect(
+                &mut out.data,
+                (out.stride, 0, 0),
+                &p.data,
+                (p.stride, p.y0, p.x0),
+                &((rows.start * 4) >> sy..(rows.end * 4) >> sy),
+                &((cols.start * 4) >> sx..(cols.end * 4) >> sx),
+            );
+            for (dst, src) in self.lr_units[plane].iter_mut().zip(&t.lr_units[plane]) {
+                // Each unit is read by the tile holding its top left superblock.
+                if src.kind != 0 {
+                    *dst = *src;
+                }
+            }
+        }
+        copy_rect(
+            &mut self.cdef_idx,
+            (self.mi_stride / 16, 0, 0),
+            &t.cdef_idx,
+            (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16),
+            &scaled(&rows, 16),
+            &scaled(&cols, 16),
+        );
+    }
+
+    /// Index in `cdef_idx` of a 64×64 block.
+    fn cdef_at(&self, row16: usize, col16: usize) -> usize {
+        (row16 - self.mi_row0 / 16) * (self.mi_stride / 16) + col16 - self.mi_col0 / 16
     }
 
     /// The motion field motion vector storage process (§7.19) and the frame state that the
@@ -407,7 +587,7 @@ impl<'h> FrameState<'h> {
             self.segment_ids = if self.prev_segment_ids.is_empty() {
                 vec![0; units]
             } else {
-                std::mem::take(&mut self.prev_segment_ids)
+                Arc::unwrap_or_clone(std::mem::take(&mut self.prev_segment_ids))
             };
         }
         let mut order_hints = fh.order_hints;
@@ -431,7 +611,7 @@ impl<'h> FrameState<'h> {
     /// The motion field estimation process (§7.9).
     fn motion_field_estimation(&mut self) {
         let (w8, h8) = (self.mi_cols >> 1, self.mi_rows >> 1);
-        self.motion_field = vec![vec![[INVALID_MV; 2]; w8 * h8]; 8];
+        self.motion_field = Arc::new(vec![vec![[INVALID_MV; 2]; w8 * h8]; 8]);
         let hints = self.fh.order_hints;
         let dist = |a: u32| relative_dist(self.seq, a, self.fh.order_hint);
         let last_alt = self.refs[1].as_ref().map_or(0, |r| r.order_hints[7]);
@@ -481,6 +661,7 @@ impl<'h> FrameState<'h> {
                 && v8 < base8 + 8 + max_off8;
             valid.then_some(v8 as usize)
         };
+        let motion_field = Arc::make_mut(&mut self.motion_field);
         for y8 in 0..h8 {
             for x8 in 0..w8 {
                 let i = (2 * y8 + 1) * rf.mi_stride + 2 * x8 + 1;
@@ -503,7 +684,7 @@ impl<'h> FrameState<'h> {
                 };
                 for dst in 1..8 {
                     let ref_to_dst = relative_dist(seq, cur, hints[dst]);
-                    self.motion_field[dst][py * w8 + px] = projection(mv, ref_to_dst, ref_offset);
+                    motion_field[dst][py * w8 + px] = projection(mv, ref_to_dst, ref_offset);
                 }
             }
         }
@@ -523,9 +704,11 @@ impl<'h> FrameState<'h> {
                     (self.sub_x, self.sub_y)
                 };
                 let (pw, ph) = ((w + sx) >> sx, (h + sy) >> sy);
-                (0..ph)
-                    .flat_map(|y| plane.data[y * plane.stride..][..pw].iter().copied())
-                    .collect()
+                let mut samples = Vec::with_capacity(pw * ph);
+                for row in plane.data.chunks(plane.stride).take(ph) {
+                    samples.extend_from_slice(&row[..pw]);
+                }
+                samples
             })
             .collect();
         Picture {
@@ -623,6 +806,8 @@ struct TileDecoder<'h, 'f> {
     block_decoded: [[[bool; 34]; 34]; 3],
     b: Block,
     quant: Vec<i32>,
+    /// The dequantized coefficients of the transform block being reconstructed.
+    dequant: Vec<i32>,
     residual: Vec<i32>,
     /// `ColorMapY` and `ColorMapUV`, 64 entries per row.
     color_maps: [Vec<u8>; 2],
@@ -761,7 +946,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         let info = &f.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let q = f.fh.quantization.base_q_idx;
-        let above = f.mi_stride + 32;
+        let above = f.mi_cols.next_multiple_of(32) + 32;
         let left = f.mi_rows.next_multiple_of(32) + 32;
         Ok(Self {
             sd: SymbolDecoder::new(tile.data, f.fh.disable_cdf_update)?,
@@ -782,6 +967,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             quant: vec![0; 1024],
+            dequant: vec![0; 1024],
             residual: vec![0; 64 * 64],
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
             above_seg_pred: vec![0; above],
@@ -838,7 +1024,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
     }
 
     fn clear_cdef(&mut self, r: usize, c: usize) {
-        let stride = self.f.mi_stride / 16;
         let n = if self.f.seq.use_128x128_superblock {
             2
         } else {
@@ -846,7 +1031,8 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         };
         for i in 0..n {
             for j in 0..n {
-                self.f.cdef_idx[((r >> 4) + i) * stride + (c >> 4) + j] = -1;
+                let at = self.f.cdef_at((r >> 4) + i, (c >> 4) + j);
+                self.f.cdef_idx[at] = -1;
             }
         }
     }
@@ -1635,14 +1821,14 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         if self.b.skip || fh.coded_lossless || !self.f.seq.enable_cdef || fh.allow_intrabc {
             return Ok(());
         }
-        let stride = self.f.mi_stride / 16;
         let (r, c) = (self.b.row >> 4, self.b.col >> 4);
-        if self.f.cdef_idx[r * stride + c] == -1 {
+        if self.f.cdef_idx[self.f.cdef_at(r, c)] == -1 {
             let idx = self.lit(u32::from(fh.cdef.bits))? as i8;
             let (w, h) = (self.b.bw4.div_ceil(16), self.b.bh4.div_ceil(16));
             for i in r..r + h {
                 for j in c..c + w {
-                    self.f.cdef_idx[i * stride + j] = idx;
+                    let at = self.f.cdef_at(i, j);
+                    self.f.cdef_idx[at] = idx;
                 }
             }
         }
@@ -2134,8 +2320,9 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             row[sub_col + 1..sub_col + 1 + step_x].fill(true);
         }
         let stride = self.f.mi_stride;
+        let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
         for i in 0..step_y {
-            let start = ((row >> sy) + i) * stride + (col >> sx);
+            let start = ((row >> sy) - row0 + i) * stride + (col >> sx) - col0;
             self.f.lf_tx_sizes[plane][start..start + step_x].fill(tx as u8);
         }
         Ok(())
@@ -2632,10 +2819,11 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         eob: usize,
     ) {
         let bd = self.f.bit_depth;
-        let dq_denom = match tx {
-            3 | 9 | 10 | 17 | 18 => 2,
-            4 | 11 | 12 => 4,
-            _ => 1,
+        // log2 of dqDenom, which divides a positive value.
+        let dq_shift = match tx {
+            3 | 9 | 10 | 17 | 18 => 1,
+            4 | 11 | 12 => 2,
+            _ => 0,
         };
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let (w, h) = (1usize << log2w, 1usize << log2h);
@@ -2669,7 +2857,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         if eob == 1 && !self.b.lossless && tx_type == 0 {
             let q0 = std::mem::take(&mut self.quant[0]);
             let dq = i64::from(q0) * dc_q;
-            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
+            let dq2 = ((dq.abs() & 0xFF_FFFF) >> dq_shift) * dq.signum();
             let mut dc = dq2.clamp(-limit, limit - 1);
             let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
             if log2w.abs_diff(log2h) == 1 {
@@ -2682,36 +2870,30 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             dc = round2(dc * 2896, 12);
             let dc = round2(dc, 4) as i32;
             let out = &mut self.f.planes[plane];
-            let stride = out.stride;
             for i in 0..h {
-                for px in &mut out.data[(y + i) * stride + x..][..w] {
+                let start = out.idx(x, y + i);
+                for px in &mut out.data[start..][..w] {
                     *px = (i32::from(*px) + dc).clamp(0, max) as u16;
                 }
             }
             return;
         }
-        let mut dequant = [0i32; 1024];
         let count = tw * th;
-        let q0 = self.quant[0];
-        for (pos, (dst, q_val)) in dequant[..count]
-            .iter_mut()
-            .zip(&mut self.quant[..count])
-            .enumerate()
-        {
-            let q = std::mem::take(q_val);
+        let dequant = &mut self.dequant[..count];
+        dequant.fill(0);
+        // Only the first eob positions of the scan hold coefficients.
+        for &pos in &scan(tx, tx_type)[..eob] {
+            let pos = usize::from(pos);
+            let q = std::mem::take(&mut self.quant[pos]);
             if q != 0 {
-                let dq = i64::from(q) * weighted(ac_q, pos);
-                let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
-                *dst = dq2.clamp(-limit, limit - 1) as i32;
+                let step = if pos == 0 { dc_q } else { weighted(ac_q, pos) };
+                let dq = i64::from(q) * step;
+                let dq2 = ((dq.abs() & 0xFF_FFFF) >> dq_shift) * dq.signum();
+                dequant[pos] = dq2.clamp(-limit, limit - 1) as i32;
             }
         }
-        if count > 0 && q0 != 0 {
-            let dq = i64::from(q0) * dc_q;
-            let dq2 = ((dq.abs() & 0xFF_FFFF) / dq_denom) * dq.signum();
-            dequant[0] = dq2.clamp(-limit, limit - 1) as i32;
-        }
         transform::inverse_2d_into(
-            &dequant[..count],
+            &self.dequant[..count],
             log2w,
             log2h,
             tx_type,
@@ -2723,11 +2905,11 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
         let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
         let out = &mut self.f.planes[plane];
-        let stride = out.stride;
         let res = &self.residual[..w * h];
         if !flip_ud && !flip_lr {
             for i in 0..h {
-                let row = &mut out.data[(y + i) * stride + x..][..w];
+                let start = out.idx(x, y + i);
+                let row = &mut out.data[start..][..w];
                 let res_row = &res[i * w..(i + 1) * w];
                 for j in 0..w {
                     row[j] = (i32::from(row[j]) + res_row[j]).clamp(0, max) as u16;
@@ -2736,7 +2918,8 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         } else {
             for i in 0..h {
                 let yy = if flip_ud { h - i - 1 } else { i };
-                let row = &mut out.data[(y + yy) * stride + x..][..w];
+                let start = out.idx(x, y + yy);
+                let row = &mut out.data[start..][..w];
                 let res_row = &res[i * w..(i + 1) * w];
                 if flip_lr {
                     for (dst, &r) in row.iter_mut().rev().zip(res_row) {
