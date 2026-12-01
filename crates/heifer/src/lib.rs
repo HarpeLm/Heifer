@@ -160,7 +160,7 @@ pub struct Options {
     /// [`decode_srgb_rgba8`], [`decode_reader_srgb_rgba8`], [`decode_all_srgb_rgba8`],
     /// [`decode_preview_rgba8`]) return the already-decoded image as coded instead of failing
     /// with [`Error::Unsupported`] if its ICC profile or `nclx` colour space cannot be converted
-    /// to sRGB (for example a non-RGB ICC profile). Defaults to `false`.
+    /// to sRGB (for example a CMYK ICC profile). Defaults to `false`.
     pub fallback_to_coded_color: bool,
 }
 
@@ -719,7 +719,7 @@ pub fn decode_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error>
 ///
 /// This is what a viewer without colour management expects. ICC profiles are read whether they
 /// are matrix/TRC or LUT-based (`A2B0`/`A2B1`, of type `lut8`, `lut16` or `lutAtoB`), as long as
-/// they describe an RGB input. PQ and HLG (HDR) images are tone-mapped for an SDR display: the
+/// they describe an RGB input, and grey profiles by their tone curve. PQ and HLG (HDR) images are tone-mapped for an SDR display: the
 /// highlights are compressed so that the brightest one reaches white, while shadows and mid-tones
 /// keep their level; use [`decode_hdr`] for the full range. Files in a colour space heifer cannot
 /// convert (another ICC input space) are refused with [`Error::Unsupported`].
@@ -758,7 +758,7 @@ pub fn decode_all_with_options(bytes: &[u8], options: &Options) -> Result<Vec<Im
 
 /// Like [`decode_all`], at 8 bits per sample and with the samples converted to sRGB, as
 /// [`decode_srgb_rgba8`] does for the primary image. A file in a colour space heifer cannot
-/// convert (an ICC profile that is not an RGB input profile) is refused with
+/// convert (an ICC profile that is neither an RGB nor a grey input profile) is refused with
 /// [`Error::Unsupported`].
 pub fn decode_all_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Vec<Image<u8>>, Error> {
     let file = HeifFile::parse(bytes)?;
