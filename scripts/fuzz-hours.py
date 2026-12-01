@@ -8,6 +8,10 @@ Usage (needs gh, authenticated):
     scripts/fuzz-hours.py <run-id>...           # what the Fuzz workflow does after each run
     scripts/fuzz-hours.py --reset <run-id>...   # recount from zero, e.g. every run:
     scripts/fuzz-hours.py --reset $(gh run list --workflow fuzz.yml --limit 1000 --json databaseId -q '.[].databaseId')
+
+Fuzzing done elsewhere (your machine, a VPS) is declared, not measured, and kept apart from CI:
+    scripts/fuzz-hours.py --add <target> <hours>   # e.g. --add hevc 8 after ./scripts/fuzz.sh 8h hevc
+The README sentence and badge count CI hours only; the table shows CI, local and total.
 """
 import json, pathlib, re, subprocess, sys
 from datetime import datetime
@@ -40,15 +44,29 @@ def run_hours(run_id):
     return hours
 
 
-def table(targets, total):
-    rows = [f"| `{t}` | {h:,.0f} |" for t, h in sorted(targets.items(), key=lambda kv: -kv[1])]
-    return "\n".join(["| Fuzz target | Hours |", "|---|---:|", *rows, f"| **Total** | **{total:,.0f}** |"])
+def table(ci, local):
+    names = sorted(set(ci) | set(local), key=lambda t: -(ci.get(t, 0) + local.get(t, 0)))
+    row = lambda name, c, l: f"| {name} | {c:,.0f} | {l:,.0f} | {c + l:,.0f} |"
+    rows = [row(f"`{t}`", ci.get(t, 0), local.get(t, 0)) for t in names]
+    c, l = sum(ci.values()), sum(local.values())
+    return "\n".join(["| Fuzz target | CI | Local | Total |", "|---|---:|---:|---:|", *rows,
+                      f"| **Total** | **{c:,.0f}** | **{l:,.0f}** | **{c + l:,.0f}** |"])
 
 
 def main(args):
+    data = json.loads(STATS.read_text())
+    local = data.setdefault("local", {})
+    if args[:1] == ["--add"]:
+        if len(args) != 3:
+            sys.exit("usage: fuzz-hours.py --add <target> <hours>")
+        target, hours = args[1], float(args[2])
+        known = set(data.get("targets", {})) | {p.stem for p in (ROOT / "fuzz/fuzz_targets").glob("*.rs")}
+        if target not in known or not 0 < hours <= 24 * 30:
+            sys.exit(f"unknown target or hours out of range (0, 720]: {target} {hours}")
+        local[target] = round(local.get(target, 0.0) + hours, 2)
+        args = []
     reset = "--reset" in args
     ids = [int(a) for a in args if a != "--reset"]
-    data = json.loads(STATS.read_text())
     if reset:
         data["targets"], data["runs"] = {}, []
     targets, done = data.setdefault("targets", {}), set(data.setdefault("runs", []))
@@ -65,7 +83,7 @@ def main(args):
     text = README.read_text()
     text = re.sub(r"\*\*[\d,]+\+ hours\*\* accumulated so far",
                   f"**{int(total):,}+ hours** accumulated so far", text)
-    text = re.sub(f"{START}.*?{END}", f"{START}\n{table(targets, total)}\n{END}", text, flags=re.S)
+    text = re.sub(f"{START}.*?{END}", f"{START}\n{table(targets, local)}\n{END}", text, flags=re.S)
     README.write_text(text)
     print(f"{len(done)} runs, {total:.0f} hours")
 
