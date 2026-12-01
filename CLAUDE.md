@@ -1,6 +1,6 @@
 # heifer
 
-Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBUTING.md`, `README.md`.
+Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBUTING.md`, `README.md`. Copy-paste commands: `COMMANDS.md`.
 
 ## Layout
 
