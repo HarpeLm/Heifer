@@ -112,6 +112,7 @@ use heifer_hevc_dec::recon::{CropWindow, Frame};
 use heifer_hevc_dec::sequence::SequenceDecoder;
 use heifer_isobmff::boxes::{ColorInfo, Property};
 use heifer_isobmff::{HeifFile, ItemId};
+use std::collections::HashMap;
 
 /// Errors produced while decoding or encoding a HEIF file.
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +143,8 @@ pub enum Error {
 /// Limits protecting against malicious files.
 pub(crate) const MAX_PIXELS: u64 = 1 << 28;
 const MAX_DEPTH: u32 = 4;
+/// Items one walk of a derived image may visit, repeats included: a 256×256 grid and change.
+const MAX_DERIVED_VISITS: u64 = 1 << 17;
 
 /// Decoding options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -453,9 +456,64 @@ fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// Rejects derived images whose full walk, repeats included, would visit more than
+/// [`MAX_DERIVED_VISITS`] items or decode more than four times `max_pixels`. `MAX_DEPTH` bounds
+/// only the depth: a `dimg` list may name one item 65535 times, at every level.
+fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<(), Error> {
+    let (visits, pixels) = derived_cost(file, id, 0, max_pixels, &mut HashMap::new())?;
+    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(4) {
+        return Err(Error::Invalid("derived image repeats its inputs too often"));
+    }
+    Ok(())
+}
+
+/// `(items visited, pixels decoded)` by a walk from `id`, memoized per item so that computing
+/// it stays linear in the number of references.
+fn derived_cost(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    depth: u32,
+    max_pixels: u64,
+    memo: &mut HashMap<ItemId, (u64, u64)>,
+) -> Result<(u64, u64), Error> {
+    if let Some(&cost) = memo.get(&id) {
+        return Ok(cost);
+    }
+    if depth > MAX_DEPTH {
+        return Err(Error::Invalid("derived images nested too deeply"));
+    }
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let inputs = file.referenced_items(id, b"dimg");
+    let (own, derived) = match &file.item(id)?.item_type.0 {
+        b"grid" => {
+            let grid = file.grid(id)?;
+            (area((grid.output_width, grid.output_height)), true)
+        }
+        b"iovl" => {
+            let header = parse_iovl_header(&file.item_data(id)?, inputs.len())?;
+            (area((header.width, header.height)), true)
+        }
+        b"iden" => (0, true),
+        // A coded picture's size comes from its SPS, capped by the decoder: `ispe` may lie.
+        _ => (file.image_size(id)?.map_or(0, area).min(max_pixels), false),
+    };
+    let mut cost = (1u64, own);
+    if derived {
+        for &input in inputs {
+            let (v, p) = derived_cost(file, input, depth + 1, max_pixels, memo)?;
+            cost = (cost.0.saturating_add(v), cost.1.saturating_add(p));
+        }
+    }
+    memo.insert(id, cost);
+    Ok(cost)
+}
+
 fn item_has_alpha(file: &HeifFile<'_>, id: ItemId, depth: u32) -> Result<bool, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
+    }
+    if depth == 0 {
+        check_derived_graph(file, id, MAX_PIXELS)?;
     }
     let item = file.item(id)?;
     if has_alpha_aux(file, id)? {
@@ -543,6 +601,9 @@ fn item_core_info(
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
+    if depth == 0 {
+        check_derived_graph(file, id, MAX_PIXELS)?;
+    }
     let item = file.item(id)?;
     let (mut w, mut h, bit_depth, mut has_alpha) = match &item.item_type.0 {
         b"hvc1" => hvc1_info(file, id)?,
@@ -627,6 +688,9 @@ fn item_core_info(
 /// Decodes the primary image of a HEIF/HEIC file, with its alpha channel if any, and applies
 /// the crop, rotation and mirror transforms stored in the file. Grid tiles are decoded in
 /// parallel on all available cores.
+///
+/// Samples are 16-bit whatever the bit depth. For 8-bit pictures, [`decode_rgba8`] writes
+/// half the bytes and is about 10% faster.
 pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
     decode_with_options(bytes, &Options::default())
 }
@@ -1016,6 +1080,9 @@ fn decode_item_with<S: Sample>(
 ) -> Result<Image<S>, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
+    }
+    if depth == 0 {
+        check_derived_graph(file, id, options.max_pixels())?;
     }
     let item = file.item(id)?;
     let mut alpha_id = None;
@@ -1725,6 +1792,11 @@ fn decode_grid_with_transform<S: Sample>(
     if tile_pixels == 0 || tile_pixels > options.max_pixels() {
         return Err(Error::Invalid("grid tile has an invalid size"));
     }
+    // Tile positions (column × tile width) are computed in u32 below.
+    let max = u64::from(u32::MAX);
+    if u64::from(columns) * u64::from(tw) > max || u64::from(rows) * u64::from(th) > max {
+        return Err(Error::Invalid("grid tiles span more than 2^32 samples"));
+    }
     // Plain tiles are converted straight into the canvas, without an intermediate image.
     let plain = first_tile.is_none()
         && tiles
@@ -2312,6 +2384,36 @@ fn clean_aperture<S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by review: 17 columns of 2^28 × 1 tiles overflowed the u32 tile position
+    /// (`c * tw`) on the transformed grid path, then panicked in `split_at_mut`.
+    #[test]
+    fn grid_tile_positions_beyond_u32_are_rejected() {
+        use heifer_isobmff::boxes::HevcConfig;
+        use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+        let config = HevcConfig {
+            profile_idc: 1,
+            level_idc: 90,
+            chroma_format: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            nal_length_size: 4,
+            nal_units: Vec::new(),
+        };
+        let mut writer = HeifWriter::new();
+        let tile = writer.add_image(&ImageSpec::new(1 << 28, 1, config, &[]));
+        let grid = writer.add_grid(1, 17, 100, 1, &[tile; 17], None, None);
+        writer.set_primary(grid);
+        let data = writer.finish();
+        let file = HeifFile::parse(&data).unwrap();
+        let xform = GridTransform {
+            flip_x: true,
+            ..GridTransform::default()
+        };
+        let result =
+            decode_grid_with_transform::<u16>(&file, grid, 0, &Options::default(), None, xform);
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    }
 
     #[test]
     fn grid_transform_matches_image_ops_over_d4() {
