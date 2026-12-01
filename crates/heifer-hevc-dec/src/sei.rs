@@ -133,7 +133,7 @@ pub fn parse_picture_hash(
         loop {
             let b = *rbsp.get(*i).ok_or(Error::UnexpectedEof)?;
             *i += 1;
-            v += usize::from(b);
+            v = usize::checked_add(v, usize::from(b)).ok_or(Error::UnexpectedEof)?;
             if b != 0xFF {
                 return Ok(v);
             }
@@ -143,7 +143,10 @@ pub fn parse_picture_hash(
     while i < rbsp.len() && rbsp[i] != 0x80 {
         let payload_type = read_var(&mut i)?;
         let size = read_var(&mut i)?;
-        let payload = rbsp.get(i..i + size).ok_or(Error::UnexpectedEof)?;
+        let payload = i
+            .checked_add(size)
+            .and_then(|end| rbsp.get(i..end))
+            .ok_or(Error::UnexpectedEof)?;
         i += size;
         if payload_type != 132 {
             continue;
@@ -241,6 +244,14 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_sei_payload_size_is_eof() {
+        // 0xFF bytes then a size: the payload runs past the end, an error and no panic.
+        let mut rbsp = vec![0x01, 0xFF, 0xFF, 0x10];
+        rbsp.push(0x80);
+        assert_eq!(parse_picture_hash(&rbsp, 3), Err(Error::UnexpectedEof));
+    }
 
     fn hex(d: [u8; 16]) -> String {
         d.iter().map(|b| format!("{b:02x}")).collect()
