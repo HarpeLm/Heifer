@@ -1,5 +1,6 @@
-//! Pure-Rust HEIC/HEIF (and `.heics`) decoder and encoder — `#![forbid(unsafe_code)]`, zero
-//! C/`libheif` dependency, WASM-ready, and optional [`image`](https://docs.rs/image) crate support.
+//! Pure-Rust HEIC, HEIF, AVIF, and `.heics`/`.avis` decoder and HEIC/`.heics` encoder —
+//! `#![forbid(unsafe_code)]`, zero C/`libheif`/`dav1d` dependency, `wasm32-unknown-unknown`
+//! ready, and optional [`image`](https://docs.rs/image) crate support.
 //!
 //! ```no_run
 //! let bytes = std::fs::read("photo.heic").unwrap();
@@ -21,28 +22,47 @@
 //! # }
 //! ```
 //!
-//! This crate ties together the container ([`heifer_isobmff`]) and the HEVC codec
-//! ([`heifer_hevc_dec`], and `heifer_hevc_enc` with the default `encoder` feature).
+//! This crate ties together the ISOBMFF container ([`heifer_isobmff`]), the HEVC decoder
+//! ([`heifer_hevc_dec`]), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
+//! the HEVC encoder (`heifer_hevc_enc` with the default `encoder` feature).
 //!
-//! ## Migrating from `libheif-rs`
+//! ## Quick API & `libheif-rs` map
 //!
-//! | `libheif-rs` | `heifer` |
+//! | Task / `libheif-rs` | `heifer` |
 //! |---|---|
-//! | `HeifContext::read_from_bytes` + `decode` | [`decode`] / [`decode_rgba8`] / [`decode_srgb`] / [`decode_reader_srgb_rgba8`] |
-//! | `check_file_type` / `FileTypeResult` | [`check_file_type`] / [`FileTypeResult`] / [`read_info_reader`] |
+//! | `HeifContext::read_from_bytes` + `decode` | [`decode`] / [`decode_rgba8`] / [`decode_srgb`] / [`decode_srgb_rgba8`] |
+//! | Stream from `Read + Seek` | [`decode_reader`] / [`decode_reader_srgb_rgba8`] / [`read_info_reader`] |
+//! | Bounded-memory downscaled previews | [`decode_preview_rgba8`] / [`decode_reader_preview_rgba8`] ([`PreviewOptions`]) |
+//! | Bursts, collections & embedded thumbnails | [`decode_all`] / [`decode_all_srgb_rgba8`] / [`decode_thumbnail`] |
+//! | `check_file_type` / `FileTypeResult` | [`check_file_type`] / [`FileTypeResult`] / [`read_info`] |
 //! | `metadata_block_ids` / `metadata` | [`read_metadata`] / [`read_metadata_reader`] / [`read_iptc`] |
-//! | Bounded-memory thumbnails / previews | [`decode_preview_rgba8`] / [`decode_reader_preview_rgba8`] |
-//! | HDR gain maps (ISO 21496-1 & Apple) | [`read_gain_map`] / [`read_gain_map_reader`] / [`decode_hdr`] |
-//! | `HeifContext::new` + `encode_image` | `encode` / `encode_rgb8` / `encode_rgba8` |
-//! | Image sequences (`.heics`) | [`read_sequence`] / [`decode_sequence`] / `encode_sequence` |
+//! | HDR gain maps & PQ/HLG | [`read_gain_map`] / [`read_gain_map_reader`] / [`decode_hdr`] |
+//! | `HeifContext::new` + `encode_image` | `encode` / `encode_with_metadata` / `encode_rgb8` / `encode_rgba8` |
+//! | Image sequences (`.heics` / `.avis`) | [`read_sequence`] / [`decode_sequence`] / `encode_sequence` |
 //! | `integration::image::register_all_decoding_hooks` | `image_crate::register_image_decoder_hooks` |
 //!
 //! ## Features
 //!
-//! - `encoder` (default): enables HEIC and `.heics` encoding via `heifer_hevc_enc`. Disable
-//!   default features (`default-features = false`) for decode-only builds.
-//! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate` module:
-//!   `HeifDecoder`, `HeifSequenceDecoder`, `HeifEncoder`, and `image::open` hooks).
+//! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`.
+//! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
+//! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
+//!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
+//!
+//! For decode-only builds without encoder dependencies, use `default-features = false`
+//! (optionally with `features = ["avif"]` and/or `features = ["image"]`).
+//!
+//! ## Security & limits
+//!
+//! All crates use `#![forbid(unsafe_code)]` and validate container boxes, bitstreams, and pixel
+//! buffer dimensions before allocating. When decoding untrusted uploads, use [`Options`]
+//! (`with_max_pixels`, `with_max_threads`) or [`decode_reader_preview_rgba8`] with
+//! [`PreviewOptions`] to keep peak RAM bounded on large grids.
+//!
+//! ## Stability & MSRV
+//!
+//! Minimum supported Rust version is **1.88** (`rust-version = "1.88"`). Extensible public
+//! structs and enums ([`Options`], [`PreviewOptions`], [`ImageInfo`], [`Metadata`],
+//! [`GainMap`], [`Error`], [`ReadError`], etc.) are `#[non_exhaustive]`.
 
 #[cfg(feature = "avif")]
 mod av1;
