@@ -22,6 +22,7 @@ pub use header::{BoxHeader, BoxIter, FourCC, RawBox, read_box_header};
 
 /// Errors produced while parsing or writing a container.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The input ended before a complete structure could be read.
     #[error("unexpected end of data")]
