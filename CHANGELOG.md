@@ -20,7 +20,8 @@
 **Changed**
 
 - `decode_srgb*` no longer return `Error::Unsupported` for PQ and HLG transfers: use
-  `decode_hdr` to keep the full range.
+  `decode_hdr` to keep the full range. With `Options::fallback_to_coded_color`, they used to
+  return the coded PQ/HLG samples; they now return the tone-mapped image.
 
 ## 0.10.2 — 2026-12-01
 
