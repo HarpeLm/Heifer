@@ -11,7 +11,11 @@ fn read(name: &str) -> (Vec<u8>, Vec<u8>) {
     (data, expected)
 }
 
-/// A stream of one intra frame.
+/// Threads to decode with besides one: as many as there are 64-row bands, so that the filters
+/// split even these small pictures.
+const MANY_THREADS: usize = 64;
+
+/// A stream of one intra frame, decoded on one thread and on many.
 fn check(name: &str) {
     let (data, expected) = read(name);
     let frames = heifer_av1_dec::frames(&data, &[]).unwrap();
@@ -20,26 +24,37 @@ fn check(name: &str) {
     let mut offset = 0;
     compare(name, &picture, &expected, &mut offset);
     assert_eq!(offset, expected.len(), "{name}: size");
+    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(MANY_THREADS);
+    let picture = decoder.decode(&frames[0]).unwrap().unwrap();
+    let mut offset = 0;
+    compare(
+        &format!("{name} on threads"),
+        &picture,
+        &expected,
+        &mut offset,
+    );
 }
 
-/// A stream of several frames, every shown one compared in order.
+/// A stream of several frames, every shown one compared in order, on one thread and on many.
 fn check_sequence(name: &str) {
     let (data, expected) = read(name);
-    let mut decoder = heifer_av1_dec::Decoder::new();
-    let (mut offset, mut shown) = (0, 0);
-    for frame in heifer_av1_dec::frames(&data, &[]).unwrap() {
-        if let Some(picture) = decoder.decode(&frame).unwrap() {
-            compare(
-                &format!("{name} frame {shown}"),
-                &picture,
-                &expected,
-                &mut offset,
-            );
-            shown += 1;
+    for threads in [1, MANY_THREADS] {
+        let mut decoder = heifer_av1_dec::Decoder::new().with_threads(threads);
+        let (mut offset, mut shown) = (0, 0);
+        for frame in heifer_av1_dec::frames(&data, &[]).unwrap() {
+            if let Some(picture) = decoder.decode(&frame).unwrap() {
+                compare(
+                    &format!("{name} frame {shown}, {threads} threads"),
+                    &picture,
+                    &expected,
+                    &mut offset,
+                );
+                shown += 1;
+            }
         }
+        assert!(shown > 1, "{name}: {shown} frames shown");
+        assert_eq!(offset, expected.len(), "{name}: size");
     }
-    assert!(shown > 1, "{name}: {shown} frames shown");
-    assert_eq!(offset, expected.len(), "{name}: size");
 }
 
 /// Compares `picture` with aomdec's samples at `offset` of `expected`, and moves past them.
@@ -329,6 +344,19 @@ fn inter_wedge() {
 #[test]
 fn inter_segmentation() {
     check_sequence("inter_segmentation");
+}
+
+/// Inter frames in 2×2 tiles, with segmentation predicted from the previous frame: on many
+/// threads, what each tile leaves for the loop filters and the next frame goes through the merge.
+#[test]
+fn inter_tiles() {
+    check_sequence("inter_tiles");
+}
+
+/// The same with delta loop filter levels.
+#[test]
+fn inter_tiles_delta_lf() {
+    check_sequence("inter_tiles_delta_lf");
 }
 
 #[test]
