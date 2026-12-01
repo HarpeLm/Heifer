@@ -14,6 +14,7 @@
 //! primaries and transfer function instead.
 
 use crate::Error;
+use crate::hdr::{Linearizer, Transfer};
 use crate::image::{Image, Sample};
 
 /// The sRGB white point (D65), as XYZ with Y = 1.
@@ -334,19 +335,64 @@ pub(crate) fn from_primaries<S: Sample>(
 ) -> Result<(), Error> {
     let matrix = primaries_matrix(primaries)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
-    let curve = transfer_curve(transfer).ok_or_else(|| {
-        let hint = match transfer {
-            16 | 18 => " (HDR: use decode_hdr)",
-            _ => "",
-        };
-        Error::Unsupported(format!("transfer characteristics {transfer}{hint}"))
-    })?;
+    if matches!(transfer, 16 | 18) {
+        tone_map(image, matrix, transfer);
+        return Ok(());
+    }
+    let curve = transfer_curve(transfer)
+        .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
     if matrix == IDENTITY && curve == Curve::Srgb {
         // Already sRGB: do not pay for a conversion, and leave the samples untouched.
         return Ok(());
     }
     convert(image, matrix, |_, x| curve.apply(x));
     Ok(())
+}
+
+/// Converts a PQ (16) or HLG (18) image to sRGB for an SDR display: linearise on the scale where
+/// 1.0 is the BT.2408 reference white, compress the highlights into SDR, mix, encode with sRGB.
+///
+/// The curve leaves values up to half the reference white unchanged and rolls the rest off
+/// smoothly, so that the image's peak lands on SDR white; the scale applies to the largest
+/// channel of each pixel, which keeps hues. An image no brighter than SDR white is only converted.
+fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u16) {
+    const KNEE: f32 = 0.5;
+    let max = image.max_value();
+    let linearizer = Linearizer::new(Transfer::from_nclx(Some(transfer)), max);
+    // shortcut: the peak is the brightest code in the image, not MaxCLL (not parsed), so one
+    // stray bright pixel sets it; read `clli` when the container parser gains it.
+    let brightest = image
+        .data
+        .chunks_exact(4)
+        .map(|p| p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()))
+        .max()
+        .unwrap_or(0);
+    let peak = linearizer.apply([brightest; 3])[0];
+    // Shoulder above the knee: `h(t) = a·t / (1 + (a − 1)·t)` has slope 1 at the knee and maps
+    // the peak to 1.
+    let slope = (peak - KNEE) / (1.0 - KNEE);
+    let curve = |x: f32| {
+        if peak <= 1.0 || x <= KNEE {
+            x
+        } else {
+            let t = (x - KNEE) / (peak - KNEE);
+            KNEE + (1.0 - KNEE) * slope * t / (1.0 + (slope - 1.0) * t)
+        }
+    };
+    let encode = SrgbEncoder::new(max);
+    for pixel in image.data.chunks_exact_mut(4) {
+        let linear = linearizer.apply([pixel[0].to_u16(), pixel[1].to_u16(), pixel[2].to_u16()]);
+        let largest = linear[0].max(linear[1]).max(linear[2]);
+        let scale = if largest > 0.0 {
+            curve(largest) / largest
+        } else {
+            0.0
+        };
+        let mixed = mul(matrix, linear.map(|v| v * scale));
+        pixel[0] = S::from_u16(encode.encode(mixed[0]));
+        pixel[1] = S::from_u16(encode.encode(mixed[1]));
+        pixel[2] = S::from_u16(encode.encode(mixed[2]));
+    }
 }
 
 /// A parsed RGB ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
@@ -1800,7 +1846,7 @@ mod tests {
         from_primaries(&mut input, 1, 13).unwrap();
         assert_eq!(&input.data[..3], &[10, 20, 30]);
 
-        assert!(from_primaries(&mut input, 12, 16).is_err()); // PQ
+        assert!(from_primaries(&mut input, 12, 100).is_err()); // reserved transfer
         assert!(from_primaries(&mut input, 42, 13).is_err());
         assert_eq!(&input.data[..3], &[10, 20, 30]); // untouched on error
         assert!(Profile::parse(b"not a profile").is_err());
