@@ -187,17 +187,26 @@ impl Track {
         out
     }
 
-    /// Pushes the frames one non-empty edit shows.
+    /// Pushes the frames one non-empty edit shows. `spans` are in display order, so their ends
+    /// never decrease: a binary search skips the spans before the edit, which kept thousands of
+    /// repeated edits over thousands of samples from taking billions of steps.
     fn push_edit(edit: Edit, spans: &[(usize, i64, i64)], out: &mut Vec<(usize, u64)>) {
         let start = edit.media_time;
+        let first = spans.partition_point(|&(_, _, e)| e <= start);
         if edit.dwell {
-            if let Some(&(i, ..)) = spans.iter().find(|&&(_, s, e)| s <= start && start < e) {
+            if let Some(&(i, ..)) = spans[first..]
+                .iter()
+                .find(|&&(_, s, e)| s <= start && start < e)
+            {
                 out.push((i, edit.duration));
             }
             return;
         }
         let end = start.saturating_add(i64::try_from(edit.duration).unwrap_or(i64::MAX));
-        for &(i, s, e) in spans {
+        for &(i, s, e) in &spans[first..] {
+            if s >= end {
+                break;
+            }
             let (from, to) = (s.max(start), e.min(end));
             if from < to {
                 out.push((i, from.abs_diff(to)));
@@ -641,6 +650,50 @@ mod tests {
             shown(vec![edit(0, 2), edit(-1, 3), edit(2, 2)]),
             [(0, 1), (1, 4), (2, 1), (3, 1)]
         );
+    }
+
+    /// `push_edit` skips spans with a binary search: it must push what a scan of every span
+    /// pushed, empty spans and edits before, across and past the media included.
+    #[test]
+    fn push_edit_matches_a_linear_scan() {
+        let linear = |edit: Edit, spans: &[(usize, i64, i64)], out: &mut Vec<(usize, u64)>| {
+            let start = edit.media_time;
+            if edit.dwell {
+                if let Some(&(i, ..)) = spans.iter().find(|&&(_, s, e)| s <= start && start < e) {
+                    out.push((i, edit.duration));
+                }
+                return;
+            }
+            let end = start.saturating_add(i64::try_from(edit.duration).unwrap_or(i64::MAX));
+            for &(i, s, e) in spans {
+                let (from, to) = (s.max(start), e.min(end));
+                if from < to {
+                    out.push((i, from.abs_diff(to)));
+                }
+            }
+        };
+        // Contiguous spans in display order, some empty (two samples at one time).
+        let starts = [0i64, 2, 2, 3, 7, 7, 7, 8, 12, 20];
+        let spans: Vec<(usize, i64, i64)> = starts
+            .iter()
+            .enumerate()
+            .map(|(k, &s)| (k, s, starts.get(k + 1).copied().unwrap_or(s + 5)))
+            .collect();
+        for media_time in -3..30 {
+            for duration in [0u64, 1, 2, 5, 13, u64::MAX] {
+                for dwell in [false, true] {
+                    let edit = Edit {
+                        duration,
+                        media_time,
+                        dwell,
+                    };
+                    let (mut fast, mut slow) = (Vec::new(), Vec::new());
+                    Track::push_edit(edit, &spans, &mut fast);
+                    linear(edit, &spans, &mut slow);
+                    assert_eq!(fast, slow, "{edit:?}");
+                }
+            }
+        }
     }
 
     #[test]
