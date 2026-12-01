@@ -1,6 +1,6 @@
 # Benchmarks
 
-heifer 0.9.0 against the other HEIC decoders and encoders, measured in November 2026, on an Apple M5 (4 performance + 6 efficiency cores), macOS 27.0.1. Reproduce with `python3 benchmarks/run.py` (macOS, ffmpeg with libx265, numpy).
+heifer 0.10.2 against the other HEIC decoders and encoders, measured in December 2026, on an Apple M5 (4 performance + 6 efficiency cores), macOS 27.0.1. Reproduce with `python3 benchmarks/run.py` (macOS, ffmpeg with libx265, numpy).
 
 Competitors: `heic-rs` 0.1.5, `heic` 0.1.6, `heic-decoder` 0.1.1, `zune-heic` 0.5.0, `still265` 0.6.1, ffmpeg 9.0.2, and Apple's ImageIO (`sips`, hardware HEVC).
 
@@ -12,25 +12,25 @@ Fidelity: PSNR of the 8-bit RGB output against Apple's decoder (what Apple's app
 
 | Decoder | Files decoded | 1 thread | 10 threads | Fidelity vs Apple (median / worst) |
 |---|---|---|---|---|
-| `heifer` | 13/13 | 617 ms | 150 ms | 50.2 / 49.3 dB |
-| `heifer8` | 13/13 | 580 ms | 132 ms | 50.2 / 49.3 dB |
-| `heic-rs` | 13/13 | 738 ms | 167 ms | 48.1 / 39.7 dB |
-| `heic` | 13/13 | 1205 ms | 1246 ms | 47.0 / 32.6 dB |
-| `heic-decoder` | 13/13 | 921 ms | 236 ms | 48.7 / 39.8 dB |
-| `zune-heic` | 4/13 | 325 ms | 343 ms | 47.2 / 32.6 dB |
-| `zune-heic+hw` | 13/13 | 142 ms | 149 ms | 39.9 / 6.9 dB |
+| `heifer` | 13/13 | 603 ms | 144 ms | 50.2 / 49.3 dB |
+| `heifer8` | 13/13 | 575 ms | 124 ms | 50.2 / 49.3 dB |
+| `heic-rs` | 13/13 | 728 ms | 158 ms | 48.1 / 39.7 dB |
+| `heic` | 13/13 | 1164 ms | 1172 ms | 47.0 / 32.6 dB |
+| `heic-decoder` | 13/13 | 888 ms | 229 ms | 48.7 / 39.8 dB |
+| `zune-heic` | 4/13 | 317 ms | 337 ms | 47.2 / 32.6 dB |
+| `zune-heic+hw` | 13/13 | 121 ms | 120 ms | 39.9 / 6.9 dB |
 
 12 MP photo encoded by Apple (48 tiles):
 
 | Decoder | 1 thread | 10 threads | Fidelity vs Apple |
 |---|---|---|---|
-| `heifer` | 92 ms | 18 ms | 49.3 dB |
-| `heifer8` | 83 ms | 15 ms | 49.3 dB |
-| `heic-rs` | 107 ms | 19 ms | 48.1 dB |
-| `heic` | 176 ms | 177 ms | 47.2 dB |
-| `heic-decoder` | 136 ms | 34 ms | 48.7 dB |
-| `zune-heic` | 115 ms | 126 ms | 47.3 dB |
-| `zune-heic+hw` | 25 ms | 25 ms | 47.3 dB |
+| `heifer` | 89 ms | 17 ms | 49.3 dB |
+| `heifer8` | 82 ms | 14 ms | 49.3 dB |
+| `heic-rs` | 104 ms | 18 ms | 48.1 dB |
+| `heic` | 174 ms | 174 ms | 47.2 dB |
+| `heic-decoder` | 134 ms | 33 ms | 48.7 dB |
+| `zune-heic` | 114 ms | 125 ms | 47.3 dB |
+| `zune-heic+hw` | 23 ms | 23 ms | 47.3 dB |
 
 Failures: `zune-heic` on 38ba6f5cf9.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on 3b6c2d0177.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on 582d81e02d.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on a29a71bd3a.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on be880a5d0e.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on e344de67c7.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on e6036430ec.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on f1de131216.heic (ERR: NalErrors(Generic("end_of_sub_stream_one_bit was 0!"))); `zune-heic` on gradient10.heic (ERR: NalErrors(ParameterOutOfRange { limit: 8, value: 10, fi).
 
@@ -44,43 +44,43 @@ All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware de
 
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
-| `heifer` | reference | reference | 331 ms | 996 ms |
-| `still265-fast` | +14.2% | +14.1% | 200 ms | same |
-| `still265-slow` | +0.1% | +0.1% | 377 ms | same |
-| `still265-slow-444` | +0.1% | +0.1% | 392 ms | same |
-| `apple` (hardware) | +51.0% | +50.5% | 111 ms | — |
+| `heifer` | reference | reference | 318 ms | 979 ms |
+| `still265-fast` | +14.2% | +14.1% | 187 ms | same |
+| `still265-slow` | +0.1% | +0.1% | 352 ms | same |
+| `still265-slow-444` | +0.1% | +0.1% | 359 ms | same |
+| `apple` (hardware) | +51.0% | +50.5% | 89 ms | — |
 
 ### graphics
 
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
-| `heifer` | reference | reference | 64 ms | 165 ms |
-| `still265-fast` | +23.4% | +22.6% | 56 ms | same |
-| `still265-slow` | +1.7% | -2.1% | 102 ms | same |
-| `still265-slow-444` | +1.7% | -2.1% | 105 ms | same |
-| `apple` (hardware) | +211.5% | +195.2% | 72 ms | — |
+| `heifer` | reference | reference | 65 ms | 165 ms |
+| `still265-fast` | +23.4% | +22.6% | 55 ms | same |
+| `still265-slow` | +1.7% | -2.1% | 101 ms | same |
+| `still265-slow-444` | +1.7% | -2.1% | 102 ms | same |
+| `apple` (hardware) | +211.5% | +195.2% | 67 ms | — |
 
 ### photo12
 
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
-| `heifer` | reference | reference | 667 ms | 3485 ms |
-| `still265-fast` | +14.0% | +13.6% | 629 ms | same |
-| `still265-slow` | +0.5% | +0.1% | 1106 ms | same |
-| `still265-slow-444` | +0.5% | +0.1% | 1092 ms | same |
-| `apple` (hardware) | +37.0% | +35.4% | 201 ms | — |
+| `heifer` | reference | reference | 625 ms | 3402 ms |
+| `still265-fast` | +14.0% | +13.6% | 601 ms | same |
+| `still265-slow` | +0.5% | +0.1% | 1036 ms | same |
+| `still265-slow-444` | +0.5% | +0.1% | 1081 ms | same |
+| `apple` (hardware) | +37.0% | +35.4% | 195 ms | — |
 
 still265 writes a `colr` box that Apple's decoder and ffmpeg do not honour: its files show wrong colours in Apple's apps ("wrong colours" above). still265 runs on one thread; heifer encodes tiles on all cores.
 
 ### HEVC encoder vs x265
 
-BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 on YUV, photo):
+BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 and SSIM on YUV, photo):
 
-| x265 preset | heifer vs x265 |
-|---|---|
-| `ultrafast` | -20.3% |
-| `medium` | -4.9% |
-| `slow` | -2.7% |
+| x265 preset | BD-rate (PSNR) | BD-rate (SSIM) |
+|---|---|---|
+| `ultrafast` | -20.3% | -22.0% |
+| `medium` | -4.9% | +4.5% |
+| `slow` | -2.7% | +3.4% |
 
 ## Against libheif
 
@@ -90,25 +90,27 @@ Decoding the four real photos of `tests/fixtures/real`: time of the whole comman
 
 | File | heifer decode | heifer → PNG | libheif → PNG | PSNR heifer | PSNR libheif |
 |---|---|---|---|---|---|
-| Xiaomi, 5 MP | 13 ms | 41 ms | 206 ms | 47.9 dB | 47.4 dB |
-| iPhone 13 Pro, 12 MP | 20 ms | 87 ms | 382 ms | 49.6 dB | 49.5 dB |
-| 8000×6000, 48 MP | 108 ms | 326 ms | 1827 ms | 50.4 dB | 48.9 dB |
-| Galaxy S24 Ultra, 200 MP | 196 ms | 846 ms | 3995 ms | 50.4 dB | 50.3 dB |
+| Xiaomi, 5 MP | 13 ms | 40 ms | 201 ms | 47.9 dB | 47.4 dB |
+| iPhone 13 Pro, 12 MP | 19 ms | 84 ms | 375 ms | 49.6 dB | 49.5 dB |
+| 8000×6000, 48 MP | 105 ms | 314 ms | 1744 ms | 50.4 dB | 48.9 dB |
+| Galaxy S24 Ultra, 200 MP | 189 ms | 809 ms | 3897 ms | 50.4 dB | 50.3 dB |
 
-Encoding `photo12.png`, median of 3 runs each. PSNR against the source, decoded by heifer.
+Encoding `photo12.png`, median of 3 runs each. PSNR and SSIM against the source, decoded by heifer.
 
-| Encoder | Quality | Size | PSNR | Time |
-|---|---|---|---|---|
-| heifer | 40 | 62 KB | 31.5 dB | 399 ms |
-| heifer | 60 | 245 KB | 38.6 dB | 584 ms |
-| heifer | 75 | 567 KB | 44.1 dB | 862 ms |
-| heifer | 85 | 939 KB | 47.0 dB | 1083 ms |
-| heifer | 95 | 1523 KB | 49.1 dB | 1249 ms |
-| libheif x265 | 30 | 184 KB | 36.7 dB | 714 ms |
-| libheif x265 | 40 | 322 KB | 39.9 dB | 809 ms |
-| libheif x265 | 50 | 538 KB | 42.8 dB | 928 ms |
-| libheif x265 | 60 | 884 KB | 45.5 dB | 1114 ms |
-| libheif x265 | 70 | 1469 KB | 47.3 dB | 1351 ms |
-| libheif x265 | 80 | 2511 KB | 48.5 dB | 1721 ms |
+| Encoder | Quality | Size | bpp | PSNR | SSIM | Time |
+|---|---|---|---|---|---|---|
+| heifer | 40 | 62 KB | 0.041 | 31.5 dB | 0.9252 | 404 ms |
+| heifer | 60 | 245 KB | 0.161 | 38.6 dB | 0.9768 | 588 ms |
+| heifer | 75 | 567 KB | 0.372 | 44.1 dB | 0.9895 | 856 ms |
+| heifer | 85 | 939 KB | 0.616 | 47.0 dB | 0.9934 | 1052 ms |
+| heifer | 95 | 1523 KB | 0.999 | 49.1 dB | 0.9955 | 1230 ms |
+| libheif x265 | 30 | 184 KB | 0.121 | 36.7 dB | 0.9745 | 702 ms |
+| libheif x265 | 40 | 322 KB | 0.212 | 39.9 dB | 0.9847 | 798 ms |
+| libheif x265 | 50 | 538 KB | 0.353 | 42.8 dB | 0.9904 | 886 ms |
+| libheif x265 | 60 | 884 KB | 0.580 | 45.5 dB | 0.9938 | 1078 ms |
+| libheif x265 | 70 | 1469 KB | 0.964 | 47.3 dB | 0.9956 | 1316 ms |
+| libheif x265 | 80 | 2511 KB | 1.647 | 48.5 dB | 0.9964 | 1640 ms |
 
 At equal PSNR, libheif's files are 20.5% larger than heifer's (Bjøntegaard, size difference at matched quality).
+
+At equal SSIM, libheif's files are 13.6% smaller than heifer's (Bjøntegaard, size difference at matched SSIM).
