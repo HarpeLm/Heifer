@@ -5,7 +5,7 @@ name: Fuzz
 # stopped. Crashes make the run fail and are uploaded as artifacts.
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "23 1,7,13,19 * * *"
   workflow_dispatch:
     inputs:
       duration:
@@ -29,14 +29,14 @@ jobs:
       matrix:
         target: [hevc, decode, parallel, container, cabac, encode, info, image_decoder, preview, gain_map, av1]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
       # Built from source: the prebuilt binary targets musl and fails to build the fuzzers.
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
 
       - name: Restore corpus
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             fuzz/corpus/${{ matrix.target }}
@@ -56,7 +56,7 @@ jobs:
 
       - name: Save corpus
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             fuzz/corpus/${{ matrix.target }}
@@ -65,7 +65,7 @@ jobs:
 
       - name: Upload crashes
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: |
@@ -80,7 +80,7 @@ jobs:
       contents: write
       actions: read # job and step timings of this run
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Add this run's fuzzing hours per target
         env:
           GH_TOKEN: ${{ github.token }}
