@@ -140,8 +140,8 @@ fn bx(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
 }
 
 /// A minimal HEIF file with one `hvc1` item whose `iloc` entry has `extents` extents of
-/// length 0 (meaning "until the end of the file").
-fn file_with_repeated_extents(extents: u16) -> Vec<u8> {
+/// length 0 (meaning "until the end of the file"), declared by `infe_copies` `infe` boxes.
+fn file_with_repeated_extents(extents: u16, infe_copies: usize) -> Vec<u8> {
     let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0];
     iloc.extend_from_slice(&extents.to_be_bytes());
     for _ in 0..extents {
@@ -150,7 +150,9 @@ fn file_with_repeated_extents(extents: u16) -> Vec<u8> {
     let mut infe = vec![2, 0, 0, 0, 0, 1, 0, 0];
     infe.extend_from_slice(b"hvc1\0");
     let mut iinf = vec![0, 0, 0, 0, 0, 1];
-    iinf.extend(bx(b"infe", &infe));
+    for _ in 0..infe_copies {
+        iinf.extend(bx(b"infe", &infe));
+    }
     let mut hdlr = vec![0; 8];
     hdlr.extend_from_slice(b"pict");
     hdlr.extend_from_slice(&[0; 13]);
@@ -168,14 +170,27 @@ fn file_with_repeated_extents(extents: u16) -> Vec<u8> {
 fn overlapping_extents_cannot_expand_data() {
     // Found by fuzzing: thousands of `iloc` extents of length 0 used to copy the whole file
     // thousands of times (a 5 MB file with 65535 extents would need over 300 GB).
-    let one = file_with_repeated_extents(1);
+    let one = file_with_repeated_extents(1, 1);
     let file = HeifFile::parse(&one).unwrap();
     assert_eq!(file.item_data(1).unwrap().len(), one.len());
 
-    let many = file_with_repeated_extents(u16::MAX);
+    let many = file_with_repeated_extents(u16::MAX, 1);
     let file = HeifFile::parse(&many).unwrap();
     assert!(file.item_data(1).is_err());
     assert!(file.hevc_bitstream(1).is_err());
+}
+
+#[test]
+fn duplicate_item_ids_do_not_copy_locations() {
+    // 10,000 `infe` boxes for one ID used to clone its 65535-extent location 10,000 times
+    // (about 15 GB from a 760 KB file). The first declaration wins.
+    let data = file_with_repeated_extents(u16::MAX, 10_000);
+    let file = HeifFile::parse(&data).unwrap();
+    assert_eq!(file.items.len(), 1);
+    assert_eq!(
+        file.items[0].location.as_ref().unwrap().extents.len(),
+        65535
+    );
 }
 
 /// `(id, construction_method, extents)`, with extents as `(extent_index, offset, length)`.
