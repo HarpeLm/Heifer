@@ -198,3 +198,25 @@ fn option_constructors_match_the_defaults() {
         .with_max_pixels(7);
     assert_eq!((o.max_threads, o.max_pixels), (3, 7));
 }
+
+/// Found by review: `MAX_DEPTH` bounds only the depth of derived images. Three levels of grids
+/// that each repeat one item 256 times made 16 million visits for `read_info` and as many tile
+/// decodes for `decode`, from a file of a few hundred kilobytes.
+#[test]
+fn repeated_derived_inputs_are_rejected() {
+    let picture = grey(64, 32);
+    let mut writer = HeifWriter::new();
+    let tile = writer.add_image(&spec(1, 1, &picture, None));
+    let level1 = writer.add_hidden_grid(16, 16, 16, 16, &[tile; 256], None);
+    let level2 = writer.add_hidden_grid(16, 16, 256, 256, &[level1; 256], None);
+    let level3 = writer.add_grid(16, 16, 4096, 4096, &[level2; 256], None, None);
+    writer.set_primary(level3);
+    let data = writer.finish();
+
+    for error in [
+        heifer::read_info(&data).map(|_| ()).unwrap_err(),
+        heifer::decode(&data).map(|_| ()).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("repeats its inputs"), "{error}");
+    }
+}
