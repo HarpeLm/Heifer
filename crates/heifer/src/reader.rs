@@ -7,6 +7,7 @@
 //! and decoded by the same code as [`decode_with_options`](crate::decode_with_options), so the
 //! output is identical.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
 use heifer_isobmff::boxes::{ConstructionMethod, Property};
@@ -223,6 +224,13 @@ impl Loaded {
                 if e.offset.checked_add(length).is_none_or(|stop| stop > end) {
                     return Err(Error::Invalid("item extent runs past the end of the file").into());
                 }
+                // Extents may overlap, so a few bytes of `iloc` could ask for the file many times
+                // over: same budget as `HeifFile::item_data`.
+                if (data.len() as u64).saturating_add(length) > end.saturating_mul(2) {
+                    return Err(
+                        Error::Invalid("item extents add up to more than twice the file").into(),
+                    );
+                }
                 let at = data.len() as u64;
                 reader.seek(SeekFrom::Start(e.offset))?;
                 let length_usize =
@@ -344,12 +352,15 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
         wanted.extend(file.referencing_items(tile, b"cdsc"));
     }
     if need == Need::PrimaryImage {
+        // Sets, not `Vec::contains`: thousands of items made this quadratic.
+        let mut seen: HashSet<ItemId> = wanted.iter().copied().collect();
+        let mut queued = HashSet::from([primary]);
         let mut pending = vec![primary];
         while let Some(id) = pending.pop() {
-            if wanted.contains(&id) && id != primary {
+            if seen.contains(&id) && id != primary {
                 continue;
             }
-            if !wanted.contains(&id) {
+            if seen.insert(id) {
                 wanted.push(id);
             }
             for next in file
@@ -360,7 +371,7 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
                 .copied()
                 .chain(file.referencing_items(id, b"auxl"))
             {
-                if !wanted.contains(&next) && !pending.contains(&next) {
+                if !seen.contains(&next) && queued.insert(next) {
                     pending.push(next);
                 }
             }
@@ -376,12 +387,11 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
 fn wanted_info_items(file: &HeifFile<'_>) -> Vec<ItemId> {
     let mut wanted = Vec::new();
     let mut pending = vec![(file.primary_id, 0u32)];
-    let mut visited = Vec::new();
+    let mut visited = HashSet::new();
     while let Some((id, depth)) = pending.pop() {
-        if depth > MAX_DEPTH || visited.contains(&id) {
+        if depth > MAX_DEPTH || !visited.insert(id) {
             continue;
         }
-        visited.push(id);
         let Ok(item) = file.item(id) else {
             continue;
         };
