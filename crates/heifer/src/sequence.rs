@@ -268,6 +268,8 @@ pub struct SequenceFrames<'a> {
     shown: usize,
     /// Decoded frames waiting for their turn: sample index and image.
     pending: Vec<(usize, Image)>,
+    /// Pixels of the frames in `pending`.
+    pending_pixels: u64,
     /// Groups of pictures decoded on other threads, when the sequence allows it.
     parallel: Option<Parallel>,
     /// `Options::max_pixels`, for the group-of-pictures threads.
@@ -577,6 +579,7 @@ impl<'a> SequenceFrames<'a> {
             next: start,
             shown: 0,
             pending: Vec::new(),
+            pending_pixels: 0,
         })
     }
 
@@ -682,7 +685,9 @@ impl Iterator for SequenceFrames<'_> {
         // Decode in decoding order until the frame shown next is ready.
         loop {
             if let Some(k) = self.pending.iter().position(|(i, _)| *i == sample) {
-                return Some(Ok(self.pending.swap_remove(k).1));
+                let image = self.pending.swap_remove(k).1;
+                self.pending_pixels -= u64::from(image.width) * u64::from(image.height);
+                return Some(Ok(image));
             }
             match self.next_decoded() {
                 None => return Some(Err(Error::Invalid("frame missing from the decoding order"))),
@@ -691,7 +696,18 @@ impl Iterator for SequenceFrames<'_> {
                 Some((index, Ok(image))) => {
                     let rank = self.rank[index];
                     if index == sample || (rank != usize::MAX && rank > self.rank[sample]) {
+                        self.pending_pixels += u64::from(image.width) * u64::from(image.height);
                         self.pending.push((index, image));
+                        // `ctts` can put the last frame first: every other one would be held,
+                        // and each lookup in `pending` would scan them all.
+                        if self.pending_pixels > self.max_pixels.saturating_mul(4)
+                            || self.pending.len() > 4096
+                        {
+                            self.shown = self.order.len();
+                            return Some(Err(Error::Invalid(
+                                "too many frames held to reorder for display",
+                            )));
+                        }
                     }
                 }
                 Some((_, Err(e))) => {
