@@ -730,3 +730,24 @@ fn sequence_formats_and_speed_presets_round_trip() {
         }
     }
 }
+
+/// Frames waiting for display are capped at four times `max_pixels`: the count of held pixels
+/// must drop as frames leave, or a long sequence with B-frames would hit the cap.
+#[test]
+fn reordering_keeps_few_frames_held() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.mp4"),
+    )
+    .unwrap();
+    for threads in [1, 0] {
+        // One frame's worth: 128×96.
+        let options = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_pixels(128 * 96);
+        let frames: Vec<_> = heifer::decode_sequence_with_options(&bytes, &options)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(frames.len(), 24);
+    }
+}
