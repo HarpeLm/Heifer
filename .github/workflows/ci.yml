@@ -9,7 +9,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -24,7 +24,7 @@ jobs:
   decode-only:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -37,26 +37,37 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.88
       - run: cargo check --workspace --all-features --all-targets
       - run: cargo check -p heifer --no-default-features
       - run: cargo check -p heifer --no-default-features --features image
   # Public API semver compatibility against the latest crates.io release.
+  # While preparing 1.0.0 from 0.x (intentional #[non_exhaustive] breaking changes vs 0.10.2),
+  # allow major changes; once Cargo.toml is >= 1.0.0, strict semver enforcement activates
+  # automatically.
   semver:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - id: version
+        shell: bash
+        run: |
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [[ "$ver" == 0.* ]]; then
+            echo "release_type=major" >> "$GITHUB_OUTPUT"
+          fi
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           package: heifer,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec
           feature-group: all-features
+          release-type: ${{ steps.version.outputs.release_type }}
   # Release builds wrap integer overflows instead of panicking: replay the fuzz regressions
   # and the robustness tests the way users run the library.
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release -p heifer --all-features --test fuzz_regressions --test robustness
       - run: cargo test --release -p heifer-hevc-dec --test fuzz_regressions
@@ -64,19 +75,19 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: EmbarkStudios/cargo-deny-action@v2
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-audit --locked
       - run: cargo audit --deny warnings
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo doc --workspace --all-features --no-deps
         env:
@@ -84,7 +95,7 @@ jobs:
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
