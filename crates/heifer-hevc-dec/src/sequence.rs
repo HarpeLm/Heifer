@@ -183,7 +183,7 @@ impl SequenceDecoder {
                 .negative
                 .iter()
                 .chain(&header.st_rps.positive)
-                .map(|r| poc + r.delta_poc)
+                .map(|r| poc.wrapping_add(r.delta_poc))
                 .collect();
             let mut slot = 0;
             self.dpb.retain_mut(|p| {
@@ -195,6 +195,13 @@ impl SequenceDecoder {
         }
         if self.dpb.iter().any(|p| p.poc == poc) {
             return Err(Error::Invalid("two pictures with the same POC"));
+        }
+        // MaxDpbSize is at most 16 (§A.4.2), the current picture included. Reference sets alone
+        // can keep up to 96 pictures, each up to the size limit.
+        if self.dpb.len() >= 16 {
+            return Err(Error::Invalid(
+                "more than 16 pictures in the decoded picture buffer",
+            ));
         }
 
         let (frame, motion) = self.decode_slices(&nals, poc)?;
@@ -230,8 +237,9 @@ impl SequenceDecoder {
             output,
             max_num_reorder: sps.max_num_reorder_pics as usize,
             max_dec_pic_buffering: sps.max_dec_pic_buffering as usize,
-            max_latency: (sps.max_latency_increase_plus1 != 0)
-                .then(|| sps.max_num_reorder_pics + sps.max_latency_increase_plus1 - 1),
+            max_latency: (sps.max_latency_increase_plus1 != 0).then(|| {
+                (sps.max_num_reorder_pics).saturating_add(sps.max_latency_increase_plus1 - 1)
+            }),
         };
         self.dpb.push(DecodedPicture {
             poc,
