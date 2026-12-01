@@ -5,20 +5,26 @@
 //! CDF moves towards each decoded symbol.
 
 use crate::Error;
-use crate::bits::BitReader;
 
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
 
 /// Reads symbols from the data of one tile.
+///
+/// The spec's `SymbolValue` is the top of `window`, above `lookahead` data bits that are already
+/// inverted: renormalizing shifts `n` inverted data bits into `SymbolValue` (zeros past the end of
+/// the tile, so ones once inverted), which is moving the value `n` bits down the window.
 #[derive(Debug, Clone)]
 pub struct SymbolDecoder<'a> {
-    bits: BitReader<'a>,
-    value: u32,
+    data: &'a [u8],
+    /// Bytes of `data` already in the window.
+    pos: usize,
+    window: u64,
+    /// Inverted data bits below `SymbolValue`; negative only before the first refill.
+    lookahead: i32,
     range: u32,
-    /// `SymbolMaxBits`: bits left in the tile, minus the 15 already loaded. Goes negative near
-    /// the end, where zero bits are read.
-    max_bits: i64,
+    /// Bits shifted into `SymbolValue` after the first 15, which `SymbolMaxBits` subtracts.
+    consumed: u64,
     disable_update: bool,
 }
 
@@ -28,60 +34,91 @@ impl<'a> SymbolDecoder<'a> {
         if data.is_empty() {
             return Err(Error::Invalid("empty tile"));
         }
-        let mut bits = BitReader::new(data);
-        let num_bits = (data.len() * 8).min(15) as u32;
-        let buf = bits.f(num_bits)?;
-        let padded = buf << (15 - num_bits);
-        Ok(Self {
-            bits,
-            value: ((1 << 15) - 1) ^ padded,
+        let mut decoder = Self {
+            data,
+            pos: 0,
+            window: 0,
+            // SymbolValue starts as the first 15 bits, inverted.
+            lookahead: -15,
             range: 1 << 15,
-            max_bits: 8 * data.len() as i64 - 15,
+            consumed: 0,
             disable_update: disable_cdf_update,
-        })
+        };
+        decoder.refill();
+        Ok(decoder)
+    }
+
+    /// Loads inverted bytes below the lookahead, keeping 16 bits of room for `SymbolValue`.
+    #[inline]
+    fn refill(&mut self) {
+        while self.lookahead <= 40 {
+            let byte = self.data.get(self.pos).copied().unwrap_or(0);
+            self.pos += 1;
+            self.window = self.window << 8 | u64::from(!byte);
+            self.lookahead += 8;
+        }
+    }
+
+    #[inline]
+    fn value(&self) -> u32 {
+        (self.window >> self.lookahead) as u32
     }
 
     /// `read_symbol()`: a symbol below `N = cdf.len() - 1`, adapting `cdf`.
     #[inline]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<usize, Error> {
-        let n = cdf.len() - 1;
+        // One copy per CDF size, so that the loops have a fixed length.
+        macro_rules! sized {
+            ($($len:literal)*) => {
+                match cdf.len() {
+                    $($len => <&mut [u16; $len]>::try_from(cdf).map(|cdf| self.symbol(cdf)),)*
+                    _ => return Err(Error::Invalid("CDF size")),
+                }
+            };
+        }
+        Ok(sized!(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17).unwrap_or_default())
+    }
+
+    #[inline(always)]
+    fn symbol<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
+        let n = L - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
+        let value = self.value();
         let r8 = self.range >> 8;
-        let mut cur = self.range;
-        let mut prev;
-        let mut symbol = 0;
-        let mut min_prob = EC_MIN_PROB * (n - 1) as u32;
-        loop {
-            prev = cur;
-            let f = (1 << 15) - u32::from(cdf[symbol]);
-            cur = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + min_prob;
-            if self.value >= cur {
+        let mut prev = self.range;
+        // The last symbol, where the CDF is 32768 and the scaled value 0, when no earlier one
+        // is below `value`.
+        let (mut symbol, mut cur) = (n - 1, 0);
+        for (s, &c) in cdf[..n - 1].iter().enumerate() {
+            let f = (1 << 15) - u32::from(c);
+            let v = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * (n - 1 - s) as u32;
+            if value >= v {
+                (symbol, cur) = (s, v);
                 break;
             }
-            symbol += 1;
-            min_prob = min_prob.saturating_sub(EC_MIN_PROB);
+            prev = v;
         }
-        self.range = prev - cur;
-        self.value -= cur;
-        self.renormalize()?;
+        self.window -= u64::from(cur) << self.lookahead;
+        self.renormalize(prev - cur);
         if !self.disable_update {
             adapt(cdf, symbol);
         }
-        Ok(symbol)
+        symbol
     }
 
     /// `read_bool()`: one bit with even odds.
     #[inline]
     pub fn read_bool(&mut self) -> Result<bool, Error> {
         let cur = ((self.range >> 8) << 7) + EC_MIN_PROB;
-        let bit = self.value < cur;
-        if bit {
-            self.range = cur;
+        let bit = self.value() < cur;
+        let range = if bit {
+            cur
         } else {
-            self.range -= cur;
-            self.value -= cur;
-        }
-        self.renormalize()?;
+            self.window -= u64::from(cur) << self.lookahead;
+            self.range - cur
+        };
+        self.renormalize(range);
         Ok(bit)
     }
 
@@ -97,37 +134,39 @@ impl<'a> SymbolDecoder<'a> {
 
     /// `exit_symbol()`: checks that the tile was not read past its end.
     pub fn finish(self) -> Result<(), Error> {
-        if self.max_bits < -14 {
+        // SymbolMaxBits = 8 * size - 15 - consumed, which must not go below -14.
+        if self.consumed + 1 > 8 * self.data.len() as u64 {
             return Err(Error::Invalid("tile data read past its end"));
         }
         Ok(())
     }
 
+    /// The renormalization of `read_symbol()`, with the new `SymbolRange`.
     #[inline]
-    fn renormalize(&mut self) -> Result<(), Error> {
-        let bits = 15 - (31 - self.range.leading_zeros());
-        self.range <<= bits;
-        let num_bits = i64::from(bits).min(self.max_bits.max(0)) as u32;
-        let new_data = self.bits.f(num_bits)?;
-        let padded = new_data << (bits - num_bits);
-        self.value = padded ^ (((self.value + 1) << bits) - 1);
-        self.max_bits -= i64::from(bits);
-        Ok(())
+    fn renormalize(&mut self, range: u32) {
+        // 15 - FloorLog2(range), range being below 2^16.
+        let bits = range.leading_zeros() - 16;
+        self.range = range << bits;
+        self.lookahead -= bits as i32;
+        self.consumed += u64::from(bits);
+        if self.lookahead < 16 {
+            self.refill();
+        }
     }
 }
 
-/// The CDF update of `read_symbol()`.
-#[inline]
-fn adapt(cdf: &mut [u16], symbol: usize) {
-    let n = cdf.len() - 1;
+/// The CDF update of `read_symbol()`, branch-free so that it vectorizes.
+#[inline(always)]
+fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
+    let n = L - 1;
     let count = cdf[n];
-    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + (n.ilog2()).min(2);
-    let split = symbol.min(n - 1);
-    for p in &mut cdf[..split] {
-        *p -= *p >> rate;
-    }
-    for p in &mut cdf[split..n - 1] {
-        *p += ((1 << 15) - *p) >> rate;
+    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
+    for (i, p) in cdf[..n - 1].iter_mut().enumerate() {
+        *p = if i < symbol {
+            *p - (*p >> rate)
+        } else {
+            *p + (((1 << 15) - *p) >> rate)
+        };
     }
     cdf[n] += u16::from(count < 32);
 }
@@ -180,7 +219,7 @@ mod tests {
             };
             self.normalize(l, new_r);
             if adapt_cdf {
-                adapt(cdf, symbol);
+                adapt_slice(cdf, symbol);
             }
         }
 
@@ -238,6 +277,17 @@ mod tests {
     }
 
     /// A small deterministic generator.
+    /// `adapt()` on the CDF sizes of these tests.
+    fn adapt_slice(cdf: &mut [u16], symbol: usize) {
+        match cdf.len() {
+            3 => adapt(<&mut [u16; 3]>::try_from(cdf).unwrap(), symbol),
+            4 => adapt(<&mut [u16; 4]>::try_from(cdf).unwrap(), symbol),
+            5 => adapt(<&mut [u16; 5]>::try_from(cdf).unwrap(), symbol),
+            9 => adapt(<&mut [u16; 9]>::try_from(cdf).unwrap(), symbol),
+            len => panic!("no test CDF of {len} values"),
+        }
+    }
+
     fn lcg(state: &mut u32) -> u32 {
         *state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
         *state >> 16
