@@ -162,6 +162,8 @@ heifer               decode, encode, read_info, read_metadata, image integration
 
 ## Development
 
+Every command used day to day is in [COMMANDS.md](COMMANDS.md).
+
 ```sh
 ./scripts/fetch-fixtures.sh
 cargo test --workspace --all-features
