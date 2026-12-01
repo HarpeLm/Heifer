@@ -67,9 +67,9 @@ impl PocState {
             (self.prev_lsb as i32, self.prev_msb)
         };
         let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
-            prev_msb + max_lsb
+            prev_msb.wrapping_add(max_lsb)
         } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
-            prev_msb - max_lsb
+            prev_msb.wrapping_sub(max_lsb)
         } else {
             prev_msb
         };
@@ -78,7 +78,7 @@ impl PocState {
             self.prev_msb = msb;
             self.prev_none = false;
         }
-        msb + lsb
+        msb.wrapping_add(lsb)
     }
 }
 
@@ -150,7 +150,7 @@ pub fn build_ref_pic_list(
     };
     let mut temp = Vec::with_capacity(8);
     for pic in first.iter().chain(second).filter(|p| p.used_by_curr_pic) {
-        let poc = curr_poc + pic.delta_poc;
+        let poc = curr_poc.wrapping_add(pic.delta_poc);
         let entry = dpb
             .iter()
             .find(|r| r.poc == poc && !r.long_term)
