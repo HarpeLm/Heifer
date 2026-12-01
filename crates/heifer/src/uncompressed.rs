@@ -460,6 +460,18 @@ fn layout<'a>(
 ) -> Result<FrameLayout<'a>, Error> {
     let (mode, entries) = validate_entries(file, id, config, width, height)?;
 
+    // Every component stores at least its samples' bits: check that before allocating planes
+    // from the declared size, which a few bytes could otherwise set to gigabytes.
+    let mut min_bits = 0u64;
+    for entry in &entries {
+        let (w, h) = component_size(entry.role, config.sampling, width, height)?;
+        min_bits =
+            min_bits.saturating_add(u64::from(w) * u64::from(h) * u64::from(entry.bit_depth));
+    }
+    if (data.len() as u64).saturating_mul(8) < min_bits {
+        return Err(Error::Invalid("uncompressed image data is truncated"));
+    }
+
     let mut planes: [Option<Plane>; 8] = std::array::from_fn(|_| None);
     for entry in &entries {
         if let Some(index) = entry.role.plane() {
