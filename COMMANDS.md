@@ -74,6 +74,21 @@ cd fuzz && cargo +nightly fuzz tmin <target> artifacts/<target>/<crash-file>
 cp fuzz/artifacts/<target>/<minimized-file> fuzz/regressions/<target>/
 ```
 
+Count a session run on your machine or a VPS in the README table (Local column; the badge
+counts CI only), then commit the two files:
+
+```bash
+./scripts/fuzz-hours.py --add <target> <hours>   # e.g. --add hevc 8 after ./scripts/fuzz.sh 8h hevc
+git add -- docs/fuzz-stats.json && git commit -m "chore(fuzz): add local fuzzing hours" -- docs/fuzz-stats.json && git push
+git add -- README.md && git commit -m "docs(readme): update fuzzing hours table" -- README.md && git push
+```
+
+`./scripts/fuzz.sh 8h` without a target runs every target in parallel for 8 hours: add 8 to each.
+
+```bash
+for t in $(ls fuzz/fuzz_targets | sed 's/\.rs$//'); do ./scripts/fuzz-hours.py --add "$t" 8; done
+```
+
 Files in `fuzz/regressions/` seed `scripts/fuzz.sh` and are replayed by tests
 (`heifer-hevc-dec/tests/fuzz_regressions.rs`, `heifer/tests/sequence.rs`).
 
