@@ -26,9 +26,16 @@ pub(crate) fn decode_frame(
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
     let data = file.item_data(id)?;
     let frames = heifer_av1_dec::frames(&data, &config.config_obus)?;
+    // One temporal unit holds at most a frame per layer (4 spatial × 8 temporal); each frame
+    // costs a full decode, hidden ones included.
+    if frames.len() > 32 {
+        return Err(Error::Invalid("AV1 item with more than 32 frames"));
+    }
     // An AVIF image item is one temporal unit: layered images hold several frames, and the
     // picture is the last one shown (the highest spatial layer).
-    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(options.threads());
+    let mut decoder = heifer_av1_dec::Decoder::new()
+        .with_threads(options.threads())
+        .with_max_pixels(options.max_pixels());
     let mut shown = None;
     for frame in &frames {
         // Before decoding, so that a huge frame size allocates nothing.
