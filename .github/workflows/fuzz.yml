@@ -78,43 +78,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read # job and step timings of this run
     steps:
       - uses: actions/checkout@v4
-      - name: Increment fuzzing hours badge
+      - name: Add this run's fuzzing hours per target
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
-          import json, os, re
-
-          dur = "${{ github.event.inputs.duration || '315m' }}".strip()
-          m = re.fullmatch(r"(\d+)(d|h|m|s)?", dur)
-          add_hours = 5.25
-          if m:
-              val = int(m.group(1))
-              unit = m.group(2) or "s"
-              add_hours = val * {"d": 24.0, "h": 1.0, "m": 1.0 / 60.0, "s": 1.0 / 3600.0}[unit]
-
-          path = "docs/fuzz-stats.json"
-          with open(path) as f:
-              data = json.load(f)
-          total = round(float(data.get("hours", 525.0)) + add_hours, 2)
-          data["hours"] = total
-          data["message"] = f"{int(total)}+ hours"
-          with open(path, "w") as f:
-              json.dump(data, f, indent=2)
-              f.write("\n")
-
-          readme = "README.md"
-          with open(readme) as f:
-              text = f.read()
-          new_text = re.sub(
-              r"\*\*\d+\+ hours\*\* accumulated so far",
-              f"**{int(total)}+ hours** accumulated so far",
-              text,
-          )
-          if new_text != text:
-              with open(readme, "w") as f:
-                  f.write(new_text)
-          PY
+          ./scripts/fuzz-hours.py ${{ github.run_id }}
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- docs/fuzz-stats.json README.md
