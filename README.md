@@ -127,20 +127,20 @@ Eleven fuzz targets run continuously on CI (**3,689+ hours** accumulated so far)
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
-| Fuzz target | Hours |
-|---|---:|
-| `hevc` | 603 |
-| `decode` | 603 |
-| `container` | 601 |
-| `cabac` | 601 |
-| `parallel` | 597 |
-| `encode` | 416 |
-| `info` | 63 |
-| `image_decoder` | 63 |
-| `gain_map` | 48 |
-| `av1` | 47 |
-| `preview` | 47 |
-| **Total** | **3,689** |
+| Fuzz target | CI | Local | Total |
+|---|---:|---:|---:|
+| `hevc` | 603 | 0 | 603 |
+| `decode` | 603 | 0 | 603 |
+| `container` | 601 | 0 | 601 |
+| `cabac` | 601 | 0 | 601 |
+| `parallel` | 597 | 0 | 597 |
+| `encode` | 416 | 0 | 416 |
+| `info` | 63 | 0 | 63 |
+| `image_decoder` | 63 | 0 | 63 |
+| `gain_map` | 48 | 0 | 48 |
+| `av1` | 47 | 0 | 47 |
+| `preview` | 47 | 0 | 47 |
+| **Total** | **3,689** | **0** | **3,689** |
 <!-- fuzz-hours:end -->
 
 ## Performance
