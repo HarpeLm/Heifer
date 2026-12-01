@@ -99,6 +99,20 @@ fn pq_is_tone_mapped_to_srgb() {
 }
 
 #[test]
+fn ten_bit_pq_is_tone_mapped_before_narrowing() {
+    let mut image = Image::filled(64, 8, 10, [0, 0, 0, 1023]);
+    for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+        px[..3].fill((i % 64 * 16) as u16);
+    }
+    let mut bytes = encode(&image, &EncodeOptions::default().with_quality(100)).unwrap();
+    patch_transfer(&mut bytes, 16);
+    let wide = decode_srgb(&bytes).unwrap();
+    assert_eq!(wide.bit_depth, 10);
+    let narrow = heifer::decode_srgb_rgba8(&bytes, &Default::default()).unwrap();
+    assert_eq!(narrow.data, wide.to_rgba8());
+}
+
+#[test]
 fn hlg_is_tone_mapped_to_srgb() {
     let bytes = encode_bands([0, 100, 192, 255], 18);
     let [black, dark, white, peak] = band_values(&decode_srgb(&bytes).unwrap());
