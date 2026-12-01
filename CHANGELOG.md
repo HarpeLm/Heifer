@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+Hardening against crafted files that asked for far more memory or time than their size, and
+Rust 1.88 as the stated minimum.
+
+**Security**
+
+- Duplicate item IDs no longer copy an item's location once per `infe` box. A large `iloc`
+  entry named by thousands of `infe` boxes needed gigabytes; the first declaration now wins, and
+  items are looked up by ID instead of by a linear search.
+- Reading from a file or reader (`decode_reader*`, `read_info_reader`, `image::open`) loads item
+  extents up to twice the file size in total, like `HeifFile::item_data`. Overlapping extents
+  used to read the file once per extent.
+- Derived images (grid, overlay, `iden`) that repeat their inputs are refused when one walk
+  would visit more than 131,072 items or decode more than four times `max_pixels`. `read_info`
+  and `decode` could take billions of steps on a file of a few hundred kilobytes.
+- Grid tiles whose positions exceed 2^32 samples are refused instead of panicking.
+- AV1: a new sequence header empties the reference slots, so an inter frame cannot predict from
+  pictures with another subsampling (an out-of-bounds read). Tiles decoded in parallel no longer
+  each allocate loop restoration units for the whole frame (about 32 GB for a 16384×16384 frame
+  in 4096 tiles). An AVIF item may hold at most 32 frames.
+- `heifer_av1_dec::Decoder` refuses frames over 2^28 pixels by default
+  (`Decoder::with_max_pixels`, `DEFAULT_MAX_PIXELS`); `decode_frame` uses the default. heifer
+  passes `Options::max_pixels`.
+- HEVC: more than 16 pictures in the decoded picture buffer, and slice segments that overlap or
+  leave a gap, are errors. Copies of one slice used to decode the whole picture once each.
+  Arithmetic on POCs, `cu_qp_delta_abs` and persistent Rice statistics no longer overflows on
+  forged streams.
+- Image sequences hold at most four times `max_pixels` of frames waiting for display, and 4096
+  frames. Edit lists repeated over many samples no longer take quadratic time.
+- Uncompressed (`unci`) images check the data length before allocating their planes.
+- `image_crate::HeifSequenceDecoder::set_limits` applies `image::Limits` to sequences.
+- CLI: outputs are written to a `.partial` file and renamed, so a failed write keeps the
+  existing file and a symbolic link is replaced rather than written through. Two inputs that map
+  to the same output in one run are refused instead of overwriting each other.
+
+**Changed**
+
+- `rust-version` is 1.88: the code already used let chains, so 1.85 did not build.
+- Release binaries (`dist` profile) use fat LTO and one codegen unit: 2-3% faster decoding.
+
+**Performance**
+
+- AV1 CDEF filters in 16-bit lanes and the 4-column inverse DCT stores 32-bit lanes: about 2%
+  faster single-threaded AVIF decoding. The 238 items of the av1-avif test set still match dav1d.
+
 ## 0.10.1 — 2026-12-01
 
 Faster AVIF decoding with parallel tiles and loop filters, and in-place sRGB conversion.
