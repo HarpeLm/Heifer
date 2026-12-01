@@ -248,7 +248,7 @@ pub fn encode_with_format(
     encode_with_metadata_and_format(image, &Metadata::default(), format, options)
 }
 
-/// Like [`encode`], also storing EXIF, XMP and the ICC profile, e.g. those read by
+/// Like [`encode`], also storing EXIF, XMP, IPTC and the ICC profile, e.g. those read by
 /// [`read_metadata`](crate::read_metadata) from the original file:
 ///
 /// ```no_run
@@ -762,7 +762,7 @@ pub fn encode_hdr(base: &Image, hdr: &HdrImage, options: &EncodeOptions) -> Resu
     encode_hdr_with_metadata(base, hdr, &Metadata::default(), options)
 }
 
-/// Like [`encode_hdr`], also storing EXIF, XMP and the ICC profile of the base image.
+/// Like [`encode_hdr`], also storing EXIF, XMP, IPTC and the ICC profile of the base image.
 pub fn encode_hdr_with_metadata(
     base: &Image,
     hdr: &HdrImage,
@@ -1030,6 +1030,9 @@ fn encode_into(
         }
         if let Some(xmp) = &m.xmp {
             writer.add_xmp(image, xmp);
+        }
+        if let Some(iptc) = &m.iptc {
+            writer.add_iptc(image, iptc);
         }
     }
     Ok(image)
