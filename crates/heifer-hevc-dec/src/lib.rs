@@ -46,6 +46,7 @@ mod testutil;
 
 /// Errors produced while decoding an HEVC bitstream.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The bitstream ended before a complete syntax element could be read.
     #[error("unexpected end of bitstream")]
