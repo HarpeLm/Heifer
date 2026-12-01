@@ -273,8 +273,9 @@ pub fn temporal(refs: &SliceRefs<'_>, g: &PuGeom, ref_idx: i8, list: usize) -> O
         if c.ref_lt[n] != target_lt {
             return None;
         }
-        let col_diff = col.poc - ref_poc;
-        let curr_diff = refs.poc - target;
+        // POCs wrap on forged streams; `scale` clamps the differences.
+        let col_diff = col.poc.wrapping_sub(ref_poc);
+        let curr_diff = refs.poc.wrapping_sub(target);
         Some(if target_lt || col_diff == curr_diff {
             mv
         } else {
@@ -476,7 +477,11 @@ pub fn amvp(
                 if target_lt || poc == target {
                     m.mv[l]
                 } else {
-                    scale(m.mv[l], refs.poc - poc, refs.poc - target)
+                    scale(
+                        m.mv[l],
+                        refs.poc.wrapping_sub(poc),
+                        refs.poc.wrapping_sub(target),
+                    )
                 }
             })
     };
