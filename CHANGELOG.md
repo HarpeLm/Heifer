@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.2 — 2026-12-01
 
 Hardening against crafted files that asked for far more memory or time than their size, and
 Rust 1.88 as the stated minimum.
