@@ -2306,7 +2306,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 i32::from(self.frame.bit_depth()[1]),
             );
             for (r, &ry) in residual.iter_mut().zip(&self.luma_residual) {
-                *r += (i32::from(tb.res_scale_val) * ((ry << bd_c) >> bd_y)) >> 3;
+                // i64: a forged residual shifted by a 16-bit bd_c overflows i32.
+                let v = (i64::from(tb.res_scale_val) * ((i64::from(ry) << bd_c) >> bd_y)) >> 3;
+                *r = r.wrapping_add(v as i32);
             }
         }
 
