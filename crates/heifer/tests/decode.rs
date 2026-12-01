@@ -378,6 +378,12 @@ fn reads_iptc_of_a_real_file() {
             "HvK", "2006", "summer", "July", "holiday", "Hungary", "Budapest"
         ]
     );
+    // Re-encoding with the file's metadata keeps the block, once.
+    let meta = heifer::read_metadata(&bytes).unwrap();
+    assert_eq!(meta.iptc.as_deref(), Some(&block[..]));
+    let image = heifer::decode(&bytes).unwrap();
+    let again = heifer::encode_with_metadata(&image, &meta, &Default::default()).unwrap();
+    assert_eq!(heifer::read_iptc(&again).unwrap(), Some(block));
     // Files without IPTC are unchanged.
     let plain = heifer::encode_rgba8(16, 16, &[128; 16 * 16 * 4], &Default::default()).unwrap();
     assert_eq!(heifer::read_iptc(&plain).unwrap(), None);
