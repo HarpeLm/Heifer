@@ -40,6 +40,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       - run: cargo check --workspace --all-features --all-targets
+      - run: cargo check -p heifer --no-default-features
+      - run: cargo check -p heifer --no-default-features --features image
+  # Public API semver compatibility against the latest crates.io release.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: heifer,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec
+          feature-group: all-features
   # Release builds wrap integer overflows instead of panicking: replay the fuzz regressions
   # and the robustness tests the way users run the library.
   release:
