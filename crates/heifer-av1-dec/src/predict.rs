@@ -25,15 +25,23 @@ pub(crate) fn is_directional(mode: u8) -> bool {
 pub(crate) struct Plane {
     pub(crate) data: Vec<u16>,
     pub(crate) stride: usize,
+    /// Frame position of the first sample: not 0 in the planes of one tile.
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
 }
 
 impl Plane {
+    pub(crate) fn idx(&self, x: usize, y: usize) -> usize {
+        (y - self.y0) * self.stride + x - self.x0
+    }
+
     pub(crate) fn at(&self, x: usize, y: usize) -> i32 {
-        i32::from(self.data[y * self.stride + x])
+        i32::from(self.data[self.idx(x, y)])
     }
 
     pub(crate) fn set(&mut self, x: usize, y: usize, v: i32) {
-        self.data[y * self.stride + x] = v as u16;
+        let i = self.idx(x, y);
+        self.data[i] = v as u16;
     }
 }
 
@@ -130,9 +138,9 @@ pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock, pred_buf: &mut [i
             (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
             (false, false) => base_value,
         } as u16;
-        let stride = plane.stride;
         for i in 0..h {
-            plane.data[(y + i) * stride + x..][..w].fill(avg);
+            let start = plane.idx(x, y + i);
+            plane.data[start..][..w].fill(avg);
         }
         return;
     }
@@ -197,9 +205,9 @@ pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock, pred_buf: &mut [i
             }
         }
     }
-    let stride = plane.stride;
     for (i, pred_row) in pred.chunks_exact(w).enumerate() {
-        let dst = &mut plane.data[(y + i) * stride + x..][..w];
+        let start = plane.idx(x, y + i);
+        let dst = &mut plane.data[start..][..w];
         for (d, &s) in dst.iter_mut().zip(pred_row) {
             *d = s as u16;
         }
