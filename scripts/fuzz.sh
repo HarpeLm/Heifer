@@ -65,6 +65,8 @@ seed av1 "$ROOT/tests/fixtures/avif"
 
 # Share cores: the HEVC decoder is the deepest code, the container parser the fastest.
 share() { local n=$(( cores * $1 / 10 )); [ -n "$only" ] && n=$cores; [ "$n" -lt 1 ] && n=1; echo "$n"; }
+# -malloc_limit_mb catches single huge allocations: zeroed pages that are never touched do not
+# count towards -rss_limit_mb, so a 2 GB canvas from a 100-byte file went unnoticed.
 run() {
   local target=$1 jobs=$2; shift 2
   [ -n "$only" ] && [ "$only" != "$target" ] && return
@@ -72,6 +74,7 @@ run() {
   cargo +nightly fuzz run -O -s none "$target" "corpus/$target" -- \
     -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
     -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=20 \
+    -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
 mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1}
