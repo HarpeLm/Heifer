@@ -31,6 +31,7 @@ mod transform;
 
 /// Errors produced while encoding an image.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The input picture is not valid.
     #[error("invalid input: {0}")]
