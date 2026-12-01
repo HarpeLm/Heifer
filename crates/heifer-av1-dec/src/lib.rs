@@ -23,7 +23,7 @@ mod predict;
 mod spec_tables;
 mod transform;
 
-pub use decode::{Decoder, Picture, decode_frame};
+pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame};
 pub use frame::{FrameHeader, FrameType};
 pub use obu::{Obu, ObuType, obus};
 pub use sequence::SequenceHeader;
