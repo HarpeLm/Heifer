@@ -47,7 +47,7 @@ libheif-sys = "1"          # only if referenced directly
 heifer = "0.8"
 ```
 
-`heifer` needs Rust **1.85** (edition 2024) and has no non-Rust dependencies. To confirm
+`heifer` needs Rust **1.88** (edition 2024, let chains) and has no non-Rust dependencies. To confirm
 the C dependency really is gone:
 
 ```sh
