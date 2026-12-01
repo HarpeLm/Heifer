@@ -10,7 +10,8 @@ fn read(data: &[u8], config_obus: &[u8]) {
             let _ = SequenceHeader::parse(obu.payload);
         }
     }
-    let mut decoder = Decoder::new();
+    // Two threads: frames of several tiles take the parallel path.
+    let mut decoder = Decoder::new().with_threads(2);
     for frame in frames(data, config_obus).into_iter().flatten() {
         for tile in &frame.tiles {
             if let Ok(mut symbols) = SymbolDecoder::new(tile.data, frame.header.disable_cdf_update)
