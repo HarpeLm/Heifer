@@ -417,10 +417,23 @@ impl SequenceEncoder {
     /// Sets the maximum number of consecutive B pictures coded between P/IDR anchor pictures
     /// (`0` for low-delay P-only sequences). Use [`push`](Self::push) and [`flush`](Self::flush)
     /// when `b_frames > 0`. Values of `3` or more use hierarchical referenced B pictures.
+    /// At most 127: a larger POC jump between anchors exceeds half the 8-bit POC LSB range.
     #[must_use]
     pub fn with_b_frames(mut self, b_frames: usize) -> Self {
-        self.b_frames = b_frames;
+        self.b_frames = b_frames.min(127);
         self
+    }
+
+    /// Rejects a picture whose bit depth differs from its GOP's: only IDR pictures carry an SPS.
+    fn check_bit_depth(&self, planes: &Planes16<'_>) -> Result<(), Error> {
+        if self
+            .reference
+            .as_ref()
+            .is_some_and(|(_, r, _)| r.bit_depth[0] != planes.bit_depth)
+        {
+            return Err(Error::InvalidInput("bit depth changed within a GOP"));
+        }
+        Ok(())
     }
 
     fn reorder_pics(&self) -> u8 {
@@ -431,6 +444,9 @@ impl SequenceEncoder {
     /// it is an IDR picture (a sync sample: decodable without the pictures before it).
     pub fn encode(&mut self, planes: Planes16<'_>) -> Result<(EncodedPicture, bool), Error> {
         let keyframe = self.count % self.keyframe_interval == 0;
+        if !keyframe {
+            self.check_bit_depth(&planes)?;
+        }
         let poc = if keyframe { 0 } else { self.poc + 1 };
         let kind = match &self.reference {
             Some((ref_poc, reference, ref_motion)) if !keyframe => Kind::P {
@@ -491,6 +507,7 @@ impl SequenceEncoder {
             });
             return Ok(out);
         }
+        self.check_bit_depth(&planes)?;
         self.pending
             .push(PendingFrame::from_planes(self.count, planes));
         self.count += 1;
@@ -5204,6 +5221,44 @@ mod tests {
         }
         decoded.extend(dec.flush());
         assert_eq!(decoded.len(), pictures.len());
+    }
+
+    #[test]
+    fn b_frames_are_capped_and_bit_depth_is_fixed_within_a_gop() {
+        let enc = |b| {
+            SequenceEncoder::new(
+                16,
+                16,
+                CodingOptions {
+                    chroma_format: ChromaFormat::Monochrome,
+                    lossless: false,
+                },
+                EncoderConfig::default(),
+                30,
+            )
+            .with_b_frames(b)
+        };
+        assert_eq!(enc(1000).b_frames, 127);
+        let (y8, y10) = (vec![100u16; 256], vec![400u16; 256]);
+        let planes = |y, bit_depth| Planes16 {
+            y,
+            chroma: None,
+            bit_depth,
+        };
+        for b in [0, 2] {
+            let mut e = enc(b);
+            e.push(planes(&y8, 8)).unwrap();
+            assert!(
+                matches!(e.push(planes(&y10, 10)), Err(Error::InvalidInput(_))),
+                "b_frames {b}"
+            );
+        }
+        let mut e = enc(0);
+        e.encode(planes(&y8, 8)).unwrap();
+        assert!(matches!(
+            e.encode(planes(&y10, 10)),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]
