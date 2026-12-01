@@ -596,6 +596,10 @@ impl Sps {
         if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
             return Err(Error::Invalid("picture size is 0"));
         }
+        // Keeps PicSizeInCtbsY and tile counts within u32 before any size limit is checked.
+        if pic_width_in_luma_samples > 65536 || pic_height_in_luma_samples > 65536 {
+            return Err(Error::Invalid("picture size above 65536"));
+        }
         let mut conf_win_offsets = [0; 4];
         if r.flag()? {
             for o in &mut conf_win_offsets {
@@ -1209,6 +1213,20 @@ pub(crate) mod tests {
         assert!(sps.sample_adaptive_offset_enabled_flag);
         assert!(sps.strong_intra_smoothing_enabled_flag);
         assert_eq!(sps.st_rps_num_delta_pocs, vec![1]);
+    }
+
+    #[test]
+    fn rejects_huge_picture_size() {
+        // Width 0xFFFF_FFF0 would overflow PicSizeInCtbsY and size a 1 GB tile list.
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(0, 3).bit(true);
+        ptl(&mut w);
+        w.ue(0).ue(1).ue(0xFFFF_FFF0).ue(48);
+        w.bits(0, 32);
+        assert_eq!(
+            Sps::parse(&w.finish()).unwrap_err(),
+            Error::Invalid("picture size above 65536")
+        );
     }
 
     #[test]
