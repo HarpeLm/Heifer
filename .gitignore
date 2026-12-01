@@ -2,3 +2,6 @@ target/
 tests/fixtures/*
 !tests/fixtures/.gitkeep
 tests/conformance/
+.DS_Store
+repomix-*.xml
+.claude/settings.local.json
