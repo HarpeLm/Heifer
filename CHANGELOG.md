@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## Unreleased (1.0.0)
+
+First stable release candidate with a frozen public API, `#[non_exhaustive]` guarantees, MSRV
+1.88, IPTC writing, HDR PQ/HLG tone mapping to sRGB, and grey ICC profiles.
+
+**Breaking**
+
+- `GainMap`, `heifer_isobmff::Error`, `heifer_hevc_dec::Error`, and `heifer_hevc_enc::Error` are
+  now `#[non_exhaustive]` so future fields and error variants can be added without breaking `1.x`
+  compatibility.
 
 **New**
 
@@ -17,11 +26,23 @@
 - Grey ICC profiles, as monochrome photos carry: the `kTRC` curve converts them to sRGB, where
   they stay neutral, instead of an `Error::Unsupported`.
 
+**Fixed**
+
+- Embedding an ICC profile (such as Display P3) during HEIC encoding now sets HEVC SPS VUI
+  `colour_primaries` and `transfer_characteristics` to unspecified (`2`, `2`) instead of
+  BT.709/sRGB (`1`, `13`), preventing conflicting colour metadata while keeping the YCbCr/GBR
+  matrix intact.
+
 **Changed**
 
 - `decode_srgb*` no longer return `Error::Unsupported` for PQ and HLG transfers: use
   `decode_hdr` to keep the full range. With `Options::fallback_to_coded_color`, they used to
   return the coded PQ/HLG samples; they now return the tone-mapped image.
+- CI now checks decode-only builds (`--no-default-features`, `--no-default-features
+  --features image`) on MSRV Rust 1.88 and runs `cargo-semver-checks` across the published
+  library crates.
+- `docs/BENCHMARKS.md` refreshed for `0.10.2` with SSIM and bpp measurements against `x265` and
+  `libheif`.
 
 ## 0.10.2 — 2026-12-01
 
