@@ -608,6 +608,11 @@ impl Parser<'_, '_> {
     fn run(&mut self, header: &SliceHeader, sink: &mut impl Sink) -> Result<SliceStats, Error> {
         let layout_w = self.pic.layout.width;
         let mut ts = self.pic.layout.rs_to_ts[header.slice_segment_address as usize];
+        // Slice segments cover the picture in order, each starting after the last (§7.4.7.1).
+        // Copies of one slice at the same address otherwise each decoded the whole picture.
+        if ts != self.pic.decoded_ctbs {
+            return Err(Error::Invalid("slice segments overlap or leave a gap"));
+        }
         if !header.dependent_slice_segment_flag {
             self.pic.slice_addr_rs = header.slice_segment_address;
         }
@@ -1506,7 +1511,10 @@ impl Parser<'_, '_> {
                     abs += 1;
                 }
                 if abs == 5 {
-                    abs += self.eg_bypass(0)?;
+                    abs = self
+                        .eg_bypass(0)?
+                        .checked_add(abs)
+                        .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
                 }
                 let negative = abs > 0 && self.bypass() == 1;
                 self.is_cu_qp_delta_coded = true;
@@ -2051,9 +2059,11 @@ impl Parser<'_, '_> {
                         let rem = self.coeff_abs_level_remaining(rice)?;
                         if persistent_rice && first_remaining {
                             let stat = &mut self.ctx.stat_coeff[sb_type];
-                            if rem >= (3 << (*stat / 4)) {
+                            // In u64: the shift reaches 32 before `rem` stops raising it.
+                            let (rem, shift) = (u64::from(rem), *stat / 4);
+                            if rem >= (3u64 << shift) {
                                 *stat += 1;
-                            } else if 2 * rem < (1 << (*stat / 4)) && *stat > 0 {
+                            } else if 2 * rem < (1u64 << shift) && *stat > 0 {
                                 *stat -= 1;
                             }
                         }
@@ -2100,6 +2110,11 @@ impl Parser<'_, '_> {
     /// `coeff_abs_level_remaining` (§9.3.3.11): Rice prefix/suffix, then Exp-Golomb escape.
     #[inline(always)]
     fn coeff_abs_level_remaining(&mut self, rice: u32) -> Result<u32, Error> {
+        // Valid levels stay far below 2^28, and so does the Rice parameter that tracks them;
+        // a forged run of large levels would raise it until `prefix << rice` overflows.
+        if rice > 28 {
+            return Err(Error::Invalid("Rice parameter too large"));
+        }
         let prefix = self.engine.decode_bypass_unary_capped(32);
         if prefix > 32 {
             return Err(Error::Invalid("coeff_abs_level_remaining prefix too long"));
