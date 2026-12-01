@@ -28,7 +28,7 @@ pub(crate) fn decode_frame(
     let frames = heifer_av1_dec::frames(&data, &config.config_obus)?;
     // An AVIF image item is one temporal unit: layered images hold several frames, and the
     // picture is the last one shown (the highest spatial layer).
-    let mut decoder = heifer_av1_dec::Decoder::new();
+    let mut decoder = heifer_av1_dec::Decoder::new().with_threads(options.threads());
     let mut shown = None;
     for frame in &frames {
         // Before decoding, so that a huge frame size allocates nothing.
