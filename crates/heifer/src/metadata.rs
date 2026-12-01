@@ -1,5 +1,5 @@
-//! Image metadata: EXIF, XMP and ICC profile, plus a minimal EXIF (TIFF) reader for the most
-//! common fields.
+//! Image metadata: EXIF, XMP, IPTC and ICC profile, plus a minimal EXIF (TIFF) reader for the
+//! most common fields.
 
 use heifer_isobmff::{HeifFile, ItemId};
 
@@ -13,16 +13,20 @@ pub struct Metadata {
     pub exif: Option<Vec<u8>>,
     /// XMP packet (XML).
     pub xmp: Option<Vec<u8>>,
+    /// IPTC-IIM block, from an `iptc` item. IPTC stored inside the EXIF data stays there; use
+    /// [`read_iptc`] to find either.
+    pub iptc: Option<Vec<u8>>,
     /// Embedded ICC colour profile.
     pub icc_profile: Option<Vec<u8>>,
 }
 
 impl Metadata {
-    /// Empty metadata (no EXIF, XMP or ICC profile).
+    /// Empty metadata (no EXIF, XMP, IPTC or ICC profile).
     pub const fn new() -> Self {
         Self {
             exif: None,
             xmp: None,
+            iptc: None,
             icc_profile: None,
         }
     }
@@ -38,6 +42,13 @@ impl Metadata {
     #[must_use]
     pub fn with_xmp(mut self, xmp: Vec<u8>) -> Self {
         self.xmp = Some(xmp);
+        self
+    }
+
+    /// Sets the IPTC-IIM block, e.g. one read by [`read_iptc`].
+    #[must_use]
+    pub fn with_iptc(mut self, iptc: Vec<u8>) -> Self {
+        self.iptc = Some(iptc);
         self
     }
 
@@ -65,6 +76,7 @@ pub fn item_metadata(file: &HeifFile<'_>, id: ItemId) -> Result<Metadata, Error>
     Ok(Metadata {
         exif: file.exif(id)?,
         xmp: file.xmp(id)?,
+        iptc: file.iptc(id)?,
         icc_profile: file.icc_profile(id)?.map(<[u8]>::to_vec),
     })
 }
