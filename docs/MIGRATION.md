@@ -9,22 +9,27 @@ You usually switch for one of these reasons:
 - **Licence**: `libheif` is LGPL-3. `heifer` is `MIT OR Apache-2.0`.
 - **No C toolchain**: `heifer` has no build script, no `pkg-config`, no system library.
   It cross-compiles and builds for `wasm32-unknown-unknown` and `musl` out of the box.
-- **Memory safety**: `heifer` uses `#![forbid(unsafe_code)]`.
-- **Correctness**: bit-exact with `ffmpeg` on 62/62 comparable HEVC conformance streams.
+- **Safety and limits**: `heifer` uses `#![forbid(unsafe_code)]`, checks sizes before allocating,
+  and protects against crafted derived-image cycles.
+- **Correctness**: bit-exact with `ffmpeg` on 62/62 HEVC conformance streams, and identical to
+  `dav1d` on 238/238 `av1-avif` items (with film grain and quantizer matrices).
 
 The two APIs are shaped differently, so the switch is a rewrite of the call sites, not a
 one-line rename. This guide keeps the change mechanical.
 
-> `heifer` targets **HEIC/HEIF with HEVC**. It is not a drop-in for `libheif` pipelines
-> that rely on AVIF, VVC, AVC, JPEG/J2K, multi-layer HEVC or runtime plugins. See [What you give up](#what-you-give-up) before you start.
+> `heifer` decodes **HEIC/HEIF (HEVC)** and **AVIF (AV1)** and encodes **HEIC / `.heics`**.
+> It is not a drop-in for `libheif` pipelines that rely on AVIF encoding, VVC (`vvc1`),
+> H.264-in-HEIF (`avci`), JPEG/J2K-in-HEIF, multi-layer HEVC, or runtime plugins. See
+> [What you give up](#what-you-give-up) before you start.
 
 ## Contents
 
 - [Cargo.toml](#cargotoml)
 - [Decode a file](#decode-a-file)
+- [Thumbnails and bounded-memory previews](#thumbnails-and-bounded-memory-previews)
 - [Check the file type](#check-the-file-type)
 - [Multiple images](#multiple-images)
-- [Metadata: EXIF, XMP, ICC](#metadata-exif-xmp-icc)
+- [Metadata: EXIF, XMP, ICC, IPTC, CICP](#metadata-exif-xmp-icc-iptc-cicp)
 - [Encode a file](#encode-a-file)
 - [The `image` crate hooks](#the-image-crate-hooks)
 - [HDR gain maps](#hdr-gain-maps)
@@ -42,9 +47,15 @@ one-line rename. This guide keeps the change mechanical.
 libheif-rs = "3"
 libheif-sys = "1"          # only if referenced directly
 
-# after
+# after (full: HEIC/HEIF/AVIF decode + HEIC encode)
 [dependencies]
-heifer = "0.8"
+heifer = "0.10"
+
+# or decode-only (HEIC + AVIF, smaller dependency tree):
+# heifer = { version = "0.10", default-features = false, features = ["avif"] }
+
+# or HEIC decode-only (no encoder, no AV1):
+# heifer = { version = "0.10", default-features = false }
 ```
 
 `heifer` needs Rust **1.88** (edition 2024, let chains) and has no non-Rust dependencies. To confirm
@@ -94,11 +105,64 @@ let image: heifer::Image<u8> = heifer::decode_rgba8(&bytes, &heifer::Options::de
 let rgba: &[u8] = &image.data;              // ready to upload / save
 ```
 
+If you want `libheif`'s default sRGB conversion (ICC profiles, `nclx`/VUI, plus PQ/HLG tone
+mapping) and prefer streaming from a file without reading the whole container into memory first:
+
+```rust
+use std::fs::File;
+use std::io::BufReader;
+
+let reader = BufReader::new(File::open("./photo.heic")?);
+let options = heifer::Options::new().with_fallback_to_coded_color(true);
+let image: heifer::Image<u8> = heifer::decode_reader_srgb_rgba8(reader, &options)?;
+```
+
+From a byte slice, `heifer::decode_srgb_rgba8(&bytes, &options)` does the same.
+
+## Thumbnails and bounded-memory previews
+
+For file managers and photo galleries, decoding a 48–200 MP grid just to downscale it afterwards
+wastes hundreds of megabytes. `heifer` gives you two faster paths:
+
+1. **Bounded-memory downscaled preview** (`decode_preview_rgba8` / `decode_reader_preview_rgba8`):
+   decodes plain HEVC grid tiles directly into the target preview buffer and converts to sRGB,
+   keeping peak RAM bounded by a single tile plus the preview:
+
+```rust
+use std::fs::File;
+use std::io::BufReader;
+
+let reader = BufReader::new(File::open("./photo.heic")?);
+let decode = heifer::Options::new().with_fallback_to_coded_color(true);
+let preview_opts = heifer::PreviewOptions::new(640, 640).with_decode_options(decode);
+let preview: heifer::Image<u8> = heifer::decode_reader_preview_rgba8(reader, &preview_opts)?;
+```
+
+2. **Embedded thumbnails** (replacing `primary.thumbnail_ids()`):
+
+```rust
+// Quickest option: decodes the smallest embedded `thmb` item, if any.
+if let Some(thumb) = heifer::decode_thumbnail(&bytes)? {
+    let rgba = thumb.to_rgba8();
+}
+
+// Or pick a thumbnail meeting a minimum size threshold:
+let file = heifer::heifer_isobmff::HeifFile::parse(&bytes)?;
+for id in file.referencing_items(file.primary_id, b"thmb") {
+    if let Ok(Some((w, h))) = file.image_size(*id) {
+        if w.min(h) >= 256 {
+            let thumb = heifer::decode_item(&file, *id, 0)?;
+            break;
+        }
+    }
+}
+```
+
 ## Check the file type
 
 `libheif-rs` exposes `check_file_type(&bytes)` to validate a file before decoding it.
-`heifer::check_file_type` returns the same four variants, with `Supported` meaning an HEVC
-HEIF file that `heifer` can decode.
+`heifer::check_file_type` returns the same four variants, with `Supported` meaning a container
+brand `heifer` decodes.
 
 ```rust
 // before — libheif-rs
@@ -119,10 +183,9 @@ match check_file_type(&head) {
 ```
 
 Only the first 12 bytes are needed (box size, `ftyp`, major brand); any more are ignored. As
-in `libheif`, only the major brand is read: `heic`/`heix` are `Supported`, a generic
-`mif1`/`mif2`/`msf1` is `MayBe`, HEVC image sequences (`hevc`, `hevx`) are `Supported`, and
-AVIF, JPEG, JPEG 2000 and multi-layer HEVC (`heim`, `heis`) are `Unsupported` because `heifer`
-does not decode them.
+in `libheif`, only the major brand is read: `heic`/`heix`, HEVC image sequences (`hevc`, `hevx`),
+and AV1 images (`avif`) are `Supported`; generic `mif1`/`mif2`/`msf1` containers are `MayBe`;
+other brands (`.avis`, JPEG, JPEG 2000, multi-layer HEVC `heim`/`heis`) are `Unsupported`.
 
 ## Multiple images
 
@@ -157,10 +220,10 @@ for id in file.top_level_image_ids() {
 }
 ```
 
-## Metadata: EXIF, XMP, ICC
+## Metadata: EXIF, XMP, ICC, IPTC, CICP
 
-`libheif-rs` walks metadata blocks by type on the handle. `heifer` reads all three kinds
-at once, without decoding pixels.
+`libheif-rs` walks metadata blocks by type on the handle. `heifer` reads EXIF, XMP, IPTC, and
+the ICC profile at once, without decoding pixels (or via `read_metadata_reader` from `Read + Seek`).
 
 ```rust
 // before — libheif-rs
@@ -176,11 +239,12 @@ let meta = heifer::read_metadata(&bytes)?;
 let exif: Option<Vec<u8>> = meta.exif;         // raw TIFF
 let xmp:  Option<Vec<u8>> = meta.xmp;          // XML packet
 let icc:  Option<Vec<u8>> = meta.icc_profile;  // embedded ICC profile
+let iptc: Option<Vec<u8>> = meta.iptc;         // raw IPTC-IIM block (parsed via heifer::Iptc::parse)
 ```
 
 `heifer::read_metadata` never decodes the picture, so it is cheap. To inspect dimensions, bit
-depth, alpha presence and container kind (`heic`/`heif`/`heics`) without decoding pixels either,
-use `read_info` (or `read_info_reader` from a `Read + Seek`):
+depth, alpha presence and container kind (`heic`/`heif`/`heics`/`avif`) without decoding pixels
+either, use `read_info` (or `read_info_reader` from a `Read + Seek`):
 
 ```rust
 let info = heifer::read_info(&bytes)?;
@@ -193,6 +257,25 @@ There is also a tiny bounds-checked EXIF reader for common tags:
 if let Some(e) = meta.exif_fields() {
     // e.g. e.orientation(), camera make/model, date...
 }
+```
+
+### Raw colour tags (ICC + CICP / `nclx`)
+
+If your renderer manages wide-gamut display profiles itself (for example passing an ICC profile
+or H.273 CICP codes to GTK/Vulkan instead of calling `decode_srgb`), replace
+`handle.color_profile_raw()` and `handle.color_profile_nclx()` with `meta.icc_profile` and
+`heifer::heifer_isobmff`:
+
+```rust
+use heifer::heifer_isobmff::HeifFile;
+use heifer::heifer_isobmff::boxes::{ColorInfo, Property};
+
+let file = HeifFile::parse(&bytes)?;
+let icc: Option<&[u8]> = file.icc_profile(file.primary_id)?;
+let nclx = file.item_properties(file.primary_id)?.find_map(|p| match p {
+    Property::Color(ColorInfo::Nclx { primaries, transfer, .. }) => Some((*primaries, *transfer)),
+    _ => None,
+});
 ```
 
 ## Encode a file
@@ -336,8 +419,9 @@ typed [`heifer::Error`](https://docs.rs/heifer/latest/heifer/enum.Error.html):
 |---|---|
 | `Error::Container` | the HEIF container is invalid |
 | `Error::Hevc` | the HEVC bitstream could not be decoded |
-| `Error::Encode` | HEVC encoding failed |
-| `Error::Unsupported(String)` | a feature `heifer` does not implement yet (e.g. an ICC profile whose input space is not RGB, or PQ/HLG through `decode_srgb`) |
+| `Error::Av1` | the AV1 bitstream could not be decoded (`avif` feature) |
+| `Error::Encode` | HEVC encoding failed (`encoder` feature) |
+| `Error::Unsupported(String)` | a feature `heifer` does not implement yet (e.g. a non-RGB, non-grey ICC profile such as CMYK/Lab) |
 | `Error::Invalid(&'static str)` | the file is internally inconsistent |
 
 ```rust
@@ -353,18 +437,20 @@ match heifer::decode(&bytes) {
 | `libheif-rs` | `heifer` |
 |---|---|
 | `LibHeif::new()` | — (no global state; nothing to initialise) |
-| `HeifContext::read_from_file(path)` | `std::fs::read(path)` → `heifer::decode(&bytes)` |
-| `HeifContext::read_from_bytes(bytes)` | `heifer::decode(bytes)` |
-| `ctx.primary_image_handle()` | — (`decode` targets the primary image) |
+| `HeifContext::read_from_file(path)` | `File::open(path)` → `decode_reader*` (or `std::fs::read` → `decode*`) |
+| `HeifContext::read_from_bytes(bytes)` | `heifer::decode(bytes)` / `decode_rgba8` / `decode_srgb_rgba8` |
+| `ctx.primary_image_handle()` | — (`decode*` targets the primary image) |
 | `ctx.image_handle(id)` | `HeifFile::parse` → `heifer::decode_item(...)` (low-level) |
-| `ctx.top_level_image_ids()` / `number_of_top_level_images()` | `heifer::decode_all(&bytes)` (`HeifFile::top_level_image_ids()` for the IDs) |
-| `lib_heif.decode(&handle, ColorSpace::Rgb(_), None)` | `heifer::decode(&bytes)` (or `decode_rgba8` / `decode_reader_rgba8`) |
+| `ctx.top_level_image_ids()` / `number_of_top_level_images()` | `heifer::decode_all(&bytes)` (`decode_all_srgb_rgba8`, or `HeifFile::top_level_image_ids()`) |
+| `lib_heif.decode(&handle, ColorSpace::Rgb(_), None)` | `decode` / `decode_rgba8` / `decode_srgb_rgba8` / `decode_reader_srgb_rgba8` |
 | `handle.width()` / `height()` / `has_alpha_channel()` | `heifer::read_info(&bytes)` / `read_info_reader(reader)` (no pixel decode) |
+| `handle.thumbnail_ids()` / `handle.thumbnail(id)` | `decode_thumbnail(&bytes)` / `HeifFile::referencing_items(id, b"thmb")` + `decode_item` |
 | `check_file_type(&bytes)` / `FileTypeResult` | `heifer::check_file_type(&bytes)` / `heifer::FileTypeResult` |
-| `image.planes()` / `.interleaved` / `stride` | `image.data` (interleaved RGBA), `to_rgba8()`, `to_rgb8()` |
-| `handle.metadata_block_ids(b"Exif")` / `handle.metadata(id)` | `heifer::read_metadata(&bytes)` → `.exif` / `.xmp` / `.icc_profile` |
-| `image.scale(w, h, None)` | — (resize with the `image` crate) |
-| `HeifContext::new()` + `encode_image(...)` | `heifer::encode(&image, &EncodeOptions)`, `encode_rgb8`, `encode_rgba8` |
+| `image.planes()` / `.interleaved` / `stride` | `image.data` (interleaved RGBA), `to_rgba8()`, `into_rgb8()` |
+| `handle.metadata_block_ids(...)` / `handle.metadata(id)` | `heifer::read_metadata(&bytes)` → `.exif` / `.xmp` / `.icc_profile` / `.iptc` |
+| `handle.color_profile_raw()` / `handle.color_profile_nclx()` | `read_metadata()?.icc_profile` / `HeifFile::item_properties` (`ColorInfo::Nclx`) |
+| `image.scale(w, h, None)` | `decode_preview_rgba8` / `decode_reader_preview_rgba8` (bounded memory, or resize with `image`) |
+| `HeifContext::new()` + `encode_image(...)` | `heifer::encode*(&image, &EncodeOptions)`, `encode_rgb8`, `encode_rgba8` |
 | `RgbChroma::C444` / `EncoderQuality::Lossless` | `EncodeFormat::Ycbcr444` / `EncodeFormat::Lossless` with the `_with_format` functions |
 | `EncodingOptions` / `EncoderQuality` | `EncodeOptions::new().with_quality(q).with_max_threads(n)` |
 | `DecodingOptions::set_max_decoding_threads` | `Options::new().with_max_threads(n).with_max_pixels(p)` |
@@ -378,16 +464,18 @@ match heifer::decode(&bytes) {
   `DecodingOptions::set_ignore_transformations`). If you need the untransformed pixels,
   decode the item directly with the low-level API.
 - **Colour space is explicit.** `heifer::decode` returns the pixels in the file's own
-  colour space. Call `heifer::decode_srgb(&bytes)` to convert to sRGB (this is where the
-  ICC profile, `nclx` or the HEVC VUI is applied; matrix/TRC and LUT-based RGB profiles are
-  read, other input spaces are refused with `Error::Unsupported`, and PQ/HLG belong to
-  `heifer::decode_hdr`). libheif converts to sRGB by default, so if you relied on that, add
-  the `_srgb` call.
+  colour space. Call `heifer::decode_srgb` / `decode_srgb_rgba8` / `decode_reader_srgb_rgba8`
+  to convert to sRGB (this is where matrix/TRC RGB, LUT-based RGB and grey ICC profiles, `nclx`
+  and HEVC/AV1 VUI are applied, and PQ/HLG images are tone-mapped to sRGB; CMYK/Lab ICC profiles
+  return `Error::Unsupported` unless `Options::with_fallback_to_coded_color(true)` is set, while
+  `heifer::decode_hdr` keeps linear HDR light). libheif converts to sRGB by default, so if you
+  relied on that, use the `_srgb*` calls (or `PreviewOptions` which defaults to `to_srgb = true`).
 - **Always RGB(A), never planar.** There is no `ColorSpace::YCbCr` output and no `RgbChroma`
-  variant; you get interleaved RGBA (or RGB via `to_rgb8`). Conversion to RGB is done for
-  you.
+  variant; you get interleaved RGBA (or RGB via `to_rgb8` / `into_rgb8`). Conversion to RGB is
+  done for you.
 - **`u16` samples by default.** `decode` keeps the coded precision in `u16`; use
-  `decode_rgba8` for 8-bit output. `bit_depth` tells you what is meaningful.
+  `decode_rgba8` / `decode_srgb_rgba8` for 8-bit output. `bit_depth` tells you what is
+  meaningful.
 - **No stride.** Rows are packed contiguously; `width * 4` samples per row.
 - **Sequences: main track plus alpha auxiliary tracks.** `heifer::read_sequence` replaces
   `has_sequence` (`Some` when there is one) and gives the size, the track ID and each frame's
@@ -400,27 +488,29 @@ match heifer::decode(&bytes) {
 
 ## What you give up
 
-`heifer` is HEIC/HEIF-with-HEVC only. If your project needs any of the following, keep
-`libheif` (or use a dedicated pure-Rust crate) until these land:
+`heifer` targets still images and image sequences coded with HEVC or decoded from AV1. If your
+project needs any of the following, keep `libheif` (or pair `heifer` with a dedicated pure-Rust
+crate):
 
 | Capability | `libheif` | `heifer` | Verdict |
 |---|---|---|---|
 | HEIC / HEVC (8–12 bit, alpha, grids, overlays, transforms) | ✓ | ✓ | ready |
-| Apple + ISO 21496-1 HDR gain maps | ✓ | ✓ | ready |
-| EXIF / XMP / ICC | ✓ | ✓ | ready |
+| AVIF (AV1) decoding (8–12 bit, intra/inter, film grain, QM, `.avis`) | ✓ | ✓ (`avif` feature) | ready |
+| AVIF encoding | ✓ | — | out of scope (use `ravif` / `image`) |
+| VVC (`vvc1`), AVC (`avci`), JPEG-in-HEIF, JPEG 2000 / HTJ2K | ✓ | — | out of scope; different codecs |
+| Apple + ISO 21496-1 HDR gain maps | ✓ | ✓ | ready (decode + encode) |
+| EXIF / XMP / ICC / IPTC | ✓ | ✓ | ready (read + write) |
 | Multiple top-level images (burst, collection, dynamic HEIF) | ✓ | ✓ (`decode_all`) | ready |
-| AVIF (AV1), VVC, AVC, JPEG-in-HEIF, JPEG 2000 / HTJ2K | ✓ | — | out of scope; different codecs |
 | Uncompressed (ISO/IEC 23001-17) | ✓ | ✓ (`unci` as primary and auxiliary images) | ready for the supported layouts |
 | 15/16-bit extended precision tools | ✓ | partial | 16-bit coding passes conformance; the extended-precision tool is not implemented |
-| Image sequences (tracks, bursts, animations, MP4 with HEVC) | ✓ | ✓ (`read_sequence`, `decode_sequence`, `encode_sequence*`) | ready: P and B frames, TMVP, `auxl` alpha tracks, long-term references, display order |
+| Image sequences (tracks, bursts, animations, MP4 with HEVC, `.avis`) | ✓ | ✓ (`read_sequence`, `decode_sequence`, `encode_sequence*`) | ready: P and B frames, TMVP, `auxl` alpha tracks, long-term references, display order |
 | Depth maps, non-alpha auxiliary images | ✓ | ✓ (`auxiliary_images`, `decode_auxiliary`) | ready |
 | Region annotations / masks | ✓ | ✓ (`read_regions`, `add_region_item`) | ready |
-| Streaming / network `Reader` | ✓ | ✓ (`decode_reader`, `Read + Seek`) | ready: only the needed items are read |
+| Streaming / network `Reader` | ✓ | ✓ (`decode_reader*`, `Read + Seek`) | ready: only the needed items are read |
 | Runtime codec plugins | ✓ | — | by design (pure Rust, wasm, no `unsafe`) |
-| LUT-based ICC for an RGB input (`A2B0`/`A2B1`, `lut8`/`lut16`/`lutAtoB`) | ✓ | ✓ | ready |
+| RGB (`A2B0`/`A2B1`, `lut8`/`lut16`/`lutAtoB`) & grey ICC profiles | ✓ | ✓ | ready (CMYK/Lab input unsupported) |
 | ICC output tables (`B2A`) / soft proofing | ✓ | — | not needed to decode |
-| PQ / HLG transfer functions | ✓ (HDR) | ✓ (`decode_hdr`, no tone mapping) | ready |
-| IPTC | ✓ | ✓ (`read_iptc`, `item_iptc`) | ready (reading; writing not implemented) |
+| PQ / HLG transfer functions | ✓ (HDR) | ✓ (`decode_hdr` for linear light; `decode_srgb*` tone-maps to sRGB) | ready |
 
 If something in this table blocks you, that is worth an issue — it tells us what to build
 next.
