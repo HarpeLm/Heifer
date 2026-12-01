@@ -29,7 +29,7 @@ const CDEF_DIRECTIONS: [[[isize; 2]; 2]; 8] = [
 const CDEF_PRI_TAPS: [[i32; 2]; 2] = [[4, 2], [3, 3]];
 const CDEF_SEC_TAPS: [[i32; 2]; 2] = [[2, 1], [2, 1]];
 /// What the CDEF filter finds where cdef_get_at() has no sample.
-const UNAVAILABLE: i32 = i32::MAX;
+const UNAVAILABLE: i16 = i16::MAX;
 /// Side of the padded block CDEF filters: 8 samples and 2 on each side.
 const CDEF_BUF: usize = 12;
 const DIV_TABLE: [i64; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
@@ -347,7 +347,8 @@ impl FrameState<'_> {
             let row = &s.data[(y - 2) * s.stride..];
             let dst = &mut buf[i * CDEF_BUF + x_lo + 2 - x0..][..x_hi - x_lo];
             for (d, &v) in dst.iter_mut().zip(&row[x_lo..x_hi]) {
-                *d = i32::from(v);
+                // Samples have at most 12 bits.
+                *d = v as i16;
             }
         }
         let taps = ((pri >> coeff_shift) & 1) as usize;
@@ -616,26 +617,29 @@ fn filter_samples(
 /// Filters the `h` rows of `W` samples of a padded CDEF block, whole rows at a time so that
 /// the loops vectorize. `taps` holds each tap's offset, strength, dampingAdj and weight.
 fn cdef_rows<const W: usize>(
-    buf: &[i32; CDEF_BUF * CDEF_BUF],
+    buf: &[i16; CDEF_BUF * CDEF_BUF],
     h: usize,
     taps: &[(isize, i32, u32, i32); 12],
     out: &mut [[u16; 8]; 8],
 ) {
+    // In i16, twice the lanes of i32: samples have at most 12 bits, a tap adds at most
+    // 4 × 240 (weight × 12-bit strength), and 12 taps stay below 2^14.
+    let taps = taps.map(|(off, strength, adj, weight)| (off, strength as i16, adj, weight as i16));
     for (i, out_row) in out.iter_mut().enumerate().take(h) {
         let base = (i + 2) * CDEF_BUF + 2;
-        let v: [i32; W] = buf[base..base + W].try_into().unwrap();
-        let (mut sum, mut max, mut min) = ([0i32; W], v, v);
-        for &(off, strength, adj, weight) in taps {
+        let v: [i16; W] = buf[base..base + W].try_into().unwrap();
+        let (mut sum, mut max, mut min) = ([0i16; W], v, v);
+        for &(off, strength, adj, weight) in &taps {
             let start = (base as isize + off) as usize;
-            let p: &[i32; W] = buf[start..start + W].try_into().unwrap();
+            let p: &[i16; W] = buf[start..start + W].try_into().unwrap();
             for j in 0..W {
                 // All ones where the sample is available.
-                let mask = -i32::from(p[j] != UNAVAILABLE);
+                let mask = -i16::from(p[j] != UNAVAILABLE);
                 // constrain(), branch-free so that the loop vectorizes; 0 when the strength
-                // is 0. No overflow: samples are positive and UNAVAILABLE is the largest i32.
+                // is 0. No overflow: samples are positive and UNAVAILABLE is the largest i16.
                 let d = p[j] - v[j];
                 let c = (strength - (d.abs() >> adj)).max(0).min(d.abs());
-                let sign = d >> 31;
+                let sign = d >> 15;
                 sum[j] += (weight * ((c ^ sign) - sign)) & mask;
                 max[j] = max[j].max(p[j] & mask);
                 min[j] = min[j].min(p[j]);
@@ -643,7 +647,7 @@ fn cdef_rows<const W: usize>(
         }
         for j in 0..W {
             let s = sum[j];
-            out_row[j] = (v[j] + ((8 + s - i32::from(s < 0)) >> 4)).clamp(min[j], max[j]) as u16;
+            out_row[j] = (v[j] + ((8 + s - i16::from(s < 0)) >> 4)).clamp(min[j], max[j]) as u16;
         }
     }
 }
