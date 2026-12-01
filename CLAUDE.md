@@ -1,0 +1,39 @@
+# heifer
+
+Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBUTING.md`, `README.md`.
+
+## Layout
+
+- `crates/heifer-isobmff`: HEIF/ISOBMFF container parser (boxes, items, properties).
+- `crates/heifer-hevc-dec` / `heifer-hevc-enc`: HEVC decoder and encoder.
+- `crates/heifer-av1-dec`: AV1 decoder (AVIF).
+- `crates/heifer`: public API, colour conversion, `image` integration. `crates/heifer-cli`: CLI.
+- `fuzz/`: cargo-fuzz targets; `scripts/`: fixtures, conformance, fuzzing, benchmarks.
+
+## Commands (same gates as CI)
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy -p heifer --no-default-features --all-targets -- -D warnings   # decode-only build
+./scripts/fetch-fixtures.sh            # tests needing real files skip when missing
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+cargo build --workspace --target wasm32-unknown-unknown
+./scripts/fuzz.sh 30m <target>         # after touching a parser
+```
+
+## Never
+
+- Add C/C++ dependencies, build scripts needing system libs, or `unsafe` (workspace forbids it).
+- Panic on untrusted input: malformed files return an `Error`.
+- Change an existing public signature in a patch release (API is additive).
+- Commit sample photos, `.DS_Store` or `repomix-*.xml`.
+- Add `#[allow(...)]` without a comment saying why; leave a public item without a doc comment.
+- Batch files in one commit: one commit (and push) per file.
+- Mention Claude or add a Co-Authored-By trailer in commits or PRs.
+
+## Hooks (`.claude/hooks/`)
+
+`fmt.sh` runs rustfmt after each edit, `git-guard.sh` enforces the git rules above,
+`clippy-stop.sh` runs clippy on touched crates before a turn ends.
