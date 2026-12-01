@@ -84,14 +84,17 @@ const TX_CLASS_2D: usize = 0;
 const TX_CLASS_HORIZ: usize = 1;
 const TX_CLASS_VERT: usize = 2;
 
+/// Default limit on the pixels of a decoded frame: 2^28 (e.g. 16384×16384).
+pub const DEFAULT_MAX_PIXELS: u64 = 1 << 28;
+
 /// Decodes an intra frame on its own, with its film grain. Frames that refer to others go
-/// through a [`Decoder`].
+/// through a [`Decoder`]. Frames over [`DEFAULT_MAX_PIXELS`] are refused.
 pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
     if !frame.header.is_intra() || frame.header.show_existing_frame.is_some() {
         return Err(Error::Unsupported("inter frames"));
     }
     Ok(with_grain(
-        decode_coded(frame, &Default::default(), 1)?.picture,
+        decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
         frame,
     ))
 }
@@ -113,8 +116,12 @@ fn with_grain(mut picture: Picture, frame: &CodedFrame<'_>) -> Picture {
 #[derive(Default)]
 pub struct Decoder {
     slots: [Option<Arc<RefFrame>>; 8],
+    /// Sequence header of the last decoded frame: the slots were filled under it.
+    sequence: Option<SequenceHeader>,
     /// Threads the tiles and loop filters run on; 0 like 1.
     threads: usize,
+    /// Largest frame accepted, in pixels; 0 means [`DEFAULT_MAX_PIXELS`].
+    max_pixels: u64,
 }
 
 impl Decoder {
@@ -134,16 +141,38 @@ impl Decoder {
         self
     }
 
+    /// Refuses frames of more than `max_pixels` pixels; `0` means [`DEFAULT_MAX_PIXELS`]. The
+    /// frame header allows 65536×65536, tens of gigabytes of decoder state.
+    pub fn with_max_pixels(mut self, max_pixels: u64) -> Self {
+        self.max_pixels = max_pixels;
+        self
+    }
+
     /// Decodes `frame`, one of the frames of [`frames`](crate::frames) in order, and returns its
     /// picture, with its film grain, when the frame is shown. Reference frames keep the picture
     /// without grain, as the specification requires.
     pub fn decode(&mut self, frame: &CodedFrame<'_>) -> Result<Option<Picture>, Error> {
         let fh = &frame.header;
+        // A new sequence header starts a new coded video sequence (§7.5): earlier pictures may
+        // have another plane count or subsampling, and predicting from them read out of bounds.
+        if self.sequence.as_ref() != Some(&frame.sequence) {
+            self.slots = Default::default();
+            self.sequence = Some(frame.sequence.clone());
+        }
         let current = match fh.show_existing_frame {
             Some(idx) => self.slots[usize::from(idx)]
                 .clone()
                 .ok_or(Error::Invalid("shows an empty reference slot"))?,
-            None => Arc::new(decode_coded(frame, &self.slots, self.threads.max(1))?),
+            None => Arc::new(decode_coded(
+                frame,
+                &self.slots,
+                self.threads.max(1),
+                if self.max_pixels == 0 {
+                    DEFAULT_MAX_PIXELS
+                } else {
+                    self.max_pixels
+                },
+            )?),
         };
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if fh.refresh_frame_flags >> i & 1 == 1 {
@@ -186,8 +215,12 @@ fn decode_coded(
     frame: &CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
     threads: usize,
+    max_pixels: u64,
 ) -> Result<RefFrame, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
+    if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
+        return Err(Error::Unsupported("frame larger than the pixel limit"));
+    }
     if fh.upscaled_width != fh.frame_width {
         return Err(Error::Unsupported("superres"));
     }
@@ -343,8 +376,11 @@ struct FrameState<'h> {
     delta_lfs: Vec<[i8; 4]>,
     /// `LoopfilterTxSizes` per plane and 4×4 unit of that plane, `mi_stride` units per row.
     lf_tx_sizes: [Vec<u8>; 3],
-    /// Loop restoration units of each plane, row after row.
+    /// Loop restoration units of each plane, row after row. Empty in the state of one tile
+    /// decoded on its own, which logs its units in `lr_written` instead.
     lr_units: [Vec<LrUnit>; 3],
+    /// `(plane, index in lr_units, unit)` read by a tile decoded on its own, for `merge()`.
+    lr_written: Vec<(usize, usize, LrUnit)>,
 }
 
 /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a loop restoration unit.
@@ -436,6 +472,7 @@ impl<'h> FrameState<'h> {
             delta_lfs: vec![[0; 4]; units],
             lf_tx_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
+            lr_written: Vec::new(),
         };
         for plane in 0..num_planes {
             if fh.restoration.types[plane] != RestorationType::None {
@@ -481,6 +518,8 @@ impl<'h> FrameState<'h> {
             at(&info.mi_row_starts, row),
             at(&info.mi_col_starts, col),
         );
+        // Whole-frame unit tables in every tile multiplied memory by the tile count.
+        t.lr_units = Default::default();
         t.refs.clone_from(&self.refs);
         t.prev_segment_ids = Arc::clone(&self.prev_segment_ids);
         t.motion_field = Arc::clone(&self.motion_field);
@@ -539,12 +578,10 @@ impl<'h> FrameState<'h> {
                 &((rows.start * 4) >> sy..(rows.end * 4) >> sy),
                 &((cols.start * 4) >> sx..(cols.end * 4) >> sx),
             );
-            for (dst, src) in self.lr_units[plane].iter_mut().zip(&t.lr_units[plane]) {
-                // Each unit is read by the tile holding its top left superblock.
-                if src.kind != 0 {
-                    *dst = *src;
-                }
-            }
+        }
+        // Each unit is read by the tile holding its top left superblock.
+        for &(plane, index, unit) in &t.lr_written {
+            self.lr_units[plane][index] = unit;
         }
         copy_rect(
             &mut self.cdef_idx,
@@ -1080,7 +1117,11 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             for unit_row in row_start..row_end {
                 for unit_col in col_start..col_end {
                     let u = self.read_lr_unit(plane, frame_type)?;
-                    self.f.lr_units[plane][unit_row * unit_cols + unit_col] = u;
+                    let index = unit_row * unit_cols + unit_col;
+                    match self.f.lr_units[plane].get_mut(index) {
+                        Some(dst) => *dst = u,
+                        None => self.f.lr_written.push((plane, index, u)),
+                    }
                 }
             }
         }
