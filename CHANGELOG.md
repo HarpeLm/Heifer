@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 — 2026-12-01
+
+Faster AVIF decoding with parallel tiles and loop filters, and in-place sRGB conversion.
+
+**Performance**
 
 - `decode_srgb*` converts images with ICC or `nclx` colour to sRGB in place, halving their peak
   memory. The output pixels are unchanged.
