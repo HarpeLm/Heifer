@@ -7,8 +7,9 @@
 //! which is what a viewer without colour management expects.
 //!
 //! LUT profiles are read for an RGB input profile and an XYZ or Lab connection space. Output
-//! (`B2A`) tables are not needed to decode. Profiles in another input space (CMYK, Lab, XYZ)
-//! are refused with [`Error::Unsupported`](crate::Error::Unsupported).
+//! (`B2A`) tables are not needed to decode. Grey profiles (monochrome photos) are read through
+//! their `kTRC` tone curve. Profiles in another input space (CMYK, Lab, XYZ) are refused with
+//! [`Error::Unsupported`](crate::Error::Unsupported).
 //!
 //! Files that carry no ICC profile but `nclx` colour information are converted from those
 //! primaries and transfer function instead.
@@ -395,7 +396,7 @@ fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u1
     }
 }
 
-/// A parsed RGB ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
+/// A parsed RGB or grey ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
 pub(crate) enum Profile {
     MatrixTrc(MatrixTrc),
     Lut(LutProfile),
@@ -410,15 +411,32 @@ pub(crate) struct MatrixTrc {
 
 impl Profile {
     /// Parses an RGB ICC profile: the relative-colorimetric LUT (`A2B1`) when it has one, else
-    /// the perceptual one (`A2B0`), else its matrix/TRC tags. Profiles in another input space,
-    /// or without any usable transform, are reported as unsupported.
+    /// the perceptual one (`A2B0`), else its matrix/TRC tags; or a grey profile, by its `kTRC`
+    /// curve. Profiles in another input space, or without any usable transform, are reported as
+    /// unsupported.
     pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
         if data.len() < 132 || data.get(36..40) != Some(b"acsp") {
             return Err(Error::Unsupported("malformed ICC profile".into()));
         }
+        let count = u32::from_be_bytes(data[128..132].try_into().unwrap()) as usize;
+        if count > (data.len() - 132) / 12 {
+            return Err(Error::Unsupported("malformed ICC profile".into()));
+        }
+        if data.get(16..20) == Some(b"GRAY") {
+            // A grey stays neutral: in relative colorimetry its luminance is the sRGB linear value.
+            let curve = tag(data, count, b"kTRC")
+                .and_then(parse_curve)
+                .ok_or_else(|| {
+                    Error::Unsupported("grey ICC profile without a tone curve".into())
+                })?;
+            return Ok(Self::MatrixTrc(MatrixTrc {
+                curves: [curve.clone(), curve.clone(), curve],
+                matrix: IDENTITY,
+            }));
+        }
         if data.get(16..20) != Some(b"RGB ") {
             return Err(Error::Unsupported(
-                "ICC profile that is not an RGB profile".into(),
+                "ICC profile that is not an RGB or grey profile".into(),
             ));
         }
         let pcs = match data.get(20..24) {
@@ -426,10 +444,6 @@ impl Profile {
             Some(b"Lab ") => Some(Pcs::Lab),
             _ => None,
         };
-        let count = u32::from_be_bytes(data[128..132].try_into().unwrap()) as usize;
-        if count > (data.len() - 132) / 12 {
-            return Err(Error::Unsupported("malformed ICC profile".into()));
-        }
         // Device to PCS: relative colorimetric first (what a viewer uses for photographs),
         // then perceptual. Matrix/TRC is the fallback when there is no usable LUT.
         let mut lut_error = None;
@@ -1837,6 +1851,37 @@ mod tests {
             Some(curve) => assert!((curve.apply(0.5) - 0.5f32.powf(2.2)).abs() < 1e-4),
             None => panic!("a parametric gamma curve was not read"),
         }
+    }
+
+    #[test]
+    fn grey_profiles_keep_greys_neutral() {
+        let linear = b"curv\0\0\0\0\0\0\0\0".to_vec();
+        let mut grey = profile_with_tags(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.9642, 1.0, 0.8249],
+            &linear,
+            &[(b"kTRC", linear.clone())],
+        );
+        grey[16..20].copy_from_slice(b"GRAY");
+        let mut input = image(8, &[[128, 128, 128], [0, 0, 0], [255, 255, 255]]);
+        Profile::parse(&grey).unwrap().to_srgb(&mut input);
+        // A linear 0.5 grey is sRGB 188.
+        let samples: Vec<u16> = input
+            .data
+            .chunks_exact(4)
+            .flat_map(|p| p[..3].to_vec())
+            .collect();
+        assert_eq!(samples, [188, 188, 188, 0, 0, 0, 255, 255, 255]);
+
+        // Without its tone curve, a grey profile is refused.
+        let mut no_curve = profile_with_tags(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.9642, 1.0, 0.8249],
+            &linear,
+            &[],
+        );
+        no_curve[16..20].copy_from_slice(b"GRAY");
+        assert!(Profile::parse(&no_curve).is_err());
     }
 
     #[test]
