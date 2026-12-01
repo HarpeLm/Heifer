@@ -478,3 +478,23 @@ fn qm_10() {
 fn qm_inter() {
     check_sequence("qm_inter");
 }
+
+/// Found by review: an inter frame under a new sequence header predicted from pictures decoded
+/// under the old one, read their smaller chroma planes out of bounds. A new sequence header
+/// empties the reference slots, so the frame is rejected.
+#[test]
+fn new_sequence_header_drops_references() {
+    let (data, _) = read("inter");
+    let (data_444, _) = read("inter_yuv444");
+    let frames = heifer_av1_dec::frames(&data, &[]).unwrap();
+    let sequence_444 = heifer_av1_dec::frames(&data_444, &[]).unwrap()[0]
+        .sequence
+        .clone();
+    assert_ne!(frames[0].sequence, sequence_444);
+    let mut decoder = heifer_av1_dec::Decoder::new();
+    decoder.decode(&frames[0]).unwrap();
+    let mut inter = frames[1].clone();
+    assert!(!inter.header.is_intra());
+    inter.sequence = sequence_444;
+    assert!(decoder.decode(&inter).is_err());
+}
