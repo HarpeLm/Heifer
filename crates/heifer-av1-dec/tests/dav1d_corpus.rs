@@ -65,7 +65,7 @@ fn pixels_match_dav1d() {
             let data = file.item_data(item.id).unwrap();
             // The last frame shown is the item's picture (its highest spatial layer).
             let picture = heifer_av1_dec::frames(&data, &config.config_obus).and_then(|frames| {
-                let mut decoder = heifer_av1_dec::Decoder::new();
+                let mut decoder = heifer_av1_dec::Decoder::new().with_threads(0);
                 let mut shown = None;
                 for frame in &frames {
                     shown = decoder.decode(frame)?.or(shown);
