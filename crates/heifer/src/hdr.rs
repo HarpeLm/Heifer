@@ -17,7 +17,8 @@
 //! Files whose `nclx` transfer characteristics are PQ (16) or HLG (18) hold an HDR signal instead
 //! of an SDR one. [`decode_hdr`] linearises them with SMPTE ST 2084 or the BT.2100 HLG OOTF, on a
 //! scale where 1.0 is the BT.2408 reference white of 203 cd/m²: a PQ signal reaches
-//! `10000 / 203` and HLG `1000 / 203`. No tone mapping is applied.
+//! `10000 / 203` and HLG `1000 / 203`. No tone mapping is applied:
+//! [`decode_srgb`](crate::decode_srgb) gives a tone-mapped SDR image instead.
 
 mod iso21496;
 
@@ -240,7 +241,8 @@ pub fn decode_hdr(bytes: &[u8]) -> Result<HdrImage, Error> {
 ///
 /// The limit applies to gain maps. PQ and HLG transfers are returned over their full range
 /// ([`HdrImage::headroom`] is then about 49.3 and 4.9), with no tone mapping: a display pipeline
-/// that cannot show that range has to tone-map the result.
+/// that cannot show that range has to tone-map the result, or use
+/// [`decode_srgb`](crate::decode_srgb) for an SDR image.
 pub fn decode_hdr_with_options(
     bytes: &[u8],
     options: &Options,
