@@ -33,6 +33,22 @@ jobs:
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features image
+  # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - run: cargo check --workspace --all-features --all-targets
+  # Release builds wrap integer overflows instead of panicking: replay the fuzz regressions
+  # and the robustness tests the way users run the library.
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release -p heifer --all-features --test fuzz_regressions --test robustness
+      - run: cargo test --release -p heifer-hevc-dec --test fuzz_regressions
   # Supply chain: RustSec advisories, licences, duplicate and banned crates, crate sources.
   deny:
     runs-on: ubuntu-latest
