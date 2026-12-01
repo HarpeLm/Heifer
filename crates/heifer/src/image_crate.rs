@@ -205,6 +205,8 @@ pub struct HeifSequenceDecoder {
     options: Options,
     /// Duration of each frame, in display order.
     delays: Vec<image::Delay>,
+    /// Frame size, for [`set_limits`](Self::set_limits).
+    size: (u32, u32),
 }
 
 impl HeifSequenceDecoder {
@@ -240,6 +242,7 @@ impl HeifSequenceDecoder {
             bytes,
             options: *options,
             delays,
+            size: (info.width, info.height),
         })
     }
 
@@ -251,6 +254,20 @@ impl HeifSequenceDecoder {
     /// Whether the sequence has no frame.
     pub fn is_empty(&self) -> bool {
         self.delays.is_empty()
+    }
+
+    /// Applies `image` limits, as [`ImageDecoder::set_limits`] does for still images
+    /// (`AnimationDecoder` has no such method): the frame size must fit, and `max_alloc` caps
+    /// the pixels of each frame.
+    pub fn set_limits(&mut self, limits: Limits) -> ImageResult<()> {
+        limits.check_support(&image::LimitSupport::default())?;
+        limits.check_dimensions(self.size.0, self.size.1)?;
+        if let Some(max_alloc) = limits.max_alloc {
+            // Frames are decoded at 16 bits per sample before conversion.
+            let cap = (max_alloc / 8).max(1);
+            self.options.max_pixels = self.options.max_pixels().min(cap);
+        }
+        Ok(())
     }
 }
 
