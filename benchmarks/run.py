@@ -121,10 +121,22 @@ def bd_rate(ref, test):
     return (np.exp((i2 - i1) / (hi - lo)) - 1) * 100
 
 
+def ssim_db(s):
+    """Maps SSIM in [0, 1] to -10 * log10(1 - s) so Bjøntegaard interpolation is linear."""
+    return -10.0 * float(np.log10(max(1.0 - s, 1e-6)))
+
+
 def rgb_psnr(src, png):
     out = run(["ffmpeg", "-hide_banner", "-i", src, "-i", png, "-lavfi",
                "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]psnr", "-f", "null", "-"]).stderr
     m = re.search(r"average:([\d.]+)", out)
+    return float(m.group(1)) if m else None
+
+
+def rgb_ssim(src, png):
+    out = run(["ffmpeg", "-hide_banner", "-i", src, "-i", png, "-lavfi",
+               "[0]format=rgb24[a];[1]format=rgb24[b];[a][b]ssim", "-f", "null", "-"]).stderr
+    m = re.search(r"All:([\d.]+)", out)
     return float(m.group(1)) if m else None
 
 
@@ -164,7 +176,7 @@ def bench_encode(images):
 
 
 def bench_x265(image):
-    """BD-rate of heifer's HEVC encoder vs x265 presets, on YUV (PSNR 6:1:1), if available."""
+    """BD-rate of heifer's HEVC encoder vs x265 presets, on YUV (PSNR 6:1:1 and SSIM), if available."""
     if "libx265" not in run(["ffmpeg", "-hide_banner", "-encoders"]).stdout:
         return None
     yuv = os.path.join(WORK, "x265.yuv")
@@ -180,11 +192,18 @@ def bench_x265(image):
         y, u, v = map(float, re.search(r"y:([\d.]+) u:([\d.]+) v:([\d.]+)", out).groups())
         return (6 * y + u + v) / 8
 
+    def yuv_ssim(stream):
+        out = run(["ffmpeg", "-hide_banner", "-f", "rawvideo", "-s", f"{w}x{h}", "-pix_fmt", "yuv420p",
+                   "-i", yuv, "-i", stream, "-lavfi", "ssim", "-f", "null", "-"]).stderr
+        m = re.search(r"All:([\d.]+)", out)
+        return float(m.group(1)) if m else None
+
     stream = os.path.join(WORK, "x.hevc")
     heifer = []
     for qp in (22, 27, 32, 37):
         run([os.path.join(RELEASE, "examples/encode_yuv"), yuv, str(w), str(h), str(qp), stream], check=True)
-        heifer.append((os.path.getsize(stream), yuv_psnr(stream)))
+        size = os.path.getsize(stream)
+        heifer.append((size, size * 8 / (w * h), yuv_psnr(stream), yuv_ssim(stream)))
     out = {}
     for preset in ("ultrafast", "medium", "slow"):
         pts = []
@@ -192,8 +211,17 @@ def bench_x265(image):
             run(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-s", f"{w}x{h}", "-pix_fmt",
                  "yuv420p", "-i", yuv, "-c:v", "libx265", "-preset", preset, "-x265-params",
                  f"crf={crf}:keyint=1:log-level=0:info=0", "-frames:v", "1", stream], check=True)
-            pts.append((os.path.getsize(stream), yuv_psnr(stream)))
-        out[preset] = bd_rate(pts, heifer)
+            size = os.path.getsize(stream)
+            pts.append((size, size * 8 / (w * h), yuv_psnr(stream), yuv_ssim(stream)))
+        out[preset] = {
+            "psnr_bd": bd_rate([(p[0], p[2]) for p in pts], [(p[0], p[2]) for p in heifer]),
+            "ssim_bd": bd_rate(
+                [(p[0], ssim_db(p[3])) for p in pts if p[3] is not None],
+                [(p[0], ssim_db(p[3])) for p in heifer if p[3] is not None],
+            ),
+            "points": pts,
+            "heifer": heifer,
+        }
     return out
 
 
@@ -274,6 +302,8 @@ def bench_libheif(image, threads):
 
     encode_dir = os.path.join(out, "encode")
     os.makedirs(encode_dir, exist_ok=True)
+    probe = run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", image])
+    img_w, img_h = map(int, probe.stdout.strip().split(","))
 
     def encode_point(encoder, q):
         heic = os.path.join(encode_dir, f"{encoder}_q{q}.heic")
@@ -287,18 +317,28 @@ def bench_libheif(image, threads):
         if os.path.exists(png):
             os.remove(png)
         run([HEIFER_CLI, heic, png, "-f"])
+        size = os.path.getsize(heic)
         p = rgb_psnr(image, png) if os.path.exists(png) else None
-        return {"q": q, "size": os.path.getsize(heic), "psnr": p, "ms": ms}
+        s = rgb_ssim(image, png) if os.path.exists(png) else None
+        return {"q": q, "size": size, "bpp": size * 8 / (img_w * img_h), "psnr": p, "ssim": s, "ms": ms}
 
     heifer_points = [p for q in (40, 60, 75, 85, 95) if (p := encode_point("heifer", q))]
     libheif_points = [p for q in (30, 40, 50, 60, 70, 80) if (p := encode_point("libheif", q))]
     bd = None
+    bd_ssim = None
     if len(heifer_points) >= 3 and len(libheif_points) >= 3:
-        bd = bd_rate([(p["size"], p["psnr"]) for p in heifer_points],
-                     [(p["size"], p["psnr"]) for p in libheif_points])
-    print(f"libheif encode: BD-rate libheif vs heifer {bd:+.1f}%" if bd is not None else "libheif encode: no overlap")
+        bd = bd_rate([(p["size"], p["psnr"]) for p in heifer_points if p["psnr"] is not None],
+                     [(p["size"], p["psnr"]) for p in libheif_points if p["psnr"] is not None])
+        bd_ssim = bd_rate(
+            [(p["size"], ssim_db(p["ssim"])) for p in heifer_points if p["ssim"] is not None],
+            [(p["size"], ssim_db(p["ssim"])) for p in libheif_points if p["ssim"] is not None],
+        )
+    print(f"libheif encode: BD-rate PSNR {bd:+.1f}%" if bd is not None else "libheif encode: no overlap")
+    if bd_ssim is not None:
+        print(f"libheif encode: BD-rate SSIM {bd_ssim:+.1f}%")
     return {"version": version, "decode": decode, "image": os.path.basename(image),
-            "encode": {"heifer": heifer_points, "libheif": libheif_points, "bd_rate": bd}}
+            "encode": {"heifer": heifer_points, "libheif": libheif_points,
+                       "bd_rate": bd, "bd_rate_ssim": bd_ssim}}
 
 
 def machine():
@@ -389,11 +429,13 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
              "thread; heifer encodes tiles on all cores.\n")
     if x265:
         L.append("### HEVC encoder vs x265\n")
-        L.append("BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 on YUV, photo):\n")
-        L.append("| x265 preset | heifer vs x265 |")
-        L.append("|---|---|")
+        L.append("BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 and SSIM on YUV, photo):\n")
+        L.append("| x265 preset | BD-rate (PSNR) | BD-rate (SSIM) |")
+        L.append("|---|---|---|")
         for preset, v in x265.items():
-            L.append(f"| `{preset}` | {v:+.1f}% |")
+            psnr_bd = f"{v['psnr_bd']:+.1f}%" if v.get("psnr_bd") is not None else "no overlap"
+            ssim_bd = f"{v['ssim_bd']:+.1f}%" if v.get("ssim_bd") is not None else "no overlap"
+            L.append(f"| `{preset}` | {psnr_bd} | {ssim_bd} |")
         L.append("")
     if libheif:
         v = libheif["version"]
@@ -414,19 +456,26 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
                      f"{fmt_ms(r['libheif_cli_ms'])} | {psnr(r['heifer_psnr'])} | {psnr(r['libheif_psnr'])} |")
         L.append("")
         enc = libheif["encode"]
-        L.append(f"Encoding `{libheif['image']}`, median of 3 runs each. PSNR against the source, "
-                 "decoded by heifer.\n")
-        L.append("| Encoder | Quality | Size | PSNR | Time |")
-        L.append("|---|---|---|---|---|")
+        L.append(f"Encoding `{libheif['image']}`, median of 3 runs each. PSNR and SSIM against the "
+                 "source, decoded by heifer.\n")
+        L.append("| Encoder | Quality | Size | bpp | PSNR | SSIM | Time |")
+        L.append("|---|---|---|---|---|---|---|")
         for name, points in (("heifer", enc["heifer"]), ("libheif x265", enc["libheif"])):
             for p in points:
-                L.append(f"| {name} | {p['q']} | {p['size'] / 1000:.0f} KB | {p['psnr']:.1f} dB | "
-                         f"{p['ms']:.0f} ms |")
+                bpp = f"{p['bpp']:.3f}" if p.get("bpp") is not None else "—"
+                psnr_s = f"{p['psnr']:.1f} dB" if p.get("psnr") is not None else "—"
+                ssim_s = f"{p['ssim']:.4f}" if p.get("ssim") is not None else "—"
+                L.append(f"| {name} | {p['q']} | {p['size'] / 1000:.0f} KB | {bpp} | {psnr_s} | "
+                         f"{ssim_s} | {p['ms']:.0f} ms |")
         L.append("")
         if enc["bd_rate"] is not None:
             bigger = "larger" if enc["bd_rate"] >= 0 else "smaller"
             L.append(f"At equal PSNR, libheif's files are {abs(enc['bd_rate']):.1f}% {bigger} than "
                      "heifer's (Bjøntegaard, size difference at matched quality).\n")
+        if enc.get("bd_rate_ssim") is not None:
+            bigger = "larger" if enc["bd_rate_ssim"] >= 0 else "smaller"
+            L.append(f"At equal SSIM, libheif's files are {abs(enc['bd_rate_ssim']):.1f}% {bigger} than "
+                     "heifer's (Bjøntegaard, size difference at matched SSIM).\n")
     path = os.path.join(ROOT, "docs/BENCHMARKS.md")
     open(path, "w").write("\n".join(L))
     return path
