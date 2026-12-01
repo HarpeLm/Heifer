@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**New**
+
+- IPTC writing: `Metadata::iptc` and `Metadata::with_iptc`. `encode_with_metadata` and its
+  variants store the block as an `iptc` item, and `HeifWriter::add_iptc` adds one directly.
+  `read_metadata` fills the field from the `iptc` item, so re-encoding a photo keeps its IPTC;
+  IPTC stored inside the EXIF data stays there and is not copied a second time.
+
 ## 0.10.2 — 2026-12-01
 
 Hardening against crafted files that asked for far more memory or time than their size, and
