@@ -1089,12 +1089,14 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
 ) -> Result<ItemId, Error> {
     let (width, height) = (source.width, source.height);
     let qp = options.qp();
+    let (primaries, transfer) = if icc.is_some() { (2, 2) } else { (1, 13) };
+    let matrix = match format {
+        EncodeFormat::Lossless => 0,
+        _ => 6,
+    };
     let color = EncoderConfig {
         qp,
-        colour: match format {
-            EncodeFormat::Lossless => (1, 13, 0),
-            _ => (1, 13, 6),
-        },
+        colour: (primaries, transfer, matrix),
         speed: options.speed.preset(),
         ..EncoderConfig::default()
     };
