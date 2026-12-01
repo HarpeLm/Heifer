@@ -156,6 +156,7 @@ fn hlg_to_linear(rgb: [f32; 3]) -> [f32; 3] {
 
 /// An HDR gain map, ready to be applied.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GainMap {
     /// Width of the gain map (usually half the image width), after rotation and mirroring.
     pub width: u32,
