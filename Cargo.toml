@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.10.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/HarpeLm/Heifer"
 homepage = "https://harpelm.github.io/Heifer/"
@@ -23,6 +23,11 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+# rust-version went from 1.85 to 1.88 to state what the code already needs (let chains), which
+# turns on lints for APIs newer than 1.85. Adopting them is a separate cleanup.
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
 
 # The codecs run conformance streams and real photos in their tests: unoptimized, those take
 # most of the suite's time. Optimizing them keeps overflow checks and debug assertions on.
@@ -38,4 +43,7 @@ opt-level = 3
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
-lto = "thin"
+# Measured on an M5: 2-3% faster decoding than the plain release profile (12 MP HEIC and
+# AVIF, one thread).
+lto = "fat"
+codegen-units = 1
