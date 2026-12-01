@@ -1,6 +1,7 @@
 //! High-level view of a HEIF file: items, their properties, references and data.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::boxes::{
     self, Av1Config, ComponentDescriptions, ConstructionMethod, FileType, Grid, HevcConfig,
@@ -45,8 +46,10 @@ pub struct HeifFile<'a> {
     /// All item references from `iref`.
     pub references: Vec<ItemReference>,
     idat: Option<&'a [u8]>,
-    /// Subtype bytes of the `auxC` property of each auxiliary item.
-    auxiliary_subtypes: Vec<(ItemId, Vec<u8>)>,
+    /// Subtype bytes of each `ipco` property (`Some` for `auxC` only), by property index - 1.
+    auxiliary_type_data: Vec<Option<Vec<u8>>>,
+    /// Position of each item in `items` when parsed: lookups were linear, and done per item.
+    index: HashMap<ItemId, usize>,
 }
 
 impl<'a> HeifFile<'a> {
@@ -116,16 +119,27 @@ impl<'a> HeifFile<'a> {
         }
         let primary_id = primary_id.ok_or(Error::MissingBox(FourCC(*b"pitm")))?;
 
+        // Index by ID, keeping the first entry as the linear search did: a lookup per item made
+        // assembly quadratic in the number of `infe` boxes.
+        let mut associations_by_id = HashMap::new();
+        for (id, a) in associations {
+            associations_by_id.entry(id).or_insert(a);
+        }
+        let mut locations_by_id = HashMap::new();
+        for l in locations {
+            locations_by_id.entry(l.id).or_insert(l);
+        }
+        // Item IDs are unique (ISO/IEC 14496-12 8.11.6). Keep the first of duplicates: each copy
+        // would otherwise clone the same location, so a few bytes of `infe` multiplied a large
+        // `iloc` into gigabytes.
+        let mut seen = HashSet::new();
         let items: Vec<Item> = infos
             .into_iter()
+            .filter(|info| seen.insert(info.id))
             .map(|info| Item {
                 id: info.id,
-                properties: associations
-                    .iter()
-                    .find(|(id, _)| *id == info.id)
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or_default(),
-                location: locations.iter().find(|l| l.id == info.id).cloned(),
+                properties: associations_by_id.remove(&info.id).unwrap_or_default(),
+                location: locations_by_id.remove(&info.id),
                 item_type: info.item_type,
                 name: info.name,
                 hidden: info.hidden,
@@ -147,19 +161,11 @@ impl<'a> HeifFile<'a> {
             }
         }
 
-        let auxiliary_subtypes = items
+        let index = items
             .iter()
-            .filter_map(|item| {
-                item.properties.iter().find_map(|association| {
-                    let index = usize::from(association.index).checked_sub(1)?;
-                    auxiliary_type_data
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .map(|data| (item.id, data.clone()))
-                })
-            })
+            .enumerate()
+            .map(|(i, item)| (item.id, i))
             .collect();
-
         Ok(Self {
             data,
             file_type,
@@ -168,16 +174,22 @@ impl<'a> HeifFile<'a> {
             properties,
             references,
             idat,
-            auxiliary_subtypes,
+            auxiliary_type_data,
+            index,
         })
     }
 
     /// Returns the item with the given ID.
     pub fn item(&self, id: ItemId) -> Result<&Item, Error> {
-        self.items
-            .iter()
-            .find(|i| i.id == id)
-            .ok_or(Error::UnknownItem(id))
+        // `items` is public: fall back to a search if it changed since parsing.
+        match self.index.get(&id).and_then(|&i| self.items.get(i)) {
+            Some(item) if item.id == id => Ok(item),
+            _ => self
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .ok_or(Error::UnknownItem(id)),
+        }
     }
 
     /// Returns the primary item.
@@ -279,12 +291,12 @@ impl<'a> HeifFile<'a> {
     /// HEVC depth representation information SEI message; an auxiliary image without an `auxC`
     /// property, or without subtype data, gives `None` or an empty slice.
     pub fn auxiliary_subtypes(&self, id: ItemId) -> Result<Option<&[u8]>, Error> {
-        self.item(id)?;
-        Ok(self
-            .auxiliary_subtypes
-            .iter()
-            .find(|(item, _)| *item == id)
-            .map(|(_, data)| data.as_slice()))
+        // Looked up here rather than copied per item at parse time: many items sharing one
+        // large `auxC` would multiply its bytes.
+        Ok(self.item(id)?.properties.iter().find_map(|association| {
+            let index = usize::from(association.index).checked_sub(1)?;
+            self.auxiliary_type_data.get(index)?.as_deref()
+        }))
     }
 
     /// Item IDs of the top-level images, in declaration order: the images meant to be displayed,
@@ -752,7 +764,8 @@ mod tests {
                 },
             ],
             idat: None,
-            auxiliary_subtypes: Vec::new(),
+            auxiliary_type_data: Vec::new(),
+            index: HashMap::new(),
         };
         assert_eq!(file.icc_profile(1).unwrap(), None);
     }
