@@ -1660,7 +1660,10 @@ pub(crate) fn decode_plain_tile<'w>(
 ) -> Result<(DecodedFrameView<'w>, ColorParams), Error> {
     #[cfg(feature = "avif")]
     let view = if file.item(tile_id)?.item_type.0 == *b"av01" {
-        let options = Options::new().with_max_pixels(hevc_options.max_pixels);
+        // Grid tiles are decoded in parallel already.
+        let options = Options::new()
+            .with_max_pixels(hevc_options.max_pixels)
+            .with_max_threads(1);
         let frame = ws.av1.insert(av1::decode_frame(file, tile_id, &options)?);
         DecodedFrameView::U16(frame, frame.full_window())
     } else {
