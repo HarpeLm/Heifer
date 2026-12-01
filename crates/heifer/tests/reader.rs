@@ -177,3 +177,39 @@ fn failing_reader_returns_an_error() {
         let _ = heifer::read_info_reader(Cursor::new(&bytes[..end]));
     }
 }
+
+fn bx(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
+    let mut b = ((content.len() + 8) as u32).to_be_bytes().to_vec();
+    b.extend_from_slice(kind);
+    b.extend_from_slice(content);
+    b
+}
+
+/// Found by review: overlapping `iloc` extents (length 0 means "to the end of the file") were
+/// each read into memory, N times the file for N extents of a few bytes each.
+#[test]
+fn overlapping_extents_are_not_read_many_times() {
+    let extents: u16 = 1000;
+    let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0];
+    iloc.extend_from_slice(&extents.to_be_bytes());
+    for _ in 0..extents {
+        iloc.extend_from_slice(&[0; 8]); // offset 0, length 0
+    }
+    let mut infe = vec![2, 0, 0, 0, 0, 1, 0, 0];
+    infe.extend_from_slice(b"hvc1\0");
+    let mut iinf = vec![0, 0, 0, 0, 0, 1];
+    iinf.extend(bx(b"infe", &infe));
+    let mut hdlr = vec![0; 8];
+    hdlr.extend_from_slice(b"pict");
+    hdlr.extend_from_slice(&[0; 13]);
+    let mut meta = vec![0, 0, 0, 0];
+    meta.extend(bx(b"hdlr", &hdlr));
+    meta.extend(bx(b"pitm", &[0, 0, 0, 0, 0, 1]));
+    meta.extend(bx(b"iinf", &iinf));
+    meta.extend(bx(b"iloc", &iloc));
+    let mut file = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+    file.extend(bx(b"meta", &meta));
+
+    let error = heifer::decode_reader(std::io::Cursor::new(&file)).unwrap_err();
+    assert!(error.to_string().contains("twice the file"), "{error}");
+}
