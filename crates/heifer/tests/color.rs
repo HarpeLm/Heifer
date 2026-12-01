@@ -164,3 +164,193 @@ fn srgb_icc_conversion_is_nearly_the_identity() {
         .unwrap();
     assert!(max <= 1, "the sRGB profile changed the samples by {max}");
 }
+
+/// Deterministic Display P3 matrix/TRC ICC v2 profile (D50-adapted colourants + sRGB `para` 3).
+fn display_p3_profile() -> Vec<u8> {
+    let s15 = |v: f32| ((v * 65536.0) as i32).to_be_bytes();
+    let xyz = |v: [f32; 3]| {
+        let mut out = b"XYZ \0\0\0\0".to_vec();
+        for c in v {
+            out.extend_from_slice(&s15(c));
+        }
+        out
+    };
+    let mut para = b"para\0\0\0\0\0\x03\0\0".to_vec();
+    for v in [2.4f32, 1.0 / 1.055, 0.055 / 1.055, 0.077_399, 0.040_45] {
+        para.extend_from_slice(&s15(v));
+    }
+    let tags: [(&[u8; 4], Vec<u8>); 7] = [
+        (b"wtpt", xyz([0.964_203, 1.0, 0.824_905])),
+        (b"rXYZ", xyz([0.515_076, 0.241_165, -0.001_053])),
+        (b"gXYZ", xyz([0.291_946, 0.692_230, 0.041_885])),
+        (b"bXYZ", xyz([0.157_181, 0.066_589, 0.784_546])),
+        (b"rTRC", para.clone()),
+        (b"gTRC", para.clone()),
+        (b"bTRC", para),
+    ];
+    let mut out = vec![0u8; 128];
+    out[8] = 2;
+    out[9] = 0x10;
+    out[12..16].copy_from_slice(b"mntr");
+    out[16..20].copy_from_slice(b"RGB ");
+    out[20..24].copy_from_slice(b"XYZ ");
+    out[36..40].copy_from_slice(b"acsp");
+    for (i, v) in [0.964_203f32, 1.0, 0.824_905].iter().enumerate() {
+        out[68 + 4 * i..72 + 4 * i].copy_from_slice(&s15(*v));
+    }
+    out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    let mut offset = 132 + 12 * tags.len();
+    for (sig, data) in &tags {
+        out.extend_from_slice(*sig);
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tags {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let size = out.len() as u32;
+    out[..4].copy_from_slice(&size.to_be_bytes());
+    out
+}
+
+/// Little-endian TIFF with IFD0: Make (`Apple`) and Orientation = 6 (90° CW).
+fn exif_orientation_6() -> Vec<u8> {
+    let mut d = b"II*\0".to_vec();
+    d.extend_from_slice(&8u32.to_le_bytes());
+    d.extend_from_slice(&2u16.to_le_bytes());
+    // Make (0x010F): ASCII, count 6, offset 38
+    d.extend_from_slice(&0x010Fu16.to_le_bytes());
+    d.extend_from_slice(&2u16.to_le_bytes());
+    d.extend_from_slice(&6u32.to_le_bytes());
+    d.extend_from_slice(&38u32.to_le_bytes());
+    // Orientation (0x0112): SHORT, count 1, value 6
+    d.extend_from_slice(&0x0112u16.to_le_bytes());
+    d.extend_from_slice(&3u16.to_le_bytes());
+    d.extend_from_slice(&1u32.to_le_bytes());
+    d.extend_from_slice(&[6, 0, 0, 0]);
+    d.extend_from_slice(&0u32.to_le_bytes());
+    d.extend_from_slice(b"Apple\0");
+    d
+}
+
+fn psnr_10bit(a: &[u16], b: &[u16]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        for c in 0..3 {
+            let d = f64::from(pa[c]) - f64::from(pb[c]);
+            sum += d * d;
+            count += 1;
+        }
+    }
+    let mse = sum / count as f64;
+    if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (1023.0f64 * 1023.0 / mse).log10()
+    }
+}
+
+#[test]
+fn export_10bit_display_p3_with_exif_xmp_iptc_round_trips() {
+    use heifer::heifer_hevc_dec::nal::NalUnit;
+    use heifer::heifer_hevc_dec::params::ParameterSets;
+
+    let (w, h) = (600u32, 520u32);
+    let mut image = Image::filled(w, h, 10, [0, 0, 0, 1023]);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            image.data[i * 4] = (150 + (x * 800) / (w - 1)) as u16;
+            image.data[i * 4 + 1] = (950 - (y * 800) / (h - 1)) as u16;
+            image.data[i * 4 + 2] = (150 + ((x + y) * 500) / (w + h - 2)) as u16;
+        }
+    }
+
+    let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">heifer-p3</x:xmpmeta>".to_vec();
+    let mut iptc = b"\x1c\x02\x5a\x00\x05Paris".to_vec();
+    iptc.extend_from_slice(b"\x1c\x02\x19\x00\x06heifer");
+    let options = EncodeOptions::new().with_quality(90);
+
+    let mut profiles = vec![display_p3_profile()];
+    if let Ok(sys_p3) = std::fs::read("/System/Library/ColorSync/Profiles/Display P3.icc") {
+        profiles.push(sys_p3);
+    }
+
+    for p3 in profiles {
+        let meta = Metadata::new()
+            .with_icc_profile(p3.clone())
+            .with_exif(exif_orientation_6())
+            .with_xmp(xmp.clone())
+            .with_iptc(iptc.clone());
+        let heic = heifer::encode_with_metadata(&image, &meta, &options).unwrap();
+
+        let info = heifer::read_info(&heic).unwrap();
+        assert_eq!(
+            (info.width, info.height, info.bit_depth, info.has_alpha),
+            (w, h, 10, false)
+        );
+
+        let raw = heifer::decode(&heic).unwrap();
+        assert_eq!((raw.width, raw.height, raw.bit_depth), (w, h, 10));
+        let p = psnr_10bit(&image.data, &raw.data);
+        assert!(p > 38.0, "10-bit PSNR too low: {p:.2} dB");
+
+        let srgb = heifer::decode_srgb(&heic).unwrap();
+        assert_eq!((srgb.width, srgb.height, srgb.bit_depth), (w, h, 10));
+        let moved = raw
+            .data
+            .chunks_exact(4)
+            .zip(srgb.data.chunks_exact(4))
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert!(
+            moved > (w * h) as usize / 2,
+            "expected Display P3 -> sRGB conversion on wide-gamut gradient (moved {moved})"
+        );
+
+        let got_meta = heifer::read_metadata(&heic).unwrap();
+        assert_eq!(got_meta.icc_profile.as_deref(), Some(p3.as_slice()));
+        assert_eq!(got_meta.xmp.as_deref(), Some(xmp.as_slice()));
+        assert_eq!(got_meta.iptc.as_deref(), Some(iptc.as_slice()));
+        let parsed_iptc = heifer::Iptc::parse(got_meta.iptc.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed_iptc.city().as_deref(), Some("Paris"));
+        assert_eq!(parsed_iptc.keywords(), vec!["heifer"]);
+        let parsed_exif = got_meta.exif_fields().unwrap();
+        assert_eq!(parsed_exif.make(), Some("Apple"));
+        assert_eq!(parsed_exif.orientation(), Some(1));
+
+        let file = HeifFile::parse(&heic).unwrap();
+        let grid = file.primary_id;
+        let mut items = vec![grid];
+        items.extend_from_slice(file.referenced_items(grid, b"dimg"));
+        items.extend(file.referencing_items(grid, b"thmb"));
+        for id in items {
+            let colrs = colors(&file, id);
+            assert_eq!(colrs.len(), 1, "item {id}: {colrs:?}");
+            assert!(matches!(&colrs[0], ColorInfo::Icc(icc) if icc == &p3));
+        }
+
+        let first_tile = file.referenced_items(grid, b"dimg")[0];
+        let cfg = file.hevc_config(first_tile).unwrap().unwrap();
+        assert_eq!((cfg.profile_idc, cfg.bit_depth_luma), (2, 10));
+        let mut sets = ParameterSets::default();
+        for nal in &cfg.nal_units {
+            sets.add(&NalUnit::parse(nal).unwrap()).unwrap();
+        }
+        let sps = sets.sps.iter().flatten().next().unwrap();
+        let vui = sps.vui.as_ref().expect("SPS VUI must be present");
+        assert_eq!(
+            (
+                vui.colour_primaries,
+                vui.transfer_characteristics,
+                vui.matrix_coeffs
+            ),
+            (2, 2, 6)
+        );
+    }
+}
