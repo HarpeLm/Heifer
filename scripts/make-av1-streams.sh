@@ -123,9 +123,9 @@ stream intrabc_noise tiled_noise --cq-level=20 $ibc
 
 # Inter frames: eight frames of a turning picture. The reference .yuv holds every shown frame in
 # order; the decoder must match all of them.
-clip() { # name format
+clip() { # name format [size]
   ffmpeg -loglevel error -y -f lavfi \
-    -i "testsrc2=s=136x72:r=8:d=1,rotate=a=t/4:c=black,noise=alls=8:allf=t,format=$2" -strict -1 \
+    -i "testsrc2=s=${3-136x72}:r=8:d=1,rotate=a=t/4:c=black,noise=alls=8:allf=t,format=$2" -strict -1 \
     -frames:v 8 "$tmp/$1.y4m"
 }
 sequence() { # name clip options…
@@ -139,6 +139,7 @@ sequence() { # name clip options…
 clip clip yuv420p
 clip clip10 yuv420p10le
 clip clip444 yuv444p
+clip clip_large yuv420p 264x200
 # Hidden frames shown later (show_existing_frame), compound references, skip mode, warped motion.
 sequence inter clip --cq-level=30
 sequence inter_no_lag clip --cq-level=30 --lag-in-frames=0
@@ -153,6 +154,12 @@ sequence inter_segmentation clip --cq-level=30 --aq-mode=1
 sequence inter_resize clip --cq-level=30 --resize-mode=2
 sequence inter_10 clip10 --cq-level=30 --bit-depth=10 --input-bit-depth=10
 sequence inter_yuv444 clip444 --cq-level=30 --profile=1
+# 2×2 tiles, which several threads decode apart: segmentation predicted from the previous frame,
+# then delta loop filter levels.
+sequence inter_tiles clip_large --cq-level=30 --tile-columns=1 --tile-rows=1 --aq-mode=1 \
+  --deltaq-mode=1 --delta-lf-mode=1
+sequence inter_tiles_delta_lf clip_large --cq-level=40 --tile-columns=1 --tile-rows=1 --aq-mode=1 \
+  --deltaq-mode=1 --delta-lf-mode=1 --enable-tpl-model=1 --lag-in-frames=8
 
 # Film grain (§7.18.3), which aomdec applies to its reference. Of aomenc's sixteen test vectors:
 # 1 clips to the restricted range without overlap, 3 and 16 shift the grain by 1 and 2, 15 scales
