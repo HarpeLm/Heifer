@@ -32,7 +32,7 @@ anywhere Rust builds, with nothing to install.
 - **Complete.** Alpha, overlays, crop, rotation, mirror, 8 to 12 bits, EXIF, XMP, ICC, IPTC,
   depth maps, HDR gain maps, conversion to sRGB.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
-  lossless, 8 or 10 bits. Files are smaller than x265 `slow` at equal quality.
+  lossless, 8 or 10 bits. Files are smaller than x265 `slow` at equal PSNR.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
   and chroma format.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
@@ -114,6 +114,11 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
 | Metadata | EXIF, XMP, ICC, IPTC, region annotations | |
 | Encoding | HEVC Main and Main 10, 4:2:0 to lossless, sequences, alpha, gain maps, metadata | AV1 |
 
+**Out of scope for 1.0:**
+- **AVIF encoding** (use [`ravif`](https://crates.io/crates/ravif) or the `image` crate)
+- **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
+- **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
+
 ## Conformance
 
 | Check | Result |
@@ -143,6 +148,11 @@ truncated files return errors, never panics.
 | **Total** | **3,747** | **0** | **3,747** |
 <!-- fuzz-hours:end -->
 
+## Used by
+
+- **[docling.rs](https://github.com/docling-project/docling.rs)** — shipped in production since v2.90.0 for pure-Rust HEIC/HEIF/AVIF decoding.
+- **[xberg](https://github.com/xberg-io/xberg)** — replacing `libheif` across Linux, macOS, Windows, WebAssembly, Android and iOS ([PR #3649](https://github.com/xberg-io/xberg/pull/3649), in review).
+
 ## Performance
 
 Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
@@ -157,12 +167,12 @@ Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | `heifer` (`0.9`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
+| | `heifer` (`0.10`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
 |---|---|---|---|---|
 | Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
 | License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
 | Scope | HEIC dec/enc + `.heics` + `unci` + AVIF dec | HEIC + AVIF / VVC / AVC | HEIC decode | HEIC decode |
-| 12 MP Apple photo (1t / 10t) | **83 ms / 15 ms** (`decode_rgba8`) | 378 ms (`heif-convert`) | 107 ms / 19 ms | 176 ms / 177 ms |
+| 12 MP Apple photo (1t / 10t) | **82 ms / 14 ms** (`decode_rgba8`) | 375 ms (`heif-convert`) | 104 ms / 18 ms | 174 ms / 174 ms |
 | Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
 | HDR gain maps (Apple + ISO) | ✓ (decode + encode) | ✓ | – | extraction only |
 
@@ -176,6 +186,18 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-hevc-enc  HEVC encoder
 └── heifer-av1-dec   AV1 decoder
 ```
+
+## Stability & MSRV
+
+- **SemVer**: strict semantic versioning verified in CI with
+  [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks); extensible public
+  structs and enums (`Options`, `PreviewOptions`, `EncodeOptions`, `ImageInfo`, `Metadata`,
+  `GainMap`, `Error`, `ReadError`, and subcrate `Error` enums) are `#[non_exhaustive]` so new
+  fields and variants do not break callers.
+- **MSRV**: Rust **1.88** (`rust-version = "1.88"`), verified in CI for both `--all-features` and
+  decode-only (`--no-default-features`, `--no-default-features --features image`) builds. Raising
+  the MSRV post-1.0 will be documented in [CHANGELOG.md](CHANGELOG.md) and reserved for minor
+  releases.
 
 ## Development
 
@@ -208,9 +230,7 @@ publishes the crates to crates.io.
 
 </details>
 
-Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Versioning follows semver;
-breaking changes only land in a 0.x minor release and are listed first in the
-[changelog](CHANGELOG.md).
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
