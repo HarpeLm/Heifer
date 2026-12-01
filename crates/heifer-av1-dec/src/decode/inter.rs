@@ -212,7 +212,9 @@ impl TileDecoder<'_, '_> {
         let mut seg = 7;
         for y in 0..y_mis {
             for x in 0..x_mis {
-                seg = seg.min(self.f.prev_segment_ids[self.f.mi(b.row + y, b.col + x)]);
+                // PrevSegmentIds covers the whole frame, even in the state of one tile.
+                let stride = self.f.mi_cols.next_multiple_of(32);
+                seg = seg.min(self.f.prev_segment_ids[(b.row + y) * stride + b.col + x]);
             }
         }
         usize::from(seg)
