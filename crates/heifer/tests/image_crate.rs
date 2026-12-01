@@ -266,6 +266,16 @@ fn sequences_decode_as_animations() {
         .unwrap();
     assert_eq!(frames[5].buffer().as_raw(), &own[5].to_rgba8());
 
+    // `image` limits apply to sequences too: the frame size, then `max_alloc`.
+    let mut decoder = HeifSequenceDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(64);
+    assert!(decoder.set_limits(limits).is_err());
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(1000);
+    decoder.set_limits(limits).unwrap();
+    assert!(decoder.into_frames().collect_frames().is_err());
+
     // A still image without a sequence is refused.
     if let Some(p) = path("single_image.heic") {
         let still = std::fs::read(p).unwrap();
