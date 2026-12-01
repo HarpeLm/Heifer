@@ -15,8 +15,8 @@ use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
     APPLE_GAIN_MAP, Error, GainMap, Image, ImageInfo, MAX_DEPTH, Metadata, Options, PreviewOptions,
-    decode_item_with, hdr::read_gain_map_from_file, metadata::item_metadata,
-    preview::decode_preview_from_file, to_srgb_with_options,
+    decode_item_with, decode_srgb_item, hdr::read_gain_map_from_file, metadata::item_metadata,
+    preview::decode_preview_from_file,
 };
 
 /// Largest `meta` box accepted, which is read whole: real files keep it far below.
@@ -72,9 +72,7 @@ pub fn decode_reader_srgb_rgba8<R: Read + Seek>(
 ) -> Result<Image<u8>, ReadError> {
     let loaded = Loaded::read(reader, Need::PrimaryImage)?;
     let file = loaded.file()?;
-    let id = file.primary_id;
-    let image = decode_item_with(&file, id, 0, options)?;
-    Ok(to_srgb_with_options(&file, id, image, options)?)
+    Ok(decode_srgb_item(&file, file.primary_id, options)?)
 }
 
 /// Like [`decode_preview_rgba8`](crate::decode_preview_rgba8), reading only the container and
