@@ -14,6 +14,8 @@
   image's brightest code reaches SDR white, scaled on the largest channel to keep hues. The
   8-bit variants tone-map at the coded depth, so 10-bit PQ does not band (previews, already
   downscaled at 8 bits, do not).
+- Grey ICC profiles, as monochrome photos carry: the `kTRC` curve converts them to sRGB, where
+  they stay neutral, instead of an `Error::Unsupported`.
 
 **Changed**
 
