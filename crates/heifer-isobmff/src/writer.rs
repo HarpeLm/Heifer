@@ -671,6 +671,14 @@ impl HeifWriter {
         id
     }
 
+    /// Adds an `iptc` metadata item describing `image`. `iptc` is an IPTC-IIM block (a sequence
+    /// of datasets, each starting with the tag marker 0x1C).
+    pub fn add_iptc(&mut self, image: ItemId, iptc: &[u8]) -> ItemId {
+        let id = self.add_item(*b"iptc", true, Vec::new(), iptc.to_vec());
+        self.add_reference(*b"cdsc", id, &[image]);
+        id
+    }
+
     /// Adds a region item (`rgan`) describing `image`, with an optional `udes` description.
     /// `masks` are the mask image items of its referenced-mask regions, in order.
     pub fn add_region_item(
@@ -1219,6 +1227,7 @@ mod tests {
         let alpha = w.add_alpha(image, &ImageSpec::new(640, 480, config(0), &alpha_slices));
         let exif = w.add_exif(image, b"MM\0*\0\0\0\x08");
         let xmp = w.add_xmp(image, b"<x:xmpmeta/>");
+        let iptc = w.add_iptc(image, b"\x1c\x02\x5a\x00\x08Budapest");
         w.add_icc_profile(image, b"icc profile");
         let bytes = w.finish();
 
@@ -1243,8 +1252,16 @@ mod tests {
         assert!(file.item(alpha).unwrap().hidden);
         assert_eq!(file.referencing_items(image, b"auxl"), vec![alpha]);
         assert_eq!(file.exif(image).unwrap().unwrap(), b"MM\0*\0\0\0\x08");
-        assert_eq!(file.referencing_items(image, b"cdsc"), vec![exif, xmp]);
+        assert_eq!(
+            file.referencing_items(image, b"cdsc"),
+            vec![exif, xmp, iptc]
+        );
         assert_eq!(file.xmp(image).unwrap().unwrap(), b"<x:xmpmeta/>");
+        assert_eq!(
+            file.iptc(image).unwrap().unwrap(),
+            b"\x1c\x02\x5a\x00\x08Budapest"
+        );
+        assert!(file.item(iptc).unwrap().hidden);
         assert_eq!(file.icc_profile(image).unwrap().unwrap(), b"icc profile");
         // `clap` stays the last property of the image.
         assert!(matches!(

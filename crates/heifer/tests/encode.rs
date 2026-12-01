@@ -159,6 +159,7 @@ fn metadata_is_kept() {
     let metadata = heifer::Metadata::new()
         .with_exif(b"II*\0\x08\0\0\0\0\0".to_vec())
         .with_xmp(b"<x:xmpmeta/>".to_vec())
+        .with_iptc(b"\x1c\x02\x5a\x00\x08Budapest".to_vec())
         .with_icc_profile(b"icc".to_vec());
     let heic = heifer::encode_with_metadata(&image, &metadata, &EncodeOptions::default()).unwrap();
     assert_eq!(heifer::read_metadata(&heic).unwrap(), metadata);

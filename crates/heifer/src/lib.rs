@@ -160,7 +160,7 @@ pub struct Options {
     /// [`decode_srgb_rgba8`], [`decode_reader_srgb_rgba8`], [`decode_all_srgb_rgba8`],
     /// [`decode_preview_rgba8`]) return the already-decoded image as coded instead of failing
     /// with [`Error::Unsupported`] if its ICC profile or `nclx` colour space cannot be converted
-    /// to sRGB (for example a non-RGB ICC profile or a PQ/HLG transfer). Defaults to `false`.
+    /// to sRGB (for example a CMYK ICC profile). Defaults to `false`.
     pub fallback_to_coded_color: bool,
 }
 
@@ -719,9 +719,10 @@ pub fn decode_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error>
 ///
 /// This is what a viewer without colour management expects. ICC profiles are read whether they
 /// are matrix/TRC or LUT-based (`A2B0`/`A2B1`, of type `lut8`, `lut16` or `lutAtoB`), as long as
-/// they describe an RGB input. Files in a colour space heifer cannot convert (another ICC input
-/// space, or PQ/HLG transfers, which are HDR and belong to [`decode_hdr`]) are refused with
-/// [`Error::Unsupported`].
+/// they describe an RGB input, and grey profiles by their tone curve. PQ and HLG (HDR) images are tone-mapped for an SDR display: the
+/// highlights are compressed so that the brightest one reaches white, while values up to half
+/// the reference white keep their level; use [`decode_hdr`] for the full range. Files in a colour space heifer cannot
+/// convert (another ICC input space) are refused with [`Error::Unsupported`].
 pub fn decode_srgb(bytes: &[u8]) -> Result<Image, Error> {
     decode_srgb_with_options(bytes, &Options::default())
 }
@@ -729,18 +730,14 @@ pub fn decode_srgb(bytes: &[u8]) -> Result<Image, Error> {
 /// Like [`decode_srgb`], with options.
 pub fn decode_srgb_with_options(bytes: &[u8], options: &Options) -> Result<Image, Error> {
     let file = HeifFile::parse(bytes)?;
-    let id = file.primary_id;
-    let image = decode_item_with(&file, id, 0, options)?;
-    to_srgb_with_options(&file, id, image, options)
+    decode_srgb_item(&file, file.primary_id, options)
 }
 
 /// Like [`decode_srgb`], at 8 bits per sample whatever the coded depth: half the memory, which
 /// counts on large photos (see [`decode_rgba8`] for the caveat on 10- and 12-bit files).
 pub fn decode_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
     let file = HeifFile::parse(bytes)?;
-    let id = file.primary_id;
-    let image = decode_item_with(&file, id, 0, options)?;
-    to_srgb_with_options(&file, id, image, options)
+    decode_srgb_item(&file, file.primary_id, options)
 }
 
 /// Decodes every top-level image of a HEIF/HEIC file, not just the primary one.
@@ -761,8 +758,8 @@ pub fn decode_all_with_options(bytes: &[u8], options: &Options) -> Result<Vec<Im
 
 /// Like [`decode_all`], at 8 bits per sample and with the samples converted to sRGB, as
 /// [`decode_srgb_rgba8`] does for the primary image. A file in a colour space heifer cannot
-/// convert (an ICC profile that is not an RGB input profile, or a PQ/HLG transfer) is refused
-/// with [`Error::Unsupported`].
+/// convert (an ICC profile that is neither an RGB nor a grey input profile) is refused with
+/// [`Error::Unsupported`].
 pub fn decode_all_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Vec<Image<u8>>, Error> {
     let file = HeifFile::parse(bytes)?;
     decode_all_images(&file, options, true)
@@ -929,14 +926,45 @@ fn decode_all_images<S: Sample>(
     file.top_level_image_ids()
         .into_iter()
         .map(|id| {
-            let image = decode_item_with::<S>(file, id, 0, options)?;
             if srgb {
-                to_srgb_with_options(file, id, image, options)
+                decode_srgb_item(file, id, options)
             } else {
-                Ok(image)
+                decode_item_with::<S>(file, id, 0, options)
             }
         })
         .collect()
+}
+
+/// Decodes an item and converts it to sRGB. A PQ or HLG item decoded to 8 bits is decoded and
+/// tone-mapped at its coded depth first: 8-bit PQ codes would band once linearised.
+pub(crate) fn decode_srgb_item<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: &Options,
+) -> Result<Image<S>, Error> {
+    let hdr = file.icc_profile(id)?.is_none() && matches!(nclx(file, id)?, Some((_, 16 | 18)));
+    if !hdr || S::depth(16) == 16 {
+        let image = decode_item_with::<S>(file, id, 0, options)?;
+        return to_srgb_with_options(file, id, image, options);
+    }
+    let wide = to_srgb_with_options(
+        file,
+        id,
+        decode_item_with::<u16>(file, id, 0, options)?,
+        options,
+    )?;
+    // Only `u8` has a depth below 16.
+    Ok(Image {
+        width: wide.width,
+        height: wide.height,
+        bit_depth: 8,
+        has_alpha: wide.has_alpha,
+        data: wide
+            .to_rgba8()
+            .into_iter()
+            .map(|v| S::from_u16(v.into()))
+            .collect(),
+    })
 }
 
 /// Converts a decoded image to sRGB from its ICC profile, else from its `nclx` colour

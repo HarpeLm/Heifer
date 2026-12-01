@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+**New**
+
+- IPTC writing: `Metadata::iptc` and `Metadata::with_iptc`. `encode_with_metadata` and its
+  variants store the block as an `iptc` item, and `HeifWriter::add_iptc` adds one directly.
+  `read_metadata` fills the field from the `iptc` item, so re-encoding a photo keeps its IPTC;
+  IPTC stored inside the EXIF data stays there and is not copied a second time.
+- HDR to SDR: `decode_srgb`, `decode_srgb_rgba8`, `decode_reader_srgb_rgba8`,
+  `decode_all_srgb_rgba8` and sRGB previews tone-map PQ and HLG images. Values up to half the
+  BT.2408 reference white are only converted; brighter ones roll off smoothly so that the
+  image's brightest code reaches SDR white, scaled on the largest channel to keep hues. The
+  8-bit variants tone-map at the coded depth, so 10-bit PQ does not band (previews, already
+  downscaled at 8 bits, do not).
+- Grey ICC profiles, as monochrome photos carry: the `kTRC` curve converts them to sRGB, where
+  they stay neutral, instead of an `Error::Unsupported`.
+
+**Changed**
+
+- `decode_srgb*` no longer return `Error::Unsupported` for PQ and HLG transfers: use
+  `decode_hdr` to keep the full range. With `Options::fallback_to_coded_color`, they used to
+  return the coded PQ/HLG samples; they now return the tone-mapped image.
+
 ## 0.10.2 — 2026-12-01
 
 Hardening against crafted files that asked for far more memory or time than their size, and

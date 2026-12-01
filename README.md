@@ -83,7 +83,7 @@ Read without decoding pixels:
 
 ```rust
 let info = heifer::read_info(&bytes)?;      // size, bit depth, alpha
-let meta = heifer::read_metadata(&bytes)?;  // EXIF, XMP, ICC
+let meta = heifer::read_metadata(&bytes)?;  // EXIF, XMP, IPTC, ICC
 ```
 
 With the `image` crate (`features = ["image"]`):
@@ -109,9 +109,9 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
 | Container | grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks | |
 | HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits, 4:0:0 to 4:4:4 | extended precision |
 | AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices | encoding |
-| Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB ICC profiles to sRGB | non-RGB ICC input |
-| HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light | tone mapping |
-| Metadata | EXIF, XMP, ICC, IPTC, region annotations | writing IPTC |
+| Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB ICC profiles and grey ICC profiles to sRGB | CMYK and Lab ICC input |
+| HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light or tone-mapped to sRGB | tone mapping to an HDR display |
+| Metadata | EXIF, XMP, ICC, IPTC, region annotations | |
 | Encoding | HEVC Main and Main 10, 4:2:0 to lossless, sequences, alpha, gain maps, metadata | AV1 |
 
 ## Conformance

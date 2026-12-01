@@ -7,13 +7,15 @@
 //! which is what a viewer without colour management expects.
 //!
 //! LUT profiles are read for an RGB input profile and an XYZ or Lab connection space. Output
-//! (`B2A`) tables are not needed to decode. Profiles in another input space (CMYK, Lab, XYZ)
-//! are refused with [`Error::Unsupported`](crate::Error::Unsupported).
+//! (`B2A`) tables are not needed to decode. Grey profiles (monochrome photos) are read through
+//! their `kTRC` tone curve. Profiles in another input space (CMYK, Lab, XYZ) are refused with
+//! [`Error::Unsupported`](crate::Error::Unsupported).
 //!
 //! Files that carry no ICC profile but `nclx` colour information are converted from those
 //! primaries and transfer function instead.
 
 use crate::Error;
+use crate::hdr::{Linearizer, Transfer};
 use crate::image::{Image, Sample};
 
 /// The sRGB white point (D65), as XYZ with Y = 1.
@@ -334,13 +336,12 @@ pub(crate) fn from_primaries<S: Sample>(
 ) -> Result<(), Error> {
     let matrix = primaries_matrix(primaries)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
-    let curve = transfer_curve(transfer).ok_or_else(|| {
-        let hint = match transfer {
-            16 | 18 => " (HDR: use decode_hdr)",
-            _ => "",
-        };
-        Error::Unsupported(format!("transfer characteristics {transfer}{hint}"))
-    })?;
+    if matches!(transfer, 16 | 18) {
+        tone_map(image, matrix, transfer);
+        return Ok(());
+    }
+    let curve = transfer_curve(transfer)
+        .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
     if matrix == IDENTITY && curve == Curve::Srgb {
         // Already sRGB: do not pay for a conversion, and leave the samples untouched.
         return Ok(());
@@ -349,7 +350,53 @@ pub(crate) fn from_primaries<S: Sample>(
     Ok(())
 }
 
-/// A parsed RGB ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
+/// Converts a PQ (16) or HLG (18) image to sRGB for an SDR display: linearise on the scale where
+/// 1.0 is the BT.2408 reference white, compress the highlights into SDR, mix, encode with sRGB.
+///
+/// The curve leaves values up to half the reference white unchanged and rolls the rest off
+/// smoothly, so that the image's peak lands on SDR white; the scale applies to the largest
+/// channel of each pixel, which keeps hues. An image no brighter than SDR white is only converted.
+fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u16) {
+    const KNEE: f32 = 0.5;
+    let max = image.max_value();
+    let linearizer = Linearizer::new(Transfer::from_nclx(Some(transfer)), max);
+    // shortcut: the peak is the brightest code in the image, not MaxCLL (not parsed), so one
+    // stray bright pixel sets it; read `clli` when the container parser gains it.
+    let brightest = image
+        .data
+        .chunks_exact(4)
+        .map(|p| p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()))
+        .max()
+        .unwrap_or(0);
+    let peak = linearizer.apply([brightest; 3])[0];
+    // Shoulder above the knee: `h(t) = a·t / (1 + (a − 1)·t)` has slope 1 at the knee and maps
+    // the peak to 1.
+    let slope = (peak - KNEE) / (1.0 - KNEE);
+    let curve = |x: f32| {
+        if peak <= 1.0 || x <= KNEE {
+            x
+        } else {
+            let t = (x - KNEE) / (peak - KNEE);
+            KNEE + (1.0 - KNEE) * slope * t / (1.0 + (slope - 1.0) * t)
+        }
+    };
+    let encode = SrgbEncoder::new(max);
+    for pixel in image.data.chunks_exact_mut(4) {
+        let linear = linearizer.apply([pixel[0].to_u16(), pixel[1].to_u16(), pixel[2].to_u16()]);
+        let largest = linear[0].max(linear[1]).max(linear[2]);
+        let scale = if largest > 0.0 {
+            curve(largest) / largest
+        } else {
+            0.0
+        };
+        let mixed = mul(matrix, linear.map(|v| v * scale));
+        pixel[0] = S::from_u16(encode.encode(mixed[0]));
+        pixel[1] = S::from_u16(encode.encode(mixed[1]));
+        pixel[2] = S::from_u16(encode.encode(mixed[2]));
+    }
+}
+
+/// A parsed RGB or grey ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
 pub(crate) enum Profile {
     MatrixTrc(MatrixTrc),
     Lut(LutProfile),
@@ -364,15 +411,32 @@ pub(crate) struct MatrixTrc {
 
 impl Profile {
     /// Parses an RGB ICC profile: the relative-colorimetric LUT (`A2B1`) when it has one, else
-    /// the perceptual one (`A2B0`), else its matrix/TRC tags. Profiles in another input space,
-    /// or without any usable transform, are reported as unsupported.
+    /// the perceptual one (`A2B0`), else its matrix/TRC tags; or a grey profile, by its `kTRC`
+    /// curve. Profiles in another input space, or without any usable transform, are reported as
+    /// unsupported.
     pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
         if data.len() < 132 || data.get(36..40) != Some(b"acsp") {
             return Err(Error::Unsupported("malformed ICC profile".into()));
         }
+        let count = u32::from_be_bytes(data[128..132].try_into().unwrap()) as usize;
+        if count > (data.len() - 132) / 12 {
+            return Err(Error::Unsupported("malformed ICC profile".into()));
+        }
+        if data.get(16..20) == Some(b"GRAY") {
+            // A grey stays neutral: in relative colorimetry its luminance is the sRGB linear value.
+            let curve = tag(data, count, b"kTRC")
+                .and_then(parse_curve)
+                .ok_or_else(|| {
+                    Error::Unsupported("grey ICC profile without a tone curve".into())
+                })?;
+            return Ok(Self::MatrixTrc(MatrixTrc {
+                curves: [curve.clone(), curve.clone(), curve],
+                matrix: IDENTITY,
+            }));
+        }
         if data.get(16..20) != Some(b"RGB ") {
             return Err(Error::Unsupported(
-                "ICC profile that is not an RGB profile".into(),
+                "ICC profile that is not an RGB or grey profile".into(),
             ));
         }
         let pcs = match data.get(20..24) {
@@ -380,10 +444,6 @@ impl Profile {
             Some(b"Lab ") => Some(Pcs::Lab),
             _ => None,
         };
-        let count = u32::from_be_bytes(data[128..132].try_into().unwrap()) as usize;
-        if count > (data.len() - 132) / 12 {
-            return Err(Error::Unsupported("malformed ICC profile".into()));
-        }
         // Device to PCS: relative colorimetric first (what a viewer uses for photographs),
         // then perceptual. Matrix/TRC is the fallback when there is no usable LUT.
         let mut lut_error = None;
@@ -1794,13 +1854,44 @@ mod tests {
     }
 
     #[test]
+    fn grey_profiles_keep_greys_neutral() {
+        let linear = b"curv\0\0\0\0\0\0\0\0".to_vec();
+        let mut grey = profile_with_tags(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.9642, 1.0, 0.8249],
+            &linear,
+            &[(b"kTRC", linear.clone())],
+        );
+        grey[16..20].copy_from_slice(b"GRAY");
+        let mut input = image(8, &[[128, 128, 128], [0, 0, 0], [255, 255, 255]]);
+        Profile::parse(&grey).unwrap().to_srgb(&mut input);
+        // A linear 0.5 grey is sRGB 188.
+        let samples: Vec<u16> = input
+            .data
+            .chunks_exact(4)
+            .flat_map(|p| p[..3].to_vec())
+            .collect();
+        assert_eq!(samples, [188, 188, 188, 0, 0, 0, 255, 255, 255]);
+
+        // Without its tone curve, a grey profile is refused.
+        let mut no_curve = profile_with_tags(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.9642, 1.0, 0.8249],
+            &linear,
+            &[],
+        );
+        no_curve[16..20].copy_from_slice(b"GRAY");
+        assert!(Profile::parse(&no_curve).is_err());
+    }
+
+    #[test]
     fn srgb_and_unsupported_inputs() {
         let pixels = [[10u16, 20, 30]];
         let mut input = image(16, &pixels);
         from_primaries(&mut input, 1, 13).unwrap();
         assert_eq!(&input.data[..3], &[10, 20, 30]);
 
-        assert!(from_primaries(&mut input, 12, 16).is_err()); // PQ
+        assert!(from_primaries(&mut input, 12, 100).is_err()); // reserved transfer
         assert!(from_primaries(&mut input, 42, 13).is_err());
         assert_eq!(&input.data[..3], &[10, 20, 30]); // untouched on error
         assert!(Profile::parse(b"not a profile").is_err());
