@@ -123,8 +123,25 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Eleven fuzz targets run continuously on CI (**546+ hours** accumulated so far). Corrupted and
+Eleven fuzz targets run continuously on CI (**3,689+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
+
+<!-- fuzz-hours:start -->
+| Fuzz target | Hours |
+|---|---:|
+| `hevc` | 603 |
+| `decode` | 603 |
+| `container` | 601 |
+| `cabac` | 601 |
+| `parallel` | 597 |
+| `encode` | 416 |
+| `info` | 63 |
+| `image_decoder` | 63 |
+| `gain_map` | 48 |
+| `av1` | 47 |
+| `preview` | 47 |
+| **Total** | **3,689** |
+<!-- fuzz-hours:end -->
 
 ## Performance
 
