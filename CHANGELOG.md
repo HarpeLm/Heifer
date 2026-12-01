@@ -4,6 +4,13 @@
 
 - `decode_srgb*` converts images with ICC or `nclx` colour to sRGB in place, halving their peak
   memory. The output pixels are unchanged.
+- Faster AVIF decoding. The AV1 symbol decoder reads a 64-bit window, the loop filters run on
+  several threads in bands of 64 rows, and frames with several tiles decode their tiles in
+  parallel. On a 10-core Mac, a 1204×800 photo decodes in 20 ms instead of 28, and a 4K photo in
+  8 tiles about 2.3 times faster than with its tiles decoded one after the other. The pictures
+  are the same on any number of threads, and match dav1d on 536 AV1 items.
+  `Options::with_max_threads` now applies to AVIF, and `heifer_av1_dec::Decoder::with_threads`
+  sets the threads of the AV1 decoder.
 
 ## 0.10.0 — 2026-11-29
 
