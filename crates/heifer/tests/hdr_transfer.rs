@@ -1,9 +1,9 @@
-//! PQ and HLG transfer characteristics, in `decode_hdr`.
+//! PQ and HLG transfer characteristics, in `decode_hdr` and tone-mapped by `decode_srgb`.
 
 use heifer::heifer_hevc_enc::encoder::{EncoderConfig, Planes, encode_picture};
 use heifer::heifer_isobmff::boxes::{ColorInfo, HevcConfig};
 use heifer::heifer_isobmff::writer::{HeifWriter, ImageSpec};
-use heifer::{EncodeOptions, Error, HdrImage, Image, decode_hdr, decode_srgb, encode, encode_hdr};
+use heifer::{EncodeOptions, HdrImage, Image, decode_hdr, decode_srgb, encode, encode_hdr};
 
 /// Sets the transfer characteristics of every `nclx` box: the primaries are two bytes after the
 /// box type, the transfer the next two.
@@ -65,6 +65,76 @@ fn encode_grey_vui(value: u8, colour: (u8, u8, u8), nclx: Option<(u16, u16)>) ->
     writer.finish()
 }
 
+/// Four vertical bands of grey codes, 8 pixels wide each.
+fn encode_bands(codes: [u16; 4], transfer: u16) -> Vec<u8> {
+    let mut image = grey(0);
+    for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+        px[..3].fill(codes[i % 32 / 8]);
+    }
+    let mut bytes = encode(&image, &EncodeOptions::default().with_quality(100)).unwrap();
+    patch_transfer(&mut bytes, transfer);
+    bytes
+}
+
+/// The red sample at the centre of each band.
+fn band_values<S: Copy + Into<u16>>(image: &Image<S>) -> [u16; 4] {
+    std::array::from_fn(|band| image.data[(16 * 32 + band * 8 + 4) * 4].into())
+}
+
+#[test]
+fn pq_is_tone_mapped_to_srgb() {
+    // Black, a dark grey (about 35 cd/m²), the reference white and the brightest code.
+    let bytes = encode_bands([0, 100, 148, 255], 16);
+    let [black, dark, white, peak] = band_values(&decode_srgb(&bytes).unwrap());
+    assert!(black <= 2, "{black}");
+    // Below the knee the signal is only converted: PQ to linear, then sRGB.
+    let expected = (linear_to_srgb(pq_to_linear(100.0 / 255.0)) * 255.0).round() as u16;
+    assert!(dark.abs_diff(expected) <= 4, "{dark} vs {expected}");
+    // The reference white stays bright without clipping, and the peak reaches SDR white.
+    assert!((190..250).contains(&white), "{white}");
+    assert!(peak >= 250, "{peak}");
+    // The 8-bit API agrees.
+    let narrow = band_values(&heifer::decode_srgb_rgba8(&bytes, &Default::default()).unwrap());
+    assert_eq!(narrow, [black, dark, white, peak]);
+}
+
+#[test]
+fn hlg_is_tone_mapped_to_srgb() {
+    let bytes = encode_bands([0, 100, 192, 255], 18);
+    let [black, dark, white, peak] = band_values(&decode_srgb(&bytes).unwrap());
+    assert!(black <= 2, "{black}");
+    assert!(
+        dark < white && white < peak,
+        "{black} {dark} {white} {peak}"
+    );
+    assert!((170..250).contains(&white), "{white}");
+    assert!(peak >= 250, "{peak}");
+}
+
+#[test]
+fn dim_pq_is_only_converted() {
+    // Nothing above the reference white: no highlight compression.
+    let bytes = encode_bands([0, 60, 100, 140], 16);
+    let [_, _, dark, _] = band_values(&decode_srgb(&bytes).unwrap());
+    let expected = (linear_to_srgb(pq_to_linear(100.0 / 255.0)) * 255.0).round() as u16;
+    assert!(dark.abs_diff(expected) <= 4, "{dark} vs {expected}");
+}
+
+/// SMPTE ST 2084 to linear light, 1.0 being 203 cd/m².
+fn pq_to_linear(v: f32) -> f32 {
+    let p = v.powf(32.0 / 2523.0);
+    let linear = ((p - 0.835_937_5).max(0.0) / (18.851_562 - 18.6875 * p)).powf(8192.0 / 1305.0);
+    linear * 10_000.0 / 203.0
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
@@ -83,10 +153,7 @@ fn pq_transfer_is_linearised_to_reference_white() {
     for &value in &hdr.data {
         assert!((value - 1.0).abs() < 0.05, "{value}");
     }
-    assert!(matches!(
-        decode_srgb(&bytes),
-        Err(Error::Unsupported(message)) if message.contains("decode_hdr")
-    ));
+    assert!(decode_srgb(&bytes).is_ok());
 }
 
 #[test]
@@ -99,10 +166,7 @@ fn hlg_transfer_is_linearised_to_reference_white() {
     for &value in &hdr.data {
         assert!((value - 1.0).abs() < 0.05, "{value}");
     }
-    assert!(matches!(
-        decode_srgb(&bytes),
-        Err(Error::Unsupported(message)) if message.contains("decode_hdr")
-    ));
+    assert!(decode_srgb(&bytes).is_ok());
 }
 
 #[test]
@@ -141,10 +205,7 @@ fn vui_transfer_is_used_when_there_is_no_nclx() {
     for &value in &hdr.data {
         assert!((value - 1.0).abs() < 0.05, "{value}");
     }
-    assert!(matches!(
-        decode_srgb(&bytes),
-        Err(Error::Unsupported(message)) if message.contains("decode_hdr")
-    ));
+    assert!(decode_srgb(&bytes).is_ok());
 }
 
 #[test]
