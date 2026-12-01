@@ -488,3 +488,13 @@ fn libheif_ycbcr_fixture_is_decoded() {
     let blue = rgba(&image, 8, 0);
     assert!(blue[0] < 10 && blue[1] < 10 && blue[2] > 240, "{blue:?}");
 }
+
+/// Found by review: the planes were allocated from `ispe` before the data length was checked,
+/// so a few bytes could ask for gigabytes.
+#[test]
+fn data_shorter_than_the_declared_size_is_rejected_first() {
+    let layout = Layout::new(16384, 16384, &[c8(), c8(), c8()], &[4, 5, 6]);
+    let bytes = uncompressed_file(&layout, &[0; 4]);
+    let error = heifer::decode(&bytes).unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)), "{error}");
+}
