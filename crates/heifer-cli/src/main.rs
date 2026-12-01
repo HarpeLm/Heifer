@@ -265,11 +265,23 @@ fn main() -> ExitCode {
     }
 
     let mut failed = 0;
+    // Inputs with the same name in different folders map to one output: with --force, each
+    // would silently replace the one before.
+    let mut written = std::collections::HashSet::new();
     for input in &args.inputs {
         let result = if args.info {
             info(input)
         } else {
-            output_path(input, &args).and_then(|out| convert(input, &out, &args))
+            output_path(input, &args).and_then(|out| {
+                if written.insert(out.clone()) {
+                    convert(input, &out, &args)
+                } else {
+                    Err(format!(
+                        "{} is the output of an earlier input",
+                        out.display()
+                    ))
+                }
+            })
         };
         if let Err(e) = result {
             eprintln!("{}: {e}", input.display());
@@ -568,7 +580,11 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
         Some(n) => format!("{e} (the file holds an image sequence of {n} frames: use --frames)"),
         None => e,
     })?;
-    let file = std::fs::File::create(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    // Write to a temporary file first: a failure then leaves an existing output untouched, and
+    // the rename replaces a symbolic link instead of writing through it.
+    let partial = output.with_extension("partial");
+    let file =
+        std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
     let mut writer = std::io::BufWriter::new(file);
 
     // Encoders that keep the metadata, for the formats that store it; others through `image`.
@@ -639,9 +655,11 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
         result.and_then(|()| std::io::Write::flush(&mut writer).map_err(|e| e.to_string()));
     if let Err(e) = result {
         drop(writer);
-        let _ = std::fs::remove_file(output); // no truncated file left behind
+        let _ = std::fs::remove_file(&partial); // no truncated file left behind
         return Err(e);
     }
+    drop(writer);
+    std::fs::rename(&partial, output).map_err(|e| format!("{}: {e}", output.display()))?;
     let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     let quality = fitted_quality.map_or(String::new(), |q| format!(", quality {q}"));
     println!(
@@ -852,7 +870,9 @@ fn write_auxiliary_png(
     aux: &heifer::AuxiliaryImage,
     image: &heifer::Image,
 ) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let partial = path.with_extension("partial");
+    let file =
+        std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     let grayscale = aux.is_depth() || aux.is_gain_map() || aux.is_alpha();
     let width = image.width;
@@ -923,10 +943,11 @@ fn write_auxiliary_png(
         .and_then(|()| std::io::Write::flush(&mut writer).map_err(|error| error.to_string()));
     if let Err(error) = result {
         drop(writer);
-        let _ = std::fs::remove_file(path); // no truncated file left behind
+        let _ = std::fs::remove_file(&partial); // no truncated file left behind
         return Err(format!("{}: {error}", path.display()));
     }
-    Ok(())
+    drop(writer);
+    std::fs::rename(&partial, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write(
