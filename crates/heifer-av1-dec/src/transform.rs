@@ -32,7 +32,9 @@ fn sin128(angle: i32) -> i64 {
     cos128(angle - 64)
 }
 
-type V4 = [i64; 4];
+/// Four columns at once. Stored on 32 bits like `i32` lanes, with 64-bit products: 64-bit
+/// lanes have no vector multiply on ARM, and the stored values fit (§7.13.2.1 ranges).
+type V4 = [i32; 4];
 
 trait Lane: Copy {
     fn zero() -> Self;
@@ -70,24 +72,20 @@ impl Lane for V4 {
 
     #[inline(always)]
     fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self) {
-        let mut out_a = [0i64; 4];
-        let mut out_b = [0i64; 4];
+        let mut out_a = [0i32; 4];
+        let mut out_b = [0i32; 4];
         for k in 0..4 {
-            let (ta, tb) = (self[k], b[k]);
-            out_a[k] = round2(ta * c - tb * s, 12);
-            out_b[k] = round2(ta * s + tb * c, 12);
+            (out_a[k], out_b[k]) = self[k].bf(b[k], c, s);
         }
         (out_a, out_b)
     }
 
     #[inline(always)]
     fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self) {
-        let mut out_a = [0i64; 4];
-        let mut out_b = [0i64; 4];
+        let mut out_a = [0i32; 4];
+        let mut out_b = [0i32; 4];
         for k in 0..4 {
-            let (x, y) = (self[k], b[k]);
-            out_a[k] = (x + y).clamp(lo, hi);
-            out_b[k] = (x - y).clamp(lo, hi);
+            (out_a[k], out_b[k]) = self[k].hd(b[k], lo, hi);
         }
         (out_a, out_b)
     }
@@ -529,18 +527,12 @@ pub(crate) fn inverse_2d_into(
         }
     }
     if col_kind == Kind::Dct && !lossless {
-        let mut col_x4 = [[0i64; 4]; 64];
+        let mut col_x4: [V4; 64] = [[0; 4]; 64];
         for j in (0..w).step_by(4) {
             let col = &mut col_x4[..h];
             let mut all_zero = true;
             for (i, dst) in col.iter_mut().enumerate() {
-                let r = &residual[i * w + j..][..4];
-                let v = [
-                    i64::from(r[0]),
-                    i64::from(r[1]),
-                    i64::from(r[2]),
-                    i64::from(r[3]),
-                ];
+                let v: V4 = residual[i * w + j..][..4].try_into().unwrap();
                 *dst = v;
                 if (v[0] | v[1] | v[2] | v[3]) != 0 {
                     all_zero = false;
@@ -552,10 +544,9 @@ pub(crate) fn inverse_2d_into(
             dct(col, log2h, col_range);
             for (i, v) in col.iter().enumerate() {
                 let dst = &mut residual[i * w + j..][..4];
-                dst[0] = round2(v[0], col_shift) as i32;
-                dst[1] = round2(v[1], col_shift) as i32;
-                dst[2] = round2(v[2], col_shift) as i32;
-                dst[3] = round2(v[3], col_shift) as i32;
+                for k in 0..4 {
+                    dst[k] = round2(i64::from(v[k]), col_shift) as i32;
+                }
             }
         }
     } else {
