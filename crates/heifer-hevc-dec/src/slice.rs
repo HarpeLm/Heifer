@@ -516,9 +516,10 @@ impl LongTermRef {
     pub fn poc(&self, curr_poc: i32, slice_poc_lsb: u32, log2_max_poc_lsb: u8) -> i32 {
         match self.delta_poc_msb_cycle {
             Some(cycle) => {
-                curr_poc
-                    - (cycle as i32) * (1 << log2_max_poc_lsb)
-                    - (slice_poc_lsb as i32 - self.poc_lsb as i32)
+                // Computed in i64: a forged cycle overflows i32; the POC then just wraps.
+                (i64::from(curr_poc)
+                    - i64::from(cycle) * (1i64 << log2_max_poc_lsb)
+                    - (i64::from(slice_poc_lsb) - i64::from(self.poc_lsb))) as i32
             }
             None => self.poc_lsb as i32,
         }
@@ -711,5 +712,7 @@ mod long_term_tests {
         assert_eq!(lt(Some(0)).poc(37, 5, 4), 35);
         // Without MSBs, only the LSBs identify the picture.
         assert_eq!(lt(None).poc(37, 5, 4), 3);
+        // A forged cycle of 65536 with 16-bit LSBs overflows i32: it must wrap, not panic.
+        assert_eq!(lt(Some(1 << 16)).poc(37, 5, 16), 37 - 2);
     }
 }
