@@ -141,11 +141,11 @@ truncated files return errors, never panics.
 | `parallel` | 607 | 0 | 607 |
 | `encode` | 427 | 0 | 427 |
 | `info` | 79 | 12 | 91 |
+| `av1` | 74 | 15 | 89 |
 | `image_decoder` | 79 | 8 | 87 |
-| `av1` | 74 | 12 | 86 |
-| `gain_map` | 69 | 8 | 77 |
-| `preview` | 69 | 8 | 77 |
-| **Total** | **3,853** | **48** | **3,901** |
+| `gain_map` | 69 | 11 | 80 |
+| `preview` | 69 | 11 | 80 |
+| **Total** | **3,853** | **57** | **3,910** |
 <!-- fuzz-hours:end -->
 
 ## Used by
