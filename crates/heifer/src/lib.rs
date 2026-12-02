@@ -1326,7 +1326,8 @@ fn decode_av01<S: Sample>(
             .map(|i| i.item_type.0),
         Some([b'a', b'v', b'0', b'1'])
     );
-    let (frame, pre_decoded_alpha) = if alpha_is_av01 && options.max_threads != 1 {
+    // WebAssembly without threads cannot spawn; `options.threads()` returns 1 there.
+    let (frame, pre_decoded_alpha) = if alpha_is_av01 && options.threads() > 1 {
         let aux = alpha_aux.unwrap();
         std::thread::scope(|s| {
             let alpha_handle = s.spawn(|| av1::decode_frame(file, aux, options));
