@@ -22,12 +22,33 @@ concurrency:
 
 jobs:
   fuzz:
+    name: fuzz (${{ matrix.target }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        target: [hevc, decode, parallel, container, cabac, encode, info, image_decoder, preview, gain_map, av1]
+        include:
+          - { target: hevc,          shard: 1 }
+          - { target: decode,        shard: 1 }
+          - { target: parallel,      shard: 1 }
+          - { target: container,     shard: 1 }
+          - { target: cabac,         shard: 1 }
+          - { target: encode,        shard: 1 }
+          - { target: info,          shard: 1 }
+          - { target: info,          shard: 2 }
+          - { target: image_decoder, shard: 1 }
+          - { target: image_decoder, shard: 2 }
+          - { target: preview,       shard: 1 }
+          - { target: preview,       shard: 2 }
+          - { target: preview,       shard: 3 }
+          - { target: gain_map,      shard: 1 }
+          - { target: gain_map,      shard: 2 }
+          - { target: gain_map,      shard: 3 }
+          - { target: av1,           shard: 1 }
+          - { target: av1,           shard: 2 }
+          - { target: av1,           shard: 3 }
+          - { target: av1,           shard: 4 }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
@@ -41,15 +62,21 @@ jobs:
           path: |
             fuzz/corpus/${{ matrix.target }}
             tests/conformance
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
+          key: fuzz-corpus-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-${{ matrix.shard }}-
+            fuzz-corpus-${{ matrix.target }}-
 
       - name: Download seed files
         run: |
           ./scripts/fetch-fixtures.sh
           ./scripts/fetch-real.sh
           ./scripts/fetch-fuzz-corpus.sh
-          ./scripts/fetch-conformance.sh
+          if [ "${{ matrix.target }}" = "hevc" ]; then
+            ./scripts/fetch-conformance.sh
+          else
+            rm -rf tests/conformance
+          fi
 
       - name: Fuzz
         run: ./scripts/fuzz.sh "${{ github.event.inputs.duration || '315m' }}" ${{ matrix.target }}
@@ -61,13 +88,13 @@ jobs:
           path: |
             fuzz/corpus/${{ matrix.target }}
             tests/conformance
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
 
       - name: Upload crashes
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.target }}
+          name: fuzz-artifacts-${{ matrix.target }}-${{ matrix.shard }}
           path: |
             fuzz/artifacts
             fuzz/logs
