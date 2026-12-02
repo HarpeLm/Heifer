@@ -150,7 +150,13 @@ truncated files return errors, never panics.
 
 ## Used by
 
+- **[stella](https://github.com/stella/stella)** — open-source legal workspace (`packages/heic-decoder`).
 - **[docling.rs](https://github.com/docling-project/docling.rs)** — shipped in production since v2.90.0 for pure-Rust HEIC/HEIF/AVIF decoding.
+- **[infumap](https://github.com/infumap/infumap)** — Rust desktop environment (`default-features = false` decode-only).
+- **[choreographr](https://github.com/choreographr/choreographr)** — Rust AI agent system (`choreo-image`).
+- **[graineo](https://github.com/graineo/graineo)** — open-source photo library and RAW developer.
+- **[shadowroom](https://github.com/aaditagrawal/shadowroom)** — native photo culling app for Linux and macOS.
+- **[markitai](https://github.com/Ynewtime/markitai)** — Markdown document converter (`markitai-core`).
 - **[xberg](https://github.com/xberg-io/xberg)** — replacing `libheif` across Linux, macOS, Windows, WebAssembly, Android and iOS ([PR #3649](https://github.com/xberg-io/xberg/pull/3649), in review).
 
 ## Performance
