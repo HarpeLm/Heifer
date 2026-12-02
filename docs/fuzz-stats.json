@@ -190,10 +190,10 @@
     46663815089
   ],
   "local": {
-    "av1": 8.0,
+    "av1": 12.0,
     "gain_map": 8.0,
     "preview": 8.0,
     "image_decoder": 8.0,
-    "info": 8.0
+    "info": 12.0
   }
 }
