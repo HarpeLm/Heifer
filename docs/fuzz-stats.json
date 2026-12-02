@@ -192,9 +192,9 @@
     46892735896
   ],
   "local": {
-    "av1": 15.0,
-    "gain_map": 11.0,
-    "preview": 11.0,
+    "av1": 17.61,
+    "gain_map": 13.61,
+    "preview": 13.61,
     "image_decoder": 8.0,
     "info": 12.0
   }
