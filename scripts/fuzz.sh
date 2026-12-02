@@ -30,8 +30,13 @@ cores=$(sysctl -n hw.ncpu 2>/dev/null || nproc)
 echo "Fuzzing for $duration on $cores cores"
 
 cd fuzz
-echo "Building fuzz targets..."
-cargo +nightly fuzz build -O -s none
+if [ -n "$only" ]; then
+  echo "Building fuzz target: $only..."
+  cargo +nightly fuzz build -O -s none "$only"
+else
+  echo "Building fuzz targets..."
+  cargo +nightly fuzz build -O -s none
+fi
 
 # Seed corpora (existing corpora are kept and grow across runs).
 mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1} logs artifacts
@@ -60,8 +65,32 @@ for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/crates/heifer/tests/data"
 done
 seed av1 "$ROOT/tests/fixtures/avif"
+seed av1 "$ROOT/crates/heifer-av1-dec/tests/streams"
 [ -n "$(ls corpus/cabac)" ] || printf '\x1a\x00\x01\x02' > corpus/cabac/seed
 [ -n "$(ls corpus/encode)" ] || printf '\x10\x0c\x16\x00\x40\x80\xc0\xff\x20' > corpus/encode/seed
+
+# Keep corpora lean over long runs: merge redundant inputs once >4000 files accumulate.
+compact_corpus() {
+  local target=$1
+  local count
+  count=$(find "corpus/$target" -maxdepth 1 -type f | wc -l | tr -d ' ')
+  [ "$count" -le 4000 ] && return 0
+  echo "  $target: compacting $count corpus files..."
+  rm -rf "corpus/$target.min"
+  mkdir -p "corpus/$target.min"
+  if cargo +nightly fuzz run -O -s none "$target" "corpus/$target.min" "corpus/$target" -- \
+      -merge=1 -max_total_time=180 -rss_limit_mb=2048 -timeout=10 -malloc_limit_mb=1024 \
+      > "logs/$target-merge.log" 2>&1 \
+      && [ -n "$(ls -A "corpus/$target.min")" ]; then
+    local after
+    after=$(find "corpus/$target.min" -maxdepth 1 -type f | wc -l | tr -d ' ')
+    rm -rf "corpus/$target"
+    mv "corpus/$target.min" "corpus/$target"
+    echo "  $target: compacted $count -> $after inputs"
+  else
+    rm -rf "corpus/$target.min"
+  fi
+}
 
 # Share cores: the HEVC decoder is the deepest code, the container parser the fastest.
 share() { local n=$(( cores * $1 / 10 )); [ -n "$only" ] && n=$cores; [ "$n" -lt 1 ] && n=1; echo "$n"; }
@@ -70,6 +99,7 @@ share() { local n=$(( cores * $1 / 10 )); [ -n "$only" ] && n=$cores; [ "$n" -lt
 run() {
   local target=$1 jobs=$2; shift 2
   [ -n "$only" ] && [ "$only" != "$target" ] && return
+  compact_corpus "$target"
   echo "  $target: $jobs process(es)"
   cargo +nightly fuzz run -O -s none "$target" "corpus/$target" -- \
     -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
@@ -86,7 +116,7 @@ run info          "$(share 1)" -dict=dicts/heif.dict -max_len=400000
 run image_decoder "$(share 1)" -dict=dicts/heif.dict -max_len=400000
 run preview       "$(share 1)" -dict=dicts/heif.dict -max_len=400000
 run gain_map      "$(share 1)" -dict=dicts/heif.dict -max_len=400000
-run av1           "$(share 1)" -max_len=400000
+run av1           "$(share 1)" -dict=dicts/av1.dict  -max_len=400000
 run cabac         "$(share 1)" -max_len=8192
 run encode        "$(share 1)" -max_len=8192
 
