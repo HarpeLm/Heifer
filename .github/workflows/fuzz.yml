@@ -110,6 +110,8 @@ jobs:
       actions: read # job and step timings of this run
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: main
       - name: Add this run's fuzzing hours per target
         env:
           GH_TOKEN: ${{ github.token }}
