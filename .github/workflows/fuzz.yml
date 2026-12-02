@@ -41,14 +41,14 @@ jobs:
           - { target: image_decoder, shard: 2 }
           - { target: preview,       shard: 1 }
           - { target: preview,       shard: 2 }
-          - { target: preview,       shard: 3 }
+          - { target: preview,       shard: 3, overflow_checks: true }
           - { target: gain_map,      shard: 1 }
           - { target: gain_map,      shard: 2 }
           - { target: gain_map,      shard: 3 }
           - { target: av1,           shard: 1 }
           - { target: av1,           shard: 2 }
           - { target: av1,           shard: 3 }
-          - { target: av1,           shard: 4 }
+          - { target: av1,           shard: 4, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
@@ -79,6 +79,8 @@ jobs:
           fi
 
       - name: Fuzz
+        env:
+          RUSTFLAGS: ${{ matrix.overflow_checks && '-C overflow-checks=on' || '' }}
         run: ./scripts/fuzz.sh "${{ github.event.inputs.duration || '315m' }}" ${{ matrix.target }}
 
       - name: Save corpus
