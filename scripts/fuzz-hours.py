@@ -27,14 +27,14 @@ def ts(s):
 
 
 def run_hours(run_id):
-    """Hours of the "Fuzz" step of each `fuzz (<target>)` job of one run."""
+    """Hours of the "Fuzz" step of each `fuzz (<target>)` or `fuzz (<target>, <shard>)` job of one run."""
     out = subprocess.run(
         ["gh", "api", f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/jobs?per_page=100",
          "-q", ".jobs"],
         check=True, capture_output=True, text=True, cwd=ROOT).stdout
     hours = {}
     for job in json.loads(out):
-        m = re.fullmatch(r"fuzz \((\w+)\)", job["name"])
+        m = re.fullmatch(r"fuzz \((\w+)(?:,\s*\d+)?\)", job["name"])
         if not m:
             continue
         for step in job["steps"]:
