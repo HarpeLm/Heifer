@@ -1,8 +1,8 @@
 //! Colour management: `decode_srgb`, and the ICC profile the encoder writes.
 
-use heifer::heifer_isobmff::HeifFile;
-use heifer::heifer_isobmff::boxes::{ColorInfo, Property};
 use heifer::{EncodeOptions, Image, Metadata};
+use heifer_isobmff::HeifFile;
+use heifer_isobmff::boxes::{ColorInfo, Property};
 
 fn load(name: &str) -> Option<Vec<u8>> {
     let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -19,7 +19,7 @@ fn srgb_profile() -> Option<Vec<u8>> {
 }
 
 /// The `colr` properties of an item, descriptor before transformative ones.
-fn colors(file: &HeifFile<'_>, id: heifer::heifer_isobmff::ItemId) -> Vec<ColorInfo> {
+fn colors(file: &HeifFile<'_>, id: heifer_isobmff::ItemId) -> Vec<ColorInfo> {
     file.item_properties(id)
         .unwrap()
         .filter_map(|p| match p {
@@ -257,8 +257,8 @@ fn psnr_10bit(a: &[u16], b: &[u16]) -> f64 {
 
 #[test]
 fn export_10bit_display_p3_with_exif_xmp_iptc_round_trips() {
-    use heifer::heifer_hevc_dec::nal::NalUnit;
-    use heifer::heifer_hevc_dec::params::ParameterSets;
+    use heifer_hevc_dec::nal::NalUnit;
+    use heifer_hevc_dec::params::ParameterSets;
 
     let (w, h) = (600u32, 520u32);
     let mut image = Image::filled(w, h, 10, [0, 0, 0, 1023]);
