@@ -164,8 +164,8 @@ fn read_info_rejects_invalid_and_unsupported() {
     assert!(read_info(truncated_ftyp).is_err());
     assert!(read_info_reader(Cursor::new(truncated_ftyp)).is_err());
 
-    let mut w = heifer::heifer_isobmff::writer::HeifWriter::new();
-    let cfg = heifer::heifer_isobmff::boxes::HevcConfig {
+    let mut w = heifer_isobmff::writer::HeifWriter::new();
+    let cfg = heifer_isobmff::boxes::HevcConfig {
         profile_idc: 1,
         level_idc: 93,
         chroma_format: 1,
@@ -174,12 +174,7 @@ fn read_info_rejects_invalid_and_unsupported() {
         nal_length_size: 4,
         nal_units: Vec::new(),
     };
-    w.add_image(&heifer::heifer_isobmff::writer::ImageSpec::new(
-        64,
-        64,
-        cfg,
-        &[],
-    ));
+    w.add_image(&heifer_isobmff::writer::ImageSpec::new(64, 64, cfg, &[]));
     let mut avif_bytes = w.finish();
     let pos = avif_bytes
         .windows(4)
