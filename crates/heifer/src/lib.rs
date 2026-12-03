@@ -2424,7 +2424,9 @@ fn decode_overlay<S: Sample>(
     // All inputs are held at once: 16-bit samples count double against the same allowance.
     let (_, pixels) = derived_cost(file, id, depth, max_pixels, &mut HashMap::new())?;
     if pixels.saturating_mul(size_of::<S>() as u64)
-        > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER)
+        > options
+            .max_pixels_for::<u8>()
+            .saturating_mul(DERIVED_PIXEL_MULTIPLIER)
     {
         return Err(Error::Invalid("overlay needs too much memory"));
     }
