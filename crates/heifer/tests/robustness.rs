@@ -186,8 +186,8 @@ fn option_constructors_match_the_defaults() {
         (12, 0, heifer::EncodeSpeed::Fast)
     );
     let (o, d) = (
-        heifer::heifer_hevc_dec::decoder::DecodeOptions::new(),
-        heifer::heifer_hevc_dec::decoder::DecodeOptions::default(),
+        heifer_hevc_dec::decoder::DecodeOptions::new(),
+        heifer_hevc_dec::decoder::DecodeOptions::default(),
     );
     assert_eq!(
         (o.skip_loop_filters, o.verify_hash, o.max_pixels),
