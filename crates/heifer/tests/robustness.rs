@@ -220,3 +220,33 @@ fn repeated_derived_inputs_are_rejected() {
         assert!(error.to_string().contains("repeats its inputs"), "{error}");
     }
 }
+
+/// A 64×32 `iovl` over `layers` full-size pictures. The writer has no overlay, so an Exif item is
+/// relabelled: its 4-byte zero prefix is a valid start of the overlay header.
+fn overlay(layers: usize) -> Vec<u8> {
+    let picture = grey(64, 32);
+    let mut writer = HeifWriter::new();
+    let ids: Vec<_> = (0..layers)
+        .map(|_| writer.add_image(&spec(64, 32, &picture, None)))
+        .collect();
+    let mut header = vec![0, 0, 0, 0, 255, 255, 0, 64, 0, 32];
+    header.extend(vec![0; layers * 4]);
+    let id = writer.add_exif(ids[0], &header);
+    writer.add_reference(*b"dimg", id, &ids);
+    writer.set_primary(id);
+    let mut bytes = writer.finish();
+    let at = bytes.windows(4).position(|t| t == b"Exif").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"iovl");
+    bytes
+}
+
+/// An overlay holds its canvas and every layer at once: they stay within three 8-bit images of
+/// `max_pixels`, and 16-bit samples count double.
+#[test]
+fn overlay_memory_follows_max_pixels() {
+    let options = heifer::Options::new().with_max_pixels(64 * 32);
+    assert!(heifer::decode_rgba8(&overlay(2), &options).is_ok());
+    assert!(heifer::decode_rgba8(&overlay(3), &options).is_err());
+    assert!(heifer::decode_with_options(&overlay(1), &options).is_err());
+    assert!(heifer::decode(&overlay(3)).is_ok());
+}
