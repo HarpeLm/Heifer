@@ -285,7 +285,7 @@ fn sequences_decode_as_animations() {
 }
 
 fn corrupt_primary_image_payload(heic: &mut [u8]) {
-    let file = heifer::heifer_isobmff::HeifFile::parse(heic).unwrap();
+    let file = heifer::HeifFile::parse(heic).unwrap();
     let item = file.primary_item().unwrap();
     let loc = item.location.as_ref().unwrap();
     let ranges: Vec<(usize, usize)> = loc
