@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Decode-only (no encoder). Add "avif" to also decode .avif files.
-heifer = { version = "0.10", default-features = false }
+heifer = { version = "0.11", default-features = false }
 wasm-bindgen = "0.2"
 
 [profile.release]
