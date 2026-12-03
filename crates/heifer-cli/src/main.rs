@@ -1083,7 +1083,7 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
             seq.duration()
         )
     });
-    let file = match heifer::heifer_isobmff::HeifFile::parse(&bytes) {
+    let file = match heifer::HeifFile::parse(&bytes) {
         Ok(file) => file,
         // A sequence without a still image.
         Err(_) if sequence_line.is_some() => {
