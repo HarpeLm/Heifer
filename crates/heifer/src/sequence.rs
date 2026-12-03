@@ -528,11 +528,15 @@ impl<'a> SequenceFrames<'a> {
         options: &Options,
     ) -> Result<Self, Error> {
         let bytes = bytes.into();
+        let max_pixels = options.max_pixels_for::<u16>();
+        if max_pixels == 0 {
+            return Err(Error::Invalid("image exceeds size limit"));
+        }
         let config = track
             .hevc_config
             .as_ref()
             .ok_or_else(|| Error::Unsupported(format!("sequence coding `{}`", track.coding)))?;
-        let decoder = new_sequence_decoder(config, options.max_pixels())?;
+        let decoder = new_sequence_decoder(config, max_pixels)?;
         let alpha_track = alpha_track(&bytes, &track)?;
         let order: Vec<usize> = track.presentation().into_iter().map(|(i, _)| i).collect();
         let mut rank = vec![usize::MAX; track.samples.len()];
@@ -552,7 +556,7 @@ impl<'a> SequenceFrames<'a> {
                     .hevc_config
                     .as_ref()
                     .ok_or(Error::Invalid("alpha sequence without HEVC configuration"))?;
-                let mut alpha_dec = new_sequence_decoder(alpha_cfg, options.max_pixels())?;
+                let mut alpha_dec = new_sequence_decoder(alpha_cfg, max_pixels)?;
                 if start > 0 && !alpha_track.samples[start].sync {
                     let alpha_start = alpha_track.samples[..=start]
                         .iter()
@@ -569,7 +573,7 @@ impl<'a> SequenceFrames<'a> {
         };
         Ok(Self {
             parallel,
-            max_pixels: options.max_pixels(),
+            max_pixels,
             bytes,
             order,
             rank,
