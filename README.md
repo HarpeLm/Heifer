@@ -57,7 +57,7 @@ As a library:
 heifer = "0.11"
 ```
 
-Decoding only: `heifer = { version = "0.10", default-features = false }`.
+Decoding only: `heifer = { version = "0.11", default-features = false }`.
 
 ## Usage
 
