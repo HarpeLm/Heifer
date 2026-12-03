@@ -29,6 +29,12 @@ First stable release candidate with a frozen public API, `#[non_exhaustive]` gua
   downscaled at 8 bits, do not).
 - Grey ICC profiles, as monochrome photos carry: the `kTRC` curve converts them to sRGB, where
   they stay neutral, instead of an `Error::Unsupported`.
+- `Options::max_memory_bytes` / `Options::with_max_memory_bytes`: conservative byte budget for
+  output and derived-image (`grid`/`iovl`) pixel buffers (12 bytes/pixel for 8-bit entry points,
+  24 bytes/pixel for 16-bit entry points), combined via `min` with `max_pixels`.
+- `decode_thumbnail_with_options`: decodes embedded `thmb` thumbnails under caller [`Options`]
+  limits (`max_pixels`, `max_memory_bytes`, `max_threads`).
+- Browser WebAssembly quick-start guide in `docs/WASM.md`.
 
 **Fixed**
 
