@@ -20,7 +20,11 @@ pub(crate) fn decode_frame(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
+    max_pixels: u64,
 ) -> Result<Frame, Error> {
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit"));
+    }
     let config = file
         .av1_config(id)?
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
@@ -35,14 +39,14 @@ pub(crate) fn decode_frame(
     // picture is the last one shown (the highest spatial layer).
     let mut decoder = heifer_av1_dec::Decoder::new()
         .with_threads(options.threads())
-        .with_max_pixels(options.max_pixels());
+        .with_max_pixels(max_pixels);
     let mut shown = None;
     for frame in &frames {
         // Before decoding, so that a huge frame size allocates nothing.
         check_size(
             frame.header.upscaled_width,
             frame.header.frame_height,
-            options.max_pixels(),
+            max_pixels,
         )?;
         if let Some(picture) = decoder.decode(frame)? {
             shown = Some((picture, frame));
