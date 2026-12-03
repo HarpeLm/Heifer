@@ -147,7 +147,7 @@ if let Some(thumb) = heifer::decode_thumbnail(&bytes)? {
 }
 
 // Or pick a thumbnail meeting a minimum size threshold:
-let file = heifer::heifer_isobmff::HeifFile::parse(&bytes)?;
+let file = heifer::HeifFile::parse(&bytes)?;
 for id in file.referencing_items(file.primary_id, b"thmb") {
     if let Ok(Some((w, h))) = file.image_size(*id) {
         if w.min(h) >= 256 {
@@ -214,7 +214,7 @@ For 8-bit sRGB output, use `decode_all_srgb_rgba8(&bytes, &Options::default())`.
 to inspect the item list first, the container exposes it directly:
 
 ```rust
-let file = heifer_isobmff::HeifFile::parse(&bytes)?;
+let file = heifer::HeifFile::parse(&bytes)?;
 for id in file.top_level_image_ids() {
     let image = heifer::decode_item(&file, id, 0)?;
 }
@@ -264,11 +264,11 @@ if let Some(e) = meta.exif_fields() {
 If your renderer manages wide-gamut display profiles itself (for example passing an ICC profile
 or H.273 CICP codes to GTK/Vulkan instead of calling `decode_srgb`), replace
 `handle.color_profile_raw()` and `handle.color_profile_nclx()` with `meta.icc_profile` and
-`heifer::heifer_isobmff`:
+the `heifer-isobmff` crate directly:
 
 ```rust
-use heifer::heifer_isobmff::HeifFile;
-use heifer::heifer_isobmff::boxes::{ColorInfo, Property};
+use heifer_isobmff::HeifFile;
+use heifer_isobmff::boxes::{ColorInfo, Property};
 
 let file = HeifFile::parse(&bytes)?;
 let icc: Option<&[u8]> = file.icc_profile(file.primary_id)?;
