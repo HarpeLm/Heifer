@@ -288,7 +288,7 @@ fn parallel_decoding_stops_at_the_same_error() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.mp4"),
     )
     .unwrap();
-    let track = heifer::heifer_isobmff::track::parse_tracks(&bytes)
+    let track = heifer_isobmff::track::parse_tracks(&bytes)
         .unwrap()
         .remove(0);
     let s = track.samples[14];
@@ -583,7 +583,7 @@ fn b_frames_preserve_variable_durations_and_reorder() {
     assert_eq!(seq.frames.len(), 8);
     assert!(bytes.windows(4).any(|w| w == b"edts"));
     assert!(bytes.windows(4).any(|w| w == b"elst"));
-    let tracks = heifer::heifer_isobmff::track::parse_tracks(&bytes).unwrap();
+    let tracks = heifer_isobmff::track::parse_tracks(&bytes).unwrap();
     assert!(tracks[0].samples.iter().all(|s| s.composition_offset >= 0));
     assert!(seq.frames[0].keyframe);
     assert!(seq.frames[1..].iter().all(|f| !f.keyframe));
