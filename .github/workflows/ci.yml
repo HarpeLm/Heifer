@@ -100,3 +100,17 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo build --workspace --target wasm32-unknown-unknown
+  # Ensure every published crate ships identical LICENSE-MIT and LICENSE-APACHE files.
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -euo pipefail
+          for p in heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-hevc-enc heifer heifer-cli; do
+            cmp -s LICENSE-MIT "crates/$p/LICENSE-MIT"
+            cmp -s LICENSE-APACHE "crates/$p/LICENSE-APACHE"
+            cargo package -p "$p" --list --allow-dirty | grep -qx "LICENSE-MIT"
+            cargo package -p "$p" --list --allow-dirty | grep -qx "LICENSE-APACHE"
+          done
