@@ -250,3 +250,114 @@ fn overlay_memory_follows_max_pixels() {
     assert!(heifer::decode_with_options(&overlay(1), &options).is_err());
     assert!(heifer::decode(&overlay(3)).is_ok());
 }
+
+#[test]
+fn max_memory_bytes_limits_pixel_buffers_and_distinguishes_sample_width() {
+    let (w, h) = (64u32, 32u32);
+    let picture = grey(w, h);
+    let mut writer = HeifWriter::new();
+    let id = writer.add_image(&spec(w, h, &picture, None));
+    writer.set_primary(id);
+    let bytes = writer.finish();
+
+    let pixels = u64::from(w) * u64::from(h);
+    let cap_u8 = pixels * 12;
+    let cap_u16 = pixels * 24;
+
+    // 8-bit budget fits `decode_rgba8`, rejects `decode_with_options` (`u16`), and accepts `u16` at `cap_u16`.
+    assert!(
+        heifer::decode_rgba8(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(cap_u8)
+        )
+        .is_ok()
+    );
+    assert!(
+        heifer::decode_with_options(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(cap_u8)
+        )
+        .is_err()
+    );
+    assert!(
+        heifer::decode_with_options(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(cap_u16 - 1),
+        )
+        .is_err()
+    );
+    assert!(
+        heifer::decode_with_options(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(cap_u16),
+        )
+        .is_ok()
+    );
+    assert!(
+        heifer::decode_rgba8(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(cap_u8 - 1),
+        )
+        .is_err()
+    );
+    // Tiny budgets reject before decoding and are never treated as unbounded.
+    assert!(
+        heifer::decode_rgba8(&bytes, &heifer::Options::new().with_max_memory_bytes(1)).is_err()
+    );
+    assert!(
+        heifer::decode_with_options(&bytes, &heifer::Options::new().with_max_memory_bytes(1))
+            .is_err()
+    );
+    // The stricter of `max_pixels` and `max_memory_bytes` wins.
+    let combined = heifer::Options::new()
+        .with_max_pixels(pixels)
+        .with_max_memory_bytes(cap_u8 - 1);
+    assert!(heifer::decode_rgba8(&bytes, &combined).is_err());
+    let combined_pixels_tighter = heifer::Options::new()
+        .with_max_pixels(pixels - 1)
+        .with_max_memory_bytes(cap_u8 * 2);
+    assert!(heifer::decode_rgba8(&bytes, &combined_pixels_tighter).is_err());
+}
+
+#[test]
+fn decode_thumbnail_with_options_honors_limits() {
+    let picture = grey(64, 32);
+    let thumb = grey(32, 16);
+
+    let mut without_thumb = HeifWriter::new();
+    let main_id = without_thumb.add_image(&spec(64, 32, &picture, None));
+    without_thumb.set_primary(main_id);
+    assert!(
+        heifer::decode_thumbnail_with_options(
+            &without_thumb.finish(),
+            &heifer::Options::new().with_max_threads(1),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let mut with_thumb = HeifWriter::new();
+    let primary = with_thumb.add_image(&spec(64, 32, &picture, None));
+    let mut thumb_spec = spec(32, 16, &thumb, None);
+    thumb_spec.hidden = true;
+    let thmb = with_thumb.add_image(&thumb_spec);
+    with_thumb.add_reference(*b"thmb", thmb, &[primary]);
+    with_thumb.set_primary(primary);
+    let bytes = with_thumb.finish();
+
+    let ok_opts = heifer::Options::new()
+        .with_max_threads(1)
+        .with_max_memory_bytes(32 * 16 * 24);
+    let decoded = heifer::decode_thumbnail_with_options(&bytes, &ok_opts)
+        .unwrap()
+        .expect("thumbnail should be present");
+    assert_eq!((decoded.width, decoded.height), (32, 16));
+
+    assert!(
+        heifer::decode_thumbnail_with_options(
+            &bytes,
+            &heifer::Options::new().with_max_memory_bytes(1),
+        )
+        .is_err()
+    );
+}
