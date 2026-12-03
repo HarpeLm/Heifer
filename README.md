@@ -100,7 +100,7 @@ let options = heifer::Options::new().with_max_threads(1).with_max_pixels(50_000_
 let image = heifer::decode_with_options(&bytes, &options)?;
 ```
 
-Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md).
+Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compiling for browsers? See the [WebAssembly guide](docs/WASM.md).
 
 ## Support
 
