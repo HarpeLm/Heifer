@@ -1,9 +1,9 @@
 //! PQ and HLG transfer characteristics, in `decode_hdr` and tone-mapped by `decode_srgb`.
 
-use heifer::heifer_hevc_enc::encoder::{EncoderConfig, Planes, encode_picture};
-use heifer::heifer_isobmff::boxes::{ColorInfo, HevcConfig};
-use heifer::heifer_isobmff::writer::{HeifWriter, ImageSpec};
 use heifer::{EncodeOptions, HdrImage, Image, decode_hdr, decode_srgb, encode, encode_hdr};
+use heifer_hevc_enc::encoder::{EncoderConfig, Planes, encode_picture};
+use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
+use heifer_isobmff::writer::{HeifWriter, ImageSpec};
 
 /// Sets the transfer characteristics of every `nclx` box: the primaries are two bytes after the
 /// box type, the transfer the next two.
