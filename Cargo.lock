@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "heifer"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "heifer-av1-dec",
  "heifer-hevc-dec",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-av1-dec"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "heifer-isobmff",
  "thiserror",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-cli"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "heifer",
  "image",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "heifer-isobmff",
  "thiserror",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "heifer-hevc-dec",
  "thiserror",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-isobmff"
-version = "0.10.2"
+version = "0.11.0"
 dependencies = [
  "thiserror",
 ]
