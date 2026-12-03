@@ -54,7 +54,7 @@ As a library:
 
 ```toml
 [dependencies]
-heifer = "0.10"
+heifer = "0.11"
 ```
 
 Decoding only: `heifer = { version = "0.10", default-features = false }`.
