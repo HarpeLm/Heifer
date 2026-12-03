@@ -2,7 +2,7 @@
 //! and `info` fuzz targets go through the same calls, without a panic. Before this test they
 //! only seeded fuzzing, so a regression did not fail CI. (`hevc` and `parallel` have their own.)
 
-use heifer::heifer_isobmff::{HeifFile, track};
+use heifer_isobmff::{HeifFile, track};
 use std::io::Cursor;
 
 fn inputs(target: &str) -> Vec<Vec<u8>> {
