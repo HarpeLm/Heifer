@@ -115,7 +115,7 @@ pub(crate) fn decode_preview_from_file(
         options.max_width,
         options.max_height,
     );
-    check_size(dst_w, dst_h, options.decode.max_pixels())?;
+    check_size(dst_w, dst_h, options.decode.max_pixels_for::<u8>())?;
 
     if !info.has_alpha {
         if let Some(preview) = try_decode_grid_preview(file, id, dst_w, dst_h, options)? {
@@ -300,7 +300,8 @@ fn try_decode_grid_preview(
     if tw == 0 || th == 0 {
         return Err(Error::Invalid("grid tile size is zero"));
     }
-    check_size(tw, th, options.decode.max_pixels())?;
+    let max_pixels = options.decode.max_pixels_for::<u8>();
+    check_size(tw, th, max_pixels)?;
     let all_plain = tiles
         .iter()
         .all(|&tile_id| is_plain_coded_image(file, tile_id).unwrap_or(false));
@@ -319,7 +320,7 @@ fn try_decode_grid_preview(
     let (dst_w, dst_h) = fit_dimensions(out_w, out_h, dst_w, dst_h);
 
     let bit_depth = u8::depth(hvcc.bit_depth_luma.max(hvcc.bit_depth_chroma));
-    let hevc_options = DecodeOptions::new().with_max_pixels(options.decode.max_pixels());
+    let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
 
     struct TileWork {
         tile_id: ItemId,
