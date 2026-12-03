@@ -7,6 +7,10 @@ First stable release candidate with a frozen public API, `#[non_exhaustive]` gua
 
 **Breaking**
 
+- Removed the `heifer::heifer_hevc_dec`, `heifer::heifer_hevc_enc`, and `heifer::heifer_isobmff`
+  sub-crate module re-exports from `heifer`'s crate root so internal codec and box-parser changes do
+  not break `heifer` SemVer; `HeifFile`, `ItemId`, `FourCC`, `Geometry`, `RegionItem`,
+  `UserDescription`, `ALPHA_URN`, and `DEPTH_URN` remain re-exported at the crate root.
 - `GainMap`, `heifer_isobmff::Error`, `heifer_hevc_dec::Error`, and `heifer_hevc_enc::Error` are
   now `#[non_exhaustive]` so future fields and error variants can be added without breaking `1.x`
   compatibility.
@@ -32,6 +36,9 @@ First stable release candidate with a frozen public API, `#[non_exhaustive]` gua
   `colour_primaries` and `transfer_characteristics` to unspecified (`2`, `2`) instead of
   BT.709/sRGB (`1`, `13`), preventing conflicting colour metadata while keeping the YCbCr/GBR
   matrix intact.
+- Overlays (`iovl`) hold their canvas and all their layers in memory at once: together they now
+  stay within three 8-bit images of `Options::max_pixels`, 16-bit samples counting double. Other
+  derived images may decode three times `max_pixels` instead of four.
 
 **Changed**
 
