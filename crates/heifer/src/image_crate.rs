@@ -135,7 +135,8 @@ impl HeifDecoder {
     /// Creates a lazy decoder from a HEIF file held in memory, with heifer options.
     pub fn from_bytes(bytes: &[u8], options: &Options) -> ImageResult<Self> {
         let info = read_still_info(bytes).map_err(decoding_error)?;
-        check_size(info.width, info.height, options.max_pixels()).map_err(decoding_error)?;
+        check_size(info.width, info.height, options_max_pixels(options, &info))
+            .map_err(decoding_error)?;
         Ok(Self {
             bytes: bytes.to_vec(),
             info,
@@ -148,7 +149,8 @@ impl HeifDecoder {
     /// Like [`from_bytes`](Self::from_bytes), taking ownership of the buffer without copying it.
     pub fn from_vec(bytes: Vec<u8>, options: &Options) -> ImageResult<Self> {
         let info = read_still_info(&bytes).map_err(decoding_error)?;
-        check_size(info.width, info.height, options.max_pixels()).map_err(decoding_error)?;
+        check_size(info.width, info.height, options_max_pixels(options, &info))
+            .map_err(decoding_error)?;
         Ok(Self {
             bytes,
             info,
@@ -179,7 +181,8 @@ struct HookDecoder<'a> {
 impl<'a> HookDecoder<'a> {
     fn new(mut reader: GenericReader<'a>, options: &Options) -> ImageResult<Self> {
         let info = read_still_info_reader(&mut reader).map_err(read_error)?;
-        check_size(info.width, info.height, options.max_pixels()).map_err(decoding_error)?;
+        check_size(info.width, info.height, options_max_pixels(options, &info))
+            .map_err(decoding_error)?;
         Ok(Self {
             reader,
             info,
@@ -265,7 +268,7 @@ impl HeifSequenceDecoder {
         if let Some(max_alloc) = limits.max_alloc {
             // Frames are decoded at 16 bits per sample before conversion.
             let cap = (max_alloc / 8).max(1);
-            self.options.max_pixels = self.options.max_pixels().min(cap);
+            self.options.max_pixels = self.options.max_pixels_for::<u16>().min(cap);
         }
         Ok(())
     }
@@ -287,6 +290,14 @@ impl<'a> image::AnimationDecoder<'a> for HeifSequenceDecoder {
             Ok(image::Frame::from_parts(buffer, 0, 0, delay))
         });
         image::Frames::new(Box::new(iter))
+    }
+}
+
+fn options_max_pixels(options: &Options, info: &ImageInfo) -> u64 {
+    if info.bit_depth > 8 {
+        options.max_pixels_for::<u16>()
+    } else {
+        options.max_pixels_for::<u8>()
     }
 }
 
@@ -339,7 +350,7 @@ fn prepare_decode(
         limits.reserve(internal_bytes)?;
         if let Some(max_alloc) = max_alloc_before {
             let cap = (max_alloc / internal_bpp).max(1);
-            options.max_pixels = options.max_pixels().min(cap);
+            options.max_pixels = options_max_pixels(&options, info).min(cap);
         }
     }
     Ok(options)
