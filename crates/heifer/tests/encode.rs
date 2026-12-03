@@ -94,7 +94,7 @@ fn grid_images() {
     // 3×2 tiles, the last column and row partly outside the image.
     let (heic, _, p) = round_trip(1100, 700, false, 80);
     assert!(p > 35.0, "{p:.1} dB");
-    let file = heifer::heifer_isobmff::HeifFile::parse(&heic).unwrap();
+    let file = heifer::HeifFile::parse(&heic).unwrap();
     let grid = file.grid(file.primary_id).unwrap();
     assert_eq!((grid.rows, grid.columns), (2, 3));
 }
@@ -187,7 +187,7 @@ fn deep_images_are_coded_in_10_bits() {
     };
     let options = EncodeOptions::new().with_quality(90);
     let heic = encode(&image, &options).unwrap();
-    let file = heifer::heifer_isobmff::HeifFile::parse(&heic).unwrap();
+    let file = heifer::HeifFile::parse(&heic).unwrap();
     let tiles = file.referenced_items(file.primary_id, b"dimg");
     let config = file.hevc_config(tiles[0]).unwrap().unwrap();
     assert_eq!(
@@ -314,7 +314,7 @@ fn lossless_ten_bit_preserves_every_sample() {
         &EncodeOptions::default(),
     )
     .unwrap();
-    let file = heifer::heifer_isobmff::HeifFile::parse(&heic).unwrap();
+    let file = heifer::HeifFile::parse(&heic).unwrap();
     let config = file.hevc_config(file.primary_id).unwrap().unwrap();
     assert_eq!(
         (
@@ -345,7 +345,7 @@ fn four_four_four_keeps_full_resolution_chroma() {
     let heic =
         heifer::encode_rgba8_with_format(w, h, &rgba, heifer::EncodeFormat::Ycbcr444, &options)
             .unwrap();
-    let file = heifer::heifer_isobmff::HeifFile::parse(&heic).unwrap();
+    let file = heifer::HeifFile::parse(&heic).unwrap();
     let config = file.hevc_config(file.primary_id).unwrap().unwrap();
     assert_eq!((config.profile_idc, config.chroma_format), (4, 3));
     let decoded = decode(&heic).unwrap().to_rgba8();
@@ -380,7 +380,7 @@ fn four_two_two_keeps_full_height_chroma() {
     };
     let (heic, p422) = encode(heifer::EncodeFormat::Ycbcr422);
     let (_, p420) = encode(heifer::EncodeFormat::Ycbcr420);
-    let file = heifer::heifer_isobmff::HeifFile::parse(&heic).unwrap();
+    let file = heifer::HeifFile::parse(&heic).unwrap();
     let config = file.hevc_config(file.primary_id).unwrap().unwrap();
     assert_eq!((config.profile_idc, config.chroma_format), (4, 2));
     assert!(
