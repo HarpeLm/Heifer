@@ -22,8 +22,8 @@
 //! # }
 //! ```
 //!
-//! This crate ties together the ISOBMFF container ([`heifer_isobmff`]), the HEVC decoder
-//! ([`heifer_hevc_dec`]), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
+//! This crate ties together the ISOBMFF container (`heifer_isobmff`), the HEVC decoder
+//! (`heifer_hevc_dec`), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
 //! the HEVC encoder (`heifer_hevc_enc` with the default `encoder` feature).
 //!
 //! ## Quick API & `libheif-rs` map
@@ -95,13 +95,9 @@ pub use hdr::{
     APPLE_GAIN_MAP, GainMap, HdrImage, decode_hdr, decode_hdr_with_options, read_gain_map,
     read_gain_map_with_options,
 };
-pub use heifer_hevc_dec;
-#[cfg(feature = "encoder")]
-pub use heifer_hevc_enc;
-pub use heifer_isobmff;
-pub use heifer_isobmff::FourCC;
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
+pub use heifer_isobmff::{FourCC, HeifFile, ItemId};
 pub use image::{Image, Sample};
 pub use iptc::{Dataset, Iptc};
 pub use metadata::{
@@ -131,7 +127,6 @@ use heifer_hevc_dec::params::ParameterSets;
 use heifer_hevc_dec::recon::{CropWindow, Frame};
 use heifer_hevc_dec::sequence::SequenceDecoder;
 use heifer_isobmff::boxes::{ColorInfo, Property};
-use heifer_isobmff::{HeifFile, ItemId};
 use std::collections::HashMap;
 
 /// Errors produced while decoding or encoding a HEIF file.
@@ -764,8 +759,7 @@ pub fn decode_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, E
 ///
 /// Most files hold a single image, so the result has one entry, equal to [`decode`]. Files that
 /// hold several (bursts, "collections", Apple dynamic HEIF) yield one image per picture, skipping
-/// their thumbnails, tiles and auxiliary planes; see
-/// [`HeifFile::top_level_image_ids`](heifer_isobmff::HeifFile::top_level_image_ids).
+/// their thumbnails, tiles and auxiliary planes; see [`HeifFile::top_level_image_ids`].
 pub fn decode_all(bytes: &[u8]) -> Result<Vec<Image>, Error> {
     decode_all_with_options(bytes, &Options::default())
 }
