@@ -33,7 +33,7 @@
 //! | `HeifContext::read_from_bytes` + `decode` | [`decode`] / [`decode_rgba8`] / [`decode_srgb`] / [`decode_srgb_rgba8`] |
 //! | Stream from `Read + Seek` | [`decode_reader`] / [`decode_reader_srgb_rgba8`] / [`read_info_reader`] |
 //! | Bounded-memory downscaled previews | [`decode_preview_rgba8`] / [`decode_reader_preview_rgba8`] ([`PreviewOptions`]) |
-//! | Bursts, collections & embedded thumbnails | [`decode_all`] / [`decode_all_srgb_rgba8`] / [`decode_thumbnail`] |
+//! | Bursts, collections & embedded thumbnails | [`decode_all`] / [`decode_all_srgb_rgba8`] / [`decode_thumbnail`] / [`decode_thumbnail_with_options`] |
 //! | `check_file_type` / `FileTypeResult` | [`check_file_type`] / [`FileTypeResult`] / [`read_info`] |
 //! | `metadata_block_ids` / `metadata` | [`read_metadata`] / [`read_metadata_reader`] / [`read_iptc`] |
 //! | HDR gain maps & PQ/HLG | [`read_gain_map`] / [`read_gain_map_reader`] / [`decode_hdr`] |
@@ -55,8 +55,8 @@
 //!
 //! All crates use `#![forbid(unsafe_code)]` and validate container boxes, bitstreams, and pixel
 //! buffer dimensions before allocating. When decoding untrusted uploads, use [`Options`]
-//! (`with_max_pixels`, `with_max_threads`) or [`decode_reader_preview_rgba8`] with
-//! [`PreviewOptions`] to keep peak RAM bounded on large grids.
+//! (`with_max_pixels`, `with_max_memory_bytes`, `with_max_threads`) or [`decode_reader_preview_rgba8`]
+//! with [`PreviewOptions`] to keep peak RAM bounded on large grids.
 //!
 //! ## Stability & MSRV
 //!
@@ -160,6 +160,9 @@ pub(crate) const MAX_PIXELS: u64 = 1 << 28;
 const MAX_DEPTH: u32 = 4;
 /// Items one walk of a derived image may visit, repeats included: a 256×256 grid and change.
 const MAX_DERIVED_VISITS: u64 = 1 << 17;
+/// Derived images (`grid`, `iovl`, `iden`) may decode at most this multiple of `max_pixels`
+/// across their walk (overlay canvases and inputs count together).
+const DERIVED_PIXEL_MULTIPLIER: u64 = 3;
 
 /// Decoding options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -171,6 +174,16 @@ pub struct Options {
     /// Maximum size, in pixels, of any decoded or assembled image (protects against malicious
     /// files). `0` means the default, 2^28 pixels (e.g. a 16384×16384 image).
     pub max_pixels: u64,
+    /// Optional conservative byte budget for decoded output and derived-image (`grid`/`iovl`)
+    /// pixel buffers. `0` means no extra byte cap beyond [`max_pixels`](Self::max_pixels).
+    ///
+    /// When non-zero, `heifer` derives a stricter pixel cap from
+    /// `max_memory_bytes / (4 * size_of::<S>() * 3)` (12 bytes/pixel for 8-bit `rgba8` / preview
+    /// entry points; 24 bytes/pixel for 16-bit entry points) so derived-image graphs stay within
+    /// budget, and takes the minimum with `max_pixels`. Internal codec scratch/DPB buffers and
+    /// concurrent worker threads can allocate additional memory; pair with `with_max_threads(1)`
+    /// when strict peak-RAM control matters.
+    pub max_memory_bytes: u64,
     /// When `true`, sRGB-converting entry points ([`decode_srgb_with_options`],
     /// [`decode_srgb_rgba8`], [`decode_reader_srgb_rgba8`], [`decode_all_srgb_rgba8`],
     /// [`decode_preview_rgba8`]) return the already-decoded image as coded instead of failing
@@ -192,6 +205,7 @@ impl Options {
         Self {
             max_threads: 0,
             max_pixels: 0,
+            max_memory_bytes: 0,
             fallback_to_coded_color: false,
         }
     }
@@ -210,6 +224,14 @@ impl Options {
         self
     }
 
+    /// Sets [`max_memory_bytes`](Self::max_memory_bytes): `0` means no extra memory cap beyond
+    /// [`max_pixels`](Self::max_pixels).
+    #[must_use]
+    pub const fn with_max_memory_bytes(mut self, max_memory_bytes: u64) -> Self {
+        self.max_memory_bytes = max_memory_bytes;
+        self
+    }
+
     /// Sets [`fallback_to_coded_color`](Self::fallback_to_coded_color).
     #[must_use]
     pub const fn with_fallback_to_coded_color(mut self, fallback: bool) -> Self {
@@ -219,11 +241,17 @@ impl Options {
 }
 
 impl Options {
-    pub(crate) fn max_pixels(&self) -> u64 {
-        if self.max_pixels == 0 {
+    pub(crate) fn max_pixels_for<S: Sample>(&self) -> u64 {
+        let base = if self.max_pixels == 0 {
             MAX_PIXELS
         } else {
             self.max_pixels
+        };
+        if self.max_memory_bytes == 0 {
+            base
+        } else {
+            let bytes_per_pixel = (4 * size_of::<S>() as u64) * DERIVED_PIXEL_MULTIPLIER;
+            base.min(self.max_memory_bytes / bytes_per_pixel)
         }
     }
 
@@ -476,7 +504,7 @@ fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
 /// only the depth: a `dimg` list may name one item 65535 times, at every level.
 fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<(), Error> {
     let (visits, pixels) = derived_cost(file, id, 0, max_pixels, &mut HashMap::new())?;
-    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(3) {
+    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER) {
         return Err(Error::Invalid("derived image repeats its inputs too often"));
     }
     Ok(())
@@ -1093,6 +1121,15 @@ fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
 /// Decodes the thumbnail of the primary image (a `thmb` item, such as the 320×240 preview
 /// of iPhone photos), or `None` if the file has none: much faster than decoding the image.
 pub fn decode_thumbnail(bytes: &[u8]) -> Result<Option<Image>, Error> {
+    decode_thumbnail_with_options(bytes, &Options::default())
+}
+
+/// Like [`decode_thumbnail`], with decoding options (such as [`Options::with_max_pixels`],
+/// [`Options::with_max_memory_bytes`], and [`Options::with_max_threads`]).
+pub fn decode_thumbnail_with_options(
+    bytes: &[u8],
+    options: &Options,
+) -> Result<Option<Image>, Error> {
     let file = HeifFile::parse(bytes)?;
     // The smallest one when there are several.
     let thumbnails = file.referencing_items(file.primary_id, b"thmb");
@@ -1103,7 +1140,7 @@ pub fn decode_thumbnail(bytes: &[u8]) -> Result<Option<Image>, Error> {
             .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h))
     });
     match smallest {
-        Some(&id) => Ok(Some(decode_item(&file, id, 0)?)),
+        Some(&id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
         None => Ok(None),
     }
 }
@@ -1123,8 +1160,12 @@ fn decode_item_with<S: Sample>(
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
+    let max_pixels = options.max_pixels_for::<S>();
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit"));
+    }
     if depth == 0 {
-        check_derived_graph(file, id, options.max_pixels())?;
+        check_derived_graph(file, id, max_pixels)?;
     }
     let item = file.item(id)?;
     let mut alpha_id = None;
@@ -1250,8 +1291,12 @@ fn decode_hvc1<S: Sample>(
     id: ItemId,
     options: &Options,
 ) -> Result<Image<S>, Error> {
+    let max_pixels = options.max_pixels_for::<S>();
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit"));
+    }
     let hevc_options = DecodeOptions {
-        max_pixels: options.max_pixels(),
+        max_pixels,
         ..Default::default()
     };
     let mut bitstream = Vec::new();
@@ -1274,7 +1319,7 @@ fn decode_hvc1<S: Sample>(
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
             None => (view.width(), view.height()),
         };
-        check_size(width, height, options.max_pixels())?;
+        check_size(width, height, max_pixels)?;
         let params = color_params_view(file, id, &view)?;
         frame_view_to_rgba_sized(&view, params, width, height)
     };
@@ -1307,6 +1352,10 @@ fn decode_av01<S: Sample>(
     id: ItemId,
     options: &Options,
 ) -> Result<Image<S>, Error> {
+    let max_pixels = options.max_pixels_for::<S>();
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit"));
+    }
     let mut alpha_aux = None;
     for aux in file.referencing_items(id, b"auxl") {
         if is_alpha_item(file, aux)? {
@@ -1324,15 +1373,15 @@ fn decode_av01<S: Sample>(
     let (frame, pre_decoded_alpha) = if alpha_is_av01 && options.threads() > 1 {
         let aux = alpha_aux.unwrap();
         std::thread::scope(|s| {
-            let alpha_handle = s.spawn(|| av1::decode_frame(file, aux, options));
-            let frame_res = av1::decode_frame(file, id, options);
+            let alpha_handle = s.spawn(|| av1::decode_frame(file, aux, options, max_pixels));
+            let frame_res = av1::decode_frame(file, id, options, max_pixels);
             let alpha_res = alpha_handle
                 .join()
                 .map_err(|_| Error::Invalid("AV1 alpha worker panicked"))?;
             Ok::<_, Error>((frame_res?, Some((aux, alpha_res?))))
         })?
     } else {
-        (av1::decode_frame(file, id, options)?, None)
+        (av1::decode_frame(file, id, options, max_pixels)?, None)
     };
     let view = DecodedFrameView::U16(&frame, frame.full_window());
     // `ispe` is authoritative, within the decoded picture.
@@ -1346,7 +1395,7 @@ fn decode_av01<S: Sample>(
             "AV1 bitstream dimensions or bit depth do not match container header",
         ));
     }
-    check_size(width, height, options.max_pixels())?;
+    check_size(width, height, max_pixels)?;
     let params = color_params_view(file, id, &view)?;
     let mut image = frame_view_to_rgba_sized(&view, params, width, height);
     if let Some((aux, alpha)) = pre_decoded_alpha {
@@ -1360,7 +1409,7 @@ fn decode_av01<S: Sample>(
                 attach_alpha_image(&mut image, &alpha)?;
             }
             b"av01" => {
-                let alpha = av1::decode_frame(file, aux, options)?;
+                let alpha = av1::decode_frame(file, aux, options, max_pixels)?;
                 let view = DecodedFrameView::U16(&alpha, alpha.full_window());
                 // The alpha plane is the luma of the auxiliary image, with its own range.
                 let range = color_params_view(file, aux, &view)?;
@@ -1774,7 +1823,12 @@ pub(crate) fn decode_plain_tile<'w>(
         let options = Options::new()
             .with_max_pixels(hevc_options.max_pixels)
             .with_max_threads(1);
-        let frame = ws.av1.insert(av1::decode_frame(file, tile_id, &options)?);
+        let frame = ws.av1.insert(av1::decode_frame(
+            file,
+            tile_id,
+            &options,
+            hevc_options.max_pixels,
+        )?);
         DecodedFrameView::U16(frame, frame.full_window())
     } else {
         file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
@@ -1815,7 +1869,8 @@ fn decode_grid_with_transform<S: Sample>(
             "grid tile count does not match its rows and columns",
         ));
     }
-    check_size(grid.output_width, grid.output_height, options.max_pixels())?;
+    let max_pixels = options.max_pixels_for::<S>();
+    check_size(grid.output_width, grid.output_height, max_pixels)?;
 
     // Tile size and bit depth come from the tiles' `ispe` and `hvcC` properties, so that all
     // tiles can be decoded in parallel. Otherwise, decode the first tile to find out.
@@ -1832,7 +1887,7 @@ fn decode_grid_with_transform<S: Sample>(
     // The tile size comes from the file: reject values no real picture could have, and keep the
     // row stride within the canvas so that it cannot overflow on 32-bit targets.
     let tile_pixels = u64::from(tw) * u64::from(th);
-    if tile_pixels == 0 || tile_pixels > options.max_pixels() {
+    if tile_pixels == 0 || tile_pixels > max_pixels {
         return Err(Error::Invalid("grid tile has an invalid size"));
     }
     // Tile positions (column × tile width) are computed in u32 below.
@@ -1935,7 +1990,7 @@ fn decode_grid_with_transform<S: Sample>(
             }
         }
         let hevc_options = DecodeOptions {
-            max_pixels: options.max_pixels(),
+            max_pixels,
             ..Default::default()
         };
         let threads = options.threads().min(jobs.len());
@@ -2133,7 +2188,7 @@ fn decode_grid_with_transform<S: Sample>(
     if threads <= 1 && plain && first_tile.is_none() {
         let mut ws = GridWorkspace::<S>::default();
         let hevc_options = DecodeOptions {
-            max_pixels: options.max_pixels(),
+            max_pixels,
             ..Default::default()
         };
         for (i, &tile_id) in tiles.iter().enumerate() {
@@ -2204,7 +2259,7 @@ fn decode_grid_with_transform<S: Sample>(
                 None => fallback.get_or_insert_with(GridWorkspace::<S>::default),
             };
             let hevc_options = DecodeOptions {
-                max_pixels: options.max_pixels(),
+                max_pixels,
                 ..Default::default()
             };
             let (view, params) = decode_plain_tile(
@@ -2364,10 +2419,13 @@ fn decode_overlay<S: Sample>(
     let data = file.item_data(id)?;
     let inputs = file.referenced_items(id, b"dimg");
     let header = parse_iovl_header(&data, inputs.len())?;
-    check_size(header.width, header.height, options.max_pixels())?;
+    let max_pixels = options.max_pixels_for::<S>();
+    check_size(header.width, header.height, max_pixels)?;
     // All inputs are held at once: 16-bit samples count double against the same allowance.
-    let (_, pixels) = derived_cost(file, id, depth, options.max_pixels(), &mut HashMap::new())?;
-    if pixels.saturating_mul(size_of::<S>() as u64) > options.max_pixels().saturating_mul(3) {
+    let (_, pixels) = derived_cost(file, id, depth, max_pixels, &mut HashMap::new())?;
+    if pixels.saturating_mul(size_of::<S>() as u64)
+        > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER)
+    {
         return Err(Error::Invalid("overlay needs too much memory"));
     }
 
