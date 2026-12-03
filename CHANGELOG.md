@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased (1.0.0)
+## 0.11.0 — 2026-12-03
 
-First stable release candidate with a frozen public API, `#[non_exhaustive]` guarantees, MSRV
-1.88, IPTC writing, HDR PQ/HLG tone mapping to sRGB, and grey ICC profiles.
+HDR PQ/HLG tone mapping to sRGB, IPTC writing, grey ICC profiles and a tighter memory bound on
+derived images.
 
 **Breaking**
 
@@ -12,8 +12,8 @@ First stable release candidate with a frozen public API, `#[non_exhaustive]` gua
   not break `heifer` SemVer; `HeifFile`, `ItemId`, `FourCC`, `Geometry`, `RegionItem`,
   `UserDescription`, `ALPHA_URN`, and `DEPTH_URN` remain re-exported at the crate root.
 - `GainMap`, `heifer_isobmff::Error`, `heifer_hevc_dec::Error`, and `heifer_hevc_enc::Error` are
-  now `#[non_exhaustive]` so future fields and error variants can be added without breaking `1.x`
-  compatibility.
+  now `#[non_exhaustive]` so future fields and error variants can be added without a breaking
+  release.
 
 **New**
 
