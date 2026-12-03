@@ -1,14 +1,14 @@
 //! Auxiliary images: listing and decoding alpha planes and depth maps.
 
-use heifer::heifer_hevc_enc::encoder::{
-    ChromaFormat, CodingOptions, EncodedPicture, EncoderConfig, Planes, Planes16, encode_picture,
-    encode_picture_with, encode_picture16_with,
-};
-use heifer::heifer_isobmff::boxes::HevcConfig;
-use heifer::heifer_isobmff::writer::{ALPHA_URN, HeifWriter, ImageSpec};
 use heifer::{
     DEPTH_URN, EncodeFormat, EncodeOptions, Error, decode_auxiliary, decode_auxiliary_urn,
 };
+use heifer_hevc_enc::encoder::{
+    ChromaFormat, CodingOptions, EncodedPicture, EncoderConfig, Planes, Planes16, encode_picture,
+    encode_picture_with, encode_picture16_with,
+};
+use heifer_isobmff::boxes::HevcConfig;
+use heifer_isobmff::writer::{ALPHA_URN, HeifWriter, ImageSpec};
 
 fn load_real(name: &str) -> Option<Vec<u8>> {
     let path = format!(
