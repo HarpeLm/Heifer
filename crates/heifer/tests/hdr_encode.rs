@@ -1,7 +1,7 @@
 //! Encoding of HDR images with an ISO 21496-1 gain map.
 
-use heifer::heifer_isobmff::HeifFile;
 use heifer::{EncodeOptions, HdrImage, Image, encode_hdr, encode_hdr_with_metadata};
+use heifer_isobmff::HeifFile;
 
 fn load(name: &str) -> Option<Vec<u8>> {
     let path = format!("{}/../../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
