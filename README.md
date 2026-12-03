@@ -140,12 +140,12 @@ truncated files return errors, never panics.
 | `cabac` | 627 | 0 | 627 |
 | `parallel` | 624 | 0 | 624 |
 | `encode` | 443 | 0 | 443 |
-| `av1` | 139 | 18 | 157 |
-| `preview` | 118 | 14 | 131 |
-| `gain_map` | 118 | 14 | 131 |
-| `info` | 112 | 12 | 124 |
-| `image_decoder` | 112 | 8 | 120 |
-| **Total** | **4,181** | **65** | **4,246** |
+| `av1` | 139 | 25 | 165 |
+| `preview` | 118 | 21 | 139 |
+| `gain_map` | 118 | 21 | 139 |
+| `info` | 112 | 20 | 132 |
+| `image_decoder` | 112 | 16 | 128 |
+| **Total** | **4,181** | **104** | **4,285** |
 <!-- fuzz-hours:end -->
 
 ## Used by
