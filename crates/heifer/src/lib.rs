@@ -477,11 +477,11 @@ fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
 }
 
 /// Rejects derived images whose full walk, repeats included, would visit more than
-/// [`MAX_DERIVED_VISITS`] items or decode more than four times `max_pixels`. `MAX_DEPTH` bounds
+/// [`MAX_DERIVED_VISITS`] items or decode more than three times `max_pixels`. `MAX_DEPTH` bounds
 /// only the depth: a `dimg` list may name one item 65535 times, at every level.
 fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<(), Error> {
     let (visits, pixels) = derived_cost(file, id, 0, max_pixels, &mut HashMap::new())?;
-    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(4) {
+    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(3) {
         return Err(Error::Invalid("derived image repeats its inputs too often"));
     }
     Ok(())
@@ -2371,6 +2371,11 @@ fn decode_overlay<S: Sample>(
     let inputs = file.referenced_items(id, b"dimg");
     let header = parse_iovl_header(&data, inputs.len())?;
     check_size(header.width, header.height, options.max_pixels())?;
+    // All inputs are held at once: 16-bit samples count double against the same allowance.
+    let (_, pixels) = derived_cost(file, id, depth, options.max_pixels(), &mut HashMap::new())?;
+    if pixels.saturating_mul(size_of::<S>() as u64) > options.max_pixels().saturating_mul(3) {
+        return Err(Error::Invalid("overlay needs too much memory"));
+    }
 
     let images = inputs
         .iter()
