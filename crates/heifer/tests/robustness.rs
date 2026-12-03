@@ -249,6 +249,11 @@ fn overlay_memory_follows_max_pixels() {
     assert!(heifer::decode_rgba8(&overlay(3), &options).is_err());
     assert!(heifer::decode_with_options(&overlay(1), &options).is_err());
     assert!(heifer::decode(&overlay(3)).is_ok());
+
+    // A byte budget counts 16-bit samples once: the canvas and two layers take 24 bytes a pixel.
+    let options = heifer::Options::new().with_max_memory_bytes(64 * 32 * 24);
+    assert!(heifer::decode_with_options(&overlay(2), &options).is_ok());
+    assert!(heifer::decode_with_options(&overlay(3), &options).is_err());
 }
 
 #[test]
