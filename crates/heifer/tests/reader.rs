@@ -74,19 +74,8 @@ fn read_gain_map_reader_matches_slice_and_skips_primary_image_payload() {
             hdr_data.extend([linear * boost; 3]);
         }
     }
-    let base = heifer::Image {
-        width: w,
-        height: h,
-        bit_depth: 8,
-        has_alpha: false,
-        data: base_data,
-    };
-    let hdr = heifer::HdrImage {
-        width: w,
-        height: h,
-        headroom: 4.0,
-        data: hdr_data,
-    };
+    let base = heifer::Image::new(w, h, 8, false, base_data);
+    let hdr = heifer::HdrImage::new(w, h, 4.0, hdr_data);
     let heic = heifer::encode_hdr(
         &base,
         &hdr,
