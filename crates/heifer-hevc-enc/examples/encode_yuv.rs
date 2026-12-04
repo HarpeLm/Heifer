@@ -30,11 +30,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let (y, rest) = samples.split_at(w * h);
     let (cb, rest) = rest.split_at(cw * ch);
-    let config = EncoderConfig {
-        qp: qp.parse()?,
-        full_range: false,
-        ..EncoderConfig::default()
-    };
+    let config = EncoderConfig::default()
+        .with_qp(qp.parse()?)
+        .with_full_range(false);
     let start = std::time::Instant::now();
     let planes = Planes16 {
         y,
