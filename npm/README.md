@@ -1,14 +1,14 @@
-# @harpelm/heifer
+# heifer-js
 
 Decode HEIC/HEIF photos (iPhone and others) in the browser and in Node.js.
 [heifer](https://github.com/HarpeLm/Heifer), in safe Rust, compiled to WebAssembly: no libheif.
 
 ```sh
-npm install @harpelm/heifer
+npm install heifer-js
 ```
 
 ```js
-import { decode } from "@harpelm/heifer";
+import { decode } from "heifer-js";
 
 const { width, height, data } = await decode(bytes); // Uint8Array or ArrayBuffer
 ```
