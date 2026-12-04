@@ -6,8 +6,8 @@
 //! signed samples, little-endian samples and generic compression are refused.
 
 use crate::color::{ColorParams, frame_to_rgba_sized};
+use crate::hevc::Frame;
 use crate::{Error, Image, Options, Sample, check_size};
-use heifer_hevc_dec::recon::Frame;
 use heifer_isobmff::boxes::{ColorInfo, Property, UncompressedConfig};
 use heifer_isobmff::{HeifFile, ItemId};
 
