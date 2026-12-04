@@ -717,7 +717,7 @@ fn sequence_formats_and_speed_presets_round_trip() {
             .with_quality(88)
             .with_speed(speed);
         let bytes =
-            heifer::encode_sequence_with_format(&frames, &durations, format, &opts).unwrap();
+            heifer::encode_sequence(&frames, &durations, &opts.with_format(format)).unwrap();
         let decoded: Vec<heifer::Image> = heifer::decode_sequence(&bytes)
             .unwrap()
             .collect::<Result<_, _>>()
