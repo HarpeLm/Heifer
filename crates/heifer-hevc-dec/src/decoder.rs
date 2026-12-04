@@ -13,6 +13,7 @@ use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
 
 /// Options for [`decode_picture`].
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct DecodeOptions {
     /// Skip the in-loop filters (deblocking and SAO). Useful for debugging.
     pub skip_loop_filters: bool,
