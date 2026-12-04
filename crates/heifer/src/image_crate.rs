@@ -213,6 +213,7 @@ pub struct HeifSequenceDecoder {
     delays: Vec<image::Delay>,
     /// Frame size, for [`set_limits`](Self::set_limits).
     size: (u32, u32),
+    limits: Option<Limits>,
 }
 
 impl HeifSequenceDecoder {
@@ -249,6 +250,7 @@ impl HeifSequenceDecoder {
             options: *options,
             delays,
             size: (info.width, info.height),
+            limits: None,
         })
     }
 
@@ -273,19 +275,24 @@ impl HeifSequenceDecoder {
             let cap = (max_alloc / 8).max(1);
             self.options.max_pixels = self.options.max_pixels_for::<u16>().min(cap);
         }
+        self.limits = Some(limits);
         Ok(())
     }
 }
 
 impl<'a> image::AnimationDecoder<'a> for HeifSequenceDecoder {
     fn into_frames(self) -> image::Frames<'a> {
-        let delays = self.delays;
+        let (delays, limits) = (self.delays, self.limits);
         let frames = match crate::sequence::decode_sequence_owned(self.bytes, &self.options) {
             Ok(frames) => frames,
             Err(e) => return image::Frames::new(Box::new(std::iter::once(Err(decoding_error(e))))),
         };
-        let iter = frames.zip(delays).map(|(frame, delay)| {
+        let iter = frames.zip(delays).map(move |(frame, delay)| {
             let frame = frame.map_err(decoding_error)?;
+            // The size in the track header can be missing.
+            if let Some(limits) = &limits {
+                limits.check_dimensions(frame.width, frame.height)?;
+            }
             let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.to_rgba8())
                 .ok_or_else(|| {
                     decoding_error(crate::Error::Invalid("frame of an unexpected size"))
