@@ -402,25 +402,15 @@ pub fn encode_sequence(
         EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Chroma444,
     };
     let speed = options.speed.preset();
-    let config = EncoderConfig {
-        qp: options.qp(),
-        colour: if lossless { (1, 13, 0) } else { (1, 13, 6) },
-        speed,
-        ..EncoderConfig::default()
-    };
-    let alpha_config = EncoderConfig {
-        qp: options.qp(),
-        speed,
-        ..EncoderConfig::default()
-    };
-    let coding = CodingOptions {
-        chroma_format,
-        lossless,
-    };
-    let alpha_coding = CodingOptions {
-        chroma_format: ChromaFormat::Monochrome,
-        lossless,
-    };
+    let config = EncoderConfig::default()
+        .with_qp(options.qp())
+        .with_colour(if lossless { (1, 13, 0) } else { (1, 13, 6) })
+        .with_speed(speed);
+    let alpha_config = EncoderConfig::default()
+        .with_qp(options.qp())
+        .with_speed(speed);
+    let coding = CodingOptions::new(chroma_format, lossless);
+    let alpha_coding = CodingOptions::new(ChromaFormat::Monochrome, lossless);
     let groups: Vec<(usize, &[Image])> = frames
         .chunks(interval)
         .enumerate()
@@ -817,11 +807,9 @@ fn encode_monochrome(
         pixel: |i: usize| [0, 0, 0, u16::from(map[i])],
     };
     // The gain map shapes every tone: code it with the same quality as the base image.
-    let config = EncoderConfig {
-        qp: options.qp(),
-        speed: options.speed.preset(),
-        ..EncoderConfig::default()
-    };
+    let config = EncoderConfig::default()
+        .with_qp(options.qp())
+        .with_speed(options.speed.preset());
     if width <= TILE && height <= TILE {
         let picture = encode_region(
             &source,
@@ -1040,18 +1028,12 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         EncodeFormat::Lossless => 0,
         _ => 6,
     };
-    let color = EncoderConfig {
-        qp,
-        colour: (primaries, transfer, matrix),
-        speed: options.speed.preset(),
-        ..EncoderConfig::default()
-    };
+    let color = EncoderConfig::default()
+        .with_qp(qp)
+        .with_colour((primaries, transfer, matrix))
+        .with_speed(options.speed.preset());
     // Alpha edges are visible: code the alpha plane a little better.
-    let alpha = EncoderConfig {
-        qp: qp.saturating_sub(4),
-        colour: (2, 2, 2),
-        ..color
-    };
+    let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
     let nclx = icc.is_none().then_some(match format {
         EncodeFormat::Lossless => &COLOR_GBR,
         _ => &COLOR,
@@ -1186,10 +1168,7 @@ fn encode_region<F: Fn(usize) -> [u16; 4]>(
             chroma: None,
             bit_depth,
         };
-        let options = CodingOptions {
-            chroma_format: ChromaFormat::Monochrome,
-            lossless,
-        };
+        let options = CodingOptions::new(ChromaFormat::Monochrome, lossless);
         return Ok(encode_picture16_with(
             size.0, size.1, planes, &options, config,
         )?);
@@ -1201,10 +1180,7 @@ fn encode_region<F: Fn(usize) -> [u16; 4]>(
             chroma: Some((&b, &r)),
             bit_depth,
         };
-        let options = CodingOptions {
-            chroma_format: ChromaFormat::Chroma444,
-            lossless: true,
-        };
+        let options = CodingOptions::new(ChromaFormat::Chroma444, true);
         return Ok(encode_picture16_with(
             size.0, size.1, planes, &options, config,
         )?);
@@ -1217,14 +1193,14 @@ fn encode_region<F: Fn(usize) -> [u16; 4]>(
         bit_depth,
     };
     if matches!(format, EncodeFormat::Ycbcr422 | EncodeFormat::Ycbcr444) {
-        let options = CodingOptions {
-            chroma_format: if format == EncodeFormat::Ycbcr422 {
+        let options = CodingOptions::new(
+            if format == EncodeFormat::Ycbcr422 {
                 ChromaFormat::Chroma422
             } else {
                 ChromaFormat::Chroma444
             },
-            lossless: false,
-        };
+            false,
+        );
         Ok(encode_picture16_with(
             size.0, size.1, planes, &options, config,
         )?)
@@ -1337,15 +1313,20 @@ fn ycbcr_planes(
 }
 
 fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
-    HevcConfig {
-        profile_idc: picture.profile_idc,
-        level_idc: picture.level_idc,
-        chroma_format: picture.chroma_format,
-        bit_depth_luma: bit_depth,
-        bit_depth_chroma: bit_depth,
-        nal_length_size: 4,
-        nal_units: picture.parameter_sets.clone(),
-    }
+    HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        bit_depth,
+        picture.parameter_sets.clone(),
+    )
+}
+
+fn picture_spec(picture: &EncodedPicture, size: (u32, u32), bit_depth: u8) -> ImageSpec<'_> {
+    let config = hevc_config(picture, bit_depth);
+    let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
+    spec.crop = (size != (picture.width, picture.height)).then_some(size);
+    spec
 }
 
 /// Adds a coded picture of an image of `size` (the picture may be larger: odd sizes are
@@ -1361,17 +1342,10 @@ fn add_picture(
     icc: Option<&[u8]>,
 ) -> ItemId {
     let color = color.filter(|_| picture.chroma_format != 0).cloned();
-    let id = writer.add_image(&ImageSpec {
-        color,
-        hidden,
-        crop: (size != (picture.width, picture.height)).then_some(size),
-        ..ImageSpec::new(
-            picture.width,
-            picture.height,
-            hevc_config(picture, bit_depth),
-            &picture.slices,
-        )
-    });
+    let mut spec = picture_spec(picture, size, bit_depth);
+    spec.color = color;
+    spec.hidden = hidden;
+    let id = writer.add_image(&spec);
     if let Some(icc) = icc {
         writer.add_icc_profile(id, icc);
     }
@@ -1385,16 +1359,5 @@ fn add_alpha_picture(
     size: (u32, u32),
     bit_depth: u8,
 ) -> ItemId {
-    writer.add_alpha(
-        image,
-        &ImageSpec {
-            crop: (size != (picture.width, picture.height)).then_some(size),
-            ..ImageSpec::new(
-                picture.width,
-                picture.height,
-                hevc_config(picture, bit_depth),
-                &picture.slices,
-            )
-        },
-    )
+    writer.add_alpha(image, &picture_spec(picture, size, bit_depth))
 }
