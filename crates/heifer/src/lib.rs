@@ -546,7 +546,7 @@ fn coded_pixels(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<u64,
     // Without parameter sets, the coded picture can be up to a block larger than `ispe`.
     let declared = file
         .image_size(id)?
-        .map(|(w, h)| (u64::from(w) + 64) * (u64::from(h) + 64));
+        .map(|(w, h)| (u64::from(w) + 64).saturating_mul(u64::from(h) + 64));
     Ok(coded.or(declared).unwrap_or(max_pixels).min(max_pixels))
 }
 
@@ -583,7 +583,7 @@ fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Resu
         }
     }
     let max_bytes = file.file_size().saturating_mul(2).max(MIN_DERIVED_BYTES);
-    let mut total = 0;
+    let mut total = 0u64;
     // The image's own alpha plane has its own allowance: it is often as large as the image.
     for (depth, root) in [Some(id), alphas.get(&id).copied()].into_iter().enumerate() {
         let Some(root) = root else { continue };
@@ -595,7 +595,7 @@ fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Resu
         {
             return Err(Error::Invalid("derived image repeats its inputs too often"));
         }
-        total += cost.pixels;
+        total = total.saturating_add(cost.pixels);
     }
     Ok(total)
 }
