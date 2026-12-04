@@ -199,9 +199,12 @@ heifer               decode, encode, read_info, read_metadata, image integration
 
 - **SemVer**: strict semantic versioning verified in CI with
   [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks); extensible public
-  structs and enums (`Options`, `PreviewOptions`, `EncodeOptions`, `ImageInfo`, `Metadata`,
+  structs and enums (`Image`, `Options`, `PreviewOptions`, `EncodeOptions`, `ImageInfo`, `Metadata`,
   `GainMap`, `Error`, `ReadError`, and subcrate `Error` enums) are `#[non_exhaustive]` so new
-  fields and variants do not break callers.
+  fields and variants do not break callers. Items hidden from the documentation are internal and
+  may change in any release.
+- **`image` crate**: the `image` feature uses `image` 0.25 throughout heifer 1.x. A later,
+  incompatible version of `image` would get its own feature.
 - **MSRV**: Rust **1.88** (`rust-version = "1.88"`), verified in CI for both `--all-features` and
   decode-only (`--no-default-features`, `--no-default-features --features image`) builds. Raising
   the MSRV post-1.0 will be documented in [CHANGELOG.md](CHANGELOG.md) and reserved for minor
