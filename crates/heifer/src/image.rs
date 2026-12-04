@@ -1,13 +1,20 @@
 //! Decoded RGBA images and the geometric transforms of HEIF (crop, rotation, mirror).
 
 /// A sample of a decoded image: `u16` keeps the coded bit depth, `u8` takes half the memory.
-pub trait Sample: Copy + Default + PartialEq + Send + Sync {
+/// Only `u8` and `u16` implement it.
+pub trait Sample: sealed::Sealed + Copy + Default + PartialEq + Send + Sync {
     /// Bit depth of an image of these samples, for a picture coded on `coded` bits.
     fn depth(coded: u8) -> u8;
     /// A value that fits the depth given by [`Sample::depth`].
     fn from_u16(value: u16) -> Self;
     /// The value of this sample.
     fn to_u16(self) -> u16;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
 }
 
 impl Sample for u16 {
@@ -36,6 +43,7 @@ impl Sample for u8 {
 
 /// A decoded image: interleaved RGBA samples at `bit_depth` bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Image<S = u16> {
     /// Width in pixels.
     pub width: u32,
@@ -47,6 +55,26 @@ pub struct Image<S = u16> {
     pub has_alpha: bool,
     /// RGBA samples, row-major, 4 values per pixel.
     pub data: Vec<S>,
+}
+
+impl<S> Image<S> {
+    /// An image made of `data`: RGBA samples, row-major, 4 values per pixel. The encoding functions
+    /// reject data whose length does not match the size.
+    pub const fn new(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        has_alpha: bool,
+        data: Vec<S>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth,
+            has_alpha,
+            data,
+        }
+    }
 }
 
 impl Image {
