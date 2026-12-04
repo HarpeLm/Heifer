@@ -19,13 +19,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let rgba = image::load_from_memory(&bytes)?.to_rgba8();
         let (width, height) = rgba.dimensions();
-        heifer::Image {
+        heifer::Image::new(
             width,
             height,
-            bit_depth: 8,
-            has_alpha: rgba.pixels().any(|p| p[3] != 255),
-            data: rgba.into_raw().into_iter().map(u16::from).collect(),
-        }
+            8,
+            rgba.pixels().any(|p| p[3] != 255),
+            rgba.into_raw().into_iter().map(u16::from).collect(),
+        )
     };
     let start = Instant::now();
     let options = heifer::EncodeOptions::new().with_quality(quality);
