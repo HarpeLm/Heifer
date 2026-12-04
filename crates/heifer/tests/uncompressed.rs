@@ -498,3 +498,38 @@ fn data_shorter_than_the_declared_size_is_rejected_first() {
     let error = heifer::decode(&bytes).unwrap_err();
     assert!(matches!(error, Error::Invalid(_)), "{error}");
 }
+
+/// Found by review: luma without chroma was refused, although the decoder handles it.
+#[test]
+fn luma_only_is_decoded() {
+    let layout = Layout::new(2, 1, &[c8(), c8()], &[1, 7]);
+    let bytes = uncompressed_file(&layout, &[10, 200, 255, 128]);
+    let image = heifer::decode(&bytes).unwrap();
+    assert!(image.has_alpha && heifer::read_info(&bytes).unwrap().has_alpha);
+    assert_eq!(image.data, [10, 10, 10, 255, 200, 200, 200, 128]);
+}
+
+/// Found by review: the chroma of 4:1:1 images covered only the first quarter of each row.
+#[test]
+fn chroma_of_411_covers_the_row() {
+    let mut layout = Layout::new(8, 1, &[c8(), c8(), c8()], &[1, 2, 3]);
+    layout.sampling = 3;
+    let data = [100, 100, 100, 100, 100, 100, 100, 100, 128, 128, 128, 255];
+    let image = heifer::decode(&uncompressed_file(&layout, &data)).unwrap();
+    for x in 0..4 {
+        assert_eq!(rgba(&image, x, 0), [100, 100, 100, 255]);
+        assert_eq!(rgba(&image, x + 4, 0), rgba(&image, 7, 0));
+    }
+    assert!(rgba(&image, 7, 0)[0] > 200);
+}
+
+/// Found by review: YCbCr samples of less than 8 bits overflowed a shift.
+#[test]
+fn ycbcr_below_8_bits_is_decoded() {
+    let c4 = Component { depth: 4, align: 1 };
+    let layout = Layout::new(1, 1, &[c4; 3], &[1, 2, 3]);
+    let image = heifer::decode(&uncompressed_file(&layout, &[15, 8, 8])).unwrap();
+    let [r, g, b, _] = rgba(&image, 0, 0);
+    assert_eq!((r, g, b), (image.max_value(), g, r));
+    assert!(g >= image.max_value() - 1);
+}
