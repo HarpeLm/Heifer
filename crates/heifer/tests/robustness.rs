@@ -28,24 +28,17 @@ fn spec<'a>(
     picture: &'a EncodedPicture,
     auxiliary_type: Option<&'a str>,
 ) -> ImageSpec<'a> {
-    ImageSpec {
-        width,
-        height,
-        config: HevcConfig {
-            profile_idc: picture.profile_idc,
-            level_idc: picture.level_idc,
-            chroma_format: picture.chroma_format,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            nal_length_size: 4,
-            nal_units: picture.parameter_sets.clone(),
-        },
-        slices: &picture.slices,
-        color: None,
-        auxiliary_type,
-        hidden: auxiliary_type.is_some(),
-        crop: None,
-    }
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        8,
+        picture.parameter_sets.clone(),
+    );
+    let mut spec = ImageSpec::new(width, height, config, &picture.slices);
+    spec.auxiliary_type = auxiliary_type;
+    spec.hidden = auxiliary_type.is_some();
+    spec
 }
 
 /// A `grid` whose tile `ispe` is 0×0 used to divide by zero when placing tiles.
