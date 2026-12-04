@@ -21,6 +21,8 @@ Last breaking changes before 1.0, so that later versions can add fields without 
 
 **Fixed**
 
+- A malformed file declaring an image about 4 billion pixels wide and high no longer panics in
+  builds with overflow checks, such as debug builds.
 - The heifer crates require the exact same version of each other: an internal change in one can no
   longer break the build of an older `heifer`.
 
