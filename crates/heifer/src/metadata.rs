@@ -222,7 +222,7 @@ impl<'a> Exif<'a> {
     /// Position of the orientation tag's value in IFD0, if it is a single SHORT.
     pub(crate) fn orientation_position(&self) -> Option<usize> {
         match self.find(self.ifd0, tag::ORIENTATION)? {
-            (3, 1, at) => Some(at),
+            (3, 1, at) => self.u16(at).map(|_| at),
             _ => None,
         }
     }
@@ -458,6 +458,16 @@ mod tests {
             if let Some(e) = Exif::parse(&data[..len]) {
                 let _ = (e.orientation(), e.make(), e.date_time(), e.has_gps());
             }
+        }
+    }
+
+    /// Found by review: an orientation entry cut before its value panicked when encoding.
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn truncated_orientation_is_kept_as_is() {
+        let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0";
+        for len in 0..=exif.len() {
+            assert_eq!(exif_upright(&exif[..len]), exif[..len]);
         }
     }
 }
