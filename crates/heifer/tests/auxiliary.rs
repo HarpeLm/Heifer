@@ -24,24 +24,17 @@ fn load_real(name: &str) -> Option<Vec<u8>> {
 
 /// An `ImageSpec` describing `picture`, with its own size.
 fn spec<'a>(picture: &'a EncodedPicture, auxiliary_type: Option<&'a str>) -> ImageSpec<'a> {
-    ImageSpec {
-        width: picture.width,
-        height: picture.height,
-        config: HevcConfig {
-            profile_idc: picture.profile_idc,
-            level_idc: picture.level_idc,
-            chroma_format: picture.chroma_format,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            nal_length_size: 4,
-            nal_units: picture.parameter_sets.clone(),
-        },
-        slices: &picture.slices,
-        color: None,
-        auxiliary_type,
-        hidden: auxiliary_type.is_some(),
-        crop: None,
-    }
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        8,
+        picture.parameter_sets.clone(),
+    );
+    let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
+    spec.auxiliary_type = auxiliary_type;
+    spec.hidden = auxiliary_type.is_some();
+    spec
 }
 
 /// A lossless monochrome depth picture, `side × side`, whose samples encode the position.
@@ -49,10 +42,7 @@ fn depth_picture(side: u32) -> (Vec<u8>, EncodedPicture) {
     let samples: Vec<u8> = (0..side * side)
         .map(|i| ((i % side) * 4 + (i / side) * 7) as u8)
         .collect();
-    let options = CodingOptions {
-        chroma_format: ChromaFormat::Monochrome,
-        lossless: true,
-    };
+    let options = CodingOptions::new(ChromaFormat::Monochrome, true);
     let picture = encode_picture_with(
         side,
         side,
@@ -239,15 +229,13 @@ fn uncompressed_alpha_file(
     layout: &Uncompressed,
     alpha_data: &[u8],
 ) -> Vec<u8> {
-    let config = HevcConfig {
-        profile_idc: primary.profile_idc,
-        level_idc: primary.level_idc,
-        chroma_format: primary.chroma_format,
-        bit_depth_luma: 8,
-        bit_depth_chroma: 8,
-        nal_length_size: 4,
-        nal_units: primary.parameter_sets.clone(),
-    };
+    let config = HevcConfig::new(
+        primary.profile_idc,
+        primary.level_idc,
+        primary.chroma_format,
+        8,
+        primary.parameter_sets.clone(),
+    );
     let mut primary_data = Vec::new();
     for nal in &primary.slices {
         primary_data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -598,26 +586,19 @@ fn grid_auxiliary_image_reports_its_tiles_bit_depth() {
             chroma: None,
             bit_depth: 10,
         },
-        &CodingOptions {
-            chroma_format: ChromaFormat::Monochrome,
-            lossless: false,
-        },
+        &CodingOptions::new(ChromaFormat::Monochrome, false),
         &EncoderConfig::default(),
     )
     .unwrap();
-    let config = HevcConfig {
-        profile_idc: picture.profile_idc,
-        level_idc: picture.level_idc,
-        chroma_format: picture.chroma_format,
-        bit_depth_luma: 10,
-        bit_depth_chroma: 10,
-        nal_length_size: 4,
-        nal_units: picture.parameter_sets.clone(),
-    };
-    let tile_spec = ImageSpec {
-        hidden: true,
-        ..ImageSpec::new(8, 8, config, &picture.slices)
-    };
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        10,
+        picture.parameter_sets.clone(),
+    );
+    let mut tile_spec = ImageSpec::new(8, 8, config, &picture.slices);
+    tile_spec.hidden = true;
 
     let mut writer = HeifWriter::new();
     let primary = primary_picture();
