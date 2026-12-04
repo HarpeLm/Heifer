@@ -10,6 +10,7 @@ fn ftyp(brand: &[u8; 4]) -> [u8; 12] {
     bytes
 }
 
+#[cfg(feature = "heic")]
 #[test]
 fn hevc_image_brands_are_supported() {
     assert_eq!(check_file_type(&ftyp(b"heic")), FileTypeResult::Supported);
@@ -68,6 +69,7 @@ fn not_an_isobmff_file_is_no() {
     assert_eq!(check_file_type(b"not a heif file"), FileTypeResult::No);
 }
 
+#[cfg(feature = "heic")]
 #[test]
 fn bytes_after_the_major_brand_are_ignored() {
     let mut bytes = ftyp(b"heic").to_vec();
