@@ -151,6 +151,7 @@ impl ChromaFormat {
 /// [`encode_picture`] and [`encode_picture16`] use the format implied by their planes (4:2:0
 /// with chroma, monochrome without) and lossy coding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CodingOptions {
     /// Format of the chroma planes; [`ChromaFormat::Monochrome`] requires `planes.chroma` to be
     /// `None`, the other formats require it.
@@ -170,8 +171,19 @@ impl Default for CodingOptions {
     }
 }
 
+impl CodingOptions {
+    /// Options for pictures of `chroma_format`, coded losslessly or not.
+    pub const fn new(chroma_format: ChromaFormat, lossless: bool) -> Self {
+        Self {
+            chroma_format,
+            lossless,
+        }
+    }
+}
+
 /// Encoding parameters.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct EncoderConfig {
     /// Quantization parameter, 0 (best quality) to 51.
     pub qp: u8,
@@ -195,8 +207,39 @@ impl Default for EncoderConfig {
     }
 }
 
+impl EncoderConfig {
+    /// Sets [`qp`](Self::qp).
+    #[must_use]
+    pub const fn with_qp(mut self, qp: u8) -> Self {
+        self.qp = qp;
+        self
+    }
+
+    /// Sets [`full_range`](Self::full_range).
+    #[must_use]
+    pub const fn with_full_range(mut self, full_range: bool) -> Self {
+        self.full_range = full_range;
+        self
+    }
+
+    /// Sets [`colour`](Self::colour).
+    #[must_use]
+    pub const fn with_colour(mut self, colour: (u8, u8, u8)) -> Self {
+        self.colour = colour;
+        self
+    }
+
+    /// Sets [`speed`](Self::speed).
+    #[must_use]
+    pub const fn with_speed(mut self, speed: SpeedPreset) -> Self {
+        self.speed = speed;
+        self
+    }
+}
+
 /// An encoded picture: parameter sets and slice, as NAL units without start codes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EncodedPicture {
     /// VPS, SPS and PPS.
     pub parameter_sets: Vec<Vec<u8>>,
@@ -304,6 +347,7 @@ pub fn encode_picture16_with(
 /// One picture emitted by [`SequenceEncoder::push`] / [`SequenceEncoder::flush`], in decoding
 /// order.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EncodedSequenceFrame {
     /// Encoded HEVC picture.
     pub picture: EncodedPicture,
