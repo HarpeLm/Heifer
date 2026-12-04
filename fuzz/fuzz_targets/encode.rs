@@ -54,19 +54,13 @@ fuzz_target!(|data: &[u8]| {
         1 => SpeedPreset::Medium,
         _ => SpeedPreset::Slow,
     };
-    let config = EncoderConfig {
-        qp: qp % 52,
-        speed,
-        ..EncoderConfig::default()
+    let config = EncoderConfig::default().with_qp(qp % 52).with_speed(speed);
+    let chroma_format = if colour {
+        format
+    } else {
+        ChromaFormat::Monochrome
     };
-    let options = CodingOptions {
-        chroma_format: if colour {
-            format
-        } else {
-            ChromaFormat::Monochrome
-        },
-        lossless,
-    };
+    let options = CodingOptions::new(chroma_format, lossless);
     let picture =
         encode_picture16_with(w, h, planes, &options, &config).expect("valid input must encode");
     let frame = decode_picture(&picture.annex_b(), DecodeOptions::default())
