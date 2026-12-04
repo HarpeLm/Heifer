@@ -23,7 +23,7 @@
 //! ```
 //!
 //! This crate ties together the ISOBMFF container (`heifer_isobmff`), the HEVC decoder
-//! (`heifer_hevc_dec`), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
+//! (`heifer_hevc_dec` with the default `heic` feature), the AV1 decoder (`heifer_av1_dec` with the default `avif` feature), and
 //! the HEVC encoder (`heifer_hevc_enc` with the default `encoder` feature).
 //!
 //! ## Quick API & `libheif-rs` map
@@ -43,14 +43,16 @@
 //!
 //! ## Features
 //!
-//! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`.
+//! - `heic` *(default)*: enables HEIC and `.heics` decoding via `heifer_hevc_dec`. Without it, no
+//!   HEVC code is compiled, and decoding a HEIC file is [`Error::Unsupported`].
+//! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`, and `heic`.
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
-//! For decode-only builds without encoder dependencies, use `default-features = false`
-//! (optionally with `features = ["avif"]` and/or `features = ["image"]`).
+//! For decode-only builds without encoder dependencies, use `default-features = false` with the
+//! formats to decode: `features = ["heic"]`, `["avif"]` or both (and `"image"` if needed).
 //!
 //! ## Security & limits
 //!
@@ -67,12 +69,24 @@
 
 #[cfg(feature = "avif")]
 mod av1;
+/// The HEVC decoder and its picture types, which the other codecs use too.
+#[cfg(feature = "heic")]
+mod hevc {
+    pub use heifer_hevc_dec::decoder::{
+        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame,
+        decode_picture_view_into,
+    };
+    pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
+}
 #[doc(hidden)]
 pub mod color;
 mod depth;
 #[cfg(feature = "encoder")]
 mod encode;
 mod hdr;
+#[cfg(not(feature = "heic"))]
+#[path = "no_hevc.rs"]
+mod hevc;
 mod icc;
 mod image;
 #[cfg(feature = "image")]
@@ -119,14 +133,18 @@ use color::{
     ColorParams, ColorScratch, frame_view_to_rgba_into_with_scratch, frame_view_to_rgba_sized,
     frame_view_to_rgba_strided_with_scratch,
 };
-use heifer_hevc_dec::decoder::{
-    DecodeOptions, DecodeWorkspace, DecodedFrameView, decode_picture_view_into,
+#[cfg(feature = "heic")]
+use heifer_hevc_dec::{
+    nal::{NalUnit, split_annex_b},
+    params::ParameterSets,
 };
-use heifer_hevc_dec::nal::{NalUnit, split_annex_b};
-use heifer_hevc_dec::params::ParameterSets;
-use heifer_hevc_dec::recon::{CropWindow, Frame};
-use heifer_hevc_dec::sequence::SequenceDecoder;
 use heifer_isobmff::boxes::{ColorInfo, Property};
+use hevc::{
+    CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, SequenceDecoder,
+    decode_picture_view_into,
+};
+#[cfg(not(feature = "heic"))]
+use hevc::{sps_from_config, sps_pixels, vui_colour};
 use std::collections::HashMap;
 
 /// Errors produced while decoding or encoding a HEIF file.
@@ -137,6 +155,7 @@ pub enum Error {
     #[error("container: {0}")]
     Container(#[from] heifer_isobmff::Error),
     /// An HEVC bitstream could not be decoded.
+    #[cfg(feature = "heic")]
     #[error("HEVC: {0}")]
     Hevc(#[from] heifer_hevc_dec::Error),
     /// An AV1 bitstream (AVIF) could not be decoded.
@@ -288,12 +307,16 @@ pub enum FileTypeResult {
 ///
 /// The first 12 bytes are enough (box size, `ftyp`, major brand); any more are ignored. Only
 /// the major brand is read, as in `libheif`: HEVC images and image sequences (`heic`, `heix`,
-/// `hevc`, `hevx`) and, with the `avif` feature, AV1 images (`avif`) are [`FileTypeResult::Supported`], and a generic
-/// `mif1`/`mif2`/`msf1` file is [`FileTypeResult::MayBe`] even when it holds HEVC.
+/// `hevc`, `hevx`, with the `heic` feature) and AV1 images (`avif`, with the `avif` feature) are
+/// [`FileTypeResult::Supported`], and a generic `mif1`/`mif2`/`msf1` file is
+/// [`FileTypeResult::MayBe`] even when it holds HEVC.
 ///
 /// ```
-/// let heic = b"\0\0\0\x18ftypheic";
-/// assert_eq!(heifer::check_file_type(heic), heifer::FileTypeResult::Supported);
+/// # #[cfg(feature = "heic")]
+/// assert_eq!(
+///     heifer::check_file_type(b"\0\0\0\x18ftypheic"),
+///     heifer::FileTypeResult::Supported
+/// );
 /// assert_eq!(
 ///     heifer::check_file_type(b"\0\0\0\x18ftypavis"),
 ///     heifer::FileTypeResult::Unsupported
@@ -312,7 +335,9 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     }
     match &data[8..12] {
         // HEVC images, and HEVC image sequences.
-        b"heic" | b"heix" | b"hevc" | b"hevx" => FileTypeResult::Supported,
+        b"heic" | b"heix" | b"hevc" | b"hevx" if cfg!(feature = "heic") => {
+            FileTypeResult::Supported
+        }
         b"avif" if cfg!(feature = "avif") => FileTypeResult::Supported,
         // Generic images and sequences: the codec is not known from the brand.
         b"mif1" | b"mif2" | b"msf1" => FileTypeResult::MayBe,
@@ -464,6 +489,7 @@ pub fn item_info(file: &HeifFile<'_>, id: ItemId) -> Result<ImageInfo, Error> {
     })
 }
 
+#[cfg(feature = "heic")]
 fn sps_from_config(
     config: &heifer_isobmff::boxes::HevcConfig,
 ) -> Result<Option<(u32, u32, u8)>, Error> {
@@ -481,6 +507,7 @@ fn sps_from_config(
 }
 
 /// Pixels of the largest picture that HEVC parameter sets allow, before cropping.
+#[cfg(feature = "heic")]
 pub(crate) fn sps_pixels(nal_units: &[Vec<u8>]) -> Option<u64> {
     let sets = parameter_sets(nal_units).ok()?;
     let size = |sps: &heifer_hevc_dec::params::Sps| {
@@ -489,6 +516,7 @@ pub(crate) fn sps_pixels(nal_units: &[Vec<u8>]) -> Option<u64> {
     sets.sps.iter().flatten().map(size).max()
 }
 
+#[cfg(feature = "heic")]
 fn parameter_sets(nal_units: &[Vec<u8>]) -> Result<ParameterSets, Error> {
     let mut sets = ParameterSets::default();
     for nal in nal_units {
@@ -1183,6 +1211,7 @@ fn item_nclx(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16)>, Erro
 /// The colour primaries and transfer characteristics declared by the HEVC VUI of a coded item,
 /// when both are specified (not 2, "unspecified"). Some encoders write them only there, e.g.
 /// for HDR HEIC files that have no `nclx` property.
+#[cfg(feature = "heic")]
 fn vui_colour(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16)>, Error> {
     let item_type = file.item(id)?.item_type;
     if item_type != FourCC(*b"hvc1") && item_type != FourCC(*b"hev1") {
@@ -1212,6 +1241,7 @@ fn vui_colour(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16)>, Err
 
 /// The colour primaries and transfer characteristics declared by the VUI of a parsed SPS, when
 /// both are specified.
+#[cfg(feature = "heic")]
 fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
     sets.sps.iter().flatten().find_map(|sps| {
         let vui = sps.vui.as_ref()?;
@@ -1626,7 +1656,7 @@ fn copy_alpha_plane<P: Copy + Into<f64>, S: Sample>(
     image: &mut Image<S>,
     plane: &[P],
     stride: usize,
-    crop: heifer_hevc_dec::decoder::CropWindow,
+    crop: CropWindow,
     bd: u8,
     full_range: bool,
 ) {
@@ -2124,10 +2154,7 @@ fn decode_grid_with_transform<S: Sample>(
                 });
             }
         }
-        let hevc_options = DecodeOptions {
-            max_pixels,
-            ..Default::default()
-        };
+        let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         let threads = options.threads().min(jobs.len());
         if threads <= 1 {
             let mut ws = GridWorkspace::<S>::default();
@@ -2322,10 +2349,7 @@ fn decode_grid_with_transform<S: Sample>(
     let threads = options.threads().min(tiles.len() - start);
     if threads <= 1 && plain && first_tile.is_none() {
         let mut ws = GridWorkspace::<S>::default();
-        let hevc_options = DecodeOptions {
-            max_pixels,
-            ..Default::default()
-        };
+        let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         for (i, &tile_id) in tiles.iter().enumerate() {
             let x0 =
                 (u64::from(i as u32 % columns) * u64::from(tw)).min(u64::from(u32::MAX)) as u32;
@@ -2395,10 +2419,7 @@ fn decode_grid_with_transform<S: Sample>(
                 Some(ws) => ws,
                 None => fallback.get_or_insert_with(GridWorkspace::<S>::default),
             };
-            let hevc_options = DecodeOptions {
-                max_pixels,
-                ..Default::default()
-            };
+            let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
             let (view, params) = decode_plain_tile(
                 file,
                 tiles[i],
