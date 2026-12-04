@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Last breaking changes before 1.0, so that later versions can add fields without breaking anyone.
+
+**Breaking**
+
+- `Image` and `HdrImage` are `#[non_exhaustive]`: build them with `Image::new` and `HdrImage::new`
+  instead of a struct literal. Their fields stay public.
+- Only `u8` and `u16` implement `Sample`.
+- `HeifSequenceDecoder::from_bytes` takes `&[u8]`, like `HeifDecoder::from_bytes`. The new
+  `from_vec` takes a `Vec<u8>` without copying it.
+- `heifer-isobmff`: the types read from a file, `HevcConfig`, `ImageSpec` and the region types are
+  `#[non_exhaustive]`. `HevcConfig::new` and `RegionItem::new` build them.
+- `heifer-hevc-dec`, `heifer-hevc-enc`: `DecodeOptions`, `EncoderConfig`, `CodingOptions`,
+  `EncodedPicture` and `EncodedSequenceFrame` are `#[non_exhaustive]`. `EncoderConfig` has `with_*`
+  methods, and `CodingOptions` has `new`.
+- `heifer-av1-dec`: `Picture` is `#[non_exhaustive]`, and the bitstream modules are hidden from the
+  documentation: they are internal.
+
+**Fixed**
+
+- The heifer crates require the exact same version of each other: an internal change in one can no
+  longer break the build of an older `heifer`.
+
 ## 0.13.0 — 2026-12-04
 
 Fixes for 29 defects, most of them found by a review of the whole code, and AVIF decoding about
