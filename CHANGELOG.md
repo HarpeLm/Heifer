@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.12.1 — 2026-12-04
 
-Fixes for 29 defects, most of them found by a review of the whole code.
+Fixes for 29 defects, most of them found by a review of the whole code, and AVIF decoding about
+1.8 times faster. Upgrading is recommended to anyone decoding untrusted files.
 
 **Security**
 
@@ -30,6 +31,8 @@ Fixes for 29 defects, most of them found by a review of the whole code.
 - Depth map metadata with emulation prevention bytes is read correctly.
 - Uncompressed images with luma only are decoded.
 - `read_info` fails when the alpha plane of the image is malformed, as decoding does.
+- AV1 images with an intra block copy from outside its tile, which the standard forbids, are an
+  error.
 - `check_file_type` reports `avif` as unsupported without the `avif` feature.
 
 ## 0.12.0 — 2026-12-04
