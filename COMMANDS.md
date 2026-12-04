@@ -129,6 +129,12 @@ cargo run --release -p heifer-cli -- --help
 ./scripts/build-demo.sh && python3 -m http.server -d demo/web 8000
 ```
 
+npm package `heifer-js` (`npm/`):
+
+```bash
+./scripts/build-npm.sh && (cd npm && npm test)
+```
+
 ## Git and releases
 
 ```bash
