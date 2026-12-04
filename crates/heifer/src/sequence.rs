@@ -346,10 +346,8 @@ fn decode_sample_frame(
     index: usize,
 ) -> Result<Frame, Error> {
     // Parameter sets come from hvcC: the sample holds the picture's NAL units only.
-    let picture_config = heifer_isobmff::boxes::HevcConfig {
-        nal_units: Vec::new(),
-        ..config.clone()
-    };
+    let mut picture_config = config.clone();
+    picture_config.nal_units.clear();
     let stream = hevc_annex_b(&picture_config, data)?;
     decoder.decode(&stream).map_err(|e| decode_error(e, index))
 }
