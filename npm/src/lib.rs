@@ -1,4 +1,4 @@
-//! WebAssembly half of the `@harpelm/heifer` npm package (see `index.js`).
+//! WebAssembly half of the `heifer-js` npm package (see `index.js`).
 
 #![forbid(unsafe_code)]
 
