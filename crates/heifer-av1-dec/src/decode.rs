@@ -23,6 +23,7 @@ use inter::{INVALID_MV, MvStack, NONE};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Picture {
     /// Width of the luma plane.
     pub width: u32,
