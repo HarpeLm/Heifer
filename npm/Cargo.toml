@@ -3,7 +3,7 @@ name = "heifer-npm"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "WebAssembly half of the @harpelm/heifer npm package"
+description = "WebAssembly half of the heifer-js npm package"
 
 [lib]
 crate-type = ["cdylib"]
