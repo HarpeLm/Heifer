@@ -29,6 +29,7 @@ impl fmt::Debug for FourCC {
 
 /// The header that starts every box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BoxHeader {
     /// Box type.
     pub box_type: FourCC,
@@ -95,6 +96,7 @@ pub fn read_box_header(data: &[u8]) -> Result<BoxHeader, Error> {
 
 /// A box located inside a byte buffer.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct RawBox<'a> {
     /// The parsed header.
     pub header: BoxHeader,
