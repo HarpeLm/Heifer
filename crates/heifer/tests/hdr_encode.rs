@@ -103,6 +103,17 @@ fn gain_map_round_trips() {
 }
 
 #[test]
+fn hdr_follows_the_format() {
+    let (base, hdr) = synthetic(64, 48);
+    let options = EncodeOptions::new().with_format(heifer::EncodeFormat::Lossless);
+    let bytes = encode_hdr(&base, &hdr, &options).unwrap();
+    assert_eq!(heifer::decode(&bytes).unwrap().data, base.data);
+    let decoded = heifer::decode_hdr(&bytes).unwrap();
+    let patch = (20 * 64 + 24) * 3;
+    assert!((decoded.data[patch] / hdr.data[patch] - 1.0).abs() < 0.02);
+}
+
+#[test]
 fn gain_map_of_a_grid_is_a_hidden_half_size_grid() {
     let (base, hdr) = synthetic(1100, 700);
     let options = EncodeOptions::new().with_quality(60);
