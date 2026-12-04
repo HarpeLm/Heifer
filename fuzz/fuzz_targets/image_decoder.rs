@@ -55,7 +55,7 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    if let Ok(seq) = heifer::image_crate::HeifSequenceDecoder::from_bytes(data.to_vec(), &options) {
+    if let Ok(seq) = heifer::image_crate::HeifSequenceDecoder::from_bytes(data, &options) {
         use image::AnimationDecoder;
         for frame in seq.into_frames().take(4) {
             let _ = frame;
