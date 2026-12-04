@@ -14,6 +14,7 @@ pub type ItemId = u32;
 
 /// An item: an image, a tile, a thumbnail, EXIF metadata...
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Item {
     /// Item ID.
     pub id: ItemId,
