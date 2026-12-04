@@ -269,12 +269,11 @@ fn lossless_preserves_every_sample() {
         (513, 17, true),
     ] {
         let rgba = test_image(w, h, alpha);
-        let heic = heifer::encode_rgba8_with_format(
+        let heic = heifer::encode_rgba8(
             w,
             h,
             &rgba,
-            heifer::EncodeFormat::Lossless,
-            &EncodeOptions::default(),
+            &EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless),
         )
         .unwrap();
         let image = decode(&heic).unwrap();
@@ -308,10 +307,9 @@ fn lossless_ten_bit_preserves_every_sample() {
         has_alpha: true,
         data,
     };
-    let heic = heifer::encode_with_format(
+    let heic = heifer::encode(
         &image,
-        heifer::EncodeFormat::Lossless,
-        &EncodeOptions::default(),
+        &EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless),
     )
     .unwrap();
     let file = heifer::HeifFile::parse(&heic).unwrap();
@@ -342,9 +340,13 @@ fn four_four_four_keeps_full_resolution_chroma() {
         })
         .collect();
     let options = EncodeOptions::new().with_quality(90);
-    let heic =
-        heifer::encode_rgba8_with_format(w, h, &rgba, heifer::EncodeFormat::Ycbcr444, &options)
-            .unwrap();
+    let heic = heifer::encode_rgba8(
+        w,
+        h,
+        &rgba,
+        &options.with_format(heifer::EncodeFormat::Ycbcr444),
+    )
+    .unwrap();
     let file = heifer::HeifFile::parse(&heic).unwrap();
     let config = file.hevc_config(file.primary_id).unwrap().unwrap();
     assert_eq!((config.profile_idc, config.chroma_format), (4, 3));
@@ -372,7 +374,7 @@ fn four_two_two_keeps_full_height_chroma() {
         .collect();
     let options = EncodeOptions::new().with_quality(90);
     let encode = |format| {
-        let heic = heifer::encode_rgba8_with_format(w, h, &rgba, format, &options).unwrap();
+        let heic = heifer::encode_rgba8(w, h, &rgba, &options.with_format(format)).unwrap();
         (
             heic.clone(),
             psnr(&rgba, &decode(&heic).unwrap().to_rgba8(), |c| c < 3),
@@ -394,21 +396,19 @@ fn lossless_with_metadata_keeps_pixels() {
     let rgba = test_image(70, 30, true);
     let metadata = heifer::Metadata::new().with_xmp(b"<x:xmpmeta/>".to_vec());
     let image = decode(
-        &heifer::encode_rgba8_with_format(
+        &heifer::encode_rgba8(
             70,
             30,
             &rgba,
-            heifer::EncodeFormat::Lossless,
-            &EncodeOptions::default(),
+            &EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless),
         )
         .unwrap(),
     )
     .unwrap();
-    let heic = heifer::encode_with_metadata_and_format(
+    let heic = heifer::encode_with_metadata(
         &image,
         &metadata,
-        heifer::EncodeFormat::Lossless,
-        &EncodeOptions::default(),
+        &EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless),
     )
     .unwrap();
     assert_eq!(heifer::read_metadata(&heic).unwrap(), metadata);
@@ -429,8 +429,8 @@ fn rgb_and_rgba_formats_agree() {
     ] {
         let options = EncodeOptions::default();
         assert_eq!(
-            heifer::encode_rgb8_with_format(33, 21, &rgb, format, &options).unwrap(),
-            heifer::encode_rgba8_with_format(33, 21, &rgba, format, &options).unwrap()
+            heifer::encode_rgb8(33, 21, &rgb, &options.with_format(format)).unwrap(),
+            heifer::encode_rgba8(33, 21, &rgba, &options.with_format(format)).unwrap()
         );
     }
 }
@@ -446,7 +446,7 @@ fn odd_sizes_keep_their_size_in_every_format() {
             heifer::EncodeFormat::Lossless,
         ] {
             let heic =
-                heifer::encode_rgba8_with_format(w, h, &rgba, format, &EncodeOptions::default())
+                heifer::encode_rgba8(w, h, &rgba, &EncodeOptions::default().with_format(format))
                     .unwrap();
             let image = decode(&heic).unwrap();
             assert_eq!((image.width, image.height), (w, h), "{format:?} {w}×{h}");
@@ -462,25 +462,13 @@ fn encode_to_size_fits_the_budget() {
     let meta = heifer::Metadata::default();
     let options = EncodeOptions::default();
     let at = |q: u8| {
-        heifer::encode_with_metadata_and_format(
-            &image,
-            &meta,
-            heifer::EncodeFormat::Ycbcr420,
-            &options.with_quality(q),
-        )
-        .unwrap()
-        .len()
+        heifer::encode_with_metadata(&image, &meta, &options.with_quality(q))
+            .unwrap()
+            .len()
     };
     let (small, large) = (at(20), at(95));
     for budget in [small, (small + large) / 2, large, large * 2] {
-        let (heic, quality) = heifer::encode_to_size(
-            &image,
-            &meta,
-            heifer::EncodeFormat::Ycbcr420,
-            budget,
-            &options,
-        )
-        .unwrap();
+        let (heic, quality) = heifer::encode_to_size(&image, &meta, budget, &options).unwrap();
         assert!(heic.len() <= budget, "{} > {budget}", heic.len());
         assert_eq!(
             heic.len(),
@@ -494,38 +482,27 @@ fn encode_to_size_fits_the_budget() {
         decode(&heic).unwrap();
     }
     assert_eq!(
-        heifer::encode_to_size(
-            &image,
-            &meta,
-            heifer::EncodeFormat::Ycbcr420,
-            large * 2,
-            &options
-        )
-        .unwrap()
-        .1,
+        heifer::encode_to_size(&image, &meta, large * 2, &options)
+            .unwrap()
+            .1,
         100
     );
-    assert!(
-        heifer::encode_to_size(&image, &meta, heifer::EncodeFormat::Ycbcr420, 100, &options)
-            .is_err()
-    );
+    assert!(heifer::encode_to_size(&image, &meta, 100, &options).is_err());
     // Lossless is encoded once: it fits or it does not.
     assert!(
         heifer::encode_to_size(
             &image,
             &meta,
-            heifer::EncodeFormat::Lossless,
             1000,
-            &options
+            &options.with_format(heifer::EncodeFormat::Lossless)
         )
         .is_err()
     );
     let (_, q) = heifer::encode_to_size(
         &image,
         &meta,
-        heifer::EncodeFormat::Lossless,
         usize::MAX,
-        &options,
+        &options.with_format(heifer::EncodeFormat::Lossless),
     )
     .unwrap();
     assert_eq!(q, 100);
@@ -603,5 +580,16 @@ fn read_gain_map_handles_iso_tmap_and_apple_gain_maps() {
         assert!(gm.width > 0 && gm.height > 0);
         assert!(gm.headroom >= 1.0);
         assert_eq!(gm.data.len(), (gm.width * gm.height) as usize);
+    }
+}
+
+#[test]
+fn invalid_bit_depths_are_errors() {
+    let options = EncodeOptions::default();
+    for bit_depth in [0, 17, 99] {
+        let mut image = Image::filled(8, 8, 8, [0, 0, 0, 255]);
+        image.bit_depth = bit_depth;
+        assert!(heifer::encode(&image, &options).is_err(), "{bit_depth}");
+        assert!(heifer::encode_sequence(&[image], &[0.1], &options).is_err());
     }
 }
