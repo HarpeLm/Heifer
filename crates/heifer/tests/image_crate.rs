@@ -151,10 +151,9 @@ fn encoder_with_format_codes_444_and_lossless() {
     let img = DynamicImage::ImageRgb8(rgb.clone());
     let encode = |format| {
         let mut heic = Vec::new();
-        img.write_with_encoder(HeifEncoder::with_format(
+        img.write_with_encoder(HeifEncoder::with_options(
             &mut heic,
-            heifer::EncodeOptions::default(),
-            format,
+            heifer::EncodeOptions::default().with_format(format),
         ))
         .unwrap();
         heic

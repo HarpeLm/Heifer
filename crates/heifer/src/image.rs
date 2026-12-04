@@ -77,7 +77,7 @@ impl<S: Sample> Image<S> {
 
     /// Maximum sample value.
     pub fn max_value(&self) -> u16 {
-        ((1u32 << self.bit_depth) - 1) as u16
+        ((1u32 << self.bit_depth.clamp(1, 16)) - 1) as u16
     }
 
     fn pixel(&self, x: u32, y: u32) -> [u16; 4] {
@@ -188,25 +188,23 @@ impl<S: Sample> Image<S> {
 }
 
 impl Image {
-    /// Converts to 8-bit RGBA, rounding higher bit depths.
+    /// Converts to 8-bit RGBA, rounding higher bit depths. Samples above [`max_value`](Self::max_value)
+    /// give 255.
     pub fn to_rgba8(&self) -> Vec<u8> {
         if self.bit_depth == 8 {
-            return self.data.iter().map(|&v| v as u8).collect();
+            return self.data.iter().map(|&v| v.min(255) as u8).collect();
         }
         let lut = self.to_8bit_table();
-        self.data.iter().map(|&v| lut[usize::from(v)]).collect()
+        let to_8bit = |&v: &u16| lut.get(usize::from(v)).copied().unwrap_or(255);
+        self.data.iter().map(to_8bit).collect()
     }
 
-    /// Converts to 8-bit RGB, dropping alpha.
+    /// Like [`to_rgba8`](Self::to_rgba8), dropping alpha.
     pub fn to_rgb8(&self) -> Vec<u8> {
         let lut = self.to_8bit_table();
         let mut out = Vec::with_capacity(self.data.len() / 4 * 3);
         for p in self.data.chunks_exact(4) {
-            out.extend([
-                lut[usize::from(p[0])],
-                lut[usize::from(p[1])],
-                lut[usize::from(p[2])],
-            ]);
+            out.extend([p[0], p[1], p[2]].map(|v| lut.get(usize::from(v)).copied().unwrap_or(255)));
         }
         out
     }
@@ -237,6 +235,15 @@ impl Image<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_above_the_bit_depth_give_255() {
+        for bit_depth in [0, 1, 8, 10, 16, 99] {
+            let image = Image::filled(1, 1, bit_depth, [0, u16::MAX, u16::MAX, u16::MAX]);
+            assert_eq!(image.to_rgba8(), [0, 255, 255, 255], "{bit_depth}");
+            assert_eq!(image.to_rgb8(), [0, 255, 255], "{bit_depth}");
+        }
+    }
 
     fn numbered(w: u32, h: u32) -> Image {
         let data = (0..w * h).flat_map(|i| [i as u16, 0, 0, 255]).collect();

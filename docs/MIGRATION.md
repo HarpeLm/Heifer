@@ -151,7 +151,7 @@ let file = heifer::HeifFile::parse(&bytes)?;
 for id in file.referencing_items(file.primary_id, b"thmb") {
     if let Ok(Some((w, h))) = file.image_size(*id) {
         if w.min(h) >= 256 {
-            let thumb = heifer::decode_item(&file, *id, 0)?;
+            let thumb = heifer::decode_item(&file, *id, &Default::default())?;
             break;
         }
     }
@@ -216,7 +216,7 @@ to inspect the item list first, the container exposes it directly:
 ```rust
 let file = heifer::HeifFile::parse(&bytes)?;
 for id in file.top_level_image_ids() {
-    let image = heifer::decode_item(&file, id, 0)?;
+    let image = heifer::decode_item(&file, id, &Default::default())?;
 }
 ```
 
@@ -324,15 +324,14 @@ let out = heifer::encode_with_metadata(&image, &meta, &heifer::EncodeOptions::de
 
 ```rust
 // Full-resolution chroma (HEVC Range Extensions profile 4).
-let sharp = heifer::encode_rgb8_with_format(
-    w, h, &rgb, heifer::EncodeFormat::Ycbcr444, &options)?;
+let sharp = heifer::encode_rgb8(
+    w, h, &rgb, &options.with_format(heifer::EncodeFormat::Ycbcr444))?;
 // Exact RGB, coded as GBR 4:4:4 without transform or quantization.
-let exact = heifer::encode_rgb8_with_format(
-    w, h, &rgb, heifer::EncodeFormat::Lossless, &options)?;
+let exact = heifer::encode_rgb8(
+    w, h, &rgb, &options.with_format(heifer::EncodeFormat::Lossless))?;
 ```
 
-The `_with_format` variants of `encode`, `encode_with_metadata` and `encode_rgba8` take the same
-argument. The original functions are unchanged and write 4:2:0.
+Every encoding function follows `EncodeOptions::format`, 4:2:0 by default.
 
 The pixels of a decoded image are already upright, so `encode_with_metadata` rewrites the
 EXIF orientation tag to `1`; no viewer will rotate the result twice.
@@ -451,7 +450,7 @@ match heifer::decode(&bytes) {
 | `handle.color_profile_raw()` / `handle.color_profile_nclx()` | `read_metadata()?.icc_profile` / `HeifFile::item_properties` (`ColorInfo::Nclx`) |
 | `image.scale(w, h, None)` | `decode_preview_rgba8` / `decode_reader_preview_rgba8` (bounded memory, or resize with `image`) |
 | `HeifContext::new()` + `encode_image(...)` | `heifer::encode*(&image, &EncodeOptions)`, `encode_rgb8`, `encode_rgba8` |
-| `RgbChroma::C444` / `EncoderQuality::Lossless` | `EncodeFormat::Ycbcr444` / `EncodeFormat::Lossless` with the `_with_format` functions |
+| `RgbChroma::C444` / `EncoderQuality::Lossless` | `EncodeFormat::Ycbcr444` / `EncodeFormat::Lossless` with `EncodeOptions::with_format` |
 | `EncodingOptions` / `EncoderQuality` | `EncodeOptions::new().with_quality(q).with_max_threads(n)` |
 | `DecodingOptions::set_max_decoding_threads` | `Options::new().with_max_threads(n).with_max_pixels(p)` |
 | `integration::image::register_all_decoding_hooks()` | `heifer::image_crate::register_image_decoder_hooks()` |
@@ -481,9 +480,8 @@ match heifer::decode(&bytes) {
   `has_sequence` (`Some` when there is one) and gives the size, the track ID and each frame's
   duration in seconds (no `sequence_timescale` to divide by). `decode_sequence` iterates over the
   frames in display order (attaching any `auxl` alpha sequence track), and
-  `decode_sequence_frame` decodes one. Sequences are encoded with `encode_sequence`,
-  `encode_sequence_with_format`, `encode_sequence_to_size` and
-  `encode_sequence_to_size_with_format`. Thumbnail tracks are not exposed, so there is no
+  `decode_sequence_frame` decodes one. Sequences are encoded with `encode_sequence`
+  and `encode_sequence_to_size`. Thumbnail tracks are not exposed, so there is no
   `track_ids` list.
 
 ## What you give up

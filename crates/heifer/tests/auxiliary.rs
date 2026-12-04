@@ -342,12 +342,11 @@ fn alpha_plane_is_listed_and_decoded() {
             [40, 80, 120, alpha]
         })
         .collect();
-    let bytes = heifer::encode_rgba8_with_format(
+    let bytes = heifer::encode_rgba8(
         width,
         height,
         &rgba,
-        EncodeFormat::Lossless,
-        &EncodeOptions::default(),
+        &EncodeOptions::default().with_format(EncodeFormat::Lossless),
     )
     .unwrap();
 

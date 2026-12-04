@@ -4,7 +4,7 @@
 //! end are optional: run `scripts/fetch-fixtures.sh` to download them.
 
 use heifer::Error;
-use heifer::image::Image;
+use heifer::Image;
 
 /// One component of a synthetic uncompressed frame.
 #[derive(Clone, Copy)]

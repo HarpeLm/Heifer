@@ -358,7 +358,9 @@ fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
 
 /// Builds [`EncodeOptions`] from command-line flags.
 fn encode_options(args: &Args, quality: u8) -> EncodeOptions {
-    let mut options = EncodeOptions::new().with_quality(quality);
+    let mut options = EncodeOptions::new()
+        .with_quality(quality)
+        .with_format(args.format.unwrap_or_default());
     if let Some(speed) = args.speed {
         options = options.with_speed(speed);
     }
@@ -461,18 +463,14 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         let durations = vec![dur; images.len()];
         (images, durations)
     };
-    let format = args.format.unwrap_or_default();
     let options = encode_options(args, args.quality.unwrap_or(80));
     let (bytes, chosen_quality) = if let Some(max_bytes) = args.max_size {
-        let (b, q) = heifer::encode_sequence_to_size_with_format(
-            &images, &durations, format, max_bytes, &options,
-        )
-        .map_err(|e| e.to_string())?;
+        let (b, q) = heifer::encode_sequence_to_size(&images, &durations, max_bytes, &options)
+            .map_err(|e| e.to_string())?;
         (b, Some(q))
     } else {
         (
-            heifer::encode_sequence_with_format(&images, &durations, format, &options)
-                .map_err(|e| e.to_string())?,
+            heifer::encode_sequence(&images, &durations, &options).map_err(|e| e.to_string())?,
             None,
         )
     };
@@ -603,9 +601,8 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             let encode = |quality: u8| -> Result<Vec<u8>, String> {
                 let mut bytes = Vec::new();
                 let options = encode_options(args, quality);
-                let heif = args.format.unwrap_or_default();
                 write(
-                    HeifEncoder::with_format(&mut bytes, options, heif),
+                    HeifEncoder::with_options(&mut bytes, options),
                     &image,
                     icc.clone(),
                     exif.clone(),
@@ -626,7 +623,7 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
         None => {
             let options = encode_options(args, args.quality.unwrap_or(80));
             write(
-                HeifEncoder::with_format(&mut writer, options, args.format.unwrap_or_default()),
+                HeifEncoder::with_options(&mut writer, options),
                 &image,
                 icc,
                 exif,
