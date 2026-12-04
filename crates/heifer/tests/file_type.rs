@@ -21,7 +21,12 @@ fn hevc_image_brands_are_supported() {
 
 #[test]
 fn avif_images_are_supported() {
-    assert_eq!(check_file_type(&ftyp(b"avif")), FileTypeResult::Supported);
+    let expected = if cfg!(feature = "avif") {
+        FileTypeResult::Supported
+    } else {
+        FileTypeResult::Unsupported
+    };
+    assert_eq!(check_file_type(&ftyp(b"avif")), expected);
 }
 
 #[test]

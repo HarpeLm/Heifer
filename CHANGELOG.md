@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+Fixes for 29 defects, most of them found by a review of the whole code.
+
+**Security**
+
+- Crafted files no longer panic: a grid wider than its tiles with several threads, and
+  uncompressed YCbCr of less than 8 bits (debug builds). Encoding with an EXIF block cut inside
+  its orientation no longer panics either.
+- Crafted files no longer take hours or unbounded memory, through: alpha planes, gain maps and
+  tiles larger than declared, large tiles or sequence frames repeated many times, AV1 images with
+  many large frames, edit lists, chunk tables, and thousands of items read by a reader.
+- `decode_all` limits the images together, to about 3 × `max_pixels`: raise
+  `Options::max_pixels` for very large collections, or decode their images one by one.
+- `HeifSequenceDecoder::set_limits` also holds when the track header has no size.
+
+**Fixed**
+
+- Colours: YCgCo, GBR in limited range, 4:1:1 chroma, and matrices derived from the primaries.
+  ICtCp and other matrices heifer lacks are an error instead of wrong colours.
+- ISO 21496-1 gain maps: BT.2020 primaries, colours declared by the tiles of the base image, and
+  unusable metadata, which now gives the Apple gain map or the base image. `read_gain_map` returns
+  the linear gains it documents (without the offsets, which they cannot express).
+- An opaque image drawn on a transparent canvas, as in overlays, is visible.
+- `decode_reader` and `read_metadata_reader` read metadata built from other items, and the gain map
+  XMP attached to a tile.
+- Empty XMP and IPTC are read back empty, and files of more than 65,535 items are valid.
+- Depth map metadata with emulation prevention bytes is read correctly.
+- Uncompressed images with luma only are decoded.
+- `read_info` fails when the alpha plane of the image is malformed, as decoding does.
+- `check_file_type` reports `avif` as unsupported without the `avif` feature.
+
 ## 0.12.0 — 2026-12-04
 
 The public API is tidied before 1.0: most code that decodes, or encodes with the default format, needs

@@ -8,7 +8,6 @@
 //! to ±1 (alternate rendition) with the display headroom.
 
 use heifer_isobmff::HeifFile;
-use heifer_isobmff::boxes::{ColorInfo, Property};
 
 use super::{HdrImage, Linearizer, Transfer};
 use crate::{Error, Options, decode_item_with};
@@ -20,22 +19,21 @@ pub(super) fn decode(
     options: &Options,
     max_headroom: f32,
 ) -> Result<Option<HdrImage>, Error> {
-    let Some(gain) = find(file)? else {
+    // Unusable metadata leaves the other renditions of the file.
+    let Ok(Some(gain)) = find(file) else {
         return Ok(None);
     };
-    let transfer = Transfer::from_nclx(crate::nclx(file, gain.base)?.map(|(_, t)| t));
+    let (primaries, transfer) = match crate::nclx(file, gain.base)? {
+        Some((primaries, transfer)) => (primaries, Transfer::from_nclx(Some(transfer))),
+        None => (1, Transfer::from_nclx(None)),
+    };
+    if !gain.metadata.use_base_color_space && convert_primaries([0.0; 3], primaries, true).is_err()
+    {
+        return Ok(None);
+    }
     let base = decode_item_with(file, gain.base, 0, options)?;
-    let map = decode_item_with(file, gain.map, 1, options)?;
-    apply(
-        file,
-        gain.base,
-        base,
-        map,
-        gain.metadata,
-        max_headroom,
-        transfer,
-    )
-    .map(Some)
+    let map = decode_item_with(file, gain.map, 0, options)?;
+    apply(base, map, gain.metadata, max_headroom, primaries, transfer).map(Some)
 }
 
 /// Reads the gain map of the file's `tmap` item as linear `0.0..=1.0` gains with its headroom,
@@ -44,45 +42,40 @@ pub(super) fn read_gain_map(
     file: &HeifFile<'_>,
     options: &Options,
 ) -> Result<Option<super::GainMap>, Error> {
-    let Some(gain) = find(file)? else {
+    let Ok(Some(gain)) = find(file) else {
         return Ok(None);
     };
-    let headroom = 2.0_f32.powf(
-        gain.metadata
-            .base_headroom
-            .max(gain.metadata.alternate_headroom),
-    );
-    if !headroom.is_finite() {
-        return Err(Error::Invalid("ISO 21496-1 headroom is out of range"));
+    let metadata = gain.metadata;
+    let max_gain = metadata.max.into_iter().fold(0.0, f32::max);
+    let headroom = 2.0_f32.powf(metadata.alternate_headroom.max(max_gain));
+    // A map from an HDR base to SDR has no gains to apply to an SDR image.
+    if metadata.alternate_headroom < metadata.base_headroom
+        || !(headroom > 1.0 && headroom.is_finite())
+    {
+        return Ok(None);
     }
-    let map = decode_item_with::<u16>(file, gain.map, 1, options)?;
+    let map = decode_item_with::<u16>(file, gain.map, 0, options)?;
     if map.width == 0 || map.height == 0 {
         return Err(Error::Invalid("ISO 21496-1 gain map size is zero"));
     }
     let max = f32::from(map.max_value());
-    let data = if gain.metadata.multichannel {
-        let inv_gamma = gain.metadata.gamma.map(|g| 1.0 / g);
-        map.data
-            .chunks_exact(4)
-            .map(|p| {
-                let r = (f32::from(p[0]) / max).powf(inv_gamma[0]);
-                let g = (f32::from(p[1]) / max).powf(inv_gamma[1]);
-                let b = (f32::from(p[2]) / max).powf(inv_gamma[2]);
-                (r + g + b) / 3.0
+    let channels = if metadata.multichannel { 3 } else { 1 };
+    // Stored gains are logarithms; `GainMap` scales linearly between 1 and the headroom.
+    let gain_of = |pixel: &[u16]| {
+        let total: f32 = (0..channels)
+            .map(|c| {
+                let sample = (f32::from(pixel[c]) / max).powf(1.0 / metadata.gamma[c]);
+                2.0_f32.powf(metadata.min[c] + (metadata.max[c] - metadata.min[c]) * sample)
             })
-            .collect()
-    } else {
-        let inv_gamma = 1.0 / gain.metadata.gamma[0];
-        map.data
-            .chunks_exact(4)
-            .map(|p| (f32::from(p[0]) / max).powf(inv_gamma))
-            .collect()
+            .sum();
+        ((total / channels as f32 - 1.0) / (headroom - 1.0)).clamp(0.0, 1.0)
     };
+    let data = map.data.chunks_exact(4).map(gain_of).collect();
     Ok(Some(super::GainMap {
         width: map.width,
         height: map.height,
         data,
-        headroom: headroom.max(1.0),
+        headroom,
     }))
 }
 
@@ -299,14 +292,13 @@ impl Reader<'_> {
 }
 
 /// Applies the gain map to the base image, towards the alternate rendition, as far as
-/// `max_headroom` allows. `transfer` is the transfer function of the base image.
+/// `max_headroom` allows. `primaries` and `transfer` are those of the base image.
 fn apply(
-    file: &HeifFile<'_>,
-    base_id: u32,
     base: crate::Image,
     map: crate::Image,
     metadata: Metadata,
     max_headroom: f32,
+    primaries: u16,
     transfer: Transfer,
 ) -> Result<HdrImage, Error> {
     if base.width == 0 || base.height == 0 || map.width == 0 || map.height == 0 {
@@ -330,13 +322,6 @@ fn apply(
     }
     let map_max = f32::from(map.max_value());
     let linearizer = Linearizer::new(transfer, base.max_value());
-    let primaries = file
-        .item_properties(base_id)?
-        .find_map(|property| match property {
-            Property::Color(ColorInfo::Nclx { primaries, .. }) => Some(*primaries),
-            _ => None,
-        })
-        .unwrap_or(1);
     let mut data = Vec::with_capacity(base.width as usize * base.height as usize * 3);
     for (index, pixel) in base.data.chunks_exact(4).enumerate() {
         let (x, y) = (index as u32 % base.width, index as u32 / base.width);
@@ -410,14 +395,14 @@ fn convert_primaries(rgb: [f32; 3], primaries: u16, to_srgb: bool) -> Result<[f3
         ),
         9 => (
             [
-                [0.627_404, 0.329_282, 0.043_314],
-                [0.069_097, 0.919_540, 0.011_362],
-                [0.016_391, 0.088_013, 0.895_595],
-            ],
-            [
                 [1.660_491, -0.587_641, -0.072_850],
                 [-0.124_550, 1.132_9, -0.008_349],
                 [-0.018_151, -0.100_579, 1.118_73],
+            ],
+            [
+                [0.627_404, 0.329_282, 0.043_314],
+                [0.069_097, 0.919_540, 0.011_362],
+                [0.016_391, 0.088_013, 0.895_595],
             ],
         ),
         12 => (
@@ -594,8 +579,6 @@ mod tests {
 
     #[test]
     fn applies_iso_gain_map_with_display_headroom_limit() {
-        let data = file_with_tmap(&tmap_payload());
-        let file = HeifFile::parse(&data).unwrap();
         let base = crate::Image {
             width: 1,
             height: 1,
@@ -612,28 +595,17 @@ mod tests {
         };
         let metadata = parse_metadata(&tmap_payload()).unwrap();
 
-        let hdr = apply(
-            &file,
-            1,
-            base.clone(),
-            map.clone(),
-            metadata,
-            4.0,
-            Transfer::Sdr,
-        )
-        .unwrap();
+        let hdr = apply(base.clone(), map.clone(), metadata, 4.0, 1, Transfer::Sdr).unwrap();
         assert!((hdr.data[0] - srgb_to_linear(128.0 / 255.0) * 4.0).abs() < 1e-5);
         assert_eq!(hdr.headroom, 4.0);
 
-        let sdr = apply(&file, 1, base, map, metadata, 1.0, Transfer::Sdr).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0)).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
 
     #[test]
     fn applies_backward_iso_gain_map_from_hdr_base_to_sdr() {
-        let data = file_with_tmap(&tmap_payload());
-        let file = HeifFile::parse(&data).unwrap();
         let base = crate::Image {
             width: 1,
             height: 1,
@@ -654,15 +626,13 @@ mod tests {
         metadata.min = [2.0; 3];
         metadata.max = [2.0; 3];
 
-        let sdr = apply(&file, 1, base, map, metadata, 1.0, Transfer::Sdr).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0) / 4.0).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
 
     #[test]
     fn applies_per_channel_iso_gain_values() {
-        let data = file_with_tmap(&tmap_payload());
-        let file = HeifFile::parse(&data).unwrap();
         let base = crate::Image {
             width: 1,
             height: 1,
@@ -682,9 +652,21 @@ mod tests {
         metadata.alternate_headroom = 1.0;
         metadata.max = [0.0, 1.0, 2.0];
 
-        let hdr = apply(&file, 1, base, map, metadata, 2.0, Transfer::Sdr).unwrap();
+        let hdr = apply(base, map, metadata, 2.0, 1, Transfer::Sdr).unwrap();
         assert!((hdr.data[0] - 1.0).abs() < 1e-6);
         assert!((hdr.data[1] - 2.0_f32.powf(128.0 / 255.0)).abs() < 1e-5);
         assert!((hdr.data[2] - 4.0).abs() < 1e-5);
+    }
+
+    /// Found by review: the two BT.2020 matrices were exchanged.
+    #[test]
+    fn primaries_are_converted_the_right_way() {
+        for primaries in [9, 12] {
+            // The green of wide primaries is outside sRGB.
+            let green = convert_primaries([0.0, 1.0, 0.0], primaries, true).unwrap();
+            assert!(green[0] < 0.0 && green[1] > 1.0, "{primaries}: {green:?}");
+            let back = convert_primaries(green, primaries, false).unwrap();
+            assert!((back[1] - 1.0).abs() < 1e-3 && back[0].abs() < 1e-3);
+        }
     }
 }

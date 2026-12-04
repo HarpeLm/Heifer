@@ -136,6 +136,10 @@ impl Track {
                 (i, start, end)
             })
             .collect();
+        // Samples shown for no time: an edit never selects them, and walking them at each edit
+        // would take billions of steps.
+        let shown: Vec<(usize, i64, i64)> =
+            spans.iter().copied().filter(|&(_, s, e)| s < e).collect();
         let mut out: Vec<(usize, u64)> = Vec::new();
         let end = self.presented_duration.filter(|_| self.repeat_edits);
         let pass = self
@@ -163,7 +167,7 @@ impl Track {
                     }
                     continue;
                 }
-                Self::push_edit(*edit, &spans, &mut out);
+                Self::push_edit(*edit, &shown, &mut out);
             }
         }
         // Edits can repeat the media; keep the list as bounded as the sample tables.
@@ -194,9 +198,9 @@ impl Track {
         let start = edit.media_time;
         let first = spans.partition_point(|&(_, _, e)| e <= start);
         if edit.dwell {
-            if let Some(&(i, ..)) = spans[first..]
-                .iter()
-                .find(|&&(_, s, e)| s <= start && start < e)
+            // Spans start in order: if this one starts later, so do all the next ones.
+            if let Some(&(i, s, _)) = spans.get(first)
+                && s <= start
             {
                 out.push((i, edit.duration));
             }
@@ -431,16 +435,19 @@ fn parse_track(
         r.u32()?; // sample_description_index
         runs.push((first, per_chunk));
     }
+    if !runs.is_sorted_by_key(|&(first, _)| first) {
+        return Err(invalid(b"stsc", "chunk runs out of order"));
+    }
 
     // Sample offsets: walk the chunks, each holding its run's number of samples.
     let mut samples = Vec::with_capacity(sample_count.min(4096));
+    let mut runs = runs.into_iter().peekable();
+    let mut per_chunk = 0;
     'chunks: for (chunk, &chunk_offset) in offsets.iter().enumerate() {
         let number = chunk as u32 + 1;
-        let per_chunk = runs
-            .iter()
-            .rev()
-            .find(|&&(first, _)| first <= number)
-            .map_or(0, |&(_, n)| n);
+        while let Some((_, n)) = runs.next_if(|&(first, _)| first <= number) {
+            per_chunk = n;
+        }
         let mut offset = chunk_offset;
         for _ in 0..per_chunk {
             if samples.len() == sample_count {
@@ -757,5 +764,67 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Found by review: each edit used to scan every sample that is shown for no time.
+    #[test]
+    fn many_edits_over_many_empty_samples_are_fast() {
+        let start = std::time::Instant::now();
+        let mut t = track(&vec![5; 200_000]);
+        t.samples.iter_mut().for_each(|s| s.duration = 0);
+        for dwell in [false, true] {
+            let edit = Edit {
+                duration: 10,
+                media_time: 0,
+                dwell,
+            };
+            t.edits = vec![edit; 200_000];
+            t.presentation();
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
+    /// Found by review: each chunk used to search every `stsc` run.
+    #[test]
+    fn many_chunks_and_runs_are_fast() {
+        let bx = |kind: &[u8; 4], content: &[u8]| {
+            let mut b = (content.len() as u32 + 8).to_be_bytes().to_vec();
+            b.extend_from_slice(kind);
+            b.extend_from_slice(content);
+            b
+        };
+        let table = |entries: &[u32]| -> Vec<u8> {
+            let all = [0].iter().chain(entries);
+            all.flat_map(|v: &u32| v.to_be_bytes()).collect()
+        };
+        let trak = |runs: &[u32]| {
+            let chunks = 400_000u32;
+            let mut stco = vec![chunks];
+            stco.extend(0..chunks);
+            let mut stsc = vec![runs.len() as u32 / 3];
+            stsc.extend_from_slice(runs);
+            let stbl = [
+                bx(b"stsd", &table(&[0])),
+                bx(b"stsz", &table(&[1, 1])),
+                bx(b"stco", &table(&stco)),
+                bx(b"stsc", &table(&stsc)),
+                bx(b"stts", &table(&[0])),
+            ];
+            let mdia = [
+                bx(b"mdhd", &table(&[0; 5])),
+                bx(b"hdlr", &table(&[0; 6])),
+                bx(b"minf", &bx(b"stbl", &stbl.concat())),
+            ];
+            [bx(b"tkhd", &[0; 84]), bx(b"mdia", &mdia.concat())].concat()
+        };
+        let start = std::time::Instant::now();
+        // Only the last chunk holds a sample.
+        let runs: Vec<u32> = (1..=400_000)
+            .flat_map(|i| [i, u32::from(i == 400_000), 1])
+            .collect();
+        let t = parse_track(&trak(&runs), 1, 10).unwrap();
+        assert_eq!(t.samples[0].offset, 399_999);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(parse_track(&trak(&[2, 1, 1, 1, 1, 1]), 1, 10).is_err());
     }
 }

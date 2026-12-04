@@ -346,6 +346,29 @@ impl<'a> HeifFile<'a> {
         self.construct_item(id, 0, &mut budget)
     }
 
+    /// Size of the file, in bytes.
+    pub fn file_size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// Bytes an item's data takes in the file, from its extents alone: an upper bound of the
+    /// size of [`item_data`](Self::item_data), without copying it. Extents past the end of the
+    /// file, which cannot be read, count for nothing.
+    pub fn stored_size(&self, id: ItemId) -> Result<u64, Error> {
+        let all = self.data.len() as u64;
+        Ok(self.item(id)?.location.as_ref().map_or(0, |loc| {
+            loc.extents.iter().fold(0u64, |total, e| {
+                let available = all.saturating_sub(e.offset);
+                let length = match e.length {
+                    0 => available,
+                    length if length <= available => length,
+                    _ => 0,
+                };
+                total.saturating_add(length)
+            })
+        }))
+    }
+
     fn construct_item(
         &self,
         id: ItemId,

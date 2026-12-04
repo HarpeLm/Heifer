@@ -25,6 +25,7 @@ pub(crate) fn decode_frame(
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit"));
     }
+    let max_pixels = crate::coded_pixels(file, id, max_pixels)?;
     let config = file
         .av1_config(id)?
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
@@ -41,6 +42,7 @@ pub(crate) fn decode_frame(
         .with_threads(options.threads())
         .with_max_pixels(max_pixels);
     let mut shown = None;
+    let mut pixels = 0;
     for frame in &frames {
         // Before decoding, so that a huge frame size allocates nothing.
         check_size(
@@ -48,6 +50,11 @@ pub(crate) fn decode_frame(
             frame.header.frame_height,
             max_pixels,
         )?;
+        // A layered image holds a few frames of at most its size.
+        pixels += u64::from(frame.header.upscaled_width) * u64::from(frame.header.frame_height);
+        if pixels > max_pixels.saturating_mul(4) {
+            return Err(Error::Invalid("AV1 item with too many large frames"));
+        }
         if let Some(picture) = decoder.decode(frame)? {
             shown = Some((picture, frame));
         }

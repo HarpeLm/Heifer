@@ -399,7 +399,8 @@ fn validate_entries(
     if any_rgb && (!has_rgb || any_ycbcr || seen[0]) {
         return Err(unsupported("without a complete RGB component set"));
     }
-    if any_ycbcr && (!has_ycbcr || seen[0]) {
+    let luma_only = seen[1] && !seen[2] && !seen[3];
+    if any_ycbcr && (!(has_ycbcr || luma_only) || seen[0]) {
         return Err(unsupported("without a complete YCbCr component set"));
     }
     if config.sampling != 0 && !has_ycbcr {
@@ -436,7 +437,7 @@ pub(crate) fn info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, boo
     if entries.iter().any(|entry| entry.role == Role::Luma) {
         let luma = entry_of(&entries, Role::Luma)?;
         if !entries.iter().any(|entry| entry.role == Role::Cb) {
-            return Ok((width, height, luma.bit_depth as u8, false));
+            return Ok((width, height, luma.bit_depth as u8, has_alpha));
         }
         let cb = entry_of(&entries, Role::Cb)?;
         let cr = entry_of(&entries, Role::Cr)?;
@@ -753,13 +754,9 @@ fn compose<S: Sample>(
     if entries.iter().any(|entry| entry.role == Role::Luma) {
         let luma = entry_of(entries, Role::Luma)?;
         if !entries.iter().any(|entry| entry.role == Role::Cb) {
-            return Ok(mono_image::<S>(
-                width,
-                height,
-                luma.bit_depth,
-                planes,
-                Role::Luma,
-            ));
+            let mut image = mono_image::<S>(width, height, luma.bit_depth, planes, Role::Luma);
+            attach_alpha(&mut image, entries, planes)?;
+            return Ok(image);
         }
         let cb = entry_of(entries, Role::Cb)?;
         let cr = entry_of(entries, Role::Cr)?;
@@ -772,7 +769,7 @@ fn compose<S: Sample>(
             .ok_or(Error::Invalid("missing uncompressed chroma plane"))?;
         rescale_plane(&mut cb_plane, cb.bit_depth, chroma_depth);
         rescale_plane(&mut cr_plane, cr.bit_depth, chroma_depth);
-        let params = color_params(file, id)?;
+        let params = crate::resolve_matrix(file, id, color_params(file, id)?)?;
         let frame = Frame {
             widths: [width, cb_plane.width, cb_plane.width],
             heights: [height, cb_plane.height, cb_plane.height],

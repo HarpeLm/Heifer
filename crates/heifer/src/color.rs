@@ -77,7 +77,8 @@ fn kr_kb(matrix: u16) -> (f64, f64) {
         4 => (0.30, 0.11),
         7 => (0.212, 0.087),
         9 | 10 => (0.2627, 0.0593),
-        _ => (0.299, 0.114), // 5, 6 and unspecified: BT.601
+        12 => (0.2290, 0.0793), // derived from Display P3 primaries
+        _ => (0.299, 0.114),    // 5, 6 and unspecified: BT.601
     }
 }
 
@@ -265,8 +266,21 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         &planes[0][start..start + width]
     };
 
+    // 1.0 at 8 bits: `unci` images can have fewer.
+    let unit = |depth: u8| 2f64.powi(i32::from(depth) - 8);
+    // Black and the white-black range of luma, or of G, B and R.
+    let (y_off, y_scale) = if params.full_range {
+        (0.0, f64::from((1u32 << bd_y) - 1))
+    } else {
+        (16.0 * unit(bd_y), 219.0 * unit(bd_y))
+    };
+    let to_out_f = |v: f64| {
+        let v = (v - y_off) * max_out / y_scale;
+        S::from_u16(v.round().clamp(0.0, max_out) as u16)
+    };
+
     if crop.widths[1] == 0 || crop.heights[1] == 0 {
-        // Monochrome.
+        // Monochrome: the range flag is ignored, as macOS, libheif and ffmpeg do.
         let scale = max_out / f64::from((1u32 << bd_y) - 1);
         for (y, out_row) in rows {
             for (px, &v) in out_row[..width * 4].chunks_exact_mut(4).zip(luma_row(y)) {
@@ -286,18 +300,11 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     let (kr, kb) = kr_kb(params.matrix);
     let kg = 1.0 - kr - kb;
 
-    // Normalize luma to 0..1 and chroma to -0.5..0.5.
-    let (y_off, y_scale, c_scale) = {
-        let (fy, fc) = (f64::from(1u32 << (bd_y - 8)), f64::from(1u32 << (bd_c - 8)));
-        if params.full_range {
-            (
-                0.0,
-                f64::from((1u32 << bd_y) - 1),
-                f64::from((1u32 << bd_c) - 1),
-            )
-        } else {
-            (16.0 * fy, 219.0 * fy, 224.0 * fc)
-        }
+    // Normalizes chroma to -0.5..0.5.
+    let c_scale = if params.full_range {
+        f64::from((1u32 << bd_c) - 1)
+    } else {
+        224.0 * unit(bd_c)
     };
     let c_mid = f64::from(1u32 << (bd_c - 1));
     let cwu = cw as usize;
@@ -321,6 +328,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         // g = (y - kr r - kb b) / kg = y - (kr (r - y) + kb (b - y)) / kg
         let gr_mul = fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale);
         let gb_mul = fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale);
+        let c_mul = fixed(1.0 / c_scale);
         let max = (1i32 << out_depth) - 1;
         let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
         let last_row = (height.saturating_sub(1) / sy as usize).min(chh as usize - 1);
@@ -335,6 +343,15 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             let cr_start = (cr_y0 + yc) * cr_stride + cr_x0;
             let cb_row = &planes[1][cb_start..cb_start + chroma_cols];
             let cr_row = &planes[2][cr_start..cr_start + chroma_cols];
+            if params.matrix == 8 {
+                // YCgCo: G = Y + Cg, R = Y - Cg + Co, B = Y - Cg - Co.
+                let terms = t.r.iter_mut().zip(&mut t.g).zip(&mut t.b);
+                for (((r, g), b), (&cg, &co)) in terms.zip(cb_row.iter().zip(cr_row)) {
+                    let (cg, co) = (cg.into() - c_base, co.into() - c_base);
+                    (*r, *g, *b) = (c_mul * (co - cg), -c_mul * cg, -c_mul * (cg + co));
+                }
+                return;
+            }
             for (r, &cr) in t.r.iter_mut().zip(cr_row) {
                 *r = r_mul * (cr.into() - c_base);
             }
@@ -413,7 +430,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                     px[2] = to_out(yf + tb_s[xc]);
                     px[3] = alpha;
                 }
-            } else {
+            } else if sx == 1 {
                 let columns = out_row[..width * 4]
                     .chunks_exact_mut(4)
                     .zip(luma)
@@ -425,6 +442,17 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                     px[0] = to_out(yf + r);
                     px[1] = to_out(yf - g);
                     px[2] = to_out(yf + b);
+                    px[3] = alpha;
+                }
+            } else {
+                // 4:1:1, for `unci` images.
+                let pixels = out_row[..width * 4].chunks_exact_mut(4).zip(luma);
+                for (x, (px, &yv)) in pixels.enumerate() {
+                    let xc = (x / sx as usize).min(last_column);
+                    let yf = y_mul * yv.into() + y_bias;
+                    px[0] = to_out(yf + tr_s[xc]);
+                    px[1] = to_out(yf - tg_s[xc]);
+                    px[2] = to_out(yf + tb_s[xc]);
                     px[3] = alpha;
                 }
             }
@@ -446,8 +474,6 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             &planes[2][cr_start..cr_start + cwu],
         )
     };
-    let s = max_out / f64::from((1u32 << bd_y) - 1);
-    let to_out = |v: f64| S::from_u16((v * s).round().clamp(0.0, max_out) as u16);
     for (y, out_row) in rows {
         let (_, cb_row, cr_row) = chroma_rows(y);
         let pixels = out_row[..width * 4]
@@ -456,7 +482,12 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             .zip(&xcs);
         for ((px, &g), &xc) in pixels {
             let (b, r) = (f64::from(cb_row[xc].into()), f64::from(cr_row[xc].into()));
-            px.copy_from_slice(&[to_out(r), to_out(f64::from(g.into())), to_out(b), alpha]);
+            px.copy_from_slice(&[
+                to_out_f(r),
+                to_out_f(f64::from(g.into())),
+                to_out_f(b),
+                alpha,
+            ]);
         }
     }
 }
@@ -720,5 +751,27 @@ mod tests {
                 assert_eq!(actual_row, expected_row);
             }
         }
+    }
+
+    /// Found by review: GBR ignored the limited range, and YCgCo was decoded as BT.601.
+    #[test]
+    fn gbr_in_limited_range_and_ycgco() {
+        let pixel = |[y, cb, cr]: [u16; 3], matrix, full_range| -> Vec<u16> {
+            let frame = Frame {
+                widths: [1; 3],
+                heights: [1; 3],
+                planes: [vec![y], vec![cb], vec![cr]],
+                bit_depth: [8, 8],
+                chroma_format: 3,
+                full_range,
+                matrix_coeffs: matrix as u8,
+            };
+            let image: Image = frame_to_rgba(&frame, ColorParams { matrix, full_range });
+            image.data[..3].to_vec()
+        };
+        assert_eq!(pixel([16, 235, 126], 0, false), [128, 0, 255]);
+        assert_eq!(pixel([1, 2, 3], 0, true), [3, 1, 2]);
+        // Y = (R + 2G + B) / 4, Cg = (2G - R - B) / 4, Co = (R - B) / 2, from 128.
+        assert_eq!(pixel([100, 78, 178], 8, true), [200, 50, 100]);
     }
 }

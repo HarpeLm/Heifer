@@ -366,3 +366,248 @@ fn decode_thumbnail_with_options_honors_limits() {
         .is_err()
     );
 }
+
+/// Found by review: a grid wider than its tiles panicked with several threads.
+#[test]
+fn a_grid_wider_than_its_tiles_is_the_same_with_threads() {
+    let picture = grey(64, 32);
+    let mut writer = HeifWriter::new();
+    let tile = writer.add_image(&spec(64, 32, &picture, None));
+    let grid = writer.add_grid(2, 2, 200, 100, &[tile; 4], None, None);
+    writer.set_primary(grid);
+    let data = writer.finish();
+    let decode = |threads| {
+        let options = heifer::Options::new().with_max_threads(threads);
+        heifer::decode_with_options(&data, &options).map_err(|e| e.to_string())
+    };
+    assert_eq!(decode(1), decode(4));
+}
+
+/// Found by review: a large tile repeated many times was copied each time, without any limit.
+#[test]
+fn repeated_coded_bytes_are_limited() {
+    let grid = |padding: usize| {
+        let mut picture = grey(64, 32);
+        // A NAL unit of a reserved type, which decoders ignore.
+        let mut nal = vec![1u8; padding];
+        nal[0] = 48 << 1;
+        picture.slices.push(nal);
+        let mut writer = HeifWriter::new();
+        let tile = writer.add_image(&spec(64, 32, &picture, None));
+        let grid = writer.add_grid(10, 10, 640, 320, &[tile; 100], None, None);
+        writer.set_primary(grid);
+        heifer::decode(&writer.finish())
+    };
+    assert!(grid(1000).is_ok());
+    let error = grid(1 << 20).unwrap_err().to_string();
+    assert!(error.contains("repeats its inputs"), "{error}");
+}
+
+/// Found by review: tiles were charged their `ispe` size, whatever the size of their picture.
+#[test]
+fn tiles_cost_their_coded_size() {
+    let picture = grey(64, 32);
+    let mut writer = HeifWriter::new();
+    let tile = writer.add_image(&spec(1, 1, &picture, None));
+    let grid = writer.add_grid(10, 10, 10, 10, &[tile; 100], None, None);
+    writer.set_primary(grid);
+    let data = writer.finish();
+    let decode = |pixels| {
+        let options = heifer::Options::new().with_max_pixels(pixels);
+        heifer::decode_with_options(&data, &options)
+    };
+    assert!(decode(64 * 32 * 100).is_ok());
+    assert!(decode(64 * 32).is_err());
+}
+
+/// Adds a grid that takes a million decodes to a writer.
+fn costly_grid(writer: &mut HeifWriter, auxiliary_type: Option<&str>) -> u32 {
+    let picture = grey(64, 32);
+    let tile = writer.add_image(&spec(1, 1, &picture, Some(ALPHA_URN)));
+    let level1 = writer.add_hidden_grid(16, 16, 16, 16, &[tile; 256], None);
+    let level2 = writer.add_hidden_grid(16, 16, 256, 256, &[level1; 256], None);
+    writer.add_grid(
+        16,
+        16,
+        4096,
+        4096,
+        &[level2; 256],
+        None,
+        auxiliary_type.or(Some("other")),
+    )
+}
+
+/// Found by review: the alpha planes of derived images escaped the limits on their inputs.
+#[test]
+fn costly_alpha_planes_are_rejected() {
+    let picture = grey(64, 32);
+    for of_the_tile in [false, true] {
+        let mut writer = HeifWriter::new();
+        let tile = writer.add_image(&spec(64, 32, &picture, None));
+        let inner = writer.add_hidden_grid(1, 1, 64, 32, &[tile], None);
+        let grid = writer.add_grid(1, 1, 64, 32, &[inner], None, None);
+        let alpha = costly_grid(&mut writer, Some(ALPHA_URN));
+        writer.add_reference(*b"auxl", alpha, &[if of_the_tile { inner } else { grid }]);
+        writer.set_primary(grid);
+        let error = heifer::decode(&writer.finish()).unwrap_err().to_string();
+        assert!(error.contains("repeats its inputs"), "{error}");
+    }
+}
+
+/// An ISO 21496-1 `tmap` payload: one channel, a headroom of 4 and gains from 1 to 4.
+fn tmap_payload(base_color_space: bool) -> Vec<u8> {
+    let mut data = vec![0, 0, 0, 0, 0, if base_color_space { 0x40 } else { 0 }];
+    for (numerator, denominator) in [(0u32, 1u32), (2, 1), (0, 1), (2, 1), (1, 1), (0, 1), (0, 1)] {
+        data.extend_from_slice(&numerator.to_be_bytes());
+        data.extend_from_slice(&denominator.to_be_bytes());
+    }
+    data
+}
+
+/// Found by review: gain maps escaped the limits on the inputs of derived images.
+#[test]
+fn costly_gain_maps_are_rejected() {
+    let picture = grey(64, 32);
+    let mut writer = HeifWriter::new();
+    let base = writer.add_image(&spec(64, 32, &picture, None));
+    let map = costly_grid(&mut writer, None);
+    writer.add_tmap(base, map, 64, 32, None, &tmap_payload(true));
+    writer.set_primary(base);
+    let data = writer.finish();
+    for error in [
+        heifer::read_gain_map(&data).unwrap_err(),
+        heifer::decode_hdr(&data).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("repeats its inputs"), "{error}");
+    }
+}
+
+/// Found by review: `GainMap` documents linear gains, and held the stored logarithms. Unusable
+/// metadata failed the whole call, and the primaries of the base image's tiles were ignored.
+#[test]
+fn iso_gain_maps_give_linear_gains_or_the_base_image() {
+    let picture = grey(64, 32);
+    let file = |payload: &[u8], primaries: u16| {
+        let mut writer = HeifWriter::new();
+        let mut tile = spec(64, 32, &picture, None);
+        tile.color = Some(heifer_isobmff::boxes::ColorInfo::Nclx {
+            primaries,
+            transfer: 13,
+            matrix: 6,
+            full_range: true,
+        });
+        let tile = writer.add_image(&tile);
+        let base = writer.add_grid(1, 1, 64, 32, &[tile], None, None);
+        let map = writer.add_image(&spec(64, 32, &picture, Some("map")));
+        writer.add_tmap(base, map, 64, 32, None, payload);
+        writer.set_primary(base);
+        writer.finish()
+    };
+    let good = file(&tmap_payload(true), 1);
+    let map = heifer::read_gain_map(&good).unwrap().unwrap();
+    let hdr = heifer::decode_hdr(&good).unwrap();
+    let sdr = heifer::decode_hdr_with_options(&good, &Default::default(), 1.0).unwrap();
+    assert_eq!((map.headroom, hdr.headroom, sdr.headroom), (4.0, 4.0, 1.0));
+    let ratio = hdr.data[0] / sdr.data[0];
+    assert!((1.0 + 3.0 * map.data[0] - ratio).abs() < 0.01, "{ratio}");
+
+    let mut unknown_version = tmap_payload(true);
+    unknown_version[0] = 1;
+    let bad = file(&unknown_version, 1);
+    assert_eq!(heifer::read_gain_map(&bad).unwrap(), None);
+    // Primaries 5 (BT.601) are not those of any gain map heifer can apply.
+    for bad in [bad, file(&tmap_payload(false), 5)] {
+        assert_eq!(heifer::decode_hdr(&bad).unwrap().headroom, 1.0);
+    }
+}
+
+/// Found by review: `decode_all` had no limit on all images together.
+#[test]
+fn decode_all_limits_the_images_together() {
+    let picture = grey(64, 32);
+    let decode = |count| {
+        let mut writer = HeifWriter::new();
+        for _ in 0..count {
+            writer.add_image(&spec(64, 32, &picture, None));
+        }
+        let options = heifer::Options::new().with_max_pixels(64 * 32);
+        heifer::decode_all_with_options(&writer.finish(), &options)
+    };
+    assert_eq!(decode(3).unwrap().len(), 3);
+    assert!(decode(8).is_err());
+}
+
+/// Found by review: an AV1 item could hold 32 frames of the largest size.
+#[cfg(feature = "avif")]
+#[test]
+fn av1_items_with_many_large_frames_are_rejected() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/avif/fox.profile0.8bpc.yuv420.avif"
+    );
+    let Ok(mut bytes) = std::fs::read(path) else {
+        eprintln!("skipping: {path} not found (run scripts/fetch-fixtures.sh)");
+        return;
+    };
+    let file = heifer_isobmff::HeifFile::parse(&bytes).unwrap();
+    let (id, data) = (file.primary_id, file.item_data(file.primary_id).unwrap());
+    let repeated = data.repeat(8);
+    let offset = bytes.len() as u64;
+    bytes.extend_from_slice(&repeated);
+    let mut file = heifer_isobmff::HeifFile::parse(&bytes[..offset as usize]).unwrap();
+    let items = std::mem::take(&mut file.items);
+    // A last box makes the appended bytes readable by the parser.
+    bytes.splice(
+        offset as usize..offset as usize,
+        [&(repeated.len() as u32 + 8).to_be_bytes()[..], b"free"].concat(),
+    );
+    let mut file = heifer_isobmff::HeifFile::parse(&bytes).unwrap();
+    file.items = items;
+    let item = file.items.iter_mut().find(|item| item.id == id).unwrap();
+    let extent = &mut item.location.as_mut().unwrap().extents[0];
+    (extent.offset, extent.length) = (offset + 8, repeated.len() as u64);
+    let error = heifer::decode_item(&file, id, &Default::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("too many large frames"),
+        "{error}"
+    );
+}
+
+/// Layered AVIF images can declare a smaller `ispe` than their largest layer, whose size is then
+/// only in the item's own sequence header.
+#[cfg(feature = "avif")]
+#[test]
+fn av1_sequence_header_in_the_item_gives_its_size() {
+    use heifer_isobmff::boxes::Property;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/avif/fox.profile0.8bpc.yuv420.avif"
+    );
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("skipping: {path} not found (run scripts/fetch-fixtures.sh)");
+        return;
+    };
+    let mut file = heifer_isobmff::HeifFile::parse(&bytes).unwrap();
+    for property in &mut file.properties {
+        match property {
+            Property::ImageSize { width, height } => (*width, *height) = (10, 10),
+            Property::Unknown(kind, data) if &kind.0 == b"av1C" => data.truncate(4),
+            _ => {}
+        }
+    }
+    let image = heifer::decode_item(&file, file.primary_id, &Default::default()).unwrap();
+    assert_eq!((image.width, image.height), (10, 10));
+}
+
+/// Found by review: an empty XMP packet was read back as the end of the file.
+#[test]
+fn empty_metadata_is_read_back_empty() {
+    let image = heifer::Image::filled(8, 8, 8, [1, 2, 3, 255]);
+    let metadata = heifer::Metadata::new()
+        .with_xmp(Vec::new())
+        .with_iptc(vec![7; 40]);
+    let file = heifer::encode_with_metadata(&image, &metadata, &Default::default()).unwrap();
+    let read = heifer::read_metadata(&file).unwrap();
+    assert_eq!(read.xmp.unwrap_or_default(), []);
+    assert_eq!(read.iptc, Some(vec![7; 40]));
+}

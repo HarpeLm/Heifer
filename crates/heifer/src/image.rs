@@ -176,14 +176,12 @@ impl<S: Sample> Image<S> {
                     let (fg, bg) = (u32::from(shift_to(sc)), u32::from(d.to_u16()));
                     *d = S::from_u16(((fg * a + bg * (max - a) + max / 2) / max) as u16);
                 }
-                if src.has_alpha {
-                    let ab = u32::from(self.data[i + 3].to_u16());
-                    let out_a = a + ab * (max - a) / max;
-                    self.data[i + 3] = S::from_u16(shift_to(out_a.min(max) as u16));
-                    self.has_alpha = true;
-                }
+                let below = u32::from(self.data[i + 3].to_u16());
+                let alpha = u32::from(shift_to(s[3])) + below * (max - a) / max;
+                self.data[i + 3] = S::from_u16(alpha.min(dst_max) as u16);
             }
         }
+        self.has_alpha |= src.has_alpha;
     }
 }
 
@@ -320,5 +318,14 @@ mod tests {
             data: vec![1, 1, 1, 255, 2, 2, 2, 255],
         };
         assert_eq!(row.mirror(false).data, vec![2, 2, 2, 255, 1, 1, 1, 255]);
+    }
+
+    /// Found by review: an opaque image drawn on a transparent canvas stayed invisible.
+    #[test]
+    fn draw_opaque_on_transparent() {
+        let mut canvas = Image::filled(1, 1, 8, [0; 4]);
+        canvas.has_alpha = true;
+        canvas.draw(&Image::filled(1, 1, 10, [1023; 4]), 0, 0);
+        assert_eq!(canvas.data, [255; 4]);
     }
 }

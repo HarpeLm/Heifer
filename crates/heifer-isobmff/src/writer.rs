@@ -869,17 +869,22 @@ impl HeifWriter {
             }));
 
             // `iloc` version 0 (or 2 with 32-bit IDs); one extent per item, in the `mdat`.
+            // Items without data have no entry: a length of 0 means "to the end of the file".
+            let stored = || self.items.iter().filter(|item| !item.data.is_empty());
             meta.extend(full_box(b"iloc", if large_ids { 2 } else { 0 }, 0, |b| {
                 b.push((field_size << 4) | field_size);
                 b.push(0); // base_offset_size 0, reserved
                 if large_ids {
-                    b.extend_from_slice(&(self.items.len() as u32).to_be_bytes());
+                    b.extend_from_slice(&(stored().count() as u32).to_be_bytes());
                 } else {
-                    b.extend_from_slice(&(self.items.len() as u16).to_be_bytes());
+                    b.extend_from_slice(&(stored().count() as u16).to_be_bytes());
                 }
                 let mut offset = first_offset;
-                for item in &self.items {
+                for item in stored() {
                     id(b, item.id);
+                    if large_ids {
+                        b.extend_from_slice(&0u16.to_be_bytes()); // construction_method
+                    }
                     b.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
                     b.extend_from_slice(&1u16.to_be_bytes()); // extent_count
                     let len = item.data.len() as u64;

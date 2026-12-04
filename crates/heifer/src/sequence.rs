@@ -206,9 +206,11 @@ pub fn decode_sequence_frame_with_options(
 /// The groups of pictures of a track, as ranges of sample indices from one sync sample to the
 /// next, when each can be decoded on its own: the track starts with a sync sample and holds no
 /// RASL picture (NAL unit types 8 and 9), the only pictures after a sync sample that may refer
-/// to the group before it. `None` otherwise, or when a sample cannot be read.
+/// to the group before it. `None` otherwise, when a sample cannot be read, or when one changes
+/// to larger pictures than the memory budget expects.
 fn closed_gops(track: &Track, bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
     let len_size = usize::from(track.hevc_config.as_ref()?.nal_length_size);
+    let pixels = picture_pixels(track);
     if !(1..=4).contains(&len_size) || !track.samples.first()?.sync {
         return None;
     }
@@ -223,6 +225,11 @@ fn closed_gops(track: &Track, bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>
             let nal = rest.get(..len)?;
             let nal_type = nal.first().map(|b| (b >> 1) & 0x3f);
             if matches!(nal_type, Some(8 | 9)) {
+                return None;
+            }
+            if nal_type == Some(33)
+                && crate::sps_pixels(&[nal.to_vec()]).is_none_or(|found| found > pixels)
+            {
                 return None;
             }
             if first_picture_type.is_none() && nal_type.is_some_and(|t| t < 32) {
@@ -250,6 +257,17 @@ fn closed_gops(track: &Track, bytes: &[u8]) -> Option<Vec<std::ops::Range<usize>
     )
 }
 
+/// Pixels of a coded picture of a track. The parameter sets give its size: the track size is only
+/// the display size, up to a block smaller, and may be 0 or a lie.
+fn picture_pixels(track: &Track) -> u64 {
+    let displayed = (u64::from(track.width) + 64) * (u64::from(track.height) + 64);
+    let config = track.hevc_config.as_ref();
+    config
+        .and_then(|c| crate::sps_pixels(&c.nal_units))
+        .unwrap_or(0)
+        .max(displayed)
+}
+
 /// The frames of an image sequence, decoded one by one (see [`decode_sequence`]).
 pub struct SequenceFrames<'a> {
     /// The file: borrowed, or owned by the `image` crate integration.
@@ -260,6 +278,8 @@ pub struct SequenceFrames<'a> {
     alpha: Option<(Track, SequenceDecoder)>,
     /// Next sample to decode, in decoding order.
     next: usize,
+    /// Samples decoded so far, again after a rewind included.
+    decoded: usize,
     /// Sample indices in presentation order (display order, edited by the edit list).
     order: Vec<usize>,
     /// Display rank of each sample, `usize::MAX` for samples that are not displayed.
@@ -394,14 +414,16 @@ impl Parallel {
         }
         let longest = groups.iter().map(|g| g.len()).max().unwrap_or(1) as u64;
         // 16-bit samples: a luma plane and two chroma planes, a quarter, half or full size.
-        let chroma_quarters = match track.hevc_config.as_ref().map_or(3, |c| c.chroma_format) {
-            0 => 0,
-            1 => 2,
-            2 => 4,
-            _ => 8,
+        let picture_bytes = |track: &Track| {
+            let chroma_quarters = match track.hevc_config.as_ref().map_or(3, |c| c.chroma_format) {
+                0 => 0,
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            2 * picture_pixels(track) * (4 + chroma_quarters) / 4
         };
-        let pixels = u64::from(track.width.max(1)) * u64::from(track.height.max(1));
-        let frame_bytes = 2 * pixels * (4 + chroma_quarters) / 4;
+        let frame_bytes = picture_bytes(track) + alpha.map_or(0, picture_bytes);
         let running_max = threads.min((PARALLEL_BUDGET_BYTES / (longest * frame_bytes)) as usize);
         if running_max < 2 || groups.len() < 2 {
             return None;
@@ -504,7 +526,11 @@ fn frame_image(
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
     let width = size(track_width, frame.widths[0]);
     let height = size(track_height, frame.heights[0]);
-    let mut image = frame_to_rgba_sized(frame, ColorParams::from_frame(frame), width, height);
+    let params = ColorParams::from_frame(frame);
+    if frame.chroma_format != 0 {
+        crate::check_matrix(params.matrix)?;
+    }
+    let mut image = frame_to_rgba_sized(frame, params, width, height);
     if let Some(alpha) = alpha {
         crate::attach_alpha_frame(&mut image, alpha, ColorParams::from_frame(alpha).full_range)?;
     }
@@ -581,6 +607,7 @@ impl<'a> SequenceFrames<'a> {
             decoder,
             alpha,
             next: start,
+            decoded: 0,
             shown: 0,
             pending: Vec::new(),
             pending_pixels: 0,
@@ -597,22 +624,31 @@ impl<'a> SequenceFrames<'a> {
         self.order.is_empty()
     }
 
-    /// Restarts decoding at the keyframe before `sample`, then decodes up to it, so that
-    /// `sample` is decoded next.
+    /// Restarts decoding at the keyframe before `sample` (one for its alpha plane too), then
+    /// decodes up to it, so that `sample` is decoded next.
     fn rewind(&mut self, sample: usize) -> Result<(), Error> {
-        let start = self.track.samples[..=sample]
-            .iter()
-            .rposition(|s| s.sync)
+        let is_sync = |track: &Track, i: usize| track.samples[i].sync;
+        let start = (0..=sample)
+            .rev()
+            .find(|&i| {
+                is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _)| is_sync(t, i))
+            })
             .ok_or(Error::Invalid("no keyframe before the frame"))?;
-        let bytes = std::mem::replace(&mut self.bytes, std::borrow::Cow::Borrowed(&[]));
-        let options = Options::new().with_max_pixels(self.max_pixels);
-        let mut fresh = Self::new(bytes, self.track.clone(), start, &options)?;
-        for _ in start..sample {
-            fresh.decode_next(false)?;
+        let alpha = self
+            .alpha
+            .as_mut()
+            .map(|(track, decoder)| (&*track, decoder));
+        for (track, decoder) in [(&self.track, &mut self.decoder)].into_iter().chain(alpha) {
+            if let Some(config) = &track.hevc_config {
+                *decoder = new_sequence_decoder(config, self.max_pixels)?;
+            }
         }
-        fresh.order = std::mem::take(&mut self.order);
-        fresh.shown = self.shown;
-        *self = fresh;
+        self.pending.clear();
+        self.pending_pixels = 0;
+        self.next = start;
+        for _ in start..sample {
+            self.decode_next(false)?;
+        }
         Ok(())
     }
 
@@ -620,6 +656,11 @@ impl<'a> SequenceFrames<'a> {
     fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, Error> {
         let index = self.next;
         self.next += 1;
+        self.decoded += 1;
+        // An edit list can show the last frame of a long group again and again.
+        if self.decoded > self.track.samples.len() + self.order.len() + (1 << 16) {
+            return Err(Error::Invalid("edit list decodes frames again too often"));
+        }
         let config = self
             .track
             .hevc_config
@@ -869,5 +910,26 @@ mod tests {
         .unwrap();
         let t = main_track(&bytes).unwrap().unwrap();
         assert_eq!(closed_gops(&t, &bytes), Some(vec![0..12, 12..24]));
+    }
+
+    /// Found by review: the memory budget believed the track size, which can be missing.
+    #[test]
+    fn the_memory_budget_uses_the_coded_size() {
+        let mut t = test_track();
+        let pixels = u64::from(t.width) * u64::from(t.height);
+        (t.width, t.height) = (0, 0);
+        assert!(picture_pixels(&t) >= pixels);
+    }
+
+    /// Found by review: an edit list could decode a long group again for each frame shown.
+    #[test]
+    fn decoding_again_is_limited() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
+        let bytes = std::fs::read(path).unwrap();
+        let options = Options::new().with_max_threads(1);
+        let mut frames = SequenceFrames::new(&bytes[..], test_track(), 0, &options).unwrap();
+        assert!(frames.next().unwrap().is_ok());
+        frames.decoded = 1 << 17;
+        assert!(frames.any(|frame| frame.is_err()));
     }
 }
