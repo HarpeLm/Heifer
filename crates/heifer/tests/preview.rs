@@ -41,13 +41,7 @@ fn reference_downscale(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<u8> {
         data.push(((a[2] + half) / a[4]) as u8);
         data.push(((a[3] + half) / a[4]) as u8);
     }
-    Image {
-        width: dst_w,
-        height: dst_h,
-        bit_depth: 8,
-        has_alpha: src.has_alpha,
-        data,
-    }
+    Image::new(dst_w, dst_h, 8, src.has_alpha, data)
 }
 
 #[test]
@@ -78,13 +72,7 @@ fn fallback_to_coded_color_returns_coded_pixels_for_unsupported_icc() {
             pixels.extend_from_slice(&[x * 16, y * 16, 128, 255]);
         }
     }
-    let src = Image {
-        width: 16,
-        height: 16,
-        bit_depth: 8,
-        has_alpha: false,
-        data: pixels,
-    };
+    let src = Image::new(16, 16, 8, false, pixels);
     // Minimal invalid/non-RGB ICC profile bytes that `icc::Profile::parse` rejects as Unsupported.
     let mut meta = heifer::Metadata::new();
     meta.icc_profile = Some(b"not-a-valid-rgb-icc-profile".to_vec());
