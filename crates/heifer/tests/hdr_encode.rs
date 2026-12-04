@@ -74,7 +74,7 @@ fn gain_map_round_trips() {
     assert!(bytes.windows(4).any(|w| w == b"altr"));
 
     let decoded =
-        heifer::hdr::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
+        heifer::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
     assert_eq!((decoded.width, decoded.height), (64, 48));
     assert!((decoded.headroom - 4.0).abs() < 0.01);
     let base_back = heifer::decode(&bytes).unwrap();
@@ -129,7 +129,7 @@ fn gain_map_of_a_grid_is_a_hidden_half_size_grid() {
     }
 
     let decoded =
-        heifer::hdr::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
+        heifer::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
     assert_eq!((decoded.width, decoded.height), (1100, 700));
     assert!((decoded.headroom - 4.0).abs() < 0.01);
 }
@@ -144,9 +144,7 @@ fn hdr_metadata_is_kept() {
     let bytes =
         encode_hdr_with_metadata(&base, &hdr, &metadata, &EncodeOptions::default()).unwrap();
     assert_eq!(heifer::read_metadata(&bytes).unwrap(), metadata);
-    assert!(
-        heifer::hdr::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).is_ok()
-    );
+    assert!(heifer::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).is_ok());
 }
 
 #[test]
@@ -175,8 +173,7 @@ fn reencodes_a_real_samsung_gain_map() {
         return;
     };
     let base = heifer::decode(&bytes).unwrap();
-    let hdr =
-        heifer::hdr::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
+    let hdr = heifer::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
 
     // A 512×512 crop around the brightest highlights keeps the test fast.
     let (x0, y0, size) = (704usize, 192usize, 512usize);
@@ -195,8 +192,7 @@ fn reencodes_a_real_samsung_gain_map() {
 
     let options = EncodeOptions::new().with_quality(90);
     let out = encode_hdr(&base, &crop, &options).unwrap();
-    let back =
-        heifer::hdr::decode_hdr_with_options(&out, &Default::default(), f32::INFINITY).unwrap();
+    let back = heifer::decode_hdr_with_options(&out, &Default::default(), f32::INFINITY).unwrap();
     assert!((back.headroom - crop.headroom).abs() < 0.01);
     assert_eq!((back.width, back.height), (size as u32, size as u32));
 
