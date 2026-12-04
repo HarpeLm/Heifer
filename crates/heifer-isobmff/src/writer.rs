@@ -5,15 +5,7 @@
 //! use heifer_isobmff::writer::{HeifWriter, ImageSpec};
 //!
 //! # let (vps, sps, pps, slice) = (vec![0x40, 1], vec![0x42, 1], vec![0x44, 1], vec![0x26, 1]);
-//! let config = HevcConfig {
-//!     profile_idc: 1,
-//!     level_idc: 93,
-//!     chroma_format: 1,
-//!     bit_depth_luma: 8,
-//!     bit_depth_chroma: 8,
-//!     nal_length_size: 4,
-//!     nal_units: vec![vps, sps, pps],
-//! };
+//! let config = HevcConfig::new(1, 93, 1, 8, vec![vps, sps, pps]);
 //! let mut writer = HeifWriter::new();
 //! let image = writer.add_image(&ImageSpec::new(64, 48, config, &[slice]));
 //! writer.set_primary(image);
@@ -33,6 +25,7 @@ pub const DEPTH_URN: &str = "urn:mpeg:hevc:2015:auxid:2";
 
 /// An HEVC-coded image to add to a file.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ImageSpec<'a> {
     /// Width in pixels (`ispe`).
     pub width: u32,
