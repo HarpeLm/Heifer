@@ -463,15 +463,7 @@ mod tests {
     use heifer_isobmff::writer::{HeifWriter, ImageSpec};
 
     fn tile(writer: &mut HeifWriter) -> ItemId {
-        let config = HevcConfig {
-            profile_idc: 1,
-            level_idc: 90,
-            chroma_format: 1,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            nal_length_size: 4,
-            nal_units: Vec::new(),
-        };
+        let config = HevcConfig::new(1, 90, 1, 8, Vec::new());
         writer.add_image(&ImageSpec::new(8, 8, config, &[vec![1; 9]]))
     }
 
