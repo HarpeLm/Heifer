@@ -178,13 +178,7 @@ fn deep_images_are_coded_in_10_bits() {
             data.extend([v, v, v, a]);
         }
     }
-    let image = Image {
-        width: w,
-        height: h,
-        bit_depth: 16,
-        has_alpha: true,
-        data,
-    };
+    let image = Image::new(w, h, 16, true, data);
     let options = EncodeOptions::new().with_quality(90);
     let heic = encode(&image, &options).unwrap();
     let file = heifer::HeifFile::parse(&heic).unwrap();
@@ -300,13 +294,7 @@ fn lossless_ten_bit_preserves_every_sample() {
             data.extend([v, 1023 - v, (v * 3) % 1024, a]);
         }
     }
-    let image = Image {
-        width: w,
-        height: h,
-        bit_depth: 10,
-        has_alpha: true,
-        data,
-    };
+    let image = Image::new(w, h, 10, true, data);
     let heic = heifer::encode(
         &image,
         &EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless),
@@ -529,13 +517,7 @@ fn still_speed_presets_round_trip() {
 fn read_gain_map_handles_iso_tmap_and_apple_gain_maps() {
     let (w, h) = (64u32, 48u32);
     let rgba = test_image(w, h, false);
-    let base = Image {
-        width: w,
-        height: h,
-        bit_depth: 8,
-        has_alpha: false,
-        data: rgba.iter().map(|&v| u16::from(v)).collect(),
-    };
+    let base = Image::new(w, h, 8, false, rgba.iter().map(|&v| u16::from(v)).collect());
     let mut hdr_data = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -548,12 +530,7 @@ fn read_gain_map_handles_iso_tmap_and_apple_gain_maps() {
             }
         }
     }
-    let hdr = heifer::HdrImage {
-        width: w,
-        height: h,
-        headroom: 4.0,
-        data: hdr_data,
-    };
+    let hdr = heifer::HdrImage::new(w, h, 4.0, hdr_data);
     let heic = heifer::encode_hdr(
         &base,
         &hdr,
