@@ -290,7 +290,7 @@ fn sequences_decode_as_animations() {
     if let Some(p) = path("single_image.heic") {
         let still = std::fs::read(p).unwrap();
         assert!(heifer::decode(&still).is_ok());
-        assert!(HeifSequenceDecoder::from_bytes(still, &heifer::Options::default()).is_err());
+        assert!(HeifSequenceDecoder::from_vec(still, &heifer::Options::default()).is_err());
     }
 }
 
