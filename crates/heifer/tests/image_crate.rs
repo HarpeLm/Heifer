@@ -275,6 +275,17 @@ fn sequences_decode_as_animations() {
     decoder.set_limits(limits).unwrap();
     assert!(decoder.into_frames().collect_frames().is_err());
 
+    // The track header may have no size (its last 8 bytes): each frame is checked.
+    let mut no_size = bytes.clone();
+    let tkhd = no_size.windows(4).position(|w| w == b"tkhd").unwrap() - 4;
+    let end = tkhd + u32::from_be_bytes(no_size[tkhd..tkhd + 4].try_into().unwrap()) as usize;
+    no_size[end - 8..end].fill(0);
+    let mut decoder = HeifSequenceDecoder::new(std::io::Cursor::new(&no_size)).unwrap();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(64);
+    decoder.set_limits(limits).unwrap();
+    assert!(decoder.into_frames().next().unwrap().is_err());
+
     // A still image without a sequence is refused.
     if let Some(p) = path("single_image.heic") {
         let still = std::fs::read(p).unwrap();
