@@ -30,6 +30,9 @@
 //! img.write_with_encoder(heifer::image_crate::HeifEncoder::new(file)).unwrap();
 //! ```
 //!
+//! This module follows the releases of `image`: moving to a new incompatible one (0.26, 1.0) can
+//! happen in a minor release of `heifer`, and is listed in the changelog.
+//!
 //! (`image::save` and `DynamicImage::save` only know the formats built into `image`.)
 
 use std::io::Read;
@@ -496,7 +499,7 @@ mod encoder {
     use image::error::{EncodingError, ImageFormatHint, UnsupportedError, UnsupportedErrorKind};
     use image::{ExtendedColorType, ImageEncoder, ImageError, ImageResult};
 
-    use crate::{EncodeFormat, EncodeOptions, Metadata};
+    use crate::{EncodeOptions, Metadata};
 
     /// Encodes images as HEIC files, for `DynamicImage::write_with_encoder` and the other users of
     /// [`ImageEncoder`].
@@ -508,7 +511,6 @@ mod encoder {
     pub struct HeifEncoder<W: Write> {
         writer: W,
         options: EncodeOptions,
-        format: EncodeFormat,
         metadata: Metadata,
     }
 
@@ -518,17 +520,11 @@ mod encoder {
             Self::with_options(writer, EncodeOptions::default())
         }
 
-        /// An encoder with the given quality and threads, coding 4:2:0.
+        /// An encoder with the given options.
         pub fn with_options(writer: W, options: EncodeOptions) -> Self {
-            Self::with_format(writer, options, EncodeFormat::Ycbcr420)
-        }
-
-        /// An encoder with the given chroma format and coding mode.
-        pub fn with_format(writer: W, options: EncodeOptions, format: EncodeFormat) -> Self {
             Self {
                 writer,
                 options,
-                format,
                 metadata: Metadata::default(),
             }
         }
@@ -608,7 +604,6 @@ mod encoder {
                 bit_depth,
                 has_alpha,
                 Some(&self.metadata),
-                self.format,
                 &self.options,
                 pixel,
             )
