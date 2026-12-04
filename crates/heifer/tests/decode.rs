@@ -107,7 +107,11 @@ fn identity_item_rotates_its_source() {
         return;
     };
     let file = HeifFile::parse(&bytes).unwrap();
-    let source = heifer::decode_item(&file, file.referenced_items(file.primary_id, b"dimg")[0], 0);
+    let source = heifer::decode_item(
+        &file,
+        file.referenced_items(file.primary_id, b"dimg")[0],
+        &Default::default(),
+    );
     let image = heifer::decode(&bytes).unwrap();
     assert_eq!((image.width, image.height), (720, 1280));
     assert_eq!(image, source.unwrap().rotate_ccw(1));
@@ -145,7 +149,7 @@ fn predicted_primary_image_is_decoded_after_its_reference() {
     // The prediction is applied: the picture is not the reference picture.
     let file = HeifFile::parse(&bytes).unwrap();
     let reference = file.referenced_items(file.primary_id, b"pred")[0];
-    let reference = heifer::decode_item(&file, reference, 0).unwrap();
+    let reference = heifer::decode_item(&file, reference, &Default::default()).unwrap();
     assert_eq!((reference.width, reference.height), (1280, 720));
     assert_ne!(reference, image);
 }
@@ -159,7 +163,7 @@ fn grid_tiles_are_placed_in_order() {
     let canvas = heifer::decode(&bytes).unwrap();
     let tiles = file.referenced_items(file.primary_id, b"dimg");
     for (i, &tile_id) in tiles.iter().enumerate() {
-        let tile = heifer::decode_item(&file, tile_id, 0).unwrap();
+        let tile = heifer::decode_item(&file, tile_id, &Default::default()).unwrap();
         let (x0, y0) = ((i as u32 % 2) * tile.width, (i as u32 / 2) * tile.height);
         assert_eq!(
             canvas.crop(x0, y0, tile.width, tile.height),
@@ -176,7 +180,7 @@ fn alpha_auxiliary_image_is_attached() {
     };
     let file = HeifFile::parse(&bytes).unwrap();
     // Item 1005 has an alpha plane (item 1008); the primary overlay composites it.
-    let with_alpha = heifer::decode_item(&file, 1005, 0).unwrap();
+    let with_alpha = heifer::decode_item(&file, 1005, &Default::default()).unwrap();
     assert!(with_alpha.has_alpha);
     let alphas: Vec<u16> = with_alpha.data.chunks(4).map(|p| p[3]).collect();
     assert!(alphas.contains(&0), "fully transparent pixels expected");
