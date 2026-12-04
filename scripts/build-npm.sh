@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the @harpelm/heifer npm package in npm/ (publish it with: cd npm && npm publish).
+# Builds the heifer-js npm package in npm/ (publish it with: cd npm && npm publish).
 # Requires: rustup target add wasm32-unknown-unknown; cargo install wasm-bindgen-cli --version 0.2.129
 set -euo pipefail
 cd "$(dirname "$0")/../npm"
