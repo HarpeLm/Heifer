@@ -23,12 +23,7 @@ fn srgb_to_linear(v: f32) -> f32 {
 /// A grey gradient whose central square is four times brighter in the HDR rendition.
 fn synthetic(w: u32, h: u32) -> (Image, HdrImage) {
     let mut base = Image::filled(w, h, 8, [0, 0, 0, 255]);
-    let mut hdr = HdrImage {
-        width: w,
-        height: h,
-        headroom: 4.0,
-        data: vec![0.0; w as usize * h as usize * 3],
-    };
+    let mut hdr = HdrImage::new(w, h, 4.0, vec![0.0; w as usize * h as usize * 3]);
     for y in 0..h {
         for x in 0..w {
             let i = (y * w + x) as usize;
@@ -194,12 +189,7 @@ fn reencodes_a_real_samsung_gain_map() {
         let start = ((y + y0) * hdr.width as usize + x0) * 3;
         data.extend_from_slice(&hdr.data[start..start + size * 3]);
     }
-    let crop = HdrImage {
-        width: size as u32,
-        height: size as u32,
-        headroom: hdr.headroom,
-        data,
-    };
+    let crop = HdrImage::new(size as u32, size as u32, hdr.headroom, data);
 
     let options = EncodeOptions::new().with_quality(90);
     let out = encode_hdr(&base, &crop, &options).unwrap();
