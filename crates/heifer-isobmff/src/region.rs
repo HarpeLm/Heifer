@@ -16,6 +16,7 @@ use crate::reader::Reader;
 /// The geometry of one region, in the coordinates of [`RegionItem::reference_width`] ×
 /// [`RegionItem::reference_height`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Geometry {
     /// A single point.
     Point {
@@ -105,6 +106,7 @@ impl Geometry {
 
 /// A region item: the reference size its coordinates use, and its regions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RegionItem {
     /// Width of the coordinate space; the image is mapped onto it.
     pub reference_width: u32,
@@ -116,6 +118,7 @@ pub struct RegionItem {
 
 /// A `udes` property: a user-readable name, description and tags, in a language.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UserDescription {
     /// Language tag (RFC 5646), e.g. `en-US`; may be empty.
     pub lang: String,
@@ -146,6 +149,15 @@ fn invalid(reason: &'static str) -> Error {
 }
 
 impl RegionItem {
+    /// Regions whose coordinates refer to an image of `reference_width` × `reference_height`.
+    pub fn new(reference_width: u32, reference_height: u32, regions: Vec<Geometry>) -> Self {
+        Self {
+            reference_width,
+            reference_height,
+            regions,
+        }
+    }
+
     /// Parses the data of a region item. `mask_items` are the targets of its `mask`
     /// references, given in order to its referenced-mask regions.
     pub fn parse(data: &[u8], mask_items: &[u32]) -> Result<Self, Error> {
