@@ -313,7 +313,7 @@ fn gain_map(file: &HeifFile<'_>, options: &Options) -> Result<Option<GainMap>, E
         return Ok(None);
     };
 
-    let image = decode_item_with::<u16>(file, aux, 1, options)?;
+    let image = decode_item_with::<u16>(file, aux, 0, options)?;
     if image.width == 0 || image.height == 0 {
         return Err(Error::Invalid("gain map size is zero"));
     }
