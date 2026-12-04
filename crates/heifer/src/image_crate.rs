@@ -239,11 +239,16 @@ impl HeifSequenceDecoder {
         reader
             .read_to_end(&mut bytes)
             .map_err(ImageError::IoError)?;
-        Self::from_bytes(bytes, options)
+        Self::from_vec(bytes, options)
     }
 
     /// A decoder for a HEIF file held in memory.
-    pub fn from_bytes(bytes: Vec<u8>, options: &Options) -> ImageResult<Self> {
+    pub fn from_bytes(bytes: &[u8], options: &Options) -> ImageResult<Self> {
+        Self::from_vec(bytes.to_vec(), options)
+    }
+
+    /// Like [`from_bytes`](Self::from_bytes), taking ownership of the buffer without copying it.
+    pub fn from_vec(bytes: Vec<u8>, options: &Options) -> ImageResult<Self> {
         let info = crate::read_sequence(&bytes)
             .map_err(decoding_error)?
             .ok_or_else(|| decoding_error(crate::Error::Invalid("file has no image sequence")))?;
