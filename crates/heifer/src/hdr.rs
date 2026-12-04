@@ -189,6 +189,7 @@ impl GainMap {
 
 /// A decoded HDR image.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct HdrImage {
     /// Width in pixels.
     pub width: u32,
@@ -201,6 +202,18 @@ pub struct HdrImage {
     /// highlights go up to `headroom`. The primaries are those of the image (Display P3 for
     /// iPhone photos).
     pub data: Vec<f32>,
+}
+
+impl HdrImage {
+    /// An image made of `data`: linear RGB, 3 values per pixel, row-major.
+    pub const fn new(width: u32, height: u32, headroom: f32, data: Vec<f32>) -> Self {
+        Self {
+            width,
+            height,
+            headroom,
+            data,
+        }
+    }
 }
 
 /// Reads the HDR gain map of the primary image, if the file has an ISO 21496-1 (`tmap`) or valid
