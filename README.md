@@ -129,24 +129,24 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Eleven fuzz targets run continuously on CI (**4,719+ hours** accumulated so far). Corrupted and
+Eleven fuzz targets run continuously on CI (**4,825+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `hevc` | 657 | 0 | 657 |
-| `decode` | 656 | 0 | 656 |
-| `container` | 655 | 0 | 655 |
-| `cabac` | 654 | 0 | 654 |
-| `parallel` | 651 | 0 | 651 |
-| `encode` | 470 | 0 | 470 |
-| `av1` | 247 | 25 | 273 |
-| `preview` | 199 | 21 | 220 |
-| `gain_map` | 198 | 21 | 220 |
-| `info` | 166 | 20 | 186 |
-| `image_decoder` | 166 | 16 | 182 |
-| **Total** | **4,720** | **104** | **4,824** |
+| `hevc` | 662 | 0 | 662 |
+| `decode` | 662 | 0 | 662 |
+| `container` | 660 | 0 | 660 |
+| `cabac` | 660 | 0 | 660 |
+| `parallel` | 656 | 0 | 656 |
+| `encode` | 476 | 0 | 476 |
+| `av1` | 268 | 25 | 294 |
+| `preview` | 215 | 21 | 236 |
+| `gain_map` | 214 | 21 | 236 |
+| `info` | 176 | 20 | 196 |
+| `image_decoder` | 176 | 16 | 192 |
+| **Total** | **4,826** | **104** | **4,930** |
 <!-- fuzz-hours:end -->
 
 ## Used by
