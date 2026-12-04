@@ -131,13 +131,13 @@ fn reference_coded(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> I
             .map(|&t| transformed(bin, file, t, dir))
             .collect();
         let (tw, th) = (tiles[0].width, tiles[0].height);
-        let mut out = Image::<u8> {
-            width: grid.output_width,
-            height: grid.output_height,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![0; (grid.output_width * grid.output_height * 4) as usize],
-        };
+        let mut out = Image::<u8>::new(
+            grid.output_width,
+            grid.output_height,
+            8,
+            false,
+            vec![0; (grid.output_width * grid.output_height * 4) as usize],
+        );
         for (i, tile) in tiles.iter().enumerate() {
             let (x0, y0) = (
                 i as u32 % u32::from(grid.columns) * tw,
