@@ -2664,15 +2664,7 @@ mod tests {
     fn grid_tile_positions_beyond_u32_are_rejected() {
         use heifer_isobmff::boxes::HevcConfig;
         use heifer_isobmff::writer::{HeifWriter, ImageSpec};
-        let config = HevcConfig {
-            profile_idc: 1,
-            level_idc: 90,
-            chroma_format: 1,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
-            nal_length_size: 4,
-            nal_units: Vec::new(),
-        };
+        let config = HevcConfig::new(1, 90, 1, 8, Vec::new());
         let mut writer = HeifWriter::new();
         let tile = writer.add_image(&ImageSpec::new(1 << 28, 1, config, &[]));
         let grid = writer.add_grid(1, 17, 100, 1, &[tile; 17], None, None);
