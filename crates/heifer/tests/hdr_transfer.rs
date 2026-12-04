@@ -38,20 +38,15 @@ fn encode_grey_vui(value: u8, colour: (u8, u8, u8), nclx: Option<(u16, u16)>) ->
         y: &luma,
         chroma: Some((&chroma, &chroma)),
     };
-    let config = EncoderConfig {
-        colour,
-        ..EncoderConfig::default()
-    };
+    let config = EncoderConfig::default().with_colour(colour);
     let picture = encode_picture(SIZE, SIZE, planes, &config).unwrap();
-    let config = HevcConfig {
-        profile_idc: picture.profile_idc,
-        level_idc: picture.level_idc,
-        chroma_format: picture.chroma_format,
-        bit_depth_luma: 8,
-        bit_depth_chroma: 8,
-        nal_length_size: 4,
-        nal_units: picture.parameter_sets,
-    };
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        8,
+        picture.parameter_sets,
+    );
     let mut writer = HeifWriter::new();
     let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
     spec.color = nclx.map(|(primaries, transfer)| ColorInfo::Nclx {
@@ -187,12 +182,7 @@ fn hlg_transfer_is_linearised_to_reference_white() {
 fn gain_map_is_applied_in_the_base_transfer() {
     let base = grey(128);
     let linear = srgb_to_linear(128.0 / 255.0);
-    let hdr = HdrImage {
-        width: 32,
-        height: 32,
-        headroom: 4.0,
-        data: vec![linear * 4.0; 32 * 32 * 3],
-    };
+    let hdr = HdrImage::new(32, 32, 4.0, vec![linear * 4.0; 32 * 32 * 3]);
     let mut with_gain = encode_hdr(&base, &hdr, &EncodeOptions::default()).unwrap();
     patch_transfer(&mut with_gain, 16);
     let mut plain = encode(&base, &EncodeOptions::default()).unwrap();
