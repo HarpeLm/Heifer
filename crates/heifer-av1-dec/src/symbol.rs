@@ -11,20 +11,18 @@ const EC_MIN_PROB: u32 = 4;
 
 /// Reads symbols from the data of one tile.
 ///
-/// The spec's `SymbolValue` is the top of `window`, above `lookahead` data bits that are already
+/// The spec's `SymbolValue` is the top 16 bits of `window`, above data bits that are already
 /// inverted: renormalizing shifts `n` inverted data bits into `SymbolValue` (zeros past the end of
-/// the tile, so ones once inverted), which is moving the value `n` bits down the window.
+/// the tile, so ones once inverted).
 #[derive(Debug, Clone)]
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
-    /// Bytes of `data` already in the window.
+    /// Bytes of `data` counted in `lookahead`.
     pos: usize,
     window: u64,
-    /// Inverted data bits below `SymbolValue`; negative only before the first refill.
+    /// Counted data bits below `SymbolValue`; negative only before a refill.
     lookahead: i32,
     range: u32,
-    /// Bits shifted into `SymbolValue` after the first 15, which `SymbolMaxBits` subtracts.
-    consumed: u64,
     disable_update: bool,
 }
 
@@ -41,27 +39,34 @@ impl<'a> SymbolDecoder<'a> {
             // SymbolValue starts as the first 15 bits, inverted.
             lookahead: -15,
             range: 1 << 15,
-            consumed: 0,
             disable_update: disable_cdf_update,
         };
         decoder.refill();
         Ok(decoder)
     }
 
-    /// Loads inverted bytes below the lookahead, keeping 16 bits of room for `SymbolValue`.
+    /// Loads inverted bytes below the lookahead, which is from -15 to -1.
     #[inline]
     fn refill(&mut self) {
-        while self.lookahead <= 40 {
-            let byte = self.data.get(self.pos).copied().unwrap_or(0);
-            self.pos += 1;
-            self.window = self.window << 8 | u64::from(!byte);
-            self.lookahead += 8;
-        }
+        let bytes = match self.data.get(self.pos..self.pos + 8) {
+            Some(bytes) => bytes.try_into().unwrap_or_default(),
+            None => {
+                let rest = self.data.get(self.pos..).unwrap_or_default();
+                let mut bytes = [0; 8];
+                bytes[..rest.len()].copy_from_slice(rest);
+                bytes
+            }
+        };
+        // The bits of a last, partial byte are not counted: the next refill sets them again.
+        self.window |= !u64::from_be_bytes(bytes) >> (16 + self.lookahead);
+        let count = (48 - self.lookahead) / 8;
+        self.pos += count as usize;
+        self.lookahead += 8 * count;
     }
 
-    #[inline]
+    #[inline(always)]
     fn value(&self) -> u32 {
-        (self.window >> self.lookahead) as u32
+        (self.window >> 48) as u32
     }
 
     /// `read_symbol()`: a symbol below `N = cdf.len() - 1`, adapting `cdf`.
@@ -79,16 +84,14 @@ impl<'a> SymbolDecoder<'a> {
         Ok(sized!(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17).unwrap_or_default())
     }
 
+    /// `read_symbol()` with a CDF of a known size.
     #[inline(always)]
-    fn symbol<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
+    pub(crate) fn symbol<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
         let n = L - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
         let value = self.value();
         let r8 = self.range >> 8;
-        let mut prev = self.range;
-        // The last symbol, where the CDF is 32768 and the scaled value 0, when no earlier one
-        // is below `value`.
-        let (mut symbol, mut cur) = (n - 1, 0);
+        let (mut symbol, mut prev, mut cur) = (n - 1, self.range, 0);
         for (s, &c) in cdf[..n - 1].iter().enumerate() {
             let f = (1 << 15) - u32::from(c);
             let v = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
@@ -99,7 +102,7 @@ impl<'a> SymbolDecoder<'a> {
             }
             prev = v;
         }
-        self.window -= u64::from(cur) << self.lookahead;
+        self.window -= u64::from(cur) << 48;
         self.renormalize(prev - cur);
         if !self.disable_update {
             adapt(cdf, symbol);
@@ -110,16 +113,22 @@ impl<'a> SymbolDecoder<'a> {
     /// `read_bool()`: one bit with even odds.
     #[inline]
     pub fn read_bool(&mut self) -> Result<bool, Error> {
+        Ok(self.bit())
+    }
+
+    /// `read_bool()`, which cannot fail.
+    #[inline(always)]
+    pub(crate) fn bit(&mut self) -> bool {
         let cur = ((self.range >> 8) << 7) + EC_MIN_PROB;
         let bit = self.value() < cur;
-        let range = if bit {
-            cur
+        let (sub, range) = if bit {
+            (0, cur)
         } else {
-            self.window -= u64::from(cur) << self.lookahead;
-            self.range - cur
+            (cur, self.range - cur)
         };
+        self.window -= u64::from(sub) << 48;
         self.renormalize(range);
-        Ok(bit)
+        bit
     }
 
     /// `read_literal(n)`: an `n`-bit unsigned value, most significant bit first.
@@ -127,29 +136,31 @@ impl<'a> SymbolDecoder<'a> {
     pub fn read_literal(&mut self, n: u32) -> Result<u32, Error> {
         let mut x = 0;
         for _ in 0..n {
-            x = x << 1 | u32::from(self.read_bool()?);
+            x = x << 1 | u32::from(self.bit());
         }
         Ok(x)
     }
 
     /// `exit_symbol()`: checks that the tile was not read past its end.
     pub fn finish(self) -> Result<(), Error> {
+        // Bits shifted into SymbolValue after the first 15.
+        let consumed = 8 * self.pos as i64 - 15 - i64::from(self.lookahead);
         // SymbolMaxBits = 8 * size - 15 - consumed, which must not go below -14.
-        if self.consumed + 1 > 8 * self.data.len() as u64 {
+        if consumed + 1 > 8 * self.data.len() as i64 {
             return Err(Error::Invalid("tile data read past its end"));
         }
         Ok(())
     }
 
     /// The renormalization of `read_symbol()`, with the new `SymbolRange`.
-    #[inline]
+    #[inline(always)]
     fn renormalize(&mut self, range: u32) {
         // 15 - FloorLog2(range), range being below 2^16.
         let bits = range.leading_zeros() - 16;
         self.range = range << bits;
+        self.window <<= bits;
         self.lookahead -= bits as i32;
-        self.consumed += u64::from(bits);
-        if self.lookahead < 16 {
+        if self.lookahead < 0 {
             self.refill();
         }
     }
@@ -161,7 +172,8 @@ fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     let n = L - 1;
     let count = cdf[n];
     let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
-    for (i, p) in cdf[..n - 1].iter_mut().enumerate() {
+    // The last value stays at 32768; with it, the loop has a number of steps that vectorizes.
+    for (i, p) in cdf[..n].iter_mut().enumerate() {
         *p = if i < symbol {
             *p - (*p >> rate)
         } else {
