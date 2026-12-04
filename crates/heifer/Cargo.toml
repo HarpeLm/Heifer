@@ -15,15 +15,17 @@ categories = ["multimedia::images", "multimedia::encoding", "parser-implementati
 [dependencies]
 thiserror.workspace = true
 heifer-isobmff.workspace = true
-heifer-hevc-dec.workspace = true
+heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
-default = ["encoder", "avif"]
+default = ["heic", "encoder", "avif"]
+# HEIC decoding (the `heifer-hevc-dec` crate). Without it, no HEVC code is compiled.
+heic = ["dep:heifer-hevc-dec"]
 # HEIC encoding (the `heifer-hevc-enc` crate). Without it, heifer only decodes.
-encoder = ["dep:heifer-hevc-enc"]
+encoder = ["heic", "dep:heifer-hevc-enc"]
 # AVIF decoding (`av01` items via `heifer-av1-dec`).
 avif = ["dep:heifer-av1-dec"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
@@ -31,6 +33,19 @@ image = ["dep:image"]
 
 [dev-dependencies]
 image = { version = "0.25.8", default-features = false, features = ["png"] }
+
+# Tests of HEIC files need the decoder.
+[[test]]
+name = "decode"
+required-features = ["heic"]
+
+[[test]]
+name = "depth"
+required-features = ["heic"]
+
+[[test]]
+name = "preview"
+required-features = ["heic"]
 
 # Tests and examples that encode their inputs need the encoder.
 [[test]]
@@ -67,7 +82,7 @@ required-features = ["encoder"]
 
 [[test]]
 name = "dav1d_rgb"
-required-features = ["avif"]
+required-features = ["avif", "heic"]
 
 [[test]]
 name = "image_crate"
