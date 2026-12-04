@@ -137,7 +137,7 @@ fuzz_target!(|data: &[u8]| {
         .with_keyframe_interval(usize::from(qp % 4) + 1)
         .with_b_frames(usize::from(flags & 3))
         .with_speed(EncodeSpeed::Fast);
-    let heics = heifer::encode_sequence_with_format(&frames, &durations, seq_fmt, &seq_opts)
+    let heics = heifer::encode_sequence(&frames, &durations, &seq_opts.with_format(seq_fmt))
         .expect("valid sequence must encode");
     let info = heifer::read_sequence(&heics)
         .expect("sequence header must parse")
