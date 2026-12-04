@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use heifer_hevc_dec::nal::unescape_rbsp;
+use crate::hevc::unescape_rbsp;
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::Error;
@@ -244,7 +244,7 @@ impl<'a> Bits<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "heic"))]
 mod tests {
     use super::*;
 
