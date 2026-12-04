@@ -15,7 +15,8 @@ Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBU
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo clippy -p heifer --no-default-features --all-targets -- -D warnings   # decode-only build
+cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings   # decode-only build
+cargo clippy -p heifer --no-default-features --features avif --all-targets -- -D warnings   # without HEVC
 ./scripts/fetch-fixtures.sh            # tests needing real files skip when missing
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
