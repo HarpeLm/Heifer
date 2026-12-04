@@ -7,9 +7,9 @@
 //! Frames are numbered in display order. With B frames, a file stores them in another
 //! (decoding) order, given by the composition offsets of the track (`ctts`).
 
-use heifer_hevc_dec::decoder::DecodeOptions;
-use heifer_hevc_dec::recon::Frame;
-use heifer_hevc_dec::sequence::SequenceDecoder;
+#[cfg(not(feature = "heic"))]
+use crate::hevc::decode_error;
+use crate::hevc::{DecodeOptions, Frame, SequenceDecoder};
 use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
@@ -507,9 +507,10 @@ impl Parallel {
 }
 
 /// The error of decoding sample `index`.
-fn decode_error(e: heifer_hevc_dec::Error, index: usize) -> Error {
+#[cfg(feature = "heic")]
+fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     match e {
-        heifer_hevc_dec::Error::Unimplemented(what) => {
+        crate::hevc::Error::Unimplemented(what) => {
             Error::Unsupported(format!("sequence frame {index}: {what}"))
         }
         e => Error::Hevc(e),
@@ -770,7 +771,7 @@ impl Iterator for SequenceFrames<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "heic"))]
 mod tests {
     use super::*;
     use heifer_isobmff::track::Sample;

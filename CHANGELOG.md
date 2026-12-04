@@ -1,9 +1,15 @@
 # Changelog
 
-## 0.12.1 — 2026-12-04
+## 0.13.0 — 2026-12-04
 
 Fixes for 29 defects, most of them found by a review of the whole code, and AVIF decoding about
 1.8 times faster. Upgrading is recommended to anyone decoding untrusted files.
+
+**Breaking**
+
+- HEIC decoding is a feature, `heic`, on by default. With `default-features = false`, add
+  `features = ["heic"]` to keep decoding HEIC files: without it, they are `Error::Unsupported`.
+  A build with only `avif` contains no HEVC code.
 
 **Security**
 

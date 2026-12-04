@@ -1,7 +1,6 @@
 //! YCbCr to RGB conversion (ITU-T H.273 matrix coefficients).
 
-use heifer_hevc_dec::decoder::{CropWindow, DecodedFrameView};
-use heifer_hevc_dec::recon::Frame;
+use crate::hevc::{CropWindow, DecodedFrameView, Frame};
 
 use crate::image::{Image, Sample};
 
@@ -573,6 +572,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "heic")]
     #[test]
     fn cropped_view_u8_and_u16_match_cropped_frame() {
         use heifer_hevc_dec::decoder::Frame8;

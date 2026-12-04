@@ -2,7 +2,7 @@
 
 Heifer is `#![forbid(unsafe_code)]` with zero C dependencies, so it compiles directly to
 `wasm32-unknown-unknown`. A decode-only build for the browser (`default-features = false`,
-HEVC/HEIC) typically weighs **~212 KB gzipped** with `opt-level = "s"` + `wasm-opt -Os`.
+`features = ["heic"]`) typically weighs **~212 KB gzipped** with `opt-level = "s"` + `wasm-opt -Os`.
 
 > Prefer `opt-level = "s"` over `"z"` for Chromium/V8: in real measurements, `"z"` saves ~7 KB
 > gzipped at the cost of ~1.5× slower photo decoding.
@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Decode-only (no encoder). Add "avif" to also decode .avif files.
-heifer = { version = "0.12", default-features = false }
+heifer = { version = "0.12", default-features = false, features = ["heic"] }
 wasm-bindgen = "0.2"
 
 [profile.release]

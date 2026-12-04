@@ -11,7 +11,7 @@ use std::ops::AddAssign;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use heifer_hevc_dec::decoder::DecodeOptions;
+use crate::hevc::DecodeOptions;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;

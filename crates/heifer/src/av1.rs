@@ -1,8 +1,8 @@
 //! AV1 image items (`av01`, the AVIF format), decoded by `heifer-av1-dec`.
 
+use crate::hevc::Frame;
 use crate::{Error, Options, check_size};
 use heifer_av1_dec::{ObuType, SequenceHeader};
-use heifer_hevc_dec::recon::Frame;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 impl From<heifer_av1_dec::Error> for Error {

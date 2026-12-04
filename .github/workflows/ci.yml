@@ -28,11 +28,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - run: cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features heic,image --all-targets -- -D warnings
+      # Without any HEVC code.
       - run: cargo clippy -p heifer --no-default-features --all-targets -- -D warnings
-      - run: cargo clippy -p heifer --no-default-features --features image --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features avif,image --all-targets -- -D warnings
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
-      - run: cargo test -p heifer --no-default-features --features image
+      - run: cargo test -p heifer --no-default-features --features heic,image
+      - run: cargo test -p heifer --no-default-features --features avif,image
   # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
   msrv:
     runs-on: ubuntu-latest
@@ -40,8 +44,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.88
       - run: cargo check --workspace --all-features --all-targets
-      - run: cargo check -p heifer --no-default-features
-      - run: cargo check -p heifer --no-default-features --features image
+      - run: cargo check -p heifer --no-default-features --features heic
+      - run: cargo check -p heifer --no-default-features --features avif,image
   # Public API semver compatibility against the latest crates.io release.
   # While preparing 1.0.0 from 0.x (intentional #[non_exhaustive] breaking changes vs 0.10.2),
   # allow major changes; once Cargo.toml is >= 1.0.0, strict semver enforcement activates

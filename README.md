@@ -57,7 +57,8 @@ As a library:
 heifer = "0.12"
 ```
 
-Decoding only: `heifer = { version = "0.12", default-features = false }`.
+Decoding only: `heifer = { version = "0.12", default-features = false, features = ["heic", "avif"] }`.
+Keep only `"avif"` to leave out all HEVC code.
 
 ## Usage
 

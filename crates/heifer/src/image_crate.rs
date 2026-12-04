@@ -52,16 +52,27 @@ use crate::{Image, ImageInfo, Metadata, Options, check_size, read_still_info};
 pub use encoder::HeifEncoder;
 
 /// File extensions handled by heifer.
-#[cfg(not(feature = "avif"))]
-const EXTENSIONS: &[&str] = &["heic", "heif", "hif"];
-#[cfg(feature = "avif")]
-const EXTENSIONS: &[&str] = &["heic", "heif", "hif", "avif", "avis"];
+const EXTENSIONS: &[&str] = &[
+    #[cfg(feature = "heic")]
+    "heic",
+    "heif",
+    #[cfg(feature = "heic")]
+    "hif",
+    #[cfg(feature = "avif")]
+    "avif",
+    #[cfg(feature = "avif")]
+    "avis",
+];
 
 /// HEVC-based HEIF brands recognised from the file content (the `ftyp` major brand).
 const SIGNATURES: &[(&str, &[u8; 12])] = &[
+    #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheic"),
+    #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheix"),
+    #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheim"),
+    #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheis"),
     #[cfg(feature = "avif")]
     ("avif", b"\0\0\0\0ftypavif"),
