@@ -163,6 +163,8 @@ const MAX_DERIVED_VISITS: u64 = 1 << 17;
 /// Derived images (`grid`, `iovl`, `iden`) may decode at most this multiple of `max_pixels`
 /// across their walk (overlay canvases and inputs count together).
 const DERIVED_PIXEL_MULTIPLIER: u64 = 3;
+/// Coded bytes a derived image may always read, repeats included: small tiles can repeat often.
+const MIN_DERIVED_BYTES: u64 = 64 << 20;
 
 /// Decoding options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -286,7 +288,7 @@ pub enum FileTypeResult {
 ///
 /// The first 12 bytes are enough (box size, `ftyp`, major brand); any more are ignored. Only
 /// the major brand is read, as in `libheif`: HEVC images and image sequences (`heic`, `heix`,
-/// `hevc`, `hevx`) and AV1 images (`avif`) are [`FileTypeResult::Supported`], and a generic
+/// `hevc`, `hevx`) and, with the `avif` feature, AV1 images (`avif`) are [`FileTypeResult::Supported`], and a generic
 /// `mif1`/`mif2`/`msf1` file is [`FileTypeResult::MayBe`] even when it holds HEVC.
 ///
 /// ```
@@ -310,7 +312,8 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     }
     match &data[8..12] {
         // HEVC images, and HEVC image sequences.
-        b"heic" | b"heix" | b"hevc" | b"hevx" | b"avif" => FileTypeResult::Supported,
+        b"heic" | b"heix" | b"hevc" | b"hevx" => FileTypeResult::Supported,
+        b"avif" if cfg!(feature = "avif") => FileTypeResult::Supported,
         // Generic images and sequences: the codec is not known from the brand.
         b"mif1" | b"mif2" | b"msf1" => FileTypeResult::MayBe,
         _ => FileTypeResult::Unsupported,
@@ -464,10 +467,7 @@ pub fn item_info(file: &HeifFile<'_>, id: ItemId) -> Result<ImageInfo, Error> {
 fn sps_from_config(
     config: &heifer_isobmff::boxes::HevcConfig,
 ) -> Result<Option<(u32, u32, u8)>, Error> {
-    let mut sets = ParameterSets::default();
-    for nal in &config.nal_units {
-        sets.add(&NalUnit::parse(nal)?)?;
-    }
+    let sets = parameter_sets(&config.nal_units)?;
     let sps = sets
         .pps
         .iter()
@@ -478,6 +478,48 @@ fn sps_from_config(
         let (w, h) = sps.output_size();
         (w, h, sps.bit_depth_luma.max(sps.bit_depth_chroma))
     }))
+}
+
+/// Pixels of the largest picture that HEVC parameter sets allow, before cropping.
+pub(crate) fn sps_pixels(nal_units: &[Vec<u8>]) -> Option<u64> {
+    let sets = parameter_sets(nal_units).ok()?;
+    let size = |sps: &heifer_hevc_dec::params::Sps| {
+        u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples)
+    };
+    sets.sps.iter().flatten().map(size).max()
+}
+
+fn parameter_sets(nal_units: &[Vec<u8>]) -> Result<ParameterSets, Error> {
+    let mut sets = ParameterSets::default();
+    for nal in nal_units {
+        sets.add(&NalUnit::parse(nal)?)?;
+    }
+    Ok(sets)
+}
+
+/// Pixels that decoding a coded item may take, at most `max_pixels`. Its parameter sets say how
+/// large it is, not `ispe`, which may lie. The decoders refuse larger pictures.
+fn coded_pixels(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<u64, Error> {
+    let coded = match &file.item(id)?.item_type.0 {
+        b"hvc1" => file
+            .hevc_config(id)?
+            .and_then(|config| sps_pixels(&config.nal_units)),
+        #[cfg(feature = "avif")]
+        b"av01" => {
+            let sequence = |obus: &[u8]| av1::sequence_info(obus).ok().flatten();
+            file.av1_config(id)?
+                .and_then(|config| sequence(&config.config_obus))
+                // Layered images can have their sequence header, and a smaller `ispe`, there.
+                .or_else(|| sequence(&file.item_data(id).ok()?))
+                .map(|(w, h, _)| u64::from(w) * u64::from(h))
+        }
+        _ => None,
+    };
+    // Without parameter sets, the coded picture can be up to a block larger than `ispe`.
+    let declared = file
+        .image_size(id)?
+        .map(|(w, h)| (u64::from(w) + 64) * (u64::from(h) + 64));
+    Ok(coded.or(declared).unwrap_or(max_pixels).min(max_pixels))
 }
 
 pub(crate) fn hevc_config_bit_depth(
@@ -500,25 +542,57 @@ fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
 }
 
 /// Rejects derived images whose full walk, repeats included, would visit more than
-/// [`MAX_DERIVED_VISITS`] items or decode more than three times `max_pixels`. `MAX_DEPTH` bounds
-/// only the depth: a `dimg` list may name one item 65535 times, at every level.
-fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<(), Error> {
-    let (visits, pixels) = derived_cost(file, id, 0, max_pixels, &mut HashMap::new())?;
-    if visits > MAX_DERIVED_VISITS || pixels > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER) {
-        return Err(Error::Invalid("derived image repeats its inputs too often"));
+/// [`MAX_DERIVED_VISITS`] items, decode more than three times `max_pixels` or read more than
+/// twice the file. `MAX_DEPTH` bounds only the depth: a `dimg` list may name one item 65535
+/// times, at every level. Returns the pixels decoded.
+fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<u64, Error> {
+    let mut alphas = HashMap::new();
+    for reference in file.references.iter().filter(|r| r.ref_type.0 == *b"auxl") {
+        if is_alpha_item(file, reference.from).unwrap_or(false) {
+            for &image in &reference.to {
+                alphas.entry(image).or_insert(reference.from);
+            }
+        }
     }
-    Ok(())
+    let max_bytes = file.file_size().saturating_mul(2).max(MIN_DERIVED_BYTES);
+    let mut total = 0;
+    // The image's own alpha plane has its own allowance: it is often as large as the image.
+    for (depth, root) in [Some(id), alphas.get(&id).copied()].into_iter().enumerate() {
+        let Some(root) = root else { continue };
+        let mut memo = HashMap::new();
+        let cost = derived_cost(file, root, depth as u32, max_pixels, &alphas, &mut memo)?;
+        if cost.visits > MAX_DERIVED_VISITS
+            || cost.pixels > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER)
+            || cost.bytes > max_bytes
+        {
+            return Err(Error::Invalid("derived image repeats its inputs too often"));
+        }
+        total += cost.pixels;
+    }
+    Ok(total)
 }
 
-/// `(items visited, pixels decoded)` by a walk from `id`, memoized per item so that computing
-/// it stays linear in the number of references.
+/// What decoding an image takes, its inputs included.
+#[derive(Clone, Copy)]
+struct Cost {
+    /// Items visited.
+    visits: u64,
+    /// Pixels decoded.
+    pixels: u64,
+    /// Bytes of coded data read.
+    bytes: u64,
+}
+
+/// The cost of a walk from `id`, with the alpha planes (`alphas`, by image) of its inputs,
+/// memoized per item so that computing it stays linear in the number of references.
 fn derived_cost(
     file: &HeifFile<'_>,
     id: ItemId,
     depth: u32,
     max_pixels: u64,
-    memo: &mut HashMap<ItemId, (u64, u64)>,
-) -> Result<(u64, u64), Error> {
+    alphas: &HashMap<ItemId, ItemId>,
+    memo: &mut HashMap<ItemId, Cost>,
+) -> Result<Cost, Error> {
     if let Some(&cost) = memo.get(&id) {
         return Ok(cost);
     }
@@ -527,6 +601,7 @@ fn derived_cost(
     }
     let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     let inputs = file.referenced_items(id, b"dimg");
+    let mut bytes = 0;
     let (own, derived) = match &file.item(id)?.item_type.0 {
         b"grid" => {
             let grid = file.grid(id)?;
@@ -537,14 +612,29 @@ fn derived_cost(
             (area((header.width, header.height)), true)
         }
         b"iden" => (0, true),
-        // A coded picture's size comes from its SPS, capped by the decoder: `ispe` may lie.
-        _ => (file.image_size(id)?.map_or(0, area).min(max_pixels), false),
+        _ => {
+            bytes = file.stored_size(id)?;
+            // Predicted images decode the items they refer to first.
+            let pictures = 1 + file.referenced_items(id, b"pred").len() as u64;
+            let pixels = coded_pixels(file, id, max_pixels)?;
+            (pixels.saturating_mul(pictures), false)
+        }
     };
-    let mut cost = (1u64, own);
+    let mut cost = Cost {
+        visits: 1,
+        pixels: own,
+        bytes,
+    };
     if derived {
-        for &input in inputs {
-            let (v, p) = derived_cost(file, input, depth + 1, max_pixels, memo)?;
-            cost = (cost.0.saturating_add(v), cost.1.saturating_add(p));
+        for input in inputs
+            .iter()
+            .flat_map(|i| [Some(i), alphas.get(i)])
+            .flatten()
+        {
+            let more = derived_cost(file, *input, depth + 1, max_pixels, alphas, memo)?;
+            cost.visits = cost.visits.saturating_add(more.visits);
+            cost.pixels = cost.pixels.saturating_add(more.pixels);
+            cost.bytes = cost.bytes.saturating_add(more.bytes);
         }
     }
     memo.insert(id, cost);
@@ -788,6 +878,9 @@ pub fn decode_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, E
 /// Most files hold a single image, so the result has one entry, equal to [`decode`]. Files that
 /// hold several (bursts, "collections", Apple dynamic HEIF) yield one image per picture, skipping
 /// their thumbnails, tiles and auxiliary planes; see [`HeifFile::top_level_image_ids`].
+///
+/// The images are held together: past about three times [`Options::max_pixels`], this is an error,
+/// and [`decode_item`] decodes them one by one.
 pub fn decode_all(bytes: &[u8]) -> Result<Vec<Image>, Error> {
     decode_all_with_options(bytes, &Options::default())
 }
@@ -965,16 +1058,27 @@ fn decode_all_images<S: Sample>(
     options: &Options,
     srgb: bool,
 ) -> Result<Vec<Image<S>>, Error> {
-    file.top_level_image_ids()
-        .into_iter()
-        .map(|id| {
-            if srgb {
-                decode_srgb_item(file, id, options)
-            } else {
-                decode_item_with::<S>(file, id, 0, options)
-            }
-        })
-        .collect()
+    // All images are held at once, and many small ones can each take a large decode.
+    let max_pixels = options.max_pixels_for::<S>();
+    let limit = max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER);
+    let (mut decoded, mut held) = (0u64, 0u64);
+    let mut images = Vec::new();
+    for id in file.top_level_image_ids() {
+        decoded = decoded.saturating_add(check_derived_graph(file, id, max_pixels)?);
+        if decoded > limit.saturating_mul(2) || held > limit {
+            return Err(Error::Invalid(
+                "images too large to decode together: decode them one by one",
+            ));
+        }
+        let image = if srgb {
+            decode_srgb_item(file, id, options)?
+        } else {
+            decode_item_with::<S>(file, id, 0, options)?
+        };
+        held += u64::from(image.width) * u64::from(image.height);
+        images.push(image);
+    }
+    Ok(images)
 }
 
 /// Decodes an item and converts it to sRGB. A PQ or HLG item decoded to 8 bits is decoded and
@@ -1272,7 +1376,7 @@ fn color_params_view(
     id: ItemId,
     view: &DecodedFrameView<'_>,
 ) -> Result<ColorParams, Error> {
-    Ok(file
+    let params = file
         .item_properties(id)?
         .find_map(|p| match p {
             Property::Color(ColorInfo::Nclx {
@@ -1283,7 +1387,38 @@ fn color_params_view(
             }),
             _ => None,
         })
-        .unwrap_or_else(|| ColorParams::from_view(view)))
+        .unwrap_or_else(|| ColorParams::from_view(view));
+    if view.chroma_format() == 0 {
+        return Ok(params);
+    }
+    resolve_matrix(file, id, params)
+}
+
+/// Refuses the colour matrices heifer lacks: YDzDx, ICtCp, IPT-C2 and the reversible YCgCo.
+pub(crate) fn check_matrix(matrix: u16) -> Result<(), Error> {
+    match matrix {
+        11 | 14..=17 => Err(Error::Unsupported(format!("colour matrix {matrix}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Replaces a matrix derived from the colour primaries, and refuses those heifer lacks.
+fn resolve_matrix(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    mut params: ColorParams,
+) -> Result<ColorParams, Error> {
+    match params.matrix {
+        // Derived from the primaries, whose codes match those of their usual matrix.
+        12 | 13 => {
+            params.matrix = match nclx(file, id)? {
+                Some((primaries @ (1 | 4..=7 | 9 | 12), _)) => primaries,
+                _ => 2,
+            }
+        }
+        matrix => check_matrix(matrix)?,
+    }
+    Ok(params)
 }
 
 fn decode_hvc1<S: Sample>(
@@ -1295,9 +1430,8 @@ fn decode_hvc1<S: Sample>(
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit"));
     }
-    let hevc_options = DecodeOptions {
-        max_pixels,
-        ..Default::default()
+    let hevc_options = |id| -> Result<_, Error> {
+        Ok(DecodeOptions::new().with_max_pixels(coded_pixels(file, id, max_pixels)?))
     };
     let mut bitstream = Vec::new();
     let mut workspace = DecodeWorkspace::default();
@@ -1306,10 +1440,10 @@ fn decode_hvc1<S: Sample>(
         let view = match file.referenced_items(id, b"pred") {
             [] => {
                 file.hevc_bitstream_into(id, &mut bitstream)?;
-                decode_picture_view_into(&bitstream, hevc_options, &mut workspace)?.0
+                decode_picture_view_into(&bitstream, hevc_options(id)?, &mut workspace)?.0
             }
             refs => {
-                predicted = decode_predicted(file, refs, id, hevc_options, &mut bitstream)?;
+                predicted = decode_predicted(file, refs, id, hevc_options(id)?, &mut bitstream)?;
                 let crop = CropWindow::full(predicted.widths, predicted.heights);
                 DecodedFrameView::U16(&predicted, crop)
             }
@@ -1336,7 +1470,7 @@ fn decode_hvc1<S: Sample>(
             break;
         }
         file.hevc_bitstream_into(aux, &mut bitstream)?;
-        let (alpha, _) = decode_picture_view_into(&bitstream, hevc_options, &mut workspace)?;
+        let (alpha, _) = decode_picture_view_into(&bitstream, hevc_options(aux)?, &mut workspace)?;
         // The alpha plane is the luma of the auxiliary image, with its own range.
         let range = color_params_view(file, aux, &alpha)?;
         attach_alpha_view(&mut image, &alpha, range.full_range)?;
@@ -1814,9 +1948,10 @@ pub(crate) fn decode_plain_tile<'w>(
     th: u32,
     bit_depth: u8,
     sample_depth: fn(u8) -> u8,
-    hevc_options: DecodeOptions,
+    mut hevc_options: DecodeOptions,
     ws: &'w mut TileDecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, ColorParams), Error> {
+    hevc_options.max_pixels = coded_pixels(file, tile_id, hevc_options.max_pixels)?;
     #[cfg(feature = "avif")]
     let view = if file.item(tile_id)?.item_type.0 == *b"av01" {
         // Grid tiles are decoded in parallel already.
@@ -2233,7 +2368,9 @@ fn decode_grid_with_transform<S: Sample>(
         .collect();
     for (y, row) in canvas.data.chunks_exact_mut(stride).enumerate() {
         let first = (y / th as usize).saturating_mul(columns as usize);
-        for (column, segment) in row.chunks_mut(tile_stride).enumerate() {
+        // The canvas can be wider than its tiles: the rest stays empty.
+        let row_segments = row.chunks_mut(tile_stride).take(columns as usize);
+        for (column, segment) in row_segments.enumerate() {
             if let Some(rows) = segments.get_mut(first.saturating_add(column)) {
                 rows.push(segment);
             }
@@ -2422,8 +2559,15 @@ fn decode_overlay<S: Sample>(
     let max_pixels = options.max_pixels_for::<S>();
     check_size(header.width, header.height, max_pixels)?;
     // All inputs are held at once: 16-bit samples count double against the same allowance.
-    let (_, pixels) = derived_cost(file, id, depth, max_pixels, &mut HashMap::new())?;
-    if pixels.saturating_mul(size_of::<S>() as u64)
+    let cost = derived_cost(
+        file,
+        id,
+        depth,
+        max_pixels,
+        &HashMap::new(),
+        &mut HashMap::new(),
+    )?;
+    if cost.pixels.saturating_mul(size_of::<S>() as u64)
         > options
             .max_pixels_for::<u8>()
             .saturating_mul(DERIVED_PIXEL_MULTIPLIER)
