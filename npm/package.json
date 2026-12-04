@@ -1,5 +1,5 @@
 {
-  "name": "@harpelm/heifer",
+  "name": "heifer-js",
   "version": "0.13.0",
   "description": "Decode HEIC/HEIF photos in the browser and Node.js. Pure Rust compiled to WebAssembly, no libheif",
   "keywords": ["heic", "heif", "hevc", "iphone", "decoder", "image", "wasm", "webassembly"],
@@ -13,6 +13,5 @@
   "scripts": {
     "prepack": "../scripts/build-npm.sh",
     "test": "node --test"
-  },
-  "publishConfig": { "access": "public" }
+  }
 }
