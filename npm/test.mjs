@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { decode } from "@harpelm/heifer";
+import { decode } from "heifer-js";
 
 const heic = await readFile(new URL("../tests/fixtures/libheif_example.heic", import.meta.url));
 
