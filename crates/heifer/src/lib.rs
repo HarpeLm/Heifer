@@ -47,6 +47,7 @@
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
+//!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
 //! For decode-only builds without encoder dependencies, use `default-features = false`
 //! (optionally with `features = ["avif"]` and/or `features = ["image"]`).
@@ -66,34 +67,33 @@
 
 #[cfg(feature = "avif")]
 mod av1;
+#[doc(hidden)]
 pub mod color;
-pub mod depth;
+mod depth;
 #[cfg(feature = "encoder")]
-pub mod encode;
-pub mod hdr;
+mod encode;
+mod hdr;
 mod icc;
-pub mod image;
+mod image;
 #[cfg(feature = "image")]
 pub mod image_crate;
-pub mod iptc;
-pub mod metadata;
-pub mod preview;
-pub mod reader;
-pub mod sequence;
+mod iptc;
+mod metadata;
+mod preview;
+mod reader;
+mod sequence;
 mod uncompressed;
 
 pub use depth::{DepthInfo, DepthRepresentation};
 #[cfg(feature = "encoder")]
 pub use encode::{
     EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_hdr, encode_hdr_with_metadata,
-    encode_rgb8, encode_rgb8_with_format, encode_rgba8, encode_rgba8_with_format, encode_sequence,
-    encode_sequence_to_size, encode_sequence_to_size_with_format, encode_sequence_with_format,
-    encode_to_size, encode_with_format, encode_with_metadata, encode_with_metadata_and_format,
-    fit_to_size,
+    encode_rgb8, encode_rgba8, encode_sequence, encode_sequence_to_size, encode_to_size,
+    encode_with_metadata, fit_to_size,
 };
 pub use hdr::{
-    APPLE_GAIN_MAP, GainMap, HdrImage, decode_hdr, decode_hdr_with_options, read_gain_map,
-    read_gain_map_with_options,
+    APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, decode_hdr, decode_hdr_with_options,
+    read_gain_map, read_gain_map_with_options,
 };
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
@@ -1147,8 +1147,8 @@ pub fn decode_thumbnail_with_options(
 
 /// Decodes one image item: coded (`hvc1`) or derived (`grid`, `iovl`, `iden`), then applies its
 /// transformative properties.
-pub fn decode_item(file: &HeifFile<'_>, id: ItemId, depth: u32) -> Result<Image, Error> {
-    decode_item_with(file, id, depth, &Options::default())
+pub fn decode_item(file: &HeifFile<'_>, id: ItemId, options: &Options) -> Result<Image, Error> {
+    decode_item_with(file, id, 0, options)
 }
 
 fn decode_item_with<S: Sample>(
