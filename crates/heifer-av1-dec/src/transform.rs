@@ -1,7 +1,7 @@
 //! Inverse transforms (AV1 §7.13): DCT, ADST, identity and Walsh-Hadamard, in rows then
 //! columns.
 //!
-//! Products are computed on 64 bits and stored back truncated, so a stream outside the ranges the
+//! Four rows or columns go through at once. Arithmetic wraps, so a stream outside the ranges the
 //! specification requires gives wrong pixels instead of an overflow panic.
 
 use crate::spec_tables::COS128_LOOKUP;
@@ -9,17 +9,18 @@ use crate::spec_tables::COS128_LOOKUP;
 pub(crate) const DCT_DCT: u8 = 0;
 pub(crate) const IDTX: u8 = 9;
 
-fn round2(x: i64, n: u32) -> i64 {
-    if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
+fn round2(x: i32, n: u32) -> i32 {
+    x.wrapping_add((1 << n) >> 1) >> n
 }
 
 fn brev(bits: u32, x: usize) -> usize {
     x.reverse_bits() >> (usize::BITS - bits)
 }
 
-fn cos128(angle: i32) -> i64 {
+#[inline(always)]
+fn cos128(angle: i32) -> i32 {
     let a = (angle & 255) as usize;
-    let c = |i: usize| i64::from(COS128_LOOKUP[i]);
+    let c = |i: usize| i32::from(COS128_LOOKUP[i]);
     match a {
         0..=64 => c(a),
         65..=128 => -c(128 - a),
@@ -28,99 +29,59 @@ fn cos128(angle: i32) -> i64 {
     }
 }
 
-fn sin128(angle: i32) -> i64 {
+#[inline(always)]
+fn sin128(angle: i32) -> i32 {
     cos128(angle - 64)
 }
 
-/// Four columns at once. Stored on 32 bits like `i32` lanes, with 64-bit products: 64-bit
-/// lanes have no vector multiply on ARM, and the stored values fit (§7.13.2.1 ranges).
+/// Four rows or four columns.
 type V4 = [i32; 4];
 
-trait Lane: Copy {
-    fn zero() -> Self;
-    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self);
-    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self);
-}
-
-impl Lane for i32 {
-    #[inline(always)]
-    fn zero() -> Self {
-        0
-    }
-
-    #[inline(always)]
-    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self) {
-        let (ta, tb) = (i64::from(self), i64::from(b));
-        (
-            round2(ta * c - tb * s, 12) as i32,
-            round2(ta * s + tb * c, 12) as i32,
-        )
-    }
-
-    #[inline(always)]
-    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self) {
-        let (x, y) = (i64::from(self), i64::from(b));
-        ((x + y).clamp(lo, hi) as i32, (x - y).clamp(lo, hi) as i32)
-    }
-}
-
-impl Lane for V4 {
-    #[inline(always)]
-    fn zero() -> Self {
-        [0; 4]
-    }
-
-    #[inline(always)]
-    fn bf(self, b: Self, c: i64, s: i64) -> (Self, Self) {
-        let mut out_a = [0i32; 4];
-        let mut out_b = [0i32; 4];
-        for k in 0..4 {
-            (out_a[k], out_b[k]) = self[k].bf(b[k], c, s);
+/// `Round2( a * c + b * s, 12 )`. The 20-bit rows of 12-bit pictures are `WIDE`: their products
+/// need 64 bits.
+#[inline(always)]
+fn mul<const WIDE: bool>(a: V4, c: i32, b: V4, s: i32) -> V4 {
+    std::array::from_fn(|k| {
+        if WIDE {
+            let sum = i64::from(a[k]) * i64::from(c) + i64::from(b[k]) * i64::from(s);
+            ((sum + 2048) >> 12) as i32
+        } else {
+            round2(a[k].wrapping_mul(c).wrapping_add(b[k].wrapping_mul(s)), 12)
         }
-        (out_a, out_b)
-    }
-
-    #[inline(always)]
-    fn hd(self, b: Self, lo: i64, hi: i64) -> (Self, Self) {
-        let mut out_a = [0i32; 4];
-        let mut out_b = [0i32; 4];
-        for k in 0..4 {
-            (out_a[k], out_b[k]) = self[k].hd(b[k], lo, hi);
-        }
-        (out_a, out_b)
-    }
+    })
 }
 
 /// The butterfly rotation `B( a, b, angle, flip )`.
 #[inline(always)]
-fn bf<L: Lane>(t: &mut [L], a: usize, b: usize, angle: i32, flip: bool) {
-    let (ta, tb) = t[a].bf(t[b], cos128(angle), sin128(angle));
-    t[a] = ta;
-    t[b] = tb;
-    if flip {
-        t.swap(a, b);
-    }
+fn bf<const WIDE: bool>(t: &mut [V4], a: usize, b: usize, angle: i32, flip: bool) {
+    let (c, s) = (cos128(angle), sin128(angle));
+    let (ta, tb) = (t[a], t[b]);
+    let (a, b) = if flip { (b, a) } else { (a, b) };
+    t[a] = mul::<WIDE>(ta, c, tb, -s);
+    t[b] = mul::<WIDE>(ta, s, tb, c);
 }
 
 /// The Hadamard rotation `H( a, b, flip, r )`.
 #[inline(always)]
-fn hd<L: Lane>(t: &mut [L], a: usize, b: usize, flip: bool, r: u32) {
+fn hd(t: &mut [V4], a: usize, b: usize, flip: bool, r: u32) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
-    let (lo, hi) = (-(1i64 << (r - 1)), (1i64 << (r - 1)) - 1);
-    let (oa, ob) = t[a].hd(t[b], lo, hi);
-    t[a] = oa;
-    t[b] = ob;
+    let (lo, hi) = (-(1 << (r - 1)), (1 << (r - 1)) - 1);
+    let (ta, tb) = (t[a], t[b]);
+    t[a] = std::array::from_fn(|k| ta[k].wrapping_add(tb[k]).clamp(lo, hi));
+    t[b] = std::array::from_fn(|k| ta[k].wrapping_sub(tb[k]).clamp(lo, hi));
 }
 
-/// The inverse DCT process on `t` of length `1 << n`.
-fn dct<L: Lane>(t: &mut [L], n: u32, r: u32) {
-    let mut copy = [L::zero(); 64];
-    copy[..t.len()].copy_from_slice(t);
+/// The inverse DCT process on the first `LEN` values of `t`.
+fn dct<const LEN: usize, const WIDE: bool>(t: &mut [V4], r: u32) {
+    let n = LEN.ilog2();
+    let t: &mut [V4; LEN] = t.first_chunk_mut().expect("LEN samples");
+    let copy = *t;
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[brev(n, i)];
     }
-    let b =
-        |t: &mut [L], a: usize, b: usize, angle: usize, flip: bool| bf(t, a, b, angle as i32, flip);
+    let b = |t: &mut [V4], a: usize, b: usize, angle: usize, flip: bool| {
+        bf::<WIDE>(t, a, b, angle as i32, flip)
+    };
     if n == 6 {
         for i in 0..16 {
             b(t, 32 + i, 63 - i, 63 - 4 * brev(4, i), false);
@@ -302,17 +263,17 @@ fn dct<L: Lane>(t: &mut [L], n: u32, r: u32) {
     }
 }
 
-fn adst_in_permute(t: &mut [i32]) {
+fn adst_in_permute(t: &mut [V4]) {
     let n0 = t.len();
-    let mut copy = [0i32; 16];
+    let mut copy = [[0; 4]; 16];
     copy[..n0].copy_from_slice(t);
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[if i & 1 == 1 { i - 1 } else { n0 - i - 1 }];
     }
 }
 
-fn adst_out_permute(t: &mut [i32], n: u32) {
-    let mut copy = [0i32; 16];
+fn adst_out_permute(t: &mut [V4], n: u32) {
+    let mut copy = [[0; 4]; 16];
     copy[..t.len()].copy_from_slice(t);
     for (i, v) in t.iter_mut().enumerate() {
         let a = (i >> 3) & 1;
@@ -321,49 +282,49 @@ fn adst_out_permute(t: &mut [i32], n: u32) {
         let d = (i & 1) ^ ((i >> 1) & 1);
         let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
         *v = if i & 1 == 1 {
-            copy[idx].wrapping_neg()
+            copy[idx].map(i32::wrapping_neg)
         } else {
             copy[idx]
         };
     }
 }
 
-fn adst4(t: &mut [i32]) {
-    const SINPI: [i64; 4] = [1321, 2482, 3344, 3803];
-    let t64: [i64; 4] = [t[0].into(), t[1].into(), t[2].into(), t[3].into()];
-    let mut s = [
-        SINPI[0] * t64[0],
-        SINPI[1] * t64[0],
-        SINPI[2] * t64[1],
-        SINPI[3] * t64[2],
-        SINPI[0] * t64[2],
-        SINPI[1] * t64[3],
-        SINPI[3] * t64[3],
+fn adst4<const WIDE: bool>(t: &mut [V4]) {
+    // From SINPI_1_9..SINPI_4_9: 1321, 2482, 3344, 3803.
+    const MATRIX: [[i32; 4]; 4] = [
+        [1321, 3344, 3803, 2482],
+        [2482, 3344, -1321, -3803],
+        [3344, 0, -3344, 3344],
+        [3803, -3344, 2482, -1321],
     ];
-    let a7 = t64[0] - t64[2];
-    let b7 = a7 + t64[3];
-    s[0] += s[3];
-    s[1] -= s[4];
-    s[3] = s[2];
-    s[2] = SINPI[2] * b7;
-    s[0] += s[5];
-    s[1] -= s[6];
-    let x = [s[0] + s[3], s[1] + s[3], s[2], s[0] + s[1] - s[3]];
-    for (v, x) in t.iter_mut().zip(x) {
-        *v = round2(x, 12) as i32;
+    let [a, b, c, d] = [t[0], t[1], t[2], t[3]];
+    for (v, m) in t.iter_mut().zip(MATRIX) {
+        for k in 0..4 {
+            let products = [(a[k], m[0]), (b[k], m[1]), (c[k], m[2]), (d[k], m[3])];
+            v[k] = if WIDE {
+                let sum: i64 = products
+                    .iter()
+                    .map(|&(v, m)| i64::from(v) * i64::from(m))
+                    .sum();
+                ((sum + 2048) >> 12) as i32
+            } else {
+                let add = |sum: i32, (v, m): (i32, i32)| sum.wrapping_add(v.wrapping_mul(m));
+                round2(products.into_iter().fold(0, add), 12)
+            };
+        }
     }
 }
 
-fn adst8(t: &mut [i32], r: u32) {
+fn adst8<const WIDE: bool>(t: &mut [V4], r: u32) {
     adst_in_permute(t);
     for i in 0..4 {
-        bf(t, 2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
+        bf::<WIDE>(t, 2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
     }
     for i in 0..4 {
         hd(t, i, 4 + i, false, r);
     }
     for i in 0..2 {
-        bf(t, 4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
+        bf::<WIDE>(t, 4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
     }
     for i in 0..2 {
         for j in 0..2 {
@@ -371,22 +332,22 @@ fn adst8(t: &mut [i32], r: u32) {
         }
     }
     for i in 0..2 {
-        bf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
+        bf::<WIDE>(t, 2 + 4 * i, 3 + 4 * i, 32, true);
     }
     adst_out_permute(t, 3);
 }
 
-fn adst16(t: &mut [i32], r: u32) {
+fn adst16<const WIDE: bool>(t: &mut [V4], r: u32) {
     adst_in_permute(t);
     for i in 0..8 {
-        bf(t, 2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
+        bf::<WIDE>(t, 2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
     }
     for i in 0..8 {
         hd(t, i, 8 + i, false, r);
     }
     for i in 0..2 {
-        bf(t, 8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
-        bf(t, 13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
+        bf::<WIDE>(t, 8 + 2 * i, 9 + 2 * i, 56 - 32 * i as i32, true);
+        bf::<WIDE>(t, 13 + 2 * i, 12 + 2 * i, 8 + 32 * i as i32, true);
     }
     for i in 0..4 {
         for j in 0..2 {
@@ -395,7 +356,7 @@ fn adst16(t: &mut [i32], r: u32) {
     }
     for i in 0..2 {
         for j in 0..2 {
-            bf(
+            bf::<WIDE>(
                 t,
                 4 + 8 * j + 3 * i,
                 5 + 8 * j + i,
@@ -410,20 +371,19 @@ fn adst16(t: &mut [i32], r: u32) {
         }
     }
     for i in 0..4 {
-        bf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
+        bf::<WIDE>(t, 2 + 4 * i, 3 + 4 * i, 32, true);
     }
     adst_out_permute(t, 4);
 }
 
-fn identity(t: &mut [i32], n: u32) {
+fn identity<const WIDE: bool>(t: &mut [V4], n: u32) {
     for v in t.iter_mut() {
-        let x = i64::from(*v);
         *v = match n {
-            2 => round2(x * 5793, 12),
-            3 => x * 2,
-            4 => round2(x * 11586, 12),
-            _ => x * 4,
-        } as i32;
+            2 => mul::<WIDE>(*v, 5793, [0; 4], 0),
+            3 => v.map(|v| v.wrapping_mul(2)),
+            4 => mul::<WIDE>(*v, 11586, [0; 4], 0),
+            _ => v.map(|v| v.wrapping_mul(4)),
+        };
     }
 }
 
@@ -449,23 +409,31 @@ enum Kind {
     Identity,
 }
 
-fn transform_1d(t: &mut [i32], kind: Kind, n: u32, r: u32) {
-    match kind {
-        Kind::Dct => dct(t, n, r),
-        Kind::Adst => match n {
-            2 => adst4(t),
-            3 => adst8(t, r),
-            _ => adst16(t, r),
-        },
-        Kind::Identity => identity(t, n),
+fn transform_1d<const WIDE: bool>(t: &mut [V4], kind: Kind, n: u32, r: u32) {
+    match (kind, n) {
+        (Kind::Dct, 2) => dct::<4, WIDE>(t, r),
+        (Kind::Dct, 3) => dct::<8, WIDE>(t, r),
+        (Kind::Dct, 4) => dct::<16, WIDE>(t, r),
+        (Kind::Dct, 5) => dct::<32, WIDE>(t, r),
+        (Kind::Dct, _) => dct::<64, WIDE>(t, r),
+        (Kind::Adst, 2) => adst4::<WIDE>(t),
+        (Kind::Adst, 3) => adst8::<WIDE>(t, r),
+        (Kind::Adst, _) => adst16::<WIDE>(t, r),
+        (Kind::Identity, _) => identity::<WIDE>(t, n),
     }
 }
 
+#[inline(always)]
+fn transpose(m: [V4; 4]) -> [V4; 4] {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+}
+
 /// The 2D inverse transform process: `dequant` holds the `min(32, w)` by `min(32, h)` dequantized
-/// coefficients row by row, the result is the `w` by `h` residual.
+/// coefficients row by row, zero from row `rows` on, the result is the `w` by `h` residual.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inverse_2d_into(
     dequant: &[i32],
+    rows: usize,
     log2w: u32,
     log2h: u32,
     tx_type: u8,
@@ -476,7 +444,6 @@ pub(crate) fn inverse_2d_into(
 ) {
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let tw = w.min(32);
-    let (row_shift, col_shift) = if lossless { (0, 0) } else { (row_shift, 4) };
     let row_range = bit_depth + 8;
     let col_range = (bit_depth + 6).max(16);
     let row_kind = match tx_type {
@@ -490,87 +457,57 @@ pub(crate) fn inverse_2d_into(
         _ => Kind::Identity,
     };
     let residual = &mut residual[..w * h];
-    residual.fill(0);
-    let mut t = [0i32; 64];
-    let (lo, hi) = (-(1i32 << (col_range - 1)), (1i32 << (col_range - 1)) - 1);
-    let rect_scale = log2w.abs_diff(log2h) == 1;
-    for i in 0..h.min(32) {
-        let row = &mut t[..w];
-        let src_row = &dequant[i * tw..];
-        let mut all_zero = true;
-        for (j, v) in row[..tw].iter_mut().enumerate() {
-            let x = src_row[j];
-            *v = x;
-            if x != 0 {
-                all_zero = false;
-            }
-        }
-        if w > tw {
-            row[tw..].fill(0);
-        }
-        if all_zero {
-            continue;
-        }
-        if rect_scale {
-            for v in row.iter_mut() {
-                *v = round2(i64::from(*v) * 2896, 12) as i32;
-            }
-        }
-        if lossless {
+    if lossless {
+        let mut t: [i32; 16] = dequant[..16].try_into().unwrap();
+        for row in t.chunks_exact_mut(4) {
             wht(row, 2);
-        } else {
-            transform_1d(row, row_kind, log2w, row_range);
         }
-        let dst_row = &mut residual[i * w..(i + 1) * w];
-        for (j, &v) in row.iter().enumerate() {
-            dst_row[j] = (round2(i64::from(v), row_shift) as i32).clamp(lo, hi);
+        for j in 0..4 {
+            let mut col = [t[j], t[4 + j], t[8 + j], t[12 + j]];
+            wht(&mut col, 0);
+            for (i, v) in col.into_iter().enumerate() {
+                residual[i * 4 + j] = v;
+            }
+        }
+        return;
+    }
+    let mut t = [[0; 4]; 64];
+    let (lo, hi) = (-(1i32 << (col_range - 1)), (1i32 << (col_range - 1)) - 1);
+    let rows = rows.next_multiple_of(4);
+    for i in (0..rows).step_by(4) {
+        for j in (0..tw).step_by(4) {
+            let m = std::array::from_fn(|k| dequant[(i + k) * tw + j..][..4].try_into().unwrap());
+            t[j..j + 4].copy_from_slice(&transpose(m));
+        }
+        t[tw..w].fill([0; 4]);
+        if log2w.abs_diff(log2h) == 1 {
+            for v in &mut t[..tw] {
+                *v = mul::<true>(*v, 2896, [0; 4], 0);
+            }
+        }
+        if bit_depth > 10 {
+            transform_1d::<true>(&mut t[..w], row_kind, log2w, row_range);
+        } else {
+            transform_1d::<false>(&mut t[..w], row_kind, log2w, row_range);
+        }
+        for j in (0..w).step_by(4) {
+            let m = transpose([t[j], t[j + 1], t[j + 2], t[j + 3]]);
+            for (k, row) in m.into_iter().enumerate() {
+                let row = row.map(|v| round2(v, row_shift).clamp(lo, hi));
+                residual[(i + k) * w + j..][..4].copy_from_slice(&row);
+            }
         }
     }
-    if col_kind == Kind::Dct && !lossless {
-        let mut col_x4: [V4; 64] = [[0; 4]; 64];
-        for j in (0..w).step_by(4) {
-            let col = &mut col_x4[..h];
-            let mut all_zero = true;
-            for (i, dst) in col.iter_mut().enumerate() {
-                let v: V4 = residual[i * w + j..][..4].try_into().unwrap();
-                *dst = v;
-                if (v[0] | v[1] | v[2] | v[3]) != 0 {
-                    all_zero = false;
-                }
-            }
-            if all_zero {
-                continue;
-            }
-            dct(col, log2h, col_range);
-            for (i, v) in col.iter().enumerate() {
-                let dst = &mut residual[i * w + j..][..4];
-                for k in 0..4 {
-                    dst[k] = round2(i64::from(v[k]), col_shift) as i32;
-                }
-            }
+    for j in (0..w).step_by(4) {
+        let col = &mut t[..h];
+        let (top, rest) = col.split_at_mut(rows);
+        for (v, row) in top.iter_mut().zip(residual.chunks_exact(w)) {
+            *v = row[j..j + 4].try_into().unwrap();
         }
-    } else {
-        for j in 0..w {
-            let col = &mut t[..h];
-            let mut all_zero = true;
-            for (i, v) in col.iter_mut().enumerate() {
-                let x = residual[i * w + j];
-                *v = x;
-                if x != 0 {
-                    all_zero = false;
-                }
-            }
-            if all_zero {
-                continue;
-            }
-            if lossless {
-                wht(col, 0);
-            } else {
-                transform_1d(col, col_kind, log2h, col_range);
-            }
-            for (i, &v) in col.iter().enumerate() {
-                residual[i * w + j] = round2(i64::from(v), col_shift) as i32;
-            }
+        rest.fill([0; 4]);
+        transform_1d::<false>(col, col_kind, log2h, col_range);
+        for (v, row) in col.iter().zip(residual.chunks_exact_mut(w)) {
+            row[j..j + 4].copy_from_slice(&v.map(|v| round2(v, 4)));
         }
     }
 }
@@ -589,6 +526,7 @@ pub(crate) fn inverse_2d(
     let mut residual = vec![0i32; w * h];
     inverse_2d_into(
         dequant,
+        h.min(32),
         log2w,
         log2h,
         tx_type,
@@ -636,10 +574,10 @@ mod tests {
             let input: Vec<i32> = (0..len)
                 .map(|i| ((i * 37 + 11) % 200) as i32 * 8 - 800)
                 .collect();
-            let mut t = input.clone();
-            dct(&mut t, n, 24);
+            let mut t: Vec<V4> = input.iter().map(|&v| [v; 4]).collect();
+            transform_1d::<true>(&mut t, Kind::Dct, n, 24);
             let expected = reference_idct(&input.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
-            for (i, (&got, want)) in t.iter().zip(expected).enumerate() {
+            for (i, (&[got, ..], want)) in t.iter().zip(expected).enumerate() {
                 // Each of the n stages rounds once.
                 assert!(
                     (f64::from(got) - want).abs() <= f64::from(n),
@@ -653,9 +591,9 @@ mod tests {
     fn adst4_matches_the_continuous_transform() {
         // AV1's ADST4 is the DST-VII: out[x] = Σ in[k]·sin(π(2x+1)(k+1)/9)·√(4/9)·√2 / √2.
         let input = [400, -300, 200, -100];
-        let mut t = input;
-        adst4(&mut t);
-        for (x, &got) in t.iter().enumerate() {
+        let mut t = input.map(|v| [v; 4]);
+        adst4::<false>(&mut t);
+        for (x, &[got, ..]) in t.iter().enumerate() {
             let want: f64 = input
                 .iter()
                 .enumerate()
@@ -680,10 +618,10 @@ mod tests {
         for n in 3..=4u32 {
             let len = 1usize << n;
             for k in 0..len {
-                let mut t = vec![0; len];
-                t[k] = 4096;
-                adst_in_out(&mut t, n);
-                let energy: f64 = t.iter().map(|&v| f64::from(v).powi(2)).sum();
+                let mut t = vec![[0; 4]; len];
+                t[k] = [4096; 4];
+                transform_1d::<true>(&mut t, Kind::Adst, n, 24);
+                let energy: f64 = t.iter().map(|v| f64::from(v[0]).powi(2)).sum();
                 let want = 4096f64.powi(2) * len as f64 / 2.0;
                 assert!(
                     (energy / want - 1.0).abs() < 0.01,
@@ -691,10 +629,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn adst_in_out(t: &mut [i32], n: u32) {
-        if n == 3 { adst8(t, 24) } else { adst16(t, 24) }
     }
 
     #[test]
