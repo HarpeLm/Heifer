@@ -636,7 +636,35 @@ impl TileDecoder<'_, '_> {
             };
         }
         let diff = self.read_mv(MV_INTRABC_CONTEXT)?;
-        Ok([pred[0] + diff[0], pred[1] + diff[1]])
+        let mv = [pred[0] + diff[0], pred[1] + diff[1]];
+        // §6.10.25: the block must come from the same tile. Chroma of 4-wide blocks starts 4
+        // luma samples before.
+        let inside = |mv: i32, at: usize, len: usize, range: std::ops::Range<usize>, sub: usize| {
+            let before = if self.b.has_chroma && sub == 1 && len == 1 {
+                1
+            } else {
+                0
+            };
+            let start = (at - before) as i32 * 32 + mv;
+            start >= range.start as i32 * 32 && (at + len) as i32 * 32 + mv <= range.end as i32 * 32
+        };
+        let b = &self.b;
+        if !inside(
+            mv[0],
+            b.row,
+            b.bh4,
+            self.row_start..self.row_end,
+            self.f.sub_y,
+        ) || !inside(
+            mv[1],
+            b.col,
+            b.bw4,
+            self.col_start..self.col_end,
+            self.f.sub_x,
+        ) {
+            return Err(Error::Invalid("intra block copy from outside the tile"));
+        }
+        Ok(mv)
     }
 
     /// `read_mv()`: the difference to the predicted motion vector.
