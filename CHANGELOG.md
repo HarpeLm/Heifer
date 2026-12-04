@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+The public API is tidied before 1.0.
+
+**Breaking**
+
+- The chroma format is an encoding option: `EncodeOptions::format` and
+  `EncodeOptions::with_format`. The `encode*_with_format` and `encode_with_metadata_and_format`
+  functions and `HeifEncoder::with_format` are removed, and `encode_to_size` no longer takes a
+  format: `encode_rgb8_with_format(w, h, rgb, format, &options)` becomes
+  `encode_rgb8(w, h, rgb, &options.with_format(format))`.
+- `decode_item` takes `&Options` instead of a recursion depth.
+- Items have one path: `heifer::Metadata`, no longer also `heifer::metadata::Metadata`. Only
+  `heifer::image_crate` stays a public module. `APPLE_MAX_HEADROOM` moves to the crate root.
+- The `color` module, which exposes the HEVC decoder's frames, is hidden from the documentation and
+  not covered by SemVer.
+- `heifer_isobmff`'s `Property` and `ColorInfo` are `#[non_exhaustive]`.
+
+**Fixed**
+
+- Encoding an `Image` whose `bit_depth` is not from 1 to 16 is an error: 0 panicked, and larger
+  values were accepted.
+- `Image::to_rgba8` and `Image::to_rgb8` no longer panic on samples too large for `bit_depth`: they
+  give 255.
+
 ## 0.11.0 — 2026-12-03
 
 HDR PQ/HLG tone mapping to sRGB, IPTC writing, grey ICC profiles and a tighter memory bound on
