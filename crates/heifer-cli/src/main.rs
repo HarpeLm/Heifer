@@ -342,7 +342,7 @@ fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
                 .collect_frames()
         }
         _ if heifer::read_sequence(&bytes).ok().flatten().is_some() => {
-            heifer::image_crate::HeifSequenceDecoder::from_bytes(bytes, &heifer::Options::default())
+            heifer::image_crate::HeifSequenceDecoder::from_vec(bytes, &heifer::Options::default())
                 .map_err(|e| e.to_string())?
                 .into_frames()
                 .collect_frames()
@@ -982,7 +982,7 @@ fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Resu
     let start = Instant::now();
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let decoder =
-        heifer::image_crate::HeifSequenceDecoder::from_bytes(bytes, &heifer::Options::default())
+        heifer::image_crate::HeifSequenceDecoder::from_vec(bytes, &heifer::Options::default())
             .map_err(|e| e.to_string())?;
     let count = decoder.len();
     let frames = decoder.into_frames();
