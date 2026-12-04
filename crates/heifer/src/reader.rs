@@ -7,10 +7,10 @@
 //! and decoded by the same code as [`decode_with_options`](crate::decode_with_options), so the
 //! output is identical.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
-use heifer_isobmff::boxes::{ConstructionMethod, Property};
+use heifer_isobmff::boxes::{ConstructionMethod, ItemReference, Property};
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
@@ -177,7 +177,7 @@ enum Need {
 struct Loaded {
     buffer: Vec<u8>,
     /// New extents of the items read from the file; other file-stored items are dropped.
-    locations: Vec<(ItemId, Vec<heifer_isobmff::boxes::Extent>)>,
+    locations: HashMap<ItemId, Vec<heifer_isobmff::boxes::Extent>>,
 }
 
 impl Loaded {
@@ -202,13 +202,13 @@ impl Loaded {
         if plan.is_empty() {
             return Ok(Self {
                 buffer: head,
-                locations: Vec::new(),
+                locations: HashMap::new(),
             });
         }
 
         // Read their extents, in file order, into the data of an `mdat` box.
         let mut data = Vec::new();
-        let mut moved = Vec::new();
+        let mut moved = HashMap::new();
         for (id, src_extents) in plan {
             let mut extents = Vec::with_capacity(src_extents.len());
             for e in src_extents {
@@ -241,7 +241,7 @@ impl Loaded {
                     index: e.index,
                 });
             }
-            moved.push((*id, extents));
+            moved.insert(*id, extents);
         }
 
         // `mdat` header: 16 bytes with a 64-bit size, so any data size fits.
@@ -251,7 +251,7 @@ impl Loaded {
         buffer.extend_from_slice(b"mdat");
         buffer.extend_from_slice(&(16 + data.len() as u64).to_be_bytes());
         buffer.extend_from_slice(&data);
-        for (_, extents) in &mut moved {
+        for extents in moved.values_mut() {
             for e in extents {
                 e.offset += base;
             }
@@ -273,8 +273,8 @@ impl Loaded {
             if loc.construction_method != ConstructionMethod::File {
                 continue;
             }
-            match self.locations.iter().find(|(id, _)| *id == item.id) {
-                Some((_, extents)) => loc.extents = extents.clone(),
+            match self.locations.get(&item.id) {
+                Some(extents) => loc.extents = extents.clone(),
                 None => item.location = None,
             }
         }
@@ -333,101 +333,91 @@ fn top_level_boxes<R: Read + Seek>(
 }
 
 /// The items a call needs: for an image, the primary item and, transitively, its derived
-/// image inputs (`dimg`), the items its data is built from (`iloc`) and its auxiliary planes
-/// (`auxl`); for metadata, the items describing the primary image (`cdsc`). Both include the
-/// metadata items, which decoding may read.
+/// image inputs (`dimg`) and its auxiliary planes (`auxl`); for metadata, the items describing
+/// the primary image (`cdsc`). All include the items whose data those are built from (`iloc`).
 fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
-    if need == Need::Info {
-        return wanted_info_items(file);
-    }
-    if need == Need::GainMap {
-        return wanted_gain_map_items(file);
-    }
     let primary = file.primary_id;
-    let mut wanted = file.referencing_items(primary, b"cdsc");
-    // A grid's metadata can describe its first tile instead.
-    for &tile in file.referenced_items(primary, b"dimg") {
-        wanted.extend(file.referencing_items(tile, b"cdsc"));
+    // A set, not `Vec::contains`: thousands of items made this quadratic.
+    let mut wanted = HashSet::new();
+    let mut links = Links::new();
+    for reference in &file.references {
+        links.entry(reference.from).or_default().push(reference);
     }
-    if need == Need::PrimaryImage {
-        // Sets, not `Vec::contains`: thousands of items made this quadratic.
-        let mut seen: HashSet<ItemId> = wanted.iter().copied().collect();
-        let mut queued = HashSet::from([primary]);
-        let mut pending = vec![primary];
+    match need {
+        // Only the descriptors of derived images: no pixel data.
+        Need::Info => {
+            add_image_items(file, &links, primary, true, &mut wanted);
+            wanted.retain(|&id| {
+                file.item(id)
+                    .is_ok_and(|item| matches!(&item.item_type.0, b"grid" | b"iovl"))
+            });
+        }
+        Need::GainMap => add_gain_map_items(file, &links, &mut wanted),
+        Need::Metadata => add_metadata_items(file, primary, &mut wanted),
+        Need::PrimaryImage => {
+            add_image_items(file, &links, primary, true, &mut wanted);
+            add_metadata_items(file, primary, &mut wanted);
+        }
+    }
+    let mut pending: Vec<ItemId> = wanted.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        for source in linked(&links, id, &[b"iloc"]) {
+            if wanted.insert(source) {
+                pending.push(source);
+            }
+        }
+    }
+    let mut wanted: Vec<ItemId> = wanted.into_iter().collect();
+    wanted.sort_unstable();
+    wanted
+}
+
+/// The metadata items of an image. A grid's metadata can describe its first tile instead.
+fn add_metadata_items(file: &HeifFile<'_>, image: ItemId, wanted: &mut HashSet<ItemId>) {
+    wanted.extend(file.referencing_items(image, b"cdsc"));
+    if let Some(&first) = file.referenced_items(image, b"dimg").first() {
+        wanted.extend(file.referencing_items(first, b"cdsc"));
+    }
+}
+
+/// The references of a file, by the item they start from.
+type Links<'a> = HashMap<ItemId, Vec<&'a ItemReference>>;
+
+/// Items that `from` refers to with one of the given reference types.
+fn linked<'a>(
+    links: &'a Links<'_>,
+    from: ItemId,
+    types: &'a [&[u8; 4]],
+) -> impl Iterator<Item = ItemId> + 'a {
+    let references = links.get(&from).into_iter().flatten();
+    references
+        .filter(|r| types.contains(&&r.ref_type.0))
+        .flat_map(|r| r.to.iter().copied())
+}
+
+/// An image and, transitively, its inputs (`dimg`, `pred`) and with `planes` its auxiliary ones.
+fn add_image_items(
+    file: &HeifFile<'_>,
+    links: &Links<'_>,
+    root: ItemId,
+    planes: bool,
+    wanted: &mut HashSet<ItemId>,
+) {
+    let mut pending = vec![root];
+    // Planes refer to their image, so each pass reads all references. Deeper ones do not decode.
+    for _ in 0..=MAX_DEPTH + 1 {
         while let Some(id) = pending.pop() {
-            if seen.contains(&id) && id != primary {
-                continue;
-            }
-            if seen.insert(id) {
-                wanted.push(id);
-            }
-            for next in file
-                .referenced_items(id, b"dimg")
-                .iter()
-                .chain(file.referenced_items(id, b"iloc"))
-                .chain(file.referenced_items(id, b"pred"))
-                .copied()
-                .chain(file.referencing_items(id, b"auxl"))
-            {
-                if !seen.contains(&next) && queued.insert(next) {
-                    pending.push(next);
-                }
+            if wanted.insert(id) {
+                pending.extend(linked(links, id, &[b"dimg", b"pred"]));
             }
         }
-    }
-    wanted.sort_unstable();
-    wanted.dedup();
-    wanted
-}
-
-/// Items needed for `read_info_reader`: only `grid` and `iovl` descriptor items along `iden`
-/// chains, plus any `iloc` construction items they depend on. Tiles and pixel payloads are skipped.
-fn wanted_info_items(file: &HeifFile<'_>) -> Vec<ItemId> {
-    let mut wanted = Vec::new();
-    let mut pending = vec![(file.primary_id, 0u32)];
-    let mut visited = HashSet::new();
-    while let Some((id, depth)) = pending.pop() {
-        if depth > MAX_DEPTH || !visited.insert(id) {
-            continue;
-        }
-        let Ok(item) = file.item(id) else {
-            continue;
-        };
-        match &item.item_type.0 {
-            b"grid" | b"iovl" => {
-                add_iloc_dependencies(file, id, &mut wanted);
-                if item.item_type.0 == *b"grid" {
-                    if let Some(&first) = file.referenced_items(id, b"dimg").first() {
-                        pending.push((first, depth + 1));
-                    }
-                } else {
-                    for &input in file.referenced_items(id, b"dimg") {
-                        pending.push((input, depth + 1));
-                    }
-                }
-            }
-            b"iden" => {
-                for &src in file.referenced_items(id, b"dimg") {
-                    pending.push((src, depth + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    wanted.sort_unstable();
-    wanted.dedup();
-    wanted
-}
-
-fn add_iloc_dependencies(file: &HeifFile<'_>, root: ItemId, wanted: &mut Vec<ItemId>) {
-    let mut stack = vec![(root, 0u32)];
-    while let Some((id, depth)) = stack.pop() {
-        if depth > MAX_DEPTH || wanted.contains(&id) {
-            continue;
-        }
-        wanted.push(id);
-        for &dep in file.referenced_items(id, b"iloc") {
-            stack.push((dep, depth + 1));
+        if planes {
+            let auxiliary = file.references.iter().filter(|r| {
+                r.ref_type.0 == *b"auxl"
+                    && !wanted.contains(&r.from)
+                    && r.to.iter().any(|id| wanted.contains(id))
+            });
+            pending.extend(auxiliary.map(|r| r.from));
         }
     }
 }
@@ -435,8 +425,7 @@ fn add_iloc_dependencies(file: &HeifFile<'_>, root: ItemId, wanted: &mut Vec<Ite
 /// Items needed for `read_gain_map_reader`: the ISO 21496-1 `tmap` item and its gain-map image
 /// (without the primary base image), or the Apple `hdrgainmap` auxiliary item plus its XMP and
 /// the primary image's EXIF metadata.
-fn wanted_gain_map_items(file: &HeifFile<'_>) -> Vec<ItemId> {
-    let mut wanted = Vec::new();
+fn add_gain_map_items(file: &HeifFile<'_>, links: &Links<'_>, wanted: &mut HashSet<ItemId>) {
     let primary = file.primary_id;
 
     // ISO 21496-1 `tmap` item (preferred when present).
@@ -447,9 +436,9 @@ fn wanted_gain_map_items(file: &HeifFile<'_>) -> Vec<ItemId> {
         .find(|item| file.referenced_items(item.id, b"dimg").first() == Some(&primary))
         .or_else(|| file.items.iter().find(|item| item.item_type.0 == *b"tmap"));
     if let Some(tone_map) = tone_map {
-        add_iloc_dependencies(file, tone_map.id, &mut wanted);
+        wanted.insert(tone_map.id);
         if let [_, map] = file.referenced_items(tone_map.id, b"dimg") {
-            add_image_item_tree(file, *map, &mut wanted);
+            add_image_items(file, links, *map, false, wanted);
         }
     }
 
@@ -459,38 +448,70 @@ fn wanted_gain_map_items(file: &HeifFile<'_>) -> Vec<ItemId> {
             props.any(|p| matches!(p, Property::AuxiliaryType(t) if t == APPLE_GAIN_MAP))
         });
         if is_gain_map {
-            add_image_item_tree(file, aux, &mut wanted);
-            wanted.extend(file.referencing_items(aux, b"cdsc"));
-            wanted.extend(file.referencing_items(primary, b"cdsc"));
-            for &tile in file.referenced_items(primary, b"dimg") {
-                wanted.extend(file.referencing_items(tile, b"cdsc"));
-            }
+            add_image_items(file, links, aux, false, wanted);
+            add_metadata_items(file, aux, wanted);
+            add_metadata_items(file, primary, wanted);
             break;
         }
     }
-
-    wanted.sort_unstable();
-    wanted.dedup();
-    wanted
 }
 
-fn add_image_item_tree(file: &HeifFile<'_>, root: ItemId, wanted: &mut Vec<ItemId>) {
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if wanted.contains(&id) {
-            continue;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heifer_isobmff::boxes::HevcConfig;
+    use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+
+    fn tile(writer: &mut HeifWriter) -> ItemId {
+        let config = HevcConfig {
+            profile_idc: 1,
+            level_idc: 90,
+            chroma_format: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            nal_length_size: 4,
+            nal_units: Vec::new(),
+        };
+        writer.add_image(&ImageSpec::new(8, 8, config, &[vec![1; 9]]))
+    }
+
+    /// Found by review: metadata built from other items (`iloc` references), and the XMP of a
+    /// gain map grid attached to its first tile, were not read.
+    #[test]
+    fn wanted_items_include_indirect_ones() {
+        let mut writer = HeifWriter::new();
+        let image = tile(&mut writer);
+        let xmp = writer.add_xmp(image, b"xmp");
+        let (part, inner) = (tile(&mut writer), tile(&mut writer));
+        writer.add_reference(*b"iloc", xmp, &[part]);
+        writer.add_reference(*b"iloc", part, &[inner]);
+        let map_tile = tile(&mut writer);
+        let map_xmp = writer.add_xmp(map_tile, b"HDRGainMapVersion");
+        let map = writer.add_grid(1, 1, 8, 8, &[map_tile], None, Some(APPLE_GAIN_MAP));
+        writer.add_reference(*b"auxl", map, &[image]);
+        writer.set_primary(image);
+        let data = writer.finish();
+        let file = HeifFile::parse(&data).unwrap();
+        for need in [Need::Metadata, Need::PrimaryImage, Need::GainMap] {
+            let wanted = wanted_items(&file, need);
+            assert!([xmp, part, inner].iter().all(|id| wanted.contains(id)));
         }
-        wanted.push(id);
-        for next in file
-            .referenced_items(id, b"dimg")
-            .iter()
-            .chain(file.referenced_items(id, b"iloc"))
-            .chain(file.referenced_items(id, b"pred"))
-            .copied()
-        {
-            if !wanted.contains(&next) && !pending.contains(&next) {
-                pending.push(next);
-            }
+        assert!(wanted_items(&file, Need::GainMap).contains(&map_xmp));
+    }
+
+    /// Found by review: looking up each item in a list made many items quadratic.
+    #[test]
+    fn many_items_are_fast() {
+        let mut writer = HeifWriter::new();
+        let image = tile(&mut writer);
+        for _ in 0..150_000 {
+            writer.add_exif(image, b"MM");
         }
+        writer.set_primary(image);
+        let data = writer.finish();
+        let start = std::time::Instant::now();
+        let loaded = Loaded::read(std::io::Cursor::new(&data), Need::Metadata).unwrap();
+        assert!(loaded.file().is_ok());
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
