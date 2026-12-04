@@ -18,7 +18,7 @@ Items are ordered by user impact.
 - Decoding: HEVC still images, grids, overlays, alpha planes, depth maps, gain maps, uncompressed
   images (`unci`), image sequences (114 conformance bitstreams match their MD5).
 - Encoding: 4:2:0, 4:2:2, 4:4:4, lossless, alpha, grids, `tmap` gain maps, and `.heics` image
-  sequences (`encode_sequence`, `encode_sequence_with_format`, `encode_sequence_to_size_with_format`).
+  sequences (`encode_sequence`, `encode_sequence_to_size`).
 - Conformance: 66 official still HEVC bitstreams + 114 sequence bitstreams (7115 pictures), no
   unsupported stream.
 
@@ -76,8 +76,8 @@ codec: AVIF, VVC, AVC, JPEG and JPEG 2000 stay out of scope.
 - Decoding: P and B frames (DPB, merge/AMVP, TMVP, bi-prediction, weighted prediction, long-term
   references, explicit RDPCM), display order (`ctts`), auxiliary alpha sequence tracks (`auxl`);
   114 conformance streams (7115 pictures) match their MD5.
-- Encoding: `.heics` sequences (`encode_sequence`, `encode_sequence_with_format`,
-  `encode_sequence_to_size_with_format`), hierarchical B-frames, TMVP, per-slice QP offsets,
+- Encoding: `.heics` sequences (`encode_sequence`, `encode_sequence_to_size`),
+  hierarchical B-frames, TMVP, per-slice QP offsets,
   `ctts` v0 + `edts`/`elst` edit lists (`PTS >= DTS`), alpha auxiliary tracks (`auxi`/`auxl`),
   4:2:2 / 4:4:4 / lossless & 10-bit formats, `EncodeSpeed` (`Fast`/`Medium`/`Slow`), and full
   CLI support (`--speed`, `--keyframe-interval`, `--b-frames`, `--fps`, `frames/*.png out.heics`).
