@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use heifer_hevc_dec::nal::unescape_rbsp;
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::Error;
@@ -98,7 +99,7 @@ fn parse_auxiliary_subtypes(data: &[u8]) -> Option<DepthInfo> {
             // Prefix and suffix SEI NAL units, with a two-byte NAL header.
             if nal.len() > 2
                 && matches!(nal[0] >> 1, 39 | 40)
-                && let Some(info) = parse_sei_messages(&nal[2..])
+                && let Some(info) = parse_sei_messages(&unescape_rbsp(&nal[2..]))
             {
                 return Some(info);
             }
@@ -240,5 +241,38 @@ impl<'a> Bits<'a> {
             2f64.powi(-(30 + mantissa_len as i32)) * mantissa as f64
         };
         Some(if negative { -value } else { value })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found by review: the emulation prevention bytes of the SEI were read as data.
+    #[test]
+    fn emulation_prevention_bytes_are_removed() {
+        // Flags, representation 0, then z_near with 32 mantissa bits at 0, and z_far.
+        let bits = "11001000000111111".to_owned() + &"0".repeat(32) + "0000001000000100000000";
+        let payload: Vec<u8> = bits
+            .as_bytes()
+            .chunks_exact(8)
+            .map(|byte| byte.iter().fold(0, |v, bit| v << 1 | (bit - b'0')))
+            .collect();
+        let expected = parse_depth_representation(&payload);
+        assert!(expected.is_some());
+        let mut nal = vec![39 << 1, 1, 177, payload.len() as u8];
+        let mut zeros = 0;
+        for &byte in &payload {
+            if zeros == 2 && byte <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            nal.push(byte);
+        }
+        assert!(nal.len() > payload.len() + 4);
+        let nal = [&(nal.len() as u32).to_be_bytes(), &nal[..]].concat();
+        let data = [&(nal.len() as u32).to_be_bytes(), &nal[..]].concat();
+        assert_eq!(parse_auxiliary_subtypes(&data), expected);
     }
 }
