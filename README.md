@@ -54,10 +54,10 @@ As a library:
 
 ```toml
 [dependencies]
-heifer = "0.12"
+heifer = "0.13"
 ```
 
-Decoding only: `heifer = { version = "0.12", default-features = false, features = ["heic", "avif"] }`.
+Decoding only: `heifer = { version = "0.13", default-features = false, features = ["heic", "avif"] }`.
 Keep only `"avif"` to leave out all HEVC code.
 
 ## Usage
