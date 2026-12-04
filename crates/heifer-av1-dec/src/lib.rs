@@ -1,18 +1,23 @@
 //! AV1 decoder for AVIF images.
 //!
-//! Spec: AV1 Bitstream & Decoding Process Specification (AOMedia). The bitstream structure is
-//! read by [`obu`] (OBUs), [`sequence`] (the sequence header), [`frame`] (frame headers),
-//! [`tile`] (tiles) and [`symbol`] (the symbol decoder); [`decode`] reconstructs frames, intra
-//! ones on their own with [`decode_frame`] and every frame of a stream, inter frames included,
-//! with a [`Decoder`]. Shown pictures carry their film grain (synthesis of
+//! Spec: AV1 Bitstream & Decoding Process Specification (AOMedia). [`frames`] splits a stream into
+//! coded frames; [`decode_frame`] decodes an intra frame on its own, and a [`Decoder`] every frame
+//! of a stream, inter frames included. Shown pictures carry their film grain (synthesis of
 //! §7.18.3).
 
+// The stable API. The modules hidden below are internal: they stay public because `heifer` and the
+// fuzz targets use them, but they may change in any release (see "Stability" in the README).
 pub mod decode;
 mod film_grain;
+#[doc(hidden)]
 pub mod frame;
+#[doc(hidden)]
 pub mod obu;
+#[doc(hidden)]
 pub mod sequence;
+#[doc(hidden)]
 pub mod symbol;
+#[doc(hidden)]
 pub mod tile;
 
 mod bits;
@@ -24,11 +29,17 @@ mod spec_tables;
 mod transform;
 
 pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame};
+#[doc(hidden)]
 pub use frame::{FrameHeader, FrameType};
+#[doc(hidden)]
 pub use obu::{Obu, ObuType, obus};
+#[doc(hidden)]
 pub use sequence::SequenceHeader;
+#[doc(hidden)]
 pub use symbol::SymbolDecoder;
-pub use tile::{CodedFrame, Tile, frames};
+#[doc(hidden)]
+pub use tile::Tile;
+pub use tile::{CodedFrame, frames};
 
 /// Errors returned while reading an AV1 bitstream.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
