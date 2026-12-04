@@ -1,5 +1,13 @@
 # Changelog
 
+## Next breaking release
+
+**Breaking**
+
+- HEIC decoding is a feature, `heic`, on by default. With `default-features = false`, add
+  `features = ["heic"]` to keep decoding HEIC files: without it, they are `Error::Unsupported`.
+  A build with only `avif` contains no HEVC code.
+
 ## Unreleased
 
 Fixes for 29 defects, most of them found by a review of the whole code.
