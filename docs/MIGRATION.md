@@ -49,16 +49,16 @@ libheif-sys = "1"          # only if referenced directly
 
 # after (full: HEIC/HEIF/AVIF decode + HEIC encode)
 [dependencies]
-heifer = "0.12"
+heifer = "0.13"
 
 # or decode-only (HEIC + AVIF, smaller dependency tree):
-# heifer = { version = "0.12", default-features = false, features = ["heic", "avif"] }
+# heifer = { version = "0.13", default-features = false, features = ["heic", "avif"] }
 
 # or HEIC decode-only (no encoder, no AV1):
-# heifer = { version = "0.12", default-features = false, features = ["heic"] }
+# heifer = { version = "0.13", default-features = false, features = ["heic"] }
 
 # or AVIF decode-only (no HEVC code at all):
-# heifer = { version = "0.12", default-features = false, features = ["avif"] }
+# heifer = { version = "0.13", default-features = false, features = ["avif"] }
 ```
 
 `heifer` needs Rust **1.88** (edition 2024, let chains) and has no non-Rust dependencies. To confirm
