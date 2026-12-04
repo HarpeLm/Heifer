@@ -94,6 +94,16 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!((image.width, image.height), (w, h));
     assert_eq!(image.has_alpha, rgba.chunks_exact(4).any(|p| p[3] != 255));
 
+    // Any metadata, truncated EXIF included, comes back or is an error.
+    let metadata = heifer::Metadata::new()
+        .with_exif(pixels.to_vec())
+        .with_xmp(pixels[1..].to_vec());
+    let tiny = Image::filled(8, 8, 8, [0, 0, 0, 255]);
+    if let Ok(heic) = heifer::encode_with_metadata(&tiny, &metadata, &encode_opts) {
+        let read = heifer::read_metadata(&heic).expect("the encoder's metadata must be read");
+        assert_eq!(read.xmp.unwrap_or_default(), pixels[1..]);
+    }
+
     // Image sequence round trip: B-frames (including hierarchical), TMVP, `ctts`/`elst`, formats,
     // 8/10 bits, optional alpha track, and lossless inter.
     let (sw, sh) = (u32::from(w % 24) + 8, u32::from(h % 24) + 8);
