@@ -471,6 +471,7 @@ impl Av1Config {
 
 /// `colr`: colour information.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColorInfo {
     /// Coded colour parameters (ITU-T H.273 code points).
     Nclx {
@@ -683,6 +684,7 @@ impl UncompressedConfig {
 
 /// An item property, from the `ipco` box.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Property {
     /// `hvcC`: HEVC decoder configuration.
     HevcConfig(HevcConfig),
