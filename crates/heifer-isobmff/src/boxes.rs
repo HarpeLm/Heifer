@@ -14,6 +14,7 @@ fn invalid(box_type: &[u8; 4], reason: &'static str) -> Error {
 
 /// `ftyp`: file type and compatible brands.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileType {
     /// Main brand, e.g. `heic` or `mif1`.
     pub major_brand: FourCC,
@@ -67,6 +68,7 @@ pub fn parse_primary_item(content: &[u8]) -> Result<u32, Error> {
 
 /// One `infe` entry of the `iinf` box.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ItemInfo {
     /// Item ID.
     pub id: u32,
@@ -123,6 +125,7 @@ fn parse_item_info_entry(content: &[u8]) -> Result<ItemInfo, Error> {
 
 /// Where the bytes of an item are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConstructionMethod {
     /// Offsets are relative to the start of the file.
     File,
@@ -146,6 +149,7 @@ pub struct Extent {
 
 /// One entry of the `iloc` box.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ItemLocation {
     /// Item ID.
     pub id: u32,
@@ -253,6 +257,7 @@ pub fn parse_item_locations(content: &[u8]) -> Result<Vec<ItemLocation>, Error> 
 
 /// One reference of the `iref` box: `from` points to each item of `to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ItemReference {
     /// Reference type: `dimg` (derived image), `thmb` (thumbnail), `cdsc` (metadata), `auxl` (auxiliary)...
     pub ref_type: FourCC,
@@ -299,6 +304,7 @@ pub fn parse_item_references(content: &[u8]) -> Result<Vec<ItemReference>, Error
 
 /// One association of the `ipma` box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PropertyAssociation {
     /// 1-based index into the `ipco` property list (0 means "no property").
     pub index: u16,
@@ -349,6 +355,7 @@ pub fn parse_property_associations(
 
 /// `hvcC`: HEVC decoder configuration (ISO/IEC 14496-15 §8.3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HevcConfig {
     /// `general_profile_idc` (1 = Main, 2 = Main 10, 3 = Main Still Picture, 4 = RExt).
     pub profile_idc: u8,
@@ -367,6 +374,26 @@ pub struct HevcConfig {
 }
 
 impl HevcConfig {
+    /// A configuration whose luma and chroma have the same `bit_depth`, with 4-byte NAL unit
+    /// lengths. `nal_units` holds the parameter sets.
+    pub fn new(
+        profile_idc: u8,
+        level_idc: u8,
+        chroma_format: u8,
+        bit_depth: u8,
+        nal_units: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            profile_idc,
+            level_idc,
+            chroma_format,
+            bit_depth_luma: bit_depth,
+            bit_depth_chroma: bit_depth,
+            nal_length_size: 4,
+            nal_units,
+        }
+    }
+
     /// Parses the content of an `hvcC` box.
     pub fn parse(content: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(content);
@@ -490,6 +517,7 @@ pub enum ColorInfo {
 
 /// One component of an uncompressed frame (`uncC`, ISO/IEC 23001-17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UncompressedComponent {
     /// Component index in the frame.
     pub index: u16,
@@ -503,6 +531,7 @@ pub struct UncompressedComponent {
 
 /// One component description of a `cmpd` box (ISO/IEC 23001-17).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ComponentDescription {
     /// Component type code: 0 monochrome, 1 Y, 2 Cb, 3 Cr, 4 red, 5 green, 6 blue, 7 alpha,
     /// 8 depth, 9 disparity, 10 palette, 11 filter array, 12 padded, 13 to 16 CMYK.
@@ -515,6 +544,7 @@ pub struct ComponentDescription {
 ///
 /// The `uncC` components index into this list to say what each coded component holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ComponentDescriptions {
     /// Components, in the order `uncC` indexes them.
     pub components: Vec<ComponentDescription>,
@@ -550,6 +580,7 @@ impl ComponentDescriptions {
 /// Version 0 describes the components explicitly. Version 1 uses a four-character profile code
 /// and leaves `components` empty; heifer only decodes version 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UncompressedConfig {
     /// Box version: 0 for explicit components, 1 for a profile code.
     pub version: u8,
@@ -814,6 +845,7 @@ pub(crate) fn parse_property_container_with_aux_subtypes(
 
 /// Description of a `grid` derived image (stored as the grid item's data).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Grid {
     /// Number of tile rows.
     pub rows: u16,
