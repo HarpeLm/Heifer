@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — 2026-12-04
 
-The public API is tidied before 1.0.
+The public API is tidied before 1.0: most code that decodes, or encodes with the default format, needs
+no change.
 
 **Breaking**
 
@@ -11,6 +12,7 @@ The public API is tidied before 1.0.
   functions and `HeifEncoder::with_format` are removed, and `encode_to_size` no longer takes a
   format: `encode_rgb8_with_format(w, h, rgb, format, &options)` becomes
   `encode_rgb8(w, h, rgb, &options.with_format(format))`.
+- `encode_hdr` and `encode_hdr_with_metadata` follow `EncodeOptions::format`; they always wrote 4:2:0.
 - `decode_item` takes `&Options` instead of a recursion depth.
 - Items have one path: `heifer::Metadata`, no longer also `heifer::metadata::Metadata`. Only
   `heifer::image_crate` stays a public module. `APPLE_MAX_HEADROOM` moves to the crate root.
