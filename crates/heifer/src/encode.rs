@@ -14,8 +14,7 @@
 //! of at most 512×512 pixels are coded as a single picture. The alpha channel, if any sample is
 //! not opaque, is coded as a monochrome auxiliary image.
 //!
-//! [`EncodeFormat`] selects full-resolution chroma (4:4:4) or lossless GBR coding instead; the
-//! functions without a `_with_format` suffix keep writing 4:2:0.
+//! [`EncodeOptions::format`] selects full-resolution chroma (4:4:4) or lossless GBR coding instead.
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -88,6 +87,8 @@ pub struct EncodeOptions {
     pub b_frames: usize,
     /// Speed/compression preset for intra and sequence encoding. Default: [`EncodeSpeed::Medium`].
     pub speed: EncodeSpeed,
+    /// Chroma format and coding mode. Default: [`EncodeFormat::Ycbcr420`].
+    pub format: EncodeFormat,
 }
 
 impl Default for EncodeOptions {
@@ -105,7 +106,7 @@ impl Default for EncodeOptions {
 /// ```
 impl EncodeOptions {
     /// The default options: quality 80, all cores, keyframe every 30 frames, 2 consecutive
-    /// B-frames, medium speed.
+    /// B-frames, medium speed, 4:2:0.
     pub const fn new() -> Self {
         Self {
             quality: 80,
@@ -113,6 +114,7 @@ impl EncodeOptions {
             keyframe_interval: SEQUENCE_KEYFRAME_INTERVAL,
             b_frames: 2,
             speed: EncodeSpeed::Medium,
+            format: EncodeFormat::Ycbcr420,
         }
     }
 
@@ -152,6 +154,14 @@ impl EncodeOptions {
         self.speed = speed;
         self
     }
+
+    /// Sets [`format`](Self::format). With [`EncodeFormat::Lossless`], the decoded pixels are
+    /// exactly the input pixels, alpha included.
+    #[must_use]
+    pub const fn with_format(mut self, format: EncodeFormat) -> Self {
+        self.format = format;
+        self
+    }
 }
 
 impl EncodeOptions {
@@ -187,21 +197,9 @@ pub fn encode_rgba8(
     rgba: &[u8],
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
-    encode_rgba8_with_format(width, height, rgba, EncodeFormat::Ycbcr420, options)
-}
-
-/// Like [`encode_rgba8`], with the chroma format and coding mode of `format`. With
-/// [`EncodeFormat::Lossless`], the decoded pixels are exactly the input pixels, alpha included.
-pub fn encode_rgba8_with_format(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    format: EncodeFormat,
-    options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgba.len(), 4)?;
     let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
-    encode_pixels(width, height, 8, has_alpha, None, format, options, |i| {
+    encode_pixels(width, height, 8, has_alpha, None, options, |i| {
         let p = &rgba[i * 4..i * 4 + 4];
         [p[0], p[1], p[2], p[3]].map(u16::from)
     })
@@ -214,19 +212,8 @@ pub fn encode_rgb8(
     rgb: &[u8],
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
-    encode_rgb8_with_format(width, height, rgb, EncodeFormat::Ycbcr420, options)
-}
-
-/// Like [`encode_rgb8`], with the chroma format and coding mode of `format`.
-pub fn encode_rgb8_with_format(
-    width: u32,
-    height: u32,
-    rgb: &[u8],
-    format: EncodeFormat,
-    options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgb.len(), 3)?;
-    encode_pixels(width, height, 8, false, None, format, options, |i| {
+    encode_pixels(width, height, 8, false, None, options, |i| {
         let p = &rgb[i * 3..i * 3 + 3];
         [p[0], p[1], p[2], 255].map(u16::from)
     })
@@ -236,16 +223,7 @@ pub fn encode_rgb8_with_format(
 /// 8 bits, or in 10 bits (HEVC Main 10) for images of more bits per sample, which keeps smooth
 /// gradients free of banding.
 pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>, Error> {
-    encode_with_format(image, EncodeFormat::Ycbcr420, options)
-}
-
-/// Like [`encode`], with the chroma format and coding mode of `format`.
-pub fn encode_with_format(
-    image: &Image,
-    format: EncodeFormat,
-    options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
-    encode_with_metadata_and_format(image, &Metadata::default(), format, options)
+    encode_with_metadata(image, &Metadata::default(), options)
 }
 
 /// Like [`encode`], also storing EXIF, XMP, IPTC and the ICC profile, e.g. those read by
@@ -265,17 +243,7 @@ pub fn encode_with_metadata(
     metadata: &Metadata,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
-    encode_with_metadata_and_format(image, metadata, EncodeFormat::Ycbcr420, options)
-}
-
-/// Like [`encode_with_metadata`], with the chroma format and coding mode of `format`.
-pub fn encode_with_metadata_and_format(
-    image: &Image,
-    metadata: &Metadata,
-    format: EncodeFormat,
-    options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
-    check_input(image.width, image.height, image.data.len(), 4)?;
+    check_image(image)?;
     let max = u32::from(image.max_value());
     let bit_depth = if image.bit_depth > 8 { 10 } else { 8 };
     let target = (1u32 << bit_depth) - 1;
@@ -286,7 +254,6 @@ pub fn encode_with_metadata_and_format(
         bit_depth,
         image.has_alpha,
         Some(metadata),
-        format,
         options,
         |i| {
             let p = &image.data[i * 4..i * 4 + 4];
@@ -296,7 +263,7 @@ pub fn encode_with_metadata_and_format(
 }
 
 /// Encodes at the highest quality whose file fits in `max_bytes`, like
-/// [`encode_with_metadata_and_format`]; returns the file and the quality used.
+/// [`encode_with_metadata`]; returns the file and the quality used.
 ///
 /// Quality is searched by dichotomy (about six encodes), and every candidate is measured, so the
 /// result never exceeds `max_bytes`. Files usually grow with quality, but not strictly: the
@@ -306,22 +273,20 @@ pub fn encode_with_metadata_and_format(
 pub fn encode_to_size(
     image: &Image,
     metadata: &Metadata,
-    format: EncodeFormat,
     max_bytes: usize,
     options: &EncodeOptions,
 ) -> Result<(Vec<u8>, u8), Error> {
     let encode = |quality: u8| {
-        encode_with_metadata_and_format(
+        encode_with_metadata(
             image,
             metadata,
-            format,
             &EncodeOptions {
                 quality,
                 ..*options
             },
         )
     };
-    if format == EncodeFormat::Lossless {
+    if options.format == EncodeFormat::Lossless {
         let heic = encode(100)?;
         return if heic.len() <= max_bytes {
             Ok((heic, 100))
@@ -343,9 +308,9 @@ const SEQUENCE_TIMESCALE: u32 = 1000;
 /// at 30 frames per second, so that seeking decodes few frames.
 const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 
-/// Encodes an image sequence (a burst or an animation) as a HEIF file in YCbCr 4:2:0:
+/// Encodes an image sequence (a burst or an animation) as a HEIF file:
 /// `frames`, all the same size and bit depth, each shown for the matching entry of `durations`,
-/// in seconds. See [`encode_sequence_with_format`] to choose 4:2:2, 4:4:4 or lossless GBR.
+/// in seconds.
 ///
 /// Every `options.keyframe_interval` frames (default `30`) is a keyframe coded on its own; the
 /// frames between are predicted from nearby references (P-frames and, when
@@ -370,19 +335,10 @@ pub fn encode_sequence(
     durations: &[f64],
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
-    encode_sequence_with_format(frames, durations, EncodeFormat::Ycbcr420, options)
-}
-
-/// Like [`encode_sequence`], with the chroma format and coding mode of `format`.
-pub fn encode_sequence_with_format(
-    frames: &[Image],
-    durations: &[f64],
-    format: EncodeFormat,
-    options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
     let first = frames
         .first()
         .ok_or(Error::Invalid("image sequence without frames"))?;
+    check_image(first)?;
     if durations.len() != frames.len() {
         return Err(Error::Invalid("one duration per frame is needed"));
     }
@@ -432,7 +388,6 @@ pub fn encode_sequence_with_format(
         bit_depth,
         has_alpha,
         None,
-        format,
         options,
         |i| pixel_at(first, i),
     )?;
@@ -440,8 +395,8 @@ pub fn encode_sequence_with_format(
     // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
     let interval = options.sequence_keyframe_interval();
     let b_frames = options.b_frames;
-    let lossless = format == EncodeFormat::Lossless;
-    let chroma_format = match format {
+    let lossless = options.format == EncodeFormat::Lossless;
+    let chroma_format = match options.format {
         EncodeFormat::Ycbcr420 => ChromaFormat::Chroma420,
         EncodeFormat::Ycbcr422 => ChromaFormat::Chroma422,
         EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Chroma444,
@@ -507,7 +462,13 @@ pub fn encode_sequence_with_format(
                 let (c0, c1, c2) = if lossless {
                     gbr_planes(&at, width as usize, height as usize)
                 } else {
-                    ycbcr_planes(&at, width as usize, height as usize, bit_depth, format)
+                    ycbcr_planes(
+                        &at,
+                        width as usize,
+                        height as usize,
+                        bit_depth,
+                        options.format,
+                    )
                 };
                 let planes = Planes16 {
                     y: &c0,
@@ -610,35 +571,17 @@ pub fn encode_sequence_to_size(
     max_bytes: usize,
     options: &EncodeOptions,
 ) -> Result<(Vec<u8>, u8), Error> {
-    encode_sequence_to_size_with_format(
-        frames,
-        durations,
-        EncodeFormat::Ycbcr420,
-        max_bytes,
-        options,
-    )
-}
-
-/// Like [`encode_sequence_to_size`], with the chroma format and coding mode of `format`.
-pub fn encode_sequence_to_size_with_format(
-    frames: &[Image],
-    durations: &[f64],
-    format: EncodeFormat,
-    max_bytes: usize,
-    options: &EncodeOptions,
-) -> Result<(Vec<u8>, u8), Error> {
     let encode = |quality: u8| {
-        encode_sequence_with_format(
+        encode_sequence(
             frames,
             durations,
-            format,
             &EncodeOptions {
                 quality,
                 ..*options
             },
         )
     };
-    if format == EncodeFormat::Lossless {
+    if options.format == EncodeFormat::Lossless {
         let heic = encode(100)?;
         return if heic.len() <= max_bytes {
             Ok((heic, 100))
@@ -769,7 +712,7 @@ pub fn encode_hdr_with_metadata(
     metadata: &Metadata,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
-    check_input(base.width, base.height, base.data.len(), 4)?;
+    check_image(base)?;
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -795,7 +738,6 @@ pub fn encode_hdr_with_metadata(
         bit_depth,
         base.has_alpha,
         Some(metadata),
-        EncodeFormat::Ycbcr420,
         options,
         |i| {
             let p = &base.data[i * 4..i * 4 + 4];
@@ -921,6 +863,13 @@ fn encode_monochrome(
     Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
 }
 
+fn check_image(image: &Image) -> Result<(), Error> {
+    if !(1..=16).contains(&image.bit_depth) {
+        return Err(Error::Invalid("bit depth must be from 1 to 16"));
+    }
+    check_input(image.width, image.height, image.data.len(), 4)
+}
+
 fn check_input(width: u32, height: u32, len: usize, channels: usize) -> Result<(), Error> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 1 << 28 {
         return Err(Error::Invalid("image size is zero or too large"));
@@ -958,7 +907,6 @@ pub(crate) fn encode_pixels(
     bit_depth: u8,
     has_alpha: bool,
     metadata: Option<&Metadata>,
-    format: EncodeFormat,
     options: &EncodeOptions,
     pixel: impl Fn(usize) -> [u16; 4] + Sync,
 ) -> Result<Vec<u8>, Error> {
@@ -970,7 +918,6 @@ pub(crate) fn encode_pixels(
         bit_depth,
         has_alpha,
         metadata,
-        format,
         options,
         pixel,
     )?;
@@ -986,7 +933,6 @@ fn encode_into(
     bit_depth: u8,
     has_alpha: bool,
     metadata: Option<&Metadata>,
-    format: EncodeFormat,
     options: &EncodeOptions,
     pixel: impl Fn(usize) -> [u16; 4] + Sync,
 ) -> Result<ItemId, Error> {
@@ -999,7 +945,7 @@ fn encode_into(
     // With an ICC profile the colour space is the profile's: it is attached to every image
     // item, and no `nclx` is written next to it (as in iPhone photos).
     let icc = metadata.and_then(|m| m.icc_profile.as_deref());
-    let image = encode_image(&source, has_alpha, icc, options, format, writer)?;
+    let image = encode_image(&source, has_alpha, icc, options, options.format, writer)?;
     // A thumbnail, as in iPhone photos: viewers show it without decoding the whole image.
     if width.max(height) > TILE {
         let (tw, th, pixels) = thumbnail(&source);
