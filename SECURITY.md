@@ -30,10 +30,14 @@ In scope:
 - panics, infinite loops, excessive memory or CPU use on a crafted file, despite `Options::max_pixels`;
   what "excessive" means is set by these limits:
   - each decoded image is at most `max_pixels` (default 2^28, about 2 GiB of 16-bit RGBA);
-  - one call decodes at most 4 × `max_pixels` across the inputs of a derived image (grid,
-    overlay, `iden`), visits at most 131,072 of them, and holds at most 4 × `max_pixels`
-    of image-sequence frames waiting for display;
-  - item data read from a file or reader adds up to at most twice the file size.
+  - a derived image (grid, overlay, `iden`) decodes at most 3 × `max_pixels` across its inputs,
+    visits at most 131,072 of them, and reads at most twice the file size (or 64 MiB) of coded
+    data. Its alpha plane and its gain map each have the same limits;
+  - `decode_all` holds at most 3 × `max_pixels` of images and one more, and decodes at most 6 ×;
+  - an AV1 image codes at most 4 times its size, over all its layers;
+  - an image sequence holds at most 4 × `max_pixels` of frames waiting for display, and an edit
+    list makes it decode at most 65,536 frames more than it stores and shows;
+  - the data of one item, read from a file or reader, is at most twice the file size.
 
   Lower `max_pixels` to bound memory for untrusted files.
 - any memory-safety issue (heifer forbids `unsafe` code, so this would most likely be in a dependency or the compiler).
