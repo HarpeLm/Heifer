@@ -16,7 +16,7 @@
 //!
 //! [`EncodeOptions::format`] selects full-resolution chroma (4:4:4) or lossless GBR coding instead.
 //! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
-//! still images in 4:2:0, with alpha).
+//! still images in 4:2:0 or 4:4:4, with alpha).
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -81,7 +81,7 @@ pub enum EncodeCodec {
     /// HEVC: a HEIC file (default).
     #[default]
     Hevc,
-    /// AV1: an AVIF file. Still images only, in YCbCr 4:2:0 for now (requires the
+    /// AV1: an AVIF file. Still images only, in YCbCr 4:2:0 or 4:4:4 for now (requires the
     /// `avif-encoder` feature).
     #[cfg(feature = "avif-encoder")]
     Av1,
@@ -884,7 +884,10 @@ fn encode_monochrome(
 /// Refuses `what` (a feature of HEIC files only) with AV1.
 fn check_still_codec(options: &EncodeOptions, what: &str) -> Result<(), Error> {
     match options.codec {
-        EncodeCodec::Hevc => Ok(()),
+        EncodeCodec::Hevc => {
+            let _ = what; // only read when AV1 is compiled in
+            Ok(())
+        }
         #[cfg(feature = "avif-encoder")]
         EncodeCodec::Av1 => Err(Error::Unsupported(format!("AVIF encoding of {what}"))),
     }
