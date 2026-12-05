@@ -1485,7 +1485,7 @@ fn decode_hvc1<S: Sample>(
         };
         check_size(width, height, max_pixels)?;
         let params = color_params_view(file, id, &view)?;
-        frame_view_to_rgba_sized(&view, params, width, height)
+        frame_view_to_rgba_sized(&view, params, width, height, options.threads())
     };
 
     // Alpha channel: an auxiliary image of type alpha referencing this item.
@@ -1561,7 +1561,7 @@ fn decode_av01<S: Sample>(
     }
     check_size(width, height, max_pixels)?;
     let params = color_params_view(file, id, &view)?;
-    let mut image = frame_view_to_rgba_sized(&view, params, width, height);
+    let mut image = frame_view_to_rgba_sized(&view, params, width, height, options.threads());
     if let Some((aux, alpha)) = pre_decoded_alpha {
         let view = DecodedFrameView::U16(&alpha, alpha.full_window());
         let range = color_params_view(file, aux, &view)?;
