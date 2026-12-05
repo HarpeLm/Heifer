@@ -168,7 +168,7 @@ impl<'a> SymbolDecoder<'a> {
 
 /// The CDF update of `read_symbol()`, branch-free so that it vectorizes.
 #[inline(always)]
-fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
+pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     let n = L - 1;
     let count = cdf[n];
     let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
