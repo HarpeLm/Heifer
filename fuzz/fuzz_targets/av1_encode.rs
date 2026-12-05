@@ -22,7 +22,12 @@ fuzz_target!(|data: &[u8]| {
             })
             .collect()
     };
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let yuv444 = !monochrome && flags & 4 != 0;
+    let (cw, ch) = if yuv444 {
+        (w, h)
+    } else {
+        (w.div_ceil(2), h.div_ceil(2))
+    };
     let (y, u, v) = (plane(w * h, 0), plane(cw * ch, 1), plane(cw * ch, 2));
     let planes = Planes {
         y: &y,
@@ -33,6 +38,8 @@ fuzz_target!(|data: &[u8]| {
         .with_base_q_idx(*q)
         .with_chroma_format(if monochrome {
             ChromaFormat::Monochrome
+        } else if yuv444 {
+            ChromaFormat::Yuv444
         } else {
             ChromaFormat::Yuv420
         });
