@@ -47,6 +47,8 @@
 //!   HEVC code is compiled, and decoding a HEIC file is [`Error::Unsupported`].
 //! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`, and `heic`.
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
+//! - `avif-encoder`: enables AVIF encoding via `heifer_av1_enc`, chosen with
+//!   `EncodeOptions::codec` (still images, 4:2:0, with alpha); implies `encoder` and `avif`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
@@ -101,9 +103,9 @@ mod uncompressed;
 pub use depth::{DepthInfo, DepthRepresentation};
 #[cfg(feature = "encoder")]
 pub use encode::{
-    EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_hdr, encode_hdr_with_metadata,
-    encode_rgb8, encode_rgba8, encode_sequence, encode_sequence_to_size, encode_to_size,
-    encode_with_metadata, fit_to_size,
+    EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_hdr,
+    encode_hdr_with_metadata, encode_rgb8, encode_rgba8, encode_sequence, encode_sequence_to_size,
+    encode_to_size, encode_with_metadata, fit_to_size,
 };
 pub use hdr::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, decode_hdr, decode_hdr_with_options,
@@ -166,6 +168,10 @@ pub enum Error {
     #[cfg(feature = "encoder")]
     #[error("HEVC encoding: {0}")]
     Encode(#[from] heifer_hevc_enc::Error),
+    /// An image could not be encoded as AVIF.
+    #[cfg(feature = "avif-encoder")]
+    #[error("AV1 encoding: {0}")]
+    Av1Encode(#[from] heifer_av1_enc::Error),
     /// The file uses a feature heifer does not support yet.
     #[error("unsupported: {0}")]
     Unsupported(String),
