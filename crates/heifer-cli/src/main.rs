@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use heifer::image_crate::HeifEncoder;
-use heifer::{EncodeFormat, EncodeOptions, EncodeSpeed};
+use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -24,18 +24,19 @@ Usage:
                                                  convert many files
   heifer info <files>...                         show size and metadata
 
-The formats come from the file extensions: heic (or heif, heics), png, jpg, webp, tiff, bmp, gif.
+The formats come from the file extensions: heic (or heif, heics), avif, png, jpg, webp, tiff,
+bmp, gif.
 EXIF and ICC profiles are kept, and photos are written upright.
 
 Options:
-  -q, --quality <0-100>       quality of HEIC and JPEG output (default: 80 for HEIC, 90 for JPEG)
+  -q, --quality <0-100>       quality of HEIC, AVIF and JPEG output (default: 80, 90 for JPEG)
       --format <mode>         HEIC/HEICS coding: 420 (default), 422, 444 or lossless
       --lossless              same as --format lossless
       --speed <preset>        HEIC/HEICS speed preset: fast, medium (default) or slow
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
       --fps <n>               frame rate for .heics sequences from still images (default: 25)
-  -s, --max-size <size>       HEIC/HEICS no larger than this (e.g. 500K, 2M): chooses quality
+  -s, --max-size <size>       HEIC/HEICS/AVIF no larger than this (e.g. 500K, 2M): chooses quality
       --aux                   also write every auxiliary image as PNG
       --depth                 also write the depth map as PNG
       --gain-map              also write the HDR gain map as PNG
@@ -63,6 +64,7 @@ Examples:
   heifer animation.gif animation.heics -q 70 --b-frames 3
   heifer screenshot.png screenshot.heic -q 70
   heifer screenshot.png screenshot.heic --lossless
+  heifer photo.png photo.avif -q 70
   heifer info IMG_1234.heic";
 
 /// What the command line asks for.
@@ -494,6 +496,13 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
     Ok(())
 }
 
+/// An `.avif` output, written with the AV1 encoder.
+fn is_avif(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+}
+
 fn is_heif(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -538,8 +547,8 @@ fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
         return Err("--speed only applies to HEIC/HEICS output".into());
     }
     if args.max_size.is_some() {
-        if !is_heif(output) {
-            return Err("--max-size only applies to HEIC/HEICS output".into());
+        if !is_heif(output) && !is_avif(output) {
+            return Err("--max-size only applies to HEIC/HEICS/AVIF output".into());
         }
         if args.quality.is_some() {
             return Err("--max-size chooses the quality: do not give -q as well".into());
@@ -586,7 +595,7 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     let mut writer = std::io::BufWriter::new(file);
 
     // Encoders that keep the metadata, for the formats that store it; others through `image`.
-    let format = if is_heif(output) {
+    let format = if is_heif(output) || is_avif(output) {
         None
     } else {
         Some(
@@ -594,13 +603,18 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
                 .map_err(|_| format!("unknown output format for {}", output.display()))?,
         )
     };
+    let codec = if is_avif(output) {
+        EncodeCodec::Av1
+    } else {
+        EncodeCodec::Hevc
+    };
     let mut fitted_quality = None;
     let result = match format {
         None if args.max_size.is_some() => {
             let max = args.max_size.expect("checked");
             let encode = |quality: u8| -> Result<Vec<u8>, String> {
                 let mut bytes = Vec::new();
-                let options = encode_options(args, quality);
+                let options = encode_options(args, quality).with_codec(codec);
                 write(
                     HeifEncoder::with_options(&mut bytes, options),
                     &image,
@@ -621,7 +635,7 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             }
         }
         None => {
-            let options = encode_options(args, args.quality.unwrap_or(80));
+            let options = encode_options(args, args.quality.unwrap_or(80)).with_codec(codec);
             write(
                 HeifEncoder::with_options(&mut writer, options),
                 &image,
@@ -1519,6 +1533,32 @@ mod tests {
             error.contains("only be extracted from HEIC/HEIF"),
             "{error}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn avif_output_uses_the_av1_encoder() {
+        let dir = temp_dir("avif");
+        let input = dir.join("in.png");
+        let mut png = image::RgbaImage::new(40, 30);
+        for (x, y, p) in png.enumerate_pixels_mut() {
+            *p = image::Rgba([
+                (x * 6) as u8,
+                (y * 8) as u8,
+                90,
+                if x < 20 { 255 } else { 128 },
+            ]);
+        }
+        png.save(&input).unwrap();
+        let output = dir.join("out.avif");
+        let args = parse("in.png out.avif -q 90").unwrap().unwrap();
+        convert(&input, &output, &args).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        assert_eq!(&bytes[8..12], b"avif");
+        let image = heifer::decode(&bytes).unwrap();
+        assert_eq!((image.width, image.height, image.has_alpha), (40, 30, true));
+        let args = parse("in.png out2.avif --format 444").unwrap().unwrap();
+        assert!(convert(&input, &dir.join("out2.avif"), &args).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
