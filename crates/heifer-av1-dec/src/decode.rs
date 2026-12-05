@@ -2910,8 +2910,11 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 let start = out.idx(x, y + i);
                 let row = &mut out.data[start..][..w];
                 let res_row = &res[i * w..(i + 1) * w];
-                for j in 0..w {
-                    row[j] = (i32::from(row[j]) + res_row[j]).clamp(0, max) as u16;
+                // By 4, the smallest width, so that small blocks are vectorized too.
+                for (px, r) in row.chunks_exact_mut(4).zip(res_row.chunks_exact(4)) {
+                    for k in 0..4 {
+                        px[k] = (i32::from(px[k]) + r[k]).clamp(0, max) as u16;
+                    }
                 }
             }
         } else {
