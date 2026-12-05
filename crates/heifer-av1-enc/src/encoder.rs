@@ -16,6 +16,8 @@ pub enum ChromaFormat {
     /// Chroma at half width and half height (profile 0).
     #[default]
     Yuv420,
+    /// Chroma at full resolution (profile 1).
+    Yuv444,
 }
 
 impl ChromaFormat {
@@ -23,6 +25,15 @@ impl ChromaFormat {
     const fn subsampling(self) -> (bool, bool) {
         match self {
             Self::Monochrome | Self::Yuv420 => (true, true),
+            Self::Yuv444 => (false, false),
+        }
+    }
+
+    /// `seq_profile`: 1 (High) for 4:4:4, else 0 (Main).
+    const fn profile(self) -> u8 {
+        match self {
+            Self::Yuv444 => 1,
+            Self::Monochrome | Self::Yuv420 => 0,
         }
     }
 }
@@ -194,7 +205,7 @@ pub(crate) fn encode_tiled(
         }
     }
     let seq = Sequence {
-        profile: 0,
+        profile: config.chroma_format.profile(),
         level_idx: level_idx(width, height),
         width,
         height,
@@ -323,21 +334,31 @@ mod tests {
 
     #[test]
     fn decoder_reproduces_the_reconstruction() {
-        // (width, height, bit depth, monochrome, tiles wanted).
+        use ChromaFormat::{Monochrome, Yuv420, Yuv444};
+        // (width, height, bit depth, chroma format, tiles wanted).
         let cases = [
-            (64usize, 64usize, 8, false, 1),
-            (65, 33, 8, false, 1),
-            (8, 8, 10, false, 1),
-            (130, 70, 10, false, 1),
-            (1, 1, 8, true, 1),
-            (77, 45, 8, true, 1),
-            (200, 130, 8, false, 4),
-            (300, 70, 10, false, 3),
-            (4160, 16, 8, false, 1), // 65 superblocks wide: two tile columns needed
+            (64usize, 64usize, 8, Yuv420, 1),
+            (65, 33, 8, Yuv420, 1),
+            (8, 8, 10, Yuv420, 1),
+            (130, 70, 10, Yuv420, 1),
+            (1, 1, 8, Monochrome, 1),
+            (77, 45, 8, Monochrome, 1),
+            (200, 130, 8, Yuv420, 4),
+            (300, 70, 10, Yuv420, 3),
+            (4160, 16, 8, Yuv420, 1), // 65 superblocks wide: two tile columns needed
+            (1, 1, 8, Yuv444, 1),
+            (77, 45, 8, Yuv444, 1),
+            (130, 70, 10, Yuv444, 1),
+            (200, 130, 8, Yuv444, 4),
         ];
-        for (w, h, bit_depth, monochrome, tiles) in cases {
+        for (w, h, bit_depth, format, tiles) in cases {
+            let monochrome = format == Monochrome;
             for q in [1u8, 40, 120, 255] {
-                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let (cw, ch) = if format == Yuv444 {
+                    (w, h)
+                } else {
+                    (w.div_ceil(2), h.div_ceil(2))
+                };
                 let scale = |p: Vec<u16>| -> Vec<u16> {
                     p.into_iter().map(|v| v << (bit_depth - 8)).collect()
                 };
@@ -351,11 +372,7 @@ mod tests {
                 };
                 let config = EncoderConfig::default()
                     .with_base_q_idx(q)
-                    .with_chroma_format(if monochrome {
-                        ChromaFormat::Monochrome
-                    } else {
-                        ChromaFormat::Yuv420
-                    });
+                    .with_chroma_format(format);
                 let image = encode_tiled(w as u32, h as u32, planes, &config, tiles).unwrap();
                 let frames = heifer_av1_dec::frames(&image.data, &image.sequence_header).unwrap();
                 let header = &frames[0].header.tile_info;
