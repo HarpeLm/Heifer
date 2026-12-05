@@ -81,11 +81,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "heifer-av1-enc"
+version = "1.0.0"
+dependencies = [
+ "heifer-av1-dec",
+ "thiserror",
+]
+
+[[package]]
 name = "heifer-fuzz"
 version = "0.0.0"
 dependencies = [
  "heifer",
  "heifer-av1-dec",
+ "heifer-av1-enc",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
