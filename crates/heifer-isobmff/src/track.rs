@@ -5,7 +5,7 @@
 //! decode without the others). Every count comes from the file and is checked against the size
 //! of its box before anything is allocated.
 
-use crate::boxes::HevcConfig;
+use crate::boxes::{Av1Config, HevcConfig};
 use crate::header::BoxIter;
 use crate::reader::Reader;
 use crate::{Error, FourCC};
@@ -56,10 +56,12 @@ pub struct Track {
     pub height: u32,
     /// Time units per second of sample durations (`mdhd`).
     pub timescale: u32,
-    /// Coding of the samples: the sample entry type, e.g. `hvc1`.
+    /// Coding of the samples: the sample entry type, e.g. `hvc1` or `av01`.
     pub coding: FourCC,
     /// HEVC configuration of the samples, for `hvc1`/`hev1` sample entries.
     pub hevc_config: Option<HevcConfig>,
+    /// AV1 configuration of the samples, for `av01` sample entries.
+    pub av1_config: Option<Av1Config>,
     /// Auxiliary track type (`auxi`), e.g. `urn:mpeg:hevc:2015:auxid:1` (alpha).
     pub auxiliary_type: Option<String>,
     /// The samples, in decoding order.
@@ -374,17 +376,22 @@ fn parse_track(
     let entries = r.rest();
     let mut coding = FourCC(*b"    ");
     let mut hevc_config = None;
+    let mut av1_config = None;
     let mut auxiliary_type = None;
     if let Some(entry) = BoxIter::new(entries).next() {
         let entry = entry?;
         coding = entry.header.box_type;
         // VisualSampleEntry: 78 bytes before its child boxes.
-        if matches!(&coding.0, b"hvc1" | b"hev1") {
+        if matches!(&coding.0, b"hvc1" | b"hev1" | b"av01") {
             let children = entry
                 .content
                 .get(78..)
                 .ok_or(invalid(b"stsd", "truncated visual sample entry"))?;
-            if let Some(hvcc) = child(children, b"hvcC")? {
+            if coding.0 == *b"av01" {
+                if let Some(av1c) = child(children, b"av1C")? {
+                    av1_config = Some(Av1Config::parse(av1c)?);
+                }
+            } else if let Some(hvcc) = child(children, b"hvcC")? {
                 hevc_config = Some(HevcConfig::parse(hvcc)?);
             }
             if let Some(auxi) = child(children, b"auxi")? {
@@ -526,6 +533,7 @@ fn parse_track(
         timescale,
         coding,
         hevc_config,
+        av1_config,
         auxiliary_type,
         samples,
         references,
@@ -590,6 +598,7 @@ mod tests {
             timescale: 25,
             coding: FourCC(*b"hvc1"),
             hevc_config: None,
+            av1_config: None,
             auxiliary_type: None,
             samples: offsets
                 .iter()
