@@ -55,6 +55,7 @@ fn dav1d_decodes_like_heifer() {
     // 4160 pixels wide: two tile columns.
     let cases = [
         (64usize, 64usize),
+        (40, 24),
         (65, 33),
         (200, 130),
         (1, 1),
@@ -63,9 +64,21 @@ fn dav1d_decodes_like_heifer() {
     ];
     for (i, (w, h)) in cases.into_iter().enumerate() {
         for q in [1u8, 60, 200] {
-            // 8-bit 4:2:0, then 10-bit, then monochrome, by turns.
-            let (bit_depth, monochrome) = [(8, false), (10, false), (8, true)][i % 3];
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            use ChromaFormat::{Monochrome, Yuv420, Yuv444};
+            // 8-bit and 10-bit 4:2:0, monochrome, then 8-bit and 10-bit 4:4:4, by turns.
+            let (bit_depth, format) = [
+                (8, Yuv420),
+                (10, Yuv420),
+                (8, Monochrome),
+                (8, Yuv444),
+                (10, Yuv444),
+            ][i % 5];
+            let monochrome = format == Monochrome;
+            let (cw, ch) = if format == Yuv444 {
+                (w, h)
+            } else {
+                (w.div_ceil(2), h.div_ceil(2))
+            };
             let scale =
                 |p: Vec<u16>| -> Vec<u16> { p.into_iter().map(|v| v << (bit_depth - 8)).collect() };
             let y = scale(test_image(w, h, 1));
@@ -77,11 +90,7 @@ fn dav1d_decodes_like_heifer() {
             };
             let config = EncoderConfig::default()
                 .with_base_q_idx(q)
-                .with_chroma_format(if monochrome {
-                    ChromaFormat::Monochrome
-                } else {
-                    ChromaFormat::Yuv420
-                });
+                .with_chroma_format(format);
             let image = encode_image(w as u32, h as u32, planes, &config).unwrap();
             let frames = heifer_av1_dec::frames(&image.data, &image.sequence_header).unwrap();
             let picture = heifer_av1_dec::decode_frame(&frames[0]).unwrap();
@@ -96,7 +105,11 @@ fn dav1d_decodes_like_heifer() {
                 }
             }
             let theirs = dav1d(Path::new(&bin), &image, &dir);
-            assert_eq!(&theirs[..ours.len()], ours, "{w}x{h} q {q} {bit_depth}-bit");
+            assert_eq!(
+                &theirs[..ours.len()],
+                ours,
+                "{w}x{h} q {q} {bit_depth}-bit {format:?}"
+            );
             let max = f64::from((1u32 << bit_depth) - 1);
             let mse = y
                 .iter()
