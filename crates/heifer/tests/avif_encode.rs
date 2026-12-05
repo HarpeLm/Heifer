@@ -53,7 +53,20 @@ fn avif_files_decode_close_to_the_source() {
         let diff = difference(&image, &decoded);
         // The sawtooth of blue loses most in 4:2:0.
         assert!(diff.iter().all(|&d| d < 6.0), "{w}x{h}: {diff:?}");
+        // 4:4:4 keeps it.
+        let options = avif().with_quality(90).with_format(EncodeFormat::Ycbcr444);
+        let decoded = heifer::decode(&heifer::encode(&image, &options).unwrap()).unwrap();
+        let diff = difference(&image, &decoded);
+        assert!(diff.iter().all(|&d| d < 2.0), "{w}x{h} 4:4:4: {diff:?}");
     }
+}
+
+#[test]
+fn ycbcr444_costs_more_than_420() {
+    let image = photo(128, 128, false);
+    let yuv420 = heifer::encode(&image, &avif()).unwrap();
+    let yuv444 = heifer::encode(&image, &avif().with_format(EncodeFormat::Ycbcr444)).unwrap();
+    assert!(yuv420.len() < yuv444.len());
 }
 
 #[test]
@@ -67,7 +80,7 @@ fn quality_trades_size_for_fidelity() {
 #[test]
 fn unsupported_avif_features_are_errors() {
     let image = photo(16, 16, false);
-    let options = avif().with_format(EncodeFormat::Ycbcr444);
+    let options = avif().with_format(EncodeFormat::Lossless);
     assert!(matches!(
         heifer::encode(&image, &options),
         Err(Error::Unsupported(_))
@@ -87,8 +100,15 @@ fn avifdec_reads_the_files() {
     };
     let dir = std::env::temp_dir().join(format!("heifer-avif-encode-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (w, h, alpha) in [(64, 48, false), (33, 17, true), (700, 600, true)] {
-        let bytes = heifer::encode(&photo(w, h, alpha), &avif()).unwrap();
+    for (w, h, alpha, format) in [
+        (64, 48, false, EncodeFormat::Ycbcr420),
+        (33, 17, true, EncodeFormat::Ycbcr420),
+        (700, 600, true, EncodeFormat::Ycbcr420),
+        (33, 17, true, EncodeFormat::Ycbcr444),
+        (700, 600, false, EncodeFormat::Ycbcr444),
+    ] {
+        let options = avif().with_format(format);
+        let bytes = heifer::encode(&photo(w, h, alpha), &options).unwrap();
         let (input, output) = (dir.join("in.avif"), dir.join("out.png"));
         std::fs::write(&input, &bytes).unwrap();
         let status = Command::new(&bin)
@@ -96,7 +116,7 @@ fn avifdec_reads_the_files() {
             .arg(&output)
             .status()
             .unwrap();
-        assert!(status.success(), "avifdec failed on {w}x{h}");
+        assert!(status.success(), "avifdec failed on {w}x{h} {format:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
