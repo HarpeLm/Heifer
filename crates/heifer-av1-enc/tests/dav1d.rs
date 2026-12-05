@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use heifer_av1_enc::encoder::{EncodedImage, EncoderConfig, Planes, encode_image};
+use heifer_av1_enc::encoder::{ChromaFormat, EncodedImage, EncoderConfig, Planes, encode_image};
 
 fn test_image(w: usize, h: usize, seed: u32) -> Vec<u16> {
     let mut state = seed;
@@ -52,32 +52,59 @@ fn dav1d_decodes_like_heifer() {
     };
     let dir = std::env::temp_dir().join(format!("heifer-av1-enc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (w, h) in [(64usize, 64usize), (65, 33), (200, 130), (1, 1), (17, 300)] {
+    // 4160 pixels wide: two tile columns.
+    let cases = [
+        (64usize, 64usize),
+        (65, 33),
+        (200, 130),
+        (1, 1),
+        (17, 300),
+        (4160, 16),
+    ];
+    for (i, (w, h)) in cases.into_iter().enumerate() {
         for q in [1u8, 60, 200] {
+            // 8-bit 4:2:0, then 10-bit, then monochrome, by turns.
+            let (bit_depth, monochrome) = [(8, false), (10, false), (8, true)][i % 3];
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            let (y, u, v) = (
-                test_image(w, h, 1),
-                test_image(cw, ch, 2),
-                test_image(cw, ch, 3),
-            );
+            let scale =
+                |p: Vec<u16>| -> Vec<u16> { p.into_iter().map(|v| v << (bit_depth - 8)).collect() };
+            let y = scale(test_image(w, h, 1));
+            let (u, v) = (scale(test_image(cw, ch, 2)), scale(test_image(cw, ch, 3)));
             let planes = Planes {
                 y: &y,
-                chroma: Some((&u, &v)),
-                bit_depth: 8,
+                chroma: (!monochrome).then_some((&u[..], &v[..])),
+                bit_depth,
             };
-            let config = EncoderConfig::default().with_base_q_idx(q);
+            let config = EncoderConfig::default()
+                .with_base_q_idx(q)
+                .with_chroma_format(if monochrome {
+                    ChromaFormat::Monochrome
+                } else {
+                    ChromaFormat::Yuv420
+                });
             let image = encode_image(w as u32, h as u32, planes, &config).unwrap();
             let frames = heifer_av1_dec::frames(&image.data, &image.sequence_header).unwrap();
             let picture = heifer_av1_dec::decode_frame(&frames[0]).unwrap();
-            let ours: Vec<u8> = picture.planes.iter().flatten().map(|&s| s as u8).collect();
-            assert_eq!(dav1d(Path::new(&bin), &image, &dir), ours, "{w}x{h} q {q}");
+            // dav1d writes 8-bit samples as bytes, others as 16-bit little-endian words, and
+            // gray planes for monochrome pictures.
+            let mut ours: Vec<u8> = Vec::new();
+            for &s in picture.planes.iter().flatten() {
+                if bit_depth == 8 {
+                    ours.push(s as u8);
+                } else {
+                    ours.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            let theirs = dav1d(Path::new(&bin), &image, &dir);
+            assert_eq!(&theirs[..ours.len()], ours, "{w}x{h} q {q} {bit_depth}-bit");
+            let max = f64::from((1u32 << bit_depth) - 1);
             let mse = y
                 .iter()
                 .zip(&picture.planes[0])
                 .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
                 .sum::<f64>()
                 / y.len() as f64;
-            let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
+            let psnr = 10.0 * (max * max / mse.max(1e-9)).log10();
             assert!(q > 60 || psnr > 38.0, "{w}x{h} q {q}: luma PSNR {psnr:.2}");
         }
     }
