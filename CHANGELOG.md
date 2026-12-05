@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Performance**
+
+- HEIC photos of 5 to 48 megapixels take 14 to 20% less time to decode on one thread: CABAC bins
+  take fewer dependent steps, bypass bins are read together, and scaling factors are computed once
+  per picture.
+- AVIF images, and HEIC images without tiles, are converted to RGB on all threads: AVIF images take
+  10 to 24% less time to decode to RGB on 10 cores.
+
 ## 1.0.0 — 2026-12-05
 
 First stable release: the public API now follows semver, and later 1.x versions only add to it. These are the last breaking changes, so that later versions can add fields without breaking anyone.
