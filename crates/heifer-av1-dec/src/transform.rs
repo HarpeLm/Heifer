@@ -6,8 +6,10 @@
 
 use crate::spec_tables::COS128_LOOKUP;
 
-pub(crate) const DCT_DCT: u8 = 0;
-pub(crate) const IDTX: u8 = 9;
+/// `DCT_DCT`.
+pub const DCT_DCT: u8 = 0;
+/// `IDTX`.
+pub const IDTX: u8 = 9;
 
 fn round2(x: i32, n: u32) -> i32 {
     x.wrapping_add((1 << n) >> 1) >> n
@@ -431,7 +433,7 @@ fn transpose(m: [V4; 4]) -> [V4; 4] {
 /// The 2D inverse transform process: `dequant` holds the `min(32, w)` by `min(32, h)` dequantized
 /// coefficients row by row, zero from row `rows` on, the result is the `w` by `h` residual.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn inverse_2d_into(
+pub fn inverse_2d_into(
     dequant: &[i32],
     rows: usize,
     log2w: u32,
@@ -513,7 +515,7 @@ pub(crate) fn inverse_2d_into(
 }
 
 #[cfg(test)]
-pub(crate) fn inverse_2d(
+pub fn inverse_2d(
     dequant: &[i32],
     log2w: u32,
     log2h: u32,
