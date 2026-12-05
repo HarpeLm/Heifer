@@ -6,7 +6,7 @@ Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBU
 
 - `crates/heifer-isobmff`: HEIF/ISOBMFF container parser (boxes, items, properties).
 - `crates/heifer-hevc-dec` / `heifer-hevc-enc`: HEVC decoder and encoder.
-- `crates/heifer-av1-dec`: AV1 decoder (AVIF).
+- `crates/heifer-av1-dec` / `heifer-av1-enc`: AV1 decoder and encoder (AVIF).
 - `crates/heifer`: public API, colour conversion, `image` integration. `crates/heifer-cli`: CLI.
 - `fuzz/`: cargo-fuzz targets; `scripts/`: fixtures, conformance, fuzzing, benchmarks.
 
@@ -17,6 +17,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings   # decode-only build
 cargo clippy -p heifer --no-default-features --features avif --all-targets -- -D warnings   # without HEVC
+cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings   # AVIF encoder
 ./scripts/fetch-fixtures.sh            # tests needing real files skip when missing
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps

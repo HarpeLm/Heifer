@@ -137,7 +137,20 @@ remain targets for further gains without `unsafe`.
 - ~~Speed presets~~: done (`EncodeSpeed`, `--speed`).
 - Advanced HEVC parameters for users who need them.
 
-### 4. Fixtures and fuzzing
+### 4. AVIF encoding (`1.1.0`, in progress)
+
+A pure-Rust AV1 intra encoder, `heifer-av1-enc`, behind the `avif-encoder` feature and
+`EncodeOptions::with_codec(EncodeCodec::Av1)`; `.avif` output in the CLI. Blocks are predicted
+and reconstructed with the decoder's own code, and every picture decodes identically in
+`heifer-av1-dec` and dav1d.
+
+- Done: 8 and 10 bits, 4:2:0, 4:4:4 and monochrome, alpha as an auxiliary `av01` item, `av1C` and the
+  `avif`/`miaf` brands in `heifer-isobmff`.
+- Next: 4:2:2 and lossless; intra modes beyond DC, partitions and transform types chosen
+  by rate-distortion cost; the deblocking filter and CDEF; tiles encoded in parallel.
+- Later: AVIF image sequences and HDR, which are errors (`Error::Unsupported`) until then.
+
+### 5. Fixtures and fuzzing
 
 - More real files from phones and cameras.
 - Keep the fuzzing corpus growing.
@@ -148,7 +161,6 @@ remain targets for further gains without `unsafe`.
 These codecs and features belong to other libraries. Adding them to the core would break the
 pure-Rust, lightweight and HEVC-only promise.
 
-- AVIF / AV1: a separate crate could reuse the container, not the core codec.
 - VVC / H.266, AVC / H.264: no mature pure-Rust implementation.
 - JPEG and JPEG 2000 inside HEIF.
 

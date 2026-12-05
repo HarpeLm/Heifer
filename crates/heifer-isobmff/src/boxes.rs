@@ -467,6 +467,47 @@ pub struct Av1Config {
 }
 
 impl Av1Config {
+    /// The configuration of a stream with tier 0 and an unknown chroma sample position.
+    pub fn new(
+        profile: u8,
+        level_idx: u8,
+        bit_depth: u8,
+        monochrome: bool,
+        subsampling_x: bool,
+        subsampling_y: bool,
+        config_obus: Vec<u8>,
+    ) -> Self {
+        Self {
+            profile,
+            level_idx,
+            tier: 0,
+            bit_depth,
+            monochrome,
+            subsampling_x,
+            subsampling_y,
+            chroma_sample_position: 0,
+            config_obus,
+        }
+    }
+
+    /// The content of an `av1C` box, which [`parse`](Self::parse) reads back.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = vec![
+            0x81,
+            self.profile << 5 | self.level_idx & 0x1F,
+            self.tier << 7
+                | u8::from(self.bit_depth > 8) << 6
+                | u8::from(self.bit_depth == 12) << 5
+                | u8::from(self.monochrome) << 4
+                | u8::from(self.subsampling_x) << 3
+                | u8::from(self.subsampling_y) << 2
+                | self.chroma_sample_position & 3,
+            0, // no initial_presentation_delay
+        ];
+        b.extend_from_slice(&self.config_obus);
+        b
+    }
+
     /// Parses the content of an `av1C` box.
     pub fn parse(content: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(content);
@@ -1146,6 +1187,14 @@ mod tests {
         assert_eq!((c.profile, c.tier, c.bit_depth), (2, 1, 12));
         assert!(c.monochrome && c.config_obus.is_empty());
         assert!(Av1Config::parse(&[0x01, 0, 0, 0]).is_err());
+        for (bit_depth, (mono, sx, sy)) in [
+            (8, (false, true, true)),
+            (10, (true, true, true)),
+            (12, (false, false, false)),
+        ] {
+            let c = Av1Config::new(2, 13, bit_depth, mono, sx, sy, vec![0x0A, 1, 2]);
+            assert_eq!(Av1Config::parse(&c.to_bytes()).unwrap(), c);
+        }
         assert!(Av1Config::parse(&[0x81, 0]).is_err());
     }
 

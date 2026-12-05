@@ -33,6 +33,8 @@ jobs:
       # Without any HEVC code.
       - run: cargo clippy -p heifer --no-default-features --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features avif,image --all-targets -- -D warnings
+      # AVIF encoding alone, without the `image` integration.
+      - run: cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features heic,image

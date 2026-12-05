@@ -8,67 +8,89 @@ use crate::spec_tables::{
     SUBPEL_FILTERS,
 };
 
-pub(crate) const DC_PRED: u8 = 0;
-pub(crate) const V_PRED: u8 = 1;
-pub(crate) const D67_PRED: u8 = 8;
-pub(crate) const SMOOTH_PRED: u8 = 9;
-pub(crate) const SMOOTH_V_PRED: u8 = 10;
-pub(crate) const SMOOTH_H_PRED: u8 = 11;
+/// `DC_PRED`.
+pub const DC_PRED: u8 = 0;
+/// `V_PRED`, the first directional mode.
+pub const V_PRED: u8 = 1;
+/// `D67_PRED`, the last directional mode.
+pub const D67_PRED: u8 = 8;
+/// `SMOOTH_PRED`.
+pub const SMOOTH_PRED: u8 = 9;
+/// `SMOOTH_V_PRED`.
+pub const SMOOTH_V_PRED: u8 = 10;
+/// `SMOOTH_H_PRED`.
+pub const SMOOTH_H_PRED: u8 = 11;
 
 /// `is_directional_mode()`.
-pub(crate) fn is_directional(mode: u8) -> bool {
+pub fn is_directional(mode: u8) -> bool {
     (V_PRED..=D67_PRED).contains(&mode)
 }
 
 /// One plane of the frame being decoded.
 #[derive(Clone)]
-pub(crate) struct Plane {
-    pub(crate) data: Vec<u16>,
-    pub(crate) stride: usize,
+pub struct Plane {
+    /// Samples, row by row.
+    pub data: Vec<u16>,
+    /// Samples per row of `data`.
+    pub stride: usize,
     /// Frame position of the first sample: not 0 in the planes of one tile.
-    pub(crate) x0: usize,
-    pub(crate) y0: usize,
+    pub x0: usize,
+    /// Frame row of the first sample.
+    pub y0: usize,
 }
 
 impl Plane {
-    pub(crate) fn idx(&self, x: usize, y: usize) -> usize {
+    /// Index in `data` of the sample at frame position (`x`, `y`).
+    pub fn idx(&self, x: usize, y: usize) -> usize {
         (y - self.y0) * self.stride + x - self.x0
     }
 
-    pub(crate) fn at(&self, x: usize, y: usize) -> i32 {
+    /// The sample at frame position (`x`, `y`).
+    pub fn at(&self, x: usize, y: usize) -> i32 {
         i32::from(self.data[self.idx(x, y)])
     }
 
-    pub(crate) fn set(&mut self, x: usize, y: usize, v: i32) {
+    /// Sets the sample at frame position (`x`, `y`).
+    pub fn set(&mut self, x: usize, y: usize, v: i32) {
         let i = self.idx(x, y);
         self.data[i] = v as u16;
     }
 }
 
 /// Everything about a transform block that intra prediction needs.
-pub(crate) struct IntraBlock {
+pub struct IntraBlock {
     /// Top left sample of the block.
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) log2w: u32,
-    pub(crate) log2h: u32,
-    pub(crate) have_left: bool,
-    pub(crate) have_above: bool,
-    pub(crate) have_above_right: bool,
-    pub(crate) have_below_left: bool,
-    pub(crate) mode: u8,
+    pub x: usize,
+    /// Top row of the block.
+    pub y: usize,
+    /// log2 of the width.
+    pub log2w: u32,
+    /// log2 of the height.
+    pub log2h: u32,
+    /// `haveLeft`.
+    pub have_left: bool,
+    /// `haveAbove`.
+    pub have_above: bool,
+    /// `haveAboveRight`.
+    pub have_above_right: bool,
+    /// `haveBelowLeft`.
+    pub have_below_left: bool,
+    /// The intra prediction mode (`DC_PRED` to `PAETH_PRED`).
+    pub mode: u8,
     /// `AngleDeltaY` or `AngleDeltaUV`.
-    pub(crate) angle_delta: i32,
+    pub angle_delta: i32,
     /// `filter_intra_mode` when the recursive filter applies (luma with `use_filter_intra`).
-    pub(crate) filter_intra_mode: Option<u8>,
+    pub filter_intra_mode: Option<u8>,
     /// `enable_intra_edge_filter`.
-    pub(crate) edge_filter: bool,
+    pub edge_filter: bool,
     /// `get_filter_type()`: a neighbouring block uses a smooth mode.
-    pub(crate) smooth_neighbour: bool,
+    pub smooth_neighbour: bool,
     /// Largest valid coordinates of the plane (`maxX`, `maxY`).
-    pub(crate) max_x: usize,
-    pub(crate) max_y: usize,
-    pub(crate) bit_depth: u32,
+    pub max_x: usize,
+    /// See `max_x`.
+    pub max_y: usize,
+    /// Bits per sample.
+    pub bit_depth: u32,
 }
 
 /// Room before index 0 of the edge arrays: upsampling writes down to index -2.
@@ -90,14 +112,15 @@ fn sm_weights(log2: u32) -> &'static [u8] {
 }
 
 /// Working memory of the intra prediction process, kept between blocks.
-pub(crate) struct Scratch {
+pub struct Scratch {
     above: [i32; EDGE],
     left: [i32; EDGE],
     pred: [i32; 64 * 64],
 }
 
 impl Scratch {
-    pub(crate) fn new() -> Box<Self> {
+    /// Zeroed working memory.
+    pub fn new() -> Box<Self> {
         Box::new(Scratch {
             above: [0; EDGE],
             left: [0; EDGE],
@@ -118,7 +141,7 @@ fn fill_edge<'a>(edge: &mut [i32], samples: impl Iterator<Item = &'a u16>) {
 }
 
 /// The intra prediction process: writes the predicted block into `plane`.
-pub(crate) fn predict_intra(plane: &mut Plane, b: &IntraBlock, scratch: &mut Scratch) {
+pub fn predict_intra(plane: &mut Plane, b: &IntraBlock, scratch: &mut Scratch) {
     let (w, h) = (1usize << b.log2w, 1usize << b.log2h);
     let (x, y) = (b.x, b.y);
     let base_value = 1i32 << (b.bit_depth - 1);
@@ -476,7 +499,7 @@ fn directional(
 /// `Subpel_Filters` sets `filters` (`[vertical, horizontal]`, as `InterpFilters`) and rounded by
 /// `rounds` (`InterRound0`, `InterRound1`). Positions are clamped to `last_x`, `last_y`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn block_inter(
+pub fn block_inter(
     src: &[u16],
     stride: usize,
     last_x: i32,
