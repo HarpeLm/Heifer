@@ -1057,6 +1057,40 @@ const fn diagonal_index<const N: usize, const NN: usize>() -> [u8; NN] {
 const DIAGONAL_INDEX_4: [u8; 16] = diagonal_index::<4, 16>();
 const DIAGONAL_INDEX_8: [u8; 64] = diagonal_index::<8, 64>();
 
+/// Scaling factors `m` of every block size and matrix (§8.6.4.1), row after row: those of `n`×`n`
+/// blocks for `matrix_id` start at [`factors_start`].
+fn scaling_factors(list: &ScalingList, out: &mut Vec<u8>) {
+    out.clear();
+    for size_id in 0..4 {
+        for matrix_id in 0..6 {
+            let factors = &list.lists[size_id][matrix_id];
+            let start = out.len();
+            if size_id == 0 {
+                out.extend(DIAGONAL_INDEX_4.map(|i| factors[usize::from(i)]));
+                continue;
+            }
+            let ratio = 1 << (size_id - 1); // 1 for 8×8, 2 for 16×16, 4 for 32×32
+            for row in DIAGONAL_INDEX_8.chunks_exact(8) {
+                let first = out.len();
+                for &i in row {
+                    out.extend(std::iter::repeat_n(factors[usize::from(i)], ratio));
+                }
+                for _ in 1..ratio {
+                    out.extend_from_within(first..first + 8 * ratio);
+                }
+            }
+            if size_id >= 2 {
+                out[start] = list.dc[size_id - 2][matrix_id];
+            }
+        }
+    }
+}
+
+fn factors_start(n: usize, matrix_id: usize) -> usize {
+    // 6 matrices of each smaller size come first: 16 + 64 + … = (n² - 16) / 3.
+    2 * (n * n - 16) + matrix_id * n * n
+}
+
 /// Reference samples of an intra-predicted block, from
 /// [`Reconstructor::intra_references`].
 #[derive(Debug, Clone)]
@@ -1093,6 +1127,8 @@ pub struct Reconstructor<'a, F = Frame> {
     /// Scratch buffers reused across transform blocks (prediction, residual, dequantized
     /// coefficients, and 2-D inverse transform intermediate column pass), 32×32 each.
     scratch: Vec<i32>,
+    /// [`scaling_factors`] of the active scaling list; empty without one.
+    factors: Vec<u8>,
     /// Information for the in-loop filters.
     filter_info: FilterInfo,
     /// `RefPicList0` and `RefPicList1` of the current slice: each picture and its POC.
@@ -1114,6 +1150,7 @@ pub struct ReconstructorBuffers {
     decoded: Vec<u32>,
     luma_residual: Vec<i32>,
     scratch: Vec<i32>,
+    factors: Vec<u8>,
     filter_info: FilterInfo,
     inter_scratch: Vec<i32>,
     pub(crate) sao_scratch: Vec<u16>,
@@ -1147,6 +1184,10 @@ fn init_reconstructor<'a, F: ReconFrame>(
     buf.scratch.clear();
     buf.scratch.resize(4 * 32 * 32 + 2 * (4 * 32 + 1), 0);
     buf.inter_scratch.clear();
+    match pps.scaling_list.as_ref().or(sps.scaling_list.as_ref()) {
+        Some(list) => scaling_factors(list, &mut buf.factors),
+        None => buf.factors.clear(),
+    }
     Reconstructor {
         sps,
         pps,
@@ -1161,6 +1202,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         slice_cr_qp_offset: 0,
         luma_residual: buf.luma_residual,
         scratch: buf.scratch,
+        factors: buf.factors,
         refs: [Vec::new(), Vec::new()],
         weights: [None, None],
         inter_scratch: buf.inter_scratch,
@@ -1233,6 +1275,7 @@ impl<'a> Reconstructor<'a, Frame> {
             decoded: self.decoded,
             luma_residual: self.luma_residual,
             scratch: self.scratch,
+            factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
             sao_scratch,
@@ -1339,6 +1382,7 @@ impl<'a> Reconstructor<'a, Frame8> {
             decoded: self.decoded,
             luma_residual: self.luma_residual,
             scratch: self.scratch,
+            factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
             sao_scratch: orig_sao,
@@ -1982,26 +2026,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
-    /// Scaling factor `m` for a coefficient (§8.6.4.1), from the active scaling list.
-    fn scaling_factor(
-        list: &ScalingList,
-        log2_size: u8,
-        matrix_id: usize,
-        x: usize,
-        y: usize,
-    ) -> i32 {
-        let size_id = usize::from(log2_size - 2);
-        if size_id == 0 {
-            return i32::from(list.lists[0][matrix_id][usize::from(DIAGONAL_INDEX_4[y * 4 + x])]);
-        }
-        let ratio = 1usize << (size_id - 1); // 1 for 8×8, 2 for 16×16, 4 for 32×32
-        if size_id >= 2 && x == 0 && y == 0 {
-            return i32::from(list.dc[size_id - 2][matrix_id]);
-        }
-        let (xs, ys) = (x / ratio, y / ratio);
-        i32::from(list.lists[size_id][matrix_id][usize::from(DIAGONAL_INDEX_8[ys * 8 + xs])])
-    }
-
     /// Range extension tools for blocks coded without transform (transform skip or
     /// transquant bypass): 180° rotation of intra 4×4 blocks, then RDPCM, the residual
     /// accumulated along a direction: implicit for intra horizontal/vertical blocks,
@@ -2095,12 +2119,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
         let bd_shift = bit_depth + i32::from(tb.log2_size) + 10 - 15;
         let scale = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
-        let list = self
-            .pps
-            .scaling_list
-            .as_ref()
-            .or(self.sps.scaling_list.as_ref());
-        let flat = list.is_none() || (tb.transform_skip && n > 4);
+        let flat = self.factors.is_empty() || (tb.transform_skip && n > 4);
         // matrixId: intra Y, Cb, Cr then inter Y, Cb, Cr (Table 7-4).
         let matrix_id = c + if tb.inter { 3 } else { 0 };
         // Only the rectangle holding the non-zero coefficients is scaled, padded with zeros to
@@ -2139,26 +2158,36 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 }
             }
         } else {
-            let scaling_list = list.unwrap();
-            for (y, (src, dst)) in coeffs
-                .chunks_exact(n)
-                .zip(d.chunks_exact_mut(n))
-                .take(rows)
-                .enumerate()
-            {
-                dst[cols..width].fill(0);
-                for (x, (&level, o)) in src[..cols].iter().zip(&mut dst[..cols]).enumerate() {
-                    let factor = i64::from(Self::scaling_factor(
-                        scaling_list,
-                        tb.log2_size,
-                        matrix_id,
-                        x,
-                        y,
-                    )) * scale;
-                    // A zero level scales to `rnd >> bd_shift`, which is zero for every `bd_shift`
-                    // in range, so no special case is needed here.
-                    *o =
-                        ((i64::from(level) * factor + rnd) >> bd_shift).clamp(-32768, 32767) as i32;
+            let factors = &self.factors[factors_start(n, matrix_id)..][..n * n];
+            // Past `cols`, coefficients are zero, and so is their scaled value.
+            let blocks = || {
+                coeffs
+                    .chunks_exact(n)
+                    .zip(factors.chunks_exact(n))
+                    .take(rows)
+                    .map(|(src, m)| src[..width].chunks_exact(4).zip(m.chunks_exact(4)))
+            };
+            let (scale32, rnd32) = (scale as i32, rnd as i32);
+            let mut bits = 0;
+            for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                    for k in 0..4 {
+                        bits |= level[k] ^ (level[k] >> 31);
+                        let factor = i32::from(m[k]).wrapping_mul(scale32);
+                        let v = level[k].wrapping_mul(factor).wrapping_add(rnd32);
+                        o[k] = (v >> bd_shift).clamp(-32768, 32767);
+                    }
+                }
+            }
+            // Levels this large are rare: 32 bits may not have been enough.
+            if (i64::from(bits) + 1) * 255 * scale + rnd > i64::from(i32::MAX) {
+                for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                    for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                        for k in 0..4 {
+                            let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
+                            o[k] = (v >> bd_shift).clamp(-32768, 32767) as i32;
+                        }
+                    }
                 }
             }
         }
@@ -2625,6 +2654,49 @@ impl Sink for Reconstructor<'_, Frame8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The precomputed factors are those of §8.6.4.1, found through the diagonal scan.
+    #[test]
+    fn scaling_factors_match_specification() {
+        let list = ScalingList {
+            lists: std::array::from_fn(|s| {
+                std::array::from_fn(|m| {
+                    let len = if s == 0 { 16 } else { 64 };
+                    (0..len).map(|i| (1 + i + 7 * m + 31 * s) as u8).collect()
+                })
+            }),
+            dc: [
+                [201, 202, 203, 204, 205, 206],
+                [211, 212, 213, 214, 215, 216],
+            ],
+        };
+        let mut factors = Vec::new();
+        scaling_factors(&list, &mut factors);
+        for size_id in 0..4 {
+            let n = 4usize << size_id;
+            let (side, ratio) = if size_id == 0 { (4, 1) } else { (8, n / 8) };
+            for m in 0..6 {
+                let block = &factors[factors_start(n, m)..][..n * n];
+                // Up-right diagonal scan: each diagonal starts at the bottom left.
+                let mut i = 0;
+                for d in 0..2 * side - 1 {
+                    for x in (0..side).filter(|x| d >= *x && d - x < side) {
+                        let want = list.lists[size_id][m][i];
+                        i += 1;
+                        for (dy, dx) in (0..ratio * ratio).map(|k| (k / ratio, k % ratio)) {
+                            let (px, py) = (x * ratio + dx, (d - x) * ratio + dy);
+                            let want = if size_id >= 2 && px + py == 0 {
+                                list.dc[size_id - 2][m]
+                            } else {
+                                want
+                            };
+                            assert_eq!(block[py * n + px], want, "{n} {m} {px} {py}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// The partial butterfly gives exactly the matrix product, for every size and number of
     /// non-zero inputs, including the 16-bit extremes.
