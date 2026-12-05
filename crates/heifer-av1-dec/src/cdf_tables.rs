@@ -200,101 +200,197 @@ pub static DEFAULT_COEFF_BR_CDF: [[[[[u16; 5]; 21]; 2]; 5]; 4] = [[[[[14298, 207
 /// The CDFs of a tile (`init_non_coeff_cdfs()` and `init_coeff_cdfs()`).
 #[derive(Clone)]
 pub struct Cdfs {
+    /// `Default_Intra_Frame_Y_Mode_Cdf`.
     pub intra_frame_y_mode: [[[u16; 14]; 5]; 5],
+    /// `Default_Y_Mode_Cdf`.
     pub y_mode: [[u16; 14]; 4],
+    /// `Default_Uv_Mode_Cfl_Not_Allowed_Cdf`.
     pub uv_mode_cfl_not_allowed: [[u16; 14]; 13],
+    /// `Default_Uv_Mode_Cfl_Allowed_Cdf`.
     pub uv_mode_cfl_allowed: [[u16; 15]; 13],
+    /// `Default_Angle_Delta_Cdf`.
     pub angle_delta: [[u16; 8]; 8],
+    /// `Default_Intrabc_Cdf`.
     pub intrabc: [u16; 3],
+    /// `Default_Partition_W8_Cdf`.
     pub partition_w8: [[u16; 5]; 4],
+    /// `Default_Partition_W16_Cdf`.
     pub partition_w16: [[u16; 11]; 4],
+    /// `Default_Partition_W32_Cdf`.
     pub partition_w32: [[u16; 11]; 4],
+    /// `Default_Partition_W64_Cdf`.
     pub partition_w64: [[u16; 11]; 4],
+    /// `Default_Partition_W128_Cdf`.
     pub partition_w128: [[u16; 9]; 4],
+    /// `Default_Tx_8x8_Cdf`.
     pub tx_8x8: [[u16; 3]; 3],
+    /// `Default_Tx_16x16_Cdf`.
     pub tx_16x16: [[u16; 4]; 3],
+    /// `Default_Tx_32x32_Cdf`.
     pub tx_32x32: [[u16; 4]; 3],
+    /// `Default_Tx_64x64_Cdf`.
     pub tx_64x64: [[u16; 4]; 3],
+    /// `Default_Txfm_Split_Cdf`.
     pub txfm_split: [[u16; 3]; 21],
+    /// `Default_Filter_Intra_Mode_Cdf`.
     pub filter_intra_mode: [u16; 6],
+    /// `Default_Filter_Intra_Cdf`.
     pub filter_intra: [[u16; 3]; 22],
+    /// `Default_Segment_Id_Cdf`.
     pub segment_id: [[u16; 9]; 3],
+    /// `Default_Segment_Id_Predicted_Cdf`.
     pub segment_id_predicted: [[u16; 3]; 3],
+    /// `Default_Mv_Class0_Hp_Cdf`.
     pub mv_class0_hp: [[[u16; 3]; 2]; 2],
+    /// `Default_Mv_Hp_Cdf`.
     pub mv_hp: [[[u16; 3]; 2]; 2],
+    /// `Default_Mv_Sign_Cdf`.
     pub mv_sign: [[[u16; 3]; 2]; 2],
+    /// `Default_Mv_Bit_Cdf`.
     pub mv_bit: [[[[u16; 3]; 10]; 2]; 2],
+    /// `Default_Mv_Class0_Bit_Cdf`.
     pub mv_class0_bit: [[[u16; 3]; 2]; 2],
+    /// `Default_New_Mv_Cdf`.
     pub new_mv: [[u16; 3]; 6],
+    /// `Default_Zero_Mv_Cdf`.
     pub zero_mv: [[u16; 3]; 2],
+    /// `Default_Ref_Mv_Cdf`.
     pub ref_mv: [[u16; 3]; 6],
+    /// `Default_Drl_Mode_Cdf`.
     pub drl_mode: [[u16; 3]; 3],
+    /// `Default_Is_Inter_Cdf`.
     pub is_inter: [[u16; 3]; 4],
+    /// `Default_Comp_Mode_Cdf`.
     pub comp_mode: [[u16; 3]; 5],
+    /// `Default_Skip_Mode_Cdf`.
     pub skip_mode: [[u16; 3]; 3],
+    /// `Default_Skip_Cdf`.
     pub skip: [[u16; 3]; 3],
+    /// `Default_Comp_Ref_Cdf`.
     pub comp_ref: [[[u16; 3]; 3]; 3],
+    /// `Default_Comp_Bwd_Ref_Cdf`.
     pub comp_bwd_ref: [[[u16; 3]; 2]; 3],
+    /// `Default_Single_Ref_Cdf`.
     pub single_ref: [[[u16; 3]; 6]; 3],
+    /// `Default_Compound_Mode_Cdf`.
     pub compound_mode: [[u16; 9]; 8],
+    /// `Default_Interp_Filter_Cdf`.
     pub interp_filter: [[u16; 4]; 16],
+    /// `Default_Motion_Mode_Cdf`.
     pub motion_mode: [[u16; 4]; 22],
+    /// `Default_Mv_Joint_Cdf`.
     pub mv_joint: [[u16; 5]; 2],
+    /// `Default_Mv_Class_Cdf`.
     pub mv_class: [[[u16; 12]; 2]; 2],
+    /// `Default_Mv_Class0_Fr_Cdf`.
     pub mv_class0_fr: [[[[u16; 5]; 2]; 2]; 2],
+    /// `Default_Mv_Fr_Cdf`.
     pub mv_fr: [[[u16; 5]; 2]; 2],
+    /// `Default_Palette_Y_Size_Cdf`.
     pub palette_y_size: [[u16; 8]; 7],
+    /// `Default_Palette_Uv_Size_Cdf`.
     pub palette_uv_size: [[u16; 8]; 7],
+    /// `Default_Palette_Size_2_Y_Color_Cdf`.
     pub palette_size_2_y_color: [[u16; 3]; 5],
+    /// `Default_Palette_Size_3_Y_Color_Cdf`.
     pub palette_size_3_y_color: [[u16; 4]; 5],
+    /// `Default_Palette_Size_4_Y_Color_Cdf`.
     pub palette_size_4_y_color: [[u16; 5]; 5],
+    /// `Default_Palette_Size_5_Y_Color_Cdf`.
     pub palette_size_5_y_color: [[u16; 6]; 5],
+    /// `Default_Palette_Size_6_Y_Color_Cdf`.
     pub palette_size_6_y_color: [[u16; 7]; 5],
+    /// `Default_Palette_Size_7_Y_Color_Cdf`.
     pub palette_size_7_y_color: [[u16; 8]; 5],
+    /// `Default_Palette_Size_8_Y_Color_Cdf`.
     pub palette_size_8_y_color: [[u16; 9]; 5],
+    /// `Default_Palette_Size_2_Uv_Color_Cdf`.
     pub palette_size_2_uv_color: [[u16; 3]; 5],
+    /// `Default_Palette_Size_3_Uv_Color_Cdf`.
     pub palette_size_3_uv_color: [[u16; 4]; 5],
+    /// `Default_Palette_Size_4_Uv_Color_Cdf`.
     pub palette_size_4_uv_color: [[u16; 5]; 5],
+    /// `Default_Palette_Size_5_Uv_Color_Cdf`.
     pub palette_size_5_uv_color: [[u16; 6]; 5],
+    /// `Default_Palette_Size_6_Uv_Color_Cdf`.
     pub palette_size_6_uv_color: [[u16; 7]; 5],
+    /// `Default_Palette_Size_7_Uv_Color_Cdf`.
     pub palette_size_7_uv_color: [[u16; 8]; 5],
+    /// `Default_Palette_Size_8_Uv_Color_Cdf`.
     pub palette_size_8_uv_color: [[u16; 9]; 5],
+    /// `Default_Palette_Y_Mode_Cdf`.
     pub palette_y_mode: [[[u16; 3]; 3]; 7],
+    /// `Default_Palette_Uv_Mode_Cdf`.
     pub palette_uv_mode: [[u16; 3]; 2],
+    /// `Default_Delta_Q_Cdf`.
     pub delta_q: [u16; 5],
+    /// `Default_Delta_Lf_Cdf`.
     pub delta_lf: [u16; 5],
+    /// `Default_Intra_Tx_Type_Set1_Cdf`.
     pub intra_tx_type_set1: [[[u16; 8]; 13]; 2],
+    /// `Default_Intra_Tx_Type_Set2_Cdf`.
     pub intra_tx_type_set2: [[[u16; 6]; 13]; 3],
+    /// `Default_Inter_Tx_Type_Set1_Cdf`.
     pub inter_tx_type_set1: [[u16; 17]; 2],
+    /// `Default_Inter_Tx_Type_Set2_Cdf`.
     pub inter_tx_type_set2: [u16; 13],
+    /// `Default_Inter_Tx_Type_Set3_Cdf`.
     pub inter_tx_type_set3: [[u16; 3]; 4],
+    /// `Default_Compound_Idx_Cdf`.
     pub compound_idx: [[u16; 3]; 6],
+    /// `Default_Comp_Group_Idx_Cdf`.
     pub comp_group_idx: [[u16; 3]; 6],
+    /// `Default_Compound_Type_Cdf`.
     pub compound_type: [[u16; 3]; 22],
+    /// `Default_Inter_Intra_Cdf`.
     pub inter_intra: [[u16; 3]; 3],
+    /// `Default_Inter_Intra_Mode_Cdf`.
     pub inter_intra_mode: [[u16; 5]; 3],
+    /// `Default_Wedge_Index_Cdf`.
     pub wedge_index: [[u16; 17]; 22],
+    /// `Default_Wedge_Inter_Intra_Cdf`.
     pub wedge_inter_intra: [[u16; 3]; 22],
+    /// `Default_Use_Obmc_Cdf`.
     pub use_obmc: [[u16; 3]; 22],
+    /// `Default_Comp_Ref_Type_Cdf`.
     pub comp_ref_type: [[u16; 3]; 5],
+    /// `Default_Uni_Comp_Ref_Cdf`.
     pub uni_comp_ref: [[[u16; 3]; 3]; 3],
+    /// `Default_Cfl_Sign_Cdf`.
     pub cfl_sign: [u16; 9],
+    /// `Default_Cfl_Alpha_Cdf`.
     pub cfl_alpha: [[u16; 17]; 6],
+    /// `Default_Use_Wiener_Cdf`.
     pub use_wiener: [u16; 3],
+    /// `Default_Use_Sgrproj_Cdf`.
     pub use_sgrproj: [u16; 3],
+    /// `Default_Restoration_Type_Cdf`.
     pub restoration_type: [u16; 4],
+    /// `Default_Txb_Skip_Cdf`, for the quantizer context.
     pub txb_skip: [[[u16; 3]; 13]; 5],
+    /// `Default_Eob_Pt_16_Cdf`, for the quantizer context.
     pub eob_pt_16: [[[u16; 6]; 2]; 2],
+    /// `Default_Eob_Pt_32_Cdf`, for the quantizer context.
     pub eob_pt_32: [[[u16; 7]; 2]; 2],
+    /// `Default_Eob_Pt_64_Cdf`, for the quantizer context.
     pub eob_pt_64: [[[u16; 8]; 2]; 2],
+    /// `Default_Eob_Pt_128_Cdf`, for the quantizer context.
     pub eob_pt_128: [[[u16; 9]; 2]; 2],
+    /// `Default_Eob_Pt_256_Cdf`, for the quantizer context.
     pub eob_pt_256: [[[u16; 10]; 2]; 2],
+    /// `Default_Eob_Pt_512_Cdf`, for the quantizer context.
     pub eob_pt_512: [[u16; 11]; 2],
+    /// `Default_Eob_Pt_1024_Cdf`, for the quantizer context.
     pub eob_pt_1024: [[u16; 12]; 2],
+    /// `Default_Eob_Extra_Cdf`, for the quantizer context.
     pub eob_extra: [[[[u16; 3]; 9]; 2]; 5],
+    /// `Default_Dc_Sign_Cdf`, for the quantizer context.
     pub dc_sign: [[[u16; 3]; 3]; 2],
+    /// `Default_Coeff_Base_Eob_Cdf`, for the quantizer context.
     pub coeff_base_eob: [[[[u16; 4]; 4]; 2]; 5],
+    /// `Default_Coeff_Base_Cdf`, for the quantizer context.
     pub coeff_base: [[[[u16; 5]; 42]; 2]; 5],
+    /// `Default_Coeff_Br_Cdf`, for the quantizer context.
     pub coeff_br: [[[[u16; 5]; 21]; 2]; 5],
     /// `DeltaLFMultiCdf`: one copy of `Default_Delta_Lf_Cdf` per loop filter level.
     pub delta_lf_multi: [[u16; 5]; 4],
