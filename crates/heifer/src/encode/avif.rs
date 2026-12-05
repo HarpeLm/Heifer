@@ -41,9 +41,11 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
     writer: &mut HeifWriter,
 ) -> Result<ItemId, Error> {
-    if format != EncodeFormat::Ycbcr420 {
-        return Err(Error::Unsupported(format!("AVIF encoding in {format:?}")));
-    }
+    let chroma_format = match format {
+        EncodeFormat::Ycbcr420 => ChromaFormat::Yuv420,
+        EncodeFormat::Ycbcr444 => ChromaFormat::Yuv444,
+        _ => return Err(Error::Unsupported(format!("AVIF encoding in {format:?}"))),
+    };
     let (width, height) = (source.width, source.height);
     let (w, h) = (width as usize, height as usize);
     let at = |x: usize, y: usize| (source.pixel)(y * w + x);
@@ -56,7 +58,8 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         .with_base_q_idx(q_index)
         .with_full_range(true)
         .with_colour(colour)
-        // `ycbcr_planes` puts the chroma samples on the even luma rows and columns.
+        .with_chroma_format(chroma_format)
+        // `ycbcr_planes` puts 4:2:0 chroma samples on the even luma rows and columns.
         .with_chroma_sample_position(2);
     let planes = Planes {
         y: &y,
@@ -65,7 +68,9 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     };
     let picture = encode_av1(width, height, planes, &config)?;
     let mut av1c = av1_config(&picture);
-    av1c.chroma_sample_position = 2;
+    if chroma_format == ChromaFormat::Yuv420 {
+        av1c.chroma_sample_position = 2;
+    }
     let mut spec = Av1ImageSpec::new(width, height, av1c, &picture.data);
     spec.color = icc.is_none().then_some(COLOR);
     let image = writer.add_av1_image(&spec);
