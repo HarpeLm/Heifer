@@ -30,7 +30,8 @@ EXIF and ICC profiles are kept, and photos are written upright.
 
 Options:
   -q, --quality <0-100>       quality of HEIC, AVIF and JPEG output (default: 80, 90 for JPEG)
-      --format <mode>         HEIC/HEICS coding: 420 (default), 422, 444 or lossless
+      --format <mode>         HEIC/HEICS coding: 420 (default), 422, 444 or lossless;
+                              AVIF: 420 (default) or 444
       --lossless              same as --format lossless
       --speed <preset>        HEIC/HEICS speed preset: fast, medium (default) or slow
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
@@ -540,8 +541,8 @@ fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
             "--keyframe-interval, --b-frames and --fps only apply to .heics sequence output".into(),
         );
     }
-    if !is_heif(output) && args.format.is_some() {
-        return Err("the HEIC coding mode only applies to HEIC/HEICS output".into());
+    if !is_heif(output) && !is_avif(output) && args.format.is_some() {
+        return Err("the coding mode only applies to HEIC/HEICS/AVIF output".into());
     }
     if !is_heif(output) && args.speed.is_some() {
         return Err("--speed only applies to HEIC/HEICS output".into());
@@ -1558,7 +1559,11 @@ mod tests {
         let image = heifer::decode(&bytes).unwrap();
         assert_eq!((image.width, image.height, image.has_alpha), (40, 30, true));
         let args = parse("in.png out2.avif --format 444").unwrap().unwrap();
-        assert!(convert(&input, &dir.join("out2.avif"), &args).is_err());
+        convert(&input, &dir.join("out2.avif"), &args).unwrap();
+        let bytes = std::fs::read(dir.join("out2.avif")).unwrap();
+        assert_eq!(heifer::decode(&bytes).unwrap().width, 40);
+        let args = parse("in.png out3.avif --format 422").unwrap().unwrap();
+        assert!(convert(&input, &dir.join("out3.avif"), &args).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
