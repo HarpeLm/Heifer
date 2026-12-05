@@ -12,6 +12,7 @@
 //! and range tables shared with H.264.
 
 use crate::Error;
+use std::hint::select_unpredictable;
 
 /// `rangeTabLps[pStateIdx][qRangeIdx]` (Table 9-52).
 #[rustfmt::skip]
@@ -43,22 +44,31 @@ pub const TRANS_IDX_LPS: [u8; 64] = [
     33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-/// Next context of [`ArithmeticDecoder::decode`], as `state << 1 | mps`, indexed by
-/// `state << 2 | mps << 1 | lps` where `lps` says whether the least probable symbol was
-/// decoded: the transitions of §9.3.4.3.2.2 in one lookup.
-static NEXT_STATE: [u8; 256] = {
-    let mut t = [0u8; 256];
+/// Everything [`ArithmeticDecoder::decode_packed`] needs to know about a packed context
+/// (`state << 1 | mps`), in one load: the four ranges of the least probable symbol in bytes 0 to
+/// 3, then the next context after the most and after the least probable symbol.
+static CONTEXT: [u64; 128] = {
+    let mut t = [0u64; 128];
     let mut state = 0;
     while state < 64 {
         let mut mps = 0;
         while mps < 2 {
+            let r = RANGE_TAB_LPS[state];
             // Most probable symbol: one state up, at most 62.
             let up = if state + 1 > 62 { 62 } else { state + 1 };
-            t[(state << 2) | (mps << 1)] = ((up << 1) | mps) as u8;
             // Least probable symbol: TRANS_IDX_LPS, and the MPS flips at state 0.
             let down = TRANS_IDX_LPS[state] as usize;
             let new_mps = if state == 0 { 1 - mps } else { mps };
-            t[(state << 2) | (mps << 1) | 1] = ((down << 1) | new_mps) as u8;
+            t[(state << 1) | mps] = u64::from_le_bytes([
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                ((up << 1) | mps) as u8,
+                ((down << 1) | new_mps) as u8,
+                0,
+                0,
+            ]);
             mps += 1;
         }
         state += 1;
@@ -123,11 +133,13 @@ impl ContextModel {
     }
 }
 
-/// Shift of `ivlOffset` inside [`ArithmeticDecoder::value`], leaving `SHIFT` read-ahead
-/// bits below it and refills 32 bits (`4` bytes) at a time. With `range < 512`, even
-/// `value << 1` before subtraction in [`ArithmeticDecoder::decode_bypass`] uses at most
-/// `SHIFT + 10 = 41 <= 64` bits.
-const SHIFT: u32 = 31;
+/// Position of `ivlCurrRange` and `ivlOffset` (9 bits each) inside the fields of
+/// [`ArithmeticDecoder`]: at the top, so that leading zeros are the renormalization shift. The
+/// bits below are read ahead, at least 24 of them between two calls.
+const SHIFT: u32 = 55;
+
+/// Bypass bins that can be decoded together: with the 9 bits of the offset, they fit in 32.
+const PEEK: u32 = 22;
 
 /// The arithmetic decoding engine (§9.3.4.3).
 ///
@@ -135,20 +147,18 @@ const SHIFT: u32 = 31;
 /// data are read as zeros, as can legitimately happen at the very end of a slice; reading far
 /// beyond is reported as an error by [`ArithmeticDecoder::check_overrun`].
 ///
-/// `ivlOffset` is kept scaled by `1 << SHIFT` in `value`, with up to 31 stream bits read ahead
-/// below it: data is fetched 32 bits at a time (`<< bits_needed`) and renormalization is a
-/// single shift. Comparing `value` with `u64::from(range) << SHIFT` is the same as comparing
-/// `ivlOffset` with `range`, since the bits read ahead are below its resolution.
+/// Both are kept scaled by `1 << SHIFT`, with the stream bits read ahead below `ivlOffset`: data
+/// is fetched 32 bits at a time and renormalization is a single shift.
 #[derive(Debug, Clone)]
 pub struct ArithmeticDecoder<'a> {
     data: &'a [u8],
     /// Next byte of `data` to fetch.
     next: usize,
-    range: u32,
+    /// `ivlCurrRange << SHIFT`.
+    range: u64,
     /// `ivlOffset << SHIFT`, plus the bits read ahead.
     value: u64,
-    /// Number of consumed bits since the last 32-bit fetch minus 32; a 32-bit word is fetched
-    /// when it reaches `0`.
+    /// 23 minus the number of bits read ahead: a 32-bit word is fetched when it reaches `0`.
     bits_needed: i32,
 }
 
@@ -158,12 +168,13 @@ impl<'a> ArithmeticDecoder<'a> {
         let mut d = Self {
             data,
             next: 0,
-            range: 510,
+            range: 510 << SHIFT,
             value: 0,
-            bits_needed: -24,
+            bits_needed: -32,
         };
-        d.value = d.fetch_u32() << 8;
-        if d.value >> SHIFT >= 510 {
+        d.value = d.fetch_u32() << 32;
+        d.value |= d.fetch_u32();
+        if d.value >= d.range {
             return Err(Error::Invalid("CABAC initial offset must be < 510"));
         }
         Ok(d)
@@ -188,44 +199,39 @@ impl<'a> ArithmeticDecoder<'a> {
 
     /// Number of bits of the data consumed by `ivlOffset` so far.
     fn bit_position(&self) -> usize {
-        (self.next * 8).saturating_sub((-self.bits_needed - 1) as usize)
+        (self.next * 8).saturating_sub((23 - self.bits_needed) as usize)
     }
 
-    /// Shifts one more bit into `ivlOffset`.
+    /// Reads more data ahead when needed.
     #[inline(always)]
-    fn shift_one(&mut self) {
-        self.value <<= 1;
-        self.bits_needed += 1;
-        if self.bits_needed == 0 {
-            self.bits_needed = -32;
-            self.value |= self.fetch_u32();
+    fn refill(&mut self) {
+        if self.bits_needed >= 0 {
+            self.value |= self.fetch_u32() << (self.bits_needed & 31);
+            self.bits_needed -= 32;
         }
     }
 
     /// Decodes one bin with a context packed into `state_mps = (state << 1) | mps`.
     #[inline(always)]
     pub(crate) fn decode_packed(&mut self, state_mps: &mut u8) -> u8 {
-        let sm = usize::from(*state_mps & 127);
-        let state = sm >> 1;
-        let mps = (sm & 1) as u8;
-        let lps = u32::from(RANGE_TAB_LPS[state][((self.range >> 6) & 3) as usize]);
+        let sm = *state_mps & 127;
+        let entry = CONTEXT[usize::from(sm)];
+        // The 2 bits below the top one, times 8, choose the range.
+        let lps = u64::from((entry >> ((self.range >> 58) & 24)) as u8) << SHIFT;
         let range = self.range - lps;
-        let scaled = u64::from(range) << SHIFT;
-        let is_lps = self.value >= scaled;
-        let lps_mask32 = u32::from(is_lps).wrapping_neg();
-        let lps_mask64 = u64::from(is_lps).wrapping_neg();
-        self.value -= scaled & lps_mask64;
-        let range = range ^ ((range ^ lps) & lps_mask32);
-        *state_mps = NEXT_STATE[(sm << 1) | usize::from(is_lps)];
-        let bin = mps ^ u8::from(is_lps);
-        let shift = range.leading_zeros() - 23;
-        self.range = range << shift;
-        self.value <<= shift;
+        // Not a branch: these bins are often close to random.
+        let (below, is_mps) = self.value.overflowing_sub(range);
+        let value = select_unpredictable(is_mps, self.value, below);
+        let range = select_unpredictable(is_mps, range, lps);
+        *state_mps = (entry >> select_unpredictable(is_mps, 32, 40)) as u8;
+        let bin = (sm & 1) ^ u8::from(!is_mps);
+        // Shift the range back to 9 bits: none or one bit after the most probable symbol, up to
+        // seven after the least probable one.
+        let shift = range.leading_zeros();
+        self.range = range << (shift & 63);
+        self.value = value << (shift & 63);
         self.bits_needed += shift as i32;
-        if self.bits_needed >= 0 {
-            self.value |= self.fetch_u32() << self.bits_needed;
-            self.bits_needed -= 32;
-        }
+        self.refill();
         bin
     }
 
@@ -237,31 +243,9 @@ impl<'a> ArithmeticDecoder<'a> {
     /// renormalized by its leading zeros.
     #[inline(always)]
     pub fn decode(&mut self, ctx: &mut ContextModel) -> u8 {
-        let state = usize::from(ctx.state & 63);
-        let lps = u32::from(RANGE_TAB_LPS[state][((self.range >> 6) & 3) as usize]);
-        let range = self.range - lps;
-        let scaled = u64::from(range) << SHIFT;
-        // All ones for the least probable symbol, zero for the most probable one.
-        let is_lps = self.value >= scaled;
-        let lps_mask32 = u32::from(is_lps).wrapping_neg();
-        let lps_mask64 = u64::from(is_lps).wrapping_neg();
-        self.value -= scaled & lps_mask64;
-        let range = range ^ ((range ^ lps) & lps_mask32);
-        let mps = ctx.mps & 1;
-        let next = NEXT_STATE[(state << 2) | (usize::from(mps) << 1) | usize::from(is_lps)];
-        let bin = mps ^ u8::from(is_lps);
-        ctx.state = next >> 1;
-        ctx.mps = next & 1;
-        // Shift the range back to 9 bits: none or one bit after the most probable symbol, up to
-        // seven after the least probable one.
-        let shift = range.leading_zeros() - 23;
-        self.range = range << shift;
-        self.value <<= shift;
-        self.bits_needed += shift as i32;
-        if self.bits_needed >= 0 {
-            self.value |= self.fetch_u32() << self.bits_needed;
-            self.bits_needed -= 32;
-        }
+        let mut packed = ctx.pack();
+        let bin = self.decode_packed(&mut packed);
+        *ctx = ContextModel::unpack(packed);
         bin
     }
 
@@ -269,115 +253,108 @@ impl<'a> ArithmeticDecoder<'a> {
     #[cfg(test)]
     pub(crate) fn decode_reference(&mut self, ctx: &mut ContextModel) -> u8 {
         let state = usize::from(ctx.state);
-        let lps = u32::from(RANGE_TAB_LPS[state][((self.range >> 6) & 3) as usize]);
-        let range = self.range - lps;
-        let scaled = u64::from(range) << SHIFT;
-        if self.value < scaled {
-            // Most probable symbol: the range loses at most one bit.
+        let q_range = (self.range >> (SHIFT + 6)) & 3;
+        let lps = u64::from(RANGE_TAB_LPS[state][q_range as usize]) << SHIFT;
+        self.range -= lps;
+        let bin = if self.value < self.range {
+            // Most probable symbol.
             ctx.state = (ctx.state + 1).min(62);
-            if range < 256 {
-                self.range = range << 1;
-                self.shift_one();
-            } else {
-                self.range = range;
-            }
             ctx.mps
         } else {
-            // Least probable symbol: the new range is `lps` (at most 240), renormalized at once.
-            self.value -= scaled;
-            let shift = lps.leading_zeros() - 23;
-            self.range = lps << shift;
-            self.value <<= shift;
-            self.bits_needed += shift as i32;
-            if self.bits_needed >= 0 {
-                self.value |= self.fetch_u32() << self.bits_needed;
-                self.bits_needed -= 32;
-            }
+            // Least probable symbol.
+            self.value -= self.range;
+            self.range = lps;
             let bin = 1 - ctx.mps;
             if ctx.state == 0 {
                 ctx.mps = bin;
             }
             ctx.state = TRANS_IDX_LPS[state];
             bin
+        };
+        while self.range >> SHIFT < 256 {
+            self.range <<= 1;
+            self.value <<= 1;
+            self.bits_needed += 1;
+            self.refill();
         }
+        bin
     }
 
     /// Decodes one equiprobable bin (`DecodeBypass`, §9.3.4.3.4).
     #[inline(always)]
     pub fn decode_bypass(&mut self) -> u8 {
-        self.shift_one();
-        let scaled = u64::from(self.range) << SHIFT;
-        // Bypass bins are random, so a branch would be mispredicted half of the time.
-        let bit = u64::from(self.value >= scaled);
-        self.value -= scaled & bit.wrapping_neg();
-        bit as u8
+        // Halving the range rather than doubling the offset, which fills its field.
+        let half = self.range >> 1;
+        let bit = self.value >= half;
+        self.value = (self.value - if bit { half } else { 0 }) << 1;
+        self.bits_needed += 1;
+        self.refill();
+        u8::from(bit)
+    }
+
+    /// The next [`PEEK`] bypass bins, most significant first, without consuming them.
+    ///
+    /// Each bypass bin doubles the offset and subtracts the range if it fits: one step of a long
+    /// division, done here at once.
+    #[inline(always)]
+    fn peek_bypass(&self) -> u32 {
+        (self.value >> (SHIFT - PEEK)) as u32 / (self.range >> SHIFT) as u32
+    }
+
+    /// Consumes the first `n <= PEEK` of the `bins` returned by [`peek_bypass`](Self::peek_bypass).
+    #[inline(always)]
+    fn consume_bypass(&mut self, bins: u32, n: u32) {
+        let taken = u64::from(bins >> (PEEK - n)) * (self.range >> n);
+        self.value = (self.value - taken) << n;
+        self.bits_needed += n as i32;
+        self.refill();
     }
 
     /// Decodes `n` bypass bins as an unsigned integer, most significant first (`n <= 32`).
     #[inline]
     pub fn decode_bypass_bits(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
+        let high = self.decode_bypass_run(n.saturating_sub(16));
+        (high << 16.min(n)) | self.decode_bypass_run(n.min(16))
+    }
+
+    /// [`decode_bypass_bits`](Self::decode_bypass_bits) for `n <= 16`.
+    #[inline(always)]
+    pub(crate) fn decode_bypass_run(&mut self, n: u32) -> u32 {
+        let bins = self.peek_bypass();
+        self.consume_bypass(bins, n);
+        bins >> (PEEK - n)
+    }
+
+    /// Decodes `coeff_abs_level_remaining` (§9.3.3.11) when its bins fit in [`PEEK`], as nearly
+    /// all do: a unary prefix, then a Rice or Exp-Golomb suffix.
+    #[inline(always)]
+    pub(crate) fn decode_short_remaining(&mut self, rice: u32) -> Option<u32> {
+        let bins = self.peek_bypass();
+        let prefix = (!(bins << (32 - PEEK))).leading_zeros();
+        // The Rice suffix has `rice` bits; a prefix above 3 adds one bit each.
+        let escape = prefix.saturating_sub(3);
+        let n = prefix + 1 + rice + escape;
+        if n > PEEK {
+            return None;
         }
-        let scaled = u64::from(self.range) << SHIFT;
-        let mut value = self.value;
-        let mut acc = 0u32;
-        if n <= 31 && self.bits_needed + (n as i32) < 0 {
-            self.bits_needed += n as i32;
-            for _ in 0..n {
-                value <<= 1;
-                let bit = u64::from(value >= scaled);
-                value -= scaled & bit.wrapping_neg();
-                acc = (acc << 1) | (bit as u32);
-            }
-            self.value = value;
-            return acc;
-        }
-        let mut bits_needed = self.bits_needed;
-        for _ in 0..n {
-            value <<= 1;
-            bits_needed += 1;
-            if bits_needed == 0 {
-                bits_needed = -32;
-                value |= self.fetch_u32();
-            }
-            let bit = u64::from(value >= scaled);
-            value -= scaled & bit.wrapping_neg();
-            acc = (acc << 1) | (bit as u32);
-        }
-        self.value = value;
-        self.bits_needed = bits_needed;
-        acc
+        self.consume_bypass(bins, n);
+        let suffix = (bins >> (PEEK - n)) & ((1 << (rice + escape)) - 1);
+        let base = if prefix <= 3 {
+            prefix
+        } else {
+            (1 << escape) + 2
+        };
+        Some((base << rice) + suffix)
     }
 
     /// Decodes a unary `1`-terminated-by-`0` bypass run (up to `max` ones), returning
     /// `max + 1` if more than `max` consecutive ones appear.
-    #[inline(always)]
     pub(crate) fn decode_bypass_unary_capped(&mut self, max: u32) -> u32 {
-        let scaled = u64::from(self.range) << SHIFT;
-        let mut value = self.value;
-        let mut bits_needed = self.bits_needed;
-        let mut count = 0u32;
-        loop {
-            value <<= 1;
-            bits_needed += 1;
-            if bits_needed == 0 {
-                bits_needed = -32;
-                value |= self.fetch_u32();
-            }
-            if value < scaled {
-                self.value = value;
-                self.bits_needed = bits_needed;
-                return count;
-            }
-            value -= scaled;
+        let mut count = 0;
+        while count <= max && self.decode_bypass() == 1 {
             count += 1;
-            if count > max {
-                self.value = value;
-                self.bits_needed = bits_needed;
-                return count;
-            }
         }
+        count
     }
 
     /// Aligns the range before aligned bypass decoding (§9.3.4.3.6):
@@ -390,10 +367,10 @@ impl<'a> ArithmeticDecoder<'a> {
     /// scaled offset is dropped, matching the reference decoder's aligned shift
     /// register: when the range is 256, the first aligned bin is the bit below
     /// it. Repeated calls before a bypass run are no-ops.
-    #[inline]
+    #[inline(always)]
     pub fn align_bypass(&mut self) {
-        self.range = 256;
-        self.value &= (1u64 << (SHIFT + 8)) - 1;
+        self.range = 256 << SHIFT;
+        self.value &= self.range - 1;
     }
 
     /// Decodes a terminating bin (`DecodeTerminate`, §9.3.4.3.5), used for
@@ -402,14 +379,15 @@ impl<'a> ArithmeticDecoder<'a> {
     /// When it returns 1, the arithmetic decoding of the substream is finished; use
     /// [`ArithmeticDecoder::aligned_position_after_terminate`] to find the following data.
     pub fn decode_terminate(&mut self) -> u8 {
-        self.range -= 2;
-        if self.value >= u64::from(self.range) << SHIFT {
+        self.range -= 2 << SHIFT;
+        if self.value >= self.range {
             1
         } else {
-            if self.range < 256 {
-                self.range <<= 1;
-                self.shift_one();
-            }
+            let shift = self.range.leading_zeros();
+            self.range <<= shift;
+            self.value <<= shift;
+            self.bits_needed += shift as i32;
+            self.refill();
             0
         }
     }
@@ -531,6 +509,56 @@ mod tests {
         // Re-aligning during a bypass run is a no-op.
         d.align_bypass();
         assert_eq!(d.decode_bypass(), 0, "0xA5, bit 6");
+    }
+
+    /// Reading `coeff_abs_level_remaining` at once gives the same value and engine state as
+    /// reading it bin by bin.
+    #[test]
+    fn short_remaining_matches_bins() {
+        let mut seed = 0x2545_F491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut long = 0;
+        for _ in 0..500 {
+            // Mostly ones, for long prefixes too.
+            let data: Vec<u8> = (0..512).map(|_| (next() | next()) as u8).collect();
+            let Ok(mut a) = ArithmeticDecoder::new(&data) else {
+                continue;
+            };
+            for _ in 0..200 {
+                // Between two values, the range changes.
+                a.decode(&mut ContextModel {
+                    state: (next() % 63) as u8,
+                    mps: (next() & 1) as u8,
+                });
+                let rice = next() % 30;
+                let mut b = a.clone();
+                let prefix = b.decode_bypass_unary_capped(32);
+                let extra = prefix.saturating_sub(3);
+                let Some(got) = a.decode_short_remaining(rice) else {
+                    assert!(prefix + 1 + rice + extra > PEEK);
+                    long += 1;
+                    continue;
+                };
+                let suffix =
+                    (0..rice + extra).fold(0, |v, _| (v << 1) | u32::from(b.decode_bypass()));
+                let base = if prefix <= 3 {
+                    prefix
+                } else {
+                    (1 << extra) + 2
+                };
+                assert_eq!(got, (base << rice) + suffix);
+                assert_eq!(
+                    (a.range, a.value, a.bits_needed, a.next),
+                    (b.range, b.value, b.bits_needed, b.next)
+                );
+            }
+        }
+        assert!(long > 0);
     }
 
     #[test]
