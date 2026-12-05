@@ -48,7 +48,7 @@
 //! - `encoder` *(default)*: enables HEIC and `.heics` encoding via `heifer_hevc_enc`, and `heic`.
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `avif-encoder`: enables AVIF encoding via `heifer_av1_enc`, chosen with
-//!   `EncodeOptions::codec` (still images, 4:2:0, with alpha); implies `encoder` and `avif`.
+//!   `EncodeOptions::codec` (still images, 4:2:0 or 4:4:4, with alpha); implies `encoder` and `avif`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
