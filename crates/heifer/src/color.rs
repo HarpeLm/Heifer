@@ -19,6 +19,23 @@ impl ChromaTerms {
         self.b.resize(width, 0);
     }
 
+    /// Doubles the width of `terms`: odd columns are half way between their neighbours, up to
+    /// column `interpolated`; past it they repeat the last sample.
+    fn widen(&mut self, terms: &Self, interpolated: usize) {
+        for (out, t) in [
+            (&mut self.r, &terms.r),
+            (&mut self.g, &terms.g),
+            (&mut self.b, &terms.b),
+        ] {
+            let (pairs, rest) = out.split_at_mut(interpolated);
+            for ((o, &a), &b) in pairs.chunks_exact_mut(2).zip(t).zip(&t[1..]) {
+                o[0] = a;
+                o[1] = (a + b + 1) >> 1;
+            }
+            rest.fill(t[t.len() - 1]);
+        }
+    }
+
     /// Sets this row half way between `a` and `b`.
     fn average(&mut self, a: &Self, b: &Self) {
         for (out, a, b) in [
@@ -39,6 +56,7 @@ pub(crate) struct ColorScratch {
     above: ChromaTerms,
     below: ChromaTerms,
     blended: ChromaTerms,
+    wide: ChromaTerms,
 }
 
 /// How to interpret YCbCr samples.
@@ -102,7 +120,7 @@ pub fn frame_to_rgba_sized<S: Sample>(
     height: u32,
 ) -> Image<S> {
     let view = DecodedFrameView::U16(frame, frame.full_window());
-    frame_view_to_rgba_sized(&view, params, width, height)
+    frame_view_to_rgba_sized(&view, params, width, height, 1)
 }
 
 /// Like [`frame_to_rgba`], but writes the top-left `width`×`height` pixels of `frame` (clamped
@@ -137,19 +155,35 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     params: ColorParams,
     width: u32,
     height: u32,
+    threads: usize,
 ) -> Image<S> {
     let (w, h) = (width.min(view.width()), height.min(view.height()));
     let mut data = vec![S::default(); w as usize * h as usize * 4];
     let stride = (w as usize * 4).max(1);
-    let mut scratch = ColorScratch::default();
-    view_to_rgba_rows(
-        view,
-        params,
-        data.chunks_exact_mut(stride),
-        w as usize,
-        h as usize,
-        &mut scratch,
-    );
+    // One band of rows per thread, for images large enough to be worth starting threads.
+    let threads = threads.clamp(1, (data.len() >> 20).max(1));
+    let band = (h as usize).div_ceil(threads).max(1);
+    let convert = |i: usize, rows: &mut [S]| {
+        view_to_rgba_rows(
+            view,
+            params,
+            rows.chunks_exact_mut(stride),
+            i * band,
+            w as usize,
+            h as usize,
+            &mut ColorScratch::default(),
+        );
+    };
+    let mut bands = data.chunks_mut(band * stride).enumerate();
+    let first = bands.next();
+    std::thread::scope(|s| {
+        for (i, rows) in bands {
+            s.spawn(move || convert(i, rows));
+        }
+        if let Some((i, rows)) = first {
+            convert(i, rows);
+        }
+    });
     let bd = view.bit_depth();
     Image {
         width: w,
@@ -172,6 +206,7 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
         view,
         params,
         out.iter_mut().map(|row| &mut **row),
+        0,
         width,
         height,
         scratch,
@@ -198,13 +233,15 @@ pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
         .skip(y0)
         .take(height)
         .map(|row| &mut row[x0 * 4..]);
-    view_to_rgba_rows(view, params, rows, width, height, scratch);
+    view_to_rgba_rows(view, params, rows, 0, width, height, scratch);
 }
 
+/// Converts the rows of the image from `first_row` on into `out_rows`.
 fn view_to_rgba_rows<'o, S: Sample + 'o>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
     out_rows: impl Iterator<Item = &'o mut [S]>,
+    first_row: usize,
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
@@ -217,6 +254,7 @@ fn view_to_rgba_rows<'o, S: Sample + 'o>(
             f.bit_depth,
             params,
             out_rows,
+            first_row,
             width,
             height,
             scratch,
@@ -228,6 +266,7 @@ fn view_to_rgba_rows<'o, S: Sample + 'o>(
             f.bit_depth,
             params,
             out_rows,
+            first_row,
             width,
             height,
             scratch,
@@ -243,6 +282,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     bit_depth: [u8; 2],
     params: ColorParams,
     out_rows: impl Iterator<Item = &'o mut [S]>,
+    first_row: usize,
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
@@ -257,7 +297,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     let out_depth = S::depth(bd_y.max(bd_c));
     let max_out = f64::from((1u32 << out_depth) - 1);
     let alpha = S::from_u16(((1u32 << out_depth) - 1) as u16);
-    let rows = out_rows.take(height).enumerate();
+    let rows = (first_row..height).zip(out_rows);
     let (lx0, ly0) = (crop.x[0] as usize, crop.y[0] as usize);
     let luma_stride = strides[0];
     let luma_row = |y: usize| {
@@ -365,8 +405,15 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         scratch.above.resize(chroma_cols);
         scratch.below.resize(chroma_cols);
         scratch.blended.resize(chroma_cols);
-        let (mut above, mut below, blended) =
-            (&mut scratch.above, &mut scratch.below, &mut scratch.blended);
+        if sx == 2 {
+            scratch.wide.resize(width);
+        }
+        let (mut above, mut below, blended, wide) = (
+            &mut scratch.above,
+            &mut scratch.below,
+            &mut scratch.blended,
+            &mut scratch.wide,
+        );
         let mut loaded = (usize::MAX, usize::MAX);
         for (y, out_row) in rows {
             // Vertically: chroma rows sit on even luma rows (4:2:0); odd rows are in between.
@@ -398,44 +445,20 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             let tg_s = &terms.g;
             let tb_s = &terms.b;
             let luma = luma_row(y);
-            if sx == 2 {
-                let pairs = out_row[..done * 4]
-                    .chunks_exact_mut(8)
-                    .zip(luma[..done].chunks_exact(2))
-                    .zip(tr_s[..=pair_count].windows(2))
-                    .zip(tg_s[..=pair_count].windows(2))
-                    .zip(tb_s[..=pair_count].windows(2));
-                for ((((px, lv), tr), tg), tb) in pairs {
-                    let yf0 = y_mul * lv[0].into() + y_bias;
-                    let yf1 = y_mul * lv[1].into() + y_bias;
-                    px[0] = to_out(yf0 + tr[0]);
-                    px[1] = to_out(yf0 - tg[0]);
-                    px[2] = to_out(yf0 + tb[0]);
-                    px[3] = alpha;
-                    px[4] = to_out(yf1 + ((tr[0] + tr[1] + 1) >> 1));
-                    px[5] = to_out(yf1 - ((tg[0] + tg[1] + 1) >> 1));
-                    px[6] = to_out(yf1 + ((tb[0] + tb[1] + 1) >> 1));
-                    px[7] = alpha;
-                }
-                for (dx, (px, &yv)) in out_row[done * 4..width * 4]
-                    .chunks_exact_mut(4)
-                    .zip(&luma[done..])
-                    .enumerate()
-                {
-                    let xc = ((done + dx) / 2).min(last_column);
-                    let yf = y_mul * yv.into() + y_bias;
-                    px[0] = to_out(yf + tr_s[xc]);
-                    px[1] = to_out(yf - tg_s[xc]);
-                    px[2] = to_out(yf + tb_s[xc]);
-                    px[3] = alpha;
-                }
-            } else if sx == 1 {
+            if sx <= 2 {
+                // Widening the terms first leaves one plain loop per pixel, which vectorizes.
+                let wide = if sx == 2 {
+                    wide.widen(terms, done);
+                    &*wide
+                } else {
+                    terms
+                };
                 let columns = out_row[..width * 4]
                     .chunks_exact_mut(4)
                     .zip(luma)
-                    .zip(tr_s)
-                    .zip(tg_s)
-                    .zip(tb_s);
+                    .zip(&wide.r)
+                    .zip(&wide.g)
+                    .zip(&wide.b);
                 for ((((px, &yv), &r), &g), &b) in columns {
                     let yf = y_mul * yv.into() + y_bias;
                     px[0] = to_out(yf + r);
@@ -494,6 +517,34 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Large enough to be converted in bands, one per thread, with an odd number of rows.
+    #[test]
+    fn bands_match_one_thread() {
+        let (w, h) = (1024u32, 1027u32);
+        let frame = Frame {
+            widths: [w, w / 2, w / 2],
+            heights: [h, h.div_ceil(2), h.div_ceil(2)],
+            planes: [w * h, w / 2 * h.div_ceil(2), w / 2 * h.div_ceil(2)]
+                .map(|n| (0..n).map(|i| (i * 37 + i / 911) as u16 & 255).collect()),
+            bit_depth: [8, 8],
+            chroma_format: 1,
+            full_range: true,
+            matrix_coeffs: 1,
+        };
+        let params = ColorParams {
+            matrix: 1,
+            full_range: true,
+        };
+        let view = DecodedFrameView::U16(&frame, frame.full_window());
+        let one = frame_view_to_rgba_sized::<u8>(&view, params, w, h, 1);
+        for threads in [2, 3, 4] {
+            assert_eq!(
+                frame_view_to_rgba_sized::<u8>(&view, params, w, h, threads),
+                one
+            );
+        }
+    }
 
     fn frame(y: u16, cb: u16, cr: u16) -> Frame {
         Frame {
@@ -708,21 +759,21 @@ mod tests {
             let v8 = DecodedFrameView::U8(&f8, crop);
             let v16 = DecodedFrameView::U16(&f16, crop);
             assert_eq!(
-                frame_view_to_rgba_sized::<u8>(&v8, params, out_w, out_h),
+                frame_view_to_rgba_sized::<u8>(&v8, params, out_w, out_h, 3),
                 expected_u8
             );
             assert_eq!(
-                frame_view_to_rgba_sized::<u8>(&v16, params, out_w, out_h),
+                frame_view_to_rgba_sized::<u8>(&v16, params, out_w, out_h, 3),
                 expected_u8
             );
 
             let expected_u16: Image<u16> = frame_to_rgba_sized(&cropped, params, out_w, out_h);
             assert_eq!(
-                frame_view_to_rgba_sized::<u16>(&v8, params, out_w, out_h),
+                frame_view_to_rgba_sized::<u16>(&v8, params, out_w, out_h, 3),
                 expected_u16
             );
             assert_eq!(
-                frame_view_to_rgba_sized::<u16>(&v16, params, out_w, out_h),
+                frame_view_to_rgba_sized::<u16>(&v16, params, out_w, out_h, 3),
                 expected_u16
             );
 
