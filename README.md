@@ -115,8 +115,10 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 | Metadata | EXIF, XMP, ICC, IPTC, region annotations | |
 | Encoding | HEVC Main and Main 10, 4:2:0 to lossless, sequences, alpha, gain maps, metadata | AV1 |
 
-**Out of scope for 1.0:**
-- **AVIF encoding** (use [`ravif`](https://crates.io/crates/ravif) or the `image` crate)
+**AVIF encoding** is coming in 1.1 (`avif-encoder` feature, `heifer-av1-enc` crate): still images
+in 8 or 10 bits, 4:2:0, with alpha, that dav1d decodes exactly as heifer does.
+
+**Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
 - **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
 
@@ -192,7 +194,8 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-isobmff   HEIF and AVIF containers
 ├── heifer-hevc-dec  HEVC decoder
 ├── heifer-hevc-enc  HEVC encoder
-└── heifer-av1-dec   AV1 decoder
+├── heifer-av1-dec   AV1 decoder
+└── heifer-av1-enc   AV1 encoder (AVIF)
 ```
 
 ## Stability & MSRV
