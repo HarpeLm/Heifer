@@ -570,6 +570,11 @@ impl Parser<'_, '_> {
     }
 
     #[inline(always)]
+    fn flag_with(&mut self, engine: &mut ArithmeticDecoder<'_>, i: usize) -> bool {
+        engine.decode(&mut self.ctx.models[i]) == 1
+    }
+
+    #[inline(always)]
     fn flag(&mut self, i: usize) -> bool {
         self.bin(i) == 1
     }
@@ -1687,23 +1692,30 @@ impl Parser<'_, '_> {
         self.clear_coeffs();
         self.coeff_bounds.0 = size;
         let luma = c_idx == 0;
+        // Kept out of memory during the loops.
+        let mut engine = self.engine.clone();
 
         let transform_skip = self.pps.transform_skip_enabled_flag
             && !self.cu_transquant_bypass
             && log2_size <= self.pps.range_extension.log2_max_transform_skip_block_size
-            && self.flag(if luma {
-                ctx::TRANSFORM_SKIP_FLAG_LUMA
-            } else {
-                ctx::TRANSFORM_SKIP_FLAG_CHROMA
-            });
+            && self.flag_with(
+                &mut engine,
+                if luma {
+                    ctx::TRANSFORM_SKIP_FLAG_LUMA
+                } else {
+                    ctx::TRANSFORM_SKIP_FLAG_CHROMA
+                },
+            );
         // explicit_rdpcm_flag and explicit_rdpcm_dir_flag (inter blocks without transform).
         if inter
             && self.sps.range_extension.explicit_rdpcm_enabled_flag
             && (transform_skip || self.cu_transquant_bypass)
-            && self.flag(ctx::EXPLICIT_RDPCM_FLAG + usize::from(!luma))
+            && self.flag_with(&mut engine, ctx::EXPLICIT_RDPCM_FLAG + usize::from(!luma))
         {
-            self.explicit_rdpcm =
-                Some(self.flag(ctx::EXPLICIT_RDPCM_DIR_FLAG + usize::from(!luma)));
+            self.explicit_rdpcm = Some(self.flag_with(
+                &mut engine,
+                ctx::EXPLICIT_RDPCM_DIR_FLAG + usize::from(!luma),
+            ));
         }
 
         // last_sig_coeff_{x,y}_prefix (§9.3.4.2.3).
@@ -1722,7 +1734,10 @@ impl Parser<'_, '_> {
             .enumerate()
         {
             while prefix[k] < c_max
-                && self.flag(base + usize::from(ctx_offset) + (prefix[k] as usize >> ctx_shift))
+                && self.flag_with(
+                    &mut engine,
+                    base + usize::from(ctx_offset) + (prefix[k] as usize >> ctx_shift),
+                )
             {
                 prefix[k] += 1;
             }
@@ -1731,7 +1746,7 @@ impl Parser<'_, '_> {
         for k in 0..2 {
             last[k] = if prefix[k] > 3 {
                 let n = (prefix[k] >> 1) - 1;
-                let suffix = self.engine.decode_bypass_bits(n);
+                let suffix = engine.decode_bypass_run(n);
                 (1 << n) * (2 + (prefix[k] & 1)) + suffix
             } else {
                 prefix[k]
@@ -1801,7 +1816,7 @@ impl Parser<'_, '_> {
             let mut infer_sb_dc = false;
             let is_coded = if i < last_sub_block && i > 0 {
                 let inc = usize::from(right | below) + if luma { 0 } else { 2 };
-                let c = self.flag(ctx::CODED_SUB_BLOCK_FLAG + inc);
+                let c = self.flag_with(&mut engine, ctx::CODED_SUB_BLOCK_FLAG + inc);
                 infer_sb_dc = true;
                 c
             } else {
@@ -1828,7 +1843,6 @@ impl Parser<'_, '_> {
                 };
                 if start >= 0 {
                     let models = &mut self.ctx.models;
-                    let engine = &mut self.engine;
                     let sig_models = &mut models[ctx::SIG_COEFF_FLAG..ctx::SIG_COEFF_FLAG + 44];
                     let end = start as usize;
                     let table = sig_ctx.table;
@@ -1836,15 +1850,13 @@ impl Parser<'_, '_> {
                     if ts_ctx {
                         let idx = add.min(43);
                         let mut c = sig_models[idx].pack();
-                        let mut found = false;
+                        let before = n_sig;
                         for n in (1..=end).rev() {
-                            if engine.decode_packed(&mut c) == 1 {
-                                found = true;
-                                sig[n_sig] = n as u8;
-                                n_sig += 1;
-                            }
+                            let bin = usize::from(engine.decode_packed(&mut c));
+                            sig[n_sig & 15] = n as u8;
+                            n_sig += bin;
                         }
-                        if (infer_sb_dc && !found) || engine.decode_packed(&mut c) == 1 {
+                        if (infer_sb_dc && n_sig == before) || engine.decode_packed(&mut c) == 1 {
                             sig[n_sig] = 0;
                             n_sig += 1;
                         }
@@ -1852,15 +1864,13 @@ impl Parser<'_, '_> {
                     } else if log2_size >= 3 && prev_csbf == 3 {
                         let idx = (add + 2).min(43);
                         let mut c = sig_models[idx].pack();
-                        let mut found = false;
+                        let before = n_sig;
                         for n in (1..=end).rev() {
-                            if engine.decode_packed(&mut c) == 1 {
-                                found = true;
-                                sig[n_sig] = n as u8;
-                                n_sig += 1;
-                            }
+                            let bin = usize::from(engine.decode_packed(&mut c));
+                            sig[n_sig & 15] = n as u8;
+                            n_sig += bin;
                         }
-                        let infer_dc = infer_sb_dc && !found;
+                        let infer_dc = infer_sb_dc && n_sig == before;
                         let dc_sig = if infer_dc {
                             true
                         } else if sig_ctx.dc.is_none() {
@@ -1886,15 +1896,14 @@ impl Parser<'_, '_> {
                             sig_models[add + 2].pack(),
                             0,
                         ];
-                        let mut found = false;
+                        let before = n_sig;
                         for (idx_m1, &ci_raw) in table[1..=end].iter().enumerate().rev() {
-                            if engine.decode_packed(&mut c[usize::from(ci_raw) & 3]) == 1 {
-                                found = true;
-                                sig[n_sig] = (idx_m1 + 1) as u8;
-                                n_sig += 1;
-                            }
+                            let bin =
+                                usize::from(engine.decode_packed(&mut c[usize::from(ci_raw) & 3]));
+                            sig[n_sig & 15] = (idx_m1 + 1) as u8;
+                            n_sig += bin;
                         }
-                        let infer_dc = infer_sb_dc && !found;
+                        let infer_dc = infer_sb_dc && n_sig == before;
                         let dc_sig = if infer_dc {
                             true
                         } else if sig_ctx.dc.is_none() {
@@ -1921,15 +1930,14 @@ impl Parser<'_, '_> {
                         for j in 0..9 {
                             c[j] = sig_models[add + j].pack();
                         }
-                        let mut found = false;
+                        let before = n_sig;
                         for (idx_m1, &ci_raw) in table[1..=end].iter().enumerate().rev() {
-                            if engine.decode_packed(&mut c[usize::from(ci_raw) & 15]) == 1 {
-                                found = true;
-                                sig[n_sig] = (idx_m1 + 1) as u8;
-                                n_sig += 1;
-                            }
+                            let bin =
+                                usize::from(engine.decode_packed(&mut c[usize::from(ci_raw) & 15]));
+                            sig[n_sig & 15] = (idx_m1 + 1) as u8;
+                            n_sig += bin;
                         }
-                        if (infer_sb_dc && !found)
+                        if (infer_sb_dc && n_sig == before)
                             || engine.decode_packed(&mut c[usize::from(table[0]) & 15]) == 1
                         {
                             sig[n_sig] = 0;
@@ -1958,7 +1966,7 @@ impl Parser<'_, '_> {
                 ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + ctx_set * 4 + if luma { 0 } else { 16 };
             if n_sig == 1 {
                 let mut g1 = self.ctx.models[g1_base + 1].pack();
-                if self.engine.decode_packed(&mut g1) == 1 {
+                if engine.decode_packed(&mut g1) == 1 {
                     greater1_mask = 1;
                     greater1_ctx_state = 0;
                     greater1_count = 1;
@@ -1975,7 +1983,6 @@ impl Parser<'_, '_> {
                     g1_models[2].pack(),
                     g1_models[3].pack(),
                 ];
-                let engine = &mut self.engine;
                 for k in 0..n_sig.min(8) {
                     if engine.decode_packed(&mut g[usize::from(greater1_ctx_state & 3)]) == 1 {
                         greater1_mask |= 1u8 << k;
@@ -1992,8 +1999,10 @@ impl Parser<'_, '_> {
             }
             let mut greater2 = false;
             if first_g1.is_some() {
-                greater2 = self
-                    .flag(ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + ctx_set + if luma { 0 } else { 4 });
+                greater2 = self.flag_with(
+                    &mut engine,
+                    ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + ctx_set + if luma { 0 } else { 4 },
+                );
             }
 
             // `escapeDataPresent` of §7.3.8.11: a second greater1 flag, more
@@ -2004,7 +2013,7 @@ impl Parser<'_, '_> {
             // decoder does.
             let escape_data_present = n_sig > 8 || greater1_count > 1 || greater2;
             if escape_data_present && self.sps.range_extension.cabac_bypass_alignment_enabled_flag {
-                self.engine.align_bypass();
+                engine.align_bypass();
             }
 
             let last_sig_pos = usize::from(sig[0]);
@@ -2014,7 +2023,7 @@ impl Parser<'_, '_> {
             // The sign flags come as one run of bypass bins, `sig[0]`'s first, with the hidden
             // one (the lowest position) absent from the end.
             let coded_signs = n_sig - usize::from(sign_hidden);
-            let signs = self.engine.decode_bypass_bits(coded_signs as u32);
+            let signs = engine.decode_bypass_run(coded_signs as u32);
             let sb_base = (ys << 2) * size + (xs << 2);
             let (mut max_rx, mut max_ry) = (0usize, 0usize);
 
@@ -2056,7 +2065,15 @@ impl Parser<'_, '_> {
                     };
                     let mut abs = base;
                     if base == threshold {
-                        let rem = self.coeff_abs_level_remaining(rice)?;
+                        let rem = match engine.decode_short_remaining(rice) {
+                            Some(rem) => rem,
+                            None => {
+                                // By value: a reference would keep the engine in memory.
+                                let rem;
+                                (engine, rem) = Self::coeff_abs_level_remaining(engine, rice);
+                                rem?
+                            }
+                        };
                         if persistent_rice && first_remaining {
                             let stat = &mut self.ctx.stat_coeff[sb_type];
                             // In u64: the shift reaches 32 before `rem` stops raising it.
@@ -2104,36 +2121,39 @@ impl Parser<'_, '_> {
             self.coeff_bounds.1 = self.coeff_bounds.1.max((xs << 2) + max_rx + 1);
             self.coeff_bounds.2 = self.coeff_bounds.2.max((ys << 2) + max_ry + 1);
         }
+        self.engine = engine;
         Ok(transform_skip)
     }
 
     /// `coeff_abs_level_remaining` (§9.3.3.11): Rice prefix/suffix, then Exp-Golomb escape.
-    #[inline(always)]
-    fn coeff_abs_level_remaining(&mut self, rice: u32) -> Result<u32, Error> {
-        // Valid levels stay far below 2^28, and so does the Rice parameter that tracks them;
-        // a forged run of large levels would raise it until `prefix << rice` overflows.
-        if rice > 28 {
-            return Err(Error::Invalid("Rice parameter too large"));
-        }
-        let prefix = self.engine.decode_bypass_unary_capped(32);
-        if prefix > 32 {
-            return Err(Error::Invalid("coeff_abs_level_remaining prefix too long"));
-        }
-        if prefix <= 3 {
-            if rice == 0 {
-                Ok(prefix)
-            } else {
-                Ok((prefix << rice) + self.engine.decode_bypass_bits(rice))
+    #[cold]
+    fn coeff_abs_level_remaining(
+        mut engine: ArithmeticDecoder<'_>,
+        rice: u32,
+    ) -> (ArithmeticDecoder<'_>, Result<u32, Error>) {
+        let mut remaining = || {
+            // Valid levels stay far below 2^28, and so does the Rice parameter that tracks them;
+            // a forged run of large levels would raise it until `prefix << rice` overflows.
+            if rice > 28 {
+                return Err(Error::Invalid("Rice parameter too large"));
             }
-        } else {
+            let prefix = engine.decode_bypass_unary_capped(32);
+            if prefix > 32 {
+                return Err(Error::Invalid("coeff_abs_level_remaining prefix too long"));
+            }
+            if prefix <= 3 {
+                return Ok((prefix << rice) + engine.decode_bypass_bits(rice));
+            }
             let n = prefix - 3 + rice;
             if n > 32 {
                 return Err(Error::Invalid("coeff_abs_level_remaining suffix too long"));
             }
             let base = ((1u64 << (prefix - 3)) + 2) << rice;
-            let v = base + u64::from(self.engine.decode_bypass_bits(n));
+            let v = base + u64::from(engine.decode_bypass_bits(n));
             u32::try_from(v).map_err(|_| Error::Invalid("coeff_abs_level_remaining overflow"))
-        }
+        };
+        let result = remaining();
+        (engine, result)
     }
 }
 
