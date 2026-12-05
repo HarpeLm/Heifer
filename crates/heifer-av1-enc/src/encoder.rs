@@ -52,6 +52,9 @@ pub struct EncoderConfig {
     /// Colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273) written
     /// in the sequence header; `(2, 2, 2)` writes none.
     pub colour: (u8, u8, u8),
+    /// `chroma_sample_position` of 4:2:0 pictures: 0 = unknown, 1 = vertical (left, between
+    /// two rows), 2 = colocated (on the top-left luma sample).
+    pub chroma_sample_position: u8,
 }
 
 impl Default for EncoderConfig {
@@ -61,6 +64,7 @@ impl Default for EncoderConfig {
             chroma_format: ChromaFormat::Yuv420,
             full_range: false,
             colour: (2, 2, 2),
+            chroma_sample_position: 0,
         }
     }
 }
@@ -91,6 +95,13 @@ impl EncoderConfig {
     #[must_use]
     pub const fn with_colour(mut self, colour: (u8, u8, u8)) -> Self {
         self.colour = colour;
+        self
+    }
+
+    /// Sets [`chroma_sample_position`](Self::chroma_sample_position).
+    #[must_use]
+    pub const fn with_chroma_sample_position(mut self, position: u8) -> Self {
+        self.chroma_sample_position = position;
         self
     }
 }
@@ -131,10 +142,24 @@ pub fn encode_image(
     planes: Planes<'_>,
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
+    encode_tiled(width, height, planes, config, 1)
+}
+
+/// [`encode_image`] with about `tiles` tiles, more when the picture needs them.
+pub(crate) fn encode_tiled(
+    width: u32,
+    height: u32,
+    planes: Planes<'_>,
+    config: &EncoderConfig,
+    tiles: usize,
+) -> Result<EncodedImage, Error> {
     if width == 0 || height == 0 || width > 65536 || height > 65536 {
         return Err(Error::InvalidInput("picture size must be 1 to 65536"));
     }
     let bit_depth = planes.bit_depth;
+    if config.chroma_sample_position > 2 {
+        return Err(Error::InvalidInput("chroma_sample_position must be 0 to 2"));
+    }
     if bit_depth != 8 && bit_depth != 10 {
         return Err(Error::Unsupported("bit depth other than 8 or 10"));
     }
@@ -179,6 +204,7 @@ pub fn encode_image(
         sub_y,
         colour: config.colour,
         full_range: config.full_range,
+        chroma_sample_position: config.chroma_sample_position,
         enable_intra_edge_filter: false,
     };
     let (mi_cols, mi_rows) = seq.mi_size();
@@ -230,7 +256,7 @@ pub fn encode_image(
         skips: vec![false; mi_stride * rows],
         block_size: 6, // BLOCK_16X16
     };
-    let tiling = Tiling::new(mi_cols, mi_rows, 1);
+    let tiling = Tiling::new(mi_cols, mi_rows, tiles);
     let mut fwd = Forward::new(u32::from(bit_depth));
     let mut tiles = Vec::with_capacity(tiling.count());
     for r in tiling.row_starts.windows(2) {
@@ -297,19 +323,45 @@ mod tests {
 
     #[test]
     fn decoder_reproduces_the_reconstruction() {
-        for (w, h) in [(64usize, 64usize), (65, 33), (8, 8), (130, 70), (1, 1)] {
+        // (width, height, bit depth, monochrome, tiles wanted).
+        let cases = [
+            (64usize, 64usize, 8, false, 1),
+            (65, 33, 8, false, 1),
+            (8, 8, 10, false, 1),
+            (130, 70, 10, false, 1),
+            (1, 1, 8, true, 1),
+            (77, 45, 8, true, 1),
+            (200, 130, 8, false, 4),
+            (300, 70, 10, false, 3),
+            (4160, 16, 8, false, 1), // 65 superblocks wide: two tile columns needed
+        ];
+        for (w, h, bit_depth, monochrome, tiles) in cases {
             for q in [1u8, 40, 120, 255] {
                 let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-                let y = gradient(w, h, 7);
-                let u = gradient(cw, ch, 3);
-                let v = gradient(cw, ch, 5);
+                let scale = |p: Vec<u16>| -> Vec<u16> {
+                    p.into_iter().map(|v| v << (bit_depth - 8)).collect()
+                };
+                let y = scale(gradient(w, h, 7));
+                let u = scale(gradient(cw, ch, 3));
+                let v = scale(gradient(cw, ch, 5));
                 let planes = Planes {
                     y: &y,
-                    chroma: Some((&u, &v)),
-                    bit_depth: 8,
+                    chroma: (!monochrome).then_some((&u[..], &v[..])),
+                    bit_depth,
                 };
-                let config = EncoderConfig::default().with_base_q_idx(q);
-                let image = encode_image(w as u32, h as u32, planes, &config).unwrap();
+                let config = EncoderConfig::default()
+                    .with_base_q_idx(q)
+                    .with_chroma_format(if monochrome {
+                        ChromaFormat::Monochrome
+                    } else {
+                        ChromaFormat::Yuv420
+                    });
+                let image = encode_tiled(w as u32, h as u32, planes, &config, tiles).unwrap();
+                let frames = heifer_av1_dec::frames(&image.data, &image.sequence_header).unwrap();
+                let header = &frames[0].header.tile_info;
+                if tiles > 1 || w > 4096 {
+                    assert!(header.cols * header.rows > 1, "{w}x{h}: one tile");
+                }
                 let picture = decode(&image);
                 assert_eq!(picture.planes, image.reconstruction, "{w}x{h} q {q}");
             }
