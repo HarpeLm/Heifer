@@ -87,6 +87,7 @@ pub struct IntraBlock {
     pub smooth_neighbour: bool,
     /// Largest valid coordinates of the plane (`maxX`, `maxY`).
     pub max_x: usize,
+    /// See `max_x`.
     pub max_y: usize,
     /// Bits per sample.
     pub bit_depth: u32,
