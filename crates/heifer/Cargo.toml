@@ -1,6 +1,6 @@
 [package]
 name = "heifer"
-description = "Pure-Rust HEIC/HEIF (and .heics) decoder and encoder — #![forbid(unsafe_code)], zero C/libheif dependency, WASM-ready, image crate support"
+description = "HEIC and AVIF decoder (and HEIC encoder) in pure Rust: reads iPhone photos with no C, no libheif, no dav1d and no unsafe code. WASM-ready, image crate support."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/heifer"
-keywords = ["heic", "heif", "hevc", "wasm", "image"]
+keywords = ["heic", "heif", "avif", "decoder", "image"]
 categories = ["multimedia::images", "multimedia::encoding", "parser-implementations", "wasm"]
 
 [dependencies]
