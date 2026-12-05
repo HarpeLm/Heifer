@@ -25,6 +25,7 @@ pub(crate) struct Sequence {
     /// Colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273).
     pub(crate) colour: (u8, u8, u8),
     pub(crate) full_range: bool,
+    pub(crate) chroma_sample_position: u8,
     pub(crate) enable_intra_edge_filter: bool,
 }
 
@@ -86,7 +87,7 @@ impl Sequence {
                 }
             }
             if self.sub_x && self.sub_y {
-                w.f(2, 0); // chroma_sample_position: unknown
+                w.f(2, u32::from(self.chroma_sample_position));
             }
         }
         w.bit(false); // separate_uv_delta_q
