@@ -127,6 +127,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "heifer-av1-enc"
+version = "1.0.0"
+dependencies = [
+ "heifer-av1-dec",
+ "thiserror",
+]
+
+[[package]]
 name = "heifer-cli"
 version = "1.0.0"
 dependencies = [
