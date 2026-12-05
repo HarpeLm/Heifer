@@ -144,9 +144,9 @@ A pure-Rust AV1 intra encoder, `heifer-av1-enc`, behind the `avif-encoder` featu
 and reconstructed with the decoder's own code, and every picture decodes identically in
 `heifer-av1-dec` and dav1d.
 
-- Done: 8 and 10 bits, 4:2:0 and monochrome, alpha as an auxiliary `av01` item, `av1C` and the
+- Done: 8 and 10 bits, 4:2:0, 4:4:4 and monochrome, alpha as an auxiliary `av01` item, `av1C` and the
   `avif`/`miaf` brands in `heifer-isobmff`.
-- Next: 4:4:4, 4:2:2 and lossless; intra modes beyond DC, partitions and transform types chosen
+- Next: 4:2:2 and lossless; intra modes beyond DC, partitions and transform types chosen
   by rate-distortion cost; the deblocking filter and CDEF; tiles encoded in parallel.
 - Later: AVIF image sequences and HDR, which are errors (`Error::Unsupported`) until then.
 
