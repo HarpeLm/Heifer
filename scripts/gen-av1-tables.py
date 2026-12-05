@@ -161,6 +161,7 @@ def init(name, coeff):
 cdf_out += ["", "/// The CDFs of a tile (`init_non_coeff_cdfs()` and `init_coeff_cdfs()`).",
             "#[derive(Clone)]", "pub struct Cdfs {"]
 for name, dims, _, coeff in cdfs:
+    cdf_out.append(f"    /// `{name}`" + (", for the quantizer context" if coeff else "") + ".")
     cdf_out.append(f"    pub {field(name)}: {rust_type('u16', MV_COPIES.get(name, []) + (dims[1:] if coeff else dims))},")
 cdf_out += ["    /// `DeltaLFMultiCdf`: one copy of `Default_Delta_Lf_Cdf` per loop filter level.",
             f"    pub delta_lf_multi: [{rust_type('u16', next(d for n, d, _, _ in cdfs if n == 'Default_Delta_Lf_Cdf'))}; 4],",
