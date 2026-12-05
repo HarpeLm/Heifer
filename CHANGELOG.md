@@ -6,8 +6,9 @@
 
 - AVIF encoding (planned for 1.1.0), behind the new `avif-encoder` feature:
   `EncodeOptions::with_codec(EncodeCodec::Av1)` writes AVIF files, and the CLI writes `.avif`
-  outputs. Still images in 8 or 10 bits, YCbCr 4:2:0, with alpha. Other formats, image sequences
-  and HDR gain maps are `Error::Unsupported` with AV1 for now.
+  outputs (`--format 444` for full-resolution chroma). Still images in 8 or 10 bits, YCbCr 4:2:0
+  or 4:4:4, with alpha. Other formats, image sequences and HDR gain maps are
+  `Error::Unsupported` with AV1 for now.
 - New crate `heifer-av1-enc`: a pure-Rust AV1 intra encoder (reduced still picture header, one
   key frame). It reconstructs blocks with the code of `heifer-av1-dec`, and dav1d decodes its
   pictures identically.
