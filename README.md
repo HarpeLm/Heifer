@@ -116,7 +116,7 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 | Encoding | HEVC Main and Main 10, 4:2:0 to lossless, sequences, alpha, gain maps, metadata | AV1 |
 
 **AVIF encoding** is coming in 1.1 (`avif-encoder` feature, `heifer-av1-enc` crate): still images
-in 8 or 10 bits, 4:2:0, with alpha, that dav1d decodes exactly as heifer does.
+in 8 or 10 bits, 4:2:0 or 4:4:4, with alpha, that dav1d decodes exactly as heifer does.
 
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
