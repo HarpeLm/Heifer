@@ -111,6 +111,7 @@ name = "heifer"
 version = "1.0.0"
 dependencies = [
  "heifer-av1-dec",
+ "heifer-av1-enc",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
