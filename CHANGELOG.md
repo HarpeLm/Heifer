@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-05
 
-Last breaking changes before 1.0, so that later versions can add fields without breaking anyone.
+First stable release: the public API now follows semver, and later 1.x versions only add to it. These are the last breaking changes, so that later versions can add fields without breaking anyone.
 
 **Breaking**
 
