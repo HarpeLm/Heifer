@@ -1,4 +1,5 @@
-//! Writing of HEIF files: HEVC-coded image items, an optional alpha plane, and their properties.
+//! Writing of HEIF files: HEVC-coded (HEIC) or AV1-coded (AVIF) image items, an optional alpha
+//! plane, and their properties.
 //!
 //! ```
 //! use heifer_isobmff::boxes::HevcConfig;
@@ -15,7 +16,7 @@
 //! ```
 
 use crate::ItemId;
-use crate::boxes::{ColorInfo, HevcConfig};
+use crate::boxes::{Av1Config, ColorInfo, HevcConfig};
 
 /// `auxC` type of alpha planes.
 pub const ALPHA_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
@@ -61,6 +62,52 @@ impl<'a> ImageSpec<'a> {
             crop: None,
         }
     }
+}
+
+/// `auxC` type of alpha planes in AVIF files (MPEG-B CICP).
+pub const AVIF_ALPHA_URN: &str = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+
+/// An AV1-coded image (AVIF) to add to a file.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Av1ImageSpec<'a> {
+    /// Width in pixels (`ispe`).
+    pub width: u32,
+    /// Height in pixels (`ispe`).
+    pub height: u32,
+    /// Decoder configuration (`av1C`), with the sequence header in its `config_obus`.
+    pub config: Av1Config,
+    /// The item data: the OBUs of one AV1 frame, without temporal delimiter.
+    pub data: &'a [u8],
+    /// Colour information (`colr`), if any.
+    pub color: Option<ColorInfo>,
+    /// Auxiliary image type (`auxC`), e.g. [`AVIF_ALPHA_URN`]; `None` for a regular image.
+    pub auxiliary_type: Option<&'a str>,
+    /// Whether the item is hidden (e.g. an alpha plane or a thumbnail).
+    pub hidden: bool,
+}
+
+impl<'a> Av1ImageSpec<'a> {
+    /// A visible image without colour information.
+    pub fn new(width: u32, height: u32, config: Av1Config, data: &'a [u8]) -> Self {
+        Self {
+            width,
+            height,
+            config,
+            data,
+            color: None,
+            auxiliary_type: None,
+            hidden: false,
+        }
+    }
+}
+
+/// The properties that every kind of coded image may have.
+struct CommonProperties<'a> {
+    size: (u32, u32),
+    color: Option<&'a ColorInfo>,
+    auxiliary_type: Option<&'a str>,
+    crop: Option<(u32, u32)>,
 }
 
 /// An image sequence track (`moov`/`trak`, handler `pict`) to add to a file with
@@ -431,6 +478,8 @@ pub struct HeifWriter {
     has_tmap: bool,
     /// The image sequence track, if any.
     sequence: Option<SequenceTrack>,
+    /// Whether the file has `av01` items, which makes it an AVIF file.
+    av1: bool,
 }
 
 impl HeifWriter {
@@ -442,16 +491,6 @@ impl HeifWriter {
     /// Adds an `hvc1` image item and returns its ID. The first image added is the primary
     /// image unless [`set_primary`](Self::set_primary) says otherwise.
     pub fn add_image(&mut self, image: &ImageSpec<'_>) -> ItemId {
-        let mut properties = vec![
-            (self.property(hvcc_box(&image.config)), true),
-            (
-                self.property(full_box(b"ispe", 0, 0, |b| {
-                    b.extend_from_slice(&image.width.to_be_bytes());
-                    b.extend_from_slice(&image.height.to_be_bytes());
-                })),
-                false,
-            ),
-        ];
         let channels: &[u8] = if image.config.chroma_format == 0 {
             &[image.config.bit_depth_luma]
         } else {
@@ -461,6 +500,67 @@ impl HeifWriter {
                 image.config.bit_depth_chroma,
             ]
         };
+        let properties = self.image_properties(
+            hvcc_box(&image.config),
+            channels,
+            &CommonProperties {
+                size: (image.width, image.height),
+                color: image.color.as_ref(),
+                auxiliary_type: image.auxiliary_type,
+                crop: image.crop,
+            },
+        );
+        let mut data = Vec::new();
+        for nal in image.slices {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        self.add_item(*b"hvc1", image.hidden, properties, data)
+    }
+
+    /// Adds an `av01` image item (AVIF) and returns its ID. The first image added is the primary
+    /// image unless [`set_primary`](Self::set_primary) says otherwise.
+    pub fn add_av1_image(&mut self, image: &Av1ImageSpec<'_>) -> ItemId {
+        let c = &image.config;
+        let channels: &[u8] = if c.monochrome {
+            &[c.bit_depth]
+        } else {
+            &[c.bit_depth; 3]
+        };
+        let av1c = make_box(b"av1C", |b| b.extend(c.to_bytes()));
+        let properties = self.image_properties(
+            av1c,
+            channels,
+            &CommonProperties {
+                size: (image.width, image.height),
+                color: image.color.as_ref(),
+                auxiliary_type: image.auxiliary_type,
+                crop: None,
+            },
+        );
+        self.av1 = true;
+        self.add_item(*b"av01", image.hidden, properties, image.data.to_vec())
+    }
+
+    /// The properties of a coded image: its decoder configuration `config` (a whole box), then
+    /// `ispe`, `pixi`, `colr`, `auxC` and `clap`.
+    fn image_properties(
+        &mut self,
+        config: Vec<u8>,
+        channels: &[u8],
+        common: &CommonProperties<'_>,
+    ) -> Vec<(u16, bool)> {
+        let (width, height) = common.size;
+        let mut properties = vec![
+            (self.property(config), true),
+            (
+                self.property(full_box(b"ispe", 0, 0, |b| {
+                    b.extend_from_slice(&width.to_be_bytes());
+                    b.extend_from_slice(&height.to_be_bytes());
+                })),
+                false,
+            ),
+        ];
         properties.push((
             self.property(full_box(b"pixi", 0, 0, |b| {
                 b.push(channels.len() as u8);
@@ -468,10 +568,10 @@ impl HeifWriter {
             })),
             false,
         ));
-        if let Some(color) = &image.color {
+        if let Some(color) = common.color {
             properties.push((self.property(colr_box(color)), false));
         }
-        if let Some(urn) = image.auxiliary_type {
+        if let Some(urn) = common.auxiliary_type {
             properties.push((
                 self.property(full_box(b"auxC", 0, 0, |b| {
                     b.extend_from_slice(urn.as_bytes());
@@ -480,13 +580,13 @@ impl HeifWriter {
                 true,
             ));
         }
-        if let Some((w, h)) = image.crop {
+        if let Some((w, h)) = common.crop {
             // Offsets of the centre of the kept area from the centre of the image, in halves.
             let clap = make_box(b"clap", |b| {
                 for v in [w, 1, h, 1] {
                     b.extend_from_slice(&v.to_be_bytes());
                 }
-                for (kept, full) in [(w, image.width), (h, image.height)] {
+                for (kept, full) in [(w, width), (h, height)] {
                     let offset = i64::from(kept) - i64::from(full);
                     b.extend_from_slice(&(offset as i32).to_be_bytes());
                     b.extend_from_slice(&2u32.to_be_bytes());
@@ -494,12 +594,7 @@ impl HeifWriter {
             });
             properties.push((self.property(clap), true));
         }
-        let mut data = Vec::new();
-        for nal in image.slices {
-            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            data.extend_from_slice(nal);
-        }
-        self.add_item(*b"hvc1", image.hidden, properties, data)
+        properties
     }
 
     /// Adds a `grid` derived image made of `tiles` (row by row, all of the same size), cropped
@@ -644,6 +739,17 @@ impl HeifWriter {
         alpha
     }
 
+    /// Adds an AV1-coded alpha plane (a hidden auxiliary image) to `image`.
+    pub fn add_av1_alpha(&mut self, image: ItemId, alpha: &Av1ImageSpec<'_>) -> ItemId {
+        let alpha = self.add_av1_image(&Av1ImageSpec {
+            auxiliary_type: Some(AVIF_ALPHA_URN),
+            hidden: true,
+            ..alpha.clone()
+        });
+        self.add_reference(*b"auxl", alpha, &[image]);
+        alpha
+    }
+
     /// Adds an `Exif` metadata item describing `image`. `tiff` is the TIFF data, starting with
     /// `II*\0` or `MM\0*`.
     pub fn add_exif(&mut self, image: ItemId, tiff: &[u8]) -> ItemId {
@@ -759,7 +865,7 @@ impl HeifWriter {
             content_type: None,
             data,
         });
-        if self.primary.is_none() && item_type == *b"hvc1" && !hidden {
+        if self.primary.is_none() && (item_type == *b"hvc1" || item_type == *b"av01") && !hidden {
             self.primary = Some(id);
         }
         id
@@ -776,10 +882,17 @@ impl HeifWriter {
             4
         };
 
+        let hevc = self.items.iter().any(|i| i.item_type == *b"hvc1");
         let ftyp = make_box(b"ftyp", |b| {
-            b.extend_from_slice(b"heic");
+            b.extend_from_slice(if self.av1 && !hevc { b"avif" } else { b"heic" });
             b.extend_from_slice(&0u32.to_be_bytes());
-            b.extend_from_slice(b"mif1heic");
+            b.extend_from_slice(b"mif1");
+            if hevc || !self.av1 {
+                b.extend_from_slice(b"heic");
+            }
+            if self.av1 {
+                b.extend_from_slice(b"avifmiaf");
+            }
             if self.has_tmap {
                 b.extend_from_slice(b"tmap");
             }
@@ -1281,6 +1394,34 @@ mod tests {
             .filter(|p| matches!(p, Property::ImageSize { .. }))
             .count();
         assert_eq!(ispe, 1);
+    }
+
+    #[test]
+    fn avif_image_with_alpha_round_trips() {
+        let config = Av1Config::new(0, 8, 8, false, true, true, vec![0x0A, 1, 0]);
+        let alpha_config = Av1Config::new(0, 8, 8, true, true, true, vec![0x0A, 1, 1]);
+        let mut w = HeifWriter::new();
+        let image = w.add_av1_image(&Av1ImageSpec::new(33, 17, config.clone(), &[0x32, 1, 7]));
+        let alpha = w.add_av1_alpha(
+            image,
+            &Av1ImageSpec::new(33, 17, alpha_config.clone(), &[0x32, 1, 8]),
+        );
+        let bytes = w.finish();
+        let file = HeifFile::parse(&bytes).unwrap();
+        assert_eq!(file.file_type.major_brand.0, *b"avif");
+        assert!(file.file_type.has_brand(b"mif1") && file.file_type.has_brand(b"miaf"));
+        assert!(!file.file_type.has_brand(b"heic"));
+        assert_eq!(file.primary_id, image);
+        assert_eq!(file.image_size(image).unwrap(), Some((33, 17)));
+        assert_eq!(file.av1_config(image).unwrap().unwrap(), config);
+        assert_eq!(file.av1_config(alpha).unwrap().unwrap(), alpha_config);
+        assert_eq!(*file.item_data(image).unwrap(), [0x32, 1, 7]);
+        assert_eq!(file.referencing_items(image, b"auxl"), vec![alpha]);
+        assert!(file.item(alpha).unwrap().hidden);
+        assert!(file.item_properties(alpha).unwrap().any(|p| matches!(
+            p,
+            Property::AuxiliaryType(urn) if urn == AVIF_ALPHA_URN
+        )));
     }
 
     #[test]
