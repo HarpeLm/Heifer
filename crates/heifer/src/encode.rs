@@ -15,6 +15,8 @@
 //! not opaque, is coded as a monochrome auxiliary image.
 //!
 //! [`EncodeOptions::format`] selects full-resolution chroma (4:4:4) or lossless GBR coding instead.
+//! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
+//! still images in 4:2:0, with alpha).
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -25,6 +27,9 @@ use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
 use heifer_isobmff::writer::{ALPHA_URN, HeifWriter, ImageSpec, SequenceTrack};
 
 use crate::{Error, HdrImage, Image, Metadata};
+
+#[cfg(feature = "avif-encoder")]
+mod avif;
 
 /// Size of grid tiles.
 const TILE: u32 = 512;
@@ -69,6 +74,19 @@ impl EncodeSpeed {
     }
 }
 
+/// The codec of the encoded image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum EncodeCodec {
+    /// HEVC: a HEIC file (default).
+    #[default]
+    Hevc,
+    /// AV1: an AVIF file. Still images only, in YCbCr 4:2:0 for now (requires the
+    /// `avif-encoder` feature).
+    #[cfg(feature = "avif-encoder")]
+    Av1,
+}
+
 /// Encoding options.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -89,6 +107,8 @@ pub struct EncodeOptions {
     pub speed: EncodeSpeed,
     /// Chroma format and coding mode. Default: [`EncodeFormat::Ycbcr420`].
     pub format: EncodeFormat,
+    /// Codec, and so file type: HEIC or AVIF. Default: [`EncodeCodec::Hevc`].
+    pub codec: EncodeCodec,
 }
 
 impl Default for EncodeOptions {
@@ -106,7 +126,7 @@ impl Default for EncodeOptions {
 /// ```
 impl EncodeOptions {
     /// The default options: quality 80, all cores, keyframe every 30 frames, 2 consecutive
-    /// B-frames, medium speed, 4:2:0.
+    /// B-frames, medium speed, 4:2:0, HEVC.
     pub const fn new() -> Self {
         Self {
             quality: 80,
@@ -115,6 +135,7 @@ impl EncodeOptions {
             b_frames: 2,
             speed: EncodeSpeed::Medium,
             format: EncodeFormat::Ycbcr420,
+            codec: EncodeCodec::Hevc,
         }
     }
 
@@ -160,6 +181,13 @@ impl EncodeOptions {
     #[must_use]
     pub const fn with_format(mut self, format: EncodeFormat) -> Self {
         self.format = format;
+        self
+    }
+
+    /// Sets [`codec`](Self::codec).
+    #[must_use]
+    pub const fn with_codec(mut self, codec: EncodeCodec) -> Self {
+        self.codec = codec;
         self
     }
 }
@@ -339,6 +367,7 @@ pub fn encode_sequence(
         .first()
         .ok_or(Error::Invalid("image sequence without frames"))?;
     check_image(first)?;
+    check_still_codec(options, "image sequences")?;
     if durations.len() != frames.len() {
         return Err(Error::Invalid("one duration per frame is needed"));
     }
@@ -703,6 +732,7 @@ pub fn encode_hdr_with_metadata(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_image(base)?;
+    check_still_codec(options, "HDR gain maps")?;
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -849,6 +879,15 @@ fn encode_monochrome(
         .map(|p| add_picture(writer, p, (TILE, TILE), true, 8, None, None))
         .collect();
     Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
+}
+
+/// Refuses `what` (a feature of HEIC files only) with AV1.
+fn check_still_codec(options: &EncodeOptions, what: &str) -> Result<(), Error> {
+    match options.codec {
+        EncodeCodec::Hevc => Ok(()),
+        #[cfg(feature = "avif-encoder")]
+        EncodeCodec::Av1 => Err(Error::Unsupported(format!("AVIF encoding of {what}"))),
+    }
 }
 
 fn check_image(image: &Image) -> Result<(), Error> {
@@ -1021,6 +1060,10 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
     writer: &mut HeifWriter,
 ) -> Result<ItemId, Error> {
+    #[cfg(feature = "avif-encoder")]
+    if options.codec == EncodeCodec::Av1 {
+        return avif::encode_image(source, has_alpha, icc, options, format, writer);
+    }
     let (width, height) = (source.width, source.height);
     let qp = options.qp();
     let (primaries, transfer) = if icc.is_some() { (2, 2) } else { (1, 13) };
