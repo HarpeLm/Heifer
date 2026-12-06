@@ -19,33 +19,32 @@ heifer: convert HEIC/HEIF photos, in pure Rust
 
 Usage:
   heifer <input> <output> [-q <quality>]        convert one file
-  heifer <frames>... <out.heics> [--fps <n>]     encode images as a HEIF sequence
+  heifer <frames>... <out.heics|out.avis> [--fps <n>] encode images as a HEIF/AVIF sequence
   heifer <inputs>... --to <format> [-o <dir>] [-q <quality>]
                                                  convert many files
   heifer info <files>...                         show size and metadata
 
-The formats come from the file extensions: heic (or heif, heics), avif, png, jpg, webp, tiff,
-bmp, gif.
+The formats come from the file extensions: heic (or heif, heics), avif (or avis), png, jpg, webp,
+tiff, bmp, gif.
 EXIF and ICC profiles are kept, and photos are written upright.
 
 Options:
   -q, --quality <0-100>       quality of HEIC, AVIF and JPEG output (default: 80, 90 for JPEG)
-      --format <mode>         HEIC/HEICS coding: 420 (default), 422, 444 or lossless;
-                              AVIF: 420 (default) or 444
+      --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless
       --lossless              same as --format lossless
-      --speed <preset>        HEIC/HEICS speed preset: fast, medium (default) or slow
+      --speed <preset>        HEIC/AVIF speed preset: fast, medium (default) or slow
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
-      --fps <n>               frame rate for .heics sequences from still images (default: 25)
-  -s, --max-size <size>       HEIC/HEICS/AVIF no larger than this (e.g. 500K, 2M): chooses quality
+      --fps <n>               frame rate for sequences from still images (default: 25)
+  -s, --max-size <size>       HEIC/AVIF no larger than this (e.g. 500K, 2M): chooses quality
       --aux                   also write every auxiliary image as PNG
       --depth                 also write the depth map as PNG
       --gain-map              also write the HDR gain map as PNG
       --frames                write every frame of an image sequence (burst, animation) instead
                               of the main image: out.png gives out-001.png, out-002.png, ...;
                               out.gif or out.apng gives one animated file
-                              A .heics output writes an animated GIF, APNG, HEIF sequence or
-                              multiple input images as a HEIF image sequence
+                              A .heics or .avis output writes an animated GIF, APNG, sequence or
+                              multiple input images as an image sequence
   -t, --to <format>           output format when converting several files
   -o, --out-dir <dir>         output folder (default: next to each input)
   -f, --force                 overwrite existing files
@@ -227,7 +226,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     } else if args.to.is_none()
         && args.out_dir.is_none()
         && (positional.len() == 2
-            || (positional.len() > 2 && positional.last().is_some_and(|p| is_heics(p))))
+            || (positional.len() > 2 && positional.last().is_some_and(|p| is_sequence_output(p))))
     {
         args.output = positional.pop();
     } else if args.to.is_none() && !positional.is_empty() {
@@ -257,7 +256,7 @@ fn main() -> ExitCode {
     if !args.info
         && !args.frames
         && args.inputs.len() > 1
-        && let Some(out) = args.output.as_deref().filter(|o| is_heics(o))
+        && let Some(out) = args.output.as_deref().filter(|o| is_sequence_output(o))
     {
         let refs: Vec<&Path> = args.inputs.iter().map(PathBuf::as_path).collect();
         if let Err(e) = write_sequence_paths(&refs, out, &args) {
@@ -320,6 +319,16 @@ fn is_heics(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_lowercase().as_str(), "heics" | "heifs" | "hifs"))
+}
+
+fn is_avis(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("avis"))
+}
+
+fn is_sequence_output(path: &Path) -> bool {
+    is_heics(path) || is_avis(path)
 }
 
 /// The frames of an animation (GIF, APNG, or a HEIF image sequence) and their durations in
@@ -466,7 +475,10 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         let durations = vec![dur; images.len()];
         (images, durations)
     };
-    let options = encode_options(args, args.quality.unwrap_or(80));
+    let mut options = encode_options(args, args.quality.unwrap_or(80));
+    if is_avis(output) {
+        options = options.with_codec(EncodeCodec::Av1);
+    }
     let (bytes, chosen_quality) = if let Some(max_bytes) = args.max_size {
         let (b, q) = heifer::encode_sequence_to_size(&images, &durations, max_bytes, &options)
             .map_err(|e| e.to_string())?;
@@ -534,22 +546,23 @@ fn read(input: &Path) -> Result<Decoded, String> {
 
 /// Rejects HEIC/HEICS options when the output format does not support them.
 fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
-    if !is_heics(output)
+    if !is_sequence_output(output)
         && (args.keyframe_interval.is_some() || args.b_frames.is_some() || args.fps.is_some())
     {
         return Err(
-            "--keyframe-interval, --b-frames and --fps only apply to .heics sequence output".into(),
+            "--keyframe-interval, --b-frames and --fps only apply to .heics/.avis sequence output"
+                .into(),
         );
     }
-    if !is_heif(output) && !is_avif(output) && args.format.is_some() {
-        return Err("the coding mode only applies to HEIC/HEICS/AVIF output".into());
+    if !is_heif(output) && !is_avif(output) && !is_avis(output) && args.format.is_some() {
+        return Err("the coding mode only applies to HEIC/HEICS/AVIF/AVIS output".into());
     }
-    if !is_heif(output) && args.speed.is_some() {
-        return Err("--speed only applies to HEIC/HEICS output".into());
+    if !is_heif(output) && !is_avif(output) && !is_avis(output) && args.speed.is_some() {
+        return Err("--speed only applies to HEIC/HEICS/AVIF/AVIS output".into());
     }
     if args.max_size.is_some() {
-        if !is_heif(output) && !is_avif(output) {
-            return Err("--max-size only applies to HEIC/HEICS/AVIF output".into());
+        if !is_heif(output) && !is_avif(output) && !is_avis(output) {
+            return Err("--max-size only applies to HEIC/HEICS/AVIF/AVIS output".into());
         }
         if args.quality.is_some() {
             return Err("--max-size chooses the quality: do not give -q as well".into());
@@ -565,7 +578,7 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     if args.frames {
         return write_frames(input, output, args);
     }
-    if is_heics(output) {
+    if is_sequence_output(output) {
         return write_sequence(input, output, args);
     }
     check_heic_only(args, output)?;
@@ -1558,12 +1571,30 @@ mod tests {
         assert_eq!(&bytes[8..12], b"avif");
         let image = heifer::decode(&bytes).unwrap();
         assert_eq!((image.width, image.height, image.has_alpha), (40, 30, true));
-        let args = parse("in.png out2.avif --format 444").unwrap().unwrap();
+        let args = parse("in.png out2.avif --format 444 --speed fast")
+            .unwrap()
+            .unwrap();
         convert(&input, &dir.join("out2.avif"), &args).unwrap();
         let bytes = std::fs::read(dir.join("out2.avif")).unwrap();
         assert_eq!(heifer::decode(&bytes).unwrap().width, 40);
-        let args = parse("in.png out3.avif --format 422").unwrap().unwrap();
-        assert!(convert(&input, &dir.join("out3.avif"), &args).is_err());
+        let args = parse("in.png out3.avif --format 422 --speed slow")
+            .unwrap()
+            .unwrap();
+        convert(&input, &dir.join("out3.avif"), &args).unwrap();
+        let bytes = std::fs::read(dir.join("out3.avif")).unwrap();
+        assert_eq!(heifer::decode(&bytes).unwrap().width, 40);
+        let args = parse("in.png out4.avif --lossless").unwrap().unwrap();
+        convert(&input, &dir.join("out4.avif"), &args).unwrap();
+        let bytes = std::fs::read(dir.join("out4.avif")).unwrap();
+        let dec = heifer::decode(&bytes).unwrap();
+        assert_eq!((dec.width, dec.height, dec.has_alpha), (40, 30, true));
+        for (x, y, p) in png.enumerate_pixels() {
+            let idx = (y as usize * 40 + x as usize) * 4;
+            assert_eq!(
+                &dec.data[idx..idx + 4],
+                &[p[0] as u16, p[1] as u16, p[2] as u16, p[3] as u16]
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1853,6 +1884,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(seq_422.frames.len(), 4);
+
+        // .avis AVIF sequence from PNG frames + --frames extraction + info.
+        let out_avis = dir.join("anim.avis");
+        let args_avis = parse("a b out.avis --speed fast --fps 10 -q 85")
+            .unwrap()
+            .unwrap();
+        write_sequence_paths(&refs, &out_avis, &args_avis).unwrap();
+        let avis_bytes = std::fs::read(&out_avis).unwrap();
+        let avis_seq = heifer::read_sequence(&avis_bytes).unwrap().unwrap();
+        assert_eq!(avis_seq.frames.len(), 4);
+        assert!(
+            avis_seq
+                .frames
+                .iter()
+                .all(|f| (f.duration - 0.1).abs() < 1e-3)
+        );
+        assert!(info(&out_avis).is_ok());
+        let extracted = dir.join("frame.png");
+        let frames_args = parse("anim.avis frame.png --frames").unwrap().unwrap();
+        convert(&out_avis, &extracted, &frames_args).unwrap();
+        assert!(dir.join("frame-004.png").exists());
 
         std::fs::remove_dir_all(dir).unwrap();
     }
