@@ -438,3 +438,80 @@ fn avifdec_reads_the_files() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn avif_sequence_gop_pyramid_and_alpha_round_trip() {
+    let (w, h) = (96usize, 64usize);
+    let frames: Vec<Image> = (0..10usize)
+        .map(|t| {
+            let mut img = photo(w as u32, h as u32, true);
+            for y in 16..36 {
+                for x in (14 + t * 3)..(34 + t * 3) {
+                    let idx = (y * w + x) * 4;
+                    img.data[idx] = 235;
+                    img.data[idx + 1] = 195;
+                    img.data[idx + 2] = 75;
+                    img.data[idx + 3] = 220;
+                }
+            }
+            img
+        })
+        .collect();
+    let durations = [0.05; 10];
+    let opts_gop = avif()
+        .with_speed(EncodeSpeed::Medium)
+        .with_quality(75)
+        .with_max_threads(4);
+    let opts_intra = opts_gop.with_keyframe_interval(1);
+
+    let gop_bytes = heifer::encode_sequence(&frames, &durations, &opts_gop).unwrap();
+    let intra_bytes = heifer::encode_sequence(&frames, &durations, &opts_intra).unwrap();
+    assert!(
+        gop_bytes.len() * 2 < intra_bytes.len(),
+        "10-frame GOP pyramid .avis ({}) should be well under half intra .avis ({})",
+        gop_bytes.len(),
+        intra_bytes.len()
+    );
+
+    let info = heifer::read_sequence(&gop_bytes).unwrap().unwrap();
+    assert_eq!(info.frames.len(), 10);
+    assert!(info.frames[0].keyframe);
+    assert!(info.frames[1..].iter().all(|f| !f.keyframe));
+
+    let dec_1t: Vec<Image> =
+        heifer::decode_sequence_with_options(&gop_bytes, &Options::new().with_max_threads(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    let dec_4t: Vec<Image> =
+        heifer::decode_sequence_with_options(&gop_bytes, &Options::new().with_max_threads(4))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert_eq!(dec_1t.len(), 10);
+    assert_eq!(dec_4t, dec_1t);
+    for (idx, (orig, dec)) in frames.iter().zip(&dec_1t).enumerate() {
+        let diff = difference(orig, dec);
+        assert!(diff[0] < 9.0, "frame {idx} diff {diff:?}");
+        assert_eq!(
+            heifer::decode_sequence_frame(&gop_bytes, idx).unwrap(),
+            *dec
+        );
+    }
+
+    if let Some(bin) = std::env::var_os("HEIFER_AVIFDEC") {
+        let dir = std::env::temp_dir().join(format!("heifer-avis-gop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let avis = dir.join("gop.avis");
+        let y4m = dir.join("all.y4m");
+        std::fs::write(&avis, &gop_bytes).unwrap();
+        let status = Command::new(&bin)
+            .args(["--index", "9"])
+            .arg(&avis)
+            .arg(&y4m)
+            .status()
+            .unwrap();
+        assert!(status.success(), "avifdec failed on 10-frame GOP .avis");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
