@@ -131,24 +131,24 @@ in 8 or 10 bits, 4:2:0 or 4:4:4, with alpha, that dav1d decodes exactly as heife
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Eleven fuzz targets run continuously on CI (**5,499+ hours** accumulated so far). Corrupted and
+Eleven fuzz targets run continuously on CI (**5,605+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `hevc` | 696 | 0 | 696 |
-| `decode` | 695 | 0 | 695 |
-| `container` | 694 | 0 | 694 |
-| `cabac` | 693 | 0 | 693 |
-| `parallel` | 690 | 0 | 690 |
-| `encode` | 509 | 0 | 509 |
-| `av1` | 403 | 25 | 428 |
-| `preview` | 316 | 21 | 337 |
-| `gain_map` | 315 | 21 | 337 |
-| `info` | 244 | 20 | 264 |
-| `image_decoder` | 244 | 16 | 260 |
-| **Total** | **5,499** | **104** | **5,603** |
+| `hevc` | 701 | 0 | 701 |
+| `decode` | 701 | 0 | 701 |
+| `container` | 699 | 0 | 699 |
+| `cabac` | 698 | 0 | 698 |
+| `parallel` | 695 | 0 | 695 |
+| `encode` | 515 | 0 | 515 |
+| `av1` | 424 | 25 | 450 |
+| `preview` | 332 | 21 | 353 |
+| `gain_map` | 331 | 21 | 353 |
+| `info` | 254 | 20 | 274 |
+| `image_decoder` | 254 | 16 | 270 |
+| **Total** | **5,605** | **104** | **5,709** |
 <!-- fuzz-hours:end -->
 
 ## Used by
