@@ -103,6 +103,10 @@ enum Role {
     Green,
     Blue,
     Alpha,
+    Cyan,
+    Magenta,
+    Yellow,
+    Black,
     /// A component heifer does not use (padded, depth, palette...): its samples are skipped.
     Unused,
 }
@@ -119,6 +123,10 @@ impl Role {
             Self::Green => Some(5),
             Self::Blue => Some(6),
             Self::Alpha => Some(7),
+            Self::Cyan => Some(8),
+            Self::Magenta => Some(9),
+            Self::Yellow => Some(10),
+            Self::Black => Some(11),
             Self::Unused => None,
         }
     }
@@ -138,6 +146,10 @@ fn role_of(component_type: u16) -> Role {
         5 => Role::Green,
         6 => Role::Blue,
         7 => Role::Alpha,
+        13 => Role::Cyan,
+        14 => Role::Magenta,
+        15 => Role::Yellow,
+        16 => Role::Black,
         _ => Role::Unused,
     }
 }
@@ -275,7 +287,7 @@ enum Mode {
 struct FrameLayout<'a> {
     reader: BitReader<'a>,
     entries: Vec<Entry>,
-    planes: [Option<Plane>; 8],
+    planes: [Option<Plane>; 12],
     mode: Mode,
 }
 
@@ -356,7 +368,7 @@ fn validate_entries(
     let descriptions = file.component_descriptions(id)?;
     let count = config.components.len();
     let mut entries = Vec::with_capacity(count);
-    let mut seen = [false; 8];
+    let mut seen = [false; 12];
     for (position, component) in config.components.iter().enumerate() {
         let role = match &descriptions {
             Some(descriptions) => {
@@ -396,11 +408,19 @@ fn validate_entries(
     let any_rgb = seen[4] || seen[5] || seen[6];
     let has_ycbcr = seen[1] && seen[2] && seen[3];
     let any_ycbcr = seen[1] || seen[2] || seen[3];
-    if any_rgb && (!has_rgb || any_ycbcr || seen[0]) {
+    let has_cmyk = seen[8] && seen[9] && seen[10] && seen[11];
+    let any_cmyk = seen[8] || seen[9] || seen[10] || seen[11];
+    if any_cmyk && (!has_cmyk || any_rgb || any_ycbcr || seen[0]) {
+        return Err(unsupported("without a complete CMYK component set"));
+    }
+    if has_cmyk && seen[7] {
+        return Err(unsupported("with CMYK and an alpha channel"));
+    }
+    if any_rgb && (!has_rgb || any_ycbcr || seen[0] || any_cmyk) {
         return Err(unsupported("without a complete RGB component set"));
     }
     let luma_only = seen[1] && !seen[2] && !seen[3];
-    if any_ycbcr && (!(has_ycbcr || luma_only) || seen[0]) {
+    if any_ycbcr && (!(has_ycbcr || luma_only) || seen[0] || any_cmyk) {
         return Err(unsupported("without a complete YCbCr component set"));
     }
     if config.sampling != 0 && !has_ycbcr {
@@ -408,7 +428,7 @@ fn validate_entries(
             "with subsampling but no complete YCbCr component set",
         ));
     }
-    if !has_rgb && !has_ycbcr && !seen[0] && !seen[1] {
+    if !has_rgb && !has_ycbcr && !has_cmyk && !seen[0] && !seen[1] {
         return Err(unsupported("without a component heifer understands"));
     }
     Ok((mode, entries))
@@ -444,6 +464,18 @@ pub(crate) fn info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, boo
         let bit_depth = luma.bit_depth.max(cb.bit_depth).max(cr.bit_depth) as u8;
         return Ok((width, height, bit_depth, has_alpha));
     }
+    if entries.iter().any(|entry| entry.role == Role::Cyan) {
+        let cyan = entry_of(&entries, Role::Cyan)?;
+        let magenta = entry_of(&entries, Role::Magenta)?;
+        let yellow = entry_of(&entries, Role::Yellow)?;
+        let black = entry_of(&entries, Role::Black)?;
+        let bit_depth = cyan
+            .bit_depth
+            .max(magenta.bit_depth)
+            .max(yellow.bit_depth)
+            .max(black.bit_depth) as u8;
+        return Ok((width, height, bit_depth, false));
+    }
     if let Some(mono) = entries.iter().find(|entry| entry.role == Role::Mono) {
         return Ok((width, height, mono.bit_depth as u8, has_alpha));
     }
@@ -473,7 +505,7 @@ fn layout<'a>(
         return Err(Error::Invalid("uncompressed image data is truncated"));
     }
 
-    let mut planes: [Option<Plane>; 8] = std::array::from_fn(|_| None);
+    let mut planes: [Option<Plane>; 12] = std::array::from_fn(|_| None);
     for entry in &entries {
         if let Some(index) = entry.role.plane() {
             let (w, h) = component_size(entry.role, config.sampling, width, height)?;
@@ -534,7 +566,7 @@ fn read_sample(reader: &mut BitReader<'_>, entry: &Entry) -> Result<u16, Error> 
     reader.read(entry.bit_depth)
 }
 
-fn store(planes: &mut [Option<Plane>; 8], entry: &Entry, x: u32, y: u32, value: u16) {
+fn store(planes: &mut [Option<Plane>; 12], entry: &Entry, x: u32, y: u32, value: u16) {
     if let Some(index) = entry.role.plane() {
         if let Some(plane) = &mut planes[index] {
             plane.set(x, y, value);
@@ -546,7 +578,7 @@ fn store(planes: &mut [Option<Plane>; 8], entry: &Entry, x: u32, y: u32, value: 
 fn decode_tile(
     reader: &mut BitReader<'_>,
     entries: &[Entry],
-    planes: &mut [Option<Plane>; 8],
+    planes: &mut [Option<Plane>; 12],
     config: &UncompressedConfig,
     mode: Mode,
     tile_col: u32,
@@ -671,7 +703,7 @@ fn decode_tile(
 fn decode_component_rows(
     reader: &mut BitReader<'_>,
     entry: &Entry,
-    planes: &mut [Option<Plane>; 8],
+    planes: &mut [Option<Plane>; 12],
     row_align_size: u32,
     tile_col: u32,
     tile_row: u32,
@@ -703,8 +735,54 @@ fn compose<S: Sample>(
     height: u32,
     sampling: u8,
     entries: &[Entry],
-    planes: &mut [Option<Plane>; 8],
+    planes: &mut [Option<Plane>; 12],
 ) -> Result<Image<S>, Error> {
+    let has_cmyk = entries.iter().any(|entry| entry.role == Role::Cyan);
+    if has_cmyk {
+        let cyan = entry_of(entries, Role::Cyan)?;
+        let magenta = entry_of(entries, Role::Magenta)?;
+        let yellow = entry_of(entries, Role::Yellow)?;
+        let black = entry_of(entries, Role::Black)?;
+        let coded = cyan
+            .bit_depth
+            .max(magenta.bit_depth)
+            .max(yellow.bit_depth)
+            .max(black.bit_depth);
+        let depth = S::depth(coded as u8);
+        let mut image = Image::filled_samples(width, height, depth, [S::default(); 4]);
+        let max = image.max_value();
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y as usize * width as usize + x as usize) * 4;
+                image.data[i] = scale(
+                    plane_sample(planes, Role::Cyan, x, y),
+                    cyan.bit_depth,
+                    depth,
+                    max,
+                );
+                image.data[i + 1] = scale(
+                    plane_sample(planes, Role::Magenta, x, y),
+                    magenta.bit_depth,
+                    depth,
+                    max,
+                );
+                image.data[i + 2] = scale(
+                    plane_sample(planes, Role::Yellow, x, y),
+                    yellow.bit_depth,
+                    depth,
+                    max,
+                );
+                image.data[i + 3] = scale(
+                    plane_sample(planes, Role::Black, x, y),
+                    black.bit_depth,
+                    depth,
+                    max,
+                );
+            }
+        }
+        image.has_alpha = false;
+        return Ok(image);
+    }
     let has_rgb = entries.iter().any(|entry| entry.role == Role::Red);
     if has_rgb {
         let red = entry_of(entries, Role::Red)?;
@@ -808,7 +886,7 @@ fn mono_image<S: Sample>(
     width: u32,
     height: u32,
     bit_depth: u16,
-    planes: &[Option<Plane>; 8],
+    planes: &[Option<Plane>; 12],
     role: Role,
 ) -> Image<S> {
     let depth = S::depth(bit_depth as u8);
@@ -830,7 +908,7 @@ fn mono_image<S: Sample>(
 fn attach_alpha<S: Sample>(
     image: &mut Image<S>,
     entries: &[Entry],
-    planes: &[Option<Plane>; 8],
+    planes: &[Option<Plane>; 12],
 ) -> Result<(), Error> {
     let Some(entry) = entry_of(entries, Role::Alpha).ok() else {
         return Ok(());
@@ -862,7 +940,7 @@ fn entry_of(entries: &[Entry], role: Role) -> Result<&Entry, Error> {
         .ok_or(Error::Invalid("missing uncompressed component"))
 }
 
-fn plane_sample(planes: &[Option<Plane>; 8], role: Role, x: u32, y: u32) -> u16 {
+fn plane_sample(planes: &[Option<Plane>; 12], role: Role, x: u32, y: u32) -> u16 {
     planes[role.plane().unwrap()]
         .as_ref()
         .map_or(0, |plane| plane.get(x, y))
