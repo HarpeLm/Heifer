@@ -555,21 +555,19 @@ impl<'a> HeifFile<'a> {
         }
     }
 
-    /// Embedded ICC profile of an image (`colr` property of type `prof`/`rICC`). For a grid
-    /// without its own profile, the profile of its first tile is returned. Empty profiles are
-    /// ignored.
-    pub fn icc_profile(&self, image: ItemId) -> Result<Option<&[u8]>, Error> {
+    /// Walks `image` and its `dimg` sources (bounded against cycles) returning the first match.
+    fn find_property<'b, T>(
+        &'b self,
+        image: ItemId,
+        mut pick: impl FnMut(&'b Property) -> Option<T>,
+    ) -> Result<Option<T>, Error> {
         let mut current = image;
         let mut visited = [0u32; MAX_CONSTRUCTION_DEPTH as usize];
         for depth in 0..visited.len() {
-            let own = self.item_properties(current)?.find_map(|p| match p {
-                Property::Color(boxes::ColorInfo::Icc(icc)) if !icc.is_empty() => {
-                    Some(icc.as_slice())
+            for prop in self.item_properties(current)? {
+                if let Some(found) = pick(prop) {
+                    return Ok(Some(found));
                 }
-                _ => None,
-            });
-            if own.is_some() {
-                return Ok(own);
             }
             visited[depth] = current;
             let Some(&next) = self.referenced_items(current, b"dimg").first() else {
@@ -581,6 +579,40 @@ impl<'a> HeifFile<'a> {
             current = next;
         }
         Ok(None)
+    }
+
+    /// Embedded ICC profile of an image (`colr` property of type `prof`/`rICC`). For a grid
+    /// without its own profile, the profile of its first tile is returned. Empty profiles are
+    /// ignored.
+    pub fn icc_profile(&self, image: ItemId) -> Result<Option<&[u8]>, Error> {
+        self.find_property(image, |p| match p {
+            Property::Color(boxes::ColorInfo::Icc(icc)) if !icc.is_empty() => Some(icc.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Content light level information (`clli` property) of an image, falling back to its first
+    /// `dimg` source for derived images.
+    pub fn content_light_level(
+        &self,
+        image: ItemId,
+    ) -> Result<Option<boxes::ContentLightLevel>, Error> {
+        self.find_property(image, |p| match p {
+            Property::ContentLightLevel(clli) => Some(*clli),
+            _ => None,
+        })
+    }
+
+    /// Mastering display colour volume (`mdcv` property) of an image, falling back to its first
+    /// `dimg` source for derived images.
+    pub fn mastering_display_colour_volume(
+        &self,
+        image: ItemId,
+    ) -> Result<Option<boxes::MasteringDisplayColourVolume>, Error> {
+        self.find_property(image, |p| match p {
+            Property::MasteringDisplayColourVolume(mdcv) => Some(*mdcv),
+            _ => None,
+        })
     }
 
     /// Grid description of a `grid` item.
