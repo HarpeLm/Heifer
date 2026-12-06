@@ -192,7 +192,8 @@ fn avif_sequence_with_alpha_round_trips() {
     let info = heifer::read_sequence(&bytes).unwrap().unwrap();
     assert_eq!((info.width, info.height), (48, 32));
     assert_eq!(info.frames.len(), 3);
-    assert!(info.frames.iter().all(|f| f.keyframe));
+    assert!(info.frames[0].keyframe);
+    assert!(info.frames[1..].iter().all(|f| !f.keyframe));
     for (f, &d) in info.frames.iter().zip(&durations) {
         assert!((f.duration - d).abs() < 0.002);
     }
@@ -223,6 +224,62 @@ fn avif_sequence_with_alpha_round_trips() {
         heifer::read_sequence(&sized).unwrap().unwrap().frames.len(),
         3
     );
+}
+
+#[test]
+fn avif_sequence_inter_frames_round_trip() {
+    let mut frames = Vec::new();
+    for t in 0..5usize {
+        let mut img = photo(64, 48, false);
+        // Shift a highlight slightly across frames so motion vectors & inter skips activate.
+        for y in 12..28 {
+            for x in (10 + t * 2)..(26 + t * 2) {
+                let idx = (y * 64 + x) * 4;
+                img.data[idx] = 230;
+                img.data[idx + 1] = 200;
+                img.data[idx + 2] = 90;
+            }
+        }
+        frames.push(img);
+    }
+    let durations = [0.08; 5];
+    let opts_inter = avif().with_speed(EncodeSpeed::Medium).with_quality(80);
+    let opts_intra = opts_inter.with_keyframe_interval(1);
+
+    let inter_bytes = heifer::encode_sequence(&frames, &durations, &opts_inter).unwrap();
+    let intra_bytes = heifer::encode_sequence(&frames, &durations, &opts_intra).unwrap();
+    assert!(
+        inter_bytes.len() < intra_bytes.len(),
+        "inter .avis ({}) should be smaller than intra-only .avis ({})",
+        inter_bytes.len(),
+        intra_bytes.len()
+    );
+
+    let info = heifer::read_sequence(&inter_bytes).unwrap().unwrap();
+    assert_eq!(info.frames.len(), 5);
+    assert!(info.frames[0].keyframe);
+    assert!(info.frames[1..].iter().all(|f| !f.keyframe));
+
+    let dec_1t: Vec<Image> =
+        heifer::decode_sequence_with_options(&inter_bytes, &Options::new().with_max_threads(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    let dec_mt: Vec<Image> =
+        heifer::decode_sequence_with_options(&inter_bytes, &Options::new().with_max_threads(4))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    assert_eq!(dec_1t.len(), 5);
+    assert_eq!(dec_mt, dec_1t);
+    for (idx, (orig, dec)) in frames.iter().zip(&dec_1t).enumerate() {
+        let diff = difference(orig, dec);
+        assert!(diff[0] < 8.0, "frame {idx} diff {diff:?}");
+        assert_eq!(
+            heifer::decode_sequence_frame(&inter_bytes, idx).unwrap(),
+            *dec
+        );
+    }
 }
 
 #[test]
