@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "heifer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "heifer-av1-dec",
  "heifer-hevc-dec",
@@ -75,14 +75,14 @@ dependencies = [
 
 [[package]]
 name = "heifer-av1-dec"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "heifer-av1-enc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "heifer-av1-dec",
  "thiserror",
@@ -104,14 +104,14 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "heifer-hevc-dec",
  "thiserror",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-isobmff"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
