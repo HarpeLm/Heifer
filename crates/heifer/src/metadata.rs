@@ -1,7 +1,7 @@
 //! Image metadata: EXIF, XMP, IPTC and ICC profile, plus a minimal EXIF (TIFF) reader for the
 //! most common fields.
 
-use heifer_isobmff::{HeifFile, ItemId};
+use heifer_isobmff::{ContentLightLevel, HeifFile, ItemId, MasteringDisplayColourVolume};
 
 use crate::Error;
 
@@ -18,16 +18,22 @@ pub struct Metadata {
     pub iptc: Option<Vec<u8>>,
     /// Embedded ICC colour profile.
     pub icc_profile: Option<Vec<u8>>,
+    /// Content light level information (`clli`), if present.
+    pub content_light_level: Option<ContentLightLevel>,
+    /// Mastering display colour volume (`mdcv`), if present.
+    pub mastering_display_colour_volume: Option<MasteringDisplayColourVolume>,
 }
 
 impl Metadata {
-    /// Empty metadata (no EXIF, XMP, IPTC or ICC profile).
+    /// Empty metadata (no EXIF, XMP, IPTC, ICC profile or HDR light-level boxes).
     pub const fn new() -> Self {
         Self {
             exif: None,
             xmp: None,
             iptc: None,
             icc_profile: None,
+            content_light_level: None,
+            mastering_display_colour_volume: None,
         }
     }
 
@@ -59,6 +65,23 @@ impl Metadata {
         self
     }
 
+    /// Sets the content light level information (`clli`).
+    #[must_use]
+    pub const fn with_content_light_level(mut self, clli: ContentLightLevel) -> Self {
+        self.content_light_level = Some(clli);
+        self
+    }
+
+    /// Sets the mastering display colour volume (`mdcv`).
+    #[must_use]
+    pub const fn with_mastering_display_colour_volume(
+        mut self,
+        mdcv: MasteringDisplayColourVolume,
+    ) -> Self {
+        self.mastering_display_colour_volume = Some(mdcv);
+        self
+    }
+
     /// Parsed view of the EXIF data, if any.
     pub fn exif_fields(&self) -> Option<Exif<'_>> {
         self.exif.as_deref().and_then(Exif::parse)
@@ -78,6 +101,8 @@ pub fn item_metadata(file: &HeifFile<'_>, id: ItemId) -> Result<Metadata, Error>
         xmp: file.xmp(id)?,
         iptc: file.iptc(id)?,
         icc_profile: file.icc_profile(id)?.map(<[u8]>::to_vec),
+        content_light_level: file.content_light_level(id)?,
+        mastering_display_colour_volume: file.mastering_display_colour_volume(id)?,
     })
 }
 
