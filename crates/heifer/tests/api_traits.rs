@@ -14,6 +14,7 @@ use heifer::{
 
 fn assert_send<T: Send>() {}
 fn assert_send_sync<T: Send + Sync>() {}
+fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 fn assert_debug<T: Debug>() {}
 fn assert_clone<T: Clone>() {}
 fn assert_copy<T: Copy>() {}
@@ -256,6 +257,8 @@ fn public_v1_2_types() {
     assert_eq::<DecodeProgress>();
 
     assert_send_sync::<DecodeControl>();
+    assert_unwind_safe::<DecodeControl>();
+    assert_unwind_safe::<SequenceFrames<'static>>();
     assert_debug::<DecodeControl>();
     assert_clone::<DecodeControl>();
     assert_default::<DecodeControl>();
