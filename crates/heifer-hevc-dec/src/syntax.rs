@@ -443,18 +443,10 @@ pub fn decode_slice_segment(
     refs: Option<&SliceRefs<'_>>,
     sink: &mut impl Sink,
 ) -> Result<SliceStats, Error> {
-    if pic.sps.range_extension.extended_precision_processing_flag {
-        return Err(Error::Unimplemented(
-            "range extension tools: extended precision processing",
-        ));
-    }
     let refs = match header.slice_type {
         SliceType::I => None,
         SliceType::P | SliceType::B => {
             let refs = refs.ok_or(Error::Invalid("inter slice without reference pictures"))?;
-            if pic.sps.bit_depth_luma > 12 || pic.sps.bit_depth_chroma > 12 {
-                return Err(Error::Unimplemented("inter prediction above 12 bits"));
-            }
             if refs.lists[0].len() < usize::from(header.num_ref_idx_l0_active_minus1) + 1
                 || (header.slice_type == SliceType::B
                     && refs.lists[1].len() < usize::from(header.num_ref_idx_l1_active_minus1) + 1)
@@ -2085,8 +2077,9 @@ impl Parser<'_, '_> {
                             }
                         }
                         first_remaining = false;
-                        abs = base
-                            .checked_add(rem as i32)
+                        abs = i32::try_from(rem)
+                            .ok()
+                            .and_then(|r| base.checked_add(r))
                             .ok_or(Error::Invalid("coefficient overflow"))?;
                         if abs > 3 * (1 << rice) {
                             // Capped at 4 unless persistent Rice adaptation is enabled (§9.3.3.11).
@@ -2110,10 +2103,21 @@ impl Parser<'_, '_> {
                             level = -level;
                         }
                     }
-                    // TransCoeffLevel is limited to CoeffMinY..=CoeffMaxY (7.4.9.11). A crafted stream
-                    // can code larger levels; without a transform (transquant bypass) they would
-                    // reach the residual unchanged and overflow when added to the prediction.
-                    self.coeffs[sb_base + ry * size + rx] = level.clamp(-32768, 32767);
+                    // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
+                    // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
+                    let bd = if c_idx == 0 {
+                        self.sps.bit_depth_luma
+                    } else {
+                        self.sps.bit_depth_chroma
+                    };
+                    let log2_tr = if self.sps.range_extension.extended_precision_processing_flag {
+                        15u32.max(u32::from(bd) + 6)
+                    } else {
+                        15
+                    };
+                    let coeff_min = -(1i32 << log2_tr);
+                    let coeff_max = (1i32 << log2_tr) - 1;
+                    self.coeffs[sb_base + ry * size + rx] = level.clamp(coeff_min, coeff_max);
                     max_rx = max_rx.max(rx);
                     max_ry = max_ry.max(ry);
                 }
@@ -2251,5 +2255,101 @@ mod tests {
                 assert_eq!(SIG_CTX_BY_SCAN[s][5][n], SIG_FLAT[usize::from(sr[n])]);
             }
         }
+    }
+
+    #[test]
+    fn extended_precision_and_16bit_inter_slices_are_accepted() {
+        use super::{Picture, Sink, SliceRefs, decode_slice_segment};
+        use crate::Error;
+        use crate::nal::{NalHeader, NalUnit};
+        use crate::params::{ParameterSets, Sps};
+        use crate::slice::{SliceHeader, SliceType};
+        use crate::testutil::BitWriter;
+
+        // 16-bit 4:2:0 SPS with `extended_precision_processing_flag = 1`.
+        let mut sw = BitWriter::default();
+        sw.bits(0, 4).bits(0, 3).bit(true);
+        crate::params::tests::ptl(&mut sw);
+        sw.ue(0).ue(1).ue(16).ue(16); // chroma 4:2:0, 16x16
+        sw.bit(false).ue(8).ue(8).ue(4); // no crop, 16-bit luma/chroma, max_poc_lsb 16
+        sw.bit(true).ue(0).ue(0).ue(0);
+        sw.ue(0).ue(1).ue(0).ue(2).ue(0).ue(0); // CB 8..16, TB 4..16
+        sw.bit(false).bit(false).bit(false).bit(false); // scaling, amp, sao, pcm
+        sw.ue(0); // 0 st_ref_pic_sets
+        sw.bit(false).bit(false).bit(false); // lt, tmvp, strong smoothing
+        sw.bit(false); // vui = false
+        sw.bit(true); // sps_extension_present_flag = true
+        sw.bit(true).bits(0, 7); // sps_range_extension_flag = 1, rest 0
+        sw.bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(true)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false);
+        let sps_rbsp = sw.finish();
+
+        let sps = Sps::parse(&sps_rbsp).unwrap();
+        assert!(sps.range_extension.extended_precision_processing_flag);
+        assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (16, 16));
+
+        let mut pw = BitWriter::default();
+        pw.ue(0)
+            .ue(0)
+            .bit(false)
+            .bit(false)
+            .bits(0, 3)
+            .bit(false)
+            .bit(false);
+        pw.ue(0).ue(0).se(0).bit(false).bit(false).bit(false);
+        pw.se(0).se(0).bit(false).bit(false).bit(false).bit(false);
+        pw.bit(false).bit(false); // no tiles, no wpp
+        pw.bit(false).bit(false); // loop_filter_across_slices=false, deblocking_control=false
+        pw.bit(false).bit(false).ue(0).bit(false).bit(false);
+        let pps_rbsp = pw.finish();
+
+        let mut sets = ParameterSets::default();
+        for (t, rbsp) in [(33u8, sps_rbsp), (34, pps_rbsp)] {
+            let mut nal = vec![t << 1, 1];
+            nal.extend_from_slice(&rbsp);
+            sets.add(&NalUnit::parse(&nal).unwrap()).unwrap();
+        }
+        let (pps_ref, sps_ref) = sets.get(0).unwrap();
+
+        struct NoopSink;
+        impl Sink for NoopSink {}
+        let mut pic = Picture::new(sps_ref, pps_ref);
+        let slice_rbsp = {
+            let mut w = BitWriter::default();
+            w.bit(true).bit(false).ue(0).ue(2).se(0);
+            w.finish()
+        };
+        let mut hdr = SliceHeader::parse(
+            &slice_rbsp,
+            &NalHeader::parse(&[19 << 1, 1]).unwrap(),
+            &sets,
+            None,
+        )
+        .unwrap();
+        let res_i = decode_slice_segment(&mut pic, &hdr, 26, &[0u8; 4], None, &mut NoopSink);
+        assert!(!matches!(res_i, Err(Error::Unimplemented(_))), "{res_i:?}");
+
+        hdr.slice_type = SliceType::P;
+        let refs = SliceRefs {
+            poc: 1,
+            lists: [&[0], &[]],
+            long_term: [&[false], &[]],
+            col: None,
+            collocated_from_l0: true,
+            no_backward_pred: true,
+            pic_size: (16, 16),
+            log2_ctb: sps_ref.ctb_size().trailing_zeros() as u8,
+        };
+        let mut pic2 = Picture::new(sps_ref, pps_ref);
+        let res_p =
+            decode_slice_segment(&mut pic2, &hdr, 26, &[0u8; 4], Some(&refs), &mut NoopSink);
+        assert!(!matches!(res_p, Err(Error::Unimplemented(_))), "{res_p:?}");
     }
 }
