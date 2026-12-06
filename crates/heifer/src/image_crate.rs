@@ -524,12 +524,13 @@ mod encoder {
 
     use crate::{EncodeOptions, Metadata};
 
-    /// Encodes images as HEIC files, for `DynamicImage::write_with_encoder` and the other users of
-    /// [`ImageEncoder`].
+    /// Encodes images as HEIC or AVIF files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
+    /// for `DynamicImage::write_with_encoder` and the other users of [`ImageEncoder`].
     ///
     /// Accepts 8- and 16-bit grey, grey + alpha, RGB and RGBA images (16-bit images are coded in
-    /// 10 bits). The ICC profile and EXIF metadata given by `image` are stored in the file; the EXIF
-    /// orientation is set to 1, since the pixels are stored as given.
+    /// 10 bits for HEVC, or up to 12 bits for AV1). The ICC profile and EXIF metadata given by
+    /// `image` are stored in the file; the EXIF orientation is set to 1, since the pixels are
+    /// stored as given.
     #[derive(Debug)]
     pub struct HeifEncoder<W: Write> {
         writer: W,
@@ -594,12 +595,13 @@ mod encoder {
                 ));
             }
             let channels = channels as usize;
-            // 16-bit images are coded in 10 bits (no banding), 8-bit ones in 8 bits.
-            let (bit_depth, top) = if wide { (10, 1023u16) } else { (8, 255) };
+            // 16-bit images are coded in 10 bits (HEVC) or 12 bits (AV1); 8-bit ones in 8 bits.
+            let bit_depth = self.options.target_bit_depth(if wide { 16 } else { 8 });
+            let top = (1u16 << bit_depth) - 1;
             let sample = |i: usize| -> u16 {
                 if wide {
                     let v = u16::from_ne_bytes([buf[2 * i], buf[2 * i + 1]]);
-                    ((u32::from(v) * 1023 + 32767) / 65535) as u16
+                    ((u32::from(v) * u32::from(top) + 32767) / 65535) as u16
                 } else {
                     u16::from(buf[i])
                 }
