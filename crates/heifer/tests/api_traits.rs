@@ -4,11 +4,12 @@
 use std::fmt::Debug;
 
 use heifer::{
-    ALPHA_URN, AuxiliaryImage, ContentLightLevel, DEPTH_URN, Dataset, DepthInfo,
-    DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC, FrameInfo, GainMap,
-    Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId, MasteringDisplayColourVolume,
-    Metadata, Options, PreviewOptions, ReadError, RegionItem, Regions, SequenceFrames,
-    SequenceInfo, UserDescription, color::ColorParams,
+    ALPHA_URN, AuxiliaryImage, ContentLightLevel, DEPTH_URN, Dataset, DecodeControl,
+    DecodeProgress, DepthInfo, DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC,
+    FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId,
+    MasteringDisplayColourVolume, Metadata, MetadataAction, MetadataPatch, Options, PreviewOptions,
+    ReadError, Region, RegionItem, Regions, SequenceFrames, SequenceInfo, ToneMapCurve,
+    UserDescription, color::ColorParams,
 };
 
 fn assert_send<T: Send>() {}
@@ -237,4 +238,46 @@ fn public_image_crate_types() {
         use heifer::image_crate::HeifEncoder;
         assert_send_sync::<HeifEncoder<Vec<u8>>>();
     }
+}
+
+#[test]
+fn public_v1_2_types() {
+    assert_send_sync::<Region>();
+    assert_debug::<Region>();
+    assert_copy::<Region>();
+    assert_clone::<Region>();
+    assert_default::<Region>();
+    assert_eq::<Region>();
+
+    assert_send_sync::<DecodeProgress>();
+    assert_debug::<DecodeProgress>();
+    assert_copy::<DecodeProgress>();
+    assert_clone::<DecodeProgress>();
+    assert_eq::<DecodeProgress>();
+
+    assert_send_sync::<DecodeControl>();
+    assert_debug::<DecodeControl>();
+    assert_clone::<DecodeControl>();
+    assert_default::<DecodeControl>();
+
+    assert_send_sync::<ToneMapCurve>();
+    assert_debug::<ToneMapCurve>();
+    assert_copy::<ToneMapCurve>();
+    assert_clone::<ToneMapCurve>();
+    assert_default::<ToneMapCurve>();
+    assert_eq::<ToneMapCurve>();
+
+    assert_send_sync::<MetadataAction<'static>>();
+    assert_debug::<MetadataAction<'static>>();
+    assert_copy::<MetadataAction<'static>>();
+    assert_clone::<MetadataAction<'static>>();
+    assert_default::<MetadataAction<'static>>();
+    assert_eq::<MetadataAction<'static>>();
+
+    assert_send_sync::<MetadataPatch<'static>>();
+    assert_debug::<MetadataPatch<'static>>();
+    assert_copy::<MetadataPatch<'static>>();
+    assert_clone::<MetadataPatch<'static>>();
+    assert_default::<MetadataPatch<'static>>();
+    assert_eq::<MetadataPatch<'static>>();
 }
