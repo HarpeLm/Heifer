@@ -1020,6 +1020,12 @@ fn encode_into(
         if let Some(iptc) = &m.iptc {
             writer.add_iptc(image, iptc);
         }
+        if let Some(clli) = &m.content_light_level {
+            writer.add_content_light_level(image, clli);
+        }
+        if let Some(mdcv) = &m.mastering_display_colour_volume {
+            writer.add_mastering_display_colour_volume(image, mdcv);
+        }
     }
     Ok(image)
 }
