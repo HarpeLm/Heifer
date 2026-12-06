@@ -7,8 +7,12 @@ use heifer_av1_dec::predict::Plane;
 
 use crate::Error;
 use crate::filters;
-use crate::headers::{FrameParams, Sequence, Tiling, frame_obu, level_idx};
-use crate::inter::{NONE, REF_UNWRITTEN, RefBuffer};
+use crate::headers::{
+    FrameParams, Sequence, Tiling, frame_obu, level_idx, relative_dist_7, show_existing_frame_obu,
+};
+use crate::inter::{
+    ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME, NONE, REF_UNWRITTEN, RefBuffer,
+};
 use crate::tile::{AnalyzedTile, EmitState, FrameState, TileEncoder, emit_tile};
 use crate::transform::Forward;
 
@@ -215,7 +219,16 @@ pub fn encode_image(
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
     let tiles = auto_tiles(width, height, config);
-    encode_internal(width, height, planes, config, tiles, true, None).map(|(img, _)| img)
+    encode_internal(
+        width,
+        height,
+        planes,
+        config,
+        tiles,
+        true,
+        &FrameCodingPlan::intra(0),
+    )
+    .map(|(img, _)| img)
 }
 
 /// Encodes one frame of an AV1 image sequence as a shown keyframe with a non-still sequence
@@ -227,17 +240,101 @@ pub fn encode_sequence_frame(
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
     let tiles = auto_tiles(width, height, config);
-    encode_internal(width, height, planes, config, tiles, false, None).map(|(img, _)| img)
+    encode_internal(
+        width,
+        height,
+        planes,
+        config,
+        tiles,
+        false,
+        &FrameCodingPlan::intra(0),
+    )
+    .map(|(img, _)| img)
 }
 
-/// Stateful AV1 video/image-sequence encoder supporting intra keyframes and single-reference P-frames.
+#[derive(Clone)]
+struct FrameCodingPlan {
+    is_inter_frame: bool,
+    show_frame: bool,
+    order_hint: u8,
+    refresh_frame_flags: u8,
+    ref_frame_idx: [u8; 7],
+    ref_order_hints: [u8; 8],
+    ref_frames_buf: [Option<Arc<RefBuffer>>; 8],
+    active_single_refs: Vec<i8>,
+    active_comp_pairs: Vec<[i8; 2]>,
+    reference_select: bool,
+    q_offset: u8,
+}
+
+impl FrameCodingPlan {
+    fn intra(order_hint: u8) -> Self {
+        Self {
+            is_inter_frame: false,
+            show_frame: true,
+            order_hint,
+            refresh_frame_flags: 0xFF,
+            ref_frame_idx: [0; 7],
+            ref_order_hints: [0; 8],
+            ref_frames_buf: Default::default(),
+            active_single_refs: Vec::new(),
+            active_comp_pairs: Vec::new(),
+            reference_select: false,
+            q_offset: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_slots(
+        dpb: &[Option<Arc<RefBuffer>>; 8],
+        dpb_hints: &[u8; 8],
+        order_hint: u8,
+        show_frame: bool,
+        refresh_frame_flags: u8,
+        ref_frame_idx: [u8; 7],
+        active_single_refs: Vec<i8>,
+        active_comp_pairs: Vec<[i8; 2]>,
+        reference_select: bool,
+        q_offset: u8,
+    ) -> Self {
+        let mut ref_order_hints = [0u8; 8];
+        let mut ref_frames_buf: [Option<Arc<RefBuffer>>; 8] = Default::default();
+        for (i, &slot) in ref_frame_idx.iter().enumerate() {
+            let s = usize::from(slot & 7);
+            ref_order_hints[i + 1] = dpb_hints[s];
+            ref_frames_buf[i + 1] = dpb[s].clone();
+        }
+        Self {
+            is_inter_frame: true,
+            show_frame,
+            order_hint,
+            refresh_frame_flags,
+            ref_frame_idx,
+            ref_order_hints,
+            ref_frames_buf,
+            active_single_refs,
+            active_comp_pairs,
+            reference_select,
+            q_offset,
+        }
+    }
+}
+
+/// Stateful AV1 video/image-sequence encoder supporting keyframes, multi-reference P-frames, and
+/// hierarchical B-frame mini-GOP pyramids.
 pub struct SequenceEncoder {
     width: u32,
     height: u32,
     config: EncoderConfig,
     keyframe_interval: usize,
     frame_index: usize,
-    ref_frame: Option<Arc<RefBuffer>>,
+    dpb: [Option<Arc<RefBuffer>>; 8],
+    dpb_order_hints: [u8; 8],
+    last_slot: u8,
+    golden_slot: u8,
+    golden_order_hint: u8,
+    alt_slot_toggle: bool,
+    sequence_header: Vec<u8>,
 }
 
 impl SequenceEncoder {
@@ -249,7 +346,13 @@ impl SequenceEncoder {
             config,
             keyframe_interval: 30,
             frame_index: 0,
-            ref_frame: None,
+            dpb: Default::default(),
+            dpb_order_hints: [0; 8],
+            last_slot: 0,
+            golden_slot: 0,
+            golden_order_hint: 0,
+            alt_slot_toggle: false,
+            sequence_header: Vec::new(),
         }
     }
 
@@ -266,6 +369,307 @@ impl SequenceEncoder {
         self.encode_frame_with_tiles(planes, tiles)
     }
 
+    /// Encodes a slice of frames in presentation order using hierarchical B-frame mini-GOP pyramids
+    /// (`show_frame = false` anchors + `show_existing_frame` OBUs) when lossy multi-frame inter
+    /// coding is active, or falls back to [`encode_frame`](Self::encode_frame) per frame otherwise.
+    pub fn encode_gop(&mut self, frames: &[Planes<'_>]) -> Result<Vec<EncodedImage>, Error> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tiles = auto_tiles(self.width, self.height, &self.config);
+        if self.keyframe_interval == 1 || self.config.base_q_idx == 0 || frames.len() <= 2 {
+            return frames
+                .iter()
+                .map(|&p| self.encode_frame_with_tiles(p, tiles))
+                .collect();
+        }
+
+        let threads = self.config.effective_threads();
+        let leaf_cfg = {
+            let mut c = self.config;
+            if threads > 1 {
+                c.threads = (threads / 2).max(1);
+            }
+            c
+        };
+        let leaf_tiles = auto_tiles(self.width, self.height, &leaf_cfg);
+        let q = self.config.base_q_idx;
+        let q_anchor = (q / 8).min(4);
+        let q_mid = (q / 5).clamp(4, 12);
+        let q_leaf = (q / 3).clamp(6, 18);
+
+        let mut out = Vec::with_capacity(frames.len());
+        let mut pos = 0usize;
+        while pos < frames.len() {
+            let is_kf = self.frame_index.is_multiple_of(self.keyframe_interval)
+                || self.dpb[usize::from(self.last_slot)].is_none();
+            if is_kf {
+                out.push(self.encode_frame_with_tiles(frames[pos], tiles)?);
+                pos += 1;
+                continue;
+            }
+            let rem = frames.len() - pos;
+            let until_kf = self.keyframe_interval - (self.frame_index % self.keyframe_interval);
+            let step = rem.min(4).min(until_kf);
+            if step == 1 {
+                out.push(self.encode_frame_with_tiles(frames[pos], tiles)?);
+                pos += 1;
+                continue;
+            }
+
+            let alt_slot = if self.alt_slot_toggle { 2u8 } else { 1u8 };
+            self.alt_slot_toggle = !self.alt_slot_toggle;
+            let bwd_slot = 3u8;
+            let prev_anchor = self.last_slot;
+            let golden_slot = self.golden_slot;
+
+            if step == 4 {
+                let oh1 = (self.frame_index & 0x7F) as u8;
+                let oh2 = ((self.frame_index + 1) & 0x7F) as u8;
+                let oh3 = ((self.frame_index + 2) & 0x7F) as u8;
+                let oh4 = ((self.frame_index + 3) & 0x7F) as u8;
+
+                // 1. Anchor f4 (hidden, stored in alt_slot).
+                let mut ref_idx4 = [prev_anchor; 7];
+                ref_idx4[GOLDEN_FRAME as usize - 1] = golden_slot;
+                let (single4, pairs4, ref_sel4) = if golden_slot != prev_anchor {
+                    (
+                        vec![LAST_FRAME, GOLDEN_FRAME],
+                        vec![[LAST_FRAME, GOLDEN_FRAME]],
+                        true,
+                    )
+                } else {
+                    (vec![LAST_FRAME], Vec::new(), false)
+                };
+                let plan4 = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    oh4,
+                    false,
+                    1u8 << alt_slot,
+                    ref_idx4,
+                    single4,
+                    pairs4,
+                    ref_sel4,
+                    q_anchor,
+                );
+                let (img4, ref4) = encode_internal(
+                    self.width,
+                    self.height,
+                    frames[pos + 3],
+                    &self.config,
+                    tiles,
+                    false,
+                    &plan4,
+                )?;
+                self.dpb[usize::from(alt_slot)] = Some(Arc::new(ref4));
+                self.dpb_order_hints[usize::from(alt_slot)] = oh4;
+
+                // 2. Mid frame f2 (hidden, stored in bwd_slot).
+                let mut ref_idx2 = [prev_anchor; 7];
+                ref_idx2[GOLDEN_FRAME as usize - 1] = golden_slot;
+                ref_idx2[ALTREF_FRAME as usize - 1] = alt_slot;
+                let mut single2 = vec![LAST_FRAME, ALTREF_FRAME];
+                if golden_slot != prev_anchor {
+                    single2.push(GOLDEN_FRAME);
+                }
+                let plan2 = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    oh2,
+                    false,
+                    1u8 << bwd_slot,
+                    ref_idx2,
+                    single2,
+                    vec![[LAST_FRAME, ALTREF_FRAME]],
+                    true,
+                    q_mid,
+                );
+                let (img2, ref2) = encode_internal(
+                    self.width,
+                    self.height,
+                    frames[pos + 1],
+                    &self.config,
+                    tiles,
+                    false,
+                    &plan2,
+                )?;
+                self.dpb[usize::from(bwd_slot)] = Some(Arc::new(ref2));
+                self.dpb_order_hints[usize::from(bwd_slot)] = oh2;
+
+                // 3. Leaf frames f1 and f3 (non-referenced, shown) in parallel.
+                let mut ref_idx1 = [prev_anchor; 7];
+                ref_idx1[GOLDEN_FRAME as usize - 1] = golden_slot;
+                ref_idx1[BWDREF_FRAME as usize - 1] = bwd_slot;
+                ref_idx1[ALTREF_FRAME as usize - 1] = alt_slot;
+                let plan1 = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    oh1,
+                    true,
+                    0,
+                    ref_idx1,
+                    vec![LAST_FRAME, BWDREF_FRAME, ALTREF_FRAME],
+                    vec![[LAST_FRAME, BWDREF_FRAME], [LAST_FRAME, ALTREF_FRAME]],
+                    true,
+                    q_leaf,
+                );
+                let mut ref_idx3 = [bwd_slot; 7];
+                ref_idx3[GOLDEN_FRAME as usize - 1] = golden_slot;
+                ref_idx3[ALTREF_FRAME as usize - 1] = alt_slot;
+                let plan3 = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    oh3,
+                    true,
+                    0,
+                    ref_idx3,
+                    vec![LAST_FRAME, ALTREF_FRAME],
+                    vec![[LAST_FRAME, ALTREF_FRAME]],
+                    true,
+                    q_leaf,
+                );
+                let (img1, img3) = encode_leaf_pair(
+                    self.width,
+                    self.height,
+                    frames[pos],
+                    &plan1,
+                    frames[pos + 2],
+                    &plan3,
+                    &leaf_cfg,
+                    leaf_tiles,
+                    threads,
+                )?;
+
+                let seq_hdr = if self.sequence_header.is_empty() {
+                    img4.sequence_header.clone()
+                } else {
+                    self.sequence_header.clone()
+                };
+                out.push(pack_tu_sample(&[&img4.frame_data, &img2.frame_data], img1));
+                out.push(show_existing_image(bwd_slot, &img2, &seq_hdr));
+                out.push(img3);
+                out.push(show_existing_image(alt_slot, &img4, &seq_hdr));
+
+                self.last_slot = alt_slot;
+                if (oh4.wrapping_sub(self.golden_order_hint) & 0x7F) >= 56 {
+                    self.golden_slot = alt_slot;
+                    self.golden_order_hint = oh4;
+                }
+                self.frame_index += 4;
+                pos += 4;
+            } else {
+                // Tail mini-GOP of length 2 or 3: last frame is hidden alt_slot anchor,
+                // preceding frame(s) are leaf B-frames referencing [prev_anchor, alt_slot].
+                let anchor_idx = step - 1;
+                let anchor_oh = ((self.frame_index + anchor_idx) & 0x7F) as u8;
+                let mut ref_idx_a = [prev_anchor; 7];
+                ref_idx_a[GOLDEN_FRAME as usize - 1] = golden_slot;
+                let (single_a, pairs_a, ref_sel_a) = if golden_slot != prev_anchor {
+                    (
+                        vec![LAST_FRAME, GOLDEN_FRAME],
+                        vec![[LAST_FRAME, GOLDEN_FRAME]],
+                        true,
+                    )
+                } else {
+                    (vec![LAST_FRAME], Vec::new(), false)
+                };
+                let plan_a = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    anchor_oh,
+                    false,
+                    1u8 << alt_slot,
+                    ref_idx_a,
+                    single_a,
+                    pairs_a,
+                    ref_sel_a,
+                    q_anchor,
+                );
+                let (img_a, ref_a) = encode_internal(
+                    self.width,
+                    self.height,
+                    frames[pos + anchor_idx],
+                    &self.config,
+                    tiles,
+                    false,
+                    &plan_a,
+                )?;
+                self.dpb[usize::from(alt_slot)] = Some(Arc::new(ref_a));
+                self.dpb_order_hints[usize::from(alt_slot)] = anchor_oh;
+
+                let mut ref_idx_l = [prev_anchor; 7];
+                ref_idx_l[GOLDEN_FRAME as usize - 1] = golden_slot;
+                ref_idx_l[ALTREF_FRAME as usize - 1] = alt_slot;
+                let plan_b0 = FrameCodingPlan::from_slots(
+                    &self.dpb,
+                    &self.dpb_order_hints,
+                    (self.frame_index & 0x7F) as u8,
+                    true,
+                    0,
+                    ref_idx_l,
+                    vec![LAST_FRAME, ALTREF_FRAME],
+                    vec![[LAST_FRAME, ALTREF_FRAME]],
+                    true,
+                    q_leaf,
+                );
+                let seq_hdr = if self.sequence_header.is_empty() {
+                    img_a.sequence_header.clone()
+                } else {
+                    self.sequence_header.clone()
+                };
+                if step == 2 {
+                    let (img0, _) = encode_internal(
+                        self.width,
+                        self.height,
+                        frames[pos],
+                        &self.config,
+                        tiles,
+                        false,
+                        &plan_b0,
+                    )?;
+                    out.push(pack_tu_sample(&[&img_a.frame_data], img0));
+                } else {
+                    let plan_b1 = FrameCodingPlan::from_slots(
+                        &self.dpb,
+                        &self.dpb_order_hints,
+                        ((self.frame_index + 1) & 0x7F) as u8,
+                        true,
+                        0,
+                        ref_idx_l,
+                        vec![LAST_FRAME, ALTREF_FRAME],
+                        vec![[LAST_FRAME, ALTREF_FRAME]],
+                        true,
+                        q_leaf,
+                    );
+                    let (img0, img1) = encode_leaf_pair(
+                        self.width,
+                        self.height,
+                        frames[pos],
+                        &plan_b0,
+                        frames[pos + 1],
+                        &plan_b1,
+                        &leaf_cfg,
+                        leaf_tiles,
+                        threads,
+                    )?;
+                    out.push(pack_tu_sample(&[&img_a.frame_data], img0));
+                    out.push(img1);
+                }
+                out.push(show_existing_image(alt_slot, &img_a, &seq_hdr));
+
+                self.last_slot = alt_slot;
+                if (anchor_oh.wrapping_sub(self.golden_order_hint) & 0x7F) >= 56 {
+                    self.golden_slot = alt_slot;
+                    self.golden_order_hint = anchor_oh;
+                }
+                self.frame_index += step;
+                pos += step;
+            }
+        }
+        Ok(out)
+    }
+
     #[cfg(test)]
     pub(crate) fn encode_frame_tiled(
         &mut self,
@@ -280,33 +684,146 @@ impl SequenceEncoder {
         planes: Planes<'_>,
         tiles: usize,
     ) -> Result<EncodedImage, Error> {
-        let use_ref = if self.frame_index.is_multiple_of(self.keyframe_interval) {
-            None
+        let oh = (self.frame_index & 0x7F) as u8;
+        let is_kf = self.frame_index.is_multiple_of(self.keyframe_interval)
+            || self.dpb[usize::from(self.last_slot)].is_none();
+        if is_kf {
+            let plan = FrameCodingPlan::intra(oh);
+            let (img, next_ref) = encode_internal(
+                self.width,
+                self.height,
+                planes,
+                &self.config,
+                tiles,
+                false,
+                &plan,
+            )?;
+            let arc = Arc::new(next_ref);
+            for slot in 0..8 {
+                self.dpb[slot] = Some(Arc::clone(&arc));
+                self.dpb_order_hints[slot] = oh;
+            }
+            self.last_slot = 0;
+            self.golden_slot = 0;
+            self.golden_order_hint = oh;
+            self.alt_slot_toggle = false;
+            self.sequence_header = img.sequence_header.clone();
+            self.frame_index += 1;
+            Ok(img)
         } else {
-            self.ref_frame.clone()
-        };
-        let (img, next_ref) = encode_internal(
-            self.width,
-            self.height,
-            planes,
-            &self.config,
-            tiles,
-            false,
-            use_ref,
-        )?;
-        self.ref_frame = Some(Arc::new(next_ref));
-        self.frame_index += 1;
-        Ok(img)
+            let next_slot = if self.last_slot == 1 { 2u8 } else { 1u8 };
+            let mut ref_idx = [self.last_slot; 7];
+            ref_idx[GOLDEN_FRAME as usize - 1] = self.golden_slot;
+            let mut single = vec![LAST_FRAME];
+            if self.golden_slot != self.last_slot {
+                single.push(GOLDEN_FRAME);
+            }
+            let plan = FrameCodingPlan::from_slots(
+                &self.dpb,
+                &self.dpb_order_hints,
+                oh,
+                true,
+                1u8 << next_slot,
+                ref_idx,
+                single,
+                Vec::new(),
+                false,
+                0,
+            );
+            let (img, next_ref) = encode_internal(
+                self.width,
+                self.height,
+                planes,
+                &self.config,
+                tiles,
+                false,
+                &plan,
+            )?;
+            self.dpb[usize::from(next_slot)] = Some(Arc::new(next_ref));
+            self.dpb_order_hints[usize::from(next_slot)] = oh;
+            self.last_slot = next_slot;
+            if (oh.wrapping_sub(self.golden_order_hint) & 0x7F) >= 56 {
+                self.golden_slot = next_slot;
+                self.golden_order_hint = oh;
+            }
+            self.frame_index += 1;
+            Ok(img)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_leaf_pair(
+    width: u32,
+    height: u32,
+    planes_a: Planes<'_>,
+    plan_a: &FrameCodingPlan,
+    planes_b: Planes<'_>,
+    plan_b: &FrameCodingPlan,
+    leaf_cfg: &EncoderConfig,
+    leaf_tiles: usize,
+    threads: usize,
+) -> Result<(EncodedImage, EncodedImage), Error> {
+    if threads >= 2 && !cfg!(target_arch = "wasm32") {
+        let (ra, rb) = std::thread::scope(|s| {
+            let ha = s.spawn(|| {
+                encode_internal(width, height, planes_a, leaf_cfg, leaf_tiles, false, plan_a)
+            });
+            let hb = s.spawn(|| {
+                encode_internal(width, height, planes_b, leaf_cfg, leaf_tiles, false, plan_b)
+            });
+            (
+                ha.join().expect("leaf thread panicked"),
+                hb.join().expect("leaf thread panicked"),
+            )
+        });
+        Ok((ra?.0, rb?.0))
+    } else {
+        let a = encode_internal(width, height, planes_a, leaf_cfg, leaf_tiles, false, plan_a)?.0;
+        let b = encode_internal(width, height, planes_b, leaf_cfg, leaf_tiles, false, plan_b)?.0;
+        Ok((a, b))
+    }
+}
+
+fn pack_tu_sample(prefix_obus: &[&[u8]], mut shown: EncodedImage) -> EncodedImage {
+    let total: usize = prefix_obus.iter().map(|b| b.len()).sum::<usize>() + shown.frame_data.len();
+    let mut combined = Vec::with_capacity(total);
+    for obus in prefix_obus {
+        combined.extend_from_slice(obus);
+    }
+    combined.extend_from_slice(&shown.frame_data);
+    shown.frame_data = combined.clone();
+    shown.data = combined;
+    shown
+}
+
+fn show_existing_image(slot: u8, hidden: &EncodedImage, sequence_header: &[u8]) -> EncodedImage {
+    let frame_data = show_existing_frame_obu(slot);
+    EncodedImage {
+        sequence_header: sequence_header.to_vec(),
+        data: frame_data.clone(),
+        frame_data,
+        profile: hidden.profile,
+        level_idx: hidden.level_idx,
+        bit_depth: hidden.bit_depth,
+        monochrome: hidden.monochrome,
+        subsampling_x: hidden.subsampling_x,
+        subsampling_y: hidden.subsampling_y,
+        width: hidden.width,
+        height: hidden.height,
+        is_keyframe: false,
+        #[cfg(test)]
+        reconstruction: hidden.reconstruction.clone(),
     }
 }
 
 fn auto_tiles(width: u32, height: u32, config: &EncoderConfig) -> usize {
     let threads = config.effective_threads();
-    if threads <= 1 || (width < 512 && height < 512) {
+    if threads <= 1 || width < 384 || height < 256 {
         1
     } else {
-        let max_cols = (width as usize / 256).max(1);
-        let max_rows = (height as usize / 256).max(1);
+        let max_cols = (width as usize / 192).max(1);
+        let max_rows = (height as usize / 192).max(1);
         let target = if threads >= 4 && (width >= 1024 || height >= 1024) {
             (threads * 2).min(32)
         } else {
@@ -325,7 +842,16 @@ pub(crate) fn encode_tiled(
     config: &EncoderConfig,
     tiles: usize,
 ) -> Result<EncodedImage, Error> {
-    encode_internal(width, height, planes, config, tiles, true, None).map(|(img, _)| img)
+    encode_internal(
+        width,
+        height,
+        planes,
+        config,
+        tiles,
+        true,
+        &FrameCodingPlan::intra(0),
+    )
+    .map(|(img, _)| img)
 }
 
 fn encode_internal(
@@ -335,7 +861,7 @@ fn encode_internal(
     config: &EncoderConfig,
     tiles: usize,
     still_picture: bool,
-    ref_frame: Option<Arc<RefBuffer>>,
+    plan: &FrameCodingPlan,
 ) -> Result<(EncodedImage, RefBuffer), Error> {
     if width == 0 || height == 0 || width > 65536 || height > 65536 {
         return Err(Error::InvalidInput("picture size must be 1 to 65536"));
@@ -377,9 +903,16 @@ fn encode_internal(
             ));
         }
     }
-    let base_q_idx = config.base_q_idx;
+    let base_q_idx = if config.base_q_idx == 0 {
+        0
+    } else {
+        config.base_q_idx.saturating_add(plan.q_offset)
+    };
     let lossless = base_q_idx == 0;
-    let is_inter_frame = !still_picture && ref_frame.is_some();
+    let is_inter_frame = !still_picture && plan.is_inter_frame;
+    let ref_frame_sign_bias: [bool; 8] = std::array::from_fn(|i| {
+        i >= 1 && is_inter_frame && relative_dist_7(plan.ref_order_hints[i], plan.order_hint) > 0
+    });
     let enable_cdef = !lossless;
     let enable_restoration = !lossless && config.speed == SpeedPreset::Slow;
     let tx_mode_select = !lossless
@@ -456,7 +989,11 @@ fn encode_internal(
         filter_intra: seq.enable_filter_intra,
         speed: config.speed,
         is_inter_frame,
-        ref_frame: ref_frame.clone(),
+        reference_select: plan.reference_select && is_inter_frame,
+        ref_frame_sign_bias,
+        ref_frames_buf: plan.ref_frames_buf.clone(),
+        active_single_refs: plan.active_single_refs.clone(),
+        active_comp_pairs: plan.active_comp_pairs.clone(),
         source: Arc::clone(&source),
         planes: (0..inputs.len()).map(plane).collect(),
         mi_sizes: vec![0; mi_len],
@@ -534,7 +1071,11 @@ fn encode_internal(
                 filter_intra: seq.enable_filter_intra,
                 speed: config.speed,
                 is_inter_frame,
-                ref_frame: ref_frame.clone(),
+                reference_select: plan.reference_select && is_inter_frame,
+                ref_frame_sign_bias,
+                ref_frames_buf: plan.ref_frames_buf.clone(),
+                active_single_refs: plan.active_single_refs.clone(),
+                active_comp_pairs: plan.active_comp_pairs.clone(),
                 source: Arc::clone(&source),
                 planes: t_planes,
                 mi_sizes: vec![0; t_len],
@@ -697,6 +1238,12 @@ fn encode_internal(
 
     let params = FrameParams {
         is_inter_frame,
+        show_frame: plan.show_frame || still_picture,
+        order_hint: if still_picture { 0 } else { plan.order_hint },
+        refresh_frame_flags: plan.refresh_frame_flags,
+        ref_frame_idx: plan.ref_frame_idx,
+        ref_order_hints: plan.ref_order_hints,
+        reference_select: plan.reference_select && is_inter_frame,
         base_q_idx,
         loop_filter: filter_res.loop_filter,
         loop_filter_sharpness: filter_res.loop_filter_sharpness,
@@ -1020,6 +1567,97 @@ mod tests {
                 coded_frames[1].frame_data.len(),
                 coded_frames[0].frame_data.len(),
             );
+        }
+    }
+
+    #[test]
+    fn gop_pyramid_matches_decoder_bit_exact() {
+        let (w, h) = (96usize, 64usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let make_frame = |t: usize| {
+            let mut y = vec![0u16; w * h];
+            let mut u = vec![0u16; cw * ch];
+            let mut v = vec![0u16; cw * ch];
+            for row in 0..h {
+                for col in 0..w {
+                    let bx = 18 + t * 3;
+                    let by = 14 + t * 2;
+                    let sq = col.abs_diff(bx) < 12 && row.abs_diff(by) < 10;
+                    y[row * w + col] = if sq {
+                        220
+                    } else {
+                        (40 + ((col + t * 2) * 3 + (row + t) * 2) % 130) as u16
+                    };
+                }
+            }
+            for row in 0..ch {
+                for col in 0..cw {
+                    let val = 105 + ((col + row + t) % 32) as u16;
+                    u[row * cw + col] = val;
+                    v[row * cw + col] = 240 - val;
+                }
+            }
+            (y, u, v)
+        };
+
+        for (len, speed, threads) in [
+            (1usize, SpeedPreset::Fast, 1usize),
+            (2, SpeedPreset::Fast, 1),
+            (3, SpeedPreset::Medium, 2),
+            (4, SpeedPreset::Medium, 2),
+            (5, SpeedPreset::Medium, 4),
+            (10, SpeedPreset::Fast, 1),
+            (10, SpeedPreset::Medium, 4),
+        ] {
+            let raw: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = (0..len).map(make_frame).collect();
+            let planes: Vec<Planes<'_>> = raw
+                .iter()
+                .map(|(y, u, v)| Planes {
+                    y,
+                    chroma: Some((u, v)),
+                    bit_depth: 8,
+                })
+                .collect();
+            let cfg = EncoderConfig::default()
+                .with_base_q_idx(70)
+                .with_chroma_format(ChromaFormat::Yuv420)
+                .with_speed(speed)
+                .with_threads(threads);
+            let encoded = SequenceEncoder::new(w as u32, h as u32, cfg)
+                .with_keyframe_interval(30)
+                .encode_gop(&planes)
+                .unwrap();
+            assert_eq!(encoded.len(), len);
+            assert!(encoded[0].is_keyframe);
+            assert!(encoded[1..].iter().all(|e| !e.is_keyframe));
+
+            let mut dec = heifer_av1_dec::Decoder::new().with_max_pixels(u64::MAX);
+            let mut parser =
+                heifer_av1_dec::FrameParser::from_config(&encoded[0].sequence_header).unwrap();
+            for (idx, enc) in encoded.iter().enumerate() {
+                let parsed = parser.parse(&enc.frame_data).unwrap();
+                assert!(!parsed.is_empty(), "empty sample at {idx}");
+                let mut shown = None;
+                for frame in parsed {
+                    if let Some(pic) = dec.decode(&frame).unwrap() {
+                        shown = Some(pic);
+                    }
+                }
+                let pic = shown.unwrap_or_else(|| panic!("no shown frame in sample {idx}"));
+                assert_eq!(
+                    pic.planes, enc.reconstruction,
+                    "bit-exact mismatch at frame {idx}/{len} ({speed:?}, {threads}T)"
+                );
+            }
+
+            if len == 10 {
+                let gop_bytes: usize = encoded.iter().map(|e| e.frame_data.len()).sum();
+                assert!(
+                    gop_bytes < encoded[0].frame_data.len() * 4,
+                    "10-frame GOP pyramid ({gop_bytes}B) did not compress well vs KF ({}B)",
+                    encoded[0].frame_data.len()
+                );
+            }
         }
     }
 }
