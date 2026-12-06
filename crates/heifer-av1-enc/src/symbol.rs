@@ -81,6 +81,57 @@ impl SymbolEncoder {
         }
     }
 
+    /// `read_ns(n)`'s inverse (`SymbolDecoder::read_ns`).
+    pub(crate) fn ns(&mut self, n: u32, v: u32) {
+        let w = n.ilog2() + 1;
+        let m = (1 << w) - n;
+        if v < m {
+            self.literal(w - 1, v);
+        } else {
+            let x = v + m;
+            self.literal(w - 1, x >> 1);
+            self.literal(1, x & 1);
+        }
+    }
+
+    /// `decode_signed_subexp_with_ref_bool()`'s inverse for loop restoration parameters.
+    pub(crate) fn signed_subexp(&mut self, low: i32, high: i32, k: u32, r: i32, val: i32) {
+        let recenter = |r: i32, x: i32| -> i32 {
+            if x > 2 * r {
+                x
+            } else if x >= r {
+                (x - r) << 1
+            } else {
+                ((r - x) << 1) - 1
+            }
+        };
+        let mx = high - low;
+        let r = r - low;
+        let x = val - low;
+        let v = if (r << 1) <= mx {
+            recenter(r, x)
+        } else {
+            recenter(mx - 1 - r, mx - 1 - x)
+        };
+        let (mut i, mut mk) = (0u32, 0i32);
+        loop {
+            let b2 = if i > 0 { k + i - 1 } else { k };
+            let a = 1 << b2;
+            if mx <= mk + 3 * a {
+                self.ns((mx - mk) as u32, (v - mk) as u32);
+                break;
+            } else if v >= mk + a {
+                self.literal(1, 1);
+                i += 1;
+                mk += a;
+            } else {
+                self.literal(1, 0);
+                self.literal(b2, (v - mk) as u32);
+                break;
+            }
+        }
+    }
+
     fn normalize(&mut self, mut low: u64, rng: u32) {
         let d = 16 - (32 - rng.leading_zeros()) as i32;
         let mut c = self.cnt;
@@ -177,5 +228,92 @@ mod tests {
             dec.finish().unwrap();
             assert_eq!(enc_a, dec_a);
         }
+    }
+
+    #[test]
+    fn ns_and_signed_subexp_round_trip() {
+        fn read_ns(dec: &mut SymbolDecoder<'_>, n: u32) -> u32 {
+            let w = n.ilog2() + 1;
+            let m = (1 << w) - n;
+            let v = dec.read_literal(w - 1).unwrap();
+            if v < m {
+                return v;
+            }
+            (v << 1) - m + dec.read_literal(1).unwrap()
+        }
+        fn inv_recenter(r: i32, v: i32) -> i32 {
+            if v > 2 * r {
+                v
+            } else if v & 1 != 0 {
+                r - ((v + 1) >> 1)
+            } else {
+                r + (v >> 1)
+            }
+        }
+        fn read_signed_subexp(
+            dec: &mut SymbolDecoder<'_>,
+            low: i32,
+            high: i32,
+            k: u32,
+            r: i32,
+        ) -> i32 {
+            let mx = high - low;
+            let r = r - low;
+            let (mut i, mut mk) = (0u32, 0i32);
+            let v = loop {
+                let b2 = if i > 0 { k + i - 1 } else { k };
+                let a = 1 << b2;
+                if mx <= mk + 3 * a {
+                    break read_ns(dec, (mx - mk) as u32) as i32 + mk;
+                } else if dec.read_literal(1).unwrap() == 1 {
+                    i += 1;
+                    mk += a;
+                } else {
+                    break dec.read_literal(b2).unwrap() as i32 + mk;
+                }
+            };
+            let x = if (r << 1) <= mx {
+                inv_recenter(r, v)
+            } else {
+                mx - 1 - inv_recenter(mx - 1 - r, v)
+            };
+            x + low
+        }
+
+        let mut enc = SymbolEncoder::new(true);
+        for n in [2u32, 3, 5, 7, 16, 40, 128] {
+            for v in 0..n {
+                enc.ns(n, v);
+            }
+        }
+        let specs = [
+            (-5, 11, 1u32, 3),
+            (-23, 9, 2, -7),
+            (-17, 47, 3, 15),
+            (-96, 32, 4, -32),
+            (-32, 96, 4, 31),
+        ];
+        for &(low, high, k, r) in &specs {
+            for val in (low..high).step_by(3) {
+                enc.signed_subexp(low, high, k, r, val);
+            }
+        }
+        let data = enc.finish();
+        let mut dec = SymbolDecoder::new(&data, true).unwrap();
+        for n in [2u32, 3, 5, 7, 16, 40, 128] {
+            for v in 0..n {
+                assert_eq!(read_ns(&mut dec, n), v, "ns({n}, {v})");
+            }
+        }
+        for &(low, high, k, r) in &specs {
+            for val in (low..high).step_by(3) {
+                assert_eq!(
+                    read_signed_subexp(&mut dec, low, high, k, r),
+                    val,
+                    "signed_subexp({low}..{high}, k={k}, r={r}, {val})"
+                );
+            }
+        }
+        dec.finish().unwrap();
     }
 }
