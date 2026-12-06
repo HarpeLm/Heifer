@@ -14,7 +14,7 @@ use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
 use crate::color::{ColorParams, frame_to_rgba_sized};
-use crate::{Error, Image, Options};
+use crate::{DecodeControl, Error, Image, Options};
 
 /// One frame of a sequence.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,7 +164,18 @@ pub fn decode_sequence_with_options<'a>(
     options: &Options,
 ) -> Result<SequenceFrames<'a>, Error> {
     let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
-    SequenceFrames::new(bytes, track, 0, options)
+    SequenceFrames::new(bytes, track, 0, options, None)
+}
+
+/// Like [`decode_sequence_with_options`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_sequence_with_control<'a>(
+    bytes: &'a [u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<SequenceFrames<'a>, Error> {
+    control.check()?;
+    let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
+    SequenceFrames::new(bytes, track, 0, options, Some(control.clone()))
 }
 
 /// Like [`decode_sequence_with_options`], taking ownership of the file.
@@ -174,7 +185,7 @@ pub(crate) fn decode_sequence_owned(
     options: &Options,
 ) -> Result<SequenceFrames<'static>, Error> {
     let track = main_track(&bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
-    SequenceFrames::new(bytes, track, 0, options)
+    SequenceFrames::new(bytes, track, 0, options, None)
 }
 
 /// Decodes frame `index` (in display order) of the main sequence, from the keyframe before
@@ -189,6 +200,27 @@ pub fn decode_sequence_frame_with_options(
     index: usize,
     options: &Options,
 ) -> Result<Image, Error> {
+    decode_sequence_frame_impl(bytes, index, options, None)
+}
+
+/// Like [`decode_sequence_frame_with_options`], with a [`DecodeControl`] for cancellation and
+/// progress.
+pub fn decode_sequence_frame_with_control(
+    bytes: &[u8],
+    index: usize,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, Error> {
+    control.check()?;
+    decode_sequence_frame_impl(bytes, index, options, Some(control.clone()))
+}
+
+fn decode_sequence_frame_impl(
+    bytes: &[u8],
+    index: usize,
+    options: &Options,
+    control: Option<DecodeControl>,
+) -> Result<Image, Error> {
     let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
     let (sample, _) = *track
         .presentation()
@@ -198,13 +230,21 @@ pub fn decode_sequence_frame_with_options(
         .iter()
         .rposition(|s| s.sync)
         .ok_or(Error::Invalid("no keyframe before the frame"))?;
-    let mut frames = SequenceFrames::new(bytes, track, start, options)?;
-    for _ in start..sample {
+    let mut frames = SequenceFrames::new(bytes, track, start, options, control.clone())?;
+    let total = sample - start + 1;
+    for step in start..sample {
         frames.decode_next(false)?;
+        if let Some(c) = &control {
+            c.report(step - start + 1, total);
+        }
     }
-    frames
+    let img = frames
         .decode_next(true)?
-        .ok_or(Error::Invalid("frame index out of range"))
+        .ok_or(Error::Invalid("frame index out of range"))?;
+    if let Some(c) = &control {
+        c.report(total, total);
+    }
+    Ok(img)
 }
 
 /// The groups of pictures of a track, as ranges of sample indices from one sync sample to the
@@ -339,6 +379,8 @@ pub struct SequenceFrames<'a> {
     max_pixels: u64,
     /// `Options::threads()`, used on sequential decode & rewind.
     threads: usize,
+    /// Cancellation and progress handle.
+    control: Option<DecodeControl>,
 }
 
 /// Most memory, in bytes, for the decoded frames of the groups of pictures decoded ahead.
@@ -402,6 +444,7 @@ struct GroupJob {
     alpha: Option<(TrackConfig, Vec<Vec<u8>>)>,
     first: usize,
     max_pixels: u64,
+    control: Option<DecodeControl>,
 }
 
 fn new_sequence_decoder(
@@ -464,6 +507,12 @@ impl GroupJob {
             .as_ref()
             .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, 1));
         for (k, data) in self.samples.iter().enumerate() {
+            if let Some(c) = &self.control
+                && let Err(e) = c.check()
+            {
+                let _ = tx.send((self.first + k, Err(e)));
+                return;
+            }
             let index = self.first + k;
             let frame = match &mut decoder {
                 Ok(dec) => decode_sample_frame(&self.config, dec, data, index, self.max_pixels),
@@ -495,6 +544,7 @@ impl GroupJob {
 
 fn decode_setup_error(e: &Error) -> Error {
     match e {
+        Error::Cancelled => Error::Cancelled,
         Error::Invalid(s) => Error::Invalid(s),
         Error::Unsupported(s) => Error::Unsupported(s.clone()),
         other => Error::Unsupported(other.to_string()),
@@ -553,7 +603,11 @@ impl Parallel {
         alpha: Option<&Track>,
         bytes: &[u8],
         max_pixels: u64,
+        control: Option<&DecodeControl>,
     ) -> Result<(), Error> {
+        if let Some(c) = control {
+            c.check()?;
+        }
         while self.running.len() < self.running_max {
             let Some(range) = self.todo.pop_front() else {
                 break;
@@ -579,6 +633,7 @@ impl Parallel {
                 alpha: alpha_job,
                 first: range.start,
                 max_pixels,
+                control: control.cloned(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || job.run(&tx));
@@ -594,9 +649,10 @@ impl Parallel {
         alpha: Option<&Track>,
         bytes: &[u8],
         max_pixels: u64,
+        control: Option<&DecodeControl>,
     ) -> Option<DecodedFrame> {
         loop {
-            if let Err(e) = self.fill(track, alpha, bytes, max_pixels) {
+            if let Err(e) = self.fill(track, alpha, bytes, max_pixels, control) {
                 return Some((usize::MAX, Err(e)));
             }
             let rx = self.running.front()?;
@@ -658,7 +714,11 @@ impl<'a> SequenceFrames<'a> {
         track: Track,
         start: usize,
         options: &Options,
+        control: Option<DecodeControl>,
     ) -> Result<Self, Error> {
+        if let Some(c) = &control {
+            c.check()?;
+        }
         let bytes = bytes.into();
         let max_pixels = options.max_pixels_for::<u16>();
         if max_pixels == 0 {
@@ -690,6 +750,9 @@ impl<'a> SequenceFrames<'a> {
                         .rposition(|s| s.sync)
                         .ok_or(Error::Invalid("no keyframe before the alpha frame"))?;
                     for i in alpha_start..start {
+                        if let Some(c) = &control {
+                            c.check()?;
+                        }
                         let data = alpha_track.sample_data(&bytes, i)?;
                         decode_sample_frame(&alpha_cfg, &mut alpha_dec, data, i, max_pixels)?;
                     }
@@ -702,6 +765,7 @@ impl<'a> SequenceFrames<'a> {
             parallel,
             max_pixels,
             threads,
+            control,
             bytes,
             order,
             rank,
@@ -755,6 +819,9 @@ impl<'a> SequenceFrames<'a> {
 
     /// Decodes the next sample; converts it to an image when `convert`.
     fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, Error> {
+        if let Some(c) = &self.control {
+            c.check()?;
+        }
         let index = self.next;
         self.next += 1;
         self.decoded += 1;
@@ -793,10 +860,20 @@ impl<'a> SequenceFrames<'a> {
     /// The next frame in decoding order, with its sample index: from the worker threads, or
     /// decoded here.
     fn next_decoded(&mut self) -> Option<Decoded> {
+        if let Some(c) = &self.control
+            && let Err(e) = c.check()
+        {
+            return Some((usize::MAX, Err(e)));
+        }
         if let Some(parallel) = &mut self.parallel {
             let alpha_track = self.alpha.as_ref().map(|(t, _)| t);
-            let (index, result) =
-                parallel.next(&self.track, alpha_track, &self.bytes, self.max_pixels)?;
+            let (index, result) = parallel.next(
+                &self.track,
+                alpha_track,
+                &self.bytes,
+                self.max_pixels,
+                self.control.as_ref(),
+            )?;
             let size = (self.track.width, self.track.height);
             return Some((
                 index,
@@ -816,6 +893,12 @@ impl Iterator for SequenceFrames<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let &sample = self.order.get(self.shown)?;
+        if let Some(c) = &self.control
+            && let Err(e) = c.check()
+        {
+            self.shown = self.order.len();
+            return Some(Err(e));
+        }
         self.shown += 1;
         let ready = self.pending.iter().any(|(i, _)| *i == sample);
         if !ready && self.parallel.is_none() && sample < self.next {
@@ -830,6 +913,9 @@ impl Iterator for SequenceFrames<'_> {
             if let Some(k) = self.pending.iter().position(|(i, _)| *i == sample) {
                 let image = self.pending.swap_remove(k).1;
                 self.pending_pixels -= u64::from(image.width) * u64::from(image.height);
+                if let Some(c) = &self.control {
+                    c.report(self.shown, self.order.len());
+                }
                 return Some(Ok(image));
             }
             match self.next_decoded() {
@@ -938,7 +1024,7 @@ mod tests {
         assert!(Parallel::new(&t, None, &bytes, &options(2)).is_some());
         // One thread, or a single frame decoded from its keyframe: sequential.
         assert!(Parallel::new(&t, None, &bytes, &options(1)).is_none());
-        let frames = SequenceFrames::new(bytes.as_slice(), t, 5, &options(4)).unwrap();
+        let frames = SequenceFrames::new(bytes.as_slice(), t, 5, &options(4), None).unwrap();
         assert!(frames.parallel.is_none());
         for name in [
             "sea1_animation.heic",
@@ -971,6 +1057,7 @@ mod tests {
                 track,
                 0,
                 &Options::new().with_max_threads(4),
+                None,
             )
             .unwrap();
             let parallel = frames.parallel.is_some();
@@ -1025,7 +1112,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
         let bytes = std::fs::read(path).unwrap();
         let options = Options::new().with_max_threads(1);
-        let mut frames = SequenceFrames::new(&bytes[..], test_track(), 0, &options).unwrap();
+        let mut frames = SequenceFrames::new(&bytes[..], test_track(), 0, &options, None).unwrap();
         assert!(frames.next().unwrap().is_ok());
         frames.decoded = 1 << 17;
         assert!(frames.any(|frame| frame.is_err()));
