@@ -1,6 +1,6 @@
 [package]
 name = "heifer"
-description = "HEIC and AVIF decoder (and HEIC encoder) in pure Rust: reads iPhone photos with no C, no libheif, no dav1d and no unsafe code. WASM-ready, image crate support."
+description = "HEIC and AVIF decoder and encoder in pure Rust: reads and writes HEIC/AVIF photos and sequences with no C, no libheif, no dav1d and no unsafe code. WASM-ready, image crate support."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
