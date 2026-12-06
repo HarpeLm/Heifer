@@ -137,18 +137,30 @@ remain targets for further gains without `unsafe`.
 - ~~Speed presets~~: done (`EncodeSpeed`, `--speed`).
 - Advanced HEVC parameters for users who need them.
 
-### 4. AVIF encoding (`1.1.0`, in progress)
+### 4. AVIF encoding and decoding parity (`heifer-av1-enc` / `heifer-av1-dec`)
 
 A pure-Rust AV1 intra encoder, `heifer-av1-enc`, behind the `avif-encoder` feature and
-`EncodeOptions::with_codec(EncodeCodec::Av1)`; `.avif` output in the CLI. Blocks are predicted
-and reconstructed with the decoder's own code, and every picture decodes identically in
-`heifer-av1-dec` and dav1d.
+`EncodeOptions::with_codec(EncodeCodec::Av1)` (and `image::ImageEncoder` via `HeifEncoder`); `.avif`
+and `.avis` output in the CLI. Blocks are predicted and reconstructed cleanly, and encoded pictures
+decode identically in `heifer-av1-dec` and dav1d.
 
-- Done: 8 and 10 bits, 4:2:0, 4:4:4 and monochrome, alpha as an auxiliary `av01` item, `av1C` and the
-  `avif`/`miaf` brands in `heifer-isobmff`.
-- Next: 4:2:2 and lossless; intra modes beyond DC, partitions and transform types chosen
-  by rate-distortion cost; the deblocking filter and CDEF; tiles encoded in parallel.
-- Later: AVIF image sequences and HDR, which are errors (`Error::Unsupported`) until then.
+- Done:
+  - Formats & bit depths: 8, 10 and 12 bits; 4:2:0, 4:2:2, 4:4:4, monochrome and lossless (GBR
+    `base_q_idx = 0`, WHT 4×4); alpha as an auxiliary `av01` item; `av1C`, `avif`, `avis`,
+    `msf1`, and `miaf` brands in `heifer-isobmff`.
+  - Encoder compression & speed: all directional/non-directional intra modes, CfL, angle delta,
+    filter intra and intra edge filtering; RDO adaptive partitions (64×64 down to 4×4 including
+    rectangular/AB/4-way); `tx_mode_select` across DCT/ADST/FLIPADST/IDTX/sub-blocks;
+    deblocking, CDEF, and Wiener/SGR loop restoration; `EncodeSpeed::{Fast, Medium, Slow}`;
+    fast integer butterfly forward transforms and parallel multi-tile encoding (`threads` /
+    `with_max_threads`).
+  - High-level AVIF features: HDR gain maps (`encode_hdr`, `encode_hdr_with_metadata` with ISO
+    21496-1 `tmap`), `.avis` image sequences with alpha (`encode_sequence`, `encode_sequence_to_size`,
+    `read_sequence`, `decode_sequence`, `decode_sequence_frame`, CLI and `HeifSequenceDecoder`),
+    and `HeifEncoder` (`EncodeCodec::Av1`, 8-bit and 12-bit from 16-bit input).
+  - Decoder (`heifer-av1-dec`): full inter-frame sequence decoding (`Decoder` + incremental
+    `FrameParser` for `.avis`) and AV1 §7.16 horizontal super-resolution upscaling (`superres`).
+- Next: inter-frame encoding in `heifer-av1-enc` (`P`/`B` frames for smaller `.avis` files).
 
 ### 5. Fixtures and fuzzing
 
