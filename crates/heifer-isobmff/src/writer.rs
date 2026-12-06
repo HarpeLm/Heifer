@@ -1192,7 +1192,7 @@ impl HeifWriter {
 }
 
 /// A box with its 32-bit size header.
-fn make_box(box_type: &[u8; 4], content: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+pub(crate) fn make_box(box_type: &[u8; 4], content: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut b = vec![0; 4];
     b.extend_from_slice(box_type);
     content(&mut b);
@@ -1202,7 +1202,7 @@ fn make_box(box_type: &[u8; 4], content: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 }
 
 /// A full box: version and flags, then the content.
-fn full_box(
+pub(crate) fn full_box(
     box_type: &[u8; 4],
     version: u8,
     flags: u32,
