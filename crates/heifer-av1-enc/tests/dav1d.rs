@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use heifer_av1_enc::encoder::{
-    ChromaFormat, EncodedImage, EncoderConfig, Planes, SpeedPreset, encode_image,
+    ChromaFormat, EncodedImage, EncoderConfig, Planes, SequenceEncoder, SpeedPreset, encode_image,
     encode_sequence_frame,
 };
 
@@ -211,5 +211,108 @@ fn dav1d_decodes_sequence_frames() {
         ours.extend(pic.planes.into_iter().flatten().map(|s| s as u8));
     }
     assert_eq!(theirs, ours);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn dav1d_decodes_inter_sequence() {
+    let Some(bin) = std::env::var_os("HEIFER_DAV1D") else {
+        eprintln!("HEIFER_DAV1D not set, skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("heifer-av1-enc-inter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for &(w, h, bit_depth, speed, threads) in &[
+        (128usize, 96usize, 8u8, SpeedPreset::Medium, 1usize),
+        (128usize, 96usize, 10u8, SpeedPreset::Slow, 1usize),
+        (544usize, 300usize, 8u8, SpeedPreset::Fast, 2usize),
+    ] {
+        let cfg = EncoderConfig::default()
+            .with_base_q_idx(55)
+            .with_chroma_format(ChromaFormat::Yuv420)
+            .with_speed(speed)
+            .with_threads(threads);
+        let mut seq_enc = SequenceEncoder::new(w as u32, h as u32, cfg).with_keyframe_interval(10);
+        let shift = bit_depth - 8;
+        let mut obus = Vec::new();
+        let mut seq_hdr = Vec::new();
+        let mut samples_raw = Vec::new();
+
+        for t in 0..6usize {
+            let mut y = vec![0u16; w * h];
+            let (cw, ch) = (w / 2, h / 2);
+            let mut u = vec![0u16; cw * ch];
+            let mut v = vec![0u16; cw * ch];
+            for row in 0..h {
+                for col in 0..w {
+                    let square = col.abs_diff(24 + t * 5) < 12 && row.abs_diff(20 + t * 3) < 12;
+                    let base = if square {
+                        215u16
+                    } else {
+                        (35 + ((col + t * 2) * 3 + (row + t) * 2) % 150) as u16
+                    };
+                    y[row * w + col] = base << shift;
+                }
+            }
+            for row in 0..ch {
+                for col in 0..cw {
+                    u[row * cw + col] = ((110 + (col + row + t) % 24) as u16) << shift;
+                    v[row * cw + col] = ((146 - (col + row + t) % 24) as u16) << shift;
+                }
+            }
+            let planes = Planes {
+                y: &y,
+                chroma: Some((&u, &v)),
+                bit_depth,
+            };
+            let enc = seq_enc.encode_frame(planes).unwrap();
+            assert_eq!(enc.is_keyframe, t == 0);
+            obus.extend_from_slice(&[0x12, 0x00]); // temporal delimiter
+            if t == 0 {
+                seq_hdr = enc.sequence_header.clone();
+                obus.extend_from_slice(&enc.data);
+            } else {
+                obus.extend_from_slice(&enc.frame_data);
+            }
+            samples_raw.push(enc.frame_data);
+        }
+
+        let input = dir.join(format!("inter_{w}x{h}_{bit_depth}b.obu"));
+        let output = dir.join(format!("inter_{w}x{h}_{bit_depth}b.yuv"));
+        std::fs::write(&input, &obus).unwrap();
+        let status = Command::new(&bin)
+            .args(["--demuxer", "section5", "--quiet", "-i"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "dav1d failed on {w}x{h} {bit_depth}b inter sequence"
+        );
+        let theirs = std::fs::read(&output).unwrap();
+
+        let mut dec = heifer_av1_dec::Decoder::new().with_max_pixels(u64::MAX);
+        let mut parser = heifer_av1_dec::FrameParser::from_config(&seq_hdr).unwrap();
+        let mut ours: Vec<u8> = Vec::new();
+        for sample in &samples_raw {
+            let frames = parser.parse(sample).unwrap();
+            let pic = dec.decode(&frames[0]).unwrap().unwrap();
+            for s in pic.planes.into_iter().flatten() {
+                if bit_depth == 8 {
+                    ours.push(s as u8);
+                } else {
+                    ours.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(
+            theirs, ours,
+            "dav1d bit-exact mismatch on {w}x{h} {bit_depth}b {speed:?} inter sequence"
+        );
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
