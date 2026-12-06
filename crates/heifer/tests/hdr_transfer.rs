@@ -224,3 +224,76 @@ fn nclx_transfer_wins_over_the_vui() {
     }
     assert!(decode_srgb(&bytes).is_ok());
 }
+
+#[test]
+fn clli_and_mdcv_metadata_round_trip_and_guide_pq_tone_map() {
+    let clli = heifer::ContentLightLevel::new(400, 200);
+    let mdcv = heifer::MasteringDisplayColourVolume::new(
+        [(13250, 34500), (7500, 3000), (34000, 16000)],
+        (15635, 16450),
+        10_000_000,
+        50,
+    );
+    let meta = heifer::Metadata::new()
+        .with_content_light_level(clli)
+        .with_mastering_display_colour_volume(mdcv);
+    let mut image = grey(0);
+    // Band 3 hits PQ code 166 (~400 cd/m²), plus one stray specular corner pixel at code 255.
+    for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+        px[..3].fill([0, 100, 148, 166][i % 32 / 8]);
+    }
+    image.data[..3].fill(255);
+    let mut bytes =
+        heifer::encode_with_metadata(&image, &meta, &EncodeOptions::new().with_quality(100))
+            .unwrap();
+    patch_transfer(&mut bytes, 16);
+
+    let read_back = heifer::read_metadata(&bytes).unwrap();
+    assert_eq!(read_back.content_light_level, Some(clli));
+    assert_eq!(read_back.mastering_display_colour_volume, Some(mdcv));
+
+    // With clli MaxCLL = 400 nits, band 3 (~400 nits) reaches near-white instead of being
+    // squashed down to accommodate the single stray 10000-nit pixel.
+    let srgb = decode_srgb(&bytes).unwrap();
+    let [_, _, _, clli_band] = band_values(&srgb);
+    assert!(
+        clli_band >= 235,
+        "clli band should reach near SDR white, got {clli_band}"
+    );
+}
+
+#[test]
+fn hdr_image_tone_map_targets_display_headroom_and_preserves_hue() {
+    // Mix of diffuse SDR (0.5, 0.8), chromatic highlight (6.0, 3.0, 1.5), and extreme peak (40.0).
+    let hdr = HdrImage::new(
+        4,
+        1,
+        49.261,
+        vec![
+            0.5, 0.5, 0.5, 0.9, 0.2, 0.1, 6.0, 3.0, 1.5, 40.0, 20.0, 10.0,
+        ],
+    );
+    let hdr_disp = hdr.tone_map(4.0);
+    assert_eq!(hdr_disp.headroom, 4.0);
+    // Diffuse SDR colors (<= 1.0) are preserved identically when target_headroom >= 2.0.
+    assert_eq!(&hdr_disp.data[0..6], &[0.5, 0.5, 0.5, 0.9, 0.2, 0.1]);
+    // Highlights compress into <= 4.0 while preserving 4:2:1 channel ratios.
+    let mid_hi = &hdr_disp.data[6..9];
+    assert!(mid_hi[0] > 1.0 && mid_hi[0] < 4.0, "{mid_hi:?}");
+    assert!((mid_hi[0] / mid_hi[1] - 2.0).abs() < 1e-4);
+    assert!((mid_hi[0] / mid_hi[2] - 4.0).abs() < 1e-4);
+    let peak = &hdr_disp.data[9..12];
+    assert!((peak[0] - 4.0).abs() < 1e-4, "{peak:?}");
+    assert!((peak[0] / peak[1] - 2.0).abs() < 1e-4);
+
+    // SDR conversion produces valid 8-bit and 16-bit sRGB images.
+    let sdr8 = hdr.to_srgb_rgba8();
+    assert_eq!(
+        (sdr8.width, sdr8.height, sdr8.bit_depth, sdr8.has_alpha),
+        (4, 1, 8, false)
+    );
+    assert_eq!(sdr8.data[12..16], [255, 188, 137, 255]);
+    let sdr10 = hdr.to_srgb(10);
+    assert_eq!(sdr10.bit_depth, 10);
+    assert_eq!(sdr10.data[15], 1023);
+}
