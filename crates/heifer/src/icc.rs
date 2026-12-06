@@ -6,9 +6,9 @@
 //! `lut16` or `lutAtoB`). This module reads both and converts the pixel values to sRGB,
 //! which is what a viewer without colour management expects.
 //!
-//! LUT profiles are read for an RGB input profile and an XYZ or Lab connection space. Output
-//! (`B2A`) tables are not needed to decode. Grey profiles (monochrome photos) are read through
-//! their `kTRC` tone curve. Profiles in another input space (CMYK, Lab, XYZ) are refused with
+//! LUT profiles are read for RGB, CMYK and Lab input spaces with an XYZ or Lab connection space.
+//! Output (`B2A`) tables are not needed to decode. Grey profiles (monochrome photos) are read
+//! through their `kTRC` tone curve. Profiles in another input space (such as XYZ) are refused with
 //! [`Error::Unsupported`](crate::Error::Unsupported).
 //!
 //! Files that carry no ICC profile but `nclx` colour information are converted from those
@@ -265,7 +265,7 @@ fn primaries_matrix(primaries: u16) -> Option<[[f32; 3]; 3]> {
 }
 
 /// The sRGB transfer function, linear light to encoded value.
-fn linear_to_srgb(x: f32) -> f32 {
+pub(crate) fn linear_to_srgb(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     if x <= 0.003_130_8 {
         x * 12.92
@@ -328,16 +328,18 @@ fn convert<S: Sample>(
     }
 }
 
-/// Converts an image to sRGB using `nclx` colour information.
+/// Converts an image to sRGB using `nclx` colour information, optionally using container
+/// `peak_nits` (`clli` / `mdcv`) to guide PQ/HLG highlight tone-mapping.
 pub(crate) fn from_primaries<S: Sample>(
     image: &mut Image<S>,
     primaries: u16,
     transfer: u16,
+    peak_nits: Option<f32>,
 ) -> Result<(), Error> {
     let matrix = primaries_matrix(primaries)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
     if matches!(transfer, 16 | 18) {
-        tone_map(image, matrix, transfer);
+        tone_map(image, matrix, transfer, peak_nits);
         return Ok(());
     }
     let curve = transfer_curve(transfer)
@@ -354,21 +356,30 @@ pub(crate) fn from_primaries<S: Sample>(
 /// 1.0 is the BT.2408 reference white, compress the highlights into SDR, mix, encode with sRGB.
 ///
 /// The curve leaves values up to half the reference white unchanged and rolls the rest off
-/// smoothly, so that the image's peak lands on SDR white; the scale applies to the largest
-/// channel of each pixel, which keeps hues. An image no brighter than SDR white is only converted.
-fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u16) {
+/// smoothly, so that `peak` (`MaxCLL` from `clli`, `mdcv` max mastering luminance, or the
+/// image's brightest code) lands on SDR white; the scale applies to the largest channel of each
+/// pixel, which keeps hues. An image no brighter than SDR white is only converted.
+fn tone_map<S: Sample>(
+    image: &mut Image<S>,
+    matrix: [[f32; 3]; 3],
+    transfer: u16,
+    peak_nits: Option<f32>,
+) {
     const KNEE: f32 = 0.5;
     let max = image.max_value();
     let linearizer = Linearizer::new(Transfer::from_nclx(Some(transfer)), max);
-    // shortcut: the peak is the brightest code in the image, not MaxCLL (not parsed), so one
-    // stray bright pixel sets it; read `clli` when the container parser gains it.
-    let brightest = image
-        .data
-        .chunks_exact(4)
-        .map(|p| p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()))
-        .max()
-        .unwrap_or(0);
-    let peak = linearizer.apply([brightest; 3])[0];
+    let peak = match peak_nits {
+        Some(nits) if nits > 0.0 => nits / 203.0,
+        _ => {
+            let brightest = image
+                .data
+                .chunks_exact(4)
+                .map(|p| p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()))
+                .max()
+                .unwrap_or(0);
+            linearizer.apply([brightest; 3])[0]
+        }
+    };
     // Shoulder above the knee: `h(t) = a·t / (1 + (a − 1)·t)` has slope 1 at the knee and maps
     // the peak to 1.
     let slope = (peak - KNEE) / (1.0 - KNEE);
@@ -376,7 +387,7 @@ fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u1
         if peak <= 1.0 || x <= KNEE {
             x
         } else {
-            let t = (x - KNEE) / (peak - KNEE);
+            let t = ((x - KNEE) / (peak - KNEE)).clamp(0.0, 1.0);
             KNEE + (1.0 - KNEE) * slope * t / (1.0 + (slope - 1.0) * t)
         }
     };
@@ -396,7 +407,7 @@ fn tone_map<S: Sample>(image: &mut Image<S>, matrix: [[f32; 3]; 3], transfer: u1
     }
 }
 
-/// A parsed RGB or grey ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
+/// A parsed RGB, grey, CMYK or Lab ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
 pub(crate) enum Profile {
     MatrixTrc(MatrixTrc),
     Lut(LutProfile),
@@ -410,10 +421,10 @@ pub(crate) struct MatrixTrc {
 }
 
 impl Profile {
-    /// Parses an RGB ICC profile: the relative-colorimetric LUT (`A2B1`) when it has one, else
-    /// the perceptual one (`A2B0`), else its matrix/TRC tags; or a grey profile, by its `kTRC`
-    /// curve. Profiles in another input space, or without any usable transform, are reported as
-    /// unsupported.
+    /// Parses an RGB, grey, CMYK or Lab ICC profile: the relative-colorimetric LUT (`A2B1`) when it
+    /// has one, else the perceptual one (`A2B0`), else matrix/TRC tags for RGB; or a grey profile
+    /// by its `kTRC` curve; or a direct Lab profile when no `A2B` tag is present. Profiles in
+    /// another input space, or without any usable transform, are reported as unsupported.
     pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
         if data.len() < 132 || data.get(36..40) != Some(b"acsp") {
             return Err(Error::Unsupported("malformed ICC profile".into()));
@@ -422,7 +433,8 @@ impl Profile {
         if count > (data.len() - 132) / 12 {
             return Err(Error::Unsupported("malformed ICC profile".into()));
         }
-        if data.get(16..20) == Some(b"GRAY") {
+        let color_space = data.get(16..20);
+        if color_space == Some(b"GRAY") {
             // A grey stays neutral: in relative colorimetry its luminance is the sRGB linear value.
             let curve = tag(data, count, b"kTRC")
                 .and_then(parse_curve)
@@ -434,25 +446,29 @@ impl Profile {
                 matrix: IDENTITY,
             }));
         }
-        if data.get(16..20) != Some(b"RGB ") {
-            return Err(Error::Unsupported(
-                "ICC profile that is not an RGB or grey profile".into(),
-            ));
-        }
+        let expected_inputs = match color_space {
+            Some(b"RGB ") | Some(b"Lab ") => 3,
+            Some(b"CMYK") => 4,
+            _ => {
+                return Err(Error::Unsupported(
+                    "ICC profile that is not an RGB, grey, CMYK or Lab profile".into(),
+                ));
+            }
+        };
         let pcs = match data.get(20..24) {
             Some(b"XYZ ") => Some(Pcs::Xyz),
             Some(b"Lab ") => Some(Pcs::Lab),
             _ => None,
         };
         // Device to PCS: relative colorimetric first (what a viewer uses for photographs),
-        // then perceptual. Matrix/TRC is the fallback when there is no usable LUT.
+        // then perceptual. Matrix/TRC is the fallback when there is no usable LUT for RGB.
         let mut lut_error = None;
         for signature in [b"A2B1", b"A2B0"] {
             let Some(tag) = tag(data, count, signature) else {
                 continue;
             };
             match pcs {
-                Some(pcs) => match parse_lut(tag, pcs) {
+                Some(pcs) => match parse_lut(tag, pcs, expected_inputs) {
                     Ok(lut) => return Ok(Self::Lut(lut)),
                     Err(error) => lut_error = Some(error),
                 },
@@ -462,6 +478,24 @@ impl Profile {
                     ))
                 }
             }
+        }
+        if color_space == Some(b"CMYK") {
+            return Err(lut_error.unwrap_or_else(|| {
+                Error::Unsupported("CMYK ICC profile without an A2B LUT".into())
+            }));
+        }
+        if color_space == Some(b"Lab ") {
+            if lut_error.is_none() && pcs == Some(Pcs::Lab) {
+                return Ok(Self::Lut(LutProfile {
+                    input_channels: 3,
+                    stages: Vec::new(),
+                    pcs: Pcs::Lab,
+                    lab_v2: data[8] < 4,
+                }));
+            }
+            return Err(lut_error.unwrap_or_else(|| {
+                Error::Unsupported("Lab ICC profile without an A2B LUT".into())
+            }));
         }
         let matrix = MatrixTrc::parse(data, count).map_err(|error| lut_error.unwrap_or(error))?;
         Ok(Self::MatrixTrc(matrix))
@@ -525,12 +559,14 @@ enum Pcs {
     Lab,
 }
 
-/// A parsed LUT-based RGB profile, from device values to the connection space.
+/// A parsed LUT-based RGB, CMYK or Lab profile, from device values to the connection space.
 pub(crate) struct LutProfile {
+    /// Expected number of device input channels (`3` for RGB/Lab, `4` for CMYK).
+    input_channels: usize,
     /// The LUT stages, in execution order.
     stages: Vec<Stage>,
     pcs: Pcs,
-    /// `lut16` tags with a Lab connection space use the legacy v2 Lab encoding.
+    /// `lut16` tags (and pre-v4 direct Lab) with a Lab connection space use the legacy v2 Lab encoding.
     lab_v2: bool,
 }
 
@@ -542,20 +578,51 @@ impl LutProfile {
         let encode = SrgbEncoder::new(max);
         // The PCS is D50; sRGB is D65.
         let to_srgb = compose(XYZ_TO_SRGB, adapt(D50, D65));
+        let is_cmyk = self.input_channels == 4;
 
         for pixel in image.data.chunks_exact_mut(4) {
-            let mut value = [
+            let mut v4 = [
                 f32::from(pixel[0].to_u16()) * scale,
                 f32::from(pixel[1].to_u16()) * scale,
                 f32::from(pixel[2].to_u16()) * scale,
+                f32::from(pixel[3].to_u16()) * scale,
             ];
+            let mut value = [v4[0], v4[1], v4[2]];
             for stage in &self.stages {
-                value = stage.apply(value);
+                match stage {
+                    Stage::Curves4(curves) => {
+                        for (v, curve) in v4.iter_mut().zip(curves) {
+                            *v = curve.apply(*v);
+                        }
+                    }
+                    Stage::Clut4(clut) => value = clut.apply(v4),
+                    Stage::Curves3(curves) => {
+                        for (v, curve) in value.iter_mut().zip(curves) {
+                            *v = curve.apply(*v);
+                        }
+                    }
+                    Stage::Matrix { matrix, offset } => {
+                        let mixed = mul(*matrix, value);
+                        value = [
+                            mixed[0] + offset[0],
+                            mixed[1] + offset[1],
+                            mixed[2] + offset[2],
+                        ];
+                    }
+                    Stage::Clut3(clut) => value = clut.apply(value),
+                }
             }
             let linear = mul(to_srgb, self.pcs_to_xyz(value));
             pixel[0] = S::from_u16(encode.encode(linear[0]));
             pixel[1] = S::from_u16(encode.encode(linear[1]));
             pixel[2] = S::from_u16(encode.encode(linear[2]));
+            if is_cmyk {
+                // Slot 3 carried the K channel rather than alpha; emit opaque output.
+                pixel[3] = S::from_u16(max);
+            }
+        }
+        if is_cmyk {
+            image.has_alpha = false;
         }
     }
 
@@ -587,36 +654,110 @@ impl LutProfile {
 
 /// One stage of a LUT-based transform.
 enum Stage {
-    /// Per-channel curves.
-    Curves([Curve; 3]),
+    /// Three per-channel curves.
+    Curves3([Curve; 3]),
+    /// Four per-channel input curves (CMYK).
+    Curves4([Curve; 4]),
     /// A 3×3 matrix, optionally with an offset.
     Matrix {
         matrix: [[f32; 3]; 3],
         offset: [f32; 3],
     },
     /// A three-dimensional lookup table.
-    Clut(Clut),
+    Clut3(Clut),
+    /// A four-dimensional lookup table (CMYK to PCS).
+    Clut4(Clut4),
 }
 
-impl Stage {
-    fn apply(&self, value: [f32; 3]) -> [f32; 3] {
-        match self {
-            Self::Curves(curves) => [
-                curves[0].apply(value[0]),
-                curves[1].apply(value[1]),
-                curves[2].apply(value[2]),
-            ],
-            Self::Matrix { matrix, offset } => {
-                let mixed = mul(*matrix, value);
-                [
-                    mixed[0] + offset[0],
-                    mixed[1] + offset[1],
-                    mixed[2] + offset[2],
-                ]
-            }
-            Self::Clut(clut) => clut.apply(value),
-        }
+fn curves_stage(curves: Vec<Curve>) -> Result<Stage, Error> {
+    match curves.len() {
+        3 => Ok(Stage::Curves3(
+            curves.try_into().map_err(|_| malformed_lut())?,
+        )),
+        4 => Ok(Stage::Curves4(
+            curves.try_into().map_err(|_| malformed_lut())?,
+        )),
+        _ => Err(malformed_lut()),
     }
+}
+
+/// Tetrahedral interpolation over three axes indexed by `at(i, j, k, channel)`.
+fn eval_tetrahedral(
+    grid: [usize; 3],
+    value: [f32; 3],
+    at: impl Fn(usize, usize, usize, usize) -> f32,
+) -> [f32; 3] {
+    let [g0, g1, g2] = grid;
+    let position = [
+        value[0].clamp(0.0, 1.0) * (g0 - 1) as f32,
+        value[1].clamp(0.0, 1.0) * (g1 - 1) as f32,
+        value[2].clamp(0.0, 1.0) * (g2 - 1) as f32,
+    ];
+    // The low corner is clamped one short of the end so that a position of exactly 1.0
+    // still has a cell, with a fraction of 1.0.
+    let low = [
+        (position[0].floor() as usize).min(g0 - 2),
+        (position[1].floor() as usize).min(g1 - 2),
+        (position[2].floor() as usize).min(g2 - 2),
+    ];
+    let high = [
+        (low[0] + 1).min(g0 - 1),
+        (low[1] + 1).min(g1 - 1),
+        (low[2] + 1).min(g2 - 1),
+    ];
+    let fraction = [
+        position[0] - low[0] as f32,
+        position[1] - low[1] as f32,
+        position[2] - low[2] as f32,
+    ];
+    let [rx, ry, rz] = fraction;
+    let (x0, y0, z0) = (low[0], low[1], low[2]);
+    let (x1, y1, z1) = (high[0], high[1], high[2]);
+    let mut out = [0.0f32; 3];
+    for (c, channel) in out.iter_mut().enumerate() {
+        let c0 = at(x0, y0, z0, c);
+        let (c1, c2, c3) = if rx >= ry && ry >= rz {
+            (
+                at(x1, y0, z0, c) - c0,
+                at(x1, y1, z0, c) - at(x1, y0, z0, c),
+                at(x1, y1, z1, c) - at(x1, y1, z0, c),
+            )
+        } else if rx >= rz && rz >= ry {
+            (
+                at(x1, y0, z0, c) - c0,
+                at(x1, y1, z1, c) - at(x1, y0, z1, c),
+                at(x1, y0, z1, c) - at(x1, y0, z0, c),
+            )
+        } else if rz >= rx && rx >= ry {
+            (
+                at(x1, y0, z1, c) - at(x0, y0, z1, c),
+                at(x1, y1, z1, c) - at(x1, y0, z1, c),
+                at(x0, y0, z1, c) - c0,
+            )
+        } else if ry >= rx && rx >= rz {
+            (
+                at(x1, y1, z0, c) - at(x0, y1, z0, c),
+                at(x0, y1, z0, c) - c0,
+                at(x1, y1, z1, c) - at(x1, y1, z0, c),
+            )
+        } else if ry >= rz && rz >= rx {
+            (
+                at(x1, y1, z1, c) - at(x0, y1, z1, c),
+                at(x0, y1, z0, c) - c0,
+                at(x0, y1, z1, c) - at(x0, y1, z0, c),
+            )
+        } else if rz >= ry && ry >= rx {
+            (
+                at(x1, y1, z1, c) - at(x0, y1, z1, c),
+                at(x0, y1, z1, c) - at(x0, y0, z1, c),
+                at(x0, y0, z1, c) - c0,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        *channel = c0 + c1 * rx + c2 * ry + c3 * rz;
+    }
+    out
 }
 
 /// A three-dimensional CLUT: the first input channel varies slowest, and the three output
@@ -630,79 +771,42 @@ impl Clut {
     /// Tetrahedral interpolation, as littleCMS and printer profiles use: unlike trilinear
     /// interpolation it does not shift neutrals on a coarsely sampled CLUT.
     fn apply(&self, value: [f32; 3]) -> [f32; 3] {
-        let [g0, g1, g2] = self.grid;
-        let position = [
-            value[0].clamp(0.0, 1.0) * (g0 - 1) as f32,
-            value[1].clamp(0.0, 1.0) * (g1 - 1) as f32,
-            value[2].clamp(0.0, 1.0) * (g2 - 1) as f32,
-        ];
-        // The low corner is clamped one short of the end so that a position of exactly 1.0
-        // still has a cell, with a fraction of 1.0.
-        let low = [
-            (position[0].floor() as usize).min(g0 - 2),
-            (position[1].floor() as usize).min(g1 - 2),
-            (position[2].floor() as usize).min(g2 - 2),
-        ];
-        let high = [
-            (low[0] + 1).min(g0 - 1),
-            (low[1] + 1).min(g1 - 1),
-            (low[2] + 1).min(g2 - 1),
-        ];
-        let fraction = [
-            position[0] - low[0] as f32,
-            position[1] - low[1] as f32,
-            position[2] - low[2] as f32,
-        ];
-        let at =
-            |i: usize, j: usize, k: usize, c: usize| self.values[((i * g1 + j) * g2 + k) * 3 + c];
-        let [rx, ry, rz] = fraction;
-        let (x0, y0, z0) = (low[0], low[1], low[2]);
-        let (x1, y1, z1) = (high[0], high[1], high[2]);
-        let mut out = [0.0f32; 3];
-        for (c, channel) in out.iter_mut().enumerate() {
-            let c0 = at(x0, y0, z0, c);
-            let (c1, c2, c3) = if rx >= ry && ry >= rz {
-                (
-                    at(x1, y0, z0, c) - c0,
-                    at(x1, y1, z0, c) - at(x1, y0, z0, c),
-                    at(x1, y1, z1, c) - at(x1, y1, z0, c),
-                )
-            } else if rx >= rz && rz >= ry {
-                (
-                    at(x1, y0, z0, c) - c0,
-                    at(x1, y1, z1, c) - at(x1, y0, z1, c),
-                    at(x1, y0, z1, c) - at(x1, y0, z0, c),
-                )
-            } else if rz >= rx && rx >= ry {
-                (
-                    at(x1, y0, z1, c) - at(x0, y0, z1, c),
-                    at(x1, y1, z1, c) - at(x1, y0, z1, c),
-                    at(x0, y0, z1, c) - c0,
-                )
-            } else if ry >= rx && rx >= rz {
-                (
-                    at(x1, y1, z0, c) - at(x0, y1, z0, c),
-                    at(x0, y1, z0, c) - c0,
-                    at(x1, y1, z1, c) - at(x1, y1, z0, c),
-                )
-            } else if ry >= rz && rz >= rx {
-                (
-                    at(x1, y1, z1, c) - at(x0, y1, z1, c),
-                    at(x0, y1, z0, c) - c0,
-                    at(x0, y1, z1, c) - at(x0, y1, z0, c),
-                )
-            } else if rz >= ry && ry >= rx {
-                (
-                    at(x1, y1, z1, c) - at(x0, y1, z1, c),
-                    at(x0, y1, z1, c) - at(x0, y0, z1, c),
-                    at(x0, y0, z1, c) - c0,
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            *channel = c0 + c1 * rx + c2 * ry + c3 * rz;
-        }
-        out
+        let [_, g1, g2] = self.grid;
+        eval_tetrahedral(self.grid, value, |i, j, k, c| {
+            self.values[((i * g1 + j) * g2 + k) * 3 + c]
+        })
+    }
+}
+
+/// A four-dimensional CLUT (CMYK to three-channel PCS): the first input channel varies slowest.
+struct Clut4 {
+    grid: [usize; 4],
+    values: Vec<f32>,
+}
+
+impl Clut4 {
+    /// 3D tetrahedral interpolation on `(c, m, y)` at adjacent K slices, blended along `k`.
+    fn apply(&self, value: [f32; 4]) -> [f32; 3] {
+        let [g0, g1, g2, g3] = self.grid;
+        let pk = value[3].clamp(0.0, 1.0) * (g3 - 1) as f32;
+        let k0 = (pk.floor() as usize).min(g3 - 2);
+        let k1 = (k0 + 1).min(g3 - 1);
+        let rk = pk - k0 as f32;
+        let v0 = eval_tetrahedral(
+            [g0, g1, g2],
+            [value[0], value[1], value[2]],
+            |i, j, l, c| self.values[(((i * g1 + j) * g2 + l) * g3 + k0) * 3 + c],
+        );
+        let v1 = eval_tetrahedral(
+            [g0, g1, g2],
+            [value[0], value[1], value[2]],
+            |i, j, l, c| self.values[(((i * g1 + j) * g2 + l) * g3 + k1) * 3 + c],
+        );
+        [
+            v0[0] + (v1[0] - v0[0]) * rk,
+            v0[1] + (v1[1] - v0[1]) * rk,
+            v0[2] + (v1[2] - v0[2]) * rk,
+        ]
     }
 }
 
@@ -727,11 +831,11 @@ fn lab_to_xyz([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 /// Parses an `A2B` tag into a transform to the connection space `pcs`.
-fn parse_lut(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+fn parse_lut(tag: &[u8], pcs: Pcs, expected_inputs: usize) -> Result<LutProfile, Error> {
     match tag.get(..4) {
-        Some(b"mft1") => parse_lut8(tag, pcs),
-        Some(b"mft2") => parse_lut16(tag, pcs),
-        Some(b"mAB ") => parse_lut_a_to_b(tag, pcs),
+        Some(b"mft1") => parse_lut8(tag, pcs, expected_inputs),
+        Some(b"mft2") => parse_lut16(tag, pcs, expected_inputs),
+        Some(b"mAB ") => parse_lut_a_to_b(tag, pcs, expected_inputs),
         _ => Err(Error::Unsupported(
             "ICC profile with an unsupported LUT type".into(),
         )),
@@ -743,43 +847,52 @@ fn malformed_lut() -> Error {
 }
 
 /// Parses a `lut8` (`mft1`) tag: matrix, input tables, CLUT, output tables.
-fn parse_lut8(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+fn parse_lut8(tag: &[u8], pcs: Pcs, expected_inputs: usize) -> Result<LutProfile, Error> {
     if tag.len() < 48 {
         return Err(malformed_lut());
     }
-    let (input, output, grid) = (tag[8], tag[9], usize::from(tag[10]));
-    if input != 3 || output != 3 {
+    let (input, output, grid) = (usize::from(tag[8]), tag[9], usize::from(tag[10]));
+    if input != expected_inputs || output != 3 {
         return Err(Error::Unsupported(
-            "ICC LUT that does not map RGB to a three-channel connection space".into(),
+            "ICC LUT with an unsupported channel count".into(),
         ));
     }
-    if grid == 1 {
+    if grid == 1 || (expected_inputs == 4 && grid == 0) {
         return Err(malformed_lut());
     }
     let matrix = matrix_at(tag, 12)?;
     let mut offset = 48;
-    let input_curves = curves_u8(tag, &mut offset, 3)?;
+    let input_curves = curves_u8(tag, &mut offset, expected_inputs)?;
     // The specification leaves the 8-bit PCSXYZ encoding implementation-specific. Follow
     // littleCMS: the CLUT bytes are the PCS XYZ values normalised over `MAX_ENCODEABLE_XYZ`.
     let clut = if grid == 0 {
         None
+    } else if expected_inputs == 4 {
+        Some(Stage::Clut4(Clut4 {
+            grid: [grid; 4],
+            values: clut_u8_values(tag, &mut offset, &[grid; 4], 3)?,
+        }))
     } else {
-        Some(clut_u8(tag, &mut offset, [grid; 3], 3)?)
+        Some(Stage::Clut3(Clut {
+            grid: [grid; 3],
+            values: clut_u8_values(tag, &mut offset, &[grid; 3], 3)?,
+        }))
     };
     let output_curves = curves_u8(tag, &mut offset, 3)?;
     let mut stages = Vec::with_capacity(4);
-    if matrix != IDENTITY {
+    if expected_inputs == 3 && matrix != IDENTITY {
         stages.push(Stage::Matrix {
             matrix,
             offset: [0.0; 3],
         });
     }
-    stages.push(Stage::Curves(input_curves));
+    stages.push(curves_stage(input_curves)?);
     if let Some(clut) = clut {
-        stages.push(Stage::Clut(clut));
+        stages.push(clut);
     }
-    stages.push(Stage::Curves(output_curves));
+    stages.push(curves_stage(output_curves)?);
     Ok(LutProfile {
+        input_channels: expected_inputs,
         stages,
         pcs,
         lab_v2: false,
@@ -787,43 +900,52 @@ fn parse_lut8(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
 }
 
 /// Parses a `lut16` (`mft2`) tag: matrix, input tables, CLUT, output tables.
-fn parse_lut16(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+fn parse_lut16(tag: &[u8], pcs: Pcs, expected_inputs: usize) -> Result<LutProfile, Error> {
     if tag.len() < 52 {
         return Err(malformed_lut());
     }
-    let (input, output, grid) = (tag[8], tag[9], usize::from(tag[10]));
-    if input != 3 || output != 3 {
+    let (input, output, grid) = (usize::from(tag[8]), tag[9], usize::from(tag[10]));
+    if input != expected_inputs || output != 3 {
         return Err(Error::Unsupported(
-            "ICC LUT that does not map RGB to a three-channel connection space".into(),
+            "ICC LUT with an unsupported channel count".into(),
         ));
     }
-    if grid == 1 {
+    if grid == 1 || (expected_inputs == 4 && grid == 0) {
         return Err(malformed_lut());
     }
     let matrix = matrix_at(tag, 12)?;
     let input_entries = usize::from(u16_at(tag, 48).ok_or_else(malformed_lut)?);
     let output_entries = usize::from(u16_at(tag, 50).ok_or_else(malformed_lut)?);
     let mut offset = 52;
-    let input_curves = curves_u16(tag, &mut offset, 3, input_entries)?;
+    let input_curves = curves_u16(tag, &mut offset, expected_inputs, input_entries)?;
     let clut = if grid == 0 {
         None
+    } else if expected_inputs == 4 {
+        Some(Stage::Clut4(Clut4 {
+            grid: [grid; 4],
+            values: clut_u16_values(tag, &mut offset, &[grid; 4], 3)?,
+        }))
     } else {
-        Some(clut_u16(tag, &mut offset, [grid; 3], 3)?)
+        Some(Stage::Clut3(Clut {
+            grid: [grid; 3],
+            values: clut_u16_values(tag, &mut offset, &[grid; 3], 3)?,
+        }))
     };
     let output_curves = curves_u16(tag, &mut offset, 3, output_entries)?;
     let mut stages = Vec::with_capacity(4);
-    if matrix != IDENTITY {
+    if expected_inputs == 3 && matrix != IDENTITY {
         stages.push(Stage::Matrix {
             matrix,
             offset: [0.0; 3],
         });
     }
-    stages.push(Stage::Curves(input_curves));
+    stages.push(curves_stage(input_curves)?);
     if let Some(clut) = clut {
-        stages.push(Stage::Clut(clut));
+        stages.push(clut);
     }
-    stages.push(Stage::Curves(output_curves));
+    stages.push(curves_stage(output_curves)?);
     Ok(LutProfile {
+        input_channels: expected_inputs,
         stages,
         pcs,
         // A `lut16` tag with a Lab PCS uses the legacy v2 Lab encoding, as littleCMS reads it.
@@ -832,14 +954,14 @@ fn parse_lut16(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
 }
 
 /// Parses a `lutAtoB` (`mAB `) tag: A curves, CLUT, M curves, matrix, B curves.
-fn parse_lut_a_to_b(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+fn parse_lut_a_to_b(tag: &[u8], pcs: Pcs, expected_inputs: usize) -> Result<LutProfile, Error> {
     if tag.len() < 32 {
         return Err(malformed_lut());
     }
-    let (input, output) = (tag[8], tag[9]);
-    if input != 3 || output != 3 {
+    let (input, output) = (usize::from(tag[8]), tag[9]);
+    if input != expected_inputs || output != 3 {
         return Err(Error::Unsupported(
-            "ICC LUT that does not map RGB to a three-channel connection space".into(),
+            "ICC LUT with an unsupported channel count".into(),
         ));
     }
     let offset_b = u32_at(tag, 12).ok_or_else(malformed_lut)? as usize;
@@ -848,27 +970,32 @@ fn parse_lut_a_to_b(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
     let offset_c = u32_at(tag, 24).ok_or_else(malformed_lut)? as usize;
     let offset_a = u32_at(tag, 28).ok_or_else(malformed_lut)? as usize;
 
+    if expected_inputs == 4 && offset_c == 0 {
+        return Err(malformed_lut());
+    }
+
     let mut stages = Vec::with_capacity(5);
     if offset_a != 0 {
-        stages.push(Stage::Curves(curve_set(tag, offset_a, 3)?));
+        stages.push(curves_stage(curve_set(tag, offset_a, expected_inputs)?)?);
     }
     if offset_c != 0 {
-        stages.push(Stage::Clut(clut_a_to_b(tag, offset_c, 3)?));
+        stages.push(clut_a_to_b(tag, offset_c, expected_inputs, 3)?);
     }
     if offset_m != 0 {
-        stages.push(Stage::Curves(curve_set(tag, offset_m, 3)?));
+        stages.push(curves_stage(curve_set(tag, offset_m, 3)?)?);
     }
     if offset_matrix != 0 {
         let (matrix, offset) = matrix_and_offset_at(tag, offset_matrix)?;
         stages.push(Stage::Matrix { matrix, offset });
     }
     if offset_b != 0 {
-        stages.push(Stage::Curves(curve_set(tag, offset_b, 3)?));
+        stages.push(curves_stage(curve_set(tag, offset_b, 3)?)?);
     }
     if stages.is_empty() {
         return Err(malformed_lut());
     }
     Ok(LutProfile {
+        input_channels: expected_inputs,
         stages,
         pcs,
         lab_v2: false,
@@ -876,7 +1003,7 @@ fn parse_lut_a_to_b(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
 }
 
 /// The number of `f32` values in a CLUT, with a cap against malicious profiles.
-fn clut_len(grid: [usize; 3], outputs: usize) -> Result<usize, Error> {
+fn clut_len(grid: &[usize], outputs: usize) -> Result<usize, Error> {
     let points = grid
         .iter()
         .try_fold(1usize, |product, &g| product.checked_mul(g))
@@ -914,8 +1041,8 @@ fn matrix_and_offset_at(data: &[u8], offset: usize) -> Result<([[f32; 3]; 3], [f
     Ok((matrix, offset))
 }
 
-/// Reads three 256-entry byte tables.
-fn curves_u8(data: &[u8], offset: &mut usize, channels: usize) -> Result<[Curve; 3], Error> {
+/// Reads `channels` 256-entry byte tables.
+fn curves_u8(data: &[u8], offset: &mut usize, channels: usize) -> Result<Vec<Curve>, Error> {
     let mut curves = Vec::with_capacity(channels);
     for _ in 0..channels {
         let end = (*offset).checked_add(256).ok_or_else(malformed_lut)?;
@@ -925,18 +1052,18 @@ fn curves_u8(data: &[u8], offset: &mut usize, channels: usize) -> Result<[Curve;
             bytes.iter().map(|&v| f32::from(v) / 255.0).collect(),
         ));
     }
-    curves.try_into().map_err(|_| malformed_lut())
+    Ok(curves)
 }
 
-/// Reads three `entries`-entry 16-bit tables.
+/// Reads `channels` `entries`-entry 16-bit tables.
 fn curves_u16(
     data: &[u8],
     offset: &mut usize,
     channels: usize,
     entries: usize,
-) -> Result<[Curve; 3], Error> {
+) -> Result<Vec<Curve>, Error> {
     if entries == 0 {
-        return Ok(std::array::from_fn(|_| Curve::Identity));
+        return Ok(vec![Curve::Identity; channels]);
     }
     if entries < 2 {
         return Err(malformed_lut());
@@ -951,86 +1078,73 @@ fn curves_u16(
         }
         curves.push(Curve::Sampled(values));
     }
-    curves.try_into().map_err(|_| malformed_lut())
+    Ok(curves)
 }
 
-fn clut_u8(
+fn clut_u8_values(
     data: &[u8],
     offset: &mut usize,
-    grid: [usize; 3],
+    grid: &[usize],
     outputs: usize,
-) -> Result<Clut, Error> {
+) -> Result<Vec<f32>, Error> {
     let count = clut_len(grid, outputs)?;
     let end = (*offset).checked_add(count).ok_or_else(malformed_lut)?;
     let bytes = data.get(*offset..end).ok_or_else(malformed_lut)?;
     *offset = end;
-    Ok(Clut {
-        grid,
-        values: bytes.iter().map(|&v| f32::from(v) / 255.0).collect(),
-    })
+    Ok(bytes.iter().map(|&v| f32::from(v) / 255.0).collect())
 }
 
-fn clut_u16(
+fn clut_u16_values(
     data: &[u8],
     offset: &mut usize,
-    grid: [usize; 3],
+    grid: &[usize],
     outputs: usize,
-) -> Result<Clut, Error> {
+) -> Result<Vec<f32>, Error> {
     let count = clut_len(grid, outputs)?;
     let end = (*offset)
         .checked_add(count.checked_mul(2).ok_or_else(malformed_lut)?)
         .ok_or_else(malformed_lut)?;
     let bytes = data.get(*offset..end).ok_or_else(malformed_lut)?;
     *offset = end;
-    Ok(Clut {
-        grid,
-        values: bytes
-            .chunks_exact(2)
-            .map(|pair| f32::from(u16::from_be_bytes([pair[0], pair[1]])) / 65535.0)
-            .collect(),
-    })
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|pair| f32::from(u16::from_be_bytes([pair[0], pair[1]])) / 65535.0)
+        .collect())
 }
 
-fn clut_a_to_b(data: &[u8], offset: usize, outputs: usize) -> Result<Clut, Error> {
+fn clut_a_to_b(data: &[u8], offset: usize, inputs: usize, outputs: usize) -> Result<Stage, Error> {
     let start = offset.checked_add(20).ok_or_else(malformed_lut)?;
     let header = data.get(offset..start).ok_or_else(malformed_lut)?;
-    let grid = [
-        usize::from(header[0]),
-        usize::from(header[1]),
-        usize::from(header[2]),
-    ];
+    let grid: Vec<usize> = header[..inputs].iter().map(|&g| usize::from(g)).collect();
     if grid.iter().any(|&g| g < 2) {
         return Err(malformed_lut());
     }
     let precision = header[16];
-    let count = clut_len(grid, outputs)?;
+    let mut pos = start;
     let values = match precision {
-        1 => {
-            let end = start.checked_add(count).ok_or_else(malformed_lut)?;
-            let bytes = data.get(start..end).ok_or_else(malformed_lut)?;
-            bytes.iter().map(|&v| f32::from(v) / 255.0).collect()
-        }
-        2 => {
-            let end = start
-                .checked_add(count.checked_mul(2).ok_or_else(malformed_lut)?)
-                .ok_or_else(malformed_lut)?;
-            let bytes = data.get(start..end).ok_or_else(malformed_lut)?;
-            bytes
-                .chunks_exact(2)
-                .map(|pair| f32::from(u16::from_be_bytes([pair[0], pair[1]])) / 65535.0)
-                .collect()
-        }
+        1 => clut_u8_values(data, &mut pos, &grid, outputs)?,
+        2 => clut_u16_values(data, &mut pos, &grid, outputs)?,
         _ => {
             return Err(Error::Unsupported(
                 "ICC CLUT with an unknown precision".into(),
             ));
         }
     };
-    Ok(Clut { grid, values })
+    if inputs == 4 {
+        Ok(Stage::Clut4(Clut4 {
+            grid: grid.try_into().map_err(|_| malformed_lut())?,
+            values,
+        }))
+    } else {
+        Ok(Stage::Clut3(Clut {
+            grid: grid.try_into().map_err(|_| malformed_lut())?,
+            values,
+        }))
+    }
 }
 
-/// Reads a set of embedded `curv`/`para` curves, each padded to a four-byte boundary.
-fn curve_set(data: &[u8], offset: usize, channels: usize) -> Result<[Curve; 3], Error> {
+/// Reads `channels` embedded `curv`/`para` curves, each padded to a four-byte boundary.
+fn curve_set(data: &[u8], offset: usize, channels: usize) -> Result<Vec<Curve>, Error> {
     let mut at = offset;
     let mut curves = Vec::with_capacity(channels);
     for _ in 0..channels {
@@ -1042,7 +1156,7 @@ fn curve_set(data: &[u8], offset: usize, channels: usize) -> Result<[Curve; 3], 
             .ok_or_else(malformed_lut)?
             & !3;
     }
-    curves.try_into().map_err(|_| malformed_lut())
+    Ok(curves)
 }
 
 /// The data of a tag, or `None` if absent or out of bounds.
@@ -1813,7 +1927,7 @@ mod tests {
         let pixels = [[13107u16, 32768, 52428]];
         let (mut from_icc, mut from_nclx) = (image(16, &pixels), image(16, &pixels));
         profile.to_srgb(&mut from_icc);
-        from_primaries(&mut from_nclx, 12, 13).unwrap();
+        from_primaries(&mut from_nclx, 12, 13, None).unwrap();
         for c in 0..3 {
             let (a, b) = (i32::from(from_icc.data[c]), i32::from(from_nclx.data[c]));
             assert!((a - b).abs() <= 800, "channel {c}: {a} vs {b}");
@@ -1828,7 +1942,7 @@ mod tests {
         icc.data[3] = 1234;
         let mut nclx = icc.clone();
         Profile::parse(&bytes).unwrap().to_srgb(&mut icc);
-        from_primaries(&mut nclx, 12, 13).unwrap();
+        from_primaries(&mut nclx, 12, 13, None).unwrap();
         assert_eq!(icc.data, [0, 33301, 54020, 1234, 64432, 0, 18418, 65535]);
         assert_eq!(nclx.data, [0, 33302, 54021, 1234, 64432, 0, 18419, 65535]);
     }
@@ -1888,13 +2002,235 @@ mod tests {
     fn srgb_and_unsupported_inputs() {
         let pixels = [[10u16, 20, 30]];
         let mut input = image(16, &pixels);
-        from_primaries(&mut input, 1, 13).unwrap();
+        from_primaries(&mut input, 1, 13, None).unwrap();
         assert_eq!(&input.data[..3], &[10, 20, 30]);
 
-        assert!(from_primaries(&mut input, 12, 100).is_err()); // reserved transfer
-        assert!(from_primaries(&mut input, 42, 13).is_err());
+        assert!(from_primaries(&mut input, 12, 100, None).is_err()); // reserved transfer
+        assert!(from_primaries(&mut input, 42, 13, None).is_err());
         assert_eq!(&input.data[..3], &[10, 20, 30]); // untouched on error
         assert!(Profile::parse(b"not a profile").is_err());
         assert!(Profile::parse(&[]).is_err());
+    }
+
+    fn cmyk_profile(version: (u8, u8), pcs: &[u8; 4], tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut bytes = lut_profile(version, pcs, tables);
+        bytes[16..20].copy_from_slice(b"CMYK");
+        bytes
+    }
+
+    fn cmyk_lut8_tag(grid: u8, clut: &[u8]) -> Vec<u8> {
+        let mut out = b"mft1\0\0\0\0".to_vec();
+        out.extend_from_slice(&[4, 3, grid, 0]);
+        for row in IDENTITY {
+            for value in row {
+                out.extend_from_slice(&s15(value));
+            }
+        }
+        for _ in 0..4 {
+            out.extend_from_slice(&identity_u8());
+        }
+        out.extend_from_slice(clut);
+        for _ in 0..3 {
+            out.extend_from_slice(&identity_u8());
+        }
+        out
+    }
+
+    fn cmyk_lut16_tag(grid: u8, clut: &[u16]) -> Vec<u8> {
+        let mut bytes = b"mft2\0\0\0\0".to_vec();
+        bytes.extend_from_slice(&[4, 3, grid, 0]);
+        for row in IDENTITY {
+            for value in row {
+                bytes.extend_from_slice(&s15(value));
+            }
+        }
+        let id = identity_u16();
+        bytes.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        for _ in 0..4 {
+            for v in &id {
+                bytes.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        for v in clut {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        for _ in 0..3 {
+            for v in &id {
+                bytes.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn cmyk_clut_xyz_u8() -> Vec<u8> {
+        // Simple subtractive CMYK -> linear RGB = (1 - C)*(1 - K), etc. -> D50 XYZ.
+        let mut clut = Vec::with_capacity(16 * 3);
+        for c in 0..2 {
+            for m in 0..2 {
+                for y in 0..2 {
+                    for k in 0..2 {
+                        let r = (1 - c) as f32 * (1 - k) as f32;
+                        let g = (1 - m) as f32 * (1 - k) as f32;
+                        let b = (1 - y) as f32 * (1 - k) as f32;
+                        let xyz = mul(
+                            [
+                                [0.436_075, 0.385_065, 0.143_080],
+                                [0.222_505, 0.716_879, 0.060_617],
+                                [0.013_932, 0.097_105, 0.714_173],
+                            ],
+                            [r, g, b],
+                        );
+                        for v in encode_xyz(xyz) {
+                            clut.push((v * 255.0).round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+        clut
+    }
+
+    #[test]
+    fn cmyk_lut8_lut16_and_mab_convert_to_srgb() {
+        // lut8 with XYZ PCS
+        let tag8 = cmyk_lut8_tag(2, &cmyk_clut_xyz_u8());
+        let p8 = cmyk_profile((2, 1), b"XYZ ", &[(b"A2B1", tag8)]);
+        let prof8 = Profile::parse(&p8).unwrap();
+        let mut img: Image<u8> = Image {
+            width: 5,
+            height: 1,
+            bit_depth: 8,
+            has_alpha: true,
+            data: vec![
+                0, 0, 0, 0, // white
+                0, 0, 0, 255, // black
+                255, 0, 0, 0, // cyan -> red = 0, green = 255, blue = 255
+                0, 255, 255, 0, // red ink -> (255, 0, 0)
+                0, 0, 0, 128, // 50% K grey
+            ],
+        };
+        prof8.to_srgb(&mut img);
+        assert!(!img.has_alpha);
+        for (px, want) in [
+            (&img.data[0..4], [255, 255, 255, 255]),
+            (&img.data[4..8], [0, 0, 0, 255]),
+            (&img.data[8..12], [0, 255, 255, 255]),
+            (&img.data[12..16], [255, 0, 11, 255]),
+            (&img.data[16..20], [187, 187, 187, 255]),
+        ] {
+            for c in 0..4 {
+                assert!(
+                    (i32::from(px[c]) - want[c]).abs() <= 4,
+                    "cmyk lut8 {px:?} vs {want:?}"
+                );
+            }
+        }
+
+        // lut16 with v2 Lab PCS: constant D50 white (L=100, a=0, b=0 -> v2 [65280, 32768, 32768]).
+        let mut lab_v2_clut = Vec::with_capacity(16 * 3);
+        for _ in 0..16 {
+            lab_v2_clut.extend_from_slice(&[65280u16, 32768, 32768]);
+        }
+        let tag16 = cmyk_lut16_tag(2, &lab_v2_clut);
+        let p16 = cmyk_profile((2, 1), b"Lab ", &[(b"A2B0", tag16)]);
+        let mut img16: Image<u8> = Image {
+            width: 1,
+            height: 1,
+            bit_depth: 8,
+            has_alpha: false,
+            data: vec![64, 128, 32, 10],
+        };
+        Profile::parse(&p16).unwrap().to_srgb(&mut img16);
+        assert!(img16.data[0] >= 253 && img16.data[1] >= 253 && img16.data[2] >= 253);
+
+        // mAB 4D CLUT (16-bit precision) with Lab PCS.
+        let mut mab = b"mAB \0\0\0\0".to_vec();
+        mab.extend_from_slice(&[4, 3, 0, 0]);
+        mab.extend_from_slice(&[0u8; 20]);
+        let clut_off = mab.len() as u32;
+        mab[24..28].copy_from_slice(&clut_off.to_be_bytes());
+        mab.extend_from_slice(&[2, 2, 2, 2]);
+        mab.extend_from_slice(&[0u8; 12]);
+        mab.extend_from_slice(&[2, 0, 0, 0]); // precision = 2 (16-bit)
+        for c in 0..2 {
+            for m in 0..2 {
+                for y in 0..2 {
+                    for k in 0..2 {
+                        let l = ((1 - c) + (1 - m) + (1 - y)) as f32 / 3.0 * (1.0 - 0.8 * k as f32);
+                        mab.extend_from_slice(&((l * 65535.0) as u16).to_be_bytes());
+                        mab.extend_from_slice(&32896u16.to_be_bytes());
+                        mab.extend_from_slice(&32896u16.to_be_bytes());
+                    }
+                }
+            }
+        }
+        let pmab = cmyk_profile((4, 3), b"Lab ", &[(b"A2B0", mab)]);
+        let mut white: Image<u8> = Image {
+            width: 1,
+            height: 1,
+            bit_depth: 8,
+            has_alpha: true,
+            data: vec![0, 0, 0, 0],
+        };
+        Profile::parse(&pmab).unwrap().to_srgb(&mut white);
+        assert!(!white.has_alpha);
+        assert!(white.data[0] >= 252 && white.data[1] >= 252 && white.data[2] >= 252);
+    }
+
+    #[test]
+    fn cmyk_rejects_missing_or_oversized_cluts() {
+        // CMYK without any A2B tag is rejected.
+        let bare = cmyk_profile((4, 3), b"Lab ", &[]);
+        assert!(Profile::parse(&bare).is_err());
+
+        // CMYK mft1 with grid == 0 is rejected (4->3 requires a CLUT).
+        let zero_grid = cmyk_lut8_tag(0, &[]);
+        let p_zero = cmyk_profile((2, 1), b"XYZ ", &[(b"A2B0", zero_grid)]);
+        assert!(Profile::parse(&p_zero).is_err());
+
+        // CMYK 4D CLUT exceeding `1 << 23` cap (`60^4 * 3 = 38.8M > 8.38M`).
+        let mut huge = cmyk_lut8_tag(60, &[]);
+        huge.truncate(2000);
+        let p_huge = cmyk_profile((2, 1), b"XYZ ", &[(b"A2B0", huge)]);
+        assert!(Profile::parse(&p_huge).is_err());
+    }
+
+    #[test]
+    fn lab_profiles_convert_to_srgb() {
+        // Direct Lab v4 profile (no A2B tag) + Lab mAB LUT profile.
+        let mut direct_v4 = lut_profile((4, 3), b"Lab ", &[]);
+        direct_v4[16..20].copy_from_slice(b"Lab ");
+        let prof_v4 = Profile::parse(&direct_v4).unwrap();
+        // L*=100 -> 255, a*=0, b*=0 -> 128; L*=50 -> ~128, a*=0, b*=0 -> 128.
+        let mut pixels = image(8, &[[255, 128, 128], [128, 128, 128]]);
+        prof_v4.to_srgb(&mut pixels);
+        assert!(pixels.data[0] >= 253 && pixels.data[1] >= 253 && pixels.data[2] >= 253);
+        let mid = &pixels.data[4..7];
+        assert!(
+            (i32::from(mid[0]) - 119).abs() <= 4
+                && (i32::from(mid[1]) - 119).abs() <= 4
+                && (i32::from(mid[2]) - 119).abs() <= 4,
+            "mid Lab grey -> sRGB: {mid:?}"
+        );
+
+        // Lab v2 direct profile (`L* = 100` is code `65280` out of `65535`).
+        let mut direct_v2 = lut_profile((2, 1), b"Lab ", &[]);
+        direct_v2[16..20].copy_from_slice(b"Lab ");
+        let mut pv2 = image(16, &[[65280, 32768, 32768]]);
+        Profile::parse(&direct_v2).unwrap().to_srgb(&mut pv2);
+        assert!(pv2.data[0] >= 65400 && pv2.data[1] >= 65400 && pv2.data[2] >= 65400);
+
+        // Lab mft2 LUT profile.
+        let mut lut_lab = lut16_tag(
+            2,
+            IDENTITY,
+            &[identity_u16(), identity_u16(), identity_u16()],
+            &[65280u16; 8 * 3],
+            &[identity_u16(), identity_u16(), identity_u16()],
+        );
+        let mut prof_lut = lut_profile((2, 1), b"Lab ", &[(b"A2B0", std::mem::take(&mut lut_lab))]);
+        prof_lut[16..20].copy_from_slice(b"Lab ");
+        assert!(Profile::parse(&prof_lut).is_ok());
     }
 }
