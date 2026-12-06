@@ -14,9 +14,10 @@ use heifer_isobmff::boxes::{ConstructionMethod, ItemReference, Property};
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
-    APPLE_GAIN_MAP, Error, GainMap, Image, ImageInfo, MAX_DEPTH, Metadata, Options, PreviewOptions,
-    decode_item_with, decode_srgb_item, hdr::read_gain_map_from_file, metadata::item_metadata,
-    preview::decode_preview_from_file,
+    APPLE_GAIN_MAP, DecodeControl, Error, GainMap, Image, ImageInfo, MAX_DEPTH, Metadata, Options,
+    PreviewOptions, Region, decode_item_controlled, decode_region_item,
+    decode_srgb_item_controlled, grid_region_plan, hdr::read_gain_map_from_file,
+    metadata::item_metadata, preview::decode_preview_from_file_controlled,
 };
 
 /// Largest `meta` box accepted, which is read whole: real files keep it far below.
@@ -50,7 +51,31 @@ pub fn decode_reader_with_options<R: Read + Seek>(
 ) -> Result<Image, ReadError> {
     let loaded = Loaded::read(reader, Need::PrimaryImage)?;
     let file = loaded.file()?;
-    Ok(decode_item_with(&file, file.primary_id, 0, options)?)
+    Ok(decode_item_controlled(
+        &file,
+        file.primary_id,
+        0,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_with_control`](crate::decode_with_control), reading the file from `reader`.
+pub fn decode_reader_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_item_controlled(
+        &file,
+        file.primary_id,
+        0,
+        options,
+        Some(control),
+    )?)
 }
 
 /// Like [`decode_rgba8`](crate::decode_rgba8), reading the file from `reader`.
@@ -60,7 +85,31 @@ pub fn decode_reader_rgba8<R: Read + Seek>(
 ) -> Result<Image<u8>, ReadError> {
     let loaded = Loaded::read(reader, Need::PrimaryImage)?;
     let file = loaded.file()?;
-    Ok(decode_item_with(&file, file.primary_id, 0, options)?)
+    Ok(decode_item_controlled(
+        &file,
+        file.primary_id,
+        0,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_rgba8_with_control`](crate::decode_rgba8_with_control), reading from `reader`.
+pub fn decode_reader_rgba8_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_item_controlled(
+        &file,
+        file.primary_id,
+        0,
+        options,
+        Some(control),
+    )?)
 }
 
 /// Like [`decode_srgb_rgba8`](crate::decode_srgb_rgba8), reading only the container and primary
@@ -72,7 +121,196 @@ pub fn decode_reader_srgb_rgba8<R: Read + Seek>(
 ) -> Result<Image<u8>, ReadError> {
     let loaded = Loaded::read(reader, Need::PrimaryImage)?;
     let file = loaded.file()?;
-    Ok(decode_srgb_item(&file, file.primary_id, options)?)
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        None,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_srgb_with_control`](crate::decode_srgb_with_control), reading from `reader`.
+pub fn decode_reader_srgb_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        None,
+        options,
+        Some(control),
+    )?)
+}
+
+/// Like [`decode_srgb_rgba8_with_control`](crate::decode_srgb_rgba8_with_control), reading from `reader`.
+pub fn decode_reader_srgb_rgba8_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        None,
+        options,
+        Some(control),
+    )?)
+}
+
+/// Like [`decode_region`](crate::decode_region), reading only the container and intersecting grid
+/// tiles from `reader`.
+pub fn decode_reader_region<R: Read + Seek>(reader: R, region: Region) -> Result<Image, ReadError> {
+    decode_reader_region_with_options(reader, region, &Options::default())
+}
+
+/// Like [`decode_region_with_options`](crate::decode_region_with_options), reading only the
+/// container and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_with_options<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+) -> Result<Image, ReadError> {
+    let loaded = Loaded::read(reader, Need::Region(region))?;
+    let file = loaded.file()?;
+    Ok(decode_region_item(
+        &file,
+        file.primary_id,
+        region,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_region_with_control`](crate::decode_region_with_control), reading only the
+/// container and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_with_control<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::Region(region), Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_region_item(
+        &file,
+        file.primary_id,
+        region,
+        options,
+        Some(control),
+    )?)
+}
+
+/// Like [`decode_region_rgba8`](crate::decode_region_rgba8), reading only the container and
+/// intersecting grid tiles from `reader`.
+pub fn decode_reader_region_rgba8<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+) -> Result<Image<u8>, ReadError> {
+    let loaded = Loaded::read(reader, Need::Region(region))?;
+    let file = loaded.file()?;
+    Ok(decode_region_item(
+        &file,
+        file.primary_id,
+        region,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_region_rgba8_with_control`](crate::decode_region_rgba8_with_control), reading
+/// only the container and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_rgba8_with_control<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::Region(region), Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_region_item(
+        &file,
+        file.primary_id,
+        region,
+        options,
+        Some(control),
+    )?)
+}
+
+/// Like [`decode_region_srgb`](crate::decode_region_srgb), reading only the container and
+/// intersecting grid tiles from `reader`.
+pub fn decode_reader_region_srgb<R: Read + Seek>(
+    reader: R,
+    region: Region,
+) -> Result<Image, ReadError> {
+    decode_reader_region_srgb_with_options(reader, region, &Options::default())
+}
+
+/// Like [`decode_reader_region_srgb_with_options`](crate::decode_region_srgb_with_options),
+/// reading only the container and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_srgb_with_options<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+) -> Result<Image, ReadError> {
+    let loaded = Loaded::read(reader, Need::Region(region))?;
+    let file = loaded.file()?;
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        Some(region),
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_region_srgb_rgba8`](crate::decode_region_srgb_rgba8), reading only the container
+/// and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_srgb_rgba8<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+) -> Result<Image<u8>, ReadError> {
+    let loaded = Loaded::read(reader, Need::Region(region))?;
+    let file = loaded.file()?;
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        Some(region),
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_region_srgb_rgba8_with_control`](crate::decode_region_srgb_rgba8_with_control),
+/// reading only the container and intersecting grid tiles from `reader`.
+pub fn decode_reader_region_srgb_rgba8_with_control<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::Region(region), Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_srgb_item_controlled(
+        &file,
+        file.primary_id,
+        Some(region),
+        options,
+        Some(control),
+    )?)
 }
 
 /// Like [`decode_preview_rgba8`](crate::decode_preview_rgba8), reading only the container and
@@ -83,7 +321,29 @@ pub fn decode_reader_preview_rgba8<R: Read + Seek>(
 ) -> Result<Image<u8>, ReadError> {
     let loaded = Loaded::read(reader, Need::PrimaryImage)?;
     let file = loaded.file()?;
-    Ok(decode_preview_from_file(&file, file.primary_id, options)?)
+    Ok(decode_preview_from_file_controlled(
+        &file,
+        file.primary_id,
+        options,
+        None,
+    )?)
+}
+
+/// Like [`decode_reader_preview_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_reader_preview_rgba8_with_control<R: Read + Seek>(
+    reader: R,
+    options: &PreviewOptions,
+    control: &DecodeControl,
+) -> Result<Image<u8>, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_preview_from_file_controlled(
+        &file,
+        file.primary_id,
+        options,
+        Some(control),
+    )?)
 }
 
 /// Like [`read_metadata`](crate::read_metadata), reading only the container and the metadata
@@ -133,7 +393,7 @@ fn read_info_reader_inner<R: Read + Seek>(
         },
         Err(parse_err) => return Err(Error::from(parse_err).into()),
     };
-    let loaded = Loaded::from_plan(&mut reader, end, head, &plan)?;
+    let loaded = Loaded::from_plan(&mut reader, end, head, &plan, None)?;
     let loaded_file = loaded.file()?;
     let mut info = crate::item_info(&loaded_file, loaded_file.primary_id)?;
     if !require_primary {
@@ -148,8 +408,16 @@ fn plan_reads(
     file: &HeifFile<'_>,
     need: Need,
 ) -> Result<Vec<(ItemId, Vec<heifer_isobmff::boxes::Extent>)>, Error> {
+    let wanted = wanted_items(file, need);
+    plan_reads_for_items(file, &wanted)
+}
+
+fn plan_reads_for_items(
+    file: &HeifFile<'_>,
+    wanted: &[ItemId],
+) -> Result<Vec<(ItemId, Vec<heifer_isobmff::boxes::Extent>)>, Error> {
     let mut plan = Vec::new();
-    for id in wanted_items(file, need) {
+    for &id in wanted {
         let item = file.item(id)?;
         let Some(loc) = &item.location else { continue };
         if loc.construction_method == ConstructionMethod::File {
@@ -164,6 +432,8 @@ fn plan_reads(
 enum Need {
     /// The primary image, its inputs, auxiliary planes and metadata.
     PrimaryImage,
+    /// A cropped region of the primary image (intersecting grid tiles only, when applicable).
+    Region(Region),
     /// The metadata items of the primary image only.
     Metadata,
     /// Small derived-item descriptors (`grid`, `iovl`) needed for container info only.
@@ -181,16 +451,52 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn read<R: Read + Seek>(mut reader: R, need: Need) -> Result<Self, ReadError> {
+    fn read<R: Read + Seek>(reader: R, need: Need) -> Result<Self, ReadError> {
+        Self::read_controlled(reader, need, None)
+    }
+
+    fn read_controlled<R: Read + Seek>(
+        mut reader: R,
+        need: Need,
+        control: Option<&DecodeControl>,
+    ) -> Result<Self, ReadError> {
+        if let Some(c) = control {
+            c.check()?;
+        }
         let end = reader.seek(SeekFrom::End(0))?;
         let head = top_level_boxes(&mut reader, end, false)?;
 
-        // Which items to read, from the container alone.
-        let plan = {
+        // `grid` descriptors live in `mdat` (not `meta`), so for `Need::Region` on a grid we
+        // read only the tiny `Need::Info` descriptor first to find intersecting tiles cleanly.
+        let plan = if let Need::Region(region) = need {
+            let is_grid = {
+                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
+                head_file
+                    .item(head_file.primary_id)
+                    .is_ok_and(|it| it.item_type.0 == *b"grid")
+            };
+            if is_grid {
+                let info_plan = {
+                    let head_file = HeifFile::parse(&head).map_err(Error::from)?;
+                    plan_reads(&head_file, Need::Info)?
+                };
+                let info_loaded =
+                    Self::from_plan(&mut reader, end, head.clone(), &info_plan, control)?;
+                let wanted = {
+                    let info_file = info_loaded.file()?;
+                    wanted_items(&info_file, Need::Region(region))
+                };
+                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
+                plan_reads_for_items(&head_file, &wanted)?
+            } else {
+                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
+                plan_reads(&head_file, need)?
+            }
+        } else {
             let file = HeifFile::parse(&head).map_err(Error::from)?;
             plan_reads(&file, need)?
         };
-        Self::from_plan(&mut reader, end, head, &plan)
+        Self::from_plan(&mut reader, end, head, &plan, control)
     }
 
     fn from_plan<R: Read + Seek>(
@@ -198,6 +504,7 @@ impl Loaded {
         end: u64,
         head: Vec<u8>,
         plan: &[(ItemId, Vec<heifer_isobmff::boxes::Extent>)],
+        control: Option<&DecodeControl>,
     ) -> Result<Self, ReadError> {
         if plan.is_empty() {
             return Ok(Self {
@@ -210,6 +517,9 @@ impl Loaded {
         let mut data = Vec::new();
         let mut moved = HashMap::new();
         for (id, src_extents) in plan {
+            if let Some(c) = control {
+                c.check()?;
+            }
             let mut extents = Vec::with_capacity(src_extents.len());
             for e in src_extents {
                 let length = if e.length == 0 {
@@ -356,6 +666,15 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
         Need::Metadata => add_metadata_items(file, primary, &mut wanted),
         Need::PrimaryImage => {
             add_image_items(file, &links, primary, true, &mut wanted);
+            add_metadata_items(file, primary, &mut wanted);
+        }
+        Need::Region(region) => {
+            if let Ok(Some(plan)) = grid_region_plan(file, primary, region) {
+                wanted.insert(primary);
+                wanted.extend(plan.tile_ids);
+            } else {
+                add_image_items(file, &links, primary, true, &mut wanted);
+            }
             add_metadata_items(file, primary, &mut wanted);
         }
     }
