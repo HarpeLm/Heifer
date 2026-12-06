@@ -113,7 +113,9 @@ pub use hdr::{
 };
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
-pub use heifer_isobmff::{FourCC, HeifFile, ItemId};
+pub use heifer_isobmff::{
+    ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume,
+};
 pub use image::{Image, Sample};
 pub use iptc::{Dataset, Iptc};
 pub use metadata::{
@@ -215,7 +217,7 @@ pub struct Options {
     /// [`decode_srgb_rgba8`], [`decode_reader_srgb_rgba8`], [`decode_all_srgb_rgba8`],
     /// [`decode_preview_rgba8`]) return the already-decoded image as coded instead of failing
     /// with [`Error::Unsupported`] if its ICC profile or `nclx` colour space cannot be converted
-    /// to sRGB (for example a CMYK ICC profile). Defaults to `false`.
+    /// to sRGB (for example an XYZ-input ICC profile). Defaults to `false`.
     pub fallback_to_coded_color: bool,
 }
 
@@ -1166,12 +1168,25 @@ pub(crate) fn to_srgb_with_options<S: Sample>(
             Err(e) => Err(e),
         };
     }
+    let peak_nits = file
+        .content_light_level(id)?
+        .map(|c| f32::from(c.max_content_light_level))
+        .filter(|&v| v > 0.0)
+        .or_else(|| {
+            file.mastering_display_colour_volume(id)
+                .ok()
+                .flatten()
+                .map(|m| m.max_display_mastering_luminance as f32 / 10_000.0)
+                .filter(|&v| v > 0.0)
+        });
     match nclx(file, id)? {
-        Some((primaries, transfer)) => match icc::from_primaries(&mut image, primaries, transfer) {
-            Ok(()) => Ok(image),
-            Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
-            Err(e) => Err(e),
-        },
+        Some((primaries, transfer)) => {
+            match icc::from_primaries(&mut image, primaries, transfer, peak_nits) {
+                Ok(()) => Ok(image),
+                Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
+                Err(e) => Err(e),
+            }
+        }
         None => Ok(image),
     }
 }
