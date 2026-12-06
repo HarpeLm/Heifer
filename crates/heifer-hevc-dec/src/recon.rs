@@ -977,6 +977,140 @@ fn inverse_2d_scalar<const N: usize, const FLAT_ROW: bool>(
     }
 }
 
+fn idct4_i64(src: &[i64; 4], terms: usize) -> [i64; 4] {
+    let s0 = if terms > 0 { src[0] } else { 0 };
+    let s1 = if terms > 1 { src[1] } else { 0 };
+    let s2 = if terms > 2 { src[2] } else { 0 };
+    let s3 = if terms > 3 { src[3] } else { 0 };
+    let (e0, e1) = (64 * (s0 + s2), 64 * (s0 - s2));
+    let (o0, o1) = (83 * s1 + 36 * s3, 36 * s1 - 83 * s3);
+    [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+}
+
+fn idst4_i64(src: &[i64; 4], terms: usize) -> [i64; 4] {
+    let a = if terms > 0 { src[0] } else { 0 };
+    let b = if terms > 1 { src[1] } else { 0 };
+    let c = if terms > 2 { src[2] } else { 0 };
+    let d = if terms > 3 { src[3] } else { 0 };
+    let c0 = a + c;
+    let c1 = c + d;
+    let c2 = a - d;
+    let c3 = 74 * b;
+    [
+        29 * c0 + 55 * c1 + c3,
+        55 * c2 - 29 * c1 + c3,
+        74 * (a - c + d),
+        55 * c0 + 29 * c2 - c3,
+    ]
+}
+
+fn butterfly_i64<const N: usize, const H: usize>(
+    odd: &[[i32; H]; H],
+    even: [i64; H],
+    src: &[i64; N],
+    terms: usize,
+) -> [i64; N] {
+    let mut o = [0i64; H];
+    for (i, row) in odd.iter().enumerate().take(terms.min(N) / 2) {
+        let c = src[2 * i + 1];
+        if c == 0 {
+            continue;
+        }
+        for j in 0..H {
+            o[j] += i64::from(row[j]) * c;
+        }
+    }
+    let mut out = [0i64; N];
+    for j in 0..H {
+        out[j] = even[j] + o[j];
+        out[N - 1 - j] = even[j] - o[j];
+    }
+    out
+}
+
+fn idct8_i64(src: &[i64; 8], terms: usize) -> [i64; 8] {
+    let t = terms.min(8).div_ceil(2);
+    let e = [src[0], src[2], src[4], src[6]];
+    butterfly_i64(&ODD8, idct4_i64(&e, t), src, terms)
+}
+
+fn idct16_i64(src: &[i64; 16], terms: usize) -> [i64; 16] {
+    let t = terms.min(16).div_ceil(2);
+    let e = [
+        src[0], src[2], src[4], src[6], src[8], src[10], src[12], src[14],
+    ];
+    butterfly_i64(&ODD16, idct8_i64(&e, t), src, terms)
+}
+
+fn idct32_i64(src: &[i64; 32], terms: usize) -> [i64; 32] {
+    let t = terms.min(32).div_ceil(2);
+    let mut e = [0i64; 16];
+    for (dst, s) in e.iter_mut().zip(src.chunks_exact(2)) {
+        *dst = s[0];
+    }
+    butterfly_i64(&ODD32, idct16_i64(&e, t), src, terms)
+}
+
+fn inverse_1d_i64<const N: usize, const FLAT_ROW: bool>(src: &[i64; N], terms: usize) -> [i64; N] {
+    if !FLAT_ROW {
+        let mut out = [0i64; N];
+        out[..4].copy_from_slice(&idst4_i64(src[..4].try_into().expect("N = 4"), terms));
+        return out;
+    }
+    let mut out = [0i64; N];
+    match N {
+        4 => out.copy_from_slice(&idct4_i64(src[..].try_into().expect("N = 4"), terms)),
+        8 => out.copy_from_slice(&idct8_i64(src[..].try_into().expect("N = 8"), terms)),
+        16 => out.copy_from_slice(&idct16_i64(src[..].try_into().expect("N = 16"), terms)),
+        _ => out.copy_from_slice(&idct32_i64(src[..].try_into().expect("N = 32"), terms)),
+    }
+    out
+}
+
+/// 64-bit 2-D inverse transform used when `extended_precision_processing_flag` widens `CoeffMin..=CoeffMax`
+/// beyond 16-bit signed (`log2TransformRange > 15`).
+#[allow(clippy::too_many_arguments)]
+fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
+    d: &[i32],
+    g: &mut [i32],
+    rows: usize,
+    cols: usize,
+    bd_shift: i32,
+    coeff_min: i64,
+    coeff_max: i64,
+    out: &mut [i32],
+) {
+    let (rows, cols) = (rows.min(N), cols.min(N));
+    let rnd = if bd_shift > 0 {
+        1i64 << (bd_shift - 1)
+    } else {
+        0
+    };
+    let mut col = [0i64; N];
+    for x in 0..cols {
+        for j in 0..rows {
+            col[j] = i64::from(d[j * N + x]);
+        }
+        let e = inverse_1d_i64::<N, FLAT_ROW>(&col, rows);
+        for y in 0..N {
+            g[y * N + x] = ((e[y] + 64) >> 7).clamp(coeff_min, coeff_max) as i32;
+        }
+    }
+    let mut grow = [0i64; N];
+    for (g_slice, o) in g[..N * N]
+        .chunks_exact(N)
+        .zip(out[..N * N].chunks_exact_mut(N))
+    {
+        for (dst, &v) in grow.iter_mut().zip(g_slice) {
+            *dst = i64::from(v);
+        }
+        let r = inverse_1d_i64::<N, FLAT_ROW>(&grow, cols);
+        for (dst, &val) in o.iter_mut().zip(&r) {
+            *dst = ((val + rnd) >> bd_shift) as i32;
+        }
+    }
+}
+
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
 /// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to scalar
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
@@ -2117,7 +2251,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
         // Scaling (§8.6.4.1).
         const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
-        let bd_shift = bit_depth + i32::from(tb.log2_size) + 10 - 15;
+        let extended = self.sps.range_extension.extended_precision_processing_flag;
+        let log2_tr = if extended { 15.max(bit_depth + 6) } else { 15 };
+        let coeff_min = -(1i64 << log2_tr);
+        let coeff_max = (1i64 << log2_tr) - 1;
+        let bd_shift = bit_depth + i32::from(tb.log2_size) + 10 - log2_tr;
         let scale = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
         let flat = self.factors.is_empty() || (tb.transform_skip && n > 4);
         // matrixId: intra Y, Cb, Cr then inter Y, Cb, Cr (Table 7-4).
@@ -2139,7 +2277,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let rnd = 1i64 << (bd_shift - 1);
         let flat_factor = 16 * scale;
         if flat {
-            if flat_factor <= 65000 {
+            if !extended && flat_factor <= 65000 {
                 let ff = flat_factor as i32;
                 let rnd32 = rnd as i32;
                 for (src, dst) in coeffs.chunks_exact(n).zip(d.chunks_exact_mut(n)).take(rows) {
@@ -2153,7 +2291,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     dst[cols..width].fill(0);
                     for (&level, o) in src[..cols].iter().zip(&mut dst[..cols]) {
                         *o = ((i64::from(level) * flat_factor + rnd) >> bd_shift)
-                            .clamp(-32768, 32767) as i32;
+                            .clamp(coeff_min, coeff_max) as i32;
                     }
                 }
             }
@@ -2167,36 +2305,52 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     .take(rows)
                     .map(|(src, m)| src[..width].chunks_exact(4).zip(m.chunks_exact(4)))
             };
-            let (scale32, rnd32) = (scale as i32, rnd as i32);
-            let mut bits = 0;
-            for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
-                for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
-                    for k in 0..4 {
-                        bits |= level[k] ^ (level[k] >> 31);
-                        let factor = i32::from(m[k]).wrapping_mul(scale32);
-                        let v = level[k].wrapping_mul(factor).wrapping_add(rnd32);
-                        o[k] = (v >> bd_shift).clamp(-32768, 32767);
+            if !extended {
+                let (scale32, rnd32) = (scale as i32, rnd as i32);
+                let mut bits = 0;
+                for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                    for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                        for k in 0..4 {
+                            bits |= level[k] ^ (level[k] >> 31);
+                            let factor = i32::from(m[k]).wrapping_mul(scale32);
+                            let v = level[k].wrapping_mul(factor).wrapping_add(rnd32);
+                            o[k] = (v >> bd_shift).clamp(-32768, 32767);
+                        }
                     }
                 }
-            }
-            // Levels this large are rare: 32 bits may not have been enough.
-            if (i64::from(bits) + 1) * 255 * scale + rnd > i64::from(i32::MAX) {
+                // Levels this large are rare: 32 bits may not have been enough.
+                if (i64::from(bits) + 1) * 255 * scale + rnd > i64::from(i32::MAX) {
+                    for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                        for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                            for k in 0..4 {
+                                let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
+                                o[k] = (v >> bd_shift).clamp(-32768, 32767) as i32;
+                            }
+                        }
+                    }
+                }
+            } else {
                 for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
                     for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
                         for k in 0..4 {
                             let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
-                            o[k] = (v >> bd_shift).clamp(-32768, 32767) as i32;
+                            o[k] = (v >> bd_shift).clamp(coeff_min, coeff_max) as i32;
                         }
                     }
                 }
             }
         }
 
-        let bd_shift2 = 20 - bit_depth;
+        let bd_shift2 = (20 - bit_depth).max(if extended { 11 } else { 0 });
+        let rnd2 = if bd_shift2 > 0 {
+            1i64 << (bd_shift2 - 1)
+        } else {
+            0
+        };
         if tb.transform_skip {
             let ts_shift = 5 + i32::from(tb.log2_size);
             for (o, &v) in out.iter_mut().zip(d.iter()) {
-                *o = ((v << ts_shift) + (1 << (bd_shift2 - 1))) >> bd_shift2;
+                *o = (((i64::from(v) << ts_shift) + rnd2) >> bd_shift2) as i32;
             }
             self.rotate_and_rdpcm(tb, &mut out[..n * n]);
             return;
@@ -2204,20 +2358,39 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
         // Inverse transform (§8.6.4.2): columns, clip, then rows, over the non-zero rectangle.
         let dst = c == 0 && n == 4 && !tb.inter;
-        let rnd2 = 1 << (bd_shift2 - 1);
         if cols == 1 && rows == 1 && !dst {
             // DC only: every DCT basis row 0 coefficient is 64, so the residual is constant.
-            let t = ((64 * d[0] + 64) >> 7).clamp(-32768, 32767);
-            out[..n * n].fill((64 * t + rnd2) >> bd_shift2);
+            let t = ((64 * i64::from(d[0]) + 64) >> 7).clamp(coeff_min, coeff_max);
+            out[..n * n].fill(((64 * t + rnd2) >> bd_shift2) as i32);
             return;
         }
         let out = &mut out[..n * n];
-        match n {
-            4 if dst => inverse_2d::<4, false>(&DST4, d, g_buf, rows, cols, bd_shift2, out),
-            4 => inverse_2d::<4, true>(&DCT4, d, g_buf, rows, cols, bd_shift2, out),
-            8 => inverse_2d::<8, true>(&DCT8, d, g_buf, rows, cols, bd_shift2, out),
-            16 => inverse_2d::<16, true>(&DCT16, d, g_buf, rows, cols, bd_shift2, out),
-            _ => inverse_2d::<32, true>(&DCT32, d, g_buf, rows, cols, bd_shift2, out),
+        if log2_tr > 15 {
+            match n {
+                4 if dst => inverse_2d_extended::<4, false>(
+                    d, g_buf, rows, cols, bd_shift2, coeff_min, coeff_max, out,
+                ),
+                4 => inverse_2d_extended::<4, true>(
+                    d, g_buf, rows, cols, bd_shift2, coeff_min, coeff_max, out,
+                ),
+                8 => inverse_2d_extended::<8, true>(
+                    d, g_buf, rows, cols, bd_shift2, coeff_min, coeff_max, out,
+                ),
+                16 => inverse_2d_extended::<16, true>(
+                    d, g_buf, rows, cols, bd_shift2, coeff_min, coeff_max, out,
+                ),
+                _ => inverse_2d_extended::<32, true>(
+                    d, g_buf, rows, cols, bd_shift2, coeff_min, coeff_max, out,
+                ),
+            }
+        } else {
+            match n {
+                4 if dst => inverse_2d::<4, false>(&DST4, d, g_buf, rows, cols, bd_shift2, out),
+                4 => inverse_2d::<4, true>(&DCT4, d, g_buf, rows, cols, bd_shift2, out),
+                8 => inverse_2d::<8, true>(&DCT8, d, g_buf, rows, cols, bd_shift2, out),
+                16 => inverse_2d::<16, true>(&DCT16, d, g_buf, rows, cols, bd_shift2, out),
+                _ => inverse_2d::<32, true>(&DCT32, d, g_buf, rows, cols, bd_shift2, out),
+            }
         }
     }
 
@@ -2836,5 +3009,68 @@ mod tests {
                 assert_eq!(usize::from(table[usize::from(y) * n + usize::from(x)]), i);
             }
         }
+    }
+
+    #[test]
+    fn extended_inverse_2d_matches_standard_and_widens_dynamic_range() {
+        fn check_parity<const N: usize, const FLAT: bool>(
+            m: &[[i32; N]; N],
+            shapes: &[(usize, usize)],
+        ) {
+            let mut seed = 0x1357_9bdf_u32;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let mut g_std = vec![0i32; N * N];
+            let mut g_ext = vec![0i32; N * N];
+            let mut out_std = vec![0i32; N * N];
+            let mut out_ext = vec![0i32; N * N];
+            let d: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
+            for &(rows, cols) in shapes {
+                inverse_2d::<N, FLAT>(m, &d, &mut g_std, rows, cols, 11, &mut out_std);
+                inverse_2d_extended::<N, FLAT>(
+                    &d,
+                    &mut g_ext,
+                    rows,
+                    cols,
+                    11,
+                    -32768,
+                    32767,
+                    &mut out_ext,
+                );
+                assert_eq!(
+                    out_ext, out_std,
+                    "N={N} FLAT={FLAT} rows={rows} cols={cols}"
+                );
+            }
+        }
+        check_parity::<4, false>(&DST4, &[(1, 1), (2, 4), (4, 4)]);
+        check_parity::<4, true>(&DCT4, &[(1, 1), (1, 4), (4, 4)]);
+        check_parity::<8, true>(&DCT8, &[(1, 1), (3, 5), (8, 8)]);
+        check_parity::<16, true>(&DCT16, &[(5, 7), (16, 16)]);
+        check_parity::<32, true>(&DCT32, &[(8, 12), (32, 32)]);
+
+        // Extended dynamic range (`|d| > 32767`) does not clip to 16-bit intermediates or overflow i32.
+        let mut d = vec![0i32; 16];
+        d[0] = 200_000;
+        let mut g = vec![0i32; 16];
+        let mut out = vec![0i32; 16];
+        // For 16-bit extended precision: log2_tr = 22 -> coeff range [-2^22, 2^22 - 1], bd_shift2 = 11.
+        // DC = 200_000 -> col pass: (64 * 200_000 + 64) >> 7 = 100_000 (not clipped to 32767!),
+        // row pass: (64 * 100_000 + 1024) >> 11 = 3125.
+        inverse_2d_extended::<4, true>(
+            &d,
+            &mut g,
+            1,
+            1,
+            11,
+            -(1i64 << 22),
+            (1i64 << 22) - 1,
+            &mut out,
+        );
+        assert_eq!(out, vec![3125; 16]);
     }
 }
