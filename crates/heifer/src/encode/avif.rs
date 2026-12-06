@@ -2,8 +2,8 @@
 //! pixels a side, so no grid is needed), its alpha plane as a monochrome auxiliary `av01` item.
 
 use heifer_av1_enc::encoder::{
-    ChromaFormat, EncodedImage, EncoderConfig, Planes, SpeedPreset, encode_image as encode_av1,
-    encode_sequence_frame as encode_av1_seq,
+    ChromaFormat, EncodedImage, EncoderConfig, Planes, SequenceEncoder, SpeedPreset,
+    encode_image as encode_av1,
 };
 use heifer_isobmff::ItemId;
 use heifer_isobmff::boxes::Av1Config;
@@ -219,9 +219,11 @@ pub(super) fn encode_sequence(
     let (width, height) = (frames[0].width, frames[0].height);
     let (w, h) = (width as usize, height as usize);
     let (lossless, chroma_format, q_index) = chroma_and_q(options.format, options);
-    let threads = options.threads().clamp(1, frames.len().max(1));
-    let inner_threads = if threads > 1 && frames.len() > 1 {
-        1
+    let kf_interval = options.sequence_keyframe_interval().max(1);
+    let gops: Vec<&[Image]> = frames.chunks(kf_interval).collect();
+    let outer_threads = options.threads().clamp(1, gops.len().max(1));
+    let inner_threads = if outer_threads > 1 && gops.len() > 1 {
+        (options.threads() / outer_threads).max(1)
     } else {
         options.threads()
     };
@@ -247,59 +249,73 @@ pub(super) fn encode_sequence(
     };
 
     type CodedPair = (EncodedImage, Option<EncodedImage>);
-    let encode_frame = |frame: &Image| -> Result<CodedPair, Error> {
-        let at = |x: usize, y: usize| pixel_at(frame, y * w + x);
-        let (y, cb, cr) = if lossless {
-            gbr_planes(&at, w, h)
-        } else {
-            ycbcr_planes(&at, w, h, bit_depth, options.format)
-        };
-        let color = encode_av1_seq(
-            width,
-            height,
-            Planes {
+    let encode_gop = |gop: &[Image]| -> Result<Vec<CodedPair>, Error> {
+        let mut color_enc =
+            SequenceEncoder::new(width, height, color_cfg).with_keyframe_interval(kf_interval);
+        let mut alpha_enc = has_alpha.then(|| {
+            SequenceEncoder::new(width, height, alpha_cfg).with_keyframe_interval(kf_interval)
+        });
+        let mut out = Vec::with_capacity(gop.len());
+        for frame in gop {
+            let at = |x: usize, y: usize| pixel_at(frame, y * w + x);
+            let (y, cb, cr) = if lossless {
+                gbr_planes(&at, w, h)
+            } else {
+                ycbcr_planes(&at, w, h, bit_depth, options.format)
+            };
+            let color = color_enc.encode_frame(Planes {
                 y: &y,
                 chroma: Some((&cb, &cr)),
                 bit_depth,
-            },
-            &color_cfg,
-        )?;
-        let alpha = if has_alpha {
-            let a: Vec<u16> = (0..w * h).map(|i| pixel_at(frame, i)[3]).collect();
-            Some(encode_av1_seq(
-                width,
-                height,
-                Planes {
+            })?;
+            let alpha = if let Some(enc) = alpha_enc.as_mut() {
+                let a: Vec<u16> = (0..w * h).map(|i| pixel_at(frame, i)[3]).collect();
+                Some(enc.encode_frame(Planes {
                     y: &a,
                     chroma: None,
                     bit_depth,
-                },
-                &alpha_cfg,
-            )?)
-        } else {
-            None
-        };
-        Ok((color, alpha))
+                })?)
+            } else {
+                None
+            };
+            out.push((color, alpha));
+        }
+        Ok(out)
     };
 
-    let coded: Vec<Result<CodedPair, Error>> = if threads <= 1 || frames.len() <= 1 {
-        frames.iter().map(encode_frame).collect()
+    let coded: Vec<CodedPair> = if outer_threads <= 1 || gops.len() <= 1 {
+        let mut all = Vec::with_capacity(frames.len());
+        for gop in gops {
+            all.extend(encode_gop(gop)?);
+        }
+        all
     } else {
-        let per_thread = frames.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = frames
+        let per_thread = gops.len().div_ceil(outer_threads);
+        let encode_gop = &encode_gop;
+        let results: Vec<Result<Vec<CodedPair>, Error>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = gops
                 .chunks(per_thread)
                 .map(|chunk| {
-                    scope.spawn(move || chunk.iter().map(encode_frame).collect::<Vec<_>>())
+                    scope.spawn(move || {
+                        let mut out = Vec::new();
+                        for gop in chunk {
+                            out.extend(encode_gop(gop)?);
+                        }
+                        Ok(out)
+                    })
                 })
                 .collect();
             handles
                 .into_iter()
-                .flat_map(|h| h.join().expect("encoding thread panicked"))
+                .map(|h| h.join().expect("encoding thread panicked"))
                 .collect()
-        })
+        });
+        let mut all = Vec::with_capacity(frames.len());
+        for res in results {
+            all.extend(res?);
+        }
+        all
     };
-    let coded = coded.into_iter().collect::<Result<Vec<_>, _>>()?;
 
     let build_track = |imgs: Vec<EncodedImage>,
                        fmt: ChromaFormat|
@@ -316,7 +332,7 @@ pub(super) fn encode_sequence(
             let ticks = (duration * f64::from(SEQUENCE_TIMESCALE))
                 .round()
                 .min(f64::from(u32::MAX)) as u32;
-            track.add_av1_sample(&img.frame_data, ticks, true);
+            track.add_av1_sample(&img.frame_data, ticks, img.is_keyframe);
         }
         Ok(track)
     };
