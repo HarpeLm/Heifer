@@ -1,20 +1,38 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-06
 
 **Added**
 
-- AVIF encoding (planned for 1.1.0), behind the new `avif-encoder` feature:
-  `EncodeOptions::with_codec(EncodeCodec::Av1)` writes AVIF files, and the CLI writes `.avif`
-  outputs (`--format 444` for full-resolution chroma). Still images in 8 or 10 bits, YCbCr 4:2:0
-  or 4:4:4, with alpha. Other formats, image sequences and HDR gain maps are
-  `Error::Unsupported` with AV1 for now.
-- New crate `heifer-av1-enc`: a pure-Rust AV1 intra encoder (reduced still picture header, one
-  key frame). It reconstructs blocks with the code of `heifer-av1-dec`, and dav1d decodes its
-  pictures identically.
-- `heifer-isobmff`: `HeifWriter::add_av1_image` and `add_av1_alpha`, `Av1ImageSpec`,
-  `Av1Config::new` and `to_bytes`, `AVIF_ALPHA_URN`; files with `av01` items get the `avif`,
-  `mif1` and `miaf` brands.
+- AVIF and AV1 encoding behind the `avif-encoder` feature (`EncodeOptions::with_codec(EncodeCodec::Av1)`,
+  `HeifEncoder` in the `image` integration, and `.avif`/`.avis` output in `heifer-cli` with
+  `--format 420|422|444|lossless`, `--lossless`, `--speed`, and `--keyframe-interval`):
+  - 8-, 10-, and 12-bit depth across monochrome, YCbCr 4:2:0, 4:2:2, 4:4:4, and lossless GBR
+    (`base_q_idx = 0`, WHT 4×4), with optional alpha planes and HDR ISO 21496-1 `tmap` gain maps.
+  - Full RDO compression: adaptive partitions from 64×64 down to 4×4 (including rectangular/AB/4-way),
+    directional/non-directional intra modes, CfL, angle deltas, filter intra, intra edge filtering,
+    `tx_mode_select` across DCT/ADST/FLIPADST/IDTX/sub-blocks, deblocking, CDEF, Wiener/SGR loop
+    restoration, fast integer butterfly transforms, and parallel multi-tile encoding.
+  - Animated `.avis` sequences via `SequenceEncoder::encode_frame` and `encode_gop`: multi-reference
+    P-frames, 8-slot DPB, 7-bit `order_hint`, hierarchical B-frame mini-GOP pyramids (`show_frame = false`
+    + `show_existing_frame` OBUs), compound average prediction (`COMPOUND_AVERAGE`), and parallel
+    leaf B-frame / color+alpha encoding (`dav1d` and `avifdec` verified).
+- New crate `heifer-av1-enc`: pure-Rust AV1 still and sequence encoder (`#![forbid(unsafe_code)]`,
+  zero C dependencies, `wasm32-unknown-unknown` ready) reconstructing identically to `heifer-av1-dec`
+  and `dav1d`.
+- `heifer-av1-dec`: full inter-frame sequence decoding (`Decoder` + incremental `FrameParser` for
+  `.avis`) and AV1 §7.16 horizontal super-resolution (`superres`).
+- Colour management (#21): CMYK (`A2B1`/`A2B0` 4D CLUT `lut8`/`lut16`/`mAB`) and Lab ICC input
+  profile conversion to sRGB, plus `unci` CMYK component support (`cmpd` types 13–16).
+- Advanced HDR (#23): `ContentLightLevel` (`clli`) and `MasteringDisplayColourVolume` (`mdcv`)
+  ISOBMFF box parsing and writing (`heifer-isobmff`, `Metadata` fields & builders, `encode_with_metadata`),
+  peak-nits-aware tone-mapping in `decode_srgb*`, and `HdrImage::tone_map`, `to_srgb_rgba8`, and
+  `to_srgb`.
+- HEVC extended precision (#23): `extended_precision_processing_flag` (64-bit inverse transforms and
+  extended dynamic range) and 14–16-bit inter weighted prediction in `heifer-hevc-dec`.
+- `heifer-isobmff`: `HeifWriter::add_av1_image`, `add_av1_alpha`, `add_content_light_level`,
+  `add_mastering_display_colour_volume`, `SequenceTrack::new_av1`/`add_av1_sample`, `Av1ImageSpec`,
+  `Av1Config::new`/`to_bytes`, `AVIF_ALPHA_URN`, and `avif`/`avis`/`msf1`/`miaf` brands.
 
 **Performance**
 
