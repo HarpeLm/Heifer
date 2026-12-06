@@ -316,3 +316,118 @@ fn dav1d_decodes_inter_sequence() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn dav1d_decodes_gop_pyramid() {
+    let Some(bin) = std::env::var_os("HEIFER_DAV1D") else {
+        eprintln!("HEIFER_DAV1D not set, skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("heifer-av1-gop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for &(w, h, bit_depth, speed, threads) in &[
+        (96usize, 64usize, 8u8, SpeedPreset::Medium, 2usize),
+        (128usize, 96usize, 10u8, SpeedPreset::Fast, 4usize),
+        (400usize, 260usize, 8u8, SpeedPreset::Medium, 4usize),
+    ] {
+        let shift = bit_depth - 8;
+        let (cw, ch) = (w / 2, h / 2);
+        let raw: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = (0..10usize)
+            .map(|t| {
+                let mut y = vec![0u16; w * h];
+                let mut u = vec![0u16; cw * ch];
+                let mut v = vec![0u16; cw * ch];
+                for row in 0..h {
+                    for col in 0..w {
+                        let sq = col.abs_diff(24 + t * 4) < 14 && row.abs_diff(20 + t * 2) < 12;
+                        let base = if sq {
+                            215u16
+                        } else {
+                            (35 + ((col + t * 2) * 3 + (row + t) * 2) % 150) as u16
+                        };
+                        y[row * w + col] = base << shift;
+                    }
+                }
+                for row in 0..ch {
+                    for col in 0..cw {
+                        let cval = 110 + ((col + row + t) % 24) as u16;
+                        u[row * cw + col] = cval << shift;
+                        v[row * cw + col] = (256 - cval) << shift;
+                    }
+                }
+                (y, u, v)
+            })
+            .collect();
+        let planes: Vec<Planes<'_>> = raw
+            .iter()
+            .map(|(y, u, v)| Planes {
+                y,
+                chroma: Some((u, v)),
+                bit_depth,
+            })
+            .collect();
+        let cfg = EncoderConfig::default()
+            .with_base_q_idx(60)
+            .with_chroma_format(ChromaFormat::Yuv420)
+            .with_speed(speed)
+            .with_threads(threads);
+        let coded = SequenceEncoder::new(w as u32, h as u32, cfg)
+            .with_keyframe_interval(30)
+            .encode_gop(&planes)
+            .unwrap();
+        assert_eq!(coded.len(), 10);
+
+        let mut obus = Vec::new();
+        for (i, enc) in coded.iter().enumerate() {
+            obus.extend_from_slice(&[0x12, 0x00]); // temporal delimiter
+            if i == 0 {
+                obus.extend_from_slice(&enc.sequence_header);
+            }
+            obus.extend_from_slice(&enc.frame_data);
+        }
+        let input = dir.join(format!("gop_{w}x{h}_{bit_depth}b.obu"));
+        let output = dir.join(format!("gop_{w}x{h}_{bit_depth}b.yuv"));
+        std::fs::write(&input, &obus).unwrap();
+        let status = Command::new(&bin)
+            .args(["--demuxer", "section5", "--quiet", "-i"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "dav1d failed on {w}x{h} {bit_depth}b GOP pyramid"
+        );
+        let theirs = std::fs::read(&output).unwrap();
+
+        let mut dec = heifer_av1_dec::Decoder::new().with_max_pixels(u64::MAX);
+        let mut parser =
+            heifer_av1_dec::FrameParser::from_config(&coded[0].sequence_header).unwrap();
+        let mut ours: Vec<u8> = Vec::new();
+        for enc in &coded {
+            let frames = parser.parse(&enc.frame_data).unwrap();
+            let mut shown = None;
+            for f in frames {
+                if let Some(pic) = dec.decode(&f).unwrap() {
+                    shown = Some(pic);
+                }
+            }
+            let pic = shown.unwrap();
+            for s in pic.planes.into_iter().flatten() {
+                if bit_depth == 8 {
+                    ours.push(s as u8);
+                } else {
+                    ours.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(
+            theirs, ours,
+            "dav1d bit-exact mismatch on {w}x{h} {bit_depth}b {speed:?} GOP pyramid"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
