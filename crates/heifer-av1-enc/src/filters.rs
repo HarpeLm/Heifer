@@ -5,8 +5,7 @@
 //! conforming AV1 decoders bit for bit.
 
 use heifer_av1_dec::decode::filter::{
-    cdef_filter_block, cdef_find_dir, cdef_uv_dir, deblock_intra_planes, lr_sgr_region,
-    lr_wiener_region,
+    cdef_filter_block, cdef_find_dir, cdef_uv_dir, deblock_planes, lr_sgr_region, lr_wiener_region,
 };
 use heifer_av1_dec::predict::Plane;
 use heifer_av1_dec::spec_tables::SGR_PARAMS;
@@ -46,6 +45,7 @@ pub(crate) fn optimize_and_apply(
     planes: &mut [Plane],
     lf_tx_sizes: &[Vec<u8>; 3],
     skips: &[bool],
+    inter_skip: Option<(&[bool], &[bool], &[u8])>,
     mi_rows: usize,
     mi_cols: usize,
     mi_stride: usize,
@@ -69,6 +69,7 @@ pub(crate) fn optimize_and_apply(
         source,
         planes,
         lf_tx_sizes,
+        inter_skip,
         mi_rows,
         mi_cols,
         mi_stride,
@@ -176,6 +177,7 @@ fn select_and_apply_deblock(
     source: &[Plane],
     planes: &mut [Plane],
     lf_tx_sizes: &[Vec<u8>; 3],
+    inter_skip: Option<(&[bool], &[bool], &[u8])>,
     mi_rows: usize,
     mi_cols: usize,
     mi_stride: usize,
@@ -200,7 +202,7 @@ fn select_and_apply_deblock(
     let candidates: Vec<[u8; 4]> = match speed {
         SpeedPreset::Fast => {
             let lf = [heur_y, heur_y, heur_uv, heur_uv];
-            deblock_intra_planes(
+            deblock_planes(
                 planes,
                 lf_tx_sizes,
                 mi_rows,
@@ -214,6 +216,7 @@ fn select_and_apply_deblock(
                 lf,
                 0,
                 threads,
+                inter_skip,
             );
             return (lf, 0);
         }
@@ -245,7 +248,7 @@ fn select_and_apply_deblock(
             continue;
         }
         let mut trial = base_planes.clone();
-        deblock_intra_planes(
+        deblock_planes(
             &mut trial,
             lf_tx_sizes,
             mi_rows,
@@ -259,6 +262,7 @@ fn select_and_apply_deblock(
             lf,
             0,
             threads,
+            inter_skip,
         );
         let sse = total_sse(source, &trial, sub_x, sub_y, width, height);
         if sse < best_sse {
@@ -835,8 +839,8 @@ fn estimate_wiener_taps(
 
     let mut m = [[0.0f64; 3]; 3];
     let mut b = [0.0f64; 3];
-    for y in (y0..max_y).step_by(2) {
-        for x in (x0..max_x).step_by(2) {
+    for y in (y0..max_y).step_by(4) {
+        for x in (x0..max_x).step_by(4) {
             let center = sample_at(x as isize, y as isize);
             let target = (f64::from(src.at(x, y)) - center) * 128.0;
             let mut d = [0.0f64; 3];
@@ -874,8 +878,8 @@ fn estimate_wiener_taps(
     };
     let mut mv = [[0.0f64; 3]; 3];
     let mut bv = [0.0f64; 3];
-    for y in (y0..max_y).step_by(2) {
-        for x in (x0..max_x).step_by(2) {
+    for y in (y0..max_y).step_by(4) {
+        for x in (x0..max_x).step_by(4) {
             let center = h_at(x as isize, y as isize);
             let target = (f64::from(src.at(x, y)) - center) * 128.0;
             let mut d = [0.0f64; 3];
