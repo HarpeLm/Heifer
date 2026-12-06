@@ -4,6 +4,7 @@
 use crate::bits::{BitWriter, obu};
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_FRAME_HEADER: u8 = 3;
 const OBU_FRAME: u8 = 6;
 
 const MAX_TILE_WIDTH: u32 = 4096;
@@ -69,9 +70,12 @@ impl Sequence {
             w.bit(false); // enable_masked_compound
             w.bit(false); // enable_warped_motion
             w.bit(false); // enable_dual_filter
-            w.bit(false); // enable_order_hint
+            w.bit(true); // enable_order_hint
+            w.bit(false); // enable_jnt_comp
+            w.bit(false); // enable_ref_frame_mvs
             w.bit(true); // seq_choose_screen_content_tools
             w.bit(true); // seq_choose_integer_mv
+            w.f(3, 6); // order_hint_bits_minus_1 = 6 (7-bit order hints)
         }
         w.bit(false); // enable_superres
         w.bit(self.enable_cdef);
@@ -243,10 +247,47 @@ impl LrParams {
     }
 }
 
+/// `get_relative_dist()` for `order_hint_bits = 7` (wraps modulo 128).
+pub(crate) fn relative_dist_7(a: u8, b: u8) -> i32 {
+    let diff = i32::from(a & 0x7F) - i32::from(b & 0x7F);
+    (diff & 63) - (diff & 64)
+}
+
+/// Whether `skip_mode_frames()` returns `Some(_)` for the configured references (`LAST..=ALTREF`
+/// in slots `1..=7` of `ref_order_hints`). Mirrors `heifer_av1_dec::frame::skip_mode_frames`.
+fn skip_mode_allowed(ref_order_hints: &[u8; 8], order_hint: u8) -> bool {
+    let hint = |i: usize| ref_order_hints[i + 1];
+    let (mut forward, mut backward): (Option<usize>, Option<usize>) = (None, None);
+    for i in 0..7 {
+        let d = relative_dist_7(hint(i), order_hint);
+        if d < 0 {
+            if forward.is_none_or(|f| relative_dist_7(hint(i), hint(f)) > 0) {
+                forward = Some(i);
+            }
+        } else if d > 0 && backward.is_none_or(|b| relative_dist_7(hint(i), hint(b)) < 0) {
+            backward = Some(i);
+        }
+    }
+    let Some(forward) = forward else {
+        return false;
+    };
+    if backward.is_some() {
+        return true;
+    }
+    (0..7).any(|i| relative_dist_7(hint(i), hint(forward)) < 0)
+}
+
 /// The frame-level coding choices.
 #[derive(Debug, Clone)]
 pub(crate) struct FrameParams {
     pub(crate) is_inter_frame: bool,
+    pub(crate) show_frame: bool,
+    pub(crate) order_hint: u8,
+    pub(crate) refresh_frame_flags: u8,
+    pub(crate) ref_frame_idx: [u8; 7],
+    /// Reference order hints indexed by AV1 reference frame `1..=7` (`LAST..=ALTREF`).
+    pub(crate) ref_order_hints: [u8; 8],
+    pub(crate) reference_select: bool,
     pub(crate) base_q_idx: u8,
     /// `loop_filter_level[0..4]`.
     pub(crate) loop_filter: [u8; 4],
@@ -257,6 +298,15 @@ pub(crate) struct FrameParams {
     pub(crate) reduced_tx_set: bool,
 }
 
+/// `show_existing_frame` `OBU_FRAME_HEADER` displaying the decoded frame in DPB `slot_idx`.
+pub(crate) fn show_existing_frame_obu(slot_idx: u8) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.bit(true); // show_existing_frame = true
+    w.f(3, u32::from(slot_idx & 7)); // frame_to_show_map_idx
+    w.trailing_bits();
+    obu(OBU_FRAME_HEADER, &w.into_bytes())
+}
+
 /// `frame_obu()`: the frame header of a key or inter frame, then its tiles in one tile group.
 pub(crate) fn frame_obu(
     seq: &Sequence,
@@ -265,12 +315,16 @@ pub(crate) fn frame_obu(
     tiles: &[Vec<u8>],
 ) -> Vec<u8> {
     let inter = !seq.still_picture && params.is_inter_frame;
+    let shown_key = !inter && params.show_frame;
     let mut w = BitWriter::new();
     if !seq.still_picture {
         w.bit(false); // show_existing_frame
         w.f(2, u32::from(inter)); // frame_type: KEY_FRAME (0) or INTER_FRAME (1)
-        w.bit(true); // show_frame
-        if inter {
+        w.bit(params.show_frame);
+        if !params.show_frame {
+            w.bit(true); // showable_frame
+        }
+        if !shown_key {
             w.bit(false); // error_resilient_mode
         }
         // For KEY_FRAME with show_frame == true, error_resilient_mode is implicitly true.
@@ -279,12 +333,18 @@ pub(crate) fn frame_obu(
     w.bit(false); // allow_screen_content_tools
     if !seq.still_picture {
         w.bit(false); // frame_size_override_flag
+        w.f(7, u32::from(params.order_hint & 0x7F));
     }
     if inter {
         w.f(3, 7); // primary_ref_frame = PRIMARY_REF_NONE (7)
-        w.f(8, 0xFF); // refresh_frame_flags = ALL_FRAMES
-        for _ in 0..7 {
-            w.f(3, 0); // ref_frame_idx[0..7] = 0 (last key/P frame refreshed slot 0..7)
+    }
+    if !seq.still_picture && !shown_key {
+        w.f(8, u32::from(params.refresh_frame_flags));
+    }
+    if inter {
+        w.bit(false); // frame_refs_short_signaling
+        for &idx in &params.ref_frame_idx {
+            w.f(3, u32::from(idx & 7));
         }
     }
     w.bit(false); // render_and_frame_size_different
@@ -366,7 +426,11 @@ pub(crate) fn frame_obu(
         w.bit(params.tx_mode_select);
     }
     if inter {
-        w.bit(false); // reference_select = false (single-ref only)
+        w.bit(params.reference_select);
+        if params.reference_select && skip_mode_allowed(&params.ref_order_hints, params.order_hint)
+        {
+            w.bit(false); // skip_mode_present
+        }
     }
     w.bit(params.reduced_tx_set);
     if inter {
