@@ -65,7 +65,7 @@ jobs:
           fi
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
-          package: heifer,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec
+          package: heifer,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec,heifer-av1-enc
           feature-group: all-features
           release-type: ${{ steps.version.outputs.release_type }}
   # Release builds wrap integer overflows instead of panicking: replay the fuzz regressions
