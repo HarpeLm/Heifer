@@ -40,15 +40,15 @@ jobs:
           - { target: image_decoder, shard: 1 }
           - { target: image_decoder, shard: 2 }
           - { target: preview,       shard: 1 }
-          - { target: preview,       shard: 2 }
-          - { target: preview,       shard: 3, overflow_checks: true }
+          - { target: preview,       shard: 2, overflow_checks: true }
           - { target: gain_map,      shard: 1 }
           - { target: gain_map,      shard: 2 }
-          - { target: gain_map,      shard: 3 }
           - { target: av1,           shard: 1 }
           - { target: av1,           shard: 2 }
-          - { target: av1,           shard: 3 }
-          - { target: av1,           shard: 4, overflow_checks: true }
+          - { target: av1,           shard: 3, overflow_checks: true }
+          - { target: av1_encode,    shard: 1 }
+          - { target: av1_encode,    shard: 2 }
+          - { target: av1_encode,    shard: 3, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
