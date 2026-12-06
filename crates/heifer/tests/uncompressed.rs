@@ -533,3 +533,98 @@ fn ycbcr_below_8_bits_is_decoded() {
     assert_eq!((r, g, b), (image.max_value(), g, r));
     assert!(g >= image.max_value() - 1);
 }
+
+#[test]
+fn cmyk_uncompressed_converts_to_srgb_via_icc() {
+    // 2x1 pixel-interleaved CMYK image (cmpd types 13..=16) with an embedded CMYK A2B0 ICC profile.
+    let mut layout = Layout::new(2, 1, &[c8(); 4], &[13, 14, 15, 16]);
+    layout.interleave = 1;
+    // Pixel 0: (0,0,0,0) = white; Pixel 1: (0,0,0,255) = black.
+    let data = [0u8, 0, 0, 0, 0, 0, 0, 255];
+
+    // Minimal v4 CMYK mAB profile (16-bit 2x2x2x2 CLUT -> D50 Lab).
+    let mut mab = b"mAB \0\0\0\0".to_vec();
+    mab.extend_from_slice(&[4, 3, 0, 0]);
+    mab.extend_from_slice(&[0u8; 20]);
+    let clut_off = mab.len() as u32;
+    mab[24..28].copy_from_slice(&clut_off.to_be_bytes());
+    mab.extend_from_slice(&[2, 2, 2, 2]);
+    mab.extend_from_slice(&[0u8; 12]);
+    mab.extend_from_slice(&[2, 0, 0, 0]);
+    for c in 0..2 {
+        for m in 0..2 {
+            for y in 0..2 {
+                for k in 0..2 {
+                    let l = if k == 0 && c == 0 && m == 0 && y == 0 {
+                        65535u16
+                    } else {
+                        0u16
+                    };
+                    mab.extend_from_slice(&l.to_be_bytes());
+                    mab.extend_from_slice(&32896u16.to_be_bytes());
+                    mab.extend_from_slice(&32896u16.to_be_bytes());
+                }
+            }
+        }
+    }
+    let mut icc = vec![0u8; 128];
+    icc[16..20].copy_from_slice(b"CMYK");
+    icc[20..24].copy_from_slice(b"Lab ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc.extend_from_slice(&1u32.to_be_bytes());
+    icc.extend_from_slice(b"A2B0");
+    icc.extend_from_slice(&144u32.to_be_bytes());
+    icc.extend_from_slice(&(mab.len() as u32).to_be_bytes());
+    icc.extend_from_slice(&mab);
+
+    // Build HEIF file manually with `colr` `prof` property attached.
+    let mut iloc = vec![0x44, 0x00];
+    iloc.extend_from_slice(&1u16.to_be_bytes());
+    iloc.extend_from_slice(&1u16.to_be_bytes());
+    iloc.extend_from_slice(&1u16.to_be_bytes());
+    iloc.extend_from_slice(&0u16.to_be_bytes());
+    iloc.extend_from_slice(&1u16.to_be_bytes());
+    iloc.extend_from_slice(&0u32.to_be_bytes());
+    iloc.extend_from_slice(&(data.len() as u32).to_be_bytes());
+
+    let mut colr_body = b"prof".to_vec();
+    colr_body.extend_from_slice(&icc);
+    let mut ipco = ispe(layout.width, layout.height);
+    ipco.extend(cmpd(&layout.types));
+    ipco.extend(uncc(&layout));
+    ipco.extend(bx(b"colr", &colr_body));
+    let mut ipma = 1u32.to_be_bytes().to_vec();
+    ipma.extend_from_slice(&1u16.to_be_bytes());
+    ipma.push(4);
+    ipma.extend_from_slice(&[1, 2, 3, 4]);
+
+    let mut hdlr = vec![0; 4];
+    hdlr.extend_from_slice(b"pict");
+    hdlr.extend_from_slice(&[0; 13]);
+    let mut iinf = 1u16.to_be_bytes().to_vec();
+    iinf.extend(infe(1, b"unci"));
+    let mut meta = full_box(b"hdlr", 0, 0, &hdlr);
+    meta.extend(full_box(b"pitm", 0, 0, &1u16.to_be_bytes()));
+    meta.extend(full_box(b"iloc", 1, 0, &iloc));
+    meta.extend(full_box(b"iinf", 0, 0, &iinf));
+    meta.extend(bx(
+        b"iprp",
+        &[bx(b"ipco", &ipco), full_box(b"ipma", 0, 0, &ipma)].concat(),
+    ));
+    meta.extend(bx(b"idat", &data));
+    let mut bytes = bx(b"ftyp", b"mif1\0\0\0\0mif1heic");
+    bytes.extend(full_box(b"meta", 0, 0, &meta));
+
+    let coded = heifer::decode(&bytes).unwrap();
+    assert_eq!(rgba(&coded, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(rgba(&coded, 1, 0), [0, 0, 0, 255]);
+
+    let srgb = heifer::decode_srgb(&bytes).unwrap();
+    assert!(!srgb.has_alpha);
+    let p0 = rgba(&srgb, 0, 0);
+    assert!(
+        p0[0] >= 253 && p0[1] >= 253 && p0[2] >= 253 && p0[3] == 255,
+        "{p0:?}"
+    );
+    assert_eq!(rgba(&srgb, 1, 0), [0, 0, 0, 255]);
+}
