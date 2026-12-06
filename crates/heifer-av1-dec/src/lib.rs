@@ -45,7 +45,7 @@ pub use sequence::SequenceHeader;
 pub use symbol::SymbolDecoder;
 #[doc(hidden)]
 pub use tile::Tile;
-pub use tile::{CodedFrame, frames};
+pub use tile::{CodedFrame, FrameParser, frames};
 
 /// Errors returned while reading an AV1 bitstream.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
