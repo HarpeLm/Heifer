@@ -2,14 +2,18 @@
 //! pixels a side, so no grid is needed), its alpha plane as a monochrome auxiliary `av01` item.
 
 use heifer_av1_enc::encoder::{
-    ChromaFormat, EncodedImage, EncoderConfig, Planes, encode_image as encode_av1,
+    ChromaFormat, EncodedImage, EncoderConfig, Planes, SpeedPreset, encode_image as encode_av1,
+    encode_sequence_frame as encode_av1_seq,
 };
 use heifer_isobmff::ItemId;
 use heifer_isobmff::boxes::Av1Config;
-use heifer_isobmff::writer::{Av1ImageSpec, HeifWriter};
+use heifer_isobmff::writer::{Av1ImageSpec, HeifWriter, SequenceTrack};
 
-use super::{COLOR, EncodeFormat, EncodeOptions, Source, ycbcr_planes};
-use crate::Error;
+use super::{
+    COLOR, COLOR_GBR, EncodeFormat, EncodeOptions, EncodeSpeed, SEQUENCE_TIMESCALE, Source,
+    gbr_planes, rgba_at, ycbcr_planes,
+};
+use crate::{Error, Image};
 
 impl EncodeOptions {
     /// AV1 quantizer index for the quality: 100 → 1, 80 → 51, 50 → 128, 0 → 255.
@@ -17,10 +21,18 @@ impl EncodeOptions {
         let q = u32::from(self.quality.min(100));
         ((100 - q) * 255).div_ceil(100).max(1) as u8
     }
+
+    fn av1_speed(&self) -> SpeedPreset {
+        match self.speed {
+            EncodeSpeed::Fast => SpeedPreset::Fast,
+            EncodeSpeed::Medium => SpeedPreset::Medium,
+            EncodeSpeed::Slow => SpeedPreset::Slow,
+        }
+    }
 }
 
-fn av1_config(picture: &EncodedImage) -> Av1Config {
-    Av1Config::new(
+fn av1_config(picture: &EncodedImage, chroma_format: ChromaFormat) -> Av1Config {
+    let mut cfg = Av1Config::new(
         picture.profile,
         picture.level_idx,
         picture.bit_depth,
@@ -28,7 +40,69 @@ fn av1_config(picture: &EncodedImage) -> Av1Config {
         picture.subsampling_x,
         picture.subsampling_y,
         picture.sequence_header.clone(),
-    )
+    );
+    if chroma_format == ChromaFormat::Yuv420 {
+        cfg.chroma_sample_position = 2;
+    }
+    cfg
+}
+
+fn chroma_and_q(format: EncodeFormat, options: &EncodeOptions) -> (bool, ChromaFormat, u8) {
+    let lossless = format == EncodeFormat::Lossless;
+    let chroma_format = match format {
+        EncodeFormat::Ycbcr420 => ChromaFormat::Yuv420,
+        EncodeFormat::Ycbcr422 => ChromaFormat::Yuv422,
+        EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Yuv444,
+    };
+    let q_index = if lossless { 0 } else { options.q_index() };
+    (lossless, chroma_format, q_index)
+}
+
+fn color_encoder_config(
+    chroma_format: ChromaFormat,
+    q_index: u8,
+    lossless: bool,
+    icc: Option<&[u8]>,
+    options: &EncodeOptions,
+    threads: usize,
+) -> EncoderConfig {
+    // Identity GBR matrix for lossless; otherwise BT.601 full range in sRGB (or ICC profile).
+    let colour = if lossless {
+        (1, 13, 0)
+    } else if icc.is_some() {
+        (2, 2, 6)
+    } else {
+        (1, 13, 6)
+    };
+    EncoderConfig::default()
+        .with_base_q_idx(q_index)
+        .with_full_range(true)
+        .with_colour(colour)
+        .with_chroma_format(chroma_format)
+        .with_speed(options.av1_speed())
+        .with_threads(threads)
+        // `ycbcr_planes` puts 4:2:0 chroma samples on the even luma rows and columns.
+        .with_chroma_sample_position(2)
+}
+
+fn alpha_encoder_config(
+    lossless: bool,
+    q_index: u8,
+    options: &EncodeOptions,
+    threads: usize,
+) -> EncoderConfig {
+    // Alpha edges are visible: code the alpha plane a little better (lossless when requested).
+    let alpha_q = if lossless {
+        0
+    } else {
+        q_index.saturating_sub(16).max(1)
+    };
+    EncoderConfig::default()
+        .with_base_q_idx(alpha_q)
+        .with_chroma_format(ChromaFormat::Monochrome)
+        .with_full_range(true)
+        .with_speed(options.av1_speed())
+        .with_threads(threads)
 }
 
 /// Encodes the pixels into `writer` as an AVIF image; returns the image's ID. `icc`, if given,
@@ -41,49 +115,46 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
     writer: &mut HeifWriter,
 ) -> Result<ItemId, Error> {
-    let chroma_format = match format {
-        EncodeFormat::Ycbcr420 => ChromaFormat::Yuv420,
-        EncodeFormat::Ycbcr444 => ChromaFormat::Yuv444,
-        _ => return Err(Error::Unsupported(format!("AVIF encoding in {format:?}"))),
-    };
+    let (lossless, chroma_format, q_index) = chroma_and_q(format, options);
     let (width, height) = (source.width, source.height);
     let (w, h) = (width as usize, height as usize);
     let at = |x: usize, y: usize| (source.pixel)(y * w + x);
     let bit_depth = source.bit_depth;
-    let (y, cb, cr) = ycbcr_planes(&at, w, h, bit_depth, format);
-    let q_index = options.q_index();
-    // BT.601 full range in sRGB, as the `nclx` says; with an ICC profile, its colour space.
-    let colour = if icc.is_some() { (2, 2, 6) } else { (1, 13, 6) };
-    let config = EncoderConfig::default()
-        .with_base_q_idx(q_index)
-        .with_full_range(true)
-        .with_colour(colour)
-        .with_chroma_format(chroma_format)
-        // `ycbcr_planes` puts 4:2:0 chroma samples on the even luma rows and columns.
-        .with_chroma_sample_position(2);
+    let (y, cb, cr) = if lossless {
+        gbr_planes(&at, w, h)
+    } else {
+        ycbcr_planes(&at, w, h, bit_depth, format)
+    };
+    let config = color_encoder_config(
+        chroma_format,
+        q_index,
+        lossless,
+        icc,
+        options,
+        options.threads(),
+    );
     let planes = Planes {
         y: &y,
         chroma: Some((&cb, &cr)),
         bit_depth,
     };
     let picture = encode_av1(width, height, planes, &config)?;
-    let mut av1c = av1_config(&picture);
-    if chroma_format == ChromaFormat::Yuv420 {
-        av1c.chroma_sample_position = 2;
-    }
-    let mut spec = Av1ImageSpec::new(width, height, av1c, &picture.data);
-    spec.color = icc.is_none().then_some(COLOR);
+    let mut spec = Av1ImageSpec::new(
+        width,
+        height,
+        av1_config(&picture, chroma_format),
+        &picture.data,
+    );
+    spec.color = icc
+        .is_none()
+        .then_some(if lossless { COLOR_GBR } else { COLOR });
     let image = writer.add_av1_image(&spec);
     if let Some(icc) = icc {
         writer.add_icc_profile(image, icc);
     }
     if has_alpha {
         let a: Vec<u16> = (0..w * h).map(|i| (source.pixel)(i)[3]).collect();
-        // Alpha edges are visible: code the alpha plane a little better.
-        let config = EncoderConfig::default()
-            .with_base_q_idx(q_index.saturating_sub(16).max(1))
-            .with_chroma_format(ChromaFormat::Monochrome)
-            .with_full_range(true);
+        let config = alpha_encoder_config(lossless, q_index, options, options.threads());
         let planes = Planes {
             y: &a,
             chroma: None,
@@ -92,8 +163,178 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         let alpha = encode_av1(width, height, planes, &config)?;
         writer.add_av1_alpha(
             image,
-            &Av1ImageSpec::new(width, height, av1_config(&alpha), &alpha.data),
+            &Av1ImageSpec::new(
+                width,
+                height,
+                av1_config(&alpha, ChromaFormat::Monochrome),
+                &alpha.data,
+            ),
         );
     }
     Ok(image)
+}
+
+/// Encodes a hidden monochrome 8-bit image (e.g. an HDR gain map) into `writer` as AV1.
+pub(super) fn encode_monochrome(
+    writer: &mut HeifWriter,
+    width: u32,
+    height: u32,
+    map: &[u8],
+    options: &EncodeOptions,
+) -> Result<ItemId, Error> {
+    let y: Vec<u16> = map.iter().copied().map(u16::from).collect();
+    let config = EncoderConfig::default()
+        .with_base_q_idx(options.q_index())
+        .with_chroma_format(ChromaFormat::Monochrome)
+        .with_full_range(true)
+        .with_speed(options.av1_speed())
+        .with_threads(options.threads());
+    let planes = Planes {
+        y: &y,
+        chroma: None,
+        bit_depth: 8,
+    };
+    let picture = encode_av1(width, height, planes, &config)?;
+    let mut spec = Av1ImageSpec::new(
+        width,
+        height,
+        av1_config(&picture, ChromaFormat::Monochrome),
+        &picture.data,
+    );
+    spec.hidden = true;
+    Ok(writer.add_av1_image(&spec))
+}
+
+/// Encodes `frames` into a `SequenceTrack` (`av01`) and attaches it (with optional alpha) to
+/// `writer`, whose primary still item has already been added.
+pub(super) fn encode_sequence(
+    mut writer: HeifWriter,
+    frames: &[Image],
+    durations: &[f64],
+    bit_depth: u8,
+    has_alpha: bool,
+    src_max: u32,
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, Error> {
+    let (width, height) = (frames[0].width, frames[0].height);
+    let (w, h) = (width as usize, height as usize);
+    let (lossless, chroma_format, q_index) = chroma_and_q(options.format, options);
+    let threads = options.threads().clamp(1, frames.len().max(1));
+    let inner_threads = if threads > 1 && frames.len() > 1 {
+        1
+    } else {
+        options.threads()
+    };
+    let color_cfg = color_encoder_config(
+        chroma_format,
+        q_index,
+        lossless,
+        None,
+        options,
+        inner_threads,
+    );
+    let alpha_cfg = alpha_encoder_config(lossless, q_index, options, inner_threads);
+    let target_max = (1u32 << bit_depth) - 1;
+    let scale = |v: u16| ((u32::from(v) * target_max + src_max / 2) / src_max) as u16;
+    let pixel_at = |frame: &Image, i: usize| {
+        let p = rgba_at(frame, i);
+        let a = if frame.has_alpha {
+            scale(p[3])
+        } else {
+            target_max as u16
+        };
+        [scale(p[0]), scale(p[1]), scale(p[2]), a]
+    };
+
+    type CodedPair = (EncodedImage, Option<EncodedImage>);
+    let encode_frame = |frame: &Image| -> Result<CodedPair, Error> {
+        let at = |x: usize, y: usize| pixel_at(frame, y * w + x);
+        let (y, cb, cr) = if lossless {
+            gbr_planes(&at, w, h)
+        } else {
+            ycbcr_planes(&at, w, h, bit_depth, options.format)
+        };
+        let color = encode_av1_seq(
+            width,
+            height,
+            Planes {
+                y: &y,
+                chroma: Some((&cb, &cr)),
+                bit_depth,
+            },
+            &color_cfg,
+        )?;
+        let alpha = if has_alpha {
+            let a: Vec<u16> = (0..w * h).map(|i| pixel_at(frame, i)[3]).collect();
+            Some(encode_av1_seq(
+                width,
+                height,
+                Planes {
+                    y: &a,
+                    chroma: None,
+                    bit_depth,
+                },
+                &alpha_cfg,
+            )?)
+        } else {
+            None
+        };
+        Ok((color, alpha))
+    };
+
+    let coded: Vec<Result<CodedPair, Error>> = if threads <= 1 || frames.len() <= 1 {
+        frames.iter().map(encode_frame).collect()
+    } else {
+        let per_thread = frames.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = frames
+                .chunks(per_thread)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().map(encode_frame).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("encoding thread panicked"))
+                .collect()
+        })
+    };
+    let coded = coded.into_iter().collect::<Result<Vec<_>, _>>()?;
+
+    let build_track = |imgs: Vec<EncodedImage>,
+                       fmt: ChromaFormat|
+     -> Result<SequenceTrack, Error> {
+        let first_hdr = &imgs[0].sequence_header;
+        if imgs.iter().any(|img| &img.sequence_header != first_hdr) {
+            return Err(Error::Invalid(
+                "frames coded with different sequence headers",
+            ));
+        }
+        let mut track =
+            SequenceTrack::new_av1(width, height, SEQUENCE_TIMESCALE, av1_config(&imgs[0], fmt));
+        for (img, &duration) in imgs.iter().zip(durations) {
+            let ticks = (duration * f64::from(SEQUENCE_TIMESCALE))
+                .round()
+                .min(f64::from(u32::MAX)) as u32;
+            track.add_av1_sample(&img.frame_data, ticks, true);
+        }
+        Ok(track)
+    };
+
+    let mut track = build_track(
+        coded.iter().map(|(c, _)| c.clone()).collect(),
+        chroma_format,
+    )?;
+    if has_alpha {
+        let alpha_track = build_track(
+            coded
+                .into_iter()
+                .map(|(_, a)| a.expect("alpha coded for every frame"))
+                .collect(),
+            ChromaFormat::Monochrome,
+        )?;
+        track.set_alpha(alpha_track);
+    }
+    writer.set_sequence(track);
+    Ok(writer.finish())
 }
