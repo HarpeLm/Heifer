@@ -8,6 +8,7 @@ use heifer_av1_dec::predict::Plane;
 use crate::Error;
 use crate::filters;
 use crate::headers::{FrameParams, Sequence, Tiling, frame_obu, level_idx};
+use crate::inter::{NONE, REF_UNWRITTEN, RefBuffer};
 use crate::tile::{AnalyzedTile, EmitState, FrameState, TileEncoder, emit_tile};
 use crate::transform::Forward;
 
@@ -199,6 +200,8 @@ pub struct EncodedImage {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// Whether this coded frame is a keyframe (sync sample / `KEY_FRAME`).
+    pub is_keyframe: bool,
     /// The decoded picture: Y, then U and V, as [`Planes`] lays them out.
     #[cfg(test)]
     pub(crate) reconstruction: Vec<Vec<u16>>,
@@ -212,7 +215,7 @@ pub fn encode_image(
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
     let tiles = auto_tiles(width, height, config);
-    encode_internal(width, height, planes, config, tiles, true)
+    encode_internal(width, height, planes, config, tiles, true, None).map(|(img, _)| img)
 }
 
 /// Encodes one frame of an AV1 image sequence as a shown keyframe with a non-still sequence
@@ -224,7 +227,77 @@ pub fn encode_sequence_frame(
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
     let tiles = auto_tiles(width, height, config);
-    encode_internal(width, height, planes, config, tiles, false)
+    encode_internal(width, height, planes, config, tiles, false, None).map(|(img, _)| img)
+}
+
+/// Stateful AV1 video/image-sequence encoder supporting intra keyframes and single-reference P-frames.
+pub struct SequenceEncoder {
+    width: u32,
+    height: u32,
+    config: EncoderConfig,
+    keyframe_interval: usize,
+    frame_index: usize,
+    ref_frame: Option<Arc<RefBuffer>>,
+}
+
+impl SequenceEncoder {
+    /// Creates a sequence encoder for `width × height` frames with default keyframe interval (30).
+    pub fn new(width: u32, height: u32, config: EncoderConfig) -> Self {
+        Self {
+            width,
+            height,
+            config,
+            keyframe_interval: 30,
+            frame_index: 0,
+            ref_frame: None,
+        }
+    }
+
+    /// Sets the number of frames per GOP (`1` = intra-only keyframes; `0` is treated as `1`).
+    #[must_use]
+    pub fn with_keyframe_interval(mut self, interval: usize) -> Self {
+        self.keyframe_interval = interval.max(1);
+        self
+    }
+
+    /// Encodes the next frame in presentation order (keyframe every `keyframe_interval`, else P-frame).
+    pub fn encode_frame(&mut self, planes: Planes<'_>) -> Result<EncodedImage, Error> {
+        let tiles = auto_tiles(self.width, self.height, &self.config);
+        self.encode_frame_with_tiles(planes, tiles)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_frame_tiled(
+        &mut self,
+        planes: Planes<'_>,
+        tiles: usize,
+    ) -> Result<EncodedImage, Error> {
+        self.encode_frame_with_tiles(planes, tiles)
+    }
+
+    fn encode_frame_with_tiles(
+        &mut self,
+        planes: Planes<'_>,
+        tiles: usize,
+    ) -> Result<EncodedImage, Error> {
+        let use_ref = if self.frame_index.is_multiple_of(self.keyframe_interval) {
+            None
+        } else {
+            self.ref_frame.clone()
+        };
+        let (img, next_ref) = encode_internal(
+            self.width,
+            self.height,
+            planes,
+            &self.config,
+            tiles,
+            false,
+            use_ref,
+        )?;
+        self.ref_frame = Some(Arc::new(next_ref));
+        self.frame_index += 1;
+        Ok(img)
+    }
 }
 
 fn auto_tiles(width: u32, height: u32, config: &EncoderConfig) -> usize {
@@ -234,7 +307,12 @@ fn auto_tiles(width: u32, height: u32, config: &EncoderConfig) -> usize {
     } else {
         let max_cols = (width as usize / 256).max(1);
         let max_rows = (height as usize / 256).max(1);
-        threads.min(max_cols * max_rows).max(1)
+        let target = if threads >= 4 && (width >= 1024 || height >= 1024) {
+            (threads * 2).min(32)
+        } else {
+            threads
+        };
+        target.min(max_cols * max_rows).max(1)
     }
 }
 
@@ -247,7 +325,7 @@ pub(crate) fn encode_tiled(
     config: &EncoderConfig,
     tiles: usize,
 ) -> Result<EncodedImage, Error> {
-    encode_internal(width, height, planes, config, tiles, true)
+    encode_internal(width, height, planes, config, tiles, true, None).map(|(img, _)| img)
 }
 
 fn encode_internal(
@@ -257,7 +335,8 @@ fn encode_internal(
     config: &EncoderConfig,
     tiles: usize,
     still_picture: bool,
-) -> Result<EncodedImage, Error> {
+    ref_frame: Option<Arc<RefBuffer>>,
+) -> Result<(EncodedImage, RefBuffer), Error> {
     if width == 0 || height == 0 || width > 65536 || height > 65536 {
         return Err(Error::InvalidInput("picture size must be 1 to 65536"));
     }
@@ -300,11 +379,13 @@ fn encode_internal(
     }
     let base_q_idx = config.base_q_idx;
     let lossless = base_q_idx == 0;
+    let is_inter_frame = !still_picture && ref_frame.is_some();
     let enable_cdef = !lossless;
     let enable_restoration = !lossless && config.speed == SpeedPreset::Slow;
-    let tx_mode_select =
-        !lossless && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
-    let reduced_tx_set = config.speed != SpeedPreset::Slow;
+    let tx_mode_select = !lossless
+        && !is_inter_frame
+        && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+    let reduced_tx_set = config.speed != SpeedPreset::Slow || is_inter_frame;
     let enable_filter_intra = config.speed == SpeedPreset::Slow;
     let seq = Sequence {
         profile: config.chroma_format.profile(bit_depth),
@@ -355,6 +436,7 @@ fn encode_internal(
         .collect();
     let source: Arc<[Plane]> = Arc::from(source_planes);
     let threads = config.effective_threads();
+    let mi_len = mi_stride * rows;
     let mut f = FrameState {
         mi_rows,
         mi_cols,
@@ -373,14 +455,19 @@ fn encode_internal(
         edge_filter: seq.enable_intra_edge_filter,
         filter_intra: seq.enable_filter_intra,
         speed: config.speed,
+        is_inter_frame,
+        ref_frame: ref_frame.clone(),
         source: Arc::clone(&source),
         planes: (0..inputs.len()).map(plane).collect(),
-        mi_sizes: vec![0; mi_stride * rows],
-        y_modes: vec![0; mi_stride * rows],
-        uv_modes: vec![0; mi_stride * rows],
-        skips: vec![false; mi_stride * rows],
-        tx_sizes: vec![0; mi_stride * rows],
-        lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_stride * rows]),
+        mi_sizes: vec![0; mi_len],
+        y_modes: vec![0; mi_len],
+        uv_modes: vec![0; mi_len],
+        skips: vec![false; mi_len],
+        is_inters: vec![false; if is_inter_frame { mi_len } else { 0 }],
+        ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { mi_len } else { 0 }],
+        mvs: vec![[[0; 2]; 2]; if is_inter_frame { mi_len } else { 0 }],
+        tx_sizes: vec![0; mi_len],
+        lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_len]),
     };
     let tiling = Tiling::new(mi_cols, mi_rows, tiles);
     let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
@@ -446,12 +533,17 @@ fn encode_internal(
                 edge_filter: seq.enable_intra_edge_filter,
                 filter_intra: seq.enable_filter_intra,
                 speed: config.speed,
+                is_inter_frame,
+                ref_frame: ref_frame.clone(),
                 source: Arc::clone(&source),
                 planes: t_planes,
                 mi_sizes: vec![0; t_len],
                 y_modes: vec![0; t_len],
                 uv_modes: vec![0; t_len],
                 skips: vec![false; t_len],
+                is_inters: vec![false; if is_inter_frame { t_len } else { 0 }],
+                ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { t_len } else { 0 }],
+                mvs: vec![[[0; 2]; 2]; if is_inter_frame { t_len } else { 0 }],
                 tx_sizes: vec![0; t_len],
                 lf_tx_sizes: std::array::from_fn(|_| vec![0; t_len]),
             };
@@ -498,6 +590,11 @@ fn encode_internal(
                 f.y_modes[di..][..mc].copy_from_slice(&tf.y_modes[si..][..mc]);
                 f.uv_modes[di..][..mc].copy_from_slice(&tf.uv_modes[si..][..mc]);
                 f.skips[di..][..mc].copy_from_slice(&tf.skips[si..][..mc]);
+                if is_inter_frame {
+                    f.is_inters[di..][..mc].copy_from_slice(&tf.is_inters[si..][..mc]);
+                    f.ref_frames[di..][..mc].copy_from_slice(&tf.ref_frames[si..][..mc]);
+                    f.mvs[di..][..mc].copy_from_slice(&tf.mvs[si..][..mc]);
+                }
                 f.tx_sizes[di..][..mc].copy_from_slice(&tf.tx_sizes[si..][..mc]);
             }
             out.push(analyzed);
@@ -505,12 +602,18 @@ fn encode_internal(
         out
     };
 
+    let inter_skip = if is_inter_frame {
+        Some((&f.skips[..], &f.is_inters[..], &f.mi_sizes[..]))
+    } else {
+        None
+    };
     let filter_res = if !lossless {
         filters::optimize_and_apply(
             &f.source,
             &mut f.planes,
             &f.lf_tx_sizes,
             &f.skips,
+            inter_skip,
             mi_rows,
             mi_cols,
             mi_stride,
@@ -593,6 +696,7 @@ fn encode_internal(
     };
 
     let params = FrameParams {
+        is_inter_frame,
         base_q_idx,
         loop_filter: filter_res.loop_filter,
         loop_filter_sharpness: filter_res.loop_filter_sharpness,
@@ -606,6 +710,7 @@ fn encode_internal(
     let mut data = Vec::with_capacity(sequence_header.len() + frame_data.len());
     data.extend_from_slice(&sequence_header);
     data.extend_from_slice(&frame_data);
+    let next_ref = RefBuffer::from_planes(&f.planes, w, h, sx, sy, u32::from(bit_depth));
     #[cfg(test)]
     let reconstruction = f
         .planes
@@ -617,21 +722,25 @@ fn encode_internal(
                 .collect()
         })
         .collect();
-    Ok(EncodedImage {
-        sequence_header,
-        frame_data,
-        data,
-        profile: seq.profile,
-        level_idx: seq.level_idx,
-        bit_depth,
-        monochrome,
-        subsampling_x: sub_x,
-        subsampling_y: sub_y,
-        width,
-        height,
-        #[cfg(test)]
-        reconstruction,
-    })
+    Ok((
+        EncodedImage {
+            sequence_header,
+            frame_data,
+            data,
+            profile: seq.profile,
+            level_idx: seq.level_idx,
+            bit_depth,
+            monochrome,
+            subsampling_x: sub_x,
+            subsampling_y: sub_y,
+            width,
+            height,
+            is_keyframe: !is_inter_frame,
+            #[cfg(test)]
+            reconstruction,
+        },
+        next_ref,
+    ))
 }
 
 #[cfg(test)]
@@ -795,5 +904,122 @@ mod tests {
         assert_eq!(frames1.len(), 1);
         let p1 = dec.decode(&frames1[0]).unwrap().unwrap();
         assert_eq!(p1.planes, f1.reconstruction);
+    }
+
+    #[test]
+    fn inter_sequence_matches_decoder_bit_exact() {
+        use ChromaFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
+        let cases = [
+            (
+                64usize,
+                48usize,
+                8u8,
+                Yuv420,
+                60u8,
+                SpeedPreset::Fast,
+                1usize,
+                1usize,
+            ),
+            (72, 54, 8, Yuv420, 50, SpeedPreset::Medium, 1, 1),
+            (64, 48, 8, Yuv422, 55, SpeedPreset::Medium, 1, 1),
+            (64, 48, 8, Yuv444, 65, SpeedPreset::Slow, 1, 1),
+            (48, 48, 8, Monochrome, 70, SpeedPreset::Medium, 1, 1),
+            (64, 48, 10, Yuv420, 50, SpeedPreset::Medium, 1, 1),
+            (48, 32, 8, Yuv444, 0, SpeedPreset::Fast, 1, 1), // lossless 4:4:4 P-frames
+            (544, 300, 8, Yuv420, 60, SpeedPreset::Fast, 4, 2), // multi-tile + multi-thread P-frames
+        ];
+        for &(w, h, bit_depth, format, q, speed, tiles, threads) in &cases {
+            let monochrome = format == Monochrome;
+            let (cw, ch) = match format {
+                Yuv444 => (w, h),
+                Yuv422 => (w.div_ceil(2), h),
+                Yuv420 | Monochrome => (w.div_ceil(2), h.div_ceil(2)),
+            };
+            let shift = bit_depth - 8;
+            let make_frame = |t: usize| {
+                let is_scene_cut = t == 3;
+                let (pan_x, pan_y) = if t == 2 { (4, 2) } else { (0, 0) };
+                let mut y = vec![0u16; w * h];
+                let mut u = vec![0u16; cw * ch];
+                let mut v = vec![0u16; cw * ch];
+                for row in 0..h {
+                    for col in 0..w {
+                        let px = col + pan_x;
+                        let py = row + pan_y;
+                        let base = if is_scene_cut {
+                            200u16.saturating_sub(((row * 5 + col * 3) % 180) as u16)
+                        } else {
+                            let sq = if col.abs_diff(16 + t * 4) < 8 && row.abs_diff(16 + t * 2) < 8
+                            {
+                                190
+                            } else {
+                                40 + ((px * 3 + py * 2) % 120)
+                            };
+                            sq as u16
+                        };
+                        y[row * w + col] = base << shift;
+                    }
+                }
+                for row in 0..ch {
+                    for col in 0..cw {
+                        let cval = if is_scene_cut {
+                            160
+                        } else {
+                            100 + (((col + pan_x / 2) + (row + pan_y / 2)) % 40)
+                        };
+                        u[row * cw + col] = (cval as u16) << shift;
+                        v[row * cw + col] = ((240 - cval) as u16) << shift;
+                    }
+                }
+                (y, u, v)
+            };
+
+            let cfg = EncoderConfig::default()
+                .with_base_q_idx(q)
+                .with_chroma_format(format)
+                .with_speed(speed)
+                .with_threads(threads);
+            let mut seq_enc =
+                SequenceEncoder::new(w as u32, h as u32, cfg).with_keyframe_interval(10);
+            let mut dec = heifer_av1_dec::Decoder::new().with_max_pixels(u64::MAX);
+            let mut parser: Option<heifer_av1_dec::FrameParser> = None;
+            let mut coded_frames: Vec<EncodedImage> = Vec::new();
+            for t in 0..4usize {
+                let (y, u, v) = make_frame(t);
+                let planes = Planes {
+                    y: &y,
+                    chroma: (!monochrome).then_some((&u[..], &v[..])),
+                    bit_depth,
+                };
+                let enc = seq_enc.encode_frame_tiled(planes, tiles).unwrap();
+                assert_eq!(enc.is_keyframe, t == 0, "frame {t} keyframe flag");
+                if t == 0 {
+                    parser = Some(
+                        heifer_av1_dec::FrameParser::from_config(&enc.sequence_header).unwrap(),
+                    );
+                } else {
+                    assert_eq!(enc.sequence_header, coded_frames[0].sequence_header);
+                }
+                let parsed = parser.as_mut().unwrap().parse(&enc.frame_data).unwrap();
+                assert_eq!(parsed.len(), 1);
+                let pic = dec.decode(&parsed[0]).unwrap().unwrap();
+                assert_eq!(
+                    pic.planes, enc.reconstruction,
+                    "bit-exact mismatch at frame {t} ({w}x{h} {bit_depth}b {format:?} q={q} {speed:?})"
+                );
+                if q == 0 {
+                    assert_eq!(pic.planes[0], y);
+                }
+                coded_frames.push(enc);
+            }
+
+            // Static/panning P-frame (frame 1) must be meaningfully smaller than the keyframe (frame 0).
+            assert!(
+                coded_frames[1].frame_data.len() < coded_frames[0].frame_data.len(),
+                "{w}x{h} {format:?} q={q}: P-frame ({}) not smaller than keyframe ({})",
+                coded_frames[1].frame_data.len(),
+                coded_frames[0].frame_data.len(),
+            );
+        }
     }
 }
