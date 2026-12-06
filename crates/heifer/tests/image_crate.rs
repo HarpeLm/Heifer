@@ -446,3 +446,67 @@ fn decoder_8bit_and_16bit_pixel_parity() {
     let hook10 = image::load_from_memory(&heic10_rgb).unwrap();
     assert_eq!(hook10.to_rgb16().into_raw(), img10.to_rgb16().into_raw());
 }
+
+#[cfg(all(feature = "avif", feature = "avif-encoder"))]
+#[test]
+fn avif_encoder_and_avis_animation_work_through_image_crate() {
+    use heifer::image_crate::{HeifDecoder, HeifEncoder, HeifSequenceDecoder};
+    use heifer::{EncodeCodec, EncodeOptions, EncodeSpeed, Image};
+    use image::{AnimationDecoder, ImageDecoder};
+
+    let rgba = gradient(48, 36);
+    let mut avif8 = Vec::new();
+    DynamicImage::ImageRgba8(rgba.clone())
+        .write_with_encoder(HeifEncoder::with_options(
+            &mut avif8,
+            EncodeOptions::new()
+                .with_codec(EncodeCodec::Av1)
+                .with_speed(EncodeSpeed::Fast)
+                .with_quality(85),
+        ))
+        .unwrap();
+    let dec8 = HeifDecoder::new(&avif8[..]).unwrap();
+    assert_eq!(dec8.color_type(), ColorType::Rgba8);
+    let out8 = DynamicImage::from_decoder(dec8).unwrap().to_rgba8();
+    let max_err = rgba
+        .as_raw()
+        .iter()
+        .zip(out8.as_raw())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap();
+    assert!(max_err < 35, "max_err={max_err}");
+
+    let rgba16 = DynamicImage::ImageRgba8(rgba).to_rgba16();
+    let mut avif12 = Vec::new();
+    DynamicImage::ImageRgba16(rgba16)
+        .write_with_encoder(HeifEncoder::with_options(
+            &mut avif12,
+            EncodeOptions::new()
+                .with_codec(EncodeCodec::Av1)
+                .with_speed(EncodeSpeed::Fast)
+                .with_quality(90),
+        ))
+        .unwrap();
+    let info12 = heifer::read_info(&avif12).unwrap();
+    assert_eq!(info12.bit_depth, 12);
+    let dec12 = HeifDecoder::new(&avif12[..]).unwrap();
+    assert_eq!(dec12.color_type(), ColorType::Rgba16);
+
+    let f0 = Image::filled(32, 24, 8, [20, 60, 180, 255]);
+    let f1 = Image::filled(32, 24, 8, [180, 60, 20, 255]);
+    let avis = heifer::encode_sequence(
+        &[f0, f1],
+        &[0.08, 0.12],
+        &EncodeOptions::new()
+            .with_codec(EncodeCodec::Av1)
+            .with_speed(EncodeSpeed::Fast),
+    )
+    .unwrap();
+    let seq_dec = HeifSequenceDecoder::new(std::io::Cursor::new(&avis)).unwrap();
+    assert_eq!(seq_dec.len(), 2);
+    let anim = seq_dec.into_frames().collect_frames().unwrap();
+    assert_eq!(anim.len(), 2);
+    assert_eq!(anim[0].delay().numer_denom_ms(), (80, 1));
+    assert_eq!(anim[1].delay().numer_denom_ms(), (120, 1));
+}
