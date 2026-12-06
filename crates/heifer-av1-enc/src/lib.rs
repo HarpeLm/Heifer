@@ -22,6 +22,7 @@ mod bits;
 pub mod encoder;
 mod filters;
 mod headers;
+mod inter;
 mod symbol;
 mod tile;
 mod transform;
