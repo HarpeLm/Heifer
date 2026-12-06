@@ -246,6 +246,7 @@ impl LrParams {
 /// The frame-level coding choices.
 #[derive(Debug, Clone)]
 pub(crate) struct FrameParams {
+    pub(crate) is_inter_frame: bool,
     pub(crate) base_q_idx: u8,
     /// `loop_filter_level[0..4]`.
     pub(crate) loop_filter: [u8; 4],
@@ -256,28 +257,45 @@ pub(crate) struct FrameParams {
     pub(crate) reduced_tx_set: bool,
 }
 
-/// `frame_obu()`: the frame header of a key frame, then its tiles in one tile group.
+/// `frame_obu()`: the frame header of a key or inter frame, then its tiles in one tile group.
 pub(crate) fn frame_obu(
     seq: &Sequence,
     tiling: &Tiling,
     params: &FrameParams,
     tiles: &[Vec<u8>],
 ) -> Vec<u8> {
+    let inter = !seq.still_picture && params.is_inter_frame;
     let mut w = BitWriter::new();
     if !seq.still_picture {
         w.bit(false); // show_existing_frame
-        w.f(2, 0); // frame_type = KEY_FRAME
+        w.f(2, u32::from(inter)); // frame_type: KEY_FRAME (0) or INTER_FRAME (1)
         w.bit(true); // show_frame
-        // error_resilient_mode is implicitly true for KEY_FRAME with show_frame == true
+        if inter {
+            w.bit(false); // error_resilient_mode
+        }
+        // For KEY_FRAME with show_frame == true, error_resilient_mode is implicitly true.
     }
     w.bit(false); // disable_cdf_update
     w.bit(false); // allow_screen_content_tools
     if !seq.still_picture {
         w.bit(false); // frame_size_override_flag
     }
+    if inter {
+        w.f(3, 7); // primary_ref_frame = PRIMARY_REF_NONE (7)
+        w.f(8, 0xFF); // refresh_frame_flags = ALL_FRAMES
+        for _ in 0..7 {
+            w.f(3, 0); // ref_frame_idx[0..7] = 0 (last key/P frame refreshed slot 0..7)
+        }
+    }
     w.bit(false); // render_and_frame_size_different
+    if inter {
+        w.bit(false); // allow_high_precision_mv = false (quarter-pel even MVs)
+        w.bit(false); // is_filter_switchable = false
+        w.f(2, 0); // interpolation_filter = EIGHTTAP_REGULAR
+        w.bit(false); // is_motion_mode_switchable = false (SIMPLE only)
+    }
     if !seq.still_picture {
-        w.bit(false); // disable_frame_end_update_cdf
+        w.bit(inter); // disable_frame_end_update_cdf (true on inter: each frame uses primary_ref_frame=NONE)
     }
     tiling.write(&mut w);
     // quantization_params()
@@ -347,7 +365,16 @@ pub(crate) fn frame_obu(
 
         w.bit(params.tx_mode_select);
     }
+    if inter {
+        w.bit(false); // reference_select = false (single-ref only)
+    }
     w.bit(params.reduced_tx_set);
+    if inter {
+        // global_motion_params(): is_global = 0 (IDENTITY) for slots 1..=7
+        for _ in 1..8 {
+            w.bit(false);
+        }
+    }
     w.byte_align();
     // tile_group_obu()
     if tiles.len() > 1 {
