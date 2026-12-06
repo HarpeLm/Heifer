@@ -60,7 +60,41 @@ pub(crate) fn decode_frame(
         }
     }
     let (picture, frame) = shown.ok_or(heifer_av1_dec::Error::Invalid("no frame shown"))?;
-    let color = &frame.sequence.color;
+    Ok(picture_to_frame(picture, &frame.sequence))
+}
+
+/// Decodes one `.avis` sample into `decoder`, keeping `parser`'s sequence and reference headers
+/// across samples, and returning the last shown picture if any.
+pub(crate) fn decode_sample(
+    decoder: &mut heifer_av1_dec::Decoder,
+    parser: &mut heifer_av1_dec::FrameParser,
+    data: &[u8],
+    max_pixels: u64,
+) -> Result<Option<Frame>, Error> {
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit"));
+    }
+    let frames = parser.parse(data)?;
+    if frames.len() > 32 {
+        return Err(Error::Invalid("AV1 sample with more than 32 frames"));
+    }
+    let mut shown = None;
+    for frame in &frames {
+        check_size(
+            frame.header.upscaled_width,
+            frame.header.frame_height,
+            max_pixels,
+        )?;
+        if let Some(picture) = decoder.decode(frame)? {
+            shown = Some(picture_to_frame(picture, &frame.sequence));
+        }
+    }
+    Ok(shown)
+}
+
+/// Converts a decoded AV1 `Picture` and its sequence header into the crate's YUV `Frame`.
+pub(crate) fn picture_to_frame(picture: heifer_av1_dec::Picture, seq: &SequenceHeader) -> Frame {
+    let color = &seq.color;
     let chroma_format = match (
         picture.planes.len(),
         color.subsampling_x,
@@ -82,7 +116,7 @@ pub(crate) fn decode_frame(
     };
     let mut planes = picture.planes.into_iter();
     let mut next = || planes.next().unwrap_or_default();
-    Ok(Frame {
+    Frame {
         widths: [w, cw, cw],
         heights: [h, ch, ch],
         planes: [next(), next(), next()],
@@ -90,7 +124,7 @@ pub(crate) fn decode_frame(
         chroma_format,
         full_range: color.full_range,
         matrix_coeffs: color.matrix_coefficients,
-    })
+    }
 }
 
 /// Returns `(max_frame_width, max_frame_height, bit_depth)` from the first `SequenceHeader`
