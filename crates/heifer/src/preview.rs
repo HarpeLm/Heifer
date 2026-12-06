@@ -16,9 +16,9 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
-    Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample, check_size,
-    decode_item_with, decode_plain_tile, fusable_grid_transforms, is_plain_coded_image, item_info,
-    to_srgb_with_options,
+    DecodeControl, Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample,
+    check_size, decode_item_controlled, decode_plain_tile, fusable_grid_transforms,
+    is_plain_coded_image, item_info, to_srgb_with_options,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -100,14 +100,29 @@ impl PreviewOptions {
 /// items or grids with alpha, the image is decoded under `options.decode` and downscaled.
 pub fn decode_preview_rgba8(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
     let file = HeifFile::parse(bytes)?;
-    decode_preview_from_file(&file, file.primary_id, options)
+    decode_preview_from_file_controlled(&file, file.primary_id, options, None)
 }
 
-pub(crate) fn decode_preview_from_file(
+/// Like [`decode_preview_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_preview_rgba8_with_control(
+    bytes: &[u8],
+    options: &PreviewOptions,
+    control: &DecodeControl,
+) -> Result<Image<u8>, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_preview_from_file_controlled(&file, file.primary_id, options, Some(control))
+}
+
+pub(crate) fn decode_preview_from_file_controlled(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &PreviewOptions,
+    control: Option<&DecodeControl>,
 ) -> Result<Image<u8>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let info = item_info(file, id)?;
     let (dst_w, dst_h) = fit_dimensions(
         info.width,
@@ -118,12 +133,12 @@ pub(crate) fn decode_preview_from_file(
     check_size(dst_w, dst_h, options.decode.max_pixels_for::<u8>())?;
 
     if !info.has_alpha {
-        if let Some(preview) = try_decode_grid_preview(file, id, dst_w, dst_h, options)? {
+        if let Some(preview) = try_decode_grid_preview(file, id, dst_w, dst_h, options, control)? {
             return finish_preview(file, id, preview, options);
         }
     }
 
-    let decoded: Image<u8> = decode_item_with(file, id, 0, &options.decode)?;
+    let decoded: Image<u8> = decode_item_controlled(file, id, 0, &options.decode, control)?;
     let (final_w, final_h) = fit_dimensions(
         decoded.width,
         decoded.height,
@@ -268,6 +283,7 @@ fn try_decode_grid_preview(
     dst_w: u32,
     dst_h: u32,
     options: &PreviewOptions,
+    control: Option<&DecodeControl>,
 ) -> Result<Option<Image<u8>>, Error> {
     let item = file.item(id)?;
     if item.item_type != FourCC(*b"grid") {
@@ -359,9 +375,13 @@ fn try_decode_grid_preview(
     let mut accum = Accums::new(out_w, out_h, dst_w, dst_h);
     let threads = options.decode.threads();
 
-    if threads <= 1 || visible.len() <= 1 {
+    let total = visible.len();
+    if threads <= 1 || total <= 1 {
         let mut ws = GridWorkspace::<u8>::default();
-        for work in &visible {
+        for (done, work) in visible.iter().enumerate() {
+            if let Some(c) = control {
+                c.check()?;
+            }
             let (view, params) = decode_plain_tile(
                 file,
                 work.tile_id,
@@ -405,9 +425,12 @@ fn try_decode_grid_preview(
                 xform,
                 a,
             ));
+            if let Some(c) = control {
+                c.report(done + 1, total);
+            }
         }
     } else {
-        let worker_count = threads.min(visible.len());
+        let worker_count = threads.min(total);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let (tx, rx) = mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), Error>>(worker_count);
@@ -421,6 +444,13 @@ fn try_decode_grid_preview(
                 scope.spawn(move || {
                     let mut ws = GridWorkspace::<u8>::default();
                     loop {
+                        if let Some(c) = control
+                            && c.is_cancelled()
+                        {
+                            failed_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(Error::Cancelled));
+                            break;
+                        }
                         if failed_ref.load(Ordering::Relaxed) {
                             break;
                         }
@@ -469,6 +499,7 @@ fn try_decode_grid_preview(
             drop(tx);
 
             let mut first_err = None;
+            let mut completed = 0usize;
             for msg in rx {
                 match msg {
                     Ok((idx, src_w, tile_rgba)) => {
@@ -492,6 +523,10 @@ fn try_decode_grid_preview(
                                 xform,
                                 a,
                             ));
+                            completed += 1;
+                            if let Some(c) = control {
+                                c.report(completed, total);
+                            }
                         }
                     }
                     Err(e) => {
