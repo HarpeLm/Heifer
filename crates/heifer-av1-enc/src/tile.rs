@@ -31,8 +31,9 @@ use crate::encoder::SpeedPreset;
 use crate::filters::LrUnit;
 use crate::headers::LrParams;
 use crate::inter::{
-    self, GLOBALMV, INTRA_FRAME, LAST_FRAME, MiGrid, MvStack, NEARESTMV, NEARMV, NEWMV, NONE,
-    REF_UNWRITTEN, RefBuffer,
+    self, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, LAST_FRAME, MiGrid, MvStack, NEAR_NEARMV,
+    NEAR_NEWMV, NEAREST_NEARESTMV, NEAREST_NEWMV, NEARESTMV, NEARMV, NEW_NEARESTMV, NEW_NEARMV,
+    NEW_NEWMV, NEWMV, NONE, REF_UNWRITTEN, RefBuffer,
 };
 use crate::symbol::SymbolEncoder;
 use crate::transform::{Forward, fwht4x4};
@@ -93,7 +94,11 @@ pub(crate) struct FrameState {
     pub(crate) filter_intra: bool,
     pub(crate) speed: SpeedPreset,
     pub(crate) is_inter_frame: bool,
-    pub(crate) ref_frame: Option<Arc<RefBuffer>>,
+    pub(crate) reference_select: bool,
+    pub(crate) ref_frame_sign_bias: [bool; 8],
+    pub(crate) ref_frames_buf: [Option<Arc<RefBuffer>>; 8],
+    pub(crate) active_single_refs: Vec<i8>,
+    pub(crate) active_comp_pairs: Vec<[i8; 2]>,
     /// The source picture, padded like `planes` by repeating its last column and row.
     pub(crate) source: Arc<[Plane]>,
     /// The reconstruction.
@@ -145,6 +150,8 @@ pub(crate) struct EmitState {
     pub(crate) reduced_tx_set: bool,
     pub(crate) filter_intra: bool,
     pub(crate) is_inter_frame: bool,
+    pub(crate) reference_select: bool,
+    pub(crate) ref_frame_sign_bias: [bool; 8],
     pub(crate) mi_sizes: Vec<u8>,
     pub(crate) y_modes: Vec<u8>,
     pub(crate) uv_modes: Vec<u8>,
@@ -182,6 +189,8 @@ impl EmitState {
             reduced_tx_set: f.reduced_tx_set,
             filter_intra: f.filter_intra,
             is_inter_frame: f.is_inter_frame,
+            reference_select: f.reference_select,
+            ref_frame_sign_bias: f.ref_frame_sign_bias,
             mi_sizes: vec![0; len],
             y_modes: vec![0; len],
             uv_modes: vec![0; len],
@@ -258,8 +267,9 @@ pub(crate) struct BlockDecision {
     avail_u: bool,
     avail_l: bool,
     is_inter: bool,
+    ref_frame: [i8; 2],
     ref_mv_idx: usize,
-    mv: [i32; 2],
+    mvs: [[i32; 2]; 2],
     y_mode: u8,
     angle_delta_y: i32,
     uv_mode: u8,
@@ -1341,30 +1351,27 @@ impl<'f> TileEncoder<'f> {
                 left_ref[0] <= INTRA_FRAME,
             );
             inter_flag_zero_bits = sym_bits(&self.cdf.is_inter[is_inter_ctx], 0);
-            if bw4 >= 2 && bh4 >= 2 {
-                if let Some(ref_buf) = self.f.ref_frame.as_ref().map(Arc::clone) {
-                    let entry_snap = self.snapshot_region(r, c, bw4, bh4);
-                    let inter_flag_one_bits = sym_bits(&self.cdf.is_inter[is_inter_ctx], 1);
-                    if let Some((dec, inter_rd, inter_snap_opt)) = self.evaluate_inter_candidates(
-                        &ref_buf,
-                        &entry_snap,
-                        above_ref,
-                        left_ref,
-                        inter_flag_one_bits,
-                        vis_w,
-                        vis_h,
-                    ) {
-                        let Some(inter_snap) = inter_snap_opt else {
-                            self.finalize_block_state(&dec);
-                            return (dec, inter_rd);
-                        };
-                        self.restore_region(r, c, bw4, bh4, &entry_snap);
-                        best_inter = Some((dec, inter_rd, inter_snap));
-                    } else {
-                        self.restore_region(r, c, bw4, bh4, &entry_snap);
-                    }
-                    self.init_block(r, c, size);
+            if bw4 >= 2 && bh4 >= 2 && !self.f.active_single_refs.is_empty() {
+                let entry_snap = self.snapshot_region(r, c, bw4, bh4);
+                let inter_flag_one_bits = sym_bits(&self.cdf.is_inter[is_inter_ctx], 1);
+                if let Some((dec, inter_rd, inter_snap_opt)) = self.evaluate_inter_candidates(
+                    &entry_snap,
+                    above_ref,
+                    left_ref,
+                    inter_flag_one_bits,
+                    vis_w,
+                    vis_h,
+                ) {
+                    let Some(inter_snap) = inter_snap_opt else {
+                        self.finalize_block_state(&dec);
+                        return (dec, inter_rd);
+                    };
+                    self.restore_region(r, c, bw4, bh4, &entry_snap);
+                    best_inter = Some((dec, inter_rd, inter_snap));
+                } else {
+                    self.restore_region(r, c, bw4, bh4, &entry_snap);
                 }
+                self.init_block(r, c, size);
             }
         }
 
@@ -1765,8 +1772,9 @@ impl<'f> TileEncoder<'f> {
             avail_u,
             avail_l,
             is_inter: false,
+            ref_frame: [INTRA_FRAME, NONE],
             ref_mv_idx: 0,
-            mv: [0, 0],
+            mvs: [[0, 0], [0, 0]],
             y_mode: best_y_mode,
             angle_delta_y: best_ad_y,
             uv_mode: best_uv_mode,
@@ -1818,11 +1826,6 @@ impl<'f> TileEncoder<'f> {
             self.update_block_context(&dec.txbs);
         }
         let tx_u8 = dec.tx_size as u8;
-        let ref_pair = if dec.is_inter {
-            [LAST_FRAME, NONE]
-        } else {
-            [INTRA_FRAME, NONE]
-        };
         for row in dec.row..dec.row + dec.bh4 {
             let i = self.f.mi(row, dec.col);
             self.f.y_modes[i..i + dec.bw4].fill(dec.y_mode);
@@ -1831,9 +1834,9 @@ impl<'f> TileEncoder<'f> {
             }
             if self.f.is_inter_frame {
                 self.f.is_inters[i..i + dec.bw4].fill(dec.is_inter);
-                self.f.ref_frames[i..i + dec.bw4].fill(ref_pair);
+                self.f.ref_frames[i..i + dec.bw4].fill(dec.ref_frame);
                 if dec.is_inter {
-                    self.f.mvs[i..i + dec.bw4].fill([dec.mv, [0, 0]]);
+                    self.f.mvs[i..i + dec.bw4].fill(dec.mvs);
                 }
             }
             self.f.skips[i..i + dec.bw4].fill(dec.skip);
@@ -1845,7 +1848,6 @@ impl<'f> TileEncoder<'f> {
     #[allow(clippy::too_many_arguments)]
     fn evaluate_inter_candidates(
         &mut self,
-        ref_buf: &RefBuffer,
         entry_snap: &RegionSnapshot,
         above_ref: [i8; 2],
         left_ref: [i8; 2],
@@ -1857,33 +1859,6 @@ impl<'f> TileEncoder<'f> {
         let (bw, bh) = (4 * bw4, 4 * bh4);
         let has_chroma = self.b.has_chroma;
         let lossless = self.f.base_q_idx == 0;
-        let stack: MvStack = {
-            let grid = MiGrid {
-                mi_rows: self.f.mi_rows,
-                mi_cols: self.f.mi_cols,
-                mi_row0: self.f.mi_row0,
-                mi_col0: self.f.mi_col0,
-                mi_stride: self.f.mi_stride,
-                row_start: self.row_start,
-                row_end: self.row_end,
-                col_start: self.col_start,
-                col_end: self.col_end,
-                is_inters: &self.f.is_inters,
-                ref_frames: &self.f.ref_frames,
-                mvs: &self.f.mvs,
-                y_modes: &self.f.y_modes,
-                mi_sizes: &self.f.mi_sizes,
-            };
-            inter::find_mv_stack_single_ref(&grid, r, c, bw4, bh4)
-        };
-        let base_inter_bits = is_inter_one_bits
-            + inter::single_ref_last_bits(
-                &self.cdf,
-                self.b.avail_u,
-                self.b.avail_l,
-                above_ref,
-                left_ref,
-            );
         let tx_size = if lossless {
             0
         } else {
@@ -1898,30 +1873,25 @@ impl<'f> TileEncoder<'f> {
         let vis_ch = ch.min(fh_uv.saturating_sub(cy0));
         let skip_ctx = usize::from(self.b.avail_u && self.f.skips[self.f.mi(r - 1, c)])
             + usize::from(self.b.avail_l && self.f.skips[self.f.mi(r, c - 1)]);
+        let sign_bias = self.f.ref_frame_sign_bias;
+        let reference_select = self.f.reference_select;
+        let single_refs = self.f.active_single_refs.clone();
+        let comp_pairs = self.f.active_comp_pairs.clone();
 
-        // Evaluate zero-motion / predicted-MV candidates first for early static-skip short-circuit.
-        let mut cands: Vec<(u8, usize, [i32; 2])> = Vec::with_capacity(5);
-        cands.push((GLOBALMV, 0, [0, 0]));
-        if stack.count > 0 {
-            cands.push((NEARESTMV, 0, stack.mvs[0]));
-        }
-        if stack.count > 1 && stack.mvs[1] != stack.mvs[0] {
-            cands.push((NEARMV, 1, stack.mvs[1]));
-        }
-        if self.f.speed == SpeedPreset::Slow && stack.count > 2 {
-            cands.push((NEARMV, 2, stack.mvs[2]));
-        }
-
-        let mut best: Option<(BlockDecision, f64, RegionSnapshot)> = None;
         let eval_one = |this: &mut Self,
                         idx: usize,
+                        ref_frame: [i8; 2],
+                        refs: [&RefBuffer; 2],
+                        stack: &MvStack,
+                        ref_bits: f64,
                         mode: u8,
                         ref_mv_idx: usize,
-                        mv: [i32; 2]|
+                        mvs: [[i32; 2]; 2]|
          -> (BlockDecision, f64, u64) {
             if idx > 0 {
                 this.restore_region(r, c, bw4, bh4, entry_snap);
             }
+            let compound = ref_frame[1] > INTRA_FRAME;
             this.b.is_inter = true;
             this.b.y_mode = mode;
             this.b.uv_mode = DC_PRED;
@@ -1929,18 +1899,33 @@ impl<'f> TileEncoder<'f> {
             this.b.tx_size = tx_size;
             this.b.tx_depth = 0;
 
-            inter::predict_inter_plane(
-                ref_buf,
-                0,
-                sx,
-                sy,
-                c * 4,
-                r * 4,
-                bw,
-                bh,
-                mv,
-                &mut this.f.planes[0],
-            );
+            if compound {
+                inter::predict_compound_plane(
+                    refs,
+                    0,
+                    sx,
+                    sy,
+                    c * 4,
+                    r * 4,
+                    bw,
+                    bh,
+                    mvs,
+                    &mut this.f.planes[0],
+                );
+            } else {
+                inter::predict_inter_plane(
+                    refs[0],
+                    0,
+                    sx,
+                    sy,
+                    c * 4,
+                    r * 4,
+                    bw,
+                    bh,
+                    mvs[0],
+                    &mut this.f.planes[0],
+                );
+            }
             let (mut all_txbs, mut coeff_bits) = this.analyse_luma();
             let sse_y = block_sse(
                 &this.f.source[0],
@@ -1952,30 +1937,35 @@ impl<'f> TileEncoder<'f> {
             );
             let mut sse_uv = 0u64;
             if has_chroma {
-                inter::predict_inter_plane(
-                    ref_buf,
-                    1,
-                    sx,
-                    sy,
-                    cx0,
-                    cy0,
-                    cw,
-                    ch,
-                    mv,
-                    &mut this.f.planes[1],
-                );
-                inter::predict_inter_plane(
-                    ref_buf,
-                    2,
-                    sx,
-                    sy,
-                    cx0,
-                    cy0,
-                    cw,
-                    ch,
-                    mv,
-                    &mut this.f.planes[2],
-                );
+                for plane in [1usize, 2usize] {
+                    if compound {
+                        inter::predict_compound_plane(
+                            refs,
+                            plane,
+                            sx,
+                            sy,
+                            cx0,
+                            cy0,
+                            cw,
+                            ch,
+                            mvs,
+                            &mut this.f.planes[plane],
+                        );
+                    } else {
+                        inter::predict_inter_plane(
+                            refs[0],
+                            plane,
+                            sx,
+                            sy,
+                            cx0,
+                            cy0,
+                            cw,
+                            ch,
+                            mvs[0],
+                            &mut this.f.planes[plane],
+                        );
+                    }
+                }
                 let (uv_txbs, uv_bits) = this.analyse_chroma();
                 all_txbs.extend(uv_txbs);
                 coeff_bits += uv_bits;
@@ -1999,15 +1989,23 @@ impl<'f> TileEncoder<'f> {
             let ordered_txbs = Self::reorder_txbs(all_txbs);
             let skip = ordered_txbs.iter().all(|t| t.eob == 0);
             let skip_bits = sym_bits(&this.cdf.skip[skip_ctx], usize::from(skip));
-            let mode_bits = inter::inter_mode_bits(&this.cdf, &stack, mode, ref_mv_idx);
-            let mv_delta_bits = if mode == NEWMV {
-                let pred_pos = if stack.count <= 1 { 0 } else { ref_mv_idx };
-                let pred = stack.mvs[pred_pos];
-                inter::mv_bits(&this.cdf, [mv[0] - pred[0], mv[1] - pred[1]])
-            } else {
-                0.0
-            };
-            let total_bits = base_inter_bits + mode_bits + mv_delta_bits + coeff_bits + skip_bits;
+            let mode_bits = inter::inter_mode_bits(&this.cdf, stack, compound, mode, ref_mv_idx);
+            let pred_pos = if stack.count <= 1 { 0 } else { ref_mv_idx };
+            let list0_new = matches!(mode, NEWMV | NEW_NEWMV | NEW_NEARESTMV | NEW_NEARMV);
+            let list1_new = matches!(mode, NEW_NEWMV | NEAREST_NEWMV | NEAR_NEWMV);
+            let mut mv_delta_bits = 0.0;
+            if list0_new {
+                let pred0 = stack.mvs[pred_pos][0];
+                mv_delta_bits +=
+                    inter::mv_bits(&this.cdf, [mvs[0][0] - pred0[0], mvs[0][1] - pred0[1]]);
+            }
+            if list1_new {
+                let pred1 = stack.mvs[pred_pos][1];
+                mv_delta_bits +=
+                    inter::mv_bits(&this.cdf, [mvs[1][0] - pred1[0], mvs[1][1] - pred1[1]]);
+            }
+            let total_bits =
+                is_inter_one_bits + ref_bits + mode_bits + mv_delta_bits + coeff_bits + skip_bits;
             let rd = (sse_y + sse_uv) as f64 + this.lambda * total_bits;
             let dec = BlockDecision {
                 row: r,
@@ -2019,8 +2017,9 @@ impl<'f> TileEncoder<'f> {
                 avail_u: this.b.avail_u,
                 avail_l: this.b.avail_l,
                 is_inter: true,
+                ref_frame,
                 ref_mv_idx,
-                mv,
+                mvs,
                 y_mode: mode,
                 angle_delta_y: 0,
                 uv_mode: DC_PRED,
@@ -2037,50 +2036,217 @@ impl<'f> TileEncoder<'f> {
             (dec, rd, sse_y + sse_uv)
         };
 
+        let mut best: Option<(BlockDecision, f64, RegionSnapshot)> = None;
         let mut cand_idx = 0usize;
-        for &(mode, ref_mv_idx, mv) in &cands {
-            let (dec, rd, _sse) = eval_one(self, cand_idx, mode, ref_mv_idx, mv);
-            cand_idx += 1;
-            let clean_skip = dec.skip && dec.luma_mse <= 0.12 * self.q_step_sq;
-            if best.as_ref().is_none_or(|b| rd < b.1) {
-                if clean_skip {
-                    return Some((dec, rd, None));
-                }
-                let snap = self.snapshot_region(r, c, bw4, bh4);
-                best = Some((dec, rd, snap));
+        let mut best_single_mv = [[0i32; 2]; 8];
+        let lambda_sad = self.lambda.sqrt() * 2.0;
+
+        for &rf in &single_refs {
+            let Some(ref_buf) = self.f.ref_frames_buf[rf as usize].as_ref().map(Arc::clone) else {
+                continue;
+            };
+            let stack: MvStack = {
+                let grid = MiGrid {
+                    mi_rows: self.f.mi_rows,
+                    mi_cols: self.f.mi_cols,
+                    mi_row0: self.f.mi_row0,
+                    mi_col0: self.f.mi_col0,
+                    mi_stride: self.f.mi_stride,
+                    row_start: self.row_start,
+                    row_end: self.row_end,
+                    col_start: self.col_start,
+                    col_end: self.col_end,
+                    is_inters: &self.f.is_inters,
+                    ref_frames: &self.f.ref_frames,
+                    mvs: &self.f.mvs,
+                    y_modes: &self.f.y_modes,
+                    mi_sizes: &self.f.mi_sizes,
+                };
+                inter::find_mv_stack(&grid, r, c, bw4, bh4, [rf, NONE], &sign_bias)
+            };
+            let ref_bits = inter::ref_frames_bits(
+                &self.cdf,
+                reference_select,
+                bw4,
+                bh4,
+                self.b.avail_u,
+                self.b.avail_l,
+                above_ref,
+                left_ref,
+                [rf, NONE],
+            );
+
+            let mut cands: Vec<(u8, usize, [i32; 2])> = Vec::with_capacity(4);
+            cands.push((GLOBALMV, 0, [0, 0]));
+            if stack.count > 0 {
+                cands.push((NEARESTMV, 0, stack.mvs[0][0]));
             }
+            if stack.count > 1 && stack.mvs[1][0] != stack.mvs[0][0] {
+                cands.push((NEARMV, 1, stack.mvs[1][0]));
+            }
+            if self.f.speed == SpeedPreset::Slow && stack.count > 2 {
+                cands.push((NEARMV, 2, stack.mvs[2][0]));
+            }
+
+            let mut rf_best = (f64::INFINITY, [0i32; 2]);
+            for &(mode, ref_mv_idx, mv) in &cands {
+                let (dec, rd, _sse) = eval_one(
+                    self,
+                    cand_idx,
+                    [rf, NONE],
+                    [ref_buf.as_ref(), ref_buf.as_ref()],
+                    &stack,
+                    ref_bits,
+                    mode,
+                    ref_mv_idx,
+                    [mv, [0, 0]],
+                );
+                cand_idx += 1;
+                if rd < rf_best.0 {
+                    rf_best = (rd, mv);
+                }
+                let clean_skip =
+                    rf == LAST_FRAME && dec.skip && dec.luma_mse <= 0.12 * self.q_step_sq;
+                if best.as_ref().is_none_or(|b| rd < b.1) {
+                    if clean_skip {
+                        return Some((dec, rd, None));
+                    }
+                    let snap = self.snapshot_region(r, c, bw4, bh4);
+                    best = Some((dec, rd, snap));
+                }
+            }
+
+            let pred_mv = if stack.count > 0 {
+                stack.mvs[0][0]
+            } else {
+                [0, 0]
+            };
+            let est_mv = inter::estimate_mv(
+                &self.f.source[0],
+                &ref_buf,
+                &self.cdf,
+                self.f.mi_rows,
+                self.f.mi_cols,
+                r,
+                c,
+                bw4,
+                bh4,
+                &stack,
+                pred_mv,
+                lambda_sad,
+                self.f.speed,
+            );
+            if est_mv != [0, 0]
+                && (stack.count == 0 || est_mv != stack.mvs[0][0])
+                && (stack.count <= 1 || est_mv != stack.mvs[1][0])
+            {
+                let (dec, rd, _sse) = eval_one(
+                    self,
+                    cand_idx,
+                    [rf, NONE],
+                    [ref_buf.as_ref(), ref_buf.as_ref()],
+                    &stack,
+                    ref_bits,
+                    NEWMV,
+                    0,
+                    [est_mv, [0, 0]],
+                );
+                cand_idx += 1;
+                if rd < rf_best.0 {
+                    rf_best = (rd, est_mv);
+                }
+                if best.as_ref().is_none_or(|b| rd < b.1) {
+                    let snap = self.snapshot_region(r, c, bw4, bh4);
+                    best = Some((dec, rd, snap));
+                }
+            }
+            best_single_mv[rf as usize] = rf_best.1;
         }
 
-        // Motion estimation for NEWMV (skip if lossless still-pixel match already happened above).
-        let pred_mv = if stack.count > 0 {
-            stack.mvs[0]
-        } else {
-            [0, 0]
-        };
-        let lambda_sad = self.lambda.sqrt() * 2.0;
-        let est_mv = inter::estimate_mv(
-            &self.f.source[0],
-            ref_buf,
-            &self.cdf,
-            self.f.mi_rows,
-            self.f.mi_cols,
-            r,
-            c,
-            bw4,
-            bh4,
-            &stack,
-            pred_mv,
-            lambda_sad,
-            self.f.speed,
-        );
-        if est_mv != [0, 0]
-            && (stack.count == 0 || est_mv != stack.mvs[0])
-            && (stack.count <= 1 || est_mv != stack.mvs[1])
-        {
-            let (dec, rd, _sse) = eval_one(self, cand_idx, NEWMV, 0, est_mv);
-            if best.as_ref().is_none_or(|b| rd < b.1) {
-                let snap = self.snapshot_region(r, c, bw4, bh4);
-                best = Some((dec, rd, snap));
+        let skip_compound = self.f.speed == SpeedPreset::Fast
+            && best
+                .as_ref()
+                .is_some_and(|b| b.0.skip && b.0.luma_mse <= 0.35 * self.q_step_sq);
+        if reference_select && bw4.min(bh4) >= 2 && !skip_compound {
+            for &pair in &comp_pairs {
+                let (Some(ref0), Some(ref1)) = (
+                    self.f.ref_frames_buf[pair[0] as usize]
+                        .as_ref()
+                        .map(Arc::clone),
+                    self.f.ref_frames_buf[pair[1] as usize]
+                        .as_ref()
+                        .map(Arc::clone),
+                ) else {
+                    continue;
+                };
+                let stack = {
+                    let grid = MiGrid {
+                        mi_rows: self.f.mi_rows,
+                        mi_cols: self.f.mi_cols,
+                        mi_row0: self.f.mi_row0,
+                        mi_col0: self.f.mi_col0,
+                        mi_stride: self.f.mi_stride,
+                        row_start: self.row_start,
+                        row_end: self.row_end,
+                        col_start: self.col_start,
+                        col_end: self.col_end,
+                        is_inters: &self.f.is_inters,
+                        ref_frames: &self.f.ref_frames,
+                        mvs: &self.f.mvs,
+                        y_modes: &self.f.y_modes,
+                        mi_sizes: &self.f.mi_sizes,
+                    };
+                    inter::find_mv_stack(&grid, r, c, bw4, bh4, pair, &sign_bias)
+                };
+                let ref_bits = inter::ref_frames_bits(
+                    &self.cdf,
+                    reference_select,
+                    bw4,
+                    bh4,
+                    self.b.avail_u,
+                    self.b.avail_l,
+                    above_ref,
+                    left_ref,
+                    pair,
+                );
+                let mut cands: Vec<(u8, usize, [[i32; 2]; 2])> = Vec::with_capacity(4);
+                cands.push((GLOBAL_GLOBALMV, 0, [[0, 0], [0, 0]]));
+                if stack.count > 0 {
+                    cands.push((NEAREST_NEARESTMV, 0, stack.mvs[0]));
+                }
+                if stack.count > 1 && stack.mvs[1] != stack.mvs[0] {
+                    cands.push((NEAR_NEARMV, 1, stack.mvs[1]));
+                }
+                let m0 = best_single_mv[pair[0] as usize];
+                let m1 = best_single_mv[pair[1] as usize];
+                if !cands.iter().any(|c| c.2 == [m0, m1]) {
+                    let mode = if stack.count > 0 && m0 == stack.mvs[0][0] {
+                        NEAREST_NEWMV
+                    } else if stack.count > 0 && m1 == stack.mvs[0][1] {
+                        NEW_NEARESTMV
+                    } else {
+                        NEW_NEWMV
+                    };
+                    cands.push((mode, 0, [m0, m1]));
+                }
+                for &(mode, ref_mv_idx, mvs) in &cands {
+                    let (dec, rd, _sse) = eval_one(
+                        self,
+                        cand_idx,
+                        pair,
+                        [ref0.as_ref(), ref1.as_ref()],
+                        &stack,
+                        ref_bits,
+                        mode,
+                        ref_mv_idx,
+                        mvs,
+                    );
+                    cand_idx += 1;
+                    if best.as_ref().is_none_or(|b| rd < b.1) {
+                        let snap = self.snapshot_region(r, c, bw4, bh4);
+                        best = Some((dec, rd, snap));
+                    }
+                }
             }
         }
 
@@ -3266,13 +3432,17 @@ impl TileEmitter<'_> {
             self.enc
                 .symbol(&mut self.cdf.is_inter[ctx], usize::from(b.is_inter));
             if b.is_inter {
-                inter::encode_single_ref_last(
+                inter::encode_ref_frames(
                     &mut self.enc,
                     &mut self.cdf,
+                    self.f.reference_select,
+                    bw4,
+                    bh4,
                     b.avail_u,
                     b.avail_l,
                     above_ref,
                     left_ref,
+                    b.ref_frame,
                 );
                 let stack = {
                     let grid = MiGrid {
@@ -3291,22 +3461,40 @@ impl TileEmitter<'_> {
                         y_modes: &self.f.y_modes,
                         mi_sizes: &self.f.mi_sizes,
                     };
-                    inter::find_mv_stack_single_ref(&grid, r, c, bw4, bh4)
+                    inter::find_mv_stack(
+                        &grid,
+                        r,
+                        c,
+                        bw4,
+                        bh4,
+                        b.ref_frame,
+                        &self.f.ref_frame_sign_bias,
+                    )
                 };
+                let compound = b.ref_frame[1] > INTRA_FRAME;
                 inter::encode_inter_mode(
                     &mut self.enc,
                     &mut self.cdf,
                     &stack,
+                    compound,
                     b.y_mode,
                     b.ref_mv_idx,
                 );
-                if b.y_mode == NEWMV {
-                    let pred_pos = if stack.count <= 1 { 0 } else { b.ref_mv_idx };
-                    let pred = stack.mvs[pred_pos];
+                let pred_pos = if stack.count <= 1 { 0 } else { b.ref_mv_idx };
+                if matches!(b.y_mode, NEWMV | NEW_NEWMV | NEW_NEARESTMV | NEW_NEARMV) {
+                    let pred0 = stack.mvs[pred_pos][0];
                     inter::write_mv(
                         &mut self.enc,
                         &mut self.cdf,
-                        [b.mv[0] - pred[0], b.mv[1] - pred[1]],
+                        [b.mvs[0][0] - pred0[0], b.mvs[0][1] - pred0[1]],
+                    );
+                }
+                if compound && matches!(b.y_mode, NEW_NEWMV | NEAREST_NEWMV | NEAR_NEWMV) {
+                    let pred1 = stack.mvs[pred_pos][1];
+                    inter::write_mv(
+                        &mut self.enc,
+                        &mut self.cdf,
+                        [b.mvs[1][0] - pred1[0], b.mvs[1][1] - pred1[1]],
                     );
                 }
             } else {
@@ -3430,11 +3618,6 @@ impl TileEmitter<'_> {
         }
 
         // 7. Update neighbor state before residual coding (exact decoder order).
-        let ref_pair = if b.is_inter {
-            [LAST_FRAME, NONE]
-        } else {
-            [INTRA_FRAME, NONE]
-        };
         for row in r..r + bh4 {
             let i = self.f.mi(row, c);
             self.f.y_modes[i..i + bw4].fill(b.y_mode);
@@ -3443,9 +3626,9 @@ impl TileEmitter<'_> {
             }
             if self.f.is_inter_frame {
                 self.f.is_inters[i..i + bw4].fill(b.is_inter);
-                self.f.ref_frames[i..i + bw4].fill(ref_pair);
+                self.f.ref_frames[i..i + bw4].fill(b.ref_frame);
                 if b.is_inter {
-                    self.f.mvs[i..i + bw4].fill([b.mv, [0, 0]]);
+                    self.f.mvs[i..i + bw4].fill(b.mvs);
                 }
             }
             self.f.tx_sizes[i..i + bw4].fill(b.tx_size as u8);
