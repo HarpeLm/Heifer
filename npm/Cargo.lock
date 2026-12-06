@@ -16,7 +16,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "heifer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "heifer-hevc-dec",
  "heifer-isobmff",
@@ -25,14 +25,14 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "heifer-isobmff"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
