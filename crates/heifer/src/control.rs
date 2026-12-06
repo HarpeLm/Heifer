@@ -1,6 +1,7 @@
 //! Cancellation and progress reporting for long-running decodes.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,16 +24,28 @@ impl DecodeProgress {
     }
 }
 
-type ProgressCallback = Arc<dyn Fn(DecodeProgress) + Send + Sync>;
+type ProgressCallback = AssertUnwindSafe<Arc<dyn Fn(DecodeProgress) + Send + Sync>>;
 
 /// Cancellation handle and optional progress callback for long-running decodes.
 ///
 /// Cloning a `DecodeControl` shares the same cancellation state, so another thread can call
 /// [`cancel`](Self::cancel) while a grid or sequence decode is running.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct DecodeControl {
     cancelled: Arc<AtomicBool>,
     progress: Option<ProgressCallback>,
+}
+
+impl Clone for DecodeControl {
+    fn clone(&self) -> Self {
+        Self {
+            cancelled: Arc::clone(&self.cancelled),
+            progress: self
+                .progress
+                .as_ref()
+                .map(|cb| AssertUnwindSafe(Arc::clone(&cb.0))),
+        }
+    }
 }
 
 impl DecodeControl {
@@ -57,7 +70,7 @@ impl DecodeControl {
     where
         F: Fn(DecodeProgress) + Send + Sync + 'static,
     {
-        self.progress = Some(Arc::new(callback));
+        self.progress = Some(AssertUnwindSafe(Arc::new(callback)));
         self
     }
 
@@ -71,7 +84,7 @@ impl DecodeControl {
 
     pub(crate) fn report(&self, completed: usize, total: usize) {
         if let Some(cb) = &self.progress {
-            cb(DecodeProgress { completed, total });
+            (cb.0)(DecodeProgress { completed, total });
         }
     }
 }
