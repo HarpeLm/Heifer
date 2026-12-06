@@ -1,0 +1,976 @@
+//! Inter-frame prediction, single-reference MV stack construction, motion estimation, and MV
+//! entropy coding (AV1 §5.11.19–§5.11.32, §7.10.2, §7.11.3) matching `heifer_av1_dec` bit for bit.
+
+use heifer_av1_dec::cdf_tables::Cdfs;
+use heifer_av1_dec::predict::{self, Plane};
+use heifer_av1_dec::spec_tables::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE};
+
+use crate::encoder::SpeedPreset;
+use crate::symbol::SymbolEncoder;
+
+pub(crate) const REF_UNWRITTEN: i8 = -2;
+pub(crate) const NONE: i8 = -1;
+pub(crate) const INTRA_FRAME: i8 = 0;
+pub(crate) const LAST_FRAME: i8 = 1;
+
+pub(crate) const NEARESTMV: u8 = 13;
+pub(crate) const NEARMV: u8 = 14;
+pub(crate) const GLOBALMV: u8 = 15;
+pub(crate) const NEWMV: u8 = 16;
+
+const REF_CAT_LEVEL: u32 = 640;
+const MV_BORDER: i32 = 128;
+const MAX_REF_MV_STACK_SIZE: usize = 8;
+
+/// Shannon bit cost `-log2(p / 32768)` of `sym` under `cdf` (read-only).
+#[inline]
+pub(crate) fn cdf_sym_bits(cdf: &[u16], sym: usize) -> f64 {
+    let hi = u32::from(cdf[sym]);
+    let lo = if sym == 0 { 0 } else { u32::from(cdf[sym - 1]) };
+    let prob = f64::from(hi.saturating_sub(lo).max(1));
+    (32768.0 / prob).log2()
+}
+
+/// Reconstructed reference frame stored with tightly strided visible samples matching `RefFrame`.
+#[derive(Clone)]
+pub(crate) struct RefBuffer {
+    pub(crate) planes: [Plane; 3],
+    pub(crate) widths: [usize; 3],
+    pub(crate) heights: [usize; 3],
+    pub(crate) bit_depth: u32,
+}
+
+impl RefBuffer {
+    /// Copies the visible samples of post-filter reconstructed `src` planes into a `RefBuffer`.
+    pub(crate) fn from_planes(
+        src: &[Plane],
+        width: usize,
+        height: usize,
+        sub_x: usize,
+        sub_y: usize,
+        bit_depth: u32,
+    ) -> Self {
+        let empty = || Plane {
+            data: Vec::new(),
+            stride: 0,
+            x0: 0,
+            y0: 0,
+        };
+        let mut planes = [empty(), empty(), empty()];
+        let mut widths = [0usize; 3];
+        let mut heights = [0usize; 3];
+        for (p, src_p) in src.iter().enumerate() {
+            let (sx, sy) = if p > 0 { (sub_x, sub_y) } else { (0, 0) };
+            let pw = (width + sx) >> sx;
+            let ph = (height + sy) >> sy;
+            let mut data = vec![0u16; pw * ph];
+            for y in 0..ph {
+                let s = src_p.idx(0, y);
+                data[y * pw..(y + 1) * pw].copy_from_slice(&src_p.data[s..s + pw]);
+            }
+            planes[p] = Plane {
+                data,
+                stride: pw,
+                x0: 0,
+                y0: 0,
+            };
+            widths[p] = pw;
+            heights[p] = ph;
+        }
+        Self {
+            planes,
+            widths,
+            heights,
+            bit_depth,
+        }
+    }
+}
+
+/// Single-reference candidate MV stack (matching `heifer_av1_dec::decode::inter::MvStack`).
+#[derive(Clone, Default)]
+pub(crate) struct MvStack {
+    pub(crate) mvs: [[i32; 2]; MAX_REF_MV_STACK_SIZE],
+    weights: [u32; MAX_REF_MV_STACK_SIZE],
+    pub(crate) count: usize,
+    found_match: bool,
+    new_mv_count: u32,
+    pub(crate) new_mv_ctx: usize,
+    pub(crate) zero_mv_ctx: usize,
+    pub(crate) ref_mv_ctx: usize,
+    pub(crate) drl_ctx: [usize; MAX_REF_MV_STACK_SIZE],
+}
+
+impl MvStack {
+    fn sort(&mut self, start: usize, mut end: usize) {
+        while end > start {
+            let mut new_end = start;
+            for i in start + 1..end {
+                if self.weights[i - 1] < self.weights[i] {
+                    self.weights.swap(i - 1, i);
+                    self.mvs.swap(i - 1, i);
+                    new_end = i;
+                }
+            }
+            end = new_end;
+        }
+    }
+
+    fn add(&mut self, mv: [i32; 2], weight: u32) {
+        if let Some(i) = (0..self.count).find(|&i| self.mvs[i] == mv) {
+            self.weights[i] += weight;
+        } else if self.count < MAX_REF_MV_STACK_SIZE {
+            self.mvs[self.count] = mv;
+            self.weights[self.count] = weight;
+            self.count += 1;
+        }
+    }
+}
+
+/// Read-only view over the frame/tile MI grid needed for `find_mv_stack`.
+pub(crate) struct MiGrid<'a> {
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) mi_row0: usize,
+    pub(crate) mi_col0: usize,
+    pub(crate) mi_stride: usize,
+    pub(crate) row_start: usize,
+    pub(crate) row_end: usize,
+    pub(crate) col_start: usize,
+    pub(crate) col_end: usize,
+    pub(crate) is_inters: &'a [bool],
+    pub(crate) ref_frames: &'a [[i8; 2]],
+    pub(crate) mvs: &'a [[[i32; 2]; 2]],
+    pub(crate) y_modes: &'a [u8],
+    pub(crate) mi_sizes: &'a [u8],
+}
+
+impl MiGrid<'_> {
+    #[inline]
+    fn mi(&self, row: usize, col: usize) -> usize {
+        (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
+    }
+
+    #[inline]
+    fn is_inside(&self, row: isize, col: isize) -> bool {
+        col >= self.col_start as isize
+            && col < self.col_end as isize
+            && row >= self.row_start as isize
+            && row < self.row_end as isize
+    }
+}
+
+/// Rounds each component to even quarter-pel units (`allow_high_precision_mv = false`,
+/// `force_integer_mv = false`).
+#[inline]
+pub(crate) fn lower_precision(mv: &mut [i32; 2]) {
+    for v in mv {
+        if *v & 1 != 0 {
+            *v += if *v > 0 { -1 } else { 1 };
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn clamp_mv_row(mi_rows: usize, row: usize, bh4: usize, mv: i32, border: i32) -> i32 {
+    let (row, bh4) = (row as i32, bh4 as i32);
+    let to_top = -(row * 4 * 8);
+    let to_bottom = (mi_rows as i32 - bh4 - row) * 4 * 8;
+    mv.clamp(to_top - border, to_bottom + border)
+}
+
+#[inline]
+pub(crate) fn clamp_mv_col(mi_cols: usize, col: usize, bw4: usize, mv: i32, border: i32) -> i32 {
+    let (col, bw4) = (col as i32, bw4 as i32);
+    let to_left = -(col * 4 * 8);
+    let to_right = (mi_cols as i32 - bw4 - col) * 4 * 8;
+    mv.clamp(to_left - border, to_right + border)
+}
+
+#[inline]
+pub(crate) fn clamp_block_mv(
+    mi_rows: usize,
+    mi_cols: usize,
+    row: usize,
+    col: usize,
+    bw4: usize,
+    bh4: usize,
+    mv: [i32; 2],
+) -> [i32; 2] {
+    let (bw, bh) = (4 * bw4 as i32, 4 * bh4 as i32);
+    let (rb, cb) = (MV_BORDER + bh * 8, MV_BORDER + bw * 8);
+    let mut p = [
+        clamp_mv_row(mi_rows, row, bh4, mv[0], rb),
+        clamp_mv_col(mi_cols, col, bw4, mv[1], cb),
+    ];
+    lower_precision(&mut p);
+    [
+        clamp_mv_row(mi_rows, row, bh4, p[0], rb),
+        clamp_mv_col(mi_cols, col, bw4, p[1], cb),
+    ]
+}
+
+/// Builds the single-reference (`LAST_FRAME`) MV stack matching
+/// `heifer_av1_dec::decode::inter::find_mv_stack(false)` bit for bit.
+pub(crate) fn find_mv_stack_single_ref(
+    grid: &MiGrid<'_>,
+    row: usize,
+    col: usize,
+    bw4: usize,
+    bh4: usize,
+) -> MvStack {
+    let mut s = MvStack::default();
+    let add_cand = |s: &mut MvStack, cand: usize, weight: u32| {
+        if !grid.is_inters[cand] {
+            return;
+        }
+        let refs = grid.ref_frames[cand];
+        let mode = grid.y_modes[cand];
+        for list in 0..2 {
+            if refs[list] == LAST_FRAME {
+                let mut mv = grid.mvs[cand][list];
+                lower_precision(&mut mv);
+                if mode == NEWMV {
+                    s.new_mv_count += 1;
+                }
+                s.found_match = true;
+                s.add(mv, weight);
+            }
+        }
+    };
+
+    let scan_row = |s: &mut MvStack, delta_row: isize| {
+        let end4 = bw4.min(grid.mi_cols - col).min(16);
+        let (mut dr, mut dc) = (delta_row, 0isize);
+        let use_step16 = bw4 >= 16;
+        if delta_row.abs() > 1 {
+            dr += (row & 1) as isize;
+            dc = 1 - (col & 1) as isize;
+        }
+        let mut i = 0;
+        while i < end4 {
+            let (r, c) = (row as isize + dr, col as isize + dc + i as isize);
+            if !grid.is_inside(r, c) {
+                break;
+            }
+            let cand = grid.mi(r as usize, c as usize);
+            let mut len = bw4.min(usize::from(
+                NUM_4X4_BLOCKS_WIDE[usize::from(grid.mi_sizes[cand])],
+            ));
+            if delta_row.abs() > 1 {
+                len = len.max(2);
+            }
+            if use_step16 {
+                len = len.max(4);
+            }
+            add_cand(s, cand, 2 * len as u32);
+            i += len;
+        }
+    };
+
+    let scan_col = |s: &mut MvStack, delta_col: isize| {
+        let end4 = bh4.min(grid.mi_rows - row).min(16);
+        let (mut dr, mut dc) = (0isize, delta_col);
+        let use_step16 = bh4 >= 16;
+        if delta_col.abs() > 1 {
+            dr = 1 - (row & 1) as isize;
+            dc += (col & 1) as isize;
+        }
+        let mut i = 0;
+        while i < end4 {
+            let (r, c) = (row as isize + dr + i as isize, col as isize + dc);
+            if !grid.is_inside(r, c) {
+                break;
+            }
+            let cand = grid.mi(r as usize, c as usize);
+            let mut len = bh4.min(usize::from(
+                NUM_4X4_BLOCKS_HIGH[usize::from(grid.mi_sizes[cand])],
+            ));
+            if delta_col.abs() > 1 {
+                len = len.max(2);
+            }
+            if use_step16 {
+                len = len.max(4);
+            }
+            add_cand(s, cand, 2 * len as u32);
+            i += len;
+        }
+    };
+
+    let scan_point = |s: &mut MvStack, dr: isize, dc: isize| {
+        let (r, c) = (row as isize + dr, col as isize + dc);
+        if grid.is_inside(r, c) {
+            let cand = grid.mi(r as usize, c as usize);
+            if grid.ref_frames[cand][0] != REF_UNWRITTEN {
+                add_cand(s, cand, 4);
+            }
+        }
+    };
+
+    scan_row(&mut s, -1);
+    let mut found_above = std::mem::take(&mut s.found_match);
+    scan_col(&mut s, -1);
+    let mut found_left = std::mem::take(&mut s.found_match);
+    if bw4.max(bh4) <= 16 {
+        scan_point(&mut s, -1, bw4 as isize);
+    }
+    found_above |= std::mem::take(&mut s.found_match);
+    let close_matches = usize::from(found_above) + usize::from(found_left);
+    let num_nearest = s.count;
+    let num_new = s.new_mv_count;
+    for w in &mut s.weights[..num_nearest] {
+        *w += REF_CAT_LEVEL;
+    }
+
+    scan_point(&mut s, -1, -1);
+    found_above |= std::mem::take(&mut s.found_match);
+    scan_row(&mut s, -3);
+    found_above |= std::mem::take(&mut s.found_match);
+    scan_col(&mut s, -3);
+    found_left |= std::mem::take(&mut s.found_match);
+    if bh4 > 1 {
+        scan_row(&mut s, -5);
+    }
+    found_above |= std::mem::take(&mut s.found_match);
+    if bw4 > 1 {
+        scan_col(&mut s, -5);
+    }
+    found_left |= std::mem::take(&mut s.found_match);
+    let total_matches = usize::from(found_above) + usize::from(found_left);
+
+    s.sort(0, num_nearest);
+    s.sort(num_nearest, s.count);
+
+    if s.count < 2 {
+        // extra_search(false) with global_mv = [0, 0] and zero ref_frame_sign_bias.
+        let w4 = bw4.min(16).min(grid.mi_cols - col);
+        let h4 = bh4.min(16).min(grid.mi_rows - row);
+        let num4x4 = w4.min(h4);
+        for pass in 0..2 {
+            let mut idx = 0;
+            while idx < num4x4 && s.count < 2 {
+                let (r, c) = if pass == 0 {
+                    (row as isize - 1, (col + idx) as isize)
+                } else {
+                    ((row + idx) as isize, col as isize - 1)
+                };
+                if !grid.is_inside(r, c) {
+                    break;
+                }
+                let cand = grid.mi(r as usize, c as usize);
+                for cand_list in 0..2 {
+                    let cand_ref = grid.ref_frames[cand][cand_list];
+                    if cand_ref <= INTRA_FRAME {
+                        continue;
+                    }
+                    let cand_mv = grid.mvs[cand][cand_list];
+                    if !s.mvs[..s.count].contains(&cand_mv) {
+                        s.mvs[s.count] = cand_mv;
+                        s.weights[s.count] = 2;
+                        s.count += 1;
+                    }
+                }
+                let size = usize::from(grid.mi_sizes[cand]);
+                idx += usize::from(if pass == 0 {
+                    NUM_4X4_BLOCKS_WIDE[size]
+                } else {
+                    NUM_4X4_BLOCKS_HIGH[size]
+                });
+            }
+        }
+        for idx in s.count..2 {
+            s.mvs[idx] = [0, 0];
+        }
+    }
+
+    for idx in 0..s.count {
+        s.drl_ctx[idx] = if idx + 1 < s.count {
+            match (
+                s.weights[idx] >= REF_CAT_LEVEL,
+                s.weights[idx + 1] >= REF_CAT_LEVEL,
+            ) {
+                (true, false) => 1,
+                (true, true) => 0,
+                (false, _) => 2,
+            }
+        } else {
+            0
+        };
+    }
+
+    let (bw, bh) = (4 * bw4 as i32, 4 * bh4 as i32);
+    for mv in &mut s.mvs[..s.count] {
+        mv[0] = clamp_mv_row(grid.mi_rows, row, bh4, mv[0], MV_BORDER + bh * 8);
+        mv[1] = clamp_mv_col(grid.mi_cols, col, bw4, mv[1], MV_BORDER + bw * 8);
+    }
+
+    (s.new_mv_ctx, s.ref_mv_ctx) = match close_matches {
+        0 => (total_matches.min(1), total_matches),
+        1 => (3 - usize::from(num_new > 0), 2 + total_matches),
+        _ => (5 - usize::from(num_new > 0), 5),
+    };
+    s
+}
+
+#[inline]
+pub(crate) fn is_inter_ctx(
+    avail_u: bool,
+    avail_l: bool,
+    above_intra: bool,
+    left_intra: bool,
+) -> usize {
+    match (avail_u, avail_l) {
+        (true, true) if left_intra && above_intra => 3,
+        (true, true) => usize::from(left_intra || above_intra),
+        (true, false) => 2 * usize::from(above_intra),
+        (false, true) => 2 * usize::from(left_intra),
+        (false, false) => 0,
+    }
+}
+
+/// Computes `(ctx_fwd_bwd, ctx_l12_l3g, ctx_l_l2)` for single-ref `LAST_FRAME` coding.
+#[inline]
+pub(crate) fn single_ref_last_ctxs(
+    avail_u: bool,
+    avail_l: bool,
+    above_ref: [i8; 2],
+    left_ref: [i8; 2],
+) -> (usize, usize, usize) {
+    let ref_count_ctx = |a: u32, b: u32| match a.cmp(&b) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    };
+    let count = |frames: &[i8]| -> u32 {
+        let mut c = 0u32;
+        for &f in frames {
+            if avail_u {
+                c += above_ref.iter().filter(|&&r| r == f).count() as u32;
+            }
+            if avail_l {
+                c += left_ref.iter().filter(|&&r| r == f).count() as u32;
+            }
+        }
+        c
+    };
+    let ctx_fwd_bwd = ref_count_ctx(count(&[1, 2, 3, 4]), count(&[5, 6, 7]));
+    let ctx_l12_l3g = ref_count_ctx(count(&[1, 2]), count(&[3, 4]));
+    let ctx_l_l2 = ref_count_ctx(count(&[1]), count(&[2]));
+    (ctx_fwd_bwd, ctx_l12_l3g, ctx_l_l2)
+}
+
+#[inline]
+pub(crate) fn single_ref_last_bits(
+    cdf: &Cdfs,
+    avail_u: bool,
+    avail_l: bool,
+    above_ref: [i8; 2],
+    left_ref: [i8; 2],
+) -> f64 {
+    let (c0, c2, c3) = single_ref_last_ctxs(avail_u, avail_l, above_ref, left_ref);
+    cdf_sym_bits(&cdf.single_ref[c0][0], 0)
+        + cdf_sym_bits(&cdf.single_ref[c2][2], 0)
+        + cdf_sym_bits(&cdf.single_ref[c3][3], 0)
+}
+
+#[inline]
+pub(crate) fn encode_single_ref_last(
+    enc: &mut SymbolEncoder,
+    cdf: &mut Cdfs,
+    avail_u: bool,
+    avail_l: bool,
+    above_ref: [i8; 2],
+    left_ref: [i8; 2],
+) {
+    let (c0, c2, c3) = single_ref_last_ctxs(avail_u, avail_l, above_ref, left_ref);
+    enc.symbol(&mut cdf.single_ref[c0][0], 0);
+    enc.symbol(&mut cdf.single_ref[c2][2], 0);
+    enc.symbol(&mut cdf.single_ref[c3][3], 0);
+}
+
+#[inline]
+pub(crate) fn inter_mode_bits(cdf: &Cdfs, stack: &MvStack, mode: u8, ref_mv_idx: usize) -> f64 {
+    let (nc, zc, rc) = (stack.new_mv_ctx, stack.zero_mv_ctx, stack.ref_mv_ctx);
+    let mut bits = match mode {
+        NEWMV => cdf_sym_bits(&cdf.new_mv[nc], 0),
+        GLOBALMV => cdf_sym_bits(&cdf.new_mv[nc], 1) + cdf_sym_bits(&cdf.zero_mv[zc], 0),
+        NEARESTMV => {
+            cdf_sym_bits(&cdf.new_mv[nc], 1)
+                + cdf_sym_bits(&cdf.zero_mv[zc], 1)
+                + cdf_sym_bits(&cdf.ref_mv[rc], 0)
+        }
+        _ => {
+            cdf_sym_bits(&cdf.new_mv[nc], 1)
+                + cdf_sym_bits(&cdf.zero_mv[zc], 1)
+                + cdf_sym_bits(&cdf.ref_mv[rc], 1)
+        }
+    };
+    let range = match mode {
+        NEWMV => 0..2,
+        NEARMV => 1..3,
+        _ => 0..0,
+    };
+    for idx in range {
+        if stack.count > idx + 1 {
+            let dc = stack.drl_ctx[idx];
+            if ref_mv_idx == idx {
+                bits += cdf_sym_bits(&cdf.drl_mode[dc], 0);
+                break;
+            }
+            bits += cdf_sym_bits(&cdf.drl_mode[dc], 1);
+        }
+    }
+    bits
+}
+
+#[inline]
+pub(crate) fn encode_inter_mode(
+    enc: &mut SymbolEncoder,
+    cdf: &mut Cdfs,
+    stack: &MvStack,
+    mode: u8,
+    ref_mv_idx: usize,
+) {
+    let (nc, zc, rc) = (stack.new_mv_ctx, stack.zero_mv_ctx, stack.ref_mv_ctx);
+    match mode {
+        NEWMV => enc.symbol(&mut cdf.new_mv[nc], 0),
+        GLOBALMV => {
+            enc.symbol(&mut cdf.new_mv[nc], 1);
+            enc.symbol(&mut cdf.zero_mv[zc], 0);
+        }
+        NEARESTMV => {
+            enc.symbol(&mut cdf.new_mv[nc], 1);
+            enc.symbol(&mut cdf.zero_mv[zc], 1);
+            enc.symbol(&mut cdf.ref_mv[rc], 0);
+        }
+        _ => {
+            enc.symbol(&mut cdf.new_mv[nc], 1);
+            enc.symbol(&mut cdf.zero_mv[zc], 1);
+            enc.symbol(&mut cdf.ref_mv[rc], 1);
+        }
+    }
+    let range = match mode {
+        NEWMV => 0..2,
+        NEARMV => 1..3,
+        _ => 0..0,
+    };
+    for idx in range {
+        if stack.count > idx + 1 {
+            let dc = stack.drl_ctx[idx];
+            if ref_mv_idx == idx {
+                enc.symbol(&mut cdf.drl_mode[dc], 0);
+                break;
+            }
+            enc.symbol(&mut cdf.drl_mode[dc], 1);
+        }
+    }
+}
+
+/// Estimates Shannon bit cost of encoding `diff` (`allow_high_precision_mv = false`, even values).
+#[inline]
+pub(crate) fn mv_bits(cdf: &Cdfs, diff: [i32; 2]) -> f64 {
+    let joint = match (diff[0] != 0, diff[1] != 0) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (true, true) => 3,
+    };
+    let mut bits = cdf_sym_bits(&cdf.mv_joint[0], joint);
+    for (comp, &v) in diff.iter().enumerate() {
+        if v == 0 {
+            continue;
+        }
+        bits += cdf_sym_bits(&cdf.mv_sign[0][comp], usize::from(v < 0));
+        let m1 = v.unsigned_abs().max(2) - 1;
+        if m1 < 16 {
+            bits += cdf_sym_bits(&cdf.mv_class[0][comp], 0);
+            let bit = ((m1 >> 3) & 1) as usize;
+            let fr = ((m1 >> 1) & 3) as usize;
+            bits += cdf_sym_bits(&cdf.mv_class0_bit[0][comp], bit);
+            bits += cdf_sym_bits(&cdf.mv_class0_fr[0][comp][bit], fr);
+        } else {
+            let class = (m1.ilog2() as usize - 3).min(10);
+            bits += cdf_sym_bits(&cdf.mv_class[0][comp], class);
+            let rem = m1 - (2u32 << (class + 2));
+            let d = rem >> 3;
+            let fr = ((rem >> 1) & 3) as usize;
+            for (i, bit_cdf) in cdf.mv_bit[0][comp].iter().enumerate().take(class) {
+                bits += cdf_sym_bits(bit_cdf, ((d >> i) & 1) as usize);
+            }
+            bits += cdf_sym_bits(&cdf.mv_fr[0][comp], fr);
+        }
+    }
+    bits
+}
+
+/// Writes an even MV delta `diff` (`allow_high_precision_mv = false`, `ctx = 0`).
+pub(crate) fn write_mv(enc: &mut SymbolEncoder, cdf: &mut Cdfs, diff: [i32; 2]) {
+    let joint = match (diff[0] != 0, diff[1] != 0) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (true, true) => 3,
+    };
+    enc.symbol(&mut cdf.mv_joint[0], joint);
+    for (comp, &v) in diff.iter().enumerate() {
+        if v == 0 {
+            continue;
+        }
+        debug_assert_eq!(v & 1, 0, "allow_high_precision_mv=false requires even MV");
+        enc.symbol(&mut cdf.mv_sign[0][comp], usize::from(v < 0));
+        let m1 = v.unsigned_abs() - 1;
+        if m1 < 16 {
+            enc.symbol(&mut cdf.mv_class[0][comp], 0);
+            let bit = ((m1 >> 3) & 1) as usize;
+            let fr = ((m1 >> 1) & 3) as usize;
+            enc.symbol(&mut cdf.mv_class0_bit[0][comp], bit);
+            enc.symbol(&mut cdf.mv_class0_fr[0][comp][bit], fr);
+        } else {
+            let class = (m1.ilog2() as usize - 3).min(10);
+            enc.symbol(&mut cdf.mv_class[0][comp], class);
+            let rem = m1 - (2u32 << (class + 2));
+            let d = rem >> 3;
+            let fr = ((rem >> 1) & 3) as usize;
+            for (i, bit_cdf) in cdf.mv_bit[0][comp].iter_mut().enumerate().take(class) {
+                enc.symbol(bit_cdf, ((d >> i) & 1) as usize);
+            }
+            enc.symbol(&mut cdf.mv_fr[0][comp], fr);
+        }
+    }
+}
+
+/// Inter-predicts a `w × h` block into `out[..w * h]` using `heifer_av1_dec::predict::block_inter`
+/// (with a fast integer-pel clamped copy path when both coordinates are whole samples).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_inter_plane(
+    ref_buf: &RefBuffer,
+    plane: usize,
+    sub_x: usize,
+    sub_y: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+    out: &mut Plane,
+) {
+    let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
+    let src = &ref_buf.planes[plane];
+    let last_x = ref_buf.widths[plane] as i32 - 1;
+    let last_y = ref_buf.heights[plane] as i32 - 1;
+    let max = (1i32 << ref_buf.bit_depth) - 1;
+    let start_x = ((x as i32) << 10) + (((2 * mv[1]) >> sx) << 6) + 32;
+    let start_y = ((y as i32) << 10) + (((2 * mv[0]) >> sy) << 6) + 32;
+
+    if (start_x | start_y) & 1023 == 32 {
+        let base_x = start_x >> 10;
+        let base_y = start_y >> 10;
+        if base_x >= 0 && base_x + w as i32 <= last_x + 1 {
+            let bx = base_x as usize;
+            for r in 0..h {
+                let ry = (base_y + r as i32).clamp(0, last_y) as usize;
+                let dst_i = out.idx(x, y + r);
+                out.data[dst_i..dst_i + w].copy_from_slice(&src.data[ry * src.stride + bx..][..w]);
+            }
+        } else {
+            for r in 0..h {
+                let ry = (base_y + r as i32).clamp(0, last_y) as usize;
+                let row = &src.data[ry * src.stride..];
+                let dst_i = out.idx(x, y + r);
+                for c in 0..w {
+                    let rx = (base_x + c as i32).clamp(0, last_x) as usize;
+                    out.data[dst_i + c] = row[rx];
+                }
+            }
+        }
+        return;
+    }
+
+    let rounds = if ref_buf.bit_depth == 12 {
+        [5, 9]
+    } else {
+        [3, 11]
+    };
+    let pred = predict::block_inter(
+        &src.data,
+        src.stride,
+        last_x,
+        last_y,
+        start_x,
+        start_y,
+        1 << 10,
+        1 << 10,
+        w,
+        h,
+        [0, 0],
+        rounds,
+    );
+    for r in 0..h {
+        let dst_i = out.idx(x, y + r);
+        for c in 0..w {
+            out.data[dst_i + c] = pred[r * w + c].clamp(0, max) as u16;
+        }
+    }
+}
+
+/// Fast integer-pel SAD between `src` at `(x, y)` and clamped `ref_plane` shifted by `(dy, dx)`.
+#[allow(clippy::too_many_arguments)]
+fn integer_sad(
+    src: &Plane,
+    ref_p: &Plane,
+    ref_w: usize,
+    ref_h: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    dy: i32,
+    dx: i32,
+    sub_step: usize,
+) -> u64 {
+    let last_x = ref_w as i32 - 1;
+    let last_y = ref_h as i32 - 1;
+    let bx = x as i32 + dx;
+    let by = y as i32 + dy;
+    let mut sum = 0u64;
+    if bx >= 0 && bx + w as i32 <= ref_w as i32 {
+        let ux = bx as usize;
+        for r in (0..h).step_by(sub_step) {
+            let ry = (by + r as i32).clamp(0, last_y) as usize;
+            let sr = &src.data[src.idx(x, y + r)..][..w];
+            let rr = &ref_p.data[ry * ref_p.stride + ux..][..w];
+            for (&a, &b) in sr.iter().zip(rr) {
+                sum += a.abs_diff(b) as u64;
+            }
+        }
+    } else {
+        for r in (0..h).step_by(sub_step) {
+            let ry = (by + r as i32).clamp(0, last_y) as usize;
+            let sr = &src.data[src.idx(x, y + r)..][..w];
+            let rr = &ref_p.data[ry * ref_p.stride..];
+            for (c, &a) in sr.iter().enumerate() {
+                let rx = (bx + c as i32).clamp(0, last_x) as usize;
+                sum += a.abs_diff(rr[rx]) as u64;
+            }
+        }
+    }
+    if sub_step > 1 {
+        sum * sub_step as u64
+    } else {
+        sum
+    }
+}
+
+/// Estimates a clamped even quarter-pel motion vector `[drow, dcol]` (in 1/8-pel units) for
+/// block `(row, col, bw4, bh4)` minimizing `SAD + lambda_sad * mv_bits(mv - pred_mv)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn estimate_mv(
+    src_y: &Plane,
+    ref_buf: &RefBuffer,
+    cdf: &Cdfs,
+    mi_rows: usize,
+    mi_cols: usize,
+    row: usize,
+    col: usize,
+    bw4: usize,
+    bh4: usize,
+    stack: &MvStack,
+    pred_mv: [i32; 2],
+    lambda_sad: f64,
+    speed: SpeedPreset,
+) -> [i32; 2] {
+    let x = col * 4;
+    let y = row * 4;
+    let w = bw4 * 4;
+    let h = bh4 * 4;
+    let ref_y = &ref_buf.planes[0];
+    let (rw, rh) = (ref_buf.widths[0], ref_buf.heights[0]);
+    let sub_step = if h >= 32 { 2 } else { 1 };
+    let max_disp = match speed {
+        SpeedPreset::Fast => 32i32,
+        SpeedPreset::Medium | SpeedPreset::Slow => 64i32,
+    };
+
+    let int_cost = |dy: i32, dx: i32| -> (f64, [i32; 2]) {
+        let mv = clamp_block_mv(mi_rows, mi_cols, row, col, bw4, bh4, [dy * 8, dx * 8]);
+        let sad = integer_sad(src_y, ref_y, rw, rh, x, y, w, h, dy, dx, sub_step) as f64;
+        let bits = mv_bits(cdf, [mv[0] - pred_mv[0], mv[1] - pred_mv[1]]);
+        (sad + lambda_sad * bits, mv)
+    };
+
+    let (mut best_cost, mut best_mv) = int_cost(0, 0);
+    let mut best_d = [0i32, 0i32];
+
+    for cand in std::iter::once(pred_mv).chain(stack.mvs[..stack.count.min(3)].iter().copied()) {
+        let dy = ((cand[0] + 4) >> 3).clamp(-max_disp, max_disp);
+        let dx = ((cand[1] + 4) >> 3).clamp(-max_disp, max_disp);
+        if [dy, dx] == best_d {
+            continue;
+        }
+        let (c, mv) = int_cost(dy, dx);
+        if c < best_cost {
+            best_cost = c;
+            best_mv = mv;
+            best_d = [dy, dx];
+        }
+    }
+
+    let steps: &[i32] = match speed {
+        SpeedPreset::Fast => &[8, 4, 2, 1],
+        SpeedPreset::Medium | SpeedPreset::Slow => &[16, 8, 4, 2, 1],
+    };
+    const DIRS: [[i32; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+    for &step in steps {
+        for _ in 0..3 {
+            let mut improved = false;
+            let base = best_d;
+            for dir in DIRS {
+                let ny = (base[0] + dir[0] * step).clamp(-max_disp, max_disp);
+                let nx = (base[1] + dir[1] * step).clamp(-max_disp, max_disp);
+                if [ny, nx] == base {
+                    continue;
+                }
+                let (c, mv) = int_cost(ny, nx);
+                if c < best_cost {
+                    best_cost = c;
+                    best_mv = mv;
+                    best_d = [ny, nx];
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+
+    // Half-pel (and quarter-pel on Slow) refinement around integer winner.
+    if speed != SpeedPreset::Fast {
+        let mut pred_plane = Plane {
+            data: vec![0u16; w * h],
+            stride: w,
+            x0: x,
+            y0: y,
+        };
+        let eval_subpel = |cand_mv: [i32; 2], best: &mut (f64, [i32; 2]), tmp: &mut Plane| {
+            let mv = clamp_block_mv(mi_rows, mi_cols, row, col, bw4, bh4, cand_mv);
+            if mv == best.1 {
+                return;
+            }
+            predict_inter_plane(ref_buf, 0, 0, 0, x, y, w, h, mv, tmp);
+            let mut sad = 0u64;
+            for r in (0..h).step_by(sub_step) {
+                let sr = &src_y.data[src_y.idx(x, y + r)..][..w];
+                let pr = &tmp.data[r * w..][..w];
+                for (&a, &b) in sr.iter().zip(pr) {
+                    sad += a.abs_diff(b) as u64;
+                }
+            }
+            let sad = (sad * sub_step as u64) as f64;
+            let bits = mv_bits(cdf, [mv[0] - pred_mv[0], mv[1] - pred_mv[1]]);
+            let c = sad + lambda_sad * bits;
+            if c < best.0 {
+                *best = (c, mv);
+            }
+        };
+        let mut best = (best_cost, best_mv);
+        let center_hp = best.1;
+        for dir in [
+            [-4, 0],
+            [4, 0],
+            [0, -4],
+            [0, 4],
+            [-4, -4],
+            [-4, 4],
+            [4, -4],
+            [4, 4],
+        ] {
+            eval_subpel(
+                [center_hp[0] + dir[0], center_hp[1] + dir[1]],
+                &mut best,
+                &mut pred_plane,
+            );
+        }
+        if speed == SpeedPreset::Slow {
+            let center_qp = best.1;
+            for dir in [[-2, 0], [2, 0], [0, -2], [0, 2]] {
+                eval_subpel(
+                    [center_qp[0] + dir[0], center_qp[1] + dir[1]],
+                    &mut best,
+                    &mut pred_plane,
+                );
+            }
+        }
+        best_mv = best.1;
+    }
+
+    best_mv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heifer_av1_dec::SymbolDecoder;
+
+    fn read_mv_test(sd: &mut SymbolDecoder<'_>, cdf: &mut Cdfs, ctx: usize) -> [i32; 2] {
+        let joint = sd.read_symbol(&mut cdf.mv_joint[ctx]).unwrap();
+        let mut diff = [0i32; 2];
+        for comp in 0..2 {
+            let present = match comp {
+                0 => joint == 2 || joint == 3,
+                _ => joint == 1 || joint == 3,
+            };
+            if !present {
+                continue;
+            }
+            let sign = sd.read_symbol(&mut cdf.mv_sign[ctx][comp]).unwrap() == 1;
+            let class = sd.read_symbol(&mut cdf.mv_class[ctx][comp]).unwrap();
+            let mag = if class == 0 {
+                let bit = sd.read_symbol(&mut cdf.mv_class0_bit[ctx][comp]).unwrap();
+                let fr = sd
+                    .read_symbol(&mut cdf.mv_class0_fr[ctx][comp][bit])
+                    .unwrap();
+                (((bit << 3) | (fr << 1) | 1) + 1) as i32
+            } else {
+                let mut d = 0usize;
+                for (i, bit_cdf) in cdf.mv_bit[ctx][comp].iter_mut().enumerate().take(class) {
+                    d |= sd.read_symbol(bit_cdf).unwrap() << i;
+                }
+                let fr = sd.read_symbol(&mut cdf.mv_fr[ctx][comp]).unwrap();
+                ((2 << (class + 2)) + ((d << 3) | (fr << 1) | 1) + 1) as i32
+            };
+            diff[comp] = if sign { -mag } else { mag };
+        }
+        diff
+    }
+
+    #[test]
+    fn mv_round_trips_with_decoder() {
+        let samples: &[[i32; 2]] = &[
+            [0, 0],
+            [2, 0],
+            [0, -2],
+            [4, -6],
+            [-14, 16],
+            [18, -32],
+            [34, -64],
+            [66, -128],
+            [-256, 510],
+            [1024, -2048],
+            [4096, -8190],
+            [-16382, 16382],
+        ];
+        let mut enc_cdf = Cdfs::new(0);
+        let mut enc = SymbolEncoder::new(false);
+        for &d in samples {
+            write_mv(&mut enc, &mut enc_cdf, d);
+        }
+        let bytes = enc.finish();
+
+        let mut dec_cdf = Cdfs::new(0);
+        let mut sd = SymbolDecoder::new(&bytes, false).unwrap();
+        for &expected in samples {
+            let decoded = read_mv_test(&mut sd, &mut dec_cdf, 0);
+            assert_eq!(decoded, expected, "MV round-trip mismatch for {expected:?}");
+        }
+    }
+}
