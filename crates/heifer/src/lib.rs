@@ -82,6 +82,7 @@ mod hevc {
 }
 #[doc(hidden)]
 pub mod color;
+mod control;
 mod depth;
 #[cfg(feature = "encoder")]
 mod encode;
@@ -100,6 +101,7 @@ mod reader;
 mod sequence;
 mod uncompressed;
 
+pub use control::{DecodeControl, DecodeProgress};
 pub use depth::{DepthInfo, DepthRepresentation};
 #[cfg(feature = "encoder")]
 pub use encode::{
@@ -108,29 +110,36 @@ pub use encode::{
     encode_to_size, encode_with_metadata, fit_to_size,
 };
 pub use hdr::{
-    APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, decode_hdr, decode_hdr_with_options,
-    read_gain_map, read_gain_map_with_options,
+    APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, ToneMapCurve, decode_hdr,
+    decode_hdr_with_options, read_gain_map, read_gain_map_with_options,
 };
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
 pub use heifer_isobmff::{
-    ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume,
+    ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume, MetadataAction,
 };
 pub use image::{Image, Sample};
 pub use iptc::{Dataset, Iptc};
 pub use metadata::{
-    Exif, Metadata, Regions, item_iptc, item_metadata, item_regions, read_iptc, read_metadata,
-    read_regions,
+    Exif, Metadata, MetadataPatch, Regions, item_iptc, item_metadata, item_regions, read_iptc,
+    read_metadata, read_regions, remux_item_metadata, remux_metadata, strip_exif_gps,
 };
-pub use preview::{PreviewOptions, decode_preview_rgba8};
+pub use preview::{PreviewOptions, decode_preview_rgba8, decode_preview_rgba8_with_control};
 pub use reader::{
-    ReadError, decode_reader, decode_reader_preview_rgba8, decode_reader_rgba8,
-    decode_reader_srgb_rgba8, decode_reader_with_options, read_gain_map_reader, read_info_reader,
-    read_metadata_reader,
+    ReadError, decode_reader, decode_reader_preview_rgba8,
+    decode_reader_preview_rgba8_with_control, decode_reader_region, decode_reader_region_rgba8,
+    decode_reader_region_rgba8_with_control, decode_reader_region_srgb,
+    decode_reader_region_srgb_rgba8, decode_reader_region_srgb_rgba8_with_control,
+    decode_reader_region_srgb_with_options, decode_reader_region_with_control,
+    decode_reader_region_with_options, decode_reader_rgba8, decode_reader_rgba8_with_control,
+    decode_reader_srgb_rgba8, decode_reader_srgb_rgba8_with_control,
+    decode_reader_srgb_with_control, decode_reader_with_control, decode_reader_with_options,
+    read_gain_map_reader, read_info_reader, read_metadata_reader,
 };
 pub use sequence::{
     FrameInfo, SequenceFrames, SequenceInfo, decode_sequence, decode_sequence_frame,
-    decode_sequence_frame_with_options, decode_sequence_with_options, read_sequence,
+    decode_sequence_frame_with_control, decode_sequence_frame_with_options,
+    decode_sequence_with_control, decode_sequence_with_options, read_sequence,
 };
 
 use color::{
@@ -180,6 +189,35 @@ pub enum Error {
     /// The file is inconsistent.
     #[error("invalid file: {0}")]
     Invalid(&'static str),
+    /// Decoding was cancelled via [`DecodeControl::cancel`].
+    #[error("decoding cancelled")]
+    Cancelled,
+}
+
+/// Rectangular pixel region in post-transform display coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Region {
+    /// Left edge in pixels (from the left of the display image).
+    pub x: u32,
+    /// Top edge in pixels (from the top of the display image).
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl Region {
+    /// Creates a region at `(x, y)` of size `width × height`.
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 }
 
 /// Limits protecting against malicious files.
@@ -870,6 +908,17 @@ pub fn decode_with_options(bytes: &[u8], options: &Options) -> Result<Image, Err
     decode_item_with(&file, file.primary_id, 0, options)
 }
 
+/// Like [`decode_with_options`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_with_control(
+    bytes: &[u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_item_controlled(&file, file.primary_id, 0, options, Some(control))
+}
+
 /// Like [`decode_with_options`], at 8 bits per sample whatever the coded depth: half the memory,
 /// which counts on large photos.
 ///
@@ -879,6 +928,17 @@ pub fn decode_with_options(bytes: &[u8], options: &Options) -> Result<Image, Err
 pub fn decode_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
     let file = HeifFile::parse(bytes)?;
     decode_item_with(&file, file.primary_id, 0, options)
+}
+
+/// Like [`decode_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_rgba8_with_control(
+    bytes: &[u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_item_controlled(&file, file.primary_id, 0, options, Some(control))
 }
 
 /// Like [`decode`], with the samples converted to sRGB: from the image's embedded ICC profile
@@ -902,11 +962,155 @@ pub fn decode_srgb_with_options(bytes: &[u8], options: &Options) -> Result<Image
     decode_srgb_item(&file, file.primary_id, options)
 }
 
+/// Like [`decode_srgb_with_options`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_srgb_with_control(
+    bytes: &[u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_srgb_item_controlled(&file, file.primary_id, None, options, Some(control))
+}
+
 /// Like [`decode_srgb`], at 8 bits per sample whatever the coded depth: half the memory, which
 /// counts on large photos (see [`decode_rgba8`] for the caveat on 10- and 12-bit files).
 pub fn decode_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
     let file = HeifFile::parse(bytes)?;
     decode_srgb_item(&file, file.primary_id, options)
+}
+
+/// Like [`decode_srgb_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_srgb_rgba8_with_control(
+    bytes: &[u8],
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_srgb_item_controlled(&file, file.primary_id, None, options, Some(control))
+}
+
+/// Like [`decode_srgb`], converting samples to Display P3 instead of sRGB.
+pub fn decode_display_p3(bytes: &[u8]) -> Result<Image, Error> {
+    decode_display_p3_with_options(bytes, &Options::default())
+}
+
+/// Like [`decode_display_p3`], with options.
+pub fn decode_display_p3_with_options(bytes: &[u8], options: &Options) -> Result<Image, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_color_item_controlled(
+        &file,
+        file.primary_id,
+        None,
+        options,
+        None,
+        icc::TargetColorSpace::DisplayP3,
+    )
+}
+
+/// Like [`decode_display_p3`], at 8 bits per sample.
+pub fn decode_display_p3_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_color_item_controlled(
+        &file,
+        file.primary_id,
+        None,
+        options,
+        None,
+        icc::TargetColorSpace::DisplayP3,
+    )
+}
+
+/// Decodes a rectangular region of interest (`region`) of the primary image in post-transform
+/// display coordinates.
+///
+/// For tiled grids (`grid`), only the tiles intersecting `region` are decoded, so cropping a small
+/// region from a 48–200 MP grid avoids decoding (and allocating) the full image. Non-grid and
+/// alpha-attached images fall back to decoding and cropping `region`.
+pub fn decode_region(bytes: &[u8], region: Region) -> Result<Image, Error> {
+    decode_region_with_options(bytes, region, &Options::default())
+}
+
+/// Like [`decode_region`], with decoding options.
+pub fn decode_region_with_options(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+) -> Result<Image, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_region_item(&file, file.primary_id, region, options, None)
+}
+
+/// Like [`decode_region_with_options`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_region_with_control(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_region_item(&file, file.primary_id, region, options, Some(control))
+}
+
+/// Like [`decode_region_with_options`], at 8 bits per sample.
+pub fn decode_region_rgba8(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+) -> Result<Image<u8>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_region_item(&file, file.primary_id, region, options, None)
+}
+
+/// Like [`decode_region_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_region_rgba8_with_control(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_region_item(&file, file.primary_id, region, options, Some(control))
+}
+
+/// Like [`decode_region`], with samples converted to sRGB.
+pub fn decode_region_srgb(bytes: &[u8], region: Region) -> Result<Image, Error> {
+    decode_region_srgb_with_options(bytes, region, &Options::default())
+}
+
+/// Like [`decode_region_srgb`], with decoding options.
+pub fn decode_region_srgb_with_options(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+) -> Result<Image, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
+}
+
+/// Like [`decode_region_srgb`], at 8 bits per sample.
+pub fn decode_region_srgb_rgba8(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+) -> Result<Image<u8>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
+}
+
+/// Like [`decode_region_srgb_rgba8`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_region_srgb_rgba8_with_control(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image<u8>, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, Some(control))
 }
 
 /// Decodes every top-level image of a HEIF/HEIC file, not just the primary one.
@@ -1124,17 +1328,50 @@ pub(crate) fn decode_srgb_item<S: Sample>(
     id: ItemId,
     options: &Options,
 ) -> Result<Image<S>, Error> {
-    let hdr = file.icc_profile(id)?.is_none() && matches!(nclx(file, id)?, Some((_, 16 | 18)));
-    if !hdr || S::depth(16) == 16 {
-        let image = decode_item_with::<S>(file, id, 0, options)?;
-        return to_srgb_with_options(file, id, image, options);
-    }
-    let wide = to_srgb_with_options(
+    decode_srgb_item_controlled(file, id, None, options, None)
+}
+
+pub(crate) fn decode_srgb_item_controlled<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    region: Option<Region>,
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Image<S>, Error> {
+    decode_color_item_controlled(
         file,
         id,
-        decode_item_with::<u16>(file, id, 0, options)?,
+        region,
         options,
-    )?;
+        control,
+        icc::TargetColorSpace::Srgb,
+    )
+}
+
+fn decode_color_item_controlled<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    region: Option<Region>,
+    options: &Options,
+    control: Option<&DecodeControl>,
+    target: icc::TargetColorSpace,
+) -> Result<Image<S>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    let hdr = file.icc_profile(id)?.is_none() && matches!(nclx(file, id)?, Some((_, 16 | 18)));
+    if !hdr || S::depth(16) == 16 {
+        let image = match region {
+            Some(r) => decode_region_item::<S>(file, id, r, options, control)?,
+            None => decode_item_controlled::<S>(file, id, 0, options, control)?,
+        };
+        return to_target_color_with_options(file, id, image, options, target);
+    }
+    let wide_raw = match region {
+        Some(r) => decode_region_item::<u16>(file, id, r, options, control)?,
+        None => decode_item_controlled::<u16>(file, id, 0, options, control)?,
+    };
+    let wide = to_target_color_with_options(file, id, wide_raw, options, target)?;
     // Only `u8` has a depth below 16.
     Ok(Image {
         width: wide.width,
@@ -1155,13 +1392,23 @@ pub(crate) fn decode_srgb_item<S: Sample>(
 pub(crate) fn to_srgb_with_options<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
+    image: Image<S>,
+    options: &Options,
+) -> Result<Image<S>, Error> {
+    to_target_color_with_options(file, id, image, options, icc::TargetColorSpace::Srgb)
+}
+
+fn to_target_color_with_options<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
     mut image: Image<S>,
     options: &Options,
+    target: icc::TargetColorSpace,
 ) -> Result<Image<S>, Error> {
     if let Some(icc) = file.icc_profile(id)? {
         return match icc::Profile::parse(icc) {
             Ok(profile) => {
-                profile.to_srgb(&mut image);
+                profile.to_target(&mut image, target);
                 Ok(image)
             }
             Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
@@ -1181,7 +1428,7 @@ pub(crate) fn to_srgb_with_options<S: Sample>(
         });
     match nclx(file, id)? {
         Some((primaries, transfer)) => {
-            match icc::from_primaries(&mut image, primaries, transfer, peak_nits) {
+            match icc::from_primaries_to(&mut image, primaries, transfer, peak_nits, target) {
                 Ok(()) => Ok(image),
                 Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
                 Err(e) => Err(e),
@@ -1306,12 +1553,182 @@ pub fn decode_item(file: &HeifFile<'_>, id: ItemId, options: &Options) -> Result
     decode_item_with(file, id, 0, options)
 }
 
+fn find_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ItemId>, Error> {
+    let item = file.item(id)?;
+    // Coded images attach their alpha plane when decoded.
+    if !matches!(&item.item_type.0, b"hvc1" | b"av01") {
+        for aux in file.referencing_items(id, b"auxl") {
+            if is_alpha_item(file, aux)? {
+                return Ok(Some(aux));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "avif")]
+fn av1_tile_bit_depth(file: &HeifFile<'_>, id: ItemId) -> Result<Option<u8>, Error> {
+    Ok(file.av1_config(id)?.map(|c| c.bit_depth))
+}
+
+#[cfg(not(feature = "avif"))]
+fn av1_tile_bit_depth(_file: &HeifFile<'_>, _id: ItemId) -> Result<Option<u8>, Error> {
+    Ok(None)
+}
+
+pub(crate) struct GridRegionPlan {
+    pub(crate) crop: (u32, u32, u32, u32),
+    pub(crate) xform: GridTransform,
+    pub(crate) roi_size: (u32, u32),
+    pub(crate) raw_bit_depth: u8,
+    pub(crate) tile_ids: Vec<ItemId>,
+}
+
+pub(crate) fn grid_region_plan(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    region: Region,
+) -> Result<Option<GridRegionPlan>, Error> {
+    if file.item(id)?.item_type.0 != *b"grid" || find_alpha_item(file, id)?.is_some() {
+        return Ok(None);
+    }
+    let Some((base_crop, xform)) = fusable_grid_transforms(file, id)? else {
+        return Ok(None);
+    };
+    let grid = file.grid(id)?;
+    let tiles = file.referenced_items(id, b"dimg");
+    let columns = u32::from(grid.columns);
+    let rows = u32::from(grid.rows);
+    if tiles.is_empty() || tiles.len() != rows as usize * columns as usize {
+        return Err(Error::Invalid(
+            "grid tile count does not match its rows and columns",
+        ));
+    }
+    let Some((tw, th)) = file.image_size(tiles[0])? else {
+        return Ok(None);
+    };
+    if tw == 0 || th == 0 {
+        return Err(Error::Invalid("grid tile size is zero"));
+    }
+    let raw_bit_depth = if let Some(c) = file.hevc_config(tiles[0])? {
+        c.bit_depth_luma.max(c.bit_depth_chroma)
+    } else if let Some(c) = av1_tile_bit_depth(file, tiles[0])? {
+        c
+    } else {
+        return Ok(None);
+    };
+    let max = u64::from(u32::MAX);
+    if u64::from(columns) * u64::from(tw) > max || u64::from(rows) * u64::from(th) > max {
+        return Err(Error::Invalid("grid tiles span more than 2^32 samples"));
+    }
+    let plain = tiles
+        .iter()
+        .all(|&t| is_plain_coded_image(file, t).unwrap_or(false));
+    let tiles_cover_grid = u64::from(columns) * u64::from(tw) >= u64::from(grid.output_width)
+        && u64::from(rows) * u64::from(th) >= u64::from(grid.output_height);
+    if !plain || !tiles_cover_grid {
+        return Ok(None);
+    }
+    let (base_x, base_y, base_w, base_h) =
+        base_crop.unwrap_or((0, 0, grid.output_width, grid.output_height));
+    let (disp_w, disp_h) = xform.output_size(base_w, base_h);
+    let rx = region.x.min(disp_w);
+    let ry = region.y.min(disp_h);
+    let rw = region.width.min(disp_w - rx);
+    let rh = region.height.min(disp_h - ry);
+    let (fx0, fx1, fy0, fy1) = if xform.swap_xy {
+        (ry, ry + rh, rx, rx + rw)
+    } else {
+        (rx, rx + rw, ry, ry + rh)
+    };
+    let sx0 = if xform.flip_x { base_w - fx1 } else { fx0 };
+    let sy0 = if xform.flip_y { base_h - fy1 } else { fy0 };
+    let (cw, ch) = (fx1 - fx0, fy1 - fy0);
+    let (cx, cy) = (base_x + sx0, base_y + sy0);
+    let mut tile_ids = Vec::new();
+    if cw > 0 && ch > 0 {
+        for r in 0..rows {
+            let y0 = r * th;
+            let iy0 = y0.max(cy);
+            let iy1 = (y0 + th).min(grid.output_height).min(cy + ch);
+            if iy0 >= iy1 {
+                continue;
+            }
+            for c in 0..columns {
+                let x0 = c * tw;
+                let ix0 = x0.max(cx);
+                let ix1 = (x0 + tw).min(grid.output_width).min(cx + cw);
+                if ix0 < ix1 {
+                    tile_ids.push(tiles[r as usize * columns as usize + c as usize]);
+                }
+            }
+        }
+    }
+    Ok(Some(GridRegionPlan {
+        crop: (cx, cy, cw, ch),
+        xform,
+        roi_size: (rw, rh),
+        raw_bit_depth,
+        tile_ids,
+    }))
+}
+
+pub(crate) fn decode_region_item<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    region: Region,
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Image<S>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    if let Some(plan) = grid_region_plan(file, id, region)? {
+        let max_pixels = options.max_pixels_for::<S>();
+        if max_pixels == 0 {
+            return Err(Error::Invalid("image exceeds size limit"));
+        }
+        let bit_depth = S::depth(plan.raw_bit_depth);
+        if plan.roi_size.0 == 0 || plan.roi_size.1 == 0 {
+            return Ok(Image::filled_samples(0, 0, bit_depth, [S::default(); 4]));
+        }
+        check_size(plan.roi_size.0, plan.roi_size.1, max_pixels)?;
+        let (img, applied) = decode_grid_controlled(
+            file,
+            id,
+            0,
+            options,
+            Some(plan.crop),
+            plan.xform,
+            control,
+            true,
+        )?;
+        debug_assert!(applied);
+        return Ok(img);
+    }
+    let full = decode_item_controlled::<S>(file, id, 0, options, control)?;
+    Ok(full.crop(region.x, region.y, region.width, region.height))
+}
+
 fn decode_item_with<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     depth: u32,
     options: &Options,
 ) -> Result<Image<S>, Error> {
+    decode_item_controlled(file, id, depth, options, None)
+}
+
+fn decode_item_controlled<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    depth: u32,
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Image<S>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
@@ -1323,16 +1740,7 @@ fn decode_item_with<S: Sample>(
         check_derived_graph(file, id, max_pixels)?;
     }
     let item = file.item(id)?;
-    let mut alpha_id = None;
-    // Coded images attach their alpha plane when decoded.
-    if !matches!(&item.item_type.0, b"hvc1" | b"av01") {
-        for aux in file.referencing_items(id, b"auxl") {
-            if is_alpha_item(file, aux)? {
-                alpha_id = Some(aux);
-                break;
-            }
-        }
-    }
+    let alpha_id = find_alpha_item(file, id)?;
     let mut fused_transforms = false;
     let mut image = match &item.item_type.0 {
         b"hvc1" => decode_hvc1(file, id, options)?,
@@ -1342,47 +1750,54 @@ fn decode_item_with<S: Sample>(
             if alpha_id.is_none() {
                 if let Some((crop, xform)) = fusable_grid_transforms(file, id)? {
                     if !xform.is_identity() || crop.is_some() {
-                        let (img, applied) =
-                            decode_grid_with_transform(file, id, depth, options, crop, xform)?;
+                        let (img, applied) = decode_grid_controlled(
+                            file, id, depth, options, crop, xform, control, false,
+                        )?;
                         fused_transforms = applied;
                         img
                     } else {
-                        decode_grid_with_transform(
+                        decode_grid_controlled(
                             file,
                             id,
                             depth,
                             options,
                             None,
                             GridTransform::default(),
+                            control,
+                            false,
                         )?
                         .0
                     }
                 } else {
-                    decode_grid_with_transform(
+                    decode_grid_controlled(
                         file,
                         id,
                         depth,
                         options,
                         None,
                         GridTransform::default(),
+                        control,
+                        false,
                     )?
                     .0
                 }
             } else {
-                decode_grid_with_transform(
+                decode_grid_controlled(
                     file,
                     id,
                     depth,
                     options,
                     None,
                     GridTransform::default(),
+                    control,
+                    false,
                 )?
                 .0
             }
         }
-        b"iovl" => decode_overlay(file, id, depth, options)?,
+        b"iovl" => decode_overlay(file, id, depth, options, control)?,
         b"iden" => match file.referenced_items(id, b"dimg")[..] {
-            [source] => decode_item_with(file, source, depth + 1, options)?,
+            [source] => decode_item_controlled(file, source, depth + 1, options, control)?,
             _ => return Err(Error::Invalid("iden item without exactly one source")),
         },
         _ => {
@@ -1396,7 +1811,7 @@ fn decode_item_with<S: Sample>(
     if let Some(aux) = alpha_id {
         attach_alpha_image(
             &mut image,
-            &decode_item_with(file, aux, depth + 1, options)?,
+            &decode_item_controlled(file, aux, depth + 1, options, control)?,
         )?;
     }
     if fused_transforms {
@@ -2038,14 +2453,19 @@ pub(crate) fn decode_plain_tile<'w>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_grid_with_transform<S: Sample>(
+fn decode_grid_controlled<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     depth: u32,
     options: &Options,
     crop: Option<(u32, u32, u32, u32)>,
     xform: GridTransform,
+    control: Option<&DecodeControl>,
+    allow_large_grid_roi: bool,
 ) -> Result<(Image<S>, bool), Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let grid = file.grid(id)?;
     let tiles = file.referenced_items(id, b"dimg");
     let columns = u32::from(grid.columns);
@@ -2056,15 +2476,31 @@ fn decode_grid_with_transform<S: Sample>(
         ));
     }
     let max_pixels = options.max_pixels_for::<S>();
-    check_size(grid.output_width, grid.output_height, max_pixels)?;
+    if allow_large_grid_roi {
+        if let Some((_, _, cw, ch)) = crop {
+            if cw > 0 && ch > 0 {
+                check_size(cw, ch, max_pixels)?;
+            }
+        } else {
+            check_size(grid.output_width, grid.output_height, max_pixels)?;
+        }
+    } else {
+        check_size(grid.output_width, grid.output_height, max_pixels)?;
+    }
 
-    // Tile size and bit depth come from the tiles' `ispe` and `hvcC` properties, so that all
-    // tiles can be decoded in parallel. Otherwise, decode the first tile to find out.
+    // Tile size and bit depth come from the tiles' `ispe` and `hvcC`/`av1C` properties, so that
+    // all tiles can be decoded in parallel without reading out-of-ROI tiles first.
     let mut first_tile = None;
-    let (tw, th, bit_depth) = match (file.image_size(tiles[0])?, file.hevc_config(tiles[0])?) {
-        (Some((w, h)), Some(c)) => (w, h, S::depth(c.bit_depth_luma.max(c.bit_depth_chroma))),
+    let tile_depth = if let Some(c) = file.hevc_config(tiles[0])? {
+        Some(S::depth(c.bit_depth_luma.max(c.bit_depth_chroma)))
+    } else {
+        av1_tile_bit_depth(file, tiles[0])?.map(S::depth)
+    };
+    let (tw, th, bit_depth) = match (file.image_size(tiles[0])?, tile_depth) {
+        (Some((w, h)), Some(depth)) => (w, h, depth),
         _ => {
-            let tile: Image<S> = decode_item_with(file, tiles[0], depth + 1, options)?;
+            let tile: Image<S> =
+                decode_item_controlled(file, tiles[0], depth + 1, options, control)?;
             let size = (tile.width, tile.height, tile.bit_depth);
             first_tile = Some(tile);
             size
@@ -2138,6 +2574,8 @@ fn decode_grid_with_transform<S: Sample>(
             ty0: usize,
             w: usize,
             h: usize,
+            vis_w: usize,
+            vis_h: usize,
             dx0: usize,
             dy0: usize,
             slot: usize,
@@ -2151,6 +2589,7 @@ fn decode_grid_with_transform<S: Sample>(
             } else {
                 sy0
             };
+            let vis_h = th.min(grid.output_height - r * th) as usize;
             for (c_idx, &(c, tx0, sx0, w)) in active_cols.iter().enumerate() {
                 let px_idx = if xform.flip_x { n_c - 1 - c_idx } else { c_idx };
                 let rx0 = if xform.flip_x {
@@ -2158,6 +2597,7 @@ fn decode_grid_with_transform<S: Sample>(
                 } else {
                     sx0
                 };
+                let vis_w = tw.min(grid.output_width - c * tw) as usize;
                 let (dst_xb, dst_yb, dx0, dy0) = if xform.swap_xy {
                     (py_idx, px_idx, ry0, rx0)
                 } else {
@@ -2169,6 +2609,8 @@ fn decode_grid_with_transform<S: Sample>(
                     ty0,
                     w,
                     h,
+                    vis_w,
+                    vis_h,
                     dx0,
                     dy0,
                     slot: dst_yb * n_xb + dst_xb,
@@ -2176,10 +2618,14 @@ fn decode_grid_with_transform<S: Sample>(
             }
         }
         let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
-        let threads = options.threads().min(jobs.len());
+        let total = jobs.len();
+        let threads = options.threads().min(total);
         if threads <= 1 {
             let mut ws = GridWorkspace::<S>::default();
-            for job in &jobs {
+            for (done, job) in jobs.iter().enumerate() {
+                if let Some(c) = control {
+                    c.check()?;
+                }
                 let (view, params) = decode_plain_tile(
                     file,
                     job.tile_id,
@@ -2190,7 +2636,12 @@ fn decode_grid_with_transform<S: Sample>(
                     hevc_options,
                     &mut ws.decode,
                 )?;
-                if xform.is_identity() && job.tx0 == 0 && job.ty0 == 0 {
+                if xform.is_identity()
+                    && job.tx0 == 0
+                    && job.ty0 == 0
+                    && job.w == job.vis_w
+                    && job.h == job.vis_h
+                {
                     frame_view_to_rgba_strided_with_scratch(
                         &view,
                         params,
@@ -2203,8 +2654,10 @@ fn decode_grid_with_transform<S: Sample>(
                         &mut ws.color,
                     );
                 } else {
-                    let src_w = job.tx0 + job.w;
-                    let src_h = job.ty0 + job.h;
+                    // Extend to at least the next chroma sample pair inside `vis_w × vis_h` so
+                    // 4:2:0 / 4:2:2 bilinear chroma upsampling matches full-tile decoding bit-for-bit.
+                    let src_w = (job.tx0 + job.w + 2).min(job.vis_w);
+                    let src_h = (job.ty0 + job.h + 2).min(job.vis_h);
                     ws.tile_rgba.resize(src_w * src_h * 4, S::default());
                     frame_view_to_rgba_strided_with_scratch(
                         &view,
@@ -2230,6 +2683,9 @@ fn decode_grid_with_transform<S: Sample>(
                         job.dy0,
                         xform,
                     );
+                }
+                if let Some(c) = control {
+                    c.report(done + 1, total);
                 }
             }
             return Ok((canvas, true));
@@ -2277,14 +2733,25 @@ fn decode_grid_with_transform<S: Sample>(
         let segments: Vec<std::sync::Mutex<Vec<&mut [S]>>> =
             segments.into_iter().map(std::sync::Mutex::new).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let completed = std::sync::atomic::AtomicUsize::new(0);
         let error = std::sync::Mutex::new(None);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
                     let mut ws = GridWorkspace::<S>::default();
                     loop {
+                        if let Some(c) = control
+                            && c.is_cancelled()
+                        {
+                            error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(Error::Cancelled);
+                            next.store(total, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= jobs.len() {
+                        if i >= total {
                             break;
                         }
                         let job = &jobs[i];
@@ -2299,7 +2766,12 @@ fn decode_grid_with_transform<S: Sample>(
                                 hevc_options,
                                 &mut ws.decode,
                             )?;
-                            if xform.is_identity() && job.tx0 == 0 && job.ty0 == 0 {
+                            if xform.is_identity()
+                                && job.tx0 == 0
+                                && job.ty0 == 0
+                                && job.w == job.vis_w
+                                && job.h == job.vis_h
+                            {
                                 let mut out =
                                     segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
                                 frame_view_to_rgba_into_with_scratch(
@@ -2311,8 +2783,8 @@ fn decode_grid_with_transform<S: Sample>(
                                     &mut ws.color,
                                 );
                             } else {
-                                let src_w = job.tx0 + job.w;
-                                let src_h = job.ty0 + job.h;
+                                let src_w = (job.tx0 + job.w + 2).min(job.vis_w);
+                                let src_h = (job.ty0 + job.h + 2).min(job.vis_h);
                                 ws.tile_rgba.resize(src_w * src_h * 4, S::default());
                                 frame_view_to_rgba_strided_with_scratch(
                                     &view,
@@ -2340,12 +2812,22 @@ fn decode_grid_with_transform<S: Sample>(
                             }
                             Ok(())
                         })();
-                        if let Err(e) = step {
-                            error
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get_or_insert(e);
-                            next.store(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+                        match step {
+                            Ok(()) => {
+                                if let Some(c) = control {
+                                    let done = completed
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    c.report(done, total);
+                                }
+                            }
+                            Err(e) => {
+                                error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(e);
+                                next.store(total, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                 });
@@ -2358,6 +2840,10 @@ fn decode_grid_with_transform<S: Sample>(
         return Ok((canvas, true));
     }
 
+    if allow_large_grid_roi {
+        check_size(grid.output_width, grid.output_height, max_pixels)?;
+    }
+
     let mut canvas = Image::filled_samples(
         grid.output_width,
         grid.output_height,
@@ -2366,12 +2852,16 @@ fn decode_grid_with_transform<S: Sample>(
     );
     let (canvas_w, canvas_h) = (canvas.width, canvas.height);
     let stride = canvas_w as usize * 4;
+    let total = tiles.len();
     let start = usize::from(first_tile.is_some());
-    let threads = options.threads().min(tiles.len() - start);
+    let threads = options.threads().min(total - start);
     if threads <= 1 && plain && first_tile.is_none() {
         let mut ws = GridWorkspace::<S>::default();
         let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         for (i, &tile_id) in tiles.iter().enumerate() {
+            if let Some(c) = control {
+                c.check()?;
+            }
             let x0 =
                 (u64::from(i as u32 % columns) * u64::from(tw)).min(u64::from(u32::MAX)) as u32;
             let y0 =
@@ -2401,6 +2891,9 @@ fn decode_grid_with_transform<S: Sample>(
                 h,
                 &mut ws.color,
             );
+            if let Some(c) = control {
+                c.report(i + 1, total);
+            }
         }
         return Ok((canvas, false));
     }
@@ -2459,7 +2952,7 @@ fn decode_grid_with_transform<S: Sample>(
         let tile = match tile {
             Some(t) => t,
             None => {
-                tile_storage = decode_item_with(file, tiles[i], depth + 1, options)?;
+                tile_storage = decode_item_controlled(file, tiles[i], depth + 1, options, control)?;
                 &tile_storage
             }
         };
@@ -2484,32 +2977,62 @@ fn decode_grid_with_transform<S: Sample>(
     };
     if let Some(tile) = &first_tile {
         place(0, Some(tile), None)?;
+        if let Some(c) = control {
+            c.report(1, total);
+        }
     }
 
     // Tiles are independent HEVC streams: decode them on several threads.
     if threads <= 1 {
         let mut ws = plain.then(GridWorkspace::<S>::default);
-        for i in start..tiles.len() {
+        for i in start..total {
+            if let Some(c) = control {
+                c.check()?;
+            }
             place(i, None, ws.as_mut())?;
+            if let Some(c) = control {
+                c.report(i + 1, total);
+            }
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(start);
+        let completed = std::sync::atomic::AtomicUsize::new(start);
         let error = std::sync::Mutex::new(None);
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
                     let mut ws = plain.then(GridWorkspace::<S>::default);
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= tiles.len() {
-                            break;
-                        }
-                        if let Err(e) = place(i, None, ws.as_mut()) {
+                        if let Some(c) = control
+                            && c.is_cancelled()
+                        {
                             error
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .get_or_insert(e);
-                            next.store(tiles.len(), std::sync::atomic::Ordering::Relaxed);
+                                .get_or_insert(Error::Cancelled);
+                            next.store(total, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= total {
+                            break;
+                        }
+                        match place(i, None, ws.as_mut()) {
+                            Ok(()) => {
+                                if let Some(c) = control {
+                                    let done = completed
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    c.report(done, total);
+                                }
+                            }
+                            Err(e) => {
+                                error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(e);
+                                next.store(total, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                 });
@@ -2594,6 +3117,7 @@ fn decode_overlay<S: Sample>(
     id: ItemId,
     depth: u32,
     options: &Options,
+    control: Option<&DecodeControl>,
 ) -> Result<Image<S>, Error> {
     let data = file.item_data(id)?;
     let inputs = file.referenced_items(id, b"dimg");
@@ -2619,7 +3143,7 @@ fn decode_overlay<S: Sample>(
 
     let images = inputs
         .iter()
-        .map(|&i| decode_item_with::<S>(file, i, depth + 1, options))
+        .map(|&i| decode_item_controlled::<S>(file, i, depth + 1, options, control))
         .collect::<Result<Vec<_>, _>>()?;
     let bit_depth = images.iter().map(|i| i.bit_depth).max().unwrap_or(8);
     // canvas_fill_value is given on 16 bits.
@@ -2696,8 +3220,16 @@ mod tests {
             flip_x: true,
             ..GridTransform::default()
         };
-        let result =
-            decode_grid_with_transform::<u16>(&file, grid, 0, &Options::default(), None, xform);
+        let result = decode_grid_controlled::<u16>(
+            &file,
+            grid,
+            0,
+            &Options::default(),
+            None,
+            xform,
+            None,
+            false,
+        );
         assert!(matches!(result, Err(Error::Invalid(_))));
     }
 
