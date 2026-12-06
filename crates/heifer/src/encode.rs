@@ -14,9 +14,9 @@
 //! of at most 512×512 pixels are coded as a single picture. The alpha channel, if any sample is
 //! not opaque, is coded as a monochrome auxiliary image.
 //!
-//! [`EncodeOptions::format`] selects full-resolution chroma (4:4:4) or lossless GBR coding instead.
+//! [`EncodeOptions::format`] selects 4:2:2, full-resolution chroma (4:4:4) or lossless GBR coding instead.
 //! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
-//! still images in 4:2:0 or 4:4:4, with alpha).
+//! 8/10/12-bit, 4:2:0, 4:2:2, 4:4:4 or lossless, with alpha).
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -81,7 +81,7 @@ pub enum EncodeCodec {
     /// HEVC: a HEIC file (default).
     #[default]
     Hevc,
-    /// AV1: an AVIF file. Still images only, in YCbCr 4:2:0 or 4:4:4 for now (requires the
+    /// AV1: an AVIF file (8/10/12-bit, YCbCr 4:2:0, 4:2:2, 4:4:4 or lossless; requires the
     /// `avif-encoder` feature).
     #[cfg(feature = "avif-encoder")]
     Av1,
@@ -215,6 +215,20 @@ impl EncodeOptions {
             self.keyframe_interval
         }
     }
+
+    pub(crate) fn target_bit_depth(&self, source_bit_depth: u8) -> u8 {
+        #[cfg(feature = "avif-encoder")]
+        if self.codec == EncodeCodec::Av1 {
+            return if source_bit_depth > 10 {
+                12
+            } else if source_bit_depth > 8 {
+                10
+            } else {
+                8
+            };
+        }
+        if source_bit_depth > 8 { 10 } else { 8 }
+    }
 }
 
 /// Encodes 8-bit RGBA pixels (row-major, 4 bytes per pixel) as a HEIC file. The alpha channel
@@ -273,7 +287,7 @@ pub fn encode_with_metadata(
 ) -> Result<Vec<u8>, Error> {
     check_image(image)?;
     let max = u32::from(image.max_value());
-    let bit_depth = if image.bit_depth > 8 { 10 } else { 8 };
+    let bit_depth = options.target_bit_depth(image.bit_depth);
     let target = (1u32 << bit_depth) - 1;
     let scale = |v: u16| ((u32::from(v) * target + max / 2) / max) as u16;
     encode_pixels(
@@ -367,7 +381,6 @@ pub fn encode_sequence(
         .first()
         .ok_or(Error::Invalid("image sequence without frames"))?;
     check_image(first)?;
-    check_still_codec(options, "image sequences")?;
     if durations.len() != frames.len() {
         return Err(Error::Invalid("one duration per frame is needed"));
     }
@@ -377,7 +390,7 @@ pub fn encode_sequence(
         ));
     }
     let (width, height, src_bit_depth) = (first.width, first.height, first.bit_depth);
-    let bit_depth = if src_bit_depth > 8 { 10 } else { 8 };
+    let bit_depth = options.target_bit_depth(src_bit_depth);
     let src_max = u32::from(first.max_value());
     let target_max = (1u32 << bit_depth) - 1;
     let scale = |v: u16| ((u32::from(v) * target_max + src_max / 2) / src_max) as u16;
@@ -420,6 +433,12 @@ pub fn encode_sequence(
         options,
         |i| pixel_at(first, i),
     )?;
+    #[cfg(feature = "avif-encoder")]
+    if options.codec == EncodeCodec::Av1 {
+        return avif::encode_sequence(
+            writer, frames, durations, bit_depth, has_alpha, src_max, options,
+        );
+    }
 
     // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
     let interval = options.sequence_keyframe_interval();
@@ -732,7 +751,6 @@ pub fn encode_hdr_with_metadata(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_image(base)?;
-    check_still_codec(options, "HDR gain maps")?;
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -747,7 +765,7 @@ pub fn encode_hdr_with_metadata(
     let payload = crate::hdr::tmap_payload(hdr.headroom)?;
 
     let max = u32::from(base.max_value());
-    let bit_depth = if base.bit_depth > 8 { 10 } else { 8 };
+    let bit_depth = options.target_bit_depth(base.bit_depth);
     let target = (1u32 << bit_depth) - 1;
     let scale = |v: u16| ((u32::from(v) * target + max / 2) / max) as u16;
     let mut writer = HeifWriter::new();
@@ -830,6 +848,10 @@ fn encode_monochrome(
     map: &[u8],
     options: &EncodeOptions,
 ) -> Result<ItemId, Error> {
+    #[cfg(feature = "avif-encoder")]
+    if options.codec == EncodeCodec::Av1 {
+        return avif::encode_monochrome(writer, width, height, map, options);
+    }
     let source = Source {
         width,
         height,
@@ -879,18 +901,6 @@ fn encode_monochrome(
         .map(|p| add_picture(writer, p, (TILE, TILE), true, 8, None, None))
         .collect();
     Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
-}
-
-/// Refuses `what` (a feature of HEIC files only) with AV1.
-fn check_still_codec(options: &EncodeOptions, what: &str) -> Result<(), Error> {
-    match options.codec {
-        EncodeCodec::Hevc => {
-            let _ = what; // only read when AV1 is compiled in
-            Ok(())
-        }
-        #[cfg(feature = "avif-encoder")]
-        EncodeCodec::Av1 => Err(Error::Unsupported(format!("AVIF encoding of {what}"))),
-    }
 }
 
 fn check_image(image: &Image) -> Result<(), Error> {
