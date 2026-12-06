@@ -34,6 +34,40 @@ const XYZ_TO_SRGB: [[f32; 3]; 3] = [
     [0.055_643, -0.204_026, 1.057_225],
 ];
 
+/// XYZ (D65) to linear Display P3.
+const XYZ_TO_DISPLAY_P3: [[f32; 3]; 3] = [
+    [2.493_497, -0.931_384, -0.402_711],
+    [-0.829_489, 1.762_664, 0.023_625],
+    [0.035_846, -0.076_172, 0.956_884],
+];
+
+/// Linear sRGB (D65) to linear Display P3 (D65).
+pub(crate) const SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
+    [0.822_462, 0.177_538, 0.0],
+    [0.033_194, 0.966_806, 0.0],
+    [0.017_083, 0.072_397, 0.910_520],
+];
+
+/// Target RGB output colour space (both use the sRGB/Display P3 OETF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetColorSpace {
+    Srgb,
+    DisplayP3,
+}
+
+impl TargetColorSpace {
+    const fn xyz_to_rgb(self) -> [[f32; 3]; 3] {
+        match self {
+            Self::Srgb => XYZ_TO_SRGB,
+            Self::DisplayP3 => XYZ_TO_DISPLAY_P3,
+        }
+    }
+}
+
+pub(crate) fn srgb_to_display_p3_linear(rgb: [f32; 3]) -> [f32; 3] {
+    mul(SRGB_TO_DISPLAY_P3, rgb)
+}
+
 /// Bradford chromatic adaptation, and its inverse.
 const BRADFORD: [[f32; 3]; 3] = [
     [0.8951, 0.2664, -0.1614],
@@ -221,12 +255,17 @@ fn rgb_to_xyz(
     ]
 }
 
-/// A linear-RGB (source primaries) to linear-sRGB matrix for an `nclx` code point, or `None`
-/// for primaries heifer does not know.
-fn primaries_matrix(primaries: u16) -> Option<[[f32; 3]; 3]> {
+/// A linear-RGB (source primaries) to target linear RGB matrix for an `nclx` code point, or
+/// `None` for primaries heifer does not know.
+fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3]; 3]> {
     // Code points are H.273 colour primaries.
     let (r, g, b, w) = match primaries {
-        1 | 2 => return Some(IDENTITY),
+        1 | 2 => {
+            return Some(match target {
+                TargetColorSpace::Srgb => IDENTITY,
+                TargetColorSpace::DisplayP3 => SRGB_TO_DISPLAY_P3,
+            });
+        }
         5 => (
             (0.640, 0.330),
             (0.290, 0.600),
@@ -251,17 +290,25 @@ fn primaries_matrix(primaries: u16) -> Option<[[f32; 3]; 3]> {
             (0.150, 0.060),
             (0.3140, 0.3510),
         ),
-        12 => (
-            (0.680, 0.320),
-            (0.265, 0.690),
-            (0.150, 0.060),
-            (0.3127, 0.3290),
-        ),
+        12 => {
+            if target == TargetColorSpace::DisplayP3 {
+                return Some(IDENTITY);
+            }
+            (
+                (0.680, 0.320),
+                (0.265, 0.690),
+                (0.150, 0.060),
+                (0.3127, 0.3290),
+            )
+        }
         _ => return None,
     };
     let to_xyz = rgb_to_xyz(r, g, b, w);
     let white = mul(to_xyz, [1.0, 1.0, 1.0]);
-    Some(compose(XYZ_TO_SRGB, compose(adapt(white, D65), to_xyz)))
+    Some(compose(
+        target.xyz_to_rgb(),
+        compose(adapt(white, D65), to_xyz),
+    ))
 }
 
 /// The sRGB transfer function, linear light to encoded value.
@@ -330,13 +377,30 @@ fn convert<S: Sample>(
 
 /// Converts an image to sRGB using `nclx` colour information, optionally using container
 /// `peak_nits` (`clli` / `mdcv`) to guide PQ/HLG highlight tone-mapping.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn from_primaries<S: Sample>(
     image: &mut Image<S>,
     primaries: u16,
     transfer: u16,
     peak_nits: Option<f32>,
 ) -> Result<(), Error> {
-    let matrix = primaries_matrix(primaries)
+    from_primaries_to(
+        image,
+        primaries,
+        transfer,
+        peak_nits,
+        TargetColorSpace::Srgb,
+    )
+}
+
+pub(crate) fn from_primaries_to<S: Sample>(
+    image: &mut Image<S>,
+    primaries: u16,
+    transfer: u16,
+    peak_nits: Option<f32>,
+    target: TargetColorSpace,
+) -> Result<(), Error> {
+    let matrix = primaries_matrix(primaries, target)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
     if matches!(transfer, 16 | 18) {
         tone_map(image, matrix, transfer, peak_nits);
@@ -345,7 +409,7 @@ pub(crate) fn from_primaries<S: Sample>(
     let curve = transfer_curve(transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
     if matrix == IDENTITY && curve == Curve::Srgb {
-        // Already sRGB: do not pay for a conversion, and leave the samples untouched.
+        // Already in the target RGB space: do not pay for a conversion, leave samples untouched.
         return Ok(());
     }
     convert(image, matrix, |_, x| curve.apply(x));
@@ -413,11 +477,12 @@ pub(crate) enum Profile {
     Lut(LutProfile),
 }
 
-/// A matrix/TRC RGB profile, converted to sRGB through the profile connection space.
+/// A matrix/TRC RGB profile, converted to sRGB or Display P3 through the profile connection
+/// space.
 pub(crate) struct MatrixTrc {
     curves: [Curve; 3],
-    /// Linear RGB in the profile's primaries to linear sRGB.
-    matrix: [[f32; 3]; 3],
+    /// Linear RGB in the profile's primaries to D65 XYZ, or `None` for grey profiles (`IDENTITY`).
+    to_xyz_d65: Option<[[f32; 3]; 3]>,
 }
 
 impl Profile {
@@ -443,7 +508,7 @@ impl Profile {
                 })?;
             return Ok(Self::MatrixTrc(MatrixTrc {
                 curves: [curve.clone(), curve.clone(), curve],
-                matrix: IDENTITY,
+                to_xyz_d65: None,
             }));
         }
         let expected_inputs = match color_space {
@@ -502,10 +567,15 @@ impl Profile {
     }
 
     /// Converts the image's samples to sRGB in place.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
+        self.to_target(image, TargetColorSpace::Srgb);
+    }
+
+    pub(crate) fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
         match self {
-            Self::MatrixTrc(profile) => profile.to_srgb(image),
-            Self::Lut(profile) => profile.to_srgb(image),
+            Self::MatrixTrc(profile) => profile.to_target(image, target),
+            Self::Lut(profile) => profile.to_target(image, target),
         }
     }
 }
@@ -532,10 +602,10 @@ impl MatrixTrc {
         // The colourants map RGB to the profile connection space, and their sum is the white
         // that R = G = B = 1 maps to: D50 for a matrix adapted to it (the norm in v4, and in
         // many v2 profiles), the media white otherwise. Adapting from that white to D65 is what
-        // a relative-colourimetric conversion to sRGB does; the `wtpt` tag, which describes the
-        // media white in absolute terms, is not needed for it.
+        // a relative-colourimetric conversion does; the `wtpt` tag, which describes the media white
+        // in absolute terms, is not needed for it.
         let white = mul(to_xyz, [1.0, 1.0, 1.0]);
-        let matrix = compose(XYZ_TO_SRGB, compose(adapt(white, D65), to_xyz));
+        let to_xyz_d65 = compose(adapt(white, D65), to_xyz);
 
         let curve = |signature: &[u8; 4]| {
             tag(data, count, signature)
@@ -543,12 +613,19 @@ impl MatrixTrc {
                 .ok_or_else(|| Error::Unsupported("ICC profile without tone curves".into()))
         };
         let curves = [curve(b"rTRC")?, curve(b"gTRC")?, curve(b"bTRC")?];
-        Ok(Self { curves, matrix })
+        Ok(Self {
+            curves,
+            to_xyz_d65: Some(to_xyz_d65),
+        })
     }
 
-    /// Converts the image's samples to sRGB in place.
-    fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
-        convert(image, self.matrix, |c, x| self.curves[c].apply(x))
+    /// Converts the image's samples to `target` in place.
+    fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
+        let matrix = match self.to_xyz_d65 {
+            Some(to_xyz_d65) => compose(target.xyz_to_rgb(), to_xyz_d65),
+            None => IDENTITY,
+        };
+        convert(image, matrix, |c, x| self.curves[c].apply(x))
     }
 }
 
@@ -571,13 +648,13 @@ pub(crate) struct LutProfile {
 }
 
 impl LutProfile {
-    /// Converts the image's samples to sRGB in place.
-    fn to_srgb<S: Sample>(&self, image: &mut Image<S>) {
+    /// Converts the image's samples to `target` in place.
+    fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
         let max = image.max_value();
         let scale = 1.0 / f32::from(max);
         let encode = SrgbEncoder::new(max);
-        // The PCS is D50; sRGB is D65.
-        let to_srgb = compose(XYZ_TO_SRGB, adapt(D50, D65));
+        // The PCS is D50; sRGB and Display P3 are D65.
+        let to_target = compose(target.xyz_to_rgb(), adapt(D50, D65));
         let is_cmyk = self.input_channels == 4;
 
         for pixel in image.data.chunks_exact_mut(4) {
@@ -612,7 +689,7 @@ impl LutProfile {
                     Stage::Clut3(clut) => value = clut.apply(value),
                 }
             }
-            let linear = mul(to_srgb, self.pcs_to_xyz(value));
+            let linear = mul(to_target, self.pcs_to_xyz(value));
             pixel[0] = S::from_u16(encode.encode(linear[0]));
             pixel[1] = S::from_u16(encode.encode(linear[1]));
             pixel[2] = S::from_u16(encode.encode(linear[2]));
