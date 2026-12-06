@@ -754,6 +754,108 @@ impl UncompressedConfig {
     }
 }
 
+/// Content light level information (`clli`, ISO/IEC 14496-12 / CTA-861.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContentLightLevel {
+    /// Maximum light level of any single pixel (`max_content_light_level`), in cd/m².
+    pub max_content_light_level: u16,
+    /// Maximum frame-average light level (`max_pic_average_light_level`), in cd/m².
+    pub max_pic_average_light_level: u16,
+}
+
+impl ContentLightLevel {
+    /// Creates a `clli` payload from `max_content_light_level` and `max_pic_average_light_level`.
+    pub const fn new(max_content_light_level: u16, max_pic_average_light_level: u16) -> Self {
+        Self {
+            max_content_light_level,
+            max_pic_average_light_level,
+        }
+    }
+
+    /// Parses the content of a `clli` box.
+    pub fn parse(content: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(content);
+        Ok(Self {
+            max_content_light_level: r.u16()?,
+            max_pic_average_light_level: r.u16()?,
+        })
+    }
+
+    /// Encodes this `clli` payload (4 bytes).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4);
+        out.extend_from_slice(&self.max_content_light_level.to_be_bytes());
+        out.extend_from_slice(&self.max_pic_average_light_level.to_be_bytes());
+        out
+    }
+}
+
+/// Mastering display colour volume (`mdcv`, SMPTE ST 2086 / ISO/IEC 14496-12).
+///
+/// Chromaticities are encoded in units of 0.00002 (multiplied by 50 000); luminances are encoded
+/// in units of 0.0001 cd/m² (multiplied by 10 000).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MasteringDisplayColourVolume {
+    /// Display primaries `(x, y)` as coded in the box.
+    pub display_primaries: [(u16, u16); 3],
+    /// White point chromaticity `(x, y)`.
+    pub white_point: (u16, u16),
+    /// Maximum display mastering luminance, in units of 0.0001 cd/m².
+    pub max_display_mastering_luminance: u32,
+    /// Minimum display mastering luminance, in units of 0.0001 cd/m².
+    pub min_display_mastering_luminance: u32,
+}
+
+impl MasteringDisplayColourVolume {
+    /// Creates an `mdcv` payload.
+    pub const fn new(
+        display_primaries: [(u16, u16); 3],
+        white_point: (u16, u16),
+        max_display_mastering_luminance: u32,
+        min_display_mastering_luminance: u32,
+    ) -> Self {
+        Self {
+            display_primaries,
+            white_point,
+            max_display_mastering_luminance,
+            min_display_mastering_luminance,
+        }
+    }
+
+    /// Parses the content of an `mdcv` box.
+    pub fn parse(content: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(content);
+        let p0 = (r.u16()?, r.u16()?);
+        let p1 = (r.u16()?, r.u16()?);
+        let p2 = (r.u16()?, r.u16()?);
+        let white_point = (r.u16()?, r.u16()?);
+        let max_display_mastering_luminance = r.u32()?;
+        let min_display_mastering_luminance = r.u32()?;
+        Ok(Self {
+            display_primaries: [p0, p1, p2],
+            white_point,
+            max_display_mastering_luminance,
+            min_display_mastering_luminance,
+        })
+    }
+
+    /// Encodes this `mdcv` payload (24 bytes).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        for &(x, y) in &self.display_primaries {
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&y.to_be_bytes());
+        }
+        out.extend_from_slice(&self.white_point.0.to_be_bytes());
+        out.extend_from_slice(&self.white_point.1.to_be_bytes());
+        out.extend_from_slice(&self.max_display_mastering_luminance.to_be_bytes());
+        out.extend_from_slice(&self.min_display_mastering_luminance.to_be_bytes());
+        out
+    }
+}
+
 /// An item property, from the `ipco` box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -792,6 +894,10 @@ pub enum Property {
     },
     /// `auxC`: auxiliary image type, e.g. `urn:mpeg:hevc:2015:auxid:1` (alpha).
     AuxiliaryType(String),
+    /// `clli`: content light level information.
+    ContentLightLevel(ContentLightLevel),
+    /// `mdcv`: mastering display colour volume.
+    MasteringDisplayColourVolume(MasteringDisplayColourVolume),
     /// Any other property, kept raw.
     Unknown(FourCC, Vec<u8>),
 }
@@ -835,6 +941,10 @@ impl Property {
                 vert_offset: (r.i32()?, r.u32()?),
             },
             b"auxC" => Self::AuxiliaryType(parse_auxiliary_type(content)?.0),
+            b"clli" => Self::ContentLightLevel(ContentLightLevel::parse(content)?),
+            b"mdcv" => {
+                Self::MasteringDisplayColourVolume(MasteringDisplayColourVolume::parse(content)?)
+            }
             _ => Self::Unknown(box_type, content.to_vec()),
         })
     }
@@ -1243,5 +1353,31 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn clli_and_mdcv_round_trip_and_reject_short() {
+        let clli = ContentLightLevel::new(1000, 400);
+        let bytes = clli.encode();
+        assert_eq!(bytes, [0x03, 0xE8, 0x01, 0x90]);
+        assert_eq!(
+            Property::parse(FourCC(*b"clli"), &bytes).unwrap(),
+            Property::ContentLightLevel(clli)
+        );
+        assert!(Property::parse(FourCC(*b"clli"), &bytes[..3]).is_err());
+
+        let mdcv = MasteringDisplayColourVolume::new(
+            [(13250, 34500), (7500, 3000), (34000, 16000)],
+            (15635, 16450),
+            10_000_000,
+            50,
+        );
+        let bytes = mdcv.encode();
+        assert_eq!(bytes.len(), 24);
+        assert_eq!(
+            Property::parse(FourCC(*b"mdcv"), &bytes).unwrap(),
+            Property::MasteringDisplayColourVolume(mdcv)
+        );
+        assert!(Property::parse(FourCC(*b"mdcv"), &bytes[..23]).is_err());
     }
 }
