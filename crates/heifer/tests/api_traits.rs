@@ -4,10 +4,11 @@
 use std::fmt::Debug;
 
 use heifer::{
-    ALPHA_URN, AuxiliaryImage, DEPTH_URN, Dataset, DepthInfo, DepthRepresentation, Error, Exif,
-    FileKind, FileTypeResult, FourCC, FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image,
-    ImageInfo, Iptc, ItemId, Metadata, Options, PreviewOptions, ReadError, RegionItem, Regions,
-    SequenceFrames, SequenceInfo, UserDescription, color::ColorParams,
+    ALPHA_URN, AuxiliaryImage, ContentLightLevel, DEPTH_URN, Dataset, DepthInfo,
+    DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC, FrameInfo, GainMap,
+    Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId, MasteringDisplayColourVolume,
+    Metadata, Options, PreviewOptions, ReadError, RegionItem, Regions, SequenceFrames,
+    SequenceInfo, UserDescription, color::ColorParams,
 };
 
 fn assert_send<T: Send>() {}
@@ -94,6 +95,20 @@ fn public_image_metadata_and_container_types() {
     assert_clone::<Metadata>();
     assert_default::<Metadata>();
     assert_eq::<Metadata>();
+
+    assert_send_sync::<ContentLightLevel>();
+    assert_debug::<ContentLightLevel>();
+    assert_copy::<ContentLightLevel>();
+    assert_clone::<ContentLightLevel>();
+    assert_default::<ContentLightLevel>();
+    assert_eq::<ContentLightLevel>();
+
+    assert_send_sync::<MasteringDisplayColourVolume>();
+    assert_debug::<MasteringDisplayColourVolume>();
+    assert_copy::<MasteringDisplayColourVolume>();
+    assert_clone::<MasteringDisplayColourVolume>();
+    assert_default::<MasteringDisplayColourVolume>();
+    assert_eq::<MasteringDisplayColourVolume>();
 
     assert_send_sync::<Regions>();
     assert_debug::<Regions>();
