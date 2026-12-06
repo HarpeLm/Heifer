@@ -1,9 +1,12 @@
-//! Tile encoding: partitions, intra modes and coefficients of every block of a tile (AV1 §5.11).
+//! Tile encoding: adaptive RDO partitioning, intra modes (including CfL & filter intra),
+//! transform size/type selection, and entropy coding (AV1 §5.11).
 //!
-//! Each step mirrors the decoder's reading of the same syntax element (`heifer-av1-dec`'s
-//! `decode.rs`): the same contexts, from the same neighbour state, and the same CDFs. Blocks are
-//! predicted and reconstructed with the decoder's own functions, so the encoder's picture is the
-//! decoder's.
+//! Stage 1 (`TileEncoder::analyze`) selects partitions, intra modes, transforms and levels while
+//! reconstructing into the frame's planes and recording `TileDecisions`.
+//! Stage 3 (`emit_tile`) writes the final tile bitstream from `TileDecisions` plus the frame-level
+//! CDEF and loop-restoration parameters chosen in Stage 2.
+
+use std::sync::Arc;
 
 use heifer_av1_dec::cdf_tables::Cdfs;
 use heifer_av1_dec::predict::{self, DC_PRED, IntraBlock, Plane, Scratch};
@@ -12,18 +15,28 @@ use heifer_av1_dec::spec_tables::{
     DEFAULT_SCAN_4X4, DEFAULT_SCAN_4X8, DEFAULT_SCAN_4X16, DEFAULT_SCAN_8X4, DEFAULT_SCAN_8X8,
     DEFAULT_SCAN_8X16, DEFAULT_SCAN_8X32, DEFAULT_SCAN_16X4, DEFAULT_SCAN_16X8, DEFAULT_SCAN_16X16,
     DEFAULT_SCAN_16X32, DEFAULT_SCAN_32X8, DEFAULT_SCAN_32X16, DEFAULT_SCAN_32X32,
-    INTRA_MODE_CONTEXT, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, MODE_TO_TXFM,
-    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE, SUBSAMPLED_SIZE,
-    TRANSFORM_ROW_SHIFT, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP,
-    TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2,
+    FILTER_INTRA_MODE_TO_INTRA_DIR, INTRA_MODE_CONTEXT, MAX_TX_DEPTH, MAX_TX_SIZE_RECT,
+    MCOL_SCAN_4X4, MCOL_SCAN_4X8, MCOL_SCAN_4X16, MCOL_SCAN_8X4, MCOL_SCAN_8X8, MCOL_SCAN_8X16,
+    MCOL_SCAN_16X4, MCOL_SCAN_16X8, MCOL_SCAN_16X16, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, MODE_TO_TXFM,
+    MROW_SCAN_4X4, MROW_SCAN_4X8, MROW_SCAN_4X16, MROW_SCAN_8X4, MROW_SCAN_8X8, MROW_SCAN_8X16,
+    MROW_SCAN_16X4, MROW_SCAN_16X8, MROW_SCAN_16X16, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
+    PARTITION_SUBSIZE, SPLIT_TX_SIZE, SUBSAMPLED_SIZE, TRANSFORM_ROW_SHIFT, TX_HEIGHT,
+    TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1,
+    TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2,
 };
-use heifer_av1_dec::transform::{DCT_DCT, inverse_2d_into};
+use heifer_av1_dec::transform::{DCT_DCT, IDTX, inverse_2d_into};
 
+use crate::encoder::SpeedPreset;
+use crate::filters::LrUnit;
+use crate::headers::LrParams;
 use crate::symbol::SymbolEncoder;
-use crate::transform::Forward;
+use crate::transform::{Forward, fwht4x4};
 
+pub(crate) const BLOCK_4X4: usize = 0;
 pub(crate) const BLOCK_8X8: usize = 3;
+pub(crate) const BLOCK_32X32: usize = 9;
 pub(crate) const BLOCK_64X64: usize = 12;
+const BLOCK_INVALID: u8 = 22;
 
 const PARTITION_NONE: usize = 0;
 const PARTITION_HORZ: usize = 1;
@@ -36,6 +49,12 @@ const PARTITION_VERT_B: usize = 7;
 const PARTITION_HORZ_4: usize = 8;
 const PARTITION_VERT_4: usize = 9;
 
+const UV_CFL_PRED: u8 = 13;
+
+const SMOOTH_PRED: u8 = 9;
+const SMOOTH_V_PRED: u8 = 10;
+const SMOOTH_H_PRED: u8 = 11;
+
 const TX_16X32: usize = 9;
 const TX_32X16: usize = 10;
 const TX_16X64: usize = 17;
@@ -45,33 +64,50 @@ const TX_CLASS_2D: usize = 0;
 const TX_CLASS_HORIZ: usize = 1;
 const TX_CLASS_VERT: usize = 2;
 
-/// State shared by the tiles of a frame: the source, the reconstruction and the mode info.
+const FAST_Y_MODES: &[u8] = &[0, 1, 2, 3, 4, 9, 12];
+const ALL_Y_MODES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const FAST_UV_MODES: &[u8] = &[0, 1, 2, 9, 12, UV_CFL_PRED];
+const ALL_UV_MODES: &[u8] = &[0, 1, 2, 3, 4, 9, 10, 11, 12, UV_CFL_PRED];
+
+/// Frame-wide encoding parameters used during tile analysis and emission.
 pub(crate) struct FrameState {
     pub(crate) mi_rows: usize,
     pub(crate) mi_cols: usize,
     pub(crate) mi_stride: usize,
+    pub(crate) mi_row0: usize,
+    pub(crate) mi_col0: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
     pub(crate) sub_x: usize,
     pub(crate) sub_y: usize,
     pub(crate) num_planes: usize,
     pub(crate) bit_depth: u32,
     pub(crate) base_q_idx: u8,
+    pub(crate) tx_mode_select: bool,
     pub(crate) reduced_tx_set: bool,
     pub(crate) edge_filter: bool,
+    pub(crate) filter_intra: bool,
+    pub(crate) speed: SpeedPreset,
     /// The source picture, padded like `planes` by repeating its last column and row.
-    pub(crate) source: Vec<Plane>,
+    pub(crate) source: Arc<[Plane]>,
     /// The reconstruction.
     pub(crate) planes: Vec<Plane>,
     pub(crate) mi_sizes: Vec<u8>,
     pub(crate) y_modes: Vec<u8>,
     pub(crate) uv_modes: Vec<u8>,
     pub(crate) skips: Vec<bool>,
-    /// Block size targeted by the partitioning.
-    pub(crate) block_size: usize,
+    pub(crate) tx_sizes: Vec<u8>,
+    pub(crate) lf_tx_sizes: [Vec<u8>; 3],
 }
 
 impl FrameState {
     pub(crate) fn mi(&self, row: usize, col: usize) -> usize {
-        row * self.mi_stride + col
+        (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
+    }
+
+    pub(crate) fn lf_mi(&self, plane: usize, row_sub: usize, col_sub: usize) -> usize {
+        let (sx, sy) = self.sub(plane);
+        (row_sub - (self.mi_row0 >> sy)) * self.mi_stride + col_sub - (self.mi_col0 >> sx)
     }
 
     fn sub(&self, plane: usize) -> (usize, usize) {
@@ -83,7 +119,77 @@ impl FrameState {
     }
 }
 
-/// The block being coded.
+/// Lightweight per-tile MI state used during parallel Stage 3 entropy emission.
+pub(crate) struct EmitState {
+    pub(crate) mi_rows: usize,
+    pub(crate) mi_cols: usize,
+    pub(crate) mi_stride: usize,
+    pub(crate) mi_row0: usize,
+    pub(crate) mi_col0: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) sub_x: usize,
+    pub(crate) sub_y: usize,
+    pub(crate) num_planes: usize,
+    pub(crate) base_q_idx: u8,
+    pub(crate) tx_mode_select: bool,
+    pub(crate) reduced_tx_set: bool,
+    pub(crate) filter_intra: bool,
+    pub(crate) mi_sizes: Vec<u8>,
+    pub(crate) y_modes: Vec<u8>,
+    pub(crate) uv_modes: Vec<u8>,
+    pub(crate) skips: Vec<bool>,
+    pub(crate) tx_sizes: Vec<u8>,
+}
+
+impl EmitState {
+    pub(crate) fn for_tile(
+        f: &FrameState,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> Self {
+        let mi_stride = (col_end - col_start).next_multiple_of(32);
+        let rows = (row_end - row_start).next_multiple_of(32);
+        let len = mi_stride * rows;
+        Self {
+            mi_rows: f.mi_rows,
+            mi_cols: f.mi_cols,
+            mi_stride,
+            mi_row0: row_start,
+            mi_col0: col_start,
+            width: f.width,
+            height: f.height,
+            sub_x: f.sub_x,
+            sub_y: f.sub_y,
+            num_planes: f.num_planes,
+            base_q_idx: f.base_q_idx,
+            tx_mode_select: f.tx_mode_select,
+            reduced_tx_set: f.reduced_tx_set,
+            filter_intra: f.filter_intra,
+            mi_sizes: vec![0; len],
+            y_modes: vec![0; len],
+            uv_modes: vec![0; len],
+            skips: vec![false; len],
+            tx_sizes: vec![0; len],
+        }
+    }
+
+    fn mi(&self, row: usize, col: usize) -> usize {
+        (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
+    }
+
+    fn sub(&self, plane: usize) -> (usize, usize) {
+        if plane > 0 {
+            (self.sub_x, self.sub_y)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// The block currently being analysed.
 #[derive(Default, Clone)]
 struct Block {
     row: usize,
@@ -97,12 +203,21 @@ struct Block {
     avail_u_chroma: bool,
     avail_l_chroma: bool,
     y_mode: u8,
+    angle_delta_y: i32,
     uv_mode: u8,
+    cfl_alpha_u: i32,
+    cfl_alpha_v: i32,
+    angle_delta_uv: i32,
+    filter_intra_mode: Option<u8>,
     tx_size: usize,
+    tx_depth: usize,
+    max_luma_w: usize,
+    max_luma_h: usize,
 }
 
-/// A transform block whose levels are chosen, ready to be written.
-struct TxBlock {
+/// A transform block whose levels are chosen, ready to be written in Stage 3.
+#[derive(Clone)]
+pub(crate) struct TxBlock {
     plane: usize,
     start_x: usize,
     start_y: usize,
@@ -113,9 +228,72 @@ struct TxBlock {
     levels: Vec<i32>,
 }
 
+/// Decisions for one leaf prediction block.
+#[derive(Clone)]
+pub(crate) struct BlockDecision {
+    row: usize,
+    col: usize,
+    size: usize,
+    bw4: usize,
+    bh4: usize,
+    has_chroma: bool,
+    avail_u: bool,
+    avail_l: bool,
+    y_mode: u8,
+    angle_delta_y: i32,
+    uv_mode: u8,
+    cfl_alpha_u: i32,
+    cfl_alpha_v: i32,
+    angle_delta_uv: i32,
+    filter_intra_mode: Option<u8>,
+    tx_size: usize,
+    tx_depth: usize,
+    txbs: Vec<TxBlock>,
+}
+
+/// Partition tree node chosen for a block inside a 64×64 superblock.
+#[derive(Clone)]
+pub(crate) enum PartitionNode {
+    Leaf(Box<BlockDecision>),
+    Branch {
+        r: usize,
+        c: usize,
+        bsize: usize,
+        partition: usize,
+        write_symbol: bool,
+        has_rows: bool,
+        has_cols: bool,
+        children: Vec<PartitionNode>,
+    },
+}
+
+/// All superblock partition trees analyzed for one tile (output of Stage 1).
+pub(crate) struct AnalyzedTile {
+    pub(crate) row_start: usize,
+    pub(crate) row_end: usize,
+    pub(crate) col_start: usize,
+    pub(crate) col_end: usize,
+    pub(crate) superblocks: Vec<(usize, usize, PartitionNode)>,
+}
+
+/// Saved local state for restoring before evaluating another candidate partition/block.
+struct RegionSnapshot {
+    planes: Vec<Vec<u16>>,
+    mi_sizes: Vec<u8>,
+    y_modes: Vec<u8>,
+    uv_modes: Vec<u8>,
+    skips: Vec<bool>,
+    tx_sizes: Vec<u8>,
+    lf_tx_sizes: [Vec<u8>; 3],
+    above_level: [Vec<u8>; 3],
+    above_dc: [Vec<u8>; 3],
+    left_level: [Vec<u8>; 3],
+    left_dc: [Vec<u8>; 3],
+    block_decoded: [[[bool; 34]; 34]; 3],
+}
+
 pub(crate) struct TileEncoder<'f> {
     f: &'f mut FrameState,
-    enc: SymbolEncoder,
     cdf: Box<Cdfs>,
     row_start: usize,
     row_end: usize,
@@ -130,6 +308,11 @@ pub(crate) struct TileEncoder<'f> {
     b: Block,
     scratch: Box<Scratch>,
     fwd: &'f mut Forward,
+    lambda: f64,
+    resid_buf: Box<[i32; 4096]>,
+    coeff_buf: Box<[i32; 1024]>,
+    dequant_buf: Box<[i32; 1024]>,
+    pred_buf: Box<[u16; 4096]>,
 }
 
 fn q_ctx(base_q_idx: u8) -> usize {
@@ -149,8 +332,8 @@ fn tx_class(tx_type: u8) -> usize {
     }
 }
 
-/// The scan of a transform block (DCT_DCT and the other 2D classes).
-fn scan(tx: usize) -> &'static [u16] {
+/// The scan order of a transform block (`decode.rs:scan()`).
+fn scan(tx: usize, tx_type: u8) -> &'static [u16] {
     if tx == TX_16X64 {
         return &DEFAULT_SCAN_16X32;
     }
@@ -160,22 +343,117 @@ fn scan(tx: usize) -> &'static [u16] {
     if TX_SIZE_SQR_UP[tx] == 4 {
         return &DEFAULT_SCAN_32X32;
     }
-    match tx {
-        0 => &DEFAULT_SCAN_4X4,
-        5 => &DEFAULT_SCAN_4X8,
-        6 => &DEFAULT_SCAN_8X4,
-        1 => &DEFAULT_SCAN_8X8,
-        7 => &DEFAULT_SCAN_8X16,
-        8 => &DEFAULT_SCAN_16X8,
-        2 => &DEFAULT_SCAN_16X16,
-        9 => &DEFAULT_SCAN_16X32,
-        10 => &DEFAULT_SCAN_32X16,
-        13 => &DEFAULT_SCAN_4X16,
-        14 => &DEFAULT_SCAN_16X4,
-        15 => &DEFAULT_SCAN_8X32,
-        16 => &DEFAULT_SCAN_32X8,
+    let class = if tx_type == IDTX {
+        TX_CLASS_2D
+    } else {
+        tx_class(tx_type)
+    };
+    match (class, tx) {
+        (TX_CLASS_VERT, 0) => &MROW_SCAN_4X4,
+        (TX_CLASS_VERT, 5) => &MROW_SCAN_4X8,
+        (TX_CLASS_VERT, 6) => &MROW_SCAN_8X4,
+        (TX_CLASS_VERT, 1) => &MROW_SCAN_8X8,
+        (TX_CLASS_VERT, 7) => &MROW_SCAN_8X16,
+        (TX_CLASS_VERT, 8) => &MROW_SCAN_16X8,
+        (TX_CLASS_VERT, 2) => &MROW_SCAN_16X16,
+        (TX_CLASS_VERT, 13) => &MROW_SCAN_4X16,
+        (TX_CLASS_VERT, _) => &MROW_SCAN_16X4,
+        (TX_CLASS_HORIZ, 0) => &MCOL_SCAN_4X4,
+        (TX_CLASS_HORIZ, 5) => &MCOL_SCAN_4X8,
+        (TX_CLASS_HORIZ, 6) => &MCOL_SCAN_8X4,
+        (TX_CLASS_HORIZ, 1) => &MCOL_SCAN_8X8,
+        (TX_CLASS_HORIZ, 7) => &MCOL_SCAN_8X16,
+        (TX_CLASS_HORIZ, 8) => &MCOL_SCAN_16X8,
+        (TX_CLASS_HORIZ, 2) => &MCOL_SCAN_16X16,
+        (TX_CLASS_HORIZ, 13) => &MCOL_SCAN_4X16,
+        (TX_CLASS_HORIZ, _) => &MCOL_SCAN_16X4,
+        (_, 0) => &DEFAULT_SCAN_4X4,
+        (_, 5) => &DEFAULT_SCAN_4X8,
+        (_, 6) => &DEFAULT_SCAN_8X4,
+        (_, 1) => &DEFAULT_SCAN_8X8,
+        (_, 7) => &DEFAULT_SCAN_8X16,
+        (_, 8) => &DEFAULT_SCAN_16X8,
+        (_, 2) => &DEFAULT_SCAN_16X16,
+        (_, 9) => &DEFAULT_SCAN_16X32,
+        (_, 10) => &DEFAULT_SCAN_32X16,
+        (_, 13) => &DEFAULT_SCAN_4X16,
+        (_, 14) => &DEFAULT_SCAN_16X4,
+        (_, 15) => &DEFAULT_SCAN_8X32,
+        (_, 16) => &DEFAULT_SCAN_32X8,
         _ => &DEFAULT_SCAN_32X32,
     }
+}
+
+fn partition_cdf(cdf: &Cdfs, bsl: u8, ctx: usize) -> &[u16] {
+    match bsl {
+        1 => &cdf.partition_w8[ctx],
+        2 => &cdf.partition_w16[ctx],
+        3 => &cdf.partition_w32[ctx],
+        4 => &cdf.partition_w64[ctx],
+        _ => &cdf.partition_w128[ctx],
+    }
+}
+
+/// Approximate Shannon bit cost `-log2(p / 32768)` of `sym` under `cdf` (read-only).
+fn sym_bits(cdf: &[u16], sym: usize) -> f64 {
+    let hi = u32::from(cdf[sym]);
+    let lo = if sym == 0 { 0 } else { u32::from(cdf[sym - 1]) };
+    let prob = f64::from(hi.saturating_sub(lo).max(1));
+    (32768.0 / prob).log2()
+}
+
+/// Fast 4×4 Hadamard SATD summed over `w × h` samples (handles any multiple-of-4 dimensions).
+fn satd(a: &Plane, x0: usize, y0: usize, b: &Plane, w: usize, h: usize) -> u64 {
+    let mut sum = 0u64;
+    for by in (0..h).step_by(4) {
+        for bx in (0..w).step_by(4) {
+            let mut m = [[0i32; 4]; 4];
+            for i in 0..4 {
+                let ra = &a.data[a.idx(x0 + bx, y0 + by + i)..][..4];
+                let rb = &b.data[b.idx(x0 + bx, y0 + by + i)..][..4];
+                let d0 = i32::from(ra[0]) - i32::from(rb[0]);
+                let d1 = i32::from(ra[1]) - i32::from(rb[1]);
+                let d2 = i32::from(ra[2]) - i32::from(rb[2]);
+                let d3 = i32::from(ra[3]) - i32::from(rb[3]);
+                let t0 = d0 + d1;
+                let t1 = d0 - d1;
+                let t2 = d2 + d3;
+                let t3 = d2 - d3;
+                m[i] = [t0 + t2, t1 + t3, t0 - t2, t1 - t3];
+            }
+            for j in 0..4 {
+                let d0 = m[0][j];
+                let d1 = m[1][j];
+                let d2 = m[2][j];
+                let d3 = m[3][j];
+                let t0 = d0 + d1;
+                let t1 = d0 - d1;
+                let t2 = d2 + d3;
+                let t3 = d2 - d3;
+                sum +=
+                    ((t0 + t2).abs() + (t1 + t3).abs() + (t0 - t2).abs() + (t1 - t3).abs()) as u64;
+            }
+        }
+    }
+    sum
+}
+
+/// Sum of squared errors between reconstructed `planes[plane]` and `source[plane]` inside `w × h`.
+fn block_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, w: usize, h: usize) -> u64 {
+    let mut sse = 0u64;
+    for y in y0..y0 + h {
+        let s = &src.data[src.idx(x0, y)..][..w];
+        let r = &rec.data[rec.idx(x0, y)..][..w];
+        for (&sv, &rv) in s.iter().zip(r) {
+            let d = i64::from(sv) - i64::from(rv);
+            sse += (d * d) as u64;
+        }
+    }
+    sse
+}
+
+fn is_smooth(mode: u8) -> bool {
+    matches!(mode, SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED)
 }
 
 impl<'f> TileEncoder<'f> {
@@ -185,10 +463,16 @@ impl<'f> TileEncoder<'f> {
         rows: (usize, usize),
         cols: (usize, usize),
     ) -> Self {
-        let above = f.mi_cols.next_multiple_of(32) + 32;
-        let left = f.mi_rows.next_multiple_of(32) + 32;
+        let above = (cols.1 - cols.0).next_multiple_of(32) + 32;
+        let left = (rows.1 - rows.0).next_multiple_of(32) + 32;
+        let table = ((f.bit_depth - 8) >> 1) as usize;
+        let ac_q = f64::from(AC_QLOOKUP[table][usize::from(f.base_q_idx)]);
+        let lambda = if f.base_q_idx == 0 {
+            0.001
+        } else {
+            (0.045 * (ac_q / 4.0).powi(2)).max(0.01)
+        };
         Self {
-            enc: SymbolEncoder::new(false),
             cdf: Cdfs::new(q_ctx(f.base_q_idx)),
             row_start: rows.0,
             row_end: rows.1,
@@ -202,6 +486,11 @@ impl<'f> TileEncoder<'f> {
             b: Block::default(),
             scratch: Scratch::new(),
             fwd,
+            lambda,
+            resid_buf: vec![0i32; 4096].into_boxed_slice().try_into().unwrap(),
+            coeff_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
+            dequant_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
+            pred_buf: vec![0u16; 4096].into_boxed_slice().try_into().unwrap(),
             f,
         }
     }
@@ -213,8 +502,15 @@ impl<'f> TileEncoder<'f> {
             && row < self.row_end as isize
     }
 
-    /// `decode_tile()`'s inverse; returns the tile data.
-    pub(crate) fn encode(mut self) -> Vec<u8> {
+    fn size_valid(&self, bsize: usize) -> bool {
+        bsize < BLOCK_INVALID as usize
+            && (self.f.num_planes == 1
+                || SUBSAMPLED_SIZE[bsize][self.f.sub_x][self.f.sub_y] != BLOCK_INVALID)
+    }
+
+    /// Stage 1: chooses adaptive partitions, modes, transform types/sizes and reconstructs planes.
+    pub(crate) fn analyze(mut self) -> AnalyzedTile {
+        let mut superblocks = Vec::new();
         for r in (self.row_start..self.row_end).step_by(16) {
             for p in 0..3 {
                 self.left_level[p].fill(0);
@@ -222,10 +518,43 @@ impl<'f> TileEncoder<'f> {
             }
             for c in (self.col_start..self.col_end).step_by(16) {
                 self.clear_block_decoded_flags(r, c);
-                self.encode_partition(r, c, BLOCK_64X64);
+                let (node, _) = self.choose_partition(r, c, BLOCK_64X64);
+                self.update_cdf_tree(&node);
+                superblocks.push((r, c, node));
             }
         }
-        self.enc.finish()
+        AnalyzedTile {
+            row_start: self.row_start,
+            row_end: self.row_end,
+            col_start: self.col_start,
+            col_end: self.col_end,
+            superblocks,
+        }
+    }
+
+    /// Updates `self.cdf` cleanly along a finalized superblock tree so following superblocks have
+    /// accurate probability estimates without cloning `Cdfs` during small block RDO searches.
+    fn update_cdf_tree(&mut self, node: &PartitionNode) {
+        match node {
+            PartitionNode::Leaf(b) => {
+                // Lightweight CDF touch for block skip / y_mode / uv_mode across SBs.
+                let skip = b.txbs.iter().all(|t| t.eob == 0);
+                let f = &*self.f;
+                let mut ctx = 0;
+                if b.avail_u {
+                    ctx += usize::from(f.skips[f.mi(b.row - 1, b.col)]);
+                }
+                if b.avail_l {
+                    ctx += usize::from(f.skips[f.mi(b.row, b.col - 1)]);
+                }
+                heifer_av1_dec::symbol::adapt(&mut self.cdf.skip[ctx], usize::from(skip));
+            }
+            PartitionNode::Branch { children, .. } => {
+                for ch in children {
+                    self.update_cdf_tree(ch);
+                }
+            }
+        }
     }
 
     fn clear_block_decoded_flags(&mut self, r: usize, c: usize) {
@@ -245,82 +574,501 @@ impl<'f> TileEncoder<'f> {
         }
     }
 
-    fn encode_partition(&mut self, r: usize, c: usize, bsize: usize) {
-        let f = &*self.f;
-        if r >= f.mi_rows || c >= f.mi_cols {
-            return;
-        }
-        let avail_u = self.is_inside(r as isize - 1, c as isize);
-        let avail_l = self.is_inside(r as isize, c as isize - 1);
-        let num4x4 = usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
-        let half = num4x4 >> 1;
-        let has_rows = r + half < f.mi_rows;
-        let has_cols = c + half < f.mi_cols;
-        let partition = if bsize > f.block_size || !has_rows || !has_cols {
-            PARTITION_SPLIT
-        } else {
-            PARTITION_NONE
-        };
-        if bsize >= BLOCK_8X8 {
-            let bsl = MI_WIDTH_LOG2[bsize];
-            let above = avail_u && MI_WIDTH_LOG2[usize::from(f.mi_sizes[f.mi(r - 1, c)])] < bsl;
-            let left = avail_l && MI_HEIGHT_LOG2[usize::from(f.mi_sizes[f.mi(r, c - 1)])] < bsl;
-            let ctx = usize::from(left) * 2 + usize::from(above);
-            if has_rows && has_cols {
-                let p = partition;
-                match bsl {
-                    1 => self.enc.symbol(&mut self.cdf.partition_w8[ctx], p),
-                    2 => self.enc.symbol(&mut self.cdf.partition_w16[ctx], p),
-                    3 => self.enc.symbol(&mut self.cdf.partition_w32[ctx], p),
-                    4 => self.enc.symbol(&mut self.cdf.partition_w64[ctx], p),
-                    _ => self.enc.symbol(&mut self.cdf.partition_w128[ctx], p),
-                }
-            } else if has_cols || has_rows {
-                let p: &[u16] = match bsl {
-                    1 => &self.cdf.partition_w8[ctx],
-                    2 => &self.cdf.partition_w16[ctx],
-                    3 => &self.cdf.partition_w32[ctx],
-                    4 => &self.cdf.partition_w64[ctx],
-                    _ => &self.cdf.partition_w128[ctx],
-                };
-                let prob = |i: usize| i32::from(p[i]) - i32::from(p[i - 1]);
-                let mut psum = if has_cols {
-                    prob(PARTITION_VERT)
-                        + prob(PARTITION_SPLIT)
-                        + prob(PARTITION_HORZ_A)
-                        + prob(PARTITION_VERT_A)
-                        + prob(PARTITION_VERT_B)
-                } else {
-                    prob(PARTITION_HORZ)
-                        + prob(PARTITION_SPLIT)
-                        + prob(PARTITION_HORZ_A)
-                        + prob(PARTITION_HORZ_B)
-                        + prob(PARTITION_VERT_A)
-                };
-                // Only 128×128 blocks lack the 4-way partitions; superblocks are 64×64 here.
-                psum += prob(if has_cols {
-                    PARTITION_VERT_4
-                } else {
-                    PARTITION_HORZ_4
-                });
-                let cdf = [((1 << 15) - psum) as u16, 1 << 15, 0];
-                self.enc
-                    .symbol_fixed(&cdf, usize::from(partition == PARTITION_SPLIT));
+    fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot {
+        let mut planes = Vec::with_capacity(self.f.num_planes);
+        for plane in 0..self.f.num_planes {
+            let (sx, sy) = self.f.sub(plane);
+            let pw4 = (bw4 >> sx).max(1);
+            let ph4 = (bh4 >> sy).max(1);
+            let (px, py, pw, ph) = ((c >> sx) * 4, (r >> sy) * 4, pw4 * 4, ph4 * 4);
+            let p = &self.f.planes[plane];
+            let mut buf = Vec::with_capacity(pw * ph);
+            for yy in py..py + ph {
+                let idx = p.idx(px, yy);
+                buf.extend_from_slice(&p.data[idx..][..pw]);
             }
+            planes.push(buf);
         }
-        let sub = usize::from(PARTITION_SUBSIZE[partition][bsize]);
-        match partition {
-            PARTITION_NONE => self.encode_block(r, c, sub),
-            _ => {
-                self.encode_partition(r, c, sub);
-                self.encode_partition(r, c + half, sub);
-                self.encode_partition(r + half, c, sub);
-                self.encode_partition(r + half, c + half, sub);
+        let mr = bh4.min(self.f.mi_rows.saturating_sub(r));
+        let mc = bw4.min(self.f.mi_cols.saturating_sub(c));
+        let mut mi_sizes = Vec::with_capacity(mr * mc);
+        let mut y_modes = Vec::with_capacity(mr * mc);
+        let mut uv_modes = Vec::with_capacity(mr * mc);
+        let mut skips = Vec::with_capacity(mr * mc);
+        let mut tx_sizes = Vec::with_capacity(mr * mc);
+        for row in r..r + mr {
+            let i = self.f.mi(row, c);
+            mi_sizes.extend_from_slice(&self.f.mi_sizes[i..i + mc]);
+            y_modes.extend_from_slice(&self.f.y_modes[i..i + mc]);
+            uv_modes.extend_from_slice(&self.f.uv_modes[i..i + mc]);
+            skips.extend_from_slice(&self.f.skips[i..i + mc]);
+            tx_sizes.extend_from_slice(&self.f.tx_sizes[i..i + mc]);
+        }
+        let mut lf_tx_sizes: [Vec<u8>; 3] = Default::default();
+        let mut above_level: [Vec<u8>; 3] = Default::default();
+        let mut above_dc: [Vec<u8>; 3] = Default::default();
+        let mut left_level: [Vec<u8>; 3] = Default::default();
+        let mut left_dc: [Vec<u8>; 3] = Default::default();
+        for plane in 0..self.f.num_planes {
+            let (sx, sy) = self.f.sub(plane);
+            let r0 = r >> sy;
+            let c0 = c >> sx;
+            let pw = (bw4 >> sx).max(1);
+            let ph = (bh4 >> sy).max(1);
+            let al_c0 = c0 - (self.col_start >> sx);
+            let ll_r0 = r0 - (self.row_start >> sy);
+            above_level[plane] = self.above_level[plane][al_c0..al_c0 + pw].to_vec();
+            above_dc[plane] = self.above_dc[plane][al_c0..al_c0 + pw].to_vec();
+            left_level[plane] = self.left_level[plane][ll_r0..ll_r0 + ph].to_vec();
+            left_dc[plane] = self.left_dc[plane][ll_r0..ll_r0 + ph].to_vec();
+            let mut lftx = Vec::with_capacity(pw * ph);
+            for yy in r0..r0 + ph {
+                let start = self.f.lf_mi(plane, yy, c0);
+                lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw]);
             }
+            lf_tx_sizes[plane] = lftx;
+        }
+        RegionSnapshot {
+            planes,
+            mi_sizes,
+            y_modes,
+            uv_modes,
+            skips,
+            tx_sizes,
+            lf_tx_sizes,
+            above_level,
+            above_dc,
+            left_level,
+            left_dc,
+            block_decoded: self.block_decoded,
         }
     }
 
-    fn encode_block(&mut self, r: usize, c: usize, size: usize) {
+    fn restore_region(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &RegionSnapshot,
+    ) {
+        for (plane, saved) in snap.planes.iter().enumerate() {
+            let (sx, sy) = self.f.sub(plane);
+            let pw4 = (bw4 >> sx).max(1);
+            let ph4 = (bh4 >> sy).max(1);
+            let (px, py, pw, _ph) = ((c >> sx) * 4, (r >> sy) * 4, pw4 * 4, ph4 * 4);
+            let p = &mut self.f.planes[plane];
+            for (dy, row) in saved.chunks_exact(pw).enumerate() {
+                let idx = p.idx(px, py + dy);
+                p.data[idx..][..pw].copy_from_slice(row);
+            }
+        }
+        let mr = bh4.min(self.f.mi_rows.saturating_sub(r));
+        let mc = bw4.min(self.f.mi_cols.saturating_sub(c));
+        for (dy, row) in (r..r + mr).enumerate() {
+            let i = self.f.mi(row, c);
+            let src = dy * mc..dy * mc + mc;
+            self.f.mi_sizes[i..i + mc].copy_from_slice(&snap.mi_sizes[src.clone()]);
+            self.f.y_modes[i..i + mc].copy_from_slice(&snap.y_modes[src.clone()]);
+            self.f.uv_modes[i..i + mc].copy_from_slice(&snap.uv_modes[src.clone()]);
+            self.f.skips[i..i + mc].copy_from_slice(&snap.skips[src.clone()]);
+            self.f.tx_sizes[i..i + mc].copy_from_slice(&snap.tx_sizes[src]);
+        }
+        for plane in 0..self.f.num_planes {
+            let (sx, sy) = self.f.sub(plane);
+            let r0 = r >> sy;
+            let c0 = c >> sx;
+            let pw = (bw4 >> sx).max(1);
+            let ph = (bh4 >> sy).max(1);
+            let al_c0 = c0 - (self.col_start >> sx);
+            let ll_r0 = r0 - (self.row_start >> sy);
+            self.above_level[plane][al_c0..al_c0 + pw].copy_from_slice(&snap.above_level[plane]);
+            self.above_dc[plane][al_c0..al_c0 + pw].copy_from_slice(&snap.above_dc[plane]);
+            self.left_level[plane][ll_r0..ll_r0 + ph].copy_from_slice(&snap.left_level[plane]);
+            self.left_dc[plane][ll_r0..ll_r0 + ph].copy_from_slice(&snap.left_dc[plane]);
+            for dy in 0..ph {
+                let start = self.f.lf_mi(plane, r0 + dy, c0);
+                self.f.lf_tx_sizes[plane][start..][..pw]
+                    .copy_from_slice(&snap.lf_tx_sizes[plane][dy * pw..][..pw]);
+            }
+        }
+        self.block_decoded = snap.block_decoded;
+    }
+
+    /// Recursively picks the best partition tree for `(r, c, bsize)` minimizing `SSE + lambda * bits`.
+    fn choose_partition(&mut self, r: usize, c: usize, bsize: usize) -> (PartitionNode, f64) {
+        if r >= self.f.mi_rows || c >= self.f.mi_cols {
+            return (
+                PartitionNode::Branch {
+                    r,
+                    c,
+                    bsize,
+                    partition: PARTITION_SPLIT,
+                    write_symbol: false,
+                    has_rows: false,
+                    has_cols: false,
+                    children: Vec::new(),
+                },
+                0.0,
+            );
+        }
+        let num4x4 = usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
+        let half = num4x4 >> 1;
+        let quarter = half >> 1;
+        let has_rows = r + half < self.f.mi_rows;
+        let has_cols = c + half < self.f.mi_cols;
+
+        if bsize < BLOCK_8X8 {
+            let (leaf, cost) = self.encode_block(r, c, bsize);
+            return (PartitionNode::Leaf(Box::new(leaf)), cost);
+        }
+
+        let bsl = MI_WIDTH_LOG2[bsize];
+        let avail_u = self.is_inside(r as isize - 1, c as isize);
+        let avail_l = self.is_inside(r as isize, c as isize - 1);
+        let above =
+            avail_u && MI_WIDTH_LOG2[usize::from(self.f.mi_sizes[self.f.mi(r - 1, c)])] < bsl;
+        let left =
+            avail_l && MI_HEIGHT_LOG2[usize::from(self.f.mi_sizes[self.f.mi(r, c - 1)])] < bsl;
+        let ctx = usize::from(left) * 2 + usize::from(above);
+
+        // Out-of-bounds superblock boundary rules (exact mirror of decode_partition).
+        if !has_rows && !has_cols {
+            let sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
+            let (c0, rd0) = self.choose_partition(r, c, sub);
+            let (c1, rd1) = self.choose_partition(r, c + half, sub);
+            let (c2, rd2) = self.choose_partition(r + half, c, sub);
+            let (c3, rd3) = self.choose_partition(r + half, c + half, sub);
+            return (
+                PartitionNode::Branch {
+                    r,
+                    c,
+                    bsize,
+                    partition: PARTITION_SPLIT,
+                    write_symbol: false,
+                    has_rows,
+                    has_cols,
+                    children: vec![c0, c1, c2, c3],
+                },
+                rd0 + rd1 + rd2 + rd3,
+            );
+        }
+
+        let initial_snap = self.snapshot_region(r, c, num4x4, num4x4);
+        let mut best_cost = f64::INFINITY;
+        let mut best_node = None;
+        let mut best_snap = None;
+
+        if !has_rows || !has_cols {
+            // Only SPLIT or HORZ (if has_cols) / VERT (if has_rows).
+            let single_part = if has_cols {
+                PARTITION_HORZ
+            } else {
+                PARTITION_VERT
+            };
+            let p_cdf = partition_cdf(&self.cdf, bsl, ctx);
+            let prob = |i: usize| i32::from(p_cdf[i]) - i32::from(p_cdf[i - 1]);
+            let mut psum = if has_cols {
+                prob(PARTITION_VERT)
+                    + prob(PARTITION_SPLIT)
+                    + prob(PARTITION_HORZ_A)
+                    + prob(PARTITION_VERT_A)
+                    + prob(PARTITION_VERT_B)
+            } else {
+                prob(PARTITION_HORZ)
+                    + prob(PARTITION_SPLIT)
+                    + prob(PARTITION_HORZ_A)
+                    + prob(PARTITION_HORZ_B)
+                    + prob(PARTITION_VERT_A)
+            };
+            psum += prob(if has_cols {
+                PARTITION_VERT_4
+            } else {
+                PARTITION_HORZ_4
+            });
+            let bin_cdf = [((1 << 15) - psum) as u16, 1 << 15, 0];
+
+            let max_bsize = match self.f.speed {
+                SpeedPreset::Fast => BLOCK_32X32,
+                SpeedPreset::Medium | SpeedPreset::Slow => BLOCK_64X64,
+            };
+            let single_sub = usize::from(PARTITION_SUBSIZE[single_part][bsize]);
+            if bsize <= max_bsize && self.size_valid(single_sub) {
+                let (leaf, block_rd) = self.encode_block(r, c, single_sub);
+                let p_bits = sym_bits(&bin_cdf, 0);
+                let rd = block_rd + self.lambda * p_bits;
+                best_cost = rd;
+                best_node = Some(PartitionNode::Branch {
+                    r,
+                    c,
+                    bsize,
+                    partition: single_part,
+                    write_symbol: true,
+                    has_rows,
+                    has_cols,
+                    children: vec![PartitionNode::Leaf(Box::new(leaf))],
+                });
+                best_snap = Some(self.snapshot_region(r, c, num4x4, num4x4));
+                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+            }
+
+            let split_sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
+            let (c0, rd0) = self.choose_partition(r, c, split_sub);
+            let (c1, rd1) = self.choose_partition(r, c + half, split_sub);
+            let (c2, rd2) = self.choose_partition(r + half, c, split_sub);
+            let (c3, rd3) = self.choose_partition(r + half, c + half, split_sub);
+            let p_bits = sym_bits(&bin_cdf, 1);
+            let split_rd = rd0 + rd1 + rd2 + rd3 + self.lambda * p_bits;
+            if split_rd < best_cost {
+                return (
+                    PartitionNode::Branch {
+                        r,
+                        c,
+                        bsize,
+                        partition: PARTITION_SPLIT,
+                        write_symbol: true,
+                        has_rows,
+                        has_cols,
+                        children: vec![c0, c1, c2, c3],
+                    },
+                    split_rd,
+                );
+            }
+            self.restore_region(r, c, num4x4, num4x4, best_snap.as_ref().unwrap());
+            return (best_node.unwrap(), best_cost);
+        }
+
+        // Interior block (`has_rows && has_cols`): evaluate legal partitions for this preset.
+        let (max_bsize, min_bsize) = match self.f.speed {
+            SpeedPreset::Fast => (BLOCK_32X32, BLOCK_8X8),
+            SpeedPreset::Medium => (BLOCK_64X64, BLOCK_4X4),
+            SpeedPreset::Slow => (BLOCK_64X64, BLOCK_4X4),
+        };
+        let allow_rect = matches!(self.f.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+        let allow_ab_4 = self.f.speed == SpeedPreset::Slow;
+
+        let p_cdf = partition_cdf(&self.cdf, bsl, ctx).to_vec();
+
+        let try_part = |this: &Self,
+                        best_cost: &mut f64,
+                        best_node: &mut Option<PartitionNode>,
+                        best_snap: &mut Option<RegionSnapshot>,
+                        part: usize,
+                        children: Vec<PartitionNode>,
+                        child_cost: f64| {
+            let bits = sym_bits(&p_cdf, part);
+            let total = child_cost + this.lambda * bits;
+            if total < *best_cost {
+                *best_cost = total;
+                *best_node = Some(PartitionNode::Branch {
+                    r,
+                    c,
+                    bsize,
+                    partition: part,
+                    write_symbol: true,
+                    has_rows,
+                    has_cols,
+                    children,
+                });
+                *best_snap = Some(this.snapshot_region(r, c, num4x4, num4x4));
+            }
+        };
+
+        // 1. PARTITION_NONE
+        if bsize <= max_bsize && self.size_valid(bsize) {
+            let (leaf, rd) = self.encode_block(r, c, bsize);
+            try_part(
+                self,
+                &mut best_cost,
+                &mut best_node,
+                &mut best_snap,
+                PARTITION_NONE,
+                vec![PartitionNode::Leaf(Box::new(leaf))],
+                rd,
+            );
+            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+        }
+
+        // 2. PARTITION_SPLIT (when allowed by min_bsize)
+        if bsize > min_bsize {
+            let split_sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
+            let (c0, rd0) = self.choose_partition(r, c, split_sub);
+            let (c1, rd1) = self.choose_partition(r, c + half, split_sub);
+            let (c2, rd2) = self.choose_partition(r + half, c, split_sub);
+            let (c3, rd3) = self.choose_partition(r + half, c + half, split_sub);
+            try_part(
+                self,
+                &mut best_cost,
+                &mut best_node,
+                &mut best_snap,
+                PARTITION_SPLIT,
+                vec![c0, c1, c2, c3],
+                rd0 + rd1 + rd2 + rd3,
+            );
+            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+        }
+
+        // 3. PARTITION_HORZ and PARTITION_VERT (Medium & Slow)
+        if allow_rect && bsize <= max_bsize && bsize > min_bsize {
+            for part in [PARTITION_HORZ, PARTITION_VERT] {
+                let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
+                if !self.size_valid(sub) {
+                    continue;
+                }
+                let (l0, rd0) = self.encode_block(r, c, sub);
+                let (l1, rd1) = if part == PARTITION_HORZ {
+                    self.encode_block(r + half, c, sub)
+                } else {
+                    self.encode_block(r, c + half, sub)
+                };
+                try_part(
+                    self,
+                    &mut best_cost,
+                    &mut best_node,
+                    &mut best_snap,
+                    part,
+                    vec![
+                        PartitionNode::Leaf(Box::new(l0)),
+                        PartitionNode::Leaf(Box::new(l1)),
+                    ],
+                    rd0 + rd1,
+                );
+                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+            }
+        }
+
+        // 4. 3-way (HORZ_A/B, VERT_A/B) and 4-way (HORZ_4, VERT_4) on Slow preset
+        if allow_ab_4 && bsize <= BLOCK_32X32 && bsize > BLOCK_8X8 {
+            let split_sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
+            for part in [
+                PARTITION_HORZ_A,
+                PARTITION_HORZ_B,
+                PARTITION_VERT_A,
+                PARTITION_VERT_B,
+            ] {
+                let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
+                if !self.size_valid(sub) || !self.size_valid(split_sub) {
+                    continue;
+                }
+                let (ch, rd) = match part {
+                    PARTITION_HORZ_A => {
+                        let (l0, r0) = self.encode_block(r, c, split_sub);
+                        let (l1, r1) = self.encode_block(r, c + half, split_sub);
+                        let (l2, r2) = self.encode_block(r + half, c, sub);
+                        (
+                            vec![
+                                PartitionNode::Leaf(Box::new(l0)),
+                                PartitionNode::Leaf(Box::new(l1)),
+                                PartitionNode::Leaf(Box::new(l2)),
+                            ],
+                            r0 + r1 + r2,
+                        )
+                    }
+                    PARTITION_HORZ_B => {
+                        let (l0, r0) = self.encode_block(r, c, sub);
+                        let (l1, r1) = self.encode_block(r + half, c, split_sub);
+                        let (l2, r2) = self.encode_block(r + half, c + half, split_sub);
+                        (
+                            vec![
+                                PartitionNode::Leaf(Box::new(l0)),
+                                PartitionNode::Leaf(Box::new(l1)),
+                                PartitionNode::Leaf(Box::new(l2)),
+                            ],
+                            r0 + r1 + r2,
+                        )
+                    }
+                    PARTITION_VERT_A => {
+                        let (l0, r0) = self.encode_block(r, c, split_sub);
+                        let (l1, r1) = self.encode_block(r + half, c, split_sub);
+                        let (l2, r2) = self.encode_block(r, c + half, sub);
+                        (
+                            vec![
+                                PartitionNode::Leaf(Box::new(l0)),
+                                PartitionNode::Leaf(Box::new(l1)),
+                                PartitionNode::Leaf(Box::new(l2)),
+                            ],
+                            r0 + r1 + r2,
+                        )
+                    }
+                    _ => {
+                        let (l0, r0) = self.encode_block(r, c, sub);
+                        let (l1, r1) = self.encode_block(r, c + half, split_sub);
+                        let (l2, r2) = self.encode_block(r + half, c + half, split_sub);
+                        (
+                            vec![
+                                PartitionNode::Leaf(Box::new(l0)),
+                                PartitionNode::Leaf(Box::new(l1)),
+                                PartitionNode::Leaf(Box::new(l2)),
+                            ],
+                            r0 + r1 + r2,
+                        )
+                    }
+                };
+                try_part(
+                    self,
+                    &mut best_cost,
+                    &mut best_node,
+                    &mut best_snap,
+                    part,
+                    ch,
+                    rd,
+                );
+                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+            }
+
+            if quarter > 0 {
+                for part in [PARTITION_HORZ_4, PARTITION_VERT_4] {
+                    let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
+                    if !self.size_valid(sub) {
+                        continue;
+                    }
+                    let mut ch = Vec::with_capacity(4);
+                    let mut rd = 0.0;
+                    for i in 0..4 {
+                        let (rr, cc, inside) = if part == PARTITION_HORZ_4 {
+                            (
+                                r + quarter * i,
+                                c,
+                                i < 3 || r + quarter * 3 < self.f.mi_rows,
+                            )
+                        } else {
+                            (
+                                r,
+                                c + quarter * i,
+                                i < 3 || c + quarter * 3 < self.f.mi_cols,
+                            )
+                        };
+                        if !inside {
+                            continue;
+                        }
+                        let (li, ri) = self.encode_block(rr, cc, sub);
+                        ch.push(PartitionNode::Leaf(Box::new(li)));
+                        rd += ri;
+                    }
+                    try_part(
+                        self,
+                        &mut best_cost,
+                        &mut best_node,
+                        &mut best_snap,
+                        part,
+                        ch,
+                        rd,
+                    );
+                    self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+                }
+            }
+        }
+
+        if let Some(snap) = best_snap {
+            self.restore_region(r, c, num4x4, num4x4, &snap);
+        }
+        (
+            best_node.expect("at least one partition evaluated"),
+            best_cost,
+        )
+    }
+
+    fn init_block(&mut self, r: usize, c: usize, size: usize) {
         let (sx, sy) = (self.f.sub_x, self.f.sub_y);
         let bw4 = usize::from(NUM_4X4_BLOCKS_WIDE[size]);
         let bh4 = usize::from(NUM_4X4_BLOCKS_HIGH[size]);
@@ -340,6 +1088,7 @@ impl<'f> TileEncoder<'f> {
         } else {
             (avail_u_chroma, avail_l_chroma) = (false, false);
         }
+        let lossless = self.f.base_q_idx == 0;
         self.b = Block {
             row: r,
             col: c,
@@ -352,74 +1101,542 @@ impl<'f> TileEncoder<'f> {
             avail_u_chroma,
             avail_l_chroma,
             y_mode: DC_PRED,
+            angle_delta_y: 0,
             uv_mode: DC_PRED,
-            tx_size: usize::from(MAX_TX_SIZE_RECT[size]),
-        };
-
-        // Choose the levels, reconstructing as the decoder will.
-        let txbs = self.analyse();
-        let skip = txbs.iter().all(|t| t.eob == 0);
-
-        // intra_frame_mode_info()
-        let f = &*self.f;
-        let mut ctx = 0;
-        if avail_u {
-            ctx += usize::from(f.skips[f.mi(r - 1, c)]);
-        }
-        if avail_l {
-            ctx += usize::from(f.skips[f.mi(r, c - 1)]);
-        }
-        self.enc.symbol(&mut self.cdf.skip[ctx], usize::from(skip));
-        let above = if avail_u {
-            f.y_modes[f.mi(r - 1, c)]
-        } else {
-            DC_PRED
-        };
-        let left = if avail_l {
-            f.y_modes[f.mi(r, c - 1)]
-        } else {
-            DC_PRED
-        };
-        let above = usize::from(INTRA_MODE_CONTEXT[usize::from(above)]);
-        let left = usize::from(INTRA_MODE_CONTEXT[usize::from(left)]);
-        let y_mode = self.b.y_mode;
-        self.enc.symbol(
-            &mut self.cdf.intra_frame_y_mode[above][left],
-            usize::from(y_mode),
-        );
-        if has_chroma {
-            let bw = 4 * bw4;
-            let bh = 4 * bh4;
-            let uv = usize::from(self.b.uv_mode);
-            if bw.max(bh) <= 32 {
-                self.enc
-                    .symbol(&mut self.cdf.uv_mode_cfl_allowed[usize::from(y_mode)], uv);
+            cfl_alpha_u: 0,
+            cfl_alpha_v: 0,
+            angle_delta_uv: 0,
+            filter_intra_mode: None,
+            tx_size: if lossless {
+                0
             } else {
-                self.enc.symbol(
-                    &mut self.cdf.uv_mode_cfl_not_allowed[usize::from(y_mode)],
-                    uv,
-                );
+                usize::from(MAX_TX_SIZE_RECT[size])
+            },
+            tx_depth: 0,
+            max_luma_w: 0,
+            max_luma_h: 0,
+        };
+    }
+
+    fn encode_block(&mut self, r: usize, c: usize, size: usize) -> (BlockDecision, f64) {
+        self.init_block(r, c, size);
+        let bw4 = self.b.bw4;
+        let bh4 = self.b.bh4;
+        let bw = 4 * bw4;
+        let bh = 4 * bh4;
+        let lossless = self.f.base_q_idx == 0;
+        let has_chroma = self.b.has_chroma;
+        let avail_u = self.b.avail_u;
+        let avail_l = self.b.avail_l;
+
+        let above_y = if avail_u {
+            self.f.y_modes[self.f.mi(r - 1, c)]
+        } else {
+            DC_PRED
+        };
+        let left_y = if avail_l {
+            self.f.y_modes[self.f.mi(r, c - 1)]
+        } else {
+            DC_PRED
+        };
+        let above_ctx = usize::from(INTRA_MODE_CONTEXT[usize::from(above_y)]);
+        let left_ctx = usize::from(INTRA_MODE_CONTEXT[usize::from(left_y)]);
+        let y_mode_cdf = self.cdf.intra_frame_y_mode[above_ctx][left_ctx];
+
+        // 1. Pre-screen luma intra modes with fast Hadamard SATD.
+        let candidate_y_modes = match self.f.speed {
+            SpeedPreset::Fast => FAST_Y_MODES,
+            SpeedPreset::Medium | SpeedPreset::Slow => ALL_Y_MODES,
+        };
+        let lambda_satd = self.lambda.sqrt() * 2.5;
+        let mut y_candidates: Vec<(u8, i32, Option<u8>, f64)> =
+            Vec::with_capacity(candidate_y_modes.len());
+        let max_x = self.f.mi_cols * 4;
+        let max_y = self.f.mi_rows * 4;
+        let screen_w = bw.min(64);
+        let screen_h = bh.min(64);
+        let screen_tx = usize::from(
+            MAX_TX_SIZE_RECT[if bw > 64 || bh > 64 {
+                BLOCK_64X64
+            } else {
+                size
+            }],
+        );
+        for &mode in candidate_y_modes {
+            self.b.y_mode = mode;
+            self.b.angle_delta_y = 0;
+            self.b.filter_intra_mode = None;
+            self.predict_luma_for_screen(screen_tx, max_x, max_y);
+            let s = satd(
+                &self.f.source[0],
+                c * 4,
+                r * 4,
+                &self.f.planes[0],
+                screen_w,
+                screen_h,
+            );
+            let mode_bits = sym_bits(&y_mode_cdf, usize::from(mode));
+            y_candidates.push((mode, 0, None, s as f64 + lambda_satd * mode_bits));
+        }
+        y_candidates.sort_by(|a, b| a.3.total_cmp(&b.3));
+        let top_k = match self.f.speed {
+            SpeedPreset::Fast => 1,
+            SpeedPreset::Medium => 2,
+            SpeedPreset::Slow => 3,
+        };
+        y_candidates.truncate(top_k);
+
+        // On Slow preset: refine angle_delta for top directional mode and try filter_intra on DC.
+        if self.f.speed == SpeedPreset::Slow {
+            if size >= BLOCK_8X8 && predict::is_directional(y_candidates[0].0) {
+                let top_dir = y_candidates[0].0;
+                let mut best_ad = (0i32, y_candidates[0].3);
+                for delta in -3..=3 {
+                    if delta == 0 {
+                        continue;
+                    }
+                    self.b.y_mode = top_dir;
+                    self.b.angle_delta_y = delta;
+                    self.b.filter_intra_mode = None;
+                    self.predict_luma_for_screen(screen_tx, max_x, max_y);
+                    let s = satd(
+                        &self.f.source[0],
+                        c * 4,
+                        r * 4,
+                        &self.f.planes[0],
+                        screen_w,
+                        screen_h,
+                    );
+                    let mode_bits = sym_bits(&y_mode_cdf, usize::from(top_dir)) + 2.8;
+                    let cost = s as f64 + lambda_satd * mode_bits;
+                    if cost < best_ad.1 {
+                        best_ad = (delta, cost);
+                    }
+                }
+                if best_ad.0 != 0 {
+                    y_candidates.push((top_dir, best_ad.0, None, best_ad.1));
+                }
+            }
+            if self.f.filter_intra && bw.max(bh) <= 32 {
+                let mut best_fi: Option<(u8, f64)> = None;
+                for fi in 0..5u8 {
+                    self.b.y_mode = DC_PRED;
+                    self.b.angle_delta_y = 0;
+                    self.b.filter_intra_mode = Some(fi);
+                    self.predict_luma_for_screen(screen_tx, max_x, max_y);
+                    let s = satd(
+                        &self.f.source[0],
+                        c * 4,
+                        r * 4,
+                        &self.f.planes[0],
+                        screen_w,
+                        screen_h,
+                    );
+                    let fi_bits = sym_bits(&y_mode_cdf, usize::from(DC_PRED)) + 3.0;
+                    let cost = s as f64 + lambda_satd * fi_bits;
+                    if best_fi.is_none_or(|b| cost < b.1) {
+                        best_fi = Some((fi, cost));
+                    }
+                }
+                if let Some((fi, cost)) = best_fi {
+                    y_candidates.push((DC_PRED, 0, Some(fi), cost));
+                }
             }
         }
 
-        for row in r..r + bh4 {
-            let i = self.f.mi(row, c);
-            self.f.y_modes[i..i + bw4].fill(y_mode);
-            if has_chroma {
-                self.f.uv_modes[i..i + bw4].fill(self.b.uv_mode);
+        // 2. Full RD evaluation of top luma (mode, tx_size, tx_type) candidates.
+        let blk_snap = self.snapshot_region(r, c, bw4, bh4);
+        let max_rect = usize::from(MAX_TX_SIZE_RECT[size]);
+        let max_tx_depth = if lossless || !self.f.tx_mode_select || size == BLOCK_4X4 {
+            0
+        } else if MAX_TX_DEPTH[size] == 1 {
+            1
+        } else if self.f.speed == SpeedPreset::Slow {
+            2
+        } else {
+            1
+        };
+
+        let mut best_luma_rd = f64::INFINITY;
+        let mut best_y_mode = DC_PRED;
+        let mut best_ad_y = 0;
+        let mut best_fi = None;
+        let mut best_tx_size = if lossless { 0 } else { max_rect };
+        let mut best_tx_depth = 0usize;
+        let mut best_y_txbs: Vec<TxBlock> = Vec::new();
+        let mut best_y_snap: Option<RegionSnapshot> = None;
+
+        for (y_mode, ad_y, fi_mode, _) in y_candidates {
+            let mut cur_tx = if lossless { 0 } else { max_rect };
+            for depth in 0..=max_tx_depth {
+                if depth > 0 {
+                    cur_tx = usize::from(SPLIT_TX_SIZE[cur_tx]);
+                }
+                self.restore_region(r, c, bw4, bh4, &blk_snap);
+                self.b.y_mode = y_mode;
+                self.b.angle_delta_y = ad_y;
+                self.b.filter_intra_mode = fi_mode;
+                self.b.tx_size = cur_tx;
+                self.b.tx_depth = depth;
+                let (txbs, coeff_bits) = self.analyse_luma();
+                let vis_w = bw.min(self.f.width.saturating_sub(c * 4));
+                let vis_h = bh.min(self.f.height.saturating_sub(r * 4));
+                let sse = block_sse(
+                    &self.f.source[0],
+                    &self.f.planes[0],
+                    c * 4,
+                    r * 4,
+                    vis_w,
+                    vis_h,
+                );
+                let mut header_bits = sym_bits(&y_mode_cdf, usize::from(y_mode));
+                if size >= BLOCK_8X8 && predict::is_directional(y_mode) {
+                    header_bits += sym_bits(
+                        &self.cdf.angle_delta[usize::from(y_mode) - 1],
+                        (ad_y + 3) as usize,
+                    );
+                }
+                if self.f.filter_intra && y_mode == DC_PRED && bw.max(bh) <= 32 {
+                    header_bits +=
+                        sym_bits(&self.cdf.filter_intra[size], usize::from(fi_mode.is_some()));
+                    if let Some(m) = fi_mode {
+                        header_bits += sym_bits(&self.cdf.filter_intra_mode, usize::from(m));
+                    }
+                }
+                if !lossless && size > BLOCK_4X4 && self.f.tx_mode_select {
+                    let tx_ctx = self.tx_size_ctx();
+                    let cdf = match MAX_TX_DEPTH[size] {
+                        4 => &self.cdf.tx_64x64[tx_ctx][..],
+                        3 => &self.cdf.tx_32x32[tx_ctx][..],
+                        2 => &self.cdf.tx_16x16[tx_ctx][..],
+                        _ => &self.cdf.tx_8x8[tx_ctx][..],
+                    };
+                    header_bits += sym_bits(cdf, depth);
+                }
+                let rd = sse as f64 + self.lambda * (header_bits + coeff_bits);
+                if rd < best_luma_rd {
+                    best_luma_rd = rd;
+                    best_y_mode = y_mode;
+                    best_ad_y = ad_y;
+                    best_fi = fi_mode;
+                    best_tx_size = cur_tx;
+                    best_tx_depth = depth;
+                    best_y_txbs = txbs;
+                    best_y_snap = Some(self.snapshot_region(r, c, bw4, bh4));
+                }
             }
         }
+
+        self.restore_region(r, c, bw4, bh4, best_y_snap.as_ref().unwrap());
+        self.b.y_mode = best_y_mode;
+        self.b.angle_delta_y = best_ad_y;
+        self.b.filter_intra_mode = best_fi;
+        self.b.tx_size = best_tx_size;
+        self.b.tx_depth = best_tx_depth;
+
+        // 3. Select chroma mode (including CfL) with luma reconstruction finalized.
+        let mut all_txbs = best_y_txbs;
+        let mut chroma_rd = 0.0;
+        let mut best_uv_mode = DC_PRED;
+        let mut best_cfl_u = 0i32;
+        let mut best_cfl_v = 0i32;
+        if has_chroma {
+            let cfl_allowed = if lossless {
+                SUBSAMPLED_SIZE[size][self.f.sub_x][self.f.sub_y] == BLOCK_4X4 as u8
+            } else {
+                bw.max(bh) <= 32
+            };
+            let after_y_snap = best_y_snap.as_ref().unwrap();
+            let uv_list = match self.f.speed {
+                SpeedPreset::Fast => FAST_UV_MODES,
+                SpeedPreset::Medium | SpeedPreset::Slow => ALL_UV_MODES,
+            };
+            let ym = usize::from(best_y_mode);
+            let uv_cdf: Vec<u16> = if cfl_allowed {
+                self.cdf.uv_mode_cfl_allowed[ym].to_vec()
+            } else {
+                self.cdf.uv_mode_cfl_not_allowed[ym].to_vec()
+            };
+
+            let (cw, ch) = ((bw >> self.f.sub_x).max(4), (bh >> self.f.sub_y).max(4));
+            let (cx0, cy0) = ((c >> self.f.sub_x) * 4, (r >> self.f.sub_y) * 4);
+            let fw_uv = (self.f.width + self.f.sub_x) >> self.f.sub_x;
+            let fh_uv = (self.f.height + self.f.sub_y) >> self.f.sub_y;
+            let vis_cw = cw.min(fw_uv.saturating_sub(cx0));
+            let vis_ch = ch.min(fh_uv.saturating_sub(cy0));
+            let mut best_uv_rd = f64::INFINITY;
+            let mut best_uv_txbs = Vec::new();
+            let mut best_uv_snap = None;
+
+            for &uv_mode in uv_list {
+                if uv_mode == UV_CFL_PRED && !cfl_allowed {
+                    continue;
+                }
+                self.restore_region(r, c, bw4, bh4, after_y_snap);
+                self.b.uv_mode = uv_mode;
+                self.b.angle_delta_uv = 0;
+                if uv_mode == UV_CFL_PRED {
+                    let (au, av) = self.estimate_cfl_alphas();
+                    if au == 0 && av == 0 {
+                        continue;
+                    }
+                    self.b.cfl_alpha_u = au;
+                    self.b.cfl_alpha_v = av;
+                } else {
+                    self.b.cfl_alpha_u = 0;
+                    self.b.cfl_alpha_v = 0;
+                }
+                let (uv_txbs, uv_coeff_bits) = self.analyse_chroma();
+                let sse_u = block_sse(
+                    &self.f.source[1],
+                    &self.f.planes[1],
+                    cx0,
+                    cy0,
+                    vis_cw,
+                    vis_ch,
+                );
+                let sse_v = block_sse(
+                    &self.f.source[2],
+                    &self.f.planes[2],
+                    cx0,
+                    cy0,
+                    vis_cw,
+                    vis_ch,
+                );
+                let mut uv_bits = sym_bits(&uv_cdf, usize::from(uv_mode)) + uv_coeff_bits;
+                if uv_mode == UV_CFL_PRED {
+                    uv_bits += self.cfl_alpha_bits(self.b.cfl_alpha_u, self.b.cfl_alpha_v);
+                }
+                if size >= BLOCK_8X8 && predict::is_directional(uv_mode) {
+                    uv_bits += sym_bits(&self.cdf.angle_delta[usize::from(uv_mode) - 1], 3);
+                }
+                let rd = (sse_u + sse_v) as f64 + self.lambda * uv_bits;
+                if rd < best_uv_rd {
+                    best_uv_rd = rd;
+                    best_uv_mode = uv_mode;
+                    best_cfl_u = self.b.cfl_alpha_u;
+                    best_cfl_v = self.b.cfl_alpha_v;
+                    best_uv_txbs = uv_txbs;
+                    best_uv_snap = Some(self.snapshot_region(r, c, bw4, bh4));
+                }
+            }
+            self.restore_region(r, c, bw4, bh4, best_uv_snap.as_ref().unwrap());
+            all_txbs.extend(best_uv_txbs);
+            chroma_rd = best_uv_rd;
+        }
+        self.b.uv_mode = best_uv_mode;
+        self.b.cfl_alpha_u = best_cfl_u;
+        self.b.cfl_alpha_v = best_cfl_v;
+
+        // 4. Write skip / mode / size arrays into FrameState and reorder `txbs` into decoder order.
+        let mut ordered_txbs = Vec::with_capacity(all_txbs.len());
+        let width_chunks = (bw >> 6).max(1);
+        let height_chunks = (bh >> 6).max(1);
+        let mut y_idx = 0usize;
+        let mut uv_idx = all_txbs
+            .iter()
+            .position(|t| t.plane > 0)
+            .unwrap_or(all_txbs.len());
+        let u_end = all_txbs
+            .iter()
+            .rposition(|t| t.plane == 1)
+            .map_or(uv_idx, |i| i + 1);
+        let mut v_idx = u_end;
+        // Count per chunk matches `analyse()` chunk loop cleanly when chunks == 1 (all blocks except
+        // 128x128; superblocks are 64x64 so `width_chunks == 1 && height_chunks == 1`).
+        let _ = (width_chunks, height_chunks);
+        while y_idx < uv_idx {
+            ordered_txbs.push(all_txbs[y_idx].clone());
+            y_idx += 1;
+        }
+        while uv_idx < u_end {
+            ordered_txbs.push(all_txbs[uv_idx].clone());
+            uv_idx += 1;
+        }
+        while v_idx < all_txbs.len() {
+            ordered_txbs.push(all_txbs[v_idx].clone());
+            v_idx += 1;
+        }
+
+        let skip = ordered_txbs.iter().all(|t| t.eob == 0);
+        let skip_ctx = usize::from(avail_u && self.f.skips[self.f.mi(r - 1, c)])
+            + usize::from(avail_l && self.f.skips[self.f.mi(r, c - 1)]);
+        let skip_bits = sym_bits(&self.cdf.skip[skip_ctx], usize::from(skip));
+
         if skip {
+            // Re-run prediction without residual if any residual had been clamped? All residuals
+            // already had eob == 0, so `planes` already hold pure intra prediction.
             self.reset_block_context();
         } else {
-            for t in &txbs {
-                self.write_coeffs(t);
-            }
+            self.update_block_context(&ordered_txbs);
         }
+
+        let tx_u8 = best_tx_size as u8;
         for row in r..r + bh4 {
             let i = self.f.mi(row, c);
+            self.f.y_modes[i..i + bw4].fill(best_y_mode);
+            if has_chroma {
+                self.f.uv_modes[i..i + bw4].fill(best_uv_mode);
+            }
             self.f.skips[i..i + bw4].fill(skip);
             self.f.mi_sizes[i..i + bw4].fill(size as u8);
+            self.f.tx_sizes[i..i + bw4].fill(tx_u8);
+        }
+
+        let total_rd = best_luma_rd + chroma_rd + self.lambda * skip_bits;
+        (
+            BlockDecision {
+                row: r,
+                col: c,
+                size,
+                bw4,
+                bh4,
+                has_chroma,
+                avail_u,
+                avail_l,
+                y_mode: best_y_mode,
+                angle_delta_y: best_ad_y,
+                uv_mode: best_uv_mode,
+                cfl_alpha_u: best_cfl_u,
+                cfl_alpha_v: best_cfl_v,
+                angle_delta_uv: 0,
+                filter_intra_mode: best_fi,
+                tx_size: best_tx_size,
+                tx_depth: best_tx_depth,
+                txbs: ordered_txbs,
+            },
+            total_rd,
+        )
+    }
+
+    /// Predicts the luma block once for fast SATD mode pre-screening.
+    fn predict_luma_for_screen(&mut self, tx: usize, max_x: usize, max_y: usize) {
+        let b = &self.b;
+        let sub_row = b.row & 15;
+        let sub_col = b.col & 15;
+        let step_x = usize::from(TX_WIDTH[tx]) >> 2;
+        let step_y = usize::from(TX_HEIGHT[tx]) >> 2;
+        let flags = &self.block_decoded[0];
+        let smooth_neighbour = self.f.edge_filter && self.filter_type(0);
+        let intra = IntraBlock {
+            x: b.col * 4,
+            y: b.row * 4,
+            log2w: u32::from(TX_WIDTH_LOG2[tx]),
+            log2h: u32::from(TX_HEIGHT_LOG2[tx]),
+            have_left: b.avail_l,
+            have_above: b.avail_u,
+            have_above_right: flags[sub_row][sub_col + step_x + 1],
+            have_below_left: flags[sub_row + step_y + 1][sub_col],
+            mode: b.y_mode,
+            angle_delta: b.angle_delta_y,
+            filter_intra_mode: b.filter_intra_mode,
+            edge_filter: self.f.edge_filter,
+            smooth_neighbour,
+            max_x: max_x - 1,
+            max_y: max_y - 1,
+            bit_depth: self.f.bit_depth,
+        };
+        predict::predict_intra(&mut self.f.planes[0], &intra, &mut self.scratch);
+    }
+
+    fn tx_size_ctx(&self) -> usize {
+        let max_rect = usize::from(MAX_TX_SIZE_RECT[self.b.size]);
+        let (r, c) = (self.b.row, self.b.col);
+        let above_w = if self.b.avail_u {
+            TX_WIDTH[usize::from(self.f.tx_sizes[self.f.mi(r - 1, c)])]
+        } else {
+            0
+        };
+        let left_h = if self.b.avail_l {
+            TX_HEIGHT[usize::from(self.f.tx_sizes[self.f.mi(r, c - 1)])]
+        } else {
+            0
+        };
+        usize::from(above_w >= TX_WIDTH[max_rect]) + usize::from(left_h >= TX_HEIGHT[max_rect])
+    }
+
+    fn analyse_luma(&mut self) -> (Vec<TxBlock>, f64) {
+        let mut out = Vec::new();
+        let mut total_bits = 0.0;
+        let size = self.b.size;
+        let tx = self.b.tx_size;
+        let step_x = usize::from(TX_WIDTH[tx]) >> 2;
+        let step_y = usize::from(TX_HEIGHT[tx]) >> 2;
+        let num4x4_w = usize::from(NUM_4X4_BLOCKS_WIDE[size]);
+        let num4x4_h = usize::from(NUM_4X4_BLOCKS_HIGH[size]);
+        let base_x = self.b.col * 4;
+        let base_y = self.b.row * 4;
+        for y in (0..num4x4_h).step_by(step_y) {
+            for x in (0..num4x4_w).step_by(step_x) {
+                if let Some((t, bits)) = self.transform_block(0, base_x, base_y, tx, x, y) {
+                    self.b.max_luma_w = base_x + (x + step_x) * 4;
+                    self.b.max_luma_h = base_y + (y + step_y) * 4;
+                    out.push(t);
+                    total_bits += bits;
+                }
+            }
+        }
+        (out, total_bits)
+    }
+
+    fn analyse_chroma(&mut self) -> (Vec<TxBlock>, f64) {
+        let mut out = Vec::new();
+        let mut total_bits = 0.0;
+        let size = self.b.size;
+        for plane in 1..=2 {
+            let tx = self.plane_tx_size(plane);
+            let step_x = usize::from(TX_WIDTH[tx]) >> 2;
+            let step_y = usize::from(TX_HEIGHT[tx]) >> 2;
+            let plane_size = self.residual_size(size, plane);
+            let num4x4_w = usize::from(NUM_4X4_BLOCKS_WIDE[plane_size]);
+            let num4x4_h = usize::from(NUM_4X4_BLOCKS_HIGH[plane_size]);
+            let (sx, sy) = self.f.sub(plane);
+            let base_x = (self.b.col >> sx) * 4;
+            let base_y = (self.b.row >> sy) * 4;
+            for y in (0..num4x4_h).step_by(step_y) {
+                for x in (0..num4x4_w).step_by(step_x) {
+                    if let Some((t, bits)) = self.transform_block(plane, base_x, base_y, tx, x, y) {
+                        out.push(t);
+                        total_bits += bits;
+                    }
+                }
+            }
+        }
+        (out, total_bits)
+    }
+
+    fn update_block_context(&mut self, txbs: &[TxBlock]) {
+        for t in txbs {
+            let (plane, tx) = (t.plane, t.tx);
+            let (x4, y4) = (t.start_x >> 2, t.start_y >> 2);
+            let (w4, h4) = (
+                usize::from(TX_WIDTH[tx]) >> 2,
+                usize::from(TX_HEIGHT[tx]) >> 2,
+            );
+            let (cul, dc_cat) = if t.eob == 0 {
+                (0u8, 0u8)
+            } else {
+                let cul: u32 = scan(tx, t.tx_type)[..t.eob]
+                    .iter()
+                    .map(|&p| t.levels[usize::from(p)].unsigned_abs())
+                    .sum();
+                let dc = t.levels[0];
+                let cat = if dc < 0 {
+                    1
+                } else if dc > 0 {
+                    2
+                } else {
+                    0
+                };
+                (cul.min(63) as u8, cat)
+            };
+            let (sx, sy) = self.f.sub(plane);
+            let ax = x4 - (self.col_start >> sx);
+            let ly = y4 - (self.row_start >> sy);
+            self.above_level[plane][ax..ax + w4].fill(cul);
+            self.above_dc[plane][ax..ax + w4].fill(dc_cat);
+            self.left_level[plane][ly..ly + h4].fill(cul);
+            self.left_dc[plane][ly..ly + h4].fill(dc_cat);
         }
     }
 
@@ -427,11 +1644,15 @@ impl<'f> TileEncoder<'f> {
         let b = &self.b;
         for plane in 0..1 + 2 * usize::from(b.has_chroma) {
             let (sx, sy) = self.f.sub(plane);
-            for i in b.col >> sx..(b.col + b.bw4) >> sx {
+            let c0 = (b.col - self.col_start) >> sx;
+            let r0 = (b.row - self.row_start) >> sy;
+            let cw = (b.bw4 >> sx).max(1);
+            let ch = (b.bh4 >> sy).max(1);
+            for i in c0..c0 + cw {
                 self.above_level[plane][i] = 0;
                 self.above_dc[plane][i] = 0;
             }
-            for i in b.row >> sy..(b.row + b.bh4) >> sy {
+            for i in r0..r0 + ch {
                 self.left_level[plane][i] = 0;
                 self.left_dc[plane][i] = 0;
             }
@@ -446,6 +1667,9 @@ impl<'f> TileEncoder<'f> {
 
     /// `get_tx_size()`.
     fn plane_tx_size(&self, plane: usize) -> usize {
+        if self.f.base_q_idx == 0 {
+            return 0; // TX_4X4 (`ONLY_4X4`)
+        }
         if plane == 0 {
             return self.b.tx_size;
         }
@@ -462,52 +1686,6 @@ impl<'f> TileEncoder<'f> {
         uv
     }
 
-    /// The transform blocks of the block in `residual()` order: each predicted, its levels
-    /// chosen, then reconstructed.
-    fn analyse(&mut self) -> Vec<TxBlock> {
-        let mut out = Vec::new();
-        let size = self.b.size;
-        let bw = 4 * self.b.bw4;
-        let bh = 4 * self.b.bh4;
-        let width_chunks = (bw >> 6).max(1);
-        let height_chunks = (bh >> 6).max(1);
-        let size_chunk = if width_chunks > 1 || height_chunks > 1 {
-            BLOCK_64X64
-        } else {
-            size
-        };
-        for chunk_y in 0..height_chunks {
-            for chunk_x in 0..width_chunks {
-                for plane in 0..1 + 2 * usize::from(self.b.has_chroma) {
-                    let tx = self.plane_tx_size(plane);
-                    let step_x = usize::from(TX_WIDTH[tx]) >> 2;
-                    let step_y = usize::from(TX_HEIGHT[tx]) >> 2;
-                    let plane_size = self.residual_size(size_chunk, plane);
-                    let num4x4_w = usize::from(NUM_4X4_BLOCKS_WIDE[plane_size]);
-                    let num4x4_h = usize::from(NUM_4X4_BLOCKS_HIGH[plane_size]);
-                    let (sx, sy) = self.f.sub(plane);
-                    let base_x = (self.b.col >> sx) * 4;
-                    let base_y = (self.b.row >> sy) * 4;
-                    for y in (0..num4x4_h).step_by(step_y) {
-                        for x in (0..num4x4_w).step_by(step_x) {
-                            if let Some(t) = self.transform_block(
-                                plane,
-                                base_x,
-                                base_y,
-                                tx,
-                                x + ((chunk_x << 4) >> sx),
-                                y + ((chunk_y << 4) >> sy),
-                            ) {
-                                out.push(t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     fn transform_block(
         &mut self,
         plane: usize,
@@ -516,7 +1694,7 @@ impl<'f> TileEncoder<'f> {
         tx: usize,
         x: usize,
         y: usize,
-    ) -> Option<TxBlock> {
+    ) -> Option<(TxBlock, f64)> {
         let start_x = base_x + 4 * x;
         let start_y = base_y + 4 * y;
         let (sx, sy) = self.f.sub(plane);
@@ -531,22 +1709,189 @@ impl<'f> TileEncoder<'f> {
             return None;
         }
         self.predict(plane, start_x, start_y, tx, x, y, max_x, max_y);
-        let tx_type = if plane == 0 {
-            DCT_DCT
+
+        // Save prediction so RDO tx_type evaluation can test multiple transform types cleanly.
+        let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
+        let (t, bits) = if plane > 0
+            || self.f.base_q_idx == 0
+            || !self.f.tx_mode_select
+            || self.tx_set(tx) == 0
+        {
+            let tx_type = if self.f.base_q_idx == 0 || plane == 0 {
+                DCT_DCT
+            } else {
+                self.chroma_tx_type(tx)
+            };
+            let t = self.quantize(plane, start_x, start_y, tx, tx_type);
+            if t.eob > 0 {
+                self.reconstruct(&t);
+            }
+            let bits = self.estimate_txb_bits(&t);
+            (t, bits)
         } else {
-            self.chroma_tx_type(tx)
+            let p = &self.f.planes[plane];
+            for dy in 0..h {
+                let src = p.idx(start_x, start_y + dy);
+                self.pred_buf[dy * w..][..w].copy_from_slice(&p.data[src..][..w]);
+            }
+            let set = self.tx_set(tx);
+            let candidates: &[u8] = match (set, self.f.speed) {
+                (1, SpeedPreset::Slow) => &TX_TYPE_INTRA_INV_SET1,
+                (1, _) => &[DCT_DCT, 1, 2, 3, IDTX],
+                (_, SpeedPreset::Slow) => &TX_TYPE_INTRA_INV_SET2,
+                (_, _) => &[DCT_DCT, 1, 2, 3],
+            };
+            let mut best_rd = f64::INFINITY;
+            let mut best_t: Option<TxBlock> = None;
+            let mut best_bits = 0.0;
+            for &tx_type in candidates {
+                // Restore prediction in plane before trying this tx_type.
+                let pl = &mut self.f.planes[plane];
+                for dy in 0..h {
+                    let dst = pl.idx(start_x, start_y + dy);
+                    pl.data[dst..][..w].copy_from_slice(&self.pred_buf[dy * w..][..w]);
+                }
+                let t = self.quantize(plane, start_x, start_y, tx, tx_type);
+                if t.eob > 0 {
+                    self.reconstruct(&t);
+                }
+                let sse = block_sse(
+                    &self.f.source[plane],
+                    &self.f.planes[plane],
+                    start_x,
+                    start_y,
+                    w,
+                    h,
+                );
+                let bits = self.estimate_txb_bits(&t);
+                let rd = sse as f64 + self.lambda * bits;
+                if rd < best_rd {
+                    best_rd = rd;
+                    best_t = Some(t);
+                    best_bits = bits;
+                }
+            }
+            let best_t = best_t.unwrap();
+            // Ensure plane matches winning `best_t` reconstruction.
+            let pl = &mut self.f.planes[plane];
+            for dy in 0..h {
+                let dst = pl.idx(start_x, start_y + dy);
+                pl.data[dst..][..w].copy_from_slice(&self.pred_buf[dy * w..][..w]);
+            }
+            if best_t.eob > 0 {
+                self.reconstruct(&best_t);
+            }
+            (best_t, best_bits)
         };
-        let t = self.quantize(plane, start_x, start_y, tx, tx_type);
-        if t.eob > 0 {
-            self.reconstruct(&t);
-        }
+
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
             row[sub_col + 1..sub_col + 1 + step_x].fill(true);
         }
-        Some(t)
+        for i in 0..step_y {
+            let start = self.f.lf_mi(plane, (row >> sy) + i, col >> sx);
+            self.f.lf_tx_sizes[plane][start..start + step_x].fill(tx as u8);
+        }
+        Some((t, bits))
     }
 
-    #[allow(clippy::too_many_arguments)] // the decoder's `predict()` arguments
+    fn estimate_txb_bits(&self, t: &TxBlock) -> f64 {
+        let tx = t.tx;
+        let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
+        let ctx = self.all_zero_ctx(t.plane, tx, t.start_x >> 2, t.start_y >> 2);
+        let mut bits = sym_bits(&self.cdf.txb_skip[tx_ctx][ctx], usize::from(t.eob == 0));
+        if t.eob == 0 {
+            return bits;
+        }
+        if t.plane == 0 && self.f.base_q_idx > 0 {
+            let set = self.tx_set(tx);
+            if set > 0 {
+                let dir = match self.b.filter_intra_mode {
+                    Some(m) => FILTER_INTRA_MODE_TO_INTRA_DIR[usize::from(m)],
+                    None => self.b.y_mode,
+                };
+                let (sqr, dir) = (usize::from(TX_SIZE_SQR[tx]), usize::from(dir));
+                if set == 1 {
+                    let s = TX_TYPE_INTRA_INV_SET1
+                        .iter()
+                        .position(|&tt| tt == t.tx_type)
+                        .unwrap_or(0);
+                    bits += sym_bits(&self.cdf.intra_tx_type_set1[sqr][dir], s);
+                } else {
+                    let s = TX_TYPE_INTRA_INV_SET2
+                        .iter()
+                        .position(|&tt| tt == t.tx_type)
+                        .unwrap_or(0);
+                    bits += sym_bits(&self.cdf.intra_tx_type_set2[sqr][dir], s);
+                }
+            }
+        }
+        let scan_order = &scan(tx, t.tx_type)[..t.eob];
+        bits += 2.0 + (t.eob as f64).log2().max(0.0);
+        for &pos in scan_order {
+            let q = t.levels[usize::from(pos)].unsigned_abs();
+            if q == 0 {
+                bits += 1.0;
+            } else {
+                bits += 2.5
+                    + if q > 2 {
+                        2.0 + f64::from(q).log2()
+                    } else {
+                        0.0
+                    };
+            }
+        }
+        bits
+    }
+
+    fn filter_type(&self, plane: usize) -> bool {
+        let b = &self.b;
+        let (sx, sy) = (self.f.sub_x == 1, self.f.sub_y == 1);
+        let smooth = |r: usize, c: usize| {
+            let i = self.f.mi(r, c);
+            if plane == 0 {
+                is_smooth(self.f.y_modes[i])
+            } else {
+                is_smooth(self.f.uv_modes[i])
+            }
+        };
+        let mut above = false;
+        if if plane == 0 {
+            b.avail_u
+        } else {
+            b.avail_u_chroma
+        } {
+            let (mut r, mut c) = (b.row - 1, b.col);
+            if plane > 0 {
+                if sx && b.col & 1 == 0 {
+                    c += 1;
+                }
+                if sy && b.row & 1 == 1 {
+                    r -= 1;
+                }
+            }
+            above = smooth(r, c);
+        }
+        let mut left = false;
+        if if plane == 0 {
+            b.avail_l
+        } else {
+            b.avail_l_chroma
+        } {
+            let (mut r, mut c) = (b.row, b.col - 1);
+            if plane > 0 {
+                if sx && b.col & 1 == 1 {
+                    c -= 1;
+                }
+                if sy && b.row & 1 == 0 {
+                    r += 1;
+                }
+            }
+            left = smooth(r, c);
+        }
+        above || left
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn predict(
         &mut self,
         plane: usize,
@@ -559,7 +1904,12 @@ impl<'f> TileEncoder<'f> {
         max_y: usize,
     ) {
         let b = &self.b;
-        let mode = if plane == 0 { b.y_mode } else { b.uv_mode };
+        let is_cfl = plane > 0 && b.uv_mode == UV_CFL_PRED;
+        let mode = match plane {
+            0 => b.y_mode,
+            _ if is_cfl => DC_PRED,
+            _ => b.uv_mode,
+        };
         let (sx, sy) = self.f.sub(plane);
         let (sub_row, sub_col) = (
             (((start_y << sy) >> 2) & 15) >> sy,
@@ -568,6 +1918,7 @@ impl<'f> TileEncoder<'f> {
         let step_x = usize::from(TX_WIDTH[tx]) >> 2;
         let step_y = usize::from(TX_HEIGHT[tx]) >> 2;
         let flags = &self.block_decoded[plane];
+        let smooth_neighbour = self.f.edge_filter && self.filter_type(plane);
         let intra = IntraBlock {
             x: start_x,
             y: start_y,
@@ -586,15 +1937,159 @@ impl<'f> TileEncoder<'f> {
             have_above_right: flags[sub_row][sub_col + step_x + 1],
             have_below_left: flags[sub_row + step_y + 1][sub_col],
             mode,
-            angle_delta: 0,
-            filter_intra_mode: None,
+            angle_delta: if plane == 0 {
+                b.angle_delta_y
+            } else {
+                b.angle_delta_uv
+            },
+            filter_intra_mode: if plane == 0 {
+                b.filter_intra_mode
+            } else {
+                None
+            },
             edge_filter: self.f.edge_filter,
-            smooth_neighbour: false,
+            smooth_neighbour,
             max_x: max_x - 1,
             max_y: max_y - 1,
             bit_depth: self.f.bit_depth,
         };
         predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.scratch);
+        if is_cfl {
+            self.predict_cfl(plane, start_x, start_y, tx);
+        }
+    }
+
+    fn cfl_luma_ac(
+        &self,
+        start_x: usize,
+        start_y: usize,
+        log2w: u32,
+        log2h: u32,
+    ) -> (Vec<i32>, i32) {
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let (sx, sy) = (self.f.sub_x, self.f.sub_y);
+        let luma = &self.f.planes[0];
+        let mut l = vec![0i32; w * h];
+        let (x, y) = (start_x << sx, start_y << sy);
+        let cols = w.min((self.b.max_luma_w - x) >> sx);
+        for (i, row) in l.chunks_exact_mut(w).enumerate() {
+            let y = (y + (i << sy)).min(self.b.max_luma_h - (1 << sy));
+            let top = &luma.data[luma.idx(x, y)..][..cols << sx];
+            let bottom = &luma.data[luma.idx(x, y + sy)..][..cols << sx];
+            let (row, rest) = row.split_at_mut(cols);
+            if sx == 1 {
+                for ((l, top), bottom) in row
+                    .iter_mut()
+                    .zip(top.chunks_exact(2))
+                    .zip(bottom.chunks_exact(2))
+                {
+                    *l = [top[0], top[1], bottom[0], bottom[1]]
+                        .map(i32::from)
+                        .iter()
+                        .sum::<i32>()
+                        * 2;
+                }
+            } else {
+                for (l, &v) in row.iter_mut().zip(top) {
+                    *l = i32::from(v) << 3;
+                }
+            }
+            rest.fill(row[cols - 1]);
+        }
+        let sum: i32 = l.iter().sum();
+        let n = log2w + log2h;
+        let avg = (sum + (1 << (n - 1))) >> n;
+        for v in &mut l {
+            *v -= avg;
+        }
+        (l, avg)
+    }
+
+    /// The predict chroma from luma process (mirror of `decode.rs:predict_cfl`).
+    fn predict_cfl(&mut self, plane: usize, start_x: usize, start_y: usize, tx: usize) {
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+        let (w, _) = (1usize << log2w, 1usize << log2h);
+        let alpha = if plane == 1 {
+            self.b.cfl_alpha_u
+        } else {
+            self.b.cfl_alpha_v
+        };
+        let (ac, _) = self.cfl_luma_ac(start_x, start_y, log2w, log2h);
+        let max = (1 << self.f.bit_depth) - 1;
+        let out = &mut self.f.planes[plane];
+        let start = out.idx(start_x, start_y);
+        for (out, row) in out.data[start..]
+            .chunks_mut(out.stride)
+            .zip(ac.chunks_exact(w))
+        {
+            for (out, &diff) in out[..w].iter_mut().zip(row) {
+                let scaled = alpha * diff;
+                let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
+                *out = (i32::from(*out) + scaled).clamp(0, max) as u16;
+            }
+        }
+    }
+
+    fn estimate_cfl_alphas(&mut self) -> (i32, i32) {
+        let tx = self.plane_tx_size(1);
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let (sx, sy) = (self.f.sub_x, self.f.sub_y);
+        let start_x = (self.b.col >> sx) * 4;
+        let start_y = (self.b.row >> sy) * 4;
+        let max_x = ((self.f.mi_cols * 4) >> sx) - 1;
+        let max_y = ((self.f.mi_rows * 4) >> sy) - 1;
+
+        // Predict DC for U & V first without alpha modulation.
+        self.b.uv_mode = 0; // temporary DC_PRED for DC prediction helper
+        let saved_u = self.b.cfl_alpha_u;
+        let saved_v = self.b.cfl_alpha_v;
+        self.b.cfl_alpha_u = 0;
+        self.b.cfl_alpha_v = 0;
+        self.predict(1, start_x, start_y, tx, 0, 0, max_x + 1, max_y + 1);
+        self.predict(2, start_x, start_y, tx, 0, 0, max_x + 1, max_y + 1);
+        self.b.uv_mode = UV_CFL_PRED;
+        self.b.cfl_alpha_u = saved_u;
+        self.b.cfl_alpha_v = saved_v;
+
+        let (ac, _) = self.cfl_luma_ac(start_x, start_y, log2w, log2h);
+        let denom: i64 = ac.iter().map(|&d| i64::from(d) * i64::from(d)).sum();
+        if denom == 0 {
+            return (0, 0);
+        }
+        let fit_plane = |plane: usize| -> i32 {
+            let src = &self.f.source[plane];
+            let dc = &self.f.planes[plane];
+            let mut num = 0i64;
+            for y in 0..h {
+                for x in 0..w {
+                    let res = src.at(start_x + x, start_y + y) - dc.at(start_x + x, start_y + y);
+                    num += i64::from(res) * i64::from(ac[y * w + x]);
+                }
+            }
+            ((64.0 * num as f64 / denom as f64).round() as i32).clamp(-16, 16)
+        };
+        (fit_plane(1), fit_plane(2))
+    }
+
+    fn cfl_alpha_bits(&self, au: i32, av: i32) -> f64 {
+        let sign = |a: i32| match a {
+            ..0 => 1usize,
+            0 => 0usize,
+            _ => 2usize,
+        };
+        let (su, sv) = (sign(au), sign(av));
+        let signs = su * 3 + sv - 1;
+        let mut bits = sym_bits(&self.cdf.cfl_sign, signs);
+        if su != 0 {
+            let ctx = (su.max(1) - 1) * 3 + sv;
+            bits += sym_bits(&self.cdf.cfl_alpha[ctx], au.unsigned_abs() as usize - 1);
+        }
+        if sv != 0 {
+            let ctx = (sv.max(1) - 1) * 3 + su;
+            bits += sym_bits(&self.cdf.cfl_alpha[ctx], av.unsigned_abs() as usize - 1);
+        }
+        bits
     }
 
     /// `get_tx_set()` of an intra block.
@@ -648,30 +2143,64 @@ impl<'f> TileEncoder<'f> {
     ) -> TxBlock {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let (tw, th) = (w.min(32), h.min(32));
+        let (dc_q, ac_q, shift) = self.quantizer(tx);
         let src = &self.f.source[plane];
         let rec = &self.f.planes[plane];
-        let mut residual = vec![0i32; w * h];
+        let residual = &mut self.resid_buf[..w * h];
         for i in 0..h {
+            let s_row = &src.data[src.idx(start_x, start_y + i)..][..w];
+            let r_row = &rec.data[rec.idx(start_x, start_y + i)..][..w];
+            let out_row = &mut residual[i * w..][..w];
             for j in 0..w {
-                residual[i * w + j] =
-                    src.at(start_x + j, start_y + i) - rec.at(start_x + j, start_y + i);
+                out_row[j] = i32::from(s_row[j]) - i32::from(r_row[j]);
             }
         }
-        let mut coeffs = vec![0f64; tw * th];
-        self.fwd.transform(tx, tx_type, &residual, &mut coeffs);
-        let (dc_q, ac_q, shift) = self.quantizer(tx);
-        let mut levels = vec![0i32; tw * th];
-        for (pos, (&c, l)) in coeffs.iter().zip(&mut levels).enumerate() {
-            let step = f64::from(if pos == 0 { dc_q } else { ac_q }) / f64::from(1 << shift);
-            // A dead zone: rounding down more often saves bits for little distortion.
-            let level = (c.abs() / step + 0.4).floor().min(f64::from(1 << 19));
-            *l = if c < 0.0 { -level } else { level } as i32;
+        let coeff_len = tw * th;
+        let scan_order = scan(tx, tx_type);
+        if self.f.base_q_idx == 0 {
+            let wht = fwht4x4(residual);
+            let eob = scan_order
+                .iter()
+                .rposition(|&pos| wht[usize::from(pos)] != 0)
+                .map_or(0, |i| i + 1);
+            let levels = if eob == 0 { Vec::new() } else { wht.to_vec() };
+            return TxBlock {
+                plane,
+                start_x,
+                start_y,
+                tx,
+                tx_type,
+                eob,
+                levels,
+            };
         }
-        let scan = scan(tx);
-        let eob = scan
-            .iter()
-            .rposition(|&pos| levels[usize::from(pos)] != 0)
-            .map_or(0, |i| i + 1);
+        let coeffs = &mut self.coeff_buf[..coeff_len];
+        self.fwd.transform_q4(tx, tx_type, residual, coeffs);
+        let max_level = (1u64 << 19) as i32;
+        let mut any_nz = false;
+        let dequant_buf = &mut self.dequant_buf[..coeff_len];
+        for (pos, (&c_q4, dst)) in coeffs.iter().zip(dequant_buf.iter_mut()).enumerate() {
+            let q = u64::from(if pos == 0 { dc_q } else { ac_q });
+            let abs_q4 = u64::from(c_q4.unsigned_abs());
+            // Dead zone +0.4: floor((abs_q4 << shift) / (16 * q) + 2/5).
+            let mag = ((5 * (abs_q4 << shift) + 32 * q) / (80 * q)).min(max_level as u64) as i32;
+            let l = if c_q4 < 0 { -mag } else { mag };
+            any_nz |= l != 0;
+            *dst = l;
+        }
+        let eob = if !any_nz {
+            0
+        } else {
+            scan_order
+                .iter()
+                .rposition(|&pos| dequant_buf[usize::from(pos)] != 0)
+                .map_or(0, |i| i + 1)
+        };
+        let levels = if eob == 0 {
+            Vec::new()
+        } else {
+            dequant_buf.to_vec()
+        };
         TxBlock {
             plane,
             start_x,
@@ -689,27 +2218,23 @@ impl<'f> TileEncoder<'f> {
         let bd = self.f.bit_depth;
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let (w, h) = (1usize << log2w, 1usize << log2h);
-        let th = h.min(32);
+        let (tw, th) = (w.min(32), h.min(32));
         let max = (1 << bd) - 1;
         let (dc_q, ac_q, shift) = self.quantizer(tx);
         let limit = 1i32 << (7 + bd);
-        let dequant: Vec<i32> = t
-            .levels
-            .iter()
-            .enumerate()
-            .map(|(pos, &l)| {
-                let step = if pos == 0 { dc_q } else { ac_q };
-                let value = ((l.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
-                if l < 0 {
-                    (-value).max(-limit)
-                } else {
-                    value.min(limit - 1)
-                }
-            })
-            .collect();
+        let dequant = &mut self.dequant_buf[..tw * th];
+        for (pos, (&l, dst)) in t.levels.iter().zip(dequant.iter_mut()).enumerate() {
+            let step = if pos == 0 { dc_q } else { ac_q };
+            let value = ((l.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
+            *dst = if l < 0 {
+                (-value).max(-limit)
+            } else {
+                value.min(limit - 1)
+            };
+        }
         let out = &mut self.f.planes[t.plane];
-        if t.eob == 1 && t.tx_type == DCT_DCT {
-            // The decoder's DC-only path.
+        let lossless = self.f.base_q_idx == 0;
+        if t.eob == 1 && !lossless && t.tx_type == DCT_DCT {
             let mut dc = i64::from(dequant[0]);
             let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
             if log2w.abs_diff(log2h) == 1 {
@@ -729,26 +2254,24 @@ impl<'f> TileEncoder<'f> {
             }
             return;
         }
-        let mut residual = vec![0; w * h];
+        let residual = &mut self.resid_buf[..w * h];
         inverse_2d_into(
-            &dequant,
+            dequant,
             th,
             log2w,
             log2h,
             t.tx_type,
-            false,
+            lossless,
             u32::from(TRANSFORM_ROW_SHIFT[tx]),
             bd,
-            &mut residual,
+            residual,
         );
         for i in 0..h {
-            for j in 0..w {
-                let v = out.at(t.start_x + j, t.start_y + i);
-                out.set(
-                    t.start_x + j,
-                    t.start_y + i,
-                    (v + residual[i * w + j]).clamp(0, max),
-                );
+            let idx = out.idx(t.start_x, t.start_y + i);
+            let out_row = &mut out.data[idx..][..w];
+            let res_row = &residual[i * w..][..w];
+            for (dst, &r) in out_row.iter_mut().zip(res_row) {
+                *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
             }
         }
     }
@@ -760,6 +2283,7 @@ impl<'f> TileEncoder<'f> {
         );
         let (sx, sy) = self.f.sub(plane);
         let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
+        let (cx0, ry0) = (self.col_start >> sx, self.row_start >> sy);
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let bsize = self.residual_size(self.b.size, plane);
         let bw = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
@@ -767,8 +2291,11 @@ impl<'f> TileEncoder<'f> {
         let above = (x4..x4 + w4).filter(|&x| x < max_x4);
         let left = (y4..y4 + h4).filter(|&y| y < max_y4);
         if plane == 0 {
-            let top = above.map(|x| self.above_level[0][x]).max().unwrap_or(0);
-            let left = left.map(|y| self.left_level[0][y]).max().unwrap_or(0);
+            let top = above
+                .map(|x| self.above_level[0][x - cx0])
+                .max()
+                .unwrap_or(0);
+            let left = left.map(|y| self.left_level[0][y - ry0]).max().unwrap_or(0);
             if bw == w && bh == h {
                 0
             } else if top == 0 && left == 0 {
@@ -784,10 +2311,490 @@ impl<'f> TileEncoder<'f> {
             }
         } else {
             let a = above.fold(0, |acc, x| {
-                acc | self.above_level[plane][x] | self.above_dc[plane][x]
+                acc | self.above_level[plane][x - cx0] | self.above_dc[plane][x - cx0]
             });
             let l = left.fold(0, |acc, y| {
-                acc | self.left_level[plane][y] | self.left_dc[plane][y]
+                acc | self.left_level[plane][y - ry0] | self.left_dc[plane][y - ry0]
+            });
+            7 + usize::from(a != 0) + usize::from(l != 0) + if bw * bh > w * h { 3 } else { 0 }
+        }
+    }
+}
+
+/// Stage 3 entropy emitter for one analyzed tile.
+pub(crate) struct TileEmitter<'a> {
+    f: &'a mut EmitState,
+    enc: SymbolEncoder,
+    cdf: Box<Cdfs>,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+    above_level: [Vec<u8>; 3],
+    above_dc: [Vec<u8>; 3],
+    left_level: [Vec<u8>; 3],
+    left_dc: [Vec<u8>; 3],
+    b: Block,
+    enable_cdef: bool,
+    cdef_bits: u8,
+    cdef_idx: &'a [i8],
+    cdef_stride: usize,
+    cdef_emitted: Vec<bool>,
+    restoration: Option<LrParams>,
+    lr_units: &'a [Vec<LrUnit>; 3],
+    ref_lr_wiener: [[[i32; 3]; 2]; 3],
+    ref_sgr_xqd: [[i32; 2]; 3],
+    lr_emitted: [Vec<bool>; 3],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_tile(
+    tile: &AnalyzedTile,
+    f: &mut EmitState,
+    cdef_bits: u8,
+    cdef_idx: &[i8],
+    cdef_stride: usize,
+    restoration: Option<LrParams>,
+    lr_units: &[Vec<LrUnit>; 3],
+) -> Vec<u8> {
+    let above = (tile.col_end - tile.col_start).next_multiple_of(32) + 32;
+    let left = (tile.row_end - tile.row_start).next_multiple_of(32) + 32;
+    let enable_cdef = f.base_q_idx > 0 && !cdef_idx.is_empty();
+    let lr_emitted = std::array::from_fn(|p| vec![false; lr_units[p].len()]);
+    let mut emitter = TileEmitter {
+        enc: SymbolEncoder::new(false),
+        cdf: Cdfs::new(q_ctx(f.base_q_idx)),
+        row_start: tile.row_start,
+        row_end: tile.row_end,
+        col_start: tile.col_start,
+        col_end: tile.col_end,
+        above_level: std::array::from_fn(|_| vec![0; above]),
+        above_dc: std::array::from_fn(|_| vec![0; above]),
+        left_level: std::array::from_fn(|_| vec![0; left]),
+        left_dc: std::array::from_fn(|_| vec![0; left]),
+        b: Block::default(),
+        enable_cdef,
+        cdef_bits,
+        cdef_idx,
+        cdef_stride,
+        cdef_emitted: vec![false; cdef_idx.len().max(1)],
+        restoration,
+        lr_units,
+        ref_lr_wiener: [[[3, -7, 15]; 2]; 3],
+        ref_sgr_xqd: [[-32, 31]; 3],
+        lr_emitted,
+        f,
+    };
+    let mut cur_r = usize::MAX;
+    for &(r, c, ref node) in &tile.superblocks {
+        if r != cur_r {
+            cur_r = r;
+            for p in 0..3 {
+                emitter.left_level[p].fill(0);
+                emitter.left_dc[p].fill(0);
+            }
+        }
+        emitter.emit_lr(r, c);
+        emitter.emit_partition(node);
+    }
+    emitter.enc.finish()
+}
+
+impl TileEmitter<'_> {
+    fn is_inside(&self, row: isize, col: isize) -> bool {
+        col >= self.col_start as isize
+            && col < self.col_end as isize
+            && row >= self.row_start as isize
+            && row < self.row_end as isize
+    }
+
+    fn emit_lr(&mut self, r: usize, c: usize) {
+        let Some(lr) = self.restoration else {
+            return;
+        };
+        let (sx_frame, sy_frame) = (self.f.sub_x == 1, self.f.sub_y == 1);
+        for plane in 0..self.f.num_planes {
+            let frame_type = lr.types[plane];
+            if frame_type == 0 {
+                continue;
+            }
+            let (sx, sy) = self.f.sub(plane);
+            let unit = usize::from(lr.unit_size(plane, sx_frame, sy_frame));
+            let pw = (self.f.width + sx) >> sx;
+            let ph = (self.f.height + sy) >> sy;
+            let unit_cols = ((pw + (unit >> 1)) / unit).max(1);
+            let unit_rows = ((ph + (unit >> 1)) / unit).max(1);
+            let row_start = (r * (4 >> sy)).div_ceil(unit);
+            let row_end = unit_rows.min(((r + 16) * (4 >> sy)).div_ceil(unit));
+            let col_start = (c * (4 >> sx)).div_ceil(unit);
+            let col_end = unit_cols.min(((c + 16) * (4 >> sx)).div_ceil(unit));
+            for ur in row_start..row_end {
+                for uc in col_start..col_end {
+                    let index = ur * unit_cols + uc;
+                    if self.lr_emitted[plane][index] {
+                        continue;
+                    }
+                    self.lr_emitted[plane][index] = true;
+                    let u = self.lr_units[plane][index];
+                    match frame_type {
+                        2 => self
+                            .enc
+                            .symbol(&mut self.cdf.use_wiener, usize::from(u.kind == 1)),
+                        3 => self
+                            .enc
+                            .symbol(&mut self.cdf.use_sgrproj, usize::from(u.kind == 2)),
+                        _ => self
+                            .enc
+                            .symbol(&mut self.cdf.restoration_type, usize::from(u.kind)),
+                    }
+                    if u.kind == 1 {
+                        const MIN: [i32; 3] = [-5, -23, -17];
+                        const MAX: [i32; 3] = [10, 8, 46];
+                        const K: [u32; 3] = [1, 2, 3];
+                        for pass in 0..2 {
+                            for j in usize::from(plane > 0)..3 {
+                                let r = self.ref_lr_wiener[plane][pass][j];
+                                let v = u.wiener[pass][j];
+                                self.enc.signed_subexp(MIN[j], MAX[j] + 1, K[j], r, v);
+                                self.ref_lr_wiener[plane][pass][j] = v;
+                            }
+                        }
+                    } else if u.kind == 2 {
+                        const MIN: [i32; 2] = [-96, -32];
+                        const MAX: [i32; 2] = [31, 95];
+                        self.enc.literal(4, u32::from(u.sgr_set));
+                        let set = usize::from(u.sgr_set);
+                        for i in 0..2 {
+                            let val = if heifer_av1_dec::spec_tables::SGR_PARAMS[set][i * 2] != 0 {
+                                let v = u.sgr_xqd[i];
+                                self.enc.signed_subexp(
+                                    MIN[i],
+                                    MAX[i] + 1,
+                                    4,
+                                    self.ref_sgr_xqd[plane][i],
+                                    v,
+                                );
+                                v
+                            } else if i == 1 {
+                                ((1 << 7) - self.ref_sgr_xqd[plane][0]).clamp(MIN[i], MAX[i])
+                            } else {
+                                0
+                            };
+                            self.ref_sgr_xqd[plane][i] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_partition(&mut self, node: &PartitionNode) {
+        match node {
+            PartitionNode::Leaf(b) => self.emit_block(b),
+            PartitionNode::Branch {
+                r,
+                c,
+                bsize,
+                partition,
+                write_symbol,
+                has_rows,
+                has_cols,
+                children,
+            } => {
+                if *write_symbol {
+                    let bsl = MI_WIDTH_LOG2[*bsize];
+                    let avail_u = self.is_inside(*r as isize - 1, *c as isize);
+                    let avail_l = self.is_inside(*r as isize, *c as isize - 1);
+                    let f = &*self.f;
+                    let above =
+                        avail_u && MI_WIDTH_LOG2[usize::from(f.mi_sizes[f.mi(*r - 1, *c)])] < bsl;
+                    let left =
+                        avail_l && MI_HEIGHT_LOG2[usize::from(f.mi_sizes[f.mi(*r, *c - 1)])] < bsl;
+                    let ctx = usize::from(left) * 2 + usize::from(above);
+                    if *has_rows && *has_cols {
+                        match bsl {
+                            1 => self.enc.symbol(&mut self.cdf.partition_w8[ctx], *partition),
+                            2 => self
+                                .enc
+                                .symbol(&mut self.cdf.partition_w16[ctx], *partition),
+                            3 => self
+                                .enc
+                                .symbol(&mut self.cdf.partition_w32[ctx], *partition),
+                            4 => self
+                                .enc
+                                .symbol(&mut self.cdf.partition_w64[ctx], *partition),
+                            _ => self
+                                .enc
+                                .symbol(&mut self.cdf.partition_w128[ctx], *partition),
+                        }
+                    } else {
+                        let p = partition_cdf(&self.cdf, bsl, ctx);
+                        let prob = |i: usize| i32::from(p[i]) - i32::from(p[i - 1]);
+                        let mut psum = if *has_cols {
+                            prob(PARTITION_VERT)
+                                + prob(PARTITION_SPLIT)
+                                + prob(PARTITION_HORZ_A)
+                                + prob(PARTITION_VERT_A)
+                                + prob(PARTITION_VERT_B)
+                        } else {
+                            prob(PARTITION_HORZ)
+                                + prob(PARTITION_SPLIT)
+                                + prob(PARTITION_HORZ_A)
+                                + prob(PARTITION_HORZ_B)
+                                + prob(PARTITION_VERT_A)
+                        };
+                        psum += prob(if *has_cols {
+                            PARTITION_VERT_4
+                        } else {
+                            PARTITION_HORZ_4
+                        });
+                        let cdf = [((1 << 15) - psum) as u16, 1 << 15, 0];
+                        self.enc
+                            .symbol_fixed(&cdf, usize::from(*partition == PARTITION_SPLIT));
+                    }
+                }
+                for child in children {
+                    self.emit_partition(child);
+                }
+            }
+        }
+    }
+
+    fn emit_block(&mut self, b: &BlockDecision) {
+        self.b = Block {
+            row: b.row,
+            col: b.col,
+            size: b.size,
+            bw4: b.bw4,
+            bh4: b.bh4,
+            has_chroma: b.has_chroma,
+            avail_u: b.avail_u,
+            avail_l: b.avail_l,
+            y_mode: b.y_mode,
+            angle_delta_y: b.angle_delta_y,
+            uv_mode: b.uv_mode,
+            cfl_alpha_u: b.cfl_alpha_u,
+            cfl_alpha_v: b.cfl_alpha_v,
+            angle_delta_uv: b.angle_delta_uv,
+            filter_intra_mode: b.filter_intra_mode,
+            tx_size: b.tx_size,
+            tx_depth: b.tx_depth,
+            ..Block::default()
+        };
+        let skip = b.txbs.iter().all(|t| t.eob == 0);
+        let (r, c, size, bw4, bh4) = (b.row, b.col, b.size, b.bw4, b.bh4);
+
+        // 1. skip
+        let skip_ctx = {
+            let f = &*self.f;
+            usize::from(b.avail_u && f.skips[f.mi(r - 1, c)])
+                + usize::from(b.avail_l && f.skips[f.mi(r, c - 1)])
+        };
+        self.enc
+            .symbol(&mut self.cdf.skip[skip_ctx], usize::from(skip));
+
+        // 2. read_cdef() right after read_skip()
+        if !skip && self.enable_cdef {
+            let sb = (r >> 4) * self.cdef_stride + (c >> 4);
+            if !self.cdef_emitted[sb] {
+                self.cdef_emitted[sb] = true;
+                self.enc
+                    .literal(u32::from(self.cdef_bits), self.cdef_idx[sb].max(0) as u32);
+            }
+        }
+
+        // 3. y_mode + angle_delta_y
+        let (above, left) = {
+            let f = &*self.f;
+            let a = if b.avail_u {
+                f.y_modes[f.mi(r - 1, c)]
+            } else {
+                DC_PRED
+            };
+            let l = if b.avail_l {
+                f.y_modes[f.mi(r, c - 1)]
+            } else {
+                DC_PRED
+            };
+            (
+                usize::from(INTRA_MODE_CONTEXT[usize::from(a)]),
+                usize::from(INTRA_MODE_CONTEXT[usize::from(l)]),
+            )
+        };
+        self.enc.symbol(
+            &mut self.cdf.intra_frame_y_mode[above][left],
+            usize::from(b.y_mode),
+        );
+        if size >= BLOCK_8X8 && predict::is_directional(b.y_mode) {
+            self.enc.symbol(
+                &mut self.cdf.angle_delta[usize::from(b.y_mode) - 1],
+                (b.angle_delta_y + 3) as usize,
+            );
+        }
+
+        // 4. uv_mode + cfl + angle_delta_uv
+        let bw = 4 * bw4;
+        let bh = 4 * bh4;
+        if b.has_chroma {
+            let uv = usize::from(b.uv_mode);
+            let ym = usize::from(b.y_mode);
+            let cfl_allowed = if self.f.base_q_idx == 0 {
+                SUBSAMPLED_SIZE[size][self.f.sub_x][self.f.sub_y] == BLOCK_4X4 as u8
+            } else {
+                bw.max(bh) <= 32
+            };
+            if cfl_allowed {
+                self.enc.symbol(&mut self.cdf.uv_mode_cfl_allowed[ym], uv);
+            } else {
+                self.enc
+                    .symbol(&mut self.cdf.uv_mode_cfl_not_allowed[ym], uv);
+            }
+            if b.uv_mode == UV_CFL_PRED {
+                let sign = |a: i32| match a {
+                    ..0 => 1usize,
+                    0 => 0usize,
+                    _ => 2usize,
+                };
+                let (su, sv) = (sign(b.cfl_alpha_u), sign(b.cfl_alpha_v));
+                self.enc.symbol(&mut self.cdf.cfl_sign, su * 3 + sv - 1);
+                if su != 0 {
+                    let ctx = (su.max(1) - 1) * 3 + sv;
+                    self.enc.symbol(
+                        &mut self.cdf.cfl_alpha[ctx],
+                        b.cfl_alpha_u.unsigned_abs() as usize - 1,
+                    );
+                }
+                if sv != 0 {
+                    let ctx = (sv.max(1) - 1) * 3 + su;
+                    self.enc.symbol(
+                        &mut self.cdf.cfl_alpha[ctx],
+                        b.cfl_alpha_v.unsigned_abs() as usize - 1,
+                    );
+                }
+            }
+            if size >= BLOCK_8X8 && predict::is_directional(b.uv_mode) {
+                self.enc.symbol(
+                    &mut self.cdf.angle_delta[usize::from(b.uv_mode) - 1],
+                    (b.angle_delta_uv + 3) as usize,
+                );
+            }
+        }
+
+        // 5. filter_intra_mode_info()
+        if self.f.filter_intra && b.y_mode == DC_PRED && bw.max(bh) <= 32 {
+            self.enc.symbol(
+                &mut self.cdf.filter_intra[size],
+                usize::from(b.filter_intra_mode.is_some()),
+            );
+            if let Some(m) = b.filter_intra_mode {
+                self.enc
+                    .symbol(&mut self.cdf.filter_intra_mode, usize::from(m));
+            }
+        }
+
+        // 6. read_block_tx_size() (allow_select is always true for intra blocks)
+        if self.f.base_q_idx > 0 && size > BLOCK_4X4 && self.f.tx_mode_select {
+            let max_rect = usize::from(MAX_TX_SIZE_RECT[size]);
+            let above_w = if b.avail_u {
+                TX_WIDTH[usize::from(self.f.tx_sizes[self.f.mi(r - 1, c)])]
+            } else {
+                0
+            };
+            let left_h = if b.avail_l {
+                TX_HEIGHT[usize::from(self.f.tx_sizes[self.f.mi(r, c - 1)])]
+            } else {
+                0
+            };
+            let ctx = usize::from(above_w >= TX_WIDTH[max_rect])
+                + usize::from(left_h >= TX_HEIGHT[max_rect]);
+            match MAX_TX_DEPTH[size] {
+                4 => self.enc.symbol(&mut self.cdf.tx_64x64[ctx], b.tx_depth),
+                3 => self.enc.symbol(&mut self.cdf.tx_32x32[ctx], b.tx_depth),
+                2 => self.enc.symbol(&mut self.cdf.tx_16x16[ctx], b.tx_depth),
+                _ => self.enc.symbol(&mut self.cdf.tx_8x8[ctx], b.tx_depth),
+            }
+        }
+
+        // 7. Update neighbor state before residual coding (exact decoder order).
+        for row in r..r + bh4 {
+            let i = self.f.mi(row, c);
+            self.f.y_modes[i..i + bw4].fill(b.y_mode);
+            if b.has_chroma {
+                self.f.uv_modes[i..i + bw4].fill(b.uv_mode);
+            }
+            self.f.tx_sizes[i..i + bw4].fill(b.tx_size as u8);
+            self.f.skips[i..i + bw4].fill(skip);
+            self.f.mi_sizes[i..i + bw4].fill(size as u8);
+        }
+
+        // 8. coeffs
+        if skip {
+            for plane in 0..1 + 2 * usize::from(b.has_chroma) {
+                let (sx, sy) = self.f.sub(plane);
+                let c0 = (b.col - self.col_start) >> sx;
+                let r0 = (b.row - self.row_start) >> sy;
+                let cw = (b.bw4 >> sx).max(1);
+                let ch = (b.bh4 >> sy).max(1);
+                for i in c0..c0 + cw {
+                    self.above_level[plane][i] = 0;
+                    self.above_dc[plane][i] = 0;
+                }
+                for i in r0..r0 + ch {
+                    self.left_level[plane][i] = 0;
+                    self.left_dc[plane][i] = 0;
+                }
+            }
+        } else {
+            for t in &b.txbs {
+                self.write_coeffs(t);
+            }
+        }
+    }
+
+    fn residual_size(&self, size: usize, plane: usize) -> usize {
+        let (sx, sy) = self.f.sub(plane);
+        usize::from(SUBSAMPLED_SIZE[size][sx][sy])
+    }
+
+    fn all_zero_ctx(&self, plane: usize, tx: usize, x4: usize, y4: usize) -> usize {
+        let (w4, h4) = (
+            usize::from(TX_WIDTH[tx]) >> 2,
+            usize::from(TX_HEIGHT[tx]) >> 2,
+        );
+        let (sx, sy) = self.f.sub(plane);
+        let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
+        let (cx0, ry0) = (self.col_start >> sx, self.row_start >> sy);
+        let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
+        let bsize = self.residual_size(self.b.size, plane);
+        let bw = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
+        let bh = 4 * usize::from(NUM_4X4_BLOCKS_HIGH[bsize]);
+        let above = (x4..x4 + w4).filter(|&x| x < max_x4);
+        let left = (y4..y4 + h4).filter(|&y| y < max_y4);
+        if plane == 0 {
+            let top = above
+                .map(|x| self.above_level[0][x - cx0])
+                .max()
+                .unwrap_or(0);
+            let left = left.map(|y| self.left_level[0][y - ry0]).max().unwrap_or(0);
+            if bw == w && bh == h {
+                0
+            } else if top == 0 && left == 0 {
+                1
+            } else if top == 0 || left == 0 {
+                2 + usize::from(top.max(left) > 3)
+            } else if top.max(left) <= 3 {
+                4
+            } else if top.min(left) <= 3 {
+                5
+            } else {
+                6
+            }
+        } else {
+            let a = above.fold(0, |acc, x| {
+                acc | self.above_level[plane][x - cx0] | self.above_dc[plane][x - cx0]
+            });
+            let l = left.fold(0, |acc, y| {
+                acc | self.left_level[plane][y - ry0] | self.left_dc[plane][y - ry0]
             });
             7 + usize::from(a != 0) + usize::from(l != 0) + if bw * bh > w * h { 3 } else { 0 }
         }
@@ -800,6 +2807,7 @@ impl<'f> TileEncoder<'f> {
         );
         let (sx, sy) = self.f.sub(plane);
         let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
+        let (cx0, ry0) = (self.col_start >> sx, self.row_start >> sy);
         let weight = |s: u8| match s {
             1 => -1,
             2 => 1,
@@ -807,11 +2815,11 @@ impl<'f> TileEncoder<'f> {
         };
         let dc_sign: i32 = (x4..x4 + w4)
             .filter(|&x| x < max_x4)
-            .map(|x| weight(self.above_dc[plane][x]))
+            .map(|x| weight(self.above_dc[plane][x - cx0]))
             .chain(
                 (y4..y4 + h4)
                     .filter(|&y| y < max_y4)
-                    .map(|y| weight(self.left_dc[plane][y])),
+                    .map(|y| weight(self.left_dc[plane][y - ry0])),
             )
             .sum();
         match dc_sign {
@@ -821,7 +2829,17 @@ impl<'f> TileEncoder<'f> {
         }
     }
 
-    /// `coeffs()`'s inverse.
+    fn tx_set(&self, tx: usize) -> usize {
+        let (sqr, sqr_up) = (TX_SIZE_SQR[tx], TX_SIZE_SQR_UP[tx]);
+        if sqr_up >= 3 {
+            0
+        } else if self.f.reduced_tx_set || sqr == 2 {
+            2
+        } else {
+            1
+        }
+    }
+
     fn write_coeffs(&mut self, t: &TxBlock) {
         let (plane, tx) = (t.plane, t.tx);
         let (x4, y4) = (t.start_x >> 2, t.start_y >> 2);
@@ -841,7 +2859,7 @@ impl<'f> TileEncoder<'f> {
                 self.write_tx_type(tx, t.tx_type);
             }
             let class = tx_class(t.tx_type);
-            let scan = &scan(tx)[..t.eob];
+            let scan = &scan(tx, t.tx_type)[..t.eob];
             let multisize = u32::from(TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5)) - 4;
             let ctx = usize::from(class != TX_CLASS_2D);
             let eob = t.eob;
@@ -874,7 +2892,6 @@ impl<'f> TileEncoder<'f> {
             let bwl = u32::from(TX_WIDTH_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])]);
             let txh = 1usize << TX_HEIGHT_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])];
             let txw = 1usize << bwl;
-            // Levels coded so far, capped at 15, with room for the neighbours past the edges.
             let stride = txw + 4;
             let mut coded = vec![0u8; stride * (txh + 4)];
             let abs = |pos: usize| t.levels[pos].unsigned_abs();
@@ -965,7 +2982,6 @@ impl<'f> TileEncoder<'f> {
                     self.enc.bool(v < 0);
                 }
                 if q > 14 {
-                    // Exp-Golomb of q - 14.
                     let x = q - 14;
                     let length = 32 - x.leading_zeros();
                     for _ in 1..length {
@@ -978,19 +2994,25 @@ impl<'f> TileEncoder<'f> {
             }
             cul_level = cul_level.min(63);
         }
-        self.above_level[plane][x4..x4 + w4].fill(cul_level as u8);
-        self.above_dc[plane][x4..x4 + w4].fill(dc_category);
-        self.left_level[plane][y4..y4 + h4].fill(cul_level as u8);
-        self.left_dc[plane][y4..y4 + h4].fill(dc_category);
+        let (sx, sy) = self.f.sub(plane);
+        let ax = x4 - (self.col_start >> sx);
+        let ly = y4 - (self.row_start >> sy);
+        self.above_level[plane][ax..ax + w4].fill(cul_level as u8);
+        self.above_dc[plane][ax..ax + w4].fill(dc_category);
+        self.left_level[plane][ly..ly + h4].fill(cul_level as u8);
+        self.left_dc[plane][ly..ly + h4].fill(dc_category);
     }
 
-    /// The luma transform type of `transform_type()`.
     fn write_tx_type(&mut self, tx: usize, tx_type: u8) {
         let set = self.tx_set(tx);
         if set == 0 || self.f.base_q_idx == 0 {
             return;
         }
-        let (sqr, dir) = (usize::from(TX_SIZE_SQR[tx]), usize::from(self.b.y_mode));
+        let dir = match self.b.filter_intra_mode {
+            Some(m) => FILTER_INTRA_MODE_TO_INTRA_DIR[usize::from(m)],
+            None => self.b.y_mode,
+        };
+        let (sqr, dir) = (usize::from(TX_SIZE_SQR[tx]), usize::from(dir));
         if set == 1 {
             let s = TX_TYPE_INTRA_INV_SET1.iter().position(|&t| t == tx_type);
             let s = s.expect("transform type in set 1");
