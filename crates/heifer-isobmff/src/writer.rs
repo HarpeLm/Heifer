@@ -110,23 +110,31 @@ struct CommonProperties<'a> {
     crop: Option<(u32, u32)>,
 }
 
+#[derive(Debug, Clone)]
+enum SequenceCodec {
+    Hevc(HevcConfig),
+    Av1(Av1Config),
+}
+
 /// An image sequence track (`moov`/`trak`, handler `pict`) to add to a file with
-/// [`HeifWriter::set_sequence`]: one HEVC configuration, then the pictures in decoding order.
+/// [`HeifWriter::set_sequence`]: one HEVC or AV1 configuration, then the pictures in decoding
+/// order.
 #[derive(Debug, Clone)]
 pub struct SequenceTrack {
     width: u32,
     height: u32,
     timescale: u32,
-    config: HevcConfig,
-    /// Each sample's data (length-prefixed NAL units), duration, sync flag, and composition
-    /// offset (`ctts`: display time minus decode time).
+    config: SequenceCodec,
+    /// Each sample's data (length-prefixed NAL units for HEVC, raw OBUs for AV1), duration, sync
+    /// flag, and composition offset (`ctts`: display time minus decode time).
     samples: Vec<(Vec<u8>, u32, bool, i32)>,
-    /// Optional auxiliary alpha sequence track (`tref` `auxl`, `auxi` = [`ALPHA_URN`]).
+    /// Optional auxiliary alpha sequence track (`tref` `auxl`, `auxi` = [`ALPHA_URN`] or
+    /// [`AVIF_ALPHA_URN`]).
     alpha: Option<Box<SequenceTrack>>,
 }
 
 impl SequenceTrack {
-    /// An empty track of `width`×`height` pictures, with durations counted in `timescale`
+    /// An empty HEVC track of `width`×`height` pictures, with durations counted in `timescale`
     /// units per second. `config` holds the parameter sets shared by every picture; its
     /// `nal_length_size` must be 4.
     pub fn new(width: u32, height: u32, timescale: u32, config: HevcConfig) -> Self {
@@ -134,18 +142,36 @@ impl SequenceTrack {
             width,
             height,
             timescale,
-            config,
+            config: SequenceCodec::Hevc(config),
             samples: Vec::new(),
             alpha: None,
         }
     }
 
-    /// Attaches an auxiliary alpha sequence track (`auxl`, [`ALPHA_URN`]) to this track.
+    /// An empty AV1 track (`av01`) of `width`×`height` pictures, with durations counted in
+    /// `timescale` units per second. `config` holds the sequence header OBU in `config_obus`.
+    pub fn new_av1(width: u32, height: u32, timescale: u32, config: Av1Config) -> Self {
+        Self {
+            width,
+            height,
+            timescale,
+            config: SequenceCodec::Av1(config),
+            samples: Vec::new(),
+            alpha: None,
+        }
+    }
+
+    fn is_av1(&self) -> bool {
+        matches!(self.config, SequenceCodec::Av1(_))
+    }
+
+    /// Attaches an auxiliary alpha sequence track (`auxl`, [`ALPHA_URN`] or [`AVIF_ALPHA_URN`])
+    /// to this track.
     pub fn set_alpha(&mut self, alpha: SequenceTrack) {
         self.alpha = Some(Box::new(alpha));
     }
 
-    /// Adds a picture: its slice segment NAL units (without start codes or length prefixes),
+    /// Adds an HEVC picture: its slice segment NAL units (without start codes or length prefixes),
     /// how long it is shown, and whether it is a sync sample (decodable on its own).
     pub fn add_sample(&mut self, slices: &[Vec<u8>], duration: u32, sync: bool) {
         self.add_sample_with_offset(slices, duration, sync, 0);
@@ -169,6 +195,24 @@ impl SequenceTrack {
         }
         self.samples
             .push((data, duration, sync, composition_offset));
+    }
+
+    /// Adds an AV1 sample (its frame OBUs without temporal delimiter), with `duration` and sync
+    /// flag.
+    pub fn add_av1_sample(&mut self, obus: &[u8], duration: u32, sync: bool) {
+        self.add_av1_sample_with_offset(obus, duration, sync, 0);
+    }
+
+    /// Like [`add_av1_sample`](Self::add_av1_sample), with a composition offset (`ctts`).
+    pub fn add_av1_sample_with_offset(
+        &mut self,
+        obus: &[u8],
+        duration: u32,
+        sync: bool,
+        composition_offset: i32,
+    ) {
+        self.samples
+            .push((obus.to_vec(), duration, sync, composition_offset));
     }
 
     /// Number of pictures added.
@@ -216,9 +260,14 @@ impl SequenceTrack {
             }));
             moov.extend(self.trak_box(1, None, chunk_offset, large, self.timescale));
             if let Some(alpha) = &self.alpha {
+                let urn = if alpha.is_av1() {
+                    AVIF_ALPHA_URN
+                } else {
+                    ALPHA_URN
+                };
                 moov.extend(alpha.trak_box(
                     2,
-                    Some((1, ALPHA_URN)),
+                    Some((1, urn)),
                     chunk_offset + self.own_data_size(),
                     large,
                     self.timescale,
@@ -340,7 +389,11 @@ impl SequenceTrack {
         make_box(b"stbl", |stbl| {
             stbl.extend(full_box(b"stsd", 0, 0, |b| {
                 b.extend_from_slice(&1u32.to_be_bytes());
-                b.extend(make_box(b"hvc1", |e| {
+                let entry_type = match &self.config {
+                    SequenceCodec::Hevc(_) => b"hvc1",
+                    SequenceCodec::Av1(_) => b"av01",
+                };
+                b.extend(make_box(entry_type, |e| {
                     // VisualSampleEntry (ISO/IEC 14496-12 §12.1.3): 78 bytes before the boxes.
                     e.extend_from_slice(&[0; 6]); // reserved
                     e.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
@@ -354,7 +407,12 @@ impl SequenceTrack {
                     e.extend_from_slice(&[0; 32]); // compressorname
                     e.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
                     e.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined -1
-                    e.extend(hvcc_box(&self.config));
+                    match &self.config {
+                        SequenceCodec::Hevc(cfg) => e.extend(hvcc_box(cfg)),
+                        SequenceCodec::Av1(cfg) => {
+                            e.extend(make_box(b"av1C", |c| c.extend(cfg.to_bytes())));
+                        }
+                    }
                     // Coding constraints (ISO/IEC 23008-12 §7.3.4): intra prediction is used;
                     // with only sync samples, no picture refers to another one.
                     let all_intra = self.samples.iter().all(|s| s.2);
@@ -883,21 +941,33 @@ impl HeifWriter {
         };
 
         let hevc = self.items.iter().any(|i| i.item_type == *b"hvc1");
+        let seq_av1 = self.sequence.as_ref().is_some_and(SequenceTrack::is_av1);
+        let av1 = self.av1 || seq_av1;
         let ftyp = make_box(b"ftyp", |b| {
-            b.extend_from_slice(if self.av1 && !hevc { b"avif" } else { b"heic" });
+            b.extend_from_slice(if seq_av1 && !hevc {
+                b"avis"
+            } else if av1 && !hevc {
+                b"avif"
+            } else {
+                b"heic"
+            });
             b.extend_from_slice(&0u32.to_be_bytes());
             b.extend_from_slice(b"mif1");
-            if hevc || !self.av1 {
+            if hevc || !av1 {
                 b.extend_from_slice(b"heic");
             }
-            if self.av1 {
+            if av1 {
                 b.extend_from_slice(b"avifmiaf");
             }
             if self.has_tmap {
                 b.extend_from_slice(b"tmap");
             }
             if self.sequence.is_some() {
-                b.extend_from_slice(b"msf1hevc");
+                if seq_av1 && !hevc {
+                    b.extend_from_slice(b"avismsf1");
+                } else {
+                    b.extend_from_slice(b"msf1hevc");
+                }
             }
         });
         // The `iloc` offsets depend on the size of `meta`, which does not depend on their
@@ -1533,5 +1603,35 @@ mod tests {
         let seg_duration = u32::from_be_bytes(bytes[elst + 12..elst + 16].try_into().unwrap());
         let media_time = i32::from_be_bytes(bytes[elst + 16..elst + 20].try_into().unwrap());
         assert_eq!((entry_count, seg_duration, media_time), (1, 160, 40));
+    }
+
+    #[test]
+    fn av1_sequence_tracks_with_alpha_read_back() {
+        let av1_cfg = Av1Config::new(0, 31, 8, false, true, true, vec![0x0A, 1, 2]);
+        let alpha_cfg = Av1Config::new(0, 31, 8, true, true, true, vec![0x0A, 1, 3]);
+        let mut track = SequenceTrack::new_av1(64, 48, 1000, av1_cfg.clone());
+        track.add_av1_sample(&[0x32, 1, 0xAA], 40, true);
+        track.add_av1_sample(&[0x32, 1, 0xBB, 0xCC], 40, false);
+
+        let mut alpha = SequenceTrack::new_av1(64, 48, 1000, alpha_cfg.clone());
+        alpha.add_av1_sample(&[0x32, 1, 0x11], 40, true);
+        alpha.add_av1_sample(&[0x32, 1, 0x22], 40, false);
+        track.set_alpha(alpha);
+
+        let mut w = HeifWriter::new();
+        w.add_av1_image(&Av1ImageSpec::new(64, 48, av1_cfg, &[0x32, 1, 0x99]));
+        w.set_sequence(track);
+        let bytes = w.finish();
+
+        let file = HeifFile::parse(&bytes).unwrap();
+        assert!(file.file_type.has_brand(b"avis") && file.file_type.has_brand(b"msf1"));
+        let tracks = crate::track::parse_tracks(&bytes).unwrap();
+        assert_eq!(tracks.len(), 2);
+        let (main, aux) = (&tracks[0], &tracks[1]);
+        assert_eq!((&main.coding.0, main.width, main.height), (b"av01", 64, 48));
+        assert!(main.av1_config.is_some() && main.hevc_config.is_none());
+        assert_eq!(aux.auxiliary_type.as_deref(), Some(AVIF_ALPHA_URN));
+        assert_eq!(main.sample_data(&bytes, 1).unwrap(), [0x32, 1, 0xBB, 0xCC]);
+        assert_eq!(aux.sample_data(&bytes, 0).unwrap(), [0x32, 1, 0x11]);
     }
 }
