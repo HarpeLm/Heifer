@@ -15,7 +15,8 @@ use crate::symbol::SymbolDecoder;
 use crate::tile::{CodedFrame, Tile};
 use crate::transform::{self, DCT_DCT, IDTX};
 
-mod filter;
+#[doc(hidden)]
+pub mod filter;
 mod inter;
 mod mc;
 
@@ -226,9 +227,6 @@ fn decode_coded(
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
         return Err(Error::Unsupported("frame larger than the pixel limit"));
-    }
-    if fh.upscaled_width != fh.frame_width {
-        return Err(Error::Unsupported("superres"));
     }
     let cdfs = match fh.primary_ref_frame {
         Some(p) => {
@@ -730,7 +728,10 @@ impl<'h> FrameState<'h> {
     }
 
     fn picture(self) -> Picture {
-        let (w, h) = (self.fh.frame_width as usize, self.fh.frame_height as usize);
+        let (w, h) = (
+            self.fh.upscaled_width as usize,
+            self.fh.frame_height as usize,
+        );
         let planes = self
             .planes
             .iter()
@@ -1120,8 +1121,13 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             let (unit_rows, unit_cols) = self.f.lr_unit_counts(plane);
             let row_start = (r * (4 >> sy)).div_ceil(unit);
             let row_end = unit_rows.min(((r + h) * (4 >> sy)).div_ceil(unit));
-            let col_start = (c * (4 >> sx)).div_ceil(unit);
-            let col_end = unit_cols.min(((c + w) * (4 >> sx)).div_ceil(unit));
+            let (num, den) = if fh.upscaled_width != fh.frame_width {
+                ((4 >> sx) * usize::from(fh.superres_denom), unit * 8)
+            } else {
+                (4 >> sx, unit)
+            };
+            let col_start = (c * num).div_ceil(den);
+            let col_end = unit_cols.min(((c + w) * num).div_ceil(den));
             for unit_row in row_start..row_end {
                 for unit_col in col_start..col_end {
                     let u = self.read_lr_unit(plane, frame_type)?;
