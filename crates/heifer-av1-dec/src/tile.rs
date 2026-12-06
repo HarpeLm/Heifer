@@ -37,94 +37,117 @@ pub struct CodedFrame<'a> {
     pub tiles: Vec<Tile<'a>>,
 }
 
+/// Incremental AV1 frame parser that retains the active [`SequenceHeader`] and reference frame
+/// headers across separate chunks (for example samples of an `.avis` sequence).
+#[derive(Debug, Default, Clone)]
+pub struct FrameParser {
+    sequence: Option<SequenceHeader>,
+    refs: RefHeaders,
+}
+
+impl FrameParser {
+    /// Initializes a parser from `config_obus` (such as an `av1C` box payload).
+    pub fn from_config(config_obus: &[u8]) -> Result<Self, Error> {
+        let mut sequence = None;
+        for obu in obus(config_obus) {
+            let obu = obu?;
+            if obu.obu_type == ObuType::SequenceHeader {
+                sequence = Some(SequenceHeader::parse(obu.payload)?);
+            }
+        }
+        Ok(Self {
+            sequence,
+            refs: Default::default(),
+        })
+    }
+
+    /// Parses the frames of one temporal chunk (`data`), updating sequence and reference headers.
+    pub fn parse<'a>(&mut self, data: &'a [u8]) -> Result<Vec<CodedFrame<'a>>, Error> {
+        let mut done = Vec::new();
+        let mut current: Option<CodedFrame<'a>> = None;
+        for obu in obus(data) {
+            let obu = obu?;
+            if obu.obu_type == ObuType::SequenceHeader {
+                if current.is_some() {
+                    return Err(Error::Invalid("sequence header inside a frame"));
+                }
+                self.sequence = Some(SequenceHeader::parse(obu.payload)?);
+                continue;
+            }
+            let is_frame_obu = matches!(
+                obu.obu_type,
+                ObuType::FrameHeader | ObuType::Frame | ObuType::TileGroup
+            );
+            if !is_frame_obu {
+                continue; // temporal delimiters, metadata, padding, redundant frame headers
+            }
+            let seq = self
+                .sequence
+                .as_ref()
+                .ok_or(Error::Invalid("frame before any sequence header"))?;
+            // Drop the OBUs of layers outside operating point 0 (§7.1).
+            let idc = seq.operating_point_idc.first().copied().unwrap_or(0);
+            if obu.has_extension
+                && idc != 0
+                && (idc >> obu.temporal_id & 1 == 0 || idc >> (obu.spatial_id + 8) & 1 == 0)
+            {
+                continue;
+            }
+            let tile_data = match (&current, obu.obu_type) {
+                // A copy of the header of the frame in progress.
+                (Some(_), ObuType::FrameHeader) => continue,
+                (Some(_), ObuType::Frame) => {
+                    return Err(Error::Invalid(
+                        "frame OBU before the previous frame's tiles",
+                    ));
+                }
+                (None, ObuType::TileGroup) => {
+                    return Err(Error::Invalid("tile group without a frame header"));
+                }
+                (Some(_), _) => obu.payload,
+                (None, obu_type) => {
+                    let (header, size) = FrameHeader::parse_with_refs(&obu, seq, &self.refs)?;
+                    let frame = CodedFrame {
+                        sequence: seq.clone(),
+                        header,
+                        temporal_id: obu.temporal_id,
+                        spatial_id: obu.spatial_id,
+                        tiles: Vec::new(),
+                    };
+                    if frame.header.show_existing_frame.is_some() {
+                        update_refs(&mut self.refs, &frame.header);
+                        done.push(frame);
+                        continue;
+                    }
+                    current = Some(frame);
+                    if obu_type == ObuType::FrameHeader {
+                        continue;
+                    }
+                    &obu.payload[size..]
+                }
+            };
+            let frame = current.as_mut().expect("a frame is in progress");
+            if read_tile_group(tile_data, &frame.header, &mut frame.tiles)? {
+                update_refs(&mut self.refs, &frame.header);
+                done.extend(current.take());
+            }
+        }
+        if current.is_some() {
+            return Err(Error::UnexpectedEof);
+        }
+        if done.is_empty() {
+            return Err(Error::Invalid("no frame"));
+        }
+        Ok(done)
+    }
+}
+
 /// Reads the frames of an AV1 item, decoding every layer (operating point 0).
 ///
 /// `config_obus` are the OBUs of the `av1C` box. A sequence header in `data` wins over the one
 /// in `av1C`, as in dav1d.
 pub fn frames<'a>(data: &'a [u8], config_obus: &[u8]) -> Result<Vec<CodedFrame<'a>>, Error> {
-    let mut sequence = None;
-    for obu in obus(config_obus) {
-        let obu = obu?;
-        if obu.obu_type == ObuType::SequenceHeader {
-            sequence = Some(SequenceHeader::parse(obu.payload)?);
-        }
-    }
-    let mut done = Vec::new();
-    let mut current: Option<CodedFrame<'a>> = None;
-    let mut refs = RefHeaders::default();
-    for obu in obus(data) {
-        let obu = obu?;
-        if obu.obu_type == ObuType::SequenceHeader {
-            if current.is_some() {
-                return Err(Error::Invalid("sequence header inside a frame"));
-            }
-            sequence = Some(SequenceHeader::parse(obu.payload)?);
-            continue;
-        }
-        let is_frame_obu = matches!(
-            obu.obu_type,
-            ObuType::FrameHeader | ObuType::Frame | ObuType::TileGroup
-        );
-        if !is_frame_obu {
-            continue; // temporal delimiters, metadata, padding, redundant frame headers
-        }
-        let seq = sequence
-            .as_ref()
-            .ok_or(Error::Invalid("frame before any sequence header"))?;
-        // Drop the OBUs of layers outside operating point 0 (§7.1).
-        let idc = seq.operating_point_idc.first().copied().unwrap_or(0);
-        if obu.has_extension
-            && idc != 0
-            && (idc >> obu.temporal_id & 1 == 0 || idc >> (obu.spatial_id + 8) & 1 == 0)
-        {
-            continue;
-        }
-        let tile_data = match (&current, obu.obu_type) {
-            // A copy of the header of the frame in progress.
-            (Some(_), ObuType::FrameHeader) => continue,
-            (Some(_), ObuType::Frame) => {
-                return Err(Error::Invalid(
-                    "frame OBU before the previous frame's tiles",
-                ));
-            }
-            (None, ObuType::TileGroup) => {
-                return Err(Error::Invalid("tile group without a frame header"));
-            }
-            (Some(_), _) => obu.payload,
-            (None, obu_type) => {
-                let (header, size) = FrameHeader::parse_with_refs(&obu, seq, &refs)?;
-                let frame = CodedFrame {
-                    sequence: seq.clone(),
-                    header,
-                    temporal_id: obu.temporal_id,
-                    spatial_id: obu.spatial_id,
-                    tiles: Vec::new(),
-                };
-                if frame.header.show_existing_frame.is_some() {
-                    update_refs(&mut refs, &frame.header);
-                    done.push(frame);
-                    continue;
-                }
-                current = Some(frame);
-                if obu_type == ObuType::FrameHeader {
-                    continue;
-                }
-                &obu.payload[size..]
-            }
-        };
-        let frame = current.as_mut().expect("a frame is in progress");
-        if read_tile_group(tile_data, &frame.header, &mut frame.tiles)? {
-            update_refs(&mut refs, &frame.header);
-            done.extend(current.take());
-        }
-    }
-    if current.is_some() {
-        return Err(Error::UnexpectedEof);
-    }
-    if done.is_empty() {
-        return Err(Error::Invalid("no frame"));
-    }
-    Ok(done)
+    FrameParser::from_config(config_obus)?.parse(data)
 }
 
 /// The header part of the reference frame update process (§7.20).
