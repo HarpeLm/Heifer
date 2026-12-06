@@ -1,7 +1,10 @@
 //! Image metadata: EXIF, XMP, IPTC and ICC profile, plus a minimal EXIF (TIFF) reader for the
 //! most common fields.
 
-use heifer_isobmff::{ContentLightLevel, HeifFile, ItemId, MasteringDisplayColourVolume};
+use heifer_isobmff::{
+    ContentLightLevel, HeifFile, ItemId, MasteringDisplayColourVolume, MetadataAction,
+    MetadataUpdate,
+};
 
 use crate::Error;
 
@@ -408,6 +411,188 @@ fn apple_headroom(m33: f32, m48: f32) -> f32 {
         (false, false) => -0.303 * m48 + 2.303,
     };
     2f32.powf(stops.max(0.0))
+}
+
+/// Edits to apply losslessly to an image's metadata via [`remux_metadata`] without re-encoding
+/// any pixel bitstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MetadataPatch<'a> {
+    /// How to update EXIF (`Exif` items). Provide raw TIFF data (`II*\0...` or `MM\0*...`), or
+    /// optionally with a JPEG `Exif\0\0` prefix; the 4-byte HEIF offset prefix is added
+    /// automatically.
+    pub exif: MetadataAction<'a>,
+    /// How to update XMP (`mime` items with `application/rdf+xml`).
+    pub xmp: MetadataAction<'a>,
+    /// How to update IPTC (`iptc` or `application/x-iptc` items).
+    pub iptc: MetadataAction<'a>,
+    /// When `true` and [`exif`](Self::exif) is [`MetadataAction::Keep`], strips the `GPSInfo` IFD
+    /// (`0x8825`) and scrubs its bytes from the existing EXIF while preserving camera tags and
+    /// MakerNotes.
+    pub strip_gps: bool,
+}
+
+impl<'a> MetadataPatch<'a> {
+    /// A patch that leaves all metadata untouched.
+    pub const fn new() -> Self {
+        Self {
+            exif: MetadataAction::Keep,
+            xmp: MetadataAction::Keep,
+            iptc: MetadataAction::Keep,
+            strip_gps: false,
+        }
+    }
+
+    /// Sets the EXIF update action.
+    #[must_use]
+    pub const fn with_exif(mut self, exif: MetadataAction<'a>) -> Self {
+        self.exif = exif;
+        self
+    }
+
+    /// Sets the XMP update action.
+    #[must_use]
+    pub const fn with_xmp(mut self, xmp: MetadataAction<'a>) -> Self {
+        self.xmp = xmp;
+        self
+    }
+
+    /// Sets the IPTC update action.
+    #[must_use]
+    pub const fn with_iptc(mut self, iptc: MetadataAction<'a>) -> Self {
+        self.iptc = iptc;
+        self
+    }
+
+    /// Enables or disables stripping GPS tags from existing EXIF metadata when
+    /// [`exif`](Self::exif) is [`MetadataAction::Keep`].
+    #[must_use]
+    pub const fn with_strip_gps(mut self, strip_gps: bool) -> Self {
+        self.strip_gps = strip_gps;
+        self
+    }
+}
+
+/// Removes the `GPSInfo` IFD (`0x8825`) and zeroes its GPS tag values in a raw TIFF/EXIF buffer
+/// while leaving all other IFD0 entries, `ExifIFD`, MakerNotes, and offsets intact.
+pub fn strip_exif_gps(tiff: &[u8]) -> Result<Vec<u8>, Error> {
+    let raw = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
+    let e = Exif::parse(raw).ok_or(Error::Invalid("invalid EXIF TIFF header"))?;
+    let count = e.u16(e.ifd0).ok_or(Error::Invalid("truncated EXIF IFD0"))? as usize;
+    let ifd0_len = 2 + count * 12 + 4;
+    if e.ifd0 + ifd0_len > raw.len() {
+        return Err(Error::Invalid("truncated EXIF IFD0 table"));
+    }
+    let Some(gps_idx) =
+        (0..count.min(1024)).find(|&i| e.u16(e.ifd0 + 2 + 12 * i) == Some(tag::GPS_IFD))
+    else {
+        return Ok(raw.to_vec());
+    };
+
+    let mut out = raw.to_vec();
+    let ifd0_range = e.ifd0..e.ifd0 + ifd0_len;
+    if let Some(gps_ifd) = e.long(e.ifd0, tag::GPS_IFD).map(|v| v as usize)
+        && gps_ifd >= 8
+        && gps_ifd + 2 <= out.len()
+        && let Some(gps_n) = e.u16(gps_ifd).map(usize::from)
+    {
+        let gps_table_end = (gps_ifd + 2 + gps_n.min(256) * 12 + 4).min(out.len());
+        let overlaps_ifd0 = gps_ifd < ifd0_range.end && gps_table_end > ifd0_range.start;
+        if !overlaps_ifd0 {
+            for i in 0..gps_n.min(256) {
+                let Some(entry) = gps_ifd.checked_add(2 + i * 12) else {
+                    break;
+                };
+                if entry + 12 > out.len() {
+                    break;
+                }
+                let kind = e.u16(entry + 2).unwrap_or(0);
+                let val_count = e.u32(entry + 4).unwrap_or(0) as usize;
+                let unit = match kind {
+                    1 | 2 | 6 | 7 => 1usize,
+                    3 | 8 => 2,
+                    4 | 9 | 11 => 4,
+                    5 | 10 | 12 => 8,
+                    _ => 0,
+                };
+                let byte_len = val_count.saturating_mul(unit);
+                if byte_len > 4
+                    && let Some(off) = e.u32(entry + 8).map(|v| v as usize)
+                    && off >= 8
+                    && off + byte_len <= out.len()
+                    && (off >= ifd0_range.end || off + byte_len <= ifd0_range.start)
+                {
+                    out[off..off + byte_len].fill(0);
+                }
+            }
+            out[gps_ifd..gps_table_end].fill(0);
+        }
+    }
+
+    // Remove the GPS_IFD entry from IFD0 in-place without shifting any other TIFF offsets.
+    let entry_start = e.ifd0 + 2 + gps_idx * 12;
+    let tail_start = entry_start + 12;
+    let tail_end = e.ifd0 + ifd0_len;
+    out.copy_within(tail_start..tail_end, entry_start);
+    out[tail_end - 12..tail_end].fill(0);
+    let new_count = (count - 1) as u16;
+    let count_bytes = if e.big_endian {
+        new_count.to_be_bytes()
+    } else {
+        new_count.to_le_bytes()
+    };
+    out[e.ifd0..e.ifd0 + 2].copy_from_slice(&count_bytes);
+    Ok(out)
+}
+
+fn encode_heif_exif_block(tiff: &[u8]) -> Result<Vec<u8>, Error> {
+    let raw = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
+    if !raw.starts_with(b"II*\0") && !raw.starts_with(b"MM\0*") {
+        return Err(Error::Invalid("invalid EXIF TIFF header"));
+    }
+    let mut block = Vec::with_capacity(4 + raw.len());
+    block.extend_from_slice(&0u32.to_be_bytes());
+    block.extend_from_slice(raw);
+    Ok(block)
+}
+
+/// Losslessly edits or strips EXIF, GPS, XMP, and IPTC metadata on the primary image of a
+/// HEIF/AVIF file (still images, grids, HDR gain-map files, and `.heics`/`.avis` sequences)
+/// without re-encoding pixels.
+pub fn remux_metadata(bytes: &[u8], patch: &MetadataPatch<'_>) -> Result<Vec<u8>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    remux_item_metadata(bytes, file.primary_id, patch)
+}
+
+/// Like [`remux_metadata`], targeting a specific image item `id`.
+pub fn remux_item_metadata(
+    bytes: &[u8],
+    id: ItemId,
+    patch: &MetadataPatch<'_>,
+) -> Result<Vec<u8>, Error> {
+    let exif_block = match patch.exif {
+        MetadataAction::Keep if patch.strip_gps => {
+            let file = HeifFile::parse(bytes)?;
+            if let Some(existing) = file.exif(id)? {
+                let stripped = strip_exif_gps(&existing)?;
+                Some(encode_heif_exif_block(&stripped)?)
+            } else {
+                None
+            }
+        }
+        MetadataAction::Replace(tiff) => Some(encode_heif_exif_block(tiff)?),
+        MetadataAction::Keep | MetadataAction::Remove => None,
+    };
+    let exif_action = match (patch.exif, exif_block.as_deref()) {
+        (MetadataAction::Remove, _) => MetadataAction::Remove,
+        (_, Some(block)) => MetadataAction::Replace(block),
+        (_, None) => MetadataAction::Keep,
+    };
+    let update = MetadataUpdate::new()
+        .with_exif(exif_action)
+        .with_xmp(patch.xmp)
+        .with_iptc(patch.iptc);
+    Ok(heifer_isobmff::remux_item_metadata(bytes, id, &update)?)
 }
 
 #[cfg(test)]
