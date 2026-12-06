@@ -204,6 +204,36 @@ pub struct HdrImage {
     pub data: Vec<f32>,
 }
 
+/// Tone-mapping curve used by [`HdrImage::tone_map_with`] and HDR display conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ToneMapCurve {
+    /// Hue-preserving soft shoulder (default, matching [`HdrImage::tone_map`]): preserves diffuse
+    /// SDR tones below the knee linearly and rolls highlights off smoothly to `target_headroom`.
+    #[default]
+    SoftShoulder,
+    /// Extended Reinhard curve scaled so image peak luminance maps cleanly into `0..=target_headroom`.
+    Reinhard,
+    /// ACES filmic approximation (Narkowicz fit), normalized into `0..=target_headroom`.
+    Aces,
+    /// Uncharted 2 (John Hable) filmic curve, normalized into `0..=target_headroom`.
+    Hable,
+}
+
+fn hable_partial(x: f32) -> f32 {
+    const A: f32 = 0.15;
+    const B: f32 = 0.50;
+    const C: f32 = 0.10;
+    const D: f32 = 0.20;
+    const E: f32 = 0.02;
+    const F: f32 = 0.30;
+    ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F
+}
+
+fn aces_raw(x: f32) -> f32 {
+    (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
+}
+
 impl HdrImage {
     /// An image made of `data`: linear RGB, 3 values per pixel, row-major.
     pub const fn new(width: u32, height: u32, headroom: f32, data: Vec<f32>) -> Self {
@@ -222,6 +252,11 @@ impl HdrImage {
     /// headrooms of `2.0` or more, transitioning to `0.5` for SDR `1.0`) so diffuse SDR light is
     /// preserved while highlights compress smoothly into `0.0..=target_headroom`.
     pub fn tone_map(&self, target_headroom: f32) -> Self {
+        self.tone_map_with(target_headroom, ToneMapCurve::SoftShoulder)
+    }
+
+    /// Tone-maps this HDR image using the selectable [`ToneMapCurve`].
+    pub fn tone_map_with(&self, target_headroom: f32, curve_kind: ToneMapCurve) -> Self {
         let target = if target_headroom.is_nan() {
             1.0
         } else {
@@ -241,7 +276,7 @@ impl HdrImage {
             .copied()
             .filter(|v| v.is_finite())
             .fold(0.0f32, f32::max);
-        if actual_max <= target {
+        if actual_max <= target && matches!(curve_kind, ToneMapCurve::SoftShoulder) {
             return Self {
                 width: self.width,
                 height: self.height,
@@ -254,13 +289,30 @@ impl HdrImage {
         } else {
             0.5
         };
-        let slope = (actual_max - knee) / (target - knee);
-        let curve = |x: f32| {
-            if x <= knee {
-                x
-            } else {
-                let t = ((x - knee) / (actual_max - knee)).clamp(0.0, 1.0);
-                knee + (target - knee) * slope * t / (1.0 + (slope - 1.0) * t)
+        let slope = (actual_max - knee) / (target - knee).max(f32::EPSILON);
+        let white_ratio = (actual_max / target).max(1.0);
+        let aces_white = aces_raw(white_ratio).max(f32::EPSILON);
+        let hable_white = hable_partial(white_ratio * 2.0).max(f32::EPSILON);
+        let curve = |x: f32| match curve_kind {
+            ToneMapCurve::SoftShoulder => {
+                if x <= knee {
+                    x
+                } else {
+                    let t = ((x - knee) / (actual_max - knee)).clamp(0.0, 1.0);
+                    knee + (target - knee) * slope * t / (1.0 + (slope - 1.0) * t)
+                }
+            }
+            ToneMapCurve::Reinhard => {
+                let u = x / target;
+                target * u * (1.0 + u / (white_ratio * white_ratio)) / (1.0 + u)
+            }
+            ToneMapCurve::Aces => {
+                let u = x / target;
+                target * (aces_raw(u) / aces_white).clamp(0.0, 1.0)
+            }
+            ToneMapCurve::Hable => {
+                let u = (x / target) * 2.0;
+                target * (hable_partial(u) / hable_white).clamp(0.0, 1.0)
             }
         };
         let mut data = Vec::with_capacity(self.data.len());
@@ -277,40 +329,87 @@ impl HdrImage {
         Self {
             width: self.width,
             height: self.height,
-            headroom: target,
+            headroom: self.headroom.min(target),
             data,
         }
     }
 
     /// Tone-maps this image to SDR headroom (`1.0`) and encodes it as an 8-bit sRGB `Image<u8>`.
     pub fn to_srgb_rgba8(&self) -> crate::Image<u8> {
-        self.to_srgb_samples::<u8>(8)
+        self.to_srgb_rgba8_with(ToneMapCurve::SoftShoulder)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`) using `curve` and encodes it as an 8-bit
+    /// sRGB `Image<u8>`.
+    pub fn to_srgb_rgba8_with(&self, curve: ToneMapCurve) -> crate::Image<u8> {
+        self.to_encoded_samples::<u8>(8, curve, false)
     }
 
     /// Tone-maps this image to SDR headroom (`1.0`) and encodes it as an sRGB [`crate::Image`] at
     /// `bit_depth` (clamped to `8..=16`).
     pub fn to_srgb(&self, bit_depth: u8) -> crate::Image<u16> {
-        self.to_srgb_samples::<u16>(bit_depth.clamp(8, 16))
+        self.to_srgb_with(bit_depth, ToneMapCurve::SoftShoulder)
     }
 
-    fn to_srgb_samples<S: crate::Sample>(&self, bit_depth: u8) -> crate::Image<S> {
+    /// Tone-maps this image to SDR headroom (`1.0`) using `curve` and encodes it as an sRGB
+    /// [`crate::Image`] at `bit_depth` (clamped to `8..=16`).
+    pub fn to_srgb_with(&self, bit_depth: u8, curve: ToneMapCurve) -> crate::Image<u16> {
+        self.to_encoded_samples::<u16>(bit_depth.clamp(8, 16), curve, false)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`), converts linear sRGB/Rec.709 primaries to
+    /// Display P3, and encodes it as an 8-bit Display P3 `Image<u8>`.
+    pub fn to_display_p3_rgba8(&self) -> crate::Image<u8> {
+        self.to_display_p3_rgba8_with(ToneMapCurve::SoftShoulder)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`) using `curve`, converts linear sRGB/Rec.709
+    /// primaries to Display P3, and encodes it as an 8-bit Display P3 `Image<u8>`.
+    pub fn to_display_p3_rgba8_with(&self, curve: ToneMapCurve) -> crate::Image<u8> {
+        self.to_encoded_samples::<u8>(8, curve, true)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`), converts linear sRGB/Rec.709 primaries to
+    /// Display P3, and encodes it as a Display P3 [`crate::Image`] at `bit_depth` (`8..=16`).
+    pub fn to_display_p3(&self, bit_depth: u8) -> crate::Image<u16> {
+        self.to_display_p3_with(bit_depth, ToneMapCurve::SoftShoulder)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`) using `curve`, converts linear sRGB/Rec.709
+    /// primaries to Display P3, and encodes it as a Display P3 [`crate::Image`] at `bit_depth`
+    /// (`8..=16`).
+    pub fn to_display_p3_with(&self, bit_depth: u8, curve: ToneMapCurve) -> crate::Image<u16> {
+        self.to_encoded_samples::<u16>(bit_depth.clamp(8, 16), curve, true)
+    }
+
+    fn to_encoded_samples<S: crate::Sample>(
+        &self,
+        bit_depth: u8,
+        curve: ToneMapCurve,
+        display_p3: bool,
+    ) -> crate::Image<S> {
         let max = ((1u32 << bit_depth) - 1) as u16;
         let max_f = f32::from(max);
-        let sdr = self.tone_map(1.0);
+        let sdr = self.tone_map_with(1.0, curve);
         let mut data = Vec::with_capacity(sdr.data.len() / 3 * 4);
         for px in sdr.data.chunks_exact(3) {
+            let rgb = if display_p3 {
+                crate::icc::srgb_to_display_p3_linear([px[0], px[1], px[2]])
+            } else {
+                [px[0], px[1], px[2]]
+            };
             data.push(S::from_u16(
-                (crate::icc::linear_to_srgb(px[0]) * max_f)
+                (crate::icc::linear_to_srgb(rgb[0]) * max_f)
                     .round()
                     .clamp(0.0, max_f) as u16,
             ));
             data.push(S::from_u16(
-                (crate::icc::linear_to_srgb(px[1]) * max_f)
+                (crate::icc::linear_to_srgb(rgb[1]) * max_f)
                     .round()
                     .clamp(0.0, max_f) as u16,
             ));
             data.push(S::from_u16(
-                (crate::icc::linear_to_srgb(px[2]) * max_f)
+                (crate::icc::linear_to_srgb(rgb[2]) * max_f)
                     .round()
                     .clamp(0.0, max_f) as u16,
             ));
