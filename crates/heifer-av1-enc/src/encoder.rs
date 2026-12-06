@@ -1,11 +1,28 @@
 //! Still picture encoding: planes in, an AV1 sequence header and key frame out.
 
+use std::sync::{Arc, Mutex};
+
+use heifer_av1_dec::decode::filter::run as run_jobs;
 use heifer_av1_dec::predict::Plane;
 
 use crate::Error;
+use crate::filters;
 use crate::headers::{FrameParams, Sequence, Tiling, frame_obu, level_idx};
-use crate::tile::{FrameState, TileEncoder};
+use crate::tile::{AnalyzedTile, EmitState, FrameState, TileEncoder, emit_tile};
 use crate::transform::Forward;
+
+/// Encoding speed/compression trade-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum SpeedPreset {
+    /// Faster encoding: coarser partitions (8×8..32×32) and key intra modes.
+    Fast,
+    /// Balanced speed and compression efficiency (default): 4×4..64×64, rect partitions, `tx_mode_select`, deblocking & CDEF.
+    #[default]
+    Medium,
+    /// Thorough compression: full partitions (incl. AB & 4-way), angle deltas, filter intra, full tx set, CDEF & loop restoration.
+    Slow,
+}
 
 /// Chroma format of the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,10 +30,12 @@ use crate::transform::Forward;
 pub enum ChromaFormat {
     /// Luma only.
     Monochrome,
-    /// Chroma at half width and half height (profile 0).
+    /// Chroma at half width and half height (profile 0 at 8/10 bits, profile 2 at 12 bits).
     #[default]
     Yuv420,
-    /// Chroma at full resolution (profile 1).
+    /// Chroma at half width and full height (profile 2).
+    Yuv422,
+    /// Chroma at full resolution (profile 1 at 8/10 bits, profile 2 at 12 bits).
     Yuv444,
 }
 
@@ -25,15 +44,20 @@ impl ChromaFormat {
     const fn subsampling(self) -> (bool, bool) {
         match self {
             Self::Monochrome | Self::Yuv420 => (true, true),
+            Self::Yuv422 => (true, false),
             Self::Yuv444 => (false, false),
         }
     }
 
-    /// `seq_profile`: 1 (High) for 4:4:4, else 0 (Main).
-    const fn profile(self) -> u8 {
-        match self {
-            Self::Yuv444 => 1,
-            Self::Monochrome | Self::Yuv420 => 0,
+    /// `seq_profile`: 2 (Professional) for 12-bit or 4:2:2, 1 (High) for 4:4:4, else 0 (Main).
+    const fn profile(self, bit_depth: u8) -> u8 {
+        if bit_depth == 12 || matches!(self, Self::Yuv422) {
+            2
+        } else {
+            match self {
+                Self::Yuv444 => 1,
+                Self::Monochrome | Self::Yuv420 | Self::Yuv422 => 0,
+            }
         }
     }
 }
@@ -46,7 +70,7 @@ pub struct Planes<'a> {
     pub y: &'a [u16],
     /// Cb and Cr; `None` for [`ChromaFormat::Monochrome`].
     pub chroma: Option<(&'a [u16], &'a [u16])>,
-    /// Bits per sample: 8 or 10.
+    /// Bits per sample: 8, 10 or 12.
     pub bit_depth: u8,
 }
 
@@ -54,7 +78,7 @@ pub struct Planes<'a> {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct EncoderConfig {
-    /// Quantizer index, from 1 (best quality) to 255 (smallest files).
+    /// Quantizer index, from 0 (lossless) or 1 (best lossy quality) to 255 (smallest files).
     pub base_q_idx: u8,
     /// Chroma format of the planes.
     pub chroma_format: ChromaFormat,
@@ -66,6 +90,10 @@ pub struct EncoderConfig {
     /// `chroma_sample_position` of 4:2:0 pictures: 0 = unknown, 1 = vertical (left, between
     /// two rows), 2 = colocated (on the top-left luma sample).
     pub chroma_sample_position: u8,
+    /// Speed/compression preset.
+    pub speed: SpeedPreset,
+    /// Number of worker threads (`0` = automatic up to available CPU cores; always `1` on WASM).
+    pub threads: usize,
 }
 
 impl Default for EncoderConfig {
@@ -76,6 +104,8 @@ impl Default for EncoderConfig {
             full_range: false,
             colour: (2, 2, 2),
             chroma_sample_position: 0,
+            speed: SpeedPreset::Medium,
+            threads: 0,
         }
     }
 }
@@ -115,6 +145,32 @@ impl EncoderConfig {
         self.chroma_sample_position = position;
         self
     }
+
+    /// Sets [`speed`](Self::speed).
+    #[must_use]
+    pub const fn with_speed(mut self, speed: SpeedPreset) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// Sets [`threads`](Self::threads) (`0` = automatic, clamped to `1` on `wasm32`).
+    #[must_use]
+    pub const fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    fn effective_threads(&self) -> usize {
+        if cfg!(target_arch = "wasm32") {
+            return 1;
+        }
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        if self.threads == 0 {
+            available
+        } else {
+            self.threads.min(available)
+        }
+    }
 }
 
 /// An encoded picture.
@@ -123,6 +179,8 @@ impl EncoderConfig {
 pub struct EncodedImage {
     /// The sequence header OBU, for the `configOBUs` of an `av1C` box.
     pub sequence_header: Vec<u8>,
+    /// The `OBU_FRAME` bytes without the sequence header (for track samples).
+    pub frame_data: Vec<u8>,
     /// The picture's OBUs: the sequence header, then the frame.
     pub data: Vec<u8>,
     /// `seq_profile`: 0 = Main, 1 = High, 2 = Professional.
@@ -153,16 +211,52 @@ pub fn encode_image(
     planes: Planes<'_>,
     config: &EncoderConfig,
 ) -> Result<EncodedImage, Error> {
-    encode_tiled(width, height, planes, config, 1)
+    let tiles = auto_tiles(width, height, config);
+    encode_internal(width, height, planes, config, tiles, true)
+}
+
+/// Encodes one frame of an AV1 image sequence as a shown keyframe with a non-still sequence
+/// header (so `sequence_header` fits `av1C` `configOBUs` and `frame_data` fits an `av01` sample).
+pub fn encode_sequence_frame(
+    width: u32,
+    height: u32,
+    planes: Planes<'_>,
+    config: &EncoderConfig,
+) -> Result<EncodedImage, Error> {
+    let tiles = auto_tiles(width, height, config);
+    encode_internal(width, height, planes, config, tiles, false)
+}
+
+fn auto_tiles(width: u32, height: u32, config: &EncoderConfig) -> usize {
+    let threads = config.effective_threads();
+    if threads <= 1 || (width < 512 && height < 512) {
+        1
+    } else {
+        let max_cols = (width as usize / 256).max(1);
+        let max_rows = (height as usize / 256).max(1);
+        threads.min(max_cols * max_rows).max(1)
+    }
 }
 
 /// [`encode_image`] with about `tiles` tiles, more when the picture needs them.
+#[cfg(test)]
 pub(crate) fn encode_tiled(
     width: u32,
     height: u32,
     planes: Planes<'_>,
     config: &EncoderConfig,
     tiles: usize,
+) -> Result<EncodedImage, Error> {
+    encode_internal(width, height, planes, config, tiles, true)
+}
+
+fn encode_internal(
+    width: u32,
+    height: u32,
+    planes: Planes<'_>,
+    config: &EncoderConfig,
+    tiles: usize,
+    still_picture: bool,
 ) -> Result<EncodedImage, Error> {
     if width == 0 || height == 0 || width > 65536 || height > 65536 {
         return Err(Error::InvalidInput("picture size must be 1 to 65536"));
@@ -171,8 +265,8 @@ pub(crate) fn encode_tiled(
     if config.chroma_sample_position > 2 {
         return Err(Error::InvalidInput("chroma_sample_position must be 0 to 2"));
     }
-    if bit_depth != 8 && bit_depth != 10 {
-        return Err(Error::Unsupported("bit depth other than 8 or 10"));
+    if !matches!(bit_depth, 8 | 10 | 12) {
+        return Err(Error::Unsupported("bit depth other than 8, 10 or 12"));
     }
     let monochrome = config.chroma_format == ChromaFormat::Monochrome;
     let (sub_x, sub_y) = config.chroma_format.subsampling();
@@ -204,8 +298,16 @@ pub(crate) fn encode_tiled(
             ));
         }
     }
+    let base_q_idx = config.base_q_idx;
+    let lossless = base_q_idx == 0;
+    let enable_cdef = !lossless;
+    let enable_restoration = !lossless && config.speed == SpeedPreset::Slow;
+    let tx_mode_select =
+        !lossless && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+    let reduced_tx_set = config.speed != SpeedPreset::Slow;
+    let enable_filter_intra = config.speed == SpeedPreset::Slow;
     let seq = Sequence {
-        profile: config.chroma_format.profile(),
+        profile: config.chroma_format.profile(bit_depth),
         level_idx: level_idx(width, height),
         width,
         height,
@@ -216,7 +318,11 @@ pub(crate) fn encode_tiled(
         colour: config.colour,
         full_range: config.full_range,
         chroma_sample_position: config.chroma_sample_position,
-        enable_intra_edge_filter: false,
+        still_picture,
+        enable_filter_intra,
+        enable_intra_edge_filter: true,
+        enable_cdef,
+        enable_restoration,
     };
     let (mi_cols, mi_rows) = seq.mi_size();
     let mi_stride = mi_cols.next_multiple_of(32);
@@ -232,7 +338,7 @@ pub(crate) fn encode_tiled(
             y0: 0,
         }
     };
-    let source = inputs
+    let source_planes: Vec<Plane> = inputs
         .iter()
         .enumerate()
         .map(|(i, &(samples, pw, ph))| {
@@ -247,44 +353,259 @@ pub(crate) fn encode_tiled(
             p
         })
         .collect();
-    let base_q_idx = config.base_q_idx.max(1);
+    let source: Arc<[Plane]> = Arc::from(source_planes);
+    let threads = config.effective_threads();
     let mut f = FrameState {
         mi_rows,
         mi_cols,
         mi_stride,
+        mi_row0: 0,
+        mi_col0: 0,
+        width: w,
+        height: h,
         sub_x: sx,
         sub_y: sy,
         num_planes: inputs.len(),
         bit_depth: u32::from(bit_depth),
         base_q_idx,
-        reduced_tx_set: true,
+        tx_mode_select,
+        reduced_tx_set,
         edge_filter: seq.enable_intra_edge_filter,
-        source,
+        filter_intra: seq.enable_filter_intra,
+        speed: config.speed,
+        source: Arc::clone(&source),
         planes: (0..inputs.len()).map(plane).collect(),
         mi_sizes: vec![0; mi_stride * rows],
         y_modes: vec![0; mi_stride * rows],
         uv_modes: vec![0; mi_stride * rows],
         skips: vec![false; mi_stride * rows],
-        block_size: 6, // BLOCK_16X16
+        tx_sizes: vec![0; mi_stride * rows],
+        lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_stride * rows]),
     };
     let tiling = Tiling::new(mi_cols, mi_rows, tiles);
-    let mut fwd = Forward::new(u32::from(bit_depth));
-    let mut tiles = Vec::with_capacity(tiling.count());
-    for r in tiling.row_starts.windows(2) {
-        for c in tiling.col_starts.windows(2) {
-            tiles.push(TileEncoder::new(&mut f, &mut fwd, (r[0], r[1]), (c[0], c[1])).encode());
+    let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
+        .row_starts
+        .windows(2)
+        .flat_map(|r| {
+            tiling
+                .col_starts
+                .windows(2)
+                .map(move |c| (r[0], r[1], c[0], c[1]))
+        })
+        .collect();
+
+    let analyzed: Vec<AnalyzedTile> = if tile_bounds.len() <= 1 || threads <= 1 {
+        let mut fwd = Forward::new(u32::from(bit_depth));
+        tile_bounds
+            .iter()
+            .map(|&(r0, r1, c0, c1)| {
+                TileEncoder::new(&mut f, &mut fwd, (r0, r1), (c0, c1)).analyze()
+            })
+            .collect()
+    } else {
+        let num_planes = inputs.len();
+        let results: Vec<Mutex<Option<(FrameState, AnalyzedTile)>>> =
+            (0..tile_bounds.len()).map(|_| Mutex::new(None)).collect();
+        let jobs: Vec<(usize, usize, usize, usize, usize)> = tile_bounds
+            .iter()
+            .enumerate()
+            .map(|(i, &(r0, r1, c0, c1))| (i, r0, r1, c0, c1))
+            .collect();
+        run_jobs(jobs, threads, |(idx, r0, r1, c0, c1)| {
+            let t_cols = (c1 - c0).next_multiple_of(32);
+            let t_rows = (r1 - r0).next_multiple_of(32);
+            let t_len = t_cols * t_rows;
+            let t_planes = (0..num_planes)
+                .map(|p| {
+                    let (psx, psy) = if p > 0 { (sx, sy) } else { (0, 0) };
+                    let stride = (t_cols * 4) >> psx;
+                    let height_p = (t_rows * 4) >> psy;
+                    Plane {
+                        data: vec![0; stride * height_p],
+                        stride,
+                        x0: (c0 * 4) >> psx,
+                        y0: (r0 * 4) >> psy,
+                    }
+                })
+                .collect();
+            let mut tile_f = FrameState {
+                mi_rows,
+                mi_cols,
+                mi_stride: t_cols,
+                mi_row0: r0,
+                mi_col0: c0,
+                width: w,
+                height: h,
+                sub_x: sx,
+                sub_y: sy,
+                num_planes,
+                bit_depth: u32::from(bit_depth),
+                base_q_idx,
+                tx_mode_select,
+                reduced_tx_set,
+                edge_filter: seq.enable_intra_edge_filter,
+                filter_intra: seq.enable_filter_intra,
+                speed: config.speed,
+                source: Arc::clone(&source),
+                planes: t_planes,
+                mi_sizes: vec![0; t_len],
+                y_modes: vec![0; t_len],
+                uv_modes: vec![0; t_len],
+                skips: vec![false; t_len],
+                tx_sizes: vec![0; t_len],
+                lf_tx_sizes: std::array::from_fn(|_| vec![0; t_len]),
+            };
+            let mut fwd = Forward::new(u32::from(bit_depth));
+            let analyzed = TileEncoder::new(&mut tile_f, &mut fwd, (r0, r1), (c0, c1)).analyze();
+            *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((tile_f, analyzed));
+        });
+        let mut out = Vec::with_capacity(tile_bounds.len());
+        for (slot, &(r0, r1, c0, c1)) in results.into_iter().zip(&tile_bounds) {
+            let (tf, analyzed) = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap();
+            for p in 0..num_planes {
+                let (psx, psy) = if p > 0 { (sx, sy) } else { (0, 0) };
+                let x_start = (c0 * 4) >> psx;
+                let y_start = (r0 * 4) >> psy;
+                let pw = ((c1 - c0) * 4) >> psx;
+                let ph = ((r1 - r0) * 4) >> psy;
+                let dst = &mut f.planes[p];
+                let src = &tf.planes[p];
+                for dy in 0..ph {
+                    let s_i = src.idx(x_start, y_start + dy);
+                    let d_i = dst.idx(x_start, y_start + dy);
+                    dst.data[d_i..][..pw].copy_from_slice(&src.data[s_i..][..pw]);
+                }
+                let r0_s = r0 >> psy;
+                let c0_s = c0 >> psx;
+                let rows_s = (r1 - r0).div_ceil(1 << psy);
+                let cols_s = (c1 - c0).div_ceil(1 << psx);
+                for dy in 0..rows_s {
+                    let si = tf.lf_mi(p, r0_s + dy, c0_s);
+                    let di = f.lf_mi(p, r0_s + dy, c0_s);
+                    f.lf_tx_sizes[p][di..][..cols_s]
+                        .copy_from_slice(&tf.lf_tx_sizes[p][si..][..cols_s]);
+                }
+            }
+            let mr = r1 - r0;
+            let mc = c1 - c0;
+            for dy in 0..mr {
+                let si = tf.mi(r0 + dy, c0);
+                let di = f.mi(r0 + dy, c0);
+                f.mi_sizes[di..][..mc].copy_from_slice(&tf.mi_sizes[si..][..mc]);
+                f.y_modes[di..][..mc].copy_from_slice(&tf.y_modes[si..][..mc]);
+                f.uv_modes[di..][..mc].copy_from_slice(&tf.uv_modes[si..][..mc]);
+                f.skips[di..][..mc].copy_from_slice(&tf.skips[si..][..mc]);
+                f.tx_sizes[di..][..mc].copy_from_slice(&tf.tx_sizes[si..][..mc]);
+            }
+            out.push(analyzed);
         }
-    }
+        out
+    };
+
+    let filter_res = if !lossless {
+        filters::optimize_and_apply(
+            &f.source,
+            &mut f.planes,
+            &f.lf_tx_sizes,
+            &f.skips,
+            mi_rows,
+            mi_cols,
+            mi_stride,
+            sx,
+            sy,
+            u32::from(bit_depth),
+            w,
+            h,
+            base_q_idx,
+            config.speed,
+            enable_cdef,
+            enable_restoration,
+            threads,
+        )
+    } else {
+        filters::FilterResult {
+            loop_filter: [0; 4],
+            loop_filter_sharpness: 0,
+            cdef: None,
+            cdef_idx: Vec::new(),
+            cdef_stride: mi_stride / 16,
+            restoration: None,
+            lr_units: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    };
+
+    let cdef_bits = filter_res.cdef.map_or(0, |c| c.bits);
+    let tiles: Vec<Vec<u8>> = if analyzed.len() <= 1 || threads <= 1 {
+        analyzed
+            .iter()
+            .map(|tile| {
+                let mut es = EmitState::for_tile(
+                    &f,
+                    tile.row_start,
+                    tile.row_end,
+                    tile.col_start,
+                    tile.col_end,
+                );
+                emit_tile(
+                    tile,
+                    &mut es,
+                    cdef_bits,
+                    &filter_res.cdef_idx,
+                    filter_res.cdef_stride,
+                    filter_res.restoration,
+                    &filter_res.lr_units,
+                )
+            })
+            .collect()
+    } else {
+        let out: Vec<Mutex<Vec<u8>>> = (0..analyzed.len())
+            .map(|_| Mutex::new(Vec::new()))
+            .collect();
+        let f_ref = &f;
+        let fr_ref = &filter_res;
+        let out_ref = &out;
+        let jobs: Vec<(usize, &AnalyzedTile)> = analyzed.iter().enumerate().collect();
+        run_jobs(jobs, threads, |(idx, tile)| {
+            let mut es = EmitState::for_tile(
+                f_ref,
+                tile.row_start,
+                tile.row_end,
+                tile.col_start,
+                tile.col_end,
+            );
+            let bytes = emit_tile(
+                tile,
+                &mut es,
+                cdef_bits,
+                &fr_ref.cdef_idx,
+                fr_ref.cdef_stride,
+                fr_ref.restoration,
+                &fr_ref.lr_units,
+            );
+            *out_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+        });
+        out.into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    };
+
     let params = FrameParams {
         base_q_idx,
-        loop_filter: [0; 4],
-        loop_filter_sharpness: 0,
-        tx_mode_select: false,
-        reduced_tx_set: f.reduced_tx_set,
+        loop_filter: filter_res.loop_filter,
+        loop_filter_sharpness: filter_res.loop_filter_sharpness,
+        cdef: filter_res.cdef,
+        restoration: filter_res.restoration,
+        tx_mode_select,
+        reduced_tx_set,
     };
     let sequence_header = seq.obu();
-    let mut data = sequence_header.clone();
-    data.extend(frame_obu(&seq, &tiling, &params, &tiles));
+    let frame_data = frame_obu(&seq, &tiling, &params, &tiles);
+    let mut data = Vec::with_capacity(sequence_header.len() + frame_data.len());
+    data.extend_from_slice(&sequence_header);
+    data.extend_from_slice(&frame_data);
     #[cfg(test)]
     let reconstruction = f
         .planes
@@ -298,6 +619,7 @@ pub(crate) fn encode_tiled(
         .collect();
     Ok(EncodedImage {
         sequence_header,
+        frame_data,
         data,
         profile: seq.profile,
         level_idx: seq.level_idx,
@@ -334,30 +656,38 @@ mod tests {
 
     #[test]
     fn decoder_reproduces_the_reconstruction() {
-        use ChromaFormat::{Monochrome, Yuv420, Yuv444};
+        use ChromaFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
         // (width, height, bit depth, chroma format, tiles wanted).
         let cases = [
-            (64usize, 64usize, 8, Yuv420, 1),
+            (64usize, 64usize, 8u8, Yuv420, 1usize),
             (65, 33, 8, Yuv420, 1),
             (8, 8, 10, Yuv420, 1),
             (130, 70, 10, Yuv420, 1),
+            (64, 64, 12, Yuv420, 1),
             (1, 1, 8, Monochrome, 1),
             (77, 45, 8, Monochrome, 1),
+            (64, 64, 8, Yuv422, 1),
+            (65, 33, 10, Yuv422, 1),
+            (64, 64, 12, Yuv422, 1),
             (200, 130, 8, Yuv420, 4),
             (300, 70, 10, Yuv420, 3),
             (4160, 16, 8, Yuv420, 1), // 65 superblocks wide: two tile columns needed
             (1, 1, 8, Yuv444, 1),
             (77, 45, 8, Yuv444, 1),
-            (130, 70, 10, Yuv444, 1),
+            (130, 70, 12, Yuv444, 1),
             (200, 130, 8, Yuv444, 4),
         ];
-        for (w, h, bit_depth, format, tiles) in cases {
+        for (i, &(w, h, bit_depth, format, tiles)) in cases.iter().enumerate() {
             let monochrome = format == Monochrome;
-            for q in [1u8, 40, 120, 255] {
-                let (cw, ch) = if format == Yuv444 {
-                    (w, h)
-                } else {
-                    (w.div_ceil(2), h.div_ceil(2))
+            for q in [0u8, 1, 40, 120, 255] {
+                if q == 0 && format == Yuv422 {
+                    continue; // AV1 lossless uses 4:4:4, 4:2:0, or monochrome.
+                }
+                let speed = [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow][i % 3];
+                let (cw, ch) = match format {
+                    Yuv444 => (w, h),
+                    Yuv422 => (w.div_ceil(2), h),
+                    Yuv420 | Monochrome => (w.div_ceil(2), h.div_ceil(2)),
                 };
                 let scale = |p: Vec<u16>| -> Vec<u16> {
                     p.into_iter().map(|v| v << (bit_depth - 8)).collect()
@@ -372,7 +702,8 @@ mod tests {
                 };
                 let config = EncoderConfig::default()
                     .with_base_q_idx(q)
-                    .with_chroma_format(format);
+                    .with_chroma_format(format)
+                    .with_speed(speed);
                 let image = encode_tiled(w as u32, h as u32, planes, &config, tiles).unwrap();
                 let frames = heifer_av1_dec::frames(&image.data, &image.sequence_header).unwrap();
                 let header = &frames[0].header.tile_info;
@@ -380,8 +711,89 @@ mod tests {
                     assert!(header.cols * header.rows > 1, "{w}x{h}: one tile");
                 }
                 let picture = decode(&image);
-                assert_eq!(picture.planes, image.reconstruction, "{w}x{h} q {q}");
+                assert_eq!(
+                    picture.planes, image.reconstruction,
+                    "{w}x{h} q {q} {bit_depth}b {format:?} {speed:?}"
+                );
+                if q == 0 {
+                    assert_eq!(picture.planes[0], y, "{w}x{h} lossless Y");
+                    if !monochrome {
+                        assert_eq!(picture.planes[1], u, "{w}x{h} lossless U");
+                        assert_eq!(picture.planes[2], v, "{w}x{h} lossless V");
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn multi_thread_matches_single_thread() {
+        let (w, h) = (320usize, 260usize);
+        let y: Vec<u16> = gradient(w, h, 7);
+        let u: Vec<u16> = gradient(w / 2, h / 2, 3);
+        let v: Vec<u16> = gradient(w / 2, h / 2, 5);
+        let planes = Planes {
+            y: &y,
+            chroma: Some((&u, &v)),
+            bit_depth: 8,
+        };
+        let cfg1 = EncoderConfig::default()
+            .with_base_q_idx(70)
+            .with_speed(SpeedPreset::Slow)
+            .with_threads(1);
+        let cfg4 = EncoderConfig::default()
+            .with_base_q_idx(70)
+            .with_speed(SpeedPreset::Slow)
+            .with_threads(4);
+        let single = encode_tiled(w as u32, h as u32, planes, &cfg1, 4).unwrap();
+        let multi = encode_tiled(w as u32, h as u32, planes, &cfg4, 4).unwrap();
+        assert_eq!(single.data, multi.data);
+        assert_eq!(single.reconstruction, multi.reconstruction);
+    }
+
+    #[test]
+    fn sequence_frames_decode_via_sequence_decoder() {
+        let (w, h) = (64usize, 48usize);
+        let y0 = gradient(w, h, 3);
+        let u0 = gradient(w / 2, h / 2, 5);
+        let v0 = gradient(w / 2, h / 2, 7);
+        let y1 = gradient(w, h, 11);
+        let u1 = gradient(w / 2, h / 2, 13);
+        let v1 = gradient(w / 2, h / 2, 17);
+        let cfg = EncoderConfig::default()
+            .with_base_q_idx(50)
+            .with_speed(SpeedPreset::Medium);
+        let f0 = encode_sequence_frame(
+            w as u32,
+            h as u32,
+            Planes {
+                y: &y0,
+                chroma: Some((&u0, &v0)),
+                bit_depth: 8,
+            },
+            &cfg,
+        )
+        .unwrap();
+        let f1 = encode_sequence_frame(
+            w as u32,
+            h as u32,
+            Planes {
+                y: &y1,
+                chroma: Some((&u1, &v1)),
+                bit_depth: 8,
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(f0.sequence_header, f1.sequence_header);
+        let mut dec = heifer_av1_dec::Decoder::new().with_max_pixels(u64::MAX);
+        let frames0 = heifer_av1_dec::frames(&f0.frame_data, &f0.sequence_header).unwrap();
+        assert_eq!(frames0.len(), 1);
+        let p0 = dec.decode(&frames0[0]).unwrap().unwrap();
+        assert_eq!(p0.planes, f0.reconstruction);
+        let frames1 = heifer_av1_dec::frames(&f1.frame_data, &f1.sequence_header).unwrap();
+        assert_eq!(frames1.len(), 1);
+        let p1 = dec.decode(&frames1[0]).unwrap().unwrap();
+        assert_eq!(p1.planes, f1.reconstruction);
     }
 }
