@@ -863,10 +863,8 @@ impl HeifWriter {
         Ok(id)
     }
 
-    /// Adds an ICC profile (`colr` of type `prof`) to an image or grid item already added.
-    /// Unknown items are ignored.
-    pub fn add_icc_profile(&mut self, item: ItemId, icc: &[u8]) {
-        let index = self.property(colr_box(&ColorInfo::Icc(icc.to_vec())));
+    fn attach_descriptive_property(&mut self, item: ItemId, prop_box: Vec<u8>) {
+        let index = self.property(prop_box);
         let properties = &self.properties;
         if let Some(item) = self.items.iter_mut().find(|i| i.id == item) {
             // Descriptive properties go before transformative ones such as `clap`.
@@ -877,6 +875,32 @@ impl HeifWriter {
                 .unwrap_or(item.properties.len());
             item.properties.insert(position, (index, false));
         }
+    }
+
+    /// Adds an ICC profile (`colr` of type `prof`) to an image or grid item already added.
+    /// Unknown items are ignored.
+    pub fn add_icc_profile(&mut self, item: ItemId, icc: &[u8]) {
+        self.attach_descriptive_property(item, colr_box(&ColorInfo::Icc(icc.to_vec())));
+    }
+
+    /// Adds content light level information (`clli`) to an image or grid item already added.
+    pub fn add_content_light_level(&mut self, item: ItemId, clli: &crate::ContentLightLevel) {
+        self.attach_descriptive_property(
+            item,
+            make_box(b"clli", |b| b.extend_from_slice(&clli.encode())),
+        );
+    }
+
+    /// Adds mastering display colour volume (`mdcv`) to an image or grid item already added.
+    pub fn add_mastering_display_colour_volume(
+        &mut self,
+        item: ItemId,
+        mdcv: &crate::MasteringDisplayColourVolume,
+    ) {
+        self.attach_descriptive_property(
+            item,
+            make_box(b"mdcv", |b| b.extend_from_slice(&mdcv.encode())),
+        );
     }
 
     /// Adds a reference of type `ref_type` from `from` to `to` (`iref`).
