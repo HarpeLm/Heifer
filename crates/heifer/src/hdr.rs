@@ -214,6 +214,116 @@ impl HdrImage {
             data,
         }
     }
+
+    /// Tone-maps this HDR image to a target display's white headroom (`1.0` for SDR, or higher for
+    /// an HDR display relative to 203 cd/m² reference white).
+    ///
+    /// Uses a hue-preserving maximum-channel roll-off shoulder above a knee (`1.0` for target
+    /// headrooms of `2.0` or more, transitioning to `0.5` for SDR `1.0`) so diffuse SDR light is
+    /// preserved while highlights compress smoothly into `0.0..=target_headroom`.
+    pub fn tone_map(&self, target_headroom: f32) -> Self {
+        let target = if target_headroom.is_nan() {
+            1.0
+        } else {
+            target_headroom.max(1.0)
+        };
+        if target.is_infinite() {
+            return Self {
+                width: self.width,
+                height: self.height,
+                headroom: self.headroom,
+                data: self.data.iter().map(|&v| v.max(0.0)).collect(),
+            };
+        }
+        let actual_max = self
+            .data
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max);
+        if actual_max <= target {
+            return Self {
+                width: self.width,
+                height: self.height,
+                headroom: self.headroom.min(target),
+                data: self.data.iter().map(|&v| v.max(0.0)).collect(),
+            };
+        }
+        let knee = if target > 1.0 {
+            (0.5 * target).min(1.0)
+        } else {
+            0.5
+        };
+        let slope = (actual_max - knee) / (target - knee);
+        let curve = |x: f32| {
+            if x <= knee {
+                x
+            } else {
+                let t = ((x - knee) / (actual_max - knee)).clamp(0.0, 1.0);
+                knee + (target - knee) * slope * t / (1.0 + (slope - 1.0) * t)
+            }
+        };
+        let mut data = Vec::with_capacity(self.data.len());
+        for px in self.data.chunks_exact(3) {
+            let rgb = [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)];
+            let largest = rgb[0].max(rgb[1]).max(rgb[2]);
+            let scale = if largest > 0.0 {
+                curve(largest) / largest
+            } else {
+                0.0
+            };
+            data.extend_from_slice(&[rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]);
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            headroom: target,
+            data,
+        }
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`) and encodes it as an 8-bit sRGB `Image<u8>`.
+    pub fn to_srgb_rgba8(&self) -> crate::Image<u8> {
+        self.to_srgb_samples::<u8>(8)
+    }
+
+    /// Tone-maps this image to SDR headroom (`1.0`) and encodes it as an sRGB [`crate::Image`] at
+    /// `bit_depth` (clamped to `8..=16`).
+    pub fn to_srgb(&self, bit_depth: u8) -> crate::Image<u16> {
+        self.to_srgb_samples::<u16>(bit_depth.clamp(8, 16))
+    }
+
+    fn to_srgb_samples<S: crate::Sample>(&self, bit_depth: u8) -> crate::Image<S> {
+        let max = ((1u32 << bit_depth) - 1) as u16;
+        let max_f = f32::from(max);
+        let sdr = self.tone_map(1.0);
+        let mut data = Vec::with_capacity(sdr.data.len() / 3 * 4);
+        for px in sdr.data.chunks_exact(3) {
+            data.push(S::from_u16(
+                (crate::icc::linear_to_srgb(px[0]) * max_f)
+                    .round()
+                    .clamp(0.0, max_f) as u16,
+            ));
+            data.push(S::from_u16(
+                (crate::icc::linear_to_srgb(px[1]) * max_f)
+                    .round()
+                    .clamp(0.0, max_f) as u16,
+            ));
+            data.push(S::from_u16(
+                (crate::icc::linear_to_srgb(px[2]) * max_f)
+                    .round()
+                    .clamp(0.0, max_f) as u16,
+            ));
+            data.push(S::from_u16(max));
+        }
+        crate::Image {
+            width: self.width,
+            height: self.height,
+            bit_depth,
+            has_alpha: false,
+            data,
+        }
+    }
 }
 
 /// Reads the HDR gain map of the primary image, if the file has an ISO 21496-1 (`tmap`) or valid
