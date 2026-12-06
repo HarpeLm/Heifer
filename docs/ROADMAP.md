@@ -9,16 +9,18 @@ Items are ordered by user impact.
 
 ## Status
 
-- Latest release: 0.9.0 — bounded-memory tile-by-tile preview decoding (`PreviewOptions`,
-  `decode_preview_rgba8`, `decode_reader_preview_rgba8`), `decode_reader_srgb_rgba8` +
-  `Options::fallback_to_coded_color`, ISO 21496-1 `tmap` + Apple `hdrgainmap` extraction in
-  `read_gain_map`, still-image `EncodeSpeed::Fast` (~2.2× faster end-to-end on 12 MP: `371 ms` at
-  q=75, `456 ms` at q=85), and safe-Rust encoder/decoder hot-loop speedups (`12 MP` q=82 `Medium`
-  `823 ms` vs `903 ms` in `0.8.0`).
-- Decoding: HEVC still images, grids, overlays, alpha planes, depth maps, gain maps, uncompressed
-  images (`unci`), image sequences (114 conformance bitstreams match their MD5).
-- Encoding: 4:2:0, 4:2:2, 4:4:4, lossless, alpha, grids, `tmap` gain maps, and `.heics` image
-  sequences (`encode_sequence`, `encode_sequence_to_size`).
+- Latest release: 1.1.0 — full HEIC + AVIF decoding and encoding (`avif-encoder`), colour
+  management (RGB/Gray/CMYK/Lab ICC profiles + `unci` CMYK), advanced HDR (`tmap`, `clli`, `mdcv`,
+  `HdrImage::tone_map`), HEVC extended precision (up to 16-bit inter), bounded previews
+  (`PreviewOptions`, `decode_preview_rgba8`), and WASM (`heifer-js`).
+- Decoding: HEVC still images (including `extended_precision_processing_flag` and 14–16-bit inter),
+  AV1 still images and sequences (`decoder` + `FrameParser` + §7.16 superres), grids, overlays,
+  alpha planes, depth maps, gain maps, uncompressed images (`unci`, incl. CMYK), `.heics`/`.avis`
+  sequences (114 HEVC conformance bitstreams match their MD5).
+- Encoding: HEIC (`4:2:0`, `4:2:2`, `4:4:4`, lossless, alpha, grids, HDR `tmap`/`clli`/`mdcv`,
+  `.heics`) and AVIF (`4:2:0`, `4:2:2`, `4:4:4`, lossless GBR, 8/10/12-bit, alpha, RDO
+  partitions/modes/transforms, deblocking/CDEF/Wiener+SGR, HDR `tmap`, `.avis` B-frame GOP pyramids
+  with multi-ref/compound prediction).
 - Conformance: 66 official still HEVC bitstreams + 114 sequence bitstreams (7115 pictures), no
   unsupported stream.
 
@@ -139,10 +141,10 @@ remain targets for further gains without `unsafe`.
 
 ### 4. AVIF encoding and decoding parity (`heifer-av1-enc` / `heifer-av1-dec`)
 
-A pure-Rust AV1 intra encoder, `heifer-av1-enc`, behind the `avif-encoder` feature and
+A pure-Rust AV1 encoder, `heifer-av1-enc`, behind the `avif-encoder` feature and
 `EncodeOptions::with_codec(EncodeCodec::Av1)` (and `image::ImageEncoder` via `HeifEncoder`); `.avif`
-and `.avis` output in the CLI. Blocks are predicted and reconstructed cleanly, and encoded pictures
-decode identically in `heifer-av1-dec` and dav1d.
+and `.avis` output in the CLI. Encoded still pictures and P/B-frame sequences decode bit-exactly
+with `heifer-av1-dec` and `dav1d`.
 
 - Done:
   - Formats & bit depths: 8, 10 and 12 bits; 4:2:0, 4:2:2, 4:4:4, monochrome and lossless (GBR
@@ -154,13 +156,17 @@ decode identically in `heifer-av1-dec` and dav1d.
     deblocking, CDEF, and Wiener/SGR loop restoration; `EncodeSpeed::{Fast, Medium, Slow}`;
     fast integer butterfly forward transforms and parallel multi-tile encoding (`threads` /
     `with_max_threads`).
+  - Inter-frame `.avis` encoding (`SequenceEncoder`): `LAST`/`GOLDEN`/`BWDREF`/`ALTREF` multi-ref
+    P-frames and hierarchical 4-frame B-frame mini-GOP pyramids (`encode_gop`, `show_frame = false` +
+    `show_existing_frame` OBUs, compound average prediction, parallel leaf B-frames and color/alpha
+    encoding), plus `avifdec` sync-sample sequence header conformance.
   - High-level AVIF features: HDR gain maps (`encode_hdr`, `encode_hdr_with_metadata` with ISO
     21496-1 `tmap`), `.avis` image sequences with alpha (`encode_sequence`, `encode_sequence_to_size`,
     `read_sequence`, `decode_sequence`, `decode_sequence_frame`, CLI and `HeifSequenceDecoder`),
     and `HeifEncoder` (`EncodeCodec::Av1`, 8-bit and 12-bit from 16-bit input).
   - Decoder (`heifer-av1-dec`): full inter-frame sequence decoding (`Decoder` + incremental
     `FrameParser` for `.avis`) and AV1 §7.16 horizontal super-resolution upscaling (`superres`).
-- Next: inter-frame encoding in `heifer-av1-enc` (`P`/`B` frames for smaller `.avis` files).
+- Next (optional, `1.2.0+`): inherited CDFs (`primary_ref_frame`), `skip_mode`, and inter TX splitting.
 
 ### 5. Fixtures and fuzzing
 
