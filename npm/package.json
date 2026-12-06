@@ -1,6 +1,6 @@
 {
   "name": "heifer-js",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Decode HEIC/HEIF photos in the browser and Node.js. Pure Rust compiled to WebAssembly, no libheif",
   "keywords": ["heic", "heif", "hevc", "iphone", "decoder", "image", "wasm", "webassembly"],
   "homepage": "https://harpelm.github.io/Heifer/",
