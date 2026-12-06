@@ -250,36 +250,88 @@ pub(super) fn encode_sequence(
 
     type CodedPair = (EncodedImage, Option<EncodedImage>);
     let encode_gop = |gop: &[Image]| -> Result<Vec<CodedPair>, Error> {
-        let mut color_enc =
-            SequenceEncoder::new(width, height, color_cfg).with_keyframe_interval(kf_interval);
-        let mut alpha_enc = has_alpha.then(|| {
-            SequenceEncoder::new(width, height, alpha_cfg).with_keyframe_interval(kf_interval)
-        });
-        let mut out = Vec::with_capacity(gop.len());
-        for frame in gop {
-            let at = |x: usize, y: usize| pixel_at(frame, y * w + x);
-            let (y, cb, cr) = if lossless {
-                gbr_planes(&at, w, h)
-            } else {
-                ycbcr_planes(&at, w, h, bit_depth, options.format)
-            };
-            let color = color_enc.encode_frame(Planes {
-                y: &y,
-                chroma: Some((&cb, &cr)),
+        let color_planes: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = gop
+            .iter()
+            .map(|frame| {
+                let at = |x: usize, y: usize| pixel_at(frame, y * w + x);
+                if lossless {
+                    gbr_planes(&at, w, h)
+                } else {
+                    ycbcr_planes(&at, w, h, bit_depth, options.format)
+                }
+            })
+            .collect();
+        let alpha_planes: Vec<Vec<u16>> = if has_alpha {
+            gop.iter()
+                .map(|frame| (0..w * h).map(|i| pixel_at(frame, i)[3]).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let color_slices: Vec<Planes<'_>> = color_planes
+            .iter()
+            .map(|(y, cb, cr)| Planes {
+                y,
+                chroma: Some((cb, cr)),
                 bit_depth,
-            })?;
-            let alpha = if let Some(enc) = alpha_enc.as_mut() {
-                let a: Vec<u16> = (0..w * h).map(|i| pixel_at(frame, i)[3]).collect();
-                Some(enc.encode_frame(Planes {
-                    y: &a,
-                    chroma: None,
-                    bit_depth,
-                })?)
+            })
+            .collect();
+        let alpha_slices: Vec<Planes<'_>> = alpha_planes
+            .iter()
+            .map(|a| Planes {
+                y: a,
+                chroma: None,
+                bit_depth,
+            })
+            .collect();
+
+        let (color_imgs, alpha_imgs) =
+            if has_alpha && inner_threads >= 2 && !cfg!(target_arch = "wasm32") {
+                let half = (inner_threads / 2).max(1);
+                let c_cfg = color_cfg.with_threads(half);
+                let a_cfg = alpha_cfg.with_threads(half);
+                let (cres, ares) = std::thread::scope(|scope| {
+                    let ch = scope.spawn(|| {
+                        SequenceEncoder::new(width, height, c_cfg)
+                            .with_keyframe_interval(kf_interval)
+                            .encode_gop(&color_slices)
+                    });
+                    let ah = scope.spawn(|| {
+                        SequenceEncoder::new(width, height, a_cfg)
+                            .with_keyframe_interval(kf_interval)
+                            .encode_gop(&alpha_slices)
+                    });
+                    (
+                        ch.join().expect("color GOP thread panicked"),
+                        ah.join().expect("alpha GOP thread panicked"),
+                    )
+                });
+                (cres?, Some(ares?))
             } else {
-                None
+                let color_imgs = SequenceEncoder::new(width, height, color_cfg)
+                    .with_keyframe_interval(kf_interval)
+                    .encode_gop(&color_slices)?;
+                let alpha_imgs = if has_alpha {
+                    Some(
+                        SequenceEncoder::new(width, height, alpha_cfg)
+                            .with_keyframe_interval(kf_interval)
+                            .encode_gop(&alpha_slices)?,
+                    )
+                } else {
+                    None
+                };
+                (color_imgs, alpha_imgs)
             };
-            out.push((color, alpha));
-        }
+
+        let out = match alpha_imgs {
+            Some(alphas) => color_imgs
+                .into_iter()
+                .zip(alphas)
+                .map(|(c, a)| (c, Some(a)))
+                .collect(),
+            None => color_imgs.into_iter().map(|c| (c, None)).collect(),
+        };
         Ok(out)
     };
 
@@ -332,7 +384,12 @@ pub(super) fn encode_sequence(
             let ticks = (duration * f64::from(SEQUENCE_TIMESCALE))
                 .round()
                 .min(f64::from(u32::MAX)) as u32;
-            track.add_av1_sample(&img.frame_data, ticks, img.is_keyframe);
+            let sample = if img.is_keyframe {
+                &img.data
+            } else {
+                &img.frame_data
+            };
+            track.add_av1_sample(sample, ticks, img.is_keyframe);
         }
         Ok(track)
     };
