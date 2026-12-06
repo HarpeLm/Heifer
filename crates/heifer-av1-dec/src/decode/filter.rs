@@ -720,11 +720,12 @@ fn apply_deblock_samples(
     }
 }
 
-/// Deblocks intra-coded frame `planes` in place using `lf_tx_sizes` and uniform `[y_v, y_h, u, v]`
-/// filter levels (mirroring AV1 §7.14).
+/// Deblocks frame `planes` in place using `lf_tx_sizes` and uniform `[y_v, y_h, u, v]` filter
+/// levels (mirroring AV1 §7.14). When `inter_skip` is `Some((skips, is_inters, mi_sizes))`,
+/// internal edges inside skipped inter blocks are skipped just like [`Frame::deblock_edge`].
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
-pub fn deblock_intra_planes(
+pub fn deblock_planes(
     planes: &mut [Plane],
     lf_tx_sizes: &[Vec<u8>; 3],
     mi_rows: usize,
@@ -738,8 +739,9 @@ pub fn deblock_intra_planes(
     level: [u8; 4],
     sharpness: u8,
     threads: usize,
+    inter_skip: Option<(&[bool], &[bool], &[u8])>,
 ) {
-    if level[0] == 0 && level[1] == 0 {
+    if level == [0; 4] {
         return;
     }
     let starts: Vec<usize> = (0..planes[0].data.len() / planes[0].stride)
@@ -773,6 +775,20 @@ pub fn deblock_intra_planes(
         } else {
             TX_HEIGHT[prev_tx]
         };
+        if let Some((skips, is_inters, mi_sizes)) = inter_skip {
+            let mi = row * mi_stride + col;
+            if skips[mi] && is_inters[mi] {
+                let size = usize::from(SUBSAMPLED_SIZE[usize::from(mi_sizes[mi])][sx][sy]);
+                let block_len = if pass == 0 {
+                    4 * usize::from(NUM_4X4_BLOCKS_WIDE[size])
+                } else {
+                    4 * usize::from(NUM_4X4_BLOCKS_HIGH[size])
+                };
+                if pos % block_len != 0 {
+                    return next;
+                }
+            }
+        }
         let lvl = i32::from(level[if plane == 0 { pass } else { plane + 1 }]);
         if lvl == 0 {
             return next;
@@ -829,6 +845,43 @@ pub fn deblock_intra_planes(
                 }
             }
         },
+    );
+}
+
+/// Deblocks intra-coded frame `planes` in place using `lf_tx_sizes` and uniform `[y_v, y_h, u, v]`
+/// filter levels (mirroring AV1 §7.14).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn deblock_intra_planes(
+    planes: &mut [Plane],
+    lf_tx_sizes: &[Vec<u8>; 3],
+    mi_rows: usize,
+    mi_cols: usize,
+    mi_stride: usize,
+    sub_x: usize,
+    sub_y: usize,
+    bit_depth: u32,
+    width: usize,
+    height: usize,
+    level: [u8; 4],
+    sharpness: u8,
+    threads: usize,
+) {
+    deblock_planes(
+        planes,
+        lf_tx_sizes,
+        mi_rows,
+        mi_cols,
+        mi_stride,
+        sub_x,
+        sub_y,
+        bit_depth,
+        width,
+        height,
+        level,
+        sharpness,
+        threads,
+        None,
     );
 }
 
