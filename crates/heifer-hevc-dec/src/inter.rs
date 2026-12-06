@@ -799,28 +799,25 @@ pub fn predict_component(
 
 /// Default weighted sample prediction for one list (8-252): back to the sample bit depth.
 pub fn weight_uni(pred: i32, bit_depth: u8) -> u16 {
-    let shift = 14 - i32::from(bit_depth);
-    let offset = if shift > 0 { 1 << (shift - 1) } else { 0 };
+    let shift = (14 - i32::from(bit_depth)).max(2);
+    let offset = 1 << (shift - 1);
     ((pred + offset) >> shift).clamp(0, (1 << bit_depth) - 1) as u16
 }
 
 /// Explicit weighted sample prediction for one list (8-252): `weight` and `offset` (already
 /// scaled to the bit depth) with denominator `2^log2_denom`.
 pub fn weight_explicit(pred: i32, bit_depth: u8, weight: i32, offset: i32, log2_denom: u8) -> u16 {
-    let log2_wd = i32::from(log2_denom) + 14 - i32::from(bit_depth);
-    let max = (1 << bit_depth) - 1;
-    let v = if log2_wd >= 1 {
-        ((pred * weight + (1 << (log2_wd - 1))) >> log2_wd) + offset
-    } else {
-        pred * weight + offset
-    };
+    let log2_wd = i32::from(log2_denom) + (14 - i32::from(bit_depth)).max(2);
+    let max = (1i64 << bit_depth) - 1;
+    let v = ((i64::from(pred) * i64::from(weight) + (1i64 << (log2_wd - 1))) >> log2_wd)
+        + i64::from(offset);
     v.clamp(0, max) as u16
 }
 
 /// Default weighted sample prediction of a bi-predicted block (8-264): the average of the
 /// two predictions.
 pub fn weight_bi(p0: i32, p1: i32, bit_depth: u8) -> u16 {
-    let shift = 15 - i32::from(bit_depth);
+    let shift = (14 - i32::from(bit_depth)).max(2) + 1;
     ((p0 + p1 + (1 << (shift - 1))) >> shift).clamp(0, (1 << bit_depth) - 1) as u16
 }
 
@@ -833,10 +830,13 @@ pub fn weight_explicit_bi(
     offset: [i32; 2],
     log2_denom: u8,
 ) -> u16 {
-    let log2_wd = i32::from(log2_denom) + 14 - i32::from(bit_depth);
-    let v = (pred[0] * weight[0] + pred[1] * weight[1] + ((offset[0] + offset[1] + 1) << log2_wd))
+    let log2_wd = i32::from(log2_denom) + (14 - i32::from(bit_depth)).max(2);
+    let max = (1i64 << bit_depth) - 1;
+    let v = (i64::from(pred[0]) * i64::from(weight[0])
+        + i64::from(pred[1]) * i64::from(weight[1])
+        + (i64::from(offset[0] + offset[1] + 1) << log2_wd))
         >> (log2_wd + 1);
-    v.clamp(0, (1 << bit_depth) - 1) as u16
+    v.clamp(0, max) as u16
 }
 
 #[cfg(test)]
@@ -1009,5 +1009,21 @@ mod tests {
         let mut c = vec![0; 1];
         predict_component(&frame, 1, 0, 0, 2, 2, [3, 5], (2, 2), &mut c);
         assert_eq!(weight_uni(c[0], 8), 100);
+    }
+
+    #[test]
+    fn high_bit_depth_weighted_prediction_14_and_16_bit() {
+        // For >12 bits, intermediate prediction stays 16/18-bit (`shift = max(14 - bd, 2) = 2`).
+        for bd in [14u8, 16u8] {
+            let max = (1u32 << bd) - 1;
+            let mid = 1i32 << (bd - 1);
+            assert_eq!(weight_uni(mid << 2, bd), mid as u16);
+            assert_eq!(weight_bi(mid << 2, mid << 2, bd), mid as u16);
+            // Large explicit weight must not overflow i32 (`(max << 2) * 200` exceeds i32 at 16-bit).
+            let exp_u = weight_explicit(mid << 2, bd, 128, 100, 6);
+            assert_eq!(exp_u, ((2 * mid + 100) as u32).min(max) as u16);
+            let exp_bi = weight_explicit_bi([mid << 2, mid << 2], bd, [64, 64], [10, 10], 6);
+            assert_eq!(exp_bi, ((mid + 10) as u32).min(max) as u16);
+        }
     }
 }
