@@ -5,7 +5,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use heifer::image_crate::HeifEncoder;
-use heifer::{EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed};
+use heifer::{
+    EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, MetadataAction, MetadataPatch, Options,
+    Region, ToneMapCurve,
+};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -22,6 +25,7 @@ Usage:
   heifer <frames>... <out.heics|out.avis> [--fps <n>] encode images as a HEIF/AVIF sequence
   heifer <inputs>... --to <format> [-o <dir>] [-q <quality>]
                                                  convert many files
+  heifer remux <input> <output> [strip flags]    losslessly strip/edit metadata without re-encoding
   heifer info <files>...                         show size and metadata
 
 The formats come from the file extensions: heic (or heif, heics), avif (or avis), png, jpg, webp,
@@ -45,6 +49,14 @@ Options:
                               out.gif or out.apng gives one animated file
                               A .heics or .avis output writes an animated GIF, APNG, sequence or
                               multiple input images as an image sequence
+      --frame <index>         extract a single 0-based frame from a .heics/.avis sequence
+      --region <x,y,w,h>      decode only a rectangular region (ROI) from HEIF/AVIF grids
+      --color-space <space>   output color space for HEIC/AVIF decode: srgb or display-p3
+      --tone-map <curve>      HDR tone mapping curve: soft, reinhard, aces or hable
+      --strip-gps             remove GPS EXIF tags (losslessly in `remux`, or when converting)
+      --strip-exif            remove all EXIF metadata
+      --strip-xmp             remove XMP metadata (in `remux`)
+      --strip-iptc            remove IPTC metadata (in `remux`)
   -t, --to <format>           output format when converting several files
   -o, --out-dir <dir>         output folder (default: next to each input)
   -f, --force                 overwrite existing files
@@ -67,10 +79,17 @@ Examples:
   heifer photo.png photo.avif -q 70
   heifer info IMG_1234.heic";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorSpace {
+    Srgb,
+    DisplayP3,
+}
+
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     info: bool,
+    remux: bool,
     inputs: Vec<PathBuf>,
     output: Option<PathBuf>,
     to: Option<String>,
@@ -83,6 +102,14 @@ struct Args {
     keyframe_interval: Option<usize>,
     b_frames: Option<usize>,
     fps: Option<f64>,
+    region: Option<Region>,
+    color_space: Option<ColorSpace>,
+    tone_map: Option<ToneMapCurve>,
+    frame: Option<usize>,
+    strip_gps: bool,
+    strip_exif: bool,
+    strip_xmp: bool,
+    strip_iptc: bool,
     aux: bool,
     depth: bool,
     gain_map: bool,
@@ -136,6 +163,41 @@ fn parse_speed(name: &str) -> Result<EncodeSpeed, String> {
         "slow" => Ok(EncodeSpeed::Slow),
         _ => Err(format!(
             "unknown speed preset `{name}`: use fast, medium or slow"
+        )),
+    }
+}
+
+fn parse_region(text: &str) -> Result<Region, String> {
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("region must be x,y,w,h, not `{text}`"));
+    }
+    let nums: Result<Vec<u32>, _> = parts.iter().map(|p| p.trim().parse::<u32>()).collect();
+    let nums = nums.map_err(|_| format!("region must be x,y,w,h of integers, not `{text}`"))?;
+    if nums[2] == 0 || nums[3] == 0 {
+        return Err(format!("region width and height must be > 0, not `{text}`"));
+    }
+    Ok(Region::new(nums[0], nums[1], nums[2], nums[3]))
+}
+
+fn parse_color_space(name: &str) -> Result<ColorSpace, String> {
+    match name.to_lowercase().as_str() {
+        "srgb" => Ok(ColorSpace::Srgb),
+        "display-p3" | "display_p3" | "p3" => Ok(ColorSpace::DisplayP3),
+        _ => Err(format!(
+            "unknown color space `{name}`: use srgb or display-p3"
+        )),
+    }
+}
+
+fn parse_tone_map(name: &str) -> Result<ToneMapCurve, String> {
+    match name.to_lowercase().as_str() {
+        "soft" | "soft-shoulder" | "soft_shoulder" => Ok(ToneMapCurve::SoftShoulder),
+        "reinhard" => Ok(ToneMapCurve::Reinhard),
+        "aces" => Ok(ToneMapCurve::Aces),
+        "hable" => Ok(ToneMapCurve::Hable),
+        _ => Err(format!(
+            "unknown tone-map curve `{name}`: use soft, reinhard, aces or hable"
         )),
     }
 }
@@ -214,6 +276,19 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             "--depth" => args.depth = true,
             "--gain-map" => args.gain_map = true,
             "--frames" => args.frames = true,
+            "--frame" => {
+                let raw_val = value(&arg)?;
+                args.frame = Some(raw_val.parse::<usize>().map_err(|_| {
+                    format!("frame index must be a non-negative integer, not `{raw_val}`")
+                })?);
+            }
+            "--region" => args.region = Some(parse_region(&value(&arg)?)?),
+            "--color-space" => args.color_space = Some(parse_color_space(&value(&arg)?)?),
+            "--tone-map" => args.tone_map = Some(parse_tone_map(&value(&arg)?)?),
+            "--strip-gps" => args.strip_gps = true,
+            "--strip-exif" => args.strip_exif = true,
+            "--strip-xmp" => args.strip_xmp = true,
+            "--strip-iptc" => args.strip_iptc = true,
             "-o" | "--out-dir" => args.out_dir = Some(PathBuf::from(value(&arg)?)),
             "-f" | "--force" => args.force = true,
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option `{s}`")),
@@ -223,6 +298,13 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     if positional.first().is_some_and(|p| p.as_os_str() == "info") {
         positional.remove(0);
         args.info = true;
+    } else if positional.first().is_some_and(|p| p.as_os_str() == "remux") {
+        positional.remove(0);
+        args.remux = true;
+        if positional.len() != 2 {
+            return Err("`remux` requires <input> and <output>".into());
+        }
+        args.output = positional.pop();
     } else if args.to.is_none()
         && args.out_dir.is_none()
         && (positional.len() == 2
@@ -254,6 +336,7 @@ fn main() -> ExitCode {
     heifer::image_crate::register_image_decoder_hooks();
 
     if !args.info
+        && !args.remux
         && !args.frames
         && args.inputs.len() > 1
         && let Some(out) = args.output.as_deref().filter(|o| is_sequence_output(o))
@@ -273,6 +356,9 @@ fn main() -> ExitCode {
     for input in &args.inputs {
         let result = if args.info {
             info(input)
+        } else if args.remux {
+            let out = args.output.as_deref().expect("checked");
+            remux_file(input, out, &args)
         } else {
             output_path(input, &args).and_then(|out| {
                 if written.insert(out.clone()) {
@@ -525,6 +611,177 @@ fn is_heif(path: &Path) -> bool {
 /// A decoded image, upright, with its ICC profile and EXIF data.
 type Decoded = (DynamicImage, Option<Vec<u8>>, Option<Vec<u8>>);
 
+/// Strips EXIF or GPS from `exif` when requested by CLI flags.
+fn apply_metadata_strips(exif: &mut Option<Vec<u8>>, args: &Args) -> Result<(), String> {
+    if args.strip_exif {
+        *exif = None;
+    } else if args.strip_gps
+        && let Some(raw) = exif.take()
+    {
+        *exif = Some(heifer::strip_exif_gps(&raw).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
+/// Losslessly remuxes a HEIF/AVIF file to strip or edit metadata without re-encoding pixels.
+fn remux_file(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
+    if !is_heif(input) && !is_avif(input) && !is_heics(input) && !is_avis(input) {
+        return Err("`remux` only supports HEIC/HEIF/HEICS/AVIF/AVIS inputs".into());
+    }
+    if output.exists() && !args.force {
+        return Err(format!(
+            "{} exists (use --force to overwrite)",
+            output.display()
+        ));
+    }
+    let start = Instant::now();
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let mut patch = MetadataPatch::new().with_strip_gps(args.strip_gps);
+    if args.strip_exif {
+        patch = patch.with_exif(MetadataAction::Remove);
+    }
+    if args.strip_xmp {
+        patch = patch.with_xmp(MetadataAction::Remove);
+    }
+    if args.strip_iptc {
+        patch = patch.with_iptc(MetadataAction::Remove);
+    }
+    let out_bytes = heifer::remux_metadata(&bytes, &patch).map_err(|e| e.to_string())?;
+    let partial = output.with_extension("partial");
+    std::fs::write(&partial, &out_bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
+    std::fs::rename(&partial, output).map_err(|e| format!("{}: {e}", output.display()))?;
+    println!(
+        "{} → {} (remuxed, {}, {:.2?})",
+        input.display(),
+        output.display(),
+        human(out_bytes.len() as u64),
+        start.elapsed()
+    );
+    Ok(())
+}
+
+fn image_u8_to_dynamic(img: heifer::Image<u8>) -> Result<DynamicImage, String> {
+    let buffer = ImageBuffer::<Rgba<u8>, _>::from_raw(img.width, img.height, img.data)
+        .ok_or("decoded image has unexpected buffer size")?;
+    Ok(DynamicImage::ImageRgba8(buffer))
+}
+
+/// Decodes an input according to `--frame`, `--tone-map`, `--region`, `--color-space`, and
+/// `--strip-*` options.
+fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
+    let heif_like = is_heif(input) || is_avif(input) || is_heics(input) || is_avis(input);
+    if args.frame.is_none()
+        && args.region.is_none()
+        && args.color_space.is_none()
+        && args.tone_map.is_none()
+    {
+        let (img, icc, mut exif) = read(input)?;
+        apply_metadata_strips(&mut exif, args)?;
+        return Ok((img, icc, exif));
+    }
+
+    if !heif_like {
+        if args.frame.is_some() || args.tone_map.is_some() || args.color_space.is_some() {
+            return Err(
+                "--frame, --tone-map and --color-space only apply to HEIC/HEICS/AVIF/AVIS inputs"
+                    .into(),
+            );
+        }
+        let (mut img, icc, mut exif) = read(input)?;
+        if let Some(r) = args.region {
+            img = img.crop_imm(r.x, r.y, r.width, r.height);
+        }
+        apply_metadata_strips(&mut exif, args)?;
+        return Ok((img, icc, exif));
+    }
+
+    let opts = Options::default();
+    if let Some(frame_idx) = args.frame {
+        let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+        let seq = heifer::read_sequence(&bytes)
+            .map_err(|e| e.to_string())?
+            .ok_or("no image sequence in this file")?;
+        if frame_idx >= seq.frames.len() {
+            return Err(format!(
+                "frame index {frame_idx} out of range (sequence has {} frames)",
+                seq.frames.len()
+            ));
+        }
+        let frame = heifer::decode_sequence_with_options(&bytes, &opts)
+            .map_err(|e| e.to_string())?
+            .nth(frame_idx)
+            .ok_or("missing sequence frame")?
+            .map_err(|e| e.to_string())?;
+        let buffer =
+            ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.to_rgba8())
+                .ok_or("frame of an unexpected size")?;
+        let img = DynamicImage::ImageRgba8(buffer);
+        let img = match args.region {
+            Some(r) => img.crop_imm(r.x, r.y, r.width, r.height),
+            None => img,
+        };
+        return Ok((img, None, None));
+    }
+
+    if let Some(curve) = args.tone_map {
+        let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+        let hdr = heifer::decode_hdr_with_options(&bytes, &opts, f32::INFINITY)
+            .map_err(|e| e.to_string())?;
+        let out = match args.color_space {
+            Some(ColorSpace::DisplayP3) => hdr.to_display_p3_rgba8_with(curve),
+            _ => hdr.to_srgb_rgba8_with(curve),
+        };
+        let mut img = image_u8_to_dynamic(out)?;
+        if let Some(r) = args.region {
+            img = img.crop_imm(r.x, r.y, r.width, r.height);
+        }
+        let meta = heifer::read_metadata(&bytes).ok();
+        let mut exif = meta.and_then(|m| m.exif);
+        apply_metadata_strips(&mut exif, args)?;
+        return Ok((img, None, exif));
+    }
+
+    if let Some(r) = args.region {
+        let img = match args.color_space {
+            Some(ColorSpace::DisplayP3) => {
+                let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+                let full =
+                    heifer::decode_display_p3_rgba8(&bytes, &opts).map_err(|e| e.to_string())?;
+                image_u8_to_dynamic(full)?.crop_imm(r.x, r.y, r.width, r.height)
+            }
+            Some(ColorSpace::Srgb) => {
+                let file = std::fs::File::open(input).map_err(|e| e.to_string())?;
+                let reader = std::io::BufReader::new(file);
+                let roi = heifer::decode_reader_region_srgb_rgba8(reader, r, &opts)
+                    .map_err(|e| e.to_string())?;
+                image_u8_to_dynamic(roi)?
+            }
+            None => {
+                let file = std::fs::File::open(input).map_err(|e| e.to_string())?;
+                let reader = std::io::BufReader::new(file);
+                let roi = heifer::decode_reader_region_rgba8(reader, r, &opts)
+                    .map_err(|e| e.to_string())?;
+                image_u8_to_dynamic(roi)?
+            }
+        };
+        return Ok((img, None, None));
+    }
+
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let out = match args.color_space {
+        Some(ColorSpace::DisplayP3) => {
+            heifer::decode_display_p3_rgba8(&bytes, &opts).map_err(|e| e.to_string())?
+        }
+        Some(ColorSpace::Srgb) | None => {
+            heifer::decode_srgb_rgba8(&bytes, &opts).map_err(|e| e.to_string())?
+        }
+    };
+    let meta = heifer::read_metadata(&bytes).ok();
+    let mut exif = meta.and_then(|m| m.exif);
+    apply_metadata_strips(&mut exif, args)?;
+    Ok((image_u8_to_dynamic(out)?, None, exif))
+}
+
 /// Decodes any supported file.
 fn read(input: &Path) -> Result<Decoded, String> {
     let mut reader = ImageReader::open(input)
@@ -597,8 +854,8 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     } else {
         None
     };
-    let (image, icc, exif) = read(input).map_err(|e| match sequence_frames(input) {
-        Some(n) => format!("{e} (the file holds an image sequence of {n} frames: use --frames)"),
+    let (image, icc, exif) = read_with_args(input, args).map_err(|e| match sequence_frames(input) {
+        Some(n) => format!("{e} (the file holds an image sequence of {n} frames: use --frames or --frame <index>)"),
         None => e,
     })?;
     // Write to a temporary file first: a failure then leaves an existing output untouched, and
@@ -1905,6 +2162,81 @@ mod tests {
         let frames_args = parse("anim.avis frame.png --frames").unwrap().unwrap();
         convert(&out_avis, &extracted, &frames_args).unwrap();
         assert!(dir.join("frame-004.png").exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cli_1_2_0_options_and_remux_work() {
+        let dir = temp_dir("cli_1_2_0");
+
+        // Parse new flags.
+        let r = parse("in.heic out.png --region 10,20,32,24 --color-space display-p3 --tone-map aces --strip-gps")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.region, Some(Region::new(10, 20, 32, 24)));
+        assert_eq!(r.color_space, Some(ColorSpace::DisplayP3));
+        assert_eq!(r.tone_map, Some(ToneMapCurve::Aces));
+        assert!(r.strip_gps);
+
+        let remux_args = parse("remux in.heic out.heic --strip-gps --strip-xmp --strip-iptc")
+            .unwrap()
+            .unwrap();
+        assert!(remux_args.remux);
+        assert!(remux_args.strip_gps);
+        assert!(remux_args.strip_xmp);
+        assert!(remux_args.strip_iptc);
+
+        let frame_args = parse("seq.heics out.png --frame 1").unwrap().unwrap();
+        assert_eq!(frame_args.frame, Some(1));
+
+        // Invalid region / tone-map / color-space are rejected.
+        assert!(parse("a.heic b.png --region 1,2,0,4").is_err());
+        assert!(parse("a.heic b.png --tone-map unknown").is_err());
+        assert!(parse("a.heic b.png --color-space cmyk").is_err());
+
+        // End-to-end remux --strip-gps on a real fixture.
+        let exif_fixture = fixture("real/heif_other__L_exif_xmp_iptc.heic");
+        let remux_out = dir.join("stripped.heic");
+        remux_file(&exif_fixture, &remux_out, &remux_args).unwrap();
+        let remux_meta = heifer::read_metadata(&std::fs::read(&remux_out).unwrap()).unwrap();
+        assert!(remux_meta.xmp.is_none());
+        assert!(remux_meta.iptc.is_none());
+
+        // End-to-end --region on a grid fixture.
+        let grid_fixture = fixture("real/heif_other__pug.heic");
+        let roi_out = dir.join("roi.png");
+        let roi_args = parse("pug.heic roi.png --region 16,16,64,48")
+            .unwrap()
+            .unwrap();
+        convert(&grid_fixture, &roi_out, &roi_args).unwrap();
+        let roi_img = image::open(&roi_out).unwrap();
+        assert_eq!((roi_img.width(), roi_img.height()), (64, 48));
+
+        // End-to-end --color-space display-p3 and --tone-map reinhard.
+        let p3_out = dir.join("p3.png");
+        let p3_args = parse("pug.heic p3.png --color-space display-p3 --tone-map reinhard")
+            .unwrap()
+            .unwrap();
+        convert(&grid_fixture, &p3_out, &p3_args).unwrap();
+        assert!(p3_out.exists());
+
+        // End-to-end --frame 1 on a generated .heics sequence.
+        let seq_in = dir.join("seq.heics");
+        let f0 = dir.join("f0.png");
+        let f1 = dir.join("f1.png");
+        ImageBuffer::from_pixel(32, 32, Rgba([255u8, 0, 0, 255]))
+            .save(&f0)
+            .unwrap();
+        ImageBuffer::from_pixel(32, 32, Rgba([0u8, 255, 0, 255]))
+            .save(&f1)
+            .unwrap();
+        let enc_args = parse("f0.png f1.png seq.heics --fps 10").unwrap().unwrap();
+        write_sequence_paths(&[f0.as_path(), f1.as_path()], &seq_in, &enc_args).unwrap();
+        let single_out = dir.join("single.png");
+        convert(&seq_in, &single_out, &frame_args).unwrap();
+        let single_img = image::open(&single_out).unwrap().to_rgba8();
+        assert!(single_img.get_pixel(16, 16)[1] > 180);
 
         std::fs::remove_dir_all(dir).unwrap();
     }
