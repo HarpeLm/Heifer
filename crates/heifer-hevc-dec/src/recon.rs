@@ -784,26 +784,38 @@ fn butterfly_x4<const N: usize, const H: usize>(
     src: &[V4],
     terms: usize,
 ) -> [V4; N] {
-    let mut o = [[0i32; 4]; H];
-    for (i, row) in odd.iter().enumerate().take(terms.min(N) / 2) {
-        let c = src[2 * i + 1];
+    let odd_terms = terms.min(N) / 2;
+    if odd_terms == 0 {
+        let mut out = [[0i32; 4]; N];
         for j in 0..H {
-            o[j] = vmla(o[j], c, row[j]);
+            out[j] = even[j];
+            out[N - 1 - j] = even[j];
         }
+        return out;
     }
     let mut out = [[0i32; 4]; N];
     for j in 0..H {
-        out[j] = vadd(even[j], o[j]);
-        out[N - 1 - j] = vsub(even[j], o[j]);
+        let mut acc = [0i32; 4];
+        for i in 0..odd_terms {
+            acc = vmla(acc, src[2 * i + 1], odd[i][j]);
+        }
+        out[j] = vadd(even[j], acc);
+        out[N - 1 - j] = vsub(even[j], acc);
     }
     out
 }
 
 #[inline]
 fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
+    if terms == 0 {
+        return [[0i32; 4]; 4];
+    }
+    if terms == 1 {
+        return [vmul(src[0], 64); 4];
+    }
     let z = [0i32; 4];
-    let s0 = if terms > 0 { src[0] } else { z };
-    let s1 = if terms > 1 { src[1] } else { z };
+    let s0 = src[0];
+    let s1 = src[1];
     let s2 = if terms > 2 { src[2] } else { z };
     let s3 = if terms > 3 { src[3] } else { z };
     let (e0, e1) = (vmul(vadd(s0, s2), 64), vmul(vsub(s0, s2), 64));
@@ -814,6 +826,12 @@ fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
 
 #[inline]
 fn idct8_x4(src: &[V4], terms: usize) -> [V4; 8] {
+    if terms == 0 {
+        return [[0i32; 4]; 8];
+    }
+    if terms == 1 {
+        return [vmul(src[0], 64); 8];
+    }
     let t = terms.min(8).div_ceil(2);
     let e = [src[0], src[2], src[4], src[6]];
     butterfly_x4(&ODD8, idct4_x4(&e, t), src, terms)
@@ -821,20 +839,32 @@ fn idct8_x4(src: &[V4], terms: usize) -> [V4; 8] {
 
 #[inline]
 fn idct16_x4(src: &[V4], terms: usize) -> [V4; 16] {
+    if terms == 0 {
+        return [[0i32; 4]; 16];
+    }
+    if terms == 1 {
+        return [vmul(src[0], 64); 16];
+    }
     let t = terms.min(16).div_ceil(2);
     let mut e = [[0i32; 4]; 8];
-    for (dst, s) in e[..t].iter_mut().zip(src.chunks_exact(2)) {
-        *dst = s[0];
+    for i in 0..t {
+        e[i] = src[2 * i];
     }
     butterfly_x4(&ODD16, idct8_x4(&e, t), src, terms)
 }
 
 #[inline]
 fn idct32_x4(src: &[V4], terms: usize) -> [V4; 32] {
+    if terms == 0 {
+        return [[0i32; 4]; 32];
+    }
+    if terms == 1 {
+        return [vmul(src[0], 64); 32];
+    }
     let t = terms.min(32).div_ceil(2);
     let mut e = [[0i32; 4]; 16];
-    for (dst, s) in e[..t].iter_mut().zip(src.chunks_exact(2)) {
-        *dst = s[0];
+    for i in 0..t {
+        e[i] = src[2 * i];
     }
     butterfly_x4(&ODD32, idct16_x4(&e, t), src, terms)
 }
@@ -908,7 +938,8 @@ fn inverse_2d_dct_x4<const N: usize>(
                 vclip16(e[y0 + 2]),
                 vclip16(e[y0 + 3]),
             ]);
-            for (r, tv) in tile.iter().enumerate() {
+            let take_cols = (cols - x).min(4);
+            for (r, tv) in tile.iter().take(take_cols).enumerate() {
                 g[(x + r) * N + y0..(x + r) * N + y0 + 4].copy_from_slice(tv);
             }
         }
@@ -1128,6 +1159,11 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
     let g = &mut g[..N * N];
     let out = &mut out[..N * N];
     let rnd = 1 << (bd_shift - 1);
+    if FLAT_ROW && rows == 1 && cols == 1 {
+        let g0 = ((64 * b[0] + 64) >> 7).clamp(-32768, 32767);
+        out.fill((64 * g0 + rnd) >> bd_shift);
+        return;
+    }
     if FLAT_ROW && rows == 1 {
         let mut row_in = [0i32; N];
         for (dst, &c) in row_in.iter_mut().zip(b).take(cols) {
@@ -2271,7 +2307,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let width = if tb.transform_skip {
             n
         } else {
-            (cols.div_ceil(8) * 8).min(n)
+            (cols.div_ceil(4) * 4).min(n)
         };
         let d = &mut d[..n * n];
         let rnd = 1i64 << (bd_shift - 1);
