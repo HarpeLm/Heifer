@@ -748,6 +748,57 @@ impl HeifWriter {
         id
     }
 
+    /// Adds an `iovl` (image overlay) derived image compositing `layers` onto a `width × height`
+    /// canvas filled with `fill` (16-bit RGBA), and makes it the primary item.
+    pub fn add_overlay(
+        &mut self,
+        width: u32,
+        height: u32,
+        fill: [u16; 4],
+        layers: &[(ItemId, i32, i32)],
+        color: Option<&ColorInfo>,
+    ) -> ItemId {
+        let mut properties = vec![(
+            self.property(full_box(b"ispe", 0, 0, |b| {
+                b.extend_from_slice(&width.to_be_bytes());
+                b.extend_from_slice(&height.to_be_bytes());
+            })),
+            false,
+        )];
+        if let Some(color) = color {
+            properties.push((self.property(colr_box(color)), false));
+        }
+        let large = width > 0xFFFF
+            || height > 0xFFFF
+            || layers
+                .iter()
+                .any(|&(_, x, y)| i16::try_from(x).is_err() || i16::try_from(y).is_err());
+        let mut data = vec![0u8, u8::from(large)];
+        for c in fill {
+            data.extend_from_slice(&c.to_be_bytes());
+        }
+        if large {
+            data.extend_from_slice(&width.to_be_bytes());
+            data.extend_from_slice(&height.to_be_bytes());
+            for &(_, x, y) in layers {
+                data.extend_from_slice(&x.to_be_bytes());
+                data.extend_from_slice(&y.to_be_bytes());
+            }
+        } else {
+            data.extend_from_slice(&(width as u16).to_be_bytes());
+            data.extend_from_slice(&(height as u16).to_be_bytes());
+            for &(_, x, y) in layers {
+                data.extend_from_slice(&(x as i16).to_be_bytes());
+                data.extend_from_slice(&(y as i16).to_be_bytes());
+            }
+        }
+        let layer_ids: Vec<ItemId> = layers.iter().map(|&(id, _, _)| id).collect();
+        let id = self.add_item(*b"iovl", false, properties, data);
+        self.add_reference(*b"dimg", id, &layer_ids);
+        self.primary = Some(id);
+        id
+    }
+
     /// Adds a `tmap` derived image item (an ISO 21496-1 gain map) referencing `base` and `map`,
     /// and returns its ID. `payload` is the item's data (the tmap payload, version byte first).
     /// The item takes the size and colour of the base image, is grouped with it in an `altr`
