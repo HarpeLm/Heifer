@@ -102,39 +102,85 @@ impl<'a> NalUnit<'a> {
     }
 }
 
+/// Returns the byte offset of the first byte equal to `needle` in `data`, using a 64-bit SWAR
+/// scan for fast throughput on long NAL units.
+#[inline]
+fn find_byte(data: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from(needle) * 0x0101_0101_0101_0101;
+    let mut i = 0;
+    while i + 8 <= data.len() {
+        let w = u64::from_le_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]);
+        let x = w ^ splat;
+        let m = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < data.len() {
+        if data[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Removes emulation prevention bytes: every `00 00 03` becomes `00 00` (H.265 §7.4.2).
 ///
 /// Encoders insert a `03` byte so that the payload never contains a start code (`00 00 01`).
 /// Borrows the input when there is nothing to remove.
 pub fn unescape_rbsp(data: &[u8]) -> Cow<'_, [u8]> {
-    let needs_unescape = data.windows(3).any(|w| w == [0, 0, 3]);
-    if !needs_unescape {
-        return Cow::Borrowed(data);
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut zeros = 0;
-    for &b in data {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let mut search = 2usize;
+    while search < data.len() {
+        let Some(rel) = find_byte(&data[search..], 3) else {
+            break;
+        };
+        let p = search + rel;
+        if data[p - 1] == 0 && data[p - 2] == 0 {
+            let v = out.get_or_insert_with(|| Vec::with_capacity(data.len()));
+            v.extend_from_slice(&data[copied..p]);
+            copied = p + 1;
+            search = p + 3;
+        } else {
+            search = p + 1;
         }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
     }
-    Cow::Owned(out)
+    match out {
+        None => Cow::Borrowed(data),
+        Some(mut v) => {
+            v.extend_from_slice(&data[copied..]);
+            Cow::Owned(v)
+        }
+    }
 }
 
 /// Splits an Annex B byte stream (NAL units separated by `00 00 01` or `00 00 00 01`)
 /// into NAL units, without start codes.
 pub fn split_annex_b(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= stream.len() {
-        if stream[i..i + 3] == [0, 0, 1] {
-            starts.push(i + 3);
-            i += 3;
+    let mut search = 2usize;
+    while search < stream.len() {
+        let Some(rel) = find_byte(&stream[search..], 1) else {
+            break;
+        };
+        let p = search + rel;
+        if stream[p - 1] == 0 && stream[p - 2] == 0 {
+            starts.push(p + 1);
+            search = p + 3;
         } else {
-            i += 1;
+            search = p + 1;
         }
     }
     let ends: Vec<usize> = starts
