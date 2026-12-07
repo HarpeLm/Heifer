@@ -62,7 +62,8 @@ pub(crate) struct ColorScratch {
 /// How to interpret YCbCr samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorParams {
-    /// `matrix_coefficients` (H.273): 0 = identity (GBR), 1 = BT.709, 5/6 = BT.601, 9 = BT.2020.
+    /// `matrix_coefficients` (H.273): 0 = identity (GBR), 1 = BT.709, 5/6 = BT.601, 8 = YCgCo,
+    /// 9 = BT.2020, 11 = YDzDx, 14 = ICtCp, 15 = IPT-C2, 16/17 = YCgCo-Re/Ro.
     pub matrix: u16,
     /// Whether samples use the full range (otherwise "video" range, e.g. 16..235 for 8-bit).
     pub full_range: bool,
@@ -351,6 +352,109 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     let (cr_x0, cr_y0) = (crop.x[2] as usize, crop.y[2] as usize);
     let (cb_stride, cr_stride) = (strides[1], strides[2]);
 
+    if matches!(params.matrix, 16 | 17) {
+        // YCgCo-Re (16) and YCgCo-Ro (17): exact reversible lifting inverse.
+        let c_mid_i = 1i32 << (bd_c - 1);
+        let shift = i32::from(out_depth) - i32::from(bd_y);
+        let max_i = (1i32 << out_depth) - 1;
+        let xcs: Vec<usize> = (0..width as u32)
+            .map(|x| (x / sx).min(cw - 1) as usize)
+            .collect();
+        for (y, out_row) in rows {
+            let yc = (y as u32 / sy).min(chh - 1) as usize;
+            let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
+            let cr_start = (cr_y0 + yc) * cr_stride + cr_x0;
+            let cb_row = &planes[1][cb_start..cb_start + cwu];
+            let cr_row = &planes[2][cr_start..cr_start + cwu];
+            for ((px, &yv), &xc) in out_row[..width * 4]
+                .chunks_exact_mut(4)
+                .zip(luma_row(y))
+                .zip(&xcs)
+            {
+                let cg = cb_row[xc].into() - c_mid_i;
+                let co = cr_row[xc].into() - c_mid_i;
+                let tmp = yv.into() - (cg >> 1);
+                let g = tmp + cg;
+                let b = tmp - (co >> 1);
+                let r = b + co;
+                let scale = |v: i32| {
+                    let s = if shift >= 0 { v << shift } else { v >> -shift };
+                    S::from_u16(s.clamp(0, max_i) as u16)
+                };
+                px.copy_from_slice(&[scale(r), scale(g), scale(b), alpha]);
+            }
+        }
+        return;
+    }
+
+    if matches!(params.matrix, 14 | 15) {
+        // ICtCp (14, Rec. ITU-R BT.2100) and IPT-C2 (15, SMPTE ST 2128).
+        let xcs: Vec<usize> = (0..width as u32)
+            .map(|x| (x / sx).min(cw - 1) as usize)
+            .collect();
+        let pq_eotf = |v: f64| -> f64 {
+            const M1: f64 = 0.159_301_757_812_5;
+            const M2: f64 = 78.843_75;
+            const C1: f64 = 0.835_937_5;
+            const C2: f64 = 18.851_562_5;
+            const C3: f64 = 18.687_5;
+            let n = v.clamp(0.0, 1.0).powf(1.0 / M2);
+            let num = (n - C1).max(0.0);
+            let den = C2 - C3 * n;
+            if den <= 0.0 {
+                1.0
+            } else {
+                (num / den).powf(1.0 / M1)
+            }
+        };
+        let pq_oetf = |l: f64| -> f64 {
+            const M1: f64 = 0.159_301_757_812_5;
+            const M2: f64 = 78.843_75;
+            const C1: f64 = 0.835_937_5;
+            const C2: f64 = 18.851_562_5;
+            const C3: f64 = 18.687_5;
+            let lm = l.clamp(0.0, 1.0).powf(M1);
+            ((C1 + C2 * lm) / (1.0 + C3 * lm)).powf(M2)
+        };
+        for (y, out_row) in rows {
+            let yc = (y as u32 / sy).min(chh - 1) as usize;
+            let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
+            let cr_start = (cr_y0 + yc) * cr_stride + cr_x0;
+            let cb_row = &planes[1][cb_start..cb_start + cwu];
+            let cr_row = &planes[2][cr_start..cr_start + cwu];
+            for ((px, &yv), &xc) in out_row[..width * 4]
+                .chunks_exact_mut(4)
+                .zip(luma_row(y))
+                .zip(&xcs)
+            {
+                let i = (f64::from(yv.into()) - y_off) / y_scale;
+                let c1 = (f64::from(cb_row[xc].into()) - c_mid) / c_scale;
+                let c2 = (f64::from(cr_row[xc].into()) - c_mid) / c_scale;
+                let (lp, mp, sp) = if params.matrix == 14 {
+                    (
+                        i + 0.008_609_037 * c1 + 0.111_029_625 * c2,
+                        i - 0.008_609_037 * c1 - 0.111_029_625 * c2,
+                        i + 0.560_031_336 * c1 - 0.320_627_175 * c2,
+                    )
+                } else {
+                    (
+                        i + 0.097_569 * c1 + 0.205_226 * c2,
+                        i - 0.113_876 * c1 + 0.133_217 * c2,
+                        i + 0.032_615 * c1 - 0.676_887 * c2,
+                    )
+                };
+                let (l, m, s) = (pq_eotf(lp), pq_eotf(mp), pq_eotf(sp));
+                let r = 3.436_606_694 * l - 2.506_452_118 * m + 0.069_845_424 * s;
+                let g = -0.791_329_555 * l + 1.983_600_451 * m - 0.192_270_896 * s;
+                let b = -0.025_949_899 * l - 0.098_913_714 * m + 1.124_863_613 * s;
+                let to_s =
+                    |v: f64| S::from_u16((pq_oetf(v) * max_out).round().clamp(0.0, max_out) as u16);
+                px.copy_from_slice(&[to_s(r), to_s(g), to_s(b), alpha]);
+            }
+        }
+        return;
+    }
+
     if params.matrix != 0 {
         // Fixed point with FRAC fractional bits. Every step is a plain loop over a row, with the
         // chroma terms kept apart per channel: that is what the compiler vectorizes.
@@ -362,11 +466,22 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         let y_mul = fixed(1.0 / y_scale);
         let y_bias = HALF - y_mul * y_base;
         let c_base = c_mid as i32;
-        let r_mul = fixed(2.0 * (1.0 - kr) / c_scale);
-        let b_mul = fixed(2.0 * (1.0 - kb) / c_scale);
-        // g = (y - kr r - kb b) / kg = y - (kr (r - y) + kb (b - y)) / kg
-        let gr_mul = fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale);
-        let gb_mul = fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale);
+        let (r_mul, b_mul, gr_mul, gb_mul) = if params.matrix == 11 {
+            // SMPTE ST 2085 (YDzDx): R = Y + 1.582 Dx, G = Y - 0.771 Dx - 0.428 Dz, B = Y + 1.956 Dz.
+            (
+                fixed(1.582 / c_scale),
+                fixed(1.956 / c_scale),
+                fixed(0.771 / c_scale),
+                fixed(0.428 / c_scale),
+            )
+        } else {
+            (
+                fixed(2.0 * (1.0 - kr) / c_scale),
+                fixed(2.0 * (1.0 - kb) / c_scale),
+                fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale),
+                fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale),
+            )
+        };
         let c_mul = fixed(1.0 / c_scale);
         let max = (1i32 << out_depth) - 1;
         let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
@@ -824,5 +939,26 @@ mod tests {
         assert_eq!(pixel([1, 2, 3], 0, true), [3, 1, 2]);
         // Y = (R + 2G + B) / 4, Cg = (2G - R - B) / 4, Co = (R - B) / 2, from 128.
         assert_eq!(pixel([100, 78, 178], 8, true), [200, 50, 100]);
+    }
+
+    #[test]
+    fn rare_h273_matrices_convert_neutral_gray_and_ycgcor() {
+        for matrix in [11u16, 14, 15, 16, 17] {
+            let frame = Frame {
+                widths: [2, 2, 2],
+                heights: [2, 2, 2],
+                planes: [vec![512u16; 4], vec![512u16; 4], vec![512u16; 4]],
+                bit_depth: [10, 10],
+                chroma_format: 3,
+                full_range: true,
+                matrix_coeffs: matrix as u8,
+            };
+            let image: Image<u16> = frame_to_rgba(&frame, ColorParams::from_frame(&frame));
+            assert_eq!(image.width, 2);
+            assert_eq!(image.height, 2);
+            // Neutral gray (c1 = c2 = 0) should produce R == G == B.
+            assert!((i32::from(image.data[0]) - i32::from(image.data[1])).abs() <= 2);
+            assert!((i32::from(image.data[1]) - i32::from(image.data[2])).abs() <= 2);
+        }
     }
 }
