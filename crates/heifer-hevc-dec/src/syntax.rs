@@ -1799,6 +1799,19 @@ impl Parser<'_, '_> {
         // `greater1Ctx` of the last coded sub-block; starts at 1 so the first sub-block is unaffected.
         let mut greater1_ctx_state: u8 = 1;
 
+        let bd = if luma {
+            self.sps.bit_depth_luma
+        } else {
+            self.sps.bit_depth_chroma
+        };
+        let log2_tr = if self.sps.range_extension.extended_precision_processing_flag {
+            15u32.max(u32::from(bd) + 6)
+        } else {
+            15
+        };
+        let coeff_min = -(1i32 << log2_tr);
+        let coeff_max = (1i32 << log2_tr) - 1;
+
         for i in (0..=last_sub_block).rev() {
             let (xs, ys) = sb_scan[i];
             let (xs, ys) = (usize::from(xs), usize::from(ys));
@@ -1952,7 +1965,6 @@ impl Parser<'_, '_> {
             }
             greater1_ctx_state = 1;
             let mut greater1_mask = 0u8;
-            let mut first_g1: Option<usize> = None;
             let mut greater1_count = 0u32;
             let g1_base =
                 ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + ctx_set * 4 + if luma { 0 } else { 16 };
@@ -1962,12 +1974,12 @@ impl Parser<'_, '_> {
                     greater1_mask = 1;
                     greater1_ctx_state = 0;
                     greater1_count = 1;
-                    first_g1 = Some(0);
                 } else {
                     greater1_ctx_state = 2;
                 }
                 self.ctx.models[g1_base + 1] = ContextModel::unpack(g1);
             } else {
+                const NEXT_G1_ZERO: [u8; 4] = [0, 2, 3, 3];
                 let g1_models = &mut self.ctx.models[g1_base..g1_base + 4];
                 let mut g = [
                     g1_models[0].pack(),
@@ -1980,15 +1992,19 @@ impl Parser<'_, '_> {
                         greater1_mask |= 1u8 << k;
                         greater1_ctx_state = 0;
                         greater1_count += 1;
-                        first_g1.get_or_insert(k);
-                    } else if greater1_ctx_state > 0 && greater1_ctx_state < 3 {
-                        greater1_ctx_state += 1;
+                    } else {
+                        greater1_ctx_state = NEXT_G1_ZERO[usize::from(greater1_ctx_state & 3)];
                     }
                 }
                 for j in 0..4 {
                     g1_models[j] = ContextModel::unpack(g[j]);
                 }
             }
+            let first_g1 = if greater1_mask == 0 {
+                None
+            } else {
+                Some(greater1_mask.trailing_zeros() as usize)
+            };
             let mut greater2 = false;
             if first_g1.is_some() {
                 greater2 = self.flag_with(
@@ -2030,7 +2046,7 @@ impl Parser<'_, '_> {
                 for (k, &pos) in sig[..n_sig].iter().enumerate() {
                     let raster = usize::from(sr[usize::from(pos)]);
                     let rx = raster & 3;
-                    let ry = raster >> 2;
+                    let ry = (raster >> 2) & 3;
                     let neg = ((neg_mask >> (n_sig - 1 - k)) & 1) as i32;
                     sb[ry * size + rx] = 1 - 2 * neg;
                     max_rx = max_rx.max(rx);
@@ -2046,6 +2062,7 @@ impl Parser<'_, '_> {
                 let first_g1_idx = first_g1.unwrap_or(usize::MAX);
                 let mut first_remaining = true;
                 let mut sum_parity: i32 = 0;
+                let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
                 for k in 0..n_sig {
                     let is_first_g1 = k == first_g1_idx;
                     let g1 = i32::from(k < 8 && (greater1_mask >> k) & 1 != 0);
@@ -2092,7 +2109,7 @@ impl Parser<'_, '_> {
                     }
                     let raster = usize::from(sr[usize::from(sig[k])]);
                     let rx = raster & 3;
-                    let ry = raster >> 2;
+                    let ry = (raster >> 2) & 3;
                     let mut level = abs;
                     if k < coded_signs && (signs >> (coded_signs - 1 - k)) & 1 != 0 {
                         level = -level;
@@ -2105,19 +2122,7 @@ impl Parser<'_, '_> {
                     }
                     // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
                     // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
-                    let bd = if c_idx == 0 {
-                        self.sps.bit_depth_luma
-                    } else {
-                        self.sps.bit_depth_chroma
-                    };
-                    let log2_tr = if self.sps.range_extension.extended_precision_processing_flag {
-                        15u32.max(u32::from(bd) + 6)
-                    } else {
-                        15
-                    };
-                    let coeff_min = -(1i32 << log2_tr);
-                    let coeff_max = (1i32 << log2_tr) - 1;
-                    self.coeffs[sb_base + ry * size + rx] = level.clamp(coeff_min, coeff_max);
+                    sb[ry * size + rx] = level.clamp(coeff_min, coeff_max);
                     max_rx = max_rx.max(rx);
                     max_ry = max_ry.max(ry);
                 }
