@@ -74,6 +74,7 @@ pub(crate) struct RefBuffer {
     pub(crate) widths: [usize; 3],
     pub(crate) heights: [usize; 3],
     pub(crate) bit_depth: u32,
+    pub(crate) cdf: Option<Box<heifer_av1_dec::cdf_tables::Cdfs>>,
 }
 
 impl RefBuffer {
@@ -118,6 +119,7 @@ impl RefBuffer {
             widths,
             heights,
             bit_depth,
+            cdf: None,
         }
     }
 }
