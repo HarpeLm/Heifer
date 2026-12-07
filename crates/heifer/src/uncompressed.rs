@@ -1,9 +1,9 @@
 //! Decoding of uncompressed images (`unci`, ISO/IEC 23001-17).
 //!
-//! The subset that matters in practice is supported: one to four unsigned components of 1 to 16
-//! bits, the component, pixel, mixed, row and tile-component interleave modes, tiles, subsampling
-//! of 4:2:2, 4:2:0 and 4:1:1, and the row, pixel and tile alignments. Blocks, floating-point and
-//! signed samples, little-endian samples and generic compression are refused.
+//! Supports unsigned, signed, and floating-point components (1 to 16 bits, plus 32-bit float),
+//! big- and little-endian byte order, block packing (`block_size`), generic compression (`cmpC`:
+//! `brot`, `defl`, `zlib`), component/pixel/mixed/row/tile-component interleave, tiles, and chroma
+//! subsampling.
 
 use crate::color::{ColorParams, frame_to_rgba_sized};
 use crate::hevc::Frame;
@@ -158,7 +158,10 @@ fn role_of(component_type: u16) -> Role {
 struct Entry {
     role: Role,
     bit_depth: u16,
+    raw_bit_depth: u16,
     align_size: u8,
+    format: u8,
+    little_endian: bool,
     /// Width of one tile, in samples of this component.
     tile_width: u32,
     /// Height of one tile, in samples of this component.
@@ -195,6 +198,47 @@ fn unsupported(reason: &str) -> Error {
     Error::Unsupported(format!("uncompressed image {reason}"))
 }
 
+fn decompress_cmpc(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    raw: &[u8],
+    max_output: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    let Some(cmp_c) = file.item_properties(id)?.find_map(|p| match p {
+        Property::Unknown(t, payload) if &t.0 == b"cmpC" => Some(payload.as_slice()),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let compression_type = if cmp_c.len() == 4 {
+        &cmp_c[0..4]
+    } else if cmp_c.len() >= 8 {
+        &cmp_c[4..8]
+    } else {
+        return Err(Error::Invalid("truncated `cmpC` property"));
+    };
+    let out = match compression_type {
+        b"defl" => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max_output)
+            .map_err(|_| Error::Invalid("invalid deflate payload in `unci` item"))?,
+        b"zlib" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, max_output)
+            .map_err(|_| Error::Invalid("invalid zlib payload in `unci` item"))?,
+        b"brot" => {
+            let mut out = Vec::new();
+            let mut reader = std::io::Cursor::new(raw);
+            brotli_decompressor::BrotliDecompress(&mut reader, &mut out)
+                .map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
+            if out.len() > max_output {
+                return Err(Error::Unsupported(
+                    "uncompressed image exceeds decompressed size limit".into(),
+                ));
+            }
+            out
+        }
+        _ => return Err(unsupported("with unknown generic compression type")),
+    };
+    Ok(Some(out))
+}
+
 /// Decodes an uncompressed image item, as a primary image or as an auxiliary one.
 pub(crate) fn decode<S: Sample>(
     file: &HeifFile<'_>,
@@ -204,19 +248,27 @@ pub(crate) fn decode<S: Sample>(
     let config = file.uncompressed_config(id)?.ok_or_else(|| {
         Error::Unsupported("uncompressed image item without `uncC` configuration".into())
     })?;
-    if file
-        .item_properties(id)?
-        .any(|p| matches!(p, Property::Unknown(t, _) if &t.0 == b"cmpC"))
-    {
-        return Err(unsupported("with generic compression"));
-    }
     let (width, height) = file.image_size(id)?.ok_or(Error::Invalid(
         "uncompressed image without an `ispe` property",
     ))?;
     check_size(width, height, options.max_pixels_for::<S>())?;
 
-    let data = file.item_data(id)?;
-    let frame = layout(file, id, config, width, height, data.as_ref())?;
+    let raw_data = file.item_data(id)?;
+    let max_output = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(config.components.len().max(1))
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024);
+    let decompressed = decompress_cmpc(file, id, raw_data.as_ref(), max_output)?;
+    let mut owned_data = decompressed.unwrap_or_else(|| raw_data.as_ref().to_vec());
+    if config.block_size > 1 && config.block_little_endian {
+        let bs = usize::from(config.block_size);
+        for chunk in owned_data.chunks_exact_mut(bs) {
+            chunk.reverse();
+        }
+    }
+    let data = owned_data.as_slice();
+    let frame = layout(file, id, config, width, height, data)?;
     let mut reader = frame.reader;
     let entries = frame.entries;
     let mut planes = frame.planes;
@@ -305,12 +357,6 @@ fn validate_entries(
             config.version
         )));
     }
-    if config.block_size != 0 {
-        return Err(unsupported("in blocks"));
-    }
-    if config.components_little_endian {
-        return Err(unsupported("with little-endian components"));
-    }
     if config.components.is_empty() || config.components.len() > 4 {
         return Err(unsupported(&format!(
             "with {} components",
@@ -318,17 +364,24 @@ fn validate_entries(
         )));
     }
     for component in &config.components {
-        if component.format != 0 {
-            return Err(unsupported(&format!(
-                "component format {}",
-                component.format
-            )));
-        }
-        if component.bit_depth == 0 || component.bit_depth > 16 {
-            return Err(unsupported(&format!(
-                "component bit depth {}",
-                component.bit_depth
-            )));
+        match component.format {
+            0 | 1 => {
+                if component.bit_depth == 0 || component.bit_depth > 16 {
+                    return Err(unsupported(&format!(
+                        "component bit depth {}",
+                        component.bit_depth
+                    )));
+                }
+            }
+            2 => {
+                if !matches!(component.bit_depth, 16 | 32) {
+                    return Err(unsupported(&format!(
+                        "float component bit depth {}",
+                        component.bit_depth
+                    )));
+                }
+            }
+            other => return Err(unsupported(&format!("component format {other}"))),
         }
     }
     if config.columns == 0 || config.rows == 0 {
@@ -397,8 +450,15 @@ fn validate_entries(
         }
         entries.push(Entry {
             role,
-            bit_depth: component.bit_depth,
+            bit_depth: if component.format == 2 && component.bit_depth == 32 {
+                16
+            } else {
+                component.bit_depth
+            },
+            raw_bit_depth: component.bit_depth,
             align_size: component.align_size,
+            format: component.format,
+            little_endian: config.components_little_endian,
             tile_width: component_width / config.columns,
             tile_height: component_height / config.rows,
         });
@@ -557,13 +617,76 @@ fn component_size(role: Role, sampling: u8, width: u32, height: u32) -> Result<(
     Ok((width / sw, height / sh))
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 113u32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03FF) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+fn read_u32_bits(reader: &mut BitReader<'_>, bits: u16, little_endian: bool) -> Result<u32, Error> {
+    if little_endian && bits.is_multiple_of(8) && bits > 8 {
+        reader.skip_to_byte_boundary()?;
+        let bytes = usize::from(bits / 8);
+        let mut val = 0u32;
+        for i in 0..bytes {
+            let b = reader.read(8)? as u32;
+            val |= b << (8 * i);
+        }
+        return Ok(val);
+    }
+    let mut val = 0u32;
+    let hi = bits.saturating_sub(16);
+    if hi > 0 {
+        val = u32::from(reader.read(hi)?) << 16;
+    }
+    val |= u32::from(reader.read(bits.min(16))?);
+    Ok(val)
+}
+
 fn read_sample(reader: &mut BitReader<'_>, entry: &Entry) -> Result<u16, Error> {
+    let raw_bits = entry.raw_bit_depth;
     if entry.align_size != 0 {
         reader.skip_to_byte_boundary()?;
-        let pad = usize::from(entry.align_size) * 8 - usize::from(entry.bit_depth);
+        let pad = usize::from(entry.align_size) * 8 - usize::from(raw_bits);
         reader.skip_bits(pad)?;
     }
-    reader.read(entry.bit_depth)
+    let raw = read_u32_bits(reader, raw_bits, entry.little_endian)?;
+    match entry.format {
+        0 => Ok(raw as u16),
+        1 => {
+            // Signed two's-complement -> biased unsigned.
+            let sign_bit = 1u32 << (raw_bits - 1);
+            Ok(((raw ^ sign_bit) & ((1u32 << raw_bits) - 1)) as u16)
+        }
+        2 => {
+            let f = if raw_bits == 16 {
+                f16_to_f32(raw as u16)
+            } else {
+                f32::from_bits(raw)
+            };
+            let norm = if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) };
+            Ok((norm * 65535.0).round() as u16)
+        }
+        _ => Ok(raw as u16),
+    }
 }
 
 fn store(planes: &mut [Option<Plane>; 12], entry: &Entry, x: u32, y: u32, value: u16) {
