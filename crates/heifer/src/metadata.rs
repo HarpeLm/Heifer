@@ -1,9 +1,11 @@
 //! Image metadata: EXIF, XMP, IPTC and ICC profile, plus a minimal EXIF (TIFF) reader for the
 //! most common fields.
 
+use std::io::{Read, Seek, SeekFrom, Write};
+
 use heifer_isobmff::{
-    ContentLightLevel, HeifFile, ItemId, MasteringDisplayColourVolume, MetadataAction,
-    MetadataUpdate,
+    CleanAperture, ContentLightLevel, HeifFile, ItemId, MasteringDisplayColourVolume,
+    MetadataAction, MetadataUpdate, RemuxError, TransformAction,
 };
 
 use crate::Error;
@@ -194,6 +196,8 @@ mod tag {
     pub const GPS_IFD: u16 = 0x8825;
     pub const DATE_TIME_ORIGINAL: u16 = 0x9003;
     pub const MAKER_NOTE: u16 = 0x927C;
+    /// XMP packet, written into IFD0 by some tools (`0x02BC`).
+    pub const XMP: u16 = 0x02BC;
     /// IPTC-NAA block, written into IFD0 by some tools.
     pub const IPTC_NAA: u16 = 0x83BB;
     /// Apple MakerNote tags used to compute the HDR headroom.
@@ -430,6 +434,12 @@ pub struct MetadataPatch<'a> {
     /// (`0x8825`) and scrubs its bytes from the existing EXIF while preserving camera tags and
     /// MakerNotes.
     pub strip_gps: bool,
+    /// Lossless rotation (`irot`) update: `0` (0°), `1` (90° CCW), `2` (180°), `3` (270° CCW).
+    pub rotation: TransformAction<u8>,
+    /// Lossless mirror (`imir`) update: `false` (top-to-bottom), `true` (left-to-right).
+    pub mirror: TransformAction<bool>,
+    /// Lossless clean aperture (`clap`) crop update.
+    pub clean_aperture: TransformAction<CleanAperture>,
 }
 
 impl<'a> MetadataPatch<'a> {
@@ -440,6 +450,9 @@ impl<'a> MetadataPatch<'a> {
             xmp: MetadataAction::Keep,
             iptc: MetadataAction::Keep,
             strip_gps: false,
+            rotation: TransformAction::Keep,
+            mirror: TransformAction::Keep,
+            clean_aperture: TransformAction::Keep,
         }
     }
 
@@ -471,11 +484,46 @@ impl<'a> MetadataPatch<'a> {
         self.strip_gps = strip_gps;
         self
     }
+
+    /// Sets the lossless rotation (`irot`) action.
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: TransformAction<u8>) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Sets the lossless mirror (`imir`) action.
+    #[must_use]
+    pub const fn with_mirror(mut self, mirror: TransformAction<bool>) -> Self {
+        self.mirror = mirror;
+        self
+    }
+
+    /// Sets the lossless clean aperture (`clap`) action.
+    #[must_use]
+    pub const fn with_clean_aperture(
+        mut self,
+        clean_aperture: TransformAction<CleanAperture>,
+    ) -> Self {
+        self.clean_aperture = clean_aperture;
+        self
+    }
 }
 
-/// Removes the `GPSInfo` IFD (`0x8825`) and zeroes its GPS tag values in a raw TIFF/EXIF buffer
-/// while leaving all other IFD0 entries, `ExifIFD`, MakerNotes, and offsets intact.
-pub fn strip_exif_gps(tiff: &[u8]) -> Result<Vec<u8>, Error> {
+fn tiff_type_size(kind: u16) -> usize {
+    match kind {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 0,
+    }
+}
+
+/// Removes the specified IFD0 tags (for example `0x8825` GPSInfo, `0x02BC` XMP, `0x83BB` IPTC)
+/// and zeroes their out-of-line payload bytes in a raw TIFF/EXIF buffer while leaving all other
+/// IFD0 entries, `ExifIFD`, MakerNotes, and offsets intact.
+pub fn strip_exif_tags(tiff: &[u8], tags_to_strip: &[u16]) -> Result<Vec<u8>, Error> {
     let raw = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
     let e = Exif::parse(raw).ok_or(Error::Invalid("invalid EXIF TIFF header"))?;
     let count = e.u16(e.ifd0).ok_or(Error::Invalid("truncated EXIF IFD0"))? as usize;
@@ -483,59 +531,89 @@ pub fn strip_exif_gps(tiff: &[u8]) -> Result<Vec<u8>, Error> {
     if e.ifd0 + ifd0_len > raw.len() {
         return Err(Error::Invalid("truncated EXIF IFD0 table"));
     }
-    let Some(gps_idx) =
-        (0..count.min(1024)).find(|&i| e.u16(e.ifd0 + 2 + 12 * i) == Some(tag::GPS_IFD))
-    else {
+    if tags_to_strip.is_empty() {
         return Ok(raw.to_vec());
-    };
+    }
+
+    let mut indices: Vec<usize> = (0..count.min(1024))
+        .filter(|&i| {
+            e.u16(e.ifd0 + 2 + 12 * i)
+                .is_some_and(|t| tags_to_strip.contains(&t))
+        })
+        .collect();
+    if indices.is_empty() {
+        return Ok(raw.to_vec());
+    }
 
     let mut out = raw.to_vec();
     let ifd0_range = e.ifd0..e.ifd0 + ifd0_len;
-    if let Some(gps_ifd) = e.long(e.ifd0, tag::GPS_IFD).map(|v| v as usize)
-        && gps_ifd >= 8
-        && gps_ifd + 2 <= out.len()
-        && let Some(gps_n) = e.u16(gps_ifd).map(usize::from)
-    {
-        let gps_table_end = (gps_ifd + 2 + gps_n.min(256) * 12 + 4).min(out.len());
-        let overlaps_ifd0 = gps_ifd < ifd0_range.end && gps_table_end > ifd0_range.start;
-        if !overlaps_ifd0 {
-            for i in 0..gps_n.min(256) {
-                let Some(entry) = gps_ifd.checked_add(2 + i * 12) else {
-                    break;
-                };
-                if entry + 12 > out.len() {
-                    break;
+    for &idx in &indices {
+        let entry = e.ifd0 + 2 + idx * 12;
+        let tag_id = e.u16(entry).unwrap_or(0);
+        if tag_id == tag::GPS_IFD
+            && let Some(gps_ifd) = e.long(e.ifd0, tag::GPS_IFD).map(|v| v as usize)
+            && gps_ifd >= 8
+            && gps_ifd + 2 <= out.len()
+            && let Some(gps_n) = e.u16(gps_ifd).map(usize::from)
+        {
+            let gps_table_end = (gps_ifd + 2 + gps_n.min(256) * 12 + 4).min(out.len());
+            let overlaps_ifd0 = gps_ifd < ifd0_range.end && gps_table_end > ifd0_range.start;
+            if !overlaps_ifd0 {
+                for i in 0..gps_n.min(256) {
+                    let Some(ge) = gps_ifd.checked_add(2 + i * 12) else {
+                        break;
+                    };
+                    if ge + 12 > out.len() {
+                        break;
+                    }
+                    let unit = tiff_type_size(e.u16(ge + 2).unwrap_or(0));
+                    let val_count = e.u32(ge + 4).unwrap_or(0) as usize;
+                    let byte_len = val_count.saturating_mul(unit);
+                    if byte_len > 4
+                        && let Some(off) = e.u32(ge + 8).map(|v| v as usize)
+                        && off >= 8
+                        && off + byte_len <= out.len()
+                        && (off >= ifd0_range.end || off + byte_len <= ifd0_range.start)
+                    {
+                        out[off..off + byte_len].fill(0);
+                    }
                 }
-                let kind = e.u16(entry + 2).unwrap_or(0);
-                let val_count = e.u32(entry + 4).unwrap_or(0) as usize;
-                let unit = match kind {
-                    1 | 2 | 6 | 7 => 1usize,
-                    3 | 8 => 2,
-                    4 | 9 | 11 => 4,
-                    5 | 10 | 12 => 8,
-                    _ => 0,
-                };
-                let byte_len = val_count.saturating_mul(unit);
-                if byte_len > 4
-                    && let Some(off) = e.u32(entry + 8).map(|v| v as usize)
-                    && off >= 8
-                    && off + byte_len <= out.len()
-                    && (off >= ifd0_range.end || off + byte_len <= ifd0_range.start)
-                {
-                    out[off..off + byte_len].fill(0);
-                }
+                out[gps_ifd..gps_table_end].fill(0);
             }
-            out[gps_ifd..gps_table_end].fill(0);
+        } else {
+            let unit = tiff_type_size(e.u16(entry + 2).unwrap_or(0));
+            let val_count = e.u32(entry + 4).unwrap_or(0) as usize;
+            let byte_len = val_count.saturating_mul(unit);
+            if byte_len > 4
+                && let Some(off) = e.u32(entry + 8).map(|v| v as usize)
+                && off >= 8
+                && off + byte_len <= out.len()
+                && (off >= ifd0_range.end || off + byte_len <= ifd0_range.start)
+            {
+                out[off..off + byte_len].fill(0);
+            }
         }
     }
 
-    // Remove the GPS_IFD entry from IFD0 in-place without shifting any other TIFF offsets.
-    let entry_start = e.ifd0 + 2 + gps_idx * 12;
-    let tail_start = entry_start + 12;
-    let tail_end = e.ifd0 + ifd0_len;
-    out.copy_within(tail_start..tail_end, entry_start);
-    out[tail_end - 12..tail_end].fill(0);
-    let new_count = (count - 1) as u16;
+    // Remove matched entries from IFD0 in-place without shifting any other TIFF offsets.
+    indices.sort_unstable();
+    let mut kept = 0usize;
+    for i in 0..count.min(1024) {
+        if indices.binary_search(&i).is_ok() {
+            continue;
+        }
+        if kept != i {
+            let src = e.ifd0 + 2 + i * 12;
+            let dst = e.ifd0 + 2 + kept * 12;
+            out.copy_within(src..src + 12, dst);
+        }
+        kept += 1;
+    }
+    let next_ifd_off = e.ifd0 + 2 + count * 12;
+    let new_next_ifd_off = e.ifd0 + 2 + kept * 12;
+    out.copy_within(next_ifd_off..next_ifd_off + 4, new_next_ifd_off);
+    out[new_next_ifd_off + 4..e.ifd0 + ifd0_len].fill(0);
+    let new_count = kept as u16;
     let count_bytes = if e.big_endian {
         new_count.to_be_bytes()
     } else {
@@ -543,6 +621,12 @@ pub fn strip_exif_gps(tiff: &[u8]) -> Result<Vec<u8>, Error> {
     };
     out[e.ifd0..e.ifd0 + 2].copy_from_slice(&count_bytes);
     Ok(out)
+}
+
+/// Removes the `GPSInfo` IFD (`0x8825`) and zeroes its GPS tag values in a raw TIFF/EXIF buffer
+/// while leaving all other IFD0 entries, `ExifIFD`, MakerNotes, and offsets intact.
+pub fn strip_exif_gps(tiff: &[u8]) -> Result<Vec<u8>, Error> {
+    strip_exif_tags(tiff, &[tag::GPS_IFD])
 }
 
 fn encode_heif_exif_block(tiff: &[u8]) -> Result<Vec<u8>, Error> {
@@ -564,18 +648,37 @@ pub fn remux_metadata(bytes: &[u8], patch: &MetadataPatch<'_>) -> Result<Vec<u8>
     remux_item_metadata(bytes, file.primary_id, patch)
 }
 
+fn exif_tags_to_strip(patch: &MetadataPatch<'_>) -> Vec<u16> {
+    let mut tags = Vec::new();
+    if patch.strip_gps {
+        tags.push(tag::GPS_IFD);
+    }
+    if matches!(patch.xmp, MetadataAction::Remove) {
+        tags.push(tag::XMP);
+    }
+    if matches!(patch.iptc, MetadataAction::Remove) {
+        tags.push(tag::IPTC_NAA);
+    }
+    tags
+}
+
 /// Like [`remux_metadata`], targeting a specific image item `id`.
 pub fn remux_item_metadata(
     bytes: &[u8],
     id: ItemId,
     patch: &MetadataPatch<'_>,
 ) -> Result<Vec<u8>, Error> {
+    let tags = exif_tags_to_strip(patch);
     let exif_block = match patch.exif {
-        MetadataAction::Keep if patch.strip_gps => {
+        MetadataAction::Keep if !tags.is_empty() => {
             let file = HeifFile::parse(bytes)?;
             if let Some(existing) = file.exif(id)? {
-                let stripped = strip_exif_gps(&existing)?;
-                Some(encode_heif_exif_block(&stripped)?)
+                let stripped = strip_exif_tags(&existing, &tags)?;
+                if stripped != existing {
+                    Some(encode_heif_exif_block(&stripped)?)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -591,8 +694,153 @@ pub fn remux_item_metadata(
     let update = MetadataUpdate::new()
         .with_exif(exif_action)
         .with_xmp(patch.xmp)
-        .with_iptc(patch.iptc);
+        .with_iptc(patch.iptc)
+        .with_rotation(patch.rotation)
+        .with_mirror(patch.mirror)
+        .with_clean_aperture(patch.clean_aperture);
     Ok(heifer_isobmff::remux_item_metadata(bytes, id, &update)?)
+}
+
+fn read_exif_from_reader<R: Read + Seek>(reader: &mut R) -> Result<Option<Vec<u8>>, RemuxError> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let mut at = 0u64;
+    let mut header_buf = Vec::new();
+    while at < end {
+        reader.seek(SeekFrom::Start(at))?;
+        let mut hdr = [0u8; 16];
+        let n = reader.read(&mut hdr[..8])?;
+        if n == 0 {
+            break;
+        }
+        if n < 8 {
+            return Err(heifer_isobmff::Error::UnexpectedEof.into());
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, hdr_size) = if size32 == 1 {
+            reader.read_exact(&mut hdr[8..16])?;
+            (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
+        } else if size32 == 0 {
+            (end - at, 8u64)
+        } else {
+            (u64::from(size32), 8u64)
+        };
+        if box_size < hdr_size || at + box_size > end {
+            return Err(heifer_isobmff::Error::UnexpectedEof.into());
+        }
+        if &box_type == b"ftyp" || &box_type == b"meta" {
+            let len = usize::try_from(box_size).map_err(|_| heifer_isobmff::Error::InvalidBox {
+                box_type: heifer_isobmff::FourCC(box_type),
+                reason: "header box too large",
+            })?;
+            let start = header_buf.len();
+            header_buf.resize(start + len, 0);
+            header_buf[start..start + hdr_size as usize].copy_from_slice(&hdr[..hdr_size as usize]);
+            reader.read_exact(&mut header_buf[start + hdr_size as usize..])?;
+        }
+        at += box_size;
+    }
+    let file = HeifFile::parse(&header_buf)?;
+    let Some(exif_item) = file
+        .referencing_items(file.primary_id, b"cdsc")
+        .into_iter()
+        .filter_map(|id| file.item(id).ok())
+        .find(|i| i.item_type.0 == *b"Exif")
+    else {
+        return Ok(None);
+    };
+    let Some(loc) = &exif_item.location else {
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    match loc.construction_method {
+        heifer_isobmff::boxes::ConstructionMethod::Idat => {
+            let bytes = file.exif(file.primary_id)?;
+            return Ok(bytes);
+        }
+        heifer_isobmff::boxes::ConstructionMethod::File => {
+            for ext in &loc.extents {
+                let len =
+                    usize::try_from(ext.length).map_err(|_| heifer_isobmff::Error::InvalidBox {
+                        box_type: heifer_isobmff::FourCC(*b"iloc"),
+                        reason: "EXIF extent too large",
+                    })?;
+                let start = raw.len();
+                raw.resize(start + len, 0);
+                reader.seek(SeekFrom::Start(ext.offset))?;
+                reader.read_exact(&mut raw[start..])?;
+            }
+        }
+        heifer_isobmff::boxes::ConstructionMethod::Item | _ => return Ok(None),
+    }
+    if raw.len() < 4 {
+        return Ok(None);
+    }
+    let offset = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if 4 + offset > raw.len() {
+        return Ok(None);
+    }
+    Ok(Some(raw[4 + offset..].to_vec()))
+}
+
+/// Streaming variant of [`remux_metadata`] that reads top-level headers (`ftyp`, `meta`, `moov`)
+/// and copies `mdat` payloads in 64 KiB chunks from `reader` to `writer` without buffering the
+/// entire file in memory.
+pub fn remux_metadata_reader<R: Read + Seek, W: Write>(
+    mut reader: R,
+    writer: W,
+    patch: &MetadataPatch<'_>,
+) -> Result<(), RemuxError> {
+    let tags = exif_tags_to_strip(patch);
+    let exif_block =
+        match patch.exif {
+            MetadataAction::Keep if !tags.is_empty() => {
+                if let Some(existing) = read_exif_from_reader(&mut reader)? {
+                    let stripped = strip_exif_tags(&existing, &tags).map_err(|e| {
+                        heifer_isobmff::Error::InvalidBox {
+                            box_type: heifer_isobmff::FourCC(*b"Exif"),
+                            reason: match e {
+                                Error::Invalid(s) => s,
+                                _ => "invalid EXIF",
+                            },
+                        }
+                    })?;
+                    if stripped != existing {
+                        Some(encode_heif_exif_block(&stripped).map_err(|_| {
+                            heifer_isobmff::Error::InvalidBox {
+                                box_type: heifer_isobmff::FourCC(*b"Exif"),
+                                reason: "invalid EXIF TIFF header",
+                            }
+                        })?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            MetadataAction::Replace(tiff) => Some(encode_heif_exif_block(tiff).map_err(|_| {
+                heifer_isobmff::Error::InvalidBox {
+                    box_type: heifer_isobmff::FourCC(*b"Exif"),
+                    reason: "invalid EXIF TIFF header",
+                }
+            })?),
+            MetadataAction::Keep | MetadataAction::Remove => None,
+        };
+    let exif_action = match (patch.exif, exif_block.as_deref()) {
+        (MetadataAction::Remove, _) => MetadataAction::Remove,
+        (_, Some(block)) => MetadataAction::Replace(block),
+        (_, None) => MetadataAction::Keep,
+    };
+    reader.seek(SeekFrom::Start(0))?;
+    let update = MetadataUpdate::new()
+        .with_exif(exif_action)
+        .with_xmp(patch.xmp)
+        .with_iptc(patch.iptc)
+        .with_rotation(patch.rotation)
+        .with_mirror(patch.mirror)
+        .with_clean_aperture(patch.clean_aperture);
+    heifer_isobmff::remux_metadata_reader(reader, writer, &update)
 }
 
 #[cfg(test)]
@@ -679,5 +927,85 @@ mod tests {
         for len in 0..=exif.len() {
             assert_eq!(exif_upright(&exif[..len]), exif[..len]);
         }
+    }
+
+    #[test]
+    fn strip_exif_tags_removes_iptc_and_xmp() {
+        let iim = [0x1C, 2, 25, 0, 3, b'a', b'b', b'c'];
+        let xmp = b"<x:xmpmeta/>";
+        // Little-endian TIFF with 3 IFD0 entries: Make (out of line), XMP (0x02BC), IPTC (0x83BB).
+        // IFD0 at 8: 2 + 3*12 + 4 = 42 bytes (ends at 50).
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&3u16.to_le_bytes());
+        // 0x010F Make at offset 50
+        t.extend_from_slice(&tag::MAKE.to_le_bytes());
+        t.extend_from_slice(&2u16.to_le_bytes());
+        t.extend_from_slice(&6u32.to_le_bytes());
+        t.extend_from_slice(&50u32.to_le_bytes());
+        // 0x02BC XMP at offset 56
+        t.extend_from_slice(&tag::XMP.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&(xmp.len() as u32).to_le_bytes());
+        t.extend_from_slice(&56u32.to_le_bytes());
+        // 0x83BB IPTC at offset 56 + xmp.len()
+        t.extend_from_slice(&tag::IPTC_NAA.to_le_bytes());
+        t.extend_from_slice(&7u16.to_le_bytes());
+        t.extend_from_slice(&(iim.len() as u32).to_le_bytes());
+        t.extend_from_slice(&((56 + xmp.len()) as u32).to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(b"Canon\0");
+        t.extend_from_slice(xmp);
+        t.extend_from_slice(&iim);
+
+        let stripped = strip_exif_tags(&t, &[tag::XMP, tag::IPTC_NAA]).unwrap();
+        let e = Exif::parse(&stripped).unwrap();
+        assert_eq!(e.make(), Some("Canon"));
+        assert!(e.iptc().is_none());
+        assert_eq!(e.u16(e.ifd0), Some(1));
+        assert!(!stripped.windows(xmp.len()).any(|w| w == xmp));
+        assert!(!stripped.windows(iim.len()).any(|w| w == iim));
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn remux_transforms_and_reader_work() {
+        let pixels = vec![128u8; 4 * 4 * 3];
+        let encoded = crate::encode_rgb8(4, 4, &pixels, &crate::EncodeOptions::default()).unwrap();
+        let patch = MetadataPatch::new()
+            .with_rotation(TransformAction::Set(1))
+            .with_mirror(TransformAction::Set(true))
+            .with_clean_aperture(TransformAction::Set(CleanAperture {
+                width: (2, 1),
+                height: (2, 1),
+                horiz_offset: (0, 1),
+                vert_offset: (0, 1),
+            }));
+        let remuxed = remux_metadata(&encoded, &patch).unwrap();
+        let mut streamed = Vec::new();
+        remux_metadata_reader(std::io::Cursor::new(&encoded), &mut streamed, &patch).unwrap();
+        assert_eq!(remuxed, streamed);
+        let file = HeifFile::parse(&remuxed).unwrap();
+        let mut has_rot = false;
+        let mut has_mir = false;
+        let mut has_clap = false;
+        for p in file.item_properties(file.primary_id).unwrap() {
+            match p {
+                heifer_isobmff::boxes::Property::Rotation(r) => {
+                    assert_eq!(*r, 1);
+                    has_rot = true;
+                }
+                heifer_isobmff::boxes::Property::Mirror(m) => {
+                    assert!(*m);
+                    has_mir = true;
+                }
+                heifer_isobmff::boxes::Property::CleanAperture { width, .. } => {
+                    assert_eq!(*width, (2, 1));
+                    has_clap = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(has_rot && has_mir && has_clap);
     }
 }
