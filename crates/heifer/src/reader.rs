@@ -1288,40 +1288,40 @@ mod tests {
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
+    #[cfg(feature = "encoder")]
     #[test]
     fn sequence_and_hdr_readers_match_in_memory() {
-        let mut seq_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        seq_path.push("../../tests/fixtures/real/heif_other__spatial_photo.heic");
-        // Verify HDR reader + HDR region reader on a real photo.
+        // Verify HDR reader + HDR region reader on a real photo when fixtures are present.
         let pug_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/real/heif_other__pug.heic");
-        let pug_bytes = std::fs::read(&pug_path).unwrap();
-        let hdr_mem = crate::decode_hdr(&pug_bytes).unwrap();
-        let hdr_rdr = decode_hdr_reader(std::io::Cursor::new(&pug_bytes)).unwrap();
-        assert_eq!(hdr_mem.width, hdr_rdr.width);
-        assert_eq!(hdr_mem.height, hdr_rdr.height);
-        assert_eq!(hdr_mem.data, hdr_rdr.data);
+        if let Ok(pug_bytes) = std::fs::read(&pug_path) {
+            let hdr_mem = crate::decode_hdr(&pug_bytes).unwrap();
+            let hdr_rdr = decode_hdr_reader(std::io::Cursor::new(&pug_bytes)).unwrap();
+            assert_eq!(hdr_mem.width, hdr_rdr.width);
+            assert_eq!(hdr_mem.height, hdr_rdr.height);
+            assert_eq!(hdr_mem.data, hdr_rdr.data);
 
-        let region = Region::new(16, 16, 64, 48);
-        let hdr_reg_mem = crate::decode_hdr_region(&pug_bytes, region).unwrap();
-        let hdr_reg_rdr =
-            decode_hdr_reader_region(std::io::Cursor::new(&pug_bytes), region).unwrap();
-        assert_eq!(hdr_reg_mem.width, 64);
-        assert_eq!(hdr_reg_mem.height, 48);
-        assert_eq!(hdr_reg_mem.data, hdr_reg_rdr.data);
+            let region = Region::new(16, 16, 64, 48);
+            let hdr_reg_mem = crate::decode_hdr_region(&pug_bytes, region).unwrap();
+            let hdr_reg_rdr =
+                decode_hdr_reader_region(std::io::Cursor::new(&pug_bytes), region).unwrap();
+            assert_eq!(hdr_reg_mem.width, 64);
+            assert_eq!(hdr_reg_mem.height, 48);
+            assert_eq!(hdr_reg_mem.data, hdr_reg_rdr.data);
 
-        // Verify DecodeControl cancellation on decode_hdr_with_control.
-        let ctl = DecodeControl::new();
-        ctl.cancel();
-        assert!(matches!(
-            crate::decode_hdr_with_control(
-                &pug_bytes,
-                &Options::default(),
-                APPLE_MAX_HEADROOM,
-                &ctl
-            ),
-            Err(Error::Cancelled)
-        ));
+            // Verify DecodeControl cancellation on decode_hdr_with_control.
+            let ctl = DecodeControl::new();
+            ctl.cancel();
+            assert!(matches!(
+                crate::decode_hdr_with_control(
+                    &pug_bytes,
+                    &Options::default(),
+                    APPLE_MAX_HEADROOM,
+                    &ctl
+                ),
+                Err(Error::Cancelled)
+            ));
+        }
 
         // Verify streaming sequence reader on a generated .heics sequence.
         let mut pixels = vec![0u8; 32 * 32 * 4];
@@ -1371,6 +1371,5 @@ mod tests {
         }
         let f1 = decode_sequence_reader_frame(std::io::Cursor::new(&seq_bytes), 1).unwrap();
         assert_eq!(f1.data, frames_mem[1].data);
-        let _ = seq_path;
     }
 }
