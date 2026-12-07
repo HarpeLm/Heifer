@@ -341,6 +341,212 @@ def bench_libheif(image, threads):
                        "bd_rate": bd, "bd_rate_ssim": bd_ssim}}
 
 
+def bench_avif(images, threads):
+    """AVIF still & .avis sequence benchmarks against avifenc/avifdec, dav1d, ravif, SvtAv1EncApp."""
+    tools = {
+        "avifenc": shutil.which("avifenc"),
+        "avifdec": shutil.which("avifdec"),
+        "dav1d": shutil.which("dav1d"),
+        "ravif": shutil.which("ravif"),
+        "rav1e": shutil.which("rav1e"),
+        "svt": shutil.which("SvtAv1EncApp"),
+    }
+    if not any(tools.values()):
+        return None
+    out = os.path.join(WORK, "avif")
+    os.makedirs(out, exist_ok=True)
+    versions_info = {}
+    if tools["avifenc"]:
+        versions_info["libavif"] = tool_version(["avifenc", "--version"], r"Version:\s*([^\s]+)")
+        versions_info["aom"] = tool_version(["avifenc", "--version"], r"aom \[enc/dec\]:([^)\s]+)")
+    if tools["dav1d"]:
+        versions_info["dav1d"] = tool_version(["dav1d", "--version"], r"(\d+\.\d+\.\d+)")
+    if tools["ravif"]:
+        versions_info["ravif"] = tool_version(["ravif", "--version"], r"(\d+\.\d+\.\d+)")
+    if tools["svt"]:
+        versions_info["svt-av1"] = tool_version(["SvtAv1EncApp", "--version"], r"v(\d+\.\d+\.\d+)")
+
+    # 1. Still AVIF decode across test images.
+    decode_rows = []
+    for src in images:
+        name = os.path.splitext(os.path.basename(src))[0]
+        avif = os.path.join(out, f"{name}_ref.avif")
+        if tools["avifenc"]:
+            run(["avifenc", "-s", "6", "-q", "80", src, avif], check=True)
+        else:
+            run([HEIFER_CLI, src, avif, "-q", "80", "-f"], check=True)
+        heifer_png = os.path.join(out, f"{name}_heifer_dec.png")
+        heifer_ms = median_time([HEIFER_CLI, avif, heifer_png, "-f"], heifer_png)
+        avifdec_ms = None
+        avifdec_psnr = None
+        if tools["avifdec"]:
+            ad_png = os.path.join(out, f"{name}_avifdec.png")
+            avifdec_ms = median_time(["avifdec", avif, ad_png], ad_png)
+            if os.path.exists(ad_png):
+                avifdec_psnr = rgb_psnr(src, ad_png)
+        dav1d_ms = None
+        if tools["dav1d"]:
+            ivf = os.path.join(out, f"{name}_ref.ivf")
+            if run(["ffmpeg", "-loglevel", "error", "-y", "-i", avif, "-c:v", "copy", "-f", "ivf", ivf]).returncode == 0:
+                dav1d_ms = median_time(["dav1d", "-i", ivf, "-o", "/dev/null", "--threads", str(threads), "-q"])
+        heifer_psnr = rgb_psnr(src, heifer_png) if os.path.exists(heifer_png) else None
+        print(f"avif decode {name:10} heifer {fmt_ms(heifer_ms)}, avifdec {fmt_ms(avifdec_ms)}, dav1d {fmt_ms(dav1d_ms)}")
+        decode_rows.append({
+            "label": name,
+            "size": os.path.getsize(avif),
+            "heifer_ms": heifer_ms,
+            "avifdec_ms": avifdec_ms,
+            "dav1d_ms": dav1d_ms,
+            "heifer_psnr": heifer_psnr,
+            "avifdec_psnr": avifdec_psnr,
+        })
+
+    # 2. Still AVIF encode on photo.png (1920x1080).
+    photo = images[0]
+    probe = run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", photo])
+    img_w, img_h = map(int, probe.stdout.strip().split(","))
+    enc_dir = os.path.join(out, "encode")
+    os.makedirs(enc_dir, exist_ok=True)
+
+    def eval_avif_point(tag, q, avif_path, ms):
+        if ms is None or not os.path.exists(avif_path):
+            return None
+        png = avif_path + ".png"
+        if os.path.exists(png):
+            os.remove(png)
+        run([HEIFER_CLI, avif_path, png, "-f"])
+        size = os.path.getsize(avif_path)
+        return {
+            "q": q,
+            "size": size,
+            "bpp": size * 8 / (img_w * img_h),
+            "psnr": rgb_psnr(photo, png) if os.path.exists(png) else None,
+            "ssim": rgb_ssim(photo, png) if os.path.exists(png) else None,
+            "ms": ms,
+        }
+
+    encode_series = {}
+    for preset in ("medium", "fast"):
+        pts = []
+        for q in (40, 60, 75, 85, 95):
+            p_out = os.path.join(enc_dir, f"heifer_{preset}_q{q}.avif")
+            ms = median_time([HEIFER_CLI, photo, p_out, "-q", str(q), "--speed", preset, "-f"], p_out, 3)
+            if pt := eval_avif_point(f"heifer-{preset}", q, p_out, ms):
+                pts.append(pt)
+        encode_series[f"heifer-{preset}"] = pts
+
+    if tools["avifenc"]:
+        pts = []
+        for q in (30, 45, 60, 75, 90):
+            p_out = os.path.join(enc_dir, f"avifenc_q{q}.avif")
+            ms = median_time(["avifenc", "-s", "6", "-q", str(q), photo, p_out], p_out, 3)
+            if pt := eval_avif_point("avifenc", q, p_out, ms):
+                pts.append(pt)
+        encode_series["avifenc (aom s6)"] = pts
+
+    if tools["ravif"]:
+        pts = []
+        for q in (40, 60, 75, 85, 95):
+            p_out = os.path.join(enc_dir, f"ravif_q{q}.avif")
+            ms = median_time(["ravif", "-s", "6", "-q", str(q), "-o", p_out, photo], p_out, 3)
+            if pt := eval_avif_point("ravif", q, p_out, ms):
+                pts.append(pt)
+        encode_series["ravif (rav1e s6)"] = pts
+
+    if tools["svt"]:
+        y4m = os.path.join(enc_dir, "photo.y4m")
+        run(["ffmpeg", "-loglevel", "error", "-y", "-i", photo, "-pix_fmt", "yuv420p", y4m], check=True)
+        pts = []
+        for crf in (24, 30, 36, 42, 48):
+            ivf = os.path.join(enc_dir, f"svt_crf{crf}.ivf")
+            ms = median_time(["SvtAv1EncApp", "-i", y4m, "--preset", "6", "--crf", str(crf), "-b", ivf], ivf, 3)
+            if ms is not None and os.path.exists(ivf):
+                png = ivf + ".png"
+                run(["ffmpeg", "-loglevel", "error", "-y", "-i", ivf, png], check=True)
+                size = os.path.getsize(ivf)
+                pts.append({
+                    "q": f"crf {crf}",
+                    "size": size,
+                    "bpp": size * 8 / (img_w * img_h),
+                    "psnr": rgb_psnr(photo, png) if os.path.exists(png) else None,
+                    "ssim": rgb_ssim(photo, png) if os.path.exists(png) else None,
+                    "ms": ms,
+                })
+        encode_series["svt-av1 (p6, ivf)"] = pts
+
+    ref_pts = encode_series["heifer-medium"]
+    ref_psnr = [(p["size"], p["psnr"]) for p in ref_pts if p["psnr"] is not None]
+    ref_ssim = [(p["size"], ssim_db(p["ssim"])) for p in ref_pts if p["ssim"] is not None]
+    encode_summary = []
+    for name, pts in encode_series.items():
+        if name == "heifer-medium":
+            bd_p = bd_s = None
+        else:
+            bd_p = bd_rate(ref_psnr, [(p["size"], p["psnr"]) for p in pts if p["psnr"] is not None]) if len(pts) >= 3 else None
+            bd_s = bd_rate(ref_ssim, [(p["size"], ssim_db(p["ssim"])) for p in pts if p["ssim"] is not None]) if len(pts) >= 3 else None
+        avg_ms = statistics.mean([p["ms"] for p in pts]) if pts else None
+        encode_summary.append({"name": name, "bd_psnr": bd_p, "bd_ssim": bd_s, "avg_ms": avg_ms, "points": pts})
+        print(f"avif encode {name:18} avg {fmt_ms(avg_ms)} BD-PSNR={bd_p} BD-SSIM={bd_s}")
+
+    # 3. .avis sequence encode & decode (10 frames 640x360 panning crop from photo.png).
+    seq_dir = os.path.join(out, "seq")
+    os.makedirs(seq_dir, exist_ok=True)
+    seq_frames = []
+    for i in range(10):
+        fp = os.path.join(seq_dir, f"f_{i:02d}.png")
+        if not os.path.exists(fp):
+            run(["ffmpeg", "-loglevel", "error", "-y", "-i", photo,
+                 "-vf", f"crop=640:360:{i * 8}:{i * 4}", fp], check=True)
+        seq_frames.append(fp)
+
+    avis_rows = []
+    h_avis = os.path.join(seq_dir, "heifer.avis")
+    h_enc_ms = median_time([HEIFER_CLI, *seq_frames, h_avis, "-q", "60", "--speed", "medium", "--fps", "25", "-f"], h_avis, 3)
+    h_dec_dir = os.path.join(seq_dir, "heifer_dec")
+    os.makedirs(h_dec_dir, exist_ok=True)
+    h_dec_png = os.path.join(h_dec_dir, "out.png")
+    h_dec_ms = median_time([HEIFER_CLI, h_avis, "--frames", h_dec_png, "-f"], None, 3)
+    h_seq_psnrs = [rgb_psnr(seq_frames[i], os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))
+                   for i in range(len(seq_frames))
+                   if os.path.exists(os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))]
+    avis_rows.append({
+        "name": "heifer (medium)",
+        "size": os.path.getsize(h_avis) if os.path.exists(h_avis) else None,
+        "enc_ms": h_enc_ms,
+        "dec_ms": h_dec_ms,
+        "psnr": statistics.mean(h_seq_psnrs) if h_seq_psnrs else None,
+    })
+
+    if tools["avifenc"]:
+        a_avis = os.path.join(seq_dir, "avifenc.avis")
+        a_enc_ms = median_time(["avifenc", "-s", "6", "-q", "60", "--fps", "25", *seq_frames, a_avis], a_avis, 3)
+        a_dec_ms = None
+        if os.path.exists(a_avis):
+            a_dec_dir = os.path.join(seq_dir, "avif_dec")
+            os.makedirs(a_dec_dir, exist_ok=True)
+            a_dec_ms = median_time([HEIFER_CLI, a_avis, "--frames", os.path.join(a_dec_dir, "out.png"), "-f"], None, 3)
+            a_seq_psnrs = [rgb_psnr(seq_frames[i], os.path.join(a_dec_dir, f"out-{i + 1:03d}.png"))
+                           for i in range(len(seq_frames))
+                           if os.path.exists(os.path.join(a_dec_dir, f"out-{i + 1:03d}.png"))]
+        else:
+            a_seq_psnrs = []
+        avis_rows.append({
+            "name": "avifenc (aom s6)",
+            "size": os.path.getsize(a_avis) if os.path.exists(a_avis) else None,
+            "enc_ms": a_enc_ms,
+            "dec_ms": a_dec_ms,
+            "psnr": statistics.mean(a_seq_psnrs) if a_seq_psnrs else None,
+        })
+
+    return {
+        "versions": versions_info,
+        "decode": decode_rows,
+        "encode_image": os.path.basename(photo),
+        "encode": encode_summary,
+        "avis": avis_rows,
+    }
+
+
 def machine():
     chip = run(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.strip()
     p = run(["sysctl", "-n", "hw.perflevel0.physicalcpu"]).stdout.strip()
@@ -354,7 +560,7 @@ def fmt_ms(v):
 
 
 def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc, threads, n_files,
-          libheif=None):
+          libheif=None, avif=None):
     L = []
     L.append("# Benchmarks\n")
     L.append(f"heifer {heifer_version} against the other HEIC decoders and encoders, measured "
@@ -476,6 +682,41 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
             bigger = "larger" if enc["bd_rate_ssim"] >= 0 else "smaller"
             L.append(f"At equal SSIM, libheif's files are {abs(enc['bd_rate_ssim']):.1f}% {bigger} than "
                      "heifer's (Bjøntegaard, size difference at matched SSIM).\n")
+    if avif:
+        av = avif["versions"]
+        L.append("## AVIF & `.avis` sequences\n")
+        if av:
+            L.append("Tools detected: " + ", ".join(f"`{k}` {v}" for k, v in av.items()) + ".\n")
+        L.append("### Still AVIF decoding\n")
+        L.append("Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` decodes the raw AV1 IVF stream to `/dev/null`.\n")
+        L.append("| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | PSNR `heifer` | PSNR `avifdec` |")
+        L.append("|---|---|---|---|---|---|---|")
+        for r in avif["decode"]:
+            ps = lambda p: f"{p:.1f} dB" if p is not None else "—"
+            L.append(f"| `{r['label']}` | {r['size'] / 1000:.0f} KB | {fmt_ms(r['heifer_ms'])} | "
+                     f"{fmt_ms(r['avifdec_ms'])} | {fmt_ms(r['dav1d_ms'])} | {ps(r['heifer_psnr'])} | {ps(r['avifdec_psnr'])} |")
+        L.append("")
+        L.append(f"### Still AVIF encoding (`{avif['encode_image']}`)\n")
+        L.append("BD-rate against `heifer-medium` (negative: smaller files at equal quality), median of 3 runs per point.\n")
+        L.append("| Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |")
+        L.append("|---|---|---|---|")
+        for e in avif["encode"]:
+            if e["name"] == "heifer-medium":
+                bp = bs = "reference"
+            else:
+                bp = f"{e['bd_psnr']:+.1f}%" if e["bd_psnr"] is not None else "no overlap"
+                bs = f"{e['bd_ssim']:+.1f}%" if e["bd_ssim"] is not None else "no overlap"
+            L.append(f"| `{e['name']}` | {bp} | {bs} | {fmt_ms(e['avg_ms'])} |")
+        L.append("")
+        if avif.get("avis"):
+            L.append("### `.avis` animated sequence (10 frames, 640×360, q=60)\n")
+            L.append("| Encoder | Size | Encode time | `heifer` decode | Mean PSNR |")
+            L.append("|---|---|---|---|---|")
+            for r in avif["avis"]:
+                sz = f"{r['size'] / 1000:.1f} KB" if r.get("size") else "—"
+                ps = f"{r['psnr']:.1f} dB" if r.get("psnr") is not None else "—"
+                L.append(f"| `{r['name']}` | {sz} | {fmt_ms(r['enc_ms'])} | {fmt_ms(r['dec_ms'])} | {ps} |")
+            L.append("")
     path = os.path.join(ROOT, "docs/BENCHMARKS.md")
     open(path, "w").write("\n".join(L))
     return path
@@ -489,7 +730,19 @@ def main():
         machine_desc, threads = machine()
         heifer_version, vers, ffmpeg_version = versions()
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif")))
+        return
+    if sys.argv[1:] == ["--avif-only"]:
+        build()
+        decode_set, encode_set = prepare()
+        machine_desc, threads = machine()
+        heifer_version, vers, ffmpeg_version = versions()
+        res_path = os.path.join(WORK, "results.json")
+        r = json.load(open(res_path)) if os.path.exists(res_path) else {}
+        r["avif"] = bench_avif(encode_set, threads)
+        json.dump(r, open(res_path, "w"), indent=1, default=str)
+        print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif")))
         return
     build()
     decode_set, encode_set = prepare()
@@ -498,11 +751,12 @@ def main():
     encode = bench_encode(encode_set)
     x265 = bench_x265(encode_set[0])
     libheif = bench_libheif(encode_set[2], threads)
+    avif = bench_avif(encode_set, threads)
     heifer_version, vers, ffmpeg_version = versions()
-    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif},
+    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif, "avif": avif},
               open(os.path.join(WORK, "results.json"), "w"), indent=1, default=str)
     print(write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc,
-                threads, len(decode_set), libheif))
+                threads, len(decode_set), libheif, avif))
 
 
 if __name__ == "__main__":
