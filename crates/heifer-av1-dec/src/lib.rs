@@ -34,7 +34,7 @@ pub mod spec_tables;
 #[doc(hidden)]
 pub mod transform;
 
-pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame};
+pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame, decode_frames};
 #[doc(hidden)]
 pub use frame::{FrameHeader, FrameType};
 #[doc(hidden)]
