@@ -82,7 +82,7 @@ pub struct ItemInfo {
     pub hidden: bool,
 }
 
-/// `iinf`: parses all `infe` entries. Only `infe` versions 2 and 3 are supported (required by HEIF).
+/// `iinf`: parses all `infe` entries (versions 0, 1, 2, and 3).
 pub fn parse_item_infos(content: &[u8]) -> Result<Vec<ItemInfo>, Error> {
     let mut r = Reader::new(content);
     let (version, _) = r.full_box()?;
@@ -105,10 +105,32 @@ pub fn parse_item_infos(content: &[u8]) -> Result<Vec<ItemInfo>, Error> {
 fn parse_item_info_entry(content: &[u8]) -> Result<ItemInfo, Error> {
     let mut r = Reader::new(content);
     let (version, flags) = r.full_box()?;
+    if version < 2 {
+        let id = u32::from(r.u16()?);
+        r.u16()?; // item_protection_index
+        let name = r.cstring();
+        let content_type_str = r.cstring();
+        let _content_encoding = r.cstring();
+        let item_type = if !content_type_str.is_empty() {
+            FourCC(*b"mime")
+        } else if name.eq_ignore_ascii_case("exif") {
+            FourCC(*b"Exif")
+        } else {
+            FourCC(*b"data")
+        };
+        let content_type = (!content_type_str.is_empty()).then_some(content_type_str);
+        return Ok(ItemInfo {
+            id,
+            item_type,
+            name,
+            content_type,
+            hidden: flags & 1 != 0,
+        });
+    }
     let id = match version {
         2 => u32::from(r.u16()?),
         3 => r.u32()?,
-        _ => return Err(Error::Unimplemented("infe version < 2")),
+        _ => return Err(Error::Unimplemented("infe version > 3")),
     };
     r.u16()?; // item_protection_index
     let item_type = r.fourcc()?;
@@ -1379,5 +1401,36 @@ mod tests {
             Property::MasteringDisplayColourVolume(mdcv)
         );
         assert!(Property::parse(FourCC(*b"mdcv"), &bytes[..23]).is_err());
+    }
+
+    #[test]
+    fn infe_v0_and_v1_parse() {
+        let v0 = [
+            0, 0, 0, 0, // version=0, flags=0
+            0, 7, // item_id = 7
+            0, 0, // item_protection_index = 0
+            b'X', b'M', b'P', 0, // name
+            b'a', b'p', b'p', b'l', b'i', b'c', b'a', b't', b'i', b'o', b'n', b'/', b'r', b'd',
+            b'f', b'+', b'x', b'm', b'l', 0, // content_type
+            0, // content_encoding
+        ];
+        let info = parse_item_info_entry(&v0).unwrap();
+        assert_eq!(info.id, 7);
+        assert_eq!(info.item_type, FourCC(*b"mime"));
+        assert_eq!(info.content_type.as_deref(), Some("application/rdf+xml"));
+
+        let v1 = [
+            1, 0, 0, 1, // version=1, flags=1 (hidden)
+            0, 9, // item_id = 9
+            0, 0, // protection
+            b'E', b'x', b'i', b'f', 0, // name
+            0, // content_type
+            0, // content_encoding
+            b'f', b'd', b'e', b'l', // v1 extension_type
+        ];
+        let info1 = parse_item_info_entry(&v1).unwrap();
+        assert_eq!(info1.id, 9);
+        assert_eq!(info1.item_type, FourCC(*b"Exif"));
+        assert!(info1.hidden);
     }
 }
