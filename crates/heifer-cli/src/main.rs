@@ -2195,30 +2195,38 @@ mod tests {
         assert!(parse("a.heic b.png --tone-map unknown").is_err());
         assert!(parse("a.heic b.png --color-space cmyk").is_err());
 
-        // End-to-end remux --strip-gps on a real fixture.
-        let exif_fixture = fixture("real/heif_other__L_exif_xmp_iptc.heic");
+        // End-to-end remux --strip-gps / --strip-xmp / --strip-iptc on a generated HEIC.
+        let src_img = heifer::Image::filled(128, 128, 8, [160, 120, 80, 255]);
+        let meta = heifer::Metadata::new()
+            .with_xmp(b"<x:xmpmeta/>".to_vec())
+            .with_iptc(b"\x1c\x02\x19\x00\x04test".to_vec());
+        let synth_bytes =
+            heifer::encode_with_metadata(&src_img, &meta, &heifer::EncodeOptions::default())
+                .unwrap();
+        let synth_in = dir.join("synth.heic");
+        std::fs::write(&synth_in, &synth_bytes).unwrap();
+
         let remux_out = dir.join("stripped.heic");
-        remux_file(&exif_fixture, &remux_out, &remux_args).unwrap();
+        remux_file(&synth_in, &remux_out, &remux_args).unwrap();
         let remux_meta = heifer::read_metadata(&std::fs::read(&remux_out).unwrap()).unwrap();
         assert!(remux_meta.xmp.is_none());
         assert!(remux_meta.iptc.is_none());
 
-        // End-to-end --region on a grid fixture.
-        let grid_fixture = fixture("real/heif_other__pug.heic");
+        // End-to-end --region on the generated HEIC.
         let roi_out = dir.join("roi.png");
-        let roi_args = parse("pug.heic roi.png --region 16,16,64,48")
+        let roi_args = parse("synth.heic roi.png --region 16,16,64,48")
             .unwrap()
             .unwrap();
-        convert(&grid_fixture, &roi_out, &roi_args).unwrap();
+        convert(&synth_in, &roi_out, &roi_args).unwrap();
         let roi_img = image::open(&roi_out).unwrap();
         assert_eq!((roi_img.width(), roi_img.height()), (64, 48));
 
         // End-to-end --color-space display-p3 and --tone-map reinhard.
         let p3_out = dir.join("p3.png");
-        let p3_args = parse("pug.heic p3.png --color-space display-p3 --tone-map reinhard")
+        let p3_args = parse("synth.heic p3.png --color-space display-p3 --tone-map reinhard")
             .unwrap()
             .unwrap();
-        convert(&grid_fixture, &p3_out, &p3_args).unwrap();
+        convert(&synth_in, &p3_out, &p3_args).unwrap();
         assert!(p3_out.exists());
 
         // End-to-end --frame 1 on a generated .heics sequence.
