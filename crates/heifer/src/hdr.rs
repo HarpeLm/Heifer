@@ -28,7 +28,10 @@ pub(crate) use iso21496::payload as tmap_payload;
 use heifer_isobmff::HeifFile;
 use heifer_isobmff::boxes::Property;
 
-use crate::{Error, Exif, Options, decode_item_with};
+use crate::{
+    DecodeControl, Error, Exif, Options, Region, decode_item_controlled, decode_item_with,
+    decode_region_item, item_info,
+};
 
 /// Auxiliary type of Apple HDR gain maps.
 pub const APPLE_GAIN_MAP: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
@@ -472,15 +475,91 @@ pub fn decode_hdr_with_options(
     max_headroom: f32,
 ) -> Result<HdrImage, Error> {
     let file = HeifFile::parse(bytes)?;
-    if let Some(hdr) = iso21496::decode(&file, options, max_headroom)? {
+    decode_hdr_from_file(&file, options, max_headroom, None, None)
+}
+
+/// Like [`decode_hdr_with_options`], with a [`DecodeControl`] for cancellation and progress.
+pub fn decode_hdr_with_control(
+    bytes: &[u8],
+    options: &Options,
+    max_headroom: f32,
+    control: &DecodeControl,
+) -> Result<HdrImage, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_hdr_from_file(&file, options, max_headroom, None, Some(control))
+}
+
+/// Like [`decode_hdr`], decoding only `region` from the base image and sampling any gain map
+/// over the matching area.
+pub fn decode_hdr_region(bytes: &[u8], region: Region) -> Result<HdrImage, Error> {
+    decode_hdr_region_with_options(bytes, region, &Options::default(), APPLE_MAX_HEADROOM)
+}
+
+/// Like [`decode_hdr_region`], with decoding options and a headroom limit.
+pub fn decode_hdr_region_with_options(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+    max_headroom: f32,
+) -> Result<HdrImage, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_hdr_from_file(&file, options, max_headroom, Some(region), None)
+}
+
+/// Like [`decode_hdr_region_with_options`], with a [`DecodeControl`] for cancellation and
+/// progress.
+pub fn decode_hdr_region_with_control(
+    bytes: &[u8],
+    region: Region,
+    options: &Options,
+    max_headroom: f32,
+    control: &DecodeControl,
+) -> Result<HdrImage, Error> {
+    control.check()?;
+    let file = HeifFile::parse(bytes)?;
+    decode_hdr_from_file(&file, options, max_headroom, Some(region), Some(control))
+}
+
+pub(crate) fn tmap_item_ids(file: &HeifFile<'_>) -> Vec<heifer_isobmff::ItemId> {
+    iso21496::item_ids(file)
+}
+
+pub(crate) fn decode_hdr_from_file(
+    file: &HeifFile<'_>,
+    options: &Options,
+    max_headroom: f32,
+    region: Option<Region>,
+    control: Option<&DecodeControl>,
+) -> Result<HdrImage, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    if let Some(hdr) = iso21496::decode_controlled(file, options, max_headroom, region, control)? {
         return Ok(hdr);
     }
-    let transfer = Transfer::from_nclx(crate::nclx(&file, file.primary_id)?.map(|(_, t)| t));
-    let sdr = decode_item_with::<u16>(&file, file.primary_id, 0, options)?;
+    let transfer = Transfer::from_nclx(crate::nclx(file, file.primary_id)?.map(|(_, t)| t));
+    let full_size = if region.is_some() {
+        let info = item_info(file, file.primary_id)?;
+        Some((info.width, info.height))
+    } else {
+        None
+    };
+    let sdr = match region {
+        Some(r) => decode_region_item::<u16>(file, file.primary_id, r, options, control)?,
+        None => decode_item_controlled::<u16>(file, file.primary_id, 0, options, control)?,
+    };
     if sdr.width == 0 || sdr.height == 0 {
         return Err(Error::Invalid("image size is zero"));
     }
-    let gain = gain_map(&file, options)?.map(|mut g| {
+    let (x0, y0, full_w, full_h) = match (region, full_size) {
+        (Some(r), Some((fw, fh))) => (r.x, r.y, fw, fh),
+        _ => (0, 0, sdr.width, sdr.height),
+    };
+    if let Some(c) = control {
+        c.check()?;
+    }
+    let gain = gain_map(file, options)?.map(|mut g| {
         g.headroom = g.headroom.min(max_headroom).max(1.0);
         g
     });
@@ -491,7 +570,7 @@ pub fn decode_hdr_with_options(
     for (i, px) in sdr.data.chunks_exact(4).enumerate() {
         let factor = gain.as_ref().map_or(1.0, |g| {
             let (x, y) = (i as u32 % w, i as u32 / w);
-            1.0 + (g.headroom - 1.0) * g.sample(x, y, w, h)
+            1.0 + (g.headroom - 1.0) * g.sample(x0 + x, y0 + y, full_w, full_h)
         });
         let linear = linearizer.apply([px[0], px[1], px[2]]);
         data.extend(linear.map(|value| value * factor));
