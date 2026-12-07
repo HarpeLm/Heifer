@@ -91,16 +91,31 @@ const LEVEL_STRIDE: usize = 36;
 /// Default limit on the pixels of a decoded frame: 2^28 (e.g. 16384×16384).
 pub const DEFAULT_MAX_PIXELS: u64 = 1 << 28;
 
-/// Decodes an intra frame on its own, with its film grain. Frames that refer to others go
-/// through a [`Decoder`]. Frames over [`DEFAULT_MAX_PIXELS`] are refused.
+/// Decodes a single frame (intra, or self-contained via a temporary [`Decoder`]), with its film
+/// grain. Frames over [`DEFAULT_MAX_PIXELS`] are refused.
 pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
-    if !frame.header.is_intra() || frame.header.show_existing_frame.is_some() {
-        return Err(Error::Unsupported("inter frames"));
+    if frame.header.is_intra() && frame.header.show_existing_frame.is_none() {
+        return Ok(with_grain(
+            decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
+            frame,
+        ));
     }
-    Ok(with_grain(
-        decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
-        frame,
-    ))
+    Decoder::new()
+        .decode(frame)?
+        .ok_or(Error::Invalid("frame produced no shown picture"))
+}
+
+/// Decodes a sequence of frames (e.g. a layered or inter-predicted temporal unit) and returns
+/// the last shown picture with its film grain.
+pub fn decode_frames(frames: &[CodedFrame<'_>]) -> Result<Picture, Error> {
+    let mut decoder = Decoder::new();
+    let mut last = None;
+    for frame in frames {
+        if let Some(pic) = decoder.decode(frame)? {
+            last = Some(pic);
+        }
+    }
+    last.ok_or(Error::Invalid("no frame shown"))
 }
 
 /// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any.
