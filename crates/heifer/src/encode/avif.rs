@@ -11,7 +11,7 @@ use heifer_isobmff::writer::{Av1ImageSpec, HeifWriter, SequenceTrack};
 
 use super::{
     COLOR, COLOR_GBR, EncodeFormat, EncodeOptions, EncodeSpeed, SEQUENCE_TIMESCALE, Source,
-    gbr_planes, rgba_at, ycbcr_planes,
+    gbr_planes, rgba_at, ycbcr_planes_with_matrix,
 };
 use crate::{Error, Image};
 
@@ -67,17 +67,18 @@ fn color_encoder_config(
     threads: usize,
 ) -> EncoderConfig {
     // Identity GBR matrix for lossless; otherwise BT.601 full range in sRGB (or ICC profile).
+    let (p, t, m) = options.nclx.unwrap_or((1, 13, 6));
     let colour = if lossless {
-        (1, 13, 0)
+        (p, t, 0)
     } else if icc.is_some() {
-        (2, 2, 6)
+        (2, 2, m)
     } else {
-        (1, 13, 6)
+        (p, t, m)
     };
     EncoderConfig::default()
         .with_base_q_idx(q_index)
         .with_full_range(true)
-        .with_colour(colour)
+        .with_colour((colour.0 as u8, colour.1 as u8, colour.2 as u8))
         .with_chroma_format(chroma_format)
         .with_speed(options.av1_speed())
         .with_threads(threads)
@@ -120,10 +121,15 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     let (w, h) = (width as usize, height as usize);
     let at = |x: usize, y: usize| (source.pixel)(y * w + x);
     let bit_depth = source.bit_depth;
+    let matrix = if lossless {
+        0
+    } else {
+        options.nclx.map_or(6, |(_, _, m)| m)
+    };
     let (y, cb, cr) = if lossless {
         gbr_planes(&at, w, h)
     } else {
-        ycbcr_planes(&at, w, h, bit_depth, format)
+        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, matrix)
     };
     let config = color_encoder_config(
         chroma_format,
@@ -147,7 +153,18 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     );
     spec.color = icc
         .is_none()
-        .then_some(if lossless { COLOR_GBR } else { COLOR });
+        .then_some(if let Some((p, t, m)) = options.nclx {
+            heifer_isobmff::boxes::ColorInfo::Nclx {
+                primaries: p,
+                transfer: t,
+                matrix: if lossless { 0 } else { m },
+                full_range: true,
+            }
+        } else if lossless {
+            COLOR_GBR
+        } else {
+            COLOR
+        });
     let image = writer.add_av1_image(&spec);
     if let Some(icc) = icc {
         writer.add_icc_profile(image, icc);
@@ -257,7 +274,8 @@ pub(super) fn encode_sequence(
                 if lossless {
                     gbr_planes(&at, w, h)
                 } else {
-                    ycbcr_planes(&at, w, h, bit_depth, options.format)
+                    let matrix = options.nclx.map_or(6, |(_, _, m)| m);
+                    ycbcr_planes_with_matrix(&at, w, h, bit_depth, options.format, matrix)
                 }
             })
             .collect();
