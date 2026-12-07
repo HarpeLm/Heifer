@@ -21,7 +21,10 @@ pub mod writer;
 pub use boxes::{ContentLightLevel, MasteringDisplayColourVolume};
 pub use file::{HeifFile, Item, ItemId, hevc_annex_b, hevc_annex_b_into, is_image_item};
 pub use header::{BoxHeader, BoxIter, FourCC, RawBox, read_box_header};
-pub use remux::{MetadataAction, MetadataUpdate, remux_item_metadata, remux_metadata};
+pub use remux::{
+    CleanAperture, MetadataAction, MetadataUpdate, RemuxError, TransformAction,
+    remux_item_metadata, remux_item_metadata_reader, remux_metadata, remux_metadata_reader,
+};
 
 /// Errors produced while parsing or writing a container.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
