@@ -915,11 +915,27 @@ fn encode_internal(
     });
     let enable_cdef = !lossless;
     let enable_restoration = !lossless && config.speed == SpeedPreset::Slow;
-    let tx_mode_select = !lossless
-        && !is_inter_frame
-        && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+    let tx_mode_select =
+        !lossless && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
     let reduced_tx_set = config.speed != SpeedPreset::Slow || is_inter_frame;
     let enable_filter_intra = config.speed == SpeedPreset::Slow;
+    let skip_mode_frames = if plan.reference_select && is_inter_frame {
+        crate::headers::skip_mode_frames(&plan.ref_order_hints, plan.order_hint)
+    } else {
+        None
+    };
+    let (primary_ref_frame, init_cdf) = if is_inter_frame {
+        if let Some(cdf) = plan.ref_frames_buf[1]
+            .as_ref()
+            .and_then(|r| r.cdf.as_deref())
+        {
+            (0u8, Some(cdf))
+        } else {
+            (7u8, None)
+        }
+    } else {
+        (7u8, None)
+    };
     let seq = Sequence {
         profile: config.chroma_format.profile(bit_depth),
         level_idx: level_idx(width, height),
@@ -990,6 +1006,7 @@ fn encode_internal(
         speed: config.speed,
         is_inter_frame,
         reference_select: plan.reference_select && is_inter_frame,
+        skip_mode_frames,
         ref_frame_sign_bias,
         ref_frames_buf: plan.ref_frames_buf.clone(),
         active_single_refs: plan.active_single_refs.clone(),
@@ -1000,10 +1017,12 @@ fn encode_internal(
         y_modes: vec![0; mi_len],
         uv_modes: vec![0; mi_len],
         skips: vec![false; mi_len],
+        skip_modes: vec![false; if is_inter_frame { mi_len } else { 0 }],
         is_inters: vec![false; if is_inter_frame { mi_len } else { 0 }],
         ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { mi_len } else { 0 }],
         mvs: vec![[[0; 2]; 2]; if is_inter_frame { mi_len } else { 0 }],
         tx_sizes: vec![0; mi_len],
+        tx_types: vec![0; mi_len],
         lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_len]),
     };
     let tiling = Tiling::new(mi_cols, mi_rows, tiles);
@@ -1023,7 +1042,7 @@ fn encode_internal(
         tile_bounds
             .iter()
             .map(|&(r0, r1, c0, c1)| {
-                TileEncoder::new(&mut f, &mut fwd, (r0, r1), (c0, c1)).analyze()
+                TileEncoder::new(&mut f, &mut fwd, (r0, r1), (c0, c1), init_cdf).analyze()
             })
             .collect()
     } else {
@@ -1072,6 +1091,7 @@ fn encode_internal(
                 speed: config.speed,
                 is_inter_frame,
                 reference_select: plan.reference_select && is_inter_frame,
+                skip_mode_frames,
                 ref_frame_sign_bias,
                 ref_frames_buf: plan.ref_frames_buf.clone(),
                 active_single_refs: plan.active_single_refs.clone(),
@@ -1082,14 +1102,17 @@ fn encode_internal(
                 y_modes: vec![0; t_len],
                 uv_modes: vec![0; t_len],
                 skips: vec![false; t_len],
+                skip_modes: vec![false; if is_inter_frame { t_len } else { 0 }],
                 is_inters: vec![false; if is_inter_frame { t_len } else { 0 }],
                 ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { t_len } else { 0 }],
                 mvs: vec![[[0; 2]; 2]; if is_inter_frame { t_len } else { 0 }],
                 tx_sizes: vec![0; t_len],
+                tx_types: vec![0; t_len],
                 lf_tx_sizes: std::array::from_fn(|_| vec![0; t_len]),
             };
             let mut fwd = Forward::new(u32::from(bit_depth));
-            let analyzed = TileEncoder::new(&mut tile_f, &mut fwd, (r0, r1), (c0, c1)).analyze();
+            let analyzed =
+                TileEncoder::new(&mut tile_f, &mut fwd, (r0, r1), (c0, c1), init_cdf).analyze();
             *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((tile_f, analyzed));
         });
         let mut out = Vec::with_capacity(tile_bounds.len());
@@ -1182,10 +1205,11 @@ fn encode_internal(
     };
 
     let cdef_bits = filter_res.cdef.map_or(0, |c| c.bits);
-    let tiles: Vec<Vec<u8>> = if analyzed.len() <= 1 || threads <= 1 {
-        analyzed
-            .iter()
-            .map(|tile| {
+    let (tiles, tile0_cdf): (Vec<Vec<u8>>, Option<Box<heifer_av1_dec::cdf_tables::Cdfs>>) =
+        if analyzed.len() <= 1 || threads <= 1 {
+            let mut first_cdf = None;
+            let mut tile_bytes = Vec::with_capacity(analyzed.len());
+            for (idx, tile) in analyzed.iter().enumerate() {
                 let mut es = EmitState::for_tile(
                     &f,
                     tile.row_start,
@@ -1193,7 +1217,7 @@ fn encode_internal(
                     tile.col_start,
                     tile.col_end,
                 );
-                emit_tile(
+                let (bytes, cdf) = emit_tile(
                     tile,
                     &mut es,
                     cdef_bits,
@@ -1201,49 +1225,66 @@ fn encode_internal(
                     filter_res.cdef_stride,
                     filter_res.restoration,
                     &filter_res.lr_units,
-                )
-            })
-            .collect()
-    } else {
-        let out: Vec<Mutex<Vec<u8>>> = (0..analyzed.len())
-            .map(|_| Mutex::new(Vec::new()))
-            .collect();
-        let f_ref = &f;
-        let fr_ref = &filter_res;
-        let out_ref = &out;
-        let jobs: Vec<(usize, &AnalyzedTile)> = analyzed.iter().enumerate().collect();
-        run_jobs(jobs, threads, |(idx, tile)| {
-            let mut es = EmitState::for_tile(
-                f_ref,
-                tile.row_start,
-                tile.row_end,
-                tile.col_start,
-                tile.col_end,
-            );
-            let bytes = emit_tile(
-                tile,
-                &mut es,
-                cdef_bits,
-                &fr_ref.cdef_idx,
-                fr_ref.cdef_stride,
-                fr_ref.restoration,
-                &fr_ref.lr_units,
-            );
-            *out_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = bytes;
-        });
-        out.into_iter()
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-            .collect()
-    };
+                    init_cdf,
+                );
+                if idx == 0 {
+                    first_cdf = Some(cdf);
+                }
+                tile_bytes.push(bytes);
+            }
+            (tile_bytes, first_cdf)
+        } else {
+            let out: Vec<Mutex<Vec<u8>>> = (0..analyzed.len())
+                .map(|_| Mutex::new(Vec::new()))
+                .collect();
+            let first_cdf = Mutex::new(None);
+            let f_ref = &f;
+            let fr_ref = &filter_res;
+            let out_ref = &out;
+            let cdf_ref = &first_cdf;
+            let jobs: Vec<(usize, &AnalyzedTile)> = analyzed.iter().enumerate().collect();
+            run_jobs(jobs, threads, |(idx, tile)| {
+                let mut es = EmitState::for_tile(
+                    f_ref,
+                    tile.row_start,
+                    tile.row_end,
+                    tile.col_start,
+                    tile.col_end,
+                );
+                let (bytes, cdf) = emit_tile(
+                    tile,
+                    &mut es,
+                    cdef_bits,
+                    &fr_ref.cdef_idx,
+                    fr_ref.cdef_stride,
+                    fr_ref.restoration,
+                    &fr_ref.lr_units,
+                    init_cdf,
+                );
+                if idx == 0 {
+                    *cdf_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(cdf);
+                }
+                *out_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+            });
+            let tile_bytes = out
+                .into_iter()
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            let cdf = first_cdf.into_inner().unwrap_or_else(|e| e.into_inner());
+            (tile_bytes, cdf)
+        };
 
     let params = FrameParams {
         is_inter_frame,
         show_frame: plan.show_frame || still_picture,
         order_hint: if still_picture { 0 } else { plan.order_hint },
+        primary_ref_frame,
+        disable_frame_end_update_cdf: still_picture,
         refresh_frame_flags: plan.refresh_frame_flags,
         ref_frame_idx: plan.ref_frame_idx,
         ref_order_hints: plan.ref_order_hints,
         reference_select: plan.reference_select && is_inter_frame,
+        skip_mode_present: skip_mode_frames.is_some(),
         base_q_idx,
         loop_filter: filter_res.loop_filter,
         loop_filter_sharpness: filter_res.loop_filter_sharpness,
@@ -1257,7 +1298,11 @@ fn encode_internal(
     let mut data = Vec::with_capacity(sequence_header.len() + frame_data.len());
     data.extend_from_slice(&sequence_header);
     data.extend_from_slice(&frame_data);
-    let next_ref = RefBuffer::from_planes(&f.planes, w, h, sx, sy, u32::from(bit_depth));
+    let mut next_ref = RefBuffer::from_planes(&f.planes, w, h, sx, sy, u32::from(bit_depth));
+    next_ref.cdf = tile0_cdf.map(|mut c| {
+        c.clear_counters();
+        c
+    });
     #[cfg(test)]
     let reconstruction = f
         .planes
