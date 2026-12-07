@@ -1,19 +1,30 @@
 # heifer-js
 
-Decode HEIC/HEIF photos (iPhone and others) in the browser and in Node.js.
-[heifer](https://github.com/HarpeLm/Heifer), in safe Rust, compiled to WebAssembly: no libheif.
+Decode, preview, crop, inspect, and strip metadata from HEIC/HEIF photos (iPhone and others) in
+the browser and in Node.js. Powered by [heifer](https://github.com/HarpeLm/Heifer), written in
+100% safe Rust and compiled to WebAssembly: no `libheif`, no native addons.
 
 ```sh
 npm install heifer-js
 ```
 
+## Decode
+
 ```js
-import { decode } from "heifer-js";
+import { decode, decodeDisplayP3, decodePreview, decodeRegion } from "heifer-js";
 
+// Full image in sRGB RGBA (8-bit, rotated and cropped)
 const { width, height, data } = await decode(bytes); // Uint8Array or ArrayBuffer
-```
 
-`data` holds RGBA pixels in sRGB, rotated and cropped as the file asks. To show them:
+// Wide-gamut Display P3 RGBA
+const p3 = await decodeDisplayP3(bytes);
+
+// Bounded-memory thumbnail (skips out-of-crop/unused tiles on 48–200 MP grids)
+const thumb = await decodePreview(bytes, { maxWidth: 800, maxHeight: 800 });
+
+// Crop a region of interest on large grids without decoding the full canvas
+const tile = await decodeRegion(bytes, { x: 512, y: 512, width: 512, height: 512 });
+```
 
 ```js
 const { width, height, data } = await decode(await file.arrayBuffer());
@@ -22,10 +33,31 @@ canvas.height = height;
 canvas.getContext("2d").putImageData(new ImageData(data, width, height), 0, 0);
 ```
 
-- About 280 KB gzipped. The WebAssembly is inside the JavaScript, so bundlers need no setup.
-- Decoding blocks its thread, for about 0.2 s on a 12-megapixel photo: call it from a Web Worker.
+## Inspect & lossless metadata editing (no pixel re-encode)
+
+```js
+import { readInfo, readMetadata, remuxMetadata, stripGps } from "heifer-js";
+
+// Dimensions, bit depth, alpha, container kind without decoding pixels
+const info = await readInfo(bytes);
+
+// EXIF summary (`make`, `model`, `dateTime`, `orientation`, `hasGps`) + raw EXIF/XMP/IPTC/ICC
+const meta = await readMetadata(bytes);
+
+// Remove GPS location tags in-place without touching image pixels or MakerNotes
+const cleanBytes = await stripGps(bytes);
+
+// Or update/remove EXIF, XMP, IPTC losslessly (`null` removes, `undefined` keeps)
+const edited = await remuxMetadata(bytes, { xmp: null, stripGps: true });
+```
+
+## Notes
+
+- About 330 KB gzipped. WebAssembly is inlined inside the JS module, so bundlers need no setup.
+- Decoding blocks its thread (~0.2 s on a 12 MP photo): call it from a Web Worker for interactive UIs.
 - A page with a Content Security Policy needs `'wasm-unsafe-eval'` in `script-src`.
-- Needs WebAssembly SIMD: Chrome 96, Firefox 113, Safari 16.4, Node.js 20 or later.
-- AVIF is not included: browsers already read it.
+- Requires WebAssembly SIMD: Chrome 96+, Firefox 113+, Safari 16.4+, Node.js 20+.
+- AVIF pixel decoding is omitted to keep the bundle small (browsers already decode AVIF natively);
+  `readInfo`, `readMetadata`, `stripGps`, and `remuxMetadata` work on both HEIC and AVIF containers.
 
 MIT or Apache-2.0.
