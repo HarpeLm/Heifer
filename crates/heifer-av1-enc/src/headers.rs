@@ -253,9 +253,9 @@ pub(crate) fn relative_dist_7(a: u8, b: u8) -> i32 {
     (diff & 63) - (diff & 64)
 }
 
-/// Whether `skip_mode_frames()` returns `Some(_)` for the configured references (`LAST..=ALTREF`
-/// in slots `1..=7` of `ref_order_hints`). Mirrors `heifer_av1_dec::frame::skip_mode_frames`.
-fn skip_mode_allowed(ref_order_hints: &[u8; 8], order_hint: u8) -> bool {
+/// Computes `SkipModeFrame` (`1..=7`) for `ref_order_hints` and `order_hint`, mirroring
+/// `heifer_av1_dec::frame::skip_mode_frames`.
+pub(crate) fn skip_mode_frames(ref_order_hints: &[u8; 8], order_hint: u8) -> Option<[i8; 2]> {
     let hint = |i: usize| ref_order_hints[i + 1];
     let (mut forward, mut backward): (Option<usize>, Option<usize>) = (None, None);
     for i in 0..7 {
@@ -268,13 +268,22 @@ fn skip_mode_allowed(ref_order_hints: &[u8; 8], order_hint: u8) -> bool {
             backward = Some(i);
         }
     }
-    let Some(forward) = forward else {
-        return false;
+    let forward = forward?;
+    let other = match backward {
+        Some(b) => b,
+        None => {
+            let mut second: Option<usize> = None;
+            for i in 0..7 {
+                if relative_dist_7(hint(i), hint(forward)) < 0
+                    && second.is_none_or(|s| relative_dist_7(hint(i), hint(s)) > 0)
+                {
+                    second = Some(i);
+                }
+            }
+            second?
+        }
     };
-    if backward.is_some() {
-        return true;
-    }
-    (0..7).any(|i| relative_dist_7(hint(i), hint(forward)) < 0)
+    Some([1 + forward.min(other) as i8, 1 + forward.max(other) as i8])
 }
 
 /// The frame-level coding choices.
@@ -283,11 +292,14 @@ pub(crate) struct FrameParams {
     pub(crate) is_inter_frame: bool,
     pub(crate) show_frame: bool,
     pub(crate) order_hint: u8,
+    pub(crate) primary_ref_frame: u8,
+    pub(crate) disable_frame_end_update_cdf: bool,
     pub(crate) refresh_frame_flags: u8,
     pub(crate) ref_frame_idx: [u8; 7],
     /// Reference order hints indexed by AV1 reference frame `1..=7` (`LAST..=ALTREF`).
     pub(crate) ref_order_hints: [u8; 8],
     pub(crate) reference_select: bool,
+    pub(crate) skip_mode_present: bool,
     pub(crate) base_q_idx: u8,
     /// `loop_filter_level[0..4]`.
     pub(crate) loop_filter: [u8; 4],
@@ -336,7 +348,7 @@ pub(crate) fn frame_obu(
         w.f(7, u32::from(params.order_hint & 0x7F));
     }
     if inter {
-        w.f(3, 7); // primary_ref_frame = PRIMARY_REF_NONE (7)
+        w.f(3, u32::from(params.primary_ref_frame.min(7)));
     }
     if !seq.still_picture && !shown_key {
         w.f(8, u32::from(params.refresh_frame_flags));
@@ -355,7 +367,7 @@ pub(crate) fn frame_obu(
         w.bit(false); // is_motion_mode_switchable = false (SIMPLE only)
     }
     if !seq.still_picture {
-        w.bit(inter); // disable_frame_end_update_cdf (true on inter: each frame uses primary_ref_frame=NONE)
+        w.bit(params.disable_frame_end_update_cdf);
     }
     tiling.write(&mut w);
     // quantization_params()
@@ -427,9 +439,10 @@ pub(crate) fn frame_obu(
     }
     if inter {
         w.bit(params.reference_select);
-        if params.reference_select && skip_mode_allowed(&params.ref_order_hints, params.order_hint)
+        if params.reference_select
+            && skip_mode_frames(&params.ref_order_hints, params.order_hint).is_some()
         {
-            w.bit(false); // skip_mode_present
+            w.bit(params.skip_mode_present);
         }
     }
     w.bit(params.reduced_tx_set);
