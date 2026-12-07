@@ -55,7 +55,7 @@ impl SequenceInfo {
 
 /// The main track: the first picture or video track that is not a thumbnail or auxiliary
 /// track of another one.
-fn main_track(bytes: &[u8]) -> Result<Option<Track>, Error> {
+pub(crate) fn main_track(bytes: &[u8]) -> Result<Option<Track>, Error> {
     Ok(parse_tracks(bytes)?.into_iter().find(|t| {
         matches!(&t.handler.0, b"pict" | b"vide")
             && !t
@@ -66,7 +66,7 @@ fn main_track(bytes: &[u8]) -> Result<Option<Track>, Error> {
 }
 
 /// The alpha auxiliary track of `main`, if any (`tref` `auxl`, matching sample count).
-fn alpha_track(bytes: &[u8], main: &Track) -> Result<Option<Track>, Error> {
+pub(crate) fn alpha_track(bytes: &[u8], main: &Track) -> Result<Option<Track>, Error> {
     Ok(parse_tracks(bytes)?.into_iter().find(|t| {
         t.id != main.id
             && (t.hevc_config.is_some() || t.av1_config.is_some())
@@ -407,14 +407,14 @@ struct Parallel {
 }
 
 #[derive(Clone)]
-enum TrackConfig {
+pub(crate) enum TrackConfig {
     Hevc(heifer_isobmff::boxes::HevcConfig),
     #[cfg(feature = "avif")]
     Av1(heifer_isobmff::boxes::Av1Config),
 }
 
 impl TrackConfig {
-    fn from_track(track: &Track, kind: &str) -> Result<Self, Error> {
+    pub(crate) fn from_track(track: &Track, kind: &str) -> Result<Self, Error> {
         if let Some(cfg) = &track.hevc_config {
             return Ok(Self::Hevc(cfg.clone()));
         }
@@ -429,7 +429,7 @@ impl TrackConfig {
     }
 }
 
-enum TrackDecoder {
+pub(crate) enum TrackDecoder {
     Hevc(Box<SequenceDecoder>),
     #[cfg(feature = "avif")]
     Av1(Box<(heifer_av1_dec::Decoder, heifer_av1_dec::FrameParser)>),
@@ -447,7 +447,7 @@ struct GroupJob {
     control: Option<DecodeControl>,
 }
 
-fn new_sequence_decoder(
+pub(crate) fn new_sequence_decoder(
     config: &TrackConfig,
     max_pixels: u64,
     threads: usize,
@@ -470,13 +470,27 @@ fn new_sequence_decoder(
     }
 }
 
-fn decode_sample_frame(
+pub(crate) fn decode_sample_frame(
     config: &TrackConfig,
     decoder: &mut TrackDecoder,
     data: &[u8],
     index: usize,
     max_pixels: u64,
 ) -> Result<Frame, Error> {
+    decode_sample_frame_or_skip(config, decoder, data, index, max_pixels)?.ok_or(
+        Error::Unsupported(
+            "RASL picture after a random access point (its references are missing)".into(),
+        ),
+    )
+}
+
+pub(crate) fn decode_sample_frame_or_skip(
+    config: &TrackConfig,
+    decoder: &mut TrackDecoder,
+    data: &[u8],
+    index: usize,
+    max_pixels: u64,
+) -> Result<Option<Frame>, Error> {
     match (config, decoder) {
         (TrackConfig::Hevc(cfg), TrackDecoder::Hevc(dec)) => {
             let _ = max_pixels;
@@ -484,14 +498,15 @@ fn decode_sample_frame(
             let mut picture_config = cfg.clone();
             picture_config.nal_units.clear();
             let stream = hevc_annex_b(&picture_config, data)?;
-            dec.decode(&stream).map_err(|e| decode_error(e, index))
+            dec.decode_or_skip(&stream)
+                .map_err(|e| decode_error(e, index))
         }
         #[cfg(feature = "avif")]
-        (TrackConfig::Av1(_), TrackDecoder::Av1(state)) => {
+        (TrackConfig::Av1(_), TrackDecoder::Av1(state)) => Ok(Some(
             crate::av1::decode_sample(&mut state.0, &mut state.1, data, max_pixels)?.ok_or(
                 Error::Invalid("AV1 sequence sample produced no shown frame"),
-            )
-        }
+            )?,
+        )),
         #[cfg(feature = "avif")]
         _ => unreachable!("decoder kind always matches track config"),
     }
@@ -679,7 +694,7 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
 }
 
 /// The image of a decoded frame, at the track's display size, with optional alpha plane.
-fn frame_image(
+pub(crate) fn frame_image(
     frame: &Frame,
     alpha: Option<&Frame>,
     (track_width, track_height): (u32, u32),
@@ -754,7 +769,13 @@ impl<'a> SequenceFrames<'a> {
                             c.check()?;
                         }
                         let data = alpha_track.sample_data(&bytes, i)?;
-                        decode_sample_frame(&alpha_cfg, &mut alpha_dec, data, i, max_pixels)?;
+                        let _ = decode_sample_frame_or_skip(
+                            &alpha_cfg,
+                            &mut alpha_dec,
+                            data,
+                            i,
+                            max_pixels,
+                        )?;
                     }
                 }
                 Some((alpha_track, alpha_dec))
@@ -831,7 +852,22 @@ impl<'a> SequenceFrames<'a> {
         }
         let config = TrackConfig::from_track(&self.track, "sequence")?;
         let data = self.track.sample_data(&self.bytes, index)?;
-        let frame = decode_sample_frame(&config, &mut self.decoder, data, index, self.max_pixels)?;
+        let Some(frame) =
+            decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.max_pixels)?
+        else {
+            if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
+                let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
+                let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+                let _ = decode_sample_frame_or_skip(
+                    &alpha_cfg,
+                    alpha_dec,
+                    alpha_data,
+                    index,
+                    self.max_pixels,
+                )?;
+            }
+            return self.decode_next(convert);
+        };
         let alpha_frame = match &mut self.alpha {
             Some((alpha_track, alpha_dec)) => {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
