@@ -11,13 +11,20 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 use heifer_isobmff::boxes::{ConstructionMethod, ItemReference, Property};
+use heifer_isobmff::track::Track;
 use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
-    APPLE_GAIN_MAP, DecodeControl, Error, GainMap, Image, ImageInfo, MAX_DEPTH, Metadata, Options,
-    PreviewOptions, Region, decode_item_controlled, decode_region_item,
-    decode_srgb_item_controlled, grid_region_plan, hdr::read_gain_map_from_file,
-    metadata::item_metadata, preview::decode_preview_from_file_controlled,
+    APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, DecodeControl, Error, GainMap, HdrImage, Image, ImageInfo,
+    MAX_DEPTH, Metadata, Options, PreviewOptions, Region, SequenceInfo, decode_item_controlled,
+    decode_region_item, decode_srgb_item_controlled, grid_region_plan,
+    hdr::{decode_hdr_from_file, read_gain_map_from_file, tmap_item_ids},
+    metadata::item_metadata,
+    preview::decode_preview_from_file_controlled,
+    sequence::{
+        TrackConfig, TrackDecoder, alpha_track, decode_sample_frame, frame_image, main_track,
+        new_sequence_decoder,
+    },
 };
 
 /// Largest `meta` box accepted, which is read whole: real files keep it far below.
@@ -372,6 +379,426 @@ pub fn read_info_reader<R: Read + Seek>(reader: R) -> Result<ImageInfo, ReadErro
     read_info_reader_inner(reader, false)
 }
 
+/// Like [`decode_hdr`](crate::decode_hdr), reading only the container headers, primary image,
+/// and gain map items from `reader`.
+pub fn decode_hdr_reader<R: Read + Seek>(reader: R) -> Result<HdrImage, ReadError> {
+    decode_hdr_reader_with_options(reader, &Options::default(), APPLE_MAX_HEADROOM)
+}
+
+/// Like [`decode_hdr_with_options`](crate::decode_hdr_with_options), reading from `reader`.
+pub fn decode_hdr_reader_with_options<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    max_headroom: f32,
+) -> Result<HdrImage, ReadError> {
+    let loaded = Loaded::read(reader, Need::Hdr)?;
+    let file = loaded.file()?;
+    Ok(decode_hdr_from_file(
+        &file,
+        options,
+        max_headroom,
+        None,
+        None,
+    )?)
+}
+
+/// Like [`decode_hdr_with_control`](crate::decode_hdr_with_control), reading from `reader`.
+pub fn decode_hdr_reader_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    max_headroom: f32,
+    control: &DecodeControl,
+) -> Result<HdrImage, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::Hdr, Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_hdr_from_file(
+        &file,
+        options,
+        max_headroom,
+        None,
+        Some(control),
+    )?)
+}
+
+/// Like [`decode_hdr_region`](crate::decode_hdr_region), reading only the intersecting base grid
+/// tiles and gain map from `reader`.
+pub fn decode_hdr_reader_region<R: Read + Seek>(
+    reader: R,
+    region: Region,
+) -> Result<HdrImage, ReadError> {
+    decode_hdr_reader_region_with_options(reader, region, &Options::default(), APPLE_MAX_HEADROOM)
+}
+
+/// Like [`decode_hdr_region_with_options`](crate::decode_hdr_region_with_options), reading from
+/// `reader`.
+pub fn decode_hdr_reader_region_with_options<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+    max_headroom: f32,
+) -> Result<HdrImage, ReadError> {
+    let loaded = Loaded::read(reader, Need::HdrRegion(region))?;
+    let file = loaded.file()?;
+    Ok(decode_hdr_from_file(
+        &file,
+        options,
+        max_headroom,
+        Some(region),
+        None,
+    )?)
+}
+
+/// Like [`decode_hdr_region_with_control`](crate::decode_hdr_region_with_control), reading from
+/// `reader`.
+pub fn decode_hdr_reader_region_with_control<R: Read + Seek>(
+    reader: R,
+    region: Region,
+    options: &Options,
+    max_headroom: f32,
+    control: &DecodeControl,
+) -> Result<HdrImage, ReadError> {
+    control.check()?;
+    let loaded = Loaded::read_controlled(reader, Need::HdrRegion(region), Some(control))?;
+    let file = loaded.file()?;
+    Ok(decode_hdr_from_file(
+        &file,
+        options,
+        max_headroom,
+        Some(region),
+        Some(control),
+    )?)
+}
+
+/// Like [`read_sequence`](crate::read_sequence), reading only `ftyp` and `moov` from `reader`
+/// without buffering `mdat`.
+pub fn read_sequence_reader<R: Read + Seek>(
+    mut reader: R,
+) -> Result<Option<SequenceInfo>, ReadError> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let head = top_level_boxes(&mut reader, end, true)?;
+    Ok(crate::sequence::read_sequence(&head)?)
+}
+
+fn read_sample_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    end: u64,
+    track: &Track,
+    index: usize,
+) -> Result<Vec<u8>, ReadError> {
+    let sample = track
+        .samples
+        .get(index)
+        .ok_or(Error::Invalid("sample index out of range"))?;
+    let len = u64::from(sample.size);
+    if sample.offset.checked_add(len).is_none_or(|stop| stop > end) {
+        return Err(Error::Invalid("sample runs past the end of the file").into());
+    }
+    reader.seek(SeekFrom::Start(sample.offset))?;
+    let mut buf = vec![0u8; sample.size as usize];
+    reader.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Streaming decoder for an image sequence (`.heics` / `.avis`) reading sample payloads lazily
+/// from a `Read + Seek` source without buffering the entire file.
+pub struct SequenceReader<R> {
+    reader: R,
+    end: u64,
+    track: Track,
+    config: TrackConfig,
+    decoder: TrackDecoder,
+    alpha: Option<(Track, TrackConfig, TrackDecoder)>,
+    next: usize,
+    decoded: usize,
+    order: Vec<usize>,
+    rank: Vec<usize>,
+    shown: usize,
+    pending: Vec<(usize, Image)>,
+    pending_pixels: u64,
+    max_pixels: u64,
+    threads: usize,
+    control: Option<DecodeControl>,
+}
+
+impl<R> std::fmt::Debug for SequenceReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequenceReader")
+            .field("track_id", &self.track.id)
+            .field("next", &self.next)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Read + Seek> SequenceReader<R> {
+    /// Total number of frames in display order.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Whether the sequence has no frames.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, ReadError> {
+        if let Some(c) = &self.control {
+            c.check()?;
+        }
+        let index = self.next;
+        self.next += 1;
+        self.decoded += 1;
+        if self.decoded > self.track.samples.len() + self.order.len() + (1 << 16) {
+            return Err(Error::Invalid("edit list decodes frames again too often").into());
+        }
+        let data = read_sample_from_reader(&mut self.reader, self.end, &self.track, index)?;
+        let frame = decode_sample_frame(
+            &self.config,
+            &mut self.decoder,
+            &data,
+            index,
+            self.max_pixels,
+        )?;
+        let alpha_frame = match &mut self.alpha {
+            Some((alpha_track, alpha_cfg, alpha_dec)) => {
+                let alpha_data =
+                    read_sample_from_reader(&mut self.reader, self.end, alpha_track, index)?;
+                Some(decode_sample_frame(
+                    alpha_cfg,
+                    alpha_dec,
+                    &alpha_data,
+                    index,
+                    self.max_pixels,
+                )?)
+            }
+            None => None,
+        };
+        if convert {
+            Ok(Some(frame_image(
+                &frame,
+                alpha_frame.as_ref(),
+                (self.track.width, self.track.height),
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn rewind(&mut self, sample: usize) -> Result<(), ReadError> {
+        let is_sync = |track: &Track, i: usize| track.samples[i].sync;
+        let start = (0..=sample)
+            .rev()
+            .find(|&i| {
+                is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _, _)| is_sync(t, i))
+            })
+            .ok_or(Error::Invalid("no keyframe before the frame"))?;
+        self.decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads)?;
+        if let Some((_, alpha_cfg, alpha_dec)) = &mut self.alpha {
+            *alpha_dec = new_sequence_decoder(alpha_cfg, self.max_pixels, self.threads)?;
+        }
+        self.pending.clear();
+        self.pending_pixels = 0;
+        self.next = start;
+        for _ in start..sample {
+            self.decode_next(false)?;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek> Iterator for SequenceReader<R> {
+    type Item = Result<Image, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let wanted = *self.order.get(self.shown)?;
+            if let Some(pos) = self.pending.iter().position(|(i, _)| *i == wanted) {
+                let (_, image) = self.pending.swap_remove(pos);
+                self.pending_pixels -= u64::from(image.width) * u64::from(image.height);
+                self.shown += 1;
+                if let Some(c) = &self.control {
+                    c.report(self.shown, self.order.len());
+                }
+                return Some(Ok(image));
+            }
+            if self.next >= self.track.samples.len() || self.rank[wanted] < self.rank[self.next] {
+                if let Err(e) = self.rewind(wanted) {
+                    self.shown = self.order.len();
+                    return Some(Err(e));
+                }
+            }
+            let sample = self.next;
+            let image = match self.decode_next(self.rank[sample] != usize::MAX) {
+                Ok(Some(img)) => img,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.shown = self.order.len();
+                    return Some(Err(e));
+                }
+            };
+            if sample == wanted {
+                self.shown += 1;
+                if let Some(c) = &self.control {
+                    c.report(self.shown, self.order.len());
+                }
+                return Some(Ok(image));
+            }
+            let pixels = u64::from(image.width) * u64::from(image.height);
+            if self.pending_pixels + pixels > self.max_pixels {
+                self.shown = self.order.len();
+                return Some(Err(
+                    Error::Invalid("reorder buffer exceeds size limit").into()
+                ));
+            }
+            self.pending_pixels += pixels;
+            self.pending.push((sample, image));
+        }
+    }
+}
+
+fn open_sequence_reader<R: Read + Seek>(
+    mut reader: R,
+    start_sample: usize,
+    options: &Options,
+    control: Option<DecodeControl>,
+) -> Result<SequenceReader<R>, ReadError> {
+    if let Some(c) = &control {
+        c.check()?;
+    }
+    let end = reader.seek(SeekFrom::End(0))?;
+    let head = top_level_boxes(&mut reader, end, true)?;
+    let track =
+        main_track(&head)?.ok_or(Error::Unsupported("no image sequence in this file".into()))?;
+    let max_pixels = options.max_pixels_for::<u16>();
+    if max_pixels == 0 {
+        return Err(Error::Invalid("image exceeds size limit").into());
+    }
+    let threads = options.threads();
+    let config = TrackConfig::from_track(&track, "sequence")?;
+    let decoder = new_sequence_decoder(&config, max_pixels, threads)?;
+    let alpha_track = alpha_track(&head, &track)?;
+    let order: Vec<usize> = track.presentation().into_iter().map(|(i, _)| i).collect();
+    let mut rank = vec![usize::MAX; track.samples.len()];
+    for (r, i) in track.display_order().into_iter().enumerate() {
+        rank[i] = r;
+    }
+    let alpha = match alpha_track {
+        Some(alpha_track) => {
+            let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
+            let mut alpha_dec = new_sequence_decoder(&alpha_cfg, max_pixels, threads)?;
+            if start_sample > 0 && !alpha_track.samples[start_sample].sync {
+                let alpha_start = alpha_track.samples[..=start_sample]
+                    .iter()
+                    .rposition(|s| s.sync)
+                    .ok_or(Error::Invalid("no keyframe before the alpha frame"))?;
+                for i in alpha_start..start_sample {
+                    if let Some(c) = &control {
+                        c.check()?;
+                    }
+                    let data = read_sample_from_reader(&mut reader, end, &alpha_track, i)?;
+                    decode_sample_frame(&alpha_cfg, &mut alpha_dec, &data, i, max_pixels)?;
+                }
+            }
+            Some((alpha_track, alpha_cfg, alpha_dec))
+        }
+        None => None,
+    };
+    Ok(SequenceReader {
+        reader,
+        end,
+        track,
+        config,
+        decoder,
+        alpha,
+        next: start_sample,
+        decoded: 0,
+        order,
+        rank,
+        shown: 0,
+        pending: Vec::new(),
+        pending_pixels: 0,
+        max_pixels,
+        threads,
+        control,
+    })
+}
+
+/// Like [`decode_sequence`](crate::decode_sequence), streaming samples lazily from `reader`.
+pub fn decode_sequence_reader<R: Read + Seek>(reader: R) -> Result<SequenceReader<R>, ReadError> {
+    decode_sequence_reader_with_options(reader, &Options::default())
+}
+
+/// Like [`decode_sequence_with_options`](crate::decode_sequence_with_options), streaming samples
+/// lazily from `reader`.
+pub fn decode_sequence_reader_with_options<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+) -> Result<SequenceReader<R>, ReadError> {
+    open_sequence_reader(reader, 0, options, None)
+}
+
+/// Like [`decode_sequence_with_control`](crate::decode_sequence_with_control), streaming samples
+/// lazily from `reader`.
+pub fn decode_sequence_reader_with_control<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<SequenceReader<R>, ReadError> {
+    open_sequence_reader(reader, 0, options, Some(control.clone()))
+}
+
+/// Like [`decode_sequence_frame`](crate::decode_sequence_frame), reading only the keyframe-to-
+/// target samples from `reader`.
+pub fn decode_sequence_reader_frame<R: Read + Seek>(
+    reader: R,
+    index: usize,
+) -> Result<Image, ReadError> {
+    decode_sequence_reader_frame_with_options(reader, index, &Options::default())
+}
+
+/// Like [`decode_sequence_frame_with_options`](crate::decode_sequence_frame_with_options),
+/// reading from `reader`.
+pub fn decode_sequence_reader_frame_with_options<R: Read + Seek>(
+    reader: R,
+    index: usize,
+    options: &Options,
+) -> Result<Image, ReadError> {
+    decode_sequence_reader_frame_inner(reader, index, options, None)
+}
+
+/// Like [`decode_sequence_frame_with_control`](crate::decode_sequence_frame_with_control),
+/// reading from `reader`.
+pub fn decode_sequence_reader_frame_with_control<R: Read + Seek>(
+    reader: R,
+    index: usize,
+    options: &Options,
+    control: &DecodeControl,
+) -> Result<Image, ReadError> {
+    control.check()?;
+    decode_sequence_reader_frame_inner(reader, index, options, Some(control.clone()))
+}
+
+fn decode_sequence_reader_frame_inner<R: Read + Seek>(
+    reader: R,
+    index: usize,
+    options: &Options,
+    control: Option<DecodeControl>,
+) -> Result<Image, ReadError> {
+    let mut seq = open_sequence_reader(reader, 0, options, control)?;
+    let target = *seq
+        .order
+        .get(index)
+        .ok_or(Error::Invalid("frame index out of range"))?;
+    let start = seq.track.samples[..=target]
+        .iter()
+        .rposition(|s| s.sync)
+        .ok_or(Error::Invalid("no keyframe before the frame"))?;
+    seq.next = start;
+    seq.shown = index;
+    seq.next()
+        .unwrap_or_else(|| Err(Error::Invalid("frame missing from sequence").into()))
+}
+
 /// Like [`read_info_reader`], requiring a primary still image item and skipping `moov`.
 #[cfg(feature = "image")]
 pub(crate) fn read_still_info_reader<R: Read + Seek>(reader: R) -> Result<ImageInfo, ReadError> {
@@ -440,6 +867,10 @@ enum Need {
     Info,
     /// The HDR gain map item (`tmap` or Apple `hdrgainmap`) and its metadata only.
     GainMap,
+    /// Full HDR decoding: primary image, gain map (`tmap` or Apple `hdrgainmap`), and metadata.
+    Hdr,
+    /// Region HDR decoding: intersecting grid tiles of primary image plus gain map and metadata.
+    HdrRegion(Region),
 }
 
 /// The `ftyp` and `meta` boxes, followed by an `mdat` box holding the needed item data, and
@@ -468,7 +899,7 @@ impl Loaded {
 
         // `grid` descriptors live in `mdat` (not `meta`), so for `Need::Region` on a grid we
         // read only the tiny `Need::Info` descriptor first to find intersecting tiles cleanly.
-        let plan = if let Need::Region(region) = need {
+        let plan = if matches!(need, Need::Region(_) | Need::HdrRegion(_)) {
             let is_grid = {
                 let head_file = HeifFile::parse(&head).map_err(Error::from)?;
                 head_file
@@ -484,7 +915,7 @@ impl Loaded {
                     Self::from_plan(&mut reader, end, head.clone(), &info_plan, control)?;
                 let wanted = {
                     let info_file = info_loaded.file()?;
-                    wanted_items(&info_file, Need::Region(region))
+                    wanted_items(&info_file, need)
                 };
                 let head_file = HeifFile::parse(&head).map_err(Error::from)?;
                 plan_reads_for_items(&head_file, &wanted)?
@@ -677,6 +1108,37 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
             }
             add_metadata_items(file, primary, &mut wanted);
         }
+        Need::Hdr => {
+            add_image_items(file, &links, primary, true, &mut wanted);
+            add_gain_map_items(file, &links, &mut wanted);
+            for id in tmap_item_ids(file) {
+                add_image_items(file, &links, id, true, &mut wanted);
+            }
+            add_metadata_items(file, primary, &mut wanted);
+        }
+        Need::HdrRegion(region) => {
+            if let Ok(Some(plan)) = grid_region_plan(file, primary, region) {
+                wanted.insert(primary);
+                wanted.extend(plan.tile_ids);
+            } else {
+                add_image_items(file, &links, primary, true, &mut wanted);
+            }
+            add_gain_map_items(file, &links, &mut wanted);
+            let tmap_ids = tmap_item_ids(file);
+            if tmap_ids.len() == 2 {
+                let (base_id, map_id) = (tmap_ids[0], tmap_ids[1]);
+                if base_id != primary {
+                    if let Ok(Some(plan)) = grid_region_plan(file, base_id, region) {
+                        wanted.insert(base_id);
+                        wanted.extend(plan.tile_ids);
+                    } else {
+                        add_image_items(file, &links, base_id, true, &mut wanted);
+                    }
+                }
+                add_image_items(file, &links, map_id, true, &mut wanted);
+            }
+            add_metadata_items(file, primary, &mut wanted);
+        }
     }
     let mut pending: Vec<ItemId> = wanted.iter().copied().collect();
     while let Some(id) = pending.pop() {
@@ -824,5 +1286,91 @@ mod tests {
         let loaded = Loaded::read(std::io::Cursor::new(&data), Need::Metadata).unwrap();
         assert!(loaded.file().is_ok());
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn sequence_and_hdr_readers_match_in_memory() {
+        let mut seq_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        seq_path.push("../../tests/fixtures/real/heif_other__spatial_photo.heic");
+        // Verify HDR reader + HDR region reader on a real photo.
+        let pug_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/real/heif_other__pug.heic");
+        let pug_bytes = std::fs::read(&pug_path).unwrap();
+        let hdr_mem = crate::decode_hdr(&pug_bytes).unwrap();
+        let hdr_rdr = decode_hdr_reader(std::io::Cursor::new(&pug_bytes)).unwrap();
+        assert_eq!(hdr_mem.width, hdr_rdr.width);
+        assert_eq!(hdr_mem.height, hdr_rdr.height);
+        assert_eq!(hdr_mem.data, hdr_rdr.data);
+
+        let region = Region::new(16, 16, 64, 48);
+        let hdr_reg_mem = crate::decode_hdr_region(&pug_bytes, region).unwrap();
+        let hdr_reg_rdr =
+            decode_hdr_reader_region(std::io::Cursor::new(&pug_bytes), region).unwrap();
+        assert_eq!(hdr_reg_mem.width, 64);
+        assert_eq!(hdr_reg_mem.height, 48);
+        assert_eq!(hdr_reg_mem.data, hdr_reg_rdr.data);
+
+        // Verify DecodeControl cancellation on decode_hdr_with_control.
+        let ctl = DecodeControl::new();
+        ctl.cancel();
+        assert!(matches!(
+            crate::decode_hdr_with_control(
+                &pug_bytes,
+                &Options::default(),
+                APPLE_MAX_HEADROOM,
+                &ctl
+            ),
+            Err(Error::Cancelled)
+        ));
+
+        // Verify streaming sequence reader on a generated .heics sequence.
+        let mut pixels = vec![0u8; 32 * 32 * 4];
+        for (i, b) in pixels.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17);
+        }
+        let img1 = crate::Image {
+            width: 32,
+            height: 32,
+            bit_depth: 8,
+            has_alpha: false,
+            data: pixels.iter().map(|&b| u16::from(b)).collect(),
+        };
+        let mut pixels2 = pixels;
+        for b in &mut pixels2 {
+            *b = b.wrapping_add(30);
+        }
+        let img2 = crate::Image {
+            width: 32,
+            height: 32,
+            bit_depth: 8,
+            has_alpha: false,
+            data: pixels2.iter().map(|&b| u16::from(b)).collect(),
+        };
+        let seq_bytes = crate::encode_sequence(
+            &[img1, img2],
+            &[0.1, 0.2],
+            &crate::EncodeOptions::new().with_quality(80),
+        )
+        .unwrap();
+        let info_mem = crate::read_sequence(&seq_bytes).unwrap().unwrap();
+        let info_rdr = read_sequence_reader(std::io::Cursor::new(&seq_bytes))
+            .unwrap()
+            .unwrap();
+        assert_eq!(info_mem, info_rdr);
+        let frames_mem: Vec<_> = crate::decode_sequence(&seq_bytes)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let frames_rdr: Vec<_> = decode_sequence_reader(std::io::Cursor::new(&seq_bytes))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(frames_mem.len(), frames_rdr.len());
+        for (a, b) in frames_mem.iter().zip(&frames_rdr) {
+            assert_eq!(a.data, b.data);
+        }
+        let f1 = decode_sequence_reader_frame(std::io::Cursor::new(&seq_bytes), 1).unwrap();
+        assert_eq!(f1.data, frames_mem[1].data);
+        let _ = seq_path;
     }
 }
