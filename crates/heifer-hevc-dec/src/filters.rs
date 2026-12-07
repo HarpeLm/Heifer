@@ -321,24 +321,36 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
             .is_none_or(|t| t.loop_filter_across_tiles_enabled_flag);
     let has_no_filter = info.no_filter.iter().any(|&v| v);
 
+    let w4 = info.w4;
+    let single_slice = info.slices.len() == 1;
+
     // Each segment: 4 lines across an edge on the 8×8 grid, traversed in row-major order.
     let (y_start, y_step, x_start, x_step) = if VERTICAL { (0, 4, 8, 8) } else { (8, 8, 0, 4) };
     for yq in (y_start..h).step_by(y_step) {
+        let row_iq = (yq as usize >> 2) * w4;
         for xq in (x_start..w).step_by(x_step) {
-            let (xp, yp) = if VERTICAL { (xq - 1, yq) } else { (xq, yq - 1) };
-            let iq = info.at(xq, yq);
-            if info.edges[iq] & any_edge == 0
-                || (!all_edges_filtered && !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp))
-            {
+            let iq = row_iq + (xq as usize >> 2);
+            let edge = info.edges[iq];
+            if edge & any_edge == 0 {
                 continue;
             }
-            let ip = info.at(xp, yp);
-            let bs = boundary_strength(info, ip, iq, info.edges[iq] & edge_bit != 0);
+            if !all_edges_filtered {
+                let (xp, yp) = if VERTICAL { (xq - 1, yq) } else { (xq, yq - 1) };
+                if !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp) {
+                    continue;
+                }
+            }
+            let ip = if VERTICAL { iq - 1 } else { iq - w4 };
+            let bs = boundary_strength(info, ip, iq, edge & edge_bit != 0);
             if bs == 0 {
                 continue;
             }
             let qpl = (i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1;
-            let slice = &info.slices[usize::from(info.slice[iq])];
+            let slice = if single_slice {
+                &info.slices[0]
+            } else {
+                &info.slices[usize::from(info.slice[iq])]
+            };
             let beta = beta_prime((qpl + (i32::from(slice.beta_offset_div2) << 1)).clamp(0, 51))
                 << (bit_depth - 8);
             let tc = tc_prime(
