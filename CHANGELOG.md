@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.0 — 2026-12-07
+
+**Added**
+
+- **ROI / region decoding** (`Region`, `decode_region*`, `decode_reader_region*`):
+  - Decodes only grid tiles intersecting `(x, y, width, height)` in post-`clap`/`irot`/`imir` display
+    coordinates (including 48–200 MP grids where the full image exceeds `Options::max_pixels`),
+    with non-grid / alpha fallback.
+  - `decode_reader_region*` uses a two-step `Read + Seek` plan (`Need::Info` then `Need::Region`)
+    to seek and read only the intersecting `mdat` tile extents over disk or streaming readers.
+  - Fixes 4:2:0 / 4:2:2 bilinear chroma boundary upsampling on cropped grid tiles to match full
+    decode + crop bit-for-bit across all `D4` orientations and `clap`.
+- **Cancellation & progress control** (`DecodeControl`, `DecodeProgress`, `Error::Cancelled`):
+  - Lightweight zero-dependency `Send + Sync + UnwindSafe + RefUnwindSafe` handle wired into full
+    decode, preview (`decode_preview_rgba8_with_control`), ROI decode, `Read + Seek` readers, and
+    `.heics` / `.avis` sequence iterators (`decode_sequence_with_control`,
+    `decode_sequence_frame_with_control`).
+- **Configurable HDR tone mapping & Display P3 output**:
+  - Selectable `ToneMapCurve` (`SoftShoulder`, `Reinhard`, `Aces`, `Hable`) on
+    `HdrImage::tone_map_with`, `to_srgb_rgba8_with`, and `to_srgb_with`.
+  - Display P3 output on `HdrImage` (`to_display_p3_rgba8*`, `to_display_p3*`) and at crate root
+    (`decode_display_p3`, `decode_display_p3_with_options`, `decode_display_p3_rgba8`) using
+    exact D65 matrices (`SRGB_TO_DISPLAY_P3` / `XYZ_TO_DISPLAY_P3`).
+- **Lossless ISOBMFF metadata remuxing** (`heifer_isobmff::remux`, `MetadataPatch`,
+  `MetadataAction`, `remux_metadata`, `remux_item_metadata`, `strip_exif_gps`):
+  - Edits or strips EXIF, GPS (`0x8825`), XMP, and IPTC in `.heic`, `.avif`, `.heics`, and `.avis`
+    without re-encoding pixel bitstreams, adjusting `iloc` and `moov` (`stco`/`co64`) offsets and
+    scrubbing unshared removed bytes in `mdat`/`idat`.
+- **WASM / `heifer-js` v1.2.0** (#25):
+  - Exposes `readInfo`, `decodePreview`, `decodeRegion`, `decodeDisplayP3`, `readMetadata`,
+    `stripGps`, and `remuxMetadata` with TypeScript definitions and Node tests.
+
 ## 1.1.0 — 2026-12-06
 
 **Added**
