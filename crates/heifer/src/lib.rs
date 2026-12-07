@@ -111,30 +111,64 @@ pub use encode::{
 };
 pub use hdr::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, ToneMapCurve, decode_hdr,
-    decode_hdr_with_options, read_gain_map, read_gain_map_with_options,
+    decode_hdr_region, decode_hdr_region_with_control, decode_hdr_region_with_options,
+    decode_hdr_with_control, decode_hdr_with_options, read_gain_map, read_gain_map_with_options,
 };
+pub use icc::RenderingIntent;
+
+/// Target RGB output colour space for colour-managed decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputColorSpace {
+    /// Standard sRGB (D65, sRGB transfer).
+    #[default]
+    Srgb,
+    /// Display P3 (D65, sRGB transfer).
+    DisplayP3,
+    /// Rec. 2020 (ITU-R BT.2020 primaries & transfer).
+    Rec2020,
+    /// Adobe RGB (1998).
+    AdobeRgb,
+}
+
+impl From<OutputColorSpace> for icc::TargetColorSpace {
+    fn from(value: OutputColorSpace) -> Self {
+        match value {
+            OutputColorSpace::Srgb => Self::Srgb,
+            OutputColorSpace::DisplayP3 => Self::DisplayP3,
+            OutputColorSpace::Rec2020 => Self::Rec2020,
+            OutputColorSpace::AdobeRgb => Self::AdobeRgb,
+        }
+    }
+}
 pub use heifer_isobmff::region::{Geometry, RegionItem, UserDescription};
 pub use heifer_isobmff::writer::{ALPHA_URN, DEPTH_URN};
 pub use heifer_isobmff::{
-    ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume, MetadataAction,
+    CleanAperture, ContentLightLevel, FourCC, HeifFile, ItemId, MasteringDisplayColourVolume,
+    MetadataAction, RemuxError, TransformAction,
 };
 pub use image::{Image, Sample};
 pub use iptc::{Dataset, Iptc};
 pub use metadata::{
     Exif, Metadata, MetadataPatch, Regions, item_iptc, item_metadata, item_regions, read_iptc,
-    read_metadata, read_regions, remux_item_metadata, remux_metadata, strip_exif_gps,
+    read_metadata, read_regions, remux_item_metadata, remux_metadata, remux_metadata_reader,
+    strip_exif_gps, strip_exif_tags,
 };
 pub use preview::{PreviewOptions, decode_preview_rgba8, decode_preview_rgba8_with_control};
 pub use reader::{
-    ReadError, decode_reader, decode_reader_preview_rgba8,
-    decode_reader_preview_rgba8_with_control, decode_reader_region, decode_reader_region_rgba8,
-    decode_reader_region_rgba8_with_control, decode_reader_region_srgb,
+    ReadError, SequenceReader, decode_hdr_reader, decode_hdr_reader_region,
+    decode_hdr_reader_region_with_control, decode_hdr_reader_region_with_options,
+    decode_hdr_reader_with_control, decode_hdr_reader_with_options, decode_reader,
+    decode_reader_preview_rgba8, decode_reader_preview_rgba8_with_control, decode_reader_region,
+    decode_reader_region_rgba8, decode_reader_region_rgba8_with_control, decode_reader_region_srgb,
     decode_reader_region_srgb_rgba8, decode_reader_region_srgb_rgba8_with_control,
     decode_reader_region_srgb_with_options, decode_reader_region_with_control,
     decode_reader_region_with_options, decode_reader_rgba8, decode_reader_rgba8_with_control,
     decode_reader_srgb_rgba8, decode_reader_srgb_rgba8_with_control,
     decode_reader_srgb_with_control, decode_reader_with_control, decode_reader_with_options,
-    read_gain_map_reader, read_info_reader, read_metadata_reader,
+    decode_sequence_reader, decode_sequence_reader_frame,
+    decode_sequence_reader_frame_with_control, decode_sequence_reader_frame_with_options,
+    decode_sequence_reader_with_control, decode_sequence_reader_with_options, read_gain_map_reader,
+    read_info_reader, read_metadata_reader, read_sequence_reader,
 };
 pub use sequence::{
     FrameInfo, SequenceFrames, SequenceInfo, decode_sequence, decode_sequence_frame,
@@ -1022,6 +1056,75 @@ pub fn decode_display_p3_rgba8(bytes: &[u8], options: &Options) -> Result<Image<
     )
 }
 
+/// Decodes the primary image into the requested [`OutputColorSpace`] (`Srgb`, `DisplayP3`,
+/// `Rec2020`, or `AdobeRgb`).
+pub fn decode_color_space(bytes: &[u8], target: OutputColorSpace) -> Result<Image, Error> {
+    decode_color_space_with_options(bytes, target, &Options::default())
+}
+
+/// Like [`decode_color_space`], with decoding options.
+pub fn decode_color_space_with_options(
+    bytes: &[u8],
+    target: OutputColorSpace,
+    options: &Options,
+) -> Result<Image, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_color_item_controlled(&file, file.primary_id, None, options, None, target.into())
+}
+
+/// Like [`decode_color_space`], at 8 bits per sample.
+pub fn decode_color_space_rgba8(
+    bytes: &[u8],
+    target: OutputColorSpace,
+    options: &Options,
+) -> Result<Image<u8>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    decode_color_item_controlled(&file, file.primary_id, None, options, None, target.into())
+}
+
+/// Decodes the primary image into a custom output ICC profile (`B2A` LUT or Matrix/TRC RGB),
+/// using `intent` and optional `black_point_compensation`.
+pub fn decode_to_icc(
+    bytes: &[u8],
+    output_icc: &[u8],
+    intent: RenderingIntent,
+    black_point_compensation: bool,
+    options: &Options,
+) -> Result<Image, Error> {
+    let output = icc::OutputProfile::parse(output_icc, intent)?;
+    let file = HeifFile::parse(bytes)?;
+    let image = decode_item_controlled::<u16>(&file, file.primary_id, 0, options, None)?;
+    to_output_profile_with_options(
+        &file,
+        file.primary_id,
+        image,
+        options,
+        &output,
+        black_point_compensation,
+    )
+}
+
+/// Like [`decode_to_icc`], at 8 bits per sample.
+pub fn decode_to_icc_rgba8(
+    bytes: &[u8],
+    output_icc: &[u8],
+    intent: RenderingIntent,
+    black_point_compensation: bool,
+    options: &Options,
+) -> Result<Image<u8>, Error> {
+    let output = icc::OutputProfile::parse(output_icc, intent)?;
+    let file = HeifFile::parse(bytes)?;
+    let image = decode_item_controlled::<u8>(&file, file.primary_id, 0, options, None)?;
+    to_output_profile_with_options(
+        &file,
+        file.primary_id,
+        image,
+        options,
+        &output,
+        black_point_compensation,
+    )
+}
+
 /// Decodes a rectangular region of interest (`region`) of the primary image in post-transform
 /// display coordinates.
 ///
@@ -1429,6 +1532,49 @@ fn to_target_color_with_options<S: Sample>(
     match nclx(file, id)? {
         Some((primaries, transfer)) => {
             match icc::from_primaries_to(&mut image, primaries, transfer, peak_nits, target) {
+                Ok(()) => Ok(image),
+                Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
+                Err(e) => Err(e),
+            }
+        }
+        None => Ok(image),
+    }
+}
+
+fn to_output_profile_with_options<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    mut image: Image<S>,
+    options: &Options,
+    output: &icc::OutputProfile,
+    bpc: bool,
+) -> Result<Image<S>, Error> {
+    if let Some(icc) = file.icc_profile(id)? {
+        return match icc::Profile::parse(icc) {
+            Ok(profile) => {
+                profile.to_output_profile(&mut image, output, bpc);
+                Ok(image)
+            }
+            Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
+            Err(e) => Err(e),
+        };
+    }
+    let peak_nits = file
+        .content_light_level(id)?
+        .map(|c| f32::from(c.max_content_light_level))
+        .filter(|&v| v > 0.0)
+        .or_else(|| {
+            file.mastering_display_colour_volume(id)
+                .ok()
+                .flatten()
+                .map(|m| m.max_display_mastering_luminance as f32 / 10_000.0)
+                .filter(|&v| v > 0.0)
+        });
+    match nclx(file, id)? {
+        Some((primaries, transfer)) => {
+            match icc::from_primaries_to_output_profile(
+                &mut image, primaries, transfer, peak_nits, output, bpc,
+            ) {
                 Ok(()) => Ok(image),
                 Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
                 Err(e) => Err(e),
