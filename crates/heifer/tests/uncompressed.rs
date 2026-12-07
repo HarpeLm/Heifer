@@ -373,22 +373,16 @@ fn eight_bit_wide_decoding_matches() {
 }
 
 #[test]
-fn unsupported_uncompressed_layouts_are_refused() {
+fn blocks_and_little_endian_decode_and_unsupported_layouts_are_refused() {
     let mut layout = Layout::new(2, 2, &[c8(), c8(), c8()], &[4, 5, 6]);
     layout.block_size = 1;
-    let error = heifer::decode(&uncompressed_file(&layout, &[0; 12])).unwrap_err();
-    assert!(
-        matches!(&error, Error::Unsupported(m) if m.contains("blocks")),
-        "{error}"
-    );
+    let img = heifer::decode(&uncompressed_file(&layout, &[0; 12])).unwrap();
+    assert_eq!((img.width, img.height), (2, 2));
 
     let mut layout = Layout::new(2, 2, &[c8(), c8(), c8()], &[4, 5, 6]);
     layout.little_endian = true;
-    let error = heifer::decode(&uncompressed_file(&layout, &[0; 12])).unwrap_err();
-    assert!(
-        matches!(&error, Error::Unsupported(m) if m.contains("little-endian")),
-        "{error}"
-    );
+    let img = heifer::decode(&uncompressed_file(&layout, &[0; 12])).unwrap();
+    assert_eq!((img.width, img.height), (2, 2));
 
     let mut layout = Layout::new(2, 2, &[c8()], &[0]);
     layout.interleave = 5;
