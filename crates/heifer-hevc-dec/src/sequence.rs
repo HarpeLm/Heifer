@@ -95,6 +95,15 @@ impl SequenceDecoder {
     /// picture (an access unit), parameter sets included if any; the picture is returned
     /// cropped to its conformance window.
     pub fn decode(&mut self, stream: &[u8]) -> Result<Frame, Error> {
+        self.decode_or_skip(stream)?.ok_or(Error::Unimplemented(
+            "RASL picture after a random access point (its references are missing)",
+        ))
+    }
+
+    /// Like [`decode`](Self::decode), but returns `Ok(None)` when a leading RASL picture after
+    /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
+    /// unavailable.
+    pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
         let nals: Vec<NalUnit<'_>> = split_annex_b(stream)
             .map(NalUnit::parse)
             .collect::<Result<_, _>>()?;
@@ -126,9 +135,7 @@ impl SequenceDecoder {
             self.skip_rasl = new_sequence;
             self.started = true;
         } else if (nal_type == 8 || nal_type == 9) && self.skip_rasl {
-            return Err(Error::Unimplemented(
-                "RASL picture after a random access point (its references are missing)",
-            ));
+            return Ok(None);
         }
 
         let (pps, sps) = self
@@ -254,7 +261,7 @@ impl SequenceDecoder {
         {
             self.started = false;
         }
-        Ok(cropped)
+        Ok(Some(cropped))
     }
 
     /// Like [`decode`](Self::decode), but returns pictures in display order, with the output
