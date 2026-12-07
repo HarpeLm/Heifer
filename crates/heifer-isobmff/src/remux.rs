@@ -5,6 +5,7 @@
 //! `clli`, `mdcv`), and sequence tracks intact without re-encoding pixels.
 
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::boxes::ConstructionMethod;
 use crate::track::parse_tracks;
@@ -32,6 +33,38 @@ impl MetadataAction<'_> {
     }
 }
 
+/// How a lossless transform property (`irot`, `imir`, `clap`) on an image item should be
+/// handled during [`remux_metadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransformAction<T> {
+    /// Leave existing property associations of this kind untouched.
+    #[default]
+    Keep,
+    /// Remove existing property associations of this kind on the target item and set a new one.
+    Set(T),
+    /// Remove existing property associations of this kind on the target item.
+    Remove,
+}
+
+impl<T> TransformAction<T> {
+    const fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+/// Clean aperture (`clap`) crop fractions for [`TransformAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanAperture {
+    /// Width numerator / denominator.
+    pub width: (u32, u32),
+    /// Height numerator / denominator.
+    pub height: (u32, u32),
+    /// Horizontal offset numerator / denominator.
+    pub horiz_offset: (i32, u32),
+    /// Vertical offset numerator / denominator.
+    pub vert_offset: (i32, u32),
+}
+
 /// Set of metadata edits applied by [`remux_metadata`] and [`remux_item_metadata`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -42,15 +75,24 @@ pub struct MetadataUpdate<'a> {
     pub xmp: MetadataAction<'a>,
     /// Action for IPTC metadata (`iptc` or `application/x-iptc` items).
     pub iptc: MetadataAction<'a>,
+    /// Action for `irot` rotation (anti-clockwise 90° steps, `0..=3`).
+    pub rotation: TransformAction<u8>,
+    /// Action for `imir` mirroring (`true` = top-bottom, `false` = left-right).
+    pub mirror: TransformAction<bool>,
+    /// Action for `clap` clean aperture crop.
+    pub clean_aperture: TransformAction<CleanAperture>,
 }
 
 impl<'a> MetadataUpdate<'a> {
-    /// An update that leaves all metadata untouched.
+    /// An update that leaves all metadata and transforms untouched.
     pub const fn new() -> Self {
         Self {
             exif: MetadataAction::Keep,
             xmp: MetadataAction::Keep,
             iptc: MetadataAction::Keep,
+            rotation: TransformAction::Keep,
+            mirror: TransformAction::Keep,
+            clean_aperture: TransformAction::Keep,
         }
     }
 
@@ -74,6 +116,39 @@ impl<'a> MetadataUpdate<'a> {
         self.iptc = iptc;
         self
     }
+
+    /// Sets the `irot` rotation action (anti-clockwise 90° steps `0..=3`).
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: TransformAction<u8>) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Sets the `imir` mirroring action (`true` = vertical flip, `false` = horizontal flip).
+    #[must_use]
+    pub const fn with_mirror(mut self, mirror: TransformAction<bool>) -> Self {
+        self.mirror = mirror;
+        self
+    }
+
+    /// Sets the `clap` clean aperture crop action.
+    #[must_use]
+    pub const fn with_clean_aperture(mut self, clap: TransformAction<CleanAperture>) -> Self {
+        self.clean_aperture = clap;
+        self
+    }
+}
+
+/// Errors returned by [`remux_metadata_reader`] and [`remux_item_metadata_reader`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RemuxError {
+    /// I/O failure while reading or writing the container.
+    #[error("remux I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// Invalid or unsupported ISOBMFF container structure.
+    #[error(transparent)]
+    Container(#[from] Error),
 }
 
 struct TopBox<'a> {
@@ -108,6 +183,483 @@ pub fn remux_item_metadata(
     remux_item_metadata_parsed(data, &file, item_id, update)
 }
 
+/// Streaming variant of [`remux_metadata`] that reads top-level headers (`ftyp`, `meta`, `moov`)
+/// and copies `mdat` payloads in 64 KiB chunks from `reader` to `writer` without buffering the
+/// entire file in memory.
+pub fn remux_metadata_reader<R: Read + Seek, W: Write>(
+    mut reader: R,
+    writer: W,
+    update: &MetadataUpdate<'_>,
+) -> Result<(), RemuxError> {
+    let (end, spans, header_buf) = read_header_boxes(&mut reader)?;
+    let file = HeifFile::parse(&header_buf)?;
+    let primary_id = file.primary_id;
+    remux_item_metadata_reader_inner(
+        &mut reader,
+        writer,
+        end,
+        &spans,
+        &header_buf,
+        &file,
+        primary_id,
+        update,
+    )
+}
+
+/// Streaming variant of [`remux_item_metadata`], targeting `item_id`.
+pub fn remux_item_metadata_reader<R: Read + Seek, W: Write>(
+    mut reader: R,
+    writer: W,
+    item_id: ItemId,
+    update: &MetadataUpdate<'_>,
+) -> Result<(), RemuxError> {
+    let (end, spans, header_buf) = read_header_boxes(&mut reader)?;
+    let file = HeifFile::parse(&header_buf)?;
+    remux_item_metadata_reader_inner(
+        &mut reader,
+        writer,
+        end,
+        &spans,
+        &header_buf,
+        &file,
+        item_id,
+        update,
+    )
+}
+
+struct BoxSpan {
+    box_type: FourCC,
+    start: u64,
+    end: u64,
+    header_size: u64,
+    size_is_zero: bool,
+    header_offset_in_buf: Option<(usize, usize)>,
+}
+
+fn read_header_boxes<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<(u64, Vec<BoxSpan>, Vec<u8>), RemuxError> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    let mut at = 0u64;
+    let mut spans = Vec::new();
+    let mut header_buf = Vec::new();
+    for _ in 0..4096 {
+        if at >= end {
+            break;
+        }
+        reader.seek(SeekFrom::Start(at))?;
+        let avail = (end - at).min(16) as usize;
+        if avail < 8 {
+            break;
+        }
+        let mut hdr = [0u8; 16];
+        reader.read_exact(&mut hdr[..8])?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let kind = FourCC([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let (size, header_size) = match size32 {
+            0 => (end - at, 8u64),
+            1 => {
+                if avail < 16 {
+                    return Err(Error::UnexpectedEof.into());
+                }
+                reader.read_exact(&mut hdr[8..16])?;
+                (u64::from_be_bytes(hdr[8..16].try_into().unwrap()), 16u64)
+            }
+            n => (u64::from(n), 8u64),
+        };
+        if size < header_size || at.checked_add(size).is_none_or(|s| s > end) {
+            return Err(Error::InvalidBoxSize {
+                box_type: kind,
+                size,
+                header_size,
+            }
+            .into());
+        }
+        let need_bytes = matches!(&kind.0, b"ftyp" | b"meta" | b"moov");
+        let header_offset_in_buf = if need_bytes {
+            let len = usize::try_from(size).map_err(|_| Error::UnexpectedEof)?;
+            reader.seek(SeekFrom::Start(at))?;
+            let off = header_buf.len();
+            header_buf.resize(off + len, 0);
+            reader.read_exact(&mut header_buf[off..off + len])?;
+            Some((off, off + len))
+        } else {
+            None
+        };
+        spans.push(BoxSpan {
+            box_type: kind,
+            start: at,
+            end: at + size,
+            header_size,
+            size_is_zero: size32 == 0,
+            header_offset_in_buf,
+        });
+        at += size;
+    }
+    Ok((end, spans, header_buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remux_item_metadata_reader_inner<'a, R: Read + Seek, W: Write>(
+    reader: &mut R,
+    mut writer: W,
+    end: u64,
+    spans: &[BoxSpan],
+    header_buf: &[u8],
+    file: &HeifFile<'_>,
+    target_id: ItemId,
+    update: &MetadataUpdate<'a>,
+) -> Result<(), RemuxError> {
+    file.item(target_id)?;
+    let has_transform =
+        !update.rotation.is_keep() || !update.mirror.is_keep() || !update.clean_aperture.is_keep();
+
+    let mut removed_ids = HashSet::new();
+    let mut collect_removed = |pred: &dyn Fn(&crate::Item) -> bool| {
+        for id in file.referencing_items(target_id, b"cdsc") {
+            if file.item(id).is_ok_and(pred) {
+                removed_ids.insert(id);
+            }
+        }
+        if let Some(&first) = file.referenced_items(target_id, b"dimg").first() {
+            for id in file.referencing_items(first, b"cdsc") {
+                if file.item(id).is_ok_and(pred) {
+                    removed_ids.insert(id);
+                }
+            }
+        }
+    };
+    if !update.exif.is_keep() {
+        collect_removed(&|i| i.item_type.0 == *b"Exif");
+    }
+    if !update.xmp.is_keep() {
+        collect_removed(&|i| {
+            i.item_type.0 == *b"mime" && i.content_type.as_deref() == Some("application/rdf+xml")
+        });
+    }
+    if !update.iptc.is_keep() {
+        collect_removed(&|i| {
+            i.item_type.0 == *b"iptc"
+                || (i.item_type.0 == *b"mime"
+                    && i.content_type.as_deref() == Some("application/x-iptc"))
+        });
+    }
+
+    let used_ids: HashSet<ItemId> = file
+        .items
+        .iter()
+        .filter(|i| !removed_ids.contains(&i.id))
+        .map(|i| i.id)
+        .collect();
+    let mut next_candidate = used_ids.iter().copied().max().unwrap_or(0) + 1;
+    let mut alloc_id = || -> ItemId {
+        while used_ids.contains(&next_candidate) {
+            next_candidate = next_candidate.saturating_add(1);
+        }
+        let id = next_candidate;
+        next_candidate = next_candidate.saturating_add(1);
+        id
+    };
+
+    let mut new_items = Vec::new();
+    let mut extra_mdat_payload = Vec::new();
+    let mut push_new =
+        |item_type: [u8; 4], content_type: Option<&'static str>, payload: &'a [u8]| {
+            let rel_offset = extra_mdat_payload.len() as u64;
+            extra_mdat_payload.extend_from_slice(payload);
+            new_items.push(NewMetaItem {
+                id: alloc_id(),
+                item_type,
+                content_type,
+                payload,
+                rel_offset,
+            });
+        };
+    if let MetadataAction::Replace(payload) = update.exif {
+        push_new(*b"Exif", None, payload);
+    }
+    if let MetadataAction::Replace(payload) = update.xmp {
+        push_new(*b"mime", Some("application/rdf+xml"), payload);
+    }
+    if let MetadataAction::Replace(payload) = update.iptc {
+        push_new(*b"iptc", None, payload);
+    }
+
+    if removed_ids.is_empty() && new_items.is_empty() && !has_transform {
+        reader.seek(SeekFrom::Start(0))?;
+        std::io::copy(reader, &mut writer)?;
+        return Ok(());
+    }
+
+    let top_boxes: Vec<TopBox<'_>> = spans
+        .iter()
+        .map(|s| TopBox {
+            box_type: s.box_type,
+            start: s.start as usize,
+            end: s.end as usize,
+            raw: s
+                .header_offset_in_buf
+                .map_or(&[][..], |(a, b)| &header_buf[a..b]),
+        })
+        .collect();
+    let meta_idx = top_boxes
+        .iter()
+        .position(|b| b.box_type.0 == *b"meta")
+        .ok_or(Error::MissingBox(FourCC(*b"meta")))?;
+
+    let mut kept_file_ranges = Vec::new();
+    let mut kept_idat_ranges = Vec::new();
+    for item in &file.items {
+        if removed_ids.contains(&item.id) {
+            continue;
+        }
+        let Some(loc) = &item.location else {
+            continue;
+        };
+        for ext in &loc.extents {
+            match loc.construction_method {
+                ConstructionMethod::File => {
+                    let len = resolved_extent_len(ext.offset, ext.length, end)?;
+                    if len > 0 {
+                        kept_file_ranges.push((ext.offset, ext.offset.saturating_add(len)));
+                    }
+                }
+                ConstructionMethod::Idat if ext.length > 0 => {
+                    kept_idat_ranges.push((ext.offset, ext.offset.saturating_add(ext.length)));
+                }
+                _ => {}
+            }
+        }
+    }
+    for track in parse_tracks(header_buf)? {
+        for s in track.samples {
+            if s.size > 0 {
+                kept_file_ranges.push((s.offset, s.offset.saturating_add(u64::from(s.size))));
+            }
+        }
+    }
+    let kept_file_merged = merge_ranges(kept_file_ranges);
+    let kept_idat_merged = merge_ranges(kept_idat_ranges);
+
+    let mut removed_file_ranges = Vec::new();
+    let mut removed_idat_ranges = Vec::new();
+    for &id in &removed_ids {
+        if let Ok(item) = file.item(id)
+            && let Some(loc) = &item.location
+        {
+            for ext in &loc.extents {
+                match loc.construction_method {
+                    ConstructionMethod::File => {
+                        let len = resolved_extent_len(ext.offset, ext.length, end)?;
+                        if len > 0 {
+                            removed_file_ranges.push((ext.offset, ext.offset.saturating_add(len)));
+                        }
+                    }
+                    ConstructionMethod::Idat if ext.length > 0 => {
+                        removed_idat_ranges
+                            .push((ext.offset, ext.offset.saturating_add(ext.length)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let meta_parsed = crate::read_box_header(top_boxes[meta_idx].raw)?;
+    let meta_raw = top_boxes[meta_idx].raw;
+    let meta_content = &meta_raw[meta_parsed.header_size as usize..];
+    let meta_full_hdr = meta_content.get(..4).ok_or(Error::UnexpectedEof)?;
+    let mut meta_children = Vec::new();
+    for b in BoxIter::new(meta_content.get(4..).ok_or(Error::UnexpectedEof)?) {
+        let b = b?;
+        let bend = b.offset + b.header.header_size as usize + b.content.len();
+        meta_children.push((b.header.box_type, &meta_content[4 + b.offset..4 + bend], b));
+    }
+
+    let mut kept_infes = Vec::new();
+    for (box_type, _, parsed) in &meta_children {
+        if box_type.0 == *b"iinf" {
+            kept_infes = extract_kept_infes(parsed.content, &removed_ids)?;
+            break;
+        }
+    }
+
+    let has_extra_mdat = !extra_mdat_payload.is_empty();
+    let extra_mdat_header_len = if has_extra_mdat {
+        if 8u64 + extra_mdat_payload.len() as u64 > u64::from(u32::MAX) {
+            16u64
+        } else {
+            8u64
+        }
+    } else {
+        0u64
+    };
+    let large_ids = file
+        .items
+        .iter()
+        .filter(|i| !removed_ids.contains(&i.id))
+        .map(|i| i.id)
+        .chain(new_items.iter().map(|n| n.id))
+        .any(|id| id > u32::from(u16::MAX));
+    let iloc_field_size: u8 =
+        if end + extra_mdat_header_len + extra_mdat_payload.len() as u64 + 1_048_576
+            > u64::from(u32::MAX)
+        {
+            8
+        } else {
+            4
+        };
+    let needs_index_size = file.items.iter().any(|item| {
+        !removed_ids.contains(&item.id)
+            && item
+                .location
+                .as_ref()
+                .is_some_and(|loc| loc.extents.iter().any(|e| e.index != 0))
+    });
+    let iloc_index_size: u8 = if needs_index_size { iloc_field_size } else { 0 };
+    let needs_v1 = needs_index_size
+        || file.items.iter().any(|item| {
+            !removed_ids.contains(&item.id)
+                && item
+                    .location
+                    .as_ref()
+                    .is_some_and(|l| l.construction_method != ConstructionMethod::File)
+        });
+
+    let iinf_box = build_iinf_box(file, &kept_infes, &removed_ids, &new_items, large_ids);
+    let iref_box = build_iref_box(file, target_id, &removed_ids, &new_items, large_ids);
+    let iprp_box = if has_transform {
+        Some(build_iprp_box(&meta_children, file, target_id, update)?)
+    } else {
+        None
+    };
+
+    let mut box_starts: Vec<u64> = spans.iter().map(|s| s.start).collect();
+    let mut extra_mdat_start: u64 = end;
+    let mut final_meta = Vec::new();
+    let mut final_moovs: Vec<(usize, Vec<u8>)> = Vec::new();
+
+    for _ in 0..5 {
+        let extra_data_start = extra_mdat_start + extra_mdat_header_len;
+        let iloc_box = build_iloc_box(
+            file,
+            &removed_ids,
+            &new_items,
+            extra_data_start,
+            end,
+            &top_boxes,
+            &box_starts,
+            iloc_field_size,
+            iloc_index_size,
+            large_ids,
+            needs_v1,
+        )?;
+        final_meta = build_meta_box(
+            meta_full_hdr,
+            &meta_children,
+            &iinf_box,
+            &iloc_box,
+            iref_box.as_deref(),
+            iprp_box.as_deref(),
+            &removed_idat_ranges,
+            &kept_idat_merged,
+        );
+        final_moovs.clear();
+        let mut cursor = 0u64;
+        let mut next_starts = Vec::with_capacity(spans.len());
+        for (idx, s) in spans.iter().enumerate() {
+            next_starts.push(cursor);
+            let box_len = if idx == meta_idx {
+                final_meta.len() as u64
+            } else if s.box_type.0 == *b"moov" {
+                let updated = rewrite_moov_offsets(top_boxes[idx].raw, &top_boxes, &box_starts)?;
+                let len = updated.len() as u64;
+                final_moovs.push((idx, updated));
+                len
+            } else {
+                s.end - s.start
+            };
+            cursor += box_len;
+        }
+        let next_extra_start = cursor;
+        if next_starts == box_starts && next_extra_start == extra_mdat_start {
+            break;
+        }
+        box_starts = next_starts;
+        extra_mdat_start = next_extra_start;
+    }
+
+    let mut chunk_buf = vec![0u8; 64 * 1024];
+    for (idx, s) in spans.iter().enumerate() {
+        if idx == meta_idx {
+            writer.write_all(&final_meta)?;
+        } else if let Some(moov) = final_moovs
+            .iter()
+            .find_map(|(i, b)| (*i == idx).then_some(b))
+        {
+            writer.write_all(moov)?;
+        } else {
+            let box_len = s.end - s.start;
+            let mut read_pos = s.start;
+            if has_extra_mdat && s.size_is_zero {
+                if let Ok(len32) = u32::try_from(box_len) {
+                    writer.write_all(&len32.to_be_bytes())?;
+                    writer.write_all(&s.box_type.0)?;
+                    read_pos += 8;
+                } else {
+                    let body_len = box_len - s.header_size;
+                    writer.write_all(&1u32.to_be_bytes())?;
+                    writer.write_all(&s.box_type.0)?;
+                    writer.write_all(&(16 + body_len).to_be_bytes())?;
+                    read_pos += s.header_size;
+                }
+            }
+            reader.seek(SeekFrom::Start(read_pos))?;
+            let content_start = s.start + s.header_size;
+            let need_scrub = s.box_type.0 == *b"mdat"
+                && removed_file_ranges
+                    .iter()
+                    .any(|&(r0, r1)| r0 < s.end && r1 > content_start);
+            while read_pos < s.end {
+                let n = (s.end - read_pos).min(chunk_buf.len() as u64) as usize;
+                reader.read_exact(&mut chunk_buf[..n])?;
+                if need_scrub {
+                    let chunk_end = read_pos + n as u64;
+                    if chunk_end > content_start {
+                        let skip_hdr = content_start.saturating_sub(read_pos) as usize;
+                        for &(r0, r1) in &removed_file_ranges {
+                            if r0 < chunk_end && r1 > read_pos + skip_hdr as u64 {
+                                scrub_slice(
+                                    &mut chunk_buf[skip_hdr..n],
+                                    read_pos + skip_hdr as u64,
+                                    r0,
+                                    r1,
+                                    &kept_file_merged,
+                                );
+                            }
+                        }
+                    }
+                }
+                writer.write_all(&chunk_buf[..n])?;
+                read_pos += n as u64;
+            }
+        }
+    }
+    if has_extra_mdat {
+        let len = extra_mdat_header_len + extra_mdat_payload.len() as u64;
+        if extra_mdat_header_len == 16 {
+            writer.write_all(&1u32.to_be_bytes())?;
+            writer.write_all(b"mdat")?;
+            writer.write_all(&len.to_be_bytes())?;
+        } else {
+            writer.write_all(&(len as u32).to_be_bytes())?;
+            writer.write_all(b"mdat")?;
+        }
+        writer.write_all(&extra_mdat_payload)?;
+    }
+    Ok(())
+}
+
 fn remux_item_metadata_parsed<'a>(
     data: &[u8],
     file: &HeifFile<'_>,
@@ -115,7 +667,9 @@ fn remux_item_metadata_parsed<'a>(
     update: &MetadataUpdate<'a>,
 ) -> Result<Vec<u8>, Error> {
     file.item(target_id)?;
-    if update.exif.is_keep() && update.xmp.is_keep() && update.iptc.is_keep() {
+    let has_transform =
+        !update.rotation.is_keep() || !update.mirror.is_keep() || !update.clean_aperture.is_keep();
+    if update.exif.is_keep() && update.xmp.is_keep() && update.iptc.is_keep() && !has_transform {
         return Ok(data.to_vec());
     }
 
@@ -191,7 +745,7 @@ fn remux_item_metadata_parsed<'a>(
         push_new(*b"iptc", None, payload);
     }
 
-    if removed_ids.is_empty() && new_items.is_empty() {
+    if removed_ids.is_empty() && new_items.is_empty() && !has_transform {
         return Ok(data.to_vec());
     }
 
@@ -371,6 +925,11 @@ fn remux_item_metadata_parsed<'a>(
 
     let iinf_box = build_iinf_box(file, &kept_infes, &removed_ids, &new_items, large_ids);
     let iref_box = build_iref_box(file, target_id, &removed_ids, &new_items, large_ids);
+    let iprp_box = if has_transform {
+        Some(build_iprp_box(&meta_children, file, target_id, update)?)
+    } else {
+        None
+    };
 
     // Fixed-point loop to converge top-level offsets (`meta`, shifted `mdat`s, `moov` `stco`/`co64`,
     // and optional trailing `mdat`).
@@ -400,6 +959,7 @@ fn remux_item_metadata_parsed<'a>(
             &iinf_box,
             &iloc_box,
             iref_box.as_deref(),
+            iprp_box.as_deref(),
             &removed_idat_ranges,
             &kept_idat_merged,
         );
@@ -820,12 +1380,14 @@ fn build_iloc_box(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_meta_box(
     meta_full_hdr: &[u8],
     children: &[(FourCC, &[u8], crate::RawBox<'_>)],
     iinf_box: &[u8],
     iloc_box: &[u8],
     iref_box: Option<&[u8]>,
+    iprp_box: Option<&[u8]>,
     removed_idat_ranges: &[(u64, u64)],
     kept_idat_merged: &[(u64, u64)],
 ) -> Vec<u8> {
@@ -834,6 +1396,7 @@ fn build_meta_box(
         let mut wrote_iinf = false;
         let mut wrote_iloc = false;
         let mut wrote_iref = false;
+        let mut wrote_iprp = false;
         for (box_type, raw, parsed) in children {
             match &box_type.0 {
                 b"iinf" => {
@@ -849,6 +1412,12 @@ fn build_meta_box(
                         meta.extend_from_slice(iref);
                     }
                     wrote_iref = true;
+                }
+                b"iprp" if iprp_box.is_some() => {
+                    if let Some(iprp) = iprp_box {
+                        meta.extend_from_slice(iprp);
+                    }
+                    wrote_iprp = true;
                 }
                 b"idat" if !removed_idat_ranges.is_empty() => {
                     let hdr_len = parsed.header.header_size as usize;
@@ -867,10 +1436,133 @@ fn build_meta_box(
         if !wrote_iref && let Some(iref) = iref_box {
             meta.extend_from_slice(iref);
         }
+        if !wrote_iprp && let Some(iprp) = iprp_box {
+            meta.extend_from_slice(iprp);
+        }
         if !wrote_iloc {
             meta.extend_from_slice(iloc_box);
         }
     })
+}
+
+fn build_iprp_box(
+    meta_children: &[(FourCC, &[u8], crate::RawBox<'_>)],
+    _file: &HeifFile<'_>,
+    target_id: ItemId,
+    update: &MetadataUpdate<'_>,
+) -> Result<Vec<u8>, Error> {
+    let mut ipco_boxes: Vec<(FourCC, Vec<u8>)> = Vec::new();
+    let mut assocs: Vec<(ItemId, Vec<(u16, bool)>)> = Vec::new();
+    if let Some((_, _, iprp)) = meta_children.iter().find(|(t, _, _)| t.0 == *b"iprp") {
+        for b in BoxIter::new(iprp.content) {
+            let b = b?;
+            if b.header.box_type.0 == *b"ipco" {
+                for prop in BoxIter::new(b.content) {
+                    let prop = prop?;
+                    let end = prop.offset + prop.header.header_size as usize + prop.content.len();
+                    ipco_boxes.push((prop.header.box_type, b.content[prop.offset..end].to_vec()));
+                }
+            } else if b.header.box_type.0 == *b"ipma" {
+                for (id, list) in crate::boxes::parse_property_associations(b.content)? {
+                    assocs.push((
+                        id,
+                        list.into_iter().map(|a| (a.index, a.essential)).collect(),
+                    ));
+                }
+            }
+        }
+    }
+    let entry = match assocs.iter_mut().find(|(id, _)| *id == target_id) {
+        Some((_, list)) => list,
+        None => {
+            assocs.push((target_id, Vec::new()));
+            &mut assocs.last_mut().expect("pushed").1
+        }
+    };
+
+    let remove_kind = |list: &mut Vec<(u16, bool)>, boxes: &[(FourCC, Vec<u8>)], kind: [u8; 4]| {
+        list.retain(|&(idx, _)| {
+            idx == 0
+                || boxes
+                    .get(usize::from(idx - 1))
+                    .is_none_or(|(t, _)| t.0 != kind)
+        });
+    };
+
+    if !update.rotation.is_keep() {
+        remove_kind(entry, &ipco_boxes, *b"irot");
+        if let TransformAction::Set(angle) = update.rotation {
+            ipco_boxes.push((
+                FourCC(*b"irot"),
+                make_box(b"irot", |b| b.push(angle & 0x03)),
+            ));
+            entry.push((ipco_boxes.len() as u16, true));
+        }
+    }
+    if !update.mirror.is_keep() {
+        remove_kind(entry, &ipco_boxes, *b"imir");
+        if let TransformAction::Set(vertical_flip) = update.mirror {
+            ipco_boxes.push((
+                FourCC(*b"imir"),
+                make_box(b"imir", |b| b.push(u8::from(!vertical_flip))),
+            ));
+            entry.push((ipco_boxes.len() as u16, true));
+        }
+    }
+    if !update.clean_aperture.is_keep() {
+        remove_kind(entry, &ipco_boxes, *b"clap");
+        if let TransformAction::Set(c) = update.clean_aperture {
+            ipco_boxes.push((
+                FourCC(*b"clap"),
+                make_box(b"clap", |b| {
+                    b.extend_from_slice(&c.width.0.to_be_bytes());
+                    b.extend_from_slice(&c.width.1.to_be_bytes());
+                    b.extend_from_slice(&c.height.0.to_be_bytes());
+                    b.extend_from_slice(&c.height.1.to_be_bytes());
+                    b.extend_from_slice(&c.horiz_offset.0.to_be_bytes());
+                    b.extend_from_slice(&c.horiz_offset.1.to_be_bytes());
+                    b.extend_from_slice(&c.vert_offset.0.to_be_bytes());
+                    b.extend_from_slice(&c.vert_offset.1.to_be_bytes());
+                }),
+            ));
+            entry.push((ipco_boxes.len() as u16, true));
+        }
+    }
+
+    let large_ids = assocs.iter().any(|(id, _)| *id > u32::from(u16::MAX));
+    let large_idx = ipco_boxes.len() > 127;
+    Ok(make_box(b"iprp", |iprp| {
+        iprp.extend(make_box(b"ipco", |ipco| {
+            for (_, raw) in &ipco_boxes {
+                ipco.extend_from_slice(raw);
+            }
+        }));
+        iprp.extend(full_box(
+            b"ipma",
+            u8::from(large_ids),
+            u32::from(large_idx),
+            |ipma| {
+                ipma.extend_from_slice(&(assocs.len() as u32).to_be_bytes());
+                for (id, list) in &assocs {
+                    if large_ids {
+                        ipma.extend_from_slice(&id.to_be_bytes());
+                    } else {
+                        ipma.extend_from_slice(&(*id as u16).to_be_bytes());
+                    }
+                    ipma.push(list.len().min(255) as u8);
+                    for &(idx, essential) in list.iter().take(255) {
+                        if large_idx {
+                            let v = idx | if essential { 0x8000 } else { 0 };
+                            ipma.extend_from_slice(&v.to_be_bytes());
+                        } else {
+                            let v = (idx as u8 & 0x7F) | if essential { 0x80 } else { 0 };
+                            ipma.push(v);
+                        }
+                    }
+                }
+            },
+        ));
+    }))
 }
 
 fn remap_offset(
