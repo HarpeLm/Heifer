@@ -138,6 +138,9 @@ impl SequenceDecoder {
     pub fn decode(&mut self, _stream: &[u8]) -> Result<Frame, Error> {
         Err(Error)
     }
+    pub fn decode_or_skip(&mut self, _stream: &[u8]) -> Result<Option<Frame>, Error> {
+        Err(Error)
+    }
 }
 
 pub fn decode_error(e: Error, _index: usize) -> crate::Error {
