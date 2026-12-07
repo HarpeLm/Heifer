@@ -15,6 +15,8 @@ categories = ["multimedia::images", "multimedia::encoding", "parser-implementati
 [dependencies]
 thiserror.workspace = true
 heifer-isobmff.workspace = true
+miniz_oxide = "0.8"
+brotli-decompressor = "5"
 heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
