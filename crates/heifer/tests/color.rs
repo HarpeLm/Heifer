@@ -354,3 +354,69 @@ fn export_10bit_display_p3_with_exif_xmp_iptc_round_trips() {
         );
     }
 }
+
+#[test]
+fn output_color_spaces_custom_icc_and_direct_hdr_encode_work() {
+    use heifer_isobmff::boxes::{ColorInfo, Property};
+
+    let image = Image::filled(8, 8, 10, [600, 400, 200, 1023]);
+    let pq_opts = EncodeOptions::new().with_hdr_pq().with_quality(90);
+    let mut clli = heifer::ContentLightLevel::default();
+    clli.max_content_light_level = 1000;
+    clli.max_pic_average_light_level = 400;
+    let meta = Metadata::new().with_content_light_level(clli);
+    let heic_pq = heifer::encode_with_metadata(&image, &meta, &pq_opts).unwrap();
+
+    let file = heifer::HeifFile::parse(&heic_pq).unwrap();
+    let has_pq_nclx = file.item_properties(file.primary_id).unwrap().any(|p| {
+        matches!(
+            p,
+            Property::Color(ColorInfo::Nclx {
+                primaries: 9,
+                transfer: 16,
+                matrix: 9,
+                ..
+            })
+        )
+    });
+    assert!(has_pq_nclx);
+    assert_eq!(
+        file.content_light_level(file.primary_id).unwrap(),
+        Some(clli)
+    );
+
+    let rec2020 = heifer::decode_color_space(&heic_pq, heifer::OutputColorSpace::Rec2020).unwrap();
+    let adobe = heifer::decode_color_space(&heic_pq, heifer::OutputColorSpace::AdobeRgb).unwrap();
+    assert_eq!((rec2020.width, rec2020.height), (8, 8));
+    assert_eq!((adobe.width, adobe.height), (8, 8));
+
+    let p3_icc = display_p3_profile();
+    let to_p3 = heifer::decode_to_icc(
+        &heic_pq,
+        &p3_icc,
+        heifer::RenderingIntent::RelativeColorimetric,
+        true,
+        &heifer::Options::default(),
+    )
+    .unwrap();
+    assert_eq!((to_p3.width, to_p3.height), (8, 8));
+
+    let hlg_opts = EncodeOptions::new().with_hdr_hlg().with_quality(90);
+    let heic_hlg = heifer::encode_with_metadata(&image, &meta, &hlg_opts).unwrap();
+    let file_hlg = heifer::HeifFile::parse(&heic_hlg).unwrap();
+    let has_hlg_nclx = file_hlg
+        .item_properties(file_hlg.primary_id)
+        .unwrap()
+        .any(|p| {
+            matches!(
+                p,
+                Property::Color(ColorInfo::Nclx {
+                    primaries: 9,
+                    transfer: 18,
+                    matrix: 9,
+                    ..
+                })
+            )
+        });
+    assert!(has_hlg_nclx);
+}
