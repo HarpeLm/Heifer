@@ -7,18 +7,44 @@
 //! `log_gain = min + (max − min) × map^(1 / gamma)` and `weight` moves from 0 (base rendition)
 //! to ±1 (alternate rendition) with the display headroom.
 
-use heifer_isobmff::HeifFile;
+use heifer_isobmff::{HeifFile, ItemId};
 
 use super::{HdrImage, Linearizer, Transfer};
-use crate::{Error, Options, decode_item_with};
+use crate::{
+    DecodeControl, Error, Options, Region, decode_item_controlled, decode_item_with,
+    decode_region_item,
+};
+
+/// Returns the `tmap` base and gain-map item IDs, if an ISO 21496-1 `tmap` exists.
+pub(crate) fn item_ids(file: &HeifFile<'_>) -> Vec<ItemId> {
+    match find(file) {
+        Ok(Some(g)) => vec![g.base, g.map],
+        _ => Vec::new(),
+    }
+}
 
 /// Decodes the image of the file's `tmap` item for a display of `max_headroom`, or `None` when
 /// the file has no ISO 21496-1 gain map.
+#[allow(dead_code)]
 pub(super) fn decode(
     file: &HeifFile<'_>,
     options: &Options,
     max_headroom: f32,
 ) -> Result<Option<HdrImage>, Error> {
+    decode_controlled(file, options, max_headroom, None, None)
+}
+
+/// Like [`decode`], supporting optional ROI `region` and [`DecodeControl`].
+pub(super) fn decode_controlled(
+    file: &HeifFile<'_>,
+    options: &Options,
+    max_headroom: f32,
+    region: Option<Region>,
+    control: Option<&DecodeControl>,
+) -> Result<Option<HdrImage>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     // Unusable metadata leaves the other renditions of the file.
     let Ok(Some(gain)) = find(file) else {
         return Ok(None);
@@ -31,9 +57,31 @@ pub(super) fn decode(
     {
         return Ok(None);
     }
-    let base = decode_item_with(file, gain.base, 0, options)?;
-    let map = decode_item_with(file, gain.map, 0, options)?;
-    apply(base, map, gain.metadata, max_headroom, primaries, transfer).map(Some)
+    let full_size = if region.is_some() {
+        let info = crate::item_info(file, gain.base)?;
+        Some((info.width, info.height))
+    } else {
+        None
+    };
+    let base = match region {
+        Some(r) => decode_region_item::<u16>(file, gain.base, r, options, control)?,
+        None => decode_item_controlled(file, gain.base, 0, options, control)?,
+    };
+    let map = decode_item_controlled(file, gain.map, 0, options, control)?;
+    let full_region = match (region, full_size) {
+        (Some(r), Some((fw, fh))) => Some((r.x, r.y, fw, fh)),
+        _ => None,
+    };
+    apply(
+        base,
+        map,
+        gain.metadata,
+        max_headroom,
+        primaries,
+        transfer,
+        full_region,
+    )
+    .map(Some)
 }
 
 /// Reads the gain map of the file's `tmap` item as linear `0.0..=1.0` gains with its headroom,
@@ -300,6 +348,7 @@ fn apply(
     max_headroom: f32,
     primaries: u16,
     transfer: Transfer,
+    region: Option<(u32, u32, u32, u32)>,
 ) -> Result<HdrImage, Error> {
     if base.width == 0 || base.height == 0 || map.width == 0 || map.height == 0 {
         return Err(Error::Invalid("ISO 21496-1 image or gain map size is zero"));
@@ -322,6 +371,7 @@ fn apply(
     }
     let map_max = f32::from(map.max_value());
     let linearizer = Linearizer::new(transfer, base.max_value());
+    let (x0, y0, full_w, full_h) = region.unwrap_or((0, 0, base.width, base.height));
     let mut data = Vec::with_capacity(base.width as usize * base.height as usize * 3);
     for (index, pixel) in base.data.chunks_exact(4).enumerate() {
         let (x, y) = (index as u32 % base.width, index as u32 / base.width);
@@ -335,7 +385,7 @@ fn apply(
             for (channel, output) in working.iter_mut().enumerate() {
                 let map_channel = if metadata.multichannel { channel } else { 0 };
                 let map_sample =
-                    sample_map(&map, x, y, base.width, base.height, map_channel) / map_max;
+                    sample_map(&map, x0 + x, y0 + y, full_w, full_h, map_channel) / map_max;
                 let log_gain = metadata.min[channel]
                     + (metadata.max[channel] - metadata.min[channel])
                         * map_sample.powf(1.0 / metadata.gamma[channel]);
@@ -595,11 +645,20 @@ mod tests {
         };
         let metadata = parse_metadata(&tmap_payload()).unwrap();
 
-        let hdr = apply(base.clone(), map.clone(), metadata, 4.0, 1, Transfer::Sdr).unwrap();
+        let hdr = apply(
+            base.clone(),
+            map.clone(),
+            metadata,
+            4.0,
+            1,
+            Transfer::Sdr,
+            None,
+        )
+        .unwrap();
         assert!((hdr.data[0] - srgb_to_linear(128.0 / 255.0) * 4.0).abs() < 1e-5);
         assert_eq!(hdr.headroom, 4.0);
 
-        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr, None).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0)).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
@@ -626,7 +685,7 @@ mod tests {
         metadata.min = [2.0; 3];
         metadata.max = [2.0; 3];
 
-        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr).unwrap();
+        let sdr = apply(base, map, metadata, 1.0, 1, Transfer::Sdr, None).unwrap();
         assert!((sdr.data[0] - srgb_to_linear(128.0 / 255.0) / 4.0).abs() < 1e-6);
         assert_eq!(sdr.headroom, 1.0);
     }
@@ -652,7 +711,7 @@ mod tests {
         metadata.alternate_headroom = 1.0;
         metadata.max = [0.0, 1.0, 2.0];
 
-        let hdr = apply(base, map, metadata, 2.0, 1, Transfer::Sdr).unwrap();
+        let hdr = apply(base, map, metadata, 2.0, 1, Transfer::Sdr, None).unwrap();
         assert!((hdr.data[0] - 1.0).abs() < 1e-6);
         assert!((hdr.data[1] - 2.0_f32.powf(128.0 / 255.0)).abs() < 1e-5);
         assert!((hdr.data[2] - 4.0).abs() < 1e-5);
