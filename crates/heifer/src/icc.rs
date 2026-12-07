@@ -41,6 +41,20 @@ const XYZ_TO_DISPLAY_P3: [[f32; 3]; 3] = [
     [0.035_846, -0.076_172, 0.956_884],
 ];
 
+/// XYZ (D65) to linear Rec. 2020.
+const XYZ_TO_REC2020: [[f32; 3]; 3] = [
+    [1.716_651_2, -0.355_670_8, -0.253_366_3],
+    [-0.666_684_4, 1.616_481_2, 0.015_768_5],
+    [0.017_639_9, -0.042_770_6, 0.942_103_1],
+];
+
+/// XYZ (D65) to linear Adobe RGB (1998).
+const XYZ_TO_ADOBE_RGB: [[f32; 3]; 3] = [
+    [2.041_369, -0.564_946_4, -0.344_694_4],
+    [-0.969_266, 1.876_010_8, 0.041_556],
+    [0.013_447_4, -0.118_389_7, 1.015_409_6],
+];
+
 /// Linear sRGB (D65) to linear Display P3 (D65).
 pub(crate) const SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
     [0.822_462, 0.177_538, 0.0],
@@ -48,11 +62,13 @@ pub(crate) const SRGB_TO_DISPLAY_P3: [[f32; 3]; 3] = [
     [0.017_083, 0.072_397, 0.910_520],
 ];
 
-/// Target RGB output colour space (both use the sRGB/Display P3 OETF).
+/// Target RGB output colour space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetColorSpace {
     Srgb,
     DisplayP3,
+    Rec2020,
+    AdobeRgb,
 }
 
 impl TargetColorSpace {
@@ -60,8 +76,32 @@ impl TargetColorSpace {
         match self {
             Self::Srgb => XYZ_TO_SRGB,
             Self::DisplayP3 => XYZ_TO_DISPLAY_P3,
+            Self::Rec2020 => XYZ_TO_REC2020,
+            Self::AdobeRgb => XYZ_TO_ADOBE_RGB,
         }
     }
+
+    fn encode(self, linear: f32) -> f32 {
+        match self {
+            Self::Srgb | Self::DisplayP3 => linear_to_srgb(linear),
+            Self::Rec2020 => linear_to_rec2020(linear),
+            Self::AdobeRgb => linear_to_adobe_rgb(linear),
+        }
+    }
+}
+
+/// ICC rendering intent used when converting to a custom output ICC profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderingIntent {
+    /// Perceptual (`B2A0`).
+    Perceptual,
+    /// Relative colorimetric (`B2A1`).
+    #[default]
+    RelativeColorimetric,
+    /// Saturation (`B2A2`).
+    Saturation,
+    /// Absolute colorimetric (`B2A1` without D50 white-point scaling).
+    AbsoluteColorimetric,
 }
 
 pub(crate) fn srgb_to_display_p3_linear(rgb: [f32; 3]) -> [f32; 3] {
@@ -85,7 +125,7 @@ const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.
 
 /// A per-channel tone curve, encoded value to linear light.
 #[derive(Debug, Clone, PartialEq)]
-enum Curve {
+pub(crate) enum Curve {
     /// Linear: the encoded value is already linear.
     Identity,
     /// A pure power law.
@@ -164,6 +204,35 @@ impl Curve {
             }
         }
     }
+
+    /// Inverse of `apply`: encoded value in `0.0..=1.0` for linear `y`.
+    fn invert(&self, y: f32) -> f32 {
+        let y = y.clamp(0.0, 1.0);
+        match self {
+            Self::Identity => y,
+            Self::Gamma(g) => {
+                if *g > 0.0 {
+                    y.powf(1.0 / *g)
+                } else {
+                    y
+                }
+            }
+            Self::Srgb => linear_to_srgb(y),
+            Self::Rec709 => linear_to_rec2020(y),
+            Self::Sampled(_) | Self::Parametric { .. } => {
+                let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                for _ in 0..16 {
+                    let mid = 0.5 * (lo + hi);
+                    if self.apply(mid) < y {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                0.5 * (lo + hi)
+            }
+        }
+    }
 }
 
 /// The `nclx` transfer characteristics of a code point, as a curve to linear light.
@@ -191,6 +260,18 @@ fn compose(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
 /// Applies the matrix `m` to the vector `v`.
 fn mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+}
+
+/// Inverts a 3×3 matrix.
+fn inv3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let c0 = solve3(m, [1.0, 0.0, 0.0]);
+    let c1 = solve3(m, [0.0, 1.0, 0.0]);
+    let c2 = solve3(m, [0.0, 0.0, 1.0]);
+    [
+        [c0[0], c1[0], c2[0]],
+        [c0[1], c1[1], c2[1]],
+        [c0[2], c1[2], c2[2]],
+    ]
 }
 
 /// Bradford-adapts colour from the white point `source` to `target`.
@@ -261,10 +342,18 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
     // Code points are H.273 colour primaries.
     let (r, g, b, w) = match primaries {
         1 | 2 => {
-            return Some(match target {
-                TargetColorSpace::Srgb => IDENTITY,
-                TargetColorSpace::DisplayP3 => SRGB_TO_DISPLAY_P3,
-            });
+            if target == TargetColorSpace::Srgb {
+                return Some(IDENTITY);
+            }
+            if target == TargetColorSpace::DisplayP3 {
+                return Some(SRGB_TO_DISPLAY_P3);
+            }
+            (
+                (0.640, 0.330),
+                (0.300, 0.600),
+                (0.150, 0.060),
+                (0.3127, 0.3290),
+            )
         }
         5 => (
             (0.640, 0.330),
@@ -278,12 +367,17 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
             (0.155, 0.070),
             (0.3127, 0.3290),
         ),
-        9 => (
-            (0.708, 0.292),
-            (0.170, 0.797),
-            (0.131, 0.046),
-            (0.3127, 0.3290),
-        ),
+        9 => {
+            if target == TargetColorSpace::Rec2020 {
+                return Some(IDENTITY);
+            }
+            (
+                (0.708, 0.292),
+                (0.170, 0.797),
+                (0.131, 0.046),
+                (0.3127, 0.3290),
+            )
+        }
         11 => (
             (0.680, 0.320),
             (0.265, 0.690),
@@ -321,20 +415,35 @@ pub(crate) fn linear_to_srgb(x: f32) -> f32 {
     }
 }
 
-/// Encodes linear sRGB to `max`-bit samples through a fine table with linear interpolation.
-/// The sRGB curve is continuous but not polynomial; 4096 steps stay within a fraction of a
-/// 16-bit sample.
-struct SrgbEncoder {
+/// The Rec. 2020 transfer function, linear light to encoded value.
+pub(crate) fn linear_to_rec2020(x: f32) -> f32 {
+    const ALPHA: f32 = 1.099_296_8;
+    const BETA: f32 = 0.018_053_968;
+    let x = x.clamp(0.0, 1.0);
+    if x < BETA {
+        4.5 * x
+    } else {
+        ALPHA * x.powf(0.45) - (ALPHA - 1.0)
+    }
+}
+
+/// The Adobe RGB (1998) transfer function, linear light to encoded value.
+pub(crate) fn linear_to_adobe_rgb(x: f32) -> f32 {
+    x.clamp(0.0, 1.0).powf(1.0 / 2.199_218_8)
+}
+
+/// Encodes linear target RGB to `max`-bit samples through a fine table with linear interpolation.
+struct TargetEncoder {
     max: u16,
     table: Vec<f32>,
 }
 
-impl SrgbEncoder {
+impl TargetEncoder {
     const STEPS: usize = 4096;
 
-    fn new(max: u16) -> Self {
+    fn new(max: u16, target: TargetColorSpace) -> Self {
         let table = (0..=Self::STEPS)
-            .map(|i| linear_to_srgb(i as f32 / Self::STEPS as f32) * f32::from(max))
+            .map(|i| target.encode(i as f32 / Self::STEPS as f32) * f32::from(max))
             .collect();
         Self { max, table }
     }
@@ -348,10 +457,11 @@ impl SrgbEncoder {
     }
 }
 
-/// Converts an image to sRGB: linearise with `curve`, mix with `matrix`, encode with sRGB.
+/// Converts an image to `target`: linearise with `curve`, mix with `matrix`, encode with `target`.
 fn convert<S: Sample>(
     image: &mut Image<S>,
     matrix: [[f32; 3]; 3],
+    target: TargetColorSpace,
     curve: impl Fn(usize, f32) -> f32,
 ) {
     let max = u32::from(image.max_value());
@@ -360,7 +470,7 @@ fn convert<S: Sample>(
     // and exact: there are only `max + 1` of them.
     let luts: [Vec<f32>; 3] =
         std::array::from_fn(|c| (0..=max).map(|v| curve(c, v as f32 * in_scale)).collect());
-    let encode = SrgbEncoder::new(image.max_value());
+    let encode = TargetEncoder::new(image.max_value(), target);
 
     for pixel in image.data.chunks_exact_mut(4) {
         let linear = [
@@ -403,16 +513,20 @@ pub(crate) fn from_primaries_to<S: Sample>(
     let matrix = primaries_matrix(primaries, target)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
     if matches!(transfer, 16 | 18) {
-        tone_map(image, matrix, transfer, peak_nits);
+        tone_map(image, matrix, transfer, peak_nits, target);
         return Ok(());
     }
     let curve = transfer_curve(transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
-    if matrix == IDENTITY && curve == Curve::Srgb {
+    if matrix == IDENTITY
+        && ((curve == Curve::Srgb
+            && matches!(target, TargetColorSpace::Srgb | TargetColorSpace::DisplayP3))
+            || (transfer == 14 && target == TargetColorSpace::Rec2020))
+    {
         // Already in the target RGB space: do not pay for a conversion, leave samples untouched.
         return Ok(());
     }
-    convert(image, matrix, |_, x| curve.apply(x));
+    convert(image, matrix, target, |_, x| curve.apply(x));
     Ok(())
 }
 
@@ -428,6 +542,7 @@ fn tone_map<S: Sample>(
     matrix: [[f32; 3]; 3],
     transfer: u16,
     peak_nits: Option<f32>,
+    target: TargetColorSpace,
 ) {
     const KNEE: f32 = 0.5;
     let max = image.max_value();
@@ -455,7 +570,7 @@ fn tone_map<S: Sample>(
             KNEE + (1.0 - KNEE) * slope * t / (1.0 + (slope - 1.0) * t)
         }
     };
-    let encode = SrgbEncoder::new(max);
+    let encode = TargetEncoder::new(max, target);
     for pixel in image.data.chunks_exact_mut(4) {
         let linear = linearizer.apply([pixel[0].to_u16(), pixel[1].to_u16(), pixel[2].to_u16()]);
         let largest = linear[0].max(linear[1]).max(linear[2]);
@@ -578,6 +693,255 @@ impl Profile {
             Self::Lut(profile) => profile.to_target(image, target),
         }
     }
+
+    pub(crate) fn to_output_profile<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        output: &OutputProfile,
+        black_point_compensation: bool,
+    ) {
+        match self {
+            Self::MatrixTrc(profile) => {
+                profile.to_output_profile(image, output, black_point_compensation);
+            }
+            Self::Lut(profile) => {
+                profile.to_output_profile(image, output, black_point_compensation);
+            }
+        }
+    }
+}
+
+/// A parsed output ICC profile (`B2A` LUT or inverted Matrix/TRC RGB).
+pub(crate) enum OutputProfile {
+    MatrixTrc {
+        xyz_d50_to_rgb: [[f32; 3]; 3],
+        curves: [Curve; 3],
+        black_point_y: f32,
+        intent: RenderingIntent,
+        wtpt_d50: Option<[f32; 3]>,
+    },
+    Lut {
+        lut: LutProfile,
+        black_point_y: f32,
+    },
+}
+
+impl OutputProfile {
+    pub(crate) fn parse(data: &[u8], intent: RenderingIntent) -> Result<Self, Error> {
+        if data.len() < 132 {
+            return Err(Error::Unsupported("truncated ICC output profile".into()));
+        }
+        let color_space = &data[16..20];
+        if !matches!(color_space, b"RGB " | b"CMYK" | b"Lab ") {
+            return Err(Error::Unsupported(
+                "ICC output profile colour space is not RGB, CMYK or Lab".into(),
+            ));
+        }
+        let pcs = match &data[20..24] {
+            b"XYZ " => Pcs::Xyz,
+            b"Lab " => Pcs::Lab,
+            _ => {
+                return Err(Error::Unsupported(
+                    "ICC output profile with an unsupported connection space".into(),
+                ));
+            }
+        };
+        let count = u32_at(data, 128).unwrap_or(0) as usize;
+        if 132 + count.saturating_mul(12) > data.len() {
+            return Err(Error::Unsupported("truncated ICC output tag table".into()));
+        }
+        let black_point_y = tag(data, count, b"bkpt")
+            .filter(|t| t.get(..4) == Some(b"XYZ ") && t.len() >= 20)
+            .map_or(0.0, |t| fixed(t, 12).clamp(0.0, 0.5));
+        let wtpt_d50 = tag(data, count, b"wtpt")
+            .filter(|t| t.get(..4) == Some(b"XYZ ") && t.len() >= 20)
+            .map(|t| [fixed(t, 8), fixed(t, 12), fixed(t, 16)]);
+
+        let order: [&[u8; 4]; 3] = match intent {
+            RenderingIntent::Perceptual => [b"B2A0", b"B2A1", b"B2A2"],
+            RenderingIntent::RelativeColorimetric | RenderingIntent::AbsoluteColorimetric => {
+                [b"B2A1", b"B2A0", b"B2A2"]
+            }
+            RenderingIntent::Saturation => [b"B2A2", b"B2A1", b"B2A0"],
+        };
+        for sig in order {
+            if let Some(t) = tag(data, count, sig)
+                && let Ok(lut) = parse_output_lut(t, pcs)
+            {
+                return Ok(Self::Lut { lut, black_point_y });
+            }
+        }
+        if color_space == b"RGB " && pcs == Pcs::Xyz {
+            let m = MatrixTrc::parse(data, count)?;
+            let xyz = |signature: &[u8; 4]| -> Option<[f32; 3]> {
+                let t = tag(data, count, signature)?;
+                if t.get(..4) != Some(b"XYZ ") || t.len() < 20 {
+                    return None;
+                }
+                Some(std::array::from_fn(|i| fixed(t, 8 + 4 * i)))
+            };
+            if let (Some(r), Some(g), Some(b)) = (xyz(b"rXYZ"), xyz(b"gXYZ"), xyz(b"bXYZ")) {
+                let to_xyz = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+                let white = mul(to_xyz, [1.0, 1.0, 1.0]);
+                let adapted = compose(adapt(white, D50), to_xyz);
+                return Ok(Self::MatrixTrc {
+                    xyz_d50_to_rgb: inv3(adapted),
+                    curves: m.curves,
+                    black_point_y,
+                    intent,
+                    wtpt_d50,
+                });
+            }
+        }
+        Err(Error::Unsupported(
+            "ICC output profile without B2A LUT or RGB Matrix/TRC".into(),
+        ))
+    }
+
+    fn encode_from_xyz_d50<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        src_bp_y: f32,
+        bpc: bool,
+        to_xyz_d50: impl Fn(&[S]) -> [f32; 3],
+    ) {
+        let max = image.max_value();
+        let max_f = f32::from(max);
+        let dst_bp_y = match self {
+            Self::MatrixTrc { black_point_y, .. } | Self::Lut { black_point_y, .. } => {
+                *black_point_y
+            }
+        };
+        let apply_bpc = |xyz: [f32; 3]| -> [f32; 3] {
+            if !bpc || (src_bp_y == 0.0 && dst_bp_y == 0.0) {
+                return xyz;
+            }
+            let src_span = (1.0 - src_bp_y).max(1e-4);
+            let scale = (1.0 - dst_bp_y) / src_span;
+            [
+                ((xyz[0] - src_bp_y * D50[0]) * scale + dst_bp_y * D50[0]).max(0.0),
+                ((xyz[1] - src_bp_y) * scale + dst_bp_y).max(0.0),
+                ((xyz[2] - src_bp_y * D50[2]) * scale + dst_bp_y * D50[2]).max(0.0),
+            ]
+        };
+
+        match self {
+            Self::MatrixTrc {
+                xyz_d50_to_rgb,
+                curves,
+                intent,
+                wtpt_d50,
+                ..
+            } => {
+                let m = if *intent == RenderingIntent::AbsoluteColorimetric
+                    && let Some(wtpt) = wtpt_d50
+                {
+                    compose(*xyz_d50_to_rgb, adapt(D50, *wtpt))
+                } else {
+                    *xyz_d50_to_rgb
+                };
+                for px in image.data.chunks_exact_mut(4) {
+                    let xyz = apply_bpc(to_xyz_d50(px));
+                    let rgb = mul(m, xyz);
+                    px[0] = S::from_u16(
+                        (curves[0].invert(rgb[0]) * max_f).round().clamp(0.0, max_f) as u16,
+                    );
+                    px[1] = S::from_u16(
+                        (curves[1].invert(rgb[1]) * max_f).round().clamp(0.0, max_f) as u16,
+                    );
+                    px[2] = S::from_u16(
+                        (curves[2].invert(rgb[2]) * max_f).round().clamp(0.0, max_f) as u16,
+                    );
+                }
+            }
+            Self::Lut { lut, .. } => {
+                for px in image.data.chunks_exact_mut(4) {
+                    let xyz = apply_bpc(to_xyz_d50(px));
+                    let mut value = match lut.pcs {
+                        Pcs::Xyz => [
+                            (xyz[0] / MAX_ENCODEABLE_XYZ).clamp(0.0, 1.0),
+                            (xyz[1] / MAX_ENCODEABLE_XYZ).clamp(0.0, 1.0),
+                            (xyz[2] / MAX_ENCODEABLE_XYZ).clamp(0.0, 1.0),
+                        ],
+                        Pcs::Lab => {
+                            let lab = xyz_to_lab(xyz);
+                            if lut.lab_v2 {
+                                let scale = 65280.0 / 65535.0;
+                                [
+                                    (lab[0] / 100.0 * scale).clamp(0.0, 1.0),
+                                    ((lab[1] + 128.0) / 255.0 * scale).clamp(0.0, 1.0),
+                                    ((lab[2] + 128.0) / 255.0 * scale).clamp(0.0, 1.0),
+                                ]
+                            } else {
+                                [
+                                    (lab[0] / 100.0).clamp(0.0, 1.0),
+                                    ((lab[1] + 128.0) / 255.0).clamp(0.0, 1.0),
+                                    ((lab[2] + 128.0) / 255.0).clamp(0.0, 1.0),
+                                ]
+                            }
+                        }
+                    };
+                    for stage in &lut.stages {
+                        match stage {
+                            Stage::Curves3(curves) => {
+                                value = std::array::from_fn(|c| curves[c].apply(value[c]));
+                            }
+                            Stage::Matrix { matrix, offset } => {
+                                let m = mul(*matrix, value);
+                                value = [m[0] + offset[0], m[1] + offset[1], m[2] + offset[2]];
+                            }
+                            Stage::Clut3(clut) => value = clut.apply(value),
+                            Stage::Curves4(_) | Stage::Clut4(_) => {}
+                        }
+                    }
+                    px[0] = S::from_u16((value[0] * max_f).round().clamp(0.0, max_f) as u16);
+                    px[1] = S::from_u16((value[1] * max_f).round().clamp(0.0, max_f) as u16);
+                    px[2] = S::from_u16((value[2] * max_f).round().clamp(0.0, max_f) as u16);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn from_primaries_to_output_profile<S: Sample>(
+    image: &mut Image<S>,
+    primaries: u16,
+    transfer: u16,
+    peak_nits: Option<f32>,
+    output: &OutputProfile,
+    bpc: bool,
+) -> Result<(), Error> {
+    if matches!(transfer, 16 | 18) {
+        from_primaries_to(
+            image,
+            primaries,
+            transfer,
+            peak_nits,
+            TargetColorSpace::Srgb,
+        )?;
+        let srgb = Profile::MatrixTrc(MatrixTrc {
+            curves: [Curve::Srgb, Curve::Srgb, Curve::Srgb],
+            to_xyz_d65: Some(inv3(XYZ_TO_SRGB)),
+        });
+        srgb.to_output_profile(image, output, bpc);
+        return Ok(());
+    }
+    let curve = transfer_curve(transfer)
+        .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
+    let to_srgb_m = primaries_matrix(primaries, TargetColorSpace::Srgb)
+        .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
+    let to_xyz_d50 = compose(adapt(D65, D50), compose(inv3(XYZ_TO_SRGB), to_srgb_m));
+    let max_f = f32::from(image.max_value());
+    let scale = 1.0 / max_f;
+    output.encode_from_xyz_d50(image, 0.0, bpc, |px| {
+        let lin = [
+            curve.apply(f32::from(px[0].to_u16()) * scale),
+            curve.apply(f32::from(px[1].to_u16()) * scale),
+            curve.apply(f32::from(px[2].to_u16()) * scale),
+        ];
+        mul(to_xyz_d50, lin)
+    });
+    Ok(())
 }
 
 impl MatrixTrc {
@@ -625,7 +989,37 @@ impl MatrixTrc {
             Some(to_xyz_d65) => compose(target.xyz_to_rgb(), to_xyz_d65),
             None => IDENTITY,
         };
-        convert(image, matrix, |c, x| self.curves[c].apply(x))
+        convert(image, matrix, target, |c, x| self.curves[c].apply(x))
+    }
+
+    fn to_output_profile<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        output: &OutputProfile,
+        bpc: bool,
+    ) {
+        let to_xyz_d50 = match self.to_xyz_d65 {
+            Some(m) => compose(adapt(D65, D50), m),
+            None => compose(adapt(D65, D50), inv3(XYZ_TO_SRGB)),
+        };
+        let max_f = f32::from(image.max_value());
+        let scale = 1.0 / max_f;
+        let black_xyz = mul(
+            to_xyz_d50,
+            [
+                self.curves[0].apply(0.0),
+                self.curves[1].apply(0.0),
+                self.curves[2].apply(0.0),
+            ],
+        );
+        output.encode_from_xyz_d50(image, black_xyz[1].clamp(0.0, 0.5), bpc, |px| {
+            let lin = [
+                self.curves[0].apply(f32::from(px[0].to_u16()) * scale),
+                self.curves[1].apply(f32::from(px[1].to_u16()) * scale),
+                self.curves[2].apply(f32::from(px[2].to_u16()) * scale),
+            ];
+            mul(to_xyz_d50, lin)
+        });
     }
 }
 
@@ -652,8 +1046,8 @@ impl LutProfile {
     fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
         let max = image.max_value();
         let scale = 1.0 / f32::from(max);
-        let encode = SrgbEncoder::new(max);
-        // The PCS is D50; sRGB and Display P3 are D65.
+        let encode = TargetEncoder::new(max, target);
+        // The PCS is D50; sRGB, Display P3, Rec. 2020, and Adobe RGB are D65.
         let to_target = compose(target.xyz_to_rgb(), adapt(D50, D65));
         let is_cmyk = self.input_channels == 4;
 
@@ -887,6 +1281,75 @@ impl Clut4 {
     }
 }
 
+impl LutProfile {
+    /// Converts a PCS value to XYZ, used by `to_output_profile`.
+    fn eval_to_xyz_d50(&self, px: &[impl Sample], scale: f32) -> [f32; 3] {
+        let mut v4 = [
+            f32::from(px[0].to_u16()) * scale,
+            f32::from(px[1].to_u16()) * scale,
+            f32::from(px[2].to_u16()) * scale,
+            f32::from(px[3].to_u16()) * scale,
+        ];
+        let mut value = [v4[0], v4[1], v4[2]];
+        for stage in &self.stages {
+            match stage {
+                Stage::Curves4(curves) => {
+                    for (v, curve) in v4.iter_mut().zip(curves) {
+                        *v = curve.apply(*v);
+                    }
+                }
+                Stage::Clut4(clut) => value = clut.apply(v4),
+                Stage::Curves3(curves) => {
+                    for (v, curve) in value.iter_mut().zip(curves) {
+                        *v = curve.apply(*v);
+                    }
+                }
+                Stage::Matrix { matrix, offset } => {
+                    let mixed = mul(*matrix, value);
+                    value = [
+                        mixed[0] + offset[0],
+                        mixed[1] + offset[1],
+                        mixed[2] + offset[2],
+                    ];
+                }
+                Stage::Clut3(clut) => value = clut.apply(value),
+            }
+        }
+        self.pcs_to_xyz(value)
+    }
+
+    fn to_output_profile<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        output: &OutputProfile,
+        bpc: bool,
+    ) {
+        let scale = 1.0 / f32::from(image.max_value());
+        let is_cmyk = self.input_channels == 4;
+        output.encode_from_xyz_d50(image, 0.0, bpc, |px| self.eval_to_xyz_d50(px, scale));
+        if is_cmyk {
+            image.has_alpha = false;
+        }
+    }
+}
+
+/// Converts a PCS value from XYZ (D50) to Lab.
+fn xyz_to_lab(xyz: [f32; 3]) -> [f32; 3] {
+    let f = |t: f32| {
+        const EPSILON: f32 = 216.0 / 24389.0;
+        const KAPPA: f32 = 24389.0 / 27.0;
+        if t > EPSILON {
+            t.cbrt()
+        } else {
+            (KAPPA * t + 16.0) / 116.0
+        }
+    };
+    let fx = f(xyz[0] / D50[0]);
+    let fy = f(xyz[1] / D50[1]);
+    let fz = f(xyz[2] / D50[2]);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
 /// Converts a Lab colour (D50) to XYZ.
 fn lab_to_xyz([l, a, b]: [f32; 3]) -> [f32; 3] {
     let fy = (l + 16.0) / 116.0;
@@ -917,6 +1380,63 @@ fn parse_lut(tag: &[u8], pcs: Pcs, expected_inputs: usize) -> Result<LutProfile,
             "ICC profile with an unsupported LUT type".into(),
         )),
     }
+}
+
+/// Parses a `B2A` tag into a transform from the connection space `pcs` (3 channels) to device.
+fn parse_output_lut(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+    match tag.get(..4) {
+        Some(b"mft1") => parse_lut8(tag, pcs, 3),
+        Some(b"mft2") => parse_lut16(tag, pcs, 3),
+        Some(b"mBA ") => parse_lut_b_to_a(tag, pcs),
+        _ => Err(Error::Unsupported(
+            "ICC output profile with an unsupported B2A LUT type".into(),
+        )),
+    }
+}
+
+/// Parses a `lutBtoA` (`mBA `) tag: B curves, matrix, M curves, CLUT, A curves.
+fn parse_lut_b_to_a(tag: &[u8], pcs: Pcs) -> Result<LutProfile, Error> {
+    if tag.len() < 32 {
+        return Err(malformed_lut());
+    }
+    let (input, output) = (usize::from(tag[8]), usize::from(tag[9]));
+    if input != 3 || !matches!(output, 3 | 4) {
+        return Err(Error::Unsupported(
+            "ICC B2A LUT with an unsupported channel count".into(),
+        ));
+    }
+    let offset_b = u32_at(tag, 12).ok_or_else(malformed_lut)? as usize;
+    let offset_matrix = u32_at(tag, 16).ok_or_else(malformed_lut)? as usize;
+    let offset_m = u32_at(tag, 20).ok_or_else(malformed_lut)? as usize;
+    let offset_c = u32_at(tag, 24).ok_or_else(malformed_lut)? as usize;
+    let offset_a = u32_at(tag, 28).ok_or_else(malformed_lut)? as usize;
+
+    let mut stages = Vec::with_capacity(5);
+    if offset_b != 0 {
+        stages.push(curves_stage(curve_set(tag, offset_b, 3)?)?);
+    }
+    if offset_matrix != 0 {
+        let (matrix, offset) = matrix_and_offset_at(tag, offset_matrix)?;
+        stages.push(Stage::Matrix { matrix, offset });
+    }
+    if offset_m != 0 {
+        stages.push(curves_stage(curve_set(tag, offset_m, 3)?)?);
+    }
+    if offset_c != 0 {
+        stages.push(clut_a_to_b(tag, offset_c, 3, output)?);
+    }
+    if offset_a != 0 {
+        stages.push(curves_stage(curve_set(tag, offset_a, output)?)?);
+    }
+    if stages.is_empty() {
+        return Err(malformed_lut());
+    }
+    Ok(LutProfile {
+        input_channels: 3,
+        stages,
+        pcs,
+        lab_v2: false,
+    })
 }
 
 fn malformed_lut() -> Error {
