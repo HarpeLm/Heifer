@@ -109,6 +109,12 @@ pub struct EncodeOptions {
     pub format: EncodeFormat,
     /// Codec, and so file type: HEIC or AVIF. Default: [`EncodeCodec::Hevc`].
     pub codec: EncodeCodec,
+    /// Optional explicit H.273 `nclx` `(primaries, transfer, matrix)` code points.
+    /// When `None`, defaults to sRGB `(1, 13, 6)` (or `(1, 13, 0)` for lossless).
+    pub nclx: Option<(u16, u16, u16)>,
+    /// Optional explicit coded bit depth (`8`, `10`, or `12` for AV1).
+    /// When `None`, matches the input bit depth (clamped to codec support).
+    pub bit_depth: Option<u8>,
 }
 
 impl Default for EncodeOptions {
@@ -136,6 +142,8 @@ impl EncodeOptions {
             speed: EncodeSpeed::Medium,
             format: EncodeFormat::Ycbcr420,
             codec: EncodeCodec::Hevc,
+            nclx: None,
+            bit_depth: None,
         }
     }
 
@@ -190,6 +198,36 @@ impl EncodeOptions {
         self.codec = codec;
         self
     }
+
+    /// Sets explicit H.273 `nclx` `(primaries, transfer, matrix)` colour tags.
+    #[must_use]
+    pub const fn with_nclx(mut self, primaries: u16, transfer: u16, matrix: u16) -> Self {
+        self.nclx = Some((primaries, transfer, matrix));
+        self
+    }
+
+    /// Sets an explicit target coded bit depth (`8`, `10`, or `12` for AV1).
+    #[must_use]
+    pub const fn with_bit_depth(mut self, bit_depth: u8) -> Self {
+        self.bit_depth = Some(bit_depth);
+        self
+    }
+
+    /// Configures direct 10-bit BT.2020 PQ (`nclx` `(9, 16, 9)`) HDR encoding without a gain map.
+    #[must_use]
+    pub const fn with_hdr_pq(mut self) -> Self {
+        self.nclx = Some((9, 16, 9));
+        self.bit_depth = Some(10);
+        self
+    }
+
+    /// Configures direct 10-bit BT.2020 HLG (`nclx` `(9, 18, 9)`) HDR encoding without a gain map.
+    #[must_use]
+    pub const fn with_hdr_hlg(mut self) -> Self {
+        self.nclx = Some((9, 18, 9));
+        self.bit_depth = Some(10);
+        self
+    }
 }
 
 impl EncodeOptions {
@@ -217,17 +255,18 @@ impl EncodeOptions {
     }
 
     pub(crate) fn target_bit_depth(&self, source_bit_depth: u8) -> u8 {
+        let wanted = self.bit_depth.unwrap_or(source_bit_depth);
         #[cfg(feature = "avif-encoder")]
         if self.codec == EncodeCodec::Av1 {
-            return if source_bit_depth > 10 {
+            return if wanted > 10 {
                 12
-            } else if source_bit_depth > 8 {
+            } else if wanted > 8 {
                 10
             } else {
                 8
             };
         }
-        if source_bit_depth > 8 { 10 } else { 8 }
+        if wanted > 8 { 10 } else { 8 }
     }
 }
 
@@ -450,9 +489,11 @@ pub fn encode_sequence(
         EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => ChromaFormat::Chroma444,
     };
     let speed = options.speed.preset();
+    let (primaries, transfer, default_matrix) = options.nclx.unwrap_or((1, 13, 6));
+    let matrix = if lossless { 0 } else { default_matrix };
     let config = EncoderConfig::default()
         .with_qp(options.qp())
-        .with_colour(if lossless { (1, 13, 0) } else { (1, 13, 6) })
+        .with_colour((primaries as u8, transfer as u8, matrix as u8))
         .with_speed(speed);
     let alpha_config = EncoderConfig::default()
         .with_qp(options.qp())
@@ -500,12 +541,13 @@ pub fn encode_sequence(
                 let (c0, c1, c2) = if lossless {
                     gbr_planes(&at, width as usize, height as usize)
                 } else {
-                    ycbcr_planes(
+                    ycbcr_planes_with_matrix(
                         &at,
                         width as usize,
                         height as usize,
                         bit_depth,
                         options.format,
+                        matrix,
                     )
                 };
                 let planes = Planes16 {
@@ -1085,20 +1127,32 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     }
     let (width, height) = (source.width, source.height);
     let qp = options.qp();
-    let (primaries, transfer) = if icc.is_some() { (2, 2) } else { (1, 13) };
+    let (default_p, default_t, default_m) = options.nclx.unwrap_or((1, 13, 6));
+    let (primaries, transfer) = if icc.is_some() {
+        (2, 2)
+    } else {
+        (default_p, default_t)
+    };
     let matrix = match format {
         EncodeFormat::Lossless => 0,
-        _ => 6,
+        _ => default_m,
     };
     let color = EncoderConfig::default()
         .with_qp(qp)
-        .with_colour((primaries, transfer, matrix))
+        .with_colour((primaries as u8, transfer as u8, matrix as u8))
         .with_speed(options.speed.preset());
     // Alpha edges are visible: code the alpha plane a little better.
     let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
-    let nclx = icc.is_none().then_some(match format {
-        EncodeFormat::Lossless => &COLOR_GBR,
-        _ => &COLOR,
+    let custom_nclx = ColorInfo::Nclx {
+        primaries,
+        transfer,
+        matrix,
+        full_range: true,
+    };
+    let nclx = icc.is_none().then_some(match (format, options.nclx) {
+        (EncodeFormat::Lossless, None) => &COLOR_GBR,
+        (_, Some(_)) => &custom_nclx,
+        (_, None) => &COLOR,
     });
 
     if width <= TILE && height <= TILE {
@@ -1248,7 +1302,8 @@ fn encode_region<F: Fn(usize) -> [u16; 4]>(
         )?);
     }
 
-    let (y, cb, cr) = ycbcr_planes(&at, w, h, bit_depth, format);
+    let (y, cb, cr) =
+        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, u16::from(config.colour.2));
     let planes = Planes16 {
         y: &y,
         chroma: Some((&cb, &cr)),
@@ -1297,23 +1352,39 @@ fn gbr_planes(
 /// Converts RGBA pixels to YCbCr planes: BT.601, full range, with the chroma subsampled for
 /// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
 /// `at(x, y)` is the pixel at a position of the `w`×`h` area.
-fn ycbcr_planes(
+fn ycbcr_planes_with_matrix(
     at: &impl Fn(usize, usize) -> [u16; 4],
     w: usize,
     h: usize,
     bit_depth: u8,
     format: EncodeFormat,
+    matrix: u16,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
-    // BT.601, full range, in 16-bit fixed point.
+    // Full-range RGB -> YCbCr in 16-bit fixed point.
+    let (kr, kb) = match matrix {
+        1 => (0.2126f64, 0.0722f64), // BT.709
+        9 => (0.2627f64, 0.0593f64), // BT.2020
+        _ => (0.299f64, 0.114f64),   // BT.601
+    };
+    let kg = 1.0 - kr - kb;
+    let yr = (kr * 65536.0).round() as i32;
+    let yg = (kg * 65536.0).round() as i32;
+    let yb = 65536 - yr - yg;
+    let cbr = (-(0.5 * kr / (1.0 - kb)) * 65536.0).round() as i32;
+    let cbg = (-(0.5 * kg / (1.0 - kb)) * 65536.0).round() as i32;
+    let cbb = 32768i32;
+    let crr = 32768i32;
+    let crg = (-(0.5 * kg / (1.0 - kr)) * 65536.0).round() as i32;
+    let crb = (-(0.5 * kb / (1.0 - kr)) * 65536.0).round() as i32;
     let mut y = Vec::with_capacity(w * h);
     let mut cb_full = Vec::with_capacity(w * h);
     let mut cr_full = Vec::with_capacity(w * h);
     for row in 0..h {
         for col in 0..w {
             let [r, g, b, _] = at(col, row).map(i32::from);
-            y.push(((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as u16);
-            cb_full.push(-11059 * r - 21709 * g + 32768 * b);
-            cr_full.push(32768 * r - 27439 * g - 5329 * b);
+            y.push(((yr * r + yg * g + yb * b + 32768) >> 16) as u16);
+            cb_full.push(cbr * r + cbg * g + cbb * b);
+            cr_full.push(crr * r + crg * g + crb * b);
         }
     }
     let (mid, max) = (1i64 << (bit_depth - 1), (1i64 << bit_depth) - 1);
