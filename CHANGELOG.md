@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.3.0 — 2026-12-08
+
+**Added**
+
+- **AV1 `.avis` inter-frame encoder compression** (`heifer-av1-enc`, #28):
+  - Inter-frame CDF inheritance (`primary_ref_frame = 0`, end-of-frame `Cdfs` stored on
+    `RefBuffer`, `disable_frame_end_update_cdf = still_picture`).
+  - `skip_mode` bi-predictive frame derivation, syntax emission, and RDO candidate evaluation.
+  - Inter-frame transform splitting (`tx_mode_select` / `write_var_tx_size`), matching intra/inter
+    neighbor `tx_size` context and sub-8×8 inter chroma motion compensation.
+- **Automated AVIF & `.avis` benchmarks** (`benchmarks/run.py`, `docs/BENCHMARKS.md`, #29):
+  - Added `--avif-only` and integrated AVIF / `.avis` encode & decode suite comparing `heifer`
+    against `avifenc`/`avifdec` (libavif/libaom), `dav1d`, `SvtAv1EncApp`, and `ravif`/`rav1e`.
+- **Wide-gamut colour & HDR encoding** (#30):
+  - Support for H.273 `YDzDx`, `ICtCp`, `IPT-C2`, and `YCgCo-Re`/`YCgCo-Ro` colour matrices.
+  - Rec. 2020, Adobe RGB, and B2A custom output ICC profiles, plus direct 10/12-bit PQ/HLG and
+    explicit `nclx` encoding in HEIC and AVIF.
+- **Streaming `Read + Seek` sequence & HDR readers, and lossless transform remux** (#26, #27):
+  - `decode_hdr_with_control`, `decode_hdr_region`, ISO 21496-1 gain map region/control support,
+    and streaming `Read + Seek` sequence/HDR decoders.
+  - Lossless `irot`/`imir`/`clap` transform editing and streaming remuxing in `heifer-isobmff` and
+    `heifer`.
+- **`unci` & ISOBMFF completeness** (#31):
+  - `cmpC` compression (deflate/brotli), float/signed/little-endian samples, `block_size`, `iovl`
+    overlay writer, `infe` v0/v1, open-GOP RASL seek (`decode_or_skip`), and single-frame AV1
+    helpers.
+- **CLI & `heifer-js` updates** (#24):
+  - Exposed `--region`, `remux`, `--strip-*`, `--color-space`, `--tone-map`, and `--frame` in
+    `heifer-cli`.
+
+**Performance**
+
+- **HEVC decoder (`heifer-hevc-dec`)**: 64-bit SWAR RBSP unescaping and Annex-B start-code scan,
+  hoisted `row_iq` and single-slice deblock lookup, inverted `butterfly_x4` loop with DC/zero IDCT
+  fast paths, and hoisted residual coding bounds checks.
+
 ## 1.2.0 — 2026-12-07
 
 **Added**
