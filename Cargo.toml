@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -12,11 +12,11 @@ homepage = "https://harpelm.github.io/Heifer/"
 
 [workspace.dependencies]
 # Exact versions: these crates use each other's internals, which may change in any release.
-heifer-isobmff = { path = "crates/heifer-isobmff", version = "=1.2.0" }
-heifer-hevc-dec = { path = "crates/heifer-hevc-dec", version = "=1.2.0" }
-heifer-av1-dec = { path = "crates/heifer-av1-dec", version = "=1.2.0" }
-heifer-hevc-enc = { path = "crates/heifer-hevc-enc", version = "=1.2.0" }
-heifer-av1-enc = { path = "crates/heifer-av1-enc", version = "=1.2.0" }
+heifer-isobmff = { path = "crates/heifer-isobmff", version = "=1.3.0" }
+heifer-hevc-dec = { path = "crates/heifer-hevc-dec", version = "=1.3.0" }
+heifer-av1-dec = { path = "crates/heifer-av1-dec", version = "=1.3.0" }
+heifer-hevc-enc = { path = "crates/heifer-hevc-enc", version = "=1.3.0" }
+heifer-av1-enc = { path = "crates/heifer-av1-enc", version = "=1.3.0" }
 thiserror = "2"
 
 [workspace.lints.rust]
