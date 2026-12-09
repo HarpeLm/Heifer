@@ -106,6 +106,21 @@ fn alpha_encoder_config(
         .with_threads(threads)
 }
 
+fn color_info(lossless: bool, options: &EncodeOptions) -> heifer_isobmff::boxes::ColorInfo {
+    if let Some((p, t, m)) = options.nclx {
+        heifer_isobmff::boxes::ColorInfo::Nclx {
+            primaries: p,
+            transfer: t,
+            matrix: if lossless { 0 } else { m },
+            full_range: true,
+        }
+    } else if lossless {
+        COLOR_GBR
+    } else {
+        COLOR
+    }
+}
+
 /// Encodes the pixels into `writer` as an AVIF image; returns the image's ID. `icc`, if given,
 /// is attached to the image and replaces the `nclx` colour information.
 pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
@@ -151,20 +166,7 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         av1_config(&picture, chroma_format),
         &picture.data,
     );
-    spec.color = icc
-        .is_none()
-        .then_some(if let Some((p, t, m)) = options.nclx {
-            heifer_isobmff::boxes::ColorInfo::Nclx {
-                primaries: p,
-                transfer: t,
-                matrix: if lossless { 0 } else { m },
-                full_range: true,
-            }
-        } else if lossless {
-            COLOR_GBR
-        } else {
-            COLOR
-        });
+    spec.color = icc.is_none().then(|| color_info(lossless, options));
     let image = writer.add_av1_image(&spec);
     if let Some(icc) = icc {
         writer.add_icc_profile(image, icc);
@@ -223,9 +225,9 @@ pub(super) fn encode_monochrome(
 }
 
 /// Encodes `frames` into a `SequenceTrack` (`av01`) and attaches it (with optional alpha) to
-/// `writer`, whose primary still item has already been added.
+/// a fresh `HeifWriter`, aliasing the primary still item to sample 0 so the first keyframe is
+/// stored once.
 pub(super) fn encode_sequence(
-    mut writer: HeifWriter,
     frames: &[Image],
     durations: &[f64],
     bit_depth: u8,
@@ -411,6 +413,24 @@ pub(super) fn encode_sequence(
         }
         Ok(track)
     };
+
+    let mut writer = HeifWriter::new();
+    let mut primary_spec = Av1ImageSpec::new(
+        width,
+        height,
+        av1_config(&coded[0].0, chroma_format),
+        &coded[0].0.data,
+    );
+    primary_spec.color = Some(color_info(lossless, options));
+    let alpha_spec = coded[0].1.as_ref().map(|a| {
+        Av1ImageSpec::new(
+            width,
+            height,
+            av1_config(a, ChromaFormat::Monochrome),
+            &a.data,
+        )
+    });
+    writer.add_av1_sequence_primary(&primary_spec, alpha_spec.as_ref());
 
     let mut track = build_track(
         coded.iter().map(|(c, _)| c.clone()).collect(),
