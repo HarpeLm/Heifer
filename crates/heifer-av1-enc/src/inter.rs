@@ -5,7 +5,8 @@
 use heifer_av1_dec::cdf_tables::Cdfs;
 use heifer_av1_dec::predict::{self, Plane};
 use heifer_av1_dec::spec_tables::{
-    COMPOUND_MODE_CTX_MAP, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
+    COMPOUND_MODE_CTX_MAP, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, QUANT_DIST_LOOKUP,
+    QUANT_DIST_WEIGHT,
 };
 
 use crate::encoder::SpeedPreset;
@@ -1071,6 +1072,74 @@ pub(crate) fn predict_inter_plane(
     }
 }
 
+/// Distance weights for `COMPOUND_DISTANCE` (§7.11.3.15): `(FwdWeight, BckWeight)`.
+pub(crate) fn distance_weights(
+    ref_order_hints: &[u8; 8],
+    order_hint: u8,
+    ref_frame: [i8; 2],
+) -> (i32, i32) {
+    let dist = |r: i8| {
+        crate::headers::relative_dist_7(ref_order_hints[r as usize], order_hint)
+            .abs()
+            .clamp(0, 31)
+    };
+    let (d0, d1) = (dist(ref_frame[1]), dist(ref_frame[0]));
+    let order = usize::from(d0 <= d1);
+    let i = if d0 == 0 || d1 == 0 {
+        3
+    } else {
+        (0..3)
+            .find(|&i| {
+                let c0 = i32::from(QUANT_DIST_WEIGHT[i][order]);
+                let c1 = i32::from(QUANT_DIST_WEIGHT[i][1 - order]);
+                if order == 1 {
+                    d0 * c0 > d1 * c1
+                } else {
+                    d0 * c0 < d1 * c1
+                }
+            })
+            .unwrap_or(3)
+    };
+    (
+        i32::from(QUANT_DIST_LOOKUP[i][order]),
+        i32::from(QUANT_DIST_LOOKUP[i][1 - order]),
+    )
+}
+
+/// Context for the `compound_idx` symbol (`heifer_av1_dec::decode::inter::compound_idx_ctx`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compound_idx_ctx(
+    ref_order_hints: &[u8; 8],
+    order_hint: u8,
+    ref_frame: [i8; 2],
+    avail_u: bool,
+    avail_l: bool,
+    above_ref: [i8; 2],
+    left_ref: [i8; 2],
+    above_cidx: u8,
+    left_cidx: u8,
+) -> usize {
+    let dist =
+        |r: i8| crate::headers::relative_dist_7(ref_order_hints[r as usize], order_hint).abs();
+    let mut ctx = if dist(ref_frame[0]) == dist(ref_frame[1]) {
+        3
+    } else {
+        0
+    };
+    let mut add = |avail: bool, refs: [i8; 2], cidx: u8| {
+        if avail {
+            if refs[1] > INTRA_FRAME {
+                ctx += usize::from(cidx);
+            } else if refs[0] == ALTREF_FRAME {
+                ctx += 1;
+            }
+        }
+    };
+    add(avail_u, above_ref, above_cidx);
+    add(avail_l, left_ref, left_cidx);
+    ctx
+}
+
 /// Compound inter-prediction (`COMPOUND_AVERAGE`, matching `heifer_av1_dec::decode::mc`) of a
 /// `w × h` block using references `refs = [ref0, ref1]` and `mvs = [mv0, mv1]`.
 #[allow(clippy::too_many_arguments)]
@@ -1084,6 +1153,24 @@ pub(crate) fn predict_compound_plane(
     w: usize,
     h: usize,
     mvs: [[i32; 2]; 2],
+    out: &mut Plane,
+) {
+    predict_compound_plane_weighted(refs, plane, sub_x, sub_y, x, y, w, h, mvs, None, out);
+}
+
+/// Compound inter-prediction with optional `COMPOUND_DISTANCE` weights `(fwd, bck)` summing to 16.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_compound_plane_weighted(
+    refs: [&RefBuffer; 2],
+    plane: usize,
+    sub_x: usize,
+    sub_y: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mvs: [[i32; 2]; 2],
+    weights: Option<(i32, i32)>,
     out: &mut Plane,
 ) {
     let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
@@ -1119,10 +1206,18 @@ pub(crate) fn predict_compound_plane(
             let r0 = &p0.data[(by0 + r as i32).clamp(0, ly0) as usize * p0.stride..];
             let r1 = &p1.data[(by1 + r as i32).clamp(0, ly1) as usize * p1.stride..];
             let dst_i = out.idx(x, y + r);
-            for c in 0..w {
-                let s0 = i32::from(r0[(bx0 + c as i32).clamp(0, lx0) as usize]);
-                let s1 = i32::from(r1[(bx1 + c as i32).clamp(0, lx1) as usize]);
-                out.data[dst_i + c] = ((s0 + s1 + 1) >> 1).clamp(0, max) as u16;
+            if let Some((fwd, bck)) = weights {
+                for c in 0..w {
+                    let s0 = i32::from(r0[(bx0 + c as i32).clamp(0, lx0) as usize]);
+                    let s1 = i32::from(r1[(bx1 + c as i32).clamp(0, lx1) as usize]);
+                    out.data[dst_i + c] = ((fwd * s0 + bck * s1 + 8) >> 4).clamp(0, max) as u16;
+                }
+            } else {
+                for c in 0..w {
+                    let s0 = i32::from(r0[(bx0 + c as i32).clamp(0, lx0) as usize]);
+                    let s1 = i32::from(r1[(bx1 + c as i32).clamp(0, lx1) as usize]);
+                    out.data[dst_i + c] = ((s0 + s1 + 1) >> 1).clamp(0, max) as u16;
+                }
             }
         }
         return;
@@ -1148,16 +1243,80 @@ pub(crate) fn predict_compound_plane(
             rounds,
         )
     });
-    let shift = post + 1;
-    let round = 1i32 << post;
+    let (fwd, bck, shift, round) = match weights {
+        Some((f, b)) => (f, b, post + 4, 1i32 << (post + 3)),
+        None => (1, 1, post + 1, 1i32 << post),
+    };
     for r in 0..h {
         let dst_i = out.idx(x, y + r);
         for c in 0..w {
             let idx = r * w + c;
-            let avg = (raw[0][idx] + raw[1][idx] + round) >> shift;
+            let avg = (fwd * raw[0][idx] + bck * raw[1][idx] + round) >> shift;
             out.data[dst_i + c] = avg.clamp(0, max) as u16;
         }
     }
+}
+
+/// Fast coarse frame-wide translation estimator returning `[dy * 8, dx * 8]` for initial MV hints.
+pub(crate) fn estimate_global_mv(src_y: &Plane, ref_buf: &RefBuffer, max_disp: i32) -> [i32; 2] {
+    let ref_y = &ref_buf.planes[0];
+    let (rw, rh) = (ref_buf.widths[0], ref_buf.heights[0]);
+    if rw < 32 || rh < 32 {
+        return [0, 0];
+    }
+    // Sample central 50%..75% to avoid border cropping/uncovering artifacts.
+    let x0 = rw / 6;
+    let y0 = rh / 6;
+    let cw = (rw * 2 / 3).max(16);
+    let ch = (rh * 2 / 3).max(16);
+    let coarse_sad = |dy: i32, dx: i32| -> u64 {
+        let mut sum = 0u64;
+        for py in (y0..y0 + ch).step_by(8) {
+            let ry = (py as i32 + dy).clamp(0, rh as i32 - 1) as usize;
+            let srow = &src_y.data[src_y.idx(0, py)..];
+            let rrow = &ref_y.data[ry * ref_y.stride..];
+            for px in (x0..x0 + cw).step_by(8) {
+                let rx = (px as i32 + dx).clamp(0, rw as i32 - 1) as usize;
+                sum += u64::from(srow[px].abs_diff(rrow[rx]));
+            }
+        }
+        sum
+    };
+    let mut best_d = [0i32, 0i32];
+    let mut best_sad = coarse_sad(0, 0);
+    const DIRS8: [[i32; 2]; 8] = [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+        [-1, -1],
+        [-1, 1],
+        [1, -1],
+        [1, 1],
+    ];
+    for step in [32i32, 16, 8, 4, 2, 1] {
+        for _ in 0..4 {
+            let mut improved = false;
+            let base = best_d;
+            for dir in DIRS8 {
+                let ny = (base[0] + dir[0] * step).clamp(-max_disp, max_disp);
+                let nx = (base[1] + dir[1] * step).clamp(-max_disp, max_disp);
+                if [ny, nx] == base {
+                    continue;
+                }
+                let s = coarse_sad(ny, nx);
+                if s < best_sad {
+                    best_sad = s;
+                    best_d = [ny, nx];
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+    [best_d[0] * 8, best_d[1] * 8]
 }
 
 /// Fast integer-pel SAD between `src` at `(x, y)` and clamped `ref_plane` shifted by `(dy, dx)`.
@@ -1223,6 +1382,7 @@ pub(crate) fn estimate_mv(
     bh4: usize,
     stack: &MvStack,
     pred_mv: [i32; 2],
+    hint_mv: [i32; 2],
     lambda_sad: f64,
     speed: SpeedPreset,
 ) -> [i32; 2] {
@@ -1234,8 +1394,9 @@ pub(crate) fn estimate_mv(
     let (rw, rh) = (ref_buf.widths[0], ref_buf.heights[0]);
     let sub_step = if h >= 32 { 2 } else { 1 };
     let max_disp = match speed {
-        SpeedPreset::Fast => 32i32,
-        SpeedPreset::Medium | SpeedPreset::Slow => 64i32,
+        SpeedPreset::Fast => 64i32,
+        SpeedPreset::Medium => 128i32,
+        SpeedPreset::Slow => 160i32,
     };
 
     let int_cost = |dy: i32, dx: i32| -> (f64, [i32; 2]) {
@@ -1248,7 +1409,9 @@ pub(crate) fn estimate_mv(
     let (mut best_cost, mut best_mv) = int_cost(0, 0);
     let mut best_d = [0i32, 0i32];
 
-    for cand in std::iter::once(pred_mv).chain(stack.mvs[..stack.count.min(3)].iter().map(|e| e[0]))
+    for cand in [pred_mv, hint_mv]
+        .into_iter()
+        .chain(stack.mvs[..stack.count.min(3)].iter().map(|e| e[0]))
     {
         let dy = ((cand[0] + 4) >> 3).clamp(-max_disp, max_disp);
         let dx = ((cand[1] + 4) >> 3).clamp(-max_disp, max_disp);
@@ -1264,15 +1427,27 @@ pub(crate) fn estimate_mv(
     }
 
     let steps: &[i32] = match speed {
-        SpeedPreset::Fast => &[8, 4, 2, 1],
-        SpeedPreset::Medium | SpeedPreset::Slow => &[16, 8, 4, 2, 1],
+        SpeedPreset::Fast => &[16, 8, 4, 2, 1],
+        SpeedPreset::Medium => &[32, 16, 8, 4, 2, 1],
+        SpeedPreset::Slow => &[64, 32, 16, 8, 4, 2, 1],
     };
-    const DIRS: [[i32; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+    const DIRS8: [[i32; 2]; 8] = [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+        [-1, -1],
+        [-1, 1],
+        [1, -1],
+        [1, 1],
+    ];
     for &step in steps {
-        for _ in 0..3 {
+        let max_iters = if step >= 16 { 5 } else { 3 };
+        let dirs = if step >= 4 { &DIRS8[..] } else { &DIRS8[..4] };
+        for _ in 0..max_iters {
             let mut improved = false;
             let base = best_d;
-            for dir in DIRS {
+            for &dir in dirs {
                 let ny = (base[0] + dir[0] * step).clamp(-max_disp, max_disp);
                 let nx = (base[1] + dir[1] * step).clamp(-max_disp, max_disp);
                 if [ny, nx] == base {
