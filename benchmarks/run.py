@@ -500,22 +500,26 @@ def bench_avif(images, threads):
         seq_frames.append(fp)
 
     avis_rows = []
-    h_avis = os.path.join(seq_dir, "heifer.avis")
-    h_enc_ms = median_time([HEIFER_CLI, *seq_frames, h_avis, "-q", "60", "--speed", "medium", "--fps", "25", "-f"], h_avis, 3)
-    h_dec_dir = os.path.join(seq_dir, "heifer_dec")
-    os.makedirs(h_dec_dir, exist_ok=True)
-    h_dec_png = os.path.join(h_dec_dir, "out.png")
-    h_dec_ms = median_time([HEIFER_CLI, h_avis, "--frames", h_dec_png, "-f"], None, 3)
-    h_seq_psnrs = [rgb_psnr(seq_frames[i], os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))
-                   for i in range(len(seq_frames))
-                   if os.path.exists(os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))]
-    avis_rows.append({
-        "name": "heifer (medium)",
-        "size": os.path.getsize(h_avis) if os.path.exists(h_avis) else None,
-        "enc_ms": h_enc_ms,
-        "dec_ms": h_dec_ms,
-        "psnr": statistics.mean(h_seq_psnrs) if h_seq_psnrs else None,
-    })
+    for q_val, label in [("60", "heifer (medium, q=60)"), ("85", "heifer (medium, q=85)")]:
+        h_avis = os.path.join(seq_dir, f"heifer_q{q_val}.avis")
+        h_enc_ms = median_time(
+            [HEIFER_CLI, *seq_frames, h_avis, "-q", q_val, "--speed", "medium", "--fps", "25", "-f"],
+            h_avis, 3,
+        )
+        h_dec_dir = os.path.join(seq_dir, f"heifer_dec_{q_val}")
+        os.makedirs(h_dec_dir, exist_ok=True)
+        h_dec_png = os.path.join(h_dec_dir, "out.png")
+        h_dec_ms = median_time([HEIFER_CLI, h_avis, "--frames", h_dec_png, "-f"], None, 3)
+        h_seq_psnrs = [rgb_psnr(seq_frames[i], os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))
+                       for i in range(len(seq_frames))
+                       if os.path.exists(os.path.join(h_dec_dir, f"out-{i + 1:03d}.png"))]
+        avis_rows.append({
+            "name": label,
+            "size": os.path.getsize(h_avis) if os.path.exists(h_avis) else None,
+            "enc_ms": h_enc_ms,
+            "dec_ms": h_dec_ms,
+            "psnr": statistics.mean(h_seq_psnrs) if h_seq_psnrs else None,
+        })
 
     if tools["avifenc"]:
         a_avis = os.path.join(seq_dir, "avifenc.avis")
@@ -531,7 +535,7 @@ def bench_avif(images, threads):
         else:
             a_seq_psnrs = []
         avis_rows.append({
-            "name": "avifenc (aom s6)",
+            "name": "avifenc (aom s6, q=60)",
             "size": os.path.getsize(a_avis) if os.path.exists(a_avis) else None,
             "enc_ms": a_enc_ms,
             "dec_ms": a_dec_ms,
@@ -709,7 +713,7 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
             L.append(f"| `{e['name']}` | {bp} | {bs} | {fmt_ms(e['avg_ms'])} |")
         L.append("")
         if avif.get("avis"):
-            L.append("### `.avis` animated sequence (10 frames, 640×360, q=60)\n")
+            L.append("### `.avis` animated sequence (10 frames, 640×360)\n")
             L.append("| Encoder | Size | Encode time | `heifer` decode | Mean PSNR |")
             L.append("|---|---|---|---|---|")
             for r in avif["avis"]:
