@@ -460,6 +460,11 @@ pub fn encode_sequence(
         [scale(p[0]), scale(p[1]), scale(p[2]), a]
     };
 
+    #[cfg(feature = "avif-encoder")]
+    if options.codec == EncodeCodec::Av1 {
+        return avif::encode_sequence(frames, durations, bit_depth, has_alpha, src_max, options);
+    }
+
     let mut writer = HeifWriter::new();
     // The first frame as a still image, coded like a photo (tiles, thumbnail).
     encode_into(
@@ -472,12 +477,6 @@ pub fn encode_sequence(
         options,
         |i| pixel_at(first, i),
     )?;
-    #[cfg(feature = "avif-encoder")]
-    if options.codec == EncodeCodec::Av1 {
-        return avif::encode_sequence(
-            writer, frames, durations, bit_depth, has_alpha, src_max, options,
-        );
-    }
 
     // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
     let interval = options.sequence_keyframe_interval();
