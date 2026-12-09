@@ -32,6 +32,7 @@ pub(crate) struct Sequence {
     pub(crate) enable_intra_edge_filter: bool,
     pub(crate) enable_cdef: bool,
     pub(crate) enable_restoration: bool,
+    pub(crate) enable_jnt_comp: bool,
 }
 
 impl Sequence {
@@ -71,7 +72,7 @@ impl Sequence {
             w.bit(false); // enable_warped_motion
             w.bit(false); // enable_dual_filter
             w.bit(true); // enable_order_hint
-            w.bit(false); // enable_jnt_comp
+            w.bit(self.enable_jnt_comp); // enable_jnt_comp
             w.bit(false); // enable_ref_frame_mvs
             w.bit(true); // seq_choose_screen_content_tools
             w.bit(true); // seq_choose_integer_mv
