@@ -510,6 +510,33 @@ impl SequenceTrack {
 }
 
 #[derive(Debug)]
+enum ItemData {
+    Inline(Vec<u8>),
+    /// Shares sample 0 of `HeifWriter::sequence` (or its alpha track) in `mdat` so the container
+    /// does not duplicate the primary frame.
+    SequenceSample0 {
+        alpha: bool,
+        size: usize,
+    },
+}
+
+impl ItemData {
+    fn inline_len(&self) -> usize {
+        match self {
+            Self::Inline(data) => data.len(),
+            Self::SequenceSample0 { .. } => 0,
+        }
+    }
+
+    fn stored_len(&self) -> usize {
+        match self {
+            Self::Inline(data) => data.len(),
+            Self::SequenceSample0 { size, .. } => *size,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct WriterItem {
     id: ItemId,
     item_type: [u8; 4],
@@ -518,7 +545,7 @@ struct WriterItem {
     properties: Vec<(u16, bool)>,
     /// MIME type of `mime` items.
     content_type: Option<&'static str>,
-    data: Vec<u8>,
+    data: ItemData,
 }
 
 /// Builds a HEIF file item by item.
@@ -579,6 +606,42 @@ impl HeifWriter {
     /// Adds an `av01` image item (AVIF) and returns its ID. The first image added is the primary
     /// image unless [`set_primary`](Self::set_primary) says otherwise.
     pub fn add_av1_image(&mut self, image: &Av1ImageSpec<'_>) -> ItemId {
+        self.add_av1_item_with_data(image, ItemData::Inline(image.data.to_vec()))
+    }
+
+    /// Adds a primary `av01` image item (and optional hidden alpha plane item) whose `iloc`
+    /// extent shares sample 0 of the [`SequenceTrack`] attached with
+    /// [`set_sequence`](Self::set_sequence), avoiding duplicating the keyframe in `mdat`.
+    pub fn add_av1_sequence_primary(
+        &mut self,
+        image: &Av1ImageSpec<'_>,
+        alpha: Option<&Av1ImageSpec<'_>>,
+    ) -> ItemId {
+        let primary = self.add_av1_item_with_data(
+            image,
+            ItemData::SequenceSample0 {
+                alpha: false,
+                size: image.data.len(),
+            },
+        );
+        if let Some(alpha_spec) = alpha {
+            let alpha_id = self.add_av1_item_with_data(
+                &Av1ImageSpec {
+                    auxiliary_type: Some(AVIF_ALPHA_URN),
+                    hidden: true,
+                    ..alpha_spec.clone()
+                },
+                ItemData::SequenceSample0 {
+                    alpha: true,
+                    size: alpha_spec.data.len(),
+                },
+            );
+            self.add_reference(*b"auxl", alpha_id, &[primary]);
+        }
+        primary
+    }
+
+    fn add_av1_item_with_data(&mut self, image: &Av1ImageSpec<'_>, data: ItemData) -> ItemId {
         let c = &image.config;
         let channels: &[u8] = if c.monochrome {
             &[c.bit_depth]
@@ -597,7 +660,7 @@ impl HeifWriter {
             },
         );
         self.av1 = true;
-        self.add_item(*b"av01", image.hidden, properties, image.data.to_vec())
+        self.add_item_data(*b"av01", image.hidden, properties, data)
     }
 
     /// The properties of a coded image: its decoder configuration `config` (a whole box), then
@@ -989,6 +1052,16 @@ impl HeifWriter {
         properties: Vec<(u16, bool)>,
         data: Vec<u8>,
     ) -> ItemId {
+        self.add_item_data(item_type, hidden, properties, ItemData::Inline(data))
+    }
+
+    fn add_item_data(
+        &mut self,
+        item_type: [u8; 4],
+        hidden: bool,
+        properties: Vec<(u16, bool)>,
+        data: ItemData,
+    ) -> ItemId {
         let id = self.items.len() as ItemId + 1;
         self.items.push(WriterItem {
             id,
@@ -1006,7 +1079,7 @@ impl HeifWriter {
 
     /// Writes the file: `ftyp`, `meta`, then all item data in one `mdat`.
     pub fn finish(self) -> Vec<u8> {
-        let items_size: u64 = self.items.iter().map(|i| i.data.len() as u64).sum();
+        let items_size: u64 = self.items.iter().map(|i| i.data.inline_len() as u64).sum();
         let data_size = items_size + self.sequence.as_ref().map_or(0, SequenceTrack::data_size);
         // 64-bit offsets and lengths only when needed.
         let field_size: u8 = if data_size > u64::from(u32::MAX) - (1 << 20) {
@@ -1083,7 +1156,9 @@ impl HeifWriter {
             out.extend_from_slice(b"mdat");
         }
         for item in &self.items {
-            out.extend_from_slice(&item.data);
+            if let ItemData::Inline(data) = &item.data {
+                out.extend_from_slice(data);
+            }
         }
         if let Some(track) = &self.sequence {
             for sample in &track.samples {
@@ -1121,7 +1196,8 @@ impl HeifWriter {
 
             // `iloc` version 0 (or 2 with 32-bit IDs); one extent per item, in the `mdat`.
             // Items without data have no entry: a length of 0 means "to the end of the file".
-            let stored = || self.items.iter().filter(|item| !item.data.is_empty());
+            let stored = || self.items.iter().filter(|item| item.data.stored_len() > 0);
+            let items_size: u64 = self.items.iter().map(|i| i.data.inline_len() as u64).sum();
             meta.extend(full_box(b"iloc", if large_ids { 2 } else { 0 }, 0, |b| {
                 b.push((field_size << 4) | field_size);
                 b.push(0); // base_offset_size 0, reserved
@@ -1138,15 +1214,33 @@ impl HeifWriter {
                     }
                     b.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
                     b.extend_from_slice(&1u16.to_be_bytes()); // extent_count
-                    let len = item.data.len() as u64;
+                    let (item_offset, len) = match &item.data {
+                        ItemData::Inline(data) => {
+                            let len = data.len() as u64;
+                            let o = offset;
+                            offset += len;
+                            (o, len)
+                        }
+                        ItemData::SequenceSample0 { alpha, size } => {
+                            let sample_offset = first_offset
+                                + items_size
+                                + if *alpha {
+                                    self.sequence
+                                        .as_ref()
+                                        .map_or(0, SequenceTrack::own_data_size)
+                                } else {
+                                    0
+                                };
+                            (sample_offset, *size as u64)
+                        }
+                    };
                     if field_size == 8 {
-                        b.extend_from_slice(&offset.to_be_bytes());
+                        b.extend_from_slice(&item_offset.to_be_bytes());
                         b.extend_from_slice(&len.to_be_bytes());
                     } else {
-                        b.extend_from_slice(&(offset as u32).to_be_bytes());
+                        b.extend_from_slice(&(item_offset as u32).to_be_bytes());
                         b.extend_from_slice(&(len as u32).to_be_bytes());
                     }
-                    offset += len;
                 }
             }));
 
