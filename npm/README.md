@@ -33,6 +33,22 @@ canvas.height = height;
 canvas.getContext("2d").putImageData(new ImageData(data, width, height), 0, 0);
 ```
 
+## Replace heic2any
+
+`heifer-js/heic2any` takes the same options as the `heic2any` package and returns the same `Blob`
+and error codes (`e.code`: 1 bad input or already a JPEG/PNG/GIF, 2 decode error, 4 no DOM,
+5 canvas error). To migrate, change only the import:
+
+```js
+// import heic2any from "heic2any";
+import heic2any from "heifer-js/heic2any";
+
+const jpeg = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.9 });
+```
+
+Browser only, like the original (it encodes with a canvas). Differences: `toType: "image/gif"`
+rejects, and `multiple: true` returns the primary image only, as a one-element array.
+
 ## Inspect & lossless metadata editing (no pixel re-encode)
 
 ```js
