@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**Added**
+
+- **`heifer-js/heic2any`**: a drop-in replacement for the `heic2any` npm package (same call,
+  options, `Blob` result and error codes) backed by heifer. Migrate by changing the import.
+  GIF output is not supported, and `multiple: true` returns the primary image only.
+
 ## 1.3.0 — 2026-12-08
 
 **Added**
