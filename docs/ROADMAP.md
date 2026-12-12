@@ -1,15 +1,16 @@
 # Roadmap
 
-heifer is a pure-Rust HEIC/HEIF-HEVC decoder and encoder. The goal is not to copy every codec of
-libheif: it is to be the best library for HEVC-coded HEIF files, with a small wasm build, no C
-toolchain and a permissive licence.
+heifer is a pure-Rust HEIC and AVIF decoder and encoder. The goal is not to copy every codec of
+libheif: it is to be the best library for HEVC- and AV1-coded HEIF files, with a small wasm build,
+no C toolchain and a permissive licence.
 
 This roadmap lists the work that closes real gaps against libheif without changing that promise.
 Items are ordered by user impact.
 
 ## Status
 
-- Latest release: 1.1.0 — full HEIC + AVIF decoding and encoding (`avif-encoder`), colour
+- Latest release: heifer 1.3.0 on crates.io, heifer-js 1.4.0 on npm (with the `heifer-js/heic2any`
+  drop-in) — full HEIC + AVIF decoding and encoding (`avif-encoder`), colour
   management (RGB/Gray/CMYK/Lab ICC profiles + `unci` CMYK), advanced HDR (`tmap`, `clli`, `mdcv`,
   `HdrImage::tone_map`), HEVC extended precision (up to 16-bit inter), bounded previews
   (`PreviewOptions`, `decode_preview_rgba8`), and WASM (`heifer-js`).
@@ -47,7 +48,7 @@ The CLI now codes HEIC in 4:2:0, 4:4:4 or lossless, with the default unchanged.
 
 Decode ISO/IEC 23001-17 uncompressed items, as primary images and as auxiliary images (depth
 maps, alpha planes, gain maps). This is the one deliberate exception to heifer being an HEVC
-codec: AVIF, VVC, AVC, JPEG and JPEG 2000 stay out of scope.
+codec: VVC, AVC, JPEG and JPEG 2000 stay out of scope.
 
 - Parse the `uncC` frame configuration and the `cmpd` component descriptions.
 - Support one to four unsigned components of 1 to 16 bits, the component, pixel, row, mixed and
@@ -108,38 +109,13 @@ codec: AVIF, VVC, AVC, JPEG and JPEG 2000 stay out of scope.
 - Still-image `EncodeSpeed::Fast` / `Slow` wired up in `heifer-hevc-enc` (`12 MP` q=75 `371 ms`
   vs `806 ms` in `Medium`) plus safe-Rust encoder/decoder hot-loop optimizations.
 
-## Next
+### `heifer 1.0.0` (#18, #19)
 
-### 1. Preparing `heifer 1.0.0`
+- Public API audit (`#[non_exhaustive]`, builders, re-exports, error types), `docs.rs` pass with
+  `-D warnings` across feature combinations, and real-world integration checks before locking
+  SemVer.
 
-- Add `read_gain_map_reader` (streaming `Read + Seek` HDR gain map extraction, consistent with
-  `read_metadata_reader` and `decode_reader_preview_rgba8`).
-- Full public API audit (`#[non_exhaustive]`, builders, re-exports, error types, naming
-  consistency) before locking SemVer compatibility for `1.0.0`.
-- Complete `docs.rs` documentation pass, verifying all rustdoc links (`-D warnings`), examples,
-  and pre-1.0 invariants across all feature combinations (`default`, `--no-default-features`,
-  `--all-features`).
-
-### 2. Single-thread hot loops
-
-Multi-threaded decoding is already faster than libheif. Safe-Rust optimization passes across CABAC,
-residual parsing, transforms/intra prediction, lazy motion allocation, deblocking/SAO, inter
-interpolation, buffer reuse, direct `Frame8` planes, zero-copy `CropWindow` decoding, and fused
-`clap`/`irot`/`imir` grid tile transforms cut both single-thread and multi-core decode times
-(`0.8.0` on Apple M5: 12 MP Apple photo `83 ms` `heifer8` vs `108 ms` for `heic-rs` — `1.30×`
-faster, `14 ms` on 10 cores; 13-file suite `582` vs `738 ms`, `127 ms` on 10 cores; 5 MP Xiaomi
-`64 ms` / `13 ms`; 48 MP `622 ms` / `106 ms`; 200 MP Galaxy `885 ms` / `185 ms`; 114 conformance
-streams / 7115 pictures bit-exact). Remaining single-thread hotspots (such as `residual_coding`)
-remain targets for further gains without `unsafe`.
-
-### 3. More encoding knobs
-
-- ~~Size targets~~: done (`encode_to_size`, `--max-size`).
-- ~~4:2:2 encoding~~: done.
-- ~~Speed presets~~: done (`EncodeSpeed`, `--speed`).
-- Advanced HEVC parameters for users who need them.
-
-### 4. AVIF encoding and decoding parity (`heifer-av1-enc` / `heifer-av1-dec`)
+### AVIF encoding and decoding (`1.1.0`–`1.3.0`)
 
 A pure-Rust AV1 encoder, `heifer-av1-enc`, behind the `avif-encoder` feature and
 `EncodeOptions::with_codec(EncodeCodec::Av1)` (and `image::ImageEncoder` via `HeifEncoder`); `.avif`
@@ -166,20 +142,42 @@ with `heifer-av1-dec` and `dav1d`.
     and `HeifEncoder` (`EncodeCodec::Av1`, 8-bit and 12-bit from 16-bit input).
   - Decoder (`heifer-av1-dec`): full inter-frame sequence decoding (`Decoder` + incremental
     `FrameParser` for `.avis`) and AV1 §7.16 horizontal super-resolution upscaling (`superres`).
-- Next (optional, `1.2.0+`): inherited CDFs (`primary_ref_frame`), `skip_mode`, and inter TX splitting.
+- `.avis` inter compression (`1.3.0`, #28): inherited CDFs (`primary_ref_frame`), `skip_mode`, and
+  inter TX splitting.
 
-### 5. Fixtures and fuzzing
+## Next
 
-- More real files from phones and cameras.
-- Keep the fuzzing corpus growing.
-- Treat every new fixture as a regression test.
+### 1. Real files from recent devices
+
+- iPhone 15/16 photos from iOS 18 (the files other web decoders reject), Pixel, recent Samsung
+  and Xiaomi, ProRAW-adjacent HEIC.
+- Every new fixture becomes a regression test.
+
+### 2. OSS-Fuzz (#22)
+
+- Continuous fuzzing on Google's infrastructure, on top of the local fuzzing.
+
+### 3. AVIF decoding speed
+
+- `heifer-av1-dec` matches libavif's output, but `dav1d` decodes the raw AV1 stream 2–4× faster.
+  Close the gap in safe Rust (inverse transforms, loop filters, CDEF).
+
+### 4. Single-thread hot loops
+
+- Multi-threaded HEIC decoding is already faster than libheif. Remaining single-thread hotspots
+  (such as `residual_coding`) remain targets for further gains without `unsafe`.
+
+### 5. Smaller items
+
+- Writing IPTC (reading is supported).
+- Advanced HEVC encoder parameters for users who need them.
 
 ## Out of scope
 
 These codecs and features belong to other libraries. Adding them to the core would break the
-pure-Rust, lightweight and HEVC-only promise.
+pure-Rust, lightweight HEVC/AV1 promise.
 
 - VVC / H.266, AVC / H.264: no mature pure-Rust implementation.
 - JPEG and JPEG 2000 inside HEIF.
 
-The target is a credible HEIC/HEVC alternative to libheif, not a libheif clone.
+The target is a credible HEIC and AVIF alternative to libheif, not a libheif clone.
