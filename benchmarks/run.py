@@ -228,7 +228,7 @@ def bench_x265(image):
 def versions():
     lock = open(os.path.join(BENCH, "Cargo.lock")).read()
     v = {}
-    for name in ("heic-rs", "heic", "heic-decoder", "zune-heic", "still265"):
+    for name in ("heic-rs", "heic", "heic-decoder", "zune-heic", "still265", "imgalifier-heif", "imgalifier-avif"):
         m = re.search(rf'name = "{name}"\nversion = "([^"]+)"', lock)
         v[name] = m.group(1) if m else "?"
     heifer = re.search(r'version = "([^"]+)"', open(os.path.join(ROOT, "Cargo.toml")).read()).group(1)
@@ -390,7 +390,25 @@ def bench_avif(images, threads):
             if run(["ffmpeg", "-loglevel", "error", "-y", "-i", avif, "-c:v", "copy", "-f", "ivf", ivf]).returncode == 0:
                 dav1d_ms = median_time(["dav1d", "-i", ivf, "-o", "/dev/null", "--threads", str(threads), "-q"])
         heifer_psnr = rgb_psnr(src, heifer_png) if os.path.exists(heifer_png) else None
-        print(f"avif decode {name:10} heifer {fmt_ms(heifer_ms)}, avifdec {fmt_ms(avifdec_ms)}, dav1d {fmt_ms(dav1d_ms)}")
+        # In-process decode to RGBA (no PNG), heifer against imgalifier-avif (vendored rav1d).
+        lib = {}
+        lib_dir = os.path.join(out, "lib")
+        env = dict(os.environ, RAYON_NUM_THREADS=str(threads))
+        for line in run([HARNESS, "decode", avif, str(threads), lib_dir, "heifer8,imgalifier-avif"],
+                        env=env).stdout.splitlines():
+            parts = line.split("\t")
+            if parts[1] in ("ERR", "PANIC"):
+                lib[parts[0]] = {"err": parts[1]}
+                continue
+            w, h = map(int, parts[2].split("x"))
+            ref = np.frombuffer(run_bytes(["ffmpeg", "-loglevel", "error", "-i", src, "-f", "rawvideo",
+                                           "-pix_fmt", "rgb24", "-"]), np.uint8)
+            px = np.fromfile(os.path.join(lib_dir, f"{parts[0]}.rgba"), np.uint8)
+            ok = ref.size == w * h * 3 and px.size == w * h * 4
+            lib[parts[0]] = {"ms": float(parts[1]),
+                             "psnr": psnr(px.reshape(h, w, 4)[:, :, :3], ref.reshape(h, w, 3)) if ok else None}
+        print(f"avif decode {name:10} heifer {fmt_ms(heifer_ms)}, avifdec {fmt_ms(avifdec_ms)}, dav1d {fmt_ms(dav1d_ms)}, "
+              f"in-process heifer {lib.get('heifer8')}, imgalifier {lib.get('imgalifier-avif')}")
         decode_rows.append({
             "label": name,
             "size": os.path.getsize(avif),
@@ -399,6 +417,9 @@ def bench_avif(images, threads):
             "dav1d_ms": dav1d_ms,
             "heifer_psnr": heifer_psnr,
             "avifdec_psnr": avifdec_psnr,
+            "heifer_lib_ms": lib.get("heifer8", {}).get("ms"),
+            "imgalifier_ms": lib.get("imgalifier-avif", {}).get("ms"),
+            "imgalifier_psnr": lib.get("imgalifier-avif", {}).get("psnr"),
         })
 
     # 2. Still AVIF encode on photo.png (1920x1080).
@@ -604,7 +625,8 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
     if failures:
         L.append("Failures: " + "; ".join(f"`{n}` on {f} ({e[:60]})" for n, f, e in failures) + ".\n")
     L.append("`zune-heic+hw` decodes with Apple's hardware decoder (VideoToolbox) and uses `unsafe` "
-             "code; the others are software decoders.\n")
+             "code; the others are software decoders. `imgalifier-heif` vendors the HEVC decoder of "
+             "`heifer-hevc-dec` 0.3.26.\n")
 
     L.append("## Encoding\n")
     L.append("All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware "
@@ -692,13 +714,16 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
         if av:
             L.append("Tools detected: " + ", ".join(f"`{k}` {v}" for k, v in av.items()) + ".\n")
         L.append("### Still AVIF decoding\n")
-        L.append("Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` decodes the raw AV1 IVF stream to `/dev/null`.\n")
-        L.append("| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | PSNR `heifer` | PSNR `avifdec` |")
-        L.append("|---|---|---|---|---|---|---|")
+        L.append("Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` decodes the raw AV1 IVF stream to `/dev/null`. "
+                 "In-process columns decode to RGBA in memory, without PNG (median of 5 runs, all cores); `imgalifier-avif` wraps a vendored copy of rav1d.\n")
+        L.append("| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|")
         for r in avif["decode"]:
             ps = lambda p: f"{p:.1f} dB" if p is not None else "—"
             L.append(f"| `{r['label']}` | {r['size'] / 1000:.0f} KB | {fmt_ms(r['heifer_ms'])} | "
-                     f"{fmt_ms(r['avifdec_ms'])} | {fmt_ms(r['dav1d_ms'])} | {ps(r['heifer_psnr'])} | {ps(r['avifdec_psnr'])} |")
+                     f"{fmt_ms(r['avifdec_ms'])} | {fmt_ms(r['dav1d_ms'])} | {fmt_ms(r.get('heifer_lib_ms'))} | "
+                     f"{fmt_ms(r.get('imgalifier_ms'))} | {ps(r['heifer_psnr'])} | {ps(r['avifdec_psnr'])} | "
+                     f"{ps(r.get('imgalifier_psnr'))} |")
         L.append("")
         L.append(f"### Still AVIF encoding (`{avif['encode_image']}`)\n")
         L.append("BD-rate against `heifer-medium` (negative: smaller files at equal quality), median of 3 runs per point.\n")
