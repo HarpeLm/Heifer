@@ -49,6 +49,24 @@ const jpeg = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.9 });
 Browser only, like the original (it encodes with a canvas). Differences: `toType: "image/gif"`
 rejects, and `multiple: true` returns the primary image only, as a one-element array.
 
+## Encode AVIF
+
+`heifer-js/avif` takes the call of `@jsquash/avif`'s `encode`: RGBA pixels (an `ImageData`, or
+`{ data, width, height }`) in, an `ArrayBuffer` out. To migrate, change the import:
+
+```js
+// import { encode } from "@jsquash/avif";
+import { encode } from "heifer-js/avif";
+
+const avif = await encode(ctx.getImageData(0, 0, width, height), { quality: 60 });
+```
+
+Options use `@jsquash/avif`'s names: `quality` (0–100, default 50), `speed` (0–10, default 6),
+`subsample` (1 4:2:0, 2 4:2:2, 3 4:4:4) and `lossless`; the others are ignored. heifer's quality
+scale is not libavif's, so compare file sizes rather than reusing the number. Only 8-bit input
+is supported. Encoding runs on one thread: about 1.4 s for a 12 MP photo at the default speed
+(`speed` 0–5 compresses better, but is about ten times slower).
+
 ## Inspect & lossless metadata editing (no pixel re-encode)
 
 ```js
@@ -69,7 +87,8 @@ const edited = await remuxMetadata(bytes, { xmp: null, stripGps: true });
 
 ## Notes
 
-- About 330 KB gzipped. WebAssembly is inlined inside the JS module, so bundlers need no setup.
+- About 450 KB gzipped (the AVIF encoder, `heifer-js/avif`, is a separate 390 KB, downloaded only
+  when imported). WebAssembly is inlined inside the JS module, so bundlers need no setup.
 - Decoding blocks its thread (~0.2 s on a 12 MP photo): call it from a Web Worker for interactive UIs.
 - A page with a Content Security Policy needs `'wasm-unsafe-eval'` in `script-src`.
 - Requires WebAssembly SIMD: Chrome 96+, Firefox 113+, Safari 16.4+, Node.js 20+.
