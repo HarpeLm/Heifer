@@ -159,7 +159,8 @@ with `heifer-av1-dec` and `dav1d`.
 
 ### 3. AVIF decoding speed
 
-- `heifer-av1-dec` matches libavif's output, but `dav1d` decodes the raw AV1 stream 2–4× faster.
+- `heifer-av1-dec` matches libavif's output and already decodes faster than `imgalifier-avif` (rav1d
+  without assembly), but `dav1d` with its assembly is still 1.2–1.7× faster on the same streams.
   Close the gap in safe Rust (inverse transforms, loop filters, CDEF).
 
 ### 4. Single-thread hot loops
