@@ -4,6 +4,9 @@
 
 **Added**
 
+- **`heifer-js/avif`** (heifer-js 1.5.0): AVIF encoding in the browser and Node.js with the call
+  of `@jsquash/avif`'s `encode`, in a separate WebAssembly module so that decoding-only users do
+  not download it. The heifer-js size note now gives the measured 450 KB gzipped (was 330 KB).
 - **`heifer-js/heic2any`** (heifer-js 1.4.0): a drop-in replacement for the `heic2any` npm package (same call,
   options, `Blob` result and error codes) backed by heifer. Migrate by changing the import.
   GIF output is not supported, and `multiple: true` returns the primary image only.
