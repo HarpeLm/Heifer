@@ -1,6 +1,6 @@
 //! Measures heifer and other HEIC decoders and encoders; driven by `run.py`.
 //!
-//! heifer-benchmarks decode <file.heic> <threads> <out_dir>   (with RAYON_NUM_THREADS=<threads>)
+//! heifer-benchmarks decode <file.heic> <threads> <out_dir> [decoder,...]   (with RAYON_NUM_THREADS=<threads>)
 //! heifer-benchmarks encode <image.png> <out_dir>
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
@@ -97,6 +97,36 @@ fn decoders(threads: usize) -> Vec<(&'static str, Decoder)> {
         ),
         ("zune-heic", zune(false)),
         ("zune-heic+hw", zune(true)),
+        (
+            "imgalifier-heif",
+            Box::new(move |data: &[u8]| {
+                let mut limits = imgalifier_heif::Limits::default();
+                limits.max_threads = threads;
+                limits.max_pixels = 1 << 30;
+                let backend = imgalifier_heif::hevc::HevcBackend::default();
+                let img = imgalifier_heif::Decoder::new(data, backend, limits)
+                    .and_then(|d| d.decode_primary())
+                    .map_err(|e| e.to_string())?;
+                Ok((img.width, img.height, img.data))
+            }),
+        ),
+        // AVIF only: selected by name from run.py, never in the default HEIC run.
+        (
+            "imgalifier-avif",
+            Box::new(move |data: &[u8]| {
+                let mut limits = imgalifier_avif::Limits::default();
+                limits.max_threads = threads;
+                limits.max_pixels = 1 << 30;
+                let backend = imgalifier_avif::Av1Backend {
+                    threads: threads as u32,
+                    ..Default::default()
+                };
+                let img = imgalifier_avif::Decoder::new(data, backend, limits)
+                    .and_then(|d| d.decode_primary())
+                    .map_err(|e| e.to_string())?;
+                Ok((img.width, img.height, img.data))
+            }),
+        ),
     ]
 }
 
@@ -108,7 +138,16 @@ fn main() {
             let threads: usize = a[3].parse().unwrap();
             let out = std::path::Path::new(&a[4]);
             std::fs::create_dir_all(out).unwrap();
+            // Optional comma-separated decoder names; by default every HEIC decoder.
+            let only: Option<Vec<&str>> = a.get(5).map(|l| l.split(',').collect());
             for (name, dec) in decoders(threads) {
+                let wanted = match &only {
+                    Some(names) => names.contains(&name),
+                    None => name != "imgalifier-avif",
+                };
+                if !wanted {
+                    continue;
+                }
                 let mut times = Vec::new();
                 let mut result = None;
                 for _ in 0..5 {
