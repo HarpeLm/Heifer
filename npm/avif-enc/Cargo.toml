@@ -1,0 +1,23 @@
+[package]
+name = "heifer-npm-avif"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "WebAssembly AVIF encoder of the heifer-js npm package (heifer-js/avif)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+heifer = { path = "../../crates/heifer", default-features = false, features = ["avif-encoder"] }
+wasm-bindgen = "=0.2.129"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Kept out of the main workspace (built only for wasm32), and separate from the decoder module so
+# that importing heifer-js does not download the encoder.
+[workspace]
