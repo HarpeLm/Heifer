@@ -314,7 +314,7 @@ impl FrameState<'_> {
         } else {
             (yp, TX_HEIGHT[tx])
         };
-        if pos == 0 || pos % usize::from(tx_len) != 0 {
+        if pos == 0 || (pos & (usize::from(tx_len) - 1)) != 0 {
             return width;
         }
         // Along an edge (pass 1), the transforms above may be narrower.
@@ -336,7 +336,7 @@ impl FrameState<'_> {
             } else {
                 4 * usize::from(NUM_4X4_BLOCKS_HIGH[size])
             };
-            if pos % block_len != 0 {
+            if (pos & (block_len - 1)) != 0 {
                 return next;
             }
         }
@@ -783,7 +783,7 @@ pub fn deblock_planes(
         } else {
             (yp, TX_HEIGHT[tx])
         };
-        if pos == 0 || pos % usize::from(tx_len) != 0 {
+        if pos == 0 || (pos & (usize::from(tx_len) - 1)) != 0 {
             return w_units;
         }
         let next = if pass == 0 { w_units } else { 1 };
@@ -804,7 +804,7 @@ pub fn deblock_planes(
                 } else {
                     4 * usize::from(NUM_4X4_BLOCKS_HIGH[size])
                 };
-                if pos % block_len != 0 {
+                if (pos & (block_len - 1)) != 0 {
                     return next;
                 }
             }
@@ -1174,7 +1174,7 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool>(
     let (near, next) = (sub(v[p0], v[q0]), sub(v[p0 - 1], v[q0 + 1]));
     let mut across = [0; 4];
     for k in 0..4 {
-        across[k] = near[k].abs() * 2 + next[k].abs() / 2;
+        across[k] = near[k].abs() * 2 + (next[k].abs() >> 1);
     }
     let mask = and(at_most(outer, limit), at_most(across, blimit));
     if mask == [0; 4] {
