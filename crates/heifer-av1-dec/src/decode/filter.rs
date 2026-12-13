@@ -605,7 +605,15 @@ impl FrameState<'_> {
                     let out = match unit.kind {
                         1 => wiener(&src, &unit, &region, self.bit_depth),
                         2 => self_guided(&src, &unit, &region, self.bit_depth),
-                        _ => continue,
+                        _ => {
+                            for i in 0..region.h {
+                                let src_row = &cdef[plane].data[(y + i) * cdef[plane].stride + x..]
+                                    [..region.w];
+                                band.data[(y + i - band.first) * band.stride + x..][..region.w]
+                                    .copy_from_slice(src_row);
+                            }
+                            continue;
+                        }
                     };
                     for (i, row) in out.chunks(region.w).enumerate() {
                         band.data[(y + i - band.first) * band.stride + x..][..region.w]
