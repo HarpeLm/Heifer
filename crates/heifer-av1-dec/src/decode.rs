@@ -2708,11 +2708,13 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
             };
             // Signs and the rest of the levels, in scan order.
-            for &pos in nonzero[..count].iter().rev() {
+            for &pos in nonzero[..count.min(1024)].iter().rev() {
                 let pos = usize::from(pos);
                 let row = pos >> bwl;
                 rows = rows.max(row + 1);
-                let level = self.levels[row * LEVEL_STRIDE + pos - (row << bwl)];
+                let lvl_idx = row * LEVEL_STRIDE + pos - (row << bwl);
+                let level = self.levels[lvl_idx];
+                self.levels[lvl_idx] = 0;
                 let mut q = u32::from(level) & LEVEL_MASK;
                 // The first position of every scan is the DC.
                 let sign = if pos == 0 {
@@ -2744,7 +2746,6 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 self.dequant[pos] = dq.apply(q, sign, pos);
             }
             self.sd = sd;
-            self.levels[..rows * LEVEL_STRIDE].fill(0);
             cul_level = cul_level.min(63);
         }
         self.above_level[plane][x4..x4 + w4].fill(cul_level as u8);
@@ -3055,52 +3056,30 @@ impl LevelReader<'_, '_> {
         eob_cdf: &mut [u16; 4],
         nonzero: &mut [u16; 1024],
     ) -> usize {
-        // Kept out of memory during the loop.
+        let Some((&eob_pos, rest)) = scan.split_last() else {
+            return 0;
+        };
         let mut sd = self.sd.clone();
-        let mut count = 0;
-        for (i, &pos) in scan.iter().rev().enumerate() {
-            let p = usize::from(pos);
+        let col_mask = (1usize << self.bwl) - 1;
+        let mut count;
+
+        // First position in reverse scan is guaranteed to be the non-zero EOB coefficient.
+        {
+            let p = usize::from(eob_pos);
             let row = (p >> self.bwl) & 31;
-            let col = p & ((1 << self.bwl) - 1) & 31;
+            let col = p & col_mask & 31;
             let start = row * LEVEL_STRIDE + col;
-            let near: &mut [u8; 4 * LEVEL_STRIDE + 1] = self.levels[start..]
-                .first_chunk_mut()
-                .expect("4 rows follow the levels");
-            let sum = |refs: &[(usize, usize)]| -> u32 {
-                refs.iter()
-                    .map(|&(r, c)| u32::from(near[r * LEVEL_STRIDE + c]))
-                    .sum()
+            let first = match CLASS {
+                TX_CLASS_2D => row < 2 && col < 2,
+                TX_CLASS_HORIZ => col == 0,
+                _ => row == 0,
             };
-            // The neighbours that the context of the levels above 2 counts too, then the others.
-            let (close, far, first) = match CLASS {
-                TX_CLASS_2D => (
-                    [(0, 1), (1, 0), (1, 1)],
-                    [(0, 2), (2, 0)],
-                    row < 2 && col < 2,
-                ),
-                TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)], col == 0),
-                _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)], row == 0),
-            };
-            let mag = sum(&close);
-            let mut level = if i == 0 {
-                sd.symbol(eob_cdf) + 1
-            } else {
-                // The sum of the top bits: when that of the low ones carries, it is over 8.
-                let ctx = ((mag + sum(&far) + 64) >> 7).min(4) as usize;
-                let ctx = match CLASS {
-                    TX_CLASS_2D if p == 0 => 0,
-                    TX_CLASS_2D => ctx + usize::from(self.offsets[row.min(4)][col.min(4)]),
-                    TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
-                    _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
-                };
-                sd.symbol(&mut self.base[ctx])
-            };
+            let mut level = sd.symbol(eob_cdf) + 1;
             if level > 2 {
-                let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
                 let ctx = match (p, first) {
-                    (0, _) => mag,
-                    (_, true) => mag + 7,
-                    _ => mag + 14,
+                    (0, _) => 0,
+                    (_, true) => 7,
+                    _ => 14,
                 };
                 let cdf = &mut self.br[ctx];
                 for _ in 0..4 {
@@ -3111,9 +3090,71 @@ impl LevelReader<'_, '_> {
                     }
                 }
             }
-            near[0] = (level | level.min(3) << 6) as u8;
-            nonzero[count & 1023] = pos;
-            count += usize::from(level != 0);
+            self.levels[start] = (level | level.min(3) << 6) as u8;
+            nonzero[0] = eob_pos;
+            count = 1;
+        }
+
+        for &pos in rest.iter().rev() {
+            let p = usize::from(pos);
+            let row = (p >> self.bwl) & 31;
+            let col = p & col_mask & 31;
+            let start = row * LEVEL_STRIDE + col;
+            let levels = &mut *self.levels;
+            let (mag, far_sum, first) = match CLASS {
+                TX_CLASS_2D => (
+                    u32::from(levels[start + 1])
+                        + u32::from(levels[start + LEVEL_STRIDE])
+                        + u32::from(levels[start + LEVEL_STRIDE + 1]),
+                    u32::from(levels[start + 2]) + u32::from(levels[start + 2 * LEVEL_STRIDE]),
+                    row < 2 && col < 2,
+                ),
+                TX_CLASS_HORIZ => (
+                    u32::from(levels[start + 1])
+                        + u32::from(levels[start + LEVEL_STRIDE])
+                        + u32::from(levels[start + 2]),
+                    u32::from(levels[start + 3]) + u32::from(levels[start + 4]),
+                    col == 0,
+                ),
+                _ => (
+                    u32::from(levels[start + 1])
+                        + u32::from(levels[start + LEVEL_STRIDE])
+                        + u32::from(levels[start + 2 * LEVEL_STRIDE]),
+                    u32::from(levels[start + 3 * LEVEL_STRIDE])
+                        + u32::from(levels[start + 4 * LEVEL_STRIDE]),
+                    row == 0,
+                ),
+            };
+            // The sum of the top bits: when that of the low ones carries, it is over 8.
+            let ctx = ((mag + far_sum + 64) >> 7).min(4) as usize;
+            let ctx = match CLASS {
+                TX_CLASS_2D if p == 0 => 0,
+                TX_CLASS_2D => ctx + usize::from(self.offsets[row.min(4)][col.min(4)]),
+                TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
+                _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
+            };
+            let mut level = sd.symbol(&mut self.base[ctx]);
+            if level != 0 {
+                if level > 2 {
+                    let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
+                    let ctx = match (p, first) {
+                        (0, _) => mag,
+                        (_, true) => mag + 7,
+                        _ => mag + 14,
+                    };
+                    let cdf = &mut self.br[ctx];
+                    for _ in 0..4 {
+                        let br = sd.symbol(cdf);
+                        level += br;
+                        if br < 3 {
+                            break;
+                        }
+                    }
+                }
+                levels[start] = (level | level.min(3) << 6) as u8;
+                nonzero[count & 1023] = pos;
+                count += 1;
+            }
         }
         *self.sd = sd;
         count
