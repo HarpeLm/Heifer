@@ -572,10 +572,12 @@ fn block_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, w: usize, h: usize)
     for y in y0..y0 + h {
         let s = &src.data[src.idx(x0, y)..][..w];
         let r = &rec.data[rec.idx(x0, y)..][..w];
+        let mut row_sse = 0u32;
         for (&sv, &rv) in s.iter().zip(r) {
-            let d = i64::from(sv) - i64::from(rv);
-            sse += (d * d) as u64;
+            let d = i32::from(sv) - i32::from(rv);
+            row_sse += (d * d) as u32;
         }
+        sse += u64::from(row_sse);
     }
     sse
 }
@@ -1008,8 +1010,8 @@ impl<'f> TileEncoder<'f> {
 
         // Interior block (`has_rows && has_cols`): evaluate legal partitions for this preset.
         let min_bsize = match self.f.speed {
-            SpeedPreset::Fast => BLOCK_8X8,
-            SpeedPreset::Medium | SpeedPreset::Slow => BLOCK_4X4,
+            SpeedPreset::Fast | SpeedPreset::Medium => BLOCK_8X8,
+            SpeedPreset::Slow => BLOCK_4X4,
         };
         let allow_rect = matches!(self.f.speed, SpeedPreset::Medium | SpeedPreset::Slow);
         let allow_ab_4 = self.f.speed == SpeedPreset::Slow;
@@ -1083,7 +1085,7 @@ impl<'f> TileEncoder<'f> {
             let none_skipped_clean = (leaf.skip && leaf.luma_mse <= skip_thresh)
                 || (self.f.speed == SpeedPreset::Fast && luma_var < 0.05 * self.q_step_sq);
             let allow_4x4_thresh = if self.f.speed == SpeedPreset::Medium {
-                1.5 * self.q_step_sq
+                3.0 * self.q_step_sq
             } else {
                 0.35 * self.q_step_sq
             };
@@ -1546,7 +1548,7 @@ impl<'f> TileEncoder<'f> {
         let top_k = match self.f.speed {
             SpeedPreset::Fast => 1,
             SpeedPreset::Medium => {
-                if y_candidates.len() >= 2 && y_candidates[0].3 * 1.15 < y_candidates[1].3 {
+                if y_candidates.len() >= 2 && y_candidates[0].3 * 1.06 < y_candidates[1].3 {
                     1
                 } else {
                     2
@@ -1622,6 +1624,8 @@ impl<'f> TileEncoder<'f> {
             1
         } else if self.f.speed == SpeedPreset::Slow {
             2
+        } else if size > BLOCK_32X32 {
+            0
         } else {
             1
         };
@@ -3660,18 +3664,35 @@ impl<'f> TileEncoder<'f> {
         let max_level = (1u64 << 19) as i32;
         let mut any_nz = false;
         let dequant_buf = &mut self.dequant_buf[..coeff_len];
-        for (pos, (&c_q4, dst)) in coeffs.iter().zip(dequant_buf.iter_mut()).enumerate() {
-            let q = u64::from(if pos == 0 { dc_q } else { ac_q });
-            let abs_q4 = u64::from(c_q4.unsigned_abs());
-            // Intra: dead zone +0.4 (2/5). Inter: dead zone +1/6 to suppress reference noise.
-            let mag = if self.b.is_inter {
-                ((6 * (abs_q4 << shift) + 16 * q) / (96 * q)).min(max_level as u64) as i32
-            } else {
-                ((5 * (abs_q4 << shift) + 32 * q) / (80 * q)).min(max_level as u64) as i32
-            };
-            let l = if c_q4 < 0 { -mag } else { mag };
+        let (q_mult, q_dz_mult, q_div_mult) = if self.b.is_inter {
+            (6u64, 16u64, 96u64)
+        } else {
+            (5u64, 32u64, 80u64)
+        };
+        let dc_q64 = u64::from(dc_q);
+        let ac_q64 = u64::from(ac_q);
+        let dc_div = u128::from(q_div_mult * dc_q64);
+        let ac_div = u128::from(q_div_mult * ac_q64);
+        let dc_recip = (1u128 << 64).div_ceil(dc_div);
+        let ac_recip = (1u128 << 64).div_ceil(ac_div);
+        let dc_dz = q_dz_mult * dc_q64;
+        let ac_dz = q_dz_mult * ac_q64;
+        if let Some((&c0, rest_c)) = coeffs.split_first() {
+            let abs_q4 = u64::from(c0.unsigned_abs());
+            let num = q_mult * (abs_q4 << shift) + dc_dz;
+            let mag = (((u128::from(num) * dc_recip) >> 64) as u64).min(max_level as u64) as i32;
+            let l = if c0 < 0 { -mag } else { mag };
             any_nz |= l != 0;
-            *dst = l;
+            dequant_buf[0] = l;
+            for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
+                let abs_q4 = u64::from(c_q4.unsigned_abs());
+                let num = q_mult * (abs_q4 << shift) + ac_dz;
+                let mag =
+                    (((u128::from(num) * ac_recip) >> 64) as u64).min(max_level as u64) as i32;
+                let l = if c_q4 < 0 { -mag } else { mag };
+                any_nz |= l != 0;
+                *dst = l;
+            }
         }
         let eob = if !any_nz {
             0
