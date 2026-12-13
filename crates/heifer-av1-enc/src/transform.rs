@@ -77,10 +77,8 @@ fn brev(bits: u32, x: usize) -> usize {
 fn round2_i64(x: i64, n: u32) -> i64 {
     if n == 0 {
         x
-    } else if x >= 0 {
-        (x + (1i64 << (n - 1))) >> n
     } else {
-        -((-x + (1i64 << (n - 1))) >> n)
+        (x + (1i64 << (n - 1)) + (x >> 63)) >> n
     }
 }
 
