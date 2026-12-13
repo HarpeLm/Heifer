@@ -141,8 +141,28 @@ impl FrameState<'_> {
         }
         if uses_lr {
             let deb = deblocked.as_ref().expect("saved for LR");
-            let cdef = (uses_cdef || uses_superres).then(|| self.planes.clone());
-            self.restore(deb, cdef.as_ref().unwrap_or(deb), threads);
+            if uses_cdef || uses_superres {
+                let cdef = std::mem::take(&mut self.planes);
+                self.planes = cdef
+                    .iter()
+                    .enumerate()
+                    .map(|(plane, p)| {
+                        if self.fh.restoration.types[plane] == RestorationType::None {
+                            p.clone()
+                        } else {
+                            Plane {
+                                data: vec![0u16; p.data.len()],
+                                stride: p.stride,
+                                x0: p.x0,
+                                y0: p.y0,
+                            }
+                        }
+                    })
+                    .collect();
+                self.restore(deb, &cdef, threads);
+            } else {
+                self.restore(deb, deb, threads);
+            }
         }
     }
 
