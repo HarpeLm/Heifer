@@ -1,6 +1,6 @@
 # Benchmarks
 
-heifer 1.3.0 against the other HEIC decoders and encoders, measured in December 2026, on an Apple M5 (4 performance + 6 efficiency cores), macOS 27.0.1. Reproduce with `python3 benchmarks/run.py` (macOS, ffmpeg with libx265, numpy).
+heifer 1.4.0 against the other HEIC decoders and encoders, measured in December 2026, on an Apple M5 (4 performance + 6 efficiency cores), macOS 27.0.1. Reproduce with `python3 benchmarks/run.py` (macOS, ffmpeg with libx265, numpy).
 
 Competitors: `heic-rs` 0.1.5, `heic` 0.1.6, `heic-decoder` 0.1.1, `zune-heic` 0.5.0, `still265` 0.6.1, `imgalifier-heif` 0.1.0, `imgalifier-avif` 0.1.0, ffmpeg 9.0.2, and Apple's ImageIO (`sips`, hardware HEVC).
 
@@ -127,9 +127,9 @@ Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG 
 
 | Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
 |---|---|---|---|---|---|---|---|---|---|
-| `photo` | 265 KB | 26 ms | 236 ms | 8 ms | 10 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
-| `graphics` | 40 KB | 10 ms | 27 ms | 5 ms | 4 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
-| `photo12` | 757 KB | 111 ms | 1064 ms | 23 ms | 40 ms | 54 ms | 45.4 dB | 45.4 dB | 45.4 dB |
+| `photo` | 265 KB | 26 ms | 233 ms | 8 ms | 12 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
+| `graphics` | 40 KB | 10 ms | 28 ms | 5 ms | 4 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
+| `photo12` | 757 KB | 110 ms | 1070 ms | 22 ms | 40 ms | 53 ms | 45.4 dB | 45.4 dB | 45.4 dB |
 
 ### Still AVIF encoding (`photo.png`)
 
@@ -137,15 +137,15 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 | Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |
 |---|---|---|---|
-| `heifer-medium` | reference | reference | 1027 ms |
-| `heifer-fast` | +11.6% | +13.2% | 136 ms |
-| `avifenc (aom s6)` | +0.1% | -17.8% | 109 ms |
-| `svt-av1 (p6, ivf)` | -10.2% | -5.9% | 134 ms |
+| `heifer-medium` | reference | reference | 378 ms |
+| `heifer-fast` | +7.8% | +10.1% | 123 ms |
+| `avifenc (aom s6)` | -3.2% | -19.9% | 107 ms |
+| `svt-av1 (p6, ivf)` | -12.5% | -7.8% | 135 ms |
 
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
 |---|---|---|---|---|
-| `heifer (medium, q=60)` | 11.2 KB | 314 ms | 32 ms | 40.8 dB |
-| `heifer (medium, q=85)` | 20.6 KB | 404 ms | 32 ms | 46.0 dB |
-| `avifenc (aom s6, q=60)` | 18.9 KB | 319 ms | 66 ms | 46.1 dB |
+| `heifer (medium, q=60)` | 11.6 KB | 196 ms | 33 ms | 41.0 dB |
+| `heifer (medium, q=85)` | 21.9 KB | 236 ms | 32 ms | 45.9 dB |
+| `avifenc (aom s6, q=60)` | 18.9 KB | 318 ms | 66 ms | 46.1 dB |
