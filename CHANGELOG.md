@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2026-12-13
 
 **Added**
 
+- **`heifer-av1-enc` `.avis` inter-frame quality & compression**:
+  - 8-frame hierarchical GOP pyramid with leaf QP offsets, `enable_jnt_comp` distance-weighted
+    compound prediction, and global motion vector hints.
+  - Tuned inter RDO, weighted compound, and early skip decisions.
+- **`heifer-isobmff` & `heifer` `.avis` primary-item aliasing**:
+  - Allow primary AV1 items in `.avis` files to alias sequence sample 0 directly, skipping
+    duplicate still + thumbnail encodes.
 - **`heifer-js/avif`** (heifer-js 1.5.0): AVIF encoding in the browser and Node.js with the call
   of `@jsquash/avif`'s `encode`, in a separate WebAssembly module so that decoding-only users do
   not download it. The heifer-js size note now gives the measured 450 KB gzipped (was 330 KB).
