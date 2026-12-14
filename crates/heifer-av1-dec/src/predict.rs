@@ -26,11 +26,104 @@ pub fn is_directional(mode: u8) -> bool {
     (V_PRED..=D67_PRED).contains(&mode)
 }
 
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+
+/// Sample storage type for decoded AV1 planes (`u8` for 8-bit, `u16` for 10/12-bit).
+pub trait Sample:
+    private::Sealed + Copy + Ord + Default + Into<i32> + Send + Sync + 'static
+{
+    const ZERO: Self;
+    fn to_i32(self) -> i32;
+    fn to_i16(self) -> i16;
+    fn to_u16(self) -> u16;
+    fn from_i32(v: i32) -> Self;
+    fn from_i16(v: i16) -> Self;
+    fn from_u16(v: u16) -> Self;
+    fn from_i32_clamped(v: i32, max: i32) -> Self;
+    fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes;
+}
+
+impl Sample for u8 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        i32::from(self)
+    }
+    #[inline(always)]
+    fn to_i16(self) -> i16 {
+        i16::from(self)
+    }
+    #[inline(always)]
+    fn to_u16(self) -> u16 {
+        u16::from(self)
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn from_i16(v: i16) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn from_u16(v: u16) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn from_i32_clamped(v: i32, max: i32) -> Self {
+        v.clamp(0, max) as u8
+    }
+    #[inline(always)]
+    fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
+        crate::decode::SamplePlanes::U8(planes)
+    }
+}
+
+impl Sample for u16 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_i32(self) -> i32 {
+        i32::from(self)
+    }
+    #[inline(always)]
+    fn to_i16(self) -> i16 {
+        self as i16
+    }
+    #[inline(always)]
+    fn to_u16(self) -> u16 {
+        self
+    }
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn from_i16(v: i16) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn from_u16(v: u16) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_i32_clamped(v: i32, max: i32) -> Self {
+        v.clamp(0, max) as u16
+    }
+    #[inline(always)]
+    fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
+        crate::decode::SamplePlanes::U16(planes)
+    }
+}
+
 /// One plane of the frame being decoded.
 #[derive(Clone)]
-pub struct Plane {
+pub struct Plane<S: Sample = u16> {
     /// Samples, row by row.
-    pub data: Vec<u16>,
+    pub data: Vec<S>,
     /// Samples per row of `data`.
     pub stride: usize,
     /// Frame position of the first sample: not 0 in the planes of one tile.
@@ -39,7 +132,7 @@ pub struct Plane {
     pub y0: usize,
 }
 
-impl Plane {
+impl<S: Sample> Plane<S> {
     /// Index in `data` of the sample at frame position (`x`, `y`).
     pub fn idx(&self, x: usize, y: usize) -> usize {
         (y - self.y0) * self.stride + x - self.x0
@@ -47,13 +140,13 @@ impl Plane {
 
     /// The sample at frame position (`x`, `y`).
     pub fn at(&self, x: usize, y: usize) -> i32 {
-        i32::from(self.data[self.idx(x, y)])
+        self.data[self.idx(x, y)].to_i32()
     }
 
     /// Sets the sample at frame position (`x`, `y`).
     pub fn set(&mut self, x: usize, y: usize, v: i32) {
         let i = self.idx(x, y);
-        self.data[i] = v as u16;
+        self.data[i] = S::from_i32(v);
     }
 }
 
@@ -130,10 +223,10 @@ impl Scratch {
 }
 
 /// Fills `edge` with `samples`, the last one repeated past their end.
-fn fill_edge<'a>(edge: &mut [i32], samples: impl Iterator<Item = &'a u16>) {
+fn fill_edge<'a, S: Sample>(edge: &mut [i32], samples: impl Iterator<Item = &'a S>) {
     let (mut last, mut n) = (0, 0);
     for (e, &v) in edge.iter_mut().zip(samples) {
-        last = i32::from(v);
+        last = v.to_i32();
         *e = last;
         n += 1;
     }
@@ -141,7 +234,7 @@ fn fill_edge<'a>(edge: &mut [i32], samples: impl Iterator<Item = &'a u16>) {
 }
 
 /// The intra prediction process: writes the predicted block into `plane`.
-pub fn predict_intra(plane: &mut Plane, b: &IntraBlock, scratch: &mut Scratch) {
+pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &mut Scratch) {
     let (w, h) = (1usize << b.log2w, 1usize << b.log2h);
     let (x, y) = (b.x, b.y);
     let base_value = 1i32 << (b.bit_depth - 1);
@@ -182,12 +275,12 @@ pub fn predict_intra(plane: &mut Plane, b: &IntraBlock, scratch: &mut Scratch) {
     if b.filter_intra_mode.is_none() && !is_directional(b.mode) && b.mode == DC_PRED {
         let left_sum: i32 = left[OFF..OFF + h].iter().sum();
         let above_sum: i32 = above[OFF..OFF + w].iter().sum();
-        let avg = match (b.have_left, b.have_above) {
+        let avg = S::from_i32(match (b.have_left, b.have_above) {
             (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
             (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
             (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
             (false, false) => base_value,
-        } as u16;
+        });
         for i in 0..h {
             let start = plane.idx(x, y + i);
             plane.data[start..][..w].fill(avg);
@@ -248,7 +341,7 @@ pub fn predict_intra(plane: &mut Plane, b: &IntraBlock, scratch: &mut Scratch) {
         let start = plane.idx(x, y + i);
         let dst = &mut plane.data[start..][..w];
         for (d, &s) in dst.iter_mut().zip(pred_row) {
-            *d = s as u16;
+            *d = S::from_i32(s);
         }
     }
 }
@@ -499,8 +592,8 @@ fn directional(
 /// `Subpel_Filters` sets `filters` (`[vertical, horizontal]`, as `InterpFilters`) and rounded by
 /// `rounds` (`InterRound0`, `InterRound1`). Positions are clamped to `last_x`, `last_y`.
 #[allow(clippy::too_many_arguments)]
-pub fn block_inter(
-    src: &[u16],
+pub fn block_inter<S: Sample>(
+    src: &[S],
     stride: usize,
     last_x: i32,
     last_y: i32,
@@ -532,7 +625,7 @@ pub fn block_inter(
             let s: i32 = (0..8)
                 .map(|t| {
                     let col = ((p >> 10) + t as i32 - 3).clamp(0, last_x) as usize;
-                    i32::from(taps[t]) * i32::from(samples[col])
+                    i32::from(taps[t]) * samples[col].to_i32()
                 })
                 .sum();
             intermediate[r * w + c] = round2(s, rounds[0]);
