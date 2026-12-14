@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.0 — 2026-12-14
+
+**Performance**
+
+- **Native 8-bit `Vec<u8>` AVIF decode pipeline** (`heifer-av1-dec`, `heifer`):
+  - Parameterized `Plane<S: Sample>`, `predict_intra`, `block_inter`, `film_grain::apply`,
+    `FrameState`, `TileDecoder`, and all loop filters (`deblock`, `CDEF`, `LR`) over a sealed
+    `Sample` trait (`u8` for 8-bit, `u16` for 10/12-bit).
+  - Added `#[doc(hidden)]` `SamplePlanes`, `NativePicture`, `decode_frame_native`, and
+    `Decoder::decode_native` while keeping `Picture::planes: Vec<Vec<u16>>` backwards-compatible.
+  - Routed 8-bit AVIF frames in `heifer` through `Av1Frame::U8(Frame8)` directly into
+    `DecodedFrameView::U8`, halving 8-bit plane memory on 12 MP (`~18 MB` vs `~36 MB`).
+- **AVIF decoder hot-path optimizations** (`heifer-av1-dec`, `heifer`):
+  - Precomputed deblocking `levels` and `[Strength; 64]` LUT, lazy outer edge loads in
+    `filter_edge`, in-place CDEF sliding window (removing the 36 MB `self.planes.clone()`),
+    and merged multi-plane loop restoration with reused `LrScratch`.
+  - Branchless `SymbolDecoder::adapt`, `#[cold]` `refill_tail`, stack transform buffers for
+    `<= 16x16` blocks, skipped unused `FrameState`/`RefFrame` allocations on intra-only frames,
+    and 16-bit `full_range` YUV-to-RGBA fast path in `heifer::color`.
+  - 12 MP `photo12` decode improved from `50.3 ms` to **`33.3 ms`** in-process 10T (`99 ms` CLI).
+
 ## 1.4.0 — 2026-12-13
 
 **Added**
