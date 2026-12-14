@@ -127,9 +127,9 @@ Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG 
 
 | Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
 |---|---|---|---|---|---|---|---|---|---|
-| `photo` | 265 KB | 28 ms | 251 ms | 9 ms | 13 ms | 14 ms | 41.7 dB | 41.7 dB | 41.7 dB |
-| `graphics` | 40 KB | 11 ms | 30 ms | 5 ms | 5 ms | 5 ms | 44.3 dB | 44.3 dB | 44.3 dB |
-| `photo12` | 757 KB | 120 ms | 1158 ms | 24 ms | 50 ms | 64 ms | 45.4 dB | 45.4 dB | 45.4 dB |
+| `photo` | 265 KB | 25 ms | 232 ms | 9 ms | 11 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
+| `graphics` | 40 KB | 10 ms | 27 ms | 5 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
+| `photo12` | 757 KB | 105 ms | 1063 ms | 22 ms | 41 ms | 55 ms | 45.4 dB | 45.4 dB | 45.4 dB |
 
 ### Still AVIF encoding (`photo.png`)
 
@@ -137,15 +137,15 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 | Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |
 |---|---|---|---|
-| `heifer-medium` | reference | reference | 409 ms |
-| `heifer-fast` | +7.7% | +10.0% | 119 ms |
-| `avifenc (aom s6)` | -3.3% | -19.9% | 112 ms |
-| `svt-av1 (p6, ivf)` | -12.6% | -7.8% | 140 ms |
+| `heifer-medium` | reference | reference | 308 ms |
+| `heifer-fast` | +7.7% | +10.0% | 111 ms |
+| `avifenc (aom s6)` | -3.3% | -19.9% | 105 ms |
+| `svt-av1 (p6, ivf)` | -12.6% | -7.8% | 130 ms |
 
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
 |---|---|---|---|---|
-| `heifer (medium, q=60)` | 11.7 KB | 167 ms | 34 ms | 41.0 dB |
-| `heifer (medium, q=85)` | 22.0 KB | 220 ms | 33 ms | 45.9 dB |
-| `avifenc (aom s6, q=60)` | 18.9 KB | 318 ms | 68 ms | 46.1 dB |
+| `heifer (medium, q=60)` | 11.7 KB | 165 ms | 33 ms | 41.0 dB |
+| `heifer (medium, q=85)` | 22.0 KB | 211 ms | 34 ms | 45.9 dB |
+| `avifenc (aom s6, q=60)` | 18.9 KB | 319 ms | 67 ms | 46.1 dB |
