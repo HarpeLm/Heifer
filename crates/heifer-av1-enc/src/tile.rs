@@ -948,6 +948,32 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             );
         }
 
+        // In Fast/Medium, BLOCK_8X8 is `min_bsize` and has no legal SPLIT/HORZ/VERT/AB partitions,
+        // so PARTITION_NONE is the only candidate and no region snapshot/restore is needed.
+        if has_rows
+            && has_cols
+            && bsize == BLOCK_8X8
+            && matches!(self.f.speed, SpeedPreset::Fast | SpeedPreset::Medium)
+            && self.size_valid(bsize)
+        {
+            let p_cdf = partition_cdf(&self.cdf, bsl, ctx);
+            let sym_cost = self.lambda * sym_bits(p_cdf, PARTITION_NONE);
+            let (leaf, rd) = self.encode_block(r, c, bsize);
+            return (
+                PartitionNode::Branch {
+                    r,
+                    c,
+                    bsize,
+                    partition: PARTITION_NONE,
+                    write_symbol: true,
+                    has_rows,
+                    has_cols,
+                    children: vec![PartitionNode::Leaf(Box::new(leaf))],
+                },
+                rd + sym_cost,
+            );
+        }
+
         let initial_snap = self.snapshot_region(r, c, num4x4, num4x4);
         let mut best_cost = f64::INFINITY;
         let mut best_node = None;
@@ -3706,27 +3732,51 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         let dc_q64 = u64::from(dc_q);
         let ac_q64 = u64::from(ac_q);
-        let dc_div = u128::from(q_div_mult * dc_q64);
-        let ac_div = u128::from(q_div_mult * ac_q64);
-        let dc_recip = (1u128 << 64).div_ceil(dc_div);
-        let ac_recip = (1u128 << 64).div_ceil(ac_div);
         let dc_dz = q_dz_mult * dc_q64;
         let ac_dz = q_dz_mult * ac_q64;
-        if let Some((&c0, rest_c)) = coeffs.split_first() {
-            let abs_q4 = u64::from(c0.unsigned_abs());
-            let num = q_mult * (abs_q4 << shift) + dc_dz;
-            let mag = (((u128::from(num) * dc_recip) >> 64) as u64).min(max_level as u64) as i32;
-            let l = if c0 < 0 { -mag } else { mag };
-            any_nz |= l != 0;
-            dequant_buf[0] = l;
-            for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
-                let abs_q4 = u64::from(c_q4.unsigned_abs());
-                let num = q_mult * (abs_q4 << shift) + ac_dz;
-                let mag =
-                    (((u128::from(num) * ac_recip) >> 64) as u64).min(max_level as u64) as i32;
-                let l = if c_q4 < 0 { -mag } else { mag };
+        if self.f.bit_depth == 8 {
+            // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so a 40-bit reciprocal fits in
+            // `u64` without `u128` multiply overhead and lets LLVM vectorize the AC loop.
+            let dc_recip = (1u64 << 40).div_ceil(q_div_mult * dc_q64);
+            let ac_recip = (1u64 << 40).div_ceil(q_div_mult * ac_q64);
+            if let Some((&c0, rest_c)) = coeffs.split_first() {
+                let abs_q4 = u64::from(c0.unsigned_abs());
+                let num = q_mult * (abs_q4 << shift) + dc_dz;
+                let mag = ((num * dc_recip) >> 40).min(max_level as u64) as i32;
+                let l = if c0 < 0 { -mag } else { mag };
                 any_nz |= l != 0;
-                *dst = l;
+                dequant_buf[0] = l;
+                for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
+                    let abs_q4 = u64::from(c_q4.unsigned_abs());
+                    let num = q_mult * (abs_q4 << shift) + ac_dz;
+                    let mag = ((num * ac_recip) >> 40).min(max_level as u64) as i32;
+                    let l = if c_q4 < 0 { -mag } else { mag };
+                    any_nz |= l != 0;
+                    *dst = l;
+                }
+            }
+        } else {
+            let dc_div = u128::from(q_div_mult * dc_q64);
+            let ac_div = u128::from(q_div_mult * ac_q64);
+            let dc_recip = (1u128 << 64).div_ceil(dc_div);
+            let ac_recip = (1u128 << 64).div_ceil(ac_div);
+            if let Some((&c0, rest_c)) = coeffs.split_first() {
+                let abs_q4 = u64::from(c0.unsigned_abs());
+                let num = q_mult * (abs_q4 << shift) + dc_dz;
+                let mag =
+                    (((u128::from(num) * dc_recip) >> 64) as u64).min(max_level as u64) as i32;
+                let l = if c0 < 0 { -mag } else { mag };
+                any_nz |= l != 0;
+                dequant_buf[0] = l;
+                for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
+                    let abs_q4 = u64::from(c_q4.unsigned_abs());
+                    let num = q_mult * (abs_q4 << shift) + ac_dz;
+                    let mag =
+                        (((u128::from(num) * ac_recip) >> 64) as u64).min(max_level as u64) as i32;
+                    let l = if c_q4 < 0 { -mag } else { mag };
+                    any_nz |= l != 0;
+                    *dst = l;
+                }
             }
         }
         let eob = if !any_nz {
