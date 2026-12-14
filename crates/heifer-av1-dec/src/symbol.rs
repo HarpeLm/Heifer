@@ -65,7 +65,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// `read_symbol()`: a symbol below `N = cdf.len() - 1`, adapting `cdf`.
-    #[inline]
+    #[inline(always)]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<usize, Error> {
         // One copy per CDF size, so that the loops have a fixed length.
         macro_rules! sized {
