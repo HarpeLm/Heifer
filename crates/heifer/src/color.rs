@@ -465,6 +465,8 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         let y_base = y_off as i32;
         let y_mul = fixed(1.0 / y_scale);
         let y_bias = HALF - y_mul * y_base;
+        // Full range at the output depth: luma is added as it is, in 16-bit lanes.
+        let same_scale = y_base == 0 && y_mul == 1 << FRAC && out_depth <= 12;
         let c_base = c_mid as i32;
         let (r_mul, b_mul, gr_mul, gb_mul) = if params.matrix == 11 {
             // SMPTE ST 2085 (YDzDx): R = Y + 1.582 Dx, G = Y - 0.771 Dx - 0.428 Dz, B = Y + 1.956 Dz.
@@ -574,6 +576,21 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                     .zip(&wide.r)
                     .zip(&wide.g)
                     .zip(&wide.b);
+                if same_scale {
+                    for ((((px, &yv), &r), &g), &b) in columns {
+                        // The luma term has no fractional bits: only the chroma ones are rounded.
+                        let yv = yv.into() as i16;
+                        let add = |t: i32| {
+                            let v = yv.wrapping_add(((t + HALF) >> FRAC) as i16);
+                            S::from_u16(v.clamp(0, max as i16) as u16)
+                        };
+                        px[0] = add(r);
+                        px[1] = add(-g);
+                        px[2] = add(b);
+                        px[3] = alpha;
+                    }
+                    continue;
+                }
                 for ((((px, &yv), &r), &g), &b) in columns {
                     let yf = y_mul * yv.into() + y_bias;
                     px[0] = to_out(yf + r);
@@ -658,6 +675,42 @@ mod tests {
                 frame_view_to_rgba_sized::<u8>(&view, params, w, h, threads),
                 one
             );
+        }
+    }
+
+    /// Every chroma pair, against the 14-bit fixed-point formula the fast paths must equal.
+    #[test]
+    fn full_range_is_exact() {
+        for depth in [8u8, 12] {
+            let max = (1i32 << depth) - 1;
+            let sample = |i: i32| (i * max / 255) as u16;
+            let luma = |i: i32| sample((i * 7 + i / 256 * 31) & 255);
+            let frame = Frame {
+                widths: [256; 3],
+                heights: [256; 3],
+                planes: [
+                    (0..1 << 16).map(luma).collect(),
+                    (0..1 << 16).map(|i| sample(i & 255)).collect(),
+                    (0..1 << 16).map(|i| sample(i >> 8)).collect(),
+                ],
+                bit_depth: [depth; 2],
+                chroma_format: 3,
+                full_range: true,
+                matrix_coeffs: 6,
+            };
+            let image: Image = frame_to_rgba(&frame, ColorParams::from_frame(&frame));
+            for (i, px) in (0..).zip(image.data.chunks_exact(4)) {
+                let mid = (max + 1) / 2;
+                let (cb, cr) = (
+                    i32::from(sample(i & 255)) - mid,
+                    i32::from(sample(i >> 8)) - mid,
+                );
+                // 1.402, 0.714136, 0.344136 and 1.772, times 2^14.
+                let terms = [22970 * cr, -(11700 * cr + 5638 * cb), 29032 * cb];
+                let y = i32::from(luma(i)) << 14;
+                let rgb = terms.map(|t| ((y + (1 << 13) + t) >> 14).clamp(0, max) as u16);
+                assert_eq!(px, [rgb[0], rgb[1], rgb[2], max as u16], "{depth} {i}");
+            }
         }
     }
 
