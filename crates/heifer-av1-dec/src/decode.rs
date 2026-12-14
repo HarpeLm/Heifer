@@ -8,7 +8,9 @@ use std::sync::Arc;
 use crate::Error;
 use crate::cdf_tables::Cdfs;
 use crate::frame::{FrameHeader, RestorationType, TxMode, relative_dist};
-use crate::predict::{self, DC_PRED, IntraBlock, Plane, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED};
+use crate::predict::{
+    self, DC_PRED, IntraBlock, Plane, SMOOTH_H_PRED, SMOOTH_PRED, SMOOTH_V_PRED, Sample,
+};
 use crate::sequence::SequenceHeader;
 use crate::spec_tables::*;
 use crate::symbol::SymbolDecoder;
@@ -39,6 +41,54 @@ pub struct Picture {
     /// Y, then U and V unless the picture is monochrome. Rows are stored one after the other,
     /// without padding; chroma planes are `(width + ss_x) >> ss_x` samples wide.
     pub planes: Vec<Vec<u16>>,
+}
+
+/// Decoded planes in their native sample width (`u8` for 8-bit, `u16` for 10/12-bit).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SamplePlanes {
+    /// 8-bit samples.
+    U8(Vec<Vec<u8>>),
+    /// 10-bit or 12-bit samples.
+    U16(Vec<Vec<u16>>),
+}
+
+/// A decoded picture with planes in their native sample width (`u8` for 8-bit, `u16` otherwise).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePicture {
+    /// Width of the luma plane.
+    pub width: u32,
+    /// Height of the luma plane.
+    pub height: u32,
+    /// Bits per sample.
+    pub bit_depth: u8,
+    /// Chroma has half the luma width.
+    pub subsampling_x: bool,
+    /// Chroma has half the luma height.
+    pub subsampling_y: bool,
+    /// Y, then U and V unless the picture is monochrome.
+    pub planes: SamplePlanes,
+}
+
+impl From<NativePicture> for Picture {
+    fn from(pic: NativePicture) -> Self {
+        let planes = match pic.planes {
+            SamplePlanes::U8(planes) => planes
+                .into_iter()
+                .map(|p| p.into_iter().map(u16::from).collect())
+                .collect(),
+            SamplePlanes::U16(planes) => planes,
+        };
+        Picture {
+            width: pic.width,
+            height: pic.height,
+            bit_depth: pic.bit_depth,
+            subsampling_x: pic.subsampling_x,
+            subsampling_y: pic.subsampling_y,
+            planes,
+        }
+    }
 }
 
 const BLOCK_4X4: usize = 0;
@@ -94,6 +144,12 @@ pub const DEFAULT_MAX_PIXELS: u64 = 1 << 28;
 /// Decodes a single frame (intra, or self-contained via a temporary [`Decoder`]), with its film
 /// grain. Frames over [`DEFAULT_MAX_PIXELS`] are refused.
 pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
+    decode_frame_native(frame).map(Picture::from)
+}
+
+/// Decodes a single frame into native-width sample planes (`u8` for 8-bit, `u16` for 10/12-bit).
+#[doc(hidden)]
+pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Error> {
     if frame.header.is_intra() && frame.header.show_existing_frame.is_none() {
         return Ok(with_grain(
             decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
@@ -101,7 +157,7 @@ pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
         ));
     }
     Decoder::new()
-        .decode(frame)?
+        .decode_native(frame)?
         .ok_or(Error::Invalid("frame produced no shown picture"))
 }
 
@@ -119,14 +175,32 @@ pub fn decode_frames(frames: &[CodedFrame<'_>]) -> Result<Picture, Error> {
 }
 
 /// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any.
-fn with_grain(mut picture: Picture, frame: &CodedFrame<'_>) -> Picture {
+fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePicture {
     if let Some(grain) = &frame.header.film_grain {
         // MC_IDENTITY is 0.
-        crate::film_grain::apply(
-            &mut picture,
-            grain,
-            frame.sequence.color.matrix_coefficients == 0,
-        );
+        let identity = frame.sequence.color.matrix_coefficients == 0;
+        match &mut picture.planes {
+            SamplePlanes::U8(planes) => crate::film_grain::apply(
+                picture.width,
+                picture.height,
+                picture.bit_depth,
+                picture.subsampling_x,
+                picture.subsampling_y,
+                planes,
+                grain,
+                identity,
+            ),
+            SamplePlanes::U16(planes) => crate::film_grain::apply(
+                picture.width,
+                picture.height,
+                picture.bit_depth,
+                picture.subsampling_x,
+                picture.subsampling_y,
+                planes,
+                grain,
+                identity,
+            ),
+        }
     }
     picture
 }
@@ -171,6 +245,15 @@ impl Decoder {
     /// picture, with its film grain, when the frame is shown. Reference frames keep the picture
     /// without grain, as the specification requires.
     pub fn decode(&mut self, frame: &CodedFrame<'_>) -> Result<Option<Picture>, Error> {
+        Ok(self.decode_native(frame)?.map(Picture::from))
+    }
+
+    /// Decodes `frame` into native-width sample planes (`u8` for 8-bit, `u16` for 10/12-bit).
+    #[doc(hidden)]
+    pub fn decode_native(
+        &mut self,
+        frame: &CodedFrame<'_>,
+    ) -> Result<Option<NativePicture>, Error> {
         let fh = &frame.header;
         // A new sequence header starts a new coded video sequence (§7.5): earlier pictures may
         // have another plane count or subsampling, and predicting from them read out of bounds.
@@ -210,7 +293,7 @@ impl Decoder {
 /// What a decoded frame leaves in a reference slot.
 struct RefFrame {
     /// `LrFrame`.
-    picture: Picture,
+    picture: NativePicture,
     /// `RefUpscaledWidth`, `RefFrameHeight`, `RefMiRows` and `RefMiCols`.
     upscaled_width: u32,
     frame_height: u32,
@@ -239,6 +322,19 @@ fn decode_coded(
     threads: usize,
     max_pixels: u64,
 ) -> Result<RefFrame, Error> {
+    if frame.sequence.color.bit_depth == 8 {
+        decode_coded_typed::<u8>(frame, slots, threads, max_pixels)
+    } else {
+        decode_coded_typed::<u16>(frame, slots, threads, max_pixels)
+    }
+}
+
+fn decode_coded_typed<S: Sample>(
+    frame: &CodedFrame<'_>,
+    slots: &[Option<Arc<RefFrame>>; 8],
+    threads: usize,
+    max_pixels: u64,
+) -> Result<RefFrame, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
         return Err(Error::Unsupported("frame larger than the pixel limit"));
@@ -262,7 +358,7 @@ fn decode_coded(
             _ => 3,
         }),
     };
-    let mut f = FrameState::new(seq, fh, cdfs);
+    let mut f = FrameState::<S>::new(seq, fh, cdfs);
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
             let slot = slots[usize::from(idx)].clone();
@@ -351,7 +447,7 @@ fn copy_rect<T: Copy>(
 
 /// State shared by the tiles of a frame: the reconstructed planes and what blocks leave behind
 /// for their neighbours, per 4×4 luma unit (`MiRow`, `MiCol`).
-struct FrameState<'h> {
+struct FrameState<'h, S: Sample = u16> {
     seq: &'h SequenceHeader,
     fh: &'h FrameHeader,
     /// The CDFs every tile starts from, then those kept at the end of the frame.
@@ -370,7 +466,7 @@ struct FrameState<'h> {
     mi_col_end: usize,
     /// Row stride of the per-unit arrays, which cover whole superblocks.
     mi_stride: usize,
-    planes: Vec<Plane>,
+    planes: Vec<Plane<S>>,
     y_modes: Vec<u8>,
     uv_modes: Vec<u8>,
     mi_sizes: Vec<u8>,
@@ -424,7 +520,7 @@ struct LrUnit {
     sgr_xqd: [i32; 2],
 }
 
-impl<'h> FrameState<'h> {
+impl<'h, S: Sample> FrameState<'h, S> {
     fn new(seq: &'h SequenceHeader, fh: &'h FrameHeader, cdfs: Box<Cdfs>) -> Self {
         Self::with_area(
             seq,
@@ -456,7 +552,7 @@ impl<'h> FrameState<'h> {
                 let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
                 let stride = (mi_stride * 4) >> sx;
                 Plane {
-                    data: vec![0; stride * ((rows * 4) >> sy)],
+                    data: vec![S::ZERO; stride * ((rows * 4) >> sy)],
                     stride,
                     x0: (area_cols.start * 4) >> sx,
                     y0: (area_rows.start * 4) >> sy,
@@ -794,7 +890,7 @@ impl<'h> FrameState<'h> {
         true
     }
 
-    fn picture(&mut self) -> Picture {
+    fn picture(&mut self) -> NativePicture {
         let (w, h) = (
             self.fh.upscaled_width as usize,
             self.fh.frame_height as usize,
@@ -821,13 +917,13 @@ impl<'h> FrameState<'h> {
                 }
             })
             .collect();
-        Picture {
+        NativePicture {
             width: w as u32,
             height: h as u32,
             bit_depth: self.seq.color.bit_depth,
             subsampling_x: self.seq.color.subsampling_x,
             subsampling_y: self.seq.color.subsampling_y,
-            planes,
+            planes: S::into_sample_planes(planes),
         }
     }
 }
@@ -893,8 +989,8 @@ struct Block {
     max_luma_h: usize,
 }
 
-struct TileDecoder<'h, 'f> {
-    f: &'f mut FrameState<'h>,
+struct TileDecoder<'h, 'f, S: Sample = u16> {
+    f: &'f mut FrameState<'h, S>,
     sd: SymbolDecoder<'h>,
     cdf: Box<Cdfs>,
     row_start: usize,
@@ -1056,8 +1152,8 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
     }
 }
 
-impl<'h, 'f> TileDecoder<'h, 'f> {
-    fn new(f: &'f mut FrameState<'h>, tile: &Tile<'h>) -> Result<Self, Error> {
+impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
+    fn new(f: &'f mut FrameState<'h, S>, tile: &Tile<'h>) -> Result<Self, Error> {
         let info = &f.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let q = f.fh.quantization.base_q_idx;
@@ -2550,14 +2646,14 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                     .zip(bottom.chunks_exact(2))
                 {
                     *l = [top[0], top[1], bottom[0], bottom[1]]
-                        .map(i32::from)
+                        .map(Sample::to_i32)
                         .iter()
                         .sum::<i32>()
                         * 2;
                 }
             } else {
                 for (l, &v) in row.iter_mut().zip(top) {
-                    *l = i32::from(v) << 3;
+                    *l = v.to_i32() << 3;
                 }
             }
             rest.fill(row[cols - 1]);
@@ -2573,7 +2669,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             for (out, l) in out[..w].iter_mut().zip(row) {
                 let scaled = alpha * (l - avg);
                 let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
-                *out = (i32::from(*out) + scaled).clamp(0, max) as u16;
+                *out = S::from_i32(((*out).to_i32() + scaled).clamp(0, max));
             }
         }
     }
@@ -2992,7 +3088,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 let start = out.idx(x, y + i);
                 for px in out.data[start..][..w].chunks_exact_mut(4) {
                     for p in px {
-                        *p = (i32::from(*p) + dc).clamp(0, max) as u16;
+                        *p = S::from_i32(((*p).to_i32() + dc).clamp(0, max));
                     }
                 }
             }
@@ -3023,7 +3119,7 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 // By 4, the smallest width, so that small blocks are vectorized too.
                 for (px, r) in row.chunks_exact_mut(4).zip(res_row.chunks_exact(4)) {
                     for k in 0..4 {
-                        px[k] = (i32::from(px[k]) + r[k]).clamp(0, max) as u16;
+                        px[k] = S::from_i32((px[k].to_i32() + r[k]).clamp(0, max));
                     }
                 }
             }
@@ -3035,11 +3131,11 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 let res_row = &res[i * w..(i + 1) * w];
                 if flip_lr {
                     for (dst, &r) in row.iter_mut().rev().zip(res_row) {
-                        *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
+                        *dst = S::from_i32(((*dst).to_i32() + r).clamp(0, max));
                     }
                 } else {
                     for (dst, &r) in row.iter_mut().zip(res_row) {
-                        *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
+                        *dst = S::from_i32(((*dst).to_i32() + r).clamp(0, max));
                     }
                 }
             }
