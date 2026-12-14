@@ -240,6 +240,22 @@ fn large_images_get_a_thumbnail() {
     assert!(mean < 12.0, "mean error {mean:.1}");
     // The primary image is unchanged by the thumbnail.
     assert_eq!(decode(&heic).unwrap().width, w);
+
+    let thumb_srgb = heifer::decode_thumbnail_srgb_rgba8(&heic, &heifer::Options::default())
+        .unwrap()
+        .expect("srgb thumbnail");
+    assert_eq!((thumb_srgb.width, thumb_srgb.height), (320, 204));
+    let thumb_reader = heifer::decode_thumbnail_reader(std::io::Cursor::new(&heic))
+        .unwrap()
+        .expect("reader thumbnail");
+    assert_eq!((thumb_reader.width, thumb_reader.height), (320, 204));
+    let thumb_reader_srgb = heifer::decode_thumbnail_reader_srgb_rgba8(
+        std::io::Cursor::new(&heic),
+        &heifer::Options::default(),
+    )
+    .unwrap()
+    .expect("reader srgb thumbnail");
+    assert_eq!(thumb_reader_srgb.data, thumb_srgb.data);
 }
 
 #[test]
@@ -252,6 +268,19 @@ fn small_images_have_no_thumbnail() {
     )
     .unwrap();
     assert!(heifer::decode_thumbnail(&heic).unwrap().is_none());
+    assert!(
+        heifer::decode_thumbnail_reader(std::io::Cursor::new(&heic))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        heifer::decode_thumbnail_reader_srgb_rgba8(
+            std::io::Cursor::new(&heic),
+            &heifer::Options::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
 }
 
 #[test]
