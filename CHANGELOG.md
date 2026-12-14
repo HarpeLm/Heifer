@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.1 — 2026-12-14
+
+**API & Packaging (`heifer-av1-dec`)**
+
+- Promoted `NativePicture`, `SamplePlanes`, `decode_frame_native`, `Decoder::decode_native`, `Obu`, `ObuType`, `obus`, `SequenceHeader`, and `ColorConfig` to the documented public API.
+- Excluded `tests/streams/**` from the published `crates.io` tarball (`6.1 MB` trimmed).
+
+**Memory & Performance (`heifer-av1-dec`)**
+
+- Stored `FrameState` palette sizes/colors sparsely on demand instead of allocating `34 B` per 4×4 unit across the entire frame whenever `allow_screen_content_tools` is set.
+- Replaced per-job `Mutex<Option<T>>` slots in `filter::run` with a single `Mutex<Vec<T>>` queue and ran 1-row deblock seam passes single-threaded (`photo12_ref.avif`: `29.5 ms` → `27.8 ms`).
+
 ## 1.6.0 — 2026-12-14
 
 **Performance**
