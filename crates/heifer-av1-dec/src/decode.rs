@@ -288,15 +288,30 @@ fn decode_coded(
     };
     if threads > 1 && frame.tiles.len() > 1 {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
+        let left = std::sync::atomic::AtomicUsize::new(frame.tiles.len());
         filter::run(
             frame.tiles.iter().zip(&mut results).collect(),
             threads,
-            |(tile, slot)| *slot = Some(f.decode_tile(tile)),
+            |(tile, slot)| {
+                let mut result = f.decode_tile(tile);
+                // The last tile is left to the bands of the frame, which use every thread.
+                if left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 1 {
+                    if let Ok((t, _)) = &mut result {
+                        t.deblock_inside();
+                    }
+                }
+                *slot = Some(result);
+            },
         );
         let mut tiles = Vec::with_capacity(results.len());
         for (num, result) in results.into_iter().enumerate() {
             let (tile, cdfs) = result.expect("every tile is decoded")?;
             f.merge(&tile);
+            f.tile_areas.push((
+                tile.mi_row0..tile.mi_row_end,
+                tile.mi_col0..tile.mi_col_end,
+                tile.deblocked_inside,
+            ));
             tiles.push(tile);
             if keep(num) {
                 saved = Some(cdfs);
@@ -393,6 +408,10 @@ struct FrameState<'h> {
     lr_units: [Vec<LrUnit>; 3],
     /// `(plane, index in lr_units, unit)` read by a tile decoded on its own, for `merge()`.
     lr_written: Vec<(usize, usize, LrUnit)>,
+    /// `deblock_inside()` ran on this tile.
+    deblocked_inside: bool,
+    /// Rows, columns and `deblocked_inside` of the tiles merged.
+    tile_areas: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)>,
 }
 
 /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a loop restoration unit.
@@ -485,6 +504,8 @@ impl<'h> FrameState<'h> {
             lf_tx_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
             lr_written: Vec::new(),
+            deblocked_inside: false,
+            tile_areas: Vec::new(),
         };
         for plane in 0..num_planes {
             if fh.restoration.types[plane] != RestorationType::None {
@@ -3134,27 +3155,26 @@ impl LevelReader<'_, '_> {
                 _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
             let mut level = sd.symbol(&mut self.base[ctx]);
-            if level != 0 {
-                if level > 2 {
-                    let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
-                    let ctx = match (p, first) {
-                        (0, _) => mag,
-                        (_, true) => mag + 7,
-                        _ => mag + 14,
-                    };
-                    let cdf = &mut self.br[ctx];
-                    for _ in 0..4 {
-                        let br = sd.symbol(cdf);
-                        level += br;
-                        if br < 3 {
-                            break;
-                        }
+            if level > 2 {
+                let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
+                let ctx = match (p, first) {
+                    (0, _) => mag,
+                    (_, true) => mag + 7,
+                    _ => mag + 14,
+                };
+                let cdf = &mut self.br[ctx];
+                for _ in 0..4 {
+                    let br = sd.symbol(cdf);
+                    level += br;
+                    if br < 3 {
+                        break;
                     }
                 }
-                levels[start] = (level | level.min(3) << 6) as u8;
-                nonzero[count & 1023] = pos;
-                count += 1;
             }
+            // Without a branch on the level: a 0 over a 0, and an item that the next one replaces.
+            levels[start] = (level | level.min(3) << 6) as u8;
+            nonzero[count & 1023] = pos;
+            count += usize::from(level != 0);
         }
         *self.sd = sd;
         count
