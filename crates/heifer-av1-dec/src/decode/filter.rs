@@ -125,44 +125,27 @@ impl FrameState<'_> {
         if !uses_cdef && !uses_superres && !uses_lr {
             return;
         }
-        let mut deblocked = (uses_cdef || uses_lr).then(|| self.planes.clone());
+        // Restoration reads deblocked rows next to its stripes only: saved before CDEF, or after
+        // the upscaling that they need too.
+        let deblocked = (uses_superres && uses_lr && uses_cdef).then(|| self.planes.clone());
+        let mut edges = Vec::new();
+        if uses_lr && !uses_superres {
+            edges = self.stripe_edges(&self.planes);
+        }
         if uses_cdef {
-            self.cdef(deblocked.as_ref().expect("saved for CDEF"), threads);
+            self.cdef(threads);
         }
         if uses_superres {
             self.planes = self.upscale_planes(&self.planes, threads);
             if uses_lr {
-                deblocked = Some(if uses_cdef {
-                    self.upscale_planes(deblocked.as_ref().expect("saved for LR"), threads)
-                } else {
-                    self.planes.clone()
-                });
+                edges = match deblocked {
+                    Some(planes) => self.stripe_edges(&self.upscale_planes(&planes, threads)),
+                    None => self.stripe_edges(&self.planes),
+                };
             }
         }
         if uses_lr {
-            let deb = deblocked.as_ref().expect("saved for LR");
-            if uses_cdef || uses_superres {
-                let cdef = std::mem::take(&mut self.planes);
-                self.planes = cdef
-                    .iter()
-                    .enumerate()
-                    .map(|(plane, p)| {
-                        if self.fh.restoration.types[plane] == RestorationType::None {
-                            p.clone()
-                        } else {
-                            Plane {
-                                data: vec![0u16; p.data.len()],
-                                stride: p.stride,
-                                x0: p.x0,
-                                y0: p.y0,
-                            }
-                        }
-                    })
-                    .collect();
-                self.restore(deb, &cdef, threads);
-            } else {
-                self.restore(deb, deb, threads);
-            }
+            self.restore(&edges, threads);
         }
     }
 
@@ -499,17 +482,60 @@ impl FrameState<'_> {
         lvl
     }
 
-    // §7.15: CDEF, from the deblocked frame into `planes`.
+    // §7.15: CDEF, in place.
 
-    /// CDEF reads the deblocked frame and writes its own 8×8 blocks, so bands are independent.
-    fn cdef(&mut self, src: &[Plane], threads: usize) {
+    /// CDEF reads deblocked samples up to 2 rows around its own 8×8 blocks. The ones next to the
+    /// bands are saved first, so bands are independent; inside a band, a window of one row of
+    /// blocks keeps the samples that the filter overwrites.
+    fn cdef(&mut self, threads: usize) {
         let starts = self.band_starts();
         let mut planes = std::mem::take(&mut self.planes);
         let stride = self.mi_stride / 16;
+        // For every band, the 2 rows before it and its first 2 rows (zeros where there are none).
+        let edges: Vec<Vec<u16>> = planes
+            .iter()
+            .enumerate()
+            .map(|(plane, p)| {
+                let mut edges = vec![0; (starts.len() + 1) * 4 * p.stride];
+                for (edge, &start) in edges.chunks_exact_mut(4 * p.stride).zip(&starts).skip(1) {
+                    let from = ((start >> self.sub(plane).1) - 2) * p.stride;
+                    let rows = &p.data[from..p.data.len().min(from + edge.len())];
+                    edge[..rows.len()].copy_from_slice(rows);
+                }
+                edges
+            })
+            .collect();
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
             let first = bands[0].first / 4;
             let end = (first + (bands[0].rows() / 4)).min(self.mi_rows);
+            let mut windows: Vec<Vec<u16>> = bands
+                .iter()
+                .enumerate()
+                .map(|(plane, band)| {
+                    let k = first / 16 * 4 * band.stride;
+                    let mut window = vec![0; ((8 >> self.sub(plane).1) + 4) * band.stride];
+                    let len = window.len();
+                    // Where the next row of blocks finds the rows above it.
+                    window[len - 4 * band.stride..][..2 * band.stride]
+                        .copy_from_slice(&edges[plane][k..][..2 * band.stride]);
+                    window
+                })
+                .collect();
             for r in (first..end).step_by(2) {
+                for (plane, (window, band)) in windows.iter_mut().zip(&bands).enumerate() {
+                    let stride = band.stride;
+                    let above = window.len() - 4 * stride;
+                    window.copy_within(above..above + 2 * stride, 0);
+                    let window = &mut window[2 * stride..];
+                    let own = &band.data[(((r - first) * 4) >> self.sub(plane).1) * stride..];
+                    let own = &own[..own.len().min(window.len())];
+                    window[..own.len()].copy_from_slice(own);
+                    let below = &edges[plane][(first / 16 * 4 + 6) * stride..][..2 * stride];
+                    let missing = window.len() - own.len();
+                    if missing == below.len() {
+                        window[own.len()..].copy_from_slice(below);
+                    }
+                }
                 for c in (0..self.mi_cols).step_by(2) {
                     let idx = self.cdef_idx[(r >> 4) * stride + (c >> 4)];
                     if idx == -1 {
@@ -519,7 +545,7 @@ impl FrameState<'_> {
                         .iter()
                         .all(|&(r, c)| self.skips[self.mi(r, c)]);
                     if !skip {
-                        self.cdef_block(src, r, c, idx as usize, &mut bands);
+                        self.cdef_block(&windows, r, c, idx as usize, &mut bands);
                     }
                 }
             }
@@ -527,15 +553,17 @@ impl FrameState<'_> {
         self.planes = planes;
     }
 
-    /// The CDEF block process (§7.15.1), after the copy, into `bands`.
-    fn cdef_block(&self, src: &[Plane], r: usize, c: usize, idx: usize, bands: &mut [Band<'_>]) {
+    /// The CDEF block process (§7.15.1), after the copy, into `bands`. The rows of `src` start 2
+    /// above the block.
+    fn cdef_block(&self, src: &[Vec<u16>], r: usize, c: usize, idx: usize, bands: &mut [Band<'_>]) {
         let cdef = self.fh.cdef;
         let coeff_shift = self.bit_depth - 8;
         // Only the primary taps follow the direction.
         let (y_dir, var) = if cdef.y_pri_strength[idx] == 0 && cdef.uv_pri_strength[idx] == 0 {
             (0, 0)
         } else {
-            cdef_direction(&src[0], r, c, coeff_shift)
+            let stride = bands[0].stride;
+            cdef_direction(&src[0][2 * stride + c * 4..], stride, coeff_shift)
         };
         let pri = i32::from(cdef.y_pri_strength[idx]) << coeff_shift;
         let sec = i32::from(cdef.y_sec_strength[idx]) << coeff_shift;
@@ -551,7 +579,7 @@ impl FrameState<'_> {
             0
         };
         let damping = u32::from(cdef.damping) + coeff_shift;
-        self.cdef_filter(src, &mut bands[0], 0, r, c, [pri, sec], damping, dir);
+        self.cdef_filter(&src[0], &mut bands[0], 0, r, c, [pri, sec], damping, dir);
         if self.num_planes == 1 {
             return;
         }
@@ -563,7 +591,7 @@ impl FrameState<'_> {
             CDEF_UV_DIR[self.sub_x][self.sub_y][y_dir]
         };
         for (plane, band) in bands.iter_mut().enumerate().skip(1) {
-            self.cdef_filter(src, band, plane, r, c, [pri, sec], damping - 1, dir);
+            self.cdef_filter(&src[plane], band, plane, r, c, [pri, sec], damping - 1, dir);
         }
     }
 
@@ -571,7 +599,7 @@ impl FrameState<'_> {
     #[allow(clippy::too_many_arguments)]
     fn cdef_filter(
         &self,
-        src: &[Plane],
+        src: &[u16],
         band: &mut Band<'_>,
         plane: usize,
         r: usize,
@@ -589,19 +617,20 @@ impl FrameState<'_> {
         let (x0, y0) = ((c * 4) >> sx, (r * 4) >> sy);
         let (w, h) = (8 >> sx, 8 >> sy);
         let (mi_rows, mi_cols) = (self.mi_rows, self.mi_cols);
-        let s = &src[plane];
+        let stride = band.stride;
         // The taps reach 2 samples around the block. cdef_get_at() finds those of the frame's 4×4
         // units: where some are outside, the block is copied with UNAVAILABLE in their place.
         let (max_y, max_x) = ((mi_rows * 4) >> sy, (mi_cols * 4) >> sx);
         let mut buf = [UNAVAILABLE as u16; CDEF_BUF * CDEF_BUF];
         let (from, start, from_stride);
         if x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
-            (from, start, from_stride) = (&s.data[..], y0 * s.stride + x0, s.stride);
+            (from, start, from_stride) = (src, 2 * stride + x0, stride);
         } else {
             let (x_lo, x_hi) = (x0.max(2) - 2, (x0 + w + 2).min(max_x));
             for y in y0.max(2) - 2..(y0 + h + 2).min(max_y) {
                 let to = (y + 2 - y0) * CDEF_BUF + x_lo + 2 - x0;
-                buf[to..][..x_hi - x_lo].copy_from_slice(&s.data[y * s.stride..][x_lo..x_hi]);
+                let row = &src[(y + 2 - y0) * stride..];
+                buf[to..][..x_hi - x_lo].copy_from_slice(&row[x_lo..x_hi]);
             }
             (from, start, from_stride) = (&buf[..], 2 * CDEF_BUF + 2, CDEF_BUF);
         }
@@ -637,8 +666,7 @@ impl FrameState<'_> {
             (_, true, _) => cdef_rows::<4, true, false>,
             _ => cdef_rows::<4, false, true>,
         };
-        let band_stride = band.stride;
-        let out = &mut band.data[(y0 - band.first) * band_stride + x0..];
+        let out = &mut band.data[(y0 - band.first) * stride + x0..];
         rows(
             from,
             start,
@@ -646,17 +674,48 @@ impl FrameState<'_> {
             &offsets,
             [&pri, &sec],
             out,
-            band_stride,
+            stride,
             h,
         );
     }
 
-    // §7.17: loop restoration, from the CDEF output into `planes`.
+    // §7.17: loop restoration, in place.
+
+    /// The last row of a plane after upscaling, and the rows where its stripes start.
+    fn stripes(&self, plane: usize) -> (usize, Vec<usize>) {
+        let (_, sy) = self.sub(plane);
+        let end_y = round2(self.fh.frame_height as i32, sy as u32) as usize - 1;
+        let starts = (0..).map(|n: usize| (n * 64).saturating_sub(8) >> sy);
+        (end_y, starts.take_while(|&y| y <= end_y).collect())
+    }
+
+    /// For every stripe of every restored plane, the 2 rows before it and its first 2 rows; the
+    /// rows outside the plane repeat the nearest.
+    fn stripe_edges(&self, planes: &[Plane]) -> Vec<Vec<u16>> {
+        let edges = |(plane, p): (usize, &Plane)| {
+            let mut edges = Vec::new();
+            if self.fh.restoration.types[plane] != RestorationType::None {
+                let (end_y, starts) = self.stripes(plane);
+                for start in starts {
+                    for y in [
+                        start.saturating_sub(2),
+                        start.saturating_sub(1),
+                        start,
+                        start + 1,
+                    ] {
+                        edges.extend_from_slice(&p.data[y.min(end_y) * p.stride..][..p.stride]);
+                    }
+                }
+            }
+            edges
+        };
+        planes.iter().enumerate().map(edges).collect()
+    }
 
     /// The loop restoration process, run on regions that share a stripe and a restoration unit
     /// rather than on 4×4 blocks, which gives the same output.
-    /// Stripes only write their own rows, so they are filtered on their own.
-    fn restore(&mut self, deblocked: &[Plane], cdef: &[Plane], threads: usize) {
+    /// Stripes only read their own rows and the saved `edges`, so they are filtered on their own.
+    fn restore(&mut self, edges: &[Vec<u16>], threads: usize) {
         let mut planes = std::mem::take(&mut self.planes);
         struct RestorePlaneMeta {
             plane: usize,
@@ -677,14 +736,7 @@ impl FrameState<'_> {
             let unit_size = usize::from(self.fh.restoration.unit_size[plane]);
             let (unit_rows, unit_cols) = self.lr_unit_counts(plane);
             let end_x = round2(self.fh.upscaled_width as i32, sx as u32) as usize - 1;
-            let end_y = round2(self.fh.frame_height as i32, sy as u32) as usize - 1;
-            let stripe_start = |num: usize| (-8 + num as isize * 64) >> sy;
-            let stripes = (0..)
-                .take_while(|&n| stripe_start(n) <= end_y as isize)
-                .count();
-            let cuts: Vec<usize> = (0..stripes)
-                .map(|n| stripe_start(n).max(0) as usize)
-                .collect();
+            let (end_y, cuts) = self.stripes(plane);
             let meta_idx = metas.len();
             metas.push(RestorePlaneMeta {
                 plane,
@@ -701,20 +753,26 @@ impl FrameState<'_> {
         }
         run(jobs, threads, |(meta_idx, stripe_num, band)| {
             let m = &metas[meta_idx];
-            let stripe_start = (-8 + stripe_num as isize * 64) >> m.sy;
-            let src = Source {
-                cur: &deblocked[m.plane],
-                cdef: &cdef[m.plane],
-                end_x: m.end_x as isize,
-                end_y: m.end_y as isize,
-                stripe_start,
-                stripe_end: stripe_start + (64 >> m.sy) - 1,
-            };
-            let y = stripe_start.max(0) as usize;
-            let h = (src.stripe_end as usize).min(m.end_y) + 1 - y;
+            let y = band.first;
+            let h = (((stripe_num * 64 + 56) >> m.sy) - 1).min(m.end_y) + 1 - y;
             // unitRow of every 4×4 block of the stripe.
             let unit_row = (m.unit_rows - 1).min(((stripe_num * 64) >> m.sy) / m.unit_size);
-            for unit_col in 0..m.unit_cols {
+            let units = &self.lr_units[m.plane][unit_row * m.unit_cols..][..m.unit_cols];
+            if units.iter().all(|unit| !matches!(unit.kind, 1 | 2)) {
+                return;
+            }
+            // The filters read samples that the previous unit has replaced.
+            let cdef = band.data[..h * band.stride].to_vec();
+            let row = |k: usize| &edges[m.plane][(stripe_num * 4 + k) * band.stride..];
+            let src = Source {
+                above: (y > 0).then(|| [row(0), row(1)]),
+                below: (y + h <= m.end_y).then(|| [row(6), row(7)]),
+                cdef: &cdef,
+                stride: band.stride,
+                width: m.end_x + 1,
+            };
+            let mut scratch = LrScratch::default();
+            for (unit_col, unit) in units.iter().enumerate() {
                 let x = unit_col * m.unit_size;
                 let last = if unit_col + 1 == m.unit_cols {
                     m.end_x
@@ -723,27 +781,14 @@ impl FrameState<'_> {
                 };
                 let region = Region {
                     x,
-                    y,
                     w: last + 1 - x,
                     h,
                 };
-                let unit = self.lr_units[m.plane][unit_row * m.unit_cols + unit_col];
-                let out = match unit.kind {
-                    1 => wiener(&src, &unit, &region, self.bit_depth),
-                    2 => self_guided(&src, &unit, &region, self.bit_depth),
-                    _ => {
-                        for i in 0..region.h {
-                            let src_row = &cdef[m.plane].data[(y + i) * cdef[m.plane].stride + x..]
-                                [..region.w];
-                            band.data[(y + i - band.first) * band.stride + x..][..region.w]
-                                .copy_from_slice(src_row);
-                        }
-                        continue;
-                    }
-                };
-                for (i, row) in out.chunks(region.w).enumerate() {
-                    band.data[(y + i - band.first) * band.stride + x..][..region.w]
-                        .copy_from_slice(row);
+                let out = (&mut band.data[x..], band.stride);
+                match unit.kind {
+                    1 => wiener(&src, unit, &region, self.bit_depth, &mut scratch, out),
+                    2 => self_guided(&src, unit, &region, self.bit_depth, &mut scratch, out),
+                    _ => {}
                 }
             }
         });
@@ -1034,7 +1079,7 @@ pub fn deblock_intra_planes(
 /// Computes CDEF primary direction and variance for an 8×8 luma block at 4×4 MI `(r, c)`.
 #[doc(hidden)]
 pub fn cdef_find_dir(y: &Plane, r: usize, c: usize, bit_depth: u32) -> (usize, i32) {
-    cdef_direction(y, r, c, bit_depth - 8)
+    cdef_direction(&y.data[r * 4 * y.stride + c * 4..], y.stride, bit_depth - 8)
 }
 
 /// Runs the AV1 CDEF filter on a single 8×8 luma (or subsampled chroma) block from `src` into `out`.
@@ -1143,22 +1188,19 @@ pub fn lr_wiener_region(
     wiener_taps: [[i32; 3]; 2],
     bit_depth: u32,
 ) -> Vec<u16> {
-    let src = Source {
-        cur,
-        cdef,
-        end_x,
-        end_y,
-        stripe_start,
-        stripe_end,
-    };
-    let region = Region { x, y, w, h };
+    let region = Region { x, w, h };
+    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
+    let src = Source::from_planes(cur, cdef, end, stripe, &region, y);
     let unit = LrUnit {
         kind: 1,
         wiener: wiener_taps,
         sgr_set: 0,
         sgr_xqd: [0; 2],
     };
-    wiener(&src, &unit, &region, bit_depth)
+    let mut out = vec![0; w * h];
+    let scratch = &mut LrScratch::default();
+    wiener(&src, &unit, &region, bit_depth, scratch, (&mut out, w));
+    out
 }
 
 /// Runs the AV1 self-guided (SGR) loop restoration filter (§7.17.2) on one stripe region.
@@ -1179,22 +1221,19 @@ pub fn lr_sgr_region(
     sgr_xqd: [i32; 2],
     bit_depth: u32,
 ) -> Vec<u16> {
-    let src = Source {
-        cur,
-        cdef,
-        end_x,
-        end_y,
-        stripe_start,
-        stripe_end,
-    };
-    let region = Region { x, y, w, h };
+    let region = Region { x, w, h };
+    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
+    let src = Source::from_planes(cur, cdef, end, stripe, &region, y);
     let unit = LrUnit {
         kind: 2,
         wiener: [[0; 3]; 2],
         sgr_set,
         sgr_xqd,
     };
-    self_guided(&src, &unit, &region, bit_depth)
+    let mut out = vec![0; w * h];
+    let scratch = &mut LrScratch::default();
+    self_guided(&src, &unit, &region, bit_depth, scratch, (&mut out, w));
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1525,16 +1564,15 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool>(
 }
 
 /// The CDEF direction process (§7.15.2): `yDir` and `var`.
-fn cdef_direction(p: &Plane, r: usize, c: usize, coeff_shift: u32) -> (usize, i32) {
+fn cdef_direction(data: &[u16], stride: usize, coeff_shift: u32) -> (usize, i32) {
     #[inline(always)]
     fn add<const N: usize>(sums: &mut [i16; 16], at: usize, v: [i16; N]) {
         for (s, v) in sums[at..][..N].iter_mut().zip(v) {
             *s += v;
         }
     }
-    let data = &p.data[r * 4 * p.stride + c * 4..];
     let px: [[i16; 8]; 8] = std::array::from_fn(|i| {
-        let row: &[u16; 8] = data[i * p.stride..][..8].try_into().unwrap();
+        let row: &[u16; 8] = data[i * stride..][..8].try_into().unwrap();
         row.map(|v| (v >> coeff_shift) as i16 - 128)
     });
     let mut partial = [[0i16; 16]; 8];
@@ -1575,33 +1613,52 @@ fn cdef_direction(p: &Plane, r: usize, c: usize, coeff_shift: u32) -> (usize, i3
     (y_dir, (best_cost - cost[(y_dir + 4) & 7]) >> 10)
 }
 
-/// What the get source sample process (§7.17.6) reads from.
+/// What the get source sample process (§7.17.6) reads from, for one stripe.
 struct Source<'a> {
-    cur: &'a Plane,
-    cdef: &'a Plane,
-    end_x: isize,
-    end_y: isize,
-    stripe_start: isize,
-    stripe_end: isize,
+    /// The 2 deblocked rows on each side of the stripe, from the top; None outside the plane.
+    above: Option<[&'a [u16]; 2]>,
+    below: Option<[&'a [u16]; 2]>,
+    /// The rows of the stripe after CDEF.
+    cdef: &'a [u16],
+    stride: usize,
+    /// Samples in a row of the plane.
+    width: usize,
 }
 
-impl Source<'_> {
-    /// The row of samples that get_source_sample() reads for `y`.
-    fn row(&self, y: isize) -> &[u16] {
-        let y = y.clamp(0, self.end_y);
-        let (p, y) = if y < self.stripe_start {
-            (self.cur, y.max(self.stripe_start - 2))
-        } else if y > self.stripe_end {
-            (self.cur, y.min(self.stripe_end + 2))
-        } else {
-            (self.cdef, y)
+impl<'a> Source<'a> {
+    /// The source samples from deblocked and CDEF planes, for the functions that take those.
+    fn from_planes(
+        cur: &'a Plane,
+        cdef: &'a Plane,
+        (end_x, end_y): (isize, isize),
+        stripe: [isize; 2],
+        b: &Region,
+        y: usize,
+    ) -> Self {
+        let row = |y: isize| &cur.data[y.clamp(0, end_y) as usize * cur.stride..];
+        Self {
+            above: (stripe[0] > 0).then(|| [row(stripe[0] - 2), row(stripe[0] - 1)]),
+            below: (stripe[1] < end_y).then(|| [row(stripe[1] + 1), row(stripe[1] + 2)]),
+            cdef: &cdef.data[y * cdef.stride..][..b.h * cdef.stride],
+            stride: cdef.stride,
+            width: end_x as usize + 1,
+        }
+    }
+
+    /// The row of samples that get_source_sample() reads for row `y` of the stripe.
+    fn row(&self, y: isize, h: usize) -> &[u16] {
+        let last = h as isize - 1;
+        let row = match (self.above, self.below) {
+            (Some(above), _) if y < 0 => above[usize::from(y == -1)],
+            (_, Some(below)) if y > last => below[usize::from(y > last + 1)],
+            _ => &self.cdef[y.clamp(0, last) as usize * self.stride..],
         };
-        &p.data[y as usize * p.stride..][..=self.end_x as usize]
+        &row[..self.width]
     }
 
     /// Samples `x - pad .. x + w + pad` of row `y`, the columns clamped to the plane.
     fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i32>) {
-        let row = self.row((b.y + y) as isize - pad as isize);
+        let row = self.row(y as isize - pad as isize, b.h);
         out.clear();
         if b.x >= pad && b.x + b.w + pad <= row.len() {
             out.extend(
@@ -1616,16 +1673,34 @@ impl Source<'_> {
     }
 }
 
-/// The samples of a plane that one restoration unit filters within one stripe.
+/// The columns that one restoration unit filters, and the height of the stripe.
 struct Region {
     x: usize,
-    y: usize,
     w: usize,
     h: usize,
 }
 
-/// The Wiener filter process (§7.17.4), on a region; the output rows one after the other.
-fn wiener(src: &Source<'_>, unit: &LrUnit, b: &Region, bit_depth: u32) -> Vec<u16> {
+/// Buffers of the restoration filters, kept from one region to the next.
+#[derive(Default)]
+struct LrScratch {
+    row: Vec<i32>,
+    /// Horizontally filtered rows (Wiener), or the output of each box filter pass.
+    filtered: [Vec<i32>; 2],
+    /// Integral images of the samples and of their squares.
+    images: [Vec<u32>; 2],
+    /// A and B of the box filter.
+    ab: [Vec<u32>; 2],
+}
+
+/// The Wiener filter process (§7.17.4), on a region, into the rows of `out` (and its stride).
+fn wiener(
+    src: &Source<'_>,
+    unit: &LrUnit,
+    b: &Region,
+    bit_depth: u32,
+    scratch: &mut LrScratch,
+    (out, stride): (&mut [u16], usize),
+) {
     // The rounding variables with isCompound equal to 0.
     let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
     let coefficients = |c: [i32; 3]| {
@@ -1641,25 +1716,24 @@ fn wiener(src: &Source<'_>, unit: &LrUnit, b: &Region, bit_depth: u32) -> Vec<u1
     let (vfilter, hfilter) = (coefficients(unit.wiener[0]), coefficients(unit.wiener[1]));
     let offset = 1 << (bit_depth + FILTER_BITS - round0 - 1);
     let limit = (1 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
-    let mut inter = vec![0i32; (b.h + 6) * b.w];
-    let mut row = Vec::with_capacity(b.w + 6);
+    let LrScratch { row, filtered, .. } = scratch;
+    let inter = &mut filtered[0];
+    inter.resize((b.h + 6) * b.w, 0);
     for (r, out) in inter.chunks_exact_mut(b.w).enumerate() {
-        src.padded(r, b, 3, &mut row);
+        src.padded(r, b, 3, row);
         convolve(std::array::from_fn(|t| &row[t..]), &hfilter, out, |s| {
             round2(s, round0).clamp(-offset, limit - offset)
         });
     }
     let max = (1 << bit_depth) - 1;
-    let mut out = vec![0u16; b.h * b.w];
-    for (r, out) in out.chunks_exact_mut(b.w).enumerate() {
+    for (r, out) in out.chunks_mut(stride).take(b.h).enumerate() {
         convolve(
             std::array::from_fn(|t| &inter[(r + t) * b.w..]),
             &vfilter,
-            out,
+            &mut out[..b.w],
             |s| round2(s, round1).clamp(0, max) as u16,
         );
     }
-    out
 }
 
 /// Applies the symmetric filter `f`, its taps reading from one slice each.
@@ -1676,20 +1750,35 @@ fn convolve<T>(taps: [&[i32]; 7], f: &[i32; 7], out: &mut [T], round: impl Fn(i3
 /// and B, and up to two for the box.
 const SGR_PAD: usize = 3;
 
-/// The self guided filter process (§7.17.2), on a region.
-fn self_guided(src: &Source<'_>, unit: &LrUnit, b: &Region, bit_depth: u32) -> Vec<u16> {
+/// The self guided filter process (§7.17.2), on a region, into the rows of `out` (and its stride).
+fn self_guided(
+    src: &Source<'_>,
+    unit: &LrUnit,
+    b: &Region,
+    bit_depth: u32,
+    scratch: &mut LrScratch,
+    (out, stride): (&mut [u16], usize),
+) {
     // Integral images of the source samples and of their squares, SGR_PAD around the region.
     let (gw, gh) = (b.w + 2 * SGR_PAD, b.h + 2 * SGR_PAD);
     // They wrap: only the sums of a box are used, and those fit.
-    let mut sum = vec![0u32; (gw + 1) * (gh + 1)];
-    let mut sq = vec![0u32; (gw + 1) * (gh + 1)];
-    let mut row = Vec::with_capacity(gw);
+    let LrScratch {
+        row,
+        filtered,
+        images,
+        ab,
+    } = scratch;
+    for image in &mut *images {
+        image.clear();
+        image.resize((gw + 1) * (gh + 1), 0);
+    }
+    let [sum, sq] = images;
     for gy in 0..gh {
-        src.padded(gy, b, SGR_PAD, &mut row);
-        for (image, power) in [(&mut sum, 1), (&mut sq, 2)] {
+        src.padded(gy, b, SGR_PAD, row);
+        for (image, power) in [(&mut *sum, 1), (&mut *sq, 2)] {
             let (above, out) = image[gy * (gw + 1)..][..2 * (gw + 1)].split_at_mut(gw + 1);
             let mut total = 0u32;
-            for ((out, above), &c) in out[1..].iter_mut().zip(&above[1..]).zip(&row) {
+            for ((out, above), &c) in out[1..].iter_mut().zip(&above[1..]).zip(&*row) {
                 total = total.wrapping_add((c as u32).pow(power));
                 *out = above.wrapping_add(total);
             }
@@ -1698,27 +1787,32 @@ fn self_guided(src: &Source<'_>, unit: &LrUnit, b: &Region, bit_depth: u32) -> V
     let set = usize::from(unit.sgr_set);
     let [w0, w1] = unit.sgr_xqd;
     let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-    let passes = [(0, w0), (1, w2)]
-        .map(|(pass, weight)| (weight, box_filter(src, b, set, pass, bit_depth, &sum, &sq)));
+    let [f0, f1] = filtered;
+    let used = [
+        box_filter(src, b, set, 0, bit_depth, images, ab, f0),
+        box_filter(src, b, set, 1, bit_depth, images, ab, f1),
+    ];
+    let passes = [
+        (w0, used[0].then_some(&f0[..])),
+        (w2, used[1].then_some(&f1[..])),
+    ];
     let max = (1 << bit_depth) - 1;
-    let mut out = vec![0u16; b.h * b.w];
-    let mut v = vec![0i32; b.w];
-    for (i, out) in out.chunks_exact_mut(b.w).enumerate() {
-        let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
-        for (v, &sample) in v.iter_mut().zip(row) {
+    row.resize(b.w, 0);
+    for (i, out) in out.chunks_mut(stride).take(b.h).enumerate() {
+        let src_row = &src.cdef[i * src.stride + b.x..][..b.w];
+        for (v, &sample) in row.iter_mut().zip(src_row) {
             *v = i32::from(sample) << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
         }
         for (weight, filtered) in &passes {
             let Some(filtered) = filtered else { continue };
-            for ((v, &sample), f) in v.iter_mut().zip(row).zip(&filtered[i * b.w..][..b.w]) {
+            for ((v, &sample), f) in row.iter_mut().zip(src_row).zip(&filtered[i * b.w..][..b.w]) {
                 *v += weight * (f - (i32::from(sample) << SGRPROJ_RST_BITS));
             }
         }
-        for (out, &v) in out.iter_mut().zip(&v) {
+        for (out, &v) in out[..b.w].iter_mut().zip(&*row) {
             *out = round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS).clamp(0, max) as u16;
         }
     }
-    out
 }
 
 fn round2_u32(x: u32, n: u32) -> u32 {
@@ -1738,20 +1832,22 @@ const SGR_X_BY_X: [u32; 256] = {
     table
 };
 
-/// The box filter process (§7.17.3); None when the pass is unused. `sum` and `sq` are the
-/// integral images of `self_guided()`.
+/// The box filter process (§7.17.3), into `f`; false when the pass is unused. `sum` and `sq` are
+/// the integral images of `self_guided()`.
+#[allow(clippy::too_many_arguments)] // Buffers of the caller.
 fn box_filter(
     src: &Source<'_>,
     b: &Region,
     set: usize,
     pass: usize,
     bit_depth: u32,
-    sum: &[u32],
-    sq: &[u32],
-) -> Option<Vec<i32>> {
+    [sum, sq]: &[Vec<u32>; 2],
+    [aa, bb]: &mut [Vec<u32>; 2],
+    f: &mut Vec<i32>,
+) -> bool {
     let r = usize::from(SGR_PARAMS[set][pass * 2]);
     if r == 0 {
-        return None;
+        return false;
     }
     let eps = u32::from(SGR_PARAMS[set][pass * 2 + 1]);
     let n = ((2 * r + 1) * (2 * r + 1)) as u32;
@@ -1763,8 +1859,8 @@ fn box_filter(
     let bd_shift = bit_depth - 8;
     // A and B, with one extra sample on each side.
     let (aw, ah) = (b.w + 2, b.h + 2);
-    let mut aa = vec![0u32; aw * ah];
-    let mut bb = vec![0u32; aw * ah];
+    aa.resize(aw * ah, 0);
+    bb.resize(aw * ah, 0);
     // Pass 0 only samples even rows (`(i + dy) & 1 == 0`) in the blend below.
     let row_step = if pass == 0 { 2 } else { 1 };
     for i in (0..ah).step_by(row_step) {
@@ -1797,10 +1893,10 @@ fn box_filter(
             *total = round2_u32(b, SGRPROJ_RECIP_BITS);
         }
     }
-    let mut f = vec![0i32; b.w * b.h];
+    f.resize(b.w * b.h, 0);
     if pass == 0 {
         for i in 0..b.h {
-            let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
+            let row = &src.cdef[i * src.stride + b.x..][..b.w];
             let out_row = &mut f[i * b.w..(i + 1) * b.w];
             if i & 1 == 0 {
                 let aa0 = &aa[i * aw..][..aw];
@@ -1829,7 +1925,7 @@ fn box_filter(
     } else {
         let rshift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
         for i in 0..b.h {
-            let row = &src.cdef.data[(b.y + i) * src.cdef.stride + b.x..][..b.w];
+            let row = &src.cdef[i * src.stride + b.x..][..b.w];
             let out_row = &mut f[i * b.w..(i + 1) * b.w];
             let aa0 = &aa[i * aw..][..aw];
             let aa1 = &aa[(i + 1) * aw..][..aw];
@@ -1846,5 +1942,5 @@ fn box_filter(
             }
         }
     }
-    Some(f)
+    true
 }
