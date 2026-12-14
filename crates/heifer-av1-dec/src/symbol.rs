@@ -50,12 +50,7 @@ impl<'a> SymbolDecoder<'a> {
     fn refill(&mut self) {
         let bytes = match self.data.get(self.pos..self.pos + 8) {
             Some(bytes) => bytes.try_into().unwrap_or_default(),
-            None => {
-                let rest = self.data.get(self.pos..).unwrap_or_default();
-                let mut bytes = [0; 8];
-                bytes[..rest.len()].copy_from_slice(rest);
-                bytes
-            }
+            None => last_bytes(self.data, self.pos),
         };
         // The bits of a last, partial byte are not counted: the next refill sets them again.
         self.window |= !u64::from_be_bytes(bytes) >> (16 + self.lookahead);
@@ -92,6 +87,23 @@ impl<'a> SymbolDecoder<'a> {
         let value = self.value();
         let r8 = self.range >> 8;
         let (mut symbol, mut prev, mut cur) = (n - 1, self.range, 0);
+        // Few symbols: without a branch, which would often be mispredicted. The last values of
+        // the loop win, so it goes from the last symbol to the first.
+        if L <= 5 {
+            let mut v = [self.range; 5];
+            for s in 0..n - 1 {
+                let f = (1 << 15) - u32::from(cdf[s]);
+                v[s + 1] = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+                    + EC_MIN_PROB * (n - 1 - s) as u32;
+            }
+            prev = v[n - 1];
+            for s in (0..n - 1).rev() {
+                if value >= v[s + 1] {
+                    (symbol, prev, cur) = (s, v[s], v[s + 1]);
+                }
+            }
+            return self.finish_symbol(cdf, symbol, prev, cur);
+        }
         for (s, &c) in cdf[..n - 1].iter().enumerate() {
             let f = (1 << 15) - u32::from(c);
             let v = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
@@ -102,6 +114,18 @@ impl<'a> SymbolDecoder<'a> {
             }
             prev = v;
         }
+        self.finish_symbol(cdf, symbol, prev, cur)
+    }
+
+    /// The end of `read_symbol()`: `symbol` takes the values from `cur` to `prev`.
+    #[inline(always)]
+    fn finish_symbol<const L: usize>(
+        &mut self,
+        cdf: &mut [u16; L],
+        symbol: usize,
+        prev: u32,
+        cur: u32,
+    ) -> usize {
         self.window -= u64::from(cur) << 48;
         self.renormalize(prev - cur);
         if !self.disable_update {
@@ -166,19 +190,40 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-/// The CDF update of `read_symbol()`, branch-free so that it vectorizes.
+/// The bytes from `pos`, fewer than 8, then zeros. Out of line: a call inlined in every symbol
+/// read costs registers.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8], pos: usize) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    for (byte, &b) in bytes.iter_mut().zip(data.get(pos..).unwrap_or_default()) {
+        *byte = b;
+    }
+    bytes
+}
+
+/// 16 zeros then 16 ones: from `16 - symbol`, a mask of the values that rise in `adapt()`.
+static RISING: [u16; 32] = {
+    let mut mask = [0; 32];
+    let mut i = 16;
+    while i < 32 {
+        mask[i] = u16::MAX;
+        i += 1;
+    }
+    mask
+};
+
+/// The CDF update of `read_symbol()`. The mask comes from memory because the compiler turns a
+/// comparison with `symbol` into unpredictable branches.
 #[inline(always)]
 pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     let n = L - 1;
     let count = cdf[n];
     let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
+    let rising = &RISING[16 - (symbol & 15)..][..16];
     // The last value stays at 32768; with it, the loop has a number of steps that vectorizes.
-    for (i, p) in cdf[..n].iter_mut().enumerate() {
-        *p = if i < symbol {
-            *p - (*p >> rate)
-        } else {
-            *p + (((1 << 15) - *p) >> rate)
-        };
+    for (p, &up) in cdf[..n].iter_mut().zip(rising) {
+        *p = (*p - ((*p >> rate) & !up)) + ((((1 << 15) - *p) >> rate) & up);
     }
     cdf[n] += u16::from(count < 32);
 }
