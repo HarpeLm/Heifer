@@ -3936,14 +3936,21 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let limit = 1i32 << (7 + bd);
         let dequant = &mut self.dequant_buf[..tw * th];
         dequant[t.levels.len()..].fill(0);
-        for (pos, (&l, dst)) in t.levels.iter().zip(dequant.iter_mut()).enumerate() {
-            let step = if pos == 0 { dc_q } else { ac_q };
-            let value = ((l.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
-            *dst = if l < 0 {
-                (-value).max(-limit)
+        if let Some((&l0, rest_l)) = t.levels.split_first() {
+            let v0 = ((l0.unsigned_abs().wrapping_mul(dc_q) & 0xFF_FFFF) >> shift) as i32;
+            dequant[0] = if l0 < 0 {
+                (-v0).max(-limit)
             } else {
-                value.min(limit - 1)
+                v0.min(limit - 1)
             };
+            for (&l, dst) in rest_l.iter().zip(&mut dequant[1..]) {
+                let value = ((l.unsigned_abs().wrapping_mul(ac_q) & 0xFF_FFFF) >> shift) as i32;
+                *dst = if l < 0 {
+                    (-value).max(-limit)
+                } else {
+                    value.min(limit - 1)
+                };
+            }
         }
         let out = &mut self.f.planes[t.plane];
         let lossless = self.f.base_q_idx == 0;
