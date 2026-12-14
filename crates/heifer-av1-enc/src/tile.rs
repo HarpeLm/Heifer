@@ -476,9 +476,79 @@ fn partition_cdf(cdf: &Cdfs, bsl: u8, ctx: usize) -> &[u16] {
     }
 }
 
+const LOG2_LUT_64: [f64; 64] = [
+    0.0,
+    0.0,
+    1.0,
+    1.584962500721156,
+    2.0,
+    2.321928094887362,
+    2.584962500721156,
+    2.807354922057604,
+    3.0,
+    3.169925001442312,
+    std::f64::consts::LOG2_10,
+    3.4594316186372973,
+    3.584962500721156,
+    3.700439718141092,
+    3.807354922057604,
+    3.9068905956085187,
+    4.0,
+    4.087462841250339,
+    4.169925001442312,
+    4.247927513443585,
+    4.321928094887362,
+    4.392317422778761,
+    4.459431618637297,
+    4.523561956057013,
+    4.584962500721156,
+    4.643856189774724,
+    4.700439718141092,
+    4.754887502163468,
+    4.807354922057604,
+    4.857980995127572,
+    4.906890595608519,
+    4.954196310386875,
+    5.0,
+    5.044394119358453,
+    5.087462841250339,
+    5.129283016944966,
+    5.169925001442312,
+    5.20945336562895,
+    5.247927513443585,
+    5.285402218862249,
+    5.321928094887362,
+    5.357552004618084,
+    5.392317422778761,
+    5.426264754702098,
+    5.459431618637297,
+    5.491853096329675,
+    5.523561956057013,
+    5.554588851677638,
+    5.584962500721156,
+    5.614709844115208,
+    5.643856189774724,
+    5.672425341971495,
+    5.700439718141092,
+    5.727920454563199,
+    5.754887502163468,
+    5.78135971352466,
+    5.807354922057604,
+    5.832890014164741,
+    5.857980995127572,
+    5.882643049361842,
+    5.906890595608519,
+    5.930737337562887,
+    5.954196310386875,
+    5.977279923499917,
+];
+
 #[inline]
 fn fast_log2_u32(v: u32) -> f64 {
     debug_assert!(v >= 1);
+    if v < 64 {
+        return LOG2_LUT_64[v as usize];
+    }
     let e = 31 - v.leading_zeros();
     let x = f64::from_bits((1023_u64 << 52) | ((u64::from(v) << (52 - e)) & 0x000F_FFFF_FFFF_FFFF));
     let t = (x - 1.0) / (x + 1.0);
@@ -752,6 +822,50 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
     #[inline]
     fn put_snap(&self, snap: RegionSnapshot<S>) {
         self.snap_pool.borrow_mut().push(snap);
+    }
+
+    fn snapshot_luma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
+        let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
+        let (px, py, pw, ph) = (c * 4, r * 4, bw4 * 4, bh4 * 4);
+        let p = &self.f.planes[0];
+        let buf = &mut snap.planes[0];
+        buf.clear();
+        buf.reserve(pw * ph);
+        for yy in py..py + ph {
+            let idx = p.idx(px, yy);
+            buf.extend_from_slice(&p.data[idx..][..pw]);
+        }
+        let lftx = &mut snap.lf_tx_sizes[0];
+        lftx.clear();
+        lftx.reserve(bw4 * bh4);
+        for yy in r..r + bh4 {
+            let start = self.f.lf_mi(0, yy, c);
+            lftx.extend_from_slice(&self.f.lf_tx_sizes[0][start..][..bw4]);
+        }
+        snap.block_decoded[0] = self.block_decoded[0];
+        snap
+    }
+
+    fn restore_luma(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &RegionSnapshot<S>,
+    ) {
+        let (px, py, pw) = (c * 4, r * 4, bw4 * 4);
+        let p = &mut self.f.planes[0];
+        for (dy, row) in snap.planes[0].chunks_exact(pw).enumerate() {
+            let idx = p.idx(px, py + dy);
+            p.data[idx..][..pw].copy_from_slice(row);
+        }
+        for dy in 0..bh4 {
+            let start = self.f.lf_mi(0, r + dy, c);
+            self.f.lf_tx_sizes[0][start..][..bw4]
+                .copy_from_slice(&snap.lf_tx_sizes[0][dy * bw4..][..bw4]);
+        }
+        self.block_decoded[0] = snap.block_decoded[0];
     }
 
     fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
@@ -1205,8 +1319,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         // 3. PARTITION_HORZ and PARTITION_VERT (Medium & Slow)
         let allow_hv = allow_rect
             && bsize > min_bsize
-            && (self.f.speed == SpeedPreset::Slow
-                || (!none_skip && bsize <= BLOCK_32X32 && bsize > BLOCK_8X8));
+            && (self.f.speed == SpeedPreset::Slow || (!none_skip && bsize == BLOCK_32X32));
         if allow_hv {
             for part in [PARTITION_HORZ, PARTITION_VERT] {
                 let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
@@ -1609,7 +1722,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let top_k = match self.f.speed {
             SpeedPreset::Fast => 1,
             SpeedPreset::Medium => {
-                if y_candidates.len() >= 2 && y_candidates[0].3 * 1.06 < y_candidates[1].3 {
+                if y_candidates.len() >= 2 && y_candidates[0].3 * 1.02 < y_candidates[1].3 {
                     1
                 } else {
                     2
@@ -1692,7 +1805,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
 
         let single_luma = y_candidates.len() == 1 && max_tx_depth == 0;
-        let blk_snap = (!single_luma).then(|| self.snapshot_region(r, c, bw4, bh4));
+        let blk_snap = (!single_luma).then(|| self.snapshot_luma(r, c, bw4, bh4));
         let mut best_luma_rd = f64::INFINITY;
         let mut best_luma_sse = 0u64;
         let mut best_y_mode = DC_PRED;
@@ -1710,7 +1823,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     cur_tx = usize::from(SPLIT_TX_SIZE[cur_tx]);
                 }
                 if !single_luma && (cand_idx > 0 || depth > 0) {
-                    self.restore_region(r, c, bw4, bh4, blk_snap.as_ref().unwrap());
+                    self.restore_luma(r, c, bw4, bh4, blk_snap.as_ref().unwrap());
                 }
                 self.b.y_mode = y_mode;
                 self.b.angle_delta_y = ad_y;
@@ -1761,8 +1874,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_tx_depth = depth;
                     best_y_txbs = txbs;
                     if !single_luma {
-                        if let Some(old) = best_y_snap.replace(self.snapshot_region(r, c, bw4, bh4))
-                        {
+                        if let Some(old) = best_y_snap.replace(self.snapshot_luma(r, c, bw4, bh4)) {
                             self.put_snap(old);
                         }
                     }
@@ -1778,8 +1890,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         if let Some(snap) = blk_snap {
             self.put_snap(snap);
         }
-        if let Some(snap) = best_y_snap.as_ref() {
-            self.restore_region(r, c, bw4, bh4, snap);
+        if let Some(snap) = best_y_snap {
+            self.restore_luma(r, c, bw4, bh4, &snap);
+            self.put_snap(snap);
         }
         self.b.y_mode = best_y_mode;
         self.b.angle_delta_y = best_ad_y;
@@ -1904,8 +2017,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             };
 
             let single_uv = uv_candidates.len() == 1;
-            let after_y_snap = (!single_uv)
-                .then(|| best_y_snap.unwrap_or_else(|| self.snapshot_region(r, c, bw4, bh4)));
+            let after_y_snap = (!single_uv).then(|| self.snapshot_region(r, c, bw4, bh4));
             let mut best_uv_rd = f64::INFINITY;
             let mut best_uv_txbs = Vec::new();
             let mut best_uv_snap: Option<RegionSnapshot<S>> = None;
@@ -3790,7 +3902,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let levels = if eob == 0 {
             Vec::new()
         } else {
-            dequant_buf.to_vec()
+            let max_pos = scan_order[..eob]
+                .iter()
+                .map(|&p| usize::from(p))
+                .max()
+                .unwrap_or(0);
+            dequant_buf[..=max_pos].to_vec()
         };
         TxBlock {
             plane,
@@ -3814,6 +3931,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (dc_q, ac_q, shift) = self.quantizer(tx);
         let limit = 1i32 << (7 + bd);
         let dequant = &mut self.dequant_buf[..tw * th];
+        dequant[t.levels.len()..].fill(0);
         for (pos, (&l, dst)) in t.levels.iter().zip(dequant.iter_mut()).enumerate() {
             let step = if pos == 0 { dc_q } else { ac_q };
             let value = ((l.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
