@@ -464,6 +464,17 @@ impl<'h> FrameState<'h> {
             })
             .collect();
         let units = mi_stride * rows;
+        let inter_units = if fh.is_intra() && !fh.allow_intrabc {
+            0
+        } else {
+            units
+        };
+        let palette_units = if fh.allow_screen_content_tools {
+            units
+        } else {
+            0
+        };
+        let delta_lf_units = if fh.delta_lf_present { units } else { 0 };
         let mut f = Self {
             seq,
             fh,
@@ -489,18 +500,18 @@ impl<'h> FrameState<'h> {
             is_inters: vec![false; units],
             skip_modes: vec![false; units],
             ref_frames: vec![[REF_UNWRITTEN, NONE]; units],
-            mvs: vec![[[0; 2]; 2]; units],
-            interp_filters: vec![[0; 2]; units],
-            comp_group_idxs: vec![0; units],
-            compound_idxs: vec![0; units],
+            mvs: vec![[[0; 2]; 2]; inter_units],
+            interp_filters: vec![[0; 2]; inter_units],
+            comp_group_idxs: vec![0; inter_units],
+            compound_idxs: vec![0; inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
             tx_types: vec![0; units],
-            palette_sizes: [vec![0; units], vec![0; units]],
-            palette_colors: [vec![[0; 8]; units], vec![[0; 8]; units]],
+            palette_sizes: [vec![0; palette_units], vec![0; palette_units]],
+            palette_colors: [vec![[0; 8]; palette_units], vec![[0; 8]; palette_units]],
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
-            delta_lfs: vec![[0; 4]; units],
+            delta_lfs: vec![[0; 4]; delta_lf_units],
             lf_tx_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
             lr_written: Vec::new(),
@@ -572,7 +583,10 @@ impl<'h> FrameState<'h> {
             )*};
         }
         // The other arrays only serve the blocks of the tile.
-        copy!(y_modes, mi_sizes, skips, segment_ids, ref_frames, delta_lfs);
+        copy!(y_modes, mi_sizes, skips, segment_ids, ref_frames);
+        if self.fh.delta_lf_present {
+            copy!(delta_lfs);
+        }
         if !self.fh.is_intra() {
             copy!(mvs);
         }
@@ -637,25 +651,32 @@ impl<'h> FrameState<'h> {
     /// reference frame update process (§7.20) keeps.
     fn into_ref_frame(mut self) -> RefFrame {
         let fh = self.fh;
+        let saved = !self.seq.reduced_still_picture_header && fh.refresh_frame_flags != 0;
         let units = self.ref_frames.len();
-        let (mut mf_ref_frames, mut mf_mvs) = (vec![NONE; units], vec![[0; 2]; units]);
-        for (i, refs) in self.ref_frames.iter().enumerate() {
-            for list in 0..2 {
-                let r = refs[list];
-                if r > INTRA_FRAME
-                    && relative_dist(self.seq, fh.order_hints[r as usize], fh.order_hint) < 0
-                {
-                    let mv = self.mvs[i][list];
-                    // REFMVS_LIMIT
-                    if mv[0].abs() < 1 << 12 && mv[1].abs() < 1 << 12 {
-                        mf_ref_frames[i] = r;
-                        mf_mvs[i] = mv;
+        let (mut mf_ref_frames, mut mf_mvs) = if saved {
+            (vec![NONE; units], vec![[0; 2]; units])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if saved && !fh.is_intra() {
+            for (i, refs) in self.ref_frames.iter().enumerate() {
+                for list in 0..2 {
+                    let r = refs[list];
+                    if r > INTRA_FRAME
+                        && relative_dist(self.seq, fh.order_hints[r as usize], fh.order_hint) < 0
+                    {
+                        let mv = self.mvs[i][list];
+                        // REFMVS_LIMIT
+                        if mv[0].abs() < 1 << 12 && mv[1].abs() < 1 << 12 {
+                            mf_ref_frames[i] = r;
+                            mf_mvs[i] = mv;
+                        }
                     }
                 }
             }
         }
         let seg = &fh.segmentation;
-        if seg.enabled && !seg.update_map {
+        if saved && seg.enabled && !seg.update_map {
             self.segment_ids = if self.prev_segment_ids.is_empty() {
                 vec![0; units]
             } else {
@@ -664,19 +685,29 @@ impl<'h> FrameState<'h> {
         }
         let mut order_hints = fh.order_hints;
         order_hints[0] = fh.order_hint;
+        let segment_ids = if saved {
+            std::mem::take(&mut self.segment_ids)
+        } else {
+            Vec::new()
+        };
+        let mi_rows = self.mi_rows;
+        let mi_cols = self.mi_cols;
+        let mi_stride = self.mi_stride;
+        let picture = self.picture();
+        let cdfs = self.cdfs;
         RefFrame {
             upscaled_width: fh.upscaled_width,
             frame_height: fh.frame_height,
-            mi_rows: self.mi_rows,
-            mi_cols: self.mi_cols,
+            mi_rows,
+            mi_cols,
             intra: fh.is_intra(),
             order_hints,
-            cdfs: self.cdfs.clone(),
-            mi_stride: self.mi_stride,
+            cdfs,
+            mi_stride,
             mf_ref_frames,
             mf_mvs,
-            segment_ids: std::mem::take(&mut self.segment_ids),
-            picture: self.picture(),
+            segment_ids,
+            picture,
         }
     }
 
@@ -763,27 +794,31 @@ impl<'h> FrameState<'h> {
         true
     }
 
-    fn picture(self) -> Picture {
+    fn picture(&mut self) -> Picture {
         let (w, h) = (
             self.fh.upscaled_width as usize,
             self.fh.frame_height as usize,
         );
-        let planes = self
-            .planes
-            .iter()
+        let planes = std::mem::take(&mut self.planes)
+            .into_iter()
             .enumerate()
-            .map(|(p, plane)| {
+            .map(|(p, mut plane)| {
                 let (sx, sy) = if p == 0 {
                     (0, 0)
                 } else {
                     (self.sub_x, self.sub_y)
                 };
                 let (pw, ph) = ((w + sx) >> sx, (h + sy) >> sy);
-                let mut samples = Vec::with_capacity(pw * ph);
-                for row in plane.data.chunks(plane.stride).take(ph) {
-                    samples.extend_from_slice(&row[..pw]);
+                if plane.stride == pw && plane.data.len() >= pw * ph {
+                    plane.data.truncate(pw * ph);
+                    plane.data
+                } else {
+                    let mut samples = Vec::with_capacity(pw * ph);
+                    for row in plane.data.chunks(plane.stride).take(ph) {
+                        samples.extend_from_slice(&row[..pw]);
+                    }
+                    samples
                 }
-                samples
             })
             .collect();
         Picture {
@@ -1466,11 +1501,19 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         for row in r..r + bh4 {
             let i = self.f.mi(row, c);
             let units = i..i + bw4;
-            self.f.is_inters[units.clone()].fill(b.is_inter);
-            self.f.skip_modes[units.clone()].fill(b.skip_mode);
-            self.f.skips[units.clone()].fill(b.skip);
+            if b.is_inter {
+                self.f.is_inters[units.clone()].fill(true);
+            }
+            if b.skip_mode {
+                self.f.skip_modes[units.clone()].fill(true);
+            }
+            if b.skip {
+                self.f.skips[units.clone()].fill(true);
+            }
             self.f.mi_sizes[units.clone()].fill(size as u8);
-            self.f.segment_ids[units.clone()].fill(b.segment_id as u8);
+            if b.segment_id > 0 {
+                self.f.segment_ids[units.clone()].fill(b.segment_id as u8);
+            }
             if self.f.fh.delta_lf_present {
                 self.f.delta_lfs[units.clone()].fill(self.delta_lf.map(|d| d as i8));
             }
@@ -1479,8 +1522,8 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 (0, b.palette_size_y, b.palette_y),
                 (1, b.palette_size_uv, b.palette_u),
             ] {
-                self.f.palette_sizes[plane][units.clone()].fill(n as u8);
                 if n > 0 {
+                    self.f.palette_sizes[plane][units.clone()].fill(n as u8);
                     self.f.palette_colors[plane][units.clone()].fill(colors);
                 }
             }
