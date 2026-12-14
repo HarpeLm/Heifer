@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use heifer_av1_dec::cdf_tables::Cdfs;
-use heifer_av1_dec::predict::{self, DC_PRED, IntraBlock, Plane, Scratch};
+use heifer_av1_dec::predict::{self, DC_PRED, IntraBlock, Plane, Sample, Scratch};
 use heifer_av1_dec::spec_tables::{
     AC_QLOOKUP, ADJUSTED_TX_SIZE, COEFF_BASE_CTX_OFFSET, COEFF_BASE_POS_CTX_OFFSET, DC_QLOOKUP,
     DEFAULT_SCAN_4X4, DEFAULT_SCAN_4X8, DEFAULT_SCAN_4X16, DEFAULT_SCAN_8X4, DEFAULT_SCAN_8X8,
@@ -75,7 +75,7 @@ const ALL_Y_MODES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const ALL_UV_MODES: &[u8] = &[0, 1, 2, 3, 4, 9, 10, 11, 12];
 
 /// Frame-wide encoding parameters used during tile analysis and emission.
-pub(crate) struct FrameState {
+pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) mi_rows: usize,
     pub(crate) mi_cols: usize,
     pub(crate) mi_stride: usize,
@@ -105,9 +105,9 @@ pub(crate) struct FrameState {
     pub(crate) active_comp_pairs: Vec<[i8; 2]>,
     pub(crate) global_mv_hints: [[i32; 2]; 8],
     /// The source picture, padded like `planes` by repeating its last column and row.
-    pub(crate) source: Arc<[Plane]>,
+    pub(crate) source: Arc<[Plane<S>]>,
     /// The reconstruction.
-    pub(crate) planes: Vec<Plane>,
+    pub(crate) planes: Vec<Plane<S>>,
     pub(crate) mi_sizes: Vec<u8>,
     pub(crate) y_modes: Vec<u8>,
     pub(crate) uv_modes: Vec<u8>,
@@ -122,7 +122,7 @@ pub(crate) struct FrameState {
     pub(crate) lf_tx_sizes: [Vec<u8>; 3],
 }
 
-impl FrameState {
+impl<S: Sample> FrameState<S> {
     pub(crate) fn mi(&self, row: usize, col: usize) -> usize {
         (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
     }
@@ -177,8 +177,8 @@ pub(crate) struct EmitState {
 }
 
 impl EmitState {
-    pub(crate) fn for_tile(
-        f: &FrameState,
+    pub(crate) fn for_tile<S: Sample>(
+        f: &FrameState<S>,
         row_start: usize,
         row_end: usize,
         col_start: usize,
@@ -332,8 +332,8 @@ pub(crate) struct AnalyzedTile {
 }
 
 /// Saved local state for restoring before evaluating another candidate partition/block.
-struct RegionSnapshot {
-    planes: [Vec<u16>; 3],
+struct RegionSnapshot<S: Sample> {
+    planes: [Vec<S>; 3],
     mi_sizes: Vec<u8>,
     y_modes: Vec<u8>,
     uv_modes: Vec<u8>,
@@ -350,7 +350,7 @@ struct RegionSnapshot {
     block_decoded: [[[bool; 34]; 34]; 3],
 }
 
-impl Default for RegionSnapshot {
+impl<S: Sample> Default for RegionSnapshot<S> {
     fn default() -> Self {
         Self {
             planes: Default::default(),
@@ -372,8 +372,8 @@ impl Default for RegionSnapshot {
     }
 }
 
-pub(crate) struct TileEncoder<'f> {
-    f: &'f mut FrameState,
+pub(crate) struct TileEncoder<'f, S: Sample = u16> {
+    f: &'f mut FrameState<S>,
     cdf: Box<Cdfs>,
     row_start: usize,
     row_end: usize,
@@ -393,8 +393,8 @@ pub(crate) struct TileEncoder<'f> {
     resid_buf: Box<[i32; 4096]>,
     coeff_buf: Box<[i32; 1024]>,
     dequant_buf: Box<[i32; 1024]>,
-    pred_buf: Box<[u16; 4096]>,
-    snap_pool: std::cell::RefCell<Vec<RegionSnapshot>>,
+    pred_buf: Box<[S; 4096]>,
+    snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
 }
 
 fn q_ctx(base_q_idx: u8) -> usize {
@@ -497,18 +497,36 @@ fn sym_bits(cdf: &[u16], sym: usize) -> f64 {
 }
 
 /// Fast 4×4 Hadamard SATD summed over `w × h` samples (handles any multiple-of-4 dimensions).
-fn satd(a: &Plane, x0: usize, y0: usize, b: &Plane, w: usize, h: usize) -> u64 {
+fn satd<S: Sample>(a: &Plane<S>, x0: usize, y0: usize, b: &Plane<S>, w: usize, h: usize) -> u64 {
     let mut sum = 0u64;
+    let a_stride = a.stride;
+    let b_stride = b.stride;
+    let a_base = a.idx(x0, y0);
+    let b_base = b.idx(x0, y0);
     for by in (0..h).step_by(4) {
+        let a_r0 = &a.data[a_base + by * a_stride..][..w];
+        let a_r1 = &a.data[a_base + (by + 1) * a_stride..][..w];
+        let a_r2 = &a.data[a_base + (by + 2) * a_stride..][..w];
+        let a_r3 = &a.data[a_base + (by + 3) * a_stride..][..w];
+        let b_r0 = &b.data[b_base + by * b_stride..][..w];
+        let b_r1 = &b.data[b_base + (by + 1) * b_stride..][..w];
+        let b_r2 = &b.data[b_base + (by + 2) * b_stride..][..w];
+        let b_r3 = &b.data[b_base + (by + 3) * b_stride..][..w];
         for bx in (0..w).step_by(4) {
             let mut m = [[0i32; 4]; 4];
-            for i in 0..4 {
-                let ra = &a.data[a.idx(x0 + bx, y0 + by + i)..][..4];
-                let rb = &b.data[b.idx(x0 + bx, y0 + by + i)..][..4];
-                let d0 = i32::from(ra[0]) - i32::from(rb[0]);
-                let d1 = i32::from(ra[1]) - i32::from(rb[1]);
-                let d2 = i32::from(ra[2]) - i32::from(rb[2]);
-                let d3 = i32::from(ra[3]) - i32::from(rb[3]);
+            for (i, (ra, rb)) in [
+                (&a_r0[bx..][..4], &b_r0[bx..][..4]),
+                (&a_r1[bx..][..4], &b_r1[bx..][..4]),
+                (&a_r2[bx..][..4], &b_r2[bx..][..4]),
+                (&a_r3[bx..][..4], &b_r3[bx..][..4]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let d0 = ra[0].to_i32() - rb[0].to_i32();
+                let d1 = ra[1].to_i32() - rb[1].to_i32();
+                let d2 = ra[2].to_i32() - rb[2].to_i32();
+                let d3 = ra[3].to_i32() - rb[3].to_i32();
                 let t0 = d0 + d1;
                 let t1 = d0 - d1;
                 let t2 = d2 + d3;
@@ -533,13 +551,13 @@ fn satd(a: &Plane, x0: usize, y0: usize, b: &Plane, w: usize, h: usize) -> u64 {
 }
 
 /// Subsampled (2×2 stride) variance of a visible luma block for fast partition pruning.
-fn block_variance_sub(src: &Plane, x0: usize, y0: usize, w: usize, h: usize) -> f64 {
+fn block_variance_sub<S: Sample>(src: &Plane<S>, x0: usize, y0: usize, w: usize, h: usize) -> f64 {
     let (mut sum, mut sum_sq, mut count) = (0u64, 0u64, 0u64);
     let step = if w >= 16 && h >= 16 { 2 } else { 1 };
     for y in (y0..y0 + h).step_by(step) {
         let row = &src.data[src.idx(x0, y)..][..w];
         for &v in row.iter().step_by(step) {
-            let v = u64::from(v);
+            let v = u64::from(v.to_u16());
             sum += v;
             sum_sq += v * v;
             count += 1;
@@ -554,27 +572,41 @@ fn block_variance_sub(src: &Plane, x0: usize, y0: usize, w: usize, h: usize) -> 
 }
 
 /// Fast SAD on overlapping `w × h` block.
-fn block_sad(a: &Plane, x0: usize, y0: usize, b: &Plane, w: usize, h: usize) -> u64 {
+fn block_sad<S: Sample>(
+    a: &Plane<S>,
+    x0: usize,
+    y0: usize,
+    b: &Plane<S>,
+    w: usize,
+    h: usize,
+) -> u64 {
     let mut sad = 0u64;
     for y in 0..h {
         let ra = &a.data[a.idx(x0, y0 + y)..][..w];
         let rb = &b.data[b.idx(x0, y0 + y)..][..w];
         for (&va, &vb) in ra.iter().zip(rb) {
-            sad += u64::from(va.abs_diff(vb));
+            sad += u64::from(va.to_i32().abs_diff(vb.to_i32()));
         }
     }
     sad
 }
 
 /// Sum of squared errors between reconstructed `planes[plane]` and `source[plane]` inside `w × h`.
-fn block_sse(src: &Plane, rec: &Plane, x0: usize, y0: usize, w: usize, h: usize) -> u64 {
+fn block_sse<S: Sample>(
+    src: &Plane<S>,
+    rec: &Plane<S>,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> u64 {
     let mut sse = 0u64;
     for y in y0..y0 + h {
         let s = &src.data[src.idx(x0, y)..][..w];
         let r = &rec.data[rec.idx(x0, y)..][..w];
         let mut row_sse = 0u32;
         for (&sv, &rv) in s.iter().zip(r) {
-            let d = i32::from(sv) - i32::from(rv);
+            let d = sv.to_i32() - rv.to_i32();
             row_sse += (d * d) as u32;
         }
         sse += u64::from(row_sse);
@@ -586,9 +618,9 @@ fn is_smooth(mode: u8) -> bool {
     matches!(mode, SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED)
 }
 
-impl<'f> TileEncoder<'f> {
+impl<'f, S: Sample> TileEncoder<'f, S> {
     pub(crate) fn new(
-        f: &'f mut FrameState,
+        f: &'f mut FrameState<S>,
         fwd: &'f mut Forward,
         rows: (usize, usize),
         cols: (usize, usize),
@@ -629,7 +661,10 @@ impl<'f> TileEncoder<'f> {
             resid_buf: vec![0i32; 4096].into_boxed_slice().try_into().unwrap(),
             coeff_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
             dequant_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
-            pred_buf: vec![0u16; 4096].into_boxed_slice().try_into().unwrap(),
+            pred_buf: vec![S::ZERO; 4096]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
             snap_pool: std::cell::RefCell::new(Vec::with_capacity(32)),
             f,
         }
@@ -715,11 +750,11 @@ impl<'f> TileEncoder<'f> {
     }
 
     #[inline]
-    fn put_snap(&self, snap: RegionSnapshot) {
+    fn put_snap(&self, snap: RegionSnapshot<S>) {
         self.snap_pool.borrow_mut().push(snap);
     }
 
-    fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot {
+    fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
         let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
         for plane in 0..self.f.num_planes {
             let (sx, sy) = self.f.sub(plane);
@@ -804,7 +839,7 @@ impl<'f> TileEncoder<'f> {
         c: usize,
         bw4: usize,
         bh4: usize,
-        snap: &RegionSnapshot,
+        snap: &RegionSnapshot<S>,
     ) {
         for (plane, saved) in snap.planes[..self.f.num_planes].iter().enumerate() {
             let (sx, sy) = self.f.sub(plane);
@@ -1025,7 +1060,7 @@ impl<'f> TileEncoder<'f> {
         let try_part = |this: &Self,
                         best_cost: &mut f64,
                         best_node: &mut Option<PartitionNode>,
-                        best_snap: &mut Option<RegionSnapshot>,
+                        best_snap: &mut Option<RegionSnapshot<S>>,
                         part: usize,
                         children: Vec<PartitionNode>,
                         child_cost: f64| {
@@ -1420,7 +1455,7 @@ impl<'f> TileEncoder<'f> {
 
         // 0. If encoding an inter frame and block >= 8×8, evaluate P-frame inter candidates.
         let mut inter_flag_zero_bits = 0.0;
-        let mut best_inter: Option<(BlockDecision, f64, RegionSnapshot)> = None;
+        let mut best_inter: Option<(BlockDecision, f64, RegionSnapshot<S>)> = None;
         if self.f.is_inter_frame {
             let above_ref = if avail_u {
                 self.f.ref_frames[self.f.mi(r - 1, c)]
@@ -1640,7 +1675,7 @@ impl<'f> TileEncoder<'f> {
         let mut best_tx_size = if lossless { 0 } else { max_rect };
         let mut best_tx_depth = 0usize;
         let mut best_y_txbs: Vec<TxBlock> = Vec::new();
-        let mut best_y_snap: Option<RegionSnapshot> = None;
+        let mut best_y_snap: Option<RegionSnapshot<S>> = None;
 
         for (cand_idx, (y_mode, ad_y, fi_mode, _)) in y_candidates.into_iter().enumerate() {
             let mut cur_tx = if lossless { 0 } else { max_rect };
@@ -1847,7 +1882,7 @@ impl<'f> TileEncoder<'f> {
                 .then(|| best_y_snap.unwrap_or_else(|| self.snapshot_region(r, c, bw4, bh4)));
             let mut best_uv_rd = f64::INFINITY;
             let mut best_uv_txbs = Vec::new();
-            let mut best_uv_snap: Option<RegionSnapshot> = None;
+            let mut best_uv_snap: Option<RegionSnapshot<S>> = None;
             let n_uv = uv_candidates.len();
 
             for (uv_idx, uv_mode) in uv_candidates.into_iter().enumerate() {
@@ -2064,13 +2099,13 @@ impl<'f> TileEncoder<'f> {
     #[allow(clippy::too_many_arguments)]
     fn evaluate_inter_candidates(
         &mut self,
-        entry_snap: &RegionSnapshot,
+        entry_snap: &RegionSnapshot<S>,
         above_ref: [i8; 2],
         left_ref: [i8; 2],
         is_inter_one_bits: f64,
         vis_w: usize,
         vis_h: usize,
-    ) -> Option<(BlockDecision, f64, Option<RegionSnapshot>)> {
+    ) -> Option<(BlockDecision, f64, Option<RegionSnapshot<S>>)> {
         let (r, c, size, bw4, bh4) = (self.b.row, self.b.col, self.b.size, self.b.bw4, self.b.bh4);
         let (bw, bh) = (4 * bw4, 4 * bh4);
         let has_chroma = self.b.has_chroma;
@@ -2478,7 +2513,7 @@ impl<'f> TileEncoder<'f> {
             (dec, rd, sse_y + sse_uv)
         };
 
-        let mut best: Option<(BlockDecision, f64, RegionSnapshot)> = None;
+        let mut best: Option<(BlockDecision, f64, RegionSnapshot<S>)> = None;
         let mut cand_idx = 0usize;
         let mut best_single_mv = [[0i32; 2]; 8];
         let lambda_sad = self.lambda.sqrt() * 2.0;
@@ -3449,14 +3484,14 @@ impl<'f> TileEncoder<'f> {
                     .zip(bottom.chunks_exact(2))
                 {
                     *l = [top[0], top[1], bottom[0], bottom[1]]
-                        .map(i32::from)
+                        .map(Sample::to_i32)
                         .iter()
                         .sum::<i32>()
                         * 2;
                 }
             } else {
                 for (l, &v) in row.iter_mut().zip(top) {
-                    *l = i32::from(v) << 3;
+                    *l = v.to_i32() << 3;
                 }
             }
             rest.fill(row[cols - 1]);
@@ -3490,7 +3525,7 @@ impl<'f> TileEncoder<'f> {
             for (out, &diff) in out[..w].iter_mut().zip(row) {
                 let scaled = alpha * diff;
                 let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
-                *out = (i32::from(*out) + scaled).clamp(0, max) as u16;
+                *out = S::from_i32_clamped(out.to_i32() + scaled, max);
             }
         }
     }
@@ -3637,7 +3672,7 @@ impl<'f> TileEncoder<'f> {
             let r_row = &rec.data[rec.idx(start_x, start_y + i)..][..w];
             let out_row = &mut residual[i * w..][..w];
             for j in 0..w {
-                out_row[j] = i32::from(s_row[j]) - i32::from(r_row[j]);
+                out_row[j] = s_row[j].to_i32() - r_row[j].to_i32();
             }
         }
         let coeff_len = tw * th;
@@ -3753,9 +3788,9 @@ impl<'f> TileEncoder<'f> {
             dc = round2(dc * 2896, 12);
             let dc = round2(dc, 4) as i32;
             for i in 0..h {
-                for j in 0..w {
-                    let v = out.at(t.start_x + j, t.start_y + i);
-                    out.set(t.start_x + j, t.start_y + i, (v + dc).clamp(0, max));
+                let idx = out.idx(t.start_x, t.start_y + i);
+                for px in &mut out.data[idx..][..w] {
+                    *px = S::from_i32_clamped(px.to_i32() + dc, max);
                 }
             }
             return;
@@ -3777,7 +3812,7 @@ impl<'f> TileEncoder<'f> {
             let out_row = &mut out.data[idx..][..w];
             let res_row = &residual[i * w..][..w];
             for (dst, &r) in out_row.iter_mut().zip(res_row) {
-                *dst = (i32::from(*dst) + r).clamp(0, max) as u16;
+                *dst = S::from_i32_clamped(dst.to_i32() + r, max);
             }
         }
     }
