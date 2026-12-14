@@ -34,15 +34,14 @@ pub mod spec_tables;
 #[doc(hidden)]
 pub mod transform;
 
-pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame, decode_frames};
-#[doc(hidden)]
-pub use decode::{NativePicture, SamplePlanes, decode_frame_native};
+pub use decode::{
+    DEFAULT_MAX_PIXELS, Decoder, NativePicture, Picture, SamplePlanes, decode_frame,
+    decode_frame_native, decode_frames,
+};
 #[doc(hidden)]
 pub use frame::{FrameHeader, FrameType};
-#[doc(hidden)]
 pub use obu::{Obu, ObuType, obus};
-#[doc(hidden)]
-pub use sequence::SequenceHeader;
+pub use sequence::{ColorConfig, SequenceHeader};
 #[doc(hidden)]
 pub use symbol::SymbolDecoder;
 #[doc(hidden)]
