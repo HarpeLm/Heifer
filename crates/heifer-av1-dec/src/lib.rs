@@ -36,6 +36,8 @@ pub mod transform;
 
 pub use decode::{DEFAULT_MAX_PIXELS, Decoder, Picture, decode_frame, decode_frames};
 #[doc(hidden)]
+pub use decode::{NativePicture, SamplePlanes, decode_frame_native};
+#[doc(hidden)]
 pub use frame::{FrameHeader, FrameType};
 #[doc(hidden)]
 pub use obu::{Obu, ObuType, obus};
