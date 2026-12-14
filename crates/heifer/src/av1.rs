@@ -1,8 +1,8 @@
 //! AV1 image items (`av01`, the AVIF format), decoded by `heifer-av1-dec`.
 
-use crate::hevc::Frame;
+use crate::hevc::{DecodedFrameView, Frame, Frame8};
 use crate::{Error, Options, check_size};
-use heifer_av1_dec::{ObuType, SequenceHeader};
+use heifer_av1_dec::{ObuType, SamplePlanes, SequenceHeader};
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 impl From<heifer_av1_dec::Error> for Error {
@@ -14,6 +14,21 @@ impl From<heifer_av1_dec::Error> for Error {
     }
 }
 
+/// Decoded AV1 planes in their native sample width (`u8` for 8-bit, `u16` for 10/12-bit).
+pub(crate) enum Av1Frame {
+    U8(Frame8),
+    U16(Frame),
+}
+
+impl Av1Frame {
+    pub(crate) fn as_view(&self) -> DecodedFrameView<'_> {
+        match self {
+            Self::U8(f) => DecodedFrameView::U8(f, f.full_window()),
+            Self::U16(f) => DecodedFrameView::U16(f, f.full_window()),
+        }
+    }
+}
+
 /// Decodes an `av01` item into a frame like the HEVC decoder's, with the colour description of
 /// its sequence header.
 pub(crate) fn decode_frame(
@@ -21,7 +36,7 @@ pub(crate) fn decode_frame(
     id: ItemId,
     options: &Options,
     max_pixels: u64,
-) -> Result<Frame, Error> {
+) -> Result<Av1Frame, Error> {
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit"));
     }
@@ -55,12 +70,12 @@ pub(crate) fn decode_frame(
         if pixels > max_pixels.saturating_mul(4) {
             return Err(Error::Invalid("AV1 item with too many large frames"));
         }
-        if let Some(picture) = decoder.decode(frame)? {
+        if let Some(picture) = decoder.decode_native(frame)? {
             shown = Some((picture, frame));
         }
     }
     let (picture, frame) = shown.ok_or(heifer_av1_dec::Error::Invalid("no frame shown"))?;
-    Ok(picture_to_frame(picture, &frame.sequence))
+    Ok(native_picture_to_frame(picture, &frame.sequence))
 }
 
 /// Decodes one `.avis` sample into `decoder`, keeping `parser`'s sequence and reference headers
@@ -90,6 +105,61 @@ pub(crate) fn decode_sample(
         }
     }
     Ok(shown)
+}
+
+/// Converts a decoded AV1 `NativePicture` and its sequence header into `Av1Frame`.
+pub(crate) fn native_picture_to_frame(
+    picture: heifer_av1_dec::NativePicture,
+    seq: &SequenceHeader,
+) -> Av1Frame {
+    let color = &seq.color;
+    let plane_count = match &picture.planes {
+        SamplePlanes::U8(p) => p.len(),
+        SamplePlanes::U16(p) => p.len(),
+    };
+    let chroma_format = match (plane_count, color.subsampling_x, color.subsampling_y) {
+        (1, ..) => 0,
+        (_, true, true) => 1,
+        (_, true, false) => 2,
+        _ => 3,
+    };
+    let (w, h) = (picture.width, picture.height);
+    let (cw, ch) = if chroma_format == 0 {
+        (0, 0)
+    } else {
+        (
+            (w + u32::from(color.subsampling_x)) >> u32::from(color.subsampling_x),
+            (h + u32::from(color.subsampling_y)) >> u32::from(color.subsampling_y),
+        )
+    };
+    match picture.planes {
+        SamplePlanes::U8(planes) => {
+            let mut planes = planes.into_iter();
+            let mut next = || planes.next().unwrap_or_default();
+            Av1Frame::U8(Frame8 {
+                widths: [w, cw, cw],
+                heights: [h, ch, ch],
+                planes: [next(), next(), next()],
+                bit_depth: [picture.bit_depth; 2],
+                chroma_format,
+                full_range: color.full_range,
+                matrix_coeffs: color.matrix_coefficients,
+            })
+        }
+        SamplePlanes::U16(planes) => {
+            let mut planes = planes.into_iter();
+            let mut next = || planes.next().unwrap_or_default();
+            Av1Frame::U16(Frame {
+                widths: [w, cw, cw],
+                heights: [h, ch, ch],
+                planes: [next(), next(), next()],
+                bit_depth: [picture.bit_depth; 2],
+                chroma_format,
+                full_range: color.full_range,
+                matrix_coeffs: color.matrix_coefficients,
+            })
+        }
+    }
 }
 
 /// Converts a decoded AV1 `Picture` and its sequence header into the crate's YUV `Frame`.
