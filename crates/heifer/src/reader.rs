@@ -353,6 +353,39 @@ pub fn decode_reader_preview_rgba8_with_control<R: Read + Seek>(
     )?)
 }
 
+/// Like [`decode_thumbnail`](crate::decode_thumbnail), reading only the container and the
+/// embedded thumbnail (`thmb`) item from `reader`, or returning `None` without reading the primary
+/// image bitstream when the file has no thumbnail.
+pub fn decode_thumbnail_reader<R: Read + Seek>(reader: R) -> Result<Option<Image>, ReadError> {
+    decode_thumbnail_reader_with_options(reader, &Options::default())
+}
+
+/// Like [`decode_thumbnail_reader`], with decoding [`Options`].
+pub fn decode_thumbnail_reader_with_options<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+) -> Result<Option<Image>, ReadError> {
+    let loaded = Loaded::read(reader, Need::Thumbnail)?;
+    let file = loaded.file()?;
+    match crate::smallest_thumbnail_id(&file) {
+        Some(id) => Ok(Some(crate::decode_item(&file, id, options)?)),
+        None => Ok(None),
+    }
+}
+
+/// Like [`decode_thumbnail_reader_with_options`], converting the thumbnail to 8-bit sRGB.
+pub fn decode_thumbnail_reader_srgb_rgba8<R: Read + Seek>(
+    reader: R,
+    options: &Options,
+) -> Result<Option<Image<u8>>, ReadError> {
+    let loaded = Loaded::read(reader, Need::Thumbnail)?;
+    let file = loaded.file()?;
+    match crate::smallest_thumbnail_id(&file) {
+        Some(id) => Ok(Some(crate::decode_srgb_item(&file, id, options)?)),
+        None => Ok(None),
+    }
+}
+
 /// Like [`read_metadata`](crate::read_metadata), reading only the container and the metadata
 /// items from `reader`.
 pub fn read_metadata_reader<R: Read + Seek>(reader: R) -> Result<Metadata, ReadError> {
@@ -865,6 +898,8 @@ enum Need {
     Metadata,
     /// Small derived-item descriptors (`grid`, `iovl`) needed for container info only.
     Info,
+    /// The smallest embedded thumbnail (`thmb`) item and its metadata/auxiliary planes only.
+    Thumbnail,
     /// The HDR gain map item (`tmap` or Apple `hdrgainmap`) and its metadata only.
     GainMap,
     /// Full HDR decoding: primary image, gain map (`tmap` or Apple `hdrgainmap`), and metadata.
@@ -1095,6 +1130,12 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
         }
         Need::GainMap => add_gain_map_items(file, &links, &mut wanted),
         Need::Metadata => add_metadata_items(file, primary, &mut wanted),
+        Need::Thumbnail => {
+            if let Some(id) = crate::smallest_thumbnail_id(file) {
+                add_image_items(file, &links, id, true, &mut wanted);
+                add_metadata_items(file, id, &mut wanted);
+            }
+        }
         Need::PrimaryImage => {
             add_image_items(file, &links, primary, true, &mut wanted);
             add_metadata_items(file, primary, &mut wanted);
