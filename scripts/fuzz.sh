@@ -94,7 +94,18 @@ compact_corpus() {
 }
 
 # Share cores: the HEVC decoder is the deepest code, the container parser the fastest.
-share() { local n=$(( cores * $1 / 10 )); [ -n "$only" ] && n=$cores; [ "$n" -lt 1 ] && n=1; echo "$n"; }
+# Leave 1 core free on CI runners so libFuzzer does not starve the GitHub Runner agent.
+share() {
+  local n=$(( cores * $1 / 10 ))
+  if [ -n "$only" ]; then
+    n=$cores
+    if [ "${CI:-}" = "true" ] && [ "$n" -gt 2 ]; then
+      n=$(( n - 1 ))
+    fi
+  fi
+  [ "$n" -lt 1 ] && n=1
+  echo "$n"
+}
 # -malloc_limit_mb catches single huge allocations: zeroed pages that are never touched do not
 # count towards -rss_limit_mb, so a 2 GB canvas from a 100-byte file went unnoticed.
 run() {
