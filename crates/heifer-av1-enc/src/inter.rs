@@ -2,8 +2,9 @@
 //! estimation, and MV entropy coding (AV1 §5.11.19–§5.11.32, §7.10.2, §7.11.3) matching
 //! `heifer_av1_dec` bit for bit.
 
+use heifer_av1_dec::SamplePlanes;
 use heifer_av1_dec::cdf_tables::Cdfs;
-use heifer_av1_dec::predict::{self, Plane};
+use heifer_av1_dec::predict::{self, Plane, Sample};
 use heifer_av1_dec::spec_tables::{
     COMPOUND_MODE_CTX_MAP, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, QUANT_DIST_LOOKUP,
     QUANT_DIST_WEIGHT,
@@ -68,10 +69,16 @@ pub(crate) fn cdf_sym_bits(cdf: &[u16], sym: usize) -> f64 {
     (32768.0 / prob).log2()
 }
 
+#[derive(Clone)]
+pub(crate) enum RefPlanes {
+    U8([Plane<u8>; 3]),
+    U16([Plane<u16>; 3]),
+}
+
 /// Reconstructed reference frame stored with tightly strided visible samples matching `RefFrame`.
 #[derive(Clone)]
 pub(crate) struct RefBuffer {
-    pub(crate) planes: [Plane; 3],
+    pub(crate) planes: RefPlanes,
     pub(crate) widths: [usize; 3],
     pub(crate) heights: [usize; 3],
     pub(crate) bit_depth: u32,
@@ -80,41 +87,53 @@ pub(crate) struct RefBuffer {
 
 impl RefBuffer {
     /// Copies the visible samples of post-filter reconstructed `src` planes into a `RefBuffer`.
-    pub(crate) fn from_planes(
-        src: &[Plane],
+    pub(crate) fn from_planes<S: Sample>(
+        src: &[Plane<S>],
         width: usize,
         height: usize,
         sub_x: usize,
         sub_y: usize,
         bit_depth: u32,
     ) -> Self {
-        let empty = || Plane {
-            data: Vec::new(),
-            stride: 0,
-            x0: 0,
-            y0: 0,
-        };
-        let mut planes = [empty(), empty(), empty()];
+        let mut vecs = Vec::with_capacity(3);
         let mut widths = [0usize; 3];
         let mut heights = [0usize; 3];
         for (p, src_p) in src.iter().enumerate() {
             let (sx, sy) = if p > 0 { (sub_x, sub_y) } else { (0, 0) };
             let pw = (width + sx) >> sx;
             let ph = (height + sy) >> sy;
-            let mut data = vec![0u16; pw * ph];
+            let mut data = vec![S::ZERO; pw * ph];
             for y in 0..ph {
                 let s = src_p.idx(0, y);
                 data[y * pw..(y + 1) * pw].copy_from_slice(&src_p.data[s..s + pw]);
             }
-            planes[p] = Plane {
-                data,
-                stride: pw,
-                x0: 0,
-                y0: 0,
-            };
+            vecs.push(data);
             widths[p] = pw;
             heights[p] = ph;
         }
+        while vecs.len() < 3 {
+            vecs.push(Vec::new());
+        }
+        let planes = match S::into_sample_planes(vecs) {
+            SamplePlanes::U8(mut v) => {
+                let mut next = |i: usize| Plane {
+                    data: std::mem::take(&mut v[i]),
+                    stride: widths[i],
+                    x0: 0,
+                    y0: 0,
+                };
+                RefPlanes::U8([next(0), next(1), next(2)])
+            }
+            SamplePlanes::U16(mut v) => {
+                let mut next = |i: usize| Plane {
+                    data: std::mem::take(&mut v[i]),
+                    stride: widths[i],
+                    x0: 0,
+                    y0: 0,
+                };
+                RefPlanes::U16([next(0), next(1), next(2)])
+            }
+        };
         Self {
             planes,
             widths,
@@ -1001,7 +1020,7 @@ pub(crate) fn write_mv(enc: &mut SymbolEncoder, cdf: &mut Cdfs, diff: [i32; 2]) 
 /// Inter-predicts a `w × h` block into `out[..w * h]` using `heifer_av1_dec::predict::block_inter`
 /// (with a fast integer-pel clamped copy path when both coordinates are whole samples).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_inter_plane(
+pub(crate) fn predict_inter_plane<S: Sample>(
     ref_buf: &RefBuffer,
     plane: usize,
     sub_x: usize,
@@ -1011,13 +1030,62 @@ pub(crate) fn predict_inter_plane(
     w: usize,
     h: usize,
     mv: [i32; 2],
-    out: &mut Plane,
+    out: &mut Plane<S>,
+) {
+    match &ref_buf.planes {
+        RefPlanes::U8(p) => predict_inter_plane_ref(
+            &p[plane],
+            ref_buf.widths[plane],
+            ref_buf.heights[plane],
+            ref_buf.bit_depth,
+            plane,
+            sub_x,
+            sub_y,
+            x,
+            y,
+            w,
+            h,
+            mv,
+            out,
+        ),
+        RefPlanes::U16(p) => predict_inter_plane_ref(
+            &p[plane],
+            ref_buf.widths[plane],
+            ref_buf.heights[plane],
+            ref_buf.bit_depth,
+            plane,
+            sub_x,
+            sub_y,
+            x,
+            y,
+            w,
+            h,
+            mv,
+            out,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_inter_plane_ref<R: Sample, S: Sample>(
+    src: &Plane<R>,
+    ref_w: usize,
+    ref_h: usize,
+    bit_depth: u32,
+    plane: usize,
+    sub_x: usize,
+    sub_y: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+    out: &mut Plane<S>,
 ) {
     let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
-    let src = &ref_buf.planes[plane];
-    let last_x = ref_buf.widths[plane] as i32 - 1;
-    let last_y = ref_buf.heights[plane] as i32 - 1;
-    let max = (1i32 << ref_buf.bit_depth) - 1;
+    let last_x = ref_w as i32 - 1;
+    let last_y = ref_h as i32 - 1;
+    let max = (1i32 << bit_depth) - 1;
     let start_x = ((x as i32) << 10) + (((2 * mv[1]) >> sx) << 6) + 32;
     let start_y = ((y as i32) << 10) + (((2 * mv[0]) >> sy) << 6) + 32;
 
@@ -1029,7 +1097,12 @@ pub(crate) fn predict_inter_plane(
             for r in 0..h {
                 let ry = (base_y + r as i32).clamp(0, last_y) as usize;
                 let dst_i = out.idx(x, y + r);
-                out.data[dst_i..dst_i + w].copy_from_slice(&src.data[ry * src.stride + bx..][..w]);
+                for (d, &s) in out.data[dst_i..dst_i + w]
+                    .iter_mut()
+                    .zip(&src.data[ry * src.stride + bx..][..w])
+                {
+                    *d = S::from_i32(s.to_i32());
+                }
             }
         } else {
             for r in 0..h {
@@ -1038,18 +1111,14 @@ pub(crate) fn predict_inter_plane(
                 let dst_i = out.idx(x, y + r);
                 for c in 0..w {
                     let rx = (base_x + c as i32).clamp(0, last_x) as usize;
-                    out.data[dst_i + c] = row[rx];
+                    out.data[dst_i + c] = S::from_i32(row[rx].to_i32());
                 }
             }
         }
         return;
     }
 
-    let rounds = if ref_buf.bit_depth == 12 {
-        [5, 9]
-    } else {
-        [3, 11]
-    };
+    let rounds = if bit_depth == 12 { [5, 9] } else { [3, 11] };
     let pred = predict::block_inter(
         &src.data,
         src.stride,
@@ -1067,7 +1136,7 @@ pub(crate) fn predict_inter_plane(
     for r in 0..h {
         let dst_i = out.idx(x, y + r);
         for c in 0..w {
-            out.data[dst_i + c] = pred[r * w + c].clamp(0, max) as u16;
+            out.data[dst_i + c] = S::from_i32_clamped(pred[r * w + c], max);
         }
     }
 }
@@ -1143,7 +1212,7 @@ pub(crate) fn compound_idx_ctx(
 /// Compound inter-prediction (`COMPOUND_AVERAGE`, matching `heifer_av1_dec::decode::mc`) of a
 /// `w × h` block using references `refs = [ref0, ref1]` and `mvs = [mv0, mv1]`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_compound_plane(
+pub(crate) fn predict_compound_plane<S: Sample>(
     refs: [&RefBuffer; 2],
     plane: usize,
     sub_x: usize,
@@ -1153,14 +1222,14 @@ pub(crate) fn predict_compound_plane(
     w: usize,
     h: usize,
     mvs: [[i32; 2]; 2],
-    out: &mut Plane,
+    out: &mut Plane<S>,
 ) {
     predict_compound_plane_weighted(refs, plane, sub_x, sub_y, x, y, w, h, mvs, None, out);
 }
 
 /// Compound inter-prediction with optional `COMPOUND_DISTANCE` weights `(fwd, bck)` summing to 16.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn predict_compound_plane_weighted(
+pub(crate) fn predict_compound_plane_weighted<S: Sample>(
     refs: [&RefBuffer; 2],
     plane: usize,
     sub_x: usize,
@@ -1171,7 +1240,55 @@ pub(crate) fn predict_compound_plane_weighted(
     h: usize,
     mvs: [[i32; 2]; 2],
     weights: Option<(i32, i32)>,
-    out: &mut Plane,
+    out: &mut Plane<S>,
+) {
+    match (&refs[0].planes, &refs[1].planes) {
+        (RefPlanes::U8(p0), RefPlanes::U8(p1)) => predict_compound_plane_typed(
+            [&p0[plane], &p1[plane]],
+            refs,
+            plane,
+            sub_x,
+            sub_y,
+            x,
+            y,
+            w,
+            h,
+            mvs,
+            weights,
+            out,
+        ),
+        (RefPlanes::U16(p0), RefPlanes::U16(p1)) => predict_compound_plane_typed(
+            [&p0[plane], &p1[plane]],
+            refs,
+            plane,
+            sub_x,
+            sub_y,
+            x,
+            y,
+            w,
+            h,
+            mvs,
+            weights,
+            out,
+        ),
+        _ => unreachable!("reference planes share sequence bit depth"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_compound_plane_typed<R: Sample, S: Sample>(
+    ref_planes: [&Plane<R>; 2],
+    refs: [&RefBuffer; 2],
+    plane: usize,
+    sub_x: usize,
+    sub_y: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    mvs: [[i32; 2]; 2],
+    weights: Option<(i32, i32)>,
+    out: &mut Plane<S>,
 ) {
     let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
     let bd = refs[0].bit_depth;
@@ -1192,8 +1309,8 @@ pub(crate) fn predict_compound_plane_weighted(
         let by0 = sy0 >> 10;
         let bx1 = sx1 >> 10;
         let by1 = sy1 >> 10;
-        let p0 = &refs[0].planes[plane];
-        let p1 = &refs[1].planes[plane];
+        let p0 = ref_planes[0];
+        let p1 = ref_planes[1];
         let (lx0, ly0) = (
             refs[0].widths[plane] as i32 - 1,
             refs[0].heights[plane] as i32 - 1,
@@ -1208,15 +1325,15 @@ pub(crate) fn predict_compound_plane_weighted(
             let dst_i = out.idx(x, y + r);
             if let Some((fwd, bck)) = weights {
                 for c in 0..w {
-                    let s0 = i32::from(r0[(bx0 + c as i32).clamp(0, lx0) as usize]);
-                    let s1 = i32::from(r1[(bx1 + c as i32).clamp(0, lx1) as usize]);
-                    out.data[dst_i + c] = ((fwd * s0 + bck * s1 + 8) >> 4).clamp(0, max) as u16;
+                    let s0 = r0[(bx0 + c as i32).clamp(0, lx0) as usize].to_i32();
+                    let s1 = r1[(bx1 + c as i32).clamp(0, lx1) as usize].to_i32();
+                    out.data[dst_i + c] = S::from_i32_clamped((fwd * s0 + bck * s1 + 8) >> 4, max);
                 }
             } else {
                 for c in 0..w {
-                    let s0 = i32::from(r0[(bx0 + c as i32).clamp(0, lx0) as usize]);
-                    let s1 = i32::from(r1[(bx1 + c as i32).clamp(0, lx1) as usize]);
-                    out.data[dst_i + c] = ((s0 + s1 + 1) >> 1).clamp(0, max) as u16;
+                    let s0 = r0[(bx0 + c as i32).clamp(0, lx0) as usize].to_i32();
+                    let s1 = r1[(bx1 + c as i32).clamp(0, lx1) as usize].to_i32();
+                    out.data[dst_i + c] = S::from_i32_clamped((s0 + s1 + 1) >> 1, max);
                 }
             }
         }
@@ -1224,7 +1341,7 @@ pub(crate) fn predict_compound_plane_weighted(
     }
 
     let raw = [0usize, 1].map(|i| {
-        let src = &refs[i].planes[plane];
+        let src = ref_planes[i];
         let last_x = refs[i].widths[plane] as i32 - 1;
         let last_y = refs[i].heights[plane] as i32 - 1;
         let (st_x, st_y) = start_pos(mvs[i]);
@@ -1252,15 +1369,42 @@ pub(crate) fn predict_compound_plane_weighted(
         for c in 0..w {
             let idx = r * w + c;
             let avg = (fwd * raw[0][idx] + bck * raw[1][idx] + round) >> shift;
-            out.data[dst_i + c] = avg.clamp(0, max) as u16;
+            out.data[dst_i + c] = S::from_i32_clamped(avg, max);
         }
     }
 }
 
 /// Fast coarse frame-wide translation estimator returning `[dy * 8, dx * 8]` for initial MV hints.
-pub(crate) fn estimate_global_mv(src_y: &Plane, ref_buf: &RefBuffer, max_disp: i32) -> [i32; 2] {
-    let ref_y = &ref_buf.planes[0];
-    let (rw, rh) = (ref_buf.widths[0], ref_buf.heights[0]);
+pub(crate) fn estimate_global_mv<S: Sample>(
+    src_y: &Plane<S>,
+    ref_buf: &RefBuffer,
+    max_disp: i32,
+) -> [i32; 2] {
+    match &ref_buf.planes {
+        RefPlanes::U8(p) => estimate_global_mv_typed(
+            src_y,
+            &p[0],
+            ref_buf.widths[0],
+            ref_buf.heights[0],
+            max_disp,
+        ),
+        RefPlanes::U16(p) => estimate_global_mv_typed(
+            src_y,
+            &p[0],
+            ref_buf.widths[0],
+            ref_buf.heights[0],
+            max_disp,
+        ),
+    }
+}
+
+fn estimate_global_mv_typed<S: Sample, R: Sample>(
+    src_y: &Plane<S>,
+    ref_y: &Plane<R>,
+    rw: usize,
+    rh: usize,
+    max_disp: i32,
+) -> [i32; 2] {
     if rw < 32 || rh < 32 {
         return [0, 0];
     }
@@ -1277,7 +1421,7 @@ pub(crate) fn estimate_global_mv(src_y: &Plane, ref_buf: &RefBuffer, max_disp: i
             let rrow = &ref_y.data[ry * ref_y.stride..];
             for px in (x0..x0 + cw).step_by(8) {
                 let rx = (px as i32 + dx).clamp(0, rw as i32 - 1) as usize;
-                sum += u64::from(srow[px].abs_diff(rrow[rx]));
+                sum += u64::from(srow[px].to_i32().abs_diff(rrow[rx].to_i32()));
             }
         }
         sum
@@ -1321,9 +1465,9 @@ pub(crate) fn estimate_global_mv(src_y: &Plane, ref_buf: &RefBuffer, max_disp: i
 
 /// Fast integer-pel SAD between `src` at `(x, y)` and clamped `ref_plane` shifted by `(dy, dx)`.
 #[allow(clippy::too_many_arguments)]
-fn integer_sad(
-    src: &Plane,
-    ref_p: &Plane,
+fn integer_sad<S: Sample, R: Sample>(
+    src: &Plane<S>,
+    ref_p: &Plane<R>,
     ref_w: usize,
     ref_h: usize,
     x: usize,
@@ -1346,7 +1490,7 @@ fn integer_sad(
             let sr = &src.data[src.idx(x, y + r)..][..w];
             let rr = &ref_p.data[ry * ref_p.stride + ux..][..w];
             for (&a, &b) in sr.iter().zip(rr) {
-                sum += a.abs_diff(b) as u64;
+                sum += u64::from(a.to_i32().abs_diff(b.to_i32()));
             }
         }
     } else {
@@ -1356,7 +1500,7 @@ fn integer_sad(
             let rr = &ref_p.data[ry * ref_p.stride..];
             for (c, &a) in sr.iter().enumerate() {
                 let rx = (bx + c as i32).clamp(0, last_x) as usize;
-                sum += a.abs_diff(rr[rx]) as u64;
+                sum += u64::from(a.to_i32().abs_diff(rr[rx].to_i32()));
             }
         }
     }
@@ -1370,9 +1514,39 @@ fn integer_sad(
 /// Estimates a clamped even quarter-pel motion vector `[drow, dcol]` (in 1/8-pel units) for
 /// block `(row, col, bw4, bh4)` minimizing `SAD + lambda_sad * mv_bits(mv - pred_mv)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn estimate_mv(
-    src_y: &Plane,
+pub(crate) fn estimate_mv<S: Sample>(
+    src_y: &Plane<S>,
     ref_buf: &RefBuffer,
+    cdf: &Cdfs,
+    mi_rows: usize,
+    mi_cols: usize,
+    row: usize,
+    col: usize,
+    bw4: usize,
+    bh4: usize,
+    stack: &MvStack,
+    pred_mv: [i32; 2],
+    hint_mv: [i32; 2],
+    lambda_sad: f64,
+    speed: SpeedPreset,
+) -> [i32; 2] {
+    match &ref_buf.planes {
+        RefPlanes::U8(p) => estimate_mv_typed(
+            src_y, ref_buf, &p[0], cdf, mi_rows, mi_cols, row, col, bw4, bh4, stack, pred_mv,
+            hint_mv, lambda_sad, speed,
+        ),
+        RefPlanes::U16(p) => estimate_mv_typed(
+            src_y, ref_buf, &p[0], cdf, mi_rows, mi_cols, row, col, bw4, bh4, stack, pred_mv,
+            hint_mv, lambda_sad, speed,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_mv_typed<S: Sample, R: Sample>(
+    src_y: &Plane<S>,
+    ref_buf: &RefBuffer,
+    ref_y: &Plane<R>,
     cdf: &Cdfs,
     mi_rows: usize,
     mi_cols: usize,
@@ -1390,7 +1564,6 @@ pub(crate) fn estimate_mv(
     let y = row * 4;
     let w = bw4 * 4;
     let h = bh4 * 4;
-    let ref_y = &ref_buf.planes[0];
     let (rw, rh) = (ref_buf.widths[0], ref_buf.heights[0]);
     let sub_step = if h >= 32 { 2 } else { 1 };
     let max_disp = match speed {
@@ -1470,12 +1643,12 @@ pub(crate) fn estimate_mv(
     // Half-pel (and quarter-pel on Slow) refinement around integer winner.
     if speed != SpeedPreset::Fast {
         let mut pred_plane = Plane {
-            data: vec![0u16; w * h],
+            data: vec![S::ZERO; w * h],
             stride: w,
             x0: x,
             y0: y,
         };
-        let eval_subpel = |cand_mv: [i32; 2], best: &mut (f64, [i32; 2]), tmp: &mut Plane| {
+        let eval_subpel = |cand_mv: [i32; 2], best: &mut (f64, [i32; 2]), tmp: &mut Plane<S>| {
             let mv = clamp_block_mv(mi_rows, mi_cols, row, col, bw4, bh4, cand_mv);
             if mv == best.1 {
                 return;
@@ -1486,7 +1659,7 @@ pub(crate) fn estimate_mv(
                 let sr = &src_y.data[src_y.idx(x, y + r)..][..w];
                 let pr = &tmp.data[r * w..][..w];
                 for (&a, &b) in sr.iter().zip(pr) {
-                    sad += a.abs_diff(b) as u64;
+                    sad += u64::from(a.to_i32().abs_diff(b.to_i32()));
                 }
             }
             let sad = (sad * sub_step as u64) as f64;
