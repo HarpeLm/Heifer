@@ -75,7 +75,7 @@ mod av1;
 #[cfg(feature = "heic")]
 mod hevc {
     pub use heifer_hevc_dec::decoder::{
-        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame,
+        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, Frame8,
         decode_picture_view_into,
     };
     pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
@@ -2129,7 +2129,7 @@ fn decode_av01<S: Sample>(
     } else {
         (av1::decode_frame(file, id, options, max_pixels)?, None)
     };
-    let view = DecodedFrameView::U16(&frame, frame.full_window());
+    let view = frame.as_view();
     // `ispe` is authoritative, within the decoded picture.
     let (width, height) = match file.image_size(id)? {
         Some((w, h)) => (w.min(view.width()), h.min(view.height())),
@@ -2145,7 +2145,7 @@ fn decode_av01<S: Sample>(
     let params = color_params_view(file, id, &view)?;
     let mut image = frame_view_to_rgba_sized(&view, params, width, height, options.threads());
     if let Some((aux, alpha)) = pre_decoded_alpha {
-        let view = DecodedFrameView::U16(&alpha, alpha.full_window());
+        let view = alpha.as_view();
         let range = color_params_view(file, aux, &view)?;
         attach_alpha_view(&mut image, &view, range.full_range)?;
     } else if let Some(aux) = alpha_aux {
@@ -2156,7 +2156,7 @@ fn decode_av01<S: Sample>(
             }
             b"av01" => {
                 let alpha = av1::decode_frame(file, aux, options, max_pixels)?;
-                let view = DecodedFrameView::U16(&alpha, alpha.full_window());
+                let view = alpha.as_view();
                 // The alpha plane is the luma of the auxiliary image, with its own range.
                 let range = color_params_view(file, aux, &view)?;
                 attach_alpha_view(&mut image, &view, range.full_range)?;
@@ -2417,7 +2417,7 @@ pub(crate) struct TileDecodeWorkspace {
     pub(crate) bitstream: Vec<u8>,
     pub(crate) hevc: DecodeWorkspace,
     #[cfg(feature = "avif")]
-    pub(crate) av1: Option<Frame>,
+    pub(crate) av1: Option<av1::Av1Frame>,
 }
 
 /// Reusable per-worker buffers for plain grid tiles (`48`–`768` tiles per photo).
@@ -2576,7 +2576,7 @@ pub(crate) fn decode_plain_tile<'w>(
             &options,
             hevc_options.max_pixels,
         )?);
-        DecodedFrameView::U16(frame, frame.full_window())
+        frame.as_view()
     } else {
         file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
         decode_picture_view_into(&ws.bitstream, hevc_options, &mut ws.hevc)?.0
