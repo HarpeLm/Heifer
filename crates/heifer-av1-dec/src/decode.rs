@@ -1060,10 +1060,12 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         })
     }
 
+    #[inline(always)]
     fn sym(&mut self, cdf: impl FnOnce(&mut Cdfs) -> &mut [u16]) -> Result<usize, Error> {
         self.sd.read_symbol(cdf(&mut self.cdf))
     }
 
+    #[inline(always)]
     fn lit(&mut self, n: u32) -> Result<u32, Error> {
         self.sd.read_literal(n)
     }
@@ -2791,14 +2793,23 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
         let bsize = self.residual_size(self.b.size, plane);
         let bw = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
         let bh = 4 * usize::from(NUM_4X4_BLOCKS_HIGH[bsize]);
-        let above = (x4..x4 + w4).filter(|&x| x < max_x4);
-        let left = (y4..y4 + h4).filter(|&y| y < max_y4);
+        let x_end = (x4 + w4).min(max_x4);
+        let y_end = (y4 + h4).min(max_y4);
         if plane == 0 {
-            let top = above.map(|x| self.above_level[0][x]).max().unwrap_or(0);
-            let left = left.map(|y| self.left_level[0][y]).max().unwrap_or(0);
             if bw == w && bh == h {
-                0
-            } else if top == 0 && left == 0 {
+                return 0;
+            }
+            let top = self.above_level[0][x4..x_end]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let left = self.left_level[0][y4..y_end]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            if top == 0 && left == 0 {
                 1
             } else if top == 0 || left == 0 {
                 2 + usize::from(top.max(left) > 3)
@@ -2810,12 +2821,20 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
                 6
             }
         } else {
-            let a = above.fold(0, |acc, x| {
-                acc | self.above_level[plane][x] | self.above_dc[plane][x]
-            });
-            let l = left.fold(0, |acc, y| {
-                acc | self.left_level[plane][y] | self.left_dc[plane][y]
-            });
+            let mut a = 0u8;
+            for (&lvl, &dc) in self.above_level[plane][x4..x_end]
+                .iter()
+                .zip(&self.above_dc[plane][x4..x_end])
+            {
+                a |= lvl | dc;
+            }
+            let mut l = 0u8;
+            for (&lvl, &dc) in self.left_level[plane][y4..y_end]
+                .iter()
+                .zip(&self.left_dc[plane][y4..y_end])
+            {
+                l |= lvl | dc;
+            }
             7 + usize::from(a != 0) + usize::from(l != 0) + if bw * bh > w * h { 3 } else { 0 }
         }
     }
@@ -2837,20 +2856,23 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
     fn dc_sign_ctx(&self, plane: usize, x4: usize, y4: usize, w4: usize, h4: usize) -> usize {
         let (sx, sy) = self.plane_sub(plane);
         let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
-        let weight = |s: u8| match s {
-            1 => -1,
-            2 => 1,
-            _ => 0,
-        };
-        let dc_sign: i32 = (x4..x4 + w4)
-            .filter(|&x| x < max_x4)
-            .map(|x| weight(self.above_dc[plane][x]))
-            .chain(
-                (y4..y4 + h4)
-                    .filter(|&y| y < max_y4)
-                    .map(|y| weight(self.left_dc[plane][y])),
-            )
-            .sum();
+        let x_end = (x4 + w4).min(max_x4);
+        let y_end = (y4 + h4).min(max_y4);
+        let mut dc_sign = 0i32;
+        for &s in &self.above_dc[plane][x4..x_end] {
+            dc_sign += match s {
+                1 => -1,
+                2 => 1,
+                _ => 0,
+            };
+        }
+        for &s in &self.left_dc[plane][y4..y_end] {
+            dc_sign += match s {
+                1 => -1,
+                2 => 1,
+                _ => 0,
+            };
+        }
         match dc_sign {
             ..0 => 1,
             0 => 0,
@@ -2925,8 +2947,10 @@ impl<'h, 'f> TileDecoder<'h, 'f> {
             let out = &mut self.f.planes[plane];
             for i in 0..h {
                 let start = out.idx(x, y + i);
-                for px in &mut out.data[start..][..w] {
-                    *px = (i32::from(*px) + dc).clamp(0, max) as u16;
+                for px in out.data[start..][..w].chunks_exact_mut(4) {
+                    for p in px {
+                        *p = (i32::from(*p) + dc).clamp(0, max) as u16;
+                    }
                 }
             }
             return;
