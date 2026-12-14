@@ -275,9 +275,8 @@ impl<S: Sample> FrameState<'_, S> {
                 run_edges(plane, 1, band, first + skip..end);
             }
         });
-        // Bands around the first rows left.
         let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
-        run(self.bands(&mut planes, &around), threads, |mut bands| {
+        run(self.bands(&mut planes, &around), 1, |mut bands| {
             for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
                 let row = ((band.first << self.sub(plane).1) + 32) / 4;
                 if band.first > 0 && row < self.mi_rows {
@@ -869,7 +868,7 @@ fn make_plane_bands<'a, S: Sample>(
 }
 
 /// Runs `f` on every job, on up to `threads` threads that each take the next one.
-pub fn run<T: Send>(jobs: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
+pub fn run<T: Send>(mut jobs: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
     let count = threads.min(jobs.len());
     if count <= 1 {
         for job in jobs {
@@ -877,18 +876,13 @@ pub fn run<T: Send>(jobs: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
         }
         return;
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<T>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
-    let work = || {
-        loop {
-            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(slot) = slots.get(idx) else {
-                break;
-            };
-            if let Some(job) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                f(job);
-            }
-        }
+    jobs.reverse();
+    let queue = Mutex::new(jobs);
+    let work = || loop {
+        let Some(job) = queue.lock().unwrap_or_else(PoisonError::into_inner).pop() else {
+            break;
+        };
+        f(job);
     };
     std::thread::scope(|scope| {
         for _ in 1..count {
@@ -1041,19 +1035,15 @@ pub fn deblock_planes<S: Sample>(
         },
     );
     let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
-    run(
-        make_plane_bands(planes, sub_y, &around),
-        threads,
-        |mut bands| {
-            for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
-                let sy = if plane > 0 { sub_y } else { 0 };
-                let row = ((band.first << sy) + 32) / 4;
-                if band.first > 0 && row < mi_rows {
-                    run_edges(plane, 1, band, row..row + 1);
-                }
+    run(make_plane_bands(planes, sub_y, &around), 1, |mut bands| {
+        for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
+            let sy = if plane > 0 { sub_y } else { 0 };
+            let row = ((band.first << sy) + 32) / 4;
+            if band.first > 0 && row < mi_rows {
+                run_edges(plane, 1, band, row..row + 1);
             }
-        },
-    );
+        }
+    });
 }
 
 /// Deblocks intra-coded frame `planes` in place using `lf_tx_sizes` and uniform `[y_v, y_h, u, v]`
