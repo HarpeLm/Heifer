@@ -7,7 +7,7 @@
 use heifer_av1_dec::decode::filter::{
     cdef_filter_block, cdef_find_dir, cdef_uv_dir, deblock_planes, lr_sgr_region, lr_wiener_region,
 };
-use heifer_av1_dec::predict::Plane;
+use heifer_av1_dec::predict::{Plane, Sample};
 use heifer_av1_dec::spec_tables::SGR_PARAMS;
 
 use crate::encoder::SpeedPreset;
@@ -40,9 +40,9 @@ pub(crate) struct FilterResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn optimize_and_apply(
-    source: &[Plane],
-    planes: &mut [Plane],
+pub(crate) fn optimize_and_apply<S: Sample>(
+    source: &[Plane<S>],
+    planes: &mut [Plane<S>],
     lf_tx_sizes: &[Vec<u8>; 3],
     skips: &[bool],
     inter_skip: Option<(&[bool], &[bool], &[u8])>,
@@ -119,6 +119,7 @@ pub(crate) fn optimize_and_apply(
             sb_rows,
             sb_cols,
             &params,
+            threads,
         );
         (Some(params), idx)
     } else {
@@ -159,13 +160,13 @@ pub(crate) fn optimize_and_apply(
     }
 }
 
-fn plane_sse(a: &Plane, b: &Plane, w: usize, h: usize) -> u64 {
+fn plane_sse<S: Sample>(a: &Plane<S>, b: &Plane<S>, w: usize, h: usize) -> u64 {
     let mut sse = 0u64;
     for y in 0..h {
         let ra = &a.data[y * a.stride..][..w];
         let rb = &b.data[y * b.stride..][..w];
         for (&va, &vb) in ra.iter().zip(rb) {
-            let d = i64::from(va) - i64::from(vb);
+            let d = va.to_i32() - vb.to_i32();
             sse += (d * d) as u64;
         }
     }
@@ -173,9 +174,9 @@ fn plane_sse(a: &Plane, b: &Plane, w: usize, h: usize) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_and_apply_deblock(
-    source: &[Plane],
-    planes: &mut [Plane],
+fn select_and_apply_deblock<S: Sample>(
+    source: &[Plane<S>],
+    planes: &mut [Plane<S>],
     lf_tx_sizes: &[Vec<u8>; 3],
     inter_skip: Option<(&[bool], &[bool], &[u8])>,
     mi_rows: usize,
@@ -241,13 +242,18 @@ fn select_and_apply_deblock(
     let base_planes = planes.to_vec();
     let mut best_lf = [0u8; 4];
     let mut best_planes = base_planes.clone();
+    let mut trial = base_planes.clone();
     let mut best_sse = total_sse(source, &best_planes, sub_x, sub_y, width, height);
 
-    for lf in candidates {
+    for (idx, lf) in candidates.into_iter().enumerate() {
         if lf[0] == 0 && lf[1] == 0 {
             continue;
         }
-        let mut trial = base_planes.clone();
+        if idx > 0 {
+            for (d, s) in trial.iter_mut().zip(&base_planes) {
+                d.data.copy_from_slice(&s.data);
+            }
+        }
         deblock_planes(
             &mut trial,
             lf_tx_sizes,
@@ -268,16 +274,16 @@ fn select_and_apply_deblock(
         if sse < best_sse {
             best_sse = sse;
             best_lf = lf;
-            best_planes = trial;
+            std::mem::swap(&mut best_planes, &mut trial);
         }
     }
     planes.clone_from_slice(&best_planes);
     (best_lf, 0)
 }
 
-fn total_sse(
-    source: &[Plane],
-    planes: &[Plane],
+fn total_sse<S: Sample>(
+    source: &[Plane<S>],
+    planes: &[Plane<S>],
     sub_x: usize,
     sub_y: usize,
     width: usize,
@@ -328,10 +334,10 @@ fn build_cdef_presets(base_q_idx: u8, bits: u8) -> CdefParams {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_and_apply_cdef(
-    source: &[Plane],
-    deblocked: &[Plane],
-    planes: &mut [Plane],
+fn select_and_apply_cdef<S: Sample>(
+    source: &[Plane<S>],
+    deblocked: &[Plane<S>],
+    planes: &mut [Plane<S>],
     skips: &[bool],
     mi_rows: usize,
     mi_cols: usize,
@@ -343,6 +349,7 @@ fn select_and_apply_cdef(
     sb_rows: usize,
     sb_cols: usize,
     cdef: &CdefParams,
+    threads: usize,
 ) -> Vec<i8> {
     let mut cdef_idx = vec![0i8; sb_rows * cdef_stride];
     let n = 1usize << cdef.bits;
@@ -350,40 +357,19 @@ fn select_and_apply_cdef(
     let damping = u32::from(cdef.damping) + coeff_shift;
     let num_planes = planes.len();
 
-    let mut y_buf = [0u16; 64];
-    let mut u_buf = [0u16; 64];
-    let mut v_buf = [0u16; 64];
-
-    for sb_r in 0..sb_rows {
-        let r_start = sb_r * 16;
-        let r_end = (r_start + 16).min(mi_rows);
-        for sb_c in 0..sb_cols {
-            let c_start = sb_c * 16;
-            let c_end = (c_start + 16).min(mi_cols);
-
-            let mut best_idx = 0usize;
-            let mut best_sse = u64::MAX;
-
-            // Collect non-skip 8x8 blocks in this 64x64 SB.
-            let mut active_blocks = [(0usize, 0usize, 0usize, 0i32); 64];
-            let mut active_len = 0usize;
-            for r in (r_start..r_end).step_by(2) {
-                for c in (c_start..c_end).step_by(2) {
-                    let all_skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
-                        .iter()
-                        .all(|&(rr, cc)| skips[rr * mi_stride + cc]);
-                    if !all_skip {
-                        let (y_dir, var) = cdef_find_dir(&deblocked[0], r, c, bit_depth);
-                        active_blocks[active_len] = (r, c, y_dir, var);
-                        active_len += 1;
-                    }
-                }
-            }
-            if active_len == 0 {
-                continue;
-            }
-
-            let eval_sse = |buf: &[u16], plane: usize, r: usize, c: usize| -> u64 {
+    let process_sb_row =
+        |sb_r: usize,
+         idx_row: &mut [i8],
+         y_band: &mut [S],
+         y_stride: usize,
+         uv_bands: Option<(&mut [S], usize, &mut [S], usize)>| {
+            let mut y_buf = [S::ZERO; 64];
+            let mut u_buf = [S::ZERO; 64];
+            let mut v_buf = [S::ZERO; 64];
+            let mut uv_bands = uv_bands;
+            let r_start = sb_r * 16;
+            let r_end = (r_start + 16).min(mi_rows);
+            let eval_sse = |buf: &[S], plane: usize, r: usize, c: usize| -> u64 {
                 let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
                 let (x0, y0) = ((c * 4) >> sx, (r * 4) >> sy);
                 let (bw, bh) = (8 >> sx, 8 >> sy);
@@ -395,143 +381,179 @@ fn select_and_apply_cdef(
                 let mut sse = 0u64;
                 for i in 0..vh {
                     for j in 0..vw {
-                        let d = i64::from(buf[i * bw + j]) - i64::from(src_p.at(x0 + j, y0 + i));
+                        let d = buf[i * bw + j].to_i32() - src_p.at(x0 + j, y0 + i);
                         sse += (d * d) as u64;
                     }
                 }
                 sse
             };
 
-            for idx in 0..n {
-                let y_pri = i32::from(cdef.y_pri[idx]) << coeff_shift;
-                let y_sec = i32::from(cdef.y_sec[idx]) << coeff_shift;
-                let uv_pri = i32::from(cdef.uv_pri[idx]) << coeff_shift;
-                let uv_sec = i32::from(cdef.uv_sec[idx]) << coeff_shift;
-                let mut sb_sse = 0u64;
-                for &(r, c, y_dir, var) in &active_blocks[..active_len] {
-                    let var_str = if var >> 6 != 0 {
-                        (var >> 6).ilog2().min(12) as i32
-                    } else {
-                        0
-                    };
-                    let eff_y_pri = if var != 0 {
-                        (y_pri * (4 + var_str) + 8) >> 4
-                    } else {
-                        0
-                    };
-                    let dir = if y_pri == 0 { 0 } else { y_dir };
-                    cdef_filter_block(
-                        &deblocked[0],
-                        &mut y_buf,
-                        8,
-                        (0, 0),
-                        (mi_rows, mi_cols),
-                        r,
-                        c,
-                        eff_y_pri,
-                        y_sec,
-                        damping,
-                        dir,
-                        bit_depth,
-                    );
-                    sb_sse += eval_sse(&y_buf, 0, r, c);
-                    if num_planes > 1 {
-                        let uv_dir = if uv_pri == 0 {
-                            0
-                        } else {
-                            cdef_uv_dir(sub_x, sub_y, y_dir)
-                        };
-                        let w_uv = 8 >> sub_x;
-                        cdef_filter_block(
-                            &deblocked[1],
-                            &mut u_buf,
-                            w_uv,
-                            (sub_x, sub_y),
-                            (mi_rows, mi_cols),
-                            r,
-                            c,
-                            uv_pri,
-                            uv_sec,
-                            damping - 1,
-                            uv_dir,
-                            bit_depth,
-                        );
-                        sb_sse += eval_sse(&u_buf, 1, r, c);
-                        cdef_filter_block(
-                            &deblocked[2],
-                            &mut v_buf,
-                            w_uv,
-                            (sub_x, sub_y),
-                            (mi_rows, mi_cols),
-                            r,
-                            c,
-                            uv_pri,
-                            uv_sec,
-                            damping - 1,
-                            uv_dir,
-                            bit_depth,
-                        );
-                        sb_sse += eval_sse(&v_buf, 2, r, c);
-                    }
-                    if sb_sse >= best_sse {
-                        break;
-                    }
-                }
-                if sb_sse < best_sse {
-                    best_sse = sb_sse;
-                    best_idx = idx;
-                }
-            }
+            for (sb_c, idx_slot) in idx_row.iter_mut().enumerate().take(sb_cols) {
+                let c_start = sb_c * 16;
+                let c_end = (c_start + 16).min(mi_cols);
 
-            cdef_idx[sb_r * cdef_stride + sb_c] = best_idx as i8;
-            if best_idx > 0 {
-                let y_pri = i32::from(cdef.y_pri[best_idx]) << coeff_shift;
-                let y_sec = i32::from(cdef.y_sec[best_idx]) << coeff_shift;
-                let uv_pri = i32::from(cdef.uv_pri[best_idx]) << coeff_shift;
-                let uv_sec = i32::from(cdef.uv_sec[best_idx]) << coeff_shift;
-                for &(r, c, y_dir, var) in &active_blocks[..active_len] {
-                    let var_str = if var >> 6 != 0 {
-                        (var >> 6).ilog2().min(12) as i32
-                    } else {
-                        0
-                    };
-                    let eff_y_pri = if var != 0 {
-                        (y_pri * (4 + var_str) + 8) >> 4
-                    } else {
-                        0
-                    };
-                    let dir = if y_pri == 0 { 0 } else { y_dir };
-                    let y0 = r * 4;
-                    let x0 = c * 4;
-                    let stride0 = planes[0].stride;
-                    cdef_filter_block(
-                        &deblocked[0],
-                        &mut planes[0].data[y0 * stride0 + x0..],
-                        stride0,
-                        (0, 0),
-                        (mi_rows, mi_cols),
-                        r,
-                        c,
-                        eff_y_pri,
-                        y_sec,
-                        damping,
-                        dir,
-                        bit_depth,
-                    );
-                    if num_planes > 1 {
-                        let uv_dir = if uv_pri == 0 {
-                            0
+                let mut best_idx = 0usize;
+                let mut best_sse = u64::MAX;
+
+                let mut active_blocks = [(0usize, 0usize, 0usize, 0i32); 64];
+                let mut active_len = 0usize;
+                for r in (r_start..r_end).step_by(2) {
+                    for c in (c_start..c_end).step_by(2) {
+                        let all_skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                            .iter()
+                            .all(|&(rr, cc)| skips[rr * mi_stride + cc]);
+                        if !all_skip {
+                            let (y_dir, var) = cdef_find_dir(&deblocked[0], r, c, bit_depth);
+                            active_blocks[active_len] = (r, c, y_dir, var);
+                            active_len += 1;
+                        }
+                    }
+                }
+                if active_len == 0 {
+                    continue;
+                }
+
+                for idx in 0..n {
+                    let y_pri = i32::from(cdef.y_pri[idx]) << coeff_shift;
+                    let y_sec = i32::from(cdef.y_sec[idx]) << coeff_shift;
+                    let uv_pri = i32::from(cdef.uv_pri[idx]) << coeff_shift;
+                    let uv_sec = i32::from(cdef.uv_sec[idx]) << coeff_shift;
+                    let mut sb_sse = 0u64;
+                    for &(r, c, y_dir, var) in &active_blocks[..active_len] {
+                        let var_str = if var >> 6 != 0 {
+                            (var >> 6).ilog2().min(12) as i32
                         } else {
-                            cdef_uv_dir(sub_x, sub_y, y_dir)
+                            0
                         };
-                        let x_uv = (c * 4) >> sub_x;
-                        let y_uv = (r * 4) >> sub_y;
-                        for plane in 1..3 {
-                            let stride = planes[plane].stride;
+                        let eff_y_pri = if var != 0 {
+                            (y_pri * (4 + var_str) + 8) >> 4
+                        } else {
+                            0
+                        };
+                        let dir = if y_pri == 0 { 0 } else { y_dir };
+                        cdef_filter_block(
+                            &deblocked[0],
+                            &mut y_buf,
+                            8,
+                            (0, 0),
+                            (mi_rows, mi_cols),
+                            r,
+                            c,
+                            eff_y_pri,
+                            y_sec,
+                            damping,
+                            dir,
+                            bit_depth,
+                        );
+                        sb_sse += eval_sse(&y_buf, 0, r, c);
+                        if num_planes > 1 {
+                            let uv_dir = if uv_pri == 0 {
+                                0
+                            } else {
+                                cdef_uv_dir(sub_x, sub_y, y_dir)
+                            };
+                            let w_uv = 8 >> sub_x;
                             cdef_filter_block(
-                                &deblocked[plane],
-                                &mut planes[plane].data[y_uv * stride + x_uv..],
-                                stride,
+                                &deblocked[1],
+                                &mut u_buf,
+                                w_uv,
+                                (sub_x, sub_y),
+                                (mi_rows, mi_cols),
+                                r,
+                                c,
+                                uv_pri,
+                                uv_sec,
+                                damping - 1,
+                                uv_dir,
+                                bit_depth,
+                            );
+                            sb_sse += eval_sse(&u_buf, 1, r, c);
+                            cdef_filter_block(
+                                &deblocked[2],
+                                &mut v_buf,
+                                w_uv,
+                                (sub_x, sub_y),
+                                (mi_rows, mi_cols),
+                                r,
+                                c,
+                                uv_pri,
+                                uv_sec,
+                                damping - 1,
+                                uv_dir,
+                                bit_depth,
+                            );
+                            sb_sse += eval_sse(&v_buf, 2, r, c);
+                        }
+                        if sb_sse >= best_sse {
+                            break;
+                        }
+                    }
+                    if sb_sse < best_sse {
+                        best_sse = sb_sse;
+                        best_idx = idx;
+                    }
+                }
+
+                *idx_slot = best_idx as i8;
+                if best_idx > 0 {
+                    let y_pri = i32::from(cdef.y_pri[best_idx]) << coeff_shift;
+                    let y_sec = i32::from(cdef.y_sec[best_idx]) << coeff_shift;
+                    let uv_pri = i32::from(cdef.uv_pri[best_idx]) << coeff_shift;
+                    let uv_sec = i32::from(cdef.uv_sec[best_idx]) << coeff_shift;
+                    for &(r, c, y_dir, var) in &active_blocks[..active_len] {
+                        let var_str = if var >> 6 != 0 {
+                            (var >> 6).ilog2().min(12) as i32
+                        } else {
+                            0
+                        };
+                        let eff_y_pri = if var != 0 {
+                            (y_pri * (4 + var_str) + 8) >> 4
+                        } else {
+                            0
+                        };
+                        let dir = if y_pri == 0 { 0 } else { y_dir };
+                        let ly0 = (r - r_start) * 4;
+                        let x0 = c * 4;
+                        cdef_filter_block(
+                            &deblocked[0],
+                            &mut y_band[ly0 * y_stride + x0..],
+                            y_stride,
+                            (0, 0),
+                            (mi_rows, mi_cols),
+                            r,
+                            c,
+                            eff_y_pri,
+                            y_sec,
+                            damping,
+                            dir,
+                            bit_depth,
+                        );
+                        if let Some((u_band, u_stride, v_band, v_stride)) = uv_bands.as_mut() {
+                            let uv_dir = if uv_pri == 0 {
+                                0
+                            } else {
+                                cdef_uv_dir(sub_x, sub_y, y_dir)
+                            };
+                            let ux0 = (c * 4) >> sub_x;
+                            let uly0 = ((r - r_start) * 4) >> sub_y;
+                            cdef_filter_block(
+                                &deblocked[1],
+                                &mut u_band[uly0 * *u_stride + ux0..],
+                                *u_stride,
+                                (sub_x, sub_y),
+                                (mi_rows, mi_cols),
+                                r,
+                                c,
+                                uv_pri,
+                                uv_sec,
+                                damping - 1,
+                                uv_dir,
+                                bit_depth,
+                            );
+                            cdef_filter_block(
+                                &deblocked[2],
+                                &mut v_band[uly0 * *v_stride + ux0..],
+                                *v_stride,
                                 (sub_x, sub_y),
                                 (mi_rows, mi_cols),
                                 r,
@@ -546,17 +568,91 @@ fn select_and_apply_cdef(
                     }
                 }
             }
+        };
+
+    let y_stride = planes[0].stride;
+    let y_band_len = 64 * y_stride;
+    if num_planes > 1 {
+        let (p0, rest) = planes.split_at_mut(1);
+        let (p1, p2) = rest.split_at_mut(1);
+        let u_stride = p1[0].stride;
+        let v_stride = p2[0].stride;
+        let uv_band_rows = 64 >> sub_y;
+        let u_band_len = uv_band_rows * u_stride;
+        let v_band_len = uv_band_rows * v_stride;
+        let mut jobs: Vec<_> = cdef_idx
+            .chunks_exact_mut(cdef_stride)
+            .zip(p0[0].data.chunks_mut(y_band_len))
+            .zip(p1[0].data.chunks_mut(u_band_len))
+            .zip(p2[0].data.chunks_mut(v_band_len))
+            .enumerate()
+            .take(sb_rows)
+            .map(|(sb_r, (((idx_row, yb), ub), vb))| (sb_r, idx_row, yb, ub, vb))
+            .collect();
+        if threads > 1 && jobs.len() > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let jobs_ref = std::sync::Mutex::new(&mut jobs);
+            std::thread::scope(|s| {
+                let workers = threads.min(sb_rows);
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        while let Some((sb_r, idx_row, yb, ub, vb)) = {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let mut g = jobs_ref.lock().unwrap();
+                            if i < g.len() {
+                                let (_, ref mut ir, ref mut y, ref mut u, ref mut v) = g[i];
+                                Some((
+                                    i,
+                                    std::mem::take(ir),
+                                    std::mem::take(y),
+                                    std::mem::take(u),
+                                    std::mem::take(v),
+                                ))
+                            } else {
+                                None
+                            }
+                        } {
+                            process_sb_row(
+                                sb_r,
+                                idx_row,
+                                yb,
+                                y_stride,
+                                Some((ub, u_stride, vb, v_stride)),
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for (sb_r, idx_row, yb, ub, vb) in jobs {
+                process_sb_row(
+                    sb_r,
+                    idx_row,
+                    yb,
+                    y_stride,
+                    Some((ub, u_stride, vb, v_stride)),
+                );
+            }
+        }
+    } else {
+        for (sb_r, (idx_row, yb)) in cdef_idx
+            .chunks_exact_mut(cdef_stride)
+            .zip(planes[0].data.chunks_mut(y_band_len))
+            .enumerate()
+            .take(sb_rows)
+        {
+            process_sb_row(sb_r, idx_row, yb, y_stride, None);
         }
     }
     cdef_idx
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_and_apply_restoration(
-    source: &[Plane],
-    deblocked: &[Plane],
-    cdef: &[Plane],
-    planes: &mut [Plane],
+fn select_and_apply_restoration<S: Sample>(
+    source: &[Plane<S>],
+    deblocked: &[Plane<S>],
+    cdef: &[Plane<S>],
+    planes: &mut [Plane<S>],
     sub_x: usize,
     sub_y: usize,
     bit_depth: u32,
@@ -612,7 +708,7 @@ fn select_and_apply_restoration(
                     let s_row = &source[plane].data[y * source[plane].stride + x0..][..uw];
                     let c_row = &cdef[plane].data[y * cdef[plane].stride + x0..][..uw];
                     for (&sv, &cv) in s_row.iter().zip(c_row) {
-                        let d = i64::from(sv) - i64::from(cv);
+                        let d = sv.to_i32() - cv.to_i32();
                         none_sse += (d * d) as u64;
                     }
                 }
@@ -654,7 +750,7 @@ fn select_and_apply_restoration(
                             w_buf.extend_from_slice(row);
                             let s_row = &source[plane].data[y * source[plane].stride + x0..][..uw];
                             for (&rv, &sv) in row.iter().zip(s_row) {
-                                let d = i64::from(rv) - i64::from(sv);
+                                let d = rv.to_i32() - sv.to_i32();
                                 w_sse += (d * d) as u64;
                             }
                         }
@@ -729,7 +825,7 @@ fn select_and_apply_restoration(
                                 let s_row =
                                     &source[plane].data[y * source[plane].stride + x0..][..uw];
                                 for (&rv, &sv) in row.iter().zip(s_row) {
-                                    let d = i64::from(rv) - i64::from(sv);
+                                    let d = rv.to_i32() - sv.to_i32();
                                     s_sse += (d * d) as u64;
                                 }
                             }
@@ -816,9 +912,9 @@ fn solve_normal_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3], start: usize) -> [f64
     x
 }
 
-fn estimate_wiener_taps(
-    src: &Plane,
-    cdef: &Plane,
+fn estimate_wiener_taps<S: Sample>(
+    src: &Plane<S>,
+    cdef: &Plane<S>,
     x0: usize,
     y0: usize,
     uw: usize,
@@ -908,10 +1004,10 @@ fn estimate_wiener_taps(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn estimate_sgr_xqd(
-    src: &Plane,
-    deblocked: &Plane,
-    cdef: &Plane,
+fn estimate_sgr_xqd<S: Sample>(
+    src: &Plane<S>,
+    deblocked: &Plane<S>,
+    cdef: &Plane<S>,
     end_x: isize,
     end_y: isize,
     stripe_start: impl Fn(usize) -> isize,
@@ -930,8 +1026,8 @@ fn estimate_sgr_xqd(
     if !p0_active && !p1_active {
         return None;
     }
-    let eval_basis = |xqd: [i32; 2]| -> Vec<u16> {
-        let mut buf = vec![0u16; uh * uw];
+    let eval_basis = |xqd: [i32; 2]| -> Vec<S> {
+        let mut buf = vec![S::ZERO; uh * uw];
         for s_idx in 0..stripes {
             let ss = stripe_start(s_idx);
             let se = ss + (64 >> sy) - 1;
@@ -978,9 +1074,11 @@ fn estimate_sgr_xqd(
         for x in (0..uw).step_by(2) {
             let xv = f64::from(cdef.at(x0 + x, y0 + y));
             let sv = f64::from(src.at(x0 + x, y0 + y)) - xv;
-            let f1 = b1.as_ref().map_or(0.0, |b| f64::from(b[y * uw + x]) - xv);
+            let f1 = b1
+                .as_ref()
+                .map_or(0.0, |b| f64::from(b[y * uw + x].to_i32()) - xv);
             let f0 = b0.as_ref().map_or(0.0, |b| {
-                ((f64::from(b[y * uw + x]) - xv) - f1 / 128.0) * (128.0 / 127.0)
+                ((f64::from(b[y * uw + x].to_i32()) - xv) - f1 / 128.0) * (128.0 / 127.0)
             });
             let d0 = f0 / 128.0;
             let d1 = f1 / 128.0;
