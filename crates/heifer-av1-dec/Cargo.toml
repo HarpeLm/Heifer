@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["av1", "avif", "decoder", "image"]
 categories = ["multimedia::images", "parser-implementations"]
+exclude = ["tests/streams/**"]
 
 [dependencies]
 thiserror.workspace = true
