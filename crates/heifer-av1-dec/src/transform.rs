@@ -474,8 +474,11 @@ pub fn inverse_2d_into(
         return;
     }
     // Small blocks, the most common, do not pay for zeroing 64 rows.
-    let (mut small, mut large);
-    let t = if w.max(h) <= 16 {
+    let (mut tiny, mut small, mut large);
+    let t = if w.max(h) <= 8 {
+        tiny = [[0; 4]; 8];
+        &mut tiny[..]
+    } else if w.max(h) <= 16 {
         small = [[0; 4]; 16];
         &mut small[..]
     } else {
