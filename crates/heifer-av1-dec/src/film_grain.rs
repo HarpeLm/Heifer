@@ -5,8 +5,8 @@
 //! which gives the same samples: the chroma of a stripe reads only the luma rows of that stripe,
 //! and they are blended (chroma first, as specified) before the next stripe is touched.
 
-use crate::decode::Picture;
 use crate::frame::FilmGrain;
+use crate::predict::Sample;
 use crate::spec_tables::GAUSSIAN_SEQUENCE;
 
 /// `RandomRegister` and the random number process (§7.18.3.2).
@@ -37,19 +37,26 @@ impl Grain {
     }
 }
 
-/// Adds film grain to `picture` (§7.18.3.1). `identity_matrix` is `matrix_coefficients ==
+/// Adds film grain to `planes` (§7.18.3.1). `identity_matrix` is `matrix_coefficients ==
 /// MC_IDENTITY`, which keeps restricted-range chroma at the luma maximum.
-pub(crate) fn apply(picture: &mut Picture, grain: &FilmGrain, identity_matrix: bool) {
-    let bit_depth = u32::from(picture.bit_depth);
-    let (w, h) = (picture.width as usize, picture.height as usize);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply<S: Sample>(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    planes: &mut [Vec<S>],
+    grain: &FilmGrain,
+    identity_matrix: bool,
+) {
+    let bit_depth = u32::from(bit_depth);
+    let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
         return;
     }
-    let (sub_x, sub_y) = (
-        usize::from(picture.subsampling_x),
-        usize::from(picture.subsampling_y),
-    );
-    let num_planes = picture.planes.len();
+    let (sub_x, sub_y) = (usize::from(subsampling_x), usize::from(subsampling_y));
+    let num_planes = planes.len();
     let center = 128 << (bit_depth - 8);
     let (grain_min, grain_max) = (-center, (256 << (bit_depth - 8)) - 1 - center);
     let templates = generate_grain(
@@ -179,19 +186,19 @@ pub(crate) fn apply(picture: &mut Picture, grain: &FilmGrain, identity_matrix: b
                     let luma_row = (y << sub_y) * w;
                     for x in 0..chroma_w {
                         let luma_x = x << sub_x;
-                        let luma = &picture.planes[0];
+                        let (luma, chroma) = planes.split_at_mut(1);
+                        let luma = &luma[0];
                         let average_luma = if sub_x == 1 {
                             let next = (luma_x + 1).min(w - 1);
                             round2(
-                                i32::from(luma[luma_row + luma_x])
-                                    + i32::from(luma[luma_row + next]),
+                                luma[luma_row + luma_x].to_i32() + luma[luma_row + next].to_i32(),
                                 1,
                             )
                         } else {
-                            i32::from(luma[luma_row + luma_x])
+                            luma[luma_row + luma_x].to_i32()
                         };
-                        let sample = &mut picture.planes[plane][y * chroma_w + x];
-                        let orig = i32::from(*sample);
+                        let sample = &mut chroma[plane - 1][y * chroma_w + x];
+                        let orig = sample.to_i32();
                         let merged = if grain.chroma_scaling_from_luma {
                             average_luma
                         } else {
@@ -205,7 +212,7 @@ pub(crate) fn apply(picture: &mut Picture, grain: &FilmGrain, identity_matrix: b
                             scale(plane, merged) * noise_at(plane, y - first, x),
                             scaling_shift,
                         );
-                        *sample = (orig + noise).clamp(min_value, max_chroma) as u16;
+                        *sample = S::from_i32((orig + noise).clamp(min_value, max_chroma));
                     }
                 }
             }
@@ -215,10 +222,10 @@ pub(crate) fn apply(picture: &mut Picture, grain: &FilmGrain, identity_matrix: b
             let end = h.min((luma_num + 1) << 5).max(first);
             for y in first..end {
                 for x in 0..w {
-                    let sample = &mut picture.planes[0][y * w + x];
-                    let orig = i32::from(*sample);
+                    let sample = &mut planes[0][y * w + x];
+                    let orig = sample.to_i32();
                     let noise = round2(scale(0, orig) * noise_at(0, y - first, x), scaling_shift);
-                    *sample = (orig + noise).clamp(min_value, max_luma) as u16;
+                    *sample = S::from_i32((orig + noise).clamp(min_value, max_luma));
                 }
             }
         }
@@ -414,6 +421,7 @@ mod tests {
     /// the identity. No aomenc test vector puts chroma noise in that band, so it is checked here.
     #[test]
     fn restricted_range_clips_chroma_at_240_or_235_for_identity() {
+        use crate::Picture;
         let grain = FilmGrain {
             y_points: Vec::new(),
             cb_points: vec![(0, 255), (255, 255)],
@@ -431,7 +439,16 @@ mod tests {
         };
         let max_cb = |identity| {
             let mut picture = picture.clone();
-            apply(&mut picture, &grain, identity);
+            apply(
+                picture.width,
+                picture.height,
+                picture.bit_depth,
+                picture.subsampling_x,
+                picture.subsampling_y,
+                &mut picture.planes,
+                &grain,
+                identity,
+            );
             assert_eq!(
                 picture.planes[2],
                 vec![128; 64 * 64],
