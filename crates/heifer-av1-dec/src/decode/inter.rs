@@ -112,7 +112,7 @@ fn ref_count_ctx(a: u32, b: u32) -> usize {
     }
 }
 
-impl TileDecoder<'_, '_> {
+impl<S: super::Sample> TileDecoder<'_, '_, S> {
     fn gm_type(&self, r: i8) -> u8 {
         if r > INTRA_FRAME {
             self.f.fh.gm_types[r as usize]
