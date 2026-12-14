@@ -64,8 +64,13 @@ fn setup_shear(p: &[i32; 6]) -> Option<[i32; 4]> {
 }
 
 /// A reference plane and its last valid coordinates.
+enum RefData<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
+}
+
 struct RefPlane<'a> {
-    data: &'a [u16],
+    data: RefData<'a>,
     stride: usize,
     last_x: i32,
     last_y: i32,
@@ -75,8 +80,12 @@ impl<'a> RefPlane<'a> {
     fn new(rf: &'a RefFrame, plane: usize, (sx, sy): (usize, usize)) -> Self {
         let w = (rf.upscaled_width as usize + sx) >> sx;
         let h = (rf.frame_height as usize + sy) >> sy;
+        let data = match &rf.picture.planes {
+            SamplePlanes::U8(p) => RefData::U8(&p[plane]),
+            SamplePlanes::U16(p) => RefData::U16(&p[plane]),
+        };
         RefPlane {
-            data: &rf.picture.planes[plane],
+            data,
             stride: w,
             last_x: w as i32 - 1,
             last_y: h as i32 - 1,
@@ -86,7 +95,10 @@ impl<'a> RefPlane<'a> {
     fn at(&self, x: i64, y: i64) -> i32 {
         let x = x.clamp(0, i64::from(self.last_x)) as usize;
         let y = y.clamp(0, i64::from(self.last_y)) as usize;
-        i32::from(self.data[y * self.stride + x])
+        match self.data {
+            RefData::U8(d) => i32::from(d[y * self.stride + x]),
+            RefData::U16(d) => i32::from(d[y * self.stride + x]),
+        }
     }
 }
 
@@ -231,7 +243,7 @@ fn obmc_mask(len: usize) -> &'static [u8] {
     }
 }
 
-impl FrameState<'_> {
+impl<S: Sample> FrameState<'_, S> {
     fn reference(&self, r: i8) -> Result<&RefFrame, Error> {
         self.refs
             .get(r as usize)
@@ -306,24 +318,21 @@ impl FrameState<'_> {
         let rf = self.reference(r)?;
         let [start_x, start_y, step_x, step_y] = self.scale_mv(rf, plane, x, y, mv)?;
         let src = RefPlane::new(rf, plane, self.sub(plane));
-        Ok(predict::block_inter(
-            src.data,
-            src.stride,
-            src.last_x,
-            src.last_y,
-            start_x,
-            start_y,
-            step_x,
-            step_y,
-            w,
-            h,
-            self.interp_filters[cand].map(usize::from),
-            rounds,
-        ))
+        let filters = self.interp_filters[cand].map(usize::from);
+        Ok(match src.data {
+            RefData::U8(data) => predict::block_inter(
+                data, src.stride, src.last_x, src.last_y, start_x, start_y, step_x, step_y, w, h,
+                filters, rounds,
+            ),
+            RefData::U16(data) => predict::block_inter(
+                data, src.stride, src.last_x, src.last_y, start_x, start_y, step_x, step_y, w, h,
+                filters, rounds,
+            ),
+        })
     }
 }
 
-impl TileDecoder<'_, '_> {
+impl<S: Sample> TileDecoder<'_, '_, S> {
     /// `compute_prediction()` of an inter block (of an inter frame).
     pub(super) fn predict_inter_block(&mut self) -> Result<(), Error> {
         let (row, col, size) = (self.b.row, self.b.col, self.b.size);
