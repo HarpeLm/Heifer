@@ -328,10 +328,17 @@ jobs:
         run: |
           ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           for pkg in heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-hevc-enc heifer-av1-enc heifer heifer-cli; do
-            if curl -sf "https://crates.io/api/v1/crates/$pkg/$ver" >/dev/null; then
+            if curl -sfA "heifer-release-ci (https://github.com/HarpeLm/Heifer)" "https://crates.io/api/v1/crates/$pkg/$ver" >/dev/null; then
               echo "$pkg@$ver already published, skipping"
             else
-              cargo publish -p "$pkg" --locked
+              out=$(cargo publish -p "$pkg" --locked 2>&1) || {
+                if echo "$out" | grep -q "already exists"; then
+                  echo "$pkg@$ver already exists on crates.io, skipping"
+                else
+                  echo "$out" >&2
+                  exit 1
+                fi
+              }
             fi
           done
         env:
