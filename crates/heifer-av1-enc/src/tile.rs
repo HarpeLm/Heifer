@@ -3847,21 +3847,25 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let dc_dz = q_dz_mult * dc_q64;
         let ac_dz = q_dz_mult * ac_q64;
         if self.f.bit_depth == 8 {
-            // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so a 40-bit reciprocal fits in
-            // `u64` without `u128` multiply overhead and lets LLVM vectorize the AC loop.
-            let dc_recip = (1u64 << 40).div_ceil(q_div_mult * dc_q64);
-            let ac_recip = (1u64 << 40).div_ceil(q_div_mult * ac_q64);
+            // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so both `num` and the 40-bit
+            // reciprocal fit in `u32`, letting LLVM emit NEON `umull` (32x32->64) vector ops.
+            let q_mult32 = q_mult as u32;
+            let dc_dz32 = dc_dz as u32;
+            let ac_dz32 = ac_dz as u32;
+            let dc_recip = (1u64 << 40).div_ceil(q_div_mult * dc_q64) as u32;
+            let ac_recip = (1u64 << 40).div_ceil(q_div_mult * ac_q64) as u32;
             if let Some((&c0, rest_c)) = coeffs.split_first() {
-                let abs_q4 = u64::from(c0.unsigned_abs());
-                let num = q_mult * (abs_q4 << shift) + dc_dz;
-                let mag = ((num * dc_recip) >> 40).min(max_level as u64) as i32;
+                let abs_q4 = c0.unsigned_abs();
+                let num = q_mult32 * (abs_q4 << shift) + dc_dz32;
+                let mag = (((u64::from(num) * u64::from(dc_recip)) >> 40) as i32).min(max_level);
                 let l = if c0 < 0 { -mag } else { mag };
                 any_nz |= l != 0;
                 dequant_buf[0] = l;
                 for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
-                    let abs_q4 = u64::from(c_q4.unsigned_abs());
-                    let num = q_mult * (abs_q4 << shift) + ac_dz;
-                    let mag = ((num * ac_recip) >> 40).min(max_level as u64) as i32;
+                    let abs_q4 = c_q4.unsigned_abs();
+                    let num = q_mult32 * (abs_q4 << shift) + ac_dz32;
+                    let mag =
+                        (((u64::from(num) * u64::from(ac_recip)) >> 40) as i32).min(max_level);
                     let l = if c_q4 < 0 { -mag } else { mag };
                     any_nz |= l != 0;
                     *dst = l;
