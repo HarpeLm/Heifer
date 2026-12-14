@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.1 — 2026-12-14
+
+**Added**
+
+- **Streaming embedded thumbnail reader & 8-bit sRGB thumbnail APIs** (`heifer`):
+  - Added `decode_thumbnail_reader`, `decode_thumbnail_reader_with_options`, and
+    `decode_thumbnail_reader_srgb_rgba8` (`R: Read + Seek`, `Need::Thumbnail`) to extract
+    embedded `thmb` items without reading primary image bitstreams into memory.
+  - Added `decode_thumbnail_srgb_rgba8` for direct 8-bit sRGB thumbnail decoding.
+
+**Performance**
+
+- **AVIF encoder optimizations** (`heifer-av1-enc`):
+  - Native 8-bit `Plane<u8>` (`S: Sample`) across `inter`, `filters`, `tile`, and `encoder`.
+  - 4-wide `[i32; 4]` SIMD path (`transform_q4_small_8bit`) for `<= 8×8` 8-bit forward transforms.
+  - Reused deblock trial buffer and parallelized CDEF selection across superblock rows; hoisted
+    `satd` rows and added a contiguous DC-only `reconstruct` path.
+  - `photo.png` encode improved from `327 ms` to `278 ms` (`heifer-medium`) and `116 ms` to
+    `93 ms` (`heifer-fast`).
+
 ## 1.5.0 — 2026-12-14
 
 **Performance**
