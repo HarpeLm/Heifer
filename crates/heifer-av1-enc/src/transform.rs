@@ -421,12 +421,233 @@ fn ftransform_1d(t: &mut [i64], kind: Kind, n: u32) {
 pub(crate) struct Forward {
     /// Intermediate `h × tw` buffer reused across blocks (heap-backed once per tile).
     tmp: Vec<i64>,
+    bit_depth: u32,
+}
+
+type V4i32 = [i32; 4];
+
+#[inline(always)]
+fn round2_v4i32(x: V4i32, n: u32) -> V4i32 {
+    if n == 0 {
+        x
+    } else {
+        let bias = 1i32 << (n - 1);
+        [
+            (x[0] + bias + (x[0] >> 31)) >> n,
+            (x[1] + bias + (x[1] >> 31)) >> n,
+            (x[2] + bias + (x[2] >> 31)) >> n,
+            (x[3] + bias + (x[3] >> 31)) >> n,
+        ]
+    }
+}
+
+#[inline(always)]
+fn fbf4(t: &mut [V4i32], a: usize, b: usize, angle: i32, flip: bool) {
+    let (c, s) = (cos128(angle) as i32, sin128(angle) as i32);
+    let (u, v) = if flip { (t[b], t[a]) } else { (t[a], t[b]) };
+    t[a] = round2_v4i32(
+        [
+            u[0] * c + v[0] * s,
+            u[1] * c + v[1] * s,
+            u[2] * c + v[2] * s,
+            u[3] * c + v[3] * s,
+        ],
+        12,
+    );
+    t[b] = round2_v4i32(
+        [
+            -u[0] * s + v[0] * c,
+            -u[1] * s + v[1] * c,
+            -u[2] * s + v[2] * c,
+            -u[3] * s + v[3] * c,
+        ],
+        12,
+    );
+}
+
+#[inline(always)]
+fn fhd4(t: &mut [V4i32], a: usize, b: usize, flip: bool) {
+    let (a, b) = if flip { (b, a) } else { (a, b) };
+    let (u, v) = (t[a], t[b]);
+    t[a] = [u[0] + v[0], u[1] + v[1], u[2] + v[2], u[3] + v[3]];
+    t[b] = [u[0] - v[0], u[1] - v[1], u[2] - v[2], u[3] - v[3]];
+}
+
+#[inline(always)]
+fn fdct_small4<const LEN: usize>(t: &mut [V4i32]) {
+    let n = LEN.ilog2();
+    let t: &mut [V4i32; LEN] = t.first_chunk_mut().expect("LEN samples");
+    if n >= 3 {
+        for i in 0..4 {
+            fhd4(t, i, 7 - i, false);
+        }
+        fbf4(t, 6, 5, 32, true);
+    }
+    for i in 0..2 {
+        fhd4(t, i, 3 - i, false);
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            fhd4(t, 4 + 2 * i, 5 + 2 * i, i == 1);
+        }
+    }
+    for i in 0..2 {
+        fbf4(t, 2 * i, 2 * i + 1, 32 + 16 * i as i32, i == 0);
+    }
+    if n >= 3 {
+        for i in 0..2 {
+            fbf4(t, 4 + i, 7 - i, 56 - 32 * i as i32, false);
+        }
+    }
+    let copy = *t;
+    for (i, v) in t.iter_mut().enumerate() {
+        *v = copy[brev(n, i)];
+    }
+}
+
+#[inline(always)]
+fn fadst4_v4(t: &mut [V4i32]) {
+    let [x0, x1, x2, x3] = [t[0], t[1], t[2], t[3]];
+    for k in 0..4 {
+        t[0][k] = ((1321 * x0[k] + 2482 * x1[k] + 3344 * x2[k] + 3803 * x3[k])
+            + (1 << 11)
+            + ((1321 * x0[k] + 2482 * x1[k] + 3344 * x2[k] + 3803 * x3[k]) >> 31))
+            >> 12;
+        let v1 = 3344 * x0[k] + 3344 * x1[k] - 3344 * x3[k];
+        t[1][k] = (v1 + (1 << 11) + (v1 >> 31)) >> 12;
+        let v2 = 3803 * x0[k] - 1321 * x1[k] - 3344 * x2[k] + 2482 * x3[k];
+        t[2][k] = (v2 + (1 << 11) + (v2 >> 31)) >> 12;
+        let v3 = 2482 * x0[k] - 3803 * x1[k] + 3344 * x2[k] - 1321 * x3[k];
+        t[3][k] = (v3 + (1 << 11) + (v3 >> 31)) >> 12;
+    }
+}
+
+#[inline(always)]
+fn fadst8_v4(t: &mut [V4i32]) {
+    let mut copy = [[0i32; 4]; 8];
+    copy.copy_from_slice(&t[..8]);
+    for (i, &c) in copy.iter().enumerate() {
+        let a = (i >> 3) & 1;
+        let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
+        let cbit = ((i >> 1) & 1) ^ ((i >> 2) & 1);
+        let d = (i & 1) ^ ((i >> 1) & 1);
+        let idx = ((d << 3) | (cbit << 2) | (b << 1) | a) >> 1;
+        t[idx] = if i & 1 == 1 {
+            [-c[0], -c[1], -c[2], -c[3]]
+        } else {
+            c
+        };
+    }
+    for i in 0..2 {
+        fbf4(t, 2 + 4 * i, 3 + 4 * i, 32, true);
+    }
+    for i in 0..2 {
+        for j in 0..2 {
+            fhd4(t, 4 * j + i, 2 + 4 * j + i, false);
+        }
+    }
+    for i in 0..2 {
+        fbf4(t, 4 + 3 * i, 5 + i, 48 - 32 * i as i32, true);
+    }
+    for i in 0..4 {
+        fhd4(t, i, 4 + i, false);
+    }
+    for i in 0..4 {
+        fbf4(t, 2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
+    }
+    copy.copy_from_slice(&t[..8]);
+    for (i, &c) in copy.iter().enumerate() {
+        let orig = if i & 1 == 1 { i - 1 } else { 7 - i };
+        t[orig] = c;
+    }
+}
+
+#[inline(always)]
+fn fidentity_v4(t: &mut [V4i32], n: u32) {
+    for v in t.iter_mut() {
+        *v = if n == 2 {
+            round2_v4i32([v[0] * 5793, v[1] * 5793, v[2] * 5793, v[3] * 5793], 12)
+        } else {
+            [v[0] << 1, v[1] << 1, v[2] << 1, v[3] << 1]
+        };
+    }
+}
+
+#[inline(always)]
+fn ftransform_1d_v4i32(t: &mut [V4i32], kind: Kind, n: u32) {
+    match (kind, n) {
+        (Kind::Dct, 2) => fdct_small4::<4>(t),
+        (Kind::Dct, _) => fdct_small4::<8>(t),
+        (Kind::Adst, 2) => fadst4_v4(t),
+        (Kind::Adst, _) => fadst8_v4(t),
+        (Kind::Identity, _) => fidentity_v4(t, n),
+    }
 }
 
 impl Forward {
-    pub(crate) fn new(_bit_depth: u32) -> Self {
+    pub(crate) fn new(bit_depth: u32) -> Self {
         Self {
             tmp: vec![0i64; 64 * 32],
+            bit_depth,
+        }
+    }
+
+    fn transform_q4_small_8bit(
+        tx: usize,
+        row_kind: Kind,
+        col_kind: Kind,
+        log2w: u32,
+        log2h: u32,
+        residual: &[i32],
+        out_q4: &mut [i32],
+    ) {
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let mut tmp = [[0i32; 8]; 8];
+        let mut line = [[0i32; 4]; 8];
+        for y in (0..h).step_by(4) {
+            let r0 = &residual[y * w..][..w];
+            let r1 = &residual[(y + 1) * w..][..w];
+            let r2 = &residual[(y + 2) * w..][..w];
+            let r3 = &residual[(y + 3) * w..][..w];
+            for x in 0..w {
+                line[x] = [r0[x] << 6, r1[x] << 6, r2[x] << 6, r3[x] << 6];
+            }
+            ftransform_1d_v4i32(&mut line[..w], row_kind, log2w);
+            for x in 0..w {
+                tmp[y][x] = line[x][0];
+                tmp[y + 1][x] = line[x][1];
+                tmp[y + 2][x] = line[x][2];
+                tmp[y + 3][x] = line[x][3];
+            }
+        }
+        let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+        let shift = log2w + log2h - 4 - rs;
+        let rect = log2w.abs_diff(log2h) == 1;
+        for j in (0..w).step_by(4) {
+            for y in 0..h {
+                let row = &tmp[y][j..j + 4];
+                line[y] = [row[0], row[1], row[2], row[3]];
+            }
+            ftransform_1d_v4i32(&mut line[..h], col_kind, log2h);
+            for i in 0..h {
+                let v = if rect {
+                    round2_v4i32(
+                        [
+                            line[i][0] * 5793,
+                            line[i][1] * 5793,
+                            line[i][2] * 5793,
+                            line[i][3] * 5793,
+                        ],
+                        shift + 12,
+                    )
+                } else {
+                    round2_v4i32(line[i], shift)
+                };
+                out_q4[i * w + j] = v[0];
+                out_q4[i * w + j + 1] = v[1];
+                out_q4[i * w + j + 2] = v[2];
+                out_q4[i * w + j + 3] = v[3];
+            }
         }
     }
 
@@ -440,7 +661,6 @@ impl Forward {
     ) {
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let (w, h) = (1usize << log2w, 1usize << log2h);
-        let (tw, th) = (w.min(32), h.min(32));
         let row_kind = match tx_type {
             0 | 1 | 4 | 11 => Kind::Dct,
             2 | 3 | 5..=8 | 13 | 15 => Kind::Adst,
@@ -451,6 +671,11 @@ impl Forward {
             1 | 3 | 4 | 6..=8 | 12 | 14 => Kind::Adst,
             _ => Kind::Identity,
         };
+        if self.bit_depth == 8 && w <= 8 && h <= 8 {
+            Self::transform_q4_small_8bit(tx, row_kind, col_kind, log2w, log2h, residual, out_q4);
+            return;
+        }
+        let (tw, th) = (w.min(32), h.min(32));
         let mut line = [0i64; 64];
         // Scale input up by 64 (`<< 6`) before 1D row pass to keep fixed-point butterfly accuracy.
         for y in 0..h {
@@ -486,6 +711,32 @@ impl Forward {
 mod tests {
     use super::*;
     use heifer_av1_dec::transform::inverse_2d_into;
+
+    #[test]
+    fn i32x4_small_8bit_matches_i64() {
+        let mut fwd8 = Forward::new(8);
+        let mut fwd10 = Forward::new(10); // forces i64 path
+        let mut out_fast = [0i32; 64];
+        let mut out_ref = [0i32; 64];
+        for tx in 0..TX_SIZES {
+            let (w, h) = (1usize << TX_WIDTH_LOG2[tx], 1usize << TX_HEIGHT_LOG2[tx]);
+            if w > 8 || h > 8 {
+                continue;
+            }
+            let residual: Vec<i32> = (0..w * h)
+                .map(|i| if i & 1 == 0 { 255 } else { -255 })
+                .collect();
+            for tx_type in 0u8..16 {
+                fwd8.transform_q4(tx, tx_type, &residual, &mut out_fast[..w * h]);
+                fwd10.transform_q4(tx, tx_type, &residual, &mut out_ref[..w * h]);
+                assert_eq!(
+                    out_fast[..w * h],
+                    out_ref[..w * h],
+                    "tx={tx} tx_type={tx_type}"
+                );
+            }
+        }
+    }
 
     /// Transforming, then inverting with the decoder, gives back the residual closely.
     #[test]
