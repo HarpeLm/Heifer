@@ -169,8 +169,10 @@ pub use reader::{
     decode_reader_srgb_with_control, decode_reader_with_control, decode_reader_with_options,
     decode_sequence_reader, decode_sequence_reader_frame,
     decode_sequence_reader_frame_with_control, decode_sequence_reader_frame_with_options,
-    decode_sequence_reader_with_control, decode_sequence_reader_with_options, read_gain_map_reader,
-    read_info_reader, read_metadata_reader, read_sequence_reader,
+    decode_sequence_reader_with_control, decode_sequence_reader_with_options,
+    decode_thumbnail_reader, decode_thumbnail_reader_srgb_rgba8,
+    decode_thumbnail_reader_with_options, read_gain_map_reader, read_info_reader,
+    read_metadata_reader, read_sequence_reader,
 };
 pub use sequence::{
     FrameInfo, SequenceFrames, SequenceInfo, decode_sequence, decode_sequence_frame,
@@ -1674,6 +1676,17 @@ pub fn decode_thumbnail(bytes: &[u8]) -> Result<Option<Image>, Error> {
     decode_thumbnail_with_options(bytes, &Options::default())
 }
 
+pub(crate) fn smallest_thumbnail_id(file: &HeifFile<'_>) -> Option<ItemId> {
+    // The smallest one when there are several.
+    let thumbnails = file.referencing_items(file.primary_id, b"thmb");
+    thumbnails.iter().copied().min_by_key(|&id| {
+        file.image_size(id)
+            .ok()
+            .flatten()
+            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h))
+    })
+}
+
 /// Like [`decode_thumbnail`], with decoding options (such as [`Options::with_max_pixels`],
 /// [`Options::with_max_memory_bytes`], and [`Options::with_max_threads`]).
 pub fn decode_thumbnail_with_options(
@@ -1681,16 +1694,21 @@ pub fn decode_thumbnail_with_options(
     options: &Options,
 ) -> Result<Option<Image>, Error> {
     let file = HeifFile::parse(bytes)?;
-    // The smallest one when there are several.
-    let thumbnails = file.referencing_items(file.primary_id, b"thmb");
-    let smallest = thumbnails.iter().min_by_key(|&&id| {
-        file.image_size(id)
-            .ok()
-            .flatten()
-            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h))
-    });
-    match smallest {
-        Some(&id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
+    match smallest_thumbnail_id(&file) {
+        Some(id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
+        None => Ok(None),
+    }
+}
+
+/// Like [`decode_thumbnail`], converting the thumbnail to 8-bit sRGB (half the memory on 10-bit
+/// photos, ready for [`Image::into_rgb8`]).
+pub fn decode_thumbnail_srgb_rgba8(
+    bytes: &[u8],
+    options: &Options,
+) -> Result<Option<Image<u8>>, Error> {
+    let file = HeifFile::parse(bytes)?;
+    match smallest_thumbnail_id(&file) {
+        Some(id) => Ok(Some(decode_srgb_item(&file, id, options)?)),
         None => Ok(None),
     }
 }
