@@ -69,8 +69,8 @@ fn hd(t: &mut [V4], a: usize, b: usize, flip: bool, r: u32) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
     let (lo, hi) = (-(1 << (r - 1)), (1 << (r - 1)) - 1);
     let (ta, tb) = (t[a], t[b]);
-    t[a] = std::array::from_fn(|k| ta[k].wrapping_add(tb[k]).clamp(lo, hi));
-    t[b] = std::array::from_fn(|k| ta[k].wrapping_sub(tb[k]).clamp(lo, hi));
+    t[a] = std::array::from_fn(|k| ta[k].wrapping_add(tb[k]).max(lo).min(hi));
+    t[b] = std::array::from_fn(|k| ta[k].wrapping_sub(tb[k]).max(lo).min(hi));
 }
 
 /// The inverse DCT process on the first `LEN` values of `t`.
@@ -473,7 +473,15 @@ pub fn inverse_2d_into(
         }
         return;
     }
-    let mut t = [[0; 4]; 64];
+    // Small blocks, the most common, do not pay for zeroing 64 rows.
+    let (mut small, mut large);
+    let t = if w.max(h) <= 16 {
+        small = [[0; 4]; 16];
+        &mut small[..]
+    } else {
+        large = [[0; 4]; 64];
+        &mut large[..]
+    };
     let (lo, hi) = (-(1i32 << (col_range - 1)), (1i32 << (col_range - 1)) - 1);
     let rows = rows.next_multiple_of(4);
     for i in (0..rows).step_by(4) {
@@ -495,7 +503,7 @@ pub fn inverse_2d_into(
         for j in (0..w).step_by(4) {
             let m = transpose([t[j], t[j + 1], t[j + 2], t[j + 3]]);
             for (k, row) in m.into_iter().enumerate() {
-                let row = row.map(|v| round2(v, row_shift).clamp(lo, hi));
+                let row = row.map(|v| round2(v, row_shift).max(lo).min(hi));
                 residual[(i + k) * w + j..][..4].copy_from_slice(&row);
             }
         }
