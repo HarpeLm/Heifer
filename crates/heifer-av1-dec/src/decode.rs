@@ -54,7 +54,6 @@ pub enum SamplePlanes {
 }
 
 /// A decoded picture with planes in their native sample width (`u8` for 8-bit, `u16` otherwise).
-#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePicture {
     /// Width of the luma plane.
@@ -148,7 +147,6 @@ pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
 }
 
 /// Decodes a single frame into native-width sample planes (`u8` for 8-bit, `u16` for 10/12-bit).
-#[doc(hidden)]
 pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Error> {
     if frame.header.is_intra() && frame.header.show_existing_frame.is_none() {
         return Ok(with_grain(
@@ -249,7 +247,6 @@ impl Decoder {
     }
 
     /// Decodes `frame` into native-width sample planes (`u8` for 8-bit, `u16` for 10/12-bit).
-    #[doc(hidden)]
     pub fn decode_native(
         &mut self,
         frame: &CodedFrame<'_>,
@@ -490,9 +487,8 @@ struct FrameState<'h, S: Sample = u16> {
     /// `MotionFieldMvs` per reference frame, `mi_cols >> 1` entries per row.
     motion_field: Arc<Vec<Vec<[i32; 2]>>>,
     tx_types: Vec<u8>,
-    /// `PaletteSizes` and `PaletteColors` for Y and U.
-    palette_sizes: [Vec<u8>; 2],
-    palette_colors: [Vec<[u16; 8]>; 2],
+    /// `PaletteSizes` and `PaletteColors` for Y and U, stored sparsely for blocks that use them.
+    palettes: [std::collections::HashMap<usize, (u8, [u16; 8])>; 2],
     /// `cdef_idx` per 64×64 block.
     cdef_idx: Vec<i8>,
     /// `DeltaLFs`.
@@ -565,11 +561,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
         } else {
             units
         };
-        let palette_units = if fh.allow_screen_content_tools {
-            units
-        } else {
-            0
-        };
         let delta_lf_units = if fh.delta_lf_present { units } else { 0 };
         let mut f = Self {
             seq,
@@ -604,8 +595,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
             tx_types: vec![0; units],
-            palette_sizes: [vec![0; palette_units], vec![0; palette_units]],
-            palette_colors: [vec![[0; 8]; palette_units], vec![[0; 8]; palette_units]],
+            palettes: Default::default(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             delta_lfs: vec![[0; 4]; delta_lf_units],
             lf_tx_sizes: [vec![0; units], vec![0; units], vec![0; units]],
@@ -1619,8 +1609,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 (1, b.palette_size_uv, b.palette_u),
             ] {
                 if n > 0 {
-                    self.f.palette_sizes[plane][units.clone()].fill(n as u8);
-                    self.f.palette_colors[plane][units.clone()].fill(colors);
+                    for idx in units.clone() {
+                        self.f.palettes[plane].insert(idx, (n as u8, colors));
+                    }
                 }
             }
         }
@@ -1753,11 +1744,11 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let bd = self.f.bit_depth;
         let (row, col) = (self.b.row, self.b.col);
         if self.b.y_mode == DC_PRED {
-            let ctx =
-                usize::from(self.b.avail_u && self.f.palette_sizes[0][self.f.mi(row - 1, col)] > 0)
-                    + usize::from(
-                        self.b.avail_l && self.f.palette_sizes[0][self.f.mi(row, col - 1)] > 0,
-                    );
+            let ctx = usize::from(
+                self.b.avail_u && self.f.palettes[0].contains_key(&self.f.mi(row - 1, col)),
+            ) + usize::from(
+                self.b.avail_l && self.f.palettes[0].contains_key(&self.f.mi(row, col - 1)),
+            );
             if self.sym(|c| &mut c.palette_y_mode[bsize_ctx][ctx])? == 1 {
                 let n = self.sym(|c| &mut c.palette_y_size[bsize_ctx])? + 2;
                 self.b.palette_size_y = n;
@@ -1845,17 +1836,15 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     fn palette_cache(&self, plane: usize) -> Vec<u16> {
         let (row, col) = (self.b.row, self.b.col);
         let mut colors = Vec::with_capacity(16);
-        if (row * 4) % 64 != 0 {
-            let i = self.f.mi(row - 1, col);
-            colors.extend_from_slice(
-                &self.f.palette_colors[plane][i][..usize::from(self.f.palette_sizes[plane][i])],
-            );
+        if (row * 4) % 64 != 0
+            && let Some((n, cols)) = self.f.palettes[plane].get(&self.f.mi(row - 1, col))
+        {
+            colors.extend_from_slice(&cols[..usize::from(*n)]);
         }
-        if self.b.avail_l {
-            let i = self.f.mi(row, col - 1);
-            colors.extend_from_slice(
-                &self.f.palette_colors[plane][i][..usize::from(self.f.palette_sizes[plane][i])],
-            );
+        if self.b.avail_l
+            && let Some((n, cols)) = self.f.palettes[plane].get(&self.f.mi(row, col - 1))
+        {
+            colors.extend_from_slice(&cols[..usize::from(*n)]);
         }
         colors.sort_unstable();
         colors.dedup();
