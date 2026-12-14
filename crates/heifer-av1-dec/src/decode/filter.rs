@@ -265,6 +265,8 @@ impl FrameState<'_> {
             [(0, 0), (0, 1), (1, 0), (2, 0)]
                 .map(|(plane, pass)| self.filter_level(0, 0, plane, pass))
         });
+        let sharpness = i32::from(fh.loop_filter.sharpness);
+        let strengths: [Strength; 64] = std::array::from_fn(|l| Strength::new(l as i32, sharpness));
         let run_edges =
             |plane: usize, pass: usize, band: &mut Band<'_>, rows: std::ops::Range<usize>| {
                 let (sx, sy) = self.sub(plane);
@@ -272,7 +274,9 @@ impl FrameState<'_> {
                     for cols in self.columns_left(pass, row) {
                         let mut col = cols.start;
                         while col < cols.end {
-                            col += self.deblock_edge(plane, pass, row, col, band, &levels) << sx;
+                            col += self
+                                .deblock_edge(plane, pass, row, col, band, &levels, &strengths)
+                                << sx;
                         }
                     }
                 }
@@ -317,6 +321,8 @@ impl FrameState<'_> {
             [(0, 0), (0, 1), (1, 0), (2, 0)]
                 .map(|(plane, pass)| self.filter_level(self.mi_row0, self.mi_col0, plane, pass))
         });
+        let sharpness = i32::from(fh.loop_filter.sharpness);
+        let strengths: [Strength; 64] = std::array::from_fn(|l| Strength::new(l as i32, sharpness));
         let first_col = cols.start + TILE_MARGIN;
         let mut planes = std::mem::take(&mut self.planes);
         for (plane, p) in planes.iter_mut().enumerate() {
@@ -342,8 +348,9 @@ impl FrameState<'_> {
                         }
                         let mut col = first_col;
                         while col < end {
-                            col +=
-                                self.deblock_edge(plane, pass, row, col, &mut band, &levels) << sx;
+                            col += self.deblock_edge(
+                                plane, pass, row, col, &mut band, &levels, &strengths,
+                            ) << sx;
                         }
                     }
                 }
@@ -378,6 +385,7 @@ impl FrameState<'_> {
 
     /// The edge loop filter process (§7.14.2), on the samples of `band`. Returns how many units of
     /// the plane to move by: there is no other edge before.
+    #[allow(clippy::too_many_arguments)]
     fn deblock_edge(
         &self,
         plane: usize,
@@ -386,6 +394,7 @@ impl FrameState<'_> {
         col: usize,
         band: &mut Band<'_>,
         levels: &Option<[i32; 4]>,
+        strengths: &[Strength; 64],
     ) -> usize {
         let (sx, sy) = self.sub(plane);
         let (dx, dy) = if pass == 0 { (1, 0) } else { (0, 1) };
@@ -432,7 +441,6 @@ impl FrameState<'_> {
         }
         let base = usize::from(tx_len.min(prev_tx_len));
         let filter_size = base.min(if plane == 0 { 16 } else { 8 });
-        let lf = &self.fh.loop_filter;
         let lvl = match levels {
             Some(levels) => levels[if plane == 0 { pass } else { plane + 1 }],
             None => match self.filter_level(row, col, plane, pass) {
@@ -450,8 +458,7 @@ impl FrameState<'_> {
             pass,
             filter_size,
             plane,
-            lvl,
-            i32::from(lf.sharpness),
+            &strengths[(lvl as usize) & 63],
             self.bit_depth,
         );
         next
@@ -840,39 +847,21 @@ fn apply_deblock_samples(
     pass: usize,
     filter_size: usize,
     plane: usize,
-    lvl: i32,
-    sharpness: i32,
+    strength: &Strength,
     bit_depth: u32,
 ) {
-    let shift = if sharpness > 4 {
-        2
-    } else if sharpness > 0 {
-        1
-    } else {
-        0
-    };
-    let limit = if sharpness > 0 {
-        (lvl >> shift).clamp(1, 9 - sharpness)
-    } else {
-        (lvl >> shift).max(1)
-    };
-    let strength = Strength {
-        limit,
-        blimit: 2 * (lvl + 2) + limit,
-        thresh: lvl >> 4,
-    };
     let stride = band.stride;
     let pos = (yp - band.first) * stride + xp;
     let d = &mut *band.data;
     match (pass, filter_size, plane) {
-        (0, 4, _) => filter_edge::<2, 4, true>(d, pos, stride, &strength, bit_depth),
-        (0, _, 1..) => filter_edge::<3, 6, true>(d, pos, stride, &strength, bit_depth),
-        (0, 8, _) => filter_edge::<4, 8, true>(d, pos, stride, &strength, bit_depth),
-        (0, ..) => filter_edge::<7, 14, true>(d, pos, stride, &strength, bit_depth),
-        (_, 4, _) => filter_edge::<2, 4, false>(d, pos, stride, &strength, bit_depth),
-        (_, _, 1..) => filter_edge::<3, 6, false>(d, pos, stride, &strength, bit_depth),
-        (_, 8, _) => filter_edge::<4, 8, false>(d, pos, stride, &strength, bit_depth),
-        _ => filter_edge::<7, 14, false>(d, pos, stride, &strength, bit_depth),
+        (0, 4, _) => filter_edge::<2, 4, true>(d, pos, stride, strength, bit_depth),
+        (0, _, 1..) => filter_edge::<3, 6, true>(d, pos, stride, strength, bit_depth),
+        (0, 8, _) => filter_edge::<4, 8, true>(d, pos, stride, strength, bit_depth),
+        (0, ..) => filter_edge::<7, 14, true>(d, pos, stride, strength, bit_depth),
+        (_, 4, _) => filter_edge::<2, 4, false>(d, pos, stride, strength, bit_depth),
+        (_, _, 1..) => filter_edge::<3, 6, false>(d, pos, stride, strength, bit_depth),
+        (_, 8, _) => filter_edge::<4, 8, false>(d, pos, stride, strength, bit_depth),
+        _ => filter_edge::<7, 14, false>(d, pos, stride, strength, bit_depth),
     }
 }
 
@@ -950,6 +939,8 @@ pub fn deblock_planes(
             return next;
         }
         let filter_size = usize::from(tx_len.min(prev_tx_len)).min(if plane == 0 { 16 } else { 8 });
+        let sharpness = i32::from(sharpness);
+        let strengths: [Strength; 64] = std::array::from_fn(|l| Strength::new(l as i32, sharpness));
         apply_deblock_samples(
             band,
             xp,
@@ -957,8 +948,7 @@ pub fn deblock_planes(
             pass,
             filter_size,
             plane,
-            lvl,
-            i32::from(sharpness),
+            &strengths[(lvl as usize) & 63],
             bit_depth,
         );
         next
@@ -1207,10 +1197,33 @@ pub fn lr_sgr_region(
     self_guided(&src, &unit, &region, bit_depth)
 }
 
+#[derive(Clone, Copy)]
 struct Strength {
     limit: i32,
     blimit: i32,
     thresh: i32,
+}
+
+impl Strength {
+    fn new(lvl: i32, sharpness: i32) -> Self {
+        let shift = if sharpness > 4 {
+            2
+        } else if sharpness > 0 {
+            1
+        } else {
+            0
+        };
+        let limit = if sharpness > 0 {
+            (lvl >> shift).clamp(1, 9 - sharpness)
+        } else {
+            (lvl >> shift).max(1)
+        };
+        Self {
+            limit,
+            blimit: 2 * (lvl + 2) + limit,
+            thresh: lvl >> 4,
+        }
+    }
 }
 
 /// One value for each of the 4 lines that cross an edge. The helpers are always inlined, since
@@ -1280,13 +1293,11 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool>(
     let (load_lo, load_hi) = if H == 7 { (3, 11) } else { (0, L) };
     let d = if VERTICAL {
         let d = &mut d[pos - H..][..3 * stride + L];
-        for i in 0..4 {
-            for (v, &sample) in v[load_lo..load_hi]
-                .iter_mut()
-                .zip(&d[i * stride + load_lo..][..load_hi - load_lo])
-            {
-                v[i] = i32::from(sample);
-            }
+        let (r0, rest) = d.split_at_mut(stride);
+        let (r1, rest) = rest.split_at_mut(stride);
+        let (r2, r3) = rest.split_at_mut(stride);
+        for k in load_lo..load_hi {
+            v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
         }
         d
     } else {
@@ -1328,13 +1339,14 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool>(
     };
     if H == 7 && flat_mask != [0; 4] {
         if VERTICAL {
-            for i in 0..4 {
-                for (v, &sample) in v[..3].iter_mut().zip(&d[i * stride..][..3]) {
-                    v[i] = i32::from(sample);
-                }
-                for (v, &sample) in v[11..].iter_mut().zip(&d[i * stride + 11..][..3]) {
-                    v[i] = i32::from(sample);
-                }
+            let (r0, rest) = d.split_at_mut(stride);
+            let (r1, rest) = rest.split_at_mut(stride);
+            let (r2, r3) = rest.split_at_mut(stride);
+            for k in 0..3 {
+                v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
+            }
+            for k in 11..14 {
+                v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
             }
         } else {
             for (k, v) in v[..3].iter_mut().enumerate() {
@@ -1398,13 +1410,15 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool>(
         }
     }
     if VERTICAL {
-        for i in 0..4 {
-            for (sample, v) in d[i * stride + write_lo..][..write_hi - write_lo]
-                .iter_mut()
-                .zip(&out[write_lo..write_hi])
-            {
-                *sample = v[i] as u16;
-            }
+        let (r0, rest) = d.split_at_mut(stride);
+        let (r1, rest) = rest.split_at_mut(stride);
+        let (r2, r3) = rest.split_at_mut(stride);
+        for (k, v) in out[write_lo..write_hi].iter().enumerate() {
+            let idx = write_lo + k;
+            r0[idx] = v[0] as u16;
+            r1[idx] = v[1] as u16;
+            r2[idx] = v[2] as u16;
+            r3[idx] = v[3] as u16;
         }
     } else {
         for (k, v) in out[write_lo..write_hi].iter().enumerate() {
