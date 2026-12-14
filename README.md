@@ -154,15 +154,18 @@ truncated files return errors, never panics.
 
 ## Used by
 
-- **[stella](https://github.com/stella/stella)** — open-source legal workspace (`packages/heic-decoder`).
-- **[docling.rs](https://github.com/docling-project/docling.rs)** — shipped in production since v2.90.0 for pure-Rust HEIC/HEIF/AVIF decoding.
-- **[infumap](https://github.com/infumap/infumap)** — Rust desktop environment (`default-features = false` decode-only).
-- **[choreographr](https://github.com/choreographr/choreographr)** — Rust AI agent system (`choreo-image`).
-- **[graineo](https://github.com/graineo/graineo)** — open-source photo library and RAW developer.
-- **[shadowroom](https://github.com/aaditagrawal/shadowroom)** — native photo culling app for Linux and macOS.
-- **[markitai](https://github.com/Ynewtime/markitai)** — Markdown document converter (`markitai-core`).
-- **[xberg](https://github.com/xberg-io/xberg)** — document-intelligence engine, where heifer replaced `libheif` on Linux, macOS, Windows, WebAssembly, Android and iOS ([PR #3649](https://github.com/xberg-io/xberg/pull/3649)).
-- **[gridfinity-layout-tool](https://github.com/andymai/gridfinity-layout-tool)** — Gridfinity 3D drawer layout web app (compiled to WebAssembly for in-browser HEIC decoding).
+- **[xberg](https://github.com/xberg-io/xberg)** (9,701 ★) — document-intelligence engine, where heifer replaced `libheif` on Linux, macOS, Windows, WebAssembly, Android and iOS ([PR #3649](https://github.com/xberg-io/xberg/pull/3649)).
+- **[gridfinity-layout-tool](https://github.com/andymai/gridfinity-layout-tool)** (663 ★) — Gridfinity 3D drawer layout web app (compiled to WebAssembly for in-browser HEIC decoding).
+- **[kiorg](https://github.com/houqp/kiorg)** (464 ★) — hacker's file manager with VIM-inspired keybindings.
+- **[stella](https://github.com/stella/stella)** (298 ★) — open-source legal workspace (`packages/heic-decoder`).
+- **[olo](https://github.com/benmyles/olo)** (281 ★) — BeOS-inspired native Rust desktop for Linux (Wayland).
+- **[docling.rs](https://github.com/docling-project/docling.rs)** (187 ★) — shipped in production since v2.90.0 for pure-Rust HEIC/HEIF/AVIF decoding.
+- **[tako](https://github.com/tako-sh/tako)** (81 ★) — build, run, and manage app instances anywhere.
+- **[infumap](https://github.com/infumap/infumap)** (31 ★) — Rust desktop environment (`default-features = false` decode-only).
+- **[choreographr](https://github.com/choreographr/choreographr)** (9 ★) — Rust AI agent system (`choreo-image`).
+- **[graineo](https://github.com/graineo/graineo)** (5 ★) — open-source photo library and RAW developer.
+- **[shadowroom](https://github.com/aaditagrawal/shadowroom)** (2 ★) — native photo culling app for Linux and macOS.
+- **[markitai](https://github.com/Ynewtime/markitai)** (2 ★) — Markdown document converter (`markitai-core`).
 
 ## Performance
 
