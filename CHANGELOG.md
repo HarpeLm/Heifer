@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.0 — 2026-12-14
+
+**Performance**
+
+- **AVIF encoder major speedup** (`heifer-av1-enc`, `heifer-av1-dec`):
+  - `heifer-medium` `photo.png` encode improved from `327 ms` (`1.5.0`) to **`~180–185 ms`** (**~44 % faster**), and `heifer-fast` from `116 ms` to **`88 ms`** (faster than `avifenc s6` at `108 ms` and `svt-av1 p6` at `131 ms`).
+  - Zero-snapshot `BLOCK_8X8` fast path in `choose_partition`, luma-only `snapshot_luma` / `restore_luma` in `encode_block`, truncated `TxBlock.levels`, `u32` 40-bit reciprocal `quantize` (`umull`), `split_first()` DC/AC `reconstruct`, `LOG2_LUT_64` in `fast_log2_u32`, and tighter `Medium` SATD/rectangular RDO pruning.
+  - Direct sample-domain `V_PRED` / `H_PRED` fast paths in `heifer-av1-dec::predict::predict_intra` and vectorized `directional::interpolate` (benefiting both AVIF decode and encode).
+
+**CI**
+
+- Fixed idempotent `crates.io` publish check in `.github/workflows/release.yml` (explicit `User-Agent` header and `already exists` fallback) and left one CPU core free for GitHub runner agents in `scripts/fuzz.sh`.
+
 ## 1.5.1 — 2026-12-14
 
 **Added**
