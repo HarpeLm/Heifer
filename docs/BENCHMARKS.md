@@ -127,9 +127,9 @@ Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG 
 
 | Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
 |---|---|---|---|---|---|---|---|---|---|
-| `photo` | 265 KB | 23 ms | 233 ms | 9 ms | 11 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
-| `graphics` | 40 KB | 8 ms | 28 ms | 8 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
-| `photo12` | 757 KB | 96 ms | 1063 ms | 22 ms | 33 ms | 54 ms | 45.4 dB | 45.4 dB | 45.4 dB |
+| `photo` | 265 KB | 25 ms | 235 ms | 9 ms | 10 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
+| `graphics` | 40 KB | 9 ms | 28 ms | 5 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
+| `photo12` | 757 KB | 99 ms | 1089 ms | 22 ms | 33 ms | 54 ms | 45.4 dB | 45.4 dB | 45.4 dB |
 
 ### Still AVIF encoding (`photo.png`)
 
@@ -137,15 +137,15 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 | Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |
 |---|---|---|---|
-| `heifer-medium` | reference | reference | 180 ms |
-| `heifer-fast` | +6.4% | +8.5% | 87 ms |
-| `avifenc (aom s6)` | -4.5% | -21.0% | 105 ms |
-| `svt-av1 (p6, ivf)` | -13.6% | -8.9% | 130 ms |
+| `heifer-medium` | reference | reference | 185 ms |
+| `heifer-fast` | +6.4% | +8.5% | 88 ms |
+| `avifenc (aom s6)` | -4.5% | -21.0% | 108 ms |
+| `svt-av1 (p6, ivf)` | -13.6% | -8.9% | 131 ms |
 
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
 |---|---|---|---|---|
-| `heifer (medium, q=60)` | 12.0 KB | 127 ms | 32 ms | 41.1 dB |
-| `heifer (medium, q=85)` | 22.6 KB | 153 ms | 31 ms | 45.8 dB |
-| `avifenc (aom s6, q=60)` | 18.9 KB | 321 ms | 67 ms | 46.1 dB |
+| `heifer (medium, q=60)` | 12.0 KB | 126 ms | 32 ms | 41.1 dB |
+| `heifer (medium, q=85)` | 22.6 KB | 155 ms | 38 ms | 45.8 dB |
+| `avifenc (aom s6, q=60)` | 18.9 KB | 320 ms | 65 ms | 46.1 dB |
