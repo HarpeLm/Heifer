@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use heifer_av1_dec::decode::filter::run as run_jobs;
-use heifer_av1_dec::predict::Plane;
+use heifer_av1_dec::predict::{Plane, Sample};
 
 use crate::Error;
 use crate::filters;
@@ -1173,6 +1173,52 @@ fn encode_internal(
             ));
         }
     }
+    if bit_depth == 8 {
+        encode_internal_typed::<u8>(
+            width,
+            height,
+            &inputs,
+            config,
+            tiles,
+            still_picture,
+            plan,
+            monochrome,
+            sub_x,
+            sub_y,
+            bit_depth,
+        )
+    } else {
+        encode_internal_typed::<u16>(
+            width,
+            height,
+            &inputs,
+            config,
+            tiles,
+            still_picture,
+            plan,
+            monochrome,
+            sub_x,
+            sub_y,
+            bit_depth,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_internal_typed<S: Sample>(
+    width: u32,
+    height: u32,
+    inputs: &[(&[u16], usize, usize)],
+    config: &EncoderConfig,
+    tiles: usize,
+    still_picture: bool,
+    plan: &FrameCodingPlan,
+    monochrome: bool,
+    sub_x: bool,
+    sub_y: bool,
+    bit_depth: u8,
+) -> Result<(EncodedImage, RefBuffer), Error> {
+    let (w, h) = (width as usize, height as usize);
     let base_q_idx = if config.base_q_idx == 0 {
         0
     } else {
@@ -1233,13 +1279,13 @@ fn encode_internal(
         let (sx, sy) = if p > 0 { (sx, sy) } else { (0, 0) };
         let stride = (mi_stride * 4) >> sx;
         Plane {
-            data: vec![0; stride * ((rows * 4) >> sy)],
+            data: vec![S::ZERO; stride * ((rows * 4) >> sy)],
             stride,
             x0: 0,
             y0: 0,
         }
     };
-    let source_planes: Vec<Plane> = inputs
+    let source_planes: Vec<Plane<S>> = inputs
         .iter()
         .enumerate()
         .map(|(i, &(samples, pw, ph))| {
@@ -1248,13 +1294,15 @@ fn encode_internal(
             for y in 0..rows {
                 let src = &samples[y.min(ph - 1) * pw..][..pw];
                 let row = &mut p.data[y * p.stride..][..p.stride];
-                row[..pw].copy_from_slice(src);
-                row[pw..].fill(src[pw - 1]);
+                for (d, &s) in row[..pw].iter_mut().zip(src) {
+                    *d = S::from_u16(s);
+                }
+                row[pw..].fill(S::from_u16(src[pw - 1]));
             }
             p
         })
         .collect();
-    let source: Arc<[Plane]> = Arc::from(source_planes);
+    let source: Arc<[Plane<S>]> = Arc::from(source_planes);
     let threads = config.effective_threads();
     let mi_len = mi_stride * rows;
     let mut global_mv_hints = [[0i32; 2]; 8];
@@ -1338,7 +1386,8 @@ fn encode_internal(
             .collect()
     } else {
         let num_planes = inputs.len();
-        let results: Vec<Mutex<Option<(FrameState, AnalyzedTile)>>> =
+        type TileResultSlot<S> = Mutex<Option<(FrameState<S>, AnalyzedTile)>>;
+        let results: Vec<TileResultSlot<S>> =
             (0..tile_bounds.len()).map(|_| Mutex::new(None)).collect();
         let jobs: Vec<(usize, usize, usize, usize, usize)> = tile_bounds
             .iter()
@@ -1355,7 +1404,7 @@ fn encode_internal(
                     let stride = (t_cols * 4) >> psx;
                     let height_p = (t_rows * 4) >> psy;
                     Plane {
-                        data: vec![0; stride * height_p],
+                        data: vec![S::ZERO; stride * height_p],
                         stride,
                         x0: (c0 * 4) >> psx,
                         y0: (r0 * 4) >> psy,
@@ -1603,10 +1652,10 @@ fn encode_internal(
     let reconstruction = f
         .planes
         .iter()
-        .zip(&inputs)
+        .zip(inputs)
         .map(|(p, &(_, pw, ph))| {
             (0..ph)
-                .flat_map(|y| p.data[y * p.stride..][..pw].iter().copied())
+                .flat_map(|y| p.data[y * p.stride..][..pw].iter().map(|s| s.to_u16()))
                 .collect()
         })
         .collect();
