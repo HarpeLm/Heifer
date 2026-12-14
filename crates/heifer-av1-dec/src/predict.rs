@@ -238,6 +238,65 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     let (w, h) = (1usize << b.log2w, 1usize << b.log2h);
     let (x, y) = (b.x, b.y);
     let base_value = 1i32 << (b.bit_depth - 1);
+
+    // Direct sample-domain fast paths for V_PRED and H_PRED (angle_delta == 0):
+    // neither reads the perpendicular edge, runs edge_filter/upsample, nor needs i32 scratch.
+    if b.filter_intra_mode.is_none() && b.angle_delta == 0 {
+        if b.mode == 1 {
+            let mut row = [S::from_i32(0); 64];
+            let dst = &mut row[..w];
+            match (b.have_above, b.have_left) {
+                (false, true) => dst.fill(S::from_i32(plane.at(x - 1, y))),
+                (false, false) => dst.fill(S::from_i32(base_value - 1)),
+                _ => {
+                    let n = w.min(b.max_x + 1 - x);
+                    let src = &plane.data[plane.idx(x, y - 1)..][..n];
+                    dst[..n].copy_from_slice(src);
+                    if n < w {
+                        dst[n..].fill(src[n - 1]);
+                    }
+                }
+            }
+            for i in 0..h {
+                let start = plane.idx(x, y + i);
+                plane.data[start..][..w].copy_from_slice(dst);
+            }
+            return;
+        }
+        if b.mode == 2 {
+            match (b.have_left, b.have_above) {
+                (false, true) => {
+                    let v = S::from_i32(plane.at(x, y - 1));
+                    for i in 0..h {
+                        let start = plane.idx(x, y + i);
+                        plane.data[start..][..w].fill(v);
+                    }
+                }
+                (false, false) => {
+                    let v = S::from_i32(base_value + 1);
+                    for i in 0..h {
+                        let start = plane.idx(x, y + i);
+                        plane.data[start..][..w].fill(v);
+                    }
+                }
+                _ => {
+                    let n = h.min(b.max_y + 1 - y);
+                    let last_val = plane.data[plane.idx(x - 1, y + n - 1)];
+                    for i in 0..n {
+                        let v = plane.data[plane.idx(x - 1, y + i)];
+                        let start = plane.idx(x, y + i);
+                        plane.data[start..][..w].fill(v);
+                    }
+                    for i in n..h {
+                        let start = plane.idx(x, y + i);
+                        plane.data[start..][..w].fill(last_val);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     let Scratch { above, left, pred } = scratch;
     // Only directional modes read past the block's sides.
     let past = b.filter_intra_mode.is_none() && is_directional(b.mode);
@@ -505,13 +564,20 @@ fn directional(
     // Interpolates `out` from the samples of `edge` at `base`, `1 << up` apart.
     let interpolate = |out: &mut [i32], edge: &[i32], base: i32, up: u32, shift: i32| {
         let edge = &edge[(OFF as i32 + base) as usize..];
+        let len = out.len();
         if up == 0 {
-            for (p, e) in out.iter_mut().zip(edge.windows(2)) {
-                *p = (e[0] * (32 - shift) + e[1] * shift + 16) >> 5;
+            if shift == 0 {
+                out.copy_from_slice(&edge[..len]);
+            } else {
+                let w0 = 32 - shift;
+                for ((p, &e0), &e1) in out.iter_mut().zip(&edge[..len]).zip(&edge[1..len + 1]) {
+                    *p = (e0 * w0 + e1 * shift + 16) >> 5;
+                }
             }
         } else {
+            let w0 = 32 - shift;
             for (p, e) in out.iter_mut().zip(edge.chunks_exact(2)) {
-                *p = (e[0] * (32 - shift) + e[1] * shift + 16) >> 5;
+                *p = (e[0] * w0 + e[1] * shift + 16) >> 5;
             }
         }
     };
