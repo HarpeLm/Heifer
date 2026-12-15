@@ -34,15 +34,43 @@ const MAX_META: u64 = 64 << 20;
 const MAX_TOP_LEVEL_BOXES: usize = 4096;
 
 /// Errors of the reader-based API: reading failed, or the file could not be decoded.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum ReadError {
     /// The reader returned an error, or ended before the data a box or item declares.
-    #[error("read: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The file is not a decodable HEIF file.
-    #[error(transparent)]
-    Heif(#[from] Error),
+    Heif(Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "read: {err}"),
+            Self::Heif(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Heif(err) => err.source(),
+        }
+    }
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<Error> for ReadError {
+    fn from(err: Error) -> Self {
+        Self::Heif(err)
+    }
 }
 
 /// Like [`decode`](crate::decode), reading the file from `reader` (see the module
