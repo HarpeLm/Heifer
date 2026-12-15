@@ -217,26 +217,39 @@ fn decompress_cmpc(
     } else {
         return Err(Error::Invalid("truncated `cmpC` property"));
     };
-    let out = match compression_type {
-        b"defl" => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max_output)
-            .map_err(|_| Error::Invalid("invalid deflate payload in `unci` item"))?,
-        b"zlib" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, max_output)
-            .map_err(|_| Error::Invalid("invalid zlib payload in `unci` item"))?,
-        b"brot" => {
-            let mut out = Vec::new();
-            let mut reader = std::io::Cursor::new(raw);
-            brotli_decompressor::BrotliDecompress(&mut reader, &mut out)
-                .map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
-            if out.len() > max_output {
-                return Err(Error::Unsupported(
-                    "uncompressed image exceeds decompressed size limit".into(),
-                ));
+    #[cfg(feature = "unci-compression")]
+    {
+        let out = match compression_type {
+            b"defl" => miniz_oxide::inflate::decompress_to_vec_with_limit(raw, max_output)
+                .map_err(|_| Error::Invalid("invalid deflate payload in `unci` item"))?,
+            b"zlib" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, max_output)
+                .map_err(|_| Error::Invalid("invalid zlib payload in `unci` item"))?,
+            b"brot" => {
+                let mut out = Vec::new();
+                let mut reader = std::io::Cursor::new(raw);
+                brotli_decompressor::BrotliDecompress(&mut reader, &mut out)
+                    .map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
+                if out.len() > max_output {
+                    return Err(Error::Unsupported(
+                        "uncompressed image exceeds decompressed size limit".into(),
+                    ));
+                }
+                out
             }
-            out
+            _ => return Err(unsupported("with unknown generic compression type")),
+        };
+        Ok(Some(out))
+    }
+    #[cfg(not(feature = "unci-compression"))]
+    {
+        let _ = (raw, max_output);
+        match compression_type {
+            b"defl" | b"zlib" | b"brot" => Err(unsupported(
+                "compressed `unci` items require the `unci-compression` feature",
+            )),
+            _ => Err(unsupported("with unknown generic compression type")),
         }
-        _ => return Err(unsupported("with unknown generic compression type")),
-    };
-    Ok(Some(out))
+    }
 }
 
 /// Decodes an uncompressed image item, as a primary image or as an auxiliary one.
