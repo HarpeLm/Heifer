@@ -45,19 +45,28 @@ pub mod syntax;
 mod testutil;
 
 /// Errors produced while decoding an HEVC bitstream.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The bitstream ended before a complete syntax element could be read.
-    #[error("unexpected end of bitstream")]
     UnexpectedEof,
     /// A syntax element has a value forbidden by the specification.
-    #[error("invalid bitstream: {0}")]
     Invalid(&'static str),
     /// A feature that is not implemented yet.
-    #[error("not implemented: {0}")]
     Unimplemented(&'static str),
     /// The decoded picture differs from the hash sent in the stream.
-    #[error("decoded picture does not match its {0} hash")]
     HashMismatch(&'static str),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of bitstream"),
+            Self::Invalid(msg) => write!(f, "invalid bitstream: {msg}"),
+            Self::Unimplemented(msg) => write!(f, "not implemented: {msg}"),
+            Self::HashMismatch(kind) => write!(f, "decoded picture does not match its {kind} hash"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
