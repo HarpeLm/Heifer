@@ -34,7 +34,7 @@ anywhere Rust builds, with nothing to install.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
   lossless, 8 or 10 bits. Files are smaller than x265 `slow` at equal PSNR.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
-  and chroma format.
+  and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
 
 ## Install
@@ -105,18 +105,18 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 
 ## Support
 
-| | Supported | Not yet |
-|---|---|---|
-| Container | grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks | |
-| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits, 4:0:0 to 4:4:4 | extended precision |
-| AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices | encoding |
-| Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB ICC profiles and grey ICC profiles to sRGB | CMYK and Lab ICC input |
-| HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light or tone-mapped to sRGB | tone mapping to an HDR display |
-| Metadata | EXIF, XMP, ICC, IPTC, region annotations | |
-| Encoding | HEVC Main and Main 10, 4:2:0 to lossless, sequences, alpha, gain maps, metadata | AV1 |
+| | Supported |
+|---|---|
+| Container | grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks |
+| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4 |
+| AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices |
+| Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB, grey, CMYK and Lab ICC profiles to sRGB |
+| HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light, or tone-mapped to sRGB or to an HDR display's headroom |
+| Metadata | EXIF, XMP, ICC, IPTC, region annotations |
+| Encoding | HEVC in 8 and 10 bits, AV1 in 8, 10 and 12 bits; 4:2:0 to lossless, sequences, alpha, gain maps, metadata |
 
-**AVIF encoding** is coming in 1.1 (`avif-encoder` feature, `heifer-av1-enc` crate): still images
-in 8 or 10 bits, 4:2:0 or 4:4:4, with alpha, that dav1d decodes exactly as heifer does.
+**AVIF encoding** is not in the default features: enable `avif-encoder` (`heifer-av1-enc` crate).
+dav1d decodes its files exactly as heifer does.
 
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
@@ -131,7 +131,7 @@ in 8 or 10 bits, 4:2:0 or 4:4:4, with alpha, that dav1d decodes exactly as heife
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Eleven fuzz targets run continuously on CI (**7,506+ hours** accumulated so far). Corrupted and
+Twelve fuzz targets run continuously on CI (**7,506+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
@@ -181,12 +181,13 @@ Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | `heifer` (`1.3`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
+| | `heifer` (`1.5.1`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
 |---|---|---|---|---|
 | Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
 | License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
 | Scope | HEIC + AVIF dec/enc + `.heics`/`.avis` + `unci` | HEIC + AVIF / VVC / AVC | HEIC decode | HEIC decode |
-| 12 MP Apple photo (1t / 10t) | **82 ms / 14 ms** (`decode_rgba8`) | 375 ms (`heif-convert`) | 104 ms / 18 ms | 174 ms / 174 ms |
+| 12 MP Apple photo, in memory (1t / 10t) | **69 ms / 18 ms** (`decode_rgba8`) | not measured | 106 ms / 24 ms | 179 ms / 218 ms |
+| 12 MP iPhone photo to PNG, whole command | **84 ms** | 376 ms (`heif-convert`) | – | – |
 | Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
 | HDR gain maps (Apple + ISO) | ✓ (decode + encode) | ✓ | – | extraction only |
 
