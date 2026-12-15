@@ -235,6 +235,29 @@ impl Image {
         out
     }
 
+    /// Converts to 8-bit BGRA, rounding higher bit depths. Samples above [`max_value`](Self::max_value)
+    /// give 255.
+    pub fn to_bgra8(&self) -> Vec<u8> {
+        let lut = self.to_8bit_table();
+        let mut out = Vec::with_capacity(self.data.len());
+        for p in self.data.chunks_exact(4) {
+            out.extend(
+                [p[2], p[1], p[0], p[3]].map(|v| lut.get(usize::from(v)).copied().unwrap_or(255)),
+            );
+        }
+        out
+    }
+
+    /// Like [`to_bgra8`](Self::to_bgra8), dropping alpha.
+    pub fn to_bgr8(&self) -> Vec<u8> {
+        let lut = self.to_8bit_table();
+        let mut out = Vec::with_capacity(self.data.len() / 4 * 3);
+        for p in self.data.chunks_exact(4) {
+            out.extend([p[2], p[1], p[0]].map(|v| lut.get(usize::from(v)).copied().unwrap_or(255)));
+        }
+        out
+    }
+
     /// 8-bit value of every possible sample, rounded.
     fn to_8bit_table(&self) -> Vec<u8> {
         let max = u32::from(self.max_value());
@@ -251,6 +274,33 @@ impl Image<u8> {
         let pixels = data.len() / 4;
         for i in 1..pixels {
             data.copy_within(i * 4..i * 4 + 3, i * 3);
+        }
+        data.truncate(pixels * 3);
+        data.shrink_to_fit();
+        data
+    }
+
+    /// The BGRA samples, swapping red and blue in place so the image is not held twice.
+    pub fn into_bgra8(self) -> Vec<u8> {
+        let mut data = self.data;
+        for p in data.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        data
+    }
+
+    /// The BGR samples, swapping red and blue and dropping alpha in place so the image is not held
+    /// twice.
+    pub fn into_bgr8(self) -> Vec<u8> {
+        let mut data = self.data;
+        let pixels = data.len() / 4;
+        for i in 0..pixels {
+            let src = i * 4;
+            let dst = i * 3;
+            let [r, g, b] = [data[src], data[src + 1], data[src + 2]];
+            data[dst] = b;
+            data[dst + 1] = g;
+            data[dst + 2] = r;
         }
         data.truncate(pixels * 3);
         data.shrink_to_fit();
@@ -309,6 +359,29 @@ mod tests {
             data: vec![1, 2, 3, 255, 4, 5, 6, 255],
         };
         assert_eq!(image.into_rgb8(), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn bgr_and_bgra_conversions() {
+        let img16 = Image {
+            width: 2,
+            height: 1,
+            bit_depth: 10,
+            has_alpha: true,
+            data: vec![0, 512, 1023, 1023, 1023, 0, 0, 512],
+        };
+        assert_eq!(img16.to_bgra8(), vec![255, 128, 0, 255, 0, 0, 255, 128]);
+        assert_eq!(img16.to_bgr8(), vec![255, 128, 0, 0, 0, 255]);
+
+        let img8 = Image::<u8> {
+            width: 2,
+            height: 1,
+            bit_depth: 8,
+            has_alpha: true,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        assert_eq!(img8.clone().into_bgra8(), vec![3, 2, 1, 4, 7, 6, 5, 8]);
+        assert_eq!(img8.into_bgr8(), vec![3, 2, 1, 7, 6, 5]);
     }
 
     #[test]
