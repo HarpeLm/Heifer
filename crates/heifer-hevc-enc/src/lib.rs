@@ -30,13 +30,35 @@ mod sao;
 mod transform;
 
 /// Errors produced while encoding an image.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The input picture is not valid.
-    #[error("invalid input: {0}")]
     InvalidInput(&'static str),
     /// The parameter sets written could not be read back (a bug).
-    #[error("internal error: {0}")]
-    Internal(#[from] heifer_hevc_dec::Error),
+    Internal(heifer_hevc_dec::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Internal(err) => write!(f, "internal error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidInput(_) => None,
+            Self::Internal(err) => Some(err),
+        }
+    }
+}
+
+impl From<heifer_hevc_dec::Error> for Error {
+    fn from(err: heifer_hevc_dec::Error) -> Self {
+        Self::Internal(err)
+    }
 }
