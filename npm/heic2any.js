@@ -1,4 +1,5 @@
 // Drop-in replacement for the `heic2any` package: same call, options, result and error codes.
+import { toBlob } from "./canvas.js";
 import { decode } from "./index.js";
 
 const CODES = { ERR_USER: 1, ERR_LIBHEIF: 2, ERR_GIF: 3, ERR_DOM: 4, ERR_CANVAS: 5 };
@@ -15,22 +16,6 @@ function browserReadableType(head) {
   if (hex === "47494638") return "image/gif";
   if (/^ffd8ffe[01238]$/.test(hex)) return "image/jpeg";
   return undefined;
-}
-
-async function toBlob({ width, height, data }, type, quality) {
-  const pixels = new ImageData(data, width, height);
-  if (typeof OffscreenCanvas !== "undefined") {
-    const canvas = new OffscreenCanvas(width, height);
-    canvas.getContext("2d").putImageData(pixels, 0, 0);
-    return canvas.convertToBlob({ type, quality });
-  }
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  canvas.getContext("2d").putImageData(pixels, 0, 0);
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("toBlob returned null"))), type, quality);
-  });
 }
 
 export default async function heic2any({ blob, toType = "image/png", quality = 0.92, multiple } = {}) {
