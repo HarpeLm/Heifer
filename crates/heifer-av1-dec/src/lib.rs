@@ -49,16 +49,25 @@ pub use tile::Tile;
 pub use tile::{CodedFrame, FrameParser, frames};
 
 /// Errors returned while reading an AV1 bitstream.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The bitstream ended before a complete syntax element could be read.
-    #[error("unexpected end of bitstream")]
     UnexpectedEof,
     /// A syntax element has a value forbidden by the specification.
-    #[error("invalid bitstream: {0}")]
     Invalid(&'static str),
     /// A valid feature this decoder does not handle.
-    #[error("unsupported AV1 feature: {0}")]
     Unsupported(&'static str),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of bitstream"),
+            Self::Invalid(msg) => write!(f, "invalid bitstream: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported AV1 feature: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
