@@ -140,15 +140,43 @@ impl<'a> MetadataUpdate<'a> {
 }
 
 /// Errors returned by [`remux_metadata_reader`] and [`remux_item_metadata_reader`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum RemuxError {
     /// I/O failure while reading or writing the container.
-    #[error("remux I/O: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// Invalid or unsupported ISOBMFF container structure.
-    #[error(transparent)]
-    Container(#[from] Error),
+    Container(Error),
+}
+
+impl std::fmt::Display for RemuxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "remux I/O: {err}"),
+            Self::Container(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RemuxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Container(err) => err.source(),
+        }
+    }
+}
+
+impl From<std::io::Error> for RemuxError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<Error> for RemuxError {
+    fn from(err: Error) -> Self {
+        Self::Container(err)
+    }
 }
 
 struct TopBox<'a> {
