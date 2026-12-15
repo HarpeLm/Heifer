@@ -199,37 +199,92 @@ use hevc::{sps_from_config, sps_pixels, vui_colour};
 use std::collections::HashMap;
 
 /// Errors produced while decoding or encoding a HEIF file.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The HEIF container is invalid.
-    #[error("container: {0}")]
-    Container(#[from] heifer_isobmff::Error),
+    Container(heifer_isobmff::Error),
     /// An HEVC bitstream could not be decoded.
     #[cfg(feature = "heic")]
-    #[error("HEVC: {0}")]
-    Hevc(#[from] heifer_hevc_dec::Error),
+    Hevc(heifer_hevc_dec::Error),
     /// An AV1 bitstream (AVIF) could not be decoded.
     #[cfg(feature = "avif")]
-    #[error("AV1: {0}")]
     Av1(heifer_av1_dec::Error),
     /// An image could not be encoded.
     #[cfg(feature = "encoder")]
-    #[error("HEVC encoding: {0}")]
-    Encode(#[from] heifer_hevc_enc::Error),
+    Encode(heifer_hevc_enc::Error),
     /// An image could not be encoded as AVIF.
     #[cfg(feature = "avif-encoder")]
-    #[error("AV1 encoding: {0}")]
-    Av1Encode(#[from] heifer_av1_enc::Error),
+    Av1Encode(heifer_av1_enc::Error),
     /// The file uses a feature heifer does not support yet.
-    #[error("unsupported: {0}")]
     Unsupported(String),
     /// The file is inconsistent.
-    #[error("invalid file: {0}")]
     Invalid(&'static str),
     /// Decoding was cancelled via [`DecodeControl::cancel`].
-    #[error("decoding cancelled")]
     Cancelled,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Container(err) => write!(f, "container: {err}"),
+            #[cfg(feature = "heic")]
+            Self::Hevc(err) => write!(f, "HEVC: {err}"),
+            #[cfg(feature = "avif")]
+            Self::Av1(err) => write!(f, "AV1: {err}"),
+            #[cfg(feature = "encoder")]
+            Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
+            #[cfg(feature = "avif-encoder")]
+            Self::Av1Encode(err) => write!(f, "AV1 encoding: {err}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+            Self::Invalid(msg) => write!(f, "invalid file: {msg}"),
+            Self::Cancelled => f.write_str("decoding cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Container(err) => Some(err),
+            #[cfg(feature = "heic")]
+            Self::Hevc(err) => Some(err),
+            #[cfg(feature = "avif")]
+            Self::Av1(_) => None,
+            #[cfg(feature = "encoder")]
+            Self::Encode(err) => Some(err),
+            #[cfg(feature = "avif-encoder")]
+            Self::Av1Encode(err) => Some(err),
+            Self::Unsupported(_) | Self::Invalid(_) | Self::Cancelled => None,
+        }
+    }
+}
+
+impl From<heifer_isobmff::Error> for Error {
+    fn from(err: heifer_isobmff::Error) -> Self {
+        Self::Container(err)
+    }
+}
+
+#[cfg(feature = "heic")]
+impl From<heifer_hevc_dec::Error> for Error {
+    fn from(err: heifer_hevc_dec::Error) -> Self {
+        Self::Hevc(err)
+    }
+}
+
+#[cfg(feature = "encoder")]
+impl From<heifer_hevc_enc::Error> for Error {
+    fn from(err: heifer_hevc_enc::Error) -> Self {
+        Self::Encode(err)
+    }
+}
+
+#[cfg(feature = "avif-encoder")]
+impl From<heifer_av1_enc::Error> for Error {
+    fn from(err: heifer_av1_enc::Error) -> Self {
+        Self::Av1Encode(err)
+    }
 }
 
 /// Rectangular pixel region in post-transform display coordinates.
