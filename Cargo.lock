@@ -143,7 +143,6 @@ dependencies = [
  "heifer-isobmff",
  "image",
  "miniz_oxide 0.8.9",
- "thiserror",
 ]
 
 [[package]]
@@ -151,7 +150,6 @@ name = "heifer-av1-dec"
 version = "1.6.2"
 dependencies = [
  "heifer-isobmff",
- "thiserror",
 ]
 
 [[package]]
@@ -159,7 +157,6 @@ name = "heifer-av1-enc"
 version = "1.6.2"
 dependencies = [
  "heifer-av1-dec",
- "thiserror",
 ]
 
 [[package]]
@@ -176,7 +173,6 @@ name = "heifer-hevc-dec"
 version = "1.6.2"
 dependencies = [
  "heifer-isobmff",
- "thiserror",
 ]
 
 [[package]]
@@ -184,15 +180,11 @@ name = "heifer-hevc-enc"
 version = "1.6.2"
 dependencies = [
  "heifer-hevc-dec",
- "thiserror",
 ]
 
 [[package]]
 name = "heifer-isobmff"
 version = "1.6.2"
-dependencies = [
- "thiserror",
-]
 
 [[package]]
 name = "image"
@@ -323,37 +315,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syn"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
 name = "tiff"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -396,7 +357,7 @@ checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn",
 ]
 
 [[package]]
