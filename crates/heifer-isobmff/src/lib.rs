@@ -27,14 +27,12 @@ pub use remux::{
 };
 
 /// Errors produced while parsing or writing a container.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The input ended before a complete structure could be read.
-    #[error("unexpected end of data")]
     UnexpectedEof,
     /// The declared box size is smaller than its own header.
-    #[error("invalid size {size} for box `{box_type}` (header is {header_size} bytes)")]
     InvalidBoxSize {
         /// Type of the offending box.
         box_type: FourCC,
@@ -44,10 +42,8 @@ pub enum Error {
         header_size: u64,
     },
     /// A box required by the specification is missing.
-    #[error("missing required box `{0}`")]
     MissingBox(FourCC),
     /// A box contains a value forbidden by the specification.
-    #[error("invalid `{box_type}` box: {reason}")]
     InvalidBox {
         /// Type of the offending box.
         box_type: FourCC,
@@ -55,9 +51,31 @@ pub enum Error {
         reason: &'static str,
     },
     /// An item ID is referenced but not declared.
-    #[error("unknown item {0}")]
     UnknownItem(u32),
     /// A feature that is not implemented yet.
-    #[error("not implemented: {0}")]
     Unimplemented(&'static str),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of data"),
+            Self::InvalidBoxSize {
+                box_type,
+                size,
+                header_size,
+            } => write!(
+                f,
+                "invalid size {size} for box `{box_type}` (header is {header_size} bytes)"
+            ),
+            Self::MissingBox(box_type) => write!(f, "missing required box `{box_type}`"),
+            Self::InvalidBox { box_type, reason } => {
+                write!(f, "invalid `{box_type}` box: {reason}")
+            }
+            Self::UnknownItem(id) => write!(f, "unknown item {id}"),
+            Self::Unimplemented(what) => write!(f, "not implemented: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
