@@ -13,7 +13,6 @@ keywords = ["av1", "avif", "encoder", "image"]
 categories = ["multimedia::encoding", "multimedia::images"]
 
 [dependencies]
-thiserror.workspace = true
 heifer-av1-dec.workspace = true
 
 [lints]
