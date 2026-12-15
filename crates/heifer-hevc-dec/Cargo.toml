@@ -13,7 +13,6 @@ keywords = ["hevc", "h265", "decoder", "heic", "video"]
 categories = ["multimedia::images", "multimedia::video", "parser-implementations"]
 
 [dependencies]
-thiserror.workspace = true
 
 [dev-dependencies]
 heifer-isobmff.workspace = true
