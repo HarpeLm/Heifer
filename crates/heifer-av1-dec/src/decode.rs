@@ -44,7 +44,6 @@ pub struct Picture {
 }
 
 /// Decoded planes in their native sample width (`u8` for 8-bit, `u16` for 10/12-bit).
-#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SamplePlanes {
     /// 8-bit samples.
