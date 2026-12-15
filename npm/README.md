@@ -49,6 +49,25 @@ const jpeg = await heic2any({ blob: file, toType: "image/jpeg", quality: 0.9 });
 Browser only, like the original (it encodes with a canvas). Differences: `toType: "image/gif"`
 rejects, and `multiple: true` returns the primary image only, as a one-element array.
 
+## Replace heic-to
+
+`heifer-js/heic-to` has the two functions of the `heic-to` package, with the same options. To
+migrate, change only the import (`heic-to`, `heic-to/csp` or `heic-to/next`):
+
+```js
+// import { heicTo, isHeic } from "heic-to";
+import { heicTo, isHeic } from "heifer-js/heic-to";
+
+if (await isHeic(file)) {
+  const jpeg = await heicTo({ blob: file, type: "image/jpeg", quality: 0.5 });
+  const bitmap = await heicTo({ blob: file, type: "bitmap", options: { resizeWidth: 800 } });
+}
+```
+
+Differences: colours are converted to sRGB, where `heic-to` ignores the colour profile, so remove
+any Display P3 correction you apply to its output. Decoding runs on the calling thread instead of
+a worker of its own; the module also works inside a Web Worker.
+
 ## Encode AVIF
 
 `heifer-js/avif` takes the call of `@jsquash/avif`'s `encode`: RGBA pixels (an `ImageData`, or
