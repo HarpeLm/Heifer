@@ -28,13 +28,22 @@ mod tile;
 mod transform;
 
 /// Errors produced while encoding an image.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The input picture is not valid.
-    #[error("invalid input: {0}")]
     InvalidInput(&'static str),
     /// A valid input this encoder does not handle yet.
-    #[error("unsupported: {0}")]
     Unsupported(&'static str),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
