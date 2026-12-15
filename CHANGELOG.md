@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`heifer-js/heic-to`** (heifer-js 1.6.0): a drop-in replacement for the `heic-to` npm package
+  (`isHeic`, and `heicTo` to a `Blob` or an `ImageBitmap`). Migrate by changing the import. Colours
+  are converted to sRGB, which `heic-to` does not do, and decoding runs on the calling thread.
+
 ## 1.6.2 — 2026-12-15
 
 **API (`heifer-av1-dec`)**
