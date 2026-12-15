@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.2 — 2026-12-15
+
+**API (`heifer-av1-dec`)**
+
+- Removed the leftover `#[doc(hidden)]` attribute on `SamplePlanes` so it appears in rustdoc alongside `NativePicture` and `decode_frame_native`.
+
 ## 1.6.1 — 2026-12-14
 
 **API & Packaging (`heifer-av1-dec`)**
