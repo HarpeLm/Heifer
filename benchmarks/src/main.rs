@@ -392,6 +392,45 @@ fn main() {
                 );
             }
         }
-        _ => panic!("decode|encode|profile|ab|sequence"),
+        "av1-yuv" => {
+            // Raw AV1 IVF -> native YUV decode (no container, no RGBA conversion), directly comparable to dav1d.
+            let ivf = std::fs::read(&a[2]).unwrap();
+            assert!(ivf.starts_with(b"DKIF"), "expected IVF file");
+            let threads: usize = a[3].parse().unwrap();
+            let iters: usize = a.get(4).map_or(15, |s| s.parse().unwrap());
+            let mut obus = Vec::new();
+            let mut pos = 32;
+            while pos + 12 <= ivf.len() {
+                let sz = u32::from_le_bytes(ivf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 12;
+                obus.push(&ivf[pos..pos + sz]);
+                pos += sz;
+            }
+            let run_once = || {
+                let mut dec = heifer_av1_dec::Decoder::new().with_threads(threads);
+                for &pkt in &obus {
+                    for f in heifer_av1_dec::frames(pkt, &[]).unwrap() {
+                        let pic = dec.decode_native(&f).unwrap();
+                        std::hint::black_box(pic);
+                    }
+                }
+            };
+            for _ in 0..2 {
+                run_once();
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t = Instant::now();
+                run_once();
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!(
+                "heifer-av1-dec\t{}\t{threads}T\tbest {:.1} ms\tmedian {:.1} ms over {iters} iters",
+                a[2],
+                best(&times),
+                median(&times)
+            );
+        }
+        _ => panic!("decode|encode|profile|ab|sequence|av1-yuv"),
     }
 }
