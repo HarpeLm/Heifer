@@ -354,7 +354,8 @@ fn decode_coded_typed<S: Sample>(
             _ => 3,
         }),
     };
-    let mut f = FrameState::<S>::new(seq, fh, cdfs);
+    let multi_tile_par = threads > 1 && frame.tiles.len() > 1;
+    let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par);
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
             let slot = slots[usize::from(idx)].clone();
@@ -378,7 +379,7 @@ fn decode_coded_typed<S: Sample>(
         // The exit process for the symbol decoder keeps one tile's CDFs.
         num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf
     };
-    if threads > 1 && frame.tiles.len() > 1 {
+    if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
         let left = std::sync::atomic::AtomicUsize::new(frame.tiles.len());
         filter::run(
@@ -395,7 +396,7 @@ fn decode_coded_typed<S: Sample>(
                 *slot = Some(result);
             },
         );
-        let mut tiles = Vec::with_capacity(results.len());
+        let mut tile_planes = Vec::with_capacity(results.len());
         for (num, result) in results.into_iter().enumerate() {
             let (tile, cdfs) = result.expect("every tile is decoded")?;
             f.merge(&tile);
@@ -404,12 +405,17 @@ fn decode_coded_typed<S: Sample>(
                 tile.mi_col0..tile.mi_col_end,
                 tile.deblocked_inside,
             ));
-            tiles.push(tile);
+            tile_planes.push(TilePlanes {
+                planes: tile.planes,
+                mi_row_end: tile.mi_row_end,
+                mi_col_end: tile.mi_col_end,
+            });
             if keep(num) {
                 saved = Some(cdfs);
             }
         }
-        f.merge_planes(&tiles, threads);
+        f.allocate_planes();
+        f.merge_planes(&tile_planes, threads);
     } else {
         for (num, tile) in frame.tiles.iter().enumerate() {
             let cdfs = TileDecoder::new(&mut f, tile)?.decode()?;
@@ -515,14 +521,49 @@ struct LrUnit {
     sgr_xqd: [i32; 2],
 }
 
+fn alloc_area_planes<S: Sample>(
+    num_planes: usize,
+    sub_x: usize,
+    sub_y: usize,
+    mi_stride: usize,
+    rows: usize,
+    area_rows: &std::ops::Range<usize>,
+    area_cols: &std::ops::Range<usize>,
+) -> Vec<Plane<S>> {
+    (0..num_planes)
+        .map(|p| {
+            let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
+            let stride = (mi_stride * 4) >> sx;
+            Plane {
+                data: vec![S::ZERO; stride * ((rows * 4) >> sy)],
+                stride,
+                x0: (area_cols.start * 4) >> sx,
+                y0: (area_rows.start * 4) >> sy,
+            }
+        })
+        .collect()
+}
+
+struct TilePlanes<S: Sample> {
+    planes: Vec<Plane<S>>,
+    mi_row_end: usize,
+    mi_col_end: usize,
+}
+
 impl<'h, S: Sample> FrameState<'h, S> {
-    fn new(seq: &'h SequenceHeader, fh: &'h FrameHeader, cdfs: Box<Cdfs>) -> Self {
+    fn with_planes(
+        seq: &'h SequenceHeader,
+        fh: &'h FrameHeader,
+        cdfs: Box<Cdfs>,
+        alloc_planes: bool,
+    ) -> Self {
         Self::with_area(
             seq,
             fh,
             cdfs,
             0..fh.mi_rows as usize,
             0..fh.mi_cols as usize,
+            alloc_planes,
         )
     }
 
@@ -533,6 +574,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         cdfs: Box<Cdfs>,
         area_rows: std::ops::Range<usize>,
         area_cols: std::ops::Range<usize>,
+        alloc_planes: bool,
     ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
         let mi_stride = area_cols.len().next_multiple_of(32);
@@ -542,18 +584,11 @@ impl<'h, S: Sample> FrameState<'h, S> {
             usize::from(seq.color.subsampling_x),
             usize::from(seq.color.subsampling_y),
         );
-        let planes = (0..num_planes)
-            .map(|p| {
-                let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
-                let stride = (mi_stride * 4) >> sx;
-                Plane {
-                    data: vec![S::ZERO; stride * ((rows * 4) >> sy)],
-                    stride,
-                    x0: (area_cols.start * 4) >> sx,
-                    y0: (area_rows.start * 4) >> sy,
-                }
-            })
-            .collect();
+        let planes = if alloc_planes {
+            alloc_area_planes(num_planes, sub_x, sub_y, mi_stride, rows, &area_rows, &area_cols)
+        } else {
+            Vec::new()
+        };
         let units = mi_stride * rows;
         let inter_units = if fh.is_intra() && !fh.allow_intrabc {
             0
@@ -646,6 +681,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             self.cdfs.clone(),
             at(&info.mi_row_starts, row),
             at(&info.mi_col_starts, col),
+            true,
         );
         // Whole-frame unit tables in every tile multiplied memory by the tile count.
         t.lr_units = Default::default();
@@ -701,8 +737,23 @@ impl<'h, S: Sample> FrameState<'h, S> {
         );
     }
 
+    fn allocate_planes(&mut self) {
+        if self.planes.is_empty() {
+            let rows = self.mi_rows.next_multiple_of(32);
+            self.planes = alloc_area_planes(
+                self.num_planes,
+                self.sub_x,
+                self.sub_y,
+                self.mi_stride,
+                rows,
+                &(self.mi_row0..self.mi_row_end),
+                &(self.mi_col0..self.mi_col_end),
+            );
+        }
+    }
+
     /// Copies the planes of `tiles` into the frame's.
-    fn merge_planes(&mut self, tiles: &[Self], threads: usize) {
+    fn merge_planes(&mut self, tiles: &[TilePlanes<S>], threads: usize) {
         let mut jobs = Vec::new();
         for (plane, out) in self.planes.iter_mut().enumerate() {
             for (i, rows) in out.data.chunks_mut(out.stride * 64).enumerate() {
