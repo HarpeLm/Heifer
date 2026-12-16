@@ -91,12 +91,12 @@ fn tiny_images() {
 
 #[test]
 fn grid_images() {
-    // 3×2 tiles, the last column and row partly outside the image.
+    // 2×1 tiles (TILE = 1024), the last column partly outside the image.
     let (heic, _, p) = round_trip(1100, 700, false, 80);
     assert!(p > 35.0, "{p:.1} dB");
     let file = heifer::HeifFile::parse(&heic).unwrap();
     let grid = file.grid(file.primary_id).unwrap();
-    assert_eq!((grid.rows, grid.columns), (2, 3));
+    assert_eq!((grid.rows, grid.columns), (1, 2));
 }
 
 #[test]
@@ -182,8 +182,12 @@ fn deep_images_are_coded_in_10_bits() {
     let options = EncodeOptions::new().with_quality(90);
     let heic = encode(&image, &options).unwrap();
     let file = heifer::HeifFile::parse(&heic).unwrap();
-    let tiles = file.referenced_items(file.primary_id, b"dimg");
-    let config = file.hevc_config(tiles[0]).unwrap().unwrap();
+    let first_item = file
+        .referenced_items(file.primary_id, b"dimg")
+        .first()
+        .copied()
+        .unwrap_or(file.primary_id);
+    let config = file.hevc_config(first_item).unwrap().unwrap();
     assert_eq!(
         (config.profile_idc, config.bit_depth_luma),
         (2, 10),
