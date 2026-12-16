@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "heifer"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "brotli-decompressor",
  "heifer-av1-dec",
@@ -279,15 +279,11 @@ dependencies = [
  "heifer-hevc-enc",
  "heifer-isobmff",
  "miniz_oxide 0.8.9",
- "thiserror",
 ]
 
 [[package]]
 name = "heifer-av1-dec"
-version = "1.6.0"
-dependencies = [
- "thiserror",
-]
+version = "1.7.0"
 
 [[package]]
 name = "heifer-benchmarks"
@@ -297,6 +293,7 @@ dependencies = [
  "heic-decoder",
  "heic-rs",
  "heifer",
+ "heifer-av1-dec",
  "image",
  "imgalifier-avif",
  "imgalifier-heif",
@@ -306,25 +303,18 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "1.6.0"
-dependencies = [
- "thiserror",
-]
+version = "1.7.0"
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "heifer-hevc-dec",
- "thiserror",
 ]
 
 [[package]]
 name = "heifer-isobmff"
-version = "1.6.0"
-dependencies = [
- "thiserror",
-]
+version = "1.7.0"
 
 [[package]]
 name = "image"
