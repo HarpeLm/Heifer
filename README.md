@@ -131,25 +131,25 @@ dav1d decodes its files exactly as heifer does.
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Twelve fuzz targets run continuously on CI (**7,719+ hours** accumulated so far). Corrupted and
+Twelve fuzz targets run continuously on CI (**7,826+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `hevc` | 808 | 0 | 808 |
-| `decode` | 807 | 0 | 807 |
-| `container` | 805 | 0 | 805 |
-| `parallel` | 801 | 0 | 801 |
-| `cabac` | 799 | 0 | 799 |
-| `av1` | 742 | 25 | 767 |
-| `encode` | 620 | 0 | 620 |
-| `preview` | 544 | 21 | 565 |
-| `gain_map` | 543 | 21 | 564 |
-| `info` | 466 | 20 | 486 |
-| `image_decoder` | 466 | 16 | 482 |
-| `av1_encode` | 320 | 0 | 320 |
-| **Total** | **7,719** | **104** | **7,823** |
+| `hevc` | 813 | 0 | 813 |
+| `decode` | 812 | 0 | 812 |
+| `container` | 810 | 0 | 810 |
+| `parallel` | 806 | 0 | 806 |
+| `cabac` | 804 | 0 | 804 |
+| `av1` | 758 | 25 | 783 |
+| `encode` | 625 | 0 | 625 |
+| `preview` | 555 | 21 | 576 |
+| `gain_map` | 553 | 21 | 575 |
+| `info` | 476 | 20 | 496 |
+| `image_decoder` | 476 | 16 | 492 |
+| `av1_encode` | 337 | 0 | 337 |
+| **Total** | **7,826** | **104** | **7,930** |
 <!-- fuzz-hours:end -->
 
 ## Used by
