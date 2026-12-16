@@ -106,6 +106,28 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - run: cargo build --workspace --target wasm32-unknown-unknown
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20.x'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - name: Check package versions stay aligned
+        run: |
+          rust_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          npm_version=$(node -p "JSON.parse(require('fs').readFileSync('npm/package.json', 'utf8')).version")
+          test "$rust_version" = "$npm_version"
+      - name: Build and test npm package
+        run: |
+          ../scripts/build-npm.sh
+          npm test
+        working-directory: npm
   # Ensure every published crate ships identical LICENSE-MIT and LICENSE-APACHE files.
   packaging:
     runs-on: ubuntu-latest
