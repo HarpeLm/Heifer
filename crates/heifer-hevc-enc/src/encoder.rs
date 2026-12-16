@@ -848,8 +848,8 @@ fn aq_qps_grid(
     energies
         .into_iter()
         .map(|e| {
-            let delta = (0.8 * (e - avg)).round() as i32;
-            (slice_qp + delta.clamp(-5, 5)).clamp(0, 51)
+            let delta = (1.2 * (e - avg)).round() as i32;
+            (slice_qp + delta.clamp(-8, 8)).clamp(0, 51)
         })
         .collect()
 }
@@ -1434,13 +1434,13 @@ impl<'a> Encoder<'a> {
         // λ of the HM reference encoder for intra pictures, for distortions measured on
         // `bit_depth`-bit samples (4× larger per extra bit, squared).
         let lambda =
-            0.57 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
+            0.42 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
         let grid_w = pw / 4;
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
         let qp_c = if params.chroma_format != 1 {
-            qp.min(51)
+            (qp - 2).clamp(0, 51)
         } else {
-            chroma_qp(qp)
+            chroma_qp((qp - 2).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
@@ -1525,9 +1525,9 @@ impl<'a> Encoder<'a> {
         }
         let bd_offset = 6 * i32::from(self.bit_depth - 8);
         let qp_c = if self.csx == 1 && self.csy == 1 {
-            qp.min(51)
+            (qp - 2).clamp(0, 51)
         } else {
-            chroma_qp(qp)
+            chroma_qp((qp - 2).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
@@ -1535,7 +1535,7 @@ impl<'a> Encoder<'a> {
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
         let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
         let lambda =
-            0.57 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
+            0.42 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
         self.qp = qp;
         self.qp_luma = qp_luma;
         self.qp_c = qp_c_eff;
