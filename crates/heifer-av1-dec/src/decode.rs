@@ -381,21 +381,21 @@ fn decode_coded_typed<S: Sample>(
     };
     if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
+        let mut tile_jobs: Vec<_> = frame.tiles.iter().zip(&mut results).collect();
+        // Longest-processing-time-first: decode the largest tiles first so small tiles finish the
+        // tail on heterogeneous cores instead of stalling all threads on a large last tile.
+        tile_jobs.sort_by_key(|(tile, _)| std::cmp::Reverse(tile.data.len()));
         let left = std::sync::atomic::AtomicUsize::new(frame.tiles.len());
-        filter::run(
-            frame.tiles.iter().zip(&mut results).collect(),
-            threads,
-            |(tile, slot)| {
-                let mut result = f.decode_tile(tile);
-                // The last tile is left to the bands of the frame, which use every thread.
-                if left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 1 {
-                    if let Ok((t, _)) = &mut result {
-                        t.deblock_inside();
-                    }
+        filter::run(tile_jobs, threads, |(tile, slot)| {
+            let mut result = f.decode_tile(tile);
+            // The last tile is left to the bands of the frame, which use every thread.
+            if left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 1 {
+                if let Ok((t, _)) = &mut result {
+                    t.deblock_inside();
                 }
-                *slot = Some(result);
-            },
-        );
+            }
+            *slot = Some(result);
+        });
         let mut tile_planes = Vec::with_capacity(results.len());
         for (num, result) in results.into_iter().enumerate() {
             let (tile, cdfs) = result.expect("every tile is decoded")?;
@@ -948,6 +948,13 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 };
                 let (pw, ph) = ((w + sx) >> sx, (h + sy) >> sy);
                 if plane.stride == pw && plane.data.len() >= pw * ph {
+                    plane.data.truncate(pw * ph);
+                    plane.data
+                } else if plane.stride > pw && plane.data.len() >= (ph - 1) * plane.stride + pw {
+                    for y in 1..ph {
+                        let src = y * plane.stride;
+                        plane.data.copy_within(src..src + pw, y * pw);
+                    }
                     plane.data.truncate(pw * ph);
                     plane.data
                 } else {
