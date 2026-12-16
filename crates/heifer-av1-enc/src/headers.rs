@@ -302,6 +302,7 @@ pub(crate) struct FrameParams {
     pub(crate) reference_select: bool,
     pub(crate) skip_mode_present: bool,
     pub(crate) base_q_idx: u8,
+    pub(crate) seg_q_deltas: Option<[i8; 8]>,
     /// `loop_filter_level[0..4]`.
     pub(crate) loop_filter: [u8; 4],
     pub(crate) loop_filter_sharpness: u8,
@@ -379,7 +380,16 @@ pub(crate) fn frame_obu(
         w.bit(false); // DeltaQUAc
     }
     w.bit(false); // using_qmatrix
-    w.bit(false); // segmentation_enabled
+    if let Some(deltas) = params.seg_q_deltas {
+        w.bit(true); // segmentation_enabled (key/intra-only: update_map & update_data inferred)
+        for &d in &deltas {
+            w.bit(true); // SEG_LVL_ALT_Q enabled
+            w.f(9, (i32::from(d) as u32) & 0x1FF); // su(9)
+            w.f(7, 0); // remaining 7 features disabled
+        }
+    } else {
+        w.bit(false); // segmentation_enabled
+    }
     if params.base_q_idx > 0 {
         w.bit(false); // delta_q_present
     }
