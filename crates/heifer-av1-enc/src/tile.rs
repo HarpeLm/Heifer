@@ -765,6 +765,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 self.clear_block_decoded_flags(r, c);
                 let (node, _) = self.choose_partition(r, c, BLOCK_64X64);
                 self.update_cdf_tree(&node);
+                crate::progress::tick();
                 superblocks.push((r, c, node));
             }
         }
@@ -4120,6 +4121,7 @@ pub(crate) fn emit_tile(
         }
         emitter.emit_lr(r, c);
         emitter.emit_partition(node);
+        crate::progress::tick();
     }
     let bytes = emitter.enc.finish();
     (bytes, emitter.cdf)

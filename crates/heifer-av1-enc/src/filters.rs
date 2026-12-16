@@ -65,6 +65,7 @@ pub(crate) fn optimize_and_apply<S: Sample>(
     let cdef_stride = mi_stride / 16;
 
     // 1. Deblocking level selection & application.
+    crate::progress::begin(crate::progress::Stage::Deblock, 1);
     let (loop_filter, loop_filter_sharpness) = select_and_apply_deblock(
         source,
         planes,
@@ -82,6 +83,7 @@ pub(crate) fn optimize_and_apply<S: Sample>(
         speed,
         threads,
     );
+    crate::progress::tick();
 
     if !enable_cdef && !enable_restoration {
         return FilterResult {
@@ -104,6 +106,7 @@ pub(crate) fn optimize_and_apply<S: Sample>(
             SpeedPreset::Medium | SpeedPreset::Slow => 3,
         };
         let params = build_cdef_presets(base_q_idx, bits);
+        crate::progress::begin(crate::progress::Stage::Cdef, sb_rows * sb_cols);
         let idx = select_and_apply_cdef(
             source,
             &deblocked,
@@ -128,6 +131,7 @@ pub(crate) fn optimize_and_apply<S: Sample>(
 
     // 3. Loop Restoration (Wiener / SGR) for Slow preset.
     let (restoration, lr_units) = if enable_restoration {
+        crate::progress::begin(crate::progress::Stage::Restoration, 1);
         let cdef_planes = if enable_cdef {
             Some(planes.to_vec())
         } else {
@@ -148,6 +152,9 @@ pub(crate) fn optimize_and_apply<S: Sample>(
     } else {
         (None, [Vec::new(), Vec::new(), Vec::new()])
     };
+    if enable_restoration {
+        crate::progress::tick();
+    }
 
     FilterResult {
         loop_filter,
@@ -389,6 +396,7 @@ fn select_and_apply_cdef<S: Sample>(
             };
 
             for (sb_c, idx_slot) in idx_row.iter_mut().enumerate().take(sb_cols) {
+                crate::progress::tick();
                 let c_start = sb_c * 16;
                 let c_end = (c_start + 16).min(mi_cols);
 

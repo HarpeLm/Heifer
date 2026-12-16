@@ -1272,6 +1272,10 @@ fn encode_internal_typed<S: Sample>(
         enable_jnt_comp: !still_picture,
     };
     let (mi_cols, mi_rows) = seq.mi_size();
+    crate::progress::begin(
+        crate::progress::Stage::Analysis,
+        mi_cols.div_ceil(16) * mi_rows.div_ceil(16),
+    );
     let mi_stride = mi_cols.next_multiple_of(32);
     let rows = mi_rows.next_multiple_of(32);
     let (sx, sy) = (usize::from(sub_x), usize::from(sub_y));
@@ -1550,6 +1554,10 @@ fn encode_internal_typed<S: Sample>(
     };
 
     let cdef_bits = filter_res.cdef.map_or(0, |c| c.bits);
+    crate::progress::begin(
+        crate::progress::Stage::Write,
+        mi_cols.div_ceil(16) * mi_rows.div_ceil(16),
+    );
     let (tiles, tile0_cdf): (Vec<Vec<u8>>, Option<Box<heifer_av1_dec::cdf_tables::Cdfs>>) =
         if analyzed.len() <= 1 || threads <= 1 {
             let mut first_cdf = None;

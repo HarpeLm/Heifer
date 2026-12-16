@@ -23,6 +23,8 @@ pub mod encoder;
 mod filters;
 mod headers;
 mod inter;
+mod progress;
+pub use progress::{ProgressHook, Stage, set_progress_hook};
 mod symbol;
 mod tile;
 mod transform;
