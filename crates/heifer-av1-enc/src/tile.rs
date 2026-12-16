@@ -410,10 +410,15 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     scratch: Box<Scratch>,
     fwd: &'f mut Forward,
     lambda: f64,
+    seg_lambdas: [f64; 8],
     q_step_sq: f64,
     resid_buf: Box<[i32; 4096]>,
     coeff_buf: Box<[i32; 1024]>,
     dequant_buf: Box<[i32; 1024]>,
+    rdoq_coded: Box<[u8; 1296]>,
+    rdoq_d_zero: Box<[f64; 1024]>,
+    rdoq_rd_kept: Box<[f64; 1024]>,
+    rdoq_eob_diff: Box<[f64; 1024]>,
     pred_buf: Box<[S; 4096]>,
     snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
 }
@@ -594,6 +599,23 @@ fn satd<S: Sample>(a: &Plane<S>, x0: usize, y0: usize, b: &Plane<S>, w: usize, h
     let b_stride = b.stride;
     let a_base = a.idx(x0, y0);
     let b_base = b.idx(x0, y0);
+    #[inline(always)]
+    fn hadamard4(r: [i32; 4]) -> [i32; 4] {
+        let t0 = r[0] + r[1];
+        let t1 = r[0] - r[1];
+        let t2 = r[2] + r[3];
+        let t3 = r[2] - r[3];
+        [t0 + t2, t1 + t3, t0 - t2, t1 - t3]
+    }
+    #[inline(always)]
+    fn row_diff<S: Sample>(ra: &[S], rb: &[S]) -> [i32; 4] {
+        [
+            ra[0].to_i32() - rb[0].to_i32(),
+            ra[1].to_i32() - rb[1].to_i32(),
+            ra[2].to_i32() - rb[2].to_i32(),
+            ra[3].to_i32() - rb[3].to_i32(),
+        ]
+    }
     for by in (0..h).step_by(4) {
         let a_r0 = &a.data[a_base + by * a_stride..][..w];
         let a_r1 = &a.data[a_base + (by + 1) * a_stride..][..w];
@@ -604,37 +626,18 @@ fn satd<S: Sample>(a: &Plane<S>, x0: usize, y0: usize, b: &Plane<S>, w: usize, h
         let b_r2 = &b.data[b_base + (by + 2) * b_stride..][..w];
         let b_r3 = &b.data[b_base + (by + 3) * b_stride..][..w];
         for bx in (0..w).step_by(4) {
-            let mut m = [[0i32; 4]; 4];
-            for (i, (ra, rb)) in [
-                (&a_r0[bx..][..4], &b_r0[bx..][..4]),
-                (&a_r1[bx..][..4], &b_r1[bx..][..4]),
-                (&a_r2[bx..][..4], &b_r2[bx..][..4]),
-                (&a_r3[bx..][..4], &b_r3[bx..][..4]),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let d0 = ra[0].to_i32() - rb[0].to_i32();
-                let d1 = ra[1].to_i32() - rb[1].to_i32();
-                let d2 = ra[2].to_i32() - rb[2].to_i32();
-                let d3 = ra[3].to_i32() - rb[3].to_i32();
-                let t0 = d0 + d1;
-                let t1 = d0 - d1;
-                let t2 = d2 + d3;
-                let t3 = d2 - d3;
-                m[i] = [t0 + t2, t1 + t3, t0 - t2, t1 - t3];
-            }
+            let m0 = hadamard4(row_diff(&a_r0[bx..][..4], &b_r0[bx..][..4]));
+            let m1 = hadamard4(row_diff(&a_r1[bx..][..4], &b_r1[bx..][..4]));
+            let m2 = hadamard4(row_diff(&a_r2[bx..][..4], &b_r2[bx..][..4]));
+            let m3 = hadamard4(row_diff(&a_r3[bx..][..4], &b_r3[bx..][..4]));
             for j in 0..4 {
-                let d0 = m[0][j];
-                let d1 = m[1][j];
-                let d2 = m[2][j];
-                let d3 = m[3][j];
-                let t0 = d0 + d1;
-                let t1 = d0 - d1;
-                let t2 = d2 + d3;
-                let t3 = d2 - d3;
-                sum +=
-                    ((t0 + t2).abs() + (t1 + t3).abs() + (t0 - t2).abs() + (t1 - t3).abs()) as u64;
+                let c = hadamard4([m0[j], m1[j], m2[j], m3[j]]);
+                sum += u64::from(
+                    c[0].unsigned_abs()
+                        + c[1].unsigned_abs()
+                        + c[2].unsigned_abs()
+                        + c[3].unsigned_abs(),
+                );
             }
         }
     }
@@ -798,12 +801,28 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let ac_q = f64::from(AC_QLOOKUP[table][usize::from(f.base_q_idx)]);
         let q_step = ac_q / 4.0;
         let q_step_sq = q_step * q_step;
-        let lambda = if f.base_q_idx == 0 {
-            0.001
-        } else if f.is_inter_frame {
-            (0.08 * q_step_sq).max(0.01)
+        let compute_lambda = |q_idx: u8| -> f64 {
+            if f.base_q_idx == 0 {
+                0.001
+            } else {
+                let ac = f64::from(AC_QLOOKUP[table][usize::from(q_idx)]);
+                let qs = ac / 4.0;
+                let qs_sq = qs * qs;
+                if f.is_inter_frame {
+                    (0.08 * qs_sq).max(0.01)
+                } else {
+                    (0.045 * qs_sq).max(0.01)
+                }
+            }
+        };
+        let lambda = compute_lambda(f.base_q_idx);
+        let seg_lambdas = if let Some(deltas) = f.seg_q_deltas {
+            std::array::from_fn(|i| {
+                let q = (i32::from(f.base_q_idx) + i32::from(deltas[i])).clamp(1, 255) as u8;
+                compute_lambda(q)
+            })
         } else {
-            (0.045 * q_step_sq).max(0.01)
+            [lambda; 8]
         };
         Self {
             cdf: init_cdf
@@ -823,10 +842,15 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             scratch: Scratch::new(),
             fwd,
             lambda,
+            seg_lambdas,
             q_step_sq,
             resid_buf: vec![0i32; 4096].into_boxed_slice().try_into().unwrap(),
             coeff_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
             dequant_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
+            rdoq_coded: vec![0u8; 1296].into_boxed_slice().try_into().unwrap(),
+            rdoq_d_zero: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
+            rdoq_rd_kept: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
+            rdoq_eob_diff: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             pred_buf: vec![S::ZERO; 4096]
                 .into_boxed_slice()
                 .try_into()
@@ -3524,6 +3548,319 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         Some((t, bits))
     }
 
+    #[inline]
+    fn block_lambda(&self) -> f64 {
+        self.seg_lambdas[usize::from(self.b.segment_id)]
+    }
+
+    fn tx_type_bits(&self, tx: usize, tx_type: u8) -> f64 {
+        let set = self.tx_set(tx);
+        if set == 0 {
+            return 0.0;
+        }
+        let sqr = usize::from(TX_SIZE_SQR[tx]);
+        if self.b.is_inter {
+            match set {
+                1 => {
+                    let s = TX_TYPE_INTER_INV_SET1
+                        .iter()
+                        .position(|&tt| tt == tx_type)
+                        .unwrap_or(0);
+                    sym_bits(&self.cdf.inter_tx_type_set1[sqr], s)
+                }
+                2 => {
+                    let s = TX_TYPE_INTER_INV_SET2
+                        .iter()
+                        .position(|&tt| tt == tx_type)
+                        .unwrap_or(0);
+                    sym_bits(&self.cdf.inter_tx_type_set2, s)
+                }
+                _ => {
+                    let s = TX_TYPE_INTER_INV_SET3
+                        .iter()
+                        .position(|&tt| tt == tx_type)
+                        .unwrap_or(0);
+                    sym_bits(&self.cdf.inter_tx_type_set3[sqr], s)
+                }
+            }
+        } else {
+            let dir = match self.b.filter_intra_mode {
+                Some(m) => FILTER_INTRA_MODE_TO_INTRA_DIR[usize::from(m)],
+                None => self.b.y_mode,
+            };
+            let dir = usize::from(dir);
+            if set == 1 {
+                let s = TX_TYPE_INTRA_INV_SET1
+                    .iter()
+                    .position(|&tt| tt == tx_type)
+                    .unwrap_or(0);
+                sym_bits(&self.cdf.intra_tx_type_set1[sqr][dir], s)
+            } else {
+                let s = TX_TYPE_INTRA_INV_SET2
+                    .iter()
+                    .position(|&tt| tt == tx_type)
+                    .unwrap_or(0);
+                sym_bits(&self.cdf.intra_tx_type_set2[sqr][dir], s)
+            }
+        }
+    }
+
+    fn dc_sign_ctx(&self, plane: usize, tx: usize, x4: usize, y4: usize) -> usize {
+        let (w4, h4) = (
+            usize::from(TX_WIDTH[tx]) >> 2,
+            usize::from(TX_HEIGHT[tx]) >> 2,
+        );
+        let (sx, sy) = self.f.sub(plane);
+        let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
+        let (cx0, ry0) = (self.col_start >> sx, self.row_start >> sy);
+        let weight = |s: u8| match s {
+            1 => -1,
+            2 => 1,
+            _ => 0,
+        };
+        let dc_sign: i32 = (x4..x4 + w4)
+            .filter(|&x| x < max_x4)
+            .map(|x| weight(self.above_dc[plane][x - cx0]))
+            .chain(
+                (y4..y4 + h4)
+                    .filter(|&y| y < max_y4)
+                    .map(|y| weight(self.left_dc[plane][y - ry0])),
+            )
+            .sum();
+        match dc_sign {
+            ..0 => 1,
+            0 => 0,
+            _ => 2,
+        }
+    }
+
+    /// Trellis rate-distortion optimized quantization (RDOQ) over `scan_order[..eob]`.
+    #[allow(clippy::too_many_arguments)]
+    fn rdoq_trellis(
+        &mut self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        tx: usize,
+        tx_type: u8,
+        dc_q: u32,
+        ac_q: u32,
+        shift: u32,
+        eob: usize,
+    ) -> usize {
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+        let rect = u32::from(log2w.abs_diff(log2h) == 1);
+        let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+        let sse_scale =
+            ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64);
+        let lambda = 0.20 * self.block_lambda();
+        let scan_order = &scan(tx, tx_type)[..eob];
+        let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
+        let ptype = usize::from(plane > 0);
+        let class = tx_class(tx_type);
+        let adj = usize::from(ADJUSTED_TX_SIZE[tx]);
+        let bwl = u32::from(TX_WIDTH_LOG2[adj]);
+        let txh = 1usize << TX_HEIGHT_LOG2[adj];
+        let txw = 1usize << bwl;
+        let stride = txw + 4;
+        self.rdoq_coded[..stride * (txh + 4)].fill(0);
+
+        let all_zero_ctx = self.all_zero_ctx(plane, tx, start_x >> 2, start_y >> 2);
+        let skip_bits_0 = sym_bits(&self.cdf.txb_skip[tx_ctx][all_zero_ctx], 0);
+        let skip_bits_1 = sym_bits(&self.cdf.txb_skip[tx_ctx][all_zero_ctx], 1);
+        let tx_type_bits = if plane == 0 {
+            self.tx_type_bits(tx, tx_type)
+        } else {
+            0.0
+        };
+        let dc_ctx = self.dc_sign_ctx(plane, tx, start_x >> 2, start_y >> 2);
+        let multisize = u32::from(TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5)) - 4;
+        let eob_pt_ctx = usize::from(class != TX_CLASS_2D);
+        let eob_pt_cdf: &[u16] = match multisize {
+            0 => &self.cdf.eob_pt_16[ptype][eob_pt_ctx],
+            1 => &self.cdf.eob_pt_32[ptype][eob_pt_ctx],
+            2 => &self.cdf.eob_pt_64[ptype][eob_pt_ctx],
+            3 => &self.cdf.eob_pt_128[ptype][eob_pt_ctx],
+            4 => &self.cdf.eob_pt_256[ptype][eob_pt_ctx],
+            5 => &self.cdf.eob_pt_512[ptype],
+            _ => &self.cdf.eob_pt_1024[ptype],
+        };
+        let area = txh * txw;
+        let br_tx_ctx = tx_ctx.min(3);
+
+        let mut total_d_zero = 0.0f64;
+        for (i, &pos) in scan_order.iter().enumerate().rev() {
+            let p = usize::from(pos);
+            let (row, col) = (p >> bwl, p & (txw - 1));
+            let c_raw = self.coeff_buf[p];
+            let c_abs = f64::from(c_raw.unsigned_abs()) * (1.0 / 16.0);
+            let d0 = sse_scale * c_abs * c_abs;
+            self.rdoq_d_zero[i] = d0;
+            total_d_zero += d0;
+
+            let (close, far, first) = match class {
+                TX_CLASS_2D => (
+                    [(0, 1), (1, 0), (1, 1)],
+                    [(0, 2), (2, 0)],
+                    row < 2 && col < 2,
+                ),
+                TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)], col == 0),
+                _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)], row == 0),
+            };
+            let at = |r: usize, c: usize| u32::from(self.rdoq_coded[(row + r) * stride + col + c]);
+            let mag_base: u32 = close
+                .iter()
+                .chain(&far)
+                .map(|&(r, c)| at(r, c).min(3))
+                .sum();
+            let base_ctx_off = ((mag_base + 1) >> 1).min(4) as usize;
+            let base_ctx = match class {
+                TX_CLASS_2D if p == 0 => 0,
+                TX_CLASS_2D => {
+                    base_ctx_off + usize::from(COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)])
+                }
+                TX_CLASS_HORIZ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
+                _ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
+            };
+            let base_cdf = &self.cdf.coeff_base[tx_ctx][ptype][base_ctx];
+
+            let l_init = self.dequant_buf[p].unsigned_abs();
+            if l_init == 0 {
+                self.rdoq_rd_kept[i] = d0 + lambda * sym_bits(base_cdf, 0);
+                self.rdoq_eob_diff[i] = 0.0;
+                continue;
+            }
+
+            let q = if p == 0 { dc_q } else { ac_q };
+            let mag_br: u32 = close.iter().map(|&(r, c)| at(r, c)).sum();
+            let mag_br = ((mag_br + 1) >> 1).min(6) as usize;
+            let br_ctx = match (p, first) {
+                (0, _) => mag_br,
+                (_, true) => mag_br + 7,
+                _ => mag_br + 14,
+            };
+            let br_cdf = &self.cdf.coeff_br[br_tx_ctx][ptype][br_ctx];
+            let sign_bits = if p == 0 {
+                sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
+            } else {
+                1.0
+            };
+
+            let (cands, n_cands): ([u32; 3], usize) = if l_init == 1 {
+                ([0, 1, 0], 2)
+            } else if l_init == 2 {
+                ([0, 1, 2], 3)
+            } else {
+                ([l_init - 1, l_init, 0], 2)
+            };
+
+            let mut best_rd = f64::INFINITY;
+            let mut best_l = l_init;
+            let mut best_base_bits = 0.0f64;
+            for &cand in &cands[..n_cands] {
+                let base_bits = sym_bits(base_cdf, cand.min(3) as usize);
+                let (d, r) = if cand == 0 {
+                    (d0, base_bits)
+                } else {
+                    let deq = f64::from((cand.wrapping_mul(q) & 0xFF_FFFF) >> shift);
+                    let diff = c_abs - deq;
+                    let d = sse_scale * diff * diff;
+                    let mut br_bits = 0.0f64;
+                    let capped = cand.min(15);
+                    if capped > 2 {
+                        let mut rest = capped - 3;
+                        for _ in 0..4 {
+                            let br = rest.min(3);
+                            br_bits += sym_bits(br_cdf, br as usize);
+                            rest -= br;
+                            if br < 3 {
+                                break;
+                            }
+                        }
+                    }
+                    if cand > 14 {
+                        let x = cand - 14;
+                        let length = 32 - x.leading_zeros();
+                        br_bits += f64::from(2 * length - 1);
+                    }
+                    (d, base_bits + sign_bits + br_bits)
+                };
+                let rd = d + lambda * r;
+                if rd < best_rd {
+                    best_rd = rd;
+                    best_l = cand;
+                    best_base_bits = base_bits;
+                }
+            }
+
+            self.rdoq_rd_kept[i] = best_rd;
+            self.dequant_buf[p] = if best_l == 0 {
+                0
+            } else if c_raw < 0 {
+                -(best_l as i32)
+            } else {
+                best_l as i32
+            };
+            self.rdoq_coded[row * stride + col] = best_l.min(15) as u8;
+            if best_l > 0 {
+                let eob_ctx = if i == 0 {
+                    0
+                } else if i <= area / 8 {
+                    1
+                } else if i <= area / 4 {
+                    2
+                } else {
+                    3
+                };
+                let eob_base = sym_bits(
+                    &self.cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx],
+                    best_l.min(3) as usize - 1,
+                );
+                self.rdoq_eob_diff[i] = eob_base - best_base_bits;
+            } else {
+                self.rdoq_eob_diff[i] = 0.0;
+            }
+        }
+
+        let mut best_rd = total_d_zero + lambda * skip_bits_1;
+        let mut best_eob = 0usize;
+        let mut prefix_rd = 0.0f64;
+        let mut prefix_d0 = 0.0f64;
+        for (k, &pos) in scan_order.iter().enumerate() {
+            prefix_rd += self.rdoq_rd_kept[k];
+            prefix_d0 += self.rdoq_d_zero[k];
+            if self.dequant_buf[usize::from(pos)] != 0 {
+                let cand_eob = k + 1;
+                let eob_pt = if cand_eob <= 2 {
+                    cand_eob
+                } else {
+                    (cand_eob - 1).ilog2() as usize + 2
+                };
+                let mut eob_bits = skip_bits_0
+                    + tx_type_bits
+                    + sym_bits(eob_pt_cdf, eob_pt - 1)
+                    + self.rdoq_eob_diff[k];
+                if eob_pt >= 3 {
+                    let extra = cand_eob - ((1 << (eob_pt - 2)) + 1);
+                    eob_bits += sym_bits(
+                        &self.cdf.eob_extra[tx_ctx][ptype][eob_pt - 3],
+                        (extra >> (eob_pt - 3)) & 1,
+                    );
+                    eob_bits += (eob_pt - 3) as f64;
+                }
+                let cand_rd = prefix_rd + (total_d_zero - prefix_d0) + lambda * eob_bits;
+                if cand_rd < best_rd {
+                    best_rd = cand_rd;
+                    best_eob = cand_eob;
+                }
+            }
+        }
+        for &pos in &scan_order[best_eob..] {
+            self.dequant_buf[usize::from(pos)] = 0;
+        }
+        best_eob
+    }
+
     fn estimate_txb_bits(&self, t: &TxBlock) -> f64 {
         let tx = t.tx;
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
@@ -3533,54 +3870,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             return bits;
         }
         if t.plane == 0 && self.f.base_q_idx > 0 {
-            let set = self.tx_set(tx);
-            if set > 0 {
-                let sqr = usize::from(TX_SIZE_SQR[tx]);
-                if self.b.is_inter {
-                    match set {
-                        1 => {
-                            let s = TX_TYPE_INTER_INV_SET1
-                                .iter()
-                                .position(|&tt| tt == t.tx_type)
-                                .unwrap_or(0);
-                            bits += sym_bits(&self.cdf.inter_tx_type_set1[sqr], s);
-                        }
-                        2 => {
-                            let s = TX_TYPE_INTER_INV_SET2
-                                .iter()
-                                .position(|&tt| tt == t.tx_type)
-                                .unwrap_or(0);
-                            bits += sym_bits(&self.cdf.inter_tx_type_set2, s);
-                        }
-                        _ => {
-                            let s = TX_TYPE_INTER_INV_SET3
-                                .iter()
-                                .position(|&tt| tt == t.tx_type)
-                                .unwrap_or(0);
-                            bits += sym_bits(&self.cdf.inter_tx_type_set3[sqr], s);
-                        }
-                    }
-                } else {
-                    let dir = match self.b.filter_intra_mode {
-                        Some(m) => FILTER_INTRA_MODE_TO_INTRA_DIR[usize::from(m)],
-                        None => self.b.y_mode,
-                    };
-                    let dir = usize::from(dir);
-                    if set == 1 {
-                        let s = TX_TYPE_INTRA_INV_SET1
-                            .iter()
-                            .position(|&tt| tt == t.tx_type)
-                            .unwrap_or(0);
-                        bits += sym_bits(&self.cdf.intra_tx_type_set1[sqr][dir], s);
-                    } else {
-                        let s = TX_TYPE_INTRA_INV_SET2
-                            .iter()
-                            .position(|&tt| tt == t.tx_type)
-                            .unwrap_or(0);
-                        bits += sym_bits(&self.cdf.intra_tx_type_set2[sqr][dir], s);
-                    }
-                }
-            }
+            bits += self.tx_type_bits(tx, t.tx_type);
         }
         let scan_order = &scan(tx, t.tx_type)[..t.eob];
         bits += 2.0
@@ -4019,7 +4309,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
         }
-        let eob = if !any_nz {
+        let mut eob = if !any_nz {
             0
         } else {
             scan_order
@@ -4027,6 +4317,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 .rposition(|&pos| dequant_buf[usize::from(pos)] != 0)
                 .map_or(0, |i| i + 1)
         };
+        if (self.f.speed == SpeedPreset::Slow && eob > 1)
+            || (self.f.speed == SpeedPreset::Medium && eob >= 4)
+        {
+            eob = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, dc_q, ac_q, shift, eob);
+        }
         let levels = if eob == 0 {
             Vec::new()
         } else {
@@ -4035,7 +4330,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 .map(|&p| usize::from(p))
                 .max()
                 .unwrap_or(0);
-            dequant_buf[..=max_pos].to_vec()
+            self.dequant_buf[..=max_pos].to_vec()
         };
         TxBlock {
             plane,
