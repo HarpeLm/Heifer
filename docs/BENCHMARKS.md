@@ -127,9 +127,9 @@ Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG 
 
 | Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer-av1-dec` (raw YUV) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `photo` | 265 KB | 24 ms | 234 ms | 9 ms | 9 ms | 9 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
+| `photo` | 265 KB | 24 ms | 234 ms | 9 ms | 8 ms | 9 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
 | `graphics` | 40 KB | 9 ms | 28 ms | 5 ms | 3 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
-| `photo12` | 757 KB | 98 ms | 1085 ms | 22 ms | 34 ms | 38 ms | 55 ms | 45.4 dB | 45.4 dB | 45.4 dB |
+| `photo12` | 757 KB | 97 ms | 1064 ms | 21 ms | 33 ms | 34 ms | 55 ms | 45.4 dB | 45.4 dB | 45.4 dB |
 
 ### Still AVIF encoding (`photo.png`)
 
@@ -137,15 +137,15 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 | Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |
 |---|---|---|---|
-| `heifer-medium` | reference | reference | 172 ms |
-| `heifer-fast` | +5.4% | +7.3% | 89 ms |
-| `avifenc (aom s6)` | -7.5% | -18.0% | 107 ms |
-| `svt-av1 (p6, ivf)` | -18.8% | -2.5% | 130 ms |
+| `heifer-medium` | reference | reference | 169 ms |
+| `heifer-fast` | +5.8% | +7.4% | 88 ms |
+| `avifenc (aom s6)` | -6.9% | -17.8% | 104 ms |
+| `svt-av1 (p6, ivf)` | -17.9% | -2.2% | 126 ms |
 
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
 |---|---|---|---|---|
-| `heifer (medium, q=60)` | 12.2 KB | 133 ms | 33 ms | 41.2 dB |
-| `heifer (medium, q=85)` | 22.7 KB | 144 ms | 33 ms | 46.0 dB |
-| `avifenc (aom s6, q=60)` | 18.9 KB | 316 ms | 64 ms | 46.1 dB |
+| `heifer (medium, q=60)` | 12.2 KB | 132 ms | 32 ms | 41.2 dB |
+| `heifer (medium, q=85)` | 22.7 KB | 142 ms | 32 ms | 46.0 dB |
+| `avifenc (aom s6, q=60)` | 18.9 KB | 317 ms | 64 ms | 46.1 dB |
