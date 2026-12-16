@@ -385,10 +385,15 @@ def bench_avif(images, threads):
             if os.path.exists(ad_png):
                 avifdec_psnr = rgb_psnr(src, ad_png)
         dav1d_ms = None
-        if tools["dav1d"]:
-            ivf = os.path.join(out, f"{name}_ref.ivf")
-            if run(["ffmpeg", "-loglevel", "error", "-y", "-i", avif, "-c:v", "copy", "-f", "ivf", ivf]).returncode == 0:
+        heifer_yuv_ms = None
+        ivf = os.path.join(out, f"{name}_ref.ivf")
+        if run(["ffmpeg", "-loglevel", "error", "-y", "-i", avif, "-c:v", "copy", "-f", "ivf", ivf]).returncode == 0:
+            if tools["dav1d"]:
                 dav1d_ms = median_time(["dav1d", "-i", ivf, "-o", "/dev/null", "--threads", str(threads), "-q"])
+            out_yuv = run([HARNESS, "av1-yuv", ivf, str(threads), "15"], env=dict(os.environ, RAYON_NUM_THREADS=str(threads))).stdout
+            m = re.search(r"median\s+([0-9.]+)\s+ms", out_yuv)
+            if m:
+                heifer_yuv_ms = float(m.group(1))
         heifer_psnr = rgb_psnr(src, heifer_png) if os.path.exists(heifer_png) else None
         # In-process decode to RGBA (no PNG), heifer against imgalifier-avif (vendored rav1d).
         lib = {}
@@ -408,13 +413,14 @@ def bench_avif(images, threads):
             lib[parts[0]] = {"ms": float(parts[1]),
                              "psnr": psnr(px.reshape(h, w, 4)[:, :, :3], ref.reshape(h, w, 3)) if ok else None}
         print(f"avif decode {name:10} heifer {fmt_ms(heifer_ms)}, avifdec {fmt_ms(avifdec_ms)}, dav1d {fmt_ms(dav1d_ms)}, "
-              f"in-process heifer {lib.get('heifer8')}, imgalifier {lib.get('imgalifier-avif')}")
+              f"heifer-av1-dec(yuv) {fmt_ms(heifer_yuv_ms)}, in-process heifer {lib.get('heifer8')}, imgalifier {lib.get('imgalifier-avif')}")
         decode_rows.append({
             "label": name,
             "size": os.path.getsize(avif),
             "heifer_ms": heifer_ms,
             "avifdec_ms": avifdec_ms,
             "dav1d_ms": dav1d_ms,
+            "heifer_yuv_ms": heifer_yuv_ms,
             "heifer_psnr": heifer_psnr,
             "avifdec_psnr": avifdec_psnr,
             "heifer_lib_ms": lib.get("heifer8", {}).get("ms"),
@@ -714,14 +720,14 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
         if av:
             L.append("Tools detected: " + ", ".join(f"`{k}` {v}" for k, v in av.items()) + ".\n")
         L.append("### Still AVIF decoding\n")
-        L.append("Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` decodes the raw AV1 IVF stream to `/dev/null`. "
+        L.append("Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` and `heifer-av1-dec` (raw YUV) decode the raw AV1 IVF stream without PNG or RGBA conversion. "
                  "In-process columns decode to RGBA in memory, without PNG (median of 5 runs, all cores); `imgalifier-avif` wraps a vendored copy of rav1d.\n")
-        L.append("| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer-av1-dec` (raw YUV) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for r in avif["decode"]:
             ps = lambda p: f"{p:.1f} dB" if p is not None else "—"
             L.append(f"| `{r['label']}` | {r['size'] / 1000:.0f} KB | {fmt_ms(r['heifer_ms'])} | "
-                     f"{fmt_ms(r['avifdec_ms'])} | {fmt_ms(r['dav1d_ms'])} | {fmt_ms(r.get('heifer_lib_ms'))} | "
+                     f"{fmt_ms(r['avifdec_ms'])} | {fmt_ms(r['dav1d_ms'])} | {fmt_ms(r.get('heifer_yuv_ms'))} | {fmt_ms(r.get('heifer_lib_ms'))} | "
                      f"{fmt_ms(r.get('imgalifier_ms'))} | {ps(r['heifer_psnr'])} | {ps(r['avifdec_psnr'])} | "
                      f"{ps(r.get('imgalifier_psnr'))} |")
         L.append("")
