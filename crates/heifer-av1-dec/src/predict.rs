@@ -239,61 +239,107 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     let (x, y) = (b.x, b.y);
     let base_value = 1i32 << (b.bit_depth - 1);
 
-    // Direct sample-domain fast paths for V_PRED and H_PRED (angle_delta == 0):
-    // neither reads the perpendicular edge, runs edge_filter/upsample, nor needs i32 scratch.
-    if b.filter_intra_mode.is_none() && b.angle_delta == 0 {
-        if b.mode == 1 {
-            let mut row = [S::from_i32(0); 64];
-            let dst = &mut row[..w];
-            match (b.have_above, b.have_left) {
-                (false, true) => dst.fill(S::from_i32(plane.at(x - 1, y))),
-                (false, false) => dst.fill(S::from_i32(base_value - 1)),
-                _ => {
-                    let n = w.min(b.max_x + 1 - x);
-                    let src = &plane.data[plane.idx(x, y - 1)..][..n];
-                    dst[..n].copy_from_slice(src);
-                    if n < w {
-                        dst[n..].fill(src[n - 1]);
-                    }
+    // Direct sample-domain fast paths for DC_PRED, V_PRED, and H_PRED (angle_delta == 0):
+    // neither reads the perpendicular/extended edge, runs edge_filter/upsample, nor needs i32 scratch.
+    if b.filter_intra_mode.is_none() {
+        if b.mode == DC_PRED {
+            let max = (1i32 << b.bit_depth) - 1;
+            let above_sum = if b.have_above {
+                let n = w.min(b.max_x + 1 - x);
+                let row = &plane.data[plane.idx(x, y - 1)..][..n];
+                let mut s: i32 = row.iter().map(|v| v.to_i32()).sum();
+                if n < w {
+                    s += (w - n) as i32 * row[n - 1].to_i32();
                 }
-            }
+                s
+            } else {
+                0
+            };
+            let left_sum = if b.have_left {
+                let n = h.min(b.max_y + 1 - y);
+                let mut s = 0i32;
+                let mut last = 0i32;
+                for v in plane.data[plane.idx(x - 1, y)..]
+                    .iter()
+                    .step_by(plane.stride)
+                    .take(n)
+                {
+                    last = v.to_i32();
+                    s += last;
+                }
+                if n < h {
+                    s += (h - n) as i32 * last;
+                }
+                s
+            } else {
+                0
+            };
+            let avg = S::from_i32(match (b.have_left, b.have_above) {
+                (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
+                (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
+                (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
+                (false, false) => base_value,
+            });
             for i in 0..h {
                 let start = plane.idx(x, y + i);
-                plane.data[start..][..w].copy_from_slice(dst);
+                plane.data[start..][..w].fill(avg);
             }
             return;
         }
-        if b.mode == 2 {
-            match (b.have_left, b.have_above) {
-                (false, true) => {
-                    let v = S::from_i32(plane.at(x, y - 1));
-                    for i in 0..h {
-                        let start = plane.idx(x, y + i);
-                        plane.data[start..][..w].fill(v);
+        if b.angle_delta == 0 {
+            if b.mode == 1 {
+                let mut row = [S::from_i32(0); 64];
+                let dst = &mut row[..w];
+                match (b.have_above, b.have_left) {
+                    (false, true) => dst.fill(S::from_i32(plane.at(x - 1, y))),
+                    (false, false) => dst.fill(S::from_i32(base_value - 1)),
+                    _ => {
+                        let n = w.min(b.max_x + 1 - x);
+                        let src = &plane.data[plane.idx(x, y - 1)..][..n];
+                        dst[..n].copy_from_slice(src);
+                        if n < w {
+                            dst[n..].fill(src[n - 1]);
+                        }
                     }
                 }
-                (false, false) => {
-                    let v = S::from_i32(base_value + 1);
-                    for i in 0..h {
-                        let start = plane.idx(x, y + i);
-                        plane.data[start..][..w].fill(v);
-                    }
+                for i in 0..h {
+                    let start = plane.idx(x, y + i);
+                    plane.data[start..][..w].copy_from_slice(dst);
                 }
-                _ => {
-                    let n = h.min(b.max_y + 1 - y);
-                    let last_val = plane.data[plane.idx(x - 1, y + n - 1)];
-                    for i in 0..n {
-                        let v = plane.data[plane.idx(x - 1, y + i)];
-                        let start = plane.idx(x, y + i);
-                        plane.data[start..][..w].fill(v);
-                    }
-                    for i in n..h {
-                        let start = plane.idx(x, y + i);
-                        plane.data[start..][..w].fill(last_val);
-                    }
-                }
+                return;
             }
-            return;
+            if b.mode == 2 {
+                match (b.have_left, b.have_above) {
+                    (false, true) => {
+                        let v = S::from_i32(plane.at(x, y - 1));
+                        for i in 0..h {
+                            let start = plane.idx(x, y + i);
+                            plane.data[start..][..w].fill(v);
+                        }
+                    }
+                    (false, false) => {
+                        let v = S::from_i32(base_value + 1);
+                        for i in 0..h {
+                            let start = plane.idx(x, y + i);
+                            plane.data[start..][..w].fill(v);
+                        }
+                    }
+                    _ => {
+                        let n = h.min(b.max_y + 1 - y);
+                        let last_val = plane.data[plane.idx(x - 1, y + n - 1)];
+                        for i in 0..n {
+                            let v = plane.data[plane.idx(x - 1, y + i)];
+                            let start = plane.idx(x, y + i);
+                            plane.data[start..][..w].fill(v);
+                        }
+                        for i in n..h {
+                            let start = plane.idx(x, y + i);
+                            plane.data[start..][..w].fill(last_val);
+                        }
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -331,21 +377,6 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     left[OFF - 1] = corner;
 
     let max = (1i32 << b.bit_depth) - 1;
-    if b.filter_intra_mode.is_none() && !is_directional(b.mode) && b.mode == DC_PRED {
-        let left_sum: i32 = left[OFF..OFF + h].iter().sum();
-        let above_sum: i32 = above[OFF..OFF + w].iter().sum();
-        let avg = S::from_i32(match (b.have_left, b.have_above) {
-            (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
-            (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
-            (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
-            (false, false) => base_value,
-        });
-        for i in 0..h {
-            let start = plane.idx(x, y + i);
-            plane.data[start..][..w].fill(avg);
-        }
-        return;
-    }
     let pred = &mut pred[..w * h];
     if let Some(mode) = b.filter_intra_mode {
         recursive(pred, above, left, w, h, usize::from(mode), max);
