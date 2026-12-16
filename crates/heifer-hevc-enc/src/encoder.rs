@@ -785,29 +785,29 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
     }
 }
 
-/// Variance-based adaptive quantization (x264/x265 VAQ style): computes per-CTU target QPs by
+/// Variance-based adaptive quantization (x264/x265 VAQ style): computes per-QG target QPs by
 /// lowering QP on smooth 16×16 blocks and raising it on busy high-variance blocks.
-fn ctu_aq_qps(
+fn aq_qps_grid(
     luma: &[u16],
     w: usize,
     h: usize,
     bit_depth: u8,
     slice_qp: i32,
-    ctbs_x: u32,
-    ctbs_y: u32,
+    qg_size: usize,
+    (qgs_x, qgs_y): (usize, usize),
 ) -> Vec<i32> {
     let shift = bit_depth.saturating_sub(8);
-    let n_ctus = (ctbs_x * ctbs_y) as usize;
-    let mut energies = vec![0.0f64; n_ctus];
+    let n_qgs = qgs_x * qgs_y;
+    let mut energies = vec![0.0f64; n_qgs];
     let mut total_energy = 0.0f64;
     let mut active = 0usize;
-    for cy in 0..ctbs_y {
-        for cx in 0..ctbs_x {
-            let x0 = (cx as usize) * 64;
-            let y0 = (cy as usize) * 64;
-            let x1 = (x0 + 64).min(w);
-            let y1 = (y0 + 64).min(h);
-            let mut ctu_sum = 0.0f64;
+    for qy in 0..qgs_y {
+        for qx in 0..qgs_x {
+            let x0 = qx * qg_size;
+            let y0 = qy * qg_size;
+            let x1 = (x0 + qg_size).min(w);
+            let y1 = (y0 + qg_size).min(h);
+            let mut qg_sum = 0.0f64;
             let mut sub_count = 0usize;
             for sy in (y0..y1).step_by(16) {
                 let sy1 = (sy + 16).min(y1);
@@ -827,14 +827,14 @@ fn ctu_aq_qps(
                     }
                     if n > 0 {
                         let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
-                        ctu_sum += (var + 1.0).ln();
+                        qg_sum += (var + 1.0).ln();
                         sub_count += 1;
                     }
                 }
             }
             if sub_count > 0 {
-                let e = ctu_sum / (sub_count as f64);
-                energies[(cy * ctbs_x + cx) as usize] = e;
+                let e = qg_sum / (sub_count as f64);
+                energies[qy * qgs_x + qx] = e;
                 total_energy += e;
                 active += 1;
             }
@@ -848,8 +848,8 @@ fn ctu_aq_qps(
     energies
         .into_iter()
         .map(|e| {
-            let delta = (1.2 * (e - avg)).round() as i32;
-            (slice_qp + delta.clamp(0, 0)).clamp(0, 51)
+            let delta = (0.8 * (e - avg)).round() as i32;
+            (slice_qp + delta.clamp(-5, 5)).clamp(0, 51)
         })
         .collect()
 }
@@ -1065,31 +1065,27 @@ pub(crate) fn encode_kind(
     let ctb = 1u32 << LOG2_CTB;
     let (ctbs_x, ctbs_y) = (pw.div_ceil(ctb), ph.div_ceil(ctb));
     // Decide each 64×64 CTU with estimated rates, keeping the bins of its chosen coding.
-    let ctu_qps = (!options.lossless && ctbs_x * ctbs_y > 1).then(|| {
-        ctu_aq_qps(
+    let log2_min_qg = LOG2_CTB - crate::params::DIFF_CU_QP_DELTA_DEPTH;
+    let qg_size = 1usize << log2_min_qg;
+    let qgs_x = (pw as usize).div_ceil(qg_size);
+    let qgs_y = (ph as usize).div_ceil(qg_size);
+    if !options.lossless && ctbs_x * ctbs_y > 1 {
+        let qps = aq_qps_grid(
             planes.y,
             w,
             h,
             planes.bit_depth,
             enc.slice_qp,
-            ctbs_x,
-            ctbs_y,
-        )
-    });
+            qg_size,
+            (qgs_x, qgs_y),
+        );
+        enc.aq_qps = Some((qps, qgs_x));
+    }
     let mut blocks = Vec::with_capacity((ctbs_x * ctbs_y) as usize);
     for cy in 0..ctbs_y {
         for cx in 0..ctbs_x {
-            let idx = (cy * ctbs_x + cx) as usize;
-            if let Some(qps) = &ctu_qps {
-                enc.set_ctu_qp(qps[idx]);
-            }
             enc.cu_qp_delta_coded = false;
             enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
-            if enc.cu_qp_delta_coded {
-                enc.last_qp_y = enc.qp;
-            } else if enc.qp != enc.last_qp_y {
-                enc.recon.set_qp_y(cx * ctb, cy * ctb, ctb, enc.last_qp_y);
-            }
             blocks.push(enc.log.take());
         }
     }
@@ -1286,6 +1282,9 @@ struct Snapshot {
     /// Whether the block was coded when the snapshot was taken.
     coded: bool,
     cu_qp_delta_coded: bool,
+    last_qp_y: i32,
+    qp_pred: i32,
+    qp: i32,
     log: LogPoint,
     ctx: Contexts,
     /// Reconstructed samples of the block, per component.
@@ -1322,7 +1321,10 @@ struct Encoder<'a> {
     height: u32,
     slice_qp: i32,
     last_qp_y: i32,
+    qp_pred: i32,
     cu_qp_delta_coded: bool,
+    aq_qps: Option<(Vec<i32>, usize)>,
+    cu_qp_map: Vec<i8>,
     /// `QpY`, and the quantization parameters `Qp′Y` and `Qp′C` (with `QpBdOffset`).
     qp: i32,
     qp_luma: i32,
@@ -1463,7 +1465,10 @@ impl<'a> Encoder<'a> {
             height: params.height,
             slice_qp: qp,
             last_qp_y: qp,
+            qp_pred: qp,
             cu_qp_delta_coded: false,
+            aq_qps: None,
+            cu_qp_map: vec![qp as i8; grid_w * (ph / 4)],
             qp,
             qp_luma,
             qp_c: qp_c_eff,
@@ -1529,14 +1534,18 @@ impl<'a> Encoder<'a> {
         let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
         let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
+        let lambda =
+            0.57 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
         self.qp = qp;
         self.qp_luma = qp_luma;
         self.qp_c = qp_c_eff;
+        self.lambda = lambda;
+        self.sqrt_lambda = lambda.sqrt();
         self.step2_luma = step2_luma;
         self.step2_chroma = step2_chroma;
-        self.sdh_rate = (3.0 * self.lambda / step2_luma) as f32;
-        self.rdoq_lambda_luma = (0.75 * self.lambda / step2_luma) as f32;
-        self.rdoq_lambda_chroma = (self.lambda / chroma_w / step2_chroma) as f32;
+        self.sdh_rate = (3.0 * lambda / step2_luma) as f32;
+        self.rdoq_lambda_luma = (0.75 * lambda / step2_luma) as f32;
+        self.rdoq_lambda_chroma = (lambda / chroma_w / step2_chroma) as f32;
     }
 
     fn maybe_write_cu_qp_delta(&mut self) {
@@ -1544,7 +1553,7 @@ impl<'a> Encoder<'a> {
             return;
         }
         self.cu_qp_delta_coded = true;
-        let delta = self.qp - self.last_qp_y;
+        let delta = self.qp - self.qp_pred;
         let abs = delta.unsigned_abs();
         let prefix = abs.min(5);
         for i in 0..prefix {
@@ -1662,6 +1671,9 @@ impl<'a> Encoder<'a> {
         Snapshot {
             coded,
             cu_qp_delta_coded: self.cu_qp_delta_coded,
+            last_qp_y: self.last_qp_y,
+            qp_pred: self.qp_pred,
+            qp: self.qp,
             log,
             ctx: self.ctx,
             samples,
@@ -1682,6 +1694,9 @@ impl<'a> Encoder<'a> {
         // Intra prediction must see the block as the decoder will: coded or not yet.
         self.recon.set_reconstructed(x0, y0, size, size, s.coded);
         self.cu_qp_delta_coded = s.cu_qp_delta_coded;
+        self.last_qp_y = s.last_qp_y;
+        self.qp_pred = s.qp_pred;
+        self.set_ctu_qp(s.qp);
         self.log.restore(&s.log);
         self.ctx = s.ctx;
         self.recon.restore_edges(x0, y0, size, size, &s.edges);
@@ -2557,9 +2572,91 @@ impl<'a> Encoder<'a> {
         sse
     }
 
+    #[inline]
+    fn cu_qp_at(&self, x: u32, y: u32) -> i8 {
+        self.cu_qp_map[self.grid(x, y)]
+    }
+
+    #[inline]
+    fn set_cu_qp_map(&mut self, x0: u32, y0: u32, size: u32, qp: i8) {
+        let x_end = (x0 + size).min(self.width);
+        let y_end = (y0 + size).min(self.height);
+        for y in (y0..y_end).step_by(4) {
+            let row = (y as usize / 4) * self.grid_w;
+            for x in (x0..x_end).step_by(4) {
+                self.cu_qp_map[row + x as usize / 4] = qp;
+            }
+        }
+    }
+
+    fn enter_qg(&mut self, x0: u32, y0: u32, log2_size: u8) {
+        let log2_min_qg = LOG2_CTB - crate::params::DIFF_CU_QP_DELTA_DEPTH;
+        if self.lossless || log2_size < log2_min_qg {
+            return;
+        }
+        self.cu_qp_delta_coded = false;
+        let prev = self.last_qp_y;
+        let ctb_mask = !((1u32 << LOG2_CTB) - 1);
+        let qp_a = if x0 > 0 && ((x0 - 1) & ctb_mask) == (x0 & ctb_mask) {
+            i32::from(self.cu_qp_at(x0 - 1, y0))
+        } else {
+            prev
+        };
+        let qp_b = if y0 > 0 && ((y0 - 1) & ctb_mask) == (y0 & ctb_mask) {
+            i32::from(self.cu_qp_at(x0, y0 - 1))
+        } else {
+            prev
+        };
+        self.qp_pred = (qp_a + qp_b + 1) >> 1;
+        if let Some((qps, qgs_x)) = &self.aq_qps {
+            let qx = (x0 as usize) >> log2_min_qg;
+            let qy = (y0 as usize) >> log2_min_qg;
+            let target = if log2_size == log2_min_qg {
+                qps[qy * *qgs_x + qx]
+            } else {
+                let span = 1usize << (log2_size - log2_min_qg);
+                let qgs_y = qps.len() / *qgs_x;
+                let mut sum = 0i32;
+                let mut cnt = 0i32;
+                for dy in 0..span {
+                    if qy + dy >= qgs_y {
+                        break;
+                    }
+                    for dx in 0..span {
+                        if qx + dx >= *qgs_x {
+                            break;
+                        }
+                        sum += qps[(qy + dy) * *qgs_x + (qx + dx)];
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    (sum + cnt / 2) / cnt
+                } else {
+                    self.slice_qp
+                }
+            };
+            self.set_ctu_qp(target);
+        }
+    }
+
+    fn finish_leaf_qp(&mut self, x0: u32, y0: u32, size: u32) {
+        let actual_qp = if self.lossless || self.cu_qp_delta_coded {
+            self.qp
+        } else {
+            self.qp_pred
+        };
+        self.last_qp_y = actual_qp;
+        self.set_cu_qp_map(x0, y0, size, actual_qp as i8);
+        if actual_qp != self.qp {
+            self.recon.set_qp_y(x0, y0, size, actual_qp);
+        }
+    }
+
     /// `coding_quadtree()`: chooses and encodes the coding tree of a block. Returns its
     /// distortion (sum of squared errors).
     fn quadtree(&mut self, x0: u32, y0: u32, log2_size: u8, depth: u8) -> f64 {
+        self.enter_qg(x0, y0, log2_size);
         let size = 1u32 << log2_size;
         let half = size / 2;
         let children = [(0, 0), (half, 0), (0, half), (half, half)];
@@ -2574,7 +2671,9 @@ impl<'a> Encoder<'a> {
             return d;
         }
         if log2_size == LOG2_MIN_CB {
-            return self.coding_unit(x0, y0, log2_size, depth).0;
+            let d = self.coding_unit(x0, y0, log2_size, depth).0;
+            self.finish_leaf_qp(x0, y0, size);
+            return d;
         }
 
         // Very detailed 32×32 blocks are split without trying them whole: the whole block
@@ -2610,12 +2709,14 @@ impl<'a> Encoder<'a> {
         }
         // The whole block first: when it needs no residual, smaller blocks cannot do better.
         let start_bits = self.log.bit_count();
+        let outer_lambda = self.lambda;
         let start = self.snapshot(x0, y0, size, false, self.log.checkpoint());
         self.split_cu_flag(x0, y0, depth, false);
         let (d_whole, residual) = self.coding_unit(x0, y0, log2_size, depth);
-        let j_whole = d_whole + self.lambda * (self.log.bit_count() - start_bits);
+        self.finish_leaf_qp(x0, y0, size);
+        let j_whole = d_whole + outer_lambda * (self.log.bit_count() - start_bits);
         // Blocks that cost little per pixel are smooth enough: splitting them almost never pays.
-        let per_pixel = j_whole / (self.lambda * f64::from(size * size));
+        let per_pixel = j_whole / (outer_lambda * f64::from(size * size));
         let split_thresh = match self.speed {
             SpeedPreset::Fast => split_threshold(log2_size) * 2.5,
             SpeedPreset::Medium => split_threshold(log2_size),
@@ -2635,9 +2736,11 @@ impl<'a> Encoder<'a> {
             .iter()
             .map(|&(dx, dy)| self.quadtree(x0 + dx, y0 + dy, log2_size - 1, depth + 1))
             .sum();
-        let j_split = d_split + self.lambda * (self.log.bit_count() - start_bits);
+        let j_split = d_split + outer_lambda * (self.log.bit_count() - start_bits);
         if j_whole <= j_split {
             self.restore(x0, y0, size, &whole);
+            self.set_cu_qp_map(x0, y0, size, whole.last_qp_y as i8);
+            self.recon.set_qp_y(x0, y0, size, whole.last_qp_y);
         }
         self.recycle(whole);
         if j_whole <= j_split { d_whole } else { d_split }
