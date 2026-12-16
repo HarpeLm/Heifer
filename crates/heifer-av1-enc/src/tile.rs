@@ -20,10 +20,11 @@ use heifer_av1_dec::spec_tables::{
     MCOL_SCAN_16X4, MCOL_SCAN_16X8, MCOL_SCAN_16X16, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, MODE_TO_TXFM,
     MROW_SCAN_4X4, MROW_SCAN_4X8, MROW_SCAN_4X16, MROW_SCAN_8X4, MROW_SCAN_8X8, MROW_SCAN_8X16,
     MROW_SCAN_16X4, MROW_SCAN_16X8, MROW_SCAN_16X16, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
-    PARTITION_SUBSIZE, SIZE_GROUP, SPLIT_TX_SIZE, SUBSAMPLED_SIZE, TRANSFORM_ROW_SHIFT, TX_HEIGHT,
-    TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_TYPE_IN_SET_INTER, TX_TYPE_IN_SET_INTRA,
-    TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3, TX_TYPE_INTRA_INV_SET1,
-    TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2,
+    PARTITION_SUBSIZE, QM_OFFSET, QUANTIZER_MATRIX, SIZE_GROUP, SPLIT_TX_SIZE, SUBSAMPLED_SIZE,
+    TRANSFORM_ROW_SHIFT, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP,
+    TX_TYPE_IN_SET_INTER, TX_TYPE_IN_SET_INTRA, TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2,
+    TX_TYPE_INTER_INV_SET3, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH,
+    TX_WIDTH_LOG2,
 };
 use heifer_av1_dec::transform::{DCT_DCT, IDTX, inverse_2d_into};
 
@@ -89,6 +90,7 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) num_planes: usize,
     pub(crate) bit_depth: u32,
     pub(crate) base_q_idx: u8,
+    pub(crate) qmatrix: Option<[u8; 2]>,
     pub(crate) seg_q_deltas: Option<[i8; 8]>,
     pub(crate) seg_map: Arc<[u8]>,
     pub(crate) seg_map_stride: usize,
@@ -419,6 +421,7 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     rdoq_d_zero: Box<[f64; 1024]>,
     rdoq_rd_kept: Box<[f64; 1024]>,
     rdoq_eob_diff: Box<[f64; 1024]>,
+    skip_rdoq: bool,
     pred_buf: Box<[S; 4096]>,
     snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
 }
@@ -851,6 +854,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             rdoq_d_zero: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             rdoq_rd_kept: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             rdoq_eob_diff: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
+            skip_rdoq: false,
             pred_buf: vec![S::ZERO; 4096]
                 .into_boxed_slice()
                 .try_into()
@@ -3493,6 +3497,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     }
                 };
                 let mut last_tried = DCT_DCT;
+                let prev_skip_rdoq = self.skip_rdoq;
+                if self.f.speed == SpeedPreset::Medium {
+                    self.skip_rdoq = true;
+                }
                 for &tx_type in rest {
                     let pl = &mut self.f.planes[plane];
                     for dy in 0..h {
@@ -3520,6 +3528,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         best_bits = bits;
                     }
                 }
+                self.skip_rdoq = prev_skip_rdoq;
                 if best_t.tx_type != last_tried {
                     let pl = &mut self.f.planes[plane];
                     for dy in 0..h {
@@ -3546,6 +3555,17 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.f.lf_tx_sizes[plane][start..start + step_x].fill(tx as u8);
         }
         Some((t, bits))
+    }
+
+    #[inline]
+    fn qm_slice(&self, plane: usize, tx: usize, tx_type: u8) -> Option<&'static [u8]> {
+        let levels = self.f.qmatrix?;
+        let p = usize::from(plane > 0);
+        let lvl = usize::from(levels[p]);
+        if self.f.base_q_idx == 0 || lvl >= 15 || tx_type >= IDTX {
+            return None;
+        }
+        Some(&QUANTIZER_MATRIX[lvl][p][usize::from(QM_OFFSET[tx])..])
     }
 
     #[inline]
@@ -3688,6 +3708,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let area = txh * txw;
         let br_tx_ctx = tx_ctx.min(3);
 
+        let qm = self.qm_slice(plane, tx, tx_type);
         let mut total_d_zero = 0.0f64;
         for (i, &pos) in scan_order.iter().enumerate().rev() {
             let p = usize::from(pos);
@@ -3731,7 +3752,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 continue;
             }
 
-            let q = if p == 0 { dc_q } else { ac_q };
+            let mut q = if p == 0 { dc_q } else { ac_q };
+            if let Some(m) = qm {
+                q = (q * u32::from(m[p]) + 16) >> 5;
+            }
             let mag_br: u32 = close.iter().map(|&(r, c)| at(r, c)).sum();
             let mag_br = ((mag_br + 1) >> 1).min(6) as usize;
             let br_ctx = match (p, first) {
@@ -4216,6 +4240,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let (tw, th) = (w.min(32), h.min(32));
         let (dc_q, ac_q, shift) = self.quantizer(tx);
+        let qm = self.qm_slice(plane, tx, tx_type);
         let src = &self.f.source[plane];
         let rec = &self.f.planes[plane];
         let residual = &mut self.resid_buf[..w * h];
@@ -4260,7 +4285,27 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let ac_q64 = u64::from(ac_q);
         let dc_dz = q_dz_mult * dc_q64;
         let ac_dz = q_dz_mult * ac_q64;
-        if self.f.bit_depth == 8 {
+        let q_step = |pos: usize, qm: Option<&[u8]>| -> u64 {
+            let base = if pos == 0 { dc_q } else { ac_q };
+            u64::from(match qm {
+                Some(m) => (base * u32::from(m[pos]) + 16) >> 5,
+                None => base,
+            })
+        };
+        if let Some(m) = qm {
+            for i in 0..coeff_len {
+                let c_q4 = coeffs[i];
+                let step = q_step(i, Some(m));
+                let dz = q_dz_mult * step;
+                let div = q_div_mult * step;
+                let abs_q4 = u64::from(c_q4.unsigned_abs());
+                let num = q_mult * (abs_q4 << shift) + dz;
+                let mag = (num / div).min(max_level as u64) as i32;
+                let l = if c_q4 < 0 { -mag } else { mag };
+                any_nz |= l != 0;
+                dequant_buf[i] = l;
+            }
+        } else if self.f.bit_depth == 8 {
             // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so both `num` and the 40-bit
             // reciprocal fit in `u32`, letting LLVM emit NEON `umull` (32x32->64) vector ops.
             let q_mult32 = q_mult as u32;
@@ -4317,8 +4362,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 .rposition(|&pos| dequant_buf[usize::from(pos)] != 0)
                 .map_or(0, |i| i + 1)
         };
-        if (self.f.speed == SpeedPreset::Slow && eob > 1)
-            || (self.f.speed == SpeedPreset::Medium && eob >= 4)
+        if !self.skip_rdoq
+            && ((self.f.speed == SpeedPreset::Slow && eob > 1)
+                || (self.f.speed == SpeedPreset::Medium && plane == 0 && eob >= 6))
         {
             eob = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, dc_q, ac_q, shift, eob);
         }
@@ -4352,10 +4398,22 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (tw, th) = (w.min(32), h.min(32));
         let max = (1 << bd) - 1;
         let (dc_q, ac_q, shift) = self.quantizer(tx);
+        let qm = self.qm_slice(t.plane, tx, t.tx_type);
         let limit = 1i32 << (7 + bd);
         let dequant = &mut self.dequant_buf[..tw * th];
         dequant[t.levels.len()..].fill(0);
-        if let Some((&l0, rest_l)) = t.levels.split_first() {
+        if let Some(m) = qm {
+            for (i, (&l, dst)) in t.levels.iter().zip(dequant.iter_mut()).enumerate() {
+                let base = if i == 0 { dc_q } else { ac_q };
+                let step = (base * u32::from(m[i]) + 16) >> 5;
+                let value = ((l.unsigned_abs().wrapping_mul(step) & 0xFF_FFFF) >> shift) as i32;
+                *dst = if l < 0 {
+                    (-value).max(-limit)
+                } else {
+                    value.min(limit - 1)
+                };
+            }
+        } else if let Some((&l0, rest_l)) = t.levels.split_first() {
             let v0 = ((l0.unsigned_abs().wrapping_mul(dc_q) & 0xFF_FFFF) >> shift) as i32;
             dequant[0] = if l0 < 0 {
                 (-v0).max(-limit)
