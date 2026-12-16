@@ -1392,6 +1392,13 @@ fn encode_internal_typed<S: Sample>(
         } else {
             (None, Arc::from([]), 0)
         };
+    let qmatrix = if !lossless && base_q_idx >= 80 && config.speed != SpeedPreset::Fast {
+        let qm_y = (13 - i32::from(base_q_idx - 80) / 15).clamp(5, 12) as u8;
+        let qm_uv = (qm_y + 2).min(14);
+        Some([qm_y, qm_uv])
+    } else {
+        None
+    };
     let mut f = FrameState {
         mi_rows,
         mi_cols,
@@ -1405,6 +1412,7 @@ fn encode_internal_typed<S: Sample>(
         num_planes: inputs.len(),
         bit_depth: u32::from(bit_depth),
         base_q_idx,
+        qmatrix,
         seg_q_deltas,
         seg_map: Arc::clone(&seg_map),
         seg_map_stride,
@@ -1499,6 +1507,7 @@ fn encode_internal_typed<S: Sample>(
                 num_planes,
                 bit_depth: u32::from(bit_depth),
                 base_q_idx,
+                qmatrix,
                 seg_q_deltas,
                 seg_map: Arc::clone(&seg_map),
                 seg_map_stride,
@@ -1713,6 +1722,7 @@ fn encode_internal_typed<S: Sample>(
         reference_select: plan.reference_select && is_inter_frame,
         skip_mode_present: skip_mode_frames.is_some(),
         base_q_idx,
+        qmatrix,
         seg_q_deltas,
         loop_filter: filter_res.loop_filter,
         loop_filter_sharpness: filter_res.loop_filter_sharpness,
