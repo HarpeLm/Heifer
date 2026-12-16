@@ -1393,7 +1393,7 @@ fn encode_internal_typed<S: Sample>(
             (None, Arc::from([]), 0)
         };
     let qmatrix = if !lossless && base_q_idx >= 80 && config.speed != SpeedPreset::Fast {
-        let qm_y = (13 - i32::from(base_q_idx - 80) / 15).clamp(5, 12) as u8;
+        let qm_y = (13 - i32::from(base_q_idx - 80) / 15).clamp(10, 12) as u8;
         let qm_uv = (qm_y + 2).min(14);
         Some([qm_y, qm_uv])
     } else {
