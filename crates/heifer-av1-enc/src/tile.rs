@@ -1314,7 +1314,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             SpeedPreset::Slow => BLOCK_4X4,
         };
         let allow_rect = self.f.speed == SpeedPreset::Slow
-            || (self.f.speed == SpeedPreset::Medium && bsize == BLOCK_16X16);
+            || (self.f.speed == SpeedPreset::Medium
+                && (bsize == BLOCK_16X16 || (self.f.base_q_idx >= 120 && bsize == BLOCK_32X32)));
         let allow_ab_4 = self.f.speed == SpeedPreset::Slow;
 
         let mut p_cdf = [0u16; 16];
