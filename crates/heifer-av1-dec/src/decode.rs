@@ -620,9 +620,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
             skips: vec![false; units],
             segment_ids: vec![0; units],
             tx_sizes: vec![0; units],
-            is_inters: vec![false; units],
-            skip_modes: vec![false; units],
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; units],
+            is_inters: vec![false; inter_units],
+            skip_modes: vec![false; inter_units],
+            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
             mvs: vec![[[0; 2]; 2]; inter_units],
             interp_filters: vec![[0; 2]; inter_units],
             comp_group_idxs: vec![0; inter_units],
@@ -706,7 +706,10 @@ impl<'h, S: Sample> FrameState<'h, S> {
             )*};
         }
         // The other arrays only serve the blocks of the tile.
-        copy!(y_modes, mi_sizes, skips, segment_ids, ref_frames);
+        copy!(y_modes, mi_sizes, skips, segment_ids);
+        if !self.fh.is_intra() || self.fh.allow_intrabc {
+            copy!(ref_frames);
+        }
         if self.fh.delta_lf_present {
             copy!(delta_lfs);
         }
@@ -1629,7 +1632,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             if b.ref_frame[0] == INTRA_FRAME && has_chroma {
                 self.f.uv_modes[units.clone()].fill(b.uv_mode);
             }
-            self.f.ref_frames[units.clone()].fill(b.ref_frame);
+            if !self.f.fh.is_intra() || self.f.fh.allow_intrabc {
+                self.f.ref_frames[units.clone()].fill(b.ref_frame);
+            }
             if b.is_inter {
                 self.f.comp_group_idxs[units.clone()].fill(b.comp_group_idx);
                 self.f.compound_idxs[units.clone()].fill(b.compound_idx);
@@ -2238,7 +2243,10 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 return 64;
             }
             let i = self.f.mi(row - 1, col);
-            if self.f.skips[i] && self.f.is_inters[i] {
+            if self.f.skips[i]
+                && (!self.f.fh.is_intra() || self.f.fh.allow_intrabc)
+                && self.f.is_inters[i]
+            {
                 return 4 * usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[i])]);
             }
         }
@@ -2252,7 +2260,10 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 return 64;
             }
             let i = self.f.mi(row, col - 1);
-            if self.f.skips[i] && self.f.is_inters[i] {
+            if self.f.skips[i]
+                && (!self.f.fh.is_intra() || self.f.fh.allow_intrabc)
+                && self.f.is_inters[i]
+            {
                 return 4 * usize::from(NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[i])]);
             }
         }
@@ -2274,7 +2285,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let block = |i: usize| self.f.mi_sizes[i] as usize;
             let above_w = if self.b.avail_u {
                 let i = self.f.mi(row - 1, col);
-                if self.f.is_inters[i] {
+                if (!self.f.fh.is_intra() || self.f.fh.allow_intrabc) && self.f.is_inters[i] {
                     4 * NUM_4X4_BLOCKS_WIDE[block(i)]
                 } else {
                     self.above_tx_width(row, col) as u8
@@ -2284,7 +2295,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             };
             let left_h = if self.b.avail_l {
                 let i = self.f.mi(row, col - 1);
-                if self.f.is_inters[i] {
+                if (!self.f.fh.is_intra() || self.f.fh.allow_intrabc) && self.f.is_inters[i] {
                     4 * NUM_4X4_BLOCKS_HIGH[block(i)]
                 } else {
                     self.left_tx_height(row, col) as u8
@@ -2480,7 +2491,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             if plane == 0 {
                 is_smooth(self.f.y_modes[i])
             } else {
-                self.f.ref_frames[i][0] <= INTRA_FRAME && is_smooth(self.f.uv_modes[i])
+                (self.f.fh.is_intra() && !self.f.fh.allow_intrabc
+                    || self.f.ref_frames[i][0] <= INTRA_FRAME)
+                    && is_smooth(self.f.uv_modes[i])
             }
         };
         let mut above = false;
