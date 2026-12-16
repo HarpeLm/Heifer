@@ -409,16 +409,18 @@ impl<S: Sample> FrameState<'_, S> {
             TX_HEIGHT[prev_tx]
         };
         // Inside a skipped inter block, only prediction block edges are filtered.
-        let mi = self.mi(row, col);
-        if self.skips[mi] && self.ref_frames[mi][0] > INTRA_FRAME {
-            let size = usize::from(SUBSAMPLED_SIZE[usize::from(self.mi_sizes[mi])][sx][sy]);
-            let block_len = if pass == 0 {
-                4 * usize::from(NUM_4X4_BLOCKS_WIDE[size])
-            } else {
-                4 * usize::from(NUM_4X4_BLOCKS_HIGH[size])
-            };
-            if (pos & (block_len - 1)) != 0 {
-                return next;
+        if !self.fh.is_intra() {
+            let mi = self.mi(row, col);
+            if self.skips[mi] && self.ref_frames[mi][0] > INTRA_FRAME {
+                let size = usize::from(SUBSAMPLED_SIZE[usize::from(self.mi_sizes[mi])][sx][sy]);
+                let block_len = if pass == 0 {
+                    4 * usize::from(NUM_4X4_BLOCKS_WIDE[size])
+                } else {
+                    4 * usize::from(NUM_4X4_BLOCKS_HIGH[size])
+                };
+                if (pos & (block_len - 1)) != 0 {
+                    return next;
+                }
             }
         }
         let base = usize::from(tx_len.min(prev_tx_len));
@@ -1422,7 +1424,6 @@ fn flat<const H: usize, const L: usize, T: DeblockInt>(
 
 /// The sample filtering process (§7.14.6) on the 4 lines that cross the edge before `pos`, with
 /// the `H` samples on each side (`L` in all) that it reads. `VERTICAL` edges cross rows.
-#[inline(always)]
 fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
     d: &mut [S],
     pos: usize,
