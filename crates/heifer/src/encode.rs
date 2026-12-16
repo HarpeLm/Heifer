@@ -32,7 +32,7 @@ use crate::{Error, HdrImage, Image, Metadata};
 mod avif;
 
 /// Size of grid tiles.
-const TILE: u32 = 512;
+const TILE: u32 = 1024;
 
 /// Chroma format and coding mode of an encoded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
