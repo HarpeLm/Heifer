@@ -470,18 +470,96 @@ fn convert<S: Sample>(
     // and exact: there are only `max + 1` of them.
     let luts: [Vec<f32>; 3] =
         std::array::from_fn(|c| (0..=max).map(|v| curve(c, v as f32 * in_scale)).collect());
-    let encode = TargetEncoder::new(image.max_value(), target);
 
-    for pixel in image.data.chunks_exact_mut(4) {
-        let linear = [
-            luts[0][usize::from(pixel[0].to_u16())],
-            luts[1][usize::from(pixel[1].to_u16())],
-            luts[2][usize::from(pixel[2].to_u16())],
-        ];
-        let mixed = mul(matrix, linear);
-        pixel[0] = S::from_u16(encode.encode(mixed[0]));
-        pixel[1] = S::from_u16(encode.encode(mixed[1]));
-        pixel[2] = S::from_u16(encode.encode(mixed[2]));
+    let max_abs = matrix
+        .iter()
+        .flat_map(|row| row.iter())
+        .fold(0.0f32, |a, &b| a.max(b.abs()));
+    let unit_range = luts.iter().all(|t| {
+        t.iter()
+            .all(|&v| v.is_finite() && (-0.01..=1.01).contains(&v))
+    });
+
+    let threads = if image.data.len() >= 256 * 1024 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 16)
+    } else {
+        1
+    };
+
+    if max == 255 && max_abs <= 2.5 && unit_range {
+        // 8-bit fast path: Q14 fixed-point 3×3 matrix + 16K pre-rounded L1 target LUT.
+        const Q: i32 = 16384;
+        const STEPS: usize = 16384;
+        let luts_q: [Vec<i32>; 3] = std::array::from_fn(|c| {
+            luts[c]
+                .iter()
+                .map(|&v| (v * Q as f32).round() as i32)
+                .collect()
+        });
+        let m: [[i32; 3]; 3] = matrix.map(|row| row.map(|v| (v * Q as f32).round() as i32));
+        let u8_lut: Vec<u8> = (0..=STEPS)
+            .map(|i| {
+                (target.encode(i as f32 / STEPS as f32) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect();
+        let run_chunk = |chunk: &mut [S]| {
+            for pixel in chunk.chunks_exact_mut(4) {
+                let r = luts_q[0][usize::from(pixel[0].to_u16())];
+                let g = luts_q[1][usize::from(pixel[1].to_u16())];
+                let b = luts_q[2][usize::from(pixel[2].to_u16())];
+                let tr = ((m[0][0] * r + m[0][1] * g + m[0][2] * b + (Q >> 1)) >> 14)
+                    .clamp(0, STEPS as i32) as usize;
+                let tg = ((m[1][0] * r + m[1][1] * g + m[1][2] * b + (Q >> 1)) >> 14)
+                    .clamp(0, STEPS as i32) as usize;
+                let tb = ((m[2][0] * r + m[2][1] * g + m[2][2] * b + (Q >> 1)) >> 14)
+                    .clamp(0, STEPS as i32) as usize;
+                pixel[0] = S::from_u16(u16::from(u8_lut[tr]));
+                pixel[1] = S::from_u16(u16::from(u8_lut[tg]));
+                pixel[2] = S::from_u16(u16::from(u8_lut[tb]));
+            }
+        };
+        if threads <= 1 {
+            run_chunk(&mut image.data);
+        } else {
+            let pixels = image.data.len() / 4;
+            let chunk_pixels = pixels.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for chunk in image.data.chunks_mut(chunk_pixels * 4) {
+                    scope.spawn(move || run_chunk(chunk));
+                }
+            });
+        }
+        return;
+    }
+
+    let encode = TargetEncoder::new(image.max_value(), target);
+    let run_chunk = |chunk: &mut [S]| {
+        for pixel in chunk.chunks_exact_mut(4) {
+            let linear = [
+                luts[0][usize::from(pixel[0].to_u16())],
+                luts[1][usize::from(pixel[1].to_u16())],
+                luts[2][usize::from(pixel[2].to_u16())],
+            ];
+            let mixed = mul(matrix, linear);
+            pixel[0] = S::from_u16(encode.encode(mixed[0]));
+            pixel[1] = S::from_u16(encode.encode(mixed[1]));
+            pixel[2] = S::from_u16(encode.encode(mixed[2]));
+        }
+    };
+    if threads <= 1 {
+        run_chunk(&mut image.data);
+    } else {
+        let pixels = image.data.len() / 4;
+        let chunk_pixels = pixels.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for chunk in image.data.chunks_mut(chunk_pixels * 4) {
+                scope.spawn(move || run_chunk(chunk));
+            }
+        });
     }
 }
 
@@ -2829,5 +2907,49 @@ mod tests {
         let mut prof_lut = lut_profile((2, 1), b"Lab ", &[(b"A2B0", std::mem::take(&mut lut_lab))]);
         prof_lut[16..20].copy_from_slice(b"Lab ");
         assert!(Profile::parse(&prof_lut).is_ok());
+    }
+
+    #[test]
+    fn q14_fast_path_matches_f32_reference_on_large_image() {
+        let matrix = primaries_matrix(12, TargetColorSpace::Srgb).unwrap();
+        let curve = transfer_curve(13).unwrap();
+        let w = 256u32;
+        let h = 260u32; // 66,560 pixels -> exercises both Q14 fast path and multithreaded chunks
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for i in 0..(w * h) {
+            data.push(((i * 17) & 255) as u8);
+            data.push(((i * 31) & 255) as u8);
+            data.push(((i * 73) & 255) as u8);
+            data.push(255);
+        }
+        let mut img = Image::<u8> {
+            width: w,
+            height: h,
+            bit_depth: 8,
+            has_alpha: false,
+            data: data.clone(),
+        };
+        super::convert(&mut img, matrix, TargetColorSpace::Srgb, |_, x| {
+            curve.apply(x)
+        });
+
+        let encode = TargetEncoder::new(255, TargetColorSpace::Srgb);
+        for (fast, orig) in img.data.chunks_exact(4).zip(data.chunks_exact(4)) {
+            let linear = [
+                curve.apply(f32::from(orig[0]) / 255.0),
+                curve.apply(f32::from(orig[1]) / 255.0),
+                curve.apply(f32::from(orig[2]) / 255.0),
+            ];
+            let mixed = mul(matrix, linear);
+            for c in 0..3 {
+                let ref_v = encode.encode(mixed[c]) as i32;
+                let got_v = i32::from(fast[c]);
+                assert!(
+                    (got_v - ref_v).abs() <= 1,
+                    "channel {c} mismatch: got {got_v}, ref {ref_v} for {orig:?}"
+                );
+            }
+            assert_eq!(fast[3], 255);
+        }
     }
 }
