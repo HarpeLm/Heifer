@@ -3333,6 +3333,7 @@ impl LevelReader<'_, '_> {
             count = 1;
         }
 
+        let offsets = *self.offsets;
         for &pos in rest.iter().rev() {
             let p = usize::from(pos);
             let row = (p >> self.bwl) & 31;
@@ -3367,11 +3368,11 @@ impl LevelReader<'_, '_> {
             let ctx = ((mag + far_sum + 64) >> 7).min(4) as usize;
             let ctx = match CLASS {
                 TX_CLASS_2D if p == 0 => 0,
-                TX_CLASS_2D => ctx + usize::from(self.offsets[row.min(4)][col.min(4)]),
+                TX_CLASS_2D => ctx + usize::from(offsets[row.min(4)][col.min(4)]),
                 TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
                 _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
-            let mut level = sd.symbol(&mut self.base[ctx]);
+            let mut level = sd.symbol(&mut self.base[ctx.min(41)]);
             if level > 2 {
                 let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
                 let ctx = match (p, first) {
@@ -3379,7 +3380,7 @@ impl LevelReader<'_, '_> {
                     (_, true) => mag + 7,
                     _ => mag + 14,
                 };
-                let cdf = &mut self.br[ctx];
+                let cdf = &mut self.br[ctx.min(20)];
                 for _ in 0..4 {
                     let br = sd.symbol(cdf);
                     level += br;
