@@ -2764,6 +2764,21 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         self.mark_decoded(cu_x, cu_y, size, size);
     }
 
+    #[doc(hidden)]
+    pub fn set_qp_y(&mut self, x: u32, y: u32, size: u32, qp_y: i32) {
+        let info = &mut self.filter_info;
+        let x4 = x as usize >> 2;
+        let x4_end = ((x + size) as usize).div_ceil(4).min(info.w4);
+        let y4_end = ((y + size) as usize).div_ceil(4).min(info.h4);
+        if x4 >= x4_end {
+            return;
+        }
+        let qp = qp_y as i8;
+        for yy in (y as usize >> 2)..y4_end {
+            info.qp_y[yy * info.w4 + x4..yy * info.w4 + x4_end].fill(qp);
+        }
+    }
+
     fn sink_coding_unit(&mut self, cu: &CodingUnit) {
         let size = 1u32 << cu.log2_size;
         self.mark_edges(cu.x, cu.y, size, size);
