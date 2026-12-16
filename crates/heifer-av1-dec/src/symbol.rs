@@ -89,6 +89,28 @@ impl<'a> SymbolDecoder<'a> {
         let (mut symbol, mut prev, mut cur) = (n - 1, self.range, 0);
         // Few symbols: without a branch, which would often be mispredicted. The last values of
         // the loop win, so it goes from the last symbol to the first.
+        if L == 5 {
+            let v1 = ((r8 * (((1 << 15) - u32::from(cdf[0])) >> EC_PROB_SHIFT))
+                >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * 3;
+            let v2 = ((r8 * (((1 << 15) - u32::from(cdf[1])) >> EC_PROB_SHIFT))
+                >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * 2;
+            let v3 = ((r8 * (((1 << 15) - u32::from(cdf[2])) >> EC_PROB_SHIFT))
+                >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB;
+            let (mut symbol, mut prev, mut cur) = (3, v3, 0);
+            if value >= v3 {
+                (symbol, prev, cur) = (2, v2, v3);
+            }
+            if value >= v2 {
+                (symbol, prev, cur) = (1, v1, v2);
+            }
+            if value >= v1 {
+                (symbol, prev, cur) = (0, self.range, v1);
+            }
+            return self.finish_symbol(cdf, symbol, prev, cur);
+        }
         if L <= 5 {
             let mut v = [self.range; 5];
             for s in 0..n - 1 {
