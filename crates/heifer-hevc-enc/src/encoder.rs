@@ -2927,18 +2927,6 @@ impl<'a> Encoder<'a> {
         let w = if c == 0 { 1.0 } else { self.chroma_weight() };
         let levels = self.quantize(c, log2_size, mode, false);
         let sse = self.distortion(c, x, y, log2_size, mode, &levels, false);
-        let psy = if c == 0 {
-            let n = 1usize << log2_size;
-            let orig_ac: f32 = self.exact[1..n * n].iter().map(|v| v.abs()).sum();
-            let rec_ac: f32 = if levels.is_empty() {
-                0.0
-            } else {
-                levels[1..n * n].iter().map(|&v| v.abs() as f32).sum()
-            };
-            1.5 * self.lambda * f64::from((orig_ac - rec_ac).abs())
-        } else {
-            0.0
-        };
         let tb = Tb {
             c,
             x,
@@ -2947,7 +2935,7 @@ impl<'a> Encoder<'a> {
             mode,
             levels,
             transform_skip: false,
-            sse: sse as f64 * w + psy,
+            sse: sse as f64 * w,
         };
         // Tried while it wins often enough (graphics, text), not on photos where it hardly does.
         let worth = self.speed != SpeedPreset::Fast
