@@ -40,6 +40,7 @@ use crate::transform::{Forward, fwht4x4};
 
 pub(crate) const BLOCK_4X4: usize = 0;
 pub(crate) const BLOCK_8X8: usize = 3;
+pub(crate) const BLOCK_16X16: usize = 6;
 pub(crate) const BLOCK_32X32: usize = 9;
 pub(crate) const BLOCK_64X64: usize = 12;
 const BLOCK_INVALID: u8 = 22;
@@ -88,6 +89,9 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) num_planes: usize,
     pub(crate) bit_depth: u32,
     pub(crate) base_q_idx: u8,
+    pub(crate) seg_q_deltas: Option<[i8; 8]>,
+    pub(crate) seg_map: Arc<[u8]>,
+    pub(crate) seg_map_stride: usize,
     pub(crate) tx_mode_select: bool,
     pub(crate) reduced_tx_set: bool,
     pub(crate) edge_filter: bool,
@@ -132,6 +136,13 @@ impl<S: Sample> FrameState<S> {
         (row_sub - (self.mi_row0 >> sy)) * self.mi_stride + col_sub - (self.mi_col0 >> sx)
     }
 
+    fn seg_for(&self, r: usize, c: usize) -> u8 {
+        if self.seg_q_deltas.is_none() || self.seg_map_stride == 0 {
+            return 0;
+        }
+        self.seg_map[(r >> 2) * self.seg_map_stride + (c >> 2)]
+    }
+
     fn sub(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             (self.sub_x, self.sub_y)
@@ -154,6 +165,8 @@ pub(crate) struct EmitState {
     pub(crate) sub_y: usize,
     pub(crate) num_planes: usize,
     pub(crate) base_q_idx: u8,
+    pub(crate) seg_q_deltas: Option<[i8; 8]>,
+    pub(crate) segment_ids: Vec<u8>,
     pub(crate) tx_mode_select: bool,
     pub(crate) reduced_tx_set: bool,
     pub(crate) filter_intra: bool,
@@ -199,6 +212,12 @@ impl EmitState {
             sub_y: f.sub_y,
             num_planes: f.num_planes,
             base_q_idx: f.base_q_idx,
+            seg_q_deltas: f.seg_q_deltas,
+            segment_ids: if f.seg_q_deltas.is_some() {
+                vec![0; len]
+            } else {
+                Vec::new()
+            },
             tx_mode_select: f.tx_mode_select,
             reduced_tx_set: f.reduced_tx_set,
             filter_intra: f.filter_intra,
@@ -249,6 +268,7 @@ struct Block {
     avail_u_chroma: bool,
     avail_l_chroma: bool,
     is_inter: bool,
+    segment_id: u8,
     y_mode: u8,
     angle_delta_y: i32,
     uv_mode: u8,
@@ -303,6 +323,7 @@ pub(crate) struct BlockDecision {
     skip: bool,
     skip_mode: bool,
     comp_idx: u8,
+    segment_id: u8,
     luma_mse: f64,
 }
 
@@ -661,6 +682,52 @@ fn block_sad<S: Sample>(
     sad
 }
 
+/// Sum of squared errors and 4×4 AC-energy difference (for Psy-RD) between `rec` and `src`.
+fn block_sse_psy<S: Sample>(
+    src: &Plane<S>,
+    rec: &Plane<S>,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> (u64, u64) {
+    let sse = block_sse(src, rec, x0, y0, w, h);
+    if w < 4 || h < 4 {
+        return (sse, 0);
+    }
+    let mut psy = 0u64;
+    let w4 = w & !3;
+    let h4 = h & !3;
+    for by in (0..h4).step_by(4) {
+        let mut s_rows = [&src.data[0..0]; 4];
+        let mut r_rows = [&rec.data[0..0]; 4];
+        for dy in 0..4 {
+            s_rows[dy] = &src.data[src.idx(x0, y0 + by + dy)..][..w4];
+            r_rows[dy] = &rec.data[rec.idx(x0, y0 + by + dy)..][..w4];
+        }
+        for bx in (0..w4).step_by(4) {
+            let (mut sum_s, mut sum_r) = (0i32, 0i32);
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    sum_s += s_rows[dy][bx + dx].to_i32();
+                    sum_r += r_rows[dy][bx + dx].to_i32();
+                }
+            }
+            let mean_s = (sum_s + 8) >> 4;
+            let mean_r = (sum_r + 8) >> 4;
+            let (mut act_s, mut act_r) = (0u32, 0u32);
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    act_s += (s_rows[dy][bx + dx].to_i32() - mean_s).unsigned_abs();
+                    act_r += (r_rows[dy][bx + dx].to_i32() - mean_r).unsigned_abs();
+                }
+            }
+            psy += u64::from(act_s.abs_diff(act_r));
+        }
+    }
+    (sse, psy)
+}
+
 /// Sum of squared errors between reconstructed `planes[plane]` and `source[plane]` inside `w × h`.
 fn block_sse<S: Sample>(
     src: &Plane<S>,
@@ -682,6 +749,35 @@ fn block_sse<S: Sample>(
         sse += u64::from(row_sse);
     }
     sse
+}
+
+fn neg_interleave(x: i32, r: i32, max: i32) -> i32 {
+    if r == 0 {
+        return x;
+    }
+    if r >= max - 1 {
+        return -x + max - 1;
+    }
+    let diff = x - r;
+    if 2 * r < max {
+        if diff.abs() <= r {
+            if diff > 0 {
+                (diff << 1) - 1
+            } else {
+                (-diff) << 1
+            }
+        } else {
+            x
+        }
+    } else if diff.abs() < max - r {
+        if diff > 0 {
+            (diff << 1) - 1
+        } else {
+            (-diff) << 1
+        }
+    } else {
+        max - x - 1
+    }
 }
 
 fn is_smooth(mode: u8) -> bool {
@@ -1188,7 +1284,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             SpeedPreset::Fast | SpeedPreset::Medium => BLOCK_8X8,
             SpeedPreset::Slow => BLOCK_4X4,
         };
-        let allow_rect = matches!(self.f.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+        let allow_rect = self.f.speed == SpeedPreset::Slow
+            || (self.f.speed == SpeedPreset::Medium && bsize == BLOCK_16X16);
         let allow_ab_4 = self.f.speed == SpeedPreset::Slow;
 
         let mut p_cdf = [0u16; 16];
@@ -1561,6 +1658,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             avail_u_chroma,
             avail_l_chroma,
             is_inter: false,
+            segment_id: 0,
             y_mode: DC_PRED,
             angle_delta_y: 0,
             uv_mode: DC_PRED,
@@ -1581,6 +1679,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
     fn encode_block(&mut self, r: usize, c: usize, size: usize) -> (BlockDecision, f64) {
         self.init_block(r, c, size);
+        self.b.segment_id = self.f.seg_for(r, c);
         let bw4 = self.b.bw4;
         let bh4 = self.b.bh4;
         let bw = 4 * bw4;
@@ -1722,7 +1821,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let top_k = match self.f.speed {
             SpeedPreset::Fast => 1,
             SpeedPreset::Medium => {
-                if y_candidates.len() >= 2 && y_candidates[0].3 * 1.02 < y_candidates[1].3 {
+                if size >= BLOCK_16X16
+                    || (y_candidates.len() >= 2 && y_candidates[0].3 * 1.01 < y_candidates[1].3)
+                {
                     1
                 } else {
                     2
@@ -1831,7 +1932,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 self.b.tx_size = cur_tx;
                 self.b.tx_depth = depth;
                 let (txbs, coeff_bits) = self.analyse_luma();
-                let sse = block_sse(
+                let (sse, psy) = block_sse_psy(
                     &self.f.source[0],
                     &self.f.planes[0],
                     c * 4,
@@ -1863,7 +1964,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     };
                     header_bits += sym_bits(cdf, depth);
                 }
-                let rd = sse as f64 + self.lambda * (header_bits + coeff_bits);
+                let psy_cost = 0.8 * self.lambda.sqrt() * (psy as f64);
+                let rd = sse as f64 + psy_cost + self.lambda * (header_bits + coeff_bits);
                 if rd < best_luma_rd {
                     best_luma_rd = rd;
                     best_luma_sse = sse;
@@ -2134,6 +2236,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             skip,
             skip_mode: false,
             comp_idx: 1,
+            segment_id: self.b.segment_id,
             luma_mse: best_luma_sse as f64 / (vis_w * vis_h).max(1) as f64,
         };
         self.finalize_block_state(&dec);
@@ -2505,6 +2608,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         skip: true,
                         skip_mode: false,
                         comp_idx,
+                        segment_id: 0,
                         luma_mse: f64::INFINITY,
                     },
                     f64::INFINITY,
@@ -2646,6 +2750,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 skip,
                 skip_mode: false,
                 comp_idx,
+                segment_id: 0,
                 luma_mse: sse_y as f64 / (vis_w * vis_h).max(1) as f64,
             };
             (dec, rd, sse_y + sse_uv)
@@ -2770,6 +2875,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 skip: true,
                 skip_mode: true,
                 comp_idx: 1,
+                segment_id: 0,
                 luma_mse: sm_luma_mse,
             };
             // Note: `sm_luma_mse` is a mean over the block; ensure no local sub-region is badly off
@@ -3339,12 +3445,24 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     match (set, self.f.speed, best_t.eob <= 2) {
                         (1, SpeedPreset::Slow, _) => &TX_TYPE_INTRA_INV_SET1[1..],
                         (1, SpeedPreset::Medium, true) => &[],
-                        (1, SpeedPreset::Medium, false) => &[1, IDTX],
+                        (1, SpeedPreset::Medium, false) => {
+                            if best_t.eob > 8 && w.max(h) <= 8 {
+                                &[1]
+                            } else {
+                                &[]
+                            }
+                        }
                         (1, _, true) => &[1, IDTX],
                         (1, _, false) => &[1, 2, 3, IDTX],
                         (_, SpeedPreset::Slow, _) => &TX_TYPE_INTRA_INV_SET2[1..],
                         (_, SpeedPreset::Medium, true) => &[],
-                        (_, SpeedPreset::Medium, false) => &[1],
+                        (_, SpeedPreset::Medium, false) => {
+                            if best_t.eob > 8 && w.max(h) <= 8 {
+                                &[1]
+                            } else {
+                                &[]
+                            }
+                        }
                         (_, _, true) => &[1],
                         (_, _, false) => &[1, 2, 3],
                     }
@@ -3778,7 +3896,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
     /// The `dc_q`, `ac_q` and shift of the dequantization of a transform block.
     fn quantizer(&self, tx: usize) -> (u32, u32, u32) {
         let table = ((self.f.bit_depth - 8) >> 1) as usize;
-        let q = usize::from(self.f.base_q_idx);
+        let q = if let Some(deltas) = self.f.seg_q_deltas {
+            (i32::from(self.f.base_q_idx) + i32::from(deltas[usize::from(self.b.segment_id)]))
+                .clamp(1, 255) as usize
+        } else {
+            usize::from(self.f.base_q_idx)
+        };
         (
             u32::from(DC_QLOOKUP[table][q]),
             u32::from(AC_QLOOKUP[table][q]),
@@ -3840,7 +3963,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (q_mult, q_dz_mult, q_div_mult) = if self.b.is_inter {
             (6u64, 16u64, 96u64)
         } else {
-            (5u64, 32u64, 80u64)
+            (5u64, 36u64, 80u64)
         };
         let dc_q64 = u64::from(dc_q);
         let ac_q64 = u64::from(ac_q);
@@ -4359,6 +4482,49 @@ impl TileEmitter<'_> {
         };
         self.enc
             .symbol(&mut self.cdf.skip[skip_ctx], usize::from(skip));
+
+        // 1b. intra_segment_id() when segmentation is enabled (`seg_id_pre_skip` is false).
+        if self.f.seg_q_deltas.is_some() {
+            let (pred, seg_ctx) = {
+                let f = &*self.f;
+                let get = |row: usize, col: usize| i32::from(f.segment_ids[f.mi(row, col)]);
+                let prev_ul = if b.avail_u && b.avail_l {
+                    get(r - 1, c - 1)
+                } else {
+                    -1
+                };
+                let prev_u = if b.avail_u { get(r - 1, c) } else { -1 };
+                let prev_l = if b.avail_l { get(r, c - 1) } else { -1 };
+                let pred = if prev_u == -1 {
+                    prev_l.max(0)
+                } else if prev_l == -1 || prev_ul == prev_u {
+                    prev_u
+                } else {
+                    prev_l
+                };
+                let ctx = if prev_ul < 0 {
+                    0
+                } else if prev_ul == prev_u && prev_ul == prev_l {
+                    2
+                } else if prev_ul == prev_u || prev_ul == prev_l || prev_u == prev_l {
+                    1
+                } else {
+                    0
+                };
+                (pred, ctx)
+            };
+            let seg_id = if skip {
+                pred as u8
+            } else {
+                let v = neg_interleave(i32::from(b.segment_id), pred, 8) as usize;
+                self.enc.symbol(&mut self.cdf.segment_id[seg_ctx], v);
+                b.segment_id
+            };
+            for row in r..r + bh4 {
+                let i = self.f.mi(row, c);
+                self.f.segment_ids[i..i + bw4].fill(seg_id);
+            }
+        }
 
         // 2. read_cdef() right after read_skip()
         if !skip && self.enable_cdef {
