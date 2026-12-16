@@ -469,7 +469,11 @@ impl<S: Sample> FrameState<'_, S> {
         }
         if lf.delta_enabled {
             let n_shift = lvl >> 5;
-            let r = self.ref_frames[mi][0].max(INTRA_FRAME) as usize;
+            let r = if self.fh.is_intra() && !self.fh.allow_intrabc {
+                INTRA_FRAME as usize
+            } else {
+                self.ref_frames[mi][0].max(INTRA_FRAME) as usize
+            };
             lvl += i32::from(lf.ref_deltas[r]) << n_shift;
             if r > 0 {
                 // modeType: 1 for the inter modes other than GLOBALMV and GLOBAL_GLOBALMV.
