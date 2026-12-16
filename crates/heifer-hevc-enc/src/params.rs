@@ -276,7 +276,7 @@ impl StreamParams {
         if !self.lossless {
             w.ue(u32::from(DIFF_CU_QP_DELTA_DEPTH));
         }
-        w.se(0).se(0).bit(false); // chroma QP offsets, not in slice headers
+        w.se(-2).se(-2).bit(false); // chroma QP offsets (-2), not in slice headers
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
         w.bit(false).bit(false); // tiles, entropy_coding_sync
         w.bit(false); // pps_loop_filter_across_slices_enabled_flag
