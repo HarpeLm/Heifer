@@ -758,24 +758,30 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn merge_planes(&mut self, tiles: &[TilePlanes<S>], threads: usize) {
         let mut jobs = Vec::new();
         for (plane, out) in self.planes.iter_mut().enumerate() {
-            for (i, rows) in out.data.chunks_mut(out.stride * 64).enumerate() {
-                jobs.push((plane, out.stride, i * 64, rows));
+            let total_rows = out.data.len() / out.stride;
+            let chunk_rows = total_rows.div_ceil(threads).max(64);
+            for (i, rows) in out.data.chunks_mut(out.stride * chunk_rows).enumerate() {
+                jobs.push((plane, out.stride, i * chunk_rows, rows));
             }
         }
         let sub = (self.sub_x, self.sub_y);
         filter::run(jobs, threads, |(plane, stride, first, out)| {
             let (sx, sy) = if plane > 0 { sub } else { (0, 0) };
+            let end = first + out.len() / stride;
             for t in tiles {
                 let p = &t.planes[plane];
-                let end = first + out.len() / stride;
-                copy_rect(
-                    out,
-                    (stride, first, 0),
-                    &p.data,
-                    (p.stride, p.y0, p.x0),
-                    &(first.max(p.y0)..end.min((t.mi_row_end * 4) >> sy)),
-                    &(p.x0..(t.mi_col_end * 4) >> sx),
-                );
+                let row_lo = first.max(p.y0);
+                let row_hi = end.min((t.mi_row_end * 4) >> sy);
+                if row_lo < row_hi {
+                    copy_rect(
+                        out,
+                        (stride, first, 0),
+                        &p.data,
+                        (p.stride, p.y0, p.x0),
+                        &(row_lo..row_hi),
+                        &(p.x0..(t.mi_col_end * 4) >> sx),
+                    );
+                }
             }
         });
     }
