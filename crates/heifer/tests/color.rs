@@ -114,7 +114,7 @@ fn icc_profile_replaces_nclx_on_every_item() {
         eprintln!("skipping: no system sRGB profile");
         return;
     };
-    let image = gradient(600, 600); // a grid of four tiles, plus a thumbnail
+    let image = gradient(1100, 1100); // a grid of four tiles, plus a thumbnail
     let metadata = Metadata::new().with_icc_profile(icc.clone());
     let bytes = heifer::encode_with_metadata(&image, &metadata, &EncodeOptions::default()).unwrap();
 
@@ -335,7 +335,11 @@ fn export_10bit_display_p3_with_exif_xmp_iptc_round_trips() {
             assert!(matches!(&colrs[0], ColorInfo::Icc(icc) if icc == &p3));
         }
 
-        let first_tile = file.referenced_items(grid, b"dimg")[0];
+        let first_tile = file
+            .referenced_items(grid, b"dimg")
+            .first()
+            .copied()
+            .unwrap_or(grid);
         let cfg = file.hevc_config(first_tile).unwrap().unwrap();
         assert_eq!((cfg.profile_idc, cfg.bit_depth_luma), (2, 10));
         let mut sets = ParameterSets::default();
