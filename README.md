@@ -122,6 +122,9 @@ dav1d decodes its files exactly as heifer does.
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
 - **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
 
+See [compatibility and migration notes](docs/COMPATIBILITY.md) for the differences from `libheif`,
+and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding untrusted uploads.
+
 ## Conformance
 
 | Check | Result |
