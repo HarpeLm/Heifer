@@ -123,6 +123,8 @@ jobs:
           rust_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           npm_version=$(node -p "JSON.parse(require('fs').readFileSync('npm/package.json', 'utf8')).version")
           test "$rust_version" = "$npm_version"
+      - run: ./scripts/fetch-fixtures.sh
+        shell: bash
       - name: Build and test npm package
         run: |
           ../scripts/build-npm.sh
