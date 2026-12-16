@@ -181,13 +181,13 @@ Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | `heifer` (`1.5.1`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
+| | `heifer` (`1.7.0`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
 |---|---|---|---|---|
 | Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
 | License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
 | Scope | HEIC + AVIF dec/enc + `.heics`/`.avis` + `unci` | HEIC + AVIF / VVC / AVC | HEIC decode | HEIC decode |
-| 12 MP Apple photo, in memory (1t / 10t) | **69 ms / 18 ms** (`decode_rgba8`) | not measured | 106 ms / 24 ms | 179 ms / 218 ms |
-| 12 MP iPhone photo to PNG, whole command | **84 ms** | 376 ms (`heif-convert`) | – | – |
+| 12 MP Apple photo, in memory (1t / 10t) | **73 ms / 19 ms** (`decode_rgba8`) | not measured | 107 ms / 21 ms | 176 ms / 192 ms |
+| 12 MP iPhone photo to PNG, whole command | **86 ms** | 399 ms (`heif-convert`) | – | – |
 | Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
 | HDR gain maps (Apple + ISO) | ✓ (decode + encode) | ✓ | – | extraction only |
 
