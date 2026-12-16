@@ -19,21 +19,29 @@ fn brev(bits: u32, x: usize) -> usize {
     x.reverse_bits() >> (usize::BITS - bits)
 }
 
+const COS256: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut a = 0usize;
+    while a < 256 {
+        t[a] = match a {
+            0..=64 => COS128_LOOKUP[a] as i32,
+            65..=128 => -(COS128_LOOKUP[128 - a] as i32),
+            129..=192 => -(COS128_LOOKUP[a - 128] as i32),
+            _ => COS128_LOOKUP[256 - a] as i32,
+        };
+        a += 1;
+    }
+    t
+};
+
 #[inline(always)]
 fn cos128(angle: i32) -> i32 {
-    let a = (angle & 255) as usize;
-    let c = |i: usize| i32::from(COS128_LOOKUP[i]);
-    match a {
-        0..=64 => c(a),
-        65..=128 => -c(128 - a),
-        129..=192 => -c(a - 128),
-        _ => c(256 - a),
-    }
+    COS256[(angle & 255) as usize]
 }
 
 #[inline(always)]
 fn sin128(angle: i32) -> i32 {
-    cos128(angle - 64)
+    COS256[((angle - 64) & 255) as usize]
 }
 
 /// Four rows or four columns.
