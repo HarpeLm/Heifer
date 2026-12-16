@@ -227,11 +227,11 @@ fn encoded_grid(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) ->
 #[test]
 fn grid_preview_matches_u64_reference_at_many_sizes() {
     // 3 × 2 tiles of 512×512, the last column and row cut short.
-    let bytes = encoded_grid(1201, 777, |x, y| {
+    let bytes = encoded_grid(2100, 777, |x, y| {
         [(x * 7 + y) as u8, (x ^ y) as u8, (y * 3) as u8, 255]
     });
     let full = decode_rgba8(&bytes, &Options::new()).unwrap();
-    assert_eq!((full.width, full.height), (1201, 777));
+    assert_eq!((full.width, full.height), (2100, 777));
     for (max_w, max_h) in [
         (1, 1),
         (3, 3),
@@ -242,7 +242,7 @@ fn grid_preview_matches_u64_reference_at_many_sizes() {
     ] {
         // A limit just under the full image makes the whole-image fallback fail, so the grid
         // path runs.
-        let tile_limit = Options::new().with_max_pixels(1201 * 777 - 1);
+        let tile_limit = Options::new().with_max_pixels(2100 * 777 - 1);
         let opts = PreviewOptions::new(max_w, max_h)
             .with_to_srgb(false)
             .with_decode_options(tile_limit);
@@ -266,7 +266,7 @@ fn grid_preview_uses_u64_sums_where_u32_would_overflow() {
     for (max_w, max_h) in [(1, 1), (2, 1)] {
         let opts = PreviewOptions::new(max_w, max_h)
             .with_to_srgb(false)
-            .with_decode_options(Options::new().with_max_pixels(512 * 512));
+            .with_decode_options(Options::new().with_max_pixels(1024 * 1024));
         let preview = decode_preview_rgba8(&bytes, &opts).unwrap();
         let expected = reference_downscale(&full, preview.width, preview.height);
         assert_eq!(preview.data, expected.data, "{max_w}x{max_h}");
