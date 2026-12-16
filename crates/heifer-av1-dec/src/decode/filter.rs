@@ -1283,52 +1283,135 @@ impl Strength {
     }
 }
 
+/// Integer lane width for loop-filter arithmetic (`i16` for 8-bit, `i32` for 10/12-bit).
+trait DeblockInt:
+    Copy
+    + Ord
+    + std::ops::Add<Output = Self>
+    + std::ops::Sub<Output = Self>
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::BitOr<Output = Self>
+    + std::ops::Not<Output = Self>
+    + std::ops::Shr<u32, Output = Self>
+    + std::ops::Shl<u32, Output = Self>
+{
+    const ZERO: Self;
+    fn from_i32(v: i32) -> Self;
+    fn from_sample<S: Sample>(s: S) -> Self;
+    fn to_sample<S: Sample>(self) -> S;
+    fn abs_val(self) -> Self;
+    fn mul3(self) -> Self;
+    fn at_most_mask(self, b: Self) -> Self;
+}
+
+impl DeblockInt for i16 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as i16
+    }
+    #[inline(always)]
+    fn from_sample<S: Sample>(s: S) -> Self {
+        let v: i32 = s.into();
+        v as i16
+    }
+    #[inline(always)]
+    fn to_sample<S: Sample>(self) -> S {
+        S::from_i32(i32::from(self))
+    }
+    #[inline(always)]
+    fn abs_val(self) -> Self {
+        self.abs()
+    }
+    #[inline(always)]
+    fn mul3(self) -> Self {
+        self * 3
+    }
+    #[inline(always)]
+    fn at_most_mask(self, b: Self) -> Self {
+        -i16::from(self <= b)
+    }
+}
+
+impl DeblockInt for i32 {
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_sample<S: Sample>(s: S) -> Self {
+        s.into()
+    }
+    #[inline(always)]
+    fn to_sample<S: Sample>(self) -> S {
+        S::from_i32(self)
+    }
+    #[inline(always)]
+    fn abs_val(self) -> Self {
+        self.abs()
+    }
+    #[inline(always)]
+    fn mul3(self) -> Self {
+        self * 3
+    }
+    #[inline(always)]
+    fn at_most_mask(self, b: Self) -> Self {
+        -i32::from(self <= b)
+    }
+}
+
 /// One value for each of the 4 lines that cross an edge. The helpers are always inlined, since
 /// the filters only vectorize as a whole.
-type V4 = [i32; 4];
+type V4<T> = [T; 4];
 
 #[inline(always)]
-fn add(a: V4, b: V4) -> V4 {
+fn add<T: DeblockInt>(a: V4<T>, b: V4<T>) -> V4<T> {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
 }
 
 #[inline(always)]
-fn sub(a: V4, b: V4) -> V4 {
+fn sub<T: DeblockInt>(a: V4<T>, b: V4<T>) -> V4<T> {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
 }
 
 #[inline(always)]
-fn and(a: V4, b: V4) -> V4 {
+fn and<T: DeblockInt>(a: V4<T>, b: V4<T>) -> V4<T> {
     [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
 }
 
 /// The largest of `max` and the distance between `a` and `b`.
 #[inline(always)]
-fn farthest(max: V4, a: V4, b: V4) -> V4 {
+fn farthest<T: DeblockInt>(max: V4<T>, a: V4<T>, b: V4<T>) -> V4<T> {
     let d = sub(a, b);
     [
-        d[0].abs().max(max[0]),
-        d[1].abs().max(max[1]),
-        d[2].abs().max(max[2]),
-        d[3].abs().max(max[3]),
+        d[0].abs_val().max(max[0]),
+        d[1].abs_val().max(max[1]),
+        d[2].abs_val().max(max[2]),
+        d[3].abs_val().max(max[3]),
     ]
 }
 
 /// All ones where `a` is at most `b`.
 #[inline(always)]
-fn at_most(a: V4, b: i32) -> V4 {
+fn at_most<T: DeblockInt>(a: V4<T>, b: T) -> V4<T> {
     [
-        -i32::from(a[0] <= b),
-        -i32::from(a[1] <= b),
-        -i32::from(a[2] <= b),
-        -i32::from(a[3] <= b),
+        a[0].at_most_mask(b),
+        a[1].at_most_mask(b),
+        a[2].at_most_mask(b),
+        a[3].at_most_mask(b),
     ]
 }
 
 /// Where samples `from..to` on both sides are within `one` of the ones next to the edge.
 #[inline(always)]
-fn flat<const H: usize, const L: usize>(v: &[V4; L], from: usize, to: usize, one: i32) -> V4 {
-    let mut far = [0; 4];
+fn flat<const H: usize, const L: usize, T: DeblockInt>(
+    v: &[V4<T>; L],
+    from: usize,
+    to: usize,
+    one: T,
+) -> V4<T> {
+    let mut far = [T::ZERO; 4];
     let mut k = from;
     while k < to {
         far = farthest(farthest(far, v[H - 1 - k], v[H - 1]), v[H + k], v[H]);
@@ -1339,6 +1422,7 @@ fn flat<const H: usize, const L: usize>(v: &[V4; L], from: usize, to: usize, one
 
 /// The sample filtering process (§7.14.6) on the 4 lines that cross the edge before `pos`, with
 /// the `H` samples on each side (`L` in all) that it reads. `VERTICAL` edges cross rows.
+#[inline(always)]
 fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
     d: &mut [S],
     pos: usize,
@@ -1346,7 +1430,27 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
     st: &Strength,
     bit_depth: u32,
 ) {
-    let mut v = [[0; 4]; L];
+    if bit_depth == 8 {
+        filter_edge_impl::<H, L, VERTICAL, S, i16>(d, pos, stride, st, bit_depth);
+    } else {
+        filter_edge_impl::<H, L, VERTICAL, S, i32>(d, pos, stride, st, bit_depth);
+    }
+}
+
+fn filter_edge_impl<
+    const H: usize,
+    const L: usize,
+    const VERTICAL: bool,
+    S: Sample,
+    T: DeblockInt,
+>(
+    d: &mut [S],
+    pos: usize,
+    stride: usize,
+    st: &Strength,
+    bit_depth: u32,
+) {
+    let mut v = [[T::ZERO; 4]; L];
     let (load_lo, load_hi) = if H == 7 { (3, 11) } else { (0, L) };
     let d = if VERTICAL {
         let d = &mut d[pos - H..][..3 * stride + L];
@@ -1354,7 +1458,12 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
         let (r1, rest) = rest.split_at_mut(stride);
         let (r2, r3) = rest.split_at_mut(stride);
         for k in load_lo..load_hi {
-            v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
+            v[k] = [
+                T::from_sample(r0[k]),
+                T::from_sample(r1[k]),
+                T::from_sample(r2[k]),
+                T::from_sample(r3[k]),
+            ];
         }
         d
     } else {
@@ -1362,66 +1471,79 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
         for (k, v) in v[load_lo..load_hi].iter_mut().enumerate() {
             let line = &d[(load_lo + k) * stride..][..4];
             *v = [
-                line[0].into(),
-                line[1].into(),
-                line[2].into(),
-                line[3].into(),
+                T::from_sample(line[0]),
+                T::from_sample(line[1]),
+                T::from_sample(line[2]),
+                T::from_sample(line[3]),
             ];
         }
         d
     };
     let (q0, p0) = (H, H - 1);
     let shift = bit_depth - 8;
-    let (limit, blimit) = (st.limit << shift, st.blimit << shift);
-    let inner = farthest(farthest([0; 4], v[p0 - 1], v[p0]), v[q0 + 1], v[q0]);
+    let (limit, blimit) = (
+        T::from_i32(st.limit << shift),
+        T::from_i32(st.blimit << shift),
+    );
+    let inner = farthest(farthest([T::ZERO; 4], v[p0 - 1], v[p0]), v[q0 + 1], v[q0]);
     let mut outer = inner;
     for k in 2..H.min(4) {
         outer = farthest(outer, v[p0 - k], v[p0 - k + 1]);
         outer = farthest(outer, v[q0 + k], v[q0 + k - 1]);
     }
     let (near, next) = (sub(v[p0], v[q0]), sub(v[p0 - 1], v[q0 + 1]));
-    let mut across = [0; 4];
+    let mut across = [T::ZERO; 4];
     for k in 0..4 {
-        across[k] = near[k].abs() * 2 + (next[k].abs() >> 1);
+        across[k] = (near[k].abs_val() << 1) + (next[k].abs_val() >> 1);
     }
     let mask = and(at_most(outer, limit), at_most(across, blimit));
-    if mask == [0; 4] {
+    if mask == [T::ZERO; 4] {
         return;
     }
-    let one = 1 << shift;
+    let one = T::from_i32(1 << shift);
     let flat_mask = if H == 2 {
-        [0; 4]
+        [T::ZERO; 4]
     } else {
-        and(mask, flat::<H, L>(&v, 1, H.min(4), one))
+        and(mask, flat::<H, L, T>(&v, 1, H.min(4), one))
     };
-    if H == 7 && flat_mask != [0; 4] {
+    if H == 7 && flat_mask != [T::ZERO; 4] {
         if VERTICAL {
             let (r0, rest) = d.split_at_mut(stride);
             let (r1, rest) = rest.split_at_mut(stride);
             let (r2, r3) = rest.split_at_mut(stride);
             for k in 0..3 {
-                v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
+                v[k] = [
+                    T::from_sample(r0[k]),
+                    T::from_sample(r1[k]),
+                    T::from_sample(r2[k]),
+                    T::from_sample(r3[k]),
+                ];
             }
             for k in 11..14 {
-                v[k] = [r0[k].into(), r1[k].into(), r2[k].into(), r3[k].into()];
+                v[k] = [
+                    T::from_sample(r0[k]),
+                    T::from_sample(r1[k]),
+                    T::from_sample(r2[k]),
+                    T::from_sample(r3[k]),
+                ];
             }
         } else {
             for (k, v) in v[..3].iter_mut().enumerate() {
                 let line = &d[k * stride..][..4];
                 *v = [
-                    line[0].into(),
-                    line[1].into(),
-                    line[2].into(),
-                    line[3].into(),
+                    T::from_sample(line[0]),
+                    T::from_sample(line[1]),
+                    T::from_sample(line[2]),
+                    T::from_sample(line[3]),
                 ];
             }
             for (k, v) in v[11..].iter_mut().enumerate() {
                 let line = &d[(11 + k) * stride..][..4];
                 *v = [
-                    line[0].into(),
-                    line[1].into(),
-                    line[2].into(),
-                    line[3].into(),
+                    T::from_sample(line[0]),
+                    T::from_sample(line[1]),
+                    T::from_sample(line[2]),
+                    T::from_sample(line[3]),
                 ];
             }
         }
@@ -1429,38 +1551,44 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
     let mut out = v;
     if flat_mask != mask {
         // The narrow filter process.
-        let (lo, hi) = (-(1 << (bit_depth - 1)), (1 << (bit_depth - 1)) - 1);
-        let off = 0x80 << shift;
-        let not_hev = at_most(inner, st.thresh << shift);
+        let (lo, hi) = (
+            T::from_i32(-(1 << (bit_depth - 1))),
+            T::from_i32((1 << (bit_depth - 1)) - 1),
+        );
+        let off = T::from_i32(0x80 << shift);
+        let not_hev = at_most(inner, T::from_i32(st.thresh << shift));
+        let three = T::from_i32(3);
+        let four = T::from_i32(4);
+        let one_t = T::from_i32(1);
         for k in 0..4 {
             let (ps1, ps0) = (v[p0 - 1][k] - off, v[p0][k] - off);
             let (qs0, qs1) = (v[q0][k] - off, v[q0 + 1][k] - off);
             let filter = (ps1 - qs1).clamp(lo, hi) & !not_hev[k];
-            let filter = (filter + 3 * (qs0 - ps0)).clamp(lo, hi) & mask[k];
-            let filter1 = (filter + 4).clamp(lo, hi) >> 3;
-            let filter2 = (filter + 3).clamp(lo, hi) >> 3;
+            let filter = (filter + (qs0 - ps0).mul3()).clamp(lo, hi) & mask[k];
+            let filter1 = (filter + four).clamp(lo, hi) >> 3;
+            let filter2 = (filter + three).clamp(lo, hi) >> 3;
             out[q0][k] = (qs0 - filter1).clamp(lo, hi) + off;
             out[p0][k] = (ps0 + filter2).clamp(lo, hi) + off;
-            let filter = ((filter1 + 1) >> 1) & not_hev[k];
+            let filter = ((filter1 + one_t) >> 1) & not_hev[k];
             out[q0 + 1][k] = (qs1 - filter).clamp(lo, hi) + off;
             out[p0 - 1][k] = (ps1 + filter).clamp(lo, hi) + off;
         }
     }
     let (mut write_lo, mut write_hi) = (p0 - 1, q0 + 2);
-    if flat_mask != [0; 4] {
+    if flat_mask != [T::ZERO; 4] {
         if H == 3 {
-            wide::<2, 1, 3>(&v, &mut out, flat_mask);
+            wide::<2, 1, 3, T>(&v, &mut out, flat_mask);
             write_lo = 1;
             write_hi = 5;
         } else {
-            wide::<3, 0, 3>(&v, &mut out, flat_mask);
+            wide::<3, 0, 3, T>(&v, &mut out, flat_mask);
             write_lo = H - 3;
             write_hi = H + 3;
         }
         if H == 7 {
-            let flat_mask = and(flat_mask, flat::<H, L>(&v, 4, 7, one));
-            if flat_mask != [0; 4] {
-                wide::<6, 1, 4>(&v, &mut out, flat_mask);
+            let flat_mask = and(flat_mask, flat::<H, L, T>(&v, 4, 7, one));
+            if flat_mask != [T::ZERO; 4] {
+                wide::<6, 1, 4, T>(&v, &mut out, flat_mask);
                 write_lo = 1;
                 write_hi = 13;
             }
@@ -1472,18 +1600,18 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
         let (r2, r3) = rest.split_at_mut(stride);
         for (k, v) in out[write_lo..write_hi].iter().enumerate() {
             let idx = write_lo + k;
-            r0[idx] = S::from_i32(v[0]);
-            r1[idx] = S::from_i32(v[1]);
-            r2[idx] = S::from_i32(v[2]);
-            r3[idx] = S::from_i32(v[3]);
+            r0[idx] = v[0].to_sample();
+            r1[idx] = v[1].to_sample();
+            r2[idx] = v[2].to_sample();
+            r3[idx] = v[3].to_sample();
         }
     } else {
         for (k, v) in out[write_lo..write_hi].iter().enumerate() {
             let line = [
-                S::from_i32(v[0]),
-                S::from_i32(v[1]),
-                S::from_i32(v[2]),
-                S::from_i32(v[3]),
+                v[0].to_sample(),
+                v[1].to_sample(),
+                v[2].to_sample(),
+                v[3].to_sample(),
             ];
             d[(write_lo + k) * stride..][..4].copy_from_slice(&line);
         }
@@ -1493,25 +1621,30 @@ fn filter_edge<const H: usize, const L: usize, const VERTICAL: bool, S: Sample>(
 /// The wide filter process, where `mask` is set: each sample becomes the average of the `2N + 1`
 /// around it, the nearest `2 * N2 + 1` counted twice.
 #[inline(always)]
-fn wide<const N: usize, const N2: usize, const LOG2: u32>(v: &[V4], out: &mut [V4], mask: V4) {
+fn wide<const N: usize, const N2: usize, const LOG2: u32, T: DeblockInt>(
+    v: &[V4<T>],
+    out: &mut [V4<T>],
+    mask: V4<T>,
+) {
     let first = v.len() / 2 - N - 1;
     let v = &v[first..][..2 * N + 2];
     let out = &mut out[first..][..2 * N + 2];
     let last = 2 * N + 1;
-    let mut sum = [0; 4];
+    let mut sum = [T::ZERO; 4];
     for _ in 0..N {
         sum = add(sum, v[0]);
     }
     for &v in &v[1..N + 2] {
         sum = add(sum, v);
     }
+    let round = T::from_i32(1 << (LOG2 - 1));
     for i in 1..last {
         let mut total = add(sum, v[i]);
         if N2 == 1 {
             total = add(add(total, v[i - 1]), v[i + 1]);
         }
         for k in 0..4 {
-            let filtered = (total[k] + (1 << (LOG2 - 1))) >> LOG2;
+            let filtered = (total[k] + round) >> LOG2;
             out[i][k] = (filtered & mask[k]) | (out[i][k] & !mask[k]);
         }
         sum = sub(add(sum, v[(i + 1 + N).min(last)]), v[i.saturating_sub(N)]);
