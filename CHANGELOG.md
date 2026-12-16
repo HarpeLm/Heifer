@@ -1,10 +1,24 @@
 # Changelog
 
-## Unreleased
+## 1.7.0 — 2026-12-16
 
-- **`heifer-js/heic-to`** (heifer-js 1.6.0): a drop-in replacement for the `heic-to` npm package
-  (`isHeic`, and `heicTo` to a `Blob` or an `ImageBitmap`). Migrate by changing the import. Colours
-  are converted to sRGB, which `heic-to` does not do, and decoding runs on the calling thread.
+**Performance**
+
+- **ICC / colour conversion (`heifer`)**: added a multithreaded Q14 fixed-point + 16K L1 target LUT 8-bit fast path in `icc::convert` and multithreaded the `f32` fallback (`decode_srgb_rgba8` on a 12 MP Display P3 iPhone photo dropped from `~70 ms` to **`18.4 ms`**, cutting the colour conversion overhead from `~55 ms` to `~3.3 ms`).
+- **AVIF encoder (`heifer-av1-enc`)**: tightened `Medium` partition/mode/transform-type pruning (`photo.png` `heifer -q 80`: `~190 ms` → `~154 ms`).
+- **AVIF decoder (`heifer-av1-dec`)**: deferred frame plane allocation and dropped per-tile `FrameState` metadata before `merge_planes` to reduce multi-tile peak memory.
+
+**Quality**
+
+- **HEIC encoder (`heifer-hevc-enc`)**: added Psy-RD, Psy-RDOQ, and per-CTU VAQ (`cu_qp_delta`), improving BD-rate SSIM vs `x265` (`medium`: `+4.5 %` → `+3.16 %`, `slow`: `+3.4 %` → `+2.17 %`) and `libheif` (`-13.6 %` → `-12.6 %`).
+- **AVIF encoder (`heifer-av1-enc`)**: added 4×4 Psy-RD and 8-segment VAQ (`segmentation_enabled`), improving BD-rate SSIM vs `svt-av1 p6` (`-8.9 %` → `-1.5 %`) and `aom s6` (`-21.0 %` → `-16.7 %`).
+
+**API & Packaging**
+
+- **Zero external dependencies in minimal decode-only mode**: removed `thiserror` across all workspace crates and gated `miniz_oxide` / `brotli-decompressor` behind the default-on `unci-compression` feature.
+- **Native BGR/BGRA conversions (`heifer`)**: added `Image::to_bgra8`, `Image::to_bgr8`, `Image::<u8>::into_bgra8`, and `Image::<u8>::into_bgr8`.
+- **Encode progress hook (`heifer-av1-enc`, #33)**: added `set_progress_hook`, `ProgressHook`, and `Stage` (`#[non_exhaustive]`) for per-superblock progress reporting.
+- **`heifer-js/heic-to`** (heifer-js 1.6.0): a drop-in replacement for the `heic-to` npm package (`isHeic`, and `heicTo` to a `Blob` or an `ImageBitmap`). Migrate by changing the import. Colours are converted to sRGB, which `heic-to` does not do, and decoding runs on the calling thread.
 
 ## 1.6.2 — 2026-12-15
 
