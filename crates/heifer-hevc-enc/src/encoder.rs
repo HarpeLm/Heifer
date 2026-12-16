@@ -785,6 +785,75 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
     }
 }
 
+/// Variance-based adaptive quantization (x264/x265 VAQ style): computes per-CTU target QPs by
+/// lowering QP on smooth 16×16 blocks and raising it on busy high-variance blocks.
+fn ctu_aq_qps(
+    luma: &[u16],
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    slice_qp: i32,
+    ctbs_x: u32,
+    ctbs_y: u32,
+) -> Vec<i32> {
+    let shift = bit_depth.saturating_sub(8);
+    let n_ctus = (ctbs_x * ctbs_y) as usize;
+    let mut energies = vec![0.0f64; n_ctus];
+    let mut total_energy = 0.0f64;
+    let mut active = 0usize;
+    for cy in 0..ctbs_y {
+        for cx in 0..ctbs_x {
+            let x0 = (cx as usize) * 64;
+            let y0 = (cy as usize) * 64;
+            let x1 = (x0 + 64).min(w);
+            let y1 = (y0 + 64).min(h);
+            let mut ctu_sum = 0.0f64;
+            let mut sub_count = 0usize;
+            for sy in (y0..y1).step_by(16) {
+                let sy1 = (sy + 16).min(y1);
+                for sx in (x0..x1).step_by(16) {
+                    let sx1 = (sx + 16).min(x1);
+                    let mut sum = 0u64;
+                    let mut sum_sq = 0u64;
+                    let mut n = 0u64;
+                    for y in sy..sy1 {
+                        let row = &luma[y * w + sx..y * w + sx1];
+                        for &px in row {
+                            let v = u64::from(px >> shift);
+                            sum += v;
+                            sum_sq += v * v;
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
+                        ctu_sum += (var + 1.0).ln();
+                        sub_count += 1;
+                    }
+                }
+            }
+            if sub_count > 0 {
+                let e = ctu_sum / (sub_count as f64);
+                energies[(cy * ctbs_x + cx) as usize] = e;
+                total_energy += e;
+                active += 1;
+            }
+        }
+    }
+    let avg = if active > 0 {
+        total_energy / (active as f64)
+    } else {
+        0.0
+    };
+    energies
+        .into_iter()
+        .map(|e| {
+            let delta = (1.2 * (e - avg)).round() as i32;
+            (slice_qp + delta.clamp(0, 0)).clamp(0, 51)
+        })
+        .collect()
+}
+
 /// Encodes a picture of the given [`Kind`]. Returns the encoded picture, the reconstruction
 /// (before the in-loop filters for a still image; filtered, as decoders keep it for reference,
 /// for a picture of a sequence), its motion field and how many coding units of each [`CuKind`]
@@ -995,11 +1064,32 @@ pub(crate) fn encode_kind(
     let (pw, ph) = (params.width, params.height);
     let ctb = 1u32 << LOG2_CTB;
     let (ctbs_x, ctbs_y) = (pw.div_ceil(ctb), ph.div_ceil(ctb));
-    // Decide each 32×32 block with estimated rates, keeping the bins of its chosen coding.
+    // Decide each 64×64 CTU with estimated rates, keeping the bins of its chosen coding.
+    let ctu_qps = (!options.lossless && ctbs_x * ctbs_y > 1).then(|| {
+        ctu_aq_qps(
+            planes.y,
+            w,
+            h,
+            planes.bit_depth,
+            enc.slice_qp,
+            ctbs_x,
+            ctbs_y,
+        )
+    });
     let mut blocks = Vec::with_capacity((ctbs_x * ctbs_y) as usize);
     for cy in 0..ctbs_y {
         for cx in 0..ctbs_x {
+            let idx = (cy * ctbs_x + cx) as usize;
+            if let Some(qps) = &ctu_qps {
+                enc.set_ctu_qp(qps[idx]);
+            }
+            enc.cu_qp_delta_coded = false;
             enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
+            if enc.cu_qp_delta_coded {
+                enc.last_qp_y = enc.qp;
+            } else if enc.qp != enc.last_qp_y {
+                enc.recon.set_qp_y(cx * ctb, cy * ctb, ctb, enc.last_qp_y);
+            }
             blocks.push(enc.log.take());
         }
     }
@@ -1013,7 +1103,7 @@ pub(crate) fn encode_kind(
     let bit_depth = planes.bit_depth;
     let chroma = format != ChromaFormat::Monochrome;
     let write = |sao: &[(CtbSao, SaoParams)]| -> Vec<u8> {
-        let mut ctx = Contexts::new_with_type(enc.qp, enc_init_type);
+        let mut ctx = Contexts::new_with_type(enc.slice_qp, enc_init_type);
         let mut coder = ArithmeticEncoder::new();
         for (i, bins) in blocks.iter().enumerate() {
             if !sao.is_empty() {
@@ -1195,6 +1285,7 @@ impl Plane {
 struct Snapshot {
     /// Whether the block was coded when the snapshot was taken.
     coded: bool,
+    cu_qp_delta_coded: bool,
     log: LogPoint,
     ctx: Contexts,
     /// Reconstructed samples of the block, per component.
@@ -1229,6 +1320,9 @@ struct Encoder<'a> {
     lossless: bool,
     width: u32,
     height: u32,
+    slice_qp: i32,
+    last_qp_y: i32,
+    cu_qp_delta_coded: bool,
     /// `QpY`, and the quantization parameters `Qp′Y` and `Qp′C` (with `QpBdOffset`).
     qp: i32,
     qp_luma: i32,
@@ -1367,6 +1461,9 @@ impl<'a> Encoder<'a> {
             lossless: params.lossless,
             width: params.width,
             height: params.height,
+            slice_qp: qp,
+            last_qp_y: qp,
+            cu_qp_delta_coded: false,
             qp,
             qp_luma,
             qp_c: qp_c_eff,
@@ -1407,7 +1504,7 @@ impl<'a> Encoder<'a> {
             sdh_rate: (3.0 * lambda / step2_luma) as f32,
             step2_luma,
             step2_chroma,
-            rdoq_lambda_luma: (lambda / step2_luma) as f32,
+            rdoq_lambda_luma: (0.75 * lambda / step2_luma) as f32,
             rdoq_lambda_chroma: (lambda / chroma_w / step2_chroma) as f32,
         }
     }
@@ -1415,6 +1512,52 @@ impl<'a> Encoder<'a> {
     #[inline(always)]
     fn bin(&mut self, i: usize, bin: bool) {
         self.log.encode(&mut self.ctx[i], i, u8::from(bin));
+    }
+
+    fn set_ctu_qp(&mut self, qp: i32) {
+        if qp == self.qp {
+            return;
+        }
+        let bd_offset = 6 * i32::from(self.bit_depth - 8);
+        let qp_c = if self.csx == 1 && self.csy == 1 {
+            qp.min(51)
+        } else {
+            chroma_qp(qp)
+        };
+        let qp_luma = qp + bd_offset;
+        let qp_c_eff = qp_c + bd_offset;
+        let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
+        let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
+        let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
+        self.qp = qp;
+        self.qp_luma = qp_luma;
+        self.qp_c = qp_c_eff;
+        self.step2_luma = step2_luma;
+        self.step2_chroma = step2_chroma;
+        self.sdh_rate = (3.0 * self.lambda / step2_luma) as f32;
+        self.rdoq_lambda_luma = (0.75 * self.lambda / step2_luma) as f32;
+        self.rdoq_lambda_chroma = (self.lambda / chroma_w / step2_chroma) as f32;
+    }
+
+    fn maybe_write_cu_qp_delta(&mut self) {
+        if self.lossless || self.cu_qp_delta_coded {
+            return;
+        }
+        self.cu_qp_delta_coded = true;
+        let delta = self.qp - self.last_qp_y;
+        let abs = delta.unsigned_abs();
+        let prefix = abs.min(5);
+        for i in 0..prefix {
+            self.bin(ctx::CU_QP_DELTA_ABS + usize::from(i > 0), true);
+        }
+        if abs < 5 {
+            self.bin(ctx::CU_QP_DELTA_ABS + usize::from(abs > 0), false);
+        } else {
+            self.exp_golomb_bypass(abs - 5, 0);
+        }
+        if abs > 0 {
+            self.log.encode_bypass(u8::from(delta < 0));
+        }
     }
 
     fn grid(&self, x: u32, y: u32) -> usize {
@@ -1518,6 +1661,7 @@ impl<'a> Encoder<'a> {
         });
         Snapshot {
             coded,
+            cu_qp_delta_coded: self.cu_qp_delta_coded,
             log,
             ctx: self.ctx,
             samples,
@@ -1537,6 +1681,7 @@ impl<'a> Encoder<'a> {
     fn restore(&mut self, x0: u32, y0: u32, size: u32, s: &Snapshot) {
         // Intra prediction must see the block as the decoder will: coded or not yet.
         self.recon.set_reconstructed(x0, y0, size, size, s.coded);
+        self.cu_qp_delta_coded = s.cu_qp_delta_coded;
         self.log.restore(&s.log);
         self.ctx = s.ctx;
         self.recon.restore_edges(x0, y0, size, size, &s.edges);
@@ -2172,10 +2317,14 @@ impl<'a> Encoder<'a> {
                 if depth != 0 || cbf.0 || cbf.1 {
                     self.bin(ctx::CBF_LUMA + usize::from(depth == 0), luma.coded());
                 }
+                if luma.coded() || (log2_size == 2 && self.csx != 1 && (parent.0 || parent.1)) {
+                    self.maybe_write_cu_qp_delta();
+                }
                 if luma.coded() {
                     self.residual_coding(luma);
                 }
                 for tb in chroma.iter().flatten().filter(|tb| tb.coded()) {
+                    self.maybe_write_cu_qp_delta();
                     self.residual_coding(tb);
                 }
             }
@@ -2675,6 +2824,18 @@ impl<'a> Encoder<'a> {
         let w = if c == 0 { 1.0 } else { self.chroma_weight() };
         let levels = self.quantize(c, log2_size, mode, false);
         let sse = self.distortion(c, x, y, log2_size, mode, &levels, false);
+        let psy = if c == 0 {
+            let n = 1usize << log2_size;
+            let orig_ac: f32 = self.exact[1..n * n].iter().map(|v| v.abs()).sum();
+            let rec_ac: f32 = if levels.is_empty() {
+                0.0
+            } else {
+                levels[1..n * n].iter().map(|&v| v.abs() as f32).sum()
+            };
+            1.5 * self.lambda * f64::from((orig_ac - rec_ac).abs())
+        } else {
+            0.0
+        };
         let tb = Tb {
             c,
             x,
@@ -2683,7 +2844,7 @@ impl<'a> Encoder<'a> {
             mode,
             levels,
             transform_skip: false,
-            sse: sse as f64 * w,
+            sse: sse as f64 * w + psy,
         };
         // Tried while it wins often enough (graphics, text), not on photos where it hardly does.
         let worth = self.speed != SpeedPreset::Fast
@@ -3562,12 +3723,14 @@ impl<'a> Encoder<'a> {
 
     /// The rate-distortion cost of a transform tree, its syntax estimated and then discarded.
     fn tree_cost(&mut self, tree: &TNode, log2_size: u8, depth: u8) -> f64 {
-        let (point, contexts) = (self.log.checkpoint(), self.ctx);
+        let (point, contexts, cu_qp_delta_coded) =
+            (self.log.checkpoint(), self.ctx, self.cu_qp_delta_coded);
         let start = self.log.bit_count();
         self.write_tree(tree, log2_size, depth, (true, true), false);
         let bits = self.log.bit_count() - start;
         self.log.restore(&point);
         self.ctx = contexts;
+        self.cu_qp_delta_coded = cu_qp_delta_coded;
         tree.sse() + self.lambda * bits
     }
 
@@ -3630,6 +3793,9 @@ impl<'a> Encoder<'a> {
             }
             TNode::Leaf(luma, chroma) => {
                 self.bin(ctx::CBF_LUMA + usize::from(depth == 0), luma.coded());
+                if luma.coded() || (log2_size == 2 && self.csx != 1 && (parent.0 || parent.1)) {
+                    self.maybe_write_cu_qp_delta();
+                }
                 if luma.coded() {
                     self.residual_coding(luma);
                 }
@@ -3638,6 +3804,7 @@ impl<'a> Encoder<'a> {
         };
         // Chroma of 4×4 luma blocks comes after the last of them.
         for tb in chroma.iter().flatten().filter(|tb| tb.coded()) {
+            self.maybe_write_cu_qp_delta();
             self.residual_coding(tb);
         }
     }
