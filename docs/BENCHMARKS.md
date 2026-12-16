@@ -123,13 +123,13 @@ Tools detected: `libavif` 1.4.2, `aom` 3.15.3, `dav1d` 1.5.5, `svt-av1` 4.2.0.
 
 ### Still AVIF decoding
 
-Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` decodes the raw AV1 IVF stream to `/dev/null`. In-process columns decode to RGBA in memory, without PNG (median of 5 runs, all cores); `imgalifier-avif` wraps a vendored copy of rav1d.
+Reference AVIFs encoded at quality 80 (`avifenc -s 6 -q 80`). CLI decode to PNG (median of 5 runs); `dav1d` and `heifer-av1-dec` (raw YUV) decode the raw AV1 IVF stream without PNG or RGBA conversion. In-process columns decode to RGBA in memory, without PNG (median of 5 runs, all cores); `imgalifier-avif` wraps a vendored copy of rav1d.
 
-| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
-|---|---|---|---|---|---|---|---|---|---|
-| `photo` | 265 KB | 25 ms | 254 ms | 9 ms | 8 ms | 13 ms | 41.7 dB | 41.7 dB | 41.7 dB |
-| `graphics` | 40 KB | 9 ms | 28 ms | 5 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
-| `photo12` | 757 KB | 105 ms | 1079 ms | 23 ms | 34 ms | 66 ms | 45.4 dB | 45.4 dB | 45.4 dB |
+| Image | Size | `heifer` → PNG | `avifdec` → PNG | `dav1d` (raw) | `heifer-av1-dec` (raw YUV) | `heifer` in-process | `imgalifier-avif` in-process | PSNR `heifer` | PSNR `avifdec` | PSNR `imgalifier-avif` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `photo` | 265 KB | 24 ms | 234 ms | 9 ms | 9 ms | 9 ms | 12 ms | 41.7 dB | 41.7 dB | 41.7 dB |
+| `graphics` | 40 KB | 9 ms | 28 ms | 5 ms | 3 ms | 3 ms | 4 ms | 44.3 dB | 44.3 dB | 44.3 dB |
+| `photo12` | 757 KB | 98 ms | 1085 ms | 22 ms | 34 ms | 38 ms | 55 ms | 45.4 dB | 45.4 dB | 45.4 dB |
 
 ### Still AVIF encoding (`photo.png`)
 
@@ -137,15 +137,15 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 | Encoder | BD-rate (PSNR) | BD-rate (SSIM) | Mean encode time |
 |---|---|---|---|
-| `heifer-medium` | reference | reference | 153 ms |
-| `heifer-fast` | +4.1% | +5.9% | 98 ms |
-| `avifenc (aom s6)` | -8.4% | -18.6% | 116 ms |
-| `svt-av1 (p6, ivf)` | -19.2% | -4.0% | 141 ms |
+| `heifer-medium` | reference | reference | 172 ms |
+| `heifer-fast` | +5.4% | +7.3% | 89 ms |
+| `avifenc (aom s6)` | -7.5% | -18.0% | 107 ms |
+| `svt-av1 (p6, ivf)` | -18.8% | -2.5% | 130 ms |
 
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
 |---|---|---|---|---|
-| `heifer (medium, q=60)` | 12.7 KB | 106 ms | 32 ms | 41.3 dB |
-| `heifer (medium, q=85)` | 23.5 KB | 131 ms | 33 ms | 46.0 dB |
-| `avifenc (aom s6, q=60)` | 18.9 KB | 325 ms | 68 ms | 46.1 dB |
+| `heifer (medium, q=60)` | 12.2 KB | 133 ms | 33 ms | 41.2 dB |
+| `heifer (medium, q=85)` | 22.7 KB | 144 ms | 33 ms | 46.0 dB |
+| `avifenc (aom s6, q=60)` | 18.9 KB | 316 ms | 64 ms | 46.1 dB |
