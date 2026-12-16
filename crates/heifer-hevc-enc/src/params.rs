@@ -269,7 +269,10 @@ impl StreamParams {
         w.ue(0).ue(0); // num_ref_idx_l{0,1}_default_active_minus1
         w.se(self.qp - 26); // init_qp_minus26
         let skip = crate::encoder::TRANSFORM_SKIP && !self.lossless;
-        w.bit(false).bit(skip).bit(false); // constrained intra, transform skip, cu_qp_delta
+        w.bit(false).bit(skip).bit(!self.lossless); // constrained intra, transform skip, cu_qp_delta
+        if !self.lossless {
+            w.ue(0); // diff_cu_qp_delta_depth: one QP per CTU
+        }
         w.se(0).se(0).bit(false); // chroma QP offsets, not in slice headers
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
         w.bit(false).bit(false); // tiles, entropy_coding_sync
