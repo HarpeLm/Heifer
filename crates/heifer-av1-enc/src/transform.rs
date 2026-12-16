@@ -73,38 +73,44 @@ fn brev(bits: u32, x: usize) -> usize {
     x.reverse_bits() >> (usize::BITS - bits)
 }
 
+type V2i64 = [i64; 2];
+
 #[inline(always)]
-fn round2_i64(x: i64, n: u32) -> i64 {
+fn round2_v2i64(x: V2i64, n: u32) -> V2i64 {
     if n == 0 {
         x
     } else {
-        (x + (1i64 << (n - 1)) + (x >> 63)) >> n
+        let half = 1i64 << (n - 1);
+        [
+            (x[0] + half + (x[0] >> 63)) >> n,
+            (x[1] + half + (x[1] >> 63)) >> n,
+        ]
     }
 }
 
 /// Forward adjoint of decoder's `bf`: inverts 2×2 rotation `angle` (with optional pre-read swap).
 #[inline(always)]
-fn fbf(t: &mut [i64], a: usize, b: usize, angle: i32, flip: bool) {
+fn fbf(t: &mut [V2i64], a: usize, b: usize, angle: i32, flip: bool) {
     let (c, s) = (cos128(angle), sin128(angle));
     let (u, v) = if flip { (t[b], t[a]) } else { (t[a], t[b]) };
-    t[a] = round2_i64(u * c + v * s, 12);
-    t[b] = round2_i64(-u * s + v * c, 12);
+    t[a] = round2_v2i64([u[0] * c + v[0] * s, u[1] * c + v[1] * s], 12);
+    t[b] = round2_v2i64([-u[0] * s + v[0] * c, -u[1] * s + v[1] * c], 12);
 }
 
 /// Forward adjoint of decoder's `hd`.
 #[inline(always)]
-fn fhd(t: &mut [i64], a: usize, b: usize, flip: bool) {
+fn fhd(t: &mut [V2i64], a: usize, b: usize, flip: bool) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
     let (u, v) = (t[a], t[b]);
-    t[a] = u + v;
-    t[b] = u - v;
+    t[a] = [u[0] + v[0], u[1] + v[1]];
+    t[b] = [u[0] - v[0], u[1] - v[1]];
 }
 
 /// Forward 1D DCT butterfly (adjoint of `heifer_av1_dec::transform::dct`, stages 30..=1).
-fn fdct<const LEN: usize>(t: &mut [i64]) {
+fn fdct<const LEN: usize>(t: &mut [V2i64]) {
     let n = LEN.ilog2();
-    let t: &mut [i64; LEN] = t.first_chunk_mut().expect("LEN samples");
-    let b = |t: &mut [i64], a: usize, b: usize, angle: usize, flip: bool| {
+    let t: &mut [V2i64; LEN] = t.first_chunk_mut().expect("LEN samples");
+    let b = |t: &mut [V2i64], a: usize, b: usize, angle: usize, flip: bool| {
         fbf(t, a, b, angle as i32, flip)
     };
 
@@ -292,8 +298,8 @@ fn fdct<const LEN: usize>(t: &mut [i64]) {
     }
 }
 
-fn fadst_out_unpermute(t: &mut [i64], n: u32) {
-    let mut copy = [0i64; 16];
+fn fadst_out_unpermute(t: &mut [V2i64], n: u32) {
+    let mut copy = [[0i64; 2]; 16];
     let len = t.len();
     copy[..len].copy_from_slice(t);
     for (i, &c) in copy[..len].iter().enumerate() {
@@ -302,13 +308,13 @@ fn fadst_out_unpermute(t: &mut [i64], n: u32) {
         let cbit = ((i >> 1) & 1) ^ ((i >> 2) & 1);
         let d = (i & 1) ^ ((i >> 1) & 1);
         let idx = ((d << 3) | (cbit << 2) | (b << 1) | a) >> (4 - n);
-        t[idx] = if i & 1 == 1 { -c } else { c };
+        t[idx] = if i & 1 == 1 { [-c[0], -c[1]] } else { c };
     }
 }
 
-fn fadst_in_unpermute(t: &mut [i64]) {
+fn fadst_in_unpermute(t: &mut [V2i64]) {
     let n0 = t.len();
-    let mut copy = [0i64; 16];
+    let mut copy = [[0i64; 2]; 16];
     copy[..n0].copy_from_slice(t);
     for (i, &c) in copy[..n0].iter().enumerate() {
         let orig = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
@@ -316,15 +322,39 @@ fn fadst_in_unpermute(t: &mut [i64]) {
     }
 }
 
-fn fadst4(t: &mut [i64]) {
+fn fadst4(t: &mut [V2i64]) {
     let [x0, x1, x2, x3] = [t[0], t[1], t[2], t[3]];
-    t[0] = round2_i64(1321 * x0 + 2482 * x1 + 3344 * x2 + 3803 * x3, 12);
-    t[1] = round2_i64(3344 * x0 + 3344 * x1 - 3344 * x3, 12);
-    t[2] = round2_i64(3803 * x0 - 1321 * x1 - 3344 * x2 + 2482 * x3, 12);
-    t[3] = round2_i64(2482 * x0 - 3803 * x1 + 3344 * x2 - 1321 * x3, 12);
+    t[0] = round2_v2i64(
+        [
+            1321 * x0[0] + 2482 * x1[0] + 3344 * x2[0] + 3803 * x3[0],
+            1321 * x0[1] + 2482 * x1[1] + 3344 * x2[1] + 3803 * x3[1],
+        ],
+        12,
+    );
+    t[1] = round2_v2i64(
+        [
+            3344 * x0[0] + 3344 * x1[0] - 3344 * x3[0],
+            3344 * x0[1] + 3344 * x1[1] - 3344 * x3[1],
+        ],
+        12,
+    );
+    t[2] = round2_v2i64(
+        [
+            3803 * x0[0] - 1321 * x1[0] - 3344 * x2[0] + 2482 * x3[0],
+            3803 * x0[1] - 1321 * x1[1] - 3344 * x2[1] + 2482 * x3[1],
+        ],
+        12,
+    );
+    t[3] = round2_v2i64(
+        [
+            2482 * x0[0] - 3803 * x1[0] + 3344 * x2[0] - 1321 * x3[0],
+            2482 * x0[1] - 3803 * x1[1] + 3344 * x2[1] - 1321 * x3[1],
+        ],
+        12,
+    );
 }
 
-fn fadst8(t: &mut [i64]) {
+fn fadst8(t: &mut [V2i64]) {
     fadst_out_unpermute(t, 3);
     for i in 0..2 {
         fbf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
@@ -346,7 +376,7 @@ fn fadst8(t: &mut [i64]) {
     fadst_in_unpermute(t);
 }
 
-fn fadst16(t: &mut [i64]) {
+fn fadst16(t: &mut [V2i64]) {
     fadst_out_unpermute(t, 4);
     for i in 0..4 {
         fbf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
@@ -385,13 +415,13 @@ fn fadst16(t: &mut [i64]) {
     fadst_in_unpermute(t);
 }
 
-fn fidentity(t: &mut [i64], n: u32) {
+fn fidentity(t: &mut [V2i64], n: u32) {
     for v in t.iter_mut() {
         *v = match n {
-            2 => round2_i64(*v * 5793, 12),
-            3 => *v << 1,
-            4 => round2_i64(*v * 11586, 12),
-            _ => *v << 2,
+            2 => round2_v2i64([v[0] * 5793, v[1] * 5793], 12),
+            3 => [v[0] << 1, v[1] << 1],
+            4 => round2_v2i64([v[0] * 11586, v[1] * 11586], 12),
+            _ => [v[0] << 2, v[1] << 2],
         };
     }
 }
@@ -403,7 +433,7 @@ enum Kind {
     Identity,
 }
 
-fn ftransform_1d(t: &mut [i64], kind: Kind, n: u32) {
+fn ftransform_1d(t: &mut [V2i64], kind: Kind, n: u32) {
     match (kind, n) {
         (Kind::Dct, 2) => fdct::<4>(t),
         (Kind::Dct, 3) => fdct::<8>(t),
@@ -676,32 +706,41 @@ impl Forward {
             return;
         }
         let (tw, th) = (w.min(32), h.min(32));
-        let mut line = [0i64; 64];
-        // Scale input up by 64 (`<< 6`) before 1D row pass to keep fixed-point butterfly accuracy.
-        for y in 0..h {
-            let src = &residual[y * w..][..w];
-            for (d, &s) in line[..w].iter_mut().zip(src) {
-                *d = i64::from(s) << 6;
+        let mut line = [[0i64; 2]; 64];
+        // Scale input up by 64 (`<< 6`) before 1D row pass, processing 2 rows at a time in V2i64.
+        for y in (0..h).step_by(2) {
+            let r0 = &residual[y * w..][..w];
+            let r1 = &residual[(y + 1) * w..][..w];
+            for x in 0..w {
+                line[x] = [i64::from(r0[x]) << 6, i64::from(r1[x]) << 6];
             }
             ftransform_1d(&mut line[..w], row_kind, log2w);
-            self.tmp[y * tw..][..tw].copy_from_slice(&line[..tw]);
+            let tmp0 = &mut self.tmp[y * tw..][..tw];
+            for (d, v) in tmp0.iter_mut().zip(&line[..tw]) {
+                *d = v[0];
+            }
+            let tmp1 = &mut self.tmp[(y + 1) * tw..][..tw];
+            for (d, v) in tmp1.iter_mut().zip(&line[..tw]) {
+                *d = v[1];
+            }
         }
 
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let shift = log2w + log2h - 4 - rs;
         let rect = log2w.abs_diff(log2h) == 1;
-        for j in 0..tw {
+        for j in (0..tw).step_by(2) {
             for y in 0..h {
-                line[y] = self.tmp[y * tw + j];
+                line[y] = [self.tmp[y * tw + j], self.tmp[y * tw + j + 1]];
             }
             ftransform_1d(&mut line[..h], col_kind, log2h);
             for i in 0..th {
                 let v = if rect {
-                    round2_i64(line[i] * 5793, shift + 12)
+                    round2_v2i64([line[i][0] * 5793, line[i][1] * 5793], shift + 12)
                 } else {
-                    round2_i64(line[i], shift)
+                    round2_v2i64(line[i], shift)
                 };
-                out_q4[i * tw + j] = v as i32;
+                out_q4[i * tw + j] = v[0] as i32;
+                out_q4[i * tw + j + 1] = v[1] as i32;
             }
         }
     }
@@ -711,6 +750,14 @@ impl Forward {
 mod tests {
     use super::*;
     use heifer_av1_dec::transform::inverse_2d_into;
+
+    fn round2_i64(x: i64, n: u32) -> i64 {
+        if n == 0 {
+            x
+        } else {
+            (x + (1i64 << (n - 1)) + (x >> 63)) >> n
+        }
+    }
 
     #[test]
     fn i32x4_small_8bit_matches_i64() {
