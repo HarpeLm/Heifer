@@ -9,6 +9,7 @@ description = "Compares heifer with other HEIC decoders and encoders (see run.py
 # and nothing of it ships with heifer.
 [dependencies]
 heifer = { path = "../crates/heifer" }
+heifer-av1-dec = { path = "../crates/heifer-av1-dec" }
 heic-rs = "=0.1.5"
 heic = "=0.1.6"
 heic-decoder = "=0.1.1"
