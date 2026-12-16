@@ -585,7 +585,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
             usize::from(seq.color.subsampling_y),
         );
         let planes = if alloc_planes {
-            alloc_area_planes(num_planes, sub_x, sub_y, mi_stride, rows, &area_rows, &area_cols)
+            alloc_area_planes(
+                num_planes, sub_x, sub_y, mi_stride, rows, &area_rows, &area_cols,
+            )
         } else {
             Vec::new()
         };
