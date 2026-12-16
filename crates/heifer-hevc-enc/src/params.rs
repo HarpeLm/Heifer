@@ -5,6 +5,9 @@
 //! 32×32 split twice at most, sign data hiding, deblocking and SAO. Lossless streams code every
 //! coding unit with `cu_transquant_bypass_flag` and disable the in-loop filters.
 
+/// Quantization group depth relative to 64×64 CTU (`1` = 32×32 QGs).
+pub(crate) const DIFF_CU_QP_DELTA_DEPTH: u8 = 1;
+
 /// Writes bits MSB-first, with Exp-Golomb codes.
 #[derive(Debug, Default)]
 pub(crate) struct BitWriter {
@@ -271,7 +274,7 @@ impl StreamParams {
         let skip = crate::encoder::TRANSFORM_SKIP && !self.lossless;
         w.bit(false).bit(skip).bit(!self.lossless); // constrained intra, transform skip, cu_qp_delta
         if !self.lossless {
-            w.ue(0); // diff_cu_qp_delta_depth: one QP per CTU
+            w.ue(u32::from(DIFF_CU_QP_DELTA_DEPTH));
         }
         w.se(0).se(0).bit(false); // chroma QP offsets, not in slice headers
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
