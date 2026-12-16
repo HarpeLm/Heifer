@@ -9,8 +9,9 @@ Items are ordered by user impact.
 
 ## Status
 
-- Latest release: heifer 1.3.0 on crates.io, heifer-js 1.4.0 on npm (with the `heifer-js/heic2any`
-  drop-in) — full HEIC + AVIF decoding and encoding (`avif-encoder`), colour
+- Latest release: heifer 1.7.0 on crates.io and heifer-js 1.7.0 on npm (with the
+  `heifer-js/heic2any` and `heifer-js/heic-to` drop-ins) — full HEIC + AVIF decoding and encoding
+  (`avif-encoder`), colour
   management (RGB/Gray/CMYK/Lab ICC profiles + `unci` CMYK), advanced HDR (`tmap`, `clli`, `mdcv`,
   `HdrImage::tone_map`), HEVC extended precision (up to 16-bit inter), bounded previews
   (`PreviewOptions`, `decode_preview_rgba8`), and WASM (`heifer-js`).
@@ -146,6 +147,18 @@ with `heifer-av1-dec` and `dav1d`.
   inter TX splitting.
 
 ## Next
+
+### Product consolidation
+
+The codec and container foundations are mature. The next phase focuses on reducing adoption
+friction rather than adding another large codec subsystem:
+
+- keep Rust, CLI and npm releases aligned at the same version unless a deliberate exception is
+  documented;
+- test the npm/WASM build and Node API in CI, not only during releases;
+- keep compatibility, resource-limit and migration documentation current;
+- grow the set of real-device fixtures, especially recent iPhone, Pixel, Samsung and Xiaomi files;
+- turn successful `libheif-rs` migrations into small, maintained integration examples.
 
 ### 1. Real files from recent devices
 
