@@ -928,6 +928,68 @@ impl SequenceEncoder {
         self.encode_frame_with_q(planes, tiles, 0)
     }
 
+    /// Computes variance-based adaptive quantization (VAQ) segmentation for a still frame:
+    /// 8 segments per 16×16 block (`ln(var + 1)`), lowering `q_idx` on smooth regions and raising it
+    /// on busy high-variance regions.
+    fn build_vaq_segmentation<S: Sample>(
+        luma: &Plane<S>,
+        w: usize,
+        h: usize,
+        bit_depth: u8,
+        base_q_idx: u8,
+    ) -> (Option<[i8; 8]>, Arc<[u8]>, usize) {
+        let shift = bit_depth.saturating_sub(8);
+        let bw = w.div_ceil(16);
+        let bh = h.div_ceil(16);
+        let mut energies = vec![0.0f64; bw * bh];
+        let mut sum_e = 0.0f64;
+        let mut count = 0usize;
+        for by in 0..bh {
+            let y0 = by * 16;
+            let y1 = (y0 + 16).min(h);
+            for bx in 0..bw {
+                let x0 = bx * 16;
+                let x1 = (x0 + 16).min(w);
+                let mut sum = 0u64;
+                let mut sum_sq = 0u64;
+                let mut n = 0u64;
+                for y in y0..y1 {
+                    let row = &luma.data[luma.idx(x0, y)..][..(x1 - x0)];
+                    for &px in row {
+                        let v = u64::from((px.to_i32() >> shift).max(0) as u32);
+                        sum += v;
+                        sum_sq += v * v;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
+                    let e = (var + 1.0).ln();
+                    energies[by * bw + bx] = e;
+                    sum_e += e;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return (None, Arc::from([]), 0);
+        }
+        let avg = sum_e / (count as f64);
+        let seg_map: Vec<u8> = energies
+            .into_iter()
+            .map(|e| ((1.2 * (e - avg) + 3.5).round() as i32).clamp(0, 7) as u8)
+            .collect();
+        let max_d = (i32::from(base_q_idx) / 4).clamp(6, 22);
+        let base_table = [-100i32, -65, -35, -15, 15, 35, 65, 100];
+        let q = i32::from(base_q_idx);
+        let deltas: [i8; 8] = std::array::from_fn(|i| {
+            let raw = (base_table[i] * max_d + if base_table[i] >= 0 { 50 } else { -50 }) / 100;
+            let clamped_q = (q + raw).clamp(1, 255);
+            (clamped_q - q).clamp(-127, 127) as i8
+        });
+        (Some(deltas), Arc::from(seg_map), bw)
+    }
+
     fn encode_frame_with_q(
         &mut self,
         planes: Planes<'_>,
@@ -1320,6 +1382,12 @@ fn encode_internal_typed<S: Sample>(
         }
     }
     let enable_jnt_comp = seq.enable_jnt_comp && is_inter_frame;
+    let (seg_q_deltas, seg_map, seg_map_stride) =
+        if still_picture && !lossless && base_q_idx > 1 && w * h > 64 * 64 {
+            SequenceEncoder::build_vaq_segmentation(&source[0], w, h, bit_depth, base_q_idx)
+        } else {
+            (None, Arc::from([]), 0)
+        };
     let mut f = FrameState {
         mi_rows,
         mi_cols,
@@ -1333,6 +1401,9 @@ fn encode_internal_typed<S: Sample>(
         num_planes: inputs.len(),
         bit_depth: u32::from(bit_depth),
         base_q_idx,
+        seg_q_deltas,
+        seg_map: Arc::clone(&seg_map),
+        seg_map_stride,
         tx_mode_select,
         reduced_tx_set,
         edge_filter: seq.enable_intra_edge_filter,
@@ -1424,6 +1495,9 @@ fn encode_internal_typed<S: Sample>(
                 num_planes,
                 bit_depth: u32::from(bit_depth),
                 base_q_idx,
+                seg_q_deltas,
+                seg_map: Arc::clone(&seg_map),
+                seg_map_stride,
                 tx_mode_select,
                 reduced_tx_set,
                 edge_filter: seq.enable_intra_edge_filter,
@@ -1631,6 +1705,7 @@ fn encode_internal_typed<S: Sample>(
         reference_select: plan.reference_select && is_inter_frame,
         skip_mode_present: skip_mode_frames.is_some(),
         base_q_idx,
+        seg_q_deltas,
         loop_filter: filter_res.loop_filter,
         loop_filter_sharpness: filter_res.loop_filter_sharpness,
         cdef: filter_res.cdef,
