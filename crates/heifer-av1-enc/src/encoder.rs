@@ -1815,6 +1815,7 @@ mod tests {
             (77, 45, 8, Yuv444, 1),
             (130, 70, 12, Yuv444, 1),
             (200, 130, 8, Yuv444, 4),
+            (64, 320, 8, Yuv420, 2), // Slow: several rows of restoration units
         ];
         for (i, &(w, h, bit_depth, format, tiles)) in cases.iter().enumerate() {
             let monochrome = format == Monochrome;
@@ -1955,6 +1956,37 @@ mod tests {
         assert_eq!(frames1.len(), 1);
         let p1 = dec.decode(&frames1[0]).unwrap().unwrap();
         assert_eq!(p1.planes, f1.reconstruction);
+    }
+
+    /// The next frames are predicted from what loop restoration left.
+    #[test]
+    fn restored_references_match_the_decoder() {
+        let (w, h) = (64usize, 320usize);
+        let config = EncoderConfig::default()
+            .with_base_q_idx(120)
+            .with_speed(SpeedPreset::Slow);
+        let mut encoder = SequenceEncoder::new(w as u32, h as u32, config);
+        let mut decoder = heifer_av1_dec::Decoder::new();
+        let mut parser = None;
+        for t in 0..2 {
+            let (y, u, v) = (
+                gradient(w, h, 7 + t),
+                gradient(w / 2, h / 2, 3),
+                gradient(w / 2, h / 2, 5),
+            );
+            let planes = Planes {
+                y: &y,
+                chroma: Some((&u, &v)),
+                bit_depth: 8,
+            };
+            let image = encoder.encode_frame(planes).unwrap();
+            let parser = parser.get_or_insert_with(|| {
+                heifer_av1_dec::FrameParser::from_config(&image.sequence_header).unwrap()
+            });
+            let frames = parser.parse(&image.frame_data).unwrap();
+            let picture = decoder.decode(&frames[0]).unwrap().unwrap();
+            assert!(picture.planes == image.reconstruction, "frame {t}");
+        }
     }
 
     #[test]
