@@ -45,12 +45,9 @@ fn sin128(angle: i32) -> i32 {
     COS256[((angle - 64) & 255) as usize]
 }
 
-/// Four rows or four columns.
-type V4 = [i32; 4];
-
-/// Rows or columns that go through a transform together: `[i32; 4]`, or `[i16; N]` in 8-bit
-/// pictures, whose values all fit in 16 bits.
-trait Lanes<const WIDE: bool>: Copy {
+/// One value of a row or a column: `i32`, or `i16` in 8-bit pictures, whose values all fit in 16
+/// bits.
+trait Value<const WIDE: bool>: Copy {
     const ZERO: Self;
     /// `Round2( a * c + b * s, 12 )`.
     fn mul(a: Self, c: i32, b: Self, s: i32) -> Self;
@@ -64,90 +61,83 @@ trait Lanes<const WIDE: bool>: Copy {
 }
 
 /// The 20-bit rows of 12-bit pictures are `WIDE`: their products need 64 bits.
-impl<const WIDE: bool> Lanes<WIDE> for V4 {
-    const ZERO: Self = [0; 4];
+impl<const WIDE: bool> Value<WIDE> for i32 {
+    const ZERO: Self = 0;
 
     #[inline(always)]
     fn mul(a: Self, c: i32, b: Self, s: i32) -> Self {
-        std::array::from_fn(|k| {
-            if WIDE {
-                let sum = i64::from(a[k]) * i64::from(c) + i64::from(b[k]) * i64::from(s);
-                ((sum + 2048) >> 12) as i32
-            } else {
-                round2(a[k].wrapping_mul(c).wrapping_add(b[k].wrapping_mul(s)), 12)
-            }
-        })
+        if WIDE {
+            let sum = i64::from(a) * i64::from(c) + i64::from(b) * i64::from(s);
+            ((sum + 2048) >> 12) as i32
+        } else {
+            round2(a.wrapping_mul(c).wrapping_add(b.wrapping_mul(s)), 12)
+        }
     }
 
     #[inline(always)]
     fn hadamard(a: Self, b: Self, r: u32) -> (Self, Self) {
         let (lo, hi) = (-(1 << (r - 1)), (1 << (r - 1)) - 1);
         (
-            std::array::from_fn(|k| a[k].wrapping_add(b[k]).max(lo).min(hi)),
-            std::array::from_fn(|k| a[k].wrapping_sub(b[k]).max(lo).min(hi)),
+            a.wrapping_add(b).max(lo).min(hi),
+            a.wrapping_sub(b).max(lo).min(hi),
         )
     }
 
     #[inline(always)]
     fn neg(self) -> Self {
-        self.map(i32::wrapping_neg)
+        self.wrapping_neg()
     }
 
     #[inline(always)]
     fn double(self) -> Self {
-        self.map(|v| v.wrapping_mul(2))
+        self.wrapping_mul(2)
     }
 
     #[inline(always)]
     fn mul4(v: [Self; 4], m: [i32; 4]) -> Self {
-        std::array::from_fn(|k| {
-            if WIDE {
-                let sum: i64 = (0..4).map(|i| i64::from(v[i][k]) * i64::from(m[i])).sum();
-                ((sum + 2048) >> 12) as i32
-            } else {
-                let sum = (0..4).fold(0i32, |s, i| s.wrapping_add(v[i][k].wrapping_mul(m[i])));
-                round2(sum, 12)
-            }
-        })
+        if WIDE {
+            let sum: i64 = (0..4).map(|i| i64::from(v[i]) * i64::from(m[i])).sum();
+            ((sum + 2048) >> 12) as i32
+        } else {
+            let sum = (0..4).fold(0i32, |s, i| s.wrapping_add(v[i].wrapping_mul(m[i])));
+            round2(sum, 12)
+        }
     }
 }
 
 /// `r` is always 16 here, which saturation gives.
-impl<const N: usize> Lanes<false> for [i16; N] {
-    const ZERO: Self = [0; N];
+impl Value<false> for i16 {
+    const ZERO: Self = 0;
 
     #[inline(always)]
     fn mul(a: Self, c: i32, b: Self, s: i32) -> Self {
-        std::array::from_fn(|k| round2(i32::from(a[k]) * c + i32::from(b[k]) * s, 12) as i16)
+        round2(i32::from(a) * c + i32::from(b) * s, 12) as i16
     }
 
     #[inline(always)]
     fn hadamard(a: Self, b: Self, _: u32) -> (Self, Self) {
-        (
-            std::array::from_fn(|k| a[k].saturating_add(b[k])),
-            std::array::from_fn(|k| a[k].saturating_sub(b[k])),
-        )
+        (a.saturating_add(b), a.saturating_sub(b))
     }
 
     #[inline(always)]
     fn neg(self) -> Self {
-        self.map(i16::wrapping_neg)
+        self.wrapping_neg()
     }
 
     #[inline(always)]
     fn double(self) -> Self {
-        self.map(|v| v.wrapping_mul(2))
+        self.wrapping_mul(2)
     }
 
     #[inline(always)]
     fn mul4(v: [Self; 4], m: [i32; 4]) -> Self {
-        std::array::from_fn(|k| round2((0..4).map(|i| i32::from(v[i][k]) * m[i]).sum(), 12) as i16)
+        round2((0..4).map(|i| i32::from(v[i]) * m[i]).sum(), 12) as i16
     }
 }
 
 /// The butterfly rotation `B( a, b, angle, flip )`.
 #[inline(always)]
-fn bf<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], a: usize, b: usize, angle: i32, flip: bool) {
+fn bf<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, angle: i32, flip: bool) {
     let (c, s) = (cos128(angle), sin128(angle));
     let (ta, tb) = (t[a], t[b]);
     let (a, b) = if flip { (b, a) } else { (a, b) };
@@ -157,15 +147,15 @@ fn bf<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], a: usize, b: usize, angle: 
 
 /// The Hadamard rotation `H( a, b, flip, r )`.
 #[inline(always)]
-fn hd<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], a: usize, b: usize, flip: bool, r: u32) {
+fn hd<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, flip: bool, r: u32) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
     (t[a], t[b]) = V::hadamard(t[a], t[b], r);
 }
 
-/// The inverse DCT process on the first `LEN` values of `t`.
-fn dct<const LEN: usize, const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) {
+/// The inverse DCT process.
+#[inline(always)]
+fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: u32) {
     let n = LEN.ilog2();
-    let t: &mut [V; LEN] = t.first_chunk_mut().expect("LEN samples");
     let copy = *t;
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[brev(n, i)];
@@ -353,33 +343,27 @@ fn dct<const LEN: usize, const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) 
     }
 }
 
-fn adst_in_permute<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V]) {
-    let n0 = t.len();
-    let mut copy = [V::ZERO; 16];
-    copy[..n0].copy_from_slice(t);
+#[inline(always)]
+fn adst_in_permute<const LEN: usize, V: Copy>(t: &mut [V; LEN]) {
+    let copy = *t;
     for (i, v) in t.iter_mut().enumerate() {
-        *v = copy[if i & 1 == 1 { i - 1 } else { n0 - i - 1 }];
+        *v = copy[if i & 1 == 1 { i - 1 } else { LEN - i - 1 }];
     }
 }
 
-fn adst_out_permute<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], n: u32) {
-    let mut copy = [V::ZERO; 16];
-    copy[..t.len()].copy_from_slice(t);
-    for (i, v) in t.iter_mut().enumerate() {
-        let a = (i >> 3) & 1;
-        let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
-        let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
-        let d = (i & 1) ^ ((i >> 1) & 1);
-        let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-        *v = if i & 1 == 1 {
-            copy[idx].neg()
-        } else {
-            copy[idx]
-        };
+#[inline(always)]
+fn adst_out_permute<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN]) {
+    // Where the outputs of 16 samples come from; those of 8 are the first, halved.
+    const FROM: [usize; 16] = [0, 8, 12, 4, 6, 14, 10, 2, 3, 11, 15, 7, 5, 13, 9, 1];
+    let copy = *t;
+    for i in 0..LEN / 2 {
+        t[2 * i] = copy[FROM[2 * i] * LEN / 16];
+        t[2 * i + 1] = copy[FROM[2 * i + 1] * LEN / 16].neg();
     }
 }
 
-fn adst4<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V]) {
+#[inline(always)]
+fn adst4<const WIDE: bool, V: Value<WIDE>>(t: &mut [V; 4]) {
     // From SINPI_1_9..SINPI_4_9: 1321, 2482, 3344, 3803.
     const MATRIX: [[i32; 4]; 4] = [
         [1321, 3344, 3803, 2482],
@@ -387,13 +371,14 @@ fn adst4<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V]) {
         [3344, 0, -3344, 3344],
         [3803, -3344, 2482, -1321],
     ];
-    let [a, b, c, d] = [t[0], t[1], t[2], t[3]];
+    let copy = *t;
     for (v, m) in t.iter_mut().zip(MATRIX) {
-        *v = V::mul4([a, b, c, d], m);
+        *v = V::mul4(copy, m);
     }
 }
 
-fn adst8<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) {
+#[inline(always)]
+fn adst8<const WIDE: bool, V: Value<WIDE>>(t: &mut [V; 8], r: u32) {
     adst_in_permute(t);
     for i in 0..4 {
         bf(t, 2 * i, 2 * i + 1, 60 - 16 * i as i32, true);
@@ -412,10 +397,11 @@ fn adst8<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) {
     for i in 0..2 {
         bf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
     }
-    adst_out_permute(t, 3);
+    adst_out_permute(t);
 }
 
-fn adst16<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) {
+#[inline(always)]
+fn adst16<const WIDE: bool, V: Value<WIDE>>(t: &mut [V; 16], r: u32) {
     adst_in_permute(t);
     for i in 0..8 {
         bf(t, 2 * i, 2 * i + 1, 62 - 8 * i as i32, true);
@@ -451,17 +437,16 @@ fn adst16<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], r: u32) {
     for i in 0..4 {
         bf(t, 2 + 4 * i, 3 + 4 * i, 32, true);
     }
-    adst_out_permute(t, 4);
+    adst_out_permute(t);
 }
 
-fn identity<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], n: u32) {
-    for v in t.iter_mut() {
-        *v = match n {
-            2 => V::mul(*v, 5793, V::ZERO, 0),
-            3 => v.double(),
-            4 => V::mul(*v, 11586, V::ZERO, 0),
-            _ => v.double().double(),
-        };
+#[inline(always)]
+fn identity<const WIDE: bool, V: Value<WIDE>>(v: V, n: u32) -> V {
+    match n {
+        2 => V::mul(v, 5793, V::ZERO, 0),
+        3 => v.double(),
+        4 => V::mul(v, 11586, V::ZERO, 0),
+        _ => v.double().double(),
     }
 }
 
@@ -487,22 +472,84 @@ enum Kind {
     Identity,
 }
 
-fn transform_1d<const WIDE: bool, V: Lanes<WIDE>>(t: &mut [V], kind: Kind, n: u32, r: u32) {
+/// Transforms `LEN` values of each of the `N` rows or columns of `t`, zero from `USED` on.
+///
+/// The loop on the rows or columns is the outer one, with no exit: this is what compilers
+/// vectorize, and they remove the steps on zeros.
+#[inline(never)]
+fn for_each<const LEN: usize, const USED: usize, const N: usize, const WIDE: bool, V>(
+    t: &mut [[V; N]],
+    transform: impl Fn(&mut [V; LEN]),
+) where
+    V: Value<WIDE>,
+{
+    let t: &mut [[V; N]; LEN] = t.first_chunk_mut().expect("LEN values");
+    for k in 0..N {
+        let mut v = [V::ZERO; LEN];
+        for i in 0..USED {
+            v[i] = t[i][k];
+        }
+        transform(&mut v);
+        for i in 0..LEN {
+            t[i][k] = v[i];
+        }
+    }
+}
+
+/// Transforms the first `1 << n` values of `N` rows or columns, of which only the first `used` are
+/// set: the others are zero.
+fn transform_1d<const N: usize, const WIDE: bool, V: Value<WIDE>>(
+    t: &mut [[V; N]],
+    kind: Kind,
+    n: u32,
+    used: usize,
+    r: u32,
+) {
+    // What is read below.
+    let read = match (kind, n) {
+        (Kind::Identity, _) => 1 << n,
+        (_, 6) => {
+            if used <= 8 {
+                8
+            } else {
+                32
+            }
+        }
+        (Kind::Adst, 4) => used.next_power_of_two().max(8),
+        _ => used.next_power_of_two().max(4),
+    };
+    t[used..read].fill([V::ZERO; N]);
     match (kind, n) {
-        (Kind::Dct, 2) => dct::<4, WIDE, V>(t, r),
-        (Kind::Dct, 3) => dct::<8, WIDE, V>(t, r),
-        (Kind::Dct, 4) => dct::<16, WIDE, V>(t, r),
-        (Kind::Dct, 5) => dct::<32, WIDE, V>(t, r),
-        (Kind::Dct, _) => dct::<64, WIDE, V>(t, r),
-        (Kind::Adst, 2) => adst4(t),
-        (Kind::Adst, 3) => adst8(t, r),
-        (Kind::Adst, _) => adst16(t, r),
-        (Kind::Identity, _) => identity(t, n),
+        (Kind::Dct, 2) => for_each::<4, 4, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 3) if used <= 4 => for_each::<8, 4, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 3) => for_each::<8, 8, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 4) if used <= 4 => for_each::<16, 4, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 4) if used <= 8 => for_each::<16, 8, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 4) => for_each::<16, 16, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 5) if used <= 4 => for_each::<32, 4, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 5) if used <= 8 => for_each::<32, 8, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 5) if used <= 16 => for_each::<32, 16, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, 5) => for_each::<32, 32, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Dct, _) if used <= 8 => for_each::<64, 8, N, WIDE, V>(t, |v| dct(v, r)),
+        // The others are always zero.
+        (Kind::Dct, _) => for_each::<64, 32, N, WIDE, V>(t, |v| dct(v, r)),
+        (Kind::Adst, 2) => for_each::<4, 4, N, WIDE, V>(t, adst4),
+        (Kind::Adst, 3) if used <= 4 => for_each::<8, 4, N, WIDE, V>(t, |v| adst8(v, r)),
+        (Kind::Adst, 3) => for_each::<8, 8, N, WIDE, V>(t, |v| adst8(v, r)),
+        (Kind::Adst, _) if used <= 8 => for_each::<16, 8, N, WIDE, V>(t, |v| adst16(v, r)),
+        (Kind::Adst, _) => for_each::<16, 16, N, WIDE, V>(t, |v| adst16(v, r)),
+        (Kind::Identity, _) => {
+            for t in &mut t[..1 << n] {
+                for v in t {
+                    *v = identity(*v, n);
+                }
+            }
+        }
     }
 }
 
 #[inline(always)]
-fn transpose(m: [V4; 4]) -> [V4; 4] {
+fn transpose(m: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
     std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
 }
 
@@ -572,12 +619,12 @@ pub(crate) struct Output<'a, S> {
 }
 
 /// [`inverse_2d_into`] for 8-bit pictures, where 16 bits are enough, without the lossless
-/// transform. `coefs` holds the coefficients column by column and is zeroed; the residual is
-/// added to `out`.
+/// transform. `coefs` holds the coefficients column by column, zero from row `rows` and column
+/// `cols` on, and is zeroed; the residual is added to `out`.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
 pub(crate) fn add_inverse_2d_8bit<S: Sample>(
     coefs: &mut [i16],
-    rows: usize,
+    (rows, cols): (usize, usize),
     log2w: u32,
     log2h: u32,
     tx_type: u8,
@@ -586,9 +633,27 @@ pub(crate) fn add_inverse_2d_8bit<S: Sample>(
     scratch: &mut Scratch,
 ) {
     if log2w.min(log2h) == 2 {
-        add_inverse_2d::<4, S>(coefs, rows, log2w, log2h, tx_type, row_shift, out, scratch);
+        add_inverse_2d::<4, S>(
+            coefs,
+            (rows, cols),
+            log2w,
+            log2h,
+            tx_type,
+            row_shift,
+            out,
+            scratch,
+        );
     } else {
-        add_inverse_2d::<8, S>(coefs, rows, log2w, log2h, tx_type, row_shift, out, scratch);
+        add_inverse_2d::<8, S>(
+            coefs,
+            (rows, cols),
+            log2w,
+            log2h,
+            tx_type,
+            row_shift,
+            out,
+            scratch,
+        );
     }
 }
 
@@ -596,7 +661,7 @@ pub(crate) fn add_inverse_2d_8bit<S: Sample>(
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
 fn add_inverse_2d<const N: usize, S: Sample>(
     coefs: &mut [i16],
-    rows: usize,
+    (rows, cols): (usize, usize),
     log2w: u32,
     log2h: u32,
     tx_type: u8,
@@ -607,48 +672,62 @@ fn add_inverse_2d<const N: usize, S: Sample>(
     // `Round2( v, n )` without wider integers.
     let round = |v: i16, n: u32| (v >> n) + (v >> n.saturating_sub(1) & i16::from(n > 0));
     let (w, h) = (1usize << log2w, 1usize << log2h);
-    let (tw, th) = (w.min(32), h.min(32));
+    let th = h.min(32);
     let (row_kind, col_kind) = kinds(tx_type);
     let (strips, t) = scratch.split_at_mut(64 * 64);
     let t = &mut t.as_chunks_mut::<N>().0[..w];
     // The block as strips of `N` columns, which the column transforms change in place.
     let strips = &mut strips.as_chunks_mut::<N>().0[..w * h / N];
-    let rows = rows.next_multiple_of(N);
+    let (used, rows) = (rows, rows.next_multiple_of(N));
     for i in (0..rows).step_by(N) {
-        for (t, column) in t.iter_mut().zip(coefs.chunks_exact_mut(th)) {
+        let t_used = &mut t[..cols];
+        for (t, column) in t_used.iter_mut().zip(coefs.chunks_exact_mut(th)) {
             let column = &mut column[i..i + N];
             t.copy_from_slice(column);
             column.fill(0);
         }
-        t[tw..].fill([0; N]);
         if log2w.abs_diff(log2h) == 1 {
-            for v in &mut t[..tw] {
-                *v = Lanes::mul(*v, 2896, [0; N], 0);
+            for v in t_used {
+                *v = v.map(|v| Value::mul(v, 2896, 0, 0));
             }
         }
-        transform_1d::<false, _>(t, row_kind, log2w, 16);
+        transform_1d::<N, false, _>(t, row_kind, log2w, cols, 16);
         for (strip, t) in strips.chunks_exact_mut(h).zip(t.as_chunks::<N>().0) {
             let strip = strip[i..].first_chunk_mut().expect("N samples");
             transpose16(t, strip, |v| round(v, row_shift));
         }
     }
     for (j, strip) in strips.chunks_exact_mut(h).enumerate() {
-        strip[rows..].fill([0; N]);
-        transform_1d::<false, _>(strip, col_kind, log2h, 16);
-        let x = if out.flip_lr { w - N - j * N } else { j * N };
-        for (i, v) in strip.iter().enumerate() {
-            let y = if out.flip_ud { h - 1 - i } else { i };
-            let px = &mut out.data[y * out.stride + x..];
-            let px: &mut [S; N] = px.first_chunk_mut().expect("N samples");
-            // One array per step: a single loop is only half vectorized.
-            let mut v = v.map(|v| round(v, 4));
-            if out.flip_lr {
-                v.reverse();
-            }
-            let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
-            for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, 255));
-            }
+        transform_1d::<N, false, _>(strip, col_kind, log2h, used, 16);
+        if out.flip_ud {
+            strip.reverse();
+        }
+        if out.flip_lr {
+            let data = &mut out.data[w - N - j * N..];
+            add_strip(strip, data, out.stride, |v| {
+                std::array::from_fn(|k| v[N - 1 - k])
+            });
+        } else {
+            add_strip(strip, &mut out.data[j * N..], out.stride, |v| v);
+        }
+    }
+}
+
+/// Adds the rows of `strip`, rounded and changed by `flip`, to those of `data`.
+#[inline(always)]
+fn add_strip<const N: usize, S: Sample>(
+    strip: &[[i16; N]],
+    data: &mut [S],
+    stride: usize,
+    flip: impl Fn([i16; N]) -> [i16; N],
+) {
+    for (px, v) in data.chunks_mut(stride).zip(strip) {
+        let px: &mut [S; N] = px.first_chunk_mut().expect("N samples");
+        // One array per step: a single loop is only half vectorized.
+        let v = flip(v.map(|v| (v >> 4) + (v >> 3 & 1)));
+        let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
+        for (px, sum) in px.iter_mut().zip(sum) {
+            *px = S::from_i16(sum.clamp(0, 255));
         }
     }
 }
@@ -700,22 +779,21 @@ pub fn inverse_2d_into(
         &mut large[..]
     };
     let (lo, hi) = (-(1i32 << (col_range - 1)), (1i32 << (col_range - 1)) - 1);
-    let rows = rows.next_multiple_of(4);
+    let (used, rows) = (rows, rows.next_multiple_of(4));
     for i in (0..rows).step_by(4) {
         for j in (0..tw).step_by(4) {
             let m = std::array::from_fn(|k| dequant[(i + k) * tw + j..][..4].try_into().unwrap());
             t[j..j + 4].copy_from_slice(&transpose(m));
         }
-        t[tw..w].fill([0; 4]);
         if log2w.abs_diff(log2h) == 1 {
             for v in &mut t[..tw] {
-                *v = Lanes::<true>::mul(*v, 2896, [0; 4], 0);
+                *v = v.map(|v| Value::<true>::mul(v, 2896, 0, 0));
             }
         }
         if bit_depth > 10 {
-            transform_1d::<true, _>(&mut t[..w], row_kind, log2w, row_range);
+            transform_1d::<4, true, _>(&mut t[..w], row_kind, log2w, tw, row_range);
         } else {
-            transform_1d::<false, _>(&mut t[..w], row_kind, log2w, row_range);
+            transform_1d::<4, false, _>(&mut t[..w], row_kind, log2w, tw, row_range);
         }
         for j in (0..w).step_by(4) {
             let m = transpose([t[j], t[j + 1], t[j + 2], t[j + 3]]);
@@ -727,12 +805,10 @@ pub fn inverse_2d_into(
     }
     for j in (0..w).step_by(4) {
         let col = &mut t[..h];
-        let (top, rest) = col.split_at_mut(rows);
-        for (v, row) in top.iter_mut().zip(residual.chunks_exact(w)) {
+        for (v, row) in col[..rows].iter_mut().zip(residual.chunks_exact(w)) {
             *v = row[j..j + 4].try_into().unwrap();
         }
-        rest.fill([0; 4]);
-        transform_1d::<false, _>(col, col_kind, log2h, col_range);
+        transform_1d::<4, false, _>(col, col_kind, log2h, used, col_range);
         for (v, row) in col.iter().zip(residual.chunks_exact_mut(w)) {
             row[j..j + 4].copy_from_slice(&v.map(|v| round2(v, 4)));
         }
@@ -798,11 +874,18 @@ mod tests {
     fn dct_matches_the_continuous_transform() {
         for n in 2..=6 {
             let len = 1usize << n;
+            // At most 32 are not zero.
             let input: Vec<i32> = (0..len)
-                .map(|i| ((i * 37 + 11) % 200) as i32 * 8 - 800)
+                .map(|i| {
+                    if i < 32 {
+                        ((i * 37 + 11) % 200) as i32 * 8 - 800
+                    } else {
+                        0
+                    }
+                })
                 .collect();
-            let mut t: Vec<V4> = input.iter().map(|&v| [v; 4]).collect();
-            transform_1d::<true, _>(&mut t, Kind::Dct, n, 24);
+            let mut t: Vec<[i32; 4]> = input.iter().map(|&v| [v; 4]).collect();
+            transform_1d::<4, true, _>(&mut t, Kind::Dct, n, len.min(32), 24);
             let expected = reference_idct(&input.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
             for (i, (&[got, ..], want)) in t.iter().zip(expected).enumerate() {
                 // Each of the n stages rounds once.
@@ -818,9 +901,9 @@ mod tests {
     fn adst4_matches_the_continuous_transform() {
         // AV1's ADST4 is the DST-VII: out[x] = Σ in[k]·sin(π(2x+1)(k+1)/9)·√(4/9)·√2 / √2.
         let input = [400, -300, 200, -100];
-        let mut t = input.map(|v| [v; 4]);
+        let mut t = input;
         adst4::<false, _>(&mut t);
-        for (x, &[got, ..]) in t.iter().enumerate() {
+        for (x, &got) in t.iter().enumerate() {
             let want: f64 = input
                 .iter()
                 .enumerate()
@@ -847,7 +930,7 @@ mod tests {
             for k in 0..len {
                 let mut t = vec![[0; 4]; len];
                 t[k] = [4096; 4];
-                transform_1d::<true, _>(&mut t, Kind::Adst, n, 24);
+                transform_1d::<4, true, _>(&mut t, Kind::Adst, n, len, 24);
                 let energy: f64 = t.iter().map(|v| f64::from(v[0]).powi(2)).sum();
                 let want = 4096f64.powi(2) * len as f64 / 2.0;
                 assert!(
@@ -948,10 +1031,11 @@ mod tests {
                     continue;
                 }
                 let rows = 1 + random(th as u32) as usize;
+                let cols = 1 + random(tw as u32) as usize;
                 let mut dequant = vec![0i32; tw * th];
                 let mut coefs = vec![0i16; tw * th];
-                for _ in 0..tw * rows / 4 + 1 {
-                    let (i, j) = (random(rows as u32) as usize, random(tw as u32) as usize);
+                for _ in 0..cols * rows / 4 + 1 {
+                    let (i, j) = (random(rows as u32) as usize, random(cols as u32) as usize);
                     let v = random(2000) as i32 - 1000;
                     dequant[i * tw + j] = v;
                     coefs[j * th + i] = v as i16;
@@ -979,7 +1063,7 @@ mod tests {
                 };
                 add_inverse_2d_8bit(
                     &mut coefs,
-                    rows,
+                    (rows, cols),
                     log2w,
                     log2h,
                     tx_type,
