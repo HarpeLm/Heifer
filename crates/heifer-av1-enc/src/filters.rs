@@ -695,11 +695,12 @@ fn select_and_apply_restoration<S: Sample>(
 
         let mut any_active = false;
         for u_row in 0..unit_rows {
-            let y0 = u_row * unit_size;
+            // Units start where stripes do, 8 luma rows up.
+            let y0 = (u_row * unit_size).saturating_sub(8 >> sy);
             let y1 = if u_row + 1 == unit_rows {
                 ph
             } else {
-                (u_row + 1) * unit_size
+                (u_row + 1) * unit_size - (8 >> sy)
             };
             for u_col in 0..unit_cols {
                 let x0 = u_col * unit_size;
