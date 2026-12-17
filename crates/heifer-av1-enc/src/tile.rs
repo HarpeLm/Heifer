@@ -3810,7 +3810,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 TX_CLASS_HORIZ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
                 _ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
-            let base_cdf = &self.cdf.coeff_base[tx_ctx][ptype][base_ctx];
+            let base_cdf = &self.cdf.coeff_base[tx_ctx][ptype][base_ctx].unpacked();
 
             let l_init = self.dequant_buf[p].unsigned_abs();
             if l_init == 0 {
@@ -3830,7 +3830,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 (_, true) => mag_br + 7,
                 _ => mag_br + 14,
             };
-            let br_cdf = &self.cdf.coeff_br[br_tx_ctx][ptype][br_ctx];
+            let br_cdf = &self.cdf.coeff_br[br_tx_ctx][ptype][br_ctx].unpacked();
             let sign_bits = if p == 0 {
                 sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
             } else {
@@ -5610,7 +5610,7 @@ impl TileEmitter<'_> {
                         _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
                     };
                     self.enc
-                        .symbol(&mut c.coeff_base[tx_ctx][ptype][ctx], level.min(3) as usize);
+                        .symbol4(&mut c.coeff_base[tx_ctx][ptype][ctx], level.min(3) as usize);
                 }
                 if level > 2 {
                     let mag: u32 = close.iter().map(|&(r, c)| at(r, c)).sum();
@@ -5624,7 +5624,7 @@ impl TileEmitter<'_> {
                     let mut rest = level - 3;
                     for _ in 0..4 {
                         let br = rest.min(3);
-                        self.enc.symbol(cdf, br as usize);
+                        self.enc.symbol4(cdf, br as usize);
                         rest -= br;
                         if br < 3 {
                             break;
