@@ -3674,7 +3674,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let sse_scale =
             ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64);
-        let lambda = 0.20 * self.block_lambda();
+        let lambda = if self.f.base_q_idx >= 120 {
+            0.10 * self.block_lambda()
+        } else {
+            0.20 * self.block_lambda()
+        };
         let scan_order = &scan(tx, tx_type)[..eob];
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
@@ -4365,7 +4369,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         if !self.skip_rdoq
             && ((self.f.speed == SpeedPreset::Slow && eob > 1)
-                || (self.f.speed == SpeedPreset::Medium && plane == 0 && eob >= 6))
+                || (self.f.speed == SpeedPreset::Medium
+                    && plane == 0
+                    && eob >= if self.f.base_q_idx >= 120 { 2 } else { 6 }))
         {
             eob = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, dc_q, ac_q, shift, eob);
         }
