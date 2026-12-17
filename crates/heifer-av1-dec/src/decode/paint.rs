@@ -1,0 +1,342 @@
+//! The samples of a tile's blocks: prediction and residual. Reading the symbols of an intra frame
+//! never needs its samples, so a thread without a tile can paint what another one reads.
+
+use std::sync::mpsc::{Receiver, SyncSender};
+
+use super::*;
+
+/// A change to the samples of a plane, with all it needs but the coefficients and the colors,
+/// which come from the same `Paint`.
+pub(super) enum Op {
+    Intra(u8, IntraBlock),
+    Cfl(Cfl),
+    Palette {
+        plane: u8,
+        x: usize,
+        y: usize,
+        w: u8,
+        h: u8,
+        colors: [u16; 8],
+    },
+    Residual(Residual),
+}
+
+/// The chroma from luma prediction of a transform block.
+#[derive(Clone, Copy)]
+pub(super) struct Cfl {
+    pub plane: u8,
+    pub x: usize,
+    pub y: usize,
+    pub tx: u8,
+    pub alpha: i32,
+    /// `MaxLumaW` and `MaxLumaH`.
+    pub luma_end: (usize, usize),
+}
+
+/// The residual of a transform block.
+#[derive(Clone, Copy)]
+pub(super) struct Residual {
+    pub plane: u8,
+    pub x: usize,
+    pub y: usize,
+    pub tx: u8,
+    pub tx_type: u8,
+    pub lossless: bool,
+    pub eob: usize,
+    /// Rows that hold coefficients.
+    pub rows: usize,
+    /// How many coefficients are not 0.
+    pub count: usize,
+}
+
+/// Changes in decoding order.
+#[derive(Default)]
+pub(super) struct Batch {
+    pub ops: Vec<Op>,
+    /// Positions and values of the coefficients of the `Op::Residual`.
+    pub coefs: Vec<(u16, i32)>,
+    /// Color indices of the `Op::Palette`, row by row.
+    pub indices: Vec<u8>,
+}
+
+/// Where the changes go while another thread paints.
+pub(super) struct Queue {
+    pub batch: Batch,
+    pub to: SyncSender<Batch>,
+    /// Batches painted, to reuse their memory.
+    pub back: Receiver<Batch>,
+}
+
+impl Queue {
+    /// Hands over what was read.
+    pub fn flush(&mut self) {
+        let next = self.back.try_recv().unwrap_or_default();
+        // The receiver only stops early when it panics, which joining it tells.
+        let _ = self.to.send(std::mem::replace(&mut self.batch, next));
+    }
+}
+
+/// Working memory to change the samples of the planes.
+pub(super) struct Painter {
+    bit_depth: u32,
+    sub: (usize, usize),
+    /// The dequantized coefficients of the transform block being reconstructed, all 0 between
+    /// them.
+    pub dequant: Vec<i32>,
+    /// The coefficients of 8-bit pictures, column by column, where `dequant` is not used.
+    pub coefs_8bit: Box<[i16; 32 * 32]>,
+    residual: Vec<i32>,
+    transform_scratch: Box<transform::Scratch>,
+    pub intra: Box<predict::Scratch>,
+}
+
+impl Painter {
+    pub fn new(bit_depth: u32, sub: (usize, usize)) -> Self {
+        Self {
+            bit_depth,
+            sub,
+            dequant: vec![0; 32 * 32],
+            coefs_8bit: Box::new([0; 32 * 32]),
+            residual: vec![0; 64 * 64],
+            transform_scratch: Box::new([0; transform::SCRATCH]),
+            intra: predict::Scratch::new(),
+        }
+    }
+
+    /// Whether the coefficients of a block go through `coefs_8bit`.
+    pub fn narrow_coefs(&self, lossless: bool) -> bool {
+        self.bit_depth == 8 && !lossless
+    }
+
+    /// Paints what `from` gives, until its sender is dropped.
+    pub fn run<S: Sample>(
+        mut self,
+        mut planes: Vec<Plane<S>>,
+        from: &Receiver<Batch>,
+        back: &std::sync::mpsc::Sender<Batch>,
+    ) -> Vec<Plane<S>> {
+        for mut batch in from {
+            let (mut coefs, mut indices) = (&batch.coefs[..], &batch.indices[..]);
+            for op in &batch.ops {
+                match op {
+                    Op::Intra(plane, intra) => {
+                        let plane = &mut planes[usize::from(*plane)];
+                        predict::predict_intra(plane, intra, &mut self.intra);
+                    }
+                    Op::Cfl(cfl) => self.cfl(&mut planes, cfl),
+                    &Op::Palette {
+                        plane,
+                        x,
+                        y,
+                        w,
+                        h,
+                        colors,
+                    } => {
+                        let (w, h) = (usize::from(w), usize::from(h));
+                        let (map, rest) = indices.split_at(w * h);
+                        indices = rest;
+                        palette(
+                            &mut planes[usize::from(plane)],
+                            (x, y),
+                            w,
+                            map.chunks_exact(w),
+                            &colors,
+                        );
+                    }
+                    Op::Residual(r) => {
+                        let (block, rest) = coefs.split_at(r.count);
+                        coefs = rest;
+                        let narrow = self.narrow_coefs(r.lossless);
+                        for &(at, coef) in block {
+                            if narrow {
+                                self.coefs_8bit[usize::from(at)] = coef as i16;
+                            } else {
+                                self.dequant[usize::from(at)] = coef;
+                            }
+                        }
+                        self.residual(&mut planes, r);
+                    }
+                }
+            }
+            batch.ops.clear();
+            batch.coefs.clear();
+            batch.indices.clear();
+            // The reader may have finished.
+            let _ = back.send(batch);
+        }
+        planes
+    }
+
+    /// The predict chroma from luma process.
+    pub fn cfl<S: Sample>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
+        let &Cfl {
+            plane,
+            x: start_x,
+            y: start_y,
+            tx,
+            alpha,
+            luma_end,
+        } = cfl;
+        let (plane, tx) = (usize::from(plane), usize::from(tx));
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let (sx, sy) = self.sub;
+        let luma = &planes[0];
+        let l = &mut self.residual[..w * h];
+        // Past the luma decoded so far, its last column and row are repeated.
+        let (x, y) = (start_x << sx, start_y << sy);
+        let cols = w.min((luma_end.0 - x) >> sx);
+        for (i, row) in l.chunks_exact_mut(w).enumerate() {
+            let y = (y + (i << sy)).min(luma_end.1 - (1 << sy));
+            let top = &luma.data[luma.idx(x, y)..][..cols << sx];
+            let bottom = &luma.data[luma.idx(x, y + sy)..][..cols << sx];
+            let (row, rest) = row.split_at_mut(cols);
+            if sx == 1 {
+                // 4:2:2 counts its only row twice.
+                for ((l, top), bottom) in row
+                    .iter_mut()
+                    .zip(top.chunks_exact(2))
+                    .zip(bottom.chunks_exact(2))
+                {
+                    *l = [top[0], top[1], bottom[0], bottom[1]]
+                        .map(Sample::to_i32)
+                        .iter()
+                        .sum::<i32>()
+                        * 2;
+                }
+            } else {
+                for (l, &v) in row.iter_mut().zip(top) {
+                    *l = v.to_i32() << 3;
+                }
+            }
+            rest.fill(row[cols - 1]);
+        }
+        let avg = round2(l.iter().sum(), log2w + log2h);
+        let max = (1 << self.bit_depth) - 1;
+        let out = &mut planes[plane];
+        let start = out.idx(start_x, start_y);
+        for (out, row) in out.data[start..]
+            .chunks_mut(out.stride)
+            .zip(l.chunks_exact(w))
+        {
+            for (out, l) in out[..w].iter_mut().zip(row) {
+                let scaled = alpha * (l - avg);
+                let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
+                *out = S::from_i32(((*out).to_i32() + scaled).clamp(0, max));
+            }
+        }
+    }
+
+    /// The reconstruct process: inverse transform, then adding the residual. The coefficients are in
+    /// `coefs_8bit` or `dequant`.
+    pub fn residual<S: Sample>(&mut self, planes: &mut [Plane<S>], r: &Residual) {
+        let &Residual {
+            plane,
+            x,
+            y,
+            tx,
+            tx_type,
+            lossless,
+            eob,
+            rows,
+            ..
+        } = r;
+        let (plane, tx) = (usize::from(plane), usize::from(tx));
+        let bd = self.bit_depth;
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let max = (1 << bd) - 1;
+        if eob == 1 && !lossless && tx_type == 0 {
+            let mut dc = if self.narrow_coefs(lossless) {
+                i64::from(std::mem::take(&mut self.coefs_8bit[0]))
+            } else {
+                i64::from(std::mem::take(&mut self.dequant[0]))
+            };
+            let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
+            if log2w.abs_diff(log2h) == 1 {
+                dc = round2(dc * 2896, 12);
+            }
+            dc = round2(dc * 2896, 12);
+            let col_range = (bd + 6).max(16);
+            let (lo, hi) = (-(1i64 << (col_range - 1)), (1i64 << (col_range - 1)) - 1);
+            dc = round2(dc, u32::from(TRANSFORM_ROW_SHIFT[tx])).clamp(lo, hi);
+            dc = round2(dc * 2896, 12);
+            let dc = round2(dc, 4) as i32;
+            let out = &mut planes[plane];
+            for i in 0..h {
+                let start = out.idx(x, y + i);
+                for px in out.data[start..][..w].chunks_exact_mut(4) {
+                    for p in px {
+                        *p = S::from_i32(((*p).to_i32() + dc).clamp(0, max));
+                    }
+                }
+            }
+            return;
+        }
+        let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+        let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
+        let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
+        let narrow = self.narrow_coefs(lossless);
+        let out = &mut planes[plane];
+        if narrow {
+            let start = out.idx(x, y);
+            let out = transform::Output {
+                data: &mut out.data[start..],
+                stride: out.stride,
+                flip_ud,
+                flip_lr,
+            };
+            let coefs = &mut self.coefs_8bit[..w.min(32) * h.min(32)];
+            let scratch = &mut *self.transform_scratch;
+            transform::add_inverse_2d_8bit(
+                coefs, rows, log2w, log2h, tx_type, row_shift, out, scratch,
+            );
+            return;
+        }
+        let count = w.min(32) * h.min(32);
+        transform::inverse_2d_into(
+            &self.dequant[..count],
+            rows,
+            log2w,
+            log2h,
+            tx_type,
+            lossless,
+            row_shift,
+            bd,
+            &mut self.residual,
+        );
+        self.dequant[..rows * w.min(32)].fill(0);
+        for (i, res) in self.residual[..w * h].chunks_exact(w).enumerate() {
+            let start = out.idx(x, y + if flip_ud { h - i - 1 } else { i });
+            let row = &mut out.data[start..][..w];
+            if flip_lr {
+                for (px, &r) in row.iter_mut().rev().zip(res) {
+                    *px = S::from_i32((px.to_i32() + r).clamp(0, max));
+                }
+            } else {
+                // By 4, the smallest width, so that small blocks are vectorized too.
+                for (px, r) in row.chunks_exact_mut(4).zip(res.chunks_exact(4)) {
+                    for k in 0..4 {
+                        px[k] = S::from_i32((px[k].to_i32() + r[k]).clamp(0, max));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The palette prediction process, from rows of color indices.
+pub(super) fn palette<'a, S: Sample>(
+    out: &mut Plane<S>,
+    (x, y): (usize, usize),
+    w: usize,
+    rows: impl Iterator<Item = &'a [u8]>,
+    colors: &[u16; 8],
+) {
+    for (i, row) in rows.enumerate() {
+        let start = out.idx(x, y + i);
+        for (px, &index) in out.data[start..][..w].iter_mut().zip(row) {
+            *px = S::from_i32(i32::from(colors[usize::from(index)]));
+        }
+    }
+}
