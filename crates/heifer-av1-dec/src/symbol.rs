@@ -54,9 +54,9 @@ impl<'a> SymbolDecoder<'a> {
         };
         // The bits of a last, partial byte are not counted: the next refill sets them again.
         self.window |= !u64::from_be_bytes(bytes) >> (16 + self.lookahead);
-        let count = (48 - self.lookahead) / 8;
+        let count = (48 - self.lookahead) as u32 / 8;
         self.pos += count as usize;
-        self.lookahead += 8 * count;
+        self.lookahead += 8 * count as i32;
     }
 
     #[inline(always)]
