@@ -2,6 +2,8 @@
 //! above and to its left. Also the block inter prediction of §7.11.3.4, which intra block copy
 //! uses on the frame being decoded.
 
+use std::ops::{Add, BitOr, Mul, Shr};
+
 use crate::spec_tables::{
     DR_INTRA_DERIVATIVE, INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE, SM_WEIGHTS_TX_4X4,
     SM_WEIGHTS_TX_8X8, SM_WEIGHTS_TX_16X16, SM_WEIGHTS_TX_32X32, SM_WEIGHTS_TX_64X64,
@@ -34,7 +36,18 @@ mod private {
 
 /// Sample storage type for decoded AV1 planes (`u8` for 8-bit, `u16` for 10/12-bit).
 pub trait Sample:
-    private::Sealed + Copy + Ord + Default + Into<i32> + Send + Sync + 'static
+    private::Sealed
+    + Copy
+    + Ord
+    + Default
+    + Into<i32>
+    + Add<Output = Self>
+    + Mul<Output = Self>
+    + BitOr<Output = Self>
+    + Shr<u32, Output = Self>
+    + Send
+    + Sync
+    + 'static
 {
     const ZERO: Self;
     fn to_i32(self) -> i32;
@@ -44,6 +57,8 @@ pub trait Sample:
     fn from_i16(v: i16) -> Self;
     fn from_u16(v: u16) -> Self;
     fn from_i32_clamped(v: i32, max: i32) -> Self;
+    fn saturating_add(self, other: Self) -> Self;
+    fn saturating_sub(self, other: Self) -> Self;
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes;
 }
 
@@ -76,6 +91,14 @@ impl Sample for u8 {
     #[inline(always)]
     fn from_i32_clamped(v: i32, max: i32) -> Self {
         v.clamp(0, max) as u8
+    }
+    #[inline(always)]
+    fn saturating_add(self, other: Self) -> Self {
+        self.saturating_add(other)
+    }
+    #[inline(always)]
+    fn saturating_sub(self, other: Self) -> Self {
+        self.saturating_sub(other)
     }
     #[inline(always)]
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
@@ -112,6 +135,14 @@ impl Sample for u16 {
     #[inline(always)]
     fn from_i32_clamped(v: i32, max: i32) -> Self {
         v.clamp(0, max) as u16
+    }
+    #[inline(always)]
+    fn saturating_add(self, other: Self) -> Self {
+        self.saturating_add(other)
+    }
+    #[inline(always)]
+    fn saturating_sub(self, other: Self) -> Self {
+        self.saturating_sub(other)
     }
     #[inline(always)]
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
