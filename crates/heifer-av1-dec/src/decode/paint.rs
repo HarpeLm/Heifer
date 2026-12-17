@@ -45,6 +45,8 @@ pub(super) struct Residual {
     pub eob: usize,
     /// Rows that hold coefficients.
     pub rows: usize,
+    /// Columns that hold coefficients, rounded up to a power of 2.
+    pub cols: usize,
     /// How many coefficients are not 0.
     pub count: usize,
 }
@@ -239,6 +241,7 @@ impl Painter {
             lossless,
             eob,
             rows,
+            cols,
             ..
         } = r;
         let (plane, tx) = (usize::from(plane), usize::from(tx));
@@ -289,7 +292,14 @@ impl Painter {
             let coefs = &mut self.coefs_8bit[..w.min(32) * h.min(32)];
             let scratch = &mut *self.transform_scratch;
             transform::add_inverse_2d_8bit(
-                coefs, rows, log2w, log2h, tx_type, row_shift, out, scratch,
+                coefs,
+                (rows, cols),
+                log2w,
+                log2h,
+                tx_type,
+                row_shift,
+                out,
+                scratch,
             );
             return;
         }
