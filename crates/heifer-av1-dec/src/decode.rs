@@ -14,7 +14,7 @@ use crate::predict::{
 };
 use crate::sequence::SequenceHeader;
 use crate::spec_tables::*;
-use crate::symbol::SymbolDecoder;
+use crate::symbol::{Cdf4, SymbolDecoder};
 use crate::tile::{CodedFrame, Tile};
 use crate::transform::{self, DCT_DCT, IDTX};
 
@@ -3314,8 +3314,8 @@ const LEVEL_MASK: u32 = 63;
 /// Reads the levels of a transform block, up to 15 (§5.11.39).
 struct LevelReader<'a, 'h> {
     sd: &'a mut SymbolDecoder<'h>,
-    base: &'a mut [[u16; 5]; 42],
-    br: &'a mut [[u16; 5]; 21],
+    base: &'a mut [Cdf4; 42],
+    br: &'a mut [Cdf4; 21],
     levels: &'a mut [u8; LEVEL_STRIDE * 36],
     offsets: &'static [[u8; 5]; 5],
     bwl: u32,
@@ -3356,7 +3356,7 @@ impl LevelReader<'_, '_> {
                 };
                 let cdf = &mut self.br[ctx];
                 for _ in 0..4 {
-                    let br = sd.symbol(cdf);
+                    let br = sd.symbol4(cdf);
                     level += br;
                     if br < 3 {
                         break;
@@ -3368,7 +3368,7 @@ impl LevelReader<'_, '_> {
             count = 1;
         }
 
-        let offsets = *self.offsets;
+        let offsets = self.offsets;
         for &pos in rest.iter().rev() {
             let p = usize::from(pos);
             let row = (p >> self.bwl) & 31;
@@ -3407,7 +3407,7 @@ impl LevelReader<'_, '_> {
                 TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
                 _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
-            let mut level = sd.symbol(&mut self.base[ctx.min(41)]);
+            let mut level = sd.symbol4(&mut self.base[ctx.min(41)]);
             if level > 2 {
                 let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
                 let ctx = match (p, first) {
@@ -3417,7 +3417,7 @@ impl LevelReader<'_, '_> {
                 };
                 let cdf = &mut self.br[ctx.min(20)];
                 for _ in 0..4 {
-                    let br = sd.symbol(cdf);
+                    let br = sd.symbol4(cdf);
                     level += br;
                     if br < 3 {
                         break;
