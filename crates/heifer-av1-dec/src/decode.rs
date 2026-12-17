@@ -4,6 +4,7 @@
 //! (`filter`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::Error;
 use crate::cdf_tables::Cdfs;
@@ -21,8 +22,10 @@ use crate::transform::{self, DCT_DCT, IDTX};
 pub mod filter;
 mod inter;
 mod mc;
+mod paint;
 
 use inter::{INVALID_MV, MvStack, NONE};
+use paint::{Batch, Cfl, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,22 +382,33 @@ fn decode_coded_typed<S: Sample>(
         // The exit process for the symbol decoder keeps one tile's CDFs.
         num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf
     };
+    // The threads that have no tile to decode help those that do.
+    let spare = AtomicUsize::new(threads.saturating_sub(if multi_tile_par {
+        frame.tiles.len()
+    } else {
+        1
+    }));
     if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
         let mut tile_jobs: Vec<_> = frame.tiles.iter().zip(&mut results).collect();
         // Longest-processing-time-first: decode the largest tiles first so small tiles finish the
         // tail on heterogeneous cores instead of stalling all threads on a large last tile.
         tile_jobs.sort_by_key(|(tile, _)| std::cmp::Reverse(tile.data.len()));
-        let left = std::sync::atomic::AtomicUsize::new(frame.tiles.len());
+        let left = AtomicUsize::new(frame.tiles.len());
+        let waiting = AtomicUsize::new(frame.tiles.len());
         filter::run(tile_jobs, threads, |(tile, slot)| {
-            let mut result = f.decode_tile(tile);
+            waiting.fetch_sub(1, Ordering::Relaxed);
+            let mut result = f.decode_tile(tile, &spare);
             // The last tile is left to the bands of the frame, which use every thread.
-            if left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 1 {
+            if left.fetch_sub(1, Ordering::Relaxed) > 1 {
                 if let Ok((t, _)) = &mut result {
                     t.deblock_inside();
                 }
             }
             *slot = Some(result);
+            if waiting.load(Ordering::Relaxed) == 0 {
+                spare.fetch_add(1, Ordering::Relaxed);
+            }
         });
         let mut tile_planes = Vec::with_capacity(results.len());
         for (num, result) in results.into_iter().enumerate() {
@@ -418,7 +432,7 @@ fn decode_coded_typed<S: Sample>(
         f.merge_planes(&tile_planes, threads);
     } else {
         for (num, tile) in frame.tiles.iter().enumerate() {
-            let cdfs = TileDecoder::new(&mut f, tile)?.decode()?;
+            let cdfs = TileDecoder::new(&mut f, tile)?.decode(&spare)?;
             if keep(num) {
                 saved = Some(cdfs);
             }
@@ -673,7 +687,11 @@ impl<'h, S: Sample> FrameState<'h, S> {
     }
 
     /// Decodes a tile into a state of its own, for `merge()`.
-    fn decode_tile(&self, tile: &Tile<'h>) -> Result<(Self, Box<Cdfs>), Error> {
+    fn decode_tile(
+        &self,
+        tile: &Tile<'h>,
+        spare: &AtomicUsize,
+    ) -> Result<(Self, Box<Cdfs>), Error> {
         let info = &self.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let at = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
@@ -690,7 +708,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         t.refs.clone_from(&self.refs);
         t.prev_segment_ids = Arc::clone(&self.prev_segment_ids);
         t.motion_field = Arc::clone(&self.motion_field);
-        let cdfs = TileDecoder::new(&mut t, tile)?.decode()?;
+        let cdfs = TileDecoder::new(&mut t, tile)?.decode(spare)?;
         Ok((t, cdfs))
     }
 
@@ -1047,6 +1065,24 @@ struct Block {
     max_luma_h: usize,
 }
 
+/// Superblocks read ahead of the thread that paints them.
+const QUEUED: usize = 64;
+
+/// Rows of superblocks below which a thread to paint them costs more than it saves.
+const MIN_ROWS_SPLIT: usize = 2;
+
+/// Takes one of the `spare` threads, if there is one.
+fn take_spare(spare: &AtomicUsize) -> bool {
+    let mut count = spare.load(Ordering::Relaxed);
+    while count > 0 {
+        match spare.compare_exchange(count, count - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => count = now,
+        }
+    }
+    false
+}
+
 struct TileDecoder<'h, 'f, S: Sample = u16> {
     f: &'f mut FrameState<'h, S>,
     sd: SymbolDecoder<'h>,
@@ -1071,13 +1107,11 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     b: Block,
     /// Coefficient levels, `LEVEL_STRIDE` per row, all 0 between transform blocks.
     levels: Box<[u8; LEVEL_STRIDE * 36]>,
-    /// The dequantized coefficients of the transform block being reconstructed, all 0 between
-    /// them.
-    dequant: Vec<i32>,
-    residual: Vec<i32>,
+    paint: Painter,
+    /// Where the changes to the samples go, if another thread makes them.
+    queue: Option<Queue>,
     /// Positions of the nonzero coefficients of a transform block.
     nonzero: Box<[u16; 1024]>,
-    intra: Box<predict::Scratch>,
     /// `ColorMapY` and `ColorMapUV`, 64 entries per row.
     color_maps: [Vec<u8>; 2],
     /// `AboveSegPredContext` and `LeftSegPredContext`.
@@ -1239,10 +1273,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             levels: Box::new([0; LEVEL_STRIDE * 36]),
-            dequant: vec![0; 1024],
-            residual: vec![0; 64 * 64],
+            paint: Painter::new(f.bit_depth, (f.sub_x, f.sub_y)),
+            queue: None,
             nonzero: Box::new([0; 1024]),
-            intra: predict::Scratch::new(),
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
             above_seg_pred: vec![0; above],
             left_seg_pred: vec![0; left],
@@ -1279,26 +1312,66 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
     }
 
-    /// `decode_tile()`; returns the tile's final CDFs.
-    fn decode(mut self) -> Result<Box<Cdfs>, Error> {
-        let sb_size = self.sb_size();
-        let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[sb_size]);
-        for r in (self.row_start..self.row_end).step_by(sb4) {
-            for p in 0..3 {
-                self.left_level[p].fill(0);
-                self.left_dc[p].fill(0);
+    /// `decode_tile()`; returns the tile's final CDFs. A thread among the `spare` ones, once there
+    /// is one, makes the changes to the samples.
+    fn decode(mut self, spare: &AtomicUsize) -> Result<Box<Cdfs>, Error> {
+        // Inter blocks and block copies are predicted as they are read.
+        let splits = self.f.fh.is_intra() && !self.f.fh.allow_intrabc;
+        let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
+        std::thread::scope(|scope| {
+            let mut helper = None;
+            let mut result = Ok(());
+            for r in (self.row_start..self.row_end).step_by(sb4) {
+                let worth_it = splits && (self.row_end - r).div_ceil(sb4) >= MIN_ROWS_SPLIT;
+                if worth_it && helper.is_none() && take_spare(spare) {
+                    let (to, from) = std::sync::mpsc::sync_channel(QUEUED);
+                    let (send_back, back) = std::sync::mpsc::channel();
+                    self.queue = Some(Queue {
+                        batch: Batch::default(),
+                        to,
+                        back,
+                    });
+                    let planes = std::mem::take(&mut self.f.planes);
+                    let painter = Painter::new(self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
+                    helper = Some(scope.spawn(move || painter.run(planes, &from, &send_back)));
+                }
+                result = self.decode_row(r, sb4);
+                if result.is_err() {
+                    break;
+                }
             }
-            self.left_seg_pred.fill(0);
-            for c in (self.col_start..self.col_end).step_by(sb4) {
-                self.read_deltas = self.f.fh.delta_q_present;
-                self.clear_cdef(r, c);
-                self.clear_block_decoded_flags(r, c, sb4);
-                self.read_lr(r, c, sb_size)?;
-                self.decode_partition(r, c, sb_size)?;
+            if let Some(helper) = helper {
+                self.queue = None;
+                self.f.planes = helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                spare.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            result
+        })?;
         self.sd.finish()?;
         Ok(self.cdf)
+    }
+
+    /// Decodes the row of superblocks that starts at `r`.
+    fn decode_row(&mut self, r: usize, sb4: usize) -> Result<(), Error> {
+        let sb_size = self.sb_size();
+        for p in 0..3 {
+            self.left_level[p].fill(0);
+            self.left_dc[p].fill(0);
+        }
+        self.left_seg_pred.fill(0);
+        for c in (self.col_start..self.col_end).step_by(sb4) {
+            self.read_deltas = self.f.fh.delta_q_present;
+            self.clear_cdef(r, c);
+            self.clear_block_decoded_flags(r, c, sb4);
+            self.read_lr(r, c, sb_size)?;
+            self.decode_partition(r, c, sb_size)?;
+            if let Some(queue) = &mut self.queue {
+                queue.flush();
+            }
+        }
+        Ok(())
     }
 
     fn clear_cdef(&mut self, r: usize, c: usize) {
@@ -1633,9 +1706,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         for row in r..r + bh4 {
             let i = self.f.mi(row, c);
             let units = i..i + bw4;
-            self.f.y_modes[units.clone()].fill(b.y_mode);
+            predict::fill(&mut self.f.y_modes[units.clone()], b.y_mode);
             if b.ref_frame[0] == INTRA_FRAME && has_chroma {
-                self.f.uv_modes[units.clone()].fill(b.uv_mode);
+                predict::fill(&mut self.f.uv_modes[units.clone()], b.uv_mode);
             }
             if !self.f.fh.is_intra() || self.f.fh.allow_intrabc {
                 self.f.ref_frames[units.clone()].fill(b.ref_frame);
@@ -1669,9 +1742,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 self.f.skip_modes[units.clone()].fill(true);
             }
             if b.skip {
-                self.f.skips[units.clone()].fill(true);
+                predict::fill(&mut self.f.skips[units.clone()], true);
             }
-            self.f.mi_sizes[units.clone()].fill(size as u8);
+            predict::fill(&mut self.f.mi_sizes[units.clone()], size as u8);
             if b.segment_id > 0 {
                 self.f.segment_ids[units.clone()].fill(b.segment_id as u8);
             }
@@ -2183,7 +2256,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let tx = self.b.tx_size as u8;
         for r in row..row + self.b.bh4 {
             let i = self.f.mi(r, col);
-            self.f.tx_sizes[i..i + self.b.bw4].fill(tx);
+            predict::fill(&mut self.f.tx_sizes[i..i + self.b.bw4], tx);
         }
         Ok(())
     }
@@ -2234,7 +2307,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             // Units past the frame edge are written too: the arrays cover whole superblocks.
             for i in 0..h4 {
                 let start = self.f.mi(row + i, col);
-                self.f.tx_sizes[start..start + w4].fill(tx as u8);
+                predict::fill(&mut self.f.tx_sizes[start..start + w4], tx as u8);
             }
             self.b.tx_size = tx;
         }
@@ -2591,16 +2664,23 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             };
             let map = &self.color_maps[usize::from(plane > 0)];
             let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
-            let out = &mut self.f.planes[plane];
-            for i in 0..h {
-                for j in 0..w {
-                    let index = map[(y * 4 + i) * 64 + x * 4 + j];
-                    out.set(
-                        start_x + j,
-                        start_y + i,
-                        i32::from(colors[usize::from(index)]),
-                    );
-                }
+            let map = map[y * 4 * 64 + x * 4..]
+                .chunks(64)
+                .take(h)
+                .map(|row| &row[..w]);
+            if let Some(queue) = &mut self.queue {
+                queue.batch.indices.extend(map.flatten());
+                queue.batch.ops.push(Op::Palette {
+                    plane: plane as u8,
+                    x: start_x,
+                    y: start_y,
+                    w: w as u8,
+                    h: h as u8,
+                    colors: *colors,
+                });
+            } else {
+                let out = &mut self.f.planes[plane];
+                paint::palette(out, (start_x, start_y), w, map, colors);
             }
         } else {
             self.predict(plane, start_x, start_y, tx, x, y, max_x, max_y);
@@ -2610,19 +2690,22 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             self.b.max_luma_h = start_y + step_y * 4;
         }
         if !self.b.skip {
-            let (eob, tx_type, rows) = self.coeffs(plane, start_x, start_y, tx)?;
-            if eob > 0 {
-                self.reconstruct(plane, start_x, start_y, tx, tx_type, eob, rows);
+            let residual = self.coeffs(plane, start_x, start_y, tx)?;
+            if residual.eob > 0 {
+                self.reconstruct(&residual);
             }
         }
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
-            row[sub_col + 1..sub_col + 1 + step_x].fill(true);
+            predict::fill(&mut row[sub_col + 1..sub_col + 1 + step_x], true);
         }
         let stride = self.f.mi_stride;
         let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
         for i in 0..step_y {
             let start = ((row >> sy) - row0 + i) * stride + (col >> sx) - col0;
-            self.f.lf_tx_sizes[plane][start..start + step_x].fill(tx as u8);
+            predict::fill(
+                &mut self.f.lf_tx_sizes[plane][start..start + step_x],
+                tx as u8,
+            );
         }
         Ok(())
     }
@@ -2693,66 +2776,56 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             max_y: max_y - 1,
             bit_depth: self.f.bit_depth,
         };
-        predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.intra);
-        if is_cfl {
-            self.predict_cfl(plane, start_x, start_y, tx);
+        let cfl = is_cfl.then_some(Cfl {
+            plane: plane as u8,
+            x: start_x,
+            y: start_y,
+            tx: tx as u8,
+            alpha: if plane == 1 {
+                b.cfl_alpha_u
+            } else {
+                b.cfl_alpha_v
+            },
+            luma_end: (b.max_luma_w, b.max_luma_h),
+        });
+        if let Some(queue) = &mut self.queue {
+            queue.batch.ops.push(Op::Intra(plane as u8, intra));
+            queue.batch.ops.extend(cfl.map(Op::Cfl));
+            return;
+        }
+        predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.paint.intra);
+        if let Some(cfl) = cfl {
+            self.paint.cfl(&mut self.f.planes, &cfl);
         }
     }
 
-    /// The predict chroma from luma process.
-    fn predict_cfl(&mut self, plane: usize, start_x: usize, start_y: usize, tx: usize) {
-        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
-        let (w, h) = (1usize << log2w, 1usize << log2h);
-        let (sx, sy) = (self.f.sub_x, self.f.sub_y);
-        let alpha = if plane == 1 {
-            self.b.cfl_alpha_u
-        } else {
-            self.b.cfl_alpha_v
+    /// Adds the residual whose coefficients were just read.
+    fn reconstruct(&mut self, residual: &Residual) {
+        let Some(queue) = &mut self.queue else {
+            self.paint.residual(&mut self.f.planes, residual);
+            return;
         };
-        let luma = &self.f.planes[0];
-        let l = &mut self.residual[..w * h];
-        // Past the luma decoded so far, its last column and row are repeated.
-        let (x, y) = (start_x << sx, start_y << sy);
-        let cols = w.min((self.b.max_luma_w - x) >> sx);
-        for (i, row) in l.chunks_exact_mut(w).enumerate() {
-            let y = (y + (i << sy)).min(self.b.max_luma_h - (1 << sy));
-            let top = &luma.data[luma.idx(x, y)..][..cols << sx];
-            let bottom = &luma.data[luma.idx(x, y + sy)..][..cols << sx];
-            let (row, rest) = row.split_at_mut(cols);
-            if sx == 1 {
-                // 4:2:2 counts its only row twice.
-                for ((l, top), bottom) in row
-                    .iter_mut()
-                    .zip(top.chunks_exact(2))
-                    .zip(bottom.chunks_exact(2))
-                {
-                    *l = [top[0], top[1], bottom[0], bottom[1]]
-                        .map(Sample::to_i32)
-                        .iter()
-                        .sum::<i32>()
-                        * 2;
+        queue.batch.ops.push(Op::Residual(*residual));
+        let tx = usize::from(residual.tx);
+        let (bwl, bhl) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
+        let narrow = self.paint.narrow_coefs(residual.lossless);
+        queue
+            .batch
+            .coefs
+            .extend(self.nonzero[..residual.count].iter().map(|&pos| {
+                if narrow {
+                    let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
+                    (
+                        at,
+                        i32::from(std::mem::take(&mut self.paint.coefs_8bit[usize::from(at)])),
+                    )
+                } else {
+                    (
+                        pos,
+                        std::mem::take(&mut self.paint.dequant[usize::from(pos)]),
+                    )
                 }
-            } else {
-                for (l, &v) in row.iter_mut().zip(top) {
-                    *l = v.to_i32() << 3;
-                }
-            }
-            rest.fill(row[cols - 1]);
-        }
-        let avg = round2(l.iter().sum(), log2w + log2h);
-        let max = (1 << self.f.bit_depth) - 1;
-        let out = &mut self.f.planes[plane];
-        let start = out.idx(start_x, start_y);
-        for (out, row) in out.data[start..]
-            .chunks_mut(out.stride)
-            .zip(l.chunks_exact(w))
-        {
-            for (out, l) in out[..w].iter_mut().zip(row) {
-                let scaled = alpha * (l - avg);
-                let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
-                *out = S::from_i32(((*out).to_i32() + scaled).clamp(0, max));
-            }
-        }
+            }));
     }
 
     /// `get_tx_set()`.
@@ -2838,7 +2911,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         );
         for j in 0..h4 {
             let i = self.f.mi(y4 + j, x4);
-            self.f.tx_types[i..i + w4].fill(tx_type);
+            predict::fill(&mut self.f.tx_types[i..i + w4], tx_type);
         }
     }
 
@@ -2869,14 +2942,14 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
     }
 
-    /// `coeffs()`: returns the end of block and the transform type.
+    /// `coeffs()`: leaves the coefficients in `paint`.
     fn coeffs(
         &mut self,
         plane: usize,
         start_x: usize,
         start_y: usize,
         tx: usize,
-    ) -> Result<(usize, u8, usize), Error> {
+    ) -> Result<Residual, Error> {
         let (x4, y4) = (start_x >> 2, start_y >> 2);
         let (w4, h4) = (
             usize::from(TX_WIDTH[tx]) >> 2,
@@ -2890,6 +2963,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let mut tx_type = DCT_DCT;
         // Rows that hold coefficients.
         let mut rows = 0;
+        let mut count = 0;
         let ctx = self.all_zero_ctx(plane, tx, x4, y4, w4, h4);
         if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 1 {
             if plane == 0 {
@@ -2932,6 +3006,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let dc_ctx = self.dc_sign_ctx(plane, x4, y4, w4, h4);
             let eob_ctx = self.coeff_base_eob_ctx(tx, eob - 1);
             let dq = self.dequantizer(plane, tx, tx_type);
+            let narrow = self.paint.narrow_coefs(self.b.lossless);
+            let bhl = u32::from(TX_HEIGHT_LOG2[tx].min(5));
             let mut sd = self.sd.clone();
             let cdf = &mut *self.cdf;
             let mut reader = LevelReader {
@@ -2945,13 +3021,14 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let eob_cdf = &mut cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx];
             let nonzero = &mut *self.nonzero;
             let scan = &scan[..eob];
-            let count = match class {
+            count = match class {
                 TX_CLASS_2D => reader.read::<TX_CLASS_2D>(scan, eob_cdf, nonzero),
                 TX_CLASS_HORIZ => reader.read::<TX_CLASS_HORIZ>(scan, eob_cdf, nonzero),
                 _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
-            };
+            }
+            .min(1024);
             // Signs and the rest of the levels, in scan order.
-            for &pos in nonzero[..count.min(1024)].iter().rev() {
+            for &pos in nonzero[..count].iter().rev() {
                 let pos = usize::from(pos);
                 let row = pos >> bwl;
                 rows = rows.max(row + 1);
@@ -2986,16 +3063,32 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     dc_category = if sign { 1 } else { 2 };
                 }
                 cul_level += q;
-                self.dequant[pos] = dq.apply(q, sign, pos);
+                let coef = dq.apply(q, sign, pos);
+                if narrow {
+                    // At most 16 bits, as `Dequantizer::limit` says.
+                    self.paint.coefs_8bit[(pos - (row << bwl)) << bhl | row] = coef as i16;
+                } else {
+                    self.paint.dequant[pos] = coef;
+                }
             }
             self.sd = sd;
             cul_level = cul_level.min(63);
         }
-        self.above_level[plane][x4..x4 + w4].fill(cul_level as u8);
-        self.above_dc[plane][x4..x4 + w4].fill(dc_category);
-        self.left_level[plane][y4..y4 + h4].fill(cul_level as u8);
-        self.left_dc[plane][y4..y4 + h4].fill(dc_category);
-        Ok((eob, tx_type, rows))
+        predict::fill(&mut self.above_level[plane][x4..x4 + w4], cul_level as u8);
+        predict::fill(&mut self.above_dc[plane][x4..x4 + w4], dc_category);
+        predict::fill(&mut self.left_level[plane][y4..y4 + h4], cul_level as u8);
+        predict::fill(&mut self.left_dc[plane][y4..y4 + h4], dc_category);
+        Ok(Residual {
+            plane: plane as u8,
+            x: start_x,
+            y: start_y,
+            tx: tx as u8,
+            tx_type,
+            lossless: self.b.lossless,
+            eob,
+            rows,
+            count,
+        })
     }
 
     fn all_zero_ctx(
@@ -3135,93 +3228,6 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             limit: 1 << (7 + bd),
         }
     }
-
-    /// The reconstruct process: inverse transform, then adding the residual.
-    #[allow(clippy::too_many_arguments)]
-    fn reconstruct(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        tx: usize,
-        tx_type: u8,
-        eob: usize,
-        rows: usize,
-    ) {
-        let bd = self.f.bit_depth;
-        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
-        let (w, h) = (1usize << log2w, 1usize << log2h);
-        let max = (1 << bd) - 1;
-        if eob == 1 && !self.b.lossless && tx_type == 0 {
-            let mut dc = i64::from(std::mem::take(&mut self.dequant[0]));
-            let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
-            if log2w.abs_diff(log2h) == 1 {
-                dc = round2(dc * 2896, 12);
-            }
-            dc = round2(dc * 2896, 12);
-            let col_range = (bd + 6).max(16);
-            let (lo, hi) = (-(1i64 << (col_range - 1)), (1i64 << (col_range - 1)) - 1);
-            dc = round2(dc, u32::from(TRANSFORM_ROW_SHIFT[tx])).clamp(lo, hi);
-            dc = round2(dc * 2896, 12);
-            let dc = round2(dc, 4) as i32;
-            let out = &mut self.f.planes[plane];
-            for i in 0..h {
-                let start = out.idx(x, y + i);
-                for px in out.data[start..][..w].chunks_exact_mut(4) {
-                    for p in px {
-                        *p = S::from_i32(((*p).to_i32() + dc).clamp(0, max));
-                    }
-                }
-            }
-            return;
-        }
-        let count = w.min(32) * h.min(32);
-        transform::inverse_2d_into(
-            &self.dequant[..count],
-            rows,
-            log2w,
-            log2h,
-            tx_type,
-            self.b.lossless,
-            u32::from(TRANSFORM_ROW_SHIFT[tx]),
-            bd,
-            &mut self.residual,
-        );
-        self.dequant[..rows * w.min(32)].fill(0);
-        let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
-        let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
-        let out = &mut self.f.planes[plane];
-        let res = &self.residual[..w * h];
-        if !flip_ud && !flip_lr {
-            for i in 0..h {
-                let start = out.idx(x, y + i);
-                let row = &mut out.data[start..][..w];
-                let res_row = &res[i * w..(i + 1) * w];
-                // By 4, the smallest width, so that small blocks are vectorized too.
-                for (px, r) in row.chunks_exact_mut(4).zip(res_row.chunks_exact(4)) {
-                    for k in 0..4 {
-                        px[k] = S::from_i32((px[k].to_i32() + r[k]).clamp(0, max));
-                    }
-                }
-            }
-        } else {
-            for i in 0..h {
-                let yy = if flip_ud { h - i - 1 } else { i };
-                let start = out.idx(x, y + yy);
-                let row = &mut out.data[start..][..w];
-                let res_row = &res[i * w..(i + 1) * w];
-                if flip_lr {
-                    for (dst, &r) in row.iter_mut().rev().zip(res_row) {
-                        *dst = S::from_i32(((*dst).to_i32() + r).clamp(0, max));
-                    }
-                } else {
-                    for (dst, &r) in row.iter_mut().zip(res_row) {
-                        *dst = S::from_i32(((*dst).to_i32() + r).clamp(0, max));
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Reads the color indices of a palette block after the first, diagonal by diagonal.
@@ -3292,11 +3298,9 @@ impl Dequantizer {
         }
         // The low 24 bits of the product are those of the wrapped one.
         let value = ((level.wrapping_mul(step) & 0xFF_FFFF) >> self.shift) as i32;
-        if negative {
-            (-value).max(-self.limit)
-        } else {
-            value.min(self.limit - 1)
-        }
+        // Signs are random: a branch here would be mispredicted half of the time.
+        let sign = -i32::from(negative);
+        ((value ^ sign) - sign).clamp(-self.limit, self.limit - 1)
     }
 }
 
