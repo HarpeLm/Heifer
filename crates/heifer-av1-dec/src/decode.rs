@@ -506,8 +506,6 @@ struct FrameState<'h, S: Sample = u16> {
     /// `MotionFieldMvs` per reference frame, `mi_cols >> 1` entries per row.
     motion_field: Arc<Vec<Vec<[i32; 2]>>>,
     tx_types: Vec<u8>,
-    /// `PaletteSizes` and `PaletteColors` for Y and U, stored sparsely for blocks that use them.
-    palettes: [std::collections::HashMap<usize, (u8, [u16; 8])>; 2],
     /// `cdef_idx` per 64×64 block.
     cdef_idx: Vec<i8>,
     /// `DeltaLFs`.
@@ -645,7 +643,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
             tx_types: vec![0; units],
-            palettes: Default::default(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             delta_lfs: vec![[0; 4]; delta_lf_units],
             lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
@@ -1084,6 +1081,9 @@ fn take_spare(spare: &AtomicUsize) -> bool {
     false
 }
 
+/// A number of colors, then the colors.
+type Palette = (u8, [u16; 8]);
+
 struct TileDecoder<'h, 'f, S: Sample = u16> {
     f: &'f mut FrameState<'h, S>,
     sd: SymbolDecoder<'h>,
@@ -1097,12 +1097,10 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     read_deltas: bool,
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     ref_sgr_xqd: [[i32; 2]; 3],
-    /// `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext`, `LeftDcContext`, per plane and
-    /// 4×4 unit of that plane.
-    above_level: [Vec<u8>; 3],
-    above_dc: [Vec<u8>; 3],
-    left_level: [Vec<u8>; 3],
-    left_dc: [Vec<u8>; 3],
+    /// `AboveLevelContext` and `LeftLevelContext`, with `AboveDcContext` and `LeftDcContext` in the
+    /// 2 top bits, per plane and 4×4 unit of that plane.
+    above_coefs: [Vec<u8>; 3],
+    left_coefs: [Vec<u8>; 3],
     /// `BlockDecoded`, offset by one so that index 0 is the spec's -1.
     block_decoded: [[[bool; 34]; 34]; 3],
     b: Block,
@@ -1118,6 +1116,10 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     /// `AboveSegPredContext` and `LeftSegPredContext`.
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
+    /// `PaletteSizes` and `PaletteColors` for Y and U, of the blocks above and on the left: empty
+    /// where no block can have a palette.
+    above_palettes: [Vec<Palette>; 2],
+    left_palettes: [Vec<Palette>; 2],
     /// `Mask` of compound and inter-intra prediction, `mask_w` entries per row.
     mask: Vec<u8>,
     mask_w: usize,
@@ -1255,6 +1257,10 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let q = f.fh.quantization.base_q_idx;
         let above = f.mi_cols.next_multiple_of(32) + 32;
         let left = f.mi_rows.next_multiple_of(32) + 32;
+        let palettes = |len| {
+            let len = len * usize::from(f.fh.allow_screen_content_tools);
+            std::array::from_fn(|_| vec![(0, [0; 8]); len])
+        };
         Ok(Self {
             sd: SymbolDecoder::new(tile.data, f.fh.disable_cdf_update)?,
             cdf: f.cdfs.clone(),
@@ -1267,10 +1273,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             read_deltas: false,
             ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
             ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
-            above_level: std::array::from_fn(|_| vec![0; above]),
-            above_dc: std::array::from_fn(|_| vec![0; above]),
-            left_level: std::array::from_fn(|_| vec![0; left]),
-            left_dc: std::array::from_fn(|_| vec![0; left]),
+            above_coefs: std::array::from_fn(|_| vec![0; above]),
+            left_coefs: std::array::from_fn(|_| vec![0; left]),
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             levels: Box::new([0; LEVEL_STRIDE * 36]),
@@ -1280,6 +1284,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
             above_seg_pred: vec![0; above],
             left_seg_pred: vec![0; left],
+            above_palettes: palettes(above),
+            left_palettes: palettes(left),
             mask: Vec::new(),
             mask_w: 0,
             inter_tmp: Vec::new(),
@@ -1357,9 +1363,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     /// Decodes the row of superblocks that starts at `r`.
     fn decode_row(&mut self, r: usize, sb4: usize) -> Result<(), Error> {
         let sb_size = self.sb_size();
-        for p in 0..3 {
-            self.left_level[p].fill(0);
-            self.left_dc[p].fill(0);
+        for left in &mut self.left_coefs {
+            left.fill(0);
         }
         self.left_seg_pred.fill(0);
         for c in (self.col_start..self.col_end).step_by(sb4) {
@@ -1752,15 +1757,20 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             if self.f.fh.delta_lf_present {
                 self.f.delta_lfs[units.clone()].fill(self.delta_lf.map(|d| d as i8));
             }
-            // Without a palette, the colors are not read.
+        }
+        if self.f.fh.allow_screen_content_tools {
             for (plane, n, colors) in [
                 (0, b.palette_size_y, b.palette_y),
                 (1, b.palette_size_uv, b.palette_u),
             ] {
+                let above = &mut self.above_palettes[plane][c..c + bw4];
+                let left = &mut self.left_palettes[plane][r..r + bh4];
                 if n > 0 {
-                    for idx in units.clone() {
-                        self.f.palettes[plane].insert(idx, (n as u8, colors));
-                    }
+                    above.fill((n as u8, colors));
+                    left.fill((n as u8, colors));
+                } else {
+                    // Without a palette, the colors are not read.
+                    above.iter_mut().chain(left).for_each(|p| p.0 = 0);
                 }
             }
         }
@@ -1775,14 +1785,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             } else {
                 (0, 0)
             };
-            for i in b.col >> sx..(b.col + b.bw4) >> sx {
-                self.above_level[plane][i] = 0;
-                self.above_dc[plane][i] = 0;
-            }
-            for i in b.row >> sy..(b.row + b.bh4) >> sy {
-                self.left_level[plane][i] = 0;
-                self.left_dc[plane][i] = 0;
-            }
+            self.above_coefs[plane][b.col >> sx..(b.col + b.bw4) >> sx].fill(0);
+            self.left_coefs[plane][b.row >> sy..(b.row + b.bh4) >> sy].fill(0);
         }
     }
 
@@ -1893,11 +1897,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let bd = self.f.bit_depth;
         let (row, col) = (self.b.row, self.b.col);
         if self.b.y_mode == DC_PRED {
-            let ctx = usize::from(
-                self.b.avail_u && self.f.palettes[0].contains_key(&self.f.mi(row - 1, col)),
-            ) + usize::from(
-                self.b.avail_l && self.f.palettes[0].contains_key(&self.f.mi(row, col - 1)),
-            );
+            let ctx = usize::from(self.b.avail_u && self.above_palettes[0][col].0 > 0)
+                + usize::from(self.b.avail_l && self.left_palettes[0][row].0 > 0);
             if self.sym(|c| &mut c.palette_y_mode[bsize_ctx][ctx])? == 1 {
                 let n = self.sym(|c| &mut c.palette_y_size[bsize_ctx])? + 2;
                 self.b.palette_size_y = n;
@@ -1985,15 +1986,13 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     fn palette_cache(&self, plane: usize) -> Vec<u16> {
         let (row, col) = (self.b.row, self.b.col);
         let mut colors = Vec::with_capacity(16);
-        if (row * 4) % 64 != 0
-            && let Some((n, cols)) = self.f.palettes[plane].get(&self.f.mi(row - 1, col))
-        {
-            colors.extend_from_slice(&cols[..usize::from(*n)]);
+        if (row * 4) % 64 != 0 && self.b.avail_u {
+            let (n, above) = self.above_palettes[plane][col];
+            colors.extend_from_slice(&above[..usize::from(n)]);
         }
-        if self.b.avail_l
-            && let Some((n, cols)) = self.f.palettes[plane].get(&self.f.mi(row, col - 1))
-        {
-            colors.extend_from_slice(&cols[..usize::from(*n)]);
+        if self.b.avail_l {
+            let (n, left) = self.left_palettes[plane][row];
+            colors.extend_from_slice(&left[..usize::from(n)]);
         }
         colors.sort_unstable();
         colors.dedup();
@@ -3077,10 +3076,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             self.sd = sd;
             cul_level = cul_level.min(63);
         }
-        predict::fill(&mut self.above_level[plane][x4..x4 + w4], cul_level as u8);
-        predict::fill(&mut self.above_dc[plane][x4..x4 + w4], dc_category);
-        predict::fill(&mut self.left_level[plane][y4..y4 + h4], cul_level as u8);
-        predict::fill(&mut self.left_dc[plane][y4..y4 + h4], dc_category);
+        let context = cul_level as u8 | dc_category << 6;
+        predict::fill(&mut self.above_coefs[plane][x4..x4 + w4], context);
+        predict::fill(&mut self.left_coefs[plane][y4..y4 + h4], context);
         Ok(Residual {
             plane: plane as u8,
             x: start_x,
@@ -3116,16 +3114,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             if bw == w && bh == h {
                 return 0;
             }
-            let top = self.above_level[0][x4..x_end]
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0);
-            let left = self.left_level[0][y4..y_end]
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0);
+            let max = |around: &[u8]| around.iter().fold(0, |max, &c| max.max(c & 63));
+            let top = max(&self.above_coefs[0][x4..x_end]);
+            let left = max(&self.left_coefs[0][y4..y_end]);
             if top == 0 && left == 0 {
                 1
             } else if top == 0 || left == 0 {
@@ -3138,20 +3129,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 6
             }
         } else {
-            let mut a = 0u8;
-            for (&lvl, &dc) in self.above_level[plane][x4..x_end]
-                .iter()
-                .zip(&self.above_dc[plane][x4..x_end])
-            {
-                a |= lvl | dc;
-            }
-            let mut l = 0u8;
-            for (&lvl, &dc) in self.left_level[plane][y4..y_end]
-                .iter()
-                .zip(&self.left_dc[plane][y4..y_end])
-            {
-                l |= lvl | dc;
-            }
+            let any = |around: &[u8]| around.iter().fold(0, |any, &c| any | c);
+            let a = any(&self.above_coefs[plane][x4..x_end]);
+            let l = any(&self.left_coefs[plane][y4..y_end]);
             7 + usize::from(a != 0) + usize::from(l != 0) + if bw * bh > w * h { 3 } else { 0 }
         }
     }
@@ -3176,19 +3156,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let x_end = (x4 + w4).min(max_x4);
         let y_end = (y4 + h4).min(max_y4);
         let mut dc_sign = 0i32;
-        for &s in &self.above_dc[plane][x4..x_end] {
-            dc_sign += match s {
-                1 => -1,
-                2 => 1,
-                _ => 0,
-            };
-        }
-        for &s in &self.left_dc[plane][y4..y_end] {
-            dc_sign += match s {
-                1 => -1,
-                2 => 1,
-                _ => 0,
-            };
+        let above = &self.above_coefs[plane][x4..x_end];
+        for c in above.iter().chain(&self.left_coefs[plane][y4..y_end]) {
+            dc_sign += i32::from(c >> 7) - i32::from(c >> 6 & 1);
         }
         match dc_sign {
             ..0 => 1,
