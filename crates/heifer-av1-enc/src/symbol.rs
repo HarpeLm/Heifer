@@ -2,7 +2,7 @@
 //! `od_ec_encode_q15`. The CDFs adapt with the decoder's own `adapt`, so that both sides keep the
 //! same probabilities.
 
-use heifer_av1_dec::symbol::adapt;
+use heifer_av1_dec::symbol::{Cdf4, adapt};
 
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
@@ -39,6 +39,13 @@ impl SymbolEncoder {
         if !self.disable_update {
             adapt(cdf, symbol);
         }
+    }
+
+    /// `symbol()` with a packed CDF.
+    pub(crate) fn symbol4(&mut self, cdf: &mut Cdf4, symbol: usize) {
+        let mut unpacked = cdf.unpacked();
+        self.symbol(&mut unpacked, symbol);
+        *cdf = Cdf4::new(unpacked);
     }
 
     /// Writes `symbol` with a CDF that does not adapt.
