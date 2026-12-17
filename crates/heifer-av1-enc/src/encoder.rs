@@ -1865,6 +1865,27 @@ mod tests {
         }
     }
 
+    /// Chroma modes are tried on blocks far down a second row of tiles.
+    #[test]
+    fn tall_tile_rows_are_encoded() {
+        let (w, h) = (64usize, 320usize);
+        let (y, u, v) = (
+            gradient(w, h, 7),
+            gradient(w / 2, h / 2, 3),
+            gradient(w / 2, h / 2, 5),
+        );
+        let planes = Planes {
+            y: &y,
+            chroma: Some((&u, &v)),
+            bit_depth: 8,
+        };
+        for speed in [SpeedPreset::Fast, SpeedPreset::Medium] {
+            let config = EncoderConfig::default().with_speed(speed);
+            let image = encode_tiled(w as u32, h as u32, planes, &config, 2).unwrap();
+            assert_eq!(decode(&image).planes, image.reconstruction, "{speed:?}");
+        }
+    }
+
     #[test]
     fn multi_thread_matches_single_thread() {
         let (w, h) = (320usize, 260usize);
