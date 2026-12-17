@@ -703,6 +703,45 @@ pub fn block_inter<S: Sample>(
     filters: [usize; 2],
     rounds: [u32; 2],
 ) -> Vec<i32> {
+    let mut intermediate = Vec::new();
+    let mut pred = Vec::new();
+    block_inter_into(
+        src,
+        stride,
+        last_x,
+        last_y,
+        x,
+        y,
+        step_x,
+        step_y,
+        w,
+        h,
+        filters,
+        rounds,
+        &mut intermediate,
+        &mut pred,
+    );
+    pred
+}
+
+/// Like [`block_inter`], reusing `intermediate` and `pred` scratch buffers across blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn block_inter_into<S: Sample>(
+    src: &[S],
+    stride: usize,
+    last_x: i32,
+    last_y: i32,
+    x: i32,
+    y: i32,
+    step_x: i32,
+    step_y: i32,
+    w: usize,
+    h: usize,
+    filters: [usize; 2],
+    rounds: [u32; 2],
+    intermediate: &mut Vec<i32>,
+    pred: &mut Vec<i32>,
+) {
     // 4-tap variants for small blocks: EIGHTTAP and EIGHTTAP_SHARP use set 4, EIGHTTAP_SMOOTH 5.
     let narrow = |filter: usize, size: usize| match (filter, size <= 4) {
         (0 | 2, true) => 4,
@@ -712,7 +751,11 @@ pub fn block_inter<S: Sample>(
     let (fh, fv) = (narrow(filters[1], w), narrow(filters[0], h));
     let round2 = |v: i32, n: u32| (v + (1 << (n - 1))) >> n;
     let inter_h = ((((h as i32 - 1) * step_y + (1 << 10) - 1) >> 10) + 8) as usize;
-    let mut intermediate = vec![0i32; inter_h * w];
+    let inter_len = inter_h * w;
+    if intermediate.len() < inter_len {
+        intermediate.resize(inter_len, 0);
+    }
+    let inter = &mut intermediate[..inter_len];
     for r in 0..inter_h {
         let row = ((y >> 10) + r as i32 - 3).clamp(0, last_y) as usize;
         let samples = &src[row * stride..];
@@ -725,20 +768,23 @@ pub fn block_inter<S: Sample>(
                     i32::from(taps[t]) * samples[col].to_i32()
                 })
                 .sum();
-            intermediate[r * w + c] = round2(s, rounds[0]);
+            inter[r * w + c] = round2(s, rounds[0]);
         }
     }
-    let mut pred = vec![0i32; w * h];
+    let pred_len = w * h;
+    if pred.len() < pred_len {
+        pred.resize(pred_len, 0);
+    }
+    let out = &mut pred[..pred_len];
     for r in 0..h {
         let p = (y & 1023) + step_y * r as i32;
         let taps = &SUBPEL_FILTERS[fv][((p >> 6) & 15) as usize];
         let base = (p >> 10) as usize;
         for c in 0..w {
             let s: i32 = (0..8)
-                .map(|t| i32::from(taps[t]) * intermediate[(base + t) * w + c])
+                .map(|t| i32::from(taps[t]) * inter[(base + t) * w + c])
                 .sum();
-            pred[r * w + c] = round2(s, rounds[1]);
+            out[r * w + c] = round2(s, rounds[1]);
         }
     }
-    pred
 }
