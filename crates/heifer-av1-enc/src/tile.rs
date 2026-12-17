@@ -1016,7 +1016,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             lftx.reserve(ph4 * pw4);
             for yy in (r & !sy)..r + bh4 {
                 if sy == 0 || (yy & 1) == 0 {
-                    let start = self.f.lf_mi(plane, yy, c & !sx);
+                    let start = self.f.lf_mi(plane, yy >> sy, c >> sx);
                     lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw4]);
                 }
             }
@@ -1045,7 +1045,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let mut src_row = 0usize;
             for yy in (r & !sy)..r + bh4 {
                 if sy == 0 || (yy & 1) == 0 {
-                    let start = self.f.lf_mi(plane, yy, c & !sx);
+                    let start = self.f.lf_mi(plane, yy >> sy, c >> sx);
                     self.f.lf_tx_sizes[plane][start..][..pw4]
                         .copy_from_slice(&snap.lf_tx_sizes[plane][src_row * pw4..][..pw4]);
                     src_row += 1;
