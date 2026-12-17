@@ -1,8 +1,7 @@
 name: Fuzz
 
-# Fuzzes almost continuously: every 6 hours, each target runs for 5h15 on its own machine (GitHub
-# limits jobs to 6 hours). The corpus is cached between runs so that fuzzing resumes where it
-# stopped. Crashes make the run fail and are uploaded as artifacts.
+# Fuzzes almost continuously: every 6 hours, each target runs for 4h50 on its own machine (leaving
+# ~45m for cargo-fuzz install, target build, corpus compaction and cache upload under GitHub's 6h limit).
 on:
   schedule:
     - cron: "23 1,7,13,19 * * *"
@@ -10,7 +9,7 @@ on:
     inputs:
       duration:
         description: "Fuzzing duration (e.g. 30m, 2h; GitHub limits jobs to 6h)"
-        default: "315m"
+        default: "290m"
 
 permissions:
   contents: read
@@ -24,7 +23,7 @@ jobs:
   fuzz:
     name: fuzz (${{ matrix.target }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 345
     strategy:
       fail-fast: false
       matrix:
@@ -81,7 +80,7 @@ jobs:
       - name: Fuzz
         env:
           RUSTFLAGS: ${{ matrix.overflow_checks && '-C overflow-checks=on' || '' }}
-        run: ./scripts/fuzz.sh "${{ github.event.inputs.duration || '315m' }}" ${{ matrix.target }}
+        run: ./scripts/fuzz.sh "${{ github.event.inputs.duration || '290m' }}" ${{ matrix.target }}
 
       - name: Save corpus
         if: always()
