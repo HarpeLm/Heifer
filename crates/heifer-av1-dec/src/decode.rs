@@ -1086,6 +1086,9 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     /// `Mask` of compound and inter-intra prediction, `mask_w` entries per row.
     mask: Vec<u8>,
     mask_w: usize,
+    /// Reusable scratch buffers for inter / intrabc block prediction.
+    inter_tmp: Vec<i32>,
+    inter_preds: [Vec<i32>; 2],
 }
 
 /// `Wiener_Taps_Mid`, `Sgrproj_Xqd_Mid`.
@@ -1245,6 +1248,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             left_seg_pred: vec![0; left],
             mask: Vec::new(),
             mask_w: 0,
+            inter_tmp: Vec::new(),
+            inter_preds: [Vec::new(), Vec::new()],
             f,
         })
     }
@@ -2460,26 +2465,35 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 }
                 continue;
             }
-            let pred = predict::block_inter(
-                &src.data[start..],
-                src.stride,
-                last_x,
-                last_y,
-                src_x,
-                src_y,
-                1 << 10,
-                1 << 10,
-                w,
-                h,
-                [usize::from(BILINEAR); 2],
-                rounds,
-            );
+            let mut tmp = std::mem::take(&mut self.inter_tmp);
+            let mut pred = std::mem::take(&mut self.inter_preds[0]);
+            {
+                let src = &self.f.planes[plane];
+                predict::block_inter_into(
+                    &src.data[start..],
+                    src.stride,
+                    last_x,
+                    last_y,
+                    src_x,
+                    src_y,
+                    1 << 10,
+                    1 << 10,
+                    w,
+                    h,
+                    [usize::from(BILINEAR); 2],
+                    rounds,
+                    &mut tmp,
+                    &mut pred,
+                );
+            }
             let out = &mut self.f.planes[plane];
             for i in 0..h {
                 for j in 0..w {
                     out.set(x + j, y + i, pred[i * w + j].clamp(0, max));
                 }
             }
+            self.inter_tmp = tmp;
+            self.inter_preds[0] = pred;
         }
     }
 
