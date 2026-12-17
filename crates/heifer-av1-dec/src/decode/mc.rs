@@ -407,7 +407,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     max_y: ((self.f.mi_rows * 4) >> sy) - 1,
                     bit_depth: self.f.bit_depth,
                 };
-                predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.intra);
+                predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.paint.intra);
             }
             let (mut cand_row, mut cand_col) = ((row >> sy) << sy, (col >> sx) << sx);
             let (mut pred_w, mut pred_h) = ((4 * self.b.bw4) >> sx, (4 * self.b.bh4) >> sy);
