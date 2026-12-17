@@ -139,6 +139,35 @@ impl<'a> SymbolDecoder<'a> {
         self.finish_symbol(cdf, symbol, prev, cur)
     }
 
+    /// `read_symbol()` with a CDF of 4 symbols in one word.
+    #[inline(always)]
+    pub(crate) fn symbol4(&mut self, cdf: &mut Cdf4) -> usize {
+        let x = cdf.0;
+        let (value, r8) = (self.value(), self.range >> 8);
+        let v = |lane: u32| {
+            ((r8 * ((x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF) as u32) >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * (3 - lane)
+        };
+        let (v1, v2, v3) = (v(0), v(1), v(2));
+        let low = if value >= v1 {
+            (0, self.range.wrapping_sub(v1), v1, 0x0000_FFFF_FFFF_FFFF)
+        } else {
+            (1, v1.wrapping_sub(v2), v2, 0x0000_FFFF_FFFF_0000)
+        };
+        let high = if value >= v3 {
+            (2, v2.wrapping_sub(v3), v3, 0x0000_FFFF_0000_0000)
+        } else {
+            (3, v3, 0, 0)
+        };
+        let (symbol, range, cur, falling) = if value >= v2 { low } else { high };
+        self.window -= u64::from(cur) << 48;
+        self.renormalize(range);
+        if !self.disable_update {
+            cdf.adapt(falling);
+        }
+        symbol
+    }
+
     /// The end of `read_symbol()`: `symbol` takes the values from `cur` to `prev`.
     #[inline(always)]
     fn finish_symbol<const L: usize>(
@@ -250,9 +279,80 @@ pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     cdf[n] += u16::from(count < 32);
 }
 
+/// A CDF of 4 symbols: 32768 minus each of its 3 first values, then its counter, from the low bits.
+#[derive(Debug, Clone, Copy)]
+pub struct Cdf4(u64);
+
+impl Cdf4 {
+    /// Packs `cdf`, whose 4th value is 32768.
+    pub fn new(cdf: [u16; 5]) -> Self {
+        let inverse = |i: usize| u64::from((1 << 15) - cdf[i]) << (16 * i);
+        Self(inverse(0) | inverse(1) | inverse(2) | u64::from(cdf[4]) << 48)
+    }
+
+    /// The reverse of [`Cdf4::new`].
+    pub fn unpacked(self) -> [u16; 5] {
+        let value = |i: usize| (1 << 15) - (self.0 >> (16 * i)) as u16;
+        [value(0), value(1), value(2), 1 << 15, (self.0 >> 48) as u16]
+    }
+
+    /// Sets the counter to 0.
+    pub fn clear_counter(&mut self) {
+        self.0 &= 0x0000_FFFF_FFFF_FFFF;
+    }
+
+    /// `adapt()`, the lanes of `falling` going towards 0 and the others towards 32768. No lane
+    /// carries into the next one: they all stay from 0 to 32768.
+    #[inline(always)]
+    fn adapt(&mut self, falling: u64) {
+        let x = self.0;
+        let count = x >> 48;
+        let (rate, kept) = if count > 31 {
+            (7, 0x01FF_01FF_01FF_01FF)
+        } else if count > 15 {
+            (6, 0x03FF_03FF_03FF_03FF)
+        } else {
+            (5, 0x07FF_07FF_07FF_07FF)
+        };
+        let down = x - ((x >> rate) & kept);
+        let up = x + (((0x8000_8000_8000_8000 - x) >> rate) & kept);
+        let up = (up & 0x0000_FFFF_FFFF_FFFF) | (count + u64::from(count < 32)) << 48;
+        self.0 = up ^ ((up ^ down) & falling);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_cdf_reads_as_the_unpacked_one() {
+        let mut seed = 1u32;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as u8
+        })
+        .take(50_000)
+        .collect();
+        for start in [
+            [8192, 16384, 24576],
+            [1, 2, 3],
+            [32000, 32700, 32767],
+            [4, 32000, 32764],
+        ] {
+            for no_update in [false, true] {
+                let mut cdf = [start[0], start[1], start[2], 32768, 0];
+                let mut packed = Cdf4::new(cdf);
+                let mut a = SymbolDecoder::new(&data, no_update).unwrap();
+                let mut b = a.clone();
+                for _ in 0..100_000 {
+                    assert_eq!(a.symbol(&mut cdf), b.symbol4(&mut packed));
+                    assert_eq!(packed.unpacked(), cdf);
+                    assert_eq!((a.window, a.range), (b.window, b.range));
+                }
+            }
+        }
+    }
 
     /// A reference encoder (the inverse of §8.2, as in libaom's `od_ec_encode_q15`), to check
     /// that decoding gives back what was encoded.
