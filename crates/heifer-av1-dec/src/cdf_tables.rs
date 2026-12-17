@@ -4,6 +4,8 @@
 //! Each innermost array is one CDF: increasing values ending with 32768, then the adaptation
 //! counter, which starts at 0. [`Cdfs`] holds the working copy of every CDF of a tile.
 
+use crate::symbol::Cdf4;
+
 /// `Default_Intra_Frame_Y_Mode_Cdf`.
 pub static DEFAULT_INTRA_FRAME_Y_MODE_CDF: [[[u16; 14]; 5]; 5] = [[[15588, 17027, 19338, 20218, 20682, 21110, 21825, 23244, 24189, 28165, 29093, 30466, 32768, 0], [12016, 18066, 19516, 20303, 20719, 21444, 21888, 23032, 24434, 28658, 30172, 31409, 32768, 0], [10052, 10771, 22296, 22788, 23055, 23239, 24133, 25620, 26160, 29336, 29929, 31567, 32768, 0], [14091, 15406, 16442, 18808, 19136, 19546, 19998, 22096, 24746, 29585, 30958, 32462, 32768, 0], [12122, 13265, 15603, 16501, 18609, 20033, 22391, 25583, 26437, 30261, 31073, 32475, 32768, 0]], [[10023, 19585, 20848, 21440, 21832, 22760, 23089, 24023, 25381, 29014, 30482, 31436, 32768, 0], [5983, 24099, 24560, 24886, 25066, 25795, 25913, 26423, 27610, 29905, 31276, 31794, 32768, 0], [7444, 12781, 20177, 20728, 21077, 21607, 22170, 23405, 24469, 27915, 29090, 30492, 32768, 0], [8537, 14689, 15432, 17087, 17408, 18172, 18408, 19825, 24649, 29153, 31096, 32210, 32768, 0], [7543, 14231, 15496, 16195, 17905, 20717, 21984, 24516, 26001, 29675, 30981, 31994, 32768, 0]], [[12613, 13591, 21383, 22004, 22312, 22577, 23401, 25055, 25729, 29538, 30305, 32077, 32768, 0], [9687, 13470, 18506, 19230, 19604, 20147, 20695, 22062, 23219, 27743, 29211, 30907, 32768, 0], [6183, 6505, 26024, 26252, 26366, 26434, 27082, 28354, 28555, 30467, 30794, 32086, 32768, 0], [10718, 11734, 14954, 17224, 17565, 17924, 18561, 21523, 23878, 28975, 30287, 32252, 32768, 0], [9194, 9858, 16501, 17263, 18424, 19171, 21563, 25961, 26561, 30072, 30737, 32463, 32768, 0]], [[12602, 14399, 15488, 18381, 18778, 19315, 19724, 21419, 25060, 29696, 30917, 32409, 32768, 0], [8203, 13821, 14524, 17105, 17439, 18131, 18404, 19468, 25225, 29485, 31158, 32342, 32768, 0], [8451, 9731, 15004, 17643, 18012, 18425, 19070, 21538, 24605, 29118, 30078, 32018, 32768, 0], [7714, 9048, 9516, 16667, 16817, 16994, 17153, 18767, 26743, 30389, 31536, 32528, 32768, 0], [8843, 10280, 11496, 15317, 16652, 17943, 19108, 22718, 25769, 29953, 30983, 32485, 32768, 0]], [[12578, 13671, 15979, 16834, 19075, 20913, 22989, 25449, 26219, 30214, 31150, 32477, 32768, 0], [9563, 13626, 15080, 15892, 17756, 20863, 22207, 24236, 25380, 29653, 31143, 32277, 32768, 0], [8356, 8901, 17616, 18256, 19350, 20106, 22598, 25947, 26466, 29900, 30523, 32261, 32768, 0], [10835, 11815, 13124, 16042, 17018, 18039, 18947, 22753, 24615, 29489, 30883, 32482, 32768, 0], [7618, 8288, 9859, 10509, 15386, 18657, 22903, 28776, 29180, 31355, 31802, 32593, 32768, 0]]];
 /// `Default_Y_Mode_Cdf`.
@@ -389,9 +391,9 @@ pub struct Cdfs {
     /// `Default_Coeff_Base_Eob_Cdf`, for the quantizer context.
     pub coeff_base_eob: [[[[u16; 4]; 4]; 2]; 5],
     /// `Default_Coeff_Base_Cdf`, for the quantizer context.
-    pub coeff_base: [[[[u16; 5]; 42]; 2]; 5],
+    pub coeff_base: [[[Cdf4; 42]; 2]; 5],
     /// `Default_Coeff_Br_Cdf`, for the quantizer context.
-    pub coeff_br: [[[[u16; 5]; 21]; 2]; 5],
+    pub coeff_br: [[[Cdf4; 21]; 2]; 5],
     /// `DeltaLFMultiCdf`: one copy of `Default_Delta_Lf_Cdf` per loop filter level.
     pub delta_lf_multi: [[u16; 5]; 4],
 }
@@ -494,15 +496,15 @@ impl Cdfs {
             eob_extra: DEFAULT_EOB_EXTRA_CDF[q_ctx],
             dc_sign: DEFAULT_DC_SIGN_CDF[q_ctx],
             coeff_base_eob: DEFAULT_COEFF_BASE_EOB_CDF[q_ctx],
-            coeff_base: DEFAULT_COEFF_BASE_CDF[q_ctx],
-            coeff_br: DEFAULT_COEFF_BR_CDF[q_ctx],
+            coeff_base: DEFAULT_COEFF_BASE_CDF[q_ctx].map(|a| a.map(|b| b.map(Cdf4::new))),
+            coeff_br: DEFAULT_COEFF_BR_CDF[q_ctx].map(|a| a.map(|b| b.map(Cdf4::new))),
             delta_lf_multi: [DEFAULT_DELTA_LF_CDF; 4],
         })
     }
 
     /// Sets every adaptation counter to 0, as `load_cdfs()` does.
     pub fn clear_counters(&mut self) {
-        let all: [(&mut [u16], usize); 97] = [
+        let all: [(&mut [u16], usize); 95] = [
             (self.intra_frame_y_mode.as_flattened_mut().as_flattened_mut(), 14),
             (self.y_mode.as_flattened_mut(), 14),
             (self.uv_mode_cfl_not_allowed.as_flattened_mut(), 14),
@@ -597,14 +599,18 @@ impl Cdfs {
             (self.eob_extra.as_flattened_mut().as_flattened_mut().as_flattened_mut(), 3),
             (self.dc_sign.as_flattened_mut().as_flattened_mut(), 3),
             (self.coeff_base_eob.as_flattened_mut().as_flattened_mut().as_flattened_mut(), 4),
-            (self.coeff_base.as_flattened_mut().as_flattened_mut().as_flattened_mut(), 5),
-            (self.coeff_br.as_flattened_mut().as_flattened_mut().as_flattened_mut(), 5),
             (self.delta_lf_multi.as_flattened_mut(), 5),
         ];
         for (cdfs, n) in all {
             for cdf in cdfs.chunks_exact_mut(n) {
                 cdf[n - 1] = 0;
             }
+        }
+        for cdf in self.coeff_base.as_flattened_mut().as_flattened_mut() {
+            cdf.clear_counter();
+        }
+        for cdf in self.coeff_br.as_flattened_mut().as_flattened_mut() {
+            cdf.clear_counter();
         }
     }
 }
