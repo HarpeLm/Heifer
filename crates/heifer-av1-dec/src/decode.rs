@@ -513,7 +513,7 @@ struct FrameState<'h, S: Sample = u16> {
     /// `DeltaLFs`.
     delta_lfs: Vec<[i8; 4]>,
     /// `LoopfilterTxSizes` per plane and 4×4 unit of that plane, `mi_stride` units per row.
-    lf_tx_sizes: [Vec<u8>; 3],
+    lf_sizes: [Vec<u8>; 3],
     /// Loop restoration units of each plane, row after row. Empty in the state of one tile
     /// decoded on its own, which logs its units in `lr_written` instead.
     lr_units: [Vec<LrUnit>; 3],
@@ -648,7 +648,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             palettes: Default::default(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             delta_lfs: vec![[0; 4]; delta_lf_units],
-            lf_tx_sizes: [vec![0; units], vec![0; units], vec![0; units]],
+            lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
             lr_written: Vec::new(),
             deblocked_inside: false,
@@ -738,9 +738,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
         for plane in 0..self.num_planes {
             let (sx, sy) = self.sub(plane);
             copy_rect(
-                &mut self.lf_tx_sizes[plane],
+                &mut self.lf_sizes[plane],
                 (self.mi_stride, 0, 0),
-                &t.lf_tx_sizes[plane],
+                &t.lf_sizes[plane],
                 (t.mi_stride, t.mi_row0 >> sy, t.mi_col0 >> sx),
                 &scaled(&rows, 1 << sy),
                 &scaled(&cols, 1 << sx),
@@ -767,7 +767,8 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 self.num_planes,
                 self.sub_x,
                 self.sub_y,
-                self.mi_stride,
+                // No tile writes past the frame here, and picture() often finds its rows in place.
+                self.mi_cols,
                 rows,
                 &(self.mi_row0..self.mi_row_end),
                 &(self.mi_col0..self.mi_col_end),
@@ -2703,8 +2704,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         for i in 0..step_y {
             let start = ((row >> sy) - row0 + i) * stride + (col >> sx) - col0;
             predict::fill(
-                &mut self.f.lf_tx_sizes[plane][start..start + step_x],
-                tx as u8,
+                &mut self.f.lf_sizes[plane][start..start + step_x],
+                filter::EDGE_SIZES[tx],
             );
         }
         Ok(())
@@ -2961,8 +2962,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let mut cul_level = 0u32;
         let mut dc_category = 0u8;
         let mut tx_type = DCT_DCT;
-        // Rows that hold coefficients.
-        let mut rows = 0;
+        // Rows and columns that hold coefficients, and the bits that their positions have.
+        let (mut rows, mut cols, mut positions) = (0, 0, 0);
         let mut count = 0;
         let ctx = self.all_zero_ctx(plane, tx, x4, y4, w4, h4);
         if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 1 {
@@ -3032,6 +3033,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 let pos = usize::from(pos);
                 let row = pos >> bwl;
                 rows = rows.max(row + 1);
+                positions |= pos;
                 let lvl_idx = row * LEVEL_STRIDE + pos - (row << bwl);
                 let level = self.levels[lvl_idx];
                 self.levels[lvl_idx] = 0;
@@ -3071,6 +3073,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     self.paint.dequant[pos] = coef;
                 }
             }
+            cols = ((positions & ((1 << bwl) - 1)) + 1).next_power_of_two();
             self.sd = sd;
             cul_level = cul_level.min(63);
         }
@@ -3087,6 +3090,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             lossless: self.b.lossless,
             eob,
             rows,
+            cols,
             count,
         })
     }
