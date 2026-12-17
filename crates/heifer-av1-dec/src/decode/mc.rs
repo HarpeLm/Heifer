@@ -301,9 +301,9 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The block inter prediction of `w`×`h` samples at `x`, `y` of `plane` from reference `r`
-    /// with motion vector `mv` and the filters of unit `cand`.
+    /// with motion vector `mv` and the filters of unit `cand`, reusing `intermediate` and `pred`.
     #[allow(clippy::too_many_arguments)]
-    fn block_inter(
+    fn block_inter_into(
         &self,
         r: i8,
         plane: usize,
@@ -314,21 +314,48 @@ impl<S: Sample> FrameState<'_, S> {
         mv: [i32; 2],
         cand: usize,
         rounds: [u32; 2],
-    ) -> Result<Vec<i32>, Error> {
+        intermediate: &mut Vec<i32>,
+        pred: &mut Vec<i32>,
+    ) -> Result<(), Error> {
         let rf = self.reference(r)?;
         let [start_x, start_y, step_x, step_y] = self.scale_mv(rf, plane, x, y, mv)?;
         let src = RefPlane::new(rf, plane, self.sub(plane));
         let filters = self.interp_filters[cand].map(usize::from);
-        Ok(match src.data {
-            RefData::U8(data) => predict::block_inter(
-                data, src.stride, src.last_x, src.last_y, start_x, start_y, step_x, step_y, w, h,
-                filters, rounds,
+        match src.data {
+            RefData::U8(data) => predict::block_inter_into(
+                data,
+                src.stride,
+                src.last_x,
+                src.last_y,
+                start_x,
+                start_y,
+                step_x,
+                step_y,
+                w,
+                h,
+                filters,
+                rounds,
+                intermediate,
+                pred,
             ),
-            RefData::U16(data) => predict::block_inter(
-                data, src.stride, src.last_x, src.last_y, start_x, start_y, step_x, step_y, w, h,
-                filters, rounds,
+            RefData::U16(data) => predict::block_inter_into(
+                data,
+                src.stride,
+                src.last_x,
+                src.last_y,
+                start_x,
+                start_y,
+                step_x,
+                step_y,
+                w,
+                h,
+                filters,
+                rounds,
+                intermediate,
+                pred,
             ),
-        })
+        }
+        Ok(())
     }
 }
 
@@ -440,7 +467,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         }
         let global = self.b.y_mode == GLOBALMV || self.b.y_mode == GLOBAL_GLOBALMV;
         let sub = self.plane_sub(plane);
-        let mut preds = [Vec::new(), Vec::new()];
+        let mut preds = std::mem::take(&mut self.inter_preds);
+        let mut tmp = std::mem::take(&mut self.inter_tmp);
         for list in 0..1 + usize::from(compound) {
             let rf = refs[list];
             let gm = &fh.gm_params[rf as usize];
@@ -454,18 +482,30 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             } else {
                 None
             };
-            preds[list] = match warp {
+            match warp {
                 Some(p) => {
                     let src = RefPlane::new(self.f.reference(rf)?, plane, sub);
-                    block_warp(&src, sub, x, y, w, h, &p, rounds)
+                    preds[list] = block_warp(&src, sub, x, y, w, h, &p, rounds);
                 }
                 None => {
                     let mv = self.f.mvs[cand][list];
-                    self.f
-                        .block_inter(rf, plane, x, y, w, h, mv, cand, rounds)?
+                    self.f.block_inter_into(
+                        rf,
+                        plane,
+                        x,
+                        y,
+                        w,
+                        h,
+                        mv,
+                        cand,
+                        rounds,
+                        &mut tmp,
+                        &mut preds[list],
+                    )?;
                 }
-            };
+            }
         }
+        self.inter_tmp = tmp;
         let b = &self.b;
         let interintra = b.ref_frame[1] == INTRA_FRAME;
         if b.compound_type == COMPOUND_WEDGE && plane == 0 {
@@ -559,6 +599,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                 }
             }
         }
+        self.inter_preds = preds;
         if self.b.motion_mode == OBMC {
             self.overlapped(plane, w, h)?;
         }
@@ -709,7 +750,9 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         let (sx, sy) = self.plane_sub(plane);
         let (x, y) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
         let mv = self.f.mvs[cand][0];
-        let pred = self.f.block_inter(
+        let mut tmp = std::mem::take(&mut self.inter_tmp);
+        let mut pred = std::mem::take(&mut self.inter_preds[0]);
+        self.f.block_inter_into(
             self.f.ref_frames[cand][0],
             plane,
             x,
@@ -719,6 +762,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             mv,
             cand,
             rounds,
+            &mut tmp,
+            &mut pred,
         )?;
         let max = (1 << self.f.bit_depth) - 1;
         let mask = obmc_mask(if pass == 0 { h } else { w });
@@ -730,6 +775,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                 out.set(x + j, y + i, round2(v, 6));
             }
         }
+        self.inter_tmp = tmp;
+        self.inter_preds[0] = pred;
         Ok(())
     }
 }
