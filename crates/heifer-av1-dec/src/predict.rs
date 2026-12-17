@@ -222,6 +222,25 @@ impl Scratch {
     }
 }
 
+/// `slice.fill( v )`, without the call to `memset` for the sizes that blocks have: it costs more
+/// than the few bytes to write.
+#[inline(always)]
+pub(crate) fn fill<T: Copy>(slice: &mut [T], v: T) {
+    #[inline(always)]
+    fn exactly<const N: usize, T: Copy>(slice: &mut [T], v: T) {
+        *slice.first_chunk_mut().expect("N items") = [v; N];
+    }
+    match slice.len() {
+        1 => exactly::<1, T>(slice, v),
+        2 => exactly::<2, T>(slice, v),
+        4 => exactly::<4, T>(slice, v),
+        8 => exactly::<8, T>(slice, v),
+        16 => exactly::<16, T>(slice, v),
+        32 => exactly::<32, T>(slice, v),
+        _ => slice.fill(v),
+    }
+}
+
 /// Fills `edge` with `samples`, the last one repeated past their end.
 fn fill_edge<'a, S: Sample>(edge: &mut [i32], samples: impl Iterator<Item = &'a S>) {
     let (mut last, mut n) = (0, 0);
@@ -282,7 +301,7 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             });
             for i in 0..h {
                 let start = plane.idx(x, y + i);
-                plane.data[start..][..w].fill(avg);
+                fill(&mut plane.data[start..][..w], avg);
             }
             return;
         }
@@ -314,14 +333,14 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
                         let v = S::from_i32(plane.at(x, y - 1));
                         for i in 0..h {
                             let start = plane.idx(x, y + i);
-                            plane.data[start..][..w].fill(v);
+                            fill(&mut plane.data[start..][..w], v);
                         }
                     }
                     (false, false) => {
                         let v = S::from_i32(base_value + 1);
                         for i in 0..h {
                             let start = plane.idx(x, y + i);
-                            plane.data[start..][..w].fill(v);
+                            fill(&mut plane.data[start..][..w], v);
                         }
                     }
                     _ => {
@@ -330,11 +349,11 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
                         for i in 0..n {
                             let v = plane.data[plane.idx(x - 1, y + i)];
                             let start = plane.idx(x, y + i);
-                            plane.data[start..][..w].fill(v);
+                            fill(&mut plane.data[start..][..w], v);
                         }
                         for i in n..h {
                             let start = plane.idx(x, y + i);
-                            plane.data[start..][..w].fill(last_val);
+                            fill(&mut plane.data[start..][..w], last_val);
                         }
                     }
                 }
