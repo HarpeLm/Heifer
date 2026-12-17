@@ -424,6 +424,8 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     skip_rdoq: bool,
     pred_buf: Box<[S; 4096]>,
     snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
+    /// Lazy 40-bit reciprocals for 8-bit `qm` quantization, indexed by `[is_inter * 8 + seg]`.
+    qm_ac_recip: Box<[([u32; 65], bool); 16]>,
 }
 
 fn q_ctx(base_q_idx: u8) -> usize {
@@ -860,6 +862,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
             snap_pool: std::cell::RefCell::new(Vec::with_capacity(32)),
+            qm_ac_recip: Box::new([([0u32; 65], false); 16]),
             f,
         }
     }
@@ -991,6 +994,65 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 .copy_from_slice(&snap.lf_tx_sizes[0][dy * bw4..][..bw4]);
         }
         self.block_decoded[0] = snap.block_decoded[0];
+    }
+
+    fn snapshot_chroma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
+        let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
+        for plane in 1..self.f.num_planes {
+            let (sx, sy) = self.f.sub(plane);
+            let pw4 = (bw4 >> sx).max(1);
+            let ph4 = (bh4 >> sy).max(1);
+            let (px, py, pw, ph) = ((c >> sx) * 4, (r >> sy) * 4, pw4 * 4, ph4 * 4);
+            let p = &self.f.planes[plane];
+            let buf = &mut snap.planes[plane];
+            buf.clear();
+            buf.reserve(pw * ph);
+            for yy in py..py + ph {
+                let idx = p.idx(px, yy);
+                buf.extend_from_slice(&p.data[idx..][..pw]);
+            }
+            let lftx = &mut snap.lf_tx_sizes[plane];
+            lftx.clear();
+            lftx.reserve(ph4 * pw4);
+            for yy in (r & !sy)..r + bh4 {
+                if sy == 0 || (yy & 1) == 0 {
+                    let start = self.f.lf_mi(plane, yy, c & !sx);
+                    lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw4]);
+                }
+            }
+            snap.block_decoded[plane] = self.block_decoded[plane];
+        }
+        snap
+    }
+
+    fn restore_chroma(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &RegionSnapshot<S>,
+    ) {
+        for plane in 1..self.f.num_planes {
+            let (sx, sy) = self.f.sub(plane);
+            let pw4 = (bw4 >> sx).max(1);
+            let (px, py, pw) = ((c >> sx) * 4, (r >> sy) * 4, pw4 * 4);
+            let p = &mut self.f.planes[plane];
+            for (dy, row) in snap.planes[plane].chunks_exact(pw).enumerate() {
+                let idx = p.idx(px, py + dy);
+                p.data[idx..][..pw].copy_from_slice(row);
+            }
+            let mut src_row = 0usize;
+            for yy in (r & !sy)..r + bh4 {
+                if sy == 0 || (yy & 1) == 0 {
+                    let start = self.f.lf_mi(plane, yy, c & !sx);
+                    self.f.lf_tx_sizes[plane][start..][..pw4]
+                        .copy_from_slice(&snap.lf_tx_sizes[plane][src_row * pw4..][..pw4]);
+                    src_row += 1;
+                }
+            }
+            self.block_decoded[plane] = snap.block_decoded[plane];
+        }
     }
 
     fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
@@ -2149,7 +2211,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             };
 
             let single_uv = uv_candidates.len() == 1;
-            let after_y_snap = (!single_uv).then(|| self.snapshot_region(r, c, bw4, bh4));
+            let after_y_snap = (!single_uv).then(|| self.snapshot_chroma(r, c, bw4, bh4));
             let mut best_uv_rd = f64::INFINITY;
             let mut best_uv_txbs = Vec::new();
             let mut best_uv_snap: Option<RegionSnapshot<S>> = None;
@@ -2157,7 +2219,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
             for (uv_idx, uv_mode) in uv_candidates.into_iter().enumerate() {
                 if !single_uv && uv_idx > 0 {
-                    self.restore_region(r, c, bw4, bh4, after_y_snap.as_ref().unwrap());
+                    self.restore_chroma(r, c, bw4, bh4, after_y_snap.as_ref().unwrap());
                 }
                 self.b.uv_mode = uv_mode;
                 self.b.angle_delta_uv = 0;
@@ -2201,7 +2263,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_uv_txbs = uv_txbs;
                     if !single_uv && uv_idx + 1 < n_uv {
                         if let Some(old) =
-                            best_uv_snap.replace(self.snapshot_region(r, c, bw4, bh4))
+                            best_uv_snap.replace(self.snapshot_chroma(r, c, bw4, bh4))
                         {
                             self.put_snap(old);
                         }
@@ -2214,7 +2276,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 self.put_snap(snap);
             }
             if let Some(snap) = best_uv_snap {
-                self.restore_region(r, c, bw4, bh4, &snap);
+                self.restore_chroma(r, c, bw4, bh4, &snap);
                 self.put_snap(snap);
             }
             all_txbs.extend(best_uv_txbs);
@@ -4298,17 +4360,58 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             })
         };
         if let Some(m) = qm {
-            for i in 0..coeff_len {
-                let c_q4 = coeffs[i];
-                let step = q_step(i, Some(m));
-                let dz = q_dz_mult * step;
-                let div = q_div_mult * step;
-                let abs_q4 = u64::from(c_q4.unsigned_abs());
-                let num = q_mult * (abs_q4 << shift) + dz;
-                let mag = (num / div).min(max_level as u64) as i32;
-                let l = if c_q4 < 0 { -mag } else { mag };
-                any_nz |= l != 0;
-                dequant_buf[i] = l;
+            if self.f.bit_depth == 8 {
+                let slot = usize::from(self.b.is_inter) * 8 + usize::from(self.b.segment_id);
+                if !self.qm_ac_recip[slot].1 {
+                    let ac_q32 = ac_q;
+                    let q_div_mult64 = q_div_mult;
+                    for mi in 1..=64u32 {
+                        let step = u64::from((ac_q32 * mi + 16) >> 5).max(1);
+                        self.qm_ac_recip[slot].0[mi as usize] =
+                            (1u64 << 40).div_ceil(q_div_mult64 * step) as u32;
+                    }
+                    self.qm_ac_recip[slot].1 = true;
+                }
+                let recips = &self.qm_ac_recip[slot].0;
+                let q_mult32 = q_mult as u32;
+                let q_dz_mult32 = q_dz_mult as u32;
+                if let Some((&c0, rest_c)) = coeffs.split_first() {
+                    let step0 = q_step(0, Some(m));
+                    let dz0 = q_dz_mult * step0;
+                    let div0 = q_div_mult * step0;
+                    let num0 = q_mult * (u64::from(c0.unsigned_abs()) << shift) + dz0;
+                    let mag0 = (num0 / div0).min(max_level as u64) as i32;
+                    let l0 = if c0 < 0 { -mag0 } else { mag0 };
+                    any_nz |= l0 != 0;
+                    dequant_buf[0] = l0;
+                    for (&c_q4, (&mi, dst)) in
+                        rest_c.iter().zip(m[1..].iter().zip(&mut dequant_buf[1..]))
+                    {
+                        let mi = usize::from(mi).min(64);
+                        let step = (ac_q * mi as u32 + 16) >> 5;
+                        let dz32 = q_dz_mult32 * step;
+                        let recip = recips[mi];
+                        let num = q_mult32 * (c_q4.unsigned_abs() << shift) + dz32;
+                        let mag =
+                            (((u64::from(num) * u64::from(recip)) >> 40) as i32).min(max_level);
+                        let l = if c_q4 < 0 { -mag } else { mag };
+                        any_nz |= l != 0;
+                        *dst = l;
+                    }
+                }
+            } else {
+                for i in 0..coeff_len {
+                    let c_q4 = coeffs[i];
+                    let step = q_step(i, Some(m));
+                    let dz = q_dz_mult * step;
+                    let div = q_div_mult * step;
+                    let abs_q4 = u64::from(c_q4.unsigned_abs());
+                    let num = q_mult * (abs_q4 << shift) + dz;
+                    let mag = (num / div).min(max_level as u64) as i32;
+                    let l = if c_q4 < 0 { -mag } else { mag };
+                    any_nz |= l != 0;
+                    dequant_buf[i] = l;
+                }
             }
         } else if self.f.bit_depth == 8 {
             // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so both `num` and the 40-bit
