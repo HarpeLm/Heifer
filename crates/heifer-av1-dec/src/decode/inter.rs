@@ -275,7 +275,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         let compound = self.b.ref_frame[1] > INTRA_FRAME;
         self.find_mv_stack(compound);
         let seg = self.b.segment_id;
-        let s = &self.b.stack;
+        let s = &self.stack;
         let (new_ctx, zero_ctx, ref_ctx) = (s.new_mv_ctx, s.zero_mv_ctx, s.ref_mv_ctx);
         self.b.y_mode = if self.b.skip_mode {
             NEAREST_NEARESTMV
@@ -306,8 +306,8 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         };
         self.b.ref_mv_idx = range.start;
         for idx in range {
-            if self.b.stack.count > idx + 1 {
-                let ctx = self.b.stack.drl_ctx[idx];
+            if self.stack.count > idx + 1 {
+                let ctx = self.stack.drl_ctx[idx];
                 if self.sym(|c| &mut c.drl_mode[ctx])? == 0 {
                     self.b.ref_mv_idx = idx;
                     break;
@@ -598,7 +598,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
     fn assign_mv(&mut self, compound: bool) -> Result<(), Error> {
         for i in 0..1 + usize::from(compound) {
             let mode = self.get_mode(i);
-            let s = &self.b.stack;
+            let s = &self.stack;
             let pred = if mode == GLOBALMV {
                 s.global_mvs[i]
             } else {
@@ -622,7 +622,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
     /// `find_mv_stack( 0 )` and `assign_mv( 0 )` of an intra block copy block.
     pub(super) fn intrabc_mv(&mut self) -> Result<[i32; 2], Error> {
         self.find_mv_stack(false);
-        let s = &self.b.stack;
+        let s = &self.stack;
         let mut pred = s.mvs[0][0];
         if pred == [0, 0] {
             pred = s.mvs[1][0];
@@ -908,7 +908,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         mv
     }
 
-    /// The find MV stack process (§7.10.2), into `self.b.stack`.
+    /// The find MV stack process (§7.10.2), into `self.stack`.
     fn find_mv_stack(&mut self, compound: bool) {
         let (bw4, bh4) = (self.b.bw4, self.b.bh4);
         let mut s = MvStack::default();
@@ -980,7 +980,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
             1 => (3 - usize::from(num_new > 0), 2 + total_matches),
             _ => (5 - usize::from(num_new > 0), 5),
         };
-        self.b.stack = s;
+        self.stack = s;
     }
 
     /// The scan row process (§7.10.2.2).
@@ -1381,7 +1381,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         if !valid && self.b.num_samples_scanned > 1 {
             return;
         }
-        self.b.cand_list[self.b.num_samples] = [
+        self.cand_list[self.b.num_samples] = [
             mid_y * 8,
             mid_x * 8,
             mid_y * 8 + cand_mv[0],
