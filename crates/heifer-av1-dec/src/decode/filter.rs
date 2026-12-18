@@ -515,7 +515,7 @@ impl<S: Sample> FrameState<'_, S> {
             // The 2 columns on the left of a 64×64 block, before CDEF, per plane and row: the
             // block before has changed them in the band.
             let mut left = [[[S::ZERO; 2]; 64]; 3];
-            let mut left_saved = false;
+            let mut left_saved = [false; 3];
             for c0 in (0..self.mi_cols).step_by(16) {
                 let mut blocks = [(0, 0); 64];
                 let mut n = 0;
@@ -534,31 +534,73 @@ impl<S: Sample> FrameState<'_, S> {
                     }
                 }
                 let cdef = self.fh.cdef;
-                let strengths = |i: usize| {
-                    [cdef.y_pri_strength[i], cdef.y_sec_strength[i]]
-                        .into_iter()
-                        .chain([cdef.uv_pri_strength[i], cdef.uv_sec_strength[i]])
-                };
-                if n == 0 || strengths(idx as usize).all(|s| s == 0) {
+                if n == 0 {
                     // Nothing changes: the band keeps the samples left of the next block.
-                    left_saved = false;
+                    left_saved = [false; 3];
+                    continue;
+                }
+                let idx = idx as usize;
+                let y_active = cdef.y_pri_strength[idx] != 0 || cdef.y_sec_strength[idx] != 0;
+                let uv_active = cdef.uv_pri_strength[idx] != 0 || cdef.uv_sec_strength[idx] != 0;
+                if !y_active && !uv_active {
+                    left_saved = [false; 3];
                     continue;
                 }
                 let blocks = &blocks[..n];
                 let mut dirs = [(0, 0); 64];
-                for (plane, band) in bands.iter_mut().enumerate() {
+                if y_active {
                     self.cdef_patch(
                         &mut patch,
-                        &edges[plane],
-                        band,
-                        plane,
+                        &edges[0],
+                        &bands[0],
+                        0,
                         c0,
-                        &mut left[plane],
-                        left_saved,
+                        &mut left[0],
+                        left_saved[0],
                     );
-                    self.cdef_blocks(&patch, band, plane, c0, idx as usize, blocks, &mut dirs);
+                    self.cdef_blocks(&patch, &mut bands[0], 0, c0, idx, blocks, &mut dirs);
+                    left_saved[0] = true;
+                } else {
+                    if cdef.uv_pri_strength[idx] != 0 {
+                        // Luma is not modified, but chroma primary taps still need luma directions.
+                        self.cdef_patch(
+                            &mut patch,
+                            &edges[0],
+                            &bands[0],
+                            0,
+                            c0,
+                            &mut left[0],
+                            left_saved[0],
+                        );
+                        cdef_directions_patch(
+                            &patch,
+                            first,
+                            c0,
+                            blocks,
+                            &mut dirs,
+                            self.bit_depth - 8,
+                        );
+                    }
+                    left_saved[0] = false;
                 }
-                left_saved = true;
+                if uv_active {
+                    for (plane, band) in bands.iter_mut().enumerate().skip(1) {
+                        self.cdef_patch(
+                            &mut patch,
+                            &edges[plane],
+                            band,
+                            plane,
+                            c0,
+                            &mut left[plane],
+                            left_saved[plane],
+                        );
+                        self.cdef_blocks(&patch, band, plane, c0, idx, blocks, &mut dirs);
+                        left_saved[plane] = true;
+                    }
+                } else {
+                    left_saved[1] = false;
+                    left_saved[2] = false;
+                }
             }
         });
         self.planes = planes;
@@ -587,22 +629,73 @@ impl<S: Sample> FrameState<'_, S> {
         let h = (64 >> sy).min(band.rows());
         let (x_lo, x_hi) = (x_sb.saturating_sub(2), (x_sb + w + 2).min(max_x));
         let k = (band.first << sy) / 64 * 4;
-        let above = edges[k * stride..].chunks(stride).take(2);
-        let own = band.data.chunks(stride).take(h);
-        let below = edges[(k + 6) * stride..].chunks(stride).take(2);
-        let rows = patch.chunks_exact_mut(CDEF_PATCH);
-        for (to, row) in rows.zip(above.chain(own).chain(below)) {
-            to[x_lo + 2 - x_sb..][..x_hi - x_lo].copy_from_slice(&row[x_lo..x_hi]);
+        let dst_off = x_lo + 2 - x_sb;
+        let len = x_hi - x_lo;
+        // Fast path for interior 64×64 luma (68 samples) and 32×32 chroma (36 samples):
+        // fixed-size copies compile to inline NEON loads/stores instead of memcpy calls, and
+        // `left` restore/save is fused into the single pass over `own`.
+        macro_rules! copy_patch_fixed {
+            ($n:expr, $w_const:expr) => {{
+                let mut rows = patch.chunks_exact_mut(CDEF_PATCH);
+                for (to, row) in (&mut rows)
+                    .take(2)
+                    .zip(edges[k * stride..].chunks(stride).take(2))
+                {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch above row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                }
+                for ((to, row), l) in (&mut rows)
+                    .take(h)
+                    .zip(band.data.chunks(stride).take(h))
+                    .zip(left.iter_mut())
+                {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch own row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                    if left_saved {
+                        to[0] = l[0];
+                        to[1] = l[1];
+                    }
+                    l[0] = to[$w_const];
+                    l[1] = to[$w_const + 1];
+                }
+                for (to, row) in rows
+                    .take(2)
+                    .zip(edges[(k + 6) * stride..].chunks(stride).take(2))
+                {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch below row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                }
+            }};
         }
-        let rows = patch[2 * CDEF_PATCH..].chunks_exact_mut(CDEF_PATCH).take(h);
-        if left_saved {
-            for (row, left) in rows.zip(&*left) {
-                row[..2].copy_from_slice(left);
+        if dst_off == 0 && len == 68 && w == 64 {
+            copy_patch_fixed!(68, 64);
+        } else if dst_off == 0 && len == 36 && w == 32 {
+            copy_patch_fixed!(36, 32);
+        } else {
+            let mut rows = patch.chunks_exact_mut(CDEF_PATCH);
+            for (to, row) in (&mut rows)
+                .take(2)
+                .zip(edges[k * stride..].chunks(stride).take(2))
+            {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
             }
-        }
-        let rows = patch[2 * CDEF_PATCH..].chunks_exact(CDEF_PATCH).take(h);
-        for (row, left) in rows.zip(left.iter_mut()) {
-            left.copy_from_slice(&row[w..w + 2]);
+            for ((to, row), l) in (&mut rows)
+                .take(h)
+                .zip(band.data.chunks(stride).take(h))
+                .zip(left.iter_mut())
+            {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
+                if left_saved {
+                    to[..2].copy_from_slice(l);
+                }
+                l.copy_from_slice(&to[w..w + 2]);
+            }
+            for (to, row) in rows
+                .take(2)
+                .zip(edges[(k + 6) * stride..].chunks(stride).take(2))
+            {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
+            }
         }
     }
 
@@ -622,96 +715,112 @@ impl<S: Sample> FrameState<'_, S> {
         let cdef = self.fh.cdef;
         let coeff_shift = self.bit_depth - 8;
         let damping = u32::from(cdef.damping) + coeff_shift;
-        let first = (band.first << self.sub(plane).1) / 4;
-        for (&(r, c), dir) in blocks.iter().zip(dirs.iter_mut()) {
-            if plane == 0 {
-                // Only the primary taps follow the direction.
-                *dir = if cdef.y_pri_strength[idx] == 0 && cdef.uv_pri_strength[idx] == 0 {
-                    (0, 0)
-                } else {
-                    let at = ((r - first) * 4 + 2) * CDEF_PATCH + (c - c0) * 4 + 2;
-                    cdef_direction(&patch[at..], CDEF_PATCH, coeff_shift)
-                };
-                let (y_dir, var) = *dir;
-                let pri = i32::from(cdef.y_pri_strength[idx]) << coeff_shift;
-                let sec = i32::from(cdef.y_sec_strength[idx]) << coeff_shift;
-                let dir = if pri == 0 { 0 } else { y_dir };
+        let (sx, sy) = self.sub(plane);
+        let first = (band.first << sy) / 4;
+        let (w, h) = (8 >> sx, 8 >> sy);
+        let (max_y, max_x) = ((self.mi_rows * 4) >> sy, (self.mi_cols * 4) >> sx);
+        let x_sb = (c0 * 4) >> sx;
+        let stride = band.stride;
+        let sb_interior = x_sb >= 2
+            && x_sb + (64 >> sx) + 2 <= max_x
+            && band.first >= 2
+            && band.first + (64 >> sy) + 2 <= max_y;
+        let make_taps = |strength: i32, d: u32, weights: [i16; 2]| CdefTaps {
+            strength: strength as u16,
+            adj: if strength == 0 {
+                0
+            } else {
+                d.saturating_sub(strength.ilog2())
+            },
+            weights,
+        };
+        if plane == 0 {
+            let need_dir = cdef.y_pri_strength[idx] != 0 || cdef.uv_pri_strength[idx] != 0;
+            if need_dir {
+                cdef_directions_patch(patch, first, c0, blocks, dirs, coeff_shift);
+            }
+            let base_pri = i32::from(cdef.y_pri_strength[idx]) << coeff_shift;
+            let sec_str = i32::from(cdef.y_sec_strength[idx]) << coeff_shift;
+            let sec_taps = make_taps(sec_str, damping, CDEF_SEC_TAPS);
+            for (&(r, c), &dir_val) in blocks.iter().zip(dirs.iter()) {
+                let (y_dir, var) = if need_dir { dir_val } else { (0, 0) };
+                let dir = if base_pri == 0 { 0 } else { y_dir };
                 let var_str = if var >> 6 != 0 {
                     (var >> 6).ilog2().min(12) as i32
                 } else {
                     0
                 };
                 let pri = if var != 0 {
-                    (pri * (4 + var_str) + 8) >> 4
+                    (base_pri * (4 + var_str) + 8) >> 4
                 } else {
                     0
                 };
-                self.cdef_filter(patch, band, plane, c0, r, c, [pri, sec], damping, dir);
-            } else {
-                let pri = i32::from(cdef.uv_pri_strength[idx]) << coeff_shift;
-                let sec = i32::from(cdef.uv_sec_strength[idx]) << coeff_shift;
-                let dir = if pri == 0 {
-                    0
+                if pri == 0 && sec_str == 0 {
+                    continue;
+                }
+                let taps = ((pri >> coeff_shift) & 1) as usize;
+                let pri_taps = make_taps(pri, damping, CDEF_PRI_TAPS[taps]);
+                let (x0, y0) = (c * 4, r * 4);
+                let start = (y0 + 2 - band.first) * CDEF_PATCH + x0 + 2 - x_sb;
+                if sb_interior || (x0 >= 2 && y0 >= 2 && x0 + 10 <= max_x && y0 + 10 <= max_y) {
+                    let out = &mut band.data[(y0 - band.first) * stride..][..8 * stride];
+                    match (pri_taps.strength != 0, sec_taps.strength != 0) {
+                        (true, true) => cdef_patch_rows::<8, true, true, S>(
+                            patch,
+                            start,
+                            dir,
+                            [&pri_taps, &sec_taps],
+                            out,
+                            x0,
+                            stride,
+                            8,
+                        ),
+                        (true, false) => cdef_patch_rows::<8, true, false, S>(
+                            patch,
+                            start,
+                            dir,
+                            [&pri_taps, &sec_taps],
+                            out,
+                            x0,
+                            stride,
+                            8,
+                        ),
+                        _ => cdef_patch_rows::<8, false, true, S>(
+                            patch,
+                            start,
+                            dir,
+                            [&pri_taps, &sec_taps],
+                            out,
+                            x0,
+                            stride,
+                            8,
+                        ),
+                    }
                 } else {
-                    CDEF_UV_DIR[self.sub_x][self.sub_y][dir.0]
-                };
-                self.cdef_filter(patch, band, plane, c0, r, c, [pri, sec], damping - 1, dir);
+                    self.cdef_filter_edge(
+                        patch,
+                        band,
+                        plane,
+                        c0,
+                        r,
+                        c,
+                        [&pri_taps, &sec_taps],
+                        dir,
+                    );
+                }
             }
-        }
-    }
-
-    /// The CDEF filter process (§7.15.3), from the `patch` of the 64×64 block at column `c0`.
-    #[allow(clippy::too_many_arguments)] // A block of a patch, its taps and its band.
-    fn cdef_filter(
-        &self,
-        patch: &[S; CDEF_PATCH_LEN],
-        band: &mut Band<'_, S>,
-        plane: usize,
-        c0: usize,
-        r: usize,
-        c: usize,
-        [pri, sec]: [i32; 2],
-        damping: u32,
-        dir: usize,
-    ) {
-        if pri == 0 && sec == 0 {
-            // Every tap is 0, so the samples stay as they are.
-            return;
-        }
-        let coeff_shift = self.bit_depth - 8;
-        let (sx, sy) = self.sub(plane);
-        let (x0, y0) = ((c * 4) >> sx, (r * 4) >> sy);
-        let (w, h) = (8 >> sx, 8 >> sy);
-        let (mi_rows, mi_cols) = (self.mi_rows, self.mi_cols);
-        let stride = band.stride;
-        // Where sample (x, y) is in the patch.
-        let x_sb = (c0 * 4) >> sx;
-        let at = |x: usize, y: usize| (y + 2 - band.first) * CDEF_PATCH + x + 2 - x_sb;
-        // The taps reach 2 samples around the block. cdef_get_at() finds those of the frame's 4×4
-        // units: where some are outside, the block is copied with UNAVAILABLE in their place.
-        let (max_y, max_x) = ((mi_rows * 4) >> sy, (mi_cols * 4) >> sx);
-        let taps = ((pri >> coeff_shift) & 1) as usize;
-        let adj = |strength: i32| {
-            if strength == 0 {
-                0
-            } else {
-                damping.saturating_sub(strength.ilog2())
+        } else {
+            let pri_str = i32::from(cdef.uv_pri_strength[idx]) << coeff_shift;
+            let sec_str = i32::from(cdef.uv_sec_strength[idx]) << coeff_shift;
+            if pri_str == 0 && sec_str == 0 {
+                return;
             }
-        };
-        let pri = CdefTaps {
-            strength: pri as u16,
-            adj: adj(pri),
-            weights: CDEF_PRI_TAPS[taps],
-        };
-        let sec = CdefTaps {
-            strength: sec as u16,
-            adj: adj(sec),
-            weights: CDEF_SEC_TAPS,
-        };
-        let start = at(x0, y0);
-        let out = &mut band.data[(y0 - band.first) * stride + x0..];
-        if x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
-            let rows = match (w, pri.strength != 0, sec.strength != 0) {
+            let d = damping - 1;
+            let taps = ((pri_str >> coeff_shift) & 1) as usize;
+            let pri_taps = make_taps(pri_str, d, CDEF_PRI_TAPS[taps]);
+            let sec_taps = make_taps(sec_str, d, CDEF_SEC_TAPS);
+            let uv_dir_map = CDEF_UV_DIR[self.sub_x][self.sub_y];
+            let rows_fn = match (w, pri_taps.strength != 0, sec_taps.strength != 0) {
                 (8, true, true) => cdef_patch_rows::<8, true, true, S>,
                 (8, true, _) => cdef_patch_rows::<8, true, false, S>,
                 (8, ..) => cdef_patch_rows::<8, false, true, S>,
@@ -719,29 +828,81 @@ impl<S: Sample> FrameState<'_, S> {
                 (_, true, _) => cdef_patch_rows::<4, true, false, S>,
                 _ => cdef_patch_rows::<4, false, true, S>,
             };
-            rows(patch, start, dir, [&pri, &sec], out, stride, h);
-        } else {
-            let mut buf = [UNAVAILABLE as u16; CDEF_BUF * CDEF_BUF];
-            let (x_lo, x_hi) = (x0.max(2) - 2, (x0 + w + 2).min(max_x));
-            for y in y0.max(2) - 2..(y0 + h + 2).min(max_y) {
-                let to = (y + 2 - y0) * CDEF_BUF + x_lo + 2 - x0;
-                let row = &patch[at(x_lo, y)..][..x_hi - x_lo];
-                for (d, &s) in buf[to..][..x_hi - x_lo].iter_mut().zip(row) {
-                    *d = s.to_u16();
+            for (&(r, c), dir) in blocks.iter().zip(dirs.iter()) {
+                let dir = if pri_str == 0 { 0 } else { uv_dir_map[dir.0] };
+                let (x0, y0) = ((c * 4) >> sx, (r * 4) >> sy);
+                let start = (y0 + 2 - band.first) * CDEF_PATCH + x0 + 2 - x_sb;
+                if sb_interior || (x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y)
+                {
+                    let out = &mut band.data[(y0 - band.first) * stride..][..h * stride];
+                    rows_fn(
+                        patch,
+                        start,
+                        dir,
+                        [&pri_taps, &sec_taps],
+                        out,
+                        x0,
+                        stride,
+                        h,
+                    );
+                } else {
+                    self.cdef_filter_edge(
+                        patch,
+                        band,
+                        plane,
+                        c0,
+                        r,
+                        c,
+                        [&pri_taps, &sec_taps],
+                        dir,
+                    );
                 }
             }
-            dispatch_cdef_rows(
-                w,
-                &buf,
-                2 * CDEF_BUF + 2,
-                CDEF_BUF,
-                dir,
-                [&pri, &sec],
-                out,
-                stride,
-                h,
-            );
         }
+    }
+
+    /// The CDEF filter process (§7.15.3) on blocks whose 2-sample halo reaches outside the frame.
+    #[allow(clippy::too_many_arguments)] // A block of a patch, its taps and its band.
+    #[cold]
+    fn cdef_filter_edge(
+        &self,
+        patch: &[S; CDEF_PATCH_LEN],
+        band: &mut Band<'_, S>,
+        plane: usize,
+        c0: usize,
+        r: usize,
+        c: usize,
+        [pri, sec]: [&CdefTaps; 2],
+        dir: usize,
+    ) {
+        let (sx, sy) = self.sub(plane);
+        let (x0, y0) = ((c * 4) >> sx, (r * 4) >> sy);
+        let (w, h) = (8 >> sx, 8 >> sy);
+        let stride = band.stride;
+        let x_sb = (c0 * 4) >> sx;
+        let at = |x: usize, y: usize| (y + 2 - band.first) * CDEF_PATCH + x + 2 - x_sb;
+        let (max_y, max_x) = ((self.mi_rows * 4) >> sy, (self.mi_cols * 4) >> sx);
+        let out = &mut band.data[(y0 - band.first) * stride + x0..];
+        let mut buf = [UNAVAILABLE as u16; CDEF_BUF * CDEF_BUF];
+        let (x_lo, x_hi) = (x0.max(2) - 2, (x0 + w + 2).min(max_x));
+        for y in y0.max(2) - 2..(y0 + h + 2).min(max_y) {
+            let to = (y + 2 - y0) * CDEF_BUF + x_lo + 2 - x0;
+            let row = &patch[at(x_lo, y)..][..x_hi - x_lo];
+            for (d, &s) in buf[to..][..x_hi - x_lo].iter_mut().zip(row) {
+                *d = s.to_u16();
+            }
+        }
+        dispatch_cdef_rows(
+            w,
+            &buf,
+            2 * CDEF_BUF + 2,
+            CDEF_BUF,
+            dir,
+            [pri, sec],
+            out,
+            stride,
+            h,
+        );
     }
 
     // §7.17: loop restoration, in place.
@@ -2028,12 +2189,13 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
         to[..W].copy_from_slice(&row[..W]);
         to[W..W + 4].copy_from_slice(&row[W..W + 4]);
     }
-    cdef_block_rows::<W, 16, 255, { 256 + CDEF_LANES }, PRI, SEC, F, S>(
+    cdef_block_rows::<W, 16, 255, { 256 + CDEF_LANES }, PRI, SEC, false, F, S>(
         &block,
         2 * 16 + 2,
         dir,
         taps,
         out,
+        0,
         stride,
         h,
     );
@@ -2047,11 +2209,12 @@ fn cdef_patch_rows<const W: usize, const PRI: bool, const SEC: bool, S: Sample>(
     dir: usize,
     taps: [&CdefTaps; 2],
     out: &mut [S],
+    x0: usize,
     stride: usize,
     h: usize,
 ) {
-    cdef_block_rows::<W, CDEF_PATCH, CDEF_PATCH_MASK, CDEF_PATCH_LEN, PRI, SEC, S, S>(
-        patch, start, dir, taps, out, stride, h,
+    cdef_block_rows::<W, CDEF_PATCH, CDEF_PATCH_MASK, CDEF_PATCH_LEN, PRI, SEC, true, S, S>(
+        patch, start, dir, taps, out, x0, stride, h,
     );
 }
 
@@ -2066,6 +2229,7 @@ fn cdef_block_rows<
     const LEN: usize,
     const PRI: bool,
     const SEC: bool,
+    const EXACT_OUT: bool,
     F: Sample,
     S: Sample,
 >(
@@ -2074,6 +2238,7 @@ fn cdef_block_rows<
     dir: usize,
     taps: [&CdefTaps; 2],
     out: &mut [S],
+    x0: usize,
     stride: usize,
     h: usize,
 ) {
@@ -2086,11 +2251,22 @@ fn cdef_block_rows<
     };
     let offsets = [0, 1].map(|k| [offset(dir, k), offset(dir + 6, k), offset(dir + 2, k)]);
     let rows = CDEF_LANES / W;
-    for i in (0..h).step_by(rows) {
+    assert!(x0 + W <= stride);
+    enum OutRows<'a, S> {
+        Exact(std::slice::ChunksExactMut<'a, S>),
+        Var(std::slice::ChunksMut<'a, S>),
+    }
+    let mut out_rows = if EXACT_OUT {
+        OutRows::Exact(out[..h * stride].chunks_exact_mut(stride))
+    } else {
+        OutRows::Var(out.chunks_mut(stride))
+    };
+    let mut row_start = start;
+    for _ in (0..h).step_by(rows) {
         let load = |off: isize| {
             let mut lanes = [F::ZERO; CDEF_LANES];
             for (k, lanes) in lanes.as_chunks_mut::<W>().0.iter_mut().enumerate() {
-                let at = (start + (i + k) * STRIDE).wrapping_add_signed(off);
+                let at = (row_start + k * STRIDE).wrapping_add_signed(off);
                 *lanes = *block[at & MASK..]
                     .first_chunk()
                     .expect("a row of the block");
@@ -2102,28 +2278,52 @@ fn cdef_block_rows<
         // these sums fit in the type of the samples.
         let (mut more, mut less) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
         let (mut max, mut min) = (v, v);
-        for (k, offsets) in offsets.iter().enumerate() {
-            for (t, off) in offsets.iter().enumerate() {
-                if if t == 0 { !PRI } else { !SEC } {
-                    continue;
-                }
-                // Copied out, or the loop below does not vectorize.
-                let (strength, adj, weights) = if t == 0 { pri } else { sec };
+        if PRI && !SEC {
+            // Sum the two symmetric primary taps at distance `k` before multiplying by `weight`,
+            // halving NEON `mul`/`mla` count (2 × 15 = 30 <= 255 for u8, 2 × 240 <= 65535 for u16).
+            let (strength, adj, weights) = pri;
+            for (k, offsets) in offsets.iter().enumerate() {
                 let weight = F::from_i16(weights[k]);
-                for p in [load(*off), load(-off)] {
+                let off = offsets[0];
+                let (mut m, mut l) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
+                for p in [load(off), load(-off)] {
                     for j in 0..CDEF_LANES {
-                        // constrain(), where one of `up` and `down` is 0.
                         let up = p[j].saturating_sub(v[j]);
                         let down = v[j].saturating_sub(p[j]);
                         let limit = strength.saturating_sub((up | down) >> adj);
-                        more[j] = more[j] + up.min(limit) * weight;
-                        less[j] = less[j] + down.min(limit) * weight;
-                        // With one kind of taps, the result stays in the range of the samples.
-                        if PRI && SEC {
-                            // UNAVAILABLE is negative in an i16.
-                            let available = p[j].to_i16() >= 0;
-                            max[j] = max[j].max(if available { p[j] } else { v[j] });
-                            min[j] = min[j].min(p[j]);
+                        m[j] = m[j] + up.min(limit);
+                        l[j] = l[j] + down.min(limit);
+                    }
+                }
+                for j in 0..CDEF_LANES {
+                    more[j] = more[j] + m[j] * weight;
+                    less[j] = less[j] + l[j] * weight;
+                }
+            }
+        } else {
+            for (k, offsets) in offsets.iter().enumerate() {
+                for (t, off) in offsets.iter().enumerate() {
+                    if if t == 0 { !PRI } else { !SEC } {
+                        continue;
+                    }
+                    // Copied out, or the loop below does not vectorize.
+                    let (strength, adj, weights) = if t == 0 { pri } else { sec };
+                    let weight = F::from_i16(weights[k]);
+                    for p in [load(*off), load(-off)] {
+                        for j in 0..CDEF_LANES {
+                            // constrain(), where one of `up` and `down` is 0.
+                            let up = p[j].saturating_sub(v[j]);
+                            let down = v[j].saturating_sub(p[j]);
+                            let limit = strength.saturating_sub((up | down) >> adj);
+                            more[j] = more[j] + up.min(limit) * weight;
+                            less[j] = less[j] + down.min(limit) * weight;
+                            // With one kind of taps, the result stays in the range of the samples.
+                            if PRI && SEC {
+                                // UNAVAILABLE is negative in an i16.
+                                let available = p[j].to_i16() >= 0;
+                                max[j] = max[j].max(if available { p[j] } else { v[j] });
+                                min[j] = min[j].min(p[j]);
+                            }
                         }
                     }
                 }
@@ -2142,17 +2342,260 @@ fn cdef_block_rows<
             };
             filtered[j] = S::from_u16(s.to_u16());
         }
-        for (k, row) in filtered.as_chunks::<W>().0.iter().enumerate() {
-            out[(i + k) * stride..][..W].copy_from_slice(row);
+        match out_rows {
+            OutRows::Exact(ref mut rows) => {
+                for row in filtered.as_chunks::<W>().0.iter() {
+                    if let Some(out_row) = rows.next() {
+                        out_row[x0..][..W].copy_from_slice(row);
+                    }
+                }
+            }
+            OutRows::Var(ref mut rows) => {
+                for row in filtered.as_chunks::<W>().0.iter() {
+                    if let Some(out_row) = rows.next() {
+                        out_row[x0..][..W].copy_from_slice(row);
+                    }
+                }
+            }
+        }
+        row_start += rows * STRIDE;
+    }
+}
+
+/// Computes CDEF directions (§7.15.2) for all `blocks` of a 64×64 block in `patch`,
+/// processing 8 blocks at a time in SOA vector layout for NEON auto-vectorization.
+fn cdef_directions_patch<S: Sample>(
+    patch: &[S; CDEF_PATCH_LEN],
+    first: usize,
+    c0: usize,
+    blocks: &[(usize, usize)],
+    dirs: &mut [(usize, i32); 64],
+    coeff_shift: u32,
+) {
+    let mut chunks = blocks.chunks_exact(8);
+    let mut out_idx = 0;
+    for chunk in &mut chunks {
+        let ats = std::array::from_fn(|b| {
+            let (r, c) = chunk[b];
+            ((r - first) * 4 + 2) * CDEF_PATCH + (c - c0) * 4 + 2
+        });
+        let res = cdef_direction_patch_8(patch, ats, coeff_shift);
+        dirs[out_idx..out_idx + 8].copy_from_slice(&res);
+        out_idx += 8;
+    }
+    for &(r, c) in chunks.remainder() {
+        let at = ((r - first) * 4 + 2) * CDEF_PATCH + (c - c0) * 4 + 2;
+        dirs[out_idx] = cdef_direction_patch(patch, at, coeff_shift);
+        out_idx += 1;
+    }
+}
+
+/// 8-block SOA CDEF direction process (§7.15.2) on `patch` (`stride = CDEF_PATCH`).
+/// Each lane `0..8` holds one 8×8 block, so every partial-sum addition and weighted
+/// square-sum compiles to pure 8-lane NEON (`add.8h`, `smull.4s`/`smlal.4s`, `mla.4s`)
+/// with zero scalar multiplies.
+#[inline(never)]
+fn cdef_direction_patch_8<S: Sample>(
+    patch: &[S; CDEF_PATCH_LEN],
+    ats: [usize; 8],
+    coeff_shift: u32,
+) -> [(usize, i32); 8] {
+    #[inline(always)]
+    fn transpose_8x8_u8(m: [[u8; 8]; 8]) -> [[u8; 8]; 8] {
+        let mut t1 = [[0u8; 8]; 8];
+        for i in 0..4 {
+            let a = m[2 * i];
+            let b = m[2 * i + 1];
+            t1[2 * i] = [a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6]];
+            t1[2 * i + 1] = [a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7]];
+        }
+        let mut t2 = [[0u8; 8]; 8];
+        for g in 0..2 {
+            let base = g * 4;
+            for j in 0..2 {
+                let a = t1[base + j];
+                let b = t1[base + j + 2];
+                t2[base + j] = [a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]];
+                t2[base + j + 2] = [a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]];
+            }
+        }
+        let mut t3 = [[0u8; 8]; 8];
+        for j in 0..4 {
+            let a = t2[j];
+            let b = t2[j + 4];
+            t3[j] = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+            t3[j + 4] = [a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]];
+        }
+        t3
+    }
+    #[inline(always)]
+    fn slanted_cost(p: &[[i16; 8]; 11]) -> [i32; 8] {
+        let mut mid = [0i32; 8];
+        for row in &p[3..8] {
+            for b in 0..8 {
+                let x = i32::from(row[b]);
+                mid[b] += x * x;
+            }
+        }
+        let mut out = [0i32; 8];
+        for b in 0..8 {
+            out[b] = mid[b] * 105;
+        }
+        const SLANT_W: [i32; 3] = [420, 210, 140];
+        for k in 0..3 {
+            let w = SLANT_W[k];
+            let pk = p[k];
+            let pm = p[10 - k];
+            for b in 0..8 {
+                let x = i32::from(pk[b]);
+                let y = i32::from(pm[b]);
+                out[b] += (x * x + y * y) * w;
+            }
+        }
+        out
+    }
+
+    let blocks: [&[S; 7 * CDEF_PATCH + 8]; 8] =
+        std::array::from_fn(|b| patch[ats[b]..].first_chunk().expect("8x8 block in patch"));
+
+    let mut p0 = [[0i16; 8]; 15];
+    let mut p1 = [[0i16; 8]; 11];
+    let mut p2 = [[0i16; 8]; 8];
+    let mut p3 = [[0i16; 8]; 11];
+    let mut p4 = [[0i16; 8]; 15];
+    let mut p5 = [[0i16; 8]; 11];
+    let mut p6 = [[0i16; 8]; 8];
+    let mut p7 = [[0i16; 8]; 11];
+
+    for i2 in 0..4 {
+        let mut r2 = [[0i16; 8]; 8];
+        for sub in 0..2 {
+            let i = 2 * i2 + sub;
+            let row_off = i * CDEF_PATCH;
+            let raw: [[u8; 8]; 8] = if size_of::<S>() == 1 {
+                std::array::from_fn(|b| {
+                    let src: &[S; 8] = blocks[b][row_off..].first_chunk().expect("8 samples");
+                    std::array::from_fn(|j| src[j].to_u16() as u8)
+                })
+            } else {
+                std::array::from_fn(|b| {
+                    let src: &[S; 8] = blocks[b][row_off..].first_chunk().expect("8 samples");
+                    std::array::from_fn(|j| (src[j].to_u16() >> coeff_shift) as u8)
+                })
+            };
+            let raw_t = transpose_8x8_u8(raw);
+            let mut r = [[0i16; 8]; 8];
+            for j in 0..8 {
+                for b in 0..8 {
+                    r[j][b] = i16::from(raw_t[j][b]) - 128;
+                }
+            }
+            for j in 0..8 {
+                for b in 0..8 {
+                    let x = r[j][b];
+                    r2[j][b] += x;
+                    p0[i + j][b] += x;
+                    p4[i + 7 - j][b] += x;
+                }
+            }
+            let mut pair = [[0i16; 8]; 4];
+            for k in 0..4 {
+                for b in 0..8 {
+                    let s = r[2 * k][b] + r[2 * k + 1][b];
+                    pair[k][b] = s;
+                    p1[i + k][b] += s;
+                    p3[i + 3 - k][b] += s;
+                }
+            }
+            for b in 0..8 {
+                p2[i][b] = (pair[0][b] + pair[1][b]) + (pair[2][b] + pair[3][b]);
+            }
+        }
+        for j in 0..8 {
+            for b in 0..8 {
+                let s = r2[j][b];
+                p6[j][b] += s;
+                p7[i2 + j][b] += s;
+                p5[3 - i2 + j][b] += s;
+            }
         }
     }
+
+    const DIAG_W: [i32; 7] = [840, 420, 280, 210, 168, 140, 120];
+    let mut c2 = [0i32; 8];
+    let mut c6 = [0i32; 8];
+    for k in 0..8 {
+        for b in 0..8 {
+            let a = i32::from(p2[k][b]);
+            let c = i32::from(p6[k][b]);
+            c2[b] += a * a;
+            c6[b] += c * c;
+        }
+    }
+    for b in 0..8 {
+        c2[b] *= 105;
+        c6[b] *= 105;
+    }
+    let mut c0 = [0i32; 8];
+    let mut c4 = [0i32; 8];
+    for b in 0..8 {
+        let m0 = i32::from(p0[7][b]);
+        let m4 = i32::from(p4[7][b]);
+        c0[b] = m0 * m0 * 105;
+        c4[b] = m4 * m4 * 105;
+    }
+    for k in 0..7 {
+        let w = DIAG_W[k];
+        for b in 0..8 {
+            let a0 = i32::from(p0[k][b]);
+            let b0 = i32::from(p0[14 - k][b]);
+            c0[b] += (a0 * a0 + b0 * b0) * w;
+            let a4 = i32::from(p4[k][b]);
+            let b4 = i32::from(p4[14 - k][b]);
+            c4[b] += (a4 * a4 + b4 * b4) * w;
+        }
+    }
+    let cost = [
+        c0,
+        slanted_cost(&p1),
+        c2,
+        slanted_cost(&p3),
+        c4,
+        slanted_cost(&p5),
+        c6,
+        slanted_cost(&p7),
+    ];
+
+    let mut best_cost = [0i32; 8];
+    let mut best_dir = [0i32; 8];
+    for (d, row) in cost.iter().enumerate() {
+        for b in 0..8 {
+            let gt = row[b] > best_cost[b];
+            best_cost[b] = if gt { row[b] } else { best_cost[b] };
+            best_dir[b] = if gt { d as i32 } else { best_dir[b] };
+        }
+    }
+    std::array::from_fn(|b| {
+        let y_dir = best_dir[b] as usize;
+        (y_dir, (best_cost[b] - cost[(y_dir + 4) & 7][b]) >> 10)
+    })
+}
+
+/// Single-block CDEF direction (§7.15.2) on `patch` (`stride = CDEF_PATCH`), used for tail blocks.
+#[inline(never)]
+fn cdef_direction_patch<S: Sample>(
+    patch: &[S; CDEF_PATCH_LEN],
+    at: usize,
+    coeff_shift: u32,
+) -> (usize, i32) {
+    let block: &[S; 7 * CDEF_PATCH + 8] = patch[at..].first_chunk().expect("8x8 block in patch");
+    cdef_direction(block, CDEF_PATCH, coeff_shift)
 }
 
 /// The CDEF direction process (§7.15.2): `yDir` and `var`. One direction at a time, its partial
 /// sums split in two halves of 8 lanes, so that they stay in registers.
 fn cdef_direction<S: Sample>(data: &[S], stride: usize, coeff_shift: u32) -> (usize, i32) {
     type Half = [i16; 8];
-    // Adds `v` to the sums from `at` on, the first 8 in `lo` and the others in `hi`.
     #[inline(always)]
     fn add<const N: usize>(lo: &mut Half, hi: &mut Half, at: usize, v: [i16; N]) {
         for k in 0..8 {
@@ -2164,7 +2607,6 @@ fn cdef_direction<S: Sample>(data: &[S], stride: usize, coeff_shift: u32) -> (us
             }
         }
     }
-    // The cost of sums whose weights are symmetric: sum `k` and the one `last - k` share `w[k]`.
     #[inline(always)]
     fn cost(lo: &Half, hi: &Half, last: usize, w: [i32; 8]) -> i32 {
         let mut sum = 0;
@@ -2175,21 +2617,28 @@ fn cdef_direction<S: Sample>(data: &[S], stride: usize, coeff_shift: u32) -> (us
         }
         sum
     }
-    // The straight directions: 8 sums of 8 samples.
     let straight = |sums: &Half| {
         sums.iter()
             .map(|&s| i32::from(s) * i32::from(s))
             .sum::<i32>()
             * 105
     };
-    // DIV_TABLE, by how many samples each sum holds; the middle sums have no mirror.
     const DIAGONAL: [i32; 8] = [840, 420, 280, 210, 168, 140, 120, 105];
     const SLANTED: [i32; 8] = [420, 210, 140, 105, 105, 105, 105, 105];
     let mut px = [[0i16; 8]; 8];
-    for (i, row) in px.iter_mut().enumerate() {
-        let from: &[S; 8] = data[i * stride..].first_chunk().expect("8 samples");
-        for j in 0..8 {
-            row[j] = (from[j].to_i16() >> coeff_shift) - 128;
+    if size_of::<S>() == 1 {
+        for (dst, row) in px.iter_mut().zip(data.chunks(stride)) {
+            let from: &[S; 8] = row.first_chunk().expect("8 samples");
+            for j in 0..8 {
+                dst[j] = from[j].to_i16() - 128;
+            }
+        }
+    } else {
+        for (dst, row) in px.iter_mut().zip(data.chunks(stride)) {
+            let from: &[S; 8] = row.first_chunk().expect("8 samples");
+            for j in 0..8 {
+                dst[j] = (from[j].to_i16() >> coeff_shift) - 128;
+            }
         }
     }
     let sum2 = |a: &Half, b: &Half| -> Half { std::array::from_fn(|j| a[j] + b[j]) };
@@ -3253,7 +3702,7 @@ mod tests {
                     _ => cdef_patch_rows::<4, false, true, u16>,
                 };
                 let at = corner + 2 * CDEF_PATCH + 2;
-                rows(&patch, at, f, taps, &mut patch_out, 8, h);
+                rows(&patch, at, f, taps, &mut patch_out, 0, 8, h);
                 assert_eq!(patch_out, wide_out);
                 dispatch_cdef_rows(w, &edges, start, n, f, taps, &mut edge_out, 8, h);
                 let mut narrow_out = [0u8; 64];
