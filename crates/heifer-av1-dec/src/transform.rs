@@ -742,18 +742,49 @@ fn add_inverse_2d<const N: usize, S: Sample>(
             transpose16(t, strip, |v| round(v, row_shift));
         }
     }
-    for (j, strip) in strips.chunks_exact_mut(h).enumerate() {
+    for strip in strips.chunks_exact_mut(h) {
         transform_1d::<N, false, _>(strip, col_kind, log2h, used, 16);
         if out.flip_ud {
             strip.reverse();
         }
-        if out.flip_lr {
+    }
+    if out.flip_lr {
+        for (j, strip) in strips.chunks_exact(h).enumerate() {
             let data = &mut out.data[w - N - j * N..];
             add_strip(strip, data, out.stride, |v| {
                 std::array::from_fn(|k| v[N - 1 - k])
             });
-        } else {
-            add_strip(strip, &mut out.data[j * N..], out.stride, |v| v);
+        }
+        return;
+    }
+    let (data, stride) = (out.data, out.stride);
+    match w / N {
+        1 => add_strips::<N, 1, S>(strips, h, data, stride),
+        2 => add_strips::<N, 2, S>(strips, h, data, stride),
+        4 => add_strips::<N, 4, S>(strips, h, data, stride),
+        _ => add_strips::<N, 8, S>(strips, h, data, stride),
+    }
+}
+
+/// Adds `STRIPS` strips of `h` rows, side by side in `strips`, to the rows of `data` as
+/// [`add_strip`] adds them: a whole row at a time, so the loop and its bookkeeping run once per
+/// row and not once per row of each strip.
+#[inline(always)]
+fn add_strips<const N: usize, const STRIPS: usize, S: Sample>(
+    strips: &[[i16; N]],
+    h: usize,
+    data: &mut [S],
+    stride: usize,
+) {
+    let strips: [&[[i16; N]]; STRIPS] = std::array::from_fn(|j| &strips[j * h..][..h]);
+    for r in 0..h {
+        let row = &mut data[r * stride..][..N * STRIPS];
+        for (px, strip) in row.as_chunks_mut::<N>().0.iter_mut().zip(strips) {
+            let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
+            let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
+            for (px, sum) in px.iter_mut().zip(sum) {
+                *px = S::from_i16(sum.clamp(0, 255));
+            }
         }
     }
 }
@@ -1185,6 +1216,46 @@ mod tests {
                 assert_eq!(by_columns, by_strips, "{w} {dc}");
             }
         }
+    }
+
+    /// Whole rows of strips add what the strips add one by one, and nothing past the block.
+    #[test]
+    fn strips_add_by_rows_as_one_by_one() {
+        fn check<const N: usize, const STRIPS: usize>(random: &mut impl FnMut() -> u32) {
+            for h in [4, 8, 16, 32, 64] {
+                let stride = N * STRIPS + 5;
+                // Often the extremes, where the rounding or the sum could overflow.
+                let value = |r: u32| match r % 4 {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    _ => (r >> 2) as i16,
+                };
+                let strips: Vec<[i16; N]> = (0..STRIPS * h)
+                    .map(|_| std::array::from_fn(|_| value(random())))
+                    .collect();
+                let before: Vec<u8> = (0..stride * h).map(|_| random() as u8).collect();
+                let mut one_by_one = before.clone();
+                for (j, strip) in strips.chunks_exact(h).enumerate() {
+                    add_strip(strip, &mut one_by_one[j * N..], stride, |v| v);
+                }
+                let mut by_rows = before.clone();
+                add_strips::<N, STRIPS, u8>(&strips, h, &mut by_rows, stride);
+                assert_eq!(by_rows, one_by_one, "{N} {STRIPS} {h}");
+                assert_ne!(by_rows, before, "{N} {STRIPS} {h}");
+            }
+        }
+        let mut seed = 3u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        check::<4, 1>(&mut random);
+        check::<4, 2>(&mut random);
+        check::<4, 4>(&mut random);
+        check::<8, 1>(&mut random);
+        check::<8, 2>(&mut random);
+        check::<8, 4>(&mut random);
+        check::<8, 8>(&mut random);
     }
 
     /// The 16-bit transforms against the 32-bit ones, for every size and type.
