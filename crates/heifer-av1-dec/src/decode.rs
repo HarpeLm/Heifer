@@ -1106,8 +1106,8 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     /// 2 top bits, per plane and 4×4 unit of that plane.
     above_coefs: [Vec<u8>; 3],
     left_coefs: [Vec<u8>; 3],
-    /// `BlockDecoded`, offset by one so that index 0 is the spec's -1.
-    block_decoded: [[[bool; 34]; 34]; 3],
+    /// `BlockDecoded`, offset by one so that index 0 is the spec's -1: bit `x + 1` of row `y + 1`.
+    block_decoded: [[u64; 34]; 3],
     b: Block,
     stack: MvStack,
     cand_list: [[i32; 4]; 8],
@@ -1282,7 +1282,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
             above_coefs: std::array::from_fn(|_| vec![0; above]),
             left_coefs: std::array::from_fn(|_| vec![0; left]),
-            block_decoded: [[[false; 34]; 34]; 3],
+            block_decoded: [[0; 34]; 3],
             b: Block::default(),
             stack: MvStack::default(),
             cand_list: Default::default(),
@@ -1410,16 +1410,11 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             } else {
                 (0, 0)
             };
-            let sb_w4 = ((self.col_end - c) >> sx) as isize;
-            let sb_h4 = ((self.row_end - r) >> sy) as isize;
-            let flags = &mut self.block_decoded[plane];
-            for y in -1..=(sb4 >> sy) as isize {
-                for x in -1..=(sb4 >> sx) as isize {
-                    flags[(y + 1) as usize][(x + 1) as usize] =
-                        (y < 0 && x < sb_w4) || (x < 0 && y < sb_h4);
-                }
-            }
-            flags[(sb4 >> sy) + 1][0] = false;
+            clear_block_decoded(
+                &mut self.block_decoded[plane],
+                (sb4 >> sx, sb4 >> sy),
+                ((self.col_end - c) >> sx, (self.row_end - r) >> sy),
+            );
         }
     }
 
@@ -2704,8 +2699,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 self.reconstruct(&residual);
             }
         }
+        let bits = ((1 << step_x) - 1) << (sub_col + 1);
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
-            predict::fill(&mut row[sub_col + 1..sub_col + 1 + step_x], true);
+            *row |= bits;
         }
         let stride = self.f.mi_stride;
         let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
@@ -2766,8 +2762,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             } else {
                 b.avail_u_chroma
             }) || y > 0,
-            have_above_right: flags[sub_row][sub_col + step_x + 1],
-            have_below_left: flags[sub_row + step_y + 1][sub_col],
+            have_above_right: flags[sub_row] >> (sub_col + step_x + 1) & 1 != 0,
+            have_below_left: flags[sub_row + step_y + 1] & 1 << sub_col != 0,
             mode,
             angle_delta: if plane == 0 {
                 b.angle_delta_y
@@ -2780,7 +2776,11 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 None
             },
             edge_filter: self.f.seq.enable_intra_edge_filter,
-            smooth_neighbour: self.f.seq.enable_intra_edge_filter && self.filter_type(plane),
+            // Only directional prediction reads it.
+            smooth_neighbour: self.f.seq.enable_intra_edge_filter
+                && predict::is_directional(mode)
+                && (plane > 0 || b.filter_intra_mode.is_none())
+                && self.filter_type(plane),
             max_x: max_x - 1,
             max_y: max_y - 1,
             bit_depth: self.f.bit_depth,
@@ -3412,9 +3412,60 @@ impl<'h> LevelReader<'_, 'h> {
     }
 }
 
+/// `BlockDecoded` of one plane at the start of a superblock of `w`×`h` units of that plane, of
+/// which `sb_w4` columns and `sb_h4` rows are inside the tile: column -1 is decoded inside the
+/// tile, and row -1 up to its end.
+fn clear_block_decoded(
+    flags: &mut [u64; 34],
+    (w, h): (usize, usize),
+    (sb_w4, sb_h4): (usize, usize),
+) {
+    flags[0] = (1 << ((w + 1).min(sb_w4) + 1)) - 1;
+    for (y, row) in flags[1..h + 2].iter_mut().enumerate() {
+        *row = u64::from(y < sb_h4.min(h));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_decoded_bits_match_the_spec_loop() {
+        for (w, h) in [
+            (8, 8),
+            (16, 16),
+            (32, 32),
+            (8, 16),
+            (16, 8),
+            (16, 32),
+            (32, 16),
+        ] {
+            for sb_w4 in 0..40 {
+                for sb_h4 in 0..40 {
+                    // The loop this replaces: one flag per unit, rows and columns -1 to `w` and `h`.
+                    let mut spec = [[false; 34]; 34];
+                    for y in -1..=h as isize {
+                        for x in -1..=w as isize {
+                            spec[(y + 1) as usize][(x + 1) as usize] =
+                                (y < 0 && x < sb_w4) || (x < 0 && y < sb_h4 && y < h as isize);
+                        }
+                    }
+                    let mut bits = [u64::MAX; 34];
+                    clear_block_decoded(&mut bits, (w, h), (sb_w4 as usize, sb_h4 as usize));
+                    for (y, row) in spec.iter().enumerate().take(h + 2) {
+                        for (x, &flag) in row.iter().enumerate().take(w + 2) {
+                            assert_eq!(
+                                bits[y] >> x & 1 != 0,
+                                flag,
+                                "{w}x{h} {sb_w4} {sb_h4} {x} {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn neg_deinterleave_inverts_the_encoder_mapping() {
