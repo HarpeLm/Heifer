@@ -248,8 +248,7 @@ impl<S: Sample> FrameState<'_, S> {
             [(0, 0), (0, 1), (1, 0), (2, 0)]
                 .map(|(plane, pass)| self.filter_level(0, 0, plane, pass))
         });
-        let sharpness = i32::from(fh.loop_filter.sharpness);
-        let strengths: [Strength; 64] = std::array::from_fn(|l| Strength::new(l as i32, sharpness));
+        let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
         let run_edges =
             |plane: usize, pass: usize, band: &mut Band<'_, S>, rows: std::ops::Range<usize>| {
                 // Rows of the same 64 samples are in the same tiles.
@@ -261,7 +260,7 @@ impl<S: Sample> FrameState<'_, S> {
                 for row in rows.clone().step_by(step) {
                     for cols in self.columns_left(pass, row) {
                         let rows = row..(row + step).min(rows.end);
-                        self.deblock_area(plane, pass, rows, cols, band, &levels, &strengths);
+                        self.deblock_area(plane, pass, rows, cols, band, &levels, &limits);
                     }
                 }
             };
@@ -304,8 +303,7 @@ impl<S: Sample> FrameState<'_, S> {
             [(0, 0), (0, 1), (1, 0), (2, 0)]
                 .map(|(plane, pass)| self.filter_level(self.mi_row0, self.mi_col0, plane, pass))
         });
-        let sharpness = i32::from(fh.loop_filter.sharpness);
-        let strengths: [Strength; 64] = std::array::from_fn(|l| Strength::new(l as i32, sharpness));
+        let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
         let first_col = cols.start + TILE_MARGIN;
         let mut planes = std::mem::take(&mut self.planes);
         for (plane, p) in planes.iter_mut().enumerate() {
@@ -333,7 +331,7 @@ impl<S: Sample> FrameState<'_, S> {
                     };
                     let rows = start + skip..(start + 16).min(rows.end);
                     let cols = first_col..end;
-                    self.deblock_area(plane, pass, rows, cols, &mut band, &levels, &strengths);
+                    self.deblock_area(plane, pass, rows, cols, &mut band, &levels, &limits);
                 }
             }
         }
@@ -374,7 +372,7 @@ impl<S: Sample> FrameState<'_, S> {
         cols: std::ops::Range<usize>,
         band: &mut Band<'_, S>,
         levels: &Option<[i32; 4]>,
-        strengths: &[Strength; 64],
+        limits: &[Limits<S>; 64],
     ) {
         let (sx, sy) = self.sub(plane);
         let edges = TransformEdges {
@@ -408,22 +406,19 @@ impl<S: Sample> FrameState<'_, S> {
             }
             found
         };
-        for_each_run(pass, rows, cols, (sx, sy), find, |row, col, units, edge| {
-            let x = ((col - self.mi_col0) * 4) >> sx;
-            let y = (row * 4) >> sy;
-            let (bit_depth, strength) = (self.bit_depth, &strengths[usize::from(edge >> 2)]);
-            deblock_run(
-                band,
-                x,
-                y,
-                pass,
-                edge & 3,
-                plane,
-                units,
-                strength,
-                bit_depth,
-            );
-        });
+        for_each_group(
+            pass,
+            rows,
+            cols,
+            (sx, sy),
+            find,
+            |row, col, groups, edges| {
+                let x = ((col - self.mi_col0) * 4) >> sx;
+                let y = (row * 4) >> sy;
+                let bit_depth = self.bit_depth;
+                deblock_groups(band, x, y, pass, plane, groups, edges, limits, bit_depth);
+            },
+        );
     }
 
     /// Whether the transform edge is inside a skipped inter block, where only the edges of
@@ -1050,94 +1045,274 @@ fn inside_block(
 }
 
 /// Finds the edges of `rows` and `cols` with `find`, from a row, a column and how many units
-/// follow it, and gives `f` the runs of edges that follow each other with the same filter: their
-/// first row and column, and how many units of 4 samples they have. Vertical edges (pass 0) run
-/// down, horizontal ones to the right.
-fn for_each_run(
+/// follow it, and gives `f` the groups of 4 units that are filtered together, by size: the first
+/// row and column of their area, their size and the bits of the groups of that size, then the
+/// edges of the area. Vertical edges (pass 0) are grouped down: 4 rows of edges, and bit `i` for
+/// the column `col + (i << sx)`. Horizontal ones are grouped to the right: a row of edges, and bit
+/// `g` for its units `4 * g..4 * g + 4`. The order of the groups does not matter, as no edge reads
+/// a sample that another one of the same pass changes.
+fn for_each_group(
     pass: usize,
     rows: std::ops::Range<usize>,
     cols: std::ops::Range<usize>,
     (sx, sy): (usize, usize),
     find: impl Fn(usize, usize, usize) -> Edges,
-    mut f: impl FnMut(usize, usize, usize, u8),
+    mut f: impl FnMut(usize, usize, (u8, u64), &[Edges; 4]),
 ) {
-    // As many rows as are filtered together: processors do not prefetch many more at once.
-    let step = if pass == 0 { LINES / 4 } else { 1 } << sy;
-    for start in rows.clone().step_by(step) {
-        let rows = (start..(start + step).min(rows.end)).step_by(1 << sy);
-        for col in cols.clone().step_by(UNITS << sx) {
-            let units = (cols.end - col).div_ceil(1 << sx).min(UNITS);
-            if pass == 1 {
-                let edges = find(start, col, units);
-                if edges == [0; UNITS] {
+    if pass == 1 {
+        for row in rows.step_by(1 << sy) {
+            for col in cols.clone().step_by(UNITS << sx) {
+                let units = (cols.end - col).div_ceil(1 << sx).min(UNITS);
+                let mut edges = [[0; UNITS]; 4];
+                edges[0] = find(row, col, units);
+                if edges[0] == [0; UNITS] {
                     continue;
                 }
-                let mut i = 0;
-                while i < units {
-                    let edge = edges[i];
-                    let mut end = i + 1;
-                    while end < units && edges[end] == edge {
-                        end += 1;
+                let groups: &[[u8; 4]; UNITS / 4] =
+                    edges[0].as_chunks().0.try_into().expect("16 groups");
+                let largest = groups.map(|g| (g[0] & 3).max(g[1] & 3).max(g[2] & 3).max(g[3] & 3));
+                for size in 1..4 {
+                    let bits = bits_where(&largest, size);
+                    if bits != 0 {
+                        f(row, col, (size, bits), &edges);
                     }
-                    if edge != 0 {
-                        f(start, col + (i << sx), end - i, edge);
-                    }
-                    i = end;
                 }
-                continue;
             }
-            let mut edges = [[0; UNITS]; LINES / 4];
-            let mut any = [0; UNITS];
-            for (edges, row) in edges.iter_mut().zip(rows.clone()) {
+        }
+        return;
+    }
+    let step = 4 << sy;
+    for start in rows.clone().step_by(step) {
+        let lines = (start..(start + step).min(rows.end)).step_by(1 << sy);
+        for col in cols.clone().step_by(UNITS << sx) {
+            let units = (cols.end - col).div_ceil(1 << sx).min(UNITS);
+            let mut edges = [[0; UNITS]; 4];
+            for (edges, row) in edges.iter_mut().zip(lines.clone()) {
                 *edges = find(row, col, units);
-                for (any, edge) in any.iter_mut().zip(edges) {
-                    *any |= *edge;
-                }
             }
-            for i in (0..units).filter(|&i| any[i] != 0) {
-                let mut k = 0;
-                while k < LINES / 4 {
-                    let edge = edges[k][i];
-                    let mut end = k + 1;
-                    while end < LINES / 4 && edges[end][i] == edge {
-                        end += 1;
-                    }
-                    if edge != 0 {
-                        f(start + (k << sy), col + (i << sx), end - k, edge);
-                    }
-                    k = end;
+            let largest = largest_sizes(&edges);
+            for size in 1..4 {
+                let bits = bits_where(&largest, size);
+                if bits != 0 {
+                    f(start, col, (size, bits), &edges);
                 }
             }
         }
     }
 }
 
-/// Filters `units` edges of 4 samples in a row, the first one at (`x`, `y`), with a size of
-/// [`Edges`].
+/// The largest filter size of each column of 4 rows of [`Edges`].
+#[inline(never)]
+fn largest_sizes(edges: &[Edges; 4]) -> Edges {
+    let mut largest = [0; UNITS];
+    for i in 0..UNITS {
+        largest[i] = (edges[0][i] & 3)
+            .max(edges[1][i] & 3)
+            .max(edges[2][i] & 3)
+            .max(edges[3][i] & 3);
+    }
+    largest
+}
+
+/// Bit `i` is set where `values[i]` is `value`: 8 bytes of 0 or 1 at a time, gathered into the top
+/// byte of a multiplication.
+fn bits_where<const N: usize>(values: &[u8; N], value: u8) -> u64 {
+    let mut bits = 0;
+    for (k, chunk) in values.as_chunks::<8>().0.iter().enumerate() {
+        let flags = u64::from_le_bytes(chunk.map(|v| u8::from(v == value)));
+        bits |= (flags.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * k);
+    }
+    bits
+}
+
+/// Filters the groups of one size of [`for_each_group`]: the vertical edges of the 16 lines from
+/// the row that starts at `row`, before the columns `x0 + 4 * i` for the bits `i` of `bits`, or the
+/// horizontal edges above that row, from the columns `x0 + 16 * g` for the bits `g` of `bits`.
 #[allow(clippy::too_many_arguments)]
-fn deblock_run<S: Sample>(
+fn deblock_groups<S: Sample>(
     band: &mut Band<'_, S>,
-    x: usize,
+    x0: usize,
     y: usize,
     pass: usize,
-    size: u8,
     plane: usize,
-    units: usize,
-    strength: &Strength,
+    (size, bits): (u8, u64),
+    edges: &[Edges; 4],
+    limits: &[Limits<S>; 64],
     bit_depth: u32,
 ) {
     let stride = band.stride;
-    let pos = (y - band.first) * stride + x;
+    let row = (y - band.first) * stride;
     let d = &mut *band.data;
+    let at = (row, x0, stride);
+    let g = (bits, edges, limits, bit_depth);
     match (pass, size, plane) {
-        (0, 1, _) => filter_vertical::<2, 4, 8, S>(d, pos, stride, units, strength, bit_depth),
-        (0, _, 1..) => filter_vertical::<3, 6, 8, S>(d, pos, stride, units, strength, bit_depth),
-        (0, 2, _) => filter_vertical::<4, 8, 8, S>(d, pos, stride, units, strength, bit_depth),
-        (0, ..) => filter_vertical::<7, 14, 16, S>(d, pos, stride, units, strength, bit_depth),
-        (_, 1, _) => filter_horizontal::<2, 4, S>(d, pos, stride, units, strength, bit_depth),
-        (_, _, 1..) => filter_horizontal::<3, 6, S>(d, pos, stride, units, strength, bit_depth),
-        (_, 2, _) => filter_horizontal::<4, 8, S>(d, pos, stride, units, strength, bit_depth),
-        _ => filter_horizontal::<7, 14, S>(d, pos, stride, units, strength, bit_depth),
+        (0, 1, _) => vertical_groups::<2, 4, 8, S>(d, at, g),
+        (0, _, 1..) => vertical_groups::<3, 6, 8, S>(d, at, g),
+        (0, 2, _) => vertical_groups::<4, 8, 8, S>(d, at, g),
+        (0, ..) => vertical_groups::<7, 14, 16, S>(d, at, g),
+        (_, 1, _) => horizontal_groups::<2, 4, S>(d, at, g),
+        (_, _, 1..) => horizontal_groups::<3, 6, S>(d, at, g),
+        (_, 2, _) => horizontal_groups::<4, 8, S>(d, at, g),
+        _ => horizontal_groups::<7, 14, S>(d, at, g),
+    }
+}
+
+/// The sizes of 4 [`Edges`] as an index of [`SIZE_LANES`], and their limits: those of their
+/// level, or else of each line.
+#[inline(always)]
+fn group_lanes<'a, S: Sample>(
+    edges: [u8; 4],
+    limits: &'a [Limits<S>; 64],
+    mixed: &'a mut Limits<S>,
+) -> (&'static [u8; LINES], &'a Limits<S>) {
+    let sizes = edges
+        .iter()
+        .rev()
+        .fold(0, |c, e| c << 2 | usize::from(e & 3));
+    let lvl = edges.iter().fold(0, |lvl, e| lvl.max(e >> 2));
+    if edges.iter().all(|&e| e == 0 || e >> 2 == lvl) {
+        return (&SIZE_LANES[sizes], &limits[usize::from(lvl)]);
+    }
+    *mixed = Limits::mixed(edges, limits);
+    (&SIZE_LANES[sizes], mixed)
+}
+
+/// What the groups of a size share: the bits of the groups, their edges, the limits of each
+/// level and the bit depth.
+type Groups<'a, S> = (u64, &'a [Edges; 4], &'a [Limits<S>; 64], u32);
+
+/// Filters the 16 lines of the vertical edges of [`deblock_groups`]: rows are lines. `H` samples
+/// are read on each side, `L` in all. The transforms have `C / 2` columns or more on each side.
+#[inline(never)]
+fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
+    d: &mut [S],
+    (row, x0, stride): (usize, usize, usize),
+    (mut bits, edges, limits, bit_depth): Groups<'_, S>,
+) {
+    let mut mixed = limits[0];
+    let Some(block) = d.get_mut(row..row + LINES * stride) else {
+        // At the bottom of a plane: through a copy of the rows it has.
+        let rows = d.len().saturating_sub(row) / stride;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let Some(left) = (x0 + 4 * i).checked_sub(C / 2) else {
+                continue;
+            };
+            let mut copy = [S::ZERO; LINES * 16];
+            for (k, to) in copy.chunks_exact_mut(C).take(rows).enumerate() {
+                to.copy_from_slice(&d[row + k * stride + left..][..C]);
+            }
+            let mut one = [[0; UNITS]; 4];
+            for k in 0..4 {
+                one[k][0] = edges[k][i];
+            }
+            let g = (1, &one, limits, bit_depth);
+            vertical_groups::<H, L, C, S>(&mut copy, (0, C / 2, C), g);
+            for (k, from) in copy.chunks_exact(C).take(rows).enumerate() {
+                d[row + k * stride + left..][..C].copy_from_slice(from);
+            }
+        }
+        return;
+    };
+    // The rows have the same length: their bounds are checked once for each group.
+    let mut rows = block.chunks_exact_mut(stride);
+    let mut rows: [&mut [S]; LINES] = std::array::from_fn(|_| rows.next().expect("16 rows"));
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let x = x0 + 4 * i;
+        let Some(left) = x.checked_sub(C / 2) else {
+            continue;
+        };
+        let group = [edges[0][i], edges[1][i], edges[2][i], edges[3][i]];
+        let (sizes, limits) = group_lanes(group, limits, &mut mixed);
+        // Transposed in registers: through memory, the loads would wait for the stores of
+        // smaller parts of them.
+        let mut v = [[S::ZERO; LINES]; C];
+        for (half, v) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
+                let row = rows[k][left + 8 * half..]
+                    .first_chunk::<8>()
+                    .expect("8 samples");
+                std::array::from_fn(|i| row[i % 8])
+            });
+            *v = transpose(&lines);
+        }
+        let filtered = v[C / 2 - H..].first_chunk_mut::<L>().expect("C >= L");
+        if !filter_group::<H, L, S>(filtered, limits, sizes, bit_depth) {
+            continue;
+        }
+        if H < 4 {
+            // Only 2 samples change on each side.
+            let mut lines = [[S::ZERO; 4]; LINES];
+            transpose_4(v[C / 2 - 2..].first_chunk().expect("C >= 4"), &mut lines);
+            for (line, row) in lines.iter().zip(&mut rows) {
+                *row[x - 2..].first_chunk_mut().expect("4 samples") = *line;
+            }
+            continue;
+        }
+        for (half, v) in v.as_chunks::<8>().0.iter().enumerate() {
+            let mut lines = [[S::ZERO; 8]; LINES];
+            transpose_back(v, &mut lines);
+            for (line, row) in lines.iter().zip(&mut rows) {
+                *row[left + 8 * half..].first_chunk_mut().expect("8 samples") = *line;
+            }
+        }
+    }
+}
+
+/// [`vertical_groups`] for horizontal edges: columns are lines.
+#[inline(never)]
+fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
+    d: &mut [S],
+    (row, x0, stride): (usize, usize, usize),
+    (mut bits, edges, limits, bit_depth): Groups<'_, S>,
+) {
+    let mut mixed = limits[0];
+    let Some(top) = row.checked_sub(H * stride) else {
+        return;
+    };
+    let Some(block) = d.get_mut(top..top + L * stride) else {
+        return;
+    };
+    let mut rows = block.chunks_exact_mut(stride);
+    let mut rows: [&mut [S]; L] = std::array::from_fn(|_| rows.next().expect("L rows"));
+    // The samples that the filters change: 2 on each side, 3 for size 8, 6 for size 16.
+    let changed = match H {
+        7 => 6,
+        4 => 3,
+        _ => 2,
+    };
+    while bits != 0 {
+        let g = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let x = x0 + 16 * g;
+        let group = *edges[0][4 * g..].first_chunk().expect("4 edges");
+        let (sizes, limits) = group_lanes(group, limits, &mut mixed);
+        let mut v = [[S::ZERO; LINES]; L];
+        // The rows have the same length: their bounds are checked once. Where they are long
+        // enough, the samples past the lines with an edge are written back as they were. The
+        // planes of a frame with several tiles can be as narrow as the picture: 4 samples.
+        let lines = stride.saturating_sub(x).min(LINES);
+        let whole = lines == LINES;
+        for (v, row) in v.iter_mut().zip(&rows) {
+            if whole {
+                *v = *row[x..].first_chunk().expect("16 samples");
+            } else {
+                v[..lines].copy_from_slice(&row[x..][..lines]);
+            }
+        }
+        if !filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
+            continue;
+        }
+        for (v, row) in v.iter().zip(&mut rows).take(H + changed).skip(H - changed) {
+            if whole {
+                *row[x..].first_chunk_mut().expect("16 samples") = *v;
+            } else {
+                row[x..][..lines].copy_from_slice(&v[..lines]);
+            }
+        }
     }
 }
 
@@ -1172,8 +1347,7 @@ pub fn deblock_planes<S: Sample>(
     let starts: Vec<usize> = (0..planes[0].data.len() / planes[0].stride)
         .step_by(64)
         .collect();
-    let strengths: [Strength; 64] =
-        std::array::from_fn(|l| Strength::new(l as i32, i32::from(sharpness)));
+    let limits = Limits::table(sharpness, bit_depth);
     let filtered = |plane: usize| plane == 0 || level[1 + plane] != 0;
     let run_edges =
         |plane: usize, pass: usize, band: &mut Band<'_, S>, rows: std::ops::Range<usize>| {
@@ -1209,21 +1383,17 @@ pub fn deblock_planes<S: Sample>(
             };
             let rows = rows.start..rows.end.min(height.div_ceil(4));
             let cols = 0..mi_cols.min(width.div_ceil(4));
-            for_each_run(pass, rows, cols, (sx, sy), find, |row, col, units, edge| {
-                let (x, y) = ((col * 4) >> sx, (row * 4) >> sy);
-                let strength = &strengths[usize::from(edge >> 2)];
-                deblock_run(
-                    band,
-                    x,
-                    y,
-                    pass,
-                    edge & 3,
-                    plane,
-                    units,
-                    strength,
-                    bit_depth,
-                );
-            });
+            for_each_group(
+                pass,
+                rows,
+                cols,
+                (sx, sy),
+                find,
+                |row, col, groups, edges| {
+                    let (x, y) = ((col * 4) >> sx, (row * 4) >> sy);
+                    deblock_groups(band, x, y, pass, plane, groups, edges, &limits, bit_depth);
+                },
+            );
         };
     run(
         make_plane_bands(planes, sub_y, &starts),
@@ -1449,52 +1619,71 @@ pub fn lr_sgr_region<S: Sample>(
     out
 }
 
-#[derive(Clone, Copy)]
-struct Strength {
-    limit: i16,
-    blimit: i16,
-    thresh: i16,
-}
-
-impl Strength {
-    fn new(lvl: i32, sharpness: i32) -> Self {
-        let shift = if sharpness > 4 {
-            2
-        } else if sharpness > 0 {
-            1
-        } else {
-            0
-        };
-        let limit = if sharpness > 0 {
-            (lvl >> shift).clamp(1, 9 - sharpness)
-        } else {
-            (lvl >> shift).max(1)
-        };
-        Self {
-            limit: limit as i16,
-            blimit: (2 * (lvl + 2) + limit) as i16,
-            thresh: (lvl >> 4) as i16,
-        }
-    }
-}
-
 /// How many lines that cross an edge are filtered together.
 const LINES: usize = 16;
 
-/// 16 lines that are filtered, then 16 that are not. From memory: comparing the number of each
-/// line would take 64 bits per lane.
-static ACTIVE: [bool; 2 * LINES] = {
-    let mut active = [true; 2 * LINES];
-    let mut k = LINES;
-    while k < active.len() {
-        active[k] = false;
-        k += 1;
-    }
-    active
-};
-
 /// One sample of each line.
 type Lines<S> = [S; LINES];
+
+/// The filter size of each line of a group of 4 edges, from their 4 sizes of 2 bits.
+static SIZE_LANES: [[u8; LINES]; 256] = {
+    let mut lanes = [[0; LINES]; 256];
+    let mut sizes = 0;
+    while sizes < 256 {
+        let mut k = 0;
+        while k < LINES {
+            lanes[sizes][k] = (sizes >> (2 * (k / 4)) & 3) as u8;
+            k += 1;
+        }
+        sizes += 1;
+    }
+    lanes
+};
+
+/// `limit`, `blimit` and `thresh` of the lines of a group (§7.14.4), for their bit depth.
+#[derive(Clone, Copy)]
+struct Limits<S> {
+    limit: Lines<S>,
+    blimit: Lines<S>,
+    thresh: Lines<S>,
+}
+
+impl<S: Sample> Limits<S> {
+    /// The limits of each level, the same on every line.
+    fn table(sharpness: u8, bit_depth: u32) -> Box<[Self; 64]> {
+        let shift = match sharpness {
+            0 => 0,
+            1..=4 => 1,
+            _ => 2,
+        };
+        let cap = if sharpness > 0 {
+            9 - sharpness
+        } else {
+            u8::MAX
+        };
+        let scaled = |v: u8| [S::from_u16(u16::from(v) << (bit_depth - 8)); LINES];
+        Box::new(std::array::from_fn(|lvl| {
+            let lvl = lvl as u8;
+            let limit = (lvl >> shift).min(cap).max(1);
+            Self {
+                limit: scaled(limit),
+                // 193 at most.
+                blimit: scaled(2 * lvl + 4 + limit),
+                thresh: scaled(lvl >> 4),
+            }
+        }))
+    }
+
+    /// The limits of 4 [`Edges`] of different levels, 4 lines each.
+    fn mixed(edges: [u8; 4], table: &[Self; 64]) -> Self {
+        let of = |k: usize| &table[usize::from(edges[k / 4] >> 2)];
+        Self {
+            limit: std::array::from_fn(|k| of(k).limit[k]),
+            blimit: std::array::from_fn(|k| of(k).blimit[k]),
+            thresh: std::array::from_fn(|k| of(k).thresh[k]),
+        }
+    }
+}
 
 /// All ones where `b` is true. The masks of the filters have the size of the samples, and their
 /// loops on the lines have no exit: only such loops are vectorized, with 16 lanes for 8 bits.
@@ -1508,86 +1697,35 @@ fn any<S: Sample>(mask: &Lines<S>) -> bool {
     mask.iter().fold(S::ZERO, |any, &m| any | m) != S::ZERO
 }
 
-/// Filters `units` edges of 4 lines that follow each other, the first one before `pos`: rows
-/// are lines. `H` samples are read on each side, `L` in all. The transforms have `C / 2` columns
-/// or more on each side.
-fn filter_vertical<const H: usize, const L: usize, const C: usize, S: Sample>(
-    d: &mut [S],
-    pos: usize,
-    stride: usize,
-    units: usize,
-    strength: &Strength,
-    bit_depth: u32,
-) {
-    for first in (0..units * 4).step_by(LINES) {
-        let lines = (units * 4 - first).min(LINES);
-        let d = &mut d[pos + first * stride - C / 2..];
-        let mut v = [[S::default(); LINES]; C];
-        for (half, v) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let mut rows = [[S::default(); 8]; LINES];
-            for (row, from) in rows[..lines].iter_mut().zip(d[8 * half..].chunks(stride)) {
-                *row = *from.first_chunk().expect("8 samples");
-            }
-            transpose(&rows, v);
+/// `zip1` and `zip2` of Arm: the lanes of `a` and `b` in turn, from their low halves, then from
+/// their high halves.
+#[inline(always)]
+fn zip<S: Sample>(a: Lines<S>, b: Lines<S>) -> (Lines<S>, Lines<S>) {
+    let low = std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
+    let high = std::array::from_fn(|i| {
+        if i % 2 == 0 {
+            a[8 + i / 2]
+        } else {
+            b[8 + i / 2]
         }
-        let filtered = v[C / 2 - H..].first_chunk_mut::<L>().expect("C >= L");
-        if !filter_lines::<H, L, S>(filtered, lines, *strength, bit_depth) {
-            continue;
-        }
-        if H < 4 {
-            // Only 2 samples change on each side.
-            let mut rows = [[S::default(); 4]; LINES];
-            let changed = v[C / 2 - 2..].first_chunk::<4>().expect("C >= 4");
-            interleave::<4, 64, S>(changed.as_flattened(), rows.as_flattened_mut());
-            for (row, to) in rows[..lines].iter().zip(d[C / 2 - 2..].chunks_mut(stride)) {
-                *to.first_chunk_mut().expect("4 samples") = *row;
-            }
-            continue;
-        }
-        for (half, v) in v.as_chunks::<8>().0.iter().enumerate() {
-            let mut rows = [[S::default(); 8]; LINES];
-            transpose_back(v, &mut rows);
-            for (row, to) in rows[..lines].iter().zip(d[8 * half..].chunks_mut(stride)) {
-                *to.first_chunk_mut().expect("8 samples") = *row;
-            }
-        }
-    }
+    });
+    (low, high)
 }
 
-/// [`filter_vertical`] for horizontal edges: columns are lines.
-fn filter_horizontal<const H: usize, const L: usize, S: Sample>(
-    d: &mut [S],
-    pos: usize,
-    stride: usize,
-    units: usize,
-    strength: &Strength,
-    bit_depth: u32,
-) {
-    for first in (0..units * 4).step_by(LINES) {
-        let lines = (units * 4 - first).min(LINES);
-        let d = &mut d[pos + first - H * stride..];
-        let mut v = [[S::default(); LINES]; L];
-        // Where the rows are long enough, the samples past `lines` are written back as they were.
-        // The planes of a frame with several tiles can be as narrow as the picture: 4 samples.
-        let whole = stride >= LINES && d.len() >= (L - 1) * stride + LINES;
-        for (v, row) in v.iter_mut().zip(d.chunks(stride)) {
-            if whole {
-                *v = *row.first_chunk().expect("16 samples");
-            } else {
-                v[..lines].copy_from_slice(&row[..lines]);
-            }
+/// Transposes 16 rows of 8 samples, in the low halves of `rows`, into 8 columns. Rows `k` and
+/// `k + 8` are interleaved first; each step of [`zip`] then rotates the 7 bits of the position of
+/// a sample (3 for the vector, 4 for the lane) by one, and 3 steps make the column the vector.
+#[inline(always)]
+fn transpose<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; 8] {
+    let mut x: [Lines<S>; 8] = std::array::from_fn(|k| zip(rows[k], rows[k + 8]).0);
+    for _ in 0..3 {
+        let mut y = x;
+        for i in 0..4 {
+            (y[2 * i], y[2 * i + 1]) = zip(x[i], x[i + 4]);
         }
-        if !filter_lines::<H, L, S>(&mut v, lines, *strength, bit_depth) {
-            continue;
-        }
-        for (v, row) in v.iter().zip(d.chunks_mut(stride)) {
-            if whole {
-                *row.first_chunk_mut().expect("16 samples") = *v;
-            } else {
-                row[..lines].copy_from_slice(&v[..lines]);
-            }
-        }
+        x = y;
     }
+    x
 }
 
 /// Takes one value of each of the `N` parts of `from` in turn, `LEN` in all.
@@ -1601,41 +1739,40 @@ fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut 
     }
 }
 
-/// Transposes by interleaving twice, which is vectorized. Like the functions below, it is not
-/// inlined: in a larger function, its loop is not.
-#[inline(never)]
-fn transpose<S: Sample>(rows: &[[S; 8]; LINES], columns: &mut [Lines<S>; 8]) {
-    let mut half = [S::default(); 8 * LINES];
-    interleave::<4, 128, S>(rows.as_flattened(), &mut half);
-    interleave::<4, 128, S>(&half, columns.as_flattened_mut());
-}
-
-/// The reverse of [`transpose`].
+/// The reverse of [`transpose`], through memory. Like the function below, it is not inlined:
+/// in a larger function, its loop is not vectorized.
 #[inline(never)]
 fn transpose_back<S: Sample>(columns: &[Lines<S>; 8], rows: &mut [[S; 8]; LINES]) {
-    let mut half = [S::default(); 8 * LINES];
+    let mut half = [S::ZERO; 8 * LINES];
     interleave::<4, 128, S>(columns.as_flattened(), &mut half);
     interleave::<2, 128, S>(&half, rows.as_flattened_mut());
 }
 
-/// The sample filtering process (§7.14.6): `v` has the `H` samples before the edge, then the `H`
-/// after, and only its first `lines` lines change. Returns whether any does.
+/// Transposes 4 columns into rows.
 #[inline(never)]
-fn filter_lines<const H: usize, const L: usize, S: Sample>(
+fn transpose_4<S: Sample>(columns: &[Lines<S>; 4], rows: &mut [[S; 4]; LINES]) {
+    interleave::<4, 64, S>(columns.as_flattened(), rows.as_flattened_mut());
+}
+
+/// The sample filtering process (§7.14.6) on the 16 lines of a group: `v` has the `H` samples
+/// before the edge, then the `H` after. Each line is filtered with `limits` and the size of its edge, which
+/// can be smaller than `H`: `sizes` has their sizes, as [`Edges`]. Returns whether any line
+/// changes.
+#[inline(never)]
+fn filter_group<const H: usize, const L: usize, S: Sample>(
     v: &mut [Lines<S>; L],
-    lines: usize,
-    strength: Strength,
+    limits: &Limits<S>,
+    sizes: &[u8; LINES],
     bit_depth: u32,
 ) -> bool {
     let (q0, p0) = (H, H - 1);
-    let shift = bit_depth - 8;
-    let one = S::from_i16(1 << shift);
-    let [limit, blimit, thresh] =
-        [strength.limit, strength.blimit, strength.thresh].map(|v| S::from_i16(v << shift));
+    let one = S::from_u16(1 << (bit_depth - 8));
     let before = *v;
     let at = |i: usize, k: usize| before[i][k];
-    let active: &[bool; LINES] = ACTIVE[LINES - lines..].first_chunk().expect("16 lines");
-    let [mut filtered, mut hev, mut flat] = [[S::ZERO; LINES]; 3];
+    let [mut filtered, mut hev, mut flat, mut mid] = [[S::ZERO; LINES]; 4];
+    for k in 0..LINES {
+        mid[k] = mask(sizes[k] >= 2);
+    }
     for k in 0..LINES {
         let (vp1, vp0, vq0, vq1) = (at(p0 - 1, k), at(p0, k), at(q0, k), at(q0 + 1, k));
         let inner = vp1.abs_diff(vp0).max(vq1.abs_diff(vq0));
@@ -1650,16 +1787,20 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
                 outer = outer.max(vp3.abs_diff(vp2)).max(vq3.abs_diff(vq2));
                 far = far.max(vp3.abs_diff(vp0)).max(vq3.abs_diff(vq0));
             }
+            // Edges of size 4 only read 2 samples on each side.
+            outer = inner.max(outer & mid[k]);
         }
         // `blimit` is 193 at most for 8 bits: a saturated sum is over it.
         let across = vp0.abs_diff(vq0);
         let across = across
             .saturating_add(across)
             .saturating_add(vp1.abs_diff(vq1) >> 1);
-        filtered[k] = mask::<S>(outer <= limit) & mask(across <= blimit) & mask(active[k]);
-        hev[k] = mask(inner > thresh);
+        filtered[k] = mask::<S>(outer <= limits.limit[k])
+            & mask(across <= limits.blimit[k])
+            & mask(sizes[k] != 0);
+        hev[k] = mask(inner > limits.thresh[k]);
         if H >= 3 {
-            flat[k] = filtered[k] & mask(far <= one);
+            flat[k] = filtered[k] & mid[k] & mask(far <= one);
         }
     }
     if !any(&filtered) {
@@ -1686,7 +1827,7 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
             }
         }
         for k in 0..LINES {
-            flatter[k] = flat[k] & mask(far[k] <= one);
+            flatter[k] = flat[k] & mask(sizes[k] == 3) & mask(far[k] <= one);
         }
     }
     if H == 3 {
@@ -2480,53 +2621,6 @@ mod tests {
         }
     }
 
-    /// Every edge is in exactly one run, whose edges all have its filter, and the edges of a row
-    /// of vertical ones come from left to right.
-    #[test]
-    fn runs_cover_every_edge_once() {
-        for (pass, (sx, sy)) in [
-            (0, (0, 0)),
-            (1, (0, 0)),
-            (0, (1, 1)),
-            (1, (1, 1)),
-            (0, (1, 0)),
-        ] {
-            // More than `UNITS` columns.
-            let (rows, cols) = (4..35, 8..181);
-            let (dx, dy) = (1 << sx, 1 << sy);
-            let edge = |row: usize, col: usize| ((row * 7 / 16 + col / 8) % 4) as u8;
-            let mut want = std::collections::HashMap::new();
-            for row in rows.clone().step_by(dy) {
-                for col in cols.clone().step_by(dx).filter(|&col| edge(row, col) != 0) {
-                    want.insert((row, col), edge(row, col));
-                }
-            }
-            let find = |row, col, units| {
-                std::array::from_fn(|i| {
-                    if i < units {
-                        edge(row, col + i * dx)
-                    } else {
-                        0
-                    }
-                })
-            };
-            let mut last = [0; 64];
-            for_each_run(pass, rows, cols, (sx, sy), find, |row, col, units, edge| {
-                for i in 0..units {
-                    let (row, col) = if pass == 0 {
-                        (row + i * dy, col)
-                    } else {
-                        (row, col + i * dx)
-                    };
-                    assert_eq!(want.remove(&(row, col)), Some(edge), "{row}, {col}");
-                    assert!(last[row] < col);
-                    last[row] = col;
-                }
-            });
-            assert!(want.is_empty(), "pass {pass}: {want:?}");
-        }
-    }
-
     /// Two rows of transforms: the filter has the size of the smallest side.
     #[test]
     fn edges_have_the_smallest_size_of_their_sides() {
@@ -2551,17 +2645,276 @@ mod tests {
         assert_eq!(find(1, 1, 4), [2, 2, 2, 2, 1, 1, 2, 2]);
     }
 
+    /// Random numbers for the tests.
+    fn lcg(mut seed: u32) -> impl FnMut() -> u32 {
+        move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 16
+        }
+    }
+
+    /// Every edge is in exactly one group, of the largest size of its lines, and groups have
+    /// no other edges.
+    #[test]
+    fn groups_cover_every_edge_once() {
+        let mut random = lcg(7);
+        for (pass, (sx, sy)) in [
+            (0, (0, 0)),
+            (1, (0, 0)),
+            (0, (1, 1)),
+            (1, (1, 1)),
+            (0, (1, 0)),
+            (1, (1, 0)),
+        ] {
+            // More than `UNITS` columns, and rows that do not fill a group.
+            let (rows, cols) = (4..35, 8..181);
+            let (dx, dy) = (1 << sx, 1 << sy);
+            let mut want = std::collections::HashMap::new();
+            for row in rows.clone().step_by(dy) {
+                for col in cols.clone().step_by(dx) {
+                    let edge = (random() % 64) as u8;
+                    // Mostly no edge, as in pictures.
+                    let edge = if random() % 3 == 0 { edge } else { 0 };
+                    want.insert((row, col), edge);
+                }
+            }
+            let find = |row, col, units| {
+                std::array::from_fn(|i| {
+                    if i < units {
+                        want[&(row, col + i * dx)]
+                    } else {
+                        0
+                    }
+                })
+            };
+            let mut seen = std::collections::HashMap::new();
+            for_each_group(
+                pass,
+                rows.clone(),
+                cols.clone(),
+                (sx, sy),
+                find,
+                |row, col, (size, bits), edges| {
+                    assert_ne!(bits, 0);
+                    for bit in (0..64).filter(|b| bits >> b & 1 != 0) {
+                        let units: Vec<(usize, usize, u8)> = if pass == 0 {
+                            (0..4)
+                                .map(|k| (row + k * dy, col + bit * dx, edges[k][bit]))
+                                .collect()
+                        } else {
+                            (0..4)
+                                .map(|k| (row, col + (4 * bit + k) * dx, edges[0][4 * bit + k]))
+                                .collect()
+                        };
+                        assert_eq!(units.iter().map(|u| u.2 & 3).max(), Some(size));
+                        for (row, col, edge) in units {
+                            if edge & 3 != 0 {
+                                assert_eq!(want.get(&(row, col)), Some(&edge));
+                                assert!(seen.insert((row, col), edge).is_none());
+                            }
+                        }
+                    }
+                },
+            );
+            want.retain(|_, edge| *edge & 3 != 0);
+            assert_eq!(seen, want, "pass {pass}");
+        }
+    }
+
+    /// The sample filtering process (§7.14.6) on one line across an edge: `p[i]` and `q[i]`
+    /// are the samples at distance `i` of it, `taps` is the filter size: 4, 6, 8 or 14. Returns
+    /// which filter changed the line: none, narrow without or with high edge variance, or
+    /// the wide one of 6, 8 or 14 taps.
+    fn spec_line(
+        p: &mut [i32; 7],
+        q: &mut [i32; 7],
+        taps: usize,
+        lvl: i32,
+        sharpness: i32,
+        bit_depth: u32,
+    ) -> usize {
+        let shift = match sharpness {
+            0 => 0,
+            1..=4 => 1,
+            _ => 2,
+        };
+        let limit = if sharpness > 0 {
+            (lvl >> shift).clamp(1, 9 - sharpness)
+        } else {
+            (lvl >> shift).max(1)
+        };
+        let s = bit_depth - 8;
+        let blimit = (2 * (lvl + 2) + limit) << s;
+        let (limit, thresh, one) = (limit << s, (lvl >> 4) << s, 1 << s);
+        let d = |a: i32, b: i32| (a - b).abs();
+        let hev = d(p[1], p[0]) > thresh || d(q[1], q[0]) > thresh;
+        let far = match taps {
+            4 => 1,
+            6 => 2,
+            _ => 3,
+        };
+        let filter = d(p[0], q[0]) * 2 + d(p[1], q[1]) / 2 <= blimit
+            && (0..far).all(|i| d(p[i + 1], p[i]) <= limit && d(q[i + 1], q[i]) <= limit);
+        let flat = taps > 4 && (1..=far).all(|i| d(p[i], p[0]) <= one && d(q[i], q[0]) <= one);
+        let flat2 = taps == 14 && (4..7).all(|i| d(p[i], p[0]) <= one && d(q[i], q[0]) <= one);
+        if !filter {
+            return 0;
+        }
+        if !flat {
+            let half = 0x80 << s;
+            let c = |x: i32| x.clamp(-(1 << (bit_depth - 1)), (1 << (bit_depth - 1)) - 1);
+            let (ps1, ps0, qs0, qs1) = (p[1] - half, p[0] - half, q[0] - half, q[1] - half);
+            let f = if hev { c(ps1 - qs1) } else { 0 };
+            let f = c(f + 3 * (qs0 - ps0));
+            let (f1, f2) = (c(f + 4) >> 3, c(f + 3) >> 3);
+            q[0] = c(qs0 - f1) + half;
+            p[0] = c(ps0 + f2) + half;
+            if !hev {
+                let f = (f1 + 1) >> 1;
+                q[1] = c(qs1 - f) + half;
+                p[1] = c(ps1 + f) + half;
+            }
+            return 1 + usize::from(hev);
+        }
+        let (n, n2, log2) = match taps {
+            6 => (2, 1, 3),
+            14 if flat2 => (6, 1, 4),
+            _ => (3, 0, 3),
+        };
+        let f = |i: i32| {
+            if i < 0 {
+                p[(-i - 1) as usize]
+            } else {
+                q[i as usize]
+            }
+        };
+        let out: Vec<i32> = (-n..n)
+            .map(|i| {
+                let t: i32 = (-n..=n)
+                    .map(|j| f((i + j).clamp(-(n + 1), n)) * if j.abs() <= n2 { 2 } else { 1 })
+                    .sum();
+                (t + (1 << (log2 - 1))) >> log2
+            })
+            .collect();
+        for (i, v) in (-n..n).zip(out) {
+            if i < 0 {
+                p[(-i - 1) as usize] = v;
+            } else {
+                q[i as usize] = v;
+            }
+        }
+        match n {
+            2 => 3,
+            3 => 4,
+            _ => 5,
+        }
+    }
+
+    /// The taps of the filters of size `size`.
+    fn taps(size: u8, plane: usize) -> usize {
+        match (size, plane) {
+            (1, _) => 4,
+            (_, 1..) => 6,
+            (2, _) => 8,
+            _ => 14,
+        }
+    }
+
+    /// [`filter_group`] through [`group_lanes`] against [`spec_line`], on 4 units of random
+    /// sizes up to `max` and levels: returns the filters seen.
+    fn check_group<const H: usize, const L: usize, S: Sample>(
+        random: &mut impl FnMut() -> u32,
+        max: u8,
+        plane: usize,
+        bit_depth: u32,
+    ) -> [bool; 6] {
+        let sharpness = (random() % 8) as u8;
+        let table = Limits::<S>::table(sharpness, bit_depth);
+        let same = random() % 2 == 0;
+        let lvl = 1 + random() % 63;
+        let edges: [u8; 4] = std::array::from_fn(|_| {
+            let lvl = if same { lvl } else { 1 + random() % 63 };
+            (lvl << 2) as u8 | (random() % (u32::from(max) + 1)) as u8
+        });
+        // From flat sides to noise, and near the extremes, where sums saturate.
+        let top = (1 << bit_depth) - 1;
+        let noise = [1, 2, 4, 16, 256][(random() % 5) as usize] << (bit_depth - 8);
+        let base = random() % (top + 1);
+        let step = (random() % 24) << (bit_depth - 8);
+        let mut v: [Lines<S>; L] = std::array::from_fn(|i| {
+            std::array::from_fn(|_| {
+                let base = if i < H { base } else { base + step };
+                S::from_u16((base + random() % noise).min(top) as u16)
+            })
+        });
+        let before = v;
+        let mut mixed = table[0];
+        let (sizes, limits) = group_lanes(edges, &table, &mut mixed);
+        let changed = filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth);
+        let mut seen = [false; 6];
+        let mut want = before;
+        for k in 0..LINES {
+            let edge = edges[k / 4];
+            let sample = |i: usize| want.get(i).map_or(0, |v| i32::from(v[k].to_u16()));
+            let mut p = std::array::from_fn(|i| if i < H { sample(H - 1 - i) } else { 0 });
+            let mut q = std::array::from_fn(|i| sample(H + i));
+            if edge & 3 == 0 {
+                continue;
+            }
+            let lvl = i32::from(edge >> 2);
+            let tap = taps(edge & 3, plane);
+            seen[spec_line(&mut p, &mut q, tap, lvl, sharpness.into(), bit_depth)] = true;
+            for i in 0..H {
+                want[H - 1 - i][k] = S::from_u16(p[i] as u16);
+                want[H + i][k] = S::from_u16(q[i] as u16);
+            }
+        }
+        assert!(v == want, "edges {edges:?} sharpness {sharpness}");
+        assert!(changed || v == before);
+        seen
+    }
+
+    /// The filters of each size, with the sizes and levels of their lines, give the samples
+    /// of the specification.
+    #[test]
+    fn filters_match_the_specification() {
+        let mut random = lcg(1);
+        let mut seen = [false; 6];
+        for _ in 0..3000 {
+            let mut found = [
+                check_group::<2, 4, u8>(&mut random, 1, 0, 8),
+                check_group::<3, 6, u8>(&mut random, 2, 1, 8),
+                check_group::<4, 8, u8>(&mut random, 2, 0, 8),
+                check_group::<7, 14, u8>(&mut random, 3, 0, 8),
+            ]
+            .to_vec();
+            for bit_depth in [8, 10, 12] {
+                found.extend([
+                    check_group::<2, 4, u16>(&mut random, 1, 0, bit_depth),
+                    check_group::<3, 6, u16>(&mut random, 2, 2, bit_depth),
+                    check_group::<4, 8, u16>(&mut random, 2, 0, bit_depth),
+                    check_group::<7, 14, u16>(&mut random, 3, 0, bit_depth),
+                ]);
+            }
+            for found in found {
+                seen = std::array::from_fn(|i| seen[i] | found[i]);
+            }
+        }
+        assert_eq!(seen, [true; 6]);
+    }
+
     /// The largest samples do not overflow the 16 bits of the filters, up to 12 bits.
     #[test]
     fn flat_samples_do_not_change() {
         for bit_depth in [8, 10, 12] {
             let max = (1 << bit_depth) - 1;
+            let table = Limits::<u16>::table(0, bit_depth);
             for sample in [0, max] {
                 let mut v = [[sample; LINES]; 14];
-                assert!(filter_lines::<7, 14, u16>(
+                assert!(filter_group::<7, 14, u16>(
                     &mut v,
-                    LINES,
-                    Strength::new(63, 0),
+                    &table[63],
+                    &[3; LINES],
                     bit_depth
                 ));
                 assert_eq!(v, [[sample; LINES]; 14]);
@@ -2569,59 +2922,154 @@ mod tests {
         }
     }
 
-    /// The filters for 8 bits give the same samples in 16 bits.
-    #[test]
-    fn filters_of_8_bits_match_the_others() {
-        fn check<const H: usize, const L: usize>(
-            sample: &mut impl FnMut(usize) -> u8,
-        ) -> [bool; 2] {
-            let mut narrow: [[u8; LINES]; L] =
-                std::array::from_fn(|i| std::array::from_fn(|_| sample(i / H)));
-            let mut wide = narrow.map(|v| v.map(u16::from));
-            let before = narrow;
-            let (lvl, lines) = (
-                i32::from(sample(0)) & 63,
-                4 * (1 + usize::from(sample(0)) % 4),
-            );
-            let strength = Strength::new(lvl, 0);
-            let changed = filter_lines::<H, L, u8>(&mut narrow, lines, strength, 8);
-            let strength = Strength::new(lvl, 0);
-            assert_eq!(
-                changed,
-                filter_lines::<H, L, u16>(&mut wide, lines, strength, 8)
-            );
-            assert_eq!(narrow.map(|v| v.map(u16::from)), wide);
-            assert!((0..L).all(|i| narrow[i][lines..] == before[i][lines..]));
-            [changed, !changed]
-        }
-        let mut seed = 1u32;
-        let mut random = move || {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            seed >> 16
+    /// [`deblock_planes`] against the edge loop of §7.14.2 with [`spec_line`] on each line,
+    /// on pictures of random sizes, transforms, levels and samples.
+    fn check_planes<S: Sample>(round: u32, bit_depth: u32, (sub_x, sub_y): (usize, usize)) {
+        let mut random = lcg(round);
+        let (width, height) = (1 + random() as usize % 300, 1 + random() as usize % 200);
+        let (mi_cols, mi_rows) = (2 * width.div_ceil(8), 2 * height.div_ceil(8));
+        // Planes of a frame, or as narrow as those of a tile.
+        let (mi_stride, rows) = if round % 2 == 0 {
+            (mi_cols.next_multiple_of(32), mi_rows.next_multiple_of(32))
+        } else {
+            (mi_cols, mi_rows)
         };
-        let mut seen = [false; 2];
-        for round in 0..4000 {
-            // From flat sides to noise, and near the extremes, where sums saturate.
-            let noise = [1, 2, 4, 16, 256][round % 5];
-            let sides = [random(), random() % 24].map(|v| v as u8);
-            let mut sample = |side: usize| {
-                let base = if side == 0 {
-                    sides[0]
-                } else {
-                    sides[0].wrapping_add(sides[1])
+        let s = bit_depth - 8;
+        let mut planes: Vec<Plane<S>> = (0..3)
+            .map(|p| {
+                let (sx, sy) = if p > 0 { (sub_x, sub_y) } else { (0, 0) };
+                let stride = (mi_stride * 4) >> sx;
+                let len = stride * ((rows * 4) >> sy);
+                // Blocks of 8 samples a little apart, with some noise.
+                let bases: Vec<u32> = (0..len / 8 + 1).map(|_| random() % 24).collect();
+                let data = (0..len)
+                    .map(|i| {
+                        let block = (i % stride) / 8 + (i / stride / 8) * stride;
+                        let v = (100 + bases[block % bases.len()] + random() % 3) << s;
+                        S::from_u16(v as u16)
+                    })
+                    .collect();
+                Plane {
+                    data,
+                    stride,
+                    x0: 0,
+                    y0: 0,
+                }
+            })
+            .collect();
+        // One transform for each area of 16 units, the largest transform.
+        let lf_tx_sizes = [0, 1, 2].map(|p: u32| {
+            (0..mi_stride * rows)
+                .map(|i| {
+                    let area = (i % mi_stride / 16, i / mi_stride / 16);
+                    let hash = (area.0 as u32 * 7 + area.1 as u32 * 13 + p * 5 + round)
+                        .wrapping_mul(2_654_435_761);
+                    ((hash >> 16) % TX_WIDTH.len() as u32) as u8
+                })
+                .collect::<Vec<_>>()
+        });
+        let level: [u8; 4] = std::array::from_fn(|_| (random() % 64) as u8);
+        let sharpness = (random() % 8) as u8;
+        let mut want = planes.iter().map(|p| p.data.clone()).collect::<Vec<_>>();
+        let lens: Vec<usize> = want.iter().map(Vec::len).collect();
+        let threads = 1 + round as usize % 3;
+        deblock_planes(
+            &mut planes,
+            &lf_tx_sizes,
+            mi_rows,
+            mi_cols,
+            mi_stride,
+            sub_x,
+            sub_y,
+            bit_depth,
+            width,
+            height,
+            level,
+            sharpness,
+            threads,
+            None,
+        );
+        for (plane, want) in want.iter_mut().enumerate() {
+            let (sx, sy) = if plane > 0 { (sub_x, sub_y) } else { (0, 0) };
+            let (stride, len) = (planes[plane].stride, lens[plane]);
+            let sizes: Vec<u8> = lf_tx_sizes[plane]
+                .iter()
+                .map(|&tx| EDGE_SIZES[usize::from(tx)])
+                .collect();
+            for pass in 0..2 {
+                let lvl = level[if plane == 0 { pass } else { plane + 1 }];
+                if lvl == 0 {
+                    continue;
+                }
+                let edges = TransformEdges {
+                    sizes: &sizes,
+                    stride: mi_stride,
+                    first: (0, 0),
+                    sub: (sx, sy),
+                    pass,
+                    plane,
                 };
-                base.saturating_add((random() % noise) as u8)
-            };
-            for found in [
-                check::<2, 4>(&mut sample),
-                check::<3, 6>(&mut sample),
-                check::<4, 8>(&mut sample),
-                check::<7, 14>(&mut sample),
-            ] {
-                seen = [seen[0] | found[0], seen[1] | found[1]];
+                for row in (0..mi_rows.min(height.div_ceil(4))).step_by(1 << sy) {
+                    for col in (0..mi_cols.min(width.div_ceil(4))).step_by(1 << sx) {
+                        let edge = edges.find(row, col, 1, lvl & 63)[0];
+                        if edge & 3 == 0 {
+                            continue;
+                        }
+                        let (x, y) = ((col * 4) >> sx, (row * 4) >> sy);
+                        for k in 0..4 {
+                            // The sample at distance `i` of the edge, before it from -1.
+                            let at = |i: isize| -> Option<usize> {
+                                let (x, y) = if pass == 0 {
+                                    (x as isize + i, (y + k) as isize)
+                                } else {
+                                    ((x + k) as isize, y as isize + i)
+                                };
+                                (x >= 0 && (x as usize) < stride && y >= 0)
+                                    .then(|| y as usize * stride + x as usize)
+                                    .filter(|&i| i < len)
+                            };
+                            if at(0).is_none() {
+                                continue;
+                            }
+                            let get = |i: isize| at(i).map_or(0, |i| i32::from(want[i].to_u16()));
+                            let mut p = std::array::from_fn(|i| get(-1 - i as isize));
+                            let mut q = std::array::from_fn(|i| get(i as isize));
+                            spec_line(
+                                &mut p,
+                                &mut q,
+                                taps(edge & 3, plane),
+                                i32::from(lvl),
+                                sharpness.into(),
+                                bit_depth,
+                            );
+                            for i in 0..7 {
+                                if let Some(at) = at(-1 - i as isize) {
+                                    want[at] = S::from_u16(p[i] as u16);
+                                }
+                                if let Some(at) = at(i as isize) {
+                                    want[at] = S::from_u16(q[i] as u16);
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            assert!(
+                planes[plane].data == *want,
+                "round {round}, plane {plane}, {width}x{height}"
+            );
         }
-        assert_eq!(seen, [true; 2]);
+    }
+
+    /// Whole pictures are deblocked as the specification says, in each bit depth and
+    /// subsampling.
+    #[test]
+    fn planes_are_deblocked_as_the_specification_says() {
+        for round in 0..24 {
+            let sub = [(0, 0), (1, 1), (1, 0)][round as usize % 3];
+            check_planes::<u8>(round, 8, sub);
+            check_planes::<u16>(round, [10, 12][round as usize % 2], sub);
+        }
     }
 
     /// The CDEF filter process (§7.15.3) on one sample.
