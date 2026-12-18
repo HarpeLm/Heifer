@@ -1423,29 +1423,31 @@ impl Strength {
 /// How many lines that cross an edge are filtered together.
 const LINES: usize = 16;
 
+/// 16 lines that are filtered, then 16 that are not. From memory: comparing the number of each
+/// line would take 64 bits per lane.
+static ACTIVE: [bool; 2 * LINES] = {
+    let mut active = [true; 2 * LINES];
+    let mut k = LINES;
+    while k < active.len() {
+        active[k] = false;
+        k += 1;
+    }
+    active
+};
+
 /// One sample of each line.
 type Lines<S> = [S; LINES];
 
-/// All ones for the lines where a condition is true. Samples have 12 bits at most, so 16 are
-/// enough for the sums too.
-///
-/// The filters loop on the lines without any exit, since only such loops are vectorized.
-type Mask = [i16; LINES];
-
-/// All ones where `b` is true.
+/// All ones where `b` is true. The masks of the filters have the size of the samples, and their
+/// loops on the lines have no exit: only such loops are vectorized, with 16 lanes for 8 bits.
 #[inline(always)]
-fn mask(b: bool) -> i16 {
-    -i16::from(b)
+fn mask<S: Sample>(b: bool) -> S {
+    if b { !S::ZERO } else { S::ZERO }
 }
 
 #[inline(always)]
-fn distance(a: i16, b: i16) -> i16 {
-    (a - b).abs()
-}
-
-#[inline(always)]
-fn any(mask: &Mask) -> bool {
-    mask.iter().fold(0, |any, m| any | m) != 0
+fn any<S: Sample>(mask: &Lines<S>) -> bool {
+    mask.iter().fold(S::ZERO, |any, &m| any | m) != S::ZERO
 }
 
 /// Filters `units` edges of 4 lines that follow each other, the first one before `pos`: rows
@@ -1569,70 +1571,65 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
 ) -> bool {
     let (q0, p0) = (H, H - 1);
     let shift = bit_depth - 8;
-    let one = 1 << shift;
-    let (limit, blimit) = (strength.limit << shift, strength.blimit << shift);
-    let thresh = strength.thresh << shift;
+    let one = S::from_i16(1 << shift);
+    let [limit, blimit, thresh] =
+        [strength.limit, strength.blimit, strength.thresh].map(|v| S::from_i16(v << shift));
     let before = *v;
-    let at = |i: usize, k: usize| before[i][k].to_i16();
-    let (mut filtered, mut hev, mut flat) = ([0; LINES], [0; LINES], [0; LINES]);
+    let at = |i: usize, k: usize| before[i][k];
+    let active: &[bool; LINES] = ACTIVE[LINES - lines..].first_chunk().expect("16 lines");
+    let [mut filtered, mut hev, mut flat] = [[S::ZERO; LINES]; 3];
     for k in 0..LINES {
         let (vp1, vp0, vq0, vq1) = (at(p0 - 1, k), at(p0, k), at(q0, k), at(q0 + 1, k));
-        let inner = distance(vp1, vp0).max(distance(vq1, vq0));
+        let inner = vp1.abs_diff(vp0).max(vq1.abs_diff(vq0));
         // The largest distance between neighbours, then to the samples next to the edge.
         let (mut outer, mut far) = (inner, inner);
         if H >= 3 {
             let (vp2, vq2) = (at(p0 - 2, k), at(q0 + 2, k));
-            outer = outer.max(distance(vp2, vp1)).max(distance(vq2, vq1));
-            far = far.max(distance(vp2, vp0)).max(distance(vq2, vq0));
+            outer = outer.max(vp2.abs_diff(vp1)).max(vq2.abs_diff(vq1));
+            far = far.max(vp2.abs_diff(vp0)).max(vq2.abs_diff(vq0));
             if H >= 4 {
                 let (vp3, vq3) = (at(p0 - 3, k), at(q0 + 3, k));
-                outer = outer.max(distance(vp3, vp2)).max(distance(vq3, vq2));
-                far = far.max(distance(vp3, vp0)).max(distance(vq3, vq0));
+                outer = outer.max(vp3.abs_diff(vp2)).max(vq3.abs_diff(vq2));
+                far = far.max(vp3.abs_diff(vp0)).max(vq3.abs_diff(vq0));
             }
         }
-        let across = distance(vp0, vq0) * 2 + (distance(vp1, vq1) >> 1);
-        filtered[k] = mask(outer <= limit) & mask(across <= blimit);
+        // `blimit` is 193 at most for 8 bits: a saturated sum is over it.
+        let across = vp0.abs_diff(vq0);
+        let across = across
+            .saturating_add(across)
+            .saturating_add(vp1.abs_diff(vq1) >> 1);
+        filtered[k] = mask::<S>(outer <= limit) & mask(across <= blimit) & mask(active[k]);
         hev[k] = mask(inner > thresh);
         if H >= 3 {
             flat[k] = filtered[k] & mask(far <= one);
         }
     }
-    filtered[lines..].fill(0);
-    flat[lines..].fill(0);
     if !any(&filtered) {
         return false;
     }
     // The narrow filter process, where the samples are not flat.
     if filtered != flat {
-        let (lo, hi) = (-(1 << (bit_depth - 1)), (1 << (bit_depth - 1)) - 1);
-        let off = 0x80 << shift;
-        for k in 0..LINES {
-            let clamp = |v: i16| v.max(lo).min(hi);
-            let (ps1, ps0) = (at(p0 - 1, k) - off, at(p0, k) - off);
-            let (qs0, qs1) = (at(q0, k) - off, at(q0 + 1, k) - off);
-            let filter = clamp(ps1 - qs1) & hev[k];
-            let filter = clamp(filter + 3 * (qs0 - ps0)) & filtered[k];
-            let filter1 = clamp(filter + 4) >> 3;
-            let filter2 = clamp(filter + 3) >> 3;
-            v[q0][k] = S::from_i16(clamp(qs0 - filter1) + off);
-            v[p0][k] = S::from_i16(clamp(ps0 + filter2) + off);
-            let filter = ((filter1 + 1) >> 1) & !hev[k];
-            v[q0 + 1][k] = S::from_i16(clamp(qs1 - filter) + off);
-            v[p0 - 1][k] = S::from_i16(clamp(ps1 + filter) + off);
+        let near = v[p0 - 1..].first_chunk_mut().expect("H >= 2");
+        if size_of::<S>() == 1 {
+            narrow_8bit(near, &filtered, &hev);
+        } else {
+            narrow(near, &filtered, &hev, bit_depth);
         }
     }
     if !any(&flat) {
         return true;
     }
-    let mut flatter = [0; LINES];
+    let mut flatter = [S::ZERO; LINES];
     if H == 7 {
-        for k in 0..LINES {
-            let mut far = 0;
-            for i in 4..7 {
-                far = far.max(distance(at(p0 - i, k), at(p0, k)));
-                far = far.max(distance(at(q0 + i, k), at(q0, k)));
+        let mut far = [S::ZERO; LINES];
+        for i in 4..7 {
+            for (k, far) in far.iter_mut().enumerate() {
+                let p = at(p0 - i, k).abs_diff(at(p0, k));
+                *far = (*far).max(p).max(at(q0 + i, k).abs_diff(at(q0, k)));
             }
-            flatter[k] = flat[k] & mask(far <= one);
+        }
+        for k in 0..LINES {
+            flatter[k] = flat[k] & mask(far[k] <= one);
         }
     }
     if H == 3 {
@@ -1646,13 +1643,62 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
     true
 }
 
+/// The narrow filter process on the 2 samples on each side of the edge, where `filtered` is set.
+#[inline(always)]
+fn narrow<S: Sample>(v: &mut [Lines<S>; 4], filtered: &Lines<S>, hev: &Lines<S>, bit_depth: u32) {
+    let (lo, hi) = (-(1 << (bit_depth - 1)), (1 << (bit_depth - 1)) - 1);
+    let off = 1 << (bit_depth - 1);
+    for k in 0..LINES {
+        let clamp = |v: i16| v.max(lo).min(hi);
+        let signed = |v: S| v.to_i16() - off;
+        let (ps1, ps0) = (signed(v[0][k]), signed(v[1][k]));
+        let (qs0, qs1) = (signed(v[2][k]), signed(v[3][k]));
+        let (filtered, hev) = (filtered[k].to_i16(), hev[k].to_i16());
+        let filter = clamp(ps1 - qs1) & hev;
+        let filter = clamp(filter + 3 * (qs0 - ps0)) & filtered;
+        let filter1 = clamp(filter + 4) >> 3;
+        let filter2 = clamp(filter + 3) >> 3;
+        let outer = ((filter1 + 1) >> 1) & !hev;
+        v[0][k] = S::from_i16(clamp(ps1 + outer) + off);
+        v[1][k] = S::from_i16(clamp(ps0 + filter2) + off);
+        v[2][k] = S::from_i16(clamp(qs0 - filter1) + off);
+        v[3][k] = S::from_i16(clamp(qs1 - outer) + off);
+    }
+}
+
+/// [`narrow`] for samples of 8 bits, where saturating replaces `clamp`: also at each of the 3
+/// additions, which all go in the same direction.
+#[inline(always)]
+fn narrow_8bit<S: Sample>(v: &mut [Lines<S>; 4], filtered: &Lines<S>, hev: &Lines<S>) {
+    for k in 0..LINES {
+        let signed = |v: S| (v.to_u16() as u8 ^ 0x80) as i8;
+        let (ps1, ps0) = (signed(v[0][k]), signed(v[1][k]));
+        let (qs0, qs1) = (signed(v[2][k]), signed(v[3][k]));
+        let (filtered, hev) = (filtered[k].to_u16() as i8, hev[k].to_u16() as i8);
+        let step = qs0.saturating_sub(ps0);
+        let filter = (ps1.saturating_sub(qs1) & hev)
+            .saturating_add(step)
+            .saturating_add(step)
+            .saturating_add(step)
+            & filtered;
+        let filter1 = filter.saturating_add(4) >> 3;
+        let filter2 = filter.saturating_add(3) >> 3;
+        let outer = ((filter1 + 1) >> 1) & !hev;
+        let sample = |v: i8| S::from_u16(u16::from(v as u8 ^ 0x80));
+        v[0][k] = sample(ps1.saturating_add(outer));
+        v[1][k] = sample(ps0.saturating_add(filter2));
+        v[2][k] = sample(qs0.saturating_sub(filter1));
+        v[3][k] = sample(qs1.saturating_sub(outer));
+    }
+}
+
 /// The wide filter process, where `mask` is set: each sample becomes the average of the `2N + 1`
 /// around it, the nearest `2 * N2 + 1` counted twice.
 #[inline(always)]
 fn wide<const N: usize, const N2: usize, const LOG2: u32, S: Sample>(
     v: &[Lines<S>],
     out: &mut [Lines<S>],
-    mask: &Mask,
+    mask: &Lines<S>,
 ) {
     let first = v.len() / 2 - N - 1;
     let v = &v[first..][..2 * N + 2];
@@ -1662,22 +1708,26 @@ fn wide<const N: usize, const N2: usize, const LOG2: u32, S: Sample>(
     let mut sum = [0u16; LINES];
     for k in 0..LINES {
         sum[k] = N as u16 * v[0][k].to_u16();
-        for v in &v[1..N + 2] {
+    }
+    for v in &v[1..N + 2] {
+        for k in 0..LINES {
             sum[k] += v[k].to_u16();
         }
     }
     for i in 1..last {
         let (entering, leaving) = (&v[(i + 1 + N).min(last)], &v[i.saturating_sub(N)]);
         let (before, at, after) = (&v[i - 1], &v[i], &v[i + 1]);
-        let out = &mut out[i];
+        let mut average = [S::ZERO; LINES];
         for k in 0..LINES {
             let mut total = sum[k] + at[k].to_u16();
             if N2 == 1 {
                 total += before[k].to_u16() + after[k].to_u16();
             }
-            let average = ((total + (1 << (LOG2 - 1))) >> LOG2) as i16;
-            out[k] = S::from_i16((average & mask[k]) | (out[k].to_i16() & !mask[k]));
+            average[k] = S::from_u16((total + (1 << (LOG2 - 1))) >> LOG2);
             sum[k] = sum[k] + entering[k].to_u16() - leaving[k].to_u16();
+        }
+        for (out, (average, mask)) in out[i].iter_mut().zip(average.into_iter().zip(*mask)) {
+            *out = (average & mask) | (*out & !mask);
         }
     }
 }
@@ -2404,6 +2454,61 @@ mod tests {
                 assert_eq!(v, [[sample; LINES]; 14]);
             }
         }
+    }
+
+    /// The filters for 8 bits give the same samples in 16 bits.
+    #[test]
+    fn filters_of_8_bits_match_the_others() {
+        fn check<const H: usize, const L: usize>(
+            sample: &mut impl FnMut(usize) -> u8,
+        ) -> [bool; 2] {
+            let mut narrow: [[u8; LINES]; L] =
+                std::array::from_fn(|i| std::array::from_fn(|_| sample(i / H)));
+            let mut wide = narrow.map(|v| v.map(u16::from));
+            let before = narrow;
+            let (lvl, lines) = (
+                i32::from(sample(0)) & 63,
+                4 * (1 + usize::from(sample(0)) % 4),
+            );
+            let strength = Strength::new(lvl, 0);
+            let changed = filter_lines::<H, L, u8>(&mut narrow, lines, strength, 8);
+            let strength = Strength::new(lvl, 0);
+            assert_eq!(
+                changed,
+                filter_lines::<H, L, u16>(&mut wide, lines, strength, 8)
+            );
+            assert_eq!(narrow.map(|v| v.map(u16::from)), wide);
+            assert!((0..L).all(|i| narrow[i][lines..] == before[i][lines..]));
+            [changed, !changed]
+        }
+        let mut seed = 1u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 16
+        };
+        let mut seen = [false; 2];
+        for round in 0..4000 {
+            // From flat sides to noise, and near the extremes, where sums saturate.
+            let noise = [1, 2, 4, 16, 256][round % 5];
+            let sides = [random(), random() % 24].map(|v| v as u8);
+            let mut sample = |side: usize| {
+                let base = if side == 0 {
+                    sides[0]
+                } else {
+                    sides[0].wrapping_add(sides[1])
+                };
+                base.saturating_add((random() % noise) as u8)
+            };
+            for found in [
+                check::<2, 4>(&mut sample),
+                check::<3, 6>(&mut sample),
+                check::<4, 8>(&mut sample),
+                check::<7, 14>(&mut sample),
+            ] {
+                seen = [seen[0] | found[0], seen[1] | found[1]];
+            }
+        }
+        assert_eq!(seen, [true; 2]);
     }
 
     /// The CDEF filter process (§7.15.3) on one sample.
