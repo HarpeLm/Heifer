@@ -389,6 +389,10 @@ impl<S: Sample> FrameState<'_, S> {
         if uniform == Some(0) {
             return;
         }
+        let limits = match uniform {
+            Some(lvl) => GroupLimits::Uniform(&limits[lvl as usize]),
+            None => GroupLimits::PerEdge(limits),
+        };
         let is_intra = self.fh.is_intra();
         let find = |row, col, units| {
             let mut found = edges.find(row, col, units, uniform.unwrap_or(0) as u8);
@@ -981,9 +985,22 @@ impl TransformEdges<'_> {
             return [0; UNITS];
         }
         let at = ((row - self.first.0) >> sy) * self.stride + ((col - self.first.1) >> sx);
+        let max = if self.plane == 0 { 2 } else { 1 };
+        // Full runs away from the left border already have both slices. Avoid
+        // copying and padding them before the fixed-width comparison.
+        if units == UNITS && (self.pass == 1 || x != 0) {
+            let after = self.sizes[at..].first_chunk().expect("full edge row");
+            if self.pass == 0 {
+                let before = self.sizes[at - 1..].first_chunk().expect("previous column");
+                return edges_between::<0>(after, before, x as u8, max, lvl);
+            }
+            let before = self.sizes[at - self.stride..]
+                .first_chunk()
+                .expect("previous row");
+            return edges_between::<4>(after, before, y as u8, max, lvl);
+        }
         let (mut after, mut before) = ([0; UNITS], [0; UNITS]);
         after[..units].copy_from_slice(&self.sizes[at..][..units]);
-        let max = if self.plane == 0 { 2 } else { 1 };
         let mut edges = if self.pass == 0 {
             let skip = usize::from(x == 0);
             before[skip..units].copy_from_slice(&self.sizes[at + skip - 1..][..units - skip]);
@@ -1071,8 +1088,7 @@ fn for_each_group(
                 let groups: &[[u8; 4]; UNITS / 4] =
                     edges[0].as_chunks().0.try_into().expect("16 groups");
                 let largest = groups.map(|g| (g[0] & 3).max(g[1] & 3).max(g[2] & 3).max(g[3] & 3));
-                for size in 1..4 {
-                    let bits = bits_where(&largest, size);
+                for (size, bits) in groups_by_size(&largest) {
                     if bits != 0 {
                         f(row, col, (size, bits), &edges);
                     }
@@ -1091,8 +1107,7 @@ fn for_each_group(
                 *edges = find(row, col, units);
             }
             let largest = largest_sizes(&edges);
-            for size in 1..4 {
-                let bits = bits_where(&largest, size);
+            for (size, bits) in groups_by_size(&largest) {
                 if bits != 0 {
                     f(start, col, (size, bits), &edges);
                 }
@@ -1114,15 +1129,21 @@ fn largest_sizes(edges: &[Edges; 4]) -> Edges {
     largest
 }
 
-/// Bit `i` is set where `values[i]` is `value`: 8 bytes of 0 or 1 at a time, gathered into the top
-/// byte of a multiplication.
-fn bits_where<const N: usize>(values: &[u8; N], value: u8) -> u64 {
-    let mut bits = 0;
-    for (k, chunk) in values.as_chunks::<8>().0.iter().enumerate() {
-        let flags = u64::from_le_bytes(chunk.map(|v| u8::from(v == value)));
-        bits |= (flags.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * k);
+/// One mask per nonzero size (1, 2, 3). Pack the two bits of each size separately,
+/// eight bytes at a time, then combine the two masks to select groups of each size.
+fn groups_by_size<const N: usize>(sizes: &[u8; N]) -> [(u8, u64); 3] {
+    const { assert!(N <= 64 && N % 8 == 0) }
+    let (mut lo, mut hi) = (0, 0);
+    for (k, chunk) in sizes.as_chunks::<8>().0.iter().enumerate() {
+        let v = u64::from_le_bytes(*chunk);
+        let pack = |x: u64| {
+            let flags = x & 0x0101_0101_0101_0101;
+            (flags.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * k)
+        };
+        lo |= pack(v);
+        hi |= pack(v >> 1);
     }
-    bits
+    [(1, lo & !hi), (2, hi & !lo), (3, lo & hi)]
 }
 
 /// Filters the groups of one size of [`for_each_group`]: the vertical edges of the 16 lines from
@@ -1137,7 +1158,7 @@ fn deblock_groups<S: Sample>(
     plane: usize,
     (size, bits): (u8, u64),
     edges: &[Edges; 4],
-    limits: &[Limits<S>; 64],
+    limits: GroupLimits<'_, S>,
     bit_depth: u32,
 ) {
     let stride = band.stride;
@@ -1162,24 +1183,29 @@ fn deblock_groups<S: Sample>(
 #[inline(always)]
 fn group_lanes<'a, S: Sample>(
     edges: [u8; 4],
-    limits: &'a [Limits<S>; 64],
-    mixed: &'a mut Limits<S>,
+    limits: GroupLimits<'a, S>,
+    mixed: &'a mut Option<Limits<S>>,
 ) -> (&'static [u8; LINES], &'a Limits<S>) {
     let sizes = edges
         .iter()
         .rev()
         .fold(0, |c, e| c << 2 | usize::from(e & 3));
-    let lvl = edges.iter().fold(0, |lvl, e| lvl.max(e >> 2));
-    if edges.iter().all(|&e| e == 0 || e >> 2 == lvl) {
-        return (&SIZE_LANES[sizes], &limits[usize::from(lvl)]);
-    }
-    *mixed = Limits::mixed(edges, limits);
-    (&SIZE_LANES[sizes], mixed)
+    let limits = match limits {
+        GroupLimits::Uniform(limits) => limits,
+        GroupLimits::PerEdge(table) => mixed.insert(Limits::mixed(edges, table)),
+    };
+    (&SIZE_LANES[sizes], limits)
 }
 
-/// What the groups of a size share: the bits of the groups, their edges, the limits of each
-/// level and the bit depth.
-type Groups<'a, S> = (u64, &'a [Edges; 4], &'a [Limits<S>; 64], u32);
+/// When a whole pass has the same level, look up its limits just once.
+#[derive(Clone, Copy)]
+enum GroupLimits<'a, S> {
+    Uniform(&'a Limits<S>),
+    PerEdge(&'a [Limits<S>; 64]),
+}
+
+/// The bits, edges, filter limits and bit depth shared by groups of one size.
+type Groups<'a, S> = (u64, &'a [Edges; 4], GroupLimits<'a, S>, u32);
 
 /// Filters the 16 lines of the vertical edges of [`deblock_groups`]: rows are lines. `H` samples
 /// are read on each side, `L` in all. The transforms have `C / 2` columns or more on each side.
@@ -1189,7 +1215,7 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
     (row, x0, stride): (usize, usize, usize),
     (mut bits, edges, limits, bit_depth): Groups<'_, S>,
 ) {
-    let mut mixed = limits[0];
+    let mut mixed = None;
     let Some(block) = d.get_mut(row..row + LINES * stride) else {
         // At the bottom of a plane: through a copy of the rows it has.
         let rows = d.len().saturating_sub(row) / stride;
@@ -1231,10 +1257,9 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
         // smaller parts of them.
         let mut v = [[S::ZERO; LINES]; C];
         for (half, v) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let start = left + 8 * half;
             let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
-                let row = rows[k][left + 8 * half..]
-                    .first_chunk::<8>()
-                    .expect("8 samples");
+                let row = &rows[k][start..start + 8];
                 std::array::from_fn(|i| row[i % 8])
             });
             *v = transpose(&lines);
@@ -1248,15 +1273,16 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             let mut lines = [[S::ZERO; 4]; LINES];
             transpose_4(v[C / 2 - 2..].first_chunk().expect("C >= 4"), &mut lines);
             for (line, row) in lines.iter().zip(&mut rows) {
-                *row[x - 2..].first_chunk_mut().expect("4 samples") = *line;
+                row[x - 2..x + 2].copy_from_slice(line);
             }
             continue;
         }
         for (half, v) in v.as_chunks::<8>().0.iter().enumerate() {
             let mut lines = [[S::ZERO; 8]; LINES];
             transpose_back(v, &mut lines);
+            let start = left + 8 * half;
             for (line, row) in lines.iter().zip(&mut rows) {
-                *row[left + 8 * half..].first_chunk_mut().expect("8 samples") = *line;
+                row[start..start + 8].copy_from_slice(line);
             }
         }
     }
@@ -1269,7 +1295,7 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
     (row, x0, stride): (usize, usize, usize),
     (mut bits, edges, limits, bit_depth): Groups<'_, S>,
 ) {
-    let mut mixed = limits[0];
+    let mut mixed = None;
     let Some(top) = row.checked_sub(H * stride) else {
         return;
     };
@@ -1364,6 +1390,7 @@ pub fn deblock_planes<S: Sample>(
                 pass,
                 plane,
             };
+            let limits = GroupLimits::Uniform(&limits[usize::from(lvl & 63)]);
             let find = |row: usize, col: usize, units: usize| {
                 let mut found = edges.find(row, col, units, lvl & 63);
                 let Some((skips, is_inters, mi_sizes)) = inter_skip else {
@@ -1391,7 +1418,7 @@ pub fn deblock_planes<S: Sample>(
                 find,
                 |row, col, groups, edges| {
                     let (x, y) = ((col * 4) >> sx, (row * 4) >> sy);
-                    deblock_groups(band, x, y, pass, plane, groups, edges, &limits, bit_depth);
+                    deblock_groups(band, x, y, pass, plane, groups, edges, limits, bit_depth);
                 },
             );
         };
@@ -2645,6 +2672,35 @@ mod tests {
         assert_eq!(find(1, 1, 4), [2, 2, 2, 2, 1, 1, 2, 2]);
     }
 
+    /// Full runs borrow the size map. They must match the padded path, including
+    /// the transform just before the run and the last row of the map.
+    #[test]
+    fn full_edge_runs_match_short_runs() {
+        let stride = 2 * UNITS;
+        let mut random = lcg(42);
+        let sizes: Vec<_> = (0..2 * stride)
+            .map(|_| EDGE_SIZES[random() as usize % EDGE_SIZES.len()])
+            .collect();
+        for pass in 0..=1 {
+            let edges = TransformEdges {
+                sizes: &sizes,
+                stride,
+                first: (0, 0),
+                sub: (0, 0),
+                pass,
+                plane: 0,
+            };
+            for col in [0, UNITS] {
+                let whole = edges.find(1, col, UNITS, 17);
+                for i in [0, UNITS / 2] {
+                    let part = edges.find(1, col + i, UNITS / 2, 17);
+                    assert_eq!(&whole[i..i + UNITS / 2], &part[..UNITS / 2]);
+                    assert_eq!(&part[UNITS / 2..], &[0; UNITS / 2]);
+                }
+            }
+        }
+    }
+
     /// Random numbers for the tests.
     fn lcg(mut seed: u32) -> impl FnMut() -> u32 {
         move || {
@@ -2848,8 +2904,13 @@ mod tests {
             })
         });
         let before = v;
-        let mut mixed = table[0];
-        let (sizes, limits) = group_lanes(edges, &table, &mut mixed);
+        let mut mixed = None;
+        let limits = if same {
+            GroupLimits::Uniform(&table[lvl as usize])
+        } else {
+            GroupLimits::PerEdge(&table)
+        };
+        let (sizes, limits) = group_lanes(edges, limits, &mut mixed);
         let changed = filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth);
         let mut seen = [false; 6];
         let mut want = before;
