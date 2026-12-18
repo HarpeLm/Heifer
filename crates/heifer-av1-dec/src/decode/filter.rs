@@ -512,107 +512,163 @@ impl<S: Sample> FrameState<'_, S> {
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
             let first = bands[0].first / 4;
             let end = (first + (bands[0].rows() / 4)).min(self.mi_rows);
-            let mut windows: Vec<Vec<S>> = bands
-                .iter()
-                .enumerate()
-                .map(|(plane, band)| {
-                    let k = first / 16 * 4 * band.stride;
-                    let mut window = vec![S::ZERO; ((8 >> self.sub(plane).1) + 4) * band.stride];
-                    let len = window.len();
-                    // Where the next row of blocks finds the rows above it.
-                    window[len - 4 * band.stride..][..2 * band.stride]
-                        .copy_from_slice(&edges[plane][k..][..2 * band.stride]);
-                    window
-                })
-                .collect();
-            for r in (first..end).step_by(2) {
-                for (plane, (window, band)) in windows.iter_mut().zip(&bands).enumerate() {
-                    let stride = band.stride;
-                    let above = window.len() - 4 * stride;
-                    window.copy_within(above..above + 2 * stride, 0);
-                    let window = &mut window[2 * stride..];
-                    let own = &band.data[(((r - first) * 4) >> self.sub(plane).1) * stride..];
-                    let own = &own[..own.len().min(window.len())];
-                    window[..own.len()].copy_from_slice(own);
-                    let below = &edges[plane][(first / 16 * 4 + 6) * stride..][..2 * stride];
-                    let missing = window.len() - own.len();
-                    if missing == below.len() {
-                        window[own.len()..].copy_from_slice(below);
+            let mut patch = Box::new([S::ZERO; CDEF_PATCH_LEN]);
+            // The 2 columns on the left of a 64×64 block, before CDEF, per plane and row: the
+            // block before has changed them in the band.
+            let mut left = [[[S::ZERO; 2]; 64]; 3];
+            let mut left_saved = false;
+            for c0 in (0..self.mi_cols).step_by(16) {
+                let mut blocks = [(0, 0); 64];
+                let mut n = 0;
+                let idx = self.cdef_idx[(first >> 4) * stride + (c0 >> 4)];
+                if idx != -1 {
+                    for r in (first..end).step_by(2) {
+                        for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
+                            let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                                .iter()
+                                .all(|&(r, c)| self.skips[self.mi(r, c)]);
+                            if !skip {
+                                blocks[n] = (r, c);
+                                n += 1;
+                            }
+                        }
                     }
                 }
-                for c in (0..self.mi_cols).step_by(2) {
-                    let idx = self.cdef_idx[(r >> 4) * stride + (c >> 4)];
-                    if idx == -1 {
-                        continue;
-                    }
-                    let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
-                        .iter()
-                        .all(|&(r, c)| self.skips[self.mi(r, c)]);
-                    if !skip {
-                        self.cdef_block(&windows, r, c, idx as usize, &mut bands);
-                    }
+                let cdef = self.fh.cdef;
+                let strengths = |i: usize| {
+                    [cdef.y_pri_strength[i], cdef.y_sec_strength[i]]
+                        .into_iter()
+                        .chain([cdef.uv_pri_strength[i], cdef.uv_sec_strength[i]])
+                };
+                if n == 0 || strengths(idx as usize).all(|s| s == 0) {
+                    // Nothing changes: the band keeps the samples left of the next block.
+                    left_saved = false;
+                    continue;
                 }
+                let blocks = &blocks[..n];
+                let mut dirs = [(0, 0); 64];
+                for (plane, band) in bands.iter_mut().enumerate() {
+                    self.cdef_patch(
+                        &mut patch,
+                        &edges[plane],
+                        band,
+                        plane,
+                        c0,
+                        &mut left[plane],
+                        left_saved,
+                    );
+                    self.cdef_blocks(&patch, band, plane, c0, idx as usize, blocks, &mut dirs);
+                }
+                left_saved = true;
             }
         });
         self.planes = planes;
     }
 
-    /// The CDEF block process (§7.15.1), after the copy, into `bands`. The rows of `src` start 2
-    /// above the block.
-    fn cdef_block(
+    /// Copies into `patch` the 64×64 block of `band` that starts at column `c0` (in 4×4 units of
+    /// luma) with the 2 samples around it, as they were before CDEF: the rows above and below the
+    /// band come from `edges`, and the 2 columns on the left from `left` where `left_saved`.
+    /// `left` then gets the block's own 2 last columns.
+    #[allow(clippy::too_many_arguments)] // A block of a band, its edges and its left columns.
+    fn cdef_patch(
         &self,
-        src: &[Vec<S>],
-        r: usize,
-        c: usize,
-        idx: usize,
-        bands: &mut [Band<'_, S>],
+        patch: &mut [S; CDEF_PATCH_LEN],
+        edges: &[S],
+        band: &Band<'_, S>,
+        plane: usize,
+        c0: usize,
+        left: &mut [[S; 2]; 64],
+        left_saved: bool,
     ) {
-        let cdef = self.fh.cdef;
-        let coeff_shift = self.bit_depth - 8;
-        // Only the primary taps follow the direction.
-        let (y_dir, var) = if cdef.y_pri_strength[idx] == 0 && cdef.uv_pri_strength[idx] == 0 {
-            (0, 0)
-        } else {
-            let stride = bands[0].stride;
-            cdef_direction(&src[0][2 * stride + c * 4..], stride, coeff_shift)
-        };
-        let pri = i32::from(cdef.y_pri_strength[idx]) << coeff_shift;
-        let sec = i32::from(cdef.y_sec_strength[idx]) << coeff_shift;
-        let dir = if pri == 0 { 0 } else { y_dir };
-        let var_str = if var >> 6 != 0 {
-            (var >> 6).ilog2().min(12) as i32
-        } else {
-            0
-        };
-        let pri = if var != 0 {
-            (pri * (4 + var_str) + 8) >> 4
-        } else {
-            0
-        };
-        let damping = u32::from(cdef.damping) + coeff_shift;
-        self.cdef_filter(&src[0], &mut bands[0], 0, r, c, [pri, sec], damping, dir);
-        if self.num_planes == 1 {
-            return;
+        let (sx, sy) = self.sub(plane);
+        let stride = band.stride;
+        let max_x = (self.mi_cols * 4) >> sx;
+        let x_sb = (c0 * 4) >> sx;
+        let w = (64 >> sx).min(max_x - x_sb);
+        let h = (64 >> sy).min(band.rows());
+        let (x_lo, x_hi) = (x_sb.saturating_sub(2), (x_sb + w + 2).min(max_x));
+        let k = (band.first << sy) / 64 * 4;
+        let above = edges[k * stride..].chunks(stride).take(2);
+        let own = band.data.chunks(stride).take(h);
+        let below = edges[(k + 6) * stride..].chunks(stride).take(2);
+        let rows = patch.chunks_exact_mut(CDEF_PATCH);
+        for (to, row) in rows.zip(above.chain(own).chain(below)) {
+            to[x_lo + 2 - x_sb..][..x_hi - x_lo].copy_from_slice(&row[x_lo..x_hi]);
         }
-        let pri = i32::from(cdef.uv_pri_strength[idx]) << coeff_shift;
-        let sec = i32::from(cdef.uv_sec_strength[idx]) << coeff_shift;
-        let dir = if pri == 0 {
-            0
-        } else {
-            CDEF_UV_DIR[self.sub_x][self.sub_y][y_dir]
-        };
-        for (plane, band) in bands.iter_mut().enumerate().skip(1) {
-            self.cdef_filter(&src[plane], band, plane, r, c, [pri, sec], damping - 1, dir);
+        let rows = patch[2 * CDEF_PATCH..].chunks_exact_mut(CDEF_PATCH).take(h);
+        if left_saved {
+            for (row, left) in rows.zip(&*left) {
+                row[..2].copy_from_slice(left);
+            }
+        }
+        let rows = patch[2 * CDEF_PATCH..].chunks_exact(CDEF_PATCH).take(h);
+        for (row, left) in rows.zip(left.iter_mut()) {
+            left.copy_from_slice(&row[w..w + 2]);
         }
     }
 
-    /// The CDEF filter process (§7.15.3).
-    #[allow(clippy::too_many_arguments)]
-    fn cdef_filter(
+    /// The CDEF block process (§7.15.1) on `blocks` of one plane of a 64×64 block, from its
+    /// `patch` into `band`. The luma plane finds the directions, kept in `dirs` for the others.
+    #[allow(clippy::too_many_arguments)] // The blocks of a plane, from a patch to a band.
+    fn cdef_blocks(
         &self,
-        src: &[S],
+        patch: &[S; CDEF_PATCH_LEN],
         band: &mut Band<'_, S>,
         plane: usize,
+        c0: usize,
+        idx: usize,
+        blocks: &[(usize, usize)],
+        dirs: &mut [(usize, i32); 64],
+    ) {
+        let cdef = self.fh.cdef;
+        let coeff_shift = self.bit_depth - 8;
+        let damping = u32::from(cdef.damping) + coeff_shift;
+        let first = (band.first << self.sub(plane).1) / 4;
+        for (&(r, c), dir) in blocks.iter().zip(dirs.iter_mut()) {
+            if plane == 0 {
+                // Only the primary taps follow the direction.
+                *dir = if cdef.y_pri_strength[idx] == 0 && cdef.uv_pri_strength[idx] == 0 {
+                    (0, 0)
+                } else {
+                    let at = ((r - first) * 4 + 2) * CDEF_PATCH + (c - c0) * 4 + 2;
+                    cdef_direction(&patch[at..], CDEF_PATCH, coeff_shift)
+                };
+                let (y_dir, var) = *dir;
+                let pri = i32::from(cdef.y_pri_strength[idx]) << coeff_shift;
+                let sec = i32::from(cdef.y_sec_strength[idx]) << coeff_shift;
+                let dir = if pri == 0 { 0 } else { y_dir };
+                let var_str = if var >> 6 != 0 {
+                    (var >> 6).ilog2().min(12) as i32
+                } else {
+                    0
+                };
+                let pri = if var != 0 {
+                    (pri * (4 + var_str) + 8) >> 4
+                } else {
+                    0
+                };
+                self.cdef_filter(patch, band, plane, c0, r, c, [pri, sec], damping, dir);
+            } else {
+                let pri = i32::from(cdef.uv_pri_strength[idx]) << coeff_shift;
+                let sec = i32::from(cdef.uv_sec_strength[idx]) << coeff_shift;
+                let dir = if pri == 0 {
+                    0
+                } else {
+                    CDEF_UV_DIR[self.sub_x][self.sub_y][dir.0]
+                };
+                self.cdef_filter(patch, band, plane, c0, r, c, [pri, sec], damping - 1, dir);
+            }
+        }
+    }
+
+    /// The CDEF filter process (§7.15.3), from the `patch` of the 64×64 block at column `c0`.
+    #[allow(clippy::too_many_arguments)] // A block of a patch, its taps and its band.
+    fn cdef_filter(
+        &self,
+        patch: &[S; CDEF_PATCH_LEN],
+        band: &mut Band<'_, S>,
+        plane: usize,
+        c0: usize,
         r: usize,
         c: usize,
         [pri, sec]: [i32; 2],
@@ -629,6 +685,9 @@ impl<S: Sample> FrameState<'_, S> {
         let (w, h) = (8 >> sx, 8 >> sy);
         let (mi_rows, mi_cols) = (self.mi_rows, self.mi_cols);
         let stride = band.stride;
+        // Where sample (x, y) is in the patch.
+        let x_sb = (c0 * 4) >> sx;
+        let at = |x: usize, y: usize| (y + 2 - band.first) * CDEF_PATCH + x + 2 - x_sb;
         // The taps reach 2 samples around the block. cdef_get_at() finds those of the frame's 4×4
         // units: where some are outside, the block is copied with UNAVAILABLE in their place.
         let (max_y, max_x) = ((mi_rows * 4) >> sy, (mi_cols * 4) >> sx);
@@ -650,26 +709,25 @@ impl<S: Sample> FrameState<'_, S> {
             adj: adj(sec),
             weights: CDEF_SEC_TAPS,
         };
+        let start = at(x0, y0);
         let out = &mut band.data[(y0 - band.first) * stride + x0..];
         if x0 >= 2 && y0 >= 2 && x0 + w + 2 <= max_x && y0 + h + 2 <= max_y {
-            dispatch_cdef_rows(
-                w,
-                src,
-                2 * stride + x0,
-                stride,
-                dir,
-                [&pri, &sec],
-                out,
-                stride,
-                h,
-            );
+            let rows = match (w, pri.strength != 0, sec.strength != 0) {
+                (8, true, true) => cdef_patch_rows::<8, true, true, S>,
+                (8, true, _) => cdef_patch_rows::<8, true, false, S>,
+                (8, ..) => cdef_patch_rows::<8, false, true, S>,
+                (_, true, true) => cdef_patch_rows::<4, true, true, S>,
+                (_, true, _) => cdef_patch_rows::<4, true, false, S>,
+                _ => cdef_patch_rows::<4, false, true, S>,
+            };
+            rows(patch, start, dir, [&pri, &sec], out, stride, h);
         } else {
             let mut buf = [UNAVAILABLE as u16; CDEF_BUF * CDEF_BUF];
             let (x_lo, x_hi) = (x0.max(2) - 2, (x0 + w + 2).min(max_x));
             for y in y0.max(2) - 2..(y0 + h + 2).min(max_y) {
                 let to = (y + 2 - y0) * CDEF_BUF + x_lo + 2 - x0;
-                let row = &src[(y + 2 - y0) * stride..];
-                for (d, &s) in buf[to..][..x_hi - x_lo].iter_mut().zip(&row[x_lo..x_hi]) {
+                let row = &patch[at(x_lo, y)..][..x_hi - x_lo];
+                for (d, &s) in buf[to..][..x_hi - x_lo].iter_mut().zip(row) {
                     *d = s.to_u16();
                 }
             }
@@ -1607,16 +1665,15 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
     if !any(&filtered) {
         return false;
     }
-    // The narrow filter process, where the samples are not flat.
-    if filtered != flat {
-        let near = v[p0 - 1..].first_chunk_mut().expect("H >= 2");
-        if size_of::<S>() == 1 {
-            narrow_8bit(near, &filtered, &hev);
-        } else {
-            narrow(near, &filtered, &hev, bit_depth);
-        }
+    // The narrow filter process on every filtered line, without a branch: the wide filters
+    // below read `before` and overwrite all the samples it changed on the flat lines.
+    let near = v[p0 - 1..].first_chunk_mut().expect("H >= 2");
+    if size_of::<S>() == 1 {
+        narrow_8bit(near, &filtered, &hev);
+    } else {
+        narrow(near, &filtered, &hev, bit_depth);
     }
-    if !any(&flat) {
+    if H == 2 {
         return true;
     }
     let mut flatter = [S::ZERO; LINES];
@@ -1634,7 +1691,7 @@ fn filter_lines<const H: usize, const L: usize, S: Sample>(
     }
     if H == 3 {
         wide::<2, 1, 3, S>(&before, v, &flat);
-    } else if flatter != flat {
+    } else {
         wide::<3, 0, 3, S>(&before, v, &flat);
     }
     if any(&flatter) {
@@ -1763,6 +1820,12 @@ fn dispatch_cdef_rows<F: Sample, S: Sample>(
 
 /// Samples that CDEF filters at once: 2 rows of 8, or 4 of 4.
 const CDEF_LANES: usize = 16;
+/// Row length of the patch of a 64×64 block for CDEF, with the 2 samples on each side.
+const CDEF_PATCH: usize = 72;
+/// Above the last index of a patch: 68 rows of 72.
+const CDEF_PATCH_MASK: usize = 8191;
+/// Length of a patch, with the lanes read past the mask.
+const CDEF_PATCH_LEN: usize = CDEF_PATCH_MASK + 1 + CDEF_LANES;
 
 /// Filters the `h` rows of `W` samples of a CDEF block that starts at `start`, [`CDEF_LANES`]
 /// samples at a time so that the loops vectorize. The primary taps follow `dir`.
@@ -1777,20 +1840,68 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
     stride: usize,
     h: usize,
 ) {
-    // The shift, at most 6 for samples of 8 bits, does not need its check in the loop.
-    let in_range = |adj: u32| adj & (8 * size_of::<F>() as u32 - 1);
-    let [pri, sec] = taps.map(|t| (F::from_u16(t.strength), in_range(t.adj), t.weights));
-    // The block and the 2 samples around it, in rows of 16: every index below is in range, which
-    // the mask shows to the compiler.
+    // The block and the 2 samples around it, in rows of 16.
     let mut block = [F::ZERO; 256 + CDEF_LANES];
     let rows = from[start - 2 * from_stride - 2..].chunks(from_stride);
     for (to, row) in block.chunks_exact_mut(16).zip(rows).take(h + 4) {
         to[..W].copy_from_slice(&row[..W]);
         to[W..W + 4].copy_from_slice(&row[W..W + 4]);
     }
+    cdef_block_rows::<W, 16, 255, { 256 + CDEF_LANES }, PRI, SEC, F, S>(
+        &block,
+        2 * 16 + 2,
+        dir,
+        taps,
+        out,
+        stride,
+        h,
+    );
+}
+
+/// [`cdef_rows`] on the patch of a 64×64 block, without a copy.
+#[allow(clippy::too_many_arguments)] // A block in two images.
+fn cdef_patch_rows<const W: usize, const PRI: bool, const SEC: bool, S: Sample>(
+    patch: &[S; CDEF_PATCH_LEN],
+    start: usize,
+    dir: usize,
+    taps: [&CdefTaps; 2],
+    out: &mut [S],
+    stride: usize,
+    h: usize,
+) {
+    cdef_block_rows::<W, CDEF_PATCH, CDEF_PATCH_MASK, CDEF_PATCH_LEN, PRI, SEC, S, S>(
+        patch, start, dir, taps, out, stride, h,
+    );
+}
+
+/// The filter of [`cdef_rows`] on `block`, rows `STRIDE` apart, the block starting at `start`:
+/// every index is in range, which `MASK` shows to the compiler.
+#[allow(clippy::too_many_arguments)] // A block in two images.
+#[inline(always)]
+fn cdef_block_rows<
+    const W: usize,
+    const STRIDE: usize,
+    const MASK: usize,
+    const LEN: usize,
+    const PRI: bool,
+    const SEC: bool,
+    F: Sample,
+    S: Sample,
+>(
+    block: &[F; LEN],
+    start: usize,
+    dir: usize,
+    taps: [&CdefTaps; 2],
+    out: &mut [S],
+    stride: usize,
+    h: usize,
+) {
+    // The shift, at most 6 for samples of 8 bits, does not need its check in the loop.
+    let in_range = |adj: u32| adj & (8 * size_of::<F>() as u32 - 1);
+    let [pri, sec] = taps.map(|t| (F::from_u16(t.strength), in_range(t.adj), t.weights));
     let offset = |d: usize, k: usize| {
         let [oy, ox] = CDEF_DIRECTIONS[d & 7][k];
-        oy * 16 + ox
+        oy * STRIDE as isize + ox
     };
     let offsets = [0, 1].map(|k| [offset(dir, k), offset(dir + 6, k), offset(dir + 2, k)]);
     let rows = CDEF_LANES / W;
@@ -1798,8 +1909,10 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
         let load = |off: isize| {
             let mut lanes = [F::ZERO; CDEF_LANES];
             for (k, lanes) in lanes.as_chunks_mut::<W>().0.iter_mut().enumerate() {
-                let at = (2 * 16 + 2 + (i + k) * 16).wrapping_add_signed(off);
-                *lanes = *block[at & 255..].first_chunk().expect("a row of the block");
+                let at = (start + (i + k) * STRIDE).wrapping_add_signed(off);
+                *lanes = *block[at & MASK..]
+                    .first_chunk()
+                    .expect("a row of the block");
             }
             lanes
         };
@@ -2573,11 +2686,32 @@ mod tests {
             let mut edges = samples;
             edges[..2 * CDEF_BUF].fill(UNAVAILABLE as u16);
             let start = 2 * CDEF_BUF + 2;
+            // The same samples in the last rows and columns of the patch of a 64×64 block.
+            let mut patch = Box::new([0u16; CDEF_PATCH_LEN]);
+            let corner = (68 - CDEF_BUF) * CDEF_PATCH + CDEF_PATCH - CDEF_BUF;
+            for (to, row) in patch[corner..]
+                .chunks_mut(CDEF_PATCH)
+                .zip(samples.chunks(CDEF_BUF))
+            {
+                to[..CDEF_BUF].copy_from_slice(row);
+            }
             for (w, h) in [(8, 8), (4, 8), (4, 4), (8, 4)] {
                 let taps = [&pri, &sec];
                 let (mut wide_out, mut edge_out) = ([0u16; 64], [0u16; 64]);
                 let (f, n) = (dir, CDEF_BUF);
                 dispatch_cdef_rows(w, &samples, start, n, f, taps, &mut wide_out, 8, h);
+                let mut patch_out = [0u16; 64];
+                let rows = match (w, pri.strength != 0, sec.strength != 0) {
+                    (8, true, true) => cdef_patch_rows::<8, true, true, u16>,
+                    (8, true, _) => cdef_patch_rows::<8, true, false, u16>,
+                    (8, ..) => cdef_patch_rows::<8, false, true, u16>,
+                    (_, true, true) => cdef_patch_rows::<4, true, true, u16>,
+                    (_, true, _) => cdef_patch_rows::<4, true, false, u16>,
+                    _ => cdef_patch_rows::<4, false, true, u16>,
+                };
+                let at = corner + 2 * CDEF_PATCH + 2;
+                rows(&patch, at, f, taps, &mut patch_out, 8, h);
+                assert_eq!(patch_out, wide_out);
                 dispatch_cdef_rows(w, &edges, start, n, f, taps, &mut edge_out, 8, h);
                 let mut narrow_out = [0u8; 64];
                 if shift == 0 {
