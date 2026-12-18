@@ -1,7 +1,7 @@
 //! Inputs that once crashed, hung or exhausted memory in the `container`, `decode`, `gain_map`,
-//! `info` and `preview` fuzz targets go through the same calls, without a panic. Before this
-//! test they only seeded fuzzing, so a regression did not fail CI. (`hevc` and `parallel` have
-//! their own.)
+//! `info`, `parallel` and `preview` fuzz targets go through the same calls, without a panic.
+//! Before this test they only seeded fuzzing, so a regression did not fail CI. (`hevc` has its
+//! own.)
 
 use heifer_isobmff::{HeifFile, track};
 use std::io::Cursor;
@@ -75,6 +75,15 @@ fn info_regressions_do_not_panic() {
         let _ = heifer::read_info(&data);
         let _ = heifer::read_info_reader(Cursor::new(&data));
         let _ = heifer::decode_reader_rgba8(Cursor::new(&data), &options);
+    }
+}
+
+#[test]
+fn parallel_regressions_decode_the_same_on_several_threads() {
+    for data in inputs("parallel") {
+        let decode =
+            |threads| heifer::decode_with_options(&data, &options().with_max_threads(threads)).ok();
+        assert!(decode(1) == decode(4), "parallel decoding differs");
     }
 }
 
