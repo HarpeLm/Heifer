@@ -1264,17 +1264,21 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             });
             *v = transpose(&lines);
         }
-        let filtered = v[C / 2 - H..].first_chunk_mut::<L>().expect("C >= L");
-        if !filter_group::<H, L, S>(filtered, limits, sizes, bit_depth) {
+        if H < 4 {
+            // Keep only the columns the filter reads. For short filters this
+            // lets the compiler omit the unused columns of the transpose.
+            let mut active: [Lines<S>; L] = std::array::from_fn(|i| v[C / 2 - H + i]);
+            if filter_group::<H, L, S>(&mut active, limits, sizes, bit_depth) {
+                let mut lines = [[S::ZERO; 4]; LINES];
+                transpose_4(active[H - 2..].first_chunk().expect("H >= 2"), &mut lines);
+                for (line, row) in lines.iter().zip(&mut rows) {
+                    row[x - 2..x + 2].copy_from_slice(line);
+                }
+            }
             continue;
         }
-        if H < 4 {
-            // Only 2 samples change on each side.
-            let mut lines = [[S::ZERO; 4]; LINES];
-            transpose_4(v[C / 2 - 2..].first_chunk().expect("C >= 4"), &mut lines);
-            for (line, row) in lines.iter().zip(&mut rows) {
-                row[x - 2..x + 2].copy_from_slice(line);
-            }
+        let filtered = v[C / 2 - H..].first_chunk_mut::<L>().expect("C >= L");
+        if !filter_group::<H, L, S>(filtered, limits, sizes, bit_depth) {
             continue;
         }
         for (half, v) in v.as_chunks::<8>().0.iter().enumerate() {
@@ -1303,7 +1307,7 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
         return;
     };
     let mut rows = block.chunks_exact_mut(stride);
-    let mut rows: [&mut [S]; L] = std::array::from_fn(|_| rows.next().expect("L rows"));
+    let rows: [&mut [S]; L] = std::array::from_fn(|_| rows.next().expect("L rows"));
     // The samples that the filters change: 2 on each side, 3 for size 8, 6 for size 16.
     let changed = match H {
         7 => 6,
@@ -1317,26 +1321,26 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
         let group = *edges[0][4 * g..].first_chunk().expect("4 edges");
         let (sizes, limits) = group_lanes(group, limits, &mut mixed);
         let mut v = [[S::ZERO; LINES]; L];
-        // The rows have the same length: their bounds are checked once. Where they are long
-        // enough, the samples past the lines with an edge are written back as they were. The
-        // planes of a frame with several tiles can be as narrow as the picture: 4 samples.
-        let lines = stride.saturating_sub(x).min(LINES);
-        let whole = lines == LINES;
-        for (v, row) in v.iter_mut().zip(&rows) {
-            if whole {
-                *v = *row[x..].first_chunk().expect("16 samples");
-            } else {
-                v[..lines].copy_from_slice(&row[x..][..lines]);
+        // Keep the width check outside the row loops so full groups use fixed-size
+        // loads and stores. The last group can have as few as four samples.
+        if x + LINES <= stride {
+            for (v, row) in v.iter_mut().zip(&rows) {
+                v.copy_from_slice(&row[x..x + LINES]);
             }
-        }
-        if !filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
-            continue;
-        }
-        for (v, row) in v.iter().zip(&mut rows).take(H + changed).skip(H - changed) {
-            if whole {
-                *row[x..].first_chunk_mut().expect("16 samples") = *v;
-            } else {
-                row[x..][..lines].copy_from_slice(&v[..lines]);
+            if filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
+                for j in H - changed..H + changed {
+                    rows[j][x..x + LINES].copy_from_slice(&v[j]);
+                }
+            }
+        } else {
+            let lines = stride - x;
+            for (v, row) in v.iter_mut().zip(&rows) {
+                v[..lines].copy_from_slice(&row[x..]);
+            }
+            if filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
+                for j in H - changed..H + changed {
+                    rows[j][x..].copy_from_slice(&v[j][..lines]);
+                }
             }
         }
     }
@@ -1792,6 +1796,15 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
     sizes: &[u8; LINES],
     bit_depth: u32,
 ) -> bool {
+    // Neither filter changes a line that is constant across the edge. For the
+    // 6- and 14-tap filters, check the endpoints before the inner samples.
+    if size_of::<S>() == 1
+        && (H == 3 || H == 7)
+        && v[0] == v[L - 1]
+        && v[1..L - 1].iter().all(|row| *row == v[0])
+    {
+        return false;
+    }
     let (q0, p0) = (H, H - 1);
     let one = S::from_u16(1 << (bit_depth - 8));
     let before = *v;
@@ -2962,6 +2975,27 @@ mod tests {
             }
         }
         assert_eq!(seen, [true; 6]);
+    }
+
+    #[test]
+    fn constant_lines_need_no_filtering() {
+        fn check<const H: usize, const L: usize>(size: u8) {
+            let limits = Limits::<u8>::table(0, 8);
+            let line = std::array::from_fn(|k| (17 * k) as u8);
+            let mut v = [line; L];
+            let sizes = [size; LINES];
+            assert!(!filter_group::<H, L, u8>(&mut v, &limits[63], &sizes, 8));
+            assert_eq!(v, [line; L]);
+
+            // Equal endpoints alone do not suffice. One nonconstant line must
+            // still be filtered, even if the other 15 lines stay unchanged.
+            v[H][0] = 4;
+            let before = v;
+            assert!(filter_group::<H, L, u8>(&mut v, &limits[63], &sizes, 8));
+            assert_ne!(v, before);
+        }
+        check::<3, 6>(2);
+        check::<7, 14>(3);
     }
 
     /// The largest samples do not overflow the 16 bits of the filters, up to 12 bits.
