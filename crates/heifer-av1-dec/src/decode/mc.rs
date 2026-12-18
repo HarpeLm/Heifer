@@ -394,8 +394,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     } else {
                         b.avail_u_chroma
                     },
-                    have_above_right: flags[sr][sc + n4w + 1],
-                    have_below_left: flags[sr + n4h + 1][sc],
+                    have_above_right: flags[sr] >> (sc + n4w + 1) & 1 != 0,
+                    have_below_left: flags[sr + n4h + 1] & 1 << sc != 0,
                     // II_DC_PRED, II_V_PRED, II_H_PRED, II_SMOOTH_PRED.
                     mode: [DC_PRED, 1, 2, SMOOTH_PRED][usize::from(b.interintra_mode)],
                     angle_delta: 0,
