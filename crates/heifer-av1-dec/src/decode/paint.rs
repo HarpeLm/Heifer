@@ -266,6 +266,19 @@ impl Painter {
             dc = round2(dc * 2896, 12);
             let dc = round2(dc, 4) as i32;
             let out = &mut planes[plane];
+            if bd == 8 {
+                // `dc` has at most 12 bits: 16-bit lanes are enough.
+                let start = out.idx(x, y);
+                let row = [dc as i16; 64];
+                transform::add_rows_8bit(
+                    &mut out.data[start..],
+                    out.stride,
+                    log2w,
+                    &[0; 64][..h],
+                    &row,
+                );
+                return;
+            }
             for i in 0..h {
                 let start = out.idx(x, y + i);
                 for px in out.data[start..][..w].chunks_exact_mut(4) {
@@ -348,5 +361,74 @@ pub(super) fn palette<'a, S: Sample>(
         for (px, &index) in out.data[start..][..w].iter_mut().zip(row) {
             *px = S::from_i32(i32::from(colors[usize::from(index)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 8-bit DC-only residual against the 10-bit one, whose `dc` is the same and whose sums
+    /// are clamped to 1023 instead of 255.
+    #[test]
+    fn dc_only_8bit_matches_the_wide_sums() {
+        let mut seed = 3u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        let mut cases = 0;
+        for tx in 0..TX_WIDTH_LOG2.len() {
+            let (w, h) = (1usize << TX_WIDTH_LOG2[tx], 1usize << TX_HEIGHT_LOG2[tx]);
+            for round in 0..16 {
+                let coef = match round {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => 0,
+                    _ => random(65536) as i16,
+                };
+                let stride = 64 + 8;
+                let samples: Vec<u8> = (0..stride * (h + 1)).map(|_| random(256) as u8).collect();
+                let r = Residual {
+                    plane: 0,
+                    x: 3,
+                    y: 1,
+                    tx: tx as u8,
+                    tx_type: 0,
+                    lossless: false,
+                    eob: 1,
+                    rows: 1,
+                    cols: 1,
+                    count: 1,
+                };
+                let mut narrow = Painter::new(8, (0, 0));
+                narrow.coefs_8bit[0] = coef;
+                let mut planes = vec![Plane {
+                    data: samples.clone(),
+                    stride,
+                    x0: 0,
+                    y0: 0,
+                }];
+                narrow.residual(&mut planes, &r);
+                let mut wide = Painter::new(10, (0, 0));
+                wide.dequant[0] = i32::from(coef);
+                let mut wide_planes = vec![Plane {
+                    data: samples.iter().map(|&v| u16::from(v)).collect(),
+                    stride,
+                    x0: 0,
+                    y0: 0,
+                }];
+                wide.residual(&mut wide_planes, &r);
+                let want: Vec<u8> = wide_planes[0]
+                    .data
+                    .iter()
+                    .map(|&v| v.min(255) as u8)
+                    .collect();
+                assert_eq!(planes[0].data, want, "{w}x{h} {coef}");
+                assert_eq!(narrow.coefs_8bit[0], 0);
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 16 * TX_WIDTH_LOG2.len());
     }
 }
