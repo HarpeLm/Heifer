@@ -322,17 +322,20 @@ fn decode_coded(
     max_pixels: u64,
 ) -> Result<RefFrame, Error> {
     if frame.sequence.color.bit_depth == 8 {
-        decode_coded_typed::<u8>(frame, slots, threads, max_pixels)
+        decode_coded_typed::<u8>(frame, slots, threads, max_pixels, true)
     } else {
-        decode_coded_typed::<u16>(frame, slots, threads, max_pixels)
+        decode_coded_typed::<u16>(frame, slots, threads, max_pixels, true)
     }
 }
 
+/// `lag_filters`: on one thread, filter the rows of superblocks behind the decoding when the frame
+/// allows it (`decode_lagged()`), rather than the whole frame at the end.
 fn decode_coded_typed<S: Sample>(
     frame: &CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
     threads: usize,
     max_pixels: u64,
+    lag_filters: bool,
 ) -> Result<RefFrame, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
@@ -388,6 +391,18 @@ fn decode_coded_typed<S: Sample>(
     } else {
         1
     }));
+    // read_tile_group() gives every tile in raster order, which decode_lagged() relies on.
+    let cols = fh.tile_info.cols as usize;
+    let raster = cols > 0
+        && frame.tiles.len() == cols * fh.tile_info.rows as usize
+        && (frame.tiles.iter().enumerate())
+            .all(|(i, t)| t.row as usize == i / cols && t.col as usize == i % cols);
+    // shortcut: only intra frames decoded on one thread filter behind the rows; inter frames, a
+    // helper thread and the threaded tiles keep the whole-frame filters (frames with block copies
+    // have none), upgrade when sequences or decoding on several threads are measured to need
+    // warm filters too.
+    let lagged = lag_filters && threads == 1 && fh.is_intra() && !fh.allow_intrabc && raster;
+    let mut filtered = false;
     if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
         let mut tile_jobs: Vec<_> = frame.tiles.iter().zip(&mut results).collect();
@@ -430,6 +445,9 @@ fn decode_coded_typed<S: Sample>(
         }
         f.allocate_planes();
         f.merge_planes(&tile_planes, threads);
+    } else if let Some(mut lag) = lagged.then(|| f.lagged_filters()).flatten() {
+        saved = decode_lagged(&mut f, frame, &mut lag, keep)?;
+        filtered = true;
     } else {
         for (num, tile) in frame.tiles.iter().enumerate() {
             let cdfs = TileDecoder::new(&mut f, tile)?.decode(&spare)?;
@@ -441,8 +459,58 @@ fn decode_coded_typed<S: Sample>(
     if let Some(cdfs) = saved {
         f.cdfs = cdfs; // frame_end_update_cdf()
     }
-    f.apply_filters(threads);
+    if !filtered {
+        f.apply_filters(threads);
+    }
     Ok(f.into_ref_frame())
+}
+
+/// Decodes the tiles of a frame one row of superblocks at a time across each row of tiles, and
+/// filters the rows behind (`filter_decoded()`), while their samples are still in the caches.
+/// Returns the CDFs kept at the end of the tile that `keep` picks out.
+fn decode_lagged<'h, S: Sample>(
+    f: &mut FrameState<'h, S>,
+    frame: &CodedFrame<'h>,
+    lag: &mut filter::LaggedFilters<S>,
+    keep: impl Fn(usize) -> bool,
+) -> Result<Option<Box<Cdfs>>, Error> {
+    let (seq, fh) = (f.seq, f.fh);
+    let info = &fh.tile_info;
+    let cols = info.cols as usize;
+    let sb4 = if seq.use_128x128_superblock { 32 } else { 16 };
+    let mut saved = None;
+    for (row, tiles) in frame.tiles.chunks(cols).enumerate() {
+        // Each tile of the row keeps a decoder of its own, on a state with no units, into which
+        // it swaps the state of the frame while it decodes a row.
+        let mut shells: Vec<_> = tiles
+            .iter()
+            .map(|_| FrameState::with_area(seq, fh, f.cdfs.clone(), 0..0, 0..0, false))
+            .collect();
+        let mut decoders = shells
+            .iter_mut()
+            .zip(tiles)
+            .map(|(shell, tile)| TileDecoder::new(shell, tile))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = info.mi_row_starts[row] as usize..info.mi_row_starts[row + 1] as usize;
+        for r in rows.step_by(sb4) {
+            for decoder in &mut decoders {
+                std::mem::swap(decoder.f, f);
+                let result = decoder.decode_row(r, sb4);
+                std::mem::swap(decoder.f, f);
+                result?;
+            }
+            f.filter_decoded(lag, r + sb4);
+        }
+        for (col, decoder) in decoders.into_iter().enumerate() {
+            let cdfs = decoder.finish()?;
+            if keep(row * cols + col) {
+                saved = Some(cdfs);
+            }
+        }
+    }
+    // The last row of superblocks has flushed the filters already, unless there are no tiles.
+    f.filter_decoded(lag, f.mi_rows);
+    Ok(saved)
 }
 
 /// Copies `rows` × `cols` of `src` to `dst`, each given as (stride, first row, first column).
@@ -1365,6 +1433,11 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             }
             result
         })?;
+        self.finish()
+    }
+
+    /// The exit process of the symbol decoder; returns the tile's final CDFs.
+    fn finish(self) -> Result<Box<Cdfs>, Error> {
         self.sd.finish()?;
         Ok(self.cdf)
     }
@@ -3508,6 +3581,52 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Decodes the intra frame of a stream of `tests/streams` on one thread, with the filters
+    /// behind the rows of superblocks and with the filters on the whole frame at the end.
+    fn lagged_and_whole_frame(name: &str) -> (Box<FrameHeader>, NativePicture, NativePicture) {
+        let path = format!("{}/tests/streams/{name}.obu", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(path).unwrap();
+        let frames = crate::frames(&data, &[]).unwrap();
+        assert_eq!(frames.len(), 1, "{name}");
+        let frame = &frames[0];
+        let decode = |lag| {
+            let slots = Default::default();
+            let frame = if frame.sequence.color.bit_depth == 8 {
+                decode_coded_typed::<u8>(frame, &slots, 1, DEFAULT_MAX_PIXELS, lag)
+            } else {
+                decode_coded_typed::<u16>(frame, &slots, 1, DEFAULT_MAX_PIXELS, lag)
+            };
+            frame.unwrap().picture
+        };
+        (Box::new(frame.header.clone()), decode(true), decode(false))
+    }
+
+    /// Streams of several rows and columns of tiles, made with libaom (`--tile-columns=1
+    /// --tile-rows=1 --enable-restoration=0 --cpu-used=6 --crf=44`, `--sb-size=64` on a 328×452
+    /// 4:2:0 picture, `--sb-size=128` on a 300×580 4:4:4 10-bit one): the filters run behind
+    /// the rows across the tiles and tile rows, and leave the samples of the whole-frame filters.
+    #[test]
+    fn filters_behind_the_rows_match_the_whole_frame() {
+        for name in ["lagged_tiles", "lagged_tiles_sb128"] {
+            let (fh, lagged, whole) = lagged_and_whole_frame(name);
+            let lf = &fh.loop_filter;
+            assert!(
+                fh.tile_info.cols > 1 && fh.tile_info.rows > 1,
+                "{name}: tiles"
+            );
+            assert!(lf.level[0] != 0 && lf.level[2] != 0, "{name}: deblocked");
+            assert!(fh.cdef.y_pri_strength[0] != 0, "{name}: CDEF");
+            let lr = fh.restoration.types;
+            assert!(lr.iter().all(|&t| t == RestorationType::None), "{name}");
+            assert!(lagged == whole, "{name}: the pictures differ");
+        }
+        // Without filters, and with loop restoration, which keeps the whole-frame filters.
+        for name in ["tiles_sb128", "filters_tiles"] {
+            let (_, lagged, whole) = lagged_and_whole_frame(name);
+            assert!(lagged == whole, "{name}: the pictures differ");
         }
     }
 
