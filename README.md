@@ -140,7 +140,7 @@ truncated files return errors, never panics.
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `av1` | 922 | 25 | 947 |
+| `av1` | 922 | 26 | 948 |
 | `hevc` | 868 | 0 | 868 |
 | `decode` | 867 | 0 | 867 |
 | `container` | 864 | 0 | 864 |
