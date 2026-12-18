@@ -1508,7 +1508,8 @@ fn filter_horizontal<const H: usize, const L: usize, S: Sample>(
         let d = &mut d[pos + first - H * stride..];
         let mut v = [[S::default(); LINES]; L];
         // Where the rows are long enough, the samples past `lines` are written back as they were.
-        let whole = d.len() >= (L - 1) * stride + LINES;
+        // The planes of a frame with several tiles can be as narrow as the picture: 4 samples.
+        let whole = stride >= LINES && d.len() >= (L - 1) * stride + LINES;
         for (v, row) in v.iter_mut().zip(d.chunks(stride)) {
             if whole {
                 *v = *row.first_chunk().expect("16 samples");
