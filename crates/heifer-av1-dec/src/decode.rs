@@ -597,8 +597,15 @@ impl<'h, S: Sample> FrameState<'h, S> {
             usize::from(seq.color.subsampling_y),
         );
         let planes = if alloc_planes {
+            // Without inter prediction, what is written at once has 64 samples at most: a narrower
+            // plane often has the stride of the picture, which picture() then does not copy.
+            let stride = if fh.is_intra() && !fh.allow_intrabc {
+                area_cols.len().next_multiple_of(16)
+            } else {
+                mi_stride
+            };
             alloc_area_planes(
-                num_planes, sub_x, sub_y, mi_stride, rows, &area_rows, &area_cols,
+                num_planes, sub_x, sub_y, stride, rows, &area_rows, &area_cols,
             )
         } else {
             Vec::new()
@@ -1040,7 +1047,6 @@ struct Block {
     left_ref: [i8; 2],
     above_ref: [i8; 2],
     skip_mode: bool,
-    stack: MvStack,
     ref_mv_idx: usize,
     interp_filter: [u8; 2],
     motion_mode: u8,
@@ -1056,7 +1062,6 @@ struct Block {
     /// `NumSamples`, `NumSamplesScanned` and `CandList` of the find warp samples process.
     num_samples: usize,
     num_samples_scanned: usize,
-    cand_list: [[i32; 4]; 8],
     /// `LocalWarpParams` when `LocalValid`.
     local_warp: Option<[i32; 6]>,
     max_luma_w: usize,
@@ -1104,6 +1109,8 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     /// `BlockDecoded`, offset by one so that index 0 is the spec's -1.
     block_decoded: [[[bool; 34]; 34]; 3],
     b: Block,
+    stack: MvStack,
+    cand_list: [[i32; 4]; 8],
     /// Coefficient levels, `LEVEL_STRIDE` per row, all 0 between transform blocks.
     levels: Box<[u8; LEVEL_STRIDE * 36]>,
     paint: Painter,
@@ -1277,6 +1284,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             left_coefs: std::array::from_fn(|_| vec![0; left]),
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
+            stack: MvStack::default(),
+            cand_list: Default::default(),
             levels: Box::new([0; LEVEL_STRIDE * 36]),
             paint: Painter::new(f.bit_depth, (f.sub_x, f.sub_y)),
             queue: None,
@@ -3008,10 +3017,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let dq = self.dequantizer(plane, tx, tx_type);
             let narrow = self.paint.narrow_coefs(self.b.lossless);
             let bhl = u32::from(TX_HEIGHT_LOG2[tx].min(5));
-            let mut sd = self.sd.clone();
             let cdf = &mut *self.cdf;
-            let mut reader = LevelReader {
-                sd: &mut sd,
+            let reader = LevelReader {
+                sd: self.sd.clone(),
                 base: &mut cdf.coeff_base[tx_ctx][ptype],
                 br: &mut cdf.coeff_br[tx_ctx.min(3)][ptype],
                 levels: &mut self.levels,
@@ -3021,12 +3029,13 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let eob_cdf = &mut cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx];
             let nonzero = &mut *self.nonzero;
             let scan = &scan[..eob];
-            count = match class {
+            let mut sd;
+            (count, sd) = match class {
                 TX_CLASS_2D => reader.read::<TX_CLASS_2D>(scan, eob_cdf, nonzero),
                 TX_CLASS_HORIZ => reader.read::<TX_CLASS_HORIZ>(scan, eob_cdf, nonzero),
                 _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
-            }
-            .min(1024);
+            };
+            count = count.min(1024);
             // Signs and the rest of the levels, in scan order.
             for &pos in nonzero[..count].iter().rev() {
                 let pos = usize::from(pos);
@@ -3283,7 +3292,7 @@ const LEVEL_MASK: u32 = 63;
 
 /// Reads the levels of a transform block, up to 15 (§5.11.39).
 struct LevelReader<'a, 'h> {
-    sd: &'a mut SymbolDecoder<'h>,
+    sd: SymbolDecoder<'h>,
     base: &'a mut [Cdf4; 42],
     br: &'a mut [Cdf4; 21],
     levels: &'a mut [u8; LEVEL_STRIDE * 36],
@@ -3291,18 +3300,18 @@ struct LevelReader<'a, 'h> {
     bwl: u32,
 }
 
-impl LevelReader<'_, '_> {
+impl<'h> LevelReader<'_, 'h> {
     /// Returns how many positions are not 0; `nonzero` lists them, from the last of the scan.
     fn read<const CLASS: usize>(
-        &mut self,
+        self,
         scan: &[u16],
         eob_cdf: &mut [u16; 4],
         nonzero: &mut [u16; 1024],
-    ) -> usize {
+    ) -> (usize, SymbolDecoder<'h>) {
         let Some((&eob_pos, rest)) = scan.split_last() else {
-            return 0;
+            return (0, self.sd);
         };
-        let mut sd = self.sd.clone();
+        let mut sd = self.sd;
         let col_mask = (1usize << self.bwl) - 1;
         let mut count;
 
@@ -3399,8 +3408,7 @@ impl LevelReader<'_, '_> {
             nonzero[count & 1023] = pos;
             count += usize::from(level != 0);
         }
-        *self.sd = sd;
-        count
+        (count, sd)
     }
 }
 
