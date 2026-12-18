@@ -149,6 +149,61 @@ impl<S: Sample> FrameState<'_, S> {
         }
     }
 
+    /// The filters of `apply_filters()` run behind the decoding, band after band of 64 rows while
+    /// the samples are still in the caches, if this frame allows it (see `filter_decoded()`).
+    pub(super) fn lagged_filters(&self) -> Option<LaggedFilters<S>> {
+        let fh = self.fh;
+        // shortcut: loop restoration (which reads deblocked rows around stripes 8 rows above the
+        // bands) and superres (which upscales whole rows after CDEF) keep the whole-frame filters,
+        // upgrade when photos that use them matter, with restoration one more band behind.
+        if fh.upscaled_width != fh.frame_width || self.lr_units.iter().any(|u| !u.is_empty()) {
+            return None;
+        }
+        let lf = &fh.loop_filter;
+        // read_cdef() leaves every cdef_idx at -1 otherwise.
+        let cdef = self.seq.enable_cdef && !fh.coded_lossless && !fh.allow_intrabc;
+        Some(LaggedFilters {
+            deblock: lf.level[0] != 0 || lf.level[1] != 0,
+            edges: if cdef { self.cdef_edges() } else { Vec::new() },
+            cdef,
+            deblocked: 0,
+            cdef_done: 0,
+        })
+    }
+
+    /// Filters what the rows of 4×4 units before `decoded` allow, all of them once `decoded`
+    /// reaches `mi_rows`. Intra prediction of the next row of superblocks reads the last row of
+    /// samples decoded as it is, so the bands that hold it wait; a band is deblocked once the
+    /// band after it is decoded, which also lets it filter its first edges, reaching into the
+    /// band above. CDEF reads 2 deblocked rows around a band, which are final once the band after
+    /// it is deblocked: it runs one band behind, on samples saved before it changes them.
+    pub(super) fn filter_decoded(&mut self, lag: &mut LaggedFilters<S>, decoded: usize) {
+        let bands = self.band_starts().len();
+        let ready = if decoded >= self.mi_rows {
+            bands
+        } else {
+            // The bands of 16 units that end before the last row decoded.
+            (decoded / 16).saturating_sub(1).min(bands)
+        };
+        if ready <= lag.deblocked {
+            return;
+        }
+        if lag.deblock {
+            self.deblock_bands(lag.deblocked..ready, 1);
+        }
+        if lag.cdef {
+            for band in lag.deblocked.max(1)..ready {
+                self.save_cdef_edge(&mut lag.edges, band);
+            }
+            let cdef_ready = if ready == bands { bands } else { ready - 1 };
+            if cdef_ready > lag.cdef_done {
+                self.cdef_bands(&lag.edges, lag.cdef_done..cdef_ready, 1);
+                lag.cdef_done = cdef_ready;
+            }
+        }
+        lag.deblocked = ready;
+    }
+
     /// §7.16 horizontal super-resolution upscaling (`upscale()`).
     fn upscale_planes(&self, src: &[Plane<S>], threads: usize) -> Vec<Plane<S>> {
         let max_sample = (1i32 << self.bit_depth) - 1;
@@ -236,6 +291,14 @@ impl<S: Sample> FrameState<'_, S> {
     /// transforms do not cross a 64-row band: only the edges on the first row of a band reach into
     /// the band above, and they are filtered once the bands are.
     fn deblock(&mut self, threads: usize) {
+        let bands = self.band_starts().len();
+        self.deblock_bands(0..bands, threads);
+    }
+
+    /// Deblocks the bands `range` (indices in `band_starts()`), as `deblock()` does: the bands
+    /// before must be deblocked already, and the samples of every band, and its last row of 4×4
+    /// units, must be final.
+    fn deblock_bands(&mut self, range: std::ops::Range<usize>, threads: usize) {
         let starts = self.band_starts();
         let mut planes = std::mem::take(&mut self.planes);
         // Without per-block deltas (intra frames only use the one of INTRA_FRAME), every block has
@@ -265,25 +328,33 @@ impl<S: Sample> FrameState<'_, S> {
                 }
             };
         let filtered = |plane: usize| plane == 0 || self.fh.loop_filter.level[1 + plane] != 0;
-        run(self.bands(&mut planes, &starts), threads, |mut bands| {
-            for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
-                let sy = self.sub(plane).1;
-                let first = (band.first << sy) / 4;
-                let end = (((band.first + band.rows()) << sy) / 4).min(self.mi_rows);
-                run_edges(plane, 0, band, first..end);
-                let skip = if first > 0 { 1 << sy } else { 0 };
-                run_edges(plane, 1, band, first + skip..end);
-            }
-        });
-        let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
-        run(self.bands(&mut planes, &around), 1, |mut bands| {
-            for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
-                let row = ((band.first << self.sub(plane).1) + 32) / 4;
-                if band.first > 0 && row < self.mi_rows {
-                    run_edges(plane, 1, band, row..row + 1);
+        run(
+            only(self.bands(&mut planes, &starts), &range),
+            threads,
+            |mut bands| {
+                for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
+                    let sy = self.sub(plane).1;
+                    let first = (band.first << sy) / 4;
+                    let end = (((band.first + band.rows()) << sy) / 4).min(self.mi_rows);
+                    run_edges(plane, 0, band, first..end);
+                    let skip = if first > 0 { 1 << sy } else { 0 };
+                    run_edges(plane, 1, band, first + skip..end);
                 }
-            }
-        });
+            },
+        );
+        let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
+        run(
+            only(self.bands(&mut planes, &around), &range),
+            1,
+            |mut bands| {
+                for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
+                    let row = ((band.first << self.sub(plane).1) + 32) / 4;
+                    if band.first > 0 && row < self.mi_rows {
+                        run_edges(plane, 1, band, row..row + 1);
+                    }
+                }
+            },
+        );
         self.planes = planes;
     }
 
@@ -491,78 +562,86 @@ impl<S: Sample> FrameState<'_, S> {
     /// bands are saved first, so bands are independent; inside a band, a window of one row of
     /// blocks keeps the samples that the filter overwrites.
     fn cdef(&mut self, threads: usize) {
+        let mut edges = self.cdef_edges();
+        let bands = self.band_starts().len();
+        for band in 1..bands {
+            self.save_cdef_edge(&mut edges, band);
+        }
+        self.cdef_bands(&edges, 0..bands, threads);
+    }
+
+    /// Room for the deblocked rows around the bands that CDEF reads, per plane: for every band,
+    /// the 2 rows before it and its first 2 rows, zeros until `save_cdef_edge()` fills them.
+    fn cdef_edges(&self) -> Vec<Vec<S>> {
+        let bands = self.band_starts().len();
+        let planes = self.planes.iter();
+        planes
+            .map(|p| vec![S::ZERO; (bands + 1) * 4 * p.stride])
+            .collect()
+    }
+
+    /// Saves in `edges` the 2 rows before `band` (not the first) and its first 2 rows, once they
+    /// are deblocked and before CDEF changes them.
+    fn save_cdef_edge(&self, edges: &mut [Vec<S>], band: usize) {
+        let start = self.band_starts()[band];
+        for (plane, (p, edges)) in self.planes.iter().zip(edges).enumerate() {
+            let edge = &mut edges[band * 4 * p.stride..(band + 1) * 4 * p.stride];
+            let from = ((start >> self.sub(plane).1) - 2) * p.stride;
+            let rows = &p.data[from..p.data.len().min(from + edge.len())];
+            edge[..rows.len()].copy_from_slice(rows);
+        }
+    }
+
+    /// CDEF on the bands `range`, given the `edges` saved around them.
+    fn cdef_bands(&mut self, edges: &[Vec<S>], range: std::ops::Range<usize>, threads: usize) {
         let starts = self.band_starts();
         let mut planes = std::mem::take(&mut self.planes);
         let stride = self.mi_stride / 16;
-        // For every band, the 2 rows before it and its first 2 rows (zeros where there are none).
-        let edges: Vec<Vec<S>> = planes
-            .iter()
-            .enumerate()
-            .map(|(plane, p)| {
-                let mut edges = vec![S::ZERO; (starts.len() + 1) * 4 * p.stride];
-                for (edge, &start) in edges.chunks_exact_mut(4 * p.stride).zip(&starts).skip(1) {
-                    let from = ((start >> self.sub(plane).1) - 2) * p.stride;
-                    let rows = &p.data[from..p.data.len().min(from + edge.len())];
-                    edge[..rows.len()].copy_from_slice(rows);
-                }
-                edges
-            })
-            .collect();
-        run(self.bands(&mut planes, &starts), threads, |mut bands| {
-            let first = bands[0].first / 4;
-            let end = (first + (bands[0].rows() / 4)).min(self.mi_rows);
-            let mut patch = Box::new([S::ZERO; CDEF_PATCH_LEN]);
-            // The 2 columns on the left of a 64×64 block, before CDEF, per plane and row: the
-            // block before has changed them in the band.
-            let mut left = [[[S::ZERO; 2]; 64]; 3];
-            let mut left_saved = [false; 3];
-            for c0 in (0..self.mi_cols).step_by(16) {
-                let mut blocks = [(0, 0); 64];
-                let mut n = 0;
-                let idx = self.cdef_idx[(first >> 4) * stride + (c0 >> 4)];
-                if idx != -1 {
-                    for r in (first..end).step_by(2) {
-                        for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
-                            let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
-                                .iter()
-                                .all(|&(r, c)| self.skips[self.mi(r, c)]);
-                            if !skip {
-                                blocks[n] = (r, c);
-                                n += 1;
+        run(
+            only(self.bands(&mut planes, &starts), &range),
+            threads,
+            |mut bands| {
+                let first = bands[0].first / 4;
+                let end = (first + (bands[0].rows() / 4)).min(self.mi_rows);
+                let mut patch = Box::new([S::ZERO; CDEF_PATCH_LEN]);
+                // The 2 columns on the left of a 64×64 block, before CDEF, per plane and row: the
+                // block before has changed them in the band.
+                let mut left = [[[S::ZERO; 2]; 64]; 3];
+                let mut left_saved = [false; 3];
+                for c0 in (0..self.mi_cols).step_by(16) {
+                    let mut blocks = [(0, 0); 64];
+                    let mut n = 0;
+                    let idx = self.cdef_idx[(first >> 4) * stride + (c0 >> 4)];
+                    if idx != -1 {
+                        for r in (first..end).step_by(2) {
+                            for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
+                                let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                                    .iter()
+                                    .all(|&(r, c)| self.skips[self.mi(r, c)]);
+                                if !skip {
+                                    blocks[n] = (r, c);
+                                    n += 1;
+                                }
                             }
                         }
                     }
-                }
-                let cdef = self.fh.cdef;
-                if n == 0 {
-                    // Nothing changes: the band keeps the samples left of the next block.
-                    left_saved = [false; 3];
-                    continue;
-                }
-                let idx = idx as usize;
-                let y_active = cdef.y_pri_strength[idx] != 0 || cdef.y_sec_strength[idx] != 0;
-                let uv_active = cdef.uv_pri_strength[idx] != 0 || cdef.uv_sec_strength[idx] != 0;
-                if !y_active && !uv_active {
-                    left_saved = [false; 3];
-                    continue;
-                }
-                let blocks = &blocks[..n];
-                let mut dirs = [(0, 0); 64];
-                if y_active {
-                    self.cdef_patch(
-                        &mut patch,
-                        &edges[0],
-                        &bands[0],
-                        0,
-                        c0,
-                        &mut left[0],
-                        left_saved[0],
-                    );
-                    self.cdef_blocks(&patch, &mut bands[0], 0, c0, idx, blocks, &mut dirs);
-                    left_saved[0] = true;
-                } else {
-                    if cdef.uv_pri_strength[idx] != 0 {
-                        // Luma is not modified, but chroma primary taps still need luma directions.
+                    let cdef = self.fh.cdef;
+                    if n == 0 {
+                        // Nothing changes: the band keeps the samples left of the next block.
+                        left_saved = [false; 3];
+                        continue;
+                    }
+                    let idx = idx as usize;
+                    let y_active = cdef.y_pri_strength[idx] != 0 || cdef.y_sec_strength[idx] != 0;
+                    let uv_active =
+                        cdef.uv_pri_strength[idx] != 0 || cdef.uv_sec_strength[idx] != 0;
+                    if !y_active && !uv_active {
+                        left_saved = [false; 3];
+                        continue;
+                    }
+                    let blocks = &blocks[..n];
+                    let mut dirs = [(0, 0); 64];
+                    if y_active {
                         self.cdef_patch(
                             &mut patch,
                             &edges[0],
@@ -572,37 +651,52 @@ impl<S: Sample> FrameState<'_, S> {
                             &mut left[0],
                             left_saved[0],
                         );
-                        cdef_directions_patch(
-                            &patch,
-                            first,
-                            c0,
-                            blocks,
-                            &mut dirs,
-                            self.bit_depth - 8,
-                        );
+                        self.cdef_blocks(&patch, &mut bands[0], 0, c0, idx, blocks, &mut dirs);
+                        left_saved[0] = true;
+                    } else {
+                        if cdef.uv_pri_strength[idx] != 0 {
+                            // Luma is not modified, but chroma primary taps still need luma directions.
+                            self.cdef_patch(
+                                &mut patch,
+                                &edges[0],
+                                &bands[0],
+                                0,
+                                c0,
+                                &mut left[0],
+                                left_saved[0],
+                            );
+                            cdef_directions_patch(
+                                &patch,
+                                first,
+                                c0,
+                                blocks,
+                                &mut dirs,
+                                self.bit_depth - 8,
+                            );
+                        }
+                        left_saved[0] = false;
                     }
-                    left_saved[0] = false;
-                }
-                if uv_active {
-                    for (plane, band) in bands.iter_mut().enumerate().skip(1) {
-                        self.cdef_patch(
-                            &mut patch,
-                            &edges[plane],
-                            band,
-                            plane,
-                            c0,
-                            &mut left[plane],
-                            left_saved[plane],
-                        );
-                        self.cdef_blocks(&patch, band, plane, c0, idx, blocks, &mut dirs);
-                        left_saved[plane] = true;
+                    if uv_active {
+                        for (plane, band) in bands.iter_mut().enumerate().skip(1) {
+                            self.cdef_patch(
+                                &mut patch,
+                                &edges[plane],
+                                band,
+                                plane,
+                                c0,
+                                &mut left[plane],
+                                left_saved[plane],
+                            );
+                            self.cdef_blocks(&patch, band, plane, c0, idx, blocks, &mut dirs);
+                            left_saved[plane] = true;
+                        }
+                    } else {
+                        left_saved[1] = false;
+                        left_saved[2] = false;
                     }
-                } else {
-                    left_saved[1] = false;
-                    left_saved[2] = false;
                 }
-            }
-        });
+            },
+        );
         self.planes = planes;
     }
 
@@ -1022,6 +1116,19 @@ impl<S: Sample> FrameState<'_, S> {
     }
 }
 
+/// How far the filters that run behind the decoding of a frame have got (`filter_decoded()`).
+pub(super) struct LaggedFilters<S: Sample> {
+    /// The frame is deblocked.
+    deblock: bool,
+    /// The frame may use CDEF.
+    cdef: bool,
+    /// Bands deblocked, then bands filtered by CDEF too.
+    deblocked: usize,
+    cdef_done: usize,
+    /// `cdef_edges()`, saved as the bands are deblocked.
+    edges: Vec<Vec<S>>,
+}
+
 /// Units `deblock_inside()` leaves at the sides of a tile: the largest transform.
 const TILE_MARGIN: usize = 16;
 
@@ -1077,6 +1184,14 @@ fn make_plane_bands<'a, S: Sample>(
         .collect();
     cuts.iter()
         .map(|_| per_plane.iter_mut().filter_map(Iterator::next).collect())
+        .collect()
+}
+
+/// The bands of `all` (one entry per band) in `range`.
+fn only<T>(all: Vec<T>, range: &std::ops::Range<usize>) -> Vec<T> {
+    all.into_iter()
+        .skip(range.start)
+        .take(range.len())
         .collect()
 }
 
