@@ -1804,54 +1804,107 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
     }
 }
 
-/// The CDEF direction process (§7.15.2): `yDir` and `var`.
+/// The CDEF direction process (§7.15.2): `yDir` and `var`. One direction at a time, its partial
+/// sums split in two halves of 8 lanes, so that they stay in registers.
 fn cdef_direction<S: Sample>(data: &[S], stride: usize, coeff_shift: u32) -> (usize, i32) {
+    type Half = [i16; 8];
+    // Adds `v` to the sums from `at` on, the first 8 in `lo` and the others in `hi`.
     #[inline(always)]
-    fn add<const N: usize>(sums: &mut [i16; 16], at: usize, v: [i16; N]) {
-        for (s, v) in sums[at..][..N].iter_mut().zip(v) {
-            *s += v;
+    fn add<const N: usize>(lo: &mut Half, hi: &mut Half, at: usize, v: [i16; N]) {
+        for k in 0..8 {
+            if k >= at && k < at + N {
+                lo[k] += v[k - at];
+            }
+            if k + 8 < at + N {
+                hi[k] += v[k + 8 - at];
+            }
         }
     }
-    let px: [[i16; 8]; 8] = std::array::from_fn(|i| {
-        let row: &[S; 8] = data[i * stride..][..8].try_into().unwrap();
-        row.map(|v| (v.to_i16() >> coeff_shift) - 128)
-    });
-    let mut partial = [[0i16; 16]; 8];
-    for (i, row) in px.iter().enumerate() {
-        let reversed: [i16; 8] = std::array::from_fn(|j| row[7 - j]);
-        let pairs: [i16; 4] = std::array::from_fn(|j| row[2 * j] + row[2 * j + 1]);
-        add(&mut partial[0], i, *row);
-        add(&mut partial[1], i, pairs);
-        partial[2][i] = pairs.iter().sum();
-        add(&mut partial[3], i, [pairs[3], pairs[2], pairs[1], pairs[0]]);
-        add(&mut partial[4], i, reversed);
-        add(&mut partial[5], 3 - i / 2, *row);
-        add(&mut partial[6], 0, *row);
-        add(&mut partial[7], i / 2, *row);
+    // The cost of sums whose weights are symmetric: sum `k` and the one `last - k` share `w[k]`.
+    #[inline(always)]
+    fn cost(lo: &Half, hi: &Half, last: usize, w: [i32; 8]) -> i32 {
+        let mut sum = 0;
+        for k in 0..8 {
+            let b = if last - k >= 8 { hi[last - k - 8] } else { 0 };
+            let a = i32::from(lo[k]);
+            sum += (a * a + i32::from(b) * i32::from(b)) * w[k];
+        }
+        sum
     }
-    // DIV_TABLE, by how many samples each sum holds.
-    const DIAGONAL: [i32; 16] = [
-        840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0,
+    // The straight directions: 8 sums of 8 samples.
+    let straight = |sums: &Half| {
+        sums.iter()
+            .map(|&s| i32::from(s) * i32::from(s))
+            .sum::<i32>()
+            * 105
+    };
+    // DIV_TABLE, by how many samples each sum holds; the middle sums have no mirror.
+    const DIAGONAL: [i32; 8] = [840, 420, 280, 210, 168, 140, 120, 105];
+    const SLANTED: [i32; 8] = [420, 210, 140, 105, 105, 105, 105, 105];
+    let mut px = [[0i16; 8]; 8];
+    for (i, row) in px.iter_mut().enumerate() {
+        let from: &[S; 8] = data[i * stride..].first_chunk().expect("8 samples");
+        for j in 0..8 {
+            row[j] = (from[j].to_i16() >> coeff_shift) - 128;
+        }
+    }
+    let sum2 = |a: &Half, b: &Half| -> Half { std::array::from_fn(|j| a[j] + b[j]) };
+    let rows2 = [
+        sum2(&px[0], &px[1]),
+        sum2(&px[2], &px[3]),
+        sum2(&px[4], &px[5]),
+        sum2(&px[6], &px[7]),
     ];
-    const SLANTED: [i32; 16] = [
-        420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0,
-    ];
-    const STRAIGHT: [i32; 16] = [
-        105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let cost: [i32; 8] = std::array::from_fn(|d| {
-        let weights = [&DIAGONAL, &SLANTED, &STRAIGHT, &SLANTED][d % 4];
-        let sums = partial[d].iter().zip(weights);
-        sums.map(|(&s, w)| i32::from(s) * i32::from(s) * w).sum()
-    });
+    let pairs: [[i16; 4]; 8] =
+        std::array::from_fn(|i| std::array::from_fn(|j| px[i][2 * j] + px[i][2 * j + 1]));
+    let mut cost_of = [0i32; 8];
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, row) in px.iter().enumerate() {
+        add(&mut lo, &mut hi, i, *row);
+    }
+    cost_of[0] = cost(&lo, &hi, 14, DIAGONAL);
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, p) in pairs.iter().enumerate() {
+        add(&mut lo, &mut hi, i, *p);
+    }
+    cost_of[1] = cost(&lo, &hi, 10, SLANTED);
+    let row_sums: Half = std::array::from_fn(|i| pairs[i].iter().sum());
+    cost_of[2] = straight(&row_sums);
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, p) in pairs.iter().enumerate() {
+        add(&mut lo, &mut hi, i, [p[3], p[2], p[1], p[0]]);
+    }
+    cost_of[3] = cost(&lo, &hi, 10, SLANTED);
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, row) in px.iter().enumerate() {
+        add(
+            &mut lo,
+            &mut hi,
+            i,
+            std::array::from_fn::<i16, 8, _>(|j| row[7 - j]),
+        );
+    }
+    cost_of[4] = cost(&lo, &hi, 14, DIAGONAL);
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, r) in rows2.iter().enumerate() {
+        add(&mut lo, &mut hi, 3 - i, *r);
+    }
+    cost_of[5] = cost(&lo, &hi, 10, SLANTED);
+    let columns = sum2(&sum2(&rows2[0], &rows2[1]), &sum2(&rows2[2], &rows2[3]));
+    cost_of[6] = straight(&columns);
+    let (mut lo, mut hi) = ([0; 8], [0; 8]);
+    for (i, r) in rows2.iter().enumerate() {
+        add(&mut lo, &mut hi, i, *r);
+    }
+    cost_of[7] = cost(&lo, &hi, 10, SLANTED);
     let (mut best_cost, mut y_dir) = (0, 0);
-    for (i, &c) in cost.iter().enumerate() {
+    for (i, &c) in cost_of.iter().enumerate() {
         if c > best_cost {
             best_cost = c;
             y_dir = i;
         }
     }
-    (y_dir, (best_cost - cost[(y_dir + 4) & 7]) >> 10)
+    (y_dir, (best_cost - cost_of[(y_dir + 4) & 7]) >> 10)
 }
 
 /// What the get source sample process (§7.17.6) reads from, for one stripe.
@@ -2185,6 +2238,84 @@ fn box_filter<S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cdef_direction()` against the loops of §7.15.2, on random, flat and checkerboard blocks
+    /// of 8, 10 and 12 bits.
+    #[test]
+    fn cdef_direction_matches_the_spec() {
+        const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
+        let spec = |data: &[u16], stride: usize, shift: u32| {
+            let mut partial = [[0i32; 15]; 8];
+            for i in 0..8 {
+                for j in 0..8 {
+                    let x = i32::from(data[i * stride + j] >> shift) - 128;
+                    partial[0][i + j] += x;
+                    partial[1][i + j / 2] += x;
+                    partial[2][i] += x;
+                    partial[3][3 + i - j / 2] += x;
+                    partial[4][7 + i - j] += x;
+                    partial[5][3 - i / 2 + j] += x;
+                    partial[6][j] += x;
+                    partial[7][i / 2 + j] += x;
+                }
+            }
+            let mut cost = [0i32; 8];
+            for d in [2, 6] {
+                cost[d] = partial[d][..8].iter().map(|v| v * v).sum::<i32>() * DIV_TABLE[8];
+            }
+            for d in [0, 4] {
+                for i in 0..7 {
+                    let (a, b) = (partial[d][i], partial[d][14 - i]);
+                    cost[d] += (a * a + b * b) * DIV_TABLE[i + 1];
+                }
+                cost[d] += partial[d][7] * partial[d][7] * DIV_TABLE[8];
+            }
+            for d in [1, 3, 5, 7] {
+                cost[d] = partial[d][3..8].iter().map(|v| v * v).sum::<i32>() * DIV_TABLE[8];
+                for j in 0..3 {
+                    let (a, b) = (partial[d][j], partial[d][10 - j]);
+                    cost[d] += (a * a + b * b) * DIV_TABLE[2 * j + 2];
+                }
+            }
+            let (mut best, mut dir) = (0, 0);
+            for (d, &c) in cost.iter().enumerate() {
+                if c > best {
+                    (best, dir) = (c, d);
+                }
+            }
+            (dir, (best - cost[(dir + 4) & 7]) >> 10)
+        };
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 8
+        };
+        for case in 0..30_000 {
+            let shift = [0, 2, 4][case % 3];
+            let max = (256 << shift) - 1;
+            let data: Vec<u16> = (0..8 * 11)
+                .map(|i| match case % 5 {
+                    0 => max * ((i % 11 + i / 11) % 2) as u16,
+                    1 => max * (next() % 2) as u16,
+                    2 => [0, max][case / 5 % 2],
+                    _ => (next() % (u32::from(max) + 1)) as u16,
+                })
+                .collect();
+            assert_eq!(
+                cdef_direction(&data, 11, shift),
+                spec(&data, 11, shift),
+                "case {case}"
+            );
+            if shift == 0 {
+                let bytes: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+                assert_eq!(
+                    cdef_direction(&bytes, 11, 0),
+                    spec(&data, 11, 0),
+                    "case {case}"
+                );
+            }
+        }
+    }
 
     /// Every edge is in exactly one run, whose edges all have its filter, and the edges of a row
     /// of vertical ones come from left to right.
