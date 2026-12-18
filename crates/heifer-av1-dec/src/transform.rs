@@ -678,6 +678,51 @@ fn add_inverse_2d<const N: usize, S: Sample>(
     let t = &mut t.as_chunks_mut::<N>().0[..w];
     // The block as strips of `N` columns, which the column transforms change in place.
     let strips = &mut strips.as_chunks_mut::<N>().0[..w * h / N];
+    // AV1's DCT of `[v, 0, 0, ...]` is `Round2( v * 2896, 12 )` everywhere, so with one row or
+    // one column of coefficients and a DCT across it, every row or column of the residual is the
+    // same: one 1D transform gives it.
+    let dc = |v: i16| Value::mul(v, 2896, 0, 0);
+    let to_add = |v: i16| (v >> 4) + (v >> 3 & 1);
+    if rows == 1 && col_kind == Kind::Dct {
+        for (t, column) in t[..cols].iter_mut().zip(coefs.chunks_exact_mut(th)) {
+            t.copy_from_slice(&column[..N]);
+            column[..N].fill(0);
+        }
+        if log2w.abs_diff(log2h) == 1 {
+            for v in &mut t[..cols] {
+                *v = v.map(dc);
+            }
+        }
+        transform_1d::<N, false, _>(t, row_kind, log2w, cols, 16);
+        let mut row = [0; 64];
+        for (r, t) in row.iter_mut().zip(&*t) {
+            *r = to_add(dc(round(t[0], row_shift)));
+        }
+        if out.flip_lr {
+            row[..w].reverse();
+        }
+        add_rows_8bit(out.data, out.stride, log2w, &[0; 64][..h], &row);
+        return;
+    }
+    if cols == 1 && row_kind == Kind::Dct {
+        // One strip, all of whose columns are the same.
+        let strip = &mut strips[..h];
+        let rect = log2w.abs_diff(log2h) == 1;
+        for (s, v) in strip.iter_mut().zip(&mut coefs[..rows]) {
+            let v = std::mem::take(v);
+            *s = [round(dc(if rect { dc(v) } else { v }), row_shift); N];
+        }
+        transform_1d::<N, false, _>(strip, col_kind, log2h, rows, 16);
+        let mut column = [0; 64];
+        for (c, s) in column.iter_mut().zip(&*strip) {
+            *c = to_add(s[0]);
+        }
+        if out.flip_ud {
+            column[..h].reverse();
+        }
+        add_rows_8bit(out.data, out.stride, log2w, &column[..h], &[0; 64]);
+        return;
+    }
     let (used, rows) = (rows, rows.next_multiple_of(N));
     for i in (0..rows).step_by(N) {
         let t_used = &mut t[..cols];
@@ -729,6 +774,35 @@ fn add_strip<const N: usize, S: Sample>(
         for (px, sum) in px.iter_mut().zip(sum) {
             *px = S::from_i16(sum.clamp(0, 255));
         }
+    }
+}
+
+/// Adds `column[ i ] + row[ k ]` to sample `k` of row `i` of an 8-bit block `1 << log2w` samples
+/// wide and `column.len()` rows high, as [`add_strip`] adds. `row` has at least that many values.
+pub(crate) fn add_rows_8bit<S: Sample>(
+    data: &mut [S],
+    stride: usize,
+    log2w: u32,
+    column: &[i16],
+    row: &[i16],
+) {
+    /// The rows `W` samples wide, so that they are added in vectors as wide as they are.
+    fn rows<const W: usize, S: Sample>(data: &mut [S], stride: usize, column: &[i16], row: &[i16]) {
+        let row: &[i16; W] = row.first_chunk().expect("W values");
+        for (px, &c) in data.chunks_mut(stride).zip(column) {
+            let px: &mut [S; W] = px.first_chunk_mut().expect("W samples");
+            let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c + row[k]));
+            for (px, sum) in px.iter_mut().zip(sum) {
+                *px = S::from_i16(sum.clamp(0, 255));
+            }
+        }
+    }
+    match log2w {
+        2 => rows::<4, S>(data, stride, column, row),
+        3 => rows::<8, S>(data, stride, column, row),
+        4 => rows::<16, S>(data, stride, column, row),
+        5 => rows::<32, S>(data, stride, column, row),
+        _ => rows::<64, S>(data, stride, column, row),
     }
 }
 
@@ -1008,6 +1082,109 @@ mod tests {
             out[i * 4 + 3] = b1 * 4;
         }
         out
+    }
+
+    /// One row or one column of coefficients: the shortcut against the full transforms, which
+    /// claiming one more row or column of zeros forces.
+    #[test]
+    fn one_row_or_column_matches_the_full_transforms() {
+        use crate::spec_tables::{TRANSFORM_ROW_SHIFT, TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
+        let mut seed = 7u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        let mut scratch = [0; SCRATCH];
+        let mut cases = 0;
+        for tx in 0..TX_WIDTH_LOG2.len() {
+            let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+            let (w, h) = (1usize << log2w, 1usize << log2h);
+            let (tw, th) = (w.min(32), h.min(32));
+            for tx_type in 0..16 {
+                if w.max(h) > 16 && tx_type != DCT_DCT && (tx_type != IDTX || w.max(h) > 32) {
+                    continue;
+                }
+                for (round, one_row) in (0..24).map(|i| (i, i % 2 == 0)) {
+                    let (rows, cols) = if one_row {
+                        (1, 1 + random(tw as u32) as usize)
+                    } else {
+                        (1 + random(th as u32) as usize, 1)
+                    };
+                    let cols = cols.next_power_of_two();
+                    let mut coefs = vec![0i16; tw * th];
+                    for i in 0..rows {
+                        for j in 0..cols {
+                            // Extremes in the first rounds, as large as 16 bits allow.
+                            coefs[j * th + i] = match (round, random(4)) {
+                                (..8, 0) => i16::MIN,
+                                (..8, 1) => i16::MAX,
+                                (..8, _) => random(65536) as i16,
+                                (_, 0) => 0,
+                                _ => random(4000) as i16 - 2000,
+                            };
+                        }
+                    }
+                    let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+                    let (flip_ud, flip_lr) = (random(2) == 1, random(2) == 1);
+                    let before: Vec<u8> = (0..w * h).map(|_| random(256) as u8).collect();
+                    let [fast, full] = [
+                        (rows, cols),
+                        (rows + one_row as usize, cols + !one_row as usize),
+                    ]
+                    .map(|shape| {
+                        let mut c = coefs.clone();
+                        let mut out = before.clone();
+                        let to = Output {
+                            data: &mut out,
+                            stride: w,
+                            flip_ud,
+                            flip_lr,
+                        };
+                        add_inverse_2d_8bit(
+                            &mut c,
+                            shape,
+                            log2w,
+                            log2h,
+                            tx_type,
+                            row_shift,
+                            to,
+                            &mut scratch,
+                        );
+                        assert!(c.iter().all(|&c| c == 0), "{w}x{h} type {tx_type}");
+                        out
+                    });
+                    assert_eq!(fast, full, "{w}x{h} type {tx_type} rows {rows} cols {cols}");
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 2000, "{cases}");
+    }
+
+    /// The constant rows of [`add_rows_8bit`] against [`add_strip`], at every width.
+    #[test]
+    fn rows_add_as_strips_do() {
+        for log2w in 2..=6 {
+            let w = 1usize << log2w;
+            let stride = w + 3;
+            for (dc, base) in [(-2048i16, 255u8), (2047, 0), (-1, 1), (1, 254), (300, 100)] {
+                let before: Vec<u8> = (0..stride * 5)
+                    .map(|i| base.wrapping_add(i as u8))
+                    .collect();
+                let mut by_rows = before.clone();
+                add_rows_8bit(&mut by_rows, stride, log2w, &[0; 5], &[dc; 64]);
+                let mut by_columns = before.clone();
+                add_rows_8bit(&mut by_columns, stride, log2w, &[dc; 5], &[0; 64]);
+                let mut by_strips = before.clone();
+                // `add_strip` rounds by 4 bits first.
+                let strip = [[dc << 4; 4]; 5];
+                for j in (0..w).step_by(4) {
+                    add_strip(&strip, &mut by_strips[j..], stride, |v| v);
+                }
+                assert_eq!(by_rows, by_strips, "{w} {dc}");
+                assert_eq!(by_columns, by_strips, "{w} {dc}");
+            }
+        }
     }
 
     /// The 16-bit transforms against the 32-bit ones, for every size and type.
