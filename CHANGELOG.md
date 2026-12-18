@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Performance**
+
+- **AVIF decoder (`heifer-av1-dec`)**: on one thread, intra frames are now decoded one row of superblocks at a time across each row of tiles, and deblocked and filtered by CDEF a band or two of rows behind, while the samples are still in the caches, instead of over the whole frame once every tile is decoded (12 MP 4:4:4 and 4:2:0 AVIF, one thread, on a Xeon with a 504 MiB L3 that keeps the whole frame cached anyway: `2.7–4.6 %` faster). Frames with loop restoration or superres, inter frames and decoding on several threads keep the whole-frame filters; output is unchanged.
+
 ## 1.7.0 — 2026-12-16
 
 **Performance**
