@@ -648,7 +648,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         let (suy, sux) = (mid_y * 8, mid_x * 8);
         let (duy, dux) = (suy + i64::from(b.mv[0][0]), sux + i64::from(b.mv[0][1]));
         let ls = |a: i64, b: i64| ((a * b) >> 2) + (a + b);
-        for c in &b.cand_list[..b.num_samples] {
+        for c in &self.cand_list[..b.num_samples] {
             let (sy, sx) = (i64::from(c[0]) - suy, i64::from(c[1]) - sux);
             let (dy, dx) = (i64::from(c[2]) - duy, i64::from(c[3]) - dux);
             if (sx - dx).abs() < 256 && (sy - dy).abs() < 256 {
