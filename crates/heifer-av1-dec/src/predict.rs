@@ -405,27 +405,41 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     }
 
     let Scratch { above, left, pred } = scratch;
-    // Only directional modes read past the block's sides.
+    // The samples of each edge that the mode reads: only directional modes read past the
+    // block's sides, below 90 degrees only above it, past 180 only on its left.
     let past = b.filter_intra_mode.is_none() && is_directional(b.mode);
-    let edge = &mut above[OFF..][..if past { w + h } else { w }];
-    match (b.have_above, b.have_left) {
-        (false, true) => edge.fill(plane.at(x - 1, y)),
-        (false, false) => edge.fill(base_value - 1),
-        _ => {
-            let available = if b.have_above_right { 2 * w } else { w };
-            let n = available.min(b.max_x + 1 - x);
-            fill_edge(edge, plane.data[plane.idx(x, y - 1)..][..n].iter());
+    let (above_len, left_len) = if past {
+        match i32::from(MODE_TO_ANGLE[usize::from(b.mode)]) + b.angle_delta * 3 {
+            ..90 => (w + h, 0),
+            181.. => (0, w + h),
+            _ => (w, h),
+        }
+    } else {
+        (w, h)
+    };
+    if above_len > 0 {
+        let edge = &mut above[OFF..][..above_len];
+        match (b.have_above, b.have_left) {
+            (false, true) => edge.fill(plane.at(x - 1, y)),
+            (false, false) => edge.fill(base_value - 1),
+            _ => {
+                let available = if b.have_above_right { 2 * w } else { w };
+                let n = available.min(b.max_x + 1 - x);
+                fill_edge(edge, plane.data[plane.idx(x, y - 1)..][..n].iter());
+            }
         }
     }
-    let edge = &mut left[OFF..][..if past { w + h } else { h }];
-    match (b.have_left, b.have_above) {
-        (false, true) => edge.fill(plane.at(x, y - 1)),
-        (false, false) => edge.fill(base_value + 1),
-        _ => {
-            let available = if b.have_below_left { 2 * h } else { h };
-            let n = available.min(b.max_y + 1 - y);
-            let column = plane.data[plane.idx(x - 1, y)..].iter();
-            fill_edge(edge, column.step_by(plane.stride).take(n));
+    if left_len > 0 {
+        let edge = &mut left[OFF..][..left_len];
+        match (b.have_left, b.have_above) {
+            (false, true) => edge.fill(plane.at(x, y - 1)),
+            (false, false) => edge.fill(base_value + 1),
+            _ => {
+                let available = if b.have_below_left { 2 * h } else { h };
+                let n = available.min(b.max_y + 1 - y);
+                let column = plane.data[plane.idx(x - 1, y)..].iter();
+                fill_edge(edge, column.step_by(plane.stride).take(n));
+            }
         }
     }
     let corner = match (b.have_above, b.have_left) {
@@ -670,12 +684,13 @@ fn directional(
                 left[OFF - 1] = above[OFF - 1];
             }
             let filter_type = b.smooth_neighbour;
-            if b.have_above {
+            // Past 180 degrees the edge above is not read, below 90 the one on the left.
+            if b.have_above && p_angle < 180 {
                 let strength = edge_strength(w, h, filter_type, p_angle - 90);
                 let num_px = w.min(b.max_x - b.x + 1) + if p_angle < 90 { h } else { 0 } + 1;
                 edge_filter(above, num_px, strength);
             }
-            if b.have_left {
+            if b.have_left && p_angle > 90 {
                 let strength = edge_strength(w, h, filter_type, p_angle - 180);
                 let num_px = h.min(b.max_y - b.y + 1) + if p_angle > 180 { w } else { 0 } + 1;
                 edge_filter(left, num_px, strength);
@@ -891,6 +906,73 @@ pub fn block_inter_into<S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directional_reads_only_the_edges_it_fills() {
+        let mut seed = 7u32;
+        let data: Vec<u8> = (0..128 * 128)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let sizes = [
+            (2, 2),
+            (2, 3),
+            (3, 2),
+            (3, 3),
+            (2, 4),
+            (4, 2),
+            (4, 4),
+            (4, 5),
+            (5, 5),
+        ];
+        for mode in 1..=8 {
+            for angle_delta in -3..=3 {
+                for (log2w, log2h) in sizes {
+                    for flags in 0..16 {
+                        let b = IntraBlock {
+                            x: 32,
+                            y: 32,
+                            log2w,
+                            log2h,
+                            have_left: true,
+                            have_above: true,
+                            have_above_right: flags & 1 != 0,
+                            have_below_left: flags & 2 != 0,
+                            mode,
+                            angle_delta,
+                            filter_intra_mode: None,
+                            edge_filter: flags & 4 != 0,
+                            smooth_neighbour: flags & 8 != 0,
+                            max_x: 127,
+                            max_y: 127,
+                            bit_depth: 8,
+                        };
+                        // Edge samples left unfilled hold one of two values: the output must
+                        // not depend on which.
+                        let [a, c] = [1000, -1000].map(|unfilled| {
+                            let mut scratch = Scratch::new();
+                            scratch.above.fill(unfilled);
+                            scratch.left.fill(unfilled);
+                            let mut plane = Plane {
+                                data: data.clone(),
+                                stride: 128,
+                                x0: 0,
+                                y0: 0,
+                            };
+                            predict_intra(&mut plane, &b, &mut scratch);
+                            plane.data
+                        });
+                        assert!(
+                            a == c,
+                            "mode {mode} delta {angle_delta} {log2w}x{log2h} {flags}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn smooth_8bit_matches_the_wide_sums() {
