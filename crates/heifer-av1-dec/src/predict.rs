@@ -2,7 +2,7 @@
 //! above and to its left. Also the block inter prediction of §7.11.3.4, which intra block copy
 //! uses on the frame being decoded.
 
-use std::ops::{Add, BitOr, Mul, Shr};
+use std::ops::{Add, BitAnd, BitOr, Mul, Not, Shr};
 
 use crate::spec_tables::{
     DR_INTRA_DERIVATIVE, INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE, SM_WEIGHTS_TX_4X4,
@@ -43,7 +43,9 @@ pub trait Sample:
     + Into<i32>
     + Add<Output = Self>
     + Mul<Output = Self>
+    + BitAnd<Output = Self>
     + BitOr<Output = Self>
+    + Not<Output = Self>
     + Shr<u32, Output = Self>
     + Send
     + Sync
@@ -59,6 +61,7 @@ pub trait Sample:
     fn from_i32_clamped(v: i32, max: i32) -> Self;
     fn saturating_add(self, other: Self) -> Self;
     fn saturating_sub(self, other: Self) -> Self;
+    fn abs_diff(self, other: Self) -> Self;
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes;
 }
 
@@ -99,6 +102,10 @@ impl Sample for u8 {
     #[inline(always)]
     fn saturating_sub(self, other: Self) -> Self {
         self.saturating_sub(other)
+    }
+    #[inline(always)]
+    fn abs_diff(self, other: Self) -> Self {
+        self.abs_diff(other)
     }
     #[inline(always)]
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
@@ -143,6 +150,10 @@ impl Sample for u16 {
     #[inline(always)]
     fn saturating_sub(self, other: Self) -> Self {
         self.saturating_sub(other)
+    }
+    #[inline(always)]
+    fn abs_diff(self, other: Self) -> Self {
+        self.abs_diff(other)
     }
     #[inline(always)]
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
@@ -428,60 +439,98 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
 
     let max = (1i32 << b.bit_depth) - 1;
     let pred = &mut pred[..w * h];
+    let start = plane.idx(x, y);
     if let Some(mode) = b.filter_intra_mode {
         recursive(pred, above, left, w, h, usize::from(mode), max);
     } else if is_directional(b.mode) {
         directional(pred, above, left, b, w, h, max);
     } else {
-        let (top, left, corner) = (&above[OFF..][..w], &left[OFF..][..h], above[OFF - 1]);
-        let (bottom, right) = (left[h - 1], top[w - 1]);
-        let (wx, wy) = (&sm_weights(b.log2w)[..w], &sm_weights(b.log2h)[..h]);
-        for (i, row) in pred.chunks_exact_mut(w).enumerate() {
-            let (wy, left) = (i32::from(wy[i]), left[i]);
-            match b.mode {
-                SMOOTH_PRED => {
-                    for (j, p) in row.iter_mut().enumerate() {
-                        let wx = i32::from(wx[j]);
-                        let vertical = wy * top[j] + (256 - wy) * bottom;
-                        *p = (vertical + wx * left + (256 - wx) * right + 256) >> 9;
-                    }
-                }
-                SMOOTH_V_PRED => {
-                    for (p, top) in row.iter_mut().zip(top) {
-                        *p = (wy * top + (256 - wy) * bottom + 128) >> 8;
-                    }
-                }
-                SMOOTH_H_PRED => {
-                    for (p, &wx) in row.iter_mut().zip(wx) {
-                        let wx = i32::from(wx);
-                        *p = (wx * left + (256 - wx) * right + 128) >> 8;
-                    }
-                }
-                _ => {
-                    // PAETH_PRED: the basic intra prediction process.
-                    for (p, &top) in row.iter_mut().zip(top) {
-                        let base = top + left - corner;
-                        let (p_left, p_top, p_corner) = (
-                            (base - left).abs(),
-                            (base - top).abs(),
-                            (base - corner).abs(),
-                        );
-                        let other = if p_top <= p_corner { top } else { corner };
-                        *p = if p_left <= p_top && p_left <= p_corner {
-                            left
-                        } else {
-                            other
-                        };
-                    }
-                }
-            }
+        let out = &mut plane.data[start..];
+        let (above, left, stride) = (&above[OFF - 1..], &left[OFF..][..h], plane.stride);
+        match b.log2w {
+            2 => smooth_or_paeth::<4, S>(out, stride, above, left, b),
+            3 => smooth_or_paeth::<8, S>(out, stride, above, left, b),
+            4 => smooth_or_paeth::<16, S>(out, stride, above, left, b),
+            5 => smooth_or_paeth::<32, S>(out, stride, above, left, b),
+            _ => smooth_or_paeth::<64, S>(out, stride, above, left, b),
         }
+        return;
     }
     for (i, pred_row) in pred.chunks_exact(w).enumerate() {
         let start = plane.idx(x, y + i);
         let dst = &mut plane.data[start..][..w];
         for (d, &s) in dst.iter_mut().zip(pred_row) {
             *d = S::from_i32(s);
+        }
+    }
+}
+
+/// The smooth prediction processes and Paeth's, on `W` columns: `above` starts at the corner.
+#[inline(never)]
+fn smooth_or_paeth<const W: usize, S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    above: &[i32],
+    left: &[i32],
+    b: &IntraBlock,
+) {
+    let corner = above[0] as u16;
+    let top: [u16; W] = std::array::from_fn(|j| above[1 + j] as u16);
+    let (bottom, right) = (left[left.len() - 1] as u16, top[W - 1]);
+    let wx: &[u8; W] = sm_weights(b.log2w).first_chunk().expect("W weights");
+    let wx = wx.map(u16::from);
+    let wy = sm_weights(b.log2h);
+    let rows = out.chunks_mut(stride).zip(left).zip(wy);
+    for ((row, &left), &wy) in rows {
+        let row: &mut [S; W] = row.first_chunk_mut().expect("W samples");
+        let (left, wy) = (left as u16, u16::from(wy));
+        // In 8-bit pictures, the sums below have 16 bits.
+        match (b.mode, b.bit_depth) {
+            (SMOOTH_PRED, 8) => {
+                for j in 0..W {
+                    let vertical = wy * top[j] + (256 - wy) * bottom;
+                    let horizontal = wx[j] * left + (256 - wx[j]) * right;
+                    let half = ((u32::from(vertical) + u32::from(horizontal)) >> 1) as u16;
+                    row[j] = S::from_i16(((half + 128) >> 8) as i16);
+                }
+            }
+            (SMOOTH_V_PRED, 8) => {
+                for j in 0..W {
+                    row[j] = S::from_i16(((wy * top[j] + (256 - wy) * bottom + 128) >> 8) as i16);
+                }
+            }
+            (SMOOTH_H_PRED, 8) => {
+                for j in 0..W {
+                    let sum = wx[j] * left + (256 - wx[j]) * right;
+                    row[j] = S::from_i16(((sum + 128) >> 8) as i16);
+                }
+            }
+            (SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED, _) => {
+                let blend = |w: u16, a: u16, b: u16| {
+                    u32::from(w) * u32::from(a) + u32::from(256 - w) * u32::from(b)
+                };
+                for j in 0..W {
+                    let vertical = blend(wy, top[j], bottom);
+                    let horizontal = blend(wx[j], left, right);
+                    row[j] = S::from_i32(match b.mode {
+                        SMOOTH_PRED => (vertical + horizontal + 256) >> 9,
+                        SMOOTH_V_PRED => (vertical + 128) >> 8,
+                        _ => (horizontal + 128) >> 8,
+                    } as i32);
+                }
+            }
+            _ => {
+                // PAETH_PRED: the basic intra prediction process.
+                for j in 0..W {
+                    let (top, left, corner) = (top[j] as i16, left as i16, corner as i16);
+                    let p_left = (top - corner).abs();
+                    let p_top = (left - corner).abs();
+                    let p_corner = (top - corner + left - corner).abs();
+                    let other = if p_top <= p_corner { top } else { corner };
+                    let first = (p_left <= p_top) & (p_left <= p_corner);
+                    row[j] = S::from_i16(if first { left } else { other });
+                }
+            }
         }
     }
 }
@@ -835,6 +884,55 @@ pub fn block_inter_into<S: Sample>(
                 .map(|t| i32::from(taps[t]) * inter[(base + t) * w + c])
                 .sum();
             out[r * w + c] = round2(s, rounds[1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_8bit_matches_the_wide_sums() {
+        let mut seed = 1u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            // Often the extremes, where a sum of 16 bits could overflow.
+            match seed >> 30 {
+                0 => 0,
+                1 | 2 => 255,
+                _ => (seed >> 16 & 255) as i32,
+            }
+        };
+        for _ in 0..200 {
+            let above: [i32; 17] = std::array::from_fn(|_| sample());
+            let left: [i32; 32] = std::array::from_fn(|_| sample());
+            for mode in [SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED] {
+                let [narrow, wide] = [8, 10].map(|bit_depth| {
+                    let b = IntraBlock {
+                        x: 0,
+                        y: 0,
+                        log2w: 4,
+                        log2h: 5,
+                        have_left: true,
+                        have_above: true,
+                        have_above_right: false,
+                        have_below_left: false,
+                        mode,
+                        angle_delta: 0,
+                        filter_intra_mode: None,
+                        edge_filter: false,
+                        smooth_neighbour: false,
+                        max_x: 15,
+                        max_y: 31,
+                        bit_depth,
+                    };
+                    let mut out = [0u16; 16 * 32];
+                    smooth_or_paeth::<16, u16>(&mut out, 16, &above, &left, &b);
+                    out
+                });
+                assert_eq!(narrow, wide);
+            }
         }
     }
 }
