@@ -1713,22 +1713,20 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         self.palette_tokens()?;
         self.read_block_tx_size()?;
         let b = &self.b;
-        for row in r..r + bh4 {
-            let i = self.f.mi(row, c);
-            let units = i..i + bw4;
-            predict::fill(&mut self.f.y_modes[units.clone()], b.y_mode);
-            if b.ref_frame[0] == INTRA_FRAME && has_chroma {
-                predict::fill(&mut self.f.uv_modes[units.clone()], b.uv_mode);
-            }
-            if !self.f.fh.is_intra() || self.f.fh.allow_intrabc {
-                self.f.ref_frames[units.clone()].fill(b.ref_frame);
-            }
-            if b.is_inter {
-                self.f.comp_group_idxs[units.clone()].fill(b.comp_group_idx);
-                self.f.compound_idxs[units.clone()].fill(b.compound_idx);
-                self.f.interp_filters[units.clone()].fill(b.interp_filter);
-                self.f.mvs[units].fill(b.mv);
-            }
+        let (start, stride, wh) = (self.f.mi(r, c), self.f.mi_stride, (bw4, bh4));
+        let f = &mut *self.f;
+        predict::fill_rect(&mut f.y_modes, start, stride, wh, b.y_mode);
+        if b.ref_frame[0] == INTRA_FRAME && has_chroma {
+            predict::fill_rect(&mut f.uv_modes, start, stride, wh, b.uv_mode);
+        }
+        if !f.fh.is_intra() || f.fh.allow_intrabc {
+            predict::fill_rect(&mut f.ref_frames, start, stride, wh, b.ref_frame);
+        }
+        if b.is_inter {
+            predict::fill_rect(&mut f.comp_group_idxs, start, stride, wh, b.comp_group_idx);
+            predict::fill_rect(&mut f.compound_idxs, start, stride, wh, b.compound_idx);
+            predict::fill_rect(&mut f.interp_filters, start, stride, wh, b.interp_filter);
+            predict::fill_rect(&mut f.mvs, start, stride, wh, b.mv);
         }
         if b.skip {
             self.reset_block_context();
@@ -1742,25 +1740,23 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
         self.residual()?;
         let b = &self.b;
-        for row in r..r + bh4 {
-            let i = self.f.mi(row, c);
-            let units = i..i + bw4;
-            if b.is_inter {
-                self.f.is_inters[units.clone()].fill(true);
-            }
-            if b.skip_mode {
-                self.f.skip_modes[units.clone()].fill(true);
-            }
-            if b.skip {
-                predict::fill(&mut self.f.skips[units.clone()], true);
-            }
-            predict::fill(&mut self.f.mi_sizes[units.clone()], size as u8);
-            if b.segment_id > 0 {
-                self.f.segment_ids[units.clone()].fill(b.segment_id as u8);
-            }
-            if self.f.fh.delta_lf_present {
-                self.f.delta_lfs[units.clone()].fill(self.delta_lf.map(|d| d as i8));
-            }
+        let f = &mut *self.f;
+        if b.is_inter {
+            predict::fill_rect(&mut f.is_inters, start, stride, wh, true);
+        }
+        if b.skip_mode {
+            predict::fill_rect(&mut f.skip_modes, start, stride, wh, true);
+        }
+        if b.skip {
+            predict::fill_rect(&mut f.skips, start, stride, wh, true);
+        }
+        predict::fill_rect(&mut f.mi_sizes, start, stride, wh, size as u8);
+        if b.segment_id > 0 {
+            predict::fill_rect(&mut f.segment_ids, start, stride, wh, b.segment_id as u8);
+        }
+        if f.fh.delta_lf_present {
+            let delta_lf = self.delta_lf.map(|d| d as i8);
+            predict::fill_rect(&mut f.delta_lfs, start, stride, wh, delta_lf);
         }
         if self.f.fh.allow_screen_content_tools {
             for (plane, n, colors) in [
@@ -2257,11 +2253,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
         let allow_select = !b.skip || !b.is_inter;
         self.read_tx_size(allow_select)?;
+        let (start, stride) = (self.f.mi(row, col), self.f.mi_stride);
         let tx = self.b.tx_size as u8;
-        for r in row..row + self.b.bh4 {
-            let i = self.f.mi(r, col);
-            predict::fill(&mut self.f.tx_sizes[i..i + self.b.bw4], tx);
-        }
+        predict::fill_rect(&mut self.f.tx_sizes, start, stride, (bw4, bh4), tx);
         Ok(())
     }
 
@@ -2461,16 +2455,15 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     }
                     let base_x = (self.b.col >> sx) * 4;
                     let base_y = (self.b.row >> sy) * 4;
+                    let (x0, y0) = ((chunk_x << 4) >> sx, (chunk_y << 4) >> sy);
+                    if num4x4_w <= step_x && num4x4_h <= step_y {
+                        // One transform block, the most common case: without the loops.
+                        self.transform_block(plane, base_x, base_y, tx, x0, y0)?;
+                        continue;
+                    }
                     for y in (0..num4x4_h).step_by(step_y) {
                         for x in (0..num4x4_w).step_by(step_x) {
-                            self.transform_block(
-                                plane,
-                                base_x,
-                                base_y,
-                                tx,
-                                x + ((chunk_x << 4) >> sx),
-                                y + ((chunk_y << 4) >> sy),
-                            )?;
+                            self.transform_block(plane, base_x, base_y, tx, x + x0, y + y0)?;
                         }
                     }
                 }
@@ -2705,13 +2698,15 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
         let stride = self.f.mi_stride;
         let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
-        for i in 0..step_y {
-            let start = ((row >> sy) - row0 + i) * stride + (col >> sx) - col0;
-            predict::fill(
-                &mut self.f.lf_sizes[plane][start..start + step_x],
-                filter::EDGE_SIZES[tx],
-            );
-        }
+        let start = ((row >> sy) - row0) * stride + (col >> sx) - col0;
+        let size = filter::EDGE_SIZES[tx];
+        predict::fill_rect(
+            &mut self.f.lf_sizes[plane],
+            start,
+            stride,
+            (step_x, step_y),
+            size,
+        );
         Ok(())
     }
 
@@ -2918,10 +2913,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             usize::from(TX_WIDTH[tx]) >> 2,
             usize::from(TX_HEIGHT[tx]) >> 2,
         );
-        for j in 0..h4 {
-            let i = self.f.mi(y4 + j, x4);
-            predict::fill(&mut self.f.tx_types[i..i + w4], tx_type);
-        }
+        let (start, stride) = (self.f.mi(y4, x4), self.f.mi_stride);
+        predict::fill_rect(&mut self.f.tx_types, start, stride, (w4, h4), tx_type);
     }
 
     /// `compute_tx_type()`.
