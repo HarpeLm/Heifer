@@ -11,10 +11,11 @@ description = "Compares heifer with other HEIC decoders and encoders (see run.py
 heifer = { path = "../crates/heifer" }
 heifer-av1-dec = { path = "../crates/heifer-av1-dec" }
 heic-rs = "=0.1.5"
-heic = "=0.1.6"
+heic = { version = "=0.2.1", features = ["backend-rust"] }
 heic-decoder = "=0.1.1"
-zune-heic = "=0.5.0"
+zune-heic = "=0.5.1"
 still265 = "=0.6.1"
+heif-oxide = "=0.2.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 imgalifier-heif = "=0.1.0"
 imgalifier-avif = "=0.1.0"
