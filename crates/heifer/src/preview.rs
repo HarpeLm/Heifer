@@ -573,23 +573,27 @@ fn accumulate_tile<S: AccumSum>(
     xform: GridTransform,
     accum: &mut [Accum<S>],
 ) {
-    let tw_usize = tw as usize;
-    let dst_w_usize = dst_w as usize;
-    let (out_w64, out_h64) = (u64::from(out_w), u64::from(out_h));
-    let (dst_w64, dst_h64) = (u64::from(dst_w), u64::from(dst_h));
-
+    // `map_point` sends a source column to one output axis and a source row to the other, so
+    // an output index is the sum of one part that the column decides and one the row does.
+    let index = |x: u32, y: u32| {
+        let (dx, dy) = xform.map_point(x, y, crop_w, crop_h);
+        let ox = (u64::from(dx) * u64::from(dst_w) / u64::from(out_w)) as usize;
+        let oy = (u64::from(dy) * u64::from(dst_h) / u64::from(out_h)) as usize;
+        (ox, oy * dst_w as usize)
+    };
+    let columns: Vec<usize> = (0..w)
+        .map(|lx| {
+            let (ox, oy) = index(cx0 + lx, cy0);
+            if xform.swap_xy { oy } else { ox }
+        })
+        .collect();
     for ly in 0..h {
-        let sy = (ty0 + ly) as usize;
-        let row_off = sy * tw_usize;
-        let cy = cy0 + ly;
-        for lx in 0..w {
-            let sx = (tx0 + lx) as usize;
-            let cx = cx0 + lx;
-            let (dx, dy) = xform.map_point(cx, cy, crop_w, crop_h);
-            let ox = (u64::from(dx) * dst_w64 / out_w64) as usize;
-            let oy = (u64::from(dy) * dst_h64 / out_h64) as usize;
-            let s = (row_off + sx) * 4;
-            accum[oy * dst_w_usize + ox].add(&tile_rgba[s..s + 4]);
+        let (ox, oy) = index(cx0, cy0 + ly);
+        let row = if xform.swap_xy { ox } else { oy };
+        let start = ((ty0 + ly) as usize * tw as usize + tx0 as usize) * 4;
+        let pixels = &tile_rgba[start..start + 4 * w as usize];
+        for (px, column) in pixels.chunks_exact(4).zip(&columns) {
+            accum[row + column].add(px);
         }
     }
 }
@@ -671,6 +675,52 @@ mod tests {
         assert!(narrow(4032, 3024, 2880, 2160));
         assert!(narrow(1 << 14, 1 << 14, 16, 16));
         assert!(!narrow(1 << 14, 1 << 14, 3, 3));
+    }
+
+    #[test]
+    fn accumulate_tile_maps_every_pixel_like_map_point() {
+        // A 90x70 crop in tiles of 40x30, the first column and row of which lie 3 and 5
+        // pixels outside the crop.
+        let (crop_w, crop_h, tw, th) = (90, 70, 40, 30);
+        let tile = pattern(tw, th);
+        for (swap_xy, flip_x, flip_y) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let xform = GridTransform {
+                swap_xy,
+                flip_x,
+                flip_y,
+            };
+            let (out_w, out_h) = xform.output_size(crop_w, crop_h);
+            let (dst_w, dst_h) = fit_dimensions(out_w, out_h, 31, 29);
+            let cells = dst_w as usize * dst_h as usize;
+            let mut got = vec![Accum::<u32>::default(); cells];
+            let mut expected = vec![Accum::<u32>::default(); cells];
+            for (tx0, ty0, cx0, cy0) in [(3, 5, 0, 0), (0, 0, 37, 25), (0, 0, 50, 40)] {
+                let (w, h) = (tw - tx0, th - ty0);
+                accumulate_tile(
+                    &tile.data, tw, tx0, ty0, w, h, cx0, cy0, crop_w, crop_h, out_w, out_h, dst_w,
+                    dst_h, xform, &mut got,
+                );
+                for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                    let (dx, dy) = xform.map_point(cx0 + x, cy0 + y, crop_w, crop_h);
+                    let cell = (dy * dst_h / out_h) * dst_w + dx * dst_w / out_w;
+                    let from = (((ty0 + y) * tw + tx0 + x) * 4) as usize;
+                    expected[cell as usize].add(&tile.data[from..from + 4]);
+                }
+            }
+            assert!(
+                accum_to_rgba8(got) == accum_to_rgba8(expected),
+                "swap_xy {swap_xy}, flip_x {flip_x}, flip_y {flip_y}"
+            );
+        }
     }
 
     #[test]
