@@ -135,6 +135,41 @@ impl Value<false> for i16 {
     }
 }
 
+/// `L` rows or columns of an 8-bit picture as one value: every step of a transform is done on all
+/// of them at once, which compilers turn into vector instructions even in transforms too long for
+/// them to vectorize the loop on the rows or columns.
+impl<const L: usize> Value<false> for [i16; L] {
+    const ZERO: Self = [0; L];
+
+    #[inline(always)]
+    fn mul(a: Self, c: i32, b: Self, s: i32) -> Self {
+        std::array::from_fn(|k| Value::mul(a[k], c, b[k], s))
+    }
+
+    #[inline(always)]
+    fn hadamard(a: Self, b: Self, _: u32) -> (Self, Self) {
+        (
+            std::array::from_fn(|k| a[k].saturating_add(b[k])),
+            std::array::from_fn(|k| a[k].saturating_sub(b[k])),
+        )
+    }
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        self.map(i16::wrapping_neg)
+    }
+
+    #[inline(always)]
+    fn double(self) -> Self {
+        self.map(|v| v.wrapping_mul(2))
+    }
+
+    #[inline(always)]
+    fn mul4(v: [Self; 4], m: [i32; 4]) -> Self {
+        std::array::from_fn(|k| Value::mul4(v.map(|v| v[k]), m))
+    }
+}
+
 /// The butterfly rotation `B( a, b, angle, flip )`.
 #[inline(always)]
 fn bf<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, angle: i32, flip: bool) {
@@ -548,6 +583,36 @@ fn transform_1d<const N: usize, const WIDE: bool, V: Value<WIDE>>(
     }
 }
 
+/// [`transform_1d`] of 8-bit rows or columns.
+fn transform_1d_8bit<const N: usize>(t: &mut [[i16; N]], kind: Kind, n: u32, used: usize) {
+    if kind == Kind::Dct && n == 6 {
+        // Compilers do not vectorize the loop on the rows or columns of these long transforms.
+        let t: &mut [[i16; N]; 64] = t.first_chunk_mut().expect("64 values");
+        if used <= 8 {
+            dct64_lanes::<N, 8>(t, used);
+        } else {
+            dct64_lanes::<N, 32>(t, used);
+        }
+        return;
+    }
+    transform_1d::<N, false, i16>(t, kind, n, used, 16);
+}
+
+/// The DCT of 64 values of `N` rows or columns at once, of which the first `used` are set and the
+/// others zero, `used` being at most `USED`.
+#[inline(never)]
+fn dct64_lanes<const N: usize, const USED: usize>(t: &mut [[i16; N]; 64], used: usize) {
+    // Values from `USED` on are known zeros, whose steps compilers remove.
+    let mut v = [[0; N]; 64];
+    for (i, (v, t)) in v.iter_mut().zip(&*t).take(USED).enumerate() {
+        if i < used {
+            *v = *t;
+        }
+    }
+    dct::<64, false, [i16; N]>(&mut v, 16);
+    *t = v;
+}
+
 #[inline(always)]
 fn transpose(m: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
     std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
@@ -885,7 +950,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
                 *v = v.map(dc);
             }
         }
-        transform_1d::<N, false, _>(t, row_kind, log2w, cols, 16);
+        transform_1d_8bit::<N>(t, row_kind, log2w, cols);
         let mut row = [0; 64];
         for (r, t) in row.iter_mut().zip(&*t) {
             *r = to_add(dc(round(t[0], row_shift)));
@@ -904,7 +969,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
             let v = std::mem::take(v);
             *s = [round(dc(if rect { dc(v) } else { v }), row_shift); N];
         }
-        transform_1d::<N, false, _>(strip, col_kind, log2h, rows, 16);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, rows);
         let mut column = [0; 64];
         for (c, s) in column.iter_mut().zip(&*strip) {
             *c = to_add(s[0]);
@@ -928,14 +993,14 @@ fn add_inverse_2d<const N: usize, S: Sample>(
                 *v = v.map(|v| Value::mul(v, 2896, 0, 0));
             }
         }
-        transform_1d::<N, false, _>(t, row_kind, log2w, cols, 16);
+        transform_1d_8bit::<N>(t, row_kind, log2w, cols);
         for (strip, t) in strips.chunks_exact_mut(h).zip(t.as_chunks::<N>().0) {
             let strip = strip[i..].first_chunk_mut().expect("N samples");
             transpose16(t, strip, |v| round(v, row_shift));
         }
     }
     for strip in strips.chunks_exact_mut(h) {
-        transform_1d::<N, false, _>(strip, col_kind, log2h, used, 16);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, used);
         if out.flip_ud {
             strip.reverse();
         }
@@ -1593,5 +1658,36 @@ mod tests {
         check::<16, 16, 8, 2>(&mut random);
         check::<8, 16, 8, 1>(&mut random);
         check::<16, 8, 8, 1>(&mut random);
+    }
+
+    #[test]
+    fn dct64_lanes_match_the_general_path() {
+        fn check<const N: usize>(random: &mut impl FnMut(u32) -> u32) {
+            for used in 1..=32 {
+                for round in 0..8 {
+                    let mut t = [[0i16; N]; 64];
+                    for v in t.as_flattened_mut() {
+                        // Values from `used` on are not read.
+                        *v = match (round % 2, random(4)) {
+                            (0, 0) => i16::MIN,
+                            (0, 1) => i16::MAX,
+                            (0, _) => random(65536) as i16,
+                            _ => random(4000) as i16 - 2000,
+                        };
+                    }
+                    let mut general = t;
+                    transform_1d_8bit::<N>(&mut t, Kind::Dct, 6, used);
+                    transform_1d::<N, false, i16>(&mut general, Kind::Dct, 6, used, 16);
+                    assert_eq!(t, general, "{N} lanes, used {used}, round {round}");
+                }
+            }
+        }
+        let mut seed = 7u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        check::<8>(&mut random);
+        check::<4>(&mut random);
     }
 }
