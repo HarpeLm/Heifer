@@ -1531,6 +1531,22 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
                 *rows[k][left..].first_chunk::<LINES>().expect("16 samples")
             });
             v.copy_from_slice(&transpose_square(lines));
+        } else if size_of::<S>() == 2 {
+            // The low and the high bytes apart, through the transpose of 8-bit samples: on lines
+            // of 16-bit samples, which take two vectors, compilers do its steps sample by sample.
+            let mut low = [[0u8; LINES]; LINES];
+            let mut high = [[0u8; LINES]; LINES];
+            for ((low, high), row) in low.iter_mut().zip(&mut high).zip(&rows) {
+                let row: &[S; 8] = row[left..].first_chunk().expect("8 samples");
+                *low = std::array::from_fn(|i| row[i % 8].to_u16() as u8);
+                *high = std::array::from_fn(|i| (row[i % 8].to_u16() >> 8) as u8);
+            }
+            let (low, high) = (transpose(&low), transpose(&high));
+            for (v, (low, high)) in v.iter_mut().zip(low.iter().zip(&high)) {
+                *v = std::array::from_fn(|k| {
+                    S::from_u16(u16::from(low[k]) | u16::from(high[k]) << 8)
+                });
+            }
         } else {
             let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
                 let row = &rows[k][left..left + 8];
