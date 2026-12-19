@@ -293,9 +293,11 @@ pub struct Cdf4(u64);
 
 impl Cdf4 {
     /// Packs `cdf`, whose 4th value is 32768.
-    pub fn new(cdf: [u16; 5]) -> Self {
-        let inverse = |i: usize| u64::from((1 << 15) - cdf[i]) << (16 * i);
-        Self(inverse(0) | inverse(1) | inverse(2) | u64::from(cdf[4]) << 48)
+    pub const fn new(cdf: [u16; 5]) -> Self {
+        const fn inverse(v: u16, i: usize) -> u64 {
+            ((1 << 15) - v as u64) << (16 * i)
+        }
+        Self(inverse(cdf[0], 0) | inverse(cdf[1], 1) | inverse(cdf[2], 2) | (cdf[4] as u64) << 48)
     }
 
     /// The reverse of [`Cdf4::new`].
