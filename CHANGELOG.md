@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Performance**
+
+- **Grid previews (`heifer`)**: output indices are computed once per tile row and column instead of once per pixel (`decode_preview_rgba8` on three 12 MP photos fitted to 2560×1360: `97 ms` → `60 ms`, `94 ms` → `72 ms` and `97 ms` → `75 ms`).
+
 ## 1.7.0 — 2026-12-16
 
 **Performance**
