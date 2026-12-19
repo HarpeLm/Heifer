@@ -370,10 +370,8 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
                 (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
                 (false, false) => base_value,
             });
-            for i in 0..h {
-                let start = plane.idx(x, y + i);
-                fill(&mut plane.data[start..][..w], avg);
-            }
+            let start = plane.idx(x, y);
+            fill_rect(&mut plane.data, start, plane.stride, (w, h), avg);
             return;
         }
         if b.angle_delta == 0 {
@@ -401,18 +399,12 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             if b.mode == 2 {
                 match (b.have_left, b.have_above) {
                     (false, true) => {
-                        let v = S::from_i32(plane.at(x, y - 1));
-                        for i in 0..h {
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], v);
-                        }
+                        let (v, start) = (S::from_i32(plane.at(x, y - 1)), plane.idx(x, y));
+                        fill_rect(&mut plane.data, start, plane.stride, (w, h), v);
                     }
                     (false, false) => {
-                        let v = S::from_i32(base_value + 1);
-                        for i in 0..h {
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], v);
-                        }
+                        let (v, start) = (S::from_i32(base_value + 1), plane.idx(x, y));
+                        fill_rect(&mut plane.data, start, plane.stride, (w, h), v);
                     }
                     _ => {
                         let n = h.min(b.max_y + 1 - y);
@@ -779,14 +771,10 @@ fn directional(
             let (from_left, row) = row.split_at_mut(n.min(w));
             for (j, p) in from_left.iter_mut().enumerate() {
                 let idx = ((i as i32) << 6) - (j as i32 + 1) * dy;
-                let base = idx >> (6 - up_left);
-                interpolate(
-                    std::slice::from_mut(p),
-                    left,
-                    base,
-                    up_left,
-                    ((idx << up_left) >> 1) & 0x1F,
-                );
+                let at = (OFF as i32 + (idx >> (6 - up_left))) as usize;
+                let shift = ((idx << up_left) >> 1) & 0x1F;
+                // `interpolate()` of one sample, upsampled or not.
+                *p = (left[at] * (32 - shift) + left[at + 1] * shift + 16) >> 5;
             }
             if !row.is_empty() {
                 let idx = ((n as i32) << 6) - from_above;
@@ -801,19 +789,19 @@ fn directional(
         }
     } else if p_angle > 180 {
         let dy = i32::from(DR_INTRA_DERIVATIVE[(270 - p_angle) as usize]);
-        let mut column = [0; 64];
+        // Where each column starts on the left edge, and its weights: row `i` reads `i` samples
+        // further, `1 << up_left` apart.
+        let (mut at, mut weights) = ([0usize; 64], [(0i32, 0i32); 64]);
         for j in 0..w {
             let idx = (j as i32 + 1) * dy;
-            let column = &mut column[..h];
-            interpolate(
-                column,
-                left,
-                idx >> (6 - up_left),
-                up_left,
-                ((idx << up_left) >> 1) & 0x1F,
-            );
-            for (row, &p) in pred.chunks_exact_mut(w).zip(&*column) {
-                row[j] = p;
+            at[j] = (OFF as i32 + (idx >> (6 - up_left))) as usize;
+            let shift = ((idx << up_left) >> 1) & 0x1F;
+            weights[j] = (32 - shift, shift);
+        }
+        for (i, row) in pred.chunks_exact_mut(w).enumerate() {
+            let step = i << up_left;
+            for ((p, &at), &(w0, w1)) in row.iter_mut().zip(&at).zip(&weights) {
+                *p = (left[at + step] * w0 + left[at + step + 1] * w1 + 16) >> 5;
             }
         }
     } else if p_angle == 90 {
@@ -1025,6 +1013,96 @@ mod tests {
                             a == c,
                             "mode {mode} delta {angle_delta} {log2w}x{log2h} {flags}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zones 2 and 3 of the directional process against its formulas (§7.11.2.4), without the
+    /// edge filter: `AboveRow` and `LeftCol` are then the samples around the block.
+    #[test]
+    fn directional_zones_2_and_3_match_the_spec() {
+        let mut seed = 3u32;
+        let data: Vec<u8> = (0..256 * 256)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let (x, y, stride) = (64, 64, 256);
+        let at = |c: usize, r: usize| i32::from(data[r * stride + c]);
+        for mode in 4..=7 {
+            for angle_delta in -3..=3 {
+                for log2w in 2..=6 {
+                    for log2h in 2..=6 {
+                        let (w, h) = (1usize << log2w, 1usize << log2h);
+                        let b = IntraBlock {
+                            x,
+                            y,
+                            log2w,
+                            log2h,
+                            have_left: true,
+                            have_above: true,
+                            have_above_right: true,
+                            have_below_left: true,
+                            mode,
+                            angle_delta,
+                            filter_intra_mode: None,
+                            edge_filter: false,
+                            smooth_neighbour: false,
+                            max_x: 255,
+                            max_y: 255,
+                            bit_depth: 8,
+                        };
+                        let mut plane = Plane {
+                            data: data.clone(),
+                            stride,
+                            x0: 0,
+                            y0: 0,
+                        };
+                        predict_intra(&mut plane, &b, &mut Scratch::new());
+                        // Index -1 of both is the corner; past 2 sides, the last sample again.
+                        let above_row = |i: i32| match i {
+                            -1 => at(x - 1, y - 1),
+                            _ => at(x + (i as usize).min(2 * w - 1), y - 1),
+                        };
+                        let left_col = |i: i32| match i {
+                            -1 => at(x - 1, y - 1),
+                            _ => at(x - 1, y + (i as usize).min(2 * h - 1)),
+                        };
+                        let p_angle = i32::from(MODE_TO_ANGLE[usize::from(mode)]) + angle_delta * 3;
+                        for i in 0..h as i32 {
+                            for j in 0..w as i32 {
+                                let blend = |edge: &dyn Fn(i32) -> i32, idx: i32, base: i32| {
+                                    let shift = (idx >> 1) & 0x1F;
+                                    round2(edge(base) * (32 - shift) + edge(base + 1) * shift, 5)
+                                };
+                                let expected = if p_angle > 180 {
+                                    let dy =
+                                        i32::from(DR_INTRA_DERIVATIVE[(270 - p_angle) as usize]);
+                                    let idx = (j + 1) * dy;
+                                    blend(&left_col, idx, (idx >> 6) + i)
+                                } else {
+                                    let dx =
+                                        i32::from(DR_INTRA_DERIVATIVE[(180 - p_angle) as usize]);
+                                    let dy =
+                                        i32::from(DR_INTRA_DERIVATIVE[(p_angle - 90) as usize]);
+                                    let idx = (j << 6) - (i + 1) * dx;
+                                    if idx >> 6 >= -1 {
+                                        blend(&above_row, idx, idx >> 6)
+                                    } else {
+                                        let idx = (i << 6) - (j + 1) * dy;
+                                        blend(&left_col, idx, idx >> 6)
+                                    }
+                                };
+                                let got = plane.at(x + j as usize, y + i as usize);
+                                assert_eq!(
+                                    got, expected,
+                                    "mode {mode} delta {angle_delta} {w}x{h} at {i},{j}"
+                                );
+                            }
+                        }
                     }
                 }
             }
