@@ -4,9 +4,10 @@
 Runs on macOS (Apple's ImageIO, through `sips`, is the reference decoder and one of the
 encoders), with ffmpeg (with libx265) and Python 3 with numpy:
 
-    python3 benchmarks/run.py
+    python3 benchmarks/run.py                 # everything
+    python3 benchmarks/run.py --decode-only   # HEIC decoding only, in Rust and in Node
 
-The test images come from the system (the Portrait backgrounds of macOS) or are generated, so
+The JavaScript part also needs Node and the heifer-js package built (scripts/build-npm.sh). The test images come from the system (the Portrait backgrounds of macOS) or are generated, so
 the measurements can be reproduced on any Mac.
 """
 import datetime, glob, json, os, platform, re, shutil, statistics, subprocess, sys
@@ -20,8 +21,8 @@ RELEASE = os.path.join(ROOT, "target/release")
 PORTRAIT = "/System/Library/PrivateFrameworks/Portrait.framework/Versions/A/Resources/backgrounds/image"
 
 
-def run(cmd, env=None, check=False):
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=check)
+def run(cmd, env=None, check=False, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=check, cwd=cwd)
 
 
 def build():
@@ -104,6 +105,48 @@ def bench_decode(files, threads_all):
                 if px.size == w * h * 4:
                     r["psnr"] = psnr(px.reshape(h, w, 4)[:, :, :3], ref)
             results.setdefault(name, {})[os.path.basename(f)] = r
+    return results
+
+
+# Decoders that always use every core, so have no one-thread time.
+ALL_CORES = {"heif-oxide"}
+JS_DIR = os.path.join(BENCH, "js")
+
+
+def bench_js(files):
+    """{decoder: {file: {"ms", "psnr"}}, "_versions": {...}}: heifer-js and the libheif-based
+    decoders of npm, in Node. Fidelity against Apple's output converted to sRGB, what a web page
+    shows: libheif leaves Display P3 colours unconverted."""
+    if shutil.which("node") is None or not os.path.exists(os.path.join(ROOT, "npm/pkg/wasm.js")):
+        return None
+    if not os.path.isdir(os.path.join(JS_DIR, "node_modules")):
+        run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], check=True, cwd=JS_DIR)
+    out_dir = os.path.join(WORK, "js")
+    os.makedirs(out_dir, exist_ok=True)
+    lines = run(["node", os.path.join(JS_DIR, "bench.mjs"), out_dir, *files]).stdout.splitlines()
+    srgb = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
+    results = {}
+    for line in lines:
+        f, name, ms, size = line.split("\t")
+        r = results.setdefault(name, {})[f] = {}
+        if ms == "ERR":
+            r["err"] = size
+            continue
+        r["ms"] = float(ms)
+        w, h = map(int, size.split("x"))
+        heic = next(p for p in files if os.path.basename(p) == f)
+        png = os.path.join(out_dir, f + ".apple-srgb.png")
+        run(["sips", "-s", "format", "png", "-m", srgb, heic, "--out", png])
+        ref = np.frombuffer(run_bytes(["ffmpeg", "-loglevel", "error", "-i", png, "-f", "rawvideo",
+                                       "-pix_fmt", "rgb24", "-"]), np.uint8)
+        px = np.fromfile(os.path.join(out_dir, f"{f}.{name.split(' ')[0]}.rgba"), np.uint8)
+        if ref.size == w * h * 3 and px.size == w * h * 4:
+            r["psnr"] = psnr(px.reshape(h, w, 4)[:, :, :3], ref.reshape(h, w, 3))
+    lock = json.load(open(os.path.join(JS_DIR, "package-lock.json")))["packages"]
+    results["_versions"] = {
+        "heifer-js": json.load(open(os.path.join(ROOT, "npm/package.json")))["version"],
+        **{k.split("/")[-1]: v["version"] for k, v in lock.items() if k.startswith("node_modules/")},
+    }
     return results
 
 
@@ -228,7 +271,8 @@ def bench_x265(image):
 def versions():
     lock = open(os.path.join(BENCH, "Cargo.lock")).read()
     v = {}
-    for name in ("heic-rs", "heic", "heic-decoder", "zune-heic", "still265", "imgalifier-heif", "imgalifier-avif"):
+    for name in ("heic-rs", "heic", "heic-decoder", "heif-oxide", "zune-heic", "still265", "imgalifier-heif",
+                 "imgalifier-avif"):
         m = re.search(rf'name = "{name}"\nversion = "([^"]+)"', lock)
         v[name] = m.group(1) if m else "?"
     heifer = re.search(r'version = "([^"]+)"', open(os.path.join(ROOT, "Cargo.toml")).read()).group(1)
@@ -591,7 +635,7 @@ def fmt_ms(v):
 
 
 def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc, threads, n_files,
-          libheif=None, avif=None):
+          libheif=None, avif=None, js=None):
     L = []
     L.append("# Benchmarks\n")
     L.append(f"heifer {heifer_version} against the other HEIC decoders and encoders, measured "
@@ -614,7 +658,8 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
         fid = f"{statistics.median(ps):.1f} / {ps[0]:.1f} dB" if ps else "—"
         t1 = sum(r["t1"] for r in ok)
         ta = sum(r.get("tall", r["t1"]) for r in ok)
-        L.append(f"| `{name}` | {len(ok)}/{n_files} | {fmt_ms(t1)} | {fmt_ms(ta)} | {fid} |")
+        one = "every core" if name in ALL_CORES else fmt_ms(t1)
+        L.append(f"| `{name}` | {len(ok)}/{n_files} | {one} | {fmt_ms(ta)} | {fid} |")
     L.append("")
     L.append("12 MP photo encoded by Apple (48 tiles):\n")
     L.append(f"| Decoder | 1 thread | {threads} threads | Fidelity vs Apple |")
@@ -625,14 +670,37 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
             L.append(f"| `{name}` | fails | | |")
         else:
             p = f"{r['psnr']:.1f} dB" if "psnr" in r else "—"
-            L.append(f"| `{name}` | {fmt_ms(r['t1'])} | {fmt_ms(r.get('tall'))} | {p} |")
+            one = "every core" if name in ALL_CORES else fmt_ms(r["t1"])
+            L.append(f"| `{name}` | {one} | {fmt_ms(r.get('tall'))} | {p} |")
     L.append("")
     failures = [(n, f, r["err"]) for n, per in decode.items() for f, r in per.items() if "err" in r]
     if failures:
         L.append("Failures: " + "; ".join(f"`{n}` on {f} ({e[:60]})" for n, f, e in failures) + ".\n")
     L.append("`zune-heic+hw` decodes with Apple's hardware decoder (VideoToolbox) and uses `unsafe` "
              "code; the others are software decoders. `imgalifier-heif` vendors the HEVC decoder of "
-             "`heifer-hevc-dec` 0.3.26.\n")
+             "`heifer-hevc-dec` 0.3.26. `heif-oxide` always decodes on every core, with no thread "
+             "setting.\n")
+    if js:
+        jv = js.get("_versions", {})
+        L.append("## In JavaScript\n")
+        L.append("Node " + run(["node", "--version"]).stdout.strip() + ", one thread for all: " +
+                 ", ".join(f"`{k}` {v}" for k, v in jv.items()) + ". `heic2any` and `heic-to` run "
+                 "only in browsers; like `heic-decode`, they decode with libheif. Fidelity: PSNR "
+                 "against Apple's decoder with its output converted to sRGB, what a web page shows "
+                 "correctly. libheif does not convert the Display P3 colours of iPhone photos.\n")
+        L.append("| Decoder | Files decoded | Total | 12 MP Apple photo | Fidelity vs Apple in sRGB (median / worst) |")
+        L.append("|---|---|---|---|---|")
+        for name, per in js.items():
+            if name == "_versions":
+                continue
+            ok = [r for r in per.values() if "ms" in r]
+            # The transparent image: Apple's PNG flattens its alpha, which no decoder does.
+            ps = sorted(r["psnr"] for f, r in per.items() if r.get("psnr") is not None and f != "alpha.heic")
+            fid = f"{statistics.median(ps):.1f} / {ps[0]:.1f} dB" if ps else "—"
+            a = per.get("apple12.heic", {})
+            L.append(f"| `{name}` | {len(ok)}/{n_files} | {fmt_ms(sum(r['ms'] for r in ok))} | "
+                     f"{fmt_ms(a.get('ms'))} | {fid} |")
+        L.append("")
 
     L.append("## Encoding\n")
     L.append("All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware "
@@ -765,7 +833,21 @@ def main():
         machine_desc, threads = machine()
         heifer_version, vers, ffmpeg_version = versions()
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
+        return
+    if sys.argv[1:] == ["--decode-only"]:
+        # HEIC decoding, in Rust and in JavaScript, keeping the other measurements.
+        build()
+        decode_set, _ = prepare()
+        machine_desc, threads = machine()
+        res_path = os.path.join(WORK, "results.json")
+        r = json.load(open(res_path))
+        r["decode"] = bench_decode(decode_set, threads)
+        r["js"] = bench_js(decode_set)
+        json.dump(r, open(res_path, "w"), indent=1, default=str)
+        heifer_version, vers, ffmpeg_version = versions()
+        print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
         return
     if sys.argv[1:] == ["--avif-only"]:
         build()
@@ -777,7 +859,7 @@ def main():
         r["avif"] = bench_avif(encode_set, threads)
         json.dump(r, open(res_path, "w"), indent=1, default=str)
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
         return
     build()
     decode_set, encode_set = prepare()
@@ -787,11 +869,12 @@ def main():
     x265 = bench_x265(encode_set[0])
     libheif = bench_libheif(encode_set[2], threads)
     avif = bench_avif(encode_set, threads)
+    js = bench_js(decode_set)
     heifer_version, vers, ffmpeg_version = versions()
-    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif, "avif": avif},
+    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif, "avif": avif, "js": js},
               open(os.path.join(WORK, "results.json"), "w"), indent=1, default=str)
     print(write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc,
-                threads, len(decode_set), libheif, avif))
+                threads, len(decode_set), libheif, avif, js))
 
 
 if __name__ == "__main__":
