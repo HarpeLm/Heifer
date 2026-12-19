@@ -2089,19 +2089,16 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
     sizes: &[u8; LINES],
     bit_depth: u32,
 ) -> bool {
-    // Neither filter changes a line that is constant across the edge. For the
-    // 6- and 14-tap filters, check the endpoints before the inner samples.
-    if size_of::<S>() == 1
-        && (H == 3 || H == 7)
-        && v[0] == v[L - 1]
-        && v[1..L - 1].iter().all(|row| *row == v[0])
-    {
+    // For long filters, check the endpoints first. Comparing the overlapping
+    // slices then checks that the first 13 samples of each line are equal.
+    if size_of::<S>() == 1 && H == 7 && v[0] == v[L - 1] && v[..L - 2] == v[1..L - 1] {
         return false;
     }
     let (q0, p0) = (H, H - 1);
     let one = S::from_u16(1 << (bit_depth - 8));
     let before = *v;
     let at = |i: usize, k: usize| before[i][k];
+    let mut changes = [S::ZERO; LINES];
     let [mut filtered, mut hev, mut flat, mut mid] = [[S::ZERO; LINES]; 4];
     for k in 0..LINES {
         mid[k] = mask(sizes[k] >= 2);
@@ -2113,7 +2110,7 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
         let (mut outer, mut far) = (inner, inner);
         if H >= 3 {
             let (vp2, vq2) = (at(p0 - 2, k), at(q0 + 2, k));
-            outer = outer.max(vp2.abs_diff(vp1)).max(vq2.abs_diff(vq1));
+            outer = vp2.abs_diff(vp1).max(vq2.abs_diff(vq1));
             far = far.max(vp2.abs_diff(vp0)).max(vq2.abs_diff(vq0));
             if H >= 4 {
                 let (vp3, vq3) = (at(p0 - 3, k), at(q0 + 3, k));
@@ -2123,8 +2120,14 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
             // Edges of size 4 only read 2 samples on each side.
             outer = inner.max(outer & mid[k]);
         }
-        // `blimit` is 193 at most for 8 bits: a saturated sum is over it.
         let across = vp0.abs_diff(vq0);
+        // With constant sides and a step of at most one, the four-tap
+        // adjustment rounds to zero. The six-tap average gives the opposite
+        // side at most 3/8 of the weight, so it also rounds back to the input.
+        if H == 3 {
+            changes[k] = outer | (across >> 1);
+        }
+        // For 8-bit samples a saturated sum exceeds the maximum `blimit` of 193.
         let across = across
             .saturating_add(across)
             .saturating_add(vp1.abs_diff(vq1) >> 1);
@@ -2135,6 +2138,9 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
         if H >= 3 {
             flat[k] = filtered[k] & mid[k] & mask(far <= one);
         }
+    }
+    if H == 3 && !any(&changes) {
+        return false;
     }
     if !any(&filtered) {
         return false;
@@ -2164,7 +2170,24 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
         }
     }
     if H == 3 {
-        wide::<2, 1, 3, S>(&before, v, &flat);
+        // Expand wide::<2, 1, 3> into four independent sums. The two
+        // sides and the middle four samples are shared between outputs.
+        for k in 0..LINES {
+            let at = |i: usize| before[i][k].to_u16();
+            let p = at(0) + at(1) + at(2);
+            let q = at(3) + at(4) + at(5);
+            let middle = at(1) + at(2) + at(3) + at(4);
+            let sums = [
+                2 * p + at(0) + at(3),
+                p + middle + at(3),
+                q + middle + at(2),
+                2 * q + at(5) + at(2),
+            ];
+            for (i, sum) in sums.into_iter().enumerate() {
+                let average = S::from_u16((sum + 4) >> 3);
+                v[i + 1][k] = (average & flat[k]) | (v[i + 1][k] & !flat[k]);
+            }
+        }
     } else {
         wide::<3, 0, 3, S>(&before, v, &flat);
     }
@@ -3648,6 +3671,38 @@ mod tests {
         }
         check::<3, 6>(2);
         check::<7, 14>(3);
+    }
+
+    #[test]
+    fn one_step_chroma_edges_round_back_to_the_input() {
+        let limits = Limits::<u8>::table(0, 8);
+        let sizes = group_sizes([1, 2, 1, 2]);
+        for low in 0..u8::MAX {
+            let p = std::array::from_fn(|k| low + (k % 2) as u8);
+            let q = std::array::from_fn(|k| low + ((k + 1) % 2) as u8);
+            let mut v = [p, p, p, q, q, q];
+            // Four-tap lines ignore the two outer samples.
+            for (k, &size) in sizes.iter().enumerate() {
+                if size == 1 {
+                    v[0][k] = 0;
+                    v[5][k] = 255;
+                }
+                let mut left = [i32::from(p[k]); 7];
+                let mut right = [i32::from(q[k]); 7];
+                let before = (left, right);
+                spec_line(&mut left, &mut right, taps(size, 1), 63, 0, 8);
+                assert_eq!((left, right), before);
+            }
+            let before = v;
+            assert!(!filter_group::<3, 6, u8>(&mut v, &limits[63], sizes, 8));
+            assert_eq!(v, before);
+        }
+        // A step of two must still be filtered.
+        let mut v = [[0; LINES]; 6];
+        v[3..].fill([2; LINES]);
+        let before = v;
+        assert!(filter_group::<3, 6, u8>(&mut v, &limits[63], sizes, 8));
+        assert_ne!(v, before);
     }
 
     /// The largest samples do not overflow the 16 bits of the filters, up to 12 bits.
