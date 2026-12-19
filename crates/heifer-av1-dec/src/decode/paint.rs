@@ -363,6 +363,27 @@ impl Painter {
             return;
         }
         let count = w.min(32) * h.min(32);
+        if bd == 10 && !lossless {
+            let start = out.idx(x, y);
+            let out = transform::Output {
+                data: &mut out.data[start..],
+                stride: out.stride,
+                flip_ud,
+                flip_lr,
+            };
+            transform::add_inverse_2d_10bit(
+                &self.dequant[..count],
+                rows,
+                log2w,
+                log2h,
+                tx_type,
+                row_shift,
+                out,
+                &mut self.transform_scratch,
+            );
+            self.dequant[..rows * w.min(32)].fill(0);
+            return;
+        }
         transform::inverse_2d_into(
             &self.dequant[..count],
             rows,
