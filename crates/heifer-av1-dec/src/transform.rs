@@ -555,18 +555,28 @@ fn transpose(m: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
 
 /// The transforms of the rows and of the columns.
 fn kinds(tx_type: u8) -> (Kind, Kind) {
-    (
-        match tx_type {
-            0 | 1 | 4 | 11 => Kind::Dct,
-            2 | 3 | 5..=8 | 13 | 15 => Kind::Adst,
-            _ => Kind::Identity,
-        },
-        match tx_type {
-            0 | 2 | 5 | 10 => Kind::Dct,
-            1 | 3 | 4 | 6..=8 | 12 | 14 => Kind::Adst,
-            _ => Kind::Identity,
-        },
-    )
+    /// `kinds` of every type, read from a table and not by branches.
+    const KINDS: [(Kind, Kind); 16] = {
+        let mut t = [(Kind::Identity, Kind::Identity); 16];
+        let mut i = 0;
+        while i < 16 {
+            t[i] = (
+                match i {
+                    0 | 1 | 4 | 11 => Kind::Dct,
+                    2 | 3 | 5..=8 | 13 | 15 => Kind::Adst,
+                    _ => Kind::Identity,
+                },
+                match i {
+                    0 | 2 | 5 | 10 => Kind::Dct,
+                    1 | 3 | 4 | 6..=8 | 12 | 14 => Kind::Adst,
+                    _ => Kind::Identity,
+                },
+            );
+            i += 1;
+        }
+        t
+    };
+    KINDS[usize::from(tx_type & 15)]
 }
 
 /// Takes one sample of each half of `from` in turn, `f` applied.
@@ -632,6 +642,30 @@ pub(crate) fn add_inverse_2d_8bit<S: Sample>(
     out: Output<'_, S>,
     scratch: &mut Scratch,
 ) {
+    let rc = (rows, cols);
+    // One 1D transform gives the whole block.
+    let (row_kind, col_kind) = kinds(tx_type);
+    let one = (rows == 1 && col_kind == Kind::Dct) || (cols == 1 && row_kind == Kind::Dct);
+    match (log2w, log2h, row_shift, one) {
+        (2, 2, 0, _) => return add_inverse_small::<4, 4, 4, 1, 1, 0, S>(coefs, rc, tx_type, out),
+        (3, 3, 1, false) => {
+            return add_inverse_small::<8, 8, 8, 1, 1, 1, S>(coefs, rc, tx_type, out);
+        }
+        (4, 4, 2, false) => {
+            return add_inverse_small::<16, 16, 8, 2, 2, 2, S>(coefs, rc, tx_type, out);
+        }
+        (3, 4, 1, false) => {
+            return add_inverse_small::<8, 16, 8, 1, 2, 1, S>(coefs, rc, tx_type, out);
+        }
+        (4, 3, 1, false) => {
+            return add_inverse_small::<16, 8, 8, 2, 1, 1, S>(coefs, rc, tx_type, out);
+        }
+        (3, 3, 1, true) => return add_inverse_line::<8, 8, 1, S>(coefs, rc, tx_type, out),
+        (4, 4, 2, true) => return add_inverse_line::<16, 16, 2, S>(coefs, rc, tx_type, out),
+        (3, 4, 1, true) => return add_inverse_line::<8, 16, 1, S>(coefs, rc, tx_type, out),
+        (4, 3, 1, true) => return add_inverse_line::<16, 8, 1, S>(coefs, rc, tx_type, out),
+        _ => {}
+    }
     if log2w.min(log2h) == 2 {
         add_inverse_2d::<4, S>(
             coefs,
@@ -654,6 +688,164 @@ pub(crate) fn add_inverse_2d_8bit<S: Sample>(
             out,
             scratch,
         );
+    }
+}
+
+/// The 1D transforms of `LEN` values of `L` rows or columns at once: `t[ i ]` holds value `i` of
+/// each, zero from `used` on.
+#[inline(always)]
+fn lanes<const LEN: usize, const L: usize>(t: &mut [[i16; L]; LEN], kind: Kind, used: usize) {
+    match (kind, LEN) {
+        (Kind::Identity, _) => {
+            let n = LEN.ilog2();
+            for v in t.as_flattened_mut() {
+                *v = identity(*v, n);
+            }
+        }
+        (Kind::Dct, 4) => for_each::<4, 4, L, false, i16>(t, |v| dct(v, 16)),
+        (Kind::Dct, 8) if used <= 4 => for_each::<8, 4, L, false, i16>(t, |v| dct(v, 16)),
+        (Kind::Dct, 8) => for_each::<8, 8, L, false, i16>(t, |v| dct(v, 16)),
+        (Kind::Dct, _) if used <= 4 => for_each::<16, 4, L, false, i16>(t, |v| dct(v, 16)),
+        (Kind::Dct, _) if used <= 8 => for_each::<16, 8, L, false, i16>(t, |v| dct(v, 16)),
+        (Kind::Dct, _) => for_each::<16, 16, L, false, i16>(t, |v| dct(v, 16)),
+        (_, 4) => for_each::<4, 4, L, false, i16>(t, adst4),
+        (_, 8) if used <= 4 => for_each::<8, 4, L, false, i16>(t, |v| adst8(v, 16)),
+        (_, 8) => for_each::<8, 8, L, false, i16>(t, |v| adst8(v, 16)),
+        (_, _) if used <= 8 => for_each::<16, 8, L, false, i16>(t, |v| adst16(v, 16)),
+        (_, _) => for_each::<16, 16, L, false, i16>(t, |v| adst16(v, 16)),
+    }
+}
+
+/// [`add_inverse_2d_8bit`] for `W` by `H` blocks of 4 to 16 samples whose row shift is `SHIFT`,
+/// `L` rows or columns at once, with `WL = W / L` and `HL = H / L`: the block stays in fixed-size
+/// arrays, with no loop on runtime sizes but the one on groups of `L` rows of coefficients.
+#[inline(never)]
+fn add_inverse_small<
+    const W: usize,
+    const H: usize,
+    const L: usize,
+    const WL: usize,
+    const HL: usize,
+    const SHIFT: u32,
+    S: Sample,
+>(
+    coefs: &mut [i16],
+    (rows, cols): (usize, usize),
+    tx_type: u8,
+    out: Output<'_, S>,
+) {
+    const { assert!(WL * L == W && HL * L == H && W <= 16 && H <= 16) };
+    let (row_kind, col_kind) = kinds(tx_type);
+    let coefs: &mut [[i16; H]; W] = (coefs.as_chunks_mut().0)
+        .first_chunk_mut()
+        .expect("W columns");
+    // The block as strips of `L` columns, which the column transforms change in place.
+    let mut strips = [[[0; L]; H]; WL];
+    for g in 0..rows.div_ceil(L).min(HL) {
+        // Column `j` of this group of `L` rows, as the values of these rows.
+        let mut t = [[0; L]; W];
+        for (t, column) in t.iter_mut().zip(coefs.iter_mut()) {
+            let column: &mut [i16; L] = column[g * L..].first_chunk_mut().expect("L rows");
+            *t = std::mem::replace(column, [0; L]);
+        }
+        if W == 2 * H || H == 2 * W {
+            for v in t.as_flattened_mut() {
+                *v = Value::mul(*v, 2896, 0, 0);
+            }
+        }
+        lanes(&mut t, row_kind, cols);
+        for (strip, t) in strips.iter_mut().zip(t.as_chunks::<L>().0) {
+            let to: &mut [[i16; L]; L] = strip[g * L..].first_chunk_mut().expect("L rows");
+            // `Round2( v, SHIFT )` without wider integers.
+            transpose16(t, to, |v| {
+                if SHIFT == 0 {
+                    v
+                } else {
+                    (v >> SHIFT) + (v >> (SHIFT - 1) & 1)
+                }
+            });
+        }
+    }
+    for strip in &mut strips {
+        lanes(strip, col_kind, rows);
+        if out.flip_ud {
+            strip.reverse();
+        }
+    }
+    if out.flip_lr {
+        strips.reverse();
+        for row in strips.as_flattened_mut() {
+            row.reverse();
+        }
+    }
+    for r in 0..H {
+        let px: &mut [S; W] = (out.data[r * out.stride..].first_chunk_mut()).expect("W samples");
+        for (px, strip) in px.as_chunks_mut::<L>().0.iter_mut().zip(&strips) {
+            let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
+            let sum: [i16; L] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
+            for (px, sum) in px.iter_mut().zip(sum) {
+                *px = S::from_i16(sum.clamp(0, 255));
+            }
+        }
+    }
+}
+
+/// [`add_inverse_2d_8bit`] for `W` by `H` blocks of 8 to 16 samples whose row shift is `SHIFT`,
+/// with one row of coefficients and a DCT down the columns, or one column and a DCT across the
+/// rows: as in [`add_inverse_2d`], every row or column of the residual is then the same, and one
+/// 1D transform gives it.
+#[inline(never)]
+fn add_inverse_line<const W: usize, const H: usize, const SHIFT: u32, S: Sample>(
+    coefs: &mut [i16],
+    (rows, cols): (usize, usize),
+    tx_type: u8,
+    out: Output<'_, S>,
+) {
+    const { assert!(W <= 16 && H <= 16) };
+    let (row_kind, col_kind) = kinds(tx_type);
+    let coefs: &mut [[i16; H]; W] = (coefs.as_chunks_mut().0)
+        .first_chunk_mut()
+        .expect("W columns");
+    let rect = W == 2 * H || H == 2 * W;
+    let dc = |v: i16| Value::mul(v, 2896, 0, 0);
+    // `Round2( v, SHIFT )` without wider integers.
+    let round = |v: i16| {
+        if SHIFT == 0 {
+            v
+        } else {
+            (v >> SHIFT) + (v >> (SHIFT - 1) & 1)
+        }
+    };
+    let to_add = |v: i16| (v >> 4) + (v >> 3 & 1);
+    // What is added to sample `k` of row `i`: `column[ i ] + row[ k ]`.
+    let (mut column, mut row) = ([0; H], [0; W]);
+    if rows == 1 && col_kind == Kind::Dct {
+        let mut t: [[i16; 1]; W] = std::array::from_fn(|j| {
+            let v = std::mem::take(&mut coefs[j][0]);
+            [if rect { dc(v) } else { v }]
+        });
+        lanes(&mut t, row_kind, cols);
+        row = t.map(|[v]| to_add(dc(round(v))));
+        if out.flip_lr {
+            row.reverse();
+        }
+    } else {
+        let mut t: [[i16; 1]; H] = std::array::from_fn(|i| {
+            let v = std::mem::take(&mut coefs[0][i]);
+            [round(dc(if rect { dc(v) } else { v }))]
+        });
+        lanes(&mut t, col_kind, rows);
+        column = t.map(|[v]| to_add(v));
+        if out.flip_ud {
+            column.reverse();
+        }
+    }
+    for (i, &c) in column.iter().enumerate() {
+        let px: &mut [S; W] = (out.data[i * out.stride..].first_chunk_mut()).expect("W samples");
+        let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c + row[k]));
+        for (px, sum) in px.iter_mut().zip(sum) {
+            *px = S::from_i16(sum.clamp(0, 255));
+        }
     }
 }
 
@@ -1329,5 +1521,77 @@ mod tests {
                 assert!(coefs.iter().all(|&c| c == 0), "{w}x{h} type {tx_type}");
             }
         }
+    }
+    /// [`add_inverse_small`] and [`add_inverse_line`], as [`add_inverse_2d_8bit`] picks them,
+    /// against the general path, which they replace, for every size and type they take, with one
+    /// row or one column of coefficients in half the rounds and extreme coefficients, where the
+    /// 16-bit arithmetic wraps, in the others.
+    #[test]
+    fn small_blocks_match_the_general_path() {
+        fn check<const W: usize, const H: usize, const L: usize, const SHIFT: u32>(
+            random: &mut impl FnMut(u32) -> u32,
+        ) {
+            let mut scratch = [0; SCRATCH];
+            let stride = W + 3;
+            for tx_type in 0..16 {
+                for round in 0..96 {
+                    let rows = if round % 4 == 1 {
+                        1
+                    } else {
+                        1 + random(H as u32) as usize
+                    };
+                    let cols = if round % 4 == 3 {
+                        1
+                    } else {
+                        1 + random(W as u32) as usize
+                    };
+                    let mut coefs = vec![0i16; W * H];
+                    for j in 0..cols {
+                        for i in 0..rows {
+                            coefs[j * H + i] = match (round % 2, random(4)) {
+                                (0, 0) => i16::MIN,
+                                (0, 1) => i16::MAX,
+                                (0, _) => random(65536) as i16,
+                                (_, 0) => 0,
+                                _ => random(4000) as i16 - 2000,
+                            };
+                        }
+                    }
+                    let (flip_ud, flip_lr) = (random(2) == 1, random(2) == 1);
+                    let before: Vec<u8> = (0..stride * H).map(|_| random(256) as u8).collect();
+                    let (mut fast, mut general) = (before.clone(), before.clone());
+                    let mut c = coefs.clone();
+                    let out = Output {
+                        data: &mut fast,
+                        stride,
+                        flip_ud,
+                        flip_lr,
+                    };
+                    let (log2w, log2h) = (W.ilog2(), H.ilog2());
+                    let (rc, s) = ((rows, cols), &mut scratch);
+                    add_inverse_2d_8bit(&mut c, rc, log2w, log2h, tx_type, SHIFT, out, s);
+                    assert!(c.iter().all(|&c| c == 0), "{W}x{H} type {tx_type}");
+                    let out = Output {
+                        data: &mut general,
+                        stride,
+                        flip_ud,
+                        flip_lr,
+                    };
+                    add_inverse_2d::<L, u8>(&mut coefs, rc, log2w, log2h, tx_type, SHIFT, out, s);
+                    let what = format!("{W}x{H} type {tx_type} rows {rows} cols {cols} {round}");
+                    assert_eq!(fast, general, "{what}");
+                }
+            }
+        }
+        let mut seed = 5u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        check::<4, 4, 4, 0>(&mut random);
+        check::<8, 8, 8, 1>(&mut random);
+        check::<16, 16, 8, 2>(&mut random);
+        check::<8, 16, 8, 1>(&mut random);
+        check::<16, 8, 8, 1>(&mut random);
     }
 }
