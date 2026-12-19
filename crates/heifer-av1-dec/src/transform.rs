@@ -1198,6 +1198,106 @@ pub fn inverse_2d_into(
     }
 }
 
+/// [`inverse_2d_into`] for 10-bit pictures, without the lossless transform, adding the residual
+/// to `out`. The rows take 32 bits, but the columns have 16 (`colRange`), as in 8-bit pictures:
+/// they go through the 16-bit column transforms of [`add_inverse_2d_8bit`], 8 at once.
+#[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
+pub(crate) fn add_inverse_2d_10bit<S: Sample>(
+    dequant: &[i32],
+    rows: usize,
+    log2w: u32,
+    log2h: u32,
+    tx_type: u8,
+    row_shift: u32,
+    out: Output<'_, S>,
+    scratch: &mut Scratch,
+) {
+    if log2w == 2 {
+        add_inverse_2d_10bit_n::<4, S>(
+            dequant, rows, log2w, log2h, tx_type, row_shift, out, scratch,
+        );
+    } else {
+        add_inverse_2d_10bit_n::<8, S>(
+            dequant, rows, log2w, log2h, tx_type, row_shift, out, scratch,
+        );
+    }
+}
+
+/// [`add_inverse_2d_10bit`] with columns in strips of `N`.
+#[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
+#[inline(never)]
+fn add_inverse_2d_10bit_n<const N: usize, S: Sample>(
+    dequant: &[i32],
+    rows: usize,
+    log2w: u32,
+    log2h: u32,
+    tx_type: u8,
+    row_shift: u32,
+    out: Output<'_, S>,
+    scratch: &mut Scratch,
+) {
+    let (w, h) = (1usize << log2w, 1usize << log2h);
+    let tw = w.min(32);
+    let (row_kind, col_kind) = kinds(tx_type);
+    let (strips, _) = scratch.split_at_mut(64 * 64);
+    // Strip `j` holds columns `j * N` to `j * N + N - 1`, row by row.
+    let strips = &mut strips.as_chunks_mut::<N>().0[..w * h / N];
+    let (used, rows) = (rows, rows.next_multiple_of(4));
+    let mut t = [[0i32; 4]; 64];
+    for i in (0..rows).step_by(4) {
+        for j in (0..tw).step_by(4) {
+            let m = std::array::from_fn(|k| dequant[(i + k) * tw + j..][..4].try_into().unwrap());
+            t[j..j + 4].copy_from_slice(&transpose(m));
+        }
+        if log2w.abs_diff(log2h) == 1 {
+            for v in &mut t[..tw] {
+                *v = v.map(|v| Value::<false>::mul(v, 2896, 0, 0));
+            }
+        }
+        transform_1d::<4, false, _>(&mut t[..w], row_kind, log2w, tw, 18);
+        for (strip, t) in strips.chunks_exact_mut(h).zip(t[..w].as_chunks::<N>().0) {
+            for k in 0..4 {
+                // Round2() then the clamp to 16 bits of the spec.
+                strip[i + k] = std::array::from_fn(|c| {
+                    round2(t[c][k], row_shift).clamp(i16::MIN.into(), i16::MAX.into()) as i16
+                });
+            }
+        }
+    }
+    for strip in strips.chunks_exact_mut(h) {
+        strip[rows..].fill([0; N]);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, used);
+        if out.flip_ud {
+            strip.reverse();
+        }
+    }
+    let add = |px: &mut [S; N], v: [i16; N]| {
+        let sum: [i16; N] = std::array::from_fn(|k| {
+            (px[k].to_i16() + (v[k] >> 4) + (v[k] >> 3 & 1)).clamp(0, 1023)
+        });
+        for (px, sum) in px.iter_mut().zip(sum) {
+            *px = S::from_i16(sum);
+        }
+    };
+    let rows = out.data.chunks_mut(out.stride).take(h).enumerate();
+    // The flip outside the loops, which then vectorize.
+    if out.flip_lr {
+        for (r, px) in rows {
+            for (j, px) in px[..w].as_chunks_mut::<N>().0.iter_mut().enumerate() {
+                let mut v = strips[(w / N - 1 - j) * h + r];
+                v.reverse();
+                add(px, v);
+            }
+        }
+    } else {
+        for (r, px) in rows {
+            for (j, px) in px[..w].as_chunks_mut::<N>().0.iter_mut().enumerate() {
+                add(px, strips[j * h + r]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn inverse_2d(
     dequant: &[i32],
@@ -1608,6 +1708,78 @@ mod tests {
             }
         }
     }
+
+    /// [`add_inverse_2d_10bit`] against the 32-bit transforms, for every size and type, flipped
+    /// or not, with coefficients up to 10-bit sizes.
+    #[test]
+    fn ten_bit_pictures_get_the_same_residual() {
+        use crate::spec_tables::{TRANSFORM_ROW_SHIFT, TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
+        let mut seed = 2u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut scratch = [0; SCRATCH];
+        for tx in 0..TX_WIDTH_LOG2.len() {
+            let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+            let (w, h) = (1usize << log2w, 1usize << log2h);
+            let (tw, th) = (w.min(32), h.min(32));
+            let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+            for tx_type in 0..16 {
+                if w.max(h) > 16 && tx_type != DCT_DCT && (tx_type != IDTX || w.max(h) > 32) {
+                    continue;
+                }
+                for round in 0..4 {
+                    let rows = 1 + random(th as u32) as usize;
+                    let cols = 1 + random(tw as u32) as usize;
+                    let mut dequant = vec![0i32; tw * th];
+                    for _ in 0..cols * rows / 4 + 1 {
+                        let (i, j) = (random(rows as u32) as usize, random(cols as u32) as usize);
+                        dequant[i * tw + j] = random(8000) as i32 - 4000;
+                    }
+                    let mut residual = vec![0; w * h];
+                    inverse_2d_into(
+                        &dequant,
+                        rows,
+                        log2w,
+                        log2h,
+                        tx_type,
+                        false,
+                        row_shift,
+                        10,
+                        &mut residual,
+                    );
+                    let (flip_ud, flip_lr) = (round & 1 == 1, round & 2 == 2);
+                    let before: Vec<u16> = (0..w * h).map(|_| random(1024) as u16).collect();
+                    let mut after = before.clone();
+                    let out = Output {
+                        data: &mut after,
+                        stride: w,
+                        flip_ud,
+                        flip_lr,
+                    };
+                    add_inverse_2d_10bit(
+                        &dequant,
+                        rows,
+                        log2w,
+                        log2h,
+                        tx_type,
+                        row_shift,
+                        out,
+                        &mut scratch,
+                    );
+                    for (at, &got) in after.iter().enumerate() {
+                        let (y, x) = (at / w, at % w);
+                        let i = if flip_ud { h - 1 - y } else { y };
+                        let j = if flip_lr { w - 1 - x } else { x };
+                        let want = (i32::from(before[at]) + residual[i * w + j]).clamp(0, 1023);
+                        assert_eq!(i32::from(got), want, "{w}x{h} type {tx_type} at {x}, {y}");
+                    }
+                }
+            }
+        }
+    }
+
     /// [`add_inverse_small`] and [`add_inverse_line`], as [`add_inverse_2d_8bit`] picks them,
     /// against the general path, which they replace, for every size and type they take, with one
     /// row or one column of coefficients in half the rounds and extreme coefficients, where the
