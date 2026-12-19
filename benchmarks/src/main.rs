@@ -95,6 +95,17 @@ fn decoders(threads: usize) -> Vec<(&'static str, Decoder)> {
                 Ok((img.width as u32, img.height as u32, rgb_to_rgba(&rgb.data)))
             }),
         ),
+        (
+            "heif-oxide",
+            Box::new(|data: &[u8]| {
+                // Always uses every core (`available_parallelism`): no thread setting.
+                let mut limits = heif_oxide::Limits::default();
+                limits.max_pixels = 1 << 30;
+                let img =
+                    heif_oxide::decode_bytes_with(data, &limits).map_err(|e| e.to_string())?;
+                Ok((img.width, img.height, img.to_rgba8()))
+            }),
+        ),
         ("zune-heic", zune(false)),
         ("zune-heic+hw", zune(true)),
         (
