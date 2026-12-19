@@ -1,0 +1,10 @@
+{
+  "name": "heifer-benchmarks-js",
+  "private": true,
+  "description": "Compares heifer-js with the libheif-based HEIC decoders of npm (see ../run.py)",
+  "type": "module",
+  "dependencies": {
+    "heic-decode": "2.1.0",
+    "libheif-js": "1.23.7"
+  }
+}
