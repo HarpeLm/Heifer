@@ -2107,7 +2107,7 @@ fn filter_group<const H: usize, const L: usize, S: Sample>(
 ) -> bool {
     // For long filters, check the endpoints first. Comparing the overlapping
     // slices then checks that the first 13 samples of each line are equal.
-    if size_of::<S>() == 1 && H == 7 && v[0] == v[L - 1] && v[..L - 2] == v[1..L - 1] {
+    if H == 7 && v[0] == v[L - 1] && v[..L - 2] == v[1..L - 1] {
         return false;
     }
     let (q0, p0) = (H, H - 1);
@@ -3687,6 +3687,16 @@ mod tests {
         }
         check::<3, 6>(2);
         check::<7, 14>(3);
+        let limits = Limits::<u16>::table(0, 10);
+        let line = std::array::from_fn(|k| (61 * k) as u16);
+        let mut v = [line; 14];
+        assert!(!filter_group::<7, 14, u16>(
+            &mut v,
+            &limits[63],
+            &[3; LINES],
+            10
+        ));
+        assert_eq!(v, [line; 14]);
     }
 
     #[test]
@@ -3728,14 +3738,19 @@ mod tests {
             let max = (1 << bit_depth) - 1;
             let table = Limits::<u16>::table(0, bit_depth);
             for sample in [0, max] {
+                // One step of 1 at the far end, so that constant lines do not skip the filters.
                 let mut v = [[sample; LINES]; 14];
+                v[0][0] = sample.abs_diff(1);
+                let before = v;
                 assert!(filter_group::<7, 14, u16>(
                     &mut v,
                     &table[63],
                     &[3; LINES],
                     bit_depth
                 ));
-                assert_eq!(v, [[sample; LINES]; 14]);
+                for (v, before) in v.iter().flatten().zip(before.iter().flatten()) {
+                    assert!(v.abs_diff(sample) <= 1 && v.abs_diff(*before) <= 1);
+                }
             }
         }
     }
