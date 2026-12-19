@@ -250,7 +250,11 @@ impl<S: Sample> FrameState<'_, S> {
         });
         let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
         let run_edges =
-            |plane: usize, pass: usize, band: &mut Band<'_, S>, rows: std::ops::Range<usize>| {
+            |plane: usize, pass: usize, bands: &mut [Band<'_, S>], rows: std::ops::Range<usize>| {
+                if self.tile_areas.is_empty() {
+                    self.deblock_area(plane, pass, rows, 0..self.mi_cols, bands, &levels, &limits);
+                    return;
+                }
                 // Rows of the same 64 samples are in the same tiles.
                 let step = if pass == 0 {
                     16
@@ -260,27 +264,32 @@ impl<S: Sample> FrameState<'_, S> {
                 for row in rows.clone().step_by(step) {
                     for cols in self.columns_left(pass, row) {
                         let rows = row..(row + step).min(rows.end);
-                        self.deblock_area(plane, pass, rows, cols, band, &levels, &limits);
+                        self.deblock_area(plane, pass, rows, cols, bands, &levels, &limits);
                     }
                 }
             };
-        let filtered = |plane: usize| plane == 0 || self.fh.loop_filter.level[1 + plane] != 0;
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
-            for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
+            for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
+                let plane = group.start;
+                let bands = &mut bands[group];
+                let band = &bands[0];
                 let sy = self.sub(plane).1;
                 let first = (band.first << sy) / 4;
                 let end = (((band.first + band.rows()) << sy) / 4).min(self.mi_rows);
-                run_edges(plane, 0, band, first..end);
+                run_edges(plane, 0, bands, first..end);
                 let skip = if first > 0 { 1 << sy } else { 0 };
-                run_edges(plane, 1, band, first + skip..end);
+                run_edges(plane, 1, bands, first + skip..end);
             }
         });
         let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
         run(self.bands(&mut planes, &around), 1, |mut bands| {
-            for (plane, band) in bands.iter_mut().enumerate().filter(|(p, _)| filtered(*p)) {
+            for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
+                let plane = group.start;
+                let bands = &mut bands[group];
+                let band = &bands[0];
                 let row = ((band.first << self.sub(plane).1) + 32) / 4;
                 if band.first > 0 && row < self.mi_rows {
-                    run_edges(plane, 1, band, row..row + 1);
+                    run_edges(plane, 1, bands, row..row + 1);
                 }
             }
         });
@@ -306,16 +315,18 @@ impl<S: Sample> FrameState<'_, S> {
         let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
         let first_col = cols.start + TILE_MARGIN;
         let mut planes = std::mem::take(&mut self.planes);
-        for (plane, p) in planes.iter_mut().enumerate() {
-            if plane > 0 && lf.level[1 + plane] == 0 {
-                continue;
-            }
-            let sy = self.sub(plane).1;
-            let mut band = Band {
+        let mut bands: Vec<_> = planes
+            .iter_mut()
+            .map(|p| Band {
                 data: &mut p.data,
                 first: p.y0,
                 stride: p.stride,
-            };
+            })
+            .collect();
+        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
+            let plane = group.start;
+            let bands = &mut bands[group];
+            let sy = self.sub(plane).1;
             for start in rows.clone().step_by(16) {
                 for pass in 0..2 {
                     let end = if pass == 0 {
@@ -331,7 +342,7 @@ impl<S: Sample> FrameState<'_, S> {
                     };
                     let rows = start + skip..(start + 16).min(rows.end);
                     let cols = first_col..end;
-                    self.deblock_area(plane, pass, rows, cols, &mut band, &levels, &limits);
+                    self.deblock_area(plane, pass, rows, cols, bands, &levels, &limits);
                 }
             }
         }
@@ -340,11 +351,7 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The columns of `row` whose edges `deblock_inside()` did not filter.
-    #[allow(clippy::single_range_in_vec_init)]
     fn columns_left(&self, pass: usize, row: usize) -> Vec<std::ops::Range<usize>> {
-        if self.tile_areas.is_empty() {
-            return vec![0..self.mi_cols];
-        }
         let mut left = Vec::new();
         for (rows, cols, inside) in &self.tile_areas {
             if !rows.contains(&row) {
@@ -370,7 +377,7 @@ impl<S: Sample> FrameState<'_, S> {
         pass: usize,
         rows: std::ops::Range<usize>,
         cols: std::ops::Range<usize>,
-        band: &mut Band<'_, S>,
+        bands: &mut [Band<'_, S>],
         levels: &Option<[i32; 4]>,
         limits: &[Limits<S>; 64],
     ) {
@@ -389,13 +396,19 @@ impl<S: Sample> FrameState<'_, S> {
         if uniform == Some(0) {
             return;
         }
+        let (band, other) = bands.split_first_mut().expect("at least one plane");
+        let mut chroma_v = other
+            .first_mut()
+            .zip(levels.as_ref())
+            .map(|(v, levels)| (v, GroupLimits::Uniform(&limits[levels[3] as usize])));
         let limits = match uniform {
             Some(lvl) => GroupLimits::Uniform(&limits[lvl as usize]),
             None => GroupLimits::PerEdge(limits),
         };
         let is_intra = self.fh.is_intra();
         let find = |row, col, units| {
-            let mut found = edges.find(row, col, units, uniform.unwrap_or(0) as u8);
+            // Uniform limits are passed separately, so only per-edge levels need packing.
+            let mut found = edges.find(row, col, units, 0);
             if uniform.is_some() && is_intra {
                 return found;
             }
@@ -420,7 +433,21 @@ impl<S: Sample> FrameState<'_, S> {
                 let x = ((col - self.mi_col0) * 4) >> sx;
                 let y = (row * 4) >> sy;
                 let bit_depth = self.bit_depth;
+                // The two six-tap filters fit side by side in one square.
+                // Partial groups at the bottom use the single-plane path.
+                if pass == 0 && groups.0 == 2 && size_of::<S>() == 1 {
+                    if let (GroupLimits::Uniform(ul), Some((v, GroupLimits::Uniform(vl)))) =
+                        (limits, &mut chroma_v)
+                    {
+                        if vertical_chroma(band, v, (x, y), groups.1, edges, [ul, vl]) {
+                            return;
+                        }
+                    }
+                }
                 deblock_groups(band, x, y, pass, plane, groups, edges, limits, bit_depth);
+                if let Some((v, limits)) = &mut chroma_v {
+                    deblock_groups(v, x, y, pass, 2, groups, edges, *limits, bit_depth);
+                }
             },
         );
     }
@@ -1124,6 +1151,26 @@ const UNITS: usize = 64;
 /// 4 samples, 2 for 8 and 3 for 16, or 0 without an edge to filter.
 type Edges = [u8; UNITS];
 
+/// The chroma planes use the same transform sizes and skip flags. When
+/// both levels are uniform, find their edges once and apply the two sets
+/// of limits independently.
+fn filter_planes(
+    num_planes: usize,
+    level: [u8; 4],
+    levels: Option<[i32; 4]>,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let paired = num_planes == 3
+        && level[2] != 0
+        && level[3] != 0
+        && levels.is_some_and(|l| l[2] != 0 && l[3] != 0);
+    (0..num_planes).filter_map(move |p| match p {
+        1 if paired => Some(1..3),
+        2 if paired => None,
+        _ if p == 0 || level[1 + p] != 0 => Some(p..p + 1),
+        _ => None,
+    })
+}
+
 /// Finds the edges of the transforms of a plane, for one pass (§7.14.2).
 struct TransformEdges<'a> {
     /// [`EDGE_SIZES`] of the transform of each unit.
@@ -1339,23 +1386,28 @@ fn deblock_groups<S: Sample>(
     }
 }
 
-/// The sizes of 4 [`Edges`] as an index of [`SIZE_LANES`], and their limits: those of their
-/// level, or else of each line.
+/// Expand the four edge sizes to one size per line.
+#[inline(always)]
+fn group_sizes(edges: [u8; 4]) -> &'static [u8; LINES] {
+    let sizes = edges
+        .iter()
+        .rev()
+        .fold(0, |c, e| c << 2 | usize::from(e & 3));
+    &SIZE_LANES[sizes]
+}
+
+/// The sizes and limits of a group, including any per-edge levels.
 #[inline(always)]
 fn group_lanes<'a, S: Sample>(
     edges: [u8; 4],
     limits: GroupLimits<'a, S>,
     mixed: &'a mut Option<Limits<S>>,
 ) -> (&'static [u8; LINES], &'a Limits<S>) {
-    let sizes = edges
-        .iter()
-        .rev()
-        .fold(0, |c, e| c << 2 | usize::from(e & 3));
     let limits = match limits {
         GroupLimits::Uniform(limits) => limits,
         GroupLimits::PerEdge(table) => mixed.insert(Limits::mixed(edges, table)),
     };
-    (&SIZE_LANES[sizes], limits)
+    (group_sizes(edges), limits)
 }
 
 /// When a whole pass has the same level, look up its limits just once.
@@ -1367,6 +1419,63 @@ enum GroupLimits<'a, S> {
 
 /// The bits, edges, filter limits and bit depth shared by groups of one size.
 type Groups<'a, S> = (u64, &'a [Edges; 4], GroupLimits<'a, S>, u32);
+
+/// Transpose eight samples from each chroma plane together. The edge
+/// sizes are shared, but each plane keeps its own filter thresholds.
+/// Returns false if the band cannot supply all 16 rows.
+#[inline(never)]
+fn vertical_chroma<S: Sample>(
+    u: &mut Band<'_, S>,
+    v: &mut Band<'_, S>,
+    (x0, y): (usize, usize),
+    mut bits: u64,
+    edges: &[Edges; 4],
+    [ul, vl]: [&Limits<S>; 2],
+) -> bool {
+    let stride = u.stride;
+    let row = (y - u.first) * stride;
+    let span = row..row + LINES * stride;
+    let (Some(ub), Some(vb)) = (u.data.get_mut(span.clone()), v.data.get_mut(span)) else {
+        return false;
+    };
+    let mut ur = ub.chunks_exact_mut(stride);
+    let mut vr = vb.chunks_exact_mut(stride);
+    let u: [&mut [S]; LINES] = std::array::from_fn(|_| ur.next().expect("16 rows"));
+    let v: [&mut [S]; LINES] = std::array::from_fn(|_| vr.next().expect("16 rows"));
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let Some(left) = (x0 + 4 * i).checked_sub(4) else {
+            continue;
+        };
+        let sizes = group_sizes([edges[0][i], edges[1][i], edges[2][i], edges[3][i]]);
+        let lines = std::array::from_fn(|k| {
+            let mut line = [S::ZERO; LINES];
+            line[..8].copy_from_slice(&u[k][left..left + 8]);
+            line[8..].copy_from_slice(&v[k][left..left + 8]);
+            line
+        });
+        let mut cols = transpose_square(lines);
+        let filter = |columns: &mut [Lines<S>], limits: &Limits<S>| {
+            filter_group::<3, 6, S>(
+                columns[1..].first_chunk_mut().expect("six samples"),
+                limits,
+                sizes,
+                8,
+            )
+        };
+        let filtered_u = filter(&mut cols[..8], ul);
+        let filtered_v = filter(&mut cols[8..], vl);
+        if filtered_u || filtered_v {
+            let lines = transpose_square(cols);
+            for (k, line) in lines.iter().enumerate() {
+                u[k][left..left + 8].copy_from_slice(&line[..8]);
+                v[k][left..left + 8].copy_from_slice(&line[8..]);
+            }
+        }
+    }
+    true
+}
 
 /// Filters the 16 lines of the vertical edges of [`deblock_groups`]: rows are lines. `H` samples
 /// are read on each side, `L` in all. The transforms have `C / 2` columns or more on each side.
@@ -1417,13 +1526,17 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
         // Transposed in registers: through memory, the loads would wait for the stores of
         // smaller parts of them.
         let mut v = [[S::ZERO; LINES]; C];
-        for (half, v) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let start = left + 8 * half;
+        if C == LINES {
+            let lines = std::array::from_fn(|k| {
+                *rows[k][left..].first_chunk::<LINES>().expect("16 samples")
+            });
+            v.copy_from_slice(&transpose_square(lines));
+        } else {
             let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
-                let row = &rows[k][start..start + 8];
+                let row = &rows[k][left..left + 8];
                 std::array::from_fn(|i| row[i % 8])
             });
-            *v = transpose(&lines);
+            *v.first_chunk_mut().expect("C == 8") = transpose(&lines);
         }
         if H < 4 {
             // Keep only the columns the filter reads. For short filters this
@@ -1442,12 +1555,16 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
         if !filter_group::<H, L, S>(filtered, limits, sizes, bit_depth) {
             continue;
         }
-        for (half, v) in v.as_chunks::<8>().0.iter().enumerate() {
-            let mut lines = [[S::ZERO; 8]; LINES];
-            transpose_back(v, &mut lines);
-            let start = left + 8 * half;
+        if C == LINES {
+            let lines = transpose_square(*v.first_chunk().expect("C == LINES"));
             for (line, row) in lines.iter().zip(&mut rows) {
-                row[start..start + 8].copy_from_slice(line);
+                row[left..left + LINES].copy_from_slice(line);
+            }
+        } else {
+            let mut lines = [[S::ZERO; 8]; LINES];
+            transpose_back(v.first_chunk().expect("C == 8"), &mut lines);
+            for (line, row) in lines.iter().zip(&mut rows) {
+                row[left..left + 8].copy_from_slice(line);
             }
         }
     }
@@ -1918,6 +2035,21 @@ fn transpose<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; 8] {
         x = y;
     }
     x
+}
+
+/// Transposes all 16 columns of a long vertical filter together. Each round
+/// of [`zip`] rotates the sample index by one bit. Four rounds exchange
+/// the row and column indices, in either direction.
+#[inline(always)]
+fn transpose_square<S: Sample>(mut lines: [Lines<S>; LINES]) -> [Lines<S>; LINES] {
+    for _ in 0..4 {
+        let mut next = lines;
+        for i in 0..8 {
+            (next[2 * i], next[2 * i + 1]) = zip(lines[i], lines[i + 8]);
+        }
+        lines = next;
+    }
+    lines
 }
 
 /// Takes one value of each of the `N` parts of `from` in turn, `LEN` in all.
@@ -3031,6 +3163,77 @@ fn box_filter<S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_chroma_edges_require_two_active_uniform_levels() {
+        let levels = Some([8, 8, 4, 12]);
+        let active = [8, 8, 4, 12];
+        assert!(filter_planes(3, active, levels).eq([0..1, 1..3]));
+        assert!(filter_planes(3, active, None).eq([0..1, 1..2, 2..3]));
+        assert!(filter_planes(3, active, Some([8, 8, 0, 12])).eq([0..1, 1..2, 2..3]));
+        assert!(filter_planes(3, [8, 8, 0, 12], levels).eq([0..1, 2..3]));
+        assert!(filter_planes(3, [8, 8, 4, 0], levels).eq([0..1, 1..2]));
+        assert!(filter_planes(1, active, levels).eq(std::iter::once(0..1)));
+    }
+
+    #[test]
+    fn paired_vertical_chroma_matches_separate_planes() {
+        let table = Limits::<u8>::table(0, 8);
+        let limits = [&table[3], &table[27]];
+        let mut edges = [[0; UNITS]; 4];
+        for (i, row) in edges.iter_mut().enumerate() {
+            row[2] = [2, 1, 0, 2][i];
+            row[4] = [1, 2, 2, 0][i];
+        }
+        let bits = (1 << 2) | (1 << 4);
+        let mut planes: [[u8; 24 * LINES]; 2] = std::array::from_fn(|p| {
+            std::array::from_fn(|i| (40 + 10 * p + i / 24 + (i % 24 / 8) * (2 + 5 * p)) as u8)
+        });
+        let mut expected = planes;
+        for (data, limit) in expected.iter_mut().zip(limits) {
+            vertical_groups::<3, 6, 8, u8>(
+                data,
+                (0, 0, 24),
+                (bits, &edges, GroupLimits::Uniform(limit), 8),
+            );
+        }
+        assert_ne!(expected[0], planes[0]);
+        assert_ne!(expected[1], planes[1]);
+        let [mut u, mut v] = planes.each_mut().map(|data| Band {
+            data,
+            first: 0,
+            stride: 24,
+        });
+        assert!(!vertical_chroma(
+            &mut u,
+            &mut v,
+            (0, 4),
+            bits,
+            &edges,
+            limits
+        ));
+        assert!(vertical_chroma(
+            &mut u,
+            &mut v,
+            (0, 0),
+            bits,
+            &edges,
+            limits
+        ));
+        assert_eq!(planes, expected);
+    }
+
+    #[test]
+    fn square_transpose_swaps_rows_and_columns() {
+        let rows = std::array::from_fn(|i| std::array::from_fn(|j| (16 * i + j) as u8));
+        let columns = transpose_square(rows);
+        for (j, column) in columns.iter().enumerate() {
+            for (i, sample) in column.iter().enumerate() {
+                assert_eq!(*sample, rows[i][j]);
+            }
+        }
+        assert_eq!(transpose_square(columns), rows);
+    }
 
     /// `cdef_direction()` against the loops of §7.15.2, on random, flat and checkerboard blocks
     /// of 8, 10 and 12 bits.
