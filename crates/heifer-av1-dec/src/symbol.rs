@@ -333,6 +333,96 @@ impl Cdf4 {
 mod tests {
     use super::*;
 
+    /// `read_symbol()` as the spec writes it: the first symbol whose scaled value is not above
+    /// `SymbolValue`, then the update value by value. The reference for [`SymbolDecoder::symbol`].
+    fn spec_symbol<const L: usize>(d: &mut SymbolDecoder, cdf: &mut [u16; L]) -> usize {
+        let n = L - 1;
+        let (value, r8) = (d.value(), d.range >> 8);
+        let (mut symbol, mut prev, mut cur) = (n - 1, d.range, 0);
+        for (s, &c) in cdf[..n - 1].iter().enumerate() {
+            let v = ((r8 * ((32768 - u32::from(c)) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+                + EC_MIN_PROB * (n - 1 - s) as u32;
+            if value >= v {
+                (symbol, cur) = (s, v);
+                break;
+            }
+            prev = v;
+        }
+        d.window -= u64::from(cur) << 48;
+        d.renormalize(prev - cur);
+        if !d.disable_update {
+            let count = cdf[n];
+            let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
+            for (i, p) in cdf[..n - 1].iter_mut().enumerate() {
+                if i < symbol {
+                    *p -= *p >> rate;
+                } else {
+                    *p += (32768 - *p) >> rate;
+                }
+            }
+            cdf[n] += u16::from(count < 32);
+        }
+        symbol
+    }
+
+    /// Random CDFs of `L - 1` symbols, with equal neighbours and the extreme values, read from
+    /// random data by both readers.
+    fn symbol_matches_the_spec<const L: usize>() {
+        let mut seed = L as u32;
+        let data: Vec<u8> = (0..20_000).map(|_| lcg(&mut seed) as u8).collect();
+        for round in 0..40 {
+            let mut values: Vec<u16> = (0..L - 2)
+                .map(|_| match lcg(&mut seed) % 8 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 32767,
+                    3 => 32768,
+                    _ => (lcg(&mut seed) % 32769) as u16,
+                })
+                .collect();
+            values.sort_unstable();
+            let mut cdf = [0; L];
+            cdf[..L - 2].copy_from_slice(&values);
+            cdf[L - 2] = 32768;
+            cdf[L - 1] = [0, 15, 16, 31, 32][round % 5];
+            let mut expected = cdf;
+            let mut a = SymbolDecoder::new(&data, round % 7 == 3).unwrap();
+            let mut b = a.clone();
+            for i in 0..3_000 {
+                let symbol = b.symbol(&mut cdf);
+                assert_eq!(
+                    symbol,
+                    spec_symbol(&mut a, &mut expected),
+                    "L {L}, read {i}"
+                );
+                assert_eq!(cdf, expected, "L {L}, read {i}");
+                assert_eq!(
+                    (a.window, a.range, a.lookahead),
+                    (b.window, b.range, b.lookahead)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_cdf_size_reads_as_the_spec() {
+        symbol_matches_the_spec::<3>();
+        symbol_matches_the_spec::<4>();
+        symbol_matches_the_spec::<5>();
+        symbol_matches_the_spec::<6>();
+        symbol_matches_the_spec::<7>();
+        symbol_matches_the_spec::<8>();
+        symbol_matches_the_spec::<9>();
+        symbol_matches_the_spec::<10>();
+        symbol_matches_the_spec::<11>();
+        symbol_matches_the_spec::<12>();
+        symbol_matches_the_spec::<13>();
+        symbol_matches_the_spec::<14>();
+        symbol_matches_the_spec::<15>();
+        symbol_matches_the_spec::<16>();
+        symbol_matches_the_spec::<17>();
+    }
+
     #[test]
     fn packed_cdf_reads_as_the_unpacked_one() {
         let mut seed = 1u32;
