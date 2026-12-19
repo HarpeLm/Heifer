@@ -431,8 +431,12 @@ fn decode_coded_typed<S: Sample>(
         f.allocate_planes();
         f.merge_planes(&tile_planes, threads);
     } else {
+        // One painter for all the tiles: clearing its buffers for each costs more than small
+        // tiles take to decode.
+        let mut paint = Painter::new(f.bit_depth, (f.sub_x, f.sub_y));
         for (num, tile) in frame.tiles.iter().enumerate() {
-            let cdfs = TileDecoder::new(&mut f, tile)?.decode(&spare)?;
+            let cdfs;
+            (cdfs, paint) = TileDecoder::new(&mut f, tile, paint)?.decode(&spare)?;
             if keep(num) {
                 saved = Some(cdfs);
             }
@@ -712,7 +716,8 @@ impl<'h, S: Sample> FrameState<'h, S> {
         t.refs.clone_from(&self.refs);
         t.prev_segment_ids = Arc::clone(&self.prev_segment_ids);
         t.motion_field = Arc::clone(&self.motion_field);
-        let cdfs = TileDecoder::new(&mut t, tile)?.decode(spare)?;
+        let paint = Painter::new(t.bit_depth, (t.sub_x, t.sub_y));
+        let (cdfs, _) = TileDecoder::new(&mut t, tile, paint)?.decode(spare)?;
         Ok((t, cdfs))
     }
 
@@ -1258,7 +1263,8 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
 }
 
 impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
-    fn new(f: &'f mut FrameState<'h, S>, tile: &Tile<'h>) -> Result<Self, Error> {
+    /// The decoder of `tile`, which paints with `paint`: one whose buffers are back to zero.
+    fn new(f: &'f mut FrameState<'h, S>, tile: &Tile<'h>, paint: Painter) -> Result<Self, Error> {
         let info = &f.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let q = f.fh.quantization.base_q_idx;
@@ -1287,7 +1293,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             stack: MvStack::default(),
             cand_list: Default::default(),
             levels: Box::new([0; LEVEL_STRIDE * 36]),
-            paint: Painter::new(f.bit_depth, (f.sub_x, f.sub_y)),
+            paint,
             queue: None,
             nonzero: Box::new([0; 1024]),
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
@@ -1328,9 +1334,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
     }
 
-    /// `decode_tile()`; returns the tile's final CDFs. A thread among the `spare` ones, once there
-    /// is one, makes the changes to the samples.
-    fn decode(mut self, spare: &AtomicUsize) -> Result<Box<Cdfs>, Error> {
+    /// `decode_tile()`; returns the tile's final CDFs and the painter, for the next tile. A thread
+    /// among the `spare` ones, once there is one, makes the changes to the samples.
+    fn decode(mut self, spare: &AtomicUsize) -> Result<(Box<Cdfs>, Painter), Error> {
         // Inter blocks and block copies are predicted as they are read.
         let splits = self.f.fh.is_intra() && !self.f.fh.allow_intrabc;
         let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
@@ -1366,7 +1372,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             result
         })?;
         self.sd.finish()?;
-        Ok(self.cdf)
+        Ok((self.cdf, self.paint))
     }
 
     /// Decodes the row of superblocks that starts at `r`.
