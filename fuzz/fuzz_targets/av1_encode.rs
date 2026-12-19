@@ -29,10 +29,12 @@ fuzz_target!(|data: &[u8]| {
     };
     let seq_mode = flags & 64 != 0;
     let use_gop = flags & 128 != 0;
-    let limit = if seq_mode || speed == SpeedPreset::Slow {
-        36
-    } else {
-        64
+    // Sequences at the slow preset search every partition of up to 6 frames: at 36×36 (12-bit
+    // 4:4:4, q 1) one run took over 10 s under the sanitizers on CI and was reported as slow.
+    let limit = match (seq_mode, speed == SpeedPreset::Slow) {
+        (true, true) => 20,
+        (true, false) | (false, true) => 36,
+        (false, false) => 64,
     };
     let (w, h) = (usize::from(*w % limit) + 1, usize::from(*h % limit) + 1);
     let monochrome = chroma_format == ChromaFormat::Monochrome;
