@@ -1265,7 +1265,7 @@ fn add_inverse_2d_10bit_n<const N: usize, S: Sample>(
         }
     }
     for strip in strips.chunks_exact_mut(h) {
-        strip[rows..].fill([0; N]);
+        // Values from `used` on are zero: the transform clears those it reads.
         transform_1d_8bit::<N>(strip, col_kind, log2h, used);
         if out.flip_ud {
             strip.reverse();
