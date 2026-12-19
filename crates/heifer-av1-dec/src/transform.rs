@@ -187,44 +187,63 @@ fn hd<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, flip: b
     (t[a], t[b]) = V::hadamard(t[a], t[b], r);
 }
 
+/// Writes out `body` for `i` from 0 to `n - 1`: compilers keep some of the loops of [`dct`],
+/// whose arrays then stay in memory, where the zero inputs of short blocks are not seen.
+macro_rules! unroll {
+    (@go $i:ident $body:expr; $($k:literal)*) => { $({ let $i: usize = $k; $body; })* };
+    (2, |$i:ident| $body:expr) => { unroll!(@go $i $body; 0 1) };
+    (4, |$i:ident| $body:expr) => { unroll!(@go $i $body; 0 1 2 3) };
+    (8, |$i:ident| $body:expr) => { unroll!(@go $i $body; 0 1 2 3 4 5 6 7) };
+    (16, |$i:ident| $body:expr) => { unroll!(@go $i $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
+    (32, |$i:ident| $body:expr) => {
+        unroll!(@go $i $body; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+    };
+}
+
 /// The inverse DCT process.
 #[inline(always)]
 fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: u32) {
-    let n = LEN.ilog2();
     let copy = *t;
     for (i, v) in t.iter_mut().enumerate() {
-        *v = copy[brev(n, i)];
+        *v = copy[brev(LEN.ilog2(), i)];
     }
+    dct_steps(t, r);
+}
+
+/// [`dct`] of values already in bit-reversed order.
+#[inline(always)]
+fn dct_steps<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: u32) {
+    let n = LEN.ilog2();
     let b =
         |t: &mut [V], a: usize, b: usize, angle: usize, flip: bool| bf(t, a, b, angle as i32, flip);
     if n == 6 {
-        for i in 0..16 {
+        unroll!(16, |i| {
             b(t, 32 + i, 63 - i, 63 - 4 * brev(4, i), false);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             b(t, 16 + i, 31 - i, 6 + (brev(3, 7 - i) << 3), false);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..16 {
+        unroll!(16, |i| {
             hd(t, 32 + i * 2, 33 + i * 2, i & 1 == 1, r);
-        }
+        });
     }
     if n >= 4 {
-        for i in 0..4 {
+        unroll!(4, |i| {
             b(t, 8 + i, 15 - i, 12 + (brev(2, 3 - i) << 4), false);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             hd(t, 16 + 2 * i, 17 + 2 * i, i & 1 == 1, r);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..4 {
-            for j in 0..2 {
+        unroll!(4, |i| {
+            unroll!(2, |j| {
                 b(
                     t,
                     62 - i * 4 - j,
@@ -232,22 +251,22 @@ fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: 
                     60 - 16 * brev(2, i) + 64 * j,
                     true,
                 );
-            }
-        }
+            });
+        });
     }
     if n >= 3 {
-        for i in 0..2 {
+        unroll!(2, |i| {
             b(t, 4 + i, 7 - i, 56 - 32 * i, false);
-        }
+        });
     }
     if n >= 4 {
-        for i in 0..4 {
+        unroll!(4, |i| {
             hd(t, 8 + 2 * i, 9 + 2 * i, i & 1 == 1, r);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..2 {
-            for j in 0..2 {
+        unroll!(2, |i| {
+            unroll!(2, |j| {
                 b(
                     t,
                     30 - 4 * i - j,
@@ -255,39 +274,39 @@ fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: 
                     24 + (j << 6) + ((1 - i) << 5),
                     true,
                 );
-            }
-        }
+            });
+        });
     }
     if n == 6 {
-        for i in 0..8 {
-            for j in 0..2 {
+        unroll!(8, |i| {
+            unroll!(2, |j| {
                 hd(t, 32 + i * 4 + j, 35 + i * 4 - j, i & 1 == 1, r);
-            }
-        }
+            });
+        });
     }
-    for i in 0..2 {
+    unroll!(2, |i| {
         b(t, 2 * i, 2 * i + 1, 32 + 16 * i, i == 0);
-    }
+    });
     if n >= 3 {
-        for i in 0..2 {
+        unroll!(2, |i| {
             hd(t, 4 + 2 * i, 5 + 2 * i, i == 1, r);
-        }
+        });
     }
     if n >= 4 {
-        for i in 0..2 {
+        unroll!(2, |i| {
             b(t, 14 - i, 9 + i, 48 + 64 * i, true);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..4 {
-            for j in 0..2 {
+        unroll!(4, |i| {
+            unroll!(2, |j| {
                 hd(t, 16 + 4 * i + j, 19 + 4 * i - j, i & 1 == 1, r);
-            }
-        }
+            });
+        });
     }
     if n == 6 {
-        for i in 0..2 {
-            for j in 0..4 {
+        unroll!(2, |i| {
+            unroll!(4, |j| {
                 b(
                     t,
                     61 - i * 8 - j,
@@ -295,86 +314,86 @@ fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: 
                     56 - i * 32 + (j >> 1) * 64,
                     true,
                 );
-            }
-        }
+            });
+        });
     }
-    for i in 0..2 {
+    unroll!(2, |i| {
         hd(t, i, 3 - i, false, r);
-    }
+    });
     if n >= 3 {
         b(t, 6, 5, 32, true);
     }
     if n >= 4 {
-        for i in 0..2 {
-            for j in 0..2 {
+        unroll!(2, |i| {
+            unroll!(2, |j| {
                 hd(t, 8 + 4 * i + j, 11 + 4 * i - j, i == 1, r);
-            }
-        }
+            });
+        });
     }
     if n >= 5 {
-        for i in 0..4 {
+        unroll!(4, |i| {
             b(t, 29 - i, 18 + i, 48 + (i >> 1) * 64, true);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..4 {
-            for j in 0..4 {
+        unroll!(4, |i| {
+            unroll!(4, |j| {
                 hd(t, 32 + 8 * i + j, 39 + 8 * i - j, i & 1 == 1, r);
-            }
-        }
+            });
+        });
     }
     if n >= 3 {
-        for i in 0..4 {
+        unroll!(4, |i| {
             hd(t, i, 7 - i, false, r);
-        }
+        });
     }
     if n >= 4 {
-        for i in 0..2 {
+        unroll!(2, |i| {
             b(t, 13 - i, 10 + i, 32, true);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..2 {
-            for j in 0..4 {
+        unroll!(2, |i| {
+            unroll!(4, |j| {
                 hd(t, 16 + i * 8 + j, 23 + i * 8 - j, i == 1, r);
-            }
-        }
+            });
+        });
     }
     if n == 6 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             b(t, 59 - i, 36 + i, if i < 4 { 48 } else { 112 }, true);
-        }
+        });
     }
     if n >= 4 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             hd(t, i, 15 - i, false, r);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..4 {
+        unroll!(4, |i| {
             b(t, 27 - i, 20 + i, 32, true);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             hd(t, 32 + i, 47 - i, false, r);
             hd(t, 48 + i, 63 - i, true, r);
-        }
+        });
     }
     if n >= 5 {
-        for i in 0..16 {
+        unroll!(16, |i| {
             hd(t, i, 31 - i, false, r);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..8 {
+        unroll!(8, |i| {
             b(t, 55 - i, 40 + i, 32, true);
-        }
+        });
     }
     if n == 6 {
-        for i in 0..32 {
+        unroll!(32, |i| {
             hd(t, i, 63 - i, false, r);
-        }
+        });
     }
 }
 
@@ -604,12 +623,14 @@ fn transform_1d_8bit<const N: usize>(t: &mut [[i16; N]], kind: Kind, n: u32, use
 fn dct64_lanes<const N: usize, const USED: usize>(t: &mut [[i16; N]; 64], used: usize) {
     // Values from `USED` on are known zeros, whose steps compilers remove.
     let mut v = [[0; N]; 64];
-    for (i, (v, t)) in v.iter_mut().zip(&*t).take(USED).enumerate() {
+    // In bit-reversed order at fixed indices: the permutation of `dct()` is a loop that compilers
+    // keep, which would hide the zeros.
+    for i in 0..USED {
         if i < used {
-            *v = *t;
+            v[brev(6, i)] = t[i];
         }
     }
-    dct::<64, false, [i16; N]>(&mut v, 16);
+    dct_steps::<64, false, [i16; N]>(&mut v, 16);
     *t = v;
 }
 
