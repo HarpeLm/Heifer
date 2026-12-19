@@ -171,6 +171,17 @@ impl Painter {
 
     /// The predict chroma from luma process.
     pub fn cfl<S: Sample>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
+        match TX_WIDTH_LOG2[usize::from(cfl.tx)] {
+            2 => self.cfl_w::<4, S>(planes, cfl),
+            3 => self.cfl_w::<8, S>(planes, cfl),
+            4 => self.cfl_w::<16, S>(planes, cfl),
+            _ => self.cfl_w::<32, S>(planes, cfl),
+        }
+    }
+
+    /// [`Painter::cfl`] of a block `W` samples wide: its rows stay in fixed-size arrays.
+    #[inline(never)]
+    fn cfl_w<const W: usize, S: Sample>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
         let &Cfl {
             plane,
             x: start_x,
@@ -179,18 +190,52 @@ impl Painter {
             alpha,
             luma_end,
         } = cfl;
-        let (plane, tx) = (usize::from(plane), usize::from(tx));
-        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
-        let (w, h) = (1usize << log2w, 1usize << log2h);
+        let plane = usize::from(plane);
+        let log2h = u32::from(TX_HEIGHT_LOG2[usize::from(tx)]);
+        let h = 1usize << log2h;
         let (sx, sy) = self.sub;
+        let max = (1 << self.bit_depth) - 1;
+        // 4:4:4 inside the decoded luma: the samples straight from it, with no copy.
+        if (sx, sy) == (0, 0) && start_x + W <= luma_end.0 && start_y + h <= luma_end.1 {
+            let (luma, chroma) = planes.split_at_mut(1);
+            let (luma, out) = (&luma[0], &mut chroma[plane - 1]);
+            let luma_rows = || {
+                let rows = luma.data[luma.idx(start_x, start_y)..].chunks(luma.stride);
+                rows.take(h)
+                    .map(|row| row.first_chunk::<W>().expect("W samples"))
+            };
+            let sum: i32 = luma_rows()
+                .map(|row| row.iter().map(|v| v.to_i32()).sum::<i32>())
+                .sum();
+            let avg = round2(sum << 3, W.ilog2() + log2h);
+            let start = out.idx(start_x, start_y);
+            for (out, row) in out.data[start..].chunks_mut(out.stride).zip(luma_rows()) {
+                let out: &mut [S; W] = out.first_chunk_mut().expect("W samples");
+                let sum: [i32; W] = std::array::from_fn(|k| {
+                    let scaled = alpha * ((row[k].to_i32() << 3) - avg);
+                    let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
+                    (out[k].to_i32() + scaled).clamp(0, max)
+                });
+                for (out, sum) in out.iter_mut().zip(sum) {
+                    *out = S::from_i32(sum);
+                }
+            }
+            return;
+        }
         let luma = &planes[0];
-        let l = &mut self.residual[..w * h];
+        let l = &mut self.residual[..W * h];
         // Past the luma decoded so far, its last column and row are repeated.
         let (x, y) = (start_x << sx, start_y << sy);
-        let cols = w.min((luma_end.0 - x) >> sx);
-        for (i, row) in l.chunks_exact_mut(w).enumerate() {
+        let cols = W.min((luma_end.0 - x) >> sx);
+        for (i, row) in l.as_chunks_mut::<W>().0.iter_mut().enumerate() {
             let y = (y + (i << sy)).min(luma_end.1 - (1 << sy));
-            let top = &luma.data[luma.idx(x, y)..][..cols << sx];
+            let top = &luma.data[luma.idx(x, y)..];
+            if sx == 0 && cols == W {
+                let top: &[S; W] = top.first_chunk().expect("W samples");
+                *row = top.map(|v| v.to_i32() << 3);
+                continue;
+            }
+            let top = &top[..cols << sx];
             let bottom = &luma.data[luma.idx(x, y + sy)..][..cols << sx];
             let (row, rest) = row.split_at_mut(cols);
             if sx == 1 {
@@ -213,18 +258,19 @@ impl Painter {
             }
             rest.fill(row[cols - 1]);
         }
-        let avg = round2(l.iter().sum(), log2w + log2h);
-        let max = (1 << self.bit_depth) - 1;
+        let avg = round2(l.iter().sum(), W.ilog2() + log2h);
         let out = &mut planes[plane];
         let start = out.idx(start_x, start_y);
-        for (out, row) in out.data[start..]
-            .chunks_mut(out.stride)
-            .zip(l.chunks_exact(w))
-        {
-            for (out, l) in out[..w].iter_mut().zip(row) {
-                let scaled = alpha * (l - avg);
+        let rows = out.data[start..].chunks_mut(out.stride);
+        for (out, row) in rows.zip(l.as_chunks::<W>().0) {
+            let out: &mut [S; W] = out.first_chunk_mut().expect("W samples");
+            let sum: [i32; W] = std::array::from_fn(|k| {
+                let scaled = alpha * (row[k] - avg);
                 let scaled = (scaled + 32 - i32::from(scaled < 0)) >> 6;
-                *out = S::from_i32(((*out).to_i32() + scaled).clamp(0, max));
+                (out[k].to_i32() + scaled).clamp(0, max)
+            });
+            for (out, sum) in out.iter_mut().zip(sum) {
+                *out = S::from_i32(sum);
             }
         }
     }
@@ -367,6 +413,76 @@ pub(super) fn palette<'a, S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 4:4:4 CfL against the spec (§7.11.5), with all of the luma decoded or only part of it.
+    #[test]
+    fn cfl_444_matches_the_spec() {
+        let mut seed = 5u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        let (stride, rows) = (80, 80);
+        for tx in 0..TX_WIDTH_LOG2.len() {
+            let (log2w, log2h) = (TX_WIDTH_LOG2[tx], TX_HEIGHT_LOG2[tx]);
+            if log2w > 5 || log2h > 5 {
+                continue;
+            }
+            let (w, h) = (1usize << log2w, 1usize << log2h);
+            for round in 0..8 {
+                let (x, y) = (8 + random(8) as usize, 4 + random(8) as usize);
+                // The whole luma, or one ending inside the block.
+                let luma_end = match round % 2 {
+                    0 => (x + w + random(4) as usize, y + h + random(4) as usize),
+                    _ => (
+                        x + 1 + random(w as u32) as usize,
+                        y + 1 + random(h as u32) as usize,
+                    ),
+                };
+                let alpha = random(33) as i32 - 16;
+                let mut planes: Vec<Plane<u8>> = (0..3)
+                    .map(|_| Plane {
+                        data: (0..stride * rows).map(|_| random(256) as u8).collect(),
+                        stride,
+                        x0: 0,
+                        y0: 0,
+                    })
+                    .collect();
+                let luma = |i: usize, j: usize| {
+                    let (ly, lx) = ((y + i).min(luma_end.1 - 1), (x + j).min(luma_end.0 - 1));
+                    i32::from(planes[0].data[ly * stride + lx]) << 3
+                };
+                let sum: i32 = (0..h)
+                    .flat_map(|i| (0..w).map(move |j| (i, j)))
+                    .map(|(i, j)| luma(i, j))
+                    .sum();
+                let avg = (sum + (1 << (log2w + log2h - 1))) >> (log2w + log2h);
+                let mut want = planes[1].data.clone();
+                for i in 0..h {
+                    for j in 0..w {
+                        let v = alpha * (luma(i, j) - avg);
+                        let scaled = if v < 0 {
+                            -((-v + 32) >> 6)
+                        } else {
+                            (v + 32) >> 6
+                        };
+                        let px = &mut want[(y + i) * stride + x + j];
+                        *px = (i32::from(*px) + scaled).clamp(0, 255) as u8;
+                    }
+                }
+                let cfl = Cfl {
+                    plane: 1,
+                    x,
+                    y,
+                    tx: tx as u8,
+                    alpha,
+                    luma_end,
+                };
+                Painter::new(8, (0, 0)).cfl(&mut planes, &cfl);
+                assert!(planes[1].data == want, "tx {tx} round {round}");
+            }
+        }
+    }
 
     /// The 8-bit DC-only residual against the 10-bit one, whose `dc` is the same and whose sums
     /// are clamped to 1023 instead of 255.
