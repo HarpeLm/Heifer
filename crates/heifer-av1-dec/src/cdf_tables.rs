@@ -398,6 +398,23 @@ pub struct Cdfs {
     pub delta_lf_multi: [[u16; 5]; 4],
 }
 
+/// [`DEFAULT_COEFF_BASE_CDF`], packed when compiling rather than for each frame.
+static COEFF_BASE_CDF4: [[[[Cdf4; 42]; 2]; 5]; 4] = pack(&DEFAULT_COEFF_BASE_CDF);
+/// [`DEFAULT_COEFF_BR_CDF`], packed when compiling rather than for each frame.
+static COEFF_BR_CDF4: [[[[Cdf4; 21]; 2]; 5]; 4] = pack(&DEFAULT_COEFF_BR_CDF);
+
+/// [`Cdf4::new`] on every CDF of a table.
+const fn pack<const N: usize>(from: &[[[[[u16; 5]; N]; 2]; 5]; 4]) -> [[[[Cdf4; N]; 2]; 5]; 4] {
+    let mut to = [[[[Cdf4::new([0; 5]); N]; 2]; 5]; 4];
+    let mut i = 0;
+    while i < 4 * 5 * 2 * N {
+        let (q, t, p, c) = (i / (5 * 2 * N), i / (2 * N) % 5, i / N % 2, i % N);
+        to[q][t][p][c] = Cdf4::new(from[q][t][p][c]);
+        i += 1;
+    }
+    to
+}
+
 impl Cdfs {
     /// The default CDFs; the coefficient CDFs are those of quantizer context `q_ctx` (0 to 3).
     pub fn new(q_ctx: usize) -> Box<Self> {
@@ -496,8 +513,8 @@ impl Cdfs {
             eob_extra: DEFAULT_EOB_EXTRA_CDF[q_ctx],
             dc_sign: DEFAULT_DC_SIGN_CDF[q_ctx],
             coeff_base_eob: DEFAULT_COEFF_BASE_EOB_CDF[q_ctx],
-            coeff_base: DEFAULT_COEFF_BASE_CDF[q_ctx].map(|a| a.map(|b| b.map(Cdf4::new))),
-            coeff_br: DEFAULT_COEFF_BR_CDF[q_ctx].map(|a| a.map(|b| b.map(Cdf4::new))),
+            coeff_base: COEFF_BASE_CDF4[q_ctx],
+            coeff_br: COEFF_BR_CDF4[q_ctx],
             delta_lf_multi: [DEFAULT_DELTA_LF_CDF; 4],
         })
     }
