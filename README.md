@@ -134,25 +134,25 @@ and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding unt
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Twelve fuzz targets run continuously on CI (**9,024+ hours** accumulated so far). Corrupted and
+Twelve fuzz targets run continuously on CI (**9,122+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `av1` | 937 | 25 | 962 |
-| `hevc` | 873 | 0 | 873 |
-| `decode` | 872 | 0 | 872 |
-| `container` | 869 | 0 | 869 |
-| `parallel` | 866 | 0 | 866 |
-| `cabac` | 863 | 0 | 863 |
-| `preview` | 674 | 21 | 696 |
-| `gain_map` | 672 | 21 | 693 |
-| `encode` | 685 | 0 | 685 |
-| `info` | 596 | 20 | 615 |
-| `image_decoder` | 595 | 16 | 611 |
-| `av1_encode` | 524 | 0 | 524 |
-| **Total** | **9,025** | **104** | **9,129** |
+| `av1` | 951 | 25 | 977 |
+| `hevc` | 878 | 0 | 878 |
+| `decode` | 877 | 0 | 877 |
+| `container` | 874 | 0 | 874 |
+| `parallel` | 871 | 0 | 871 |
+| `cabac` | 868 | 0 | 868 |
+| `preview` | 684 | 21 | 705 |
+| `gain_map` | 682 | 21 | 703 |
+| `encode` | 690 | 0 | 690 |
+| `info` | 605 | 20 | 625 |
+| `image_decoder` | 605 | 16 | 621 |
+| `av1_encode` | 538 | 0 | 538 |
+| **Total** | **9,123** | **104** | **9,226** |
 <!-- fuzz-hours:end -->
 
 ## Used by
