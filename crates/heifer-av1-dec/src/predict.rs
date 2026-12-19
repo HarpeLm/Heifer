@@ -283,6 +283,35 @@ pub(crate) fn fill<T: Copy>(slice: &mut [T], v: T) {
     }
 }
 
+/// [`fill`] of `h` rows of `w` items from `start`, in an array whose rows are `stride` items
+/// apart: the units of a block. The size is matched once for all the rows.
+#[inline(always)]
+pub(crate) fn fill_rect<T: Copy>(
+    units: &mut [T],
+    start: usize,
+    stride: usize,
+    (w, h): (usize, usize),
+    v: T,
+) {
+    #[inline(always)]
+    fn rows<const N: usize, T: Copy>(units: &mut [T], start: usize, stride: usize, h: usize, v: T) {
+        for row in 0..h {
+            *units[start + row * stride..]
+                .first_chunk_mut()
+                .expect("N items") = [v; N];
+        }
+    }
+    match w {
+        1 => rows::<1, T>(units, start, stride, h, v),
+        2 => rows::<2, T>(units, start, stride, h, v),
+        4 => rows::<4, T>(units, start, stride, h, v),
+        8 => rows::<8, T>(units, start, stride, h, v),
+        16 => rows::<16, T>(units, start, stride, h, v),
+        32 => rows::<32, T>(units, start, stride, h, v),
+        _ => (0..h).for_each(|row| units[start + row * stride..][..w].fill(v)),
+    }
+}
+
 /// Fills `edge` with `samples`, the last one repeated past their end.
 fn fill_edge<'a, S: Sample>(edge: &mut [i32], samples: impl Iterator<Item = &'a S>) {
     let (mut last, mut n) = (0, 0);
@@ -906,6 +935,34 @@ pub fn block_inter_into<S: Sample>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_rect_fills_the_rows_of_the_block() {
+        let mut seed = 3u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for _ in 0..2_000 {
+            let w = [1, 2, 3, 4, 5, 8, 16, 32][next(8) as usize];
+            let h = 1 + next(32) as usize;
+            let stride = w + next(40) as usize;
+            let start = next(100) as usize;
+            let len = start + (h - 1) * stride + w + next(50) as usize;
+            let old: Vec<u16> = (0..len).map(|_| next(1000) as u16).collect();
+            let v = 1000 + next(1000) as u16;
+            let mut expected = old.clone();
+            for row in 0..h {
+                expected[start + row * stride..][..w].fill(v);
+            }
+            let mut units = old;
+            fill_rect(&mut units, start, stride, (w, h), v);
+            assert_eq!(
+                units, expected,
+                "w {w}, h {h}, stride {stride}, start {start}"
+            );
+        }
+    }
 
     #[test]
     fn directional_reads_only_the_edges_it_fills() {
