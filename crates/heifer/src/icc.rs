@@ -134,6 +134,8 @@ pub(crate) enum Curve {
     Srgb,
     /// The Rec. 709 / Rec. 601 / Rec. 2020 transfer function.
     Rec709,
+    /// The SMPTE ST 240 (H.273 transfer characteristics 7) transfer function.
+    Smpte240M,
     /// An ICC `curv` curve: linear values at evenly spaced encoded values.
     Sampled(Vec<f32>),
     /// An ICC `para` curve: function type and up to seven parameters.
@@ -159,6 +161,14 @@ impl Curve {
                     x / 4.5
                 } else {
                     ((x + 0.099) / 1.099).powf(1.0 / 0.45)
+                }
+            }
+            Self::Smpte240M => {
+                // H.273 Table 3, code 7: V = 4 L below L = 0.0228, so the encoded break is 0.0912.
+                if x < 0.091_2 {
+                    x / 4.0
+                } else {
+                    ((x + 0.111_5) / 1.111_5).powf(1.0 / 0.45)
                 }
             }
             Self::Sampled(values) => {
@@ -219,6 +229,14 @@ impl Curve {
             }
             Self::Srgb => linear_to_srgb(y),
             Self::Rec709 => linear_to_rec2020(y),
+            Self::Smpte240M => {
+                // H.273 Table 3, code 7: alpha = 1.1115, beta = 0.0228, slope 4, exponent 0.45.
+                if y < 0.022_8 {
+                    4.0 * y
+                } else {
+                    1.111_5 * y.powf(0.45) - 0.111_5
+                }
+            }
             Self::Sampled(_) | Self::Parametric { .. } => {
                 let (mut lo, mut hi) = (0.0f32, 1.0f32);
                 for _ in 0..16 {
@@ -240,6 +258,7 @@ fn transfer_curve(transfer: u16) -> Option<Curve> {
     match transfer {
         0 | 2 | 13 => Some(Curve::Srgb), // unspecified, sRGB, IEC 61966-2-1
         1 | 6 | 14 | 15 => Some(Curve::Rec709), // Rec. 709, 601, 2020 10/12-bit
+        7 => Some(Curve::Smpte240M),     // SMPTE ST 240
         4 => Some(Curve::Gamma(2.2)),
         5 => Some(Curve::Gamma(2.8)),
         8 => Some(Curve::Identity),
@@ -2608,6 +2627,50 @@ mod tests {
             let (a, b) = (i32::from(from_icc.data[c]), i32::from(from_nclx.data[c]));
             assert!((a - b).abs() <= 800, "channel {c}: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn smpte_240m_transfer_round_trips_and_matches_h273() {
+        assert_eq!(transfer_curve(7), Some(Curve::Smpte240M));
+        let curve = Curve::Smpte240M;
+        // H.273 Table 3: encoded break 4 * 0.0228 = 0.0912, linear break 0.0228.
+        for x in [0.0f32, 0.091_2, 1.0] {
+            let back = curve.invert(curve.apply(x));
+            // At the break point the rounded constants leave a gap of about 6e-5.
+            assert!((back - x).abs() < 1e-4, "round trip at {x}: {back}");
+        }
+        // Encoded to linear, by the H.273 formula computed in f64.
+        // 0.0912 itself is left out: the rounded H.273 constants make the two branches differ
+        // there by about 1.5e-5, and this implementation takes the power branch at that point.
+        for x in [0.02f64, 0.25, 0.5, 0.75] {
+            let expected = if x < 0.091_2 {
+                x / 4.0
+            } else {
+                ((x + 0.111_5) / 1.111_5).powf(1.0 / 0.45)
+            };
+            let got = f64::from(curve.apply(x as f32));
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "decode {x}: {got} vs {expected}"
+            );
+        }
+        // Linear to encoded, by the H.273 formula computed in f64.
+        for y in [0.005f64, 0.022_8, 0.1, 0.5, 0.9] {
+            let expected = if y < 0.022_8 {
+                4.0 * y
+            } else {
+                1.111_5 * y.powf(0.45) - 0.111_5
+            };
+            let got = f64::from(curve.invert(y as f32));
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "encode {y}: {got} vs {expected}"
+            );
+        }
+        // An image tagged with transfer 7 is converted instead of refused.
+        let pixels = [[13107u16, 32768, 52428], [58982, 6554, 19661]];
+        let mut img = image(16, &pixels);
+        from_primaries(&mut img, 1, 7, None).unwrap();
     }
 
     #[test]
