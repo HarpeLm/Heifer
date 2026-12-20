@@ -6,6 +6,10 @@
 
 - **Grid previews (`heifer`)**: output indices are computed once per tile row and column instead of once per pixel (x86-64, `decode_preview_rgba8` on three 12 MP photos fitted to 2560×1360: `97 ms` → `60 ms`, `94 ms` → `72 ms` and `97 ms` → `75 ms`).
 
+**Fixed**
+
+- **ICC / colour conversion (`heifer`, #37)**: `decode_srgb*` now converts images whose `nclx` colour primaries are 7 (SMPTE ST 240) like primaries 6 (SMPTE 170M), which share its chromaticities in H.273 Table 2, instead of failing with `Unsupported("colour primaries 7")`.
+
 ## 1.7.0 — 2026-12-16
 
 **Performance**
