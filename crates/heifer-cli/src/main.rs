@@ -349,6 +349,7 @@ fn expand_inputs(inputs: Vec<PathBuf>, allow_folder: bool) -> Result<Vec<PathBuf
                 .unwrap_or(Path::new("."))
         };
         let start = expanded.len();
+        let include_dotfiles = pattern.is_some_and(|p| p.starts_with('.'));
         let entries = std::fs::read_dir(dir).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 format!("no file matches {}", path.display())
@@ -359,6 +360,10 @@ fn expand_inputs(inputs: Vec<PathBuf>, allow_folder: bool) -> Result<Vec<PathBuf
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             let name = entry.file_name();
+            // Match shell expansion, and don't pick up AppleDouble sidecars in folders.
+            if !include_dotfiles && name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
             let item = if folder {
                 path.join(&name)
             } else {
@@ -1686,7 +1691,7 @@ mod tests {
     #[test]
     fn expand_patterns_and_folders() {
         let dir = temp_dir("expand");
-        for name in ["b.heic", "a.AVIF", "c.png"] {
+        for name in ["b.heic", "a.AVIF", "c.png", "._x.heic"] {
             std::fs::write(dir.join(name), []).unwrap();
         }
         std::fs::create_dir(dir.join("nested.heic")).unwrap();
@@ -1707,6 +1712,18 @@ mod tests {
             parse_paths(&glob_args).inputs,
             [dir.join("a.AVIF"), dir.join("b.heic"), dir.join("c.png")]
         );
+        for pattern in ["*.heic", "?*.heic"] {
+            let args = [dir.join(pattern), "--to".into(), "jpg".into()];
+            assert_eq!(parse_paths(&args).inputs, [dir.join("b.heic")]);
+        }
+        let hidden = dir.join("._x.heic");
+        let dot_glob_args = [dir.join(".*.heic"), "--to".into(), "jpg".into()];
+        assert_eq!(
+            parse_paths(&dot_glob_args).inputs.as_slice(),
+            std::slice::from_ref(&hidden)
+        );
+        let hidden_args = [hidden.clone(), "--to".into(), "jpg".into()];
+        assert_eq!(parse_paths(&hidden_args).inputs, [hidden]);
         let missing = dir.join("*.tif");
         assert_eq!(
             expand_inputs(vec![missing.clone()], true).unwrap_err(),
