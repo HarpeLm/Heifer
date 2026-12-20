@@ -9,7 +9,8 @@ cargo install heifer-cli
 
 ```sh
 heifer IMG_1234.heic photo.jpg               # one file; formats from the extensions
-heifer *.HEIC --to jpg -o converted           # many files into a folder
+heifer "*.HEIC" --to jpg -o converted         # expand the pattern on any platform
+heifer photos --to jpg -o converted           # HEIC/HEIF and AVIF files directly in photos
 heifer screenshot.png screenshot.heic -q 70   # to HEIC, quality 0-100 (default 80)
 heifer screenshot.png screenshot.heic --format 444   # full-resolution chroma
 heifer screenshot.png screenshot.heic --lossless     # pixel-exact

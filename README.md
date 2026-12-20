@@ -45,6 +45,7 @@ cargo install heifer-cli
 
 ```sh
 heifer IMG_1234.heic photo.jpg           # convert
+heifer photos --to jpg -o converted      # HEIC/HEIF and AVIF files directly in photos
 heifer photo.png photo.heic -q 80        # encode
 heifer frames/*.png burst.heics --fps 24 # image sequence
 heifer info IMG_1234.heic                # size, tiles, camera, metadata

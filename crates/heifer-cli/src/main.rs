@@ -24,7 +24,7 @@ Usage:
   heifer <input> <output> [-q <quality>]        convert one file
   heifer <frames>... <out.heics|out.avis> [--fps <n>] encode images as a HEIF/AVIF sequence
   heifer <inputs>... --to <format> [-o <dir>] [-q <quality>]
-                                                 convert many files
+                                                 convert files, patterns, or folders
   heifer remux <input> <output> [strip flags]    losslessly strip/edit metadata without re-encoding
   heifer info <files>...                         show size and metadata
 
@@ -70,6 +70,7 @@ Examples:
   heifer IMG_1234.heic photo.jpg --depth
   heifer portrait.heic portrait.png --aux
   heifer *.HEIC --to jpg -o converted --gain-map
+  heifer photos --to jpg -o converted
   heifer burst.heics frames.png --frames
   heifer burst.heics burst.gif --frames
   heifer frame_*.png burst.heics --fps 30 --speed fast
@@ -317,8 +318,98 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     if positional.is_empty() {
         return Ok(None);
     }
-    args.inputs = positional;
+    args.inputs = expand_inputs(positional, args.to.is_some() && !args.info && !args.remux)?;
+    if args.inputs.len() > 1
+        && let Some(out) = &args.output
+        && (args.remux || args.frames || !is_sequence_output(out))
+    {
+        return Err("give a sequence output, or `--to <format>` for several files".into());
+    }
     Ok(Some(args))
+}
+
+// Only expand the last component; the parent is always a literal directory.
+fn expand_inputs(inputs: Vec<PathBuf>, allow_folder: bool) -> Result<Vec<PathBuf>, String> {
+    let mut expanded = Vec::new();
+    for path in inputs {
+        let folder = allow_folder && path.is_dir();
+        let pattern = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.contains(['*', '?']) && !path.exists());
+        if !folder && pattern.is_none() {
+            expanded.push(path);
+            continue;
+        }
+        let dir = if folder {
+            path.as_path()
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        };
+        let start = expanded.len();
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("no file matches {}", path.display())
+            } else {
+                format!("{}: {e}", dir.display())
+            }
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let name = entry.file_name();
+            let item = if folder {
+                path.join(&name)
+            } else {
+                path.with_file_name(&name)
+            };
+            let matches = match pattern {
+                Some(p) => name.to_str().is_some_and(|name| matches_name(p, name)),
+                None => is_heif(&item) || is_avif(&item),
+            };
+            if matches && item.is_file() {
+                expanded.push(item);
+            }
+        }
+        if expanded.len() == start {
+            return Err(format!("no file matches {}", path.display()));
+        }
+        expanded[start..].sort();
+    }
+    Ok(expanded)
+}
+
+fn matches_name(pattern: &str, name: &str) -> bool {
+    // When a literal fails after a star, let that star consume one more character.
+    let mut chars = name.chars();
+    let mut tokens = pattern.chars().peekable();
+    let mut star = None;
+    while let Some(c) = chars.clone().next() {
+        match tokens.peek().copied() {
+            Some('*') => {
+                tokens.next();
+                star = Some((tokens.clone(), chars.clone()));
+            }
+            Some(p)
+                if p == '?'
+                    || p == c
+                    || (cfg!(windows) && p.to_lowercase().eq(c.to_lowercase())) =>
+            {
+                tokens.next();
+                chars.next();
+            }
+            _ => match &mut star {
+                Some((after, consumed)) if consumed.clone().next().is_some() => {
+                    consumed.next();
+                    chars = consumed.clone();
+                    tokens = after.clone();
+                }
+                _ => return false,
+            },
+        }
+    }
+    tokens.all(|p| p == '*')
 }
 
 fn main() -> ExitCode {
@@ -1575,6 +1666,65 @@ mod tests {
             output_path(&a.inputs[0], &a).ok(),
             Some(PathBuf::from("dir/a.png"))
         );
+    }
+
+    #[test]
+    fn matches_filename_only() {
+        for (pattern, name, matches) in [
+            ("*.heic", "trip.heic", true),
+            ("a*b?c", "abbéc", true),
+            ("a*b?c", "abééc", false),
+            ("?*.png", ".png", false),
+            ("*.HEIC", "trip.heic", cfg!(windows)),
+            ("É*", "éclair", cfg!(windows)),
+            ("a***", "a", true),
+        ] {
+            assert_eq!(matches_name(pattern, name), matches, "{pattern}: {name}");
+        }
+    }
+
+    #[test]
+    fn expand_patterns_and_folders() {
+        let dir = temp_dir("expand");
+        for name in ["b.heic", "a.AVIF", "c.png"] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+        std::fs::create_dir(dir.join("nested.heic")).unwrap();
+        std::fs::write(dir.join("nested.heic/hidden.heic"), []).unwrap();
+
+        let parse_paths = |paths: &[PathBuf]| {
+            parse_args(paths.iter().map(|p| p.to_str().unwrap().to_owned()))
+                .unwrap()
+                .unwrap()
+        };
+        let jpg_args = [dir.clone(), "--to".into(), "jpg".into()];
+        assert_eq!(
+            parse_paths(&jpg_args).inputs,
+            [dir.join("a.AVIF"), dir.join("b.heic")]
+        );
+        let glob_args = [dir.join("?.*"), "out.heics".into()];
+        assert_eq!(
+            parse_paths(&glob_args).inputs,
+            [dir.join("a.AVIF"), dir.join("b.heic"), dir.join("c.png")]
+        );
+        let missing = dir.join("*.tif");
+        assert_eq!(
+            expand_inputs(vec![missing.clone()], true).unwrap_err(),
+            format!("no file matches {}", missing.display())
+        );
+        assert!(
+            parse_args([dir.join("?.*").to_str().unwrap(), "out.jpg"].map(str::to_owned)).is_err()
+        );
+        #[cfg(unix)]
+        {
+            let literal = dir.join("?.heic");
+            std::fs::write(&literal, []).unwrap();
+            assert_eq!(
+                expand_inputs(vec![literal.clone()], true).unwrap(),
+                [literal]
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
