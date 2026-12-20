@@ -374,6 +374,13 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
                 (0.3127, 0.3290),
             )
         }
+        // H.273 Table 2: 4 is BT.470 System M, with an illuminant C white point.
+        4 => (
+            (0.670, 0.330),
+            (0.210, 0.710),
+            (0.140, 0.080),
+            (0.310, 0.316),
+        ),
         5 => (
             (0.640, 0.330),
             (0.290, 0.600),
@@ -386,6 +393,13 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
             (0.310, 0.595),
             (0.155, 0.070),
             (0.3127, 0.3290),
+        ),
+        // H.273 Table 2: 8 is generic film, with an illuminant C white point.
+        8 => (
+            (0.681, 0.319),
+            (0.243, 0.692),
+            (0.145, 0.049),
+            (0.310, 0.316),
         ),
         9 => {
             if target == TargetColorSpace::Rec2020 {
@@ -415,6 +429,13 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
                 (0.3127, 0.3290),
             )
         }
+        // H.273 Table 2: 22 is EBU Tech 3213-E.
+        22 => (
+            (0.630, 0.340),
+            (0.295, 0.605),
+            (0.155, 0.077),
+            (0.3127, 0.3290),
+        ),
         _ => return None,
     };
     let to_xyz = rgb_to_xyz(r, g, b, w);
@@ -2671,6 +2692,66 @@ mod tests {
         let pixels = [[13107u16, 32768, 52428], [58982, 6554, 19661]];
         let mut img = image(16, &pixels);
         from_primaries(&mut img, 1, 7, None).unwrap();
+    }
+
+    #[test]
+    fn bt470m_generic_film_and_h273_22_primaries_convert_to_srgb() {
+        // Linear sRGB of white, red, green and blue, computed with colour-science 0.4.7
+        // (Bradford adaptation to D65) from the chromaticities in H.273 Table 2:
+        // 4 (BT.470 System M), 8 (generic film) and 22 (EBU Tech 3213-E). Linear values are
+        // compared so that out-of-gamut channels are not hidden by the clamp to [0, 1].
+        let cases: [(u16, [[f32; 3]; 4]); 3] = [
+            (
+                4,
+                [
+                    [0.999_84, 1.000_10, 1.000_07],
+                    [1.485_99, -0.024_94, -0.027_19],
+                    [-0.403_51, 0.953_98, -0.044_10],
+                    [-0.082_64, 0.071_06, 1.071_36],
+                ],
+            ),
+            (
+                8,
+                [
+                    [0.999_84, 1.000_10, 1.000_07],
+                    [1.346_02, -0.047_21, -0.021_63],
+                    [-0.339_15, 1.066_01, -0.061_31],
+                    [-0.007_03, -0.018_70, 1.083_02],
+                ],
+            ),
+            (
+                22,
+                [
+                    [0.999_84, 1.000_10, 1.000_07],
+                    [1.025_14, 0.019_50, -0.001_74],
+                    [-0.026_54, 0.948_02, -0.001_43],
+                    [0.001_25, 0.032_58, 1.003_25],
+                ],
+            ),
+        ];
+        let inputs = [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        for (primaries, expected) in cases {
+            let matrix = primaries_matrix(primaries, TargetColorSpace::Srgb)
+                .unwrap_or_else(|| panic!("colour primaries {primaries}"));
+            for (i, input) in inputs.iter().enumerate() {
+                let got = mul(matrix, *input);
+                for c in 0..3 {
+                    assert!(
+                        (got[c] - expected[i][c]).abs() < 1e-3,
+                        "primaries {primaries} pixel {i} channel {c}: {got:?} vs {:?}",
+                        expected[i]
+                    );
+                }
+            }
+            // An image tagged with these primaries is converted instead of refused.
+            let mut img = image(16, &[[65535, 65535, 65535], [13107, 32768, 52428]]);
+            from_primaries(&mut img, primaries, 13, None).unwrap();
+        }
     }
 
     #[test]
