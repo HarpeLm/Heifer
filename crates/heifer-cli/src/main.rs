@@ -17,6 +17,8 @@ use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Luma, Rgba,
 };
 
+mod p3_profile;
+
 const USAGE: &str = "\
 heifer: convert HEIC/HEIF photos, in pure Rust
 
@@ -792,6 +794,9 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
     }
 
     let opts = Options::default();
+    // Display P3 pixel values are only correct when the file says so.
+    let p3_icc = matches!(args.color_space, Some(ColorSpace::DisplayP3))
+        .then(p3_profile::display_p3_profile);
     if let Some(frame_idx) = args.frame {
         let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
         let seq = heifer::read_sequence(&bytes)
@@ -834,7 +839,7 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
         let meta = heifer::read_metadata(&bytes).ok();
         let mut exif = meta.and_then(|m| m.exif);
         apply_metadata_strips(&mut exif, args)?;
-        return Ok((img, None, exif));
+        return Ok((img, p3_icc, exif));
     }
 
     if let Some(r) = args.region {
@@ -860,7 +865,7 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
                 image_u8_to_dynamic(roi)?
             }
         };
-        return Ok((img, None, None));
+        return Ok((img, p3_icc, None));
     }
 
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
@@ -875,7 +880,7 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
     let meta = heifer::read_metadata(&bytes).ok();
     let mut exif = meta.and_then(|m| m.exif);
     apply_metadata_strips(&mut exif, args)?;
-    Ok((image_u8_to_dynamic(out)?, None, exif))
+    Ok((image_u8_to_dynamic(out)?, p3_icc, exif))
 }
 
 /// Decodes any supported file.
