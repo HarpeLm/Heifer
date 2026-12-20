@@ -361,7 +361,8 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
             (0.150, 0.060),
             (0.3127, 0.3290),
         ),
-        6 => (
+        // H.273 Table 2: primaries 7 (SMPTE ST 240) share the chromaticities of 6 (SMPTE 170M).
+        6 | 7 => (
             (0.630, 0.340),
             (0.310, 0.595),
             (0.155, 0.070),
@@ -2607,6 +2608,25 @@ mod tests {
             let (a, b) = (i32::from(from_icc.data[c]), i32::from(from_nclx.data[c]));
             assert!((a - b).abs() <= 800, "channel {c}: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn smpte_240m_primaries_match_smpte_170m() {
+        // H.273 Table 2 gives primaries 7 (SMPTE ST 240) the same chromaticities as 6.
+        for target in [
+            TargetColorSpace::Srgb,
+            TargetColorSpace::DisplayP3,
+            TargetColorSpace::Rec2020,
+            TargetColorSpace::AdobeRgb,
+        ] {
+            let six = primaries_matrix(6, target).unwrap();
+            assert_eq!(primaries_matrix(7, target), Some(six), "{target:?}");
+        }
+        let pixels = [[13107u16, 32768, 52428], [58982, 6554, 19661]];
+        let (mut six, mut seven) = (image(16, &pixels), image(16, &pixels));
+        from_primaries(&mut six, 6, 13, None).unwrap();
+        from_primaries(&mut seven, 7, 13, None).unwrap();
+        assert_eq!(seven.data, six.data);
     }
 
     #[test]
