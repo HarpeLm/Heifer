@@ -14,6 +14,7 @@
 
 - **ICC / colour conversion (`heifer`, #37)**: `decode_srgb*` now converts images whose `nclx` colour primaries are 7 (SMPTE ST 240) like primaries 6 (SMPTE 170M), which share its chromaticities in H.273 Table 2, instead of failing with `Unsupported("colour primaries 7")`.
 - **ICC / colour conversion (`heifer`, #39)**: `decode_srgb*` now converts images whose `nclx` transfer characteristics are 7 (SMPTE ST 240) with the ST 240 curve from H.273 Table 3, instead of failing with `Unsupported("transfer characteristics 7")`.
+- **ICC / colour conversion (`heifer`, #38)**: `decode_srgb*` now converts images whose `nclx` colour primaries are 4 (BT.470 System M), 8 (generic film) or 22 (EBU Tech 3213-E) using their chromaticities and white points from H.273 Table 2, instead of failing with `Unsupported("colour primaries 4")` (or 8, or 22).
 
 ## 1.7.0 — 2026-12-16
 
