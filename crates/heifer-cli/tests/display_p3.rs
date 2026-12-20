@@ -57,7 +57,10 @@ fn display_p3_output_embeds_display_p3_icc_profile() {
             let at = off + 8 + 4 * k;
             let raw = i32::from_be_bytes(icc[at..at + 4].try_into().unwrap());
             let got = raw as f64 / 65536.0;
-            assert!((got - w).abs() < 1e-3, "colorant {k} is {got}, expected {w}");
+            assert!(
+                (got - w).abs() < 1e-3,
+                "colorant {k} is {got}, expected {w}"
+            );
         }
     }
 }
