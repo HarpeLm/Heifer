@@ -61,8 +61,9 @@ codec: VVC, AVC, JPEG and JPEG 2000 stay out of scope.
 ### IPTC metadata (#4)
 
 - Bounded IPTC-IIM parser: `read_iptc`, `item_iptc` and `Iptc`, from an `iptc` item or EXIF.
-- Exposed as separate functions rather than a `Metadata` field, so that code building
-  `Metadata` keeps compiling. Writing IPTC is not supported yet.
+- Writing (`0.11.0`): `Metadata::iptc` and `Metadata::with_iptc`, stored as an `iptc` item by
+  `encode_with_metadata` and its variants, or added directly with `HeifWriter::add_iptc`.
+  Re-encoding a photo keeps its IPTC.
 
 ### Decoding from a reader (#5)
 
@@ -164,7 +165,7 @@ friction rather than adding another large codec subsystem:
 
 - iPhone 15/16 photos from iOS 18 (the files other web decoders reject), Pixel, recent Samsung
   and Xiaomi, ProRAW-adjacent HEIC.
-- Every new fixture becomes a regression test.
+- Every new fixture becomes a regression test. Contributions welcome in [#41](https://github.com/HarpeLm/Heifer/issues/41).
 
 ### 2. OSS-Fuzz (#22)
 
@@ -172,18 +173,21 @@ friction rather than adding another large codec subsystem:
 
 ### 3. AVIF decoding speed
 
-- `heifer-av1-dec` matches libavif's output and already decodes faster than `imgalifier-avif` (rav1d
-  without assembly), but `dav1d` with its assembly is still 1.2–1.7× faster on the same streams.
-  Close the gap in safe Rust (inverse transforms, loop filters, CDEF).
+- `heifer-av1-dec` matches dav1d's output and, on one thread, its speed: within 4% of dav1d
+  1.5.5 with its NEON assembly on an Apple M5 (December 2026). Two gaps remain, both to close in
+  safe Rust:
+  - on ten threads, dav1d is up to 18% faster on a 12 MP image, probably in how the loop
+    filters are spread across threads ([#44](https://github.com/HarpeLm/Heifer/issues/44));
+  - on one thread, deblocking and CDEF still cost more than dav1d's on large images ([#45](https://github.com/HarpeLm/Heifer/issues/45)).
+- No x86-64 measurement yet, where dav1d has AVX2 and AVX-512 code ([#43](https://github.com/HarpeLm/Heifer/issues/43)).
 
 ### 4. Single-thread hot loops
 
 - Multi-threaded HEIC decoding is already faster than libheif. Remaining single-thread hotspots
-  (such as `residual_coding`) remain targets for further gains without `unsafe`.
+  (such as `residual_coding`, [#47](https://github.com/HarpeLm/Heifer/issues/47)) remain targets for further gains without `unsafe`.
 
 ### 5. Smaller items
 
-- Writing IPTC (reading is supported).
 - Advanced HEVC encoder parameters for users who need them.
 
 ## Out of scope
