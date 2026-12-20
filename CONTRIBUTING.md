@@ -5,12 +5,14 @@ it before opening a pull request.
 
 ## Scope
 
-heifer decodes and encodes HEIC/HEVC still images. It is deliberately narrow:
+heifer decodes and encodes HEIC and AVIF files: still images, and `.heics` and `.avis` image
+sequences. It is deliberately narrow:
 
 - **Pure Rust.** No C or C++ dependency, no system library, no build script that needs one.
   `#![forbid(unsafe_code)]` is a workspace lint, and the workspace must build for
   `wasm32-unknown-unknown`.
-- **HEIC/HEVC only.** AVIF, VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
+- **HEVC and AV1 only.** VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
+  Uncompressed (`unci`) items are the one deliberate exception.
 - **Additive API.** Existing public signatures do not change in a patch release. New behaviour
   goes behind a new function, an option field with a default, or a new type.
 - **No panic on untrusted input.** A malformed file returns an `Error`, as described under
@@ -32,9 +34,11 @@ cargo build --workspace --target wasm32-unknown-unknown
 ```
 
 The last command needs `rustup target add wasm32-unknown-unknown`. For a change to the HEVC
-decoder, also run the conformance suite (see "Conformance" in the README); for a change to a
-parser, fuzz the affected target with `./scripts/fuzz.sh 30m <target>` (nightly toolchain and
-`cargo install cargo-fuzz`).
+decoder, also run the conformance suite (see "Conformance" in the README). For a change to the
+AV1 decoder, fuzz it with `./scripts/fuzz.sh 15m av1`, and compare its output with dav1d's by
+setting `HEIFER_DAV1D` to a `dav1d` binary before running the tests (the tests that need it skip
+without it). For a change to a parser, fuzz the affected target with
+`./scripts/fuzz.sh 30m <target>` (nightly toolchain and `cargo install cargo-fuzz`).
 
 ## Tests
 
