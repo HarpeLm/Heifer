@@ -547,6 +547,7 @@ pub fn encode_sequence(
                         bit_depth,
                         options.format,
                         matrix,
+                        1,
                     )
                 };
                 let planes = Planes16 {
@@ -1027,9 +1028,8 @@ fn encode_into(
     // With an ICC profile the colour space is the profile's: it is attached to every image
     // item, and no `nclx` is written next to it (as in iPhone photos).
     let icc = metadata.and_then(|m| m.icc_profile.as_deref());
-    let image = encode_image(&source, has_alpha, icc, options, options.format, writer)?;
     // A thumbnail, as in iPhone photos: viewers show it without decoding the whole image.
-    if width.max(height) > TILE {
+    let code_thumbnail = || {
         let (tw, th, pixels) = thumbnail(&source);
         let thumb = Source {
             width: tw,
@@ -1042,14 +1042,34 @@ fn encode_into(
             quality: options.quality.min(60),
             ..*options
         };
-        let id = encode_image(
-            &thumb,
-            has_alpha,
-            icc,
-            &preview,
-            EncodeFormat::Ycbcr420,
-            writer,
-        )?;
+        let coded = code_image(&thumb, has_alpha, icc, &preview, EncodeFormat::Ycbcr420)?;
+        Ok::<_, Error>(((tw, th), coded))
+    };
+    let main = |writer: &mut HeifWriter| {
+        encode_image(&source, has_alpha, icc, options, options.format, writer)
+    };
+    let (image, thumb) = if width.max(height) <= TILE {
+        (main(writer), None)
+    } else if options.threads() > 1 {
+        // The thumbnail is coded on a thread of its own while the image is: it would otherwise
+        // run alone after the image, on one core.
+        std::thread::scope(|scope| {
+            let thumb = scope.spawn(code_thumbnail);
+            let image = main(writer);
+            let thumb = thumb
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (image, Some(thumb))
+        })
+    } else {
+        let image = main(writer);
+        (image, Some(code_thumbnail()))
+    };
+    let image = image?;
+    if let Some(thumb) = thumb {
+        let (size, coded) = thumb?;
+        let format = EncodeFormat::Ycbcr420;
+        let id = add_image(writer, coded, size, bit_depth, icc, options, format);
         writer.add_reference(*b"thmb", id, &[image]);
     }
     if let Some(m) = metadata {
@@ -1121,29 +1141,108 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
     writer: &mut HeifWriter,
 ) -> Result<ItemId, Error> {
+    let coded = code_image(source, has_alpha, icc, options, format)?;
+    let size = (source.width, source.height);
+    Ok(add_image(
+        writer,
+        coded,
+        size,
+        source.bit_depth,
+        icc,
+        options,
+        format,
+    ))
+}
+
+/// An image coded by [`code_image`], not yet written.
+enum Coded {
+    /// One picture, and its alpha picture.
+    Single(EncodedPicture, Option<EncodedPicture>),
+    /// Columns, rows, the tiles of a grid row by row, and those of its alpha grid.
+    Grid(u32, u32, Vec<EncodedPicture>, Option<Vec<EncodedPicture>>),
     #[cfg(feature = "avif-encoder")]
-    if options.codec == EncodeCodec::Av1 {
-        return avif::encode_image(source, has_alpha, icc, options, format, writer);
-    }
-    let (width, height) = (source.width, source.height);
-    let qp = options.qp();
-    let (default_p, default_t, default_m) = options.nclx.unwrap_or((1, 13, 6));
+    Av1(avif::Coded),
+}
+
+/// `nclx` colour primaries, transfer characteristics and matrix of HEVC pictures.
+fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat) -> [u16; 3] {
+    let (primaries, transfer, matrix) = options.nclx.unwrap_or((1, 13, 6));
     let (primaries, transfer) = if icc.is_some() {
         (2, 2)
     } else {
-        (default_p, default_t)
+        (primaries, transfer)
     };
     let matrix = match format {
         EncodeFormat::Lossless => 0,
-        _ => default_m,
+        _ => matrix,
     };
+    [primaries, transfer, matrix]
+}
+
+/// Codes the pixels as a picture, or the tiles of a grid, and its alpha, for [`add_image`].
+fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
+    source: &Source<F>,
+    has_alpha: bool,
+    icc: Option<&[u8]>,
+    options: &EncodeOptions,
+    format: EncodeFormat,
+) -> Result<Coded, Error> {
+    #[cfg(feature = "avif-encoder")]
+    if options.codec == EncodeCodec::Av1 {
+        return avif::code_image(source, has_alpha, icc, options, format).map(Coded::Av1);
+    }
+    let (width, height) = (source.width, source.height);
+    let qp = options.qp();
+    let colour = hevc_colour(icc, options, format).map(|c| c as u8);
     let color = EncoderConfig::default()
         .with_qp(qp)
-        .with_colour((primaries as u8, transfer as u8, matrix as u8))
+        .with_colour((colour[0], colour[1], colour[2]))
         .with_speed(options.speed.preset())
         .with_threads(options.threads());
     // Alpha edges are visible: code the alpha plane a little better.
     let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
+
+    if width <= TILE && height <= TILE {
+        let picture = encode_region(source, (0, 0), (width, height), false, &color, format)?;
+        let alpha = if has_alpha {
+            // Same coded size as the colour picture, so that both are cropped alike.
+            let coded = (picture.width, picture.height);
+            Some(encode_region(source, (0, 0), coded, true, &alpha, format)?)
+        } else {
+            None
+        };
+        return Ok(Coded::Single(picture, alpha));
+    }
+
+    let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
+    if columns > 256 || rows > 256 {
+        return Err(Error::Invalid(
+            "image too large for a grid of 512×512 tiles",
+        ));
+    }
+    let tiles = encode_tiles(source, columns, rows, false, &color, format, options)?;
+    let alpha = if has_alpha {
+        Some(encode_tiles(
+            source, columns, rows, true, &alpha, format, options,
+        )?)
+    } else {
+        None
+    };
+    Ok(Coded::Grid(columns, rows, tiles, alpha))
+}
+
+/// Writes an image coded by [`code_image`] into `writer`; returns the ID of the image (picture
+/// or grid).
+fn add_image(
+    writer: &mut HeifWriter,
+    coded: Coded,
+    size: (u32, u32),
+    bit_depth: u8,
+    icc: Option<&[u8]>,
+    options: &EncodeOptions,
+    format: EncodeFormat,
+) -> ItemId {
+    let [primaries, transfer, matrix] = hevc_colour(icc, options, format);
     let custom_nclx = ColorInfo::Nclx {
         primaries,
         transfer,
@@ -1155,61 +1254,47 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         (_, Some(_)) => &custom_nclx,
         (_, None) => &COLOR,
     });
-
-    if width <= TILE && height <= TILE {
-        let picture = encode_region(source, (0, 0), (width, height), false, &color, format)?;
-        let image = add_picture(
-            writer,
-            &picture,
-            (width, height),
-            false,
-            source.bit_depth,
-            nclx,
-            icc,
-        );
-        if has_alpha {
-            // Same coded size as the colour picture, so that both are cropped alike.
-            let coded = (picture.width, picture.height);
-            let alpha = encode_region(source, (0, 0), coded, true, &alpha, format)?;
-            add_alpha_picture(writer, image, &alpha, (width, height), source.bit_depth);
+    let (width, height) = size;
+    match coded {
+        #[cfg(feature = "avif-encoder")]
+        Coded::Av1(coded) => avif::add_image(writer, &coded, icc, options),
+        Coded::Single(picture, alpha) => {
+            let image = add_picture(writer, &picture, size, false, bit_depth, nclx, icc);
+            if let Some(alpha) = alpha {
+                add_alpha_picture(writer, image, &alpha, size, bit_depth);
+            }
+            image
         }
-        return Ok(image);
+        Coded::Grid(columns, rows, tiles, alpha) => {
+            let ids: Vec<ItemId> = tiles
+                .iter()
+                .map(|t| add_picture(writer, t, (TILE, TILE), true, bit_depth, nclx, icc))
+                .collect();
+            let grid =
+                writer.add_grid(rows as u16, columns as u16, width, height, &ids, nclx, None);
+            if let Some(icc) = icc {
+                writer.add_icc_profile(grid, icc);
+            }
+            if let Some(tiles) = alpha {
+                let ids: Vec<ItemId> = tiles
+                    .iter()
+                    .map(|t| add_picture(writer, t, (TILE, TILE), true, bit_depth, None, None))
+                    .collect();
+                let alpha = writer.add_grid(
+                    rows as u16,
+                    columns as u16,
+                    width,
+                    height,
+                    &ids,
+                    None,
+                    Some(ALPHA_URN),
+                );
+                writer.add_reference(*b"auxl", alpha, &[grid]);
+            }
+            writer.set_primary(grid);
+            grid
+        }
     }
-
-    let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
-    if columns > 256 || rows > 256 {
-        return Err(Error::Invalid(
-            "image too large for a grid of 512×512 tiles",
-        ));
-    }
-    let tiles = encode_tiles(source, columns, rows, false, &color, format, options)?;
-    let ids: Vec<ItemId> = tiles
-        .iter()
-        .map(|t| add_picture(writer, t, (TILE, TILE), true, source.bit_depth, nclx, icc))
-        .collect();
-    let grid = writer.add_grid(rows as u16, columns as u16, width, height, &ids, nclx, None);
-    if let Some(icc) = icc {
-        writer.add_icc_profile(grid, icc);
-    }
-    if has_alpha {
-        let tiles = encode_tiles(source, columns, rows, true, &alpha, format, options)?;
-        let ids: Vec<ItemId> = tiles
-            .iter()
-            .map(|t| add_picture(writer, t, (TILE, TILE), true, source.bit_depth, None, None))
-            .collect();
-        let alpha = writer.add_grid(
-            rows as u16,
-            columns as u16,
-            width,
-            height,
-            &ids,
-            None,
-            Some(ALPHA_URN),
-        );
-        writer.add_reference(*b"auxl", alpha, &[grid]);
-    }
-    writer.set_primary(grid);
-    Ok(grid)
 }
 
 /// Encodes all the tiles of a grid, in parallel. Returns them row by row.
@@ -1264,7 +1349,7 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
 /// Encodes the `size` region at `origin` of the image: its colour, in the chroma format and
 /// coding mode of `format`, or its alpha channel (monochrome, lossless when `format` is).
 /// Pixels outside the image repeat the nearest edge.
-fn encode_region<F: Fn(usize) -> [u16; 4]>(
+fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     source: &Source<F>,
     origin: (u32, u32),
     size: (u32, u32),
@@ -1306,8 +1391,15 @@ fn encode_region<F: Fn(usize) -> [u16; 4]>(
         )?);
     }
 
-    let (y, cb, cr) =
-        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, u16::from(config.colour.2));
+    let (y, cb, cr) = ycbcr_planes_with_matrix(
+        &at,
+        w,
+        h,
+        bit_depth,
+        format,
+        u16::from(config.colour.2),
+        config.threads,
+    );
     let planes = Planes16 {
         y: &y,
         chroma: Some((&cb, &cr)),
@@ -1357,12 +1449,13 @@ fn gbr_planes(
 /// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
 /// `at(x, y)` is the pixel at a position of the `w`×`h` area.
 fn ycbcr_planes_with_matrix(
-    at: &impl Fn(usize, usize) -> [u16; 4],
+    at: &(impl Fn(usize, usize) -> [u16; 4] + Sync),
     w: usize,
     h: usize,
     bit_depth: u8,
     format: EncodeFormat,
     matrix: u16,
+    threads: usize,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     // Full-range RGB -> YCbCr in 16-bit fixed point.
     let (kr, kb) = match matrix {
@@ -1380,69 +1473,104 @@ fn ycbcr_planes_with_matrix(
     let crr = 32768i32;
     let crg = (-(0.5 * kg / (1.0 - kr)) * 65536.0).round() as i32;
     let crb = (-(0.5 * kb / (1.0 - kr)) * 65536.0).round() as i32;
-    let mut y = Vec::with_capacity(w * h);
-    let mut cb_full = Vec::with_capacity(w * h);
-    let mut cr_full = Vec::with_capacity(w * h);
-    for row in 0..h {
-        for col in 0..w {
-            let [r, g, b, _] = at(col, row).map(i32::from);
-            y.push(((yr * r + yg * g + yb * b + 32768) >> 16) as u16);
-            cb_full.push(cbr * r + cbg * g + cbb * b);
-            cr_full.push(crr * r + crg * g + crb * b);
+    let mut y = vec![0u16; w * h];
+    let mut cb_full = vec![0i32; w * h];
+    let mut cr_full = vec![0i32; w * h];
+    let rows = |row0: usize, (y, (cb, cr)): (&mut [u16], (&mut [i32], &mut [i32]))| {
+        for (i, ((y, cb), cr)) in y
+            .iter_mut()
+            .zip(cb.iter_mut())
+            .zip(cr.iter_mut())
+            .enumerate()
+        {
+            let [r, g, b, _] = at(i % w, row0 + i / w).map(i32::from);
+            *y = ((yr * r + yg * g + yb * b + 32768) >> 16) as u16;
+            *cb = cbr * r + cbg * g + cbb * b;
+            *cr = crr * r + crg * g + crb * b;
         }
+    };
+    let band = h.div_ceil(threads.max(1)).max(1);
+    let bands = y.chunks_mut(band * w).zip(
+        cb_full
+            .chunks_mut(band * w)
+            .zip(cr_full.chunks_mut(band * w)),
+    );
+    if threads <= 1 {
+        bands.enumerate().for_each(|(i, b)| rows(i * band, b));
+    } else {
+        std::thread::scope(|scope| {
+            for (i, b) in bands.enumerate() {
+                let rows = &rows;
+                scope.spawn(move || rows(i * band, b));
+            }
+        });
     }
     let (mid, max) = (1i64 << (bit_depth - 1), (1i64 << bit_depth) - 1);
-    let full = |full: &[i32]| -> Vec<u16> {
-        let n = 1i64 << 16;
-        full.iter()
-            .map(|&v| ((i64::from(v) + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16)
-            .collect()
+    // Output rows of `width` samples, each from `sample(row, column)`, in bands of rows.
+    let par_rows = |width: usize, height: usize, sample: &(dyn Fn(usize, usize) -> u16 + Sync)| {
+        let mut out = vec![0u16; width * height];
+        let band = height.div_ceil(threads.max(1)).max(1);
+        let fill = |row0: usize, part: &mut [u16]| {
+            for (i, v) in part.iter_mut().enumerate() {
+                *v = sample(row0 + i / width, i % width);
+            }
+        };
+        if threads <= 1 || width == 0 {
+            fill(0, &mut out);
+        } else {
+            std::thread::scope(|scope| {
+                for (i, part) in out.chunks_mut(band * width).enumerate() {
+                    let fill = &fill;
+                    scope.spawn(move || fill(i * band, part));
+                }
+            });
+        }
+        out
     };
     let (cb, cr) = if format == EncodeFormat::Ycbcr444 {
+        let full = |full: &[i32]| {
+            let n = 1i64 << 16;
+            par_rows(w, h, &|row, col| {
+                let v = i64::from(full[row * w + col]);
+                ((v + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
+            })
+        };
         (full(&cb_full), full(&cr_full))
     } else if format == EncodeFormat::Ycbcr422 {
         // 4:2:2 with the chroma samples on the even columns: a [1 2 1] filter horizontally.
         let cw = w.div_ceil(2);
-        let filtered = |full: &[i32]| -> Vec<u16> {
-            let mut out = Vec::with_capacity(cw * h);
-            for row in 0..h {
-                for cx in 0..cw {
-                    let x = 2 * cx;
-                    let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                    let sum: i64 = cols
-                        .into_iter()
-                        .zip([1i64, 2, 1])
-                        .map(|(c, wx)| wx * i64::from(full[row * w + c]))
-                        .sum();
-                    let n = 4i64 << 16;
-                    out.push(((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16);
-                }
-            }
-            out
+        let filtered = |full: &[i32]| {
+            par_rows(cw, h, &|row, cx| {
+                let x = 2 * cx;
+                let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
+                let sum: i64 = cols
+                    .into_iter()
+                    .zip([1i64, 2, 1])
+                    .map(|(c, wx)| wx * i64::from(full[row * w + c]))
+                    .sum();
+                let n = 4i64 << 16;
+                ((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
+            })
         };
         (filtered(&cb_full), filtered(&cr_full))
     } else {
         // 4:2:0 with the chroma samples on the even rows and columns, where Apple's decoder
         // (and heifer's) puts them: a [1 2 1] filter in both directions around each of them.
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let filtered = |full: &[i32]| -> Vec<u16> {
-            let mut out = Vec::with_capacity(cw * ch);
-            for cy in 0..ch {
+        let filtered = |full: &[i32]| {
+            par_rows(cw, ch, &|cy, cx| {
                 let rows = [(2 * cy).saturating_sub(1), 2 * cy, (2 * cy + 1).min(h - 1)];
-                for cx in 0..cw {
-                    let x = 2 * cx;
-                    let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                    let mut sum = 0i64;
-                    for (r, wy) in rows.into_iter().zip([1i64, 2, 1]) {
-                        for (c, wx) in cols.into_iter().zip([1i64, 2, 1]) {
-                            sum += wy * wx * i64::from(full[r * w + c]);
-                        }
+                let x = 2 * cx;
+                let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
+                let mut sum = 0i64;
+                for (r, wy) in rows.into_iter().zip([1i64, 2, 1]) {
+                    for (c, wx) in cols.into_iter().zip([1i64, 2, 1]) {
+                        sum += wy * wx * i64::from(full[r * w + c]);
                     }
-                    let n = 16i64 << 16;
-                    out.push(((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16);
                 }
-            }
-            out
+                let n = 16i64 << 16;
+                ((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
+            })
         };
         (filtered(&cb_full), filtered(&cr_full))
     };
