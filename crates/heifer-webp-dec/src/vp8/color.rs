@@ -5,8 +5,8 @@ use super::{YuvImage, available};
 /// Pixels converted at a time.
 const LANES: usize = 16;
 
-/// Pictures of fewer pixels are converted on one thread.
-const MIN_THREADED_PIXELS: usize = 1 << 18;
+/// Pixels that make starting one more thread worth it.
+const PIXELS_PER_THREAD: usize = 1 << 17;
 
 impl YuvImage {
     /// Converts the picture to opaque 8-bit RGBA on all available cores. Chroma is interpolated
@@ -19,13 +19,9 @@ impl YuvImage {
     pub fn to_rgba_with_threads(&self, threads: usize) -> Vec<u8> {
         let (width, height) = (self.width as usize, self.height as usize);
         let mut rgba = vec![0; width * height * 4];
-        let threads = if width * height < MIN_THREADED_PIXELS {
-            1
-        } else {
-            available(threads)
-        };
-        let rows = height.div_ceil(threads).max(1);
-        let mut bands = rgba.chunks_mut((rows * width * 4).max(1)).enumerate();
+        let threads = available(threads).clamp(1, (width * height / PIXELS_PER_THREAD).max(1));
+        let rows = height.div_ceil(threads);
+        let mut bands = rgba.chunks_mut(rows * width * 4).enumerate();
         let first = bands.next();
         std::thread::scope(|scope| {
             for (i, band) in bands {
@@ -110,7 +106,7 @@ fn convert(y: &[u8; LANES], u: &[u8; LANES], v: &[u8; LANES]) -> [u8; LANES * 4]
     // `px * factor / 256`, split so that 16 bits are always enough.
     let scale = |px: u8, factor: u16| {
         let px = u16::from(px);
-        px * (factor >> 8) + (px * (factor & 0xff) >> 8)
+        px * (factor >> 8) + ((px * (factor & 0xff)) >> 8)
     };
     let clamp = |v: u16| (v >> 6).min(255);
     // Pixels are put together in two steps, which keeps the vectors full.
