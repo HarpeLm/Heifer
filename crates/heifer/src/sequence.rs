@@ -7,6 +7,7 @@
 //! Frames are numbered in display order. With B frames, a file stores them in another
 //! (decoding) order, given by the composition offsets of the track (`ctts`).
 
+use crate::control::ControlExt as _;
 #[cfg(not(feature = "heic"))]
 use crate::hevc::decode_error;
 use crate::hevc::{DecodeOptions, Frame, SequenceDecoder};
