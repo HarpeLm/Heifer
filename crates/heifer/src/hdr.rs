@@ -31,7 +31,7 @@ use heifer_isobmff::boxes::Property;
 
 use crate::{
     DecodeControl, Error, Exif, Options, Region, decode_item_controlled, decode_item_with,
-    decode_region_item, item_info,
+    decode_region_item, item_info, webp,
 };
 
 /// Auxiliary type of Apple HDR gain maps.
@@ -435,7 +435,7 @@ pub fn read_gain_map_with_options(
     bytes: &[u8],
     options: &Options,
 ) -> Result<Option<GainMap>, Error> {
-    read_gain_map_from_file(&HeifFile::parse(bytes)?, options)
+    read_gain_map_from_file(&webp::heif(bytes)?, options)
 }
 
 pub(crate) fn read_gain_map_from_file(
@@ -469,7 +469,7 @@ pub fn decode_hdr_with_options(
     options: &Options,
     max_headroom: f32,
 ) -> Result<HdrImage, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_hdr_from_file(&file, options, max_headroom, None, None)
 }
 
@@ -481,7 +481,7 @@ pub fn decode_hdr_with_control(
     control: &DecodeControl,
 ) -> Result<HdrImage, Error> {
     control.check()?;
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_hdr_from_file(&file, options, max_headroom, None, Some(control))
 }
 
@@ -498,7 +498,7 @@ pub fn decode_hdr_region_with_options(
     options: &Options,
     max_headroom: f32,
 ) -> Result<HdrImage, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_hdr_from_file(&file, options, max_headroom, Some(region), None)
 }
 
@@ -512,7 +512,7 @@ pub fn decode_hdr_region_with_control(
     control: &DecodeControl,
 ) -> Result<HdrImage, Error> {
     control.check()?;
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_hdr_from_file(&file, options, max_headroom, Some(region), Some(control))
 }
 
