@@ -114,6 +114,7 @@ pub struct Features {
     pub log2_partitions: u32,
     pub segments: bool,
     pub segment_map: bool,
+    pub segment_values: bool,
     pub absolute: bool,
     pub simple_filter: bool,
     pub level: u32,
@@ -133,6 +134,7 @@ impl Features {
             log2_partitions: rng.below(4),
             segments: rng.chance(60),
             segment_map: rng.chance(80),
+            segment_values: rng.chance(90),
             absolute: rng.chance(50),
             simple_filter: rng.chance(30),
             level: if rng.chance(10) { 0 } else { rng.below(64) },
@@ -154,16 +156,18 @@ pub fn random_stream(rng: &mut Rng, f: &Features) -> Vec<u8> {
     w.flag(f.segments);
     if f.segments {
         w.flag(f.segment_map);
-        w.flag(true);
-        w.flag(f.absolute);
-        for bits in [7, 6] {
-            for _ in 0..4 {
-                let value = match (f.absolute, bits) {
-                    (true, 7) => rng.below(40) as i32,
-                    (true, _) => rng.below(64) as i32,
-                    (false, _) => signed(rng, 20),
-                };
-                w.optional_signed(bits, value);
+        w.flag(f.segment_values);
+        if f.segment_values {
+            w.flag(f.absolute);
+            for bits in [7, 6] {
+                for _ in 0..4 {
+                    let value = match (f.absolute, bits) {
+                        (true, 7) => rng.below(40) as i32,
+                        (true, _) => rng.below(64) as i32,
+                        (false, _) => signed(rng, 20),
+                    };
+                    w.optional_signed(bits, value);
+                }
             }
         }
         if f.segment_map {
