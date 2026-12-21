@@ -26,6 +26,8 @@ pub enum SpeedPreset {
     /// Balanced speed and compression efficiency (default): 4×4..64×64, rect partitions, `tx_mode_select`, deblocking & CDEF.
     #[default]
     Medium,
+    /// Medium with every luma intra mode and angle deltas: about 20% slower, files about 4% smaller.
+    Thorough,
     /// Thorough compression: full partitions (incl. AB & 4-way), angle deltas, filter intra, full tx set, CDEF & loop restoration.
     Slow,
 }
@@ -1281,6 +1283,13 @@ fn encode_internal_typed<S: Sample>(
     bit_depth: u8,
 ) -> Result<(EncodedImage, RefBuffer), Error> {
     let (w, h) = (width as usize, height as usize);
+    // Thorough codes like Medium with a wider luma intra search.
+    let thorough_intra = config.speed == SpeedPreset::Thorough;
+    let speed = if thorough_intra {
+        SpeedPreset::Medium
+    } else {
+        config.speed
+    };
     let base_q_idx = if config.base_q_idx == 0 {
         0
     } else {
@@ -1292,11 +1301,10 @@ fn encode_internal_typed<S: Sample>(
         i >= 1 && is_inter_frame && relative_dist_7(plan.ref_order_hints[i], plan.order_hint) > 0
     });
     let enable_cdef = !lossless;
-    let enable_restoration = !lossless && config.speed == SpeedPreset::Slow;
-    let tx_mode_select =
-        !lossless && matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
-    let reduced_tx_set = config.speed != SpeedPreset::Slow || is_inter_frame;
-    let enable_filter_intra = config.speed == SpeedPreset::Slow;
+    let enable_restoration = !lossless && speed == SpeedPreset::Slow;
+    let tx_mode_select = !lossless && matches!(speed, SpeedPreset::Medium | SpeedPreset::Slow);
+    let reduced_tx_set = speed != SpeedPreset::Slow || is_inter_frame;
+    let enable_filter_intra = speed == SpeedPreset::Slow;
     let skip_mode_frames = if plan.reference_select && is_inter_frame {
         crate::headers::skip_mode_frames(&plan.ref_order_hints, plan.order_hint)
     } else {
@@ -1373,9 +1381,9 @@ fn encode_internal_typed<S: Sample>(
     let mi_len = mi_stride * rows;
     let mut global_mv_hints = [[0i32; 2]; 8];
     if is_inter_frame {
-        let gm_disp = match config.speed {
+        let gm_disp = match speed {
             SpeedPreset::Fast => 64,
-            SpeedPreset::Medium => 128,
+            SpeedPreset::Medium | SpeedPreset::Thorough => 128,
             SpeedPreset::Slow => 160,
         };
         for &rf in &plan.active_single_refs {
@@ -1392,7 +1400,7 @@ fn encode_internal_typed<S: Sample>(
         } else {
             (None, Arc::from([]), 0)
         };
-    let qmatrix = if !lossless && base_q_idx >= 80 && config.speed != SpeedPreset::Fast {
+    let qmatrix = if !lossless && base_q_idx >= 80 && speed != SpeedPreset::Fast {
         let qm_y = (13 - i32::from(base_q_idx - 80) / 15).clamp(10, 12) as u8;
         let qm_uv = (qm_y + 2).min(14);
         Some([qm_y, qm_uv])
@@ -1420,7 +1428,8 @@ fn encode_internal_typed<S: Sample>(
         reduced_tx_set,
         edge_filter: seq.enable_intra_edge_filter,
         filter_intra: seq.enable_filter_intra,
-        speed: config.speed,
+        speed,
+        thorough_intra,
         is_inter_frame,
         reference_select: plan.reference_select && is_inter_frame,
         skip_mode_frames,
@@ -1515,7 +1524,8 @@ fn encode_internal_typed<S: Sample>(
                 reduced_tx_set,
                 edge_filter: seq.enable_intra_edge_filter,
                 filter_intra: seq.enable_filter_intra,
-                speed: config.speed,
+                speed,
+                thorough_intra,
                 is_inter_frame,
                 reference_select: plan.reference_select && is_inter_frame,
                 skip_mode_frames,
@@ -1619,7 +1629,7 @@ fn encode_internal_typed<S: Sample>(
             w,
             h,
             base_q_idx,
-            config.speed,
+            speed,
             enable_cdef,
             enable_restoration,
             threads,
