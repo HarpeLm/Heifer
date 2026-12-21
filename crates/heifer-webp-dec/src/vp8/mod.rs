@@ -112,6 +112,7 @@ pub fn decode_rgba_with_threads(
 fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(), Error> {
     let (width, height) = (header.width, header.height);
     let (mb_width, mb_height) = (width.div_ceil(16), height.div_ceil(16));
+    let widths = [width, width.div_ceil(2)];
     let threads = available(threads)
         .min(mb_width * mb_height / MACROBLOCKS_PER_THREAD)
         .min(mb_height)
@@ -123,11 +124,11 @@ fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(
     let shared = Shared {
         mb_width,
         mb_height,
-        widths: [width, width.div_ceil(2)],
+        widths,
         heights: [height, height.div_ceil(2)],
         simple_filter,
         borders: &borders,
-        tails: borders.iter().map(|_| Tail::default()).collect(),
+        tails: borders.iter().map(|_| strip::new_tail(widths)).collect(),
         contexts: borders.iter().map(|_| Contexts::new(mb_width)).collect(),
         tokens,
         // Some rows in advance keep the other threads busy when parsing is uneven.
