@@ -49,6 +49,7 @@ heifer photos --to jpg -o converted      # HEIC/HEIF and AVIF files directly in 
 heifer photo.png photo.heic -q 80        # encode
 heifer frames/*.png burst.heics --fps 24 # image sequence
 heifer info IMG_1234.heic                # size, tiles, camera, metadata
+heifer info IMG_1234.heic --json         # the same fields as one JSON array
 ```
 
 As a library:

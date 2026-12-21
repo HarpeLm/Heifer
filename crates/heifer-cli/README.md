@@ -21,6 +21,7 @@ heifer burst.heics burst.gif --frames         # one animated GIF (or .apng)
 heifer animation.gif animation.heics -q 70     # a GIF, APNG or HEIF sequence as .heics
 heifer frame_*.png burst.heics --fps 24 --b-frames 3 --speed fast   # PNG/JPG frames -> .heics
 heifer info IMG_1234.heic                     # size, tiles, camera, auxiliary images, metadata
+heifer info IMG_1234.heic --json              # the same fields, as one JSON array
 ```
 
 - `--format 420|422|444|lossless` picks the HEIC or `.heics` coding: 4:2:0 by default, 4:2:2

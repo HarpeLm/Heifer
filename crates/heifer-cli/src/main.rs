@@ -17,6 +17,7 @@ use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Luma, Rgba,
 };
 
+mod json;
 mod p3_profile;
 
 const USAGE: &str = "\
@@ -28,7 +29,7 @@ Usage:
   heifer <inputs>... --to <format> [-o <dir>] [-q <quality>]
                                                  convert files, patterns, or folders
   heifer remux <input> <output> [strip flags]    losslessly strip/edit metadata without re-encoding
-  heifer info <files>...                         show size and metadata
+  heifer info [--json] <files>...                show size and metadata
 
 The formats come from the file extensions: heic (or heif, heics), avif (or avis), png, jpg, webp,
 tiff, bmp, gif.
@@ -45,6 +46,7 @@ Options:
   -s, --max-size <size>       HEIC/AVIF no larger than this (e.g. 500K, 2M): chooses quality
       --aux                   also write every auxiliary image as PNG
       --depth                 also write the depth map as PNG
+      --json                  with `info`, print a JSON array (one object per file)
       --gain-map              also write the HDR gain map as PNG
       --frames                write every frame of an image sequence (burst, animation) instead
                               of the main image: out.png gives out-001.png, out-002.png, ...;
@@ -116,6 +118,8 @@ struct Args {
     aux: bool,
     depth: bool,
     gain_map: bool,
+    /// `--json`: `info` prints one JSON array instead of text.
+    json: bool,
     /// `--frames`: write the frames of the image sequence.
     frames: bool,
     force: bool,
@@ -277,6 +281,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             }
             "--aux" => args.aux = true,
             "--depth" => args.depth = true,
+            "--json" => args.json = true,
             "--gain-map" => args.gain_map = true,
             "--frames" => args.frames = true,
             "--frame" => {
@@ -318,6 +323,9 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         return Err("give an output file, or `--to <format>` for several files".into());
     }
     if positional.is_empty() {
+        if args.json && !args.info {
+            return Err("`--json` only applies to `heifer info`".into());
+        }
         return Ok(None);
     }
     args.inputs = expand_inputs(positional, args.to.is_some() && !args.info && !args.remux)?;
@@ -326,6 +334,9 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         && (args.remux || args.frames || !is_sequence_output(out))
     {
         return Err("give a sequence output, or `--to <format>` for several files".into());
+    }
+    if args.json && !args.info {
+        return Err("`--json` only applies to `heifer info`".into());
     }
     Ok(Some(args))
 }
@@ -432,6 +443,10 @@ fn main() -> ExitCode {
         }
     };
     heifer::image_crate::register_image_decoder_hooks();
+
+    if args.info && args.json {
+        return print_info_json(&args.inputs);
+    }
 
     if !args.info
         && !args.remux
@@ -1356,6 +1371,248 @@ fn info(input: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Prints one JSON array for `heifer info --json`. A file that cannot be read is still one
+/// object, with `error` set, and the process exits with a failure status.
+fn print_info_json(inputs: &[PathBuf]) -> ExitCode {
+    let mut failed = 0;
+    let mut objects = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        match file_json(input) {
+            Ok(value) => objects.push(value),
+            Err(error) => {
+                eprintln!("{}: {error}", input.display());
+                failed += 1;
+                objects.push(json::Value::object([
+                    ("file", json::Value::string(input.display().to_string())),
+                    ("error", json::Value::string(error)),
+                ]));
+            }
+        }
+    }
+    println!("{}", json::Value::Array(objects).render());
+    if failed > 0 {
+        if inputs.len() > 1 {
+            eprintln!("{failed} of {} files failed", inputs.len());
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn push_f64(fields: &mut Vec<(&'static str, json::Value)>, name: &'static str, value: f64) {
+    if let Some(number) = json::Value::finite(value) {
+        fields.push((name, number));
+    }
+}
+
+fn sequence_json(seq: &heifer::SequenceInfo) -> json::Value {
+    let keyframes = seq.frames.iter().filter(|frame| frame.keyframe).count();
+    let mut fields = vec![
+        ("frames", json::Value::from_usize(seq.frames.len())),
+        ("width", json::Value::from_u32(seq.width)),
+        ("height", json::Value::from_u32(seq.height)),
+        ("keyframes", json::Value::from_usize(keyframes)),
+    ];
+    push_f64(&mut fields, "duration_seconds", seq.duration());
+    json::Value::Object(fields)
+}
+
+/// One JSON object for `heifer info --json`, with the same facts as [`info_lines`].
+fn file_json(input: &Path) -> Result<json::Value, String> {
+    use json::Value;
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let path = input.display().to_string();
+    if !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
+        let (image, _, _) = read(input)?;
+        return Ok(Value::object([
+            ("file", Value::string(path)),
+            ("width", Value::from_u32(image.width())),
+            ("height", Value::from_u32(image.height())),
+            ("color", Value::string(format!("{:?}", image.color()))),
+        ]));
+    }
+
+    let sequence = heifer::read_sequence(&bytes).ok().flatten();
+    let file = match heifer::HeifFile::parse(&bytes) {
+        Ok(file) => file,
+        Err(_) if sequence.is_some() => {
+            let mut fields = vec![("file", Value::string(path))];
+            if let Some(seq) = sequence {
+                fields.push(("sequence", sequence_json(&seq)));
+            }
+            return Ok(Value::Object(fields));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let image = heifer::read_info(&bytes).map_err(|e| e.to_string())?;
+    let primary = file.item(file.primary_id).map_err(|e| e.to_string())?;
+    let layout = match file.grid(file.primary_id) {
+        Ok(grid) => format!("grid of {}×{} tiles", grid.columns, grid.rows),
+        Err(_) => format!("single `{}` image", primary.item_type),
+    };
+    let mut fields = vec![
+        ("file", Value::string(path)),
+        ("width", Value::from_u32(image.width)),
+        ("height", Value::from_u32(image.height)),
+        ("bit_depth", Value::from_u32(u32::from(image.bit_depth))),
+        ("alpha", Value::Bool(image.has_alpha)),
+        ("layout", Value::string(layout)),
+        ("bytes", Value::from_usize(bytes.len())),
+    ];
+
+    let mut thumbnails = Vec::new();
+    for thumb in file.referencing_items(file.primary_id, b"thmb") {
+        if let Ok(Some((width, height))) = file.image_size(thumb) {
+            thumbnails.push(Value::object([
+                ("width", Value::from_u32(width)),
+                ("height", Value::from_u32(height)),
+            ]));
+        }
+    }
+    if !thumbnails.is_empty() {
+        fields.push(("thumbnails", Value::Array(thumbnails)));
+    }
+
+    let meta = heifer::read_metadata(&bytes).map_err(|e| e.to_string())?;
+    let exif = meta.exif_fields();
+    let headroom = exif.as_ref().and_then(|exif| exif.apple_hdr_headroom());
+    let mut auxiliary = Vec::new();
+    for aux in heifer::auxiliary_images(&bytes).unwrap_or_default() {
+        let mut aux_fields = vec![
+            ("kind", Value::string(auxiliary_kind(&aux))),
+            ("width", Value::from_u32(aux.width)),
+            ("height", Value::from_u32(aux.height)),
+            ("bit_depth", Value::from_u32(u32::from(aux.bit_depth))),
+            ("urn", Value::string(&aux.urn)),
+        ];
+        if aux.is_depth()
+            && let Ok(Some(info)) = heifer::DepthInfo::read(&bytes, aux.id)
+        {
+            let mut depth = vec![(
+                "representation",
+                Value::string(info.representation.to_string()),
+            )];
+            if let Some(value) = info.z_near {
+                push_f64(&mut depth, "z_near", value);
+            }
+            if let Some(value) = info.z_far {
+                push_f64(&mut depth, "z_far", value);
+            }
+            if let Some(value) = info.d_min {
+                push_f64(&mut depth, "d_min", value);
+            }
+            if let Some(value) = info.d_max {
+                push_f64(&mut depth, "d_max", value);
+            }
+            if let Some(view) = info.disparity_reference_view {
+                depth.push(("reference_view", Value::from_u32(view)));
+            }
+            aux_fields.push(("depth", Value::Object(depth)));
+        }
+        if aux.is_gain_map()
+            && let Some(headroom) = headroom
+        {
+            push_f64(&mut aux_fields, "headroom", f64::from(headroom));
+        }
+        auxiliary.push(Value::Object(aux_fields));
+    }
+    fields.push(("auxiliary", Value::Array(auxiliary)));
+
+    if let Some(exif) = exif.as_ref() {
+        let mut camera = Vec::new();
+        if let (Some(make), Some(model)) = (exif.make(), exif.model()) {
+            camera.push(("make", Value::string(make)));
+            camera.push(("model", Value::string(model)));
+        }
+        if let Some(date) = exif.date_time() {
+            camera.push(("date_time", Value::string(date)));
+        }
+        if exif.has_gps() {
+            camera.push(("gps", Value::Bool(true)));
+        }
+        if !camera.is_empty() {
+            fields.push(("camera", Value::Object(camera)));
+        }
+    }
+
+    if let Ok(regions) = heifer::item_regions(&file, file.primary_id) {
+        let mut listed = Vec::new();
+        for region in &regions {
+            let names = region
+                .descriptions
+                .iter()
+                .map(|description| description.name.as_str())
+                .filter(|name| !name.is_empty())
+                .map(Value::string)
+                .collect();
+            listed.push(Value::object([
+                ("count", Value::from_usize(region.regions.regions.len())),
+                (
+                    "reference_width",
+                    Value::from_u32(region.regions.reference_width),
+                ),
+                (
+                    "reference_height",
+                    Value::from_u32(region.regions.reference_height),
+                ),
+                ("names", Value::Array(names)),
+            ]));
+        }
+        if !listed.is_empty() {
+            fields.push(("regions", Value::Array(listed)));
+        }
+    }
+
+    let iptc_block = heifer::item_iptc(&file, file.primary_id).ok().flatten();
+    let has_iptc = iptc_block.is_some();
+    if let Some(iptc) = iptc_block
+        .as_deref()
+        .and_then(|block| heifer::Iptc::parse(block).ok())
+    {
+        let mut iptc_fields = Vec::new();
+        if let Some(caption) = iptc.caption() {
+            iptc_fields.push(("caption", Value::string(caption)));
+        }
+        if let Some(by_line) = iptc.by_line() {
+            iptc_fields.push(("by_line", Value::string(by_line)));
+        }
+        if let Some(city) = iptc.city() {
+            iptc_fields.push(("city", Value::string(city)));
+        }
+        if let Some(country) = iptc.country() {
+            iptc_fields.push(("country", Value::string(country)));
+        }
+        let keywords = iptc.keywords();
+        if !keywords.is_empty() {
+            iptc_fields.push((
+                "keywords",
+                Value::Array(keywords.into_iter().map(Value::string).collect()),
+            ));
+        }
+        if !iptc_fields.is_empty() {
+            fields.push(("iptc", Value::Object(iptc_fields)));
+        }
+    }
+
+    let present: Vec<Value> = [
+        (meta.exif.is_some(), "EXIF"),
+        (meta.xmp.is_some(), "XMP"),
+        (meta.icc_profile.is_some(), "ICC profile"),
+        (has_iptc, "IPTC"),
+    ]
+    .into_iter()
+    .filter(|(present, _)| *present)
+    .map(|(_, name)| Value::string(name))
+    .collect();
+    if !present.is_empty() {
+        fields.push(("metadata", Value::Array(present)));
+    }
+    if let Some(seq) = sequence {
+        fields.push(("sequence", sequence_json(&seq)));
+    }
+    Ok(Value::Object(fields))
+}
+
 /// `--frames` to a GIF or APNG output: one animated file, played in a loop.
 fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Result<(), String> {
     use image::AnimationDecoder;
@@ -1802,7 +2059,12 @@ mod tests {
 
     #[test]
     fn info_and_errors() {
+        let info = parse("info --json a.heic b.avif").unwrap().unwrap();
+        assert!(info.info && info.json);
+        assert_eq!(info.inputs.len(), 2);
         assert!(parse("info a.heic b.heic").unwrap().unwrap().info);
+        assert!(parse("a.png b.jpg --json").is_err());
+        assert!(parse("--json").is_err());
         assert_eq!(parse("").unwrap(), None);
         assert_eq!(parse("--help").unwrap(), None);
         assert!(parse("a.heic").is_err());
@@ -1821,6 +2083,78 @@ mod tests {
         let gain = parse("in.heic out.png --gain-map").unwrap().unwrap();
         assert!(gain.gain_map && !gain.aux && gain.wants_aux());
         assert!(!parse("in.heic out.png").unwrap().unwrap().wants_aux());
+    }
+
+    /// A 8×8 HEIC with no auxiliary image, and one whose grid carries an Apple gain map.
+    fn gain_map_file() -> Vec<u8> {
+        use heifer_isobmff::boxes::HevcConfig;
+        use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+        let mut writer = HeifWriter::new();
+        let config = HevcConfig::new(1, 90, 1, 8, Vec::new());
+        let image = writer.add_image(&ImageSpec::new(8, 8, config.clone(), &[vec![1; 9]]));
+        let map_tile = writer.add_image(&ImageSpec::new(8, 8, config, &[vec![1; 9]]));
+        let map = writer.add_grid(1, 1, 8, 8, &[map_tile], None, Some(heifer::APPLE_GAIN_MAP));
+        writer.add_reference(*b"auxl", map, &[image]);
+        writer.set_primary(image);
+        writer.finish()
+    }
+
+    fn assert_valid_json(document: &str) {
+        let mut child = std::process::Command::new("python3")
+            .args(["-m", "json.tool"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(document.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn info_json_distinguishes_a_gain_map_from_a_plain_image() {
+        let plain = heifer::encode_rgb8(
+            8,
+            8,
+            &[0; 8 * 8 * 3],
+            &heifer::EncodeOptions::new()
+                .with_speed(heifer::EncodeSpeed::Fast)
+                .with_quality(40),
+        )
+        .unwrap();
+        let dir = temp_dir("info-json");
+        let plain_path = dir.join("plain.heic");
+        let gain_path = dir.join("gain.heic");
+        std::fs::write(&plain_path, plain).unwrap();
+        std::fs::write(&gain_path, gain_map_file()).unwrap();
+
+        let plain_json = file_json(&plain_path).unwrap().render();
+        let gain_json = file_json(&gain_path).unwrap().render();
+        assert!(
+            !plain_json.contains("HDR gain map"),
+            "plain image reported a gain map: {plain_json}"
+        );
+        assert!(plain_json.contains("\"auxiliary\":[]"), "{plain_json}");
+        assert!(
+            gain_json.contains("\"kind\":\"HDR gain map\""),
+            "{gain_json}"
+        );
+        assert!(gain_json.contains(heifer::APPLE_GAIN_MAP), "{gain_json}");
+        let document = format!("[{plain_json},{gain_json}]");
+        assert_valid_json(&document);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
