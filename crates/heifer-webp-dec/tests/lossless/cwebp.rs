@@ -156,7 +156,8 @@ fn cwebp_streams_match_dwebp() {
                 used.extend(
                     report
                         .split_whitespace()
-                        .filter_map(|word| word.starts_with("cache=").then(|| word.to_string())),
+                        .filter(|word| word.starts_with("cache="))
+                        .map(String::from),
                 );
             }
         }
