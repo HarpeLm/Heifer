@@ -1,5 +1,21 @@
 //! Bit writer, least significant bit first.
 
+/// Up to 64 bits on their way to a [`BitWriter`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct Bits {
+    value: u64,
+    count: u32,
+}
+
+impl Bits {
+    /// Appends the `count` low bits of `value` (higher bits must be zero).
+    #[inline]
+    pub(super) fn put(&mut self, value: u32, count: u32) {
+        self.value |= u64::from(value) << self.count;
+        self.count += count;
+    }
+}
+
 /// Bits are gathered in a 64-bit word and written out by whole bytes.
 #[derive(Default)]
 pub(super) struct BitWriter {
@@ -20,6 +36,14 @@ impl BitWriter {
                 .extend_from_slice(&(self.word as u32).to_le_bytes());
             self.word >>= 32;
             self.used -= 32;
+        }
+    }
+
+    #[inline]
+    pub(super) fn put_all(&mut self, bits: Bits) {
+        self.put(bits.value as u32, bits.count.min(32));
+        if bits.count > 32 {
+            self.put((bits.value >> 32) as u32, bits.count - 32);
         }
     }
 
