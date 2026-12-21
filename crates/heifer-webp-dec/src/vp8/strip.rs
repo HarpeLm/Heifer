@@ -16,6 +16,12 @@ const LINES: [usize; 2] = [ABOVE[0] + 16, ABOVE[1] + 8];
 /// holds the lock until they are there.
 pub(super) type Tail = Mutex<Vec<u8>>;
 
+/// A tail of the right size from the start: a row that stops early leaves it as it is, and the next
+/// one may still read it before it stops too.
+pub(super) fn new_tail([width, chroma_width]: [usize; 2]) -> Tail {
+    Mutex::new(vec![0; 5 * width + 2 * chroma_width])
+}
+
 /// The planes around a row of macroblocks.
 pub(super) struct Strip {
     /// Picture width and height, in luma and in chroma pixels.
