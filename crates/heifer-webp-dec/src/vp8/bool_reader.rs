@@ -10,8 +10,23 @@ pub(super) struct BoolReader<'a> {
     value: u64,
     /// How many bits of `value` are loaded.
     bits: i32,
-    /// Always 128..=255 between two bools.
-    range: u32,
+    /// The range, always 128..=255 between two bools, in the 8 most significant bits like the part
+    /// of `value` it is compared with.
+    range: u64,
+}
+
+/// One unit of the range.
+const UNIT: u64 = 1 << 56;
+
+/// `(range - 1) * prob / 256`, rounded down and not shifted. Each bool depends on the range left
+/// by the previous one, and this is most of that chain: a multiplication is all it takes.
+#[inline(always)]
+fn scale(range: u64, prob: u8) -> u64 {
+    if cfg!(target_pointer_width = "64") {
+        ((u128::from(range - UNIT) * u128::from(prob)) >> 64) as u64
+    } else {
+        ((range - UNIT) >> 56) * u64::from(prob) >> 8
+    }
 }
 
 /// Bools that can always be read after a [`BoolReader::refill`]: each one uses at most 7 bits, and
@@ -25,7 +40,7 @@ impl<'a> BoolReader<'a> {
             pos: 0,
             value: 0,
             bits: 0,
-            range: 255,
+            range: 255 * UNIT,
         }
     }
 
@@ -35,7 +50,7 @@ impl<'a> BoolReader<'a> {
         if self.bits < BOOLS_PER_REFILL * 7 + 1 {
             let next = match self.data.get(self.pos..).and_then(|d| d.first_chunk::<8>()) {
                 Some(bytes) => u64::from_be_bytes(*bytes),
-                None => self.last_bytes(),
+                None => last_bytes(self.data, self.pos),
             };
             self.value |= next >> self.bits;
             let bytes = (63 - self.bits) >> 3;
@@ -45,50 +60,45 @@ impl<'a> BoolReader<'a> {
         }
     }
 
-    /// The next 8 bytes when the data ends among them.
-    #[cold]
-    #[inline(never)]
-    fn last_bytes(&self) -> u64 {
-        let mut bytes = [0; 8];
-        let rest = self.data.get(self.pos..).unwrap_or_default();
-        bytes[..rest.len()].copy_from_slice(rest);
-        u64::from_be_bytes(bytes)
-    }
-
     /// Reads a bool that is false with probability `prob` / 256, from the bits already loaded.
     #[inline(always)]
     pub(super) fn bool_loaded(&mut self, prob: u8) -> bool {
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let big_split = u64::from(split) << 56;
-        let bit = self.value >= big_split;
-        if bit {
-            self.range -= split;
-            self.value -= big_split;
+        let split = scale(self.range, prob) + 1;
+        let big_split = split << 56;
+        if self.value >= big_split {
+            self.normalize((self.range >> 56) - split, self.value - big_split);
+            true
         } else {
-            self.range = split;
+            self.normalize(split, self.value);
+            false
         }
-        let shift = self.range.leading_zeros() - 24;
-        self.range <<= shift;
-        self.value <<= shift;
-        self.bits -= shift as i32;
-        bit
+    }
+
+    #[inline(always)]
+    fn normalize(&mut self, range: u64, value: u64) {
+        let shift = range.leading_zeros();
+        self.range = range << shift;
+        self.value = value << (shift - 56);
+        self.bits -= shift as i32 - 56;
     }
 
     /// Reads a sign from the bits already loaded, and applies it to `value` without a branch: signs
-    /// are random.
+    /// are random. It cannot be the first bool of the partition.
     #[inline(always)]
     pub(super) fn signed_loaded(&mut self, value: i32) -> i32 {
-        let split = (self.range + 1) >> 1;
-        let big_split = u64::from(split) << 56;
+        // The range is at most 254 after the first bool: each half needs a shift of 1.
+        let split = (self.range >> 56).div_ceil(2);
+        let big_split = split << 56;
         let bit = self.value >= big_split;
-        self.range = if bit { self.range - split } else { split };
-        self.value -= if bit { big_split } else { 0 };
-        let shift = self.range.leading_zeros() - 24;
-        self.range <<= shift;
-        self.value <<= shift;
-        self.bits -= shift as i32;
-        let mask = -i32::from(bit);
-        (value ^ mask) - mask
+        let (range, value_left) = if bit {
+            (self.range - big_split, self.value - big_split)
+        } else {
+            (big_split, self.value)
+        };
+        self.range = range << 1;
+        self.value = value_left << 1;
+        self.bits -= 1;
+        if bit { -value } else { value }
     }
 
     /// Reads a bool that is false with probability `prob` / 256.
@@ -121,4 +131,14 @@ impl<'a> BoolReader<'a> {
     pub(super) fn past_end(&self) -> bool {
         self.pos * 8 > self.data.len() * 8 + self.bits as usize
     }
+}
+
+/// The 8 bytes from `pos`, when the data ends among them or before: zeros follow it.
+#[cold]
+#[inline(never)]
+fn last_bytes(data: &[u8], pos: usize) -> u64 {
+    let mut bytes = [0; 8];
+    let rest = data.get(pos..).unwrap_or_default();
+    bytes[..rest.len()].copy_from_slice(rest);
+    u64::from_be_bytes(bytes)
 }
