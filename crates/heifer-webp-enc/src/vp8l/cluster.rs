@@ -422,8 +422,8 @@ fn merge(map: &mut TileMap<u16>, counts: &mut Vec<Vec<u32>>, layout: Layout, wor
     let mut target: Vec<usize> = (0..n).collect();
     loop {
         let mut best = (0.0, 0, 0);
-        for g in 0..n {
-            for (o, &gain) in gains[g].iter().enumerate() {
+        for (g, row) in gains.iter().enumerate() {
+            for (o, &gain) in row.iter().enumerate() {
                 if gain > best.0 {
                     best = (gain, g, g + 1 + o);
                 }
