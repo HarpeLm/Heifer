@@ -167,9 +167,25 @@ fn modes_fit_in_the_first_partition() {
     }
 }
 
+/// Over 1024 macroblocks there are several token partitions. The loop filter must also have changed
+/// something, or its comparison says nothing.
+#[test]
+fn decoders_get_large_filtered_pictures() {
+    let (width, height) = (528, 512);
+    let rgba = picture(width, height, Content::Photo);
+    for speed in SPEEDS {
+        let config = Config::default().with_quality(40.0).with_speed(speed);
+        let (_, planes, filtered) =
+            encode_with_reconstruction(width, height, &rgba, &config, usize::MAX).unwrap();
+        assert!(planes != filtered, "{speed:?}: no loop filter");
+        let name = format!("large-{speed:?}");
+        check(width, height, &rgba, &config, usize::MAX, &name);
+    }
+}
+
 #[test]
 fn threads_do_not_change_the_output() {
-    let (width, height) = (333, 270);
+    let (width, height) = (528, 512);
     let rgba = picture(width, height, Content::Photo);
     for speed in SPEEDS {
         let config = Config::default().with_speed(speed);
