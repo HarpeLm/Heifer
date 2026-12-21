@@ -124,7 +124,7 @@ pub fn decode_with_threads(
 }
 
 /// The number of threads that `threads` asks for: 0 means all available cores.
-fn available(threads: usize) -> usize {
+pub(crate) fn available(threads: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
         // No threads there: asking for some would panic.
         1
