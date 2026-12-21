@@ -9,7 +9,7 @@
 
 use crate::Error;
 use crate::bitreader::BitReader;
-use crate::cabac::{ArithmeticDecoder, ContextModel};
+use crate::cabac::ArithmeticDecoder;
 use crate::contexts::{Contexts, ctx};
 use crate::inter::{self, Motion, MotionSource, PartMode, PuGeom, SliceRefs};
 use crate::params::{Pps, Sps};
@@ -83,6 +83,29 @@ const SIG_CTX_BY_SCAN: [[[u8; 16]; 6]; 3] = {
                 out[s][p][n] = tables[p][(sr[n] & 15) as usize];
                 n += 1;
             }
+            p += 1;
+        }
+        s += 1;
+    }
+    out
+};
+
+/// Same as `SIG_CTX_BY_SCAN[scan][prev_csbf]` for `prev_csbf in 0..4`, packed 2 bits per
+/// scan position (`n` at bits `2*n..2*n+2`) so the general `log2_size >= 3` loop reads the
+/// context index from a register without touching memory.
+const SIG_PAT_PACKED: [[u32; 4]; 3] = {
+    let mut out = [[0u32; 4]; 3];
+    let mut s = 0;
+    while s < 3 {
+        let mut p = 0;
+        while p < 4 {
+            let mut bits = 0u32;
+            let mut n = 0;
+            while n < 16 {
+                bits |= (SIG_CTX_BY_SCAN[s][p][n] as u32 & 3) << (n * 2);
+                n += 1;
+            }
+            out[s][p] = bits;
             p += 1;
         }
         s += 1;
@@ -247,6 +270,28 @@ pub trait Sink {
     fn prediction_unit(&mut self, _pu: &PredictionUnit) {}
 }
 
+/// Packed CABAC context table for [`Parser`]: each context is kept as `(state << 1) | mps`
+/// so hot decoding paths avoid packing and unpacking [`crate::cabac::ContextModel`].
+#[derive(Debug, Clone, Copy)]
+struct PackedContexts {
+    models: [u8; ctx::COUNT],
+    stat_coeff: [u8; 4],
+}
+
+impl PackedContexts {
+    fn new_with_type(slice_qp_y: i32, init_type: u8) -> Self {
+        let c = Contexts::new_with_type(slice_qp_y, init_type);
+        let mut models = [0u8; ctx::COUNT];
+        for (dst, src) in models.iter_mut().zip(c.models.iter()) {
+            *dst = src.pack();
+        }
+        Self {
+            models,
+            stat_coeff: c.stat_coeff,
+        }
+    }
+}
+
 /// Per-picture parsing state, shared by all slice segments of a picture.
 #[derive(Debug)]
 pub struct Picture<'a> {
@@ -274,8 +319,8 @@ pub struct Picture<'a> {
     skip: Vec<bool>,
     /// Motion of each 4×4 block ([`Motion::NONE`] for intra blocks).
     pub motion: Vec<Motion>,
-    wpp_saved: Option<Contexts>,
-    ds_saved: Option<Contexts>,
+    wpp_saved: Option<PackedContexts>,
+    ds_saved: Option<PackedContexts>,
     slice_addr_rs: u32,
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
@@ -470,7 +515,7 @@ pub fn decode_slice_segment(
         data,
         pos: 0,
         engine: ArithmeticDecoder::new(data)?,
-        ctx: Contexts::new_with_type(slice_qp_y, init_type),
+        ctx: PackedContexts::new_with_type(slice_qp_y, init_type),
         slice_qp_y,
         init_type,
         qp_bd_offset: 6 * (i32::from(sps.bit_depth_luma) - 8),
@@ -519,7 +564,7 @@ struct Parser<'p, 'a> {
     /// Start of the current substream in `data`.
     pos: usize,
     engine: ArithmeticDecoder<'p>,
-    ctx: Contexts,
+    ctx: PackedContexts,
     slice_qp_y: i32,
     /// `initType` of the slice's CABAC initialization (§9.3.1).
     init_type: u8,
@@ -557,13 +602,12 @@ struct Parser<'p, 'a> {
 impl Parser<'_, '_> {
     #[inline(always)]
     fn bin(&mut self, i: usize) -> u8 {
-        let c: &mut ContextModel = &mut self.ctx[i];
-        self.engine.decode(c)
+        self.engine.decode_packed(&mut self.ctx.models[i])
     }
 
     #[inline(always)]
     fn flag_with(&mut self, engine: &mut ArithmeticDecoder<'_>, i: usize) -> bool {
-        engine.decode(&mut self.ctx.models[i]) == 1
+        engine.decode_packed(&mut self.ctx.models[i]) == 1
     }
 
     #[inline(always)]
@@ -629,7 +673,7 @@ impl Parser<'_, '_> {
             // Context initialization / synchronization (§9.3.1).
             if first_in_tile {
                 if !first_in_segment {
-                    self.ctx = Contexts::new_with_type(self.slice_qp_y, self.init_type);
+                    self.ctx = PackedContexts::new_with_type(self.slice_qp_y, self.init_type);
                 }
                 self.first_qg_in_substream = true;
             } else if wpp && row_start {
@@ -642,7 +686,7 @@ impl Parser<'_, '_> {
                 // The availability check needs this CTB marked as part of the current slice.
                 self.ctx = match (tr_available, self.pic.wpp_saved) {
                     (true, Some(saved)) => saved,
-                    _ => Contexts::new_with_type(self.slice_qp_y, self.init_type),
+                    _ => PackedContexts::new_with_type(self.slice_qp_y, self.init_type),
                 };
                 self.first_qg_in_substream = true;
             } else if first_in_segment && header.dependent_slice_segment_flag {
@@ -1411,15 +1455,9 @@ impl Parser<'_, '_> {
             // Each component is gated on its own parent CBF (§7.3.8.8).
             for (cbf, parent) in [(&mut cbf_cb, parent_cbf_cb), (&mut cbf_cr, parent_cbf_cr)] {
                 if depth == 0 || parent[0] {
-                    cbf[0] = self
-                        .engine
-                        .decode(&mut self.ctx[ctx::CBF_CHROMA + usize::from(depth)])
-                        == 1;
+                    cbf[0] = self.flag(ctx::CBF_CHROMA + usize::from(depth));
                     if second {
-                        cbf[1] = self
-                            .engine
-                            .decode(&mut self.ctx[ctx::CBF_CHROMA + usize::from(depth)])
-                            == 1;
+                        cbf[1] = self.flag(ctx::CBF_CHROMA + usize::from(depth));
                     }
                 }
             }
@@ -1659,13 +1697,35 @@ impl Parser<'_, '_> {
     }
 
     /// Zeroes the coefficients written by the last `residual_coding`, and only those.
+    #[inline]
     fn clear_coeffs(&mut self) {
         let (size, cols, rows) = self.coeff_bounds;
-        if cols == size {
-            self.coeffs[..rows * size].fill(0);
+        if rows == 0 || cols == 0 {
+            self.coeff_bounds = (size, 0, 0);
+            return;
+        }
+        let end = (rows * size).min(self.coeffs.len());
+        if end <= 16 {
+            self.coeffs[..16].fill(0);
+        } else if cols == size || end <= 64 {
+            self.coeffs[..end].fill(0);
+        } else if cols <= 4 {
+            let mut off = 0;
+            while off + 4 <= end {
+                self.coeffs[off..off + 4].fill(0);
+                off += size;
+            }
+        } else if cols <= 8 {
+            let mut off = 0;
+            while off + 8 <= end {
+                self.coeffs[off..off + 8].fill(0);
+                off += size;
+            }
         } else {
-            for row in self.coeffs.chunks_exact_mut(size.max(1)).take(rows) {
-                row[..cols].fill(0);
+            let mut off = 0;
+            while off + cols <= end {
+                self.coeffs[off..off + cols].fill(0);
+                off += size;
             }
         }
         self.coeff_bounds = (size, 0, 0);
@@ -1854,7 +1914,7 @@ impl Parser<'_, '_> {
                     let add = sig_ctx.add;
                     if ts_ctx {
                         let idx = add.min(43);
-                        let mut c = sig_models[idx].pack();
+                        let mut c = sig_models[idx];
                         let before = n_sig;
                         for n in (1..=end).rev() {
                             let bin = usize::from(engine.decode_packed(&mut c));
@@ -1862,16 +1922,16 @@ impl Parser<'_, '_> {
                             n_sig += bin;
                         }
                         if (infer_sb_dc && n_sig == before) || engine.decode_packed(&mut c) == 1 {
-                            sig[n_sig] = 0;
+                            sig[n_sig & 15] = 0;
                             n_sig += 1;
                         }
-                        sig_models[idx] = ContextModel::unpack(c);
+                        sig_models[idx] = c;
                     } else if log2_size >= 3 && prev_csbf == 3 {
                         let idx = (add + 2).min(43);
-                        let mut c = sig_models[idx].pack();
+                        let mut e = ArithmeticDecoder::context_entry(sig_models[idx]);
                         let before = n_sig;
                         for n in (1..=end).rev() {
-                            let bin = usize::from(engine.decode_packed(&mut c));
+                            let bin = usize::from(engine.decode_entry(&mut e));
                             sig[n_sig & 15] = n as u8;
                             n_sig += bin;
                         }
@@ -1879,77 +1939,108 @@ impl Parser<'_, '_> {
                         let dc_sig = if infer_dc {
                             true
                         } else if sig_ctx.dc.is_none() {
-                            engine.decode_packed(&mut c) == 1
+                            engine.decode_entry(&mut e) == 1
                         } else {
                             false
                         };
-                        sig_models[idx] = ContextModel::unpack(c);
+                        sig_models[idx] = ArithmeticDecoder::entry_state_mps(e);
                         if !infer_dc && let Some(dc_idx) = sig_ctx.dc {
-                            if engine.decode(&mut sig_models[dc_idx.min(43)]) == 1 {
-                                sig[n_sig] = 0;
+                            if engine.decode_packed(&mut sig_models[dc_idx.min(43)]) == 1 {
+                                sig[n_sig & 15] = 0;
                                 n_sig += 1;
                             }
                         } else if dc_sig {
-                            sig[n_sig] = 0;
+                            sig[n_sig & 15] = 0;
                             n_sig += 1;
                         }
-                    } else if log2_size >= 3 {
-                        // `add` is at most 39 and `table[n]` is in 0..=2, so `add..add + 3` stays in `..44`.
-                        let mut c = [
-                            sig_models[add].pack(),
-                            sig_models[add + 1].pack(),
-                            sig_models[add + 2].pack(),
-                            0,
-                        ];
+                    } else if log2_size >= 3 && prev_csbf == 0 && scan == ScanType::Diagonal {
+                        // Diagonal `prev_csbf == 0` is contiguous: 15..=6 -> c0, 5..=1 -> c1, 0 -> c2/dc.
                         let before = n_sig;
-                        for (idx_m1, &ci_raw) in table[1..=end].iter().enumerate().rev() {
-                            let bin =
-                                usize::from(engine.decode_packed(&mut c[usize::from(ci_raw) & 3]));
-                            sig[n_sig & 15] = (idx_m1 + 1) as u8;
+                        if end >= 6 {
+                            let mut e0 = ArithmeticDecoder::context_entry(sig_models[add]);
+                            for n in (6..=end).rev() {
+                                let bin = usize::from(engine.decode_entry(&mut e0));
+                                sig[n_sig & 15] = n as u8;
+                                n_sig += bin;
+                            }
+                            sig_models[add] = ArithmeticDecoder::entry_state_mps(e0);
+                        }
+                        if end >= 1 {
+                            let mut e1 = ArithmeticDecoder::context_entry(sig_models[add + 1]);
+                            for n in (1..=end.min(5)).rev() {
+                                let bin = usize::from(engine.decode_entry(&mut e1));
+                                sig[n_sig & 15] = n as u8;
+                                n_sig += bin;
+                            }
+                            sig_models[add + 1] = ArithmeticDecoder::entry_state_mps(e1);
+                        }
+                        let infer_dc = infer_sb_dc && n_sig == before;
+                        if infer_dc {
+                            sig[n_sig & 15] = 0;
+                            n_sig += 1;
+                        } else {
+                            let idx = sig_ctx.dc.unwrap_or(add + 2).min(43);
+                            if engine.decode_packed(&mut sig_models[idx]) == 1 {
+                                sig[n_sig & 15] = 0;
+                                n_sig += 1;
+                            }
+                        }
+                    } else if log2_size >= 3 {
+                        // `add` is at most 39 and pattern values are in 0..=2. Pack all three
+                        // contexts in one `u32` register to avoid stack load/store forwarding stalls.
+                        let pat = SIG_PAT_PACKED[scan as usize][usize::from(prev_csbf & 3)];
+                        let mut c_pack = u32::from(sig_models[add])
+                            | (u32::from(sig_models[add + 1]) << 8)
+                            | (u32::from(sig_models[add + 2]) << 16);
+                        let before = n_sig;
+                        for n in (1..=end).rev() {
+                            let sh = ((pat >> (n * 2)) & 3) << 3;
+                            let mut cm = (c_pack >> sh) as u8;
+                            let bin = usize::from(engine.decode_packed(&mut cm));
+                            c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
+                            sig[n_sig & 15] = n as u8;
                             n_sig += bin;
                         }
                         let infer_dc = infer_sb_dc && n_sig == before;
                         let dc_sig = if infer_dc {
                             true
                         } else if sig_ctx.dc.is_none() {
-                            let ci0 = usize::from(table[0]) & 3;
-                            engine.decode_packed(&mut c[ci0]) == 1
+                            let sh = (pat & 3) << 3;
+                            let mut cm = (c_pack >> sh) as u8;
+                            let b = engine.decode_packed(&mut cm) == 1;
+                            c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
+                            b
                         } else {
                             false
                         };
-                        sig_models[add] = ContextModel::unpack(c[0]);
-                        sig_models[add + 1] = ContextModel::unpack(c[1]);
-                        sig_models[add + 2] = ContextModel::unpack(c[2]);
+                        sig_models[add] = c_pack as u8;
+                        sig_models[add + 1] = (c_pack >> 8) as u8;
+                        sig_models[add + 2] = (c_pack >> 16) as u8;
                         if !infer_dc && let Some(dc_idx) = sig_ctx.dc {
-                            if engine.decode(&mut sig_models[dc_idx.min(43)]) == 1 {
-                                sig[n_sig] = 0;
+                            if engine.decode_packed(&mut sig_models[dc_idx.min(43)]) == 1 {
+                                sig[n_sig & 15] = 0;
                                 n_sig += 1;
                             }
                         } else if dc_sig {
-                            sig[n_sig] = 0;
+                            sig[n_sig & 15] = 0;
                             n_sig += 1;
                         }
                     } else {
-                        // 4×4 blocks use contexts `add..add + 9` (`add` is 0 or 27).
-                        let mut c = [0u8; 16];
-                        for j in 0..9 {
-                            c[j] = sig_models[add + j].pack();
-                        }
+                        // 4×4 blocks use contexts `add..add + 9` (`add` is 0 or 27, so `add + 16 <= 43`).
+                        let sub = &mut sig_models[add..add + 16];
                         let before = n_sig;
                         for (idx_m1, &ci_raw) in table[1..=end].iter().enumerate().rev() {
-                            let bin =
-                                usize::from(engine.decode_packed(&mut c[usize::from(ci_raw) & 15]));
+                            let bin = usize::from(
+                                engine.decode_packed(&mut sub[usize::from(ci_raw) & 15]),
+                            );
                             sig[n_sig & 15] = (idx_m1 + 1) as u8;
                             n_sig += bin;
                         }
                         if (infer_sb_dc && n_sig == before)
-                            || engine.decode_packed(&mut c[usize::from(table[0]) & 15]) == 1
+                            || engine.decode_packed(&mut sub[usize::from(table[0]) & 15]) == 1
                         {
-                            sig[n_sig] = 0;
+                            sig[n_sig & 15] = 0;
                             n_sig += 1;
-                        }
-                        for j in 0..9 {
-                            sig_models[add + j] = ContextModel::unpack(c[j]);
                         }
                     }
                 }
@@ -1963,42 +2054,62 @@ impl Parser<'_, '_> {
             if greater1_ctx_state == 0 {
                 ctx_set += 1;
             }
-            greater1_ctx_state = 1;
             let mut greater1_mask = 0u8;
             let mut greater1_count = 0u32;
             let g1_base =
                 ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + ctx_set * 4 + if luma { 0 } else { 16 };
-            if n_sig == 1 {
-                let mut g1 = self.ctx.models[g1_base + 1].pack();
-                if engine.decode_packed(&mut g1) == 1 {
+            let n_g1 = n_sig.min(8);
+            // State machine for `greater1Ctx`: starts at 1, advances 1 -> 2 -> 3 -> 3 on zeros,
+            // and jumps permanently to 0 on the first `1`. Keeping each context in a register
+            // avoids the `[u8; 4]` stack array and never touches unused contexts.
+            let mut g0_start = n_g1;
+            {
+                let mut g1 = self.ctx.models[g1_base + 1];
+                let b = engine.decode_packed(&mut g1);
+                self.ctx.models[g1_base + 1] = g1;
+                if b == 1 {
                     greater1_mask = 1;
                     greater1_ctx_state = 0;
                     greater1_count = 1;
+                    g0_start = 1;
                 } else {
                     greater1_ctx_state = 2;
                 }
-                self.ctx.models[g1_base + 1] = ContextModel::unpack(g1);
-            } else {
-                const NEXT_G1_ZERO: [u8; 4] = [0, 2, 3, 3];
-                let g1_models = &mut self.ctx.models[g1_base..g1_base + 4];
-                let mut g = [
-                    g1_models[0].pack(),
-                    g1_models[1].pack(),
-                    g1_models[2].pack(),
-                    g1_models[3].pack(),
-                ];
-                for k in 0..n_sig.min(8) {
-                    if engine.decode_packed(&mut g[usize::from(greater1_ctx_state & 3)]) == 1 {
-                        greater1_mask |= 1u8 << k;
+            }
+            if greater1_ctx_state != 0 && n_g1 >= 2 {
+                let mut g2 = self.ctx.models[g1_base + 2];
+                let b = engine.decode_packed(&mut g2);
+                self.ctx.models[g1_base + 2] = g2;
+                if b == 1 {
+                    greater1_mask = 2;
+                    greater1_ctx_state = 0;
+                    greater1_count = 1;
+                    g0_start = 2;
+                } else {
+                    greater1_ctx_state = 3;
+                }
+            }
+            if greater1_ctx_state != 0 && n_g1 >= 3 {
+                let mut e3 = ArithmeticDecoder::context_entry(self.ctx.models[g1_base + 3]);
+                for k in 2..n_g1 {
+                    if engine.decode_entry(&mut e3) == 1 {
+                        greater1_mask = 1u8 << k;
                         greater1_ctx_state = 0;
-                        greater1_count += 1;
-                    } else {
-                        greater1_ctx_state = NEXT_G1_ZERO[usize::from(greater1_ctx_state & 3)];
+                        greater1_count = 1;
+                        g0_start = k + 1;
+                        break;
                     }
                 }
-                for j in 0..4 {
-                    g1_models[j] = ContextModel::unpack(g[j]);
+                self.ctx.models[g1_base + 3] = ArithmeticDecoder::entry_state_mps(e3);
+            }
+            if g0_start < n_g1 {
+                let mut e0 = ArithmeticDecoder::context_entry(self.ctx.models[g1_base]);
+                for j in g0_start..n_g1 {
+                    let b = engine.decode_entry(&mut e0);
+                    greater1_mask |= b << j;
+                    greater1_count += u32::from(b);
                 }
+                self.ctx.models[g1_base] = ArithmeticDecoder::entry_state_mps(e0);
             }
             let first_g1 = if greater1_mask == 0 {
                 None
@@ -2025,13 +2136,17 @@ impl Parser<'_, '_> {
             }
 
             let last_sig_pos = usize::from(sig[0]);
-            let first_sig_pos = usize::from(sig[n_sig - 1]);
+            let first_sig_pos = usize::from(sig[(n_sig - 1) & 15]);
             let sign_hidden = sign_hiding_allowed && last_sig_pos - first_sig_pos > 3;
 
             // The sign flags come as one run of bypass bins, `sig[0]`'s first, with the hidden
             // one (the lowest position) absent from the end.
             let coded_signs = n_sig - usize::from(sign_hidden);
-            let signs = engine.decode_bypass_run(coded_signs as u32);
+            let signs = if coded_signs == 1 {
+                u32::from(engine.decode_bypass())
+            } else {
+                engine.decode_bypass_run(coded_signs as u32)
+            };
             let sb_base = (ys << 2) * size + (xs << 2);
             let (mut max_rx, mut max_ry) = (0usize, 0usize);
 
@@ -2044,7 +2159,7 @@ impl Parser<'_, '_> {
                 };
                 let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
                 for (k, &pos) in sig[..n_sig].iter().enumerate() {
-                    let raster = usize::from(sr[usize::from(pos)]);
+                    let raster = usize::from(sr[usize::from(pos) & 15]);
                     let rx = raster & 3;
                     let ry = (raster >> 2) & 3;
                     let neg = ((neg_mask >> (n_sig - 1 - k)) & 1) as i32;
@@ -2063,7 +2178,7 @@ impl Parser<'_, '_> {
                 let mut first_remaining = true;
                 let mut sum_parity: i32 = 0;
                 let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
-                for k in 0..n_sig {
+                for (k, &pos) in sig[..n_sig.min(16)].iter().enumerate() {
                     let is_first_g1 = k == first_g1_idx;
                     let g1 = i32::from(k < 8 && (greater1_mask >> k) & 1 != 0);
                     let base = 1 + g1 + i32::from(is_first_g1 && greater2);
@@ -2107,7 +2222,7 @@ impl Parser<'_, '_> {
                             };
                         }
                     }
-                    let raster = usize::from(sr[usize::from(sig[k])]);
+                    let raster = usize::from(sr[usize::from(pos) & 15]);
                     let rx = raster & 3;
                     let ry = (raster >> 2) & 3;
                     let mut level = abs;
