@@ -33,13 +33,14 @@ impl Edge {
     }
 }
 
-/// The three planes of a row of macroblocks, each with room for the 4 pixels before a macroblock
-/// in both directions.
-pub(super) struct RowPixels<'p> {
-    pub(super) luma: &'p mut [u8],
-    pub(super) chroma: [&'p mut [u8]; 2],
-    pub(super) luma_stride: usize,
-    pub(super) chroma_stride: usize,
+/// Pixels before a macroblock that its outer edges change or read, in both directions.
+pub(super) const OVERLAP: usize = 4;
+
+/// The pixels a macroblock filters: its own, after the overlap with the ones above and to the left.
+/// Their fixed size spares bounds checks.
+pub(super) struct Block {
+    pub(super) luma: [[u8; 20]; 20],
+    pub(super) chroma: [[[u8; 12]; 12]; 2],
 }
 
 /// Which outer edges of a macroblock are inside the picture, and whether its inner edges are
@@ -51,93 +52,52 @@ pub(super) struct Edges {
     pub(super) inside: bool,
 }
 
-/// Filters the macroblock whose top left pixels are at `luma_pos` and `chroma_pos`.
-pub(super) fn macroblock(
-    px: &mut RowPixels<'_>,
-    luma_pos: usize,
-    chroma_pos: usize,
-    simple: bool,
-    strength: FilterStrength,
-    edges: Edges,
-) {
+/// Filters a macroblock: the vertical edges from left to right, then the horizontal ones.
+pub(super) fn macroblock(px: &mut Block, simple: bool, strength: FilterStrength, edges: Edges) {
     if strength.limit == 0 {
         return;
     }
     let (outer, inner) = (Edge::outer(strength), Edge::inner(strength));
-    let stride = px.luma_stride;
     if edges.left || edges.inside {
-        // The vertical edges, on the transposed block: 4 columns of the previous macroblock and
-        // 12 of this one, then its last 4 columns.
-        let mut lines = load_columns(px.luma, luma_pos - 4, stride);
-        let mut last = [[0; 16]; 4];
-        if edges.inside {
-            last = load_last_columns(px.luma, luma_pos + 12, stride);
-        }
-        filter_lines(
-            &mut lines,
-            &mut last,
-            simple,
-            outer,
-            inner,
-            edges.left,
-            edges.inside,
-        );
-        store_columns(px.luma, luma_pos - 4, stride, &lines);
-        if edges.inside {
-            store_last_columns(px.luma, luma_pos + 12, stride, &last);
-        }
+        let mut lines = load_columns(&px.luma);
+        filter_luma(&mut lines, simple, outer, inner, edges.left, edges.inside);
+        store_columns(&mut px.luma, &lines);
     }
     if edges.top || edges.inside {
-        let row = |y: usize| luma_pos + y * stride - 4 * stride;
-        let mut lines: [Line; 16] = std::array::from_fn(|y| *line(px.luma, row(y)));
-        let mut last: [Line; 4] = std::array::from_fn(|y| *line(px.luma, row(16 + y)));
-        filter_lines(
-            &mut lines,
-            &mut last,
-            simple,
-            outer,
-            inner,
-            edges.top,
-            edges.inside,
-        );
-        for (y, v) in lines.iter().chain(&last).enumerate() {
-            *line_mut(px.luma, row(y)) = *v;
+        let mut lines = px.luma.map(|row| part(&row, OVERLAP));
+        filter_luma(&mut lines, simple, outer, inner, edges.top, edges.inside);
+        for (row, line) in px.luma.iter_mut().zip(&lines) {
+            row[OVERLAP..].copy_from_slice(line);
         }
     }
     if simple {
         return;
     }
-
-    let stride = px.chroma_stride;
     if edges.left || edges.inside {
-        let [u, v] = &mut px.chroma;
-        let mut lines = load_chroma_columns(u, v, chroma_pos - 4, stride);
+        let mut lines = load_chroma_columns(&px.chroma);
         filter_chroma(&mut lines, outer, inner, edges.left, edges.inside);
-        store_chroma_columns(u, v, chroma_pos - 4, stride, &lines);
+        store_chroma_columns(&mut px.chroma, &lines);
     }
     if edges.top || edges.inside {
-        let row = |y: usize| chroma_pos + y * stride - 4 * stride;
         let [u, v] = &mut px.chroma;
         let mut lines: [Line; 12] = std::array::from_fn(|y| {
             let mut line = [0; 16];
-            line[..8].copy_from_slice(&u[row(y)..][..8]);
-            line[8..].copy_from_slice(&v[row(y)..][..8]);
+            line[..8].copy_from_slice(&u[y][OVERLAP..]);
+            line[8..].copy_from_slice(&v[y][OVERLAP..]);
             line
         });
         filter_chroma(&mut lines, outer, inner, edges.top, edges.inside);
-        for (y, line) in lines.iter().enumerate() {
-            u[row(y)..][..8].copy_from_slice(&line[..8]);
-            v[row(y)..][..8].copy_from_slice(&line[8..]);
+        for ((u, v), line) in u.iter_mut().zip(v).zip(&lines) {
+            u[OVERLAP..].copy_from_slice(&line[..8]);
+            v[OVERLAP..].copy_from_slice(&line[8..]);
         }
     }
 }
 
-/// Filters the 4 parallel edges of a luma macroblock. `lines` starts 4 lines before it, and `last`
-/// holds its last 4 lines.
+/// Filters the 4 parallel edges of a luma macroblock. `lines` starts 4 lines before it.
 #[inline(always)]
-fn filter_lines(
-    lines: &mut [Line; 16],
-    last: &mut [Line; 4],
+fn filter_luma(
+    lines: &mut [Line; 20],
     simple: bool,
     outer: Edge,
     inner: Edge,
@@ -161,8 +121,11 @@ fn filter_lines(
         d1,
         d2,
         d3,
+        e0,
+        e1,
+        e2,
+        e3,
     ] = lines;
-    let [e0, e1, e2, e3] = last;
     if simple {
         if first {
             simple_edge([a2, a3, b0, b1], outer);
@@ -306,14 +269,10 @@ fn inner_edge([p3, p2, p1, p0, q0, q1, q2, q3]: [&mut Line; 8], edge: Edge) {
     }
 }
 
+/// `N` pixels of `row` from `start`.
 #[inline(always)]
-fn line(px: &[u8], pos: usize) -> &Line {
-    px[pos..].first_chunk().expect("the line is in the row")
-}
-
-#[inline(always)]
-fn line_mut(px: &mut [u8], pos: usize) -> &mut Line {
-    px[pos..].first_chunk_mut().expect("the line is in the row")
+fn part<const N: usize>(row: &[u8], start: usize) -> [u8; N] {
+    *row[start..].first_chunk().expect("a constant range")
 }
 
 /// Interleaves the halves of 16 lines: applied 4 times, transposes them.
@@ -337,58 +296,42 @@ fn transpose(v: &[Line; 16]) -> [Line; 16] {
     interleave(&interleave(&interleave(&interleave(v))))
 }
 
-/// The 16 columns from `pos`, over 16 rows, as lines.
+/// The 20 columns of the last 16 rows, as lines.
 #[inline(always)]
-fn load_columns(px: &[u8], pos: usize, stride: usize) -> [Line; 16] {
-    transpose(&std::array::from_fn(|y| *line(px, pos + y * stride)))
+fn load_columns(px: &[[u8; 20]; 20]) -> [Line; 20] {
+    let first = transpose(&std::array::from_fn(|y| part(&px[OVERLAP + y], 0)));
+    let last = transpose(&std::array::from_fn(|y| part(&px[OVERLAP + y], 4)));
+    std::array::from_fn(|x| if x < 16 { first[x] } else { last[x - 4] })
 }
 
 #[inline(always)]
-fn store_columns(px: &mut [u8], pos: usize, stride: usize, lines: &[Line; 16]) {
-    for (y, row) in transpose(lines).iter().enumerate() {
-        *line_mut(px, pos + y * stride) = *row;
+fn store_columns(px: &mut [[u8; 20]; 20], lines: &[Line; 20]) {
+    let first = transpose(&std::array::from_fn(|x| lines[x]));
+    let last = transpose(&std::array::from_fn(|x| lines[4 + x]));
+    for (y, row) in px[OVERLAP..].iter_mut().enumerate() {
+        row[..16].copy_from_slice(&first[y]);
+        row[16..].copy_from_slice(&last[y][12..]);
     }
 }
 
-/// The 4 columns from `pos`, over 16 rows, as lines.
+/// The 12 columns of the last 8 rows of U, then of V, as lines.
 #[inline(always)]
-fn load_last_columns(px: &[u8], pos: usize, stride: usize) -> [Line; 4] {
-    let mut lines = [[0; 16]; 4];
-    for y in 0..16 {
-        let row: &[u8; 4] = px[pos + y * stride..].first_chunk().expect("in the row");
-        for (line, v) in lines.iter_mut().zip(row) {
-            line[y] = *v;
-        }
-    }
-    lines
-}
-
-#[inline(always)]
-fn store_last_columns(px: &mut [u8], pos: usize, stride: usize, lines: &[Line; 4]) {
-    for y in 0..16 {
-        px[pos + y * stride..][..4].copy_from_slice(&lines.map(|line| line[y]));
-    }
-}
-
-/// The 12 columns from `pos`, over the 8 rows of U then those of V, as lines.
-#[inline(always)]
-fn load_chroma_columns(u: &[u8], v: &[u8], pos: usize, stride: usize) -> [Line; 12] {
-    let mut rows = [[0; 16]; 16];
-    for y in 0..8 {
-        rows[y][..12].copy_from_slice(&u[pos + y * stride..][..12]);
-        rows[8 + y][..12].copy_from_slice(&v[pos + y * stride..][..12]);
-    }
-    let lines = transpose(&rows);
+fn load_chroma_columns([u, v]: &[[[u8; 12]; 12]; 2]) -> [Line; 12] {
+    let lines = transpose(&std::array::from_fn(|y| {
+        let row = if y < 8 { &u[4 + y] } else { &v[y - 4] };
+        let mut line = [0; 16];
+        line[..12].copy_from_slice(row);
+        line
+    }));
     std::array::from_fn(|x| lines[x])
 }
 
 #[inline(always)]
-fn store_chroma_columns(u: &mut [u8], v: &mut [u8], pos: usize, stride: usize, lines: &[Line; 12]) {
+fn store_chroma_columns([u, v]: &mut [[[u8; 12]; 12]; 2], lines: &[Line; 12]) {
     let mut columns = [[0; 16]; 16];
     columns[..12].copy_from_slice(lines);
     let rows = transpose(&columns);
-    for y in 0..8 {
-        u[pos + y * stride..][..12].copy_from_slice(&rows[y][..12]);
-        v[pos + y * stride..][..12].copy_from_slice(&rows[8 + y][..12]);
+    for (row, from) in u[OVERLAP..].iter_mut().chain(&mut v[OVERLAP..]).zip(&rows) {
+        *row = part(from, 0);
     }
 }
