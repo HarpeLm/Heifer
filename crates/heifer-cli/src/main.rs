@@ -39,7 +39,7 @@ Options:
   -q, --quality <0-100>       quality of HEIC, AVIF and JPEG output (default: 80, 90 for JPEG)
       --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless
       --lossless              same as --format lossless
-      --speed <preset>        HEIC/AVIF speed preset: fast, medium (default) or slow
+      --speed <preset>        HEIC/AVIF speed preset: fast, medium (default), thorough or slow
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
       --fps <n>               frame rate for sequences from still images (default: 25)
@@ -167,9 +167,10 @@ fn parse_speed(name: &str) -> Result<EncodeSpeed, String> {
     match name.to_lowercase().as_str() {
         "fast" => Ok(EncodeSpeed::Fast),
         "medium" | "default" => Ok(EncodeSpeed::Medium),
+        "thorough" => Ok(EncodeSpeed::Thorough),
         "slow" => Ok(EncodeSpeed::Slow),
         _ => Err(format!(
-            "unknown speed preset `{name}`: use fast, medium or slow"
+            "unknown speed preset `{name}`: use fast, medium, thorough or slow"
         )),
     }
 }
