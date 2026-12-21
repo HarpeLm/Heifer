@@ -183,6 +183,19 @@ def rgb_ssim(src, png):
     return float(m.group(1)) if m else None
 
 
+def still265_one_thread(src, out_dir):
+    """{(encoder, quality): ms} of still265 limited to one thread: by default it uses every core."""
+    shutil.rmtree(out_dir, ignore_errors=True)
+    env = dict(os.environ, BPG_ENC_THREADS="1")
+    times = {}
+    for line in run([HARNESS, "encode", src, out_dir], env=env).stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 6 and parts[0].startswith("still265"):
+            times[(parts[0], parts[1])] = float(parts[3])
+    shutil.rmtree(out_dir, ignore_errors=True)
+    return times
+
+
 def bench_encode(images):
     """{image: {encoder: {"points": [(size, psnr_heifer, psnr_apple)], "ms", "ms1"}}}"""
     heic2png = os.path.join(RELEASE, "examples/heic2png")
@@ -193,11 +206,12 @@ def bench_encode(images):
         shutil.rmtree(out_dir, ignore_errors=True)
         os.makedirs(out_dir)
         files = []  # (encoder, path, ms, ms1)
+        one_thread = still265_one_thread(src, out_dir + "-1t")
         for line in run([HARNESS, "encode", src, out_dir]).stdout.splitlines():
             parts = line.split("\t")
             if len(parts) == 6:
-                files.append((parts[0], parts[5], float(parts[3]),
-                              float(parts[4]) if parts[4] != "-" else None))
+                ms1 = float(parts[4]) if parts[4] != "-" else one_thread.get((parts[0], parts[1]))
+                files.append((parts[0], parts[5], float(parts[3]), ms1))
         for q in (30, 50, 70, 85, 95):
             path = os.path.join(out_dir, f"apple_q{q}.heic")
             t = datetime.datetime.now()
@@ -726,13 +740,14 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
                 bh = f"{vh:+.1f}%" if vh is not None else "no overlap"
                 ba = ("wrong colours" if best_a < best_h - 3 else
                       f"{va:+.1f}%" if va is not None else "no overlap")
-            one = fmt_ms(statistics.mean(e["ms1"])) if e["ms1"] else ("same" if enc.startswith("still") else "—")
+            one = fmt_ms(statistics.mean(e["ms1"])) if e["ms1"] else "—"
             note = " (hardware)" if enc == "apple" else ""
             L.append(f"| `{enc}`{note} | {bh} | {ba} | {fmt_ms(statistics.mean(e['ms']))} | {one} |")
         L.append("")
     L.append("still265 writes a `colr` box that Apple's decoder and ffmpeg do not honour: its files "
-             "show wrong colours in Apple's apps (\"wrong colours\" above). still265 runs on one "
-             "thread; heifer encodes tiles on all cores.\n")
+             "show wrong colours in Apple's apps (\"wrong colours\" above). By default both encoders "
+             "use every core: still265 in rows of blocks (wavefront), heifer in tiles. The last "
+             "column limits each to one thread (`BPG_ENC_THREADS=1` for still265).\n")
     if x265:
         L.append("### HEVC encoder vs x265\n")
         L.append("BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 and SSIM on YUV, photo):\n")
