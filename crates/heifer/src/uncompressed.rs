@@ -5,7 +5,8 @@
 //! `brot`, `defl`, `zlib`), component/pixel/mixed/row/tile-component interleave, tiles, and chroma
 //! subsampling.
 
-use crate::color::{ColorParams, frame_to_rgba_sized};
+use crate::color::{ColorParams, frame_view_to_rgba_sized_with_transfer};
+use crate::hevc::DecodedFrameView;
 use crate::hevc::Frame;
 use crate::{Error, Image, Options, Sample, check_size};
 use heifer_isobmff::boxes::{ColorInfo, Property, UncompressedConfig};
@@ -983,7 +984,8 @@ fn compose<S: Sample>(
             .ok_or(Error::Invalid("missing uncompressed chroma plane"))?;
         rescale_plane(&mut cb_plane, cb.bit_depth, chroma_depth);
         rescale_plane(&mut cr_plane, cr.bit_depth, chroma_depth);
-        let params = crate::resolve_matrix(file, id, color_params(file, id)?)?;
+        let (params, transfer) = color_params_and_transfer(file, id)?;
+        let params = crate::resolve_matrix(file, id, params)?;
         let frame = Frame {
             widths: [width, cb_plane.width, cb_plane.width],
             heights: [height, cb_plane.height, cb_plane.height],
@@ -1004,7 +1006,9 @@ fn compose<S: Sample>(
             full_range: params.full_range,
             matrix_coeffs: params.matrix as u8,
         };
-        let mut image: Image<S> = frame_to_rgba_sized(&frame, params, width, height);
+        let view = DecodedFrameView::U16(&frame, frame.full_window());
+        let mut image: Image<S> =
+            frame_view_to_rgba_sized_with_transfer(&view, params, transfer, width, height, 1);
         attach_alpha(&mut image, entries, planes)?;
         return Ok(image);
     }
@@ -1103,20 +1107,32 @@ fn rescale_plane(plane: &mut Plane, source_depth: u16, target_depth: u16) {
     }
 }
 
-fn color_params(file: &HeifFile<'_>, id: ItemId) -> Result<ColorParams, Error> {
+fn color_params_and_transfer(
+    file: &HeifFile<'_>,
+    id: ItemId,
+) -> Result<(ColorParams, Option<u16>), Error> {
     Ok(file
         .item_properties(id)?
         .find_map(|property| match property {
             Property::Color(ColorInfo::Nclx {
-                matrix, full_range, ..
-            }) => Some(ColorParams {
-                matrix: *matrix,
-                full_range: *full_range,
-            }),
+                transfer,
+                matrix,
+                full_range,
+                ..
+            }) => Some((
+                ColorParams {
+                    matrix: *matrix,
+                    full_range: *full_range,
+                },
+                Some(*transfer),
+            )),
             _ => None,
         })
-        .unwrap_or(ColorParams {
-            matrix: 2,
-            full_range: true,
-        }))
+        .unwrap_or((
+            ColorParams {
+                matrix: 2,
+                full_range: true,
+            },
+            None,
+        )))
 }
