@@ -1,7 +1,7 @@
 //! Groups of prefix codes shared by tiles whose symbols are alike (RFC 9649 §3.7.2.2).
 
 use super::entropy::{coded_bits, log2, n_log_n, symbol_bits};
-use super::lz77::{Token, prefix};
+use super::lz77::{Place, Token, prefix};
 use super::threads;
 use super::transform::{ChannelCosts, TileMap, costs_of_counts, tiles};
 
@@ -124,10 +124,12 @@ impl Groups {
     /// The model of the pixels of each group, for the choice of transforms.
     pub(super) fn channel_costs(&self, px: &[u32], width: usize) -> Vec<ChannelCosts> {
         let mut counts = vec![[0u32; 1024]; self.count()];
-        for (i, p) in px.iter().enumerate() {
-            let counts = &mut counts[self.at(i % width, i / width)];
-            for (channel, v) in p.to_le_bytes().into_iter().enumerate() {
-                counts[channel * 256 + usize::from(v)] += 1;
+        for (y, row) in px.chunks_exact(width).enumerate() {
+            for (x, p) in row.iter().enumerate() {
+                let counts = &mut counts[self.at(x, y)];
+                for (channel, v) in p.to_le_bytes().into_iter().enumerate() {
+                    counts[channel * 256 + usize::from(v)] += 1;
+                }
             }
         }
         counts.iter().map(costs_of_counts).collect()
@@ -160,32 +162,30 @@ fn tile_histograms(
     let height = px.len() / width;
     let cols = tiles(width, bits);
     // First token that starts in each row of tiles, and its position.
-    let band = width << bits;
     let mut starts = Vec::with_capacity(tiles(height, bits) + 1);
-    let mut position = 0;
+    let mut place = Place::default();
     for (t, token) in tokens.iter().enumerate() {
-        while position >= starts.len() * band {
-            starts.push((t, position));
+        while place.y >= starts.len() << bits {
+            starts.push((t, place));
         }
-        position += token.pixels();
+        place.advance(token.pixels(), width);
     }
-    let end = (tokens.len(), position);
-    starts.resize(tiles(height, bits) + 1, end);
+    starts.resize(tiles(height, bits) + 1, (tokens.len(), place));
     let rows = threads::map(tiles(height, bits), workers, |ty| {
         let symbols = layout.symbols();
         let mut dense = vec![0u32; cols * symbols];
         let mut tiles = vec![Sparse::new(); cols];
-        let (first, mut i) = starts[ty];
+        let (first, mut place) = starts[ty];
         for &token in &tokens[first..starts[ty + 1].0] {
-            let tile = (i % width) >> bits;
+            let tile = place.x >> bits;
             let counts = &mut dense[tile * symbols..][..symbols];
-            layout.symbols_of(token, px[i], |s| {
+            layout.symbols_of(token, px[place.index], |s| {
                 if counts[s] == 0 {
                     tiles[tile].push((s as u16, 0));
                 }
                 counts[s] += 1;
             });
-            i += token.pixels();
+            place.advance(token.pixels(), width);
         }
         for (tile, counts) in tiles.iter_mut().zip(dense.chunks_exact(symbols)) {
             for (s, n) in tile {
@@ -300,6 +300,27 @@ pub(super) fn single_group(
     }
 }
 
+/// Keeps the groups of tiles, for tokens with another colour cache.
+pub(super) fn regroup(
+    px: &[u32],
+    width: usize,
+    tokens: &[Token],
+    layout: Layout,
+    groups: Groups,
+) -> Clustering {
+    if groups.count() == 1 {
+        return single_group(px, width, tokens, layout);
+    }
+    let mut counts = vec![vec![0; layout.symbols()]; groups.count()];
+    let mut place = Place::default();
+    for &token in tokens {
+        let counts = &mut counts[groups.at(place.x, place.y)];
+        layout.symbols_of(token, px[place.index], |s| counts[s] += 1);
+        place.advance(token.pixels(), width);
+    }
+    finish(groups.map, counts, layout)
+}
+
 /// Splits the tiles in groups, from those of an earlier parse when given.
 #[expect(clippy::too_many_arguments, reason = "all are needed")]
 pub(super) fn cluster(
@@ -345,6 +366,11 @@ pub(super) fn cluster(
     for _ in 0..effort.rounds.min(2) {
         reassign(&histograms, &mut map, &mut counts, layout, workers);
     }
+    let split = finish(map, counts, layout);
+    if split.bits < one.bits { split } else { one }
+}
+
+fn finish(map: TileMap<u16>, counts: Vec<Vec<u32>>, layout: Layout) -> Clustering {
     let mut costs = vec![0; layout.symbols() * counts.len()];
     for (c, out) in counts.iter().zip(costs.chunks_exact_mut(layout.symbols())) {
         group_costs(c, layout, out);
@@ -356,9 +382,6 @@ pub(super) fn cluster(
     let bits = coded_bits(&members)
         + header_bits(&members)
         + counts.iter().map(|c| total_bits(c, layout)).sum::<f32>();
-    if bits >= one.bits {
-        return one;
-    }
     Clustering {
         groups: Groups { layout, map, costs },
         counts,
