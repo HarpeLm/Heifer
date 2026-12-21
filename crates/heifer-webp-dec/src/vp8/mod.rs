@@ -41,8 +41,12 @@ pub struct YuvImage {
     pub v: Vec<u8>,
 }
 
-/// Macroblocks below which starting threads costs more than they save.
-const MIN_THREADED_MACROBLOCKS: usize = 1000;
+/// Macroblocks that make starting one more thread worth it.
+const MACROBLOCKS_PER_THREAD: usize = 120;
+
+/// More threads than this only wait: a single one can read the coefficients, and by then the others
+/// keep up with it.
+const MAX_THREADS: usize = 6;
 
 /// Decodes the payload of a `VP8 ` chunk on all available cores. Pictures of more than
 /// `max_pixels` pixels are refused before anything is allocated for them.
@@ -68,11 +72,10 @@ pub fn decode_with_threads(
         u: vec![0; chroma[0] * chroma[1]],
         v: vec![0; chroma[0] * chroma[1]],
     };
-    let threads = if mb_width * mb_height < MIN_THREADED_MACROBLOCKS {
-        1
-    } else {
-        available(threads).min(mb_height)
-    };
+    let threads = available(threads)
+        .min(mb_width * mb_height / MACROBLOCKS_PER_THREAD)
+        .min(mb_height)
+        .clamp(1, MAX_THREADS);
     // Threads work on consecutive rows, and the first of these rows reads the border of one more.
     let borders: Vec<Border> = (0..=threads).map(|_| Border::new(mb_width)).collect();
     let simple_filter = header.simple_filter;
@@ -122,7 +125,10 @@ pub fn decode_with_threads(
 
 /// The number of threads that `threads` asks for: 0 means all available cores.
 fn available(threads: usize) -> usize {
-    if threads == 0 {
+    if cfg!(target_arch = "wasm32") {
+        // No threads there: asking for some would panic.
+        1
+    } else if threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| n.get())
     } else {
         threads
