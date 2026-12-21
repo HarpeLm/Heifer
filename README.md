@@ -214,6 +214,7 @@ Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 ```text
 heifer-cli           the heifer command
 heifer               decode, encode, read_info, read_metadata, image integration
+├── heifer-core      Image and DecodeControl, shared by the codecs
 ├── heifer-isobmff   HEIF and AVIF containers
 ├── heifer-hevc-dec  HEVC decoder
 ├── heifer-hevc-enc  HEVC encoder
