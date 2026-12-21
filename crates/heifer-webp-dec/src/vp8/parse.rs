@@ -1,7 +1,10 @@
 //! Modes and coefficients of the macroblocks (RFC 6386 §10, §11 and §13).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::bool_reader::BoolReader;
 use super::header::{FilterStrength, Header, PositionProbs, Quantizer};
+use super::recon::Progress;
 use super::tables::{
     BlockMode, CHROMA_MODE_PROBS, LUMA_MODE_PROBS, SUB_MODE_PROBS, SubMode, ZIGZAG,
 };
@@ -77,6 +80,40 @@ impl NonZero {
             ..Self::default()
         };
     }
+
+    /// One byte per block, except that the second-order one shares the last byte.
+    fn pack(self) -> u64 {
+        let [[u0, u1], [v0, v1]] = self.chroma;
+        let [y0, y1, y2, y3] = self.luma;
+        u64::from_le_bytes([y0, y1, y2, y3, u0, u1, v0, v1 | self.second << 1])
+    }
+
+    fn unpack(packed: u64) -> Self {
+        let [y0, y1, y2, y3, u0, u1, v0, last] = packed.to_le_bytes();
+        Self {
+            luma: [y0, y1, y2, y3],
+            chroma: [[u0, u1], [v0, last & 1]],
+            second: last >> 1,
+        }
+    }
+}
+
+/// What a row of macroblocks tells the next one, which may be read by another thread. Reused for a
+/// later row once the next one is done.
+pub(super) struct Contexts {
+    packed: Vec<AtomicU64>,
+    progress: Progress,
+}
+
+impl Contexts {
+    pub(super) fn new(mb_width: usize) -> Self {
+        Self {
+            packed: std::iter::repeat_with(AtomicU64::default)
+                .take(mb_width)
+                .collect(),
+            progress: Progress::default(),
+        }
+    }
 }
 
 /// Parses the first partition, which can run ahead of the coefficients.
@@ -88,18 +125,15 @@ pub(super) struct ModeParser<'a> {
     above: Vec<[SubMode; 4]>,
 }
 
-/// Parses the token partitions, row after row.
-pub(super) struct TokenParser<'a> {
-    readers: Vec<BoolReader<'a>>,
-    next_row: usize,
+/// Parses the token partitions.
+pub(super) struct TokenParser {
     probs: Box<[PositionProbs; 4]>,
     quantizers: [Quantizer; 4],
     filters: [[FilterStrength; 2]; 4],
-    above: Vec<NonZero>,
 }
 
-/// The parsers of what follows `header`.
-pub(super) fn parsers(header: Header<'_>) -> (ModeParser<'_>, TokenParser<'_>) {
+/// The parsers of what follows `header`, and the token partitions.
+pub(super) fn parsers(header: Header<'_>) -> (ModeParser<'_>, TokenParser, Vec<BoolReader<'_>>) {
     let mb_width = header.width.div_ceil(16);
     let modes = ModeParser {
         reader: header.modes,
@@ -108,14 +142,11 @@ pub(super) fn parsers(header: Header<'_>) -> (ModeParser<'_>, TokenParser<'_>) {
         above: vec![[SubMode::Dc; 4]; mb_width],
     };
     let tokens = TokenParser {
-        readers: header.tokens,
-        next_row: 0,
         probs: header.probs,
         quantizers: header.quantizers,
         filters: header.filters,
-        above: vec![NonZero::default(); mb_width],
     };
-    (modes, tokens)
+    (modes, tokens, header.tokens)
 }
 
 impl ModeParser<'_> {
@@ -142,34 +173,63 @@ impl ModeParser<'_> {
     }
 }
 
-impl TokenParser<'_> {
-    /// Reads the coefficients of the next row of macroblocks, whose modes are read (§13).
-    pub(super) fn parse_row(&mut self, row: &mut Row) -> Result<(), Error> {
-        let partition = self.next_row % self.readers.len();
-        self.next_row += 1;
+impl TokenParser {
+    /// Reads the coefficients of the row of macroblocks `mb_y`, whose modes are read, from its
+    /// partition (§13). `above` comes from the previous row, and `below` is for the next one. Stops
+    /// early if `stopped`, polled while waiting for the previous row, says so.
+    pub(super) fn parse_row(
+        &self,
+        reader: &mut BoolReader<'_>,
+        mb_y: usize,
+        row: &mut Row,
+        above: Option<&Contexts>,
+        below: &Contexts,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), Error> {
         let mut residual = Residual {
-            r: self.readers[partition],
+            r: *reader,
             coeffs: &mut row.coeffs,
             used: 0,
             full: 0,
             dc_only: 0,
         };
+        let mb_width = row.macroblocks.len();
         let mut left = NonZero::default();
-        for (mb, above) in row.macroblocks.iter_mut().zip(&mut self.above) {
+        let mut above_done = 0;
+        for (x, mb) in row.macroblocks.iter_mut().enumerate() {
+            let mut blocks_above = NonZero::default();
+            if let Some(above) = above {
+                let needed = (mb_y - 1) * mb_width + x + 1;
+                if above_done < needed {
+                    let Some(done) = above.progress.wait_for(needed, &stopped) else {
+                        return Ok(());
+                    };
+                    above_done = done;
+                }
+                blocks_above = NonZero::unpack(above.packed[x].load(Ordering::Relaxed));
+            }
             let has_second = matches!(mb.luma, Luma::Whole(_));
             (residual.full, residual.dc_only) = (0, 0);
             if mb.skip {
-                above.clear(has_second);
+                blocks_above.clear(has_second);
                 left.clear(has_second);
             } else {
                 let quantizer = &self.quantizers[mb.segment];
-                residual.parse(&self.probs, quantizer, has_second, above, &mut left);
+                residual.parse(
+                    &self.probs,
+                    quantizer,
+                    has_second,
+                    &mut blocks_above,
+                    &mut left,
+                );
             }
+            below.packed[x].store(blocks_above.pack(), Ordering::Relaxed);
+            below.progress.publish(mb_y * mb_width + x + 1);
             (mb.full, mb.dc_only) = (residual.full, residual.dc_only);
             mb.filter = self.filters[mb.segment][usize::from(!has_second)];
             mb.filter_inside = !has_second || mb.full | mb.dc_only != 0;
         }
-        self.readers[partition] = residual.r;
+        *reader = residual.r;
         if residual.r.past_end() {
             return Err(Error::UnexpectedEof);
         }
