@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 use heifer_webp_dec::vp8::tables::{AC_QUANT, DEFAULT_COEFF_PROBS};
 
+use crate::vp8l::threads::effective;
 use crate::{Error, SpeedPreset};
 use convert::Planes;
 use frame::{FilterParams, Frame, MAX_FIRST_PARTITION};
@@ -67,18 +68,6 @@ impl Config {
     pub const fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
         self
-    }
-
-    fn effective_threads(&self) -> usize {
-        if cfg!(target_arch = "wasm32") {
-            return 1;
-        }
-        let available = std::thread::available_parallelism().map_or(1, usize::from);
-        if self.threads == 0 {
-            available
-        } else {
-            self.threads.min(available)
-        }
     }
 }
 
@@ -134,7 +123,7 @@ fn encode_picture(
     if !(0.0..=100.0).contains(&config.quality) {
         return Err(Error::InvalidInput("the quality is not within 0 to 100"));
     }
-    let threads = config.effective_threads();
+    let threads = effective(config.threads);
     let source = Planes::from_rgba(width as usize, height as usize, rgba, threads);
     let threads = threads.min(source.mb_h);
     let search = Search::new(config.speed);
