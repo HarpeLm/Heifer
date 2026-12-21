@@ -6,13 +6,10 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::filter::{self, Edges, RowPixels};
+use super::filter::{self, Block, Edges, OVERLAP};
 use super::parse::{Luma, Macroblock, Row};
 use super::predict::{chroma8, luma4, luma16};
 use super::transform::{idct_add, idct_dc_add};
-
-/// Lines of the row above that the filter of a row changes or reads.
-pub(super) const OVERLAP: usize = 4;
 
 /// Layout of the pixels of the macroblock being predicted: luma, then U and V side by side, each
 /// with the line above and the column to the left.
@@ -27,7 +24,8 @@ const WORK_LEN: usize = 26 * STRIDE;
 struct BorderBlock {
     /// Last line before the loop filter: 16 luma pixels, 8 U, 8 V.
     unfiltered: [AtomicU64; 4],
-    /// Last 4 lines after the loop filter, in the same order.
+    /// Last 4 lines after the loop filter, in the same order. The filter of the next macroblock
+    /// changes the last pixels of this one, so these lines start and end 4 pixels earlier.
     filtered: [[AtomicU64; 4]; OVERLAP],
 }
 
@@ -41,8 +39,9 @@ pub(super) struct Border {
 impl Border {
     pub(super) fn new(mb_width: usize) -> Self {
         Self {
+            // One more for the last 4 pixels of the filtered lines.
             blocks: std::iter::repeat_with(BorderBlock::default)
-                .take(mb_width)
+                .take(mb_width + 1)
                 .collect(),
             progress: AtomicUsize::new(0),
         }
@@ -56,8 +55,8 @@ fn store(to: &AtomicU64, px: &[u8]) {
     );
 }
 
-fn load(px: &mut [u8], from: &AtomicU64) {
-    px[..8].copy_from_slice(&from.load(Ordering::Relaxed).to_le_bytes());
+fn load(from: &AtomicU64) -> [u8; 8] {
+    from.load(Ordering::Relaxed).to_le_bytes()
 }
 
 /// The picture lines a row of macroblocks writes once they are final: from 4 lines (luma and
@@ -82,19 +81,18 @@ pub(super) struct RowContext<'b> {
 /// Buffers of a thread that reconstructs rows.
 pub(super) struct Reconstructor {
     work: [u8; WORK_LEN],
-    /// The row, after the 4 lines above it, and after 1 macroblock of padding on the left.
-    planes: [Vec<u8>; 3],
-    strides: [usize; 2],
+    /// The macroblock being filtered.
+    filtered: Block,
 }
 
 impl Reconstructor {
-    pub(super) fn new(mb_width: usize) -> Self {
-        let strides = [(mb_width + 1) * 16, (mb_width + 1) * 8];
-        let chroma = vec![0; strides[1] * (OVERLAP + 8)];
+    pub(super) fn new() -> Self {
         Self {
             work: [0; WORK_LEN],
-            planes: [vec![0; strides[0] * (OVERLAP + 16)], chroma.clone(), chroma],
-            strides,
+            filtered: Block {
+                luma: [[0; 20]; 20],
+                chroma: [[[0; 12]; 12]; 2],
+            },
         }
     }
 
@@ -104,7 +102,7 @@ impl Reconstructor {
         &mut self,
         ctx: &RowContext<'_>,
         row: &Row,
-        band: Band<'_>,
+        mut band: Band<'_>,
         stopped: impl Fn() -> bool,
     ) {
         let mut coeffs = &row.coeffs[..];
@@ -132,12 +130,13 @@ impl Reconstructor {
             }
             self.load_edges(ctx, x);
             coeffs = self.reconstruct(mb, coeffs, x > 0, ctx.mb_y > 0);
-            self.finish(ctx, x, mb);
+            self.filter(ctx, x, mb);
+            self.publish(ctx, x);
+            self.write(ctx, x, &mut band);
             ctx.below
                 .progress
                 .store(ctx.mb_y * ctx.mb_width + x + 1, Ordering::Release);
         }
-        self.write(ctx.mb_y, band);
     }
 
     /// Prepares the pixels around macroblock `x` for its prediction.
@@ -168,17 +167,16 @@ impl Reconstructor {
             return;
         };
         let [luma0, luma1, u, v] = &above.blocks[x].unfiltered;
-        load(&mut work[1..], luma0);
-        load(&mut work[9..], luma1);
-        load(&mut work[17 * STRIDE + 1..], u);
-        load(&mut work[17 * STRIDE + 17..], v);
+        work[1..9].copy_from_slice(&load(luma0));
+        work[9..17].copy_from_slice(&load(luma1));
+        work[17 * STRIDE + 1..][..8].copy_from_slice(&load(u));
+        work[17 * STRIDE + 17..][..8].copy_from_slice(&load(v));
         // The 4×4 modes also read 4 pixels above and to the right.
-        match above.blocks.get(x + 1) {
-            Some(next) => load(&mut work[17..], &next.unfiltered[0]),
-            None => {
-                let last = work[16];
-                work[17..21].fill(last);
-            }
+        if x + 1 < ctx.mb_width {
+            work[17..25].copy_from_slice(&load(&above.blocks[x + 1].unfiltered[0]));
+        } else {
+            let last = work[16];
+            work[17..21].fill(last);
         }
     }
 
@@ -231,39 +229,33 @@ impl Reconstructor {
         coeffs
     }
 
-    /// Copies the reconstructed macroblock `x` to the row, filters it, and publishes the pixels
-    /// that the row below needs.
-    fn finish(&mut self, ctx: &RowContext<'_>, x: usize, mb: &Macroblock) {
-        let work = &self.work;
-        let [luma_stride, chroma_stride] = self.strides;
-        let (luma_x, chroma_x) = ((x + 1) * 16, (x + 1) * 8);
-        let luma_pos = OVERLAP * luma_stride + luma_x;
-        let chroma_pos = OVERLAP * chroma_stride + chroma_x;
-        let [luma, u, v] = &mut self.planes;
-        for y in 0..16 {
-            luma[luma_pos + y * luma_stride..][..16]
-                .copy_from_slice(&work[LUMA + y * STRIDE..][..16]);
+    /// Copies the reconstructed macroblock `x` to `self.filtered`, and filters it.
+    fn filter(&mut self, ctx: &RowContext<'_>, x: usize, mb: &Macroblock) {
+        let (work, px) = (&self.work, &mut self.filtered);
+        // The end of the previous macroblock is on the left of this one.
+        for row in &mut px.luma {
+            row.copy_within(16.., 0);
         }
-        for (plane, from) in [&mut *u, &mut *v].into_iter().zip(CHROMA) {
-            for y in 0..8 {
-                plane[chroma_pos + y * chroma_stride..][..8]
-                    .copy_from_slice(&work[from + y * STRIDE..][..8]);
+        for row in px.chroma.as_flattened_mut() {
+            row.copy_within(8.., 0);
+        }
+        for (y, row) in px.luma[OVERLAP..].iter_mut().enumerate() {
+            row[OVERLAP..].copy_from_slice(&work[LUMA + y * STRIDE..][..16]);
+        }
+        for (plane, from) in px.chroma.iter_mut().zip(CHROMA) {
+            for (y, row) in plane[OVERLAP..].iter_mut().enumerate() {
+                row[OVERLAP..].copy_from_slice(&work[from + y * STRIDE..][..8]);
             }
         }
-
-        let [luma0, luma1, below_u, below_v] = &ctx.below.blocks[x].unfiltered;
-        store(luma0, &work[LUMA + 15 * STRIDE..]);
-        store(luma1, &work[LUMA + 15 * STRIDE + 8..]);
-        store(below_u, &work[CHROMA[0] + 7 * STRIDE..]);
-        store(below_v, &work[CHROMA[1] + 7 * STRIDE..]);
-
         if let Some(above) = ctx.above {
-            for (y, line) in above.blocks[x].filtered.iter().enumerate() {
-                let start = y * luma_stride + luma_x;
-                load(&mut luma[start..], &line[0]);
-                load(&mut luma[start + 8..], &line[1]);
-                load(&mut u[y * chroma_stride + chroma_x..], &line[2]);
-                load(&mut v[y * chroma_stride + chroma_x..], &line[3]);
+            let (block, next) = (&above.blocks[x].filtered, &above.blocks[x + 1].filtered);
+            for (y, (line, next)) in block.iter().zip(next).enumerate() {
+                let luma = [load(&line[0]), load(&line[1]), load(&next[0])];
+                px.luma[y][OVERLAP..].copy_from_slice(&luma.as_flattened()[OVERLAP..][..16]);
+                for (plane, i) in px.chroma.iter_mut().zip([2, 3]) {
+                    let chroma = [load(&line[i]), load(&next[i])];
+                    plane[y][OVERLAP..].copy_from_slice(&chroma.as_flattened()[OVERLAP..][..8]);
+                }
             }
         }
         let edges = Edges {
@@ -271,46 +263,73 @@ impl Reconstructor {
             top: ctx.mb_y > 0,
             inside: mb.filter_inside,
         };
-        let mut px = RowPixels {
-            luma,
-            chroma: [u, v],
-            luma_stride,
-            chroma_stride,
-        };
-        filter::macroblock(
-            &mut px,
-            luma_pos,
-            chroma_pos,
-            ctx.simple_filter,
-            mb.filter,
-            edges,
-        );
+        filter::macroblock(px, ctx.simple_filter, mb.filter, edges);
+    }
 
-        // The next macroblock still changes the right of this one: only the previous is final.
-        let last = (x + 1 == ctx.mb_width).then_some(x);
-        for x in x.checked_sub(1).into_iter().chain(last) {
-            let (luma_x, chroma_x) = ((x + 1) * 16, (x + 1) * 8);
-            for (y, line) in ctx.below.blocks[x].filtered.iter().enumerate() {
-                let start = (16 + y) * luma_stride + luma_x;
-                store(&line[0], &px.luma[start..]);
-                store(&line[1], &px.luma[start + 8..]);
-                let start = (8 + y) * chroma_stride + chroma_x;
-                store(&line[2], &px.chroma[0][start..]);
-                store(&line[3], &px.chroma[1][start..]);
+    /// Gives the row below what it needs from macroblock `x`.
+    fn publish(&self, ctx: &RowContext<'_>, x: usize) {
+        let (work, px) = (&self.work, &self.filtered);
+        let border = &ctx.below.blocks[x];
+        let [luma0, luma1, u, v] = &border.unfiltered;
+        store(luma0, &work[LUMA + 15 * STRIDE..]);
+        store(luma1, &work[LUMA + 15 * STRIDE + 8..]);
+        store(u, &work[CHROMA[0] + 7 * STRIDE..]);
+        store(v, &work[CHROMA[1] + 7 * STRIDE..]);
+        let [u, v] = &px.chroma;
+        for (y, line) in border.filtered.iter().enumerate() {
+            store(&line[0], &px.luma[16 + y]);
+            store(&line[1], &px.luma[16 + y][8..]);
+            store(&line[2], &u[8 + y]);
+            store(&line[3], &v[8 + y]);
+        }
+        if x + 1 == ctx.mb_width {
+            // No macroblock follows to change the last 4 pixels.
+            let end = |row: &[u8]| {
+                let mut px = [0; 8];
+                px[..OVERLAP].copy_from_slice(&row[row.len() - OVERLAP..]);
+                px
+            };
+            for (y, line) in ctx.below.blocks[x + 1].filtered.iter().enumerate() {
+                store(&line[0], &end(&px.luma[16 + y]));
+                store(&line[2], &end(&u[8 + y]));
+                store(&line[3], &end(&v[8 + y]));
             }
         }
     }
 
-    /// Writes the final lines of the row to the picture, without the padding.
-    fn write(&self, mb_y: usize, band: Band<'_>) {
-        let skipped = if mb_y == 0 { OVERLAP } else { 0 };
-        for (i, (plane, out)) in self.planes.iter().zip(band.planes).enumerate() {
-            let (stride, width) = (self.strides[i.min(1)], band.widths[i.min(1)]);
-            let padding = [16, 8][i.min(1)];
-            for (line, out) in (plane.chunks_exact(stride).skip(skipped)).zip(out.chunks_mut(width))
-            {
-                out.copy_from_slice(&line[padding..][..width]);
-            }
+    /// Writes to the picture the pixels that macroblock `x` makes final.
+    fn write(&self, ctx: &RowContext<'_>, x: usize, band: &mut Band<'_>) {
+        let skipped = if ctx.mb_y == 0 { OVERLAP } else { 0 };
+        let last = x + 1 == ctx.mb_width;
+        let [y, u, v] = &mut band.planes;
+        write_plane::<16, 20>(&self.filtered.luma[skipped..], x, last, y, band.widths[0]);
+        for (plane, out) in self.filtered.chroma.iter().zip([u, v]) {
+            write_plane::<8, 12>(&plane[skipped..], x, last, out, band.widths[1]);
+        }
+    }
+}
+
+/// Writes `rows`, which start 4 pixels before macroblock `x` of size `N`, without their last 4
+/// pixels unless it is the last one. The lines that `out` has no room for are left out.
+#[inline(always)]
+fn write_plane<const N: usize, const LEN: usize>(
+    rows: &[[u8; LEN]],
+    x: usize,
+    last: bool,
+    out: &mut [u8],
+    width: usize,
+) {
+    if x == 0 || last {
+        let from = if x == 0 { OVERLAP } else { 0 };
+        let start = N * x + from - OVERLAP;
+        let end = if last { width } else { N - OVERLAP };
+        for (out, row) in out.chunks_exact_mut(width).zip(rows) {
+            out[start..end].copy_from_slice(&row[from..][..end - start]);
+        }
+    } else {
+        let start = N * x - OVERLAP;
+        for (out, row) in out.chunks_exact_mut(width).zip(rows) {
+            out[start..][..N].copy_from_slice(&row[..N]);
         }
     }
 }
