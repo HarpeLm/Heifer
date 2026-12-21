@@ -17,6 +17,14 @@ You usually switch for one of these reasons:
 The two APIs are shaped differently, so the switch is a rewrite of the call sites, not a
 one-line rename. This guide keeps the change mechanical.
 
+For a complete runnable side-by-side program (decode to interleaved RGBA, read EXIF, list
+auxiliary images, and save a PNG with the `image` crate), see
+[`crates/heifer/examples/from_libheif.rs`](../crates/heifer/examples/from_libheif.rs):
+
+```sh
+cargo run -p heifer --example from_libheif --features image -- photo.heic out.png
+```
+
 > `heifer` decodes **HEIC/HEIF (HEVC)** and **AVIF (AV1)** and encodes **HEIC / `.heics`**.
 > It is not a drop-in for `libheif` pipelines that rely on AVIF encoding, VVC (`vvc1`),
 > H.264-in-HEIF (`avci`), JPEG/J2K-in-HEIF, multi-layer HEVC, or runtime plugins. See
