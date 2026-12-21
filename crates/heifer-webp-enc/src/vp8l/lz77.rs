@@ -20,7 +20,16 @@ pub(super) struct Token {
 }
 
 impl Token {
-    const LITERAL: Self = Self { length: 0, code: 0 };
+    pub(super) const LITERAL: Self = Self { length: 0, code: 0 };
+
+    /// A pixel found in the colour cache.
+    #[inline]
+    pub(super) fn cached(index: u16) -> Self {
+        Self {
+            length: 0,
+            code: u32::from(index) + 1,
+        }
+    }
 
     /// Number of pixels coded.
     #[inline]
@@ -57,40 +66,58 @@ const NEAR: [(i8, i8); NEAR_CODES] = [
     (7, 5), (-7, 5), (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
 ];
 
-/// Side of the grid of nearby pixels: 8 rows of 16, from 8 to the left to 7 to the right.
-const GRID: usize = 128;
+/// First code after those of each distance symbol that nearby pixels use.
+const NEAR_ENDS: [usize; 14] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 120];
 
-/// The nearby positions of an image, by row above then from left to right.
-struct Grid {
-    /// Distance code and distance of each cell; zero for the cells that no code reaches.
-    code: [u8; GRID],
-    distance: [usize; GRID],
+/// The nearby positions of an image of some width.
+struct Near {
+    /// Distance of each code, from code 1.
+    distances: [usize; NEAR_CODES],
+    /// Code by rows above and pixels to the left, from 7 to the right on; zero for none.
+    codes: [[u8; 16]; 8],
+    width: usize,
 }
 
-impl Grid {
+/// A distance longer than any image.
+const NOWHERE: usize = usize::MAX / 2;
+
+impl Near {
     fn new(width: usize) -> Self {
-        let mut grid = Self {
-            code: [0; GRID],
-            distance: [0; GRID],
+        let mut near = Self {
+            distances: [NOWHERE; NEAR_CODES],
+            codes: [[0; 16]; 8],
+            width,
         };
         for (i, &(left, up)) in NEAR.iter().enumerate() {
             let distance = isize::from(left) + isize::from(up) * width as isize;
             if distance >= 1 {
-                let cell = usize::from(up as u8) * 16 + (8 - left) as usize;
-                grid.code[cell] = i as u8 + 1;
-                grid.distance[cell] = distance as usize;
+                near.distances[i] = distance as usize;
+                near.codes[up as usize][(left + 7) as usize] = i as u8 + 1;
             }
         }
-        grid
+        near
     }
 
     /// The code of a distance: the shortest nearby one, or the plain distance.
     fn code_of(&self, distance: usize) -> u32 {
-        (0..GRID)
-            .filter(|&c| self.distance[c] == distance)
-            .map(|c| u32::from(self.code[c]))
-            .min()
-            .unwrap_or((distance + NEAR_CODES) as u32)
+        let code = if self.width < 16 {
+            // Several nearby positions may be the same pixel.
+            let first = self.distances.iter().position(|&d| d == distance);
+            first.map_or(0, |i| i + 1)
+        } else {
+            let up = (distance + 7) / self.width;
+            let left = distance + 7 - up * self.width;
+            if up < 8 && left < 16 {
+                usize::from(self.codes[up][left])
+            } else {
+                0
+            }
+        };
+        if code > 0 {
+            code as u32
+        } else {
+            (distance + NEAR_CODES) as u32
+        }
     }
 }
 
@@ -173,8 +200,8 @@ const GREEDY_MIN: usize = 6;
 /// A quick parse: the longest copy among the pixel to the left, the one above and the last place
 /// that began alike.
 pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<Token> {
-    let grid = Grid::new(width);
-    let (left, up) = (grid.code_of(1), grid.code_of(width));
+    let near = Near::new(width);
+    let (left, up) = (near.code_of(1), near.code_of(width));
     let mut tokens = Vec::with_capacity(px.len() / 2);
     let mut i = 0;
     while i < px.len() {
@@ -197,7 +224,7 @@ pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<T
                 let length = common(px, at, i, limit);
                 // A plain distance costs more than a nearby one.
                 if length > best.0 + 1 {
-                    best = (length, grid.code_of(i - at));
+                    best = (length, near.code_of(i - at));
                 }
             }
         }
@@ -215,17 +242,6 @@ pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<T
     tokens
 }
 
-#[inline]
-fn single(hits: &[u16], i: usize) -> Token {
-    match hits.get(i) {
-        Some(&hit) if hit != MISS => Token {
-            length: 0,
-            code: u32::from(hit) + 1,
-        },
-        _ => Token::LITERAL,
-    }
-}
-
 /// Last length of each prefix symbol.
 const LENGTH_ENDS: [usize; 24] = {
     let mut ends = [0; 24];
@@ -237,9 +253,14 @@ const LENGTH_ENDS: [usize; 24] = {
     ends
 };
 
+/// Length of a copy that is not worth cutting much.
+const LONG: usize = 32;
+
 /// How hard the optimal parse looks for copies.
 #[derive(Clone, Copy)]
 pub(super) struct Search {
+    /// Nearby distance codes to compare at each pixel: one of `NEAR_ENDS`, or none.
+    pub near: usize,
     /// Places with the same start to compare at each pixel.
     pub depth: usize,
     /// Length from which a copy is good enough to stop looking.
@@ -260,36 +281,24 @@ pub(super) fn optimal(
     search: Search,
     workers: usize,
 ) -> Vec<Token> {
-    let grid = Grid::new(width);
-    let near: Vec<NearCosts> = (0..groups.count())
-        .map(|g| NearCosts::new(&grid, groups.costs(g), groups.layout))
+    let near = Near::new(width);
+    // For each group, the symbols of nearby distances from the cheapest, and their costs.
+    let classes = NEAR_ENDS.iter().filter(|&&end| end <= search.near).count();
+    let prices: Vec<Vec<(usize, u32)>> = (0..groups.count())
+        .map(|g| {
+            let cost = |c| distance_cost(groups.costs(g), groups.layout, NEAR_ENDS[c] as u32);
+            let mut order: Vec<_> = (0..classes).map(|c| (c, cost(c))).collect();
+            order.sort_by_key(|o| o.1);
+            order
+        })
         .collect();
     let bands = threads::map(px.len().div_ceil(BAND), workers, |b| {
         let range = b * BAND..((b + 1) * BAND).min(px.len());
-        parse_band(px, width, hits, chains, groups, &grid, &near, search, range)
+        parse_band(
+            px, width, hits, chains, groups, &near, &prices, search, range,
+        )
     });
     bands.concat()
-}
-
-/// The nearby cells from cheapest to most expensive for one group, with their costs.
-struct NearCosts {
-    order: Vec<(u8, u16)>,
-}
-
-impl NearCosts {
-    fn new(grid: &Grid, costs: &[u16], layout: Layout) -> Self {
-        let mut order: Vec<(u8, u16)> = (0..GRID)
-            .filter(|&c| grid.code[c] > 0)
-            .map(|c| {
-                (
-                    c as u8,
-                    distance_cost(costs, layout, u32::from(grid.code[c])) as u16,
-                )
-            })
-            .collect();
-        order.sort_unstable_by_key(|&(c, cost)| (cost, grid.code[usize::from(c)]));
-        Self { order }
-    }
 }
 
 #[inline]
@@ -305,8 +314,8 @@ fn parse_band(
     hits: &[u16],
     chains: &Chains,
     groups: &Groups,
-    grid: &Grid,
-    near: &[NearCosts],
+    near: &Near,
+    prices: &[Vec<(usize, u32)>],
     search: Search,
     range: std::ops::Range<usize>,
 ) -> Vec<Token> {
@@ -316,11 +325,11 @@ fn parse_band(
     // apart are used, and those fit.
     let mut to_go = vec![0u32; n + 1];
     let mut choice = vec![Token::LITERAL; n];
-    // Length of the match of each nearby cell, one pixel further on.
-    let mut runs = [0u16; GRID];
+    // Length of the match at each nearby distance, one pixel further on.
+    let mut runs = [0u16; NEAR_CODES];
+    let classes = prices[0].len();
     let mut far = (0usize, 0usize);
     let layout = groups.layout;
-    let last_offset = 7 * width + 8;
     for i in range.clone().rev() {
         let p = px[i];
         let group = groups.at(i % width, i / width);
@@ -328,73 +337,44 @@ fn parse_band(
         let at = i - base;
         let after = to_go[at + 1];
 
-        let token = single(hits, i);
+        let hit = hits.get(i).copied().unwrap_or(MISS);
         let [b, g, r, a] = p.to_le_bytes();
         let mut best = u32::from(costs[usize::from(g)])
             + u32::from(costs[layout.red() + usize::from(r)])
             + u32::from(costs[layout.blue() + usize::from(b)])
             + u32::from(costs[layout.alpha() + usize::from(a)]);
-        if token.code > 0 {
-            let cost = u32::from(costs[Layout::CACHE + token.code as usize - 1]);
+        if hit != MISS {
+            let cost = u32::from(costs[Layout::CACHE + usize::from(hit)]);
             if cost < best {
                 best = cost;
-                choice[at] = token;
+                choice[at] = Token::cached(hit);
             }
         }
 
-        // Nearby copies.
-        let longest = if i >= last_offset && width >= 16 {
-            let mut longest = 0;
-            for (row, runs) in runs.chunks_exact_mut(16).enumerate() {
-                let start = i - row * width - 8;
-                let above: &[u32; 16] = match px.get(start..start + 16) {
-                    Some(s) => s.try_into().expect("16 pixels"),
-                    None => {
-                        // Only row 0 reaches past the end, with cells that are not used.
-                        for (k, run) in runs.iter_mut().enumerate() {
-                            let same = px.get(start + k) == Some(&p) && k < 8;
-                            *run = if same {
-                                (*run + 1).min(MAX_LENGTH as u16)
-                            } else {
-                                0
-                            };
-                            longest = longest.max(*run);
-                        }
-                        continue;
-                    }
-                };
-                let mut top = 0;
-                for (run, &q) in runs.iter_mut().zip(above) {
-                    let keep = 0u16.wrapping_sub(u16::from(q == p));
-                    *run = (*run + 1).min(MAX_LENGTH as u16) & keep;
-                    top = top.max(*run);
-                }
-                if row == 0 {
-                    // The pixel itself and the ones after it are no sources.
-                    runs[8..].fill(0);
-                    top = runs[..8].iter().copied().max().unwrap_or(0);
-                }
-                longest = longest.max(top);
-            }
-            longest
-        } else {
-            let mut longest = 0;
-            for (run, &d) in runs.iter_mut().zip(&grid.distance) {
-                let same = d > 0 && d <= i && px[i - d] == p;
+        // Nearby copies: the longest for each distance symbol.
+        let mut tops = [0u16; NEAR_ENDS.len()];
+        let mut longest = 0;
+        let mut first = 0;
+        for (top, &end) in tops[..classes].iter_mut().zip(&NEAR_ENDS) {
+            for (run, &d) in runs[first..end].iter_mut().zip(&near.distances[first..end]) {
+                let same = px.get(i.wrapping_sub(d)) == Some(&p);
                 *run = if same {
                     (*run + 1).min(MAX_LENGTH as u16)
                 } else {
                     0
                 };
-                longest = longest.max(*run);
+                *top = (*top).max(*run);
             }
-            longest
-        };
+            longest = longest.max(*top);
+            first = end;
+        }
         let limit = (n - at).min(MAX_LENGTH);
         // Tries the copies of up to `length` pixels but more than `done`.
         let mut consider = |code: u32, price: u32, length: usize, done: usize| {
             let mut symbol = prefix(length as u32).0;
             let mut l = length;
+            // Of a long copy, only the longest cuts are of use.
+            let lowest = if length >= LONG { symbol - 2 } else { 0 };
             loop {
                 let cost = price + u32::from(costs[256 + symbol]) + prefix(l as u32).1 * 256;
                 let total = cost.wrapping_add(to_go[at + l].wrapping_sub(after));
@@ -405,7 +385,7 @@ fn parse_band(
                         code,
                     };
                 }
-                if symbol == 0 {
+                if symbol == 0 || symbol < lowest {
                     break;
                 }
                 symbol -= 1;
@@ -418,11 +398,13 @@ fn parse_band(
         let longest = usize::from(longest);
         let mut done = 0;
         if longest > 0 {
-            for &(cell, price) in &near[group].order {
-                let length = usize::from(runs[usize::from(cell)]);
+            for &(class, price) in &prices[group] {
+                let length = usize::from(tops[class]);
                 if length > done {
-                    let code = u32::from(grid.code[usize::from(cell)]);
-                    consider(code, u32::from(price), length, done);
+                    let is_it = |&run: &u16| usize::from(run) == length;
+                    let first = if class == 0 { 0 } else { NEAR_ENDS[class - 1] };
+                    let code = first + runs[first..].iter().position(is_it).unwrap_or(0) + 1;
+                    consider(code as u32, price, length, done);
                     done = length;
                     if done == longest {
                         break;
@@ -449,7 +431,7 @@ fn parse_band(
                     break;
                 }
                 if kept.1 > farthest && distance >= kept.0 {
-                    let code = (kept.0 + NEAR_CODES) as u32;
+                    let code = near.code_of(kept.0);
                     consider(code, distance_cost(costs, layout, code), kept.1, farthest);
                     farthest = kept.1;
                     far = kept;
@@ -460,7 +442,7 @@ fn parse_band(
                 if px[from + farthest] == px[i + farthest] && px[from] == p {
                     let length = common(px, from, i, limit);
                     if length > farthest {
-                        let code = (distance + NEAR_CODES) as u32;
+                        let code = near.code_of(distance);
                         consider(code, distance_cost(costs, layout, code), length, farthest);
                         farthest = length;
                         far = (distance, length);
@@ -472,7 +454,7 @@ fn parse_band(
                 candidate = chains.previous[from];
             }
             if kept.1 > farthest {
-                let code = (kept.0 + NEAR_CODES) as u32;
+                let code = near.code_of(kept.0);
                 consider(code, distance_cost(costs, layout, code), kept.1, farthest);
                 farthest = kept.1;
                 far = kept;
