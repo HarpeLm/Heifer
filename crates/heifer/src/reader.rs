@@ -7,6 +7,7 @@
 //! and decoded by the same code as [`decode_with_options`](crate::decode_with_options), so the
 //! output is identical.
 
+use crate::control::ControlExt as _;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
@@ -1397,24 +1398,24 @@ mod tests {
         for (i, b) in pixels.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(17);
         }
-        let img1 = crate::Image {
-            width: 32,
-            height: 32,
-            bit_depth: 8,
-            has_alpha: false,
-            data: pixels.iter().map(|&b| u16::from(b)).collect(),
-        };
+        let img1 = crate::Image::new(
+            32,
+            32,
+            8,
+            false,
+            pixels.iter().map(|&b| u16::from(b)).collect(),
+        );
         let mut pixels2 = pixels;
         for b in &mut pixels2 {
             *b = b.wrapping_add(30);
         }
-        let img2 = crate::Image {
-            width: 32,
-            height: 32,
-            bit_depth: 8,
-            has_alpha: false,
-            data: pixels2.iter().map(|&b| u16::from(b)).collect(),
-        };
+        let img2 = crate::Image::new(
+            32,
+            32,
+            8,
+            false,
+            pixels2.iter().map(|&b| u16::from(b)).collect(),
+        );
         let seq_bytes = crate::encode_sequence(
             &[img1, img2],
             &[0.1, 0.2],

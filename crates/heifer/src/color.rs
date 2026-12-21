@@ -210,13 +210,13 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
         }
     });
     let bd = view.bit_depth();
-    Image {
-        width: w,
-        height: h,
-        bit_depth: S::depth(effective_rgb_depth(bd[0].max(bd[1]), params.matrix)),
-        has_alpha: false,
+    Image::new(
+        w,
+        h,
+        S::depth(effective_rgb_depth(bd[0].max(bd[1]), params.matrix)),
+        false,
         data,
-    }
+    )
 }
 
 pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(

@@ -18,9 +18,14 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "heifer"
 version = "1.9.0"
 dependencies = [
+ "heifer-core",
  "heifer-hevc-dec",
  "heifer-isobmff",
 ]
+
+[[package]]
+name = "heifer-core"
+version = "1.9.0"
 
 [[package]]
 name = "heifer-hevc-dec"

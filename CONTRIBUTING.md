@@ -40,6 +40,23 @@ setting `HEIFER_DAV1D` to a `dav1d` binary before running the tests (the tests t
 without it). For a change to a parser, fuzz the affected target with
 `./scripts/fuzz.sh 30m <target>` (nightly toolchain and `cargo install cargo-fuzz`).
 
+## Crates and features
+
+Each codec lives in its own crates, one for decoding and one for encoding (`heifer-hevc-dec`,
+`heifer-hevc-enc`, `heifer-av1-dec`, `heifer-av1-enc`). Types that every codec shares and that need
+no codec (`Image`, `Sample`, `DecodeControl`) live in `heifer-core`, which has no dependencies.
+`heifer` ties them together, and each codec crate is an optional dependency behind its own feature:
+
+- the decoder feature is named after the format (`heic`, `avif`);
+- the encoder feature adds `-encoder` and enables the decoder feature (`avif-encoder`; `encoder`
+  is the older HEIC name and stays for compatibility);
+- a new codec is off by default until it has been fuzzed and released once;
+- every codec crate gets `opt-level = 3` under `[profile.dev.package.<crate>]` in the workspace
+  `Cargo.toml`, so that debug builds and tests stay fast.
+
+CI checks each feature on its own (`--no-default-features --features <feature>`): add the new
+feature to that job.
+
 ## Tests
 
 - Put unit tests next to the code, in a `#[cfg(test)] mod tests`.

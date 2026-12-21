@@ -7,6 +7,7 @@
 //! tile size plus the preview rather than the full canvas — ideal for WebAssembly, photo
 //! galleries, and upload servers.
 
+use crate::control::ControlExt as _;
 use std::ops::AddAssign;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -547,13 +548,7 @@ fn try_decode_grid_preview(
     }
 
     let data = with_accums!(accum, a => accum_to_rgba8(a));
-    Ok(Some(Image {
-        width: dst_w,
-        height: dst_h,
-        bit_depth: 8,
-        has_alpha: false,
-        data,
-    }))
+    Ok(Some(Image::new(dst_w, dst_h, 8, false, data)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,13 +600,13 @@ fn accumulate_tile<S: AccumSum>(
 pub(crate) fn downscale_rgba8(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<u8> {
     let mut accum = Accums::new(src.width, src.height, dst_w, dst_h);
     with_accums!(&mut accum, a => downscale_into(src, dst_w, dst_h, a));
-    Image {
-        width: dst_w,
-        height: dst_h,
-        bit_depth: 8,
-        has_alpha: src.has_alpha,
-        data: with_accums!(accum, a => accum_to_rgba8(a)),
-    }
+    Image::new(
+        dst_w,
+        dst_h,
+        8,
+        src.has_alpha,
+        with_accums!(accum, a => accum_to_rgba8(a)),
+    )
 }
 
 fn downscale_into<S: AccumSum>(src: &Image<u8>, dst_w: u32, dst_h: u32, accum: &mut [Accum<S>]) {
@@ -653,13 +648,7 @@ mod tests {
                 (state >> 24) as u8
             })
             .collect();
-        Image {
-            width,
-            height,
-            bit_depth: 8,
-            has_alpha: true,
-            data,
-        }
+        Image::new(width, height, 8, true, data)
     }
 
     #[test]
@@ -756,13 +745,13 @@ mod tests {
     fn downscale_uses_u64_sums_where_u32_would_overflow() {
         // 4105 × 4104 = 16,846,920 pixels into one: 255 times that exceeds `u32::MAX`.
         let (width, height) = (4105, 4104);
-        let src = Image {
+        let src = Image::new(
             width,
             height,
-            bit_depth: 8,
-            has_alpha: true,
-            data: [255, 128, 1, 254].repeat(width as usize * height as usize),
-        };
+            8,
+            true,
+            [255, 128, 1, 254].repeat(width as usize * height as usize),
+        );
         assert!(matches!(Accums::new(width, height, 1, 1), Accums::U64(_)));
         assert_eq!(downscale_rgba8(&src, 1, 1).data, [255, 128, 1, 254]);
         assert_eq!(

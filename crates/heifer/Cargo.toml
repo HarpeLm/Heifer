@@ -13,6 +13,7 @@ keywords = ["heic", "heif", "avif", "decoder", "image"]
 categories = ["multimedia::images", "multimedia::encoding", "parser-implementations", "wasm"]
 
 [dependencies]
+heifer-core.workspace = true
 heifer-isobmff.workspace = true
 miniz_oxide = { version = "0.8", optional = true }
 brotli-decompressor = { version = "5", optional = true }

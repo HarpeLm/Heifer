@@ -12,6 +12,7 @@ homepage = "https://harpelm.github.io/Heifer/"
 
 [workspace.dependencies]
 # Exact versions: these crates use each other's internals, which may change in any release.
+heifer-core = { path = "crates/heifer-core", version = "=1.9.0" }
 heifer-isobmff = { path = "crates/heifer-isobmff", version = "=1.9.0" }
 heifer-hevc-dec = { path = "crates/heifer-hevc-dec", version = "=1.9.0" }
 heifer-av1-dec = { path = "crates/heifer-av1-dec", version = "=1.9.0" }
