@@ -21,7 +21,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
 use header::Header;
-use parse::{Parser, Row};
+use parse::{ModeParser, Row, TokenParser, parsers};
 use recon::{Band, Border, Reconstructor, RowContext};
 
 /// A decoded lossy picture: 8-bit BT.601 limited-range planes, with chroma at half resolution
@@ -75,20 +75,24 @@ pub fn decode_with_threads(
     };
     // Threads work on consecutive rows, and the first of these rows reads the border of one more.
     let borders: Vec<Border> = (0..=threads).map(|_| Border::new(mb_width)).collect();
+    let simple_filter = header.simple_filter;
+    let (modes, tokens) = parsers(header);
     let shared = Shared {
         mb_width,
         mb_height,
         widths: [width, chroma[0]],
-        simple_filter: header.simple_filter,
+        simple_filter,
         borders: &borders,
         // Some rows in advance keep the other threads busy when parsing is uneven.
         max_queue: 2 * threads - 1,
         stopped: AtomicBool::new(false),
         ready: Condvar::new(),
         state: Mutex::new(State {
-            parser: Some(Parser::new(header)),
-            parsed: 0,
-            queue: VecDeque::new(),
+            modes: Some(modes),
+            modes_left: mb_height,
+            tokens: Some(tokens),
+            with_modes: VecDeque::new(),
+            parsed: VecDeque::new(),
             spare: Vec::new(),
             started: 0,
             waiting: 0,
@@ -125,8 +129,9 @@ fn available(threads: usize) -> usize {
     }
 }
 
-/// What the threads decoding a picture share. Each of them takes the next thing to do: parse a
-/// row, which only one can do at a time, or reconstruct and filter one.
+/// What the threads decoding a picture share. Rows go through three steps: reading the modes, then
+/// the coefficients, which only one thread at a time can do, then reconstructing and filtering,
+/// which many can. Each thread takes the next thing to do.
 struct Shared<'a, 'p> {
     mb_width: usize,
     mb_height: usize,
@@ -135,7 +140,7 @@ struct Shared<'a, 'p> {
     simple_filter: bool,
     /// Row `y` fills border `y % borders.len()`.
     borders: &'a [Border],
-    /// Most rows parsed in advance.
+    /// Most rows waiting for a step.
     max_queue: usize,
     /// Set when a thread fails, for those that wait for it.
     stopped: AtomicBool,
@@ -144,15 +149,18 @@ struct Shared<'a, 'p> {
 }
 
 struct State<'a, 'p> {
-    /// Taken by the thread that parses.
-    parser: Option<Parser<'a>>,
-    /// How many rows are parsed.
-    parsed: usize,
-    /// Rows parsed that no thread has taken yet.
-    queue: VecDeque<Row>,
+    /// Taken by the thread that reads modes.
+    modes: Option<ModeParser<'a>>,
+    /// How many rows are left to it.
+    modes_left: usize,
+    /// Taken by the thread that reads coefficients.
+    tokens: Option<TokenParser<'a>>,
+    /// Rows whose modes are read, then those whose coefficients are too.
+    with_modes: VecDeque<Row>,
+    parsed: VecDeque<Row>,
     /// Rows to reuse.
     spare: Vec<Row>,
-    /// How many rows threads have taken from the queue.
+    /// How many rows threads have started to reconstruct.
     started: usize,
     /// How many threads wait for `ready`.
     waiting: usize,
@@ -187,27 +195,31 @@ impl<'a, 'p> Shared<'a, 'p> {
         let stopped = || self.stopped.load(Ordering::Relaxed);
         let mut state = self.lock();
         while !stopped() {
-            // Parsing comes first: no other thread can help with it.
-            let may_parse = state.parsed < self.mb_height && state.queue.len() < self.max_queue;
-            if let Some(mut parser) = state.parser.take_if(|_| may_parse) {
+            // The coefficients come first: they take the longest of what one thread has to do.
+            let (tokens_ready, modes_ready) = (
+                !state.with_modes.is_empty() && state.parsed.len() < self.max_queue,
+                state.modes_left > 0 && state.with_modes.len() < self.max_queue,
+            );
+            if let Some(mut tokens) = state.tokens.take_if(|_| tokens_ready)
+                && let Some(mut row) = state.with_modes.pop_front()
+            {
+                drop(state);
+                let result = tokens.parse_row(&mut row);
+                state = self.lock();
+                state.tokens = Some(tokens);
+                state.parsed.push_back(row);
+                self.step_done(&mut state, result);
+            } else if let Some(mut modes) = state.modes.take_if(|_| modes_ready) {
+                state.modes_left -= 1;
                 let row = state.spare.pop();
                 drop(state);
                 let mut row = row.unwrap_or_else(|| Row::new(self.mb_width));
-                let result = parser.parse_row(&mut row);
+                let result = modes.parse_row(&mut row);
                 state = self.lock();
-                if let Err(error) = result {
-                    state.error = Some(error);
-                    self.stopped.store(true, Ordering::Relaxed);
-                    self.ready.notify_all();
-                    return;
-                }
-                state.parser = Some(parser);
-                state.parsed += 1;
-                state.queue.push_back(row);
-                if state.waiting > 0 {
-                    self.ready.notify_one();
-                }
-            } else if let Some(row) = state.queue.pop_front() {
+                state.modes = Some(modes);
+                state.with_modes.push_back(row);
+                self.step_done(&mut state, result);
+            } else if let Some(row) = state.parsed.pop_front() {
                 let mb_y = state.started;
                 state.started += 1;
                 if state.started == self.mb_height && state.waiting > 0 {
@@ -233,6 +245,18 @@ impl<'a, 'p> Shared<'a, 'p> {
                 state = (self.ready.wait(state)).unwrap_or_else(PoisonError::into_inner);
                 state.waiting -= 1;
             }
+        }
+    }
+
+    /// Wakes a thread up for the row that a parser has just finished, or stops all of them if it
+    /// failed.
+    fn step_done(&self, state: &mut State<'a, 'p>, result: Result<(), Error>) {
+        if let Err(error) = result {
+            state.error = Some(error);
+            self.stopped.store(true, Ordering::Relaxed);
+            self.ready.notify_all();
+        } else if state.waiting > 0 {
+            self.ready.notify_one();
         }
     }
 
