@@ -57,11 +57,11 @@ impl Planes {
     }
 }
 
-/// Undoes most of the blur that averaging four pixels, then the decoder's interpolation, add up to:
+/// Undoes some of the blur that averaging four pixels, then the decoder's interpolation, add up to:
 /// the interpolated chroma comes closer to the original at the edges of colours.
 fn sharpen(plane: &[u8], stride: usize, threads: usize) -> Vec<u8> {
-    // Over 16.
-    const AMOUNT: i32 = 13;
+    // Over 16. More gains on photos, but overshoots at the hard edges of graphics.
+    const AMOUNT: i32 = 6;
     let mut out = vec![0u8; plane.len()];
     let last = plane.len() / stride - 1;
     let rows = out.chunks_exact_mut(stride * 8).enumerate();
