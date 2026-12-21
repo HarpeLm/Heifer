@@ -45,7 +45,7 @@ anywhere Rust builds, with nothing to install.
 - **Complete.** Alpha, overlays, crop, rotation, mirror, 8 to 12 bits, EXIF, XMP, ICC, IPTC,
   depth maps, HDR gain maps, conversion to sRGB.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
-  lossless, 8 or 10 bits. Files are smaller than x265 `slow` at equal PSNR.
+  lossless, 8 or 10 bits. Files match x265 `slow` at equal PSNR and are 8% smaller at equal SSIM.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
   and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
