@@ -183,7 +183,7 @@ impl<'a, 'p> Shared<'a, 'p> {
     /// Decodes rows until there are none left.
     fn work(&self) {
         let _guard = StopOnPanic(self);
-        let mut reconstructor = Reconstructor::new(self.mb_width);
+        let mut reconstructor = Reconstructor::new();
         let stopped = || self.stopped.load(Ordering::Relaxed);
         let mut state = self.lock();
         while !stopped() {
@@ -244,7 +244,7 @@ impl<'a, 'p> Shared<'a, 'p> {
             plane += 1;
             let mut lines = mb_size;
             if mb_y == 0 {
-                lines -= recon::OVERLAP;
+                lines -= filter::OVERLAP;
             }
             if mb_y + 1 == self.mb_height {
                 lines = usize::MAX / width;
