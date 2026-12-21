@@ -6,6 +6,15 @@
 
 - **ICC / colour conversion (`heifer`, #52)**: `decode_srgb*` now converts SMPTE ST 428-1 CIE XYZ images (`nclx` colour primaries `10`, transfer characteristics `17`) directly to the target RGB colour space using `V = (48 · L / 52.37)^(1/2.6)` from H.273 Table 3.
 - **AV1 decoder (`heifer-av1-dec`, #46)**: implemented `mark_ref_frames()` (`frame_id_numbers_present_flag`), `display_frame_id` and `delta_frame_id` validation, and `ref_order_hint[]` slot invalidation in `error_resilient_mode` so lost or reordered frames return an error instead of reading a stale reference slot.
+- **`EncodeSpeed::Thorough` (`heifer`, `heifer-av1-enc`, `heifer-cli`)**: a preset between `Medium` and `Slow` (`--speed thorough`). For AVIF it is `Medium` with every luma intra mode and angle deltas: on four 1920-pixel photos, files are `3.8 %` smaller at equal PSNR and `4.0 %` at equal SSIM, for `17 %` more time (`150 ms` → `176 ms` per photo, every core). HEIC codes it like `Medium`.
+
+**Performance**
+
+- **AVIF encoding (`heifer`, `heifer-av1-enc`)**: the thumbnail is coded on its own thread while the image is coded, RGB to YCbCr conversion runs on every core, and the trellis caches its bit costs. Files are byte-identical; `photo.png`, `Medium`, five qualities: `725 ms` → `597 ms` on every core, `2537 ms` → `2431 ms` on one thread. HEIC encoding gains about `6 %` from the parallel thumbnail.
+
+**Quality**
+
+- **AVIF encoder (`heifer-av1-enc`)**: twice the trellis lambda. On four photos, qualities 30 to 90 (BD-rate, negative: smaller files): `Medium` PSNR `−2.6 %`, SSIM `+0.07 %`; `Slow` PSNR `−1.5 %`, SSIM `−0.1 %`.
 
 **Fixed**
 
