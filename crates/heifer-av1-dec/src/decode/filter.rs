@@ -113,12 +113,8 @@ const UPSCALING_FILTER: [[i16; 8]; 64] = [
 ];
 
 impl<S: Sample> FrameState<'_, S> {
-    /// The filtering steps of `decode_frame_wrapup()`.
-    pub(super) fn apply_filters(&mut self, threads: usize) {
-        let lf = &self.fh.loop_filter;
-        if lf.level[0] != 0 || lf.level[1] != 0 {
-            self.deblock(threads);
-        }
+    /// Runs all loop-filter stages that follow deblocking (CDEF, superres upscaling, loop restoration).
+    pub(super) fn apply_post_deblock_filters(&mut self, threads: usize) {
         let uses_cdef = self.cdef_idx.iter().any(|&i| i != -1);
         let uses_superres = self.fh.upscaled_width != self.fh.frame_width;
         let uses_lr = self.lr_units.iter().any(|u| !u.is_empty());
@@ -147,6 +143,15 @@ impl<S: Sample> FrameState<'_, S> {
         if uses_lr {
             self.restore(&edges, threads);
         }
+    }
+
+    /// The filtering steps of `decode_frame_wrapup()`.
+    pub(super) fn apply_filters(&mut self, threads: usize) {
+        let lf = &self.fh.loop_filter;
+        if lf.level[0] != 0 || lf.level[1] != 0 {
+            self.deblock(threads);
+        }
+        self.apply_post_deblock_filters(threads);
     }
 
     /// §7.16 horizontal super-resolution upscaling (`upscale()`).
@@ -230,6 +235,308 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     // §7.14: deblocking, in place.
+
+    /// Precomputed uniform loop filter levels for `[y_v, y_h, u, v]` when no per-block deltas apply.
+    pub(super) fn deblock_uniform_levels(&self) -> Option<[i32; 4]> {
+        let fh = self.fh;
+        let uniform = !fh.delta_lf_present
+            && !fh.segmentation.enabled
+            && (!fh.loop_filter.delta_enabled || fh.is_intra());
+        uniform.then(|| {
+            [(0, 0), (0, 1), (1, 0), (2, 0)]
+                .map(|(plane, pass)| self.filter_level(self.mi_row0, self.mi_col0, plane, pass))
+        })
+    }
+
+    /// Deblocks pass 0 (vertical) and interior pass 1 (horizontal, skipping the first row of
+    /// non-top bands) for a single 64-row band across all planes.
+    pub(super) fn deblock_band(
+        &self,
+        bands: &mut [Band<'_, S>],
+        levels: &Option<[i32; 4]>,
+        limits: &[Limits<S>; 64],
+    ) {
+        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, *levels) {
+            let plane = group.start;
+            let bands = &mut bands[group];
+            let band = &bands[0];
+            let sy = self.sub(plane).1;
+            let first = (band.first << sy) / 4;
+            let end = (((band.first + band.rows()) << sy) / 4).min(self.mi_rows);
+            if first >= end {
+                continue;
+            }
+            self.deblock_area(plane, 0, first..end, 0..self.mi_cols, bands, levels, limits);
+            let skip = if first > 0 { 1 << sy } else { 0 };
+            self.deblock_area(
+                plane,
+                1,
+                first + skip..end,
+                0..self.mi_cols,
+                bands,
+                levels,
+                limits,
+            );
+        }
+    }
+
+    /// Deblocks the horizontal seam between `above` (owned by `above_state`) and `below` (owned
+    /// by `self`) in place without copying the surrounding rows.
+    pub(super) fn deblock_seam(
+        &self,
+        above_state: &Self,
+        above: &mut [Band<'_, S>],
+        below: &mut [Band<'_, S>],
+        levels: &Option<[i32; 4]>,
+        limits: &[Limits<S>; 64],
+    ) {
+        let is_intra = self.fh.is_intra();
+        let cols = 0..self.mi_cols.min(self.fh.frame_width.div_ceil(4) as usize);
+        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, *levels) {
+            let plane = group.start;
+            let (sx, sy) = self.sub(plane);
+            let row = (below[group.start].first << sy) / 4;
+            if row >= self.mi_rows.min(self.fh.frame_height.div_ceil(4) as usize) {
+                continue;
+            }
+            let uniform = levels.map(|l| l[if plane == 0 { 1 } else { plane + 1 }]);
+            if uniform == Some(0) {
+                continue;
+            }
+            let (a_band, a_other) = above[group.clone()].split_first_mut().expect("plane");
+            let (b_band, b_other) = below[group.clone()].split_first_mut().expect("plane");
+            let mut chroma_v = a_other
+                .first_mut()
+                .zip(b_other.first_mut())
+                .zip(levels.as_ref())
+                .map(|((av, bv), lvls)| (av, bv, GroupLimits::Uniform(&limits[lvls[3] as usize])));
+            let g_limits = match uniform {
+                Some(lvl) => GroupLimits::Uniform(&limits[lvl as usize]),
+                None => GroupLimits::PerEdge(limits),
+            };
+            let max_s = if plane == 0 { 2 } else { 1 };
+            let y_b = (row - self.mi_row0) >> sy;
+            let y_a = (row - (1 << sy) - above_state.mi_row0) >> sy;
+            let find = |row: usize, col: usize, units: usize| {
+                let x = col >> sx;
+                let at_b = y_b * self.mi_stride + x;
+                let at_a = y_a * above_state.mi_stride + x;
+                let (mut after, mut before) = ([0; UNITS], [0; UNITS]);
+                after[..units].copy_from_slice(&self.lf_sizes[plane][at_b..][..units]);
+                before[..units].copy_from_slice(&above_state.lf_sizes[plane][at_a..][..units]);
+                let mut found = edges_between::<4>(&after, &before, (row >> sy) as u8, max_s, 0);
+                found[units..].fill(0);
+                if uniform.is_some() && is_intra {
+                    return found;
+                }
+                for (i, edge) in found.iter_mut().enumerate().filter(|(_, e)| **e != 0) {
+                    let col = col + (i << sx);
+                    if !is_intra && self.inside_skipped_block(row, col, plane, 1) {
+                        *edge = 0;
+                    } else if uniform.is_none() {
+                        let lvl = match self.filter_level(row | sy, col | sx, plane, 1) {
+                            0 => {
+                                above_state.filter_level((row - (1 << sy)) | sy, col | sx, plane, 1)
+                            }
+                            l => l,
+                        } as u8;
+                        *edge = if lvl == 0 { 0 } else { lvl << 2 | *edge };
+                    }
+                }
+                found
+            };
+            for_each_group(
+                1,
+                row..row + 1,
+                cols.clone(),
+                (sx, sy),
+                find,
+                |_row, col, groups, edges| {
+                    let x = (col * 4) >> sx;
+                    let bit_depth = self.bit_depth;
+                    deblock_seam_groups(
+                        a_band, b_band, x, plane, groups, edges, g_limits, bit_depth,
+                    );
+                    if let Some((av, bv, v_limits)) = &mut chroma_v {
+                        deblock_seam_groups(av, bv, x, 2, groups, edges, *v_limits, bit_depth);
+                    }
+                },
+            );
+        }
+    }
+
+    /// Runs CDEF on a single 64-row band using pre-saved 2-row above and below neighbor buffers.
+    pub(super) fn cdef_band_with_edges(
+        &self,
+        bands: &mut [Band<'_, S>],
+        above_edges: &[&[S]],
+        below_edges: &[&[S]],
+    ) {
+        let stride = self.mi_stride / 16;
+        let first = bands[0].first / 4;
+        let end = (first + (bands[0].rows() / 4)).min(self.mi_rows);
+        if first >= end {
+            return;
+        }
+        let mut patch = Box::new([S::ZERO; CDEF_PATCH_LEN]);
+        let mut left = [[[S::ZERO; 2]; 64]; 3];
+        let mut left_saved = [false; 3];
+        let cdef = self.fh.cdef;
+        for c0 in (0..self.mi_cols).step_by(16) {
+            let mut blocks = [(0, 0); 64];
+            let mut n = 0;
+            let idx = self.cdef_idx[(first / 16 - self.mi_row0 / 16) * stride + (c0 >> 4)];
+            if idx != -1 {
+                for r in (first..end).step_by(2) {
+                    for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
+                        let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                            .iter()
+                            .all(|&(r, c)| self.skips[self.mi(r, c)]);
+                        if !skip {
+                            blocks[n] = (r, c);
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            if n == 0 {
+                left_saved = [false; 3];
+                continue;
+            }
+            let idx = idx as usize;
+            let y_active = cdef.y_pri_strength[idx] != 0 || cdef.y_sec_strength[idx] != 0;
+            let uv_active = cdef.uv_pri_strength[idx] != 0 || cdef.uv_sec_strength[idx] != 0;
+            if !y_active && !uv_active {
+                left_saved = [false; 3];
+                continue;
+            }
+            let blocks = &blocks[..n];
+            let mut dirs = [(0, 0); 64];
+            if y_active {
+                self.cdef_patch_rows(
+                    &mut patch,
+                    above_edges[0],
+                    below_edges[0],
+                    &bands[0],
+                    0,
+                    c0,
+                    &mut left[0],
+                    left_saved[0],
+                );
+                self.cdef_blocks(&patch, &mut bands[0], 0, c0, idx, blocks, &mut dirs);
+                left_saved[0] = true;
+            } else {
+                if cdef.uv_pri_strength[idx] != 0 {
+                    self.cdef_patch_rows(
+                        &mut patch,
+                        above_edges[0],
+                        below_edges[0],
+                        &bands[0],
+                        0,
+                        c0,
+                        &mut left[0],
+                        left_saved[0],
+                    );
+                    cdef_directions_patch(&patch, first, c0, blocks, &mut dirs, self.bit_depth - 8);
+                }
+                left_saved[0] = false;
+            }
+            if uv_active {
+                for (plane, band) in bands.iter_mut().enumerate().skip(1) {
+                    self.cdef_patch_rows(
+                        &mut patch,
+                        above_edges[plane],
+                        below_edges[plane],
+                        band,
+                        plane,
+                        c0,
+                        &mut left[plane],
+                        left_saved[plane],
+                    );
+                    self.cdef_blocks(&patch, band, plane, c0, idx, blocks, &mut dirs);
+                    left_saved[plane] = true;
+                }
+            } else {
+                left_saved[1] = false;
+                left_saved[2] = false;
+            }
+        }
+    }
+
+    /// The band variant of [`cdef_patch`](Self::cdef_patch), reading 2-row `above` and `below` slices directly.
+    #[allow(clippy::too_many_arguments)]
+    fn cdef_patch_rows(
+        &self,
+        patch: &mut [S; CDEF_PATCH_LEN],
+        above: &[S],
+        below: &[S],
+        band: &Band<'_, S>,
+        plane: usize,
+        c0: usize,
+        left: &mut [[S; 2]; 64],
+        left_saved: bool,
+    ) {
+        let (sx, sy) = self.sub(plane);
+        let stride = band.stride;
+        let max_x = (self.mi_cols * 4) >> sx;
+        let x_sb = (c0 * 4) >> sx;
+        let w = (64 >> sx).min(max_x - x_sb);
+        let h = (64 >> sy).min(band.rows());
+        let (x_lo, x_hi) = (x_sb.saturating_sub(2), (x_sb + w + 2).min(max_x));
+        let dst_off = x_lo + 2 - x_sb;
+        let len = x_hi - x_lo;
+        macro_rules! copy_patch_fixed {
+            ($n:expr, $w_const:expr) => {{
+                let mut rows = patch.chunks_exact_mut(CDEF_PATCH);
+                for (to, row) in (&mut rows).take(2).zip(above.chunks(stride).take(2)) {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch above row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                }
+                for ((to, row), l) in (&mut rows)
+                    .take(h)
+                    .zip(band.data.chunks(stride).take(h))
+                    .zip(left.iter_mut())
+                {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch own row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                    if left_saved {
+                        to[0] = l[0];
+                        to[1] = l[1];
+                    }
+                    l[0] = to[$w_const];
+                    l[1] = to[$w_const + 1];
+                }
+                for (to, row) in rows.take(2).zip(below.chunks(stride).take(2)) {
+                    let src: &[S; $n] = row[x_lo..].first_chunk().expect("patch below row");
+                    *to.first_chunk_mut::<$n>().expect("patch row") = *src;
+                }
+            }};
+        }
+        if dst_off == 0 && len == 68 && w == 64 {
+            copy_patch_fixed!(68, 64);
+        } else if dst_off == 0 && len == 36 && w == 32 {
+            copy_patch_fixed!(36, 32);
+        } else {
+            let mut rows = patch.chunks_exact_mut(CDEF_PATCH);
+            for (to, row) in (&mut rows).take(2).zip(above.chunks(stride).take(2)) {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
+            }
+            for ((to, row), l) in (&mut rows)
+                .take(h)
+                .zip(band.data.chunks(stride).take(h))
+                .zip(left.iter_mut())
+            {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
+                if left_saved {
+                    to[..2].copy_from_slice(l);
+                }
+                l.copy_from_slice(&to[w..w + 2]);
+            }
+            for (to, row) in rows.take(2).zip(below.chunks(stride).take(2)) {
+                to[dst_off..][..len].copy_from_slice(&row[x_lo..x_hi]);
+            }
+        }
+    }
 
     /// Vertical edges (pass 0) only change their own rows. Two horizontal edges of a column never
     /// reach the same sample, because a filter is no longer than the transforms on both sides, and
@@ -1058,20 +1365,24 @@ fn last_inside(cols: &std::ops::Range<usize>) -> usize {
 }
 
 /// Rows `first..` of a plane, as far as the band goes.
-struct Band<'a, S: Sample = u16> {
-    data: &'a mut [S],
-    first: usize,
-    stride: usize,
+pub(super) struct Band<'a, S: Sample = u16> {
+    pub(super) data: &'a mut [S],
+    pub(super) first: usize,
+    pub(super) stride: usize,
 }
 
 impl<S: Sample> Band<'_, S> {
-    fn rows(&self) -> usize {
+    pub(super) fn rows(&self) -> usize {
         self.data.len() / self.stride
     }
 }
 
 /// The bands of `data` that start at rows `cuts` (increasing, the first 0).
-fn bands<'a, S: Sample>(mut data: &'a mut [S], stride: usize, cuts: &[usize]) -> Vec<Band<'a, S>> {
+pub(super) fn bands<'a, S: Sample>(
+    mut data: &'a mut [S],
+    stride: usize,
+    cuts: &[usize],
+) -> Vec<Band<'a, S>> {
     let mut out = Vec::with_capacity(cuts.len());
     for (k, &first) in cuts.iter().enumerate() {
         let rows = cuts
@@ -1586,14 +1897,63 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
     }
 }
 
+/// Deblocks the horizontal seam between the bottom rows of `above` and top rows of `below`.
+#[allow(clippy::too_many_arguments)]
+fn deblock_seam_groups<S: Sample>(
+    above: &mut Band<'_, S>,
+    below: &mut Band<'_, S>,
+    x0: usize,
+    plane: usize,
+    (size, bits): (u8, u64),
+    edges: &[Edges; 4],
+    limits: GroupLimits<'_, S>,
+    bit_depth: u32,
+) {
+    let stride = below.stride;
+    let g = (bits, edges, limits, bit_depth);
+    match (size, plane) {
+        (1, _) => horizontal_seam::<2, 4, S>(above, below, (x0, stride), g),
+        (_, 1..) => horizontal_seam::<3, 6, S>(above, below, (x0, stride), g),
+        (2, _) => horizontal_seam::<4, 8, S>(above, below, (x0, stride), g),
+        _ => horizontal_seam::<7, 14, S>(above, below, (x0, stride), g),
+    }
+}
+
+#[inline(never)]
+fn horizontal_seam<const H: usize, const L: usize, S: Sample>(
+    above: &mut Band<'_, S>,
+    below: &mut Band<'_, S>,
+    (x0, stride): (usize, usize),
+    g: Groups<'_, S>,
+) {
+    let Some(a_start) = above.data.len().checked_sub(H * stride) else {
+        return;
+    };
+    let (Some(a_blk), Some(b_blk)) = (
+        above.data.get_mut(a_start..),
+        below.data.get_mut(..H * stride),
+    ) else {
+        return;
+    };
+    let mut a_rows = a_blk.chunks_exact_mut(stride);
+    let mut b_rows = b_blk.chunks_exact_mut(stride);
+    let mut rows: [&mut [S]; L] = std::array::from_fn(|i| {
+        if i < H {
+            a_rows.next().expect("above H rows")
+        } else {
+            b_rows.next().expect("below H rows")
+        }
+    });
+    horizontal_groups_rows::<H, L, S>(&mut rows, (x0, stride), g);
+}
+
 /// [`vertical_groups`] for horizontal edges: columns are lines.
 #[inline(never)]
 fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
     d: &mut [S],
     (row, x0, stride): (usize, usize, usize),
-    (mut bits, edges, limits, bit_depth): Groups<'_, S>,
+    g: Groups<'_, S>,
 ) {
-    let mut mixed = None;
     let Some(top) = row.checked_sub(H * stride) else {
         return;
     };
@@ -1601,7 +1961,17 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
         return;
     };
     let mut rows = block.chunks_exact_mut(stride);
-    let rows: [&mut [S]; L] = std::array::from_fn(|_| rows.next().expect("L rows"));
+    let mut rows: [&mut [S]; L] = std::array::from_fn(|_| rows.next().expect("L rows"));
+    horizontal_groups_rows::<H, L, S>(&mut rows, (x0, stride), g);
+}
+
+#[inline(always)]
+fn horizontal_groups_rows<const H: usize, const L: usize, S: Sample>(
+    rows: &mut [&mut [S]; L],
+    (x0, stride): (usize, usize),
+    (mut bits, edges, limits, bit_depth): Groups<'_, S>,
+) {
+    let mut mixed = None;
     // The samples that the filters change: 2 on each side, 3 for size 8, 6 for size 16.
     let changed = match H {
         7 => 6,
@@ -1618,7 +1988,7 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
         // Keep the width check outside the row loops so full groups use fixed-size
         // loads and stores. The last group can have as few as four samples.
         if x + LINES <= stride {
-            for (v, row) in v.iter_mut().zip(&rows) {
+            for (v, row) in v.iter_mut().zip(rows.iter()) {
                 v.copy_from_slice(&row[x..x + LINES]);
             }
             if filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
@@ -1628,7 +1998,7 @@ fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
             }
         } else {
             let lines = stride - x;
-            for (v, row) in v.iter_mut().zip(&rows) {
+            for (v, row) in v.iter_mut().zip(rows.iter()) {
                 v[..lines].copy_from_slice(&row[x..]);
             }
             if filter_group::<H, L, S>(&mut v, limits, sizes, bit_depth) {
@@ -1967,7 +2337,7 @@ static SIZE_LANES: [[u8; LINES]; 256] = {
 
 /// `limit`, `blimit` and `thresh` of the lines of a group (§7.14.4), for their bit depth.
 #[derive(Clone, Copy)]
-struct Limits<S> {
+pub(super) struct Limits<S> {
     limit: Lines<S>,
     blimit: Lines<S>,
     thresh: Lines<S>,
@@ -1975,7 +2345,7 @@ struct Limits<S> {
 
 impl<S: Sample> Limits<S> {
     /// The limits of each level, the same on every line.
-    fn table(sharpness: u8, bit_depth: u32) -> Box<[Self; 64]> {
+    pub(super) fn table(sharpness: u8, bit_depth: u32) -> Box<[Self; 64]> {
         let shift = match sharpness {
             0 => 0,
             1..=4 => 1,
