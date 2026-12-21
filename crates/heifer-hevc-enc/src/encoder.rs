@@ -33,13 +33,15 @@ use heifer_hevc_dec::syntax::{CodingUnit, PredictionUnit, SaoParams, Sink, Trans
 use crate::Error;
 use crate::cabac::ArithmeticEncoder;
 use crate::estimate::{BinLog, LogPoint, replay};
-use crate::params::{NalType, StreamParams, nal_unit};
+use crate::params::{NalType, StreamParams, emulation_prevention_bytes, nal_unit};
 use crate::rdo::{
     RdoqScratch, hide_signs, last_ctx, last_prefix, rdoq, scan_positions, sig_ctx_table,
 };
 use crate::sao::{self, CtbSao};
 use crate::transform::{chroma_qp, forward_transform, quantize_levels, satd};
 
+/// Wavefront parallel processing for pictures of more than one row of CTUs.
+const WPP: bool = true;
 const LOG2_CTB: u8 = 6;
 
 /// `MaxNumMergeCand` of P and B pictures (`five_minus_max_num_merge_cand` 0).
@@ -194,6 +196,9 @@ pub struct EncoderConfig {
     pub colour: (u8, u8, u8),
     /// Speed/compression preset.
     pub speed: SpeedPreset,
+    /// Threads coding the rows of CTUs of a still picture in parallel (wavefront). `1` codes
+    /// them on the calling thread. The output does not depend on it.
+    pub threads: usize,
 }
 
 impl Default for EncoderConfig {
@@ -203,6 +208,7 @@ impl Default for EncoderConfig {
             full_range: true,
             colour: (1, 13, 6), // BT.709 primaries, sRGB transfer, BT.601 matrix
             speed: SpeedPreset::Medium,
+            threads: 1,
         }
     }
 }
@@ -233,6 +239,13 @@ impl EncoderConfig {
     #[must_use]
     pub const fn with_speed(mut self, speed: SpeedPreset) -> Self {
         self.speed = speed;
+        self
+    }
+
+    /// Sets [`threads`](Self::threads).
+    #[must_use]
+    pub const fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
         self
     }
 }
@@ -959,6 +972,10 @@ pub(crate) fn encode_kind(
         lossless: options.lossless,
         inter: !matches!(kind, Kind::Still),
         reorder_pics,
+        // Only still pictures: the pictures of a sequence share one PPS.
+        wpp: WPP
+            && matches!(kind, Kind::Still)
+            && height.next_multiple_of(8).div_ceil(1 << LOG2_CTB) > 1,
     };
     let parameter_sets = vec![params.vps(), params.sps(), params.pps()];
 
@@ -967,7 +984,7 @@ pub(crate) fn encode_kind(
     for nal in &parameter_sets {
         sets.add(&NalUnit::parse(nal)?)?;
     }
-    let (header_rbsp, nal_type) = match &kind {
+    let make_header = |entry_points: &[u32]| match &kind {
         Kind::P {
             poc,
             ref_poc,
@@ -1006,8 +1023,14 @@ pub(crate) fn encode_kind(
                 nal,
             )
         }
-        Kind::Still | Kind::SequenceIdr { .. } => (params.slice_header(), NalType::IdrWRadl),
+        Kind::Still | Kind::SequenceIdr { .. } => {
+            (params.slice_header(entry_points), NalType::IdrWRadl)
+        }
     };
+    // The substream sizes are known once written: the header parsed here has placeholders.
+    let ctb_rows = params.height.div_ceil(1 << LOG2_CTB) as usize;
+    let placeholders = vec![1; if params.wpp { ctb_rows - 1 } else { 0 }];
+    let (header_rbsp, nal_type) = make_header(&placeholders);
     let header_nal = nal_unit(nal_type, &header_rbsp);
     let header = SliceHeader::parse(
         &header_rbsp,
@@ -1082,11 +1105,41 @@ pub(crate) fn encode_kind(
         enc.aq_qps = Some((qps, qgs_x));
     }
     let mut blocks = Vec::with_capacity((ctbs_x * ctbs_y) as usize);
-    for cy in 0..ctbs_y {
+    let initial_ctx = enc.ctx;
+    let mut synced_ctx = None;
+    if params.wpp && config.threads > 1 {
+        let worker = || {
+            let mut w = Encoder::new(sps, pps, &params, (w, h), planes, &header, config.speed);
+            w.aq_qps.clone_from(&enc.aq_qps);
+            w
+        };
+        let (ctus, bins, kinds, last_qp) = wavefront(worker, (ctbs_x, ctbs_y), config.threads)?;
+        enc.set_ctu_qp(last_qp);
+        for (i, ctu) in ctus.iter().enumerate() {
+            let (cx, cy) = (i as u32 % ctbs_x, i as u32 / ctbs_x);
+            enc.import_ctu(cx * ctb, cy * ctb, ctu);
+        }
+        for (total, n) in enc.kinds.iter_mut().zip(kinds) {
+            *total += n;
+        }
+        blocks = bins;
+    }
+    let rows = if blocks.is_empty() { ctbs_y } else { 0 };
+    for cy in 0..rows {
         for cx in 0..ctbs_x {
+            if params.wpp && cx == 0 && cy > 0 {
+                // A row starts with the contexts of the second CTU above, and the slice QP. The
+                // transform skip statistics follow the contexts, so that rows can be coded in
+                // parallel with the same result.
+                (enc.ctx, enc.ts_trials) = synced_ctx.take().unwrap_or((initial_ctx, (0, 0)));
+                enc.last_qp_y = enc.slice_qp;
+            }
             enc.cu_qp_delta_coded = false;
             enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
             blocks.push(enc.log.take());
+            if params.wpp && cx == 1 {
+                synced_ctx = Some((enc.ctx, enc.ts_trials));
+            }
         }
     }
     if let Some(e) = enc.recon.error.take() {
@@ -1098,12 +1151,19 @@ pub(crate) fn encode_kind(
     // so the bins decided without it stay valid. Lossless streams disable SAO in the SPS.
     let bit_depth = planes.bit_depth;
     let chroma = format != ChromaFormat::Monochrome;
-    let write = |sao: &[(CtbSao, SaoParams)]| -> Vec<u8> {
-        let mut ctx = Contexts::new_with_type(enc.slice_qp, enc_init_type);
+    // One substream per row of CTUs with WPP, else one for the slice.
+    let write = |sao: &[(CtbSao, SaoParams)]| -> Vec<Vec<u8>> {
+        let initial = Contexts::new_with_type(enc.slice_qp, enc_init_type);
+        let mut ctx = initial;
+        let mut synced = None;
         let mut coder = ArithmeticEncoder::new();
+        let mut substreams = Vec::new();
         for (i, bins) in blocks.iter().enumerate() {
+            let (cx, cy) = (i as u32 % ctbs_x, i as u32 / ctbs_x);
+            if params.wpp && cx == 0 && cy > 0 {
+                ctx = synced.take().unwrap_or(initial);
+            }
             if !sao.is_empty() {
-                let (cx, cy) = (i as u32 % ctbs_x, i as u32 / ctbs_x);
                 sao::write(
                     &mut coder,
                     &mut ctx,
@@ -1114,10 +1174,18 @@ pub(crate) fn encode_kind(
                 );
             }
             replay(bins, &mut ctx, &mut coder);
+            if params.wpp && cx == 1 {
+                synced = Some(ctx);
+            }
             let last = i + 1 == blocks.len();
             coder.encode_terminate(u8::from(last)); // end_of_slice_segment_flag
+            if params.wpp && !last && cx + 1 == ctbs_x {
+                coder.encode_terminate(1); // end_of_subset_one_bit, then byte_alignment()
+                substreams.push(std::mem::take(&mut coder).finish());
+            }
         }
-        coder.finish()
+        substreams.push(coder.finish());
+        substreams
     };
     // SAO is chosen on the picture as the decoder reconstructs it before SAO: the deblocked
     // reconstruction (its block edges are those of the chosen codings).
@@ -1136,8 +1204,17 @@ pub(crate) fn encode_kind(
             enc.lambda,
         )
     };
-    let mut rbsp = header_rbsp;
-    rbsp.extend_from_slice(&write(&decisions));
+    let substreams = write(&decisions);
+    // Each substream ends with a one bit, and the header too: their emulation prevention bytes
+    // do not depend on what precedes them.
+    let sizes: Vec<u32> = substreams[..substreams.len() - 1]
+        .iter()
+        .map(|s| (s.len() + emulation_prevention_bytes(s)) as u32)
+        .collect();
+    let mut rbsp = make_header(&sizes).0;
+    for substream in &substreams {
+        rbsp.extend_from_slice(substream);
+    }
     // The SAO parameters go to the reconstruction too, so that its filtered picture, the
     // reference of the next picture of a sequence, is the decoder's.
     for (i, (_, params)) in decisions.iter().enumerate() {
@@ -1296,6 +1373,178 @@ struct Snapshot {
     /// In P pictures: the deblocking filter's state of the block (intra and coded flags,
     /// motion), and which of its 4×4 blocks are skipped.
     inter: Option<(FilterState, Vec<bool>, Vec<Motion>)>,
+}
+
+/// What a coded CTU leaves for the next ones: reconstructed samples, coding depth, intra mode
+/// and `QpY` of each 4×4 block, and the deblocking filter's state.
+struct CtuState {
+    samples: [Vec<u16>; 3],
+    grids: Vec<(u8, u8, i8)>,
+    filter: FilterState,
+}
+
+/// What the wavefront threads share: the coded CTUs, their bins, and the contexts and
+/// transform skip statistics each row starts with.
+struct Wavefront {
+    ctus: Vec<Option<std::sync::Arc<CtuState>>>,
+    bins: Vec<Option<Vec<u16>>>,
+    row_ctx: Vec<Option<(Contexts, (u32, u32))>>,
+    kinds: [usize; 4],
+    /// Whether a thread panicked: the others stop waiting for its CTUs.
+    aborted: bool,
+    /// QP of the encoder after the last CTU: the sequential loop leaves its lambda for SAO.
+    last_qp: i32,
+    error: Option<Error>,
+}
+
+/// Codes the CTUs of a still picture row by row on `threads` threads, each with its own encoder
+/// from `new_encoder`: a CTU starts once the CTU above and to its right is coded. Returns the
+/// coded CTUs and their bins in raster order, as the sequential loop would make them, the
+/// counts of coding unit kinds, and the QP after the last CTU.
+#[allow(clippy::type_complexity)] // Private, used once.
+fn wavefront<'a>(
+    new_encoder: impl Fn() -> Encoder<'a> + Sync,
+    (ctbs_x, ctbs_y): (u32, u32),
+    threads: usize,
+) -> Result<
+    (
+        Vec<std::sync::Arc<CtuState>>,
+        Vec<Vec<u16>>,
+        [usize; 4],
+        i32,
+    ),
+    Error,
+> {
+    use std::sync::{Condvar, Mutex};
+    let ctb = 1u32 << LOG2_CTB;
+    let count = (ctbs_x * ctbs_y) as usize;
+    let shared = Mutex::new(Wavefront {
+        ctus: vec![None; count],
+        bins: vec![None; count],
+        row_ctx: vec![None; ctbs_y as usize],
+        kinds: [0; 4],
+        aborted: false,
+        last_qp: 0,
+        error: None,
+    });
+    let ready = Condvar::new();
+    let next_row = std::sync::atomic::AtomicU32::new(0);
+    let lock = || {
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    /// Wakes the other threads when its thread unwinds, so that a panic does not hang them.
+    struct Abort<'s>(&'s Mutex<Wavefront>, &'s Condvar);
+    impl Drop for Abort<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let mut state = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.aborted = true;
+                drop(state);
+                self.1.notify_all();
+            }
+        }
+    }
+    let run = || {
+        let _abort = Abort(&shared, &ready);
+        let mut enc = new_encoder();
+        let initial_ctx = enc.ctx;
+        loop {
+            let cy = next_row.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if cy >= ctbs_y {
+                break;
+            }
+            let mut imported = 0; // CTUs of the row above already imported
+            for cx in 0..ctbs_x {
+                if cy > 0 {
+                    // Wait for the CTU above and to the right, then take the ones above.
+                    let needed = (cx + 2).min(ctbs_x);
+                    let above = ((cy - 1) * ctbs_x) as usize;
+                    let mut state = lock();
+                    while state.error.is_none()
+                        && !state.aborted
+                        && state.ctus[above + needed as usize - 1].is_none()
+                    {
+                        state = ready
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if state.error.is_some() || state.aborted {
+                        return;
+                    }
+                    let ctus: Vec<_> = (imported..needed)
+                        .map(|x| state.ctus[above + x as usize].clone())
+                        .collect();
+                    let row_ctx = state.row_ctx[cy as usize];
+                    drop(state);
+                    for (x, ctu) in (imported..needed).zip(ctus) {
+                        if let Some(ctu) = ctu {
+                            enc.import_ctu(x * ctb, (cy - 1) * ctb, &ctu);
+                        }
+                    }
+                    imported = needed;
+                    if cx == 0 {
+                        (enc.ctx, enc.ts_trials) = row_ctx.unwrap_or((initial_ctx, (0, 0)));
+                    }
+                } else if cx == 0 {
+                    (enc.ctx, enc.ts_trials) = (initial_ctx, (0, 0));
+                }
+                if cx == 0 {
+                    enc.last_qp_y = enc.slice_qp;
+                }
+                enc.cu_qp_delta_coded = false;
+                enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
+                let bins = enc.log.take();
+                let ctu = std::sync::Arc::new(enc.export_ctu(cx * ctb, cy * ctb));
+                let mut state = lock();
+                if let Some(e) = enc.recon.error.take() {
+                    state.error = Some(e.into());
+                }
+                let i = (cy * ctbs_x + cx) as usize;
+                state.ctus[i] = Some(ctu);
+                state.bins[i] = Some(bins);
+                if i + 1 == count {
+                    state.last_qp = enc.qp;
+                }
+                if cx == 1 && cy + 1 < ctbs_y {
+                    state.row_ctx[cy as usize + 1] = Some((enc.ctx, enc.ts_trials));
+                }
+                drop(state);
+                ready.notify_all();
+            }
+        }
+        let mut state = lock();
+        for (total, n) in state.kinds.iter_mut().zip(enc.kinds) {
+            *total += n;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(ctbs_y as usize) {
+            scope.spawn(run);
+        }
+        run();
+    });
+    let state = shared
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = state.error {
+        return Err(e);
+    }
+    let ctus = state
+        .ctus
+        .into_iter()
+        .map(|c| c.expect("every CTU is coded"))
+        .collect();
+    let bins = state
+        .bins
+        .into_iter()
+        .map(|b| b.expect("every CTU is coded"))
+        .collect();
+    Ok((ctus, bins, state.kinds, state.last_qp))
 }
 
 struct Encoder<'a> {
@@ -1725,6 +1974,71 @@ impl<'a> Encoder<'a> {
         if let Some((filter, ..)) = &s.inter {
             self.recon.restore_filter_state(x0, y0, size, size, filter);
         }
+    }
+
+    /// The state of the CTU at (`x0`, `y0`) once coded, for the other wavefront threads and for
+    /// the encoder that filters the picture.
+    fn export_ctu(&self, x0: u32, y0: u32) -> CtuState {
+        let ctb = 1u32 << LOG2_CTB;
+        let (w, h) = (ctb.min(self.width - x0), ctb.min(self.height - y0));
+        let mut samples: [Vec<u16>; 3] = Default::default();
+        let (sx, sy) = (self.csx as u32, self.csy as u32);
+        let n = if self.chroma { 3 } else { 1 };
+        for (c, v) in samples.iter_mut().enumerate().take(n) {
+            let (x, y, cw, ch) = if c == 0 {
+                (x0, y0, w, h)
+            } else {
+                (x0 / sx, y0 / sy, w / sx, h / sy)
+            };
+            let stride = self.recon.frame.widths[c] as usize;
+            for row in y..y + ch {
+                let start = row as usize * stride + x as usize;
+                v.extend_from_slice(&self.recon.frame.planes[c][start..start + cw as usize]);
+            }
+        }
+        let mut grids = Vec::new();
+        for y in (y0..y0 + h).step_by(4) {
+            for x in (x0..x0 + w).step_by(4) {
+                let i = self.grid(x, y);
+                grids.push((self.depth[i], self.modes[i], self.cu_qp_map[i]));
+            }
+        }
+        CtuState {
+            samples,
+            grids,
+            filter: self.recon.save_filter_state(x0, y0, w, h),
+        }
+    }
+
+    /// Writes a CTU coded elsewhere into this encoder's picture, as if coded here.
+    fn import_ctu(&mut self, x0: u32, y0: u32, s: &CtuState) {
+        let ctb = 1u32 << LOG2_CTB;
+        let (w, h) = (ctb.min(self.width - x0), ctb.min(self.height - y0));
+        self.recon.set_reconstructed(x0, y0, w, h, true);
+        let (sx, sy) = (self.csx as u32, self.csy as u32);
+        let n = if self.chroma { 3 } else { 1 };
+        for (c, v) in s.samples.iter().enumerate().take(n) {
+            let (x, y, cw) = if c == 0 {
+                (x0, y0, w)
+            } else {
+                (x0 / sx, y0 / sy, w / sx)
+            };
+            let stride = self.recon.frame.widths[c] as usize;
+            for (row, line) in v.chunks_exact(cw as usize).enumerate() {
+                let start = (y as usize + row) * stride + x as usize;
+                self.recon.frame.planes[c][start..start + line.len()].copy_from_slice(line);
+            }
+        }
+        let mut k = 0;
+        for y in (y0..y0 + h).step_by(4) {
+            for x in (x0..x0 + w).step_by(4) {
+                let i = self.grid(x, y);
+                let (depth, mode, qp) = s.grids[k];
+                (self.depth[i], self.modes[i], self.cu_qp_map[i]) = (depth, mode, qp);
+                k += 1;
+            }
+        }
+        self.recon.import_filter_state(x0, y0, w, h, &s.filter);
     }
 
     /// `ctxInc` of `cu_skip_flag` (§9.3.4.2.2): skipped neighbours on the left and above.
@@ -5695,6 +6009,53 @@ mod tests {
             }
             decoded.extend(dec.flush());
             assert_eq!(decoded.len(), pictures.len());
+        }
+    }
+
+    /// Coding the rows of CTUs on several threads gives the bytes of the sequential encoder,
+    /// whatever the scheduling: in 4:2:0, in monochrome (with a sawtooth like the alpha planes
+    /// of the gate), in a picture one CTU wide, and when the last row and column are partial.
+    #[test]
+    fn wavefront_threads_give_same_stream() {
+        for (w, h, mono) in [
+            (256, 256, true),
+            (320, 200, false),
+            (64, 200, false),
+            (200, 136, true),
+        ] {
+            let (y, cb, cr) = test_picture(w, h, (w + h) as u32);
+            let saw: Vec<u16> = (0..w * h)
+                .map(|i| ((i % w + i / w) as u16 * 3) & 255)
+                .collect();
+            let y16: Vec<u16> = y.iter().map(|&v| u16::from(v)).collect();
+            let (cb16, cr16): (Vec<u16>, Vec<u16>) = (
+                cb.iter().map(|&v| u16::from(v)).collect(),
+                cr.iter().map(|&v| u16::from(v)).collect(),
+            );
+            let planes = Planes16 {
+                y: if mono { &saw } else { &y16 },
+                chroma: (!mono).then_some((&cb16[..], &cr16[..])),
+                bit_depth: 8,
+            };
+            let format = if mono {
+                ChromaFormat::Monochrome
+            } else {
+                ChromaFormat::Chroma420
+            };
+            let options = CodingOptions::new(format, false);
+            let encode = |threads| {
+                let config = EncoderConfig::default().with_qp(30).with_threads(threads);
+                encode_picture16_with(w as u32, h as u32, planes, &options, &config)
+                    .unwrap()
+                    .annex_b()
+            };
+            let one = encode(1);
+            for threads in [2, 4] {
+                assert!(
+                    encode(threads) == one,
+                    "{w}x{h} mono {mono}, {threads} threads"
+                );
+            }
         }
     }
 }
