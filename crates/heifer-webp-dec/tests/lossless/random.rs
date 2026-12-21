@@ -167,8 +167,18 @@ fn prefixed(symbol: usize, random: &mut Random) -> (usize, u32, u32) {
     (value, extra as u32, extra_bits)
 }
 
-/// Writes an entropy-coded image of random content. `greens` limits its literals.
-fn image(random: &mut Random, bits: &mut Bits, width: usize, height: usize, main: bool) {
+/// The kinds of images in a stream.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Holds the parameters of a transform.
+    Sub,
+    Main,
+    /// The main image of an alpha plane: red and blue are zero, and take no bits.
+    Alpha,
+}
+
+/// Writes an entropy-coded image of random content.
+fn image(random: &mut Random, bits: &mut Bits, width: usize, height: usize, kind: Kind) {
     let cache_bits = if random.one_in(2) {
         1 + random.below(11) as u32
     } else {
@@ -181,7 +191,7 @@ fn image(random: &mut Random, bits: &mut Bits, width: usize, height: usize, main
     // A map of groups, all written as literals with an 8-bit code for green alone, or a constant.
     let mut map = vec![0];
     let mut block_bits = 14;
-    if main {
+    if kind != Kind::Sub {
         let mapped = random.one_in(2);
         bits.put(u32::from(mapped), 1);
         if mapped {
@@ -208,11 +218,25 @@ fn image(random: &mut Random, bits: &mut Bits, width: usize, height: usize, main
         }
     }
     let map_width = width.div_ceil(1 << block_bits);
+    let alpha_is_flat = kind == Kind::Alpha && random.one_in(2);
     let green_size = 280 + if cache_bits == 0 { 0 } else { 1 << cache_bits };
     let groups: Vec<[Code; 5]> = (0..=*map.iter().max().unwrap())
         .map(|_| {
             let max = [2, 5, 40, 300][random.below(4)];
+            let mut channel = 0;
+            let flat = kind == Kind::Alpha && alpha_is_flat;
             [green_size, 256, 256, 256, 40].map(|size| {
+                channel += 1;
+                let zero = match channel {
+                    2 | 3 => kind == Kind::Alpha,
+                    4 => flat,
+                    _ => false,
+                };
+                if zero {
+                    let code = Code(vec![(0, 0, 0)]);
+                    code.write(random, bits, size);
+                    return code;
+                }
                 let leaves = 1 + random.below(max);
                 let first = random.below(size.min(256));
                 let code = Code::random(random, size, leaves, first);
@@ -264,7 +288,7 @@ fn image(random: &mut Random, bits: &mut Bits, width: usize, height: usize, main
 }
 
 /// A random stream without its header.
-fn stream(random: &mut Random, width: usize, height: usize) -> Vec<u8> {
+fn stream(random: &mut Random, width: usize, height: usize, main: Kind) -> Vec<u8> {
     let mut bits = Bits::default();
     let mut kinds = [0, 1, 2, 3];
     for i in (1..4).rev() {
@@ -279,7 +303,7 @@ fn stream(random: &mut Random, width: usize, height: usize) -> Vec<u8> {
                 let block = random.below(8);
                 bits.put(block as u32, 3);
                 let [w, h] = [coded_width, height].map(|side| side.div_ceil(4 << block));
-                image(random, &mut bits, w, h, false);
+                image(random, &mut bits, w, h, Kind::Sub);
             }
             2 => {}
             _ => {
@@ -288,7 +312,7 @@ fn stream(random: &mut Random, width: usize, height: usize) -> Vec<u8> {
                     random.below(max)
                 };
                 bits.put(colors as u32 - 1, 8);
-                image(random, &mut bits, colors, 1, false);
+                image(random, &mut bits, colors, 1, Kind::Sub);
                 coded_width = width.div_ceil(match colors {
                     0..=2 => 8,
                     3..=4 => 4,
@@ -299,7 +323,7 @@ fn stream(random: &mut Random, width: usize, height: usize) -> Vec<u8> {
         }
     }
     bits.put(0, 1);
-    image(random, &mut bits, coded_width, height, true);
+    image(random, &mut bits, coded_width, height, main);
     bits.bytes
 }
 
@@ -316,7 +340,7 @@ fn payload(seed: u64) -> Vec<u8> {
     let header = (width - 1) | (height - 1) << 14 | alpha << 28;
     let mut out = vec![0x2F];
     out.extend((header as u32).to_le_bytes());
-    out.extend(stream(&mut random, width, height));
+    out.extend(stream(&mut random, width, height, Kind::Main));
     out
 }
 
@@ -411,25 +435,42 @@ fn sparse_groups_match_dwebp() {
     }
 }
 
-/// `decode_alpha` reads the same streams, without the header, and keeps the green channel.
+/// `decode_alpha` reads the same streams, without the header, and keeps the green channel. It has
+/// a shorter way when the others are zero, which must see the same errors.
 #[test]
 fn alpha_is_the_green_channel() {
-    for seed in 0..100 {
+    let (mut decoded, mut refused) = (0, 0);
+    for seed in 0..1200 {
         let mut random = Random(seed);
         let (width, height) = random_size(&mut random);
-        let stream = stream(&mut random, width, height);
-        let mut payload = vec![0x2F];
-        payload.extend(((width - 1) as u32 | ((height - 1) as u32) << 14).to_le_bytes());
-        payload.extend(&stream);
-        let green: Vec<u8> = decode(&payload, 1 << 20)
-            .unwrap()
-            .rgba
-            .chunks_exact(4)
-            .map(|pixel| pixel[1])
-            .collect();
-        let alpha = decode_alpha(&stream, width as u32, height as u32).unwrap();
-        assert!(alpha == green, "stream {seed}");
+        let kind = [Kind::Alpha, Kind::Alpha, Kind::Main][seed as usize % 3];
+        let valid = stream(&mut random, width, height, kind);
+        for round in 0..6 {
+            let mut stream = valid.clone();
+            match round {
+                0 => {}
+                1 => stream.truncate(stream.len() - random.below(stream.len().min(40))),
+                _ => {
+                    let at = random.below(stream.len());
+                    stream[at] ^= 1 << random.below(8);
+                }
+            }
+            let mut payload = vec![0x2F];
+            payload.extend(((width - 1) as u32 | ((height - 1) as u32) << 14).to_le_bytes());
+            payload.extend(&stream);
+            let green = decode(&payload, 1 << 20).map(|image| {
+                let pixels = image.rgba.chunks_exact(4);
+                pixels.map(|pixel| pixel[1]).collect::<Vec<u8>>()
+            });
+            match green {
+                Ok(_) => decoded += 1,
+                Err(_) => refused += 1,
+            }
+            let alpha = decode_alpha(&stream, width as u32, height as u32);
+            assert!(alpha == green, "stream {seed}, round {round}");
+        }
     }
+    assert!(decoded > 1500 && refused > 1500, "{decoded} {refused}");
 }
 
 /// Streams cut or changed anywhere give pixels or an error, and never panic. `dwebp`, when there
