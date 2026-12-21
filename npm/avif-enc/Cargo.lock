@@ -16,7 +16,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "heifer"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "heifer-av1-dec",
  "heifer-av1-enc",
@@ -27,29 +27,29 @@ dependencies = [
 
 [[package]]
 name = "heifer-av1-dec"
-version = "1.7.0"
+version = "1.8.0"
 
 [[package]]
 name = "heifer-av1-enc"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "heifer-av1-dec",
 ]
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "1.7.0"
+version = "1.8.0"
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "heifer-hevc-dec",
 ]
 
 [[package]]
 name = "heifer-isobmff"
-version = "1.7.0"
+version = "1.8.0"
 
 [[package]]
 name = "heifer-npm-avif"
