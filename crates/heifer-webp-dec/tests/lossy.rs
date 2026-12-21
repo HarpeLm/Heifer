@@ -47,7 +47,13 @@ fn decode(payload: &[u8]) -> YuvImage {
         let other = vp8::decode_with_threads(payload, MAX_PIXELS, threads).unwrap();
         assert!(image == other, "{threads} threads change the picture");
     }
-    assert!(image.to_rgba_with_threads(1) == image.to_rgba_with_threads(5));
+    let rgba = image.to_rgba_with_threads(1);
+    assert!(rgba == image.to_rgba_with_threads(5));
+    for threads in [1, 2, 5] {
+        let direct = vp8::decode_rgba_with_threads(payload, MAX_PIXELS, threads).unwrap();
+        assert_eq!((direct.width, direct.height), (image.width, image.height));
+        assert!(direct.rgba == rgba, "RGBA on {threads} threads");
+    }
     image
 }
 
@@ -180,9 +186,12 @@ fn malformed_streams_do_not_panic() {
                     }
                 }
             }
-            if let Ok(image) = vp8::decode_with_threads(&bad, MAX_PIXELS, threads) {
-                image.to_rgba();
-            }
+            let planes = vp8::decode_with_threads(&bad, MAX_PIXELS, threads);
+            let direct = vp8::decode_rgba_with_threads(&bad, MAX_PIXELS, threads);
+            assert_eq!(
+                planes.map(|image| image.to_rgba()),
+                direct.map(|image| image.rgba)
+            );
         }
     }
 }
