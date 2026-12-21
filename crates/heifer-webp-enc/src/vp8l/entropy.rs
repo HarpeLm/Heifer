@@ -13,16 +13,56 @@ pub(super) fn log2(x: f32) -> f32 {
     exponent as f32 + 0.5 + series
 }
 
-/// Bits taken by symbols with these counts under an ideal code.
-pub(super) fn entropy(counts: &[u32]) -> f32 {
+/// Bits taken by symbols with these counts under a good prefix code.
+///
+/// This is the entropy, except that no symbol takes less than one bit: when one makes more than
+/// half of the total, it takes one bit, and so does telling the others from it.
+pub(super) fn coded_bits(counts: &[u32]) -> f32 {
     let mut total = 0;
     let mut sum = 0.0;
+    let mut top = 0;
     for &n in counts {
         total += n;
+        top = top.max(n);
         // Zero counts give 0 * log2(1).
-        sum += n as f32 * log2(n.max(1) as f32);
+        sum += n_log_n(n);
     }
-    total as f32 * log2(total.max(1) as f32) - sum
+    let mut bits = 0.0;
+    if 2 * top > total && top < total {
+        bits = total as f32;
+        total -= top;
+        sum -= n_log_n(top);
+    }
+    bits + n_log_n(total) - sum
+}
+
+#[inline]
+pub(super) fn n_log_n(n: u32) -> f32 {
+    n as f32 * log2(n.max(1) as f32)
+}
+
+/// Bits that each symbol takes under a good prefix code, given to `cost` in order. `unseen` is
+/// added for the symbols that do not occur.
+pub(super) fn symbol_bits(counts: &[u32], unseen: f32, mut cost: impl FnMut(f32)) {
+    let total: u32 = counts.iter().sum();
+    let top = counts.iter().copied().max().unwrap_or(0);
+    let whole = log2(total.max(1) as f32);
+    // As in `coded_bits`.
+    let skewed = 2 * top > total && top < total;
+    let rest = if skewed {
+        1.0 + log2((total - top) as f32)
+    } else {
+        whole
+    };
+    for &n in counts {
+        cost(if n == 0 {
+            whole + unseen
+        } else if skewed && n == top {
+            1.0
+        } else {
+            rest - log2(n as f32)
+        });
+    }
 }
 
 #[cfg(test)]
