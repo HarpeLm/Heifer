@@ -1,0 +1,18 @@
+[package]
+name = "heifer-core"
+description = "Types shared by the Heifer image codecs: RGBA images, samples, decode cancellation and progress — no dependencies, no unsafe code"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/heifer-core"
+keywords = ["image", "rgba", "heic", "avif"]
+categories = ["multimedia::images"]
+
+[dependencies]
+
+[lints]
+workspace = true
