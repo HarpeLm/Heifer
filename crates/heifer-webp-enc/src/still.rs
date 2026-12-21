@@ -1,0 +1,289 @@
+//! Files with one image.
+
+use std::borrow::Cow;
+
+use crate::vp8l::MAX_SIZE;
+use crate::{Error, SpeedPreset, alpha, riff, vp8, vp8l};
+
+/// Settings of [`encode`] and of [`AnimationEncoder`](crate::AnimationEncoder).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Config<'a> {
+    /// Whether to keep the pixels exactly, with the VP8L format, instead of lossy VP8.
+    pub lossless: bool,
+    /// Quality from 0 (smallest files) to 100, on the scale of libwebp's `cwebp`. Ignored when
+    /// `lossless` is set. Alpha is always kept exactly.
+    pub quality: f32,
+    /// Speed and compression trade-off.
+    pub speed: SpeedPreset,
+    /// Number of threads (`0` = one per core; always one on WASM). The output does not depend on
+    /// it.
+    pub threads: usize,
+    /// ICC colour profile to store.
+    pub icc: Option<&'a [u8]>,
+    /// Exif metadata to store: a TIFF structure, without the `Exif\0\0` prefix of JPEG.
+    pub exif: Option<&'a [u8]>,
+    /// XMP metadata to store.
+    pub xmp: Option<&'a [u8]>,
+}
+
+impl Default for Config<'_> {
+    fn default() -> Self {
+        Self {
+            lossless: false,
+            quality: 75.0,
+            speed: SpeedPreset::Medium,
+            threads: 0,
+            icc: None,
+            exif: None,
+            xmp: None,
+        }
+    }
+}
+
+impl<'a> Config<'a> {
+    /// Sets [`lossless`](Self::lossless).
+    #[must_use]
+    pub const fn with_lossless(mut self, lossless: bool) -> Self {
+        self.lossless = lossless;
+        self
+    }
+
+    /// Sets [`quality`](Self::quality).
+    #[must_use]
+    pub const fn with_quality(mut self, quality: f32) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    /// Sets [`speed`](Self::speed).
+    #[must_use]
+    pub const fn with_speed(mut self, speed: SpeedPreset) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// Sets [`threads`](Self::threads).
+    #[must_use]
+    pub const fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    /// Sets [`icc`](Self::icc).
+    #[must_use]
+    pub const fn with_icc(mut self, icc: Option<&'a [u8]>) -> Self {
+        self.icc = icc;
+        self
+    }
+
+    /// Sets [`exif`](Self::exif).
+    #[must_use]
+    pub const fn with_exif(mut self, exif: Option<&'a [u8]>) -> Self {
+        self.exif = exif;
+        self
+    }
+
+    /// Sets [`xmp`](Self::xmp).
+    #[must_use]
+    pub const fn with_xmp(mut self, xmp: Option<&'a [u8]>) -> Self {
+        self.xmp = xmp;
+        self
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !self.lossless && !(0.0..=100.0).contains(&self.quality) {
+            return Err(Error::InvalidInput("the quality is not within 0 to 100"));
+        }
+        Ok(())
+    }
+}
+
+/// Encodes an RGBA picture as a WebP file.
+///
+/// Lossy files keep alpha exactly, but not the colours of fully transparent pixels. Lossless files
+/// keep everything.
+pub fn encode(width: u32, height: u32, rgba: &[u8], config: &Config<'_>) -> Result<Vec<u8>, Error> {
+    check_size(width, height)?;
+    if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        return Err(Error::InvalidInput("the pixels do not match the size"));
+    }
+    config.check()?;
+    let image = Image::encode(width, height, rgba, config)?;
+    let metadata = [config.icc, config.exif, config.xmp];
+    if image.alpha.is_none() && metadata == [None; 3] {
+        return riff::file(&image.chunks());
+    }
+    let flags = if has_alpha(rgba) { riff::HAS_ALPHA } else { 0 };
+    riff::extended(width, height, flags, metadata, &image.chunks())
+}
+
+pub(crate) fn check_size(width: u32, height: u32) -> Result<(), Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidInput("the picture is empty"));
+    }
+    if width > MAX_SIZE || height > MAX_SIZE {
+        return Err(Error::Unsupported(
+            "WebP pictures over 16383 pixels wide or high",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|px| px[3] != 255)
+}
+
+/// The compressed pixels of a file or of a frame.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Image {
+    /// Payload of the `ALPH` chunk, for lossy images with transparent pixels.
+    pub alpha: Option<Vec<u8>>,
+    pub lossless: bool,
+    pub data: Vec<u8>,
+}
+
+impl Image {
+    /// Encodes pixels of a valid size.
+    pub fn encode(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        config: &Config<'_>,
+    ) -> Result<Self, Error> {
+        let Config { speed, threads, .. } = *config;
+        if config.lossless {
+            return Ok(Self {
+                alpha: None,
+                lossless: true,
+                data: vp8l::encode(width, height, rgba, speed, threads)?,
+            });
+        }
+        let lossy = vp8::Config::default()
+            .with_quality(config.quality)
+            .with_speed(speed)
+            .with_threads(threads);
+        let alpha = if has_alpha(rgba) {
+            let plane: Vec<u8> = rgba.chunks_exact(4).map(|px| px[3]).collect();
+            Some(alpha::encode(width, height, &plane, speed, threads)?)
+        } else {
+            None
+        };
+        let visible = fill_hidden(width as usize, rgba);
+        Ok(Self {
+            alpha,
+            lossless: false,
+            data: vp8::encode(width, height, &visible, &lossy)?,
+        })
+    }
+
+    /// Bytes of the chunks.
+    pub fn len(&self) -> usize {
+        let chunk = |data: &[u8]| 8 + data.len().next_multiple_of(2);
+        chunk(&self.data) + self.alpha.as_deref().map_or(0, chunk)
+    }
+
+    /// The chunks, in the order of the file.
+    pub fn chunks(&self) -> Vec<riff::Chunk<'_>> {
+        let alpha = self.alpha.iter().map(|data| (*b"ALPH", &data[..]));
+        let fourcc = if self.lossless { *b"VP8L" } else { *b"VP8 " };
+        alpha.chain([(fourcc, &self.data[..])]).collect()
+    }
+}
+
+/// Side of a macroblock.
+const MB: usize = 16;
+
+/// Replaces the colours of fully transparent pixels by some that take few bits in a VP8 image: the
+/// mean of the visible ones around, or in macroblocks without any what VP8 is likely to predict.
+fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
+    const BLOCK: usize = 8;
+    if rgba.chunks_exact(4).all(|px| px[3] != 0) {
+        return rgba.into();
+    }
+    let height = rgba.len() / (width * 4);
+    let mut out = rgba.to_vec();
+    for y in (0..height).step_by(MB) {
+        for x in (0..width).step_by(MB) {
+            let mb = Area::new(x, y, MB, width, height);
+            let hidden = mb
+                .pixels()
+                .filter(|&(x, y)| rgba[(y * width + x) * 4 + 3] == 0);
+            if hidden.count() == 0 {
+                continue;
+            }
+            let visible = |px: &[u8]| px[3] != 0;
+            let Some(colour) = mean(rgba, width, mb.pixels(), visible) else {
+                let above = (mb.x..mb.right).filter(|_| y > 0).map(|x| (x, y - 1));
+                let left = (mb.y..mb.bottom).filter(|_| x > 0).map(|y| (x - 1, y));
+                // VP8 starts from the middle of the range.
+                let colour = mean(&out, width, above.chain(left), |_| true).unwrap_or([130; 3]);
+                mb.fill(&mut out, width, colour);
+                continue;
+            };
+            for y in (mb.y..mb.bottom).step_by(BLOCK) {
+                for x in (mb.x..mb.right).step_by(BLOCK) {
+                    let block = Area::new(x, y, BLOCK, width, height);
+                    let near = mean(rgba, width, block.pixels(), visible);
+                    block.fill(&mut out, width, near.unwrap_or(colour));
+                }
+            }
+        }
+    }
+    out.into()
+}
+
+/// A square block, cut to the picture.
+struct Area {
+    x: usize,
+    y: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl Area {
+    fn new(x: usize, y: usize, side: usize, width: usize, height: usize) -> Self {
+        Self {
+            x,
+            y,
+            right: (x + side).min(width),
+            bottom: (y + side).min(height),
+        }
+    }
+
+    fn pixels(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let columns = self.x..self.right;
+        (self.y..self.bottom).flat_map(move |y| columns.clone().map(move |x| (x, y)))
+    }
+
+    /// Gives `colour` to the fully transparent pixels.
+    fn fill(&self, rgba: &mut [u8], width: usize, colour: [u8; 3]) {
+        for (x, y) in self.pixels() {
+            let px = &mut rgba[(y * width + x) * 4..][..4];
+            if px[3] == 0 {
+                px[..3].copy_from_slice(&colour);
+            }
+        }
+    }
+}
+
+/// Mean colour of the pixels that `keep` accepts, or none when there are none.
+fn mean(
+    rgba: &[u8],
+    width: usize,
+    pixels: impl Iterator<Item = (usize, usize)>,
+    keep: impl Fn(&[u8]) -> bool,
+) -> Option<[u8; 3]> {
+    let mut sum = [0u32; 3];
+    let mut count = 0;
+    for (x, y) in pixels {
+        let px = &rgba[(y * width + x) * 4..][..4];
+        if keep(px) {
+            sum.iter_mut()
+                .zip(px)
+                .for_each(|(s, &v)| *s += u32::from(v));
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum.map(|s| ((s + count / 2) / count) as u8))
+}
