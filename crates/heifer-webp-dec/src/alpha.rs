@@ -33,42 +33,23 @@ fn unfilter(filter: u8, plane: &mut [u8], width: usize) {
     if filter == 0 || plane.is_empty() {
         return;
     }
-    add_left(&mut plane[..width]);
+    vp8l::add_left(0, &mut plane[..width]);
     for start in (width..plane.len()).step_by(width) {
         let (above, row) = plane[start - width..].split_at_mut(width);
         let row = &mut row[..width];
-        match filter {
-            1 => {
-                row[0] = row[0].wrapping_add(above[0]);
-                add_left(row);
+        if filter == 2 {
+            for (pixel, above) in row.iter_mut().zip(above) {
+                *pixel = pixel.wrapping_add(*above);
             }
-            2 => {
-                for (pixel, above) in row.iter_mut().zip(above) {
-                    *pixel = pixel.wrapping_add(*above);
-                }
-            }
-            _ => add_gradient(above, row),
+            continue;
         }
-    }
-}
-
-/// Adds to each pixel the one on its left.
-fn add_left(row: &mut [u8]) {
-    let mut left = 0u8;
-    for pixel in row {
-        left = left.wrapping_add(*pixel);
-        *pixel = left;
-    }
-}
-
-/// Adds to each pixel `left + top - top_left`, clamped.
-fn add_gradient(above: &[u8], row: &mut [u8]) {
-    let mut left = row[0].wrapping_add(above[0]);
-    row[0] = left;
-    for (pixel, above) in row[1..].iter_mut().zip(above.windows(2)) {
-        let gradient = i16::from(left) + i16::from(above[1]) - i16::from(above[0]);
-        left = pixel.wrapping_add(gradient.clamp(0, 255) as u8);
-        *pixel = left;
+        row[0] = row[0].wrapping_add(above[0]);
+        let left = row[0];
+        if filter == 1 {
+            vp8l::add_left(left, &mut row[1..]);
+        } else {
+            vp8l::add_gradient(left, above, &mut row[1..]);
+        }
     }
 }
 
