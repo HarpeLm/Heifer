@@ -25,7 +25,7 @@ fn scale(range: u64, prob: u8) -> u64 {
     if cfg!(target_pointer_width = "64") {
         ((u128::from(range - UNIT) * u128::from(prob)) >> 64) as u64
     } else {
-        ((range - UNIT) >> 56) * u64::from(prob) >> 8
+        (((range - UNIT) >> 56) * u64::from(prob)) >> 8
     }
 }
 
