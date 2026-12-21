@@ -170,7 +170,7 @@ fn animation() {
 fn wrong_sizes() {
     let image = chunk(b"VP8L", &lossless(5, 6, false));
     // A missing pad byte, and a RIFF size that is too large, do no harm.
-    let mut bytes = riff(&[image.clone()]);
+    let mut bytes = riff(std::slice::from_ref(&image));
     bytes.pop();
     assert!(WebpFile::parse(&bytes).is_ok());
     bytes[4..8].fill(0xFF);
@@ -178,7 +178,7 @@ fn wrong_sizes() {
     // A chunk that ends after the file or after the RIFF chunk does.
     bytes[16] += 1;
     assert_eq!(WebpFile::parse(&bytes), Err(Error::UnexpectedEof));
-    let mut bytes = riff(&[image.clone()]);
+    let mut bytes = riff(std::slice::from_ref(&image));
     bytes[4] -= 2;
     assert_eq!(WebpFile::parse(&bytes), Err(Error::UnexpectedEof));
     bytes[4] = 3;
