@@ -37,40 +37,58 @@ const NEIGHBOURS: [(i8, i8); 120] = [
     (8, 7),
 ];
 
-/// Entry of the table indexed by the bits that start a pixel: a 32-bit value, the bits to consume
-/// from bit 32, and what the value is from bit 40.
+/// Entry of the table indexed by the bits that start a pixel: the bits to consume in the first
+/// byte, where a shift needs no masking, what the value is in the second, and a 32-bit value in
+/// the upper half.
 #[derive(Clone, Copy)]
 struct Start(u64);
 
 impl Start {
     /// A whole pixel: every channel fitted in the index.
     const PIXEL: u64 = 0;
+    /// A colour cache index.
+    const CACHED: u64 = 1;
     /// The green channel of a literal, in its place in the pixel.
-    const GREEN: u64 = 1;
-    /// A length or colour cache symbol.
-    const SYMBOL: u64 = 2;
+    const GREEN: u64 = 2;
+    /// A length symbol.
+    const LENGTH: u64 = 3;
     /// Nothing: the green code is longer than the index.
-    const LONG: u64 = 3;
+    const LONG: u64 = 4;
 
     fn new(kind: u64, value: u32, length: u32) -> Self {
-        Self(kind << 40 | u64::from(length) << 32 | u64::from(value))
+        Self(u64::from(value) << 32 | kind << 8 | u64::from(length))
+    }
+
+    /// The meaning of a symbol of the green code.
+    #[inline(always)]
+    fn symbol(symbol: u32, length: u32) -> Self {
+        if symbol < LITERALS {
+            Self::new(Self::GREEN, symbol << 8, length)
+        } else if symbol < LITERALS + LENGTHS {
+            Self::new(Self::LENGTH, symbol - LITERALS, length)
+        } else {
+            Self::new(Self::CACHED, symbol - LITERALS - LENGTHS, length)
+        }
     }
 
     #[inline(always)]
     fn kind(self) -> u64 {
-        self.0 >> 40
+        self.0 >> 8 & 0xFF
     }
 
     #[inline(always)]
     fn value(self) -> u32 {
-        self.0 as u32
+        (self.0 >> 32) as u32
     }
 
     #[inline(always)]
     fn length(self) -> u32 {
-        (self.0 >> 32) as u32 & 0xFF
+        self.0 as u32 & 0x3F
     }
 }
+
+/// Most index bits of a table of `Start` entries.
+const MAX_START_BITS: u32 = 10;
 
 /// In a red-and-blue entry, where green would be: the bits to consume, or this when both codes do
 /// not fit in the index.
@@ -109,7 +127,7 @@ impl Codes {
         // when few pixels use them.
         let budget = pixels.max(1).ilog2().saturating_sub(3);
         let rest_bits = red.longest() + blue.longest() + alpha.longest();
-        let start_bits = (green.longest() + rest_bits).min(budget.clamp(7, 11));
+        let start_bits = (green.longest() + rest_bits).min(budget.clamp(7, MAX_START_BITS));
         let green = green.build(start_bits, &mut self.entries);
         let red_table = red.build(8, &mut self.entries);
         let blue_table = blue.build(8, &mut self.entries);
@@ -127,16 +145,14 @@ impl Codes {
         let alphas = alpha_table.entries(&self.entries);
         self.starts.extend((0..1u64 << start_bits).map(|index| {
             let entry = greens[index as usize & ((1 << green.root_bits) - 1)];
-            let mut length = entry.length();
-            let value = entry.value();
             if entry.is_long() {
                 return Start::new(Start::LONG, 0, 0);
             }
-            if value >= LITERALS {
-                return Start::new(Start::SYMBOL, value, length);
+            let start = Start::symbol(entry.value(), entry.length());
+            if start.kind() != Start::GREEN {
+                return start;
             }
-            let green_only = Start::new(Start::GREEN, value << 8, length);
-            let mut pixel = value << 8;
+            let (mut pixel, mut length) = (start.value(), start.length());
             for (table, entries, shift) in [
                 (red_table, reds, 0),
                 (blue_table, blues, 16),
@@ -145,7 +161,7 @@ impl Codes {
                 let entry = lookup(entries, table.root_bits, index >> length);
                 length += entry.length();
                 if length > start_bits {
-                    return green_only;
+                    return start;
                 }
                 pixel |= entry.value() << shift;
             }
@@ -284,7 +300,7 @@ fn read_codes(
     // shortcut: files whose tables would need more memory than this are refused. Only thousands of
     // groups with full codes for a few pixels each do; decode such groups without tables if a real
     // file ever does.
-    let max_bytes = (64 << 20) + pixels.saturating_mul(16);
+    let max_bytes = pixels.saturating_mul(16).saturating_add(64 << 20);
 
     let mut codes = Codes::default();
     let mut lengths = Box::new(std::array::from_fn(|_| CodeLengths::new()));
@@ -363,7 +379,6 @@ fn read_pixels<const CACHED: bool>(
         let starts = &codes.starts[group.start.start..][..group.start.len];
         let pairs = &codes.pairs[group.pair.start..][..group.pair.len];
         let start_mask = starts.len() - 1;
-        let pair_mask = pairs.len() - 1;
 
         if start_mask == 0 && starts[0].kind() == Start::PIXEL {
             // The codes take no bits: every pixel is the same.
@@ -378,57 +393,54 @@ fn read_pixels<const CACHED: bool>(
 
         while position < end {
             reader.refill();
-            let start = starts[reader.peek() as usize & start_mask];
-            reader.consume(start.length());
-            let mut value = start.value();
-            if start.kind() != Start::PIXEL {
-                let mut literal = start.kind() == Start::GREEN;
-                if start.kind() == Start::LONG {
-                    let entry = lookup(
-                        group.green.entries(&codes.entries),
-                        group.green.root_bits,
-                        reader.peek(),
-                    );
-                    reader.consume(entry.length());
-                    value = entry.value();
-                    if value < LITERALS {
-                        literal = true;
-                        value <<= 8;
+            let mut start;
+            // The codes resolved by one lookup fit several times in the bits of one refill.
+            let mut left = 56 / MAX_START_BITS;
+            loop {
+                start = starts[reader.peek() as usize & start_mask];
+                reader.consume(start.length());
+                if start.kind() == Start::PIXEL {
+                    let pixel = start.value().to_le_bytes();
+                    pixels[position] = pixel;
+                    if CACHED {
+                        cache[cache_slot(pixel, cache_bits)] = pixel;
+                    }
+                } else if CACHED && start.kind() == Start::CACHED {
+                    pixels[position] = read_cache(&mut cache, start.value());
+                } else {
+                    break;
+                }
+                position += 1;
+                left -= 1;
+                if left == 0 || position == end {
+                    break;
+                }
+            }
+            if matches!(start.kind(), Start::PIXEL | Start::CACHED) {
+                continue;
+            }
+
+            reader.refill();
+            if start.kind() == Start::LONG {
+                let entry = lookup(
+                    group.green.entries(&codes.entries),
+                    group.green.root_bits,
+                    reader.peek(),
+                );
+                reader.consume(entry.length());
+                start = Start::symbol(entry.value(), 0);
+            }
+            match start.kind() {
+                Start::GREEN => {
+                    let pixel = read_rest(&mut reader, codes, group, pairs, start.value());
+                    pixels[position] = pixel;
+                    position += 1;
+                    if CACHED {
+                        cache[cache_slot(pixel, cache_bits)] = pixel;
                     }
                 }
-                if literal {
-                    let pair = pairs[reader.peek() as usize & pair_mask];
-                    let length = pair >> 8 & 0xFF;
-                    if length != NO_PAIR {
-                        reader.consume(length);
-                        value |= pair & 0xFFFF_00FF;
-                    } else {
-                        let [red, blue] = [group.red, group.blue].map(|table| {
-                            let entry = lookup(
-                                table.entries(&codes.entries),
-                                table.root_bits,
-                                reader.peek(),
-                            );
-                            reader.consume(entry.length());
-                            entry.value()
-                        });
-                        value |= blue << 16 | red;
-                        if group.alpha.len == 1 {
-                            value |= codes.entries[group.alpha.start].value() << 24;
-                        }
-                    }
-                    if group.alpha.len > 1 {
-                        reader.refill();
-                        let entry = lookup(
-                            group.alpha.entries(&codes.entries),
-                            group.alpha.root_bits,
-                            reader.peek(),
-                        );
-                        reader.consume(entry.length());
-                        value |= entry.value() << 24;
-                    }
-                } else if value < LITERALS + LENGTHS {
-                    let length = read_prefixed(&mut reader, value - LITERALS);
+                Start::LENGTH => {
+                    let length = read_prefixed(&mut reader, start.value());
                     reader.refill();
                     let entry = lookup(
                         group.distance.entries(&codes.entries),
@@ -449,29 +461,98 @@ fn read_pixels<const CACHED: bool>(
                     copy(pixels, position, distance, length);
                     position += length;
                     if CACHED {
-                        // Earlier repeats of an overlapping copy would leave the same cache.
-                        for &pixel in &pixels[position - length.min(distance)..position] {
-                            cache[cache_slot(pixel, cache_bits)] = pixel;
-                        }
+                        cache_copy(
+                            &mut cache,
+                            cache_bits,
+                            &pixels[..position],
+                            distance,
+                            length,
+                        );
                     }
-                    continue;
-                } else {
-                    // Only a cached image has symbols this large.
-                    let slot = (value - LITERALS - LENGTHS) as usize & 0x7FF;
-                    value = u32::from_le_bytes(cache[slot]);
                 }
-            }
-            let pixel = value.to_le_bytes();
-            pixels[position] = pixel;
-            position += 1;
-            if CACHED {
-                cache[cache_slot(pixel, cache_bits)] = pixel;
+                _ => {
+                    pixels[position] = read_cache(&mut cache, start.value());
+                    position += 1;
+                }
             }
         }
     }
     reader.check()?;
     *source = reader;
     Ok(())
+}
+
+/// The pixel in a slot of the colour cache. A pixel already is in its own slot, so there is no need
+/// to insert it again, except for the zero of a slot never written.
+#[inline(always)]
+fn read_cache(cache: &mut [Pixel; 1 << 11], slot: u32) -> Pixel {
+    let pixel = cache[slot as usize & 0x7FF];
+    if slot != 0 && pixel == [0; 4] {
+        cache[0] = pixel;
+    }
+    pixel
+}
+
+/// Inserts the last `length` pixels, which were copied from `distance` pixels before.
+#[inline(always)]
+fn cache_copy(
+    cache: &mut [Pixel; 1 << 11],
+    bits: u32,
+    pixels: &[Pixel],
+    distance: usize,
+    length: usize,
+) {
+    const BLOCK: usize = 8;
+    // Earlier repeats of an overlapping copy would leave the same cache.
+    let mut last = pixels.len() - length.min(distance) - 1;
+    cache[cache_slot(pixels[last], bits)] = pixels[last];
+    while last + 1 < pixels.len() {
+        let block = &pixels[last..(last + 1 + BLOCK).min(pixels.len())];
+        // Flat areas are common, and need no insertion after their first pixel.
+        if block.len() <= BLOCK || block[1..] != block[..BLOCK] {
+            for &pixel in &block[1..] {
+                cache[cache_slot(pixel, bits)] = pixel;
+            }
+        }
+        last += BLOCK;
+    }
+}
+
+/// Reads the red, blue and alpha channels after a green one. Needs a full refill before.
+#[inline(always)]
+fn read_rest(
+    reader: &mut BitReader,
+    codes: &Codes,
+    group: &Group,
+    pairs: &[u32],
+    green: u32,
+) -> Pixel {
+    let channel = |reader: &mut BitReader, table: Table| {
+        let entry = lookup(
+            table.entries(&codes.entries),
+            table.root_bits,
+            reader.peek(),
+        );
+        reader.consume(entry.length());
+        entry.value()
+    };
+    let mut pixel = green;
+    let pair = pairs[reader.peek() as usize & (pairs.len() - 1)];
+    let length = pair >> 8 & 0xFF;
+    if length != NO_PAIR {
+        reader.consume(length);
+        pixel |= pair & 0xFFFF_00FF;
+        if group.alpha.len > 1 {
+            reader.refill();
+            pixel |= channel(reader, group.alpha) << 24;
+        }
+    } else {
+        pixel |= channel(reader, group.red);
+        pixel |= channel(reader, group.blue) << 16;
+        reader.refill();
+        pixel |= channel(reader, group.alpha) << 24;
+    }
+    pixel.to_le_bytes()
 }
 
 /// Copies `length` pixels to `position` from `distance` pixels before. May overwrite up to
@@ -518,6 +599,39 @@ mod tests {
         expected.extend((1..=7).flat_map(|dy| (-7..=8).map(move |dx| (dx, dy))));
         expected.sort_unstable();
         assert_eq!(seen, expected);
+    }
+
+    /// The shortcuts of `cache_copy` leave the same cache as inserting every pixel.
+    #[test]
+    fn copies_update_the_cache() {
+        let mut state = 1u32;
+        let mut random = |limit: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % limit
+        };
+        for _ in 0..20_000 {
+            let bits = 1 + random(4);
+            let distance = 1 + random(24) as usize;
+            let length = 1 + random(60) as usize;
+            // Few colours, in runs, so that they replace each other in the cache.
+            let mut pixels: Vec<Pixel> = Vec::new();
+            while pixels.len() < 30 {
+                let color = [random(6) as u8, 0, 0, 255];
+                pixels.extend(vec![color; 1 + random(12) as usize]);
+            }
+            let mut expected = [[0; 4]; 1 << 11];
+            for &pixel in &pixels {
+                expected[cache_slot(pixel, bits)] = pixel;
+            }
+            let mut cache = expected;
+            for _ in 0..length {
+                let pixel = pixels[pixels.len() - distance];
+                pixels.push(pixel);
+                expected[cache_slot(pixel, bits)] = pixel;
+            }
+            cache_copy(&mut cache, bits, &pixels, distance, length);
+            assert_eq!(cache, expected);
+        }
     }
 
     #[test]
