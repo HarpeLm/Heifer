@@ -347,6 +347,70 @@ fn random_streams_keep_their_pixels() {
     assert_eq!(hash, 0x751d_4db6_af44_72b3, "{hash:#x}");
 }
 
+/// A stream whose blocks use the first and the last of `last + 1` groups. The others hold no more
+/// than one symbol per code.
+fn sparse_groups(last: u32) -> Vec<u8> {
+    let mut bits = Bits::default();
+    let single = |bits: &mut Bits, symbol: u32| {
+        bits.put(0b101, 3);
+        bits.put(symbol, 8);
+    };
+    let pair = |bits: &mut Bits, symbol: u32| {
+        bits.put(0b111, 3);
+        bits.put(0, 8);
+        bits.put(symbol, 8);
+    };
+    // An 8x8 image without transform or colour cache, in blocks of 4x4.
+    let header = 7 | 7 << 14;
+    bits.put(0x2F, 8);
+    bits.put(header, 32);
+    bits.put(0b100, 3);
+    bits.put(0, 3);
+    // The four groups: 0, last, last, 0, whose green and red bits are equal.
+    bits.put(0, 1);
+    pair(&mut bits, last & 0xFF);
+    pair(&mut bits, last >> 8);
+    for _ in 0..3 {
+        single(&mut bits, 0);
+    }
+    bits.put(0b00_11_11_00, 8);
+    for group in 0..=last {
+        let symbol = group % 251;
+        if group == last {
+            pair(&mut bits, 200);
+        } else {
+            single(&mut bits, symbol);
+        }
+        for channel in 1..4 {
+            single(&mut bits, symbol / channel);
+        }
+        single(&mut bits, 0);
+    }
+    // One bit for each pixel of the last group.
+    bits.put(0x9D3A_57C6, 32);
+    bits.bytes
+}
+
+/// Group numbers take 16 bits, and tables are only built for the groups in use.
+#[test]
+fn sparse_groups_match_dwebp() {
+    let dir = temp_dir("sparse_groups");
+    let compare = has_tool("dwebp");
+    for last in [0x0101, 0x01FF, 0x1203, 0xFFFF] {
+        let payload = sparse_groups(last);
+        let ours = decode(&payload, 64).unwrap().rgba;
+        // The first block uses group 0, all zeros; the second has the red of the last group.
+        assert_eq!(ours[..4], [0; 4]);
+        assert_eq!(u32::from(ours[16]), last % 251);
+        if compare {
+            assert!(
+                Some(ours) == dwebp(&dir, &riff(b"VP8L", &payload)),
+                "{last}"
+            );
+        }
+    }
+}
+
 /// `decode_alpha` reads the same streams, without the header, and keeps the green channel.
 #[test]
 fn alpha_is_the_green_channel() {
