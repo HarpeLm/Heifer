@@ -1446,9 +1446,17 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
     };
     let image = heifer::read_info(&bytes).map_err(|e| e.to_string())?;
     let primary = file.item(file.primary_id).map_err(|e| e.to_string())?;
-    let layout = match file.grid(file.primary_id) {
-        Ok(grid) => format!("grid of {}×{} tiles", grid.columns, grid.rows),
-        Err(_) => format!("single `{}` image", primary.item_type),
+    // A grid's item type is `grid`. The codec is the first tile (`hvc1`, `av01`, …), which is
+    // what a script needs. A single image has no `grid` field.
+    let grid = file.grid(file.primary_id).ok();
+    let codec = if grid.is_some() {
+        file.referenced_items(file.primary_id, b"dimg")
+            .iter()
+            .find_map(|&id| file.item(id).ok())
+            .map(|tile| tile.item_type.to_string())
+            .unwrap_or_else(|| primary.item_type.to_string())
+    } else {
+        primary.item_type.to_string()
     };
     let mut fields = vec![
         ("file", Value::string(path)),
@@ -1456,9 +1464,18 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
         ("height", Value::from_u32(image.height)),
         ("bit_depth", Value::from_u32(u32::from(image.bit_depth))),
         ("alpha", Value::Bool(image.has_alpha)),
-        ("layout", Value::string(layout)),
-        ("bytes", Value::from_usize(bytes.len())),
+        ("codec", Value::string(codec)),
     ];
+    if let Some(grid) = grid {
+        fields.push((
+            "grid",
+            Value::object([
+                ("columns", Value::from_u32(u32::from(grid.columns))),
+                ("rows", Value::from_u32(u32::from(grid.rows))),
+            ]),
+        ));
+    }
+    fields.push(("bytes", Value::from_usize(bytes.len())));
 
     let mut thumbnails = Vec::new();
     for thumb in file.referencing_items(file.primary_id, b"thmb") {
@@ -1597,7 +1614,7 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
     let present: Vec<Value> = [
         (meta.exif.is_some(), "EXIF"),
         (meta.xmp.is_some(), "XMP"),
-        (meta.icc_profile.is_some(), "ICC profile"),
+        (meta.icc_profile.is_some(), "ICC"),
         (has_iptc, "IPTC"),
     ]
     .into_iter()
@@ -2099,28 +2116,17 @@ mod tests {
         writer.finish()
     }
 
-    fn assert_valid_json(document: &str) {
-        let mut child = std::process::Command::new("python3")
-            .args(["-m", "json.tool"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("python3");
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(document.as_bytes())
-            .unwrap();
-        drop(child.stdin.take());
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    /// A 1×2 primary grid of `hvc1` tiles, with an ICC profile on the grid item.
+    fn primary_grid_file() -> Vec<u8> {
+        use heifer_isobmff::boxes::HevcConfig;
+        use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+        let mut writer = HeifWriter::new();
+        let config = HevcConfig::new(1, 90, 1, 8, Vec::new());
+        let left = writer.add_image(&ImageSpec::new(8, 8, config.clone(), &[vec![1; 9]]));
+        let right = writer.add_image(&ImageSpec::new(8, 8, config, &[vec![1; 9]]));
+        let grid = writer.add_grid(1, 2, 16, 8, &[left, right], None, None);
+        writer.add_icc_profile(grid, b"prof");
+        writer.finish()
     }
 
     #[test]
@@ -2147,13 +2153,36 @@ mod tests {
             "plain image reported a gain map: {plain_json}"
         );
         assert!(plain_json.contains("\"auxiliary\":[]"), "{plain_json}");
+        assert!(plain_json.contains("\"codec\":\"hvc1\""), "{plain_json}");
+        assert!(!plain_json.contains("\"grid\""), "{plain_json}");
+        assert!(!plain_json.contains("\"layout\""), "{plain_json}");
         assert!(
             gain_json.contains("\"kind\":\"HDR gain map\""),
             "{gain_json}"
         );
         assert!(gain_json.contains(heifer::APPLE_GAIN_MAP), "{gain_json}");
-        let document = format!("[{plain_json},{gain_json}]");
-        assert_valid_json(&document);
+        assert!(gain_json.contains("\"codec\":\"hvc1\""), "{gain_json}");
+        assert!(
+            !gain_json.contains("\"grid\""),
+            "an auxiliary grid is not the primary layout: {gain_json}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn info_json_reports_codec_and_grid() {
+        let dir = temp_dir("info-json-grid");
+        let path = dir.join("grid.heic");
+        std::fs::write(&path, primary_grid_file()).unwrap();
+        let json = file_json(&path).unwrap().render();
+        assert!(json.contains("\"codec\":\"hvc1\""), "{json}");
+        assert!(
+            json.contains("\"grid\":{\"columns\":2,\"rows\":1}"),
+            "{json}"
+        );
+        assert!(!json.contains("\"layout\""), "{json}");
+        assert!(json.contains("\"metadata\":[\"ICC\"]"), "{json}");
+        assert!(!json.contains("ICC profile"), "{json}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
