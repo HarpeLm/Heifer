@@ -107,6 +107,10 @@ required-features = ["encoder"]
 name = "seqsize"
 required-features = ["encoder"]
 
+[[example]]
+name = "from_libheif"
+required-features = ["image"]
+
 [lints]
 workspace = true
 
