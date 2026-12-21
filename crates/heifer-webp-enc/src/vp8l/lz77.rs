@@ -168,16 +168,11 @@ fn common(px: &[u32], a: usize, b: usize, limit: usize) -> usize {
 }
 
 /// Shortest copy the greedy parse makes.
-const GREEDY_MIN: usize = 3;
+const GREEDY_MIN: usize = 6;
 
 /// A quick parse: the longest copy among the pixel to the left, the one above and the last place
 /// that began alike.
-pub(super) fn greedy(
-    px: &[u32],
-    width: usize,
-    hits: &[u16],
-    chains: Option<&Chains>,
-) -> Vec<Token> {
+pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<Token> {
     let grid = Grid::new(width);
     let (left, up) = (grid.code_of(1), grid.code_of(width));
     let mut tokens = Vec::with_capacity(px.len() / 2);
@@ -213,7 +208,7 @@ pub(super) fn greedy(
             });
             i += best.0;
         } else {
-            tokens.push(single(hits, i));
+            tokens.push(Token::LITERAL);
             i += 1;
         }
     }
