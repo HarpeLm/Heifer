@@ -2067,13 +2067,7 @@ mod tests {
         for p in pixels {
             data.extend_from_slice(&[p[0], p[1], p[2], 65535]);
         }
-        Image {
-            width: pixels.len() as u32,
-            height: 1,
-            bit_depth,
-            has_alpha: false,
-            data,
-        }
+        Image::new(pixels.len() as u32, 1, bit_depth, false, data)
     }
 
     /// A big-endian `s15Fixed16Number`.
@@ -3030,19 +3024,19 @@ mod tests {
         let tag8 = cmyk_lut8_tag(2, &cmyk_clut_xyz_u8());
         let p8 = cmyk_profile((2, 1), b"XYZ ", &[(b"A2B1", tag8)]);
         let prof8 = Profile::parse(&p8).unwrap();
-        let mut img: Image<u8> = Image {
-            width: 5,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: true,
-            data: vec![
+        let mut img: Image<u8> = Image::new(
+            5,
+            1,
+            8,
+            true,
+            vec![
                 0, 0, 0, 0, // white
                 0, 0, 0, 255, // black
                 255, 0, 0, 0, // cyan -> red = 0, green = 255, blue = 255
                 0, 255, 255, 0, // red ink -> (255, 0, 0)
                 0, 0, 0, 128, // 50% K grey
             ],
-        };
+        );
         prof8.to_srgb(&mut img);
         assert!(!img.has_alpha);
         for (px, want) in [
@@ -3067,13 +3061,7 @@ mod tests {
         }
         let tag16 = cmyk_lut16_tag(2, &lab_v2_clut);
         let p16 = cmyk_profile((2, 1), b"Lab ", &[(b"A2B0", tag16)]);
-        let mut img16: Image<u8> = Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![64, 128, 32, 10],
-        };
+        let mut img16: Image<u8> = Image::new(1, 1, 8, false, vec![64, 128, 32, 10]);
         Profile::parse(&p16).unwrap().to_srgb(&mut img16);
         assert!(img16.data[0] >= 253 && img16.data[1] >= 253 && img16.data[2] >= 253);
 
@@ -3099,13 +3087,7 @@ mod tests {
             }
         }
         let pmab = cmyk_profile((4, 3), b"Lab ", &[(b"A2B0", mab)]);
-        let mut white: Image<u8> = Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: true,
-            data: vec![0, 0, 0, 0],
-        };
+        let mut white: Image<u8> = Image::new(1, 1, 8, true, vec![0, 0, 0, 0]);
         Profile::parse(&pmab).unwrap().to_srgb(&mut white);
         assert!(!white.has_alpha);
         assert!(white.data[0] >= 252 && white.data[1] >= 252 && white.data[2] >= 252);
@@ -3180,13 +3162,7 @@ mod tests {
             data.push(((i * 73) & 255) as u8);
             data.push(255);
         }
-        let mut img = Image::<u8> {
-            width: w,
-            height: h,
-            bit_depth: 8,
-            has_alpha: false,
-            data: data.clone(),
-        };
+        let mut img = Image::<u8>::new(w, h, 8, false, data.clone());
         super::convert(&mut img, matrix, TargetColorSpace::Srgb, |_, x| {
             curve.apply(x)
         });
