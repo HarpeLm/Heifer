@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+**Added**
+
+- **ICC / colour conversion (`heifer`, #52)**: `decode_srgb*` now converts SMPTE ST 428-1 CIE XYZ images (`nclx` colour primaries `10`, transfer characteristics `17`) directly to the target RGB colour space using `V = (48 · L / 52.37)^(1/2.6)` from H.273 Table 3.
+- **AV1 decoder (`heifer-av1-dec`, #46)**: implemented `mark_ref_frames()` (`frame_id_numbers_present_flag`), `display_frame_id` and `delta_frame_id` validation, and `ref_order_hint[]` slot invalidation in `error_resilient_mode` so lost or reordered frames return an error instead of reading a stale reference slot.
+
+**Fixed**
+
+- **Colour matrices (`heifer`, #49)**: `nclx` matrices `11` (YDzDx / SMPTE ST 2085), `14` (ICtCp, BT.2100 PQ and HLG), `16` (YCgCo-Re) and `17` (YCgCo-Ro) are now accepted instead of returning `Error::Unsupported`. Fixed the YDzDx inverse matrix, added BT.2100 HLG ICtCp decoding, and adjusted YCgCo-Re/Ro output bit depths (`coded - 2` / `coded - 1`) for exact lossless round-trips. Matrix `15` (IPT-C2) stays refused because it is reserved in ITU-T H.273 and Dolby Vision Profile 5 requires proprietary RPU reshaping metadata.
+
 ## 1.8.0 — 2026-12-21
 
 Timings are on an Apple M5 (4 performance + 6 efficiency cores), against heifer 1.7.0 on the same machine; details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
