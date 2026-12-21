@@ -21,23 +21,44 @@ impl YuvImage {
         let mut rgba = vec![0; width * height * 4];
         let threads = available(threads).clamp(1, (width * height / PIXELS_PER_THREAD).max(1));
         let rows = height.div_ceil(threads);
+        let planes = &Planes {
+            y: &self.y,
+            u: &self.u,
+            v: &self.v,
+            width,
+            starts: [0, 0],
+        };
         let mut bands = rgba.chunks_mut(rows * width * 4).enumerate();
         let first = bands.next();
         std::thread::scope(|scope| {
             for (i, band) in bands {
-                scope.spawn(move || self.convert_rows(i * rows, band));
+                scope.spawn(move || planes.convert_rows(i * rows, band));
             }
             if let Some((_, band)) = first {
-                self.convert_rows(0, band);
+                planes.convert_rows(0, band);
             }
         });
         rgba
     }
+}
 
+/// Consecutive lines of the planes of a picture.
+pub(super) struct Planes<'a> {
+    pub(super) y: &'a [u8],
+    pub(super) u: &'a [u8],
+    pub(super) v: &'a [u8],
+    /// Picture width in luma pixels.
+    pub(super) width: usize,
+    /// Which lines of the picture are the first ones, in luma and in chroma.
+    pub(super) starts: [usize; 2],
+}
+
+impl Planes<'_> {
     /// Converts the rows from `first_row` that fit in `out`.
-    fn convert_rows(&self, first_row: usize, out: &mut [u8]) {
-        let (width, height) = (self.width as usize, self.height as usize);
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    pub(super) fn convert_rows(&self, first_row: usize, out: &mut [u8]) {
+        let width = self.width;
+        let chroma_width = width.div_ceil(2);
+        let last_chroma = self.starts[1] + self.u.len() / chroma_width - 1;
         let mut u = vec![0; 2 * chroma_width];
         let mut v = u.clone();
         for (i, out) in out.chunks_exact_mut(width * 4).enumerate() {
@@ -47,12 +68,19 @@ impl YuvImage {
             let far = if y % 2 == 0 {
                 near.saturating_sub(1)
             } else {
-                (near + 1).min(chroma_height - 1)
+                (near + 1).min(last_chroma)
             };
-            let row = |y: usize| y * chroma_width..(y + 1) * chroma_width;
+            let row = |y: usize| {
+                (y - self.starts[1]) * chroma_width..(y - self.starts[1] + 1) * chroma_width
+            };
             upsample(&self.u[row(near)], &self.u[row(far)], &mut u);
             upsample(&self.v[row(near)], &self.v[row(far)], &mut v);
-            convert_row(&self.y[y * width..][..width], &u, &v, out);
+            convert_row(
+                &self.y[(y - self.starts[0]) * width..][..width],
+                &u,
+                &v,
+                out,
+            );
         }
     }
 }
