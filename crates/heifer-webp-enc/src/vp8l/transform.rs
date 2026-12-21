@@ -123,6 +123,18 @@ pub(super) fn default_costs() -> ChannelCosts {
     })
 }
 
+/// The model of an image: what an ideal code would take for each value.
+pub(super) fn measured_costs(px: &[u32]) -> ChannelCosts {
+    let mut counts = [0u32; 1024];
+    for p in px {
+        for (channel, v) in p.to_le_bytes().into_iter().enumerate() {
+            counts[channel * 256 + usize::from(v)] += 1;
+        }
+    }
+    let whole = super::entropy::log2(px.len() as f32 + 256.0);
+    std::array::from_fn(|i| (256.0 * (whole - super::entropy::log2(counts[i] as f32 + 1.0))) as u16)
+}
+
 #[inline]
 fn pixel_cost(costs: &ChannelCosts, p: u32) -> u32 {
     let [b, g, r, a] = p.to_le_bytes();
