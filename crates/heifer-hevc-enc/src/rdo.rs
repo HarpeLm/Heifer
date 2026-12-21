@@ -196,7 +196,8 @@ fn remaining_bits(value: u32, rice: u32) -> f32 {
 /// among the rounded-up and rounded-down values of `exact` (unrounded levels) and zero, then
 /// whether to drop whole 4×4 sub-blocks, then the last significant position, minimizing
 /// `error² + lambda · bits` (errors in quantization steps, `lambda` = λ / step²). Bits are
-/// estimated from the current probabilities of the contexts. Writes the signed levels.
+/// estimated from the current probabilities of the contexts. Writes the signed levels and returns
+/// the scan position of the last one, or `None` when no level is coded.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rdoq(
     levels: &mut [i32],
@@ -207,7 +208,7 @@ pub(crate) fn rdoq(
     contexts: &Contexts,
     lambda: f32,
     scratch: &mut RdoqScratch,
-) {
+) -> Option<usize> {
     let log2_sb = log2_size - 2;
     let sb_scan = scan_order(log2_sb, scan);
     let sb_width = 1usize << log2_sb;
@@ -227,12 +228,9 @@ pub(crate) fn rdoq(
     let positions = scan_positions(log2_size, scan);
     levels[..n].fill(0);
     // The last position worth coding, then the unrounded magnitudes up to it.
-    let Some(last_start) = positions[..n]
+    let last_start = positions[..n]
         .iter()
-        .rposition(|&(i, _, _)| exact[usize::from(i)].abs() >= 0.5)
-    else {
-        return;
-    };
+        .rposition(|&(i, _, _)| exact[usize::from(i)].abs() >= 0.5)?;
     for (m, &(i, _, _)) in magnitudes.iter_mut().zip(&positions[..=last_start]) {
         *m = exact[usize::from(i)].abs();
     }
@@ -426,17 +424,21 @@ pub(crate) fn rdoq(
         let base = [ctx::LAST_SIG_COEFF_X_PREFIX, ctx::LAST_SIG_COEFF_Y_PREFIX][k];
         ctx_bits(base + usize::from(ctx_offset) + (i >> ctx_shift), bin)
     };
+    // The bits of the `true` prefix bins up to each prefix value, added in the same order as
+    // bin by bin.
+    let mut ones = [[0f32; 2]; 11];
+    for i in 0..c_max as usize {
+        ones[i + 1] = [
+            ones[i][0] + prefix_bits(0, true, i),
+            ones[i][1] + prefix_bits(1, true, i),
+        ];
+    }
     let mut first_axis = [0f32; 32];
     let mut second_axis = [0f32; 32];
     for coord in 0..size {
         let (prefix, suffix) = last_prefix(coord as u32);
         let suf = suffix.map_or(0.0, |(_, b)| b as f32);
-        let mut r0 = 0.0;
-        let mut r1 = 0.0;
-        for i in 0..prefix.min(c_max) as usize {
-            r0 += prefix_bits(0, true, i);
-            r1 += prefix_bits(1, true, i);
-        }
+        let [mut r0, mut r1] = ones[prefix.min(c_max) as usize];
         if prefix < c_max {
             r0 += prefix_bits(0, false, prefix as usize);
             r1 += prefix_bits(1, false, prefix as usize);
@@ -476,7 +478,7 @@ pub(crate) fn rdoq(
             before += cost_zero[g];
         }
     }
-    let Some((cost, last)) = best else { return };
+    let (cost, last) = best?;
     // Coding nothing at all (cbf 0) may be cheaper.
     let cbf = if luma {
         ctx::CBF_LUMA + 1
@@ -484,7 +486,7 @@ pub(crate) fn rdoq(
         ctx::CBF_CHROMA
     };
     if total_zero_after[0] + lambda * ctx_bits(cbf, false) <= cost + lambda * ctx_bits(cbf, true) {
-        return;
+        return None;
     }
     for (&(i, _, _), &level) in positions.iter().zip(chosen.iter()).take(last + 1) {
         if level != 0 {
@@ -493,21 +495,27 @@ pub(crate) fn rdoq(
             levels[i] = if exact[i] < 0.0 { -level } else { level };
         }
     }
+    Some(last)
 }
 
 /// Sign data hiding (H.265 §7.4.9.11): in each 4×4 sub-block whose first and last non-zero
 /// levels are more than 3 scan positions apart, the decoder infers the sign of the first one
 /// from the parity of the sum of the levels. Adjusts the levels by ±1 where needed, choosing
 /// the change that costs the least distortion (plus `rate_weight` per level made significant or
-/// zero, in units of the squared quantization step).
+/// zero, in units of the squared quantization step). Only the first `sub_blocks` sub-blocks in scan
+/// order are looked at: the ones after hold no level.
 pub(crate) fn hide_signs(
     levels: &mut [i32],
     exact: &[f32],
     log2_size: u8,
     scan: ScanType,
     rate_weight: f32,
+    sub_blocks: usize,
 ) {
-    for positions in scan_positions(log2_size, scan).chunks_exact(16) {
+    for positions in scan_positions(log2_size, scan)
+        .chunks_exact(16)
+        .take(sub_blocks)
+    {
         let mut v = [0i32; 16];
         let mut first = 16usize;
         let mut last = 0usize;
@@ -655,7 +663,7 @@ mod tests {
                         .map(|&e| (e + 0.5f32.copysign(e) * 0.66) as i32)
                         .collect();
                     let mut levels = original.clone();
-                    hide_signs(&mut levels, &exact, log2, scan, 0.3);
+                    hide_signs(&mut levels, &exact, log2, scan, 0.3, n / 16);
                     assert!(signs_consistent(&levels, log2, scan));
                     // At most one change per sub-block (or a few when the rule moved).
                     let changed: i32 = levels
