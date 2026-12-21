@@ -136,6 +136,8 @@ pub(crate) enum Curve {
     Rec709,
     /// The SMPTE ST 240 (H.273 transfer characteristics 7) transfer function.
     Smpte240M,
+    /// The SMPTE ST 428-1 (H.273 transfer characteristics 17) transfer function.
+    Smpte428,
     /// An ICC `curv` curve: linear values at evenly spaced encoded values.
     Sampled(Vec<f32>),
     /// An ICC `para` curve: function type and up to seven parameters.
@@ -170,6 +172,11 @@ impl Curve {
                 } else {
                     ((x + 0.111_5) / 1.111_5).powf(1.0 / 0.45)
                 }
+            }
+            Self::Smpte428 => {
+                // H.273 Table 3, code 17: L = (52.37 / 48) * V^2.6 (48 cd/m² reference white,
+                // 52.37 cd/m² peak so D65 Z = 1.089 fits in V <= 1).
+                (52.37 / 48.0) * x.powf(2.6)
             }
             Self::Sampled(values) => {
                 let position = x * (values.len() - 1) as f32;
@@ -217,6 +224,12 @@ impl Curve {
 
     /// Inverse of `apply`: encoded value in `0.0..=1.0` for linear `y`.
     fn invert(&self, y: f32) -> f32 {
+        if matches!(self, Self::Smpte428) {
+            // Linear CIE XYZ values reach 52.37 / 48.0 (~1.091), so do not clamp `y` to 1.0 first.
+            return (y.max(0.0) * (48.0 / 52.37))
+                .clamp(0.0, 1.0)
+                .powf(1.0 / 2.6);
+        }
         let y = y.clamp(0.0, 1.0);
         match self {
             Self::Identity => y,
@@ -237,6 +250,7 @@ impl Curve {
                     1.111_5 * y.powf(0.45) - 0.111_5
                 }
             }
+            Self::Smpte428 => unreachable!(),
             Self::Sampled(_) | Self::Parametric { .. } => {
                 let (mut lo, mut hi) = (0.0f32, 1.0f32);
                 for _ in 0..16 {
@@ -259,6 +273,7 @@ fn transfer_curve(transfer: u16) -> Option<Curve> {
         0 | 2 | 13 => Some(Curve::Srgb), // unspecified, sRGB, IEC 61966-2-1
         1 | 6 | 14 | 15 => Some(Curve::Rec709), // Rec. 709, 601, 2020 10/12-bit
         7 => Some(Curve::Smpte240M),     // SMPTE ST 240
+        17 => Some(Curve::Smpte428),     // SMPTE ST 428-1
         4 => Some(Curve::Gamma(2.2)),
         5 => Some(Curve::Gamma(2.8)),
         8 => Some(Curve::Identity),
@@ -412,6 +427,11 @@ fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3
                 (0.3127, 0.3290),
             )
         }
+        // H.273 Table 2: 10 is SMPTE ST 428-1 (CIE 1931 XYZ). Blue has y = 0, so it cannot go
+        // through `rgb_to_xyz`. Linear samples are physical CIE XYZ tristimulus values (where D65
+        // white is [0.950456, 1.0, 1.089058] and ST 428-1's 52.37/48 headroom holds Z = 1.089),
+        // so map straight with `xyz_to_rgb` without an E→D65 adaptation (matching ffmpeg xyz12le).
+        10 => return Some(target.xyz_to_rgb()),
         11 => (
             (0.680, 0.320),
             (0.265, 0.690),
@@ -2771,6 +2791,80 @@ mod tests {
         from_primaries(&mut six, 6, 13, None).unwrap();
         from_primaries(&mut seven, 7, 13, None).unwrap();
         assert_eq!(seven.data, six.data);
+    }
+
+    #[test]
+    fn smpte_428_transfer_round_trips_and_matches_h273() {
+        assert_eq!(transfer_curve(17), Some(Curve::Smpte428));
+        let curve = Curve::Smpte428;
+        // H.273 Table 3, code 17: V = (48 * L / 52.37)^(1/2.6), L = (52.37 / 48) * V^2.6.
+        for x in [0.0f32, 0.05, 0.25, 0.5, 0.75, 0.967_07, 1.0] {
+            let back = curve.invert(curve.apply(x));
+            assert!((back - x).abs() < 1e-5, "round trip at {x}: {back}");
+            let expected_l = (52.37 / 48.0) * f64::from(x).powf(2.6);
+            assert!(
+                (f64::from(curve.apply(x)) - expected_l).abs() < 1e-5,
+                "decode {x}: {} vs {expected_l}",
+                curve.apply(x)
+            );
+        }
+        // Linear values above 1.0 (such as D65 Z = 1.089058) must not be clamped before encoding.
+        for l in [0.0f64, 0.2, 0.5, 0.950_456, 1.0, 1.089_058, 52.37 / 48.0] {
+            let expected_v = (48.0 * l / 52.37).powf(1.0 / 2.6);
+            let got = f64::from(curve.invert(l as f32));
+            assert!(
+                (got - expected_v).abs() < 1e-5,
+                "encode {l}: {got} vs {expected_v}"
+            );
+        }
+    }
+
+    #[test]
+    fn smpte_428_xyz_primaries_convert_to_srgb() {
+        // Expected values derived from IEC 61966-2-1 sRGB <-> CIE 1931 XYZ (D65) and ITU-T H.273
+        // Table 3 transfer 17: V = (48 * XYZ / 52.37)^(1/2.6). Cross-checked with
+        // `ffmpeg -f rawvideo -pix_fmt xyz12le -s 1x1 ... -pix_fmt rgb24` (note: ffmpeg's swscale
+        // xyz12le path scales D65 white to ~246 due to its own DCI scaling, preserving exact hue).
+        for target in [
+            TargetColorSpace::Srgb,
+            TargetColorSpace::DisplayP3,
+            TargetColorSpace::Rec2020,
+            TargetColorSpace::AdobeRgb,
+        ] {
+            assert_eq!(primaries_matrix(10, target), Some(target.xyz_to_rgb()));
+        }
+
+        let curve = Curve::Smpte428;
+        let encode_xyz = |xyz: [f32; 3]| xyz.map(|v| (curve.invert(v) * 65535.0).round() as u16);
+
+        let cases: [([f32; 3], [u16; 3]); 5] = [
+            // D65 white in CIE XYZ -> sRGB white.
+            ([0.950_456, 1.0, 1.089_058], [65535, 65535, 65535]),
+            // Pure sRGB red, green, blue (CIE 1931 XYZ).
+            ([0.412_456, 0.212_673, 0.019_334], [65535, 0, 0]),
+            ([0.357_576, 0.715_152, 0.119_192], [0, 65535, 0]),
+            ([0.180_437, 0.072_175, 0.950_304], [0, 0, 65535]),
+            // Linear sRGB (0.5, 0.25, 0.75) -> sRGB encoded (0.73536, 0.53710, 0.88083).
+            ([0.430_945, 0.339_256, 0.752_193], [48192, 35199, 57725]),
+        ];
+        for (xyz, expected) in cases {
+            let mut img = image(16, &[encode_xyz(xyz)]);
+            from_primaries(&mut img, 10, 17, None).unwrap();
+            for c in 0..3 {
+                let diff = i32::from(img.data[c]).abs_diff(i32::from(expected[c]));
+                assert!(
+                    diff <= 40,
+                    "XYZ {xyz:?} ch {c}: got {} vs expected {} (diff {diff})",
+                    img.data[c],
+                    expected[c]
+                );
+            }
+        }
+        // 8-bit D65 white maps to exact [255, 255, 255].
+        let enc8 = D65.map(|v| (curve.invert(v) * 255.0).round() as u16);
+        let mut img8 = image(8, &[enc8]);
+        from_primaries(&mut img8, 10, 17, None).unwrap();
+        assert_eq!(&img8.data[..3], &[255, 255, 255]);
     }
 
     #[test]
