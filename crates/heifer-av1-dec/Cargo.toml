@@ -1,6 +1,6 @@
 [package]
 name = "heifer-av1-dec"
-description = "Pure-Rust AV1 decoder for AVIF still images — no C/dav1d dependency, no unsafe code"
+description = "Pure-Rust AV1 decoder for AVIF, close to dav1d in speed — no C/dav1d dependency, no unsafe code, MIT/Apache-2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
