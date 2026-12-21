@@ -382,7 +382,7 @@ fn try_decode_grid_preview(
             if let Some(c) = control {
                 c.check()?;
             }
-            let (view, params) = decode_plain_tile(
+            let (view, params, transfer) = decode_plain_tile(
                 file,
                 work.tile_id,
                 tw,
@@ -399,6 +399,7 @@ fn try_decode_grid_preview(
             frame_view_to_rgba_strided_with_scratch(
                 &view,
                 params,
+                transfer,
                 &mut ws.tile_rgba,
                 src_stride,
                 0,
@@ -468,7 +469,7 @@ fn try_decode_grid_preview(
                             hevc_options,
                             &mut ws.decode,
                         )
-                        .map(|(view, params)| {
+                        .map(|(view, params, transfer)| {
                             let src_w = (work.tx0 + work.w) as usize;
                             let src_h = (work.ty0 + work.h) as usize;
                             let src_stride = src_w * 4;
@@ -476,6 +477,7 @@ fn try_decode_grid_preview(
                             frame_view_to_rgba_strided_with_scratch(
                                 &view,
                                 params,
+                                transfer,
                                 &mut tile_rgba,
                                 src_stride,
                                 0,
