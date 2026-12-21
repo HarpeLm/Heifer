@@ -1,0 +1,222 @@
+//! Lossless streams decoded by libwebp's `dwebp` must give back the input pixels.
+//!
+//! The tests that need `dwebp` skip when it is not installed; set `HEIFER_DWEBP` to use another
+//! binary. `cwebp` and `webpinfo` are looked for next to it.
+
+use heifer_webp_enc::vp8l::{encode, encode_alpha};
+use heifer_webp_enc::{Error, SpeedPreset, riff};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PRESETS: [SpeedPreset; 4] = [
+    SpeedPreset::Fast,
+    SpeedPreset::Medium,
+    SpeedPreset::Thorough,
+    SpeedPreset::Slow,
+];
+
+/// Path of a libwebp tool, or none when it cannot run.
+fn tool(name: &str) -> Option<PathBuf> {
+    let dwebp = PathBuf::from(std::env::var_os("HEIFER_DWEBP").unwrap_or_else(|| "dwebp".into()));
+    let path = if name == "dwebp" {
+        dwebp
+    } else {
+        dwebp.with_file_name(name)
+    };
+    let runs = Command::new(&path).arg("-version").output().is_ok();
+    if !runs {
+        eprintln!("skipped: {name} not found");
+    }
+    runs.then_some(path)
+}
+
+fn scratch(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+/// The RGBA pixels that `dwebp` reads from a file.
+fn dwebp(dwebp: &Path, name: &str, file: &[u8]) -> Vec<u8> {
+    let (input, output) = (
+        scratch(&format!("{name}.webp")),
+        scratch(&format!("{name}.pam")),
+    );
+    std::fs::write(&input, file).unwrap();
+    let run = Command::new(dwebp)
+        .args(["-quiet", "-pam"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{name}: dwebp refuses the file");
+    let pam = std::fs::read(&output).unwrap();
+    let header = pam.windows(7).position(|w| w == b"ENDHDR\n").unwrap() + 7;
+    pam[header..].to_vec()
+}
+
+fn check(tool: &Path, name: &str, width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) {
+    let payload = encode(width, height, rgba, speed).unwrap();
+    let file = riff::file(&[(*b"VP8L", &payload)]).unwrap();
+    let decoded = dwebp(tool, name, &file);
+    assert!(
+        decoded == rgba,
+        "{name}, {width}x{height}, {speed:?}: pixels differ"
+    );
+}
+
+/// Small deterministic generator (xorshift).
+struct Random(u32);
+
+impl Random {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+}
+
+fn picture(width: u32, height: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| pixel(x, y))
+        .collect()
+}
+
+/// Smooth colours with a little noise and an alpha ramp: what the predictors are for.
+fn photo(width: u32, height: u32) -> Vec<u8> {
+    let mut random = Random(7);
+    picture(width, height, |x, y| {
+        let noise = random.next() % 5;
+        let wave = (x as f32 / 23.0).sin() * 50.0 + (y as f32 / 31.0).cos() * 60.0 + 120.0;
+        let v = wave as u32 + noise;
+        let (g, b, a) = (v / 2 + x / 9, 255 - v, 255 - y % 200);
+        [v as u8, g as u8, b as u8, a as u8]
+    })
+}
+
+/// Blocks of flat colour with a repeated motif, in at most `colours` colours.
+fn graphic(width: u32, height: u32, colours: u32) -> Vec<u8> {
+    picture(width, height, |x, y| {
+        let c = if (x / 40 + y / 24) % 3 == 0 {
+            (x % 13 * (y % 11)) % 7
+        } else {
+            x / 3 * 5 + y / 24
+        };
+        let c = (c % colours).wrapping_mul(0x9e37_79b1);
+        let alpha = if c & 8 == 0 { 255 } else { 90 };
+        [c as u8, (c >> 8) as u8, (c >> 16) as u8, alpha]
+    })
+}
+
+#[test]
+fn dwebp_gives_back_the_pixels() {
+    let Some(tool) = tool("dwebp") else { return };
+    for speed in PRESETS {
+        check(&tool, "photo", 301, 203, &photo(301, 203), speed);
+        // Around the palette sizes where indices are packed.
+        for colours in [1, 2, 3, 4, 5, 16, 17, 255, 256, 257, 3000] {
+            let rgba = graphic(1333, 50, colours);
+            check(&tool, "graphic", 1333, 50, &rgba, speed);
+        }
+        let mut random = Random(99);
+        let noise = picture(90, 70, |_, _| random.next().to_le_bytes());
+        check(&tool, "noise", 90, 70, &noise, speed);
+        // Colours under a zero alpha are kept.
+        let hidden = picture(90, 70, |x, _| {
+            let [r, g, b, _] = random.next().to_le_bytes();
+            [r, g, b, if x < 60 { 0 } else { 200 }]
+        });
+        check(&tool, "hidden", 90, 70, &hidden, speed);
+    }
+}
+
+#[test]
+fn odd_sizes_decode() {
+    let Some(tool) = tool("dwebp") else { return };
+    let small = (1..=18).map(|n| (n, 37 - n));
+    let thin = [
+        (1, 1),
+        (1, 400),
+        (400, 1),
+        (2, 1),
+        (1, 2),
+        (16383, 2),
+        (2, 16383),
+        (3, 700),
+    ];
+    for (w, h) in small.chain(thin) {
+        for speed in PRESETS {
+            check(&tool, "size", w, h, &photo(w, h), speed);
+            check(&tool, "size", w, h, &graphic(w, h, 6), speed);
+            check(&tool, "size", w, h, &graphic(w, h, 400), speed);
+        }
+    }
+}
+
+/// Payload of a chunk of a WebP file.
+fn chunk<'a>(file: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
+    let mut rest = &file[12..];
+    loop {
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        if &rest[..4] == name {
+            return &rest[8..8 + size];
+        }
+        rest = &rest[8 + size.next_multiple_of(2)..];
+    }
+}
+
+#[test]
+fn alpha_streams_decode() {
+    let (Some(dwebp_tool), Some(cwebp)) = (tool("dwebp"), tool("cwebp")) else {
+        return;
+    };
+    for (w, h) in [(1, 1), (7, 90), (250, 171)] {
+        // A lossy file with some alpha, to take its picture and header.
+        let (input, output) = (scratch("alpha-model.pam"), scratch("alpha-model.webp"));
+        let mut pam =
+            format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+                .into_bytes();
+        pam.extend(picture(w, h, |_, _| [90, 90, 90, 100]));
+        std::fs::write(&input, pam).unwrap();
+        let mut run = Command::new(&cwebp);
+        run.arg("-quiet").arg(&input).arg("-o").arg(&output);
+        assert!(run.status().unwrap().success());
+        let model = std::fs::read(&output).unwrap();
+
+        for source in [photo(w, h), graphic(w, h, 2), graphic(w, h, 90)] {
+            let alpha: Vec<u8> = source.chunks_exact(4).map(|p| p[0]).collect();
+            for speed in PRESETS {
+                // Lossless compression, no filter.
+                let mut alph = vec![1];
+                alph.extend(encode_alpha(w, h, &alpha, speed).unwrap());
+                let file = riff::file(&[
+                    (*b"VP8X", chunk(&model, b"VP8X")),
+                    (*b"ALPH", &alph),
+                    (*b"VP8 ", chunk(&model, b"VP8 ")),
+                ])
+                .unwrap();
+                let decoded = dwebp(&dwebp_tool, "alpha", &file);
+                let decoded: Vec<u8> = decoded.chunks_exact(4).map(|p| p[3]).collect();
+                assert!(decoded == alpha, "{w}x{h}, {speed:?}: alpha differs");
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_sizes_are_errors() {
+    let speed = SpeedPreset::Medium;
+    for (w, h, bytes) in [(0, 1, 0), (1, 0, 0), (2, 2, 15), (2, 2, 17), (2, 2, 0)] {
+        let result = encode(w, h, &vec![0; bytes], speed);
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{w}x{h}");
+        let result = encode_alpha(w, h, &vec![0; bytes], speed);
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{w}x{h}");
+    }
+    for (w, h) in [(16384, 1), (1, 16384), (u32::MAX, u32::MAX)] {
+        let result = encode(w, h, &[0; 4], speed);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{w}x{h}");
+        let result = encode_alpha(w, h, &[0; 4], speed);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{w}x{h}");
+    }
+}
