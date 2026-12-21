@@ -147,21 +147,39 @@ pub(super) fn cache_hits(px: &[u32], bits: u32) -> Vec<u16> {
         .collect()
 }
 
-/// For each pixel, the last place before it that starts with the same few pixels.
+/// For each pixel, the last places before it that start alike.
 pub(super) struct Chains {
-    previous: Vec<u32>,
+    /// The same two pixels, or run of one colour.
+    short: Vec<u32>,
+    /// The same eight pixels.
+    long: Vec<u32>,
 }
 
 const NO_POSITION: u32 = u32::MAX;
 
+/// Links each position to the last one with the same hash.
+fn link(hashes: impl Iterator<Item = u32>, pixels: usize) -> Vec<u32> {
+    let bits = (usize::BITS - pixels.leading_zeros()).clamp(8, 18);
+    let mut last = vec![NO_POSITION; 1 << bits];
+    hashes
+        .zip(0..)
+        .map(|(hash, i)| std::mem::replace(&mut last[(hash >> (32 - bits)) as usize], i))
+        .collect()
+}
+
+#[inline]
+const fn mix(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(0x9e37_79b1)
+        .rotate_left(15)
+        .wrapping_add(b)
+        .wrapping_mul(0x85eb_ca77)
+}
+
 impl Chains {
     pub(super) fn new(px: &[u32]) -> Self {
-        let bits = (usize::BITS - px.len().leading_zeros()).clamp(8, 18);
-        let mut last = vec![NO_POSITION; 1 << bits];
-        let mut previous = vec![NO_POSITION; px.len()];
         let mut run_end = 0;
-        for i in 0..px.len().saturating_sub(1) {
-            let (p, q) = (px[i], px[i + 1]);
+        let short = (0..px.len()).map(|i| {
+            let (p, q) = (px[i], px.get(i + 1).copied().unwrap_or(0));
             // Inside a run of one colour, only places with as much of the run left are of use.
             let key = if p == q {
                 if run_end <= i {
@@ -171,16 +189,18 @@ impl Chains {
             } else {
                 q ^ 0x8000_0000
             };
-            let hash = p
-                .wrapping_mul(0x9e37_79b1)
-                .rotate_left(15)
-                .wrapping_add(key)
-                .wrapping_mul(0x85eb_ca77);
-            let slot = &mut last[(hash >> (32 - bits)) as usize];
-            previous[i] = *slot;
-            *slot = i as u32;
+            mix(p, key)
+        });
+        let short = link(short, px.len());
+        // Hashes of 2, 4, then 8 pixels, each from two of half the length.
+        let mut hashes = px.to_vec();
+        for half in [1, 2, 4] {
+            for i in 0..px.len().saturating_sub(half) {
+                hashes[i] = mix(hashes[i], hashes[i + half]);
+            }
         }
-        Self { previous }
+        let long = link(hashes.into_iter(), px.len());
+        Self { short, long }
     }
 }
 
@@ -198,8 +218,13 @@ fn common(px: &[u32], a: usize, b: usize, limit: usize) -> usize {
 const GREEDY_MIN: usize = 6;
 
 /// A quick parse: the longest copy among the pixel to the left, the one above and the last place
-/// that began alike.
-pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<Token> {
+/// that began alike, which must be at least `far_min` long.
+pub(super) fn greedy(
+    px: &[u32],
+    width: usize,
+    chains: Option<&Chains>,
+    far_min: usize,
+) -> Vec<Token> {
     let near = Near::new(width);
     let (left, up) = (near.code_of(1), near.code_of(width));
     let mut tokens = Vec::with_capacity(px.len() / 2);
@@ -219,11 +244,11 @@ pub(super) fn greedy(px: &[u32], width: usize, chains: Option<&Chains>) -> Vec<T
         if let Some(chains) = chains
             && best.0 < 32
         {
-            let at = chains.previous[i] as usize;
+            let at = chains.long[i] as usize;
             if at < i && i - at <= MAX_DISTANCE && px[at] == px[i] {
                 let length = common(px, at, i, limit);
                 // A plain distance costs more than a nearby one.
-                if length > best.0 + 1 {
+                if length > best.0 + 1 && length >= far_min {
                     best = (length, near.code_of(i - at));
                 }
             }
@@ -261,8 +286,9 @@ const LONG: usize = 32;
 pub(super) struct Search {
     /// Nearby distance codes to compare at each pixel: one of `NEAR_ENDS`, or none.
     pub near: usize,
-    /// Places with the same start to compare at each pixel.
+    /// Places with the same two pixels to compare at each pixel, then with the same eight.
     pub depth: usize,
+    pub long_depth: usize,
     /// Length from which a copy is good enough to stop looking.
     pub nice: usize,
 }
@@ -416,48 +442,54 @@ fn parse_band(
         // Copies from farther away.
         if longest < search.nice.min(limit) {
             let mut farthest = done;
-            let mut kept = (0, 0);
-            if far.0 > 0 && far.0 <= i && px[i - far.0] == p {
-                kept = (far.0, (far.1 + 1).min(limit));
-            }
-            let mut candidate = chains.previous[i];
-            for _ in 0..search.depth {
-                if candidate == NO_POSITION {
-                    break;
+            // The copy found for the next pixel, one longer.
+            let kept = if far.0 > 0 && far.0 <= i && px[i - far.0] == p {
+                (far.0, (far.1 + 1).min(limit))
+            } else {
+                (0, 0)
+            };
+            let mut found = |distance: usize, length: usize| {
+                let code = near.code_of(distance);
+                let price = distance_cost(costs, layout, code);
+                consider(code, price, length, farthest);
+                farthest = length;
+                far = (distance, length);
+                length >= search.nice.min(limit)
+            };
+            let mut longest = done;
+            'search: for (chain, depth) in [
+                (&chains.short, search.depth),
+                (&chains.long, search.long_depth),
+            ] {
+                // A long copy from the next pixel is hard to beat.
+                let depth = if kept.1 >= LONG {
+                    depth.div_ceil(4)
+                } else {
+                    depth
+                };
+                let mut from = chain[i];
+                for _ in 0..depth {
+                    if from == NO_POSITION || i - from as usize > MAX_DISTANCE {
+                        break;
+                    }
+                    let at = from as usize;
+                    if px[at + longest] == px[i + longest] && px[at] == p {
+                        let length = common(px, at, i, limit);
+                        if length > longest {
+                            longest = length;
+                            if found(i - at, length) {
+                                break 'search;
+                            }
+                        }
+                    }
+                    from = chain[at];
                 }
-                let from = candidate as usize;
-                let distance = i - from;
-                if distance > MAX_DISTANCE || farthest >= limit {
-                    break;
-                }
-                if kept.1 > farthest && distance >= kept.0 {
-                    let code = near.code_of(kept.0);
-                    consider(code, distance_cost(costs, layout, code), kept.1, farthest);
-                    farthest = kept.1;
-                    far = kept;
-                    if farthest >= limit {
+                if kept.1 > longest {
+                    longest = kept.1;
+                    if found(kept.0, kept.1) {
                         break;
                     }
                 }
-                if px[from + farthest] == px[i + farthest] && px[from] == p {
-                    let length = common(px, from, i, limit);
-                    if length > farthest {
-                        let code = near.code_of(distance);
-                        consider(code, distance_cost(costs, layout, code), length, farthest);
-                        farthest = length;
-                        far = (distance, length);
-                        if length >= search.nice {
-                            break;
-                        }
-                    }
-                }
-                candidate = chains.previous[from];
-            }
-            if kept.1 > farthest {
-                let code = near.code_of(kept.0);
-                consider(code, distance_cost(costs, layout, code), kept.1, farthest);
-                farthest = kept.1;
-                far = kept;
             }
             if farthest == done {
                 far = (0, 0);
