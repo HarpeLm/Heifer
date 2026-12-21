@@ -25,6 +25,7 @@ mod iso21496;
 #[cfg(any(feature = "encoder", feature = "avif-encoder"))]
 pub(crate) use iso21496::payload as tmap_payload;
 
+use crate::control::ControlExt as _;
 use heifer_isobmff::HeifFile;
 use heifer_isobmff::boxes::Property;
 
@@ -418,13 +419,7 @@ impl HdrImage {
             ));
             data.push(S::from_u16(max));
         }
-        crate::Image {
-            width: self.width,
-            height: self.height,
-            bit_depth,
-            has_alpha: false,
-            data,
-        }
+        crate::Image::new(self.width, self.height, bit_depth, false, data)
     }
 }
 
