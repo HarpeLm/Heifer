@@ -8,8 +8,8 @@ use heifer::{
     DecodeProgress, DepthInfo, DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC,
     FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId,
     MasteringDisplayColourVolume, Metadata, MetadataAction, MetadataPatch, Options, PreviewOptions,
-    ReadError, Region, RegionItem, Regions, SequenceFrames, SequenceInfo, ToneMapCurve,
-    UserDescription, color::ColorParams,
+    ReadError, Region, RegionItem, Regions, SequenceFrames, SequenceInfo, SequenceReader,
+    ToneMapCurve, UserDescription, color::ColorParams,
 };
 
 fn assert_send<T: Send>() {}
@@ -167,6 +167,7 @@ fn public_image_metadata_and_container_types() {
 
     // `SequenceFrames` holds internal `mpsc::Receiver` channels (`Send + !Sync`).
     assert_send::<SequenceFrames<'static>>();
+    assert_send_sync::<SequenceReader<std::io::Cursor<Vec<u8>>>>();
 
     assert_send_sync::<FourCC>();
     assert_debug::<FourCC>();
