@@ -296,6 +296,7 @@ version = "1.9.0"
 dependencies = [
  "brotli-decompressor",
  "heifer-av1-dec",
+ "heifer-core",
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
@@ -322,6 +323,10 @@ dependencies = [
  "still265",
  "zune-heic",
 ]
+
+[[package]]
+name = "heifer-core"
+version = "1.9.0"
 
 [[package]]
 name = "heifer-hevc-dec"
