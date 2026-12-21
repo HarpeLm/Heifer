@@ -38,6 +38,31 @@ impl Token {
     }
 }
 
+/// A position in an image, moved forward without divisions.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Place {
+    pub index: usize,
+    pub x: usize,
+    pub y: usize,
+}
+
+impl Place {
+    #[inline]
+    pub(super) fn advance(&mut self, pixels: usize, width: usize) {
+        self.index += pixels;
+        self.x += pixels;
+        if self.x >= width {
+            if self.x < 2 * width {
+                self.y += 1;
+                self.x -= width;
+            } else {
+                self.y += self.x / width;
+                self.x %= width;
+            }
+        }
+    }
+}
+
 /// Prefix symbol of a length or distance code, number of extra bits and their value.
 #[inline]
 pub(super) const fn prefix(value: u32) -> (usize, u32, u32) {
@@ -356,9 +381,14 @@ fn parse_band(
     let classes = prices[0].len();
     let mut far = (0usize, 0usize);
     let layout = groups.layout;
+    let (mut x, mut y) = (range.end % width, range.end / width);
     for i in range.clone().rev() {
+        if x == 0 {
+            (x, y) = (width, y - 1);
+        }
+        x -= 1;
         let p = px[i];
-        let group = groups.at(i % width, i / width);
+        let group = groups.at(x, y);
         let costs = groups.costs(group);
         let at = i - base;
         let after = to_go[at + 1];
