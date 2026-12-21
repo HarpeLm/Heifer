@@ -121,16 +121,25 @@ fn color_info(lossless: bool, options: &EncodeOptions) -> heifer_isobmff::boxes:
     }
 }
 
-/// Encodes the pixels into `writer` as an AVIF image; returns the image's ID. `icc`, if given,
-/// is attached to the image and replaces the `nclx` colour information.
-pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
+/// An AVIF image coded by [`code_image`], not yet written.
+pub(super) struct Coded {
+    width: u32,
+    height: u32,
+    lossless: bool,
+    chroma_format: ChromaFormat,
+    picture: EncodedImage,
+    alpha: Option<EncodedImage>,
+}
+
+/// Codes the pixels as an AVIF image and its alpha plane, for [`add_image`]. `icc`, if given,
+/// replaces the `nclx` colour information.
+pub(super) fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
     source: &Source<F>,
     has_alpha: bool,
     icc: Option<&[u8]>,
     options: &EncodeOptions,
     format: EncodeFormat,
-    writer: &mut HeifWriter,
-) -> Result<ItemId, Error> {
+) -> Result<Coded, Error> {
     let (lossless, chroma_format, q_index) = chroma_and_q(format, options);
     let (width, height) = (source.width, source.height);
     let (w, h) = (width as usize, height as usize);
@@ -144,7 +153,7 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     let (y, cb, cr) = if lossless {
         gbr_planes(&at, w, h)
     } else {
-        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, matrix)
+        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, matrix, options.threads())
     };
     let config = color_encoder_config(
         chroma_format,
@@ -160,18 +169,7 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
         bit_depth,
     };
     let picture = encode_av1(width, height, planes, &config)?;
-    let mut spec = Av1ImageSpec::new(
-        width,
-        height,
-        av1_config(&picture, chroma_format),
-        &picture.data,
-    );
-    spec.color = icc.is_none().then(|| color_info(lossless, options));
-    let image = writer.add_av1_image(&spec);
-    if let Some(icc) = icc {
-        writer.add_icc_profile(image, icc);
-    }
-    if has_alpha {
+    let alpha = if has_alpha {
         let a: Vec<u16> = (0..w * h).map(|i| (source.pixel)(i)[3]).collect();
         let config = alpha_encoder_config(lossless, q_index, options, options.threads());
         let planes = Planes {
@@ -179,18 +177,52 @@ pub(super) fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
             chroma: None,
             bit_depth,
         };
-        let alpha = encode_av1(width, height, planes, &config)?;
+        Some(encode_av1(width, height, planes, &config)?)
+    } else {
+        None
+    };
+    Ok(Coded {
+        width,
+        height,
+        lossless,
+        chroma_format,
+        picture,
+        alpha,
+    })
+}
+
+/// Writes an image coded by [`code_image`] into `writer`; returns the image's ID. `icc`, if
+/// given, is attached to the image.
+pub(super) fn add_image(
+    writer: &mut HeifWriter,
+    coded: &Coded,
+    icc: Option<&[u8]>,
+    options: &EncodeOptions,
+) -> ItemId {
+    let (width, height) = (coded.width, coded.height);
+    let mut spec = Av1ImageSpec::new(
+        width,
+        height,
+        av1_config(&coded.picture, coded.chroma_format),
+        &coded.picture.data,
+    );
+    spec.color = icc.is_none().then(|| color_info(coded.lossless, options));
+    let image = writer.add_av1_image(&spec);
+    if let Some(icc) = icc {
+        writer.add_icc_profile(image, icc);
+    }
+    if let Some(alpha) = &coded.alpha {
         writer.add_av1_alpha(
             image,
             &Av1ImageSpec::new(
                 width,
                 height,
-                av1_config(&alpha, ChromaFormat::Monochrome),
+                av1_config(alpha, ChromaFormat::Monochrome),
                 &alpha.data,
             ),
         );
     }
-    Ok(image)
+    image
 }
 
 /// Encodes a hidden monochrome 8-bit image (e.g. an HDR gain map) into `writer` as AV1.
@@ -277,7 +309,7 @@ pub(super) fn encode_sequence(
                     gbr_planes(&at, w, h)
                 } else {
                     let matrix = options.nclx.map_or(6, |(_, _, m)| m);
-                    ycbcr_planes_with_matrix(&at, w, h, bit_depth, options.format, matrix)
+                    ycbcr_planes_with_matrix(&at, w, h, bit_depth, options.format, matrix, 1)
                 }
             })
             .collect();
