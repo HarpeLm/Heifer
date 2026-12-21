@@ -1568,7 +1568,7 @@ fn estimate_mv_typed<S: Sample, R: Sample>(
     let sub_step = if h >= 32 { 2 } else { 1 };
     let max_disp = match speed {
         SpeedPreset::Fast => 64i32,
-        SpeedPreset::Medium => 128i32,
+        SpeedPreset::Medium | SpeedPreset::Thorough => 128i32,
         SpeedPreset::Slow => 160i32,
     };
 
@@ -1601,7 +1601,7 @@ fn estimate_mv_typed<S: Sample, R: Sample>(
 
     let steps: &[i32] = match speed {
         SpeedPreset::Fast => &[16, 8, 4, 2, 1],
-        SpeedPreset::Medium => &[32, 16, 8, 4, 2, 1],
+        SpeedPreset::Medium | SpeedPreset::Thorough => &[32, 16, 8, 4, 2, 1],
         SpeedPreset::Slow => &[64, 32, 16, 8, 4, 2, 1],
     };
     const DIRS8: [[i32; 2]; 8] = [
