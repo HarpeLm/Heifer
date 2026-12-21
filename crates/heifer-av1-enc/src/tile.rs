@@ -3736,10 +3736,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let sse_scale =
             ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64);
+        // Half these lambdas gave files 1.5-2.6% larger at equal PSNR and up to 0.6% larger at
+        // equal SSIM (four photos, Medium and Slow).
         let lambda = if self.f.base_q_idx >= 120 {
-            0.10 * self.block_lambda()
-        } else {
             0.20 * self.block_lambda()
+        } else {
+            0.40 * self.block_lambda()
         };
         let scan_order = &scan(tx, tx_type)[..eob];
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
@@ -3776,6 +3778,33 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let br_tx_ctx = tx_ctx.min(3);
 
         let qm = self.qm_slice(plane, tx, tx_type);
+        // Bit costs of the symbols of each context, computed on first use: the same values as
+        // `sym_bits` on the context's CDF.
+        let base_cdfs = self.cdf.coeff_base[tx_ctx][ptype];
+        let br_cdfs = self.cdf.coeff_br[br_tx_ctx][ptype];
+        let (mut base_cost, mut base_known) = ([[0.0f64; 4]; 42], 0u64);
+        let (mut br_cost, mut br_known) = ([[0.0f64; 4]; 21], 0u32);
+        let mut base_bits = |ctx: usize| -> [f64; 4] {
+            if base_known & (1 << ctx) == 0 {
+                let cdf = base_cdfs[ctx].unpacked();
+                base_cost[ctx] = [0, 1, 2, 3].map(|s| sym_bits(&cdf, s));
+                base_known |= 1 << ctx;
+            }
+            base_cost[ctx]
+        };
+        let mut br_bits_of = |ctx: usize| -> [f64; 4] {
+            if br_known & (1 << ctx) == 0 {
+                let cdf = br_cdfs[ctx].unpacked();
+                br_cost[ctx] = [0, 1, 2, 3].map(|s| sym_bits(&cdf, s));
+                br_known |= 1 << ctx;
+            }
+            br_cost[ctx]
+        };
+        let (close, far) = match class {
+            TX_CLASS_2D => ([(0, 1), (1, 0), (1, 1)], [(0, 2), (2, 0)]),
+            TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)]),
+            _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)]),
+        };
         let mut total_d_zero = 0.0f64;
         for (i, &pos) in scan_order.iter().enumerate().rev() {
             let p = usize::from(pos);
@@ -3786,21 +3815,16 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.rdoq_d_zero[i] = d0;
             total_d_zero += d0;
 
-            let (close, far, first) = match class {
-                TX_CLASS_2D => (
-                    [(0, 1), (1, 0), (1, 1)],
-                    [(0, 2), (2, 0)],
-                    row < 2 && col < 2,
-                ),
-                TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)], col == 0),
-                _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)], row == 0),
+            let first = match class {
+                TX_CLASS_2D => row < 2 && col < 2,
+                TX_CLASS_HORIZ => col == 0,
+                _ => row == 0,
             };
-            let at = |r: usize, c: usize| u32::from(self.rdoq_coded[(row + r) * stride + col + c]);
-            let mag_base: u32 = close
-                .iter()
-                .chain(&far)
-                .map(|&(r, c)| at(r, c).min(3))
-                .sum();
+            let at =
+                |(r, c): (usize, usize)| u32::from(self.rdoq_coded[(row + r) * stride + col + c]);
+            let near = close.map(at);
+            let mag_base: u32 = near.iter().map(|&v| v.min(3)).sum::<u32>()
+                + far.map(at).iter().map(|&v| v.min(3)).sum::<u32>();
             let base_ctx_off = ((mag_base + 1) >> 1).min(4) as usize;
             let base_ctx = match class {
                 TX_CLASS_2D if p == 0 => 0,
@@ -3810,11 +3834,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 TX_CLASS_HORIZ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
                 _ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
-            let base_cdf = &self.cdf.coeff_base[tx_ctx][ptype][base_ctx].unpacked();
+            let base_cost = base_bits(base_ctx);
 
             let l_init = self.dequant_buf[p].unsigned_abs();
             if l_init == 0 {
-                self.rdoq_rd_kept[i] = d0 + lambda * sym_bits(base_cdf, 0);
+                self.rdoq_rd_kept[i] = d0 + lambda * base_cost[0];
                 self.rdoq_eob_diff[i] = 0.0;
                 continue;
             }
@@ -3823,14 +3847,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if let Some(m) = qm {
                 q = (q * u32::from(m[p]) + 16) >> 5;
             }
-            let mag_br: u32 = close.iter().map(|&(r, c)| at(r, c)).sum();
+            let mag_br: u32 = near.iter().sum();
             let mag_br = ((mag_br + 1) >> 1).min(6) as usize;
             let br_ctx = match (p, first) {
                 (0, _) => mag_br,
                 (_, true) => mag_br + 7,
                 _ => mag_br + 14,
             };
-            let br_cdf = &self.cdf.coeff_br[br_tx_ctx][ptype][br_ctx].unpacked();
+            let br_cost = br_bits_of(br_ctx);
             let sign_bits = if p == 0 {
                 sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
             } else {
@@ -3849,7 +3873,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let mut best_l = l_init;
             let mut best_base_bits = 0.0f64;
             for &cand in &cands[..n_cands] {
-                let base_bits = sym_bits(base_cdf, cand.min(3) as usize);
+                let base_bits = base_cost[cand.min(3) as usize];
                 let (d, r) = if cand == 0 {
                     (d0, base_bits)
                 } else {
@@ -3862,7 +3886,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         let mut rest = capped - 3;
                         for _ in 0..4 {
                             let br = rest.min(3);
-                            br_bits += sym_bits(br_cdf, br as usize);
+                            br_bits += br_cost[br as usize];
                             rest -= br;
                             if br < 3 {
                                 break;
