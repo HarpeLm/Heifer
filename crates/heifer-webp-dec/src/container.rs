@@ -11,6 +11,7 @@ const HAS_ANIMATION: u8 = 0x02;
 
 /// A parsed WebP file. It borrows the compressed data and metadata from the input.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WebpFile<'a> {
     /// Width of the canvas, in pixels.
     pub width: u32,
@@ -32,6 +33,7 @@ pub struct WebpFile<'a> {
 
 /// Parameters that apply to a whole animation (`ANIM` chunk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Animation {
     /// Suggested background colour: red, green, blue, alpha.
     pub background: [u8; 4],
@@ -41,6 +43,7 @@ pub struct Animation {
 
 /// One image of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Frame<'a> {
     /// Distance from the left of the canvas, in pixels.
     pub x: u32,
