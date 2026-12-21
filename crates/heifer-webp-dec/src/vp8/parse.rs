@@ -213,14 +213,14 @@ fn sub_mode(r: &mut BoolReader<'_>, probs: &[u8; 9]) -> SubMode {
     } else if !r.bool_loaded(probs[3]) {
         if !r.bool_loaded(probs[4]) {
             SubMode::He
-        } else if !r.bool(probs[5]) {
+        } else if !r.bool_loaded(probs[5]) {
             SubMode::Rd
         } else {
             SubMode::Vr
         }
     } else if !r.bool_loaded(probs[6]) {
         SubMode::Ld
-    } else if !r.bool(probs[7]) {
+    } else if !r.bool_loaded(probs[7]) {
         SubMode::Vl
     } else if !r.bool_loaded(probs[8]) {
         SubMode::Hd
@@ -364,7 +364,7 @@ fn tokens<'p>(
                 return 16;
             }
             p = &probs[n][0];
-            r.refill();
+            r.ensure(3);
         }
         let next = &probs[n + 1];
         let value = if !r.bool_loaded(p[2]) {
@@ -375,7 +375,6 @@ fn tokens<'p>(
             p = &next[2];
             value
         };
-        // This is at most the fourth bool since a refill.
         let value = r.signed_loaded(value) * quantizer[usize::from(n > 0)];
         // A corrupt stream can overflow: like libwebp, keep the low bits.
         out[usize::from(ZIGZAG[n])] = value as i16;
@@ -393,8 +392,8 @@ fn tokens<'p>(
 /// Reads the rest of a token that is at least 2, and leaves enough bits for its sign.
 #[inline(always)]
 fn large_value(r: &mut BoolReader<'_>, p: &[u8; 11]) -> i32 {
-    r.refill();
-    let value = if !r.bool_loaded(p[3]) {
+    r.ensure(6);
+    if !r.bool_loaded(p[3]) {
         if !r.bool_loaded(p[4]) {
             2
         } else {
@@ -405,17 +404,16 @@ fn large_value(r: &mut BoolReader<'_>, p: &[u8; 11]) -> i32 {
             5 + i32::from(r.bool_loaded(159))
         } else {
             let high = i32::from(r.bool_loaded(165));
-            r.refill();
             7 + 2 * high + i32::from(r.bool_loaded(145))
         }
     } else {
         let high = usize::from(r.bool_loaded(p[8]));
         let low = usize::from(r.bool_loaded(p[9 + high]));
         let (base, extra) = LARGE_CATEGORIES[2 * high + low];
-        base + extra
+        let extra = extra
             .iter()
-            .fold(0, |v, &prob| 2 * v + i32::from(r.bool(prob)))
-    };
-    r.refill();
-    value
+            .fold(0, |v, &prob| 2 * v + i32::from(r.bool(prob)));
+        r.refill();
+        base + extra
+    }
 }
