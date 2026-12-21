@@ -332,6 +332,47 @@ fn an_error_ends_the_animation() {
 }
 
 #[test]
+fn threads_do_not_change_errors() {
+    let animations: Vec<_> = (0..400)
+        .step_by(10)
+        .map(random_animation)
+        .filter(|(_, _, shots)| {
+            // Enough pixels for more than one thread.
+            shots.len() > 1 && shots.iter().map(|s| s.width * s.height).sum::<u32>() > 1 << 16
+        })
+        .collect();
+    assert!(animations.len() > 5, "{}", animations.len());
+    let rng = &mut Rng::new(80);
+    let mut refused = 0;
+    for i in 0..200 {
+        let (width, height, mut shots) = animations[i % animations.len()].clone();
+        // Cut the image of one or two frames, after its header.
+        for _ in 0..2 {
+            let shot = rng.below(shots.len() as u32) as usize;
+            let data = &mut shots[shot].data;
+            let size = |at: usize| u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap());
+            let at = match &data[..4] {
+                b"ALPH" => 8 + size(0).next_multiple_of(2) as usize,
+                _ => 0,
+            };
+            let left = 10 + rng.below(size(at) - 10) as usize;
+            let cut = chunk(
+                &data[at..at + 4].try_into().unwrap(),
+                &data[at + 8..][..left],
+            );
+            data.truncate(at);
+            data.extend(cut);
+        }
+        let file = animation(width, height, &shots);
+        let frames = decode_frames(&file, 1);
+        assert!(frames == decode_frames(&file, 4), "file {i}");
+        assert!(frames.iter().rev().skip(1).all(Result::is_ok));
+        refused += u32::from(frames.iter().any(Result::is_err));
+    }
+    assert!(refused > 100, "{refused}");
+}
+
+#[test]
 fn control_cancels_and_reports() {
     let pixels = vec![[1, 2, 3, 255]; 300 * 300];
     let file = animation(300, 300, &vec![Shot::new(300, 300, &pixels); 12]);
