@@ -19,6 +19,7 @@ const MAX_SIDE: u32 = 1 << 14;
 
 /// A decoded lossless image.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LosslessImage {
     /// Width in pixels.
     pub width: u32,
