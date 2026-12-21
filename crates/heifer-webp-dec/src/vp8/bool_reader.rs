@@ -3,13 +3,14 @@
 /// Reads the bools of one partition. Past the end it reads zeros; see [`BoolReader::past_end`].
 #[derive(Clone, Copy)]
 pub(super) struct BoolReader<'a> {
+    /// What is not loaded yet.
     data: &'a [u8],
-    /// Bytes loaded so far, zeros after the end of `data` included.
-    pos: usize,
+    /// Zero bytes loaded after the end of the data.
+    padding: u32,
     /// The next bits of the stream, from the most significant one.
     value: u64,
-    /// How many bits of `value` are loaded.
-    bits: i32,
+    /// How many bits of `value` are loaded, at most 63.
+    bits: u32,
     /// The range, always 128..=255 between two bools, in the 8 most significant bits like the part
     /// of `value` it is compared with.
     range: u64,
@@ -29,44 +30,59 @@ fn scale(range: u64, prob: u8) -> u64 {
     }
 }
 
-/// Bools that can always be read after a [`BoolReader::refill`]: each one uses at most 7 bits, and
-/// needs 8 loaded ones.
-const BOOLS_PER_REFILL: i32 = 5;
+/// Most bits that a bool uses.
+const BOOL_BITS: u32 = 7;
 
 impl<'a> BoolReader<'a> {
     pub(super) fn new(data: &'a [u8]) -> Self {
         Self {
             data,
-            pos: 0,
+            padding: 0,
             value: 0,
             bits: 0,
             range: 255 * UNIT,
         }
     }
 
-    /// Makes at least [`BOOLS_PER_REFILL`] bools available to [`Self::bool_loaded`].
+    /// Makes at least 8 bools available to [`Self::bool_loaded`]. Always loads: testing whether that
+    /// is needed costs more, as the answer is hard to predict.
     #[inline(always)]
     pub(super) fn refill(&mut self) {
-        if self.bits < BOOLS_PER_REFILL * 7 + 1 {
-            let next = match self.data.get(self.pos..).and_then(|d| d.first_chunk::<8>()) {
-                Some(bytes) => u64::from_be_bytes(*bytes),
-                None => last_bytes(self.data, self.pos),
-            };
-            self.value |= next >> self.bits;
-            let bytes = (63 - self.bits) >> 3;
-            self.pos += bytes as usize;
-            self.bits += bytes * 8;
-            // The partial byte below the loaded bits is loaded again by the next refill.
+        let next = match self.data.first_chunk::<8>() {
+            Some(bytes) => u64::from_be_bytes(*bytes),
+            None => last_bytes(self.data),
+        };
+        self.value |= next >> self.bits;
+        // The partial byte below the loaded bits is loaded again by the next refill.
+        let bytes = (!self.bits >> 3 & 7) as usize;
+        self.bits |= 56;
+        self.data = match self.data.get(bytes..) {
+            Some(rest) => rest,
+            None => {
+                self.padding += (bytes - self.data.len()) as u32;
+                &[]
+            }
+        };
+    }
+
+    /// Like [`Self::refill`] for `bools` bools, when enough of them are nearly always left.
+    #[inline(always)]
+    pub(super) fn ensure(&mut self, bools: u32) {
+        // A bool also needs the 8 bits it is compared with.
+        if self.bits < bools * BOOL_BITS + 1 {
+            self.refill();
         }
     }
 
     /// Reads a bool that is false with probability `prob` / 256, from the bits already loaded.
     #[inline(always)]
     pub(super) fn bool_loaded(&mut self, prob: u8) -> bool {
-        let split = scale(self.range, prob) + 1;
+        let below = scale(self.range, prob);
+        let split = below + 1;
         let big_split = split << 56;
         if self.value >= big_split {
-            self.normalize((self.range >> 56) - split, self.value - big_split);
+            // This is `range - split`, without waiting for the addition that gives `split`.
+            self.normalize(((self.range - UNIT) >> 56) - below, self.value - big_split);
             true
         } else {
             self.normalize(split, self.value);
@@ -79,7 +95,7 @@ impl<'a> BoolReader<'a> {
         let shift = range.leading_zeros();
         self.range = range << shift;
         self.value = value << (shift - 56);
-        self.bits -= shift as i32 - 56;
+        self.bits = self.bits + 56 - shift;
     }
 
     /// Reads a sign from the bits already loaded, and applies it to `value` without a branch: signs
@@ -129,16 +145,15 @@ impl<'a> BoolReader<'a> {
 
     /// Whether bools were read from beyond the end of the data.
     pub(super) fn past_end(&self) -> bool {
-        self.pos * 8 > self.data.len() * 8 + self.bits as usize
+        self.padding * 8 > self.bits
     }
 }
 
-/// The 8 bytes from `pos`, when the data ends among them or before: zeros follow it.
+/// The last bytes, fewer than 8, and zeros after them.
 #[cold]
 #[inline(never)]
-fn last_bytes(data: &[u8], pos: usize) -> u64 {
+fn last_bytes(data: &[u8]) -> u64 {
     let mut bytes = [0; 8];
-    let rest = data.get(pos..).unwrap_or_default();
-    bytes[..rest.len()].copy_from_slice(rest);
+    bytes[..data.len()].copy_from_slice(data);
     u64::from_be_bytes(bytes)
 }
