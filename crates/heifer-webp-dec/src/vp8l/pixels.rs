@@ -313,7 +313,7 @@ fn read_codes(
             built[group] = codes.groups.len() as u16;
             codes.add(&lengths, blocks * block_pixels);
             if codes.bytes() > max_bytes {
-                return Err(Error::TooLarge);
+                return Err(Error::Unsupported("prefix codes too large for the image"));
             }
         }
     }
