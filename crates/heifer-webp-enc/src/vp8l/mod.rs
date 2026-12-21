@@ -14,8 +14,8 @@ use bits::BitWriter;
 use image::Coding;
 use lz77::Search;
 
-/// Largest width and height of an image.
-const MAX_SIZE: u32 = 1 << 14;
+/// Largest width and height of an image. The format can store 16384, but libwebp stops here.
+const MAX_SIZE: u32 = (1 << 14) - 1;
 
 /// Encodes an RGBA image as the payload of a `VP8L` chunk. All four channels are kept exactly, even
 /// colours under a zero alpha.
@@ -67,47 +67,32 @@ fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
         return Err(Error::InvalidInput("empty image"));
     }
     if width > MAX_SIZE || height > MAX_SIZE {
-        return Err(Error::Unsupported("sides over 16384 pixels"));
+        return Err(Error::Unsupported("sides over 16383 pixels"));
     }
     Ok(width as usize * height as usize)
+}
+
+/// Transforms and settings to encode with.
+#[derive(Clone, Copy)]
+struct Plan {
+    palette: bool,
+    subtract_green: bool,
+    /// Tile size of the predictor.
+    predictor: Option<u32>,
+    /// Tile size of the cross-colour transform.
+    cross: Option<u32>,
+    coding: Coding,
 }
 
 /// Writes the transforms and the image.
 fn encode_stream(
     w: &mut BitWriter,
-    mut px: Vec<u32>,
+    px: Vec<u32>,
     width: usize,
     speed: SpeedPreset,
     workers: usize,
 ) {
-    let height = px.len() / width;
-    w.put(1, 1);
-    w.put(2, 2);
-    transform::subtract_green(&mut px);
-    let defaults = transform::default_costs();
-    let bits = 4;
-    let modes: Vec<u8> = (0..transform::MODES as u8).collect();
-    let modes =
-        transform::choose_predictors(&px, width, bits, &modes, |_, _| &defaults, None, workers);
-    w.put(1, 1);
-    w.put(0, 2);
-    w.put(bits - 2, 3);
-    let names: Vec<u32> = modes
-        .tiles
-        .iter()
-        .map(|&m| 0xff00_0000 | u32::from(m) << 8)
-        .collect();
-    image::write_small(w, &names, modes.cols);
-    let mut px = transform::predict(&px, width, &modes, workers);
-    let cross = transform::choose_cross(&px, width, bits, |_, _| &defaults, 16, workers);
-    w.put(1, 1);
-    w.put(1, 2);
-    w.put(bits - 2, 3);
-    let names: Vec<u32> = cross.tiles.iter().map(|&m| m.pixel()).collect();
-    image::write_small(w, &names, cross.cols);
-    transform::cross_colour(&mut px, width, &cross, workers);
-    w.put(0, 1);
-    let _ = (speed, height);
+    let _ = speed;
     let coding = Coding {
         max_cache_bits: 10,
         passes: 2,
@@ -123,6 +108,129 @@ fn encode_stream(
             },
         )),
     };
-    let parsed = image::parse(&px, width, &coding, workers);
-    image::write(w, &px, width, &parsed, true);
+    let colours = transform::palette(&px);
+    let mut best: Option<(u64, BitWriter)> = None;
+    for (palette, subtract_green, predictor, cross) in [
+        (false, true, true, true),
+        (false, false, true, true),
+        (false, true, true, false),
+        (false, false, true, false),
+        (false, true, false, false),
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, false, true, false),
+    ] {
+        if palette && colours.is_none() {
+            continue;
+        }
+        let plan = Plan {
+            palette,
+            subtract_green,
+            predictor: predictor.then_some(4),
+            cross: cross.then_some(4),
+            coding,
+        };
+        let mut out = BitWriter::default();
+        encode_plan(&mut out, &px, width, colours.as_deref(), &plan, workers);
+        if best.as_ref().is_none_or(|b| out.bits() < b.0) {
+            best = Some((out.bits(), out));
+        }
+    }
+    if let Some(best) = best {
+        w.append(&best.1);
+    }
+}
+
+fn encode_plan(
+    w: &mut BitWriter,
+    px: &[u32],
+    mut width: usize,
+    colours: Option<&[u32]>,
+    plan: &Plan,
+    workers: usize,
+) {
+    let transform = |w: &mut BitWriter, kind: u32| {
+        w.put(1, 1);
+        w.put(kind, 2);
+    };
+    let mut px = std::borrow::Cow::Borrowed(px);
+    if let Some(colours) = colours
+        && plan.palette
+    {
+        transform(w, 3);
+        w.put(colours.len() as u32 - 1, 8);
+        image::write_small(w, &transform::palette_deltas(colours), colours.len());
+        px = transform::index_colours(&px, width, colours).into();
+        width = transform::tiles(width, transform::bundling(colours.len()));
+    }
+    if plan.subtract_green {
+        transform(w, 2);
+        transform::subtract_green(px.to_mut());
+    }
+    let all_modes: Vec<u8> = (0..transform::MODES as u8).collect();
+    let source = px;
+    let mut costs = vec![transform::default_costs()];
+    let mut groups: Option<cluster::Groups> = None;
+    let mut modes = None;
+    let mut cross = None;
+    let mut parsed = None;
+    let mut residual = source.to_vec();
+    let measured = 1;
+    let refine = 0;
+    for round in 0..=measured + refine {
+        if let Some(bits) = plan.predictor {
+            let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
+            let m = transform::choose_predictors(
+                &source,
+                width,
+                bits,
+                &all_modes,
+                model,
+                cross.as_ref(),
+                workers,
+            );
+            residual = transform::predict(&source, width, &m, workers);
+            modes = Some(m);
+        }
+        if let Some(bits) = plan.cross {
+            if round == 0 {
+                costs = vec![transform::measured_costs(&residual)];
+            }
+            let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
+            let c = transform::choose_cross(&residual, width, bits, model, 16, workers);
+            transform::cross_colour(&mut residual, width, &c, workers);
+            cross = Some(c);
+        }
+        if round < measured {
+            costs = vec![transform::measured_costs(&residual)];
+        } else {
+            let p = image::parse(&residual, width, &plan.coding, workers);
+            costs = p.groups.channel_costs();
+            if round < measured + refine {
+                groups = Some(p.groups);
+            } else {
+                parsed = Some(p);
+            }
+        }
+    }
+    if let Some(modes) = modes {
+        transform(w, 0);
+        w.put(modes.bits - 2, 3);
+        let names: Vec<u32> = modes
+            .tiles
+            .iter()
+            .map(|&m| 0xff00_0000 | u32::from(m) << 8)
+            .collect();
+        image::write_small(w, &names, modes.cols);
+    }
+    if let Some(cross) = cross {
+        transform(w, 1);
+        w.put(cross.bits - 2, 3);
+        let names: Vec<u32> = cross.tiles.iter().map(|&m| m.pixel()).collect();
+        image::write_small(w, &names, cross.cols);
+    }
+    w.put(0, 1);
+    if let Some(parsed) = parsed {
+        image::write(w, &residual, width, &parsed, true);
+    }
 }
