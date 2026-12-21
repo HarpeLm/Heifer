@@ -13,6 +13,19 @@ No C, no `libheif`, no `dav1d`. Runs in the browser.
 
 <br>
 
+## At a glance
+
+| | heifer | [`heic`](https://crates.io/crates/heic) | [`rav1d-safe`](https://crates.io/crates/rav1d-safe) | [libheif](https://github.com/strukturag/libheif) (via `libheif-rs`) |
+|---|---|---|---|---|
+| License | **MIT or Apache-2.0** | AGPL-3.0 or commercial | AGPL-3.0 or commercial | LGPL-3.0 |
+| Decodes HEIC | yes | yes | no | yes |
+| Decodes AVIF | yes | no | AV1 only | yes |
+| Encodes HEIC / AVIF | yes / yes | no / no | no / no | yes / yes, through x265 and aom |
+| Language | Rust, no `unsafe` | Rust, no `unsafe` | Rust, no `unsafe` in the main crate | C++ and C codecs |
+
+Speed and quality against these and other decoders and encoders: [benchmarks](docs/BENCHMARKS.md).
+The other projects' columns come from their documentation, as of December 2026.
+
 ## Why
 
 HEIC is the default photo format on iPhones and many Android phones. Reading it from Rust has
