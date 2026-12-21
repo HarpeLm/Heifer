@@ -55,7 +55,7 @@ fn dwebp(dwebp: &Path, name: &str, file: &[u8]) -> Vec<u8> {
 }
 
 fn check(tool: &Path, name: &str, width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) {
-    let payload = encode(width, height, rgba, speed).unwrap();
+    let payload = encode(width, height, rgba, speed, 0).unwrap();
     let file = riff::file(&[(*b"VP8L", &payload)]).unwrap();
     let decoded = dwebp(tool, name, &file);
     assert!(
@@ -189,7 +189,7 @@ fn alpha_streams_decode() {
             for speed in PRESETS {
                 // Lossless compression, no filter.
                 let mut alph = vec![1];
-                alph.extend(encode_alpha(w, h, &alpha, speed).unwrap());
+                alph.extend(encode_alpha(w, h, &alpha, speed, 0).unwrap());
                 let file = riff::file(&[
                     (*b"VP8X", chunk(&model, b"VP8X")),
                     (*b"ALPH", &alph),
@@ -208,15 +208,35 @@ fn alpha_streams_decode() {
 fn bad_sizes_are_errors() {
     let speed = SpeedPreset::Medium;
     for (w, h, bytes) in [(0, 1, 0), (1, 0, 0), (2, 2, 15), (2, 2, 17), (2, 2, 0)] {
-        let result = encode(w, h, &vec![0; bytes], speed);
+        let result = encode(w, h, &vec![0; bytes], speed, 0);
         assert!(matches!(result, Err(Error::InvalidInput(_))), "{w}x{h}");
-        let result = encode_alpha(w, h, &vec![0; bytes], speed);
+        let result = encode_alpha(w, h, &vec![0; bytes], speed, 0);
         assert!(matches!(result, Err(Error::InvalidInput(_))), "{w}x{h}");
     }
     for (w, h) in [(16384, 1), (1, 16384), (u32::MAX, u32::MAX)] {
-        let result = encode(w, h, &[0; 4], speed);
+        let result = encode(w, h, &[0; 4], speed, 0);
         assert!(matches!(result, Err(Error::Unsupported(_))), "{w}x{h}");
-        let result = encode_alpha(w, h, &[0; 4], speed);
+        let result = encode_alpha(w, h, &[0; 4], speed, 0);
         assert!(matches!(result, Err(Error::Unsupported(_))), "{w}x{h}");
+    }
+}
+
+#[test]
+fn threads_do_not_change_the_output() {
+    let (w, h) = (640, 300);
+    for rgba in [photo(w, h), graphic(w, h, 40)] {
+        let alpha: Vec<u8> = rgba.iter().step_by(4).copied().collect();
+        for speed in PRESETS {
+            let run = |threads| {
+                (
+                    encode(w, h, &rgba, speed, threads).unwrap(),
+                    encode_alpha(w, h, &alpha, speed, threads).unwrap(),
+                )
+            };
+            let one = run(1);
+            for threads in [2, 0] {
+                assert!(run(threads) == one, "{threads} threads, {speed:?}");
+            }
+        }
     }
 }
