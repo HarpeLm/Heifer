@@ -1,7 +1,7 @@
 //! The RIFF container: layouts seen in practice, and malformed files.
 
 use heifer_webp_dec::Error;
-use heifer_webp_dec::container::{Animation, Bitstream, WebpFile};
+use heifer_webp_dec::container::{Bitstream, WebpFile};
 
 fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let mut out = id.to_vec();
@@ -127,12 +127,10 @@ fn animation() {
     ];
     let bytes = riff(&[vp8x(0x02, 8, 8), anim(), frames.concat()]);
     let file = WebpFile::parse(&bytes).unwrap();
+    let animation = file.animation.unwrap();
     assert_eq!(
-        file.animation,
-        Some(Animation {
-            background: [3, 2, 1, 4],
-            loop_count: 5
-        })
+        (animation.background, animation.loop_count),
+        ([3, 2, 1, 4], 5)
     );
     assert!(file.has_alpha);
     let [first, second] = &file.frames[..] else {
