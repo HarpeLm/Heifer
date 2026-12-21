@@ -1,11 +1,13 @@
 //! Inverse transforms of VP8 (RFC 6386 §14.3 and §14.4).
 
+// Only the coefficients of a corrupt stream are large enough to overflow: any value will do then,
+// and libwebp has a different one for each instruction set.
 const fn mul_cos(x: i32) -> i32 {
-    x + ((x * 20091) >> 16)
+    x + (x.wrapping_mul(20091) >> 16)
 }
 
 const fn mul_sin(x: i32) -> i32 {
-    (x * 35468) >> 16
+    x.wrapping_mul(35468) >> 16
 }
 
 const fn butterfly(i0: i32, i1: i32, i2: i32, i3: i32) -> [i32; 4] {
@@ -86,6 +88,15 @@ mod tests {
             idct_add(&coeffs, &mut full, 0, 4);
             idct_dc_add(dc, &mut short, 0, 4);
             assert_eq!(full, short, "dc {dc}");
+        }
+    }
+
+    #[test]
+    fn extreme_coefficients_do_not_overflow() {
+        for v in [i16::MIN, i16::MAX] {
+            idct_add(&[v; 16], &mut [0; 16], 0, 4);
+            idct_dc_add(v, &mut [0; 16], 0, 4);
+            iwht(&[v; 16]);
         }
     }
 
