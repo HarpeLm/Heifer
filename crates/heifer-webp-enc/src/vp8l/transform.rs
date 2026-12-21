@@ -176,8 +176,29 @@ impl<T: Clone> TileMap<T> {
     }
 }
 
+/// Whether the colour of a pixel does not show.
+const fn is_hidden(p: u32) -> bool {
+    p >> 24 == 0
+}
+
+/// Gives the fully transparent pixels the colours that `modes` predict, so that their residuals are
+/// zeros.
+pub(super) fn hide(px: &mut [u32], width: usize, modes: &TileMap<u8>) {
+    for i in 0..px.len() {
+        if is_hidden(px[i]) {
+            let (x, y) = (i % width, i / width);
+            let mode = modes.tiles[(y >> modes.bits) * modes.cols + (x >> modes.bits)];
+            let mut residual = [0];
+            residuals(px, width, y, x, mode, &mut residual);
+            px[i] = sub(px[i], residual[0]) & 0x00ff_ffff;
+        }
+    }
+}
+
 /// Chooses the predictor of each tile that makes the residuals cheapest under `costs`, which gives
-/// the model at a pixel position. `prices` is the cost of naming each mode, or `SKIP`.
+/// the model at a pixel position. `prices` is the cost of naming each mode, or `SKIP`. Unless
+/// `exact`, the colours of fully transparent pixels cost nothing: see [`hide`].
+#[allow(clippy::too_many_arguments)] // One call.
 pub(super) fn choose_predictors<'a>(
     px: &[u32],
     width: usize,
@@ -185,6 +206,7 @@ pub(super) fn choose_predictors<'a>(
     prices: &[u32; MODES],
     costs: impl Fn(usize, usize) -> &'a ChannelCosts + Sync,
     cross: Option<&TileMap<Cross>>,
+    exact: bool,
     workers: usize,
 ) -> TileMap<u8> {
     let height = px.len() / width;
@@ -208,6 +230,13 @@ pub(super) fn choose_predictors<'a>(
                 for y in ys.clone() {
                     let row = &mut buffer[..n];
                     residuals(px, width, y, x0, mode, row);
+                    if !exact {
+                        for (p, &source) in row.iter_mut().zip(&px[y * width + x0..]) {
+                            if is_hidden(source) {
+                                *p &= 0xff00_0000;
+                            }
+                        }
+                    }
                     if let Some(element) = element {
                         for p in row.iter_mut() {
                             *p = element.apply(*p);
