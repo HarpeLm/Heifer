@@ -300,7 +300,8 @@ pub(super) fn single_group(
     }
 }
 
-/// Splits the tiles in groups.
+/// Splits the tiles in groups, from those of an earlier parse when given.
+#[expect(clippy::too_many_arguments, reason = "all are needed")]
 pub(super) fn cluster(
     px: &[u32],
     width: usize,
@@ -308,6 +309,7 @@ pub(super) fn cluster(
     layout: Layout,
     bits: u32,
     effort: Effort,
+    from: Option<&Groups>,
     workers: usize,
 ) -> Clustering {
     let histograms = tile_histograms(px, width, tokens, layout, bits, workers);
@@ -315,21 +317,25 @@ pub(super) fn cluster(
     let mut map = TileMap::new(width, height, bits, 0u16);
     let one = single_group(px, width, tokens, layout);
 
-    // Start: tiles of similar cost per symbol under the code of the whole image.
-    let costs = one.groups.costs(0);
-    let mut order: Vec<(u32, u32)> = histograms
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| !h.is_empty())
-        .map(|(t, h)| {
-            let count: u32 = h.iter().map(|s| s.1).sum();
-            ((tile_cost(h, costs) / u64::from(count)) as u32, t as u32)
-        })
-        .collect();
-    order.sort_unstable();
-    let start = effort.start.min(order.len().div_ceil(2)).max(1);
-    for (i, &(_, t)) in order.iter().enumerate() {
-        map.tiles[t as usize] = (i * start / order.len()) as u16;
+    let mut start = 1;
+    if let Some(groups) = from {
+        start = groups.count();
+        map.tiles.copy_from_slice(&groups.map.tiles);
+    } else {
+        // Tiles of similar cost per symbol under the code of the whole image.
+        let costs = one.groups.costs(0);
+        let used = histograms.iter().enumerate().filter(|(_, h)| !h.is_empty());
+        let mut order: Vec<(u32, u32)> = used
+            .map(|(t, h)| {
+                let count: u32 = h.iter().map(|s| s.1).sum();
+                ((tile_cost(h, costs) / u64::from(count)) as u32, t as u32)
+            })
+            .collect();
+        order.sort_unstable();
+        start = effort.start.min(order.len().div_ceil(2)).max(start);
+        for (i, &(_, t)) in order.iter().enumerate() {
+            map.tiles[t as usize] = (i * start / order.len()) as u16;
+        }
     }
     let mut counts = collect(&histograms, &map.tiles, start, layout);
     for _ in 0..effort.rounds {
