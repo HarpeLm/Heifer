@@ -440,7 +440,7 @@ pub(super) fn subtract_green(px: &mut [u32]) {
     }
 }
 
-/// The colours of an image of at most 256, in increasing order.
+/// The colours of an image of at most 256, each followed by one that is cheap to tell from it.
 pub(super) fn palette(px: &[u32]) -> Option<Vec<u32>> {
     let mut colours: Vec<u32> = Vec::new();
     let mut table = ColourTable::default();
@@ -458,7 +458,23 @@ pub(super) fn palette(px: &[u32]) -> Option<Vec<u32>> {
         }
     }
     colours.sort_unstable();
+    for i in 1..colours.len() {
+        let last = colours[i - 1];
+        let next = (i..colours.len()).min_by_key(|&j| delta_bits(sub(colours[j], last)));
+        if let Some(next) = next {
+            colours[i..=next].rotate_right(1);
+        }
+    }
     Some(colours)
+}
+
+/// About the bits that the difference between two colours takes.
+fn delta_bits(delta: u32) -> u32 {
+    let bits = |d: u8| match d.min(d.wrapping_neg()) {
+        0 => 0,
+        size => 2 + size.ilog2(),
+    };
+    delta.to_le_bytes().map(bits).iter().sum()
 }
 
 /// Hash table from at most 256 colours to their index.
