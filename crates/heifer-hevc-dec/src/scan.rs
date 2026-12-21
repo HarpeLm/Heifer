@@ -17,67 +17,92 @@ pub enum ScanType {
 /// `ScanOrder[log2BlockSize][scanIdx]`: positions `(x, y)` in scan order, for block sizes
 /// 1×1 to 8×8 (`log2BlockSize` 0..=3). Used both inside 4×4 sub-blocks and for the order of
 /// sub-blocks within a transform block.
+#[inline]
 pub fn scan_order(log2_size: u8, scan: ScanType) -> &'static [(u8, u8)] {
-    &SCAN_ORDERS[usize::from(log2_size)][scan as usize]
+    let l = usize::from(log2_size);
+    let len = 1usize << (2 * l);
+    &SCAN_ORDERS[l][scan as usize][..len]
 }
 
 /// The inverse of [`scan_order`]: `scan_index(log2_size, scan)[y * size + x]` is the position
 /// of `(x, y)` in the scan order.
+#[inline]
 pub fn scan_index(log2_size: u8, scan: ScanType) -> &'static [u8] {
-    &SCAN_INDICES[usize::from(log2_size)][scan as usize]
+    let l = usize::from(log2_size);
+    let len = 1usize << (2 * l);
+    &SCAN_INDICES[l][scan as usize][..len]
 }
 
 /// `raster_index[n]` is the raster position `(y << 2) | x` of scan position `n` in a 4×4
 /// sub-block, so the residual loop reads it without unpacking a coordinate pair.
+#[inline]
 pub fn sub_raster(scan: ScanType) -> &'static [u8; 16] {
     &SUB_RASTER[scan as usize]
 }
 
-/// `[log2_size][scan type]` → positions.
-type ScanTables = [[Vec<(u8, u8)>; 3]; 4];
-
-static SCAN_ORDERS: std::sync::LazyLock<ScanTables> = std::sync::LazyLock::new(|| {
-    core::array::from_fn(|l| {
+/// `[log2_size][scan type]` → positions (valid prefix of length `(1 << log2_size)²`).
+static SCAN_ORDERS: [[[(u8, u8); 64]; 3]; 4] = {
+    let mut t = [[[(0u8, 0u8); 64]; 3]; 4];
+    let mut l = 0;
+    while l < 4 {
         let size = 1u8 << l;
-        [diagonal(size), horizontal(size), vertical(size)]
-    })
-});
+        t[l][0] = diagonal(size);
+        t[l][1] = horizontal(size);
+        t[l][2] = vertical(size);
+        l += 1;
+    }
+    t
+};
 
-/// `[log2_size][scan type]` → inverse positions.
-type ScanIndexTables = [[Vec<u8>; 3]; 4];
-
-static SCAN_INDICES: std::sync::LazyLock<ScanIndexTables> = std::sync::LazyLock::new(|| {
-    core::array::from_fn(|l| {
-        core::array::from_fn(|s| {
-            let size = 1usize << l;
-            let mut index = vec![0u8; size * size];
-            for (i, &(x, y)) in SCAN_ORDERS[l][s].iter().enumerate() {
-                index[usize::from(y) * size + usize::from(x)] = i as u8;
+/// `[log2_size][scan type]` → inverse positions (valid prefix of length `(1 << log2_size)²`).
+static SCAN_INDICES: [[[u8; 64]; 3]; 4] = {
+    let mut t = [[[0u8; 64]; 3]; 4];
+    let mut l = 0;
+    while l < 4 {
+        let size = 1usize << l;
+        let len = size * size;
+        let mut s = 0;
+        while s < 3 {
+            let mut i = 0;
+            while i < len {
+                let (x, y) = SCAN_ORDERS[l][s][i];
+                t[l][s][y as usize * size + x as usize] = i as u8;
+                i += 1;
             }
-            index
-        })
-    })
-});
+            s += 1;
+        }
+        l += 1;
+    }
+    t
+};
 
 /// `[scan type]` → raster index of each 4×4 scan position.
-static SUB_RASTER: std::sync::LazyLock<[[u8; 16]; 3]> = std::sync::LazyLock::new(|| {
-    core::array::from_fn(|s| {
-        let mut raster = [0u8; 16];
-        for (i, &(x, y)) in SCAN_ORDERS[2][s].iter().enumerate() {
-            raster[i] = (y << 2) | x;
+static SUB_RASTER: [[u8; 16]; 3] = {
+    let mut t = [[0u8; 16]; 3];
+    let mut s = 0;
+    while s < 3 {
+        let mut i = 0;
+        while i < 16 {
+            let (x, y) = SCAN_ORDERS[2][s][i];
+            t[s][i] = (y << 2) | x;
+            i += 1;
         }
-        raster
-    })
-});
+        s += 1;
+    }
+    t
+};
 
 /// Up-right diagonal scan (§6.5.3).
-fn diagonal(size: u8) -> Vec<(u8, u8)> {
-    let mut out = Vec::with_capacity(usize::from(size) * usize::from(size));
+const fn diagonal(size: u8) -> [(u8, u8); 64] {
+    let mut out = [(0u8, 0u8); 64];
+    let len = (size as usize) * (size as usize);
+    let mut idx = 0;
     let (mut x, mut y): (i16, i16) = (0, 0);
-    while out.len() < out.capacity() {
+    while idx < len {
         while y >= 0 {
-            if x < i16::from(size) && y < i16::from(size) {
-                out.push((x as u8, y as u8));
+            if x < size as i16 && y < size as i16 {
+                out[idx] = (x as u8, y as u8);
+                idx += 1;
             }
             y -= 1;
             x += 1;
@@ -89,17 +114,37 @@ fn diagonal(size: u8) -> Vec<(u8, u8)> {
 }
 
 /// Horizontal scan (§6.5.4): row by row.
-fn horizontal(size: u8) -> Vec<(u8, u8)> {
-    (0..size)
-        .flat_map(|y| (0..size).map(move |x| (x, y)))
-        .collect()
+const fn horizontal(size: u8) -> [(u8, u8); 64] {
+    let mut out = [(0u8, 0u8); 64];
+    let mut idx = 0;
+    let mut y = 0;
+    while y < size {
+        let mut x = 0;
+        while x < size {
+            out[idx] = (x, y);
+            idx += 1;
+            x += 1;
+        }
+        y += 1;
+    }
+    out
 }
 
 /// Vertical scan (§6.5.5): column by column.
-fn vertical(size: u8) -> Vec<(u8, u8)> {
-    (0..size)
-        .flat_map(|x| (0..size).map(move |y| (x, y)))
-        .collect()
+const fn vertical(size: u8) -> [(u8, u8); 64] {
+    let mut out = [(0u8, 0u8); 64];
+    let mut idx = 0;
+    let mut x = 0;
+    while x < size {
+        let mut y = 0;
+        while y < size {
+            out[idx] = (x, y);
+            idx += 1;
+            y += 1;
+        }
+        x += 1;
+    }
+    out
 }
 
 /// CTB address conversions between raster scan and tile scan, and tile IDs (§6.5.1).
