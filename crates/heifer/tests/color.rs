@@ -424,3 +424,160 @@ fn output_color_spaces_custom_icc_and_direct_hdr_encode_work() {
         });
     assert!(has_hlg_nclx);
 }
+
+fn wrap_hevc_with_nclx(
+    picture: &heifer_hevc_enc::encoder::EncodedPicture,
+    bit_depth: u8,
+    primaries: u16,
+    transfer: u16,
+    matrix: u16,
+    full_range: bool,
+) -> Vec<u8> {
+    use heifer_isobmff::boxes::HevcConfig;
+    use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        bit_depth,
+        picture.parameter_sets.clone(),
+    );
+    let mut spec = ImageSpec::new(picture.width, picture.height, config, &picture.slices);
+    spec.color = Some(ColorInfo::Nclx {
+        primaries,
+        transfer,
+        matrix,
+        full_range,
+    });
+    let mut writer = HeifWriter::new();
+    let id = writer.add_image(&spec);
+    writer.set_primary(id);
+    writer.finish()
+}
+
+#[test]
+fn h273_matrices_11_14_16_17_decode_and_15_remains_unsupported() {
+    use heifer_hevc_enc::encoder::{
+        ChromaFormat, CodingOptions, EncoderConfig, Planes16, encode_picture16_with,
+    };
+
+    let (w, h) = (8u32, 8u32);
+    let n = (w * h) as usize;
+    let coding = CodingOptions::new(ChromaFormat::Chroma444, true);
+
+    // 1. Lossless 8-bit RGB round-trip encoded as 10-bit 4:4:4 YCgCo-Re (matrix 16).
+    let rgb: Vec<[i32; 3]> = (0..n)
+        .map(|i| {
+            [
+                ((i * 37) % 256) as i32,
+                ((i * 73 + 19) % 256) as i32,
+                ((i * 11 + 200) % 256) as i32,
+            ]
+        })
+        .collect();
+    let mut y = Vec::with_capacity(n);
+    let mut cg = Vec::with_capacity(n);
+    let mut co = Vec::with_capacity(n);
+    for &[r, g, b] in &rgb {
+        let co_v = r - b;
+        let t = b + (co_v >> 1);
+        let cg_v = g - t;
+        let y_v = t + (cg_v >> 1);
+        y.push(y_v as u16);
+        cg.push((cg_v + 512) as u16);
+        co.push((co_v + 512) as u16);
+    }
+    let pic_re = encode_picture16_with(
+        w,
+        h,
+        Planes16 {
+            y: &y,
+            chroma: Some((&cg, &co)),
+            bit_depth: 10,
+        },
+        &coding,
+        &EncoderConfig::default(),
+    )
+    .unwrap();
+    let heic_re = wrap_hevc_with_nclx(&pic_re, 10, 1, 13, 16, true);
+    let decoded_re = heifer::decode(&heic_re).unwrap();
+    assert_eq!(decoded_re.bit_depth, 8);
+    for (px, &[r, g, b]) in decoded_re.data.chunks_exact(4).zip(&rgb) {
+        assert_eq!(&px[..3], &[r as u16, g as u16, b as u16]);
+    }
+
+    // 2. YCgCo-Ro (matrix 17), YDzDx (11), ICtCp (14) all decode without Unsupported.
+    let neutral = vec![512u16; n];
+    let pic_neutral = encode_picture16_with(
+        w,
+        h,
+        Planes16 {
+            y: &neutral,
+            chroma: Some((&neutral, &neutral)),
+            bit_depth: 10,
+        },
+        &coding,
+        &EncoderConfig::default(),
+    )
+    .unwrap();
+
+    let heic_ro = wrap_hevc_with_nclx(&pic_neutral, 10, 1, 13, 17, true);
+    assert_eq!(heifer::decode(&heic_ro).unwrap().bit_depth, 9);
+
+    let heic_ydzdx = wrap_hevc_with_nclx(&pic_neutral, 10, 10, 16, 11, true);
+    assert_eq!(heifer::decode(&heic_ydzdx).unwrap().bit_depth, 10);
+
+    // ICtCp (14) paired with PQ (16) and HLG (18) on BT.2020 (9), including HDR & tone-map paths.
+    for transfer in [16u16, 18u16] {
+        let heic_ictcp = wrap_hevc_with_nclx(&pic_neutral, 10, 9, transfer, 14, true);
+        let raw = heifer::decode(&heic_ictcp).unwrap();
+        assert_eq!((raw.width, raw.height, raw.bit_depth), (w, h, 10));
+        let hdr = heifer::decode_hdr(&heic_ictcp).unwrap();
+        assert_eq!((hdr.width, hdr.height), (w, h));
+        let srgb = heifer::decode_srgb(&heic_ictcp).unwrap();
+        assert_eq!((srgb.width, srgb.height), (w, h));
+    }
+
+    // 3. Matrix 15 (IPT-C2) stays refused because it requires Dolby Vision RPU reshaping metadata.
+    let heic_ipt = wrap_hevc_with_nclx(&pic_neutral, 10, 9, 16, 15, true);
+    assert!(matches!(
+        heifer::decode(&heic_ipt),
+        Err(heifer::Error::Unsupported(msg)) if msg.contains("colour matrix 15")
+    ));
+}
+
+#[test]
+fn smpte_428_xyz_nclx_decodes_to_srgb() {
+    use heifer_hevc_enc::encoder::{
+        ChromaFormat, CodingOptions, EncoderConfig, Planes16, encode_picture16_with,
+    };
+
+    // D65 white [0.950456, 1.0, 1.089058] encoded with ST 428-1 transfer V = (48 * L / 52.37)^(1/2.6)
+    // in 10-bit GBR (matrix 0: planes are G=Y, B=Z, R=X).
+    let enc = |l: f64| ((48.0 * l / 52.37).powf(1.0 / 2.6) * 1023.0).round() as u16;
+    let (w, h) = (8u32, 8u32);
+    let n = (w * h) as usize;
+    let pic = encode_picture16_with(
+        w,
+        h,
+        Planes16 {
+            y: &vec![enc(1.0); n],
+            chroma: Some((&vec![enc(1.089_058); n], &vec![enc(0.950_456); n])),
+            bit_depth: 10,
+        },
+        &CodingOptions::new(ChromaFormat::Chroma444, true),
+        &EncoderConfig::default(),
+    )
+    .unwrap();
+    let heic = wrap_hevc_with_nclx(&pic, 10, 10, 17, 0, true);
+    let srgb = heifer::decode_srgb(&heic).unwrap();
+    assert_eq!((srgb.width, srgb.height, srgb.bit_depth), (w, h, 10));
+    for c in 0..3 {
+        assert!(
+            srgb.data[c] >= 1015,
+            "expected D65 XYZ white -> sRGB white, got {:?}",
+            &srgb.data[..3]
+        );
+    }
+}
