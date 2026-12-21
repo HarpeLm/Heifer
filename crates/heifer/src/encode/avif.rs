@@ -26,6 +26,7 @@ impl EncodeOptions {
         match self.speed {
             EncodeSpeed::Fast => SpeedPreset::Fast,
             EncodeSpeed::Medium => SpeedPreset::Medium,
+            EncodeSpeed::Thorough => SpeedPreset::Thorough,
             EncodeSpeed::Slow => SpeedPreset::Slow,
         }
     }
