@@ -60,6 +60,9 @@ pub enum EncodeSpeed {
     /// Balanced speed and compression efficiency (default).
     #[default]
     Medium,
+    /// AVIF: [`Medium`](Self::Medium) with a wider intra mode search, about 20% slower for files
+    /// about 4% smaller. HEIC: same as [`Medium`](Self::Medium).
+    Thorough,
     /// Thorough search: wider motion search window and full partition trials.
     Slow,
 }
@@ -68,7 +71,7 @@ impl EncodeSpeed {
     const fn preset(self) -> SpeedPreset {
         match self {
             Self::Fast => SpeedPreset::Fast,
-            Self::Medium => SpeedPreset::Medium,
+            Self::Medium | Self::Thorough => SpeedPreset::Medium,
             Self::Slow => SpeedPreset::Slow,
         }
     }
