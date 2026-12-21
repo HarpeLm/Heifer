@@ -7,6 +7,7 @@
 //! `log_gain = min + (max − min) × map^(1 / gamma)` and `weight` moves from 0 (base rendition)
 //! to ±1 (alternate rendition) with the display headroom.
 
+use crate::control::ControlExt as _;
 use heifer_isobmff::{HeifFile, ItemId};
 
 use super::{HdrImage, Linearizer, Transfer};
@@ -629,20 +630,8 @@ mod tests {
 
     #[test]
     fn applies_iso_gain_map_with_display_headroom_limit() {
-        let base = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![128, 128, 128, 255],
-        };
-        let map = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![255, 255, 255, 255],
-        };
+        let base = crate::Image::new(1, 1, 8, false, vec![128, 128, 128, 255]);
+        let map = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
         let metadata = parse_metadata(&tmap_payload()).unwrap();
 
         let hdr = apply(
@@ -665,20 +654,8 @@ mod tests {
 
     #[test]
     fn applies_backward_iso_gain_map_from_hdr_base_to_sdr() {
-        let base = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![128, 128, 128, 255],
-        };
-        let map = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![255, 255, 255, 255],
-        };
+        let base = crate::Image::new(1, 1, 8, false, vec![128, 128, 128, 255]);
+        let map = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
         let mut metadata = parse_metadata(&tmap_payload()).unwrap();
         metadata.base_headroom = 2.0;
         metadata.alternate_headroom = 0.0;
@@ -692,20 +669,8 @@ mod tests {
 
     #[test]
     fn applies_per_channel_iso_gain_values() {
-        let base = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![255, 255, 255, 255],
-        };
-        let map = crate::Image {
-            width: 1,
-            height: 1,
-            bit_depth: 8,
-            has_alpha: false,
-            data: vec![0, 128, 255, 255],
-        };
+        let base = crate::Image::new(1, 1, 8, false, vec![255, 255, 255, 255]);
+        let map = crate::Image::new(1, 1, 8, false, vec![0, 128, 255, 255]);
         let mut metadata = parse_metadata(&tmap_payload()).unwrap();
         metadata.multichannel = true;
         metadata.alternate_headroom = 1.0;
