@@ -42,26 +42,41 @@ pub(crate) struct BinLog {
     /// Buffers of points given back, reused by the next ones.
     spare: Vec<Vec<u16>>,
     bits: u64,
-    cost: [[u32; 2]; 64],
+    /// Per context (`state << 1 | mps`) and bin: the cost of the bin and the context after it,
+    /// which spares the branches of [`ContextModel::update`].
+    steps: [[(u32, ContextModel); 2]; 128],
 }
 
 impl BinLog {
     pub(crate) fn new() -> Self {
-        let table = entropy_bits();
+        let cost =
+            entropy_bits().map(|c| c.map(|b| (f64::from(b) * ONE_BIT as f64).round() as u32));
+        let steps = core::array::from_fn(|i| {
+            core::array::from_fn(|bin| {
+                let mut ctx = ContextModel {
+                    state: (i >> 1) as u8,
+                    mps: (i & 1) as u8,
+                };
+                let bits = cost[usize::from(ctx.state.min(63))][usize::from(bin as u8 != ctx.mps)];
+                ctx.update(bin as u8);
+                (bits, ctx)
+            })
+        });
         Self {
             ops: Vec::with_capacity(1 << 16),
             spare: Vec::new(),
             bits: 0,
-            cost: table.map(|c| c.map(|b| (f64::from(b) * ONE_BIT as f64).round() as u32)),
+            steps,
         }
     }
 
     /// A bin coded with context `index` (whose model is `ctx`).
     #[inline]
     pub(crate) fn encode(&mut self, ctx: &mut ContextModel, index: usize, bin: u8) {
-        let lps = usize::from(bin != ctx.mps);
-        self.bits += u64::from(self.cost[usize::from(ctx.state.min(63))][lps]);
-        ctx.update(bin);
+        let (bits, next) = self.steps[(usize::from(ctx.state) << 1 | usize::from(ctx.mps)) & 127]
+            [usize::from(bin & 1)];
+        self.bits += u64::from(bits);
+        *ctx = next;
         self.ops.push(((index as u16) << 1) | u16::from(bin));
     }
 
