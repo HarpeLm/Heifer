@@ -105,7 +105,12 @@ fn lossless_and_12_bit_and_speeds_round_trip() {
     }
 
     let img = photo(64, 64, false);
-    for speed in [EncodeSpeed::Fast, EncodeSpeed::Medium, EncodeSpeed::Slow] {
+    for speed in [
+        EncodeSpeed::Fast,
+        EncodeSpeed::Medium,
+        EncodeSpeed::Thorough,
+        EncodeSpeed::Slow,
+    ] {
         let bytes = heifer::encode(&img, &avif().with_quality(80).with_speed(speed)).unwrap();
         let dec = heifer::decode(&bytes).unwrap();
         let diff = difference(&img, &dec);
