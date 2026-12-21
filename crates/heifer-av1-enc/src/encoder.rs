@@ -26,10 +26,11 @@ pub enum SpeedPreset {
     /// Balanced speed and compression efficiency (default): 4×4..64×64, rect partitions, `tx_mode_select`, deblocking & CDEF.
     #[default]
     Medium,
-    /// Medium with every luma intra mode and angle deltas: about 20% slower, files about 4% smaller.
-    Thorough,
     /// Thorough compression: full partitions (incl. AB & 4-way), angle deltas, filter intra, full tx set, CDEF & loop restoration.
     Slow,
+    // Declared after Slow so the existing variants keep their discriminants.
+    /// Medium with every luma intra mode and angle deltas: about 20% slower, files about 4% smaller.
+    Thorough,
 }
 
 /// Chroma format of the picture.
