@@ -535,6 +535,7 @@ fn still_speed_presets_round_trip() {
     for speed in [
         heifer::EncodeSpeed::Fast,
         heifer::EncodeSpeed::Medium,
+        heifer::EncodeSpeed::Thorough,
         heifer::EncodeSpeed::Slow,
     ] {
         let options = EncodeOptions::new().with_quality(80).with_speed(speed);
