@@ -3,8 +3,9 @@
 //! reference frames, in `inter` and `mc`), adds their residuals, then runs the loop filters
 //! (`filter`).
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::Error;
 use crate::cdf_tables::Cdfs;
@@ -358,7 +359,15 @@ fn decode_coded_typed<S: Sample>(
         }),
     };
     let multi_tile_par = threads > 1 && frame.tiles.len() > 1;
-    let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par);
+    let ti = &fh.tile_info;
+    let tile_rows = ti.rows as usize;
+    let tile_cols = ti.cols as usize;
+    let pipelined = multi_tile_par
+        && tile_rows >= 2
+        && frame.tiles.len() == tile_rows * tile_cols
+        && ti.mi_row_starts.len() == tile_rows + 1
+        && ti.mi_row_starts[1..tile_rows].iter().all(|&r| r % 16 == 0);
+    let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par || pipelined);
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
             let slot = slots[usize::from(idx)].clone();
@@ -388,6 +397,13 @@ fn decode_coded_typed<S: Sample>(
     } else {
         1
     }));
+    if pipelined {
+        saved = decode_multi_tile_pipelined(&mut f, frame, threads, &spare, keep)?;
+        if let Some(cdfs) = saved {
+            f.cdfs = cdfs; // frame_end_update_cdf()
+        }
+        return Ok(f.into_ref_frame());
+    }
     if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
         let mut tile_jobs: Vec<_> = frame.tiles.iter().zip(&mut results).collect();
@@ -447,6 +463,528 @@ fn decode_coded_typed<S: Sample>(
     }
     f.apply_filters(threads);
     Ok(f.into_ref_frame())
+}
+
+/// Single-scope tile-row-pipelined decode, plane merge, deblocking, horizontal seams, and CDEF.
+///
+/// Runs all ready work in one `std::thread::scope` without per-stage thread respawns, overlapping
+/// completed tile rows' merge/deblock/CDEF with decoding of slower tiles in other rows.
+fn decode_multi_tile_pipelined<'h, S: Sample>(
+    f: &mut FrameState<'h, S>,
+    frame: &CodedFrame<'h>,
+    threads: usize,
+    spare: &AtomicUsize,
+    keep: impl Fn(usize) -> bool + Sync,
+) -> Result<Option<Box<Cdfs>>, Error> {
+    let fh = f.fh;
+    let ti = &fh.tile_info;
+    let tile_rows = ti.rows as usize;
+    let tile_cols = ti.cols as usize;
+    let do_deblock = fh.loop_filter.level[0] != 0 || fh.loop_filter.level[1] != 0;
+    let uses_superres = fh.upscaled_width != fh.frame_width;
+    let uses_lr = fh.restoration.types[..f.num_planes]
+        .iter()
+        .any(|&t| t != RestorationType::None);
+    let cdef_possible = fh
+        .cdef
+        .y_pri_strength
+        .iter()
+        .chain(&fh.cdef.y_sec_strength)
+        .chain(&fh.cdef.uv_pri_strength)
+        .chain(&fh.cdef.uv_sec_strength)
+        .any(|&s| s != 0);
+    let early_cdef = cdef_possible && !uses_superres && !uses_lr;
+    let need_frame_meta = uses_superres
+        || uses_lr
+        || (!f.seq.reduced_still_picture_header && fh.refresh_frame_flags != 0);
+
+    let limits = filter::Limits::<S>::table(fh.loop_filter.sharpness, f.bit_depth);
+    let uniform_levels = do_deblock.then(|| f.deblock_uniform_levels()).flatten();
+    let fast_row_meta =
+        fh.is_intra() && !fh.allow_intrabc && uniform_levels.is_some() && !need_frame_meta;
+
+    // Split frame planes into disjoint 64-row luma bands before entering the worker scope.
+    let mut planes = std::mem::take(&mut f.planes);
+    let total_rows = planes[0].data.len() / planes[0].stride;
+    let band_starts: Vec<usize> = (0..total_rows).step_by(64).collect();
+    let n_bands = band_starts.len();
+    let band_strides: Vec<usize> = planes.iter().map(|p| p.stride).collect();
+    let sub = (f.sub_x, f.sub_y);
+
+    let mut per_plane_bands: Vec<_> = planes
+        .iter_mut()
+        .enumerate()
+        .map(|(plane, p)| {
+            let sy = if plane > 0 { sub.1 } else { 0 };
+            let cuts: Vec<usize> = band_starts.iter().map(|&y| y >> sy).collect();
+            filter::bands(&mut p.data, p.stride, &cuts).into_iter()
+        })
+        .collect();
+    let band_slots: Vec<Mutex<Option<Vec<filter::Band<'_, S>>>>> = (0..n_bands)
+        .map(|_| {
+            let grp = per_plane_bands
+                .iter_mut()
+                .filter_map(Iterator::next)
+                .collect();
+            Mutex::new(Some(grp))
+        })
+        .collect();
+    drop(per_plane_bands);
+
+    // Map each band to its owning tile row (guaranteed exact by `mi_row_starts[1..tile_rows] % 16 == 0`).
+    let row_band_ranges: Vec<std::ops::Range<usize>> = (0..tile_rows)
+        .map(|tr| {
+            let lo = ti.mi_row_starts[tr] as usize / 16;
+            let hi = if tr + 1 == tile_rows {
+                n_bands
+            } else {
+                ti.mi_row_starts[tr + 1] as usize / 16
+            };
+            lo..hi
+        })
+        .collect();
+    let mut band_to_row = vec![0usize; n_bands];
+    for (tr, range) in row_band_ranges.iter().enumerate() {
+        for b in range.clone() {
+            band_to_row[b] = tr;
+        }
+    }
+
+    // Per-seam 4-row CDEF neighbor buffers (`[above_2, below_2]` per plane).
+    let n_seams = if do_deblock || early_cdef {
+        n_bands.saturating_sub(1)
+    } else {
+        0
+    };
+    let n_cdefs = if early_cdef { n_bands } else { 0 };
+    let seam_edges: Vec<OnceLock<Vec<Vec<S>>>> =
+        (0..n_bands + 1).map(|_| OnceLock::new()).collect();
+    if early_cdef {
+        let zero_edges = |n_rows: usize| -> Vec<Vec<S>> {
+            band_strides
+                .iter()
+                .map(|&st| vec![S::ZERO; n_rows * st])
+                .collect()
+        };
+        let _ = seam_edges[0].set(zero_edges(4));
+        let _ = seam_edges[n_bands].set(zero_edges(4));
+    }
+
+    // Order tile decode tasks: largest tiles first (matching LPT so the biggest tiles immediately
+    // grab spare painter threads on P-cores).
+    let mut tile_order: Vec<usize> = (0..frame.tiles.len()).collect();
+    tile_order.sort_by_key(|&i| std::cmp::Reverse(frame.tiles[i].data.len()));
+
+    type RowTiles<'a, T> = Mutex<Vec<(usize, FrameState<'a, T>)>>;
+    let row_tiles: Vec<RowTiles<'h, S>> = (0..tile_rows)
+        .map(|_| Mutex::new(Vec::with_capacity(tile_cols)))
+        .collect();
+    let row_states: Vec<OnceLock<FrameState<'h, S>>> =
+        (0..tile_rows).map(|_| OnceLock::new()).collect();
+    let row_plane_lists: Vec<OnceLock<Vec<TilePlanes<S>>>> =
+        (0..tile_rows).map(|_| OnceLock::new()).collect();
+    let row_bands_left: Vec<AtomicUsize> = row_band_ranges
+        .iter()
+        .map(|r| AtomicUsize::new(r.len()))
+        .collect();
+    let row_tiles_left: Vec<AtomicUsize> = (0..tile_rows)
+        .map(|_| AtomicUsize::new(tile_cols))
+        .collect();
+    let seam_ready: Vec<AtomicUsize> = (0..n_bands + 1).map(|_| AtomicUsize::new(0)).collect();
+    let cdef_ready: Vec<AtomicUsize> = (0..n_bands)
+        .map(|b| AtomicUsize::new(usize::from(b == 0) + usize::from(b + 1 == n_bands)))
+        .collect();
+    let saved_cdf: Mutex<Option<Box<Cdfs>>> = Mutex::new(None);
+    let waiting = AtomicUsize::new(frame.tiles.len());
+
+    #[derive(Clone, Copy)]
+    enum Task {
+        Tile(usize),
+        MergeRow(usize),
+        BandWork(usize),
+        SeamWork(usize),
+        CdefWork(usize),
+    }
+
+    struct Sched {
+        tiles: VecDeque<usize>,
+        merges: VecDeque<usize>,
+        bands: VecDeque<usize>,
+        seams: VecDeque<usize>,
+        cdefs: VecDeque<usize>,
+        band_busy: Vec<bool>,
+        remaining: usize,
+        aborted: bool,
+        error: Option<Error>,
+    }
+
+    let total_tasks = frame.tiles.len() + tile_rows + n_bands + n_seams + n_cdefs;
+    let sched = Mutex::new(Sched {
+        tiles: tile_order.into_iter().collect(),
+        merges: VecDeque::new(),
+        bands: VecDeque::new(),
+        seams: VecDeque::new(),
+        cdefs: VecDeque::new(),
+        band_busy: vec![false; n_bands],
+        remaining: total_tasks,
+        aborted: false,
+        error: None,
+    });
+    let cv = Condvar::new();
+
+    let pop_task = |s: &mut Sched| -> Option<Task> {
+        if let Some(i) = s.tiles.pop_front() {
+            return Some(Task::Tile(i));
+        }
+        if let Some(tr) = s.merges.pop_front() {
+            return Some(Task::MergeRow(tr));
+        }
+        if let Some(idx) = s.bands.iter().position(|&b| !s.band_busy[b]) {
+            let b = s.bands.remove(idx).expect("band index valid");
+            s.band_busy[b] = true;
+            return Some(Task::BandWork(b));
+        }
+        if let Some(idx) = s
+            .seams
+            .iter()
+            .position(|&sm| !s.band_busy[sm - 1] && !s.band_busy[sm])
+        {
+            let sm = s.seams.remove(idx).expect("seam index valid");
+            s.band_busy[sm - 1] = true;
+            s.band_busy[sm] = true;
+            return Some(Task::SeamWork(sm));
+        }
+        if let Some(idx) = s.cdefs.iter().position(|&b| !s.band_busy[b]) {
+            let b = s.cdefs.remove(idx).expect("cdef index valid");
+            s.band_busy[b] = true;
+            return Some(Task::CdefWork(b));
+        }
+        None
+    };
+
+    let worker = || {
+        // Ensure a panic in any worker unblocks all peers waiting on the Condvar.
+        struct PanicGuard<'a> {
+            sched: &'a Mutex<Sched>,
+            cv: &'a Condvar,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut s = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.aborted = true;
+                    self.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            sched: &sched,
+            cv: &cv,
+            armed: true,
+        };
+        let f_ref: &FrameState<'h, S> = f;
+
+        loop {
+            let task = {
+                let mut s = sched.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if s.aborted || s.remaining == 0 {
+                        guard.armed = false;
+                        return;
+                    }
+                    if let Some(t) = pop_task(&mut s) {
+                        break t;
+                    }
+                    s = cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+
+            let mut push_merges = None;
+            let mut push_bands = None;
+            let mut push_seams = [None, None];
+            let mut push_cdefs = [None, None];
+
+            match task {
+                Task::Tile(num) => {
+                    waiting.fetch_sub(1, Ordering::Relaxed);
+                    let tile = &frame.tiles[num];
+                    let res = f_ref.decode_tile(tile, spare);
+                    if waiting.load(Ordering::Relaxed) == 0 {
+                        spare.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match res {
+                        Ok((t, cdfs)) => {
+                            if keep(num) {
+                                *saved_cdf.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(cdfs);
+                            }
+                            let tr = tile.row as usize;
+                            row_tiles[tr]
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push((num, t));
+                            if row_tiles_left[tr].fetch_sub(1, Ordering::AcqRel) == 1 {
+                                push_merges = Some(tr);
+                            }
+                        }
+                        Err(e) => {
+                            let mut s = sched.lock().unwrap_or_else(PoisonError::into_inner);
+                            if s.error.is_none() {
+                                s.error = Some(e);
+                            }
+                            s.aborted = true;
+                            cv.notify_all();
+                            guard.armed = false;
+                            return;
+                        }
+                    }
+                }
+                Task::MergeRow(tr) => {
+                    let mut tiles = std::mem::take(
+                        &mut *row_tiles[tr].lock().unwrap_or_else(PoisonError::into_inner),
+                    );
+                    tiles.sort_by_key(|(num, _)| *num);
+                    let mut tp_list = Vec::with_capacity(tiles.len());
+                    if tile_cols == 1 {
+                        let (_, mut single) = tiles.pop().expect("single tile in row");
+                        tp_list.push(TilePlanes {
+                            planes: std::mem::take(&mut single.planes),
+                            mi_row_end: single.mi_row_end,
+                            mi_col_end: single.mi_col_end,
+                        });
+                        let _ = row_states[tr].set(single);
+                    } else {
+                        let row_lo = ti.mi_row_starts[tr] as usize;
+                        let row_hi = ti.mi_row_starts[tr + 1] as usize;
+                        let mut rs = FrameState::<S>::for_row_merge(
+                            f_ref.seq,
+                            f_ref.fh,
+                            f_ref.cdfs.clone(),
+                            row_lo..row_hi,
+                            0..f_ref.mi_cols,
+                            fast_row_meta,
+                        );
+                        for (_, mut t) in tiles {
+                            if fast_row_meta {
+                                rs.merge_filter_only(&t);
+                            } else {
+                                rs.merge(&t);
+                            }
+                            rs.lr_written.append(&mut t.lr_written);
+                            tp_list.push(TilePlanes {
+                                planes: std::mem::take(&mut t.planes),
+                                mi_row_end: t.mi_row_end,
+                                mi_col_end: t.mi_col_end,
+                            });
+                        }
+                        let _ = row_states[tr].set(rs);
+                    }
+                    let _ = row_plane_lists[tr].set(tp_list);
+                    push_bands = Some(row_band_ranges[tr].clone());
+                }
+                Task::BandWork(b) => {
+                    let tr = band_to_row[b];
+                    let rs = row_states[tr].get().expect("row merged");
+                    let tp_list = row_plane_lists[tr].get().expect("row planes ready");
+                    let mut bands = band_slots[b]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("band slot owned");
+                    for (plane, out) in bands.iter_mut().enumerate() {
+                        let (sx, sy) = if plane > 0 { sub } else { (0, 0) };
+                        let first = out.first;
+                        let end = first + out.rows();
+                        for t in tp_list {
+                            let p = &t.planes[plane];
+                            let row_lo = first.max(p.y0);
+                            let row_hi = end.min((t.mi_row_end * 4) >> sy);
+                            if row_lo < row_hi {
+                                copy_rect(
+                                    out.data,
+                                    (out.stride, first, 0),
+                                    &p.data,
+                                    (p.stride, p.y0, p.x0),
+                                    &(row_lo..row_hi),
+                                    &(p.x0..(t.mi_col_end * 4) >> sx),
+                                );
+                            }
+                        }
+                    }
+                    if do_deblock {
+                        rs.deblock_band(&mut bands, &uniform_levels, &limits);
+                    }
+                    *band_slots[b].lock().unwrap_or_else(PoisonError::into_inner) = Some(bands);
+                    let _ = row_bands_left[tr].fetch_sub(1, Ordering::AcqRel);
+                    if n_seams > 0 {
+                        if b > 0 && seam_ready[b].fetch_add(1, Ordering::AcqRel) == 1 {
+                            push_seams[0] = Some(b);
+                        }
+                        if b + 1 < n_bands && seam_ready[b + 1].fetch_add(1, Ordering::AcqRel) == 1
+                        {
+                            push_seams[1] = Some(b + 1);
+                        }
+                    }
+                }
+                Task::SeamWork(sm) => {
+                    let above_rs = row_states[band_to_row[sm - 1]]
+                        .get()
+                        .expect("above row merged");
+                    let below_rs = row_states[band_to_row[sm]].get().expect("below row merged");
+                    let mut above = band_slots[sm - 1]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("above band slot owned");
+                    let mut below = band_slots[sm]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("below band slot owned");
+                    if do_deblock {
+                        below_rs.deblock_seam(
+                            above_rs,
+                            &mut above,
+                            &mut below,
+                            &uniform_levels,
+                            &limits,
+                        );
+                    }
+                    if early_cdef {
+                        let edges: Vec<Vec<S>> = above
+                            .iter()
+                            .zip(below.iter())
+                            .map(|(ab, bl)| {
+                                let st = ab.stride;
+                                let mut buf = Vec::with_capacity(4 * st);
+                                let a_off = ab.data.len() - 2 * st;
+                                buf.extend_from_slice(&ab.data[a_off..]);
+                                buf.extend_from_slice(&bl.data[..2 * st]);
+                                buf
+                            })
+                            .collect();
+                        let _ = seam_edges[sm].set(edges);
+                    }
+                    *band_slots[sm - 1]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(above);
+                    *band_slots[sm]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(below);
+                    if early_cdef {
+                        if cdef_ready[sm - 1].fetch_add(1, Ordering::AcqRel) == 1 {
+                            push_cdefs[0] = Some(sm - 1);
+                        }
+                        if cdef_ready[sm].fetch_add(1, Ordering::AcqRel) == 1 {
+                            push_cdefs[1] = Some(sm);
+                        }
+                    }
+                }
+                Task::CdefWork(b) => {
+                    let rs = row_states[band_to_row[b]].get().expect("row merged");
+                    let above_e = seam_edges[b].get().expect("above cdef edges");
+                    let below_e = seam_edges[b + 1].get().expect("below cdef edges");
+                    let above_refs: Vec<&[S]> = above_e
+                        .iter()
+                        .zip(&band_strides)
+                        .map(|(e, &st)| &e[..2 * st])
+                        .collect();
+                    let below_refs: Vec<&[S]> = below_e
+                        .iter()
+                        .zip(&band_strides)
+                        .map(|(e, &st)| &e[2 * st..])
+                        .collect();
+                    let mut bands = band_slots[b]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("band slot owned");
+                    rs.cdef_band_with_edges(&mut bands, &above_refs, &below_refs);
+                    *band_slots[b].lock().unwrap_or_else(PoisonError::into_inner) = Some(bands);
+                }
+            }
+
+            {
+                let mut s = sched.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut released_band = false;
+                match task {
+                    Task::BandWork(b) | Task::CdefWork(b) => {
+                        s.band_busy[b] = false;
+                        released_band = true;
+                    }
+                    Task::SeamWork(sm) => {
+                        s.band_busy[sm - 1] = false;
+                        s.band_busy[sm] = false;
+                        released_band = true;
+                    }
+                    Task::Tile(_) | Task::MergeRow(_) => {}
+                }
+                let mut added = 0usize;
+                if let Some(tr) = push_merges {
+                    s.merges.push_back(tr);
+                    added += 1;
+                }
+                if let Some(range) = push_bands {
+                    for b in range {
+                        s.bands.push_back(b);
+                        added += 1;
+                    }
+                }
+                for sm in push_seams.into_iter().flatten() {
+                    s.seams.push_back(sm);
+                    added += 1;
+                }
+                for b in push_cdefs.into_iter().flatten() {
+                    s.cdefs.push_back(b);
+                    added += 1;
+                }
+                s.remaining -= 1;
+                if s.remaining == 0
+                    || added > 1
+                    || (released_band
+                        && (!s.seams.is_empty() || !s.cdefs.is_empty() || !s.bands.is_empty()))
+                {
+                    cv.notify_all();
+                } else if added == 1 {
+                    cv.notify_one();
+                }
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+
+    drop(band_slots);
+    f.planes = planes;
+
+    if let Some(err) = sched
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .error
+    {
+        return Err(err);
+    }
+
+    if need_frame_meta {
+        for rs_cell in row_states {
+            if let Some(rs) = rs_cell.into_inner() {
+                f.merge(&rs);
+            }
+        }
+    }
+    if uses_superres || uses_lr {
+        f.apply_post_deblock_filters(threads);
+    }
+
+    Ok(saved_cdf
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Copies `rows` × `cols` of `src` to `dst`, each given as (stride, first row, first column).
@@ -671,6 +1209,110 @@ impl<'h, S: Sample> FrameState<'h, S> {
         f
     }
 
+    /// Lightweight row state for pipelined tile-row merging without allocating unused planes or
+    /// tile-only arrays (`uv_modes`, `tx_sizes`, `tx_types`, and on uniform intra still frames
+    /// `y_modes`, `mi_sizes`, `segment_ids`).
+    fn for_row_merge(
+        seq: &'h SequenceHeader,
+        fh: &'h FrameHeader,
+        cdfs: Box<Cdfs>,
+        area_rows: std::ops::Range<usize>,
+        area_cols: std::ops::Range<usize>,
+        filter_only: bool,
+    ) -> Self {
+        let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
+        let mi_stride = area_cols.len().next_multiple_of(32);
+        let rows = area_rows.len().next_multiple_of(32);
+        let num_planes = if seq.color.monochrome { 1 } else { 3 };
+        let (sub_x, sub_y) = (
+            usize::from(seq.color.subsampling_x),
+            usize::from(seq.color.subsampling_y),
+        );
+        let units = mi_stride * rows;
+        let meta_units = if filter_only { 0 } else { units };
+        let inter_units = if filter_only || (fh.is_intra() && !fh.allow_intrabc) {
+            0
+        } else {
+            units
+        };
+        let delta_lf_units = if filter_only || !fh.delta_lf_present {
+            0
+        } else {
+            units
+        };
+        Self {
+            seq,
+            fh,
+            cdfs,
+            sub_x,
+            sub_y,
+            num_planes,
+            bit_depth: u32::from(seq.color.bit_depth),
+            mi_rows,
+            mi_cols,
+            mi_row0: area_rows.start,
+            mi_col0: area_cols.start,
+            mi_row_end: area_rows.end,
+            mi_col_end: area_cols.end,
+            mi_stride,
+            planes: Vec::new(),
+            y_modes: vec![0; meta_units],
+            uv_modes: Vec::new(),
+            mi_sizes: vec![0; meta_units],
+            skips: vec![false; units],
+            segment_ids: vec![0; meta_units],
+            tx_sizes: Vec::new(),
+            is_inters: Vec::new(),
+            skip_modes: Vec::new(),
+            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
+            mvs: vec![[[0; 2]; 2]; inter_units],
+            interp_filters: Vec::new(),
+            comp_group_idxs: Vec::new(),
+            compound_idxs: Vec::new(),
+            refs: Default::default(),
+            prev_segment_ids: Arc::default(),
+            motion_field: Arc::default(),
+            tx_types: Vec::new(),
+            cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
+            delta_lfs: vec![[0; 4]; delta_lf_units],
+            lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
+            lr_units: Default::default(),
+            lr_written: Vec::new(),
+            deblocked_inside: false,
+            tile_areas: Vec::new(),
+        }
+    }
+
+    /// Merges only the arrays read by uniform intra deblocking and CDEF (`skips`, `lf_sizes`, `cdef_idx`).
+    fn merge_filter_only(&mut self, t: &Self) {
+        let (rows, cols) = (t.mi_row0..t.mi_row_end, t.mi_col0..t.mi_col_end);
+        let (dst, src) = (
+            (self.mi_stride, self.mi_row0, self.mi_col0),
+            (t.mi_stride, t.mi_row0, t.mi_col0),
+        );
+        copy_rect(&mut self.skips, dst, &t.skips, src, &rows, &cols);
+        let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
+        for plane in 0..self.num_planes {
+            let (sx, sy) = self.sub(plane);
+            copy_rect(
+                &mut self.lf_sizes[plane],
+                (self.mi_stride, self.mi_row0 >> sy, self.mi_col0 >> sx),
+                &t.lf_sizes[plane],
+                (t.mi_stride, t.mi_row0 >> sy, t.mi_col0 >> sx),
+                &scaled(&rows, 1 << sy),
+                &scaled(&cols, 1 << sx),
+            );
+        }
+        copy_rect(
+            &mut self.cdef_idx,
+            (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16),
+            &t.cdef_idx,
+            (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16),
+            &scaled(&rows, 16),
+            &scaled(&cols, 16),
+        );
+    }
+
     fn sub(&self, plane: usize) -> (usize, usize) {
         if plane > 0 {
             (self.sub_x, self.sub_y)
@@ -726,7 +1368,10 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn merge(&mut self, t: &Self) {
         // Nothing reads what blocks write past the frame.
         let (rows, cols) = (t.mi_row0..t.mi_row_end, t.mi_col0..t.mi_col_end);
-        let (dst, src) = ((self.mi_stride, 0, 0), (t.mi_stride, t.mi_row0, t.mi_col0));
+        let (dst, src) = (
+            (self.mi_stride, self.mi_row0, self.mi_col0),
+            (t.mi_stride, t.mi_row0, t.mi_col0),
+        );
         macro_rules! copy {
             ($($field:ident $([$i:literal])?),*) => {$(
                 copy_rect(&mut self.$field$([$i])?, dst, &t.$field$([$i])?, src, &rows, &cols);
@@ -748,7 +1393,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             let (sx, sy) = self.sub(plane);
             copy_rect(
                 &mut self.lf_sizes[plane],
-                (self.mi_stride, 0, 0),
+                (self.mi_stride, self.mi_row0 >> sy, self.mi_col0 >> sx),
                 &t.lf_sizes[plane],
                 (t.mi_stride, t.mi_row0 >> sy, t.mi_col0 >> sx),
                 &scaled(&rows, 1 << sy),
@@ -757,11 +1402,13 @@ impl<'h, S: Sample> FrameState<'h, S> {
         }
         // Each unit is read by the tile holding its top left superblock.
         for &(plane, index, unit) in &t.lr_written {
-            self.lr_units[plane][index] = unit;
+            if !self.lr_units[plane].is_empty() {
+                self.lr_units[plane][index] = unit;
+            }
         }
         copy_rect(
             &mut self.cdef_idx,
-            (self.mi_stride / 16, 0, 0),
+            (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16),
             &t.cdef_idx,
             (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16),
             &scaled(&rows, 16),
