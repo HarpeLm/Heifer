@@ -18,6 +18,11 @@ pub(super) struct Coding {
     pub cache_sampling: usize,
     /// Rounds of optimal parsing after the greedy parse.
     pub passes: usize,
+    /// Shortest copy from afar in the first parse. Residuals take few bits, so that short copies
+    /// are a bad start.
+    pub far_min: usize,
+    /// Rounds that group the tiles from scratch, the others starting from the last groups.
+    pub fresh: usize,
     pub search: Search,
     /// Tile size and effort of the groups of prefix codes; none for the images of the transforms,
     /// where the format has a single group.
@@ -34,24 +39,36 @@ pub(super) struct Parsed {
 /// Parses an image and groups its tiles.
 pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -> Parsed {
     let chains = (coding.search.depth > 0).then(|| Chains::new(px));
-    let mut tokens = lz77::greedy(px, width, chains.as_ref());
+    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min);
     let (bits, hits) = choose_cache(px, width, &mut tokens, coding, workers);
     let layout = Layout { cache_bits: bits };
-    let group = |tokens: &[Token], sizes: (u32, u32)| match coding.groups {
-        Some((_, effort)) => (sizes.0..=sizes.1)
-            .map(|bits| cluster(px, width, tokens, layout, bits, effort, workers))
+    // Looks at all the tile sizes, or starts from the groups of the last parse.
+    let group = |tokens: &[Token], from: Option<&Groups>| {
+        let sizes = coding.groups.filter(|_| from.is_none_or(|g| g.count() > 1));
+        let ((first, last), effort) = sizes?;
+        let (first, last) = from.map_or((first, last), |g| (g.map.bits, g.map.bits));
+        (first..=last)
+            .map(|bits| cluster(px, width, tokens, layout, bits, effort, from, workers))
             .min_by(|a, b| a.bits.total_cmp(&b.bits))
-            .unwrap_or_else(|| single_group(px, width, tokens, layout)),
-        None => single_group(px, width, tokens, layout),
     };
-    let sizes = coding.groups.map_or((0, 0), |g| g.0);
-    let mut clustering = group(&tokens, sizes);
+    let mut clustering =
+        group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout));
     if let Some(chains) = &chains {
-        for _ in 0..coding.passes {
-            let groups = &clustering.groups;
-            tokens = lz77::optimal(px, width, &hits, chains, groups, coding.search, workers);
-            let bits = groups.map.bits.clamp(sizes.0, sizes.1);
-            clustering = group(&tokens, (bits, bits));
+        let mut before = f32::MAX;
+        for pass in 0..coding.passes {
+            let old = &clustering.groups;
+            let new = lz77::optimal(px, width, &hits, chains, old, coding.search, workers);
+            let from = (pass >= coding.fresh).then_some(old);
+            let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
+            let bits = groups.bits + extra_bits(&new) as f32;
+            if bits < before {
+                (tokens, clustering) = (new, groups);
+            }
+            // Later passes gain less.
+            if bits > before * (1.0 - MIN_GAIN) {
+                break;
+            }
+            before = bits;
         }
     }
     let Clustering { groups, counts, .. } = clustering;
@@ -83,7 +100,7 @@ fn choose_cache(
                 start: 16,
                 rounds: 1,
             };
-            cluster(px, width, tokens, plain, bits, effort, workers).groups
+            cluster(px, width, tokens, plain, bits, effort, None, workers).groups
         }
         None => Groups::single(plain, width, height, &histogram(px, tokens, plain)),
     };
@@ -159,6 +176,9 @@ fn choose_cache(
     (index.bits as u32, index.hits)
 }
 
+/// Share of the size that a round of parsing must gain for another one to follow.
+const MIN_GAIN: f32 = 0.0005;
+
 /// Rows in each band of the sample that decides the size of the colour cache.
 const SAMPLED_ROWS: usize = 16;
 
@@ -187,12 +207,15 @@ impl IndexCosts {
 /// Estimated bits of an image after a quick parse, with one prefix code for all.
 pub(super) fn estimate(px: &[u32], tokens: &[Token]) -> f32 {
     let layout = Layout { cache_bits: 0 };
-    let extra = |v| prefix(v).1;
+    total_bits(&histogram(px, tokens, layout), layout) + extra_bits(tokens) as f32
+}
+
+/// Bits of the lengths and distances of copies that prefix codes do not hold.
+fn extra_bits(tokens: &[Token]) -> u32 {
     let copies = tokens.iter().filter(|t| t.length > 0);
-    let extra: u32 = copies
-        .map(|t| extra(u32::from(t.length)) + extra(t.code))
-        .sum();
-    total_bits(&histogram(px, tokens, layout), layout) + extra as f32
+    copies
+        .map(|t| prefix(u32::from(t.length)).1 + prefix(t.code).1)
+        .sum()
 }
 
 /// Writes an image. `main` tells the image proper from those of the transforms.
@@ -258,9 +281,12 @@ pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
         max_cache_bits: 0,
         cache_sampling: 1,
         passes: 2,
+        fresh: 0,
+        far_min: 8,
         search: Search {
             near: 120,
             depth: 16,
+            long_depth: 4,
             nice: 256,
         },
         groups: None,
