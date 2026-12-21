@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
+use bool_reader::BoolReader;
 use header::Header;
-use parse::{ModeParser, Row, TokenParser, parsers};
+use parse::{Contexts, ModeParser, Row, TokenParser, parsers};
 use recon::{Band, Border, Reconstructor, RowContext};
 use strip::{Strip, Tail, rgba_lines};
 
@@ -58,8 +59,8 @@ pub struct RgbaImage {
 /// Macroblocks that make starting one more thread worth it.
 const MACROBLOCKS_PER_THREAD: usize = 120;
 
-/// More threads than this only wait: a single one can read the coefficients, and by then the others
-/// keep up with it.
+/// More threads than this hardly help. With a single token partition, only one can read the
+/// coefficients, and fewer already keep up with it.
 const MAX_THREADS: usize = 6;
 
 /// Decodes the payload of a `VP8 ` chunk on all available cores. Pictures of more than
@@ -118,7 +119,7 @@ fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(
     // Threads work on consecutive rows, and the first of these rows reads the border of one more.
     let borders: Vec<Border> = (0..=threads).map(|_| Border::new(mb_width)).collect();
     let simple_filter = header.simple_filter;
-    let (modes, tokens) = parsers(header);
+    let (modes, tokens, partitions) = parsers(header);
     let shared = Shared {
         mb_width,
         mb_height,
@@ -127,6 +128,8 @@ fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(
         simple_filter,
         borders: &borders,
         tails: borders.iter().map(|_| Tail::default()).collect(),
+        contexts: borders.iter().map(|_| Contexts::new(mb_width)).collect(),
+        tokens,
         // Some rows in advance keep the other threads busy when parsing is uneven.
         max_queue: 2 * threads - 1,
         stopped: AtomicBool::new(false),
@@ -134,7 +137,8 @@ fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(
         state: Mutex::new(State {
             modes: Some(modes),
             modes_left: mb_height,
-            tokens: Some(tokens),
+            partitions: partitions.into_iter().map(Some).collect(),
+            tokens_started: 0,
             with_modes: VecDeque::new(),
             parsed: VecDeque::new(),
             spare: Vec::new(),
@@ -182,9 +186,9 @@ enum Output<'p> {
     Rgba(&'p mut [u8]),
 }
 
-/// What the threads decoding a picture share. Rows go through three steps: reading the modes, then
-/// the coefficients, which only one thread at a time can do, then reconstructing and filtering,
-/// which many can. Each thread takes the next thing to do.
+/// What the threads decoding a picture share. Rows go through three steps: reading the modes, which
+/// only one thread at a time can do, then the coefficients, one thread per partition, then
+/// reconstructing and filtering, which many can. Each thread takes the next thing to do.
 struct Shared<'a, 'p> {
     mb_width: usize,
     mb_height: usize,
@@ -196,6 +200,9 @@ struct Shared<'a, 'p> {
     borders: &'a [Border],
     /// Likewise, for the conversion to RGBA.
     tails: Vec<Tail>,
+    /// Likewise, for the coefficients.
+    contexts: Vec<Contexts>,
+    tokens: TokenParser,
     /// Most rows waiting for a step.
     max_queue: usize,
     /// Set when a thread fails, for those that wait for it.
@@ -209,11 +216,14 @@ struct State<'a, 'p> {
     modes: Option<ModeParser<'a>>,
     /// How many rows are left to it.
     modes_left: usize,
-    /// Taken by the thread that reads coefficients.
-    tokens: Option<TokenParser<'a>>,
-    /// Rows whose modes are read, then those whose coefficients are too.
+    /// Taken by the threads that read coefficients: row `y` is in partition `y % partitions.len()`.
+    partitions: Vec<Option<BoolReader<'a>>>,
+    /// How many rows threads have started to read the coefficients of.
+    tokens_started: usize,
+    /// Rows whose modes are read.
     with_modes: VecDeque<Row>,
-    parsed: VecDeque<Row>,
+    /// The next rows, in order: `None` while a thread reads the coefficients.
+    parsed: VecDeque<Option<Row>>,
     /// Rows to reuse.
     spare: Vec<Row>,
     /// How many rows threads have started to reconstruct.
@@ -257,14 +267,23 @@ impl<'a, 'p> Shared<'a, 'p> {
                 !state.with_modes.is_empty() && state.parsed.len() < self.max_queue,
                 state.modes_left > 0 && state.with_modes.len() < self.max_queue,
             );
-            if let Some(mut tokens) = state.tokens.take_if(|_| tokens_ready)
+            let mb_y = state.tokens_started;
+            let partition = mb_y % state.partitions.len();
+            if let Some(mut reader) = state.partitions[partition].take_if(|_| tokens_ready)
                 && let Some(mut row) = state.with_modes.pop_front()
             {
+                state.tokens_started += 1;
+                state.parsed.push_back(None);
                 drop(state);
-                let result = tokens.parse_row(&mut row);
+                let contexts = |y: usize| &self.contexts[y % self.contexts.len()];
+                let above = mb_y.checked_sub(1).map(contexts);
+                let below = contexts(mb_y);
+                let result =
+                    (self.tokens).parse_row(&mut reader, mb_y, &mut row, above, below, stopped);
                 state = self.lock();
-                state.tokens = Some(tokens);
-                state.parsed.push_back(row);
+                state.partitions[partition] = Some(reader);
+                let index = mb_y - state.started;
+                state.parsed[index] = Some(row);
                 self.step_done(&mut state, result);
             } else if let Some(mut modes) = state.modes.take_if(|_| modes_ready) {
                 state.modes_left -= 1;
@@ -276,7 +295,8 @@ impl<'a, 'p> Shared<'a, 'p> {
                 state.modes = Some(modes);
                 state.with_modes.push_back(row);
                 self.step_done(&mut state, result);
-            } else if let Some(row) = state.parsed.pop_front() {
+            } else if let Some(row) = state.parsed.front_mut().and_then(Option::take) {
+                state.parsed.pop_front();
                 let mb_y = state.started;
                 state.started += 1;
                 if state.started == self.mb_height && state.waiting > 0 {
