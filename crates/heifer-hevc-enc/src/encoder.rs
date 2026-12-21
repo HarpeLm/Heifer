@@ -1113,8 +1113,7 @@ pub(crate) fn encode_kind(
             w.aq_qps.clone_from(&enc.aq_qps);
             w
         };
-        let (ctus, bins, kinds, last_qp) = wavefront(worker, (ctbs_x, ctbs_y), config.threads)?;
-        enc.set_ctu_qp(last_qp);
+        let (ctus, bins, kinds) = wavefront(worker, (ctbs_x, ctbs_y), config.threads)?;
         for (i, ctu) in ctus.iter().enumerate() {
             let (cx, cy) = (i as u32 % ctbs_x, i as u32 / ctbs_x);
             enc.import_ctu(cx * ctb, cy * ctb, ctu);
@@ -1146,6 +1145,8 @@ pub(crate) fn encode_kind(
         return Err(e.into());
     }
 
+    // SAO is decided with the lambda of the slice QP, not of the last CTU's adaptive QP.
+    enc.set_ctu_qp(enc.slice_qp);
     let enc_init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
     // Slice data: the SAO parameters of each block, then its bins. SAO has its own contexts,
     // so the bins decided without it stay valid. Lossless streams disable SAO in the SPS.
@@ -1392,29 +1393,19 @@ struct Wavefront {
     kinds: [usize; 4],
     /// Whether a thread panicked: the others stop waiting for its CTUs.
     aborted: bool,
-    /// QP of the encoder after the last CTU: the sequential loop leaves its lambda for SAO.
-    last_qp: i32,
     error: Option<Error>,
 }
 
 /// Codes the CTUs of a still picture row by row on `threads` threads, each with its own encoder
 /// from `new_encoder`: a CTU starts once the CTU above and to its right is coded. Returns the
-/// coded CTUs and their bins in raster order, as the sequential loop would make them, the
-/// counts of coding unit kinds, and the QP after the last CTU.
+/// coded CTUs and their bins in raster order, as the sequential loop would make them, and the
+/// counts of coding unit kinds.
 #[allow(clippy::type_complexity)] // Private, used once.
 fn wavefront<'a>(
     new_encoder: impl Fn() -> Encoder<'a> + Sync,
     (ctbs_x, ctbs_y): (u32, u32),
     threads: usize,
-) -> Result<
-    (
-        Vec<std::sync::Arc<CtuState>>,
-        Vec<Vec<u16>>,
-        [usize; 4],
-        i32,
-    ),
-    Error,
-> {
+) -> Result<(Vec<std::sync::Arc<CtuState>>, Vec<Vec<u16>>, [usize; 4]), Error> {
     use std::sync::{Condvar, Mutex};
     let ctb = 1u32 << LOG2_CTB;
     let count = (ctbs_x * ctbs_y) as usize;
@@ -1424,7 +1415,6 @@ fn wavefront<'a>(
         row_ctx: vec![None; ctbs_y as usize],
         kinds: [0; 4],
         aborted: false,
-        last_qp: 0,
         error: None,
     });
     let ready = Condvar::new();
@@ -1507,9 +1497,6 @@ fn wavefront<'a>(
                 let i = (cy * ctbs_x + cx) as usize;
                 state.ctus[i] = Some(ctu);
                 state.bins[i] = Some(bins);
-                if i + 1 == count {
-                    state.last_qp = enc.qp;
-                }
                 if cx == 1 && cy + 1 < ctbs_y {
                     state.row_ctx[cy as usize + 1] = Some((enc.ctx, enc.ts_trials));
                 }
@@ -1544,7 +1531,7 @@ fn wavefront<'a>(
         .into_iter()
         .map(|b| b.expect("every CTU is coded"))
         .collect();
-    Ok((ctus, bins, state.kinds, state.last_qp))
+    Ok((ctus, bins, state.kinds))
 }
 
 struct Encoder<'a> {
@@ -1683,7 +1670,7 @@ impl<'a> Encoder<'a> {
         // λ of the HM reference encoder for intra pictures, for distortions measured on
         // `bit_depth`-bit samples (4× larger per extra bit, squared).
         let lambda =
-            0.42 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
+            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
         let grid_w = pw / 4;
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
         let qp_c = if params.chroma_format != 1 {
@@ -1784,7 +1771,7 @@ impl<'a> Encoder<'a> {
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
         let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
         let lambda =
-            0.42 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
+            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
         self.qp = qp;
         self.qp_luma = qp_luma;
         self.qp_c = qp_c_eff;
