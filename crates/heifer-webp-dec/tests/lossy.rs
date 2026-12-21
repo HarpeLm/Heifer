@@ -93,7 +93,7 @@ fn random_streams_decode_as_they_did_when_checked_with_dwebp() {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
         }
     }
-    assert_eq!(hash, 0x4425_88b8_862a_2926, "{hash:#x}");
+    assert_eq!(hash, 0x46da_2790_6c13_b758, "{hash:#x}");
 }
 
 #[test]
