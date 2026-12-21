@@ -148,12 +148,35 @@ pub(crate) fn frame_to_rgba_into_with_scratch<S: Sample>(
     scratch: &mut ColorScratch,
 ) {
     let view = DecodedFrameView::U16(frame, frame.full_window());
-    frame_view_to_rgba_into_with_scratch(&view, params, out, width, height, scratch);
+    frame_view_to_rgba_into_with_scratch(&view, params, None, out, width, height, scratch);
+}
+
+/// Effective RGB bit depth decoded from a coded frame with `matrix_coefficients`.
+///
+/// For YCgCo-Re (16) and YCgCo-Ro (17), ITU-T H.273 Table 4 specifies that the coded Y/Cg/Co
+/// bit depth is 2 or 1 bits deeper than the reconstructed RGB bit depth.
+pub(crate) fn effective_rgb_depth(coded_depth: u8, matrix: u16) -> u8 {
+    match matrix {
+        16 => coded_depth.saturating_sub(2).max(1),
+        17 => coded_depth.saturating_sub(1).max(1),
+        _ => coded_depth,
+    }
 }
 
 pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
+    width: u32,
+    height: u32,
+    threads: usize,
+) -> Image<S> {
+    frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads)
+}
+
+pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
+    view: &DecodedFrameView<'_>,
+    params: ColorParams,
+    transfer: Option<u16>,
     width: u32,
     height: u32,
     threads: usize,
@@ -168,6 +191,7 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
         view_to_rgba_rows(
             view,
             params,
+            transfer,
             rows.chunks_exact_mut(stride),
             i * band,
             w as usize,
@@ -189,7 +213,7 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     Image {
         width: w,
         height: h,
-        bit_depth: S::depth(bd[0].max(bd[1])),
+        bit_depth: S::depth(effective_rgb_depth(bd[0].max(bd[1]), params.matrix)),
         has_alpha: false,
         data,
     }
@@ -198,6 +222,7 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
 pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
+    transfer: Option<u16>,
     out: &mut [&mut [S]],
     width: usize,
     height: usize,
@@ -206,6 +231,7 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
     view_to_rgba_rows(
         view,
         params,
+        transfer,
         out.iter_mut().map(|row| &mut **row),
         0,
         width,
@@ -218,6 +244,7 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
 pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
+    transfer: Option<u16>,
     canvas: &mut [S],
     canvas_stride: usize,
     x0: usize,
@@ -234,13 +261,15 @@ pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
         .skip(y0)
         .take(height)
         .map(|row| &mut row[x0 * 4..]);
-    view_to_rgba_rows(view, params, rows, 0, width, height, scratch);
+    view_to_rgba_rows(view, params, transfer, rows, 0, width, height, scratch);
 }
 
 /// Converts the rows of the image from `first_row` on into `out_rows`.
+#[allow(clippy::too_many_arguments)]
 fn view_to_rgba_rows<'o, S: Sample + 'o>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
+    transfer: Option<u16>,
     out_rows: impl Iterator<Item = &'o mut [S]>,
     first_row: usize,
     width: usize,
@@ -254,6 +283,7 @@ fn view_to_rgba_rows<'o, S: Sample + 'o>(
             crop,
             f.bit_depth,
             params,
+            transfer,
             out_rows,
             first_row,
             width,
@@ -266,6 +296,7 @@ fn view_to_rgba_rows<'o, S: Sample + 'o>(
             crop,
             f.bit_depth,
             params,
+            transfer,
             out_rows,
             first_row,
             width,
@@ -282,6 +313,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     crop: CropWindow,
     bit_depth: [u8; 2],
     params: ColorParams,
+    transfer: Option<u16>,
     out_rows: impl Iterator<Item = &'o mut [S]>,
     first_row: usize,
     width: usize,
@@ -295,7 +327,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     }
     let bd_y = bit_depth[0];
     let bd_c = bit_depth[1];
-    let out_depth = S::depth(bd_y.max(bd_c));
+    let out_depth = S::depth(effective_rgb_depth(bd_y.max(bd_c), params.matrix));
     let max_out = f64::from((1u32 << out_depth) - 1);
     let alpha = S::from_u16(((1u32 << out_depth) - 1) as u16);
     let rows = (first_row..height).zip(out_rows);
@@ -353,13 +385,26 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     let (cb_stride, cr_stride) = (strides[1], strides[2]);
 
     if matches!(params.matrix, 16 | 17) {
-        // YCgCo-Re (16) and YCgCo-Ro (17): exact reversible lifting inverse.
+        // YCgCo-Re (16) and YCgCo-Ro (17): exact reversible lifting inverse (ITU-T H.273 Table 4).
+        // Coded Y/Cg/Co depth is RGB depth + 2 (Re) or + 1 (Ro).
+        let rgb_depth = effective_rgb_depth(bd_y.max(bd_c), params.matrix);
+        let max_rgb = (1i32 << rgb_depth) - 1;
         let c_mid_i = 1i32 << (bd_c - 1);
-        let shift = i32::from(out_depth) - i32::from(bd_y);
-        let max_i = (1i32 << out_depth) - 1;
+        let max_out_i = (1i32 << out_depth) - 1;
         let xcs: Vec<usize> = (0..width as u32)
             .map(|x| (x / sx).min(cw - 1) as usize)
             .collect();
+        let scale = |v: i32| {
+            let v = v.clamp(0, max_rgb);
+            let s = if out_depth == rgb_depth {
+                v
+            } else if out_depth < rgb_depth {
+                v >> (rgb_depth - out_depth)
+            } else {
+                (v * max_out_i + max_rgb / 2) / max_rgb
+            };
+            S::from_u16(s as u16)
+        };
         for (y, out_row) in rows {
             let yc = (y as u32 / sy).min(chh - 1) as usize;
             let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
@@ -377,21 +422,50 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 let g = tmp + cg;
                 let b = tmp - (co >> 1);
                 let r = b + co;
-                let scale = |v: i32| {
-                    let s = if shift >= 0 { v << shift } else { v >> -shift };
-                    S::from_u16(s.clamp(0, max_i) as u16)
-                };
                 px.copy_from_slice(&[scale(r), scale(g), scale(b), alpha]);
             }
         }
         return;
     }
 
-    if matches!(params.matrix, 14 | 15) {
-        // ICtCp (14, Rec. ITU-R BT.2100) and IPT-C2 (15, SMPTE ST 2128).
+    if params.matrix == 11 {
+        // SMPTE ST 2085 (YDzDx, ITU-T H.273 Table 4):
+        // Forward: Y' = E'_G, D'_z = (0.986566 * E'_B - E'_G) / 2, D'_x = (E'_R - 0.991902 * E'_G) / 2.
         let xcs: Vec<usize> = (0..width as u32)
             .map(|x| (x / sx).min(cw - 1) as usize)
             .collect();
+        let to_s = |v: f64| S::from_u16((v * max_out).round().clamp(0.0, max_out) as u16);
+        for (y, out_row) in rows {
+            let yc = (y as u32 / sy).min(chh - 1) as usize;
+            let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
+            let cr_start = (cr_y0 + yc) * cr_stride + cr_x0;
+            let cb_row = &planes[1][cb_start..cb_start + cwu];
+            let cr_row = &planes[2][cr_start..cr_start + cwu];
+            for ((px, &yv), &xc) in out_row[..width * 4]
+                .chunks_exact_mut(4)
+                .zip(luma_row(y))
+                .zip(&xcs)
+            {
+                let yp = (f64::from(yv.into()) - y_off) / y_scale;
+                let dz = (f64::from(cb_row[xc].into()) - c_mid) / c_scale;
+                let dx = (f64::from(cr_row[xc].into()) - c_mid) / c_scale;
+                let e_r = 0.991_902 * yp + 2.0 * dx;
+                let e_g = yp;
+                let e_b = (yp + 2.0 * dz) / 0.986_566;
+                px.copy_from_slice(&[to_s(e_r), to_s(e_g), to_s(e_b), alpha]);
+            }
+        }
+        return;
+    }
+
+    if matches!(params.matrix, 14 | 15) {
+        // ICtCp (14, Rec. ITU-R BT.2100 Table 7: PQ and HLG) and IPT-C2 (15).
+        // Note: matrix 15 remains refused in `check_matrix` because Dolby Vision Profile 5
+        // requires proprietary RPU reshaping metadata not carried in `nclx`.
+        let xcs: Vec<usize> = (0..width as u32)
+            .map(|x| (x / sx).min(cw - 1) as usize)
+            .collect();
+        let is_hlg = params.matrix == 14 && transfer == Some(18);
         let pq_eotf = |v: f64| -> f64 {
             const M1: f64 = 0.159_301_757_812_5;
             const M2: f64 = 78.843_75;
@@ -416,6 +490,28 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             let lm = l.clamp(0.0, 1.0).powf(M1);
             ((C1 + C2 * lm) / (1.0 + C3 * lm)).powf(M2)
         };
+        let hlg_inv_oetf = |v: f64| -> f64 {
+            const A: f64 = 0.178_832_77;
+            const B: f64 = 0.284_668_92;
+            const C: f64 = 0.559_910_73;
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.5 {
+                v * v / 3.0
+            } else {
+                (((v - C) / A).exp() + B) / 12.0
+            }
+        };
+        let hlg_oetf = |e: f64| -> f64 {
+            const A: f64 = 0.178_832_77;
+            const B: f64 = 0.284_668_92;
+            const C: f64 = 0.559_910_73;
+            let e = e.clamp(0.0, 1.0);
+            if e <= 1.0 / 12.0 {
+                (3.0 * e).sqrt()
+            } else {
+                A * (12.0 * e - B).ln() + C
+            }
+        };
         for (y, out_row) in rows {
             let yc = (y as u32 / sy).min(chh - 1) as usize;
             let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
@@ -431,11 +527,23 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 let c1 = (f64::from(cb_row[xc].into()) - c_mid) / c_scale;
                 let c2 = (f64::from(cr_row[xc].into()) - c_mid) / c_scale;
                 let (lp, mp, sp) = if params.matrix == 14 {
-                    (
-                        i + 0.008_609_037 * c1 + 0.111_029_625 * c2,
-                        i - 0.008_609_037 * c1 - 0.111_029_625 * c2,
-                        i + 0.560_031_336 * c1 - 0.320_627_175 * c2,
-                    )
+                    if is_hlg {
+                        // Inverse of BT.2100 Table 7 HLG M2:
+                        // [[2048, 2048, 0], [3625, -7465, 3840], [9500, -9212, -288]] / 4096.
+                        (
+                            i + 0.015_718_580 * c1 + 0.209_581_068 * c2,
+                            i - 0.015_718_580 * c1 - 0.209_581_068 * c2,
+                            i + 1.021_271_080 * c1 - 0.605_274_491 * c2,
+                        )
+                    } else {
+                        // Inverse of BT.2100 Table 7 PQ M2:
+                        // [[2048, 2048, 0], [6610, -13613, 7003], [17933, -17390, -543]] / 4096.
+                        (
+                            i + 0.008_609_037 * c1 + 0.111_029_625 * c2,
+                            i - 0.008_609_037 * c1 - 0.111_029_625 * c2,
+                            i + 0.560_031_336 * c1 - 0.320_627_175 * c2,
+                        )
+                    }
                 } else {
                     (
                         i + 0.097_569 * c1 + 0.205_226 * c2,
@@ -443,12 +551,18 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                         i + 0.032_615 * c1 - 0.676_887 * c2,
                     )
                 };
-                let (l, m, s) = (pq_eotf(lp), pq_eotf(mp), pq_eotf(sp));
+                let (l, m, s) = if is_hlg {
+                    (hlg_inv_oetf(lp), hlg_inv_oetf(mp), hlg_inv_oetf(sp))
+                } else {
+                    (pq_eotf(lp), pq_eotf(mp), pq_eotf(sp))
+                };
                 let r = 3.436_606_694 * l - 2.506_452_118 * m + 0.069_845_424 * s;
                 let g = -0.791_329_555 * l + 1.983_600_451 * m - 0.192_270_896 * s;
                 let b = -0.025_949_899 * l - 0.098_913_714 * m + 1.124_863_613 * s;
-                let to_s =
-                    |v: f64| S::from_u16((pq_oetf(v) * max_out).round().clamp(0.0, max_out) as u16);
+                let to_s = |v: f64| {
+                    let enc = if is_hlg { hlg_oetf(v) } else { pq_oetf(v) };
+                    S::from_u16((enc * max_out).round().clamp(0.0, max_out) as u16)
+                };
                 px.copy_from_slice(&[to_s(r), to_s(g), to_s(b), alpha]);
             }
         }
@@ -468,22 +582,12 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         // Full range at the output depth: luma is added as it is, in 16-bit lanes.
         let same_scale = y_base == 0 && y_mul == 1 << FRAC && out_depth <= 12;
         let c_base = c_mid as i32;
-        let (r_mul, b_mul, gr_mul, gb_mul) = if params.matrix == 11 {
-            // SMPTE ST 2085 (YDzDx): R = Y + 1.582 Dx, G = Y - 0.771 Dx - 0.428 Dz, B = Y + 1.956 Dz.
-            (
-                fixed(1.582 / c_scale),
-                fixed(1.956 / c_scale),
-                fixed(0.771 / c_scale),
-                fixed(0.428 / c_scale),
-            )
-        } else {
-            (
-                fixed(2.0 * (1.0 - kr) / c_scale),
-                fixed(2.0 * (1.0 - kb) / c_scale),
-                fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale),
-                fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale),
-            )
-        };
+        let (r_mul, b_mul, gr_mul, gb_mul) = (
+            fixed(2.0 * (1.0 - kr) / c_scale),
+            fixed(2.0 * (1.0 - kb) / c_scale),
+            fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale),
+            fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale),
+        );
         let c_mul = fixed(1.0 / c_scale);
         let max = (1i32 << out_depth) - 1;
         let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
@@ -954,6 +1058,7 @@ mod tests {
             frame_view_to_rgba_strided_with_scratch(
                 &v8,
                 params,
+                None,
                 &mut canvas,
                 stride,
                 3,
@@ -995,23 +1100,208 @@ mod tests {
     }
 
     #[test]
-    fn rare_h273_matrices_convert_neutral_gray_and_ycgcor() {
-        for matrix in [11u16, 14, 15, 16, 17] {
+    fn rare_h273_matrices_match_reference_formulas() {
+        // 1. YCgCo-Re (16) and YCgCo-Ro (17): exact reversible lifting round-trip (ITU-T H.273 Table 4).
+        let rgb_samples: &[[i32; 3]] = &[
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [17, 128, 254],
+            [200, 50, 100],
+            [1, 2, 3],
+        ];
+        for (matrix, rgb_depth, extra) in [(16u16, 8u8, 2u8), (16, 10, 2), (17, 8, 1), (17, 7, 1)] {
+            let coded_depth = rgb_depth + extra;
+            let c_mid = 1i32 << (coded_depth - 1);
+            let n = rgb_samples.len() as u32;
+            let mut y_plane = Vec::new();
+            let mut cg_plane = Vec::new();
+            let mut co_plane = Vec::new();
+            let mut expected_rgb = Vec::new();
+            for &[r8, g8, b8] in rgb_samples {
+                let (r, g, b) = if rgb_depth >= 8 {
+                    let s = rgb_depth - 8;
+                    (r8 << s, g8 << s, b8 << s)
+                } else {
+                    let s = 8 - rgb_depth;
+                    (r8 >> s, g8 >> s, b8 >> s)
+                };
+                let co = r - b;
+                let t = b + (co >> 1);
+                let cg = g - t;
+                let y = t + (cg >> 1);
+                y_plane.push(y as u16);
+                cg_plane.push((cg + c_mid) as u16);
+                co_plane.push((co + c_mid) as u16);
+                expected_rgb.push([r as u16, g as u16, b as u16]);
+            }
             let frame = Frame {
-                widths: [2, 2, 2],
-                heights: [2, 2, 2],
-                planes: [vec![512u16; 4], vec![512u16; 4], vec![512u16; 4]],
-                bit_depth: [10, 10],
+                widths: [n; 3],
+                heights: [1; 3],
+                planes: [y_plane, cg_plane, co_plane],
+                bit_depth: [coded_depth; 2],
                 chroma_format: 3,
                 full_range: true,
                 matrix_coeffs: matrix as u8,
             };
-            let image: Image<u16> = frame_to_rgba(&frame, ColorParams::from_frame(&frame));
-            assert_eq!(image.width, 2);
-            assert_eq!(image.height, 2);
-            // Neutral gray (c1 = c2 = 0) should produce R == G == B.
-            assert!((i32::from(image.data[0]) - i32::from(image.data[1])).abs() <= 2);
-            assert!((i32::from(image.data[1]) - i32::from(image.data[2])).abs() <= 2);
+            let decoded: Image<u16> = frame_to_rgba(&frame, ColorParams::from_frame(&frame));
+            assert_eq!(decoded.bit_depth, rgb_depth, "matrix {matrix}");
+            for (px, exp) in decoded.data.chunks_exact(4).zip(&expected_rgb) {
+                assert_eq!(&px[..3], exp, "matrix {matrix} depth {rgb_depth}");
+            }
+        }
+
+        // 2. YDzDx (11, SMPTE ST 2085 / ITU-T H.273 Table 4):
+        // Forward: Y' = E'_G, D'_z = (0.986566 * E'_B - E'_G) / 2, D'_x = (E'_R - 0.991902 * E'_G) / 2.
+        for full_range in [true, false] {
+            let max = 1023.0f64;
+            let (y_off, y_scale, c_mid, c_scale) = if full_range {
+                (0.0, 1023.0, 512.0, 1023.0)
+            } else {
+                (64.0, 876.0, 512.0, 896.0)
+            };
+            let test_rgb: &[[f64; 3]] = &[[0.5, 0.5, 0.5], [0.8, 0.4, 0.2], [0.2, 0.7, 0.9]];
+            let mut y_p = Vec::new();
+            let mut dz_p = Vec::new();
+            let mut dx_p = Vec::new();
+            for &[r, g, b] in test_rgb {
+                let yp = g;
+                let dz = (0.986_566 * b - g) / 2.0;
+                let dx = (r - 0.991_902 * g) / 2.0;
+                y_p.push((yp * y_scale + y_off).round() as u16);
+                dz_p.push((dz * c_scale + c_mid).round() as u16);
+                dx_p.push((dx * c_scale + c_mid).round() as u16);
+            }
+            let frame = Frame {
+                widths: [test_rgb.len() as u32; 3],
+                heights: [1; 3],
+                planes: [y_p, dz_p, dx_p],
+                bit_depth: [10, 10],
+                chroma_format: 3,
+                full_range,
+                matrix_coeffs: 11,
+            };
+            let decoded: Image<u16> = frame_to_rgba(&frame, ColorParams::from_frame(&frame));
+            for (px, &[r, g, b]) in decoded.data.chunks_exact(4).zip(test_rgb) {
+                for (c, &exp) in [r, g, b].iter().enumerate() {
+                    let exp_q = (exp * max).round() as i32;
+                    assert!(
+                        (i32::from(px[c]) - exp_q).abs() <= 3,
+                        "YDzDx full={full_range} ch {c}: {} vs {exp_q}",
+                        px[c]
+                    );
+                }
+            }
+        }
+
+        // 3. ICtCp (14, Rec. ITU-R BT.2100 Table 7) for both PQ (transfer 16) and HLG (transfer 18).
+        let pq_oetf = |l: f64| -> f64 {
+            const M1: f64 = 0.159_301_757_812_5;
+            const M2: f64 = 78.843_75;
+            const C1: f64 = 0.835_937_5;
+            const C2: f64 = 18.851_562_5;
+            const C3: f64 = 18.687_5;
+            let lm = l.clamp(0.0, 1.0).powf(M1);
+            ((C1 + C2 * lm) / (1.0 + C3 * lm)).powf(M2)
+        };
+        let pq_eotf = |v: f64| -> f64 {
+            const M1: f64 = 0.159_301_757_812_5;
+            const M2: f64 = 78.843_75;
+            const C1: f64 = 0.835_937_5;
+            const C2: f64 = 18.851_562_5;
+            const C3: f64 = 18.687_5;
+            let n = v.clamp(0.0, 1.0).powf(1.0 / M2);
+            ((n - C1).max(0.0) / (C2 - C3 * n)).powf(1.0 / M1)
+        };
+        let hlg_oetf = |e: f64| -> f64 {
+            const A: f64 = 0.178_832_77;
+            const B: f64 = 0.284_668_92;
+            const C: f64 = 0.559_910_73;
+            let e = e.clamp(0.0, 1.0);
+            if e <= 1.0 / 12.0 {
+                (3.0 * e).sqrt()
+            } else {
+                A * (12.0 * e - B).ln() + C
+            }
+        };
+        let hlg_inv_oetf = |v: f64| -> f64 {
+            const A: f64 = 0.178_832_77;
+            const B: f64 = 0.284_668_92;
+            const C: f64 = 0.559_910_73;
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.5 {
+                v * v / 3.0
+            } else {
+                (((v - C) / A).exp() + B) / 12.0
+            }
+        };
+        let test_rgb: &[[f64; 3]] = &[[0.5, 0.5, 0.5], [0.7, 0.3, 0.2], [0.1, 0.6, 0.8]];
+        for (transfer, is_hlg) in [(16u16, false), (18u16, true)] {
+            let mut i_p = Vec::new();
+            let mut ct_p = Vec::new();
+            let mut cp_p = Vec::new();
+            for &[rp, gp, bp] in test_rgb {
+                let (r, g, b) = if is_hlg {
+                    (hlg_inv_oetf(rp), hlg_inv_oetf(gp), hlg_inv_oetf(bp))
+                } else {
+                    (pq_eotf(rp), pq_eotf(gp), pq_eotf(bp))
+                };
+                // BT.2100 Table 7 M1: RGB -> LMS.
+                let l = (1688.0 * r + 2146.0 * g + 262.0 * b) / 4096.0;
+                let m = (683.0 * r + 2951.0 * g + 462.0 * b) / 4096.0;
+                let s = (99.0 * r + 309.0 * g + 3688.0 * b) / 4096.0;
+                let (lp, mp, sp) = if is_hlg {
+                    (hlg_oetf(l), hlg_oetf(m), hlg_oetf(s))
+                } else {
+                    (pq_oetf(l), pq_oetf(m), pq_oetf(s))
+                };
+                let (ii, ct, cp) = if is_hlg {
+                    (
+                        0.5 * lp + 0.5 * mp,
+                        (3625.0 * lp - 7465.0 * mp + 3840.0 * sp) / 4096.0,
+                        (9500.0 * lp - 9212.0 * mp - 288.0 * sp) / 4096.0,
+                    )
+                } else {
+                    (
+                        0.5 * lp + 0.5 * mp,
+                        (6610.0 * lp - 13613.0 * mp + 7003.0 * sp) / 4096.0,
+                        (17933.0 * lp - 17390.0 * mp - 543.0 * sp) / 4096.0,
+                    )
+                };
+                i_p.push((ii * 1023.0).round() as u16);
+                ct_p.push((ct * 1023.0 + 512.0).round() as u16);
+                cp_p.push((cp * 1023.0 + 512.0).round() as u16);
+            }
+            let frame = Frame {
+                widths: [test_rgb.len() as u32; 3],
+                heights: [1; 3],
+                planes: [i_p, ct_p, cp_p],
+                bit_depth: [10, 10],
+                chroma_format: 3,
+                full_range: true,
+                matrix_coeffs: 14,
+            };
+            let view = DecodedFrameView::U16(&frame, frame.full_window());
+            let decoded: Image<u16> = frame_view_to_rgba_sized_with_transfer(
+                &view,
+                ColorParams::from_frame(&frame),
+                Some(transfer),
+                test_rgb.len() as u32,
+                1,
+                1,
+            );
+            for (px, &[r, g, b]) in decoded.data.chunks_exact(4).zip(test_rgb) {
+                for (c, &exp) in [r, g, b].iter().enumerate() {
+                    let exp_q = (exp * 1023.0).round() as i32;
+                    assert!(
+                        (i32::from(px[c]) - exp_q).abs() <= 4,
+                        "ICtCp transfer={transfer} ch {c}: {} vs {exp_q}",
+                        px[c]
+                    );
+                }
+            }
         }
     }
 }
