@@ -1,50 +1,67 @@
 //! Inverse transforms of VP8 (RFC 6386 §14.3 and §14.4).
 
-const fn mul_cos(x: i32) -> i32 {
-    x + ((x * 20091) >> 16)
+/// `x * sqrt(2) * cos(pi / 8)`. Like the SIMD code of libwebp, the inverse DCT works on 16 bits:
+/// enough for the coefficients of a real encoder, and those of a corrupt stream wrap around.
+#[inline(always)]
+const fn mul_cos(x: i16) -> i16 {
+    x.wrapping_add(((x as i32 * 20091) >> 16) as i16)
 }
 
-const fn mul_sin(x: i32) -> i32 {
-    (x * 35468) >> 16
+/// `x * sqrt(2) * sin(pi / 8)`.
+#[inline(always)]
+const fn mul_sin(x: i16) -> i16 {
+    ((x as i32 * 35468) >> 16) as i16
 }
 
-const fn butterfly(i0: i32, i1: i32, i2: i32, i3: i32) -> [i32; 4] {
-    let a = i0 + i2;
-    let b = i0 - i2;
-    let c = mul_sin(i1) - mul_cos(i3);
-    let d = mul_cos(i1) + mul_sin(i3);
-    [a + d, b + c, b - c, a - d]
+/// One-dimensional transform of 4 columns, or of 4 transposed rows.
+#[inline(always)]
+fn butterfly(rows: &[[i16; 4]; 4]) -> [[i16; 4]; 4] {
+    let mut out = [[0; 4]; 4];
+    for i in 0..4 {
+        let (i0, i1, i2, i3) = (rows[0][i], rows[1][i], rows[2][i], rows[3][i]);
+        let a = i0.wrapping_add(i2);
+        let b = i0.wrapping_sub(i2);
+        let c = mul_sin(i1).wrapping_sub(mul_cos(i3));
+        let d = mul_cos(i1).wrapping_add(mul_sin(i3));
+        out[0][i] = a.wrapping_add(d);
+        out[1][i] = b.wrapping_add(c);
+        out[2][i] = b.wrapping_sub(c);
+        out[3][i] = a.wrapping_sub(d);
+    }
+    out
+}
+
+#[inline(always)]
+fn transpose(m: &[[i16; 4]; 4]) -> [[i16; 4]; 4] {
+    std::array::from_fn(|y| std::array::from_fn(|x| m[x][y]))
+}
+
+/// Adds the residual of a row, with 3 fractional bits, to 4 pixels.
+#[inline(always)]
+fn add_row(px: &mut [u8], residual: [i16; 4]) {
+    for (px, r) in px[..4].iter_mut().zip(residual) {
+        *px = (i16::from(*px) + (r >> 3)).clamp(0, 255) as u8;
+    }
 }
 
 /// Inverse DCT of `coeffs` (raster order), added to the 4×4 block of `buf` at `pos`.
 #[inline]
 pub fn idct_add(coeffs: &[i16; 16], buf: &mut [u8], pos: usize, stride: usize) {
-    let mut tmp = [0i32; 16];
-    for i in 0..4 {
-        let at = |row: usize| i32::from(coeffs[row * 4 + i]);
-        let column = butterfly(at(0), at(1), at(2), at(3));
-        for (row, v) in column.into_iter().enumerate() {
-            tmp[row * 4 + i] = v;
-        }
-    }
-    for (y, row) in tmp.chunks_exact(4).enumerate() {
-        let residual = butterfly(row[0] + 4, row[1], row[2], row[3]);
-        let start = pos + y * stride;
-        for (px, r) in buf[start..start + 4].iter_mut().zip(residual) {
-            *px = (i32::from(*px) + (r >> 3)).clamp(0, 255) as u8;
-        }
+    let rows = std::array::from_fn(|y| std::array::from_fn(|x| coeffs[y * 4 + x]));
+    let mut columns = transpose(&butterfly(&rows));
+    // Rounds the final shift.
+    columns[0] = columns[0].map(|v| v.wrapping_add(4));
+    let residual = transpose(&butterfly(&columns));
+    for (y, row) in residual.into_iter().enumerate() {
+        add_row(&mut buf[pos + y * stride..], row);
     }
 }
 
 /// Like [`idct_add`] for a block whose only non-zero coefficient is `dc`.
 #[inline]
 pub fn idct_dc_add(dc: i16, buf: &mut [u8], pos: usize, stride: usize) {
-    let r = (i32::from(dc) + 4) >> 3;
     for y in 0..4 {
-        let start = pos + y * stride;
-        for px in &mut buf[start..start + 4] {
-            *px = (i32::from(*px) + r).clamp(0, 255) as u8;
-        }
+        add_row(&mut buf[pos + y * stride..], [dc.wrapping_add(4); 4]);
     }
 }
 
@@ -86,6 +103,15 @@ mod tests {
             idct_add(&coeffs, &mut full, 0, 4);
             idct_dc_add(dc, &mut short, 0, 4);
             assert_eq!(full, short, "dc {dc}");
+        }
+    }
+
+    #[test]
+    fn extreme_coefficients_do_not_overflow() {
+        for v in [i16::MIN, i16::MAX] {
+            idct_add(&[v; 16], &mut [0; 16], 0, 4);
+            idct_dc_add(v, &mut [0; 16], 0, 4);
+            iwht(&[v; 16]);
         }
     }
 
