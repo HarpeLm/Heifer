@@ -93,6 +93,21 @@ pub(crate) fn nal_unit(t: NalType, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Bytes that [`nal_unit`] adds to `data` to prevent start code emulation, when `data` follows
+/// a nonzero byte.
+pub(crate) fn emulation_prevention_bytes(data: &[u8]) -> usize {
+    let mut count = 0;
+    let mut zeros = 0;
+    for &b in data {
+        if zeros >= 2 && b <= 3 {
+            count += 1;
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    count
+}
+
 /// Stream parameters chosen by the encoder.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StreamParams {
@@ -118,6 +133,9 @@ pub(crate) struct StreamParams {
     /// Maximum number of reordered pictures waiting for display (`0` for IDR/P-only, `1` for
     /// 1–2 consecutive B-frames, higher for hierarchical B-frame pyramids).
     pub reorder_pics: u8,
+    /// Wavefront parallel processing (`entropy_coding_sync_enabled_flag`): each row of CTUs
+    /// starts its own substream, with the contexts of the second CTU of the row above.
+    pub wpp: bool,
 }
 
 impl StreamParams {
@@ -278,7 +296,7 @@ impl StreamParams {
         }
         w.se(-2).se(-2).bit(false); // chroma QP offsets (-2), not in slice headers
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
-        w.bit(false).bit(false); // tiles, entropy_coding_sync
+        w.bit(false).bit(self.wpp); // tiles, entropy_coding_sync
         w.bit(false); // pps_loop_filter_across_slices_enabled_flag
         if self.lossless {
             // Deblocking filter control present, overrides disabled, filter disabled.
@@ -389,7 +407,7 @@ impl StreamParams {
     }
 
     /// The slice segment header, up to and including `byte_alignment()`.
-    pub(crate) fn slice_header(&self) -> Vec<u8> {
+    pub(crate) fn slice_header(&self, entry_points: &[u32]) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.bit(true).bit(false); // first_slice_segment_in_pic, no_output_of_prior_pics
         w.ue(0); // slice_pic_parameter_set_id
@@ -401,7 +419,24 @@ impl StreamParams {
             }
         }
         w.se(0); // slice_qp_delta
+        self.entry_points(&mut w, entry_points);
         w.finish()
+    }
+
+    /// `num_entry_point_offsets` and the offsets: the byte size of each substream but the
+    /// last, emulation prevention bytes included.
+    fn entry_points(&self, w: &mut BitWriter, sizes: &[u32]) {
+        if !self.wpp {
+            return;
+        }
+        w.ue(sizes.len() as u32);
+        if let Some(&max) = sizes.iter().max() {
+            let bits = (32 - max.saturating_sub(1).leading_zeros()).max(1);
+            w.ue(bits - 1); // offset_len_minus1
+            for &size in sizes {
+                w.bits(size - 1, bits); // entry_point_offset_minus1
+            }
+        }
     }
 }
 
