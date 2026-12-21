@@ -1333,6 +1333,8 @@ pub struct FilterState {
     intra: Vec<bool>,
     coded: Vec<bool>,
     motion: Vec<EdgeMotion>,
+    qp_y: Vec<i8>,
+    no_filter: Vec<bool>,
 }
 
 fn init_reconstructor<'a, F: ReconFrame>(
@@ -1626,6 +1628,10 @@ impl<'a, F> Reconstructor<'a, F> {
             state.edges.extend_from_slice(&info.edges[r.clone()]);
             state.intra.extend_from_slice(&info.intra[r.clone()]);
             state.coded.extend_from_slice(&info.coded[r.clone()]);
+            state.qp_y.extend_from_slice(&info.qp_y[r.clone()]);
+            state
+                .no_filter
+                .extend_from_slice(&info.no_filter[r.clone()]);
             if info.motion.is_empty() {
                 state
                     .motion
@@ -1653,6 +1659,23 @@ impl<'a, F> Reconstructor<'a, F> {
             info.intra[r.clone()].copy_from_slice(&state.intra[k..k + n]);
             info.coded[r.clone()].copy_from_slice(&state.coded[k..k + n]);
             info.motion[r].copy_from_slice(&state.motion[k..k + n]);
+            k += n;
+        }
+    }
+
+    /// Puts back a whole state saved by [`save_filter_state`](Self::save_filter_state), with
+    /// the `QpY` and bypass flags of its blocks: for an encoder coding a picture's CTUs in
+    /// several reconstructors, to gather them in one before filtering.
+    pub fn import_filter_state(&mut self, x: u32, y: u32, w: u32, h: u32, state: &FilterState) {
+        self.restore_filter_state(x, y, w, h, state);
+        let info = &mut self.filter_info;
+        let (x0, x1) = (x as usize >> 2, ((x + w) as usize).div_ceil(4).min(info.w4));
+        let mut k = 0;
+        for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(info.h4) {
+            let r = yy * info.w4 + x0..yy * info.w4 + x1;
+            let n = r.len();
+            info.qp_y[r.clone()].copy_from_slice(&state.qp_y[k..k + n]);
+            info.no_filter[r].copy_from_slice(&state.no_filter[k..k + n]);
             k += n;
         }
     }
