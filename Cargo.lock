@@ -193,6 +193,21 @@ name = "heifer-isobmff"
 version = "1.9.0"
 
 [[package]]
+name = "heifer-webp-dec"
+version = "1.9.0"
+dependencies = [
+ "heifer-core",
+]
+
+[[package]]
+name = "heifer-webp-enc"
+version = "1.9.0"
+dependencies = [
+ "heifer-core",
+ "heifer-webp-dec",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
