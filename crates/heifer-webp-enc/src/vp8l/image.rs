@@ -13,8 +13,8 @@ use super::transform::tiles;
 /// Settings for one image.
 #[derive(Clone, Copy)]
 pub(super) struct Coding {
-    /// Largest colour cache to consider.
-    pub max_cache_bits: u32,
+    /// Smallest and largest colour cache to consider; 0 is none.
+    pub cache_bits: (u32, u32),
     /// One in how many bands of rows decides the size of the colour cache.
     pub cache_sampling: usize,
     /// Rounds of optimal parsing after the greedy parse.
@@ -92,7 +92,7 @@ fn choose_cache(
     coding: &Coding,
     workers: usize,
 ) -> (u32, Vec<u16>, Option<Groups>) {
-    if coding.max_cache_bits == 0 {
+    if coding.cache_bits.1 == 0 {
         return (0, Vec::new(), None);
     }
     // Small residuals gain most: count each kind of tile apart.
@@ -134,7 +134,9 @@ fn choose_cache(
         }
         place.advance(t.pixels(), width);
     }
-    let trials = threads::map(coding.max_cache_bits as usize + 1, workers, |bits| {
+    let (first, last) = coding.cache_bits;
+    let trials = threads::map((last - first) as usize + 1, workers, |i| {
+        let bits = first as usize + i;
         let layout = Layout {
             cache_bits: bits as u32,
         };
@@ -284,7 +286,7 @@ pub(super) fn write(w: &mut BitWriter, px: &[u32], width: usize, parsed: &Parsed
 /// Writes one of the small images that describe tiles or a palette.
 pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
     let coding = Coding {
-        max_cache_bits: 0,
+        cache_bits: (0, 0),
         cache_sampling: 1,
         passes: 2,
         fresh: 0,
