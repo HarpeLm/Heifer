@@ -156,7 +156,10 @@ fn update_refs(refs: &mut RefHeaders, header: &FrameHeader) {
         if header.refresh_frame_flags >> i & 1 == 1 {
             let mut saved = header.clone();
             saved.show_existing_frame = None;
+            saved.invalidated_slots = 0;
             *slot = Some(saved);
+        } else if header.invalidated_slots >> i & 1 == 1 {
+            *slot = None;
         }
     }
 }
