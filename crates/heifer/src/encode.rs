@@ -902,7 +902,8 @@ fn encode_monochrome(
     // The gain map shapes every tone: code it with the same quality as the base image.
     let config = EncoderConfig::default()
         .with_qp(options.qp())
-        .with_speed(options.speed.preset());
+        .with_speed(options.speed.preset())
+        .with_threads(options.threads());
     if width <= TILE && height <= TILE {
         let picture = encode_region(
             &source,
@@ -1139,7 +1140,8 @@ fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
     let color = EncoderConfig::default()
         .with_qp(qp)
         .with_colour((primaries as u8, transfer as u8, matrix as u8))
-        .with_speed(options.speed.preset());
+        .with_speed(options.speed.preset())
+        .with_threads(options.threads());
     // Alpha edges are visible: code the alpha plane a little better.
     let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
     let custom_nclx = ColorInfo::Nclx {
@@ -1221,11 +1223,14 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     options: &EncodeOptions,
 ) -> Result<Vec<EncodedPicture>, Error> {
     let count = (columns * rows) as usize;
+    let threads = options.threads().min(count);
+    // The cores the tiles leave go to the rows of each tile (wavefront), not more: every row
+    // thread has its own encoder state.
+    let config = &config.with_threads(options.threads().div_ceil(threads.max(1)));
     let tile = |i: usize| {
         let origin = ((i as u32 % columns) * TILE, (i as u32 / columns) * TILE);
         encode_region(source, origin, (TILE, TILE), alpha, config, format)
     };
-    let threads = options.threads().min(count);
     if threads <= 1 {
         // No thread at all: WebAssembly without threads cannot spawn any.
         return (0..count).map(tile).collect();
