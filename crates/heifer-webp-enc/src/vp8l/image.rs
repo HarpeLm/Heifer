@@ -14,6 +14,8 @@ use super::transform::tiles;
 pub(super) struct Coding {
     /// Largest colour cache to consider.
     pub max_cache_bits: u32,
+    /// One in how many bands of rows decides the size of the colour cache.
+    pub cache_sampling: usize,
     /// Rounds of optimal parsing after the greedy parse.
     pub passes: usize,
     pub search: Search,
@@ -42,24 +44,17 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
             .unwrap_or_else(|| single_group(px, width, tokens, layout)),
         None => single_group(px, width, tokens, layout),
     };
-    let mut sizes = coding.groups.map_or((0, 0), |g| g.0);
-    let Clustering {
-        mut groups,
-        mut counts,
-        ..
-    } = group(&tokens, sizes);
+    let sizes = coding.groups.map_or((0, 0), |g| g.0);
+    let mut clustering = group(&tokens, sizes);
     if let Some(chains) = &chains {
-        for pass in 0..coding.passes {
-            tokens = lz77::optimal(px, width, &hits, chains, &groups, coding.search, workers);
-            if pass >= 1 {
-                sizes = (
-                    groups.map.bits.clamp(sizes.0, sizes.1),
-                    groups.map.bits.clamp(sizes.0, sizes.1),
-                );
-            }
-            Clustering { groups, counts, .. } = group(&tokens, sizes);
+        for _ in 0..coding.passes {
+            let groups = &clustering.groups;
+            tokens = lz77::optimal(px, width, &hits, chains, groups, coding.search, workers);
+            let bits = groups.map.bits.clamp(sizes.0, sizes.1);
+            clustering = group(&tokens, (bits, bits));
         }
     }
+    let Clustering { groups, counts, .. } = clustering;
     Parsed {
         tokens,
         groups,
@@ -92,16 +87,25 @@ fn choose_cache(
         }
         None => Groups::single(plain, width, height, &histogram(px, tokens, plain)),
     };
-    // Cost as a literal, and group, of each pixel that is not copied.
+    // The sampled pixels, and for each that is not copied its place among them, its group and its
+    // cost as a literal.
+    let step = coding.cache_sampling;
+    let band = width * SAMPLED_ROWS;
+    let sample: Vec<u32> = px.chunks(band).step_by(step).flatten().copied().collect();
     let mut singles = Vec::new();
+    let literal = |i: usize| {
+        let group = groups.at(i % width, i / width);
+        let costs = groups.costs(group);
+        let mut cost = 0;
+        plain.symbols_of(Token::LITERAL, px[i], |s| cost += u32::from(costs[s]));
+        (group, cost.min(u32::from(u16::MAX)) as u16)
+    };
     let mut i = 0;
     for t in &*tokens {
-        if t.length == 0 {
-            let group = groups.at(i % width, i / width);
-            let costs = groups.costs(group);
-            let mut cost = 0;
-            plain.symbols_of(*t, px[i], |s| cost += u32::from(costs[s]));
-            singles.push((i as u32, group as u16, cost.min(u32::from(u16::MAX)) as u16));
+        if t.length == 0 && (i / band) % step == 0 {
+            let (group, cost) = literal(i);
+            let place = i / band / step * band + i % band;
+            singles.push((place as u32, group as u16, cost));
         }
         i += t.pixels();
     }
@@ -109,86 +113,86 @@ fn choose_cache(
         let layout = Layout {
             cache_bits: bits as u32,
         };
-        let hits = lz77::cache_hits(px, bits as u32);
         let symbols = layout.symbols();
         let mut counts = vec![0; symbols * groups.count()];
+        let mut index = IndexCosts {
+            bits,
+            hits: lz77::cache_hits(&sample, bits as u32),
+            costs: Vec::new(),
+        };
         // Every hit first, then those worth it given the cost of their index.
-        let mut index_costs: Vec<u16> = Vec::new();
         for _ in 0..if bits > 0 { 2 } else { 1 } {
             counts.fill(0);
             for &(i, group, cost) in &singles {
-                let counts = &mut counts[usize::from(group) * symbols..][..symbols];
-                let token = single(
-                    &hits,
-                    i as usize,
-                    usize::from(group),
-                    cost,
-                    &index_costs,
-                    bits,
-                );
-                layout.symbols_of(token, px[i as usize], |s| counts[s] += 1);
+                let (i, group) = (i as usize, usize::from(group));
+                let counts = &mut counts[group * symbols..][..symbols];
+                let token = index.cheapest(i, group, cost);
+                layout.symbols_of(token, sample[i], |s| counts[s] += 1);
             }
-            index_costs = vec![0; groups.count() << bits];
-            for (costs, counts) in index_costs
-                .chunks_exact_mut(1 << bits)
-                .zip(counts.chunks_exact(symbols))
-            {
-                if bits > 0 {
+            if bits > 0 {
+                index.costs = vec![0; groups.count() << bits];
+                let costs = index.costs.chunks_exact_mut(1 << bits);
+                for (costs, counts) in costs.zip(counts.chunks_exact(symbols)) {
                     symbol_costs(&counts[..layout.red()], Layout::CACHE, costs);
                 }
             }
         }
-        let total: f32 = counts
-            .chunks_exact(symbols)
-            .map(|c| total_bits(c, layout))
-            .sum();
-        (total, index_costs, hits)
+        let groups = counts.chunks_exact(symbols);
+        let total: f32 = groups.map(|c| total_bits(c, layout)).sum();
+        (total, index)
     });
-    let Some((bits, (_, index_costs, hits))) = trials
-        .into_iter()
-        .enumerate()
-        .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
-    else {
+    let best = trials.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, mut index)) = best.filter(|b| b.1.bits > 0) else {
         return (0, Vec::new());
     };
-    if bits > 0 {
-        let single_tokens = tokens.iter_mut().filter(|t| t.length == 0);
-        for (t, &(i, group, cost)) in single_tokens.zip(&singles) {
-            *t = single(
-                &hits,
-                i as usize,
-                usize::from(group),
-                cost,
-                &index_costs,
-                bits,
-            );
-        }
+    if step > 1 {
+        index.hits = lz77::cache_hits(px, index.bits as u32);
     }
-    (bits as u32, hits)
+    let mut i = 0;
+    for t in tokens {
+        if t.length == 0 {
+            let (group, cost) = literal(i);
+            *t = index.cheapest(i, group, cost);
+        }
+        i += t.pixels();
+    }
+    (index.bits as u32, index.hits)
 }
 
-/// The cheaper of a literal and a cache index for a pixel.
-#[inline]
-fn single(
-    hits: &[u16],
-    i: usize,
-    group: usize,
-    literal: u16,
-    index_costs: &[u16],
+/// Rows in each band of the sample that decides the size of the colour cache.
+const SAMPLED_ROWS: usize = 16;
+
+/// A colour cache size with the cost of each index.
+struct IndexCosts {
     bits: usize,
-) -> Token {
-    let hit = hits.get(i).copied().unwrap_or(MISS);
-    let dear = |hit: u16| {
-        index_costs
-            .get((group << bits) + usize::from(hit))
-            .is_some_and(|&cost| cost > literal)
-    };
-    let code = if hit == MISS || dear(hit) {
-        0
-    } else {
-        u32::from(hit) + 1
-    };
-    Token { length: 0, code }
+    hits: Vec<u16>,
+    /// By group, then index; none when not known yet.
+    costs: Vec<u16>,
+}
+
+impl IndexCosts {
+    /// The cheaper of a literal and a cache index for a pixel.
+    #[inline]
+    fn cheapest(&self, i: usize, group: usize, literal: u16) -> Token {
+        let hit = self.hits.get(i).copied().unwrap_or(MISS);
+        let place = (group << self.bits) + usize::from(hit);
+        if hit == MISS || self.costs.get(place).is_some_and(|&cost| cost > literal) {
+            Token::LITERAL
+        } else {
+            Token::cached(hit)
+        }
+    }
+}
+
+/// Estimated bits of an image after a quick parse, with one prefix code for all.
+pub(super) fn estimate(px: &[u32], tokens: &[Token]) -> f32 {
+    let layout = Layout { cache_bits: 0 };
+    let extra = |v| prefix(v).1;
+    let copies = tokens.iter().filter(|t| t.length > 0);
+    let extra: u32 = copies
+        .map(|t| extra(u32::from(t.length)) + extra(t.code))
+        .sum();
+    total_bits(&histogram(px, tokens, layout), layout) + extra as f32
 }
 
 /// Writes an image. `main` tells the image proper from those of the transforms.
@@ -252,8 +256,10 @@ pub(super) fn write(w: &mut BitWriter, px: &[u32], width: usize, parsed: &Parsed
 pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
     let coding = Coding {
         max_cache_bits: 0,
+        cache_sampling: 1,
         passes: 2,
         search: Search {
+            near: 120,
             depth: 16,
             nice: 256,
         },
