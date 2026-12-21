@@ -16,7 +16,8 @@ pub struct WebpImage {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Whether the image may have transparent pixels.
+    /// Whether the file announces transparent pixels, or composing its frames leaves some. `rgba`
+    /// holds the decoded alpha either way.
     pub has_alpha: bool,
     /// Pixels in rows, 4 bytes each: red, green, blue, alpha, not premultiplied.
     pub rgba: Vec<u8>,
