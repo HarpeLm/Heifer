@@ -59,9 +59,9 @@ All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware de
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
 | `heifer` | reference | reference | 332 ms | 994 ms |
-| `still265-fast` | +14.1% | +14.1% | 191 ms | same |
-| `still265-slow` | +0.1% | +0.1% | 385 ms | same |
-| `still265-slow-444` | +0.1% | +0.1% | 381 ms | same |
+| `still265-fast` | +14.1% | +14.1% | 191 ms | 559 ms |
+| `still265-slow` | +0.1% | +0.1% | 385 ms | 1194 ms |
+| `still265-slow-444` | +0.1% | +0.1% | 381 ms | 1216 ms |
 | `apple` (hardware) | +50.9% | +50.5% | 92 ms | — |
 
 ### graphics
@@ -69,9 +69,9 @@ All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware de
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
 | `heifer` | reference | reference | 66 ms | 173 ms |
-| `still265-fast` | +23.0% | +22.1% | 70 ms | same |
-| `still265-slow` | +1.3% | -2.5% | 106 ms | same |
-| `still265-slow-444` | +1.3% | -2.5% | 105 ms | same |
+| `still265-fast` | +23.0% | +22.1% | 70 ms | 93 ms |
+| `still265-slow` | +1.3% | -2.5% | 106 ms | 180 ms |
+| `still265-slow-444` | +1.3% | -2.5% | 105 ms | 187 ms |
 | `apple` (hardware) | +211.5% | +195.2% | 72 ms | — |
 
 ### photo12
@@ -79,12 +79,12 @@ All encoders produce 4:2:0, except `still265-slow-444` (4:4:4, which hardware de
 | Encoder | BD-rate (decoded by heifer) | BD-rate (decoded by Apple) | Time per file | 1 thread |
 |---|---|---|---|---|
 | `heifer` | reference | reference | 810 ms | 3748 ms |
-| `still265-fast` | +14.0% | +13.6% | 708 ms | same |
-| `still265-slow` | +0.6% | +0.1% | 1204 ms | same |
-| `still265-slow-444` | +0.6% | +0.1% | 1255 ms | same |
+| `still265-fast` | +14.0% | +13.6% | 708 ms | 2271 ms |
+| `still265-slow` | +0.6% | +0.1% | 1204 ms | 4632 ms |
+| `still265-slow-444` | +0.6% | +0.1% | 1255 ms | 4602 ms |
 | `apple` (hardware) | +37.0% | +35.5% | 208 ms | — |
 
-still265 writes a `colr` box that Apple's decoder and ffmpeg do not honour: its files show wrong colours in Apple's apps ("wrong colours" above). still265 runs on one thread; heifer encodes tiles on all cores.
+still265 writes a `colr` box that Apple's decoder and ffmpeg do not honour: its files show wrong colours in Apple's apps ("wrong colours" above). By default both encoders use every core: still265 in rows of blocks (wavefront), heifer in tiles. The last column limits each to one thread (`BPG_ENC_THREADS=1` for still265).
 
 ### HEVC encoder vs x265
 
