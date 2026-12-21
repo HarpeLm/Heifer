@@ -60,11 +60,12 @@ pub enum EncodeSpeed {
     /// Balanced speed and compression efficiency (default).
     #[default]
     Medium,
+    /// Thorough search: wider motion search window and full partition trials.
+    Slow,
+    // Declared after Slow so the existing variants keep their discriminants.
     /// AVIF: [`Medium`](Self::Medium) with a wider intra mode search, about 20% slower for files
     /// about 4% smaller. HEIC: same as [`Medium`](Self::Medium).
     Thorough,
-    /// Thorough search: wider motion search window and full partition trials.
-    Slow,
 }
 
 impl EncodeSpeed {
