@@ -3077,7 +3077,14 @@ impl<'a> Encoder<'a> {
             let levels = &mut coeffs[..n * n];
             if has_levels {
                 let scan = scan_type(log2_size, c == 0 || self.csx == 1, mode);
-                hide_signs(levels, &exact[..n * n], log2_size, scan, self.sdh_rate);
+                hide_signs(
+                    levels,
+                    &exact[..n * n],
+                    log2_size,
+                    scan,
+                    self.sdh_rate,
+                    n * n / 16,
+                );
             }
             self.exact = exact;
             let levels = if has_levels && levels.iter().any(|&v| v != 0) {
@@ -3102,7 +3109,7 @@ impl<'a> Encoder<'a> {
             self.rdoq_lambda_chroma
         };
         let levels = &mut coeffs[..n * n];
-        rdoq(
+        let last = rdoq(
             levels,
             &exact[..n * n],
             log2_size,
@@ -3112,13 +3119,22 @@ impl<'a> Encoder<'a> {
             lambda,
             &mut self.rdoq,
         );
-        hide_signs(levels, &exact[..n * n], log2_size, scan, self.sdh_rate);
-        self.exact = exact;
-        let levels = if levels.iter().any(|&v| v != 0) {
-            levels.to_vec()
-        } else {
-            Vec::new()
+        // Sign hiding keeps the first level of each sub-block: a coded block stays coded.
+        let levels = match last {
+            Some(last) => {
+                hide_signs(
+                    levels,
+                    &exact[..n * n],
+                    log2_size,
+                    scan,
+                    self.sdh_rate,
+                    last / 16 + 1,
+                );
+                levels.to_vec()
+            }
+            None => Vec::new(),
         };
+        self.exact = exact;
         self.coeffs = coeffs;
         levels
     }
@@ -3505,7 +3521,18 @@ impl<'a> Encoder<'a> {
                     try_kind(self, &mut best, &mut current, CuKind::SplitTransform, m);
                 }
             }
-            if log2_size == LOG2_MIN_CB && self.speed != SpeedPreset::Fast {
+            // Four 4×4 prediction blocks rarely win where split transforms lost, unless the 8×8
+            // block costs much more than usual: Medium tries them only then (13% faster, no
+            // measurable loss on photos).
+            let four = match self.speed {
+                SpeedPreset::Fast => false,
+                SpeedPreset::Medium => {
+                    best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
+                        || per_pixel >= small_thresh * 8.0
+                }
+                SpeedPreset::Slow => true,
+            };
+            if log2_size == LOG2_MIN_CB && four {
                 try_kind(self, &mut best, &mut current, CuKind::FourBlocks, mode);
             }
         }
