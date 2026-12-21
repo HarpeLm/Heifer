@@ -23,15 +23,17 @@ fn decode_all_ways(file: &[u8]) -> Result<WebpImage, Error> {
     image
 }
 
+fn random_file(seed: u64) -> Vec<u8> {
+    let rng = &mut Rng::new(seed);
+    // Some are large enough for several threads.
+    let limit = if seed % 20 == 0 { 500 } else { 70 };
+    let (width, height) = (1 + rng.below(limit), 1 + rng.below(limit));
+    let chunks = [random_alpha(rng, width, height), lossy(rng, width, height)];
+    extended(HAS_ALPHA, width, height, &chunks)
+}
+
 fn random_files() -> impl Iterator<Item = Vec<u8>> {
-    (0..60).map(|seed| {
-        let rng = &mut Rng::new(seed);
-        // Some are large enough for several threads.
-        let limit = if seed % 20 == 0 { 500 } else { 70 };
-        let (width, height) = (1 + rng.below(limit), 1 + rng.below(limit));
-        let chunks = [random_alpha(rng, width, height), lossy(rng, width, height)];
-        extended(HAS_ALPHA, width, height, &chunks)
-    })
+    (0..60).map(random_file)
 }
 
 #[test]
@@ -203,6 +205,27 @@ fn damaged_files_do_not_panic() {
         decoded += u64::from(decode_with_threads(&damage(rng, file), 5000, 1).is_ok());
     }
     assert!(decoded > count / 10 && decoded < count, "{decoded}");
+}
+
+/// The alpha plane has its own thread in images this large, and the picture several.
+#[test]
+fn threads_do_not_change_errors() {
+    let files: Vec<_> = (0..400)
+        .step_by(20)
+        .map(random_file)
+        .filter(|file| {
+            let file = WebpFile::parse(file).unwrap();
+            file.width * file.height > 1 << 16
+        })
+        .collect();
+    assert!(files.len() > 5, "{}", files.len());
+    let rng = &mut Rng::new(79);
+    let mut refused = 0;
+    for i in 0..400 {
+        let bad = damage(rng, &files[i % files.len()]);
+        refused += u32::from(decode_all_ways(&bad).is_err());
+    }
+    assert!((50..350).contains(&refused), "{refused}");
 }
 
 #[test]
