@@ -15,7 +15,7 @@ use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
 use lz77::{Chains, Search};
 use std::borrow::Cow;
-use transform::{Cross, TileMap};
+use transform::{Cross, SKIP, TileMap};
 
 /// Largest width and height of an image.
 const MAX_SIZE: u32 = (1 << 14) - 1;
@@ -89,26 +89,63 @@ struct Family {
 struct Settings {
     /// Tile sizes of the predictor and of the cross-colour transform.
     predictor_bits: u32,
-    cross_bits: u32,
-    /// Rounds of choosing the transforms again, given the prefix codes that they led to.
-    refinements: usize,
+    cross_bits: Option<u32>,
+    /// Modes of the predictor to try.
+    modes: &'static [u8],
+    /// Rounds of choosing the transforms: with a general model, with that of the residuals, then
+    /// with those of the prefix codes that they led to.
+    rounds: usize,
     coding: Coding,
 }
 
 /// `Coding::far_min` without and with a predictor.
 const FAR_MIN: (usize, usize) = (8, 12);
 
+const ALL_MODES: [u8; transform::MODES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+
 impl Settings {
+    /// A quick look, then a single parse.
+    fn fast(family: Family, pixels: usize) -> Self {
+        let predicted = family.predictor;
+        Self {
+            predictor_bits: 4,
+            cross_bits: None,
+            modes: &[1, 2, 7, 11, 12],
+            rounds: 1,
+            coding: Coding {
+                max_cache_bits: 10,
+                cache_sampling: sampling(pixels, 17),
+                passes: 0,
+                fresh: 0,
+                far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
+                search: Search {
+                    near: 0,
+                    depth: 0,
+                    long_depth: usize::from(!predicted),
+                    nice: 0,
+                },
+                groups: Some((
+                    (4, 4),
+                    Effort {
+                        start: 32,
+                        rounds: 1,
+                    },
+                )),
+            },
+        }
+    }
+
     /// One pass with everything in moderation.
     fn medium(family: Family, pixels: usize) -> Self {
         let predicted = family.predictor;
         Self {
             predictor_bits: if pixels < 40_000 { 2 } else { 3 },
-            cross_bits: 5,
-            refinements: 0,
+            cross_bits: Some(5),
+            modes: &ALL_MODES,
+            rounds: 2,
             coding: Coding {
                 max_cache_bits: 10,
-                cache_sampling: if predicted { 4 } else { 1 },
+                cache_sampling: sampling(pixels, 18),
                 passes: 1,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
@@ -129,12 +166,36 @@ impl Settings {
         }
     }
 
+    /// Several parses, with small tiles.
+    fn thorough(family: Family, pixels: usize) -> Self {
+        let medium = Self::medium(family, pixels);
+        let slow = Self::slow(family, medium.predictor_bits);
+        Self {
+            rounds: 2,
+            coding: Coding {
+                passes: 2,
+                fresh: 1,
+                search: Search {
+                    depth: slow.coding.search.depth / 4,
+                    ..medium.coding.search
+                },
+                groups: slow
+                    .coding
+                    .groups
+                    .map(|((_, last), effort)| ((3, last), effort)),
+                ..slow.coding
+            },
+            ..slow
+        }
+    }
+
     /// Little is left to gain by looking harder.
     fn slow(family: Family, predictor_bits: u32) -> Self {
         Self {
             predictor_bits,
-            cross_bits: 5,
-            refinements: 1,
+            cross_bits: Some(5),
+            modes: &ALL_MODES,
+            rounds: 3,
             coding: Coding {
                 max_cache_bits: 11,
                 cache_sampling: 1,
@@ -149,7 +210,7 @@ impl Settings {
                     near: if family.predictor { 12 } else { 120 },
                     depth: if family.predictor { 16 } else { 64 },
                     long_depth: 4,
-                    nice: 1024,
+                    nice: 256,
                 },
                 groups: Some((
                     (2, 7),
@@ -176,14 +237,31 @@ fn encode_stream(
     let encode = |family, settings: &Settings, workers| {
         encode_with(&px, width, colours, family, settings, workers)
     };
-    let families = rank_families(&px, width, colours);
+    // Large images are judged on bands of rows.
+    let step = match speed {
+        SpeedPreset::Slow | SpeedPreset::Thorough => 1,
+        SpeedPreset::Fast => sampling(px.len(), 18),
+        SpeedPreset::Medium => sampling(px.len(), 18),
+    };
+    let families = if step == 1 {
+        rank_families(&px, width, colours)
+    } else {
+        let bands = px.chunks(width * RANKED_ROWS).step_by(step);
+        rank_families(
+            &bands.flatten().copied().collect::<Vec<_>>(),
+            width,
+            colours,
+        )
+    };
     let family = families[0].1;
-    if speed != SpeedPreset::Slow {
-        w.append(&encode(
-            family,
-            &Settings::medium(family, px.len()),
-            workers,
-        ));
+    let single = match speed {
+        SpeedPreset::Fast => Some(Settings::fast(family, px.len())),
+        SpeedPreset::Medium => Some(Settings::medium(family, px.len())),
+        SpeedPreset::Thorough => Some(Settings::thorough(family, px.len())),
+        SpeedPreset::Slow => None,
+    };
+    if let Some(settings) = single {
+        w.append(&encode(family, &settings, workers));
         return;
     }
     // Try the promising transforms quickly, then work on the best.
@@ -224,6 +302,14 @@ fn encode_stream(
 
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
+
+/// One in how many pixels to look at, for about `1 << bits` of them.
+fn sampling(pixels: usize, bits: usize) -> usize {
+    (pixels >> bits).max(1)
+}
+
+/// Rows in each band of large images that decides the transforms.
+const RANKED_ROWS: usize = 32;
 
 /// Transforms that may suit an image, the best first, with the size of the result of a quick parse.
 fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<(f32, Family)> {
@@ -336,9 +422,12 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
     // First with a model of residuals in general, then with that of these residuals.
     let mut costs = vec![transform::default_costs()];
     let mut groups: Option<Groups> = None;
-    let mut prices = [4 * 256; transform::MODES];
+    let mut prices = [SKIP; transform::MODES];
+    for &mode in settings.modes {
+        prices[usize::from(mode)] = 4 * 256;
+    }
     let mut cross = None;
-    let mut round = 0;
+    let mut round = 1;
     loop {
         let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
         let modes = transform::choose_predictors(
@@ -353,22 +442,23 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
         prices = transform::mode_prices(&modes);
         let mut residual = transform::predict(px, width, &modes, workers);
         // Images of one channel have nothing to gain.
-        if residual.iter().any(|&p| p & 0x00ff_00ff != 0) {
+        if let Some(bits) = settings.cross_bits
+            && residual.iter().any(|&p| p & 0x00ff_00ff != 0)
+        {
             let measured = transform::measured_costs(&residual);
             let model = |x: usize, y: usize| match &groups {
                 Some(g) => &costs[g.at(x, y)],
                 None => &measured,
             };
-            let chosen =
-                transform::choose_cross(&residual, width, settings.cross_bits, model, 16, workers);
+            let chosen = transform::choose_cross(&residual, width, bits, model, 16, workers);
             transform::cross_colour(&mut residual, width, &chosen, workers);
             cross = Some(chosen);
         }
-        if round == 0 {
+        if round == 1 && settings.rounds > 1 {
             costs = vec![transform::measured_costs(&residual)];
         } else {
-            let parsed = image::parse(&residual, width, &settings.coding, workers);
-            if round > settings.refinements {
+            if round >= settings.rounds {
+                let parsed = image::parse(&residual, width, &settings.coding, workers);
                 return Transformed {
                     modes,
                     cross,
@@ -376,6 +466,12 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
                     parsed,
                 };
             }
+            // Only the groups are of use, and a quick parse gives good ones.
+            let coding = Coding {
+                passes: 0,
+                ..settings.coding
+            };
+            let parsed = image::parse(&residual, width, &coding, workers);
             costs = parsed.groups.channel_costs(&residual, width);
             groups = Some(parsed.groups);
         }
