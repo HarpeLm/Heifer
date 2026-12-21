@@ -177,14 +177,12 @@ impl<T: Clone> TileMap<T> {
 }
 
 /// Chooses the predictor of each tile that makes the residuals cheapest under `costs`, which gives
-/// the model at a pixel position. `modes` lists the modes to try.
-#[expect(clippy::too_many_arguments, reason = "one caller")]
+/// the model at a pixel position. `prices` is the cost of naming each mode.
 pub(super) fn choose_predictors<'a>(
     px: &[u32],
     width: usize,
     bits: u32,
-    modes: &[u8],
-    prices: &[[u32; 2]; MODES],
+    prices: &[u32; MODES],
     costs: impl Fn(usize, usize) -> &'a ChannelCosts + Sync,
     cross: Option<&TileMap<Cross>>,
     workers: usize,
@@ -202,11 +200,10 @@ pub(super) fn choose_predictors<'a>(
             let n = side.min(width - x0);
             let model = costs(x0, ys.start);
             let element = cross.map(|c| c.tiles[(ys.start >> c.bits) * c.cols + (x0 >> c.bits)]);
-            let mut best = (u32::MAX, modes[0]);
-            for &mode in modes {
-                // A change of mode costs a few bits in the image of modes.
-                let same = chosen.last() == Some(&mode);
-                let mut cost = prices[usize::from(mode)][usize::from(same)];
+            let mut best = (u32::MAX, 0);
+            for (mode, &price) in prices.iter().enumerate() {
+                let mode = mode as u8;
+                let mut cost = price;
                 for y in ys.clone() {
                     let row = &mut buffer[..n];
                     residuals(px, width, y, x0, mode, row);
@@ -230,6 +227,22 @@ pub(super) fn choose_predictors<'a>(
     });
     map.tiles = rows.concat();
     map
+}
+
+/// Bits, in 1/256ths, that naming each mode takes in the image of modes.
+pub(super) fn mode_prices(modes: &TileMap<u8>) -> [u32; MODES] {
+    let mut counts = [0; MODES];
+    for &m in &modes.tiles {
+        counts[usize::from(m)] += 1;
+    }
+    let mut prices = [0; MODES];
+    let mut price = prices.iter_mut();
+    super::entropy::symbol_bits(&counts, 2.0, |bits| {
+        if let Some(price) = price.next() {
+            *price = (bits * 256.0) as u32;
+        }
+    });
+    prices
 }
 
 /// The image of prediction residuals.
