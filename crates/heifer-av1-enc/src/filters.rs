@@ -103,7 +103,7 @@ pub(crate) fn optimize_and_apply<S: Sample>(
     let (cdef, cdef_idx) = if enable_cdef {
         let bits = match speed {
             SpeedPreset::Fast => 2,
-            SpeedPreset::Medium | SpeedPreset::Slow => 3,
+            SpeedPreset::Medium | SpeedPreset::Thorough | SpeedPreset::Slow => 3,
         };
         let params = build_cdef_presets(base_q_idx, bits);
         crate::progress::begin(crate::progress::Stage::Cdef, sb_rows * sb_cols);
@@ -228,7 +228,7 @@ fn select_and_apply_deblock<S: Sample>(
             );
             return (lf, 0);
         }
-        SpeedPreset::Medium => vec![
+        SpeedPreset::Medium | SpeedPreset::Thorough => vec![
             [0, 0, 0, 0],
             [heur_y / 2, heur_y / 2, heur_uv / 2, heur_uv / 2],
             [heur_y, heur_y, heur_uv, heur_uv],
