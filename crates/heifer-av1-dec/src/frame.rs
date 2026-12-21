@@ -129,6 +129,9 @@ pub struct FrameHeader {
     pub gm_types: [u8; 8],
     /// `gm_params` per reference frame.
     pub gm_params: [[i32; 6]; 8],
+    /// Bitmask of reference slots invalidated while parsing this frame header (via shown key
+    /// frame reset, `mark_ref_frames()`, or `ref_order_hint[]` mismatch in `error_resilient_mode`).
+    pub(crate) invalidated_slots: u8,
 }
 
 /// `MAX_SEGMENTS`.
@@ -390,14 +393,24 @@ impl FrameHeader {
                 // show_existing_frame
                 let idx = r.f(3)? as u8;
                 r.f(seq.timing.presentation_time_bits)?; // temporal_point_info()
-                if seq.frame_id_numbers_present {
-                    r.f(id_len)?; // display_frame_id
-                }
+                let display_frame_id = if seq.frame_id_numbers_present {
+                    Some(r.f(id_len)?)
+                } else {
+                    None
+                };
                 let mut h = refs[usize::from(idx)]
                     .clone()
                     .ok_or(Error::Invalid("shows an empty reference slot"))?;
+                if let Some(id) = display_frame_id
+                    && h.current_frame_id != id
+                {
+                    return Err(Error::Invalid(
+                        "display_frame_id does not match reference slot",
+                    ));
+                }
                 h.show_existing_frame = Some(idx);
                 h.show_frame = true;
+                h.invalidated_slots = 0;
                 h.refresh_frame_flags = if h.frame_type == FrameType::Key {
                     ALL_FRAMES
                 } else {
@@ -426,16 +439,15 @@ impl FrameHeader {
         }
         let frame_is_intra = matches!(frame_type, FrameType::Key | FrameType::IntraOnly);
         // A shown key frame empties every slot (RefValid and RefOrderHint are reset).
-        let no_refs = RefHeaders::default();
-        let refs = if frame_type == FrameType::Key && show_frame {
-            &no_refs
+        let mut invalidated_slots = if frame_type == FrameType::Key && show_frame {
+            ALL_FRAMES
         } else {
-            refs
+            0
         };
-        let slot = |idx: u8| -> Result<&FrameHeader, Error> {
-            refs[usize::from(idx)]
-                .as_ref()
-                .ok_or(Error::Invalid("reference to an empty slot"))
+        let mut working_refs = if frame_type == FrameType::Key && show_frame {
+            RefHeaders::default()
+        } else {
+            refs.clone()
         };
         let disable_cdf_update = r.flag()?;
         let allow_screen_content_tools = match seq.seq_force_screen_content_tools {
@@ -448,10 +460,27 @@ impl FrameHeader {
                 v => v == 1,
             })
             || frame_is_intra;
-        // shortcut: mark_ref_frames() is skipped, so frame ids never invalidate a slot; only error
-        // concealment needs it.
         let current_frame_id = if seq.frame_id_numbers_present {
-            r.f(id_len)?
+            let id = r.f(id_len)?;
+            // `mark_ref_frames(idLen)` (AV1 §5.9.2 / §6.8.2): invalidate slots outside the
+            // delta frame id window.
+            let diff_window = 1u32 << u32::from(seq.delta_frame_id_length);
+            let id_mod = 1u32 << id_len;
+            for (i, slot) in working_refs.iter_mut().enumerate() {
+                if let Some(ref_hdr) = slot {
+                    let ref_id = ref_hdr.current_frame_id;
+                    let invalid = if id > diff_window {
+                        ref_id > id || ref_id < id - diff_window
+                    } else {
+                        ref_id > id && ref_id < id_mod + id - diff_window
+                    };
+                    if invalid {
+                        invalidated_slots |= 1 << i;
+                        *slot = None;
+                    }
+                }
+            }
+            id
         } else {
             0
         };
@@ -500,30 +529,46 @@ impl FrameHeader {
             && error_resilient_mode
             && seq.enable_order_hint
         {
-            // shortcut: ref_order_hint only invalidates slots, for error concealment; skipped.
-            for _ in 0..8 {
-                r.f(u32::from(seq.order_hint_bits))?;
+            // AV1 §5.9.2: invalidate any slot whose saved order hint mismatches `ref_order_hint`.
+            for (i, slot) in working_refs.iter_mut().enumerate() {
+                let hint = r.f(u32::from(seq.order_hint_bits))?;
+                if slot.as_ref().is_some_and(|h| h.order_hint != hint) {
+                    invalidated_slots |= 1 << i;
+                    *slot = None;
+                }
             }
         }
+        let slot = |idx: u8| -> Result<&FrameHeader, Error> {
+            working_refs[usize::from(idx)]
+                .as_ref()
+                .ok_or(Error::Invalid("reference to an empty slot"))
+        };
 
         let mut ref_frame_idx = [0; 7];
+        let mut expected_frame_ids = [0u32; 7];
         let mut found_ref = None;
         if !frame_is_intra {
             let short_signaling = seq.enable_order_hint && r.flag()?;
             if short_signaling {
                 let (last, gold) = (r.f(3)? as u8, r.f(3)? as u8);
-                ref_frame_idx = set_frame_refs(seq, refs, order_hint, last, gold);
+                ref_frame_idx = set_frame_refs(seq, &working_refs, order_hint, last, gold);
             }
-            for idx in &mut ref_frame_idx {
+            for (i, idx) in ref_frame_idx.iter_mut().enumerate() {
                 if !short_signaling {
                     *idx = r.f(3)? as u8;
                 }
                 if seq.frame_id_numbers_present {
-                    r.f(u32::from(seq.delta_frame_id_length))?; // delta_frame_id_minus_1
+                    let delta = r.f(u32::from(seq.delta_frame_id_length))? + 1;
+                    let id_mod = 1u32 << id_len;
+                    expected_frame_ids[i] = (current_frame_id + id_mod - delta) & (id_mod - 1);
                 }
             }
-            for &idx in &ref_frame_idx {
-                slot(idx)?;
+            for (i, &idx) in ref_frame_idx.iter().enumerate() {
+                let ref_hdr = slot(idx)?;
+                if seq.frame_id_numbers_present && ref_hdr.current_frame_id != expected_frame_ids[i]
+                {
+                    return Err(Error::Invalid("reference frame id mismatch"));
+                }
             }
             if frame_size_override && !error_resilient_mode {
                 // frame_size_with_refs()
@@ -678,7 +723,7 @@ impl FrameHeader {
             global_motion_params(&mut r, allow_high_precision_mv, &prev_gm)?
         };
         let film_grain = if seq.film_grain_params_present && (show_frame || showable_frame) {
-            film_grain_params(&mut r, seq, frame_type, refs)?
+            film_grain_params(&mut r, seq, frame_type, &working_refs)?
         } else {
             None
         };
@@ -736,6 +781,7 @@ impl FrameHeader {
                 allow_warped_motion,
                 gm_types,
                 gm_params,
+                invalidated_slots,
             },
             size,
         ))
@@ -1705,6 +1751,245 @@ pub(crate) mod tests {
         assert_eq!(
             parse(&intra_only),
             Err(Error::Invalid("intra-only frame refreshes every reference"))
+        );
+    }
+
+    /// A full sequence header with `enable_order_hint` and optionally `frame_id_numbers_present`.
+    fn error_resilient_sequence(
+        frame_ids: bool,
+        delta_minus_2: u32,
+        add_minus_1: u32,
+    ) -> SequenceHeader {
+        let mut fields = vec![
+            (0, 3),  // seq_profile
+            (0, 1),  // still_picture
+            (0, 1),  // reduced_still_picture_header
+            (0, 1),  // timing_info_present_flag
+            (0, 1),  // initial_display_delay_present_flag
+            (0, 5),  // operating_points_cnt_minus_1
+            (0, 12), // operating_point_idc
+            (8, 5),  // seq_level_idx
+            (15, 4), // frame_width_bits_minus_1
+            (15, 4), // frame_height_bits_minus_1
+            (99, 16),
+            (49, 16),
+            (u32::from(frame_ids), 1),
+        ];
+        if frame_ids {
+            fields.push((delta_minus_2, 4)); // delta_frame_id_length_minus_2
+            fields.push((add_minus_1, 3)); // additional_frame_id_length_minus_1
+        }
+        fields.extend([
+            (0, 7), // use_128x128_superblock .. enable_dual_filter
+            (1, 1), // enable_order_hint
+            (0, 2), // enable_jnt_comp, enable_ref_frame_mvs
+            (1, 1), // seq_choose_screen_content_tools
+            (1, 1), // seq_choose_integer_mv
+            (7, 3), // order_hint_bits_minus_1 = 7 -> 8 bits
+            (0, 3), // enable_superres, enable_cdef, enable_restoration
+            (0, 4), // high_bitdepth, mono_chrome, color_description_present_flag, color_range
+            (0, 2), // chroma_sample_position
+            (0, 2), // separate_uv_delta_q, film_grain_params_present
+        ]);
+        SequenceHeader::parse(&pack(&fields)).unwrap()
+    }
+
+    /// Minimal intra-only frame header fields (with trailing bit) for `error_resilient_sequence`.
+    fn intra_only_header(
+        frame_ids: bool,
+        id_len: u32,
+        current_frame_id: u32,
+        order_hint: u32,
+        error_resilient: bool,
+        refresh: u32,
+        ref_order_hints: [u32; 8],
+    ) -> Vec<u8> {
+        let mut fields = vec![
+            (0, 1), // show_existing_frame
+            (2, 2), // INTRA_ONLY_FRAME
+            (1, 1), // show_frame
+            (u32::from(error_resilient), 1),
+            (0, 1), // disable_cdf_update
+            (0, 1), // allow_screen_content_tools
+        ];
+        if frame_ids {
+            fields.push((current_frame_id, id_len));
+        }
+        fields.extend([
+            (0, 1),          // frame_size_override_flag
+            (order_hint, 8), // order_hint
+            (refresh, 8),    // refresh_frame_flags
+        ]);
+        if error_resilient && refresh != 0xFF {
+            for h in ref_order_hints {
+                fields.push((h, 8));
+            }
+        }
+        fields.extend([
+            (0, 1), // render_and_frame_size_different
+            (0, 1), // disable_frame_end_update_cdf
+            (1, 1), // uniform_tile_spacing_flag
+            (0, 1), // increment_tile_cols_log2 = 0 (max_rows_log2 = 0, so no row bit)
+            (0, 8), // base_q_idx = 0 (coded lossless)
+            (0, 3), // DeltaQYDc, DeltaQUDc, DeltaQUAc
+            (0, 1), // using_qmatrix
+            (0, 1), // segmentation_enabled
+            (0, 1), // reduced_tx_set
+            (1, 1), // trailing one bit
+        ]);
+        pack(&fields)
+    }
+
+    #[test]
+    fn frame_id_length_above_16_is_rejected() {
+        let fields = [
+            (0, 3),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (0, 5),
+            (0, 12),
+            (8, 5),
+            (15, 4),
+            (15, 4),
+            (99, 16),
+            (49, 16),
+            (1, 1),  // frame_id_numbers_present
+            (15, 4), // delta_frame_id_length = 17
+            (0, 3),  // additional = 1 (total 18 > 16)
+        ];
+        assert_eq!(
+            SequenceHeader::parse(&pack(&fields)),
+            Err(Error::Invalid("frame id length exceeds 16"))
+        );
+    }
+
+    #[test]
+    fn mark_ref_frames_invalidates_expired_and_wrapped_slots() {
+        // delta_len = 2 (diff_window = 4), additional = 2 => id_len = 4 (id_mod = 16).
+        let seq = error_resilient_sequence(true, 0, 1);
+        let id_len = 4;
+
+        let make_slot = |frame_id: u32, order_hint: u32| -> FrameHeader {
+            let data = intra_only_header(true, id_len, frame_id, order_hint, false, 0x01, [0; 8]);
+            FrameHeader::parse_with_refs(&header_obu(&data), &seq, &RefHeaders::default())
+                .unwrap()
+                .0
+        };
+
+        // Case 1: no wrap-around (current_frame_id = 10 > diff_window = 4).
+        // Valid window is [6..=10]. Slot 0 (id=5) expired, slot 1 (id=6) kept, slot 2 (id=11) invalid.
+        let mut refs = RefHeaders::default();
+        refs[0] = Some(make_slot(5, 1));
+        refs[1] = Some(make_slot(6, 2));
+        refs[2] = Some(make_slot(11, 3));
+        let cur = intra_only_header(true, id_len, 10, 4, false, 0x00, [0; 8]);
+        let (h, _) = FrameHeader::parse_with_refs(&header_obu(&cur), &seq, &refs).unwrap();
+        assert_eq!(h.invalidated_slots, (1 << 0) | (1 << 2));
+
+        // Case 2: wrap-around (current_frame_id = 2 <= diff_window = 4).
+        // Window excludes (2, 16 + 2 - 4 = 14). Slot 0 (id=14) valid, slot 1 (id=13) invalid, slot 2 (id=3) invalid.
+        let mut refs_wrap = RefHeaders::default();
+        refs_wrap[0] = Some(make_slot(14, 1));
+        refs_wrap[1] = Some(make_slot(13, 2));
+        refs_wrap[2] = Some(make_slot(3, 3));
+        let cur_wrap = intra_only_header(true, id_len, 2, 4, false, 0x00, [0; 8]);
+        let (hw, _) =
+            FrameHeader::parse_with_refs(&header_obu(&cur_wrap), &seq, &refs_wrap).unwrap();
+        assert_eq!(hw.invalidated_slots, (1 << 1) | (1 << 2));
+
+        // Case 3: show_existing_frame with mismatched display_frame_id fails.
+        let show_bad = pack(&[(1, 1), (0, 3), (7, 4), (1, 1)]);
+        assert_eq!(
+            FrameHeader::parse_with_refs(&header_obu(&show_bad), &seq, &refs),
+            Err(Error::Invalid(
+                "display_frame_id does not match reference slot"
+            ))
+        );
+        // Matching display_frame_id succeeds with invalidated_slots == 0.
+        let show_ok = pack(&[(1, 1), (0, 3), (5, 4), (1, 1)]);
+        let (hs, _) = FrameHeader::parse_with_refs(&header_obu(&show_ok), &seq, &refs).unwrap();
+        assert_eq!(hs.show_existing_frame, Some(0));
+        assert_eq!(hs.invalidated_slots, 0);
+
+        // Case 4: inter frame referencing a slot with wrong delta_frame_id fails.
+        let mut inter_fields = vec![
+            (0, 1),  // show_existing_frame
+            (1, 2),  // INTER_FRAME
+            (1, 1),  // show_frame
+            (0, 1),  // error_resilient_mode
+            (0, 1),  // disable_cdf_update
+            (0, 1),  // allow_screen_content_tools
+            (10, 4), // current_frame_id (validates slot 1 id=6, delta=4 -> minus_1=3)
+            (0, 1),  // frame_size_override_flag
+            (5, 8),  // order_hint
+            (7, 3),  // primary_ref_frame = NONE
+            (0, 8),  // refresh_frame_flags
+            (0, 1),  // frame_refs_short_signaling
+        ];
+        for _ in 0..7 {
+            inter_fields.push((1, 3)); // ref_frame_idx = slot 1 (id=6)
+            inter_fields.push((0, 2)); // delta_frame_id_minus_1 = 0 -> expected 9 != 6
+        }
+        assert_eq!(
+            FrameHeader::parse_with_refs(&header_obu(&pack(&inter_fields)), &seq, &refs),
+            Err(Error::Invalid("reference frame id mismatch"))
+        );
+
+        // Case 5: inter frame referencing a slot invalidated by mark_ref_frames fails.
+        let mut inter_stale = inter_fields.clone();
+        for i in 0..7 {
+            inter_stale[12 + i * 2] = (0, 3); // slot 0 (id=5) was invalidated
+        }
+        assert_eq!(
+            FrameHeader::parse_with_refs(&header_obu(&pack(&inter_stale)), &seq, &refs),
+            Err(Error::Invalid("reference to an empty slot"))
+        );
+    }
+
+    #[test]
+    fn error_resilient_ref_order_hint_invalidates_mismatched_slots() {
+        let seq = error_resilient_sequence(false, 0, 0);
+        let slot_data = intra_only_header(false, 0, 0, 12, false, 0x01, [0; 8]);
+        let slot_hdr =
+            FrameHeader::parse_with_refs(&header_obu(&slot_data), &seq, &RefHeaders::default())
+                .unwrap()
+                .0;
+        let mut refs = RefHeaders::default();
+        refs[0] = Some(slot_hdr.clone());
+        refs[1] = Some(slot_hdr);
+
+        // Matching order hint on slot 0 (12), mismatched on slot 1 (99).
+        let mut hints = [0u32; 8];
+        hints[0] = 12;
+        hints[1] = 99;
+        let er = intra_only_header(false, 0, 0, 13, true, 0x00, hints);
+        let (h, _) = FrameHeader::parse_with_refs(&header_obu(&er), &seq, &refs).unwrap();
+        assert_eq!(h.invalidated_slots, 1 << 1);
+
+        // An inter frame in error_resilient_mode referencing the mismatched slot fails.
+        let mut inter_fields = vec![
+            (0, 1),  // show_existing_frame
+            (1, 2),  // INTER_FRAME
+            (1, 1),  // show_frame
+            (1, 1),  // error_resilient_mode
+            (0, 1),  // disable_cdf_update
+            (0, 1),  // allow_screen_content_tools
+            (0, 1),  // frame_size_override_flag
+            (13, 8), // order_hint
+            (0, 8),  // refresh_frame_flags
+        ];
+        for h in hints {
+            inter_fields.push((h, 8));
+        }
+        inter_fields.push((0, 1)); // frame_refs_short_signaling
+        for _ in 0..7 {
+            inter_fields.push((1, 3)); // slot 1 invalidated by hint 99 != 12
+        }
+        assert_eq!(
+            FrameHeader::parse_with_refs(&header_obu(&pack(&inter_fields)), &seq, &refs),
+            Err(Error::Invalid("reference to an empty slot"))
         );
     }
 }
