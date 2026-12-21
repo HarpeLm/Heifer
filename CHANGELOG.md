@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.0 — 2026-12-21
+
+Timings are on an Apple M5 (4 performance + 6 efficiency cores), against heifer 1.8.0 on the same machine; details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 **Added**
 
