@@ -164,6 +164,7 @@ name = "heifer-cli"
 version = "1.7.0"
 dependencies = [
  "heifer",
+ "heifer-isobmff",
  "image",
  "png",
 ]

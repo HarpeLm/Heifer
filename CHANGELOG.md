@@ -8,6 +8,7 @@
 
 **Added**
 
+- **CLI (`heifer info --json`, #40)**: `heifer info --json` prints one JSON array, one object per file, with the same facts as the text summary: size, layout, thumbnails, auxiliary images (including depth metadata and gain-map headroom), camera, regions, IPTC and which metadata blocks are present.
 - **CLI batch conversion (#51)**: quoted `*` and `?` input patterns expand even when the shell does not expand them. With `--to`, a folder converts its HEIC/HEIF and AVIF files without descending into subfolders. Expansion skips dot-prefixed names unless the pattern starts with a dot.
 
 **Fixed**
