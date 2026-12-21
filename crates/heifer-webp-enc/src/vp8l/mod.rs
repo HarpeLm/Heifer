@@ -9,11 +9,14 @@ mod prefix;
 mod threads;
 mod transform;
 
+#[cfg(test)]
+mod tests;
+
 use crate::{Error, SpeedPreset};
 use bits::BitWriter;
 use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
-use lz77::{Chains, Search};
+use lz77::{Chains, Search, Token};
 use std::borrow::Cow;
 use transform::{Cross, SKIP, TileMap};
 
@@ -70,13 +73,13 @@ fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
         return Err(Error::InvalidInput("empty image"));
     }
     if width > MAX_SIZE || height > MAX_SIZE {
-        return Err(Error::Unsupported("sides over 16384 pixels"));
+        return Err(Error::Unsupported("sides over 16383 pixels"));
     }
     Ok(width as usize * height as usize)
 }
 
-/// The transforms that suit an image. The palette replaces the other two on the colours, but its
-/// indices can be predicted.
+/// The transforms that suit an image. A palette goes without the others: predicting its indices
+/// gained nothing on any test image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Family {
     palette: bool,
@@ -101,6 +104,9 @@ struct Settings {
 /// `Coding::far_min` without and with a predictor.
 const FAR_MIN: (usize, usize) = (8, 12);
 
+/// The mode that predicts the pixel to the left.
+const SMOOTH: u8 = 1;
+
 const ALL_MODES: [u8; transform::MODES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
 impl Settings {
@@ -113,7 +119,7 @@ impl Settings {
             modes: &[1, 2, 7, 11, 12],
             rounds: 1,
             coding: Coding {
-                max_cache_bits: 10,
+                cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 17),
                 passes: 0,
                 fresh: 0,
@@ -121,7 +127,7 @@ impl Settings {
                 search: Search {
                     near: 0,
                     depth: 0,
-                    long_depth: usize::from(!predicted),
+                    long_depth: 1,
                     nice: 0,
                 },
                 groups: Some((
@@ -144,7 +150,7 @@ impl Settings {
             modes: &ALL_MODES,
             rounds: 2,
             coding: Coding {
-                max_cache_bits: 10,
+                cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 18),
                 passes: 1,
                 fresh: 0,
@@ -164,6 +170,15 @@ impl Settings {
                 )),
             },
         }
+    }
+
+    /// The same simple prediction everywhere, which keeps what the channels and the rows of a smooth
+    /// image have in common.
+    fn keep_one_mode(&mut self) {
+        self.modes = &[SMOOTH];
+        self.predictor_bits = 9;
+        self.cross_bits = None;
+        self.rounds = 1;
     }
 
     /// Several parses, with small tiles.
@@ -197,7 +212,7 @@ impl Settings {
             modes: &ALL_MODES,
             rounds: 3,
             coding: Coding {
-                max_cache_bits: 11,
+                cache_bits: (0, 11),
                 cache_sampling: 1,
                 passes: 10,
                 fresh: 2,
@@ -240,8 +255,7 @@ fn encode_stream(
     // Large images are judged on bands of rows.
     let step = match speed {
         SpeedPreset::Slow | SpeedPreset::Thorough => 1,
-        SpeedPreset::Fast => sampling(px.len(), 18),
-        SpeedPreset::Medium => sampling(px.len(), 18),
+        SpeedPreset::Fast | SpeedPreset::Medium => sampling(px.len(), 18),
     };
     let families = if step == 1 {
         rank_families(&px, width, colours)
@@ -253,36 +267,44 @@ fn encode_stream(
             colours,
         )
     };
-    let family = families[0].1;
+    let best = families[0];
+    let family = best.family;
     let single = match speed {
         SpeedPreset::Fast => Some(Settings::fast(family, px.len())),
         SpeedPreset::Medium => Some(Settings::medium(family, px.len())),
         SpeedPreset::Thorough => Some(Settings::thorough(family, px.len())),
         SpeedPreset::Slow => None,
     };
-    if let Some(settings) = single {
+    if let Some(mut settings) = single {
+        if best.mode == SMOOTH {
+            settings.keep_one_mode();
+        }
         w.append(&encode(family, &settings, workers));
         return;
     }
     // Try the promising transforms quickly, then work on the best.
     let mut trials = Vec::new();
-    for &(cost, family) in &families {
-        if trials.is_empty() || cost <= families[0].0 * RATIO {
-            let sizes = if family.predictor { 2..=5 } else { 3..=3 };
-            trials.extend(sizes.map(|predictor_bits| {
-                let settings = Settings::medium(family, px.len());
-                (
-                    family,
-                    Settings {
-                        predictor_bits,
-                        ..settings
-                    },
-                )
-            }));
+    for &Candidate { cost, family, mode } in &families {
+        if !trials.is_empty() && cost > best.cost * RATIO {
+            break;
+        }
+        let mut settings = Settings::medium(family, px.len());
+        if mode == SMOOTH {
+            settings.keep_one_mode();
+        }
+        if !family.predictor || mode == SMOOTH {
+            trials.push((family, settings));
+            continue;
+        }
+        for predictor_bits in 2..=5 {
+            settings.predictor_bits = predictor_bits;
+            trials.push((family, settings));
         }
     }
-    let results = threads::map(trials.len(), workers, |i| {
-        encode(trials[i].0, &trials[i].1, workers.div_ceil(trials.len()))
+    // Each trial takes several times the memory of the image.
+    let together = workers.min(TRIAL_PIXELS / px.len()).max(1);
+    let results = threads::map(trials.len(), together, |i| {
+        encode(trials[i].0, &trials[i].1, workers.div_ceil(together))
     });
     let Some((quick, &(family, settings))) = results.iter().zip(&trials).min_by_key(|r| r.0.bits())
     else {
@@ -290,7 +312,12 @@ fn encode_stream(
     };
     let slow = encode(
         family,
-        &Settings::slow(family, settings.predictor_bits),
+        &Settings {
+            cross_bits: settings.cross_bits,
+            modes: settings.modes,
+            rounds: if settings.modes.len() == 1 { 1 } else { 3 },
+            ..Settings::slow(family, settings.predictor_bits)
+        },
         workers,
     );
     w.append(if slow.bits() < quick.bits() {
@@ -299,6 +326,9 @@ fn encode_stream(
         quick
     });
 }
+
+/// Most pixels, over all the trials that run at the same time.
+const TRIAL_PIXELS: usize = 1 << 26;
 
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
@@ -311,8 +341,18 @@ fn sampling(pixels: usize, bits: usize) -> usize {
 /// Rows in each band of large images that decides the transforms.
 const RANKED_ROWS: usize = 32;
 
-/// Transforms that may suit an image, the best first, with the size of the result of a quick parse.
-fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<(f32, Family)> {
+/// Transforms that may suit an image.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    family: Family,
+    /// Estimated size after a quick parse, in bits.
+    cost: f32,
+    /// The mode of the predictor, the same everywhere.
+    mode: u8,
+}
+
+/// Transforms that may suit an image, the best first.
+fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candidate> {
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
     let raw = indexed.as_deref().unwrap_or(px);
@@ -320,12 +360,17 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<(f32,
         transform::tiles(width, transform::bundling(c.len()))
     });
     let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0);
+    let candidate = |family, mode, px: &[u32], tokens: &[Token]| Candidate {
+        family,
+        mode,
+        cost: image::estimate(px, tokens),
+    };
     let plain = Family {
         palette: colours.is_some(),
         subtract_green: false,
         predictor: false,
     };
-    let mut ranking = vec![(image::estimate(raw, &tokens), plain)];
+    let mut ranking = vec![candidate(plain, 0, raw, &tokens)];
     let mut green = px.to_vec();
     transform::subtract_green(&mut green);
     if colours.is_none() {
@@ -334,21 +379,22 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<(f32,
             subtract_green: true,
             ..plain
         };
-        ranking.push((image::estimate(&green, &tokens), subtracted));
+        ranking.push(candidate(subtracted, 0, &green, &tokens));
     }
     // With the same predictor everywhere.
-    for (px, subtract_green) in [(px, false), (&green, true)] {
-        let modes = TileMap::new(width, px.len() / width, 9, 11);
-        let residual = transform::predict(px, width, &modes, 1);
-        let tokens = lz77::greedy(&residual, width, Some(&Chains::new(&residual)), FAR_MIN.1);
+    for (subtract_green, mode) in [(false, 11), (true, 11), (false, SMOOTH), (true, SMOOTH)] {
+        let px = if subtract_green { &green } else { px };
         let family = Family {
             palette: false,
             subtract_green,
             predictor: true,
         };
-        ranking.push((image::estimate(&residual, &tokens), family));
+        let modes = TileMap::new(width, px.len() / width, 9, mode);
+        let residual = transform::predict(px, width, &modes, 1);
+        let tokens = lz77::greedy(&residual, width, Some(&Chains::new(&residual)), FAR_MIN.1);
+        ranking.push(candidate(family, mode, &residual, &tokens));
     }
-    ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranking.sort_by(|a, b| a.cost.total_cmp(&b.cost));
     ranking
 }
 
@@ -439,7 +485,11 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
             cross.as_ref(),
             workers,
         );
-        prices = transform::mode_prices(&modes);
+        for (price, new) in prices.iter_mut().zip(transform::mode_prices(&modes)) {
+            if *price != SKIP {
+                *price = new;
+            }
+        }
         let mut residual = transform::predict(px, width, &modes, workers);
         // Images of one channel have nothing to gain.
         if let Some(bits) = settings.cross_bits
