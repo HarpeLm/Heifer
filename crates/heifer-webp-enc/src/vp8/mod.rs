@@ -274,11 +274,9 @@ fn base_step(quality: f32, trellis: bool) -> f32 {
     (a + (b - a) * (index - low as f32)) * ratio
 }
 
-/// Mean squared error of the pixels that a quality leads to, roughly.
-pub(crate) fn expected_error(quality: f32) -> f32 {
-    // That of rounding to multiples of the step. Coefficients are twice those of an orthonormal
-    // transform.
-    base_step(quality, true).powi(2) / (4.0 * 12.0)
+/// Typical quantizer step for a quality.
+pub(crate) fn quantizer_step(quality: f32) -> f32 {
+    base_step(quality, true)
 }
 
 /// Cost of a bit for each squared quantizer step, in squared error of the coefficients.
