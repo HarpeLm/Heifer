@@ -4,6 +4,7 @@ Pure, safe Rust HEIC/HEIF/AVIF decoder and encoder. Details and rules: `CONTRIBU
 
 ## Layout
 
+- `crates/heifer-core`: types shared by the codecs (`Image`, `Sample`, `DecodeControl`), no dependencies.
 - `crates/heifer-isobmff`: HEIF/ISOBMFF container parser (boxes, items, properties).
 - `crates/heifer-hevc-dec` / `heifer-hevc-enc`: HEVC decoder and encoder.
 - `crates/heifer-av1-dec` / `heifer-av1-enc`: AV1 decoder and encoder (AVIF).
