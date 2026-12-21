@@ -64,13 +64,22 @@ impl YuvImage {
 /// Doubles a chroma row: each sample is 9/16 of the nearest one, 3/16 of the next ones across and
 /// down, and 1/16 of the diagonal one. `near` and `far` are the two rows around the pixels.
 fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
-    let vertical = |i: usize| 3 * u16::from(near[i]) + u16::from(far[i]);
     let last = near.len() - 1;
-    let mix = |a: u16, b: u16| ((3 * a + b + 8) >> 4) as u8;
-    for i in 0..=last {
-        let v = vertical(i);
-        out[2 * i] = mix(v, vertical(i.saturating_sub(1)));
-        out[2 * i + 1] = mix(v, vertical((i + 1).min(last)));
+    let vertical = |near: u8, far: u8| 3 * u16::from(near) + u16::from(far);
+    // At both ends the next sample across is the nearest one again.
+    let edge = |i: usize| ((vertical(near[i], far[i]) + 2) >> 2) as u8;
+    out[0] = edge(0);
+    out[2 * last + 1] = edge(last);
+    // Between two samples there are two pixels.
+    let (pairs, _) = out[1..].as_chunks_mut::<2>();
+    let (near, near_next) = (&near[..last], &near[1..]);
+    let (far, far_next) = (&far[..last], &far[1..]);
+    for (i, pair) in pairs[..last].iter_mut().enumerate() {
+        let (a, b) = (
+            vertical(near[i], far[i]),
+            vertical(near_next[i], far_next[i]),
+        );
+        *pair = [((3 * a + b + 8) >> 4) as u8, ((a + 3 * b + 8) >> 4) as u8];
     }
 }
 
@@ -98,16 +107,27 @@ fn convert_row(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
 /// the last 8 are dropped before the additions.
 #[inline(always)]
 fn convert(y: &[u8; LANES], u: &[u8; LANES], v: &[u8; LANES]) -> [u8; LANES * 4] {
-    let scale = |px: u8, factor: u32| ((u32::from(px) * factor) >> 8) as u16;
-    let narrow = |v: u16| (v >> 6).min(255) as u8;
-    let mut out = [255; LANES * 4];
+    // `px * factor / 256`, split so that 16 bits are always enough.
+    let scale = |px: u8, factor: u16| {
+        let px = u16::from(px);
+        px * (factor >> 8) + (px * (factor & 0xff) >> 8)
+    };
+    let clamp = |v: u16| (v >> 6).min(255);
+    // Pixels are put together in two steps, which keeps the vectors full.
+    let (mut red_green, mut blue_alpha) = ([0; LANES], [0; LANES]);
     for i in 0..LANES {
-        let (y, u, v) = (y[i], u[i], v[i]);
-        let luma = scale(y, 19077);
-        // The offsets put black at 0; saturating there is the clamp.
-        out[4 * i] = narrow((luma + scale(v, 26149)).saturating_sub(14234));
-        out[4 * i + 1] = narrow((luma + 8708).saturating_sub(scale(u, 6419) + scale(v, 13320)));
-        out[4 * i + 2] = narrow((luma + scale(u, 33050)).saturating_sub(17685));
+        let luma = scale(y[i], 19077);
+        // The offsets put black at 0; saturating there is the lower clamp.
+        let r = clamp((luma + scale(v[i], 26149)).saturating_sub(14234));
+        let g = clamp((luma + 8708).saturating_sub(scale(u[i], 6419) + scale(v[i], 13320)));
+        let b = clamp((luma + scale(u[i], 33050)).saturating_sub(17685));
+        red_green[i] = r | g << 8;
+        blue_alpha[i] = b | 0xff00;
+    }
+    let mut out = [0; LANES * 4];
+    let (pixels, _) = out.as_chunks_mut::<4>();
+    for (i, px) in pixels.iter_mut().enumerate() {
+        *px = (u32::from(red_green[i]) | u32::from(blue_alpha[i]) << 16).to_le_bytes();
     }
     out
 }
