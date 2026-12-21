@@ -194,7 +194,7 @@ fn tile_histograms(
         }
         tiles
     });
-    rows.concat()
+    rows.into_iter().flatten().collect()
 }
 
 /// Estimated bits of the header of a code for these counts.
