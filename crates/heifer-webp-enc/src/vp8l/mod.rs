@@ -82,7 +82,6 @@ struct Family {
     palette: bool,
     subtract_green: bool,
     predictor: bool,
-    cross: bool,
 }
 
 /// How to look for the parameters of the transforms, and to code the result.
@@ -96,28 +95,34 @@ struct Settings {
     coding: Coding,
 }
 
+/// `Coding::far_min` without and with a predictor.
+const FAR_MIN: (usize, usize) = (8, 12);
+
 impl Settings {
     /// One pass with everything in moderation.
-    fn medium(family: Family) -> Self {
+    fn medium(family: Family, pixels: usize) -> Self {
         let predicted = family.predictor;
         Self {
-            predictor_bits: 3,
+            predictor_bits: if pixels < 40_000 { 2 } else { 3 },
             cross_bits: 5,
             refinements: 0,
             coding: Coding {
                 max_cache_bits: 10,
                 cache_sampling: if predicted { 4 } else { 1 },
                 passes: 1,
+                fresh: 0,
+                far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
                 search: Search {
                     near: 12,
                     depth: if predicted { 2 } else { 8 },
+                    long_depth: 4,
                     nice: 128,
                 },
                 groups: Some((
                     if predicted { (3, 3) } else { (4, 4) },
                     Effort {
-                        start: 32,
-                        rounds: 2,
+                        start: 64,
+                        rounds: 3,
                     },
                 )),
             },
@@ -125,7 +130,7 @@ impl Settings {
     }
 
     /// Little is left to gain by looking harder.
-    fn slow(predictor_bits: u32) -> Self {
+    fn slow(family: Family, predictor_bits: u32) -> Self {
         Self {
             predictor_bits,
             cross_bits: 5,
@@ -133,16 +138,23 @@ impl Settings {
             coding: Coding {
                 max_cache_bits: 11,
                 cache_sampling: 1,
-                passes: 4,
+                passes: 10,
+                fresh: 2,
+                far_min: if family.predictor {
+                    FAR_MIN.1
+                } else {
+                    FAR_MIN.0
+                },
                 search: Search {
-                    near: 120,
-                    depth: 128,
+                    near: if family.predictor { 12 } else { 120 },
+                    depth: if family.predictor { 16 } else { 64 },
+                    long_depth: 4,
                     nice: 1024,
                 },
                 groups: Some((
                     (2, 7),
                     Effort {
-                        start: 128,
+                        start: 64,
                         rounds: 5,
                     },
                 )),
@@ -164,106 +176,94 @@ fn encode_stream(
     let encode = |family, settings: &Settings, workers| {
         encode_with(&px, width, colours, family, settings, workers)
     };
-    let family = best_family(&px, width, colours);
+    let families = rank_families(&px, width, colours);
+    let family = families[0].1;
     if speed != SpeedPreset::Slow {
-        w.append(&encode(family, &Settings::medium(family), workers));
+        w.append(&encode(
+            family,
+            &Settings::medium(family, px.len()),
+            workers,
+        ));
         return;
     }
-    let mut families = Vec::new();
-    for bits in 0..8 {
-        let family = Family {
-            palette: false,
-            subtract_green: bits & 1 == 0,
-            predictor: bits & 2 == 0,
-            cross: bits & 4 == 0,
-        };
-        if family.predictor || !family.cross {
-            families.push(family);
-        }
-        if colours.is_some() && !family.subtract_green && !family.cross {
-            families.push(Family {
-                palette: true,
-                ..family
-            });
-        }
-    }
-    let quick = threads::map(families.len(), workers, |i| {
-        encode(families[i], &Settings::medium(families[i]), 1)
-    });
-    let mut order: Vec<usize> = (0..families.len()).collect();
-    order.sort_by_key(|&i| quick[i].bits());
-    order.truncate(2);
+    // Try the promising transforms quickly, then work on the best.
     let mut trials = Vec::new();
-    for i in order {
-        let sizes = if families[i].predictor { 2..=4 } else { 4..=4 };
-        trials.extend(sizes.map(|bits| (families[i], Settings::slow(bits))));
+    for &(cost, family) in &families {
+        if trials.is_empty() || cost <= families[0].0 * RATIO {
+            let sizes = if family.predictor { 2..=5 } else { 3..=3 };
+            trials.extend(sizes.map(|predictor_bits| {
+                let settings = Settings::medium(family, px.len());
+                (
+                    family,
+                    Settings {
+                        predictor_bits,
+                        ..settings
+                    },
+                )
+            }));
+        }
     }
-    let thorough = threads::map(trials.len(), workers, |i| {
-        encode(trials[i].0, &trials[i].1, 1)
+    let results = threads::map(trials.len(), workers, |i| {
+        encode(trials[i].0, &trials[i].1, workers.div_ceil(trials.len()))
     });
-    if let Some(best) = quick.iter().chain(&thorough).min_by_key(|w| w.bits()) {
-        w.append(best);
-    }
+    let Some((quick, &(family, settings))) = results.iter().zip(&trials).min_by_key(|r| r.0.bits())
+    else {
+        return;
+    };
+    let slow = encode(
+        family,
+        &Settings::slow(family, settings.predictor_bits),
+        workers,
+    );
+    w.append(if slow.bits() < quick.bits() {
+        &slow
+    } else {
+        quick
+    });
 }
 
-/// Guesses which transforms suit an image from the result of quick parses.
-fn best_family(px: &[u32], width: usize, colours: Option<&[u32]>) -> Family {
-    let plain = Family {
-        palette: false,
-        subtract_green: false,
-        predictor: false,
-        cross: false,
-    };
+/// How much larger than the best an estimate may be for its transforms to be tried.
+const RATIO: f32 = 1.5;
+
+/// Transforms that may suit an image, the best first, with the size of the result of a quick parse.
+fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<(f32, Family)> {
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
     let raw = indexed.as_deref().unwrap_or(px);
     let packed_width = colours.map_or(width, |c| {
         transform::tiles(width, transform::bundling(c.len()))
     });
-    let chains = Chains::new(raw);
-    let tokens = lz77::greedy(raw, packed_width, Some(&chains));
-    let mut best = (
-        image::estimate(raw, &tokens),
-        Family {
-            palette: colours.is_some(),
-            ..plain
-        },
-    );
+    let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0);
+    let plain = Family {
+        palette: colours.is_some(),
+        subtract_green: false,
+        predictor: false,
+    };
+    let mut ranking = vec![(image::estimate(raw, &tokens), plain)];
     let mut green = px.to_vec();
     transform::subtract_green(&mut green);
     if colours.is_none() {
         // The same pixels are equal, so that the parse is the same.
-        let cost = image::estimate(&green, &tokens);
-        if cost < best.0 {
-            best = (
-                cost,
-                Family {
-                    subtract_green: true,
-                    ..plain
-                },
-            );
-        }
+        let subtracted = Family {
+            subtract_green: true,
+            ..plain
+        };
+        ranking.push((image::estimate(&green, &tokens), subtracted));
     }
     // With the same predictor everywhere.
     for (px, subtract_green) in [(px, false), (&green, true)] {
-        let modes = transform::TileMap::new(width, px.len() / width, 9, 11);
+        let modes = TileMap::new(width, px.len() / width, 9, 11);
         let residual = transform::predict(px, width, &modes, 1);
-        let chains = Chains::new(&residual);
-        let tokens = lz77::greedy(&residual, width, Some(&chains));
-        let cost = image::estimate(&residual, &tokens);
-        if cost < best.0 {
-            best = (
-                cost,
-                Family {
-                    subtract_green,
-                    predictor: true,
-                    cross: true,
-                    palette: false,
-                },
-            );
-        }
+        let tokens = lz77::greedy(&residual, width, Some(&Chains::new(&residual)), FAR_MIN.1);
+        let family = Family {
+            palette: false,
+            subtract_green,
+            predictor: true,
+        };
+        ranking.push((image::estimate(&residual, &tokens), family));
     }
-    best.1
+    ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranking
 }
 
 /// Encodes with the given transforms.
@@ -300,7 +300,7 @@ fn encode_with(
         image::write(&mut w, &px, width, &parsed, true);
         return w;
     }
-    let chosen = choose_transforms(&px, width, family.cross, settings, workers);
+    let chosen = choose_transforms(&px, width, settings, workers);
     transform(&mut w, 0);
     w.put(chosen.modes.bits - 2, 3);
     let names: Vec<u32> = chosen
@@ -332,13 +332,7 @@ struct Transformed {
     parsed: Parsed,
 }
 
-fn choose_transforms(
-    px: &[u32],
-    width: usize,
-    with_cross: bool,
-    settings: &Settings,
-    workers: usize,
-) -> Transformed {
+fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usize) -> Transformed {
     // First with a model of residuals in general, then with that of these residuals.
     let mut costs = vec![transform::default_costs()];
     let mut groups: Option<Groups> = None;
@@ -358,7 +352,8 @@ fn choose_transforms(
         );
         prices = transform::mode_prices(&modes);
         let mut residual = transform::predict(px, width, &modes, workers);
-        if with_cross {
+        // Images of one channel have nothing to gain.
+        if residual.iter().any(|&p| p & 0x00ff_00ff != 0) {
             let measured = transform::measured_costs(&residual);
             let model = |x: usize, y: usize| match &groups {
                 Some(g) => &costs[g.at(x, y)],
