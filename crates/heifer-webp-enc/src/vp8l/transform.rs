@@ -177,7 +177,7 @@ impl<T: Clone> TileMap<T> {
 }
 
 /// Chooses the predictor of each tile that makes the residuals cheapest under `costs`, which gives
-/// the model at a pixel position. `prices` is the cost of naming each mode.
+/// the model at a pixel position. `prices` is the cost of naming each mode, or `SKIP`.
 pub(super) fn choose_predictors<'a>(
     px: &[u32],
     width: usize,
@@ -201,7 +201,8 @@ pub(super) fn choose_predictors<'a>(
             let model = costs(x0, ys.start);
             let element = cross.map(|c| c.tiles[(ys.start >> c.bits) * c.cols + (x0 >> c.bits)]);
             let mut best = (u32::MAX, 0);
-            for (mode, &price) in prices.iter().enumerate() {
+            let modes = prices.iter().enumerate().filter(|m| *m.1 != SKIP);
+            for (mode, &price) in modes {
                 let mode = mode as u8;
                 let mut cost = price;
                 for y in ys.clone() {
@@ -228,6 +229,9 @@ pub(super) fn choose_predictors<'a>(
     map.tiles = rows.concat();
     map
 }
+
+/// Price of a mode that is not to be tried.
+pub(super) const SKIP: u32 = u32::MAX;
 
 /// Bits, in 1/256ths, that naming each mode takes in the image of modes.
 pub(super) fn mode_prices(modes: &TileMap<u8>) -> [u32; MODES] {
