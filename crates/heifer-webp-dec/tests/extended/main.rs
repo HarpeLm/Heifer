@@ -159,7 +159,7 @@ fn damage(rng: &mut Rng, file: &[u8]) -> Vec<u8> {
 
 /// How many damaged files a test tries: a few, or as many as `HEIFER_WEBP_DAMAGED` says.
 fn damaged_files() -> u64 {
-    std::env::var("HEIFER_WEBP_DAMAGED").map_or(2000, |n| n.parse().unwrap())
+    std::env::var("HEIFER_WEBP_DAMAGED").map_or(10_000, |n| n.parse().unwrap())
 }
 
 fn fnv(hash: u64, bytes: &[u8]) -> u64 {
