@@ -1,9 +1,9 @@
 //! Groups of prefix codes shared by tiles whose symbols are alike (RFC 9649 §3.7.2.2).
 
-use super::entropy::{entropy, log2};
+use super::entropy::{coded_bits, log2, n_log_n, symbol_bits};
 use super::lz77::{Token, prefix};
 use super::threads;
-use super::transform::{ChannelCosts, TileMap, tiles};
+use super::transform::{ChannelCosts, TileMap, costs_of_counts, tiles};
 
 /// Position of the five alphabets when laid end to end: green with lengths and cache indices, red,
 /// blue, alpha, distances.
@@ -67,20 +67,21 @@ impl Layout {
 /// Cost of a symbol a code does not have yet: it also lengthens the header.
 const NEW_SYMBOL: f32 = 5.0;
 
-/// Costs in 1/256 bits of the symbols of a group.
-fn symbol_costs(counts: &[u32], layout: Layout, out: &mut [u16]) {
-    for range in layout.alphabets() {
-        let counts = &counts[range.clone()];
-        let total: u32 = counts.iter().sum();
-        let whole = log2(total.max(1) as f32);
-        for (cost, &n) in out[range].iter_mut().zip(counts) {
-            let bits = if n > 0 {
-                whole - log2(n as f32)
-            } else {
-                whole + NEW_SYMBOL
-            };
-            *cost = (bits * 256.0) as u16;
+/// Costs in 1/256 bits of the symbols of an alphabet, from `first` on.
+pub(super) fn symbol_costs(counts: &[u32], first: usize, out: &mut [u16]) {
+    let mut index = 0;
+    symbol_bits(counts, NEW_SYMBOL, |bits| {
+        if index >= first {
+            out[index - first] = (bits * 256.0) as u16;
         }
+        index += 1;
+    });
+}
+
+/// Costs in 1/256 bits of the symbols of a group.
+fn group_costs(counts: &[u32], layout: Layout, out: &mut [u16]) {
+    for range in layout.alphabets() {
+        symbol_costs(&counts[range.clone()], 0, &mut out[range]);
     }
 }
 
@@ -95,7 +96,7 @@ impl Groups {
     /// One group for the whole image.
     pub(super) fn single(layout: Layout, width: usize, height: usize, counts: &[u32]) -> Self {
         let mut costs = vec![0; layout.symbols()];
-        symbol_costs(counts, layout, &mut costs);
+        group_costs(counts, layout, &mut costs);
         // Tiles as large as the image.
         let bits = usize::BITS - width.max(height).leading_zeros();
         Self {
@@ -120,19 +121,16 @@ impl Groups {
         &self.costs[group * n..(group + 1) * n]
     }
 
-    /// Costs of the literals of each group, for the choice of transforms.
-    pub(super) fn channel_costs(&self) -> Vec<ChannelCosts> {
-        let l = self.layout;
-        (0..self.count())
-            .map(|g| {
-                let costs = self.costs(g);
-                let mut out = [0; 1024];
-                for (i, start) in [l.blue(), 0, l.red(), l.alpha()].into_iter().enumerate() {
-                    out[i * 256..(i + 1) * 256].copy_from_slice(&costs[start..start + 256]);
-                }
-                out
-            })
-            .collect()
+    /// The model of the pixels of each group, for the choice of transforms.
+    pub(super) fn channel_costs(&self, px: &[u32], width: usize) -> Vec<ChannelCosts> {
+        let mut counts = vec![[0u32; 1024]; self.count()];
+        for (i, p) in px.iter().enumerate() {
+            let counts = &mut counts[self.at(i % width, i / width)];
+            for (channel, v) in p.to_le_bytes().into_iter().enumerate() {
+                counts[channel * 256 + usize::from(v)] += 1;
+            }
+        }
+        counts.iter().map(costs_of_counts).collect()
     }
 }
 
@@ -225,7 +223,7 @@ fn header_bits(counts: &[u32]) -> f32 {
     if zeros > 0 {
         extra += zero_run(zeros, &mut of_lengths);
     }
-    50.0 + entropy(&of_lengths) + (extra as f32).max(0.0)
+    50.0 + coded_bits(&of_lengths) + (extra as f32).max(0.0)
 }
 
 fn zero_run(zeros: u32, of_lengths: &mut [u32; 19]) -> i32 {
@@ -247,11 +245,11 @@ fn zero_run(zeros: u32, of_lengths: &mut [u32; 19]) -> i32 {
 }
 
 /// Estimated bits of everything coded with these counts, extra bits aside.
-fn total_bits(counts: &[u32], layout: Layout) -> f32 {
+pub(super) fn total_bits(counts: &[u32], layout: Layout) -> f32 {
     layout
         .alphabets()
         .into_iter()
-        .map(|r| entropy(&counts[r.clone()]) + header_bits(&counts[r]))
+        .map(|r| coded_bits(&counts[r.clone()]) + header_bits(&counts[r]))
         .sum()
 }
 
@@ -272,7 +270,31 @@ pub(super) struct Effort {
     pub rounds: usize,
 }
 
-/// Splits the tiles in groups. The second value holds the counts of each group.
+/// Tiles split in groups.
+pub(super) struct Clustering {
+    pub groups: Groups,
+    /// Counts of the symbols of each group.
+    pub counts: Vec<Vec<u32>>,
+    /// Estimated bits of the image without the extra bits of copies.
+    pub bits: f32,
+}
+
+/// Puts all the tiles in one group.
+pub(super) fn single_group(
+    px: &[u32],
+    width: usize,
+    tokens: &[Token],
+    layout: Layout,
+) -> Clustering {
+    let counts = histogram(px, tokens, layout);
+    Clustering {
+        groups: Groups::single(layout, width, px.len() / width, &counts),
+        bits: total_bits(&counts, layout),
+        counts: vec![counts],
+    }
+}
+
+/// Splits the tiles in groups.
 pub(super) fn cluster(
     px: &[u32],
     width: usize,
@@ -281,22 +303,21 @@ pub(super) fn cluster(
     bits: u32,
     effort: Effort,
     workers: usize,
-) -> (Groups, Vec<Vec<u32>>) {
+) -> Clustering {
     let histograms = tile_histograms(px, width, tokens, layout, bits, workers);
     let height = px.len() / width;
     let mut map = TileMap::new(width, height, bits, 0u16);
-    let overall = histogram(px, tokens, layout);
+    let one = single_group(px, width, tokens, layout);
 
     // Start: tiles of similar cost per symbol under the code of the whole image.
-    let mut costs = vec![0; layout.symbols()];
-    symbol_costs(&overall, layout, &mut costs);
+    let costs = one.groups.costs(0);
     let mut order: Vec<(u32, u32)> = histograms
         .iter()
         .enumerate()
         .filter(|(_, h)| !h.is_empty())
         .map(|(t, h)| {
             let count: u32 = h.iter().map(|s| s.1).sum();
-            ((tile_cost(h, &costs) / u64::from(count)) as u32, t as u32)
+            ((tile_cost(h, costs) / u64::from(count)) as u32, t as u32)
         })
         .collect();
     order.sort_unstable();
@@ -314,9 +335,23 @@ pub(super) fn cluster(
     }
     let mut costs = vec![0; layout.symbols() * counts.len()];
     for (c, out) in counts.iter().zip(costs.chunks_exact_mut(layout.symbols())) {
-        symbol_costs(c, layout, out);
+        group_costs(c, layout, out);
     }
-    (Groups { layout, map, costs }, counts)
+    let mut members = vec![0; counts.len()];
+    for &g in &map.tiles {
+        members[usize::from(g)] += 1;
+    }
+    let bits = coded_bits(&members)
+        + header_bits(&members)
+        + counts.iter().map(|c| total_bits(c, layout)).sum::<f32>();
+    if bits >= one.bits {
+        return one;
+    }
+    Clustering {
+        groups: Groups { layout, map, costs },
+        counts,
+        bits,
+    }
 }
 
 fn tile_cost(histogram: &Sparse, costs: &[u16]) -> u64 {
@@ -348,7 +383,7 @@ fn reassign(
     }
     let mut costs = vec![0; layout.symbols() * counts.len()];
     for (c, out) in counts.iter().zip(costs.chunks_exact_mut(layout.symbols())) {
-        symbol_costs(c, layout, out);
+        group_costs(c, layout, out);
     }
     let mut members = vec![0u32; counts.len()];
     for &g in &map.tiles {
@@ -412,11 +447,20 @@ fn merge(map: &mut TileMap<u16>, counts: &mut Vec<Vec<u32>>, layout: Layout, wor
         return;
     }
     let mut bits: Vec<f32> = threads::map(n, workers, |g| total_bits(&counts[g], layout));
+    // Fewer groups also make the image of groups smaller.
+    let mut members = vec![0u32; n];
+    for &g in &map.tiles {
+        members[usize::from(g)] += 1;
+    }
+    let naming = |a: u32, b: u32| n_log_n(a + b) - n_log_n(a) - n_log_n(b);
     // Gain of merging g with each later group.
     let mut gains: Vec<Vec<f32>> = threads::map(n, workers, |g| {
         let mut scratch = vec![0; layout.symbols()];
         (g + 1..n)
-            .map(|o| bits[g] + bits[o] - merged_bits(&counts[g], &counts[o], layout, &mut scratch))
+            .map(|o| {
+                naming(members[g], members[o]) + bits[g] + bits[o]
+                    - merged_bits(&counts[g], &counts[o], layout, &mut scratch)
+            })
             .collect()
     });
     let mut target: Vec<usize> = (0..n).collect();
@@ -442,12 +486,14 @@ fn merge(map: &mut TileMap<u16>, counts: &mut Vec<Vec<u32>>, layout: Layout, wor
                 *t = a;
             }
         }
+        members[a] += members[b];
         bits[a] = total_bits(&counts[a], layout);
         let alive: Vec<usize> = (0..n).filter(|&g| target[g] == g && g != a).collect();
         let fresh = threads::map(alive.len(), workers.min(alive.len() / 16 + 1), |i| {
             let mut scratch = vec![0; layout.symbols()];
             let o = alive[i];
-            bits[a] + bits[o] - merged_bits(&counts[a], &counts[o], layout, &mut scratch)
+            naming(members[a], members[o]) + bits[a] + bits[o]
+                - merged_bits(&counts[a], &counts[o], layout, &mut scratch)
         });
         for (g, row) in gains.iter_mut().enumerate().take(b) {
             row[b - g - 1] = 0.0;
