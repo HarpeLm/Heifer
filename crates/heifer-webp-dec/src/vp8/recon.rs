@@ -18,6 +18,40 @@ const LUMA: usize = STRIDE + 1;
 const CHROMA: [usize; 2] = [18 * STRIDE + 1, 18 * STRIDE + 17];
 const WORK_LEN: usize = 26 * STRIDE;
 
+/// How far the row that writes something for the next one is.
+#[derive(Default)]
+pub(super) struct Progress {
+    /// Macroblocks done since the first row: it only grows, whatever row uses it.
+    done: AtomicUsize,
+}
+
+impl Progress {
+    /// Lets the next row read what was written for the first `done` macroblocks of the picture.
+    pub(super) fn publish(&self, done: usize) {
+        self.done.store(done, Ordering::Release);
+    }
+
+    /// Waits for `needed` macroblocks. Returns how many are done, or `None` if `stopped` says so.
+    pub(super) fn wait_for(&self, needed: usize, stopped: impl Fn() -> bool) -> Option<usize> {
+        let mut spins = 0;
+        loop {
+            let done = self.done.load(Ordering::Acquire);
+            if done >= needed {
+                return Some(done);
+            }
+            if stopped() {
+                return None;
+            }
+            spins += 1;
+            if spins < 200 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 /// The bottom of a macroblock, written by its row and read by the row below. Plain memory accesses
 /// would do, as `progress` orders them, but only atomics can say so without `unsafe`.
 #[derive(Default)]
@@ -32,8 +66,7 @@ struct BorderBlock {
 /// The bottom of a row of macroblocks. Reused for a later row once the row below is done.
 pub(super) struct Border {
     blocks: Vec<BorderBlock>,
-    /// Steps done since the first row, `mb_width` per row: it only grows, whatever row uses it.
-    progress: AtomicUsize,
+    progress: Progress,
 }
 
 impl Border {
@@ -43,7 +76,7 @@ impl Border {
             blocks: std::iter::repeat_with(BorderBlock::default)
                 .take(mb_width + 1)
                 .collect(),
-            progress: AtomicUsize::new(0),
+            progress: Progress::default(),
         }
     }
 }
@@ -112,20 +145,11 @@ impl Reconstructor {
                 // The pixels above and to the right, and the filtered bottom of the block above,
                 // which its right neighbour changes.
                 let needed = (ctx.mb_y - 1) * ctx.mb_width + (x + 2).min(ctx.mb_width);
-                let mut spins = 0;
-                while above_done < needed {
-                    above_done = above.progress.load(Ordering::Acquire);
-                    if above_done < needed {
-                        if stopped() {
-                            return;
-                        }
-                        spins += 1;
-                        if spins < 200 {
-                            std::hint::spin_loop();
-                        } else {
-                            std::thread::yield_now();
-                        }
-                    }
+                if above_done < needed {
+                    let Some(done) = above.progress.wait_for(needed, &stopped) else {
+                        return;
+                    };
+                    above_done = done;
                 }
             }
             self.load_edges(ctx, x);
@@ -133,9 +157,7 @@ impl Reconstructor {
             self.filter(ctx, x, mb);
             self.publish(ctx, x);
             self.write(ctx, x, &mut band);
-            ctx.below
-                .progress
-                .store(ctx.mb_y * ctx.mb_width + x + 1, Ordering::Release);
+            ctx.below.progress.publish(ctx.mb_y * ctx.mb_width + x + 1);
         }
     }
 
