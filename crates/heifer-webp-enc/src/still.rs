@@ -109,7 +109,7 @@ pub fn encode(width: u32, height: u32, rgba: &[u8], config: &Config<'_>) -> Resu
         return Err(Error::InvalidInput("the pixels do not match the size"));
     }
     config.check()?;
-    let image = Image::encode(width, height, rgba, config)?;
+    let image = Image::encode(width, height, rgba, config, true)?;
     let metadata = [config.icc, config.exif, config.xmp];
     if image.alpha.is_none() && metadata == [None; 3] {
         return riff::file(&image.chunks());
@@ -144,19 +144,21 @@ pub(crate) struct Image {
 }
 
 impl Image {
-    /// Encodes pixels of a valid size.
+    /// Encodes pixels of a valid size. `exact` is whether lossless images keep the colours of
+    /// fully transparent pixels.
     pub fn encode(
         width: u32,
         height: u32,
         rgba: &[u8],
         config: &Config<'_>,
+        exact: bool,
     ) -> Result<Self, Error> {
         let Config { speed, threads, .. } = *config;
         if config.lossless {
             return Ok(Self {
                 alpha: None,
                 lossless: true,
-                data: vp8l::encode(width, height, rgba, speed, threads)?,
+                data: vp8l::encode_pixels(width, height, rgba, speed, exact, threads)?,
             });
         }
         let lossy = vp8::Config::default()
