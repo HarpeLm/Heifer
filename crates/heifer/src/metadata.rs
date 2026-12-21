@@ -8,7 +8,7 @@ use heifer_isobmff::{
     MetadataAction, MetadataUpdate, RemuxError, TransformAction,
 };
 
-use crate::Error;
+use crate::{Error, webp};
 
 /// Metadata attached to an image.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -95,7 +95,11 @@ impl Metadata {
 
 /// Reads the metadata of the primary image of a HEIF file, without decoding pixels.
 pub fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
-    let file = HeifFile::parse(bytes)?;
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::read_metadata(bytes);
+    }
+    let file = webp::heif(bytes)?;
     item_metadata(&file, file.primary_id)
 }
 
@@ -125,7 +129,7 @@ pub struct Regions {
 
 /// Reads the region annotations (`rgan` items) of the primary image, without decoding pixels.
 pub fn read_regions(bytes: &[u8]) -> Result<Vec<Regions>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     item_regions(&file, file.primary_id)
 }
 
@@ -146,7 +150,11 @@ pub fn item_regions(file: &HeifFile<'_>, id: ItemId) -> Result<Vec<Regions>, Err
 /// Reads the IPTC-IIM block of the primary image, unparsed: from its `iptc` item or, failing
 /// that, from its EXIF data. Parse it with [`Iptc::parse`](crate::Iptc::parse).
 pub fn read_iptc(bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return Ok(exif_iptc(webp::read_metadata(bytes)?.exif));
+    }
+    let file = webp::heif(bytes)?;
     item_iptc(&file, file.primary_id)
 }
 
@@ -155,12 +163,12 @@ pub fn item_iptc(file: &HeifFile<'_>, id: ItemId) -> Result<Option<Vec<u8>>, Err
     if let Some(iptc) = file.iptc(id)? {
         return Ok(Some(iptc));
     }
-    let exif = file.exif(id)?;
-    Ok(exif
-        .as_deref()
-        .and_then(Exif::parse)
-        .and_then(|e| e.iptc())
-        .map(<[u8]>::to_vec))
+    Ok(exif_iptc(file.exif(id)?))
+}
+
+fn exif_iptc(exif: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let exif = exif.as_deref().and_then(Exif::parse)?;
+    exif.iptc().map(<[u8]>::to_vec)
 }
 
 #[cfg(feature = "encoder")]
@@ -367,7 +375,8 @@ impl<'a> Exif<'a> {
     }
 
     /// EXIF orientation (1 to 8). Informative only in HEIF: heifer already applies the
-    /// `irot`/`imir` transforms, so do not rotate the decoded image again.
+    /// `irot`/`imir` transforms, so do not rotate the decoded image again. WebP has no such
+    /// transforms: heifer returns its pixels as stored, for the caller to rotate.
     pub fn orientation(&self) -> Option<u16> {
         self.short(self.ifd0, tag::ORIENTATION)
             .filter(|v| (1..=8).contains(v))
@@ -644,7 +653,7 @@ fn encode_heif_exif_block(tiff: &[u8]) -> Result<Vec<u8>, Error> {
 /// HEIF/AVIF file (still images, grids, HDR gain-map files, and `.heics`/`.avis` sequences)
 /// without re-encoding pixels.
 pub fn remux_metadata(bytes: &[u8], patch: &MetadataPatch<'_>) -> Result<Vec<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     remux_item_metadata(bytes, file.primary_id, patch)
 }
 
@@ -668,6 +677,7 @@ pub fn remux_item_metadata(
     id: ItemId,
     patch: &MetadataPatch<'_>,
 ) -> Result<Vec<u8>, Error> {
+    webp::refuse(bytes)?;
     let tags = exif_tags_to_strip(patch);
     let exif_block = match patch.exif {
         MetadataAction::Keep if !tags.is_empty() => {
@@ -791,6 +801,9 @@ pub fn remux_metadata_reader<R: Read + Seek, W: Write>(
     writer: W,
     patch: &MetadataPatch<'_>,
 ) -> Result<(), RemuxError> {
+    if webp::is_webp(&webp::peek(&mut reader)?) {
+        return Err(heifer_isobmff::Error::Unimplemented(webp::REFUSED).into());
+    }
     let tags = exif_tags_to_strip(patch);
     let exif_block =
         match patch.exif {
