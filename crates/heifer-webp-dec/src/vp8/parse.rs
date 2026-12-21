@@ -1,7 +1,7 @@
 //! Modes and coefficients of the macroblocks (RFC 6386 §10, §11 and §13).
 
 use super::bool_reader::BoolReader;
-use super::header::{FilterStrength, Header, PositionProbs};
+use super::header::{FilterStrength, Header, PositionProbs, Quantizer};
 use super::tables::{
     BlockMode, CHROMA_MODE_PROBS, LUMA_MODE_PROBS, SUB_MODE_PROBS, SubMode, ZIGZAG,
 };
@@ -18,6 +18,10 @@ pub(super) enum Luma {
 /// What reconstructing a macroblock needs, besides its coefficients.
 #[derive(Clone, Copy)]
 pub(super) struct Macroblock {
+    /// Read from its own partition ahead of the coefficients, like the modes.
+    segment: usize,
+    /// Whether the macroblock has no coefficients at all.
+    skip: bool,
     pub(super) luma: Luma,
     pub(super) chroma: BlockMode,
     /// Bit `i`: block `i` (16 luma, 4 U, then 4 V) has 16 coefficients in the row's list.
@@ -39,6 +43,8 @@ pub(super) struct Row {
 impl Row {
     pub(super) fn new(mb_width: usize) -> Self {
         let empty = Macroblock {
+            segment: 0,
+            skip: true,
             luma: Luma::Whole(BlockMode::Dc),
             chroma: BlockMode::Dc,
             full: 0,
@@ -73,76 +79,100 @@ impl NonZero {
     }
 }
 
-/// Parses the rows of macroblocks in order.
-pub(super) struct Parser<'a> {
-    header: Header<'a>,
-    next_row: usize,
+/// Parses the first partition, which can run ahead of the coefficients.
+pub(super) struct ModeParser<'a> {
+    reader: BoolReader<'a>,
+    segment_probs: Option<[u8; 3]>,
+    skip_prob: Option<u8>,
     /// Modes of the 4×4 blocks above, over the whole width.
-    modes_above: Vec<[SubMode; 4]>,
-    non_zero_above: Vec<NonZero>,
+    above: Vec<[SubMode; 4]>,
 }
 
-impl<'a> Parser<'a> {
-    pub(super) fn new(header: Header<'a>) -> Self {
-        let mb_width = header.width.div_ceil(16);
-        Self {
-            header,
-            next_row: 0,
-            modes_above: vec![[SubMode::Dc; 4]; mb_width],
-            non_zero_above: vec![NonZero::default(); mb_width],
-        }
-    }
+/// Parses the token partitions, row after row.
+pub(super) struct TokenParser<'a> {
+    readers: Vec<BoolReader<'a>>,
+    next_row: usize,
+    probs: Box<[PositionProbs; 4]>,
+    quantizers: [Quantizer; 4],
+    filters: [[FilterStrength; 2]; 4],
+    above: Vec<NonZero>,
+}
 
-    /// Parses the next row of macroblocks into `row`.
+/// The parsers of what follows `header`.
+pub(super) fn parsers(header: Header<'_>) -> (ModeParser<'_>, TokenParser<'_>) {
+    let mb_width = header.width.div_ceil(16);
+    let modes = ModeParser {
+        reader: header.modes,
+        segment_probs: header.segment_probs,
+        skip_prob: header.skip_prob,
+        above: vec![[SubMode::Dc; 4]; mb_width],
+    };
+    let tokens = TokenParser {
+        readers: header.tokens,
+        next_row: 0,
+        probs: header.probs,
+        quantizers: header.quantizers,
+        filters: header.filters,
+        above: vec![NonZero::default(); mb_width],
+    };
+    (modes, tokens)
+}
+
+impl ModeParser<'_> {
+    /// Reads the modes of the next row of macroblocks (§10 and §11).
     pub(super) fn parse_row(&mut self, row: &mut Row) -> Result<(), Error> {
-        let h = &mut self.header;
-        let partition = self.next_row % h.tokens.len();
-        self.next_row += 1;
-        // Local copies stay in registers.
-        let (mut modes, mut tokens) = (h.modes, h.tokens[partition]);
-        let mut modes_left = [SubMode::Dc; 4];
-        let mut non_zero_left = NonZero::default();
-        let mut used = 0;
-        for ((mb, modes_above), non_zero_above) in (row.macroblocks.iter_mut())
-            .zip(&mut self.modes_above)
-            .zip(&mut self.non_zero_above)
-        {
-            let segment = h.segment_probs.map_or(0, |probs| {
-                if modes.bool(probs[0]) {
-                    2 + usize::from(modes.bool(probs[2]))
-                } else {
-                    usize::from(modes.bool(probs[1]))
-                }
-            });
-            let skip = h.skip_prob.is_some_and(|prob| modes.bool(prob));
-            mb.luma = luma_modes(&mut modes, modes_above, &mut modes_left);
-            mb.chroma = chroma_mode(&mut modes);
-            let has_second = matches!(mb.luma, Luma::Whole(_));
-            (mb.full, mb.dc_only) = (0, 0);
-            if skip {
-                non_zero_above.clear(has_second);
-                non_zero_left.clear(has_second);
-            } else {
-                let coeffs = &mut row.coeffs[used..];
-                let mut residual = Residual {
-                    r: tokens,
-                    coeffs,
-                    used: 0,
-                    full: 0,
-                    dc_only: 0,
-                };
-                residual.parse(h, segment, has_second, non_zero_above, &mut non_zero_left);
-                used += residual.used;
-                (mb.full, mb.dc_only) = (residual.full, residual.dc_only);
-                tokens = residual.r;
-            }
-            mb.filter = h.filters[segment][usize::from(!has_second)];
-            mb.filter_inside = !has_second || mb.full | mb.dc_only != 0;
+        // A local copy stays in registers.
+        let mut r = self.reader;
+        let mut left = [SubMode::Dc; 4];
+        for (mb, above) in row.macroblocks.iter_mut().zip(&mut self.above) {
+            mb.segment = match self.segment_probs {
+                None => 0,
+                Some(probs) if r.bool(probs[0]) => 2 + usize::from(r.bool(probs[2])),
+                Some(probs) => usize::from(r.bool(probs[1])),
+            };
+            mb.skip = self.skip_prob.is_some_and(|prob| r.bool(prob));
+            mb.luma = luma_modes(&mut r, above, &mut left);
+            mb.chroma = chroma_mode(&mut r);
         }
-        if modes.past_end() || tokens.past_end() {
+        self.reader = r;
+        if r.past_end() {
             return Err(Error::UnexpectedEof);
         }
-        (h.modes, h.tokens[partition]) = (modes, tokens);
+        Ok(())
+    }
+}
+
+impl TokenParser<'_> {
+    /// Reads the coefficients of the next row of macroblocks, whose modes are read (§13).
+    pub(super) fn parse_row(&mut self, row: &mut Row) -> Result<(), Error> {
+        let partition = self.next_row % self.readers.len();
+        self.next_row += 1;
+        let mut residual = Residual {
+            r: self.readers[partition],
+            coeffs: &mut row.coeffs,
+            used: 0,
+            full: 0,
+            dc_only: 0,
+        };
+        let mut left = NonZero::default();
+        for (mb, above) in row.macroblocks.iter_mut().zip(&mut self.above) {
+            let has_second = matches!(mb.luma, Luma::Whole(_));
+            (residual.full, residual.dc_only) = (0, 0);
+            if mb.skip {
+                above.clear(has_second);
+                left.clear(has_second);
+            } else {
+                let quantizer = &self.quantizers[mb.segment];
+                residual.parse(&self.probs, quantizer, has_second, above, &mut left);
+            }
+            (mb.full, mb.dc_only) = (residual.full, residual.dc_only);
+            mb.filter = self.filters[mb.segment][usize::from(!has_second)];
+            mb.filter_inside = !has_second || mb.full | mb.dc_only != 0;
+        }
+        self.readers[partition] = residual.r;
+        if residual.r.past_end() {
+            return Err(Error::UnexpectedEof);
+        }
         Ok(())
     }
 }
@@ -211,12 +241,13 @@ fn chroma_mode(r: &mut BoolReader<'_>) -> BlockMode {
     }
 }
 
-/// The coefficients of a macroblock while they are read.
+/// The coefficients of a row while they are read.
 struct Residual<'r, 'a> {
     r: BoolReader<'a>,
     /// Where the coefficients go, and how many are there.
     coeffs: &'r mut [i16],
     used: usize,
+    /// Like in the current [`Macroblock`].
     full: u32,
     dc_only: u32,
 }
@@ -225,29 +256,27 @@ impl Residual<'_, '_> {
     #[inline(always)]
     fn parse(
         &mut self,
-        h: &Header<'_>,
-        segment: usize,
+        probs: &[PositionProbs; 4],
+        quantizer: &Quantizer,
         has_second: bool,
         above: &mut NonZero,
         left: &mut NonZero,
     ) {
-        let quantizer = &h.quantizers[segment];
         let mut luma_dc = [0; 16];
         let (luma_probs, first) = if has_second {
-            let probs = &h.probs[1];
-            let p = &probs[0][usize::from((above.second + left.second).min(2))];
+            let p = &probs[1][0][usize::from((above.second + left.second).min(2))];
             self.r.refill();
             let coded = self.r.bool_loaded(p[0]);
             above.second = u8::from(coded);
             left.second = above.second;
             if coded {
                 let mut second = [0; 16];
-                tokens(&mut self.r, probs, p, 0, quantizer.luma_dc, &mut second);
+                tokens(&mut self.r, &probs[1], p, 0, quantizer.luma_dc, &mut second);
                 luma_dc = iwht(&second);
             }
-            (&h.probs[0], 1)
+            (&probs[0], 1)
         } else {
-            (&h.probs[3], 0)
+            (&probs[3], 0)
         };
         for (y, left) in left.luma.iter_mut().enumerate() {
             for (x, above) in above.luma.iter_mut().enumerate() {
@@ -262,7 +291,7 @@ impl Residual<'_, '_> {
                 for (x, above) in above.iter_mut().enumerate() {
                     let i = 16 + plane * 4 + y * 2 + x;
                     let context = *above + *left;
-                    *above = self.block(i, 0, &h.probs[2], context, 0, quantizer.chroma);
+                    *above = self.block(i, 0, &probs[2], context, 0, quantizer.chroma);
                     *left = *above;
                 }
             }
