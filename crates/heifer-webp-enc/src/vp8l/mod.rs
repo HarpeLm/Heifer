@@ -6,7 +6,7 @@ mod entropy;
 mod image;
 mod lz77;
 mod prefix;
-mod threads;
+pub(crate) mod threads;
 mod transform;
 
 #[cfg(test)]
@@ -26,8 +26,15 @@ const MAX_SIZE: u32 = (1 << 14) - 1;
 /// Encodes an RGBA image as the payload of a `VP8L` chunk. All four channels are kept exactly, even
 /// colours under a zero alpha.
 ///
-/// The output does not depend on the number of threads of the machine.
-pub fn encode(width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) -> Result<Vec<u8>, Error> {
+/// `threads` is the number of threads (`0` = one per core; always one on WASM). The output does not
+/// depend on it.
+pub fn encode(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    speed: SpeedPreset,
+    threads: usize,
+) -> Result<Vec<u8>, Error> {
     let pixels = checked_size(width, height)?;
     if rgba.len() != pixels * 4 {
         return Err(Error::InvalidInput("wrong number of RGBA bytes"));
@@ -43,16 +50,24 @@ pub fn encode(width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) -> Resul
     let translucent = px.iter().any(|p| p >> 24 != 0xff);
     w.put(u32::from(translucent), 1);
     w.put(0, 3);
-    encode_stream(&mut w, px, width as usize, speed, threads::available());
+    encode_stream(
+        &mut w,
+        px,
+        width as usize,
+        speed,
+        threads::effective(threads),
+    );
     Ok(w.finish())
 }
 
 /// Encodes an alpha plane as the headerless stream of an `ALPH` chunk with lossless compression.
+/// `threads` is as for [`encode`].
 pub fn encode_alpha(
     width: u32,
     height: u32,
     alpha: &[u8],
     speed: SpeedPreset,
+    threads: usize,
 ) -> Result<Vec<u8>, Error> {
     let pixels = checked_size(width, height)?;
     if alpha.len() != pixels {
@@ -64,7 +79,13 @@ pub fn encode_alpha(
         .map(|&a| 0xff00_0000 | u32::from(a) << 8)
         .collect();
     let mut w = BitWriter::default();
-    encode_stream(&mut w, px, width as usize, speed, threads::available());
+    encode_stream(
+        &mut w,
+        px,
+        width as usize,
+        speed,
+        threads::effective(threads),
+    );
     Ok(w.finish())
 }
 
