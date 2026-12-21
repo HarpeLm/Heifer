@@ -14,7 +14,7 @@ use bits::BitWriter;
 use image::Coding;
 use lz77::Search;
 
-/// Largest width and height of an image. The format can store 16384, but libwebp stops here.
+/// Largest width and height of an image.
 const MAX_SIZE: u32 = (1 << 14) - 1;
 
 /// Encodes an RGBA image as the payload of a `VP8L` chunk. All four channels are kept exactly, even
@@ -67,7 +67,7 @@ fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
         return Err(Error::InvalidInput("empty image"));
     }
     if width > MAX_SIZE || height > MAX_SIZE {
-        return Err(Error::Unsupported("sides over 16383 pixels"));
+        return Err(Error::Unsupported("sides over 16384 pixels"));
     }
     Ok(width as usize * height as usize)
 }
@@ -101,7 +101,7 @@ fn encode_stream(
             nice: 256,
         },
         groups: Some((
-            4,
+            (3, 7),
             cluster::Effort {
                 start: 64,
                 rounds: 3,
@@ -180,11 +180,24 @@ fn encode_plan(
     for round in 0..=measured + refine {
         if let Some(bits) = plan.predictor {
             let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
+            let mut prices = [[4 * 256, 256]; 14];
+            if let Some(m) = &modes {
+                let m: &transform::TileMap<u8> = m;
+                let mut counts = [1u32; 14];
+                for &t in &m.tiles {
+                    counts[usize::from(t)] += 1;
+                }
+                for (p, n) in prices.iter_mut().zip(counts) {
+                    let c = 256.0 * (entropy::log2(m.tiles.len() as f32) - entropy::log2(n as f32));
+                    *p = [c as u32, (c as u32).min(256)];
+                }
+            }
             let m = transform::choose_predictors(
                 &source,
                 width,
                 bits,
                 &all_modes,
+                &prices,
                 model,
                 cross.as_ref(),
                 workers,
@@ -205,7 +218,7 @@ fn encode_plan(
             costs = vec![transform::measured_costs(&residual)];
         } else {
             let p = image::parse(&residual, width, &plan.coding, workers);
-            costs = p.groups.channel_costs();
+            costs = p.groups.channel_costs(&residual, width);
             if round < measured + refine {
                 groups = Some(p.groups);
             } else {
