@@ -261,6 +261,13 @@ impl Decoder {
             self.slots = Default::default();
             self.sequence = Some(frame.sequence.clone());
         }
+        // Drop slots invalidated by a shown key frame reset, `mark_ref_frames()`, or
+        // `ref_order_hint[]` mismatch in `error_resilient_mode` before looking up references.
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if fh.invalidated_slots >> i & 1 == 1 {
+                *slot = None;
+            }
+        }
         let current = match fh.show_existing_frame {
             Some(idx) => self.slots[usize::from(idx)]
                 .clone()
