@@ -174,19 +174,25 @@ fn tile_histograms(
     let rows = threads::map(tiles(height, bits), workers, |ty| {
         let symbols = layout.symbols();
         let mut dense = vec![0u32; cols * symbols];
+        let mut tiles = vec![Sparse::new(); cols];
         let (first, mut i) = starts[ty];
         for &token in &tokens[first..starts[ty + 1].0] {
-            let counts = &mut dense[((i % width) >> bits) * symbols..][..symbols];
-            layout.symbols_of(token, px[i], |s| counts[s] += 1);
+            let tile = (i % width) >> bits;
+            let counts = &mut dense[tile * symbols..][..symbols];
+            layout.symbols_of(token, px[i], |s| {
+                if counts[s] == 0 {
+                    tiles[tile].push((s as u16, 0));
+                }
+                counts[s] += 1;
+            });
             i += token.pixels();
         }
-        dense
-            .chunks_exact(symbols)
-            .map(|counts| {
-                let used = counts.iter().enumerate().filter(|&(_, &n)| n > 0);
-                used.map(|(s, &n)| (s as u16, n)).collect()
-            })
-            .collect::<Vec<Sparse>>()
+        for (tile, counts) in tiles.iter_mut().zip(dense.chunks_exact(symbols)) {
+            for (s, n) in tile {
+                *n = counts[usize::from(*s)];
+            }
+        }
+        tiles
     });
     rows.concat()
 }
@@ -381,39 +387,41 @@ fn reassign(
     if counts.len() < 2 {
         return;
     }
-    let mut costs = vec![0; layout.symbols() * counts.len()];
-    for (c, out) in counts.iter().zip(costs.chunks_exact_mut(layout.symbols())) {
-        group_costs(c, layout, out);
+    let count = counts.len();
+    // Costs of a symbol in all the groups side by side.
+    let mut costs = vec![0; layout.symbols() * count];
+    let mut one = vec![0; layout.symbols()];
+    for (g, c) in counts.iter().enumerate() {
+        group_costs(c, layout, &mut one);
+        for (&cost, all) in one.iter().zip(costs.chunks_exact_mut(count)) {
+            all[g] = cost;
+        }
     }
     let mut members = vec![0u32; counts.len()];
     for &g in &map.tiles {
         members[usize::from(g)] += 1;
     }
     let whole = log2(map.tiles.len() as f32);
-    // Naming a group takes bits in the image of groups, fewer when a neighbour has the same.
-    let naming: Vec<u64> = members
+    // Naming a group takes bits in the image of groups.
+    let naming: Vec<u32> = members
         .iter()
-        .map(|&n| ((whole - log2(n.max(1) as f32)) * 256.0) as u64)
+        .map(|&n| ((whole - log2(n.max(1) as f32)) * 256.0) as u32)
         .collect();
     let cols = map.cols;
     let old = &map.tiles;
     let rows = threads::map(old.len() / cols, workers, |ty| {
+        let mut sums = vec![0u32; count];
         (ty * cols..(ty + 1) * cols)
             .map(|t| {
-                let left = if t % cols > 0 { old[t - 1] } else { old[t] };
-                let up = if t >= cols { old[t - cols] } else { left };
-                if histograms[t].is_empty() {
-                    return left;
+                sums.copy_from_slice(&naming);
+                for &(s, n) in &histograms[t] {
+                    let all = &costs[usize::from(s) * count..][..count];
+                    for (sum, &cost) in sums.iter_mut().zip(all) {
+                        *sum += n * u32::from(cost);
+                    }
                 }
-                let cost = |g: usize| {
-                    let name = if g == usize::from(left) || g == usize::from(up) {
-                        naming[g].min(384)
-                    } else {
-                        naming[g]
-                    };
-                    name + tile_cost(&histograms[t], &costs[g * layout.symbols()..])
-                };
-                (0..counts.len()).min_by_key(|&g| cost(g)).unwrap_or(0) as u16
+                let best = sums.iter().enumerate().min_by_key(|s| s.1);
+                best.map_or(0, |(g, _)| g as u16)
             })
             .collect::<Vec<u16>>()
     });
