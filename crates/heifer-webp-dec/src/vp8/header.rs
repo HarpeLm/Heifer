@@ -129,6 +129,9 @@ impl Segments {
     fn parse(r: &mut BoolReader<'_>) -> Self {
         let mut s = Self {
             enabled: r.flag(),
+            // Without values, segments use zeros. No encoder is known to do that; in libwebp these
+            // replace the values of the frame.
+            absolute: true,
             ..Self::default()
         };
         if !s.enabled {
