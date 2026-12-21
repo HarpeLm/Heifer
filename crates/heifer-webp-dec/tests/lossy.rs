@@ -163,7 +163,8 @@ fn cwebp_streams_match_dwebp() {
 fn malformed_streams_do_not_panic() {
     let mut rng = Rng::new(99);
     for (i, (_, stream)) in random_streams().take(21).enumerate() {
-        // The large streams run on several threads.
+        // Threads that wait for a row must stop when it fails: only large pictures use several.
+        let threads = if i % 20 == 0 { 4 } else { 1 };
         for round in 0..60 {
             let mut bad = stream.clone();
             if round % 2 == 0 {
@@ -179,7 +180,7 @@ fn malformed_streams_do_not_panic() {
                     }
                 }
             }
-            if let Ok(image) = vp8::decode_with_threads(&bad, MAX_PIXELS, 1 + i % 3) {
+            if let Ok(image) = vp8::decode_with_threads(&bad, MAX_PIXELS, threads) {
                 image.to_rgba();
             }
         }
@@ -193,6 +194,25 @@ fn a_truncated_stream_is_an_error() {
         let result = vp8::decode(&stream[..len], MAX_PIXELS);
         assert_eq!(result, Err(Error::UnexpectedEof), "{len} bytes");
     }
+}
+
+#[test]
+fn the_last_partition_must_be_there_even_when_unused() {
+    let mut rng = Rng::new(0);
+    let mut features = Features::random(&mut rng);
+    // A single row of macroblocks only reads the first of the 8 partitions.
+    (features.width, features.height, features.log2_partitions) = (16, 16, 3);
+    let stream = random_stream(&mut rng, &features);
+    let first_partition = u32::from_le_bytes([stream[0], stream[1], stream[2], 0]) as usize >> 5;
+    let sizes = &stream[10 + first_partition..][..3 * 7];
+    let others: usize = sizes
+        .chunks(3)
+        .map(|size| u32::from_le_bytes([size[0], size[1], size[2], 0]) as usize)
+        .sum();
+    let last = 10 + first_partition + sizes.len() + others;
+    assert!(vp8::decode(&stream[..=last], MAX_PIXELS).is_ok());
+    let result = vp8::decode(&stream[..last], MAX_PIXELS);
+    assert_eq!(result, Err(Error::UnexpectedEof));
 }
 
 #[test]
