@@ -10,6 +10,7 @@ mod parse;
 #[doc(hidden)]
 pub mod predict;
 mod recon;
+mod strip;
 #[doc(hidden)]
 pub mod tables;
 #[doc(hidden)]
@@ -23,6 +24,7 @@ use crate::Error;
 use header::Header;
 use parse::{ModeParser, Row, TokenParser, parsers};
 use recon::{Band, Border, Reconstructor, RowContext};
+use strip::{Strip, Tail, rgba_lines};
 
 /// A decoded lossy picture: 8-bit BT.601 limited-range planes, with chroma at half resolution
 /// (4:2:0), rounded up.
@@ -39,6 +41,18 @@ pub struct YuvImage {
     pub u: Vec<u8>,
     /// Red-difference chroma, like `u`.
     pub v: Vec<u8>,
+}
+
+/// A decoded lossy picture, converted to RGBA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RgbaImage {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Pixels in rows, 4 bytes each, opaque.
+    pub rgba: Vec<u8>,
 }
 
 /// Macroblocks that make starting one more thread worth it.
@@ -63,15 +77,40 @@ pub fn decode_with_threads(
 ) -> Result<YuvImage, Error> {
     let header = Header::parse(data, max_pixels)?;
     let (width, height) = (header.width, header.height);
-    let (mb_width, mb_height) = (width.div_ceil(16), height.div_ceil(16));
-    let chroma = [width.div_ceil(2), height.div_ceil(2)];
+    let chroma_len = width.div_ceil(2) * height.div_ceil(2);
     let mut image = YuvImage {
         width: width as u32,
         height: height as u32,
         y: vec![0; width * height],
-        u: vec![0; chroma[0] * chroma[1]],
-        v: vec![0; chroma[0] * chroma[1]],
+        u: vec![0; chroma_len],
+        v: vec![0; chroma_len],
     };
+    let planes = Output::Planes([&mut image.y, &mut image.u, &mut image.v]);
+    decode_to(header, threads, planes)?;
+    Ok(image)
+}
+
+/// Like [`decode_with_threads`] followed by [`YuvImage::to_rgba`], but faster: the planes are never
+/// stored whole.
+pub fn decode_rgba_with_threads(
+    data: &[u8],
+    max_pixels: u64,
+    threads: usize,
+) -> Result<RgbaImage, Error> {
+    let header = Header::parse(data, max_pixels)?;
+    let mut image = RgbaImage {
+        width: header.width as u32,
+        height: header.height as u32,
+        rgba: vec![0; header.width * header.height * 4],
+    };
+    decode_to(header, threads, Output::Rgba(&mut image.rgba))?;
+    Ok(image)
+}
+
+/// Decodes what follows `header` to the whole picture `output`.
+fn decode_to(header: Header<'_>, threads: usize, output: Output<'_>) -> Result<(), Error> {
+    let (width, height) = (header.width, header.height);
+    let (mb_width, mb_height) = (width.div_ceil(16), height.div_ceil(16));
     let threads = available(threads)
         .min(mb_width * mb_height / MACROBLOCKS_PER_THREAD)
         .min(mb_height)
@@ -83,9 +122,11 @@ pub fn decode_with_threads(
     let shared = Shared {
         mb_width,
         mb_height,
-        widths: [width, chroma[0]],
+        widths: [width, width.div_ceil(2)],
+        heights: [height, height.div_ceil(2)],
         simple_filter,
         borders: &borders,
+        tails: borders.iter().map(|_| Tail::default()).collect(),
         // Some rows in advance keep the other threads busy when parsing is uneven.
         max_queue: 2 * threads - 1,
         stopped: AtomicBool::new(false),
@@ -100,7 +141,7 @@ pub fn decode_with_threads(
             started: 0,
             waiting: 0,
             error: None,
-            rest: [&mut image.y, &mut image.u, &mut image.v],
+            rest: output,
         }),
     };
     if threads == 1 {
@@ -119,7 +160,7 @@ pub fn decode_with_threads(
         .unwrap_or_else(PoisonError::into_inner);
     match state.error {
         Some(error) => Err(error),
-        None => Ok(image),
+        None => Ok(()),
     }
 }
 
@@ -135,17 +176,26 @@ pub(crate) fn available(threads: usize) -> usize {
     }
 }
 
+/// The part of the picture that a row of macroblocks writes, or all that is left.
+enum Output<'p> {
+    Planes([&'p mut [u8]; 3]),
+    Rgba(&'p mut [u8]),
+}
+
 /// What the threads decoding a picture share. Rows go through three steps: reading the modes, then
 /// the coefficients, which only one thread at a time can do, then reconstructing and filtering,
 /// which many can. Each thread takes the next thing to do.
 struct Shared<'a, 'p> {
     mb_width: usize,
     mb_height: usize,
-    /// Picture width in luma and in chroma pixels.
+    /// Picture width and height, in luma and in chroma pixels.
     widths: [usize; 2],
+    heights: [usize; 2],
     simple_filter: bool,
     /// Row `y` fills border `y % borders.len()`.
     borders: &'a [Border],
+    /// Likewise, for the conversion to RGBA.
+    tails: Vec<Tail>,
     /// Most rows waiting for a step.
     max_queue: usize,
     /// Set when a thread fails, for those that wait for it.
@@ -171,8 +221,8 @@ struct State<'a, 'p> {
     /// How many threads wait for `ready`.
     waiting: usize,
     error: Option<Error>,
-    /// The planes, from the first line of the next row to take.
-    rest: [&'p mut [u8]; 3],
+    /// The picture, from the first line of the next row to take.
+    rest: Output<'p>,
 }
 
 /// Stops the other threads if this one panics: they would wait for its row forever.
@@ -198,6 +248,7 @@ impl<'a, 'p> Shared<'a, 'p> {
     fn work(&self) {
         let _guard = StopOnPanic(self);
         let mut reconstructor = Reconstructor::new();
+        let mut strip = None;
         let stopped = || self.stopped.load(Ordering::Relaxed);
         let mut state = self.lock();
         while !stopped() {
@@ -231,7 +282,7 @@ impl<'a, 'p> Shared<'a, 'p> {
                 if state.started == self.mb_height && state.waiting > 0 {
                     self.ready.notify_all();
                 }
-                let band = self.next_band(&mut state, mb_y);
+                let output = self.next_output(&mut state, mb_y);
                 drop(state);
                 let border = |y: usize| &self.borders[y % self.borders.len()];
                 let context = RowContext {
@@ -241,7 +292,25 @@ impl<'a, 'p> Shared<'a, 'p> {
                     above: mb_y.checked_sub(1).map(border),
                     below: border(mb_y),
                 };
-                reconstructor.row(&context, &row, band, stopped);
+                match output {
+                    Output::Planes(planes) => {
+                        let widths = self.widths;
+                        let band = Band { planes, widths };
+                        reconstructor.row(&context, &row, band, stopped);
+                    }
+                    Output::Rgba(out) => {
+                        let tail = |y: usize| &self.tails[y % self.tails.len()];
+                        // Before any progress that the next row waits for.
+                        let own_tail = tail(mb_y).lock().unwrap_or_else(PoisonError::into_inner);
+                        let strip =
+                            strip.get_or_insert_with(|| Strip::new(self.widths, self.heights));
+                        reconstructor.row(&context, &row, strip.band(mb_y), stopped);
+                        if !stopped() {
+                            strip.join(mb_y.checked_sub(1).map(tail), own_tail);
+                            strip.convert(mb_y, out);
+                        }
+                    }
+                }
                 state = self.lock();
                 state.spare.push(row);
             } else if state.started == self.mb_height {
@@ -266,27 +335,37 @@ impl<'a, 'p> Shared<'a, 'p> {
         }
     }
 
-    /// Takes the lines that row `mb_y` writes from the rest of the planes.
-    fn next_band(&self, state: &mut State<'a, 'p>, mb_y: usize) -> Band<'p> {
-        let mut plane = 0;
-        let planes = state.rest.each_mut().map(|rest| {
-            let (mb_size, width) = [(16, self.widths[0]), (8, self.widths[1])][plane.min(1)];
-            plane += 1;
-            let mut lines = mb_size;
-            if mb_y == 0 {
-                lines -= filter::OVERLAP;
+    /// Takes the lines that row `mb_y` writes from the rest of the picture.
+    fn next_output(&self, state: &mut State<'a, 'p>, mb_y: usize) -> Output<'p> {
+        match &mut state.rest {
+            Output::Rgba(rest) => {
+                let lines = rgba_lines(mb_y, self.heights[0]);
+                Output::Rgba(take(rest, lines * self.widths[0] * 4))
             }
-            if mb_y + 1 == self.mb_height {
-                lines = usize::MAX / width;
+            Output::Planes(planes) => {
+                let mut plane = 0;
+                Output::Planes(planes.each_mut().map(|rest| {
+                    let (mb_size, width) =
+                        [(16, self.widths[0]), (8, self.widths[1])][plane.min(1)];
+                    plane += 1;
+                    let mut lines = mb_size;
+                    if mb_y == 0 {
+                        lines -= filter::OVERLAP;
+                    }
+                    if mb_y + 1 == self.mb_height {
+                        lines = usize::MAX / width;
+                    }
+                    take(rest, lines * width)
+                }))
             }
-            let rest_now = std::mem::take(rest);
-            let (band, after) = rest_now.split_at_mut((lines * width).min(rest_now.len()));
-            *rest = after;
-            band
-        });
-        Band {
-            planes,
-            widths: self.widths,
         }
     }
+}
+
+/// Takes the first `len` bytes of `rest`, or all of it if it is shorter.
+fn take<'p>(rest: &mut &'p mut [u8], len: usize) -> &'p mut [u8] {
+    let all = std::mem::take(rest);
+    let (first, after) = all.split_at_mut(len.min(all.len()));
+    *rest = after;
+    first
 }
