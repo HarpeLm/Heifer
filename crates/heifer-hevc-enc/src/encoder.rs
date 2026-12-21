@@ -2885,11 +2885,12 @@ impl<'a> Encoder<'a> {
         }
         costs.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.last_satd = costs[0].0 / f64::from(1u32 << (2 * log2_size)) / self.sqrt_lambda;
-        // Only modes whose estimate is close to the best one are worth coding for real.
-        let factor = if self.speed == SpeedPreset::Fast {
-            1.12
-        } else {
+        // Only modes whose estimate is close to the best one are worth coding for real. Slow
+        // keeps a wider margin: Medium is 11% faster for about 0.4% larger photos.
+        let factor = if self.speed == SpeedPreset::Slow {
             1.25
+        } else {
+            1.12
         };
         let limit = costs[0].0 * factor;
         costs
@@ -3457,7 +3458,7 @@ impl<'a> Encoder<'a> {
         let mpm = self.mpm_candidates(x0, y0);
         let mode_count = match self.speed {
             SpeedPreset::Fast => 2,
-            SpeedPreset::Medium => 5,
+            SpeedPreset::Medium => 4,
             SpeedPreset::Slow => 6,
         };
         let modes = match self.mode_cache.take() {
