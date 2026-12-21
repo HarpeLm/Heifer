@@ -69,24 +69,32 @@ pub fn encode_alpha(
     speed: SpeedPreset,
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    let pixels = checked_size(width, height)?;
-    if alpha.len() != pixels {
+    check_alpha(width, height, alpha)?;
+    let threads = threads::effective(threads);
+    let mut w = BitWriter::default();
+    encode_stream(&mut w, green(alpha), width as usize, speed, threads);
+    Ok(w.finish())
+}
+
+/// Checks the size of an alpha plane.
+pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), Error> {
+    if alpha.len() != checked_size(width, height)? {
         return Err(Error::InvalidInput("wrong number of alpha bytes"));
     }
-    // Decoders read the green channel only.
-    let px = alpha
-        .iter()
-        .map(|&a| 0xff00_0000 | u32::from(a) << 8)
-        .collect();
-    let mut w = BitWriter::default();
-    encode_stream(
-        &mut w,
-        px,
-        width as usize,
-        speed,
-        threads::effective(threads),
-    );
-    Ok(w.finish())
+    Ok(())
+}
+
+/// Roughly the bits that [`encode_alpha`] takes, judged on bands of rows when the plane is large.
+pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
+    let px = green(alpha);
+    let px = ranked_rows(&px, width);
+    rank_families(&px, width, transform::palette(&px).as_deref())[0].cost
+}
+
+/// Pixels for an alpha plane: decoders read the green channel only.
+fn green(alpha: &[u8]) -> Vec<u32> {
+    let pixel = |&a| 0xff00_0000 | u32::from(a) << 8;
+    alpha.iter().map(pixel).collect()
 }
 
 fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
@@ -274,19 +282,11 @@ fn encode_stream(
         encode_with(&px, width, colours, family, settings, workers)
     };
     // Large images are judged on bands of rows.
-    let step = match speed {
-        SpeedPreset::Slow | SpeedPreset::Thorough => 1,
-        SpeedPreset::Fast | SpeedPreset::Medium => sampling(px.len(), 18),
-    };
-    let families = if step == 1 {
-        rank_families(&px, width, colours)
-    } else {
-        let bands = px.chunks(width * RANKED_ROWS).step_by(step);
-        rank_families(
-            &bands.flatten().copied().collect::<Vec<_>>(),
-            width,
-            colours,
-        )
+    let families = match speed {
+        SpeedPreset::Slow | SpeedPreset::Thorough => rank_families(&px, width, colours),
+        SpeedPreset::Fast | SpeedPreset::Medium => {
+            rank_families(&ranked_rows(&px, width), width, colours)
+        }
     };
     let best = families[0];
     let family = best.family;
@@ -361,6 +361,16 @@ fn sampling(pixels: usize, bits: usize) -> usize {
 
 /// Rows in each band of large images that decides the transforms.
 const RANKED_ROWS: usize = 32;
+
+/// All the pixels, or bands of rows of a large image.
+fn ranked_rows(px: &[u32], width: usize) -> Cow<'_, [u32]> {
+    let step = sampling(px.len(), 18);
+    if step == 1 {
+        return px.into();
+    }
+    let bands = px.chunks(width * RANKED_ROWS).step_by(step);
+    bands.flatten().copied().collect()
+}
 
 /// Transforms that may suit an image.
 #[derive(Clone, Copy, Debug)]
