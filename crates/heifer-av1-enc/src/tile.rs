@@ -99,6 +99,8 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) edge_filter: bool,
     pub(crate) filter_intra: bool,
     pub(crate) speed: SpeedPreset,
+    /// Every luma intra mode and angle deltas (the Thorough preset), on top of `speed`.
+    pub(crate) thorough_intra: bool,
     pub(crate) is_inter_frame: bool,
     pub(crate) reference_select: bool,
     pub(crate) skip_mode_frames: Option<[i8; 2]>,
@@ -1372,7 +1374,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
         // Interior block (`has_rows && has_cols`): evaluate legal partitions for this preset.
         let min_bsize = match self.f.speed {
-            SpeedPreset::Fast | SpeedPreset::Medium => BLOCK_8X8,
+            SpeedPreset::Fast | SpeedPreset::Medium | SpeedPreset::Thorough => BLOCK_8X8,
             SpeedPreset::Slow => BLOCK_4X4,
         };
         let allow_rect = self.f.speed == SpeedPreset::Slow
@@ -1435,13 +1437,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let skip_thresh = if self.f.is_inter_frame {
                 match self.f.speed {
                     SpeedPreset::Fast => 0.12 * self.q_step_sq,
-                    SpeedPreset::Medium => 0.06 * self.q_step_sq,
+                    SpeedPreset::Medium | SpeedPreset::Thorough => 0.06 * self.q_step_sq,
                     SpeedPreset::Slow => 0.025 * self.q_step_sq,
                 }
             } else {
                 match self.f.speed {
                     SpeedPreset::Fast => 0.30 * self.q_step_sq,
-                    SpeedPreset::Medium => 0.20 * self.q_step_sq,
+                    SpeedPreset::Medium | SpeedPreset::Thorough => 0.20 * self.q_step_sq,
                     SpeedPreset::Slow => 0.08 * self.q_step_sq,
                 }
             };
@@ -1848,7 +1850,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
         // 1. Pre-screen luma intra modes with fast Hadamard SATD.
         let candidate_y_modes = match self.f.speed {
-            SpeedPreset::Fast | SpeedPreset::Medium => FAST_Y_MODES,
+            SpeedPreset::Medium if self.f.thorough_intra => ALL_Y_MODES,
+            SpeedPreset::Fast | SpeedPreset::Medium | SpeedPreset::Thorough => FAST_Y_MODES,
             SpeedPreset::Slow => ALL_Y_MODES,
         };
         let lambda_satd = self.lambda.sqrt() * 2.5;
@@ -1912,7 +1915,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
         let top_k = match self.f.speed {
             SpeedPreset::Fast => 1,
-            SpeedPreset::Medium => {
+            SpeedPreset::Medium | SpeedPreset::Thorough => {
                 if size >= BLOCK_16X16
                     || (y_candidates.len() >= 2 && y_candidates[0].3 * 1.01 < y_candidates[1].3)
                 {
@@ -1925,8 +1928,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         y_candidates.truncate(top_k);
 
-        // On Slow preset: refine angle_delta for top directional mode and try filter_intra on DC.
-        if self.f.speed == SpeedPreset::Slow {
+        // Slow and Thorough: refine angle_delta for the top directional mode and try filter_intra
+        // (enabled on Slow only) on DC.
+        if self.f.speed == SpeedPreset::Slow || self.f.thorough_intra {
             if size >= BLOCK_8X8 && predict::is_directional(y_candidates[0].0) {
                 let top_dir = y_candidates[0].0;
                 let mut best_ad = (0i32, y_candidates[0].3);
@@ -2476,7 +2480,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 0.06 * self.q_step_sq,
                 0.10 * self.q_step_sq,
             ),
-            SpeedPreset::Medium => (
+            SpeedPreset::Medium | SpeedPreset::Thorough => (
                 0.02 * self.q_step_sq,
                 0.03 * self.q_step_sq,
                 0.05 * self.q_step_sq,
@@ -2618,7 +2622,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let luma_rd0 = sse_y as f64 + this.lambda * (hdr_bits + luma_bits);
             let try_split_tx = match this.f.speed {
                 SpeedPreset::Fast => false,
-                SpeedPreset::Medium => {
+                SpeedPreset::Medium | SpeedPreset::Thorough => {
                     !luma_skip && (best_rd.is_infinite() || luma_rd0 < best_rd * 1.2)
                 }
                 SpeedPreset::Slow => {
@@ -3114,7 +3118,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             SpeedPreset::Fast => best
                 .as_ref()
                 .is_some_and(|b| b.0.skip && b.0.luma_mse <= 0.15 * self.q_step_sq),
-            SpeedPreset::Medium => best
+            SpeedPreset::Medium | SpeedPreset::Thorough => best
                 .as_ref()
                 .is_some_and(|b| b.0.skip && b.0.luma_mse <= 0.05 * self.q_step_sq),
             SpeedPreset::Slow => false,
