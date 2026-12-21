@@ -66,7 +66,7 @@ static CONTEXT: [u64; 128] = {
                 r[3],
                 ((up << 1) | mps) as u8,
                 ((down << 1) | new_mps) as u8,
-                0,
+                ((state << 1) | mps) as u8,
                 0,
             ]);
             mps += 1;
@@ -138,6 +138,22 @@ impl ContextModel {
 /// bits below are read ahead, at least 24 of them between two calls.
 const SHIFT: u32 = 55;
 
+/// Exact 40-bit fixed-point reciprocals `ceil(2^40 / r)` for `r in 256..=511`.
+///
+/// For any `r in 256..=511` and `0 <= v < (r << PEEK)` (`PEEK = 22`),
+/// `(v * INV_RANGE[r - 256]) >> 40 == v / r` exactly without integer division:
+/// the overestimate is at most `v * (r - 1) / (r * 2^40) < (511 * 2^22 * 510) / (r * 2^40) < 1 / r`.
+static INV_RANGE: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut i = 0u64;
+    while i < 256 {
+        let r = 256 + i;
+        t[i as usize] = (1u64 << 40).div_ceil(r);
+        i += 1;
+    }
+    t
+};
+
 /// Bypass bins that can be decoded together: with the 9 bits of the offset, they fit in 32.
 const PEEK: u32 = 22;
 
@@ -186,12 +202,10 @@ impl<'a> ArithmeticDecoder<'a> {
         let word = if let Some(chunk) = self.data.get(self.next..self.next + 4) {
             u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
         } else {
-            let mut bytes = [0u8; 4];
-            if self.next < self.data.len() {
-                let avail = (self.data.len() - self.next).min(4);
-                bytes[..avail].copy_from_slice(&self.data[self.next..self.next + avail]);
-            }
-            u32::from_be_bytes(bytes)
+            let b0 = self.data.get(self.next).copied().unwrap_or(0);
+            let b1 = self.data.get(self.next + 1).copied().unwrap_or(0);
+            let b2 = self.data.get(self.next + 2).copied().unwrap_or(0);
+            u32::from_be_bytes([b0, b1, b2, 0])
         };
         self.next += 4;
         u64::from(word)
@@ -209,6 +223,48 @@ impl<'a> ArithmeticDecoder<'a> {
             self.value |= self.fetch_u32() << (self.bits_needed & 31);
             self.bits_needed -= 32;
         }
+    }
+
+    /// Loads the precomputed [`CONTEXT`] entry for a packed `(state << 1) | mps` context.
+    #[inline(always)]
+    pub(crate) fn context_entry(state_mps: u8) -> u64 {
+        CONTEXT[usize::from(state_mps & 127)]
+    }
+
+    /// Extracts the packed `(state << 1) | mps` context stored in a [`CONTEXT`] entry.
+    #[inline(always)]
+    pub(crate) fn entry_state_mps(entry: u64) -> u8 {
+        (entry >> 48) as u8
+    }
+
+    /// Decodes one bin using a preloaded [`CONTEXT`] entry, updating `*entry` in-place.
+    ///
+    /// Both candidate next entries (`CONTEXT[next_mps]` and `CONTEXT[next_lps]`) are loaded
+    /// before the value compare so L1 load latency overlaps with the arithmetic critical path
+    /// in tight single-context loops.
+    #[inline(always)]
+    pub(crate) fn decode_entry(&mut self, entry: &mut u64) -> u8 {
+        let e = *entry;
+        let entry_mps = CONTEXT[usize::from((e >> 32) as u8 & 127)];
+        let entry_lps = CONTEXT[usize::from((e >> 40) as u8 & 127)];
+        // The 2 bits below the top one, times 8, choose the range.
+        let lps = u64::from((e >> ((self.range >> 58) & 24)) as u8) << SHIFT;
+        let range = self.range - lps;
+        let shift_mps = range.leading_zeros();
+        let shift_lps = lps.leading_zeros();
+        let range_mps = range << (shift_mps & 63);
+        let range_lps = lps << (shift_lps & 63);
+        // Not a branch: these bins are often close to random.
+        let (below, is_mps) = self.value.overflowing_sub(range);
+        let value = select_unpredictable(is_mps, self.value, below);
+        let shift = select_unpredictable(is_mps, shift_mps, shift_lps);
+        *entry = select_unpredictable(is_mps, entry_mps, entry_lps);
+        let bin = ((e >> 48) as u8 & 1) ^ u8::from(!is_mps);
+        self.range = select_unpredictable(is_mps, range_mps, range_lps);
+        self.value = value << (shift & 63);
+        self.bits_needed += shift as i32;
+        self.refill();
+        bin
     }
 
     /// Decodes one bin with a context packed into `state_mps = (state << 1) | mps`.
@@ -298,7 +354,9 @@ impl<'a> ArithmeticDecoder<'a> {
     /// division, done here at once.
     #[inline(always)]
     fn peek_bypass(&self) -> u32 {
-        (self.value >> (SHIFT - PEEK)) as u32 / (self.range >> SHIFT) as u32
+        let v = self.value >> (SHIFT - PEEK);
+        let r = ((self.range >> SHIFT) as usize).wrapping_sub(256) & 255;
+        ((v * INV_RANGE[r]) >> 40) as u32
     }
 
     /// Consumes the first `n <= PEEK` of the `bins` returned by [`peek_bypass`](Self::peek_bypass).
@@ -614,6 +672,67 @@ mod tests {
                 (c.range, c.value, c.bits_needed, c.next),
                 (b.range, b.value, b.bits_needed, b.next)
             );
+        }
+    }
+
+    /// `INV_RANGE` gives the exact quotient `v / r` for every `r in 256..=511` and every
+    /// `0 <= v < (r << PEEK)`.
+    #[test]
+    fn inv_range_reciprocal_is_exact_across_all_ranges() {
+        for r in 256u64..=511 {
+            let inv = INV_RANGE[(r - 256) as usize];
+            let rem = inv * r - (1u64 << 40);
+            let v_max = (r << PEEK) - 1;
+            assert!(
+                v_max * rem < (1u64 << 40),
+                "reciprocal overestimate too large for r={r}"
+            );
+            for q in [
+                0u64,
+                1,
+                2,
+                1 << (PEEK - 1),
+                (1 << PEEK) - 2,
+                (1 << PEEK) - 1,
+            ] {
+                for v in [q * r, q * r + r - 1] {
+                    assert_eq!((v * inv) >> 40, v / r, "mismatch at r={r}, v={v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_entry_matches_reference() {
+        let mut seed = 0x517C_C1B7_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..500 {
+            let data: Vec<u8> = (0..128).map(|_| next() as u8).collect();
+            let Ok(mut a) = ArithmeticDecoder::new(&data) else {
+                continue;
+            };
+            let mut b = a.clone();
+            let mut ctx = ContextModel {
+                state: (next() % 63) as u8,
+                mps: (next() & 1) as u8,
+            };
+            let mut entry = ArithmeticDecoder::context_entry(ctx.pack());
+            for _ in 0..200 {
+                assert_eq!(a.decode_entry(&mut entry), b.decode_reference(&mut ctx));
+                assert_eq!(
+                    ContextModel::unpack(ArithmeticDecoder::entry_state_mps(entry)),
+                    ctx
+                );
+                assert_eq!(
+                    (a.range, a.value, a.bits_needed, a.next),
+                    (b.range, b.value, b.bits_needed, b.next)
+                );
+            }
         }
     }
 }
