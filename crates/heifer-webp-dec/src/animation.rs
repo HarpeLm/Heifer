@@ -59,7 +59,9 @@ pub fn frames(
         placements.push(Placement {
             rect,
             key,
-            blend: frame.blend,
+            // The pixels of a lossy frame without alpha are all opaque.
+            blend: frame.blend
+                && (frame.alpha.is_some() || matches!(frame.bitstream, Bitstream::Lossless(_))),
             dispose: frame.dispose,
             duration_ms: frame.duration_ms,
         });
