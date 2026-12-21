@@ -1,22 +1,22 @@
 {
   "schemaVersion": 1,
   "label": "fuzzing",
-  "message": "9,909+ hours",
+  "message": "10,007+ hours",
   "color": "brightgreen",
-  "hours": 9909.5,
+  "hours": 10007.94,
   "targets": {
-    "hevc": 917.05,
-    "av1": 1068.77,
-    "cabac": 907.12,
-    "parallel": 910.35,
-    "encode": 728.68,
-    "image_decoder": 682.99,
-    "container": 913.12,
-    "gain_map": 759.73,
-    "info": 683.31,
-    "preview": 762.5,
-    "decode": 915.7,
-    "av1_encode": 660.18
+    "hevc": 921.97,
+    "av1": 1083.51,
+    "cabac": 911.99,
+    "parallel": 915.27,
+    "encode": 733.53,
+    "image_decoder": 692.75,
+    "container": 917.99,
+    "gain_map": 769.45,
+    "info": 693.07,
+    "preview": 772.31,
+    "decode": 920.59,
+    "av1_encode": 675.51
   },
   "runs": [
     37771248101,
@@ -248,7 +248,8 @@
     50632006340,
     50670646951,
     50689389274,
-    50751040340
+    50751040340,
+    50840149113
   ],
   "local": {
     "av1": 25.44,
