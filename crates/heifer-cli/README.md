@@ -28,7 +28,8 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
   (half width) or 4:4:4 for graphics and text, or lossless (4:4:4 GBR, no quantization, so 8-bit
   input decodes unchanged). `--lossless` is a shortcut, and `-q` has no effect on lossless
   output.
-- `--speed fast|medium|slow` selects the speed/compression preset for HEIC and `.heics` output.
+- `--speed fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF and
+  `.heics` output (`thorough` codes HEIC like `medium`).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
   structure and timing (with `--b-frames >= 3` enabling hierarchical B-frames).
 
