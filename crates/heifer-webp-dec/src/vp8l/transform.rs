@@ -26,32 +26,28 @@ pub(super) enum Transform {
 }
 
 /// Undoes transforms that keep the image size, last one first. Only the first of the slice may be
-/// a predictor: it needs the row above as it left it.
+/// a predictor: it needs the rows above as it left them.
 pub(super) fn undo_in_place(transforms: &[Transform], pixels: &mut [Pixel], width: usize) {
-    // The row above and, after its last pixel, the first pixel of the current row: that is the top
-    // right neighbour of the last column.
-    let mut above = vec![[0; 4]; width + 1];
-    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+    for start in (0..pixels.len()).step_by(LANES * width) {
+        let (above, band) = pixels.split_at_mut(start);
+        let len = band.len().min(LANES * width);
+        let band = &mut band[..len];
+        let y = start / width;
         for transform in transforms.iter().rev() {
             match transform {
                 Transform::Predictor(blocks) => {
-                    if y == 0 {
-                        row[0] = add(row[0], [0, 0, 0, 255]);
-                        left(&[], row);
-                    } else {
-                        row[0] = add(row[0], above[0]);
-                        above[width] = row[0];
-                        predict_row(blocks.row(y, width), blocks.bits, &above, row);
-                    }
-                    above[..width].copy_from_slice(row);
+                    let above = &above[start.saturating_sub(width)..];
+                    undo_predictor(blocks, y, above, band, width);
                 }
                 Transform::Color(blocks) => {
-                    let blocks_row = blocks.row(y, width);
-                    for (block, element) in row.chunks_mut(1 << blocks.bits).zip(blocks_row) {
-                        undo_color(*element, block);
+                    let elements = blocks.row(y, width);
+                    for row in band.chunks_exact_mut(width) {
+                        for (block, element) in row.chunks_mut(1 << blocks.bits).zip(elements) {
+                            undo_color(*element, block);
+                        }
                     }
                 }
-                Transform::SubtractGreen => add_green(row),
+                Transform::SubtractGreen => add_green(band),
                 Transform::Palette(_) => unreachable!("palettes change the image size"),
             }
         }
@@ -60,8 +56,10 @@ pub(super) fn undo_in_place(transforms: &[Transform], pixels: &mut [Pixel], widt
 
 fn add_green(row: &mut [Pixel]) {
     for pixel in row {
-        let [r, g, b, a] = *pixel;
-        *pixel = [r.wrapping_add(g), g, b.wrapping_add(g), a];
+        let v = u32::from_le_bytes(*pixel);
+        let green = v >> 8 & 0xFF;
+        let red_blue = (v & 0x00FF_00FF) + (green << 16 | green);
+        *pixel = (v & 0xFF00_FF00 | red_blue & 0x00FF_00FF).to_le_bytes();
     }
 }
 
@@ -79,110 +77,437 @@ fn undo_color(element: Pixel, pixels: &mut [Pixel]) {
     }
 }
 
+/// Rows whose predictions are undone together. Blocks have at least 4 rows, so that rows starting
+/// at a multiple of 4 use the same predictors.
+const LANES: usize = 4;
+
+/// Undoes the predictions of up to `LANES` rows from row `y`. `above` is the last row before them.
+fn undo_predictor(blocks: &Blocks, y: usize, above: &[Pixel], band: &mut [Pixel], width: usize) {
+    let modes = Modes {
+        blocks: blocks.row(y, width),
+        bits: blocks.bits,
+    };
+    if y != 0 && width >= 4 * LANES && band.len() == LANES * width {
+        predict_band(modes, above, band, width);
+        return;
+    }
+    let mut last = vec![[0; 4]; width + 1];
+    last[..above.len()].copy_from_slice(above);
+    for (i, row) in band.chunks_exact_mut(width).enumerate() {
+        if y + i == 0 {
+            // The first row uses black, then the pixel on the left.
+            let mut left = [0, 0, 0, 255];
+            for pixel in &mut *row {
+                left = add(*pixel, left);
+                *pixel = left;
+            }
+        } else {
+            row[0] = add(row[0], last[0]);
+            // The top right neighbour of the last pixel is the first one of its own row.
+            last[width] = row[0];
+            predict_row(modes, 1, &last, row);
+        }
+        last[..width].copy_from_slice(row);
+    }
+}
+
+/// The predictors of the blocks of a row.
+#[derive(Clone, Copy)]
+struct Modes<'a> {
+    blocks: &'a [Pixel],
+    /// Side of a block, as a power of two.
+    bits: u32,
+}
+
+impl Modes<'_> {
+    fn at(&self, x: usize) -> u8 {
+        self.blocks[x >> self.bits][1] & 15
+    }
+
+    /// Where the run of pixels that share the predictor of `x` ends, or later than the row.
+    fn run_end(&self, x: usize) -> usize {
+        let first = x >> self.bits;
+        let mode = self.at(x);
+        let run = self.blocks[first..]
+            .iter()
+            .take_while(|block| block[1] & 15 == mode)
+            .count();
+        (first + run) << self.bits
+    }
+}
+
+/// Undoes the predictions of the end of one row. `row` starts at the pixel before column `x`, and
+/// `above` at the pixel above that one; `above` ends one pixel later than `row`.
+fn predict_row(modes: Modes, mut x: usize, above: &[Pixel], row: &mut [Pixel]) {
+    let first = x - 1;
+    let end = first + row.len();
+    // Only the first lane is of use.
+    let mut unused = [[[0; 4]; 32]; LANES - 1];
+    while x < end {
+        let next = modes.run_end(x).min(end).min(x + unused[0].len());
+        let at = x - first;
+        let mut near = Neighbours {
+            left: [row[at - 1], [0; 4], [0; 4], [0; 4]],
+            top_left: [[0; 4]; LANES],
+            top: [above[at - 1], [0; 4], [0; 4], [0; 4]],
+            top_right: [above[at], [0; 4], [0; 4], [0; 4]],
+        };
+        let [r1, r2, r3] = &mut unused;
+        let rows = [&mut row[at..next - first], r1, r2, r3];
+        predict(modes.at(x), &above[at + 1..=next - first], rows, &mut near);
+        x = next;
+    }
+}
+
+/// Undoes the predictions of `LANES` rows at once.
+///
+/// Each pixel needs the one on its left, so a row cannot be split. But it only needs the row above
+/// up to the top right, so that every row can follow the one above two pixels behind it, and one
+/// step does a pixel of each. The pixels above a lane are then the last ones of the lane before.
+fn predict_band(modes: Modes, above: &[Pixel], band: &mut [Pixel], width: usize) {
+    const LAST: usize = 2 * (LANES - 1);
+    /// Column of the first lane at the first step: the last lane is then at column 2.
+    const START: usize = LAST + 2;
+
+    // The start of the rows, up to the pixels that the first step needs.
+    let mut last = above;
+    let mut rest = &mut *band;
+    for lane in 0..LANES {
+        let (row, next) = rest.split_at_mut(width);
+        row[0] = add(row[0], last[0]);
+        predict_row(modes, 1, last, &mut row[..START - 2 * lane]);
+        (last, rest) = (row, next);
+    }
+
+    let (r0, rest) = band.split_at_mut(width);
+    let (r1, rest) = rest.split_at_mut(width);
+    let (r2, r3) = rest.split_at_mut(width);
+    let mut near = Neighbours {
+        left: [r0[7], r1[5], r2[3], r3[1]],
+        top_left: [[0; 4]; LANES],
+        top: [above[7], r0[5], r1[3], r2[1]],
+        top_right: [above[8], r0[6], r1[4], r2[2]],
+    };
+    // The last pixel of the first row has no pixel at its top right.
+    let end = width - 1;
+    let mut x = START;
+    while x < end {
+        let lane_modes: [u8; LANES] = std::array::from_fn(|lane| modes.at(x - 2 * lane));
+        let same = lane_modes == [lane_modes[0]; LANES];
+        let next = if same {
+            modes.run_end(x).min(end)
+        } else if x % 2 != 0 || lane_modes.into_iter().any(uses_top_right) {
+            x + 1
+        } else {
+            // Blocks start at even columns: the lanes keep their predictors for two steps.
+            (x + 2).min(end)
+        };
+        let above = &above[x + 1..=next];
+        let rows = [
+            &mut r0[x..next],
+            &mut r1[x - 2..next - 2],
+            &mut r2[x - 4..next - 4],
+            &mut r3[x - 6..next - 6],
+        ];
+        if same {
+            predict(lane_modes[0], above, rows, &mut near);
+        } else {
+            predict_mixed(lane_modes, above, rows, &mut near);
+        }
+        x = next;
+    }
+
+    let mut last = above;
+    let mut rest = band;
+    for lane in 0..LANES {
+        let (row, next) = rest.split_at_mut(width);
+        // From the pixel before the first one left.
+        let start = width - 2 - 2 * lane;
+        let mut tail = [[0; 4]; LAST + 3];
+        let tail = &mut tail[..2 * lane + 3];
+        tail[..2 * lane + 2].copy_from_slice(&last[start..]);
+        tail[2 * lane + 2] = row[0];
+        predict_row(modes, start + 1, tail, &mut row[start..]);
+        (last, rest) = (row, next);
+    }
+}
+
+/// Whether a predictor uses the pixel at the top right.
+fn uses_top_right(mode: u8) -> bool {
+    matches!(mode, 3 | 5 | 9 | 10)
+}
+
+/// Undoes the predictions of one or two steps whose lanes do not all use the same mode. The second
+/// step must not use the top right pixels, which are those of the first step.
+fn predict_mixed(
+    modes: [u8; LANES],
+    above: &[Pixel],
+    rows: [&mut [Pixel]; LANES],
+    near: &mut Neighbours<[Pixel; LANES]>,
+) {
+    let steps = above.len();
+    let mut residual = [[[0; 4]; 2]; LANES];
+    for (residual, row) in residual.iter_mut().zip(&rows) {
+        residual[..steps].copy_from_slice(row);
+    }
+    let mut out = residual;
+    let mut decoded = [[[0; 4]; LANES]; 2];
+    for lane in 0..LANES {
+        if lane == 0 || modes[lane] != modes[lane - 1] {
+            // Every lane with this mode, then keep the ones that use it.
+            out = residual;
+            let rows = out.each_mut().map(|row| &mut row[..steps]);
+            predict(modes[lane], above, rows, &mut near.clone());
+        }
+        for step in 0..steps {
+            rows[lane][step] = out[lane][step];
+            decoded[step][lane] = out[lane][step];
+        }
+    }
+    for (&first, decoded) in above.iter().zip(decoded) {
+        let [a, b, c, _] = near.left;
+        *near = Neighbours {
+            left: decoded,
+            top_left: near.top,
+            top: near.top_right,
+            top_right: [first, a, b, c],
+        };
+    }
+}
+
+/// The decoded pixels around the ones of a step, one of each for every lane.
+#[derive(Clone, Copy)]
+struct Neighbours<V> {
+    left: V,
+    top_left: V,
+    top: V,
+    top_right: V,
+}
+
+impl<V> Neighbours<V> {
+    fn map<W>(self, f: impl Fn(V) -> W) -> Neighbours<W> {
+        Neighbours {
+            left: f(self.left),
+            top_left: f(self.top_left),
+            top: f(self.top),
+            top_right: f(self.top_right),
+        }
+    }
+}
+
+/// The pixels of a step. Without explicit vectors, how well a predictor compiles depends on the
+/// form of its operands: each one uses the implementation that measured fastest for it.
+trait Lanes: Copy {
+    fn load(pixels: [Pixel; LANES]) -> Self;
+    fn store(self) -> [Pixel; LANES];
+    /// Moves every pixel to the next lane, and puts `first` in the first one.
+    fn shift(self, first: Pixel) -> Self;
+    /// Adds the channels, modulo 256.
+    fn add(self, other: Self) -> Self;
+}
+
+/// Undoes the predictor `mode` on a run of steps (RFC 9649 §3.5.1).
+///
+/// `rows` holds the pixels of each lane, and `above` the ones at the top right of the first lane.
+/// `near` has the neighbours of the step before the run, then of the last one. The pixel on the
+/// left is already the one of the next step.
+fn predict(
+    mode: u8,
+    above: &[Pixel],
+    rows: [&mut [Pixel]; LANES],
+    near: &mut Neighbours<[Pixel; LANES]>,
+) {
+    type Near = Neighbours<u128>;
+    match mode {
+        1 => run(above, rows, near, |n: &Near| n.left),
+        2 => run(above, rows, near, |n: &Near| n.top),
+        3 => run(above, rows, near, |n: &Near| n.top_right),
+        4 => run(above, rows, near, |n: &Near| n.top_left),
+        5 => run(above, rows, near, |n: &Near| {
+            average(average(n.left, n.top_right), n.top)
+        }),
+        6 => run(above, rows, near, |n: &Near| average(n.left, n.top_left)),
+        7 => run(above, rows, near, |n: &Near| average(n.left, n.top)),
+        8 => run(above, rows, near, |n: &Near| average(n.top_left, n.top)),
+        9 => run(above, rows, near, |n: &Near| average(n.top, n.top_right)),
+        10 => run(above, rows, near, |n: &Near| {
+            average(average(n.left, n.top_left), average(n.top, n.top_right))
+        }),
+        11 => run(above, rows, near, select),
+        12 => run(above, rows, near, clamped_sum),
+        13 => run(above, rows, near, clamped_half),
+        // 14 and 15 are not in the specification; libwebp reads them as 0.
+        _ => run(above, rows, near, |_: &Near| {
+            u128::load([[0, 0, 0, 255]; LANES])
+        }),
+    }
+}
+
+#[inline(always)]
+fn run<V: Lanes>(
+    above: &[Pixel],
+    rows: [&mut [Pixel]; LANES],
+    near: &mut Neighbours<[Pixel; LANES]>,
+    prediction: impl Fn(&Neighbours<V>) -> V,
+) {
+    let steps = above.len();
+    let [r0, r1, r2, r3] = rows.map(|row| &mut row[..steps]);
+    let mut now = near.map(V::load);
+    for i in 0..steps {
+        now = Neighbours {
+            left: now.left,
+            top_left: now.top,
+            top: now.top_right,
+            top_right: now.left.shift(above[i]),
+        };
+        let residual = V::load([r0[i], r1[i], r2[i], r3[i]]);
+        now.left = residual.add(prediction(&now));
+        [r0[i], r1[i], r2[i], r3[i]] = now.left.store();
+    }
+    *near = now.map(V::store);
+}
+
+const LOW_BITS: u128 = u128::from_ne_bytes([0x7F; 16]);
+
+impl Lanes for u128 {
+    #[inline(always)]
+    fn load(pixels: [Pixel; LANES]) -> Self {
+        let [a, b, c, d] = pixels.map(|pixel| u128::from(u32::from_le_bytes(pixel)));
+        a | b << 32 | c << 64 | d << 96
+    }
+
+    #[inline(always)]
+    fn store(self) -> [Pixel; LANES] {
+        [0, 32, 64, 96].map(|shift| ((self >> shift) as u32).to_le_bytes())
+    }
+
+    #[inline(always)]
+    fn shift(self, first: Pixel) -> Self {
+        self << 32 | u128::from(u32::from_le_bytes(first))
+    }
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        ((self & LOW_BITS) + (other & LOW_BITS)) ^ ((self ^ other) & !LOW_BITS)
+    }
+}
+
+/// Mean of each channel, rounded down.
+#[inline(always)]
+fn average(a: u128, b: u128) -> u128 {
+    (a & b) + (((a ^ b) >> 1) & LOW_BITS)
+}
+
+impl Lanes for [u32; LANES] {
+    #[inline(always)]
+    fn load(pixels: [Pixel; LANES]) -> Self {
+        pixels.map(u32::from_le_bytes)
+    }
+
+    #[inline(always)]
+    fn store(self) -> [Pixel; LANES] {
+        self.map(u32::to_le_bytes)
+    }
+
+    #[inline(always)]
+    fn shift(self, first: Pixel) -> Self {
+        [u32::from_le_bytes(first), self[0], self[1], self[2]]
+    }
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        const LOW_BITS: u32 = 0x7F7F_7F7F;
+        std::array::from_fn(|i| {
+            let (a, b) = (self[i], other[i]);
+            ((a & LOW_BITS) + (b & LOW_BITS)) ^ ((a ^ b) & !LOW_BITS)
+        })
+    }
+}
+
+/// Sum of the differences of the four channels.
+#[inline(always)]
+fn distance(a: [u32; LANES], b: [u32; LANES]) -> [u32; LANES] {
+    let mut sums = [0; LANES];
+    for shift in [0, 8, 16, 24] {
+        for i in 0..LANES {
+            sums[i] += (a[i] >> shift & 0xFF).abs_diff(b[i] >> shift & 0xFF);
+        }
+    }
+    sums
+}
+
+/// Of left and top, the nearest to `left + top - top_left`; top when they are equally near.
+#[inline(always)]
+fn select(near: &Neighbours<[u32; LANES]>) -> [u32; LANES] {
+    // `left` is as far from the estimate as `top` is from `top_left`.
+    let to_left = distance(near.top, near.top_left);
+    let to_top = distance(near.left, near.top_left);
+    std::array::from_fn(|i| {
+        if to_left[i] < to_top[i] {
+            near.left[i]
+        } else {
+            near.top[i]
+        }
+    })
+}
+
+impl Lanes for [u8; 4 * LANES] {
+    #[inline(always)]
+    fn load(pixels: [Pixel; LANES]) -> Self {
+        let mut bytes = [0; 4 * LANES];
+        bytes.copy_from_slice(pixels.as_flattened());
+        bytes
+    }
+
+    #[inline(always)]
+    fn store(self) -> [Pixel; LANES] {
+        let mut pixels = [[0; 4]; LANES];
+        pixels.as_flattened_mut().copy_from_slice(&self);
+        pixels
+    }
+
+    #[inline(always)]
+    fn shift(self, first: Pixel) -> Self {
+        let mut bytes = [0; 4 * LANES];
+        bytes[..4].copy_from_slice(&first);
+        bytes[4..].copy_from_slice(&self[..4 * LANES - 4]);
+        bytes
+    }
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        std::array::from_fn(|i| self[i].wrapping_add(other[i]))
+    }
+}
+
+/// `left + top - top_left`, clamped. Only one of the two saturated differences is not zero.
+#[inline(always)]
+fn clamped_sum(near: &Neighbours<[u8; 4 * LANES]>) -> [u8; 4 * LANES] {
+    let (left, top, top_left) = (near.left, near.top, near.top_left);
+    std::array::from_fn(|i| {
+        left[i]
+            .saturating_add(top[i].saturating_sub(top_left[i]))
+            .saturating_sub(top_left[i].saturating_sub(top[i]))
+    })
+}
+
+/// `mean + (mean - top_left) / 2`, clamped, for the mean of left and top. The division rounds
+/// towards zero.
+#[inline(always)]
+fn clamped_half(near: &Neighbours<[u8; 4 * LANES]>) -> [u8; 4 * LANES] {
+    let (left, top, top_left) = (near.left, near.top, near.top_left);
+    let mean: [u8; 4 * LANES] =
+        std::array::from_fn(|i| ((u16::from(left[i]) + u16::from(top[i])) >> 1) as u8);
+    std::array::from_fn(|i| {
+        mean[i]
+            .saturating_add(mean[i].saturating_sub(top_left[i]) >> 1)
+            .saturating_sub(top_left[i].saturating_sub(mean[i]) >> 1)
+    })
+}
+
 #[inline(always)]
 fn add(a: Pixel, b: Pixel) -> Pixel {
-    let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
-    let low = (a & 0x00FF_00FF).wrapping_add(b & 0x00FF_00FF) & 0x00FF_00FF;
-    let high = (a & 0xFF00_FF00).wrapping_add(b & 0xFF00_FF00) & 0xFF00_FF00;
-    (low | high).to_le_bytes()
-}
-
-#[inline(always)]
-fn average(a: Pixel, b: Pixel) -> Pixel {
-    let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
-    ((a & b) + (((a ^ b) & 0xFEFE_FEFE) >> 1)).to_le_bytes()
-}
-
-/// Adds the predictions to a row after its first pixel. `above` starts at the pixel above that
-/// one and ends with the first pixel of `row`.
-fn predict_row(modes: &[Pixel], bits: u32, above: &[Pixel], row: &mut [Pixel]) {
-    let width = row.len();
-    let mut block = 0;
-    let mut x = 1;
-    while x < width {
-        block = block.max(x >> bits);
-        let mode = modes[block][1] & 15;
-        let run = modes[block..]
-            .iter()
-            .take_while(|m| m[1] & 15 == mode)
-            .count();
-        block += run;
-        let end = (block << bits).min(width);
-        // Both start one pixel before the run, and `above` ends one pixel after it.
-        predict(mode, &above[x - 1..=end], &mut row[x - 1..end]);
-        x = end;
-    }
-}
-
-/// Undoes one predictor on `row[1..]`; `row[0]` is the pixel on the left, `above` the row above
-/// from its top left.
-fn predict(mode: u8, above: &[Pixel], row: &mut [Pixel]) {
-    match mode {
-        1 => left(above, row),
-        2 => from_above(above, row, |_, t, _| t),
-        3 => from_above(above, row, |_, _, tr| tr),
-        4 => from_above(above, row, |tl, _, _| tl),
-        5 => serial(above, row, |l, _, t, tr| average(average(l, tr), t)),
-        6 => serial(above, row, |l, tl, _, _| average(l, tl)),
-        7 => serial(above, row, |l, _, t, _| average(l, t)),
-        8 => from_above(above, row, |tl, t, _| average(tl, t)),
-        9 => from_above(above, row, |_, t, tr| average(t, tr)),
-        10 => serial(above, row, |l, tl, t, tr| {
-            average(average(l, tl), average(t, tr))
-        }),
-        11 => serial(above, row, select),
-        12 => serial(above, row, |l, tl, t, _| {
-            std::array::from_fn(|c| {
-                (i16::from(l[c]) + i16::from(t[c]) - i16::from(tl[c])).clamp(0, 255) as u8
-            })
-        }),
-        13 => serial(above, row, |l, tl, t, _| {
-            let mean = average(l, t);
-            std::array::from_fn(|c| {
-                let mean = i16::from(mean[c]);
-                (mean + (mean - i16::from(tl[c])) / 2).clamp(0, 255) as u8
-            })
-        }),
-        // 14 and 15 are not in the specification; libwebp reads them as 0.
-        _ => from_above(above, row, |_, _, _| [0, 0, 0, 255]),
-    }
-}
-
-fn left(_: &[Pixel], row: &mut [Pixel]) {
-    let mut l = row[0];
-    for pixel in &mut row[1..] {
-        l = add(*pixel, l);
-        *pixel = l;
-    }
-}
-
-/// Predictions that do not use the pixel on the left.
-#[inline(always)]
-fn from_above(above: &[Pixel], row: &mut [Pixel], f: impl Fn(Pixel, Pixel, Pixel) -> Pixel) {
-    let row = &mut row[1..];
-    let count = row.len();
-    let (tl, t, tr) = (&above[..count], &above[1..=count], &above[2..count + 2]);
-    for (((pixel, &tl), &t), &tr) in row.iter_mut().zip(tl).zip(t).zip(tr) {
-        *pixel = add(*pixel, f(tl, t, tr));
-    }
-}
-
-/// Predictions that need the pixel on the left, called with left, top left, top, top right.
-#[inline(always)]
-fn serial(above: &[Pixel], row: &mut [Pixel], f: impl Fn(Pixel, Pixel, Pixel, Pixel) -> Pixel) {
-    let mut l = row[0];
-    for (pixel, above) in row[1..].iter_mut().zip(above.windows(3)) {
-        l = add(*pixel, f(l, above[0], above[1], above[2]));
-        *pixel = l;
-    }
-}
-
-#[inline(always)]
-fn select(l: Pixel, tl: Pixel, t: Pixel, _: Pixel) -> Pixel {
-    // Distance of `l + t - tl` to l, then to t.
-    let to_left: u32 = (0..4).map(|c| u32::from(t[c].abs_diff(tl[c]))).sum();
-    let to_top: u32 = (0..4).map(|c| u32::from(l[c].abs_diff(tl[c]))).sum();
-    if to_left < to_top { l } else { t }
+    std::array::from_fn(|i| a[i].wrapping_add(b[i]))
 }
 
 /// A colour indexing transform.
