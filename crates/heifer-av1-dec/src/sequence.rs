@@ -192,7 +192,12 @@ impl SequenceHeader {
         let max_frame_height = r.f(u32::from(frame_height_bits))? + 1;
         let frame_id_numbers_present = !reduced_still_picture_header && r.flag()?;
         let (delta_frame_id_length, additional_frame_id_length) = if frame_id_numbers_present {
-            (r.f(4)? as u8 + 2, r.f(3)? as u8 + 1)
+            let delta = r.f(4)? as u8 + 2;
+            let additional = r.f(3)? as u8 + 1;
+            if delta + additional > 16 {
+                return Err(Error::Invalid("frame id length exceeds 16"));
+            }
+            (delta, additional)
         } else {
             (0, 0)
         };
