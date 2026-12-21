@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use transform::{Cross, SKIP, TileMap};
 
 /// Largest width and height of an image.
-const MAX_SIZE: u32 = (1 << 14) - 1;
+pub(crate) const MAX_SIZE: u32 = (1 << 14) - 1;
 
 /// Encodes an RGBA image as the payload of a `VP8L` chunk. All four channels are kept exactly, even
 /// colours under a zero alpha.
