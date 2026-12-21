@@ -2732,11 +2732,17 @@ impl<'a> Encoder<'a> {
         self.restore(x0, y0, size, &start);
         self.recycle(start);
         self.split_cu_flag(x0, y0, depth, true);
-        let d_split: f64 = children
-            .iter()
-            .map(|&(dx, dy)| self.quadtree(x0 + dx, y0 + dy, log2_size - 1, depth + 1))
-            .sum();
-        let j_split = d_split + outer_lambda * (self.log.bit_count() - start_bits);
+        let mut d_split = 0.0;
+        let mut j_split = 0.0;
+        for &(dx, dy) in &children {
+            d_split += self.quadtree(x0 + dx, y0 + dy, log2_size - 1, depth + 1);
+            j_split = d_split + outer_lambda * (self.log.bit_count() - start_bits);
+            // The cost only grows with the next blocks: once above the whole block, the split
+            // has lost.
+            if j_whole <= j_split {
+                break;
+            }
+        }
         if j_whole <= j_split {
             self.restore(x0, y0, size, &whole);
             self.set_cu_qp_map(x0, y0, size, whole.last_qp_y as i8);
