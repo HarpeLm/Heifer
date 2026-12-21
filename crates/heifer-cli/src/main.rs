@@ -32,7 +32,7 @@ Usage:
   heifer info [--json] <files>...                show size and metadata
 
 The formats come from the file extensions: heic (or heif, heics), avif (or avis), png, jpg, webp,
-tiff, bmp, gif.
+tiff, bmp, gif. A folder gives its HEIC, AVIF and WebP files.
 EXIF and ICC profiles are kept, and photos are written upright.
 
 Options:
@@ -53,9 +53,10 @@ Options:
                               out.gif or out.apng gives one animated file
                               A .heics or .avis output writes an animated GIF, APNG, sequence or
                               multiple input images as an image sequence
-      --frame <index>         extract a single 0-based frame from a .heics/.avis sequence
+      --frame <index>         extract a single 0-based frame from a .heics/.avis sequence or an
+                              animated WebP
       --region <x,y,w,h>      decode only a rectangular region (ROI) from HEIF/AVIF grids
-      --color-space <space>   output color space for HEIC/AVIF decode: srgb or display-p3
+      --color-space <space>   output color space for HEIC/AVIF/WebP decode: srgb or display-p3
       --tone-map <curve>      HDR tone mapping curve: soft, reinhard, aces or hable
       --strip-gps             remove GPS EXIF tags (losslessly in `remux`, or when converting)
       --strip-exif            remove all EXIF metadata
@@ -77,6 +78,7 @@ Examples:
   heifer photos --to jpg -o converted
   heifer burst.heics frames.png --frames
   heifer burst.heics burst.gif --frames
+  heifer animation.webp animation.heics
   heifer frame_*.png burst.heics --fps 30 --speed fast
   heifer animation.gif animation.heics -q 70 --b-frames 3
   heifer screenshot.png screenshot.heic -q 70
@@ -329,7 +331,8 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
         }
         return Ok(None);
     }
-    args.inputs = expand_inputs(positional, args.to.is_some() && !args.info && !args.remux)?;
+    let folder_to = args.to.as_deref().filter(|_| !args.info && !args.remux);
+    args.inputs = expand_inputs(positional, folder_to)?;
     if args.inputs.len() > 1
         && let Some(out) = &args.output
         && (args.remux || args.frames || !is_sequence_output(out))
@@ -342,11 +345,12 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     Ok(Some(args))
 }
 
-// Only expand the last component; the parent is always a literal directory.
-fn expand_inputs(inputs: Vec<PathBuf>, allow_folder: bool) -> Result<Vec<PathBuf>, String> {
+// Only expand the last component; the parent is always a literal directory. Folders are accepted
+// when converting to the format `folder_to`.
+fn expand_inputs(inputs: Vec<PathBuf>, folder_to: Option<&str>) -> Result<Vec<PathBuf>, String> {
     let mut expanded = Vec::new();
     for path in inputs {
-        let folder = allow_folder && path.is_dir();
+        let folder = folder_to.is_some() && path.is_dir();
         let pattern = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -385,7 +389,12 @@ fn expand_inputs(inputs: Vec<PathBuf>, allow_folder: bool) -> Result<Vec<PathBuf
             };
             let matches = match pattern {
                 Some(p) => name.to_str().is_some_and(|name| matches_name(p, name)),
-                None => is_heif(&item) || is_avif(&item),
+                // Converting to WebP next to the inputs leaves outputs that are not inputs.
+                None => {
+                    is_heif(&item)
+                        || is_avif(&item)
+                        || (is_webp(&item) && folder_to != Some("webp"))
+                }
             };
             if matches && item.is_file() {
                 expanded.push(item);
@@ -531,7 +540,7 @@ fn is_sequence_output(path: &Path) -> bool {
     is_heics(path) || is_avis(path)
 }
 
-/// The frames of an animation (GIF, APNG, or a HEIF image sequence) and their durations in
+/// The frames of an animation (GIF, APNG, WebP, or a HEIF image sequence) and their durations in
 /// seconds, as 8-bit RGBA.
 fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
     use image::AnimationDecoder;
@@ -554,18 +563,42 @@ fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
                 .collect_frames()
         }
         _ if heifer::read_sequence(&bytes).ok().flatten().is_some() => {
-            heifer::image_crate::HeifSequenceDecoder::from_vec(bytes, &heifer::Options::default())
-                .map_err(|e| e.to_string())?
-                .into_frames()
-                .collect_frames()
+            heifer_frames(bytes)?.1.collect_frames()
         }
         _ => {
             return Err(
-                "not an animation: give an animated GIF, an APNG or a HEIF sequence".into(),
+                "not an animation: give an animated GIF or WebP, an APNG or a HEIF sequence".into(),
             );
         }
     };
     frames.map_err(|e| e.to_string())
+}
+
+/// The number of frames of a HEIF sequence or an animated WebP, and the frames, upright.
+fn heifer_frames(bytes: Vec<u8>) -> Result<(usize, image::Frames<'static>), String> {
+    use image::AnimationDecoder;
+    let orientation = webp_orientation(&bytes);
+    let decoder =
+        heifer::image_crate::HeifSequenceDecoder::from_vec(bytes, &heifer::Options::default())
+            .map_err(|e| e.to_string())?;
+    let count = decoder.len();
+    let frames = decoder.into_frames().map(move |frame| {
+        let frame = frame?;
+        let delay = frame.delay();
+        let mut image = DynamicImage::ImageRgba8(frame.into_buffer());
+        image.apply_orientation(orientation);
+        Ok(image::Frame::from_parts(image.into_rgba8(), 0, 0, delay))
+    });
+    Ok((count, image::Frames::new(Box::new(frames))))
+}
+
+/// The rotation that heifer leaves to its caller: the EXIF one of WebP files.
+fn webp_orientation(bytes: &[u8]) -> Orientation {
+    is_webp_data(bytes)
+        .then(|| heifer::read_metadata(bytes).ok()?.exif)
+        .flatten()
+        .and_then(|exif| Orientation::from_exif_chunk(&exif))
+        .unwrap_or(Orientation::NoTransforms)
 }
 
 /// Builds [`EncodeOptions`] from command-line flags.
@@ -716,6 +749,17 @@ fn is_avif(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
 }
 
+fn is_webp(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+}
+
+/// Whether the content of a file is WebP, whatever its name.
+fn is_webp_data(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+}
+
 fn is_heif(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -794,14 +838,16 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
         return Ok((img, icc, exif));
     }
 
-    if !heif_like {
-        if args.frame.is_some() || args.tone_map.is_some() || args.color_space.is_some() {
-            return Err(
-                "--frame, --tone-map and --color-space only apply to HEIC/HEICS/AVIF/AVIS inputs"
-                    .into(),
-            );
-        }
-        let (mut img, icc, mut exif) = read(input)?;
+    if !heif_like && args.tone_map.is_some() {
+        return Err("--tone-map only applies to HEIC/HEICS/AVIF/AVIS inputs".into());
+    }
+    if !heif_like && !is_webp(input) && (args.frame.is_some() || args.color_space.is_some()) {
+        return Err(
+            "--frame and --color-space only apply to HEIC/HEICS/AVIF/AVIS/WebP inputs".into(),
+        );
+    }
+    if !heif_like && args.frame.is_none() {
+        let (mut img, icc, mut exif) = read_in(input, args.color_space)?;
         if let Some(r) = args.region {
             img = img.crop_imm(r.x, r.y, r.width, r.height);
         }
@@ -832,7 +878,8 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
         let buffer =
             ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.to_rgba8())
                 .ok_or("frame of an unexpected size")?;
-        let img = DynamicImage::ImageRgba8(buffer);
+        let mut img = DynamicImage::ImageRgba8(buffer);
+        img.apply_orientation(webp_orientation(&bytes));
         let img = match args.region {
             Some(r) => img.crop_imm(r.x, r.y, r.width, r.height),
             None => img,
@@ -901,9 +948,20 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
 
 /// Decodes any supported file.
 fn read(input: &Path) -> Result<Decoded, String> {
+    read_in(input, None)
+}
+
+/// Like [`read`], in a colour space that is not the one of the file; only for WebP.
+fn read_in(input: &Path, color_space: Option<ColorSpace>) -> Result<Decoded, String> {
     let mut reader = ImageReader::open(input)
         .and_then(ImageReader::with_guessed_format)
         .map_err(|e| e.to_string())?;
+    if reader.format() == Some(ImageFormat::WebP) {
+        return read_webp(input, color_space);
+    }
+    if color_space.is_some() {
+        return Err("--color-space: the content of this file is not WebP".into());
+    }
     reader.no_limits();
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let icc = decoder.icc_profile().ok().flatten();
@@ -911,6 +969,34 @@ fn read(input: &Path) -> Result<Decoded, String> {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
+    // The pixels are upright now: no viewer must rotate them again.
+    if let Some(exif) = &mut exif {
+        let _ = Orientation::remove_from_exif_chunk(exif);
+    }
+    Ok((image, icc, exif))
+}
+
+/// Decodes a WebP file with heifer rather than `image`.
+fn read_webp(input: &Path, color_space: Option<ColorSpace>) -> Result<Decoded, String> {
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let options = Options::default();
+    let metadata = heifer::read_metadata(&bytes).map_err(|e| e.to_string())?;
+    let (decoded, icc) = match color_space {
+        None => (heifer::decode_rgba8(&bytes, &options), metadata.icc_profile),
+        Some(ColorSpace::Srgb) => (heifer::decode_srgb_rgba8(&bytes, &options), None),
+        Some(ColorSpace::DisplayP3) => (
+            heifer::decode_display_p3_rgba8(&bytes, &options),
+            Some(p3_profile::display_p3_profile()),
+        ),
+    };
+    let decoded = decoded.map_err(|e| e.to_string())?;
+    let has_alpha = decoded.has_alpha;
+    let mut image = image_u8_to_dynamic(decoded)?;
+    if !has_alpha {
+        image = DynamicImage::ImageRgb8(image.into_rgb8());
+    }
+    image.apply_orientation(webp_orientation(&bytes));
+    let mut exif = metadata.exif;
     // The pixels are upright now: no viewer must rotate them again.
     if let Some(exif) = &mut exif {
         let _ = Orientation::remove_from_exif_chunk(exif);
@@ -1079,10 +1165,10 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// The number of frames of the image sequence of a HEIF input, if it has one.
+/// The number of frames of the image sequence of a HEIF or WebP input, if it has one.
 fn sequence_frames(input: &Path) -> Option<usize> {
     let bytes = std::fs::read(input).ok()?;
-    if !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
+    if !bytes.get(4..8).is_some_and(|b| b == b"ftyp") && !is_webp_data(&bytes) {
         return None;
     }
     heifer::read_sequence(&bytes)
@@ -1130,6 +1216,7 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
     {
         return Err(format!("{} exists (use --force to overwrite)", p.display()));
     }
+    let orientation = webp_orientation(&bytes);
     let frames = heifer::decode_sequence(&bytes).map_err(|e| e.to_string())?;
     for (frame, path) in frames.zip(&paths) {
         let frame = frame.map_err(|e| e.to_string())?;
@@ -1137,6 +1224,7 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
             ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.to_rgba8())
                 .ok_or("frame of an unexpected size")?;
         let mut image = DynamicImage::ImageRgba8(buffer);
+        image.apply_orientation(orientation);
         if matches!(format, ImageFormat::Jpeg) {
             image = DynamicImage::ImageRgb8(image.to_rgb8());
         }
@@ -1418,12 +1506,31 @@ fn sequence_json(seq: &heifer::SequenceInfo) -> json::Value {
     json::Value::Object(fields)
 }
 
+/// The size of an image once upright, as it is converted.
+fn upright_size(image: &heifer::ImageInfo, bytes: &[u8]) -> (u32, u32) {
+    // EXIF orientations 5 to 8 swap the axes.
+    if webp_orientation(bytes).to_exif() >= 5 {
+        (image.height, image.width)
+    } else {
+        (image.width, image.height)
+    }
+}
+
+fn thumbnail_sizes(file: &heifer::HeifFile<'_>) -> Vec<(u32, u32)> {
+    let thumbnails = file.referencing_items(file.primary_id, b"thmb");
+    let sizes = thumbnails
+        .iter()
+        .filter_map(|&id| file.image_size(id).ok()?);
+    sizes.collect()
+}
+
 /// One JSON object for `heifer info --json`, with the same facts as [`info_lines`].
 fn file_json(input: &Path) -> Result<json::Value, String> {
     use json::Value;
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let path = input.display().to_string();
-    if !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
+    let webp = is_webp_data(&bytes);
+    if !webp && !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
         let (image, _, _) = read(input)?;
         return Ok(Value::object([
             ("file", Value::string(path)),
@@ -1435,7 +1542,8 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
 
     let sequence = heifer::read_sequence(&bytes).ok().flatten();
     let file = match heifer::HeifFile::parse(&bytes) {
-        Ok(file) => file,
+        Ok(file) => Some(file),
+        Err(_) if webp => None,
         Err(_) if sequence.is_some() => {
             let mut fields = vec![("file", Value::string(path))];
             if let Some(seq) = sequence {
@@ -1446,27 +1554,28 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
         Err(e) => return Err(e.to_string()),
     };
     let image = heifer::read_info(&bytes).map_err(|e| e.to_string())?;
-    let primary = file.item(file.primary_id).map_err(|e| e.to_string())?;
+    let (width, height) = upright_size(&image, &bytes);
     // A grid's item type is `grid`. The codec is the first tile (`hvc1`, `av01`, …), which is
     // what a script needs. A single image has no `grid` field.
-    let grid = file.grid(file.primary_id).ok();
-    let codec = if grid.is_some() {
-        file.referenced_items(file.primary_id, b"dimg")
-            .iter()
-            .find_map(|&id| file.item(id).ok())
-            .map(|tile| tile.item_type.to_string())
-            .unwrap_or_else(|| primary.item_type.to_string())
-    } else {
-        primary.item_type.to_string()
-    };
+    let grid = file.as_ref().and_then(|f| f.grid(f.primary_id).ok());
+    let tile = file.as_ref().filter(|_| grid.is_some()).and_then(|f| {
+        let tiles = f.referenced_items(f.primary_id, b"dimg");
+        tiles.iter().find_map(|&id| f.item(id).ok())
+    });
+    let codec = tile.map_or(image.item_type, |tile| tile.item_type);
     let mut fields = vec![
         ("file", Value::string(path)),
-        ("width", Value::from_u32(image.width)),
-        ("height", Value::from_u32(image.height)),
+        ("width", Value::from_u32(width)),
+        ("height", Value::from_u32(height)),
         ("bit_depth", Value::from_u32(u32::from(image.bit_depth))),
         ("alpha", Value::Bool(image.has_alpha)),
-        ("codec", Value::string(codec)),
+        ("codec", Value::string(codec.to_string().trim_end())),
     ];
+    if webp {
+        // As for the other formats that are not HEIF.
+        let color = if image.has_alpha { "Rgba8" } else { "Rgb8" };
+        fields.push(("color", Value::string(color)));
+    }
     if let Some(grid) = grid {
         fields.push((
             "grid",
@@ -1479,13 +1588,11 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
     fields.push(("bytes", Value::from_usize(bytes.len())));
 
     let mut thumbnails = Vec::new();
-    for thumb in file.referencing_items(file.primary_id, b"thmb") {
-        if let Ok(Some((width, height))) = file.image_size(thumb) {
-            thumbnails.push(Value::object([
-                ("width", Value::from_u32(width)),
-                ("height", Value::from_u32(height)),
-            ]));
-        }
+    for (width, height) in file.iter().flat_map(thumbnail_sizes) {
+        thumbnails.push(Value::object([
+            ("width", Value::from_u32(width)),
+            ("height", Value::from_u32(height)),
+        ]));
     }
     if !thumbnails.is_empty() {
         fields.push(("thumbnails", Value::Array(thumbnails)));
@@ -1553,7 +1660,7 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
         }
     }
 
-    if let Ok(regions) = heifer::item_regions(&file, file.primary_id) {
+    if let Ok(regions) = heifer::read_regions(&bytes) {
         let mut listed = Vec::new();
         for region in &regions {
             let names = region
@@ -1581,7 +1688,7 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
         }
     }
 
-    let iptc_block = heifer::item_iptc(&file, file.primary_id).ok().flatten();
+    let iptc_block = heifer::read_iptc(&bytes).ok().flatten();
     let has_iptc = iptc_block.is_some();
     if let Some(iptc) = iptc_block
         .as_deref()
@@ -1633,7 +1740,6 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
 
 /// `--frames` to a GIF or APNG output: one animated file, played in a loop.
 fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Result<(), String> {
-    use image::AnimationDecoder;
     if output.exists() && !args.force {
         return Err(format!(
             "{} exists (use --force to overwrite)",
@@ -1642,11 +1748,7 @@ fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Resu
     }
     let start = Instant::now();
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
-    let decoder =
-        heifer::image_crate::HeifSequenceDecoder::from_vec(bytes, &heifer::Options::default())
-            .map_err(|e| e.to_string())?;
-    let count = decoder.len();
-    let frames = decoder.into_frames();
+    let (count, frames) = heifer_frames(bytes)?;
     // Write to a temporary file first, so that a failure leaves no partial output.
     let partial = output.with_extension("partial");
     let file =
@@ -1720,7 +1822,8 @@ fn write_apng(
 fn info_lines(input: &Path) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let mut lines = vec![input.display().to_string()];
-    if !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
+    let webp = is_webp_data(&bytes);
+    if !webp && !bytes.get(4..8).is_some_and(|b| b == b"ftyp") {
         let (image, _, _) = read(input)?;
         lines.push(format!(
             "  {}×{}, {:?}",
@@ -1742,7 +1845,8 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
         )
     });
     let file = match heifer::HeifFile::parse(&bytes) {
-        Ok(file) => file,
+        Ok(file) => Some(file),
+        Err(_) if webp => None,
         // A sequence without a still image.
         Err(_) if sequence_line.is_some() => {
             lines.extend(sequence_line);
@@ -1751,23 +1855,21 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
         Err(e) => return Err(e.to_string()),
     };
     let image = heifer::read_info(&bytes).map_err(|e| e.to_string())?;
-    let primary = file.item(file.primary_id).map_err(|e| e.to_string())?;
-    let layout = match file.grid(file.primary_id) {
-        Ok(g) => format!("grid of {}×{} tiles", g.columns, g.rows),
-        Err(_) => format!("single `{}` image", primary.item_type),
+    let (width, height) = upright_size(&image, &bytes);
+    let layout = match file.as_ref().and_then(|f| f.grid(f.primary_id).ok()) {
+        Some(g) => format!("grid of {}×{} tiles", g.columns, g.rows),
+        None => format!("single `{}` image", image.item_type.to_string().trim_end()),
     };
     lines.push(format!(
         "  {}×{}, {}-bit{}, {layout}, {}",
-        image.width,
-        image.height,
+        width,
+        height,
         image.bit_depth,
         if image.has_alpha { ", alpha" } else { "" },
         human(bytes.len() as u64)
     ));
-    for thumb in file.referencing_items(file.primary_id, b"thmb") {
-        if let Ok(Some((w, h))) = file.image_size(thumb) {
-            lines.push(format!("  thumbnail {w}×{h}"));
-        }
+    for (w, h) in file.iter().flat_map(thumbnail_sizes) {
+        lines.push(format!("  thumbnail {w}×{h}"));
     }
     let meta = heifer::read_metadata(&bytes).map_err(|e| e.to_string())?;
     let exif = meta.exif_fields();
@@ -1828,7 +1930,7 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
             lines.push(format!("  {}", parts.join(" · ")));
         }
     }
-    if let Ok(regions) = heifer::item_regions(&file, file.primary_id) {
+    if let Ok(regions) = heifer::read_regions(&bytes) {
         for r in &regions {
             let names: Vec<&str> = r
                 .descriptions
@@ -1850,7 +1952,7 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
             ));
         }
     }
-    let iptc_block = heifer::item_iptc(&file, file.primary_id).ok().flatten();
+    let iptc_block = heifer::read_iptc(&bytes).ok().flatten();
     let has_iptc = iptc_block.is_some();
     if let Some(iptc) = iptc_block
         .as_deref()
@@ -2006,7 +2108,7 @@ mod tests {
         assert_eq!(parse_paths(&hidden_args).inputs, [hidden]);
         let missing = dir.join("*.tif");
         assert_eq!(
-            expand_inputs(vec![missing.clone()], true).unwrap_err(),
+            expand_inputs(vec![missing.clone()], Some("jpg")).unwrap_err(),
             format!("no file matches {}", missing.display())
         );
         assert!(
@@ -2017,7 +2119,7 @@ mod tests {
             let literal = dir.join("?.heic");
             std::fs::write(&literal, []).unwrap();
             assert_eq!(
-                expand_inputs(vec![literal.clone()], true).unwrap(),
+                expand_inputs(vec![literal.clone()], Some("jpg")).unwrap(),
                 [literal]
             );
         }
