@@ -131,8 +131,21 @@ pub(super) fn measured_costs(px: &[u32]) -> ChannelCosts {
             counts[channel * 256 + usize::from(v)] += 1;
         }
     }
-    let whole = super::entropy::log2(px.len() as f32 + 256.0);
-    std::array::from_fn(|i| (256.0 * (whole - super::entropy::log2(counts[i] as f32 + 1.0))) as u16)
+    costs_of_counts(&counts)
+}
+
+/// The model of values that occur this often.
+pub(super) fn costs_of_counts(counts: &[u32; 1024]) -> ChannelCosts {
+    let mut costs = [0; 1024];
+    for (counts, costs) in counts.chunks_exact(256).zip(costs.chunks_exact_mut(256)) {
+        let mut costs = costs.iter_mut();
+        super::entropy::symbol_bits(counts, 5.0, |bits| {
+            if let Some(cost) = costs.next() {
+                *cost = (bits * 256.0) as u16;
+            }
+        });
+    }
+    costs
 }
 
 #[inline]
@@ -165,11 +178,13 @@ impl<T: Clone> TileMap<T> {
 
 /// Chooses the predictor of each tile that makes the residuals cheapest under `costs`, which gives
 /// the model at a pixel position. `modes` lists the modes to try.
+#[expect(clippy::too_many_arguments, reason = "one caller")]
 pub(super) fn choose_predictors<'a>(
     px: &[u32],
     width: usize,
     bits: u32,
     modes: &[u8],
+    prices: &[[u32; 2]; MODES],
     costs: impl Fn(usize, usize) -> &'a ChannelCosts + Sync,
     cross: Option<&TileMap<Cross>>,
     workers: usize,
@@ -191,7 +206,7 @@ pub(super) fn choose_predictors<'a>(
             for &mode in modes {
                 // A change of mode costs a few bits in the image of modes.
                 let same = chosen.last() == Some(&mode);
-                let mut cost: u32 = if same { 256 } else { 4 * 256 };
+                let mut cost = prices[usize::from(mode)][usize::from(same)];
                 for y in ys.clone() {
                     let row = &mut buffer[..n];
                     residuals(px, width, y, x0, mode, row);
