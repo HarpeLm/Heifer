@@ -234,19 +234,15 @@ impl Residual<'_, '_> {
         let quantizer = &h.quantizers[segment];
         let mut luma_dc = [0; 16];
         let (luma_probs, first) = if has_second {
-            let mut second = [0; 16];
-            let context = above.second + left.second;
-            let end = tokens(
-                &mut self.r,
-                &h.probs[1],
-                context,
-                0,
-                quantizer.luma_dc,
-                &mut second,
-            );
-            above.second = u8::from(end > 0);
+            let probs = &h.probs[1];
+            let p = &probs[0][usize::from((above.second + left.second).min(2))];
+            self.r.refill();
+            let coded = self.r.bool_loaded(p[0]);
+            above.second = u8::from(coded);
             left.second = above.second;
-            if end > 0 {
+            if coded {
+                let mut second = [0; 16];
+                tokens(&mut self.r, probs, p, 0, quantizer.luma_dc, &mut second);
                 luma_dc = iwht(&second);
             }
             (&h.probs[0], 1)
@@ -284,12 +280,22 @@ impl Residual<'_, '_> {
         first: usize,
         quantizer: [i32; 2],
     ) -> u8 {
+        let p = &probs[first][usize::from(context.min(2))];
+        self.r.refill();
+        if !self.r.bool_loaded(p[0]) {
+            if dc != 0 {
+                self.coeffs[self.used] = dc;
+                self.dc_only |= 1 << i;
+                self.used += 1;
+            }
+            return 0;
+        }
         let Some(out) = self.coeffs[self.used..].first_chunk_mut::<16>() else {
             return 0;
         };
         *out = [0; 16];
         out[0] = dc;
-        let end = tokens(&mut self.r, probs, context, first, quantizer, out);
+        let end = tokens(&mut self.r, probs, p, first, quantizer, out);
         if end > 1 {
             self.full |= 1 << i;
             self.used += 16;
@@ -297,7 +303,7 @@ impl Residual<'_, '_> {
             self.dc_only |= 1 << i;
             self.used += 1;
         }
-        u8::from(end > first)
+        1
     }
 }
 
@@ -309,30 +315,23 @@ const LARGE_CATEGORIES: [(i32, &[u8]); 4] = [
     (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]),
 ];
 
-/// Reads the tokens of a block from position `first`, and writes the dequantized coefficients in
-/// raster order. Returns the position after the last token, `first` if there is none.
-#[inline]
-fn tokens(
-    reader: &mut BoolReader<'_>,
-    probs: &PositionProbs,
-    context: u8,
-    first: usize,
+/// Reads the tokens of a block from position `n`, and writes the dequantized coefficients in raster
+/// order. The block is not empty: the caller has read the first bool of `p`, the probabilities of
+/// the first token. Returns the position after the last token.
+#[inline(always)]
+fn tokens<'p>(
+    r: &mut BoolReader<'_>,
+    probs: &'p PositionProbs,
+    mut p: &'p [u8; 11],
+    mut n: usize,
     quantizer: [i32; 2],
     out: &mut [i16; 16],
 ) -> usize {
-    let mut r = *reader;
-    let mut p = &probs[first][usize::from(context.min(2))];
-    let mut n = first;
-    let end = loop {
-        r.refill();
-        if !r.bool_loaded(p[0]) {
-            break n;
-        }
+    loop {
         // No end of block after a zero.
         while !r.bool_loaded(p[1]) {
             n += 1;
             if n >= 16 {
-                *reader = r;
                 return 16;
             }
             p = &probs[n][0];
@@ -343,21 +342,23 @@ fn tokens(
             p = &next[1];
             1
         } else {
-            let value = large_value(&mut r, p);
+            let value = large_value(r, p);
             p = &next[2];
             value
         };
-        // `p[0]`, `p[1]` and `p[2]` came from the same refill.
+        // This is at most the fourth bool since a refill.
         let value = r.signed_loaded(value) * quantizer[usize::from(n > 0)];
         // A corrupt stream can overflow: like libwebp, keep the low bits.
         out[usize::from(ZIGZAG[n])] = value as i16;
         n += 1;
         if n == 16 {
-            break 16;
+            return 16;
         }
-    };
-    *reader = r;
-    end
+        r.refill();
+        if !r.bool_loaded(p[0]) {
+            return n;
+        }
+    }
 }
 
 /// Reads the rest of a token that is at least 2, and leaves enough bits for its sign.
