@@ -215,7 +215,8 @@ fn parse_quantizers(r: &mut BoolReader<'_>, segments: &Segments) -> [Quantizer; 
 }
 
 /// Splits the data after the first partition into `count` token partitions (§9.5). Sizes that go
-/// past the end are cut: reading then fails only if the missing data is needed.
+/// past the end are cut: reading then fails only if the missing data is needed. Like libwebp, this
+/// refuses a stream cut before its last partition, even if no macroblock uses it.
 fn split_partitions(data: &[u8], count: usize) -> Result<Vec<BoolReader<'_>>, Error> {
     let (sizes, mut rest) = data
         .split_at_checked(3 * (count - 1))
@@ -226,6 +227,9 @@ fn split_partitions(data: &[u8], count: usize) -> Result<Vec<BoolReader<'_>>, Er
         let (partition, after) = rest.split_at(size.min(rest.len()));
         partitions.push(BoolReader::new(partition));
         rest = after;
+    }
+    if rest.is_empty() {
+        return Err(Error::UnexpectedEof);
     }
     partitions.push(BoolReader::new(rest));
     Ok(partitions)
