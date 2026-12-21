@@ -1,18 +1,35 @@
 # Changelog
 
-## Unreleased
+## 1.8.0 — 2026-12-21
+
+Timings are on an Apple M5 (4 performance + 6 efficiency cores), against heifer 1.7.0 on the same machine; details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 **Performance**
 
+- **HEIC encoding on every core (`heifer-hevc-enc`, `heifer`)**: still pictures are coded with wavefront parallel processing: each thread codes a row of CTUs, two CTUs behind the row above. The output is byte-identical for any thread count, and the code stays free of `unsafe`. HEIC tiles share the cores left by the other tiles. Default encode of a 12 MP photo: `810 ms` → `678 ms` per file; `photo.png`: `332 ms` → `232 ms`. On small images that now fit one tile, all-core encoding is slower (`graphics.png`: `66 ms` → `82 ms`).
+- **HEIC encoding on one thread (`heifer-hevc-enc`)**: bit estimates and context updates come from one table, `rdoq` stops at the last level, `Medium` tries 4×4 prediction blocks only when they may win and narrows its intra mode pre-selection, and a split stops once it costs more than the whole block (12 MP photo: `3748 ms` → `2533 ms`; `photo.png`: `994 ms` → `716 ms`).
+- **HEVC decoding (`heifer-hevc-dec`)**: faster CABAC refill and bypass decoding, packed residual contexts, and constant scan tables (13 HEIC files: `490 ms` → `475 ms` on one thread, `116 ms` → `110 ms` on ten).
+- **AV1 decoding (`heifer-av1-dec`)**: tile decoding overlaps band merge, deblocking and CDEF (#44); deblocking and CDEF run on 16 lanes and skip constant lines; inverse transforms only touch the columns that hold coefficients, with 16-bit columns for 8- and 10-bit pictures; coefficient CDFs are packed; intra tiles are painted on a spare thread. Raw decode of the reference AVIFs: 12 MP photo `33 ms` → `14 ms` (dav1d: `21 ms`), `photo` `8 ms` → `4 ms`, `graphics` `3 ms` → `2 ms`.
+- **AVIF encoding (`heifer-av1-enc`)**: packed CDFs and precomputed quantization-matrix reciprocals (`photo.png`, `Medium`: `169 ms` → `158 ms`).
 - **Grid previews (`heifer`)**: output indices are computed once per tile row and column instead of once per pixel (x86-64, `decode_preview_rgba8` on three 12 MP photos fitted to 2560×1360: `97 ms` → `60 ms`, `94 ms` → `72 ms` and `97 ms` → `75 ms`).
+
+**Quality**
+
+- **HEIC encoder (`heifer-hevc-enc`)**: 1024×1024 grid tiles instead of 512×512, adaptive quantization per 32×32 block, chroma QP offset −2, a retuned intra lambda, and SAO decided with the slice's lambda. Against x265 (BD-rate on YUV, negative: heifer smaller): `medium` PSNR `−4.6 %` → `−2.0 %`, SSIM `+3.2 %` → `−7.5 %`; `slow` PSNR `−2.3 %` → `+0.3 %`, SSIM `+2.2 %` → `−8.6 %`. Against libheif at equal SSIM, its files were `12.9 %` smaller than heifer's and are now `8.7 %` smaller.
+- **AVIF encoder (`heifer-av1-enc`)**: trellis RDOQ and perceptual quantization matrices at low and medium bitrates.
 
 **Added**
 
+- **Encoder threads (`heifer-hevc-enc`)**: `EncoderConfig::threads` and `EncoderConfig::with_threads` set how many threads code the rows of a still picture.
+- **Filter state import (`heifer-hevc-dec`)**: `Reconstructor::import_filter_state` copies a saved deblocking state into a reconstructor.
 - **CLI (`heifer info --json`, #40)**: `heifer info --json` prints one JSON array, one object per file, with the same facts as the text summary: size, codec, tile grid (`columns` and `rows`, omitted for a single image), thumbnails, auxiliary images (including depth metadata and gain-map headroom), camera, regions, IPTC and which metadata blocks are present. A colour profile is named `ICC`.
 - **CLI batch conversion (#51)**: quoted `*` and `?` input patterns expand even when the shell does not expand them. With `--to`, a folder converts its HEIC/HEIF and AVIF files without descending into subfolders. Expansion skips dot-prefixed names unless the pattern starts with a dot.
 
 **Fixed**
 
+- **AV1 decoder panic (`heifer-av1-dec`)**: a frame with several tiles and planes narrower than 16 samples panicked in the deblocking filter of horizontal edges. Such files now decode. Update if you decode untrusted AVIF files.
+- **AVIF encoder panic (`heifer-av1-enc`)**: the chroma mode search indexed chroma transform sizes in luma units and panicked on 12 MP pictures with more than one tile row.
+- **AVIF `Slow` sequences (`heifer-av1-enc`)**: loop restoration units start 8 luma rows up, as decoders expect; before, later frames were predicted from a slightly wrong reference.
 - **CLI colour space (#50)**: `--color-space display-p3` output (including `--tone-map` and `--region`) now embeds a Display P3 ICC profile in PNG, JPEG, WebP and other formats that carry one. Before, the pixels were Display P3 but untagged, so viewers showed them as sRGB with duller colours.
 - **ICC / colour conversion (`heifer`, #37)**: `decode_srgb*` now converts images whose `nclx` colour primaries are 7 (SMPTE ST 240) like primaries 6 (SMPTE 170M), which share its chromaticities in H.273 Table 2, instead of failing with `Unsupported("colour primaries 7")`.
 - **ICC / colour conversion (`heifer`, #39)**: `decode_srgb*` now converts images whose `nclx` transfer characteristics are 7 (SMPTE ST 240) with the ST 240 curve from H.273 Table 3, instead of failing with `Unsupported("transfer characteristics 7")`.
