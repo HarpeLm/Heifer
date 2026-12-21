@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Changed**
+
+- **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
+- **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
+
 ## 1.9.0 — 2026-12-21
 
 Timings are on an Apple M5 (4 performance + 6 efficiency cores), against heifer 1.8.0 on the same machine; details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
