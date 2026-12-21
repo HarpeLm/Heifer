@@ -1,6 +1,6 @@
 //! Length-limited prefix codes and their headers (RFC 9649 §3.7.2).
 
-use super::bits::BitWriter;
+use super::bits::{BitWriter, Bits};
 
 /// Longest code for the symbols of an image.
 const MAX_LENGTH: usize = 15;
@@ -112,7 +112,7 @@ pub(super) struct Code {
 
 impl Code {
     #[inline]
-    pub(super) fn put(&self, w: &mut BitWriter, symbol: usize) {
+    pub(super) fn put(&self, w: &mut Bits, symbol: usize) {
         let (bits, len) = self.symbols[symbol];
         w.put(u32::from(bits), u32::from(len));
     }
@@ -216,8 +216,10 @@ fn write_lengths(w: &mut BitWriter, lengths: &[u8]) {
         w.put(0, 1);
     }
     for &(s, extra, bits) in &tokens {
-        code.put(w, usize::from(s));
-        w.put(u32::from(extra), u32::from(bits));
+        let mut token = Bits::default();
+        code.put(&mut token, usize::from(s));
+        token.put(u32::from(extra), u32::from(bits));
+        w.put_all(token);
     }
 }
 
