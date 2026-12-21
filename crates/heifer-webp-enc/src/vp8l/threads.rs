@@ -3,17 +3,21 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Threads to use by default.
-pub(super) fn available() -> usize {
+/// The number of threads that a setting of `threads` means: `0` is one per core, WASM has one.
+pub(crate) fn effective(threads: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
-        1
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads == 0 {
+        available
     } else {
-        std::thread::available_parallelism().map_or(1, usize::from)
+        threads.min(available)
     }
 }
 
 /// `f(0)`, `f(1)`... `f(count - 1)`, computed by up to `workers` threads.
-pub(super) fn map<T: Send>(count: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn map<T: Send>(count: usize, workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if workers <= 1 || count <= 1 {
         return (0..count).map(f).collect();
     }
