@@ -40,7 +40,7 @@ fn config<'a>(
         .with_lossless(options.format == EncodeFormat::Lossless)
         .with_quality(f32::from(options.quality.min(100)))
         .with_speed(match options.speed {
-            EncodeSpeed::Fast => SpeedPreset::Fast,
+            EncodeSpeed::Fast | EncodeSpeed::Fastest => SpeedPreset::Fast,
             EncodeSpeed::Medium => SpeedPreset::Medium,
             EncodeSpeed::Thorough => SpeedPreset::Thorough,
             EncodeSpeed::Slow => SpeedPreset::Slow,
