@@ -18,6 +18,7 @@ use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
 use lz77::{Chains, Search, Token};
 use std::borrow::Cow;
+use std::sync::Mutex;
 use transform::{Cross, SKIP, TileMap};
 
 /// Largest width and height of an image.
@@ -394,7 +395,7 @@ fn encode_stream(
             w.append(&encode(px.into(), best.family, &settings(best), workers));
             return;
         }
-        let results = threads::map(trials.len(), together, |i| {
+        let result = smallest(trials.len(), together, |i| {
             let settings = settings(trials[i]);
             encode(
                 (&px).into(),
@@ -403,8 +404,8 @@ fn encode_stream(
                 workers.div_ceil(together),
             )
         });
-        if let Some(smallest) = results.iter().min_by_key(|r| r.bits()) {
-            w.append(smallest);
+        if let Some((_, smallest)) = result {
+            w.append(&smallest);
         }
         return;
     }
@@ -438,7 +439,7 @@ fn encode_stream(
         }
     }
     let together = together(workers, px.len());
-    let results = threads::map(trials.len(), together, |i| {
+    let result = smallest(trials.len(), together, |i| {
         encode(
             (&px).into(),
             trials[i].0,
@@ -446,10 +447,10 @@ fn encode_stream(
             workers.div_ceil(together),
         )
     });
-    let Some((quick, &(family, settings))) = results.iter().zip(&trials).min_by_key(|r| r.0.bits())
-    else {
+    let Some((i, quick)) = result else {
         return;
     };
+    let (family, settings) = trials[i];
     let slow = encode(
         (&px).into(),
         family,
@@ -464,8 +465,28 @@ fn encode_stream(
     w.append(if slow.bits() < quick.bits() {
         &slow
     } else {
-        quick
+        &quick
     });
+}
+
+/// The smallest of `count` results, the first of equals, and its number. Keeps no other.
+fn smallest(
+    count: usize,
+    workers: usize,
+    encode: impl Fn(usize) -> BitWriter + Sync,
+) -> Option<(usize, BitWriter)> {
+    let best = Mutex::new(None::<(usize, BitWriter)>);
+    threads::map(count, workers, |i| {
+        let new = encode(i);
+        let mut best = best.lock().unwrap_or_else(|e| e.into_inner());
+        if best
+            .as_ref()
+            .is_none_or(|(j, old)| (new.bits(), i) < (old.bits(), *j))
+        {
+            *best = Some((i, new));
+        }
+    });
+    best.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Trials to run at the same time: each takes several times the memory of the image.
