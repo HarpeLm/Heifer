@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::Pixels;
-use super::wash::{blend, blend_line};
+use super::wash::{blend, blend_alpha, blend_line};
 
 /// Side of the blocks of lossy animations that are coded again or not.
 pub(super) const BLOCK: usize = 8;
@@ -334,6 +334,18 @@ impl Canvas {
         changed
     }
 
+    /// Whether blending a frame gives the alpha of `source` to all the pixels of its area.
+    pub(super) fn blends_to(&self, source: &[u8], area: Area, rgba: &[u8], width: usize) -> bool {
+        let mut lines = area.rows(width).zip(rgba.chunks_exact(area.width() * 4));
+        lines.all(|(row, line)| {
+            let old = self.coded[row.clone()].chunks_exact(4);
+            let mut pixels = old
+                .zip(source[row].chunks_exact(4))
+                .zip(line.chunks_exact(4));
+            pixels.all(|((old, source), new)| blend_alpha(old[3], new[3]) == source[3])
+        })
+    }
+
     /// Counts the washes of the blocks that a frame covers.
     fn count_washes(&mut self, area: Area, way: &Pixels) {
         for (count, &block) in self.washes.iter_mut().zip(&self.blocks) {
@@ -361,8 +373,8 @@ impl Canvas {
         }
     }
 
-    /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`. Pixels that it
-    /// blends are over opaque ones.
+    /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`. Translucent pixels
+    /// are blended over opaque ones only: see [`Canvas::blends_to`].
     pub(super) fn draw(&mut self, area: Area, width: usize, way: &Pixels, colours: &[u8]) {
         self.count_washes(area, way);
         let line = area.width() * 4;
@@ -378,6 +390,8 @@ impl Canvas {
                         coded[i] = blend(coded[i], source[i], source[3]);
                         shown[i] = blend(shown[i], colour[i], source[3]);
                     }
+                    coded[3] = blend_alpha(coded[3], source[3]);
+                    shown[3] = coded[3];
                 } else if source[3] != 0 {
                     coded.copy_from_slice(source);
                     shown[..3].copy_from_slice(&colour[..3]);
