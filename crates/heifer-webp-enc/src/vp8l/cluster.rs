@@ -303,10 +303,15 @@ fn zero_run(zeros: u32, of_lengths: &mut [u32; 19]) -> i32 {
 
 /// Estimated bits of everything coded with these counts, extra bits aside.
 pub(super) fn total_bits(counts: &[u32], layout: Layout) -> f32 {
+    scaled_bits(counts, layout, 1.0)
+}
+
+/// Same, when the counts are of a sample of the pixels, `scale` times fewer.
+pub(super) fn scaled_bits(counts: &[u32], layout: Layout, scale: f32) -> f32 {
     layout
         .alphabets()
         .into_iter()
-        .map(|r| coded_bits(&counts[r.clone()]) + header_bits(&counts[r]))
+        .map(|r| scale * coded_bits(&counts[r.clone()]) + header_bits(&counts[r]))
         .sum()
 }
 
