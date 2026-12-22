@@ -265,7 +265,7 @@ fn faint_pictures_keep_their_details() {
         let [size, faint_size] =
             [&opaque, &faint].map(|rgba| encode(128, 128, rgba, &config).unwrap().len());
         assert!(
-            faint_size < size && faint_size * 8 > size,
+            faint_size < size && faint_size * 4 > size,
             "{speed:?}: {faint_size} {size}"
         );
     }
