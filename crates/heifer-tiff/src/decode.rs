@@ -1,51 +1,81 @@
-//! TIFF tag interpretation and pixel decoding.
+//! Tag interpretation and pixel decoding.
+//!
+//! A band is a strip, or a row of tiles. Bands are independent, so threads share them, and each
+//! one writes its rows straight into the image.
 
-use heifer_core::Image;
+use heifer_core::{Image, Sample};
 
 use crate::Options;
-use crate::compression::decompress;
+use crate::compression::{Context, decompress};
 use crate::error::Error;
-use crate::ifd::{Endian, Ifd, IfdEntry, Tiff, read_u16, write_u16};
+use crate::ifd::{Endian, Ifd, Tiff};
+use crate::jpeg;
+use crate::parallel;
+use crate::samples::{Raw, SampleData, Samples};
 use crate::tags::{Compression, Orientation, Photometric, tag};
 
-/// The layout of a decoded page, parsed from its IFD.
+/// The layout of a page, parsed from its IFD.
 pub(crate) struct Layout {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) bits: u8,
+    /// Bits per sample in the file, and of the image made from it.
+    bits: u8,
     pub(crate) output_bits: u8,
-    pub(crate) spp: u8,
+    pub(crate) float: bool,
+    pub(crate) samples_per_pixel: u8,
+    pub(crate) alpha: Option<Alpha>,
     pub(crate) compression: Compression,
     pub(crate) photometric: Photometric,
     pub(crate) orientation: Orientation,
-    pub(crate) predictor: u16,
-    pub(crate) planar: u16,
-    pub(crate) fill_order: u16,
-    pub(crate) has_alpha: bool,
-    pub(crate) colour_channels: usize,
-    pub(crate) color_map: Option<Vec<u16>>,
-    pub(crate) data: DataLayout,
+    predictor: u16,
+    planar: bool,
+    reversed: bool,
+    two_dimensional: bool,
+    palette: Vec<[u8; 3]>,
+    ycbcr: YCbCr,
+    jpeg_tables: jpeg::Tables,
+    /// The JPEG decoder converts YCbCr to RGB itself.
+    jpeg_rgb: bool,
+    tiled: bool,
+    /// Size of a tile, or of a strip.
+    chunk_width: usize,
+    chunk_height: usize,
+    offsets: Vec<u64>,
+    byte_counts: Vec<u64>,
 }
 
-pub(crate) enum DataLayout {
-    Strips {
-        rows_per_strip: u32,
-        offsets: Vec<u64>,
-        byte_counts: Vec<u64>,
-    },
-    Tiles {
-        width: u32,
-        length: u32,
-        offsets: Vec<u64>,
-        byte_counts: Vec<u64>,
-    },
+/// The alpha sample of each pixel.
+#[derive(Clone, Copy)]
+pub(crate) struct Alpha {
+    index: usize,
+    /// The colours are already multiplied by it.
+    associated: bool,
 }
 
-pub(crate) fn decode(data: &[u8], options: &Options) -> Result<Image, Error> {
+struct YCbCr {
+    /// Luma samples per chroma sample in each direction, in data that is not JPEG.
+    subsampling: (usize, usize),
+    /// Matrix and range, if they are not those of JPEG.
+    custom: Option<YCbCrMatrix>,
+}
+
+struct YCbCrMatrix {
+    /// Shares of red, green and blue in luma.
+    luma: [f32; 3],
+    /// Black and white of Y, Cb and Cr.
+    reference: [f32; 6],
+}
+
+pub(crate) fn decode<S: Sample>(data: &[u8], options: &Options) -> Result<Image<S>, Error> {
     let tiff = Tiff::parse(data)?;
     let ifd = tiff.ifd(tiff.first_ifd)?;
-    let layout = parse_layout(&tiff, &ifd, options)?;
-    decode_layout(&tiff, &layout)
+    parse_layout(&tiff, &ifd, options)?.image(&tiff, options)
+}
+
+pub(crate) fn decode_samples(data: &[u8], options: &Options) -> Result<Samples, Error> {
+    let tiff = Tiff::parse(data)?;
+    let ifd = tiff.ifd(tiff.first_ifd)?;
+    parse_layout(&tiff, &ifd, options)?.samples(&tiff, options)
 }
 
 pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result<Image, Error> {
@@ -72,8 +102,7 @@ pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result
         return Err(Error::Corrupt("IFD cycle"));
     }
     let ifd = tiff.ifd(offset)?;
-    let layout = parse_layout(&tiff, &ifd, options)?;
-    decode_layout(&tiff, &layout)
+    parse_layout(&tiff, &ifd, options)?.image(&tiff, options)
 }
 
 pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, Error> {
@@ -89,15 +118,12 @@ pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, E
         seen.push(offset);
         let ifd = tiff.ifd(offset)?;
         let layout = parse_layout(&tiff, &ifd, options)?;
-        let pixels = u64::from(layout.width)
-            .checked_mul(u64::from(layout.height))
-            .ok_or(Error::Limits)?;
-        let bytes = pixels.checked_mul(8).ok_or(Error::Limits)?;
-        total_bytes = total_bytes.checked_add(bytes).ok_or(Error::Limits)?;
+        // `parse_layout` has checked that the size of one page does not overflow.
+        total_bytes = total_bytes.saturating_add(layout.pixels() as u64 * 8);
         if total_bytes > options.max_alloc {
             return Err(Error::Limits);
         }
-        images.push(decode_layout(&tiff, &layout)?);
+        images.push(layout.image(&tiff, options)?);
         offset = ifd.next;
     }
     Ok(images)
@@ -106,822 +132,1076 @@ pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, E
 pub(crate) fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd, options: &Options) -> Result<Layout, Error> {
     let data = tiff.data;
     let endian = tiff.endian;
+    let tags = Tags { tiff, ifd };
 
-    let width = required_u32(ifd, data, endian, tag::IMAGE_WIDTH, "ImageWidth")?;
-    let height = required_u32(ifd, data, endian, tag::IMAGE_LENGTH, "ImageLength")?;
+    let width = tags.required_u32(tag::IMAGE_WIDTH, "ImageWidth")?;
+    let height = tags.required_u32(tag::IMAGE_LENGTH, "ImageLength")?;
     if width == 0 || height == 0 {
         return Err(Error::InvalidTag("ImageWidth/ImageLength"));
     }
 
-    let spp =
-        optional_u16(ifd, data, endian, tag::SAMPLES_PER_PIXEL, "SamplesPerPixel")?.unwrap_or(1);
-    if !(1..=4).contains(&spp) {
-        return Err(Error::UnsupportedSamplesPerPixel(spp));
+    let samples = tags
+        .u16(tag::SAMPLES_PER_PIXEL, "SamplesPerPixel")?
+        .unwrap_or(1);
+    if !(1..=32).contains(&samples) {
+        return Err(Error::UnsupportedSamplesPerPixel(samples));
     }
-
-    let bits_values = if let Some(entry) = ifd.entry(tag::BITS_PER_SAMPLE) {
-        if entry.count != 1 && entry.count != u64::from(spp) {
-            return Err(Error::InvalidTag("BitsPerSample"));
-        }
-        entry.u16_values(data, endian, "BitsPerSample")?
-    } else {
-        vec![1]
-    };
-    let bits_value = *bits_values
-        .first()
-        .ok_or(Error::InvalidTag("BitsPerSample"))?;
-    if bits_values.iter().any(|&value| value != bits_value)
-        || (bits_values.len() != 1 && bits_values.len() != usize::from(spp))
+    let bits_value = tags
+        .same_for_every_sample(tag::BITS_PER_SAMPLE, "BitsPerSample", samples)?
+        .unwrap_or(1);
+    let float = match tags
+        .same_for_every_sample(tag::SAMPLE_FORMAT, "SampleFormat", samples)?
+        .unwrap_or(1)
     {
-        return Err(Error::InvalidTag("BitsPerSample"));
-    }
-    if !matches!(bits_value, 1 | 2 | 4 | 8 | 16) {
+        // 4 is "undefined": read as integers.
+        1 | 4 => false,
+        3 => true,
+        other => return Err(Error::UnsupportedSampleFormat(other)),
+    };
+    let supported = if float {
+        matches!(bits_value, 16 | 32 | 64)
+    } else {
+        matches!(bits_value, 1..=16 | 24 | 32 | 64)
+    };
+    if !supported {
         return Err(Error::UnsupportedBitsPerSample(bits_value));
     }
     let bits = bits_value as u8;
 
-    let photometric_value = required_u16(
-        ifd,
-        data,
-        endian,
-        tag::PHOTOMETRIC_INTERPRETATION,
-        "PhotometricInterpretation",
-    )?;
+    let photometric_value = tags
+        .u16(tag::PHOTOMETRIC_INTERPRETATION, "PhotometricInterpretation")?
+        .ok_or(Error::MissingTag("PhotometricInterpretation"))?;
     let photometric = Photometric::from_u16(photometric_value);
     let colour_channels = photometric
         .colour_channels()
         .ok_or(Error::UnsupportedPhotometric(photometric_value))?;
-    if usize::from(spp) < colour_channels {
-        return Err(Error::InvalidTag("SamplesPerPixel"));
+    let extra_channels = usize::from(samples)
+        .checked_sub(colour_channels)
+        .ok_or(Error::InvalidTag("SamplesPerPixel"))?;
+    if photometric == Photometric::TransparencyMask && samples != 1 {
+        return Err(Error::UnsupportedSamplesPerPixel(samples));
     }
-    if usize::from(spp) > colour_channels + 1 {
-        return Err(Error::UnsupportedSamplesPerPixel(spp));
-    }
-    let has_alpha = usize::from(spp) > colour_channels;
+    let alpha = tags.alpha(colour_channels, extra_channels)?;
 
-    let compression = Compression::from_u16(
-        optional_u16(ifd, data, endian, tag::COMPRESSION, "Compression")?.unwrap_or(1),
-    );
-    if let Compression::Other(value) = compression {
-        return Err(Error::UnsupportedCompression(value));
-    }
-
-    let planar = optional_u16(
-        ifd,
-        data,
-        endian,
-        tag::PLANAR_CONFIGURATION,
-        "PlanarConfiguration",
-    )?
-    .unwrap_or(1);
-    if planar != 1 && planar != 2 {
-        return Err(Error::UnsupportedPlanarConfiguration(planar));
-    }
-
-    let predictor = optional_u16(ifd, data, endian, tag::PREDICTOR, "Predictor")?.unwrap_or(1);
-    if predictor != 1 && predictor != 2 {
-        return Err(Error::UnsupportedPredictor(predictor));
-    }
-    if predictor == 2 && bits < 8 {
-        return Err(Error::InvalidTag("Predictor"));
-    }
-
-    let fill_order = optional_u16(ifd, data, endian, tag::FILL_ORDER, "FillOrder")?.unwrap_or(1);
-    if fill_order != 1 && fill_order != 2 {
-        return Err(Error::UnsupportedFillOrder(fill_order));
-    }
-
-    let sample_formats = if let Some(entry) = ifd.entry(tag::SAMPLE_FORMAT) {
-        if entry.count != 1 && entry.count != u64::from(spp) {
-            return Err(Error::InvalidTag("SampleFormat"));
-        }
-        entry.u16_values(data, endian, "SampleFormat")?
-    } else {
-        vec![1]
-    };
-    if sample_formats.iter().any(|&value| value != 1)
-        || (sample_formats.len() != 1 && sample_formats.len() != usize::from(spp))
+    let compression =
+        Compression::from_u16(tags.u16(tag::COMPRESSION, "Compression")?.unwrap_or(1));
+    let planar = match tags
+        .u16(tag::PLANAR_CONFIGURATION, "PlanarConfiguration")?
+        .unwrap_or(1)
     {
-        let value = sample_formats.first().copied().unwrap_or(1);
-        return Err(Error::UnsupportedSampleFormat(value));
-    }
-
-    if let Some(entry) = ifd.entry(tag::EXTRA_SAMPLES) {
-        if entry.count > u64::from(spp) {
-            return Err(Error::InvalidTag("ExtraSamples"));
-        }
-        let extra = entry.u16_values(data, endian, "ExtraSamples")?;
-        if extra.len() > usize::from(spp) - colour_channels {
-            return Err(Error::InvalidTag("ExtraSamples"));
-        }
-        if extra.iter().any(|&value| value > 2) {
-            return Err(Error::InvalidTag("ExtraSamples"));
-        }
-        let alpha = extra.iter().any(|&value| value == 1 || value == 2);
-        if alpha && !has_alpha {
-            return Err(Error::InvalidTag("ExtraSamples"));
-        }
-    }
-
-    if photometric == Photometric::Palette && bits > 8 {
-        return Err(Error::UnsupportedBitsPerSample(bits_value));
-    }
-    if photometric == Photometric::Cmyk && spp != 4 {
-        return Err(Error::UnsupportedSamplesPerPixel(spp));
-    }
-    if photometric == Photometric::YCbCr {
-        if bits != 8 {
+        1 => false,
+        // With one sample per pixel, both configurations are the same.
+        2 => samples > 1,
+        other => return Err(Error::UnsupportedPlanarConfiguration(other)),
+    };
+    let chunk_channels = if planar { 1 } else { usize::from(samples) };
+    match compression {
+        Compression::Other(value) => return Err(Error::UnsupportedCompression(value)),
+        Compression::CcittRle | Compression::Group3 | Compression::Group4
+            if bits != 1 || chunk_channels != 1 =>
+        {
             return Err(Error::UnsupportedBitsPerSample(bits_value));
         }
-        if spp != 3 {
-            return Err(Error::UnsupportedSamplesPerPixel(spp));
+        Compression::Jpeg if bits != 8 => {
+            return Err(Error::UnsupportedBitsPerSample(bits_value));
         }
-        let subsampling = match ifd.entry(tag::YCBCR_SUBSAMPLING) {
-            Some(entry) => {
-                if entry.count != 2 {
-                    return Err(Error::InvalidTag("YCbCrSubSampling"));
-                }
-                let values = entry.u16_values(data, endian, "YCbCrSubSampling")?;
-                match values.as_slice() {
-                    [horizontal, vertical] => [*horizontal, *vertical],
-                    _ => return Err(Error::InvalidTag("YCbCrSubSampling")),
-                }
-            }
-            None => [2, 2],
+        _ => {}
+    }
+
+    // Only LZW and Deflate have a predictor; other files may still carry the tag.
+    let predictor = match (
+        compression,
+        tags.u16(tag::PREDICTOR, "Predictor")?.unwrap_or(1),
+    ) {
+        (Compression::Lzw | Compression::Deflate, value) => value,
+        _ => 1,
+    };
+    match predictor {
+        1 => {}
+        2 if matches!(bits, 8 | 16 | 32 | 64) => {}
+        3 if float => {}
+        2 | 3 => return Err(Error::InvalidTag("Predictor")),
+        other => return Err(Error::UnsupportedPredictor(other)),
+    }
+
+    let reversed = match tags.u16(tag::FILL_ORDER, "FillOrder")?.unwrap_or(1) {
+        1 => false,
+        2 => true,
+        other => return Err(Error::UnsupportedFillOrder(other)),
+    };
+    let two_dimensional = compression == Compression::Group3
+        && tags.u32(tag::T4_OPTIONS, "T4Options")?.unwrap_or(0) & 1 != 0;
+    let jpeg_tables = match ifd.entry(tag::JPEG_TABLES) {
+        Some(entry) if compression == Compression::Jpeg => jpeg::Tables::parse(entry.bytes(data)?)?,
+        _ => jpeg::Tables::default(),
+    };
+
+    if matches!(photometric, Photometric::Palette | Photometric::YCbCr) {
+        let depths = if photometric == Photometric::YCbCr {
+            8..=8
+        } else {
+            1..=8
         };
-        if subsampling != [1, 1] {
+        if float || !depths.contains(&bits) {
+            return Err(Error::UnsupportedBitsPerSample(bits_value));
+        }
+    }
+    let palette = if photometric == Photometric::Palette {
+        tags.palette(1 << bits)?
+    } else {
+        Vec::new()
+    };
+    let mut ycbcr = YCbCr {
+        subsampling: (1, 1),
+        custom: None,
+    };
+    if photometric == Photometric::YCbCr {
+        ycbcr.custom = tags.ycbcr_matrix()?;
+        // JPEG streams have their own sampling factors.
+        if compression != Compression::Jpeg {
+            ycbcr.subsampling = tags.subsampling()?;
+        }
+        if ycbcr.subsampling != (1, 1) && (planar || samples != 3 || predictor != 1) {
+            let (horizontal, vertical) = ycbcr.subsampling;
             return Err(Error::UnsupportedSubSampling(
-                subsampling[0],
-                subsampling[1],
+                horizontal as u16,
+                vertical as u16,
             ));
         }
     }
-    if photometric == Photometric::TransparencyMask && spp != 1 {
-        return Err(Error::UnsupportedSamplesPerPixel(spp));
-    }
 
-    let color_map = if photometric == Photometric::Palette {
-        let entry = ifd
-            .entry(tag::COLOR_MAP)
-            .ok_or(Error::MissingTag("ColorMap"))?;
-        let entries = 1u64 << bits;
-        if entry.count != 3 * entries {
-            return Err(Error::InvalidTag("ColorMap"));
-        }
-        let values = entry.u16_values(data, endian, "ColorMap")?;
-        if values.len() < 3 * entries as usize {
-            return Err(Error::InvalidTag("ColorMap"));
-        }
-        Some(values)
-    } else {
-        None
-    };
+    let jpeg_rgb = compression == Compression::Jpeg
+        && photometric == Photometric::YCbCr
+        && ycbcr.custom.is_none()
+        && chunk_channels == 3;
 
-    let orientation = Orientation::from_u16(
-        optional_u16(ifd, data, endian, tag::ORIENTATION, "Orientation")?.unwrap_or(1),
-    );
-
+    let orientation =
+        Orientation::from_u16(tags.u16(tag::ORIENTATION, "Orientation")?.unwrap_or(1));
     let output_bits = match photometric {
-        Photometric::Palette | Photometric::YCbCr => 8,
-        _ => bits,
+        Photometric::Palette => 8,
+        _ if float => 16,
+        _ => bits.min(16),
     };
 
-    let pixels = u64::from(width)
-        .checked_mul(u64::from(height))
-        .ok_or(Error::Limits)?;
-    if pixels > options.max_pixels {
-        return Err(Error::Limits);
-    }
-    let plane_bytes = pixels
-        .checked_mul(u64::from(spp))
-        .and_then(|value| value.checked_mul(2))
-        .ok_or(Error::Limits)?;
-    let output_bytes = pixels.checked_mul(8).ok_or(Error::Limits)?;
-    if plane_bytes.checked_add(output_bytes).ok_or(Error::Limits)? > options.max_alloc {
-        return Err(Error::Limits);
-    }
-
-    let samples_per_pixel = if planar == 1 { usize::from(spp) } else { 1 };
-    let planes: u64 = if planar == 2 { u64::from(spp) } else { 1 };
-    let has_tiles = ifd.has(tag::TILE_OFFSETS)
-        || ifd.has(tag::TILE_WIDTH)
-        || ifd.has(tag::TILE_LENGTH)
-        || ifd.has(tag::TILE_BYTE_COUNTS);
-    let data_layout = if has_tiles {
-        let tile_width = required_u32(ifd, data, endian, tag::TILE_WIDTH, "TileWidth")?;
-        let tile_length = required_u32(ifd, data, endian, tag::TILE_LENGTH, "TileLength")?;
-        if tile_width == 0 || tile_length == 0 {
-            return Err(Error::InvalidTag("TileWidth/TileLength"));
-        }
-        let per_plane = u64::from(div_ceil(width, tile_width))
-            .checked_mul(u64::from(div_ceil(height, tile_length)))
-            .ok_or(Error::Limits)?;
-        let expected = per_plane.checked_mul(planes).ok_or(Error::Limits)?;
-        let expected_usize = usize::try_from(expected).map_err(|_| Error::Limits)?;
-        let tile_row_bytes = row_bytes(tile_width, samples_per_pixel, bits)?;
-        let tile_length_usize = usize::try_from(tile_length).map_err(|_| Error::Limits)?;
-        let tile_bytes = tile_row_bytes
-            .checked_mul(tile_length_usize)
-            .ok_or(Error::Limits)?;
-        if tile_bytes as u64 > options.max_alloc {
-            return Err(Error::Limits);
-        }
-        let offsets = exact_u64_values(
-            ifd,
-            data,
-            endian,
-            tag::TILE_OFFSETS,
-            "TileOffsets",
-            expected,
-        )?;
-        let byte_counts = exact_u64_values(
-            ifd,
-            data,
-            endian,
-            tag::TILE_BYTE_COUNTS,
-            "TileByteCounts",
-            expected,
-        )?;
-        validate_offsets(data, &offsets, &byte_counts, expected_usize)?;
-        DataLayout::Tiles {
-            width: tile_width,
-            length: tile_length,
-            offsets,
-            byte_counts,
-        }
+    let tiled = [
+        tag::TILE_OFFSETS,
+        tag::TILE_WIDTH,
+        tag::TILE_LENGTH,
+        tag::TILE_BYTE_COUNTS,
+    ]
+    .iter()
+    .any(|&tag| ifd.has(tag));
+    let (chunk_width, chunk_height) = if tiled {
+        (
+            tags.required_u32(tag::TILE_WIDTH, "TileWidth")?,
+            tags.required_u32(tag::TILE_LENGTH, "TileLength")?,
+        )
     } else {
-        let offsets_entry = ifd
-            .entry(tag::STRIP_OFFSETS)
-            .ok_or(Error::MissingTag("StripOffsets"))?;
-        let byte_counts_entry = ifd
-            .entry(tag::STRIP_BYTE_COUNTS)
-            .ok_or(Error::MissingTag("StripByteCounts"))?;
-        let rows_per_strip =
-            optional_u32(ifd, data, endian, tag::ROWS_PER_STRIP, "RowsPerStrip")?.unwrap_or(height);
-        if rows_per_strip == 0 {
-            return Err(Error::InvalidTag("RowsPerStrip"));
-        }
-        let per_plane = u64::from(div_ceil(height, rows_per_strip));
-        let expected = per_plane.checked_mul(planes).ok_or(Error::Limits)?;
-        let expected_usize = usize::try_from(expected).map_err(|_| Error::Limits)?;
-        if offsets_entry.count != expected || byte_counts_entry.count != expected {
-            return Err(Error::InvalidTag("StripOffsets/StripByteCounts"));
-        }
-        let offsets = offsets_entry.u64_values(data, endian, "StripOffsets")?;
-        let byte_counts = byte_counts_entry.u64_values(data, endian, "StripByteCounts")?;
-        validate_offsets(data, &offsets, &byte_counts, expected_usize)?;
-        DataLayout::Strips {
-            rows_per_strip,
-            offsets,
-            byte_counts,
-        }
+        let rows = tags.u32(tag::ROWS_PER_STRIP, "RowsPerStrip")?;
+        (width, rows.unwrap_or(height).min(height))
     };
+    if chunk_width == 0 || chunk_height == 0 {
+        return Err(Error::InvalidTag("size of the strips or tiles"));
+    }
+    let chunks = u64::from(width.div_ceil(chunk_width)) * u64::from(height.div_ceil(chunk_height));
+    let expected = chunks
+        .checked_mul(if planar { u64::from(samples) } else { 1 })
+        .ok_or(Error::Limits)?;
+    let locations = |offsets, counts, name| -> Result<_, Error> {
+        let values = |tag| {
+            let entry = ifd.entry(tag).ok_or(Error::MissingTag(name))?;
+            if entry.count != expected {
+                return Err(Error::InvalidTag(name));
+            }
+            entry.u64_values(data, endian, name)
+        };
+        Ok((values(offsets)?, values(counts)?))
+    };
+    let (offsets, byte_counts) = if tiled {
+        locations(
+            tag::TILE_OFFSETS,
+            tag::TILE_BYTE_COUNTS,
+            "TileOffsets/TileByteCounts",
+        )?
+    } else {
+        locations(
+            tag::STRIP_OFFSETS,
+            tag::STRIP_BYTE_COUNTS,
+            "StripOffsets/StripByteCounts",
+        )?
+    };
+    for (&offset, &count) in offsets.iter().zip(&byte_counts) {
+        if offset
+            .checked_add(count)
+            .is_none_or(|end| end > data.len() as u64)
+        {
+            return Err(Error::Corrupt("strip outside file"));
+        }
+    }
 
-    Ok(Layout {
+    let mut layout = Layout {
         width,
         height,
         bits,
         output_bits,
-        spp: u8::try_from(spp).map_err(|_| Error::Limits)?,
+        float,
+        samples_per_pixel: samples as u8,
+        alpha,
         compression,
         photometric,
         orientation,
         predictor,
         planar,
-        fill_order,
-        has_alpha,
-        colour_channels,
-        color_map,
-        data: data_layout,
-    })
+        reversed,
+        two_dimensional,
+        palette,
+        ycbcr,
+        jpeg_tables,
+        jpeg_rgb,
+        tiled,
+        chunk_width: usize::try_from(chunk_width).map_err(|_| Error::Limits)?,
+        chunk_height: usize::try_from(chunk_height).map_err(|_| Error::Limits)?,
+        offsets,
+        byte_counts,
+    };
+    if u64::from(width) * u64::from(height) > options.max_pixels
+        || layout
+            .output_bytes()
+            .checked_add(layout.band_bytes().ok_or(Error::Limits)?)
+            // Rust allocates no more than `isize::MAX` bytes at once, which matters on 32 bits.
+            .is_none_or(|bytes| bytes > options.max_alloc.min(isize::MAX as u64))
+    {
+        return Err(Error::Limits);
+    }
+    layout.split_uncompressed_strips()?;
+    Ok(layout)
 }
 
-fn decode_layout(tiff: &Tiff<'_>, layout: &Layout) -> Result<Image, Error> {
-    let width = usize::try_from(layout.width).map_err(|_| Error::Limits)?;
-    let height = usize::try_from(layout.height).map_err(|_| Error::Limits)?;
-    let pixels = width.checked_mul(height).ok_or(Error::Limits)?;
-    let spp = usize::from(layout.spp);
-    let mut planes: Vec<Vec<u16>> = Vec::with_capacity(spp);
-    for _ in 0..spp {
-        planes.push(vec![0u16; pixels]);
-    }
-    let samples_per_pixel = if layout.planar == 1 { spp } else { 1 };
+/// The tags of an IFD.
+struct Tags<'a> {
+    tiff: &'a Tiff<'a>,
+    ifd: &'a Ifd,
+}
 
-    match &layout.data {
-        DataLayout::Strips {
-            rows_per_strip,
-            offsets,
-            byte_counts,
-        } => {
-            let rows_per_strip_u32 = *rows_per_strip;
-            let rows_per_strip = usize::try_from(rows_per_strip_u32).map_err(|_| Error::Limits)?;
-            let per_plane = usize::try_from(div_ceil(layout.height, rows_per_strip_u32))
-                .map_err(|_| Error::Limits)?;
-            let total = per_plane
-                .checked_mul(if layout.planar == 2 { spp } else { 1 })
-                .ok_or(Error::Limits)?;
-            let row_bytes = row_bytes(layout.width, samples_per_pixel, layout.bits)?;
-            for strip in 0..total {
-                let (plane, strip_in_plane) = if layout.planar == 2 {
-                    (Some(strip / per_plane), strip % per_plane)
-                } else {
-                    (None, strip)
-                };
-                let y0 = strip_in_plane
-                    .checked_mul(rows_per_strip)
-                    .ok_or(Error::Corrupt("strip position"))?;
-                if y0 >= height {
-                    return Err(Error::Corrupt("strip position"));
-                }
-                let rows = (height - y0).min(rows_per_strip);
-                let expected = row_bytes.checked_mul(rows).ok_or(Error::Limits)?;
-                let mut raw = strip_data(
-                    tiff,
-                    offsets,
-                    byte_counts,
-                    strip,
-                    expected,
-                    layout.compression,
-                )?;
-                if layout.predictor == 2 {
-                    undo_predictor(
-                        &mut raw,
-                        row_bytes,
-                        rows,
-                        samples_per_pixel,
-                        layout.bits,
-                        tiff.endian,
-                    )?;
-                }
-                for row in 0..rows {
-                    let start = row.checked_mul(row_bytes).ok_or(Error::Decompression)?;
-                    let end = start.checked_add(row_bytes).ok_or(Error::Decompression)?;
-                    let row_data = raw.get(start..end).ok_or(Error::Decompression)?;
-                    let offset = (y0 + row)
-                        .checked_mul(width)
-                        .ok_or(Error::Corrupt("pixel row"))?;
-                    let format = RowFormat {
-                        bits: layout.bits,
-                        endian: tiff.endian,
-                        fill_order: layout.fill_order,
-                    };
-                    if let Some(plane) = plane {
-                        fill_planar_row(row_data, width, format, &mut planes[plane], offset)?;
-                    } else {
-                        fill_chunky_row(row_data, width, spp, format, &mut planes, offset)?;
-                    }
-                }
-            }
+impl Tags<'_> {
+    fn u16(&self, tag: u16, name: &'static str) -> Result<Option<u16>, Error> {
+        self.ifd
+            .entry(tag)
+            .map(|entry| entry.scalar_u16(self.tiff.data, self.tiff.endian, name))
+            .transpose()
+    }
+
+    fn u32(&self, tag: u16, name: &'static str) -> Result<Option<u32>, Error> {
+        self.ifd
+            .entry(tag)
+            .map(|entry| entry.scalar_u32(self.tiff.data, self.tiff.endian, name))
+            .transpose()
+    }
+
+    fn required_u32(&self, tag: u16, name: &'static str) -> Result<u32, Error> {
+        self.u32(tag, name)?.ok_or(Error::MissingTag(name))
+    }
+
+    /// The value of a tag that has one value per sample, or one for all of them.
+    fn same_for_every_sample(
+        &self,
+        tag: u16,
+        name: &'static str,
+        samples: u16,
+    ) -> Result<Option<u16>, Error> {
+        let Some(entry) = self.ifd.entry(tag) else {
+            return Ok(None);
+        };
+        if entry.count != 1 && entry.count != u64::from(samples) {
+            return Err(Error::InvalidTag(name));
         }
-        DataLayout::Tiles {
-            width: tile_width,
-            length: tile_length,
-            offsets,
-            byte_counts,
-        } => {
-            let tile_width_u32 = *tile_width;
-            let tile_length_u32 = *tile_length;
-            let tile_width = usize::try_from(tile_width_u32).map_err(|_| Error::Limits)?;
-            let tile_length = usize::try_from(tile_length_u32).map_err(|_| Error::Limits)?;
-            let across = usize::try_from(div_ceil(layout.width, tile_width_u32))
-                .map_err(|_| Error::Limits)?;
-            let down = usize::try_from(div_ceil(layout.height, tile_length_u32))
-                .map_err(|_| Error::Limits)?;
-            let per_plane = across.checked_mul(down).ok_or(Error::Limits)?;
-            let total = per_plane
-                .checked_mul(if layout.planar == 2 { spp } else { 1 })
-                .ok_or(Error::Limits)?;
-            let tile_row_bytes = row_bytes(tile_width_u32, samples_per_pixel, layout.bits)?;
-            let expected = tile_row_bytes
-                .checked_mul(tile_length)
-                .ok_or(Error::Limits)?;
-            for tile in 0..total {
-                let (plane, tile_in_plane) = if layout.planar == 2 {
-                    (Some(tile / per_plane), tile % per_plane)
-                } else {
-                    (None, tile)
-                };
-                let tile_x = tile_in_plane % across;
-                let tile_y = tile_in_plane / across;
-                let tile_x_offset = tile_x
-                    .checked_mul(tile_width)
-                    .ok_or(Error::Corrupt("tile position"))?;
-                let tile_y_offset = tile_y
-                    .checked_mul(tile_length)
-                    .ok_or(Error::Corrupt("tile position"))?;
-                let copy_width = width.saturating_sub(tile_x_offset).min(tile_width);
-                let copy_height = height.saturating_sub(tile_y_offset).min(tile_length);
-                let mut raw = strip_data(
-                    tiff,
-                    offsets,
-                    byte_counts,
-                    tile,
-                    expected,
-                    layout.compression,
-                )?;
-                if layout.predictor == 2 {
-                    undo_predictor(
-                        &mut raw,
-                        tile_row_bytes,
-                        tile_length,
-                        samples_per_pixel,
-                        layout.bits,
-                        tiff.endian,
-                    )?;
-                }
-                for row in 0..copy_height {
-                    let start = row
-                        .checked_mul(tile_row_bytes)
-                        .ok_or(Error::Decompression)?;
-                    let end = start
-                        .checked_add(tile_row_bytes)
-                        .ok_or(Error::Decompression)?;
-                    let row_data = raw.get(start..end).ok_or(Error::Decompression)?;
-                    let offset = (tile_y_offset + row)
-                        .checked_mul(width)
-                        .and_then(|value| value.checked_add(tile_x_offset))
-                        .ok_or(Error::Corrupt("tile position"))?;
-                    let format = RowFormat {
-                        bits: layout.bits,
-                        endian: tiff.endian,
-                        fill_order: layout.fill_order,
-                    };
-                    if let Some(plane) = plane {
-                        fill_planar_row(row_data, copy_width, format, &mut planes[plane], offset)?;
-                    } else {
-                        fill_chunky_row(row_data, copy_width, spp, format, &mut planes, offset)?;
-                    }
-                }
-            }
+        let values = entry.u16_values(self.tiff.data, self.tiff.endian, name)?;
+        match values.split_first() {
+            Some((&first, rest)) if rest.iter().all(|&value| value == first) => Ok(Some(first)),
+            _ => Err(Error::InvalidTag(name)),
         }
     }
 
-    combine(layout, &planes, pixels)
-}
+    /// The alpha sample among the ones that follow the colours.
+    fn alpha(&self, colours: usize, extra: usize) -> Result<Option<Alpha>, Error> {
+        let kinds = match self.ifd.entry(tag::EXTRA_SAMPLES) {
+            Some(entry) if entry.count > extra as u64 => {
+                return Err(Error::InvalidTag("ExtraSamples"));
+            }
+            Some(entry) => entry.u16_values(self.tiff.data, self.tiff.endian, "ExtraSamples")?,
+            None => Vec::new(),
+        };
+        if kinds.iter().any(|&kind| kind > 2) {
+            return Err(Error::InvalidTag("ExtraSamples"));
+        }
+        let declared = kinds.iter().position(|&kind| kind != 0);
+        Ok(match declared {
+            Some(position) => Some(Alpha {
+                index: colours + position,
+                associated: kinds[position] == 1,
+            }),
+            // Many writers leave the kind of their alpha sample out.
+            None if extra == 1 => Some(Alpha {
+                index: colours,
+                associated: false,
+            }),
+            None => None,
+        })
+    }
 
-fn combine(layout: &Layout, planes: &[Vec<u16>], pixels: usize) -> Result<Image, Error> {
-    let output_max = max_value(layout.output_bits);
-    let input_max = max_value(layout.bits);
-    let mut out = vec![0u16; pixels.checked_mul(4).ok_or(Error::Limits)?];
-    for pixel in 0..pixels {
-        let alpha_plane = if layout.has_alpha {
-            Some(planes[layout.colour_channels][pixel])
+    fn palette(&self, entries: usize) -> Result<Vec<[u8; 3]>, Error> {
+        let entry = self
+            .ifd
+            .entry(tag::COLOR_MAP)
+            .ok_or(Error::MissingTag("ColorMap"))?;
+        if entry.count != 3 * entries as u64 {
+            return Err(Error::InvalidTag("ColorMap"));
+        }
+        let map = entry.u16_values(self.tiff.data, self.tiff.endian, "ColorMap")?;
+        // Some writers store 8-bit colours instead of 16-bit ones.
+        let shift = if map.iter().all(|&value| value < 256) {
+            0
         } else {
-            None
+            8
         };
-        let (red, green, blue, alpha) = match layout.photometric {
-            Photometric::WhiteIsZero => {
-                let value = input_max.saturating_sub(planes[0][pixel]);
-                let alpha = alpha_plane
-                    .map(|value| scale(value, input_max, output_max))
-                    .unwrap_or(output_max);
-                (value, value, value, alpha)
+        let colour =
+            |index: usize| [0, 1, 2].map(|channel| (map[channel * entries + index] >> shift) as u8);
+        Ok((0..entries).map(colour).collect())
+    }
+
+    fn subsampling(&self) -> Result<(usize, usize), Error> {
+        let Some(entry) = self.ifd.entry(tag::YCBCR_SUBSAMPLING) else {
+            return Ok((2, 2));
+        };
+        let values = entry.u16_values(self.tiff.data, self.tiff.endian, "YCbCrSubSampling")?;
+        match values.as_slice() {
+            [horizontal @ (1 | 2 | 4), vertical @ (1 | 2 | 4)] => {
+                Ok((usize::from(*horizontal), usize::from(*vertical)))
             }
-            Photometric::BlackIsZero | Photometric::TransparencyMask => {
-                let value = planes[0][pixel];
-                let alpha = alpha_plane
-                    .map(|value| scale(value, input_max, output_max))
-                    .unwrap_or(output_max);
-                (value, value, value, alpha)
+            [horizontal, vertical] => Err(Error::UnsupportedSubSampling(*horizontal, *vertical)),
+            _ => Err(Error::InvalidTag("YCbCrSubSampling")),
+        }
+    }
+
+    fn ycbcr_matrix(&self) -> Result<Option<YCbCrMatrix>, Error> {
+        const LUMA: [f32; 3] = [0.299, 0.587, 0.114];
+        const REFERENCE: [f32; 6] = [0.0, 255.0, 128.0, 255.0, 128.0, 255.0];
+        let read = |tag, name, values: &mut [f32]| {
+            let Some(entry) = self.ifd.entry(tag) else {
+                return Ok(());
+            };
+            // A few writers store these with another type: the defaults are what they mean.
+            let Ok(read) = entry.rationals(self.tiff.data, self.tiff.endian, name) else {
+                return Ok(());
+            };
+            if read.len() != values.len() || read.iter().any(|value| !value.is_finite()) {
+                return Err(Error::InvalidTag(name));
             }
-            Photometric::Rgb => {
-                let alpha = alpha_plane
-                    .map(|value| scale(value, input_max, output_max))
-                    .unwrap_or(output_max);
-                (planes[0][pixel], planes[1][pixel], planes[2][pixel], alpha)
+            for (value, read) in values.iter_mut().zip(read) {
+                *value = read as f32;
             }
-            Photometric::Palette => {
-                let index = usize::from(planes[0][pixel]);
-                let entries = 1usize << layout.bits;
-                if index >= entries {
-                    return Err(Error::Corrupt("palette index"));
+            Ok(())
+        };
+        let (mut luma, mut reference) = (LUMA, REFERENCE);
+        read(tag::YCBCR_COEFFICIENTS, "YCbCrCoefficients", &mut luma)?;
+        read(
+            tag::REFERENCE_BLACK_WHITE,
+            "ReferenceBlackWhite",
+            &mut reference,
+        )?;
+        if luma[1] <= 0.0 || reference.as_chunks::<2>().0.iter().any(|[b, w]| w <= b) {
+            return Err(Error::InvalidTag("YCbCrCoefficients/ReferenceBlackWhite"));
+        }
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        let usual = near(&luma, &LUMA) && near(&reference, &REFERENCE);
+        Ok((!usual).then_some(YCbCrMatrix { luma, reference }))
+    }
+}
+
+/// Buffers of a thread.
+struct Scratch<T> {
+    /// A strip or tile, decompressed.
+    chunk: Vec<u8>,
+    /// Subsampled YCbCr, or one row while it is reordered.
+    other: Vec<u8>,
+    /// The samples of a band, and of a row in its final channels.
+    band: Vec<T>,
+    row: Vec<T>,
+}
+
+impl Layout {
+    fn pixels(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn channels(&self) -> usize {
+        usize::from(self.samples_per_pixel)
+    }
+
+    /// Size of the largest image made of this page.
+    fn output_bytes(&self) -> u64 {
+        let bytes = if self.float { 16 } else { 8 };
+        (u64::from(self.width) * u64::from(self.height)).saturating_mul(bytes)
+    }
+
+    /// Size of the buffers one thread needs.
+    fn band_bytes(&self) -> Option<u64> {
+        let channels = self.channels() as u64;
+        let chunk = (self.chunk_width as u64)
+            .checked_mul(self.chunk_height as u64)?
+            .checked_mul(channels * u64::from(self.bits).div_ceil(8))?;
+        let band = u64::from(self.width) * (self.chunk_height as u64).min(self.height.into());
+        // A JPEG chunk also has its components before their upsampling.
+        chunk
+            .checked_mul(2)?
+            .checked_add(band.checked_mul(channels * 4)?)
+    }
+
+    /// Splits large uncompressed strips, so that threads can share them.
+    fn split_uncompressed_strips(&mut self) -> Result<(), Error> {
+        let row_bytes = self.row_bytes()?;
+        let rows = (262_144 / row_bytes.max(1)).max(1);
+        if self.compression != Compression::None
+            || self.tiled
+            || self.planar
+            || self.ycbcr.subsampling != (1, 1)
+            || self.chunk_height < 2 * rows
+        {
+            return Ok(());
+        }
+        let height = self.height as usize;
+        let (mut offsets, mut byte_counts) = (Vec::new(), Vec::new());
+        // Strips of a multiple of `rows` rows, so that every part has the same height.
+        if self.offsets.len() > 1 && self.chunk_height % rows != 0 {
+            return Ok(());
+        }
+        for (strip, (&offset, &count)) in self.offsets.iter().zip(&self.byte_counts).enumerate() {
+            let strip_rows = self.chunk_height.min(height - strip * self.chunk_height);
+            for start in (0..strip_rows).step_by(rows) {
+                let part = (rows.min(strip_rows - start) * row_bytes) as u64;
+                let start = (start * row_bytes) as u64;
+                if start + part > count {
+                    return Err(Error::Decompression);
                 }
-                let map = layout
-                    .color_map
-                    .as_ref()
-                    .ok_or(Error::InvalidTag("ColorMap"))?;
-                let red = map[index] >> 8;
-                let green = map[entries + index] >> 8;
-                let blue = map[2 * entries + index] >> 8;
-                let alpha = alpha_plane
-                    .map(|value| scale(value, input_max, output_max))
-                    .unwrap_or(output_max);
-                (red, green, blue, alpha)
+                offsets.push(offset + start);
+                byte_counts.push(part);
             }
-            Photometric::Cmyk => {
-                let max = u32::from(input_max);
-                let cyan = u32::from(planes[0][pixel]);
-                let magenta = u32::from(planes[1][pixel]);
-                let yellow = u32::from(planes[2][pixel]);
-                let black = u32::from(planes[3][pixel]);
-                let convert =
-                    |ink: u32| -> u16 { (((max - ink) * (max - black) + max / 2) / max) as u16 };
-                (convert(cyan), convert(magenta), convert(yellow), output_max)
-            }
-            Photometric::YCbCr => {
-                let y = f32::from(planes[0][pixel]);
-                let cb = f32::from(planes[1][pixel]) - 128.0;
-                let cr = f32::from(planes[2][pixel]) - 128.0;
-                let red = (y + 1.402 * cr).clamp(0.0, 255.0).round() as u16;
-                let green = (y - 0.344_136 * cb - 0.714_136 * cr)
-                    .clamp(0.0, 255.0)
-                    .round() as u16;
-                let blue = (y + 1.772 * cb).clamp(0.0, 255.0).round() as u16;
-                (red, green, blue, output_max)
-            }
-            Photometric::Other(value) => return Err(Error::UnsupportedPhotometric(value)),
+        }
+        (self.offsets, self.byte_counts, self.chunk_height) = (offsets, byte_counts, rows);
+        Ok(())
+    }
+
+    /// Bytes of a row of a strip or tile.
+    fn row_bytes(&self) -> Result<usize, Error> {
+        let channels = if self.planar { 1 } else { self.channels() };
+        self.chunk_width
+            .checked_mul(channels * usize::from(self.bits))
+            .map(|bits| bits.div_ceil(8))
+            .ok_or(Error::Limits)
+    }
+
+    /// Makes an image of `channels` samples per pixel: `job` fills the rows of each band.
+    fn for_each_band<T: Raw, O: Copy + Default + Send>(
+        &self,
+        options: &Options,
+        channels: usize,
+        job: impl Fn(&mut Scratch<T>, usize, &mut [O]) -> Result<(), Error> + Sync,
+    ) -> Result<Vec<O>, Error> {
+        let bands = (self.height as usize).div_ceil(self.chunk_height);
+        // `parse_layout` has checked that one thread has enough memory.
+        let memory =
+            (options.max_alloc - self.output_bytes()) / self.band_bytes().unwrap_or(1).max(1);
+        let threads = parallel::threads(options.max_threads, bands, self.pixels())
+            .min(usize::try_from(memory).unwrap_or(usize::MAX));
+        let size = self.pixels() * channels;
+        let band_size = self.width as usize * self.chunk_height * channels;
+        let scratch = || Scratch {
+            chunk: Vec::new(),
+            other: Vec::new(),
+            band: Vec::new(),
+            row: Vec::new(),
         };
-        let offset = pixel.checked_mul(4).ok_or(Error::Limits)?;
-        out[offset] = red;
-        out[offset + 1] = green;
-        out[offset + 2] = blue;
-        out[offset + 3] = alpha;
-    }
-    Ok(Image::new(
-        layout.width,
-        layout.height,
-        layout.output_bits,
-        layout.has_alpha,
-        out,
-    ))
-}
-
-fn scale(value: u16, from_max: u16, to_max: u16) -> u16 {
-    if from_max == to_max || from_max == 0 {
-        value.min(to_max)
-    } else {
-        let scaled =
-            (u32::from(value) * u32::from(to_max) + u32::from(from_max) / 2) / u32::from(from_max);
-        scaled.min(u32::from(to_max)) as u16
-    }
-}
-
-fn strip_data(
-    tiff: &Tiff<'_>,
-    offsets: &[u64],
-    byte_counts: &[u64],
-    index: usize,
-    expected: usize,
-    compression: Compression,
-) -> Result<Vec<u8>, Error> {
-    let offset = *offsets.get(index).ok_or(Error::Corrupt("missing strip"))?;
-    let count = *byte_counts
-        .get(index)
-        .ok_or(Error::Corrupt("missing strip"))?;
-    let start = usize::try_from(offset).map_err(|_| Error::Corrupt("strip offset"))?;
-    let count = usize::try_from(count).map_err(|_| Error::Corrupt("strip size"))?;
-    let end = start
-        .checked_add(count)
-        .ok_or(Error::Corrupt("strip outside file"))?;
-    let input = tiff
-        .data
-        .get(start..end)
-        .ok_or(Error::Corrupt("strip outside file"))?;
-    decompress(compression, input, expected)
-}
-
-#[derive(Clone, Copy)]
-struct RowFormat {
-    bits: u8,
-    endian: Endian,
-    fill_order: u16,
-}
-
-fn fill_chunky_row(
-    row: &[u8],
-    width: usize,
-    spp: usize,
-    format: RowFormat,
-    planes: &mut [Vec<u16>],
-    offset: usize,
-) -> Result<(), Error> {
-    for x in 0..width {
-        for channel in 0..spp {
-            let index = x
-                .checked_mul(spp)
-                .and_then(|value| value.checked_add(channel))
-                .ok_or(Error::Decompression)?;
-            let value = read_sample(row, index, format)?;
-            let destination = offset.checked_add(x).ok_or(Error::Decompression)?;
-            let plane = planes.get_mut(channel).ok_or(Error::Corrupt("plane"))?;
-            let sample = plane.get_mut(destination).ok_or(Error::Corrupt("pixel"))?;
-            *sample = value;
-        }
-    }
-    Ok(())
-}
-
-fn fill_planar_row(
-    row: &[u8],
-    width: usize,
-    format: RowFormat,
-    plane: &mut [u16],
-    offset: usize,
-) -> Result<(), Error> {
-    for x in 0..width {
-        let value = read_sample(row, x, format)?;
-        let destination = offset.checked_add(x).ok_or(Error::Decompression)?;
-        let sample = plane.get_mut(destination).ok_or(Error::Corrupt("pixel"))?;
-        *sample = value;
-    }
-    Ok(())
-}
-
-fn read_sample(row: &[u8], index: usize, format: RowFormat) -> Result<u16, Error> {
-    let RowFormat {
-        bits,
-        endian,
-        fill_order,
-    } = format;
-    match bits {
-        8 => {
-            let mut byte = *row.get(index).ok_or(Error::Decompression)?;
-            if fill_order == 2 {
-                byte = byte.reverse_bits();
+        if threads <= 1 {
+            // Cleared band by band, the memory is still in the cache when `job` writes it.
+            let mut out = Vec::with_capacity(size);
+            let mut scratch = scratch();
+            for band in 0..bands {
+                let start = out.len();
+                out.resize(size.min(start + band_size), O::default());
+                job(&mut scratch, band, &mut out[start..])?;
             }
-            Ok(u16::from(byte))
+            return Ok(out);
         }
-        16 => {
-            let offset = index.checked_mul(2).ok_or(Error::Decompression)?;
-            let end = offset.checked_add(2).ok_or(Error::Decompression)?;
-            let bytes = row.get(offset..end).ok_or(Error::Decompression)?;
-            let mut first = bytes[0];
-            let mut second = bytes[1];
-            if fill_order == 2 {
-                first = first.reverse_bits();
-                second = second.reverse_bits();
+        let mut out = vec![O::default(); size];
+        parallel::for_each(
+            threads,
+            out.chunks_mut(band_size).enumerate(),
+            scratch,
+            |scratch, (band, rows)| job(scratch, band, rows),
+        )?;
+        Ok(out)
+    }
+
+    /// Decodes the page to RGBA.
+    fn image<S: Sample>(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Image<S>, Error> {
+        // An 8-bit image has 8 bits whatever the file; a 16-bit one keeps the depth of the file.
+        let depth = S::depth(self.output_bits);
+        let eight = S::depth(16) == 8;
+        let highest = u16::highest(depth);
+        let from_u16 = S::from_u16;
+        // Every path rounds once, like `Image::to_rgba8`.
+        let data = if self.float {
+            self.rgba(tiff, options, highest, |value: f32| {
+                let value = value.to_u16();
+                from_u16(if eight { value.to_u8().into() } else { value })
+            })?
+        } else if self.bits > 8 {
+            if eight && self.output_bits == 16 {
+                self.rgba(tiff, options, highest, |value: u16| {
+                    from_u16(value.to_u8().into())
+                })?
+            } else {
+                let from = u16::highest(self.output_bits);
+                self.rgba(tiff, options, highest, |value: u16| {
+                    from_u16(if eight { value.scale(from, 255) } else { value })
+                })?
             }
-            Ok(endian.u16([first, second]))
-        }
-        1 | 2 | 4 => {
-            let bit = index
-                .checked_mul(usize::from(bits))
-                .ok_or(Error::Decompression)?;
-            let mut byte = *row.get(bit / 8).ok_or(Error::Decompression)?;
-            if fill_order == 2 {
-                byte = byte.reverse_bits();
+        } else {
+            let from = u8::highest(self.output_bits);
+            let factor = if eight {
+                u8::factor(from, 255)
+            } else {
+                Some(1)
+            };
+            match factor {
+                Some(factor) => self.rgba(tiff, options, highest, |value: u8| {
+                    from_u16(value.times(factor).into())
+                })?,
+                None => self.rgba(tiff, options, highest, |value: u8| {
+                    from_u16(value.scale(from, 255).into())
+                })?,
             }
-            let shift = 8 - usize::from(bits) - (bit % 8);
-            let mask = (1u16 << bits) - 1;
-            Ok((u16::from(byte) >> shift) & mask)
-        }
-        _ => Err(Error::UnsupportedBitsPerSample(u16::from(bits))),
+        };
+        Ok(Image::new(
+            self.width,
+            self.height,
+            depth,
+            self.alpha.is_some(),
+            data,
+        ))
     }
-}
 
-fn undo_predictor(
-    data: &mut [u8],
-    row_bytes: usize,
-    rows: usize,
-    stride: usize,
-    bits: u8,
-    endian: Endian,
-) -> Result<(), Error> {
-    if bits == 8 {
-        for row in 0..rows {
-            let start = row.checked_mul(row_bytes).ok_or(Error::Decompression)?;
-            let end = start.checked_add(row_bytes).ok_or(Error::Decompression)?;
-            let row_data = data.get_mut(start..end).ok_or(Error::Decompression)?;
-            for index in stride..row_data.len() {
-                row_data[index] = row_data[index].wrapping_add(row_data[index - stride]);
+    fn rgba<T: Raw, S: Sample>(
+        &self,
+        tiff: &Tiff<'_>,
+        options: &Options,
+        opaque: u16,
+        convert: impl Fn(T) -> S + Sync,
+    ) -> Result<Vec<S>, Error> {
+        let opaque = S::from_u16(opaque);
+        let width = self.width as usize;
+        let channels = self.output_channels();
+        self.for_each_band::<T, S>(options, 4, |scratch, band, out| {
+            let mut samples = std::mem::take(&mut scratch.band);
+            samples.resize(out.len() / 4 * self.channels(), T::default());
+            self.read_band(tiff, scratch, band, &mut samples)?;
+            let rows = samples.chunks_exact(width * self.channels());
+            for (row, out) in rows.zip(out.chunks_exact_mut(width * 4)) {
+                let row = if self.stored_as_output(false) {
+                    row
+                } else {
+                    scratch.row.resize(width * channels, T::default());
+                    self.convert_row(row, &mut scratch.row, false);
+                    &scratch.row
+                };
+                let pixels = out.as_chunks_mut::<4>().0.iter_mut();
+                match channels {
+                    1 => {
+                        for (pixel, &value) in pixels.zip(row) {
+                            let value = convert(value);
+                            *pixel = [value, value, value, opaque];
+                        }
+                    }
+                    2 => {
+                        for (pixel, &[value, alpha]) in pixels.zip(row.as_chunks::<2>().0) {
+                            let value = convert(value);
+                            *pixel = [value, value, value, convert(alpha)];
+                        }
+                    }
+                    3 => {
+                        for (pixel, &[r, g, b]) in pixels.zip(row.as_chunks::<3>().0) {
+                            *pixel = [convert(r), convert(g), convert(b), opaque];
+                        }
+                    }
+                    _ => {
+                        for (pixel, &[r, g, b, a]) in pixels.zip(row.as_chunks::<4>().0) {
+                            *pixel = [convert(r), convert(g), convert(b), convert(a)];
+                        }
+                    }
+                }
+            }
+            scratch.band = samples;
+            Ok(())
+        })
+    }
+
+    /// Decodes the page to its own channels and sample type.
+    fn samples(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Samples, Error> {
+        let data = if self.float {
+            SampleData::F32(self.native(tiff, options)?)
+        } else if self.bits > 8 {
+            SampleData::U16(self.native(tiff, options)?)
+        } else {
+            SampleData::U8(self.native(tiff, options)?)
+        };
+        Ok(Samples {
+            width: self.width,
+            height: self.height,
+            channels: self.output_channels() as u8,
+            data,
+        })
+    }
+
+    fn native<T: Raw>(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Vec<T>, Error> {
+        let channels = self.output_channels();
+        if self.compression == Compression::None
+            && !self.tiled
+            && !self.planar
+            && !self.reversed
+            && self.stored_as_output(true)
+        {
+            // One copy, without clearing the memory first: threads would only wait for it.
+            let mut data = Vec::with_capacity(self.pixels() * channels);
+            let row_bytes = self.row_bytes()?;
+            for strip in 0..self.offsets.len() {
+                let done = data.len() / (self.width as usize * channels);
+                let rows = self.chunk_height.min(self.height as usize - done);
+                let bytes = self.input(tiff, strip)?.get(..rows * row_bytes);
+                T::append(
+                    bytes.ok_or(Error::Decompression)?,
+                    self.bits,
+                    tiff.endian,
+                    &mut data,
+                );
+            }
+            return Ok(data);
+        }
+        let width = self.width as usize;
+        self.for_each_band::<T, T>(options, channels, |scratch, band, out| {
+            if self.stored_as_output(true) {
+                return self.read_band(tiff, scratch, band, out);
+            }
+            let mut samples = std::mem::take(&mut scratch.band);
+            samples.resize(out.len() / channels * self.channels(), T::default());
+            self.read_band(tiff, scratch, band, &mut samples)?;
+            let rows = samples.chunks_exact(width * self.channels());
+            for (row, out) in rows.zip(out.chunks_exact_mut(width * channels)) {
+                self.convert_row(row, out, true);
+            }
+            scratch.band = samples;
+            Ok(())
+        })
+    }
+
+    /// Channels of a decoded image: gray or RGB, and alpha.
+    fn output_channels(&self) -> usize {
+        let colours = match self.photometric.colour_channels() {
+            Some(1) if self.photometric != Photometric::Palette => 1,
+            _ => 3,
+        };
+        colours + usize::from(self.alpha.is_some())
+    }
+
+    /// The meaning of the samples `read_chunk` gives.
+    fn decoded_photometric(&self) -> Photometric {
+        if self.jpeg_rgb {
+            Photometric::Rgb
+        } else {
+            self.photometric
+        }
+    }
+
+    /// Whether the samples of the file are those of the image, without any conversion.
+    fn stored_as_output(&self, full_range: bool) -> bool {
+        matches!(
+            self.decoded_photometric(),
+            Photometric::BlackIsZero | Photometric::TransparencyMask | Photometric::Rgb
+        ) && self.alpha.is_none_or(|alpha| !alpha.associated)
+            && self.channels() == self.output_channels()
+            && (!full_range || matches!(self.bits, 8 | 16 | 24 | 32 | 64))
+    }
+
+    /// Reads the samples of a band, interleaved.
+    fn read_band<T: Raw>(
+        &self,
+        tiff: &Tiff<'_>,
+        scratch: &mut Scratch<T>,
+        band: usize,
+        out: &mut [T],
+    ) -> Result<(), Error> {
+        let (width, channels) = (self.width as usize, self.channels());
+        let rows = out.len() / (width * channels);
+        if self.bits == 8 && !self.tiled && !self.planar && self.ycbcr.subsampling == (1, 1) {
+            if let Some(bytes) = T::as_bytes(out) {
+                return self.read_chunk(tiff, band, bytes, &mut scratch.other);
             }
         }
-    } else if bits == 16 {
-        let samples = row_bytes / 2;
-        for row in 0..rows {
-            let start = row.checked_mul(row_bytes).ok_or(Error::Decompression)?;
-            let end = start.checked_add(row_bytes).ok_or(Error::Decompression)?;
-            let row_data = data.get_mut(start..end).ok_or(Error::Decompression)?;
-            for index in stride..samples {
-                let previous_offset = (index - stride)
-                    .checked_mul(2)
-                    .ok_or(Error::Decompression)?;
-                let current_offset = index.checked_mul(2).ok_or(Error::Decompression)?;
-                let previous = read_u16(row_data, previous_offset, endian)
-                    .map_err(|_| Error::Decompression)?;
-                let current =
-                    read_u16(row_data, current_offset, endian).map_err(|_| Error::Decompression)?;
-                write_u16(
-                    row_data,
-                    current_offset,
-                    current.wrapping_add(previous),
-                    endian,
-                )
-                .map_err(|_| Error::Decompression)?;
+        let row_bytes = self.row_bytes()?;
+        let across = width.div_ceil(self.chunk_width);
+        let down = (self.height as usize).div_ceil(self.chunk_height);
+        let chunk_rows = if self.tiled { self.chunk_height } else { rows };
+        let planes = if self.planar { channels } else { 1 };
+        let chunk_bytes = row_bytes * chunk_rows;
+        // Every byte is overwritten, or the chunk is an error.
+        scratch.chunk.resize(chunk_bytes * planes, 0);
+        for column in 0..across {
+            for (plane, chunk) in scratch.chunk.chunks_exact_mut(chunk_bytes).enumerate() {
+                let index = plane * across * down + band * across + column;
+                self.read_chunk(tiff, index, chunk, &mut scratch.other)?;
+            }
+            let left = column * self.chunk_width;
+            let count = self.chunk_width.min(width - left);
+            let targets = out.chunks_exact_mut(width * channels);
+            for (y, row) in targets.enumerate() {
+                let row = &mut row[left * channels..][..count * channels];
+                if !self.planar {
+                    let bytes = &scratch.chunk[y * row_bytes..][..row_bytes];
+                    T::unpack(bytes, self.bits, tiff.endian, row);
+                    continue;
+                }
+                scratch
+                    .row
+                    .resize((count * channels).max(scratch.row.len()), T::default());
+                let samples = &mut scratch.row[..count * channels];
+                for (plane, samples) in samples.chunks_exact_mut(count).enumerate() {
+                    let bytes = &scratch.chunk[plane * chunk_bytes + y * row_bytes..][..row_bytes];
+                    T::unpack(bytes, self.bits, tiff.endian, samples);
+                }
+                interleave(samples, count, row);
             }
         }
-    } else {
-        return Err(Error::UnsupportedPredictor(2));
+        Ok(())
     }
-    Ok(())
-}
 
-fn row_bytes(width: u32, samples: usize, bits: u8) -> Result<usize, Error> {
-    let bits_total = u64::from(width)
-        .checked_mul(samples as u64)
-        .and_then(|value| value.checked_mul(u64::from(bits)))
-        .ok_or(Error::Limits)?;
-    let bytes = bits_total.checked_add(7).ok_or(Error::Limits)? / 8;
-    usize::try_from(bytes).map_err(|_| Error::Limits)
-}
-
-fn max_value(bits: u8) -> u16 {
-    if bits >= 16 {
-        u16::MAX
-    } else {
-        ((1u32 << bits) - 1) as u16
+    /// The data of a strip or tile.
+    fn input<'a>(&self, tiff: &Tiff<'a>, index: usize) -> Result<&'a [u8], Error> {
+        // `parse_layout` has checked the number of strips, and that they are inside the file.
+        let location = self.offsets.get(index).zip(self.byte_counts.get(index));
+        location
+            .and_then(|(&offset, &count)| tiff.data.get(offset as usize..(offset + count) as usize))
+            .ok_or(Error::Corrupt("missing strip"))
     }
-}
 
-fn div_ceil(value: u32, divisor: u32) -> u32 {
-    value / divisor + u32::from(value % divisor != 0)
-}
-
-fn validate_offsets(
-    data: &[u8],
-    offsets: &[u64],
-    byte_counts: &[u64],
-    expected: usize,
-) -> Result<(), Error> {
-    if offsets.len() < expected || byte_counts.len() < expected {
-        return Err(Error::InvalidTag("StripOffsets/StripByteCounts"));
+    /// Reads a strip or tile as rows of packed samples.
+    fn read_chunk(
+        &self,
+        tiff: &Tiff<'_>,
+        index: usize,
+        out: &mut [u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let input = self.input(tiff, index)?;
+        let channels = if self.planar { 1 } else { self.channels() };
+        let context = Context {
+            compression: self.compression,
+            reversed: self.reversed,
+            width: self.chunk_width,
+            channels,
+            two_dimensional: self.two_dimensional,
+            jpeg_tables: &self.jpeg_tables,
+            jpeg_rgb: self.jpeg_rgb,
+        };
+        let row_bytes = self.row_bytes()?;
+        if self.ycbcr.subsampling != (1, 1) {
+            let (horizontal, vertical) = self.ycbcr.subsampling;
+            let rows = out.len() / row_bytes;
+            // Units of `horizontal * vertical` luma samples, one Cb and one Cr.
+            let unit = horizontal * vertical + 2;
+            let unit_row = self.chunk_width.div_ceil(horizontal) * unit;
+            scratch.resize(unit_row * rows.div_ceil(vertical), 0);
+            decompress(&context, input, scratch)?;
+            for (y, row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                let units = scratch[y / vertical * unit_row..].chunks_exact(unit);
+                let first = y % vertical * horizontal;
+                for (pixels, unit) in row.chunks_mut(3 * horizontal).zip(units) {
+                    let (luma, chroma) = unit.split_at(horizontal * vertical);
+                    for (pixel, &luma) in pixels.chunks_exact_mut(3).zip(&luma[first..]) {
+                        pixel.copy_from_slice(&[luma, chroma[0], chroma[1]]);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        decompress(&context, input, out)?;
+        if self.predictor != 1 {
+            for row in out.chunks_exact_mut(row_bytes) {
+                self.undo_predictor(row, channels, tiff.endian, scratch);
+            }
+        }
+        Ok(())
     }
-    for index in 0..expected {
-        let offset = usize::try_from(offsets[index])
-            .map_err(|_| Error::Corrupt("strip offset outside file"))?;
-        let count = usize::try_from(byte_counts[index])
-            .map_err(|_| Error::Corrupt("strip size outside file"))?;
-        let end = offset
-            .checked_add(count)
-            .ok_or(Error::Corrupt("strip outside file"))?;
-        if end > data.len() {
-            return Err(Error::Corrupt("strip outside file"));
+
+    /// Adds back to each sample of a row the one before it in its channel.
+    fn undo_predictor(
+        &self,
+        row: &mut [u8],
+        channels: usize,
+        endian: Endian,
+        scratch: &mut Vec<u8>,
+    ) {
+        if self.predictor == 3 {
+            // The bytes of the row are grouped by weight, highest first.
+            accumulate_bytes(row, channels, scratch);
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            let size = usize::from(self.bits / 8);
+            let count = row.len() / size;
+            for (weight, bytes) in scratch.chunks_exact(count).enumerate() {
+                let position = match endian {
+                    Endian::Big => weight,
+                    Endian::Little => size - 1 - weight,
+                };
+                for (sample, &byte) in row.chunks_exact_mut(size).zip(bytes) {
+                    sample[position] = byte;
+                }
+            }
+            return;
+        }
+        match (self.bits, endian) {
+            (16, Endian::Little) => accumulate(row, channels, u16::from_le_bytes, u16::to_le_bytes),
+            (16, Endian::Big) => accumulate(row, channels, u16::from_be_bytes, u16::to_be_bytes),
+            (32, Endian::Little) => accumulate(row, channels, u32::from_le_bytes, u32::to_le_bytes),
+            (32, Endian::Big) => accumulate(row, channels, u32::from_be_bytes, u32::to_be_bytes),
+            (64, Endian::Little) => accumulate(row, channels, u64::from_le_bytes, u64::to_le_bytes),
+            (64, Endian::Big) => accumulate(row, channels, u64::from_be_bytes, u64::to_be_bytes),
+            _ => accumulate_bytes(row, channels, scratch),
         }
     }
-    Ok(())
-}
 
-fn required_u16(
-    ifd: &Ifd,
-    data: &[u8],
-    endian: Endian,
-    tag: u16,
-    name: &'static str,
-) -> Result<u16, Error> {
-    ifd.entry(tag)
-        .ok_or(Error::MissingTag(name))?
-        .scalar_u16(data, endian, name)
-}
+    /// Converts a row to the channels of the image: gray or RGB, and straight alpha. The samples
+    /// span the full range of their type if asked, or keep the range of the file.
+    fn convert_row<T: Raw>(&self, row: &[T], out: &mut [T], full_range: bool) {
+        let highest = T::highest(self.bits);
+        // Palettes have 8-bit colours whatever the depth of the file.
+        let to = if full_range || self.photometric == Photometric::Palette {
+            T::FULL
+        } else {
+            highest
+        };
+        match T::factor(highest, to) {
+            Some(factor) => self.convert_scaled(row, out, to, |value| value.times(factor)),
+            None => self.convert_scaled(row, out, to, |value| value.scale(highest, to)),
+        }
+    }
 
-fn required_u32(
-    ifd: &Ifd,
-    data: &[u8],
-    endian: Endian,
-    tag: u16,
-    name: &'static str,
-) -> Result<u32, Error> {
-    ifd.entry(tag)
-        .ok_or(Error::MissingTag(name))?
-        .scalar_u32(data, endian, name)
-}
+    #[inline(always)]
+    fn convert_scaled<T: Raw>(
+        &self,
+        row: &[T],
+        out: &mut [T],
+        to: T,
+        scale: impl Fn(T) -> T + Copy,
+    ) {
+        let highest = T::highest(self.bits);
+        match self.decoded_photometric() {
+            Photometric::WhiteIsZero => {
+                self.convert_pixels(row, out, to, scale, |pixel: &[T]| {
+                    [scale(pixel[0].invert(highest))]
+                })
+            }
+            Photometric::Rgb => self.convert_pixels(row, out, to, scale, |pixel: &[T]| {
+                [pixel[0], pixel[1], pixel[2]].map(scale)
+            }),
+            Photometric::Palette => {
+                self.convert_pixels(row, out, to, scale, |pixel: &[T]| {
+                    let colour = self.palette.get(usize::from(pixel[0].to_u16()));
+                    colour.copied().unwrap_or_default().map(T::from_u8)
+                });
+            }
+            Photometric::Cmyk => self.convert_pixels(row, out, to, scale, |pixel: &[T]| {
+                [pixel[0], pixel[1], pixel[2]].map(|ink| scale(ink.ink(pixel[3], highest)))
+            }),
+            Photometric::YCbCr => self.convert_pixels(row, out, to, scale, |pixel: &[T]| {
+                let [y, cb, cr] = [pixel[0], pixel[1], pixel[2]].map(T::to_u8);
+                match &self.ycbcr.custom {
+                    None => jpeg::ycbcr_to_rgb(y, cb, cr),
+                    Some(matrix) => matrix.rgb(y, cb, cr),
+                }
+                .map(T::from_u8)
+            }),
+            _ => self.convert_pixels(row, out, to, scale, |pixel: &[T]| [scale(pixel[0])]),
+        }
+    }
 
-fn optional_u16(
-    ifd: &Ifd,
-    data: &[u8],
-    endian: Endian,
-    tag: u16,
-    name: &'static str,
-) -> Result<Option<u16>, Error> {
-    match ifd.entry(tag) {
-        Some(entry) => entry.scalar_u16(data, endian, name).map(Some),
-        None => Ok(None),
+    #[inline(always)]
+    fn convert_pixels<T: Raw, const COLOURS: usize>(
+        &self,
+        row: &[T],
+        out: &mut [T],
+        to: T,
+        scale: impl Fn(T) -> T,
+        colours: impl Fn(&[T]) -> [T; COLOURS],
+    ) {
+        let Some(alpha) = self.alpha else {
+            let out = out.as_chunks_mut::<COLOURS>().0;
+            // The usual numbers of channels as constants, for the compiler to vectorize.
+            match self.channels() {
+                1 => {
+                    for (out, pixel) in out.iter_mut().zip(row.as_chunks::<1>().0) {
+                        *out = colours(pixel);
+                    }
+                }
+                3 => {
+                    for (out, pixel) in out.iter_mut().zip(row.as_chunks::<3>().0) {
+                        *out = colours(pixel);
+                    }
+                }
+                channels => {
+                    for (out, pixel) in out.iter_mut().zip(row.chunks_exact(channels)) {
+                        *out = colours(pixel);
+                    }
+                }
+            }
+            return;
+        };
+        let pixels = row.chunks_exact(self.channels());
+        for (out, pixel) in out.chunks_exact_mut(COLOURS + 1).zip(pixels) {
+            let opacity = scale(pixel[alpha.index]);
+            let mut colour = colours(pixel);
+            if alpha.associated {
+                colour = colour.map(|value| value.divide(opacity, to));
+            }
+            out[..COLOURS].copy_from_slice(&colour);
+            out[COLOURS] = opacity;
+        }
     }
 }
 
-fn optional_u32(
-    ifd: &Ifd,
-    data: &[u8],
-    endian: Endian,
-    tag: u16,
-    name: &'static str,
-) -> Result<Option<u32>, Error> {
-    match ifd.entry(tag) {
-        Some(entry) => entry.scalar_u32(data, endian, name).map(Some),
-        None => Ok(None),
+/// Interleaves the planes of a row, of `count` samples each.
+pub(crate) fn interleave<T: Copy>(planes: &[T], count: usize, row: &mut [T]) {
+    if planes.len() == 3 * count {
+        // The usual case, for the compiler to vectorize.
+        let (red, rest) = planes.split_at(count);
+        let (green, blue) = rest.split_at(count);
+        let pixels = row.as_chunks_mut::<3>().0.iter_mut();
+        for (pixel, ((&red, &green), &blue)) in pixels.zip(red.iter().zip(green).zip(blue)) {
+            *pixel = [red, green, blue];
+        }
+        return;
+    }
+    let channels = planes.len() / count;
+    for (channel, plane) in planes.chunks_exact(count).enumerate() {
+        for (pixel, &sample) in row.chunks_exact_mut(channels).zip(plane) {
+            pixel[channel] = sample;
+        }
     }
 }
 
-fn exact_u64_values(
-    ifd: &Ifd,
-    data: &[u8],
-    endian: Endian,
-    tag: u16,
-    name: &'static str,
-    expected: u64,
-) -> Result<Vec<u64>, Error> {
-    let entry: &IfdEntry = ifd.entry(tag).ok_or(Error::MissingTag(name))?;
-    if entry.count != expected {
-        return Err(Error::InvalidTag(name));
+fn accumulate_bytes(row: &mut [u8], channels: usize, scratch: &mut Vec<u8>) {
+    match channels {
+        1 if row.len() >= 16 => accumulate_wide::<16>(row, &[1, 2, 4, 8], scratch),
+        2 if row.len() >= 16 => accumulate_wide::<16>(row, &[2, 4, 8], scratch),
+        3 if row.len() >= 24 => accumulate_wide::<24>(row, &[3, 6, 12], scratch),
+        4 if row.len() >= 32 => accumulate_wide::<32>(row, &[4, 8, 16], scratch),
+        _ => accumulate(row, channels, |[byte]| byte, |byte| [byte]),
     }
-    entry.u64_values(data, endian, name)
+}
+
+/// Adds up samples of one byte in a few passes, each of which the compiler vectorizes: every one
+/// adds the sums of twice as many samples, `steps` bytes before. The last one adds the `WIDTH`
+/// sums before.
+fn accumulate_wide<const WIDTH: usize>(row: &mut [u8], steps: &[usize], scratch: &mut Vec<u8>) {
+    scratch.resize(2 * row.len(), 0);
+    let (mut from, mut to) = scratch.split_at_mut(row.len());
+    from.copy_from_slice(row);
+    for &step in steps {
+        to[..step].copy_from_slice(&from[..step]);
+        let pairs = from[step..].iter().zip(&*from);
+        for (target, (&sample, &before)) in to[step..].iter_mut().zip(pairs) {
+            *target = sample.wrapping_add(before);
+        }
+        (from, to) = (to, from);
+    }
+    let mut sums = [0u8; WIDTH];
+    let (samples, rest) = from.as_chunks::<WIDTH>();
+    let (targets, last) = row.as_chunks_mut::<WIDTH>();
+    for (target, samples) in targets.iter_mut().zip(samples) {
+        for (sum, &sample) in sums.iter_mut().zip(samples) {
+            *sum = sum.wrapping_add(sample);
+        }
+        *target = sums;
+    }
+    for (target, (&sum, &sample)) in last.iter_mut().zip(sums.iter().zip(rest)) {
+        *target = sum.wrapping_add(sample);
+    }
+}
+
+/// Adds to each sample of `SIZE` bytes the one `channels` before it.
+#[inline(always)]
+fn accumulate<T: Copy + Default + WrappingAdd, const SIZE: usize>(
+    row: &mut [u8],
+    channels: usize,
+    read: impl Fn([u8; SIZE]) -> T,
+    write: impl Fn(T) -> [u8; SIZE],
+) {
+    let samples = row.as_chunks_mut::<SIZE>().0;
+    // The usual numbers of channels as constants: the sums stay in registers.
+    match channels {
+        1 => accumulate_pixels::<T, SIZE, 1>(samples, read, write),
+        3 => accumulate_pixels::<T, SIZE, 3>(samples, read, write),
+        4 => accumulate_pixels::<T, SIZE, 4>(samples, read, write),
+        _ => {
+            for index in channels..samples.len() {
+                let sum = read(samples[index]).add(read(samples[index - channels]));
+                samples[index] = write(sum);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn accumulate_pixels<T: Copy + Default + WrappingAdd, const SIZE: usize, const CHANNELS: usize>(
+    samples: &mut [[u8; SIZE]],
+    read: impl Fn([u8; SIZE]) -> T,
+    write: impl Fn(T) -> [u8; SIZE],
+) {
+    let mut sums = [T::default(); CHANNELS];
+    for pixel in samples.as_chunks_mut::<CHANNELS>().0 {
+        for (sum, sample) in sums.iter_mut().zip(pixel) {
+            *sum = sum.add(read(*sample));
+            *sample = write(*sum);
+        }
+    }
+}
+
+trait WrappingAdd {
+    fn add(self, other: Self) -> Self;
+}
+
+macro_rules! wrapping_add {
+    ($($type:ty)+) => {
+        $(impl WrappingAdd for $type {
+            #[inline(always)]
+            fn add(self, other: Self) -> Self {
+                self.wrapping_add(other)
+            }
+        })+
+    };
+}
+
+wrapping_add!(u8 u16 u32 u64);
+
+impl YCbCrMatrix {
+    fn rgb(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let [y_black, y_white, cb_black, cb_white, cr_black, cr_white] = self.reference;
+        let [red, green, blue] = self.luma;
+        let y = (f32::from(y) - y_black) * 255.0 / (y_white - y_black);
+        let cb = (f32::from(cb) - cb_black) * 127.0 / (cb_white - cb_black);
+        let cr = (f32::from(cr) - cr_black) * 127.0 / (cr_white - cr_black);
+        let r = y + cr * (2.0 - 2.0 * red);
+        let b = y + cb * (2.0 - 2.0 * blue);
+        let g = (y - red * r - blue * b) / green;
+        // `as` clamps.
+        [r, g, b].map(|value| (value + 0.5) as u8)
+    }
 }
