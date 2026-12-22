@@ -301,6 +301,16 @@ impl Decoder {
                 *target = *source;
                 literals = &literals[run..];
                 at += run;
+            } else if run + 32 <= literals.len()
+                && let Some(target) = out.get_mut(at..at + run + 32)
+            {
+                let source = literals.as_chunks::<32>().0;
+                let target = target.as_chunks_mut::<32>().0;
+                for (target, source) in target.iter_mut().zip(source) {
+                    *target = *source;
+                }
+                literals = &literals[run..];
+                at += run;
             } else {
                 let (source, rest) = literals.split_at_checked(run).ok_or(Error::Decompression)?;
                 let taken = run.min(out.len() - at);
@@ -446,11 +456,18 @@ impl<'a> Bits<'a> {
 /// The longest code of a literal.
 const HUFFMAN_BITS: u32 = 11;
 
+/// Four times this many bits are at most what a refill gives.
+const PAIR_BITS: u32 = 12;
+
 struct Huffman {
     /// For the next `HUFFMAN_BITS` bits, a symbol in the high byte and the length of its code.
     table: [u16; 1 << HUFFMAN_BITS],
     /// Whether there is a table.
     ready: bool,
+    /// For the next `PAIR_BITS` bits, one or two symbols: the length of their codes in the low byte,
+    /// the symbols in the next two, and their size in bits in the high one.
+    pairs: [u32; 1 << PAIR_BITS],
+    pairs_ready: bool,
 }
 
 impl Default for Huffman {
@@ -458,6 +475,8 @@ impl Default for Huffman {
         Self {
             table: [0; 1 << HUFFMAN_BITS],
             ready: false,
+            pairs: [0; 1 << PAIR_BITS],
+            pairs_ready: false,
         }
     }
 }
@@ -548,7 +567,42 @@ impl Huffman {
             }
         }
         self.ready = true;
+        self.pairs_ready = false;
         Ok(rest)
+    }
+
+    /// Makes `pairs` from `table`.
+    fn make_pairs(&mut self) {
+        let look = |index: usize| {
+            let entry = u32::from(
+                self.table[index >> (PAIR_BITS - HUFFMAN_BITS) & ((1 << HUFFMAN_BITS) - 1)],
+            );
+            (entry >> 8, entry & 63)
+        };
+        for (index, pair) in self.pairs.iter_mut().enumerate() {
+            let (first, length) = look(index);
+            let (second, more) = look(index << length);
+            *pair = if length + more <= PAIR_BITS {
+                (length + more) | first << 8 | second << 16 | 16 << 24
+            } else {
+                length | first << 8 | 8 << 24
+            };
+        }
+        self.pairs_ready = true;
+    }
+
+    /// Reads four times one or two symbols to the start of `out`, and gives how many there are.
+    #[inline(always)]
+    fn pairs(&self, buffer: &mut u64, out: &mut [u8; 8]) -> usize {
+        let (mut symbols, mut size) = (0, 0);
+        for _ in 0..4 {
+            let entry = self.pairs[(*buffer >> (64 - PAIR_BITS)) as usize];
+            *buffer <<= entry & 63;
+            symbols |= u64::from(entry >> 8 & 0xFFFF) << (size & 63);
+            size += entry >> 24;
+        }
+        *out = symbols.to_le_bytes();
+        size as usize / 8
     }
 
     #[inline(always)]
@@ -580,10 +634,11 @@ impl Huffman {
     }
 
     /// Decodes four streams at once, a quarter of the literals each.
-    fn decode_four(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    fn decode_four(&mut self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
         let (sizes, data) = data.split_first_chunk::<6>().ok_or(Error::Decompression)?;
-        let quarter = out.len().div_ceil(4);
-        if out.len() < 3 * quarter {
+        let out_len = out.len();
+        let quarter = out_len.div_ceil(4);
+        if out_len < 3 * quarter {
             return Err(Error::Decompression);
         }
         let mut starts = [0; 4];
@@ -610,31 +665,54 @@ impl Huffman {
         let (out_b, rest) = rest.split_at_mut(quarter);
         let (out_c, out_d) = rest.split_at_mut(quarter);
 
-        // The last stream is the shortest.
-        let targets = out_d.as_chunks_mut::<5>().0.iter_mut();
-        let targets = targets.zip(out_a.as_chunks_mut::<5>().0);
-        let targets = targets.zip(out_b.as_chunks_mut::<5>().0);
-        let targets = targets.zip(out_c.as_chunks_mut::<5>().0);
         let [mut a, mut b, mut c, mut d] = streams;
-        let mut done = 0;
-        for (((out_d, out_a), out_b), out_c) in targets {
-            // A damaged stream may go on in the one before it, which shows below.
-            if !(a.refill(data) && b.refill(data) && c.refill(data) && d.refill(data)) {
-                break;
+        let mut done = [0; 4];
+        // A damaged stream may go on in the one before it, which shows below.
+        let refill = |[a, b, c, d]: [&mut Stream; 4]| {
+            a.refill(data) && b.refill(data) && c.refill(data) && d.refill(data)
+        };
+        // A table of pairs takes time to make, and few long codes go by two.
+        if out_a.len() >= 1 << 12 && data.len() * 16 < out_len * 13 {
+            if !self.pairs_ready {
+                self.make_pairs();
             }
-            // 5 symbols take 55 bits.
-            for index in 0..5 {
-                out_a[index] = self.symbol(&mut a.buffer).0;
-                out_b[index] = self.symbol(&mut b.buffer).0;
-                out_c[index] = self.symbol(&mut c.buffer).0;
-                out_d[index] = self.symbol(&mut d.buffer).0;
+            while let (Some(to_a), Some(to_b), Some(to_c), Some(to_d)) = (
+                eight(out_a, done[0]),
+                eight(out_b, done[1]),
+                eight(out_c, done[2]),
+                eight(out_d, done[3]),
+            ) && refill([&mut a, &mut b, &mut c, &mut d])
+            {
+                done[0] += self.pairs(&mut a.buffer, to_a);
+                done[1] += self.pairs(&mut b.buffer, to_b);
+                done[2] += self.pairs(&mut c.buffer, to_c);
+                done[3] += self.pairs(&mut d.buffer, to_d);
             }
-            done += 5;
+        } else {
+            // The last quarter is the shortest.
+            let targets = out_d.as_chunks_mut::<5>().0.iter_mut();
+            let targets = targets.zip(out_a.as_chunks_mut::<5>().0);
+            let targets = targets.zip(out_b.as_chunks_mut::<5>().0);
+            let targets = targets.zip(out_c.as_chunks_mut::<5>().0);
+            for (((out_d, out_a), out_b), out_c) in targets {
+                if !refill([&mut a, &mut b, &mut c, &mut d]) {
+                    break;
+                }
+                // 5 symbols take 55 bits.
+                for index in 0..5 {
+                    out_a[index] = self.symbol(&mut a.buffer).0;
+                    out_b[index] = self.symbol(&mut b.buffer).0;
+                    out_c[index] = self.symbol(&mut c.buffer).0;
+                    out_d[index] = self.symbol(&mut d.buffer).0;
+                }
+                done = done.map(|done| done + 5);
+            }
         }
-        for ((stream, start), out) in [a, b, c, d]
+        for (((stream, start), out), done) in [a, b, c, d]
             .into_iter()
             .zip(starts)
             .zip([out_a, out_b, out_c, out_d])
+            .zip(done)
         {
             let left = (stream.end * 8 - stream.buffer.trailing_zeros() as usize)
                 .checked_sub(start * 8)
@@ -643,6 +721,12 @@ impl Huffman {
         }
         Ok(())
     }
+}
+
+/// The 8 bytes from `at` on.
+#[inline(always)]
+fn eight(out: &mut [u8], at: usize) -> Option<&mut [u8; 8]> {
+    out.get_mut(at..)?.first_chunk_mut()
 }
 
 /// One of four streams of literals, read from its end to its start.
@@ -903,4 +987,76 @@ fn read_counts<'a>(
     }
     let rest = data.get(end.div_ceil(8)..).ok_or(Error::Decompression)?;
     Ok((bits, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream of the codes of `symbols`.
+    fn stream(huffman: &Huffman, symbols: &[u8]) -> Vec<u8> {
+        let mut bits = vec![1];
+        for &symbol in symbols {
+            let mut codes = huffman.table.iter().enumerate();
+            let (index, entry) = codes
+                .find(|(_, entry)| (*entry >> 8) as u8 == symbol)
+                .unwrap();
+            bits.extend((0..entry & 63).map(|bit| (index >> (10 - bit) & 1) as u8));
+        }
+        let mut padded = vec![0; bits.len().next_multiple_of(8) - bits.len()];
+        padded.extend(bits);
+        let bytes = padded.chunks(8).rev();
+        bytes
+            .map(|bits| bits.iter().fold(0, |byte, bit| byte << 1 | bit))
+            .collect()
+    }
+
+    #[test]
+    fn literals_go_one_by_one_and_by_pairs() {
+        let mut huffman = Huffman::default();
+        // Codes of 1 to 10 bits, for 11 symbols.
+        huffman.read(&[137, 0xA9, 0x87, 0x65, 0x43, 0x21]).unwrap();
+        let mut random = 1u32;
+        let mut next = || {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            random >> 16
+        };
+        for size in [6, 7, 41, 1000, 16_381, 16_384, 40_003] {
+            let literals: Vec<u8> = (0..size).map(|_| (next() % 11) as u8).collect();
+            let quarter = literals.len().div_ceil(4);
+            let streams: Vec<_> = (literals.chunks(quarter))
+                .map(|symbols| stream(&huffman, symbols))
+                .collect();
+            if streams.len() < 4 {
+                continue;
+            }
+            let mut data = Vec::new();
+            for stream in &streams[..3] {
+                data.extend((stream.len() as u16).to_le_bytes());
+            }
+            data.extend(streams.concat());
+            huffman.pairs_ready = false;
+            let mut out = vec![0; literals.len()];
+            huffman.decode_four(&data, &mut out).unwrap();
+            assert!(out == literals, "{size} literals");
+            assert_eq!(huffman.pairs_ready, size > 16_380);
+
+            // Damaged streams are errors, or what one stream at a time gives.
+            for _ in 0..30 {
+                let mut data = data.clone();
+                let at = 6 + next() as usize % (data.len() - 6);
+                data[at] ^= 1 << (next() % 8);
+                let mut expected = vec![0; literals.len()];
+                let mut start = 6;
+                let valid =
+                    (streams.iter().zip(expected.chunks_mut(quarter))).all(|(stream, expected)| {
+                        start += stream.len();
+                        let data = &data[start - stream.len()..start];
+                        huffman.decode(data, expected).is_ok()
+                    });
+                assert_eq!(huffman.decode_four(&data, &mut out).is_ok(), valid);
+                assert!(!valid || out == expected);
+            }
+        }
+    }
 }
