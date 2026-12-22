@@ -104,8 +104,8 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 | Photo sans perte | 1128 | 1123 | 1210 | 0,94 | 0,87 | 0,84 |
 | Photo avec grain | 442 | 296 | 264 | 1,13 | 0,89 | 0,87 |
 | Photo 10 bits avec grain | 507 | 327 | 269 | 1,23 | 0,93 | 0,90 |
-| Photo avec restauration | 288 | 266 | 243 | 1,10 | 0,91 | 0,91 |
-| Photo 10 bits avec restauration | 347 | 312 | 260 | 1,21 | 0,97 | 0,90 |
+| Photo avec CDEF | 288 | 266 | 243 | 1,10 | 0,91 | 0,91 |
+| Photo 10 bits avec CDEF | 347 | 312 | 260 | 1,21 | 0,97 | 0,90 |
 | **Moyenne géométrique, photos** | | | | **1,09** | **0,91** | **0,90** |
 | Vidéo 720p (aom) | 16808 | 2522 | 1568 | 1,61 | 1,38 | 1,96 |
 | Vidéo 720p 10 bits | 16441 | 2706 | 2042 | 1,33 | 1,08 | 1,65 |
@@ -147,3 +147,74 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 - **Création des threads** : quatre groupes par image, 12 à 24 % du temps du thread principal à 10 threads. Un groupe permanent demande de partager les tampons autrement que par emprunt.
 - **Vidéo à 1 thread** : heifer exécute 1,6 à 2 fois plus d'instructions que l'assembleur de dav1d, réparties sur toutes les étapes. Les instructions i8mm n'y sont presque pour rien : sans elles (`--cpumask neon`), dav1d ne perd que 0 à 1,7 %. Ni les instructions explicites ni l'assembleur ne sont permis ici ([`PROJECT.md`](PROJECT.md)).
 - **Non mesuré** : la vitesse sur x86-64, avant comme après cette campagne, où dav1d a du code AVX2 et AVX-512.
+
+## Suite de décembre 2026 : photos à un thread (branche `perf/av1-photo`)
+
+Base `4a4835c`, même machine et même dav1d. Chaque étape est identique au bit près à dav1d sur 72 flux à 1, 4 et 10 threads.
+
+**Correction** : les deux photos que la campagne précédente appelait « avec restauration » n'en ont pas, l'encodeur ne l'ayant pas choisie ; leurs lignes sont renommées plus haut. Dix photos qui l'utilisent vraiment (Wiener et filtre autoguidé) ont été ajoutées : à cette base, elles étaient les plus loin de dav1d, de 17 à 39 % derrière.
+
+### Résultat
+
+Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à dav1d : en cycles à 1 thread, en temps minimal à 4 et 10 threads.
+
+| Flux | Base | Maintenant | dav1d | Gain | `h/d` 1T | `h/d` 4T | `h/d` 10T |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Photo 2 Mpx, q40 | 31,1 | 28,5 | 28,4 | -9 % | 1,00 | 0,88 | 0,84 |
+| Photo 2 Mpx, q20 | 54,2 | 51,8 | 52,8 | -5 % | 0,98 | 0,85 | 0,87 |
+| Photo 2 Mpx, q6 | 83,8 | 83,3 | 88,1 | -1 % | 0,95 | 0,86 | 0,86 |
+| Photo 4:4:4 | 58,5 | 55,1 | 55,8 | -6 % | 0,99 | 0,85 | 0,86 |
+| Photo 10 bits | 60,9 | 54,2 | 53,1 | -11 % | 1,02 | 0,90 | 0,90 |
+| Image de synthèse 720p | 5,9 | 5,9 | 5,2 | 0 % | 1,13 | 1,00 | 0,96 |
+| Image de synthèse 4:4:4 | 8,8 | 8,8 | 8,1 | 0 % | 1,09 | 1,02 | 0,99 |
+| Photo 12 Mpx | 127,6 | 121,9 | 117,9 | -4 % | 1,03 | 0,93 | 0,92 |
+| Photo 12 Mpx, tuiles | 127,8 | 122,0 | 118,1 | -5 % | 1,03 | 0,90 | 0,94 |
+| Photo sans perte | 187,4 | 187,6 | 200,7 | 0 % | 0,93 | 0,86 | 0,83 |
+| Photo avec grain | 48,7 | 43,9 | 42,9 | -10 % | 1,02 | 0,89 | 0,87 |
+| Photo 10 bits avec grain | 53,5 | 46,8 | 43,4 | -12 % | 1,08 | 0,92 | 0,90 |
+| Photo avec CDEF | 43,3 | 41,5 | 39,6 | -4 % | 1,05 | 0,91 | 0,89 |
+| Photo 10 bits avec CDEF | 50,7 | 44,8 | 41,8 | -12 % | 1,07 | 0,97 | 0,93 |
+| Restauration, aom 4:2:0, q24 | 64,5 | 59,9 | 55,3 | -7 % | 1,08 | 0,93 | 0,89 |
+| Restauration, aom 4:2:0, q40 | 49,4 | 44,4 | 39,7 | -10 % | 1,12 | 0,99 | 0,96 |
+| Restauration, aom 4:4:4, q24 | 77,4 | 70,5 | 63,8 | -9 % | 1,10 | 0,92 | 0,93 |
+| Restauration, aom 4:4:4, q40 | 58,5 | 53,8 | 47,2 | -8 % | 1,14 | 1,03 | 0,94 |
+| Restauration, aom 4:2:0 10 bits, q24 | 74,5 | 64,6 | 60,0 | -13 % | 1,08 | 0,98 | 0,94 |
+| Restauration, aom 4:2:0 10 bits, q40 | 56,7 | 47,6 | 44,1 | -16 % | 1,08 | 1,07 | 0,95 |
+| Restauration, SVT-AV1 4:2:0, q24 | 80,1 | 65,7 | 62,1 | -18 % | 1,06 | 0,96 | 0,92 |
+| Restauration, SVT-AV1 4:2:0, q40 | 57,0 | 47,0 | 42,2 | -18 % | 1,11 | 1,02 | 0,94 |
+| Restauration, SVT-AV1 4:2:0 10 bits, q24 | 86,9 | 70,1 | 64,9 | -19 % | 1,08 | 0,97 | 0,94 |
+| Restauration, SVT-AV1 4:2:0 10 bits, q40 | 61,4 | 48,8 | 44,1 | -20 % | 1,11 | 1,06 | 1,00 |
+| **Moyenne géométrique** | | | | **-9 %** | **1,05** | **0,94** | **0,92** |
+
+- **Vidéos, 1 thread** : `-3 %` de cycles en moyenne sur 8 clips, `-10 %` avec du grain en 10 bits, aucune perte.
+- **WebAssembly (`simd128`, Node, 1 thread)** : mêmes pixels, de `0` à `-8 %` de temps.
+- **Encodeur AVIF** : fichiers identiques à l'octet près, temps inchangés.
+
+### Ce qui a compté
+
+1. Restauration ligne par ligne, sur place : seules les lignes que lit la suivante sont gardées, au lieu de l'unité entière. Les photos restaurées par SVT-AV1 gagnent jusqu'à 20 %.
+2. Transformées en 16 bits pour les blocs de 10 et 12 bits dont la somme des coefficients le permet.
+3. Recherche des directions de CDEF sur 8 blocs côte à côte, et différences signées en 16 bits dans le filtre.
+4. Prédiction directionnelle en 16 bits, bords intra copiés par vecteurs entiers.
+5. Grain appliqué par blocs de taille fixe.
+6. Bords verticaux du filtre de déblocage transposés une seule fois.
+7. Contextes des coefficients lus d'un coup par masques, sans boucle de longueur variable.
+
+### Ce qui n'a rien donné (annulé)
+
+| Essai | Effet |
+|---|---|
+| Recherche vectorielle des symboles | de `0` à `+5 %` |
+| Transpositions du déblocage par valeur | `+3` à `+7 %` |
+| Réseau de `zip` en 8 bits pour ces transpositions | `+15` à `+20 %` |
+| Entrelacement de longueur variable, ou 4 fois par 2 | `+4` à `+10 %` |
+| Sauter un groupe de lignes plates dans `filter_group` | aucun gain |
+| Direction de CDEF bloc par bloc, avec chargements en diagonale | plus lent que 8 blocs côte à côte |
+| Lignes de chroma 4×4 de CDEF écrites par une fonction à part | aucun gain |
+| Éviter la copie de la dernière image d'un flux non marqué fixe | aucun gain mesurable |
+
+### Ce qui reste
+
+- **Restauration** : 6 à 14 % derrière dav1d à 1 thread. L'écart est réparti entre la restauration, la prédiction intra et les petites transformées ; aucune étape ne domine.
+- **Images de synthèse** : 9 à 13 % derrière, pour 0,7 million de cycles, surtout dans la lecture des palettes, symbole par symbole.
+- **Non essayé** : transposer en 16 bits par mots de 64 bits dans le déblocage. Un essai isolé promet `-0,8 %` sur les photos de 10 bits, pour une quarantaine de lignes.
