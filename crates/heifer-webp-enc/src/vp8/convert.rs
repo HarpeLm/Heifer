@@ -32,7 +32,7 @@ pub struct Planes {
     pub y: Vec<u8>,
     /// Both chroma planes, `8 * mb_w` wide.
     pub uv: [Vec<u8>; 2],
-    /// How much an error in each macroblock shows through its alpha: 1 when opaque, 0 when hidden.
+    /// How much an error in each macroblock matters given its alpha: 1 when opaque, 0 when hidden.
     pub coverage: Vec<f32>,
 }
 
@@ -106,7 +106,8 @@ impl Planes {
     }
 }
 
-/// See [`Planes::coverage`]: the error over white and over black goes with the square of alpha.
+/// See [`Planes::coverage`]: the error over white and over black goes with the square of alpha. Only
+/// with alpha itself for the most opaque macroblock: a faint picture is looked at for what it shows.
 fn coverage(width: usize, rgba: &[u8], threads: usize) -> Vec<f32> {
     let mb_w = width.div_ceil(16);
     let mut out = vec![0f32; mb_w * rgba.len().div_ceil(width * 4 * 16)];
@@ -129,6 +130,10 @@ fn coverage(width: usize, rgba: &[u8], threads: usize) -> Vec<f32> {
             *sum /= (lines * columns * 255 * 255) as f32;
         }
     });
+    let most = out.iter().copied().fold(0.0, f32::max);
+    if most > 0.0 {
+        out.iter_mut().for_each(|c| *c /= most.sqrt());
+    }
     out
 }
 
