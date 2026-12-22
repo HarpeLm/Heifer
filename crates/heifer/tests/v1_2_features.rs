@@ -537,7 +537,8 @@ fn cancellation_and_progress_for_grids_preview_and_sequences() {
         let events = log.lock().unwrap();
         assert_eq!(events.len(), 6);
         assert!(events.iter().all(|p| p.total == 6));
-        assert_eq!(events.last().unwrap().completed, 6);
+        // Threads may report in another order than they finish.
+        assert_eq!(events.iter().map(|p| p.completed).max(), Some(6));
     }
 
     // 3. Cancel mid-decode inside progress callback (single-threaded ensures exact stop after 1 tile).
