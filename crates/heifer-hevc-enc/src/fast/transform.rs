@@ -186,38 +186,29 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
     out
 }
 
-/// Sum of absolute Hadamard-transformed differences of an 8×8 block, on the scale of a sum of
-/// absolute differences.
-#[inline(always)]
-pub(crate) fn satd8(r: &[[i16; 8]; 8]) -> u32 {
-    let mut m = *r;
-    // Along the rows: sums of neighbours to the front, differences to the back, three times.
+/// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples in a
+/// row: sums of neighbours to the first half, differences to the second one.
+///
+/// Not inlined: next to the other steps, the compiler takes the buffers apart into single samples
+/// and loses the vector loop.
+#[inline(never)]
+fn pairs(from: &[i16; 64], to: &mut [i16; 64]) {
+    for i in 0..32 {
+        let (a, b) = (from[2 * i], from[2 * i + 1]);
+        to[i] = a + b;
+        to[i + 32] = a - b;
+    }
+}
+
+/// Sum of absolute Hadamard-transformed differences of an 8×8 block of up to 8 bits, on the scale
+/// of a sum of absolute differences. `block` is lost.
+#[inline(never)]
+pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
     for _ in 0..3 {
-        for rows in m.chunks_exact_mut(2) {
-            let v: [i16; 16] = std::array::from_fn(|i| rows[i / 8][i % 8]);
-            let mut o = [0; 16];
-            for i in 0..8 {
-                o[i] = v[2 * i] + v[2 * i + 1];
-                o[8 + i] = v[2 * i] - v[2 * i + 1];
-            }
-            // Each half holds two rows: the order of the frequencies does not matter.
-            rows[0].copy_from_slice(&[o[0], o[1], o[2], o[3], o[8], o[9], o[10], o[11]]);
-            rows[1].copy_from_slice(&[o[4], o[5], o[6], o[7], o[12], o[13], o[14], o[15]]);
-        }
+        pairs(block, buffer);
+        pairs(buffer, block);
     }
-    for step in [4, 2, 1] {
-        for y in (0..8).filter(|y| y & step == 0) {
-            for x in 0..8 {
-                let (a, b) = (m[y][x], m[y + step][x]);
-                m[y][x] = a + b;
-                m[y + step][x] = a - b;
-            }
-        }
-    }
-    let sum: u32 = m
-        .iter()
-        .map(|row| row.iter().map(|v| u32::from(v.unsigned_abs())).sum::<u32>())
-        .sum();
+    let sum: u32 = block.iter().map(|v| u32::from(v.unsigned_abs())).sum();
     (sum + 4) >> 3
 }
 
@@ -267,6 +258,6 @@ mod tests {
 
     #[test]
     fn satd_of_a_flat_block_is_its_sum() {
-        assert_eq!(satd8(&[[4; 8]; 8]), 64 * 4 / 8);
+        assert_eq!(satd8(&mut [4; 64], &mut [0; 64]), 64 * 4 / 8);
     }
 }
