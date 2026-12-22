@@ -3329,7 +3329,12 @@ impl BoxPass {
     /// A and B of the boxes of `D` rows from row `y` of the source.
     fn boxes<const D: usize>(&mut self, y: usize, eps: u8, bit_depth: u32) {
         let w = self.a.len();
-        box_row::<D>(
+        let boxes = if bit_depth == 8 {
+            box_row::<D, false>
+        } else {
+            box_row::<D, true>
+        };
+        boxes(
             std::array::from_fn(|i| ring::<5, _>(&self.sums, w, y + i)),
             std::array::from_fn(|i| ring::<5, _>(&self.squares, w, y + i)),
             (u32::from(eps), bit_depth - 8),
@@ -3469,7 +3474,7 @@ fn box_sums<const D: usize>(row: &[i16], sums: &mut [u16], squares: &mut [u32]) 
 
 /// 256 - A and B of a row of boxes, from the sums of their `D` rows.
 #[inline(never)]
-fn box_row<const D: usize>(
+fn box_row<const D: usize, const DEEP: bool>(
     sums: [&[u16]; D],
     squares: [&[u32]; D],
     (eps, bd_shift): (u32, u32),
@@ -3483,6 +3488,8 @@ fn box_row<const D: usize>(
     let n2e = n * n * eps;
     let s = ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e;
     let one_over_n = ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n;
+    // Known to be 0 for 8 bits, which saves the shifts.
+    let bd_shift = if DEEP { bd_shift } else { 0 };
     for x in 0..w {
         let (mut total, mut square) = (0u32, 0u32);
         for i in 0..D {
