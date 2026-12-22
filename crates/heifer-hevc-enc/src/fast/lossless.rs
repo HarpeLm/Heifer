@@ -17,16 +17,10 @@
 //! heifer up to 1.9 does not smooth its edges with implicit RDPCM. The slow presets also try the
 //! picture without RDPCM, with every mode in every block.
 
-use heifer_hevc_dec::contexts::ctx;
-use heifer_hevc_dec::scan::ScanType;
-
 use super::coder::ResidualTools;
-use super::intra::{Refs, predict, smooths};
+use super::intra::{Around, Refs, predict, smooths};
 use super::*;
 use crate::encoder::SpeedPreset;
-
-/// Residuals of a block of up to 32×32: 4×4 blocks in raster order, each in raster order.
-type Levels = [[i16; 16]; 64];
 
 const HORIZONTAL: u8 = 10;
 const VERTICAL: u8 = 26;
@@ -82,7 +76,7 @@ pub(crate) fn encode_lossless(
 ) -> EncodedPicture {
     let encode = |search, rdpcm| encode_with(width, height, planes, config, search, rdpcm);
     match config.speed {
-        SpeedPreset::Fast => encode(&FAST, true),
+        SpeedPreset::Fast | SpeedPreset::Fastest => encode(&FAST, true),
         SpeedPreset::Medium => encode(&MEDIUM, true),
         _ => {
             // Costs are estimates: the search of Medium wins at times. Drawings may do better with
@@ -132,10 +126,13 @@ fn encode_with(
             persistent_rice: true,
             cross_component: !mono,
         },
+        sao: false,
+        transform_skip: false,
+        qp_delta_depth: 0,
     };
-    let mut src = vec![Plane::padded(planes.y, w, h)];
+    let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
-        src.extend([Plane::padded(cb, w, h), Plane::padded(cr, w, h)]);
+        src.extend([Plane::padded(cb, w, h, CTB), Plane::padded(cr, w, h, CTB)]);
     }
     let picture = Picture {
         width: src[0].width,
@@ -186,23 +183,6 @@ struct Picture<'a> {
     rdpcm: bool,
 }
 
-/// A coding unit: one block, or four 4×4 ones.
-#[derive(Clone, Copy)]
-struct Unit {
-    x: usize,
-    y: usize,
-    log2: u8,
-    four: bool,
-    /// Per block: the prediction mode, and eighths of the residual of G that predict B and R.
-    blocks: [Choice; 4],
-}
-
-#[derive(Clone, Copy)]
-struct Choice {
-    mode: u8,
-    scales: [i8; 2],
-}
-
 /// Buffers that a thread keeps from row to row.
 struct Scratch {
     levels: Box<[Levels; 3]>,
@@ -223,61 +203,6 @@ impl Scratch {
     }
 }
 
-/// The prediction modes of a row of coding tree blocks, per 4×4 block.
-struct Modes {
-    modes: Vec<u8>,
-    stride: usize,
-    y0: usize,
-}
-
-impl Modes {
-    /// The most probable modes at `(x, y)`; those above the row count as DC.
-    fn likely(&self, x: usize, y: usize) -> [u8; 3] {
-        let at = (y - self.y0) / 4 * self.stride + x / 4;
-        let left = if x > 0 { self.modes[at - 1] } else { 1 };
-        let above = if y > self.y0 {
-            self.modes[at - self.stride]
-        } else {
-            1
-        };
-        most_probable_modes(left, above)
-    }
-
-    fn set(&mut self, x: usize, y: usize, n: usize, mode: u8) {
-        let at = (y - self.y0) / 4 * self.stride + x / 4;
-        for row in self.modes[at..].chunks_mut(self.stride).take(n / 4) {
-            row[..n / 4].fill(mode);
-        }
-    }
-}
-
-/// The most probable modes from those to the left and above (§8.4.2).
-fn most_probable_modes(a: u8, b: u8) -> [u8; 3] {
-    if a != b {
-        let c = if a != 0 && b != 0 {
-            0
-        } else if a != 1 && b != 1 {
-            1
-        } else {
-            26
-        };
-        [a, b, c]
-    } else if a < 2 {
-        [0, 1, 26]
-    } else {
-        [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32]
-    }
-}
-
-/// The scan of the levels of a block (§7.4.9.11), for luma and 4:4:4 chroma.
-fn scan_of(mode: u8, log2: u8) -> ScanType {
-    match mode {
-        6..=14 if log2 <= 3 => ScanType::Vertical,
-        22..=30 if log2 <= 3 => ScanType::Horizontal,
-        _ => ScanType::Diagonal,
-    }
-}
-
 impl Picture<'_> {
     /// Decides and codes a row of coding tree blocks; returns its substream.
     fn row(
@@ -289,11 +214,7 @@ impl Picture<'_> {
     ) -> Vec<u8> {
         let _release = Release(next, self.initial, self.width / 8);
         let y0 = row * CTB;
-        let mut modes = Modes {
-            modes: vec![1; self.width / 4 * (CTB / 4)],
-            stride: self.width / 4,
-            y0,
-        };
+        let mut modes = Modes::new(self.width, y0);
         let Scratch {
             levels,
             units,
@@ -306,32 +227,19 @@ impl Picture<'_> {
             self.decide(x, y0, &mut modes, units);
             ends.push(units.len());
         }
-        // The depth of the line above, then of the lines of this row, per 8 samples.
-        let stride = self.width / 8;
-        let mut depths = vec![0u8; stride * (1 + CTB / 8)];
-        for u in units.iter() {
-            let n = (1 << u.log2) / 8;
-            let at = ((u.y - y0) / 8 + 1) * stride + u.x / 8;
-            for line in depths[at..].chunks_mut(stride).take(n) {
-                line[..n].fill(LOG2_CTB - u.log2);
-            }
-        }
+        let mut depths = Depths::new(self.width, y0, units);
+        let stride = depths.stride;
         let above = start.wait();
-        depths[..stride].copy_from_slice(&above.depths);
+        depths.depths[..stride].copy_from_slice(&above.depths);
 
         let mut coder = Coder::new(above.contexts, std::mem::take(bytes));
         let ctbs = ends.len();
         let mut from = 0;
         for (i, &end) in ends.iter().enumerate() {
             let mut rest = units[from..end].iter();
-            self.code_tree(
-                &mut coder,
-                (i * CTB, y0),
-                LOG2_CTB,
-                &mut rest,
-                (&depths, &modes),
-                levels,
-            );
+            let mut code =
+                |coder: &mut Coder, unit: &Unit| self.code_unit(coder, unit, &modes, levels);
+            depths.code_tree(&mut coder, (i * CTB, y0), LOG2_CTB, &mut rest, &mut code);
             from = end;
             if i == 1 || ctbs == 1 {
                 let _ = next.set(RowStart {
@@ -340,7 +248,7 @@ impl Picture<'_> {
                     } else {
                         coder.contexts
                     },
-                    depths: depths[stride * (CTB / 8)..].to_vec(),
+                    depths: depths.depths[stride * (CTB / 8)..].to_vec(),
                 });
             }
             if i + 1 < ctbs || y0 + CTB < self.height {
@@ -612,51 +520,19 @@ impl Picture<'_> {
         cost
     }
 
-    /// The reference samples of a block (§8.4.4.2.2).
+    /// The reference samples of a block.
+    #[inline(always)]
     fn refs(&self, c: usize, x: usize, y: usize, n: usize, refs: &mut Refs) {
         let p = &self.src[c];
-        let s = &p.samples[..];
-        let at = y * p.width + x;
-        if x == 0 && y == 0 {
-            let middle = 1 << (self.bit_depth - 1);
-            (refs.top, refs.left) = ([middle; 66], [middle; 66]);
-            return;
-        }
-        // Blocks of the same tree block are decoded in Z order.
-        let order = |x: usize, y: usize| {
-            let spread = |v: usize| v & 4 | (v & 8) << 1 | (v & 16) << 2;
-            spread(x) | spread(y) << 1
-        };
-        let (mut below, mut right) = (0, 0);
-        if x > 0 {
-            below = n;
-            let next = y + n;
-            if next % CTB != 0 && (x % CTB == 0 || order(x - 1, next) < order(x, y)) {
-                below = 2 * n;
-            }
-            for (i, r) in refs.left[1..=below].iter_mut().enumerate() {
-                *r = s[at + i * p.width - 1];
-            }
-        }
-        if y > 0 {
-            right = n;
-            let next = x + n;
-            if next < self.width
-                && (y % CTB == 0 || (next % CTB != 0 && order(next, y - 1) < order(x, y)))
-            {
-                right = 2 * n;
-            }
-            refs.top[1..=right].copy_from_slice(&s[at - p.width..][..right]);
-        }
-        let corner = match (x > 0, y > 0) {
-            (true, true) => s[at - p.width - 1],
-            (true, false) => refs.left[1],
-            _ => refs.top[1],
-        };
-        (refs.top[0], refs.left[0]) = (corner, corner);
-        let ends = (refs.top[right], refs.left[below]);
-        refs.top[right + 1..2 * n + 2].fill(ends.0);
-        refs.left[below + 1..2 * n + 2].fill(ends.1);
+        let around = Around::new(x, y, n, self.width);
+        refs.read(
+            &p.samples,
+            p.width,
+            y * p.width + x,
+            n,
+            around,
+            self.bit_depth,
+        );
     }
 
     /// The better of the horizontal and vertical modes for a 32×32 block, and its cost.
@@ -769,46 +645,6 @@ impl Picture<'_> {
         [steps, halves]
     }
 
-    fn code_tree(
-        &self,
-        coder: &mut Coder,
-        (x, y): (usize, usize),
-        log2: u8,
-        units: &mut std::slice::Iter<'_, Unit>,
-        (depths, modes): (&[u8], &Modes),
-        levels: &mut [Levels; 3],
-    ) {
-        let Some(unit) = units.as_slice().first() else {
-            return;
-        };
-        let split = unit.log2 < log2;
-        if log2 > 3 {
-            let stride = self.width / 8;
-            let at = ((y - modes.y0) / 8 + 1) * stride + x / 8;
-            let depth = LOG2_CTB - log2;
-            let left = x > 0 && depths[at - 1] > depth;
-            let above = y > 0 && depths[at - stride] > depth;
-            let model = ctx::SPLIT_CU_FLAG + usize::from(left) + usize::from(above);
-            coder.bin(model, split);
-        }
-        if split {
-            let half = 1 << (log2 - 1);
-            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-                self.code_tree(
-                    coder,
-                    (x + dx, y + dy),
-                    log2 - 1,
-                    units,
-                    (depths, modes),
-                    levels,
-                );
-            }
-        } else {
-            units.next();
-            self.code_unit(coder, unit, modes, levels);
-        }
-    }
-
     fn code_unit(&self, coder: &mut Coder, unit: &Unit, modes: &Modes, levels: &mut [Levels; 3]) {
         coder.bin(ctx::CU_TRANSQUANT_BYPASS_FLAG, true);
         if unit.log2 == 3 {
@@ -818,22 +654,7 @@ impl Picture<'_> {
         let n = 1usize << log2;
         let blocks = &unit.blocks[..if unit.four { 4 } else { 1 }];
         let place = |k: usize| (unit.x + (k & 1) * n, unit.y + (k >> 1) * n);
-        let mut likely = [[0; 3]; 4];
-        for (k, b) in blocks.iter().enumerate() {
-            let (x, y) = place(k);
-            likely[k] = modes.likely(x, y);
-            coder.bin(ctx::PREV_INTRA_LUMA_PRED_FLAG, likely[k].contains(&b.mode));
-        }
-        for (b, likely) in blocks.iter().zip(&likely) {
-            match likely.iter().position(|&m| m == b.mode) {
-                Some(0) => coder.bypass(0, 1),
-                Some(i) => coder.bypass(1 + i as u32, 2),
-                None => {
-                    let below = likely.iter().filter(|&&m| m < b.mode).count();
-                    coder.bypass(u32::from(b.mode) - below as u32, 5);
-                }
-            }
-        }
+        code_modes(coder, unit, modes);
         let components = self.src.len();
         if components == 3 {
             // The modes of B and R are those of G, as cross-component prediction needs.
@@ -975,17 +796,5 @@ fn code_scale(coder: &mut Coder, c: usize, scale: i8) {
     }
     if scale != 0 {
         coder.bin(ctx::RES_SCALE_SIGN_FLAG + c, scale < 0);
-    }
-}
-
-/// Reorders the residuals of a block into 4×4 blocks.
-#[inline(always)]
-fn to_blocks<const N: usize>(r: &[[i16; N]; N], out: &mut [[i16; 16]]) {
-    for (rows, out) in r.chunks_exact(4).zip(out.chunks_exact_mut(N / 4)) {
-        for (j, row) in rows.iter().enumerate() {
-            for (four, out) in row.chunks_exact(4).zip(out.iter_mut()) {
-                out[4 * j..4 * j + 4].copy_from_slice(four);
-            }
-        }
     }
 }
