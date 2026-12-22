@@ -211,7 +211,8 @@ fn tile_histograms(
         place.advance(token.pixels(), width);
     }
     starts.resize(tiles(height, bits) + 1, (tokens.len(), place));
-    let rows = threads::map(tiles(height, bits), workers, |ty| {
+    // Each thread takes a megabyte per hundred tiles or so.
+    let rows = threads::map(tiles(height, bits), workers.min(4), |ty| {
         let symbols = layout.symbols();
         let mut dense = vec![0u32; cols * symbols];
         let mut used = vec![Vec::new(); cols];
