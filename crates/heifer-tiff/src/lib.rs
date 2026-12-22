@@ -191,12 +191,12 @@ pub fn decode_page(data: &[u8], page: usize) -> Result<Image, Error> {
     decode_page_with_options(data, page, &Options::default())
 }
 
-/// Like [`decode_page`], with explicit limits.
-pub fn decode_page_with_options(
+/// Like [`decode_page`], with explicit limits, and like [`decode_rgba8`] for an image of `u8`.
+pub fn decode_page_with_options<S: Sample>(
     data: &[u8],
     page: usize,
     options: &Options,
-) -> Result<Image, Error> {
+) -> Result<Image<S>, Error> {
     decode::decode_page(data, page, options)
 }
 
