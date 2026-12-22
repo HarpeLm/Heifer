@@ -254,6 +254,33 @@ fn hidden_macroblocks_are_free() {
     }
 }
 
+/// The map of the segments is most of what a soft light over black would cost.
+#[test]
+fn segments_must_save_more_than_their_map() {
+    let (width, height) = (320, 256);
+    let light: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = ((i % width) as f32 - 150.0, (i / width) as f32 - 120.0);
+            let v = 250.0 * (-(x * x + y * y) / 5000.0).exp();
+            [v as u8, (v * 0.7) as u8, (v * 0.4) as u8, 255]
+        })
+        .collect();
+    // Grain of two strengths: the error shows less in the coarse one.
+    let mut grain = picture(width, height, Content::Noise);
+    for (i, px) in grain.chunks_exact_mut(4).enumerate() {
+        let divisor = if i % 320 < 160 { 2 } else { 12 };
+        let v = px[0] / divisor + 60;
+        px[..3].fill(v);
+    }
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        // The third bit of the first partition (RFC 6386 §9.3).
+        let segmented = |rgba: &[u8]| encode(width, height, rgba, &config).unwrap()[10] >= 32;
+        assert!(!segmented(&light), "{speed:?}");
+        assert!(segmented(&grain), "{speed:?}");
+    }
+}
+
 /// Decoders cut what is over white and under black: the ringing around letters is not an error.
 #[test]
 fn black_and_white_edges_are_cheap() {
