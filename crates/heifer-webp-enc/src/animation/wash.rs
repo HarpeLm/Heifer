@@ -179,6 +179,14 @@ fn fit(
     (alpha > 0).then_some([r, g, b, alpha])
 }
 
+/// What decoders make of an alpha when they blend a pixel of alpha `new` over it.
+pub(super) fn blend_alpha(old: u8, new: u8) -> u8 {
+    match new {
+        0 => old,
+        _ => new + ((u16::from(old) * (256 - u16::from(new))) >> 8) as u8,
+    }
+}
+
 /// An opaque value after a layer of this opacity, not 0.
 pub(super) fn blend(old: u8, new: u8, alpha: u8) -> u8 {
     let [old, new, alpha] = [old, new, alpha].map(u16::from);
@@ -208,6 +216,11 @@ mod tests {
 
     #[test]
     fn blends_as_decoders() {
+        for alpha in 0..=255 {
+            assert_eq!(blend_alpha(255, alpha), 255);
+            assert_eq!(blend_alpha(0, alpha), alpha);
+        }
+        assert_eq!(blend_alpha(50, 50), 90);
         for (old, new, alpha) in (0..=255).flat_map(|a| [(a, 255 - a, 1 + a / 3), (a, 9, 255)]) {
             let alpha = u32::from(alpha);
             let kept = (255 * (256 - alpha)) >> 8;
