@@ -3,6 +3,8 @@
 //! Pixels are `0xAARRGGBB`.
 
 use super::threads;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// Number of tiles of side `1 << bits` that cover `size` pixels.
 pub(super) const fn tiles(size: usize, bits: u32) -> usize {
@@ -179,6 +181,12 @@ impl<T: Clone> TileMap<T> {
 /// Whether the colour of a pixel does not show.
 const fn is_hidden(p: u32) -> bool {
     p >> 24 == 0
+}
+
+/// Makes the fully transparent pixels alike.
+pub(super) fn clear_hidden(px: &mut [u32]) {
+    let hidden = px.iter_mut().filter(|p| is_hidden(**p));
+    hidden.for_each(|p| *p = 0);
 }
 
 /// Gives the fully transparent pixels the colours that `modes` predict, so that their residuals are
@@ -459,6 +467,193 @@ pub(super) fn cross_colour(
             }
         }
     });
+}
+
+/// How far from the image near-lossless pixels may be.
+#[derive(Clone, Copy)]
+pub(super) struct Loss {
+    /// Between the values of residuals, and the difference that no channel reaches unless it is 1.
+    pub step: i32,
+    /// What the square of a difference costs, in 1/256ths of a bit.
+    pub weight: u32,
+}
+
+/// Turns the model of exact residuals into that of residuals at multiples of the step, each of which
+/// stands for the values around it, and makes the others dear.
+pub(super) fn prefer_steps(costs: &mut ChannelCosts, loss: Loss) {
+    for costs in costs[..768].chunks_exact_mut(256) {
+        let mut shares = [0.0f32; 256];
+        let mut near = |v: i32, share: f32| shares[usize::from(v as u8)] += share;
+        for (i, &cost) in costs.iter().enumerate() {
+            let v = i32::from(i as u8 as i8);
+            let share = (-f32::from(cost) / 256.0).exp2();
+            let below = v.rem_euclid(loss.step);
+            match (2 * below).cmp(&loss.step) {
+                Ordering::Less => near(v - below, share),
+                Ordering::Greater => near(v - below + loss.step, share),
+                Ordering::Equal => {
+                    near(v - below, share / 2.0);
+                    near(v - below + loss.step, share / 2.0);
+                }
+            }
+        }
+        for (cost, share) in costs.iter_mut().zip(shares) {
+            *cost = if share > 0.0 {
+                (-super::entropy::log2(share)).clamp(0.05, 20.0) * 256.0
+            } else {
+                f32::from(*cost) + 1024.0
+            } as u16;
+        }
+    }
+}
+
+/// Whether the pixels around are the same.
+fn is_flat(px: &[u32], width: usize, i: usize) -> bool {
+    let x = i % width;
+    let same = |other: usize| px.get(other).is_none_or(|&p| p == px[i]);
+    (x == 0 || same(i - 1))
+        && (x + 1 == width || same(i + 1))
+        && same(i.wrapping_sub(width))
+        && same(i + width)
+}
+
+/// Images with more colours are left to [`approximate`].
+const MERGED_COLOURS: usize = 1 << 12;
+
+/// Gives rare colours those of more pixels near them when that is worth the difference. The same
+/// pixels stay the same, so that copies stay as long. Keeps colours that flat areas have. Returns
+/// none when there is nothing to change.
+pub(super) fn merge_colours(px: &[u32], width: usize, loss: Loss) -> Option<Vec<u32>> {
+    let mut counts = HashMap::new();
+    for (i, &p) in px.iter().enumerate() {
+        let (count, flat) = counts.entry(p).or_insert((0u32, false));
+        *count += 1;
+        *flat |= is_flat(px, width, i);
+        if counts.len() > MERGED_COLOURS {
+            return None;
+        }
+    }
+    let mut colours: Vec<_> = counts
+        .into_iter()
+        .map(|(p, (n, flat))| (n, p, flat))
+        .collect();
+    colours.sort_unstable_by(|a, b| b.cmp(a));
+    let most = (loss.step - 1).max(1) as u8;
+    let mut kept: Vec<(u32, u32)> = Vec::new();
+    let mut new = HashMap::new();
+    for (count, p, flat) in colours {
+        let cost = |&(frequent, q): &(u32, u32)| {
+            let pairs = p.to_le_bytes().into_iter().zip(q.to_le_bytes());
+            let differences = pairs.map(|(a, b)| u32::from(a.abs_diff(b)));
+            if p >> 24 != q >> 24 || differences.clone().max() > Some(u32::from(most)) {
+                return None;
+            }
+            let error: u32 = differences.map(|d| d * d).sum();
+            let n = count as f32;
+            let saved = MERGED_BITS + n * super::entropy::log2((frequent as f32 + n) / n);
+            let cost = error as f32 * n * loss.weight as f32 / 256.0 - saved;
+            (cost < 0.0).then_some((cost, q))
+        };
+        let near = if flat {
+            None
+        } else {
+            kept.iter()
+                .filter_map(cost)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        match near {
+            Some((_, q)) => {
+                new.insert(p, q);
+            }
+            None => kept.push((count, p)),
+        }
+    }
+    let changed = |p: &u32| new.get(p).copied().unwrap_or(*p);
+    (!new.is_empty()).then(|| px.iter().map(changed).collect())
+}
+
+/// Bits that a colour takes the first time.
+const MERGED_BITS: f32 = 16.0;
+
+/// Replaces `px` by pixels near those of `original` whose residuals are cheap under `costs`, which
+/// gives the model at a pixel position. `green_subtracted` tells whether `px` is what
+/// [`subtract_green`] leaves. Keeps alpha, and flat areas, where noise would show; gives hidden
+/// pixels the colours that `modes` predict.
+#[expect(clippy::too_many_arguments, reason = "one caller")]
+pub(super) fn approximate<'a>(
+    px: &mut [u32],
+    original: &[u32],
+    width: usize,
+    green_subtracted: bool,
+    modes: &TileMap<u8>,
+    cross: Option<&TileMap<Cross>>,
+    costs: impl Fn(usize, usize) -> &'a ChannelCosts,
+    loss: Loss,
+) {
+    let channel = |p: u32, shift: u32| (p >> shift & 0xff) as i32;
+    for (i, &source) in original.iter().enumerate() {
+        let (x, y) = (i % width, i / width);
+        let mut exact = [source];
+        if green_subtracted {
+            subtract_green(&mut exact);
+        }
+        px[i] = exact[0];
+        let mode = modes.tiles[(y >> modes.bits) * modes.cols + (x >> modes.bits)];
+        let mut residual = [0];
+        residuals(px, width, y, x, mode, &mut residual);
+        let predicted = sub(px[i], residual[0]);
+        if is_hidden(source) {
+            px[i] = predicted & 0x00ff_ffff;
+            continue;
+        }
+        if is_flat(original, width, i) {
+            continue;
+        }
+        let element = cross.map_or(Cross::default(), |c| {
+            c.tiles[(y >> c.bits) * c.cols + (x >> c.bits)]
+        });
+        let model = costs(x, y);
+        // The cheapest value near `wanted` when `base` is what is subtracted from it to code it.
+        let most = (loss.step - 1).max(1);
+        let nearest = |wanted: i32, base: i32, model: &[u16]| {
+            let values = (wanted - most).max(0)..=(wanted + most).min(255);
+            let cost = |v: i32| {
+                let bits = u32::from(model[usize::from((v - base) as u8)]);
+                bits + ((v - wanted) * (v - wanted)) as u32 * loss.weight
+            };
+            values.min_by_key(|&v| cost(v)).unwrap_or(wanted)
+        };
+        let base = channel(predicted, 8);
+        let green = nearest(channel(source, 8), base, &model[256..512]);
+        let coded_green = (green - base) as i8;
+        let subtracted = if green_subtracted { green } else { 0 };
+        let base = channel(predicted, 16) + subtracted;
+        let to_red = scaled(element.green_to_red, coded_green);
+        let red = nearest(channel(source, 16), base + to_red, &model[512..768]);
+        let to_blue = scaled(element.green_to_blue, coded_green)
+            + scaled(element.red_to_blue, (red - base) as i8);
+        let base = channel(predicted, 0) + subtracted;
+        let blue = nearest(channel(source, 0), base + to_blue, &model[..256]);
+        let mut new = [source & 0xff00_0000 | (red << 16 | green << 8 | blue) as u32];
+        if green_subtracted {
+            subtract_green(&mut new);
+        }
+        px[i] = new[0];
+    }
+}
+
+/// Sum of the squared differences between what [`approximate`] left and the original pixels.
+pub(super) fn error(px: &[u32], original: &[u32], green_subtracted: bool) -> u64 {
+    let shown = px.iter().zip(original).filter(|(_, q)| !is_hidden(**q));
+    let squares = shown.map(|(&p, &q)| {
+        let green = if green_subtracted { p >> 8 & 0xff } else { 0 };
+        let square = |shift: u32, green: u32| {
+            let new = (p >> shift).wrapping_add(green) as u8;
+            u64::from(new.abs_diff((q >> shift) as u8)).pow(2)
+        };
+        square(0, green) + square(8, 0) + square(16, green)
+    });
+    squares.sum()
 }
 
 /// Subtracts green from red and blue.
