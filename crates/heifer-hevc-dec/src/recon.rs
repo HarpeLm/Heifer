@@ -2,7 +2,7 @@
 //! (§8.6), and adding the residual. In-loop filters (deblocking, SAO) are applied afterwards.
 
 use crate::Error;
-use crate::filters::{self, EdgeMotion, FilterInfo, SliceFilterParams};
+use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
@@ -449,6 +449,7 @@ pub(crate) trait ReconFrame {
     fn bit_depth(&self) -> &[u8; 2];
     fn plane(&self, c: usize) -> &[Self::Sample];
     fn plane_mut(&mut self, c: usize) -> &mut [Self::Sample];
+    fn planes_mut(&mut self) -> &mut [Vec<Self::Sample>; 3];
     fn reset(&mut self, sps: &Sps);
 }
 
@@ -468,6 +469,9 @@ impl ReconFrame for Frame {
     }
     fn plane_mut(&mut self, c: usize) -> &mut [u16] {
         &mut self.planes[c]
+    }
+    fn planes_mut(&mut self) -> &mut [Vec<u16>; 3] {
+        &mut self.planes
     }
     fn reset(&mut self, sps: &Sps) {
         Frame::reset(self, sps);
@@ -490,6 +494,9 @@ impl ReconFrame for Frame8 {
     }
     fn plane_mut(&mut self, c: usize) -> &mut [u8] {
         &mut self.planes[c]
+    }
+    fn planes_mut(&mut self) -> &mut [Vec<u8>; 3] {
+        &mut self.planes
     }
     fn reset(&mut self, sps: &Sps) {
         Frame8::reset(self, sps);
@@ -1279,9 +1286,9 @@ enum SaoScratch {
 /// Reconstructs a picture from the blocks emitted by the parser.
 #[derive(Debug)]
 pub struct Reconstructor<'a, F = Frame> {
-    sps: &'a Sps,
-    pps: &'a Pps,
-    layout: CtbLayout,
+    pub(crate) sps: &'a Sps,
+    pub(crate) pps: &'a Pps,
+    pub(crate) layout: CtbLayout,
     /// Whether the picture is a single tile: intra prediction then never crosses a tile.
     single_tile: bool,
     /// The picture being reconstructed (coded size, before cropping).
@@ -1300,7 +1307,7 @@ pub struct Reconstructor<'a, F = Frame> {
     /// [`scaling_factors`] of the active scaling list; empty without one.
     factors: Vec<u8>,
     /// Information for the in-loop filters.
-    filter_info: FilterInfo,
+    pub(crate) filter_info: FilterInfo,
     /// `RefPicList0` and `RefPicList1` of the current slice: each picture and its POC.
     refs: [Vec<(&'a Frame, i32, bool)>; 2],
     /// Explicit weighted prediction of the current slice, per entry of each list.
@@ -1309,6 +1316,8 @@ pub struct Reconstructor<'a, F = Frame> {
     inter_scratch: Vec<i32>,
     /// Pre-SAO plane copy buffer, reused across components and frames.
     sao_scratch: SaoScratch,
+    /// Number of threads of the in-loop filters.
+    pub(crate) threads: usize,
     /// Deferred error (the sink interface cannot return errors).
     pub error: Option<Error>,
 }
@@ -1379,6 +1388,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         weights: [None, None],
         inter_scratch: buf.inter_scratch,
         sao_scratch,
+        threads: 1,
         error: None,
     }
 }
@@ -1426,21 +1436,17 @@ impl<'a> Reconstructor<'a, Frame> {
                 SaoScratch::U8(_) => Vec::new(),
             };
         if !skip_filters {
-            filters::deblock(
-                &mut self.frame,
-                &self.filter_info,
-                self.sps,
-                self.pps,
-                &self.layout,
-            );
+            let (widths, heights) = (self.frame.widths, self.frame.heights);
+            let mut planes = std::mem::take(&mut self.frame.planes);
+            filters::deblock(&mut planes, widths, self.filter_context());
             filters::sao(
-                &mut self.frame,
-                &self.filter_info,
-                self.sps,
-                self.pps,
-                &self.layout,
+                &mut planes,
+                widths,
+                heights,
+                self.filter_context(),
                 &mut sao_scratch,
             );
+            self.frame.planes = planes;
         }
         ReconstructorBuffers {
             frame: self.frame,
@@ -1458,13 +1464,7 @@ impl<'a> Reconstructor<'a, Frame> {
     /// on it.
     pub fn deblocked(&self) -> Frame {
         let mut frame = self.frame.clone();
-        filters::deblock(
-            &mut frame,
-            &self.filter_info,
-            self.sps,
-            self.pps,
-            &self.layout,
-        );
+        filters::deblock(&mut frame.planes, frame.widths, self.filter_context());
         frame
     }
 
@@ -1533,21 +1533,17 @@ impl<'a> Reconstructor<'a, Frame8> {
                 SaoScratch::U16(_) => Vec::new(),
             };
         if !skip_filters {
-            filters::deblock_8(
-                &mut self.frame,
-                &self.filter_info,
-                self.sps,
-                self.pps,
-                &self.layout,
-            );
-            filters::sao_8(
-                &mut self.frame,
-                &self.filter_info,
-                self.sps,
-                self.pps,
-                &self.layout,
+            let (widths, heights) = (self.frame.widths, self.frame.heights);
+            let mut planes = std::mem::take(&mut self.frame.planes);
+            filters::deblock(&mut planes, widths, self.filter_context());
+            filters::sao(
+                &mut planes,
+                widths,
+                heights,
+                self.filter_context(),
                 &mut sao_scratch8,
             );
+            self.frame.planes = planes;
         }
         let buf = ReconstructorBuffers {
             frame: orig_frame,
@@ -1563,7 +1559,63 @@ impl<'a> Reconstructor<'a, Frame8> {
     }
 }
 
+// Only crate-private methods live in this impl block.
+#[allow(private_bounds)]
+impl<'a, F: ReconFrame> Reconstructor<'a, F> {
+    /// Without scratch for the in-loop filters: for one row of CTBs of a wavefront, filtered later
+    /// with the others.
+    pub(crate) fn unfiltered(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        frame: F,
+        buf: ReconstructorBuffers,
+    ) -> Self {
+        init_reconstructor(sps, pps, frame, SaoScratch::U8(Vec::new()), buf)
+    }
+
+    /// The picture without in-loop filters, and the buffers.
+    pub(crate) fn into_unfiltered(self) -> (F, ReconstructorBuffers) {
+        let buffers = ReconstructorBuffers {
+            frame: Frame::default(),
+            decoded: self.decoded,
+            luma_residual: self.luma_residual,
+            scratch: self.scratch,
+            factors: self.factors,
+            filter_info: self.filter_info,
+            inter_scratch: self.inter_scratch,
+            sao_scratch: Vec::new(),
+        };
+        (self.frame, buffers)
+    }
+
+    /// Puts the samples `line` of component `c` in the last line of the first row of CTBs, from
+    /// sample `x` on, and marks the luma blocks there as reconstructed.
+    pub(crate) fn import_above(&mut self, c: usize, x: usize, line: &[F::Sample]) {
+        let size = self.sps.ctb_size();
+        let sh = if c == 0 {
+            1
+        } else {
+            self.sps.chroma_subsampling().1
+        };
+        let start = ((size / sh) as usize - 1) * self.frame.widths()[c] as usize + x;
+        self.frame.plane_mut(c)[start..start + line.len()].copy_from_slice(line);
+        if c == 0 {
+            self.mark_decoded(x as u32, size - 4, line.len() as u32, 4);
+        }
+    }
+}
+
 impl<'a, F> Reconstructor<'a, F> {
+    fn filter_context(&self) -> FilterContext<'_> {
+        FilterContext {
+            info: &self.filter_info,
+            sps: self.sps,
+            pps: self.pps,
+            layout: &self.layout,
+            threads: self.threads,
+        }
+    }
+
     /// Must be called before the blocks of each slice segment.
     pub fn start_slice(&mut self, header: &crate::slice::SliceHeader) {
         if !header.dependent_slice_segment_flag {
