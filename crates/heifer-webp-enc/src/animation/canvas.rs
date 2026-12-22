@@ -1,6 +1,5 @@
 //! What decoders have between two frames, and what lossy animations leave of the changes.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use super::Pixels;
@@ -24,6 +23,8 @@ const SOON: f32 = 0.35;
 /// What decoders have after the last frame. Fully transparent pixels are all zeros.
 #[derive(Debug, Clone)]
 pub(super) struct Canvas {
+    /// All its blocks.
+    pub(super) blocks: Vec<Area>,
     /// The pictures that the pixels were coded from.
     pub(super) coded: Vec<u8>,
     /// What decoders show. Empty for lossless animations, where it would be the same.
@@ -82,7 +83,7 @@ impl Area {
     }
 
     /// The blocks of a canvas.
-    pub(super) fn blocks(width: usize, height: usize) -> Vec<Self> {
+    fn blocks(width: usize, height: usize) -> Vec<Self> {
         let block = |x: usize, y: usize| Self {
             x,
             y,
@@ -104,17 +105,37 @@ impl Area {
 
 impl Canvas {
     pub(super) fn new(rgba: Vec<u8>, width: usize, lossy: bool) -> Self {
-        let blocks = if lossy {
-            width.div_ceil(BLOCK) * (rgba.len() / (width * 4)).div_ceil(BLOCK)
-        } else {
-            0
-        };
+        let blocks = Area::blocks(width, rgba.len() / (width * 4));
         Self {
             shown: if lossy { rgba.clone() } else { Vec::new() },
             coded: rgba,
-            debts: vec![0.0; blocks],
-            washes: vec![0; blocks],
+            debts: vec![0.0; blocks.len()],
+            washes: vec![0; blocks.len()],
+            blocks,
         }
+    }
+
+    /// The pixels of a row that change to show `source`, given the blocks to code again: where each
+    /// is, before and after.
+    pub(super) fn changes<'s>(
+        &'s self,
+        source: &'s [u8],
+        again: &'s [bool],
+        width: usize,
+        y: usize,
+    ) -> impl Iterator<Item = (usize, &'s [u8; 4])> {
+        let row = y * width * 4..(y + 1) * width * 4;
+        let (new, _) = source[row.clone()].as_chunks::<4>();
+        let (old, _) = self.coded[row].as_chunks::<4>();
+        let blocks = old.chunks(BLOCK).zip(new.chunks(BLOCK)).enumerate();
+        let again = &again[y / BLOCK * width.div_ceil(BLOCK)..];
+        blocks
+            .filter(|(col, (old, new))| again[*col] && old != new)
+            .flat_map(|(col, (old, new))| {
+                let pixels = old.iter().zip(new).enumerate();
+                let changed = pixels.filter(|(_, (old, new))| old != new);
+                changed.map(move |(x, (_, new))| (col * BLOCK + x, new))
+            })
     }
 
     pub(super) fn clear(&mut self, area: Area, width: usize) {
@@ -125,29 +146,28 @@ impl Canvas {
         }
     }
 
-    /// `source`, except in the blocks where the canvas is still good enough: there, what it was
-    /// coded from.
+    /// The blocks to code again to show `source`: not those where the canvas is still good enough.
+    /// All of them in lossless animations.
     ///
     /// A change waits until it is too visible, or until it has been missing for too long given how
     /// visible it is, so that slow changes and faint trails do not stay. The picture is to be shown
     /// for `duration` milliseconds.
-    pub(super) fn settle<'s>(
+    pub(super) fn settle(
         &mut self,
-        source: &'s [u8],
+        source: &[u8],
         width: usize,
         tolerance: f32,
         duration: u32,
-    ) -> Cow<'s, [u8]> {
-        if self.shown.is_empty() {
-            return source.into();
-        }
+    ) -> Vec<bool> {
         let height = source.len() / (width * 4);
         let (cols, rows) = (width.div_ceil(BLOCK), height.div_ceil(BLOCK));
-        let blocks = Area::blocks(width, height);
+        if self.shown.is_empty() {
+            return vec![true; cols * rows];
+        }
         let mut debts = std::mem::take(&mut self.debts);
         let mut excess = vec![0.0; cols * rows];
         for (index, (excess, debt)) in excess.iter_mut().zip(&mut debts).enumerate() {
-            let missing = self.missing(source, blocks[index], width, tolerance);
+            let missing = self.missing(source, self.blocks[index], width, tolerance);
             *debt = if missing.0 == 0.0 {
                 0.0
             } else {
@@ -174,13 +194,7 @@ impl Canvas {
             }
         }
         self.debts = debts;
-        let mut target = source.to_vec();
-        for index in (0..again.len()).filter(|&index| !again[index]) {
-            for row in blocks[index].rows(width) {
-                target[row.clone()].copy_from_slice(&self.coded[row]);
-            }
-        }
-        target.into()
+        again
     }
 
     /// How visible it is that a block does not show the changes since it was coded, over what is
@@ -272,32 +286,35 @@ impl Canvas {
         (excess, steady / limit)
     }
 
-    /// Makes the blocks of a frame that do not change to `target` transparent, and its translucent
-    /// pixels that do not. Whole blocks take more bits than the pixels that change, but their mask
-    /// fewer. `area` is made of whole blocks. Gives whether there are blocks to leave.
+    /// Makes the blocks of a frame that do not have to change transparent, and its translucent pixels
+    /// that do not. Whole blocks take more bits than the pixels that change, but their mask fewer.
+    /// `area` is made of whole blocks, and `rgba` is `source` there. Gives whether there are blocks
+    /// to leave.
     pub(super) fn leave_blocks(
         &self,
         rgba: &mut [u8],
-        target: &[u8],
+        again: &[bool],
         area: Area,
         width: usize,
     ) -> bool {
         let mut any = false;
         let line = area.width() * 4;
+        let cols = width.div_ceil(BLOCK);
         let rows: Vec<_> = area.rows(width).collect();
-        for (band, rows) in rgba.chunks_mut(line * BLOCK).zip(rows.chunks(BLOCK)) {
-            for x in (0..line).step_by(BLOCK * 4) {
-                let columns = x..(x + BLOCK * 4).min(line);
+        let bands = rgba.chunks_mut(line * BLOCK).zip(rows.chunks(BLOCK));
+        for (row, (band, rows)) in bands.enumerate() {
+            let first = (area.y / BLOCK + row) * cols + area.x / BLOCK;
+            for (col, x) in (0..line).step_by(LINE).enumerate() {
+                let columns = x..(x + LINE).min(line);
                 let old = |row: &Range<usize>| &self.coded[row.clone()][columns.clone()];
-                let new = |row: &Range<usize>| &target[row.clone()][columns.clone()];
-                let left = rows.iter().all(|row| old(row) == new(row));
+                let lines = || band.chunks_exact(line).map(|line| &line[columns.clone()]);
+                let left = !again[first + col] || rows.iter().map(old).eq(lines());
                 any |= left;
                 for (out, row) in band.chunks_exact_mut(line).zip(rows) {
-                    let pixels = old(row).chunks_exact(4).zip(new(row).chunks_exact(4));
                     let out = out[columns.clone()].chunks_exact_mut(4);
-                    for (px, (old, new)) in out.zip(pixels) {
+                    for (px, old) in out.zip(old(row).chunks_exact(4)) {
                         // Translucent pixels must not be blended with themselves.
-                        if left || px[3] != 255 && old == new {
+                        if left || px[3] != 255 && px == old {
                             px[3] = 0;
                         }
                     }
@@ -308,9 +325,8 @@ impl Canvas {
     }
 
     /// Counts the washes of the blocks that a frame covers.
-    fn count_washes(&mut self, area: Area, width: usize, way: &Pixels) {
-        let blocks = Area::blocks(width, self.coded.len() / (width * 4));
-        for (count, block) in self.washes.iter_mut().zip(blocks) {
+    fn count_washes(&mut self, area: Area, way: &Pixels) {
+        for (count, &block) in self.washes.iter_mut().zip(&self.blocks) {
             if area.union(block) != area {
                 continue;
             }
@@ -338,7 +354,7 @@ impl Canvas {
     /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`. Pixels that it
     /// blends are over opaque ones.
     pub(super) fn draw(&mut self, area: Area, width: usize, way: &Pixels, colours: &[u8]) {
-        self.count_washes(area, width, way);
+        self.count_washes(area, way);
         let line = area.width() * 4;
         let lines = way.rgba.chunks_exact(line).zip(colours.chunks_exact(line));
         for (row, (source, colours)) in area.rows(width).zip(lines) {
