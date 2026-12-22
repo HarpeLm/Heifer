@@ -1,0 +1,352 @@
+//! What decoders have between two frames, and what lossy animations leave of the changes.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+use super::Pixels;
+use super::wash::{blend, blend_line};
+
+/// Side of the blocks of lossy animations that are coded again or not.
+pub(super) const BLOCK: usize = 8;
+
+/// Bytes of a row of a block.
+const LINE: usize = BLOCK * 4;
+
+/// How long, in milliseconds, a change just within the tolerance may be missing.
+const PATIENCE: f32 = 80.0;
+
+/// Excess of a block, over which it is coded again with a neighbour that has to be.
+const SOON: f32 = 0.35;
+
+/// What decoders have after the last frame. Fully transparent pixels are all zeros.
+#[derive(Debug, Clone)]
+pub(super) struct Canvas {
+    /// The pictures that the pixels were coded from.
+    pub(super) coded: Vec<u8>,
+    /// What decoders show. Empty for lossless animations, where it would be the same.
+    pub(super) shown: Vec<u8>,
+    /// For each block of a lossy animation, how visible the changes that it does not show were, for
+    /// how long: see [`Canvas::settle`].
+    pub(super) debts: Vec<f32>,
+    /// For each block of a lossy animation, washes since it was coded.
+    pub(super) washes: Vec<u8>,
+}
+
+/// A rectangle of the canvas, not empty. `x` and `y` are even.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Area {
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) right: usize,
+    pub(super) bottom: usize,
+}
+
+impl Area {
+    pub(super) fn width(self) -> usize {
+        self.right - self.x
+    }
+
+    pub(super) fn height(self) -> usize {
+        self.bottom - self.y
+    }
+
+    /// The bytes of each row, in a canvas `width` pixels wide.
+    pub(super) fn rows(self, width: usize) -> impl Iterator<Item = Range<usize>> {
+        (self.y..self.bottom).map(move |y| (y * width + self.x) * 4..(y * width + self.right) * 4)
+    }
+
+    pub(super) fn pixels(self) -> usize {
+        self.width() * self.height()
+    }
+
+    /// The area of the blocks of the canvas that this touches.
+    pub(super) fn whole_blocks(self, width: usize, height: usize) -> Self {
+        Self {
+            x: self.x / BLOCK * BLOCK,
+            y: self.y / BLOCK * BLOCK,
+            right: self.right.next_multiple_of(BLOCK).min(width),
+            bottom: self.bottom.next_multiple_of(BLOCK).min(height),
+        }
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// The blocks of a canvas.
+    pub(super) fn blocks(width: usize, height: usize) -> Vec<Self> {
+        let block = |x: usize, y: usize| Self {
+            x,
+            y,
+            right: (x + BLOCK).min(width),
+            bottom: (y + BLOCK).min(height),
+        };
+        let rows = (0..height).step_by(BLOCK);
+        rows.flat_map(|y| (0..width).step_by(BLOCK).map(move |x| block(x, y)))
+            .collect()
+    }
+
+    pub(super) fn crop(self, canvas: &[u8], width: usize) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(self.pixels() * 4);
+        self.rows(width)
+            .for_each(|row| pixels.extend_from_slice(&canvas[row]));
+        pixels
+    }
+}
+
+impl Canvas {
+    pub(super) fn new(rgba: Vec<u8>, width: usize, lossy: bool) -> Self {
+        let blocks = if lossy {
+            width.div_ceil(BLOCK) * (rgba.len() / (width * 4)).div_ceil(BLOCK)
+        } else {
+            0
+        };
+        Self {
+            shown: if lossy { rgba.clone() } else { Vec::new() },
+            coded: rgba,
+            debts: vec![0.0; blocks],
+            washes: vec![0; blocks],
+        }
+    }
+
+    pub(super) fn clear(&mut self, area: Area, width: usize) {
+        for canvas in [&mut self.coded, &mut self.shown] {
+            if !canvas.is_empty() {
+                area.rows(width).for_each(|row| canvas[row].fill(0));
+            }
+        }
+    }
+
+    /// `source`, except in the blocks where the canvas is still good enough: there, what it was
+    /// coded from.
+    ///
+    /// A change waits until it is too visible, or until it has been missing for too long given how
+    /// visible it is, so that slow changes and faint trails do not stay. The picture is to be shown
+    /// for `duration` milliseconds.
+    pub(super) fn settle<'s>(
+        &mut self,
+        source: &'s [u8],
+        width: usize,
+        tolerance: f32,
+        duration: u32,
+    ) -> Cow<'s, [u8]> {
+        if self.shown.is_empty() {
+            return source.into();
+        }
+        let height = source.len() / (width * 4);
+        let (cols, rows) = (width.div_ceil(BLOCK), height.div_ceil(BLOCK));
+        let blocks = Area::blocks(width, height);
+        let mut debts = std::mem::take(&mut self.debts);
+        let mut excess = vec![0.0; cols * rows];
+        for (index, (excess, debt)) in excess.iter_mut().zip(&mut debts).enumerate() {
+            let missing = self.missing(source, blocks[index], width, tolerance);
+            *debt = if missing.0 == 0.0 {
+                0.0
+            } else {
+                *debt + missing.1 * duration as f32
+            };
+            *excess = missing.0.max(*debt / PATIENCE);
+        }
+        // Around a block to code again, those that will soon be too: together they take fewer bits.
+        let mut again = vec![false; excess.len()];
+        let mut next: Vec<usize> = (0..excess.len()).filter(|&i| excess[i] > 1.0).collect();
+        while let Some(index) = next.pop() {
+            again[index] = true;
+            excess[index] = 0.0;
+            debts[index] = 0.0;
+            let (col, row) = (index % cols, index / cols);
+            let across = (row.saturating_sub(1)..(row + 2).min(rows)).flat_map(|row| {
+                (col.saturating_sub(1)..(col + 2).min(cols)).map(move |col| (row, col))
+            });
+            for (row, col) in across {
+                if excess[row * cols + col] > SOON {
+                    excess[row * cols + col] = 0.0;
+                    next.push(row * cols + col);
+                }
+            }
+        }
+        self.debts = debts;
+        let mut target = source.to_vec();
+        for index in (0..again.len()).filter(|&index| !again[index]) {
+            for row in blocks[index].rows(width) {
+                target[row.clone()].copy_from_slice(&self.coded[row]);
+            }
+        }
+        target.into()
+    }
+
+    /// How visible it is that a block does not show the changes since it was coded, over what is
+    /// acceptable for a moment. Then the part of it which is not noise.
+    pub(super) fn missing(
+        &self,
+        source: &[u8],
+        block: Area,
+        width: usize,
+        tolerance: f32,
+    ) -> (f32, f32) {
+        self.missing_after(source, block, width, tolerance, None)
+    }
+
+    /// [`missing`](Self::missing), after a layer of this colour and opacity over an opaque block.
+    pub(super) fn missing_after(
+        &self,
+        source: &[u8],
+        block: Area,
+        width: usize,
+        tolerance: f32,
+        layer: Option<[u8; 4]>,
+    ) -> (f32, f32) {
+        // Compared with the picture that the block was coded from, not with the previous one: small
+        // changes in a row add up.
+        let [mut coding, mut change, mut total] = [[0i32; LINE]; 3];
+        let mut peaks = [0f32; LINE];
+        // Sums of the changes in 4×4 squares, where noise cancels out.
+        let mut columns = [[0i32; LINE]; 2];
+        for (y, row) in block.rows(width).enumerate() {
+            let load = |canvas: &[u8]| {
+                let canvas = &canvas[row.clone()];
+                canvas.try_into().unwrap_or_else(|_| {
+                    // At the right of the picture.
+                    let mut line = [0; LINE];
+                    line[..canvas.len()].copy_from_slice(canvas);
+                    line
+                })
+            };
+            let [new, mut coded] = [load(source), load(&self.coded)];
+            if new == coded && layer.is_none() {
+                continue;
+            }
+            let mut shown = load(&self.shown);
+            if let Some(layer) = layer {
+                blend_line(&mut coded, layer);
+                blend_line(&mut shown, layer);
+            }
+            for i in 0..LINE {
+                let [new, coded, shown] = [new[i], coded[i], shown[i]].map(i16::from);
+                let square = |v: i16| i32::from(v) * i32::from(v);
+                let changed = new - coded;
+                columns[y / 4][i] += i32::from(changed);
+                coding[i] += square(coded - shown);
+                change[i] += square(changed);
+                total[i] += square(new - shown);
+                let peak = square(changed) as f32;
+                peaks[i] += peak * peak;
+            }
+        }
+        if change.iter().skip(3).step_by(4).any(|&alpha| alpha != 0) {
+            return (f32::INFINITY, 0.0);
+        }
+        let [coding, change, total] =
+            [coding, change, total].map(|line| line.iter().sum::<i32>() as f32);
+        let peaks: f32 = peaks.iter().sum();
+        // Changes hide in the coding error, and small details stand out more than their share of
+        // the squared error.
+        let samples = (block.pixels() * 3) as f32;
+        let limit = tolerance.powi(2) * samples + coding / 4.0;
+        let excess = (change / limit)
+            .max((total - coding) / limit / 2.0)
+            .max(peaks / (4.0 * tolerance.powi(4) * samples));
+        let square = |half: &[i32], i: usize| (0..4).map(|x| half[i + 4 * x]).sum::<i32>();
+        let steady: f32 = (columns.iter().flat_map(|line| line.chunks_exact(LINE / 2)))
+            .flat_map(|half| (0..3).map(|i| (square(half, i) as f32).powi(2) / 16.0))
+            .sum();
+        (excess, steady / limit)
+    }
+
+    /// Makes the blocks of a frame that do not change to `target` transparent, and its translucent
+    /// pixels that do not. Whole blocks take more bits than the pixels that change, but their mask
+    /// fewer. `area` is made of whole blocks. Gives whether there are blocks to leave.
+    pub(super) fn leave_blocks(
+        &self,
+        rgba: &mut [u8],
+        target: &[u8],
+        area: Area,
+        width: usize,
+    ) -> bool {
+        let mut any = false;
+        let line = area.width() * 4;
+        let rows: Vec<_> = area.rows(width).collect();
+        for (band, rows) in rgba.chunks_mut(line * BLOCK).zip(rows.chunks(BLOCK)) {
+            for x in (0..line).step_by(BLOCK * 4) {
+                let columns = x..(x + BLOCK * 4).min(line);
+                let old = |row: &Range<usize>| &self.coded[row.clone()][columns.clone()];
+                let new = |row: &Range<usize>| &target[row.clone()][columns.clone()];
+                let left = rows.iter().all(|row| old(row) == new(row));
+                any |= left;
+                for (out, row) in band.chunks_exact_mut(line).zip(rows) {
+                    let pixels = old(row).chunks_exact(4).zip(new(row).chunks_exact(4));
+                    let out = out[columns.clone()].chunks_exact_mut(4);
+                    for (px, (old, new)) in out.zip(pixels) {
+                        // Translucent pixels must not be blended with themselves.
+                        if left || px[3] != 255 && old == new {
+                            px[3] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    /// Counts the washes of the blocks that a frame covers.
+    fn count_washes(&mut self, area: Area, width: usize, way: &Pixels) {
+        let blocks = Area::blocks(width, self.coded.len() / (width * 4));
+        for (count, block) in self.washes.iter_mut().zip(blocks) {
+            if area.union(block) != area {
+                continue;
+            }
+            let inside = Area {
+                x: block.x - area.x,
+                y: block.y - area.y,
+                right: block.right - area.x,
+                bottom: block.bottom - area.y,
+            };
+            let mut rows = inside.rows(area.width()).map(|row| &way.rgba[row]);
+            let coded = |row: &[u8]| row.chunks_exact(4).all(|px| px[3] == 255);
+            if way.blend
+                && !matches!(
+                    way.rgba[(inside.y * area.width() + inside.x) * 4 + 3],
+                    0 | 255
+                )
+            {
+                *count += 1;
+            } else if !way.blend || rows.all(coded) {
+                *count = 0;
+            }
+        }
+    }
+
+    /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`. Pixels that it
+    /// blends are over opaque ones.
+    pub(super) fn draw(&mut self, area: Area, width: usize, way: &Pixels, colours: &[u8]) {
+        self.count_washes(area, width, way);
+        let line = area.width() * 4;
+        let lines = way.rgba.chunks_exact(line).zip(colours.chunks_exact(line));
+        for (row, (source, colours)) in area.rows(width).zip(lines) {
+            let pixels = self.coded[row.clone()]
+                .chunks_exact_mut(4)
+                .zip(self.shown[row].chunks_exact_mut(4))
+                .zip(source.chunks_exact(4).zip(colours.chunks_exact(4)));
+            for ((coded, shown), (source, colour)) in pixels {
+                if way.blend && !matches!(source[3], 0 | 255) {
+                    for i in 0..3 {
+                        coded[i] = blend(coded[i], source[i], source[3]);
+                        shown[i] = blend(shown[i], colour[i], source[3]);
+                    }
+                } else if source[3] != 0 {
+                    coded.copy_from_slice(source);
+                    shown[..3].copy_from_slice(&colour[..3]);
+                    shown[3] = source[3];
+                } else if !way.blend {
+                    coded.fill(0);
+                    shown.fill(0);
+                }
+            }
+        }
+    }
+}
