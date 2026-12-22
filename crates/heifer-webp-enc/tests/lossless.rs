@@ -195,6 +195,32 @@ fn slower_presets_choose_no_worse_transforms() {
     }
 }
 
+/// Alpha that varies along an edge must not cost a bit for each opaque pixel.
+#[test]
+fn shadows_do_not_cost_all_the_other_pixels() {
+    let (w, h) = (200, 160);
+    let mut random = Random(3);
+    let opaque = picture(w, h, |x, _| {
+        let [r, g, b, _] = random.next().to_le_bytes();
+        [r >> 4, (g >> 4) + (x / 2) as u8, b >> 4, 255]
+    });
+    let mut shadowed = opaque.clone();
+    for (i, p) in shadowed.chunks_exact_mut(4).enumerate() {
+        let x = i as u32 % w;
+        if x < 8 {
+            p[3] = (x * 30) as u8;
+        }
+    }
+    for speed in PRESETS {
+        let [plain, shadow] =
+            [&opaque, &shadowed].map(|p| encode(w, h, p, speed, 0).unwrap().len());
+        assert!(
+            shadow < plain + (w * h / 16) as usize,
+            "{speed:?}: {plain}, {shadow}"
+        );
+    }
+}
+
 /// Payload of a chunk of a WebP file.
 fn chunk<'a>(file: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     let mut rest = &file[12..];
