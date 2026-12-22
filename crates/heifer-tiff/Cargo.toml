@@ -1,0 +1,25 @@
+[package]
+name = "heifer-tiff"
+description = "Pure-Rust TIFF decoder and encoder: classic and BigTIFF decoding, PackBits/LZW/Deflate, strips and tiles, classic TIFF encoding — no C/libtiff dependency, no unsafe code"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/heifer-tiff"
+keywords = ["tiff", "decoder", "encoder", "image"]
+categories = ["multimedia::images", "parser-implementations"]
+
+[dependencies]
+heifer-core.workspace = true
+miniz_oxide = { version = "0.8", optional = true }
+
+[features]
+default = ["deflate"]
+# Deflate-compressed strips and tiles (TIFF compression 8 and 32946).
+deflate = ["dep:miniz_oxide"]
+
+[lints]
+workspace = true
