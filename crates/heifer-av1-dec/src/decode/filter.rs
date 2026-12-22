@@ -769,7 +769,7 @@ impl<S: Sample> FrameState<'_, S> {
         let (sx, sy) = self.sub(plane);
         let mi = self.mi(row | sy, col | sx);
         self.skips[mi]
-            && self.ref_frames[mi][0] > INTRA_FRAME
+            && self.units[mi].refs[0] > INTRA_FRAME
             && inside_block(self.mi_sizes[mi], row, col, (sx, sy), pass)
     }
 
@@ -808,7 +808,7 @@ impl<S: Sample> FrameState<'_, S> {
             let r = if self.fh.is_intra() && !self.fh.allow_intrabc {
                 INTRA_FRAME as usize
             } else {
-                self.ref_frames[mi][0].max(INTRA_FRAME) as usize
+                self.units[mi].refs[0].max(INTRA_FRAME) as usize
             };
             lvl += i32::from(lf.ref_deltas[r]) << n_shift;
             if r > 0 {
