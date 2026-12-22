@@ -131,11 +131,18 @@ pub(super) struct Overlap {
     pub reference: Reference,
 }
 
+/// An inter prediction that needs no other sample of its frame.
+pub(super) enum Move {
+    Block(Inter),
+    Overlap(Overlap),
+}
+
 pub(super) type Refs = [Option<Arc<RefFrame>>; 8];
 
-/// Memory of inter prediction, reused from block to block.
-#[derive(Default)]
-pub(super) struct Buffers<S> {
+/// Makes the inter predictions, with memory reused from block to block.
+pub(super) struct Mover<S> {
+    bit_depth: u32,
+    sub: (usize, usize),
     scratch: motion::Scratch<S>,
     raw: [Vec<i16>; 2],
     pixels: Vec<S>,
@@ -227,7 +234,51 @@ impl Area {
     }
 }
 
-impl<S: Sample> Painter<S> {
+/// The samples of a plane from the top left corner of a block, and its stride.
+pub(super) fn corner<S: Sample>(plane: &mut Plane<S>, x: usize, y: usize) -> (&mut [S], usize) {
+    let start = plane.idx(x, y);
+    (&mut plane.data[start..], plane.stride)
+}
+
+impl<S: Sample> Mover<S> {
+    pub fn new(bit_depth: u32, sub: (usize, usize)) -> Self {
+        Self {
+            bit_depth,
+            sub,
+            scratch: motion::Scratch::default(),
+            raw: Default::default(),
+            pixels: Vec::new(),
+            mask: Vec::new(),
+            mask_w: 0,
+            chroma_mask: Vec::new(),
+            wide: Default::default(),
+        }
+    }
+
+    /// Makes `moves` in the `bands` of the planes, whose first columns are `x0`.
+    pub fn moves(
+        &mut self,
+        bands: &mut [filter::Band<'_, S>],
+        x0: &[usize],
+        refs: &Refs,
+        moves: &[Move],
+    ) {
+        for op in moves {
+            let (plane, x, y) = match op {
+                Move::Block(op) => (op.plane, op.x, op.y),
+                Move::Overlap(op) => (op.plane, op.x, op.y),
+            };
+            let plane = usize::from(plane);
+            let band = &mut bands[plane];
+            let start = (y - band.first) * band.stride + x - x0[plane];
+            let out = (&mut band.data[start..], band.stride);
+            match op {
+                Move::Block(op) => self.block(out, refs, op),
+                Move::Overlap(op) => self.overlap(out, refs, op),
+            }
+        }
+    }
+
     fn area(&self, plane: u8, at: (usize, usize), w: u8, h: u8) -> Area {
         Area {
             plane: usize::from(plane),
@@ -238,14 +289,13 @@ impl<S: Sample> Painter<S> {
         }
     }
 
-    /// The inter prediction process (§7.11.3.1), without the overlapped prediction.
-    pub fn inter(&mut self, planes: &mut [Plane<S>], refs: &Refs, op: &Inter) {
+    /// The inter prediction process (§7.11.3.1), without the overlapped prediction, into `out`:
+    /// samples from the corner of the block, and their stride.
+    pub fn block(&mut self, (out, stride): (&mut [S], usize), refs: &Refs, op: &Inter) {
         let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
         let ((w, h), d) = (area.size, area.depth);
-        let plane = &mut planes[area.plane];
-        let (start, stride) = (plane.idx(op.x, op.y), plane.stride);
-        let out = &mut plane.data[start..];
-        let Buffers {
+        let Self {
+            bit_depth,
             scratch,
             raw,
             pixels,
@@ -253,7 +303,8 @@ impl<S: Sample> Painter<S> {
             mask_w,
             chroma_mask,
             wide,
-        } = &mut self.inter;
+            ..
+        } = self;
         match &op.blend {
             Blend::Single(r) => {
                 area.predict::<S, Pixels>(refs, r, (out, stride), scratch, wide);
@@ -272,14 +323,9 @@ impl<S: Sample> Painter<S> {
                                 Mask::Wedge { size, sign, index } => {
                                     wedge_mask(size, sign, index, mask);
                                 }
-                                Mask::Difference(inverse) => motion::difference_mask(
-                                    a,
-                                    b,
-                                    self.bit_depth,
-                                    d.post,
-                                    inverse,
-                                    mask,
-                                ),
+                                Mask::Difference(inverse) => {
+                                    motion::difference_mask(a, b, *bit_depth, d.post, inverse, mask)
+                                }
                             }
                             *mask_w = w;
                         }
@@ -324,15 +370,13 @@ impl<S: Sample> Painter<S> {
     }
 
     /// `predict_overlap()` and the overlap blending process (§7.11.3.10).
-    pub fn overlap(&mut self, planes: &mut [Plane<S>], refs: &Refs, op: &Overlap) {
+    pub fn overlap(&mut self, (out, stride): (&mut [S], usize), refs: &Refs, op: &Overlap) {
         let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
         let (w, h) = area.size;
-        let b = &mut self.inter;
-        let pred = at_least(&mut b.pixels, w * h);
-        area.predict::<S, Pixels>(refs, &op.reference, (pred, w), &mut b.scratch, &mut b.wide);
-        let plane = &mut planes[area.plane];
-        let (start, stride) = (plane.idx(op.x, op.y), plane.stride);
-        let rows = plane.data[start..].chunks_mut(stride);
+        let pred = at_least(&mut self.pixels, w * h);
+        let (scratch, wide) = (&mut self.scratch, &mut self.wide);
+        area.predict::<S, Pixels>(refs, &op.reference, (pred, w), scratch, wide);
+        let rows = out.chunks_mut(stride);
         let mask = obmc_mask(if op.from_left { w } else { h });
         for (i, (out, pred)) in rows.zip(pred.chunks_exact(w)).enumerate() {
             let out = &mut out[..w];
@@ -572,7 +616,12 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     max_y: ((self.f.mi_rows * 4) >> sy) - 1,
                     bit_depth: self.f.bit_depth,
                 };
-                predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.paint.intra);
+                if let Some(queue) = &mut self.queue {
+                    queue.batch.ops.push(Op::Intra(plane as u8, intra));
+                } else {
+                    let out = &mut self.f.planes[plane];
+                    predict::predict_intra(out, &intra, &mut self.paint.intra);
+                }
             }
             let (mut cand_row, mut cand_col) = ((row >> sy) << sy, (col >> sx) << sx);
             let (mut pred_w, mut pred_h) = ((4 * self.b.bw4) >> sx, (4 * self.b.bh4) >> sy);
@@ -677,7 +726,16 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             h: h as u8,
             blend,
         };
-        self.paint.inter(&mut self.f.planes, &self.f.refs, &op);
+        if let Some(queue) = &mut self.queue {
+            if self.b.ref_frame[1] == INTRA_FRAME {
+                queue.batch.ops.push(Op::InterIntra(op));
+            } else {
+                queue.moves.push(Move::Block(op));
+            }
+        } else {
+            let out = corner(&mut self.f.planes[plane], x, y);
+            self.paint.inter.block(out, &self.f.refs, &op);
+        }
         if self.b.motion_mode == OBMC {
             self.overlapped(plane, w, h)?;
         }
@@ -830,7 +888,12 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             from_left,
             reference: self.f.translation(plane, x, y, cand, 0)?,
         };
-        self.paint.overlap(&mut self.f.planes, &self.f.refs, &op);
+        if let Some(queue) = &mut self.queue {
+            queue.moves.push(Move::Overlap(op));
+        } else {
+            let out = corner(&mut self.f.planes[plane], x, y);
+            self.paint.inter.overlap(out, &self.f.refs, &op);
+        }
         Ok(())
     }
 }
