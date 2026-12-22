@@ -221,6 +221,16 @@ impl Depth {
             max: ((1 << bit_depth) - 1) as i16,
         }
     }
+
+    /// The same, but constants for 8-bit samples: narrowing then is one instruction.
+    #[inline(always)]
+    fn known<S>(self) -> Self {
+        if size_of::<S>() == 1 {
+            Self::new(8)
+        } else {
+            self
+        }
+    }
 }
 
 /// How predicted samples are kept.
@@ -362,6 +372,7 @@ fn store_pixels<S: Sample, const W: usize>(
     out: &mut [S],
     out_stride: usize,
 ) {
+    let max = if size_of::<S>() == 1 { 255 } else { max };
     for (out, row) in out.chunks_mut(out_stride).zip(rows) {
         if w < W {
             for (out, v) in out[..w].iter_mut().zip(row) {
@@ -611,6 +622,7 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
 }
 
 /// The average of two `Raw` predictions, `w` values per row.
+#[inline(never)]
 pub(crate) fn average<S: Sample>(
     a: &[i16],
     b: &[i16],
@@ -619,6 +631,7 @@ pub(crate) fn average<S: Sample>(
     out: &mut [S],
     out_stride: usize,
 ) {
+    let d = d.known::<S>();
     let round = (S::BIAS + (1 << (d.post - 1))) as i16;
     let end = |a: i16, b: i16| {
         // The two rounds of a halving sum give those of the whole; what saturates is over `max`.
@@ -634,6 +647,7 @@ pub(crate) fn average<S: Sample>(
 }
 
 /// `COMPOUND_DISTANCE`: two `Raw` predictions with weights that add up to 16.
+#[inline(never)]
 pub(crate) fn weighted<S: Sample>(
     (a, b): (&[i16], &[i16]),
     (fwd, bck): (i32, i32),
@@ -642,6 +656,7 @@ pub(crate) fn weighted<S: Sample>(
     out: &mut [S],
     out_stride: usize,
 ) {
+    let d = d.known::<S>();
     let (fwd, bck, shift) = (fwd as i16, bck as i16, d.post + 4);
     let round = 16 * S::BIAS + (1 << (shift - 1));
     rows(a, b, w, out, out_stride, |_, a, b, out| {
@@ -653,6 +668,7 @@ pub(crate) fn weighted<S: Sample>(
 }
 
 /// The mask blend process (§7.11.3.14) of two `Raw` predictions, with a row of mask per row.
+#[inline(never)]
 pub(crate) fn masked<S: Sample>(
     (a, b): (&[i16], &[i16]),
     mask: &[u8],
@@ -661,6 +677,7 @@ pub(crate) fn masked<S: Sample>(
     out: &mut [S],
     out_stride: usize,
 ) {
+    let d = d.known::<S>();
     let shift = d.post + 6;
     let round = 64 * S::BIAS + (1 << (shift - 1));
     rows(a, b, w, out, out_stride, |r, a, b, out| {
@@ -682,10 +699,26 @@ fn rows<S>(
     out_stride: usize,
     f: impl Fn(usize, &[i16], &[i16], &mut [S]),
 ) {
-    let ab = a.chunks_exact(w).zip(b.chunks_exact(w));
-    for (r, (out, (a, b))) in out.chunks_mut(out_stride).zip(ab).enumerate() {
-        f(r, a, b, &mut out[..w]);
+    // Rows of a known length need no loop, or one without a remainder.
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match w {
+                $($w => {
+                    let ab = a.as_chunks::<$w>().0.iter().zip(b.as_chunks::<$w>().0);
+                    for (r, (out, (a, b))) in out.chunks_mut(out_stride).zip(ab).enumerate() {
+                        f(r, a, b, out.first_chunk_mut::<$w>().expect("a row"));
+                    }
+                })*
+                _ => {
+                    let ab = a.chunks_exact(w).zip(b.chunks_exact(w));
+                    for (r, (out, (a, b))) in out.chunks_mut(out_stride).zip(ab).enumerate() {
+                        f(r, a, b, &mut out[..w]);
+                    }
+                }
+            }
+        };
     }
+    widths!(4 8 16 32 64 128);
 }
 
 /// `(m * out + (64 - m) * pred + 32) >> 6`, the blend of inter-intra and overlapped prediction.
