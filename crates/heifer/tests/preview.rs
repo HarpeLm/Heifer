@@ -266,7 +266,7 @@ fn grid_preview_uses_u64_sums_where_u32_would_overflow() {
     for (max_w, max_h) in [(1, 1), (2, 1)] {
         let opts = PreviewOptions::new(max_w, max_h)
             .with_to_srgb(false)
-            .with_decode_options(Options::new().with_max_pixels(1024 * 1024));
+            .with_decode_options(Options::new().with_max_pixels(1088 * 1088)); // one tile
         let preview = decode_preview_rgba8(&bytes, &opts).unwrap();
         let expected = reference_downscale(&full, preview.width, preview.height);
         assert_eq!(preview.data, expected.data, "{max_w}x{max_h}");
