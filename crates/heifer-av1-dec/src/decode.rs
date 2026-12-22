@@ -121,8 +121,9 @@ const TX_64X16: usize = 18;
 const UV_CFL_PRED: u8 = 13;
 /// `RefFrame[ 0 ]` of intra blocks, intra block copy included.
 const INTRA_FRAME: i8 = 0;
-/// `RefFrames` of a unit no block of this frame has written yet.
-const REF_UNWRITTEN: i8 = -2;
+/// `RefFrames` of a unit no block of this frame has written yet: the second one of an intra block
+/// is `NONE`. Zeros, for memory that needs no writing.
+const REFS_UNWRITTEN: [i8; 2] = [0; 2];
 const MAX_VARTX_DEPTH: usize = 2;
 const MAX_REF_MV_STACK_SIZE: usize = 8;
 const REF_CAT_LEVEL: u32 = 640;
@@ -1070,11 +1071,11 @@ struct FrameState<'h, S: Sample = u16> {
 }
 
 /// What a block leaves for others in each of its 4×4 units, where it may be an inter block.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Unit {
     /// `Mvs`, row then column, in 1/8 samples.
     mvs: [[i16; 2]; 2],
-    /// `RefFrames`: `REF_UNWRITTEN` until the unit is decoded.
+    /// `RefFrames`: `REFS_UNWRITTEN` until the unit is decoded.
     refs: [i8; 2],
     /// `YModes` and `MiSizes`.
     mode: u8,
@@ -1083,20 +1084,6 @@ struct Unit {
     filters: [u8; 2],
     comp_group_idx: u8,
     compound_idx: u8,
-}
-
-impl Default for Unit {
-    fn default() -> Self {
-        Self {
-            mvs: [[0; 2]; 2],
-            refs: [REF_UNWRITTEN, NONE],
-            mode: 0,
-            size: 0,
-            filters: [0; 2],
-            comp_group_idx: 0,
-            compound_idx: 0,
-        }
-    }
 }
 
 /// [`predict::fill_rect`], with the unit in memory: inlined, it is written field by field.
