@@ -183,6 +183,17 @@ enum Way {
     Changes,
 }
 
+/// The quality for pictures of at most this opacity to look no worse than opaque ones: errors show in
+/// proportion to it. Goes half the way, as faint details show less too.
+fn quality_at(quality: f32, opacity: u8) -> f32 {
+    let step = vp8::quantizer_step(quality) * (255.0 / f32::from(opacity.max(1))).sqrt();
+    let lower = (0..quality as u32).rev().map(|quality| quality as f32);
+    lower
+        .take_while(|&quality| vp8::quantizer_step(quality) <= step)
+        .last()
+        .unwrap_or(quality)
+}
+
 impl<'a> AnimationEncoder<'a> {
     /// Starts an animation that loops forever, on a canvas of this size. `config` applies to all
     /// frames; its metadata go to the file.
@@ -523,8 +534,9 @@ impl<'a> AnimationEncoder<'a> {
             let alpha: Vec<u8> = pixels.rgba.chunks_exact(4).map(|px| px[3]).collect();
             Some(alpha::encode(width, height, &alpha, speed, threads)?)
         };
+        let opacity = pixels.rgba.chunks_exact(4).map(|px| px[3]).max();
         let config = vp8::Config::default()
-            .with_quality(self.config.quality)
+            .with_quality(quality_at(self.config.quality, opacity.unwrap_or(255)))
             .with_speed(speed)
             .with_threads(threads);
         let rgba = std::mem::take(&mut pixels.rgba);
@@ -639,5 +651,22 @@ impl<'a> AnimationEncoder<'a> {
         let Config { icc, exif, xmp, .. } = self.config;
         let (width, height) = (self.width as u32, self.height as u32);
         riff::extended(width, height, flags, [icc, exif, xmp], &chunks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translucent_pictures_take_a_lower_quality() {
+        assert_eq!(quality_at(75.0, 255), 75.0);
+        assert_eq!(quality_at(0.0, 9), 0.0);
+        let step = |opacity| vp8::quantizer_step(quality_at(75.0, opacity));
+        assert!(step(128) > step(255) && step(20) > step(128));
+        // Even times the opacity, no error is larger than those of opaque pictures.
+        for opacity in 0..=255 {
+            assert!(step(opacity) * f32::from(opacity) <= step(255) * 255.0);
+        }
     }
 }
