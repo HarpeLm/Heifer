@@ -49,11 +49,11 @@ impl Layout {
     /// Calls `f` with each symbol of a token.
     #[inline]
     pub(super) fn symbols_of(self, token: Token, p: u32, mut f: impl FnMut(usize)) {
-        if token.length > 0 {
-            f(256 + prefix(u32::from(token.length)).0);
-            f(self.distance() + prefix(token.code).0);
-        } else if token.code > 0 {
-            f(Self::CACHE + token.code as usize - 1);
+        if token.length() > 0 {
+            f(256 + prefix(token.length() as u32).0);
+            f(self.distance() + prefix(token.code()).0);
+        } else if token.code() > 0 {
+            f(Self::CACHE + token.code() as usize - 1);
         } else {
             let [b, g, r, a] = p.to_le_bytes().map(usize::from);
             f(g);
@@ -155,25 +155,42 @@ pub(super) fn histogram(px: &[u32], tokens: &[Token], layout: Layout) -> Vec<u32
     counts
 }
 
-/// The symbols that occur in a tile, with their counts. Most of the memory of large images goes there.
-type Sparse = Vec<Count>;
+/// The symbols of each tile, in raster order. Much of the memory of large images goes there.
+struct Histograms {
+    rows: Vec<TileRow>,
+    cols: usize,
+}
 
-/// A symbol in the 12 low bits, and its count: both fit, even in tiles of 512 pixels.
+struct TileRow {
+    /// Where the counts of each tile end.
+    ends: Vec<u32>,
+    counts: Vec<Count>,
+}
+
+/// A symbol in the 12 low bits, and its count: those over 15 are split.
 #[derive(Clone, Copy)]
-struct Count(u32);
+struct Count(u16);
 
 impl Count {
-    const fn new(symbol: u16, count: u32) -> Self {
-        Self(count << 12 | symbol as u32)
-    }
+    const MOST: u32 = 15;
 
     #[inline]
     const fn get(self) -> (usize, u32) {
-        ((self.0 & 0xfff) as usize, self.0 >> 12)
+        ((self.0 & 0xfff) as usize, (self.0 >> 12) as u32)
     }
 }
 
-/// Symbols of each tile, in raster order.
+impl Histograms {
+    /// The counts of tile `t`.
+    #[inline]
+    fn of(&self, t: usize) -> &[Count] {
+        let row = &self.rows[t / self.cols];
+        let col = t % self.cols;
+        let start = if col == 0 { 0 } else { row.ends[col - 1] };
+        &row.counts[start as usize..row.ends[col] as usize]
+    }
+}
+
 fn tile_histograms(
     px: &[u32],
     width: usize,
@@ -181,7 +198,7 @@ fn tile_histograms(
     layout: Layout,
     bits: u32,
     workers: usize,
-) -> Vec<Sparse> {
+) -> Histograms {
     let height = px.len() / width;
     let cols = tiles(width, bits);
     // First token that starts in each row of tiles, and its position.
@@ -210,13 +227,25 @@ fn tile_histograms(
             });
             place.advance(token.pixels(), width);
         }
-        let tiles = used.iter().zip(dense.chunks_exact(symbols));
-        let count = |counts: &[u32], s: u16| Count::new(s, counts[usize::from(s)]);
-        tiles
-            .map(|(used, counts)| used.iter().map(|&s| count(counts, s)).collect())
-            .collect::<Vec<Sparse>>()
+        let mut row = TileRow {
+            ends: Vec::with_capacity(cols),
+            counts: Vec::with_capacity(used.iter().map(Vec::len).sum()),
+        };
+        for (used, dense) in used.iter().zip(dense.chunks_exact(symbols)) {
+            for &s in used {
+                let mut left = dense[usize::from(s)];
+                while left > 0 {
+                    let some = left.min(Count::MOST);
+                    row.counts.push(Count((some as u16) << 12 | s));
+                    left -= some;
+                }
+            }
+            row.ends.push(row.counts.len() as u32);
+        }
+        row.counts.shrink_to_fit();
+        row
     });
-    rows.into_iter().flatten().collect()
+    Histograms { rows, cols }
 }
 
 /// Estimated bits of the header of a code for these counts.
@@ -367,8 +396,9 @@ pub(super) fn cluster(
     } else {
         // Tiles of similar cost per symbol under the code of the whole image.
         let costs = one.groups.costs(0);
-        let used = histograms.iter().enumerate().filter(|(_, h)| !h.is_empty());
-        let mut order: Vec<(u32, u32)> = used
+        let mut order: Vec<(u32, u32)> = (0..map.tiles.len())
+            .map(|t| (t, histograms.of(t)))
+            .filter(|(_, h)| !h.is_empty())
             .map(|(t, h)| {
                 let count: u32 = h.iter().map(|s| s.get().1).sum();
                 ((tile_cost(h, costs) / u64::from(count)) as u32, t as u32)
@@ -411,16 +441,16 @@ fn finish(map: TileMap<u16>, counts: Vec<Vec<u32>>, layout: Layout) -> Clusterin
     }
 }
 
-fn tile_cost(histogram: &Sparse, costs: &[u16]) -> u64 {
+fn tile_cost(histogram: &[Count], costs: &[u16]) -> u64 {
     let cost = |(s, n): (usize, u32)| u64::from(n) * u64::from(costs[s]);
     histogram.iter().map(|c| cost(c.get())).sum()
 }
 
-fn collect(histograms: &[Sparse], groups: &[u16], count: usize, layout: Layout) -> Vec<Vec<u32>> {
+fn collect(histograms: &Histograms, groups: &[u16], count: usize, layout: Layout) -> Vec<Vec<u32>> {
     let mut counts = vec![vec![0; layout.symbols()]; count];
-    for (h, &g) in histograms.iter().zip(groups) {
+    for (t, &g) in groups.iter().enumerate() {
         let counts = &mut counts[usize::from(g)];
-        for (s, n) in h.iter().map(|c| c.get()) {
+        for (s, n) in histograms.of(t).iter().map(|c| c.get()) {
             counts[s] += n;
         }
     }
@@ -429,7 +459,7 @@ fn collect(histograms: &[Sparse], groups: &[u16], count: usize, layout: Layout) 
 
 /// Moves each tile to the group that codes it best, and drops the groups left empty.
 fn reassign(
-    histograms: &[Sparse],
+    histograms: &Histograms,
     map: &mut TileMap<u16>,
     counts: &mut Vec<Vec<u32>>,
     layout: Layout,
@@ -466,7 +496,7 @@ fn reassign(
         (ty * cols..(ty + 1) * cols)
             .map(|t| {
                 sums.copy_from_slice(&naming);
-                for (s, n) in histograms[t].iter().map(|c| c.get()) {
+                for (s, n) in histograms.of(t).iter().map(|c| c.get()) {
                     let all = &costs[s * count..][..count];
                     for (sum, &cost) in sums.iter_mut().zip(all) {
                         *sum += n * u32::from(cost);
