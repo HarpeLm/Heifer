@@ -9,7 +9,7 @@ use std::fmt;
 use crate::hevc::unescape_rbsp;
 use heifer_isobmff::ItemId;
 
-use crate::{Error, webp};
+use crate::{Error, format};
 
 /// How the samples of a depth map map to depth or disparity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl DepthInfo {
     /// }
     /// ```
     pub fn read(bytes: &[u8], id: ItemId) -> Result<Option<Self>, Error> {
-        let file = webp::heif(bytes)?;
+        let file = format::heif(bytes)?;
         let Some(data) = file.auxiliary_subtypes(id)? else {
             return Ok(None);
         };
