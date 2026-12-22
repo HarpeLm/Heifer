@@ -36,43 +36,16 @@ pub fn encode(
     vp8l::check_alpha(width, height, alpha)?;
     let threads = effective(threads);
     let row = width as usize;
-    let mut filters: Vec<Filter> = match speed {
-        SpeedPreset::Slow | SpeedPreset::Thorough => FILTERS.to_vec(),
-        SpeedPreset::Fast | SpeedPreset::Medium => {
-            let mut bits = map(FILTERS.len(), threads, |i| {
-                vp8l::estimate_alpha(row, &filtered(alpha, row, FILTERS[i]))
-            });
-            // The estimate has one predictor for the plane. Choosing one for each tile, as Medium
-            // does, gains more without a filter.
-            if speed == SpeedPreset::Medium {
-                bits[0] *= 0.8;
-            }
-            let best = (0..FILTERS.len()).min_by(|&a, &b| bits[a].total_cmp(&bits[b]));
-            best.map(|i| FILTERS[i]).into_iter().collect()
-        }
-    };
-    let try_all = |filters: &[Filter], speed| {
-        let together = threads.min(filters.len());
-        map(filters.len(), together, |i| {
-            let plane = filtered(alpha, row, filters[i]);
-            vp8l::encode_alpha(width, height, &plane, speed, threads.div_ceil(together))
-        })
-    };
-    if speed == SpeedPreset::Slow {
-        // Searching takes long: leave out what a faster preset finds more than 10% worse
-        // than the best, or no smaller than the plane.
-        let sizes: Vec<usize> = try_all(&filters, SpeedPreset::Thorough)
-            .into_iter()
-            .map(|r| r.map(|s| s.len()))
-            .collect::<Result<_, _>>()?;
-        let limit = sizes.iter().min().map_or(0, |&s| s + s / 10);
-        let mut sizes = sizes.into_iter();
-        filters.retain(|_| sizes.next().is_some_and(|s| s <= limit && s < alpha.len()));
-    }
-    let trials = try_all(&filters, speed);
+    let slow = matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow);
+    let filters = promising(alpha, row, slow);
+    let together = threads.min(filters.len());
+    let trials = map(filters.len(), together, |i| {
+        let plane = filtered(alpha, row, filters[i]);
+        let predict = filters[i] == Filter::None;
+        vp8l::encode_plane(row, &plane, speed, predict, threads.div_ceil(together))
+    });
     let mut best = (0, alpha.to_vec());
     for (filter, stream) in filters.into_iter().zip(trials) {
-        let stream = stream?;
         if stream.len() < best.1.len() {
             best = (VP8L | (filter as u8) << 2, stream);
         }
@@ -80,6 +53,35 @@ pub fn encode(
     let (flags, mut payload) = best;
     payload.insert(0, flags);
     Ok(payload)
+}
+
+/// The filters worth a full encoding.
+fn promising(alpha: &[u8], width: usize, slow: bool) -> Vec<Filter> {
+    // Values that share a pixel once encoded, which their differences would not.
+    const PACKED: usize = 16;
+    // Pixels of a plane that is quick to encode twice.
+    const SMALL: usize = 1 << 14;
+    let mut seen = [false; 256];
+    alpha.iter().for_each(|&v| seen[usize::from(v)] = true);
+    if seen.iter().filter(|&&s| s).count() <= PACKED {
+        return vec![Filter::None];
+    }
+    let estimate = |f| (vp8l::estimate_plane(width, &filtered(alpha, width, f)), f);
+    let mut ranking = FILTERS.map(estimate);
+    ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let count = match (slow, alpha.len() <= SMALL) {
+        (true, _) => 4,
+        (false, true) => 2,
+        (false, false) => 1,
+    };
+    let limit = ranking[0].0 * 1.2;
+    let close = ranking.into_iter().take(count).filter(|r| r.0 <= limit);
+    let mut filters: Vec<Filter> = close.map(|r| r.1).collect();
+    // The slower presets may predict without a filter.
+    if slow && !filters.contains(&Filter::None) {
+        filters.push(Filter::None);
+    }
+    filters
 }
 
 /// The plane minus the predictions of `filter`. Where there is no pixel above or to the left, all
