@@ -1,0 +1,235 @@
+//! Transforms of the fast engine (H.265 §8.6.4), written for vector registers: the first pass
+//! works on whole rows, the second one adds rows of the basis weighted by each sample, so that
+//! nothing is transposed.
+
+use heifer_hevc_dec::recon::DCT32;
+
+/// Half of a transform matrix, for its even or its odd frequencies: the other half follows from
+/// the symmetry.
+type Half = [[i32; 16]; 16];
+
+struct Basis {
+    /// Per parity of the frequency: `[frequency / 2][position]`.
+    by_frequency: [Half; 2],
+    /// The same as `[position][frequency / 2]`.
+    by_position: [Half; 2],
+}
+
+const fn basis(n: usize) -> Basis {
+    let mut b = Basis {
+        by_frequency: [[[0; 16]; 16]; 2],
+        by_position: [[[0; 16]; 16]; 2],
+    };
+    let mut k = 0;
+    while k < n {
+        let mut x = 0;
+        while x < n / 2 {
+            let v = DCT32[k * (32 / n)][x];
+            b.by_frequency[k % 2][k / 2][x] = v;
+            b.by_position[k % 2][x][k / 2] = v;
+            x += 1;
+        }
+        k += 1;
+    }
+    b
+}
+
+/// The matrices of 4 to 32 samples.
+static BASES: [Basis; 4] = [basis(4), basis(8), basis(16), basis(32)];
+
+/// Samples handled at once: a vector register holds them.
+const LANES: usize = 4;
+
+/// The sum of the first `weights.len()` rows, each times its weight.
+#[inline(always)]
+fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
+    for x in (0..N).step_by(LANES) {
+        let mut sum = [add; LANES];
+        for (row, &w) in rows.iter().zip(weights) {
+            let row: &[i32; LANES] = row[x..x + LANES].try_into().expect("four samples");
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += w * v;
+            }
+        }
+        out[x..x + LANES].copy_from_slice(&sum);
+    }
+}
+
+/// `H` sums over the values, each times its row of weights.
+#[inline(always)]
+fn combine<const H: usize>(values: &[i32], weights: &Half) -> [i32; H] {
+    let mut out = [0; H];
+    for l in (0..H).step_by(LANES) {
+        let lanes = LANES.min(H - l);
+        let mut sum = [0; LANES];
+        for (&v, w) in values.iter().zip(weights) {
+            let w: &[i32; LANES] = w[l..l + LANES].try_into().expect("four weights");
+            for (s, &w) in sum.iter_mut().zip(w) {
+                *s += w * v;
+            }
+        }
+        out[l..l + lanes].copy_from_slice(&sum[..lanes]);
+    }
+    out
+}
+
+/// Forward DCT of a residual; `H` is `N / 2`. Same results as `transform::forward_transform`.
+#[inline(always)]
+pub(crate) fn forward<const N: usize, const H: usize>(
+    r: &[[i32; N]; N],
+    bit_depth: u8,
+) -> [[i32; N]; N] {
+    let log2 = N.trailing_zeros() as i32;
+    let basis = &BASES[log2 as usize - 2];
+    let (shift1, shift2) = (log2 + i32::from(bit_depth) - 9, log2 + 6);
+    let mut folded = [[[0; N]; H]; 2];
+    for y in 0..H {
+        for x in 0..N {
+            folded[0][y][x] = r[y][x] + r[N - 1 - y][x];
+            folded[1][y][x] = r[y][x] - r[N - 1 - y][x];
+        }
+    }
+    let mut out = [[0; N]; N];
+    for (k, out) in out.iter_mut().enumerate() {
+        let mut row = [0; N];
+        let weights = &basis.by_frequency[k % 2][k / 2][..H];
+        weigh(&folded[k % 2], weights, &mut row, 1 << shift1 >> 1);
+        let mut half = [[0; H]; 2];
+        for x in 0..H {
+            let (a, b) = (row[x] >> shift1, row[N - 1 - x] >> shift1);
+            half[0][x] = a + b;
+            half[1][x] = a - b;
+        }
+        let even: [i32; H] = combine(&half[0], &basis.by_position[0]);
+        let odd: [i32; H] = combine(&half[1], &basis.by_position[1]);
+        for ((out, e), o) in out.chunks_exact_mut(2).zip(even).zip(odd) {
+            out[0] = (e + (1 << (shift2 - 1))) >> shift2;
+            out[1] = (o + (1 << (shift2 - 1))) >> shift2;
+        }
+    }
+    out
+}
+
+/// Inverse DCT of coefficients that are zero from column `width` and row `height` on.
+#[inline(always)]
+pub(crate) fn inverse<const N: usize, const H: usize>(
+    c: &[[i32; N]; N],
+    (width, height): (usize, usize),
+    bit_depth: u8,
+) -> [[i32; N]; N] {
+    let basis = &BASES[N.trailing_zeros() as usize - 2];
+    let shift2 = 20 - i32::from(bit_depth);
+    let mut rows = [[[0; N]; H]; 2];
+    for (k, row) in c[..height].iter().enumerate() {
+        rows[k % 2][k / 2] = *row;
+    }
+    let (evens, odds) = (height.div_ceil(2), height / 2);
+    let (left, right) = (width.div_ceil(2), width / 2);
+    let mut out = [[0; N]; N];
+    for y in 0..H {
+        let (mut even, mut odd) = ([0; N], [0; N]);
+        weigh(&rows[0][..evens], &basis.by_position[0][y], &mut even, 64);
+        weigh(&rows[1][..odds], &basis.by_position[1][y], &mut odd, 0);
+        let mut both = [[0; N]; 2];
+        for x in 0..N {
+            both[0][x] = ((even[x] + odd[x]) >> 7).clamp(-32768, 32767);
+            both[1][x] = ((even[x] - odd[x]) >> 7).clamp(-32768, 32767);
+        }
+        for (row, y) in both.iter().zip([y, N - 1 - y]) {
+            let mut half = [[0; H]; 2];
+            for x in 0..H {
+                half[0][x] = row[2 * x];
+                half[1][x] = row[2 * x + 1];
+            }
+            let even: [i32; H] = combine(&half[0][..left], &basis.by_frequency[0]);
+            let odd: [i32; H] = combine(&half[1][..right], &basis.by_frequency[1]);
+            for x in 0..H {
+                let (e, o) = (even[x] + (1 << (shift2 - 1)), odd[x]);
+                out[y][x] = (e + o) >> shift2;
+                out[y][N - 1 - x] = (e - o) >> shift2;
+            }
+        }
+    }
+    out
+}
+
+/// Sum of absolute Hadamard-transformed differences of an 8×8 block, on the scale of a sum of
+/// absolute differences.
+#[inline(always)]
+pub(crate) fn satd8(r: &[[i16; 8]; 8]) -> u32 {
+    let mut m = *r;
+    // Along the rows: sums of neighbours to the front, differences to the back, three times.
+    for _ in 0..3 {
+        for rows in m.chunks_exact_mut(2) {
+            let v: [i16; 16] = std::array::from_fn(|i| rows[i / 8][i % 8]);
+            let mut o = [0; 16];
+            for i in 0..8 {
+                o[i] = v[2 * i] + v[2 * i + 1];
+                o[8 + i] = v[2 * i] - v[2 * i + 1];
+            }
+            // Each half holds two rows: the order of the frequencies does not matter.
+            rows[0].copy_from_slice(&[o[0], o[1], o[2], o[3], o[8], o[9], o[10], o[11]]);
+            rows[1].copy_from_slice(&[o[4], o[5], o[6], o[7], o[12], o[13], o[14], o[15]]);
+        }
+    }
+    for step in [4, 2, 1] {
+        for y in (0..8).filter(|y| y & step == 0) {
+            for x in 0..8 {
+                let (a, b) = (m[y][x], m[y + step][x]);
+                m[y][x] = a + b;
+                m[y + step][x] = a - b;
+            }
+        }
+    }
+    let sum: u32 = m
+        .iter()
+        .map(|row| row.iter().map(|v| u32::from(v.unsigned_abs())).sum::<u32>())
+        .sum();
+    (sum + 4) >> 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transform::forward_transform;
+
+    /// A residual with all frequencies.
+    fn residual<const N: usize>(max: i32) -> [[i32; N]; N] {
+        let mut seed = 3u32;
+        [[0; N]; N].map(|row| {
+            row.map(|_: i32| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as i32 % (2 * max + 1) - max
+            })
+        })
+    }
+
+    fn check<const N: usize, const H: usize>() {
+        for depth in [8, 10] {
+            let r = residual::<N>((1 << depth) - 1);
+            let c = forward::<N, H>(&r, depth);
+            let mut expected = vec![0; N * N];
+            let log2 = N.trailing_zeros() as u8;
+            forward_transform(r.as_flattened(), log2, false, depth, &mut expected);
+            assert_eq!(c.as_flattened(), expected);
+            // The way back only loses the rounding.
+            let back = inverse::<N, H>(&c, (N, N), depth);
+            for (a, b) in back.as_flattened().iter().zip(r.as_flattened()) {
+                assert!(a.abs_diff(*b) <= 16, "{N} {depth}: {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn forward_matches_the_other_engine() {
+        check::<4, 2>();
+        check::<8, 4>();
+        check::<16, 8>();
+        check::<32, 16>();
+    }
+
+    #[test]
+    fn satd_of_a_flat_block_is_its_sum() {
+        assert_eq!(satd8(&[[4; 8]; 8]), 64 * 4 / 8);
+    }
+}
