@@ -581,3 +581,117 @@ fn smpte_428_xyz_nclx_decodes_to_srgb() {
         );
     }
 }
+
+/// `read_info` must give the depth of the decoded pixels, wherever a file says that its pictures
+/// are YCgCo-Re (16) or -Ro (17), which are coded 2 or 1 bits deeper.
+#[test]
+fn info_gives_the_decoded_depth_of_ycgco_r() {
+    use heifer_hevc_enc::encoder::{
+        ChromaFormat, CodingOptions, EncoderConfig, Planes16, encode_picture16_with,
+    };
+    use heifer_isobmff::boxes::HevcConfig;
+    use heifer_isobmff::writer::{HeifWriter, ImageSpec, SequenceTrack};
+
+    fn check(name: &str, file: &[u8], depth: u8) {
+        let info = heifer::read_info(file).unwrap();
+        assert_eq!(info.bit_depth, depth, "{name}");
+        let reader = heifer::read_info_reader(std::io::Cursor::new(file)).unwrap();
+        assert_eq!(info, reader, "{name}");
+        if !info.has_primary_image {
+            let frame = heifer::decode_sequence_frame(file, 0).unwrap();
+            assert_eq!(frame.bit_depth, depth, "{name}");
+            return;
+        }
+        let image = heifer::decode(file).unwrap();
+        assert_eq!(image.bit_depth, depth, "{name}");
+        let region = heifer::decode_region(file, heifer::Region::new(8, 8, 8, 8)).unwrap();
+        assert_eq!(region, image.crop(8, 8, 8, 8), "{name}");
+        let preview = heifer::PreviewOptions::new(16, 16);
+        assert!(
+            heifer::decode_preview_rgba8(file, &preview).is_ok(),
+            "{name}"
+        );
+    }
+
+    let samples: Vec<u16> = (0..64 * 64).map(|i| 400 + i % 128).collect();
+    for (matrix, depth) in [(16, 8), (17, 9)] {
+        // The matrix is only in the stream, not in an `nclx` property.
+        let picture = encode_picture16_with(
+            64,
+            64,
+            Planes16 {
+                y: &samples,
+                chroma: Some((&samples, &samples)),
+                bit_depth: 10,
+            },
+            &CodingOptions::new(ChromaFormat::Chroma444, false),
+            &EncoderConfig::default().with_colour((1, 13, matrix)),
+        )
+        .unwrap();
+        let config = HevcConfig::new(
+            picture.profile_idc,
+            picture.level_idc,
+            picture.chroma_format,
+            10,
+            picture.parameter_sets.clone(),
+        );
+        let spec = ImageSpec::new(64, 64, config.clone(), &picture.slices);
+        let mut writer = HeifWriter::new();
+        let image = writer.add_image(&spec);
+        check("hvc1", &writer.finish(), depth);
+
+        let mut writer = HeifWriter::new();
+        let tiles = [writer.add_image(&spec), writer.add_image(&spec)];
+        let grid = writer.add_grid(1, 2, 128, 64, &tiles, None, None);
+        writer.set_primary(grid);
+        check("grid", &writer.finish(), depth);
+
+        let mut writer = HeifWriter::new();
+        writer.add_image(&spec);
+        let overlay = writer.add_overlay(64, 64, [0, 0, 0, 65535], &[(image, 0, 0)], None);
+        writer.set_primary(overlay);
+        check("iovl", &writer.finish(), depth);
+
+        let mut track = SequenceTrack::new(64, 64, 10, config);
+        track.add_sample(&picture.slices, 1, true);
+        let mut writer = HeifWriter::new();
+        writer.set_sequence(track);
+        check("sequence", &writer.finish(), depth);
+    }
+
+    #[cfg(feature = "avif-encoder")]
+    for (matrix, depth) in [(16, 8), (17, 9)] {
+        use heifer_av1_enc::encoder as av1;
+        let planes = av1::Planes {
+            y: &samples,
+            chroma: Some((&samples, &samples)),
+            bit_depth: 10,
+        };
+        let config = av1::EncoderConfig::default()
+            .with_chroma_format(av1::ChromaFormat::Yuv444)
+            .with_colour((1, 13, matrix));
+        let picture = av1::encode_image(64, 64, planes, &config).unwrap();
+        // The sequence header is optional in `av1C`.
+        for header in [picture.sequence_header.clone(), Vec::new()] {
+            let config = heifer_isobmff::boxes::Av1Config::new(
+                picture.profile,
+                picture.level_idx,
+                10,
+                false,
+                false,
+                false,
+                header,
+            );
+            let spec = heifer_isobmff::writer::Av1ImageSpec::new(64, 64, config, &picture.data);
+            for grid in [false, true] {
+                let mut writer = HeifWriter::new();
+                let tiles = [writer.add_av1_image(&spec), writer.add_av1_image(&spec)];
+                if grid {
+                    let id = writer.add_grid(1, 2, 128, 64, &tiles, None, None);
+                    writer.set_primary(id);
+                }
+                check("av01", &writer.finish(), depth);
+            }
+        }
+    }
+}
