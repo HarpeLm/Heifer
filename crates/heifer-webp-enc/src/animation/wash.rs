@@ -39,11 +39,11 @@ impl Wash {
     pub fn find(
         canvas: &Canvas,
         source: &[u8],
-        target: &[u8],
+        again: &[bool],
         width: usize,
         tolerance: f32,
     ) -> Option<Self> {
-        let blocks = Area::blocks(width, source.len() / (width * 4));
+        let blocks = &canvas.blocks;
         let same =
             |a: &[u8], b: &[u8], block: Area| block.rows(width).all(|r| a[r.clone()] == b[r]);
         let opaque = |rgba: &[u8], block: Area| {
@@ -54,12 +54,13 @@ impl Wash {
         let mut washable = Vec::new();
         let mut code = 0;
         for (index, &block) in blocks.iter().enumerate() {
-            let again = !same(&canvas.coded, target, block);
+            if same(&canvas.coded, source, block) {
+                continue;
+            }
+            let again = again[index];
             if again {
                 steps[index] = Step::Code;
                 code += 1;
-            } else if same(&canvas.coded, source, block) {
-                continue;
             }
             if canvas.washes[index] < MAX_WASHES
                 && opaque(source, block)
@@ -242,7 +243,7 @@ mod tests {
             px[..3].iter_mut().for_each(|v| *v = value(*v));
         });
         let canvas = Canvas::new(old.clone(), width, true);
-        let wash = Wash::find(&canvas, &new, &new, width, 3.0).unwrap();
+        let wash = Wash::find(&canvas, &new, &[true; 240], width, 3.0).unwrap();
         assert!((24..=28).contains(&wash.layer[3]), "{:?}", wash.layer);
         assert!(wash.layer[..3].iter().all(|&v| v < 16), "{:?}", wash.layer);
         for (index, step) in wash.steps.iter().enumerate() {
@@ -250,6 +251,6 @@ mod tests {
             let expected = if corner { Step::Code } else { Step::Wash };
             assert_eq!(*step, expected, "block {index}");
         }
-        assert!(Wash::find(&canvas, &old, &old, width, 3.0).is_none());
+        assert!(Wash::find(&canvas, &old, &[true; 240], width, 3.0).is_none());
     }
 }
