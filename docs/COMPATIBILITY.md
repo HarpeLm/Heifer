@@ -20,7 +20,7 @@ every codec that `libheif` can load.
 | Transforms | Rotation, mirror and crop are applied to display coordinates | Region requests use the displayed image geometry |
 | Limits | Pixel, memory and thread limits are explicit options | Configure `Options` for uploads and other untrusted files |
 | Metadata | EXIF, XMP, ICC and IPTC can be read; selected metadata can be remuxed losslessly | Metadata writing is intentionally narrower than a general metadata editor |
-| Codec scope | HEVC and AV1 in HEIF, and WebP files (`webp` feature) | H.264-in-HEIF, VVC, JPEG and JPEG 2000 items are out of scope |
+| Codec scope | HEVC and AV1 in HEIF, and WebP and TIFF files (`webp` and `tiff` features) | H.264-in-HEIF, VVC, JPEG and JPEG 2000 items are out of scope |
 | Streaming | `Read + Seek` readers are available for the relevant APIs | A non-seekable reader may need buffering or a different integration |
 
 The Rust migration map is in [MIGRATION.md](MIGRATION.md). The JavaScript package also provides
