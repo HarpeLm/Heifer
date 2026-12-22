@@ -98,6 +98,11 @@ fn grid_images() {
     let grid = file.grid(file.primary_id).unwrap();
     assert_eq!((grid.rows, grid.columns), (1, 4));
 
+    // Every tile holds a part of a very long image, whose tiles are rounded up to 1088.
+    let (heic, ..) = round_trip(31_231, 8, false, 80);
+    let file = heifer::HeifFile::parse(&heic).unwrap();
+    assert_eq!(file.grid(file.primary_id).unwrap().columns, 29);
+
     // One picture as long as it fits, and no thumbnail for a small image.
     let (heic, ..) = round_trip(2048, 70, false, 80);
     let file = heifer::HeifFile::parse(&heic).unwrap();
