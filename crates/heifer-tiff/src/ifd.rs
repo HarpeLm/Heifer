@@ -1,6 +1,9 @@
 //! TIFF header, IFD and tag-value parsing, including BigTIFF.
 
+use std::borrow::Cow;
+
 use crate::error::Error;
+use crate::source::Source;
 
 /// Byte order of a TIFF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,45 +35,12 @@ impl Endian {
     }
 }
 
-/// Reads a 16-bit value, returning [`Error::UnexpectedEof`] instead of panicking.
-pub(crate) fn read_u16(data: &[u8], offset: usize, endian: Endian) -> Result<u16, Error> {
-    let end = offset.checked_add(2).ok_or(Error::UnexpectedEof)?;
-    let bytes = data.get(offset..end).ok_or(Error::UnexpectedEof)?;
-    let pair: [u8; 2] = bytes.try_into().map_err(|_| Error::UnexpectedEof)?;
-    Ok(endian.u16(pair))
-}
-
-/// Reads a 32-bit value, returning [`Error::UnexpectedEof`] instead of panicking.
-pub(crate) fn read_u32(data: &[u8], offset: usize, endian: Endian) -> Result<u32, Error> {
-    let end = offset.checked_add(4).ok_or(Error::UnexpectedEof)?;
-    let bytes = data.get(offset..end).ok_or(Error::UnexpectedEof)?;
-    let quad: [u8; 4] = bytes.try_into().map_err(|_| Error::UnexpectedEof)?;
-    Ok(endian.u32(quad))
-}
-
-/// Reads a 64-bit value, returning [`Error::UnexpectedEof`] instead of panicking.
-pub(crate) fn read_u64(data: &[u8], offset: usize, endian: Endian) -> Result<u64, Error> {
-    let end = offset.checked_add(8).ok_or(Error::UnexpectedEof)?;
-    let bytes = data.get(offset..end).ok_or(Error::UnexpectedEof)?;
-    let octet: [u8; 8] = bytes.try_into().map_err(|_| Error::UnexpectedEof)?;
-    Ok(endian.u64(octet))
-}
-
-/// Writes a 32-bit value, returning an error if the destination is too short.
-pub(crate) fn write_u32(
-    data: &mut [u8],
-    offset: usize,
-    value: u32,
-    endian: Endian,
-) -> Result<(), Error> {
-    let end = offset.checked_add(4).ok_or(Error::UnexpectedEof)?;
-    let bytes = data.get_mut(offset..end).ok_or(Error::UnexpectedEof)?;
-    let quad = match endian {
-        Endian::Little => value.to_le_bytes(),
-        Endian::Big => value.to_be_bytes(),
-    };
-    bytes.copy_from_slice(&quad);
-    Ok(())
+/// The first bytes of `data` that `offset` does not skip, or [`Error::UnexpectedEof`].
+fn bytes_at<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], Error> {
+    data.get(offset..)
+        .and_then(|rest| rest.first_chunk())
+        .copied()
+        .ok_or(Error::UnexpectedEof)
 }
 
 /// Classic TIFF 6.0 or BigTIFF.
@@ -101,46 +71,42 @@ impl Kind {
             Self::Big => 8,
         }
     }
-
-    pub(crate) fn value_field_offset(self) -> usize {
-        match self {
-            Self::Classic => 8,
-            Self::Big => 12,
-        }
-    }
 }
 
-/// The TIFF header: byte order, kind and the offset of the first IFD.
-#[derive(Debug, Clone, Copy)]
+/// A TIFF file, whose header has been read.
+#[derive(Clone, Copy)]
 pub(crate) struct Tiff<'a> {
-    pub(crate) data: &'a [u8],
+    pub(crate) source: &'a dyn Source,
     pub(crate) endian: Endian,
     pub(crate) kind: Kind,
     pub(crate) first_ifd: u64,
 }
 
 impl<'a> Tiff<'a> {
-    pub(crate) fn parse(data: &'a [u8]) -> Result<Self, Error> {
-        if data.len() < 8 {
+    pub(crate) fn parse(source: &'a dyn Source) -> Result<Self, Error> {
+        let header = source.read_at_most(0, 16)?;
+        if header.len() < 8 {
             return Err(Error::UnexpectedEof);
         }
-        let endian = match data.get(..2) {
+        let endian = match header.get(..2) {
             Some(b"II") => Endian::Little,
             Some(b"MM") => Endian::Big,
             _ => return Err(Error::InvalidHeader),
         };
-        let magic = read_u16(data, 2, endian)?;
-        let (kind, first_ifd, header_len) = match magic {
-            42 => (Kind::Classic, u64::from(read_u32(data, 4, endian)?), 8u64),
+        let (kind, first_ifd, header_len) = match endian.u16(bytes_at(&header, 2)?) {
+            42 => (
+                Kind::Classic,
+                u64::from(endian.u32(bytes_at(&header, 4)?)),
+                8,
+            ),
             43 => {
-                if data.len() < 16 {
-                    return Err(Error::UnexpectedEof);
-                }
-                // BigTIFF 8-byte offsets: offset byte size 8, constant field 0.
-                if read_u16(data, 4, endian)? != 8 || read_u16(data, 6, endian)? != 0 {
+                let first_ifd = endian.u64(bytes_at(&header, 8)?);
+                // The size of the offsets is 8, and the constant after it 0.
+                if endian.u16(bytes_at(&header, 4)?) != 8 || endian.u16(bytes_at(&header, 6)?) != 0
+                {
                     return Err(Error::UnsupportedBigTiff);
                 }
-                (Kind::Big, read_u64(data, 8, endian)?, 16u64)
+                (Kind::Big, first_ifd, 16)
             }
             _ => return Err(Error::InvalidHeader),
         };
@@ -148,7 +114,7 @@ impl<'a> Tiff<'a> {
             return Err(Error::InvalidHeader);
         }
         Ok(Self {
-            data,
+            source,
             endian,
             kind,
             first_ifd,
@@ -156,7 +122,7 @@ impl<'a> Tiff<'a> {
     }
 
     pub(crate) fn ifd(&self, offset: u64) -> Result<Ifd, Error> {
-        parse_ifd(self.data, self.endian, self.kind, offset)
+        parse_ifd(self.source, self.endian, self.kind, offset)
     }
 
     /// The IFD of a page, counting from zero.
@@ -201,70 +167,65 @@ impl<'a> Tiff<'a> {
     }
 }
 
-/// One IFD entry. `entry_offset` points at the tag.
+/// One IFD entry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IfdEntry {
     pub(crate) tag: u16,
     pub(crate) field_type: u16,
     pub(crate) count: u64,
-    entry_offset: usize,
-    value_offset: u64,
+    /// The last bytes of the entry: the value if it fits there, or its offset.
+    inline: [u8; 8],
     inline_size: usize,
-    value_field_offset: usize,
+    value_offset: u64,
 }
 
 impl IfdEntry {
     /// The raw bytes of the entry's value, inline or at its offset.
-    pub(crate) fn bytes<'a>(&self, data: &'a [u8]) -> Result<&'a [u8], Error> {
-        let size = field_type_size(self.field_type)?;
-        let total = u64::try_from(size)
-            .map_err(|_| Error::InvalidIfd)?
+    pub(crate) fn bytes<'a>(&'a self, source: &'a dyn Source) -> Result<Cow<'a, [u8]>, Error> {
+        let total = (field_type_size(self.field_type)? as u64)
             .checked_mul(self.count)
+            .and_then(|total| usize::try_from(total).ok())
             .ok_or(Error::InvalidIfd)?;
-        let total = usize::try_from(total).map_err(|_| Error::InvalidIfd)?;
         if total <= self.inline_size {
-            let start = self
-                .entry_offset
-                .checked_add(self.value_field_offset)
-                .ok_or(Error::InvalidIfd)?;
-            let end = start.checked_add(total).ok_or(Error::InvalidIfd)?;
-            data.get(start..end).ok_or(Error::InvalidIfd)
-        } else {
-            let start = usize::try_from(self.value_offset).map_err(|_| Error::InvalidIfd)?;
-            let end = start.checked_add(total).ok_or(Error::InvalidIfd)?;
-            data.get(start..end).ok_or(Error::InvalidIfd)
+            return Ok(Cow::Borrowed(&self.inline[..total]));
         }
+        source
+            .read(self.value_offset, total)
+            .map_err(|error| match error {
+                Error::UnexpectedEof => Error::InvalidIfd,
+                other => other,
+            })
     }
 
     /// Reads the value as unsigned 64-bit integers.
     pub(crate) fn u64_values(
         &self,
-        data: &[u8],
+        source: &dyn Source,
         endian: Endian,
         name: &'static str,
     ) -> Result<Vec<u64>, Error> {
-        let bytes = self.bytes(data)?;
+        let bytes = self.bytes(source)?;
         let count = usize::try_from(self.count).map_err(|_| Error::InvalidIfd)?;
         match self.field_type {
             1 => Ok(bytes.iter().map(|&value| u64::from(value)).collect()),
             3 => {
                 let mut values = Vec::with_capacity(count);
                 for index in 0..count {
-                    values.push(u64::from(read_u16(bytes, index * 2, endian)?));
+                    values.push(u64::from(endian.u16(bytes_at(&bytes, index * 2)?)));
                 }
                 Ok(values)
             }
             4 | 13 => {
                 let mut values = Vec::with_capacity(count);
                 for index in 0..count {
-                    values.push(u64::from(read_u32(bytes, index * 4, endian)?));
+                    values.push(u64::from(endian.u32(bytes_at(&bytes, index * 4)?)));
                 }
                 Ok(values)
             }
             16 | 18 => {
                 let mut values = Vec::with_capacity(count);
                 for index in 0..count {
-                    values.push(read_u64(bytes, index * 8, endian)?);
+                    values.push(endian.u64(bytes_at(&bytes, index * 8)?));
                 }
                 Ok(values)
             }
@@ -275,24 +236,24 @@ impl IfdEntry {
     /// Reads the value as unsigned 16-bit integers.
     pub(crate) fn u16_values(
         &self,
-        data: &[u8],
+        source: &dyn Source,
         endian: Endian,
         name: &'static str,
     ) -> Result<Vec<u16>, Error> {
-        let bytes = self.bytes(data)?;
+        let bytes = self.bytes(source)?;
         let count = usize::try_from(self.count).map_err(|_| Error::InvalidIfd)?;
         match self.field_type {
             1 => Ok(bytes.iter().map(|&value| u16::from(value)).collect()),
             3 => {
                 let mut values = Vec::with_capacity(count);
                 for index in 0..count {
-                    values.push(read_u16(bytes, index * 2, endian)?);
+                    values.push(endian.u16(bytes_at(&bytes, index * 2)?));
                 }
                 Ok(values)
             }
             // A few writers use 32 bits everywhere.
             4 => self
-                .u64_values(data, endian, name)?
+                .u64_values(source, endian, name)?
                 .into_iter()
                 .map(|value| u16::try_from(value).map_err(|_| Error::InvalidTag(name)))
                 .collect(),
@@ -303,16 +264,17 @@ impl IfdEntry {
     /// Reads the value as unsigned fractions.
     pub(crate) fn rationals(
         &self,
-        data: &[u8],
+        source: &dyn Source,
         endian: Endian,
         name: &'static str,
     ) -> Result<Vec<f64>, Error> {
         // Old writers store whole numbers as such.
         if self.field_type != 5 {
-            let values = self.u64_values(data, endian, name)?;
+            let values = self.u64_values(source, endian, name)?;
             return Ok(values.into_iter().map(|value| value as f64).collect());
         }
-        let (pairs, _) = self.bytes(data)?.as_chunks::<8>();
+        let bytes = self.bytes(source)?;
+        let (pairs, _) = bytes.as_chunks::<8>();
         let fraction = |pair: &[u8; 8]| {
             let [a, b, c, d, e, f, g, h] = *pair;
             f64::from(endian.u32([a, b, c, d])) / f64::from(endian.u32([e, f, g, h]))
@@ -322,11 +284,11 @@ impl IfdEntry {
 
     pub(crate) fn scalar_u32(
         &self,
-        data: &[u8],
+        source: &dyn Source,
         endian: Endian,
         name: &'static str,
     ) -> Result<u32, Error> {
-        let values = self.u64_values(data, endian, name)?;
+        let values = self.u64_values(source, endian, name)?;
         match values.as_slice() {
             [value] => u32::try_from(*value).map_err(|_| Error::InvalidTag(name)),
             _ => Err(Error::InvalidTag(name)),
@@ -335,11 +297,11 @@ impl IfdEntry {
 
     pub(crate) fn scalar_u16(
         &self,
-        data: &[u8],
+        source: &dyn Source,
         endian: Endian,
         name: &'static str,
     ) -> Result<u16, Error> {
-        let values = self.u16_values(data, endian, name)?;
+        let values = self.u16_values(source, endian, name)?;
         match values.as_slice() {
             [value] => Ok(*value),
             _ => Err(Error::InvalidTag(name)),
@@ -364,51 +326,42 @@ impl Ifd {
     }
 }
 
-fn parse_ifd(data: &[u8], endian: Endian, kind: Kind, offset: u64) -> Result<Ifd, Error> {
-    let start = usize::try_from(offset).map_err(|_| Error::InvalidIfd)?;
+fn parse_ifd(source: &dyn Source, endian: Endian, kind: Kind, offset: u64) -> Result<Ifd, Error> {
+    let count_size = kind.count_size();
+    let count = source.read(offset, count_size)?;
     let count = match kind {
-        Kind::Classic => u64::from(read_u16(data, start, endian)?),
-        Kind::Big => read_u64(data, start, endian)?,
+        Kind::Classic => u64::from(endian.u16(bytes_at(&count, 0)?)),
+        Kind::Big => endian.u64(bytes_at(&count, 0)?),
     };
     let entry_size = kind.entry_size();
-    let max_entries = (data.len() / entry_size) as u64;
-    if count > max_entries || count > 1_000_000 {
+    if count > source.size() / entry_size as u64 || count > 1_000_000 {
         return Err(Error::InvalidIfd);
     }
-    let count = usize::try_from(count).map_err(|_| Error::InvalidIfd)?;
-    let entries_start = start
-        .checked_add(kind.count_size())
-        .ok_or(Error::InvalidIfd)?;
-    let entries_end = entries_start
-        .checked_add(count.checked_mul(entry_size).ok_or(Error::InvalidIfd)?)
-        .ok_or(Error::InvalidIfd)?;
-    let next = match kind {
-        Kind::Classic => u64::from(read_u32(data, entries_end, endian)?),
-        Kind::Big => read_u64(data, entries_end, endian)?,
+    // The entries, and the offset of the next IFD.
+    let size = count as usize * entry_size + kind.inline_size();
+    let bytes = source.read(offset + count_size as u64, size)?;
+    let number = |at| {
+        Ok::<_, Error>(match kind {
+            Kind::Classic => u64::from(endian.u32(bytes_at(&bytes, at)?)),
+            Kind::Big => endian.u64(bytes_at(&bytes, at)?),
+        })
     };
-    let mut entries = Vec::with_capacity(count);
-    for index in 0..count {
-        let entry_offset = entries_start + index * entry_size;
-        let tag = read_u16(data, entry_offset, endian)?;
-        let field_type = read_u16(data, entry_offset + 2, endian)?;
-        let value_count = match kind {
-            Kind::Classic => u64::from(read_u32(data, entry_offset + 4, endian)?),
-            Kind::Big => read_u64(data, entry_offset + 4, endian)?,
-        };
-        let value_offset = match kind {
-            Kind::Classic => u64::from(read_u32(data, entry_offset + 8, endian)?),
-            Kind::Big => read_u64(data, entry_offset + 12, endian)?,
-        };
+    let mut entries = Vec::with_capacity(count as usize);
+    for start in (0..count as usize).map(|index| index * entry_size) {
+        let inline_size = kind.inline_size();
+        let value = start + 4 + inline_size;
+        let mut inline = [0; 8];
+        inline[..inline_size].copy_from_slice(&bytes[value..value + inline_size]);
         entries.push(IfdEntry {
-            tag,
-            field_type,
-            count: value_count,
-            entry_offset,
-            value_offset,
-            inline_size: kind.inline_size(),
-            value_field_offset: kind.value_field_offset(),
+            tag: endian.u16(bytes_at(&bytes, start)?),
+            field_type: endian.u16(bytes_at(&bytes, start + 2)?),
+            count: number(start + 4)?,
+            inline,
+            inline_size,
+            value_offset: number(value)?,
         });
     }
+    let next = number(count as usize * entry_size)?;
     Ok(Ifd { entries, next })
 }
 
