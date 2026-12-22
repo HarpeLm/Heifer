@@ -1,0 +1,33 @@
+# RIFF container chunks and form type.
+"RIFF"
+"WEBP"
+"VP8 "
+"VP8L"
+"VP8X"
+"ALPH"
+"ANIM"
+"ANMF"
+"ICCP"
+"EXIF"
+"XMP "
+# VP8 key frame: start code, alone and after the frame tag of an empty first partition.
+"\x9d\x01\x2a"
+"\x10\x00\x00\x9d\x01\x2a"
+# VP8L signature.
+"\x2f"
+# VP8X flags: animation, XMP, Exif, alpha, ICC, all.
+"\x02\x00\x00\x00"
+"\x04\x00\x00\x00"
+"\x08\x00\x00\x00"
+"\x10\x00\x00\x00"
+"\x20\x00\x00\x00"
+"\x3e\x00\x00\x00"
+# ALPH headers: raw and compressed, without a filter then with each.
+"\x00"
+"\x04"
+"\x08"
+"\x0c"
+"\x01"
+"\x05"
+"\x09"
+"\x0d"
