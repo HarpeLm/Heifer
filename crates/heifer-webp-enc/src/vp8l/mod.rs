@@ -466,16 +466,29 @@ fn encode_stream(
             results.extend(trials.into_iter().min_by_key(BitWriter::bits));
         }
         families.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let best = families[0];
+        if best.mode == SELECT && px.len() <= SMALL / 4 {
+            // The modes of small tiles may cost more than they save.
+            let preset = match speed {
+                SpeedPreset::Fast => speed,
+                _ => SpeedPreset::Medium,
+            };
+            let mut settings = Settings::new(preset, look, &best);
+            settings.predictor_bits = CROSS_BITS;
+            results.push(encode((&*px).into(), best.family, &settings, workers));
+        }
     }
     drop(judged);
     if speed == SpeedPreset::Fast && !results.is_empty() {
-        return results.swap_remove(0);
+        let best = results.into_iter().min_by_key(BitWriter::bits);
+        return best.unwrap_or_default();
     }
     // Where little is left to code, looking harder does not always end better: the faster presets
     // come first, and show which transforms are worth it.
     let slow = speed == SpeedPreset::Slow;
-    let thorough = speed == SpeedPreset::Thorough || slow && (quick || look.density < GRAPHIC);
-    let medium = speed == SpeedPreset::Medium || thorough && (quick || look.density < SMOOTH);
+    let small = px.len() <= SMALL;
+    let thorough = speed == SpeedPreset::Thorough || slow && (small || look.density < GRAPHIC);
+    let medium = speed == SpeedPreset::Medium || thorough && (small || look.density < SMOOTH);
     let mut finalists = families.clone();
     let mut limit = if tried { FINALISTS } else { 1.0 };
     for (preset, wanted) in [
@@ -503,6 +516,11 @@ fn encode_stream(
                 let mut settings = settings;
                 settings.coding.cache_bits = (0, 0);
                 results.push(encode((&*px).into(), candidate.family, &settings, workers));
+                if candidate.mode == SELECT {
+                    // Nor whether small tiles do.
+                    settings.predictor_bits = 4;
+                    results.push(encode((&*px).into(), candidate.family, &settings, workers));
+                }
             }
             let source = if preset == speed && i + 1 == count {
                 std::mem::take(&mut px)
@@ -741,6 +759,9 @@ const GRAPHIC: f32 = 4.5;
 const SMOOTH: f32 = 1.5;
 const SIMPLE: f32 = 0.15;
 
+/// The same as [`SMOOTH`] for small images, which take little time to try.
+const SMALL_SMOOTH: f32 = 4.0;
+
 /// Pixels of a photo, below which groups take the smallest tiles.
 const DETAILED: usize = 1 << 18;
 
@@ -799,7 +820,11 @@ fn rank_families(
     pixels: usize,
     colours: Option<&[u32]>,
 ) -> Vec<Candidate> {
-    let smooth = SMOOTH * px.len() as f32;
+    let smooth = if pixels <= SMALL {
+        SMALL_SMOOTH
+    } else {
+        SMOOTH
+    } * px.len() as f32;
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
     let raw = indexed.as_deref().unwrap_or(px);
