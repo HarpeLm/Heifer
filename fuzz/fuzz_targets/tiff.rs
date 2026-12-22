@@ -186,35 +186,32 @@ fn encode_case(data: &[u8]) {
     }
 }
 
-/// Gray to RGBA samples of every type, in every compression, with metadata.
+/// Samples of every type, with 1 to 6 channels, in every compression, with metadata.
 fn samples_case(data: &[u8]) {
-    let [w, h, flags, pixels @ ..] = data else {
+    let [w, h, flags, format, pixels @ ..] = data else {
         return;
     };
     let (width, height) = (u32::from(w % 40) + 1, u32::from(h % 40) + 1);
-    let channels = (flags & 3) + 1;
+    let channels = u16::from(format >> 4) % 6 + 1;
     let count = (width * height * u32::from(channels)) as usize;
     let byte = |index: usize| *pixels.get(index % pixels.len().max(1)).unwrap_or(&0);
-    let data = match flags >> 2 & 3 {
-        0 | 3 => SampleData::U8((0..count).map(byte).collect()),
-        1 => SampleData::U16(
-            (0..count)
-                .map(|i| u16::from_le_bytes([byte(2 * i), byte(2 * i + 1)]))
-                .collect(),
-        ),
-        // Without NaN, which differs from itself.
-        _ => SampleData::F32(
-            (0..count)
-                .map(|i| f32::from(byte(i)) * f32::from(byte(i + 1)) - 9.5)
-                .collect(),
-        ),
+    let wide = |i: usize| u64::from_le_bytes(std::array::from_fn(|at| byte(8 * i + at)));
+    let values = (0..count).map(wide);
+    // Without NaN, which differs from itself.
+    let float = |value: u64| (value as i64 >> 32) as f64 / 4096.0;
+    let data = match format % 10 {
+        0 => SampleData::U8((0..count).map(byte).collect()),
+        1 => SampleData::U16(values.map(|value| value as u16).collect()),
+        2 => SampleData::U32(values.map(|value| value as u32).collect()),
+        3 => SampleData::U64(values.collect()),
+        4 => SampleData::I8(values.map(|value| value as i8).collect()),
+        5 => SampleData::I16(values.map(|value| value as i16).collect()),
+        6 => SampleData::I32(values.map(|value| value as i32).collect()),
+        7 => SampleData::I64(values.map(|value| value as i64).collect()),
+        8 => SampleData::F32(values.map(|value| float(value) as f32).collect()),
+        _ => SampleData::F64(values.map(float).collect()),
     };
-    let image = Samples {
-        width,
-        height,
-        channels,
-        data,
-    };
+    let image = Samples::new(width, height, channels, data);
     let mut options = EncodeOptions::default();
     options.compression = [
         Compression::None,
