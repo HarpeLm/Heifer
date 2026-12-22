@@ -524,11 +524,11 @@ mod encoder {
 
     use crate::{EncodeOptions, Metadata};
 
-    /// Encodes images as HEIC or AVIF files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
+    /// Encodes images as HEIC, AVIF or WebP files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
     /// for `DynamicImage::write_with_encoder` and the other users of [`ImageEncoder`].
     ///
     /// Accepts 8- and 16-bit grey, grey + alpha, RGB and RGBA images (16-bit images are coded in
-    /// 10 bits for HEVC, or up to 12 bits for AV1). The ICC profile and EXIF metadata given by
+    /// 10 bits for HEVC, up to 12 bits for AV1, or 8 bits for WebP). The ICC profile and EXIF metadata given by
     /// `image` are stored in the file; the EXIF orientation is set to 1, since the pixels are
     /// stored as given.
     #[derive(Debug)]
@@ -554,8 +554,9 @@ mod encoder {
         }
     }
 
-    fn hint() -> ImageFormatHint {
-        ImageFormatHint::Name("HEIF".into())
+    fn hint(options: &EncodeOptions) -> ImageFormatHint {
+        let name = if options.is_webp() { "WebP" } else { "HEIF" };
+        ImageFormatHint::Name(name.into())
     }
 
     impl<W: Write> ImageEncoder for HeifEncoder<W> {
@@ -579,7 +580,7 @@ mod encoder {
                 _ => {
                     return Err(ImageError::Unsupported(
                         UnsupportedError::from_format_and_kind(
-                            hint(),
+                            hint(&self.options),
                             UnsupportedErrorKind::Color(color_type),
                         ),
                     ));
@@ -632,7 +633,7 @@ mod encoder {
                 &self.options,
                 pixel,
             )
-            .map_err(|e| ImageError::Encoding(EncodingError::new(hint(), e)))?;
+            .map_err(|e| ImageError::Encoding(EncodingError::new(hint(&self.options), e)))?;
             self.writer.write_all(&heic).map_err(ImageError::IoError)
         }
 
