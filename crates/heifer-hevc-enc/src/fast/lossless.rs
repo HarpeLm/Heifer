@@ -48,23 +48,21 @@ struct Search {
     full: usize,
 }
 
-const SEARCH: [Search; 3] = [
-    Search {
-        skip: true,
-        modes: [4, 12],
-        full: 2,
-    },
-    Search {
-        skip: true,
-        modes: [12, 32],
-        full: 3,
-    },
-    Search {
-        skip: false,
-        modes: [32, 32],
-        full: 4,
-    },
-];
+const FAST: Search = Search {
+    skip: true,
+    modes: [4, 12],
+    full: 2,
+};
+const MEDIUM: Search = Search {
+    skip: true,
+    modes: [12, 32],
+    full: 3,
+};
+const SLOW: Search = Search {
+    skip: false,
+    modes: [32, 32],
+    full: 4,
+};
 
 const TOOLS: ResidualTools = ResidualTools {
     persistent_rice: true,
@@ -82,16 +80,22 @@ pub(crate) fn encode_lossless(
     planes: Planes16<'_>,
     config: &EncoderConfig,
 ) -> EncodedPicture {
-    let steps = encode_with(width, height, planes, config, true);
-    if matches!(config.speed, SpeedPreset::Fast | SpeedPreset::Medium) {
-        return steps;
-    }
-    // Drawings may do better with every mode in every block than with RDPCM.
-    let modes = encode_with(width, height, planes, config, false);
-    if modes.slices[0].len() < steps.slices[0].len() {
-        modes
-    } else {
-        steps
+    let encode = |search, rdpcm| encode_with(width, height, planes, config, search, rdpcm);
+    match config.speed {
+        SpeedPreset::Fast => encode(&FAST, true),
+        SpeedPreset::Medium => encode(&MEDIUM, true),
+        _ => {
+            // Costs are estimates: the search of Medium wins at times. Drawings may do better with
+            // every mode in every block than with RDPCM.
+            let mut best = encode(&MEDIUM, true);
+            for rdpcm in [true, false] {
+                let other = encode(&SLOW, rdpcm);
+                if other.slices[0].len() < best.slices[0].len() {
+                    best = other;
+                }
+            }
+            best
+        }
     }
 }
 
@@ -100,6 +104,7 @@ fn encode_with(
     height: u32,
     planes: Planes16<'_>,
     config: &EncoderConfig,
+    search: &'static Search,
     rdpcm: bool,
 ) -> EncodedPicture {
     let mono = planes.chroma.is_none();
@@ -140,11 +145,7 @@ fn encode_with(
         costs: level_costs(),
         initial: Contexts::new(params.qp),
         rdpcm,
-        search: &SEARCH[match config.speed {
-            SpeedPreset::Fast => 0,
-            SpeedPreset::Medium => 1,
-            _ => 2,
-        }],
+        search,
     };
     let starts: Vec<OnceLock<RowStart>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(RowStart {
