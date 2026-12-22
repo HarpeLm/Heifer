@@ -597,38 +597,33 @@ fn recursive(
     mode: usize,
     max: i32,
 ) {
-    for i2 in 0..h >> 1 {
-        for j4 in 0..w >> 2 {
-            let mut p = [0i32; 7];
-            for (i, p) in p.iter_mut().enumerate() {
-                *p = if i < 5 {
-                    if i2 == 0 {
-                        above[OFF + (j4 << 2) + i - 1]
-                    } else if j4 == 0 && i == 0 {
-                        left[OFF + (i2 << 1) - 1]
-                    } else {
-                        pred[((i2 << 1) - 1) * w + (j4 << 2) + i - 1]
-                    }
-                } else if j4 == 0 {
-                    left[OFF + (i2 << 1) + i - 5]
-                } else {
-                    pred[((i2 << 1) + i - 5) * w + (j4 << 2) - 1]
-                };
-            }
-            for i1 in 0..2 {
-                for j1 in 0..4 {
-                    let taps = &INTRA_FILTER_TAPS[mode][(i1 << 2) + j1];
-                    let pr: i32 = taps.iter().zip(p).map(|(&t, p)| i32::from(t) * p).sum();
-                    // Round2Signed(pr, INTRA_FILTER_SCALE_BITS).
-                    let v = if pr >= 0 {
-                        round2(pr, 4)
-                    } else {
-                        -round2(-pr, 4)
-                    };
-                    pred[((i2 << 1) + i1) * w + (j4 << 2) + j1] = v.clamp(0, max);
+    // The taps of each neighbour, on the 8 samples of a 4×2 block.
+    let taps: [[i32; 8]; 7] =
+        std::array::from_fn(|i| std::array::from_fn(|k| i32::from(INTRA_FILTER_TAPS[mode][k][i])));
+    let mut top = [0; 33];
+    top[..=w].copy_from_slice(&above[OFF - 1..][..=w]);
+    for (i2, rows) in pred.chunks_exact_mut(2 * w).take(h >> 1).enumerate() {
+        let (row0, row1) = rows.split_at_mut(w);
+        let sides = &left[OFF + (i2 << 1)..][..2];
+        let mut side = [sides[0], sides[1]];
+        let blocks = row0.as_chunks_mut::<4>().0.iter_mut();
+        for (j4, (out0, out1)) in blocks.zip(row1.as_chunks_mut::<4>().0).enumerate() {
+            let p: &[i32; 5] = top[j4 << 2..].first_chunk().expect("5 samples above");
+            let p = [p[0], p[1], p[2], p[3], p[4], side[0], side[1]];
+            let mut sum = [0; 8];
+            for (taps, p) in taps.iter().zip(p) {
+                for (sum, tap) in sum.iter_mut().zip(taps) {
+                    *sum += tap * p;
                 }
             }
+            // Round2Signed( pr, INTRA_FILTER_SCALE_BITS ): the negative ones are clamped to 0.
+            let v = sum.map(|pr| round2(pr, 4).max(0).min(max));
+            out0.copy_from_slice(&v[..4]);
+            out1.copy_from_slice(&v[4..]);
+            side = [v[3], v[7]];
         }
+        top[0] = sides[1];
+        top[1..=w].copy_from_slice(row1);
     }
 }
 
