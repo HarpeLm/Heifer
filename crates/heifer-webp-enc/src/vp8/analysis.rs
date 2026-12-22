@@ -14,6 +14,8 @@ pub struct Weights {
     pub variance: Vec<f32>,
     /// From 0, the same quantizer everywhere, to 1.
     pub strength: f32,
+    /// How much of the texture is the edges of text and line art, from 0 to 1.
+    pub hard: f32,
 }
 
 impl Weights {
@@ -59,6 +61,7 @@ impl Weights {
                 .map(|((_, v), c)| if *c > 0.0 { *v } else { 0.0 })
                 .collect(),
             strength,
+            hard,
         }
     }
 
