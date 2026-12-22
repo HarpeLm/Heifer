@@ -518,8 +518,42 @@ impl Picture<'_> {
         );
     }
 
+    /// Whether the horizontal or vertical mode leaves no residual in a 32×32 block, as in the flat
+    /// areas of screenshots.
+    fn is_exact(&self, x: usize, y: usize, mode: u8) -> bool {
+        self.src.iter().all(|p| {
+            let at = y * p.width + x;
+            if mode == HORIZONTAL {
+                // Each row repeats the sample to its left.
+                x > 0
+                    && (0..CTB).all(|j| {
+                        let row = &p.samples[at + j * p.width - 1..][..=CTB];
+                        row[1..] == row[..CTB]
+                    })
+            } else {
+                let mut rows = p.samples[at..].chunks(p.width).take(CTB);
+                y > 0 && {
+                    let above = &p.samples[at - p.width..][..CTB];
+                    rows.all(|row| &row[..CTB] == above)
+                }
+            }
+        })
+    }
+
     /// The better of the horizontal and vertical modes for a 32×32 block, and its cost.
     fn gradients(&self, x: usize, y: usize) -> (u32, Choice) {
+        for mode in [HORIZONTAL, VERTICAL] {
+            if self.is_exact(x, y, mode) {
+                let cost = 64 * self.src.len() as u32 * self.cost_of(0);
+                return (
+                    cost,
+                    Choice {
+                        mode,
+                        scales: [0; 2],
+                    },
+                );
+            }
+        }
         let less = |mut a: [[i16; CTB]; CTB], b: &[[i16; CTB]; CTB]| {
             for (a, b) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
                 *a -= b;
@@ -648,7 +682,8 @@ impl Picture<'_> {
         // The levels of the four small blocks follow each other.
         let size = n * n / 16;
         let mut coded = [[false; 3]; 4];
-        for (k, b) in blocks.iter().enumerate() {
+        let exact = self.rdpcm && n == CTB && self.is_exact(unit.x, unit.y, blocks[0].mode);
+        for (k, b) in blocks.iter().enumerate().filter(|_| !exact) {
             self.levels(place(k), n, *b, k * size, levels);
             for c in 0..components {
                 let levels = levels[c][k * size..][..size].as_flattened();
