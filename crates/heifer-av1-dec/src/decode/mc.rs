@@ -558,12 +558,12 @@ impl<S: Sample> FrameState<'_, S> {
         cand: usize,
         list: usize,
     ) -> Result<Reference, Error> {
-        let frame = self.ref_frames[cand][list];
+        let frame = self.units[cand].refs[list];
         let rf = self.reference(frame)?;
-        let start = self.scale_mv(rf, plane, x, y, self.mvs[cand][list])?;
+        let start = self.scale_mv(rf, plane, x, y, self.units[cand].mv(list))?;
         Ok(Reference {
             frame: frame as u8,
-            motion: Motion::Translate(start, self.interp_filters[cand]),
+            motion: Motion::Translate(start, self.units[cand].filters),
         })
     }
 }
@@ -630,7 +630,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             let some_use_intra = several
                 && (0..n4h << sy).any(|r| {
                     (0..n4w << sx).any(|c| {
-                        self.f.ref_frames[self.f.mi(cand_row + r, cand_col + c)][0] == INTRA_FRAME
+                        self.f.units[self.f.mi(cand_row + r, cand_col + c)].refs[0] == INTRA_FRAME
                     })
                 });
             if some_use_intra {
@@ -667,7 +667,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         cand_col: usize,
     ) -> Result<(), Error> {
         let cand = self.f.mi(cand_row, cand_col);
-        let refs = self.f.ref_frames[cand];
+        let refs = self.f.units[cand].refs;
         let compound = refs[1] > INTRA_FRAME;
         let fh = self.f.fh;
         if plane == 0 && self.b.motion_mode == LOCALWARP {
@@ -744,7 +744,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
 
     /// The distance weights process (§7.11.3.15): `(FwdWeight, BckWeight)`.
     fn distance_weights(&self, cand: usize) -> (i32, i32) {
-        let refs = self.f.ref_frames[cand];
+        let refs = self.f.units[cand].refs;
         let fh = self.f.fh;
         let dist = |l: usize| {
             relative_dist(self.f.seq, fh.order_hints[refs[l] as usize], fh.order_hint)
@@ -837,7 +837,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                 let cand = self.f.mi(row - 1, x4 | 1);
                 let step4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[cand])])
                     .clamp(2, 16);
-                if self.f.ref_frames[cand][0] > INTRA_FRAME {
+                if self.f.units[cand].refs[0] > INTRA_FRAME {
                     n += 1;
                     let pred_w = w.min((step4 * 4) >> sx);
                     let pred_h = (h >> 1).min(32 >> sy);
@@ -853,7 +853,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                 let cand = self.f.mi(y4 | 1, col - 1);
                 let step4 = usize::from(NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[cand])])
                     .clamp(2, 16);
-                if self.f.ref_frames[cand][0] > INTRA_FRAME {
+                if self.f.units[cand].refs[0] > INTRA_FRAME {
                     n += 1;
                     let pred_w = (w >> 1).min(32 >> sx);
                     let pred_h = h.min((step4 * 4) >> sy);
