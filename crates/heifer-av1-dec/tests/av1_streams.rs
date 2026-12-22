@@ -359,6 +359,12 @@ fn inter_tiles_delta_lf() {
     check_sequence("inter_tiles_delta_lf");
 }
 
+/// One tile large enough for several threads to make its predictions while it is read.
+#[test]
+fn inter_threads() {
+    check_sequence("inter_threads");
+}
+
 #[test]
 fn inter_resize() {
     check_sequence("inter_resize");
