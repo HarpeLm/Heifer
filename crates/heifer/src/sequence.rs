@@ -14,7 +14,7 @@ use crate::hevc::{DecodeOptions, Frame, SequenceDecoder};
 use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
-use crate::color::{ColorParams, frame_to_rgba_sized};
+use crate::color::{ColorParams, effective_rgb_depth, frame_to_rgba_sized};
 use crate::{DecodeControl, Error, Image, Options, webp};
 
 /// One frame of a sequence.
@@ -104,16 +104,20 @@ pub(crate) fn sequence_summary(bytes: &[u8]) -> Result<Option<SequenceSummary>, 
     let Some(track) = main_track(bytes)? else {
         return Ok(None);
     };
-    let bit_depth = match &track.coding.0 {
-        b"hvc1" | b"hev1" => track
-            .hevc_config
-            .as_ref()
-            .map(crate::hevc_config_bit_depth)
-            .transpose()?
-            .flatten()
-            .unwrap_or(8),
+    // As `frame_image` does, the matrix is that of the bitstream.
+    let (bit_depth, matrix) = match &track.coding.0 {
+        b"hvc1" | b"hev1" => match &track.hevc_config {
+            Some(config) => crate::hevc_coding(config)?,
+            None => (8, 2),
+        },
         #[cfg(feature = "avif")]
-        b"av01" => track.av1_config.as_ref().map(|c| c.bit_depth).unwrap_or(8),
+        b"av01" => match &track.av1_config {
+            Some(config) => {
+                let (bit_depth, matrix) = crate::av1_coding(config)?;
+                (bit_depth, matrix.unwrap_or(2))
+            }
+            None => (8, 2),
+        },
         _ => {
             return Err(Error::Unsupported(format!(
                 "sequence track coding `{}`",
@@ -125,7 +129,7 @@ pub(crate) fn sequence_summary(bytes: &[u8]) -> Result<Option<SequenceSummary>, 
     Ok(Some(SequenceSummary {
         width: track.width,
         height: track.height,
-        bit_depth,
+        bit_depth: effective_rgb_depth(bit_depth, matrix),
         has_alpha,
         coding: track.coding,
     }))
@@ -358,7 +362,7 @@ fn picture_pixels(track: &Track) -> u64 {
         .av1_config
         .as_ref()
         .and_then(|c| crate::av1::sequence_info(&c.config_obus).ok().flatten())
-        .map(|(w, h, _)| u64::from(w) * u64::from(h))
+        .map(|(w, h, ..)| u64::from(w) * u64::from(h))
         .unwrap_or(0);
     #[cfg(not(feature = "avif"))]
     let av1 = 0;
