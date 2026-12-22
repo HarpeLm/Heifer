@@ -19,7 +19,7 @@ use image::{Coding, Parsed};
 use lz77::{Search, Token};
 use std::borrow::Cow;
 use std::sync::Mutex;
-use transform::{Cross, SKIP, TileMap};
+use transform::{Cross, Loss, SKIP, TileMap};
 
 /// Largest width and height of an image.
 pub(crate) const MAX_SIZE: u32 = (1 << 14) - 1;
@@ -36,16 +36,18 @@ pub fn encode(
     speed: SpeedPreset,
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    encode_pixels(width, height, rgba, speed, true, threads)
+    encode_pixels(width, height, rgba, speed, true, 100, threads)
 }
 
-/// [`encode`], where `exact` is whether to keep the colours of fully transparent pixels.
+/// [`encode`], where `exact` is whether to keep the colours of fully transparent pixels, and
+/// `near` is as [`Config::near_lossless`](crate::Config::near_lossless).
 pub(crate) fn encode_pixels(
     width: u32,
     height: u32,
     rgba: &[u8],
     speed: SpeedPreset,
     exact: bool,
+    near: u8,
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
     let pixels = checked_size(width, height)?;
@@ -64,7 +66,13 @@ pub(crate) fn encode_pixels(
     w.put(u32::from(translucent), 1);
     w.put(0, 3);
     let threads = threads::effective(threads);
-    w.append(&encode_stream(px, width as usize, speed, exact, threads));
+    let width = width as usize;
+    let stream = if near < 100 {
+        encode_nearly(px, width, speed, near, threads)
+    } else {
+        encode_stream(px.into(), width, speed, exact, threads)
+    };
+    w.append(&stream);
     Ok(w.finish())
 }
 
@@ -81,7 +89,7 @@ pub fn encode_alpha(
     let threads = threads::effective(threads);
     let mut w = BitWriter::default();
     w.append(&encode_stream(
-        green(alpha),
+        green(alpha).into(),
         width as usize,
         speed,
         true,
@@ -358,7 +366,7 @@ impl Settings {
             exact: true,
             coding: Coding {
                 cache_bits: (0, 11),
-                cache_sampling: 1,
+                cache_sampling: sampling(pixels, 20),
                 passes: 10,
                 fresh: 2,
                 far_min: if family.predictor {
@@ -387,7 +395,7 @@ impl Settings {
 
 /// The transforms and the image.
 fn encode_stream(
-    px: Vec<u32>,
+    px: Cow<'_, [u32]>,
     width: usize,
     speed: SpeedPreset,
     exact: bool,
@@ -421,7 +429,7 @@ fn encode_stream(
     let mut results = Vec::new();
     if families.len() > 1 {
         // Of all the pixels when that is quick.
-        let sample = if quick { &px } else { &judged[..] };
+        let sample = if quick { &px[..] } else { &judged[..] };
         let quick_look = Look {
             pixels: sample.len(),
             ..look
@@ -456,7 +464,7 @@ fn encode_stream(
         SpeedPreset::Thorough if quick || look.density < SMOOTH => Some(SpeedPreset::Medium),
         _ => None,
     };
-    results.extend(faster.map(|speed| encode_stream(px.clone(), width, speed, exact, workers)));
+    results.extend(faster.map(|speed| encode_stream((&*px).into(), width, speed, exact, workers)));
     if speed == SpeedPreset::Slow {
         results.extend(encode_slowly(&px, look, &families, encode, workers));
     } else {
@@ -464,16 +472,21 @@ fn encode_stream(
         let last = families.iter().rposition(|c| c.cost <= limit).unwrap_or(0);
         for candidate in &families[1..=last] {
             let settings = Settings::new(speed, look, candidate);
-            results.push(encode((&px).into(), candidate.family, &settings, workers));
+            results.push(encode((&*px).into(), candidate.family, &settings, workers));
         }
         let settings = Settings::new(speed, look, &families[0]);
         if speed == SpeedPreset::Thorough && quick {
             // Whether a cache pays is not clear before the last parse.
             let mut settings = settings;
             settings.coding.cache_bits = (0, 0);
-            results.push(encode((&px).into(), families[0].family, &settings, workers));
+            results.push(encode(
+                (&*px).into(),
+                families[0].family,
+                &settings,
+                workers,
+            ));
         }
-        results.push(encode(px.into(), families[0].family, &settings, workers));
+        results.push(encode(px, families[0].family, &settings, workers));
     }
     let best = results.into_iter().min_by_key(BitWriter::bits);
     best.unwrap_or_default()
@@ -508,6 +521,74 @@ impl Look {
         }
     }
 }
+
+/// The transforms and the image, or one near it when that is worth the difference.
+fn encode_nearly(
+    mut px: Vec<u32>,
+    width: usize,
+    speed: SpeedPreset,
+    near: u8,
+    workers: usize,
+) -> BitWriter {
+    transform::clear_hidden(&mut px);
+    // On libwebp's scale, 20 levels less double the step between the values of residuals.
+    let step = ((100.0 - f32::from(near)) / 20.0).exp2();
+    // Bits that a uniform quantizer of that step saves for each unit of squared error.
+    let weight = 6.0 / (std::f32::consts::LN_2 * step * step);
+    let loss = Loss {
+        step: step.round() as i32,
+        weight: (weight * 256.0) as u32,
+    };
+    let judged = ranked_rows(&px, width, 17);
+    let mut families = rank_families(&judged, width, None);
+    let look = Look {
+        pixels: px.len(),
+        density: families[0].cost / judged.len() as f32,
+    };
+    drop(judged);
+    families.retain(|c| c.mode == SELECT);
+    let limit = families[0].cost * SIMILAR;
+    families.retain(|c| c.cost <= limit);
+    let kept = encode_stream((&px[..]).into(), width, speed, false, workers);
+    let mut best = (kept.bits() as f32, kept);
+    // Differences were asked for: they count half.
+    let cost = |w: &BitWriter, error: u64| w.bits() as f32 + error as f32 * weight / 2.0;
+    if let Some(merged) = transform::merge_colours(&px, width, loss) {
+        let error = transform::error(&merged, &px, false);
+        let new = encode_stream(merged.into(), width, speed, false, workers);
+        let cost = cost(&new, error);
+        if cost < best.0 {
+            best = (cost, new);
+        }
+    }
+    for candidate in families {
+        let green_subtracted = candidate.family.subtract_green;
+        let mut settings = Settings::new(speed, look, &candidate);
+        settings.exact = false;
+        // A third round would keep fewer of the residuals at multiples of the step.
+        settings.rounds = 2;
+        let mut coded = px.clone();
+        if green_subtracted {
+            transform::subtract_green(&mut coded);
+        }
+        let near = Some((&px[..], green_subtracted, loss));
+        let chosen = choose_transforms(coded.into(), width, &settings, near, workers);
+        let mut w = BitWriter::default();
+        if green_subtracted {
+            w.put(0b101, 3);
+        }
+        write_transformed(&mut w, width, &chosen);
+        let cost = cost(&w, chosen.error);
+        if cost < best.0 {
+            best = (cost, w);
+        }
+    }
+    best.1
+}
+
+/// How much larger than the best an estimate may be for its transforms to be tried on pixels near
+/// those of the image.
+const SIMILAR: f32 = 1.05;
 
 /// Tries the promising transforms quickly, then works on the best, with and without a predictor when
 /// these are close.
@@ -603,7 +684,7 @@ fn smallest(
 
 /// Trials to run at the same time: each takes several times the memory of the image.
 fn together(workers: usize, pixels: usize) -> usize {
-    workers.min((1 << 26) / pixels).max(1)
+    workers.min((1 << 24) / pixels).max(1)
 }
 
 /// How much larger than the best an estimate may be for its transforms to be tried on an image that
@@ -781,8 +862,17 @@ fn encode_with(
         image::write(&mut w, &px, width, &parsed, true);
         return w;
     }
-    let chosen = choose_transforms(px, width, settings, workers);
-    transform(&mut w, 0);
+    let chosen = choose_transforms(px, width, settings, None, workers);
+    write_transformed(&mut w, width, &chosen);
+    w
+}
+
+fn write_transformed(w: &mut BitWriter, width: usize, chosen: &Transformed) {
+    let transform = |w: &mut BitWriter, kind: u32| {
+        w.put(1, 1);
+        w.put(kind, 2);
+    };
+    transform(w, 0);
     w.put(chosen.modes.bits - 2, 3);
     let names: Vec<u32> = chosen
         .modes
@@ -790,19 +880,19 @@ fn encode_with(
         .iter()
         .map(|&m| 0xff00_0000 | u32::from(m) << 8)
         .collect();
-    image::write_small(&mut w, &names, chosen.modes.cols);
+    image::write_small(w, &names, chosen.modes.cols);
     if let Some(cross) = chosen
         .cross
+        .as_ref()
         .filter(|c| c.tiles.iter().any(|&t| t != Cross::default()))
     {
-        transform(&mut w, 1);
+        transform(w, 1);
         w.put(cross.bits - 2, 3);
         let names: Vec<u32> = cross.tiles.iter().map(|&m| m.pixel()).collect();
-        image::write_small(&mut w, &names, cross.cols);
+        image::write_small(w, &names, cross.cols);
     }
     w.put(0, 1);
-    image::write(&mut w, &chosen.residual, width, &chosen.parsed, true);
-    w
+    image::write(w, &chosen.residual, width, &chosen.parsed, true);
 }
 
 /// Parameters of the predictor and cross-colour transforms, and what they lead to.
@@ -811,12 +901,16 @@ struct Transformed {
     cross: Option<TileMap<Cross>>,
     residual: Vec<u32>,
     parsed: Parsed,
+    /// Sum of the squared differences from the image.
+    error: u64,
 }
 
+/// `near` holds the pixels to stay near to, whether green is subtracted from `px`, and how near.
 fn choose_transforms(
     mut px: Cow<'_, [u32]>,
     width: usize,
     settings: &Settings,
+    near: Option<(&[u32], bool, Loss)>,
     workers: usize,
 ) -> Transformed {
     // First with a model of residuals in general, then with that of these residuals.
@@ -858,14 +952,39 @@ fn choose_transforms(
                 Some(g) => &costs[g.at(x, y)],
                 None => &measured,
             };
-            let chosen = transform::choose_cross(&residual, width, bits, model, 16, workers);
-            transform::cross_colour(&mut residual, width, &chosen, workers);
-            cross = Some(chosen);
+            cross = Some(transform::choose_cross(
+                &residual, width, bits, model, 16, workers,
+            ));
+        }
+        if let Some((original, green_subtracted, loss)) = near
+            && round == settings.rounds
+        {
+            costs
+                .iter_mut()
+                .for_each(|c| transform::prefer_steps(c, loss));
+            let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
+            transform::approximate(
+                px.to_mut(),
+                original,
+                width,
+                green_subtracted,
+                &modes,
+                cross.as_ref(),
+                model,
+                loss,
+            );
+            residual = transform::predict(&px, width, &modes, workers);
+        }
+        if let Some(cross) = &cross {
+            transform::cross_colour(&mut residual, width, cross, workers);
         }
         if round == 1 && settings.rounds > 1 {
             costs = vec![transform::measured_costs(&residual)];
         } else {
             if round >= settings.rounds {
+                let error = near.map_or(0, |(original, green_subtracted, _)| {
+                    transform::error(&px, original, green_subtracted)
+                });
                 drop(px);
                 let parsed = image::parse(&residual, width, &settings.coding, workers);
                 return Transformed {
@@ -873,6 +992,7 @@ fn choose_transforms(
                     cross,
                     residual,
                     parsed,
+                    error,
                 };
             }
             // Only the groups are of use, and a quick parse gives good ones.
