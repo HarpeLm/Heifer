@@ -2,6 +2,8 @@
 //!
 //! Sums stay below 2^16 for samples of up to 10 bits, so that whole rows fit vector registers.
 
+use super::CTB;
+
 /// Reference samples of a block of up to 32×32: the corner at index 0, then `2 * n` samples to the
 /// right (`top`) or down (`left`), and one more that interpolation reads but never weighs.
 #[derive(Clone, Copy)]
@@ -10,11 +12,82 @@ pub(crate) struct Refs {
     pub(crate) left: [u16; 66],
 }
 
+/// What was decoded around a block, in sides of the block: 0 to 2 along its left and its top
+/// (§6.4.1).
+#[derive(Clone, Copy)]
+pub(crate) struct Around {
+    left: usize,
+    above: usize,
+}
+
+impl Around {
+    /// For the block of `n`×`n` luma samples at `(x, y)` in a picture of this width.
+    #[inline(always)]
+    pub(crate) fn new(x: usize, y: usize, n: usize, width: usize) -> Self {
+        // Blocks of the same tree block are decoded in Z order.
+        let order = |x: usize, y: usize| {
+            let spread = |v: usize| v & 4 | (v & 8) << 1 | (v & 16) << 2;
+            spread(x) | spread(y) << 1
+        };
+        let (below, right) = (y + n, x + n);
+        let has_below =
+            below % CTB != 0 && (x % CTB == 0 || x > 0 && order(x - 1, below) < order(x, y));
+        let has_right = right < width
+            && (y % CTB == 0 || (right % CTB != 0 && order(right, y - 1) < order(x, y)));
+        Self {
+            left: if x == 0 {
+                0
+            } else {
+                1 + usize::from(has_below)
+            },
+            above: if y == 0 {
+                0
+            } else {
+                1 + usize::from(has_right)
+            },
+        }
+    }
+}
+
 impl Refs {
     pub(crate) const EMPTY: Self = Self {
         top: [0; 66],
         left: [0; 66],
     };
+
+    /// Reads the references of the block of `n`×`n` samples at index `at` of a plane.
+    #[inline(always)]
+    pub(crate) fn read(
+        &mut self,
+        samples: &[u16],
+        stride: usize,
+        at: usize,
+        n: usize,
+        around: Around,
+        bit_depth: u8,
+    ) {
+        let (below, right) = (n * around.left, n * around.above);
+        if below + right == 0 {
+            let middle = 1 << (bit_depth - 1);
+            (self.top, self.left) = ([middle; 66], [middle; 66]);
+            return;
+        }
+        for (i, r) in self.left[1..=below].iter_mut().enumerate() {
+            *r = samples[at + i * stride - 1];
+        }
+        if right > 0 {
+            self.top[1..=right].copy_from_slice(&samples[at - stride..][..right]);
+        }
+        let corner = match (below > 0, right > 0) {
+            (true, true) => samples[at - stride - 1],
+            (true, false) => self.left[1],
+            _ => self.top[1],
+        };
+        (self.top[0], self.left[0]) = (corner, corner);
+        let ends = (self.top[right], self.left[below]);
+        self.top[right + 1..2 * n + 2].fill(ends.0);
+        self.left[below + 1..2 * n + 2].fill(ends.1);
+    }
 
     /// The references smoothed by the [1 2 1] filter (§8.4.4.2.3).
     pub(crate) fn smooth(&self, n: usize, out: &mut Self) {
