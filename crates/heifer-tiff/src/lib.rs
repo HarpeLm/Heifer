@@ -3,16 +3,19 @@
 //! The decoder reads classic TIFF 6.0 and BigTIFF, in strips and tiles: uncompressed, PackBits,
 //! LZW, Deflate, Zstandard, LZMA, WebP, CCITT fax and JPEG data, integer samples of 1 to 64 bits
 //! and floating-point ones, as gray, palette, RGB, CMYK, CIELab or YCbCr, with any number of other
-//! channels. The encoder writes classic TIFF with uncompressed, PackBits, LZW or Deflate strips of
-//! gray or RGB samples of any of these types.
+//! channels. The encoder writes classic TIFF and BigTIFF, in strips and tiles: uncompressed,
+//! PackBits, LZW or Deflate data of gray or RGB samples of any of these types, JPEG, and CCITT fax.
 //!
 //! [`decode`] and [`decode_rgba8`] give RGBA images; [`decode_samples`] keeps the channels and the
-//! sample type of the file.
+//! sample type of the file. [`Decoder`] and [`Encoder`] read and write images piece by piece, for
+//! files that are larger than the memory.
 //!
 //! All code is safe Rust (`#![forbid(unsafe_code)]`), malformed files return an [`Error`], and
 //! decoded images use [`heifer_core::Image`].
 
 #![forbid(unsafe_code)]
+
+use std::io::{Read, Seek};
 
 mod compression;
 mod decode;
@@ -22,17 +25,22 @@ mod error;
 mod fax;
 mod ifd;
 mod jpeg;
+mod jpeg_encode;
 mod lzma;
 mod lzw;
 mod metadata;
 mod old_jpeg;
 mod parallel;
 mod samples;
+mod source;
 mod tags;
 mod writer;
 mod zstd;
 
-pub use encode::{ByteOrder, EncodeOptions, encode, encode_pages, encode_samples};
+use decode::{Area, Layout};
+use source::Stream;
+
+pub use encode::{ByteOrder, EncodeOptions, Encoder, encode, encode_pages, encode_samples};
 pub use error::Error;
 pub use heifer_core::{Image, Sample};
 pub use metadata::{Metadata, Resolution, ResolutionUnit};
@@ -102,11 +110,14 @@ pub fn read_info(data: &[u8]) -> Result<ImageInfo, Error> {
 
 /// Like [`read_info`], with explicit limits.
 pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInfo, Error> {
-    let tiff = ifd::Tiff::parse(data)?;
-    let page = tiff.ifd(tiff.first_ifd)?;
-    let layout = decode::parse_layout(&tiff, &page, options)?;
-    let page_count = tiff.page_count()?;
-    Ok(ImageInfo {
+    let tiff = ifd::Tiff::parse(&data)?;
+    let layout = Layout::parse(&tiff, &tiff.ifd(tiff.first_ifd)?)?;
+    layout.check_limits(options, layout.whole())?;
+    Ok(describe(&layout, tiff.page_count()?))
+}
+
+fn describe(layout: &Layout, page_count: usize) -> ImageInfo {
+    ImageInfo {
         width: layout.width,
         height: layout.height,
         bit_depth: layout.output_bits,
@@ -118,19 +129,19 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
         compression: layout.compression,
         orientation: layout.orientation,
         page_count,
-    })
+    }
 }
 
 /// Reads the metadata of the first page: colour profile, XMP, EXIF, orientation, resolution and
 /// texts.
 pub fn read_metadata(data: &[u8]) -> Result<Metadata, Error> {
-    let tiff = ifd::Tiff::parse(data)?;
+    let tiff = ifd::Tiff::parse(&data)?;
     metadata::read(&tiff, &tiff.ifd(tiff.first_ifd)?)
 }
 
 /// Like [`read_metadata`], for one page, counting from zero.
 pub fn read_page_metadata(data: &[u8], page: usize) -> Result<Metadata, Error> {
-    let tiff = ifd::Tiff::parse(data)?;
+    let tiff = ifd::Tiff::parse(&data)?;
     metadata::read(&tiff, &tiff.page(page)?)
 }
 
@@ -167,7 +178,7 @@ pub fn decode_samples_with_options(data: &[u8], options: &Options) -> Result<Sam
 
 /// The number of pages (IFDs) in the file.
 pub fn page_count(data: &[u8]) -> Result<usize, Error> {
-    ifd::Tiff::parse(data)?.page_count()
+    ifd::Tiff::parse(&data)?.page_count()
 }
 
 /// Decodes one page, counting from zero.
@@ -182,6 +193,130 @@ pub fn decode_page_with_options(
     options: &Options,
 ) -> Result<Image, Error> {
     decode::decode_page(data, page, options)
+}
+
+/// A rectangle of a page, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// Left edge.
+    pub x: u32,
+    /// Top edge.
+    pub y: u32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+}
+
+/// Decodes parts of the pages of a file, and reads only the bytes they need: neither the file nor
+/// its images have to fit in memory. For a file in memory, use [`std::io::Cursor`].
+///
+/// ```
+/// # let samples = heifer_tiff::SampleData::U8(vec![7; 100 * 80]);
+/// # let samples = heifer_tiff::Samples::new(100, 80, 1, samples);
+/// # let options = heifer_tiff::EncodeOptions::default();
+/// # let file = heifer_tiff::encode_samples(&samples, &options)?;
+/// # let file = std::io::Cursor::new(file);
+/// use heifer_tiff::{Decoder, Region};
+///
+/// // `file` is a `std::fs::File`, for example.
+/// let decoder = Decoder::new(file)?;
+/// let (width, height) = (decoder.info().width, decoder.info().height);
+/// // One row of tiles, or one strip, at a time.
+/// let (_, rows) = decoder.chunk_size();
+/// for y in (0..height).step_by(rows as usize) {
+///     let height = rows.min(height - y);
+///     let part = decoder.decode_samples(Region { x: 0, y, width, height })?;
+/// }
+/// # Ok::<(), heifer_tiff::Error>(())
+/// ```
+pub struct Decoder<R> {
+    source: Stream<R>,
+    options: Options,
+    page: ifd::Ifd,
+    layout: Layout,
+    info: ImageInfo,
+}
+
+impl<R: Read + Seek + Send> Decoder<R> {
+    /// Opens the first page.
+    pub fn new(reader: R) -> Result<Self, Error> {
+        Self::with_options(reader, &Options::default())
+    }
+
+    /// Like [`new`](Self::new), with explicit limits for each part that is decoded.
+    pub fn with_options(reader: R, options: &Options) -> Result<Self, Error> {
+        let source = Stream::new(reader)?;
+        let tiff = ifd::Tiff::parse(&source)?;
+        let page = tiff.ifd(tiff.first_ifd)?;
+        let layout = Layout::parse(&tiff, &page)?;
+        let info = describe(&layout, tiff.page_count()?);
+        Ok(Self {
+            source,
+            options: *options,
+            page,
+            layout,
+            info,
+        })
+    }
+
+    /// Goes to another page, counting from zero.
+    pub fn set_page(&mut self, page: usize) -> Result<(), Error> {
+        let tiff = ifd::Tiff::parse(&self.source)?;
+        let page = tiff.page(page)?;
+        let layout = Layout::parse(&tiff, &page)?;
+        self.info = describe(&layout, self.info.page_count);
+        (self.page, self.layout) = (page, layout);
+        Ok(())
+    }
+
+    /// Describes the page.
+    pub fn info(&self) -> &ImageInfo {
+        &self.info
+    }
+
+    /// Reads the metadata of the page.
+    pub fn metadata(&self) -> Result<Metadata, Error> {
+        metadata::read(&ifd::Tiff::parse(&self.source)?, &self.page)
+    }
+
+    /// The width and height of the tiles, or of the strips. A region that starts and ends on
+    /// multiples of them is the fastest: any other one decodes more pixels than it gives.
+    pub fn chunk_size(&self) -> (u32, u32) {
+        let (width, height) = self.layout.chunk_size();
+        (width as u32, height as u32)
+    }
+
+    /// Decodes a region to RGBA, like [`decode`] or [`decode_rgba8`].
+    pub fn decode<S: Sample>(&self, region: Region) -> Result<Image<S>, Error> {
+        let tiff = ifd::Tiff::parse(&self.source)?;
+        self.layout.image(&tiff, &self.options, self.area(region)?)
+    }
+
+    /// Decodes a region to the channels and the sample type of the file, like
+    /// [`decode_samples`](crate::decode_samples).
+    pub fn decode_samples(&self, region: Region) -> Result<Samples, Error> {
+        let tiff = ifd::Tiff::parse(&self.source)?;
+        self.layout
+            .samples(&tiff, &self.options, self.area(region)?)
+    }
+
+    fn area(&self, region: Region) -> Result<Area, Error> {
+        let inside = |start: u32, length: u32, size: u32| {
+            length > 0 && start.checked_add(length).is_some_and(|end| end <= size)
+        };
+        if !inside(region.x, region.width, self.info.width)
+            || !inside(region.y, region.height, self.info.height)
+        {
+            return Err(Error::InvalidRegion);
+        }
+        Ok(Area {
+            x: region.x as usize,
+            y: region.y as usize,
+            width: region.width as usize,
+            height: region.height as usize,
+        })
+    }
 }
 
 /// Decodes every page of a multi-page TIFF.
