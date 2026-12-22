@@ -17,6 +17,9 @@ const BATCH_PIXELS: usize = 1 << 24;
 /// Side of the blocks of lossy animations that are coded again or not.
 const BLOCK: usize = 8;
 
+/// How long, in milliseconds, a change just within the tolerance may be missing.
+const PATIENCE: f32 = 80.0;
+
 /// Excess of a block, over which it is coded again with a neighbour that has to be.
 const SOON: f32 = 0.35;
 
@@ -51,7 +54,7 @@ pub struct AnimationEncoder<'a> {
     frames: Vec<Frame>,
     /// Pixels of the frames to encode.
     waiting: usize,
-    /// How far lossy frames may be from a uniform change, in levels: more at low qualities.
+    /// How far lossy frames may lag behind a uniform change, in levels: more at low qualities.
     tolerance: f32,
 }
 
@@ -62,6 +65,9 @@ struct Canvas {
     coded: Vec<u8>,
     /// What decoders show. Empty for lossless animations, where it would be the same.
     shown: Vec<u8>,
+    /// For each block of a lossy animation, how visible the changes that it does not show were, for
+    /// how long: see [`Canvas::settle`].
+    debts: Vec<f32>,
 }
 
 /// A frame of the file.
@@ -256,7 +262,7 @@ impl<'a> AnimationEncoder<'a> {
             canvas: Canvas::default(),
             frames: Vec::new(),
             waiting: 0,
-            tolerance: 1.0 + vp8::quantizer_step(config.quality) / 5.0,
+            tolerance: (1.0 + vp8::quantizer_step(config.quality) / 5.0).min(10.0),
         })
     }
 
@@ -287,13 +293,14 @@ impl<'a> AnimationEncoder<'a> {
                 self.canvas.shown = self.canvas.coded.clone();
             }
         }
-        let plan = |canvas: &Canvas| {
-            let target = canvas.settle(&source, self.width, self.tolerance);
+        let plan = |canvas: &mut Canvas| {
+            let target = canvas.settle(&source, self.width, self.tolerance, duration_ms);
             let change = Change::between(&canvas.coded, &target, self.width)?;
             Some((change, target))
         };
         let last = self.frames.last_mut();
-        let Some(mut best) = plan(&self.canvas) else {
+        let before = self.canvas.debts.clone();
+        let Some(mut best) = plan(&mut self.canvas) else {
             if let Some(last) = last
                 && last.duration + duration_ms <= MAX_DURATION
             {
@@ -307,8 +314,9 @@ impl<'a> AnimationEncoder<'a> {
             && !best.0.opaque
         {
             let mut cleared = self.canvas.clone();
+            cleared.debts = before;
             cleared.clear(last.area, self.width);
-            let new = plan(&cleared);
+            let new = plan(&mut cleared);
             if new.as_ref().is_none_or(|new| new.0.cost < best.0.cost) {
                 last.dispose = true;
                 self.canvas = cleared;
@@ -522,8 +530,19 @@ impl Canvas {
         }
     }
 
-    /// `source`, except where the canvas is still good enough: there, what it was coded from.
-    fn settle<'s>(&self, source: &'s [u8], width: usize, tolerance: f32) -> Cow<'s, [u8]> {
+    /// `source`, except in the blocks where the canvas is still good enough: there, what it was
+    /// coded from.
+    ///
+    /// A change waits until it is too visible, or until it has been missing for too long given how
+    /// visible it is, so that slow changes and faint trails do not stay. The picture is to be shown
+    /// for `duration` milliseconds.
+    fn settle<'s>(
+        &mut self,
+        source: &'s [u8],
+        width: usize,
+        tolerance: f32,
+        duration: u32,
+    ) -> Cow<'s, [u8]> {
         if self.shown.is_empty() {
             return source.into();
         }
@@ -538,15 +557,25 @@ impl Canvas {
                 bottom: (y + BLOCK).min(height),
             }
         };
-        let mut excess: Vec<f32> = (0..cols * rows)
-            .map(|index| self.excess(source, block(index), width, tolerance))
-            .collect();
+        let mut debts = std::mem::take(&mut self.debts);
+        debts.resize(cols * rows, 0.0);
+        let mut excess = vec![0.0; cols * rows];
+        for (index, (excess, debt)) in excess.iter_mut().zip(&mut debts).enumerate() {
+            let missing = self.missing(source, block(index), width, tolerance);
+            *debt = if missing.0 == 0.0 {
+                0.0
+            } else {
+                *debt + missing.1 * duration as f32
+            };
+            *excess = missing.0.max(*debt / PATIENCE);
+        }
         // Around a block to code again, those that will soon be too: together they take fewer bits.
         let mut again = vec![false; excess.len()];
         let mut next: Vec<usize> = (0..excess.len()).filter(|&i| excess[i] > 1.0).collect();
         while let Some(index) = next.pop() {
             again[index] = true;
             excess[index] = 0.0;
+            debts[index] = 0.0;
             let (col, row) = (index % cols, index / cols);
             let across = (row.saturating_sub(1)..(row + 2).min(rows)).flat_map(|row| {
                 (col.saturating_sub(1)..(col + 2).min(cols)).map(move |col| (row, col))
@@ -558,6 +587,7 @@ impl Canvas {
                 }
             }
         }
+        self.debts = debts;
         let mut target = source.to_vec();
         for index in (0..again.len()).filter(|&index| !again[index]) {
             for row in block(index).rows(width) {
@@ -567,27 +597,32 @@ impl Canvas {
         target.into()
     }
 
-    /// How much a block has changed since it was coded, over what is acceptable.
-    fn excess(&self, source: &[u8], block: Area, width: usize, tolerance: f32) -> f32 {
+    /// How visible it is that a block does not show the changes since it was coded, over what is
+    /// acceptable for a moment. Then the part of it which is not noise.
+    fn missing(&self, source: &[u8], block: Area, width: usize, tolerance: f32) -> (f32, f32) {
         // Compared with the picture that the block was coded from, not with the previous one: small
         // changes in a row add up.
-        let (mut coding, mut change, mut peaks) = (0.0, 0.0, 0.0);
-        for row in block.rows(width) {
+        let (mut coding, mut change, mut peaks, mut total) = (0.0, 0.0, 0.0, 0.0);
+        // Sums of the changes in 4×4 squares, where noise cancels out.
+        let mut sums = [[0.0f32; 3]; 4];
+        for (y, row) in block.rows(width).enumerate() {
             let [new, coded, shown] =
                 [source, &self.coded[..], &self.shown[..]].map(|canvas| &canvas[row.clone()]);
             if new == coded {
                 continue;
             }
             let pixels = new.chunks_exact(4).zip(coded.chunks_exact(4));
-            for ((new, coded), shown) in pixels.zip(shown.chunks_exact(4)) {
+            for (x, ((new, coded), shown)) in pixels.zip(shown.chunks_exact(4)).enumerate() {
                 if new[3] != coded[3] {
-                    return f32::INFINITY;
+                    return (f32::INFINITY, 0.0);
                 }
                 for i in 0..3 {
-                    let square = |v: u8| (f32::from(v) - f32::from(coded[i])).powi(2);
-                    coding += square(shown[i]);
-                    change += square(new[i]);
-                    peaks += square(new[i]).powi(2);
+                    let [new, coded, shown] = [new[i], coded[i], shown[i]].map(f32::from);
+                    sums[y / 4 * 2 + x / 4][i] += new - coded;
+                    coding += (coded - shown).powi(2);
+                    change += (new - coded).powi(2);
+                    total += (new - shown).powi(2);
+                    peaks += (new - coded).powi(4);
                 }
             }
         }
@@ -595,7 +630,15 @@ impl Canvas {
         // the squared error.
         let samples = (block.pixels() * 3) as f32;
         let limit = tolerance.powi(2) * samples + coding / 4.0;
-        (change / limit).max(peaks / (4.0 * tolerance.powi(4) * samples))
+        let excess = (change / limit)
+            .max((total - coding) / limit / 2.0)
+            .max(peaks / (4.0 * tolerance.powi(4) * samples));
+        let steady: f32 = sums
+            .as_flattened()
+            .iter()
+            .map(|sum| sum.powi(2) / 16.0)
+            .sum();
+        (excess, steady / limit)
     }
 
     /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`.
