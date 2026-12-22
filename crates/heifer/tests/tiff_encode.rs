@@ -111,6 +111,12 @@ fn metadata_are_kept() {
     let orientation = heifer_tiff::read_info(&file).unwrap().orientation;
     assert_eq!(orientation, heifer_tiff::Orientation::TopLeft);
 
+    let prefixed = [b"Exif\0\0", EXIF].concat();
+    let metadata = Metadata::default().with_exif(prefixed);
+    let file = heifer::encode_with_metadata(&image, &metadata, &TIFF).unwrap();
+    let orientation = heifer_tiff::read_info(&file).unwrap().orientation;
+    assert_eq!(orientation, heifer_tiff::Orientation::TopLeft);
+
     // Data that cannot be read are no reason to fail.
     let metadata = Metadata::default().with_exif(b"garbage".to_vec());
     let file = heifer::encode_with_metadata(&image, &metadata, &TIFF).unwrap();
