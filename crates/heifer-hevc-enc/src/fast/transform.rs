@@ -2,7 +2,7 @@
 //! works on whole rows, the second one adds rows of the basis weighted by each sample, so that
 //! nothing is transposed.
 
-use heifer_hevc_dec::recon::DCT32;
+use heifer_hevc_dec::recon::{DCT32, DST4};
 
 /// Half of a transform matrix, for its even or its odd frequencies: the other half follows from
 /// the symmetry.
@@ -153,6 +153,39 @@ pub(crate) fn inverse<const N: usize, const H: usize>(
     out
 }
 
+/// Forward DST of 4×4 intra luma blocks.
+#[inline(always)]
+pub(crate) fn forward_dst(r: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
+    let shift1 = i32::from(bit_depth) - 7;
+    let mut out = [[0; 4]; 4];
+    for (out, basis) in out.iter_mut().zip(&DST4) {
+        let mut row = [0; 4];
+        weigh(r, basis, &mut row, 1 << shift1 >> 1);
+        for (l, o) in out.iter_mut().enumerate() {
+            let sum: i32 = (0..4).map(|x| DST4[l][x] * (row[x] >> shift1)).sum();
+            *o = (sum + 128) >> 8;
+        }
+    }
+    out
+}
+
+/// Inverse DST of 4×4 intra luma blocks.
+#[inline(always)]
+pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
+    let shift2 = 20 - i32::from(bit_depth);
+    let mut out = [[0; 4]; 4];
+    for (y, out) in out.iter_mut().enumerate() {
+        let mut row = [0; 4];
+        weigh(c, &DST4.map(|b| b[y]), &mut row, 64);
+        let row = row.map(|v| (v >> 7).clamp(-32768, 32767));
+        for (x, o) in out.iter_mut().enumerate() {
+            let sum: i32 = (0..4).map(|k| DST4[k][x] * row[k]).sum();
+            *o = (sum + (1 << (shift2 - 1))) >> shift2;
+        }
+    }
+    out
+}
+
 /// Sum of absolute Hadamard-transformed differences of an 8×8 block, on the scale of a sum of
 /// absolute differences.
 #[inline(always)]
@@ -226,6 +259,10 @@ mod tests {
         check::<8, 4>();
         check::<16, 8>();
         check::<32, 16>();
+        let r = residual::<4>(255);
+        let mut expected = [0; 16];
+        forward_transform(r.as_flattened(), 2, true, 8, &mut expected);
+        assert_eq!(forward_dst(&r, 8).as_flattened(), expected);
     }
 
     #[test]
