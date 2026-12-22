@@ -25,8 +25,8 @@ mod inter;
 mod mc;
 mod paint;
 
-use inter::{INVALID_MV, MvStack, NONE};
-use paint::{Batch, Cfl, Op, Painter, Queue, Residual};
+use inter::{MvStack, NONE};
+use paint::{Cfl, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,8 +121,9 @@ const TX_64X16: usize = 18;
 const UV_CFL_PRED: u8 = 13;
 /// `RefFrame[ 0 ]` of intra blocks, intra block copy included.
 const INTRA_FRAME: i8 = 0;
-/// `RefFrames` of a unit no block of this frame has written yet.
-const REF_UNWRITTEN: i8 = -2;
+/// `RefFrames` of a unit no block of this frame has written yet: the second one of an intra block
+/// is `NONE`. Zeros, for memory that needs no writing.
+const REFS_UNWRITTEN: [i8; 2] = [0; 2];
 const MAX_VARTX_DEPTH: usize = 2;
 const MAX_REF_MV_STACK_SIZE: usize = 8;
 const REF_CAT_LEVEL: u32 = 640;
@@ -155,6 +156,7 @@ pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Erro
         return Ok(with_grain(
             decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
             frame,
+            1,
         ));
     }
     Decoder::new()
@@ -175,8 +177,9 @@ pub fn decode_frames(frames: &[CodedFrame<'_>]) -> Result<Picture, Error> {
     last.ok_or(Error::Invalid("no frame shown"))
 }
 
-/// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any.
-fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePicture {
+/// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any, added on
+/// up to `threads` threads.
+fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>, threads: usize) -> NativePicture {
     if let Some(grain) = &frame.header.film_grain {
         // MC_IDENTITY is 0.
         let identity = frame.sequence.color.matrix_coefficients == 0;
@@ -190,6 +193,7 @@ fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePictu
                 planes,
                 grain,
                 identity,
+                threads,
             ),
             SamplePlanes::U16(planes) => crate::film_grain::apply(
                 picture.width,
@@ -200,6 +204,7 @@ fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePictu
                 planes,
                 grain,
                 identity,
+                threads,
             ),
         }
     }
@@ -291,8 +296,8 @@ impl Decoder {
             }
         }
         Ok(fh.show_frame.then(|| match Arc::try_unwrap(current) {
-            Ok(frame_state) => with_grain(frame_state.picture, frame),
-            Err(shared) => with_grain(shared.picture.clone(), frame),
+            Ok(frame_state) => with_grain(frame_state.picture, frame, self.threads),
+            Err(shared) => with_grain(shared.picture.clone(), frame, self.threads),
         }))
     }
 }
@@ -312,12 +317,9 @@ struct RefFrame {
     order_hints: [u32; 8],
     /// The CDFs at the end of the frame (`save_cdfs()`).
     cdfs: Box<Cdfs>,
-    /// Row stride of the per-unit arrays.
-    mi_stride: usize,
-    /// `SavedRefFrames`: `MfRefFrames`, `NONE` (-1) where no motion vector is kept.
-    mf_ref_frames: Vec<i8>,
-    /// `SavedMvs`.
-    mf_mvs: Vec<[i32; 2]>,
+    /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read: `mi_cols
+    /// >> 1` entries per row. The reference frame is 0 where no motion vector is kept.
+    saved_mvs: Vec<([i16; 2], u8)>,
     /// `SavedSegmentIds`.
     segment_ids: Vec<u8>,
 }
@@ -374,6 +376,13 @@ fn decode_coded_typed<S: Sample>(
         && frame.tiles.len() == tile_rows * tile_cols
         && ti.mi_row_starts.len() == tile_rows + 1
         && ti.mi_row_starts[1..tile_rows].iter().all(|&r| r % 16 == 0);
+    let threads = if pipelined && !fh.is_intra() {
+        // Threads in excess wait for the tiles of an inter frame, and wake each other up.
+        let tile_area = fh.frame_width as usize * fh.frame_height as usize / frame.tiles.len();
+        threads.min(frame.tiles.len() * (1 + tile_area / (2 * INTER_AREA)))
+    } else {
+        threads
+    };
     let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par || pipelined);
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
@@ -1041,19 +1050,15 @@ struct FrameState<'h, S: Sample = u16> {
     tx_sizes: Vec<u8>,
     is_inters: Vec<bool>,
     skip_modes: Vec<bool>,
-    /// `RefFrames`: `REF_UNWRITTEN` until the unit is decoded.
-    ref_frames: Vec<[i8; 2]>,
-    /// `Mvs`, row then column, in 1/8 samples.
-    mvs: Vec<[[i32; 2]; 2]>,
-    interp_filters: Vec<[u8; 2]>,
-    comp_group_idxs: Vec<u8>,
-    compound_idxs: Vec<u8>,
+    /// What the blocks of inter frames, and of those with intra block copy, leave.
+    units: Vec<Unit>,
     /// The reference frames, indexed by `LAST_FRAME`…`ALTREF_FRAME`.
     refs: [Option<Arc<RefFrame>>; 8],
     /// `PrevSegmentIds`: empty when they are all 0.
     prev_segment_ids: Arc<Vec<u8>>,
-    /// `MotionFieldMvs` per reference frame, `mi_cols >> 1` entries per row.
-    motion_field: Arc<Vec<Vec<[i32; 2]>>>,
+    /// The motion vectors that `MotionFieldMvs` are projections of, and the distance between the
+    /// frames of each: 0 where there is none. `mi_cols >> 1` entries per row.
+    motion_field: Arc<Vec<([i16; 2], u8)>>,
     tx_types: Vec<u8>,
     /// `cdef_idx` per 64×64 block.
     cdef_idx: Vec<i8>,
@@ -1070,6 +1075,34 @@ struct FrameState<'h, S: Sample = u16> {
     deblocked_inside: bool,
     /// Rows, columns and `deblocked_inside` of the tiles merged.
     tile_areas: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)>,
+}
+
+/// What a block leaves for others in each of its 4×4 units, where it may be an inter block.
+#[derive(Clone, Copy, Default)]
+struct Unit {
+    /// `Mvs`, row then column, in 1/8 samples.
+    mvs: [[i16; 2]; 2],
+    /// `RefFrames`: `REFS_UNWRITTEN` until the unit is decoded.
+    refs: [i8; 2],
+    /// `YModes` and `MiSizes`.
+    mode: u8,
+    size: u8,
+    /// `InterpFilters`.
+    filters: [u8; 2],
+    comp_group_idx: u8,
+    compound_idx: u8,
+}
+
+/// [`predict::fill_rect`], with the unit in memory: inlined, it is written field by field.
+#[inline(never)]
+fn fill_units(units: &mut [Unit], start: usize, stride: usize, size: (usize, usize), unit: &Unit) {
+    predict::fill_rect(units, start, stride, size, *unit);
+}
+
+impl Unit {
+    fn mv(&self, list: usize) -> [i32; 2] {
+        self.mvs[list].map(i32::from)
+    }
 }
 
 /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a loop restoration unit.
@@ -1190,11 +1223,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_sizes: vec![0; units],
             is_inters: vec![false; inter_units],
             skip_modes: vec![false; inter_units],
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
-            mvs: vec![[[0; 2]; 2]; inter_units],
-            interp_filters: vec![[0; 2]; inter_units],
-            comp_group_idxs: vec![0; inter_units],
-            compound_idxs: vec![0; inter_units],
+            units: vec![Unit::default(); inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
@@ -1271,11 +1300,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_sizes: Vec::new(),
             is_inters: Vec::new(),
             skip_modes: Vec::new(),
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
-            mvs: vec![[[0; 2]; 2]; inter_units],
-            interp_filters: Vec::new(),
-            comp_group_idxs: Vec::new(),
-            compound_idxs: Vec::new(),
+            units: vec![Unit::default(); inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
@@ -1387,13 +1412,10 @@ impl<'h, S: Sample> FrameState<'h, S> {
         // The other arrays only serve the blocks of the tile.
         copy!(y_modes, mi_sizes, skips, segment_ids);
         if !self.fh.is_intra() || self.fh.allow_intrabc {
-            copy!(ref_frames);
+            copy!(units);
         }
         if self.fh.delta_lf_present {
             copy!(delta_lfs);
-        }
-        if !self.fh.is_intra() {
-            copy!(mvs);
         }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
         for plane in 0..self.num_planes {
@@ -1481,27 +1503,29 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn into_ref_frame(mut self) -> RefFrame {
         let fh = self.fh;
         let saved = !self.seq.reduced_still_picture_header && fh.refresh_frame_flags != 0;
-        let units = self.ref_frames.len();
-        let (mut mf_ref_frames, mut mf_mvs) = if saved {
-            (vec![NONE; units], vec![[0; 2]; units])
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let units = self.y_modes.len();
+        let mut saved_mvs = Vec::new();
         if saved && !fh.is_intra() {
-            for (i, refs) in self.ref_frames.iter().enumerate() {
-                for list in 0..2 {
-                    let r = refs[list];
-                    if r > INTRA_FRAME
-                        && relative_dist(self.seq, fh.order_hints[r as usize], fh.order_hint) < 0
-                    {
-                        let mv = self.mvs[i][list];
+            let backward: [bool; 8] = std::array::from_fn(|r| {
+                r > 0 && relative_dist(self.seq, fh.order_hints[r], fh.order_hint) < 0
+            });
+            saved_mvs.reserve((self.mi_rows >> 1) * (self.mi_cols >> 1));
+            for row in (1..self.mi_rows).step_by(2) {
+                let units = row * self.mi_stride..row * self.mi_stride + self.mi_cols;
+                saved_mvs.extend(self.units[units].chunks_exact(2).map(|pair| {
+                    // The second list first: it wins.
+                    for list in [1, 0] {
+                        let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
                         // REFMVS_LIMIT
-                        if mv[0].abs() < 1 << 12 && mv[1].abs() < 1 << 12 {
-                            mf_ref_frames[i] = r;
-                            mf_mvs[i] = mv;
+                        if r > INTRA_FRAME
+                            && backward[r as usize]
+                            && mv.iter().all(|v| v.abs() < 1 << 12)
+                        {
+                            return (mv, r as u8);
                         }
                     }
-                }
+                    ([0; 2], 0)
+                }));
             }
         }
         let seg = &fh.segmentation;
@@ -1521,7 +1545,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
         };
         let mi_rows = self.mi_rows;
         let mi_cols = self.mi_cols;
-        let mi_stride = self.mi_stride;
         let picture = self.picture();
         let cdfs = self.cdfs;
         RefFrame {
@@ -1532,9 +1555,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             intra: fh.is_intra(),
             order_hints,
             cdfs,
-            mi_stride,
-            mf_ref_frames,
-            mf_mvs,
+            saved_mvs,
             segment_ids,
             picture,
         }
@@ -1543,7 +1564,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     /// The motion field estimation process (§7.9).
     fn motion_field_estimation(&mut self) {
         let (w8, h8) = (self.mi_cols >> 1, self.mi_rows >> 1);
-        self.motion_field = Arc::new(vec![vec![[INVALID_MV; 2]; w8 * h8]; 8]);
+        self.motion_field = Arc::new(vec![([0; 2], 0); w8 * h8]);
         let hints = self.fh.order_hints;
         let dist = |a: u32| relative_dist(self.seq, a, self.fh.order_hint);
         let last_alt = self.refs[1].as_ref().map_or(0, |r| r.order_hints[7]);
@@ -1573,50 +1594,58 @@ impl<'h, S: Sample> FrameState<'h, S> {
         let seq = self.seq;
         let hints = self.fh.order_hints;
         let cur = self.fh.order_hint;
-        // get_mv_projection()
-        let projection = |mv: [i32; 2], num: i32, den: i32| {
-            let num = num.clamp(-31, 31);
-            let mult = i32::from(DIV_MULT[den.min(31) as usize]);
-            mv.map(|v| round2_signed(v * num * mult, 14).clamp(-(1 << 14) + 1, (1 << 14) - 1))
-        };
-        let project = |v8: usize, delta: i32, max8: usize, max_off8: isize| {
-            let base8 = ((v8 >> 3) << 3) as isize;
-            let offset8 = if delta >= 0 {
-                delta >> 6
+        let ref_to_cur = relative_dist(seq, hints[src], cur);
+        if ref_to_cur.abs() > 31 {
+            return true;
+        }
+        // Per `MfRefFrames`: the distance to its frame, 0 if it is not used.
+        let ref_offsets: [u8; 8] = std::array::from_fn(|r| {
+            let offset = relative_dist(seq, hints[src], rf.order_hints[r]);
+            if r > 0 && (1..32).contains(&offset) {
+                offset as u8
             } else {
-                -((-delta) >> 6)
-            };
-            let v8 = v8 as isize + (dst_sign * offset8) as isize;
-            let valid = v8 >= 0
-                && v8 < max8 as isize
-                && v8 >= base8 - max_off8
-                && v8 < base8 + 8 + max_off8;
-            valid.then_some(v8 as usize)
-        };
+                0
+            }
+        });
+        let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
         let motion_field = Arc::make_mut(&mut self.motion_field);
-        for y8 in 0..h8 {
-            for x8 in 0..w8 {
-                let i = (2 * y8 + 1) * rf.mi_stride + 2 * x8 + 1;
-                let src_ref = rf.mf_ref_frames[i];
-                if src_ref <= INTRA_FRAME {
+        // Neighbours often have the same motion vector.
+        let mut last = (([0; 2], 0), [0; 2]);
+        for (y8, row) in rf.saved_mvs.chunks_exact(w8).enumerate() {
+            let mut end = 0;
+            while let Some(&(mv, src_ref)) = row.get(end) {
+                let start = end;
+                end += 1;
+                let ref_offset = ref_offsets[usize::from(src_ref & 7)];
+                if ref_offset == 0 {
                     continue;
                 }
-                let ref_to_cur = relative_dist(seq, hints[src], cur);
-                let ref_offset = relative_dist(seq, hints[src], rf.order_hints[src_ref as usize]);
-                if ref_to_cur.abs() > 31 || ref_offset.abs() > 31 || ref_offset <= 0 {
+                while row.get(end) == Some(&(mv, src_ref)) {
+                    end += 1;
+                }
+                if last.0 != (mv, ref_offset) {
+                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                    last = ((mv, ref_offset), proj.map(offset8));
+                }
+                let [dy, dx] = last.1;
+                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at most
+                // MAX_OFFSET_WIDTH (8) out of it.
+                let py = y8 as isize + dy;
+                if py >> 3 != y8 as isize >> 3 || py >= h8 as isize {
                     continue;
                 }
-                let mv = rf.mf_mvs[i];
-                let proj = projection(mv, ref_to_cur * dst_sign, ref_offset);
-                // MAX_OFFSET_HEIGHT and MAX_OFFSET_WIDTH.
-                let (Some(py), Some(px)) =
-                    (project(y8, proj[0], h8, 0), project(x8, proj[1], w8, 8))
-                else {
+                let out = &mut motion_field[py as usize * w8..][..w8];
+                if dx.abs() <= 8 {
+                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
+                    out[at(start)..at(end)].fill((mv, ref_offset));
                     continue;
-                };
-                for dst in 1..8 {
-                    let ref_to_dst = relative_dist(seq, cur, hints[dst]);
-                    motion_field[dst][py * w8 + px] = projection(mv, ref_to_dst, ref_offset);
+                }
+                for x8 in start as isize..end as isize {
+                    let px = x8 + dx;
+                    let base = x8 & !7;
+                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
+                        out[px as usize] = (mv, ref_offset);
+                    }
                 }
             }
         }
@@ -1722,7 +1751,7 @@ struct Block {
     num_samples: usize,
     num_samples_scanned: usize,
     /// `LocalWarpParams` when `LocalValid`.
-    local_warp: Option<[i32; 6]>,
+    local_warp: Option<([i32; 6], [i32; 4])>,
     max_luma_w: usize,
     max_luma_h: usize,
 }
@@ -1732,6 +1761,9 @@ const QUEUED: usize = 64;
 
 /// Rows of superblocks below which a thread to paint them costs more than it saves.
 const MIN_ROWS_SPLIT: usize = 2;
+
+/// Luma samples of an inter frame for which one more thread is worth starting.
+const INTER_AREA: usize = 1 << 17;
 
 /// Takes one of the `spare` threads, if there is one.
 fn take_spare(spare: &AtomicUsize) -> bool {
@@ -1772,7 +1804,7 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     cand_list: [[i32; 4]; 8],
     /// Coefficient levels, `LEVEL_STRIDE` per row, all 0 between transform blocks.
     levels: Box<[u8; LEVEL_STRIDE * 36]>,
-    paint: Painter,
+    paint: Painter<S>,
     /// Where the changes to the samples go, if another thread makes them.
     queue: Option<Queue>,
     /// Positions of the nonzero coefficients of a transform block.
@@ -1786,12 +1818,9 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     /// where no block can have a palette.
     above_palettes: [Vec<Palette>; 2],
     left_palettes: [Vec<Palette>; 2],
-    /// `Mask` of compound and inter-intra prediction, `mask_w` entries per row.
-    mask: Vec<u8>,
-    mask_w: usize,
-    /// Reusable scratch buffers for inter / intrabc block prediction.
+    /// Reusable buffers of intra block copy.
     inter_tmp: Vec<i32>,
-    inter_preds: [Vec<i32>; 2],
+    inter_pred: Vec<i32>,
 }
 
 /// `Wiener_Taps_Mid`, `Sgrproj_Xqd_Mid`.
@@ -1800,6 +1829,12 @@ const SGRPROJ_XQD_MID: [i32; 2] = [-32, 31];
 
 fn round2(x: i32, n: u32) -> i32 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
+}
+
+/// The get MV projection process (§7.9.3).
+fn mv_projection(mv: [i16; 2], numerator: i32, denominator: u8) -> [i32; 2] {
+    let factor = numerator.clamp(-31, 31) * i32::from(DIV_MULT[usize::from(denominator & 31)]);
+    mv.map(|v| round2_signed(i32::from(v) * factor, 14).clamp(-(1 << 14) + 1, (1 << 14) - 1))
 }
 
 fn round2_signed(x: i32, n: u32) -> i32 {
@@ -1918,7 +1953,11 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
 
 impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     /// The decoder of `tile`, which paints with `paint`: one whose buffers are back to zero.
-    fn new(f: &'f mut FrameState<'h, S>, tile: &Tile<'h>, paint: Painter) -> Result<Self, Error> {
+    fn new(
+        f: &'f mut FrameState<'h, S>,
+        tile: &Tile<'h>,
+        paint: Painter<S>,
+    ) -> Result<Self, Error> {
         let info = &f.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let q = f.fh.quantization.base_q_idx;
@@ -1955,10 +1994,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             left_seg_pred: vec![0; left],
             above_palettes: palettes(above),
             left_palettes: palettes(left),
-            mask: Vec::new(),
-            mask_w: 0,
             inter_tmp: Vec::new(),
-            inter_preds: [Vec::new(), Vec::new()],
+            inter_pred: Vec::new(),
             f,
         })
     }
@@ -1990,8 +2027,20 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
 
     /// `decode_tile()`; returns the tile's final CDFs and the painter, for the next tile. A thread
     /// among the `spare` ones, once there is one, makes the changes to the samples.
-    fn decode(mut self, spare: &AtomicUsize) -> Result<(Box<Cdfs>, Painter), Error> {
-        // Inter blocks and block copies are predicted as they are read.
+    fn decode(mut self, spare: &AtomicUsize) -> Result<(Box<Cdfs>, Painter<S>), Error> {
+        if !self.f.fh.is_intra() {
+            let area = 16 * (self.row_end - self.row_start) * (self.col_end - self.col_start);
+            let workers = (0..area / INTER_AREA)
+                .take_while(|_| take_spare(spare))
+                .count();
+            if workers > 0 {
+                self.decode_inter(workers)?;
+                spare.fetch_add(workers, Ordering::Relaxed);
+                self.sd.finish()?;
+                return Ok((self.cdf, self.paint));
+            }
+        }
+        // Block copies are predicted as they are read.
         let splits = self.f.fh.is_intra() && !self.f.fh.allow_intrabc;
         let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
         std::thread::scope(|scope| {
@@ -2003,9 +2052,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     let (to, from) = std::sync::mpsc::sync_channel(QUEUED);
                     let (send_back, back) = std::sync::mpsc::channel();
                     self.queue = Some(Queue {
-                        batch: Batch::default(),
-                        to,
-                        back,
+                        painter: Some((to, back)),
+                        ..Queue::default()
                     });
                     let planes = std::mem::take(&mut self.f.planes);
                     let painter = Painter::new(self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
@@ -2027,6 +2075,54 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         })?;
         self.sd.finish()?;
         Ok((self.cdf, self.paint))
+    }
+
+    /// Reads the blocks of an inter frame while `workers` threads make the predictions of the rows
+    /// of superblocks already read, which need the reference frames alone. The other changes
+    /// depend on the samples around them: they are made in order, at the end.
+    fn decode_inter(&mut self, workers: usize) -> Result<(), Error> {
+        let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
+        let rows = (self.row_start..self.row_end).step_by(sb4);
+        let mut planes = std::mem::take(&mut self.f.planes);
+        let (x0, y0): (Vec<_>, Vec<_>) = planes.iter().map(|p| (p.x0, p.y0)).unzip();
+        let starts: Vec<usize> = rows.clone().map(|r| 4 * r - y0[0]).collect();
+        let mut bands = self.f.bands(&mut planes, &starts);
+        for (band, y0) in bands.iter_mut().flat_map(|bands| bands.iter_mut().zip(&y0)) {
+            band.first += y0;
+        }
+        self.queue = Some(Queue::default());
+        let refs = self.f.refs.clone();
+        let (bit_depth, sub) = (self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
+        let (to, from) = std::sync::mpsc::channel::<(Vec<filter::Band<'_, S>>, Vec<mc::Move>)>();
+        let from = Mutex::new(from);
+        let next = || from.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        let work = |mover: &mut mc::Mover<S>| {
+            while let Ok((mut bands, moves)) = next() {
+                mover.moves(&mut bands, &x0, &refs, &moves);
+            }
+        };
+        std::thread::scope(|scope| {
+            // Dropped at the end of the rows, or on an error: the threads stop.
+            let to = to;
+            for _ in 0..workers {
+                scope.spawn(|| work(&mut mc::Mover::new(bit_depth, sub)));
+            }
+            for (r, bands) in rows.zip(bands) {
+                self.decode_row(r, sb4)?;
+                if let Some(queue) = &mut self.queue {
+                    let _ = to.send((bands, std::mem::take(&mut queue.moves)));
+                }
+            }
+            drop(to);
+            work(&mut self.paint.inter);
+            Ok(())
+        })?;
+        drop(from);
+        if let Some(queue) = self.queue.take() {
+            self.paint.batch(&mut planes, &self.f.refs, &queue.batch);
+        }
+        self.f.planes = planes;
+        Ok(())
     }
 
     /// Decodes the row of superblocks that starts at `r`.
@@ -2380,13 +2476,20 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             predict::fill_rect(&mut f.uv_modes, start, stride, wh, b.uv_mode);
         }
         if !f.fh.is_intra() || f.fh.allow_intrabc {
-            predict::fill_rect(&mut f.ref_frames, start, stride, wh, b.ref_frame);
-        }
-        if b.is_inter {
-            predict::fill_rect(&mut f.comp_group_idxs, start, stride, wh, b.comp_group_idx);
-            predict::fill_rect(&mut f.compound_idxs, start, stride, wh, b.compound_idx);
-            predict::fill_rect(&mut f.interp_filters, start, stride, wh, b.interp_filter);
-            predict::fill_rect(&mut f.mvs, start, stride, wh, b.mv);
+            let mut unit = Unit {
+                refs: b.ref_frame,
+                mode: b.y_mode,
+                size: size as u8,
+                ..Unit::default()
+            };
+            if b.is_inter {
+                // Those of valid streams have 15 bits.
+                unit.mvs = b.mv.map(|mv| mv.map(|v| v as i16));
+                unit.filters = b.interp_filter;
+                unit.comp_group_idx = b.comp_group_idx;
+                unit.compound_idx = b.compound_idx;
+            }
+            fill_units(&mut f.units, start, stride, wh, &unit);
         }
         if b.skip {
             self.reset_block_context();
@@ -3196,7 +3299,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 continue;
             }
             let mut tmp = std::mem::take(&mut self.inter_tmp);
-            let mut pred = std::mem::take(&mut self.inter_preds[0]);
+            let mut pred = std::mem::take(&mut self.inter_pred);
             {
                 let src = &self.f.planes[plane];
                 predict::block_inter_into(
@@ -3223,7 +3326,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 }
             }
             self.inter_tmp = tmp;
-            self.inter_preds[0] = pred;
+            self.inter_pred = pred;
         }
     }
 
@@ -3236,7 +3339,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 is_smooth(self.f.y_modes[i])
             } else {
                 (self.f.fh.is_intra() && !self.f.fh.allow_intrabc
-                    || self.f.ref_frames[i][0] <= INTRA_FRAME)
+                    || self.f.units[i].refs[0] <= INTRA_FRAME)
                     && is_smooth(self.f.uv_modes[i])
             }
         };

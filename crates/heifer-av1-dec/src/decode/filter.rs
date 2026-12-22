@@ -146,7 +146,11 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The filtering steps of `decode_frame_wrapup()`.
-    pub(super) fn apply_filters(&mut self, threads: usize) {
+    pub(super) fn apply_filters(&mut self, mut threads: usize) {
+        if !self.fh.is_intra() {
+            // Most of an inter frame needs little filtering: starting a thread must be worth it.
+            threads = threads.min(1 + 16 * self.mi_rows * self.mi_cols / super::INTER_AREA);
+        }
         let lf = &self.fh.loop_filter;
         if lf.level[0] != 0 || lf.level[1] != 0 {
             self.deblock(threads);
@@ -218,7 +222,11 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The bands of every plane that start at luma rows `starts`.
-    fn bands<'a>(&self, planes: &'a mut [Plane<S>], starts: &[usize]) -> Vec<Vec<Band<'a, S>>> {
+    pub(super) fn bands<'a>(
+        &self,
+        planes: &'a mut [Plane<S>],
+        starts: &[usize],
+    ) -> Vec<Vec<Band<'a, S>>> {
         let mut per_plane: Vec<_> = planes
             .iter_mut()
             .enumerate()
@@ -326,22 +334,15 @@ impl<S: Sample> FrameState<'_, S> {
                 before[..units].copy_from_slice(&above_state.lf_sizes[plane][at_a..][..units]);
                 let mut found = edges_between::<4>(&after, &before, (row >> sy) as u8, max_s, 0);
                 found[units..].fill(0);
-                if uniform.is_some() && is_intra {
-                    return found;
-                }
-                for (i, edge) in found.iter_mut().enumerate().filter(|(_, e)| **e != 0) {
-                    let col = col + (i << sx);
-                    if !is_intra && self.inside_skipped_block(row, col, plane, 1) {
-                        *edge = 0;
-                    } else if uniform.is_none() {
-                        let lvl = match self.filter_level(row | sy, col | sx, plane, 1) {
-                            0 => {
-                                above_state.filter_level((row - (1 << sy)) | sy, col | sx, plane, 1)
-                            }
-                            l => l,
-                        } as u8;
-                        *edge = if lvl == 0 { 0 } else { lvl << 2 | *edge };
-                    }
+                if (uniform.is_none() || !is_intra) && found != [0; UNITS] {
+                    self.edge_levels(
+                        &mut found,
+                        (row, col),
+                        plane,
+                        1,
+                        uniform.is_none(),
+                        above_state,
+                    );
                 }
                 found
             };
@@ -714,19 +715,10 @@ impl<S: Sample> FrameState<'_, S> {
         };
         let is_intra = self.fh.is_intra();
         let find = |row, col, units| {
-            // Uniform limits are passed separately, so only per-edge levels need packing.
             let mut found = edges.find(row, col, units, 0);
-            if uniform.is_some() && is_intra {
-                return found;
-            }
-            for (i, edge) in found.iter_mut().enumerate().filter(|(_, e)| **e != 0) {
-                let col = col + (i << sx);
-                if !is_intra && self.inside_skipped_block(row, col, plane, pass) {
-                    *edge = 0;
-                } else if uniform.is_none() {
-                    let lvl = self.edge_level(row, col, plane, pass) as u8;
-                    *edge = if lvl == 0 { 0 } else { lvl << 2 | *edge };
-                }
+            // Uniform limits are passed separately, so only per-edge levels need packing.
+            if (uniform.is_none() || !is_intra) && found != [0; UNITS] {
+                self.edge_levels(&mut found, (row, col), plane, pass, uniform.is_none(), self);
             }
             found
         };
@@ -759,24 +751,64 @@ impl<S: Sample> FrameState<'_, S> {
         );
     }
 
-    /// Whether the transform edge is inside a skipped inter block, where only the edges of
-    /// prediction blocks are filtered.
-    fn inside_skipped_block(&self, row: usize, col: usize, plane: usize, pass: usize) -> bool {
+    /// Removes the `edges` from `(row, col)` that are inside a skipped inter block, where only the
+    /// edges of prediction blocks are filtered, and adds the levels of the others if they are
+    /// `per_edge`: the level of the block after the edge, or else of the block before. Goes from
+    /// block to block, as the units of a block only differ in being on its side or not. `before` has
+    /// the blocks before the edges.
+    fn edge_levels(
+        &self,
+        edges: &mut Edges,
+        (row, col): (usize, usize),
+        plane: usize,
+        pass: usize,
+        per_edge: bool,
+        before: &Self,
+    ) {
         let (sx, sy) = self.sub(plane);
-        let mi = self.mi(row | sy, col | sx);
-        self.skips[mi]
-            && self.ref_frames[mi][0] > INTRA_FRAME
-            && inside_block(self.mi_sizes[mi], row, col, (sx, sy), pass)
-    }
-
-    /// The level of an edge: the one of the block after it, or else of the block before.
-    fn edge_level(&self, row: usize, col: usize, plane: usize, pass: usize) -> i32 {
-        let (sx, sy) = self.sub(plane);
-        let (row, col) = (row | sy, col | sx);
-        match self.filter_level(row, col, plane, pass) {
-            0 if pass == 0 => self.filter_level(row, col - (1 << sx), plane, pass),
-            0 => self.filter_level(row - (1 << sy), col, plane, pass),
-            lvl => lvl,
+        let row_mi = row | sy;
+        let [one, two, three] = groups_by_size(edges).map(|(_, bits)| bits);
+        let mut left = one | two | three;
+        while left != 0 {
+            let first = left.trailing_zeros() as usize;
+            let col = col + (first << sx);
+            let col_mi = col | sx;
+            let mi = self.mi(row_mi, col_mi);
+            let size = self.mi_sizes[mi];
+            let w4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(size)]);
+            let units = ((col_mi & !(w4 - 1)) + w4 - col).div_ceil(1 << sx);
+            // The edges of this block: at most 32 units.
+            let mut block = left & (((1 << units) - 1) << first);
+            left &= !block;
+            let mut side = !inside_block(size, row, col, (sx, sy), pass);
+            // Intra frames may have no `units`.
+            let skipped =
+                !self.fh.is_intra() && self.skips[mi] && self.units[mi].refs[0] > INTRA_FRAME;
+            let lvl = if per_edge && (side || !skipped) {
+                self.filter_level(row_mi, col_mi, plane, pass)
+            } else {
+                0
+            };
+            while block != 0 {
+                let i = block.trailing_zeros() as usize;
+                block &= block - 1;
+                let lvl = match lvl {
+                    0 if !side || !per_edge => 0,
+                    0 if pass == 0 => before.filter_level(row_mi, col_mi - (1 << sx), plane, 0),
+                    0 => {
+                        let col = col_mi + ((i - first) << sx);
+                        before.filter_level(row_mi - (1 << sy), col, plane, 1)
+                    }
+                    lvl => lvl,
+                };
+                if (skipped && !side) || (per_edge && lvl == 0) {
+                    edges[i] = 0;
+                } else {
+                    edges[i] |= (lvl as u8) << 2;
+                }
+                // Only the first vertical edge can be on the side.
+                side &= pass == 1;
+            }
         }
     }
 
@@ -804,7 +836,7 @@ impl<S: Sample> FrameState<'_, S> {
             let r = if self.fh.is_intra() && !self.fh.allow_intrabc {
                 INTRA_FRAME as usize
             } else {
-                self.ref_frames[mi][0].max(INTRA_FRAME) as usize
+                self.units[mi].refs[0].max(INTRA_FRAME) as usize
             };
             lvl += i32::from(lf.ref_deltas[r]) << n_shift;
             if r > 0 {
@@ -1766,7 +1798,7 @@ fn vertical_chroma<S: Sample>(
             line[8..].copy_from_slice(&v[k][left..left + 8]);
             line
         });
-        let mut cols = transpose_square(lines);
+        let mut cols = transpose_square(&lines);
         let filter = |columns: &mut [Lines<S>], limits: &Limits<S>| {
             filter_group::<3, 6, S>(
                 columns[1..].first_chunk_mut().expect("six samples"),
@@ -1778,7 +1810,7 @@ fn vertical_chroma<S: Sample>(
         let filtered_u = filter(&mut cols[..8], ul);
         let filtered_v = filter(&mut cols[8..], vl);
         if filtered_u || filtered_v {
-            let lines = transpose_square(cols);
+            let lines = transpose_square(&cols);
             for (k, line) in lines.iter().enumerate() {
                 u[k][left..left + 8].copy_from_slice(&line[..8]);
                 v[k][left..left + 8].copy_from_slice(&line[8..]);
@@ -1841,23 +1873,12 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             let lines = std::array::from_fn(|k| {
                 *rows[k][left..].first_chunk::<LINES>().expect("16 samples")
             });
-            v.copy_from_slice(&transpose_square(lines));
+            v.copy_from_slice(&transpose_square(&lines));
         } else if size_of::<S>() == 2 {
-            // The low and the high bytes apart, through the transpose of 8-bit samples: on lines
-            // of 16-bit samples, which take two vectors, compilers do its steps sample by sample.
-            let mut low = [[0u8; LINES]; LINES];
-            let mut high = [[0u8; LINES]; LINES];
-            for ((low, high), row) in low.iter_mut().zip(&mut high).zip(&rows) {
-                let row: &[S; 8] = row[left..].first_chunk().expect("8 samples");
-                *low = std::array::from_fn(|i| row[i % 8].to_u16() as u8);
-                *high = std::array::from_fn(|i| (row[i % 8].to_u16() >> 8) as u8);
-            }
-            let (low, high) = (transpose(&low), transpose(&high));
-            for (v, (low, high)) in v.iter_mut().zip(low.iter().zip(&high)) {
-                *v = std::array::from_fn(|k| {
-                    S::from_u16(u16::from(low[k]) | u16::from(high[k]) << 8)
-                });
-            }
+            // Lines of 16-bit samples take two vectors: compilers do the steps of [`transpose`] on
+            // them sample by sample. The loads here have the size of the stores before.
+            let lines = std::array::from_fn(|k| *rows[k][left..].first_chunk().expect("8 samples"));
+            transpose_wide(&lines, v.first_chunk_mut().expect("C == 8"));
         } else {
             let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
                 let row = &rows[k][left..left + 8];
@@ -1883,7 +1904,7 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             continue;
         }
         if C == LINES {
-            let lines = transpose_square(*v.first_chunk().expect("C == LINES"));
+            let lines = transpose_square(v.first_chunk().expect("C == LINES"));
             for (line, row) in lines.iter().zip(&mut rows) {
                 row[left..left + LINES].copy_from_slice(line);
             }
@@ -2423,21 +2444,6 @@ fn transpose<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; 8] {
     x
 }
 
-/// Transposes all 16 columns of a long vertical filter together. Each round
-/// of [`zip`] rotates the sample index by one bit. Four rounds exchange
-/// the row and column indices, in either direction.
-#[inline(always)]
-fn transpose_square<S: Sample>(mut lines: [Lines<S>; LINES]) -> [Lines<S>; LINES] {
-    for _ in 0..4 {
-        let mut next = lines;
-        for i in 0..8 {
-            (next[2 * i], next[2 * i + 1]) = zip(lines[i], lines[i + 8]);
-        }
-        lines = next;
-    }
-    lines
-}
-
 /// Takes one value of each of the `N` parts of `from` in turn, `LEN` in all.
 #[inline(always)]
 fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut [S]) {
@@ -2447,6 +2453,24 @@ fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut 
             to[N * k + j] = from[LEN / N * j + k];
         }
     }
+}
+
+/// [`transpose`] for samples of 16 bits, through memory.
+#[inline(never)]
+fn transpose_wide<S: Sample>(rows: &[[S; 8]; LINES], columns: &mut [Lines<S>; 8]) {
+    let mut half = [S::ZERO; 8 * LINES];
+    interleave::<4, 128, S>(rows.as_flattened(), &mut half);
+    interleave::<4, 128, S>(&half, columns.as_flattened_mut());
+}
+
+/// Transposes all 16 columns of a long vertical filter together, in either direction.
+#[inline(never)]
+fn transpose_square<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; LINES] {
+    let mut half = [S::ZERO; LINES * LINES];
+    let mut columns = [[S::ZERO; LINES]; LINES];
+    interleave::<4, 256, S>(rows.as_flattened(), &mut half);
+    interleave::<4, 256, S>(&half, columns.as_flattened_mut());
+    columns
 }
 
 /// The reverse of [`transpose`], through memory. Like the function below, it is not inlined:
@@ -3285,14 +3309,14 @@ impl<'a, S: Sample> Source<'a, S> {
     }
 
     /// Samples `x - pad .. x + w + pad` of row `y`, the columns clamped to the plane.
-    fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i32>) {
+    fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i16>) {
         let row = self.row(y as isize - pad as isize, b.h);
         out.clear();
         if b.x >= pad && b.x + b.w + pad <= row.len() {
-            out.extend(row[b.x - pad..b.x + b.w + pad].iter().map(|&v| v.to_i32()));
+            out.extend(row[b.x - pad..b.x + b.w + pad].iter().map(|&v| v.to_i16()));
         } else {
             let x = |i: usize| (b.x + i).saturating_sub(pad).min(row.len() - 1);
-            out.extend((0..b.w + 2 * pad).map(|i| row[x(i)].to_i32()));
+            out.extend((0..b.w + 2 * pad).map(|i| row[x(i)].to_i16()));
         }
     }
 }
@@ -3307,9 +3331,13 @@ struct Region {
 /// Buffers of the restoration filters, kept from one region to the next.
 #[derive(Default)]
 struct LrScratch {
-    row: Vec<i32>,
-    /// Horizontally filtered rows (Wiener), or the output of each box filter pass.
+    /// Source samples of a row.
+    row: Vec<i16>,
+    /// Horizontally filtered rows of the Wiener filter.
+    inter: Vec<i16>,
+    /// The output of each box filter pass, and a row of their sums.
     filtered: [Vec<i32>; 2],
+    sums: Vec<i32>,
     /// Integral images of the samples and of their squares.
     images: [Vec<u32>; 2],
     /// A and B of the box filter.
@@ -3327,46 +3355,53 @@ fn wiener<S: Sample>(
 ) {
     // The rounding variables with isCompound equal to 0.
     let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
-    let coefficients = |c: [i32; 3]| {
-        let mut f = [0; 7];
-        f[3] = 128;
-        for i in 0..3 {
-            f[i] = c[i];
-            f[6 - i] = c[i];
-            f[3] -= 2 * c[i];
-        }
-        f
-    };
+    let coefficients = |c: [i32; 3]| [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2])];
     let (vfilter, hfilter) = (coefficients(unit.wiener[0]), coefficients(unit.wiener[1]));
+    // Less `MIDDLE`, the sum of two values between the passes has 16 bits.
+    const MIDDLE: i32 = 1 << 13;
     let offset = 1 << (bit_depth + FILTER_BITS - round0 - 1);
     let limit = (1 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
-    let LrScratch { row, filtered, .. } = scratch;
-    let inter = &mut filtered[0];
+    let (low, high) = ((-offset - MIDDLE) as i16, (limit - offset - MIDDLE) as i16);
+    let round = (1 << (round0 - 1)) - (MIDDLE << round0);
+    let LrScratch { row, inter, .. } = scratch;
     inter.resize((b.h + 6) * b.w, 0);
     for (r, out) in inter.chunks_exact_mut(b.w).enumerate() {
         src.padded(r, b, 3, row);
         convolve(std::array::from_fn(|t| &row[t..]), &hfilter, out, |s| {
-            round2(s, round0).clamp(-offset, limit - offset)
+            // At most 28 000 before `MIDDLE`, at least -12 000.
+            (((s + round) >> round0) as i16).max(low).min(high)
         });
     }
-    let max = (1 << bit_depth) - 1;
+    let max = ((1 << bit_depth) - 1) as i16;
+    let round = (1 << (round1 - 1)) + (MIDDLE << FILTER_BITS);
     for (r, out) in out.chunks_mut(stride).take(b.h).enumerate() {
         convolve(
             std::array::from_fn(|t| &inter[(r + t) * b.w..]),
             &vfilter,
             &mut out[..b.w],
-            |s| S::from_i32(round2(s, round1).clamp(0, max)),
+            |s| S::from_i16((((s + round) >> round1) as i16).max(0).min(max)),
         );
     }
 }
 
-/// Applies the symmetric filter `f`, its taps reading from one slice each.
+/// Applies the symmetric filter whose first 4 taps are `f`, each reading from one slice.
 #[inline(always)]
-fn convolve<T>(taps: [&[i32]; 7], f: &[i32; 7], out: &mut [T], round: impl Fn(i32) -> T) {
+fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
     let [a, b, c, d, e, g, h] = taps.map(|t| &t[..out.len()]);
-    for (i, out) in out.iter_mut().enumerate() {
-        *out =
-            round(f[0] * (a[i] + h[i]) + f[1] * (b[i] + g[i]) + f[2] * (c[i] + e[i]) + f[3] * d[i]);
+    let f = f.map(|f| f as i16);
+    let mul = |v: i16, f: i16| i32::from(v) * i32::from(f);
+    let inner = |i: usize| {
+        mul(b[i].wrapping_add(g[i]), f[1]) + mul(c[i].wrapping_add(e[i]), f[2]) + mul(d[i], f[3])
+    };
+    // Chroma never has the outer taps.
+    if f[0] == 0 {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = round(inner(i));
+        }
+    } else {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = round(mul(a[i].wrapping_add(h[i]), f[0]) + inner(i));
+        }
     }
 }
 
@@ -3389,8 +3424,10 @@ fn self_guided<S: Sample>(
     let LrScratch {
         row,
         filtered,
+        sums,
         images,
         ab,
+        ..
     } = scratch;
     for image in &mut *images {
         image.clear();
@@ -3421,19 +3458,23 @@ fn self_guided<S: Sample>(
         (w2, used[1].then_some(&f1[..])),
     ];
     let max = (1 << bit_depth) - 1;
-    row.resize(b.w, 0);
+    sums.resize(b.w, 0);
     for (i, out) in out.chunks_mut(stride).take(b.h).enumerate() {
         let src_row = &src.cdef[i * src.stride + b.x..][..b.w];
-        for (v, &sample) in row.iter_mut().zip(src_row) {
+        for (v, &sample) in sums.iter_mut().zip(src_row) {
             *v = sample.to_i32() << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
         }
         for (weight, filtered) in &passes {
             let Some(filtered) = filtered else { continue };
-            for ((v, &sample), f) in row.iter_mut().zip(src_row).zip(&filtered[i * b.w..][..b.w]) {
+            for ((v, &sample), f) in sums
+                .iter_mut()
+                .zip(src_row)
+                .zip(&filtered[i * b.w..][..b.w])
+            {
                 *v += weight * (f - (sample.to_i32() << SGRPROJ_RST_BITS));
             }
         }
-        for (out, &v) in out[..b.w].iter_mut().zip(&*row) {
+        for (out, &v) in out[..b.w].iter_mut().zip(&*sums) {
             *out = S::from_i32(round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS).clamp(0, max));
         }
     }
@@ -3635,13 +3676,13 @@ mod tests {
     #[test]
     fn square_transpose_swaps_rows_and_columns() {
         let rows = std::array::from_fn(|i| std::array::from_fn(|j| (16 * i + j) as u8));
-        let columns = transpose_square(rows);
+        let columns = transpose_square(&rows);
         for (j, column) in columns.iter().enumerate() {
             for (i, sample) in column.iter().enumerate() {
                 assert_eq!(*sample, rows[i][j]);
             }
         }
-        assert_eq!(transpose_square(columns), rows);
+        assert_eq!(transpose_square(&columns), rows);
     }
 
     /// `cdef_direction()` against the loops of §7.15.2, on random, flat and checkerboard blocks

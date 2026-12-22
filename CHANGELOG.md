@@ -5,9 +5,9 @@
 **Added**
 
 - **WebP decoding (`heifer-webp-dec`, `heifer` feature `webp`, off by default)**: lossy, lossless, alpha and animation, with the exact pixels of `dwebp` 1.6. The functions that take a whole file read WebP too; those about what only HEIF has (regions, thumbnails, auxiliary images, gain maps, HDR, lossless metadata edits) return `Error::Unsupported`. The EXIF orientation is not applied: read it with `Exif::orientation`. New `FileKind::WebP`, `Error::WebP` and `SequenceInfo::loop_count`.
-- **WebP encoding (`heifer-webp-enc`, `heifer` feature `webp-encoder`, off by default)**: `EncodeCodec::WebP` writes lossy files, lossless ones with `EncodeFormat::Lossless`, and animations with `encode_sequence`, with alpha, ICC, EXIF and XMP, on the four speed presets. New `encode_sequence_with_metadata`, `EncodeOptions::loop_count` and `Error::WebPEncode`.
+- **WebP encoding (`heifer-webp-enc`, `heifer` feature `webp-encoder`, off by default)**: `EncodeCodec::WebP` writes lossy files, lossless ones with `EncodeFormat::Lossless`, and animations with `encode_sequence`, with alpha, ICC, EXIF and XMP, on the four speed presets. New `encode_sequence_with_metadata`, `EncodeOptions::loop_count` and `Error::WebPEncode`. `EncodeOptions::sharp_yuv` and `EncodeOptions::near_lossless` do what `cwebp -sharp_yuv` and `-near_lossless` do.
 - **TIFF (`heifer-tiff`, new crate, not used by `heifer` yet)**: reads classic and BigTIFF files, in strips, tiles or planes, with every page: 1 to 64 bits, signed or not, floating point, gray, palette, RGB, CMYK, CIELab and YCbCr, any number of channels, uncompressed, PackBits, LZW, Deflate, Zstandard, LZMA, WebP, JPEG (baseline, progressive and the old form), and fax Group 3 and 4. Writes gray and RGB, with alpha or other channels, of 8 to 64 bits or in floating point, uncompressed, PackBits, LZW or Deflate, JPEG, and fax for black and white, in strips or tiles, with ICC, XMP, EXIF, GPS, orientation, resolution and texts. `Decoder` reads one region at a time and `Encoder` writes a few rows at a time, for files larger than the memory, as BigTIFF above 4 GiB. On every core, without `unsafe` or third-party dependencies.
-- **CLI**: `.webp` files are read and written by heifer, animations included, and folders include their `.webp` files. `-q` makes `.webp` output lossy.
+- **CLI**: `.webp` files are read and written by heifer, animations included, and folders include their `.webp` files. `-q` makes `.webp` output lossy. New `--sharp-yuv` and `--near-lossless`.
 - **Fuzzing and benchmarks**: `webp` and `webp_encode` fuzz targets, and WebP against libwebp in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 **Changed**
@@ -15,6 +15,11 @@
 - **CLI**: `--frames out.webp` writes one animated file, like `.gif` and `.apng`, instead of numbered images. `.webp` output stays lossless by default, with smaller files that take longer to write: 4.8 MB in 1.1 s instead of 7.4 MB in 0.10 s on one 12 MP image. `--speed fast` is quicker.
 - **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
 - **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
+
+**Performance**
+
+- **AV1 sequences (`heifer-av1-dec`)**: inter prediction, warps, compound blending and the motion field run on vectorized kernels, and inter frames are now predicted, filtered and grained on several threads. Raw decode of 720p clips of 30 or 40 frames on an Apple M5, against 1.9.0: 5 to 8 times fewer cycles on one thread, and on ten threads `841 ms` → `73 ms`, `1042 ms` → `146 ms`, `767 ms` → `74 ms`, `401 ms` → `44 ms`, `178 ms` → `30 ms`. dav1d stays ahead on sequences: 1.3 to 1.6 times faster on one thread, 1.7 to 2.8 times on ten.
+- **AV1 stills (`heifer-av1-dec`)**: film grain is made row by row on the threads of the decoder (2 MP photos on ten threads: `16.6 ms` → `8.9 ms` in 8-bit, `17.4 ms` → `9.3 ms` in 10-bit), and loop restoration, 10-bit deblocking and recursive intra prediction are vectorized better (loop restoration photos: `8 %` to `10 %` fewer cycles on one thread; 12 MP photo: `10 %`). The other stills keep their speed. Pixels are unchanged. Method, dav1d comparison and what did not help: [`docs/AVIF_DECODE_PERF_EXPERIMENTS.md`](docs/AVIF_DECODE_PERF_EXPERIMENTS.md).
 
 **Fixed**
 

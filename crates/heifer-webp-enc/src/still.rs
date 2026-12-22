@@ -11,6 +11,11 @@ use crate::{Error, SpeedPreset, alpha, riff, vp8, vp8l};
 pub struct Config<'a> {
     /// Whether to keep the pixels exactly, with the VP8L format, instead of lossy VP8.
     pub lossless: bool,
+    /// How near to the pixels lossless files stay, from 0 to 100, on the scale of libwebp's
+    /// `cwebp`: 100, the default, keeps them exactly, and each 20 less about doubles the
+    /// differences allowed, for smaller files. Flat areas and alpha are always kept. Ignored
+    /// unless `lossless` is set, and in animations.
+    pub near_lossless: u8,
     /// Quality from 0 (smallest files) to 100, on the scale of libwebp's `cwebp`. Ignored when
     /// `lossless` is set. Alpha is always kept exactly.
     pub quality: f32,
@@ -19,6 +24,8 @@ pub struct Config<'a> {
     /// Number of threads (`0` = one per core; always one on WASM). The output does not depend on
     /// it.
     pub threads: usize,
+    /// Whether lossy pictures are converted for sharper edges between colours, more slowly.
+    pub sharp_yuv: bool,
     /// ICC colour profile to store.
     pub icc: Option<&'a [u8]>,
     /// Exif metadata to store: a TIFF structure, without the `Exif\0\0` prefix of JPEG.
@@ -31,9 +38,11 @@ impl Default for Config<'_> {
     fn default() -> Self {
         Self {
             lossless: false,
+            near_lossless: 100,
             quality: 75.0,
             speed: SpeedPreset::Medium,
             threads: 0,
+            sharp_yuv: false,
             icc: None,
             exif: None,
             xmp: None,
@@ -46,6 +55,13 @@ impl<'a> Config<'a> {
     #[must_use]
     pub const fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
+        self
+    }
+
+    /// Sets [`near_lossless`](Self::near_lossless).
+    #[must_use]
+    pub const fn with_near_lossless(mut self, level: u8) -> Self {
+        self.near_lossless = level;
         self
     }
 
@@ -67,6 +83,13 @@ impl<'a> Config<'a> {
     #[must_use]
     pub const fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Sets [`sharp_yuv`](Self::sharp_yuv).
+    #[must_use]
+    pub const fn with_sharp_yuv(mut self, sharp_yuv: bool) -> Self {
+        self.sharp_yuv = sharp_yuv;
         self
     }
 
@@ -94,6 +117,11 @@ impl<'a> Config<'a> {
     pub(crate) fn check(&self) -> Result<(), Error> {
         if !self.lossless && !(0.0..=100.0).contains(&self.quality) {
             return Err(Error::InvalidInput("the quality is not within 0 to 100"));
+        }
+        if self.near_lossless > 100 {
+            return Err(Error::InvalidInput(
+                "the near-lossless level is not within 0 to 100",
+            ));
         }
         Ok(())
     }
@@ -131,7 +159,9 @@ pub(crate) fn check_size(width: u32, height: u32) -> Result<(), Error> {
 }
 
 pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
-    rgba.chunks_exact(4).any(|px| px[3] != 255)
+    // By blocks, for vector instructions.
+    rgba.chunks(1 << 12)
+        .any(|block| block.chunks_exact(4).fold(255, |a, px| a & px[3]) != 255)
 }
 
 /// The compressed pixels of a file or of a frame.
@@ -145,7 +175,8 @@ pub(crate) struct Image {
 
 impl Image {
     /// Encodes pixels of a valid size. `exact` is whether lossless images keep the colours of
-    /// fully transparent pixels.
+    /// fully transparent pixels: false for frames of animations, which build on each other, so
+    /// that these are never near-lossless.
     pub fn encode(
         width: u32,
         height: u32,
@@ -155,15 +186,17 @@ impl Image {
     ) -> Result<Self, Error> {
         let Config { speed, threads, .. } = *config;
         if config.lossless {
+            let near = if exact { config.near_lossless } else { 100 };
             return Ok(Self {
                 alpha: None,
                 lossless: true,
-                data: vp8l::encode_pixels(width, height, rgba, speed, exact, threads)?,
+                data: vp8l::encode_pixels(width, height, rgba, speed, exact, near, threads)?,
             });
         }
         let lossy = vp8::Config::default()
             .with_quality(config.quality)
             .with_speed(speed)
+            .with_sharp_yuv(config.sharp_yuv)
             .with_threads(threads);
         let alpha = if has_alpha(rgba) {
             let plane: Vec<u8> = rgba.chunks_exact(4).map(|px| px[3]).collect();
@@ -171,7 +204,11 @@ impl Image {
         } else {
             None
         };
-        let visible = fill_hidden(width as usize, rgba.into());
+        let visible = if alpha.is_some() {
+            fill_hidden(width as usize, rgba.into())
+        } else {
+            rgba.into()
+        };
         Ok(Self {
             alpha,
             lossless: false,
@@ -208,14 +245,20 @@ pub(crate) fn fill_hidden(width: usize, rgba: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     for y in (0..height).step_by(MB) {
         for x in (0..width).step_by(MB) {
             let mb = Area::new(x, y, MB, width, height);
-            let hidden = mb
-                .pixels()
-                .filter(|&(x, y)| out[(y * width + x) * 4 + 3] == 0);
-            if hidden.count() == 0 {
+            let hidden: usize = (mb.y..mb.bottom)
+                .map(|y| {
+                    let row = &out[(y * width + mb.x) * 4..(y * width + mb.right) * 4];
+                    let hidden = row.chunks_exact(4).map(|px| u8::from(px[3] == 0));
+                    usize::from(hidden.sum::<u8>())
+                })
+                .sum();
+            if hidden == 0 {
                 continue;
             }
             let visible = |px: &[u8]| px[3] != 0;
-            let Some(colour) = mean(&out, width, mb.pixels(), visible) else {
+            let any = hidden < (mb.right - mb.x) * (mb.bottom - mb.y);
+            let shown = any.then(|| mean(&out, width, mb.pixels(), visible));
+            let Some(colour) = shown.flatten() else {
                 let above = (mb.x..mb.right).filter(|_| y > 0).map(|x| (x, y - 1));
                 let left = (mb.y..mb.bottom).filter(|_| x > 0).map(|y| (x - 1, y));
                 // VP8 starts from the middle of the range.
@@ -260,10 +303,11 @@ impl Area {
 
     /// Gives `colour` to the fully transparent pixels.
     fn fill(&self, rgba: &mut [u8], width: usize, colour: [u8; 3]) {
-        for (x, y) in self.pixels() {
-            let px = &mut rgba[(y * width + x) * 4..][..4];
-            if px[3] == 0 {
-                px[..3].copy_from_slice(&colour);
+        let [r, g, b] = colour;
+        for y in self.y..self.bottom {
+            let row = &mut rgba[(y * width + self.x) * 4..(y * width + self.right) * 4];
+            for px in row.as_chunks_mut().0 {
+                *px = if px[3] == 0 { [r, g, b, 0] } else { *px };
             }
         }
     }

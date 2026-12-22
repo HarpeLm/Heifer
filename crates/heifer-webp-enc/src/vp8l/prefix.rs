@@ -223,8 +223,9 @@ fn write_lengths(w: &mut BitWriter, lengths: &[u8]) {
     }
 }
 
-/// Writes the header of the best code for symbols with these counts, and returns the code.
-pub(super) fn write_code(w: &mut BitWriter, counts: &[u32]) -> Code {
+/// Writes the header of the best code for symbols with these counts, and returns the code. Unless
+/// `careful`, the header may be larger than it could.
+pub(super) fn write_code(w: &mut BitWriter, counts: &[u32], careful: bool) -> Code {
     let mut used = counts.iter().enumerate().filter(|&(_, &n)| n > 0);
     let first = used.next().map_or(0, |(s, _)| s);
     let second = used.next().map(|(s, _)| s);
@@ -248,9 +249,153 @@ pub(super) fn write_code(w: &mut BitWriter, counts: &[u32]) -> Code {
         }
         return Code::new(&lengths);
     }
-    let lengths = code_lengths(counts, MAX_LENGTH);
-    write_lengths(w, &lengths);
+    let header = |lengths: &[u8]| {
+        let mut header = BitWriter::default();
+        write_lengths(&mut header, lengths);
+        let symbols = counts.iter().zip(lengths);
+        let bits: u64 = symbols.map(|(&n, &l)| u64::from(n) * u64::from(l)).sum();
+        (header.bits() + bits, header)
+    };
+    let mut lengths = code_lengths(counts, MAX_LENGTH);
+    let mut best = header(&lengths);
+    if careful && counts.iter().sum::<u32>() < FEW {
+        for _ in 0..2 {
+            let shorter = cheap_lengths(counts, &lengths);
+            let new = header(&shorter);
+            if new.0 >= best.0 {
+                break;
+            }
+            (best, lengths) = (new, shorter);
+        }
+    }
+    w.append(&best.1);
     Code::new(&lengths)
+}
+
+/// Uses of a code below which its header matters enough for [`cheap_lengths`].
+const FEW: u32 = 2000;
+
+/// Lengths of a complete code that makes the symbols and its own header small together, given lengths
+/// whose header is alike.
+fn cheap_lengths(counts: &[u32], like: &[u8]) -> Vec<u8> {
+    let end = counts.iter().rposition(|&n| n > 0).map_or(0, |p| p + 1);
+    let counts = &counts[..end];
+    // Bits of each symbol of the header.
+    let mut used = [0u32; 19];
+    for t in length_tokens(like) {
+        used[usize::from(t.0)] += 1;
+    }
+    let mut costs = [0.0; 19];
+    let mut cost = costs.iter_mut();
+    super::entropy::symbol_bits(&used, 1.0, |bits| {
+        if let Some(cost) = cost.next() {
+            *cost = bits.clamp(1.0, 7.0);
+        }
+    });
+    let longest = like.iter().max().map_or(1, |&l| usize::from(l));
+    // A code word of `l` bits takes a share of 2^-l of what there is: find its price.
+    let total: u32 = counts.iter().sum();
+    let ideal = super::entropy::log2(total as f32 * std::f32::consts::LOG2_E);
+    let (mut low, mut high) = (ideal - 1.5, ideal + 2.5);
+    let mut best = Vec::new();
+    for _ in 0..5 {
+        let middle = (low + high) / 2.0;
+        let lengths = priced_lengths(counts, &costs, middle.exp2(), longest);
+        if share(&lengths) > 1 << MAX_LENGTH {
+            low = middle;
+        } else {
+            (best, high) = (lengths, middle);
+        }
+    }
+    if best.is_empty() {
+        return like.to_vec();
+    }
+    // Give away what is left.
+    let mut left = (1 << MAX_LENGTH) - share(&best);
+    while left > 0 {
+        let fits = |l: u8| l > 1 && (1 << MAX_LENGTH) >> l <= left;
+        let symbols = (0..end).filter(|&s| fits(best[s]));
+        let Some(s) = symbols.max_by_key(|&s| (u64::from(counts[s]) + 1) << best[s]) else {
+            return like.to_vec();
+        };
+        left -= (1 << MAX_LENGTH) >> best[s];
+        best[s] -= 1;
+    }
+    best.resize(like.len(), 0);
+    best
+}
+
+/// Sum of 2^-length, in units of the longest code.
+fn share(lengths: &[u8]) -> u32 {
+    let used = lengths.iter().filter(|&&l| l > 0);
+    used.map(|&l| (1 << MAX_LENGTH) >> l).sum()
+}
+
+/// The cheapest lengths when symbols of the header have the given costs and a code word of `l` bits
+/// costs `price` * 2^-l.
+fn priced_lengths(counts: &[u32], costs: &[f32; 19], price: f32, longest: usize) -> Vec<u8> {
+    const N: usize = MAX_LENGTH + 1;
+    let shares: [f32; N] = std::array::from_fn(|l| price / (1u32 << l) as f32);
+    // For each symbol and last length but zero, the cost up to there, how many symbols the last item
+    // of the header stands for (negative for zeros), and the last length before it.
+    let mut paths = vec![[(f32::MAX, 0i16, 0u8); N]; counts.len() + 1];
+    paths[0][longest.min(8)] = (0.0, 0, 0);
+    let mut zeros = vec![0usize; counts.len() + 1];
+    for (i, &n) in counts.iter().enumerate().rev() {
+        zeros[i] = if n == 0 { zeros[i + 1] + 1 } else { 0 };
+    }
+    for i in 0..counts.len() {
+        let here = paths[i];
+        let (from, cheapest) = (1..=longest)
+            .map(|l| (l, here[l].0))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((8, f32::MAX));
+        let mut reach = |to: usize, state: usize, cost: f32, items: i16, from: usize| {
+            if cost < paths[to][state].0 {
+                paths[to][state] = (cost, items, from as u8);
+            }
+        };
+        for l in 1..=longest {
+            let each = |n: u32| n as f32 * l as f32 + shares[l];
+            reach(i + 1, l, cheapest + costs[l] + each(counts[i]), 1, from);
+            if here[l].0 == f32::MAX {
+                continue;
+            }
+            let mut cost = here[l].0 + costs[16] + 2.0;
+            for (k, &n) in counts[i..].iter().take(6).enumerate() {
+                cost += each(n);
+                if k >= 2 {
+                    reach(i + k + 1, l, cost, k as i16 + 1, l);
+                }
+            }
+            if zeros[i] > 0 {
+                reach(i + 1, l, here[l].0 + costs[0], -1, l);
+                for k in [3, zeros[i].min(10)] {
+                    if (3..=zeros[i]).contains(&k) {
+                        reach(i + k, l, here[l].0 + costs[17] + 3.0, -(k as i16), l);
+                    }
+                }
+                if zeros[i] > 10 {
+                    let k = zeros[i].min(138);
+                    reach(i + k, l, here[l].0 + costs[18] + 7.0, -(k as i16), l);
+                }
+            }
+        }
+    }
+    let mut lengths = vec![0; counts.len()];
+    let mut i = counts.len();
+    let mut state = (1..=longest)
+        .min_by(|&a, &b| paths[i][a].0.total_cmp(&paths[i][b].0))
+        .unwrap_or(1);
+    while i > 0 {
+        let (_, items, from) = paths[i][state];
+        let start = i - usize::from(items.unsigned_abs());
+        if items > 0 {
+            lengths[start..i].fill(state as u8);
+        }
+        (i, state) = (start, usize::from(from));
+    }
+    lengths
 }
 
 #[cfg(test)]
@@ -289,6 +434,36 @@ mod tests {
                 .sum()
         };
         assert_eq!(cost(&a), cost(&b));
+    }
+
+    #[test]
+    fn cheap_lengths_are_complete_and_make_small_headers() {
+        let mut seed = 9u32;
+        for used in [3, 20, 150, 256] {
+            // Counts of one to four all over the alphabet: the lengths vary for nothing.
+            let mut counts = vec![0u32; 256];
+            for _ in 0..used {
+                seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+                counts[(seed >> 24) as usize] += 1 + (seed >> 22 & 3);
+            }
+            let plain = code_lengths(&counts, MAX_LENGTH);
+            let cheap = cheap_lengths(&counts, &plain);
+            assert_eq!(kraft(&cheap, MAX_LENGTH), 1 << MAX_LENGTH);
+            assert!(counts.iter().zip(&cheap).all(|(&n, &l)| n == 0 || l > 0));
+            let size = |lengths: &[u8]| {
+                let mut w = BitWriter::default();
+                write_lengths(&mut w, lengths);
+                let symbols = counts.iter().zip(lengths);
+                w.bits()
+                    + symbols
+                        .map(|(&n, &l)| u64::from(n) * u64::from(l))
+                        .sum::<u64>()
+            };
+            assert!(size(&cheap) <= size(&plain), "{used}");
+            if used == 150 {
+                assert!(size(&cheap) + 50 < size(&plain));
+            }
+        }
     }
 
     #[test]

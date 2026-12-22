@@ -137,8 +137,9 @@ dav1d decodes its files exactly as heifer does.
 
 **WebP** is not in the default features either: enable `webp` to decode (`heifer-webp-dec` crate) and
 `webp-encoder` to encode too (`heifer-webp-enc` crate). `heifer::decode` and the other functions that
-take a whole file then read it, and `EncodeCodec::WebP` writes it. The EXIF orientation is left to the
-caller, as libwebp does. heifer-js does not read WebP.
+take a whole file then read it, and `EncodeCodec::WebP` writes it. `EncodeOptions::with_sharp_yuv` keeps
+sharper edges between vivid colours in lossy files, and `with_near_lossless` makes lossless ones smaller
+with pixels that differ a little. The EXIF orientation is left to the caller, as libwebp does. heifer-js does not read WebP.
 
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**

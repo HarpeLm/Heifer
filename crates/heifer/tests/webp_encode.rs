@@ -137,6 +137,67 @@ fn stills() {
     assert_eq!(size(100), size(255), "the quality is capped");
 }
 
+#[test]
+fn near_lossless_stills_are_smaller_and_near() {
+    let mut image = picture(203, 117, 5, true);
+    let mut noise = 1u32;
+    for value in &mut image.data {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *value = (*value & 0xf0) + (noise >> 28) as u16;
+    }
+    let near = LOSSLESS.with_near_lossless(60);
+    let exact = heifer::encode(&image, &LOSSLESS).unwrap();
+    let file = heifer::encode(&image, &near).unwrap();
+    assert!(file.len() < exact.len() * 9 / 10);
+    let decoded = heifer::decode(&file).unwrap();
+    for (new, old) in decoded.data.chunks(4).zip(image.data.chunks(4)) {
+        assert_eq!(new[3], old[3]);
+        let mut pairs = new.iter().zip(old);
+        assert!(old[3] == 0 || pairs.all(|(a, b)| a.abs_diff(*b) <= 3));
+    }
+    // Higher levels are capped, as the quality is, and animations are exact.
+    let capped = heifer::encode(&image, &near.with_near_lossless(255)).unwrap();
+    assert!(capped == exact);
+    let frames = std::slice::from_ref(&image);
+    assert!(
+        heifer::encode_sequence(frames, &[1.0], &near).unwrap()
+            == heifer::encode_sequence(frames, &[1.0], &LOSSLESS).unwrap()
+    );
+}
+
+/// Red lines on black, which 4:2:0 blurs: stills and animations are nearer with sharp YUV.
+#[test]
+fn sharp_yuv_keeps_vivid_edges() {
+    let mut image = Image::filled(64, 64, 8, [0, 0, 0, 255]);
+    let mut noise = 1u32;
+    for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+        // Without noise, the animation would be smaller lossless, and so exact.
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        px[..3].fill((noise >> 26) as u16);
+        if (i % 64 + i / 64) % 5 == 0 {
+            px[0] = 255;
+        }
+    }
+    let error = |file: &[u8]| -> u64 {
+        let decoded = heifer::decode(file).unwrap();
+        let pairs = decoded.data.iter().zip(&image.data);
+        pairs.map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum()
+    };
+    let plain = LOSSY.with_quality(75);
+    let sharp = plain.with_sharp_yuv(true);
+    let still = |options| error(&heifer::encode(&image, options).unwrap());
+    let animation = |options| {
+        let frames = std::slice::from_ref(&image);
+        error(&heifer::encode_sequence(frames, &[1.0], options).unwrap())
+    };
+    for (plain, sharp) in [
+        (still(&plain), still(&sharp)),
+        (animation(&plain), animation(&sharp)),
+    ] {
+        assert!(sharp * 10 < plain * 9, "{sharp} {plain}");
+    }
+}
+
 /// An image that says it is opaque may hold any alpha.
 #[test]
 fn unused_alpha_is_not_written() {

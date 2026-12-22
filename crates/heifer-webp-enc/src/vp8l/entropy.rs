@@ -2,7 +2,7 @@
 
 /// Base-2 logarithm of a positive number, within 1e-4, the same on every platform.
 #[inline]
-pub(super) fn log2(x: f32) -> f32 {
+pub(super) const fn log2(x: f32) -> f32 {
     let bits = x.to_bits();
     let exponent = (bits >> 23) as i32 - 127;
     // Mantissa in 1..2, then a series in t = (m - s) / (m + s) around s = sqrt(2).
@@ -21,11 +21,13 @@ pub(super) fn coded_bits(counts: &[u32]) -> f32 {
     let mut total = 0;
     let mut sum = 0.0;
     let mut top = 0;
-    for &n in counts {
-        total += n;
-        top = top.max(n);
-        // Zero counts give 0 * log2(1).
-        sum += n_log_n(n);
+    // Most symbols do not occur.
+    for counts in counts.chunks(16).filter(|c| !are_zeros(c)) {
+        for &n in counts {
+            total += n;
+            top = top.max(n);
+            sum += n_log_n(n);
+        }
     }
     let mut bits = 0.0;
     if 2 * top > total && top < total {
@@ -36,10 +38,30 @@ pub(super) fn coded_bits(counts: &[u32]) -> f32 {
     bits + n_log_n(total) - sum
 }
 
+/// Whether none of a few symbols occurs. Without an early exit, so that it takes a few instructions.
+#[inline]
+pub(super) fn are_zeros(counts: &[u32]) -> bool {
+    counts.iter().fold(0, |all, n| all | n) == 0
+}
+
 #[inline]
 pub(super) fn n_log_n(n: u32) -> f32 {
-    n as f32 * log2(n.max(1) as f32)
+    match SMALL.get(n as usize) {
+        Some(&bits) => bits,
+        None => n as f32 * log2(n as f32),
+    }
 }
+
+/// [`n_log_n`] of the most common counts.
+static SMALL: [f32; 256] = {
+    let mut bits = [0.0; 256];
+    let mut n = 1;
+    while n < bits.len() {
+        bits[n] = n as f32 * log2(n as f32);
+        n += 1;
+    }
+    bits
+};
 
 /// Bits that each symbol takes under a good prefix code, given to `cost` in order. `unseen` is
 /// added for the symbols that do not occur.

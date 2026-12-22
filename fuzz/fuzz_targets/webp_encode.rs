@@ -1,6 +1,6 @@
 //! WebP encoding of arbitrary pictures and animations, by the codec crate or through `heifer` with
-//! metadata: must never panic, and the decoder must give back every pixel of lossless files, and
-//! the size and alpha of lossy ones.
+//! metadata: must never panic, and the decoder must give back every pixel of lossless files, near
+//! ones of near-lossless files, and the size and alpha of lossy ones.
 #![no_main]
 use heifer::{
     DecodeControl, EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, Image, Metadata,
@@ -38,6 +38,8 @@ fn heifer_options(config: &Config) -> EncodeOptions {
             _ => EncodeSpeed::Slow,
         })
         .with_max_threads(config.threads)
+        .with_sharp_yuv(config.sharp_yuv)
+        .with_near_lossless(config.near_lossless)
 }
 
 /// What a file written by `heifer` says of itself must be what it was given.
@@ -65,10 +67,13 @@ fuzz_target!(|data: &[u8]| {
     let lossless = flags & 4 != 0;
     let animated = flags & 8 != 0;
     let threads = 1 + usize::from(extra & 3);
+    let near = if extra & 128 != 0 { quality % 101 } else { 100 };
     let config = Config::default()
         .with_lossless(lossless)
+        .with_near_lossless(near)
         .with_quality(f32::from(quality % 101))
         .with_speed(speed)
+        .with_sharp_yuv(extra & 128 != 0)
         .with_threads(threads);
 
     // Any shape up to 256 pixels wide or high, in a bounded area. The slower presets search the
@@ -130,10 +135,21 @@ fuzz_target!(|data: &[u8]| {
         }
         let image = decode_with_threads(&file, u64::MAX, 1).expect("decodable");
         assert_eq!((image.width, image.height), (width, height));
-        if lossless {
+        if lossless && near == 100 {
             assert!(image.rgba == rgba, "lossless pixels differ");
         } else {
             assert!(alpha(&image.rgba) == alpha(&rgba), "alpha differs");
+        }
+        if lossless {
+            let step = (f32::from(100 - near) / 20.0).exp2().round() as u8;
+            let pixels = visible(&image.rgba).into_iter().zip(visible(&rgba));
+            for (new, old) in pixels {
+                let mut pairs = new.iter().zip(old);
+                assert!(
+                    pairs.all(|(a, b)| a.abs_diff(b) <= (step - 1).max(1)),
+                    "{new:?} is not near {old:?} at level {near}"
+                );
+            }
         }
         return;
     }
