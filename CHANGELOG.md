@@ -15,6 +15,11 @@
 - **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
 - **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
 
+**Performance**
+
+- **AV1 sequences (`heifer-av1-dec`)**: inter prediction, warps, compound blending and the motion field run on vectorized kernels, and inter frames are now predicted, filtered and grained on several threads. Raw decode of 720p clips of 30 or 40 frames on an Apple M5, against 1.9.0: 5 to 8 times fewer cycles on one thread, and on ten threads `841 ms` → `73 ms`, `1042 ms` → `146 ms`, `767 ms` → `74 ms`, `401 ms` → `44 ms`, `178 ms` → `30 ms`. dav1d stays ahead on sequences: 1.3 to 1.6 times faster on one thread, 1.7 to 2.8 times on ten.
+- **AV1 stills (`heifer-av1-dec`)**: film grain is made row by row on the threads of the decoder (2 MP photos on ten threads: `16.6 ms` → `8.9 ms` in 8-bit, `17.4 ms` → `9.3 ms` in 10-bit), and loop restoration, 10-bit deblocking and recursive intra prediction are vectorized better (loop restoration photos: `8 %` to `10 %` fewer cycles on one thread; 12 MP photo: `10 %`). The other stills keep their speed. Pixels are unchanged. Method, dav1d comparison and what did not help: [`docs/AVIF_DECODE_PERF_EXPERIMENTS.md`](docs/AVIF_DECODE_PERF_EXPERIMENTS.md).
+
 **Fixed**
 
 - **YCgCo-Re and YCgCo-Ro depth (`heifer`)**: since 1.9.0 `decode` gives these images their RGB depth, 2 or 1 bits below the coded one, but `read_info`, and the `image` decoder with it, still announced the coded depth. Grids whose tiles have this matrix only in their bitstream, and regions and previews of any grid with it, were refused. Found by fuzzing.
