@@ -239,7 +239,8 @@ impl<W: Write + Seek> Encoder<W> {
             self.position = HEADER_SIZE as u64;
         }
         for chunk in page.compress(&source, ready, &self.options)? {
-            if self.position % 2 != 0 {
+            // Uncompressed strips have nothing between them, like those of `Page::store`.
+            if self.position % 2 != 0 && page.compression != Compression::None {
                 self.writer.write_all(&[0])?;
                 self.position += 1;
             }
