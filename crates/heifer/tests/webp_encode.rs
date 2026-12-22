@@ -5,7 +5,6 @@ use std::process::Command;
 
 use heifer::{
     EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, Error, HdrImage, Image, Metadata,
-    Options,
 };
 
 const LOSSY: EncodeOptions = EncodeOptions::new().with_codec(EncodeCodec::WebP);
@@ -324,7 +323,7 @@ fn image_encoder_writes_webp() {
     let encoder = HeifEncoder::with_options(&mut webp, LOSSLESS);
     buffer.write_with_encoder(encoder).unwrap();
     assert_eq!(
-        heifer::decode_rgba8(&webp, &Options::default())
+        heifer::decode_rgba8(&webp, &heifer::Options::default())
             .unwrap()
             .data,
         bytes(&image)
