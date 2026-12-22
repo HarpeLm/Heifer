@@ -1099,6 +1099,12 @@ impl Default for Unit {
     }
 }
 
+/// [`predict::fill_rect`], with the unit in memory: inlined, it is written field by field.
+#[inline(never)]
+fn fill_units(units: &mut [Unit], start: usize, stride: usize, size: (usize, usize), unit: &Unit) {
+    predict::fill_rect(units, start, stride, size, *unit);
+}
+
 impl Unit {
     fn mv(&self, list: usize) -> [i32; 2] {
         self.mvs[list].map(i32::from)
@@ -2484,7 +2490,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 unit.comp_group_idx = b.comp_group_idx;
                 unit.compound_idx = b.compound_idx;
             }
-            predict::fill_rect(&mut f.units, start, stride, wh, unit);
+            fill_units(&mut f.units, start, stride, wh, &unit);
         }
         if b.skip {
             self.reset_block_context();
