@@ -63,7 +63,7 @@ impl Decoder {
         let mut input = input.get(header..).ok_or(Error::Decompression)?;
 
         let start = *at;
-        self.huffman.bits = 0;
+        self.huffman.ready = false;
         self.literal_lengths.bits = NO_TABLE;
         self.offsets.bits = NO_TABLE;
         self.match_lengths.bits = NO_TABLE;
@@ -167,7 +167,7 @@ impl Decoder {
         }
         if kind == 2 {
             data = self.huffman.read(data)?;
-        } else if self.huffman.bits == 0 {
+        } else if !self.huffman.ready {
             return Err(Error::Decompression);
         }
         buffer.resize(size, 0);
@@ -224,8 +224,13 @@ impl Decoder {
                 bits.refill();
                 let value = bits.value(offset_entry) as usize;
                 let length = bits.value(match_entry) as usize;
-                // The rest takes up to 42 bits.
-                if bits.count < 42 {
+                bits.count -= u32::from(offset_entry.extra) + u32::from(match_entry.extra);
+                let rest = u32::from(literal_entry.extra)
+                    + u32::from(literal_entry.bits)
+                    + u32::from(match_entry.bits)
+                    + u32::from(offset_entry.bits);
+                // Nearly never, so that the processor predicts it well.
+                if bits.count < rest {
                     bits.refill();
                 }
                 let run = bits.value(literal_entry) as usize;
@@ -233,6 +238,9 @@ impl Decoder {
                     literal_length = bits.next_state(literal_entry);
                     match_length = bits.next_state(match_entry);
                     offset = bits.next_state(offset_entry);
+                    bits.count -= rest;
+                } else {
+                    bits.count -= u32::from(literal_entry.extra);
                 }
 
                 let [first, second, third] = recent;
@@ -283,11 +291,7 @@ impl Decoder {
                 }
                 let end = at + length;
                 if end + 32 <= out.len() {
-                    if length <= 16 && distance >= 16 {
-                        out.copy_within(at - distance..at - distance + 16, at);
-                    } else {
-                        copy(out, at, distance, end);
-                    }
+                    copy(out, at, distance, end);
                 } else {
                     let end = end.min(out.len());
                     for to in at..end {
@@ -331,15 +335,24 @@ impl<'a> Bits<'a> {
         if last == 0 {
             return Err(Error::Decompression);
         }
-        let mut bits = Self {
+        Ok(Self::with_left(
             data,
+            data.len() * 8 - last.leading_zeros() as usize - 1,
+        ))
+    }
+
+    /// Reads the first `left` bits of the data.
+    fn with_left(data: &'a [u8], left: usize) -> Self {
+        let size = left.div_ceil(8);
+        let mut bits = Self {
+            data: &data[..size],
             buffer: 0,
             count: 0,
             missing: 0,
         };
         bits.refill();
-        bits.skip(last.leading_zeros() + 1);
-        Ok(bits)
+        bits.skip((size * 8 - left) as u32);
+        bits
     }
 
     /// Makes at least 56 bits available.
@@ -376,21 +389,29 @@ impl<'a> Bits<'a> {
 
     #[inline(always)]
     fn take(&mut self, bits: u32) -> u32 {
+        self.count -= bits;
+        self.shift_out(bits)
+    }
+
+    /// Takes bits that `count` still has: the caller subtracts those of several numbers at once.
+    #[inline(always)]
+    fn shift_out(&mut self, bits: u32) -> u32 {
         // In two steps, for a size of 0.
         let value = (self.buffer >> 1 >> (63 - (bits & 63))) as u32;
-        self.skip(bits);
+        self.buffer <<= bits & 63;
         value
     }
 
-    /// The number that a table entry stands for.
+    /// The number that a table entry stands for. `count` stays as it is.
     #[inline(always)]
     fn value(&mut self, entry: Entry) -> u32 {
-        entry.base.wrapping_add(self.take(entry.extra.into()))
+        entry.base.wrapping_add(self.shift_out(entry.extra.into()))
     }
 
+    /// The state after that of a table entry. `count` stays as it is.
     #[inline(always)]
     fn next_state(&mut self, entry: Entry) -> usize {
-        usize::from(entry.next) + self.take(entry.bits.into()) as usize
+        usize::from(entry.next) + self.shift_out(entry.bits.into()) as usize
     }
 
     /// Bits left, negative if more were consumed than there are.
@@ -409,17 +430,17 @@ impl<'a> Bits<'a> {
 const HUFFMAN_BITS: u32 = 11;
 
 struct Huffman {
-    /// For the next `bits` bits, a symbol in the high byte and the length of its code.
+    /// For the next `HUFFMAN_BITS` bits, a symbol in the high byte and the length of its code.
     table: [u16; 1 << HUFFMAN_BITS],
-    /// 0 without a table.
-    bits: u32,
+    /// Whether there is a table.
+    ready: bool,
 }
 
 impl Default for Huffman {
     fn default() -> Self {
         Self {
             table: [0; 1 << HUFFMAN_BITS],
-            bits: 0,
+            ready: false,
         }
     }
 }
@@ -450,6 +471,7 @@ impl Huffman {
                 count += 1;
                 bits.refill();
                 states[0] = bits.next_state(entry);
+                bits.count -= u32::from(entry.bits);
                 states.swap(0, 1);
                 if bits.overrun() {
                     let weight = weights.get_mut(count).ok_or(Error::Decompression)?;
@@ -491,7 +513,7 @@ impl Huffman {
         // The codes go from the longest to the shortest, then by symbol.
         let mut starts = [0; 16];
         for &weight in &weights[..=count] {
-            starts[(usize::from(weight) + 1) & 15] += 1 << weight >> 1;
+            starts[(usize::from(weight) + 1) & 15] += 1 << weight >> 1 << (HUFFMAN_BITS - bits);
         }
         for weight in 1..16 {
             starts[weight] += starts[weight - 1];
@@ -499,7 +521,7 @@ impl Huffman {
         for (symbol, &weight) in weights[..=count].iter().enumerate() {
             if weight != 0 {
                 let start = &mut starts[usize::from(weight & 15)];
-                let end = *start + (1 << (weight - 1));
+                let end = *start + (1 << (weight - 1) << (HUFFMAN_BITS - bits));
                 let entry = (symbol as u16) << 8 | (bits + 1 - u32::from(weight)) as u16;
                 self.table
                     .get_mut(*start..end)
@@ -508,15 +530,16 @@ impl Huffman {
                 *start = end;
             }
         }
-        self.bits = bits;
+        self.ready = true;
         Ok(rest)
     }
 
     #[inline(always)]
-    fn symbol(&self, bits: &mut Bits<'_>, shift: u32) -> u8 {
-        let entry = self.table[(bits.buffer >> (shift & 63)) as usize & ((1 << HUFFMAN_BITS) - 1)];
-        bits.skip(u32::from(entry & 15));
-        (entry >> 8) as u8
+    fn symbol(&self, buffer: &mut u64) -> (u8, u32) {
+        let entry = self.table[(*buffer >> (64 - HUFFMAN_BITS)) as usize];
+        let length = u32::from(entry & 63);
+        *buffer <<= length;
+        ((entry >> 8) as u8, length)
     }
 
     fn decode(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
@@ -525,11 +548,12 @@ impl Huffman {
 
     /// Decodes the rest of a stream.
     fn finish(&self, mut bits: Bits<'_>, out: &mut [u8]) -> Result<(), Error> {
-        let shift = 64 - self.bits;
         for symbols in out.chunks_mut(5) {
             bits.refill();
             for symbol in symbols {
-                *symbol = self.symbol(&mut bits, shift);
+                let length;
+                (*symbol, length) = self.symbol(&mut bits.buffer);
+                bits.count -= length;
             }
         }
         if bits.left() != 0 {
@@ -540,51 +564,92 @@ impl Huffman {
 
     /// Decodes four streams at once, a quarter of the literals each.
     fn decode_four(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        let (sizes, mut data) = data.split_first_chunk::<6>().ok_or(Error::Decompression)?;
+        let (sizes, data) = data.split_first_chunk::<6>().ok_or(Error::Decompression)?;
         let quarter = out.len().div_ceil(4);
-        let mut stream = |size: usize| {
-            let (stream, rest) = data.split_at_checked(size).ok_or(Error::Decompression)?;
-            data = rest;
-            Bits::new(stream)
-        };
-        let size = |index: usize| u16::from_le_bytes([sizes[index], sizes[index + 1]]).into();
-        let mut a = stream(size(0))?;
-        let mut b = stream(size(2))?;
-        let mut c = stream(size(4))?;
-        let mut d = Bits::new(data)?;
         if out.len() < 3 * quarter {
             return Err(Error::Decompression);
+        }
+        let mut starts = [0; 4];
+        let mut streams = [Stream::default(); 4];
+        let mut end = 0;
+        for index in 0..4 {
+            starts[index] = end;
+            end = match sizes.as_chunks::<2>().0.get(index) {
+                Some(&size) => end + usize::from(u16::from_le_bytes(size)),
+                None => data.len(),
+            };
+            let stream = data.get(starts[index]..end).ok_or(Error::Decompression)?;
+            let last = *stream.last().ok_or(Error::Decompression)?;
+            if last == 0 {
+                return Err(Error::Decompression);
+            }
+            // The highest bit set in the last byte is only there to mark the end.
+            streams[index] = Stream {
+                end,
+                buffer: 1 << (last.leading_zeros() + 1),
+            };
         }
         let (out_a, rest) = out.split_at_mut(quarter);
         let (out_b, rest) = rest.split_at_mut(quarter);
         let (out_c, out_d) = rest.split_at_mut(quarter);
 
         // The last stream is the shortest.
-        let rounds = out_d.len() / 5;
-        let shift = 64 - self.bits;
-        {
-            // 5 symbols take 55 bits.
-            let targets = out_a.as_chunks_mut::<5>().0.iter_mut();
-            let targets = targets.zip(out_b.as_chunks_mut::<5>().0);
-            let targets = targets.zip(out_c.as_chunks_mut::<5>().0);
-            let targets = targets.zip(out_d.as_chunks_mut::<5>().0);
-            for (((out_a, out_b), out_c), out_d) in targets {
-                a.refill();
-                b.refill();
-                c.refill();
-                d.refill();
-                for index in 0..5 {
-                    out_a[index] = self.symbol(&mut a, shift);
-                    out_b[index] = self.symbol(&mut b, shift);
-                    out_c[index] = self.symbol(&mut c, shift);
-                    out_d[index] = self.symbol(&mut d, shift);
-                }
+        let targets = out_d.as_chunks_mut::<5>().0.iter_mut();
+        let targets = targets.zip(out_a.as_chunks_mut::<5>().0);
+        let targets = targets.zip(out_b.as_chunks_mut::<5>().0);
+        let targets = targets.zip(out_c.as_chunks_mut::<5>().0);
+        let [mut a, mut b, mut c, mut d] = streams;
+        let mut done = 0;
+        for (((out_d, out_a), out_b), out_c) in targets {
+            // A damaged stream may go on in the one before it, which shows below.
+            if !(a.refill(data) && b.refill(data) && c.refill(data) && d.refill(data)) {
+                break;
             }
+            // 5 symbols take 55 bits.
+            for index in 0..5 {
+                out_a[index] = self.symbol(&mut a.buffer).0;
+                out_b[index] = self.symbol(&mut b.buffer).0;
+                out_c[index] = self.symbol(&mut c.buffer).0;
+                out_d[index] = self.symbol(&mut d.buffer).0;
+            }
+            done += 5;
         }
-        self.finish(a, &mut out_a[5 * rounds..])?;
-        self.finish(b, &mut out_b[5 * rounds..])?;
-        self.finish(c, &mut out_c[5 * rounds..])?;
-        self.finish(d, &mut out_d[5 * rounds..])
+        for ((stream, start), out) in [a, b, c, d]
+            .into_iter()
+            .zip(starts)
+            .zip([out_a, out_b, out_c, out_d])
+        {
+            let left = (stream.end * 8 - stream.buffer.trailing_zeros() as usize)
+                .checked_sub(start * 8)
+                .ok_or(Error::Decompression)?;
+            self.finish(Bits::with_left(&data[start..], left), &mut out[done..])?;
+        }
+        Ok(())
+    }
+}
+
+/// One of four streams of literals, read from its end to its start.
+#[derive(Clone, Copy, Default)]
+struct Stream {
+    /// Where the bytes of the buffer end in the data.
+    end: usize,
+    /// The next bits, from the highest one down. The lowest bit set marks the end of the buffer:
+    /// below it are as many zeros as bits were consumed.
+    buffer: u64,
+}
+
+impl Stream {
+    /// Makes 56 bits available, unless the data has fewer than that.
+    #[inline(always)]
+    fn refill(&mut self, data: &[u8]) -> bool {
+        let consumed = self.buffer.trailing_zeros();
+        let end = self.end - (consumed >> 3) as usize;
+        let Some(bytes) = data.get(..end).and_then(|data| data.last_chunk::<8>()) else {
+            return false;
+        };
+        self.end = end;
+        self.buffer = (u64::from_le_bytes(*bytes) | 1) << (consumed & 7);
+        true
     }
 }
 
