@@ -7,7 +7,7 @@ use super::bits::BitWriter;
 use super::cluster::Effort;
 use super::entropy::coded_bits;
 use super::image::{self, Coding};
-use super::lz77::Search;
+use super::lz77::{MAX_LENGTH, Search};
 use super::{
     ALL_MODES, FAR_MIN, Family, Settings, checked_size, encode_with, smallest, write_palette,
 };
@@ -164,6 +164,7 @@ fn settings(speed: SpeedPreset, family: Family, pixels: usize) -> Settings {
             // The cache serves pixels of several channels: a value takes no more than its index.
             cache_bits: (0, if slow { 4 } else { 0 }),
             cache_sampling: 1,
+            limit: f32::INFINITY,
             passes,
             fresh: passes - 1,
             far_min: if family.predictor {
@@ -177,6 +178,7 @@ fn settings(speed: SpeedPreset, family: Family, pixels: usize) -> Settings {
                 depth,
                 long_depth,
                 nice,
+                goes_on: MAX_LENGTH,
             },
             groups: (slow || pixels > GROUPED).then_some((
                 (5, if slow { 7 } else { 5 }),
