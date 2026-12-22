@@ -49,12 +49,36 @@ impl<'a> Plane<'a> {
     }
 }
 
-/// What a row of coding tree blocks needs from the row above to be coded.
-struct RowStart {
-    /// The contexts after the second block of the row above.
-    contexts: Contexts,
-    /// The coding depth along its last line, per 8 samples.
-    depths: Vec<u8>,
+/// How to code a row of coding tree blocks.
+struct Decided {
+    modes: Modes,
+    units: Vec<Unit>,
+    /// The number of units up to the end of each coding tree block.
+    ends: Vec<usize>,
+    depths: Depths,
+}
+
+impl Decided {
+    /// Of the row at line `y0`: `decide` adds the units of the coding tree block at a column.
+    fn new(
+        width: usize,
+        y0: usize,
+        mut decide: impl FnMut(usize, &mut Modes, &mut Vec<Unit>),
+    ) -> Self {
+        let mut modes = Modes::new(width, y0);
+        let (mut units, mut ends) = (Vec::new(), Vec::new());
+        for x in (0..width).step_by(CTB) {
+            decide(x, &mut modes, &mut units);
+            ends.push(units.len());
+        }
+        let depths = Depths::new(width, y0, &units);
+        Self {
+            modes,
+            units,
+            ends,
+            depths,
+        }
+    }
 }
 
 /// Residuals of a block of up to 32×32: 4×4 blocks in raster order, each in raster order.
@@ -169,6 +193,7 @@ fn to_blocks<T: Copy, const N: usize>(r: &[[T; N]; N], out: &mut [[T; 16]]) {
 
 /// The coding depths of a row of coding tree blocks, per 8 samples: those of the line above it,
 /// which starts as zeros, then those of its lines.
+#[derive(Clone)]
 struct Depths {
     depths: Vec<u8>,
     stride: usize,
@@ -187,6 +212,12 @@ impl Depths {
             }
         }
         Self { depths, stride, y0 }
+    }
+
+    /// Fills in the line above from the depths of the row above.
+    fn set_above(&mut self, above: &Self) {
+        let last = above.depths.len() - self.stride;
+        self.depths[..self.stride].copy_from_slice(&above.depths[last..]);
     }
 
     /// Codes the quadtree of `units` below the block at `(x, y)`, each unit by `code`.
@@ -243,16 +274,13 @@ fn code_modes(coder: &mut Coder, unit: &Unit, modes: &Modes) {
     }
 }
 
-/// Sets the start of the next row if its own row panicked before: the threads that wait for it
-/// then end, and the panic is passed on.
-struct Release<'a>(&'a OnceLock<RowStart>, Contexts, usize);
+/// Sets a value that other threads wait for if the work on it panicked: they then end, and the
+/// panic is passed on.
+struct Release<'a, T, F: Fn() -> T>(&'a OnceLock<T>, F);
 
-impl Drop for Release<'_> {
+impl<T, F: Fn() -> T> Drop for Release<'_, T, F> {
     fn drop(&mut self) {
-        self.0.get_or_init(|| RowStart {
-            contexts: self.1,
-            depths: vec![0; self.2],
-        });
+        self.0.get_or_init(&self.1);
     }
 }
 
@@ -290,6 +318,47 @@ fn for_rows<S, T: Send>(
     out.into_iter()
         .filter_map(|r| r.into_inner().unwrap_or_else(|e| e.into_inner()))
         .collect()
+}
+
+/// The substreams of the rows of coding tree blocks of a picture: `decide(y)` chooses how to code
+/// a row, `code(y, decided, depths, state)` codes it, and may wait for the rows above.
+fn code_rows<S>(
+    (width, rows): (usize, usize),
+    threads: usize,
+    new: impl Fn() -> S + Sync,
+    decide: impl Fn(usize) -> Decided + Sync,
+    code: impl Fn(usize, &Decided, &Depths, &mut S) -> Vec<u8> + Sync,
+) -> Vec<Vec<u8>> {
+    let decided: Vec<OnceLock<Decided>> = (0..rows).map(|_| OnceLock::new()).collect();
+    let decide = |y: usize| {
+        let _release = Release(&decided[y], || Decided::new(width, y * CTB, |_, _, _| {}));
+        let _ = decided[y].set(decide(y));
+    };
+    let code = |y: usize, state: &mut S| {
+        let row = decided[y].wait();
+        let mut depths = row.depths.clone();
+        if y > 0 {
+            depths.set_above(&decided[y - 1].wait().depths);
+        }
+        code(y, row, &depths, state)
+    };
+    if threads.min(rows) <= 1 {
+        return for_rows(rows, 1, new, |y, state| {
+            decide(y);
+            code(y, state)
+        });
+    }
+    // All decisions come first: a row on a slow core would otherwise hold up those below it.
+    let coded = for_rows(2 * rows, threads, new, |i, state| {
+        match i.checked_sub(rows) {
+            None => {
+                decide(i);
+                None
+            }
+            Some(y) => Some(code(y, state)),
+        }
+    });
+    coded.into_iter().flatten().collect()
 }
 
 /// The picture made of the substreams of its rows, which hold emulation prevention bytes.
