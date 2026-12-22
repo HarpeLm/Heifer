@@ -1,0 +1,171 @@
+//! TIFF decoding of arbitrary bytes and encoding of arbitrary small images: must never panic,
+//! every API must agree on the file, and every encoded file must decode back to its pixels.
+#![no_main]
+use heifer_tiff::{
+    ByteOrder, Compression, EncodeOptions, Image, Options, decode_all_with_options,
+    decode_page_with_options, decode_rgba8_with_options, decode_with_options, encode, encode_pages,
+    page_count, read_info_with_options,
+};
+use libfuzzer_sys::fuzz_target;
+
+/// Small budgets keep a 64 KB input from claiming gigabytes.
+const OPTIONS: Options = Options {
+    max_pixels: 1 << 14,
+    max_alloc: 4 * 1024 * 1024,
+};
+
+fn expected8(image: &Image<u8>) -> Image {
+    let data = image
+        .data
+        .chunks_exact(4)
+        .flat_map(|pixel| {
+            [
+                pixel[0].into(),
+                pixel[1].into(),
+                pixel[2].into(),
+                if image.has_alpha {
+                    pixel[3].into()
+                } else {
+                    255
+                },
+            ]
+        })
+        .collect();
+    Image::new(image.width, image.height, 8, image.has_alpha, data)
+}
+
+fn expected16(image: &Image) -> Image {
+    if image.has_alpha {
+        return image.clone();
+    }
+    let mut data = image.data.clone();
+    for pixel in data.chunks_exact_mut(4) {
+        pixel[3] = if image.bit_depth == 8 { 255 } else { 65535 };
+    }
+    Image::new(image.width, image.height, image.bit_depth, false, data)
+}
+
+fn decode_case(data: &[u8]) {
+    let info = read_info_with_options(data, &OPTIONS);
+    let count = page_count(data);
+    let image = decode_with_options(data, &OPTIONS);
+    let rgba = decode_rgba8_with_options(data, &OPTIONS);
+    let first = decode_page_with_options(data, 0, &OPTIONS);
+    assert_eq!(first, image, "page 0 differs from decode");
+    assert_eq!(
+        rgba.is_ok(),
+        image.is_ok(),
+        "8-bit and 16-bit decodes disagree"
+    );
+    if let (Ok(rgba), Ok(image)) = (&rgba, &image) {
+        assert_eq!(rgba.data, image.to_rgba8(), "8-bit conversion differs");
+        assert_eq!(rgba.bit_depth, 8);
+    }
+    if let (Ok(info), Ok(count)) = (&info, &count) {
+        assert_eq!(info.page_count, *count, "page count differs from read_info");
+    }
+    if let (Ok(info), Ok(image)) = (&info, &image) {
+        assert_eq!((info.width, info.height), (image.width, image.height));
+        assert_eq!(info.bit_depth, image.bit_depth);
+        assert_eq!(info.has_alpha, image.has_alpha);
+    }
+    if let Ok(images) = decode_all_with_options(data, &OPTIONS) {
+        if let Ok(count) = count {
+            assert_eq!(images.len(), count, "decoded page count differs");
+        }
+        for (index, expected) in images.iter().enumerate() {
+            let page = decode_page_with_options(data, index, &OPTIONS).expect("decodable page");
+            assert_eq!(&page, expected, "page {index} differs from decode_all");
+        }
+    }
+}
+
+fn encode_case(data: &[u8]) {
+    let [w, h, flags, rows, extra, samples @ ..] = data else {
+        return;
+    };
+    if samples.is_empty() {
+        return;
+    }
+    let width = u32::from(w % 17) + 1;
+    let height = u32::from(h % 17) + 1;
+    let depth = if flags & 1 == 0 { 8 } else { 16 };
+    let has_alpha = flags & 2 != 0;
+    let compression = match (flags >> 2) & 3 {
+        0 => Compression::None,
+        1 => Compression::Lzw,
+        2 => Compression::Deflate,
+        _ => Compression::PackBits,
+    };
+    let mut options = EncodeOptions::default();
+    options.compression = compression;
+    options.byte_order = if flags & 16 == 0 {
+        ByteOrder::Little
+    } else {
+        ByteOrder::Big
+    };
+    options.predictor = flags & 32 != 0;
+    options.rows_per_strip = match rows % 4 {
+        0 => 0,
+        1 => 1,
+        2 => u32::from(rows >> 2) + 1,
+        _ => height + 3,
+    };
+    let sample = |i: usize| samples[i % samples.len()];
+    let count = width as usize * height as usize * 4;
+    let pages = if extra & 1 != 0 { 2 } else { 1 };
+    if depth == 8 {
+        let image = |seed: usize| {
+            let pixels: Vec<u8> = (0..count).map(|i| sample(seed + i)).collect();
+            Image::new(width, height, 8, has_alpha, pixels)
+        };
+        let first = image(0);
+        let encoded = encode(&first, &options).expect("valid image must encode");
+        let decoded = decode_with_options(&encoded, &OPTIONS).expect("encoded file must decode");
+        assert_eq!(decoded, expected8(&first), "8-bit round trip differs");
+        let rgba = decode_rgba8_with_options(&encoded, &OPTIONS).expect("encoded file decodes");
+        assert_eq!(rgba.data, decoded.to_rgba8(), "8-bit conversion differs");
+        if pages == 2 {
+            let second = image(1);
+            let bytes = encode_pages(&[first.clone(), second.clone()], &options)
+                .expect("valid images must encode");
+            let all = decode_all_with_options(&bytes, &OPTIONS).expect("encoded file decodes");
+            assert_eq!(all, vec![expected8(&first), expected8(&second)]);
+            assert_eq!(page_count(&bytes), Ok(2));
+            let second_page = decode_page_with_options(&bytes, 1, &OPTIONS).expect("page 1");
+            assert_eq!(second_page, expected8(&second));
+        }
+    } else {
+        let image = |seed: usize| {
+            let pixels: Vec<u16> = (0..count)
+                .map(|i| {
+                    let low = u16::from(sample(seed + 2 * i));
+                    let high = u16::from(sample(seed + 2 * i + 1));
+                    (high << 8) | low
+                })
+                .collect();
+            Image::new(width, height, 16, has_alpha, pixels)
+        };
+        let first = image(0);
+        let encoded = encode(&first, &options).expect("valid image must encode");
+        let decoded = decode_with_options(&encoded, &OPTIONS).expect("encoded file must decode");
+        assert_eq!(decoded, expected16(&first), "16-bit round trip differs");
+        let rgba = decode_rgba8_with_options(&encoded, &OPTIONS).expect("encoded file decodes");
+        assert_eq!(rgba.data, decoded.to_rgba8(), "16-bit conversion differs");
+        if pages == 2 {
+            let second = image(1);
+            let bytes = encode_pages(&[first.clone(), second.clone()], &options)
+                .expect("valid images must encode");
+            let all = decode_all_with_options(&bytes, &OPTIONS).expect("encoded file decodes");
+            assert_eq!(all, vec![expected16(&first), expected16(&second)]);
+            assert_eq!(page_count(&bytes), Ok(2));
+            let second_page = decode_page_with_options(&bytes, 1, &OPTIONS).expect("page 1");
+            assert_eq!(second_page, expected16(&second));
+        }
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    decode_case(data);
+    encode_case(data);
+});
