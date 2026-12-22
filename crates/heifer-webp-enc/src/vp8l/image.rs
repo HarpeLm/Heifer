@@ -22,6 +22,8 @@ pub(super) struct Coding {
     /// Shortest copy from afar in the first parse. Residuals take few bits, so that short copies
     /// are a bad start.
     pub far_min: usize,
+    /// Whether the first parse looks along the diagonals.
+    pub diagonals: bool,
     /// Rounds that group the tiles from scratch, the others starting from the last groups.
     pub fresh: usize,
     pub search: Search,
@@ -40,7 +42,7 @@ pub(super) struct Parsed {
 /// Parses an image and groups its tiles.
 pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -> Parsed {
     let chains = (coding.search.long_depth > 0).then(|| Chains::new(px));
-    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min);
+    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min, coding.diagonals);
     let (bits, hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
     let layout = Layout { cache_bits: bits };
     // Looks at all the tile sizes, or starts from the groups of the last parse.
@@ -291,6 +293,7 @@ pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
         passes: 2,
         fresh: 0,
         far_min: 8,
+        diagonals: false,
         search: Search {
             near: 120,
             depth: 16,
