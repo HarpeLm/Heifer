@@ -187,11 +187,16 @@ fn play(name: &str, file: &[u8]) -> Vec<Shown> {
             match px[3] {
                 0 if frame.blend => {}
                 0 => old.fill(0),
-                // Players do not all round the same way when they mix colours.
-                1..=254 => {
-                    assert!(!frame.blend, "{name}, frame {i}: translucent and blended");
-                    old.copy_from_slice(px);
+                // Players do not all round the same way when they mix colours: only fades, that are
+                // lossy anyway, may do it, and only over opaque pixels.
+                1..=254 if frame.blend => {
+                    assert_eq!(old[3], 255, "{name}, frame {i}: translucent and blended");
+                    for (old, new) in old.iter_mut().zip(&px[..3]) {
+                        let [a, new, below] = [px[3], *new, *old].map(u32::from);
+                        *old = ((new * a + below * (255 - a)) / 255) as u8;
+                    }
                 }
+                1..=254 => old.copy_from_slice(px),
                 255 => old.copy_from_slice(px),
             }
         }
@@ -467,6 +472,62 @@ fn lossy_animations_stay_close() {
                 }
             }
         }
+    }
+}
+
+/// Fades to a colour take next to nothing, even around something else that changes.
+#[test]
+fn fades_are_cheap_and_close() {
+    if !tools() {
+        return;
+    }
+    // Not made of whole blocks.
+    let (width, height) = (203, 149);
+    let pictures: Vec<_> = (0..14)
+        .map(|t| {
+            picture(width, height, |x, y| {
+                if t > 6 && (40..71).contains(&x) && (50..83).contains(&y) {
+                    return [240, 230 - x, 20 + 5 * t, 255];
+                }
+                let texture = (x * 7919 + y * 104_729) % 61;
+                let [r, g, b, _] = photo(x, y);
+                [r, g, b, 0].map(|v| (v + texture) * (16 - t) / 20 + 40 * t / 20)
+            })
+        })
+        .map(|mut rgba| {
+            rgba.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+            rgba
+        })
+        .collect();
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        let mut animation = AnimationEncoder::new(width, height, &config).unwrap();
+        for rgba in &pictures {
+            animation.push(rgba, 100).unwrap();
+        }
+        let file = animation.finish().unwrap();
+        let shown = play("fades.webp", &file);
+        let shown = sampled(&shown, pictures.iter().map(|_| 100));
+        let first = error(&pictures[0], shown[0]);
+        for (i, (rgba, shown)) in pictures.iter().zip(shown).enumerate() {
+            let error = error(rgba, shown);
+            assert!(
+                error <= first + 2.0,
+                "{speed:?}, picture {i}: error {error}"
+            );
+        }
+        let alone = heifer_webp_enc::vp8::encode(
+            width,
+            height,
+            &pictures[0],
+            &heifer_webp_enc::vp8::Config::default().with_speed(speed),
+        );
+        let alone = alone.unwrap().len();
+        assert!(
+            file.len() < 4 * alone,
+            "{speed:?}: {} against {alone}",
+            file.len()
+        );
     }
 }
 
