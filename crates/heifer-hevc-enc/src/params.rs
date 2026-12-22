@@ -150,6 +150,12 @@ pub(crate) struct StreamParams {
     /// `max_transform_hierarchy_depth_intra` (and inter).
     pub tu_depth: u8,
     pub range_tools: RangeTools,
+    /// `sample_adaptive_offset_enabled_flag`; off when lossless.
+    pub sao: bool,
+    /// `transform_skip_enabled_flag`.
+    pub transform_skip: bool,
+    /// `diff_cu_qp_delta_depth`.
+    pub qp_delta_depth: u8,
 }
 
 impl StreamParams {
@@ -271,7 +277,7 @@ impl StreamParams {
         w.ue(0).ue(u32::from(self.tu_depth)); // max_transform_hierarchy_depth_inter / intra
         // Scaling lists off; asymmetric partitions (AMP) on in sequences, where an inter
         // coding unit may choose 2N×nU/D or nL/R×2N; SAO on unless lossless; PCM off.
-        w.bit(false).bit(self.inter).bit(!self.lossless).bit(false);
+        w.bit(false).bit(self.inter).bit(self.sao).bit(false);
         if self.inter {
             // One short-term RPS: the previous picture (delta POC -1), used for reference.
             w.ue(1).ue(1).ue(0).ue(0).bit(true);
@@ -312,10 +318,10 @@ impl StreamParams {
         w.bit(!self.lossless).bit(false); // sign_data_hiding, cabac_init_present
         w.ue(0).ue(0); // num_ref_idx_l{0,1}_default_active_minus1
         w.se(self.qp - 26); // init_qp_minus26
-        let skip = crate::encoder::TRANSFORM_SKIP && !self.lossless;
+        let skip = self.transform_skip;
         w.bit(false).bit(skip).bit(!self.lossless); // constrained intra, transform skip, cu_qp_delta
         if !self.lossless {
-            w.ue(u32::from(DIFF_CU_QP_DELTA_DEPTH));
+            w.ue(u32::from(self.qp_delta_depth));
         }
         w.se(-2).se(-2).bit(false); // chroma QP offsets (-2), not in slice headers
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
@@ -418,7 +424,7 @@ impl StreamParams {
             }
         }
         w.bit(temporal_mvp); // slice_temporal_mvp_enabled_flag (SPS enables TMVP for inter)
-        if !self.lossless {
+        if self.sao {
             w.bit(true); // slice_sao_luma_flag
             if self.chroma_format != 0 {
                 w.bit(true); // slice_sao_chroma_flag
@@ -442,7 +448,7 @@ impl StreamParams {
         w.bit(true).bit(false); // first_slice_segment_in_pic, no_output_of_prior_pics
         w.ue(0); // slice_pic_parameter_set_id
         w.ue(2); // slice_type: I
-        if !self.lossless {
+        if self.sao {
             w.bit(true); // slice_sao_luma_flag
             if self.chroma_format != 0 {
                 w.bit(true); // slice_sao_chroma_flag
