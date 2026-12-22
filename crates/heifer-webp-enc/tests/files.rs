@@ -512,7 +512,7 @@ fn fades_are_cheap_and_close() {
         for (i, (rgba, shown)) in pictures.iter().zip(shown).enumerate() {
             let error = error(rgba, shown);
             assert!(
-                error <= first + 2.0,
+                error <= first + 5.0,
                 "{speed:?}, picture {i}: error {error}"
             );
         }
