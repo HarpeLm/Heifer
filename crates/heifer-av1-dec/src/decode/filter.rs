@@ -1774,7 +1774,7 @@ fn vertical_chroma<S: Sample>(
             line[8..].copy_from_slice(&v[k][left..left + 8]);
             line
         });
-        let mut cols = transpose_square(lines);
+        let mut cols = transpose_square(&lines);
         let filter = |columns: &mut [Lines<S>], limits: &Limits<S>| {
             filter_group::<3, 6, S>(
                 columns[1..].first_chunk_mut().expect("six samples"),
@@ -1786,7 +1786,7 @@ fn vertical_chroma<S: Sample>(
         let filtered_u = filter(&mut cols[..8], ul);
         let filtered_v = filter(&mut cols[8..], vl);
         if filtered_u || filtered_v {
-            let lines = transpose_square(cols);
+            let lines = transpose_square(&cols);
             for (k, line) in lines.iter().enumerate() {
                 u[k][left..left + 8].copy_from_slice(&line[..8]);
                 v[k][left..left + 8].copy_from_slice(&line[8..]);
@@ -1849,7 +1849,7 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             let lines = std::array::from_fn(|k| {
                 *rows[k][left..].first_chunk::<LINES>().expect("16 samples")
             });
-            v.copy_from_slice(&transpose_square(lines));
+            v.copy_from_slice(&transpose_square(&lines));
         } else if size_of::<S>() == 2 {
             // Lines of 16-bit samples take two vectors: compilers do the steps of [`transpose`] on
             // them sample by sample. The loads here have the size of the stores before.
@@ -1880,7 +1880,7 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             continue;
         }
         if C == LINES {
-            let lines = transpose_square(*v.first_chunk().expect("C == LINES"));
+            let lines = transpose_square(v.first_chunk().expect("C == LINES"));
             for (line, row) in lines.iter().zip(&mut rows) {
                 row[left..left + LINES].copy_from_slice(line);
             }
@@ -2420,26 +2420,6 @@ fn transpose<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; 8] {
     x
 }
 
-/// Transposes all 16 columns of a long vertical filter together. Each round
-/// of [`zip`] rotates the sample index by one bit. Four rounds exchange
-/// the row and column indices, in either direction.
-#[inline(always)]
-fn transpose_square<S: Sample>(mut lines: [Lines<S>; LINES]) -> [Lines<S>; LINES] {
-    if size_of::<S>() == 2 {
-        let mut columns = [[S::ZERO; LINES]; LINES];
-        transpose_square_wide(&lines, &mut columns);
-        return columns;
-    }
-    for _ in 0..4 {
-        let mut next = lines;
-        for i in 0..8 {
-            (next[2 * i], next[2 * i + 1]) = zip(lines[i], lines[i + 8]);
-        }
-        lines = next;
-    }
-    lines
-}
-
 /// Takes one value of each of the `N` parts of `from` in turn, `LEN` in all.
 #[inline(always)]
 fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut [S]) {
@@ -2459,12 +2439,14 @@ fn transpose_wide<S: Sample>(rows: &[[S; 8]; LINES], columns: &mut [Lines<S>; 8]
     interleave::<4, 128, S>(&half, columns.as_flattened_mut());
 }
 
-/// [`transpose_square`] for samples of 16 bits, through memory.
+/// Transposes all 16 columns of a long vertical filter together, in either direction.
 #[inline(never)]
-fn transpose_square_wide<S: Sample>(rows: &[Lines<S>; LINES], columns: &mut [Lines<S>; LINES]) {
+fn transpose_square<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; LINES] {
     let mut half = [S::ZERO; LINES * LINES];
+    let mut columns = [[S::ZERO; LINES]; LINES];
     interleave::<4, 256, S>(rows.as_flattened(), &mut half);
     interleave::<4, 256, S>(&half, columns.as_flattened_mut());
+    columns
 }
 
 /// The reverse of [`transpose`], through memory. Like the function below, it is not inlined:
@@ -3653,13 +3635,13 @@ mod tests {
     #[test]
     fn square_transpose_swaps_rows_and_columns() {
         let rows = std::array::from_fn(|i| std::array::from_fn(|j| (16 * i + j) as u8));
-        let columns = transpose_square(rows);
+        let columns = transpose_square(&rows);
         for (j, column) in columns.iter().enumerate() {
             for (i, sample) in column.iter().enumerate() {
                 assert_eq!(*sample, rows[i][j]);
             }
         }
-        assert_eq!(transpose_square(columns), rows);
+        assert_eq!(transpose_square(&columns), rows);
     }
 
     /// `cdef_direction()` against the loops of §7.15.2, on random, flat and checkerboard blocks
