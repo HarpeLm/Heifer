@@ -307,8 +307,10 @@ impl IfdEntry {
         endian: Endian,
         name: &'static str,
     ) -> Result<Vec<f64>, Error> {
+        // Old writers store whole numbers as such.
         if self.field_type != 5 {
-            return Err(Error::InvalidTag(name));
+            let values = self.u64_values(data, endian, name)?;
+            return Ok(values.into_iter().map(|value| value as f64).collect());
         }
         let (pairs, _) = self.bytes(data)?.as_chunks::<8>();
         let fraction = |pair: &[u8; 8]| {
