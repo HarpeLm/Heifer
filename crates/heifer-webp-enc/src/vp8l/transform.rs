@@ -2,6 +2,7 @@
 //!
 //! Pixels are `0xAARRGGBB`.
 
+use super::entropy::n_log_n;
 use super::threads;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -126,15 +127,27 @@ pub(super) fn default_costs() -> ChannelCosts {
     })
 }
 
-/// The model of an image: what an ideal code would take for each value.
-pub(super) fn measured_costs(px: &[u32]) -> ChannelCosts {
-    let mut counts = [0u32; 1024];
+/// How often each value of each channel occurs.
+fn channel_counts(px: &[u32]) -> [u32; 1024] {
+    let mut counts = [0; 1024];
     for p in px {
         for (channel, v) in p.to_le_bytes().into_iter().enumerate() {
             counts[channel * 256 + usize::from(v)] += 1;
         }
     }
-    costs_of_counts(&counts)
+    counts
+}
+
+/// The model of an image: what an ideal code would take for each value.
+pub(super) fn measured_costs(px: &[u32]) -> ChannelCosts {
+    costs_of_counts(&channel_counts(px))
+}
+
+/// Entropy of the pixels taken one by one, in bits.
+pub(super) fn entropy(px: &[u32]) -> f32 {
+    let counts = channel_counts(px);
+    let used: f32 = counts.iter().map(|&n| n_log_n(n)).sum();
+    4.0 * n_log_n(px.len() as u32) - used
 }
 
 /// The model of values that occur this often.
