@@ -33,6 +33,8 @@ macro_rules! with_samples {
     };
 }
 
+const MISSING_ROWS: &str = "rows of a page are missing";
+
 /// Byte order of the encoded TIFF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -142,6 +144,8 @@ pub struct Encoder<W> {
     pages: Vec<PageData>,
     /// The page whose rows are not all there yet.
     current: Option<Current>,
+    /// Whether a page is not complete, or could not be written: the file cannot be finished.
+    failed: bool,
 }
 
 /// A page that is being written.
@@ -151,8 +155,6 @@ struct Current {
     /// How it is stored, once the first rows tell what they are.
     page: Option<Page>,
     rows_done: usize,
-    /// Whether some strips or tiles could not be written.
-    failed: bool,
     /// Rows, as the file stores them, that do not fill a strip or a row of tiles yet.
     pending: Vec<u8>,
 }
@@ -167,6 +169,7 @@ impl<W: Write + Seek> Encoder<W> {
             position: 0,
             pages: Vec::new(),
             current: None,
+            failed: false,
         }
     }
 
@@ -178,7 +181,6 @@ impl<W: Write + Seek> Encoder<W> {
             metadata: metadata.clone(),
             page: None,
             rows_done: 0,
-            failed: false,
             pending: Vec::new(),
         });
         Ok(())
@@ -211,8 +213,8 @@ impl<W: Write + Seek> Encoder<W> {
         if available > left {
             return Err(Error::InvalidImage("more rows than the page has"));
         }
-        if std::mem::replace(&mut current.failed, true) {
-            return Err(Error::InvalidImage("rows before these are missing"));
+        if std::mem::replace(&mut self.failed, true) {
+            return Err(Error::InvalidImage(MISSING_ROWS));
         }
         let pending = std::mem::take(&mut current.pending);
         let pixel_bytes = row_bytes / source.width as usize;
@@ -254,7 +256,7 @@ impl<W: Write + Seek> Encoder<W> {
         for (y, row) in (ready..).zip(current.pending.chunks_exact_mut(row_bytes)) {
             (source.fill)(y, 0..source.width as usize, row);
         }
-        current.failed = false;
+        self.failed = false;
         Ok(())
     }
 
@@ -276,14 +278,19 @@ impl<W: Write + Seek> Encoder<W> {
     }
 
     fn end_page(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::InvalidImage(MISSING_ROWS));
+        }
         let Some(current) = self.current.take() else {
             return Ok(());
         };
+        self.failed = true;
         let page = current
             .page
             .filter(|_| current.rows_done == current.height as usize);
-        let page = page.ok_or(Error::InvalidImage("rows of the page are missing"))?;
+        let page = page.ok_or(Error::InvalidImage(MISSING_ROWS))?;
         self.pages.push(page.data);
+        self.failed = false;
         Ok(())
     }
 }
