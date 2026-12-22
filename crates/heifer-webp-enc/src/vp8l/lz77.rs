@@ -313,11 +313,13 @@ impl Chains {
 /// Pixels in common from positions `a < b`, at most `limit`.
 #[inline]
 fn common(px: &[u32], a: usize, b: usize, limit: usize) -> usize {
-    px[a..a + limit]
-        .iter()
-        .zip(&px[b..b + limit])
-        .take_while(|(x, y)| x == y)
-        .count()
+    let (a, b) = (&px[a..a + limit], &px[b..b + limit]);
+    // Eight at a time takes a fraction of the time on long copies.
+    let (eights, _) = a.as_chunks::<8>();
+    let same = eights.iter().zip(b.as_chunks::<8>().0);
+    let start = 8 * same.take_while(|(x, y)| x == y).count();
+    let rest = a[start..].iter().zip(&b[start..]);
+    start + rest.take_while(|(x, y)| x == y).count()
 }
 
 /// Shortest copy the greedy parse makes.
@@ -499,7 +501,9 @@ fn parse_band(
     let mut far = (0usize, 0usize);
     let layout = groups.layout;
     let (mut x, mut y) = (range.end % width, range.end / width);
-    for i in range.clone().rev() {
+    let mut i = range.end;
+    while i > base {
+        i -= 1;
         if x == 0 {
             (x, y) = (width, y - 1);
         }
@@ -529,17 +533,46 @@ fn parse_band(
         }
         // Inside a long nearby copy, one pixel more of it is hard to beat.
         let next = choice.get(at + 1).copied().unwrap_or(Token::LITERAL);
-        let more = (next.length() + 1).min(MAX_LENGTH);
+        let mut more = (next.length() + 1).min(MAX_LENGTH);
         if more > 4 * search.nice
             && usize::from(longest) <= more
             && runs
                 .get((next.code() as usize).wrapping_sub(1))
                 .is_some_and(|&run| usize::from(run) == more)
         {
-            let (symbol, extra, _) = prefix(more as u32);
-            let cost = distance_cost(costs, layout, next.code()) + u32::from(costs[256 + symbol]);
-            to_go[at] = to_go[at + more].wrapping_add(cost + extra * 256);
-            choice[at] = Token::copy(more, next.code());
+            // While it goes on, no other nearby copy can become longer.
+            let distance = near.distances[next.code() as usize - 1];
+            let last = i;
+            loop {
+                let costs = groups.costs(groups.at(x, y));
+                let (symbol, extra, _) = prefix(more as u32);
+                let cost =
+                    distance_cost(costs, layout, next.code()) + u32::from(costs[256 + symbol]);
+                let at = i - base;
+                to_go[at] = to_go[at + more].wrapping_add(cost + extra * 256);
+                choice[at] = Token::copy(more, next.code());
+                if at == 0 || i <= distance || px[i - 1 - distance] != px[i - 1] {
+                    break;
+                }
+                i -= 1;
+                if x == 0 {
+                    (x, y) = (width, y - 1);
+                }
+                x -= 1;
+                more = (more + 1).min(MAX_LENGTH);
+            }
+            let passed = last - i;
+            for (run, &d) in runs[..first].iter_mut().zip(&near.distances) {
+                if passed > 0 {
+                    let same = if d <= i {
+                        common(px, i - d, i, passed)
+                    } else {
+                        0
+                    };
+                    let before = if same == passed { usize::from(*run) } else { 0 };
+                    *run = (same + before).min(MAX_LENGTH) as u16;
+                }
+            }
             far = (0, 0);
             continue;
         }
