@@ -141,7 +141,9 @@ pub(crate) fn check_size(width: u32, height: u32) -> Result<(), Error> {
 }
 
 pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
-    rgba.chunks_exact(4).any(|px| px[3] != 255)
+    // By blocks, for vector instructions.
+    rgba.chunks(1 << 12)
+        .any(|block| block.chunks_exact(4).fold(255, |a, px| a & px[3]) != 255)
 }
 
 /// The compressed pixels of a file or of a frame.
@@ -182,7 +184,11 @@ impl Image {
         } else {
             None
         };
-        let visible = fill_hidden(width as usize, rgba);
+        let visible = if alpha.is_some() {
+            fill_hidden(width as usize, rgba)
+        } else {
+            rgba.into()
+        };
         Ok(Self {
             alpha,
             lossless: false,
