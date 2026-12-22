@@ -1042,13 +1042,8 @@ struct FrameState<'h, S: Sample = u16> {
     tx_sizes: Vec<u8>,
     is_inters: Vec<bool>,
     skip_modes: Vec<bool>,
-    /// `RefFrames`: `REF_UNWRITTEN` until the unit is decoded.
-    ref_frames: Vec<[i8; 2]>,
-    /// `Mvs`, row then column, in 1/8 samples.
-    mvs: Vec<[[i32; 2]; 2]>,
-    interp_filters: Vec<[u8; 2]>,
-    comp_group_idxs: Vec<u8>,
-    compound_idxs: Vec<u8>,
+    /// What the blocks of inter frames, and of those with intra block copy, leave.
+    units: Vec<Unit>,
     /// The reference frames, indexed by `LAST_FRAME`…`ALTREF_FRAME`.
     refs: [Option<Arc<RefFrame>>; 8],
     /// `PrevSegmentIds`: empty when they are all 0.
@@ -1072,6 +1067,42 @@ struct FrameState<'h, S: Sample = u16> {
     deblocked_inside: bool,
     /// Rows, columns and `deblocked_inside` of the tiles merged.
     tile_areas: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)>,
+}
+
+/// What a block leaves for others in each of its 4×4 units, where it may be an inter block.
+#[derive(Clone, Copy)]
+struct Unit {
+    /// `Mvs`, row then column, in 1/8 samples.
+    mvs: [[i16; 2]; 2],
+    /// `RefFrames`: `REF_UNWRITTEN` until the unit is decoded.
+    refs: [i8; 2],
+    /// `YModes` and `MiSizes`.
+    mode: u8,
+    size: u8,
+    /// `InterpFilters`.
+    filters: [u8; 2],
+    comp_group_idx: u8,
+    compound_idx: u8,
+}
+
+impl Default for Unit {
+    fn default() -> Self {
+        Self {
+            mvs: [[0; 2]; 2],
+            refs: [REF_UNWRITTEN, NONE],
+            mode: 0,
+            size: 0,
+            filters: [0; 2],
+            comp_group_idx: 0,
+            compound_idx: 0,
+        }
+    }
+}
+
+impl Unit {
+    fn mv(&self, list: usize) -> [i32; 2] {
+        self.mvs[list].map(i32::from)
+    }
 }
 
 /// `LrType`, `LrWiener`, `LrSgrSet` and `LrSgrXqd` of a loop restoration unit.
@@ -1192,11 +1223,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_sizes: vec![0; units],
             is_inters: vec![false; inter_units],
             skip_modes: vec![false; inter_units],
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
-            mvs: vec![[[0; 2]; 2]; inter_units],
-            interp_filters: vec![[0; 2]; inter_units],
-            comp_group_idxs: vec![0; inter_units],
-            compound_idxs: vec![0; inter_units],
+            units: vec![Unit::default(); inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
@@ -1273,11 +1300,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_sizes: Vec::new(),
             is_inters: Vec::new(),
             skip_modes: Vec::new(),
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; inter_units],
-            mvs: vec![[[0; 2]; 2]; inter_units],
-            interp_filters: Vec::new(),
-            comp_group_idxs: Vec::new(),
-            compound_idxs: Vec::new(),
+            units: vec![Unit::default(); inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
@@ -1389,13 +1412,10 @@ impl<'h, S: Sample> FrameState<'h, S> {
         // The other arrays only serve the blocks of the tile.
         copy!(y_modes, mi_sizes, skips, segment_ids);
         if !self.fh.is_intra() || self.fh.allow_intrabc {
-            copy!(ref_frames);
+            copy!(units);
         }
         if self.fh.delta_lf_present {
             copy!(delta_lfs);
-        }
-        if !self.fh.is_intra() {
-            copy!(mvs);
         }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
         for plane in 0..self.num_planes {
@@ -1483,7 +1503,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn into_ref_frame(mut self) -> RefFrame {
         let fh = self.fh;
         let saved = !self.seq.reduced_still_picture_header && fh.refresh_frame_flags != 0;
-        let units = self.ref_frames.len();
+        let units = self.y_modes.len();
         let mut saved_mvs = Vec::new();
         if saved && !fh.is_intra() {
             let backward: [bool; 8] = std::array::from_fn(|r| {
@@ -1492,18 +1512,16 @@ impl<'h, S: Sample> FrameState<'h, S> {
             saved_mvs.reserve((self.mi_rows >> 1) * (self.mi_cols >> 1));
             for row in (1..self.mi_rows).step_by(2) {
                 let units = row * self.mi_stride..row * self.mi_stride + self.mi_cols;
-                let (refs, mvs) = (&self.ref_frames[units.clone()], &self.mvs[units]);
-                let odd = refs.chunks_exact(2).zip(mvs.chunks_exact(2));
-                saved_mvs.extend(odd.map(|(refs, mvs)| {
+                saved_mvs.extend(self.units[units].chunks_exact(2).map(|pair| {
                     // The second list first: it wins.
                     for list in [1, 0] {
-                        let (r, mv) = (refs[1][list], mvs[1][list]);
+                        let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
                         // REFMVS_LIMIT
                         if r > INTRA_FRAME
                             && backward[r as usize]
                             && mv.iter().all(|v| v.abs() < 1 << 12)
                         {
-                            return (mv.map(|v| v as i16), r as u8);
+                            return (mv, r as u8);
                         }
                     }
                     ([0; 2], 0)
@@ -1604,13 +1622,19 @@ impl<'h, S: Sample> FrameState<'h, S> {
             valid.then_some(v8 as usize)
         };
         let motion_field = Arc::make_mut(&mut self.motion_field);
+        // Neighbours often have the same motion vector.
+        let mut last = (([0; 2], 0), [0; 2]);
         for (y8, row) in rf.saved_mvs.chunks_exact(w8).enumerate() {
             for (x8, &(mv, src_ref)) in row.iter().enumerate() {
                 let ref_offset = ref_offsets[usize::from(src_ref & 7)];
                 if ref_offset == 0 {
                     continue;
                 }
-                let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                if last.0 != (mv, ref_offset) {
+                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                    last = ((mv, ref_offset), proj);
+                }
+                let proj = last.1;
                 // MAX_OFFSET_HEIGHT and MAX_OFFSET_WIDTH.
                 let (Some(py), Some(px)) =
                     (project(y8, proj[0], h8, 0), project(x8, proj[1], w8, 8))
@@ -2447,13 +2471,20 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             predict::fill_rect(&mut f.uv_modes, start, stride, wh, b.uv_mode);
         }
         if !f.fh.is_intra() || f.fh.allow_intrabc {
-            predict::fill_rect(&mut f.ref_frames, start, stride, wh, b.ref_frame);
-        }
-        if b.is_inter {
-            predict::fill_rect(&mut f.comp_group_idxs, start, stride, wh, b.comp_group_idx);
-            predict::fill_rect(&mut f.compound_idxs, start, stride, wh, b.compound_idx);
-            predict::fill_rect(&mut f.interp_filters, start, stride, wh, b.interp_filter);
-            predict::fill_rect(&mut f.mvs, start, stride, wh, b.mv);
+            let mut unit = Unit {
+                refs: b.ref_frame,
+                mode: b.y_mode,
+                size: size as u8,
+                ..Unit::default()
+            };
+            if b.is_inter {
+                // Those of valid streams have 15 bits.
+                unit.mvs = b.mv.map(|mv| mv.map(|v| v as i16));
+                unit.filters = b.interp_filter;
+                unit.comp_group_idx = b.comp_group_idx;
+                unit.compound_idx = b.compound_idx;
+            }
+            predict::fill_rect(&mut f.units, start, stride, wh, unit);
         }
         if b.skip {
             self.reset_block_context();
@@ -3303,7 +3334,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 is_smooth(self.f.y_modes[i])
             } else {
                 (self.f.fh.is_intra() && !self.f.fh.allow_intrabc
-                    || self.f.ref_frames[i][0] <= INTRA_FRAME)
+                    || self.f.units[i].refs[0] <= INTRA_FRAME)
                     && is_smooth(self.f.uv_modes[i])
             }
         };
