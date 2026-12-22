@@ -1,12 +1,13 @@
 //! Animations: the `ANIM` and `ANMF` chunks (RFC 9649 §2.7.1.1).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use heifer_webp_dec::vp8::decode_with_threads;
 
-use crate::still::{Config, Image, check_size, has_alpha};
+use crate::still::{Config, Image, check_size, fill_hidden, has_alpha};
 use crate::vp8l::threads::{effective, map};
-use crate::{Error, riff, vp8};
+use crate::{Error, SpeedPreset, alpha, riff, vp8, vp8l};
 
 /// Longest time that a frame can last, in milliseconds.
 const MAX_DURATION: u32 = (1 << 24) - 1;
@@ -22,6 +23,13 @@ const PATIENCE: f32 = 80.0;
 
 /// Excess of a block, over which it is coded again with a neighbour that has to be.
 const SOON: f32 = 0.35;
+
+/// Pixels, and [`fresh_pixels`], of a frame that takes little time to encode without loss.
+const SMALL: usize = 1 << 15;
+const SIMPLE: usize = 512;
+
+/// Bytes for each of the [`fresh_pixels`] of usual drawings.
+const DRAWING: f32 = 0.7;
 
 /// Flags of the `ANMF` chunk.
 const DISPOSE: u8 = 1;
@@ -56,6 +64,7 @@ pub struct AnimationEncoder<'a> {
     waiting: usize,
     /// How far lossy frames may lag behind a uniform change, in levels: more at low qualities.
     tolerance: f32,
+    rates: Rates,
 }
 
 /// What decoders have after the last frame. Fully transparent pixels are all zeros.
@@ -118,7 +127,7 @@ impl Area {
     }
 
     /// The bytes of each row, in a canvas `width` pixels wide.
-    fn rows(self, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    fn rows(self, width: usize) -> impl Iterator<Item = Range<usize>> {
         (self.y..self.bottom).map(move |y| (y * width + self.x) * 4..(y * width + self.right) * 4)
     }
 
@@ -126,12 +135,31 @@ impl Area {
         self.width() * self.height()
     }
 
-    fn crop(self, canvas: &[u8], width: usize) -> Vec<u8> {
-        self.rows(width)
-            .flat_map(|row| &canvas[row])
-            .copied()
-            .collect()
+    /// The area of the blocks of the canvas that this touches.
+    fn whole_blocks(self, width: usize, height: usize) -> Self {
+        Self {
+            x: self.x / BLOCK * BLOCK,
+            y: self.y / BLOCK * BLOCK,
+            right: self.right.next_multiple_of(BLOCK).min(width),
+            bottom: self.bottom.next_multiple_of(BLOCK).min(height),
+        }
     }
+
+    fn crop(self, canvas: &[u8], width: usize) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity(self.pixels() * 4);
+        self.rows(width)
+            .for_each(|row| pixels.extend_from_slice(&canvas[row]));
+        pixels
+    }
+}
+
+/// What the frames of a lossy animation took, to foresee what the next ones will.
+#[derive(Debug)]
+struct Rates {
+    /// Bytes for each pixel that changes, with loss.
+    lossy: f32,
+    /// Bytes for each of the [`fresh_pixels`], without loss.
+    lossless: f32,
 }
 
 /// What a frame has to change.
@@ -182,9 +210,8 @@ impl Change {
         let cost = if blend {
             changed
         } else {
-            let visible = |row: std::ops::Range<usize>| {
-                new[row].chunks_exact(4).filter(|px| px[3] != 0).count()
-            };
+            let visible =
+                |row: Range<usize>| new[row].chunks_exact(4).filter(|px| px[3] != 0).count();
             area.rows(width).map(visible).sum()
         };
         // Even pixels that are left, or transparent, take some bits.
@@ -209,32 +236,9 @@ impl Content {
     }
 }
 
-/// Makes the 8×8 blocks of a frame transparent where all the pixels of `exact` are. Whole blocks
-/// take more bits than the pixels that change, but their mask fewer.
-fn leave_blocks(rgba: &mut [u8], exact: &[u8], width: usize) {
-    let row = width * 4;
-    for (band, exact) in rgba.chunks_mut(row * BLOCK).zip(exact.chunks(row * BLOCK)) {
-        for x in (0..row).step_by(BLOCK * 4) {
-            let columns = x..(x + BLOCK * 4).min(row);
-            let pixels =
-                |line: &'_ [u8]| line[columns.clone()].chunks_exact(4).all(|px| px[3] == 0);
-            let left = exact.chunks_exact(row).all(pixels);
-            for (line, exact) in band.chunks_exact_mut(row).zip(exact.chunks_exact(row)) {
-                let pixels = line[columns.clone()].chunks_exact_mut(4);
-                for (px, exact) in pixels.zip(exact[columns.clone()].chunks_exact(4)) {
-                    // Translucent pixels must not be blended with themselves.
-                    if left || px[3] != 255 {
-                        px[3] = exact[3];
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Visible pixels that differ from the ones to their left and above: about the bytes that a drawing
-/// takes without loss.
-fn fresh_pixels(rgba: &[u8], width: usize) -> usize {
+/// takes without loss. Stops counting over `limit`.
+fn fresh_pixels(rgba: &[u8], width: usize, limit: usize) -> usize {
     let (pixels, _) = rgba.as_chunks::<4>();
     let mut count = 0;
     let mut above = &pixels[..0];
@@ -242,6 +246,9 @@ fn fresh_pixels(rgba: &[u8], width: usize) -> usize {
         for (x, px) in row.iter().enumerate() {
             let same = x > 0 && row[x - 1] == *px || above.get(x) == Some(px);
             count += usize::from(px[3] != 0 && !same);
+        }
+        if count > limit {
+            break;
         }
         above = row;
     }
@@ -263,6 +270,10 @@ impl<'a> AnimationEncoder<'a> {
             frames: Vec::new(),
             waiting: 0,
             tolerance: (1.0 + vp8::quantizer_step(config.quality) / 5.0).min(10.0),
+            rates: Rates {
+                lossy: 0.0,
+                lossless: DRAWING,
+            },
         })
     }
 
@@ -354,77 +365,171 @@ impl<'a> AnimationEncoder<'a> {
         target: &[u8],
         duration: u32,
     ) -> Result<(), Error> {
+        if !self.config.lossless {
+            return self.add_lossy(change, source, target, duration);
+        }
         let area = change.area;
-        let all = Pixels {
-            rgba: area.crop(source, self.width),
-            blend: false,
-        };
-        // Leaves all the pixels that do not change.
-        let exact = change.blend.then(|| {
-            let mut rgba = all.rgba.clone();
-            let old = area
-                .rows(self.width)
-                .flat_map(|row| self.canvas.coded[row].chunks_exact(4));
-            let new = area
-                .rows(self.width)
-                .flat_map(|row| target[row].chunks_exact(4));
-            for (px, (old, new)) in rgba.chunks_exact_mut(4).zip(old.zip(new)) {
+        let mut ways = self.ways(change, source, target);
+        self.canvas.coded.copy_from_slice(target);
+        // Both are worth a try, unless the pixels to leave are few or most of the drawing.
+        if ways.len() > 1 {
+            let limit = 3 * change.changed;
+            if change.changed > area.pixels() / 4 * 3 {
+                ways.pop();
+            } else if fresh_pixels(&ways[0].rgba, area.width(), limit) > limit {
+                ways.remove(0);
+            }
+        }
+        self.wait(area, ways, duration)
+    }
+
+    /// What shows `target` in the area of a change without loss: all the pixels, and only those that
+    /// change when the others can be left.
+    fn ways(&self, change: &Change, source: &[u8], target: &[u8]) -> Vec<Pixels> {
+        let rgba = change.area.crop(source, self.width);
+        let changes = change.blend.then(|| {
+            let mut rgba = rgba.clone();
+            let pixels = change.area.rows(self.width).flat_map(|row| {
+                let old = self.canvas.coded[row.clone()].chunks_exact(4);
+                old.zip(target[row].chunks_exact(4))
+            });
+            for (px, (old, new)) in rgba.chunks_exact_mut(4).zip(pixels) {
                 if old == new {
                     px.fill(0);
                 }
             }
             Pixels { rgba, blend: true }
         });
-        if self.config.lossless {
-            self.canvas.coded.copy_from_slice(target);
-            // Both are worth a try, unless the pixels to leave are few or most of the drawing.
-            let ways = match exact {
-                Some(_) if change.changed > area.pixels() / 4 * 3 => vec![all],
-                Some(exact) if fresh_pixels(&all.rgba, area.width()) > 3 * change.changed => {
-                    vec![exact]
-                }
-                exact => [Some(all), exact].into_iter().flatten().collect(),
-            };
-            return self.wait(area, ways, duration);
-        }
+        let all = Pixels { rgba, blend: false };
+        [Some(all), changes].into_iter().flatten().collect()
+    }
 
-        let (width, height) = (area.width() as u32, area.height() as u32);
-        let mut coded = Pixels {
-            rgba: all.rgba.clone(),
-            blend: change.blend,
-        };
-        if let Some(exact) = &exact {
-            leave_blocks(&mut coded.rgba, &exact.rgba, area.width());
-        }
-        let mut image = Image::encode(width, height, &coded.rgba, &self.config, false)?;
-        // Drawings, and changes of a few pixels, are often smaller without loss.
-        let config = self.config.with_lossless(true);
-        let mut pixels = &coded;
-        for way in [exact.as_ref(), Some(&all)].into_iter().flatten() {
-            if fresh_pixels(&way.rgba, area.width()) < image.len() * 3 / 2 {
-                let lossless = Image::encode(width, height, &way.rgba, &config, false)?;
-                if lossless.len() < image.len() {
-                    image = lossless;
-                    pixels = way;
-                }
+    /// [`add`](Self::add) for lossy animations.
+    fn add_lossy(
+        &mut self,
+        change: &Change,
+        source: &[u8],
+        target: &[u8],
+        duration: u32,
+    ) -> Result<(), Error> {
+        // Drawings, and changes of a few pixels, are often smaller without loss. Tried first when
+        // they should be much smaller.
+        let ways = self.ways(change, source, target);
+        let expected = self.rates.lossy * change.changed as f32;
+        let mut lossless = self.encode_lossless(change.area, &ways, expected * 0.5)?;
+        let small = |image: &Image| (image.len() as f32) < expected * 0.75;
+        let mut lossy = None;
+        if !lossless.as_ref().is_some_and(|(_, image)| small(image)) {
+            let blocks = change.area.whole_blocks(self.width, self.height);
+            let mut pixels = Pixels {
+                rgba: blocks.crop(source, self.width),
+                blend: true,
+            };
+            let leave = |rgba| self.canvas.leave_blocks(rgba, target, blocks, self.width);
+            let area = if change.blend && leave(&mut pixels.rgba) {
+                blocks
+            } else {
+                pixels = Pixels {
+                    rgba: change.area.crop(source, self.width),
+                    blend: false,
+                };
+                change.area
+            };
+            let image = self.encode_lossy(area, &pixels)?;
+            self.rates.lossy = image.len() as f32 / change.changed as f32;
+            if lossless.is_none() {
+                lossless = self.encode_lossless(change.area, &ways, image.len() as f32)?;
             }
+            lossless = lossless.filter(|(_, lossless)| lossless.len() < image.len());
+            lossy = Some((area, pixels, image));
         }
-        if image.lossless {
+        let content = if let Some((way, mut image)) = lossless {
+            let (area, pixels) = (change.area, &ways[way]);
+            if self.config.speed == SpeedPreset::Slow {
+                let config = self.config.with_lossless(true);
+                let (width, height) = (area.width() as u32, area.height() as u32);
+                image = Image::encode(width, height, &pixels.rgba, &config, false)?;
+            }
             self.canvas.draw(area, self.width, pixels, &pixels.rgba);
-        } else {
+            (area, Content::encoded(pixels, image))
+        } else if let Some((area, pixels, image)) = lossy {
             let threads = self.config.threads;
             let decoded = decode_with_threads(&image.data, u64::MAX, threads)
                 .map_err(|_| Error::Unsupported("a frame that cannot be decoded"))?;
             let colours = decoded.to_rgba_with_threads(threads);
-            self.canvas.draw(area, self.width, pixels, &colours);
-        }
+            self.canvas.draw(area, self.width, &pixels, &colours);
+            (area, Content::encoded(&pixels, image))
+        } else {
+            return Ok(());
+        };
         self.frames.push(Frame {
-            area,
+            area: content.0,
             duration,
             dispose: false,
-            content: Content::encoded(pixels, image),
+            content: content.1,
         });
         Ok(())
+    }
+
+    /// Encodes without loss those of `ways` that may take less than `limit` bytes. Gives the
+    /// smallest and its number.
+    fn encode_lossless(
+        &mut self,
+        area: Area,
+        ways: &[Pixels],
+        limit: f32,
+    ) -> Result<Option<(usize, Image)>, Error> {
+        let limit = (limit / self.rates.lossless) as usize;
+        let fresh = |way: &Pixels| fresh_pixels(&way.rgba, area.width(), limit);
+        let mut ways: Vec<_> = ways.iter().map(fresh).zip(ways).enumerate().collect();
+        ways.retain(|(_, (fresh, _))| *fresh < limit);
+        ways.sort_by_key(|(_, (fresh, _))| *fresh);
+        let quick = area.pixels() < SMALL && ways.first().is_some_and(|(_, way)| way.0 < SIMPLE);
+        let (tries, speed) = match self.config.speed {
+            SpeedPreset::Fast => (1, SpeedPreset::Fast),
+            SpeedPreset::Medium if !quick => (1, SpeedPreset::Fast),
+            _ => (2, SpeedPreset::Medium),
+        };
+        let config = self.config.with_lossless(true).with_speed(speed);
+        let mut best: Option<(usize, Image)> = None;
+        for (index, (fresh, way)) in ways.into_iter().take(tries) {
+            let (width, height) = (area.width() as u32, area.height() as u32);
+            let image = Image::encode(width, height, &way.rgba, &config, false)?;
+            self.rates.lossless = image.len() as f32 / fresh.max(1) as f32;
+            if best.as_ref().is_none_or(|(_, b)| image.len() < b.len()) {
+                best = Some((index, image));
+            }
+        }
+        if best.is_none() && self.rates.lossless > DRAWING {
+            // Tries again after a while.
+            self.rates.lossless *= 0.95;
+        }
+        Ok(best)
+    }
+
+    fn encode_lossy(&self, area: Area, pixels: &Pixels) -> Result<Image, Error> {
+        let (width, height) = (area.width() as u32, area.height() as u32);
+        let Config { speed, threads, .. } = self.config;
+        let alpha: Vec<u8> = pixels.rgba.chunks_exact(4).map(|px| px[3]).collect();
+        let alpha = if alpha.iter().all(|&a| a == 255) {
+            None
+        } else if alpha.iter().all(|&a| a == 0 || a == 255) {
+            let mut payload = vec![alpha::VP8L];
+            payload.extend(vp8l::encode_mask(width, height, &alpha)?);
+            Some(payload)
+        } else {
+            Some(alpha::encode(width, height, &alpha, speed, threads)?)
+        };
+        let config = vp8::Config::default()
+            .with_quality(self.config.quality)
+            .with_speed(speed)
+            .with_threads(threads);
+        let visible = fill_hidden(area.width(), &pixels.rgba);
+        Ok(Image {
+            alpha,
+            lossless: false,
+            data: vp8::encode(width, height, &visible, &config)?,
+        })
     }
 
     /// Adds a frame to encode later, without loss.
@@ -639,6 +744,35 @@ impl Canvas {
             .map(|sum| sum.powi(2) / 16.0)
             .sum();
         (excess, steady / limit)
+    }
+
+    /// Makes the blocks of a frame that do not change to `target` transparent, and its translucent
+    /// pixels that do not. Whole blocks take more bits than the pixels that change, but their mask
+    /// fewer. `area` is made of whole blocks. Gives whether there are blocks to leave.
+    fn leave_blocks(&self, rgba: &mut [u8], target: &[u8], area: Area, width: usize) -> bool {
+        let mut any = false;
+        let line = area.width() * 4;
+        let rows: Vec<_> = area.rows(width).collect();
+        for (band, rows) in rgba.chunks_mut(line * BLOCK).zip(rows.chunks(BLOCK)) {
+            for x in (0..line).step_by(BLOCK * 4) {
+                let columns = x..(x + BLOCK * 4).min(line);
+                let old = |row: &Range<usize>| &self.coded[row.clone()][columns.clone()];
+                let new = |row: &Range<usize>| &target[row.clone()][columns.clone()];
+                let left = rows.iter().all(|row| old(row) == new(row));
+                any |= left;
+                for (out, row) in band.chunks_exact_mut(line).zip(rows) {
+                    let pixels = old(row).chunks_exact(4).zip(new(row).chunks_exact(4));
+                    let out = out[columns.clone()].chunks_exact_mut(4);
+                    for (px, (old, new)) in out.zip(pixels) {
+                        // Translucent pixels must not be blended with themselves.
+                        if left || px[3] != 255 && old == new {
+                            px[3] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        any
     }
 
     /// Shows a frame, whose decoded pixels are `colours` with the alpha of `way`.
