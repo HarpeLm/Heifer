@@ -3,7 +3,6 @@
 
 use heifer_webp_dec::vp8::tables::BlockMode;
 
-use super::convert::same_shown;
 use super::quant::Lanes;
 
 /// The pixels around the blocks of a macroblock plane, or of both chroma planes: 16 luma blocks,
@@ -62,8 +61,7 @@ impl<const N: usize> Neighbours<N> {
         out
     }
 
-    /// `source` minus the prediction of `mode`, as little as needed for luma that looks the same,
-    /// transposed as [`fdct`](super::quant::fdct) wants
+    /// `source` minus the prediction of `mode`, transposed as [`fdct`](super::quant::fdct) wants
     /// it, like `source`.
     #[inline(always)]
     pub fn residual(&self, source: &Lanes<N>, mode: BlockMode) -> Lanes<N> {
@@ -85,8 +83,7 @@ impl<const N: usize> Neighbours<N> {
             }
         }
         for (v, s) in out.as_flattened_mut().iter_mut().zip(source.as_flattened()) {
-            let (low, high) = if N == 16 { same_shown(*s) } else { (*s, *s) };
-            *v = (low - *v).max(0) + (high - *v).min(0);
+            *v = s - *v;
         }
         out
     }
@@ -137,9 +134,7 @@ mod tests {
                 luma16(&mut predicted, POS, STRIDE, mode, above, left);
                 for (i, &src) in source[0].iter().enumerate() {
                     let (x, y) = (i % 16, i / 16);
-                    let shown = i16::from(predicted[POS + y * STRIDE + x]);
-                    let (low, high) = same_shown(i16::from(src));
-                    let want = shown.clamp(low, high) - shown;
+                    let want = i16::from(src) - i16::from(predicted[POS + y * STRIDE + x]);
                     let got = luma[x % 4 * 4 + y % 4][y / 4 * 4 + x / 4];
                     assert_eq!(got, want, "luma {mode:?} at {x},{y}");
                 }
