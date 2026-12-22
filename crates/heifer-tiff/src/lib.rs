@@ -1,9 +1,12 @@
 //! Pure-Rust TIFF decoder and encoder for heifer.
 //!
-//! The decoder reads classic TIFF 6.0 and BigTIFF: uncompressed, PackBits, LZW and Deflate strips
-//! and tiles, horizontal prediction, 1/2/4/8/16-bit grayscale and palette images, 8/16-bit RGB,
-//! RGBA, CMYK and 4:4:4 YCbCr. The encoder writes classic TIFF in little- or big-endian byte
-//! order with uncompressed, PackBits, LZW or Deflate strips.
+//! The decoder reads classic TIFF 6.0 and BigTIFF, in strips and tiles: uncompressed, PackBits,
+//! LZW, Deflate, CCITT fax and JPEG data, integer samples of 1 to 64 bits and floating-point ones,
+//! as gray, palette, RGB, CMYK or YCbCr. The encoder writes classic TIFF with uncompressed,
+//! PackBits, LZW or Deflate strips of gray, RGB or RGBA samples.
+//!
+//! [`decode`] and [`decode_rgba8`] give RGBA images; [`decode_samples`] keeps the channels and the
+//! sample type of the file.
 //!
 //! All code is safe Rust (`#![forbid(unsafe_code)]`), malformed files return an [`Error`], and
 //! decoded images use [`heifer_core::Image`].
@@ -12,32 +15,42 @@
 
 mod compression;
 mod decode;
+mod deflate;
 mod encode;
 mod error;
+mod fax;
 mod ifd;
+mod jpeg;
+mod lzw;
+mod parallel;
+mod samples;
 mod tags;
 mod writer;
 
-pub use encode::{ByteOrder, EncodeOptions, encode, encode_pages};
+pub use encode::{ByteOrder, EncodeOptions, encode, encode_pages, encode_samples};
 pub use error::Error;
 pub use heifer_core::{Image, Sample};
+pub use samples::{SampleData, Samples};
 pub use tags::{Compression, Orientation, Photometric};
 
-/// Limits applied before pixel buffers are allocated.
+/// Limits of the decoding functions, applied before pixel buffers are allocated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Maximum number of pixels in a page.
     pub max_pixels: u64,
     /// Maximum memory used by the decoded image and its intermediate planes, in bytes.
     pub max_alloc: u64,
+    /// Threads to use at most; 0 uses every core. The pixels do not depend on it.
+    pub max_threads: usize,
 }
 
 impl Options {
-    /// Default limits: 268 million pixels and 2 GiB of working memory.
+    /// Default limits: 268 million pixels and 2 GiB of working memory, on every core.
     pub const fn new() -> Self {
         Self {
             max_pixels: 1 << 28,
             max_alloc: 2 * 1024 * 1024 * 1024,
+            max_threads: 0,
         }
     }
 }
@@ -55,9 +68,12 @@ pub struct ImageInfo {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// Bit depth of the decoded samples (8 or 16 for RGB/CMYK, the coded depth for grayscale).
+    /// Bit depth of the image [`decode`] gives: the depth of the file, but 8 for a palette and 16
+    /// for floating-point samples and integers of more than 16 bits.
     pub bit_depth: u8,
-    /// Samples per pixel, including any alpha sample.
+    /// Whether the samples are floating-point ones: [`decode_samples`] keeps their range.
+    pub is_float: bool,
+    /// Samples per pixel, including alpha and any other extra sample.
     pub samples_per_pixel: u8,
     /// Whether the page has an alpha sample.
     pub has_alpha: bool,
@@ -86,8 +102,9 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
         width: layout.width,
         height: layout.height,
         bit_depth: layout.output_bits,
-        samples_per_pixel: layout.spp,
-        has_alpha: layout.has_alpha,
+        is_float: layout.float,
+        samples_per_pixel: layout.samples_per_pixel,
+        has_alpha: layout.alpha.is_some(),
         photometric: layout.photometric,
         compression: layout.compression,
         orientation: layout.orientation,
@@ -95,7 +112,35 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
     })
 }
 
-/// Decodes the first page to 16-bit RGBA samples, preserving 8-bit data as 8-bit depth.
+/// Metadata blobs of a TIFF file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// ICC profile of the pixels. The decoding functions do not apply it: without a colour
+    /// conversion, a photo in a wide space such as Display P3 looks dull.
+    pub icc: Option<Vec<u8>>,
+    /// XMP packet.
+    pub xmp: Option<Vec<u8>>,
+}
+
+/// Reads the colour profile and the XMP packet of the first page.
+pub fn read_metadata(data: &[u8]) -> Result<Metadata, Error> {
+    let tiff = ifd::Tiff::parse(data)?;
+    let page = tiff.ifd(tiff.first_ifd)?;
+    let blob = |tag| {
+        let entry = page.entry(tag);
+        entry
+            .map(|entry| entry.bytes(data).map(<[u8]>::to_vec))
+            .transpose()
+    };
+    Ok(Metadata {
+        icc: blob(tags::tag::ICC_PROFILE)?,
+        xmp: blob(tags::tag::XMP)?,
+    })
+}
+
+/// Decodes the first page to RGBA samples at the depth of the file, or at 16 bits if it has more.
+/// Alpha is straight: colours that the file stores multiplied by it are divided.
 pub fn decode(data: &[u8]) -> Result<Image, Error> {
     decode::decode(data, &Options::default())
 }
@@ -112,7 +157,17 @@ pub fn decode_rgba8(data: &[u8]) -> Result<Image<u8>, Error> {
 
 /// Like [`decode_rgba8`], with explicit limits.
 pub fn decode_rgba8_with_options(data: &[u8], options: &Options) -> Result<Image<u8>, Error> {
-    Ok(to_rgba8(decode::decode(data, options)?))
+    decode::decode(data, options)
+}
+
+/// Decodes the first page to the channels and the sample type of the file.
+pub fn decode_samples(data: &[u8]) -> Result<Samples, Error> {
+    decode_samples_with_options(data, &Options::default())
+}
+
+/// Like [`decode_samples`], with explicit limits.
+pub fn decode_samples_with_options(data: &[u8], options: &Options) -> Result<Samples, Error> {
+    decode::decode_samples(data, options)
 }
 
 /// The number of pages (IFDs) in the file.
@@ -142,14 +197,6 @@ pub fn decode_all(data: &[u8]) -> Result<Vec<Image>, Error> {
 /// Like [`decode_all`], with explicit limits shared by the decoded pages.
 pub fn decode_all_with_options(data: &[u8], options: &Options) -> Result<Vec<Image>, Error> {
     decode::decode_all(data, options)
-}
-
-fn to_rgba8(image: Image) -> Image<u8> {
-    let width = image.width;
-    let height = image.height;
-    let has_alpha = image.has_alpha;
-    let data = image.to_rgba8();
-    Image::new(width, height, 8, has_alpha, data)
 }
 
 /// Applies a TIFF [`Orientation`] to a decoded image, returning the displayed image.
