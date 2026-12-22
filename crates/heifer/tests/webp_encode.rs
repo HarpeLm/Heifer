@@ -137,6 +137,39 @@ fn stills() {
     assert_eq!(size(100), size(255), "the quality is capped");
 }
 
+/// Red lines on black, which 4:2:0 blurs: stills and animations are nearer with sharp YUV.
+#[test]
+fn sharp_yuv_keeps_vivid_edges() {
+    let mut image = Image::filled(64, 64, 8, [0, 0, 0, 255]);
+    let mut noise = 1u32;
+    for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+        // Without noise, the animation would be smaller lossless, and so exact.
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        px[..3].fill((noise >> 26) as u16);
+        if (i % 64 + i / 64) % 5 == 0 {
+            px[0] = 255;
+        }
+    }
+    let error = |file: &[u8]| -> u64 {
+        let decoded = heifer::decode(file).unwrap();
+        let pairs = decoded.data.iter().zip(&image.data);
+        pairs.map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum()
+    };
+    let plain = LOSSY.with_quality(75);
+    let sharp = plain.with_sharp_yuv(true);
+    let still = |options| error(&heifer::encode(&image, options).unwrap());
+    let animation = |options| {
+        let frames = std::slice::from_ref(&image);
+        error(&heifer::encode_sequence(frames, &[1.0], options).unwrap())
+    };
+    for (plain, sharp) in [
+        (still(&plain), still(&sharp)),
+        (animation(&plain), animation(&sharp)),
+    ] {
+        assert!(sharp * 10 < plain * 9, "{sharp} {plain}");
+    }
+}
+
 /// An image that says it is opaque may hold any alpha.
 #[test]
 fn unused_alpha_is_not_written() {
