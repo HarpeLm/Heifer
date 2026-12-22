@@ -22,6 +22,7 @@ mod fax;
 mod ifd;
 mod jpeg;
 mod lzw;
+mod metadata;
 mod parallel;
 mod samples;
 mod tags;
@@ -30,6 +31,7 @@ mod writer;
 pub use encode::{ByteOrder, EncodeOptions, encode, encode_pages, encode_samples};
 pub use error::Error;
 pub use heifer_core::{Image, Sample};
+pub use metadata::{Metadata, Resolution, ResolutionUnit};
 pub use samples::{SampleData, Samples};
 pub use tags::{Compression, Orientation, Photometric};
 
@@ -112,31 +114,17 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
     })
 }
 
-/// Metadata blobs of a TIFF file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Metadata {
-    /// ICC profile of the pixels. The decoding functions do not apply it: without a colour
-    /// conversion, a photo in a wide space such as Display P3 looks dull.
-    pub icc: Option<Vec<u8>>,
-    /// XMP packet.
-    pub xmp: Option<Vec<u8>>,
-}
-
-/// Reads the colour profile and the XMP packet of the first page.
+/// Reads the metadata of the first page: colour profile, XMP, EXIF, orientation, resolution and
+/// texts.
 pub fn read_metadata(data: &[u8]) -> Result<Metadata, Error> {
     let tiff = ifd::Tiff::parse(data)?;
-    let page = tiff.ifd(tiff.first_ifd)?;
-    let blob = |tag| {
-        let entry = page.entry(tag);
-        entry
-            .map(|entry| entry.bytes(data).map(<[u8]>::to_vec))
-            .transpose()
-    };
-    Ok(Metadata {
-        icc: blob(tags::tag::ICC_PROFILE)?,
-        xmp: blob(tags::tag::XMP)?,
-    })
+    metadata::read(&tiff, &tiff.ifd(tiff.first_ifd)?)
+}
+
+/// Like [`read_metadata`], for one page, counting from zero.
+pub fn read_page_metadata(data: &[u8], page: usize) -> Result<Metadata, Error> {
+    let tiff = ifd::Tiff::parse(data)?;
+    metadata::read(&tiff, &tiff.page(page)?)
 }
 
 /// Decodes the first page to RGBA samples at the depth of the file, or at 16 bits if it has more.
