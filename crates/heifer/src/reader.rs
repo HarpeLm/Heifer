@@ -7,8 +7,8 @@
 //! and decoded by the same code as [`decode_with_options`](crate::decode_with_options), so the
 //! output is identical.
 
-// Without the `webp` feature, some functions do not look at the start of `reader` themselves.
-#![cfg_attr(not(feature = "webp"), allow(unused_mut))]
+// Without one of these features, some functions do not look at the start of `reader` themselves.
+#![cfg_attr(not(all(feature = "webp", feature = "tiff")), allow(unused_mut))]
 
 use crate::control::ControlExt as _;
 use std::collections::{HashMap, HashSet};
@@ -18,10 +18,14 @@ use heifer_isobmff::boxes::{ConstructionMethod, Extent, ItemReference, Property}
 use heifer_isobmff::track::Track;
 use heifer_isobmff::{HeifFile, ItemId};
 
+#[cfg(feature = "tiff")]
+use crate::tiff;
+#[cfg(feature = "webp")]
+use crate::webp;
 use crate::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, DecodeControl, Error, GainMap, HdrImage, Image, ImageInfo,
     MAX_DEPTH, Metadata, Options, PreviewOptions, Region, Sample, SequenceInfo, decode_region_item,
-    decode_srgb_item_controlled, grid_region_plan,
+    decode_srgb_item_controlled, format, grid_region_plan,
     hdr::{decode_hdr_from_file, read_gain_map_from_file, tmap_item_ids},
     heif::{AV1_HEAD, OutputColor, decode_item_to, matrix_is_in_av1_data},
     metadata::item_metadata,
@@ -30,7 +34,6 @@ use crate::{
         TrackConfig, TrackDecoder, alpha_track, decode_sample_frame, frame_image, main_track,
         new_sequence_decoder,
     },
-    webp,
 };
 
 /// Largest `meta` box accepted, which is read whole: real files keep it far below.
@@ -79,7 +82,7 @@ impl From<Error> for ReadError {
     }
 }
 
-/// Decodes the primary image of a HEIF file, or a WebP file.
+/// Decodes the primary image of a HEIF file, a WebP file, or the first page of a TIFF file.
 fn decode_primary<R: Read + Seek, S: Sample>(
     mut reader: R,
     options: &Options,
@@ -92,6 +95,10 @@ fn decode_primary<R: Read + Seek, S: Sample>(
     #[cfg(feature = "webp")]
     if let Some(bytes) = webp::read(&mut reader)? {
         return Ok(webp::decode(&bytes, options, color)?);
+    }
+    #[cfg(feature = "tiff")]
+    if let Some(bytes) = tiff::read(&mut reader)? {
+        return Ok(tiff::decode(&bytes, options, color)?);
     }
     let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
     let file = loaded.file()?;
@@ -326,6 +333,10 @@ fn decode_preview<R: Read + Seek>(
     if let Some(bytes) = webp::read(&mut reader)? {
         return Ok(webp::decode_preview(&bytes, options)?);
     }
+    #[cfg(feature = "tiff")]
+    if let Some(bytes) = tiff::read(&mut reader)? {
+        return Ok(tiff::decode_preview(&bytes, options)?);
+    }
     let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
     let file = loaded.file()?;
     let id = file.primary_id;
@@ -391,6 +402,10 @@ pub fn read_metadata_reader<R: Read + Seek>(mut reader: R) -> Result<Metadata, R
     #[cfg(feature = "webp")]
     if let Some(bytes) = webp::read(&mut reader)? {
         return Ok(webp::read_metadata(&bytes)?);
+    }
+    #[cfg(feature = "tiff")]
+    if let Some(bytes) = tiff::read(&mut reader)? {
+        return Ok(tiff::read_metadata(&bytes)?);
     }
     let loaded = Loaded::read(reader, Need::Metadata)?;
     let file = loaded.file()?;
@@ -516,7 +531,11 @@ pub fn read_sequence_reader<R: Read + Seek>(
     if let Some(bytes) = webp::read(&mut reader)? {
         return Ok(webp::read_sequence(&bytes)?);
     }
-    webp::refuse(&webp::peek(&mut reader)?)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(&format::peek(&mut reader)?) {
+        return Ok(None);
+    }
+    format::refuse(&format::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, true)?;
     Ok(crate::sequence::read_sequence(&head)?)
@@ -760,7 +779,7 @@ fn open_track_reader<R: Read + Seek>(
     if let Some(c) = &control {
         c.check()?;
     }
-    webp::refuse(&webp::peek(&mut reader)?)?;
+    format::refuse(&format::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, true)?;
     let track = main_track(&head)?.ok_or_else(no_sequence)?;
@@ -913,7 +932,11 @@ fn read_info_reader_inner<R: Read + Seek>(
     if !require_primary && let Some(bytes) = webp::read(&mut reader)? {
         return Ok(webp::read_info(&bytes)?);
     }
-    webp::refuse(&webp::peek(&mut reader)?)?;
+    #[cfg(feature = "tiff")]
+    if !require_primary && let Some(bytes) = tiff::read(&mut reader)? {
+        return Ok(tiff::read_info(&bytes)?);
+    }
+    format::refuse(&format::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, !require_primary)?;
     let plan = match HeifFile::parse(&head) {
@@ -1033,7 +1056,7 @@ impl Loaded {
         if let Some(c) = control {
             c.check()?;
         }
-        webp::refuse(&webp::peek(&mut reader)?)?;
+        format::refuse(&format::peek(&mut reader)?)?;
         let end = reader.seek(SeekFrom::End(0))?;
         let head = top_level_boxes(&mut reader, end, false)?;
 
