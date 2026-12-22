@@ -1147,14 +1147,20 @@ impl Component {
         let across = self.stride / 8;
         for (index, coefficients) in std::mem::take(&mut self.coefficients).iter().enumerate() {
             let mut block = [[[0; 2]; 8]; 8];
-            let mut last = 0;
             let values = block.as_flattened_mut();
-            for (index, (&value, factor)) in coefficients.iter().zip(factors).enumerate() {
-                if value != 0 {
-                    let scaled = value.wrapping_mul(factor as i16);
-                    values[usize::from(ZIGZAG[index] & 63)] = scaled.to_le_bytes();
-                    last = index;
-                }
+            // A bit for each coefficient that is not 0: most of them are.
+            let mut present = 0u64;
+            for (index, values) in coefficients.as_chunks::<8>().0.iter().enumerate() {
+                let flags = values.map(|value| u8::from(value != 0));
+                let packed = u64::from_le_bytes(flags).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+                present |= packed << (8 * index);
+            }
+            let last = 63 - (present | 1).leading_zeros() as usize;
+            while present != 0 {
+                let index = present.trailing_zeros() as usize & 63;
+                let scaled = coefficients[index].wrapping_mul(factors[index] as i16);
+                values[usize::from(ZIGZAG[index] & 63)] = scaled.to_le_bytes();
+                present &= present - 1;
             }
             self.write_block(&block, last, index % across, index / across);
         }
