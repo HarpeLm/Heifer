@@ -18,8 +18,8 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
     DecodeControl, Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample,
-    check_size, coded_item_depth, decode_item_controlled, decode_plain_tile,
-    fusable_grid_transforms, is_plain_coded_image, item_info, to_srgb_with_options, webp,
+    check_size, coded_item_depth, decode_item_controlled, decode_plain_tile, format,
+    fusable_grid_transforms, is_plain_coded_image, item_info, to_srgb_with_options,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -121,10 +121,14 @@ fn decode_preview(
         c.check()?;
     }
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
-        return webp::decode_preview(bytes, options);
+    if format::is_webp(bytes) {
+        return crate::webp::decode_preview(bytes, options);
     }
-    let file = webp::heif(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return crate::tiff::decode_preview(bytes, options);
+    }
+    let file = format::heif(bytes)?;
     decode_preview_from_file_controlled(&file, file.primary_id, options, control)
 }
 
