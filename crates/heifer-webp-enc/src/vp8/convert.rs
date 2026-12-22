@@ -107,7 +107,8 @@ impl Planes {
 }
 
 /// See [`Planes::coverage`]: the error over white and over black goes with the square of alpha. Only
-/// with alpha itself for the most opaque macroblock: a faint picture is looked at for what it shows.
+/// with its square root for the most opaque macroblock: a faint picture is looked at for what it
+/// shows, and its alpha and headers take their bytes whatever the colours do.
 fn coverage(width: usize, rgba: &[u8], threads: usize) -> Vec<f32> {
     let mb_w = width.div_ceil(16);
     let mut out = vec![0f32; mb_w * rgba.len().div_ceil(width * 4 * 16)];
@@ -132,7 +133,7 @@ fn coverage(width: usize, rgba: &[u8], threads: usize) -> Vec<f32> {
     });
     let most = out.iter().copied().fold(0.0, f32::max);
     if most > 0.0 {
-        out.iter_mut().for_each(|c| *c /= most.sqrt());
+        out.iter_mut().for_each(|c| *c /= most.powf(0.75));
     }
     out
 }
