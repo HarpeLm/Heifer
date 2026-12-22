@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
         if seq.frames.len() > 1 {
             let _ = heifer::decode_sequence_frame_with_options(data, 1, &options);
             // A WebP frame (track 0) needs all those before it, and 400 KB hold 6,000 of them:
-            // the last one took 6 s.
+            // the last one took 12 s.
             let end = if seq.track_id == 0 { 16 } else { usize::MAX };
             let last = end.min(seq.frames.len() - 1);
             let _ = heifer::decode_sequence_frame_with_options(data, last, &options);
