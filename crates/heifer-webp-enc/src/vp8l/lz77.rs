@@ -201,7 +201,8 @@ const fn mix(a: u32, b: u32) -> u32 {
 }
 
 impl Chains {
-    pub(super) fn new(px: &[u32]) -> Self {
+    /// `with_short` is whether to link the places with the same two pixels: [`greedy`] does without.
+    pub(super) fn new(px: &[u32], with_short: bool) -> Self {
         let mut run_end = 0;
         let short = (0..px.len()).map(|i| {
             let (p, q) = (px[i], px.get(i + 1).copied().unwrap_or(0));
@@ -216,7 +217,11 @@ impl Chains {
             };
             mix(p, key)
         });
-        let short = link(short, px.len());
+        let short = if with_short {
+            link(short, px.len())
+        } else {
+            Vec::new()
+        };
         // Hashes of 2, 4, then 8 pixels, each from two of half the length.
         let mut hashes = px.to_vec();
         for half in [1, 2, 4] {
@@ -243,27 +248,30 @@ fn common(px: &[u32], a: usize, b: usize, limit: usize) -> usize {
 const GREEDY_MIN: usize = 6;
 
 /// A quick parse: the longest copy among the pixel to the left, the one above and the last place
-/// that began alike, which must be at least `far_min` long.
+/// that began alike, which must be at least `far_min` long. With `diagonals`, also the pixels next to
+/// the one above.
 pub(super) fn greedy(
     px: &[u32],
     width: usize,
     chains: Option<&Chains>,
     far_min: usize,
+    diagonals: bool,
 ) -> Vec<Token> {
     let near = Near::new(width);
-    let (left, up) = (near.code_of(1), near.code_of(width));
-    let mut tokens = Vec::with_capacity(px.len() / 2);
+    let around = [1, width, width + 1, width.max(2) - 1].map(|d| (d, near.code_of(d)));
+    let around = &around[..if diagonals { 4 } else { 2 }];
+    // Growing would copy it, at the time when the most memory is in use.
+    let mut tokens = Vec::with_capacity(px.len());
     let mut i = 0;
     while i < px.len() {
         let limit = (px.len() - i).min(MAX_LENGTH);
         let mut best = (0, 0);
-        if i > 0 && px[i] == px[i - 1] {
-            best = (common(px, i - 1, i, limit), left);
-        }
-        if i >= width && px[i] == px[i - width] {
-            let length = common(px, i - width, i, limit);
-            if length > best.0 {
-                best = (length, up);
+        for &(distance, code) in around {
+            if i >= distance && px[i] == px[i - distance] {
+                let length = common(px, i - distance, i, limit);
+                if length > best.0 {
+                    best = (length, code);
+                }
             }
         }
         if let Some(chains) = chains
@@ -349,7 +357,12 @@ pub(super) fn optimal(
             px, width, hits, chains, groups, &near, &prices, search, range,
         )
     });
-    bands.concat()
+    let mut tokens = Vec::with_capacity(bands.iter().map(Vec::len).sum());
+    // Frees each band once copied.
+    for band in bands {
+        tokens.extend(band);
+    }
+    tokens
 }
 
 #[inline]
@@ -393,20 +406,6 @@ fn parse_band(
         let at = i - base;
         let after = to_go[at + 1];
 
-        let hit = hits.get(i).copied().unwrap_or(MISS);
-        let [b, g, r, a] = p.to_le_bytes();
-        let mut best = u32::from(costs[usize::from(g)])
-            + u32::from(costs[layout.red() + usize::from(r)])
-            + u32::from(costs[layout.blue() + usize::from(b)])
-            + u32::from(costs[layout.alpha() + usize::from(a)]);
-        if hit != MISS {
-            let cost = u32::from(costs[Layout::CACHE + usize::from(hit)]);
-            if cost < best {
-                best = cost;
-                choice[at] = Token::cached(hit);
-            }
-        }
-
         // Nearby copies: the longest for each distance symbol.
         let mut tops = [0u16; NEAR_ENDS.len()];
         let mut longest = 0;
@@ -424,6 +423,39 @@ fn parse_band(
             longest = longest.max(*top);
             first = end;
         }
+        // Inside a long nearby copy, one pixel more of it is hard to beat.
+        let next = choice.get(at + 1).copied().unwrap_or(Token::LITERAL);
+        let more = (usize::from(next.length) + 1).min(MAX_LENGTH);
+        if more > 4 * search.nice
+            && usize::from(longest) <= more
+            && runs
+                .get((next.code as usize).wrapping_sub(1))
+                .is_some_and(|&run| usize::from(run) == more)
+        {
+            let (symbol, extra, _) = prefix(more as u32);
+            let cost = distance_cost(costs, layout, next.code) + u32::from(costs[256 + symbol]);
+            to_go[at] = to_go[at + more].wrapping_add(cost + extra * 256);
+            choice[at] = Token {
+                length: more as u16,
+                code: next.code,
+            };
+            far = (0, 0);
+            continue;
+        }
+        let hit = hits.get(i).copied().unwrap_or(MISS);
+        let [b, g, r, a] = p.to_le_bytes();
+        let mut best = u32::from(costs[usize::from(g)])
+            + u32::from(costs[layout.red() + usize::from(r)])
+            + u32::from(costs[layout.blue() + usize::from(b)])
+            + u32::from(costs[layout.alpha() + usize::from(a)]);
+        if hit != MISS {
+            let cost = u32::from(costs[Layout::CACHE + usize::from(hit)]);
+            if cost < best {
+                best = cost;
+                choice[at] = Token::cached(hit);
+            }
+        }
+
         let limit = (n - at).min(MAX_LENGTH);
         // Tries the copies of up to `length` pixels but more than `done`.
         let mut consider = |code: u32, price: u32, length: usize, done: usize| {

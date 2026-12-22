@@ -18,6 +18,7 @@ use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
 use lz77::{Chains, Search, Token};
 use std::borrow::Cow;
+use std::sync::Mutex;
 use transform::{Cross, SKIP, TileMap};
 
 /// Largest width and height of an image.
@@ -148,8 +149,17 @@ struct Settings {
 /// `Coding::far_min` without and with a predictor.
 const FAR_MIN: (usize, usize) = (8, 12);
 
-/// The mode that predicts the pixel to the left.
-const SMOOTH: u8 = 1;
+/// The mode that stands for a mode in each tile when the transforms are ranked: the pixel to the
+/// left or above.
+const SELECT: u8 = 11;
+
+/// The pixel to the left, and that plus the one above minus the one between them.
+const LEFT: u8 = 1;
+const GRADIENT: u8 = 12;
+
+/// Modes worth having everywhere: they keep what the channels and the rows of a smooth image have in
+/// common.
+const SINGLE_MODES: [u8; 2] = [LEFT, GRADIENT];
 
 const ALL_MODES: [u8; transform::MODES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
@@ -169,11 +179,12 @@ impl Settings {
                 passes: 0,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
+                diagonals: false,
                 search: Search {
-                    near: 0,
-                    depth: 0,
+                    near: 4,
+                    depth: 1,
                     long_depth: 1,
-                    nice: 0,
+                    nice: 64,
                 },
                 groups: Some((
                     (4, 4),
@@ -184,6 +195,15 @@ impl Settings {
                 )),
             },
         }
+    }
+
+    /// With one good parse, which gains little on photos but much on everything else.
+    fn fast_graphic(family: Family, pixels: usize) -> Self {
+        let mut settings = Self::fast(family, pixels);
+        settings.modes = &ALL_MODES;
+        settings.coding.passes = 1;
+        settings.coding.search.long_depth = 4;
+        settings
     }
 
     /// One pass with everything in moderation.
@@ -201,6 +221,7 @@ impl Settings {
                 passes: 1,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
+                diagonals: false,
                 search: Search {
                     near: 12,
                     depth: if predicted { 2 } else { 8 },
@@ -218,13 +239,28 @@ impl Settings {
         }
     }
 
-    /// The same simple prediction everywhere, which keeps what the channels and the rows of a smooth
-    /// image have in common.
-    fn keep_one_mode(&mut self) {
-        self.modes = &[SMOOTH];
+    /// For [`SIMPLE`] images: few codes, but good ones.
+    fn medium_simple(family: Family, pixels: usize) -> Self {
+        let mut settings = Self::medium(family, pixels);
+        settings.coding.passes = 2;
+        settings.coding.fresh = 1;
+        settings.group_tiles((5, 6));
+        settings
+    }
+
+    fn group_tiles(&mut self, sizes: (u32, u32)) {
+        if let Some((old, _)) = &mut self.coding.groups {
+            *old = sizes;
+        }
+    }
+
+    /// Predicts with one of [`SINGLE_MODES`] everywhere.
+    fn keep_one_mode(&mut self, mode: u8) {
+        self.modes = if mode == LEFT { &[LEFT] } else { &[GRADIENT] };
         self.predictor_bits = 9;
         self.cross_bits = None;
         self.rounds = 1;
+        self.coding.diagonals = mode == GRADIENT;
     }
 
     /// Several parses, with small tiles.
@@ -268,6 +304,7 @@ impl Settings {
                 } else {
                     FAR_MIN.0
                 },
+                diagonals: false,
                 search: Search {
                     near: if family.predictor { 12 } else { 120 },
                     depth: if family.predictor { 16 } else { 64 },
@@ -297,46 +334,78 @@ fn encode_stream(
 ) {
     let colours = transform::palette(&px);
     let colours = colours.as_deref();
-    let encode = |family, settings: &Settings, workers| {
+    let encode = |px, family, settings: &Settings, workers| {
         let settings = Settings { exact, ..*settings };
-        encode_with(&px, width, colours, family, &settings, workers)
+        encode_with(px, width, colours, family, &settings, workers)
     };
     // Large images are judged on bands of rows.
-    let families = match speed {
-        SpeedPreset::Slow | SpeedPreset::Thorough => rank_families(&px, width, colours),
-        SpeedPreset::Fast | SpeedPreset::Medium => {
-            rank_families(&ranked_rows(&px, width), width, colours)
-        }
+    let judged = match speed {
+        SpeedPreset::Slow | SpeedPreset::Thorough => Cow::Borrowed(&px[..]),
+        SpeedPreset::Fast | SpeedPreset::Medium => ranked_rows(&px, width),
     };
+    let families = rank_families(&judged, width, colours);
     let best = families[0];
+    let density = best.cost / judged.len() as f32;
+    drop(judged);
+    let simple = density < SIMPLE;
     let settings = match speed {
-        SpeedPreset::Fast => Some(Settings::fast as fn(Family, usize) -> Settings),
+        SpeedPreset::Fast if best.family.palette || px.len() <= SMALL || density < GRAPHIC => {
+            Some(Settings::fast_graphic as fn(Family, usize) -> Settings)
+        }
+        SpeedPreset::Fast => Some(Settings::fast as _),
+        SpeedPreset::Medium if simple => Some(Settings::medium_simple as _),
         SpeedPreset::Medium => Some(Settings::medium as _),
         SpeedPreset::Thorough => Some(Settings::thorough as _),
         SpeedPreset::Slow => None,
     };
     if let Some(settings) = settings {
         // The estimates are off by more than they differ, and small images take little time: these
-        // try the best transforms of each kind.
+        // try the best transforms of each kind. So do simple ones, with fewer kinds.
         let mut trials = vec![best];
-        if speed != SpeedPreset::Fast && px.len() <= SMALL {
-            let kind = |c: &Candidate| (c.family.predictor, c.mode == SMOOTH);
+        if speed != SpeedPreset::Fast && (simple || px.len() <= SMALL) {
+            let ratio = if simple { RATIO } else { SMALL_RATIO };
+            let single = |c: &Candidate| !simple && SINGLE_MODES.contains(&c.mode);
+            let kind = |c: &Candidate| (c.family.predictor, single(c));
             for c in &families {
-                if c.cost < best.cost * SMALL_RATIO && trials.iter().all(|t| kind(t) != kind(c)) {
+                if c.cost < best.cost * ratio && trials.iter().all(|t| kind(t) != kind(c)) {
                     trials.push(*c);
                 }
             }
         }
-        let together = workers.min(trials.len());
-        let results = threads::map(trials.len(), together, |i| {
-            let mut settings = settings(trials[i].family, px.len());
-            if trials[i].mode == SMOOTH {
-                settings.keep_one_mode();
+        let packed = colours.is_some_and(|c| transform::bundling(c.len()) > 0);
+        let together = together(workers, px.len()).min(trials.len());
+        let pixels = px.len();
+        let settings = |Candidate { family, mode, .. }: Candidate| {
+            let mut settings = settings(family, pixels);
+            if simple && packed && family.palette && speed != SpeedPreset::Fast {
+                // Several pixels in one: the same area takes smaller tiles.
+                settings.group_tiles((2, 2));
             }
-            encode(trials[i].family, &settings, workers.div_ceil(together))
+            if family.predictor && density < SMOOTH {
+                // The residuals of ramps repeat, but not all from the same place.
+                settings.coding.search.long_depth = 32;
+            }
+            if SINGLE_MODES.contains(&mode) {
+                settings.keep_one_mode(mode);
+            }
+            settings
+        };
+        if trials.len() == 1 {
+            // Without a copy of the pixels.
+            w.append(&encode(px.into(), best.family, &settings(best), workers));
+            return;
+        }
+        let result = smallest(trials.len(), together, |i| {
+            let settings = settings(trials[i]);
+            encode(
+                (&px).into(),
+                trials[i].family,
+                &settings,
+                workers.div_ceil(together),
+            )
         });
-        if let Some(smallest) = results.iter().min_by_key(|r| r.bits()) {
-            w.append(smallest);
+        if let Some((_, smallest)) = result {
+            w.append(&smallest);
         }
         return;
     }
@@ -347,10 +416,20 @@ fn encode_stream(
             break;
         }
         let mut settings = Settings::medium(family, px.len());
-        if mode == SMOOTH {
-            settings.keep_one_mode();
+        if SINGLE_MODES.contains(&mode) {
+            settings.keep_one_mode(mode);
+            for subtract_green in [false, true] {
+                trials.push((
+                    Family {
+                        subtract_green,
+                        ..family
+                    },
+                    settings,
+                ));
+            }
+            continue;
         }
-        if !family.predictor || mode == SMOOTH {
+        if !family.predictor {
             trials.push((family, settings));
             continue;
         }
@@ -359,16 +438,21 @@ fn encode_stream(
             trials.push((family, settings));
         }
     }
-    // Each trial takes several times the memory of the image.
-    let together = workers.min(TRIAL_PIXELS / px.len()).max(1);
-    let results = threads::map(trials.len(), together, |i| {
-        encode(trials[i].0, &trials[i].1, workers.div_ceil(together))
+    let together = together(workers, px.len());
+    let result = smallest(trials.len(), together, |i| {
+        encode(
+            (&px).into(),
+            trials[i].0,
+            &trials[i].1,
+            workers.div_ceil(together),
+        )
     });
-    let Some((quick, &(family, settings))) = results.iter().zip(&trials).min_by_key(|r| r.0.bits())
-    else {
+    let Some((i, quick)) = result else {
         return;
     };
+    let (family, settings) = trials[i];
     let slow = encode(
+        (&px).into(),
         family,
         &Settings {
             cross_bits: settings.cross_bits,
@@ -381,15 +465,44 @@ fn encode_stream(
     w.append(if slow.bits() < quick.bits() {
         &slow
     } else {
-        quick
+        &quick
     });
 }
 
-/// Most pixels, over all the trials that run at the same time.
-const TRIAL_PIXELS: usize = 1 << 26;
+/// The smallest of `count` results, the first of equals, and its number. Keeps no other.
+fn smallest(
+    count: usize,
+    workers: usize,
+    encode: impl Fn(usize) -> BitWriter + Sync,
+) -> Option<(usize, BitWriter)> {
+    let best = Mutex::new(None::<(usize, BitWriter)>);
+    threads::map(count, workers, |i| {
+        let new = encode(i);
+        let mut best = best.lock().unwrap_or_else(|e| e.into_inner());
+        if best
+            .as_ref()
+            .is_none_or(|(j, old)| (new.bits(), i) < (old.bits(), *j))
+        {
+            *best = Some((i, new));
+        }
+    });
+    best.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Trials to run at the same time: each takes several times the memory of the image.
+fn together(workers: usize, pixels: usize) -> usize {
+    workers.min((1 << 26) / pixels).max(1)
+}
 
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
+
+/// Bits per pixel, as estimated, below which an image is not a photo, below which it is made of flat
+/// areas and ramps, and below which it repeats itself so much that the estimates are poor but
+/// encoding is quick.
+const GRAPHIC: f32 = 4.5;
+const SMOOTH: f32 = 1.5;
+const SIMPLE: f32 = 0.15;
 
 /// Pixels of an image that is quick to encode several times, and like [`RATIO`] for these.
 const SMALL: usize = 1 << 16;
@@ -431,7 +544,13 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
     let packed_width = colours.map_or(width, |c| {
         transform::tiles(width, transform::bundling(c.len()))
     });
-    let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0);
+    let tokens = lz77::greedy(
+        raw,
+        packed_width,
+        Some(&Chains::new(raw, false)),
+        FAR_MIN.0,
+        false,
+    );
     let candidate = |family, mode, px: &[u32], tokens: &[Token]| Candidate {
         family,
         mode,
@@ -453,8 +572,9 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         };
         ranking.push(candidate(subtracted, 0, &green, &tokens));
     }
+    let unpredicted = ranking.iter().map(|c| c.cost).fold(f32::MAX, f32::min);
     // With the same predictor everywhere.
-    for (subtract_green, mode) in [(false, 11), (true, 11), (false, SMOOTH), (true, SMOOTH)] {
+    let mut predicted = |subtract_green: bool, mode: u8| {
         let px = if subtract_green { &green } else { px };
         let family = Family {
             palette: false,
@@ -463,16 +583,32 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         };
         let modes = TileMap::new(width, px.len() / width, 9, mode);
         let residual = transform::predict(px, width, &modes, 1);
-        let tokens = lz77::greedy(&residual, width, Some(&Chains::new(&residual)), FAR_MIN.1);
-        ranking.push(candidate(family, mode, &residual, &tokens));
+        let tokens = lz77::greedy(
+            &residual,
+            width,
+            Some(&Chains::new(&residual, false)),
+            FAR_MIN.1,
+            mode == GRADIENT,
+        );
+        let candidate = candidate(family, mode, &residual, &tokens);
+        ranking.push(candidate);
+        candidate.cost
+    };
+    let (green, plain) = (predicted(true, SELECT), predicted(false, SELECT));
+    if unpredicted * RATIO > green.min(plain) {
+        predicted(green < plain, LEFT);
+        // Leaves nothing of channels that are ramps, which subtracting green would mix.
+        predicted(false, GRADIENT);
     }
-    ranking.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    // A mode in each tile gains more over `GRADIENT` than it does over `SELECT`.
+    let rank = |c: &Candidate| c.cost * if c.mode == GRADIENT { 1.5 } else { 1.0 };
+    ranking.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
     ranking
 }
 
 /// Encodes with the given transforms.
 fn encode_with(
-    px: &[u32],
+    mut px: Cow<'_, [u32]>,
     mut width: usize,
     colours: Option<&[u32]>,
     family: Family,
@@ -484,7 +620,6 @@ fn encode_with(
         w.put(1, 1);
         w.put(kind, 2);
     };
-    let mut px = Cow::Borrowed(px);
     if let Some(colours) = colours
         && family.palette
     {
@@ -504,7 +639,7 @@ fn encode_with(
         image::write(&mut w, &px, width, &parsed, true);
         return w;
     }
-    let chosen = choose_transforms(&px, width, settings, workers);
+    let chosen = choose_transforms(px, width, settings, workers);
     transform(&mut w, 0);
     w.put(chosen.modes.bits - 2, 3);
     let names: Vec<u32> = chosen
@@ -536,7 +671,12 @@ struct Transformed {
     parsed: Parsed,
 }
 
-fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usize) -> Transformed {
+fn choose_transforms(
+    mut px: Cow<'_, [u32]>,
+    width: usize,
+    settings: &Settings,
+    workers: usize,
+) -> Transformed {
     // First with a model of residuals in general, then with that of these residuals.
     let mut costs = vec![transform::default_costs()];
     let mut groups: Option<Groups> = None;
@@ -544,7 +684,6 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
     for &mode in settings.modes {
         prices[usize::from(mode)] = 4 * 256;
     }
-    let mut px = Cow::Borrowed(px);
     let mut cross = None;
     let mut round = 1;
     loop {
@@ -585,6 +724,7 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
             costs = vec![transform::measured_costs(&residual)];
         } else {
             if round >= settings.rounds {
+                drop(px);
                 let parsed = image::parse(&residual, width, &settings.coding, workers);
                 return Transformed {
                     modes,

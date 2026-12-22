@@ -22,6 +22,8 @@ pub(super) struct Coding {
     /// Shortest copy from afar in the first parse. Residuals take few bits, so that short copies
     /// are a bad start.
     pub far_min: usize,
+    /// Whether the first parse looks along the diagonals.
+    pub diagonals: bool,
     /// Rounds that group the tiles from scratch, the others starting from the last groups.
     pub fresh: usize,
     pub search: Search,
@@ -39,9 +41,9 @@ pub(super) struct Parsed {
 
 /// Parses an image and groups its tiles.
 pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -> Parsed {
-    let chains = (coding.search.long_depth > 0).then(|| Chains::new(px));
-    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min);
-    let (bits, hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
+    let mut chains = (coding.search.long_depth > 0).then(|| Chains::new(px, coding.passes > 0));
+    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min, coding.diagonals);
+    let (bits, mut hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
     let layout = Layout { cache_bits: bits };
     // Looks at all the tile sizes, or starts from the groups of the last parse.
     let group = |tokens: &[Token], from: Option<&Groups>| {
@@ -57,23 +59,29 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         Some(groups) if coding.fresh == 0 => regroup(px, width, &tokens, layout, groups),
         _ => group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout)),
     };
-    if let Some(chains) = &chains {
-        let mut before = f32::MAX;
-        for pass in 0..coding.passes {
-            let old = &clustering.groups;
-            let new = lz77::optimal(px, width, &hits, chains, old, coding.search, workers);
-            let from = (pass >= coding.fresh).then_some(old);
-            let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
-            let bits = groups.bits + extra_bits(&new) as f32;
-            if bits < before {
-                (tokens, clustering) = (new, groups);
-            }
-            // Later passes gain less.
-            if bits > before * (1.0 - MIN_GAIN) {
-                break;
-            }
-            before = bits;
+    let mut before = f32::MAX;
+    for pass in 0..coding.passes {
+        let Some(links) = &chains else { break };
+        if pass == 0 {
+            // Always replaced.
+            tokens = Vec::new();
         }
+        let old = &clustering.groups;
+        let new = lz77::optimal(px, width, &hits, links, old, coding.search, workers);
+        if pass + 1 == coding.passes {
+            (chains, hits) = (None, Vec::new());
+        }
+        let from = (pass >= coding.fresh).then_some(old);
+        let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
+        let bits = groups.bits + extra_bits(&new) as f32;
+        if bits < before {
+            (tokens, clustering) = (new, groups);
+        }
+        // Later passes gain less.
+        if bits > before * (1.0 - MIN_GAIN) {
+            break;
+        }
+        before = bits;
     }
     let Clustering { groups, counts, .. } = clustering;
     Parsed {
@@ -135,7 +143,9 @@ fn choose_cache(
         place.advance(t.pixels(), width);
     }
     let (first, last) = coding.cache_bits;
-    let trials = threads::map((last - first) as usize + 1, workers, |i| {
+    // Each looks up all the sampled pixels.
+    let together = workers.min((1 << 28) / sample.len()).max(1);
+    let trials = threads::map((last - first) as usize + 1, together, |i| {
         let bits = first as usize + i;
         let layout = Layout {
             cache_bits: bits as u32,
@@ -166,15 +176,15 @@ fn choose_cache(
         }
         let groups = counts.chunks_exact(symbols);
         let total: f32 = groups.map(|c| total_bits(c, layout)).sum();
+        index.hits = Vec::new();
         (total, index)
     });
     let best = trials.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
     let Some((_, mut index)) = best.filter(|b| b.1.bits > 0) else {
         return (0, Vec::new(), Some(groups));
     };
-    if step > 1 {
-        index.hits = lz77::cache_hits(px, index.bits as u32);
-    }
+    drop((sample, singles));
+    index.hits = lz77::cache_hits(px, index.bits as u32);
     let mut place = Place::default();
     for t in tokens {
         if t.length == 0 {
@@ -291,6 +301,7 @@ pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
         passes: 2,
         fresh: 0,
         far_min: 8,
+        diagonals: false,
         search: Search {
             near: 120,
             depth: 16,

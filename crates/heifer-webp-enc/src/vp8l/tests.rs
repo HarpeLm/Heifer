@@ -32,7 +32,7 @@ fn check(name: &str, px: &[u32], family: Family, settings: &Settings) {
     w.put(HEIGHT as u32 - 1, 14);
     w.put(1, 4);
     let colours = colours.as_deref();
-    w.append(&encode_with(px, WIDTH, colours, family, settings, 2));
+    w.append(&encode_with(px.into(), WIDTH, colours, family, settings, 2));
     if let Some(decoded) = dwebp(&w.finish()) {
         let rgba = px.iter().flat_map(|p| {
             let [b, g, r, a] = p.to_le_bytes();
@@ -106,7 +106,7 @@ fn every_transform_decodes() {
         }
     }
     // The picture does need the cross-colour transform.
-    let chosen = choose_transforms(&picture(None), WIDTH, &settings(PREDICTED)[1], 1);
+    let chosen = choose_transforms(picture(None).into(), WIDTH, &settings(PREDICTED)[1], 1);
     let cross = chosen.cross.unwrap();
     assert!(cross.tiles.iter().any(|&t| t != Cross::default()));
 }
