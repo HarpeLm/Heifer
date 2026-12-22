@@ -79,6 +79,13 @@ export function readInfo(bytes: BytesInput): Promise<ImageInfo>;
 export function decode(bytes: BytesInput): Promise<DecodedImage>;
 
 /**
+ * Decodes every top-level image of a HEIC/HEIF file (bursts, collections, Apple dynamic HEIF)
+ * to 8-bit sRGB RGBA, skipping thumbnails, tiles and auxiliary planes. Most files yield one image.
+ * All images are held in memory together; rejects if they exceed the pixel budget.
+ */
+export function decodeAll(bytes: BytesInput): Promise<DecodedImage[]>;
+
+/**
  * Decodes the main picture of a HEIC/HEIF file to 8-bit Display P3 RGBA, already rotated and cropped.
  */
 export function decodeDisplayP3(bytes: BytesInput): Promise<DecodedImage>;
