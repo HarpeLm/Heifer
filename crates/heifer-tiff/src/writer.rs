@@ -10,10 +10,13 @@ use crate::tags::tag;
 pub(crate) struct PageData {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// 8, 16, or 32 for floating point.
     pub(crate) bits: u16,
+    /// The SampleFormat tag.
+    pub(crate) format: u16,
     pub(crate) channels: u16,
-    pub(crate) has_alpha: bool,
+    pub(crate) colours: u16,
+    /// The channel that is alpha.
+    pub(crate) alpha: Option<usize>,
     pub(crate) compression: u16,
     pub(crate) predictor: u16,
     pub(crate) rows_per_strip: u32,
@@ -86,7 +89,7 @@ pub(crate) fn write_first_ifd(
 fn page_tags(page: &PageData, metadata: &[Tag], endian: Endian) -> Vec<Tag> {
     let per_sample = |value| vec![value; usize::from(page.channels)];
     // BlackIsZero or RGB.
-    let photometric = if page.channels < 3 { 1 } else { 2 };
+    let photometric = if page.colours < 3 { 1 } else { 2 };
     let short = |tag, values: &[u16]| short_tag(tag, values, endian);
     let long = |tag, values: &[u32]| long_tag(tag, values, endian);
     let mut tags = vec![
@@ -104,13 +107,20 @@ fn page_tags(page: &PageData, metadata: &[Tag], endian: Endian) -> Vec<Tag> {
     if page.predictor != 1 {
         tags.push(short(tag::PREDICTOR, &[page.predictor]));
     }
-    if page.has_alpha {
-        // Unassociated (straight) alpha.
-        tags.push(short(tag::EXTRA_SAMPLES, &[2]));
+    // Unassociated (straight) alpha, or a channel without a meaning.
+    let kind = |channel: u16| {
+        if page.alpha == Some(channel.into()) {
+            2
+        } else {
+            0
+        }
+    };
+    let others: Vec<u16> = (page.colours..page.channels).map(kind).collect();
+    if !others.is_empty() {
+        tags.push(short(tag::EXTRA_SAMPLES, &others));
     }
-    if page.bits == 32 {
-        // IEEE floating point.
-        tags.push(short(tag::SAMPLE_FORMAT, &per_sample(3)));
+    if page.format != 1 {
+        tags.push(short(tag::SAMPLE_FORMAT, &per_sample(page.format)));
     }
     if metadata.iter().all(|tag| tag.tag != tag::ORIENTATION) {
         tags.push(short(tag::ORIENTATION, &[1]));
