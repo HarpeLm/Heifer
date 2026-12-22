@@ -36,6 +36,9 @@ impl Header {
     }
 }
 
+/// The longest stream: this form of JPEG is from the time of small files.
+const MAX_STREAM: usize = 1 << 28;
+
 /// Finds the image. `width` is that of a strip or tile, and `sampling` the number of luma samples
 /// for each chroma sample.
 pub(crate) fn locate(
@@ -46,7 +49,7 @@ pub(crate) fn locate(
     sampling: (usize, usize),
 ) -> Result<Source, Error> {
     let values = |tag, name| match ifd.entry(tag) {
-        Some(entry) => entry.u64_values(tiff.data, tiff.endian, name),
+        Some(entry) => entry.u64_values(tiff.source, tiff.endian, name),
         None => Ok(Vec::new()),
     };
     // 1 is the sequential process, and 14 the lossless one.
@@ -57,9 +60,7 @@ pub(crate) fn locate(
         return Err(Error::UnsupportedCompression(6));
     }
     if let Some(&offset) = values(tag::JPEG_INTERCHANGE_FORMAT, "JPEGInterchangeFormat")?.first()
-        && let Some(stream) = usize::try_from(offset)
-            .ok()
-            .and_then(|offset| tiff.data.get(offset..))
+        && let Ok(stream) = tiff.source.read_at_most(offset, MAX_STREAM)
     {
         let length = values(
             tag::JPEG_INTERCHANGE_FORMAT_LENGTH,
@@ -84,14 +85,13 @@ pub(crate) fn locate(
     }
 
     // Each component has the offset of its tables.
-    let table = |tag, name, component: usize| -> Result<&[u8], Error> {
+    let table = |tag, name, component: usize| {
         let offset = *values(tag, name)?
             .get(component)
             .ok_or(Error::MissingTag(name))?;
-        usize::try_from(offset)
-            .ok()
-            .and_then(|offset| tiff.data.get(offset..))
-            .ok_or(Error::InvalidTag(name))
+        // At most 16 counts and 256 values.
+        let table = tiff.source.read_at_most(offset, 272);
+        table.map_err(|_| Error::InvalidTag(name))
     };
     let mut bytes = vec![0xFF, 0xD8];
     let mut segment = |marker, content: &[u8]| {
