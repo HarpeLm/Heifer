@@ -45,6 +45,10 @@ pub enum Error {
     Decompression,
     /// The pixel data is inconsistent with the tags that describe it.
     Corrupt(&'static str),
+    /// A region is empty or not inside its page.
+    InvalidRegion,
+    /// The reader or the writer failed.
+    Io(std::io::ErrorKind),
     /// The image passed to the encoder is invalid or uses an unsupported pixel format.
     InvalidImage(&'static str),
 }
@@ -88,9 +92,17 @@ impl fmt::Display for Error {
             Self::Limits => f.write_str("image exceeds the configured limits"),
             Self::Decompression => f.write_str("could not decompress a strip or tile"),
             Self::Corrupt(reason) => write!(f, "corrupt TIFF: {reason}"),
+            Self::InvalidRegion => f.write_str("the region is empty or outside the page"),
+            Self::Io(kind) => write!(f, "could not read or write the file: {kind}"),
             Self::InvalidImage(reason) => write!(f, "invalid image for TIFF: {reason}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
