@@ -48,6 +48,8 @@ anywhere Rust builds, with nothing to install.
   lossless, 8 or 10 bits. Files match x265 `slow` at equal PSNR and are 8% smaller at equal SSIM.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
   and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
+- **WebP** (next release). Lossy, lossless, alpha and animation, decoded and encoded by heifer's own
+  codecs, with the `webp` and `webp-encoder` features. Decoded pixels are those of libwebp.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
 
 ## Install
@@ -133,6 +135,11 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 **AVIF encoding** is not in the default features: enable `avif-encoder` (`heifer-av1-enc` crate).
 dav1d decodes its files exactly as heifer does.
 
+**WebP** is not in the default features either: enable `webp` to decode (`heifer-webp-dec` crate) and
+`webp-encoder` to encode too (`heifer-webp-enc` crate). `heifer::decode` and the other functions that
+take a whole file then read it, and `EncodeCodec::WebP` writes it. The EXIF orientation is left to the
+caller, as libwebp does. heifer-js does not read WebP.
+
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
 - **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
@@ -149,7 +156,7 @@ and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding unt
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Twelve fuzz targets run continuously on CI (**10,106+ hours** accumulated so far). Corrupted and
+Fourteen fuzz targets run continuously on CI (**10,106+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
@@ -219,7 +226,9 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-hevc-dec  HEVC decoder
 ├── heifer-hevc-enc  HEVC encoder
 ├── heifer-av1-dec   AV1 decoder
-└── heifer-av1-enc   AV1 encoder (AVIF)
+├── heifer-av1-enc   AV1 encoder (AVIF)
+├── heifer-webp-dec  WebP decoder
+└── heifer-webp-enc  WebP encoder
 ```
 
 ## Stability & MSRV
