@@ -77,15 +77,14 @@ fn decode_picture(
         Bitstream::Lossless(data) => return Ok(vp8l::decode(data, max_pixels)?.rgba),
     };
     let Some(alpha) = alpha else {
-        let image = vp8::decode_with_threads(data, max_pixels, threads)?;
-        return Ok(image.to_rgba_with_threads(threads));
+        return Ok(vp8::decode_rgba_with_threads(data, max_pixels, threads)?.rgba);
     };
     let decode_alpha = || alpha::decode(alpha, width, height);
     let pixels = width as usize * height as usize;
     let (image, alpha) = if threads > 1 && pixels >= ALPHA_THREAD_PIXELS {
         std::thread::scope(|scope| {
             let alpha = scope.spawn(decode_alpha);
-            let image = vp8::decode_with_threads(data, max_pixels, threads - 1);
+            let image = vp8::decode_rgba_with_threads(data, max_pixels, threads - 1);
             let alpha = alpha.join();
             (
                 image,
@@ -93,12 +92,12 @@ fn decode_picture(
             )
         })
     } else {
-        let image = vp8::decode_with_threads(data, max_pixels, threads);
+        let image = vp8::decode_rgba_with_threads(data, max_pixels, threads);
         (image, decode_alpha())
     };
     // The error is the same in both cases when the two streams are bad.
     let (image, alpha) = (image?, alpha?);
-    let mut rgba = image.to_rgba_with_threads(threads);
+    let mut rgba = image.rgba;
     alpha::store(&alpha, &mut rgba, threads);
     Ok(rgba)
 }

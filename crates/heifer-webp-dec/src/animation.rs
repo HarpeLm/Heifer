@@ -110,8 +110,8 @@ const PIXELS_PER_THREAD: usize = 1 << 16;
 /// Most memory for the frames decoded ahead.
 const AHEAD_BYTES: usize = 1 << 29;
 
-/// Memory for a pixel of a frame being decoded: its 4:2:0 planes, then RGBA.
-const BYTES_PER_PIXEL: usize = 6;
+/// Memory for a pixel of a frame being decoded: RGBA, and the alpha plane of a lossy frame.
+const BYTES_PER_PIXEL: usize = 5;
 
 /// Part of the canvas.
 #[derive(Clone, Copy, PartialEq, Eq)]
