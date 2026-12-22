@@ -48,6 +48,7 @@ fn config<'a>(
             EncodeSpeed::Slow => SpeedPreset::Slow,
         })
         .with_threads(options.threads())
+        .with_sharp_yuv(options.sharp_yuv)
         .with_icc(metadata.icc_profile.as_deref())
         .with_exif(exif)
         .with_xmp(metadata.xmp.as_deref())
