@@ -20,6 +20,9 @@ const UNSEEN: f32 = 1.0;
 /// Excess of a block, over which it is coded again with a neighbour that has to be.
 const SOON: f32 = 0.35;
 
+/// Excess of a block, over which it is coded again even if that makes the frame larger.
+const FAR: f32 = 2.0;
+
 /// What decoders have after the last frame. Fully transparent pixels are all zeros.
 #[derive(Debug, Clone)]
 pub(super) struct Canvas {
@@ -150,8 +153,9 @@ impl Canvas {
     /// All of them in lossless animations.
     ///
     /// A change waits until it is too visible, or until it has been missing for too long given how
-    /// visible it is, so that slow changes and faint trails do not stay. The picture is to be shown
-    /// for `duration` milliseconds.
+    /// visible it is, so that slow changes and faint trails do not stay. It waits a little longer
+    /// when it alone would make the frame larger. The picture is to be shown for `duration`
+    /// milliseconds.
     pub(super) fn settle(
         &mut self,
         source: &[u8],
@@ -177,7 +181,14 @@ impl Canvas {
         }
         // Around a block to code again, those that will soon be too: together they take fewer bits.
         let mut again = vec![false; excess.len()];
-        let mut next: Vec<usize> = (0..excess.len()).filter(|&i| excess[i] > 1.0).collect();
+        let blocks = &self.blocks;
+        let urgent = (0..excess.len()).filter(|&i| excess[i] > FAR);
+        let urgent = urgent.map(|i| blocks[i]).reduce(Area::union);
+        let due = |&i: &usize| {
+            let inside = urgent.is_none_or(|area| area.union(blocks[i]) == area);
+            excess[i] > if inside { 1.0 } else { FAR }
+        };
+        let mut next: Vec<usize> = (0..excess.len()).filter(due).collect();
         while let Some(index) = next.pop() {
             again[index] = true;
             excess[index] = 0.0;
