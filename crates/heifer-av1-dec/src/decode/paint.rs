@@ -44,6 +44,8 @@ pub(super) struct Residual {
     pub tx: u8,
     pub tx_type: u8,
     pub lossless: bool,
+    /// Whether the coefficients are in `coefs_narrow`.
+    pub narrow: bool,
     pub eob: usize,
     /// Rows that hold coefficients.
     pub rows: usize,
@@ -92,8 +94,8 @@ pub(super) struct Painter<S> {
     /// The dequantized coefficients of the transform block being reconstructed, all 0 between
     /// them.
     pub dequant: Vec<i32>,
-    /// The coefficients of 8-bit pictures, column by column, where `dequant` is not used.
-    pub coefs_8bit: Box<[i16; 32 * 32]>,
+    /// The coefficients that 16-bit transforms take, column by column, where `dequant` is not used.
+    pub coefs_narrow: Box<[i16; 32 * 32]>,
     residual: Vec<i32>,
     transform_scratch: Box<transform::Scratch>,
     pub intra: Box<predict::Scratch>,
@@ -106,7 +108,7 @@ impl<S: Sample> Painter<S> {
             bit_depth,
             sub,
             dequant: vec![0; 32 * 32],
-            coefs_8bit: Box::new([0; 32 * 32]),
+            coefs_narrow: Box::new([0; 32 * 32]),
             residual: vec![0; 64 * 64],
             transform_scratch: Box::new([0; transform::SCRATCH]),
             intra: predict::Scratch::new(),
@@ -114,9 +116,16 @@ impl<S: Sample> Painter<S> {
         }
     }
 
-    /// Whether the coefficients of a block go through `coefs_8bit`.
-    pub fn narrow_coefs(&self, lossless: bool) -> bool {
-        self.bit_depth == 8 && !lossless
+    /// Moves the coefficients at `positions` from `coefs_narrow` to `dequant`, for a transform
+    /// block of `1 << bwl` by `1 << bhl` coefficients.
+    #[cold]
+    #[inline(never)]
+    pub fn widen(&mut self, positions: impl Iterator<Item = u16>, bwl: u32, bhl: u32) {
+        for pos in positions.map(usize::from) {
+            let (row, col) = (pos >> bwl, pos & ((1 << bwl) - 1));
+            let coef = std::mem::take(&mut self.coefs_narrow[col << bhl | row]);
+            self.dequant[pos] = i32::from(coef);
+        }
     }
 
     /// Paints what `from` gives, until its sender is dropped.
@@ -170,10 +179,9 @@ impl<S: Sample> Painter<S> {
                 Op::Residual(r) => {
                     let (block, rest) = coefs.split_at(r.count);
                     coefs = rest;
-                    let narrow = self.narrow_coefs(r.lossless);
                     for &(at, coef) in block {
-                        if narrow {
-                            self.coefs_8bit[usize::from(at)] = coef as i16;
+                        if r.narrow {
+                            self.coefs_narrow[usize::from(at)] = coef as i16;
                         } else {
                             self.dequant[usize::from(at)] = coef;
                         }
@@ -295,7 +303,7 @@ impl<S: Sample> Painter<S> {
     }
 
     /// The reconstruct process: inverse transform, then adding the residual. The coefficients are in
-    /// `coefs_8bit` or `dequant`.
+    /// `coefs_narrow` or `dequant`.
     pub fn residual(&mut self, planes: &mut [Plane<S>], r: &Residual) {
         let &Residual {
             plane,
@@ -304,6 +312,7 @@ impl<S: Sample> Painter<S> {
             tx,
             tx_type,
             lossless,
+            narrow,
             eob,
             rows,
             cols,
@@ -315,8 +324,8 @@ impl<S: Sample> Painter<S> {
         let (w, h) = (1usize << log2w, 1usize << log2h);
         let max = (1 << bd) - 1;
         if eob == 1 && !lossless && tx_type == 0 {
-            let mut dc = if self.narrow_coefs(lossless) {
-                i64::from(std::mem::take(&mut self.coefs_8bit[0]))
+            let mut dc = if narrow {
+                i64::from(std::mem::take(&mut self.coefs_narrow[0]))
             } else {
                 i64::from(std::mem::take(&mut self.dequant[0]))
             };
@@ -331,16 +340,17 @@ impl<S: Sample> Painter<S> {
             dc = round2(dc * 2896, 12);
             let dc = round2(dc, 4) as i32;
             let out = &mut planes[plane];
-            if bd == 8 {
+            if narrow {
                 // `dc` has at most 12 bits: 16-bit lanes are enough.
                 let start = out.idx(x, y);
                 let row = [dc as i16; 64];
-                transform::add_rows_8bit(
+                transform::add_rows_narrow(
                     &mut out.data[start..],
                     out.stride,
                     log2w,
                     &[0; 64][..h],
                     &row,
+                    max as i16,
                 );
                 return;
             }
@@ -357,7 +367,6 @@ impl<S: Sample> Painter<S> {
         let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
         let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
-        let narrow = self.narrow_coefs(lossless);
         let out = &mut planes[plane];
         if narrow {
             let start = out.idx(x, y);
@@ -366,10 +375,11 @@ impl<S: Sample> Painter<S> {
                 stride: out.stride,
                 flip_ud,
                 flip_lr,
+                max: max as i16,
             };
-            let coefs = &mut self.coefs_8bit[..w.min(32) * h.min(32)];
+            let coefs = &mut self.coefs_narrow[..w.min(32) * h.min(32)];
             let scratch = &mut *self.transform_scratch;
-            transform::add_inverse_2d_8bit(
+            transform::add_inverse_2d_narrow(
                 coefs,
                 (rows, cols),
                 log2w,
@@ -389,6 +399,7 @@ impl<S: Sample> Painter<S> {
                 stride: out.stride,
                 flip_ud,
                 flip_lr,
+                max: max as i16,
             };
             transform::add_inverse_2d_10bit(
                 &self.dequant[..count],
@@ -552,13 +563,14 @@ mod tests {
                     tx: tx as u8,
                     tx_type: 0,
                     lossless: false,
+                    narrow: true,
                     eob: 1,
                     rows: 1,
                     cols: 1,
                     count: 1,
                 };
                 let mut narrow = Painter::new(8, (0, 0));
-                narrow.coefs_8bit[0] = coef;
+                narrow.coefs_narrow[0] = coef;
                 let mut planes = vec![Plane {
                     data: samples.clone(),
                     stride,
@@ -574,6 +586,7 @@ mod tests {
                     x0: 0,
                     y0: 0,
                 }];
+                let r = Residual { narrow: false, ..r };
                 wide.residual(&mut wide_planes, &r);
                 let want: Vec<u8> = wide_planes[0]
                     .data
@@ -581,7 +594,7 @@ mod tests {
                     .map(|&v| v.min(255) as u8)
                     .collect();
                 assert_eq!(planes[0].data, want, "{w}x{h} {coef}");
-                assert_eq!(narrow.coefs_8bit[0], 0);
+                assert_eq!(narrow.coefs_narrow[0], 0);
                 cases += 1;
             }
         }
