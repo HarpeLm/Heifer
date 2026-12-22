@@ -178,21 +178,27 @@ fn fit(
     (alpha > 0).then_some([r, g, b, alpha])
 }
 
-/// An opaque value after a layer of this opacity, not 0. As libwebp rounds it: down, even from whole
-/// numbers.
+/// An opaque value after a layer of this opacity, not 0.
 pub(super) fn blend(old: u8, new: u8, alpha: u8) -> u8 {
     let [old, new, alpha] = [old, new, alpha].map(u16::from);
-    let sum = (new * alpha + old * (255 - alpha)).saturating_sub(1);
-    // Divided by 255.
-    ((sum + 1 + (sum >> 8)) >> 8) as u8
+    over_255(new * alpha + old * (255 - alpha))
 }
 
-/// [`blend`] for the colours of opaque pixels.
-pub(super) fn blend_line<const N: usize>(line: &mut [u8; N], layer: [u8; 4]) {
-    for (i, value) in line.iter_mut().enumerate() {
-        let blended = blend(*value, layer[i % 4], layer[3]);
-        *value = if i % 4 == 3 { *value } else { blended };
+/// [`blend`] for opaque pixels, which stay so.
+pub(super) fn blend_line<const N: usize>(line: &mut [u8; N], [r, g, b, alpha]: [u8; 4]) {
+    let kept = 255 - u16::from(alpha);
+    let kept = [kept, kept, kept, 255];
+    let added = [r, g, b].map(|colour| u16::from(colour) * u16::from(alpha));
+    let added = [added[0], added[1], added[2], 1];
+    for px in line.as_chunks_mut::<4>().0 {
+        *px = std::array::from_fn(|i| over_255(u16::from(px[i]) * kept[i] + added[i]));
     }
+}
+
+/// Divides by 255 as libwebp does: down, even from whole numbers.
+fn over_255(sum: u16) -> u8 {
+    let sum = sum.saturating_sub(1);
+    ((sum + 1 + (sum >> 8)) >> 8) as u8
 }
 
 #[cfg(test)]
