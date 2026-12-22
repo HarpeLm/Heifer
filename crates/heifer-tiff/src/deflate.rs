@@ -64,9 +64,8 @@ fn adler32(data: &[u8]) -> u32 {
 // --- Decoding ------------------------------------------------------------------------------
 
 // Table entries. The low 6 bits are the bits to consume; an entry of 0 is a code nobody has.
-/// One literal in bits 8..16, and with `TWO` a second one in bits 16..24.
+/// A literal in bits 8..16.
 const LITERAL: u32 = 1 << 31;
-const TWO: u32 = 1 << 30;
 /// A second table at the index in bits 16..28, of `bits 8..12` bits.
 const NESTED: u32 = 1 << 15;
 const END_OF_BLOCK: u32 = 1 << 14;
@@ -121,14 +120,17 @@ fn build_table(
     let mut symbols = sorted.iter().map(|&symbol| usize::from(symbol));
     // First-level slot, start and bits of the nested table being filled.
     let mut nested = (usize::MAX, 0, 0);
-    for length in 1..=longest {
+    for length in 1..=longest.max(first_bits) {
+        if length <= first_bits {
+            // The shorter codes, again with this bit set.
+            let half = 1 << (length - 1);
+            table.copy_within(..half, half);
+        }
         while counts[length as usize] > 0 {
             let symbol = symbols.next().ok_or(Error::Decompression)?;
             let reversed = (code.reverse_bits() >> (32 - length)) as usize;
             if length <= first_bits {
-                for slot in (reversed..first_size).step_by(1 << length) {
-                    table[slot] = entry(symbol, length);
-                }
+                table[reversed] = entry(symbol, length);
             } else {
                 let slot = reversed & (first_size - 1);
                 if nested.0 != slot {
@@ -169,21 +171,7 @@ fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<(), Error>
         256 => END_OF_BLOCK | bits,
         257..286 => with_extra(LENGTH_BASE[symbol - 257], LENGTH_EXTRA[symbol - 257], bits),
         _ => 0,
-    })?;
-    // Pair up the literals whose two codes fit in one lookup. Going down, the entry of the second
-    // one is still single.
-    for index in (0..1usize << LITERAL_BITS).rev() {
-        let first = table[index];
-        let bits = first & 31;
-        let second = table[index >> bits];
-        if first & second & LITERAL != 0
-            && second & TWO == 0
-            && bits + (second & 31) <= LITERAL_BITS
-        {
-            table[index] = (first | TWO | (second & 0xFF00) << 8) + (second & 31);
-        }
-    }
-    Ok(())
+    })
 }
 
 fn build_distances(table: &mut DistanceTable, lengths: &[u8]) -> Result<(), Error> {
@@ -418,21 +406,11 @@ fn block(
         if entry & LITERAL != 0 {
             // Four lookups of literals take 44 bits, and leave the 11 of the next one.
             for _ in 0..4 {
-                let Some(target) = out.get_mut(at..at + 2) else {
-                    // Zero or one byte of room.
-                    if let Some(target) = out.get_mut(at) {
-                        *target = (entry >> 8) as u8;
-                        at += 1;
-                        if entry & TWO == 0 {
-                            bits.skip_entry(entry);
-                            entry = first(bits);
-                            break;
-                        }
-                    }
+                let Some(target) = out.get_mut(at) else {
                     return Ok(true);
                 };
-                target.copy_from_slice(&[(entry >> 8) as u8, (entry >> 16) as u8]);
-                at += 1 + (entry >> 30 & 1) as usize;
+                *target = (entry >> 8) as u8;
+                at += 1;
                 bits.skip_entry(entry);
                 entry = first(bits);
                 if entry & LITERAL == 0 {
