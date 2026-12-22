@@ -74,6 +74,7 @@ done
 [ -n "$(ls corpus/encode)" ] || printf '\x10\x0c\x16\x00\x40\x80\xc0\xff\x20' > corpus/encode/seed
 [ -n "$(ls corpus/av1_encode)" ] || printf '\x21\x13\x50\x00\x40\x80\xc0\xff\x20\x10' > corpus/av1_encode/seed
 [ -n "$(ls corpus/webp_encode)" ] || printf '\x30\x20\x4b\x41\x05\x00\x40\x80\xc0\xff\x20\x10' > corpus/webp_encode/seed
+seed tiff "$ROOT/crates/heifer-tiff/tests/data"
 [ -n "$(ls corpus/tiff)" ] || printf 'II\x2a\x00\x08\x00\x00\x00' > corpus/tiff/seed
 
 # Keep corpora lean over long runs: merge redundant inputs once >4000 files accumulate.
