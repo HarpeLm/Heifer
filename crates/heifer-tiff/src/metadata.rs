@@ -1,9 +1,11 @@
 //! Metadata of a page: colour profile, XMP, EXIF, GPS, orientation, resolution and texts.
 
+use std::borrow::Cow;
+
 use crate::error::Error;
 use crate::ifd::{Endian, Ifd, IfdEntry, Tiff};
 use crate::tags::{Orientation, tag};
-use crate::writer::{Tag, Value, ascii_tag, rational_tag, short_tag, start_file, write_first_ifd};
+use crate::writer::{Tag, Value, ascii_tag, rational_tag, short_tag, standalone};
 
 /// Metadata of a TIFF page.
 ///
@@ -123,7 +125,7 @@ pub(crate) fn read(tiff: &Tiff<'_>, page: &Ifd) -> Result<Metadata, Error> {
     let blob = |tag| {
         let entry = page.entry(tag);
         entry
-            .map(|entry| entry.bytes(tiff.data).map(<[u8]>::to_vec))
+            .map(|entry| entry.bytes(tiff.source).map(Cow::into_owned))
             .transpose()
     };
     let mut tags = picture_tags(tiff, page, tiff.endian);
@@ -135,9 +137,7 @@ pub(crate) fn read(tiff: &Tiff<'_>, page: &Ifd) -> Result<Metadata, Error> {
         tags.retain(|tag| tag.tag != tag::ORIENTATION);
     }
     if !tags.is_empty() {
-        let mut out = start_file(tiff.endian);
-        write_first_ifd(&mut out, tiff.endian, &tags)?;
-        metadata.exif = Some(out);
+        metadata.exif = Some(standalone(tiff.endian, &tags)?);
     }
     Ok(metadata)
 }
@@ -148,7 +148,7 @@ pub(crate) fn to_tags(metadata: &Metadata, endian: Endian) -> Result<Vec<Tag>, E
         Some(exif) => {
             let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
             let invalid = |_| Error::InvalidImage("exif is not a TIFF structure");
-            let tiff = Tiff::parse(exif).map_err(invalid)?;
+            let tiff = Tiff::parse(&exif).map_err(invalid)?;
             let ifd = tiff.ifd(tiff.first_ifd).map_err(invalid)?;
             picture_tags(&tiff, &ifd, endian)
         }
@@ -217,11 +217,11 @@ pub(crate) fn to_tags(metadata: &Metadata, endian: Endian) -> Result<Vec<Tag>, E
 /// be read is left out: a damaged comment is no reason to lose the rest.
 fn picture_tags(tiff: &Tiff<'_>, page: &Ifd, to: Endian) -> Vec<Tag> {
     // Tags may point to the same bytes over and over, to make a small file use a lot of memory.
-    let mut budget = tiff.data.len();
+    let mut budget = usize::try_from(tiff.source.size()).unwrap_or(usize::MAX);
     let mut tags = copy_tags(tiff, page, to, &mut budget, is_descriptive);
     let mut directory = |parent: &Ifd, tag: u16| {
         let entry = parent.entry(tag)?;
-        let offset = entry.u64_values(tiff.data, tiff.endian, "").ok()?;
+        let offset = entry.u64_values(tiff.source, tiff.endian, "").ok()?;
         let ifd = tiff.ifd(*offset.first()?).ok()?;
         let tags = copy_tags(tiff, &ifd, to, &mut budget, |tag| {
             tag != tag::INTEROPERABILITY_IFD
@@ -268,7 +268,7 @@ fn copy_tags(
         if !wanted(entry.tag) || entry.field_type > 13 || last == Some(entry.tag) {
             continue;
         }
-        let Ok(bytes) = entry.bytes(tiff.data) else {
+        let Ok(bytes) = entry.bytes(tiff.source) else {
             continue;
         };
         if bytes.len() > *budget {
@@ -276,7 +276,7 @@ fn copy_tags(
         }
         *budget -= bytes.len();
         last = Some(entry.tag);
-        let mut bytes = bytes.to_vec();
+        let mut bytes = bytes.into_owned();
         if to != tiff.endian {
             let size = match entry.field_type {
                 3 | 8 => 2,
