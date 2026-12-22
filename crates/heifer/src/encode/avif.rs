@@ -154,7 +154,7 @@ pub(super) fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
     let (y, cb, cr) = if lossless {
         gbr_planes(&at, w, h)
     } else {
-        ycbcr_planes_with_matrix(&at, w, h, bit_depth, format, matrix, options.threads())
+        ycbcr_planes_with_matrix(source, (0, 0), (w, h), format, matrix, options.threads())
     };
     let config = color_encoder_config(
         chroma_format,
@@ -310,7 +310,13 @@ pub(super) fn encode_sequence(
                     gbr_planes(&at, w, h)
                 } else {
                     let matrix = options.nclx.map_or(6, |(_, _, m)| m);
-                    ycbcr_planes_with_matrix(&at, w, h, bit_depth, options.format, matrix, 1)
+                    let source = Source {
+                        width: w as u32,
+                        height: h as u32,
+                        bit_depth,
+                        pixel: |i| pixel_at(frame, i),
+                    };
+                    ycbcr_planes_with_matrix(&source, (0, 0), (w, h), options.format, matrix, 1)
                 }
             })
             .collect();
