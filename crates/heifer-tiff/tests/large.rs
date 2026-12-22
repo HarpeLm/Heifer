@@ -183,6 +183,12 @@ fn limits_are_those_of_a_region() {
 #[test]
 fn a_file_is_the_same_piece_by_piece() {
     let mut options = EncodeOptions::default();
+    // Strips of an odd size.
+    options.compression = Compression::None;
+    options.rows_per_strip = 3;
+    let image = picture(5, 11, 1);
+    let file = encode_samples(&image, &options).unwrap();
+    assert!(stream(&image, 4, &options) == file);
     for (compression, image) in LOSSLESS
         .map(|compression| (compression, picture(90, 61, 3)))
         .into_iter()
