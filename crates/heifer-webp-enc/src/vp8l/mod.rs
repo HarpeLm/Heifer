@@ -154,6 +154,7 @@ impl Settings {
             coding: Coding {
                 cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 17),
+                limit: f32::INFINITY,
                 passes: 0,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
@@ -163,6 +164,7 @@ impl Settings {
                     depth: 1,
                     long_depth: 1,
                     nice: 64,
+                    goes_on: 16,
                 },
                 groups: Some((
                     (4, 4),
@@ -196,6 +198,7 @@ impl Settings {
             coding: Coding {
                 cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 18),
+                limit: f32::INFINITY,
                 passes: 1,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
@@ -205,6 +208,7 @@ impl Settings {
                     depth: if predicted { 2 } else { 8 },
                     long_depth: 4,
                     nice: 128,
+                    goes_on: 16,
                 },
                 groups: Some((
                     if predicted { (3, 3) } else { (4, 4) },
@@ -345,6 +349,7 @@ impl Settings {
             coding: Coding {
                 cache_bits: (0, 11),
                 cache_sampling: sampling(pixels, 20),
+                limit: f32::INFINITY,
                 passes: 10,
                 fresh: 2,
                 far_min: if family.predictor {
@@ -358,6 +363,7 @@ impl Settings {
                     depth: if family.predictor { 16 } else { 64 },
                     long_depth: 4,
                     nice: 256,
+                    goes_on: lz77::MAX_LENGTH,
                 },
                 groups: Some((
                     (2, 7),
@@ -400,6 +406,16 @@ fn encode_stream(
     let limit = families[0].rank() * look.ratio(speed);
     // Copies of packed indices are hard to find for the quick parse.
     families.retain(|c| c.rank() <= limit || c.family.palette);
+    if speed != SpeedPreset::Slow {
+        // Subtracting green or not: the estimates tell which is better.
+        let mut kinds = Vec::new();
+        families.retain(|c| {
+            let kind = (c.family.palette, c.family.predictor, c.mode);
+            let new = !kinds.contains(&kind);
+            kinds.push(kind);
+            new
+        });
+    }
     if !quick && look.density >= SMOOTH {
         // The best without a predictor, with one, and with the same everywhere.
         let kind = |c: &Candidate| (c.family.predictor, SINGLE_MODES.contains(&c.mode));
@@ -418,16 +434,24 @@ fn encode_stream(
             pixels: sample.len(),
             ..look
         };
-        let trials = threads::map(families.len(), together(workers, sample.len()), |i| {
-            let mut settings = Settings::new(SpeedPreset::Fast, quick_look, &families[i]);
+        let trial = |candidate: &Candidate, limit: f32| {
+            let mut settings = Settings::new(SpeedPreset::Fast, quick_look, candidate);
             if !tried && look.density >= SIMPLE {
                 settings.coding.passes = 0;
                 if let Some((_, effort)) = &mut settings.coding.groups {
                     effort.start = 16;
                 }
             }
-            encode(sample.into(), families[i].family, &settings, 1)
+            settings.coding.limit = limit;
+            encode(sample.into(), candidate.family, &settings, 1)
+        };
+        // The first is likely to be the best: the others stop when they are far from it.
+        let first = trial(&families[0], f32::INFINITY);
+        let limit = first.bits() as f32 * BEATEN;
+        let others = threads::map(families.len() - 1, together(workers, sample.len()), |i| {
+            trial(&families[i + 1], limit)
         });
+        let trials: Vec<_> = std::iter::once(first).chain(others).collect();
         for (candidate, trial) in families.iter_mut().zip(&trials) {
             // The other presets choose better modes.
             let tiled = candidate.mode == SELECT && speed != SpeedPreset::Fast;
@@ -482,7 +506,9 @@ fn encode_stream(
         });
         let count = finalists.len();
         for (i, candidate) in finalists.iter_mut().enumerate() {
-            let settings = Settings::new(preset, look, candidate);
+            let mut settings = Settings::new(preset, look, candidate);
+            let smallest = results.iter().map(BitWriter::bits).min();
+            settings.coding.limit = smallest.map_or(f32::INFINITY, |bits| bits as f32 * BEATEN);
             if preset == SpeedPreset::Thorough && quick && i == 0 {
                 // Whether a cache pays is not clear before the last parse.
                 let mut settings = settings;
@@ -517,7 +543,11 @@ fn encode_stream(
 /// its settings.
 const FINALISTS: f32 = 1.05;
 
-/// The same when the encoding is that of the preset before.
+/// How much larger than the smallest file yet the first optimal parse of another may be for it to go
+/// on.
+const BEATEN: f32 = 1.05;
+
+/// [`FINALISTS`] when the encoding is that of the preset before.
 const NEXT_FINALISTS: f32 = 1.025;
 
 /// The same for the best without a predictor when the best has one, and the reverse.
