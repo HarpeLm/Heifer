@@ -56,37 +56,39 @@ impl Acc for i32 {
     }
 }
 
-/// `Warped_Filters`, longer so that an index on 8 bits needs no check.
+/// `Warped_Filters` from its middle: what a position selects is its bits 10 to 17, which need no
+/// check.
 static WARP_TAPS: [[i8; 8]; 256] = {
     let mut taps = [[0; 8]; 256];
     let mut i = 0;
     while i < WARPED_FILTERS.len() {
-        taps[i] = WARPED_FILTERS[i];
+        taps[(i + 192) % 256] = WARPED_FILTERS[i];
         i += 1;
     }
     taps
 };
 
-/// Half of the products of an 8-tap warp filter in each lane.
+/// The sum of the filter at `s` over `v`.
 #[inline(always)]
-fn warp_products(v: &[i16; 8], index: i32) -> [i32; 4] {
-    let taps = &WARP_TAPS[(index & 255) as usize];
-    let mut sums = [0; 4];
-    for t in 0..4 {
-        sums[t] =
-            i32::from(v[t]) * i32::from(taps[t]) + i32::from(v[t + 4]) * i32::from(taps[t + 4]);
+fn warp_sum<A: Acc>(v: &[i16], s: i32) -> A {
+    let v: &[i16; 8] = v.try_into().expect("8 values");
+    let taps = &WARP_TAPS[(s >> 10 & 255) as usize];
+    let mut sum = A::default();
+    for t in 0..8 {
+        sum = sum.mla(v[t], i16::from(taps[t]));
     }
-    sums
+    sum
 }
 
 /// The horizontal filters of a warp over 15 rows (the last of `rows` is not used), column by
 /// column as the vertical filters read them. `s` is the position of the first filter, in the first
 /// row; `alpha` and `beta` its steps by column and by row.
 ///
-/// Compilers vectorize it, and [`warp_vertical`], only out of line and when the eight filters read
-/// values that do not overlap.
+/// Compilers vectorize it, and [`warp_vertical`], only out of line, when the filters that follow
+/// each other read values that do not overlap and when their sums go to memory before they are
+/// rounded.
 #[inline(never)]
-fn warp_horizontal(
+fn warp_horizontal<A: Acc>(
     rows: &[[i16; 16]; 16],
     s: i32,
     alpha: i32,
@@ -94,18 +96,20 @@ fn warp_horizontal(
     shift: u32,
     columns: &mut [[i16; 16]; 8],
 ) {
-    let round = 1 << (shift - 1);
+    // Sums on 16 bits may wrap, but not once half of the range of the samples is taken off.
+    const HALF: i32 = 128 << 7;
+    let round = (1 << (shift - 1)) - HALF;
+    let mut s = s + 512;
     for (k, column) in columns.iter_mut().enumerate() {
-        for half in 0..2 {
-            let s = s + beta * (8 * half as i32) + alpha * k as i32;
-            let products: [[i32; 4]; 8] = std::array::from_fn(|r| {
-                let v = rows[8 * half + r][k..k + 8].try_into().expect("8 values");
-                warp_products(v, ((s + beta * r as i32 + 512) >> 10) + 64)
-            });
-            let sums = products.map(|p| p[0] + p[1] + p[2] + p[3]);
-            for r in 0..8 {
-                column[8 * half + r] = ((sums[r] + round) >> shift) as i16;
-            }
+        let mut sums = [A::default(); 16];
+        let mut at = s;
+        for (sum, row) in sums.iter_mut().zip(rows) {
+            *sum = warp_sum(&row[k..k + 8], at);
+            at += beta;
+        }
+        s += alpha;
+        for (out, sum) in column.iter_mut().zip(&sums) {
+            *out = sum.shift(round, shift) + (HALF >> shift) as i16;
         }
     }
 }
@@ -121,15 +125,17 @@ fn warp_vertical(
     out: &mut [[i16; 8]; 8],
 ) {
     let round = 1 << (shift - 1);
+    let mut s = s + 512;
     for (r, out) in out.iter_mut().enumerate() {
-        let s = s + delta * r as i32;
-        let products: [[i32; 4]; 8] = std::array::from_fn(|k| {
-            let v = columns[k][r..r + 8].try_into().expect("8 values");
-            warp_products(v, ((s + gamma * k as i32 + 512) >> 10) + 64)
-        });
-        let sums = products.map(|p| p[0] + p[1] + p[2] + p[3]);
-        for k in 0..8 {
-            out[k] = ((sums[k] + round) >> shift) as i16;
+        let mut sums = [0i32; 8];
+        let mut at = s;
+        for (sum, column) in sums.iter_mut().zip(columns) {
+            *sum = warp_sum(&column[r..r + 8], at);
+            at += gamma;
+        }
+        s += delta;
+        for (out, sum) in out.iter_mut().zip(&sums) {
+            *out = sum.shift(round, shift);
         }
     }
 }
@@ -574,7 +580,7 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
     out_stride: usize,
     scratch: &mut Scratch<S>,
 ) {
-    // 15 rows, and a last one that nothing uses.
+    // 15 rows and columns, and a last one that nothing uses.
     let mut wide = [[0i16; 16]; 16];
     let mut columns = [[0i16; 16]; 8];
     let mut rows = [[0; 8]; 8];
@@ -589,15 +595,10 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             let near = |v: i64, last: i32| (v >> 16).clamp(-16, i64::from(last) + 16) as i32;
             let (ix4, sx4) = (near(x4, src.last_x), (x4 & 0xffff) as i32);
             let (iy4, sy4) = (near(y4, src.last_y), (y4 & 0xffff) as i32);
-            let (samples, stride) = src.window(ix4 - 7, iy4 - 7, 15, 15, &mut scratch.window);
-            for (wide, row) in wide.iter_mut().zip(samples.chunks(stride)).take(15) {
-                let row: &[S; 15] = row.first_chunk().expect("15 samples");
-                for (wide, v) in wide.iter_mut().zip(row) {
-                    *wide = v.to_i16();
-                }
-            }
+            let (samples, stride) = src.window(ix4 - 7, iy4 - 7, 16, 15, &mut scratch.window);
+            widen(samples, stride, 0, 0, &mut wide[..15]);
             let s = sx4 - 7 * beta - 4 * alpha;
-            warp_horizontal(&wide, s, alpha, beta, d.round0, &mut columns);
+            warp_horizontal::<S::Acc>(&wide, s, alpha, beta, d.round0, &mut columns);
             let s = sy4 - 4 * delta - 4 * gamma;
             warp_vertical(&columns, s, gamma, delta, K::round1(d), &mut rows);
             let out = out[y8 * out_stride + x8..].chunks_mut(out_stride);
