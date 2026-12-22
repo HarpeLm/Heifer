@@ -200,7 +200,7 @@ pub struct Search<'a> {
     pub chroma_weight: f32,
     /// AC step of each segment.
     pub steps: [f32; 4],
-    /// Two rows of macroblocks in this many are looked at.
+    /// Two rows of macroblocks in this many are looked at: those with the most coefficients.
     pub sampling: usize,
 }
 
@@ -213,9 +213,17 @@ impl Search<'_> {
             .map(|r| self.steps.map(|s| (r * s).round().min(63.0) as u8))
             .collect();
         let errors = Mutex::new(vec![[0u64; 4]; candidates.len()]);
-        let starts = (0..self.source.mb_h).step_by(self.sampling.max(2));
+        let mb_h = self.source.mb_h;
+        let coded = |first: &usize| {
+            let rows = first * mb_w..(first + 2).min(mb_h) * mb_w;
+            self.infos[rows].iter().filter(|i| !i.skip).count()
+        };
+        let starts = (0..mb_h).step_by(self.sampling).filter_map(|group| {
+            let rows = group..(group + self.sampling).min(mb_h);
+            rows.step_by(2).max_by_key(coded)
+        });
         for_each_item(starts, threads, |first| {
-            let rows = first..(first + 2).min(self.source.mb_h);
+            let rows = first..(first + 2).min(mb_h);
             let cut = |plane: &[u8], size: usize| {
                 plane[rows.start * mb_w * size..rows.end * mb_w * size].to_vec()
             };
