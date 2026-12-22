@@ -7,8 +7,10 @@ use super::tokens::{AFTER_ZERO, LevelCosts, MAX_LEVEL, TypeCosts, extra_cost};
 /// Offsets of the quantizer indices of each kind of coefficient from the picture's (§9.6).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IndexDeltas {
-    /// Second-order AC. The others are 0: nothing better was found.
+    /// Second-order AC.
     pub y2_ac: i32,
+    /// Chroma DC. The others are 0: nothing better was found.
+    pub uv_dc: i32,
 }
 
 /// DC and AC steps of one kind of block.
@@ -40,12 +42,12 @@ pub struct Quantizer {
 
 impl Quantizer {
     pub fn new(index: i32, deltas: &IndexDeltas) -> Self {
-        let dc = i32::from(DC_QUANT[index.clamp(0, 127) as usize]);
+        let dc = |delta: i32| i32::from(DC_QUANT[(index + delta).clamp(0, 127) as usize]);
         let ac = |delta: i32| i32::from(AC_QUANT[(index + delta).clamp(0, 127) as usize]);
         Self {
-            y1: Steps::new(dc, ac(0)),
-            y2: Steps::new(dc * 2, (ac(deltas.y2_ac) * 155 / 100).max(8)),
-            uv: Steps::new(dc.min(132), ac(0)),
+            y1: Steps::new(dc(0), ac(0)),
+            y2: Steps::new(dc(0) * 2, (ac(deltas.y2_ac) * 155 / 100).max(8)),
+            uv: Steps::new(dc(deltas.uv_dc).min(132), ac(0)),
         }
     }
 }

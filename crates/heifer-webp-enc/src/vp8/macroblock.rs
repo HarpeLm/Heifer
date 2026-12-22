@@ -303,6 +303,8 @@ struct Block<'a> {
     quantizer: &'a Quantizer,
     /// Cost of a bit, in squared error of the luma coefficients (four times that of the pixels).
     lambda: f32,
+    /// The same for chroma, against that of luma.
+    chroma_lambda: f32,
     luma: [u8; 256],
     /// Some of the luma is black or white: see [`visible`].
     extremes: bool,
@@ -318,6 +320,11 @@ const ALMOST: u8 = 6;
 /// Cost of a bit there, against that of other macroblocks: an error of one or two levels shows, and
 /// prediction spreads it over all the black that follows.
 const DARK_LAMBDA: f32 = 0.35;
+
+/// Levels between the chroma samples of a macroblock in a flat area or a slow gradient.
+const FLAT_CHROMA: u8 = 3;
+/// Cost of a bit for chroma there: prediction spreads a wrong tint over all that follows.
+const FLAT_CHROMA_LAMBDA: f32 = 0.35;
 
 /// Encodes row `mb_y`.
 pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: RowOutput<'_>) {
@@ -360,6 +367,7 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
             pass,
             quantizer: &pass.quantizers[usize::from(planned.segment & 3)],
             lambda: pass.lambda_map[mb],
+            chroma_lambda: 1.0,
             luma: [0; 256],
             extremes: false,
             chroma: [[0; 64]; 2],
@@ -374,13 +382,22 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
         let extreme = |v: &u8| u8::from(*v <= BLACK) | u8::from(*v >= WHITE);
         block.extremes = block.luma.iter().map(extreme).fold(0, |a, b| a | b) != 0;
         let most = block.luma.iter().fold(0, |a, &b| b.max(a));
-        if most <= BLACK + ALMOST && block.luma.iter().any(|v| *v != most) {
+        let dark = most <= BLACK + ALMOST;
+        if dark && block.luma.iter().any(|v| *v != most) {
             block.lambda *= DARK_LAMBDA;
         }
         for (plane, from) in block.chroma.iter_mut().zip(&source.uv) {
             for (i, row) in plane.chunks_exact_mut(8).enumerate() {
                 row.copy_from_slice(&from[(mb_y * 8 + i) * width / 2 + mb_x * 8..][..8]);
             }
+        }
+        let range = |plane: &[u8; 64]| {
+            let ends = |(low, high): (u8, u8), &v: &u8| (low.min(v), high.max(v));
+            let (low, high) = plane.iter().fold((u8::MAX, 0), ends);
+            high - low
+        };
+        if !dark && block.chroma.iter().all(|plane| range(plane) <= FLAT_CHROMA) {
+            block.chroma_lambda = FLAT_CHROMA_LAMBDA;
         }
 
         let hidden = source.coverage[mb] == 0.0;
@@ -868,7 +885,7 @@ impl Block<'_> {
     fn choose_chroma(&self, bufs: &[Chroma8; 2]) -> ChromaChoice {
         let steps = &self.quantizer.uv;
         // In units of the chroma error.
-        let lambda = self.lambda / self.pass.chroma_weight;
+        let lambda = self.lambda * self.chroma_lambda / self.pass.chroma_weight;
         let mut candidates = [[[0i16; 8]; 16]; 4];
         let mut scores = [0f32; 4];
         let estimator = Estimator::new(steps, lambda);
