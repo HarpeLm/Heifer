@@ -2,7 +2,7 @@
 //! every API must agree on the file, and every encoded file must decode back to its pixels.
 #![no_main]
 use heifer_tiff::{
-    ByteOrder, Compression, EncodeOptions, Image, Options, SampleData, Samples,
+    ByteOrder, Compression, EncodeOptions, Image, Options, Orientation, SampleData, Samples,
     decode_all_with_options, decode_page_with_options, decode_rgba8_with_options,
     decode_samples_with_options, decode_with_options, encode, encode_pages, encode_samples,
     page_count, read_info_with_options, read_metadata,
@@ -70,7 +70,13 @@ fn decode_case(data: &[u8]) {
         assert!(other, "the pixels depend on the threads");
     }
     if let Ok(metadata) = read_metadata(data) {
-        assert!(metadata.icc.is_none_or(|icc| icc.len() <= data.len()));
+        // Written once, the metadata no longer change.
+        let mut options = EncodeOptions::default();
+        options.metadata = metadata;
+        let pixel = Image::new(1, 1, 8, false, vec![0u8; 4]);
+        let file = encode(&pixel, &options).expect("metadata that were read can be written");
+        options.metadata = read_metadata(&file).expect("metadata that were written can be read");
+        assert_eq!(encode(&pixel, &options), Ok(file), "the metadata changed");
     }
     if let (Ok(rgba), Ok(image)) = (&rgba, &image) {
         assert_eq!(rgba.data, image.to_rgba8(), "8-bit conversion differs");
@@ -224,10 +230,13 @@ fn samples_case(data: &[u8]) {
     };
     options.max_threads = 1;
     options.metadata.icc = Some(pixels.to_vec());
+    options.metadata.orientation = Some(Orientation::RightTop);
     let encoded = encode_samples(&image, &options).expect("valid samples must encode");
     let decoded = decode_samples_with_options(&encoded, &OPTIONS).expect("encoded file decodes");
     assert_eq!(decoded, image, "samples differ after a round trip");
-    assert_eq!(read_metadata(&encoded), Ok(options.metadata));
+    let mut metadata = read_metadata(&encoded).expect("encoded file has metadata");
+    metadata.exif = None;
+    assert_eq!(metadata, options.metadata);
 }
 
 fuzz_target!(|data: &[u8]| {
