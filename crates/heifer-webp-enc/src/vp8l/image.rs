@@ -113,10 +113,9 @@ fn choose_cache(
         None => Groups::single(plain, width, height, &histogram(px, tokens, plain)),
     };
     // The sampled pixels, and for each that is not copied its place among them, its group and its
-    // cost as a literal.
+    // cost as a literal. Those copied from the one before leave a cache as it is.
     let step = coding.cache_sampling;
-    let band = width * SAMPLED_ROWS;
-    let sample: Vec<u32> = px.chunks(band).step_by(step).flatten().copied().collect();
+    let mut sample: Vec<u32> = Vec::new();
     let mut singles = Vec::new();
     let literal = |at: Place| {
         let group = groups.at(at.x, at.y);
@@ -132,15 +131,32 @@ fn choose_cache(
         let rows = place.y / SAMPLED_ROWS;
         if t.length() == 0 && rows % step == 0 {
             let (group, cost) = literal(place);
-            // The bands left out are no longer above.
-            let i = place.index - (rows - rows / step) * band;
-            singles.push((i as u32, group as u16, cost));
+            singles.push((sample.len() as u32, group as u16, cost));
+            sample.push(px[place.index]);
+        } else {
+            // Of a copy, the rows that are in the sample.
+            let mut start = place.index;
+            let end = start + t.pixels();
+            while start < end {
+                let band = start / (width * SAMPLED_ROWS);
+                let next = ((band + 1) * width * SAMPLED_ROWS).min(end);
+                if band % step == 0 {
+                    let mut last = sample.last().copied();
+                    for &p in &px[start..next] {
+                        if last != Some(p) {
+                            sample.push(p);
+                            last = Some(p);
+                        }
+                    }
+                }
+                start = next;
+            }
         }
         place.advance(t.pixels(), width);
     }
     let (first, last) = coding.cache_bits;
     // Each looks up all the sampled pixels.
-    let together = workers.min((1 << 28) / sample.len()).max(1);
+    let together = workers.min((1 << 28) / sample.len().max(1)).max(1);
     let trial = |bits: usize| {
         let layout = Layout {
             cache_bits: bits as u32,
@@ -256,9 +272,30 @@ impl IndexCosts {
 
 /// Estimated bits of an image after a quick parse, with one prefix code for all.
 pub(super) fn estimate(px: &[u32], tokens: &[Token]) -> f32 {
-    let layout = Layout { cache_bits: 0 };
-    total_bits(&histogram(px, tokens, layout), layout) + extra_bits(tokens) as f32
+    let plain = Layout { cache_bits: 0 };
+    let layout = Layout {
+        cache_bits: ESTIMATED_CACHE,
+    };
+    let mut counts = vec![0; layout.symbols()];
+    let mut cache = Cache::new(ESTIMATED_CACHE);
+    let mut index = 0;
+    for &token in tokens {
+        let hit = cache.look_up(px[index]);
+        let single = token.length() == 0 && hit != MISS;
+        let coded = if single { Token::cached(hit) } else { token };
+        layout.symbols_of(coded, px[index], |s| counts[s] += 1);
+        let end = index + token.pixels();
+        for &p in &px[index + 1..end] {
+            cache.look_up(p);
+        }
+        index = end;
+    }
+    let bits = total_bits(&histogram(px, tokens, plain), plain).min(total_bits(&counts, layout));
+    bits + extra_bits(tokens) as f32
 }
+
+/// Size of the colour cache in estimates: images that are not predicted gain much from any.
+const ESTIMATED_CACHE: u32 = 8;
 
 /// Bits of the lengths and distances of copies that prefix codes do not hold.
 fn extra_bits(tokens: &[Token]) -> u32 {
