@@ -3,6 +3,8 @@
 //! A band is a strip, or a row of tiles. Bands are independent, so threads share them, and each
 //! one writes its rows straight into the image.
 
+use std::borrow::Cow;
+
 use heifer_core::{Image, Sample};
 
 use crate::Options;
@@ -71,25 +73,25 @@ struct YCbCrMatrix {
 }
 
 pub(crate) fn decode<S: Sample>(data: &[u8], options: &Options) -> Result<Image<S>, Error> {
-    let tiff = Tiff::parse(data)?;
-    let ifd = tiff.ifd(tiff.first_ifd)?;
-    parse_layout(&tiff, &ifd, options)?.image(&tiff, options)
+    let tiff = Tiff::parse(&data)?;
+    let layout = Layout::parse(&tiff, &tiff.ifd(tiff.first_ifd)?)?;
+    layout.image(&tiff, options, layout.whole())
 }
 
 pub(crate) fn decode_samples(data: &[u8], options: &Options) -> Result<Samples, Error> {
-    let tiff = Tiff::parse(data)?;
-    let ifd = tiff.ifd(tiff.first_ifd)?;
-    parse_layout(&tiff, &ifd, options)?.samples(&tiff, options)
+    let tiff = Tiff::parse(&data)?;
+    let layout = Layout::parse(&tiff, &tiff.ifd(tiff.first_ifd)?)?;
+    layout.samples(&tiff, options, layout.whole())
 }
 
 pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result<Image, Error> {
-    let tiff = Tiff::parse(data)?;
-    let ifd = tiff.page(page)?;
-    parse_layout(&tiff, &ifd, options)?.image(&tiff, options)
+    let tiff = Tiff::parse(&data)?;
+    let layout = Layout::parse(&tiff, &tiff.page(page)?)?;
+    layout.image(&tiff, options, layout.whole())
 }
 
 pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, Error> {
-    let tiff = Tiff::parse(data)?;
+    let tiff = Tiff::parse(&data)?;
     let mut images = Vec::new();
     let mut offset = tiff.first_ifd;
     let mut seen: Vec<u64> = Vec::new();
@@ -100,20 +102,20 @@ pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, E
         }
         seen.push(offset);
         let ifd = tiff.ifd(offset)?;
-        let layout = parse_layout(&tiff, &ifd, options)?;
-        // `parse_layout` has checked that the size of one page does not overflow.
-        total_bytes = total_bytes.saturating_add(layout.pixels() as u64 * 8);
+        let layout = Layout::parse(&tiff, &ifd)?;
+        let whole = layout.whole();
+        layout.check_limits(options, whole)?;
+        total_bytes = total_bytes.saturating_add(whole.pixels() as u64 * 8);
         if total_bytes > options.max_alloc {
             return Err(Error::Limits);
         }
-        images.push(layout.image(&tiff, options)?);
+        images.push(layout.image(&tiff, options, whole)?);
         offset = ifd.next;
     }
     Ok(images)
 }
 
-pub(crate) fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd, options: &Options) -> Result<Layout, Error> {
-    let data = tiff.data;
+fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd) -> Result<Layout, Error> {
     let tags = Tags { tiff, ifd };
 
     let width = tags.required_u32(tag::IMAGE_WIDTH, "ImageWidth")?;
@@ -231,7 +233,9 @@ pub(crate) fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd, options: &Options) -> Res
     let two_dimensional = compression == Compression::Group3
         && tags.u32(tag::T4_OPTIONS, "T4Options")?.unwrap_or(0) & 1 != 0;
     let jpeg_tables = match ifd.entry(tag::JPEG_TABLES) {
-        Some(entry) if compression == Compression::Jpeg => jpeg::Tables::parse(entry.bytes(data)?)?,
+        Some(entry) if compression == Compression::Jpeg => {
+            jpeg::Tables::parse(&entry.bytes(tiff.source)?)?
+        }
         _ => jpeg::Tables::default(),
     };
 
@@ -369,15 +373,6 @@ pub(crate) fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd, options: &Options) -> Res
         offsets,
         byte_counts,
     };
-    if u64::from(width) * u64::from(height) > options.max_pixels
-        || layout
-            .output_bytes()
-            .checked_add(layout.band_bytes().ok_or(Error::Limits)?)
-            // Rust allocates no more than `isize::MAX` bytes at once, which matters on 32 bits.
-            .is_none_or(|bytes| bytes > options.max_alloc.min(isize::MAX as u64))
-    {
-        return Err(Error::Limits);
-    }
     layout.split_uncompressed_strips()?;
     Ok(layout)
 }
@@ -392,14 +387,14 @@ impl Tags<'_> {
     fn u16(&self, tag: u16, name: &'static str) -> Result<Option<u16>, Error> {
         self.ifd
             .entry(tag)
-            .map(|entry| entry.scalar_u16(self.tiff.data, self.tiff.endian, name))
+            .map(|entry| entry.scalar_u16(self.tiff.source, self.tiff.endian, name))
             .transpose()
     }
 
     fn u32(&self, tag: u16, name: &'static str) -> Result<Option<u32>, Error> {
         self.ifd
             .entry(tag)
-            .map(|entry| entry.scalar_u32(self.tiff.data, self.tiff.endian, name))
+            .map(|entry| entry.scalar_u32(self.tiff.source, self.tiff.endian, name))
             .transpose()
     }
 
@@ -420,7 +415,7 @@ impl Tags<'_> {
         if entry.count != 1 && entry.count != u64::from(samples) {
             return Err(Error::InvalidTag(name));
         }
-        let values = entry.u16_values(self.tiff.data, self.tiff.endian, name)?;
+        let values = entry.u16_values(self.tiff.source, self.tiff.endian, name)?;
         match values.split_first() {
             Some((&first, rest)) if rest.iter().all(|&value| value == first) => Ok(Some(first)),
             _ => Err(Error::InvalidTag(name)),
@@ -448,9 +443,9 @@ impl Tags<'_> {
             if entry.count != expected {
                 return Err(Error::InvalidTag(name));
             }
-            entry.u64_values(self.tiff.data, self.tiff.endian, name)
+            entry.u64_values(self.tiff.source, self.tiff.endian, name)
         };
-        let end = self.tiff.data.len() as u64;
+        let end = self.tiff.source.size();
         let offsets = values(offsets)?;
         let byte_counts = if self.ifd.has(counts) {
             values(counts)?
@@ -481,7 +476,7 @@ impl Tags<'_> {
             Some(entry) if entry.count > extra as u64 => {
                 return Err(Error::InvalidTag("ExtraSamples"));
             }
-            Some(entry) => entry.u16_values(self.tiff.data, self.tiff.endian, "ExtraSamples")?,
+            Some(entry) => entry.u16_values(self.tiff.source, self.tiff.endian, "ExtraSamples")?,
             None => Vec::new(),
         };
         if kinds.iter().any(|&kind| kind > 2) {
@@ -510,7 +505,7 @@ impl Tags<'_> {
         if entry.count != 3 * entries as u64 {
             return Err(Error::InvalidTag("ColorMap"));
         }
-        let map = entry.u16_values(self.tiff.data, self.tiff.endian, "ColorMap")?;
+        let map = entry.u16_values(self.tiff.source, self.tiff.endian, "ColorMap")?;
         // Some writers store 8-bit colours instead of 16-bit ones.
         let shift = if map.iter().all(|&value| value < 256) {
             0
@@ -526,7 +521,7 @@ impl Tags<'_> {
         let Some(entry) = self.ifd.entry(tag::YCBCR_SUBSAMPLING) else {
             return Ok((2, 2));
         };
-        let values = entry.u16_values(self.tiff.data, self.tiff.endian, "YCbCrSubSampling")?;
+        let values = entry.u16_values(self.tiff.source, self.tiff.endian, "YCbCrSubSampling")?;
         match values.as_slice() {
             [horizontal @ (1 | 2 | 4), vertical @ (1 | 2 | 4)] => {
                 Ok((usize::from(*horizontal), usize::from(*vertical)))
@@ -544,7 +539,7 @@ impl Tags<'_> {
                 return Ok(());
             };
             // A few writers store these with another type: the defaults are what they mean.
-            let Ok(read) = entry.rationals(self.tiff.data, self.tiff.endian, name) else {
+            let Ok(read) = entry.rationals(self.tiff.source, self.tiff.endian, name) else {
                 return Ok(());
             };
             if read.len() != values.len() || read.iter().any(|value| !value.is_finite()) {
@@ -571,6 +566,21 @@ impl Tags<'_> {
     }
 }
 
+/// The part of a page to decode.
+#[derive(Clone, Copy)]
+pub(crate) struct Area {
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl Area {
+    fn pixels(self) -> usize {
+        self.width * self.height
+    }
+}
+
 /// Buffers of a thread.
 struct Scratch<T> {
     /// A strip or tile, decompressed.
@@ -580,22 +590,51 @@ struct Scratch<T> {
     /// The samples of a band, and of a row in its final channels.
     band: Vec<T>,
     row: Vec<T>,
+    /// The start of a row that is not needed, when samples are smaller than bytes.
+    other_row: Vec<T>,
 }
 
 impl Layout {
-    fn pixels(&self) -> usize {
-        self.width as usize * self.height as usize
+    pub(crate) fn parse(tiff: &Tiff<'_>, ifd: &Ifd) -> Result<Self, Error> {
+        parse_layout(tiff, ifd)
+    }
+
+    pub(crate) fn whole(&self) -> Area {
+        Area {
+            x: 0,
+            y: 0,
+            width: self.width as usize,
+            height: self.height as usize,
+        }
+    }
+
+    /// The width and height of a tile, or of a strip.
+    pub(crate) fn chunk_size(&self) -> (usize, usize) {
+        (self.chunk_width, self.chunk_height)
+    }
+
+    pub(crate) fn check_limits(&self, options: &Options, area: Area) -> Result<(), Error> {
+        let pixels = (area.width as u64)
+            .checked_mul(area.height as u64)
+            .filter(|&pixels| pixels <= options.max_pixels);
+        // Rust allocates no more than `isize::MAX` bytes at once, which matters on 32 bits.
+        let most = options.max_alloc.min(isize::MAX as u64);
+        pixels
+            .and_then(|pixels| self.output_bytes(pixels).checked_add(self.band_bytes()?))
+            .filter(|&bytes| bytes <= most)
+            .map(|_| ())
+            .ok_or(Error::Limits)
     }
 
     fn channels(&self) -> usize {
         usize::from(self.samples_per_pixel)
     }
 
-    /// Size of the largest image made of this page.
-    fn output_bytes(&self) -> u64 {
+    /// Size of the largest image made of this many pixels.
+    fn output_bytes(&self, pixels: u64) -> u64 {
         // RGBA samples of 16 bits, or those of the file.
         let bytes = (self.output_channels(true) * self.sample_bytes()).max(8);
-        (u64::from(self.width) * u64::from(self.height)).saturating_mul(bytes as u64)
+        pixels.saturating_mul(bytes as u64)
     }
 
     /// Size of a sample of `SampleData`.
@@ -662,50 +701,71 @@ impl Layout {
             .ok_or(Error::Limits)
     }
 
-    /// Makes an image of `channels` samples per pixel: `job` fills the rows of each band.
+    /// Makes an image of `channels` samples per pixel: `job` fills the rows of `area` that are in
+    /// one band.
     fn for_each_band<T: Raw, O: Copy + Default + Send>(
         &self,
         options: &Options,
+        area: Area,
         channels: usize,
-        job: impl Fn(&mut Scratch<T>, usize, &mut [O]) -> Result<(), Error> + Sync,
+        job: impl Fn(&mut Scratch<T>, Area, &mut [O]) -> Result<(), Error> + Sync,
     ) -> Result<Vec<O>, Error> {
-        let bands = (self.height as usize).div_ceil(self.chunk_height);
-        // `parse_layout` has checked that one thread has enough memory.
-        let memory =
-            (options.max_alloc - self.output_bytes()) / self.band_bytes().unwrap_or(1).max(1);
-        let threads = parallel::threads(options.max_threads, bands, self.pixels())
+        let first = area.y / self.chunk_height;
+        let last = (area.y + area.height - 1) / self.chunk_height;
+        let part = |band: usize| {
+            let start = area.y.max(band * self.chunk_height);
+            let end = (area.y + area.height).min((band + 1) * self.chunk_height);
+            Area {
+                y: start,
+                height: end - start,
+                ..area
+            }
+        };
+        // `check_limits` has made sure that one thread has enough memory.
+        let memory = (options.max_alloc - self.output_bytes(area.pixels() as u64))
+            / self.band_bytes().unwrap_or(1).max(1);
+        let threads = parallel::threads(options.max_threads, last - first + 1, area.pixels())
             .min(usize::try_from(memory).unwrap_or(usize::MAX));
-        let size = self.pixels() * channels;
-        let band_size = self.width as usize * self.chunk_height * channels;
+        let row = area.width * channels;
         let scratch = || Scratch {
             chunk: Vec::new(),
             other: Vec::new(),
             band: Vec::new(),
             row: Vec::new(),
+            other_row: Vec::new(),
         };
         if threads <= 1 {
             // Cleared band by band, the memory is still in the cache when `job` writes it.
-            let mut out = Vec::with_capacity(size);
+            let mut out = Vec::with_capacity(area.height * row);
             let mut scratch = scratch();
-            for band in 0..bands {
+            for part in (first..=last).map(part) {
                 let start = out.len();
-                out.resize(size.min(start + band_size), O::default());
-                job(&mut scratch, band, &mut out[start..])?;
+                out.resize(start + part.height * row, O::default());
+                job(&mut scratch, part, &mut out[start..])?;
             }
             return Ok(out);
         }
-        let mut out = vec![O::default(); size];
-        parallel::for_each(
-            threads,
-            out.chunks_mut(band_size).enumerate(),
-            scratch,
-            |scratch, (band, rows)| job(scratch, band, rows),
-        )?;
+        let mut out = vec![O::default(); area.height * row];
+        let mut rest = out.as_mut_slice();
+        let parts = (first..=last).map(part).map(|part| {
+            let rows;
+            (rows, rest) = std::mem::take(&mut rest).split_at_mut(part.height * row);
+            (part, rows)
+        });
+        parallel::for_each(threads, parts, scratch, |scratch, (part, rows)| {
+            job(scratch, part, rows)
+        })?;
         Ok(out)
     }
 
-    /// Decodes the page to RGBA.
-    fn image<S: Sample>(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Image<S>, Error> {
+    /// Decodes a part of the page to RGBA.
+    pub(crate) fn image<S: Sample>(
+        &self,
+        tiff: &Tiff<'_>,
+        options: &Options,
+        area: Area,
+    ) -> Result<Image<S>, Error> {
+        self.check_limits(options, area)?;
         // An 8-bit image has 8 bits whatever the file; a 16-bit one keeps the depth of the file.
         let depth = S::depth(self.output_bits);
         let eight = S::depth(16) == 8;
@@ -713,18 +773,18 @@ impl Layout {
         let from_u16 = S::from_u16;
         // Every path rounds once, like `Image::to_rgba8`.
         let data = if self.float {
-            self.rgba(tiff, options, highest, |value: f32| {
+            self.rgba(tiff, options, area, highest, |value: f32| {
                 let value = value.to_u16();
                 from_u16(if eight { value.to_u8().into() } else { value })
             })?
         } else if self.bits > 8 {
             if eight && self.output_bits == 16 {
-                self.rgba(tiff, options, highest, |value: u16| {
+                self.rgba(tiff, options, area, highest, |value: u16| {
                     from_u16(value.to_u8().into())
                 })?
             } else {
                 let from = u16::highest(self.output_bits);
-                self.rgba(tiff, options, highest, |value: u16| {
+                self.rgba(tiff, options, area, highest, |value: u16| {
                     from_u16(if eight { value.scale(from, 255) } else { value })
                 })?
             }
@@ -736,17 +796,17 @@ impl Layout {
                 Some(1)
             };
             match factor {
-                Some(factor) => self.rgba(tiff, options, highest, |value: u8| {
+                Some(factor) => self.rgba(tiff, options, area, highest, |value: u8| {
                     from_u16(value.times(factor).into())
                 })?,
-                None => self.rgba(tiff, options, highest, |value: u8| {
+                None => self.rgba(tiff, options, area, highest, |value: u8| {
                     from_u16(value.scale(from, 255).into())
                 })?,
             }
         };
         Ok(Image::new(
-            self.width,
-            self.height,
+            area.width as u32,
+            area.height as u32,
             depth,
             self.alpha.is_some(),
             data,
@@ -757,16 +817,17 @@ impl Layout {
         &self,
         tiff: &Tiff<'_>,
         options: &Options,
+        area: Area,
         opaque: u16,
         convert: impl Fn(T) -> S + Sync,
     ) -> Result<Vec<S>, Error> {
         let opaque = S::from_u16(opaque);
-        let width = self.width as usize;
+        let width = area.width;
         let channels = self.output_channels(false);
-        self.for_each_band::<T, S>(options, 4, |scratch, band, out| {
+        self.for_each_band::<T, S>(options, area, 4, |scratch, part, out| {
             let mut samples = std::mem::take(&mut scratch.band);
             samples.resize(out.len() / 4 * self.channels(), T::default());
-            self.read_band(tiff, scratch, band, &mut samples)?;
+            self.read_band(tiff, scratch, part, &mut samples)?;
             if self.signed {
                 for sample in &mut samples {
                     *sample = sample.offset();
@@ -812,13 +873,19 @@ impl Layout {
         })
     }
 
-    /// Decodes the page to its own channels and sample type.
-    fn samples(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Samples, Error> {
+    /// Decodes a part of the page to its own channels and sample type.
+    pub(crate) fn samples(
+        &self,
+        tiff: &Tiff<'_>,
+        options: &Options,
+        area: Area,
+    ) -> Result<Samples, Error> {
+        self.check_limits(options, area)?;
         // The operations that signed integers may need do the same to their bits. Collecting them
         // in place costs nothing.
         macro_rules! integers {
             ($unsigned:ty, $signed:ty, $plain:ident, $negative:ident) => {{
-                let data: Vec<$unsigned> = self.native(tiff, options)?;
+                let data: Vec<$unsigned> = self.native(tiff, options, area)?;
                 if self.signed {
                     let data = data.into_iter().map(|value| value as $signed);
                     SampleData::$negative(data.collect())
@@ -828,8 +895,8 @@ impl Layout {
             }};
         }
         let data = match self.sample_bytes() {
-            8 if self.float => SampleData::F64(self.native(tiff, options)?),
-            _ if self.float => SampleData::F32(self.native(tiff, options)?),
+            8 if self.float => SampleData::F64(self.native(tiff, options, area)?),
+            _ if self.float => SampleData::F32(self.native(tiff, options, area)?),
             1 => integers!(u8, i8, U8, I8),
             2 => integers!(u16, i16, U16, I16),
             4 => integers!(u32, i32, U32, I32),
@@ -840,8 +907,8 @@ impl Layout {
         let place = |alpha: Alpha| alpha.index - (self.channels() - self.extra_channels());
         let alpha = self.alpha.map(|alpha| (colours + place(alpha)) as u16);
         Ok(Samples {
-            width: self.width,
-            height: self.height,
+            width: area.width as u32,
+            height: area.height as u32,
             channels: self.output_channels(true) as u16,
             colours: colours as u16,
             alpha,
@@ -849,40 +916,48 @@ impl Layout {
         })
     }
 
-    fn native<T: Raw>(&self, tiff: &Tiff<'_>, options: &Options) -> Result<Vec<T>, Error> {
+    fn native<T: Raw>(
+        &self,
+        tiff: &Tiff<'_>,
+        options: &Options,
+        area: Area,
+    ) -> Result<Vec<T>, Error> {
         let channels = self.output_channels(true);
         if self.compression == Compression::None
             && !self.tiled
             && !self.planar
             && !self.reversed
             && self.stored_as_output(true)
+            && area.width == self.width as usize
         {
             // One copy, without clearing the memory first: threads would only wait for it.
-            let mut data = Vec::with_capacity(self.pixels() * channels);
+            let mut data = Vec::with_capacity(area.pixels() * channels);
             let row_bytes = self.row_bytes()?;
-            for strip in 0..self.offsets.len() {
-                let done = data.len() / (self.width as usize * channels);
-                let rows = self.chunk_height.min(self.height as usize - done);
-                let bytes = self.input(tiff, strip)?.get(..rows * row_bytes);
+            let (mut row, end) = (area.y, area.y + area.height);
+            while row < end {
+                let skipped = row % self.chunk_height;
+                let rows = (self.chunk_height - skipped).min(end - row);
+                let strip = self.input(tiff, row / self.chunk_height)?;
+                let bytes = strip.get(skipped * row_bytes..(skipped + rows) * row_bytes);
                 T::append(
                     bytes.ok_or(Error::Decompression)?,
                     self.bits,
                     tiff.endian,
                     &mut data,
                 );
+                row += rows;
             }
             return Ok(data);
         }
-        let width = self.width as usize;
-        self.for_each_band::<T, T>(options, channels, |scratch, band, out| {
+        self.for_each_band::<T, T>(options, area, channels, |scratch, part, out| {
             if self.stored_as_output(true) {
-                return self.read_band(tiff, scratch, band, out);
+                return self.read_band(tiff, scratch, part, out);
             }
             let mut samples = std::mem::take(&mut scratch.band);
             samples.resize(out.len() / channels * self.channels(), T::default());
-            self.read_band(tiff, scratch, band, &mut samples)?;
-            let rows = samples.chunks_exact(width * self.channels());
-            for (row, out) in rows.zip(out.chunks_exact_mut(width * channels)) {
+            self.read_band(tiff, scratch, part, &mut samples)?;
+            let rows = samples.chunks_exact(area.width * self.channels());
+            for (row, out) in rows.zip(out.chunks_exact_mut(area.width * channels)) {
                 self.convert_row(row, out, true);
             }
             scratch.band = samples;
@@ -932,17 +1007,32 @@ impl Layout {
             && (!native || matches!(self.bits, 8 | 16 | 32 | 64))
     }
 
-    /// Reads the samples of a band, interleaved.
+    /// Reads the samples of a part of a band, interleaved.
     fn read_band<T: Raw>(
         &self,
         tiff: &Tiff<'_>,
         scratch: &mut Scratch<T>,
-        band: usize,
+        part: Area,
         out: &mut [T],
     ) -> Result<(), Error> {
         let (width, channels) = (self.width as usize, self.channels());
-        let rows = out.len() / (width * channels);
-        if self.bits == 8 && !self.tiled && !self.planar && self.ycbcr.subsampling == (1, 1) {
+        let (band, skipped) = (part.y / self.chunk_height, part.y % self.chunk_height);
+        // The dictionary coders can stop after the last row that is needed. The other ones only
+        // know the whole chunk, or are as fast without this.
+        let rows = match self.compression {
+            _ if self.tiled => self.chunk_height,
+            Compression::Jpeg | Compression::OldJpeg | Compression::WebP => {
+                let first = band * self.chunk_height;
+                self.chunk_height.min(self.height as usize - first)
+            }
+            _ => skipped + part.height,
+        };
+        if self.bits == 8
+            && !self.tiled
+            && !self.planar
+            && self.ycbcr.subsampling == (1, 1)
+            && (part.width, part.height) == (width, rows)
+        {
             if let Some(bytes) = T::as_bytes(out) {
                 return self.read_chunk(tiff, band, bytes, &mut scratch.other);
             }
@@ -950,24 +1040,29 @@ impl Layout {
         let row_bytes = self.row_bytes()?;
         let across = width.div_ceil(self.chunk_width);
         let down = (self.height as usize).div_ceil(self.chunk_height);
-        let chunk_rows = if self.tiled { self.chunk_height } else { rows };
         let planes = if self.planar { channels } else { 1 };
-        let chunk_bytes = row_bytes * chunk_rows;
+        // Interleaved samples per pixel of a chunk.
+        let interleaved = if self.planar { 1 } else { channels };
+        let chunk_bytes = row_bytes * rows;
         // Every byte is overwritten, or the chunk is an error.
         scratch.chunk.resize(chunk_bytes * planes, 0);
-        for column in 0..across {
+        for column in part.x / self.chunk_width..(part.x + part.width).div_ceil(self.chunk_width) {
             for (plane, chunk) in scratch.chunk.chunks_exact_mut(chunk_bytes).enumerate() {
                 let index = plane * across * down + band * across + column;
                 self.read_chunk(tiff, index, chunk, &mut scratch.other)?;
             }
+            // The columns of the page that come from this chunk.
             let left = column * self.chunk_width;
-            let count = self.chunk_width.min(width - left);
-            let targets = out.chunks_exact_mut(width * channels);
-            for (y, row) in targets.enumerate() {
-                let row = &mut row[left * channels..][..count * channels];
+            let start = left.max(part.x);
+            let count = (left + self.chunk_width).min(part.x + part.width) - start;
+            let before = (start - left) * interleaved;
+            let targets = out.chunks_exact_mut(part.width * channels);
+            for (y, row) in (skipped..).zip(targets) {
+                let row = &mut row[(start - part.x) * channels..][..count * channels];
+                let bytes = |plane: usize| &scratch.chunk[plane * chunk_bytes + y * row_bytes..];
                 if !self.planar {
-                    let bytes = &scratch.chunk[y * row_bytes..][..row_bytes];
-                    T::unpack(bytes, self.bits, tiff.endian, row);
+                    let bytes = &bytes(0)[..row_bytes];
+                    self.unpack(bytes, before, tiff.endian, &mut scratch.other_row, row);
                     continue;
                 }
                 scratch
@@ -975,8 +1070,8 @@ impl Layout {
                     .resize((count * channels).max(scratch.row.len()), T::default());
                 let samples = &mut scratch.row[..count * channels];
                 for (plane, samples) in samples.chunks_exact_mut(count).enumerate() {
-                    let bytes = &scratch.chunk[plane * chunk_bytes + y * row_bytes..][..row_bytes];
-                    T::unpack(bytes, self.bits, tiff.endian, samples);
+                    let bytes = &bytes(plane)[..row_bytes];
+                    self.unpack(bytes, before, tiff.endian, &mut scratch.other_row, samples);
                 }
                 interleave(samples, count, row);
             }
@@ -984,13 +1079,35 @@ impl Layout {
         Ok(())
     }
 
+    /// Reads the samples of a row of a chunk, except the `skipped` first ones.
+    fn unpack<T: Raw>(
+        &self,
+        bytes: &[u8],
+        skipped: usize,
+        endian: Endian,
+        scratch: &mut Vec<T>,
+        out: &mut [T],
+    ) {
+        let bits = skipped * usize::from(self.bits);
+        if bits % 8 == 0 {
+            T::unpack(&bytes[bits / 8..], self.bits, endian, out);
+        } else {
+            scratch.resize(skipped + out.len(), T::default());
+            T::unpack(bytes, self.bits, endian, scratch);
+            out.copy_from_slice(&scratch[skipped..]);
+        }
+    }
+
     /// The data of a strip or tile.
-    fn input<'a>(&self, tiff: &Tiff<'a>, index: usize) -> Result<&'a [u8], Error> {
+    fn input<'a>(&self, tiff: &Tiff<'a>, index: usize) -> Result<Cow<'a, [u8]>, Error> {
         // `parse_layout` has checked the number of strips, and that they are inside the file.
         let location = self.offsets.get(index).zip(self.byte_counts.get(index));
-        location
-            .and_then(|(&offset, &count)| tiff.data.get(offset as usize..(offset + count) as usize))
-            .ok_or(Error::Corrupt("missing strip"))
+        let (&offset, &count) = location.ok_or(Error::Corrupt("missing strip"))?;
+        // No coder makes data much larger: the rest cannot be needed, and may be huge.
+        let most = 4 * self.chunk_width as u64 * self.chunk_height as u64;
+        let most = most.saturating_mul(self.channels() as u64 * u64::from(self.bits).div_ceil(8));
+        let count = count.min(most.saturating_add(1 << 20));
+        tiff.source.read(offset, count as usize)
     }
 
     /// Reads a strip or tile as rows of packed samples.
@@ -1001,7 +1118,7 @@ impl Layout {
         out: &mut [u8],
         scratch: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let input = self.input(tiff, index)?;
+        let input = &*self.input(tiff, index)?;
         let channels = if self.planar { 1 } else { self.channels() };
         let context = Context {
             compression: self.compression,
