@@ -12,6 +12,7 @@
 pub mod boxes;
 mod file;
 mod header;
+mod mini;
 mod reader;
 pub mod region;
 pub mod remux;

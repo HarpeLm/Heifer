@@ -65,7 +65,7 @@ const EXTENSIONS: &[&str] = &[
 ];
 
 /// HEVC-based HEIF brands recognised from the file content (the `ftyp` major brand).
-const SIGNATURES: &[(&str, &[u8; 12])] = &[
+const SIGNATURES: &[(&str, &[u8])] = &[
     #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheic"),
     #[cfg(feature = "heic")]
@@ -79,6 +79,11 @@ const SIGNATURES: &[(&str, &[u8; 12])] = &[
     // AVIF image sequences: the primary image decodes like an `.avif` file's.
     #[cfg(feature = "avif")]
     ("avif", b"\0\0\0\0ftypavis"),
+    // Files with a `mini` box: the minor version is a brand that names the codec.
+    #[cfg(feature = "heic")]
+    ("heic", b"\0\0\0\0ftypmif3heic"),
+    #[cfg(feature = "avif")]
+    ("avif", b"\0\0\0\0ftypmif3avif"),
 ];
 
 /// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions (and
@@ -108,8 +113,8 @@ pub fn register_image_decoder_hooks_with_options(options: Options) -> bool {
             Box::new(move |reader| Ok(Box::new(HookDecoder::new(reader, &options)?))),
         );
     }
-    // Box size (4 bytes, any value) then `ftyp` and the major brand.
-    const MASK: &[u8] = b"\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff";
+    // Box size (4 bytes, any value); what follows the mask is compared whole.
+    const MASK: &[u8] = &[0; 4];
     for &(format, signature) in SIGNATURES {
         image::hooks::register_format_detection_hook(format.into(), signature, Some(MASK));
     }
