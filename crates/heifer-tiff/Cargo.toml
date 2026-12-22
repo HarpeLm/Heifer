@@ -1,0 +1,20 @@
+[package]
+name = "heifer-tiff"
+description = "Pure-Rust TIFF decoder and encoder: classic and BigTIFF, PackBits, LZW, Deflate, Zstandard, LZMA, WebP, CCITT fax and JPEG, 1 to 64-bit and floating-point samples — no third-party dependency, no unsafe code"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/heifer-tiff"
+keywords = ["tiff", "decoder", "encoder", "image"]
+categories = ["multimedia::images", "parser-implementations"]
+
+[dependencies]
+heifer-core.workspace = true
+heifer-webp-dec.workspace = true
+
+[lints]
+workspace = true
