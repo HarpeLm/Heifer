@@ -1,30 +1,34 @@
 # heifer-tiff
 
-Pure-Rust TIFF decoder and encoder for heifer, without C, `libtiff` or `unsafe` code.
+Pure-Rust TIFF decoder and encoder for heifer, without C, `libtiff`, `unsafe` code or third-party
+dependencies.
 
 The decoder reads classic TIFF 6.0 and BigTIFF, in little- or big-endian byte order:
 
-- uncompressed, PackBits, LZW, Deflate, CCITT fax (RLE, Group 3 and Group 4) and JPEG strips and
-  tiles;
+- uncompressed, PackBits, LZW, Deflate, Zstandard, LZMA, WebP, CCITT fax (RLE, Group 3 and
+  Group 4) and JPEG strips and tiles, with baseline or progressive JPEG in its present and its old
+  form;
 - chunky and planar configuration, fill orders 1 and 2, predictors 2 (horizontal) and 3
   (floating point);
-- unsigned integers of 1 to 16, 24, 32 and 64 bits, and floating-point samples of 16, 32 and 64
-  bits;
-- grayscale (including white-is-zero), palette, transparency masks, RGB, CMYK and YCbCr with any
-  subsampling, each with straight or premultiplied alpha;
+- unsigned integers of 1 to 16, 24, 32 and 64 bits, signed ones of 8 to 64 bits, and
+  floating-point samples of 16, 32 and 64 bits;
+- grayscale (including white-is-zero), palette, transparency masks, RGB, CMYK, CIELab and YCbCr
+  with any subsampling, each with straight or premultiplied alpha;
+- any number of other channels, such as the bands of satellite images;
 - ICC profiles, XMP packets, EXIF and GPS data, orientation, resolution and texts;
 - multiple pages (`page_count`, `decode_page`, `decode_all`), with limits on pixels and memory;
 - errors instead of panics on malformed files.
 
 The encoder writes classic TIFF in little- or big-endian byte order:
 
-- grayscale, RGB and either with alpha, in 8- or 16-bit integers or 32-bit floating point;
+- grayscale or RGB, with alpha and any number of other channels, in integers of 8 to 64 bits,
+  signed or not, or in floating point of 32 or 64 bits;
 - compressed with none, PackBits, LZW (the default) or Deflate, with optional prediction for LZW
   and Deflate;
 - strips (automatic strip height by default), the same metadata as the decoder reads, and multiple
   pages with `encode_pages`.
 
-Every codec is written in this crate, in safe Rust. Strips and tiles are shared by all cores
+Every codec is written in this repository, in safe Rust. Strips and tiles are shared by all cores
 (`max_threads` limits them); the result does not depend on their number.
 
 The public API uses heifer's `Image`, so decoded TIFFs work with the rest of the heifer ecosystem.
@@ -43,10 +47,10 @@ let rgba = image.to_rgba8();
 ```rust
 use heifer_tiff::SampleData;
 
-let samples = heifer_tiff::decode_samples(&bytes)?; // 1 to 4 channels
+let samples = heifer_tiff::decode_samples(&bytes)?; // `samples.channels` of them per pixel
 match samples.data {
     SampleData::U8(values) => {}
-    SampleData::U16(values) => {}
+    SampleData::I16(values) => {} // elevations, for example
     SampleData::F32(values) => {} // not limited to 0..=1
     _ => {}
 }
@@ -80,7 +84,7 @@ let tiff = encode(&rgba_image, &options)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`encode_samples` writes grayscale and floating-point images.
+`encode_samples` writes every type of `SampleData`, with any number of channels.
 
 ## Metadata
 
@@ -103,8 +107,9 @@ them. The orientation is written, not applied: after turning the pixels, set it 
 
 ## Limitations
 
-- The decoder does not support progressive JPEG, the old JPEG compression (6), Zstandard, LZMA or
-  WebP data, signed integers, CIELab, or YCbCr that is both subsampled and planar or predicted.
+- The decoder does not support JBIG, LogLuv, ThunderScan, NeXT, lossless JPEG or JPEG 2000 data,
+  the L*a*b* of colour faxes, complex samples, or YCbCr that is both subsampled and planar or
+  predicted.
 - ICC profiles are read, not applied. CMYK is converted without its profile.
 - The encoder writes classic TIFF (not BigTIFF, so at most 4 GiB) and strips only. It does not
   write palette, CMYK, YCbCr, fax or JPEG data.
