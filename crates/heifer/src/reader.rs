@@ -14,7 +14,7 @@ use crate::control::ControlExt as _;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
-use heifer_isobmff::boxes::{ConstructionMethod, ItemReference, Property};
+use heifer_isobmff::boxes::{ConstructionMethod, Extent, ItemReference, Property};
 use heifer_isobmff::track::Track;
 use heifer_isobmff::{HeifFile, ItemId};
 
@@ -23,7 +23,7 @@ use crate::{
     MAX_DEPTH, Metadata, Options, PreviewOptions, Region, Sample, SequenceInfo, decode_region_item,
     decode_srgb_item_controlled, grid_region_plan,
     hdr::{decode_hdr_from_file, read_gain_map_from_file, tmap_item_ids},
-    heif::{OutputColor, decode_item_to},
+    heif::{AV1_HEAD, OutputColor, decode_item_to, matrix_is_in_av1_data},
     metadata::item_metadata,
     preview::decode_preview_from_file_controlled,
     sequence::{
@@ -410,7 +410,8 @@ pub fn read_gain_map_reader<R: Read + Seek>(
 }
 
 /// Like [`read_info`](crate::read_info), reading only the container headers and small
-/// derived-item descriptors from `reader`, without reading image bitstreams or thumbnails.
+/// derived-item descriptors from `reader`, without reading image bitstreams or thumbnails (but
+/// the first bytes of AV1 ones, when only they describe the image).
 pub fn read_info_reader<R: Read + Seek>(reader: R) -> Result<ImageInfo, ReadError> {
     read_info_reader_inner(reader, false)
 }
@@ -916,7 +917,7 @@ fn read_info_reader_inner<R: Read + Seek>(
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, !require_primary)?;
     let plan = match HeifFile::parse(&head) {
-        Ok(file) => plan_reads(&file, Need::Info)?,
+        Ok(file) => plan_info_reads(&file, end)?,
         Err(parse_err) if !require_primary => match crate::read_sequence_only_info(&head) {
             Ok(Some(info)) => return Ok(info),
             Ok(None) => return Err(Error::from(parse_err).into()),
@@ -935,10 +936,33 @@ fn read_info_reader_inner<R: Read + Seek>(
     Ok(info)
 }
 
-fn plan_reads(
-    file: &HeifFile<'_>,
-    need: Need,
-) -> Result<Vec<(ItemId, Vec<heifer_isobmff::boxes::Extent>)>, Error> {
+/// The extents of the first `left` bytes of an item, in a file of `end` bytes.
+fn first_bytes(extents: &[Extent], mut left: u64, end: u64) -> Vec<Extent> {
+    let mut first = Vec::new();
+    for e in extents {
+        let to_end = end.saturating_sub(e.offset);
+        let length = if e.length == 0 { to_end } else { e.length }.min(left);
+        if length == 0 {
+            break;
+        }
+        left -= length;
+        first.push(Extent { length, ..*e });
+    }
+    first
+}
+
+/// What [`Need::Info`] reads: no more than the start of AV1 images.
+fn plan_info_reads(file: &HeifFile<'_>, end: u64) -> Result<Vec<(ItemId, Vec<Extent>)>, Error> {
+    let mut plan = plan_reads(file, Need::Info)?;
+    for (id, extents) in &mut plan {
+        if file.item(*id)?.item_type.0 == *b"av01" {
+            *extents = first_bytes(extents, AV1_HEAD as u64, end);
+        }
+    }
+    Ok(plan)
+}
+
+fn plan_reads(file: &HeifFile<'_>, need: Need) -> Result<Vec<(ItemId, Vec<Extent>)>, Error> {
     let wanted = wanted_items(file, need);
     plan_reads_for_items(file, &wanted)
 }
@@ -946,7 +970,7 @@ fn plan_reads(
 fn plan_reads_for_items(
     file: &HeifFile<'_>,
     wanted: &[ItemId],
-) -> Result<Vec<(ItemId, Vec<heifer_isobmff::boxes::Extent>)>, Error> {
+) -> Result<Vec<(ItemId, Vec<Extent>)>, Error> {
     let mut plan = Vec::new();
     for &id in wanted {
         let item = file.item(id)?;
@@ -967,7 +991,8 @@ enum Need {
     Region(Region),
     /// The metadata items of the primary image only.
     Metadata,
-    /// Small derived-item descriptors (`grid`, `iovl`) needed for container info only.
+    /// Small derived-item descriptors (`grid`, `iovl`) needed for container info only, and AV1
+    /// images whose colour matrix is only in their data.
     Info,
     /// The smallest embedded thumbnail (`thmb`) item and its metadata/auxiliary planes only.
     Thumbnail,
@@ -984,7 +1009,7 @@ enum Need {
 struct Loaded {
     buffer: Vec<u8>,
     /// New extents of the items read from the file; other file-stored items are dropped.
-    locations: HashMap<ItemId, Vec<heifer_isobmff::boxes::Extent>>,
+    locations: HashMap<ItemId, Vec<Extent>>,
 }
 
 impl Loaded {
@@ -1016,7 +1041,7 @@ impl Loaded {
             if is_grid {
                 let info_plan = {
                     let head_file = HeifFile::parse(&head).map_err(Error::from)?;
-                    plan_reads(&head_file, Need::Info)?
+                    plan_info_reads(&head_file, end)?
                 };
                 let info_loaded =
                     Self::from_plan(&mut reader, end, head.clone(), &info_plan, control)?;
@@ -1041,7 +1066,7 @@ impl Loaded {
         reader: &mut R,
         end: u64,
         head: Vec<u8>,
-        plan: &[(ItemId, Vec<heifer_isobmff::boxes::Extent>)],
+        plan: &[(ItemId, Vec<Extent>)],
         control: Option<&DecodeControl>,
     ) -> Result<Self, ReadError> {
         if plan.is_empty() {
@@ -1083,7 +1108,7 @@ impl Loaded {
                     usize::try_from(length).map_err(|_| Error::Invalid("item extent too large"))?;
                 data.resize(data.len() + length_usize, 0);
                 reader.read_exact(&mut data[at as usize..])?;
-                extents.push(heifer_isobmff::boxes::Extent {
+                extents.push(Extent {
                     offset: at,
                     length,
                     index: e.index,
@@ -1192,12 +1217,13 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
         links.entry(reference.from).or_default().push(reference);
     }
     match need {
-        // Only the descriptors of derived images: no pixel data.
+        // Only the descriptors of derived images: no pixel data, but for AV1 images that need it.
         Need::Info => {
             add_image_items(file, &links, primary, true, &mut wanted);
             wanted.retain(|&id| {
                 file.item(id)
                     .is_ok_and(|item| matches!(&item.item_type.0, b"grid" | b"iovl"))
+                    || matrix_is_in_av1_data(file, id).unwrap_or(false)
             });
         }
         Need::GainMap => add_gain_map_items(file, &links, &mut wanted),
