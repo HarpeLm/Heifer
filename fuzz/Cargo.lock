@@ -131,6 +131,8 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-webp-dec",
+ "heifer-webp-enc",
  "image",
  "libfuzzer-sys",
 ]
@@ -149,6 +151,21 @@ dependencies = [
 [[package]]
 name = "heifer-isobmff"
 version = "1.9.0"
+
+[[package]]
+name = "heifer-webp-dec"
+version = "1.9.0"
+dependencies = [
+ "heifer-core",
+]
+
+[[package]]
+name = "heifer-webp-enc"
+version = "1.9.0"
+dependencies = [
+ "heifer-core",
+ "heifer-webp-dec",
+]
 
 [[package]]
 name = "image"

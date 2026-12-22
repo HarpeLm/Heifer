@@ -6,6 +6,7 @@ encoders), with ffmpeg (with libx265) and Python 3 with numpy:
 
     python3 benchmarks/run.py                 # everything
     python3 benchmarks/run.py --decode-only   # HEIC decoding only, in Rust and in Node
+    python3 benchmarks/run.py --webp-only     # WebP only; the other results are those of the last run
 
 The JavaScript part also needs Node and the heifer-js package built (scripts/build-npm.sh). The test images come from the system (the Portrait backgrounds of macOS) or are generated, so
 the measurements can be reproduced on any Mac.
@@ -399,6 +400,20 @@ def bench_libheif(image, threads):
                        "bd_rate": bd, "bd_rate_ssim": bd_ssim}}
 
 
+def pan_frames(photo):
+    """10 frames of 640x360, that pan over `photo`."""
+    seq_dir = os.path.join(WORK, "pan")
+    os.makedirs(seq_dir, exist_ok=True)
+    frames = []
+    for i in range(10):
+        fp = os.path.join(seq_dir, f"f_{i:02d}.png")
+        if not os.path.exists(fp):
+            run(["ffmpeg", "-loglevel", "error", "-y", "-i", photo,
+                 "-vf", f"crop=640:360:{i * 8}:{i * 4}", fp], check=True)
+        frames.append(fp)
+    return frames
+
+
 def bench_avif(images, threads):
     """AVIF still & .avis sequence benchmarks against avifenc/avifdec, dav1d, ravif, SvtAv1EncApp."""
     tools = {
@@ -573,16 +588,10 @@ def bench_avif(images, threads):
         encode_summary.append({"name": name, "bd_psnr": bd_p, "bd_ssim": bd_s, "avg_ms": avg_ms, "points": pts})
         print(f"avif encode {name:18} avg {fmt_ms(avg_ms)} BD-PSNR={bd_p} BD-SSIM={bd_s}")
 
-    # 3. .avis sequence encode & decode (10 frames 640x360 panning crop from photo.png).
+    # 3. .avis sequence encode & decode.
     seq_dir = os.path.join(out, "seq")
     os.makedirs(seq_dir, exist_ok=True)
-    seq_frames = []
-    for i in range(10):
-        fp = os.path.join(seq_dir, f"f_{i:02d}.png")
-        if not os.path.exists(fp):
-            run(["ffmpeg", "-loglevel", "error", "-y", "-i", photo,
-                 "-vf", f"crop=640:360:{i * 8}:{i * 4}", fp], check=True)
-        seq_frames.append(fp)
+    seq_frames = pan_frames(photo)
 
     avis_rows = []
     for q_val, label in [("60", "heifer (medium, q=60)"), ("85", "heifer (medium, q=85)")]:
@@ -636,6 +645,102 @@ def bench_avif(images, threads):
     }
 
 
+def bench_webp(images, threads):
+    """WebP decoding and encoding against libwebp (`cwebp`, `dwebp`). Its tools print the time of the
+    codec alone (`-v`), which is compared with heifer's in-process time; `-mt` is their only thread
+    setting."""
+    if not all(shutil.which(tool) for tool in ("cwebp", "dwebp", "img2webp")):
+        return None
+    out = os.path.join(WORK, "webp")
+    os.makedirs(out, exist_ok=True)
+    photo, graphics, photo12, alpha = images
+    stem = lambda path: os.path.splitext(os.path.basename(path))[0]
+
+    def tool_ms(cmd, runs):
+        times = []
+        for _ in range(runs):
+            r = run(cmd, check=True)
+            times.append(float(re.search(r"Time to (?:en|de)code picture: ([\d.]+)s", r.stderr + r.stdout).group(1)) * 1000)
+        return statistics.median(times)
+
+    # 1. Decoding to RGBA, of files made by libwebp's tools.
+    files = []
+    for label, src, args in [("lossy, 2 MP", photo, ["-q", "80"]), ("lossy, 12 MP", photo12, ["-q", "80"]),
+                             ("lossy with alpha", alpha, ["-q", "80"]), ("lossless photo", photo, ["-lossless"]),
+                             ("lossless graphics", graphics, ["-lossless"])]:
+        webp = os.path.join(out, label.replace(" ", "_").replace(",", "") + ".webp")
+        run(["cwebp", "-quiet", *args, src, "-o", webp], check=True)
+        files.append((label, webp, "heifer-webp"))
+    for label, args in [("lossy animation, 10 frames", ["-lossy", "-q", "75"]),
+                        ("lossless animation, 10 frames", ["-lossless"])]:
+        webp = os.path.join(out, label.split(",")[0].replace(" ", "_") + ".webp")
+        run(["img2webp", *args, "-d", "40", *pan_frames(photo), "-o", webp], check=True)
+        files.append((label, webp, "heifer-webp-animation"))
+    decode_rows = []
+    for label, webp, decoder in files:
+        row = {"label": label, "size": os.path.getsize(webp)}
+        for key, n in (("t1", 1), ("tall", threads)):
+            name, *rest = run([HARNESS, "decode", webp, str(n), out, decoder]).stdout.strip().split("\t")
+            if rest[0] in ("ERR", "PANIC"):
+                row["err"] = " ".join(rest)
+            else:
+                row[key] = float(rest[0])
+        # dwebp does not read animations.
+        if decoder == "heifer-webp" and "err" not in row:
+            row["dwebp_t1"] = tool_ms(["dwebp", "-v", "-pam", webp], 5)
+            row["dwebp_tall"] = tool_ms(["dwebp", "-v", "-mt", "-pam", webp], 5)
+            pam = os.path.join(out, "dwebp.pam")
+            run(["dwebp", "-quiet", "-pam", webp, "-o", pam], check=True)
+            pixels = open(pam, "rb").read().split(b"ENDHDR\n", 1)[1]
+            row["same"] = pixels == open(os.path.join(out, f"{decoder}.rgba"), "rb").read()
+        print(f"webp decode {label:30} {row}")
+        decode_rows.append(row)
+
+    def encoded(src, mode, cwebp):
+        """[(encoder, quality, path, ms on every core, ms on one)] for one image."""
+        enc_dir = os.path.join(out, f"{stem(src)}-{mode}")
+        points = []
+        for line in run([HARNESS, "webp-encode", src, enc_dir, mode], check=True).stdout.splitlines():
+            name, q, _, ms, ms1, path = line.split("\t")
+            points.append((name, int(q), path, float(ms), float(ms1)))
+        for name, q, args in cwebp:
+            path = os.path.join(enc_dir, f"{name.replace(' ', '')}_q{q}.webp")
+            cmd = ["cwebp", "-v", *args, src, "-o", path]
+            points.append((name, q, path, tool_ms([*cmd, "-mt"], 3), tool_ms(cmd, 3)))
+        return points
+
+    # 2. Lossy encoding: size at equal quality.
+    series = {}
+    lossy = [(f"cwebp -m {m}", q, ["-m", m, "-q", str(q)]) for m in ("4", "6") for q in (40, 60, 75, 85, 95)]
+    for name, q, path, ms, ms1 in encoded(photo, "lossy", lossy):
+        png = path + ".png"
+        run(["dwebp", "-quiet", path, "-o", png], check=True)
+        series.setdefault(name, []).append({"q": q, "size": os.path.getsize(path), "psnr": rgb_psnr(photo, png),
+                                            "ssim": rgb_ssim(photo, png), "ms": ms, "ms1": ms1})
+    curve = lambda name, key: [(p["size"], ssim_db(p["ssim"]) if key == "ssim" else p["psnr"]) for p in series[name]]
+    lossy_rows = []
+    for name, points in series.items():
+        row = {"name": name, "points": points, "ms": statistics.mean(p["ms"] for p in points),
+               "ms1": statistics.mean(p["ms1"] for p in points)}
+        if name != "heifer-medium":
+            row["bd_psnr"] = bd_rate(curve("heifer-medium", "psnr"), curve(name, "psnr"))
+            row["bd_ssim"] = bd_rate(curve("heifer-medium", "ssim"), curve(name, "ssim"))
+        print(f"webp lossy {name:14} {row['ms']:.0f} / {row['ms1']:.0f} ms, "
+              f"BD-PSNR={row.get('bd_psnr')} BD-SSIM={row.get('bd_ssim')}")
+        lossy_rows.append(row)
+
+    # 3. Lossless encoding. `-exact` keeps the colours of transparent pixels, as heifer does.
+    lossless = {}
+    levels = [("cwebp -z 6", 100, ["-z", "6", "-exact"]), ("cwebp -z 9", 100, ["-z", "9", "-exact"])]
+    for src in (photo, graphics, alpha):
+        for name, _, path, ms, ms1 in encoded(src, "lossless", levels):
+            lossless.setdefault(name, {})[stem(src)] = {"size": os.path.getsize(path), "ms": ms, "ms1": ms1}
+    for name, per in lossless.items():
+        print(f"webp lossless {name:14} {per}")
+    return {"version": tool_version(["cwebp", "-version"], r"(\d+\.\d+\.\d+)"), "decode": decode_rows,
+            "encode_image": os.path.basename(photo), "lossy": lossy_rows, "lossless": lossless}
+
+
 def machine():
     chip = run(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.strip()
     p = run(["sysctl", "-n", "hw.perflevel0.physicalcpu"]).stdout.strip()
@@ -649,7 +754,7 @@ def fmt_ms(v):
 
 
 def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc, threads, n_files,
-          libheif=None, avif=None, js=None):
+          libheif=None, avif=None, js=None, webp=None):
     L = []
     L.append("# Benchmarks\n")
     L.append(f"heifer {heifer_version} against the other HEIC decoders and encoders, measured "
@@ -835,6 +940,41 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
                 ps = f"{r['psnr']:.1f} dB" if r.get("psnr") is not None else "—"
                 L.append(f"| `{r['name']}` | {sz} | {fmt_ms(r['enc_ms'])} | {fmt_ms(r['dec_ms'])} | {ps} |")
             L.append("")
+    if webp:
+        L.append("## WebP\n")
+        L.append(f"Against libwebp {webp['version']}. Times are those of the codec alone, without PNG: in-process for "
+                 "heifer, printed by `cwebp -v` and `dwebp -v` (in whole milliseconds) for libwebp, whose tools only "
+                 "have `-mt` to use more threads.\n")
+        L.append("### WebP decoding\n")
+        L.append("To RGBA, median of 5 runs. Files made by `cwebp` and `img2webp`; `dwebp` does not read animations.\n")
+        L.append(f"| File | Size | heifer, 1 thread | `dwebp` | heifer, {threads} threads | `dwebp -mt` | Same pixels |")
+        L.append("|---|---|---|---|---|---|---|")
+        ms = lambda v: f"{v:.1f} ms" if v is not None else "—"
+        for r in webp["decode"]:
+            same = "—" if "same" not in r else "yes" if r["same"] else "no"
+            L.append(f"| {r['label']} | {r['size'] / 1000:.0f} KB | {r.get('err') or ms(r['t1'])} | {ms(r.get('dwebp_t1'))} | "
+                     f"{ms(r.get('tall'))} | {ms(r.get('dwebp_tall'))} | {same} |")
+        L.append("")
+        L.append(f"### Lossy WebP encoding (`{webp['encode_image']}`)\n")
+        L.append("Qualities 40 to 95. BD-rate against `heifer-medium` (negative: smaller files at equal quality), "
+                 "mean of the median times of 3 runs. The times of `cwebp` leave out the conversion to YUV, which it "
+                 "does while it reads the PNG.\n")
+        L.append(f"| Encoder | BD-rate (PSNR) | BD-rate (SSIM) | 1 thread | {threads} threads (`-mt`) |")
+        L.append("|---|---|---|---|---|")
+        for r in webp["lossy"]:
+            bd = lambda key: ("reference" if key not in r else
+                              f"{r[key]:+.1f}%" if r[key] is not None else "no overlap")
+            L.append(f"| `{r['name']}` | {bd('bd_psnr')} | {bd('bd_ssim')} | {fmt_ms(r['ms1'])} | {fmt_ms(r['ms'])} |")
+        L.append("")
+        L.append("### Lossless WebP encoding\n")
+        images = list(next(iter(webp["lossless"].values())))
+        L.append("Size of each image, and time for all of them (median of 3 runs).\n")
+        L.append("| Encoder | " + " | ".join(f"`{i}`" for i in images) + f" | 1 thread | {threads} threads (`-mt`) |")
+        L.append("|---" * (len(images) + 3) + "|")
+        for name, per in webp["lossless"].items():
+            L.append(f"| `{name}` | " + " | ".join(f"{per[i]['size'] / 1000:.1f} KB" for i in images) +
+                     f" | {fmt_ms(sum(r['ms1'] for r in per.values()))} | {fmt_ms(sum(r['ms'] for r in per.values()))} |")
+        L.append("")
     path = os.path.join(ROOT, "docs/BENCHMARKS.md")
     open(path, "w").write("\n".join(L))
     return path
@@ -848,7 +988,7 @@ def main():
         machine_desc, threads = machine()
         heifer_version, vers, ffmpeg_version = versions()
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js"), r.get("webp")))
         return
     if sys.argv[1:] == ["--decode-only"]:
         # HEIC decoding, in Rust and in JavaScript, keeping the other measurements.
@@ -862,19 +1002,22 @@ def main():
         json.dump(r, open(res_path, "w"), indent=1, default=str)
         heifer_version, vers, ffmpeg_version = versions()
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js"), r.get("webp")))
         return
-    if sys.argv[1:] == ["--avif-only"]:
+    if sys.argv[1:] in (["--avif-only"], ["--webp-only"]):
         build()
         decode_set, encode_set = prepare()
         machine_desc, threads = machine()
         heifer_version, vers, ffmpeg_version = versions()
         res_path = os.path.join(WORK, "results.json")
         r = json.load(open(res_path)) if os.path.exists(res_path) else {}
-        r["avif"] = bench_avif(encode_set, threads)
+        if sys.argv[1] == "--avif-only":
+            r["avif"] = bench_avif(encode_set, threads)
+        else:
+            r["webp"] = bench_webp([*encode_set, os.path.join(WORK, "alpha.png")], threads)
         json.dump(r, open(res_path, "w"), indent=1, default=str)
         print(write(r["decode"], r["encode"], r["x265"], heifer_version, vers, ffmpeg_version,
-                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js")))
+                    machine_desc, threads, len(decode_set), r.get("libheif"), r.get("avif"), r.get("js"), r.get("webp")))
         return
     build()
     decode_set, encode_set = prepare()
@@ -884,12 +1027,14 @@ def main():
     x265 = bench_x265(encode_set[0])
     libheif = bench_libheif(encode_set[2], threads)
     avif = bench_avif(encode_set, threads)
+    webp = bench_webp([*encode_set, os.path.join(WORK, "alpha.png")], threads)
     js = bench_js(decode_set)
     heifer_version, vers, ffmpeg_version = versions()
-    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif, "avif": avif, "js": js},
+    json.dump({"decode": decode, "encode": encode, "x265": x265, "libheif": libheif, "avif": avif, "js": js,
+               "webp": webp},
               open(os.path.join(WORK, "results.json"), "w"), indent=1, default=str)
     print(write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_desc,
-                threads, len(decode_set), libheif, avif, js))
+                threads, len(decode_set), libheif, avif, js, webp))
 
 
 if __name__ == "__main__":
