@@ -1,0 +1,125 @@
+//! Pixels that a clean aperture (`clap`) leaves out must not show in those it keeps.
+#![cfg(feature = "encoder")]
+
+use heifer::{EncodeOptions, Image, MetadataPatch, Options, Region, TransformAction};
+use heifer_isobmff::CleanAperture;
+use heifer_isobmff::HeifFile;
+use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+
+/// Size of the coded pictures, and the grey pixels of the whole image. The others are red.
+const SIZE: u32 = 64;
+const GREY: Region = Region::new(16, 32, 80, 64);
+
+/// The 4:2:0 HEIC file of the `SIZE`×`SIZE` tile at `x0`, `y0` of the image.
+fn tile(x0: u32, y0: u32, depth: u8) -> Vec<u8> {
+    let max = (1u32 << depth) - 1;
+    let mut image = Image::filled(SIZE, SIZE, depth, [max as u16; 4]);
+    for (i, px) in (0..).zip(image.data.chunks_exact_mut(4)) {
+        let (x, y) = (x0 + i % SIZE, y0 + i / SIZE);
+        let inside = |v: u32, start: u32, len: u32| (start..start + len).contains(&v);
+        if inside(x, GREY.x, GREY.width) && inside(y, GREY.y, GREY.height) {
+            px[..3].fill((max / 2) as u16);
+        } else {
+            px[1..3].fill(0);
+        }
+    }
+    let options = EncodeOptions::new().with_quality(100).with_bit_depth(depth);
+    heifer::encode(&image, &options).unwrap()
+}
+
+/// A grid of 2×2 tiles.
+fn grid(depth: u8) -> Vec<u8> {
+    let mut writer = HeifWriter::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let bytes = tile(i % 2 * SIZE, i / 2 * SIZE, depth);
+        let file = HeifFile::parse(&bytes).unwrap();
+        let config = file.hevc_config(file.primary_id).unwrap().unwrap().clone();
+        let data = file.item_data(file.primary_id).unwrap();
+        let mut slices = Vec::new();
+        let mut rest = &data[..];
+        while let Some((length, tail)) = rest.split_first_chunk() {
+            let (slice, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
+            slices.push(slice.to_vec());
+            rest = tail;
+        }
+        let mut spec = ImageSpec::new(SIZE, SIZE, config, &slices);
+        spec.hidden = true;
+        ids.push(writer.add_image(&spec));
+    }
+    let grid = writer.add_grid(2, 2, 2 * SIZE, 2 * SIZE, &ids, None, None);
+    writer.set_primary(grid);
+    writer.finish()
+}
+
+/// Sets the aperture `kept` of an image of `size`×`size`.
+fn clapped(bytes: &[u8], size: u32, kept: Region) -> Vec<u8> {
+    let offset = |start: u32, len: u32| (2 * start + len) as i32 - size as i32;
+    let patch = MetadataPatch::default().with_clean_aperture(TransformAction::Set(CleanAperture {
+        width: (kept.width, 1),
+        height: (kept.height, 1),
+        horiz_offset: (offset(kept.x, kept.width), 2),
+        vert_offset: (offset(kept.y, kept.height), 2),
+    }));
+    heifer::remux_metadata(bytes, &patch).unwrap()
+}
+
+fn check(file: &[u8], kept: Region, depth: u8) {
+    let one = Options::new().with_max_threads(1);
+    let image = heifer::decode_with_options(file, &one).unwrap();
+    assert_eq!((image.width, image.height), (kept.width, kept.height));
+    let grey = (1i32 << (depth - 1)) - 1;
+    for (i, px) in image.data.chunks_exact(4).enumerate() {
+        let far = px[..3].iter().map(|&v| (i32::from(v) - grey).abs()).max();
+        let at = (i as u32 % kept.width, i as u32 / kept.width);
+        assert!(far.unwrap() <= 8 << (depth - 8), "{px:?} at {at:?}");
+    }
+    // The other ways to the same pixels.
+    let all = Options::new();
+    assert_eq!(heifer::decode_with_options(file, &all).unwrap(), image);
+    let mut bytes = std::io::Cursor::new(file);
+    assert_eq!(heifer::decode_reader(&mut bytes).unwrap(), image);
+    if depth == 8 {
+        let small = heifer::decode_rgba8(file, &all).unwrap();
+        assert!(
+            small
+                .data
+                .iter()
+                .zip(&image.data)
+                .all(|(&a, &b)| u16::from(a) == b)
+        );
+    }
+    for region in [
+        Region::new(0, 0, 5, 5),
+        Region::new(kept.width - 7, kept.height - 5, 7, 5),
+        Region::new(3, 1, kept.width / 2, kept.height / 2),
+    ] {
+        for options in [one, all] {
+            assert_eq!(
+                heifer::decode_region_with_options(file, region, &options).unwrap(),
+                image.crop(region.x, region.y, region.width, region.height)
+            );
+        }
+    }
+}
+
+#[test]
+fn chroma_stops_at_the_aperture() {
+    for depth in [8, 10] {
+        // Up to the red pixels at the right and bottom, but not at the left and top, where the
+        // encoder already blends them into the first chroma sample.
+        for (x0, y0) in [(0, 0), (SIZE, 0), (0, SIZE), (SIZE, SIZE)] {
+            let (left, top) = ((GREY.x + 8).max(x0) - x0, (GREY.y + 8).max(y0) - y0);
+            let right = (GREY.x + GREY.width - x0).min(SIZE);
+            let bottom = (GREY.y + GREY.height - y0).min(SIZE);
+            let kept = Region::new(left, top, right - left, bottom - top);
+            check(&clapped(&tile(x0, y0, depth), SIZE, kept), kept, depth);
+        }
+        let file = grid(depth);
+        let kept = Region::new(24, 40, 72, 56);
+        check(&clapped(&file, 2 * SIZE, kept), kept, depth);
+        // Odd edges.
+        let kept = Region::new(25, 41, 69, 53);
+        check(&clapped(&file, 2 * SIZE, kept), kept, depth);
+    }
+}

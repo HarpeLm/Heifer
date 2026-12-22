@@ -10,9 +10,9 @@
 //!
 //! By default, images are converted to YCbCr 4:2:0 (BT.601 matrix, full range, sRGB colour
 //! space), in 10 bits (HEVC Main 10) when the image has more than 8 bits per sample, and coded
-//! as 512×512 tiles of a `grid` image, encoded in parallel, like the photos of iPhones. Images
-//! of at most 512×512 pixels are coded as a single picture. The alpha channel, if any sample is
-//! not opaque, is coded as a monochrome auxiliary image.
+//! as a single picture. Images of more than 2048 pixels a side, or 2 megapixels in all, are cut
+//! into the tiles of a `grid` image, coded and read in parallel, like the photos of iPhones. The
+//! alpha channel, if any sample is not opaque, is coded as a monochrome auxiliary image.
 //!
 //! [`EncodeOptions::format`] selects 4:2:2, full-resolution chroma (4:4:4) or lossless GBR coding instead.
 //! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
@@ -37,8 +37,28 @@ mod tiff;
 #[cfg(feature = "webp-encoder")]
 mod webp;
 
-/// Size of grid tiles.
+/// Size of the grid tiles of AVIF images.
 const TILE: u32 = 1024;
+
+/// Longest side and most samples of an HEVC image coded as a single picture. Tiles cost the
+/// predictions across their edges, but larger images are read much faster on several cores.
+const MAX_PICTURE: (u32, u64) = (2048, 1 << 21);
+
+/// Number of columns and rows of pictures that code an HEVC image, and their size: tiles of about
+/// a megapixel, that share the image evenly.
+fn hevc_tiles(width: u32, height: u32) -> (u32, u32, (u32, u32)) {
+    if width.max(height) <= MAX_PICTURE.0 && u64::from(width) * u64::from(height) <= MAX_PICTURE.1 {
+        return (1, 1, (width, height));
+    }
+    let part = |side: u32| {
+        // MIAF asks for tiles of a multiple of 64.
+        let count = ((side + 512) / 1024).max(1);
+        side.div_ceil(count).next_multiple_of(64)
+    };
+    let tile = (part(width), part(height));
+    // Rounded up, the tiles of a long side may be fewer.
+    (width.div_ceil(tile.0), height.div_ceil(tile.1), tile)
+}
 
 /// Chroma format and coding mode of an encoded image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -373,7 +393,10 @@ pub fn encode_rgba8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgba.len(), 4)?;
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+    // Long runs first, whose loop has no early exit: vector instructions apply.
+    let has_alpha = rgba
+        .chunks(4096)
+        .any(|run| run.chunks_exact(4).fold(255, |all, p| all & p[3]) != 255);
     encode_pixels(width, height, 8, has_alpha, None, options, |i| {
         let p = &rgba[i * 4..i * 4 + 4];
         [p[0], p[1], p[2], p[3]].map(u16::from)
@@ -1020,7 +1043,7 @@ fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
     map
 }
 
-/// Encodes `map` (one byte per sample) as a hidden monochrome image or grid of 512×512 tiles.
+/// Encodes `map` (one byte per sample) as a hidden monochrome image or grid.
 fn encode_monochrome(
     writer: &mut HeifWriter,
     width: u32,
@@ -1043,7 +1066,8 @@ fn encode_monochrome(
         .with_qp(options.qp())
         .with_speed(options.speed.preset())
         .with_threads(options.threads());
-    if width <= TILE && height <= TILE {
+    let (columns, rows, tile) = hevc_tiles(width, height);
+    if columns * rows == 1 {
         let picture = encode_region(
             &source,
             (0, 0),
@@ -1062,16 +1086,13 @@ fn encode_monochrome(
             None,
         ));
     }
-    let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
     if columns > 256 || rows > 256 {
-        return Err(Error::Invalid(
-            "image too large for a grid of 512×512 tiles",
-        ));
+        return Err(Error::Invalid("image too large for a grid of tiles"));
     }
     let pictures = encode_tiles(
         &source,
-        columns,
-        rows,
+        (columns, rows),
+        tile,
         true,
         &config,
         EncodeFormat::Ycbcr420,
@@ -1079,7 +1100,7 @@ fn encode_monochrome(
     )?;
     let ids: Vec<ItemId> = pictures
         .iter()
-        .map(|p| add_picture(writer, p, (TILE, TILE), true, 8, None, None))
+        .map(|p| add_picture(writer, p, tile, true, 8, None, None))
         .collect();
     Ok(writer.add_hidden_grid(rows as u16, columns as u16, width, height, &ids, None))
 }
@@ -1199,7 +1220,12 @@ fn encode_into(
     let main = |writer: &mut HeifWriter| {
         encode_image(&source, has_alpha, icc, options, options.format, writer)
     };
-    let (image, thumb) = if width.max(height) <= TILE {
+    let min_pixels = match options.codec {
+        EncodeCodec::Hevc => HEVC_THUMBNAIL_PIXELS,
+        _ => 0,
+    };
+    let small = u64::from(width) * u64::from(height) < min_pixels;
+    let (image, thumb) = if small || width.max(height) <= TILE {
         (main(writer), None)
     } else if options.threads() > 1 {
         // The thumbnail is coded on a thread of its own while the image is: it would otherwise
@@ -1253,6 +1279,10 @@ struct Source<F> {
 
 /// Longest side of thumbnails, in pixels (as in iPhone photos).
 const THUMBNAIL: u32 = 320;
+
+/// Fewest pixels of an HEVC image that gets a thumbnail. Below, it would be 5 to 20% of the file,
+/// to spare viewers a few milliseconds.
+const HEVC_THUMBNAIL_PIXELS: u64 = 1 << 22;
 
 /// A thumbnail of the image: its size and RGBA pixels, each the average of the pixels it
 /// covers.
@@ -1310,7 +1340,12 @@ enum Coded {
     /// One picture, and its alpha picture.
     Single(EncodedPicture, Option<EncodedPicture>),
     /// Columns, rows, the tiles of a grid row by row, and those of its alpha grid.
-    Grid(u32, u32, Vec<EncodedPicture>, Option<Vec<EncodedPicture>>),
+    Grid(
+        (u32, u32),
+        (u32, u32),
+        Vec<EncodedPicture>,
+        Option<Vec<EncodedPicture>>,
+    ),
     #[cfg(feature = "avif-encoder")]
     Av1(avif::Coded),
 }
@@ -1353,7 +1388,8 @@ fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
     // Alpha edges are visible: code the alpha plane a little better.
     let alpha = color.with_qp(qp.saturating_sub(4)).with_colour((2, 2, 2));
 
-    if width <= TILE && height <= TILE {
+    let (columns, rows, tile) = hevc_tiles(width, height);
+    if columns * rows == 1 {
         let picture = encode_region(source, (0, 0), (width, height), false, &color, format)?;
         let alpha = if has_alpha {
             // Same coded size as the colour picture, so that both are cropped alike.
@@ -1365,21 +1401,19 @@ fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
         return Ok(Coded::Single(picture, alpha));
     }
 
-    let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
     if columns > 256 || rows > 256 {
-        return Err(Error::Invalid(
-            "image too large for a grid of 512×512 tiles",
-        ));
+        return Err(Error::Invalid("image too large for a grid of tiles"));
     }
-    let tiles = encode_tiles(source, columns, rows, false, &color, format, options)?;
+    let grid = (columns, rows);
+    let tiles = encode_tiles(source, grid, tile, false, &color, format, options)?;
     let alpha = if has_alpha {
         Some(encode_tiles(
-            source, columns, rows, true, &alpha, format, options,
+            source, grid, tile, true, &alpha, format, options,
         )?)
     } else {
         None
     };
-    Ok(Coded::Grid(columns, rows, tiles, alpha))
+    Ok(Coded::Grid(grid, tile, tiles, alpha))
 }
 
 /// Writes an image coded by [`code_image`] into `writer`; returns the ID of the image (picture
@@ -1416,10 +1450,10 @@ fn add_image(
             }
             image
         }
-        Coded::Grid(columns, rows, tiles, alpha) => {
+        Coded::Grid((columns, rows), tile, tiles, alpha) => {
             let ids: Vec<ItemId> = tiles
                 .iter()
-                .map(|t| add_picture(writer, t, (TILE, TILE), true, bit_depth, nclx, icc))
+                .map(|t| add_picture(writer, t, tile, true, bit_depth, nclx, icc))
                 .collect();
             let grid =
                 writer.add_grid(rows as u16, columns as u16, width, height, &ids, nclx, None);
@@ -1429,7 +1463,7 @@ fn add_image(
             if let Some(tiles) = alpha {
                 let ids: Vec<ItemId> = tiles
                     .iter()
-                    .map(|t| add_picture(writer, t, (TILE, TILE), true, bit_depth, None, None))
+                    .map(|t| add_picture(writer, t, tile, true, bit_depth, None, None))
                     .collect();
                 let alpha = writer.add_grid(
                     rows as u16,
@@ -1451,8 +1485,8 @@ fn add_image(
 /// Encodes all the tiles of a grid, in parallel. Returns them row by row.
 fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     source: &Source<F>,
-    columns: u32,
-    rows: u32,
+    (columns, rows): (u32, u32),
+    size: (u32, u32),
     alpha: bool,
     config: &EncoderConfig,
     format: EncodeFormat,
@@ -1464,8 +1498,8 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     // thread has its own encoder state.
     let config = &config.with_threads(options.threads().div_ceil(threads.max(1)));
     let tile = |i: usize| {
-        let origin = ((i as u32 % columns) * TILE, (i as u32 / columns) * TILE);
-        encode_region(source, origin, (TILE, TILE), alpha, config, format)
+        let origin = ((i as u32 % columns) * size.0, (i as u32 / columns) * size.1);
+        encode_region(source, origin, size, alpha, config, format)
     };
     if threads <= 1 {
         // No thread at all: WebAssembly without threads cannot spawn any.
@@ -1518,7 +1552,7 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     let bit_depth = source.bit_depth;
     let lossless = format == EncodeFormat::Lossless;
     if alpha {
-        let a: Vec<u16> = (0..w * h).map(|i| at(i % w, i / w)[3]).collect();
+        let [a] = split_planes(source, origin, (w, h), config.threads, |p| [p[3]]);
         let planes = Planes16 {
             y: &a,
             chroma: None,
@@ -1530,7 +1564,9 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
         )?);
     }
     if lossless {
-        let (g, b, r) = gbr_planes(&at, w, h);
+        let [g, b, r] = split_planes(source, origin, (w, h), config.threads, |[r, g, b, _]| {
+            [g, b, r]
+        });
         let planes = Planes16 {
             y: &g,
             chroma: Some((&b, &r)),
@@ -1571,6 +1607,51 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     } else {
         Ok(encode_picture16(size.0, size.1, planes, config)?)
     }
+}
+
+/// The planes that `pick` makes of the pixels of a region, converted on `threads` threads. Pixels
+/// outside the image repeat the nearest edge.
+fn split_planes<const N: usize>(
+    source: &Source<impl Fn(usize) -> [u16; 4] + Sync>,
+    origin: (u32, u32),
+    (w, h): (usize, usize),
+    threads: usize,
+    pick: impl Fn([u16; 4]) -> [u16; N] + Sync,
+) -> [Vec<u16>; N] {
+    let (width, height) = (source.width as usize, source.height as usize);
+    let (x0, y0) = (origin.0 as usize, origin.1 as usize);
+    let inside = w.min(width - x0);
+    let mut planes = [(); N].map(|()| vec![0; w * h]);
+    let convert = |first: usize, mut rows: [&mut [u16]; N]| {
+        for y in 0..rows[0].len() / w {
+            let start = (y0 + first + y).min(height - 1) * width + x0;
+            let mut out = rows.each_mut().map(|plane| &mut plane[y * w..][..w]);
+            for i in 0..inside {
+                let values = pick((source.pixel)(start + i));
+                for (out, v) in out.iter_mut().zip(values) {
+                    out[i] = v;
+                }
+            }
+            for out in out {
+                let edge = out[inside - 1];
+                out[inside..].fill(edge);
+            }
+        }
+    };
+    let band = h.div_ceil(threads.max(1));
+    if band == h {
+        convert(0, planes.each_mut().map(|p| &mut p[..]));
+        return planes;
+    }
+    let mut parts = planes.each_mut().map(|p| p.chunks_mut(band * w));
+    std::thread::scope(|scope| {
+        for first in (0..h).step_by(band) {
+            let rows = parts.each_mut().map(|p| p.next().unwrap_or_default());
+            let convert = &convert;
+            scope.spawn(move || convert(first, rows));
+        }
+    });
+    planes
 }
 
 /// Converts RGBA pixels into GBR planes (G = Y, B = Cb, R = Cr) with identity colour matrix for

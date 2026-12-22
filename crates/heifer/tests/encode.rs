@@ -91,12 +91,23 @@ fn tiny_images() {
 
 #[test]
 fn grid_images() {
-    // 2×1 tiles (TILE = 1024), the last column partly outside the image.
-    let (heic, _, p) = round_trip(1100, 700, false, 80);
+    // 4×1 tiles of 1088×128: both dimensions are partly outside the image.
+    let (heic, _, p) = round_trip(4200, 100, false, 80);
     assert!(p > 35.0, "{p:.1} dB");
     let file = heifer::HeifFile::parse(&heic).unwrap();
     let grid = file.grid(file.primary_id).unwrap();
-    assert_eq!((grid.rows, grid.columns), (1, 2));
+    assert_eq!((grid.rows, grid.columns), (1, 4));
+
+    // Every tile holds a part of a very long image, whose tiles are rounded up to 1088.
+    let (heic, ..) = round_trip(31_231, 8, false, 80);
+    let file = heifer::HeifFile::parse(&heic).unwrap();
+    assert_eq!(file.grid(file.primary_id).unwrap().columns, 29);
+
+    // One picture as long as it fits, and no thumbnail for a small image.
+    let (heic, ..) = round_trip(2048, 70, false, 80);
+    let file = heifer::HeifFile::parse(&heic).unwrap();
+    assert_eq!(&file.primary_item().unwrap().item_type.0, b"hvc1");
+    assert!(heifer::decode_thumbnail(&heic).unwrap().is_none());
 }
 
 #[test]
@@ -218,21 +229,22 @@ fn deep_images_are_coded_in_10_bits() {
 
 #[test]
 fn large_images_get_a_thumbnail() {
-    let (w, h) = (1100, 700);
+    let (w, h) = (2560, 1640); // just over 4 megapixels
     let rgba = test_image(w, h, true);
-    let heic = encode_rgba8(w, h, &rgba, &EncodeOptions::default()).unwrap();
+    let options = EncodeOptions::default().with_speed(heifer::EncodeSpeed::Fast);
+    let heic = encode_rgba8(w, h, &rgba, &options).unwrap();
     let thumb = heifer::decode_thumbnail(&heic)
         .unwrap()
         .expect("a thumbnail");
     // Longest side 320, same aspect ratio, alpha kept.
-    assert_eq!((thumb.width, thumb.height), (320, 204));
+    assert_eq!((thumb.width, thumb.height), (320, 205));
     assert!(thumb.has_alpha);
     // It looks like the image: compare with a box-filtered copy of the pixels.
     let thumb8 = thumb.to_rgba8();
     let mut sum_error = 0.0;
     for (i, px) in thumb8.chunks_exact(4).enumerate() {
         let (tx, ty) = (i % 320, i / 320);
-        let (x, y) = (tx * w as usize / 320 + 1, ty * h as usize / 204 + 1);
+        let (x, y) = (tx * w as usize / 320 + 1, ty * h as usize / 205 + 1);
         let src = &rgba[(y * w as usize + x) * 4..][..3];
         sum_error += px
             .iter()
@@ -240,7 +252,7 @@ fn large_images_get_a_thumbnail() {
             .map(|(&a, &b)| f64::from(a.abs_diff(b)))
             .sum::<f64>();
     }
-    let mean = sum_error / (320.0 * 204.0 * 3.0);
+    let mean = sum_error / (320.0 * 205.0 * 3.0);
     assert!(mean < 12.0, "mean error {mean:.1}");
     // The primary image is unchanged by the thumbnail.
     assert_eq!(decode(&heic).unwrap().width, w);
@@ -248,11 +260,11 @@ fn large_images_get_a_thumbnail() {
     let thumb_srgb = heifer::decode_thumbnail_srgb_rgba8(&heic, &heifer::Options::default())
         .unwrap()
         .expect("srgb thumbnail");
-    assert_eq!((thumb_srgb.width, thumb_srgb.height), (320, 204));
+    assert_eq!((thumb_srgb.width, thumb_srgb.height), (320, 205));
     let thumb_reader = heifer::decode_thumbnail_reader(std::io::Cursor::new(&heic))
         .unwrap()
         .expect("reader thumbnail");
-    assert_eq!((thumb_reader.width, thumb_reader.height), (320, 204));
+    assert_eq!((thumb_reader.width, thumb_reader.height), (320, 205));
     let thumb_reader_srgb = heifer::decode_thumbnail_reader_srgb_rgba8(
         std::io::Cursor::new(&heic),
         &heifer::Options::default(),

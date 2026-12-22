@@ -108,6 +108,15 @@ pub(crate) fn emulation_prevention_bytes(data: &[u8]) -> usize {
     count
 }
 
+/// Tools of the Range Extensions profile that a stream turns on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RangeTools {
+    pub single_context: bool,
+    pub implicit_rdpcm: bool,
+    pub persistent_rice: bool,
+    pub cross_component: bool,
+}
+
 /// Stream parameters chosen by the encoder.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StreamParams {
@@ -138,13 +147,18 @@ pub(crate) struct StreamParams {
     pub wpp: bool,
     /// `pps_cb_qp_offset`, the same for Cr.
     pub chroma_qp_offset: i32,
+    /// Size of the coding tree blocks (log2).
+    pub log2_ctb: u8,
+    /// `max_transform_hierarchy_depth_intra` (and inter).
+    pub tu_depth: u8,
+    pub range_tools: RangeTools,
 }
 
 impl StreamParams {
     /// `general_profile_idc`: Main (1) for 8 bits, Main 10 (2) above, Range Extensions (4) for
     /// 4:2:2 and 4:4:4.
     pub(crate) fn profile_idc(&self) -> u8 {
-        if matches!(self.chroma_format, 2 | 3) {
+        if matches!(self.chroma_format, 2 | 3) || self.range_tools != RangeTools::default() {
             4
         } else if self.bit_depth > 8 {
             2
@@ -254,9 +268,9 @@ impl StreamParams {
         // Sub-layer ordering info: 1 picture buffered for still images, 2 for P-only sequences,
         // 3 with 1 reorder picture when B frames are enabled.
         self.sub_layer_ordering(&mut w);
-        w.ue(0).ue(3); // coding blocks 8×8 to 64×64
-        w.ue(0).ue(3); // transform blocks 4×4 to 32×32
-        w.ue(0).ue(u32::from(crate::encoder::MAX_TU_DEPTH)); // max_transform_hierarchy_depth_inter / intra
+        w.ue(0).ue(u32::from(self.log2_ctb) - 3); // coding blocks from 8×8
+        w.ue(0).ue(u32::from(self.log2_ctb.min(5)) - 2); // transform blocks from 4×4
+        w.ue(0).ue(u32::from(self.tu_depth)); // max_transform_hierarchy_depth_inter / intra
         // Scaling lists off; asymmetric partitions (AMP) on in sequences, where an inter
         // coding unit may choose 2N×nU/D or nL/R×2N; SAO on unless lossless; PCM off.
         w.bit(false).bit(self.inter).bit(!self.lossless).bit(false);
@@ -280,7 +294,16 @@ impl StreamParams {
             w.bit(false).bit(false).bit(false); // neutral chroma, field_seq, frame_field_info
             w.bit(false).bit(false).bit(false); // default display window, timing, restrictions
         }
-        w.bit(false); // sps_extension_present_flag
+        let tools = self.range_tools;
+        let extended = tools != RangeTools::default();
+        w.bit(extended); // sps_extension_present_flag
+        if extended {
+            w.bit(true).bits(0, 7); // sps_range_extension_flag, the other extensions
+            w.bit(false).bit(tools.single_context); // no transform_skip_rotation: ffmpeg misreads it
+            w.bit(tools.implicit_rdpcm).bit(false); // implicit and explicit RDPCM
+            w.bits(0, 3); // extended precision, no intra smoothing, high precision offsets
+            w.bit(tools.persistent_rice).bit(false); // cabac_bypass_alignment_enabled_flag
+        }
         nal_unit(NalType::Sps, &w.finish())
     }
 
@@ -309,7 +332,14 @@ impl StreamParams {
         }
         w.bit(false).bit(false); // pps_scaling_list_data_present, lists_modification_present
         w.ue(0).bit(false); // log2_parallel_merge_level_minus2, header extension
-        w.bit(false); // pps_extension_present_flag
+        w.bit(self.range_tools.cross_component); // pps_extension_present_flag
+        if self.range_tools.cross_component {
+            w.bit(true).bits(0, 7); // pps_range_extension_flag, the other extensions
+            if skip {
+                w.ue(0); // log2_max_transform_skip_block_size_minus2
+            }
+            w.bit(true).bit(false).ue(0).ue(0); // no chroma QP offset lists, SAO offset scales
+        }
         nal_unit(NalType::Pps, &w.finish())
     }
 

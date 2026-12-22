@@ -12,7 +12,7 @@ use heifer_hevc_dec::{
     nal::{NalUnit, split_annex_b},
     params::ParameterSets,
 };
-use heifer_isobmff::boxes::{ColorInfo, Property};
+use heifer_isobmff::boxes::{ColorInfo, FileType, Property};
 use hevc::{
     CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, SequenceDecoder,
     decode_picture_view_into,
@@ -184,8 +184,8 @@ pub enum FileTypeResult {
 /// Checks the type of a file from its leading bytes, without decoding it: the equivalent of
 /// `libheif`'s `heif_check_filetype`, for gating or validation before a full decode.
 ///
-/// The first 12 bytes are enough (box size, `ftyp`, major brand); any more are ignored. Only
-/// the major brand is read, as in `libheif`: HEVC images and image sequences (`heic`, `heix`,
+/// The first 12 bytes are enough (box size, `ftyp`, major brand), or 16 for the `mif3` brand,
+/// whose next four name the codec; any more are ignored. Only the major brand is read, as in `libheif`: HEVC images and image sequences (`heic`, `heix`,
 /// `hevc`, `hevx`, with the `heic` feature) and AV1 images (`avif`, with the `avif` feature) are
 /// [`FileTypeResult::Supported`], and a generic `mif1`/`mif2`/`msf1` file is
 /// [`FileTypeResult::MayBe`] even when it holds HEVC. WebP files are
@@ -226,7 +226,15 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     if data.len() < 12 {
         return FileTypeResult::MayBe;
     }
-    match &data[8..12] {
+    let mut brand = &data[8..12];
+    // The minor version of a file with a `mini` box is a brand that names its codec.
+    if brand == b"mif3" {
+        match data.get(12..16) {
+            Some(codec @ (b"heic" | b"heix" | b"avif")) => brand = codec,
+            _ => return FileTypeResult::MayBe,
+        }
+    }
+    match brand {
         // HEVC images, and HEVC image sequences.
         b"heic" | b"heix" | b"hevc" | b"hevx" if cfg!(feature = "heic") => {
             FileTypeResult::Supported
@@ -311,15 +319,18 @@ pub struct ImageInfo {
     pub has_sequence: bool,
 }
 
-pub(crate) fn classify_file_kind(major_brand: FourCC, has_sequence: bool) -> FileKind {
-    if has_sequence || matches!(&major_brand.0, b"hevc" | b"hevx" | b"msf1") {
-        FileKind::Sequence
-    } else if matches!(&major_brand.0, b"heic" | b"heix") {
-        FileKind::Heic
-    } else if &major_brand.0 == b"avif" {
-        FileKind::Avif
-    } else {
-        FileKind::Heif
+/// Kind of a file with a still image and no sequence track.
+fn classify_file_kind(file_type: &FileType) -> FileKind {
+    let brand = match &file_type.major_brand.0 {
+        // With a `mini` box, the minor version is a brand that names the codec.
+        b"mif3" => file_type.minor_version.to_be_bytes(),
+        major => *major,
+    };
+    match &brand {
+        b"hevc" | b"hevx" | b"msf1" => FileKind::Sequence,
+        b"heic" | b"heix" => FileKind::Heic,
+        b"avif" => FileKind::Avif,
+        _ => FileKind::Heif,
     }
 }
 
@@ -338,9 +349,10 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
     match HeifFile::parse(bytes) {
         Ok(file) => {
             let mut info = item_info(&file, file.primary_id)?;
-            let has_sequence = sequence::has_sequence_track(bytes);
-            info.has_sequence = has_sequence;
-            info.kind = classify_file_kind(info.major_brand, has_sequence);
+            if sequence::has_sequence_track(bytes) {
+                info.has_sequence = true;
+                info.kind = FileKind::Sequence;
+            }
             Ok(info)
         }
         Err(parse_err) => match read_sequence_only_info(bytes, |offset, len| {
@@ -371,7 +383,7 @@ pub(crate) fn read_sequence_only_info(
     for b in heifer_isobmff::BoxIter::new(bytes) {
         let b = b?;
         if &b.header.box_type.0 == b"ftyp" {
-            file_type = Some(heifer_isobmff::boxes::FileType::parse(b.content)?);
+            file_type = Some(FileType::parse(b.content)?);
             break;
         }
     }
@@ -401,7 +413,7 @@ pub fn item_info(file: &HeifFile<'_>, id: ItemId) -> Result<ImageInfo, Error> {
         height,
         bit_depth,
         has_alpha,
-        kind: classify_file_kind(file.file_type.major_brand, false),
+        kind: classify_file_kind(&file.file_type),
         major_brand: file.file_type.major_brand,
         item_type: item.item_type,
         has_primary_image: true,
@@ -1809,11 +1821,19 @@ pub(crate) fn decode_item_controlled<S: Sample>(
     let item = file.item(id)?;
     let alpha_id = find_alpha_item(file, id)?;
     let mut fused_transforms = false;
+    // Size before the leading `clap`, of an image that ends where the aperture does.
+    let mut full_size = None;
+    let mut cut = |(image, size): (Image<S>, (u32, u32))| {
+        full_size = Some(size);
+        image
+    };
     let mut image = match &item.item_type.0 {
-        b"hvc1" => decode_hvc1(file, id, options)?,
-        b"av01" => decode_av01(file, id, options)?,
-        b"unci" => uncompressed::decode(file, id, options)?,
+        b"hvc1" => cut(decode_hvc1(file, id, options)?),
+        b"av01" => cut(decode_av01(file, id, options)?),
+        b"unci" => cut(uncompressed::decode(file, id, options)?),
         b"grid" => {
+            let grid = file.grid(id)?;
+            full_size = Some((grid.output_width, grid.output_height));
             if alpha_id.is_none() {
                 if let Some((crop, xform)) = fusable_grid_transforms(file, id)? {
                     if !xform.is_identity() || crop.is_some() {
@@ -1892,10 +1912,20 @@ pub(crate) fn decode_item_controlled<S: Sample>(
                 height,
                 horiz_offset,
                 vert_offset,
-            } => clean_aperture(&image, width, height, horiz_offset, vert_offset)?,
+            } => {
+                let (w, h) = full_size.take().unwrap_or((image.width, image.height));
+                let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
+                image.crop(x, y, w, h)
+            }
             Property::Rotation(0) => image,
-            Property::Rotation(q) => image.rotate_ccw(q),
-            Property::Mirror(top_bottom) => image.mirror(top_bottom),
+            Property::Rotation(q) => {
+                full_size = None;
+                image.rotate_ccw(q)
+            }
+            Property::Mirror(top_bottom) => {
+                full_size = None;
+                image.mirror(top_bottom)
+            }
             _ => image,
         };
     }
@@ -1973,11 +2003,12 @@ pub(crate) fn resolve_matrix(
     Ok(params)
 }
 
+/// Decodes an `hvc1` item, up to its [`aperture_end`], and gives its whole size.
 fn decode_hvc1<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
-) -> Result<Image<S>, Error> {
+) -> Result<(Image<S>, (u32, u32)), Error> {
     let max_pixels = options.max_pixels_for::<S>();
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit"));
@@ -1988,7 +2019,7 @@ fn decode_hvc1<S: Sample>(
     let mut bitstream = Vec::new();
     let mut workspace = DecodeWorkspace::default();
     let predicted;
-    let mut image = {
+    let (mut image, size) = {
         let view = match file.referenced_items(id, b"pred") {
             [] => {
                 file.hevc_bitstream_into(id, &mut bitstream)?;
@@ -2016,14 +2047,16 @@ fn decode_hvc1<S: Sample>(
                 "HEVC bitstream dimensions or bit depth do not match container header",
             ));
         }
-        frame_view_to_rgba_sized_with_transfer(
+        let (end_x, end_y) = aperture_end(file, id, width, height)?;
+        let image = frame_view_to_rgba_sized_with_transfer(
             &view,
             params,
             transfer,
-            width,
-            height,
+            end_x,
+            end_y,
             options.threads(),
-        )
+        );
+        (image, (width, height))
     };
 
     // Alpha channel: an auxiliary image of type alpha referencing this item.
@@ -2033,7 +2066,7 @@ fn decode_hvc1<S: Sample>(
         }
         // An uncompressed alpha plane is samples, not an HEVC bitstream.
         if file.item(aux)?.item_type.0 == *b"unci" {
-            let alpha: Image<S> = uncompressed::decode(file, aux, options)?;
+            let (alpha, _) = uncompressed::decode::<S>(file, aux, options)?;
             attach_alpha_image(&mut image, &alpha)?;
             break;
         }
@@ -2044,16 +2077,16 @@ fn decode_hvc1<S: Sample>(
         attach_alpha_view(&mut image, &alpha, range.full_range)?;
         break;
     }
-    Ok(image)
+    Ok((image, size))
 }
 
-/// Decodes an `av01` item (AVIF), with its alpha plane if any.
+/// Decodes an `av01` item (AVIF), with its alpha plane if any, like [`decode_hvc1`].
 #[cfg(feature = "avif")]
 fn decode_av01<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
-) -> Result<Image<S>, Error> {
+) -> Result<(Image<S>, (u32, u32)), Error> {
     let max_pixels = options.max_pixels_for::<S>();
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit"));
@@ -2100,12 +2133,13 @@ fn decode_av01<S: Sample>(
         ));
     }
     check_size(width, height, max_pixels)?;
+    let (end_x, end_y) = aperture_end(file, id, width, height)?;
     let mut image = frame_view_to_rgba_sized_with_transfer(
         &view,
         params,
         transfer,
-        width,
-        height,
+        end_x,
+        end_y,
         options.threads(),
     );
     if let Some((aux, alpha)) = pre_decoded_alpha {
@@ -2115,7 +2149,7 @@ fn decode_av01<S: Sample>(
     } else if let Some(aux) = alpha_aux {
         match &file.item(aux)?.item_type.0 {
             b"unci" => {
-                let alpha: Image<S> = uncompressed::decode(file, aux, options)?;
+                let (alpha, _) = uncompressed::decode::<S>(file, aux, options)?;
                 attach_alpha_image(&mut image, &alpha)?;
             }
             b"av01" => {
@@ -2133,7 +2167,7 @@ fn decode_av01<S: Sample>(
             }
         }
     }
-    Ok(image)
+    Ok((image, (width, height)))
 }
 
 #[cfg(not(feature = "avif"))]
@@ -2141,7 +2175,7 @@ fn decode_av01<S: Sample>(
     _file: &HeifFile<'_>,
     _id: ItemId,
     _options: &Options,
-) -> Result<Image<S>, Error> {
+) -> Result<(Image<S>, (u32, u32)), Error> {
     Err(Error::Unsupported(
         "AVIF decoding requires the `avif` feature".into(),
     ))
@@ -2618,6 +2652,7 @@ fn decode_grid_controlled<S: Sample>(
     // The tile size comes from the file: reject values no real picture could have, and keep the
     // row stride within the canvas so that it cannot overflow on 32-bit targets.
     let tile_pixels = u64::from(tw) * u64::from(th);
+    let (end_x, end_y) = aperture_end(file, id, grid.output_width, grid.output_height)?;
     if tile_pixels == 0 || tile_pixels > max_pixels {
         return Err(Error::Invalid("grid tile has an invalid size"));
     }
@@ -2698,7 +2733,7 @@ fn decode_grid_controlled<S: Sample>(
             } else {
                 sy0
             };
-            let vis_h = th.min(grid.output_height - r * th) as usize;
+            let vis_h = th.min(end_y - r * th) as usize;
             for (c_idx, &(c, tx0, sx0, w)) in active_cols.iter().enumerate() {
                 let px_idx = if xform.flip_x { n_c - 1 - c_idx } else { c_idx };
                 let rx0 = if xform.flip_x {
@@ -2706,7 +2741,7 @@ fn decode_grid_controlled<S: Sample>(
                 } else {
                     sx0
                 };
-                let vis_w = tw.min(grid.output_width - c * tw) as usize;
+                let vis_w = tw.min(end_x - c * tw) as usize;
                 let (dst_xb, dst_yb, dx0, dy0) = if xform.swap_xy {
                     (py_idx, px_idx, ry0, rx0)
                 } else {
@@ -2957,12 +2992,7 @@ fn decode_grid_controlled<S: Sample>(
         check_size(grid.output_width, grid.output_height, max_pixels)?;
     }
 
-    let mut canvas = Image::filled_samples(
-        grid.output_width,
-        grid.output_height,
-        bit_depth,
-        [S::default(); 4],
-    );
+    let mut canvas = Image::filled_samples(end_x, end_y, bit_depth, [S::default(); 4]);
     let (canvas_w, canvas_h) = (canvas.width, canvas.height);
     let stride = canvas_w as usize * 4;
     let total = tiles.len();
@@ -3309,16 +3339,33 @@ fn clap_rect(
     Ok((x, y, w, h))
 }
 
-/// Applies a `clap` (clean aperture) crop, centred as specified by ISO/IEC 14496-12.
-fn clean_aperture<S: Sample>(
-    img: &Image<S>,
-    width: (u32, u32),
-    height: (u32, u32),
-    horiz: (i32, u32),
-    vert: (i32, u32),
-) -> Result<Image<S>, Error> {
-    let (x, y, w, h) = clap_rect(img.width, img.height, width, height, horiz, vert)?;
-    Ok(img.crop(x, y, w, h))
+/// Right and bottom edges of the clean aperture that an item of `width`×`height` starts its
+/// transforms with, or its size. Colours are converted up to there and no further: chroma must
+/// not be interpolated with samples that the aperture leaves out. The left and top edges need no
+/// such care, as chroma is interpolated from the samples at the left and above.
+pub(crate) fn aperture_end(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), Error> {
+    let first = file.item_properties(id)?.find(|p| {
+        matches!(p, Property::CleanAperture { .. } | Property::Mirror(_))
+            || matches!(p, Property::Rotation(q) if *q != 0)
+    });
+    if let Some(&Property::CleanAperture {
+        width: w,
+        height: h,
+        horiz_offset,
+        vert_offset,
+    }) = first
+    {
+        let (x, y, w, h) = clap_rect(width, height, w, h, horiz_offset, vert_offset)?;
+        if w > 0 && h > 0 {
+            return Ok((x + w, y + h));
+        }
+    }
+    Ok((width, height))
 }
 
 #[cfg(test)]
