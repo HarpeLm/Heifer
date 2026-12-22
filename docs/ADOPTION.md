@@ -1,10 +1,13 @@
-# Adoption plan: replacing `libheif-rs` across the ecosystem
+# Adoption plan: replacing C HEIC stacks in Rust and JavaScript
 
-`heifer` grows one reverse dependency at a time. Today `libheif-rs` (the C bindings) has **31**
-direct reverse dependencies on crates.io and `heifer` has **1**. This document tracks them,
-ranks them, and describes the standard migration so each conversion is a small, reviewable diff.
+`heifer` grows one reverse dependency at a time, on crates.io and on npm. On crates.io,
+`libheif-rs` (the C bindings) had **31** direct reverse dependencies in December 2026 and
+`heifer` had **1**. On npm, `libheif-js` and the wrappers around it dominate HEIC decoding,
+while `heifer-js` is the pure-Rust alternative. This document tracks both channels, ranks
+their targets, and describes the standard migration so each conversion is a small,
+reviewable diff.
 
-The guide for the code change itself is [`MIGRATION.md`](MIGRATION.md). This file is the
+The guide for the Rust code change itself is [`MIGRATION.md`](MIGRATION.md). This file is the
 *targeting and outreach* plan around it.
 
 ## The pitch, per target
@@ -15,7 +18,75 @@ The guide for the code change itself is [`MIGRATION.md`](MIGRATION.md). This fil
 - `heifer` is `#![forbid(unsafe_code)]`; libheif has a long CVE history.
 - For HEIC/HEVC still images, `heifer` already has the features these crates use.
 
-## The standard migration (covers ~80% of them)
+## The JavaScript channel
+
+The npm side has the same shape as the Rust side: the dominant packages are thin wrappers
+around `libheif-js`, a LGPL wasm build of libheif. `heifer-js` is the pure-Rust wasm
+alternative: MIT OR Apache-2.0, one self-contained package, no libheif. Version 1.9.0 is
+published with npm trusted publishing (OIDC, no stored token).
+
+### Market snapshot
+
+npm downloads for the 30 days ending 2026-12-21, and unpacked package size:
+
+| Package | Downloads/month | Role | Licence | Unpacked |
+|---|---:|---|---|---:|
+| `libheif-js` | 27.6M | libheif compiled to wasm; the dependency under most wrappers | LGPL-3.0 | 9.1 MB |
+| `heic-decode` | 21.0M | minimal Node/browser decode wrapper | ISC (pulls `libheif-js`) | 6.7 KB |
+| `heic-to` | 13.5M | HEIC-to-JPEG/PNG conversion | LGPL-3.0 | 26.2 MB |
+| `heic-convert` | 11.7M | Node conversion wrapper | ISC (pulls `libheif-js`) | 7.9 KB |
+| `heic2any` | 9.0M | browser HEIC-to-JPEG/PNG/GIF | MIT wrapper | 2.7 MB |
+| `heifer-js` | 3.7k | pure-Rust wasm, this project | MIT OR Apache-2.0 | 1.3 MB |
+
+The wrappers are small because the decoder lives in `libheif-js`; the installed tree and
+the licence obligation are what matter.
+
+### Benchmarks
+
+From [`BENCHMARKS.md`](BENCHMARKS.md), Node v26.6.0, one thread, 13 iPhone photos. Fidelity
+is PSNR against Apple's decoder converted to sRGB, which is what a web page should show:
+
+| Decoder | Files decoded | Total | 12 MP Apple photo | PSNR median / worst |
+|---|---:|---:|---:|---:|
+| `heifer-js` 1.9.0 | 13/13 | 688 ms | 118 ms | 49.4 / 48.3 dB |
+| `heic-decode` 2.1.0 | 13/13 | 1026 ms | 191 ms | 33.5 / 25.5 dB |
+| `libheif-js` 1.23.7 (asm.js) | 13/13 | 1915 ms | 344 ms | 33.5 / 25.5 dB |
+
+### Targets, in order
+
+1. **`heic-decode`** (21.0M/month): the smallest decode API and the easiest conversion. A
+   `heifer-js/heic-decode` drop-in entry point is the next deliverable; the package is a
+   thin wrapper, so the change is one dependency and one decode call.
+2. **`heic-convert`** (11.7M/month): Node conversion wrapper around `libheif-js`; same
+   recipe as `heic-decode`, with JPEG/PNG output left to `image`/`sharp`.
+3. **`heic-to`** (13.5M/month): the `heifer-js/heic-to` drop-in already exists; the
+   remaining work is option parity and browser tests.
+4. **`heic2any`** (9.0M/month): the `heifer-js/heic2any` drop-in already exists; the
+   remaining gap is `multiple: true` and animated GIF output.
+5. **`libheif-js`** (27.6M/month): do not clone its low-level C-shaped API. Remove it from
+   the wrappers above; that is how its installs disappear.
+
+### Outreach
+
+For each target, open a focused issue first (not a surprise PR):
+
+- one sentence on the benefit (MIT/Apache, 1.3 MB instead of 9–26 MB, no libheif wasm);
+- the exact dependency change and the migration diff for their file;
+- the benchmark line above and an offer to send the PR.
+
+Template issue title: "Drop the libheif wasm dependency: pure-Rust HEIC via `heifer-js`".
+
+### JavaScript status tracker
+
+| Package | Contacted | Migrated | Notes |
+|---|---|---|---|
+| `heic-decode` | — | — | `heifer-js/heic-decode` entry point next |
+| `heic-convert` | — | — | after `heic-decode` |
+| `heic-to` | — | — | shim exists; option parity |
+| `heic2any` | — | — | shim exists; multi-image and GIF |
+| `libheif-js` | — | — | remove through the wrappers |
+
+## The standard Rust migration (covers ~80% of them)
 
 Almost every crate does exactly one thing with `libheif-rs`:
 
@@ -139,16 +210,27 @@ For each target, open a focused **issue** first (not a surprise PR):
 - the migration diff for *their* file(s), based on [`MIGRATION.md`](MIGRATION.md);
 - an offer to send the PR.
 
-Template issue title: *"Drop the libheif C dependency: pure-Rust HEIC via `heifer`"*.
+Template issue title: "Drop the libheif C dependency: pure-Rust HEIC via `heifer`".
 
 Then, once invited, send the PR: dependency swap, code change, and proof
 (`cargo tree | grep libheif` empty, tests pass).
 
 ## Success metrics
 
+### Rust
+
 - `heifer` appears as a reverse dependency of `image` (the big one).
 - ≥ 50% of `libheif-rs`'s reverse dependencies migrated.
 - `heifer` downloads overtake `heic-rs`, then `libheif-rs`.
+
+### JavaScript
+
+- A `heifer-js/heic-decode` entry point exists and decodes the same files as `heic-decode`.
+- `heifer-js` monthly downloads grow from the current ~3.7k baseline to 100k.
+- At least one of `heic-decode`, `heic-convert`, `heic-to` or `heic2any` offers
+  `heifer-js` as a documented backend, or ships it by default.
+- `libheif-js` disappears from at least one wrapper's dependency tree
+  (`npm ls libheif-js` empty in the migrated project).
 
 ## Status tracker
 
