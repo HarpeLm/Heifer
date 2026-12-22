@@ -142,20 +142,10 @@ fn find_byte(data: &[u8], needle: u8) -> Option<usize> {
 pub fn unescape_rbsp(data: &[u8]) -> Cow<'_, [u8]> {
     let mut out: Option<Vec<u8>> = None;
     let mut copied = 0usize;
-    let mut search = 2usize;
-    while search < data.len() {
-        let Some(rel) = find_byte(&data[search..], 3) else {
-            break;
-        };
-        let p = search + rel;
-        if data[p - 1] == 0 && data[p - 2] == 0 {
-            let v = out.get_or_insert_with(|| Vec::with_capacity(data.len()));
-            v.extend_from_slice(&data[copied..p]);
-            copied = p + 1;
-            search = p + 3;
-        } else {
-            search = p + 1;
-        }
+    for p in emulation_prevention_bytes(data) {
+        let v = out.get_or_insert_with(|| Vec::with_capacity(data.len()));
+        v.extend_from_slice(&data[copied..p]);
+        copied = p + 1;
     }
     match out {
         None => Cow::Borrowed(data),
@@ -164,6 +154,25 @@ pub fn unescape_rbsp(data: &[u8]) -> Cow<'_, [u8]> {
             Cow::Owned(v)
         }
     }
+}
+
+/// Positions of the bytes that [`unescape_rbsp`] removes.
+pub(crate) fn emulation_prevention_bytes(data: &[u8]) -> impl Iterator<Item = usize> {
+    let mut search = 2usize;
+    std::iter::from_fn(move || {
+        while search < data.len() {
+            let Some(rel) = find_byte(&data[search..], 3) else {
+                break;
+            };
+            let p = search + rel;
+            if data[p - 1] == 0 && data[p - 2] == 0 {
+                search = p + 3;
+                return Some(p);
+            }
+            search = p + 1;
+        }
+        None
+    })
 }
 
 /// Splits an Annex B byte stream (NAL units separated by `00 00 01` or `00 00 00 01`)
