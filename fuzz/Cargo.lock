@@ -102,6 +102,7 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-tiff",
  "heifer-webp-dec",
  "heifer-webp-enc",
  "image",
