@@ -198,7 +198,7 @@ const MB: usize = 16;
 
 /// Replaces the colours of fully transparent pixels by some that take few bits in a VP8 image: the
 /// mean of the visible ones around, or in macroblocks without any what VP8 is likely to predict.
-fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
     const BLOCK: usize = 8;
     if rgba.chunks_exact(4).all(|px| px[3] != 0) {
         return rgba.into();
