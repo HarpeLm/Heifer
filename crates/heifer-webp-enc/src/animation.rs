@@ -3,7 +3,7 @@
 mod canvas;
 mod wash;
 
-use heifer_webp_dec::vp8::decode_with_threads;
+use heifer_webp_dec::vp8::{YuvImage, decode_with_threads};
 
 use crate::still::{Config, Image, check_size, fill_hidden, has_alpha};
 use crate::vp8l::threads::{effective, map};
@@ -61,6 +61,8 @@ pub struct AnimationEncoder<'a> {
     /// How far lossy frames may lag behind a uniform change, in levels: more at low qualities.
     tolerance: f32,
     rates: Rates,
+    /// The last lossy image as decoders get it.
+    shown: Option<YuvImage>,
 }
 
 /// A frame of the file.
@@ -226,6 +228,7 @@ impl<'a> AnimationEncoder<'a> {
                 lossy: 0.0,
                 lossless: DRAWING,
             },
+            shown: None,
         })
     }
 
@@ -395,13 +398,13 @@ impl<'a> AnimationEncoder<'a> {
                 };
                 change.area
             };
-            let image = self.encode_lossy(area, &pixels)?;
+            let (image, colours) = self.encode_lossy(area, &pixels)?;
             self.rates.lossy = image.len() as f32 / change.changed as f32;
             if lossless.is_none() {
                 lossless = self.encode_lossless(change.area, &ways, image.len() as f32)?;
             }
             lossless = lossless.filter(|(_, lossless)| lossless.len() < image.len());
-            lossy = Some((area, pixels, image));
+            lossy = Some((area, pixels, image, colours));
         }
         let content = if let Some((way, mut image)) = lossless {
             let (area, pixels) = (change.area, &ways[way].1);
@@ -412,8 +415,8 @@ impl<'a> AnimationEncoder<'a> {
             }
             self.canvas.draw(area, self.width, pixels, &pixels.rgba);
             (area, Content::encoded(pixels, image))
-        } else if let Some((area, pixels, image)) = lossy {
-            self.draw_lossy(area, &pixels, &image)?;
+        } else if let Some((area, pixels, image, colours)) = lossy {
+            self.canvas.draw(area, self.width, &pixels, &colours);
             (area, Content::encoded(&pixels, image))
         } else {
             return Ok(());
@@ -424,16 +427,6 @@ impl<'a> AnimationEncoder<'a> {
             dispose: false,
             content: content.1,
         });
-        Ok(())
-    }
-
-    /// Shows a lossy image as decoders do.
-    fn draw_lossy(&mut self, area: Area, pixels: &Pixels, image: &Image) -> Result<(), Error> {
-        let threads = self.config.threads;
-        let decoded = decode_with_threads(&image.data, u64::MAX, threads)
-            .map_err(|_| Error::Unsupported("a frame that cannot be decoded"))?;
-        let colours = decoded.to_rgba_with_threads(threads);
-        self.canvas.draw(area, self.width, pixels, &colours);
         Ok(())
     }
 
@@ -460,8 +453,8 @@ impl<'a> AnimationEncoder<'a> {
             blend: true,
         };
         let image = if wash.steps.contains(&Step::Code) {
-            let image = self.encode_lossy(area, &pixels)?;
-            self.draw_lossy(area, &pixels, &image)?;
+            let (image, colours) = self.encode_lossy(area, &pixels)?;
+            self.canvas.draw(area, self.width, &pixels, &colours);
             image
         } else {
             self.canvas.draw(area, self.width, &pixels, &pixels.rgba);
@@ -516,7 +509,8 @@ impl<'a> AnimationEncoder<'a> {
         Ok(best)
     }
 
-    fn encode_lossy(&self, area: Area, pixels: &Pixels) -> Result<Image, Error> {
+    /// Encodes a lossy image, and gives the colours that decoders get.
+    fn encode_lossy(&mut self, area: Area, pixels: &Pixels) -> Result<(Image, Vec<u8>), Error> {
         let (width, height) = (area.width() as u32, area.height() as u32);
         let Config { speed, threads, .. } = self.config;
         let alpha: Vec<u8> = pixels.rgba.chunks_exact(4).map(|px| px[3]).collect();
@@ -534,11 +528,23 @@ impl<'a> AnimationEncoder<'a> {
             .with_speed(speed)
             .with_threads(threads);
         let visible = fill_hidden(area.width(), &pixels.rgba);
-        Ok(Image {
+        let (data, planes) = vp8::encode_shown(width, height, &visible, &config)?;
+        let mut shown = match self.shown.take() {
+            Some(shown) => shown,
+            // Only the decoder makes such pictures.
+            None => decode_with_threads(&data, u64::MAX, threads)
+                .map_err(|_| Error::Unsupported("a frame that cannot be decoded"))?,
+        };
+        (shown.width, shown.height) = (width, height);
+        [shown.y, shown.u, shown.v] = planes;
+        let colours = shown.to_rgba_with_threads(threads);
+        self.shown = Some(shown);
+        let image = Image {
             alpha,
             lossless: false,
-            data: vp8::encode(width, height, &visible, &config)?,
-        })
+            data,
+        };
+        Ok((image, colours))
     }
 
     /// Adds a frame to encode later, without loss.
