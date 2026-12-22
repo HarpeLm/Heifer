@@ -118,7 +118,8 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 | **Moyenne géométrique, vidéos** | | | | **1,48** | **1,62** | **2,08** |
 
 - **Temps de processeur** : à 10 threads, heifer consomme 1,05 à 1,5 fois celui de dav1d sur les photos et 0,85 à 1,8 fois sur les vidéos.
-- **Mémoire (pic du processus)** : à 1 thread, 2 à 35 % de plus que dav1d ; à 10 threads, environ deux fois moins sur les vidéos (26 contre 54 Mo, 24 contre 56 Mo), mais 58 contre 27 Mo sur la photo de 12 Mpx.
+- **Mémoire (pic du processus)** : à 1 thread, 2 à 35 % de plus que dav1d ; à 10 threads, 1,5 à 2,3 fois moins sur les vidéos (57 contre 84 Mo, 24 contre 56 Mo), mais 58 contre 27 Mo sur la photo de 12 Mpx.
+- **WebAssembly (`simd128`, Node, 1 thread)** : mêmes pixels ; de `-23 %` à `-25 %` de temps sur les photos avec grain, `-55 %` sur la vidéo 256×144, entre `-6 %` et `+2 %` (bruit) sur les autres photos.
 - **Encodeur AVIF** : fichiers identiques à l'octet près, temps inchangés.
 
 ### Ce qui a compté
@@ -144,5 +145,5 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 
 - **Vidéo à plusieurs threads** : dav1d décode plusieurs images à la fois. `Decoder::decode_native` rend chaque image avant de recevoir la suivante ; l'analyse syntaxique d'une image à une tuile reste donc sur un seul thread (environ 62 % du temps à 10 threads). Il faudrait une API qui reçoit les images d'avance.
 - **Création des threads** : quatre groupes par image, 12 à 24 % du temps du thread principal à 10 threads. Un groupe permanent demande de partager les tampons autrement que par emprunt.
-- **Vidéo à 1 thread** : dav1d utilise les instructions i8mm pour les filtres à 8 coefficients. Ni les instructions explicites ni l'assembleur ne sont permis ici ([`PROJECT.md`](PROJECT.md)).
-- **Non mesuré** : x86-64, où dav1d a du code AVX2 et AVX-512.
+- **Vidéo à 1 thread** : heifer exécute 1,6 à 2 fois plus d'instructions que l'assembleur de dav1d, réparties sur toutes les étapes. Les instructions i8mm n'y sont presque pour rien : sans elles (`--cpumask neon`), dav1d ne perd que 0 à 1,7 %. Ni les instructions explicites ni l'assembleur ne sont permis ici ([`PROJECT.md`](PROJECT.md)).
+- **Non mesuré** : la vitesse sur x86-64, avant comme après cette campagne, où dav1d a du code AVX2 et AVX-512.
