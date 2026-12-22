@@ -27,6 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # 20 entries: GitHub runs no more jobs at the same time, others would wait for hours.
         include:
           - { target: hevc,          shard: 1 }
           - { target: decode,        shard: 1 }
@@ -35,19 +36,19 @@ jobs:
           - { target: cabac,         shard: 1 }
           - { target: encode,        shard: 1 }
           - { target: info,          shard: 1 }
-          - { target: info,          shard: 2 }
           - { target: image_decoder, shard: 1 }
-          - { target: image_decoder, shard: 2 }
           - { target: preview,       shard: 1 }
           - { target: preview,       shard: 2, overflow_checks: true }
           - { target: gain_map,      shard: 1 }
-          - { target: gain_map,      shard: 2 }
           - { target: av1,           shard: 1 }
           - { target: av1,           shard: 2 }
           - { target: av1,           shard: 3, overflow_checks: true }
           - { target: av1_encode,    shard: 1 }
-          - { target: av1_encode,    shard: 2 }
-          - { target: av1_encode,    shard: 3, overflow_checks: true }
+          - { target: av1_encode,    shard: 2, overflow_checks: true }
+          - { target: webp,          shard: 1 }
+          - { target: webp,          shard: 2, overflow_checks: true }
+          - { target: webp_encode,   shard: 1 }
+          - { target: webp_encode,   shard: 2, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
