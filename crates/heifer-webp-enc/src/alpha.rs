@@ -22,6 +22,9 @@ const FILTERS: [Filter; 4] = [
 /// Value of the compression field of the flags.
 const VP8L: u8 = 1;
 
+/// Pixels of a plane that is quick to encode several times: that of an icon, most of the file.
+const SMALL: usize = 1 << 14;
+
 /// Encodes an alpha plane, without loss, as the payload of an `ALPH` chunk.
 ///
 /// `threads` is the number of threads (`0` = one per core; always one on WASM). The output does not
@@ -37,11 +40,13 @@ pub fn encode(
     let threads = effective(threads);
     let row = width as usize;
     let slow = matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow);
-    let filters = promising(alpha, row, slow);
+    let hard = slow || (speed == SpeedPreset::Medium && alpha.len() <= SMALL);
+    let filters = promising(alpha, row, slow, hard);
     let together = threads.min(filters.len());
     let trials = map(filters.len(), together, |i| {
         let plane = filtered(alpha, row, filters[i]);
-        let predict = filters[i] == Filter::None;
+        // A plane that no filter suits is one that a predictor would not suit either.
+        let predict = filters[i] == Filter::None && (slow || (hard && i > 0));
         vp8l::encode_plane(row, &plane, speed, predict, threads.div_ceil(together))
     });
     let mut best = (0, alpha.to_vec());
@@ -55,12 +60,11 @@ pub fn encode(
     Ok(payload)
 }
 
-/// The filters worth a full encoding.
-fn promising(alpha: &[u8], width: usize, slow: bool) -> Vec<Filter> {
+/// The filters worth a full encoding, most promising first. With `hard`, no filter is always one of
+/// them.
+fn promising(alpha: &[u8], width: usize, slow: bool, hard: bool) -> Vec<Filter> {
     // Values that share a pixel once encoded, which their differences would not.
     const PACKED: usize = 16;
-    // Pixels of a plane that is quick to encode twice.
-    const SMALL: usize = 1 << 14;
     let mut seen = [false; 256];
     alpha.iter().for_each(|&v| seen[usize::from(v)] = true);
     if seen.iter().filter(|&&s| s).count() <= PACKED {
@@ -69,16 +73,15 @@ fn promising(alpha: &[u8], width: usize, slow: bool) -> Vec<Filter> {
     let estimate = |f| (vp8l::estimate_plane(width, &filtered(alpha, width, f)), f);
     let mut ranking = FILTERS.map(estimate);
     ranking.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let count = match (slow, alpha.len() <= SMALL) {
-        (true, _) => 4,
-        (false, true) => 2,
-        (false, false) => 1,
+    let count = match alpha.len() {
+        _ if slow => 4,
+        ..=SMALL if !hard => 2,
+        _ => 1,
     };
     let limit = ranking[0].0 * 1.2;
     let close = ranking.into_iter().take(count).filter(|r| r.0 <= limit);
     let mut filters: Vec<Filter> = close.map(|r| r.1).collect();
-    // The slower presets may predict without a filter.
-    if slow && !filters.contains(&Filter::None) {
+    if hard && !filters.contains(&Filter::None) {
         filters.push(Filter::None);
     }
     filters
@@ -196,6 +199,22 @@ mod tests {
             encoded(&mask);
             assert_eq!(encoded(&noise)[0], 0, "{speed:?}: noise is not raw");
         }
+    }
+
+    /// The blurred shadow of an icon, all in the differences between close values.
+    #[test]
+    fn small_planes_get_a_predictor() {
+        let shadow: Vec<u8> = (0..80 * 80)
+            .map(|i| {
+                let [x, y] = [i % 80, i / 80].map(|v| (v as f32 - 39.5) / 25.0);
+                (200.0 * (-(x * x + y * y).powi(2)).exp()) as u8
+            })
+            .collect();
+        let size = |speed| encode(80, 80, &shadow, speed, 1).unwrap().len();
+        let [fast, medium, thorough, slow] = PRESETS.map(size);
+        assert!(medium < fast, "{medium} {fast}");
+        assert!(medium * 20 <= thorough * 21, "{medium} {thorough}");
+        assert!(slow <= thorough, "{slow} {thorough}");
     }
 
     #[test]
