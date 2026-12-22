@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use super::inter::*;
 use super::*;
 use crate::frame::relative_dist;
+use crate::motion::{self, Depth, Kind, Pixels, Raw, RefPlane};
 
 fn round2_64(x: i64, n: u32) -> i64 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
@@ -63,108 +64,317 @@ fn setup_shear(p: &[i32; 6]) -> Option<[i32; 4]> {
     valid.then_some(s)
 }
 
-/// A reference plane and its last valid coordinates.
-enum RefData<'a> {
-    U8(&'a [u8]),
-    U16(&'a [u16]),
+/// How a block moves from a reference frame.
+#[derive(Clone, Copy)]
+pub(super) enum Motion {
+    /// The motion vector scaling process: `[startX, startY, stepX, stepY]`, and `InterpFilters`.
+    Translate([i32; 4], [u8; 2]),
+    /// The parameters of a warp and those of its setup shear process.
+    Warp([i32; 6], [i32; 4]),
 }
 
-struct RefPlane<'a> {
-    data: RefData<'a>,
-    stride: usize,
-    last_x: i32,
-    last_y: i32,
+/// A prediction from one reference frame.
+#[derive(Clone, Copy)]
+pub(super) struct Reference {
+    /// `LAST_FRAME`…`ALTREF_FRAME`: a frame that exists.
+    pub frame: u8,
+    pub motion: Motion,
 }
 
-impl<'a> RefPlane<'a> {
-    fn new(rf: &'a RefFrame, plane: usize, (sx, sy): (usize, usize)) -> Self {
-        let w = (rf.upscaled_width as usize + sx) >> sx;
-        let h = (rf.frame_height as usize + sy) >> sy;
-        let data = match &rf.picture.planes {
-            SamplePlanes::U8(p) => RefData::U8(&p[plane]),
-            SamplePlanes::U16(p) => RefData::U16(&p[plane]),
+/// How the predictions of a block make its samples.
+#[derive(Clone, Copy)]
+pub(super) enum Blend {
+    /// One reference.
+    Single(Reference),
+    Average([Reference; 2]),
+    /// With `FwdWeight` and `BckWeight`.
+    Distance([Reference; 2], (i32, i32)),
+    /// With the mask that the luma of the block made.
+    Masked([Reference; 2], Mask),
+    /// Over the intra prediction already painted: `interintra_mode`.
+    InterIntra(Reference, u8),
+    InterIntraWedge(Reference, Mask),
+}
+
+/// Where the mask of a block comes from.
+#[derive(Clone, Copy)]
+pub(super) enum Mask {
+    Wedge {
+        size: u8,
+        sign: u8,
+        index: u8,
+    },
+    /// `mask_type`
+    Difference(bool),
+}
+
+/// The inter prediction of a block of a plane.
+#[derive(Clone, Copy)]
+pub(super) struct Inter {
+    pub plane: u8,
+    pub x: usize,
+    pub y: usize,
+    pub w: u8,
+    pub h: u8,
+    pub blend: Blend,
+}
+
+/// Overlapped prediction from the motion of a neighbour, over what the block has.
+#[derive(Clone, Copy)]
+pub(super) struct Overlap {
+    pub plane: u8,
+    pub x: usize,
+    pub y: usize,
+    pub w: u8,
+    pub h: u8,
+    pub from_left: bool,
+    pub reference: Reference,
+}
+
+pub(super) type Refs = [Option<Arc<RefFrame>>; 8];
+
+/// Memory of inter prediction, reused from block to block.
+#[derive(Default)]
+pub(super) struct Buffers<S> {
+    scratch: motion::Scratch<S>,
+    raw: [Vec<i16>; 2],
+    pixels: Vec<S>,
+    /// `Mask`, `mask_w` entries per row, and its rows for a subsampled plane.
+    mask: Vec<u8>,
+    mask_w: usize,
+    chroma_mask: Vec<u8>,
+    /// For references of another size.
+    wide: [Vec<i32>; 2],
+}
+
+/// The first `len` values of `buf`, which only grows.
+fn at_least<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut [T] {
+    if buf.len() < len {
+        buf.resize(len, T::default());
+    }
+    &mut buf[..len]
+}
+
+/// A block of a plane: where it is, and what its samples need.
+struct Area {
+    plane: usize,
+    at: (usize, usize),
+    size: (usize, usize),
+    sub: (usize, usize),
+    depth: Depth,
+}
+
+impl Area {
+    /// The prediction of the block from one reference, into `out`.
+    fn predict<S: Sample, K: Kind<S>>(
+        &self,
+        refs: &Refs,
+        reference: &Reference,
+        (out, out_stride): (&mut [K::Out], usize),
+        scratch: &mut motion::Scratch<S>,
+        wide: &mut [Vec<i32>; 2],
+    ) {
+        let rf = refs[usize::from(reference.frame)].as_deref();
+        let Some((rf, planes)) = rf.and_then(|rf| Some((rf, S::planes(&rf.picture.planes)?)))
+        else {
+            // `FrameState::reference()` found it, and all frames of a sequence have one depth.
+            return;
         };
-        RefPlane {
-            data,
-            stride: w,
-            last_x: w as i32 - 1,
-            last_y: h as i32 - 1,
-        }
-    }
-
-    fn at(&self, x: i64, y: i64) -> i32 {
-        let x = x.clamp(0, i64::from(self.last_x)) as usize;
-        let y = y.clamp(0, i64::from(self.last_y)) as usize;
-        match self.data {
-            RefData::U8(d) => i32::from(d[y * self.stride + x]),
-            RefData::U16(d) => i32::from(d[y * self.stride + x]),
+        let (sx, sy) = self.sub;
+        let stride = (rf.upscaled_width as usize + sx) >> sx;
+        let src = RefPlane {
+            data: &planes[self.plane],
+            stride,
+            last_x: stride as i32 - 1,
+            last_y: ((rf.frame_height as usize + sy) >> sy) as i32 - 1,
+        };
+        let (d, (w, h)) = (self.depth, self.size);
+        match reference.motion {
+            Motion::Warp(p, shear) => {
+                motion::warp::<S, K>(
+                    &src, self.sub, self.at, self.size, &p, shear, d, out, out_stride, scratch,
+                );
+            }
+            Motion::Translate([x, y, 1024, 1024], filters) => {
+                motion::translate::<S, K>(
+                    &src,
+                    (x, y),
+                    self.size,
+                    filters,
+                    d,
+                    out,
+                    out_stride,
+                    scratch,
+                );
+            }
+            Motion::Translate([x, y, step_x, step_y], filters) => {
+                let [tmp, pred] = wide;
+                predict::block_inter_into(
+                    src.data,
+                    src.stride,
+                    src.last_x,
+                    src.last_y,
+                    x,
+                    y,
+                    step_x,
+                    step_y,
+                    w,
+                    h,
+                    filters.map(usize::from),
+                    [d.round0, K::round1(d)],
+                    tmp,
+                    pred,
+                );
+                for (out, pred) in out.chunks_mut(out_stride).zip(pred.chunks(w)).take(h) {
+                    for (out, &v) in out.iter_mut().zip(pred) {
+                        *out = K::rounded(v, d.max);
+                    }
+                }
+            }
         }
     }
 }
 
-/// The block warp process (§7.11.3.5) over a whole `w`×`h` block, 8×8 samples at a time.
-#[allow(clippy::too_many_arguments)]
-fn block_warp(
-    src: &RefPlane<'_>,
-    (sx, sy): (usize, usize),
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    p: &[i32; 6],
-    rounds: [u32; 2],
-) -> Vec<i32> {
-    // Only called with parameters that passed the setup shear process.
-    let [alpha, beta, gamma, delta] = setup_shear(p).unwrap_or_default();
-    let round2 = |v: i32, n: u32| (v + (1 << (n - 1))) >> n;
-    let mut pred = vec![0; w * h];
-    for i8 in 0..=(h - 1) >> 3 {
-        for j8 in 0..=(w - 1) >> 3 {
-            let src_x = (
-                ((x + j8 * 8 + 4) << sx) as i64,
-                ((y + i8 * 8 + 4) << sy) as i64,
-            );
-            let dst_x = i64::from(p[2]) * src_x.0 + i64::from(p[3]) * src_x.1 + i64::from(p[0]);
-            let dst_y = i64::from(p[4]) * src_x.0 + i64::from(p[5]) * src_x.1 + i64::from(p[1]);
-            let (x4, y4) = (dst_x >> sx, dst_y >> sy);
-            let (ix4, sx4) = (x4 >> 16, (x4 & 0xffff) as i32);
-            let (iy4, sy4) = (y4 >> 16, (y4 & 0xffff) as i32);
-            let mut inter = [[0i32; 8]; 15];
-            for i1 in -7i32..8 {
-                for i2 in -4i32..4 {
-                    let s = sx4 + alpha * i2 + beta * i1;
-                    let taps = &WARPED_FILTERS[(round2(s, 10) + 64) as usize];
-                    let sum: i32 = (0..8)
-                        .map(|t| {
-                            i32::from(taps[t])
-                                * src.at(ix4 + i64::from(i2) - 3 + t as i64, iy4 + i64::from(i1))
-                        })
-                        .sum();
-                    inter[(i1 + 7) as usize][(i2 + 4) as usize] = round2(sum, rounds[0]);
+impl<S: Sample> Painter<S> {
+    fn area(&self, plane: u8, at: (usize, usize), w: u8, h: u8) -> Area {
+        Area {
+            plane: usize::from(plane),
+            at,
+            size: (usize::from(w), usize::from(h)),
+            sub: if plane > 0 { self.sub } else { (0, 0) },
+            depth: Depth::new(self.bit_depth),
+        }
+    }
+
+    /// The inter prediction process (§7.11.3.1), without the overlapped prediction.
+    pub fn inter(&mut self, planes: &mut [Plane<S>], refs: &Refs, op: &Inter) {
+        let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
+        let ((w, h), d) = (area.size, area.depth);
+        let plane = &mut planes[area.plane];
+        let (start, stride) = (plane.idx(op.x, op.y), plane.stride);
+        let out = &mut plane.data[start..];
+        let Buffers {
+            scratch,
+            raw,
+            pixels,
+            mask,
+            mask_w,
+            chroma_mask,
+            wide,
+        } = &mut self.inter;
+        match &op.blend {
+            Blend::Single(r) => {
+                area.predict::<S, Pixels>(refs, r, (out, stride), scratch, wide);
+            }
+            Blend::Average(both) | Blend::Distance(both, _) | Blend::Masked(both, _) => {
+                let [a, b] = raw.each_mut().map(|raw| at_least(raw, w * h));
+                area.predict::<S, Raw>(refs, &both[0], (a, w), scratch, wide);
+                area.predict::<S, Raw>(refs, &both[1], (b, w), scratch, wide);
+                match op.blend {
+                    Blend::Distance(_, weights) => {
+                        motion::weighted((a, b), weights, w, d, out, stride);
+                    }
+                    Blend::Masked(_, from) => {
+                        if area.plane == 0 {
+                            match from {
+                                Mask::Wedge { size, sign, index } => {
+                                    wedge_mask(size, sign, index, mask);
+                                }
+                                Mask::Difference(inverse) => motion::difference_mask(
+                                    a,
+                                    b,
+                                    self.bit_depth,
+                                    d.post,
+                                    inverse,
+                                    mask,
+                                ),
+                            }
+                            *mask_w = w;
+                        }
+                        let mask = subsampled_mask(mask, *mask_w, area.sub, (w, h), chroma_mask);
+                        motion::masked((a, b), mask, w, d, out, stride);
+                    }
+                    _ => motion::average(a, b, w, d, out, stride),
                 }
             }
-            let rows = 4.min(h as i32 - i8 as i32 * 8 - 4);
-            let cols = 4.min(w as i32 - j8 as i32 * 8 - 4);
-            for i1 in -4..rows {
-                for i2 in -4..cols {
-                    let s = sy4 + gamma * i2 + delta * i1;
-                    let taps = &WARPED_FILTERS[(round2(s, 10) + 64) as usize];
-                    let sum: i32 = (0..8)
-                        .map(|t| {
-                            i32::from(taps[t])
-                                * inter[(i1 + t as i32 + 4) as usize][(i2 + 4) as usize]
-                        })
-                        .sum();
-                    let (r, c) = (
-                        (i8 as i32 * 8 + i1 + 4) as usize,
-                        (j8 as i32 * 8 + i2 + 4) as usize,
-                    );
-                    pred[r * w + c] = round2(sum, rounds[1]);
+            Blend::InterIntra(r, _) | Blend::InterIntraWedge(r, _) => {
+                let pred = at_least(pixels, w * h);
+                area.predict::<S, Pixels>(refs, r, (pred, w), scratch, wide);
+                let rows = out.chunks_mut(stride).zip(pred.chunks_exact(w)).enumerate();
+                if let &Blend::InterIntra(_, mode) = &op.blend {
+                    let weights = &II_WEIGHTS_1D;
+                    let scale = 128 / w.max(h);
+                    for (i, (out, pred)) in rows {
+                        let out = &mut out[..w];
+                        let row = weights[i * scale];
+                        let columns = weights.iter().step_by(scale).copied();
+                        match mode {
+                            1 => motion::blend(out, pred, std::iter::repeat(row)),
+                            2 => motion::blend(out, pred, columns),
+                            3 => motion::blend(out, pred, columns.map(|m| m.max(row))),
+                            _ => motion::blend(out, pred, std::iter::repeat(32)),
+                        }
+                    }
+                } else {
+                    if let (0, &Blend::InterIntraWedge(_, Mask::Wedge { size, sign, index })) =
+                        (area.plane, &op.blend)
+                    {
+                        wedge_mask(size, sign, index, mask);
+                        *mask_w = w;
+                    }
+                    let mask = subsampled_mask(mask, *mask_w, area.sub, (w, h), chroma_mask);
+                    for (i, (out, pred)) in rows {
+                        motion::blend(&mut out[..w], pred, mask[i * w..][..w].iter().copied());
+                    }
                 }
             }
         }
     }
-    pred
+
+    /// `predict_overlap()` and the overlap blending process (§7.11.3.10).
+    pub fn overlap(&mut self, planes: &mut [Plane<S>], refs: &Refs, op: &Overlap) {
+        let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
+        let (w, h) = area.size;
+        let b = &mut self.inter;
+        let pred = at_least(&mut b.pixels, w * h);
+        area.predict::<S, Pixels>(refs, &op.reference, (pred, w), &mut b.scratch, &mut b.wide);
+        let plane = &mut planes[area.plane];
+        let (start, stride) = (plane.idx(op.x, op.y), plane.stride);
+        let rows = plane.data[start..].chunks_mut(stride);
+        let mask = obmc_mask(if op.from_left { w } else { h });
+        for (i, (out, pred)) in rows.zip(pred.chunks_exact(w)).enumerate() {
+            let out = &mut out[..w];
+            if op.from_left {
+                motion::blend(out, pred, mask.iter().copied());
+            } else {
+                motion::blend(out, pred, std::iter::repeat(mask[i]));
+            }
+        }
+    }
+}
+
+/// The mask of a plane from that of the luma (§7.11.3.14), `size.0` entries per row.
+fn subsampled_mask<'a>(
+    mask: &'a [u8],
+    mask_w: usize,
+    (sx, sy): (usize, usize),
+    (w, h): (usize, usize),
+    buf: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if sx == 0 {
+        return mask;
+    }
+    let buf = at_least(buf, w * h);
+    for (i, out) in buf.chunks_exact_mut(w).enumerate() {
+        let top = mask[(i << sy) * mask_w..][..2 * w].chunks_exact(2);
+        let bottom = mask[((i << sy) + sy) * mask_w..][..2 * w].chunks_exact(2);
+        // 4:2:2 counts its only row twice, which rounds the same.
+        for ((out, t), b) in out.iter_mut().zip(top).zip(bottom) {
+            let sum: u16 = [t[0], t[1], b[0], b[1]].map(u16::from).iter().sum();
+            *out = ((sum + 2) >> 2) as u8;
+        }
+    }
+    buf
 }
 
 /// `MasterMask` of `initialise_wedge_mask_table()`, per wedge direction.
@@ -203,7 +413,8 @@ fn master_masks() -> &'static [[[u8; 64]; 64]; 6] {
 }
 
 /// `WedgeMasks[ size ][ sign ][ index ]`.
-fn wedge_mask(size: usize, sign: usize, index: usize) -> Vec<u8> {
+fn wedge_mask(size: u8, sign: u8, index: u8, mask: &mut Vec<u8>) {
+    let [size, sign, index] = [size, sign, index].map(usize::from);
     let w4 = NUM_4X4_BLOCKS_WIDE[size];
     let h4 = NUM_4X4_BLOCKS_HIGH[size];
     let shape = match h4.cmp(&w4) {
@@ -223,14 +434,15 @@ fn wedge_mask(size: usize, sign: usize, index: usize) -> Vec<u8> {
             .sum::<usize>();
     let avg = (sum + (w + h - 1) / 2) / (w + h - 1);
     let flip = usize::from(avg < 32);
-    let mut mask = Vec::with_capacity(w * h);
-    for i in 0..h {
-        for j in 0..w {
-            let v = m[yoff + i][xoff + j];
-            mask.push(if sign == flip { v } else { 64 - v });
+    mask.clear();
+    for row in &m[yoff..yoff + h] {
+        let row = &row[xoff..xoff + w];
+        if sign == flip {
+            mask.extend_from_slice(row);
+        } else {
+            mask.extend(row.iter().map(|v| 64 - v));
         }
     }
-    mask
 }
 
 fn obmc_mask(len: usize) -> &'static [u8] {
@@ -300,62 +512,23 @@ impl<S: Sample> FrameState<'_, S> {
         ])
     }
 
-    /// The block inter prediction of `w`×`h` samples at `x`, `y` of `plane` from reference `r`
-    /// with motion vector `mv` and the filters of unit `cand`, reusing `intermediate` and `pred`.
-    #[allow(clippy::too_many_arguments)]
-    fn block_inter_into(
+    /// The translation of the block of `plane` at `x`, `y` by the motion vector `list` of unit
+    /// `cand`, with its filters.
+    fn translation(
         &self,
-        r: i8,
         plane: usize,
         x: usize,
         y: usize,
-        w: usize,
-        h: usize,
-        mv: [i32; 2],
         cand: usize,
-        rounds: [u32; 2],
-        intermediate: &mut Vec<i32>,
-        pred: &mut Vec<i32>,
-    ) -> Result<(), Error> {
-        let rf = self.reference(r)?;
-        let [start_x, start_y, step_x, step_y] = self.scale_mv(rf, plane, x, y, mv)?;
-        let src = RefPlane::new(rf, plane, self.sub(plane));
-        let filters = self.interp_filters[cand].map(usize::from);
-        match src.data {
-            RefData::U8(data) => predict::block_inter_into(
-                data,
-                src.stride,
-                src.last_x,
-                src.last_y,
-                start_x,
-                start_y,
-                step_x,
-                step_y,
-                w,
-                h,
-                filters,
-                rounds,
-                intermediate,
-                pred,
-            ),
-            RefData::U16(data) => predict::block_inter_into(
-                data,
-                src.stride,
-                src.last_x,
-                src.last_y,
-                start_x,
-                start_y,
-                step_x,
-                step_y,
-                w,
-                h,
-                filters,
-                rounds,
-                intermediate,
-                pred,
-            ),
-        }
-        Ok(())
+        list: usize,
+    ) -> Result<Reference, Error> {
+        let frame = self.ref_frames[cand][list];
+        let rf = self.reference(frame)?;
+        let start = self.scale_mv(rf, plane, x, y, self.mvs[cand][list])?;
+        Ok(Reference {
+            frame: frame as u8,
+            motion: Motion::Translate(start, self.interp_filters[cand]),
+        })
     }
 }
 
@@ -411,11 +584,14 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             }
             let (mut cand_row, mut cand_col) = ((row >> sy) << sy, (col >> sx) << sx);
             let (mut pred_w, mut pred_h) = ((4 * self.b.bw4) >> sx, (4 * self.b.bh4) >> sy);
-            let some_use_intra = (0..n4h << sy).any(|r| {
-                (0..n4w << sx).any(|c| {
-                    self.f.ref_frames[self.f.mi(cand_row + r, cand_col + c)][0] == INTRA_FRAME
-                })
-            });
+            // Only chroma blocks that take in luma blocks before this one have other units.
+            let several = (cand_row, cand_col) != (row, col);
+            let some_use_intra = several
+                && (0..n4h << sy).any(|r| {
+                    (0..n4w << sx).any(|c| {
+                        self.f.ref_frames[self.f.mi(cand_row + r, cand_col + c)][0] == INTRA_FRAME
+                    })
+                });
             if some_use_intra {
                 (pred_w, pred_h) = (n4w * 4, n4h * 4);
                 (cand_row, cand_col) = (row, col);
@@ -452,154 +628,64 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         let cand = self.f.mi(cand_row, cand_col);
         let refs = self.f.ref_frames[cand];
         let compound = refs[1] > INTRA_FRAME;
-        let bd = self.f.bit_depth;
-        // The rounding variables derivation process.
-        let rounds = match (bd == 12, compound) {
-            (false, false) => [3, 11],
-            (false, true) => [3, 7],
-            (true, false) => [5, 9],
-            (true, true) => [5, 7],
-        };
-        let post = 14 - (rounds[0] + rounds[1]);
         let fh = self.f.fh;
         if plane == 0 && self.b.motion_mode == LOCALWARP {
-            self.b.local_warp = self.warp_estimation().filter(|p| setup_shear(p).is_some());
+            self.b.local_warp = self
+                .warp_estimation()
+                .and_then(|p| Some((p, setup_shear(&p)?)));
         }
         let global = self.b.y_mode == GLOBALMV || self.b.y_mode == GLOBAL_GLOBALMV;
-        let sub = self.plane_sub(plane);
-        let mut preds = std::mem::take(&mut self.inter_preds);
-        let mut tmp = std::mem::take(&mut self.inter_tmp);
-        for list in 0..1 + usize::from(compound) {
+        let reference = |list: usize| {
             let rf = refs[list];
-            let gm = &fh.gm_params[rf as usize];
-            let gm_warp = global && fh.gm_types[rf as usize] > TRANSLATION;
             let warp = if w < 8 || h < 8 || fh.force_integer_mv {
                 None
             } else if self.b.motion_mode == LOCALWARP && self.b.local_warp.is_some() {
                 self.b.local_warp
-            } else if gm_warp && !self.f.is_scaled(rf) && setup_shear(gm).is_some() {
-                Some(*gm)
+            } else if global && fh.gm_types[rf as usize] > TRANSLATION && !self.f.is_scaled(rf) {
+                let gm = fh.gm_params[rf as usize];
+                setup_shear(&gm).map(|shear| (gm, shear))
             } else {
                 None
             };
             match warp {
-                Some(p) => {
-                    let src = RefPlane::new(self.f.reference(rf)?, plane, sub);
-                    preds[list] = block_warp(&src, sub, x, y, w, h, &p, rounds);
-                }
-                None => {
-                    let mv = self.f.mvs[cand][list];
-                    self.f.block_inter_into(
-                        rf,
-                        plane,
-                        x,
-                        y,
-                        w,
-                        h,
-                        mv,
-                        cand,
-                        rounds,
-                        &mut tmp,
-                        &mut preds[list],
-                    )?;
-                }
+                Some((p, shear)) => self.f.reference(rf).map(|_| Reference {
+                    frame: rf as u8,
+                    motion: Motion::Warp(p, shear),
+                }),
+                None => self.f.translation(plane, x, y, cand, list),
             }
-        }
-        self.inter_tmp = tmp;
+        };
         let b = &self.b;
-        let interintra = b.ref_frame[1] == INTRA_FRAME;
-        if b.compound_type == COMPOUND_WEDGE && plane == 0 {
-            self.mask = wedge_mask(b.size, b.wedge_sign, b.wedge_index);
-            self.mask_w = w;
-        } else if b.compound_type == COMPOUND_INTRA {
-            let scale = 128 / w.max(h);
-            let mode = b.interintra_mode;
-            self.mask = (0..h)
-                .flat_map(|i| {
-                    (0..w).map(move |j| match mode {
-                        1 => II_WEIGHTS_1D[i * scale],
-                        2 => II_WEIGHTS_1D[j * scale],
-                        3 => II_WEIGHTS_1D[i.min(j) * scale],
-                        _ => 32,
-                    })
-                })
-                .collect();
-            self.mask_w = w;
-        } else if b.compound_type == COMPOUND_DIFFWTD && plane == 0 {
-            let shift = (bd - 8) + post;
-            let mask_type = b.mask_type;
-            self.mask = preds[0]
-                .iter()
-                .zip(&preds[1])
-                .map(|(p0, p1)| {
-                    let diff = round2((p0 - p1).abs(), shift);
-                    let m = (38 + diff / 16).clamp(0, 64) as u8;
-                    if mask_type { 64 - m } else { m }
-                })
-                .collect();
-            self.mask_w = w;
-        }
-        let max = (1 << bd) - 1;
-        let out = &mut self.f.planes[plane];
-        if !compound && !interintra {
-            for i in 0..h {
-                for j in 0..w {
-                    out.set(x + j, y + i, preds[0][i * w + j].clamp(0, max));
-                }
+        let wedge = Mask::Wedge {
+            size: b.size as u8,
+            sign: b.wedge_sign as u8,
+            index: b.wedge_index as u8,
+        };
+        let first = reference(0)?;
+        let blend = if compound {
+            let both = [first, reference(1)?];
+            match b.compound_type {
+                COMPOUND_DISTANCE => Blend::Distance(both, self.distance_weights(cand)),
+                COMPOUND_WEDGE => Blend::Masked(both, wedge),
+                COMPOUND_DIFFWTD => Blend::Masked(both, Mask::Difference(b.mask_type)),
+                _ => Blend::Average(both),
             }
-        } else if b.compound_type == COMPOUND_AVERAGE || b.compound_type == COMPOUND_DISTANCE {
-            let (fwd, bck) = if b.compound_type == COMPOUND_DISTANCE {
-                self.distance_weights(cand)
-            } else {
-                (1, 1)
-            };
-            let shift = post
-                + if b.compound_type == COMPOUND_DISTANCE {
-                    4
-                } else {
-                    1
-                };
-            let out = &mut self.f.planes[plane];
-            for i in 0..h {
-                for j in 0..w {
-                    let v = fwd * preds[0][i * w + j] + bck * preds[1][i * w + j];
-                    out.set(x + j, y + i, round2(v, shift).clamp(0, max));
-                }
-            }
+        } else if b.ref_frame[1] != INTRA_FRAME {
+            Blend::Single(first)
+        } else if b.wedge_interintra {
+            Blend::InterIntraWedge(first, wedge)
         } else {
-            // The mask blend process (§7.11.3.14).
-            let (sx, sy) = sub;
-            let per_plane = interintra && !b.wedge_interintra;
-            let (mask, mw) = (&self.mask, self.mask_w);
-            for i in 0..h {
-                for j in 0..w {
-                    let m = |r: usize, c: usize| i32::from(mask[r * mw + c]);
-                    let m = if (sx == 0 && sy == 0) || per_plane {
-                        m(i, j)
-                    } else if sy == 0 {
-                        round2(m(i, 2 * j) + m(i, 2 * j + 1), 1)
-                    } else {
-                        round2(
-                            m(2 * i, 2 * j)
-                                + m(2 * i, 2 * j + 1)
-                                + m(2 * i + 1, 2 * j)
-                                + m(2 * i + 1, 2 * j + 1),
-                            2,
-                        )
-                    };
-                    let p = i * w + j;
-                    let v = if interintra {
-                        let pred0 = round2(preds[0][p], post).clamp(0, max);
-                        let pred1 = out.at(x + j, y + i);
-                        round2(m * pred1 + (64 - m) * pred0, 6)
-                    } else {
-                        round2(m * preds[0][p] + (64 - m) * preds[1][p], 6 + post).clamp(0, max)
-                    };
-                    out.set(x + j, y + i, v);
-                }
-            }
-        }
-        self.inter_preds = preds;
+            Blend::InterIntra(first, b.interintra_mode)
+        };
+        let op = Inter {
+            plane: plane as u8,
+            x,
+            y,
+            w: w as u8,
+            h: h as u8,
+            blend,
+        };
+        self.paint.inter(&mut self.f.planes, &self.f.refs, &op);
         if self.b.motion_mode == OBMC {
             self.overlapped(plane, w, h)?;
         }
@@ -694,11 +780,6 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
     fn overlapped(&mut self, plane: usize, w: usize, h: usize) -> Result<(), Error> {
         let (row, col, size) = (self.b.row, self.b.col, self.b.size);
         let (sx, sy) = self.plane_sub(plane);
-        let rounds = if self.f.bit_depth == 12 {
-            [5, 9]
-        } else {
-            [3, 11]
-        };
         if self.b.avail_u && self.residual_size(size, plane) >= BLOCK_8X8 {
             let n_limit = 4.min(usize::from(MI_WIDTH_LOG2[size]));
             let (mut n, mut x4) = (0, col);
@@ -710,7 +791,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     n += 1;
                     let pred_w = w.min((step4 * 4) >> sx);
                     let pred_h = (h >> 1).min(32 >> sy);
-                    self.predict_overlap(plane, cand, x4, row, pred_w, pred_h, 0, rounds)?;
+                    self.predict_overlap(plane, cand, x4, row, pred_w, pred_h, false)?;
                 }
                 x4 += step4;
             }
@@ -726,7 +807,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     n += 1;
                     let pred_w = (w >> 1).min(32 >> sx);
                     let pred_h = h.min((step4 * 4) >> sy);
-                    self.predict_overlap(plane, cand, col, y4, pred_w, pred_h, 1, rounds)?;
+                    self.predict_overlap(plane, cand, col, y4, pred_w, pred_h, true)?;
                 }
                 y4 += step4;
             }
@@ -734,7 +815,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         Ok(())
     }
 
-    /// `predict_overlap()` and the overlap blending process (§7.11.3.10).
+    /// `predict_overlap()`.
     #[allow(clippy::too_many_arguments)]
     fn predict_overlap(
         &mut self,
@@ -744,39 +825,20 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
         y4: usize,
         w: usize,
         h: usize,
-        pass: usize,
-        rounds: [u32; 2],
+        from_left: bool,
     ) -> Result<(), Error> {
         let (sx, sy) = self.plane_sub(plane);
         let (x, y) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
-        let mv = self.f.mvs[cand][0];
-        let mut tmp = std::mem::take(&mut self.inter_tmp);
-        let mut pred = std::mem::take(&mut self.inter_preds[0]);
-        self.f.block_inter_into(
-            self.f.ref_frames[cand][0],
-            plane,
+        let op = Overlap {
+            plane: plane as u8,
             x,
             y,
-            w,
-            h,
-            mv,
-            cand,
-            rounds,
-            &mut tmp,
-            &mut pred,
-        )?;
-        let max = (1 << self.f.bit_depth) - 1;
-        let mask = obmc_mask(if pass == 0 { h } else { w });
-        let out = &mut self.f.planes[plane];
-        for i in 0..h {
-            for j in 0..w {
-                let m = i32::from(mask[if pass == 0 { i } else { j }]);
-                let v = m * out.at(x + j, y + i) + (64 - m) * pred[i * w + j].clamp(0, max);
-                out.set(x + j, y + i, round2(v, 6));
-            }
-        }
-        self.inter_tmp = tmp;
-        self.inter_preds[0] = pred;
+            w: w as u8,
+            h: h as u8,
+            from_left,
+            reference: self.f.translation(plane, x, y, cand, 0)?,
+        };
+        self.paint.overlap(&mut self.f.planes, &self.f.refs, &op);
         Ok(())
     }
 }
