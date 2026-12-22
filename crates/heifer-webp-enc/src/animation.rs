@@ -395,9 +395,8 @@ impl<'a> AnimationEncoder<'a> {
             let leave = |rgba| (self.canvas).leave_blocks(rgba, &change.again, blocks, self.width);
             // A mask takes more than it saves when the area has few pixels to leave.
             let dense = |blocks| change.area.pixels() <= blocks * BLOCK * BLOCK;
-            // Whole blocks in both cases: the coding error of the old ones shows next to new pixels.
-            let mut pixels = if change.blend && !dense(leave(&mut rgba)) {
-                self.blended(blocks, rgba, source)
+            let (area, mut pixels) = if change.blend && !dense(leave(&mut rgba)) {
+                (blocks, self.blended(blocks, rgba, source))
             } else {
                 // The coding error of old pixels shows next to new ones: whole blocks hide it. But
                 // around a picture with alpha there is mostly nothing.
@@ -410,13 +409,13 @@ impl<'a> AnimationEncoder<'a> {
                     },
                 )
             };
-            let (image, colours) = self.encode_lossy(blocks, &mut pixels)?;
+            let (image, colours) = self.encode_lossy(area, &mut pixels)?;
             self.rates.lossy = image.len() as f32 / change.changed as f32;
             if lossless.is_none() {
                 lossless = self.encode_lossless(change, source, &ways, image.len() as f32)?;
             }
             lossless = lossless.filter(|(_, lossless)| lossless.len() < image.len());
-            lossy = Some((blocks, pixels, image, colours));
+            lossy = Some((area, pixels, image, colours));
         }
         let (area, content) = if let Some((pixels, mut image)) = lossless {
             let area = change.area;
