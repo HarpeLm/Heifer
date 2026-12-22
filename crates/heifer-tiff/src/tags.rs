@@ -57,15 +57,15 @@ pub(crate) mod tag {
 pub enum Compression {
     /// Compression 1: samples are stored as they are.
     None,
-    /// Compression 2: CCITT modified Huffman run lengths, for bilevel images. Read only.
+    /// Compression 2: CCITT modified Huffman run lengths, for bilevel images.
     CcittRle,
-    /// Compression 3: CCITT T.4 (Group 3 fax), for bilevel images. Read only.
+    /// Compression 3: CCITT T.4 (Group 3 fax), for bilevel images. Written without its two-dimensional codes.
     Group3,
-    /// Compression 4: CCITT T.6 (Group 4 fax), for bilevel images. Read only.
+    /// Compression 4: CCITT T.6 (Group 4 fax), for bilevel images.
     Group4,
     /// Compression 6: JPEG as TIFF 6.0 first described it. Read only.
     OldJpeg,
-    /// Compression 7: JPEG. Read only.
+    /// Compression 7: JPEG.
     Jpeg,
     /// Compression 5: TIFF LZW.
     Lzw,
