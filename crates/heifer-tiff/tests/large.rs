@@ -163,7 +163,7 @@ fn limits_are_those_of_a_region() {
         max_pixels: 1000,
         ..Options::default()
     };
-    let whole = decode_page_with_options(&file, 0, &limits);
+    let whole = decode_page_with_options::<u16>(&file, 0, &limits);
     assert_eq!(whole, Err(Error::Limits));
     let decoder = Decoder::with_options(Cursor::new(&file), &limits).unwrap();
     let mut region = Region {
