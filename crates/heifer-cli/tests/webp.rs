@@ -449,8 +449,16 @@ fn gif_loops_and_pixels_match_gif2webp() {
             encoder.encode_frame(frame).unwrap();
         }
         drop(encoder);
+        // A profile, before the first extension.
+        let at = gif
+            .windows(2)
+            .position(|w| w == b"\x21\xFF" || w == b"\x21\xF9")
+            .unwrap();
+        gif.splice(at..at, *b"\x21\xFF\x0BICCRGBG1012\x09a profile\0");
         std::fs::write(dir.join(format!("{name}.gif")), gif).unwrap();
         run(&dir, &format!("{name}.gif {name}.webp --frames"));
+        let webp = std::fs::read(dir.join(format!("{name}.webp"))).unwrap();
+        assert_eq!(first_chunk(&webp, b"ICCP").unwrap(), b"a profile");
         let ours = played(dir.join(format!("{name}.webp")));
         assert_eq!((ours.0, &ours.1[..]), (plays, &[120; 3][..]), "{name}");
         let args = format!("-quiet {name}.gif -o {name}-libwebp.webp");
