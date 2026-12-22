@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use super::inter::*;
 use super::*;
 use crate::frame::relative_dist;
-use crate::motion::{self, Depth, Kind, Pixels, Raw, RefPlane};
+use crate::motion::{self, Depth, Kind, Pixels, Raw, RefPlane, at_least};
 
 fn round2_64(x: i64, n: u32) -> i64 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
@@ -145,14 +145,6 @@ pub(super) struct Buffers<S> {
     chroma_mask: Vec<u8>,
     /// For references of another size.
     wide: [Vec<i32>; 2],
-}
-
-/// The first `len` values of `buf`, which only grows.
-fn at_least<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut [T] {
-    if buf.len() < len {
-        buf.resize(len, T::default());
-    }
-    &mut buf[..len]
 }
 
 /// A block of a plane: where it is, and what its samples need.
