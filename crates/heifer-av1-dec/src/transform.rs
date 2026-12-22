@@ -712,13 +712,29 @@ pub(crate) struct Output<'a, S> {
     pub stride: usize,
     pub flip_ud: bool,
     pub flip_lr: bool,
+    /// The largest sample.
+    pub max: i16,
 }
 
-/// [`inverse_2d_into`] for 8-bit pictures, where 16 bits are enough, without the lossless
-/// transform. `coefs` holds the coefficients column by column, zero from row `rows` and column
+/// What the absolute values of the coefficients of a block may add up to for the 16-bit
+/// transforms to be exact at any bit depth. No step of a DCT or an ADST gives more than that sum,
+/// and none of an identity transform more than 4 times it; the rest is for the roundings.
+#[inline(always)]
+pub(crate) fn narrow_sum(tx_type: u8) -> u32 {
+    if tx_type < IDTX { 32_000 } else { 8_000 }
+}
+
+/// The largest sample, a constant when they have 8 bits: compilers then clamp by saturating.
+#[inline(always)]
+fn max_of<S>(max: i16) -> i16 {
+    if size_of::<S>() == 1 { 255 } else { max }
+}
+
+/// [`inverse_2d_into`] where 16 bits are enough, without the lossless transform: for 8-bit pictures,
+/// and for blocks of deeper ones whose coefficients add up to [`narrow_sum`] or less. `coefs` holds the coefficients column by column, zero from row `rows` and column
 /// `cols` on, and is zeroed; the residual is added to `out`.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
-pub(crate) fn add_inverse_2d_8bit<S: Sample>(
+pub(crate) fn add_inverse_2d_narrow<S: Sample>(
     coefs: &mut [i16],
     (rows, cols): (usize, usize),
     log2w: u32,
@@ -802,7 +818,7 @@ fn lanes<const LEN: usize, const L: usize>(t: &mut [[i16; L]; LEN], kind: Kind, 
     }
 }
 
-/// [`add_inverse_2d_8bit`] for `W` by `H` blocks of 4 to 16 samples whose row shift is `SHIFT`,
+/// [`add_inverse_2d_narrow`] for `W` by `H` blocks of 4 to 16 samples whose row shift is `SHIFT`,
 /// `L` rows or columns at once, with `WL = W / L` and `HL = H / L`: the block stays in fixed-size
 /// arrays, with no loop on runtime sizes but the one on groups of `L` rows of coefficients.
 #[inline(never)]
@@ -864,19 +880,20 @@ fn add_inverse_small<
             row.reverse();
         }
     }
+    let max = max_of::<S>(out.max);
     for r in 0..H {
         let px: &mut [S; W] = (out.data[r * out.stride..].first_chunk_mut()).expect("W samples");
         for (px, strip) in px.as_chunks_mut::<L>().0.iter_mut().zip(&strips) {
             let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
             let sum: [i16; L] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
             for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, 255));
+                *px = S::from_i16(sum.clamp(0, max));
             }
         }
     }
 }
 
-/// [`add_inverse_2d_8bit`] for `W` by `H` blocks of 8 to 16 samples whose row shift is `SHIFT`,
+/// [`add_inverse_2d_narrow`] for `W` by `H` blocks of 8 to 16 samples whose row shift is `SHIFT`,
 /// with one row of coefficients and a DCT down the columns, or one column and a DCT across the
 /// rows: as in [`add_inverse_2d`], every row or column of the residual is then the same, and one
 /// 1D transform gives it.
@@ -926,11 +943,12 @@ fn add_inverse_line<const W: usize, const H: usize, const SHIFT: u32, S: Sample>
             column.reverse();
         }
     }
+    let max = max_of::<S>(out.max);
     for (i, &c) in column.iter().enumerate() {
         let px: &mut [S; W] = (out.data[i * out.stride..].first_chunk_mut()).expect("W samples");
         let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c + row[k]));
         for (px, sum) in px.iter_mut().zip(sum) {
-            *px = S::from_i16(sum.clamp(0, 255));
+            *px = S::from_i16(sum.clamp(0, max));
         }
     }
 }
@@ -979,7 +997,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
         if out.flip_lr {
             row[..w].reverse();
         }
-        add_rows_8bit(out.data, out.stride, log2w, &[0; 64][..h], &row);
+        add_rows_narrow(out.data, out.stride, log2w, &[0; 64][..h], &row, out.max);
         return;
     }
     if cols == 1 && row_kind == Kind::Dct {
@@ -998,7 +1016,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
         if out.flip_ud {
             column[..h].reverse();
         }
-        add_rows_8bit(out.data, out.stride, log2w, &column[..h], &[0; 64]);
+        add_rows_narrow(out.data, out.stride, log2w, &column[..h], &[0; 64], out.max);
         return;
     }
     let (used, rows) = (rows, rows.next_multiple_of(N));
@@ -1026,10 +1044,11 @@ fn add_inverse_2d<const N: usize, S: Sample>(
             strip.reverse();
         }
     }
+    let max = max_of::<S>(out.max);
     if out.flip_lr {
         for (j, strip) in strips.chunks_exact(h).enumerate() {
             let data = &mut out.data[w - N - j * N..];
-            add_strip(strip, data, out.stride, |v| {
+            add_strip(strip, data, out.stride, max, |v| {
                 std::array::from_fn(|k| v[N - 1 - k])
             });
         }
@@ -1037,10 +1056,10 @@ fn add_inverse_2d<const N: usize, S: Sample>(
     }
     let (data, stride) = (out.data, out.stride);
     match w / N {
-        1 => add_strips::<N, 1, S>(strips, h, data, stride),
-        2 => add_strips::<N, 2, S>(strips, h, data, stride),
-        4 => add_strips::<N, 4, S>(strips, h, data, stride),
-        _ => add_strips::<N, 8, S>(strips, h, data, stride),
+        1 => add_strips::<N, 1, S>(strips, h, data, stride, max),
+        2 => add_strips::<N, 2, S>(strips, h, data, stride, max),
+        4 => add_strips::<N, 4, S>(strips, h, data, stride, max),
+        _ => add_strips::<N, 8, S>(strips, h, data, stride, max),
     }
 }
 
@@ -1053,6 +1072,7 @@ fn add_strips<const N: usize, const STRIPS: usize, S: Sample>(
     h: usize,
     data: &mut [S],
     stride: usize,
+    max: i16,
 ) {
     let strips: [&[[i16; N]]; STRIPS] = std::array::from_fn(|j| &strips[j * h..][..h]);
     for r in 0..h {
@@ -1061,7 +1081,7 @@ fn add_strips<const N: usize, const STRIPS: usize, S: Sample>(
             let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
             let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
             for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, 255));
+                *px = S::from_i16(sum.clamp(0, max));
             }
         }
     }
@@ -1073,6 +1093,7 @@ fn add_strip<const N: usize, S: Sample>(
     strip: &[[i16; N]],
     data: &mut [S],
     stride: usize,
+    max: i16,
     flip: impl Fn([i16; N]) -> [i16; N],
 ) {
     for (px, v) in data.chunks_mut(stride).zip(strip) {
@@ -1081,37 +1102,45 @@ fn add_strip<const N: usize, S: Sample>(
         let v = flip(v.map(|v| (v >> 4) + (v >> 3 & 1)));
         let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
         for (px, sum) in px.iter_mut().zip(sum) {
-            *px = S::from_i16(sum.clamp(0, 255));
+            *px = S::from_i16(sum.clamp(0, max));
         }
     }
 }
 
-/// Adds `column[ i ] + row[ k ]` to sample `k` of row `i` of an 8-bit block `1 << log2w` samples
+/// Adds `column[ i ] + row[ k ]` to sample `k` of row `i` of a block `1 << log2w` samples
 /// wide and `column.len()` rows high, as [`add_strip`] adds. `row` has at least that many values.
-pub(crate) fn add_rows_8bit<S: Sample>(
+pub(crate) fn add_rows_narrow<S: Sample>(
     data: &mut [S],
     stride: usize,
     log2w: u32,
     column: &[i16],
     row: &[i16],
+    max: i16,
 ) {
     /// The rows `W` samples wide, so that they are added in vectors as wide as they are.
-    fn rows<const W: usize, S: Sample>(data: &mut [S], stride: usize, column: &[i16], row: &[i16]) {
+    fn rows<const W: usize, S: Sample>(
+        data: &mut [S],
+        stride: usize,
+        column: &[i16],
+        row: &[i16],
+        max: i16,
+    ) {
         let row: &[i16; W] = row.first_chunk().expect("W values");
         for (px, &c) in data.chunks_mut(stride).zip(column) {
             let px: &mut [S; W] = px.first_chunk_mut().expect("W samples");
             let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c + row[k]));
             for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, 255));
+                *px = S::from_i16(sum.clamp(0, max));
             }
         }
     }
+    let max = max_of::<S>(max);
     match log2w {
-        2 => rows::<4, S>(data, stride, column, row),
-        3 => rows::<8, S>(data, stride, column, row),
-        4 => rows::<16, S>(data, stride, column, row),
-        5 => rows::<32, S>(data, stride, column, row),
-        _ => rows::<64, S>(data, stride, column, row),
+        2 => rows::<4, S>(data, stride, column, row, max),
+        3 => rows::<8, S>(data, stride, column, row, max),
+        4 => rows::<16, S>(data, stride, column, row, max),
+        5 => rows::<32, S>(data, stride, column, row, max),
+        _ => rows::<64, S>(data, stride, column, row, max),
     }
 }
 
@@ -1200,7 +1229,7 @@ pub fn inverse_2d_into(
 
 /// [`inverse_2d_into`] for 10-bit pictures, without the lossless transform, adding the residual
 /// to `out`. The rows take 32 bits, but the columns have 16 (`colRange`), as in 8-bit pictures:
-/// they go through the 16-bit column transforms of [`add_inverse_2d_8bit`], 8 at once.
+/// they go through the 16-bit column transforms of [`add_inverse_2d_narrow`], 8 at once.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
 pub(crate) fn add_inverse_2d_10bit<S: Sample>(
     dequant: &[i32],
@@ -1548,8 +1577,9 @@ mod tests {
                             stride: w,
                             flip_ud,
                             flip_lr,
+                            max: 255,
                         };
-                        add_inverse_2d_8bit(
+                        add_inverse_2d_narrow(
                             &mut c,
                             shape,
                             log2w,
@@ -1581,14 +1611,14 @@ mod tests {
                     .map(|i| base.wrapping_add(i as u8))
                     .collect();
                 let mut by_rows = before.clone();
-                add_rows_8bit(&mut by_rows, stride, log2w, &[0; 5], &[dc; 64]);
+                add_rows_narrow(&mut by_rows, stride, log2w, &[0; 5], &[dc; 64], 255);
                 let mut by_columns = before.clone();
-                add_rows_8bit(&mut by_columns, stride, log2w, &[dc; 5], &[0; 64]);
+                add_rows_narrow(&mut by_columns, stride, log2w, &[dc; 5], &[0; 64], 255);
                 let mut by_strips = before.clone();
                 // `add_strip` rounds by 4 bits first.
                 let strip = [[dc << 4; 4]; 5];
                 for j in (0..w).step_by(4) {
-                    add_strip(&strip, &mut by_strips[j..], stride, |v| v);
+                    add_strip(&strip, &mut by_strips[j..], stride, 255, |v| v);
                 }
                 assert_eq!(by_rows, by_strips, "{w} {dc}");
                 assert_eq!(by_columns, by_strips, "{w} {dc}");
@@ -1614,10 +1644,10 @@ mod tests {
                 let before: Vec<u8> = (0..stride * h).map(|_| random() as u8).collect();
                 let mut one_by_one = before.clone();
                 for (j, strip) in strips.chunks_exact(h).enumerate() {
-                    add_strip(strip, &mut one_by_one[j * N..], stride, |v| v);
+                    add_strip(strip, &mut one_by_one[j * N..], stride, 255, |v| v);
                 }
                 let mut by_rows = before.clone();
-                add_strips::<N, STRIPS, u8>(&strips, h, &mut by_rows, stride);
+                add_strips::<N, STRIPS, u8>(&strips, h, &mut by_rows, stride, 255);
                 assert_eq!(by_rows, one_by_one, "{N} {STRIPS} {h}");
                 assert_ne!(by_rows, before, "{N} {STRIPS} {h}");
             }
@@ -1634,6 +1664,63 @@ mod tests {
         check::<8, 2>(&mut random);
         check::<8, 4>(&mut random);
         check::<8, 8>(&mut random);
+    }
+
+    std::thread_local! {
+        /// The largest value that a transform of [`Gain`] made.
+        static LARGEST: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+
+    /// A value without roundings nor limits, whose largest one is kept.
+    #[derive(Clone, Copy)]
+    struct Gain(f64);
+
+    impl Gain {
+        fn new(v: f64) -> Self {
+            LARGEST.set(LARGEST.get().max(v.abs()));
+            Self(v)
+        }
+    }
+
+    impl Value<false> for Gain {
+        const ZERO: Self = Self(0.0);
+        fn mul(a: Self, c: i32, b: Self, s: i32) -> Self {
+            Self::new((a.0 * f64::from(c) + b.0 * f64::from(s)) / 4096.0)
+        }
+        fn hadamard(a: Self, b: Self, _: u32) -> (Self, Self) {
+            (Self::new(a.0 + b.0), Self::new(a.0 - b.0))
+        }
+        fn neg(self) -> Self {
+            Self(-self.0)
+        }
+        fn double(self) -> Self {
+            Self::new(self.0 * 2.0)
+        }
+        fn mul4(v: [Self; 4], m: [i32; 4]) -> Self {
+            Self::new((0..4).map(|i| v[i].0 * f64::from(m[i])).sum::<f64>() / 4096.0)
+        }
+    }
+
+    /// Each value of a transform is a sum of the inputs times constants: the largest constant,
+    /// found with one input at a time, bounds it from the sum of the absolute inputs.
+    #[test]
+    fn transforms_do_not_amplify_a_sum() {
+        for (kind, sizes) in [
+            (Kind::Dct, 2..=6),
+            (Kind::Adst, 2..=4),
+            (Kind::Identity, 2..=5),
+        ] {
+            for n in sizes {
+                LARGEST.set(0.0);
+                for k in 0..(1 << n).min(32) {
+                    let mut t = [[Gain(0.0)]; 64];
+                    t[k][0] = Gain(1.0);
+                    transform_1d::<1, false, Gain>(&mut t, kind, n, 1 << n.min(5), 16);
+                }
+                let most = if kind == Kind::Identity { 4.0 } else { 1.0 };
+                assert!(LARGEST.get() <= most, "{n}: {}", LARGEST.get());
+            }
+        }
     }
 
     /// The 16-bit transforms against the 32-bit ones, for every size and type.
@@ -1686,8 +1773,9 @@ mod tests {
                     stride: w,
                     flip_ud,
                     flip_lr,
+                    max: 255,
                 };
-                add_inverse_2d_8bit(
+                add_inverse_2d_narrow(
                     &mut coefs,
                     (rows, cols),
                     log2w,
@@ -1757,6 +1845,7 @@ mod tests {
                         stride: w,
                         flip_ud,
                         flip_lr,
+                        max: 1023,
                     };
                     add_inverse_2d_10bit(
                         &dequant,
@@ -1780,7 +1869,98 @@ mod tests {
         }
     }
 
-    /// [`add_inverse_small`] and [`add_inverse_line`], as [`add_inverse_2d_8bit`] picks them,
+    /// The 16-bit transforms of 10-bit and 12-bit blocks whose coefficients add up to
+    /// [`narrow_sum`], against the 32-bit ones, for every size and type.
+    #[test]
+    fn narrow_blocks_of_deep_pictures_get_the_same_residual() {
+        use crate::spec_tables::{TRANSFORM_ROW_SHIFT, TX_HEIGHT_LOG2, TX_WIDTH_LOG2};
+        let mut seed = 9u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) % n
+        };
+        let mut scratch = [0; SCRATCH];
+        for tx in 0..TX_WIDTH_LOG2.len() {
+            let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
+            let (w, h) = (1usize << log2w, 1usize << log2h);
+            let (tw, th) = (w.min(32), h.min(32));
+            let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
+            for tx_type in 0..16 {
+                if w.max(h) > 16 && tx_type != DCT_DCT && (tx_type != IDTX || w.max(h) > 32) {
+                    continue;
+                }
+                for round in 0..64 {
+                    let bit_depth = 10 + round % 2 * 2;
+                    let max = (1 << bit_depth) - 1;
+                    let limit = |n: usize| {
+                        if random(4) == 0 {
+                            1
+                        } else {
+                            1 + random(n as u32)
+                        }
+                    };
+                    let [rows, cols] = [th, tw].map(limit).map(|n| n as usize);
+                    let (mut dequant, mut coefs) = (vec![0i32; tw * th], vec![0i16; tw * th]);
+                    // The whole sum in 1 to 32 parts of any sign.
+                    let mut left = narrow_sum(tx_type) as i32;
+                    let parts = 1 << random(6);
+                    for part in 0..parts {
+                        let (i, j) = (random(rows as u32) as usize, random(cols as u32) as usize);
+                        if dequant[i * tw + j] != 0 {
+                            continue;
+                        }
+                        let v = if part == 0 {
+                            left / parts
+                        } else {
+                            random(left as u32 / 2 + 1) as i32
+                        };
+                        let v = if parts == 1 { left } else { v };
+                        left -= v;
+                        let v = if random(2) == 0 { v } else { -v };
+                        dequant[i * tw + j] = v;
+                        coefs[j * th + i] = v as i16;
+                    }
+                    let mut residual = vec![0; w * h];
+                    inverse_2d_into(
+                        &dequant,
+                        rows,
+                        log2w,
+                        log2h,
+                        tx_type,
+                        false,
+                        row_shift,
+                        bit_depth,
+                        &mut residual,
+                    );
+                    let before: Vec<u16> = (0..w * h).map(|_| random(max + 1) as u16).collect();
+                    let mut after = before.clone();
+                    let out = Output {
+                        data: &mut after,
+                        stride: w,
+                        flip_ud: false,
+                        flip_lr: false,
+                        max: max as i16,
+                    };
+                    add_inverse_2d_narrow(
+                        &mut coefs,
+                        (rows, cols),
+                        log2w,
+                        log2h,
+                        tx_type,
+                        row_shift,
+                        out,
+                        &mut scratch,
+                    );
+                    for (at, &got) in after.iter().enumerate() {
+                        let want = (i32::from(before[at]) + residual[at]).clamp(0, max as i32);
+                        assert_eq!(i32::from(got), want, "{w}x{h} type {tx_type} at {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`add_inverse_small`] and [`add_inverse_line`], as [`add_inverse_2d_narrow`] picks them,
     /// against the general path, which they replace, for every size and type they take, with one
     /// row or one column of coefficients in half the rounds and extreme coefficients, where the
     /// 16-bit arithmetic wraps, in the others.
@@ -1824,16 +2004,18 @@ mod tests {
                         stride,
                         flip_ud,
                         flip_lr,
+                        max: 255,
                     };
                     let (log2w, log2h) = (W.ilog2(), H.ilog2());
                     let (rc, s) = ((rows, cols), &mut scratch);
-                    add_inverse_2d_8bit(&mut c, rc, log2w, log2h, tx_type, SHIFT, out, s);
+                    add_inverse_2d_narrow(&mut c, rc, log2w, log2h, tx_type, SHIFT, out, s);
                     assert!(c.iter().all(|&c| c == 0), "{W}x{H} type {tx_type}");
                     let out = Output {
                         data: &mut general,
                         stride,
                         flip_ud,
                         flip_lr,
+                        max: 255,
                     };
                     add_inverse_2d::<L, u8>(&mut coefs, rc, log2w, log2h, tx_type, SHIFT, out, s);
                     let what = format!("{W}x{H} type {tx_type} rows {rows} cols {cols} {round}");
