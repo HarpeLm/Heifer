@@ -15,7 +15,12 @@ fn write(metadata: &Metadata, byte_order: ByteOrder) -> Result<Vec<u8>, Error> {
     let mut options = EncodeOptions::default();
     options.byte_order = byte_order;
     options.metadata = metadata.clone();
-    encode(&image(), &options)
+    let file = encode(&image(), &options)?;
+    // A BigTIFF file keeps the same ones.
+    options.big_tiff = true;
+    let big = encode(&image(), &options)?;
+    assert_eq!(read_metadata(&big), read_metadata(&file));
+    Ok(file)
 }
 
 /// A tag, and its values as numbers of the size of its type.
