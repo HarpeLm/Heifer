@@ -1,7 +1,7 @@
 //! Encoding of TIFF files: always lossless, on 8 or 16 bits per sample. Their only description of
 //! colours is an ICC profile: without one, they are taken as sRGB.
 
-use heifer_tiff::{SampleData, Samples};
+use heifer_tiff::{Orientation, SampleData, Samples};
 
 use super::EncodeOptions;
 use crate::metadata::exif_upright;
@@ -78,6 +78,8 @@ pub(super) fn encode_pixels(
         let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
         heifer_tiff::read_metadata(exif).is_err()
     });
+    // Also with EXIF data that `exif_upright` does not read, those with the prefix of JPEG files.
+    tiff.metadata.orientation = Some(Orientation::TopLeft);
     let samples = Samples::new(width, height, wanted.len() as u16, data);
     Ok(heifer_tiff::encode_samples(&samples, &tiff)?)
 }
