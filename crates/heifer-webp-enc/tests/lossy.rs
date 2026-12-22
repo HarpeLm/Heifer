@@ -239,6 +239,24 @@ fn vivid_edges_stay() {
     }
 }
 
+/// A tint that is a little wrong would spread over a whole slow gradient.
+#[test]
+fn slow_gradients_keep_their_tint() {
+    let (width, height) = (256, 384);
+    let rgba: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let y = i / width;
+            [40 + y / 6, 150 - y / 8, 90 + y / 4, 255].map(|v| v as u8)
+        })
+        .collect();
+    // Fast rounds each coefficient, whatever its cost.
+    for speed in SPEEDS.into_iter().filter(|s| *s != SpeedPreset::Fast) {
+        let config = Config::default().with_speed(speed).with_quality(30.0);
+        let [_, colour] = shown_error(width, height, &rgba, &config);
+        assert!(colour < 4.5, "{speed:?}: {colour}");
+    }
+}
+
 /// Pixels nobody sees take no bits, whatever their colours.
 #[test]
 fn hidden_macroblocks_are_free() {
