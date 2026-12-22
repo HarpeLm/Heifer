@@ -590,7 +590,12 @@ fn animation_details(input: &Path) -> Result<(u16, heifer::Metadata), String> {
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let mut kept = heifer::Metadata::new();
     let loops = match image::guess_format(&bytes).ok() {
-        Some(ImageFormat::Gif) => gif_plays(&bytes),
+        Some(ImageFormat::Gif) => {
+            kept.icc_profile = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+                .and_then(|mut decoder| decoder.icc_profile())
+                .map_err(|e| e.to_string())?;
+            gif_plays(&bytes)
+        }
         Some(ImageFormat::Png) => {
             let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
             let reader = decoder.read_info().map_err(|e| e.to_string())?;
