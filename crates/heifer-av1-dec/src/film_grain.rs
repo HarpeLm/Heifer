@@ -75,7 +75,8 @@ impl Noise<'_> {
             (_, 0) => (27, 17),
             _ => (17, 27),
         };
-        round2(i32::from(old) * a + i32::from(new) * b, 5).clamp(self.min, self.max) as i16
+        let v = round2(i32::from(old) * a + i32::from(new) * b, 5);
+        v.max(self.min).min(self.max) as i16
     }
 
     /// Row `i` of the noise image in a stripe. `above` are the blocks of the stripe above.
@@ -109,7 +110,7 @@ fn add_noise<S: Sample>(
     let round = 1 << (shift - 1);
     for ((px, &scale), &noise) in row.iter_mut().zip(scaling).zip(noise) {
         let noise = (i32::from(i16::from(scale)) * i32::from(noise) + round) >> shift;
-        *px = S::from_i32((px.to_i32() + noise).clamp(min, max));
+        *px = S::from_i32((px.to_i32() + noise).max(min).min(max));
     }
 }
 
@@ -139,7 +140,7 @@ pub(crate) fn apply<S: Sample>(
     let templates = generate_grain(
         grain, bit_depth, sub_x, sub_y, num_planes, grain_min, grain_max,
     );
-    let luts: Vec<Vec<u8>> = (0..num_planes)
+    let luts: Vec<Box<[u8; 4096]>> = (0..num_planes)
         .map(|plane| full_lut(&scaling_lut(grain, plane), bit_depth))
         .collect();
     let (min_value, max_luma, max_chroma) = if grain.clip_to_restricted_range {
@@ -203,7 +204,7 @@ pub(crate) fn apply<S: Sample>(
             let (mult, luma_mult) = (i32::from(mult) - 128, i32::from(luma_mult) - 128);
             let offset = (i32::from(offset) - 256) << (bit_depth - 8);
             let noise = noise(plane + 1);
-            let lut = &luts[plane + 1][..1 << bit_depth];
+            let lut: &[u8; 4096] = &luts[plane + 1];
             let (noise_row, scaling) = (&mut noise_row[..chroma_w], &mut scaling[..chroma_w]);
             for (i, row) in samples.chunks_exact_mut(chroma_w).enumerate() {
                 let luma = &luma[(i << sub_y) * w..][..w];
@@ -221,13 +222,10 @@ pub(crate) fn apply<S: Sample>(
                     }
                 }
                 if !from_luma {
-                    for (index, v) in index.iter_mut().zip(&*row) {
-                        let combined = *index * luma_mult + v.to_i32() * mult;
-                        *index = ((combined >> 6) + offset).clamp(0, pixel_max);
-                    }
+                    mix_chroma(&mut index, row, (luma_mult, mult, offset), pixel_max);
                 }
                 for (scale, &index) in scaling.iter_mut().zip(&index) {
-                    *scale = lut[index as usize & (lut.len() - 1)];
+                    *scale = lut[index as usize & 4095];
                 }
                 noise.row(&blocks, above, i, noise_row, &mut old[..chroma_w]);
                 add_noise(row, scaling, noise_row, shift, (min_value, max_chroma));
@@ -235,10 +233,10 @@ pub(crate) fn apply<S: Sample>(
         }
         if !grain.y_points.is_empty() {
             let noise = noise(0);
-            let lut = &luts[0][..1 << bit_depth];
+            let lut: &[u8; 4096] = &luts[0];
             for (i, row) in luma.chunks_exact_mut(w).enumerate() {
                 for (scale, v) in scaling.iter_mut().zip(&*row) {
-                    *scale = lut[usize::from(v.to_u16()) & (lut.len() - 1)];
+                    *scale = lut[usize::from(v.to_u16()) & 4095];
                 }
                 noise.row(&blocks, above, i, &mut noise_row, &mut old);
                 add_noise(row, &scaling, &noise_row, shift, (min_value, max_luma));
@@ -247,16 +245,32 @@ pub(crate) fn apply<S: Sample>(
     });
 }
 
-/// `scale_lut()` of every sample value.
-fn full_lut(lut: &[i32; 256], bit_depth: u32) -> Vec<u8> {
+/// The indices of the scaling of a chroma row, from the luma ones in `index`.
+#[inline(never)]
+fn mix_chroma<S: Sample>(
+    index: &mut [i32],
+    row: &[S],
+    (luma_mult, mult, offset): (i32, i32, i32),
+    pixel_max: i32,
+) {
+    for (index, v) in index.iter_mut().zip(row) {
+        let combined = *index * luma_mult + v.to_i32() * mult;
+        // `clamp` checks its bounds each time, which keeps the loop from being vectorized.
+        *index = ((combined >> 6) + offset).max(0).min(pixel_max);
+    }
+}
+
+/// `scale_lut()` of every sample value, in as many entries as 12 bits need: an index needs no
+/// check.
+fn full_lut(lut: &[i32; 256], bit_depth: u32) -> Box<[u8; 4096]> {
     let shift = bit_depth - 8;
-    (0..1usize << bit_depth)
-        .map(|index| {
-            let (x, rem) = (index >> shift, (index & ((1 << shift) - 1)) as i32);
-            let next = lut[(x + 1).min(255)];
-            (lut[x] + round2((next - lut[x]) * rem, shift)) as u8
-        })
-        .collect()
+    let mut full = Box::new([0; 4096]);
+    for (index, out) in full[..1 << bit_depth].iter_mut().enumerate() {
+        let (x, rem) = (index >> shift, (index & ((1 << shift) - 1)) as i32);
+        let next = lut[(x + 1).min(255)];
+        *out = (lut[x] + round2((next - lut[x]) * rem, shift)) as u8;
+    }
+    full
 }
 
 /// The auto-regressive filter of the generate grain process, over a row of a template: the `lag`
