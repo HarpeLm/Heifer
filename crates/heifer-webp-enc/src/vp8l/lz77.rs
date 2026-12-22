@@ -519,6 +519,12 @@ fn parse_band(
                 length >= search.nice.min(limit)
             };
             let mut longest = done;
+            if kept.1 >= search.nice.min(limit) && kept.1 > longest {
+                // Looking for a longer one at each pixel of a long copy would take forever.
+                found(kept.0, kept.1);
+                to_go[at] = after.wrapping_add(best);
+                continue;
+            }
             'search: for (chain, depth) in [
                 (&chains.short, search.depth),
                 (&chains.long, search.long_depth),
