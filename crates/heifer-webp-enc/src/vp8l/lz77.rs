@@ -413,7 +413,7 @@ const SETTLED: usize = 256;
 const BAND: usize = 1 << 18;
 
 /// Pixels to link at a time: a whole number of bands, enough to keep the threads busy.
-const WINDOW: usize = 16 * BAND;
+const WINDOW: usize = 8 * BAND;
 
 /// What several parses of a small image have in common.
 #[derive(Default)]
