@@ -23,20 +23,21 @@ pub enum Error {
     UnsupportedCompression(u16),
     /// The photometric interpretation is not implemented.
     UnsupportedPhotometric(u16),
-    /// Only 1, 2, 4, 8 and 16-bit unsigned samples are supported.
+    /// Only integers of 1 to 16, 24, 32 and 64 bits, and floating-point samples of 16, 32 and 64
+    /// bits are supported.
     UnsupportedBitsPerSample(u16),
-    /// Only one to four samples per pixel are supported.
+    /// The photometric interpretation needs more samples, or there are more than 32.
     UnsupportedSamplesPerPixel(u16),
     /// Only chunky (1) and planar (2) configurations are supported.
     UnsupportedPlanarConfiguration(u16),
     /// Only fill order 1 (most significant bit first) and 2 (least significant bit first) are
     /// supported.
     UnsupportedFillOrder(u16),
-    /// Only predictor 1 (none) and 2 (horizontal differencing) are supported.
+    /// Only predictors 1 (none), 2 (horizontal differencing) and 3 (floating point) are supported.
     UnsupportedPredictor(u16),
-    /// Signed and floating-point samples are not supported.
+    /// Signed and complex samples are not supported.
     UnsupportedSampleFormat(u16),
-    /// Subsampled YCbCr is not supported yet.
+    /// YCbCr subsampling other than 1, 2 or 4 in each direction, or in separate planes.
     UnsupportedSubSampling(u16, u16),
     /// The image needs more pixels or memory than the configured limits allow.
     Limits,
