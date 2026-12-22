@@ -288,16 +288,15 @@ impl Canvas {
 
     /// Makes the blocks of a frame that do not have to change transparent, and its translucent pixels
     /// that do not. Whole blocks take more bits than the pixels that change, but their mask fewer.
-    /// `area` is made of whole blocks, and `rgba` is `source` there. Gives whether there are blocks
-    /// to leave.
+    /// `area` is made of whole blocks, and `rgba` is `source` there. Gives how many blocks change.
     pub(super) fn leave_blocks(
         &self,
         rgba: &mut [u8],
         again: &[bool],
         area: Area,
         width: usize,
-    ) -> bool {
-        let mut any = false;
+    ) -> usize {
+        let mut changed = 0;
         let line = area.width() * 4;
         let cols = width.div_ceil(BLOCK);
         let rows: Vec<_> = area.rows(width).collect();
@@ -309,7 +308,7 @@ impl Canvas {
                 let old = |row: &Range<usize>| &self.coded[row.clone()][columns.clone()];
                 let lines = || band.chunks_exact(line).map(|line| &line[columns.clone()]);
                 let left = !again[first + col] || rows.iter().map(old).eq(lines());
-                any |= left;
+                changed += usize::from(!left);
                 for (out, row) in band.chunks_exact_mut(line).zip(rows) {
                     let out = out[columns.clone()].chunks_exact_mut(4);
                     for (px, old) in out.zip(old(row).chunks_exact(4)) {
@@ -321,7 +320,7 @@ impl Canvas {
                 }
             }
         }
-        any
+        changed
     }
 
     /// Counts the washes of the blocks that a frame covers.
@@ -378,5 +377,33 @@ impl Canvas {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_only_what_stays() {
+        let width = 32;
+        let old = vec![255; width * 16 * 4];
+        let canvas = Canvas::new(old.clone(), width, true);
+        let mut source = old;
+        // In the second block of the second row.
+        source[(9 * width + 10) * 4] = 0;
+        let area = Area {
+            x: 8,
+            y: 8,
+            right: 24,
+            bottom: 16,
+        };
+        let mut rgba = area.crop(&source, width);
+        let changed = canvas.leave_blocks(&mut rgba, &[true; 8], area, width);
+        assert_eq!(changed, 1);
+        for (i, px) in rgba.chunks_exact(4).enumerate() {
+            assert_eq!(px[3] != 0, i % 16 < 8, "pixel {i}");
+        }
+        assert_eq!(canvas.leave_blocks(&mut rgba, &[false; 8], area, width), 0);
     }
 }
