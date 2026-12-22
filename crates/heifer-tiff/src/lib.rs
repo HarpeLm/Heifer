@@ -113,7 +113,12 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
     let tiff = ifd::Tiff::parse(&data)?;
     let layout = Layout::parse(&tiff, &tiff.ifd(tiff.first_ifd)?)?;
     layout.check_limits(options, layout.whole())?;
-    Ok(describe(&layout, tiff.page_count()?))
+    Ok(describe(&layout, count_pages(&tiff)?))
+}
+
+fn count_pages(tiff: &ifd::Tiff<'_>) -> Result<usize, Error> {
+    tiff.pages()
+        .try_fold(0, |count, page| page.map(|_| count + 1))
 }
 
 fn describe(layout: &Layout, page_count: usize) -> ImageInfo {
@@ -178,7 +183,7 @@ pub fn decode_samples_with_options(data: &[u8], options: &Options) -> Result<Sam
 
 /// The number of pages (IFDs) in the file.
 pub fn page_count(data: &[u8]) -> Result<usize, Error> {
-    ifd::Tiff::parse(&data)?.page_count()
+    count_pages(&ifd::Tiff::parse(&data)?)
 }
 
 /// Decodes one page, counting from zero.
@@ -208,8 +213,12 @@ pub struct Region {
     pub height: u32,
 }
 
-/// Decodes parts of the pages of a file, and reads only the bytes they need: neither the file nor
-/// its images have to fit in memory. For a file in memory, use [`std::io::Cursor`].
+/// Decodes parts of the pages of a file, and reads only the strips or tiles they need: neither the
+/// file nor its images have to fit in memory. For a file in memory, use [`std::io::Cursor`].
+///
+/// Compressed strips and tiles are read whole, and decoded from their start: those that a region
+/// touches have to fit in memory. A page may be a single strip: see
+/// [`chunk_size`](Self::chunk_size).
 ///
 /// ```
 /// # let samples = heifer_tiff::SampleData::U8(vec![7; 100 * 80]);
@@ -233,6 +242,8 @@ pub struct Region {
 pub struct Decoder<R> {
     source: Stream<R>,
     options: Options,
+    /// The offsets of the pages.
+    pages: Vec<u64>,
     page: ifd::Ifd,
     layout: Layout,
     info: ImageInfo,
@@ -249,11 +260,13 @@ impl<R: Read + Seek + Send> Decoder<R> {
         let source = Stream::new(reader)?;
         let tiff = ifd::Tiff::parse(&source)?;
         let page = tiff.ifd(tiff.first_ifd)?;
-        let layout = Layout::parse(&tiff, &page)?;
-        let info = describe(&layout, tiff.page_count()?);
+        let layout = Layout::parse_streamed(&tiff, &page)?;
+        let pages = tiff.pages().collect::<Result<Vec<_>, _>>()?;
+        let info = describe(&layout, pages.len());
         Ok(Self {
             source,
             options: *options,
+            pages,
             page,
             layout,
             info,
@@ -262,9 +275,11 @@ impl<R: Read + Seek + Send> Decoder<R> {
 
     /// Goes to another page, counting from zero.
     pub fn set_page(&mut self, page: usize) -> Result<(), Error> {
+        let offset = self.pages.get(page);
+        let offset = offset.ok_or(Error::Corrupt("page index out of range"))?;
         let tiff = ifd::Tiff::parse(&self.source)?;
-        let page = tiff.page(page)?;
-        let layout = Layout::parse(&tiff, &page)?;
+        let page = tiff.ifd(*offset)?;
+        let layout = Layout::parse_streamed(&tiff, &page)?;
         self.info = describe(&layout, self.info.page_count);
         (self.page, self.layout) = (page, layout);
         Ok(())
