@@ -102,6 +102,36 @@ pub fn encode_with_reconstruction(
     Ok((data, coded.planes, filtered))
 }
 
+/// [`encode`], with the luma and chroma that decoders get.
+pub(crate) fn encode_shown(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    config: &Config,
+) -> Result<(Vec<u8>, [Vec<u8>; 3]), Error> {
+    let (data, coded, filter) = encode_picture(width, height, rgba, config, MAX_FIRST_PARTITION)?;
+    let Coded {
+        mb_w,
+        mut planes,
+        infos,
+        ..
+    } = coded;
+    let slices = planes.each_mut().map(|p| &mut p[..]);
+    filter::filter_rows(slices, mb_w, &infos, |info| {
+        filter.levels[usize::from(info.segment)]
+    });
+    // Without what completes the last macroblocks.
+    for (plane, (side, shift)) in planes.iter_mut().zip([(16, 0), (8, 1), (8, 1)]) {
+        let [columns, rows] = [width, height].map(|v| (v as usize).div_ceil(1 << shift));
+        let stride = mb_w * side;
+        for y in 1..rows {
+            plane.copy_within(y * stride..y * stride + columns, y * columns);
+        }
+        plane.truncate(rows * columns);
+    }
+    Ok((data, planes))
+}
+
 fn encode_picture(
     width: u32,
     height: u32,

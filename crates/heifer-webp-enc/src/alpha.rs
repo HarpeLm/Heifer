@@ -20,7 +20,7 @@ const FILTERS: [Filter; 4] = [
 ];
 
 /// Value of the compression field of the flags.
-const VP8L: u8 = 1;
+pub(crate) const VP8L: u8 = 1;
 
 /// Encodes an alpha plane, without loss, as the payload of an `ALPH` chunk.
 ///

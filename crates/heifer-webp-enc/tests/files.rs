@@ -187,11 +187,16 @@ fn play(name: &str, file: &[u8]) -> Vec<Shown> {
             match px[3] {
                 0 if frame.blend => {}
                 0 => old.fill(0),
-                // Players do not all round the same way when they mix colours.
-                1..=254 => {
-                    assert!(!frame.blend, "{name}, frame {i}: translucent and blended");
-                    old.copy_from_slice(px);
+                // As libwebp does.
+                1..=254 if frame.blend => {
+                    let a = u32::from(px[3]);
+                    let kept = (u32::from(old[3]) * (256 - a)) >> 8;
+                    for (old, &new) in old.iter_mut().zip(&px[..3]) {
+                        *old = ((u32::from(new) * a + u32::from(*old) * kept) / (a + kept)) as u8;
+                    }
+                    old[3] = (a + kept) as u8;
                 }
+                1..=254 => old.copy_from_slice(px),
                 255 => old.copy_from_slice(px),
             }
         }
@@ -467,6 +472,130 @@ fn lossy_animations_stay_close() {
                 }
             }
         }
+    }
+}
+
+/// Rectangles of any opacity that come and go over a picture, and changes of all of it: whatever a
+/// frame leaves, codes or blends, the alpha shown is that of the picture.
+#[test]
+fn alpha_is_exact_in_animations() {
+    if !tools() {
+        return;
+    }
+    for seed in 1..=24 {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
+        let mut random = |limit: i32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as i32 % limit
+        };
+        let (width, height) = (70 + random(140), 50 + random(120));
+        let shape = seed % 4;
+        let mut rgba = picture(width as u32, height as u32, |x, y| {
+            let [r, g, b, _] = photo(x, y);
+            let distance = (x - width / 2).pow(2) + (y - height / 2).pow(2);
+            let alpha = match shape {
+                0 | 1 => 255,
+                2 => 255 * i32::from(distance < height * height / 9),
+                _ => 255 - distance / 40,
+            };
+            [r, g, b, alpha]
+        });
+        let mut pictures = Vec::new();
+        for _ in 0..8 {
+            let kind = random(6);
+            let (left, top) = (random(width), random(height));
+            let (right, bottom) = (left + 1 + random(60), top + 1 + random(60));
+            let colour = [0; 4].map(|_| random(256) as u8);
+            let shift = random(25) - 12;
+            for (i, px) in (0..).zip(rgba.chunks_exact_mut(4)) {
+                let (x, y) = (i % width, i / width);
+                let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                match kind {
+                    0 | 1 if inside => px.copy_from_slice(&colour),
+                    2 if inside => px[3] = 0,
+                    3 if inside => px[3] = 255,
+                    4 | 5 => {
+                        for v in &mut px[..3] {
+                            *v = (i32::from(*v) + shift).clamp(0, 255) as u8;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pictures.push(rgba.clone());
+        }
+        for speed in SPEEDS {
+            let config = Config::default().with_speed(speed);
+            let mut animation =
+                AnimationEncoder::new(width as u32, height as u32, &config).unwrap();
+            for rgba in &pictures {
+                animation.push(rgba, 100).unwrap();
+            }
+            let shown = play("alpha.webp", &animation.finish().unwrap());
+            let shown = sampled(&shown, pictures.iter().map(|_| 100));
+            for (i, (rgba, shown)) in pictures.iter().zip(shown).enumerate() {
+                let same = alpha(rgba) == alpha(shown);
+                assert!(same, "seed {seed}, {speed:?}: alpha of picture {i} differs");
+            }
+        }
+    }
+}
+
+/// Fades to a colour take next to nothing, even around something else that changes.
+#[test]
+fn fades_are_cheap_and_close() {
+    if !tools() {
+        return;
+    }
+    // Not made of whole blocks.
+    let (width, height) = (203, 149);
+    let pictures: Vec<_> = (0..14)
+        .map(|t| {
+            picture(width, height, |x, y| {
+                if t > 6 && (40..71).contains(&x) && (50..83).contains(&y) {
+                    return [240, 230 - x, 20 + 5 * t, 255];
+                }
+                let texture = (x * 7919 + y * 104_729) % 61;
+                let [r, g, b, _] = photo(x, y);
+                [r, g, b, 0].map(|v| (v + texture) * (16 - t) / 20 + 40 * t / 20)
+            })
+        })
+        .map(|mut rgba| {
+            rgba.chunks_exact_mut(4).for_each(|px| px[3] = 255);
+            rgba
+        })
+        .collect();
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        let mut animation = AnimationEncoder::new(width, height, &config).unwrap();
+        for rgba in &pictures {
+            animation.push(rgba, 100).unwrap();
+        }
+        let file = animation.finish().unwrap();
+        let shown = play("fades.webp", &file);
+        let shown = sampled(&shown, pictures.iter().map(|_| 100));
+        let first = error(&pictures[0], shown[0]);
+        for (i, (rgba, shown)) in pictures.iter().zip(shown).enumerate() {
+            let error = error(rgba, shown);
+            assert!(
+                error <= first + 5.0,
+                "{speed:?}, picture {i}: error {error}"
+            );
+        }
+        let alone = heifer_webp_enc::vp8::encode(
+            width,
+            height,
+            &pictures[0],
+            &heifer_webp_enc::vp8::Config::default().with_speed(speed),
+        );
+        let alone = alone.unwrap().len();
+        assert!(
+            file.len() < 4 * alone,
+            "{speed:?}: {} against {alone}",
+            file.len()
+        );
     }
 }
 
