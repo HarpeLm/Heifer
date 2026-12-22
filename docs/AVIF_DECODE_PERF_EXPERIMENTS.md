@@ -79,3 +79,70 @@ Rapport compilé à partir de la campagne A/B entrelacée menée dans `.claude/w
    - `t.swap` in-place dans `dct` ou `try_into().unwrap()` dans `LevelReader::read` ajoute des dépendances de données ou des checks inutiles.
 3. **Prochaine étape recommandée** :
    Appliquer et valider en cumulé sur `main` les diffs propres des worktrees gagnants (`wt/entropy` + `results/entropy-04.patch`, `wt/color`, `wt/deblock`, `results/cdef-lr-02.patch` + `wt/cdef-lr`, `wt/transform`, `wt/pipeline`) en un commit par fichier conformément aux règles du dépôt.
+
+---
+
+## Campagne de décembre 2026 : séquences et comparaison avec dav1d (branche `perf/av1-inter`)
+
+Base `fe2be1a`, Apple M5 (4 cœurs performance + 6 efficacité), dav1d 1.5.5 avec son assembleur NEON. Chaque étape est identique au bit près à dav1d sur 60 flux (8, 10 et 12 bits, 4:0:0 à 4:4:4, grain, super-résolution, changement de taille, tuiles) à 1, 4 et 10 threads. La machine étant partagée, les étapes ont été jugées en cycles et en instructions à 1 thread, puis en temps minimal ou apparié à plusieurs threads.
+
+### Résultat
+
+Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarrage compris, à 1 thread ; temps minimal à 4 et 10 threads. `h/d` : heifer rapporté à dav1d (moins de 1 : heifer devant).
+
+| Flux | Base | Maintenant | dav1d | `h/d` 1T (temps) | `h/d` 4T | `h/d` 10T |
+|---|---:|---:|---:|---:|---:|---:|
+| Photo 2 Mpx, q40 | 206 | 194 | 177 | 1,12 | 0,85 | 0,87 |
+| Photo 2 Mpx, q20 | 342 | 334 | 325 | 1,03 | 0,89 | 0,85 |
+| Photo 2 Mpx, q6 | 523 | 520 | 540 | 0,95 | 0,86 | 0,85 |
+| Photo 4:4:4 | 384 | 374 | 352 | 1,06 | 0,86 | 0,85 |
+| Photo 10 bits | 407 | 393 | 340 | 1,15 | 0,89 | 0,88 |
+| Image de synthèse 720p | 45 à 55 | 53 à 55 | 41 à 45 | 1,09 | 1,04 | 0,99 |
+| Image de synthèse 4:4:4 | 63 à 72 | 70 à 73 | 60 à 62 | 1,05 | 1,03 | 1,02 |
+| Photo 12 Mpx | 864 | 777 | 731 | 1,09 | 0,93 | 0,89 |
+| Photo 12 Mpx, tuiles | 854 | 778 | 716 | 1,09 | 0,90 | 0,98 |
+| Photo sans perte | 1128 | 1123 | 1210 | 0,94 | 0,87 | 0,84 |
+| Photo avec grain | 442 | 296 | 264 | 1,13 | 0,89 | 0,87 |
+| Photo 10 bits avec grain | 507 | 327 | 269 | 1,23 | 0,93 | 0,90 |
+| Photo avec restauration | 288 | 266 | 243 | 1,10 | 0,91 | 0,91 |
+| Photo 10 bits avec restauration | 347 | 312 | 260 | 1,21 | 0,97 | 0,90 |
+| **Moyenne géométrique, photos** | | | | **1,09** | **0,91** | **0,90** |
+| Vidéo 720p (aom) | 16808 | 2522 | 1568 | 1,61 | 1,38 | 1,96 |
+| Vidéo 720p 10 bits | 16441 | 2706 | 2042 | 1,33 | 1,08 | 1,65 |
+| Vidéo 720p, haute qualité | 18728 | 3760 | 2749 | 1,37 | 1,74 | 2,24 |
+| Vidéo 720p (SVT-AV1) | 13963 | 2039 | 1291 | 1,58 | 1,49 | 1,85 |
+| Vidéo 720p 10 bits avec grain (SVT-AV1) | 17526 | 2949 | 1957 | 1,54 | 1,49 | 1,91 |
+| Vidéo 720p, mouvement | 7226 | 894 | 601 | 1,53 | 2,04 | 2,68 |
+| Vidéo 720p, mouvement, 4 tuiles | 7068 | 895 | 607 | 1,54 | 2,22 | 2,76 |
+| Vidéo 256×144 | 669 | 249 | 182 | 1,39 | 1,81 | 1,81 |
+| **Moyenne géométrique, vidéos** | | | | **1,48** | **1,62** | **2,08** |
+
+- **Temps de processeur** : à 10 threads, heifer consomme 1,05 à 1,5 fois celui de dav1d sur les photos et 0,85 à 1,8 fois sur les vidéos.
+- **Mémoire (pic du processus)** : à 1 thread, 2 à 35 % de plus que dav1d ; à 10 threads, environ deux fois moins sur les vidéos (26 contre 54 Mo, 24 contre 56 Mo), mais 58 contre 27 Mo sur la photo de 12 Mpx.
+- **Encodeur AVIF** : fichiers identiques à l'octet près, temps inchangés.
+
+### Ce qui a compté
+
+1. Noyaux de prédiction inter hors ligne, à largeur constante et sur des tableaux de taille fixe : LLVM les vectorise ; la profondeur constante en 8 bits lui permet de choisir les décalages saturants.
+2. Prédiction des images inter mise en file puis répartie entre les threads, au lieu d'un seul thread.
+3. État inter lu dans une seule structure par unité, laissée à zéro à la création de l'image ; projection du champ de mouvement par séries de vecteurs égaux.
+4. Grain construit ligne par ligne sur plusieurs threads.
+5. Transpositions par double entrelacement en mémoire (`st4`) au lieu de tours de `zip`, surtout en 16 bits ; filtre de Wiener gardé en 16 bits.
+6. Moins de threads pour les tuiles des petites images inter : `-14 %` de temps et `-38 %` de processeur sur le clip à 4 tuiles.
+
+### Ce qui n'a rien donné (annulé)
+
+| Essai | Effet |
+|---|---|
+| Multiplications 8 bits élargies (`umlal`) dans la prédiction inter | aucun gain, parfois plus lent |
+| Pile de vecteurs candidats en `i16` | aucun gain |
+| `zip` générique sur la largeur | la version 8 bits n'est plus vectorisée : photos `+50 %` |
+| Réutiliser les tampons des images | `calloc` coûte autant que remettre à zéro |
+| Limiter les threads de toutes les images inter à tuiles | 1080p à 2 colonnes plus lent ; limite gardée pour les seules petites images |
+
+### Où dav1d reste devant
+
+- **Vidéo à plusieurs threads** : dav1d décode plusieurs images à la fois. `Decoder::decode_native` rend chaque image avant de recevoir la suivante ; l'analyse syntaxique d'une image à une tuile reste donc sur un seul thread (environ 62 % du temps à 10 threads). Il faudrait une API qui reçoit les images d'avance.
+- **Création des threads** : quatre groupes par image, 12 à 24 % du temps du thread principal à 10 threads. Un groupe permanent demande de partager les tampons autrement que par emprunt.
+- **Vidéo à 1 thread** : dav1d utilise les instructions i8mm pour les filtres à 8 coefficients. Ni les instructions explicites ni l'assembleur ne sont permis ici ([`PROJECT.md`](PROJECT.md)).
+- **Non mesuré** : x86-64, où dav1d a du code AVX2 et AVX-512.
