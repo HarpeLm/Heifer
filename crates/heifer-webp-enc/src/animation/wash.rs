@@ -103,6 +103,10 @@ impl Wash {
             return None;
         }
         let layer = fit(&best)?;
+        let sample = again.iter().step_by(step);
+        if sample.filter(|&&i| excess(layer, i) < CLOSE).count() * step * 3 < again.len() * 2 {
+            return None;
+        }
         let mut spared = 0;
         for &(index, again) in &washable {
             let limit = if again {
