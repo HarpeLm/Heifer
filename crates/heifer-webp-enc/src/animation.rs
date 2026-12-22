@@ -335,9 +335,21 @@ impl<'a> AnimationEncoder<'a> {
         for (y, out) in (area.y..).zip(rgba.chunks_exact_mut(area.width() * 4)) {
             self.row(change, source, way, y, out);
         }
+        match way {
+            Way::All => Pixels { rgba, blend: false },
+            Way::Changes => self.blended(area, rgba, source),
+        }
+    }
+
+    /// Pixels to blend with the canvas, or all those of the area where that would not give the alpha
+    /// of `source` exactly.
+    fn blended(&self, area: Area, rgba: Vec<u8>, source: &[u8]) -> Pixels {
+        if self.canvas.blends_to(source, area, &rgba, self.width) {
+            return Pixels { rgba, blend: true };
+        }
         Pixels {
-            rgba,
-            blend: way == Way::Changes,
+            rgba: area.crop(source, self.width),
+            blend: false,
         }
     }
 
@@ -381,7 +393,7 @@ impl<'a> AnimationEncoder<'a> {
         let small = |image: &Image| (image.len() as f32) < expected * 0.75;
         let mut lossy = None;
         if !lossless.as_ref().is_some_and(|(_, image)| small(image)) {
-            if !simple && expected > WORTH_WASHING {
+            if change.opaque && !simple && expected > WORTH_WASHING {
                 let (width, tolerance) = (self.width, self.tolerance);
                 if let Some(wash) =
                     Wash::find(&self.canvas, source, &change.again, width, tolerance)
@@ -390,21 +402,14 @@ impl<'a> AnimationEncoder<'a> {
                 }
             }
             let blocks = change.area.whole_blocks(self.width, self.height);
-            let mut pixels = Pixels {
-                rgba: blocks.crop(source, self.width),
-                blend: true,
-            };
+            let mut rgba = blocks.crop(source, self.width);
             let leave = |rgba| (self.canvas).leave_blocks(rgba, &change.again, blocks, self.width);
             // A mask takes more than it saves when the area has few pixels to leave.
             let dense = |blocks| change.area.pixels() <= blocks * BLOCK * BLOCK;
-            let area = if change.blend && !dense(leave(&mut pixels.rgba)) {
-                blocks
+            let (area, mut pixels) = if change.blend && !dense(leave(&mut rgba)) {
+                (blocks, self.blended(blocks, rgba, source))
             } else {
-                pixels = Pixels {
-                    rgba: change.area.crop(source, self.width),
-                    blend: false,
-                };
-                change.area
+                (change.area, self.pixels(change, source, Way::All))
             };
             let (image, colours) = self.encode_lossy(area, &mut pixels)?;
             self.rates.lossy = image.len() as f32 / change.changed as f32;
@@ -448,17 +453,21 @@ impl<'a> AnimationEncoder<'a> {
             for row in block.rows(self.width) {
                 match step {
                     Step::Wash => rgba[row].as_chunks_mut().0.fill(wash.layer),
-                    _ => rgba[row.clone()].copy_from_slice(&source[row]),
+                    // The translucent pixels do not change.
+                    _ => {
+                        let pixels = rgba[row.clone()].as_chunks_mut().0.iter_mut();
+                        let source = source[row].as_chunks::<4>().0;
+                        for (px, new) in pixels.zip(source).filter(|(_, new)| new[3] == 255) {
+                            *px = *new;
+                        }
+                    }
                 }
             }
         }
         let Some(area) = area else {
             return self.add_nothing(duration);
         };
-        let mut pixels = Pixels {
-            rgba: area.crop(&rgba, self.width),
-            blend: true,
-        };
+        let mut pixels = self.blended(area, area.crop(&rgba, self.width), source);
         let image = if wash.steps.contains(&Step::Code) {
             let (image, colours) = self.encode_lossy(area, &mut pixels)?;
             self.canvas.draw(area, self.width, &pixels, &colours);
@@ -668,5 +677,20 @@ mod tests {
         for opacity in 0..=255 {
             assert!(step(opacity) * f32::from(opacity) <= step(255) * 255.0);
         }
+    }
+
+    #[test]
+    fn frames_that_would_blend_to_another_alpha_replace() {
+        let mut animation = AnimationEncoder::new(8, 8, &Config::default()).unwrap();
+        animation.canvas = Canvas::new([9, 9, 9, 50].repeat(64), 8, true);
+        let area = animation.canvas.blocks[0];
+        let source = [1, 2, 3, 44].repeat(64);
+        let pixels = animation.blended(area, source.clone(), &source);
+        assert!(!pixels.blend && pixels.rgba == source);
+        // Nor where they should become transparent.
+        let source = vec![0; 256];
+        assert!(!animation.blended(area, source.clone(), &source).blend);
+        let source = [1, 2, 3, 255].repeat(64);
+        assert!(animation.blended(area, source.clone(), &source).blend);
     }
 }
