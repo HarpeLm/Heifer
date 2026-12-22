@@ -544,6 +544,7 @@ impl<'a> AnimationEncoder<'a> {
         let config = vp8::Config::default()
             .with_quality(self.config.quality)
             .with_speed(speed)
+            .with_sharp_yuv(self.config.sharp_yuv)
             .with_threads(threads);
         let rgba = std::mem::take(&mut pixels.rgba);
         pixels.rgba = fill_hidden(area.width(), rgba.into()).into_owned();
