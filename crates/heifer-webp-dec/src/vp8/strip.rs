@@ -1,4 +1,4 @@
-//! Conversion to RGBA of each row of macroblocks as soon as it is final, while it is in the cache.
+//! Conversion to RGBA or RGB of each row of macroblocks as soon as it is final, while it is in the cache.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -76,8 +76,8 @@ impl Strip {
         tail.extend(&v[8 * chroma_width..][..chroma_width]);
     }
 
-    /// Converts the lines of [`rgba_lines`] to `out`, once they are joined.
-    pub(super) fn convert(&self, mb_y: usize, out: &mut [u8]) {
+    /// Converts the lines of [`pixel_lines`] to `out`, once they are joined.
+    pub(super) fn convert(&self, mb_y: usize, channels: usize, out: &mut [u8]) {
         let width = self.widths[0];
         // Only the lines inside the picture.
         let starts = [
@@ -97,12 +97,12 @@ impl Strip {
             width,
             starts,
         };
-        planes.convert_rows(starts[0], out);
+        planes.convert_rows(starts[0], channels, out);
     }
 }
 
 /// How many lines of the picture the row of macroblocks `mb_y` converts.
-pub(super) fn rgba_lines(mb_y: usize, height: usize) -> usize {
+pub(super) fn pixel_lines(mb_y: usize, height: usize) -> usize {
     let end = |mb_y: usize| (16 * mb_y).saturating_sub(ABOVE[0]);
     let to = if (mb_y + 1) * 16 >= height {
         height
