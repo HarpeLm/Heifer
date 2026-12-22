@@ -44,8 +44,11 @@ pub struct SequenceInfo {
     pub start_delay: f64,
     /// Whether the frames play again forever (the edit list's repeat flag with an indefinite
     /// duration). A finite number of repeats is already in [`frames`](Self::frames), except for
-    /// WebP: its frames are listed and decoded once, whatever the loop count.
+    /// WebP: see [`loop_count`](Self::loop_count).
     pub repeats_forever: bool,
+    /// How many times to play the [`frames`](Self::frames), `0` for ever, as
+    /// `EncodeOptions::loop_count` takes it. Only WebP gives other values than 0 and 1.
+    pub loop_count: u16,
 }
 
 impl SequenceInfo {
@@ -154,6 +157,7 @@ pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
         frames,
         start_delay: track.start_delay() as f64 / scale,
         repeats_forever: track.repeats_forever(),
+        loop_count: u16::from(!track.repeats_forever()),
     }))
 }
 

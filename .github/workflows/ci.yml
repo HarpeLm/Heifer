@@ -37,11 +37,14 @@ jobs:
       - run: cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings
       # WebP decoding alone.
       - run: cargo clippy -p heifer --no-default-features --features webp --all-targets -- -D warnings
+      # WebP encoding alone.
+      - run: cargo clippy -p heifer --no-default-features --features webp-encoder --all-targets -- -D warnings
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features heic,image
       - run: cargo test -p heifer --no-default-features --features avif,image
       - run: cargo test -p heifer --no-default-features --features webp
+      - run: cargo test -p heifer --no-default-features --features webp-encoder
   # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
   msrv:
     runs-on: ubuntu-latest

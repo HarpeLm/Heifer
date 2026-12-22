@@ -11,7 +11,6 @@ use heifer::{
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::codecs::webp::WebPEncoder;
 use image::metadata::Orientation;
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Luma, Rgba,
@@ -25,7 +24,9 @@ heifer: convert HEIC/HEIF photos, in pure Rust
 
 Usage:
   heifer <input> <output> [-q <quality>]        convert one file
-  heifer <frames>... <out.heics|out.avis> [--fps <n>] encode images as a HEIF/AVIF sequence
+  heifer <frames>... <out.heics|out.avis|out.webp> [--fps <n>]
+                                                 encode images as a HEIF/AVIF sequence or an
+                                                 animated WebP
   heifer <inputs>... --to <format> [-o <dir>] [-q <quality>]
                                                  convert files, patterns, or folders
   heifer remux <input> <output> [strip flags]    losslessly strip/edit metadata without re-encoding
@@ -36,10 +37,12 @@ tiff, bmp, gif. A folder gives its HEIC, AVIF and WebP files.
 EXIF and ICC profiles are kept, and photos are written upright.
 
 Options:
-  -q, --quality <0-100>       quality of HEIC, AVIF and JPEG output (default: 80, 90 for JPEG)
-      --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless
+  -q, --quality <0-100>       quality of HEIC, AVIF, JPEG and WebP output (default: 80, 90 for
+                              JPEG, lossless for WebP)
+      --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless; WebP has 420
+                              and lossless
       --lossless              same as --format lossless
-      --speed <preset>        HEIC/AVIF speed preset: fast, medium (default), thorough or slow
+      --speed <preset>        HEIC/AVIF/WebP speed preset: fast, medium (default), thorough or slow
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
       --fps <n>               frame rate for sequences from still images (default: 25)
@@ -50,7 +53,8 @@ Options:
       --gain-map              also write the HDR gain map as PNG
       --frames                write every frame of an image sequence (burst, animation) instead
                               of the main image: out.png gives out-001.png, out-002.png, ...;
-                              out.gif or out.apng gives one animated file
+                              out.gif, out.apng or out.webp gives one animated file, and
+                              out.webp takes an animated GIF or PNG too
                               A .heics or .avis output writes an animated GIF, APNG, sequence or
                               multiple input images as an image sequence
       --frame <index>         extract a single 0-based frame from a .heics/.avis sequence or an
@@ -79,6 +83,7 @@ Examples:
   heifer burst.heics frames.png --frames
   heifer burst.heics burst.gif --frames
   heifer animation.webp animation.heics
+  heifer animation.gif animation.webp --frames -q 75
   heifer frame_*.png burst.heics --fps 30 --speed fast
   heifer animation.gif animation.heics -q 70 --b-frames 3
   heifer screenshot.png screenshot.heic -q 70
@@ -319,7 +324,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     } else if args.to.is_none()
         && args.out_dir.is_none()
         && (positional.len() == 2
-            || (positional.len() > 2 && positional.last().is_some_and(|p| is_sequence_output(p))))
+            || (positional.len() > 2 && positional.last().is_some_and(|p| takes_frames(p))))
     {
         args.output = positional.pop();
     } else if args.to.is_none() && !positional.is_empty() {
@@ -335,7 +340,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
     args.inputs = expand_inputs(positional, folder_to)?;
     if args.inputs.len() > 1
         && let Some(out) = &args.output
-        && (args.remux || args.frames || !is_sequence_output(out))
+        && (args.remux || args.frames || !takes_frames(out))
     {
         return Err("give a sequence output, or `--to <format>` for several files".into());
     }
@@ -462,7 +467,7 @@ fn main() -> ExitCode {
         && !args.remux
         && !args.frames
         && args.inputs.len() > 1
-        && let Some(out) = args.output.as_deref().filter(|o| is_sequence_output(o))
+        && let Some(out) = args.output.as_deref().filter(|o| takes_frames(o))
     {
         let refs: Vec<&Path> = args.inputs.iter().map(PathBuf::as_path).collect();
         if let Err(e) = write_sequence_paths(&refs, out, &args) {
@@ -540,6 +545,11 @@ fn is_sequence_output(path: &Path) -> bool {
     is_heics(path) || is_avis(path)
 }
 
+/// Whether several inputs make one file of this name.
+fn takes_frames(path: &Path) -> bool {
+    is_sequence_output(path) || is_webp(path)
+}
+
 /// The frames of an animation (GIF, APNG, WebP, or a HEIF image sequence) and their durations in
 /// seconds, as 8-bit RGBA.
 fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
@@ -574,6 +584,55 @@ fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
     frames.map_err(|e| e.to_string())
 }
 
+/// How many times an animated input plays, 0 for ever, and its ICC profile and EXIF data, for the
+/// outputs that keep them.
+fn animation_details(input: &Path) -> Result<(u16, heifer::Metadata), String> {
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let mut kept = heifer::Metadata::new();
+    let loops = match image::guess_format(&bytes).ok() {
+        Some(ImageFormat::Gif) => {
+            kept.icc_profile = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+                .and_then(|mut decoder| decoder.icc_profile())
+                .map_err(|e| e.to_string())?;
+            gif_plays(&bytes)
+        }
+        Some(ImageFormat::Png) => {
+            let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+            let reader = decoder.read_info().map_err(|e| e.to_string())?;
+            let info = reader.info();
+            kept.icc_profile = info.icc_profile.as_ref().map(|icc| icc.to_vec());
+            let plays = info
+                .animation_control()
+                .map_or(1, |control| control.num_plays);
+            u16::try_from(plays).unwrap_or(u16::MAX)
+        }
+        _ => {
+            let sequence = heifer::read_sequence(&bytes).map_err(|e| e.to_string())?;
+            // A sequence may have no still image, so nothing to hold metadata.
+            let metadata = heifer::read_metadata(&bytes).unwrap_or_default();
+            (kept.icc_profile, kept.exif) = (metadata.icc_profile, metadata.exif);
+            sequence.map_or(1, |sequence| sequence.loop_count)
+        }
+    };
+    Ok((loops, kept))
+}
+
+/// How many times a GIF plays, 0 for ever: once without the Netscape extension, which gives the
+/// number of times to play again.
+fn gif_plays(bytes: &[u8]) -> u16 {
+    const NAME: &[u8] = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01";
+    let Some(at) = bytes.windows(NAME.len()).position(|w| w == NAME) else {
+        return 1;
+    };
+    match bytes[at + NAME.len()..] {
+        [low, high, ..] => match u16::from_le_bytes([low, high]) {
+            0 => 0,
+            again => again.saturating_add(1),
+        },
+        _ => 1,
+    }
+}
+
 /// The number of frames of a HEIF sequence or an animated WebP, and the frames, upright.
 fn heifer_frames(bytes: Vec<u8>) -> Result<(usize, image::Frames<'static>), String> {
     use image::AnimationDecoder;
@@ -601,11 +660,21 @@ fn webp_orientation(bytes: &[u8]) -> Orientation {
         .unwrap_or(Orientation::NoTransforms)
 }
 
-/// Builds [`EncodeOptions`] from command-line flags.
-fn encode_options(args: &Args, quality: u8) -> EncodeOptions {
+/// Builds [`EncodeOptions`] from command-line flags, for the format of `output`.
+fn encode_options(args: &Args, output: &Path, quality: u8) -> EncodeOptions {
+    let (codec, format) = if is_webp(output) && args.quality.is_none() {
+        (EncodeCodec::WebP, EncodeFormat::Lossless)
+    } else if is_webp(output) {
+        (EncodeCodec::WebP, EncodeFormat::default())
+    } else if is_avif(output) || is_avis(output) {
+        (EncodeCodec::Av1, EncodeFormat::default())
+    } else {
+        (EncodeCodec::Hevc, EncodeFormat::default())
+    };
     let mut options = EncodeOptions::new()
         .with_quality(quality)
-        .with_format(args.format.unwrap_or_default());
+        .with_codec(codec)
+        .with_format(args.format.unwrap_or(format));
     if let Some(speed) = args.speed {
         options = options.with_speed(speed);
     }
@@ -649,12 +718,13 @@ fn dynamic_to_heifer_image(image: &DynamicImage) -> heifer::Image {
 }
 
 /// A `.heics` output: the frames of an animated input, each with its duration, as a HEIF image
-/// sequence.
+/// sequence. Also an animated `.webp` one.
 fn write_sequence(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     write_sequence_paths(&[input], output, args)
 }
 
-/// Encodes one animated input or a sequence of still image files into a `.heics` file.
+/// Encodes one animated input or a sequence of still image files into a `.heics` file, or an
+/// animated `.webp` one.
 fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("no input frames given for .heics sequence".into());
@@ -663,6 +733,9 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         return Err("auxiliary options (--aux, --depth, --gain-map) do not apply to .heics".into());
     }
     if args.max_size.is_some() {
+        if is_webp(output) {
+            return Err(MAX_SIZE_OUTPUTS.into());
+        }
         if args.quality.is_some() {
             return Err("--max-size chooses the quality: do not give -q as well".into());
         }
@@ -677,8 +750,17 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         ));
     }
     let start = Instant::now();
+    let mut options = encode_options(args, output, args.quality.unwrap_or(80));
+    // HEIF sequences hold neither metadata nor a loop count.
+    let mut metadata = heifer::Metadata::new();
     let (images, durations): (Vec<heifer::Image>, Vec<f64>) = if inputs.len() == 1 {
         let frames = animation_frames(inputs[0])?;
+        if is_webp(output) {
+            let loops;
+            (loops, metadata) = animation_details(inputs[0])?;
+            apply_metadata_strips(&mut metadata.exif, args)?;
+            options = options.with_loop_count(loops);
+        }
         let mut images = Vec::with_capacity(frames.len());
         let mut durations = Vec::with_capacity(frames.len());
         let override_dur = args.fps.map(|fps| 1.0 / fps);
@@ -702,23 +784,32 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         let dur = 1.0 / args.fps.unwrap_or(25.0);
         let mut images = Vec::with_capacity(inputs.len());
         for &path in inputs {
-            let (dyn_img, _, _) = read(path)?;
+            let (mut dyn_img, icc, _) = read(path)?;
+            if is_webp(output) {
+                if images.is_empty() {
+                    metadata.icc_profile = icc;
+                } else if metadata.icc_profile != icc {
+                    return Err(format!(
+                        "{}: its colour profile is not the one of the first image, and an \
+                         animated WebP has a single one",
+                        path.display()
+                    ));
+                }
+                dyn_img = DynamicImage::ImageRgba8(dyn_img.into_rgba8());
+            }
             images.push(dynamic_to_heifer_image(&dyn_img));
         }
         let durations = vec![dur; images.len()];
         (images, durations)
     };
-    let mut options = encode_options(args, args.quality.unwrap_or(80));
-    if is_avis(output) {
-        options = options.with_codec(EncodeCodec::Av1);
-    }
     let (bytes, chosen_quality) = if let Some(max_bytes) = args.max_size {
         let (b, q) = heifer::encode_sequence_to_size(&images, &durations, max_bytes, &options)
             .map_err(|e| e.to_string())?;
         (b, Some(q))
     } else {
         (
-            heifer::encode_sequence(&images, &durations, &options).map_err(|e| e.to_string())?,
+            heifer::encode_sequence_with_metadata(&images, &durations, &metadata, &options)
+                .map_err(|e| e.to_string())?,
             None,
         )
     };
@@ -1004,25 +1095,29 @@ fn read_webp(input: &Path, color_space: Option<ColorSpace>) -> Result<Decoded, S
     Ok((image, icc, exif))
 }
 
+const MAX_SIZE_OUTPUTS: &str = "--max-size only applies to HEIC/HEICS/AVIF/AVIS output";
+
 /// Rejects HEIC/HEICS options when the output format does not support them.
 fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
     if !is_sequence_output(output)
         && (args.keyframe_interval.is_some() || args.b_frames.is_some() || args.fps.is_some())
     {
         return Err(
-            "--keyframe-interval, --b-frames and --fps only apply to .heics/.avis sequence output"
+            "--keyframe-interval, --b-frames and --fps only apply to .heics/.avis sequence output, \
+             and --fps to an animated .webp (with --frames)"
                 .into(),
         );
     }
-    if !is_heif(output) && !is_avif(output) && !is_avis(output) && args.format.is_some() {
-        return Err("the coding mode only applies to HEIC/HEICS/AVIF/AVIS output".into());
+    let encoded = is_heif(output) || is_avif(output) || is_avis(output) || is_webp(output);
+    if !encoded && args.format.is_some() {
+        return Err("the coding mode only applies to HEIC/HEICS/AVIF/AVIS/WebP output".into());
     }
-    if !is_heif(output) && !is_avif(output) && !is_avis(output) && args.speed.is_some() {
-        return Err("--speed only applies to HEIC/HEICS/AVIF/AVIS output".into());
+    if !encoded && args.speed.is_some() {
+        return Err("--speed only applies to HEIC/HEICS/AVIF/AVIS/WebP output".into());
     }
     if args.max_size.is_some() {
         if !is_heif(output) && !is_avif(output) && !is_avis(output) {
-            return Err("--max-size only applies to HEIC/HEICS/AVIF/AVIS output".into());
+            return Err(MAX_SIZE_OUTPUTS.into());
         }
         if args.quality.is_some() {
             return Err("--max-size chooses the quality: do not give -q as well".into());
@@ -1077,18 +1172,13 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
                 .map_err(|_| format!("unknown output format for {}", output.display()))?,
         )
     };
-    let codec = if is_avif(output) {
-        EncodeCodec::Av1
-    } else {
-        EncodeCodec::Hevc
-    };
     let mut fitted_quality = None;
     let result = match format {
         None if args.max_size.is_some() => {
             let max = args.max_size.expect("checked");
             let encode = |quality: u8| -> Result<Vec<u8>, String> {
                 let mut bytes = Vec::new();
-                let options = encode_options(args, quality).with_codec(codec);
+                let options = encode_options(args, output, quality);
                 write(
                     HeifEncoder::with_options(&mut bytes, options),
                     &image,
@@ -1109,7 +1199,7 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             }
         }
         None => {
-            let options = encode_options(args, args.quality.unwrap_or(80)).with_codec(codec);
+            let options = encode_options(args, output, args.quality.unwrap_or(80));
             write(
                 HeifEncoder::with_options(&mut writer, options),
                 &image,
@@ -1130,7 +1220,13 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             } else {
                 DynamicImage::ImageRgb8(image.to_rgb8())
             };
-            write(WebPEncoder::new_lossless(&mut writer), &image, icc, exif)
+            let options = encode_options(args, output, args.quality.unwrap_or(80));
+            write(
+                HeifEncoder::with_options(&mut writer, options),
+                &image,
+                icc,
+                exif,
+            )
         }
         Some(format) => image
             .write_to(&mut writer, format)
@@ -1190,6 +1286,9 @@ fn frame_path(output: &Path, index: usize, count: usize) -> PathBuf {
 fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
     if is_heif(output) {
         return Err("--frames writes images: give a PNG, JPEG, WebP... output".into());
+    }
+    if is_webp(output) {
+        return write_sequence(input, output, args);
     }
     if args.format.is_some() || args.max_size.is_some() || args.wants_aux() {
         return Err("--frames cannot be combined with HEIC or auxiliary image options".into());

@@ -16,7 +16,8 @@
 //!
 //! [`EncodeOptions::format`] selects 4:2:2, full-resolution chroma (4:4:4) or lossless GBR coding instead.
 //! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
-//! 8/10/12-bit, 4:2:0, 4:2:2, 4:4:4 or lossless, with alpha).
+//! 8/10/12-bit, 4:2:0, 4:2:2, 4:4:4 or lossless, with alpha). With the `webp-encoder` feature, it
+//! writes WebP files too (8-bit, 4:2:0 or lossless, with alpha).
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -30,6 +31,8 @@ use crate::{Error, HdrImage, Image, Metadata};
 
 #[cfg(feature = "avif-encoder")]
 mod avif;
+#[cfg(feature = "webp-encoder")]
+mod webp;
 
 /// Size of grid tiles.
 const TILE: u32 = 1024;
@@ -64,7 +67,8 @@ pub enum EncodeSpeed {
     Slow,
     // Declared after Slow so the existing variants keep their discriminants.
     /// AVIF: [`Medium`](Self::Medium) with a wider intra mode search, about 20% slower for files
-    /// about 4% smaller. HEIC: same as [`Medium`](Self::Medium).
+    /// about 4% smaller. WebP: between [`Medium`](Self::Medium) and [`Slow`](Self::Slow). HEIC:
+    /// same as [`Medium`](Self::Medium).
     Thorough,
 }
 
@@ -89,6 +93,16 @@ pub enum EncodeCodec {
     /// `avif-encoder` feature).
     #[cfg(feature = "avif-encoder")]
     Av1,
+    /// A WebP file (requires the `webp-encoder` feature): VP8, or VP8L with
+    /// [`EncodeFormat::Lossless`].
+    ///
+    /// The quality is on the scale of `cwebp`, and alpha is always kept exactly. Images of more
+    /// than 8 bits per sample are reduced to 8. What WebP cannot hold is
+    /// [`Error::Unsupported`]: 4:2:2 and 4:4:4, an explicit bit depth over 8, sides over 16383
+    /// pixels, HDR, IPTC items, and colours other than sRGB ([`EncodeOptions::nclx`]) without an
+    /// ICC profile to describe them.
+    #[cfg(feature = "webp-encoder")]
+    WebP,
 }
 
 /// Encoding options.
@@ -111,7 +125,7 @@ pub struct EncodeOptions {
     pub speed: EncodeSpeed,
     /// Chroma format and coding mode. Default: [`EncodeFormat::Ycbcr420`].
     pub format: EncodeFormat,
-    /// Codec, and so file type: HEIC or AVIF. Default: [`EncodeCodec::Hevc`].
+    /// Codec, and so file type: HEIC, AVIF or WebP. Default: [`EncodeCodec::Hevc`].
     pub codec: EncodeCodec,
     /// Optional explicit H.273 `nclx` `(primaries, transfer, matrix)` code points.
     /// When `None`, defaults to sRGB `(1, 13, 6)` (or `(1, 13, 0)` for lossless).
@@ -119,6 +133,9 @@ pub struct EncodeOptions {
     /// Optional explicit coded bit depth (`8`, `10`, or `12` for AV1).
     /// When `None`, matches the input bit depth (clamped to codec support).
     pub bit_depth: Option<u8>,
+    /// How many times an encoded image sequence plays; `0` (the default) means forever. Only for
+    /// WebP: HEIC and AVIF sequences do not say it.
+    pub loop_count: u16,
 }
 
 impl Default for EncodeOptions {
@@ -148,6 +165,7 @@ impl EncodeOptions {
             codec: EncodeCodec::Hevc,
             nclx: None,
             bit_depth: None,
+            loop_count: 0,
         }
     }
 
@@ -217,6 +235,13 @@ impl EncodeOptions {
         self
     }
 
+    /// Sets [`loop_count`](Self::loop_count): `0` plays the sequence forever.
+    #[must_use]
+    pub const fn with_loop_count(mut self, loop_count: u16) -> Self {
+        self.loop_count = loop_count;
+        self
+    }
+
     /// Configures direct 10-bit BT.2020 PQ (`nclx` `(9, 16, 9)`) HDR encoding without a gain map.
     #[must_use]
     pub const fn with_hdr_pq(mut self) -> Self {
@@ -250,6 +275,13 @@ impl EncodeOptions {
         }
     }
 
+    pub(crate) fn is_webp(&self) -> bool {
+        #[cfg(feature = "webp-encoder")]
+        return self.codec == EncodeCodec::WebP;
+        #[cfg(not(feature = "webp-encoder"))]
+        false
+    }
+
     fn sequence_keyframe_interval(&self) -> usize {
         if self.keyframe_interval == 0 {
             SEQUENCE_KEYFRAME_INTERVAL
@@ -269,6 +301,9 @@ impl EncodeOptions {
             } else {
                 8
             };
+        }
+        if self.is_webp() {
+            return 8;
         }
         if wanted > 8 { 10 } else { 8 }
     }
@@ -379,7 +414,7 @@ pub fn encode_to_size(
             Err(too_large(heic.len(), max_bytes))
         };
     }
-    fit_to_size(max_bytes, encode)?.ok_or_else(|| {
+    fit_quality(options.is_webp(), max_bytes, encode)?.ok_or_else(|| {
         Error::Unsupported(format!(
             "the image does not fit in {max_bytes} bytes, even at quality 0"
         ))
@@ -407,6 +442,10 @@ const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 /// frame has transparency, an auxiliary monochrome alpha track (`auxl`) is stored alongside
 /// the colour track.
 ///
+/// WebP animations have no such groups: frames are coded one after the other, only where they
+/// change, and a frame like the one before only makes it last longer. Lossless ones do not keep the
+/// colours of fully transparent pixels.
+///
 /// ```
 /// let red = heifer::Image::filled(64, 48, 8, [255, 0, 0, 255]);
 /// let blue = heifer::Image::filled(64, 48, 8, [0, 0, 255, 255]);
@@ -418,6 +457,17 @@ const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 pub fn encode_sequence(
     frames: &[Image],
     durations: &[f64],
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, Error> {
+    encode_sequence_with_metadata(frames, durations, &Metadata::default(), options)
+}
+
+/// Like [`encode_sequence`], also storing EXIF, XMP and the ICC profile of the frames. Only WebP
+/// animations hold them: for the other codecs, metadata are [`Error::Unsupported`].
+pub fn encode_sequence_with_metadata(
+    frames: &[Image],
+    durations: &[f64],
+    metadata: &Metadata,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     let first = frames
@@ -463,6 +513,16 @@ pub fn encode_sequence(
         };
         [scale(p[0]), scale(p[1]), scale(p[2]), a]
     };
+
+    #[cfg(feature = "webp-encoder")]
+    if options.codec == EncodeCodec::WebP {
+        return webp::encode_sequence(frames, durations, metadata, options, pixel_at);
+    }
+    if *metadata != Metadata::default() {
+        return Err(Error::Unsupported(
+            "metadata in HEIC and AVIF sequences".into(),
+        ));
+    }
 
     #[cfg(feature = "avif-encoder")]
     if options.codec == EncodeCodec::Av1 {
@@ -673,7 +733,7 @@ pub fn encode_sequence_to_size(
             Err(too_large(heic.len(), max_bytes))
         };
     }
-    fit_to_size(max_bytes, encode)?.ok_or_else(|| {
+    fit_quality(options.is_webp(), max_bytes, encode)?.ok_or_else(|| {
         Error::Unsupported(format!(
             "the sequence does not fit in {max_bytes} bytes, even at quality 0"
         ))
@@ -738,6 +798,15 @@ fn too_large(size: usize, max_bytes: usize) -> Error {
 /// with metadata.
 pub fn fit_to_size<E>(
     max_bytes: usize,
+    encode: impl FnMut(u8) -> Result<Vec<u8>, E>,
+) -> Result<Option<(Vec<u8>, u8)>, E> {
+    fit_quality(false, max_bytes, encode)
+}
+
+/// [`fit_to_size`], which may try all the qualities: each gives a different file in WebP.
+fn fit_quality<E>(
+    all: bool,
+    max_bytes: usize,
     mut encode: impl FnMut(u8) -> Result<Vec<u8>, E>,
 ) -> Result<Option<(Vec<u8>, u8)>, E> {
     // The highest quality of each quantization parameter, in increasing quality.
@@ -748,14 +817,15 @@ pub fn fit_to_size<E>(
             ..EncodeOptions::default()
         }
         .qp();
-        let same = qualities.last().is_some_and(|&last| {
-            EncodeOptions {
-                quality: last,
-                ..EncodeOptions::default()
-            }
-            .qp()
-                == qp
-        });
+        let same = !all
+            && qualities.last().is_some_and(|&last| {
+                EncodeOptions {
+                    quality: last,
+                    ..EncodeOptions::default()
+                }
+                .qp()
+                    == qp
+            });
         if same {
             *qualities.last_mut().expect("not empty") = q;
         } else {
@@ -797,6 +867,9 @@ pub fn encode_hdr_with_metadata(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_image(base)?;
+    if options.is_webp() {
+        return Err(Error::Unsupported("HDR gain maps in WebP files".into()));
+    }
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -997,6 +1070,11 @@ pub(crate) fn encode_pixels(
     options: &EncodeOptions,
     pixel: impl Fn(usize) -> [u16; 4] + Sync,
 ) -> Result<Vec<u8>, Error> {
+    #[cfg(feature = "webp-encoder")]
+    if options.codec == EncodeCodec::WebP {
+        let metadata = metadata.unwrap_or(const { &Metadata::new() });
+        return webp::encode_pixels(width, height, has_alpha, metadata, options, pixel);
+    }
     let mut writer = HeifWriter::new();
     encode_into(
         &mut writer,

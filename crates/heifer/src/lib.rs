@@ -55,6 +55,9 @@
 //!   return [`Error::Unsupported`]. An animation is a sequence, and its first frame is the still
 //!   image. The EXIF orientation is not applied to the pixels: read it with [`Exif::orientation`].
 //!   The `image` hooks leave WebP to `image` itself.
+//! - `webp-encoder`: enables WebP encoding via `heifer_webp_enc`, chosen with
+//!   `EncodeOptions::codec` (stills and animations, lossy 4:2:0 or lossless, with alpha and
+//!   metadata); implies `encoder` and `webp`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
@@ -121,7 +124,7 @@ pub use depth::{DepthInfo, DepthRepresentation};
 pub use encode::{
     EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_hdr,
     encode_hdr_with_metadata, encode_rgb8, encode_rgba8, encode_sequence, encode_sequence_to_size,
-    encode_to_size, encode_with_metadata, fit_to_size,
+    encode_sequence_with_metadata, encode_to_size, encode_with_metadata, fit_to_size,
 };
 pub use hdr::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, ToneMapCurve, decode_hdr,
@@ -214,6 +217,9 @@ pub enum Error {
     /// An image could not be encoded as AVIF.
     #[cfg(feature = "avif-encoder")]
     Av1Encode(heifer_av1_enc::Error),
+    /// An image could not be encoded as WebP.
+    #[cfg(feature = "webp-encoder")]
+    WebPEncode(heifer_webp_enc::Error),
     /// The file uses a feature heifer does not support yet.
     Unsupported(String),
     /// The file is inconsistent.
@@ -236,6 +242,8 @@ impl std::fmt::Display for Error {
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
             Self::Av1Encode(err) => write!(f, "AV1 encoding: {err}"),
+            #[cfg(feature = "webp-encoder")]
+            Self::WebPEncode(err) => write!(f, "WebP encoding: {err}"),
             Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Self::Invalid(msg) => write!(f, "invalid file: {msg}"),
             Self::Cancelled => f.write_str("decoding cancelled"),
@@ -257,6 +265,8 @@ impl std::error::Error for Error {
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]
             Self::Av1Encode(err) => Some(err),
+            #[cfg(feature = "webp-encoder")]
+            Self::WebPEncode(err) => Some(err),
             Self::Unsupported(_) | Self::Invalid(_) | Self::Cancelled => None,
         }
     }
@@ -286,5 +296,15 @@ impl From<heifer_hevc_enc::Error> for Error {
 impl From<heifer_av1_enc::Error> for Error {
     fn from(err: heifer_av1_enc::Error) -> Self {
         Self::Av1Encode(err)
+    }
+}
+
+#[cfg(feature = "webp-encoder")]
+impl From<heifer_webp_enc::Error> for Error {
+    fn from(err: heifer_webp_enc::Error) -> Self {
+        match err {
+            heifer_webp_enc::Error::Unsupported(what) => Self::Unsupported(what.into()),
+            err => Self::WebPEncode(err),
+        }
     }
 }
