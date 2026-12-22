@@ -304,11 +304,14 @@ impl Settings {
                 settings.careful();
             } else if look.density < SIMPLE {
                 settings.careful();
-                settings.coding.passes = 2;
+                settings.coding.passes = 3;
                 settings.coding.search.near = 12;
-                settings.group_tiles((4, 6));
+                settings.group_tiles((3, 6));
             } else if density < SMOOTH {
                 settings.group_tiles((4, 4));
+                if look.pixels as f32 * density < FEW_BITS {
+                    settings.coding.passes = 3;
+                }
             }
         }
         if let Some(((first, _), effort)) = &mut settings.coding.groups {
@@ -407,15 +410,21 @@ fn encode_stream(
         let settings = Settings { exact, ..*settings };
         encode_with(px, width, colours, family, &settings, workers)
     };
-    let judged = ranked_rows(&px, width, if speed == SpeedPreset::Fast { 16 } else { 17 });
+    let mut judged = ranked_rows(&px, width, if speed == SpeedPreset::Fast { 16 } else { 17 });
     let mut families = rank_families(&judged, width, px.len(), colours);
     let look = Look {
         pixels: px.len(),
         density: families[0].cost / judged.len() as f32,
     };
-    let quick = look.is_quick();
+    if look.is_tried() && judged.len() < px.len() {
+        // Bands of rows hide what repeats from one to the next.
+        judged = (&px[..]).into();
+        families = rank_families(&judged, width, px.len(), colours);
+    }
+    let (quick, tried) = (look.is_quick(), look.is_tried());
     let limit = families[0].rank() * look.ratio(speed);
-    families.retain(|c| c.rank() <= limit);
+    // Copies of packed indices are hard to find for the quick parse.
+    families.retain(|c| c.rank() <= limit || c.family.palette);
     if !quick && look.density >= SMOOTH {
         // The best with a predictor and the best without.
         let best = families[0].family.predictor;
@@ -429,14 +438,14 @@ fn encode_stream(
     let mut results = Vec::new();
     if families.len() > 1 {
         // Of all the pixels when that is quick.
-        let sample = if quick { &px[..] } else { &judged[..] };
+        let sample = if tried { &px[..] } else { &judged[..] };
         let quick_look = Look {
             pixels: sample.len(),
             ..look
         };
         let trials = threads::map(families.len(), together(workers, sample.len()), |i| {
             let mut settings = Settings::new(SpeedPreset::Fast, quick_look, &families[i]);
-            if !quick && look.density >= SIMPLE {
+            if !tried && look.density >= SIMPLE {
                 settings.coding.passes = 0;
                 if let Some((_, effort)) = &mut settings.coding.groups {
                     effort.start = 16;
@@ -449,7 +458,7 @@ fn encode_stream(
             let tiled = candidate.mode == SELECT && speed != SpeedPreset::Fast;
             candidate.cost = trial.bits() as f32 * if tiled { TILED } else { 1.0 };
         }
-        if quick {
+        if tried {
             results.extend(trials.into_iter().min_by_key(BitWriter::bits));
         }
         families.sort_by(|a, b| a.cost.total_cmp(&b.cost));
@@ -468,9 +477,18 @@ fn encode_stream(
     if speed == SpeedPreset::Slow {
         results.extend(encode_slowly(&px, look, &families, encode, workers));
     } else {
-        let limit = families[0].cost * if quick { FINALISTS } else { 1.0 };
-        let last = families.iter().rposition(|c| c.cost <= limit).unwrap_or(0);
-        for candidate in &families[1..=last] {
+        let best = families[0];
+        let limit = best.cost * if tried { FINALISTS } else { 1.0 };
+        // The best of the other kind, on which bands of rows are often wrong.
+        let other = families
+            .iter()
+            .position(|c| c.family.predictor != best.family.predictor)
+            .filter(|_| speed == SpeedPreset::Medium && look.density < SMOOTH)
+            .filter(|&i| families[i].cost <= best.cost * OTHER_FINALIST);
+        for (i, candidate) in families.iter().enumerate().skip(1) {
+            if candidate.cost > limit && Some(i) != other {
+                continue;
+            }
             let settings = Settings::new(speed, look, candidate);
             results.push(encode((&*px).into(), candidate.family, &settings, workers));
         }
@@ -496,6 +514,9 @@ fn encode_stream(
 /// its settings.
 const FINALISTS: f32 = 1.05;
 
+/// The same for the best without a predictor when the best has one, and the reverse.
+const OTHER_FINALIST: f32 = 1.1;
+
 /// What there is to know of an image to choose how to encode it.
 #[derive(Clone, Copy)]
 struct Look {
@@ -508,6 +529,12 @@ impl Look {
     /// Whether encoding takes little time, so that several ways can be tried.
     fn is_quick(self) -> bool {
         self.pixels as f32 * self.density < FEW_BITS && self.pixels <= SMALL
+    }
+
+    /// Whether the quick encodings are of all the pixels: in files this small, what the estimates
+    /// leave out weighs more than what they count.
+    fn is_tried(self) -> bool {
+        self.is_quick() || self.pixels as f32 * self.density < TRIED_BITS && self.pixels <= TRIED
     }
 
     /// How much larger than the best an estimate may be for its transforms to be tried.
@@ -705,6 +732,10 @@ const DETAILED: usize = 1 << 18;
 const SMALL: usize = 1 << 16;
 const FEW_BITS: f32 = 131_072.0;
 
+/// Pixels and estimated bits of an image whose transforms are all tried on all the pixels.
+const TRIED: usize = 1 << 21;
+const TRIED_BITS: f32 = 32_768.0;
+
 /// One in how many pixels to look at, for about `1 << bits` of them.
 fn sampling(pixels: usize, bits: usize) -> usize {
     (pixels >> bits).max(1)
@@ -771,16 +802,14 @@ fn rank_families(
         predictor: false,
     };
     let mut ranking = vec![candidate(plain, 0, raw, &tokens)];
-    if let Some(colours) = colours
-        && pixels <= SMALL
-    {
-        // Of small images, the palette itself is a large part.
+    if let Some(colours) = colours {
+        // Of small files, the palette itself is a large part.
         let deltas = transform::palette_deltas(colours);
         let mut w = BitWriter::default();
         image::write_small(&mut w, &deltas, deltas.len());
-        ranking[0].cost += w.bits() as f32;
+        ranking[0].cost += w.bits() as f32 * px.len() as f32 / pixels as f32;
     }
-    if colours.is_some() && pixels <= SMALL {
+    if colours.is_some() {
         // The palette itself may cost more than it saves.
         let tokens = lz77::greedy(px, width, FAR_MIN.0, false);
         let family = Family {
