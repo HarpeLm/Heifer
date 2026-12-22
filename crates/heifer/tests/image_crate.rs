@@ -212,8 +212,8 @@ fn encoder_stores_icc_and_exif() {
 
 #[test]
 fn decoder_with_options() {
-    // A 1100×700 image: several grid tiles, decoded on one thread here.
-    let (w, h) = (1100u32, 700u32);
+    // A 2100×300 image: two grid tiles, decoded on one thread here.
+    let (w, h) = (2100u32, 300u32);
     let rgba: Vec<u8> = (0..w * h * 4)
         .map(|i| (i % 4 * 60 + i / 4 % w / 5) as u8)
         .collect();
