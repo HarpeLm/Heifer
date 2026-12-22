@@ -918,11 +918,19 @@ fn read_info_reader_inner<R: Read + Seek>(
     let head = top_level_boxes(&mut reader, end, !require_primary)?;
     let plan = match HeifFile::parse(&head) {
         Ok(file) => plan_info_reads(&file, end)?,
-        Err(parse_err) if !require_primary => match crate::read_sequence_only_info(&head) {
-            Ok(Some(info)) => return Ok(info),
-            Ok(None) => return Err(Error::from(parse_err).into()),
-            Err(err) => return Err(err.into()),
-        },
+        Err(parse_err) if !require_primary => {
+            let info = crate::read_sequence_only_info(&head, |offset, len| {
+                let mut data = vec![0; len];
+                reader.seek(SeekFrom::Start(offset)).ok()?;
+                reader.read_exact(&mut data).ok()?;
+                Some(data)
+            });
+            return match info {
+                Ok(Some(info)) => Ok(info),
+                Ok(None) => Err(Error::from(parse_err).into()),
+                Err(err) => Err(err.into()),
+            };
+        }
         Err(parse_err) => return Err(Error::from(parse_err).into()),
     };
     let loaded = Loaded::from_plan(&mut reader, end, head, &plan, None)?;
