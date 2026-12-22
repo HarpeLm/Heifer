@@ -334,22 +334,15 @@ impl<S: Sample> FrameState<'_, S> {
                 before[..units].copy_from_slice(&above_state.lf_sizes[plane][at_a..][..units]);
                 let mut found = edges_between::<4>(&after, &before, (row >> sy) as u8, max_s, 0);
                 found[units..].fill(0);
-                if uniform.is_some() && is_intra {
-                    return found;
-                }
-                for (i, edge) in found.iter_mut().enumerate().filter(|(_, e)| **e != 0) {
-                    let col = col + (i << sx);
-                    if !is_intra && self.inside_skipped_block(row, col, plane, 1) {
-                        *edge = 0;
-                    } else if uniform.is_none() {
-                        let lvl = match self.filter_level(row | sy, col | sx, plane, 1) {
-                            0 => {
-                                above_state.filter_level((row - (1 << sy)) | sy, col | sx, plane, 1)
-                            }
-                            l => l,
-                        } as u8;
-                        *edge = if lvl == 0 { 0 } else { lvl << 2 | *edge };
-                    }
+                if (uniform.is_none() || !is_intra) && found != [0; UNITS] {
+                    self.edge_levels(
+                        &mut found,
+                        (row, col),
+                        plane,
+                        1,
+                        uniform.is_none(),
+                        above_state,
+                    );
                 }
                 found
             };
@@ -722,19 +715,10 @@ impl<S: Sample> FrameState<'_, S> {
         };
         let is_intra = self.fh.is_intra();
         let find = |row, col, units| {
-            // Uniform limits are passed separately, so only per-edge levels need packing.
             let mut found = edges.find(row, col, units, 0);
-            if uniform.is_some() && is_intra {
-                return found;
-            }
-            for (i, edge) in found.iter_mut().enumerate().filter(|(_, e)| **e != 0) {
-                let col = col + (i << sx);
-                if !is_intra && self.inside_skipped_block(row, col, plane, pass) {
-                    *edge = 0;
-                } else if uniform.is_none() {
-                    let lvl = self.edge_level(row, col, plane, pass) as u8;
-                    *edge = if lvl == 0 { 0 } else { lvl << 2 | *edge };
-                }
+            // Uniform limits are passed separately, so only per-edge levels need packing.
+            if (uniform.is_none() || !is_intra) && found != [0; UNITS] {
+                self.edge_levels(&mut found, (row, col), plane, pass, uniform.is_none(), self);
             }
             found
         };
@@ -767,24 +751,62 @@ impl<S: Sample> FrameState<'_, S> {
         );
     }
 
-    /// Whether the transform edge is inside a skipped inter block, where only the edges of
-    /// prediction blocks are filtered.
-    fn inside_skipped_block(&self, row: usize, col: usize, plane: usize, pass: usize) -> bool {
+    /// Removes the `edges` from `(row, col)` that are inside a skipped inter block, where only the
+    /// edges of prediction blocks are filtered, and adds the levels of the others if they are
+    /// `per_edge`: the level of the block after the edge, or else of the block before. Goes from
+    /// block to block, as the units of a block only differ in being on its side or not. `before` has
+    /// the blocks before the edges.
+    fn edge_levels(
+        &self,
+        edges: &mut Edges,
+        (row, col): (usize, usize),
+        plane: usize,
+        pass: usize,
+        per_edge: bool,
+        before: &Self,
+    ) {
         let (sx, sy) = self.sub(plane);
-        let mi = self.mi(row | sy, col | sx);
-        self.skips[mi]
-            && self.units[mi].refs[0] > INTRA_FRAME
-            && inside_block(self.mi_sizes[mi], row, col, (sx, sy), pass)
-    }
-
-    /// The level of an edge: the one of the block after it, or else of the block before.
-    fn edge_level(&self, row: usize, col: usize, plane: usize, pass: usize) -> i32 {
-        let (sx, sy) = self.sub(plane);
-        let (row, col) = (row | sy, col | sx);
-        match self.filter_level(row, col, plane, pass) {
-            0 if pass == 0 => self.filter_level(row, col - (1 << sx), plane, pass),
-            0 => self.filter_level(row - (1 << sy), col, plane, pass),
-            lvl => lvl,
+        let row_mi = row | sy;
+        let [one, two, three] = groups_by_size(edges).map(|(_, bits)| bits);
+        let mut left = one | two | three;
+        while left != 0 {
+            let first = left.trailing_zeros() as usize;
+            let col = col + (first << sx);
+            let col_mi = col | sx;
+            let mi = self.mi(row_mi, col_mi);
+            let size = self.mi_sizes[mi];
+            let w4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(size)]);
+            let units = ((col_mi & !(w4 - 1)) + w4 - col).div_ceil(1 << sx);
+            // The edges of this block: at most 32 units.
+            let mut block = left & (((1 << units) - 1) << first);
+            left &= !block;
+            let mut side = !inside_block(size, row, col, (sx, sy), pass);
+            let skipped = self.skips[mi] && self.units[mi].refs[0] > INTRA_FRAME;
+            let lvl = if per_edge && (side || !skipped) {
+                self.filter_level(row_mi, col_mi, plane, pass)
+            } else {
+                0
+            };
+            while block != 0 {
+                let i = block.trailing_zeros() as usize;
+                block &= block - 1;
+                let lvl = match lvl {
+                    0 if !side || !per_edge => 0,
+                    0 if pass == 0 => before.filter_level(row_mi, col_mi - (1 << sx), plane, 0),
+                    0 => {
+                        let col = col_mi + ((i - first) << sx);
+                        before.filter_level(row_mi - (1 << sy), col, plane, 1)
+                    }
+                    lvl => lvl,
+                };
+                if (skipped && !side) || (per_edge && lvl == 0) {
+                    edges[i] = 0;
+                } else {
+                    edges[i] |= (lvl as u8) << 2;
+                }
+                // Only the first vertical edge can be on the side.
+                side &= pass == 1;
+            }
         }
     }
 
