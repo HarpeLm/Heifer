@@ -223,8 +223,9 @@ fn write_lengths(w: &mut BitWriter, lengths: &[u8]) {
     }
 }
 
-/// Writes the header of the best code for symbols with these counts, and returns the code.
-pub(super) fn write_code(w: &mut BitWriter, counts: &[u32]) -> Code {
+/// Writes the header of the best code for symbols with these counts, and returns the code. Unless
+/// `careful`, the header may be larger than it could.
+pub(super) fn write_code(w: &mut BitWriter, counts: &[u32], careful: bool) -> Code {
     let mut used = counts.iter().enumerate().filter(|&(_, &n)| n > 0);
     let first = used.next().map_or(0, |(s, _)| s);
     let second = used.next().map(|(s, _)| s);
@@ -257,7 +258,7 @@ pub(super) fn write_code(w: &mut BitWriter, counts: &[u32]) -> Code {
     };
     let mut lengths = code_lengths(counts, MAX_LENGTH);
     let mut best = header(&lengths);
-    if counts.iter().sum::<u32>() < FEW {
+    if careful && counts.iter().sum::<u32>() < FEW {
         for _ in 0..2 {
             let shorter = cheap_lengths(counts, &lengths);
             let new = header(&shorter);
