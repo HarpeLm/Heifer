@@ -8,7 +8,7 @@ use heifer::{
     DecodeProgress, DepthInfo, DepthRepresentation, Error, Exif, FileKind, FileTypeResult, FourCC,
     FrameInfo, GainMap, Geometry, HdrImage, HeifFile, Image, ImageInfo, Iptc, ItemId,
     MasteringDisplayColourVolume, Metadata, MetadataAction, MetadataPatch, Options, PreviewOptions,
-    ReadError, Region, RegionItem, Regions, SequenceFrames, SequenceInfo, SequenceReader,
+    ReadError, Region, RegionItem, Regions, Sample, SequenceFrames, SequenceInfo, SequenceReader,
     ToneMapCurve, UserDescription, color::ColorParams,
 };
 
@@ -284,4 +284,53 @@ fn public_v1_2_types() {
     assert_clone::<MetadataPatch<'static>>();
     assert_default::<MetadataPatch<'static>>();
     assert_eq::<MetadataPatch<'static>>();
+}
+
+/// `Image`, `Sample`, `DecodeControl` and `DecodeProgress` come from `heifer-core`, where
+/// cargo-semver-checks does not see that `heifer` still exports them: the exact signatures that
+/// callers rely on.
+#[test]
+fn types_of_heifer_core() {
+    fn samples<S: Sample>() {
+        let _: fn(u8) -> u8 = S::depth;
+        let _: fn(u16) -> S = S::from_u16;
+        let _: fn(S) -> u16 = S::to_u16;
+        let _: fn(u32, u32, u8, bool, Vec<S>) -> Image<S> = Image::new;
+        let _: fn(u32, u32, u8, [S; 4]) -> Image<S> = Image::filled_samples;
+        let _: fn(&Image<S>) -> u16 = Image::max_value;
+        let _: fn(&Image<S>, u32, u32, u32, u32) -> Image<S> = Image::crop;
+        let _: fn(&Image<S>, u8) -> Image<S> = Image::rotate_ccw;
+        let _: fn(&Image<S>, bool) -> Image<S> = Image::mirror;
+        let _: fn(&mut Image<S>, &Image<S>, i64, i64) = Image::draw;
+    }
+    samples::<u8>();
+    samples::<u16>();
+
+    // Without a parameter, an image has `u16` samples.
+    const IMAGE: Image = Image::new(1, 1, 8, true, Vec::new());
+    let Image {
+        width,
+        height,
+        bit_depth,
+        has_alpha,
+        data,
+        ..
+    } = IMAGE;
+    let _: (u32, u32, u8, bool, Vec<u16>) = (width, height, bit_depth, has_alpha, data);
+    let _: fn(u32, u32, u8, [u16; 4]) -> Image = Image::filled;
+    let _: [fn(&Image) -> Vec<u8>; 4] = [
+        Image::to_rgba8,
+        Image::to_rgb8,
+        Image::to_bgra8,
+        Image::to_bgr8,
+    ];
+    let _: [fn(Image<u8>) -> Vec<u8>; 3] = [Image::into_rgb8, Image::into_bgra8, Image::into_bgr8];
+
+    const PROGRESS: DecodeProgress = DecodeProgress::new(1, 2);
+    let _: (usize, usize) = (PROGRESS.completed, PROGRESS.total);
+    let control: DecodeControl = DecodeControl::new().with_progress(|_: DecodeProgress| {});
+    control.report_progress(PROGRESS);
+    control.cancel();
+    let cancelled: bool = control.is_cancelled();
+    assert!(cancelled);
 }

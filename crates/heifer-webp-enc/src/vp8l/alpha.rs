@@ -3,11 +3,14 @@
 //! They have one channel of few values, mostly flat areas and thin edges: that settles in advance
 //! most of what other images need trials for.
 
+use super::bits::BitWriter;
 use super::cluster::Effort;
 use super::entropy::coded_bits;
-use super::image::Coding;
+use super::image::{self, Coding};
 use super::lz77::Search;
-use super::{ALL_MODES, FAR_MIN, Family, Settings, checked_size, encode_with, smallest};
+use super::{
+    ALL_MODES, FAR_MIN, Family, Settings, checked_size, encode_with, smallest, write_palette,
+};
 use super::{threads, together, transform};
 use crate::{Error, SpeedPreset};
 
@@ -24,6 +27,48 @@ pub fn encode_alpha(
     let workers = threads::effective(threads);
     let slow = matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow);
     Ok(encode_plane(width as usize, alpha, speed, slow, workers))
+}
+
+/// [`encode_alpha`] for the alpha of an RGBA image when it is a mask, with 4 values at most: quick,
+/// and small when it has large flat areas, in multiples of 8 pixels wide.
+pub(crate) fn encode_mask(width: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut values: Vec<u8> = Vec::new();
+    for px in rgba.chunks_exact(4) {
+        if !values.contains(&px[3]) {
+            values.push(px[3]);
+        }
+        if values.len() > 4 {
+            return None;
+        }
+    }
+    values.sort_unstable();
+    let colours = green(&values);
+    let mut w = BitWriter::default();
+    write_palette(&mut w, &colours);
+    let packing = transform::bundling(colours.len());
+    let index = |value: u8| values.iter().position(|&v| v == value).unwrap_or(0) as u32;
+    let mut px = Vec::with_capacity(transform::tiles(width, packing) * (rgba.len() / width / 4));
+    for row in rgba.chunks_exact(width * 4) {
+        px.extend(row.chunks(4 << packing).map(|group| {
+            let indices = group.chunks_exact(4).zip((0..).step_by(8 >> packing));
+            let green = indices.fold(0, |sum, (px, shift)| sum | index(px[3]) << shift);
+            0xff00_0000 | green << 8
+        }));
+    }
+    w.put(0, 1);
+    let family = Family {
+        palette: true,
+        subtract_green: false,
+        predictor: false,
+    };
+    let mut coding = Settings::fast(family, px.len()).coding;
+    coding.cache_bits = (0, 0);
+    coding.groups = None;
+    coding.passes = 1;
+    let width = transform::tiles(width, packing);
+    let parsed = image::parse(&px, width, &coding, 1);
+    image::write(&mut w, &px, width, &parsed, true);
+    Some(w.finish())
 }
 
 /// Checks the size of an alpha plane.

@@ -20,7 +20,7 @@ const FILTERS: [Filter; 4] = [
 ];
 
 /// Value of the compression field of the flags.
-const VP8L: u8 = 1;
+pub(crate) const VP8L: u8 = 1;
 
 /// Pixels of a plane that is quick to encode several times: that of an icon, most of the file.
 const SMALL: usize = 1 << 14;

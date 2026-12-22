@@ -1,4 +1,5 @@
-//! Differential fuzz target for `read_info`, `read_info_reader`, `decode_reader_rgba8`, and `decode_with_options`.
+//! Differential fuzz target for `read_info`, `read_info_reader`, `read_metadata`,
+//! `read_metadata_reader`, `decode_reader_rgba8`, and `decode_with_options`.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 
@@ -10,6 +11,11 @@ fuzz_target!(|data: &[u8]| {
     let info_reader = heifer::read_info_reader(std::io::Cursor::new(data));
     if let (Ok(a), Ok(b)) = (&info_slice, &info_reader) {
         assert_eq!(a, b, "read_info and read_info_reader differ");
+    }
+    let metadata = heifer::read_metadata(data);
+    let metadata_reader = heifer::read_metadata_reader(std::io::Cursor::new(data));
+    if let (Ok(a), Ok(b)) = (&metadata, &metadata_reader) {
+        assert!(a == b, "read_metadata and read_metadata_reader differ");
     }
 
     let decoded = heifer::decode_with_options(data, &options);

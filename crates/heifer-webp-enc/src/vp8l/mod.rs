@@ -15,7 +15,7 @@ mod tests;
 
 use crate::{Error, SpeedPreset};
 pub use alpha::encode_alpha;
-pub(crate) use alpha::{check_alpha, encode_plane, estimate_plane};
+pub(crate) use alpha::{check_alpha, encode_mask, encode_plane, estimate_plane};
 use bits::BitWriter;
 use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
@@ -69,6 +69,13 @@ pub(crate) fn encode_pixels(
     let threads = threads::effective(threads);
     w.append(&encode_stream(px, width as usize, speed, exact, threads));
     Ok(w.finish())
+}
+
+fn write_palette(w: &mut BitWriter, colours: &[u32]) {
+    w.put(1, 1);
+    w.put(3, 2);
+    w.put(colours.len() as u32 - 1, 8);
+    image::write_small(w, &transform::palette_deltas(colours), colours.len());
 }
 
 fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
@@ -688,9 +695,7 @@ fn encode_with(
     if let Some(colours) = colours
         && family.palette
     {
-        transform(&mut w, 3);
-        w.put(colours.len() as u32 - 1, 8);
-        image::write_small(&mut w, &transform::palette_deltas(colours), colours.len());
+        write_palette(&mut w, colours);
         px = transform::index_colours(&px, width, colours).into();
         width = transform::tiles(width, transform::bundling(colours.len()));
     }

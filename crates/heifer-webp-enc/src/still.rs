@@ -185,7 +185,7 @@ impl Image {
             None
         };
         let visible = if alpha.is_some() {
-            fill_hidden(width as usize, rgba)
+            fill_hidden(width as usize, rgba.into())
         } else {
             rgba.into()
         };
@@ -215,19 +215,19 @@ const MB: usize = 16;
 
 /// Replaces the colours of fully transparent pixels by some that take few bits in a VP8 image: the
 /// mean of the visible ones around, or in macroblocks without any what VP8 is likely to predict.
-fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn fill_hidden(width: usize, rgba: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     const BLOCK: usize = 8;
     if rgba.chunks_exact(4).all(|px| px[3] != 0) {
-        return rgba.into();
+        return rgba;
     }
     let height = rgba.len() / (width * 4);
-    let mut out = rgba.to_vec();
+    let mut out = rgba.into_owned();
     for y in (0..height).step_by(MB) {
         for x in (0..width).step_by(MB) {
             let mb = Area::new(x, y, MB, width, height);
             let hidden: usize = (mb.y..mb.bottom)
                 .map(|y| {
-                    let row = &rgba[(y * width + mb.x) * 4..(y * width + mb.right) * 4];
+                    let row = &out[(y * width + mb.x) * 4..(y * width + mb.right) * 4];
                     let hidden = row.chunks_exact(4).map(|px| u8::from(px[3] == 0));
                     usize::from(hidden.sum::<u8>())
                 })
@@ -237,7 +237,7 @@ fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
             }
             let visible = |px: &[u8]| px[3] != 0;
             let any = hidden < (mb.right - mb.x) * (mb.bottom - mb.y);
-            let shown = any.then(|| mean(rgba, width, mb.pixels(), visible));
+            let shown = any.then(|| mean(&out, width, mb.pixels(), visible));
             let Some(colour) = shown.flatten() else {
                 let above = (mb.x..mb.right).filter(|_| y > 0).map(|x| (x, y - 1));
                 let left = (mb.y..mb.bottom).filter(|_| x > 0).map(|y| (x - 1, y));
@@ -249,7 +249,7 @@ fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
             for y in (mb.y..mb.bottom).step_by(BLOCK) {
                 for x in (mb.x..mb.right).step_by(BLOCK) {
                     let block = Area::new(x, y, BLOCK, width, height);
-                    let near = mean(rgba, width, block.pixels(), visible);
+                    let near = mean(&out, width, block.pixels(), visible);
                     block.fill(&mut out, width, near.unwrap_or(colour));
                 }
             }

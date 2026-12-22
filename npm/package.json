@@ -9,11 +9,12 @@
   "type": "module",
   "exports": {
     ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./heic-decode": { "types": "./heic-decode.d.ts", "require": "./heic-decode.cjs", "default": "./heic-decode.js" },
     "./heic2any": { "types": "./heic2any.d.ts", "default": "./heic2any.js" },
     "./heic-to": { "types": "./heic-to.d.ts", "default": "./heic-to.js" },
     "./avif": { "types": "./avif.d.ts", "default": "./avif.js" }
   },
-  "files": ["index.js", "index.d.ts", "heic2any.js", "heic2any.d.ts", "heic-to.js", "heic-to.d.ts", "canvas.js", "avif.js", "avif.d.ts", "pkg/*.js", "LICENSE-*"],
+  "files": ["index.js", "index.d.ts", "heic-decode.js", "heic-decode.cjs", "heic-decode.d.ts", "heic2any.js", "heic2any.d.ts", "heic-to.js", "heic-to.d.ts", "canvas.js", "avif.js", "avif.d.ts", "pkg/*.js", "LICENSE-*"],
   "sideEffects": false,
   "scripts": {
     "prepack": "../scripts/build-npm.sh",
