@@ -360,15 +360,11 @@ fn encode_stream(
     if speed != SpeedPreset::Slow && density < GRAPHIC && px.len() > SMALL {
         let smooth = density < SMOOTH;
         let sample = ranked_rows(&px, width);
-        refine(
-            &mut families,
-            speed,
-            smooth,
-            &sample,
-            width,
-            colours,
-            workers,
-        );
+        let quick = |family, settings: &Settings| {
+            let settings = Settings { exact, ..*settings };
+            encode_with((&sample[..]).into(), width, colours, family, &settings, 1)
+        };
+        refine(&mut families, speed, smooth, sample.len(), quick, workers);
     }
     let best = families[0];
     let simple = density < SIMPLE;
@@ -661,16 +657,15 @@ const CLOSER: f32 = 1.1;
 /// What a mode in each tile gains with the slower presets over a quick encoding.
 const TILED: f32 = 0.95;
 
-/// Ranks the best candidates by quick encodings. The estimates know neither the colour cache, nor
+/// Ranks the best candidates by quick encodings, with `encode`, of a sample of `pixels`. The estimates know neither the colour cache, nor
 /// groups, nor what a mode and a cross-colour element in each tile gain, which matters most where
 /// little is left to code.
 fn refine(
     families: &mut Vec<Candidate>,
     speed: SpeedPreset,
     smooth: bool,
-    px: &[u32],
-    width: usize,
-    colours: Option<&[u32]>,
+    pixels: usize,
+    encode: impl Fn(Family, &Settings) -> BitWriter + Sync,
     workers: usize,
 ) {
     let limit = families[0].rank() * if smooth { CLOSE } else { CLOSER };
@@ -690,7 +685,7 @@ fn refine(
     }
     let costs = threads::map(families.len(), workers, |i| {
         let Candidate { family, mode, .. } = families[i];
-        let mut settings = Settings::fast(family, px.len());
+        let mut settings = Settings::fast(family, pixels);
         if let Some((_, effort)) = &mut settings.coding.groups {
             effort.start = 16;
         }
@@ -700,7 +695,7 @@ fn refine(
         if SINGLE_MODES.contains(&mode) {
             settings.keep_one_mode(mode);
         }
-        let bits = encode_with(px.into(), width, colours, family, &settings, 1).bits() as f32;
+        let bits = encode(family, &settings).bits() as f32;
         // The other presets choose better modes.
         let tiled = mode == SELECT && speed != SpeedPreset::Fast;
         bits * if tiled { TILED } else { 1.0 }
