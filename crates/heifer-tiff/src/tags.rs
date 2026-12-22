@@ -8,13 +8,22 @@ pub(crate) mod tag {
     pub const COMPRESSION: u16 = 259;
     pub const PHOTOMETRIC_INTERPRETATION: u16 = 262;
     pub const FILL_ORDER: u16 = 266;
+    pub const IMAGE_DESCRIPTION: u16 = 270;
+    pub const MAKE: u16 = 271;
+    pub const MODEL: u16 = 272;
     pub const STRIP_OFFSETS: u16 = 273;
     pub const ORIENTATION: u16 = 274;
     pub const SAMPLES_PER_PIXEL: u16 = 277;
     pub const ROWS_PER_STRIP: u16 = 278;
     pub const STRIP_BYTE_COUNTS: u16 = 279;
+    pub const X_RESOLUTION: u16 = 282;
+    pub const Y_RESOLUTION: u16 = 283;
     pub const PLANAR_CONFIGURATION: u16 = 284;
     pub const T4_OPTIONS: u16 = 292;
+    pub const RESOLUTION_UNIT: u16 = 296;
+    pub const SOFTWARE: u16 = 305;
+    pub const DATE_TIME: u16 = 306;
+    pub const ARTIST: u16 = 315;
     pub const PREDICTOR: u16 = 317;
     pub const COLOR_MAP: u16 = 320;
     pub const TILE_WIDTH: u16 = 322;
@@ -28,7 +37,11 @@ pub(crate) mod tag {
     pub const YCBCR_SUBSAMPLING: u16 = 530;
     pub const REFERENCE_BLACK_WHITE: u16 = 532;
     pub const XMP: u16 = 700;
+    pub const COPYRIGHT: u16 = 33432;
+    pub const EXIF_IFD: u16 = 34665;
     pub const ICC_PROFILE: u16 = 34675;
+    pub const GPS_IFD: u16 = 34853;
+    pub const INTEROPERABILITY_IFD: u16 = 40965;
 }
 
 /// How the samples of a TIFF image are compressed.
@@ -172,6 +185,21 @@ impl Orientation {
             7 => Self::RightBottom,
             8 => Self::LeftBottom,
             other => Self::Other(other),
+        }
+    }
+
+    /// The value written in the TIFF tag.
+    pub(crate) fn code(self) -> u16 {
+        match self {
+            Self::TopLeft => 1,
+            Self::TopRight => 2,
+            Self::BottomRight => 3,
+            Self::BottomLeft => 4,
+            Self::LeftTop => 5,
+            Self::RightTop => 6,
+            Self::RightBottom => 7,
+            Self::LeftBottom => 8,
+            Self::Other(value) => value,
         }
     }
 }
