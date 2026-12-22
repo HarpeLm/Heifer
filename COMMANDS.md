@@ -18,6 +18,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p heifer --no-default-features --features heic --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features avif --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features avif-encoder --all-targets -- -D warnings
+cargo clippy -p heifer --no-default-features --features webp --all-targets -- -D warnings
+cargo clippy -p heifer --no-default-features --features webp-encoder --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features heic,image --all-targets -- -D warnings
 ```
 
@@ -50,6 +52,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features
 cargo test -p heifer-av1-dec --test av1_streams       # small AV1 streams vs aomdec
 cargo test -p heifer-av1-dec --test dav1d_corpus      # AV1 items vs dav1d
 cargo test -p heifer --test dav1d_rgb                 # AVIF after RGB conversion vs dav1d
+cargo test -p heifer-webp-dec -p heifer-webp-enc      # WebP codecs vs cwebp and dwebp
 cargo test -p heifer --test decode <test_name>        # one end-to-end decode test
 cargo test -p heifer-hevc-dec --test fuzz_regressions # replay saved HEVC fuzz crashes
 cargo test -p heifer-isobmff                          # container parser
