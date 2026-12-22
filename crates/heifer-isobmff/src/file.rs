@@ -7,6 +7,7 @@ use crate::boxes::{
     self, Av1Config, ComponentDescriptions, ConstructionMethod, FileType, Grid, HevcConfig,
     ItemLocation, ItemReference, Property, PropertyAssociation, UncompressedConfig,
 };
+use crate::mini::Mini;
 use crate::{BoxIter, Error, FourCC};
 
 /// Identifier of an item inside a HEIF file.
@@ -54,19 +55,40 @@ pub struct HeifFile<'a> {
 }
 
 impl<'a> HeifFile<'a> {
-    /// Parses the container structure of a HEIF file.
+    /// Parses the container structure of a HEIF file. A file with a `mini` box (brand `mif3`)
+    /// gives the items and properties that a `meta` box would declare for the same image.
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
         let mut file_type = None;
         let mut meta = None;
+        let mut mini = None;
         for b in crate::header::top_level_boxes(data) {
             let b = b?;
             match &b.header.box_type.0 {
                 b"ftyp" => file_type = Some(FileType::parse(b.content)?),
                 b"meta" => meta = Some(b.content),
+                b"mini" => mini = Some(b.content),
                 _ => {}
             }
         }
         let file_type = file_type.ok_or(Error::MissingBox(FourCC(*b"ftyp")))?;
+        if let (None, Some(content)) = (meta, mini) {
+            let Mini {
+                items,
+                properties,
+                references,
+            } = Mini::parse(content, &file_type)?;
+            return Ok(Self {
+                data,
+                file_type,
+                primary_id: items[0].id,
+                index: index_items(&items),
+                items,
+                auxiliary_type_data: vec![None; properties.len()],
+                properties,
+                references,
+                idat: Some(content),
+            });
+        }
         let meta = meta.ok_or(Error::MissingBox(FourCC(*b"meta")))?;
         // `meta` is a FullBox: skip version and flags.
         let meta = meta.get(4..).ok_or(Error::UnexpectedEof)?;
@@ -162,21 +184,16 @@ impl<'a> HeifFile<'a> {
             }
         }
 
-        let index = items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (item.id, i))
-            .collect();
         Ok(Self {
             data,
             file_type,
             primary_id,
+            index: index_items(&items),
             items,
             properties,
             references,
             idat,
             auxiliary_type_data,
-            index,
         })
     }
 
@@ -473,6 +490,11 @@ impl<'a> HeifFile<'a> {
     pub fn exif(&self, image: ItemId) -> Result<Option<Vec<u8>>, Error> {
         for id in self.metadata_items(image, |i| i.item_type.0 == *b"Exif") {
             let data = self.item_data(id)?;
+            // In a `mini` box the TIFF data comes without the offset: no file is so large that
+            // these bytes could be one.
+            if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+                return Ok(Some(data.into_owned()));
+            }
             // ExifDataBlock: exif_tiff_header_offset (u32), then the data.
             let Some(offset) = data
                 .get(..4)
@@ -688,6 +710,14 @@ pub fn hevc_annex_b(config: &HevcConfig, data: &[u8]) -> Result<Vec<u8>, Error> 
     let mut out = Vec::new();
     hevc_annex_b_into(config, data, &mut out)?;
     Ok(out)
+}
+
+fn index_items(items: &[Item]) -> HashMap<ItemId, usize> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.id, i))
+        .collect()
 }
 
 /// Whether an item type is an image, coded or derived, as opposed to metadata (`Exif`, `mime`)

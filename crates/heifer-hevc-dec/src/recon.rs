@@ -2022,9 +2022,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         smoothed: &mut [i32; 4 * 32 + 1],
         pred: &mut [i32],
     ) {
-        // disableIntraBoundaryFilter (range extension).
-        let boundary_filters = c == 0
-            && n < 32
+        // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
+        // the DC mode (§8.4.4.2.5) keeps its filter.
+        let dc_filter = c == 0 && n < 32;
+        let boundary_filters = dc_filter
             && !(self.sps.range_extension.implicit_rdpcm_enabled_flag && transquant_bypass);
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let total = 4 * n + 1;
@@ -2100,7 +2101,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let sum: i32 = (0..n_i).map(|i| top(refs, i) + left(refs, i)).sum();
                 let dc = (sum + n_i) >> (log2n + 1);
                 pred[..n * n].fill(dc);
-                if boundary_filters {
+                if dc_filter {
                     pred[0] = (left(refs, 0) + 2 * dc + top(refs, 0) + 2) >> 2;
                     for x in 1..n_i {
                         pred[x as usize] = (top(refs, x) + 3 * dc + 2) >> 2;
@@ -2901,6 +2902,39 @@ impl Sink for Reconstructor<'_, Frame8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With implicit RDPCM, blocks without transform lose the edge filter of the horizontal and
+    /// vertical modes, not that of the DC mode.
+    #[test]
+    fn implicit_rdpcm_keeps_the_dc_filter() {
+        let mut sps = Sps::parse(&crate::params::tests::small_sps()).unwrap();
+        sps.range_extension.implicit_rdpcm_enabled_flag = true;
+        let list = std::array::from_fn(|i| (i == 0).then(|| sps.clone()));
+        let mut w = crate::testutil::BitWriter::default();
+        w.ue(0).ue(0).bits(0, 7).ue(0).ue(0).se(0).bits(0, 3);
+        w.se(0).se(0).bits(0, 6 + 4).ue(0).bits(0, 2);
+        let pps = Pps::parse(&w.finish(), &list).unwrap();
+        let recon = Reconstructor::new(&sps, &pps);
+        // The left column is 60 but 20 next to the block's first row, the top row is 100.
+        let mut refs = [0; 4 * 32 + 1];
+        refs[..8].fill(60);
+        refs[7] = 20;
+        refs[8] = 60;
+        refs[9..17].fill(100);
+        let first_pixels = |mode, bypass| {
+            let mut pred = [0; 16];
+            recon.predict_with(0, 4, mode, bypass, &refs, &mut [0; 4 * 32 + 1], &mut pred);
+            [pred[0], pred[1], pred[4], pred[5]]
+        };
+        for bypass in [false, true] {
+            // DC = (20 + 3 * 60 + 4 * 100 + 4) >> 3.
+            assert_eq!(first_pixels(1, bypass), [68, 81, 71, 75]);
+        }
+        assert_eq!(first_pixels(10, false), [40, 40, 60, 60]);
+        assert_eq!(first_pixels(10, true), [20, 20, 60, 60]);
+        assert_eq!(first_pixels(26, false), [80, 100, 100, 100]);
+        assert_eq!(first_pixels(26, true), [100; 4]);
+    }
 
     /// The precomputed factors are those of §8.6.4.1, found through the diagonal scan.
     #[test]

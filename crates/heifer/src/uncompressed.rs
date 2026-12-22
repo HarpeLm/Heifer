@@ -253,12 +253,13 @@ fn decompress_cmpc(
     }
 }
 
-/// Decodes an uncompressed image item, as a primary image or as an auxiliary one.
+/// Decodes an uncompressed image item, as a primary image or as an auxiliary one, and gives its
+/// whole size: the image may end where the clean aperture does.
 pub(crate) fn decode<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
-) -> Result<Image<S>, Error> {
+) -> Result<(Image<S>, (u32, u32)), Error> {
     let config = file.uncompressed_config(id)?.ok_or_else(|| {
         Error::Unsupported("uncompressed image item without `uncC` configuration".into())
     })?;
@@ -329,7 +330,7 @@ pub(crate) fn decode<S: Sample>(
         }
     }
 
-    compose::<S>(
+    let image = compose::<S>(
         file,
         id,
         width,
@@ -337,7 +338,8 @@ pub(crate) fn decode<S: Sample>(
         config.sampling,
         &entries,
         &mut planes,
-    )
+    )?;
+    Ok((image, (width, height)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1009,8 +1011,9 @@ fn compose<S: Sample>(
             matrix_coeffs: params.matrix as u8,
         };
         let view = DecodedFrameView::U16(&frame, frame.full_window());
+        let (end_x, end_y) = crate::aperture_end(file, id, width, height)?;
         let mut image: Image<S> =
-            frame_view_to_rgba_sized_with_transfer(&view, params, transfer, width, height, 1);
+            frame_view_to_rgba_sized_with_transfer(&view, params, transfer, end_x, end_y, 1);
         attach_alpha(&mut image, entries, planes)?;
         return Ok(image);
     }

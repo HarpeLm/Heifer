@@ -24,6 +24,9 @@
 
 **Fixed**
 
+- **`mini` files (`heifer-isobmff`, `heifer`)**: HEIC and AVIF files with a `mini` box, the low-overhead form of ISO/IEC 23008-12 (brand `mif3`), are read by every function and by the `image` decoder, with alpha, ICC, EXIF, XMP, orientation, `clli` and `mdcv`. They used to fail for want of a `meta` box. Those with a gain map or floating-point samples give `Error::Unimplemented`, and lossless metadata edits still need a `meta` box.
+- **Colours at the edge of a crop (`heifer`)**: with subsampled chroma, the last column and row of an image with a `clap` property were tinted by the pixels cropped out. They are now left out of the interpolation, as macOS does. Images whose `clap` follows a rotation or a mirroring, which MIAF forbids, are not concerned.
+- **DC prediction with implicit RDPCM (`heifer-hevc-dec`)**: in blocks coded without transform (`cu_transquant_bypass_flag`) of streams with `implicit_rdpcm_enabled_flag`, the DC mode lost its edge filter, which H.265 only takes from the horizontal and vertical modes. Lossless pictures using both came out wrong.
 - **YCgCo-Re and YCgCo-Ro depth (`heifer`)**: since 1.9.0 `decode` gives these images their RGB depth, 2 or 1 bits below the coded one, but `read_info`, and the `image` decoder with it, still announced the coded depth. Grids whose tiles have this matrix only in their bitstream, and regions and previews of any grid with it, were refused. Found by fuzzing.
 - **Contradicting parameter sets (`heifer`)**: an `hvc1` image whose data hold parameter sets, which the format does not allow there, of another size or depth than its `hvcC` is now an error, as for AV1: `read_info` announced one image and `decode` gave another.
 

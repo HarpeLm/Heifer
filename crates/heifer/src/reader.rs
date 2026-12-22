@@ -960,9 +960,10 @@ fn read_info_reader_inner<R: Read + Seek>(
     let loaded_file = loaded.file()?;
     let mut info = crate::item_info(&loaded_file, loaded_file.primary_id)?;
     if !require_primary {
-        let has_sequence = crate::sequence::has_sequence_track(&loaded.buffer);
-        info.has_sequence = has_sequence;
-        info.kind = crate::classify_file_kind(info.major_brand, has_sequence);
+        if crate::sequence::has_sequence_track(&loaded.buffer) {
+            info.has_sequence = true;
+            info.kind = crate::FileKind::Sequence;
+        }
     }
     Ok(info)
 }
@@ -1186,7 +1187,7 @@ impl Loaded {
     }
 }
 
-/// The `ftyp` and `meta` (and optionally `moov`) boxes of the file, read whole; every other
+/// The `ftyp` and `meta` or `mini` (and optionally `moov`) boxes of the file, read whole; every other
 /// top-level box is skipped.
 fn top_level_boxes<R: Read + Seek>(
     reader: &mut R,
@@ -1222,8 +1223,10 @@ fn top_level_boxes<R: Read + Seek>(
         if size < 8 || at.checked_add(size).is_none_or(|stop| stop > end) {
             return Err(Error::Invalid("top-level box size out of range").into());
         }
-        if &kind == b"ftyp" || &kind == b"meta" || (include_moov && &kind == b"moov") {
-            if size > MAX_META {
+        let wanted = matches!(&kind, b"ftyp" | b"meta" | b"mini");
+        if wanted || (include_moov && &kind == b"moov") {
+            // A `mini` box holds the coded image too.
+            if size > MAX_META && &kind != b"mini" {
                 return Err(Error::Invalid("meta box too large").into());
             }
             reader.seek(SeekFrom::Start(at))?;
