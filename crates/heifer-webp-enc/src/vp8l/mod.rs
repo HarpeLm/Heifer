@@ -330,6 +330,10 @@ impl Settings {
                 *first = 2;
             }
         }
+        if density < SIMPLE {
+            // Copies are long, and the longest ones are most of the file.
+            settings.coding.search.nice = 1024;
+        }
         if density < SMOOTH && family.predictor {
             // The residuals of ramps repeat, but not all from the same place.
             settings.coding.search.long_depth = 32;
@@ -430,18 +434,18 @@ fn encode_stream(
     // Copies of packed indices are hard to find for the quick parse.
     families.retain(|c| c.rank() <= limit || c.family.palette);
     if !quick && look.density >= SMOOTH {
-        // The best with a predictor and the best without.
-        let best = families[0].family.predictor;
-        let other = families
-            .iter()
-            .copied()
-            .find(|c| c.family.predictor != best);
-        families.truncate(1);
-        families.extend(other);
+        // The best without a predictor, with one, and with the same everywhere.
+        let kind = |c: &Candidate| (c.family.predictor, SINGLE_MODES.contains(&c.mode));
+        let mut kinds = Vec::new();
+        families.retain(|c| {
+            let new = !kinds.contains(&kind(c));
+            kinds.push(kind(c));
+            new
+        });
     }
     let mut results = Vec::new();
-    if families.len() > 1 {
-        // Of all the pixels when that is quick.
+    if families.len() > 1 || tried && speed != SpeedPreset::Fast {
+        // Of all the pixels when that is quick: the slower presets then do no worse than Fast.
         let sample = if tried { &px[..] } else { &judged[..] };
         let quick_look = Look {
             pixels: sample.len(),
@@ -759,9 +763,6 @@ const GRAPHIC: f32 = 4.5;
 const SMOOTH: f32 = 1.5;
 const SIMPLE: f32 = 0.15;
 
-/// The same as [`SMOOTH`] for small images, which take little time to try.
-const SMALL_SMOOTH: f32 = 4.0;
-
 /// Pixels of a photo, below which groups take the smallest tiles.
 const DETAILED: usize = 1 << 18;
 
@@ -808,6 +809,21 @@ impl Candidate {
     }
 }
 
+/// Whether one of [`SINGLE_MODES`] leaves clearly less than [`SELECT`], as in gradients without noise,
+/// which no photo does.
+fn is_clean(px: &[u32], width: usize) -> bool {
+    let sample = ranked_rows(px, width, 14);
+    let left = |mode| {
+        let modes = TileMap::new(width, sample.len() / width, 9, mode);
+        transform::entropy(&transform::predict(&sample, width, &modes, 1))
+    };
+    let limit = left(SELECT) * CLEAN;
+    SINGLE_MODES.into_iter().any(|mode| left(mode) < limit)
+}
+
+/// See [`is_clean`]: photos are over 0.95.
+const CLEAN: f32 = 0.9;
+
 /// The cross-colour transform does what subtracting green does, and better in small tiles, which the
 /// estimates of [`rank_families`] show only in part.
 const GREEN_TWICE: f32 = 1.02;
@@ -820,11 +836,6 @@ fn rank_families(
     pixels: usize,
     colours: Option<&[u32]>,
 ) -> Vec<Candidate> {
-    let smooth = if pixels <= SMALL {
-        SMALL_SMOOTH
-    } else {
-        SMOOTH
-    } * px.len() as f32;
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
     let raw = indexed.as_deref().unwrap_or(px);
@@ -902,8 +913,10 @@ fn rank_families(
         candidate.cost
     };
     let (green, plain) = (predicted(true, SELECT), predicted(false, SELECT));
-    // The same mode everywhere suits smooth images only.
-    if green.min(plain) < smooth.min(unpredicted * RATIO) {
+    // The same mode everywhere suits smooth images only, and gradients without noise.
+    let best = green.min(plain);
+    let smooth = best < SMOOTH * px.len() as f32 || is_clean(px, width);
+    if smooth && best < unpredicted * RATIO {
         predicted(green < plain, LEFT);
         // Leaves nothing of channels that are ramps, which subtracting green would mix.
         predicted(false, GRADIENT);
