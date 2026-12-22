@@ -22,6 +22,7 @@ heifer-av1-dec = { workspace = true, optional = true }
 heifer-webp-dec = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
 heifer-av1-enc = { workspace = true, optional = true }
+heifer-webp-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
 
 [features]
@@ -39,6 +40,8 @@ avif = ["dep:heifer-av1-dec"]
 avif-encoder = ["encoder", "avif", "dep:heifer-av1-enc"]
 # WebP decoding (the `heifer-webp-dec` crate).
 webp = ["dep:heifer-webp-dec"]
+# WebP encoding (`heifer-webp-enc`), chosen with `EncodeOptions::codec` like AVIF.
+webp-encoder = ["encoder", "webp", "dep:heifer-webp-enc"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
 image = ["dep:image"]
 
@@ -94,6 +97,10 @@ required-features = ["encoder"]
 [[test]]
 name = "avif_encode"
 required-features = ["avif-encoder"]
+
+[[test]]
+name = "webp_encode"
+required-features = ["webp-encoder"]
 
 [[test]]
 name = "dav1d_rgb"
