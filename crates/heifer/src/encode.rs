@@ -50,11 +50,14 @@ fn hevc_tiles(width: u32, height: u32) -> (u32, u32, (u32, u32)) {
     if width.max(height) <= MAX_PICTURE.0 && u64::from(width) * u64::from(height) <= MAX_PICTURE.1 {
         return (1, 1, (width, height));
     }
-    let count = |side: u32| ((side + 512) / 1024).max(1);
-    let (columns, rows) = (count(width), count(height));
-    // MIAF asks for tiles of a multiple of 64.
-    let part = |side: u32, count: u32| side.div_ceil(count).next_multiple_of(64);
-    (columns, rows, (part(width, columns), part(height, rows)))
+    let part = |side: u32| {
+        // MIAF asks for tiles of a multiple of 64.
+        let count = ((side + 512) / 1024).max(1);
+        side.div_ceil(count).next_multiple_of(64)
+    };
+    let tile = (part(width), part(height));
+    // Rounded up, the tiles of a long side may be fewer.
+    (width.div_ceil(tile.0), height.div_ceil(tile.1), tile)
 }
 
 /// Chroma format and coding mode of an encoded image.
