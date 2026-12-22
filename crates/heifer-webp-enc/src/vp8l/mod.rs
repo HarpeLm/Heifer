@@ -201,6 +201,7 @@ impl Settings {
         let mut settings = Self::fast(family, pixels);
         settings.modes = &ALL_MODES;
         settings.coding.passes = 1;
+        settings.coding.search.long_depth = 4;
         settings
     }
 
@@ -379,6 +380,10 @@ fn encode_stream(
                 // Several pixels in one: the same area takes smaller tiles.
                 settings.group_tiles((2, 2));
             }
+            if family.predictor && density < SMOOTH {
+                // The residuals of ramps repeat, but not all from the same place.
+                settings.coding.search.long_depth = 32;
+            }
             if SINGLE_MODES.contains(&mode) {
                 settings.keep_one_mode(mode);
             }
@@ -471,9 +476,11 @@ fn together(workers: usize, pixels: usize) -> usize {
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
 
-/// Bits per pixel, as estimated, below which an image is not a photo, and below which it repeats
-/// itself so much that the estimates are poor but encoding is quick.
+/// Bits per pixel, as estimated, below which an image is not a photo, below which it is made of flat
+/// areas and ramps, and below which it repeats itself so much that the estimates are poor but
+/// encoding is quick.
 const GRAPHIC: f32 = 4.5;
+const SMOOTH: f32 = 1.5;
 const SIMPLE: f32 = 0.15;
 
 /// Pixels of an image that is quick to encode several times, and like [`RATIO`] for these.
