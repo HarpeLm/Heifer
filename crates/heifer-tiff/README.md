@@ -12,7 +12,7 @@ The decoder reads classic TIFF 6.0 and BigTIFF, in little- or big-endian byte or
   bits;
 - grayscale (including white-is-zero), palette, transparency masks, RGB, CMYK and YCbCr with any
   subsampling, each with straight or premultiplied alpha;
-- ICC profiles and XMP packets;
+- ICC profiles, XMP packets, EXIF and GPS data, orientation, resolution and texts;
 - multiple pages (`page_count`, `decode_page`, `decode_all`), with limits on pixels and memory;
 - errors instead of panics on malformed files.
 
@@ -21,8 +21,8 @@ The encoder writes classic TIFF in little- or big-endian byte order:
 - grayscale, RGB and either with alpha, in 8- or 16-bit integers or 32-bit floating point;
 - compressed with none, PackBits, LZW (the default) or Deflate, with optional prediction for LZW
   and Deflate;
-- strips (automatic strip height by default), ICC and XMP metadata, and multiple pages with
-  `encode_pages`.
+- strips (automatic strip height by default), the same metadata as the decoder reads, and multiple
+  pages with `encode_pages`.
 
 Every codec is written in this crate, in safe Rust. Strips and tiles are shared by all cores
 (`max_threads` limits them); the result does not depend on their number.
@@ -80,8 +80,26 @@ let tiff = encode(&rgba_image, &options)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`encode_samples` writes grayscale and floating-point images, and `options.metadata` a colour
-profile.
+`encode_samples` writes grayscale and floating-point images.
+
+## Metadata
+
+`read_metadata` gives what `options.metadata` takes, so a conversion loses nothing:
+
+```rust
+use heifer_tiff::{EncodeOptions, Resolution, encode, read_metadata};
+
+let mut options = EncodeOptions::default();
+options.metadata = read_metadata(&bytes)?;
+options.metadata.resolution = Some(Resolution::from_dpi(300));
+options.metadata.artist = Some("Someone".into());
+let tiff = encode(&image, &options)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`exif` has the form of the EXIF data of HEIC and JPEG files, so it can come from them and go to
+them. The orientation is written, not applied: after turning the pixels, set it to
+`Orientation::TopLeft`.
 
 ## Limitations
 
