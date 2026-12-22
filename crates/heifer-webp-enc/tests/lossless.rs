@@ -195,6 +195,63 @@ fn slower_presets_choose_no_worse_transforms() {
     }
 }
 
+/// An icon of few colours with softened edges, on an opaque or a clear ground.
+fn icon(width: u32, height: u32, kind: usize, colours: u32, clear: bool, seed: u32) -> Vec<u8> {
+    let mut random = Random(seed);
+    let period = (random.next() % 40 + 17) as f32;
+    let step = random.next() % 200 + 20;
+    let discs: Vec<[f32; 3]> = (0..4)
+        .map(|_| {
+            let [x, y, r] = [width, height, height / 3].map(|n| (random.next() % n) as f32);
+            [x, y, r + 5.0]
+        })
+        .collect();
+    let steps = colours.min(5) as f32 - 1.0;
+    // How much of a pixel is inside, by the distance to the edge.
+    let soft = |inside: f32| ((inside + 0.5).clamp(0.0, 1.0) * steps) as u32;
+    picture(width, height, |x, y| {
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let apart = |v: f32| (v % period - period / 2.0).abs();
+        let c = match kind {
+            0 => soft(2.0 - apart(fx)) + soft(2.0 - apart(fy)),
+            1 => soft(period * 0.3 - apart(fx).hypot(apart(fy))),
+            2 => x * colours / width,
+            3 => y * colours / height + soft(2.0 - apart(fx)),
+            _ => {
+                let of = |(i, [cx, cy, r]): (usize, &[f32; 3])| {
+                    soft(r - (fx - cx).hypot(fy - cy)) * (i as u32 * colours / 16 + 1)
+                };
+                discs.iter().enumerate().map(of).max().unwrap_or(0)
+            }
+        };
+        let grey = (c % colours * step) as u8;
+        let alpha = if clear && c == 0 { 0 } else { 255 };
+        [grey, grey, if colours > 30 { !grey } else { grey }, alpha]
+    })
+}
+
+/// Files of some hundred bytes, where fixed costs mislead the estimates.
+#[test]
+fn slower_presets_are_no_larger_on_icons() {
+    let mut seed = 40;
+    for (w, h) in [(64, 64), (300, 220), (640, 480)] {
+        for kind in 0..5 {
+            for (colours, clear) in [(2, false), (22, false), (60, true)] {
+                seed += 1;
+                let rgba = icon(w, h, kind, colours, clear, seed);
+                let sizes = PRESETS.map(|speed| encode(w, h, &rgba, speed, 0).unwrap().len());
+                for pair in sizes.windows(2) {
+                    let most = (pair[0] + 8).max(pair[0] * 101 / 100);
+                    assert!(
+                        pair[1] <= most,
+                        "{w}x{h}, kind {kind}, {colours} colours, {clear}: {sizes:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Alpha that varies along an edge must not cost a bit for each opaque pixel.
 #[test]
 fn shadows_do_not_cost_all_the_other_pixels() {
