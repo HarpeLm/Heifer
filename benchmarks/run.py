@@ -957,7 +957,8 @@ def write(decode, encode, x265, heifer_version, vers, ffmpeg_version, machine_de
         L.append("")
         L.append(f"### Lossy WebP encoding (`{webp['encode_image']}`)\n")
         L.append("Qualities 40 to 95. BD-rate against `heifer-medium` (negative: smaller files at equal quality), "
-                 "mean of the median times of 3 runs.\n")
+                 "mean of the median times of 3 runs. The times of `cwebp` leave out the conversion to YUV, which it "
+                 "does while it reads the PNG.\n")
         L.append(f"| Encoder | BD-rate (PSNR) | BD-rate (SSIM) | 1 thread | {threads} threads (`-mt`) |")
         L.append("|---|---|---|---|---|")
         for r in webp["lossy"]:
