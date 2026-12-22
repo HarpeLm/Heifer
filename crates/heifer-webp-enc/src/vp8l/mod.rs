@@ -90,6 +90,25 @@ pub fn encode_alpha(
     Ok(w.finish())
 }
 
+/// Like [`encode_alpha`], for a mask of a few values with large flat areas: quick, and smaller when
+/// these are multiples of 8 pixels wide.
+pub(crate) fn encode_mask(width: u32, height: u32, mask: &[u8]) -> Result<Vec<u8>, Error> {
+    check_alpha(width, height, mask)?;
+    let px = green(mask);
+    let colours = transform::palette(&px);
+    let family = Family {
+        palette: true,
+        subtract_green: false,
+        predictor: false,
+    };
+    let mut settings = Settings::fast(family, px.len());
+    settings.coding.cache_bits = (0, 0);
+    settings.coding.groups = None;
+    settings.coding.passes = 1;
+    let (width, colours) = (width as usize, colours.as_deref());
+    Ok(encode_with(px.into(), width, colours, family, &settings, 1).finish())
+}
+
 /// Checks the size of an alpha plane.
 pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), Error> {
     if alpha.len() != checked_size(width, height)? {
