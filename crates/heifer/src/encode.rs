@@ -689,15 +689,14 @@ pub fn encode_sequence_with_metadata(
                 let (c0, c1, c2) = if lossless {
                     gbr_planes(&at, width as usize, height as usize)
                 } else {
-                    ycbcr_planes_with_matrix(
-                        &at,
-                        width as usize,
-                        height as usize,
+                    let source = Source {
+                        width,
+                        height,
                         bit_depth,
-                        options.format,
-                        matrix,
-                        1,
-                    )
+                        pixel: |i| pixel_at(frame, i),
+                    };
+                    let size = (width as usize, height as usize);
+                    ycbcr_planes_with_matrix(&source, (0, 0), size, options.format, matrix, 1)
                 };
                 let planes = Planes16 {
                     y: &c0,
@@ -1547,12 +1546,6 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
 ) -> Result<EncodedPicture, Error> {
     let (w, h) = (size.0 as usize, size.1 as usize);
-    let (width, height) = (source.width as usize, source.height as usize);
-    let at = |x: usize, y: usize| -> [u16; 4] {
-        let x = (origin.0 as usize + x).min(width - 1);
-        let y = (origin.1 as usize + y).min(height - 1);
-        (source.pixel)(y * width + x)
-    };
     let bit_depth = source.bit_depth;
     let lossless = format == EncodeFormat::Lossless;
     if alpha {
@@ -1583,10 +1576,9 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     }
 
     let (y, cb, cr) = ycbcr_planes_with_matrix(
-        &at,
-        w,
-        h,
-        bit_depth,
+        source,
+        origin,
+        (w, h),
         format,
         u16::from(config.colour.2),
         config.threads,
@@ -1613,6 +1605,33 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     }
 }
 
+/// What `pick` makes of the pixels of line `y` of a region. Pixels outside the image repeat the
+/// nearest edge.
+#[inline(always)]
+fn split_line<const N: usize>(
+    source: &Source<impl Fn(usize) -> [u16; 4]>,
+    origin: (u32, u32),
+    y: usize,
+    mut out: [&mut [u16]; N],
+    pick: impl Fn([u16; 4]) -> [u16; N],
+) {
+    let (width, height) = (source.width as usize, source.height as usize);
+    let (x0, y0) = (origin.0 as usize, origin.1 as usize);
+    let start = (y0 + y).min(height - 1) * width + x0;
+    let w = out[0].len();
+    let inside = w.min(width - x0);
+    for i in 0..inside {
+        let values = pick((source.pixel)(start + i));
+        for (out, v) in out.iter_mut().zip(values) {
+            out[i] = v;
+        }
+    }
+    for out in out {
+        let edge = out[inside - 1];
+        out[inside..].fill(edge);
+    }
+}
+
 /// The planes that `pick` makes of the pixels of a region, converted on `threads` threads. Pixels
 /// outside the image repeat the nearest edge.
 fn split_planes<const N: usize>(
@@ -1622,24 +1641,11 @@ fn split_planes<const N: usize>(
     threads: usize,
     pick: impl Fn([u16; 4]) -> [u16; N] + Sync,
 ) -> [Vec<u16>; N] {
-    let (width, height) = (source.width as usize, source.height as usize);
-    let (x0, y0) = (origin.0 as usize, origin.1 as usize);
-    let inside = w.min(width - x0);
     let mut planes = [(); N].map(|()| vec![0; w * h]);
     let convert = |first: usize, mut rows: [&mut [u16]; N]| {
         for y in 0..rows[0].len() / w {
-            let start = (y0 + first + y).min(height - 1) * width + x0;
-            let mut out = rows.each_mut().map(|plane| &mut plane[y * w..][..w]);
-            for i in 0..inside {
-                let values = pick((source.pixel)(start + i));
-                for (out, v) in out.iter_mut().zip(values) {
-                    out[i] = v;
-                }
-            }
-            for out in out {
-                let edge = out[inside - 1];
-                out[inside..].fill(edge);
-            }
+            let out = rows.each_mut().map(|plane| &mut plane[y * w..][..w]);
+            split_line(source, origin, first + y, out, &pick);
         }
     };
     let band = h.div_ceil(threads.max(1));
@@ -1683,12 +1689,11 @@ fn gbr_planes(
 
 /// Converts RGBA pixels to YCbCr planes: BT.601, full range, with the chroma subsampled for
 /// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
-/// `at(x, y)` is the pixel at a position of the `w`×`h` area.
+/// The area has `w`×`h` pixels from `origin` on; those outside the image repeat the nearest edge.
 fn ycbcr_planes_with_matrix(
-    at: &(impl Fn(usize, usize) -> [u16; 4] + Sync),
-    w: usize,
-    h: usize,
-    bit_depth: u8,
+    source: &Source<impl Fn(usize) -> [u16; 4] + Sync>,
+    origin: (u32, u32),
+    (w, h): (usize, usize),
     format: EncodeFormat,
     matrix: u16,
     threads: usize,
@@ -1709,107 +1714,128 @@ fn ycbcr_planes_with_matrix(
     let crr = 32768i32;
     let crg = (-(0.5 * kg / (1.0 - kr)) * 65536.0).round() as i32;
     let crb = (-(0.5 * kb / (1.0 - kr)) * 65536.0).round() as i32;
-    let mut y = vec![0u16; w * h];
-    let mut cb_full = vec![0i32; w * h];
-    let mut cr_full = vec![0i32; w * h];
-    let rows = |row0: usize, (y, (cb, cr)): (&mut [u16], (&mut [i32], &mut [i32]))| {
-        for (i, ((y, cb), cr)) in y
-            .iter_mut()
-            .zip(cb.iter_mut())
-            .zip(cr.iter_mut())
-            .enumerate()
-        {
-            let [r, g, b, _] = at(i % w, row0 + i / w).map(i32::from);
-            *y = ((yr * r + yg * g + yb * b + 32768) >> 16) as u16;
-            *cb = cbr * r + cbg * g + cbb * b;
-            *cr = crr * r + crg * g + crb * b;
+    let chroma = [[cbr, cbg, cbb], [crr, crg, crb]];
+    // How many luma samples a chroma sample stands for. Filters are [1 2 1] around the even
+    // positions, where Apple's decoder (and heifer's) puts the chroma samples.
+    let (sx, sy) = match format {
+        EncodeFormat::Ycbcr444 => (1, 1),
+        EncodeFormat::Ycbcr422 => (2, 1),
+        _ => (2, 2),
+    };
+    let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
+    let shift = match (sx, sy) {
+        (1, _) => 16,
+        (_, 1) => 18,
+        _ => 20,
+    };
+    let bit_depth = source.bit_depth;
+    let max = (1i64 << bit_depth) - 1;
+    let offset = (1i64 << (shift + bit_depth - 1)) + (1 << (shift - 1));
+
+    // The chroma of line `row`, unrounded, and its luma if asked for.
+    let convert = |row: usize, rgb: &mut [u16], luma: Option<&mut [u16]>, out: [&mut [i32]; 2]| {
+        let (r, gb) = rgb.split_at_mut(w);
+        let (g, b) = gb.split_at_mut(w);
+        split_line(
+            source,
+            origin,
+            row,
+            [&mut *r, &mut *g, &mut *b],
+            |[r, g, b, _]| [r, g, b],
+        );
+        let weigh = |[r, g, b]: [u16; 3], m: [i32; 3]| {
+            m[0] * i32::from(r) + m[1] * i32::from(g) + m[2] * i32::from(b)
+        };
+        if let Some(luma) = luma {
+            for (((y, &r), &g), &b) in luma.iter_mut().zip(&*r).zip(&*g).zip(&*b) {
+                *y = ((weigh([r, g, b], [yr, yg, yb]) + 32768) >> 16) as u16;
+            }
+        }
+        for (out, m) in out.into_iter().zip(chroma) {
+            for (((c, &r), &g), &b) in out.iter_mut().zip(&*r).zip(&*g).zip(&*b) {
+                *c = weigh([r, g, b], m);
+            }
         }
     };
-    let band = h.div_ceil(threads.max(1)).max(1);
-    let bands = y.chunks_mut(band * w).zip(
-        cb_full
-            .chunks_mut(band * w)
-            .zip(cr_full.chunks_mut(band * w)),
-    );
-    if threads <= 1 {
-        bands.enumerate().for_each(|(i, b)| rows(i * band, b));
+    // Lines of chroma from `first` on, and their luma.
+    let rows = |first: usize, luma: &mut [u16], planes: [&mut [u16]; 2]| {
+        let mut rgb = vec![0; 3 * w];
+        // The lines above, at and below each line of chroma, one more sample at both ends.
+        let mut lines = [(); 3].map(|()| [vec![0; w + 3], vec![0; w + 3]]);
+        let mut sums = vec![0i32; w + 3];
+        let [cb, cr] = planes;
+        let mut luma = luma.chunks_mut(w);
+        if sy == 2 && first > 0 {
+            let [a, b] = &mut lines[2];
+            convert(
+                2 * first - 1,
+                &mut rgb,
+                None,
+                [&mut a[1..=w], &mut b[1..=w]],
+            );
+        }
+        for (i, (cb, cr)) in cb.chunks_mut(cw).zip(cr.chunks_mut(cw)).enumerate() {
+            let row = (first + i) * sy;
+            lines.swap(0, 2);
+            let [a, b] = &mut lines[1];
+            convert(row, &mut rgb, luma.next(), [&mut a[1..=w], &mut b[1..=w]]);
+            if sy == 2 {
+                if row + 1 < h {
+                    let [a, b] = &mut lines[2];
+                    convert(
+                        row + 1,
+                        &mut rgb,
+                        luma.next(),
+                        [&mut a[1..=w], &mut b[1..=w]],
+                    );
+                } else {
+                    let (at, below) = lines.split_at_mut(2);
+                    below[0].clone_from(&at[1]);
+                }
+                if row == 0 {
+                    let (above, at) = lines.split_at_mut(1);
+                    above[0].clone_from(&at[0]);
+                }
+            }
+            for (k, out) in [cb, cr].into_iter().enumerate() {
+                let [above, at, below] = [0, 1, 2].map(|l| &lines[l][k][..]);
+                if sy == 2 {
+                    for (((s, &a), &b), &c) in sums.iter_mut().zip(above).zip(at).zip(below) {
+                        *s = a + 2 * b + c;
+                    }
+                } else {
+                    sums.copy_from_slice(at);
+                }
+                let round = |v: i64| ((v + offset) >> shift).clamp(0, max) as u16;
+                if sx == 2 {
+                    sums[0] = sums[1];
+                    sums[w + 1] = sums[w];
+                    let pairs = sums.chunks_exact(2).zip(sums[2..].chunks_exact(2));
+                    for (o, (a, b)) in out.iter_mut().zip(pairs) {
+                        *o = round(i64::from(a[0]) + 2 * i64::from(a[1]) + i64::from(b[0]));
+                    }
+                } else {
+                    for (o, &v) in out.iter_mut().zip(&sums[1..=w]) {
+                        *o = round(i64::from(v));
+                    }
+                }
+            }
+        }
+    };
+    let mut y = vec![0u16; w * h];
+    let (mut cb, mut cr) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
+    let band = ch.div_ceil(threads.max(1));
+    if band == ch {
+        rows(0, &mut y, [&mut cb, &mut cr]);
     } else {
         std::thread::scope(|scope| {
-            for (i, b) in bands.enumerate() {
+            let chroma = cb.chunks_mut(band * cw).zip(cr.chunks_mut(band * cw));
+            for (i, (luma, (cb, cr))) in y.chunks_mut(band * sy * w).zip(chroma).enumerate() {
                 let rows = &rows;
-                scope.spawn(move || rows(i * band, b));
+                scope.spawn(move || rows(i * band, luma, [cb, cr]));
             }
         });
     }
-    let (mid, max) = (1i64 << (bit_depth - 1), (1i64 << bit_depth) - 1);
-    // Output rows of `width` samples, each from `sample(row, column)`, in bands of rows.
-    let par_rows = |width: usize, height: usize, sample: &(dyn Fn(usize, usize) -> u16 + Sync)| {
-        let mut out = vec![0u16; width * height];
-        let band = height.div_ceil(threads.max(1)).max(1);
-        let fill = |row0: usize, part: &mut [u16]| {
-            for (i, v) in part.iter_mut().enumerate() {
-                *v = sample(row0 + i / width, i % width);
-            }
-        };
-        if threads <= 1 || width == 0 {
-            fill(0, &mut out);
-        } else {
-            std::thread::scope(|scope| {
-                for (i, part) in out.chunks_mut(band * width).enumerate() {
-                    let fill = &fill;
-                    scope.spawn(move || fill(i * band, part));
-                }
-            });
-        }
-        out
-    };
-    let (cb, cr) = if format == EncodeFormat::Ycbcr444 {
-        let full = |full: &[i32]| {
-            let n = 1i64 << 16;
-            par_rows(w, h, &|row, col| {
-                let v = i64::from(full[row * w + col]);
-                ((v + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
-            })
-        };
-        (full(&cb_full), full(&cr_full))
-    } else if format == EncodeFormat::Ycbcr422 {
-        // 4:2:2 with the chroma samples on the even columns: a [1 2 1] filter horizontally.
-        let cw = w.div_ceil(2);
-        let filtered = |full: &[i32]| {
-            par_rows(cw, h, &|row, cx| {
-                let x = 2 * cx;
-                let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                let sum: i64 = cols
-                    .into_iter()
-                    .zip([1i64, 2, 1])
-                    .map(|(c, wx)| wx * i64::from(full[row * w + c]))
-                    .sum();
-                let n = 4i64 << 16;
-                ((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
-            })
-        };
-        (filtered(&cb_full), filtered(&cr_full))
-    } else {
-        // 4:2:0 with the chroma samples on the even rows and columns, where Apple's decoder
-        // (and heifer's) puts them: a [1 2 1] filter in both directions around each of them.
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let filtered = |full: &[i32]| {
-            par_rows(cw, ch, &|cy, cx| {
-                let rows = [(2 * cy).saturating_sub(1), 2 * cy, (2 * cy + 1).min(h - 1)];
-                let x = 2 * cx;
-                let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                let mut sum = 0i64;
-                for (r, wy) in rows.into_iter().zip([1i64, 2, 1]) {
-                    for (c, wx) in cols.into_iter().zip([1i64, 2, 1]) {
-                        sum += wy * wx * i64::from(full[r * w + c]);
-                    }
-                }
-                let n = 16i64 << 16;
-                ((sum + n * mid + n / 2).div_euclid(n)).clamp(0, max) as u16
-            })
-        };
-        (filtered(&cb_full), filtered(&cr_full))
-    };
     (y, cb, cr)
 }
 
@@ -1861,4 +1887,52 @@ fn add_alpha_picture(
     bit_depth: u8,
 ) -> ItemId {
     writer.add_alpha(image, &picture_spec(picture, size, bit_depth))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chroma_is_the_weighted_mean_of_its_neighbours() {
+        for (w, h) in [(1, 1), (2, 3), (33, 7), (18, 16)] {
+            let pixel = |i: usize| [(i * 37 % 251) as u16, (i * 91 % 256) as u16, 255, 0];
+            let source = Source {
+                width: w as u32,
+                height: h as u32,
+                bit_depth: 8,
+                pixel,
+            };
+            for (format, sx, sy) in [
+                (EncodeFormat::Ycbcr444, 1, 1),
+                (EncodeFormat::Ycbcr422, 2, 1),
+                (EncodeFormat::Ycbcr420, 2, 2),
+            ] {
+                let planes = ycbcr_planes_with_matrix(&source, (0, 0), (w, h), format, 6, 1);
+                let threaded = ycbcr_planes_with_matrix(&source, (0, 0), (w, h), format, 6, 3);
+                assert_eq!(planes, threaded, "{w}x{h} {format:?}");
+                // The two or three positions around `at` along one direction, and their weights.
+                let around = |at: usize, step: usize, len: usize| match step {
+                    1 => vec![(at, 1.0)],
+                    _ => vec![
+                        ((2 * at).saturating_sub(1), 0.25),
+                        (2 * at, 0.5),
+                        ((2 * at + 1).min(len - 1), 0.25),
+                    ],
+                };
+                let cw = w.div_ceil(sx);
+                for (i, &cr) in planes.2.iter().enumerate() {
+                    let mut expected = 128.0;
+                    for (y, wy) in around(i / cw, sy, h) {
+                        for (x, wx) in around(i % cw, sx, w) {
+                            let [r, g, b, _] = pixel(y * w + x).map(f64::from);
+                            expected += wy * wx * (0.5 * r - 0.418_688 * g - 0.081_312 * b);
+                        }
+                    }
+                    let error = f64::from(cr) - expected.min(255.0);
+                    assert!(error.abs() < 0.51, "{w}x{h} {format:?} {i}: {error}");
+                }
+            }
+        }
+    }
 }
