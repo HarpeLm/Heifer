@@ -49,6 +49,7 @@ fn config<'a>(
         })
         .with_threads(options.threads())
         .with_sharp_yuv(options.sharp_yuv)
+        .with_near_lossless(options.near_lossless.min(100))
         .with_icc(metadata.icc_profile.as_deref())
         .with_exif(exif)
         .with_xmp(metadata.xmp.as_deref())
