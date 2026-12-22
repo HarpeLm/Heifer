@@ -116,7 +116,7 @@ impl Canvas {
     }
 
     /// The pixels of a row that change to show `source`, given the blocks to code again: where each
-    /// is, before and after.
+    /// is, and what it becomes.
     pub(super) fn changes<'s>(
         &'s self,
         source: &'s [u8],
