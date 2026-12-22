@@ -236,7 +236,7 @@ struct Search {
 impl Search {
     fn new(speed: SpeedPreset) -> Self {
         let effort = Effort {
-            luma: 1,
+            luma: 2,
             sub: 4,
             all_sub_modes: true,
             chroma: 2,
@@ -246,6 +246,7 @@ impl Search {
         match speed {
             SpeedPreset::Fast => Self {
                 effort: Effort {
+                    luma: 1,
                     sub: 1,
                     all_sub_modes: false,
                     chroma: 1,
@@ -270,7 +271,6 @@ impl Search {
             },
             SpeedPreset::Slow => Self {
                 effort: Effort {
-                    luma: 2,
                     sub: 5,
                     chroma: 3,
                     quantizers: Quantizers::Two,
@@ -308,6 +308,8 @@ pub(crate) fn quantizer_step(quality: f32) -> f32 {
 
 /// Cost of a bit for each squared quantizer step, in squared error of the coefficients.
 const LAMBDA: f32 = 0.065;
+/// The same for text and line art: what a dropped coefficient leaves shows on the flat areas around.
+const HARD_LAMBDA: f32 = 0.04;
 
 /// Weight of the chroma error against that of luma. More than one: a chroma sample covers four
 /// pixels, and changes all of red, green and blue.
@@ -355,13 +357,14 @@ impl Plan {
             segment_map.fill(Planned::default());
             indices = [index(mean); 4];
         }
+        let bit = LAMBDA + (HARD_LAMBDA - LAMBDA) * weights.hard;
         let lambda_map = targets
             .iter()
             .zip(&weights.error)
             .map(|(t, w)| {
                 let square = (2.0 * t).exp2();
                 // Bits are worth less still where alpha hides more than the steps can follow.
-                LAMBDA * step * step * square / (w * square).clamp(1e-3, 1.0)
+                bit * step * step * square / (w * square).clamp(1e-3, 1.0)
             })
             .collect();
 
