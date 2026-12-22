@@ -15,6 +15,7 @@
 
 - **CLI**: `--frames out.webp` writes one animated file, like `.gif` and `.apng`, instead of numbered images. `.webp` output stays lossless by default, with smaller files that take longer to write: 4.8 MB in 1.1 s instead of 7.4 MB in 0.10 s on one 12 MP image. `--speed fast` is quicker. `.tif` output is compressed with LZW, and floating-point `.tif` input becomes 16-bit integers, limited to the range from black to white.
 - **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
+- **HEIC encoding (`heifer`)**: images of up to 2 megapixels and 2048 pixels a side are coded as one picture instead of 1024×1024 tiles, and larger ones as tiles that share the image evenly. HEIC images of less than 4 megapixels no longer get a thumbnail, for which `decode_thumbnail` now returns `None`: `decode_preview` reads a small version of any image. A 1200×1024 photo takes 8% fewer bytes at quality 68, 19% fewer at quality 45. AVIF files do not change.
 - **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
 
 **Performance**
