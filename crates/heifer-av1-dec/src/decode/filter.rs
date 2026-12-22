@@ -3307,14 +3307,14 @@ impl<'a, S: Sample> Source<'a, S> {
     }
 
     /// Samples `x - pad .. x + w + pad` of row `y`, the columns clamped to the plane.
-    fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i32>) {
+    fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i16>) {
         let row = self.row(y as isize - pad as isize, b.h);
         out.clear();
         if b.x >= pad && b.x + b.w + pad <= row.len() {
-            out.extend(row[b.x - pad..b.x + b.w + pad].iter().map(|&v| v.to_i32()));
+            out.extend(row[b.x - pad..b.x + b.w + pad].iter().map(|&v| v.to_i16()));
         } else {
             let x = |i: usize| (b.x + i).saturating_sub(pad).min(row.len() - 1);
-            out.extend((0..b.w + 2 * pad).map(|i| row[x(i)].to_i32()));
+            out.extend((0..b.w + 2 * pad).map(|i| row[x(i)].to_i16()));
         }
     }
 }
@@ -3329,9 +3329,13 @@ struct Region {
 /// Buffers of the restoration filters, kept from one region to the next.
 #[derive(Default)]
 struct LrScratch {
-    row: Vec<i32>,
-    /// Horizontally filtered rows (Wiener), or the output of each box filter pass.
+    /// Source samples of a row.
+    row: Vec<i16>,
+    /// Horizontally filtered rows of the Wiener filter.
+    inter: Vec<i16>,
+    /// The output of each box filter pass, and a row of their sums.
     filtered: [Vec<i32>; 2],
+    sums: Vec<i32>,
     /// Integral images of the samples and of their squares.
     images: [Vec<u32>; 2],
     /// A and B of the box filter.
@@ -3349,46 +3353,53 @@ fn wiener<S: Sample>(
 ) {
     // The rounding variables with isCompound equal to 0.
     let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
-    let coefficients = |c: [i32; 3]| {
-        let mut f = [0; 7];
-        f[3] = 128;
-        for i in 0..3 {
-            f[i] = c[i];
-            f[6 - i] = c[i];
-            f[3] -= 2 * c[i];
-        }
-        f
-    };
+    let coefficients = |c: [i32; 3]| [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2])];
     let (vfilter, hfilter) = (coefficients(unit.wiener[0]), coefficients(unit.wiener[1]));
+    // Less `MIDDLE`, the sum of two values between the passes has 16 bits.
+    const MIDDLE: i32 = 1 << 13;
     let offset = 1 << (bit_depth + FILTER_BITS - round0 - 1);
     let limit = (1 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
-    let LrScratch { row, filtered, .. } = scratch;
-    let inter = &mut filtered[0];
+    let (low, high) = ((-offset - MIDDLE) as i16, (limit - offset - MIDDLE) as i16);
+    let round = (1 << (round0 - 1)) - (MIDDLE << round0);
+    let LrScratch { row, inter, .. } = scratch;
     inter.resize((b.h + 6) * b.w, 0);
     for (r, out) in inter.chunks_exact_mut(b.w).enumerate() {
         src.padded(r, b, 3, row);
         convolve(std::array::from_fn(|t| &row[t..]), &hfilter, out, |s| {
-            round2(s, round0).clamp(-offset, limit - offset)
+            // At most 28 000 before `MIDDLE`, at least -12 000.
+            (((s + round) >> round0) as i16).max(low).min(high)
         });
     }
-    let max = (1 << bit_depth) - 1;
+    let max = ((1 << bit_depth) - 1) as i16;
+    let round = (1 << (round1 - 1)) + (MIDDLE << FILTER_BITS);
     for (r, out) in out.chunks_mut(stride).take(b.h).enumerate() {
         convolve(
             std::array::from_fn(|t| &inter[(r + t) * b.w..]),
             &vfilter,
             &mut out[..b.w],
-            |s| S::from_i32(round2(s, round1).clamp(0, max)),
+            |s| S::from_i16((((s + round) >> round1) as i16).max(0).min(max)),
         );
     }
 }
 
-/// Applies the symmetric filter `f`, its taps reading from one slice each.
+/// Applies the symmetric filter whose first 4 taps are `f`, each reading from one slice.
 #[inline(always)]
-fn convolve<T>(taps: [&[i32]; 7], f: &[i32; 7], out: &mut [T], round: impl Fn(i32) -> T) {
+fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
     let [a, b, c, d, e, g, h] = taps.map(|t| &t[..out.len()]);
-    for (i, out) in out.iter_mut().enumerate() {
-        *out =
-            round(f[0] * (a[i] + h[i]) + f[1] * (b[i] + g[i]) + f[2] * (c[i] + e[i]) + f[3] * d[i]);
+    let f = f.map(|f| f as i16);
+    let mul = |v: i16, f: i16| i32::from(v) * i32::from(f);
+    let inner = |i: usize| {
+        mul(b[i].wrapping_add(g[i]), f[1]) + mul(c[i].wrapping_add(e[i]), f[2]) + mul(d[i], f[3])
+    };
+    // Chroma never has the outer taps.
+    if f[0] == 0 {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = round(inner(i));
+        }
+    } else {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = round(mul(a[i].wrapping_add(h[i]), f[0]) + inner(i));
+        }
     }
 }
 
@@ -3411,8 +3422,10 @@ fn self_guided<S: Sample>(
     let LrScratch {
         row,
         filtered,
+        sums,
         images,
         ab,
+        ..
     } = scratch;
     for image in &mut *images {
         image.clear();
@@ -3443,19 +3456,23 @@ fn self_guided<S: Sample>(
         (w2, used[1].then_some(&f1[..])),
     ];
     let max = (1 << bit_depth) - 1;
-    row.resize(b.w, 0);
+    sums.resize(b.w, 0);
     for (i, out) in out.chunks_mut(stride).take(b.h).enumerate() {
         let src_row = &src.cdef[i * src.stride + b.x..][..b.w];
-        for (v, &sample) in row.iter_mut().zip(src_row) {
+        for (v, &sample) in sums.iter_mut().zip(src_row) {
             *v = sample.to_i32() << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
         }
         for (weight, filtered) in &passes {
             let Some(filtered) = filtered else { continue };
-            for ((v, &sample), f) in row.iter_mut().zip(src_row).zip(&filtered[i * b.w..][..b.w]) {
+            for ((v, &sample), f) in sums
+                .iter_mut()
+                .zip(src_row)
+                .zip(&filtered[i * b.w..][..b.w])
+            {
                 *v += weight * (f - (sample.to_i32() << SGRPROJ_RST_BITS));
             }
         }
-        for (out, &v) in out[..b.w].iter_mut().zip(&*row) {
+        for (out, &v) in out[..b.w].iter_mut().zip(&*sums) {
             *out = S::from_i32(round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS).clamp(0, max));
         }
     }
