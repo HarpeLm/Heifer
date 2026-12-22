@@ -68,6 +68,15 @@ fn adjust<const CHROMA: bool>(
             if row >= height {
                 break;
             }
+            source[..width * 4].copy_from_slice(&rgba[row * width * 4..][..width * 4]);
+            let last = [0, 1, 2, 3].map(|c| source[width * 4 - 4 + c]);
+            for px in source[width * 4..].as_chunks_mut::<4>().0 {
+                *px = last;
+            }
+
+            if !CHROMA && !source.as_chunks().0.iter().any(may_be_cut) {
+                continue;
+            }
             // Even rows are closer to the chroma row above theirs, odd ones to the one below.
             let near = row / 2;
             let far = if row % 2 == 0 {
@@ -79,12 +88,6 @@ fn adjust<const CHROMA: bool>(
                 let line = |row: usize| &plane[row * half..][..chroma_width];
                 upsample(line(near), line(far), shown);
             }
-            source[..width * 4].copy_from_slice(&rgba[row * width * 4..][..width * 4]);
-            let last = [0, 1, 2, 3].map(|c| source[width * 4 - 4 + c]);
-            for px in source[width * 4..].as_chunks_mut::<4>().0 {
-                *px = last;
-            }
-
             let (y, _) = y.as_chunks_mut::<LANES>();
             let (source, _) = source.as_chunks::<{ LANES * 4 }>();
             let [u, v] = shown.each_ref().map(|s| s.as_chunks::<LANES>().0);
@@ -145,6 +148,20 @@ fn adjust<const CHROMA: bool>(
     }
 }
 
+/// Whether some red, green or blue is close to the ends of its range, with a margin for what the
+/// interpolation of the chroma changes.
+#[inline(always)]
+fn may_be_cut(pixels: &[u8; LANES * 4]) -> bool {
+    const MARGIN: u8 = 32;
+    let mut close = 0;
+    for px in pixels.as_chunks::<4>().0 {
+        for &v in &px[..3] {
+            close |= u8::from(v < MARGIN) | u8::from(v > 255 - MARGIN);
+        }
+    }
+    close != 0
+}
+
 /// Doubles a chroma row as decoders do: each sample is 9/16 of the nearest one, 3/16 of the next
 /// ones across and down, and 1/16 of the diagonal one. The last one is repeated to the end of `out`.
 fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
@@ -181,22 +198,36 @@ fn differences<const CHROMA: bool>(
     // the rest.
     let cut = |v: u16| (v.saturating_sub(20) >> 4).min(4 * 255) as i16;
     let mut out = [[0; LANES]; 3];
-    let [red, green, blue] = &mut out;
+    for (c, out) in out.iter_mut().enumerate() {
+        for (d, px) in out.iter_mut().zip(source.as_chunks::<4>().0) {
+            *d = 4 * i16::from(px[c]);
+        }
+    }
+    let mut shown = [[0; LANES]; 3];
+    let [red, green, blue] = &mut shown;
     for i in 0..LANES {
         let luma = scale(y[i], 19077);
-        let r = cut((luma + scale(v[i], 26149)).saturating_sub(14234));
-        let g = cut((luma + 8708).saturating_sub(scale(u[i], 6419) + scale(v[i], 13320)));
-        let b = cut((luma + scale(u[i], 33050)).saturating_sub(17685));
-        let source = |c: usize| 4 * i16::from(source[i * 4 + c]);
-        (red[i], green[i], blue[i]) = (source(0) - r, source(1) - g, source(2) - b);
+        red[i] = cut((luma + scale(v[i], 26149)).saturating_sub(14234));
+        green[i] = cut((luma + 8708).saturating_sub(scale(u[i], 6419) + scale(v[i], 13320)));
+        blue[i] = cut((luma + scale(u[i], 33050)).saturating_sub(17685));
+    }
+    for (out, shown) in out.iter_mut().zip(&shown) {
+        for (d, shown) in out.iter_mut().zip(shown) {
+            *d -= shown;
+        }
+    }
+    let mut change: Lanes = [0; LANES];
+    for i in 0..LANES {
         // A component that is cut does not follow luma: the others must change more. Over 8.
-        let is_cut = |v: i16| v == 0 || v == 4 * 255;
-        let others = 8 + if is_cut(r) { 4 } else { 0 } + if is_cut(b) { 1 } else { 0 };
-        let gain = if is_cut(g) { 16 } else { others };
-        let sum = red[i] * weights[0] + green[i] * weights[1] + blue[i] * weights[2];
-        let change = (((sum + 8) >> 4) * gain + 32) >> 6;
-        let change = if CHROMA || gain > 8 { change } else { 0 };
-        y[i] = (i16::from(y[i]) + change).clamp(0, 255) as u8;
+        let when_cut = |v: i16, more: i16| if v == 0 || v == 4 * 255 { more } else { 0 };
+        let others = 8 + when_cut(shown[0][i], 4) + when_cut(shown[2][i], 1);
+        let gain = others.max(when_cut(shown[1][i], 16));
+        let sum = out[0][i] * weights[0] + out[1][i] * weights[1] + out[2][i] * weights[2];
+        let all = (((sum + 8) >> 4) * gain + 32) >> 6;
+        change[i] = if CHROMA || gain > 8 { all } else { 0 };
+    }
+    for (y, change) in y.iter_mut().zip(change) {
+        *y = (i16::from(*y) + change).clamp(0, 255) as u8;
     }
     out
 }
