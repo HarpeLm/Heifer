@@ -18,8 +18,8 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
     DecodeControl, Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample,
-    check_size, decode_item_controlled, decode_plain_tile, fusable_grid_transforms,
-    is_plain_coded_image, item_info, to_srgb_with_options, webp,
+    check_size, coded_item_depth, decode_item_controlled, decode_plain_tile,
+    fusable_grid_transforms, is_plain_coded_image, item_info, to_srgb_with_options, webp,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -327,8 +327,11 @@ fn try_decode_grid_preview(
 
     // Require plain HEVC tiles with known `ispe` and `hvcC` so we can validate per-tile limits
     // and decode each tile cleanly without recursion.
-    let (Some((tw, th)), Some(hvcc)) = (file.image_size(tiles[0])?, file.hevc_config(tiles[0])?)
-    else {
+    let (Some((tw, th)), Some(_), Some(bit_depth)) = (
+        file.image_size(tiles[0])?,
+        file.hevc_config(tiles[0])?,
+        coded_item_depth(file, tiles[0])?,
+    ) else {
         return Ok(None);
     };
     if tw == 0 || th == 0 {
@@ -353,7 +356,7 @@ fn try_decode_grid_preview(
     }
     let (dst_w, dst_h) = fit_dimensions(out_w, out_h, dst_w, dst_h);
 
-    let bit_depth = u8::depth(hvcc.bit_depth_luma.max(hvcc.bit_depth_chroma));
+    let bit_depth = u8::depth(bit_depth);
     let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
 
     struct TileWork {
