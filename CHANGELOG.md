@@ -5,8 +5,8 @@
 **Added**
 
 - **WebP decoding (`heifer-webp-dec`, `heifer` feature `webp`, off by default)**: lossy, lossless, alpha and animation, with the exact pixels of `dwebp` 1.6. The functions that take a whole file read WebP too; those about what only HEIF has (regions, thumbnails, auxiliary images, gain maps, HDR, lossless metadata edits) return `Error::Unsupported`. The EXIF orientation is not applied: read it with `Exif::orientation`. New `FileKind::WebP`, `Error::WebP` and `SequenceInfo::loop_count`.
-- **WebP encoding (`heifer-webp-enc`, `heifer` feature `webp-encoder`, off by default)**: `EncodeCodec::WebP` writes lossy files, lossless ones with `EncodeFormat::Lossless`, and animations with `encode_sequence`, with alpha, ICC, EXIF and XMP, on the four speed presets. New `encode_sequence_with_metadata`, `EncodeOptions::loop_count` and `Error::WebPEncode`.
-- **CLI**: `.webp` files are read and written by heifer, animations included, and folders include their `.webp` files. `-q` makes `.webp` output lossy.
+- **WebP encoding (`heifer-webp-enc`, `heifer` feature `webp-encoder`, off by default)**: `EncodeCodec::WebP` writes lossy files, lossless ones with `EncodeFormat::Lossless`, and animations with `encode_sequence`, with alpha, ICC, EXIF and XMP, on the four speed presets. New `encode_sequence_with_metadata`, `EncodeOptions::loop_count` and `Error::WebPEncode`. `EncodeOptions::sharp_yuv` and `EncodeOptions::near_lossless` do what `cwebp -sharp_yuv` and `-near_lossless` do.
+- **CLI**: `.webp` files are read and written by heifer, animations included, and folders include their `.webp` files. `-q` makes `.webp` output lossy. New `--sharp-yuv` and `--near-lossless`.
 - **Fuzzing and benchmarks**: `webp` and `webp_encode` fuzz targets, and WebP against libwebp in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 **Changed**
