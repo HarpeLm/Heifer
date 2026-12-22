@@ -30,6 +30,8 @@ pub(super) struct Coding {
     /// Tile size and effort of the groups of prefix codes; none for the images of the transforms,
     /// where the format has a single group.
     pub groups: Option<((u32, u32), Effort)>,
+    /// Bits of an optimal parse over which another one is not worth it.
+    pub limit: f32,
 }
 
 /// An image ready to be written.
@@ -37,6 +39,8 @@ pub(super) struct Parsed {
     tokens: Vec<Token>,
     pub groups: Groups,
     counts: Vec<Vec<u32>>,
+    /// Whether it went over [`Coding::limit`]: how it is written then matters little.
+    beaten: bool,
 }
 
 /// Parses an image and groups its tiles.
@@ -59,6 +63,7 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         None => group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout)),
     };
     let mut before = f32::MAX;
+    let mut beaten = false;
     let mut links = Links::default();
     for pass in 0..coding.passes {
         if pass == 0 {
@@ -73,8 +78,9 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         if bits < before {
             (tokens, clustering) = (new, groups);
         }
+        beaten = bits.min(before) > coding.limit;
         // Later passes gain less.
-        if bits > before * (1.0 - MIN_GAIN) {
+        if beaten || bits > before * (1.0 - MIN_GAIN) {
             break;
         }
         before = bits;
@@ -84,6 +90,7 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         tokens,
         groups,
         counts,
+        beaten,
     }
 }
 
@@ -311,6 +318,7 @@ pub(super) fn write(w: &mut BitWriter, px: &[u32], width: usize, parsed: &Parsed
         tokens,
         groups,
         counts,
+        beaten,
     } = parsed;
     let layout = groups.layout;
     w.put(u32::from(layout.cache_bits > 0), 1);
@@ -332,7 +340,7 @@ pub(super) fn write(w: &mut BitWriter, px: &[u32], width: usize, parsed: &Parsed
     }
     let codes: Vec<[Code; 5]> = counts
         .iter()
-        .map(|c| layout.alphabets().map(|r| write_code(w, &c[r])))
+        .map(|c| layout.alphabets().map(|r| write_code(w, &c[r], !beaten)))
         .collect();
     let mut place = Place::default();
     for &token in tokens {
@@ -374,8 +382,10 @@ pub(super) fn write_small(w: &mut BitWriter, px: &[u32], width: usize) {
             depth: 16,
             long_depth: 4,
             nice: 256,
+            goes_on: lz77::MAX_LENGTH,
         },
         groups: None,
+        limit: f32::INFINITY,
     };
     write(w, px, width, &parse(px, width, &coding, 1), false);
 }
