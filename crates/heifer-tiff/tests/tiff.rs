@@ -748,20 +748,20 @@ fn malformed_headers_and_ifds_are_errors() {
 
 #[test]
 fn unsupported_tags_and_limits() {
-    // Unsupported compression (Zstandard).
+    // Unsupported compression (JBIG).
     let mut entries = base_entries(1, 1, &[8], 1, 1);
-    entries.push(Entry::short(259, &[50000]));
+    entries.push(Entry::short(259, &[34661]));
     let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
     assert_eq!(
         decode(&tiff).err(),
-        Some(Error::UnsupportedCompression(50000))
+        Some(Error::UnsupportedCompression(34661))
     );
 
     // Unsupported photometric interpretation, bit depth, sample format and planar config.
-    let mut entries = base_entries(1, 1, &[8], 8, 1);
+    let mut entries = base_entries(1, 1, &[8], 10, 1);
     entries.push(Entry::short(259, &[1]));
     let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
-    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedPhotometric(8)));
+    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedPhotometric(10)));
 
     let mut entries = base_entries(1, 1, &[20], 1, 1);
     entries.push(Entry::short(259, &[1]));
@@ -778,9 +778,9 @@ fn unsupported_tags_and_limits() {
     );
 
     let mut entries = base_entries(1, 1, &[8], 1, 1);
-    entries.push(Entry::short(339, &[2]));
+    entries.push(Entry::short(339, &[5]));
     let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
-    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedSampleFormat(2)));
+    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedSampleFormat(5)));
 
     let mut entries = base_entries(1, 1, &[8], 1, 1);
     entries.push(Entry::short(284, &[3]));
@@ -923,19 +923,15 @@ fn corrupt_offsets_compression_and_cycles() {
 
 // --- Samples, metadata and the other codings ----------------------------------------------
 
-fn samples(width: u32, height: u32, channels: u8, bits: u8) -> Samples {
+fn samples(width: u32, height: u32, channels: u16, bits: u8) -> Samples {
     let count = width * height * u32::from(channels);
     let values = (0..count).map(|index| index.wrapping_mul(index).wrapping_mul(2654435) >> 9);
-    Samples {
-        width,
-        height,
-        channels,
-        data: match bits {
-            8 => SampleData::U8(values.map(|value| value as u8).collect()),
-            16 => SampleData::U16(values.map(|value| value as u16).collect()),
-            _ => SampleData::F32(values.map(|value| value as f32 / 1e6 - 1.5).collect()),
-        },
-    }
+    let data = match bits {
+        8 => SampleData::U8(values.map(|value| value as u8).collect()),
+        16 => SampleData::U16(values.map(|value| value as u16).collect()),
+        _ => SampleData::F32(values.map(|value| value as f32 / 1e6 - 1.5).collect()),
+    };
+    Samples::new(width, height, channels, data)
 }
 
 #[test]
@@ -983,17 +979,26 @@ fn samples_round_trip_whatever_the_number_of_threads() {
 #[test]
 fn encode_samples_rejects_what_does_not_fit() {
     let options = EncodeOptions::default();
-    let mut image = samples(2, 2, 3, 8);
-    image.channels = 5;
-    assert_eq!(
-        encode_samples(&image, &options),
-        Err(Error::UnsupportedSamplesPerPixel(5))
-    );
-    image.channels = 4;
-    assert!(matches!(
-        encode_samples(&image, &options),
-        Err(Error::InvalidImage(_))
-    ));
+    let image = samples(2, 2, 3, 8);
+    for (channels, colours, alpha) in [
+        (4, 3, None),
+        (0, 1, None),
+        (3, 2, None),
+        (2, 3, None),
+        (3, 1, Some(0)),
+        (3, 1, Some(3)),
+    ] {
+        let wrong = Samples {
+            channels,
+            colours,
+            alpha,
+            ..image.clone()
+        };
+        assert!(matches!(
+            encode_samples(&wrong, &options),
+            Err(Error::InvalidImage(_))
+        ));
+    }
 }
 
 #[test]
@@ -1072,41 +1077,72 @@ fn fill_order_two_applies_to_compressed_data() {
 }
 
 #[test]
-fn deep_integers_keep_their_high_bits_and_floats_their_values() {
-    let image = |bits, format, block: Vec<u8>, endian| {
-        let mut entries = base_entries(2, 1, &[bits], 1, 1);
-        entries.push(Entry::short(339, &[format]));
-        decode_samples(&build_tiff(
-            endian,
-            false,
-            &[block],
-            entries,
-            Some((273, 279)),
-        ))
-        .unwrap()
-    };
-    let integers = SampleData::U16(vec![0x1234, 0xFEDC]);
-    let big = |size: usize| {
-        let mut block = vec![0; 2 * size];
-        block[..2].copy_from_slice(&[0x12, 0x34]);
-        block[size..size + 2].copy_from_slice(&[0xFE, 0xDC]);
-        block
-    };
-    for size in [2usize, 3, 4, 8] {
-        let bits = 8 * size as u16;
-        assert_eq!(image(bits, 1, big(size), Endian::Big).data, integers);
-        let mut little = big(size);
-        for sample in little.chunks_mut(size) {
-            sample.reverse();
-        }
-        assert_eq!(image(bits, 1, little, Endian::Little).data, integers);
+fn samples_of_every_type_keep_their_values() {
+    // Extreme values, whose predictor differences wrap around.
+    macro_rules! check {
+        ($($kind:ident $type:ty),+) => {
+            $(
+                let values = (0..7 * 5 * 6).map(|index| match index % 4 {
+                    0 => <$type>::MIN,
+                    1 => <$type>::MAX,
+                    _ => (index * 37 % 127) as $type,
+                });
+                let mut image =
+                    Samples::new(7, 5, 6, SampleData::$kind(values.collect()));
+                for alpha in [None, Some(3)] {
+                    image.alpha = alpha;
+                    for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+                        for compression in [Compression::None, Compression::Deflate] {
+                            let mut options = EncodeOptions::default();
+                            options.byte_order = byte_order;
+                            options.compression = compression;
+                            let file = encode_samples(&image, &options).unwrap();
+                            assert_eq!(decode_samples(&file).as_ref(), Ok(&image));
+                            assert_eq!(decode(&file).unwrap().has_alpha, alpha.is_some());
+                        }
+                    }
+                }
+            )+
+        };
     }
+    check!(
+        U8 u8, U16 u16, U32 u32, U64 u64, I8 i8, I16 i16, I32 i32, I64 i64, F32 f32, F64 f64
+    );
+}
 
-    let floats = SampleData::F32(vec![-0.5, 3.0]);
+#[test]
+fn stored_samples_become_the_nearest_type() {
+    let image = |bits, format, photometric, block: Vec<u8>, endian| {
+        let mut entries = base_entries(2, 1, &[bits], photometric, 1);
+        entries.push(Entry::short(339, &[format]));
+        build_tiff(endian, false, &[block], entries, Some((273, 279)))
+    };
+    let data = |file: Vec<u8>| decode_samples(&file).unwrap().data;
+    let gray = |file: Vec<u8>| {
+        let pixels = decode(&file).unwrap().data;
+        [pixels[0], pixels[4]]
+    };
+    // 24 bits span the range of 32.
+    let block = vec![0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF];
+    let file = image(24, 1, 1, block, Endian::Big);
+    assert_eq!(gray(file.clone()), [0x1234, 0xFFFF]);
+    assert_eq!(data(file), SampleData::U32(vec![0x1234_5612, u32::MAX]));
+
+    // Black is the lowest signed value, or the highest one.
+    let block = vec![0x00, 0x80, 0xFF, 0x7F];
+    let file = image(16, 2, 1, block.clone(), Endian::Little);
+    assert!(read_info(&file).unwrap().is_signed);
+    assert_eq!(gray(file.clone()), [0, 65535]);
+    assert_eq!(data(file), SampleData::I16(vec![i16::MIN, i16::MAX]));
+    let file = image(16, 2, 0, block, Endian::Little);
+    assert_eq!(gray(file.clone()), [65535, 0]);
+    assert_eq!(data(file), SampleData::I16(vec![i16::MAX, i16::MIN]));
+
     let half = vec![0xB8, 0x00, 0x42, 0x00];
-    assert_eq!(image(16, 3, half, Endian::Big).data, floats);
-    let double = [(-0.5f64).to_le_bytes(), 3.0f64.to_le_bytes()].concat();
-    assert_eq!(image(64, 3, double, Endian::Little).data, floats);
+    assert_eq!(
+        data(image(16, 3, 1, half, Endian::Big)),
+        SampleData::F32(vec![-0.5, 3.0])
+    );
 
     // Integer images have the usual range only.
     let mut entries = base_entries(3, 1, &[32], 1, 1);
@@ -1187,6 +1223,196 @@ fn jpeg_files_have_the_pixels_of_libtiff() {
     }
 }
 
+/// L*a*b* to sRGB, with values from the ICC colour management of Pillow.
+#[test]
+fn lab_colours() {
+    let rgb = |photometric, bits, block: Vec<u8>| {
+        let entries = base_entries(4, 1, &[bits; 3], photometric, 3);
+        let file = build_tiff(Endian::Big, false, &[block], entries, Some((273, 279)));
+        decode_rgba8(&file).unwrap().data
+    };
+    // White, black, a red and a blue.
+    let lab = [[255, 0, 0], [0, 0, 0], [138, 80, 67], [82, 68, -112i32]];
+    let expected = [
+        [254, 255, 254, 255],
+        [1, 0, 1, 255],
+        [251, 9, 11, 255],
+        [32, 14, 255, 255],
+    ];
+    let near = |pixels: Vec<u8>| {
+        for (pixel, expected) in pixels.chunks(4).zip(expected) {
+            for (value, expected) in pixel.iter().zip(expected) {
+                assert!(value.abs_diff(expected) <= 2, "{pixels:?}");
+            }
+        }
+    };
+    let eight = |offset: i32| {
+        let bytes = lab.map(|[l, a, b]| [l as u8, (a + offset) as u8, (b + offset) as u8]);
+        bytes.concat()
+    };
+    near(rgb(8, 8, eight(0)));
+    near(rgb(9, 8, eight(128)));
+    let sixteen = |white: i32, offset: i32| {
+        let values = lab.map(|[l, a, b]| {
+            [l * white / 255, (a + offset) * 256, (b + offset) * 256]
+                .map(|value| (value as u16).to_be_bytes())
+                .concat()
+        });
+        values.concat()
+    };
+    near(rgb(8, 16, sixteen(65535, 0)));
+    near(rgb(9, 16, sixteen(65280, 128)));
+}
+
+/// Files written by libzstd, liblzma and libwebp from `gradient`.
+#[test]
+fn modern_compressions() {
+    let expected = gradient(90, 70, false);
+    for (file, compression) in [
+        (&include_bytes!("data/zstd.tif")[..], Compression::Zstd),
+        (include_bytes!("data/lzma.tif"), Compression::Lzma),
+        (include_bytes!("data/webp.tif"), Compression::WebP),
+    ] {
+        assert_eq!(read_info(file).unwrap().compression, compression);
+        assert_eq!(decode_rgba8(file).as_ref(), Ok(&expected));
+        for length in 0..file.len() {
+            let _ = decode_samples(&file[..length]);
+        }
+    }
+}
+
+const BASELINE_JPEG: &[u8] = include_bytes!("data/baseline.jpg");
+const JPEG_SIZE: (u32, u32) = (45, 37);
+
+fn jpeg_file(jpeg: &[u8], compression: u16, tags: (u16, u16)) -> Vec<u8> {
+    let mut entries = base_entries(JPEG_SIZE.0, JPEG_SIZE.1, &[8; 3], 6, 3);
+    entries.push(Entry::short(259, &[compression]));
+    build_tiff(Endian::Big, false, &[jpeg.to_vec()], entries, Some(tags))
+}
+
+/// `jpegtran` made the progressive file from the coefficients of the other one.
+#[test]
+fn progressive_jpeg_has_the_pixels_of_the_baseline_one() {
+    let baseline = decode_rgba8(&jpeg_file(BASELINE_JPEG, 7, (273, 279))).unwrap();
+    // Close to the source, too.
+    let source = gradient(JPEG_SIZE.0, JPEG_SIZE.1, false);
+    let pairs = baseline.data.iter().zip(&source.data);
+    let difference: u32 = pairs.map(|(&a, &b)| u32::from(a.abs_diff(b))).sum();
+    assert!(difference < 45 * baseline.data.len() as u32);
+
+    let progressive = include_bytes!("data/progressive.jpg");
+    let file = jpeg_file(progressive, 7, (273, 279));
+    assert_eq!(decode_rgba8(&file).as_ref(), Ok(&baseline));
+    for length in 0..progressive.len() {
+        let _ = decode_rgba8(&jpeg_file(&progressive[..length], 7, (273, 279)));
+    }
+}
+
+#[test]
+fn old_jpeg_as_a_stream_or_in_pieces() {
+    let baseline = decode_rgba8(&jpeg_file(BASELINE_JPEG, 7, (273, 279))).unwrap();
+    // The stream is where JPEGInterchangeFormat says.
+    let stream = jpeg_file(BASELINE_JPEG, 6, (513, 514));
+    assert_eq!(decode_rgba8(&stream).as_ref(), Ok(&baseline));
+
+    // Tags give the place of each table, and of the coefficients.
+    let (mut quantization, mut dc, mut ac) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = 2;
+    let coefficients = loop {
+        let length = usize::from(BASELINE_JPEG[at + 2]) << 8 | usize::from(BASELINE_JPEG[at + 3]);
+        let content = 8 + at as u32 + 5;
+        match (BASELINE_JPEG[at + 1], BASELINE_JPEG[at + 4] >> 4) {
+            (0xDB, _) => quantization.push(content),
+            (0xC4, 0) => dc.push(content),
+            (0xC4, _) => ac.push(content),
+            (0xDA, _) => break at + 2 + length,
+            _ => {}
+        }
+        at += 2 + length;
+    };
+    let mut entries = base_entries(JPEG_SIZE.0, JPEG_SIZE.1, &[8; 3], 6, 3);
+    entries.push(Entry::short(259, &[6]));
+    entries.push(Entry::short(512, &[1]));
+    entries.push(Entry::short(530, &[2, 2]));
+    entries.push(Entry::long(273, &[8 + coefficients as u32]));
+    entries.push(Entry::long(
+        279,
+        &[(BASELINE_JPEG.len() - coefficients) as u32],
+    ));
+    for (tag, tables) in [(519, quantization), (520, dc), (521, ac)] {
+        // Cb and Cr share theirs.
+        assert_eq!(tables.len(), 2);
+        entries.push(Entry::long(tag, &[tables[0], tables[1], tables[1]]));
+    }
+    let pieces = build_tiff(
+        Endian::Little,
+        false,
+        &[BASELINE_JPEG.to_vec()],
+        entries,
+        None,
+    );
+    assert_eq!(decode_rgba8(&pieces).as_ref(), Ok(&baseline));
+}
+
+#[test]
+fn files_with_unusual_tags() {
+    // Tiles whose offsets are under the tags of strips.
+    let mut entries = base_entries(3, 2, &[8], 1, 1);
+    entries.push(Entry::long(322, &[2]));
+    entries.push(Entry::long(323, &[2]));
+    let tiles = [vec![1, 2, 4, 5], vec![3, 0, 6, 0]];
+    let file = build_tiff(Endian::Little, false, &tiles, entries, Some((273, 279)));
+    let expected = SampleData::U8(vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(decode_samples(&file).unwrap().data, expected);
+
+    // No StripByteCounts: the sizes are under a private tag.
+    let mut entries = base_entries(3, 2, &[8], 1, 1);
+    entries.push(Entry::long(278, &[1]));
+    let strips = [vec![1, 2, 3], vec![4, 5, 6]];
+    let file = build_tiff(Endian::Little, false, &strips, entries, Some((273, 40000)));
+    assert_eq!(decode_samples(&file).unwrap().data, expected);
+
+    // A palette for 16-bit samples.
+    let mut map = vec![0; 3 * 65536];
+    (map[40000], map[65536 + 40000], map[2 * 65536 + 40000]) = (0x1100, 0x2200, 0x3300);
+    let mut entries = base_entries(1, 1, &[16], 3, 1);
+    entries.push(Entry::short(320, &map));
+    let sample = 40000u16.to_le_bytes().to_vec();
+    let file = build_tiff(Endian::Little, false, &[sample], entries, Some((273, 279)));
+    assert_eq!(decode_rgba8(&file).unwrap().data, [0x11, 0x22, 0x33, 255]);
+}
+
+#[test]
+fn channels_without_a_meaning_are_not_alpha() {
+    let file = |extra: Option<&[u16]>| {
+        let mut entries = base_entries(1, 1, &[8; 5], 2, 5);
+        entries.extend(extra.map(|kinds| Entry::short(338, kinds)));
+        build_tiff(
+            Endian::Little,
+            false,
+            &[vec![1, 2, 3, 4, 5]],
+            entries,
+            Some((273, 279)),
+        )
+    };
+    for (extra, alpha, opacity) in [
+        (None, None, 255),
+        (Some(&[0, 0][..]), None, 255),
+        (Some(&[0, 2]), Some(4), 5),
+    ] {
+        let file = file(extra);
+        let samples = decode_samples(&file).unwrap();
+        assert_eq!((samples.channels, samples.colours), (5, 3));
+        assert_eq!(samples.alpha, alpha);
+        assert_eq!(samples.data, SampleData::U8(vec![1, 2, 3, 4, 5]));
+        assert_eq!(decode_rgba8(&file).unwrap().data, [1, 2, 3, opacity]);
+        assert_eq!(
+            decode_samples(&encode_samples(&samples, &EncodeOptions::default()).unwrap()),
+            Ok(samples)
+        );
+    }
+}
+
 #[test]
 fn damaged_files_never_panic() {
     let mut state = 1u32;
@@ -1201,6 +1427,11 @@ fn damaged_files_never_panic() {
         include_bytes!("data/jpeg_420.tif").to_vec(),
         include_bytes!("data/jpeg_422_restart.tif").to_vec(),
         include_bytes!("data/jpeg_gray.tif").to_vec(),
+        include_bytes!("data/zstd.tif").to_vec(),
+        include_bytes!("data/lzma.tif").to_vec(),
+        include_bytes!("data/webp.tif").to_vec(),
+        jpeg_file(include_bytes!("data/progressive.jpg"), 7, (273, 279)),
+        jpeg_file(BASELINE_JPEG, 6, (513, 514)),
     ];
     for compression in [Compression::Lzw, Compression::Deflate] {
         options.compression = compression;
