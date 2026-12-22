@@ -10,7 +10,7 @@ cargo install heifer-cli
 ```sh
 heifer IMG_1234.heic photo.jpg               # one file; formats from the extensions
 heifer "*.HEIC" --to jpg -o converted         # expand the pattern on any platform
-heifer photos --to jpg -o converted           # HEIC/HEIF and AVIF files directly in photos
+heifer photos --to jpg -o converted           # HEIC/HEIF, AVIF and WebP files directly in photos
 heifer screenshot.png screenshot.heic -q 70   # to HEIC, quality 0-100 (default 80)
 heifer screenshot.png screenshot.heic --format 444   # full-resolution chroma
 heifer screenshot.png screenshot.heic --lossless     # pixel-exact
@@ -19,6 +19,8 @@ heifer portrait.heic portrait.png --aux       # every auxiliary image as PNG
 heifer burst.heics frames.png --frames        # frames-001.png, frames-002.png, ...
 heifer burst.heics burst.gif --frames         # one animated GIF (or .apng)
 heifer animation.gif animation.heics -q 70     # a GIF, APNG or HEIF sequence as .heics
+heifer photo.png photo.webp -q 75             # lossy WebP; lossless without -q
+heifer animation.gif animation.webp --frames -q 75   # animated WebP
 heifer frame_*.png burst.heics --fps 24 --b-frames 3 --speed fast   # PNG/JPG frames -> .heics
 heifer info IMG_1234.heic                     # size, tiles, camera, auxiliary images, metadata
 heifer info IMG_1234.heic --json              # the same fields, as one JSON array
@@ -28,7 +30,8 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
   (half width) or 4:4:4 for graphics and text, or lossless (4:4:4 GBR, no quantization, so 8-bit
   input decodes unchanged). `--lossless` is a shortcut, and `-q` has no effect on lossless
   output.
-- `--speed fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF and
+- `.webp` output is lossless by default, and lossy with `-q`.
+- `--speed fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
   `.heics` output (`thorough` codes HEIC like `medium`).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
   structure and timing (with `--b-frames >= 3` enabling hierarchical B-frames).
@@ -41,9 +44,9 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
   information, the HDR gain map headroom when known, and reports IPTC presence.
 
 - `--frames` writes every frame of an image sequence (bursts, animations, `.heics`) in display
-  order, numbered after the output name, instead of the main image. With a `.gif` or `.apng`
-  output it writes one animated file instead, looping, with each frame's duration (APNG is
-  lossless; GIF is limited to 256 colours per frame). A file that also holds a
+  order, numbered after the output name, instead of the main image. With a `.gif`, `.apng`
+  or `.webp` output it writes one animated file instead, with each frame's duration (APNG is
+  lossless, and WebP too without `-q`; GIF is limited to 256 colours per frame). A file that also holds a
   sequence gets a note when converted without it, and `info` shows its frames, duration and
   keyframes.
 
