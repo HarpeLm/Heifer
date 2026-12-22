@@ -43,6 +43,7 @@ Options:
                               and lossless
       --lossless              same as --format lossless
       --speed <preset>        HEIC/AVIF/WebP speed preset: fast, medium (default), thorough or slow
+      --sharp-yuv             sharper edges between vivid colours in WebP with -q
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
       --fps <n>               frame rate for sequences from still images (default: 25)
@@ -111,6 +112,7 @@ struct Args {
     max_size: Option<usize>,
     format: Option<EncodeFormat>,
     speed: Option<EncodeSpeed>,
+    sharp_yuv: bool,
     keyframe_interval: Option<usize>,
     b_frames: Option<usize>,
     fps: Option<f64>,
@@ -259,6 +261,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             }
             "--lossless" => set_format(&mut args, EncodeFormat::Lossless)?,
             "--speed" => args.speed = Some(parse_speed(&value(&arg)?)?),
+            "--sharp-yuv" => args.sharp_yuv = true,
             "--keyframe-interval" => {
                 let raw_val = value(&arg)?;
                 args.keyframe_interval = Some(
@@ -674,7 +677,8 @@ fn encode_options(args: &Args, output: &Path, quality: u8) -> EncodeOptions {
     let mut options = EncodeOptions::new()
         .with_quality(quality)
         .with_codec(codec)
-        .with_format(args.format.unwrap_or(format));
+        .with_format(args.format.unwrap_or(format))
+        .with_sharp_yuv(args.sharp_yuv);
     if let Some(speed) = args.speed {
         options = options.with_speed(speed);
     }
@@ -732,6 +736,7 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
     if args.wants_aux() {
         return Err("auxiliary options (--aux, --depth, --gain-map) do not apply to .heics".into());
     }
+    check_webp_only(args, output)?;
     if args.max_size.is_some() {
         if is_webp(output) {
             return Err(MAX_SIZE_OUTPUTS.into());
@@ -1097,8 +1102,18 @@ fn read_webp(input: &Path, color_space: Option<ColorSpace>) -> Result<Decoded, S
 
 const MAX_SIZE_OUTPUTS: &str = "--max-size only applies to HEIC/HEICS/AVIF/AVIS output";
 
+/// Rejects the options of WebP files for other ones.
+fn check_webp_only(args: &Args, output: &Path) -> Result<(), String> {
+    let lossless = encode_options(args, output, 0).format == EncodeFormat::Lossless;
+    if args.sharp_yuv && (!is_webp(output) || lossless) {
+        return Err("--sharp-yuv only applies to lossy WebP output: a .webp with -q".into());
+    }
+    Ok(())
+}
+
 /// Rejects HEIC/HEICS options when the output format does not support them.
 fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
+    check_webp_only(args, output)?;
     if !is_sequence_output(output)
         && (args.keyframe_interval.is_some() || args.b_frames.is_some() || args.fps.is_some())
     {
@@ -1293,6 +1308,7 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
     if args.format.is_some() || args.max_size.is_some() || args.wants_aux() {
         return Err("--frames cannot be combined with HEIC or auxiliary image options".into());
     }
+    check_webp_only(args, output)?;
     let ext = output
         .extension()
         .and_then(|e| e.to_str())
