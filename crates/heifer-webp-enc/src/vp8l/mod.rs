@@ -459,7 +459,8 @@ fn encode_stream(
     let slow = speed == SpeedPreset::Slow;
     let small = px.len() <= SMALL;
     let thorough = speed == SpeedPreset::Thorough || slow && (small || look.density < GRAPHIC);
-    let medium = speed == SpeedPreset::Medium || thorough && (small || look.density < SMOOTH);
+    let medium = speed == SpeedPreset::Medium
+        || thorough && (small && look.density < GRAPHIC || look.density < SMOOTH);
     let mut finalists = families.clone();
     let mut limit = if tried { FINALISTS } else { 1.0 };
     for (preset, wanted) in [
