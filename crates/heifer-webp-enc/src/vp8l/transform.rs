@@ -5,6 +5,7 @@
 use super::threads;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Number of tiles of side `1 << bits` that cover `size` pixels.
 pub(super) const fn tiles(size: usize, bits: u32) -> usize {
@@ -203,6 +204,19 @@ pub(super) fn hide(px: &mut [u32], width: usize, modes: &TileMap<u8>) {
     }
 }
 
+/// Whether the pixels of a tile, and all those that they are predicted from, are the same.
+fn is_uniform(px: &[u32], width: usize, x: usize, n: usize, ys: Range<usize>) -> bool {
+    if x == 0 || ys.start == 0 {
+        return false;
+    }
+    let colour = px[ys.start * width + x];
+    (ys.start - 1..ys.end).all(|y| {
+        let start = y * width + x - 1;
+        let row = &px[start..(start + n + 2).min(px.len())];
+        row.iter().fold(0, |other, p| other | (p ^ colour)) == 0
+    })
+}
+
 /// Chooses the predictor of each tile that makes the residuals cheapest under `costs`, which gives
 /// the model at a pixel position. `prices` is the cost of naming each mode, or `SKIP`. Unless
 /// `exact`, the colours of fully transparent pixels cost nothing: see [`hide`].
@@ -230,10 +244,19 @@ pub(super) fn choose_predictors<'a>(
             let n = side.min(width - x0);
             let model = costs(x0, ys.start);
             let element = cross.map(|c| c.tiles[(ys.start >> c.bits) * c.cols + (x0 >> c.bits)]);
+            // The mode of the tile before is often good, and makes the others stop early.
+            let first = chosen.last().copied().unwrap_or(0);
+            let others = (0..MODES as u8).filter(|&m| m != first);
+            let modes = std::iter::once(first).chain(others);
+            let flat = is_uniform(px, width, x0, n, ys.clone());
+            let cheapest = prices[1..].iter().copied().min().unwrap_or(SKIP);
             let mut best = (u32::MAX, 0);
-            let modes = prices.iter().enumerate().filter(|m| *m.1 != SKIP);
-            for (mode, &price) in modes {
-                let mode = mode as u8;
+            for mode in modes {
+                let price = prices[usize::from(mode)];
+                // On a flat area, all but black predict the same.
+                if price == SKIP || flat && mode > 0 && price > cheapest {
+                    continue;
+                }
                 let mut cost = price;
                 for y in ys.clone() {
                     let row = &mut buffer[..n];
@@ -251,13 +274,11 @@ pub(super) fn choose_predictors<'a>(
                         }
                     }
                     cost += row.iter().map(|&p| pixel_cost(model, p)).sum::<u32>();
-                    if cost >= best.0 {
+                    if cost > best.0 {
                         break;
                     }
                 }
-                if cost < best.0 {
-                    best = (cost, mode);
-                }
+                best = best.min((cost, mode));
             }
             chosen.push(best.1);
         }
