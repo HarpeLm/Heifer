@@ -136,6 +136,14 @@ pub struct EncodeOptions {
     /// How many times an encoded image sequence plays; `0` (the default) means forever. Only for
     /// WebP: HEIC and AVIF sequences do not say it.
     pub loop_count: u16,
+    /// Whether lossy WebP files keep sharper edges between vivid colours, such as red text on
+    /// black, as `cwebp -sharp_yuv` does. Encoding takes longer. Only for WebP. Default: `false`.
+    pub sharp_yuv: bool,
+    /// How near to the pixels lossless WebP images stay, from 0 to 100: 100, the default, keeps
+    /// them exactly, and each 20 less about doubles the differences allowed, for smaller files, as
+    /// `cwebp -near_lossless` does. Flat areas and alpha are always kept. Only for WebP images with
+    /// [`EncodeFormat::Lossless`]: animations stay exact.
+    pub near_lossless: u8,
 }
 
 impl Default for EncodeOptions {
@@ -166,6 +174,8 @@ impl EncodeOptions {
             nclx: None,
             bit_depth: None,
             loop_count: 0,
+            sharp_yuv: false,
+            near_lossless: 100,
         }
     }
 
@@ -239,6 +249,20 @@ impl EncodeOptions {
     #[must_use]
     pub const fn with_loop_count(mut self, loop_count: u16) -> Self {
         self.loop_count = loop_count;
+        self
+    }
+
+    /// Sets [`sharp_yuv`](Self::sharp_yuv).
+    #[must_use]
+    pub const fn with_sharp_yuv(mut self, sharp_yuv: bool) -> Self {
+        self.sharp_yuv = sharp_yuv;
+        self
+    }
+
+    /// Sets [`near_lossless`](Self::near_lossless), from 0 (smallest files) to 100 (exact).
+    #[must_use]
+    pub const fn with_near_lossless(mut self, level: u8) -> Self {
+        self.near_lossless = level;
         self
     }
 

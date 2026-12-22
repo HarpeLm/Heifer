@@ -310,6 +310,21 @@ fn stills_are_written_lossless_or_at_a_quality() {
         });
         assert!(sizes[0] < sizes[1] && sizes[1] != sizes[2], "{sizes:?}");
     }
+    let plain = written("opaque.png out.webp -q 90");
+    assert!(plain != written("opaque.png out.webp -q 90 --sharp-yuv"));
+    let mut noisy = opaque.clone();
+    for (i, px) in noisy.pixels_mut().enumerate() {
+        px.0[i % 3] ^= (i * i / 7 % 8) as u8;
+    }
+    noisy.save(dir.join("noisy.png")).unwrap();
+    let exact = written("noisy.png out.webp");
+    let near = written("noisy.png out.webp --near-lossless 40");
+    assert!(
+        near.len() * 10 < exact.len() * 9,
+        "{} {}",
+        near.len(),
+        exact.len()
+    );
     // 16-bit inputs are reduced.
     let deep = DynamicImage::ImageRgba8(alpha.clone()).into_rgba16();
     deep.save(dir.join("deep.png")).unwrap();
@@ -335,10 +350,25 @@ fn stills_are_written_lossless_or_at_a_quality() {
         ("--format 444", "4:4:4"),
         ("--max-size 10K", "--max-size only applies"),
         ("--fps 10", "--frames"),
+        ("--sharp-yuv", "with -q"),
+        ("--near-lossless 101", "0 to 100"),
+        ("--near-lossless 60 -q 90", "only applies to lossless WebP"),
+        ("--sharp-yuv --lossless -q 90", "with -q"),
     ] {
         let error = error(&dir, &format!("opaque.png new.webp {args}"));
         assert!(error.contains(message), "{error}");
     }
+    for output in ["new.png", "new.heic", "new.heics", "new.png --frames"] {
+        for (option, message) in [
+            ("--sharp-yuv -q 90", "--sharp-yuv only applies"),
+            ("--near-lossless 60", "--near-lossless only applies"),
+        ] {
+            let error = error(&dir, &format!("opaque.png {output} {option}"));
+            assert!(error.contains(message), "{error}");
+        }
+    }
+    let animated = error(&dir, "opaque.png new.webp --frames --near-lossless 60");
+    assert!(animated.contains("does not apply to animations"));
     assert!(!dir.join("new.webp").exists() && !dir.join("new.partial").exists());
 }
 
