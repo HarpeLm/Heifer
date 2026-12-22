@@ -4,6 +4,8 @@
 mod coder;
 mod intra;
 mod lossless;
+mod lossy;
+mod transform;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,23 +14,26 @@ use std::sync::{Mutex, OnceLock};
 use crate::encoder::{EncodedPicture, EncoderConfig, Planes16};
 use crate::params::{NalType, RangeTools, StreamParams, nal_unit};
 use coder::{Coder, Contexts, escape};
+use heifer_hevc_dec::contexts::ctx;
+use heifer_hevc_dec::scan::ScanType;
 
 pub(crate) use lossless::encode_lossless;
+pub(crate) use lossy::encode_lossy;
 
 /// Size of the coding tree blocks: 32×32, for a short wavefront and transform blocks as large as
 /// they get.
 const LOG2_CTB: u8 = 5;
 const CTB: usize = 1 << LOG2_CTB;
 
-/// A source plane whose sides are multiples of [`CTB`]: the last column and row are repeated.
+/// A source plane whose sides are multiples of the size of the tree blocks: the last column and row are repeated.
 struct Plane<'a> {
     width: usize,
     samples: Cow<'a, [u16]>,
 }
 
 impl<'a> Plane<'a> {
-    fn padded(samples: &'a [u16], w: usize, h: usize) -> Self {
-        let (width, height) = (w.next_multiple_of(CTB), h.next_multiple_of(CTB));
+    fn padded(samples: &'a [u16], w: usize, h: usize, unit: usize) -> Self {
+        let (width, height) = (w.next_multiple_of(unit), h.next_multiple_of(unit));
         let samples = if (width, height) == (w, h) {
             Cow::Borrowed(samples)
         } else {
@@ -50,6 +55,192 @@ struct RowStart {
     contexts: Contexts,
     /// The coding depth along its last line, per 8 samples.
     depths: Vec<u8>,
+}
+
+/// Residuals of a block of up to 32×32: 4×4 blocks in raster order, each in raster order.
+type Levels = [[i16; 16]; 64];
+
+/// A coding unit: one block, or four 4×4 ones.
+#[derive(Clone, Copy)]
+struct Unit {
+    x: usize,
+    y: usize,
+    log2: u8,
+    four: bool,
+    /// Per block: the prediction mode, and eighths of the residual of G that predict B and R.
+    blocks: [Choice; 4],
+}
+
+impl Unit {
+    /// One block without cross-component prediction.
+    fn new(x: usize, y: usize, log2: u8, mode: u8) -> Self {
+        let scales = [0; 2];
+        Self {
+            x,
+            y,
+            log2,
+            four: false,
+            blocks: [Choice { mode, scales }; 4],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Choice {
+    mode: u8,
+    scales: [i8; 2],
+}
+
+/// The prediction modes of a row of coding tree blocks, per 4×4 block.
+struct Modes {
+    modes: Vec<u8>,
+    stride: usize,
+    y0: usize,
+}
+
+impl Modes {
+    /// Of the row of coding tree blocks at line `y0`.
+    fn new(width: usize, y0: usize) -> Self {
+        Self {
+            modes: vec![1; width / 4 * (CTB / 4)],
+            stride: width / 4,
+            y0,
+        }
+    }
+
+    /// The most probable modes at `(x, y)`; those above the row count as DC.
+    fn likely(&self, x: usize, y: usize) -> [u8; 3] {
+        let at = (y - self.y0) / 4 * self.stride + x / 4;
+        let left = if x > 0 { self.modes[at - 1] } else { 1 };
+        let above = if y > self.y0 {
+            self.modes[at - self.stride]
+        } else {
+            1
+        };
+        most_probable_modes(left, above)
+    }
+
+    fn set(&mut self, x: usize, y: usize, n: usize, mode: u8) {
+        let at = (y - self.y0) / 4 * self.stride + x / 4;
+        for row in self.modes[at..].chunks_mut(self.stride).take(n / 4) {
+            row[..n / 4].fill(mode);
+        }
+    }
+}
+
+/// The most probable modes from those to the left and above (§8.4.2).
+fn most_probable_modes(a: u8, b: u8) -> [u8; 3] {
+    if a != b {
+        let c = if a != 0 && b != 0 {
+            0
+        } else if a != 1 && b != 1 {
+            1
+        } else {
+            26
+        };
+        [a, b, c]
+    } else if a < 2 {
+        [0, 1, 26]
+    } else {
+        [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32]
+    }
+}
+
+/// The scan of the levels of a block (§7.4.9.11), for luma and 4:4:4 chroma.
+fn scan_of(mode: u8, log2: u8) -> ScanType {
+    match mode {
+        6..=14 if log2 <= 3 => ScanType::Vertical,
+        22..=30 if log2 <= 3 => ScanType::Horizontal,
+        _ => ScanType::Diagonal,
+    }
+}
+
+/// Reorders the residuals of a block into 4×4 blocks.
+#[inline(always)]
+fn to_blocks<T: Copy, const N: usize>(r: &[[T; N]; N], out: &mut [[T; 16]]) {
+    for (rows, out) in r.chunks_exact(4).zip(out.chunks_exact_mut(N / 4)) {
+        for (j, row) in rows.iter().enumerate() {
+            for (four, out) in row.chunks_exact(4).zip(out.iter_mut()) {
+                out[4 * j..4 * j + 4].copy_from_slice(four);
+            }
+        }
+    }
+}
+
+/// The coding depths of a row of coding tree blocks, per 8 samples: those of the line above it,
+/// which starts as zeros, then those of its lines.
+struct Depths {
+    depths: Vec<u8>,
+    stride: usize,
+    y0: usize,
+}
+
+impl Depths {
+    fn new(width: usize, y0: usize, units: &[Unit]) -> Self {
+        let stride = width / 8;
+        let mut depths = vec![0; stride * (1 + CTB / 8)];
+        for u in units {
+            let n = (1 << u.log2) / 8;
+            let at = ((u.y - y0) / 8 + 1) * stride + u.x / 8;
+            for line in depths[at..].chunks_mut(stride).take(n) {
+                line[..n].fill(LOG2_CTB - u.log2);
+            }
+        }
+        Self { depths, stride, y0 }
+    }
+
+    /// Codes the quadtree of `units` below the block at `(x, y)`, each unit by `code`.
+    fn code_tree(
+        &self,
+        coder: &mut Coder,
+        (x, y): (usize, usize),
+        log2: u8,
+        units: &mut std::slice::Iter<'_, Unit>,
+        code: &mut impl FnMut(&mut Coder, &Unit),
+    ) {
+        let Some(unit) = units.as_slice().first() else {
+            return;
+        };
+        let split = unit.log2 < log2;
+        if log2 > 3 {
+            let at = ((y - self.y0) / 8 + 1) * self.stride + x / 8;
+            let depth = LOG2_CTB - log2;
+            let left = x > 0 && self.depths[at - 1] > depth;
+            let above = y > 0 && self.depths[at - self.stride] > depth;
+            let model = ctx::SPLIT_CU_FLAG + usize::from(left) + usize::from(above);
+            coder.bin(model, split);
+        }
+        if split {
+            let half = 1 << (log2 - 1);
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                self.code_tree(coder, (x + dx, y + dy), log2 - 1, units, code);
+            }
+        } else {
+            units.next();
+            code(coder, unit);
+        }
+    }
+}
+
+/// `prev_intra_luma_pred_flag` to `rem_intra_luma_pred_mode` of the blocks of a unit.
+fn code_modes(coder: &mut Coder, unit: &Unit, modes: &Modes) {
+    let n = 4;
+    let blocks = &unit.blocks[..if unit.four { 4 } else { 1 }];
+    let mut likely = [[0; 3]; 4];
+    for (k, b) in blocks.iter().enumerate() {
+        likely[k] = modes.likely(unit.x + (k & 1) * n, unit.y + (k >> 1) * n);
+        coder.bin(ctx::PREV_INTRA_LUMA_PRED_FLAG, likely[k].contains(&b.mode));
+    }
+    for (b, likely) in blocks.iter().zip(&likely) {
+        match likely.iter().position(|&m| m == b.mode) {
+            Some(0) => coder.bypass(0, 1),
+            Some(i) => coder.bypass(1 + i as u32, 2),
+            None => {
+                let below = likely.iter().filter(|&&m| m < b.mode).count();
+                coder.bypass(u32::from(b.mode) - below as u32, 5);
+            }
+        }
+    }
 }
 
 /// Sets the start of the next row if its own row panicked before: the threads that wait for it
@@ -194,6 +385,50 @@ mod tests {
                             "{w}x{h} {depth} {mono} {speed:?} {c}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_pictures_are_close_on_any_number_of_threads() {
+        for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131)] {
+            for (depth, format) in [(8, 1), (10, 1), (8, 3), (10, 3), (8, 0)] {
+                let planes = planes(w, h, depth);
+                let (cw, ch) = if format == 1 {
+                    (w.div_ceil(2), h.div_ceil(2))
+                } else {
+                    (w, h)
+                };
+                let chroma = [1, 2].map(|c| planes[c][..cw * ch].to_vec());
+                let source = Planes16 {
+                    y: &planes[0],
+                    chroma: (format != 0).then_some((&chroma[0], &chroma[1])),
+                    bit_depth: depth,
+                };
+                for (qp, most) in [(0, 1.5), (30, 30.0), (51, 120.0)] {
+                    let encode = |threads| {
+                        let config = EncoderConfig {
+                            qp,
+                            threads,
+                            ..Default::default()
+                        };
+                        encode_lossy(w as u32, h as u32, source, format, &config).annex_b()
+                    };
+                    let stream = encode(1);
+                    assert_eq!(stream, encode(5));
+                    let frame = decode_picture(&stream, DecodeOptions::default()).unwrap();
+                    let stride = frame.widths[0] as usize;
+                    let (mut sum, mut count) = (0.0, 0.0);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let a = f64::from(frame.planes[0][y * stride + x]);
+                            sum += (a - f64::from(planes[0][y * w + x])).powi(2);
+                            count += 1.0;
+                        }
+                    }
+                    let error = (sum / count).sqrt() / f64::from(1 << (depth - 8));
+                    assert!(error < most, "{w}x{h} {depth} {format} {qp}: {error}");
                 }
             }
         }
