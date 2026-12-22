@@ -1940,6 +1940,24 @@ fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
     }
 }
 
+/// The context of `dc_sign` (§8.3.2), from the contexts around a transform block: bit 7 is set
+/// where the DC was positive, bit 6 where it was negative.
+fn dc_sign_ctx(around: [u128; 2]) -> usize {
+    let count = |bit: u32| {
+        let ones = |contexts: u128| (contexts >> bit) & u128::from_ne_bytes([1; 16]);
+        // At most 2 in each byte, then 32 in the highest one.
+        let sum = ones(around[0]) + ones(around[1]);
+        let sum = (sum as u64) + (sum >> 64) as u64;
+        sum.wrapping_mul(u64::from_ne_bytes([1; 8])) >> 56
+    };
+    let (positive, negative) = (count(7), count(6));
+    if positive == negative {
+        0
+    } else {
+        1 + usize::from(positive > negative)
+    }
+}
+
 /// `inverse_recenter()`.
 fn inverse_recenter(r: i32, v: i32) -> i32 {
     if v > 2 * r {
@@ -3731,7 +3749,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         // Rows and columns that hold coefficients, and the bits that their positions have.
         let (mut rows, mut cols, mut positions) = (0, 0, 0);
         let (mut count, mut narrow) = (0, false);
-        let ctx = self.all_zero_ctx(plane, tx, x4, y4, w4, h4);
+        let around = self.contexts_around(plane, x4, y4, w4, h4);
+        let ctx = self.all_zero_ctx(plane, tx, around);
         if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 1 {
             if plane == 0 {
                 self.set_tx_types(x4, y4, tx, DCT_DCT);
@@ -3770,7 +3789,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 }
             }
             let bwl = u32::from(TX_WIDTH_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])]);
-            let dc_ctx = self.dc_sign_ctx(plane, x4, y4, w4, h4);
+            let dc_ctx = dc_sign_ctx(around);
             let eob_ctx = self.coeff_base_eob_ctx(tx, eob - 1);
             let dq = self.dequantizer(plane, tx, tx_type);
             narrow = !self.b.lossless;
@@ -3874,46 +3893,57 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         })
     }
 
-    fn all_zero_ctx(
+    /// The contexts that the blocks above and on the left of a transform block have left, a byte
+    /// for each of their 4 samples, 0 past the block and the frame.
+    #[inline(always)]
+    fn contexts_around(
         &self,
         plane: usize,
-        tx: usize,
         x4: usize,
         y4: usize,
         w4: usize,
         h4: usize,
-    ) -> usize {
+    ) -> [u128; 2] {
         let (sx, sy) = self.plane_sub(plane);
-        let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
+        // A transform block has at most 16 of them, and more follow those of the frame. Loops
+        // on so few bytes cost branches that no predictor knows.
+        let read = |contexts: &[u8], at: usize, n: usize| {
+            let bytes = contexts[at..].first_chunk().expect("16 contexts");
+            u128::from_le_bytes(*bytes) & (u128::MAX >> ((128 - 8 * n) & 127))
+        };
+        [
+            read(
+                &self.above_coefs[plane],
+                x4,
+                w4.min((self.f.mi_cols >> sx) - x4),
+            ),
+            read(
+                &self.left_coefs[plane],
+                y4,
+                h4.min((self.f.mi_rows >> sy) - y4),
+            ),
+        ]
+    }
+
+    /// The context of `all_zero` (§8.3.2), from [`contexts_around`](Self::contexts_around).
+    fn all_zero_ctx(&self, plane: usize, tx: usize, around: [u128; 2]) -> usize {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let bsize = self.residual_size(self.b.size, plane);
         let bw = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[bsize]);
         let bh = 4 * usize::from(NUM_4X4_BLOCKS_HIGH[bsize]);
-        let x_end = (x4 + w4).min(max_x4);
-        let y_end = (y4 + h4).min(max_y4);
         if plane == 0 {
             if bw == w && bh == h {
                 return 0;
             }
-            let max = |around: &[u8]| around.iter().fold(0, |max, &c| max.max(c & 63));
-            let top = max(&self.above_coefs[0][x4..x_end]);
-            let left = max(&self.left_coefs[0][y4..y_end]);
-            if top == 0 && left == 0 {
-                1
-            } else if top == 0 || left == 0 {
-                2 + usize::from(top.max(left) > 3)
-            } else if top.max(left) <= 3 {
-                4
-            } else if top.min(left) <= 3 {
-                5
-            } else {
-                6
-            }
+            // Whether the highest level is 0, at most 3 or more.
+            let [above, left] = around.map(|contexts| {
+                let any = |bits: u8| contexts & u128::from_ne_bytes([bits; 16]) != 0;
+                usize::from(any(0x3F)) + usize::from(any(0x3C))
+            });
+            [[1, 2, 3], [2, 4, 5], [3, 5, 6]][above][left]
         } else {
-            let any = |around: &[u8]| around.iter().fold(0, |any, &c| any | c);
-            let a = any(&self.above_coefs[plane][x4..x_end]);
-            let l = any(&self.left_coefs[plane][y4..y_end]);
-            7 + usize::from(a != 0) + usize::from(l != 0) + if bw * bh > w * h { 3 } else { 0 }
+            let [above, left] = around.map(|contexts| usize::from(contexts != 0));
+            7 + above + left + if bw * bh > w * h { 3 } else { 0 }
         }
     }
 
@@ -3928,23 +3958,6 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             2
         } else {
             3
-        }
-    }
-
-    fn dc_sign_ctx(&self, plane: usize, x4: usize, y4: usize, w4: usize, h4: usize) -> usize {
-        let (sx, sy) = self.plane_sub(plane);
-        let (max_x4, max_y4) = (self.f.mi_cols >> sx, self.f.mi_rows >> sy);
-        let x_end = (x4 + w4).min(max_x4);
-        let y_end = (y4 + h4).min(max_y4);
-        let mut dc_sign = 0i32;
-        let above = &self.above_coefs[plane][x4..x_end];
-        for c in above.iter().chain(&self.left_coefs[plane][y4..y_end]) {
-            dc_sign += i32::from(c >> 7) - i32::from(c >> 6 & 1);
-        }
-        match dc_sign {
-            ..0 => 1,
-            0 => 0,
-            _ => 2,
         }
     }
 
