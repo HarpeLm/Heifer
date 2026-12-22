@@ -33,6 +33,8 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
 - `.webp` output is lossless by default, and lossy with `-q`. `--sharp-yuv` keeps sharper edges between
   vivid colours in lossy files; `--near-lossless 60` makes lossless pictures smaller, with pixels that
   differ by at most 3 (1 at level 80, 7 at 40).
+- `.tif` output is lossless, on 8 or 16 bits per sample, compressed with LZW. Of a `.tif` input with
+  several pages, the first one is converted; floating-point samples become 16-bit ones.
 - `--speed fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
   `.heics` output (`thorough` codes HEIC like `medium`).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
