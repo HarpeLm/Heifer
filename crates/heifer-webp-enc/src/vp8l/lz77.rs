@@ -405,6 +405,9 @@ pub(super) struct Search {
     pub nice: usize,
 }
 
+/// Length of a nearby copy from which others are not looked for.
+const SETTLED: usize = 256;
+
 /// Pixels parsed independently of the ones after them. Fixed, so that the result does not depend
 /// on the number of threads.
 const BAND: usize = 1 << 18;
@@ -578,7 +581,7 @@ fn parse_band(
         // Inside a long nearby copy, one pixel more of it is hard to beat.
         let next = choice.get(at + 1).copied().unwrap_or(Token::LITERAL);
         let mut more = (next.length() + 1).min(MAX_LENGTH);
-        if more > 4 * search.nice
+        if more > SETTLED
             && longest <= more
             && runs
                 .as_flattened()
