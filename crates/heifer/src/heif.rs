@@ -330,7 +330,10 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
             info.kind = classify_file_kind(info.major_brand, has_sequence);
             Ok(info)
         }
-        Err(parse_err) => match read_sequence_only_info(bytes) {
+        Err(parse_err) => match read_sequence_only_info(bytes, |offset, len| {
+            let start = usize::try_from(offset).ok()?;
+            Some(bytes.get(start..start.checked_add(len)?)?.to_vec())
+        }) {
             Ok(Some(info)) => Ok(info),
             Ok(None) => Err(parse_err.into()),
             Err(err) => Err(err),
@@ -346,7 +349,11 @@ pub(crate) fn read_still_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
 }
 
 /// Reads container info from a parsed sequence track when no `meta` still image exists.
-pub(crate) fn read_sequence_only_info(bytes: &[u8]) -> Result<Option<ImageInfo>, Error> {
+/// `read` gives the bytes at an offset of the file, as `bytes` may have only its boxes.
+pub(crate) fn read_sequence_only_info(
+    bytes: &[u8],
+    read: impl FnOnce(u64, usize) -> Option<Vec<u8>>,
+) -> Result<Option<ImageInfo>, Error> {
     let mut file_type = None;
     for b in heifer_isobmff::BoxIter::new(bytes) {
         let b = b?;
@@ -356,7 +363,7 @@ pub(crate) fn read_sequence_only_info(bytes: &[u8]) -> Result<Option<ImageInfo>,
         }
     }
     let file_type = file_type.ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"ftyp")))?;
-    let Some(summary) = sequence::sequence_summary(bytes)? else {
+    let Some(summary) = sequence::sequence_summary(bytes, read)? else {
         return Ok(None);
     };
     Ok(Some(ImageInfo {
@@ -1979,6 +1986,15 @@ fn decode_hvc1<S: Sample>(
         };
         check_size(width, height, max_pixels)?;
         let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
+        let [luma, chroma, ..] = view.bit_depth();
+        let bit_depth = effective_rgb_depth(luma.max(chroma), params.matrix);
+        // Parameter sets in the data of the item, where they are not allowed, can contradict it.
+        let (info_w, info_h, info_bd, _) = hvc1_info(file, id)?;
+        if (width, height, bit_depth) != (info_w, info_h, info_bd) {
+            return Err(Error::Invalid(
+                "HEVC bitstream dimensions or bit depth do not match container header",
+            ));
+        }
         frame_view_to_rgba_sized_with_transfer(
             &view,
             params,
