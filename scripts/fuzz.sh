@@ -39,14 +39,14 @@ else
 fi
 
 # Seed corpora (existing corpora are kept and grow across runs).
-mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode} logs artifacts
+mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff} logs artifacts
 seed() { [ -e "$2" ] && find "$2" -type f -size -400k -exec cp -n {} "corpus/$1/" \; 2>/dev/null || true; }
 for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/tests/fixtures"
   seed "$t" "$ROOT/fuzz/seeds/libheif"
 done
 # Every input that ever crashed a target, reduced to the smallest set that keeps its coverage.
-for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode; do
+for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff; do
   seed "$t" "$ROOT/fuzz/regressions/$t"
 done
 [ -d "$ROOT/tests/conformance" ] && find "$ROOT/tests/conformance" \( -name '*.bit' -o -name '*.bin' \) -size -100k \
@@ -74,6 +74,7 @@ done
 [ -n "$(ls corpus/encode)" ] || printf '\x10\x0c\x16\x00\x40\x80\xc0\xff\x20' > corpus/encode/seed
 [ -n "$(ls corpus/av1_encode)" ] || printf '\x21\x13\x50\x00\x40\x80\xc0\xff\x20\x10' > corpus/av1_encode/seed
 [ -n "$(ls corpus/webp_encode)" ] || printf '\x30\x20\x4b\x41\x05\x00\x40\x80\xc0\xff\x20\x10' > corpus/webp_encode/seed
+[ -n "$(ls corpus/tiff)" ] || printf 'II\x2a\x00\x08\x00\x00\x00' > corpus/tiff/seed
 
 # Keep corpora lean over long runs: merge redundant inputs once >4000 files accumulate.
 compact_corpus() {
@@ -124,7 +125,7 @@ run() {
     -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
-mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode}
+mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff}
 run hevc          "$(share 4)" -dict=dicts/hevc.dict -max_len=200000
 run decode        "$(share 3)" -dict=dicts/heif.dict -max_len=400000
 run parallel      "$(share 1)" -dict=dicts/heif.dict -max_len=400000
@@ -139,6 +140,7 @@ run encode        "$(share 1)" -max_len=8192
 run av1_encode    "$(share 1)" -max_len=8192
 run webp          "$(share 1)" -dict=dicts/webp.dict -max_len=400000
 run webp_encode   "$(share 1)" -max_len=8192
+run tiff          "$(share 1)" -max_len=65536
 
 # Why up to 5 problem inputs fail: in fork mode, libFuzzer only logs "deadly signal". The lines have
 # a prefix, for GitHub to take none as a command, and are cut, as an assertion can print whole images.
@@ -159,7 +161,7 @@ wait
 
 echo
 echo "Done. Corpus sizes:"
-for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode; do
+for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff; do
   printf "  %-10s %6s inputs\n" "$t" "$(ls "corpus/$t" | wc -l | tr -d ' ')"
 done
 crashes=$(find artifacts -type f | wc -l | tr -d ' ')
