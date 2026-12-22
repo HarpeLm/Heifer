@@ -24,7 +24,8 @@ heifer-cli
     ├── heifer-av1-dec      AV1 decoder
     ├── heifer-av1-enc      AV1 encoder (depends on heifer-av1-dec)
     ├── heifer-webp-dec     WebP decoder (VP8, VP8L, alpha, animation)
-    └── heifer-webp-enc     WebP encoder (depends on heifer-webp-dec)
+    ├── heifer-webp-enc     WebP encoder (depends on heifer-webp-dec)
+    └── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec)
 
 npm/                        wasm-bindgen wrapper around heifer, published as heifer-js
 ```
@@ -56,6 +57,9 @@ Each codec has a decoder crate and an encoder crate:
 - `heifer-av1-dec` / `heifer-av1-enc`
 - `heifer-webp-dec` / `heifer-webp-enc`
 
+`heifer-tiff` does both, and reads the WebP strips and tiles that TIFF files may have with
+`heifer-webp-dec`.
+
 A decoder crate owns only its bitstream and algorithm. An encoder crate may depend on
 its decoder for shared types and analysis (HEVC and AV1 do; WebP does too), but codec
 crates do not depend on `heifer-isobmff` or on another codec's encoder. The HEVC and
@@ -68,24 +72,24 @@ AV1 decoders pull `heifer-isobmff` only as a dev-dependency, for end-to-end test
 
 The facade is the public library API. It:
 
-- detects the file type (`ftyp` HEIF/AVIF or `RIFF` WebP) and dispatches to the codec
+- detects the file type (`ftyp` HEIF/AVIF, `RIFF` WebP or TIFF) and dispatches to the codec
   enabled by the features;
 - owns the HEIF/AVIF glue: items, grids, overlays, previews, depth maps, auxiliary
   images, uncompressed (`unci`) items, sequences and metadata;
 - performs colour management (ICC, nclx/CICP, Display P3, Rec. 2020, HDR gain maps
   and tone mapping);
-- exposes encoding through `EncodeOptions::codec`, which selects HEVC, AV1 or WebP;
+- exposes encoding through `EncodeOptions::codec`, which selects HEVC, AV1, WebP or TIFF;
 - integrates with the `image` crate behind the `image` feature;
-- handles WebP still images and animations through its own RIFF path.
+- handles WebP still images and animations, and TIFF pages, through paths of their own.
 
 The facade is feature-gated so a decode-only build does not compile an encoder or a
-codec it does not need. Feature names follow the format (`heic`, `avif`, `webp`), with
+codec it does not need. Feature names follow the format (`heic`, `avif`, `webp`, `tiff`), with
 `-encoder` for the encoder (`encoder` remains the HEIC encoder's historical name).
 
 ### `heifer-cli`
 
 The `heifer` binary is a thin command layer over the facade and the `image` crate. It
-converts between HEIC/AVIF/WebP and PNG/JPEG/WebP/TIFF/BMP/GIF, exposes `info`,
+converts between HEIC/AVIF/WebP/TIFF and PNG/JPEG/WebP/TIFF/BMP/GIF, exposes `info`,
 `remux`, frames, regions, HDR tone mapping and metadata stripping, and never links
 libheif. `p3_profile.rs` and `json.rs` are CLI-only helpers.
 
@@ -109,6 +113,8 @@ features are:
 | `avif-encoder` | AVIF encoding via `EncodeOptions::codec` | `encoder`, `avif`, `heifer-av1-enc` |
 | `webp` | WebP decoding, still and animated | `heifer-webp-dec` |
 | `webp-encoder` | WebP encoding via `EncodeOptions::codec` | `encoder`, `webp`, `heifer-webp-enc` |
+| `tiff` | TIFF and BigTIFF decoding | `heifer-tiff` |
+| `tiff-encoder` | TIFF encoding via `EncodeOptions::codec` | `encoder`, `tiff` |
 | `image` | `image` crate decoder, encoder and `image::open` hooks | `image` 0.25 |
 | `unci-compression` | compressed `unci` items (`defl`, `zlib`, `brot`) | `miniz_oxide`, `brotli-decompressor` |
 
@@ -137,6 +143,14 @@ on its own, including the wasm target.
 3. An animation is exposed as a sequence; its first frame is the still image.
 4. HEIF-only operations (regions, thumbnails, auxiliary images, gain maps, HDR,
    lossless metadata edits) return `Error::Unsupported` for WebP.
+
+### TIFF
+
+1. `heifer-tiff` parses the file and decodes its strips or tiles. `heifer` reads the file whole,
+   from a reader too.
+2. `decode_all` gives every page, and the other functions the first one.
+3. Like WebP, TIFF has no HEIF-only operation. Regions of large files are read with
+   `heifer_tiff::Decoder`.
 
 ### Encode
 

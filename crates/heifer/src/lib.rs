@@ -58,12 +58,20 @@
 //! - `webp-encoder`: enables WebP encoding via `heifer_webp_enc`, chosen with
 //!   `EncodeOptions::codec` (stills and animations, lossy 4:2:0 or lossless, with alpha and
 //!   metadata); implies `encoder` and `webp`.
+//! - `tiff`: enables TIFF and BigTIFF decoding via `heifer_tiff`, in the same functions as WebP.
+//!   Integer samples keep up to 16 bits, and floating-point ones become 16-bit. [`decode_all`]
+//!   gives every page, reduced-size copies included, and the other functions the first one. CMYK
+//!   and CIELab files are converted to RGB without their ICC profile, which [`read_metadata`]
+//!   leaves out. The orientation is left to the caller too. For files larger than the memory, and
+//!   for regions, use `heifer_tiff::Decoder`.
+//! - `tiff-encoder`: enables lossless TIFF encoding, chosen with `EncodeOptions::codec` (stills of
+//!   8 or 16 bits, with alpha and metadata); implies `encoder` and `tiff`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
 //! For decode-only builds without encoder dependencies, use `default-features = false` with the
-//! formats to decode, among `features = ["heic", "avif", "webp"]` (and `"image"` if needed).
+//! formats to decode, among `features = ["heic", "avif", "webp", "tiff"]` (and `"image"` if needed).
 //!
 //! ## Security & limits
 //!
@@ -97,6 +105,7 @@ mod control;
 mod depth;
 #[cfg(feature = "encoder")]
 mod encode;
+mod format;
 mod hdr;
 #[cfg(not(feature = "heic"))]
 #[path = "no_hevc.rs"]
@@ -112,7 +121,10 @@ mod metadata;
 mod preview;
 mod reader;
 mod sequence;
+#[cfg(feature = "tiff")]
+mod tiff;
 mod uncompressed;
+#[cfg(feature = "webp")]
 mod webp;
 // The HEIF/HEIC/AVIF decoding API; lib.rs keeps the crate docs, the modules and the re-exports.
 mod heif;
@@ -211,6 +223,9 @@ pub enum Error {
     /// A WebP file could not be decoded.
     #[cfg(feature = "webp")]
     WebP(heifer_webp_dec::Error),
+    /// A TIFF file could not be decoded, or encoded.
+    #[cfg(feature = "tiff")]
+    Tiff(heifer_tiff::Error),
     /// An image could not be encoded.
     #[cfg(feature = "encoder")]
     Encode(heifer_hevc_enc::Error),
@@ -238,6 +253,8 @@ impl std::fmt::Display for Error {
             Self::Av1(err) => write!(f, "AV1: {err}"),
             #[cfg(feature = "webp")]
             Self::WebP(err) => write!(f, "WebP: {err}"),
+            #[cfg(feature = "tiff")]
+            Self::Tiff(err) => write!(f, "TIFF: {err}"),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
@@ -261,6 +278,8 @@ impl std::error::Error for Error {
             Self::Av1(_) => None,
             #[cfg(feature = "webp")]
             Self::WebP(err) => Some(err),
+            #[cfg(feature = "tiff")]
+            Self::Tiff(err) => Some(err),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]

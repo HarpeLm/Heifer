@@ -86,7 +86,11 @@ pub(crate) fn decode_samples(data: &[u8], options: &Options) -> Result<Samples, 
     layout.samples(&tiff, options, layout.whole())
 }
 
-pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result<Image, Error> {
+pub(crate) fn decode_page<S: Sample>(
+    data: &[u8],
+    page: usize,
+    options: &Options,
+) -> Result<Image<S>, Error> {
     let tiff = Tiff::parse(&data)?;
     let layout = Layout::parse(&tiff, &tiff.page(page)?)?;
     layout.image(&tiff, options, layout.whole())

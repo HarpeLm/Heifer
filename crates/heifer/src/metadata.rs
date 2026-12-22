@@ -8,7 +8,11 @@ use heifer_isobmff::{
     MetadataAction, MetadataUpdate, RemuxError, TransformAction,
 };
 
-use crate::{Error, webp};
+#[cfg(feature = "tiff")]
+use crate::tiff;
+#[cfg(feature = "webp")]
+use crate::webp;
+use crate::{Error, format};
 
 /// Metadata attached to an image.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,10 +100,14 @@ impl Metadata {
 /// Reads the metadata of the primary image of a HEIF file, without decoding pixels.
 pub fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return webp::read_metadata(bytes);
     }
-    let file = webp::heif(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return tiff::read_metadata(bytes);
+    }
+    let file = format::heif(bytes)?;
     item_metadata(&file, file.primary_id)
 }
 
@@ -129,7 +137,7 @@ pub struct Regions {
 
 /// Reads the region annotations (`rgan` items) of the primary image, without decoding pixels.
 pub fn read_regions(bytes: &[u8]) -> Result<Vec<Regions>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     item_regions(&file, file.primary_id)
 }
 
@@ -151,10 +159,14 @@ pub fn item_regions(file: &HeifFile<'_>, id: ItemId) -> Result<Vec<Regions>, Err
 /// that, from its EXIF data. Parse it with [`Iptc::parse`](crate::Iptc::parse).
 pub fn read_iptc(bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return Ok(exif_iptc(webp::read_metadata(bytes)?.exif));
     }
-    let file = webp::heif(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return Ok(exif_iptc(tiff::read_metadata(bytes)?.exif));
+    }
+    let file = format::heif(bytes)?;
     item_iptc(&file, file.primary_id)
 }
 
@@ -653,7 +665,7 @@ fn encode_heif_exif_block(tiff: &[u8]) -> Result<Vec<u8>, Error> {
 /// HEIF/AVIF file (still images, grids, HDR gain-map files, and `.heics`/`.avis` sequences)
 /// without re-encoding pixels.
 pub fn remux_metadata(bytes: &[u8], patch: &MetadataPatch<'_>) -> Result<Vec<u8>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     remux_item_metadata(bytes, file.primary_id, patch)
 }
 
@@ -677,7 +689,7 @@ pub fn remux_item_metadata(
     id: ItemId,
     patch: &MetadataPatch<'_>,
 ) -> Result<Vec<u8>, Error> {
-    webp::refuse(bytes)?;
+    format::refuse(bytes)?;
     let tags = exif_tags_to_strip(patch);
     let exif_block = match patch.exif {
         MetadataAction::Keep if !tags.is_empty() => {
@@ -801,8 +813,8 @@ pub fn remux_metadata_reader<R: Read + Seek, W: Write>(
     writer: W,
     patch: &MetadataPatch<'_>,
 ) -> Result<(), RemuxError> {
-    if webp::is_webp(&webp::peek(&mut reader)?) {
-        return Err(heifer_isobmff::Error::Unimplemented(webp::REFUSED).into());
+    if let Some(why) = format::refused(&format::peek(&mut reader)?) {
+        return Err(heifer_isobmff::Error::Unimplemented(why).into());
     }
     let tags = exif_tags_to_strip(patch);
     let exif_block =

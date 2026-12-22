@@ -17,7 +17,8 @@
 //! [`EncodeOptions::format`] selects 4:2:2, full-resolution chroma (4:4:4) or lossless GBR coding instead.
 //! With the `avif-encoder` feature, [`EncodeOptions::codec`] writes AVIF files instead (AV1,
 //! 8/10/12-bit, 4:2:0, 4:2:2, 4:4:4 or lossless, with alpha). With the `webp-encoder` feature, it
-//! writes WebP files too (8-bit, 4:2:0 or lossless, with alpha).
+//! writes WebP files too (8-bit, 4:2:0 or lossless, with alpha), and with `tiff-encoder`, TIFF
+//! ones (8 or 16 bits, lossless, with alpha).
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
@@ -31,6 +32,8 @@ use crate::{Error, HdrImage, Image, Metadata};
 
 #[cfg(feature = "avif-encoder")]
 mod avif;
+#[cfg(feature = "tiff-encoder")]
+mod tiff;
 #[cfg(feature = "webp-encoder")]
 mod webp;
 
@@ -103,6 +106,16 @@ pub enum EncodeCodec {
     /// ICC profile to describe them.
     #[cfg(feature = "webp-encoder")]
     WebP,
+    /// A TIFF file (requires the `tiff-encoder` feature), always lossless: the quality, the speed
+    /// and the format have no effect.
+    ///
+    /// Images of more than 8 bits per sample are stored on 16, and gray ones on a single channel,
+    /// unless their ICC profile is an RGB one. A profile that is neither for RGB nor for gray
+    /// pixels is left out. [`Error::Unsupported`]: sequences, gain maps, HDR light levels, IPTC
+    /// items, and colours other than sRGB ([`EncodeOptions::nclx`]) without an ICC profile. The
+    /// `heifer-tiff` crate has more options, such as tiles and other compressions.
+    #[cfg(feature = "tiff-encoder")]
+    Tiff,
 }
 
 /// Encoding options.
@@ -125,12 +138,12 @@ pub struct EncodeOptions {
     pub speed: EncodeSpeed,
     /// Chroma format and coding mode. Default: [`EncodeFormat::Ycbcr420`].
     pub format: EncodeFormat,
-    /// Codec, and so file type: HEIC, AVIF or WebP. Default: [`EncodeCodec::Hevc`].
+    /// Codec, and so file type: HEIC, AVIF, WebP or TIFF. Default: [`EncodeCodec::Hevc`].
     pub codec: EncodeCodec,
     /// Optional explicit H.273 `nclx` `(primaries, transfer, matrix)` code points.
     /// When `None`, defaults to sRGB `(1, 13, 6)` (or `(1, 13, 0)` for lossless).
     pub nclx: Option<(u16, u16, u16)>,
-    /// Optional explicit coded bit depth (`8`, `10`, or `12` for AV1).
+    /// Optional explicit coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF).
     /// When `None`, matches the input bit depth (clamped to codec support).
     pub bit_depth: Option<u8>,
     /// How many times an encoded image sequence plays; `0` (the default) means forever. Only for
@@ -238,7 +251,7 @@ impl EncodeOptions {
         self
     }
 
-    /// Sets an explicit target coded bit depth (`8`, `10`, or `12` for AV1).
+    /// Sets an explicit target coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF).
     #[must_use]
     pub const fn with_bit_depth(mut self, bit_depth: u8) -> Self {
         self.bit_depth = Some(bit_depth);
@@ -306,6 +319,21 @@ impl EncodeOptions {
         false
     }
 
+    pub(crate) fn is_tiff(&self) -> bool {
+        #[cfg(feature = "tiff-encoder")]
+        return self.codec == EncodeCodec::Tiff;
+        #[cfg(not(feature = "tiff-encoder"))]
+        false
+    }
+
+    /// Whether `nclx` says sRGB, or nothing.
+    #[cfg(any(feature = "webp-encoder", feature = "tiff-encoder"))]
+    fn is_srgb(&self) -> bool {
+        self.nclx.is_none_or(|(primaries, transfer, _)| {
+            matches!((primaries, transfer), (1 | 2, 0 | 2 | 13))
+        })
+    }
+
     fn sequence_keyframe_interval(&self) -> usize {
         if self.keyframe_interval == 0 {
             SEQUENCE_KEYFRAME_INTERVAL
@@ -328,6 +356,9 @@ impl EncodeOptions {
         }
         if self.is_webp() {
             return 8;
+        }
+        if self.is_tiff() {
+            return if wanted > 8 { 16 } else { 8 };
         }
         if wanted > 8 { 10 } else { 8 }
     }
@@ -430,7 +461,7 @@ pub fn encode_to_size(
             },
         )
     };
-    if options.format == EncodeFormat::Lossless {
+    if options.format == EncodeFormat::Lossless || options.is_tiff() {
         let heic = encode(100)?;
         return if heic.len() <= max_bytes {
             Ok((heic, 100))
@@ -497,6 +528,9 @@ pub fn encode_sequence_with_metadata(
     let first = frames
         .first()
         .ok_or(Error::Invalid("image sequence without frames"))?;
+    if options.is_tiff() {
+        return Err(Error::Unsupported("image sequences in TIFF files".into()));
+    }
     check_image(first)?;
     if durations.len() != frames.len() {
         return Err(Error::Invalid("one duration per frame is needed"));
@@ -894,6 +928,9 @@ pub fn encode_hdr_with_metadata(
     if options.is_webp() {
         return Err(Error::Unsupported("HDR gain maps in WebP files".into()));
     }
+    if options.is_tiff() {
+        return Err(Error::Unsupported("HDR gain maps in TIFF files".into()));
+    }
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -1083,7 +1120,7 @@ const COLOR_GBR: ColorInfo = ColorInfo::Nclx {
 };
 
 /// Encodes an image given by a function returning the RGBA pixel at an index, of `bit_depth`
-/// (8 or 10) bits per sample, with its metadata.
+/// (8, 10, 12 or 16) bits per sample, with its metadata.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_pixels(
     width: u32,
@@ -1098,6 +1135,14 @@ pub(crate) fn encode_pixels(
     if options.codec == EncodeCodec::WebP {
         let metadata = metadata.unwrap_or(const { &Metadata::new() });
         return webp::encode_pixels(width, height, has_alpha, metadata, options, pixel);
+    }
+    #[cfg(feature = "tiff-encoder")]
+    if options.codec == EncodeCodec::Tiff {
+        let (size, metadata) = (
+            (width, height),
+            metadata.unwrap_or(const { &Metadata::new() }),
+        );
+        return tiff::encode_pixels(size, bit_depth, has_alpha, metadata, options, pixel);
     }
     let mut writer = HeifWriter::new();
     encode_into(

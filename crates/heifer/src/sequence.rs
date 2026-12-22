@@ -15,7 +15,9 @@ use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
 use crate::color::{ColorParams, effective_rgb_depth, frame_to_rgba_sized};
-use crate::{DecodeControl, Error, Image, Options, webp};
+#[cfg(feature = "webp")]
+use crate::webp;
+use crate::{DecodeControl, Error, Image, Options, format};
 
 /// One frame of a sequence.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,7 +64,7 @@ impl SequenceInfo {
 /// The main track: the first picture or video track that is not a thumbnail or auxiliary
 /// track of another one.
 pub(crate) fn main_track(bytes: &[u8]) -> Result<Option<Track>, Error> {
-    webp::refuse(bytes)?;
+    format::refuse(bytes)?;
     Ok(parse_tracks(bytes)?.into_iter().find(|t| {
         matches!(&t.handler.0, b"pict" | b"vide")
             && !t
@@ -148,11 +150,15 @@ pub(crate) fn sequence_summary(
 }
 
 /// The main image sequence of a HEIF file, or `None` if it has none. With the `webp` feature,
-/// also the animation of a WebP file.
+/// also the animation of a WebP file. TIFF files have none.
 pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return webp::read_sequence(bytes);
+    }
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return Ok(None);
     }
     let Some(track) = main_track(bytes)? else {
         return Ok(None);
@@ -248,7 +254,7 @@ fn decode_sequence_frame_impl(
     control: Option<DecodeControl>,
 ) -> Result<Image, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return webp::decode_frame(bytes, index, options, control.as_ref())?.ok_or(NO_SEQUENCE);
     }
     let track = main_track(bytes)?.ok_or(NO_SEQUENCE)?;
@@ -400,7 +406,7 @@ impl<'a> SequenceFrames<'a> {
     ) -> Result<Self, Error> {
         let bytes = bytes.into();
         #[cfg(feature = "webp")]
-        if webp::is_webp(&bytes) {
+        if format::is_webp(&bytes) {
             let frames = webp::Frames::new(&bytes, options, control)?.ok_or(NO_SEQUENCE)?;
             return Ok(Self(Frames::WebP(frames)));
         }

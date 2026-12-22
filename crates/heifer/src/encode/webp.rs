@@ -9,8 +9,6 @@ use crate::{Error, Image, Metadata};
 
 /// Refuses what other codecs keep and WebP cannot.
 fn check(metadata: &Metadata, options: &EncodeOptions) -> Result<(), Error> {
-    let srgb = !matches!(options.nclx, Some((primaries, transfer, _))
-        if !matches!((primaries, transfer), (1 | 2, 0 | 2 | 13)));
     let refused = if matches!(
         options.format,
         EncodeFormat::Ycbcr422 | EncodeFormat::Ycbcr444
@@ -18,7 +16,7 @@ fn check(metadata: &Metadata, options: &EncodeOptions) -> Result<(), Error> {
         "4:2:2 and 4:4:4 pictures: use 4:2:0 or lossless"
     } else if options.bit_depth.is_some_and(|depth| depth > 8) {
         "more than 8 bits per sample"
-    } else if metadata.icc_profile.is_none() && !srgb {
+    } else if metadata.icc_profile.is_none() && !options.is_srgb() {
         "colours other than sRGB without an ICC profile"
     } else if metadata.iptc.is_some() {
         "IPTC metadata outside of EXIF and XMP"

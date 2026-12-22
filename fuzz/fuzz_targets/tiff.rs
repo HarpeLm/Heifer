@@ -54,7 +54,7 @@ fn decode_case(data: &[u8]) {
     let count = page_count(data);
     let image = decode_with_options(data, &OPTIONS);
     let rgba = decode_rgba8_with_options(data, &OPTIONS);
-    let first = decode_page_with_options(data, 0, &OPTIONS);
+    let first = decode_page_with_options::<u16>(data, 0, &OPTIONS);
     assert_eq!(first, image, "page 0 differs from decode");
     assert_eq!(
         rgba.is_ok(),
@@ -98,7 +98,7 @@ fn decode_case(data: &[u8]) {
             assert_eq!(images.len(), count, "decoded page count differs");
         }
         for (index, expected) in images.iter().enumerate() {
-            let page = decode_page_with_options(data, index, &OPTIONS).expect("decodable page");
+            let page = decode_page_with_options::<u16>(data, index, &OPTIONS).expect("decodable page");
             assert_eq!(&page, expected, "page {index} differs from decode_all");
         }
     }
@@ -184,7 +184,7 @@ fn encode_case(data: &[u8]) {
             let all = decode_all_with_options(&bytes, &OPTIONS).expect("encoded file decodes");
             assert_eq!(all, vec![expected8(&first), expected8(&second)]);
             assert_eq!(page_count(&bytes), Ok(2));
-            let second_page = decode_page_with_options(&bytes, 1, &OPTIONS).expect("page 1");
+            let second_page = decode_page_with_options::<u16>(&bytes, 1, &OPTIONS).expect("page 1");
             assert_eq!(second_page, expected8(&second));
         }
     } else {
@@ -211,7 +211,7 @@ fn encode_case(data: &[u8]) {
             let all = decode_all_with_options(&bytes, &OPTIONS).expect("encoded file decodes");
             assert_eq!(all, vec![expected16(&first), expected16(&second)]);
             assert_eq!(page_count(&bytes), Ok(2));
-            let second_page = decode_page_with_options(&bytes, 1, &OPTIONS).expect("page 1");
+            let second_page = decode_page_with_options::<u16>(&bytes, 1, &OPTIONS).expect("page 1");
             assert_eq!(second_page, expected16(&second));
         }
     }

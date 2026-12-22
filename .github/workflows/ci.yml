@@ -39,12 +39,17 @@ jobs:
       - run: cargo clippy -p heifer --no-default-features --features webp --all-targets -- -D warnings
       # WebP encoding alone.
       - run: cargo clippy -p heifer --no-default-features --features webp-encoder --all-targets -- -D warnings
+      # TIFF decoding, then encoding, alone.
+      - run: cargo clippy -p heifer --no-default-features --features tiff --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features tiff-encoder --all-targets -- -D warnings
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features heic,image
       - run: cargo test -p heifer --no-default-features --features avif,image
       - run: cargo test -p heifer --no-default-features --features webp
       - run: cargo test -p heifer --no-default-features --features webp-encoder
+      - run: cargo test -p heifer --no-default-features --features tiff
+      - run: cargo test -p heifer --no-default-features --features tiff-encoder
   # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
   msrv:
     runs-on: ubuntu-latest
@@ -62,7 +67,8 @@ jobs:
   # re-exports from `heifer-core`: the tool does not follow re-exports and calls them removed. While
   # 1.9.0 is the latest release, compare with e6eeaaf, the commit that moved them and broke nothing
   # else; the next release ends this by itself. `heifer/tests/api_traits.rs` checks the four.
-  # Once heifer-webp-dec and heifer-webp-enc are published, add them: they have no baseline yet.
+  # Once heifer-webp-dec, heifer-webp-enc and heifer-tiff are published, add them: they have no
+  # baseline yet.
   semver:
     runs-on: ubuntu-latest
     steps:
@@ -158,7 +164,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           set -euo pipefail
-          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-tiff heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
             cmp -s LICENSE-MIT "crates/$p/LICENSE-MIT"
             cmp -s LICENSE-APACHE "crates/$p/LICENSE-APACHE"
             cargo package -p "$p" --list --allow-dirty | grep -qx "LICENSE-MIT"

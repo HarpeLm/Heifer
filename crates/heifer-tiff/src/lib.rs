@@ -99,7 +99,7 @@ pub struct ImageInfo {
     pub compression: Compression,
     /// Orientation tag of the page.
     pub orientation: Orientation,
-    /// Number of pages in the file.
+    /// Number of pages in the file, or of those before a damaged link between them.
     pub page_count: usize,
 }
 
@@ -113,12 +113,16 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
     let tiff = ifd::Tiff::parse(&data)?;
     let layout = Layout::parse(&tiff, &tiff.ifd(tiff.first_ifd)?)?;
     layout.check_limits(options, layout.whole())?;
-    Ok(describe(&layout, count_pages(&tiff)?))
+    Ok(describe(&layout, readable_pages(&tiff).len()))
 }
 
-fn count_pages(tiff: &ifd::Tiff<'_>) -> Result<usize, Error> {
-    tiff.pages()
-        .try_fold(0, |count, page| page.map(|_| count + 1))
+/// The offsets of the pages before a damaged link, which is no reason to refuse them.
+fn readable_pages(tiff: &ifd::Tiff<'_>) -> Vec<u64> {
+    let mut pages: Vec<_> = tiff.pages().map_while(Result::ok).collect();
+    if pages.is_empty() {
+        pages.push(tiff.first_ifd);
+    }
+    pages
 }
 
 fn describe(layout: &Layout, page_count: usize) -> ImageInfo {
@@ -183,7 +187,9 @@ pub fn decode_samples_with_options(data: &[u8], options: &Options) -> Result<Sam
 
 /// The number of pages (IFDs) in the file.
 pub fn page_count(data: &[u8]) -> Result<usize, Error> {
-    count_pages(&ifd::Tiff::parse(&data)?)
+    let tiff = ifd::Tiff::parse(&data)?;
+    tiff.pages()
+        .try_fold(0, |count, page| page.map(|_| count + 1))
 }
 
 /// Decodes one page, counting from zero.
@@ -191,12 +197,12 @@ pub fn decode_page(data: &[u8], page: usize) -> Result<Image, Error> {
     decode_page_with_options(data, page, &Options::default())
 }
 
-/// Like [`decode_page`], with explicit limits.
-pub fn decode_page_with_options(
+/// Like [`decode_page`], with explicit limits, and like [`decode_rgba8`] for an image of `u8`.
+pub fn decode_page_with_options<S: Sample>(
     data: &[u8],
     page: usize,
     options: &Options,
-) -> Result<Image, Error> {
+) -> Result<Image<S>, Error> {
     decode::decode_page(data, page, options)
 }
 
@@ -261,7 +267,7 @@ impl<R: Read + Seek + Send> Decoder<R> {
         let tiff = ifd::Tiff::parse(&source)?;
         let page = tiff.ifd(tiff.first_ifd)?;
         let layout = Layout::parse_streamed(&tiff, &page)?;
-        let pages = tiff.pages().collect::<Result<Vec<_>, _>>()?;
+        let pages = readable_pages(&tiff);
         let info = describe(&layout, pages.len());
         Ok(Self {
             source,

@@ -139,6 +139,10 @@ impl<'a> Tiff<'a> {
 
     /// The IFD of a page, counting from zero.
     pub(crate) fn page(&self, page: usize) -> Result<Ifd, Error> {
+        // The first one can be read even if its link to the next one is damaged.
+        if page == 0 {
+            return self.ifd(self.first_ifd);
+        }
         let offset = self.pages().nth(page);
         self.ifd(offset.ok_or(Error::Corrupt("page index out of range"))??)
     }

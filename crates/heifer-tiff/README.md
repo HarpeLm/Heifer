@@ -40,7 +40,7 @@ The public API uses heifer's `Image`, so decoded TIFFs work with the rest of the
 
 ```rust
 let bytes = std::fs::read("photo.tiff")?;
-let image = heifer_tiff::decode(&bytes)?; // Image<u16>, bit_depth is 8 or 16
+let image = heifer_tiff::decode(&bytes)?; // Image<u16>, with the bit depth of the file, up to 16
 let rgba = image.to_rgba8();
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

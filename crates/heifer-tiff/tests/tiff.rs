@@ -922,7 +922,7 @@ fn corrupt_offsets_compression_and_cycles() {
     assert_eq!(decode_all(&cyclic), Err(Error::Corrupt("IFD cycle")));
     assert!(decode(&cyclic).is_ok());
     assert_eq!(
-        decode_page_with_options(&cyclic, 1, &Options::default()),
+        decode_page_with_options::<u16>(&cyclic, 1, &Options::default()),
         Err(Error::Corrupt("IFD cycle"))
     );
 }

@@ -20,6 +20,7 @@ heifer-hevc-enc = { path = "crates/heifer-hevc-enc", version = "=1.9.0" }
 heifer-av1-enc = { path = "crates/heifer-av1-enc", version = "=1.9.0" }
 heifer-webp-dec = { path = "crates/heifer-webp-dec", version = "=1.9.0" }
 heifer-webp-enc = { path = "crates/heifer-webp-enc", version = "=1.9.0" }
+heifer-tiff = { path = "crates/heifer-tiff", version = "=1.9.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
