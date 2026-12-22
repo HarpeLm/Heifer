@@ -376,6 +376,13 @@ fn decode_coded_typed<S: Sample>(
         && frame.tiles.len() == tile_rows * tile_cols
         && ti.mi_row_starts.len() == tile_rows + 1
         && ti.mi_row_starts[1..tile_rows].iter().all(|&r| r % 16 == 0);
+    let threads = if pipelined && !fh.is_intra() {
+        // Threads in excess wait for the tiles of an inter frame, and wake each other up.
+        let tile_area = fh.frame_width as usize * fh.frame_height as usize / frame.tiles.len();
+        threads.min(frame.tiles.len() * (1 + tile_area / (2 * INTER_AREA)))
+    } else {
+        threads
+    };
     let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par || pipelined);
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
