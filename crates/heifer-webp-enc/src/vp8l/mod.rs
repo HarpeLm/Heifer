@@ -290,6 +290,10 @@ impl Settings {
             if look.is_quick() {
                 settings.coding.passes = 2;
                 settings.group_tiles((3, 4));
+            } else if density < SIMPLE {
+                settings.coding.passes = 2;
+                settings.coding.search.near = 12;
+                settings.coding.search.depth = 8;
             } else if density >= SMOOTH && pixels <= DETAILED {
                 settings.predictor_bits = 3;
                 settings.rounds = 2;
