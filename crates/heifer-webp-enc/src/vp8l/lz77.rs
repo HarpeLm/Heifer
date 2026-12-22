@@ -201,7 +201,8 @@ const fn mix(a: u32, b: u32) -> u32 {
 }
 
 impl Chains {
-    pub(super) fn new(px: &[u32]) -> Self {
+    /// `with_short` is whether to link the places with the same two pixels: [`greedy`] does without.
+    pub(super) fn new(px: &[u32], with_short: bool) -> Self {
         let mut run_end = 0;
         let short = (0..px.len()).map(|i| {
             let (p, q) = (px[i], px.get(i + 1).copied().unwrap_or(0));
@@ -216,7 +217,11 @@ impl Chains {
             };
             mix(p, key)
         });
-        let short = link(short, px.len());
+        let short = if with_short {
+            link(short, px.len())
+        } else {
+            Vec::new()
+        };
         // Hashes of 2, 4, then 8 pixels, each from two of half the length.
         let mut hashes = px.to_vec();
         for half in [1, 2, 4] {
@@ -255,7 +260,8 @@ pub(super) fn greedy(
     let near = Near::new(width);
     let around = [1, width, width + 1, width.max(2) - 1].map(|d| (d, near.code_of(d)));
     let around = &around[..if diagonals { 4 } else { 2 }];
-    let mut tokens = Vec::with_capacity(px.len() / 2);
+    // Growing would copy it, at the time when the most memory is in use.
+    let mut tokens = Vec::with_capacity(px.len());
     let mut i = 0;
     while i < px.len() {
         let limit = (px.len() - i).min(MAX_LENGTH);
@@ -351,7 +357,12 @@ pub(super) fn optimal(
             px, width, hits, chains, groups, &near, &prices, search, range,
         )
     });
-    bands.concat()
+    let mut tokens = Vec::with_capacity(bands.iter().map(Vec::len).sum());
+    // Frees each band once copied.
+    for band in bands {
+        tokens.extend(band);
+    }
+    tokens
 }
 
 #[inline]
