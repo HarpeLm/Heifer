@@ -367,7 +367,8 @@ fn decode_picture_with_workspace(
     let has_crop = !allow_u8 && sps.conf_win_offsets != [0; 4];
     // Kept for the next picture if small, as grid tiles are; it would only add to the peak
     // memory of a large one.
-    let pixels = sps.pic_width_in_luma_samples * sps.pic_height_in_luma_samples;
+    let pixels =
+        u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples);
     let keep_buffers = pixels <= 1 << 22;
     if keep_buffers {
         ws.pic = pic.into_buffers();
