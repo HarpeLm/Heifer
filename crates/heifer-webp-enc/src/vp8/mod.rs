@@ -194,6 +194,7 @@ fn encode_picture(
             base_step(config.quality, search.effort.trellis),
             &weights,
             single_mode,
+            if config.sharp_yuv { SHARP_UV_DC } else { 0 },
         );
         let default_costs = TokenCosts::new(&DEFAULT_COEFF_PROBS);
         let mut pass = Pass {
@@ -346,6 +347,9 @@ const HARD_LAMBDA: f32 = 0.04;
 const CHROMA_WEIGHT: f32 = 1.5;
 /// The same when colours matter more.
 const SHARP_CHROMA_WEIGHT: f32 = 2.0;
+/// Offset of the quantizer index of chroma DC then: the finest that the format allows. It costs luma
+/// 2% on graphics.
+const SHARP_UV_DC: i32 = -15;
 
 /// Quantizers of the segments, and what each macroblock is coded with.
 struct Plan {
@@ -359,7 +363,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(source: &Planes, step: f32, weights: &Weights, one_segment: bool) -> Self {
+    fn new(source: &Planes, step: f32, weights: &Weights, one_segment: bool, uv_dc: i32) -> Self {
         // The best step goes with the square root of the cost of a bit: these are the logarithms
         // of the steps, over the base one.
         let mut targets: Vec<f32> = weights
@@ -403,6 +407,7 @@ impl Plan {
         let target = f32::from(AC_QUANT[middle as usize]) * Y2_AC_RATIO;
         let deltas = IndexDeltas {
             y2_ac: (nearest_index(target) - middle).min(15),
+            uv_dc,
         };
         let mut counts = [0usize; 4];
         for planned in &segment_map {
