@@ -6,7 +6,7 @@ use heifer_webp_dec::vp8::predict::{chroma8, luma16};
 use heifer_webp_dec::vp8::tables::{BlockMode, SubMode, ZIGZAG};
 use heifer_webp_dec::vp8::transform::{idct_add, idct_dc_add, iwht};
 
-use super::convert::Planes;
+use super::convert::{Planes, same_shown};
 use super::modes::{MODE_COSTS, sub_candidates};
 use super::quant::{Lanes, Quantized, Quantizer, Steps, dequantize, fdct, fwht, round, trellis};
 use super::tokens::{CHROMA, TokenBuffer, TokenCosts, Y_AFTER_Y2, Y_WITH_DC, Y2};
@@ -46,10 +46,6 @@ pub struct Planned {
     pub close: bool,
 }
 
-/// Weight of the chroma error against that of luma. More than one: a chroma sample covers four
-/// pixels, and changes all of red, green and blue.
-pub const CHROMA_WEIGHT: f32 = 2.0;
-
 /// Everything the decisions depend on, besides the neighbours. It does not change during a pass:
 /// that is what makes the output independent of the number of threads.
 pub struct Pass<'a> {
@@ -62,6 +58,8 @@ pub struct Pass<'a> {
     /// that of the pixels).
     pub lambda_map: &'a [f32],
     pub costs: &'a TokenCosts,
+    /// Weight of the chroma error against that of luma.
+    pub chroma_weight: f32,
     pub effort: Effort,
     /// Weight of the bits of 4×4 modes, over one to have fewer of them.
     pub mode_weight: f32,
@@ -265,6 +263,27 @@ struct Choice {
     cost: f32,
 }
 
+impl Choice {
+    /// Of a macroblock nobody sees: as few bits as possible.
+    fn hidden(y_buf: &Luma16) -> Self {
+        Self {
+            luma: LumaChoice::Whole(WholeLuma {
+                mode: BlockMode::Dc,
+                y2: Quantized::default(),
+                blocks: [Quantized::default(); 16],
+                cost: 0.0,
+            }),
+            split_buf: *y_buf,
+            chroma: ChromaChoice {
+                mode: BlockMode::Dc,
+                blocks: [Quantized::default(); 8],
+                cost: 0.0,
+            },
+            cost: 0.0,
+        }
+    }
+}
+
 struct SplitLuma {
     cost: f32,
     modes: [SubMode; 16],
@@ -349,14 +368,19 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
             }
         }
 
-        let mut choice = block.decide(&y_buf, &uv_buf);
+        let hidden = source.coverage[mb] == 0.0;
+        let mut choice = if hidden {
+            Choice::hidden(&y_buf)
+        } else {
+            block.decide(&y_buf, &uv_buf)
+        };
         let mut segment = planned.segment;
         let try_second = match pass.effort.quantizers {
             Quantizers::Planned => false,
             Quantizers::Close => planned.close,
             Quantizers::Two => true,
         };
-        if try_second && planned.second != segment {
+        if !hidden && try_second && planned.second != segment {
             let bits = |s: u8| block.lambda * pass.segment_bits[usize::from(s & 3)];
             let quantizer = &pass.quantizers[usize::from(planned.second & 3)];
             let other = Block { quantizer, ..block };
@@ -527,7 +551,7 @@ impl Block<'_> {
         Choice {
             luma,
             split_buf,
-            cost: luma_cost + chroma.cost * CHROMA_WEIGHT,
+            cost: luma_cost + chroma.cost * self.pass.chroma_weight,
             chroma,
         }
     }
@@ -745,8 +769,10 @@ impl Block<'_> {
                 // Transposed, as the transform wants them.
                 let (i, j) = (k % 4, k / 4);
                 let src = i16::from(self.luma[(y * 4 + i) * 16 + x * 4 + j]);
+                let (low, high) = same_shown(src);
                 for (c, &p) in row.iter_mut().zip(&predicted[i * 4 + j]) {
-                    *c = src - i16::from(p);
+                    let p = i16::from(p);
+                    *c = (low - p).max(0) + (high - p).min(0);
                 }
             }
             fdct(&mut coeffs);
@@ -769,15 +795,42 @@ impl Block<'_> {
                     best = (cost, m, block);
                 }
             });
-            let (cost, m, block) = best;
+            let (mut cost, m, mut block) = best;
+            let mut reconstruct = |block: &Quantized| {
+                for i in 0..4 {
+                    let row: [u8; 4] = std::array::from_fn(|j| predicted[i * 4 + j][m]);
+                    buf[pos + i * STRIDE..][..4].copy_from_slice(&row);
+                }
+                if block.nonzero {
+                    idct_add(&dequantize(&block.levels, steps), buf, pos, STRIDE);
+                }
+                // The transposed residual of the closest pixels that look like the source, when
+                // they are not the source.
+                let mut target: Lanes<1> = [[0]; 16];
+                let mut moved = false;
+                for (k, target) in target.iter_mut().enumerate() {
+                    let (i, j) = (k % 4, k / 4);
+                    let src = i16::from(self.luma[(y * 4 + i) * 16 + x * 4 + j]);
+                    let (low, high) = same_shown(src);
+                    let closest = i16::from(buf[pos + i * STRIDE + j]).clamp(low, high);
+                    moved |= closest != src;
+                    target[0] = closest - i16::from(predicted[i * 4 + j][m]);
+                }
+                moved.then_some(target)
+            };
+            let moved = reconstruct(&block);
+            if let Some(mut target) = moved.filter(|_| self.pass.effort.trellis && block.nonzero) {
+                // The ringing of black and white costs nothing beyond them: with less to correct,
+                // the bits serve the other pixels.
+                fdct(&mut target);
+                let mut again = trellis(lane(&target, 0), 0, ctx, steps, costs, self.lambda);
+                again.cost += bit * mode_costs[m];
+                if again.cost < cost {
+                    (cost, block) = (again.cost, again);
+                    reconstruct(&block);
+                }
+            }
             total += cost;
-            for i in 0..4 {
-                let row: [u8; 4] = std::array::from_fn(|j| predicted[i * 4 + j][m]);
-                buf[pos + i * STRIDE..][..4].copy_from_slice(&row);
-            }
-            if block.nonzero {
-                idct_add(&dequantize(&block.levels, steps), buf, pos, STRIDE);
-            }
             out.modes[n] = SubMode::ALL[m];
             out.blocks[n] = block;
             above.luma[x] = block.nonzero;
@@ -792,7 +845,7 @@ impl Block<'_> {
     fn choose_chroma(&self, bufs: &[Chroma8; 2]) -> ChromaChoice {
         let steps = &self.quantizer.uv;
         // In units of the chroma error.
-        let lambda = self.lambda / CHROMA_WEIGHT;
+        let lambda = self.lambda / self.pass.chroma_weight;
         let mut candidates = [[[0i16; 8]; 16]; 4];
         let mut scores = [0f32; 4];
         let estimator = Estimator::new(steps, lambda);
