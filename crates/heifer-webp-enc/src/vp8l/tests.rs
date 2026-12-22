@@ -167,11 +167,7 @@ fn threads_do_not_change_the_bytes() {
             SpeedPreset::Thorough,
             SpeedPreset::Slow,
         ] {
-            let encode = |workers| {
-                let mut w = BitWriter::default();
-                encode_stream(&mut w, px.clone(), WIDTH, speed, true, workers);
-                w.finish()
-            };
+            let encode = |workers| encode_stream(px.clone(), WIDTH, speed, true, workers).finish();
             let one = encode(1);
             assert!(encode(3) == one && encode(16) == one, "{speed:?}");
         }
