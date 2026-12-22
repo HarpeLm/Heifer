@@ -110,7 +110,7 @@ pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), E
 pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
     let px = green(alpha);
     let px = ranked_rows(&px, width, 17);
-    rank_families(&px, width, transform::palette(&px).as_deref())[0].cost
+    rank_families(&px, width, alpha.len(), transform::palette(&px).as_deref())[0].cost
 }
 
 /// Pixels for an alpha plane: decoders read the green channel only.
@@ -408,7 +408,7 @@ fn encode_stream(
         encode_with(px, width, colours, family, &settings, workers)
     };
     let judged = ranked_rows(&px, width, if speed == SpeedPreset::Fast { 16 } else { 17 });
-    let mut families = rank_families(&judged, width, colours);
+    let mut families = rank_families(&judged, width, px.len(), colours);
     let look = Look {
         pixels: px.len(),
         density: families[0].cost / judged.len() as f32,
@@ -540,7 +540,7 @@ fn encode_nearly(
         weight: (weight * 256.0) as u32,
     };
     let judged = ranked_rows(&px, width, 17);
-    let mut families = rank_families(&judged, width, None);
+    let mut families = rank_families(&judged, width, px.len(), None);
     let look = Look {
         pixels: px.len(),
         density: families[0].cost / judged.len() as f32,
@@ -745,7 +745,13 @@ impl Candidate {
 const GREEN_TWICE: f32 = 1.02;
 
 /// Transforms that may suit an image, the best first.
-fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candidate> {
+/// `pixels` is their number in the whole image.
+fn rank_families(
+    px: &[u32],
+    width: usize,
+    pixels: usize,
+    colours: Option<&[u32]>,
+) -> Vec<Candidate> {
     let smooth = SMOOTH * px.len() as f32;
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
@@ -765,7 +771,16 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         predictor: false,
     };
     let mut ranking = vec![candidate(plain, 0, raw, &tokens)];
-    if colours.is_some() && px.len() <= SMALL {
+    if let Some(colours) = colours
+        && pixels <= SMALL
+    {
+        // Of small images, the palette itself is a large part.
+        let deltas = transform::palette_deltas(colours);
+        let mut w = BitWriter::default();
+        image::write_small(&mut w, &deltas, deltas.len());
+        ranking[0].cost += w.bits() as f32;
+    }
+    if colours.is_some() && pixels <= SMALL {
         // The palette itself may cost more than it saves.
         let tokens = lz77::greedy(px, width, FAR_MIN.0, false);
         let family = Family {
@@ -776,6 +791,11 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         let mut green = px.to_vec();
         transform::subtract_green(&mut green);
         ranking.push(candidate(family, 0, &green, &tokens));
+        let raw = Family {
+            subtract_green: false,
+            ..family
+        };
+        ranking.push(candidate(raw, 0, px, &tokens));
     }
     let mut green = px.to_vec();
     transform::subtract_green(&mut green);
