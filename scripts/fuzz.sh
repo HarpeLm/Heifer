@@ -67,7 +67,9 @@ done
 seed av1 "$ROOT/tests/fixtures/avif"
 seed av1 "$ROOT/crates/heifer-av1-dec/tests/streams"
 # Small synthetic pictures and animations, some large enough for several threads.
-seed webp "$ROOT/fuzz/webp-seeds"
+for t in webp decode parallel info image_decoder preview; do
+  seed "$t" "$ROOT/fuzz/webp-seeds"
+done
 [ -n "$(ls corpus/cabac)" ] || printf '\x1a\x00\x01\x02' > corpus/cabac/seed
 [ -n "$(ls corpus/encode)" ] || printf '\x10\x0c\x16\x00\x40\x80\xc0\xff\x20' > corpus/encode/seed
 [ -n "$(ls corpus/av1_encode)" ] || printf '\x21\x13\x50\x00\x40\x80\xc0\xff\x20\x10' > corpus/av1_encode/seed
@@ -138,6 +140,19 @@ run av1_encode    "$(share 1)" -max_len=8192
 run webp          "$(share 1)" -dict=dicts/webp.dict -max_len=400000
 run webp_encode   "$(share 1)" -max_len=8192
 
+# Why up to 5 problem inputs fail: in fork mode, libFuzzer only logs "deadly signal". The lines are
+# indented, for GitHub to take none as a command, and cut, as an assertion can print whole images.
+explain() {
+  local file
+  while read -r file; do
+    echo "  $file:"
+    { cargo +nightly fuzz run -O -s none "$(basename "$(dirname "$file")")" "$file" -- \
+        -rss_limit_mb=2048 -timeout=20 -malloc_limit_mb=1024 2>&1 < /dev/null || true; } \
+      | { grep -a -m 1 -A 3 -e 'panicked at' -e 'ERROR: libFuzzer' || echo "no failure this time"; } \
+      | cut -c 1-300 | sed 's/^/    /'
+  done < <(find artifacts -type f | head -n 5)
+}
+
 trap 'echo; echo "Stopping..."; kill $(jobs -p) 2>/dev/null; wait' INT TERM
 echo "Running. Follow progress with: tail -f fuzz/logs/hevc.log"
 wait
@@ -151,6 +166,7 @@ crashes=$(find artifacts -type f | wc -l | tr -d ' ')
 if [ "$crashes" -gt 0 ]; then
   echo "FOUND $crashes problem input(s):"
   find artifacts -type f | sed 's/^/  fuzz\//'
+  explain
   echo "Reproduce with: cd fuzz && cargo +nightly fuzz run <target> <file>"
   exit 1
 fi
