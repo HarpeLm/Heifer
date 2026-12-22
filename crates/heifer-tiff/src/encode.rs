@@ -11,6 +11,22 @@ use crate::samples::{SampleData, Samples};
 use crate::tags::Compression;
 use crate::writer::{PageData, start_file, write_ifds};
 
+/// Gives `$use` the samples, whatever their type, and the SampleFormat tag for it.
+macro_rules! with_samples {
+    ($data:expr, |$samples:ident, $format:ident| $use:expr) => {
+        with_samples!(@ $data, $samples, $format, $use,
+            U8 1, U16 1, U32 1, U64 1, I8 2, I16 2, I32 2, I64 2, F32 3, F64 3)
+    };
+    (@ $data:expr, $samples:ident, $format:ident, $use:expr, $($kind:ident $value:literal),+) => {
+        match $data {
+            $(SampleData::$kind($samples) => {
+                let $format: u16 = $value;
+                $use
+            })+
+        }
+    };
+}
+
 /// Byte order of the encoded TIFF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -79,47 +95,49 @@ pub fn encode_pages<S: Sample>(
     encode_sources(&sources, options, endian)
 }
 
-/// Encodes gray, gray and alpha, RGB or RGBA samples of 8 or 16 bits, or 32-bit floating-point
-/// ones, as classic TIFF. Alpha is written as an unassociated extra sample.
+/// Encodes samples of any type, with any number of channels, as classic TIFF. Alpha is written as
+/// an unassociated extra sample.
 pub fn encode_samples(image: &Samples, options: &EncodeOptions) -> Result<Vec<u8>, Error> {
     let endian = endian(options);
     let channels = usize::from(image.channels);
-    if !(1..=4).contains(&channels) {
-        return Err(Error::UnsupportedSamplesPerPixel(image.channels.into()));
+    if !matches!(image.colours, 1 | 3)
+        || image.channels < image.colours
+        || image
+            .alpha
+            .is_some_and(|alpha| !(image.colours..image.channels).contains(&alpha))
+    {
+        return Err(Error::InvalidImage("channels do not match the colours"));
     }
-    let row = image.width as usize * channels;
-    let (length, bits) = match &image.data {
-        SampleData::U8(data) => (data.len(), 8),
-        SampleData::U16(data) => (data.len(), 16),
-        SampleData::F32(data) => (data.len(), 32),
-    };
+    let row = (image.width as usize)
+        .checked_mul(channels)
+        .ok_or(Error::Limits)?;
+    let (length, bits, format) = with_samples!(&image.data, |data, format| {
+        (
+            data.len(),
+            8 * size_of_val(&data[..data.len().min(1)]),
+            format,
+        )
+    });
     check_size(image.width, image.height, channels, length)?;
     let source = Source {
         width: image.width,
         height: image.height,
         channels,
         bits,
-        has_alpha: channels % 2 == 0,
+        format,
+        colours: image.colours.into(),
+        alpha: image.alpha.map(usize::from),
         bytes: match &image.data {
             SampleData::U8(data) => Some(data),
             _ => None,
         },
-        fill: Box::new(move |y, out| match &image.data {
-            SampleData::U8(data) => out.copy_from_slice(&data[y * row..][..row]),
-            SampleData::U16(data) => {
-                let samples = &data[y * row..][..row];
-                store(samples, out, |value: u16| match endian {
+        fill: Box::new(move |y, out| {
+            with_samples!(&image.data, |data, _format| {
+                store(&data[y * row..][..row], out, |value| match endian {
                     Endian::Little => value.to_le_bytes(),
                     Endian::Big => value.to_be_bytes(),
                 });
-            }
-            SampleData::F32(data) => {
-                let samples = &data[y * row..][..row];
-                store(samples, out, |value: f32| match endian {
-                    Endian::Little => value.to_le_bytes(),
-                    Endian::Big => value.to_be_bytes(),
-                });
-            }
+            });
         }),
     };
     encode_sources(&[source], options, endian)
@@ -158,9 +176,12 @@ struct Source<'a> {
     width: u32,
     height: u32,
     channels: usize,
-    /// 8, 16, or 32 for floating point.
     bits: usize,
-    has_alpha: bool,
+    /// The SampleFormat tag.
+    format: u16,
+    colours: usize,
+    /// The channel that is alpha.
+    alpha: Option<usize>,
     /// The whole image as the file stores it, if it already is.
     bytes: Option<&'a [u8]>,
     /// Writes a row as the file stores it.
@@ -191,7 +212,9 @@ fn image_source<S: Sample>(image: &Image<S>, endian: Endian) -> Result<Source<'_
         height: image.height,
         channels: if has_alpha { 4 } else { 3 },
         bits: bits.into(),
-        has_alpha,
+        format: 1,
+        colours: 3,
+        alpha: has_alpha.then_some(3),
         bytes: None,
         fill: Box::new(move |y, out| match (bits, has_alpha) {
             (8, false) => {
@@ -251,7 +274,7 @@ fn write_strips(
     let compression = options.compression;
     let predictor = match compression {
         Compression::Lzw | Compression::Deflate if options.predictor => {
-            if source.bits == 32 {
+            if source.format == 3 {
                 3
             } else {
                 2
@@ -335,7 +358,13 @@ fn write_strips(
                             &*line
                         }
                     };
-                    predict(line, out, source.channels, source.bits, endian, other);
+                    if predictor == 3 {
+                        let size = source.bits / 8;
+                        group_bytes(line, size, endian, other);
+                        predict(other, out, source.channels, 8, endian);
+                    } else {
+                        predict(line, out, source.channels, source.bits, endian);
+                    }
                 }
                 compress(compression, raw, row_bytes, target)
             },
@@ -354,8 +383,10 @@ fn write_strips(
         width: source.width,
         height: source.height,
         bits: source.bits as u16,
+        format: source.format,
         channels: source.channels as u16,
-        has_alpha: source.has_alpha,
+        colours: source.colours as u16,
+        alpha: source.alpha,
         compression: compression.code(),
         predictor,
         rows_per_strip: rows_per_strip as u32,
@@ -365,50 +396,57 @@ fn write_strips(
 }
 
 /// Replaces each sample of a row by its difference with the one before it in its channel.
-fn predict(
+fn predict(row: &[u8], out: &mut [u8], channels: usize, bits: usize, endian: Endian) {
+    macro_rules! differences {
+        ($($depth:pat => $type:ty),+) => {
+            match (bits, endian) {
+                $(
+                    ($depth, Endian::Little) => {
+                        differences(row, out, channels, |value, before| {
+                            <$type>::from_le_bytes(value)
+                                .wrapping_sub(<$type>::from_le_bytes(before))
+                                .to_le_bytes()
+                        });
+                    }
+                    ($depth, Endian::Big) => {
+                        differences(row, out, channels, |value, before| {
+                            <$type>::from_be_bytes(value)
+                                .wrapping_sub(<$type>::from_be_bytes(before))
+                                .to_be_bytes()
+                        });
+                    }
+                )+
+            }
+        };
+    }
+    differences!(8 => u8, 16 => u16, 32 => u32, _ => u64);
+}
+
+#[inline(always)]
+fn differences<const SIZE: usize>(
     row: &[u8],
     out: &mut [u8],
     channels: usize,
-    bits: usize,
-    endian: Endian,
-    scratch: &mut [u8],
+    subtract: impl Fn([u8; SIZE], [u8; SIZE]) -> [u8; SIZE],
 ) {
-    let difference_of_bytes = |row: &[u8], out: &mut [u8]| {
-        out[..channels].copy_from_slice(&row[..channels]);
-        for ((out, &value), &before) in out[channels..].iter_mut().zip(&row[channels..]).zip(row) {
-            *out = value.wrapping_sub(before);
-        }
-    };
-    match bits {
-        8 => difference_of_bytes(row, out),
-        16 => {
-            let (row, out) = (row.as_chunks::<2>().0, out.as_chunks_mut::<2>().0);
-            out[..channels].copy_from_slice(&row[..channels]);
-            let pairs = row[channels..].iter().zip(row);
-            for (out, (&value, &before)) in out[channels..].iter_mut().zip(pairs) {
-                *out = match endian {
-                    Endian::Little => u16::from_le_bytes(value)
-                        .wrapping_sub(u16::from_le_bytes(before))
-                        .to_le_bytes(),
-                    Endian::Big => u16::from_be_bytes(value)
-                        .wrapping_sub(u16::from_be_bytes(before))
-                        .to_be_bytes(),
-                };
-            }
-        }
-        _ => {
-            // Predictor 3: the bytes of the row grouped by weight, highest first.
-            let count = row.len() / 4;
-            for (weight, bytes) in scratch.chunks_exact_mut(count).enumerate() {
-                let position = match endian {
-                    Endian::Big => weight,
-                    Endian::Little => 3 - weight,
-                };
-                for (byte, sample) in bytes.iter_mut().zip(row.as_chunks::<4>().0) {
-                    *byte = sample[position];
-                }
-            }
-            difference_of_bytes(scratch, out);
+    let (row, out) = (row.as_chunks().0, out.as_chunks_mut().0);
+    out[..channels].copy_from_slice(&row[..channels]);
+    let pairs = row[channels..].iter().zip(row);
+    for (out, (&value, &before)) in out[channels..].iter_mut().zip(pairs) {
+        *out = subtract(value, before);
+    }
+}
+
+/// Groups the bytes of the samples of a row by weight, highest first, for predictor 3.
+fn group_bytes(row: &[u8], size: usize, endian: Endian, out: &mut [u8]) {
+    let count = row.len() / size;
+    for (weight, bytes) in out.chunks_exact_mut(count).enumerate() {
+        let position = match endian {
+            Endian::Big => weight,
+            Endian::Little => size - 1 - weight,
+        };
+        for (byte, sample) in bytes.iter_mut().zip(row.chunks_exact(size)) {
+            *byte = sample[position];
         }
     }
 }
