@@ -2,6 +2,9 @@
 
 use std::borrow::Cow;
 
+use heifer_webp_dec::container::{Bitstream, WebpFile};
+use heifer_webp_dec::vp8;
+
 use crate::error::Error;
 use crate::tags::Compression;
 use crate::{deflate, fax, jpeg, lzma, lzw, old_jpeg, zstd};
@@ -101,6 +104,15 @@ pub(crate) fn compress(
 fn decode_webp(input: &[u8], width: usize, channels: usize, out: &mut [u8]) -> Result<(), Error> {
     let pixels = out.len() / channels;
     // A thread of its own already reads each strip.
+    if channels == 3
+        && let Ok(file) = WebpFile::parse(input)
+        && let [frame] = &file.frames[..]
+        && let (Bitstream::Lossy(data), None) = (frame.bitstream, frame.alpha)
+        && (file.width as usize, file.height as usize * width * 3) == (width, out.len())
+        && (frame.width, frame.height) == (file.width, file.height)
+    {
+        return vp8::decode_rgb_with_threads(data, 1, out).map_err(|_| Error::Decompression);
+    }
     let image = heifer_webp_dec::decode_with_threads(input, pixels as u64, 1)
         .map_err(|_| Error::Decompression)?;
     if image.width as usize != width || image.rgba.len() < pixels * 4 {
