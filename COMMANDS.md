@@ -156,6 +156,54 @@ gh run watch            # follow a run live
 ```
 
 ```bash
-# Release: the tag starts the Release workflow (GitHub release + crates.io).
+gh run list --workflow release.yml --limit 5
+gh run list --workflow publish-npm.yml --limit 5
+```
+
+### Release
+
+All crates, the CLI and `heifer-js` share one version; one tag releases everything. Details in
+[CONTRIBUTING.md](CONTRIBUTING.md#releases).
+
+```bash
+# 1. Bump the version: root Cargo.toml (workspace.package.version + every "=X.Y.Z" path
+#    constraint), npm/package.json, and CHANGELOG.md (Unreleased -> X.Y.Z - date).
+#    Then check the exact constraints:
+cargo test --workspace --all-features
+git add -- Cargo.toml && git commit -m "chore(release): X.Y.Z" -- Cargo.toml && git push
+git add -- npm/package.json && git commit -m "chore(release): X.Y.Z" -- npm/package.json && git push
+git add -- CHANGELOG.md && git commit -m "docs(changelog): X.Y.Z" -- CHANGELOG.md && git push
+```
+
+```bash
+# 2. Tag main and push the tag.
+git checkout main && git pull --ff-only
 git tag -a vX.Y.Z -m "X.Y.Z — what changed" && git push origin vX.Y.Z
+```
+
+```bash
+# 3. Watch: Release (GitHub release, CLI archives, crates.io, @harpelm/heifer-cli)
+#    and Publish heifer-js (npm OIDC).
+gh run list --workflow release.yml --limit 1 --json databaseId,status,url --jq '.[0]'
+gh run list --workflow publish-npm.yml --limit 1 --json databaseId,status,url --jq '.[0]'
+gh run watch <run-id> -R HarpeLm/Heifer --exit-status
+```
+
+```bash
+# 4. Verify crates.io, npm, GitHub release and docs.rs.
+cargo info heifer
+npm view heifer-js version
+npm view @harpelm/heifer-cli version
+gh release view vX.Y.Z
+```
+
+```bash
+# 5. Retry a failed step: both publish jobs skip versions already on the registry,
+#    so re-running failed jobs on the same run is safe.
+gh run rerun <run-id> --failed
+```
+
+```bash
+# Optional: publish heifer-js without a tag (same version-skip logic).
+gh workflow run publish-npm.yml --ref main
 ```

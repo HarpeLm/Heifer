@@ -4,6 +4,7 @@ mod analysis;
 mod bool_enc;
 mod convert;
 mod filter;
+mod fit;
 mod frame;
 mod macroblock;
 mod modes;
@@ -18,6 +19,7 @@ use heifer_webp_dec::vp8::tables::{AC_QUANT, DEFAULT_COEFF_PROBS};
 
 use crate::vp8l::threads::effective;
 use crate::{Error, SpeedPreset};
+use analysis::Weights;
 use convert::Planes;
 use frame::{FilterParams, Frame, MAX_FIRST_PARTITION};
 use macroblock::{Effort, MbInfo, Pass, Planned, Quantizers, RowOutput, Wavefront};
@@ -36,6 +38,8 @@ pub struct Config {
     /// Number of threads (`0` = one per core; always one on WASM). The output does not depend on
     /// it.
     pub threads: usize,
+    /// Whether to fit the colours to what decoders show, for sharper edges between colours.
+    pub sharp_yuv: bool,
 }
 
 impl Default for Config {
@@ -44,6 +48,7 @@ impl Default for Config {
             quality: 75.0,
             speed: SpeedPreset::Medium,
             threads: 0,
+            sharp_yuv: false,
         }
     }
 }
@@ -63,6 +68,13 @@ impl Config {
         self
     }
 
+    /// Sets [`sharp_yuv`](Self::sharp_yuv).
+    #[must_use]
+    pub const fn with_sharp_yuv(mut self, sharp_yuv: bool) -> Self {
+        self.sharp_yuv = sharp_yuv;
+        self
+    }
+
     /// Sets [`threads`](Self::threads).
     #[must_use]
     pub const fn with_threads(mut self, threads: usize) -> Self {
@@ -74,7 +86,8 @@ impl Config {
 /// Largest width and height of a VP8 picture.
 const MAX_SIZE: u32 = 16383;
 
-/// Encodes an RGBA picture, whose alpha is ignored, to the payload of a `VP8 ` chunk.
+/// Encodes an RGBA picture to the payload of a `VP8 ` chunk. Alpha is not stored: it only says how
+/// much the colours matter.
 pub fn encode(width: u32, height: u32, rgba: &[u8], config: &Config) -> Result<Vec<u8>, Error> {
     encode_picture(width, height, rgba, config, MAX_FIRST_PARTITION).map(|(data, ..)| data)
 }
@@ -102,6 +115,36 @@ pub fn encode_with_reconstruction(
     Ok((data, coded.planes, filtered))
 }
 
+/// [`encode`], with the luma and chroma that decoders get.
+pub(crate) fn encode_shown(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    config: &Config,
+) -> Result<(Vec<u8>, [Vec<u8>; 3]), Error> {
+    let (data, coded, filter) = encode_picture(width, height, rgba, config, MAX_FIRST_PARTITION)?;
+    let Coded {
+        mb_w,
+        mut planes,
+        infos,
+        ..
+    } = coded;
+    let slices = planes.each_mut().map(|p| &mut p[..]);
+    filter::filter_rows(slices, mb_w, &infos, |info| {
+        filter.levels[usize::from(info.segment)]
+    });
+    // Without what completes the last macroblocks.
+    for (plane, (side, shift)) in planes.iter_mut().zip([(16, 0), (8, 1), (8, 1)]) {
+        let [columns, rows] = [width, height].map(|v| (v as usize).div_ceil(1 << shift));
+        let stride = mb_w * side;
+        for y in 1..rows {
+            plane.copy_within(y * stride..y * stride + columns, y * columns);
+        }
+        plane.truncate(rows * columns);
+    }
+    Ok((data, planes))
+}
+
 fn encode_picture(
     width: u32,
     height: u32,
@@ -124,10 +167,21 @@ fn encode_picture(
         return Err(Error::InvalidInput("the quality is not within 0 to 100"));
     }
     let threads = effective(config.threads);
-    let source = Planes::from_rgba(width as usize, height as usize, rgba, threads);
+    let source = Planes::from_rgba(
+        width as usize,
+        height as usize,
+        rgba,
+        config.sharp_yuv,
+        threads,
+    );
     let threads = threads.min(source.mb_h);
     let search = Search::new(config.speed);
-    let weights = analysis::error_weights(&source, threads);
+    let weights = Weights::new(&source, threads);
+    let chroma_weight = if config.sharp_yuv {
+        SHARP_CHROMA_WEIGHT
+    } else {
+        CHROMA_WEIGHT
+    };
 
     let mut coded = Coded::new(&source);
     // The modes of large pictures may not fit in the first partition: their bits then count for
@@ -136,6 +190,7 @@ fn encode_picture(
     // over 40 megapixels become common.
     for (mode_weight, single_mode) in [(1.0, false), (4.0, false), (16.0, false), (1.0, true)] {
         let plan = Plan::new(
+            &source,
             base_step(config.quality, search.effort.trellis),
             &weights,
             single_mode,
@@ -148,6 +203,7 @@ fn encode_picture(
             segment_map: &plan.segment_map,
             lambda_map: &plan.lambda_map,
             costs: &default_costs,
+            chroma_weight,
             effort: Effort {
                 sub: 1,
                 chroma: 1,
@@ -172,7 +228,8 @@ fn encode_picture(
                 source: &source,
                 planes: &coded.planes,
                 infos: &coded.infos,
-                weights: &weights,
+                weights: &weights.error,
+                chroma_weight,
                 steps: plan.indices.map(|i| f32::from(AC_QUANT[i as usize])),
                 sampling: search.filter_sampling,
             }
@@ -209,7 +266,7 @@ struct Search {
 impl Search {
     fn new(speed: SpeedPreset) -> Self {
         let effort = Effort {
-            luma: 1,
+            luma: 2,
             sub: 4,
             all_sub_modes: true,
             chroma: 2,
@@ -219,6 +276,7 @@ impl Search {
         match speed {
             SpeedPreset::Fast => Self {
                 effort: Effort {
+                    luma: 1,
                     sub: 1,
                     all_sub_modes: false,
                     chroma: 1,
@@ -243,7 +301,6 @@ impl Search {
             },
             SpeedPreset::Slow => Self {
                 effort: Effort {
-                    luma: 2,
                     sub: 5,
                     chroma: 3,
                     quantizers: Quantizers::Two,
@@ -280,10 +337,15 @@ pub(crate) fn quantizer_step(quality: f32) -> f32 {
 }
 
 /// Cost of a bit for each squared quantizer step, in squared error of the coefficients.
-const LAMBDA: f32 = 0.08;
+const LAMBDA: f32 = 0.065;
+/// The same for text and line art: what a dropped coefficient leaves shows on the flat areas around.
+const HARD_LAMBDA: f32 = 0.04;
 
-/// Pictures with fewer macroblocks have one segment: more would cost more than they save.
-const MIN_SEGMENTED: usize = 64;
+/// Weight of the chroma error against that of luma. More than one: a chroma sample covers four
+/// pixels, and changes all of red, green and blue.
+const CHROMA_WEIGHT: f32 = 1.5;
+/// The same when colours matter more.
+const SHARP_CHROMA_WEIGHT: f32 = 2.0;
 
 /// Quantizers of the segments, and what each macroblock is coded with.
 struct Plan {
@@ -297,27 +359,44 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(step: f32, weights: &[f32], one_segment: bool) -> Self {
+    fn new(source: &Planes, step: f32, weights: &Weights, one_segment: bool) -> Self {
         // The best step goes with the square root of the cost of a bit: these are the logarithms
         // of the steps, over the base one.
-        let targets: Vec<f32> = weights
+        let mut targets: Vec<f32> = weights
+            .error
             .iter()
-            .map(|w| (-0.5 * w.log2()).clamp(-1.3, 1.3))
-            .collect();
-        let lambda_map = targets
-            .iter()
-            .map(|t| LAMBDA * step * step * (2.0 * t).exp2())
+            .map(|w| (-0.5 * w.max(1e-6).log2()).clamp(-1.3, 1.3))
             .collect();
         let index = |target: f32| nearest_index(step * target.exp2());
-        let (mut segment_map, centres) = analysis::segments(&targets);
+        let (mut segment_map, centres) = analysis::segments(&targets, &source.coverage);
         let mut indices = centres.map(index);
         let segmented = !one_segment
-            && targets.len() >= MIN_SEGMENTED
-            && indices.iter().any(|&i| i != indices[0]);
+            && indices.iter().any(|&i| i != indices[0])
+            && weights.worth_segments(source, step, &targets, &segment_map);
         if !segmented {
+            // Right for the macroblocks that take the bits.
+            let (mut sum, mut textured) = (0.0, 0f32);
+            for (target, variance) in targets.iter().zip(&weights.variance) {
+                if *variance > analysis::FLAT {
+                    sum += target;
+                    textured += 1.0;
+                }
+            }
+            let mean = sum / textured.max(1.0);
+            targets.fill(mean);
             segment_map.fill(Planned::default());
-            indices = [index(targets.iter().sum::<f32>() / targets.len() as f32); 4];
+            indices = [index(mean); 4];
         }
+        let bit = LAMBDA + (HARD_LAMBDA - LAMBDA) * weights.hard;
+        let lambda_map = targets
+            .iter()
+            .zip(&weights.error)
+            .map(|(t, w)| {
+                let square = (2.0 * t).exp2();
+                // Bits are worth less still where alpha hides more than the steps can follow.
+                bit * step * step * square / (w * square).clamp(1e-3, 1.0)
+            })
+            .collect();
 
         // The offsets are shared by the segments: right for the middle one.
         let middle = nearest_index(step);

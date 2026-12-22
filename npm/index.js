@@ -1,5 +1,6 @@
 import init, {
   decode as wasmDecode,
+  decode_all as wasmDecodeAll,
   decode_display_p3 as wasmDecodeDisplayP3,
   decode_preview as wasmDecodePreview,
   decode_region as wasmDecodeRegion,
@@ -76,6 +77,11 @@ export async function readInfo(bytes) {
 export async function decode(bytes) {
   await (ready ??= load());
   return toDecodedImage(wasmDecode(ensureBytes(bytes)));
+}
+
+export async function decodeAll(bytes) {
+  await (ready ??= load());
+  return wasmDecodeAll(ensureBytes(bytes)).map(toDecodedImage);
 }
 
 export async function decodeDisplayP3(bytes) {

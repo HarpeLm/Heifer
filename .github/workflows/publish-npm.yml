@@ -1,0 +1,62 @@
+# Publishes the heifer-js npm package with trusted publishing (OIDC): no npm token is stored.
+# npm must trust this workflow on the package settings page (GitHub Actions, repository
+# HarpeLm/Heifer, workflow "publish-npm.yml", environment "npm", allow `npm publish`).
+name: Publish heifer-js
+
+on:
+  push:
+    tags:
+      - '**[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - name: Check version and skip if already published
+        id: version
+        working-directory: npm
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' ../Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$ver" ] && [ "$GITHUB_REF_NAME" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match workspace version $ver" >&2
+            exit 1
+          fi
+          if npm view "heifer-js@$ver" version >/dev/null 2>&1; then
+            echo "heifer-js@$ver is already published, skipping"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$ver" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build wasm package
+        if: steps.version.outputs.publish == 'true'
+        run: bash scripts/build-npm.sh
+      - name: Publish to npm
+        if: steps.version.outputs.publish == 'true'
+        working-directory: npm
+        run: |
+          set -euo pipefail
+          npm pkg set version="${{ steps.version.outputs.version }}"
+          npm publish --access public --ignore-scripts

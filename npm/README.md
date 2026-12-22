@@ -33,6 +33,26 @@ canvas.height = height;
 canvas.getContext("2d").putImageData(new ImageData(data, width, height), 0, 0);
 ```
 
+## Replace heic-decode
+
+`heifer-js/heic-decode` has the API of the `heic-decode` package: `decode({ buffer })` resolves to
+`{ width, height, data }` with RGBA pixels in a `Uint8ClampedArray`, and `decode.all({ buffer })`
+resolves to every top-level image as `{ width, height, decode() }` plus a no-op `dispose()`.
+Both `import` and `require` work. To migrate, change only the import:
+
+```js
+// const decode = require("heic-decode");
+import decode from "heifer-js/heic-decode";
+
+const { width, height, data } = await decode({ buffer });
+const images = await decode.all({ buffer });
+```
+
+As in `heic-decode`, the input must be a HEIC/HEIF buffer (a non-HEIC buffer rejects with
+`TypeError`). For AVIF or WebP files, use `decode(bytes)` from `heifer-js`. `decode.all` decodes
+all images at once and holds them in memory; files whose images together exceed heifer's pixel
+budget reject.
+
 ## Replace heic2any
 
 `heifer-js/heic2any` takes the same options as the `heic2any` package and returns the same `Blob`

@@ -5,7 +5,7 @@
 //! `brot`, `defl`, `zlib`), component/pixel/mixed/row/tile-component interleave, tiles, and chroma
 //! subsampling.
 
-use crate::color::{ColorParams, frame_view_to_rgba_sized_with_transfer};
+use crate::color::{ColorParams, effective_rgb_depth, frame_view_to_rgba_sized_with_transfer};
 use crate::hevc::DecodedFrameView;
 use crate::hevc::Frame;
 use crate::{Error, Image, Options, Sample, check_size};
@@ -536,6 +536,8 @@ pub(crate) fn info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, boo
         let cb = entry_of(&entries, Role::Cb)?;
         let cr = entry_of(&entries, Role::Cr)?;
         let bit_depth = luma.bit_depth.max(cb.bit_depth).max(cr.bit_depth) as u8;
+        let (params, _) = color_params_and_transfer(file, id)?;
+        let bit_depth = effective_rgb_depth(bit_depth, params.matrix);
         return Ok((width, height, bit_depth, has_alpha));
     }
     if entries.iter().any(|entry| entry.role == Role::Cyan) {

@@ -1,5 +1,6 @@
 //! Lossless bitstream, VP8L (RFC 9649 §3).
 
+mod alpha;
 mod bits;
 mod cluster;
 mod entropy;
@@ -13,6 +14,8 @@ mod transform;
 mod tests;
 
 use crate::{Error, SpeedPreset};
+pub use alpha::encode_alpha;
+pub(crate) use alpha::{check_alpha, encode_mask, encode_plane, estimate_plane};
 use bits::BitWriter;
 use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
@@ -76,47 +79,11 @@ pub(crate) fn encode_pixels(
     Ok(w.finish())
 }
 
-/// Encodes an alpha plane as the headerless stream of an `ALPH` chunk with lossless compression.
-/// `threads` is as for [`encode`].
-pub fn encode_alpha(
-    width: u32,
-    height: u32,
-    alpha: &[u8],
-    speed: SpeedPreset,
-    threads: usize,
-) -> Result<Vec<u8>, Error> {
-    check_alpha(width, height, alpha)?;
-    let threads = threads::effective(threads);
-    let mut w = BitWriter::default();
-    w.append(&encode_stream(
-        green(alpha).into(),
-        width as usize,
-        speed,
-        true,
-        threads,
-    ));
-    Ok(w.finish())
-}
-
-/// Checks the size of an alpha plane.
-pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), Error> {
-    if alpha.len() != checked_size(width, height)? {
-        return Err(Error::InvalidInput("wrong number of alpha bytes"));
-    }
-    Ok(())
-}
-
-/// Roughly the bits that [`encode_alpha`] takes, judged on bands of rows when the plane is large.
-pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
-    let px = green(alpha);
-    let px = ranked_rows(&px, width, 17);
-    rank_families(&px, width, alpha.len(), transform::palette(&px).as_deref())[0].cost
-}
-
-/// Pixels for an alpha plane: decoders read the green channel only.
-fn green(alpha: &[u8]) -> Vec<u32> {
-    let pixel = |&a| 0xff00_0000 | u32::from(a) << 8;
-    alpha.iter().map(pixel).collect()
+fn write_palette(w: &mut BitWriter, colours: &[u32]) {
+    w.put(1, 1);
+    w.put(3, 2);
+    w.put(colours.len() as u32 - 1, 8);
+    image::write_small(w, &transform::palette_deltas(colours), colours.len());
 }
 
 fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
@@ -963,9 +930,7 @@ fn encode_with(
     if let Some(colours) = colours
         && family.palette
     {
-        transform(&mut w, 3);
-        w.put(colours.len() as u32 - 1, 8);
-        image::write_small(&mut w, &transform::palette_deltas(colours), colours.len());
+        write_palette(&mut w, colours);
         px = transform::index_colours(&px, width, colours).into();
         width = transform::tiles(width, transform::bundling(colours.len()));
     }
