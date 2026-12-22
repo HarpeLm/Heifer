@@ -652,6 +652,24 @@ fn info_gives_the_decoded_depth_of_ycgco_r() {
         writer.set_primary(overlay);
         check("iovl", &writer.finish(), depth);
 
+        // Parameter sets in the data, where `hvc1` allows none, that contradict `hvcC`.
+        let other = encode_picture16_with(
+            64,
+            64,
+            Planes16 {
+                y: &samples,
+                chroma: Some((&samples, &samples)),
+                bit_depth: 10,
+            },
+            &CodingOptions::new(ChromaFormat::Chroma444, false),
+            &EncoderConfig::default().with_colour((1, 13, 1)),
+        )
+        .unwrap();
+        let data = [other.parameter_sets, other.slices].concat();
+        let mut writer = HeifWriter::new();
+        writer.add_image(&ImageSpec::new(64, 64, config.clone(), &data));
+        assert!(heifer::decode(&writer.finish()).is_err());
+
         let mut track = SequenceTrack::new(64, 64, 10, config);
         track.add_sample(&picture.slices, 1, true);
         let mut writer = HeifWriter::new();
@@ -682,6 +700,12 @@ fn info_gives_the_decoded_depth_of_ycgco_r() {
                 false,
                 header,
             );
+            let mut track = SequenceTrack::new_av1(64, 64, 10, config.clone());
+            track.add_av1_sample(&picture.data, 1, true);
+            let mut writer = HeifWriter::new();
+            writer.set_sequence(track);
+            check("av01 sequence", &writer.finish(), depth);
+
             let spec = heifer_isobmff::writer::Av1ImageSpec::new(64, 64, config, &picture.data);
             for grid in [false, true] {
                 let mut writer = HeifWriter::new();
