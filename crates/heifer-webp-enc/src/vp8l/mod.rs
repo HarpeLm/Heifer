@@ -772,7 +772,7 @@ const FEW_BITS: f32 = 131_072.0;
 
 /// Pixels and estimated bits of an image whose transforms are all tried on all the pixels.
 const TRIED: usize = 1 << 21;
-const TRIED_BITS: f32 = 32_768.0;
+const TRIED_BITS: f32 = 150_000.0;
 
 /// One in how many pixels to look at, for about `1 << bits` of them.
 fn sampling(pixels: usize, bits: usize) -> usize {
