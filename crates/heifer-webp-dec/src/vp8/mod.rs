@@ -25,7 +25,7 @@ use bool_reader::BoolReader;
 use header::Header;
 use parse::{Contexts, ModeParser, Row, TokenParser, parsers};
 use recon::{Band, Border, Reconstructor, RowContext};
-use strip::{Strip, Tail, rgba_lines};
+use strip::{Strip, Tail, pixel_lines};
 
 /// A decoded lossy picture: 8-bit BT.601 limited-range planes, with chroma at half resolution
 /// (4:2:0), rounded up.
@@ -104,8 +104,18 @@ pub fn decode_rgba_with_threads(
         height: header.height as u32,
         rgba: vec![0; header.width * header.height * 4],
     };
-    decode_to(header, threads, Output::Rgba(&mut image.rgba))?;
+    decode_to(header, threads, Output::Pixels(&mut image.rgba, 4))?;
     Ok(image)
+}
+
+/// Like [`decode_rgba_with_threads`], but writes RGB pixels, 3 bytes each, straight to `out`. The
+/// picture must have as many pixels as there is room for.
+pub fn decode_rgb_with_threads(data: &[u8], threads: usize, out: &mut [u8]) -> Result<(), Error> {
+    let header = Header::parse(data, out.len() as u64 / 3)?;
+    if header.width * header.height * 3 != out.len() {
+        return Err(Error::Invalid("not the expected size"));
+    }
+    decode_to(header, threads, Output::Pixels(out, 3))
 }
 
 /// Decodes what follows `header` to the whole picture `output`.
@@ -184,7 +194,8 @@ pub(crate) fn available(threads: usize) -> usize {
 /// The part of the picture that a row of macroblocks writes, or all that is left.
 enum Output<'p> {
     Planes([&'p mut [u8]; 3]),
-    Rgba(&'p mut [u8]),
+    /// With 3 or 4 channels.
+    Pixels(&'p mut [u8], usize),
 }
 
 /// What the threads decoding a picture share. Rows go through three steps: reading the modes, which
@@ -199,7 +210,7 @@ struct Shared<'a, 'p> {
     simple_filter: bool,
     /// Row `y` fills border `y % borders.len()`.
     borders: &'a [Border],
-    /// Likewise, for the conversion to RGBA.
+    /// Likewise, for the conversion to pixels.
     tails: Vec<Tail>,
     /// Likewise, for the coefficients.
     contexts: Vec<Contexts>,
@@ -319,7 +330,7 @@ impl<'a, 'p> Shared<'a, 'p> {
                         let band = Band { planes, widths };
                         reconstructor.row(&context, &row, band, stopped);
                     }
-                    Output::Rgba(out) => {
+                    Output::Pixels(out, channels) => {
                         let tail = |y: usize| &self.tails[y % self.tails.len()];
                         // Before any progress that the next row waits for.
                         let own_tail = tail(mb_y).lock().unwrap_or_else(PoisonError::into_inner);
@@ -328,7 +339,7 @@ impl<'a, 'p> Shared<'a, 'p> {
                         reconstructor.row(&context, &row, strip.band(mb_y), stopped);
                         if !stopped() {
                             strip.join(mb_y.checked_sub(1).map(tail), own_tail);
-                            strip.convert(mb_y, out);
+                            strip.convert(mb_y, channels, out);
                         }
                     }
                 }
@@ -359,9 +370,9 @@ impl<'a, 'p> Shared<'a, 'p> {
     /// Takes the lines that row `mb_y` writes from the rest of the picture.
     fn next_output(&self, state: &mut State<'a, 'p>, mb_y: usize) -> Output<'p> {
         match &mut state.rest {
-            Output::Rgba(rest) => {
-                let lines = rgba_lines(mb_y, self.heights[0]);
-                Output::Rgba(take(rest, lines * self.widths[0] * 4))
+            Output::Pixels(rest, channels) => {
+                let lines = pixel_lines(mb_y, self.heights[0]);
+                Output::Pixels(take(rest, lines * self.widths[0] * *channels), *channels)
             }
             Output::Planes(planes) => {
                 let mut plane = 0;

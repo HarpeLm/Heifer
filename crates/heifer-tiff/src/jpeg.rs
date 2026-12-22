@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::num::Wrapping;
+use std::ops::Range;
 
 use crate::error::Error;
 
@@ -272,6 +273,14 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The coefficients of a block of a progressive picture, in zigzag order.
+#[derive(Clone)]
+struct Coefficients {
+    values: [i16; 64],
+    /// A bit for each one that a scan of the high bits, or the first one of a bit, has set.
+    present: u64,
+}
+
 struct Component {
     id: u8,
     /// Sampling factors.
@@ -284,8 +293,8 @@ struct Component {
     /// Samples per row of `samples`.
     stride: usize,
     samples: Vec<u8>,
-    /// Coefficients of a progressive picture until its last scan, by block and in zigzag order.
-    coefficients: Vec<[i16; 64]>,
+    /// Coefficients of a progressive picture until its last scan, by block.
+    coefficients: Vec<Coefficients>,
     /// The quantization table when the first scan of the component starts, for the same.
     factors: Option<[u16; 64]>,
 }
@@ -420,7 +429,13 @@ fn read_frame(
                 height: (frame_height * vertical).div_ceil(tallest),
                 stride,
                 samples: vec![0; blocks * 64],
-                coefficients: vec![[0; 64]; if progressive { blocks } else { 0 }],
+                coefficients: vec![
+                    Coefficients {
+                        values: [0; 64],
+                        present: 0,
+                    };
+                    if progressive { blocks } else { 0 }
+                ],
                 factors: None,
             })
         })
@@ -541,6 +556,8 @@ fn walk(
 }
 
 /// Decodes a sequential scan, and gives the number of components it holds.
+// Not inlined, so that more of its values stay in registers.
+#[inline(never)]
 fn scan(
     reader: &mut Reader<'_>,
     segment: &[u8],
@@ -575,6 +592,8 @@ fn scan(
 }
 
 /// Decodes a progressive scan: some of the coefficients, or one more bit of them.
+// Not inlined, so that more of its values stay in registers.
+#[inline(never)]
 fn progressive_scan(
     reader: &mut Reader<'_>,
     segment: &[u8],
@@ -620,11 +639,11 @@ fn progressive_scan(
             if start > 0 {
                 let table = table.ok_or(Error::Decompression)?;
                 let decode = if high == 0 { first_bits } else { next_bit };
-                let band = &mut block[start..=end];
-                return decode(bits, table, &part.codes, &mut part.empty, band, low);
+                let band = start..end + 1;
+                return decode(bits, table, &part.codes, &mut part.empty, block, band, low);
             }
             if high != 0 {
-                block[0] |= (bits.take(1) << low) as i16;
+                block.values[0] |= (bits.take(1) << low) as i16;
                 return Ok(());
             }
             let table = table.ok_or(Error::Decompression)?;
@@ -634,7 +653,7 @@ fn progressive_scan(
             }
             let value = extend(bits.take(size), size);
             part.previous = part.previous.wrapping_add(value);
-            block[0] = (part.previous << low) as i16;
+            block.values[0] = (part.previous << low) as i16;
             Ok(())
         },
     )
@@ -646,15 +665,16 @@ fn first_bits(
     table: &Huffman,
     codes: &[u16],
     empty: &mut u32,
-    band: &mut [i16],
+    block: &mut Coefficients,
+    band: Range<usize>,
     low: u8,
 ) -> Result<(), Error> {
     if *empty > 0 {
         *empty -= 1;
         return Ok(());
     }
-    let mut index = 0;
-    while index < band.len() {
+    let mut index = band.start;
+    while index < band.end {
         let symbol = bits.symbol(table, codes)?;
         let (run, size) = (u32::from(symbol >> 4), u32::from(symbol & 15));
         if size == 0 && run < 15 {
@@ -663,8 +683,11 @@ fn first_bits(
         }
         index += run as usize;
         if size != 0 {
-            let value = extend(bits.take(size), size) << low;
-            *band.get_mut(index).ok_or(Error::Decompression)? = value as i16;
+            if index >= band.end {
+                return Err(Error::Decompression);
+            }
+            block.values[index & 63] = (extend(bits.take(size), size) << low) as i16;
+            block.present |= 1 << index;
         }
         index += 1;
     }
@@ -678,20 +701,33 @@ fn next_bit(
     table: &Huffman,
     codes: &[u16],
     empty: &mut u32,
-    band: &mut [i16],
+    block: &mut Coefficients,
+    band: Range<usize>,
     low: u8,
 ) -> Result<(), Error> {
     let one = 1i16 << low;
-    let refine = |bits: &mut Bits<'_>, value: &mut i16| {
-        if bits.take(1) != 0 && *value & one == 0 {
-            *value = value.wrapping_add(if *value < 0 { -one } else { one });
+    // The coefficients of the band that are still to come.
+    let mut left = (u64::MAX >> (64 - band.len())) << band.start;
+    // Reads a bit for each of some coefficients that are not zero.
+    let refine = |bits: &mut Bits<'_>, values: &mut [i16; 64], mut present: u64| {
+        while present != 0 {
+            // Their bits, 16 at a time.
+            let count = present.count_ones().min(16);
+            let mut next = bits.take(count) << (32 - count);
+            for _ in 0..count {
+                let value = &mut values[present.trailing_zeros() as usize & 63];
+                if next >> 31 != 0 && *value & one == 0 {
+                    *value = value.wrapping_add(if *value < 0 { -one } else { one });
+                }
+                next <<= 1;
+                present &= present - 1;
+            }
         }
     };
-    let mut values = band.iter_mut();
     if *empty == 0 {
-        while values.len() > 0 {
+        while left != 0 {
             let symbol = bits.symbol(table, codes)?;
-            let mut run = u32::from(symbol >> 4);
+            let run = u32::from(symbol >> 4);
             let new = match symbol & 15 {
                 0 if run < 15 => {
                     *empty = (1 << run) + bits.take(run);
@@ -703,25 +739,24 @@ fn next_bit(
                 _ => return Err(Error::Decompression),
             };
             // Skip `run` zeros, and refine what is between them.
-            for value in values.by_ref() {
-                if *value != 0 {
-                    refine(bits, value);
-                } else if run == 0 {
-                    *value = new;
-                    break;
-                } else {
-                    run -= 1;
-                }
+            let mut zeros = left & !block.present;
+            for _ in 0..run {
+                zeros &= zeros.wrapping_sub(1);
+            }
+            // The next zero, and what comes before it: all that is left if there is none.
+            let zero = zeros & zeros.wrapping_neg();
+            let before = left & zero.wrapping_sub(1);
+            refine(bits, &mut block.values, before & block.present);
+            left &= !(before | zero);
+            if zero != 0 && new != 0 {
+                block.values[zero.trailing_zeros() as usize & 63] = new;
+                block.present |= zero;
             }
         }
     }
     if *empty > 0 {
         *empty -= 1;
-        for value in values {
-            if *value != 0 {
-                refine(bits, value);
-            }
-        }
+        refine(bits, &mut block.values, left & block.present);
     }
     Ok(())
 }
@@ -904,7 +939,7 @@ impl<'a> Bits<'a> {
 /// Rows of coefficients, or of values between the two passes: 16 bits are enough for every valid
 /// stream. Damaged ones may overflow, so everything wraps. In little-endian bytes, so that
 /// `transpose` moves four values at once.
-type Square = [[[u8; 2]; 8]; 8];
+pub(crate) type Square = [[[u8; 2]; 8]; 8];
 
 /// One pass of the inverse transform on the columns, rounded and shifted right by `SHIFT`. With
 /// `LOW`, the rows from 4 on are zero.
@@ -958,7 +993,7 @@ fn pass<const SHIFT: u32, const LOW: bool>(input: &Square, output: &mut Square) 
 
 /// Transposes the first `COLUMNS` columns, 4 values at a time.
 #[inline(always)]
-fn transpose<const COLUMNS: usize>(input: &Square, output: &mut Square) {
+pub(crate) fn transpose<const COLUMNS: usize>(input: &Square, output: &mut Square) {
     const EVEN: u64 = 0x0000_FFFF_0000_FFFF;
     for top in [0, 4] {
         for left in (0..COLUMNS).step_by(4) {
@@ -984,19 +1019,21 @@ fn transpose<const COLUMNS: usize>(input: &Square, output: &mut Square) {
     }
 }
 
-/// Transposes 8 rows of 8 bytes.
+/// Transposes 8 rows of 8 bytes. Without a loop, which link-time optimization would keep as one.
 #[inline(always)]
-fn transpose_bytes(rows: &mut [u64; 8]) {
-    let mut exchange = |distance: usize, bits: u32, mask: u64| {
-        for y in (0..8).filter(|y| y & distance == 0) {
-            let change = (rows[y] >> bits ^ rows[y + distance]) & mask;
-            rows[y + distance] ^= change;
-            rows[y] ^= change << bits;
-        }
-    };
-    exchange(4, 32, 0x0000_0000_FFFF_FFFF);
-    exchange(2, 16, 0x0000_FFFF_0000_FFFF);
-    exchange(1, 8, 0x00FF_00FF_00FF_00FF);
+pub(crate) fn transpose_bytes([a, b, c, d, e, f, g, h]: [u64; 8]) -> [u64; 8] {
+    /// Exchanges the high parts of `a` with the low parts of `b`.
+    #[inline(always)]
+    fn exchange(a: u64, b: u64, bits: u32, low: u64) -> (u64, u64) {
+        (a & low | (b & low) << bits, a >> bits & low | b & !low)
+    }
+    let wide = |a, b| exchange(a, b, 32, 0x0000_0000_FFFF_FFFF);
+    let ((a, e), (b, f), (c, g), (d, h)) = (wide(a, e), wide(b, f), wide(c, g), wide(d, h));
+    let pairs = |a, b| exchange(a, b, 16, 0x0000_FFFF_0000_FFFF);
+    let ((a, c), (b, d), (e, g), (f, h)) = (pairs(a, c), pairs(b, d), pairs(e, g), pairs(f, h));
+    let bytes = |a, b| exchange(a, b, 8, 0x00FF_00FF_00FF_00FF);
+    let ((a, b), (c, d), (e, f), (g, h)) = (bytes(a, b), bytes(c, d), bytes(e, f), bytes(g, h));
+    [a, b, c, d, e, f, g, h]
 }
 
 /// Writes the inverse transform of `block` at the start of `target`. `last` is the zigzag index of
@@ -1023,8 +1060,7 @@ fn transform(block: &Square, last: usize, target: &mut [u8], stride: usize) {
     for (row, samples) in rows.iter_mut().zip(samples.as_chunks::<8>().0) {
         *row = u64::from_le_bytes(*samples);
     }
-    transpose_bytes(&mut rows);
-    for (target, row) in target.chunks_mut(stride).zip(rows) {
+    for (target, row) in target.chunks_mut(stride).zip(transpose_bytes(rows)) {
         target[..8].copy_from_slice(&row.to_le_bytes());
     }
 }
@@ -1147,14 +1183,15 @@ impl Component {
         let across = self.stride / 8;
         for (index, coefficients) in std::mem::take(&mut self.coefficients).iter().enumerate() {
             let mut block = [[[0; 2]; 8]; 8];
-            let mut last = 0;
             let values = block.as_flattened_mut();
-            for (index, (&value, factor)) in coefficients.iter().zip(factors).enumerate() {
-                if value != 0 {
-                    let scaled = value.wrapping_mul(factor as i16);
-                    values[usize::from(ZIGZAG[index] & 63)] = scaled.to_le_bytes();
-                    last = index;
-                }
+            // Most of them are 0.
+            let mut present = coefficients.present | 1;
+            let last = 63 - present.leading_zeros() as usize;
+            while present != 0 {
+                let index = present.trailing_zeros() as usize & 63;
+                let scaled = coefficients.values[index].wrapping_mul(factors[index] as i16);
+                values[usize::from(ZIGZAG[index] & 63)] = scaled.to_le_bytes();
+                present &= present - 1;
             }
             self.write_block(&block, last, index % across, index / across);
         }

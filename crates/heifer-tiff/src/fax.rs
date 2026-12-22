@@ -282,31 +282,56 @@ const END_OF_LINE: u32 = 1;
 /// Finds where the colour changes in a row, to black at even indices. The width ends the list.
 fn find_changes(row: &[u8], changes: &mut Vec<usize>) -> Result<(), Error> {
     changes.clear();
-    let mut colour = 255u8;
-    let mut at = 0;
-    while at < row.len() {
-        // Eight samples of the same colour, or the first one of the other.
-        if let Some(samples) = row[at..].first_chunk::<8>() {
-            let different = u64::from_le_bytes(*samples) ^ u64::from_le_bytes([colour; 8]);
-            let same = (different.trailing_zeros() / 8) as usize;
-            at += same;
-            if same == 8 {
-                continue;
-            }
-        } else if row[at] == colour {
-            at += 1;
-            continue;
+    // All ones after a black sample.
+    let mut black = 0u64;
+    let (blocks, rest) = row.as_chunks::<64>();
+    for (index, samples) in blocks.iter().enumerate() {
+        let colour = !(black as u8);
+        if samples
+            .iter()
+            .fold(0, |all, sample| all | (sample ^ colour))
+            != 0
+        {
+            black = block_changes(samples, black, 64 * index, changes)?;
         }
-        colour = !colour;
-        if row[at] != colour {
-            return Err(Error::InvalidImage(
-                "fax needs samples that are black or white",
-            ));
-        }
-        changes.push(at);
+    }
+    if !rest.is_empty() {
+        // The samples after the end go on in the last colour.
+        let mut samples = [rest[rest.len() - 1]; 64];
+        samples[..rest.len()].copy_from_slice(rest);
+        block_changes(&samples, black, 64 * blocks.len(), changes)?;
     }
     changes.push(row.len());
     Ok(())
+}
+
+/// Adds the changes of colour in the samples at `start`, and gives the colour of the last one.
+fn block_changes(
+    samples: &[u8; 64],
+    black: u64,
+    start: usize,
+    changes: &mut Vec<usize>,
+) -> Result<u64, Error> {
+    let mut bits = 0u64;
+    let mut other = 0;
+    for (index, samples) in samples.as_chunks::<8>().0.iter().enumerate() {
+        let samples = u64::from_le_bytes(*samples);
+        let white = samples & 0x0101_0101_0101_0101;
+        other |= white.wrapping_mul(255) ^ samples;
+        bits |= (white.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * index);
+    }
+    if other != 0 {
+        return Err(Error::InvalidImage(
+            "fax needs samples that are black or white",
+        ));
+    }
+    let bits = !bits;
+    let mut different = bits ^ (bits << 1 | black & 1);
+    while different != 0 {
+        changes.push(start + different.trailing_zeros() as usize);
+        different &= different - 1;
+    }
+    Ok(((bits as i64) >> 63) as u64)
 }
 
 /// Codes a row against the row above (T.4 section 4.2, T.6).
@@ -471,5 +496,42 @@ impl Bits<'_> {
         }
         self.skip(1);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_are_found_across_blocks() {
+        let mut state = 1u32;
+        for width in 1..200 {
+            // Runs of 1 to 90 samples, the first one white or black.
+            let mut row = Vec::new();
+            let mut colour = if width % 2 == 0 { 255 } else { 0 };
+            while row.len() < width {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let run = if state >> 31 == 0 { 3 } else { 90 };
+                row.resize(row.len() + 1 + (state >> 8) as usize % run, colour);
+                colour = !colour;
+            }
+            row.truncate(width);
+            let mut last = 255;
+            let mut expected: Vec<usize> = Vec::new();
+            for (at, &sample) in row.iter().enumerate() {
+                if sample != last {
+                    expected.push(at);
+                }
+                last = sample;
+            }
+            expected.push(width);
+            let mut changes = Vec::new();
+            find_changes(&row, &mut changes).unwrap();
+            assert_eq!(changes, expected, "width {width}");
+            // Neither black nor white.
+            row[width - 1] ^= 4;
+            assert!(find_changes(&row, &mut changes).is_err(), "width {width}");
+        }
     }
 }

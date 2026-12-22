@@ -53,6 +53,15 @@ fn decode(payload: &[u8]) -> YuvImage {
         let direct = vp8::decode_rgba_with_threads(payload, MAX_PIXELS, threads).unwrap();
         assert_eq!((direct.width, direct.height), (image.width, image.height));
         assert!(direct.rgba == rgba, "RGBA on {threads} threads");
+        let mut rgb = vec![0; rgba.len() / 4 * 3];
+        vp8::decode_rgb_with_threads(payload, threads, &mut rgb).unwrap();
+        let mut pixels = rgb.chunks_exact(3).zip(rgba.chunks_exact(4));
+        assert!(
+            pixels.all(|(rgb, rgba)| rgb == &rgba[..3]),
+            "RGB on {threads} threads"
+        );
+        rgb.push(0);
+        assert!(vp8::decode_rgb_with_threads(payload, threads, &mut rgb).is_err());
     }
     image
 }
