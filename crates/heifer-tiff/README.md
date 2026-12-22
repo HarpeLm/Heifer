@@ -141,7 +141,8 @@ them. The orientation is written, not applied: after turning the pixels, set it 
 - ICC profiles are read, not applied. CMYK is converted without its profile.
 - The encoder does not write Zstandard, LZMA or WebP data, nor palette, CMYK or CIELab images. JPEG
   data have one chroma sample for 2x2 pixels, and Group 3 data have no two-dimensional codes.
-- Files of more than 1024 pages are refused.
+- Compressed strips and tiles are read and decoded whole, even for a small region: a page that is a
+  single compressed strip has to fit in memory.
 
 Part of the plan to replace the `image` crate with heifer-native codecs. See
 [`docs/PROJECT.md`](../../docs/PROJECT.md).
