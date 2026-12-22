@@ -2,39 +2,68 @@
 
 use super::cluster::{Groups, Layout};
 use super::threads;
+use std::ops::Range;
 
 /// Longest copy.
 pub(super) const MAX_LENGTH: usize = 4096;
-/// Farthest copy, once the codes of nearby pixels are set aside.
-const MAX_DISTANCE: usize = (1 << 20) - NEAR_CODES;
+/// Farthest copy: the format allows one pixel more, whose code a [`Token`] uses for single pixels.
+const MAX_DISTANCE: usize = (1 << 20) - NEAR_CODES - 1;
 /// Distance codes that stand for a position relative to the current pixel.
 const NEAR_CODES: usize = 120;
 
-/// What codes one or more pixels.
+/// What codes one or more pixels, as small as can be since photos take one for almost each pixel.
+///
+/// The high 20 bits are the distance code of a copy less one, and the others its length less one.
+/// For a single pixel, all the high bits are set and the others are zero for a literal, else
+/// 1 + the cache index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Token {
-    /// Pixels copied; zero for a single coded pixel.
-    pub length: u16,
-    /// Distance code of a copy. For a single pixel, zero for a literal, else 1 + the cache index.
-    pub code: u32,
-}
+pub(super) struct Token(u32);
 
 impl Token {
-    pub(super) const LITERAL: Self = Self { length: 0, code: 0 };
+    const SINGLE: u32 = 0xffff_f000;
+
+    pub(super) const LITERAL: Self = Self(Self::SINGLE);
+
+    /// A copy of 1 to [`MAX_LENGTH`] pixels.
+    #[inline]
+    pub(super) const fn copy(length: usize, code: u32) -> Self {
+        Self((code - 1) << 12 | (length as u32 - 1))
+    }
 
     /// A pixel found in the colour cache.
     #[inline]
     pub(super) fn cached(index: u16) -> Self {
-        Self {
-            length: 0,
-            code: u32::from(index) + 1,
+        Self(Self::SINGLE | (u32::from(index) + 1))
+    }
+
+    /// Pixels copied; zero for a single coded pixel.
+    #[inline]
+    pub(super) const fn length(self) -> usize {
+        if self.0 >= Self::SINGLE {
+            0
+        } else {
+            (self.0 & 0xfff) as usize + 1
+        }
+    }
+
+    /// Distance code of a copy. For a single pixel, zero for a literal, else 1 + the cache index.
+    #[inline]
+    pub(super) const fn code(self) -> u32 {
+        if self.0 >= Self::SINGLE {
+            self.0 & 0xfff
+        } else {
+            (self.0 >> 12) + 1
         }
     }
 
     /// Number of pixels coded.
     #[inline]
-    pub(super) fn pixels(self) -> usize {
-        usize::from(self.length).max(1)
+    pub(super) const fn pixels(self) -> usize {
+        if self.0 >= Self::SINGLE {
+            1
+        } else {
+            (self.0 & 0xfff) as usize + 1
+        }
     }
 }
 
@@ -155,41 +184,57 @@ const fn cache_index(p: u32, bits: u32) -> usize {
 /// Marks a pixel that is not in the cache.
 pub(super) const MISS: u16 = u16::MAX;
 
-/// For each pixel, its index in the colour cache when the cache holds it at that point. Copied
-/// pixels enter the cache too, so this does not depend on the parse.
-pub(super) fn cache_hits(px: &[u32], bits: u32) -> Vec<u16> {
-    if bits == 0 {
-        return Vec::new();
-    }
-    let mut cache = vec![0u32; 1 << bits];
-    px.iter()
-        .map(|&p| {
-            let i = cache_index(p, bits);
-            let hit = cache[i] == p;
-            cache[i] = p;
-            if hit { i as u16 } else { MISS }
-        })
-        .collect()
+/// The colours of a cache as the pixels go by. Copied pixels enter it too, so that its content does
+/// not depend on the parse.
+pub(super) struct Cache {
+    bits: u32,
+    colours: Vec<u32>,
 }
 
-/// For each pixel, the last places before it that start alike.
-pub(super) struct Chains {
-    /// The same two pixels, or run of one colour.
-    short: Vec<u32>,
-    /// The same eight pixels.
-    long: Vec<u32>,
+impl Cache {
+    pub(super) fn new(bits: u32) -> Self {
+        let colours = vec![0; if bits == 0 { 0 } else { 1 << bits }];
+        Self { bits, colours }
+    }
+
+    /// The index of the next pixel when the cache holds it, or [`MISS`].
+    #[inline]
+    pub(super) fn look_up(&mut self, p: u32) -> u16 {
+        if self.bits == 0 {
+            return MISS;
+        }
+        let i = cache_index(p, self.bits);
+        if std::mem::replace(&mut self.colours[i], p) == p {
+            i as u16
+        } else {
+            MISS
+        }
+    }
 }
 
 const NO_POSITION: u32 = u32::MAX;
 
-/// Links each position to the last one with the same hash.
-fn link(hashes: impl Iterator<Item = u32>, pixels: usize) -> Vec<u32> {
-    let bits = (usize::BITS - pixels.leading_zeros()).clamp(8, 18);
-    let mut last = vec![NO_POSITION; 1 << bits];
-    hashes
-        .zip(0..)
-        .map(|(hash, i)| std::mem::replace(&mut last[(hash >> (32 - bits)) as usize], i))
-        .collect()
+/// The last place of each hash.
+struct Last {
+    bits: u32,
+    places: Vec<u32>,
+}
+
+impl Last {
+    fn new(pixels: usize) -> Self {
+        let bits = (usize::BITS - pixels.leading_zeros()).clamp(8, 18);
+        Self {
+            bits,
+            places: vec![NO_POSITION; 1 << bits],
+        }
+    }
+
+    /// The last place with the same hash as this one, which takes its place.
+    #[inline]
+    fn replace(&mut self, hash: u32, at: usize) -> u32 {
+        let i = (hash >> (32 - self.bits)) as usize;
+        std::mem::replace(&mut self.places[i], at as u32)
+    }
 }
 
 #[inline]
@@ -200,37 +245,68 @@ const fn mix(a: u32, b: u32) -> u32 {
         .wrapping_mul(0x85eb_ca77)
 }
 
-impl Chains {
-    /// `with_short` is whether to link the places with the same two pixels: [`greedy`] does without.
-    pub(super) fn new(px: &[u32], with_short: bool) -> Self {
-        let mut run_end = 0;
-        let short = (0..px.len()).map(|i| {
-            let (p, q) = (px[i], px.get(i + 1).copied().unwrap_or(0));
-            // Inside a run of one colour, only places with as much of the run left are of use.
-            let key = if p == q {
-                if run_end <= i {
-                    run_end = i + px[i..].iter().take_while(|&&r| r == p).count();
-                }
-                ((run_end - i) as u32).min(MAX_LENGTH as u32)
-            } else {
-                q ^ 0x8000_0000
-            };
-            mix(p, key)
-        });
-        let short = if with_short {
-            link(short, px.len())
-        } else {
-            Vec::new()
-        };
-        // Hashes of 2, 4, then 8 pixels, each from two of half the length.
-        let mut hashes = px.to_vec();
-        for half in [1, 2, 4] {
-            for i in 0..px.len().saturating_sub(half) {
-                hashes[i] = mix(hashes[i], hashes[i + half]);
-            }
+/// Hashes of the pixels from each place on, less than [`HASHED`] of them.
+fn hash_block(px: &[u32], start: usize, hashes: &mut Vec<u32>) {
+    let pixels = (px.len() - start).min(HASHED);
+    hashes.clear();
+    hashes.extend_from_slice(&px[start..(start + pixels + 7).min(px.len())]);
+    // Of 2, 4, then 8 pixels, each from two of half the length.
+    for half in [1, 2, 4] {
+        for i in 0..hashes.len().saturating_sub(half) {
+            hashes[i] = mix(hashes[i], hashes[i + half]);
         }
-        let long = link(hashes.into_iter(), px.len());
-        Self { short, long }
+    }
+    hashes.truncate(pixels);
+}
+
+const HASHED: usize = 1 << 12;
+
+/// For each pixel of a part of an image, the last places before it that start alike.
+struct Chains {
+    /// Pixels before that part.
+    start: usize,
+    /// The same two pixels, or run of one colour.
+    short: Vec<u32>,
+    /// The same eight pixels.
+    long: Vec<u32>,
+}
+
+impl Chains {
+    fn new(px: &[u32], range: Range<usize>, workers: usize) -> Self {
+        let mut links = threads::map(2, workers, |long| {
+            let mut last = Last::new(range.len());
+            let mut links = Vec::with_capacity(range.len());
+            if long == 1 {
+                let mut hashes = Vec::new();
+                for start in range.clone().step_by(HASHED) {
+                    hash_block(px, start, &mut hashes);
+                    let places = (start..range.end).zip(&hashes);
+                    links.extend(places.map(|(i, &hash)| last.replace(hash, i)));
+                }
+                return links;
+            }
+            let mut run_end = 0;
+            links.extend(range.clone().map(|i| {
+                let (p, q) = (px[i], px.get(i + 1).copied().unwrap_or(0));
+                // Inside a run of one colour, only places with as much of the run left are of use.
+                let key = if p == q {
+                    if run_end <= i {
+                        run_end = i + px[i..].iter().take_while(|&&r| r == p).count();
+                    }
+                    ((run_end - i) as u32).min(MAX_LENGTH as u32)
+                } else {
+                    q ^ 0x8000_0000
+                };
+                last.replace(mix(p, key), i)
+            }));
+            links
+        });
+        let long = links.pop().unwrap_or_default();
+        Self {
+            start: range.start,
+            short: links.pop().unwrap_or_default(),
+            long,
+        }
     }
 }
 
@@ -250,18 +326,21 @@ const GREEDY_MIN: usize = 6;
 /// A quick parse: the longest copy among the pixel to the left, the one above and the last place
 /// that began alike, which must be at least `far_min` long. With `diagonals`, also the pixels next to
 /// the one above.
-pub(super) fn greedy(
-    px: &[u32],
-    width: usize,
-    chains: Option<&Chains>,
-    far_min: usize,
-    diagonals: bool,
-) -> Vec<Token> {
+pub(super) fn greedy(px: &[u32], width: usize, far_min: usize, diagonals: bool) -> Vec<Token> {
     let near = Near::new(width);
     let around = [1, width, width + 1, width.max(2) - 1].map(|d| (d, near.code_of(d)));
     let around = &around[..if diagonals { 4 } else { 2 }];
     // Growing would copy it, at the time when the most memory is in use.
     let mut tokens = Vec::with_capacity(px.len());
+    let mut last = Last::new(px.len());
+    let mut hashes = Vec::new();
+    // The last place that starts like each: the caller asks for all of them in turn.
+    let mut alike = |i: usize| {
+        if i % HASHED == 0 {
+            hash_block(px, i, &mut hashes);
+        }
+        last.replace(hashes[i % HASHED], i) as usize
+    };
     let mut i = 0;
     while i < px.len() {
         let limit = (px.len() - i).min(MAX_LENGTH);
@@ -274,10 +353,8 @@ pub(super) fn greedy(
                 }
             }
         }
-        if let Some(chains) = chains
-            && best.0 < 32
-        {
-            let at = chains.long[i] as usize;
+        let at = alike(i);
+        if best.0 < 32 {
             if at < i && i - at <= MAX_DISTANCE && px[at] == px[i] {
                 let length = common(px, at, i, limit);
                 // A plain distance costs more than a nearby one.
@@ -287,9 +364,9 @@ pub(super) fn greedy(
             }
         }
         if best.0 >= GREEDY_MIN {
-            tokens.push(Token {
-                length: best.0 as u16,
-                code: best.1,
+            tokens.push(Token::copy(best.0, best.1));
+            (i + 1..i + best.0).for_each(|i| {
+                alike(i);
             });
             i += best.0;
         } else {
@@ -330,12 +407,18 @@ pub(super) struct Search {
 /// on the number of threads.
 const BAND: usize = 1 << 18;
 
+/// Pixels to link at a time: a whole number of bands, enough to keep the threads busy.
+const WINDOW: usize = 16 * BAND;
+
+/// What several parses of a small image have in common.
+#[derive(Default)]
+pub(super) struct Links(Option<Chains>);
+
 /// The cheapest parse under the costs of `groups`.
 pub(super) fn optimal(
     px: &[u32],
     width: usize,
-    hits: &[u16],
-    chains: &Chains,
+    links: &mut Links,
     groups: &Groups,
     search: Search,
     workers: usize,
@@ -351,16 +434,37 @@ pub(super) fn optimal(
             order
         })
         .collect();
-    let bands = threads::map(px.len().div_ceil(BAND), workers, |b| {
-        let range = b * BAND..((b + 1) * BAND).min(px.len());
-        parse_band(
-            px, width, hits, chains, groups, &near, &prices, search, range,
-        )
-    });
-    let mut tokens = Vec::with_capacity(bands.iter().map(Vec::len).sum());
-    // Frees each band once copied.
-    for band in bands {
-        tokens.extend(band);
+    let mut cache = Cache::new(groups.layout.cache_bits);
+    // Growing would copy it.
+    let mut tokens = Vec::with_capacity(px.len());
+    for start in (0..px.len()).step_by(WINDOW) {
+        let end = (start + WINDOW).min(px.len());
+        if links.0.as_ref().is_none_or(|_| px.len() > WINDOW) {
+            links.0 = None;
+            links.0 = Some(Chains::new(
+                px,
+                start.saturating_sub(MAX_DISTANCE)..end,
+                workers,
+            ));
+        }
+        let Some(chains) = &links.0 else { break };
+        let hits: Vec<u16> = px[start..end].iter().map(|&p| cache.look_up(p)).collect();
+        let bands = threads::map((end - start).div_ceil(BAND), workers, |b| {
+            let first = b * BAND;
+            let hits = &hits[first..(first + BAND).min(hits.len())];
+            parse_band(
+                px,
+                width,
+                hits,
+                chains,
+                groups,
+                &near,
+                &prices,
+                search,
+                start + first,
+            )
+        });
+        tokens.extend(bands.into_iter().flatten());
     }
     tokens
 }
@@ -381,10 +485,10 @@ fn parse_band(
     near: &Near,
     prices: &[Vec<(usize, u32)>],
     search: Search,
-    range: std::ops::Range<usize>,
+    base: usize,
 ) -> Vec<Token> {
-    let base = range.start;
-    let n = range.len();
+    let n = hits.len();
+    let range = base..base + n;
     // Cost from each pixel to the end, modulo 2^32: only differences between pixels at most a copy
     // apart are used, and those fit.
     let mut to_go = vec![0u32; n + 1];
@@ -425,24 +529,21 @@ fn parse_band(
         }
         // Inside a long nearby copy, one pixel more of it is hard to beat.
         let next = choice.get(at + 1).copied().unwrap_or(Token::LITERAL);
-        let more = (usize::from(next.length) + 1).min(MAX_LENGTH);
+        let more = (next.length() + 1).min(MAX_LENGTH);
         if more > 4 * search.nice
             && usize::from(longest) <= more
             && runs
-                .get((next.code as usize).wrapping_sub(1))
+                .get((next.code() as usize).wrapping_sub(1))
                 .is_some_and(|&run| usize::from(run) == more)
         {
             let (symbol, extra, _) = prefix(more as u32);
-            let cost = distance_cost(costs, layout, next.code) + u32::from(costs[256 + symbol]);
+            let cost = distance_cost(costs, layout, next.code()) + u32::from(costs[256 + symbol]);
             to_go[at] = to_go[at + more].wrapping_add(cost + extra * 256);
-            choice[at] = Token {
-                length: more as u16,
-                code: next.code,
-            };
+            choice[at] = Token::copy(more, next.code());
             far = (0, 0);
             continue;
         }
-        let hit = hits.get(i).copied().unwrap_or(MISS);
+        let hit = hits[at];
         let [b, g, r, a] = p.to_le_bytes();
         let mut best = u32::from(costs[usize::from(g)])
             + u32::from(costs[layout.red() + usize::from(r)])
@@ -468,10 +569,7 @@ fn parse_band(
                 let total = cost.wrapping_add(to_go[at + l].wrapping_sub(after));
                 if (total as i32) < best as i32 {
                     best = total;
-                    choice[at] = Token {
-                        length: l as u16,
-                        code,
-                    };
+                    choice[at] = Token::copy(l, code);
                 }
                 if symbol == 0 || symbol < lowest {
                     break;
@@ -535,7 +633,7 @@ fn parse_band(
                 } else {
                     depth
                 };
-                let mut from = chain[i];
+                let mut from = chain[i - chains.start];
                 for _ in 0..depth {
                     if from == NO_POSITION || i - from as usize > MAX_DISTANCE {
                         break;
@@ -550,7 +648,7 @@ fn parse_band(
                             }
                         }
                     }
-                    from = chain[at];
+                    from = chain[at - chains.start];
                 }
                 if kept.1 > longest {
                     longest = kept.1;
@@ -574,4 +672,67 @@ fn parse_band(
         i += choice[i].pixels();
     }
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_hold_what_the_format_allows() {
+        let farthest = (MAX_DISTANCE + NEAR_CODES) as u32;
+        for (length, code) in [
+            (1, 1),
+            (MAX_LENGTH, farthest),
+            (1, farthest),
+            (MAX_LENGTH, 1),
+        ] {
+            let token = Token::copy(length, code);
+            assert_eq!((token.length(), token.code()), (length, code));
+            assert_eq!(token.pixels(), length);
+        }
+        for (token, code) in [(Token::LITERAL, 0), (Token::cached(2047), 2048)] {
+            assert_eq!((token.length(), token.code(), token.pixels()), (0, code, 1));
+        }
+    }
+
+    #[test]
+    fn parses_of_several_windows_cover_the_image() {
+        // Noise that comes back after 700 rows, so that copies reach into the window before.
+        let (width, rows) = (1000, WINDOW / 1000 + 500);
+        let mut seed = 5u32;
+        let mut px: Vec<u32> = Vec::new();
+        for i in 0..width * rows {
+            seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            px.push(if i < 700 * width {
+                seed >> 8
+            } else {
+                px[i - 700 * width]
+            });
+        }
+        let layout = Layout { cache_bits: 4 };
+        let counts = vec![1; layout.symbols()];
+        let groups = Groups::single(layout, width, rows, &counts);
+        let search = Search {
+            near: 0,
+            depth: 1,
+            long_depth: 1,
+            nice: 64,
+        };
+        let parse = |workers| optimal(&px, width, &mut Links::default(), &groups, search, workers);
+        let tokens = parse(4);
+        assert_eq!(tokens, parse(1));
+        assert_eq!(tokens.iter().map(|t| t.pixels()).sum::<usize>(), px.len());
+        let copied = tokens.iter().filter(|t| t.length() > 0);
+        let copied: usize = copied.map(|t| t.pixels()).sum();
+        assert!(copied > px.len() - 701 * width, "{copied}");
+        let mut i = 0;
+        for t in &tokens {
+            if t.length() > 0 {
+                let distance = t.code() as usize - NEAR_CODES;
+                assert_eq!(px[i..i + t.pixels()], px[i - distance..][..t.pixels()]);
+            }
+            i += t.pixels();
+        }
+    }
 }
