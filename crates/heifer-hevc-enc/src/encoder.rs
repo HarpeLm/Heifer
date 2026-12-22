@@ -1565,6 +1565,8 @@ struct Encoder<'a> {
     qp: i32,
     qp_luma: i32,
     qp_c: i32,
+    /// `pps_cb_qp_offset`; Cr has the same.
+    chroma_qp_offset: i32,
     bit_depth: u8,
     lambda: f64,
     sqrt_lambda: f64,
@@ -1673,10 +1675,11 @@ impl<'a> Encoder<'a> {
             0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
         let grid_w = pw / 4;
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
+        let chroma_qp_offset = i32::from(pps.pps_cb_qp_offset);
         let qp_c = if params.chroma_format != 1 {
-            (qp - 2).clamp(0, 51)
+            (qp + chroma_qp_offset).clamp(0, 51)
         } else {
-            chroma_qp((qp - 2).clamp(0, 51))
+            chroma_qp((qp + chroma_qp_offset).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
@@ -1708,6 +1711,7 @@ impl<'a> Encoder<'a> {
             qp,
             qp_luma,
             qp_c: qp_c_eff,
+            chroma_qp_offset,
             bit_depth: planes.bit_depth,
             lambda,
             sqrt_lambda: lambda.sqrt(),
@@ -1760,10 +1764,10 @@ impl<'a> Encoder<'a> {
             return;
         }
         let bd_offset = 6 * i32::from(self.bit_depth - 8);
-        let qp_c = if self.csx == 1 && self.csy == 1 {
-            (qp - 2).clamp(0, 51)
+        let qp_c = if self.csy == 1 {
+            (qp + self.chroma_qp_offset).clamp(0, 51)
         } else {
-            chroma_qp((qp - 2).clamp(0, 51))
+            chroma_qp((qp + self.chroma_qp_offset).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
