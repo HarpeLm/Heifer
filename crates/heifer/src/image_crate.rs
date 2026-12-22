@@ -524,11 +524,11 @@ mod encoder {
 
     use crate::{EncodeOptions, Metadata};
 
-    /// Encodes images as HEIC, AVIF or WebP files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
+    /// Encodes images as HEIC, AVIF, WebP or TIFF files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
     /// for `DynamicImage::write_with_encoder` and the other users of [`ImageEncoder`].
     ///
     /// Accepts 8- and 16-bit grey, grey + alpha, RGB and RGBA images (16-bit images are coded in
-    /// 10 bits for HEVC, up to 12 bits for AV1, or 8 bits for WebP). The ICC profile and EXIF metadata given by
+    /// 10 bits for HEVC, up to 12 bits for AV1, 8 bits for WebP, or 16 bits for TIFF). The ICC profile and EXIF metadata given by
     /// `image` are stored in the file; the EXIF orientation is set to 1, since the pixels are
     /// stored as given.
     #[derive(Debug)]
@@ -555,7 +555,13 @@ mod encoder {
     }
 
     fn hint(options: &EncodeOptions) -> ImageFormatHint {
-        let name = if options.is_webp() { "WebP" } else { "HEIF" };
+        let name = if options.is_webp() {
+            "WebP"
+        } else if options.is_tiff() {
+            "TIFF"
+        } else {
+            "HEIF"
+        };
         ImageFormatHint::Name(name.into())
     }
 
@@ -596,9 +602,9 @@ mod encoder {
                 ));
             }
             let channels = channels as usize;
-            // 16-bit images are coded in 10 bits (HEVC) or 12 bits (AV1); 8-bit ones in 8 bits.
+            // 16-bit images are coded in 10 bits (HEVC), 12 (AV1) or 16 (TIFF); 8-bit ones in 8.
             let bit_depth = self.options.target_bit_depth(if wide { 16 } else { 8 });
-            let top = (1u16 << bit_depth) - 1;
+            let top = ((1u32 << bit_depth) - 1) as u16;
             let sample = |i: usize| -> u16 {
                 if wide {
                     let v = u16::from_ne_bytes([buf[2 * i], buf[2 * i + 1]]);
