@@ -1,11 +1,13 @@
 //! TIFF decoding of arbitrary bytes and encoding of arbitrary small images: must never panic,
 //! every API must agree on the file, and every encoded file must decode back to its pixels.
 #![no_main]
+use std::io::Cursor;
+
 use heifer_tiff::{
-    ByteOrder, Compression, EncodeOptions, Image, Options, Orientation, SampleData, Samples,
-    decode_all_with_options, decode_page_with_options, decode_rgba8_with_options,
-    decode_samples_with_options, decode_with_options, encode, encode_pages, encode_samples,
-    page_count, read_info_with_options, read_metadata,
+    ByteOrder, Compression, Decoder, EncodeOptions, Encoder, Image, Options, Orientation, Region,
+    SampleData, Samples, decode_all_with_options, decode_page_with_options,
+    decode_rgba8_with_options, decode_samples_with_options, decode_with_options, encode,
+    encode_pages, encode_samples, page_count, read_info_with_options, read_metadata,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -69,6 +71,7 @@ fn decode_case(data: &[u8]) {
         let other = decode_with_options(data, &threaded).as_ref() == Ok(image);
         assert!(other, "the pixels depend on the threads");
     }
+    decode_region(data, image.as_ref().ok());
     if let Ok(metadata) = read_metadata(data) {
         // Written once, the metadata no longer change.
         let mut options = EncodeOptions::default();
@@ -98,6 +101,34 @@ fn decode_case(data: &[u8]) {
             let page = decode_page_with_options(data, index, &OPTIONS).expect("decodable page");
             assert_eq!(&page, expected, "page {index} differs from decode_all");
         }
+    }
+}
+
+/// A part of the page has the pixels of the whole one.
+fn decode_region(data: &[u8], whole: Option<&Image>) {
+    let Ok(decoder) = Decoder::with_options(Cursor::new(data), &OPTIONS) else {
+        return;
+    };
+    let (width, height) = (decoder.info().width, decoder.info().height);
+    let at = |index: usize| data.get(index).copied().map_or(0, u32::from);
+    let end = data.len().saturating_sub(2);
+    let (x, y) = (at(end) % width, at(end + 1) % height);
+    let region = Region {
+        x,
+        y,
+        width: (width - x).min(at(end / 2) + 1),
+        height: (height - y).min(at(end / 2 + 1) + 1),
+    };
+    let part = decoder.decode::<u16>(region);
+    let samples = decoder.decode_samples(region);
+    assert_eq!(part.is_ok(), samples.is_ok(), "samples and RGBA disagree");
+    let Some(whole) = whole else {
+        return;
+    };
+    let part = part.expect("a part of a page that decodes");
+    let rows = whole.data.chunks_exact(width as usize * 4).skip(y as usize);
+    for (row, part) in rows.zip(part.data.chunks_exact(region.width as usize * 4)) {
+        assert_eq!(&row[x as usize * 4..][..part.len()], part, "{region:?}");
     }
 }
 
@@ -228,12 +259,81 @@ fn samples_case(data: &[u8]) {
     options.max_threads = 1;
     options.metadata.icc = Some(pixels.to_vec());
     options.metadata.orientation = Some(Orientation::RightTop);
+    let shape = pixels.first().copied().unwrap_or(0);
+    options.big_tiff = shape & 1 != 0;
+    if shape & 2 != 0 {
+        let size = |bits: u8| (u32::from(bits & 3) + 1) * 16;
+        options.tile_size = Some((size(shape >> 2), size(shape >> 4)));
+    }
+    options.rows_per_strip = u32::from(shape >> 6) * 9;
+    lossy_case(&image, &options);
     let encoded = encode_samples(&image, &options).expect("valid samples must encode");
+    assert!(
+        stream(&image, u32::from(shape) % 23 + 1, &options) == encoded,
+        "streamed file differs"
+    );
     let decoded = decode_samples_with_options(&encoded, &OPTIONS).expect("encoded file decodes");
     assert_eq!(decoded, image, "samples differ after a round trip");
     let mut metadata = read_metadata(&encoded).expect("encoded file has metadata");
     metadata.exif = None;
     assert_eq!(metadata, options.metadata);
+}
+
+/// Writes 8-bit samples a few rows at a time.
+fn stream(image: &Samples, rows: u32, options: &EncodeOptions) -> Vec<u8> {
+    let mut encoder = Encoder::new(Cursor::new(Vec::new()), options);
+    encoder
+        .start_page(image.height, &options.metadata)
+        .expect("a page can start");
+    let SampleData::U8(data) = &image.data else {
+        encoder.write_rows(image).expect("valid rows");
+        return encoder.finish().expect("all rows are there").into_inner();
+    };
+    let row = image.width as usize * usize::from(image.channels);
+    for part in data.chunks(row * rows as usize) {
+        let part = Samples {
+            height: (part.len() / row) as u32,
+            data: SampleData::U8(part.to_vec()),
+            ..image.clone()
+        };
+        encoder.write_rows(&part).expect("valid rows");
+    }
+    encoder.finish().expect("all rows are there").into_inner()
+}
+
+/// JPEG and fax data: only some samples fit, and JPEG changes them.
+fn lossy_case(image: &Samples, options: &EncodeOptions) {
+    let SampleData::U8(data) = &image.data else {
+        return;
+    };
+    let mut options = options.clone();
+    options.compression = Compression::Jpeg;
+    options.jpeg_quality = data[data.len() / 2];
+    if let Ok(encoded) = encode_samples(image, &options) {
+        let decoded = decode_samples_with_options(&encoded, &OPTIONS).expect("JPEG file decodes");
+        assert_eq!((decoded.width, decoded.height), (image.width, image.height));
+        assert!(
+            stream(image, 5, &options) == encoded,
+            "streamed JPEG differs"
+        );
+    }
+    if image.channels != 1 {
+        return;
+    }
+    let mut image = image.clone();
+    // Runs rather than noise.
+    let ink = |&value: &u8| if value < 128 { 0 } else { 255 };
+    image.data = SampleData::U8(data.iter().map(ink).collect());
+    for compression in [
+        Compression::CcittRle,
+        Compression::Group3,
+        Compression::Group4,
+    ] {
+        options.compression = compression;
+        let encoded = encode_samples(&image, &options).expect("black and white samples encode");
+        let decoded = decode_samples_with_options(&encoded, &OPTIONS).expect("fax file decodes");
+        assert_eq!(decoded, image, "{compression:?} differs after a round trip");
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
