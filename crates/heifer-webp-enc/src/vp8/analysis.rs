@@ -76,14 +76,22 @@ const HARD_STRENGTH: f32 = 0.3;
 /// shows less over texture, and more in the dark. Then the largest variance of a window.
 #[inline(always)]
 fn window_weights(luma: &[u8], stride: usize) -> (f32, f32) {
+    // Of each 4×4 block.
     let mut sums = [0u32; 16];
     let mut squares = [0u32; 16];
-    for (y, row) in luma.chunks(stride).take(16).enumerate() {
-        for (x, px) in row[..16].chunks_exact(4).enumerate() {
-            for &v in px {
-                sums[y / 4 * 4 + x] += u32::from(v);
-                squares[y / 4 * 4 + x] += u32::from(v) * u32::from(v);
+    let rows = sums.chunks_exact_mut(4).zip(squares.chunks_exact_mut(4));
+    for ((sums, squares), lines) in rows.zip(luma.chunks(stride * 4)) {
+        // By columns first, for vector instructions.
+        let mut columns = ([0u16; 16], [0u32; 16]);
+        for line in lines.chunks(stride) {
+            for ((sum, square), &v) in columns.0.iter_mut().zip(&mut columns.1).zip(&line[..16]) {
+                *sum += u16::from(v);
+                *square += u32::from(u16::from(v) * u16::from(v));
             }
+        }
+        for x in 0..16 {
+            sums[x / 4] += u32::from(columns.0[x]);
+            squares[x / 4] += columns.1[x];
         }
     }
     let (mut weight, mut largest) = (0.0, 0f32);
