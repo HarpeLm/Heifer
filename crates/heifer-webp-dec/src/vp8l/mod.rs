@@ -2,12 +2,14 @@
 
 mod bits;
 mod pixels;
+mod plane;
 mod prefix;
 mod transform;
 
 use crate::Error;
 use bits::BitReader;
-use pixels::{read_main_image, read_sub_image};
+use pixels::{AlphaPixels, read_alpha_image, read_main_image, read_sub_image};
+pub(crate) use plane::{add_gradient, add_left};
 use transform::{Blocks, Palette, Transform, undo_in_place};
 
 /// Red, green, blue, alpha.
@@ -68,7 +70,11 @@ pub fn decode(data: &[u8], max_pixels: u64) -> Result<LosslessImage, Error> {
     if u64::from(width) * u64::from(height) > max_pixels {
         return Err(Error::TooLarge);
     }
-    let pixels = decode_stream(&data[HEADER..], width as usize, height as usize)?;
+    let (width_px, height_px) = (width as usize, height as usize);
+    let mut reader = BitReader::new(&data[HEADER..]);
+    let (transforms, coded_width) = read_transforms(&mut reader, width_px, height_px)?;
+    let pixels = read_main_image(&mut reader, coded_width, height_px)?;
+    let pixels = undo_transforms(&transforms, pixels, coded_width, height_px);
     Ok(LosslessImage {
         width,
         height,
@@ -88,12 +94,29 @@ pub fn decode_alpha(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Err
     if width > MAX_SIDE || height > MAX_SIDE {
         return Err(Error::TooLarge);
     }
-    let pixels = decode_stream(data, width as usize, height as usize)?;
+    let (width, height) = (width as usize, height as usize);
+    let mut reader = BitReader::new(data);
+    let (transforms, coded_width) = read_transforms(&mut reader, width, height)?;
+    let pixels = match read_alpha_image(&mut reader, coded_width, height)? {
+        AlphaPixels::Whole(pixels) => pixels,
+        AlphaPixels::GreenAlpha(pixels) => {
+            if let Some(plane) = plane::undo_transforms(&transforms, &pixels, coded_width, height) {
+                return Ok(plane);
+            }
+            pixels.iter().map(|&[green, a]| [0, green, 0, a]).collect()
+        }
+    };
+    let pixels = undo_transforms(&transforms, pixels, coded_width, height);
     Ok(pixels.iter().map(|pixel| pixel[1]).collect())
 }
 
-fn decode_stream(data: &[u8], width: usize, height: usize) -> Result<Vec<Pixel>, Error> {
-    let mut reader = BitReader::new(data);
+/// Reads the transforms, in the order of the stream. Also returns the width of the image that
+/// follows them.
+fn read_transforms(
+    reader: &mut BitReader,
+    width: usize,
+    height: usize,
+) -> Result<(Vec<Transform>, usize), Error> {
     let mut transforms: Vec<Transform> = Vec::new();
     // A palette packs several pixels in one: what follows it is narrower.
     let mut coded_width = width;
@@ -105,21 +128,28 @@ fn decode_stream(data: &[u8], width: usize, height: usize) -> Result<Vec<Pixel>,
         }
         seen |= 1 << kind;
         transforms.push(match kind {
-            0 => Transform::Predictor(read_blocks(&mut reader, coded_width, height)?),
-            1 => Transform::Color(read_blocks(&mut reader, coded_width, height)?),
+            0 => Transform::Predictor(read_blocks(reader, coded_width, height)?),
+            1 => Transform::Color(read_blocks(reader, coded_width, height)?),
             2 => Transform::SubtractGreen,
             _ => {
                 let colors = reader.read(8) as usize + 1;
-                let stored = read_sub_image(&mut reader, colors, 1)?;
+                let stored = read_sub_image(reader, colors, 1)?;
                 let palette = Palette::new(&stored, coded_width);
                 coded_width = palette.packed_width();
                 Transform::Palette(palette)
             }
         });
     }
-    let mut pixels = read_main_image(&mut reader, coded_width, height)?;
+    Ok((transforms, coded_width))
+}
 
-    let mut rest = &transforms[..];
+fn undo_transforms(
+    transforms: &[Transform],
+    mut pixels: Vec<Pixel>,
+    mut coded_width: usize,
+    height: usize,
+) -> Vec<Pixel> {
+    let mut rest = transforms;
     while let Some((last, before)) = rest.split_last() {
         if let Transform::Palette(palette) = last {
             pixels = palette.undo(pixels, height);
@@ -139,7 +169,7 @@ fn decode_stream(data: &[u8], width: usize, height: usize) -> Result<Vec<Pixel>,
             rest = &rest[..start];
         }
     }
-    Ok(pixels)
+    pixels
 }
 
 fn read_blocks(reader: &mut BitReader, width: usize, height: usize) -> Result<Blocks, Error> {

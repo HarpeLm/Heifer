@@ -219,6 +219,10 @@ impl<'a> WebpFile<'a> {
         for frame in &frames {
             has_alpha |= frame.has_alpha()?;
         }
+        // The canvas of an animation starts transparent, and so is what a frame leaves once
+        // disposed.
+        has_alpha |= (frames[0].width, frames[0].height) != (width, height)
+            || frames[..frames.len() - 1].iter().any(|frame| frame.dispose);
         Ok(Self {
             width,
             height,
@@ -269,7 +273,8 @@ impl<'a> Frame<'a> {
         Err(Error::Invalid("no image data"))
     }
 
-    fn has_alpha(&self) -> Result<bool, Error> {
+    /// Whether the frame's own data announce transparency.
+    pub(crate) fn has_alpha(&self) -> Result<bool, Error> {
         Ok(self.alpha.is_some() || self.bitstream.header()?.2)
     }
 }

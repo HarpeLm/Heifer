@@ -32,13 +32,15 @@ impl<'a> BitReader<'a> {
             self.data = &self.data[((63 - self.count) >> 3) as usize..];
             self.count |= 56;
         } else {
-            self.refill_at_end();
+            *self = self.clone().refill_at_end();
         }
     }
 
+    // By value: a reference would keep the reader in memory instead of registers in the loops that
+    // read pixels.
     #[cold]
     #[inline(never)]
-    fn refill_at_end(&mut self) {
+    fn refill_at_end(mut self) -> Self {
         while self.count < 56 {
             if let Some((&byte, rest)) = self.data.split_first() {
                 self.bits |= u64::from(byte) << self.count;
@@ -48,6 +50,7 @@ impl<'a> BitReader<'a> {
             }
             self.count += 8;
         }
+        self
     }
 
     /// The next bits, without consuming them. Valid up to the count left by the last refill.

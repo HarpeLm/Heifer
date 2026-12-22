@@ -11,7 +11,7 @@ pub(super) struct Blocks {
 
 impl Blocks {
     /// The parameters of the blocks that row `y` of an image of `width` pixels crosses.
-    fn row(&self, y: usize, width: usize) -> &[Pixel] {
+    pub fn row(&self, y: usize, width: usize) -> &[Pixel] {
         let blocks = width.div_ceil(1 << self.bits);
         &self.pixels[(y >> self.bits) * blocks..][..blocks]
     }
@@ -556,34 +556,55 @@ impl Palette {
                 }
                 pixels
             }
-            1 => self.unpack::<2>(&pixels, height),
-            2 => self.unpack::<4>(&pixels, height),
-            _ => self.unpack::<8>(&pixels, height),
+            1 => self.unpack::<_, _, 2>(&self.colors, &pixels, |p| p[1], height),
+            2 => self.unpack::<_, _, 4>(&self.colors, &pixels, |p| p[1], height),
+            _ => self.unpack::<_, _, 8>(&self.colors, &pixels, |p| p[1], height),
         }
     }
 
-    fn unpack<const N: usize>(&self, packed: &[Pixel], height: usize) -> Vec<Pixel> {
+    /// Like [`Self::undo`], for the green channel alone.
+    pub fn undo_green(&self, mut plane: Vec<u8>, height: usize) -> Vec<u8> {
+        let greens = self.colors.map(|color| color[1]);
+        match self.bits {
+            0 => {
+                for pixel in &mut plane {
+                    *pixel = greens[usize::from(*pixel)];
+                }
+                plane
+            }
+            1 => self.unpack::<_, _, 2>(&greens, &plane, |&p| p, height),
+            2 => self.unpack::<_, _, 4>(&greens, &plane, |&p| p, height),
+            _ => self.unpack::<_, _, 8>(&greens, &plane, |&p| p, height),
+        }
+    }
+
+    /// Replaces each pixel, whose `green` holds `N` indexes, with their `colors`.
+    fn unpack<P, T: Copy + Default, const N: usize>(
+        &self,
+        colors: &[T; 256],
+        packed: &[P],
+        green: impl Fn(&P) -> u8,
+        height: usize,
+    ) -> Vec<T> {
         let index_bits = 8 / N;
         // The pixels of every packed byte.
-        let table: Vec<[Pixel; N]> = (0..256usize)
+        let table: Vec<[T; N]> = (0..256usize)
             .map(|byte| {
-                std::array::from_fn(|i| {
-                    self.colors[byte >> (i * index_bits) & ((1 << index_bits) - 1)]
-                })
+                std::array::from_fn(|i| colors[byte >> (i * index_bits) & ((1 << index_bits) - 1)])
             })
             .collect();
-        let table: &[[Pixel; N]; 256] = table.as_slice().try_into().unwrap();
-        let mut pixels = vec![[0; 4]; self.width * height];
+        let table: &[[T; N]; 256] = table.as_slice().try_into().unwrap();
+        let mut pixels = vec![T::default(); self.width * height];
         let rows = pixels.chunks_exact_mut(self.width);
         for (row, packed) in rows.zip(packed.chunks_exact(self.packed_width())) {
             let mut groups = row.chunks_exact_mut(N);
             let mut packed = packed.iter();
             for (group, byte) in groups.by_ref().zip(packed.by_ref()) {
-                group.copy_from_slice(&table[usize::from(byte[1])]);
+                group.copy_from_slice(&table[usize::from(green(byte))]);
             }
             let rest = groups.into_remainder();
             if let Some(byte) = packed.next() {
-                rest.copy_from_slice(&table[usize::from(byte[1])][..rest.len()]);
+                rest.copy_from_slice(&table[usize::from(green(byte))][..rest.len()]);
             }
         }
         pixels
