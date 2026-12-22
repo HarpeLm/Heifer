@@ -462,6 +462,7 @@ fn reassign(
     let old = &map.tiles;
     let rows = threads::map(old.len() / cols, workers, |ty| {
         let mut sums = vec![0u32; count];
+        let mut last = 0;
         (ty * cols..(ty + 1) * cols)
             .map(|t| {
                 sums.copy_from_slice(&naming);
@@ -471,8 +472,12 @@ fn reassign(
                         *sum += n * u32::from(cost);
                     }
                 }
+                // Repeating the name of the tile before takes less.
+                sums[last] -= naming[last] / 4 * 3;
                 let best = sums.iter().enumerate().min_by_key(|s| s.1);
-                best.map_or(0, |(g, _)| g as u16)
+                let best = best.map_or(0, |(g, _)| g);
+                last = best;
+                best as u16
             })
             .collect::<Vec<u16>>()
     });
