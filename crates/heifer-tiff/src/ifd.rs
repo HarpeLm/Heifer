@@ -56,23 +56,6 @@ pub(crate) fn read_u64(data: &[u8], offset: usize, endian: Endian) -> Result<u64
     Ok(endian.u64(octet))
 }
 
-/// Writes a 16-bit value, returning an error if the destination is too short.
-pub(crate) fn write_u16(
-    data: &mut [u8],
-    offset: usize,
-    value: u16,
-    endian: Endian,
-) -> Result<(), Error> {
-    let end = offset.checked_add(2).ok_or(Error::UnexpectedEof)?;
-    let bytes = data.get_mut(offset..end).ok_or(Error::UnexpectedEof)?;
-    let pair = match endian {
-        Endian::Little => value.to_le_bytes(),
-        Endian::Big => value.to_be_bytes(),
-    };
-    bytes.copy_from_slice(&pair);
-    Ok(())
-}
-
 /// Writes a 32-bit value, returning an error if the destination is too short.
 pub(crate) fn write_u32(
     data: &mut [u8],
@@ -284,8 +267,32 @@ impl IfdEntry {
                 }
                 Ok(values)
             }
+            // A few writers use 32 bits everywhere.
+            4 => self
+                .u64_values(data, endian, name)?
+                .into_iter()
+                .map(|value| u16::try_from(value).map_err(|_| Error::InvalidTag(name)))
+                .collect(),
             _ => Err(Error::InvalidTag(name)),
         }
+    }
+
+    /// Reads the value as unsigned fractions.
+    pub(crate) fn rationals(
+        &self,
+        data: &[u8],
+        endian: Endian,
+        name: &'static str,
+    ) -> Result<Vec<f64>, Error> {
+        if self.field_type != 5 {
+            return Err(Error::InvalidTag(name));
+        }
+        let (pairs, _) = self.bytes(data)?.as_chunks::<8>();
+        let fraction = |pair: &[u8; 8]| {
+            let [a, b, c, d, e, f, g, h] = *pair;
+            f64::from(endian.u32([a, b, c, d])) / f64::from(endian.u32([e, f, g, h]))
+        };
+        Ok(pairs.iter().map(fraction).collect())
     }
 
     pub(crate) fn scalar_u32(
