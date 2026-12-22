@@ -327,23 +327,105 @@ fn lossless_animations_are_exact() {
     }
 }
 
-/// What is shown at the time of each picture of a sequence.
-fn sampled(shown: &[Shown], count: usize) -> Vec<&[u8]> {
+/// What is shown at the time of each picture of a sequence, given how long they last.
+fn sampled(shown: &[Shown], durations: impl Iterator<Item = u32>) -> Vec<&[u8]> {
     let mut ends = shown.iter().scan(0, |time, frame| {
         *time += frame.duration;
         Some((*time, &frame.canvas[..]))
     });
     let mut current = ends.next().unwrap();
     let mut time = 0;
-    (0..count)
-        .map(|i| {
+    durations
+        .map(|duration| {
             while time >= current.0 {
                 current = ends.next().unwrap();
             }
-            time += 10 + i as u32;
+            time += duration;
             current.1
         })
         .collect()
+}
+
+/// The picture as a lossy still, decoded.
+fn still(rgba: &[u8], config: &Config<'_>) -> Vec<u8> {
+    let config = heifer_webp_enc::vp8::Config::default()
+        .with_quality(config.quality)
+        .with_speed(config.speed);
+    let data = heifer_webp_enc::vp8::encode(WIDTH, HEIGHT, rgba, &config).unwrap();
+    heifer_webp_dec::vp8::decode(&data, u64::MAX)
+        .unwrap()
+        .to_rgba()
+}
+
+/// Pixels of the 8×8 block at `x`, `y`.
+fn block(rgba: &[u8], x: usize, y: usize) -> Vec<u8> {
+    let row = WIDTH as usize * 4;
+    let rows = rgba.chunks_exact(row).skip(y).take(8);
+    rows.flat_map(|row| &row[x * 4..(x * 4 + 32).min(row.len())])
+        .copied()
+        .collect()
+}
+
+/// Faint changes may be late, but not missing: neither a detail that appears nor the trail of one
+/// that leaves.
+#[test]
+fn faint_changes_do_not_stay_missing() {
+    if !tools() {
+        return;
+    }
+    const COUNT: usize = 40;
+    /// Pictures of 40 ms after which nothing may be missing.
+    const LATE: usize = 9;
+    let patch: fn(i32, i32, i32) -> bool =
+        |t, x, y| (5..20).contains(&t) && (20..52).contains(&x) && (10..30).contains(&y);
+    let sprite = |t: i32, x: i32, y: i32| (x - 10 - 2 * t).pow(2) + (y - 30).pow(2) < 80;
+    for (name, inside) in [("patch", patch), ("sprite", sprite)] {
+        for contrast in [6, 8, 10] {
+            let pictures: Vec<Vec<u8>> = (0..COUNT as i32)
+                .map(|t| {
+                    picture(WIDTH, HEIGHT, |x, y| {
+                        let v = 128 + if inside(t, x, y) { contrast } else { 0 };
+                        [v, v, v + 4, 255]
+                    })
+                })
+                .collect();
+            for quality in [30.0, 50.0, 75.0] {
+                let config = Config::default().with_quality(quality);
+                let mut animation = AnimationEncoder::new(WIDTH, HEIGHT, &config).unwrap();
+                for rgba in &pictures {
+                    animation.push(rgba, 40).unwrap();
+                }
+                let shown = play("faint.webp", &animation.finish().unwrap());
+                let shown = sampled(&shown, [40; COUNT].into_iter());
+                let blocks = || {
+                    (0..61)
+                        .step_by(8)
+                        .flat_map(|y| (0..91).step_by(8).map(move |x| (x, y)))
+                };
+                let worst_still = pictures
+                    .iter()
+                    .map(|rgba| (rgba, still(rgba, &config)))
+                    .flat_map(|(rgba, still)| {
+                        blocks().map(move |(x, y)| error(&block(rgba, x, y), &block(&still, x, y)))
+                    })
+                    .fold(0.0, f64::max);
+                for t in LATE..COUNT {
+                    for (x, y) in blocks() {
+                        let source = block(&pictures[t], x, y);
+                        let steady = pictures[t - LATE..t]
+                            .iter()
+                            .all(|old| block(old, x, y) == source);
+                        let error = error(&source, &block(shown[t], x, y));
+                        assert!(
+                            !steady || error <= worst_still + 1.0,
+                            "{name}, contrast {contrast}, quality {quality}, picture {t}, block at \
+                             {x},{y}: error {error} against {worst_still}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -370,20 +452,12 @@ fn lossy_animations_stay_close() {
                 let shown = play(&format!("close {name}.webp"), &file);
                 for (i, (rgba, shown)) in pictures
                     .iter()
-                    .zip(sampled(&shown, pictures.len()))
+                    .zip(sampled(&shown, 10..10 + pictures.len() as u32))
                     .enumerate()
                 {
                     let what = format!("{name}, {speed:?}, quality {quality}, picture {i}");
                     assert!(alpha(rgba) == alpha(shown), "{what}: alpha differs");
-                    let still = encode(WIDTH, HEIGHT, rgba, &config).unwrap();
-                    let still = heifer_webp_dec::vp8::decode(
-                        match WebpFile::parse(&still).unwrap().frames[0].bitstream {
-                            Bitstream::Lossy(data) => data,
-                            _ => unreachable!(),
-                        },
-                        u64::MAX,
-                    );
-                    let still = error(rgba, &still.unwrap().to_rgba());
+                    let still = error(rgba, &still(rgba, &config));
                     let animated = error(rgba, shown);
                     let margin = if quality > 50.0 { 5.0 } else { 12.0 };
                     assert!(
