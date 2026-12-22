@@ -2,9 +2,10 @@
 //! every API must agree on the file, and every encoded file must decode back to its pixels.
 #![no_main]
 use heifer_tiff::{
-    ByteOrder, Compression, EncodeOptions, Image, Options, decode_all_with_options,
-    decode_page_with_options, decode_rgba8_with_options, decode_with_options, encode, encode_pages,
-    page_count, read_info_with_options,
+    ByteOrder, Compression, EncodeOptions, Image, Options, SampleData, Samples,
+    decode_all_with_options, decode_page_with_options, decode_rgba8_with_options,
+    decode_samples_with_options, decode_with_options, encode, encode_pages, encode_samples,
+    page_count, read_info_with_options, read_metadata,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -12,6 +13,7 @@ use libfuzzer_sys::fuzz_target;
 const OPTIONS: Options = Options {
     max_pixels: 1 << 14,
     max_alloc: 4 * 1024 * 1024,
+    max_threads: 1,
 };
 
 fn expected8(image: &Image<u8>) -> Image {
@@ -57,6 +59,19 @@ fn decode_case(data: &[u8]) {
         image.is_ok(),
         "8-bit and 16-bit decodes disagree"
     );
+    let samples = decode_samples_with_options(data, &OPTIONS);
+    assert_eq!(samples.is_ok(), image.is_ok(), "samples and RGBA disagree");
+    let threaded = Options {
+        max_threads: 2,
+        ..OPTIONS
+    };
+    if let Ok(image) = &image {
+        let other = decode_with_options(data, &threaded).as_ref() == Ok(image);
+        assert!(other, "the pixels depend on the threads");
+    }
+    if let Ok(metadata) = read_metadata(data) {
+        assert!(metadata.icc.is_none_or(|icc| icc.len() <= data.len()));
+    }
     if let (Ok(rgba), Ok(image)) = (&rgba, &image) {
         assert_eq!(rgba.data, image.to_rgba8(), "8-bit conversion differs");
         assert_eq!(rgba.bit_depth, 8);
@@ -165,7 +180,58 @@ fn encode_case(data: &[u8]) {
     }
 }
 
+/// Gray to RGBA samples of every type, in every compression, with metadata.
+fn samples_case(data: &[u8]) {
+    let [w, h, flags, pixels @ ..] = data else {
+        return;
+    };
+    let (width, height) = (u32::from(w % 40) + 1, u32::from(h % 40) + 1);
+    let channels = (flags & 3) + 1;
+    let count = (width * height * u32::from(channels)) as usize;
+    let byte = |index: usize| *pixels.get(index % pixels.len().max(1)).unwrap_or(&0);
+    let data = match flags >> 2 & 3 {
+        0 | 3 => SampleData::U8((0..count).map(byte).collect()),
+        1 => SampleData::U16(
+            (0..count)
+                .map(|i| u16::from_le_bytes([byte(2 * i), byte(2 * i + 1)]))
+                .collect(),
+        ),
+        // Without NaN, which differs from itself.
+        _ => SampleData::F32(
+            (0..count)
+                .map(|i| f32::from(byte(i)) * f32::from(byte(i + 1)) - 9.5)
+                .collect(),
+        ),
+    };
+    let image = Samples {
+        width,
+        height,
+        channels,
+        data,
+    };
+    let mut options = EncodeOptions::default();
+    options.compression = [
+        Compression::None,
+        Compression::PackBits,
+        Compression::Lzw,
+        Compression::Deflate,
+    ][usize::from(flags >> 4 & 3)];
+    options.predictor = flags & 64 == 0;
+    options.byte_order = if flags & 128 == 0 {
+        ByteOrder::Little
+    } else {
+        ByteOrder::Big
+    };
+    options.max_threads = 1;
+    options.metadata.icc = Some(pixels.to_vec());
+    let encoded = encode_samples(&image, &options).expect("valid samples must encode");
+    let decoded = decode_samples_with_options(&encoded, &OPTIONS).expect("encoded file decodes");
+    assert_eq!(decoded, image, "samples differ after a round trip");
+    assert_eq!(read_metadata(&encoded), Ok(options.metadata));
+}
+
 fuzz_target!(|data: &[u8]| {
     decode_case(data);
     encode_case(data);
+    samples_case(data);
 });
