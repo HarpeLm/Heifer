@@ -798,8 +798,10 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
     }
 }
 
-/// Variance-based adaptive quantization (x264/x265 VAQ style): computes per-QG target QPs by
-/// lowering QP on smooth 16×16 blocks and raising it on busy high-variance blocks.
+/// Adaptive quantization: the QP of each quantization group, lower where errors show. SSIM divides
+/// the errors of an 8×8 window by twice its variance plus a constant (58.5 for 8 bits), so the
+/// ideal λ of a block follows that sum, which is 3 QP steps per doubling. Half of that keeps most
+/// of the gain in SSIM and costs little PSNR.
 fn aq_qps_grid(
     luma: &[u16],
     w: usize,
@@ -822,10 +824,10 @@ fn aq_qps_grid(
             let y1 = (y0 + qg_size).min(h);
             let mut qg_sum = 0.0f64;
             let mut sub_count = 0usize;
-            for sy in (y0..y1).step_by(16) {
-                let sy1 = (sy + 16).min(y1);
-                for sx in (x0..x1).step_by(16) {
-                    let sx1 = (sx + 16).min(x1);
+            for sy in (y0..y1).step_by(8) {
+                let sy1 = (sy + 8).min(y1);
+                for sx in (x0..x1).step_by(8) {
+                    let sx1 = (sx + 8).min(x1);
                     let mut sum = 0u64;
                     let mut sum_sq = 0u64;
                     let mut n = 0u64;
@@ -840,7 +842,7 @@ fn aq_qps_grid(
                     }
                     if n > 0 {
                         let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
-                        qg_sum += (var + 1.0).ln();
+                        qg_sum += (2.0 * var + 58.5).log2();
                         sub_count += 1;
                     }
                 }
@@ -861,7 +863,7 @@ fn aq_qps_grid(
     energies
         .into_iter()
         .map(|e| {
-            let delta = (1.2 * (e - avg)).round() as i32;
+            let delta = (1.4 * (e - avg)).round() as i32;
             (slice_qp + delta.clamp(-8, 8)).clamp(0, 51)
         })
         .collect()
@@ -1669,10 +1671,10 @@ impl<'a> Encoder<'a> {
         recon.start_slice(header);
         let qp = params.qp + i32::from(header.slice_qp_delta);
         let bd_offset = 6 * i32::from(planes.bit_depth - 8);
-        // λ of the HM reference encoder for intra pictures, for distortions measured on
-        // `bit_depth`-bit samples (4× larger per extra bit, squared).
-        let lambda =
-            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
+        // For distortions measured on `bit_depth`-bit samples (4× larger per extra bit, squared).
+        let lambda = LAMBDA_FACTOR
+            * 2f64.powf(f64::from(qp - 12) / 3.0)
+            * 4f64.powi(i32::from(planes.bit_depth - 8));
         let grid_w = pw / 4;
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
         let chroma_qp_offset = i32::from(pps.pps_cb_qp_offset);
@@ -1685,7 +1687,7 @@ impl<'a> Encoder<'a> {
         let qp_c_eff = qp_c + bd_offset;
         let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
-        let chroma_w = if csx == 1 { 1.0 } else { CHROMA_WEIGHT };
+        let chroma_w = chroma_weight(csx);
         Self {
             recon,
             log: BinLog::new(),
@@ -1773,9 +1775,10 @@ impl<'a> Encoder<'a> {
         let qp_c_eff = qp_c + bd_offset;
         let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
-        let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
-        let lambda =
-            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
+        let chroma_w = chroma_weight(self.csx);
+        let lambda = LAMBDA_FACTOR
+            * 2f64.powf(f64::from(qp - 12) / 3.0)
+            * 4f64.powi(i32::from(self.bit_depth - 8));
         self.qp = qp;
         self.qp_luma = qp_luma;
         self.qp_c = qp_c_eff;
@@ -1861,10 +1864,8 @@ impl<'a> Encoder<'a> {
         LOG2_MAX_TB - self.csx.trailing_zeros() as u8
     }
 
-    /// Weight of chroma distortion against luma in rate-distortion decisions. 4:4:4 chroma
-    /// samples are as numerous as luma samples, so they weigh as much.
     fn chroma_weight(&self) -> f64 {
-        if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT }
+        chroma_weight(self.csx)
     }
 
     /// Saves the state of a block, to try another coding of it and come back. The buffers come
@@ -4525,9 +4526,16 @@ fn small_blocks_threshold(log2_size: u8) -> f64 {
     }
 }
 
-/// Weight of chroma distortion against luma in rate-distortion decisions: chroma errors weigh
-/// more in RGB than their share of the samples (measured on RGB PSNR, photos and graphics).
-const CHROMA_WEIGHT: f64 = 3.0;
+/// Weight of chroma distortion against luma in rate-distortion decisions, for a horizontal chroma
+/// subsampling factor. With the chroma QP offset of the PPS, it shares the bits between luma and
+/// colours (measured on luma, SSIM, U, V and RGB, on photos and graphics). 4:4:4 has four times as
+/// many chroma samples, so each one weighs less.
+fn chroma_weight(csx: usize) -> f64 {
+    if csx == 1 { 0.4 } else { 1.5 }
+}
+
+/// λ is this times `2^((QP − 12) / 3)`: the value of the HM reference encoder for intra pictures.
+const LAMBDA_FACTOR: f64 = 0.57;
 
 /// Scan order of a block (§7.4.9.11): mode-dependent for small blocks, diagonal otherwise.
 fn scan_type(log2_size: u8, luma: bool, intra_mode: u8) -> ScanType {
