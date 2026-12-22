@@ -81,7 +81,15 @@ pub(super) fn symbol_costs(counts: &[u32], first: usize, out: &mut [u16]) {
 /// Costs in 1/256 bits of the symbols of a group.
 fn group_costs(counts: &[u32], layout: Layout, out: &mut [u16]) {
     for range in layout.alphabets() {
-        symbol_costs(&counts[range.clone()], 0, &mut out[range]);
+        let (counts, out) = (&counts[range.clone()], &mut out[range]);
+        symbol_costs(counts, 0, out);
+        let mut used = counts.iter().filter(|&&n| n > 0);
+        if let (Some(&n), None) = (used.next(), used.next()) {
+            // A lone symbol takes no bits: any other would give a bit to each.
+            let bits = n.min(255) as u16 * 256;
+            let others = out.iter_mut().zip(counts).filter(|(_, n)| **n == 0);
+            others.for_each(|(cost, _)| *cost = bits.max(*cost));
+        }
     }
 }
 
