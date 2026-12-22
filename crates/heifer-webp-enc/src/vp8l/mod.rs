@@ -398,7 +398,7 @@ impl Settings {
 
 /// The transforms and the image.
 fn encode_stream(
-    px: Cow<'_, [u32]>,
+    mut px: Cow<'_, [u32]>,
     width: usize,
     speed: SpeedPreset,
     exact: bool,
@@ -467,44 +467,53 @@ fn encode_stream(
     if speed == SpeedPreset::Fast && !results.is_empty() {
         return results.swap_remove(0);
     }
-    // Where little is left to code, looking harder does not always end better.
-    let faster = match speed {
-        SpeedPreset::Slow if quick || look.density < GRAPHIC => Some(SpeedPreset::Thorough),
-        SpeedPreset::Thorough if quick || look.density < SMOOTH => Some(SpeedPreset::Medium),
-        _ => None,
-    };
-    results.extend(faster.map(|speed| encode_stream((&*px).into(), width, speed, exact, workers)));
-    if speed == SpeedPreset::Slow {
-        results.extend(encode_slowly(&px, look, &families, encode, workers));
-    } else {
-        let best = families[0];
-        let limit = best.cost * if tried { FINALISTS } else { 1.0 };
+    // Where little is left to code, looking harder does not always end better: the faster presets
+    // come first, and show which transforms are worth it.
+    let slow = speed == SpeedPreset::Slow;
+    let thorough = speed == SpeedPreset::Thorough || slow && (quick || look.density < GRAPHIC);
+    let medium = speed == SpeedPreset::Medium || thorough && (quick || look.density < SMOOTH);
+    let mut finalists = families.clone();
+    let mut limit = if tried { FINALISTS } else { 1.0 };
+    for (preset, wanted) in [
+        (SpeedPreset::Fast, speed == SpeedPreset::Fast),
+        (SpeedPreset::Medium, medium),
+        (SpeedPreset::Thorough, thorough),
+    ] {
+        if !wanted {
+            continue;
+        }
+        let best = finalists[0];
         // The best of the other kind, on which bands of rows are often wrong.
-        let other = families
-            .iter()
-            .position(|c| c.family.predictor != best.family.predictor)
-            .filter(|_| speed == SpeedPreset::Medium && look.density < SMOOTH)
-            .filter(|&i| families[i].cost <= best.cost * OTHER_FINALIST);
-        for (i, candidate) in families.iter().enumerate().skip(1) {
-            if candidate.cost > limit && Some(i) != other {
-                continue;
+        let mut other = (preset == SpeedPreset::Medium && look.density < SMOOTH)
+            .then_some(best.cost * OTHER_FINALIST);
+        finalists.retain(|c| {
+            let is_other = c.family.predictor != best.family.predictor
+                && other.take_if(|limit| c.cost <= *limit).is_some();
+            c.cost <= best.cost * limit || is_other
+        });
+        let count = finalists.len();
+        for (i, candidate) in finalists.iter_mut().enumerate() {
+            let settings = Settings::new(preset, look, candidate);
+            if preset == SpeedPreset::Thorough && quick && i == 0 {
+                // Whether a cache pays is not clear before the last parse.
+                let mut settings = settings;
+                settings.coding.cache_bits = (0, 0);
+                results.push(encode((&*px).into(), candidate.family, &settings, workers));
             }
-            let settings = Settings::new(speed, look, candidate);
-            results.push(encode((&*px).into(), candidate.family, &settings, workers));
+            let source = if preset == speed && i + 1 == count {
+                std::mem::take(&mut px)
+            } else {
+                (&*px).into()
+            };
+            let new = encode(source, candidate.family, &settings, workers);
+            candidate.cost = new.bits() as f32;
+            results.push(new);
         }
-        let settings = Settings::new(speed, look, &families[0]);
-        if speed == SpeedPreset::Thorough && quick {
-            // Whether a cache pays is not clear before the last parse.
-            let mut settings = settings;
-            settings.coding.cache_bits = (0, 0);
-            results.push(encode(
-                (&*px).into(),
-                families[0].family,
-                &settings,
-                workers,
-            ));
-        }
-        results.push(encode(px, families[0].family, &settings, workers));
+        finalists.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        limit = NEXT_FINALISTS;
+    }
+    if slow {
+        results.extend(encode_slowly(&px, look, &families, encode, workers));
     }
     let best = results.into_iter().min_by_key(BitWriter::bits);
     best.unwrap_or_default()
@@ -513,6 +522,9 @@ fn encode_stream(
 /// How much larger than the best the quick encoding may be of transforms that a preset tries with all
 /// its settings.
 const FINALISTS: f32 = 1.05;
+
+/// The same when the encoding is that of the preset before.
+const NEXT_FINALISTS: f32 = 1.025;
 
 /// The same for the best without a predictor when the best has one, and the reverse.
 const OTHER_FINALIST: f32 = 1.1;
