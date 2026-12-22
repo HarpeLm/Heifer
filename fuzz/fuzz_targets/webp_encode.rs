@@ -38,6 +38,7 @@ fn heifer_options(config: &Config) -> EncodeOptions {
             _ => EncodeSpeed::Slow,
         })
         .with_max_threads(config.threads)
+        .with_sharp_yuv(config.sharp_yuv)
 }
 
 /// What a file written by `heifer` says of itself must be what it was given.
@@ -69,6 +70,7 @@ fuzz_target!(|data: &[u8]| {
         .with_lossless(lossless)
         .with_quality(f32::from(quality % 101))
         .with_speed(speed)
+        .with_sharp_yuv(extra & 128 != 0)
         .with_threads(threads);
 
     // Any shape up to 256 pixels wide or high, in a bounded area. The slower presets search the
