@@ -79,9 +79,9 @@ impl Queue {
 }
 
 /// Working memory to change the samples of the planes.
-pub(super) struct Painter {
-    bit_depth: u32,
-    sub: (usize, usize),
+pub(super) struct Painter<S> {
+    pub(super) bit_depth: u32,
+    pub(super) sub: (usize, usize),
     /// The dequantized coefficients of the transform block being reconstructed, all 0 between
     /// them.
     pub dequant: Vec<i32>,
@@ -90,9 +90,10 @@ pub(super) struct Painter {
     residual: Vec<i32>,
     transform_scratch: Box<transform::Scratch>,
     pub intra: Box<predict::Scratch>,
+    pub(super) inter: mc::Buffers<S>,
 }
 
-impl Painter {
+impl<S: Sample> Painter<S> {
     pub fn new(bit_depth: u32, sub: (usize, usize)) -> Self {
         Self {
             bit_depth,
@@ -102,6 +103,7 @@ impl Painter {
             residual: vec![0; 64 * 64],
             transform_scratch: Box::new([0; transform::SCRATCH]),
             intra: predict::Scratch::new(),
+            inter: mc::Buffers::default(),
         }
     }
 
@@ -111,7 +113,7 @@ impl Painter {
     }
 
     /// Paints what `from` gives, until its sender is dropped.
-    pub fn run<S: Sample>(
+    pub fn run(
         mut self,
         mut planes: Vec<Plane<S>>,
         from: &Receiver<Batch>,
@@ -170,18 +172,18 @@ impl Painter {
     }
 
     /// The predict chroma from luma process.
-    pub fn cfl<S: Sample>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
+    pub fn cfl(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
         match TX_WIDTH_LOG2[usize::from(cfl.tx)] {
-            2 => self.cfl_w::<4, S>(planes, cfl),
-            3 => self.cfl_w::<8, S>(planes, cfl),
-            4 => self.cfl_w::<16, S>(planes, cfl),
-            _ => self.cfl_w::<32, S>(planes, cfl),
+            2 => self.cfl_w::<4>(planes, cfl),
+            3 => self.cfl_w::<8>(planes, cfl),
+            4 => self.cfl_w::<16>(planes, cfl),
+            _ => self.cfl_w::<32>(planes, cfl),
         }
     }
 
     /// [`Painter::cfl`] of a block `W` samples wide: its rows stay in fixed-size arrays.
     #[inline(never)]
-    fn cfl_w<const W: usize, S: Sample>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
+    fn cfl_w<const W: usize>(&mut self, planes: &mut [Plane<S>], cfl: &Cfl) {
         let &Cfl {
             plane,
             x: start_x,
@@ -277,7 +279,7 @@ impl Painter {
 
     /// The reconstruct process: inverse transform, then adding the residual. The coefficients are in
     /// `coefs_8bit` or `dequant`.
-    pub fn residual<S: Sample>(&mut self, planes: &mut [Plane<S>], r: &Residual) {
+    pub fn residual(&mut self, planes: &mut [Plane<S>], r: &Residual) {
         let &Residual {
             plane,
             x,
