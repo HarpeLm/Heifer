@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use super::convert::{Planes, same_shown};
+use super::convert::{Planes, visible};
 use super::macroblock::{Luma, MbInfo};
 use super::threads::for_each_item;
 
@@ -275,8 +275,8 @@ fn squared_error<const N: usize, const LUMA: bool>(
         let (a, b) = (&a[pos + y * stride..][..N], &b[pos + y * stride..][..N]);
         for (&a, &b) in a.iter().zip(b) {
             let (a, b) = (i16::from(a), i16::from(b));
-            let (low, high) = if LUMA { same_shown(b) } else { (b, b) };
-            let d = (a - a.clamp(low, high)).unsigned_abs();
+            let d = if LUMA { visible(b, b - a) } else { b - a };
+            let d = d.unsigned_abs();
             sum += u32::from(d) * u32::from(d);
         }
     }
