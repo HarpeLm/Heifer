@@ -96,6 +96,9 @@ fn adjust<const CHROMA: bool>(
                 .map(|s| s.as_chunks_mut::<{ LANES / 2 }>().0);
             let lanes = y.iter_mut().zip(source).zip(u).zip(v).zip(du).zip(dv);
             for (((((y, source), u), v), du), dv) in lanes {
+                if !CHROMA && !may_be_cut(source) {
+                    continue;
+                }
                 let [r, g, b] = differences::<CHROMA>(y, u, v, source, weights);
                 if CHROMA {
                     // Of the four pixels of each sample, over 64.
@@ -152,7 +155,7 @@ fn adjust<const CHROMA: bool>(
 /// interpolation of the chroma changes.
 #[inline(always)]
 fn may_be_cut(pixels: &[u8; LANES * 4]) -> bool {
-    const MARGIN: u8 = 32;
+    const MARGIN: u8 = 16;
     let mut close = 0;
     for px in pixels.as_chunks::<4>().0 {
         for &v in &px[..3] {
