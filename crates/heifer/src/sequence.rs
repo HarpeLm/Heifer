@@ -99,8 +99,14 @@ pub(crate) fn has_sequence_track(bytes: &[u8]) -> bool {
     main_track(bytes).ok().flatten().is_some()
 }
 
-/// Returns [`SequenceSummary`] for the main sequence track of `bytes`, if one exists.
-pub(crate) fn sequence_summary(bytes: &[u8]) -> Result<Option<SequenceSummary>, Error> {
+/// Returns [`SequenceSummary`] for the main sequence track of `bytes`, if one exists. `read` gives
+/// the bytes at an offset of the file.
+pub(crate) fn sequence_summary(
+    bytes: &[u8],
+    read: impl FnOnce(u64, usize) -> Option<Vec<u8>>,
+) -> Result<Option<SequenceSummary>, Error> {
+    #[cfg(not(feature = "avif"))]
+    let _ = read;
     let Some(track) = main_track(bytes)? else {
         return Ok(None);
     };
@@ -114,6 +120,12 @@ pub(crate) fn sequence_summary(bytes: &[u8]) -> Result<Option<SequenceSummary>, 
         b"av01" => match &track.av1_config {
             Some(config) => {
                 let (bit_depth, matrix) = crate::av1_coding(config)?;
+                // `av1C` may go without the sequence header, which the first sample then has.
+                let matrix = matrix.or_else(|| {
+                    let sample = track.samples.first()?;
+                    let head = read(sample.offset, crate::AV1_HEAD.min(sample.size as usize))?;
+                    Some(crate::av1::sequence_info(&head).ok()??.3)
+                });
                 (bit_depth, matrix.unwrap_or(2))
             }
             None => (8, 2),
