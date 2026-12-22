@@ -160,9 +160,9 @@ fn encode_picture(
     // over 40 megapixels become common.
     for (mode_weight, single_mode) in [(1.0, false), (4.0, false), (16.0, false), (1.0, true)] {
         let plan = Plan::new(
+            &source,
             base_step(config.quality, search.effort.trellis),
             &weights,
-            &source.coverage,
             single_mode,
         );
         let default_costs = TokenCosts::new(&DEFAULT_COEFF_PROBS);
@@ -315,10 +315,6 @@ const CHROMA_WEIGHT: f32 = 1.5;
 /// The same when colours matter more.
 const SHARP_CHROMA_WEIGHT: f32 = 2.0;
 
-/// Pictures with fewer textured macroblocks, times the square of the strength of the adaptive
-/// quantization, have one segment: more would cost more than they save.
-const MIN_SEGMENTED: f32 = 27.0;
-
 /// Quantizers of the segments, and what each macroblock is coded with.
 struct Plan {
     indices: [i32; 4],
@@ -331,8 +327,7 @@ struct Plan {
 }
 
 impl Plan {
-    /// `coverage`: that of the [`Planes`].
-    fn new(step: f32, weights: &Weights, coverage: &[f32], one_segment: bool) -> Self {
+    fn new(source: &Planes, step: f32, weights: &Weights, one_segment: bool) -> Self {
         // The best step goes with the square root of the cost of a bit: these are the logarithms
         // of the steps, over the base one.
         let mut targets: Vec<f32> = weights
@@ -341,16 +336,20 @@ impl Plan {
             .map(|w| (-0.5 * w.max(1e-6).log2()).clamp(-1.3, 1.3))
             .collect();
         let index = |target: f32| nearest_index(step * target.exp2());
-        let (mut segment_map, centres) = analysis::segments(&targets, coverage);
+        let (mut segment_map, centres) = analysis::segments(&targets, &source.coverage);
         let mut indices = centres.map(index);
-        let textured = weights.textured.iter().filter(|&&t| t).count() as f32;
         let segmented = !one_segment
-            && textured * weights.strength * weights.strength >= MIN_SEGMENTED
-            && indices.iter().any(|&i| i != indices[0]);
+            && indices.iter().any(|&i| i != indices[0])
+            && weights.worth_segments(source, step, &targets, &segment_map);
         if !segmented {
             // Right for the macroblocks that take the bits.
-            let taking = targets.iter().zip(&weights.textured);
-            let sum: f32 = taking.filter(|(_, t)| **t).map(|(t, _)| t).sum();
+            let (mut sum, mut textured) = (0.0, 0f32);
+            for (target, variance) in targets.iter().zip(&weights.variance) {
+                if *variance > analysis::FLAT {
+                    sum += target;
+                    textured += 1.0;
+                }
+            }
             let mean = sum / textured.max(1.0);
             targets.fill(mean);
             segment_map.fill(Planned::default());
