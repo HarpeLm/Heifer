@@ -106,7 +106,13 @@ fn every_transform_decodes() {
         }
     }
     // The picture does need the cross-colour transform.
-    let chosen = choose_transforms(picture(None).into(), WIDTH, &settings(PREDICTED)[1], 1);
+    let chosen = choose_transforms(
+        picture(None).into(),
+        WIDTH,
+        &settings(PREDICTED)[1],
+        None,
+        1,
+    );
     let cross = chosen.cross.unwrap();
     assert!(cross.tiles.iter().any(|&t| t != Cross::default()));
 }
@@ -167,7 +173,8 @@ fn threads_do_not_change_the_bytes() {
             SpeedPreset::Thorough,
             SpeedPreset::Slow,
         ] {
-            let encode = |workers| encode_stream(px.clone(), WIDTH, speed, true, workers).finish();
+            let encode =
+                |workers| encode_stream((&px[..]).into(), WIDTH, speed, true, workers).finish();
             let one = encode(1);
             assert!(encode(3) == one && encode(16) == one, "{speed:?}");
         }

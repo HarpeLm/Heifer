@@ -11,6 +11,11 @@ use crate::{Error, SpeedPreset, alpha, riff, vp8, vp8l};
 pub struct Config<'a> {
     /// Whether to keep the pixels exactly, with the VP8L format, instead of lossy VP8.
     pub lossless: bool,
+    /// How near to the pixels lossless files stay, from 0 to 100, on the scale of libwebp's
+    /// `cwebp`: 100, the default, keeps them exactly, and each 20 less about doubles the
+    /// differences allowed, for smaller files. Flat areas and alpha are always kept. Ignored
+    /// unless `lossless` is set, and in animations.
+    pub near_lossless: u8,
     /// Quality from 0 (smallest files) to 100, on the scale of libwebp's `cwebp`. Ignored when
     /// `lossless` is set. Alpha is always kept exactly.
     pub quality: f32,
@@ -33,6 +38,7 @@ impl Default for Config<'_> {
     fn default() -> Self {
         Self {
             lossless: false,
+            near_lossless: 100,
             quality: 75.0,
             speed: SpeedPreset::Medium,
             threads: 0,
@@ -49,6 +55,13 @@ impl<'a> Config<'a> {
     #[must_use]
     pub const fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
+        self
+    }
+
+    /// Sets [`near_lossless`](Self::near_lossless).
+    #[must_use]
+    pub const fn with_near_lossless(mut self, level: u8) -> Self {
+        self.near_lossless = level;
         self
     }
 
@@ -105,6 +118,11 @@ impl<'a> Config<'a> {
         if !self.lossless && !(0.0..=100.0).contains(&self.quality) {
             return Err(Error::InvalidInput("the quality is not within 0 to 100"));
         }
+        if self.near_lossless > 100 {
+            return Err(Error::InvalidInput(
+                "the near-lossless level is not within 0 to 100",
+            ));
+        }
         Ok(())
     }
 }
@@ -157,7 +175,8 @@ pub(crate) struct Image {
 
 impl Image {
     /// Encodes pixels of a valid size. `exact` is whether lossless images keep the colours of
-    /// fully transparent pixels.
+    /// fully transparent pixels: false for frames of animations, which build on each other, so
+    /// that these are never near-lossless.
     pub fn encode(
         width: u32,
         height: u32,
@@ -167,10 +186,11 @@ impl Image {
     ) -> Result<Self, Error> {
         let Config { speed, threads, .. } = *config;
         if config.lossless {
+            let near = if exact { config.near_lossless } else { 100 };
             return Ok(Self {
                 alpha: None,
                 lossless: true,
-                data: vp8l::encode_pixels(width, height, rgba, speed, exact, threads)?,
+                data: vp8l::encode_pixels(width, height, rgba, speed, exact, near, threads)?,
             });
         }
         let lossy = vp8::Config::default()
