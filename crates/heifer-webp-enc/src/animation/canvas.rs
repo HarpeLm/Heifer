@@ -203,10 +203,10 @@ impl Canvas {
     ) -> (f32, f32) {
         // Compared with the picture that the block was coded from, not with the previous one: small
         // changes in a row add up.
-        let [mut coding, mut change, mut total] = [[0i32; LINE]; 3];
-        let mut peaks = [0f32; LINE];
+        let (mut change, mut coding, mut both, mut peaks) = (0, 0, 0, 0);
         // Sums of the changes in 4×4 squares, where noise cancels out.
-        let mut columns = [[0i32; LINE]; 2];
+        let mut columns = [[0i16; LINE]; 2];
+        let mut seen = [0i16; LINE];
         for (y, row) in block.rows(width).enumerate() {
             let load = |canvas: &[u8]| {
                 let canvas = &canvas[row.clone()];
@@ -226,34 +226,41 @@ impl Canvas {
                 blend_line(&mut coded, layer);
                 blend_line(&mut shown, layer);
             }
-            for i in 0..LINE {
-                let [new, coded, shown] = [new[i], coded[i], shown[i]].map(i16::from);
-                let square = |v: i16| i32::from(v) * i32::from(v);
-                let changed = new - coded;
-                columns[y / 4][i] += i32::from(changed);
-                coding[i] += square(coded - shown);
-                change[i] += square(changed);
-                total[i] += square(new - shown);
-                let peak = square(changed) as f32;
-                peaks[i] += peak * peak;
+            let difference = |a: &[u8; LINE], b: &[u8; LINE]| -> [i16; LINE] {
+                std::array::from_fn(|i| i16::from(a[i]) - i16::from(b[i]))
+            };
+            let (changed, error) = (difference(&new, &coded), difference(&coded, &shown));
+            let product = |a: &[i16; LINE], b: &[i16; LINE]| -> i32 {
+                let products = a.iter().zip(b).map(|(&a, &b)| i32::from(a) * i32::from(b));
+                products.sum()
+            };
+            change += product(&changed, &changed);
+            coding += product(&error, &error);
+            both += product(&changed, &error);
+            for ((sum, seen), &v) in columns[y / 4].iter_mut().zip(&mut seen).zip(&changed) {
+                *sum += v;
+                *seen |= v;
             }
+            // Far over the limit already where it is cut, and fits in 32 bits.
+            let peak = |&v: &i16| (i32::from(v) * i32::from(v)).min(4095) as u32;
+            peaks += changed.iter().map(|v| peak(v) * peak(v)).sum::<u32>();
         }
-        if change.iter().skip(3).step_by(4).any(|&alpha| alpha != 0) {
+        if seen.iter().skip(3).step_by(4).any(|&alpha| alpha != 0) {
             return (f32::INFINITY, 0.0);
         }
-        let [coding, change, total] =
-            [coding, change, total].map(|line| line.iter().sum::<i32>() as f32);
-        let peaks: f32 = peaks.iter().sum();
+        // What the change adds to the squared error.
+        let added = (change + 2 * both) as f32;
+        let [change, coding, peaks] = [change as f32, coding as f32, peaks as f32];
         // Changes hide in the coding error, and small details stand out more than their share of
         // the squared error.
         let samples = (block.pixels() * 3) as f32;
         let limit = tolerance.powi(2) * samples + coding / 4.0;
         let excess = (change / limit)
-            .max((total - coding) / limit / 2.0)
+            .max(added / limit / 2.0)
             .max(peaks / (4.0 * tolerance.powi(4) * samples));
-        let square = |half: &[i32], i: usize| (0..4).map(|x| half[i + 4 * x]).sum::<i32>();
+        let square = |half: &[i16], i: usize| (0..4).map(|x| half[i + 4 * x]).sum::<i16>();
         let steady: f32 = (columns.iter().flat_map(|line| line.chunks_exact(LINE / 2)))
-            .flat_map(|half| (0..3).map(|i| (square(half, i) as f32).powi(2) / 16.0))
+            .flat_map(|half| (0..3).map(|i| f32::from(square(half, i)).powi(2) / 16.0))
             .sum();
         (excess, steady / limit)
     }
