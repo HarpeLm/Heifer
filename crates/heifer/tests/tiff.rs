@@ -232,12 +232,48 @@ mod with_the_feature {
         assert_eq!(heifer::read_info(&file).unwrap().width, 16);
     }
 
+    /// The functions about the first page agree on the files they read.
+    fn check_first_page(file: &[u8]) {
+        let image = heifer::decode(file);
+        let tiff = heifer_tiff::decode(file);
+        assert_eq!(image.is_ok(), tiff.is_ok());
+        if let Ok(image) = image {
+            let info = heifer::read_info(file).unwrap();
+            assert_eq!((info.width, info.height), (image.width, image.height));
+            heifer::read_metadata(file).unwrap();
+            heifer::decode_srgb(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_damaged_link_leaves_the_first_page_readable() {
+        let file = pages();
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        let first = u32_at(4);
+        let entries = u16::from_le_bytes([file[first as usize], file[first as usize + 1]]);
+        let link = first as usize + 2 + 12 * usize::from(entries);
+        assert_ne!(u32_at(link), 0);
+        // A loop, a page outside of the file, and a link that is one of the last bytes.
+        for next in [first, u32::MAX, file.len() as u32 - 1] {
+            let mut damaged = file.clone();
+            damaged[link..link + 4].copy_from_slice(&next.to_le_bytes());
+            heifer::decode(&damaged).unwrap();
+            check_first_page(&damaged);
+            heifer::decode_all(&damaged).unwrap_err();
+        }
+        // The directory moved to the end, without its link: not a page any more.
+        let mut cut = file.clone();
+        cut[4..8].copy_from_slice(&(file.len() as u32).to_le_bytes());
+        cut.extend_from_slice(&file[first as usize..link]);
+        heifer::decode(&cut).unwrap_err();
+        check_first_page(&cut);
+    }
+
     #[test]
     fn damaged_files() {
         let file = pages();
         for end in 0..file.len() {
-            let _ = heifer::read_info(&file[..end]);
-            let _ = heifer::read_metadata(&file[..end]);
+            check_first_page(&file[..end]);
             let _ = heifer::decode_all(&file[..end]);
             let reader = heifer::decode_reader(Cursor::new(&file[..end]));
             assert_eq!(reader.ok(), heifer::decode(&file[..end]).ok());
