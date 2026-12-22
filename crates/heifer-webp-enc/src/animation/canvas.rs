@@ -15,6 +15,9 @@ const LINE: usize = BLOCK * 4;
 /// How long, in milliseconds, a change just within the tolerance may be missing.
 const PATIENCE: f32 = 80.0;
 
+/// Mean change of a square of 4×4 pixels that may stay missing, in levels.
+const UNSEEN: f32 = 1.0;
+
 /// Excess of a block, over which it is coded again with a neighbour that has to be.
 const SOON: f32 = 0.35;
 
@@ -258,9 +261,13 @@ impl Canvas {
         let excess = (change / limit)
             .max(added / limit / 2.0)
             .max(peaks / (4.0 * tolerance.powi(4) * samples));
-        let square = |half: &[i16], i: usize| (0..4).map(|x| half[i + 4 * x]).sum::<i16>();
+        // What is seen of the mean change of a square, on 16 pixels.
+        let seen = |half: &[i16], i: usize| {
+            let sum: i16 = (0..4).map(|x| half[i + 4 * x]).sum();
+            (f32::from(sum.abs()) / 16.0 - UNSEEN).max(0.0).powi(2) * 16.0
+        };
         let steady: f32 = (columns.iter().flat_map(|line| line.chunks_exact(LINE / 2)))
-            .flat_map(|half| (0..3).map(|i| f32::from(square(half, i)).powi(2) / 16.0))
+            .flat_map(|half| (0..3).map(|i| seen(half, i)))
             .sum();
         (excess, steady / limit)
     }
