@@ -230,6 +230,38 @@ fn icon(width: u32, height: u32, kind: usize, colours: u32, clear: bool, seed: u
     })
 }
 
+/// A gradient without noise, which one predictor suits everywhere.
+fn gradient(width: u32, height: u32, kind: usize, clear: bool, seed: u32) -> Vec<u8> {
+    let mut random = Random(seed);
+    let [a, b, c] = [0; 3].map(|_| (random.next() % 100) as f32 / 25.0 + 1.0);
+    picture(width, height, |x, y| {
+        let (fx, fy) = (x as f32 / width as f32, y as f32 / height as f32);
+        let wave = |v: f32| 127.0 + 120.0 * v.sin();
+        let ramp = |v: f32| v * 63.0;
+        let far = (fx - 0.5).hypot(fy - 0.5);
+        let [r, g, b] = match kind {
+            0 => [ramp(fx * a), ramp(fy * b), ramp((fx + fy) * c / 2.0)],
+            1 => [
+                wave(fx * 5.0 * a),
+                wave(fy * 4.0 * b),
+                wave((fx + fy) * 3.0 * c),
+            ],
+            _ => [ramp(far * a), 255.0 - ramp(far * b), ramp(far * c)],
+        };
+        let alpha = if clear { 255 - y * 255 / height } else { 255 };
+        [r as u8, g as u8, b as u8, alpha as u8]
+    })
+}
+
+fn assert_no_larger(name: &str, width: u32, height: u32, rgba: &[u8]) -> [usize; 4] {
+    let sizes = PRESETS.map(|speed| encode(width, height, rgba, speed, 0).unwrap().len());
+    for pair in sizes.windows(2) {
+        let most = (pair[0] + 8).max(pair[0] * 101 / 100);
+        assert!(pair[1] <= most, "{width}x{height}, {name}: {sizes:?}");
+    }
+    sizes
+}
+
 /// Files of some hundred bytes, where fixed costs mislead the estimates.
 #[test]
 fn slower_presets_are_no_larger_on_icons() {
@@ -239,14 +271,27 @@ fn slower_presets_are_no_larger_on_icons() {
             for (colours, clear) in [(2, false), (22, false), (60, true)] {
                 seed += 1;
                 let rgba = icon(w, h, kind, colours, clear, seed);
-                let sizes = PRESETS.map(|speed| encode(w, h, &rgba, speed, 0).unwrap().len());
-                for pair in sizes.windows(2) {
-                    let most = (pair[0] + 8).max(pair[0] * 101 / 100);
-                    assert!(
-                        pair[1] <= most,
-                        "{w}x{h}, kind {kind}, {colours} colours, {clear}: {sizes:?}"
-                    );
-                }
+                assert_no_larger(&format!("icon {kind}, {colours}, {clear}"), w, h, &rgba);
+            }
+        }
+    }
+}
+
+/// What is left of these by a predictor in each tile takes much more than by the same everywhere.
+#[test]
+fn clean_gradients_are_small() {
+    let mut seed = 80;
+    // About a third over what they take.
+    for (w, h, most) in [
+        (200, 150, [850, 1550, 5900]),
+        (480, 270, [6200, 3700, 18600]),
+    ] {
+        for (kind, most) in most.into_iter().enumerate() {
+            for clear in [false, true] {
+                seed += 1;
+                let rgba = gradient(w, h, kind, clear, seed);
+                let sizes = assert_no_larger(&format!("gradient {kind}, {clear}"), w, h, &rgba);
+                assert!(sizes[0] <= most, "{w}x{h}, gradient {kind}: {sizes:?}");
             }
         }
     }
