@@ -136,6 +136,8 @@ pub(crate) struct StreamParams {
     /// Wavefront parallel processing (`entropy_coding_sync_enabled_flag`): each row of CTUs
     /// starts its own substream, with the contexts of the second CTU of the row above.
     pub wpp: bool,
+    /// `pps_cb_qp_offset`, the same for Cr.
+    pub chroma_qp_offset: i32,
 }
 
 impl StreamParams {
@@ -294,9 +296,7 @@ impl StreamParams {
         if !self.lossless {
             w.ue(u32::from(DIFF_CU_QP_DELTA_DEPTH));
         }
-        // Chroma QP offsets, not in slice headers. The table of §8.6.1 lowers the chroma QP in 4:2:0
-        // only; 4:4:4 codes four times as many chroma samples, more coarsely.
-        let chroma_qp_offset = if self.chroma_format == 3 { 5 } else { 0 };
+        let chroma_qp_offset = self.chroma_qp_offset; // not in slice headers
         w.se(chroma_qp_offset).se(chroma_qp_offset).bit(false);
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
         w.bit(false).bit(self.wpp); // tiles, entropy_coding_sync
