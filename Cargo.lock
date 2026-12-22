@@ -195,6 +195,14 @@ name = "heifer-isobmff"
 version = "1.9.0"
 
 [[package]]
+name = "heifer-tiff"
+version = "1.9.0"
+dependencies = [
+ "heifer-core",
+ "miniz_oxide 0.8.9",
+]
+
+[[package]]
 name = "heifer-webp-dec"
 version = "1.9.0"
 dependencies = [
