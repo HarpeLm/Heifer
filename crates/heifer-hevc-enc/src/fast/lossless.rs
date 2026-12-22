@@ -144,14 +144,21 @@ fn encode_with(
         rdpcm,
         search,
     };
-    let starts: Vec<OnceLock<RowStart>> = (0..=rows).map(|_| OnceLock::new()).collect();
-    let _ = starts[0].set(RowStart {
-        contexts: picture.initial,
-        depths: vec![0; picture.width / 8],
-    });
-    let substreams = for_rows(rows, config.threads, Scratch::new, |y, scratch| {
-        picture.row(y, &starts[y], &starts[y + 1], scratch)
-    });
+    let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
+    let _ = starts[0].set(picture.initial);
+    let substreams = code_rows(
+        (picture.width, rows),
+        config.threads,
+        Scratch::new,
+        |y| {
+            Decided::new(picture.width, y * CTB, |x, modes, units| {
+                picture.decide(x, y * CTB, modes, units);
+            })
+        },
+        |y, decided, depths, scratch| {
+            picture.code_row(y, decided, depths, (&starts[y], &starts[y + 1]), scratch)
+        },
+    );
     encoded(&params, &substreams)
 }
 
@@ -186,9 +193,6 @@ struct Picture<'a> {
 /// Buffers that a thread keeps from row to row.
 struct Scratch {
     levels: Box<[Levels; 3]>,
-    units: Vec<Unit>,
-    /// The number of units up to the end of each coding tree block.
-    ends: Vec<usize>,
     bytes: Vec<u8>,
 }
 
@@ -196,60 +200,39 @@ impl Scratch {
     fn new() -> Self {
         Self {
             levels: Box::new([[[0; 16]; 64]; 3]),
-            units: Vec::new(),
-            ends: Vec::new(),
             bytes: Vec::new(),
         }
     }
 }
 
 impl Picture<'_> {
-    /// Decides and codes a row of coding tree blocks; returns its substream.
-    fn row(
+    /// Codes a row of coding tree blocks; returns its substream.
+    fn code_row(
         &self,
         row: usize,
-        start: &OnceLock<RowStart>,
-        next: &OnceLock<RowStart>,
+        decided: &Decided,
+        depths: &Depths,
+        (start, next): (&OnceLock<Contexts>, &OnceLock<Contexts>),
         scratch: &mut Scratch,
     ) -> Vec<u8> {
-        let _release = Release(next, self.initial, self.width / 8);
+        let _release = Release(next, || self.initial);
         let y0 = row * CTB;
-        let mut modes = Modes::new(self.width, y0);
-        let Scratch {
-            levels,
-            units,
-            ends,
-            bytes,
-        } = scratch;
-        units.clear();
-        ends.clear();
-        for x in (0..self.width).step_by(CTB) {
-            self.decide(x, y0, &mut modes, units);
-            ends.push(units.len());
-        }
-        let mut depths = Depths::new(self.width, y0, units);
-        let stride = depths.stride;
-        let above = start.wait();
-        depths.depths[..stride].copy_from_slice(&above.depths);
-
-        let mut coder = Coder::new(above.contexts, std::mem::take(bytes));
+        let Decided {
+            modes, units, ends, ..
+        } = decided;
+        let Scratch { levels, bytes } = scratch;
+        let mut coder = Coder::new(*start.wait(), std::mem::take(bytes));
         let ctbs = ends.len();
         let mut from = 0;
         for (i, &end) in ends.iter().enumerate() {
             let mut rest = units[from..end].iter();
             let mut code =
-                |coder: &mut Coder, unit: &Unit| self.code_unit(coder, unit, &modes, levels);
+                |coder: &mut Coder, unit: &Unit| self.code_unit(coder, unit, modes, levels);
             depths.code_tree(&mut coder, (i * CTB, y0), LOG2_CTB, &mut rest, &mut code);
             from = end;
-            if i == 1 || ctbs == 1 {
-                let _ = next.set(RowStart {
-                    contexts: if ctbs == 1 {
-                        self.initial
-                    } else {
-                        coder.contexts
-                    },
-                    depths: depths.depths[stride * (CTB / 8)..].to_vec(),
-                });
+            // With a single block in a row, the next one starts afresh.
+            if i == 1 {
+                let _ = next.set(coder.contexts);
             }
             if i + 1 < ctbs || y0 + CTB < self.height {
                 coder.go_on();
