@@ -1613,41 +1613,46 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 0
             }
         });
-        let project = |v8: usize, delta: i32, max8: usize, max_off8: isize| {
-            let base8 = ((v8 >> 3) << 3) as isize;
-            let offset8 = if delta >= 0 {
-                delta >> 6
-            } else {
-                -((-delta) >> 6)
-            };
-            let v8 = v8 as isize + (dst_sign * offset8) as isize;
-            let valid = v8 >= 0
-                && v8 < max8 as isize
-                && v8 >= base8 - max_off8
-                && v8 < base8 + 8 + max_off8;
-            valid.then_some(v8 as usize)
-        };
+        let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
         let motion_field = Arc::make_mut(&mut self.motion_field);
         // Neighbours often have the same motion vector.
         let mut last = (([0; 2], 0), [0; 2]);
         for (y8, row) in rf.saved_mvs.chunks_exact(w8).enumerate() {
-            for (x8, &(mv, src_ref)) in row.iter().enumerate() {
+            let mut end = 0;
+            while let Some(&(mv, src_ref)) = row.get(end) {
+                let start = end;
+                end += 1;
                 let ref_offset = ref_offsets[usize::from(src_ref & 7)];
                 if ref_offset == 0 {
                     continue;
                 }
+                while row.get(end) == Some(&(mv, src_ref)) {
+                    end += 1;
+                }
                 if last.0 != (mv, ref_offset) {
                     let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                    last = ((mv, ref_offset), proj);
+                    last = ((mv, ref_offset), proj.map(offset8));
                 }
-                let proj = last.1;
-                // MAX_OFFSET_HEIGHT and MAX_OFFSET_WIDTH.
-                let (Some(py), Some(px)) =
-                    (project(y8, proj[0], h8, 0), project(x8, proj[1], w8, 8))
-                else {
+                let [dy, dx] = last.1;
+                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at most
+                // MAX_OFFSET_WIDTH (8) out of it.
+                let py = y8 as isize + dy;
+                if py >> 3 != y8 as isize >> 3 || py >= h8 as isize {
                     continue;
-                };
-                motion_field[py * w8 + px] = (mv, ref_offset);
+                }
+                let out = &mut motion_field[py as usize * w8..][..w8];
+                if dx.abs() <= 8 {
+                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
+                    out[at(start)..at(end)].fill((mv, ref_offset));
+                    continue;
+                }
+                for x8 in start as isize..end as isize {
+                    let px = x8 + dx;
+                    let base = x8 & !7;
+                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
+                        out[px as usize] = (mv, ref_offset);
+                    }
+                }
             }
         }
         true
