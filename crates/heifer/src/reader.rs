@@ -7,6 +7,9 @@
 //! and decoded by the same code as [`decode_with_options`](crate::decode_with_options), so the
 //! output is identical.
 
+// Without the `webp` feature, some functions do not look at the start of `reader` themselves.
+#![cfg_attr(not(feature = "webp"), allow(unused_mut))]
+
 use crate::control::ControlExt as _;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -17,15 +20,17 @@ use heifer_isobmff::{HeifFile, ItemId};
 
 use crate::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, DecodeControl, Error, GainMap, HdrImage, Image, ImageInfo,
-    MAX_DEPTH, Metadata, Options, PreviewOptions, Region, SequenceInfo, decode_item_controlled,
-    decode_region_item, decode_srgb_item_controlled, grid_region_plan,
+    MAX_DEPTH, Metadata, Options, PreviewOptions, Region, Sample, SequenceInfo, decode_region_item,
+    decode_srgb_item_controlled, grid_region_plan,
     hdr::{decode_hdr_from_file, read_gain_map_from_file, tmap_item_ids},
+    heif::{OutputColor, decode_item_to},
     metadata::item_metadata,
     preview::decode_preview_from_file_controlled,
     sequence::{
         TrackConfig, TrackDecoder, alpha_track, decode_sample_frame, frame_image, main_track,
         new_sequence_decoder,
     },
+    webp,
 };
 
 /// Largest `meta` box accepted, which is read whole: real files keep it far below.
@@ -74,6 +79,26 @@ impl From<Error> for ReadError {
     }
 }
 
+/// Decodes the primary image of a HEIF file, or a WebP file.
+fn decode_primary<R: Read + Seek, S: Sample>(
+    mut reader: R,
+    options: &Options,
+    control: Option<&DecodeControl>,
+    color: OutputColor<'_>,
+) -> Result<Image<S>, ReadError> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    #[cfg(feature = "webp")]
+    if let Some(bytes) = webp::read(&mut reader)? {
+        return Ok(webp::decode(&bytes, options, color)?);
+    }
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
+    let file = loaded.file()?;
+    let id = file.primary_id;
+    Ok(decode_item_to(&file, id, options, control, color)?)
+}
+
 /// Like [`decode`](crate::decode), reading the file from `reader` (see the module
 /// documentation).
 pub fn decode_reader<R: Read + Seek>(reader: R) -> Result<Image, ReadError> {
@@ -85,15 +110,7 @@ pub fn decode_reader_with_options<R: Read + Seek>(
     reader: R,
     options: &Options,
 ) -> Result<Image, ReadError> {
-    let loaded = Loaded::read(reader, Need::PrimaryImage)?;
-    let file = loaded.file()?;
-    Ok(decode_item_controlled(
-        &file,
-        file.primary_id,
-        0,
-        options,
-        None,
-    )?)
+    decode_primary(reader, options, None, OutputColor::Coded)
 }
 
 /// Like [`decode_with_control`](crate::decode_with_control), reading the file from `reader`.
@@ -102,16 +119,7 @@ pub fn decode_reader_with_control<R: Read + Seek>(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image, ReadError> {
-    control.check()?;
-    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
-    let file = loaded.file()?;
-    Ok(decode_item_controlled(
-        &file,
-        file.primary_id,
-        0,
-        options,
-        Some(control),
-    )?)
+    decode_primary(reader, options, Some(control), OutputColor::Coded)
 }
 
 /// Like [`decode_rgba8`](crate::decode_rgba8), reading the file from `reader`.
@@ -119,15 +127,7 @@ pub fn decode_reader_rgba8<R: Read + Seek>(
     reader: R,
     options: &Options,
 ) -> Result<Image<u8>, ReadError> {
-    let loaded = Loaded::read(reader, Need::PrimaryImage)?;
-    let file = loaded.file()?;
-    Ok(decode_item_controlled(
-        &file,
-        file.primary_id,
-        0,
-        options,
-        None,
-    )?)
+    decode_primary(reader, options, None, OutputColor::Coded)
 }
 
 /// Like [`decode_rgba8_with_control`](crate::decode_rgba8_with_control), reading from `reader`.
@@ -136,16 +136,7 @@ pub fn decode_reader_rgba8_with_control<R: Read + Seek>(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image<u8>, ReadError> {
-    control.check()?;
-    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
-    let file = loaded.file()?;
-    Ok(decode_item_controlled(
-        &file,
-        file.primary_id,
-        0,
-        options,
-        Some(control),
-    )?)
+    decode_primary(reader, options, Some(control), OutputColor::Coded)
 }
 
 /// Like [`decode_srgb_rgba8`](crate::decode_srgb_rgba8), reading only the container and primary
@@ -155,15 +146,7 @@ pub fn decode_reader_srgb_rgba8<R: Read + Seek>(
     reader: R,
     options: &Options,
 ) -> Result<Image<u8>, ReadError> {
-    let loaded = Loaded::read(reader, Need::PrimaryImage)?;
-    let file = loaded.file()?;
-    Ok(decode_srgb_item_controlled(
-        &file,
-        file.primary_id,
-        None,
-        options,
-        None,
-    )?)
+    decode_primary(reader, options, None, OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb_with_control`](crate::decode_srgb_with_control), reading from `reader`.
@@ -172,16 +155,7 @@ pub fn decode_reader_srgb_with_control<R: Read + Seek>(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image, ReadError> {
-    control.check()?;
-    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
-    let file = loaded.file()?;
-    Ok(decode_srgb_item_controlled(
-        &file,
-        file.primary_id,
-        None,
-        options,
-        Some(control),
-    )?)
+    decode_primary(reader, options, Some(control), OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb_rgba8_with_control`](crate::decode_srgb_rgba8_with_control), reading from `reader`.
@@ -190,16 +164,7 @@ pub fn decode_reader_srgb_rgba8_with_control<R: Read + Seek>(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image<u8>, ReadError> {
-    control.check()?;
-    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
-    let file = loaded.file()?;
-    Ok(decode_srgb_item_controlled(
-        &file,
-        file.primary_id,
-        None,
-        options,
-        Some(control),
-    )?)
+    decode_primary(reader, options, Some(control), OutputColor::SRGB)
 }
 
 /// Like [`decode_region`](crate::decode_region), reading only the container and intersecting grid
@@ -349,20 +314,33 @@ pub fn decode_reader_region_srgb_rgba8_with_control<R: Read + Seek>(
     )?)
 }
 
+fn decode_preview<R: Read + Seek>(
+    mut reader: R,
+    options: &PreviewOptions,
+    control: Option<&DecodeControl>,
+) -> Result<Image<u8>, ReadError> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    #[cfg(feature = "webp")]
+    if let Some(bytes) = webp::read(&mut reader)? {
+        return Ok(webp::decode_preview(&bytes, options)?);
+    }
+    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
+    let file = loaded.file()?;
+    let id = file.primary_id;
+    Ok(decode_preview_from_file_controlled(
+        &file, id, options, control,
+    )?)
+}
+
 /// Like [`decode_preview_rgba8`](crate::decode_preview_rgba8), reading only the container and
 /// primary image items from `reader`.
 pub fn decode_reader_preview_rgba8<R: Read + Seek>(
     reader: R,
     options: &PreviewOptions,
 ) -> Result<Image<u8>, ReadError> {
-    let loaded = Loaded::read(reader, Need::PrimaryImage)?;
-    let file = loaded.file()?;
-    Ok(decode_preview_from_file_controlled(
-        &file,
-        file.primary_id,
-        options,
-        None,
-    )?)
+    decode_preview(reader, options, None)
 }
 
 /// Like [`decode_reader_preview_rgba8`], with a [`DecodeControl`] for cancellation and progress.
@@ -371,15 +349,7 @@ pub fn decode_reader_preview_rgba8_with_control<R: Read + Seek>(
     options: &PreviewOptions,
     control: &DecodeControl,
 ) -> Result<Image<u8>, ReadError> {
-    control.check()?;
-    let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, Some(control))?;
-    let file = loaded.file()?;
-    Ok(decode_preview_from_file_controlled(
-        &file,
-        file.primary_id,
-        options,
-        Some(control),
-    )?)
+    decode_preview(reader, options, Some(control))
 }
 
 /// Like [`decode_thumbnail`](crate::decode_thumbnail), reading only the container and the
@@ -417,7 +387,11 @@ pub fn decode_thumbnail_reader_srgb_rgba8<R: Read + Seek>(
 
 /// Like [`read_metadata`](crate::read_metadata), reading only the container and the metadata
 /// items from `reader`.
-pub fn read_metadata_reader<R: Read + Seek>(reader: R) -> Result<Metadata, ReadError> {
+pub fn read_metadata_reader<R: Read + Seek>(mut reader: R) -> Result<Metadata, ReadError> {
+    #[cfg(feature = "webp")]
+    if let Some(bytes) = webp::read(&mut reader)? {
+        return Ok(webp::read_metadata(&bytes)?);
+    }
     let loaded = Loaded::read(reader, Need::Metadata)?;
     let file = loaded.file()?;
     Ok(item_metadata(&file, file.primary_id)?)
@@ -537,6 +511,11 @@ pub fn decode_hdr_reader_region_with_control<R: Read + Seek>(
 pub fn read_sequence_reader<R: Read + Seek>(
     mut reader: R,
 ) -> Result<Option<SequenceInfo>, ReadError> {
+    #[cfg(feature = "webp")]
+    if let Some(bytes) = webp::read(&mut reader)? {
+        return Ok(webp::read_sequence(&bytes)?);
+    }
+    webp::refuse(&webp::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, true)?;
     Ok(crate::sequence::read_sequence(&head)?)
@@ -563,8 +542,80 @@ fn read_sample_from_reader<R: Read + Seek>(
 }
 
 /// Streaming decoder for an image sequence (`.heics` / `.avis`) reading sample payloads lazily
-/// from a `Read + Seek` source without buffering the entire file.
-pub struct SequenceReader<R> {
+/// from a `Read + Seek` source without buffering the entire file. A WebP file, whose animations
+/// are much smaller, is read whole at first.
+pub struct SequenceReader<R>(Frames<R>);
+
+enum Frames<R> {
+    Track(Box<TrackReader<R>>),
+    #[cfg(feature = "webp")]
+    WebP(webp::Frames),
+}
+
+impl<R> std::fmt::Debug for SequenceReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("SequenceReader");
+        match &self.0 {
+            Frames::Track(frames) => debug
+                .field("track_id", &frames.track.id)
+                .field("next", &frames.next),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => debug.field("len", &frames.len()),
+        };
+        debug.finish_non_exhaustive()
+    }
+}
+
+impl<R: Read + Seek> SequenceReader<R> {
+    fn open(
+        mut reader: R,
+        options: &Options,
+        control: Option<&DecodeControl>,
+    ) -> Result<Self, ReadError> {
+        if let Some(c) = control {
+            c.check()?;
+        }
+        #[cfg(feature = "webp")]
+        if let Some(bytes) = webp::read(&mut reader)? {
+            let frames = webp::Frames::new(&bytes, options, control)?;
+            return Ok(Self(Frames::WebP(frames.ok_or_else(no_sequence)?)));
+        }
+        let frames = open_track_reader(reader, 0, options, control.cloned())?;
+        Ok(Self(Frames::Track(Box::new(frames))))
+    }
+
+    /// Total number of frames in display order.
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Frames::Track(frames) => frames.order.len(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.len(),
+        }
+    }
+
+    /// Whether the sequence has no frames.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<R: Read + Seek> Iterator for SequenceReader<R> {
+    type Item = Result<Image, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            Frames::Track(frames) => frames.next(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.next().map(|frame| Ok(frame?)),
+        }
+    }
+}
+
+fn no_sequence() -> Error {
+    Error::Unsupported("no image sequence in this file".into())
+}
+
+struct TrackReader<R> {
     reader: R,
     end: u64,
     track: Track,
@@ -583,26 +634,7 @@ pub struct SequenceReader<R> {
     control: Option<DecodeControl>,
 }
 
-impl<R> std::fmt::Debug for SequenceReader<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SequenceReader")
-            .field("track_id", &self.track.id)
-            .field("next", &self.next)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<R: Read + Seek> SequenceReader<R> {
-    /// Total number of frames in display order.
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    /// Whether the sequence has no frames.
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
-    }
-
+impl<R: Read + Seek> TrackReader<R> {
     fn decode_next(&mut self, convert: bool) -> Result<Option<Image>, ReadError> {
         if let Some(c) = &self.control {
             c.check()?;
@@ -668,7 +700,7 @@ impl<R: Read + Seek> SequenceReader<R> {
     }
 }
 
-impl<R: Read + Seek> Iterator for SequenceReader<R> {
+impl<R: Read + Seek> Iterator for TrackReader<R> {
     type Item = Result<Image, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -718,19 +750,19 @@ impl<R: Read + Seek> Iterator for SequenceReader<R> {
     }
 }
 
-fn open_sequence_reader<R: Read + Seek>(
+fn open_track_reader<R: Read + Seek>(
     mut reader: R,
     start_sample: usize,
     options: &Options,
     control: Option<DecodeControl>,
-) -> Result<SequenceReader<R>, ReadError> {
+) -> Result<TrackReader<R>, ReadError> {
     if let Some(c) = &control {
         c.check()?;
     }
+    webp::refuse(&webp::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, true)?;
-    let track =
-        main_track(&head)?.ok_or(Error::Unsupported("no image sequence in this file".into()))?;
+    let track = main_track(&head)?.ok_or_else(no_sequence)?;
     let max_pixels = options.max_pixels_for::<u16>();
     if max_pixels == 0 {
         return Err(Error::Invalid("image exceeds size limit").into());
@@ -765,7 +797,7 @@ fn open_sequence_reader<R: Read + Seek>(
         }
         None => None,
     };
-    Ok(SequenceReader {
+    Ok(TrackReader {
         reader,
         end,
         track,
@@ -796,7 +828,7 @@ pub fn decode_sequence_reader_with_options<R: Read + Seek>(
     reader: R,
     options: &Options,
 ) -> Result<SequenceReader<R>, ReadError> {
-    open_sequence_reader(reader, 0, options, None)
+    SequenceReader::open(reader, options, None)
 }
 
 /// Like [`decode_sequence_with_control`](crate::decode_sequence_with_control), streaming samples
@@ -806,7 +838,7 @@ pub fn decode_sequence_reader_with_control<R: Read + Seek>(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<SequenceReader<R>, ReadError> {
-    open_sequence_reader(reader, 0, options, Some(control.clone()))
+    SequenceReader::open(reader, options, Some(control))
 }
 
 /// Like [`decode_sequence_frame`](crate::decode_sequence_frame), reading only the keyframe-to-
@@ -841,12 +873,17 @@ pub fn decode_sequence_reader_frame_with_control<R: Read + Seek>(
 }
 
 fn decode_sequence_reader_frame_inner<R: Read + Seek>(
-    reader: R,
+    mut reader: R,
     index: usize,
     options: &Options,
     control: Option<DecodeControl>,
 ) -> Result<Image, ReadError> {
-    let mut seq = open_sequence_reader(reader, 0, options, control)?;
+    #[cfg(feature = "webp")]
+    if let Some(bytes) = webp::read(&mut reader)? {
+        let frame = webp::decode_frame(&bytes, index, options, control.as_ref())?;
+        return Ok(frame.ok_or_else(no_sequence)?);
+    }
+    let mut seq = open_track_reader(reader, 0, options, control)?;
     let target = *seq
         .order
         .get(index)
@@ -871,6 +908,11 @@ fn read_info_reader_inner<R: Read + Seek>(
     mut reader: R,
     require_primary: bool,
 ) -> Result<ImageInfo, ReadError> {
+    #[cfg(feature = "webp")]
+    if !require_primary && let Some(bytes) = webp::read(&mut reader)? {
+        return Ok(webp::read_info(&bytes)?);
+    }
+    webp::refuse(&webp::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, !require_primary)?;
     let plan = match HeifFile::parse(&head) {
@@ -958,6 +1000,7 @@ impl Loaded {
         if let Some(c) = control {
             c.check()?;
         }
+        webp::refuse(&webp::peek(&mut reader)?)?;
         let end = reader.seek(SeekFrom::End(0))?;
         let head = top_level_boxes(&mut reader, end, false)?;
 

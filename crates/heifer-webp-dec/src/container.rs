@@ -274,7 +274,7 @@ impl<'a> Frame<'a> {
     }
 
     /// Whether the frame's own data announce transparency.
-    pub(crate) fn has_alpha(&self) -> Result<bool, Error> {
+    pub fn has_alpha(&self) -> Result<bool, Error> {
         Ok(self.alpha.is_some() || self.bitstream.header()?.2)
     }
 }

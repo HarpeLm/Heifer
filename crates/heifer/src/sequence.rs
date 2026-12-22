@@ -15,7 +15,7 @@ use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
 use crate::color::{ColorParams, frame_to_rgba_sized};
-use crate::{DecodeControl, Error, Image, Options};
+use crate::{DecodeControl, Error, Image, Options, webp};
 
 /// One frame of a sequence.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,7 +23,8 @@ use crate::{DecodeControl, Error, Image, Options};
 pub struct FrameInfo {
     /// How long the frame is shown, in seconds.
     pub duration: f64,
-    /// Whether the frame decodes on its own (a sync sample).
+    /// Whether the frame decodes on its own (a sync sample). For WebP, whether it is the first
+    /// one or replaces the whole canvas.
     pub keyframe: bool,
 }
 
@@ -31,7 +32,7 @@ pub struct FrameInfo {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SequenceInfo {
-    /// Track ID of the sequence.
+    /// Track ID of the sequence; 0 for WebP, which has no tracks.
     pub track_id: u32,
     /// Picture width.
     pub width: u32,
@@ -42,7 +43,8 @@ pub struct SequenceInfo {
     /// How long to wait before the first frame, in seconds (empty edits of the edit list).
     pub start_delay: f64,
     /// Whether the frames play again forever (the edit list's repeat flag with an indefinite
-    /// duration). A finite number of repeats is already in [`frames`](Self::frames).
+    /// duration). A finite number of repeats is already in [`frames`](Self::frames), except for
+    /// WebP: its frames are listed and decoded once, whatever the loop count.
     pub repeats_forever: bool,
 }
 
@@ -57,6 +59,7 @@ impl SequenceInfo {
 /// The main track: the first picture or video track that is not a thumbnail or auxiliary
 /// track of another one.
 pub(crate) fn main_track(bytes: &[u8]) -> Result<Option<Track>, Error> {
+    webp::refuse(bytes)?;
     Ok(parse_tracks(bytes)?.into_iter().find(|t| {
         matches!(&t.handler.0, b"pict" | b"vide")
             && !t
@@ -125,8 +128,13 @@ pub(crate) fn sequence_summary(bytes: &[u8]) -> Result<Option<SequenceSummary>, 
     }))
 }
 
-/// The main image sequence of a HEIF file, or `None` if it has none.
+/// The main image sequence of a HEIF file, or `None` if it has none. With the `webp` feature,
+/// also the animation of a WebP file.
 pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::read_sequence(bytes);
+    }
     let Some(track) = main_track(bytes)? else {
         return Ok(None);
     };
@@ -164,8 +172,7 @@ pub fn decode_sequence_with_options<'a>(
     bytes: &'a [u8],
     options: &Options,
 ) -> Result<SequenceFrames<'a>, Error> {
-    let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
-    SequenceFrames::new(bytes, track, 0, options, None)
+    SequenceFrames::open(bytes, options, None)
 }
 
 /// Like [`decode_sequence_with_options`], with a [`DecodeControl`] for cancellation and progress.
@@ -175,8 +182,7 @@ pub fn decode_sequence_with_control<'a>(
     control: &DecodeControl,
 ) -> Result<SequenceFrames<'a>, Error> {
     control.check()?;
-    let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
-    SequenceFrames::new(bytes, track, 0, options, Some(control.clone()))
+    SequenceFrames::open(bytes, options, Some(control))
 }
 
 /// Like [`decode_sequence_with_options`], taking ownership of the file.
@@ -185,8 +191,7 @@ pub(crate) fn decode_sequence_owned(
     bytes: Vec<u8>,
     options: &Options,
 ) -> Result<SequenceFrames<'static>, Error> {
-    let track = main_track(&bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
-    SequenceFrames::new(bytes, track, 0, options, None)
+    SequenceFrames::open(bytes, options, None)
 }
 
 /// Decodes frame `index` (in display order) of the main sequence, from the keyframe before
@@ -222,7 +227,11 @@ fn decode_sequence_frame_impl(
     options: &Options,
     control: Option<DecodeControl>,
 ) -> Result<Image, Error> {
-    let track = main_track(bytes)?.ok_or(Error::Invalid("file has no image sequence"))?;
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::decode_frame(bytes, index, options, control.as_ref())?.ok_or(NO_SEQUENCE);
+    }
+    let track = main_track(bytes)?.ok_or(NO_SEQUENCE)?;
     let (sample, _) = *track
         .presentation()
         .get(index)
@@ -231,7 +240,7 @@ fn decode_sequence_frame_impl(
         .iter()
         .rposition(|s| s.sync)
         .ok_or(Error::Invalid("no keyframe before the frame"))?;
-    let mut frames = SequenceFrames::new(bytes, track, start, options, control.clone())?;
+    let mut frames = TrackFrames::new(bytes, track, start, options, control.clone())?;
     let total = sample - start + 1;
     for step in start..sample {
         frames.decode_next(false)?;
@@ -352,8 +361,85 @@ fn picture_pixels(track: &Track) -> u64 {
     hevc.max(av1).max(displayed)
 }
 
+const NO_SEQUENCE: Error = Error::Invalid("file has no image sequence");
+
 /// The frames of an image sequence, decoded one by one (see [`decode_sequence`]).
-pub struct SequenceFrames<'a> {
+pub struct SequenceFrames<'a>(Frames<'a>);
+
+enum Frames<'a> {
+    Track(Box<TrackFrames<'a>>),
+    #[cfg(feature = "webp")]
+    WebP(webp::Frames),
+}
+
+impl<'a> SequenceFrames<'a> {
+    fn open(
+        bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
+        options: &Options,
+        control: Option<&DecodeControl>,
+    ) -> Result<Self, Error> {
+        let bytes = bytes.into();
+        #[cfg(feature = "webp")]
+        if webp::is_webp(&bytes) {
+            let frames = webp::Frames::new(&bytes, options, control)?.ok_or(NO_SEQUENCE)?;
+            return Ok(Self(Frames::WebP(frames)));
+        }
+        let track = main_track(&bytes)?.ok_or(NO_SEQUENCE)?;
+        let frames = TrackFrames::new(bytes, track, 0, options, control.cloned())?;
+        Ok(Self(Frames::Track(Box::new(frames))))
+    }
+
+    /// Number of frames of the sequence.
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Frames::Track(frames) => frames.order.len(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.len(),
+        }
+    }
+
+    /// Whether the sequence has no frame.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl std::fmt::Debug for SequenceFrames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("SequenceFrames");
+        match &self.0 {
+            Frames::Track(frames) => debug
+                .field("track_id", &frames.track.id)
+                .field("next", &frames.next),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => debug.field("len", &frames.len()),
+        };
+        debug.finish_non_exhaustive()
+    }
+}
+
+impl Iterator for SequenceFrames<'_> {
+    type Item = Result<Image, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            Frames::Track(frames) => frames.next(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.0 {
+            Frames::Track(frames) => frames.size_hint(),
+            #[cfg(feature = "webp")]
+            Frames::WebP(frames) => frames.size_hint(),
+        }
+    }
+}
+
+/// The frames of a sequence track.
+struct TrackFrames<'a> {
     /// The file: borrowed, or owned by the `image` crate integration.
     bytes: std::borrow::Cow<'a, [u8]>,
     track: Track,
@@ -715,16 +801,7 @@ pub(crate) fn frame_image(
     Ok(image)
 }
 
-impl std::fmt::Debug for SequenceFrames<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SequenceFrames")
-            .field("track_id", &self.track.id)
-            .field("next", &self.next)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<'a> SequenceFrames<'a> {
+impl<'a> TrackFrames<'a> {
     fn new(
         bytes: impl Into<std::borrow::Cow<'a, [u8]>>,
         track: Track,
@@ -800,16 +877,6 @@ impl<'a> SequenceFrames<'a> {
             pending: Vec::new(),
             pending_pixels: 0,
         })
-    }
-
-    /// Number of frames of the sequence.
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
-
-    /// Whether the sequence has no frame.
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
     }
 
     /// Restarts decoding at the keyframe before `sample` (one for its alpha plane too), then
@@ -925,7 +992,7 @@ impl<'a> SequenceFrames<'a> {
     }
 }
 
-impl Iterator for SequenceFrames<'_> {
+impl Iterator for TrackFrames<'_> {
     type Item = Result<Image, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1061,7 +1128,7 @@ mod tests {
         assert!(Parallel::new(&t, None, &bytes, &options(2)).is_some());
         // One thread, or a single frame decoded from its keyframe: sequential.
         assert!(Parallel::new(&t, None, &bytes, &options(1)).is_none());
-        let frames = SequenceFrames::new(bytes.as_slice(), t, 5, &options(4), None).unwrap();
+        let frames = TrackFrames::new(bytes.as_slice(), t, 5, &options(4), None).unwrap();
         assert!(frames.parallel.is_none());
         for name in [
             "sea1_animation.heic",
@@ -1089,7 +1156,7 @@ mod tests {
         .unwrap();
         let plain = main_track(&bytes).unwrap().unwrap();
         let decode = |track: Track| {
-            let frames = SequenceFrames::new(
+            let frames = TrackFrames::new(
                 bytes.as_slice(),
                 track,
                 0,
@@ -1149,7 +1216,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
         let bytes = std::fs::read(path).unwrap();
         let options = Options::new().with_max_threads(1);
-        let mut frames = SequenceFrames::new(&bytes[..], test_track(), 0, &options, None).unwrap();
+        let mut frames = TrackFrames::new(&bytes[..], test_track(), 0, &options, None).unwrap();
         assert!(frames.next().unwrap().is_ok());
         frames.decoded = 1 << 17;
         assert!(frames.any(|frame| frame.is_err()));

@@ -161,7 +161,7 @@ impl Options {
 /// can switch from `libheif` without changing its validation logic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileTypeResult {
-    /// A HEVC-coded HEIF file (`heic`/`heix`), which `heifer` decodes.
+    /// A file which `heifer` decodes, such as a HEVC-coded HEIF one (`heic`/`heix`).
     Supported,
     /// Not a HEIF file.
     No,
@@ -180,7 +180,8 @@ pub enum FileTypeResult {
 /// the major brand is read, as in `libheif`: HEVC images and image sequences (`heic`, `heix`,
 /// `hevc`, `hevx`, with the `heic` feature) and AV1 images (`avif`, with the `avif` feature) are
 /// [`FileTypeResult::Supported`], and a generic `mif1`/`mif2`/`msf1` file is
-/// [`FileTypeResult::MayBe`] even when it holds HEVC.
+/// [`FileTypeResult::MayBe`] even when it holds HEVC. WebP files are
+/// [`FileTypeResult::Supported`] with the `webp` feature, and [`FileTypeResult::No`] without it.
 ///
 /// ```
 /// # #[cfg(feature = "heic")]
@@ -197,6 +198,14 @@ pub enum FileTypeResult {
 pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     if data.len() < 8 {
         return FileTypeResult::MayBe;
+    }
+    #[cfg(feature = "webp")]
+    if data.starts_with(b"RIFF") {
+        return match data.get(8..12) {
+            None => FileTypeResult::MayBe,
+            Some(b"WEBP") => FileTypeResult::Supported,
+            Some(_) => FileTypeResult::No,
+        };
     }
     if &data[4..8] != b"ftyp" {
         return FileTypeResult::No;
@@ -216,7 +225,7 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     }
 }
 
-/// Kind of HEIF container, inferred from the container structure and `ftyp` major brand.
+/// Kind of container, inferred from its structure and `ftyp` major brand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FileKind {
@@ -228,6 +237,9 @@ pub enum FileKind {
     Sequence,
     /// AV1-coded still image (`avif` brand).
     Avif,
+    /// WebP file, still or animated (see [`ImageInfo::has_sequence`]). Only with the `webp`
+    /// feature.
+    WebP,
 }
 
 impl FileKind {
@@ -238,6 +250,7 @@ impl FileKind {
             Self::Heif => "heif",
             Self::Sequence => "heics",
             Self::Avif => "avif",
+            Self::WebP => "webp",
         }
     }
 
@@ -248,6 +261,7 @@ impl FileKind {
             Self::Heif => "image/heif",
             Self::Sequence => "image/heic-sequence",
             Self::Avif => "image/avif",
+            Self::WebP => "image/webp",
         }
     }
 }
@@ -264,17 +278,18 @@ pub struct ImageInfo {
     pub bit_depth: u8,
     /// Whether the image carries an alpha channel or transparency.
     pub has_alpha: bool,
-    /// Container kind ([`FileKind::Heic`], [`FileKind::Heif`], [`FileKind::Sequence`] or
-    /// [`FileKind::Avif`]).
+    /// Container kind ([`FileKind::Heic`], [`FileKind::Heif`], [`FileKind::Sequence`],
+    /// [`FileKind::Avif`] or [`FileKind::WebP`]).
     pub kind: FileKind,
-    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`).
+    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`), or `WEBP`.
     pub major_brand: FourCC,
     /// Primary item type (e.g. `hvc1`, `grid`, `iovl`, `unci`), or sequence sample coding
-    /// (`hvc1` / `hev1`) when the file has no still image.
+    /// (`hvc1` / `hev1`) when the file has no still image. For WebP, `VP8 ` (lossy) or `VP8L`
+    /// (lossless), the coding of the first frame.
     pub item_type: FourCC,
     /// Whether the file has a still primary image item (`pitm` in `meta`).
     pub has_primary_image: bool,
-    /// Whether the file contains an image sequence track (`moov`/`trak`).
+    /// Whether the file contains an image sequence track (`moov`/`trak`), or is an animated WebP.
     pub has_sequence: bool,
 }
 
@@ -293,6 +308,11 @@ pub(crate) fn classify_file_kind(major_brand: FourCC, has_sequence: bool) -> Fil
 /// Reads container dimensions, bit depth, alpha presence and format kind without decoding
 /// pixel data (supports still images and sequence-only `.heics` / MP4 files).
 pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::read_info(bytes);
+    }
+    webp::refuse(bytes)?;
     match HeifFile::parse(bytes) {
         Ok(file) => {
             let mut info = item_info(&file, file.primary_id)?;
@@ -312,7 +332,7 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
 /// Like [`read_info`], requiring a still primary image item (skipping sequence track lookup).
 #[cfg(feature = "image")]
 pub(crate) fn read_still_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     item_info(&file, file.primary_id)
 }
 
@@ -717,6 +737,82 @@ fn item_core_info(
     Ok((w, h, bit_depth, has_alpha))
 }
 
+/// The colours to give a decoded image.
+#[derive(Clone, Copy)]
+pub(crate) enum OutputColor<'a> {
+    /// Those of the file.
+    Coded,
+    Space(icc::TargetColorSpace),
+    /// Those of a profile, with black point compensation or not.
+    Profile(&'a icc::OutputProfile, bool),
+}
+
+impl OutputColor<'_> {
+    pub(crate) const SRGB: Self = Self::Space(icc::TargetColorSpace::Srgb);
+}
+
+/// Decodes the primary image of a HEIF file, or a WebP file.
+fn decode_primary<S: Sample>(
+    bytes: &[u8],
+    options: &Options,
+    control: Option<&DecodeControl>,
+    color: OutputColor<'_>,
+) -> Result<Image<S>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::decode(bytes, options, color);
+    }
+    let file = webp::heif(bytes)?;
+    decode_item_to(&file, file.primary_id, options, control, color)
+}
+
+/// Decodes an item and converts it to `color`.
+pub(crate) fn decode_item_to<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: &Options,
+    control: Option<&DecodeControl>,
+    color: OutputColor<'_>,
+) -> Result<Image<S>, Error> {
+    match color {
+        OutputColor::Coded => decode_item_controlled(file, id, 0, options, control),
+        OutputColor::Space(target) => {
+            decode_color_item_controlled(file, id, None, options, control, target)
+        }
+        OutputColor::Profile(output, bpc) => {
+            let image = decode_item_controlled(file, id, 0, options, control)?;
+            to_output_profile_with_options(file, id, image, options, output, bpc)
+        }
+    }
+}
+
+/// Converts an image from its ICC profile to `color`.
+pub(crate) fn convert_icc<S: Sample>(
+    icc: &[u8],
+    mut image: Image<S>,
+    options: &Options,
+    color: OutputColor<'_>,
+) -> Result<Image<S>, Error> {
+    if matches!(color, OutputColor::Coded) {
+        return Ok(image);
+    }
+    match icc::Profile::parse(icc) {
+        Ok(profile) => match color {
+            OutputColor::Coded => {}
+            OutputColor::Space(target) => profile.to_target(&mut image, target),
+            OutputColor::Profile(output, bpc) => {
+                profile.to_output_profile(&mut image, output, bpc);
+            }
+        },
+        Err(Error::Unsupported(_)) if options.fallback_to_coded_color => {}
+        Err(e) => return Err(e),
+    }
+    Ok(image)
+}
+
 /// Decodes the primary image of a HEIF/HEIC file, with its alpha channel if any, and applies
 /// the crop, rotation and mirror transforms stored in the file. Grid tiles are decoded in
 /// parallel on all available cores.
@@ -729,8 +825,7 @@ pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
 
 /// Like [`decode`], with options.
 pub fn decode_with_options(bytes: &[u8], options: &Options) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_item_with(&file, file.primary_id, 0, options)
+    decode_primary(bytes, options, None, OutputColor::Coded)
 }
 
 /// Like [`decode_with_options`], with a [`DecodeControl`] for cancellation and progress.
@@ -739,9 +834,7 @@ pub fn decode_with_control(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image, Error> {
-    control.check()?;
-    let file = HeifFile::parse(bytes)?;
-    decode_item_controlled(&file, file.primary_id, 0, options, Some(control))
+    decode_primary(bytes, options, Some(control), OutputColor::Coded)
 }
 
 /// Like [`decode_with_options`], at 8 bits per sample whatever the coded depth: half the memory,
@@ -751,8 +844,7 @@ pub fn decode_with_control(
 /// 10- and 12-bit files the conversion happens at 8 bits rather than after it, so samples can
 /// differ by one.
 pub fn decode_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_item_with(&file, file.primary_id, 0, options)
+    decode_primary(bytes, options, None, OutputColor::Coded)
 }
 
 /// Like [`decode_rgba8`], with a [`DecodeControl`] for cancellation and progress.
@@ -761,9 +853,7 @@ pub fn decode_rgba8_with_control(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
-    control.check()?;
-    let file = HeifFile::parse(bytes)?;
-    decode_item_controlled(&file, file.primary_id, 0, options, Some(control))
+    decode_primary(bytes, options, Some(control), OutputColor::Coded)
 }
 
 /// Like [`decode`], with the samples converted to sRGB: from the image's embedded ICC profile
@@ -783,8 +873,7 @@ pub fn decode_srgb(bytes: &[u8]) -> Result<Image, Error> {
 
 /// Like [`decode_srgb`], with options.
 pub fn decode_srgb_with_options(bytes: &[u8], options: &Options) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_srgb_item(&file, file.primary_id, options)
+    decode_primary(bytes, options, None, OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb_with_options`], with a [`DecodeControl`] for cancellation and progress.
@@ -793,16 +882,13 @@ pub fn decode_srgb_with_control(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image, Error> {
-    control.check()?;
-    let file = HeifFile::parse(bytes)?;
-    decode_srgb_item_controlled(&file, file.primary_id, None, options, Some(control))
+    decode_primary(bytes, options, Some(control), OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb`], at 8 bits per sample whatever the coded depth: half the memory, which
 /// counts on large photos (see [`decode_rgba8`] for the caveat on 10- and 12-bit files).
 pub fn decode_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_srgb_item(&file, file.primary_id, options)
+    decode_primary(bytes, options, None, OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb_rgba8`], with a [`DecodeControl`] for cancellation and progress.
@@ -811,9 +897,7 @@ pub fn decode_srgb_rgba8_with_control(
     options: &Options,
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
-    control.check()?;
-    let file = HeifFile::parse(bytes)?;
-    decode_srgb_item_controlled(&file, file.primary_id, None, options, Some(control))
+    decode_primary(bytes, options, Some(control), OutputColor::SRGB)
 }
 
 /// Like [`decode_srgb`], converting samples to Display P3 instead of sRGB.
@@ -823,28 +907,14 @@ pub fn decode_display_p3(bytes: &[u8]) -> Result<Image, Error> {
 
 /// Like [`decode_display_p3`], with options.
 pub fn decode_display_p3_with_options(bytes: &[u8], options: &Options) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_color_item_controlled(
-        &file,
-        file.primary_id,
-        None,
-        options,
-        None,
-        icc::TargetColorSpace::DisplayP3,
-    )
+    let color = OutputColor::Space(icc::TargetColorSpace::DisplayP3);
+    decode_primary(bytes, options, None, color)
 }
 
 /// Like [`decode_display_p3`], at 8 bits per sample.
 pub fn decode_display_p3_rgba8(bytes: &[u8], options: &Options) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_color_item_controlled(
-        &file,
-        file.primary_id,
-        None,
-        options,
-        None,
-        icc::TargetColorSpace::DisplayP3,
-    )
+    let color = OutputColor::Space(icc::TargetColorSpace::DisplayP3);
+    decode_primary(bytes, options, None, color)
 }
 
 /// Decodes the primary image into the requested [`OutputColorSpace`] (`Srgb`, `DisplayP3`,
@@ -859,8 +929,7 @@ pub fn decode_color_space_with_options(
     target: OutputColorSpace,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_color_item_controlled(&file, file.primary_id, None, options, None, target.into())
+    decode_primary(bytes, options, None, OutputColor::Space(target.into()))
 }
 
 /// Like [`decode_color_space`], at 8 bits per sample.
@@ -869,8 +938,7 @@ pub fn decode_color_space_rgba8(
     target: OutputColorSpace,
     options: &Options,
 ) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_color_item_controlled(&file, file.primary_id, None, options, None, target.into())
+    decode_primary(bytes, options, None, OutputColor::Space(target.into()))
 }
 
 /// Decodes the primary image into a custom output ICC profile (`B2A` LUT or Matrix/TRC RGB),
@@ -883,16 +951,8 @@ pub fn decode_to_icc(
     options: &Options,
 ) -> Result<Image, Error> {
     let output = icc::OutputProfile::parse(output_icc, intent)?;
-    let file = HeifFile::parse(bytes)?;
-    let image = decode_item_controlled::<u16>(&file, file.primary_id, 0, options, None)?;
-    to_output_profile_with_options(
-        &file,
-        file.primary_id,
-        image,
-        options,
-        &output,
-        black_point_compensation,
-    )
+    let color = OutputColor::Profile(&output, black_point_compensation);
+    decode_primary(bytes, options, None, color)
 }
 
 /// Like [`decode_to_icc`], at 8 bits per sample.
@@ -904,16 +964,8 @@ pub fn decode_to_icc_rgba8(
     options: &Options,
 ) -> Result<Image<u8>, Error> {
     let output = icc::OutputProfile::parse(output_icc, intent)?;
-    let file = HeifFile::parse(bytes)?;
-    let image = decode_item_controlled::<u8>(&file, file.primary_id, 0, options, None)?;
-    to_output_profile_with_options(
-        &file,
-        file.primary_id,
-        image,
-        options,
-        &output,
-        black_point_compensation,
-    )
+    let color = OutputColor::Profile(&output, black_point_compensation);
+    decode_primary(bytes, options, None, color)
 }
 
 /// Decodes a rectangular region of interest (`region`) of the primary image in post-transform
@@ -932,7 +984,7 @@ pub fn decode_region_with_options(
     region: Region,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, None)
 }
 
@@ -944,7 +996,7 @@ pub fn decode_region_with_control(
     control: &DecodeControl,
 ) -> Result<Image, Error> {
     control.check()?;
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, Some(control))
 }
 
@@ -954,7 +1006,7 @@ pub fn decode_region_rgba8(
     region: Region,
     options: &Options,
 ) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, None)
 }
 
@@ -966,7 +1018,7 @@ pub fn decode_region_rgba8_with_control(
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
     control.check()?;
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, Some(control))
 }
 
@@ -981,7 +1033,7 @@ pub fn decode_region_srgb_with_options(
     region: Region,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
 }
 
@@ -991,7 +1043,7 @@ pub fn decode_region_srgb_rgba8(
     region: Region,
     options: &Options,
 ) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
 }
 
@@ -1003,7 +1055,7 @@ pub fn decode_region_srgb_rgba8_with_control(
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
     control.check()?;
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, Some(control))
 }
 
@@ -1021,8 +1073,7 @@ pub fn decode_all(bytes: &[u8]) -> Result<Vec<Image>, Error> {
 
 /// Like [`decode_all`], with options.
 pub fn decode_all_with_options(bytes: &[u8], options: &Options) -> Result<Vec<Image>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_all_images(&file, options, false)
+    decode_all_images(bytes, options, OutputColor::Coded)
 }
 
 /// Like [`decode_all`], at 8 bits per sample and with the samples converted to sRGB, as
@@ -1030,8 +1081,7 @@ pub fn decode_all_with_options(bytes: &[u8], options: &Options) -> Result<Vec<Im
 /// convert (an ICC profile that is neither an RGB nor a grey input profile) is refused with
 /// [`Error::Unsupported`].
 pub fn decode_all_srgb_rgba8(bytes: &[u8], options: &Options) -> Result<Vec<Image<u8>>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_all_images(&file, options, true)
+    decode_all_images(bytes, options, OutputColor::SRGB)
 }
 
 /// An auxiliary image of a HEIF image: a depth map, an alpha plane, a gain map or another
@@ -1079,7 +1129,7 @@ impl AuxiliaryImage {
 /// The primary image itself is not listed, and neither are thumbnails or grid tiles. Use
 /// [`decode_auxiliary`] to decode one of them.
 pub fn auxiliary_images(bytes: &[u8]) -> Result<Vec<AuxiliaryImage>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     item_auxiliary_images(&file, file.primary_id)
 }
 
@@ -1158,7 +1208,7 @@ pub fn decode_auxiliary_with_options(
     id: ItemId,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     decode_item_with(&file, id, 0, options)
 }
 
@@ -1177,7 +1227,7 @@ pub fn decode_auxiliary_urn_with_options(
     urn: &str,
     options: &Options,
 ) -> Result<Option<Image>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     let Some(aux) = item_auxiliary_images(&file, file.primary_id)?
         .into_iter()
         .find(|aux| aux.urn == urn)
@@ -1188,10 +1238,15 @@ pub fn decode_auxiliary_urn_with_options(
 }
 
 fn decode_all_images<S: Sample>(
-    file: &HeifFile<'_>,
+    bytes: &[u8],
     options: &Options,
-    srgb: bool,
+    color: OutputColor<'_>,
 ) -> Result<Vec<Image<S>>, Error> {
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return Ok(vec![webp::decode(bytes, options, color)?]);
+    }
+    let file = &webp::heif(bytes)?;
     // All images are held at once, and many small ones can each take a large decode.
     let max_pixels = options.max_pixels_for::<S>();
     let limit = max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER);
@@ -1204,11 +1259,7 @@ fn decode_all_images<S: Sample>(
                 "images too large to decode together: decode them one by one",
             ));
         }
-        let image = if srgb {
-            decode_srgb_item(file, id, options)?
-        } else {
-            decode_item_with::<S>(file, id, 0, options)?
-        };
+        let image = decode_item_to(file, id, options, None, color)?;
         held += u64::from(image.width) * u64::from(image.height);
         images.push(image);
     }
@@ -1299,14 +1350,7 @@ fn to_target_color_with_options<S: Sample>(
     target: icc::TargetColorSpace,
 ) -> Result<Image<S>, Error> {
     if let Some(icc) = file.icc_profile(id)? {
-        return match icc::Profile::parse(icc) {
-            Ok(profile) => {
-                profile.to_target(&mut image, target);
-                Ok(image)
-            }
-            Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
-            Err(e) => Err(e),
-        };
+        return convert_icc(icc, image, options, OutputColor::Space(target));
     }
     let peak_nits = file
         .content_light_level(id)?
@@ -1340,14 +1384,7 @@ fn to_output_profile_with_options<S: Sample>(
     bpc: bool,
 ) -> Result<Image<S>, Error> {
     if let Some(icc) = file.icc_profile(id)? {
-        return match icc::Profile::parse(icc) {
-            Ok(profile) => {
-                profile.to_output_profile(&mut image, output, bpc);
-                Ok(image)
-            }
-            Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
-            Err(e) => Err(e),
-        };
+        return convert_icc(icc, image, options, OutputColor::Profile(output, bpc));
     }
     let peak_nits = file
         .content_light_level(id)?
@@ -1479,7 +1516,7 @@ pub fn decode_thumbnail_with_options(
     bytes: &[u8],
     options: &Options,
 ) -> Result<Option<Image>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     match smallest_thumbnail_id(&file) {
         Some(id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
         None => Ok(None),
@@ -1492,7 +1529,7 @@ pub fn decode_thumbnail_srgb_rgba8(
     bytes: &[u8],
     options: &Options,
 ) -> Result<Option<Image<u8>>, Error> {
-    let file = HeifFile::parse(bytes)?;
+    let file = webp::heif(bytes)?;
     match smallest_thumbnail_id(&file) {
         Some(id) => Ok(Some(decode_srgb_item(&file, id, options)?)),
         None => Ok(None),

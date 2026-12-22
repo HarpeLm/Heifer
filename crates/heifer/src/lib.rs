@@ -49,12 +49,18 @@
 //! - `avif` *(default)*: enables AVIF (`.avif` / `.avis`) decoding via `heifer_av1_dec`.
 //! - `avif-encoder`: enables AVIF encoding via `heifer_av1_enc`, chosen with
 //!   `EncodeOptions::codec` (still images, 4:2:0 or 4:4:4, with alpha); implies `encoder` and `avif`.
+//! - `webp`: enables WebP decoding via `heifer_webp_dec`: lossy, lossless, alpha and animation.
+//!   The functions that take a whole file read WebP too, except those about what only HEIF has
+//!   (regions, thumbnails, auxiliary images, gain maps, HDR, lossless metadata edits), which
+//!   return [`Error::Unsupported`]. An animation is a sequence, and its first frame is the still
+//!   image. The EXIF orientation is not applied to the pixels: read it with [`Exif::orientation`].
+//!   The `image` hooks leave WebP to `image` itself.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
 //! For decode-only builds without encoder dependencies, use `default-features = false` with the
-//! formats to decode: `features = ["heic"]`, `["avif"]` or both (and `"image"` if needed).
+//! formats to decode, among `features = ["heic", "avif", "webp"]` (and `"image"` if needed).
 //!
 //! ## Security & limits
 //!
@@ -104,6 +110,7 @@ mod preview;
 mod reader;
 mod sequence;
 mod uncompressed;
+mod webp;
 // The HEIF/HEIC/AVIF decoding API; lib.rs keeps the crate docs, the modules and the re-exports.
 mod heif;
 
@@ -198,6 +205,9 @@ pub enum Error {
     /// An AV1 bitstream (AVIF) could not be decoded.
     #[cfg(feature = "avif")]
     Av1(heifer_av1_dec::Error),
+    /// A WebP file could not be decoded.
+    #[cfg(feature = "webp")]
+    WebP(heifer_webp_dec::Error),
     /// An image could not be encoded.
     #[cfg(feature = "encoder")]
     Encode(heifer_hevc_enc::Error),
@@ -220,6 +230,8 @@ impl std::fmt::Display for Error {
             Self::Hevc(err) => write!(f, "HEVC: {err}"),
             #[cfg(feature = "avif")]
             Self::Av1(err) => write!(f, "AV1: {err}"),
+            #[cfg(feature = "webp")]
+            Self::WebP(err) => write!(f, "WebP: {err}"),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
@@ -239,6 +251,8 @@ impl std::error::Error for Error {
             Self::Hevc(err) => Some(err),
             #[cfg(feature = "avif")]
             Self::Av1(_) => None,
+            #[cfg(feature = "webp")]
+            Self::WebP(err) => Some(err),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]

@@ -19,7 +19,7 @@ use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
     DecodeControl, Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample,
     check_size, decode_item_controlled, decode_plain_tile, fusable_grid_transforms,
-    is_plain_coded_image, item_info, to_srgb_with_options,
+    is_plain_coded_image, item_info, to_srgb_with_options, webp,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -100,8 +100,7 @@ impl PreviewOptions {
 /// and never allocating the full-resolution canvas. For single images, overlays, uncompressed
 /// items or grids with alpha, the image is decoded under `options.decode` and downscaled.
 pub fn decode_preview_rgba8(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
-    let file = HeifFile::parse(bytes)?;
-    decode_preview_from_file_controlled(&file, file.primary_id, options, None)
+    decode_preview(bytes, options, None)
 }
 
 /// Like [`decode_preview_rgba8`], with a [`DecodeControl`] for cancellation and progress.
@@ -110,9 +109,23 @@ pub fn decode_preview_rgba8_with_control(
     options: &PreviewOptions,
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
-    control.check()?;
-    let file = HeifFile::parse(bytes)?;
-    decode_preview_from_file_controlled(&file, file.primary_id, options, Some(control))
+    decode_preview(bytes, options, Some(control))
+}
+
+fn decode_preview(
+    bytes: &[u8],
+    options: &PreviewOptions,
+    control: Option<&DecodeControl>,
+) -> Result<Image<u8>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
+    #[cfg(feature = "webp")]
+    if webp::is_webp(bytes) {
+        return webp::decode_preview(bytes, options);
+    }
+    let file = webp::heif(bytes)?;
+    decode_preview_from_file_controlled(&file, file.primary_id, options, control)
 }
 
 pub(crate) fn decode_preview_from_file_controlled(
@@ -140,18 +153,22 @@ pub(crate) fn decode_preview_from_file_controlled(
     }
 
     let decoded: Image<u8> = decode_item_controlled(file, id, 0, &options.decode, control)?;
-    let (final_w, final_h) = fit_dimensions(
-        decoded.width,
-        decoded.height,
+    finish_preview(file, id, shrink(decoded, options), options)
+}
+
+/// Downscales an image to the size that `options` ask for.
+pub(crate) fn shrink(image: Image<u8>, options: &PreviewOptions) -> Image<u8> {
+    let (width, height) = fit_dimensions(
+        image.width,
+        image.height,
         options.max_width,
         options.max_height,
     );
-    let preview = if (final_w, final_h) == (decoded.width, decoded.height) {
-        decoded
+    if (width, height) == (image.width, image.height) {
+        image
     } else {
-        downscale_rgba8(&decoded, final_w, final_h)
-    };
-    finish_preview(file, id, preview, options)
+        downscale_rgba8(&image, width, height)
+    }
 }
 
 fn finish_preview(

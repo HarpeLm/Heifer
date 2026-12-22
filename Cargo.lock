@@ -142,6 +142,7 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "heifer-webp-dec",
  "image",
  "miniz_oxide 0.8.9",
 ]

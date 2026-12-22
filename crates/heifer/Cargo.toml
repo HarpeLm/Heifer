@@ -19,6 +19,7 @@ miniz_oxide = { version = "0.8", optional = true }
 brotli-decompressor = { version = "5", optional = true }
 heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
+heifer-webp-dec = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
 heifer-av1-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
@@ -36,6 +37,8 @@ avif = ["dep:heifer-av1-dec"]
 # AVIF encoding (`heifer-av1-enc`), chosen with `EncodeOptions::codec`. It extends the HEIC
 # encoding API, so it needs `encoder` too.
 avif-encoder = ["encoder", "avif", "dep:heifer-av1-enc"]
+# WebP decoding (the `heifer-webp-dec` crate).
+webp = ["dep:heifer-webp-dec"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
 image = ["dep:image"]
 
