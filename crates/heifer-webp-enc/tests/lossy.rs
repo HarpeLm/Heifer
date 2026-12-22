@@ -254,6 +254,23 @@ fn hidden_macroblocks_are_free() {
     }
 }
 
+/// Alpha saves bits, but a faint picture keeps its details.
+#[test]
+fn faint_pictures_keep_their_details() {
+    let opaque = picture(128, 128, Content::Photo);
+    let mut faint = opaque.clone();
+    faint.chunks_exact_mut(4).for_each(|px| px[3] = 20);
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        let [size, faint_size] =
+            [&opaque, &faint].map(|rgba| encode(128, 128, rgba, &config).unwrap().len());
+        assert!(
+            faint_size < size && faint_size * 8 > size,
+            "{speed:?}: {faint_size} {size}"
+        );
+    }
+}
+
 /// The map of the segments is most of what a soft light over black would cost.
 #[test]
 fn segments_must_save_more_than_their_map() {
