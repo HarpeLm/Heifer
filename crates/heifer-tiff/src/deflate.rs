@@ -496,7 +496,7 @@ fn value(bits: &mut Bits<'_>, entry: u32) -> usize {
 /// Repeats from `at` to `end` the bytes found `distance` before. It may write up to 32 bytes past
 /// `end`, which the next symbols overwrite.
 #[inline(always)]
-fn copy(out: &mut [u8], at: usize, distance: usize, end: usize) {
+pub(crate) fn copy(out: &mut [u8], at: usize, distance: usize, end: usize) {
     let from = at - distance;
     let mut to = at;
     if distance >= 16 {
