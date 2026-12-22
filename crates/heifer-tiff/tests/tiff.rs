@@ -156,8 +156,8 @@ fn encoder_rejects_invalid_images_and_options() {
     let mut options = EncodeOptions::default();
     for (compression, code) in [
         (Compression::Other(42), 42),
-        (Compression::Jpeg, 7),
-        (Compression::Group4, 4),
+        (Compression::OldJpeg, 6),
+        (Compression::Zstd, 50000),
     ] {
         options.compression = compression;
         assert_eq!(
@@ -165,6 +165,12 @@ fn encoder_rejects_invalid_images_and_options() {
             Err(Error::UnsupportedCompression(code))
         );
     }
+    // Only gray samples can be black and white ones.
+    options.compression = Compression::Group4;
+    assert!(matches!(
+        encode(&image, &options),
+        Err(Error::InvalidImage(_))
+    ));
     assert!(matches!(
         encode_pages::<u8>(&[], &EncodeOptions::default()),
         Err(Error::InvalidImage(_))
