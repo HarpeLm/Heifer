@@ -1,4 +1,5 @@
-//! JPEG strips and tiles (TIFF compression 7): sequential Huffman-coded JPEG with 8-bit samples.
+//! JPEG strips and tiles (TIFF compression 7): Huffman-coded JPEG with 8-bit samples, sequential
+//! or progressive.
 //!
 //! The inverse transform and the chroma upsampling follow the integer arithmetic of the
 //! Independent JPEG Group's "islow" and "fancy" algorithms, so that the samples are those of
@@ -92,6 +93,21 @@ impl Huffman {
         }
         table.limits[17] = u32::MAX;
         Ok(table)
+    }
+
+    /// For the next `LOOKUP_BITS` bits, the symbol of the code they start with in bits 8..16 and
+    /// its length, or 0 if it is longer. Progressive scans have a use of their own for the bits
+    /// after the symbol, which `lookup` has already read.
+    fn codes(&self) -> Vec<u16> {
+        let entry = |prefix: u32| {
+            let next = prefix << (16 - LOOKUP_BITS);
+            let length = (1..=LOOKUP_BITS).find(|&length| next < self.limits[length as usize])?;
+            let index = (next >> (16 - length)) as i32 + self.offsets[length as usize];
+            let symbol = *self.symbols.get(usize::try_from(index).ok()?)?;
+            Some(u16::from(symbol) << 8 | length as u16)
+        };
+        let entries = 0..1 << LOOKUP_BITS;
+        entries.map(|prefix| entry(prefix).unwrap_or(0)).collect()
     }
 }
 
@@ -268,7 +284,14 @@ struct Component {
     /// Samples per row of `samples`.
     stride: usize,
     samples: Vec<u8>,
+    /// Coefficients of a progressive picture until its last scan, by block and in zigzag order.
+    coefficients: Vec<[i16; 64]>,
+    /// The quantization table when the first scan of the component starts, for the same.
+    factors: Option<[u16; 64]>,
 }
+
+/// The most scans in a picture. A small file could otherwise go over a large one again and again.
+const MAX_SCANS: usize = 100;
 
 /// Decodes a stream of `width` pixels per row into the interleaved components of `out`, with
 /// chroma upsampled, and converted from YCbCr to RGB if `rgb`. The stream may have more rows than
@@ -288,24 +311,35 @@ pub(crate) fn decode(
     };
     let mut tables = Cow::Borrowed(tables);
     let mut components: Vec<Component> = Vec::new();
+    let mut progressive = false;
     let mut scanned = 0;
+    let mut scans = 0;
     while let Some(marker) = reader.marker() {
         match marker {
             0xD8 => {}
             0xD9 => break,
-            0xC0 | 0xC1 => {
+            0xC0..=0xC2 => {
                 let segment = reader.segment()?;
                 if !components.is_empty() {
                     return Err(Error::Decompression);
                 }
-                components = read_frame(segment, width, rows, channels)?;
+                progressive = marker == 0xC2;
+                components = read_frame(segment, width, rows, channels, progressive)?;
             }
-            // Progressive, lossless and arithmetic-coded frames.
-            0xC2..=0xC3 | 0xC5..=0xCB | 0xCD..=0xCF => {
+            // Lossless and arithmetic-coded frames.
+            0xC3 | 0xC5..=0xCB | 0xCD..=0xCF => {
                 return Err(Error::UnsupportedCompression(7));
             }
             0xDA => {
                 let segment = reader.segment()?;
+                scans += 1;
+                if scans > MAX_SCANS {
+                    return Err(Error::Limits);
+                }
+                if progressive {
+                    progressive_scan(&mut reader, segment, &tables, &mut components)?;
+                    continue;
+                }
                 scanned += scan(&mut reader, segment, &tables, &mut components)?;
                 if scanned >= channels {
                     break;
@@ -317,7 +351,11 @@ pub(crate) fn decode(
             }
         }
     }
-    if scanned < channels {
+    if progressive {
+        for component in &mut components {
+            component.finish()?;
+        }
+    } else if scanned < channels {
         return Err(Error::Decompression);
     }
     interleave(&components, width, rgb, out);
@@ -329,6 +367,7 @@ fn read_frame(
     width: usize,
     rows: usize,
     channels: usize,
+    progressive: bool,
 ) -> Result<Vec<Component>, Error> {
     let [precision, h1, h0, w1, w0, count, rest @ ..] = segment else {
         return Err(Error::Decompression);
@@ -371,6 +410,7 @@ fn read_frame(
                 return Err(Error::Decompression);
             }
             let stride = across * horizontal * 8;
+            let blocks = across * horizontal * down * vertical;
             Ok(Component {
                 id: component[0],
                 horizontal,
@@ -379,54 +419,74 @@ fn read_frame(
                 width: (frame_width * horizontal).div_ceil(widest),
                 height: (frame_height * vertical).div_ceil(tallest),
                 stride,
-                samples: vec![0; stride * down * vertical * 8],
+                samples: vec![0; blocks * 64],
+                coefficients: vec![[0; 64]; if progressive { blocks } else { 0 }],
+                factors: None,
             })
         })
         .collect()
 }
 
-/// Decodes a scan, and gives the number of components it holds.
-fn scan(
-    reader: &mut Reader<'_>,
-    segment: &[u8],
-    tables: &Tables,
-    components: &mut [Component],
-) -> Result<usize, Error> {
+/// A component in a scan.
+struct Selected<'a> {
+    component: usize,
+    dc: Option<&'a Huffman>,
+    ac: Option<&'a Huffman>,
+    /// The last average value.
+    previous: i32,
+    /// For progressive scans: what [`Huffman::codes`] gives for the table they use, and the blocks
+    /// still to come without a new coefficient.
+    codes: Vec<u16>,
+    empty: u32,
+}
+
+/// Reads the components of a scan, and gives the parameters that follow them.
+fn read_scan<'a, 'b>(
+    segment: &'b [u8],
+    tables: &'a Tables,
+    components: &[Component],
+) -> Result<(Vec<Selected<'a>>, &'b [u8]), Error> {
     let (&count, rest) = segment.split_first().ok_or(Error::Decompression)?;
-    let selectors = rest
-        .get(..2 * usize::from(count))
+    let (selectors, rest) = rest
+        .split_at_checked(2 * usize::from(count))
         .ok_or(Error::Decompression)?;
-    struct Part<'a> {
-        component: usize,
-        dc: &'a Huffman,
-        ac: &'a Huffman,
-        quantization: &'a [u16; 64],
-        previous: i32,
-    }
     let mut parts = Vec::new();
     for selector in selectors.chunks_exact(2) {
         let component = components
             .iter()
             .position(|component| component.id == selector[0])
             .ok_or(Error::Decompression)?;
-        parts.push(Part {
+        parts.push(Selected {
             component,
-            dc: tables.dc[usize::from(selector[1] >> 4 & 3)]
-                .as_deref()
-                .ok_or(Error::Decompression)?,
-            ac: tables.ac[usize::from(selector[1] & 3)]
-                .as_deref()
-                .ok_or(Error::Decompression)?,
-            quantization: tables.quantization[components[component].quantization]
-                .as_ref()
-                .ok_or(Error::Decompression)?,
+            dc: tables.dc[usize::from(selector[1] >> 4 & 3)].as_deref(),
+            ac: tables.ac[usize::from(selector[1] & 3)].as_deref(),
             previous: 0,
+            codes: Vec::new(),
+            empty: 0,
         });
     }
-    let Some(first) = parts.first() else {
+    if parts.is_empty() {
         return Err(Error::Decompression);
-    };
-    let first = &components[first.component];
+    }
+    Ok((parts, rest))
+}
+
+/// Calls `block` on every block of a scan, in the order of the stream, with its column and row.
+#[inline(always)]
+fn walk(
+    reader: &mut Reader<'_>,
+    restart_interval: usize,
+    parts: &mut [Selected<'_>],
+    components: &mut [Component],
+    mut block: impl FnMut(
+        &mut Bits<'_>,
+        &mut Selected<'_>,
+        &mut Component,
+        usize,
+        usize,
+    ) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let first = &components[parts[0].component];
     // A component alone is coded without the blocks that only pad it.
     let alone = parts.len() == 1;
     let (across, down) = if alone {
@@ -441,10 +501,10 @@ fn scan(
     let mut data = Vec::new();
     reader.coefficients(&mut data);
     let mut bits = Bits::new(&data);
-    let mut until_restart = tables.restart_interval;
+    let mut until_restart = restart_interval;
     for y in 0..down {
         for x in 0..across {
-            if tables.restart_interval > 0 {
+            if restart_interval > 0 {
                 if until_restart == 0 {
                     if bits.overrun() {
                         return Err(Error::Decompression);
@@ -452,14 +512,14 @@ fn scan(
                     reader.restart_marker()?;
                     reader.coefficients(&mut data);
                     bits = Bits::new(&data);
-                    for part in &mut parts {
-                        part.previous = 0;
+                    for part in &mut *parts {
+                        (part.previous, part.empty) = (0, 0);
                     }
-                    until_restart = tables.restart_interval;
+                    until_restart = restart_interval;
                 }
                 until_restart -= 1;
             }
-            for part in &mut parts {
+            for part in &mut *parts {
                 let component = &mut components[part.component];
                 let (horizontal, vertical) = if alone {
                     (1, 1)
@@ -468,27 +528,7 @@ fn scan(
                 };
                 for block_y in y * vertical..(y + 1) * vertical {
                     for block_x in x * horizontal..(x + 1) * horizontal {
-                        let mut block = [[[0; 2]; 8]; 8];
-                        let last = read_block(
-                            &mut bits,
-                            part.dc,
-                            part.ac,
-                            part.quantization,
-                            &mut part.previous,
-                            &mut block,
-                        )?;
-                        let start = (block_y * component.stride + block_x) * 8;
-                        let target = &mut component.samples[start..];
-                        if last == 0 {
-                            // Only the average: what the transform gives for it.
-                            let average = i32::from(i16::from_le_bytes(block[0][0]));
-                            let value = clamp(((average + 4) >> 3) as i16);
-                            for row in target.chunks_mut(component.stride).take(8) {
-                                row[..8].fill(value);
-                            }
-                        } else {
-                            transform(&block, last, target, component.stride);
-                        }
+                        block(&mut bits, part, component, block_x, block_y)?;
                     }
                 }
             }
@@ -497,7 +537,193 @@ fn scan(
             return Err(Error::Decompression);
         }
     }
+    Ok(())
+}
+
+/// Decodes a sequential scan, and gives the number of components it holds.
+fn scan(
+    reader: &mut Reader<'_>,
+    segment: &[u8],
+    tables: &Tables,
+    components: &mut [Component],
+) -> Result<usize, Error> {
+    let (mut parts, _) = read_scan(segment, tables, components)?;
+    for part in &parts {
+        let component = &mut components[part.component];
+        component.factors = tables.quantization[component.quantization];
+        if part.dc.is_none() || part.ac.is_none() || component.factors.is_none() {
+            return Err(Error::Decompression);
+        }
+    }
+    let interval = tables.restart_interval;
+    walk(
+        reader,
+        interval,
+        &mut parts,
+        components,
+        |bits, part, component, x, y| {
+            let (Some(dc), Some(ac), Some(factors)) = (part.dc, part.ac, &component.factors) else {
+                return Err(Error::Decompression);
+            };
+            let mut block = [[[0; 2]; 8]; 8];
+            let last = read_block(bits, dc, ac, factors, &mut part.previous, &mut block)?;
+            component.write_block(&block, last, x, y);
+            Ok(())
+        },
+    )?;
     Ok(parts.len())
+}
+
+/// Decodes a progressive scan: some of the coefficients, or one more bit of them.
+fn progressive_scan(
+    reader: &mut Reader<'_>,
+    segment: &[u8],
+    tables: &Tables,
+    components: &mut [Component],
+) -> Result<(), Error> {
+    let (mut parts, parameters) = read_scan(segment, tables, components)?;
+    let &[start, end, position, ..] = parameters else {
+        return Err(Error::Decompression);
+    };
+    let (start, end) = (usize::from(start), usize::from(end));
+    let (high, low) = (position >> 4, position & 15);
+    // The average values have scans of their own; the other coefficients are never interleaved.
+    let band = if start == 0 {
+        end == 0
+    } else {
+        start <= end && end < 64 && parts.len() == 1
+    };
+    if !band || low > 13 {
+        return Err(Error::Decompression);
+    }
+    for part in &mut parts {
+        let component = &mut components[part.component];
+        if component.factors.is_none() {
+            component.factors = tables.quantization[component.quantization];
+        }
+        part.codes = match if start == 0 { part.dc } else { part.ac } {
+            Some(table) => table.codes(),
+            // One more bit of the averages needs no code.
+            None if start == 0 && high != 0 => Vec::new(),
+            None => return Err(Error::Decompression),
+        };
+    }
+    let interval = tables.restart_interval;
+    walk(
+        reader,
+        interval,
+        &mut parts,
+        components,
+        |bits, part, component, x, y| {
+            let block = &mut component.coefficients[y * (component.stride / 8) + x];
+            let table = if start == 0 { part.dc } else { part.ac };
+            if start > 0 {
+                let table = table.ok_or(Error::Decompression)?;
+                let decode = if high == 0 { first_bits } else { next_bit };
+                let band = &mut block[start..=end];
+                return decode(bits, table, &part.codes, &mut part.empty, band, low);
+            }
+            if high != 0 {
+                block[0] |= (bits.take(1) << low) as i16;
+                return Ok(());
+            }
+            let table = table.ok_or(Error::Decompression)?;
+            let size = u32::from(bits.symbol(table, &part.codes)?);
+            if size > 11 {
+                return Err(Error::Decompression);
+            }
+            let value = extend(bits.take(size), size);
+            part.previous = part.previous.wrapping_add(value);
+            block[0] = (part.previous << low) as i16;
+            Ok(())
+        },
+    )
+}
+
+/// Reads the high bits of a band of coefficients. `empty` counts the blocks that have none.
+fn first_bits(
+    bits: &mut Bits<'_>,
+    table: &Huffman,
+    codes: &[u16],
+    empty: &mut u32,
+    band: &mut [i16],
+    low: u8,
+) -> Result<(), Error> {
+    if *empty > 0 {
+        *empty -= 1;
+        return Ok(());
+    }
+    let mut index = 0;
+    while index < band.len() {
+        let symbol = bits.symbol(table, codes)?;
+        let (run, size) = (u32::from(symbol >> 4), u32::from(symbol & 15));
+        if size == 0 && run < 15 {
+            *empty = (1 << run) - 1 + bits.take(run);
+            break;
+        }
+        index += run as usize;
+        if size != 0 {
+            let value = extend(bits.take(size), size) << low;
+            *band.get_mut(index).ok_or(Error::Decompression)? = value as i16;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Reads one more bit of a band of coefficients: of those that are not zero, and the first one of
+/// some others.
+fn next_bit(
+    bits: &mut Bits<'_>,
+    table: &Huffman,
+    codes: &[u16],
+    empty: &mut u32,
+    band: &mut [i16],
+    low: u8,
+) -> Result<(), Error> {
+    let one = 1i16 << low;
+    let refine = |bits: &mut Bits<'_>, value: &mut i16| {
+        if bits.take(1) != 0 && *value & one == 0 {
+            *value = value.wrapping_add(if *value < 0 { -one } else { one });
+        }
+    };
+    let mut values = band.iter_mut();
+    if *empty == 0 {
+        while values.len() > 0 {
+            let symbol = bits.symbol(table, codes)?;
+            let mut run = u32::from(symbol >> 4);
+            let new = match symbol & 15 {
+                0 if run < 15 => {
+                    *empty = (1 << run) + bits.take(run);
+                    break;
+                }
+                0 => 0,
+                1 if bits.take(1) != 0 => one,
+                1 => -one,
+                _ => return Err(Error::Decompression),
+            };
+            // Skip `run` zeros, and refine what is between them.
+            for value in values.by_ref() {
+                if *value != 0 {
+                    refine(bits, value);
+                } else if run == 0 {
+                    *value = new;
+                    break;
+                } else {
+                    run -= 1;
+                }
+            }
+        }
+    }
+    if *empty > 0 {
+        *empty -= 1;
+        for value in values {
+            if *value != 0 {
+                refine(bits, value);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads the coefficients of a block, and gives the zigzag index of the last one.
@@ -632,6 +858,32 @@ impl<'a> Bits<'a> {
         let value = (self.buffer >> 1 >> (63 - size)) as u32;
         self.skip(size);
         Ok((distance(symbol), extend(value, size)))
+    }
+
+    /// Reads the symbol of a code. `codes` comes from [`Huffman::codes`].
+    #[inline(always)]
+    fn symbol(&mut self, table: &Huffman, codes: &[u16]) -> Result<u8, Error> {
+        if self.count < 16 {
+            self.refill();
+        }
+        let entry = codes[(self.buffer >> (64 - LOOKUP_BITS)) as usize & (codes.len() - 1)];
+        if entry == 0 {
+            return self.long_symbol(table);
+        }
+        self.skip(u32::from(entry & 255));
+        Ok((entry >> 8) as u8)
+    }
+
+    /// Reads at most 16 bits.
+    #[inline(always)]
+    fn take(&mut self, size: u32) -> u32 {
+        if self.count < size {
+            self.refill();
+        }
+        // In two steps, for a size of 0.
+        let value = (self.buffer >> 1 >> (63 - size)) as u32;
+        self.skip(size);
+        value
     }
 
     #[cold]
@@ -872,6 +1124,43 @@ pub(crate) fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
 }
 
 impl Component {
+    /// Writes the samples of the block in column `x` and row `y`. `last` is the zigzag index of its
+    /// last coefficient.
+    #[inline(always)]
+    fn write_block(&mut self, block: &Square, last: usize, x: usize, y: usize) {
+        let target = &mut self.samples[(y * self.stride + x) * 8..];
+        if last == 0 {
+            // Only the average: what the transform gives for it.
+            let average = i32::from(i16::from_le_bytes(block[0][0]));
+            let value = clamp(((average + 4) >> 3) as i16);
+            for row in target.chunks_mut(self.stride).take(8) {
+                row[..8].fill(value);
+            }
+        } else {
+            transform(block, last, target, self.stride);
+        }
+    }
+
+    /// Makes the samples of a progressive picture, after its last scan.
+    fn finish(&mut self) -> Result<(), Error> {
+        let factors = self.factors.ok_or(Error::Decompression)?;
+        let across = self.stride / 8;
+        for (index, coefficients) in std::mem::take(&mut self.coefficients).iter().enumerate() {
+            let mut block = [[[0; 2]; 8]; 8];
+            let mut last = 0;
+            let values = block.as_flattened_mut();
+            for (index, (&value, factor)) in coefficients.iter().zip(factors).enumerate() {
+                if value != 0 {
+                    let scaled = value.wrapping_mul(factor as i16);
+                    values[usize::from(ZIGZAG[index] & 63)] = scaled.to_le_bytes();
+                    last = index;
+                }
+            }
+            self.write_block(&block, last, index % across, index / across);
+        }
+        Ok(())
+    }
+
     fn row(&self, y: usize) -> &[u8] {
         &self.samples[y * self.stride..][..self.width]
     }
