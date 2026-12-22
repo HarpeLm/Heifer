@@ -393,7 +393,10 @@ pub fn encode_rgba8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgba.len(), 4)?;
-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+    // Long runs first, whose loop has no early exit: vector instructions apply.
+    let has_alpha = rgba
+        .chunks(4096)
+        .any(|run| run.chunks_exact(4).fold(255, |all, p| all & p[3]) != 255);
     encode_pixels(width, height, 8, has_alpha, None, options, |i| {
         let p = &rgba[i * 4..i * 4 + 4];
         [p[0], p[1], p[2], p[3]].map(u16::from)
@@ -1549,7 +1552,7 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     let bit_depth = source.bit_depth;
     let lossless = format == EncodeFormat::Lossless;
     if alpha {
-        let a: Vec<u16> = (0..w * h).map(|i| at(i % w, i / w)[3]).collect();
+        let [a] = split_planes(source, origin, (w, h), config.threads, |p| [p[3]]);
         let planes = Planes16 {
             y: &a,
             chroma: None,
@@ -1561,7 +1564,9 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
         )?);
     }
     if lossless {
-        let (g, b, r) = gbr_planes(&at, w, h);
+        let [g, b, r] = split_planes(source, origin, (w, h), config.threads, |[r, g, b, _]| {
+            [g, b, r]
+        });
         let planes = Planes16 {
             y: &g,
             chroma: Some((&b, &r)),
@@ -1602,6 +1607,51 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     } else {
         Ok(encode_picture16(size.0, size.1, planes, config)?)
     }
+}
+
+/// The planes that `pick` makes of the pixels of a region, converted on `threads` threads. Pixels
+/// outside the image repeat the nearest edge.
+fn split_planes<const N: usize>(
+    source: &Source<impl Fn(usize) -> [u16; 4] + Sync>,
+    origin: (u32, u32),
+    (w, h): (usize, usize),
+    threads: usize,
+    pick: impl Fn([u16; 4]) -> [u16; N] + Sync,
+) -> [Vec<u16>; N] {
+    let (width, height) = (source.width as usize, source.height as usize);
+    let (x0, y0) = (origin.0 as usize, origin.1 as usize);
+    let inside = w.min(width - x0);
+    let mut planes = [(); N].map(|()| vec![0; w * h]);
+    let convert = |first: usize, mut rows: [&mut [u16]; N]| {
+        for y in 0..rows[0].len() / w {
+            let start = (y0 + first + y).min(height - 1) * width + x0;
+            let mut out = rows.each_mut().map(|plane| &mut plane[y * w..][..w]);
+            for i in 0..inside {
+                let values = pick((source.pixel)(start + i));
+                for (out, v) in out.iter_mut().zip(values) {
+                    out[i] = v;
+                }
+            }
+            for out in out {
+                let edge = out[inside - 1];
+                out[inside..].fill(edge);
+            }
+        }
+    };
+    let band = h.div_ceil(threads.max(1));
+    if band == h {
+        convert(0, planes.each_mut().map(|p| &mut p[..]));
+        return planes;
+    }
+    let mut parts = planes.each_mut().map(|p| p.chunks_mut(band * w));
+    std::thread::scope(|scope| {
+        for first in (0..h).step_by(band) {
+            let rows = parts.each_mut().map(|p| p.next().unwrap_or_default());
+            let convert = &convert;
+            scope.spawn(move || convert(first, rows));
+        }
+    });
+    planes
 }
 
 /// Converts RGBA pixels into GBR planes (G = Y, B = Cb, R = Cr) with identity colour matrix for

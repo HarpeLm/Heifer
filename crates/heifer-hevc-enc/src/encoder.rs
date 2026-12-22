@@ -354,6 +354,15 @@ pub fn encode_picture16_with(
     options: &CodingOptions,
     config: &EncoderConfig,
 ) -> Result<EncodedPicture, Error> {
+    if options.lossless
+        && matches!(
+            options.chroma_format,
+            ChromaFormat::Monochrome | ChromaFormat::Chroma444
+        )
+    {
+        check_planes(width, height, &planes, options.chroma_format, config.qp)?;
+        return Ok(crate::fast::encode_lossless(width, height, planes, config));
+    }
     encode_with_reconstruction(width, height, planes, options, config).map(|(picture, ..)| picture)
 }
 
@@ -867,37 +876,28 @@ fn aq_qps_grid(
         .collect()
 }
 
-/// Encodes a picture of the given [`Kind`]. Returns the encoded picture, the reconstruction
-/// (before the in-loop filters for a still image; filtered, as decoders keep it for reference,
-/// for a picture of a sequence), its motion field and how many coding units of each [`CuKind`]
-/// were chosen.
-pub(crate) fn encode_kind(
+/// Checks the picture given to the encoder.
+fn check_planes(
     width: u32,
     height: u32,
-    planes: Planes16<'_>,
-    options: &CodingOptions,
-    config: &EncoderConfig,
-    kind: Kind<'_>,
-) -> Result<(EncodedPicture, Frame, MotionField, [usize; 4]), Error> {
+    planes: &Planes16<'_>,
+    format: ChromaFormat,
+    qp: u8,
+) -> Result<(), Error> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Error::InvalidInput(
             "picture size must be 1 to 16384 pixels",
         ));
     }
-    if config.qp > 51 {
+    if qp > 51 {
         return Err(Error::InvalidInput("QP must be 0 to 51"));
     }
     if !(8..=10).contains(&planes.bit_depth) {
         return Err(Error::InvalidInput("bit depth must be 8 to 10"));
     }
-    let max = (1u16 << planes.bit_depth) - 1;
-    let all = planes.y.iter().chain(
-        planes
-            .chroma
-            .into_iter()
-            .flat_map(|(cb, cr)| cb.iter().chain(cr)),
-    );
-    if all.into_iter().any(|&v| v > max) {
+    let chroma = planes.chroma.map_or([&[][..]; 2], |(cb, cr)| [cb, cr]);
+    let used = |plane: &[u16]| plane.iter().fold(0, |bits, &v| bits | v);
+    if (used(planes.y) | used(chroma[0]) | used(chroma[1])) >> planes.bit_depth != 0 {
         return Err(Error::InvalidInput(
             "sample larger than the bit depth allows",
         ));
@@ -908,7 +908,6 @@ pub(crate) fn encode_kind(
             "luma plane size does not match the picture",
         ));
     }
-    let format = options.chroma_format;
     let (cw, ch) = match format {
         ChromaFormat::Monochrome => (0, 0),
         ChromaFormat::Chroma420 => (w.div_ceil(2), h.div_ceil(2)),
@@ -938,6 +937,24 @@ pub(crate) fn encode_kind(
             ));
         }
     }
+    Ok(())
+}
+
+/// Encodes a picture of the given [`Kind`]. Returns the encoded picture, the reconstruction
+/// (before the in-loop filters for a still image; filtered, as decoders keep it for reference,
+/// for a picture of a sequence), its motion field and how many coding units of each [`CuKind`]
+/// were chosen.
+pub(crate) fn encode_kind(
+    width: u32,
+    height: u32,
+    planes: Planes16<'_>,
+    options: &CodingOptions,
+    config: &EncoderConfig,
+    kind: Kind<'_>,
+) -> Result<(EncodedPicture, Frame, MotionField, [usize; 4]), Error> {
+    check_planes(width, height, &planes, options.chroma_format, config.qp)?;
+    let (w, h) = (width as usize, height as usize);
+    let format = options.chroma_format;
 
     // Conformance windows crop by whole chroma samples: 2 luma samples horizontally in 4:2:0
     // and 4:2:2, vertically in 4:2:0. Odd sizes there are rounded up (HEIF crops the rest with a
@@ -976,6 +993,9 @@ pub(crate) fn encode_kind(
         wpp: WPP
             && matches!(kind, Kind::Still)
             && height.next_multiple_of(8).div_ceil(1 << LOG2_CTB) > 1,
+        log2_ctb: LOG2_CTB,
+        tu_depth: MAX_TU_DEPTH,
+        range_tools: Default::default(),
     };
     let parameter_sets = vec![params.vps(), params.sps(), params.pps()];
 
