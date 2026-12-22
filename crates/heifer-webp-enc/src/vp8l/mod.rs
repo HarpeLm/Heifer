@@ -280,7 +280,7 @@ impl Settings {
                 settings.group_tiles((3, 6));
             } else if density < SMOOTH {
                 settings.group_tiles((4, 4));
-                if look.pixels as f32 * density < FEW_BITS {
+                if look.pixels as f32 * density < 2.0 * FEW_BITS {
                     settings.coding.passes = 3;
                 }
             }
@@ -749,7 +749,7 @@ const DETAILED: usize = 1 << 18;
 
 /// Pixels and estimated bits of an image that is quick to encode several times.
 const SMALL: usize = 1 << 16;
-const FEW_BITS: f32 = 262_144.0;
+const FEW_BITS: f32 = 131_072.0;
 
 /// Pixels and estimated bits of an image whose transforms are all tried on all the pixels.
 const TRIED: usize = 1 << 21;
