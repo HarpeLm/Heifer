@@ -294,7 +294,10 @@ impl StreamParams {
         if !self.lossless {
             w.ue(u32::from(DIFF_CU_QP_DELTA_DEPTH));
         }
-        w.se(-2).se(-2).bit(false); // chroma QP offsets (-2), not in slice headers
+        // Chroma QP offsets, not in slice headers. The table of §8.6.1 lowers the chroma QP in 4:2:0
+        // only; 4:4:4 codes four times as many chroma samples, more coarsely.
+        let chroma_qp_offset = if self.chroma_format == 3 { 5 } else { 0 };
+        w.se(chroma_qp_offset).se(chroma_qp_offset).bit(false);
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
         w.bit(false).bit(self.wpp); // tiles, entropy_coding_sync
         w.bit(false); // pps_loop_filter_across_slices_enabled_flag
