@@ -95,47 +95,27 @@ pub(crate) fn encode_lossy(
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
     let edges: Vec<OnceLock<Edge>> = (0..rows * columns).map(|_| OnceLock::new()).collect();
-    let substreams = for_rows(rows, config.threads, Scratch::default, |y, scratch| {
-        let above = (y > 0).then(|| &edges[(y - 1) * columns..][..columns]);
-        let here = &edges[y * columns..][..columns];
-        picture.row(y, (&starts[y], above), (&starts[y + 1], here), scratch)
-    });
+    let substreams = code_rows(
+        (picture.width, rows),
+        config.threads,
+        Scratch::default,
+        |y| picture.decide_row(y),
+        |y, decided, depths, scratch| {
+            let above = (y > 0).then(|| &edges[(y - 1) * columns..][..columns]);
+            let here = &edges[y * columns..][..columns];
+            let (start, next) = (&starts[y], &starts[y + 1]);
+            picture.code_row((y, decided, depths), (start, above), (next, here), scratch)
+        },
+    );
     encoded(&params, &substreams)
 }
 
-/// The last line of a coded tree block, for the row below.
-struct Edge {
-    lines: [[u16; CTB]; 3],
-    depths: [u8; CTB / 8],
-}
-
-/// Lets the next row go on if this one panicked: see [`Release`].
-struct ReleaseEdges<'a>(&'a [OnceLock<Edge>]);
-
-impl Drop for ReleaseEdges<'_> {
-    fn drop(&mut self) {
-        for edge in self.0 {
-            edge.get_or_init(|| Edge {
-                lines: [[0; CTB]; 3],
-                depths: [0; CTB / 8],
-            });
-        }
-    }
-}
-
-struct ReleaseContexts<'a>(&'a OnceLock<Contexts>, Contexts);
-
-impl Drop for ReleaseContexts<'_> {
-    fn drop(&mut self) {
-        self.0.get_or_init(|| self.1);
-    }
-}
+/// The last lines of the planes of a coded tree block, for the row below.
+type Edge = [[u16; CTB]; 3];
 
 /// Buffers that a thread keeps from row to row.
 #[derive(Default)]
 struct Scratch {
-    units: Vec<Unit>,
-    ends: Vec<usize>,
     bytes: Vec<u8>,
     /// The decoded samples of the row, below the last line of the row above.
     decoded: [Vec<u16>; 3],
@@ -250,54 +230,51 @@ impl Picture<'_> {
         [qp, c, c].map(|qp| qp + 6 * (i32::from(self.bit_depth) - 8))
     }
 
-    /// Decides and codes a row of coding tree blocks; returns its substream.
-    fn row(
+    fn decide_row(&self, row: usize) -> Decided {
+        Decided::new(self.width, row * CTB, |x, modes, units| {
+            let at = row * (self.width / CTB) + x / CTB;
+            let quantizers = self.quantizers(self.qps[at])[0];
+            let flat = self.energies[at] < FLAT;
+            self.decide((x, row * CTB), flat, &quantizers, modes, units);
+        })
+    }
+
+    /// Codes a row of coding tree blocks; returns its substream.
+    fn code_row(
         &self,
-        row: usize,
+        (row, decided, depths): (usize, &Decided, &Depths),
         (start, above): (&OnceLock<Contexts>, Option<&[OnceLock<Edge>]>),
         (next, edges): (&OnceLock<Contexts>, &[OnceLock<Edge>]),
         scratch: &mut Scratch,
     ) -> Vec<u8> {
-        let _release = (ReleaseContexts(next, self.initial), ReleaseEdges(edges));
+        let _contexts = Release(next, || self.initial);
+        let _edges: Vec<_> = edges.iter().map(|e| Release(e, || [[0; CTB]; 3])).collect();
         let y0 = row * CTB;
-        let mut modes = Modes::new(self.width, y0);
-        let Scratch {
-            units,
-            ends,
-            bytes,
-            decoded,
-        } = scratch;
-        units.clear();
-        ends.clear();
+        let Decided {
+            modes, units, ends, ..
+        } = decided;
+        let Scratch { bytes, decoded } = scratch;
         let columns = self.width / CTB;
-        for x in 0..columns {
-            let quantizers = self.quantizers(self.qps[row * columns + x])[0];
-            let flat = self.energies[row * columns + x] < FLAT;
-            self.decide((x * CTB, y0), flat, &quantizers, &mut modes, units);
-            ends.push(units.len());
-        }
-        let mut depths = Depths::new(self.width, y0, units);
         for (c, plane) in decoded.iter_mut().enumerate().take(self.src.len()) {
             let half = if c > 0 { self.half } else { 0 };
             plane.resize((self.width >> half) * ((CTB >> half) + 1), 0);
         }
         // What the next tree block needs of the row above, once it is there.
-        let wait = |x: usize, decoded: &mut [Vec<u16>; 3], depths: &mut Depths| {
+        let wait = |x: usize, decoded: &mut [Vec<u16>; 3]| {
             let Some(edge) = above.and_then(|a| a.get(x)) else {
                 return;
             };
-            let edge = edge.wait();
-            for (c, (plane, line)) in decoded.iter_mut().zip(&edge.lines).enumerate() {
+            let lines = edge.wait();
+            for (c, (plane, line)) in decoded.iter_mut().zip(lines).enumerate() {
                 if c < self.src.len() {
                     let n = if c > 0 { CTB >> self.half } else { CTB };
                     plane[x * n..][..n].copy_from_slice(&line[..n]);
                 }
             }
-            depths.depths[x * (CTB / 8)..][..CTB / 8].copy_from_slice(&edge.depths);
         };
-        wait(0, decoded, &mut depths);
+        wait(0, decoded);
         if columns > 1 {
-            wait(1, decoded, &mut depths);
+            wait(1, decoded);
         }
         let mut coder = Coder::new(*start.wait(), std::mem::take(bytes));
         let (mut levels, mut exact) = ([[[0; 16]; 64]; 3], [[0; 16]; 64]);
@@ -305,7 +282,7 @@ impl Picture<'_> {
         let mut from = 0;
         for (i, &end) in ends.iter().enumerate() {
             if i > 0 {
-                wait(i + 1, decoded, &mut depths);
+                wait(i + 1, decoded);
             }
             let mut rest = units[from..end].iter();
             from = end;
@@ -313,7 +290,7 @@ impl Picture<'_> {
             let mut block = Block {
                 quantizers: self.quantizers(target),
                 delta: Some(target - qp),
-                modes: &modes,
+                modes,
                 decoded,
                 levels: &mut levels,
                 exact: &mut exact,
@@ -325,18 +302,12 @@ impl Picture<'_> {
             if block.delta.is_none() {
                 qp = target;
             }
-            let mut edge = Edge {
-                lines: [[0; CTB]; 3],
-                depths: [0; CTB / 8],
-            };
-            for (c, line) in edge.lines.iter_mut().enumerate().take(self.src.len()) {
+            let mut edge = [[0; CTB]; 3];
+            for (c, line) in edge.iter_mut().enumerate().take(self.src.len()) {
                 let half = if c > 0 { self.half } else { 0 };
                 let (n, stride) = (CTB >> half, self.width >> half);
                 line[..n].copy_from_slice(&decoded[c][n * stride + i * n..][..n]);
             }
-            let last = depths.stride * (CTB / 8) + i * (CTB / 8);
-            edge.depths
-                .copy_from_slice(&depths.depths[last..][..CTB / 8]);
             let _ = edges[i].set(edge);
             if i == 1 {
                 let _ = next.set(coder.contexts);
