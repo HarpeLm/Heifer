@@ -56,7 +56,7 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
     let mut clustering = match plain {
         // The next parse, or a fast one, does with the groups that chose the cache.
         Some(groups) => regroup(px, width, &tokens, layout, groups),
-        None => single_group(px, width, &tokens, layout),
+        None => group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout)),
     };
     let mut before = f32::MAX;
     let mut links = Links::default();
