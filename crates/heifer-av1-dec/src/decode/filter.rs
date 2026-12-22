@@ -218,7 +218,11 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The bands of every plane that start at luma rows `starts`.
-    fn bands<'a>(&self, planes: &'a mut [Plane<S>], starts: &[usize]) -> Vec<Vec<Band<'a, S>>> {
+    pub(super) fn bands<'a>(
+        &self,
+        planes: &'a mut [Plane<S>],
+        starts: &[usize],
+    ) -> Vec<Vec<Band<'a, S>>> {
         let mut per_plane: Vec<_> = planes
             .iter_mut()
             .enumerate()
