@@ -146,7 +146,11 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The filtering steps of `decode_frame_wrapup()`.
-    pub(super) fn apply_filters(&mut self, threads: usize) {
+    pub(super) fn apply_filters(&mut self, mut threads: usize) {
+        if !self.fh.is_intra() {
+            // Most of an inter frame needs little filtering: starting a thread must be worth it.
+            threads = threads.min(1 + 16 * self.mi_rows * self.mi_cols / super::INTER_AREA);
+        }
         let lf = &self.fh.loop_filter;
         if lf.level[0] != 0 || lf.level[1] != 0 {
             self.deblock(threads);
