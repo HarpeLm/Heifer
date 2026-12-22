@@ -155,6 +155,7 @@ pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Erro
         return Ok(with_grain(
             decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
             frame,
+            1,
         ));
     }
     Decoder::new()
@@ -175,8 +176,9 @@ pub fn decode_frames(frames: &[CodedFrame<'_>]) -> Result<Picture, Error> {
     last.ok_or(Error::Invalid("no frame shown"))
 }
 
-/// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any.
-fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePicture {
+/// The output picture of `frame` (§7.18): `picture` with the frame's film grain, if any, added on
+/// up to `threads` threads.
+fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>, threads: usize) -> NativePicture {
     if let Some(grain) = &frame.header.film_grain {
         // MC_IDENTITY is 0.
         let identity = frame.sequence.color.matrix_coefficients == 0;
@@ -190,6 +192,7 @@ fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePictu
                 planes,
                 grain,
                 identity,
+                threads,
             ),
             SamplePlanes::U16(planes) => crate::film_grain::apply(
                 picture.width,
@@ -200,6 +203,7 @@ fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>) -> NativePictu
                 planes,
                 grain,
                 identity,
+                threads,
             ),
         }
     }
@@ -291,8 +295,8 @@ impl Decoder {
             }
         }
         Ok(fh.show_frame.then(|| match Arc::try_unwrap(current) {
-            Ok(frame_state) => with_grain(frame_state.picture, frame),
-            Err(shared) => with_grain(shared.picture.clone(), frame),
+            Ok(frame_state) => with_grain(frame_state.picture, frame, self.threads),
+            Err(shared) => with_grain(shared.picture.clone(), frame, self.threads),
         }))
     }
 }
