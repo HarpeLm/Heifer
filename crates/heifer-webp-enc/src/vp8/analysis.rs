@@ -10,8 +10,8 @@ pub struct Weights {
     /// Weight of the squared error of each macroblock, 1 on average among the visible ones, and 0
     /// for those nobody sees.
     pub error: Vec<f32>,
-    /// The visible macroblocks that are not flat: those that take the bits.
-    pub textured: Vec<bool>,
+    /// Largest variance in a window of each macroblock, and 0 for those nobody sees.
+    pub variance: Vec<f32>,
     /// From 0, the same quantizer everywhere, to 1.
     pub strength: f32,
 }
@@ -53,18 +53,72 @@ impl Weights {
             .collect();
         Self {
             error,
-            textured: windows
+            variance: windows
                 .iter()
                 .zip(&source.coverage)
-                .map(|((_, v), c)| *c > 0.0 && *v > FLAT)
+                .map(|((_, v), c)| if *c > 0.0 { *v } else { 0.0 })
                 .collect(),
             strength,
         }
     }
+
+    /// Whether the segments of `map` save more than it takes, for these `targets` and quantizer
+    /// `step`: their steps matter where there are bits, and as the square of the distance between
+    /// the targets.
+    pub fn worth_segments(
+        &self,
+        source: &Planes,
+        step: f32,
+        targets: &[f32],
+        map: &[Planned],
+    ) -> bool {
+        let mut counts = [0f32; 4];
+        for planned in map {
+            counts[usize::from(planned.segment & 3)] += 1.0;
+        }
+        let total = map.len() as f32;
+        let map_bits: f32 = counts.map(|n| n * (total / n.max(1.0)).log2()).iter().sum();
+
+        let (mut bits, mut sum, mut squares) = (0f32, 0f32, 0f32);
+        for (mb, (&target, &variance)) in targets.iter().zip(&self.variance).enumerate() {
+            if variance > FLAT {
+                let variance = variance.min(unpredictable(source, mb));
+                let n = (1.0 + 4.0 * variance / (step * step)).log2();
+                bits += n;
+                sum += n * target;
+                squares += n * target * target;
+            }
+        }
+        let spread = squares - sum * sum / bits.max(1.0);
+        spread * self.strength * self.strength > MIN_GAIN * map_bits
+    }
+}
+
+/// See [`Weights::worth_segments`]: the balance between what SSIM gains and the squared error loses.
+const MIN_GAIN: f32 = 0.0042;
+
+/// Mean squared difference between the rows of macroblock `mb`, or between its columns: the lowest.
+/// Straight edges cost next to nothing, as prediction draws them.
+fn unpredictable(source: &Planes, mb: usize) -> f32 {
+    let width = source.mb_w * 16;
+    let luma = &source.y[mb / source.mb_w * 16 * width + mb % source.mb_w * 16..];
+    let difference = |a: &[u8], b: &[u8]| -> u32 {
+        let pairs = a.iter().zip(b);
+        pairs.map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum()
+    };
+    let (mut rows, mut columns) = (0, 0);
+    for y in 0..16 {
+        let row = &luma[y * width..][..16];
+        columns += difference(&row[1..], row);
+        if y < 15 {
+            rows += difference(row, &luma[(y + 1) * width..][..16]);
+        }
+    }
+    rows.min(columns) as f32 / 64.0
 }
 
 /// Largest variance in a window of a flat macroblock.
-const FLAT: f32 = 2.0;
+pub const FLAT: f32 = 2.0;
 
 /// Variance of the edges of text and line art. Those hide less than texture, and take most of the
 /// bits: with coarser steps there, the squared error grows more than SSIM gains.
