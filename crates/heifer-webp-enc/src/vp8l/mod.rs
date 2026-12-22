@@ -782,7 +782,7 @@ const DETAILED: usize = 1 << 18;
 
 /// Pixels and estimated bits of an image that is quick to encode several times.
 const SMALL: usize = 1 << 16;
-const FEW_BITS: f32 = 131_072.0;
+const FEW_BITS: f32 = 262_144.0;
 
 /// Pixels and estimated bits of an image whose transforms are all tried on all the pixels.
 const TRIED: usize = 1 << 21;
