@@ -10,7 +10,7 @@ use heifer_webp_dec::vp8::{YuvImage, decode_with_threads};
 use crate::still::{Config, Image, check_size, fill_hidden, has_alpha};
 use crate::vp8l::threads::{effective, map};
 use crate::{Error, SpeedPreset, alpha, riff, vp8, vp8l};
-use canvas::{Area, Canvas};
+use canvas::{Area, BLOCK, Canvas};
 use wash::{Step, Wash};
 
 /// Longest time that a frame can last, in milliseconds.
@@ -19,7 +19,8 @@ const MAX_DURATION: u32 = (1 << 24) - 1;
 /// Pixels of lossless frames to gather for each thread before encoding them together.
 const BATCH_PIXELS: usize = 1 << 19;
 
-/// Pixels, and [fresh ones](AnimationEncoder::fresh_pixels), of a frame that takes little time to encode without loss.
+/// Pixels, and [fresh ones](AnimationEncoder::fresh_pixels), of a frame that takes little time to
+/// encode without loss.
 const SMALL: usize = 1 << 15;
 const SIMPLE: usize = 512;
 
@@ -383,7 +384,9 @@ impl<'a> AnimationEncoder<'a> {
                 blend: true,
             };
             let leave = |rgba| (self.canvas).leave_blocks(rgba, &change.again, blocks, self.width);
-            let area = if change.blend && leave(&mut pixels.rgba) {
+            // A mask takes more than it saves when the area has few pixels to leave.
+            let dense = |blocks| change.area.pixels() <= blocks * BLOCK * BLOCK;
+            let area = if change.blend && !dense(leave(&mut pixels.rgba)) {
                 blocks
             } else {
                 pixels = Pixels {
