@@ -1,4 +1,4 @@
-//! Conversion of the 4:2:0 planes to RGBA, with the same rounding as libwebp.
+//! Conversion of the 4:2:0 planes to RGBA or RGB, with the same rounding as libwebp.
 
 use super::{YuvImage, available};
 
@@ -32,10 +32,10 @@ impl YuvImage {
         let first = bands.next();
         std::thread::scope(|scope| {
             for (i, band) in bands {
-                scope.spawn(move || planes.convert_rows(i * rows, band));
+                scope.spawn(move || planes.convert_rows(i * rows, 4, band));
             }
             if let Some((_, band)) = first {
-                planes.convert_rows(0, band);
+                planes.convert_rows(0, 4, band);
             }
         });
         rgba
@@ -54,14 +54,15 @@ pub(super) struct Planes<'a> {
 }
 
 impl Planes<'_> {
-    /// Converts the rows from `first_row` that fit in `out`.
-    pub(super) fn convert_rows(&self, first_row: usize, out: &mut [u8]) {
+    /// Converts the rows from `first_row` that fit in `out`, which has 4 or 3 channels.
+    pub(super) fn convert_rows(&self, first_row: usize, channels: usize, out: &mut [u8]) {
         let width = self.width;
         let chroma_width = width.div_ceil(2);
         let last_chroma = self.starts[1] + self.u.len() / chroma_width - 1;
         let mut u = vec![0; 2 * chroma_width];
         let mut v = u.clone();
-        for (i, out) in out.chunks_exact_mut(width * 4).enumerate() {
+        let mut rgb = [(); 3].map(|()| vec![0; if channels == 3 { width } else { 0 }]);
+        for (i, out) in out.chunks_exact_mut(width * channels).enumerate() {
             let y = first_row + i;
             let near = y / 2;
             // Even rows are closer to the chroma row above theirs, odd ones to the one below.
@@ -75,12 +76,12 @@ impl Planes<'_> {
             };
             upsample(&self.u[row(near)], &self.u[row(far)], &mut u);
             upsample(&self.v[row(near)], &self.v[row(far)], &mut v);
-            convert_row(
-                &self.y[(y - self.starts[0]) * width..][..width],
-                &u,
-                &v,
-                out,
-            );
+            let luma = &self.y[(y - self.starts[0]) * width..][..width];
+            if channels == 3 {
+                convert_row_rgb(luma, &u, &v, &mut rgb, out);
+            } else {
+                convert_row(luma, &u, &v, out);
+            }
         }
     }
 }
@@ -127,24 +128,27 @@ fn convert_row(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
     }
 }
 
-/// BT.601 limited range to RGBA, in 16-bit fixed point: 14 bits of factor and 8 of pixel, of which
-/// the last 8 are dropped before the additions.
+/// Converts a row to RGB, by way of a row of each colour: the compiler has fast code to put those
+/// together.
+fn convert_row_rgb(y: &[u8], u: &[u8], v: &[u8], rgb: &mut [Vec<u8>; 3], out: &mut [u8]) {
+    let [red, green, blue] = rgb;
+    let colours = red.iter_mut().zip(&mut *green).zip(&mut *blue);
+    for (((r, g), b), ((&y, &u), &v)) in colours.zip(y.iter().zip(u).zip(v)) {
+        [*r, *g, *b] = pixel(y, u, v).map(|value| value as u8);
+    }
+    let colours = red.iter().zip(&*green).zip(&*blue);
+    for (out, ((&r, &g), &b)) in out.as_chunks_mut::<3>().0.iter_mut().zip(colours) {
+        *out = [r, g, b];
+    }
+}
+
+/// Converts 16 pixels to RGBA.
 #[inline(always)]
 fn convert(y: &[u8; LANES], u: &[u8; LANES], v: &[u8; LANES]) -> [u8; LANES * 4] {
-    // `px * factor / 256`, split so that 16 bits are always enough.
-    let scale = |px: u8, factor: u16| {
-        let px = u16::from(px);
-        px * (factor >> 8) + ((px * (factor & 0xff)) >> 8)
-    };
-    let clamp = |v: u16| (v >> 6).min(255);
     // Pixels are put together in two steps, which keeps the vectors full.
     let (mut red_green, mut blue_alpha) = ([0; LANES], [0; LANES]);
     for i in 0..LANES {
-        let luma = scale(y[i], 19077);
-        // The offsets put black at 0; saturating there is the lower clamp.
-        let r = clamp((luma + scale(v[i], 26149)).saturating_sub(14234));
-        let g = clamp((luma + 8708).saturating_sub(scale(u[i], 6419) + scale(v[i], 13320)));
-        let b = clamp((luma + scale(u[i], 33050)).saturating_sub(17685));
+        let [r, g, b] = pixel(y[i], u[i], v[i]);
         red_green[i] = r | g << 8;
         blue_alpha[i] = b | 0xff00;
     }
@@ -154,4 +158,23 @@ fn convert(y: &[u8; LANES], u: &[u8; LANES], v: &[u8; LANES]) -> [u8; LANES * 4]
         *px = (u32::from(red_green[i]) | u32::from(blue_alpha[i]) << 16).to_le_bytes();
     }
     out
+}
+
+/// BT.601 limited range to RGB, in 16-bit fixed point: 14 bits of factor and 8 of pixel, of which
+/// the last 8 are dropped before the additions.
+#[inline(always)]
+fn pixel(y: u8, u: u8, v: u8) -> [u16; 3] {
+    // `px * factor / 256`, split so that 16 bits are always enough.
+    let scale = |px: u8, factor: u16| {
+        let px = u16::from(px);
+        px * (factor >> 8) + ((px * (factor & 0xff)) >> 8)
+    };
+    let clamp = |v: u16| (v >> 6).min(255);
+    let luma = scale(y, 19077);
+    // The offsets put black at 0; saturating there is the lower clamp.
+    [
+        clamp((luma + scale(v, 26149)).saturating_sub(14234)),
+        clamp((luma + 8708).saturating_sub(scale(u, 6419) + scale(v, 13320))),
+        clamp((luma + scale(u, 33050)).saturating_sub(17685)),
+    ]
 }
