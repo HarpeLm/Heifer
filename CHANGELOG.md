@@ -15,6 +15,11 @@
 - **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
 - **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
 
+**Fixed**
+
+- **YCgCo-Re and YCgCo-Ro depth (`heifer`)**: since 1.9.0 `decode` gives these images their RGB depth, 2 or 1 bits below the coded one, but `read_info`, and the `image` decoder with it, still announced the coded depth. Grids whose tiles have this matrix only in their bitstream, and regions and previews of any grid with it, were refused. Found by fuzzing.
+- **Contradicting parameter sets (`heifer`)**: an `hvc1` image whose data hold parameter sets, which the format does not allow there, of another size or depth than its `hvcC` is now an error, as for AV1: `read_info` announced one image and `decode` gave another.
+
 ## 1.9.0 — 2026-12-21
 
 Timings are on an Apple M5 (4 performance + 6 efficiency cores), against heifer 1.8.0 on the same machine; details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).

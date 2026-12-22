@@ -1,6 +1,8 @@
 //! Reading, decoding and colour-managing HEIF, HEIC and AVIF images.
 
 use crate::*;
+#[cfg(feature = "avif")]
+use av1::sequence_info;
 use color::{
     ColorParams, ColorScratch, effective_rgb_depth, frame_view_to_rgba_into_with_scratch,
     frame_view_to_rgba_sized_with_transfer, frame_view_to_rgba_strided_with_scratch,
@@ -18,6 +20,12 @@ use hevc::{
 #[cfg(not(feature = "heic"))]
 pub(crate) use hevc::{sps_from_config, sps_pixels, vui_colour};
 use std::collections::HashMap;
+
+/// Without the AV1 decoder, the size and bit depth come from the container.
+#[cfg(not(feature = "avif"))]
+fn sequence_info(_config_obus: &[u8]) -> Result<Option<(u32, u32, u8, u16)>, Error> {
+    Ok(None)
+}
 
 /// Rectangular pixel region in post-transform display coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -274,7 +282,8 @@ pub struct ImageInfo {
     pub width: u32,
     /// Displayed image height in pixels, after `clap`, `irot` and `imir` transforms.
     pub height: u32,
-    /// Bits per colour sample (typically 8, 10 or 12).
+    /// Bits per colour sample of the decoded image (typically 8, 10 or 12). YCgCo-Re and
+    /// YCgCo-Ro pictures are coded with 2 and 1 more.
     pub bit_depth: u8,
     /// Whether the image carries an alpha channel or transparency.
     pub has_alpha: bool,
@@ -321,7 +330,10 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
             info.kind = classify_file_kind(info.major_brand, has_sequence);
             Ok(info)
         }
-        Err(parse_err) => match read_sequence_only_info(bytes) {
+        Err(parse_err) => match read_sequence_only_info(bytes, |offset, len| {
+            let start = usize::try_from(offset).ok()?;
+            Some(bytes.get(start..start.checked_add(len)?)?.to_vec())
+        }) {
             Ok(Some(info)) => Ok(info),
             Ok(None) => Err(parse_err.into()),
             Err(err) => Err(err),
@@ -337,7 +349,11 @@ pub(crate) fn read_still_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
 }
 
 /// Reads container info from a parsed sequence track when no `meta` still image exists.
-pub(crate) fn read_sequence_only_info(bytes: &[u8]) -> Result<Option<ImageInfo>, Error> {
+/// `read` gives the bytes at an offset of the file, as `bytes` may have only its boxes.
+pub(crate) fn read_sequence_only_info(
+    bytes: &[u8],
+    read: impl FnOnce(u64, usize) -> Option<Vec<u8>>,
+) -> Result<Option<ImageInfo>, Error> {
     let mut file_type = None;
     for b in heifer_isobmff::BoxIter::new(bytes) {
         let b = b?;
@@ -347,7 +363,7 @@ pub(crate) fn read_sequence_only_info(bytes: &[u8]) -> Result<Option<ImageInfo>,
         }
     }
     let file_type = file_type.ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"ftyp")))?;
-    let Some(summary) = sequence::sequence_summary(bytes)? else {
+    let Some(summary) = sequence::sequence_summary(bytes, read)? else {
         return Ok(None);
     };
     Ok(Some(ImageInfo {
@@ -380,10 +396,11 @@ pub fn item_info(file: &HeifFile<'_>, id: ItemId) -> Result<ImageInfo, Error> {
     })
 }
 
+/// Returns `(width, height, bit_depth, matrix)` from the parameter sets in `config`, if any.
 #[cfg(feature = "heic")]
 fn sps_from_config(
     config: &heifer_isobmff::boxes::HevcConfig,
-) -> Result<Option<(u32, u32, u8)>, Error> {
+) -> Result<Option<(u32, u32, u8, u16)>, Error> {
     let sets = parameter_sets(&config.nal_units)?;
     let sps = sets
         .pps
@@ -393,7 +410,13 @@ fn sps_from_config(
         .or_else(|| sets.sps.iter().flatten().next());
     Ok(sps.map(|sps| {
         let (w, h) = sps.output_size();
-        (w, h, sps.bit_depth_luma.max(sps.bit_depth_chroma))
+        let matrix = sps.vui.as_ref().map_or(2, |v| v.matrix_coeffs);
+        (
+            w,
+            h,
+            sps.bit_depth_luma.max(sps.bit_depth_chroma),
+            u16::from(matrix),
+        )
     }))
 }
 
@@ -425,12 +448,12 @@ pub(crate) fn coded_pixels(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> 
             .and_then(|config| sps_pixels(&config.nal_units)),
         #[cfg(feature = "avif")]
         b"av01" => {
-            let sequence = |obus: &[u8]| av1::sequence_info(obus).ok().flatten();
+            let sequence = |obus: &[u8]| sequence_info(obus).ok().flatten();
             file.av1_config(id)?
                 .and_then(|config| sequence(&config.config_obus))
                 // Layered images can have their sequence header, and a smaller `ispe`, there.
                 .or_else(|| sequence(&file.item_data(id).ok()?))
-                .map(|(w, h, _)| u64::from(w) * u64::from(h))
+                .map(|(w, h, ..)| u64::from(w) * u64::from(h))
         }
         _ => None,
     };
@@ -441,14 +464,67 @@ pub(crate) fn coded_pixels(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> 
     Ok(coded.or(declared).unwrap_or(max_pixels).min(max_pixels))
 }
 
-pub(crate) fn hevc_config_bit_depth(
-    config: &heifer_isobmff::boxes::HevcConfig,
-) -> Result<Option<u8>, Error> {
-    if let Some((_, _, bit_depth)) = sps_from_config(config)? {
-        return Ok(Some(bit_depth));
+/// Bit depth of HEVC pictures and their colour matrix (2 = unspecified), from their configuration.
+pub(crate) fn hevc_coding(config: &heifer_isobmff::boxes::HevcConfig) -> Result<(u8, u16), Error> {
+    Ok(match sps_from_config(config)? {
+        Some((_, _, bit_depth, matrix)) => (bit_depth, matrix),
+        None => (config.bit_depth_luma.max(config.bit_depth_chroma), 2),
+    })
+}
+
+/// Like [`hevc_coding`], for AV1. The matrix is `None` without a sequence header in `config`.
+pub(crate) fn av1_coding(
+    config: &heifer_isobmff::boxes::Av1Config,
+) -> Result<(u8, Option<u16>), Error> {
+    if let Some((_, _, bit_depth, matrix)) = sequence_info(&config.config_obus)? {
+        return Ok((bit_depth, Some(matrix)));
     }
-    let bit_depth = config.bit_depth_luma.max(config.bit_depth_chroma);
-    Ok((bit_depth > 0).then_some(bit_depth))
+    Ok((config.bit_depth, None))
+}
+
+/// The matrix of an item's `nclx` property, which goes before that of its bitstream.
+fn nclx_matrix(file: &HeifFile<'_>, id: ItemId) -> Result<Option<u16>, Error> {
+    Ok(file.item_properties(id)?.find_map(|p| match p {
+        Property::Color(ColorInfo::Nclx { matrix, .. }) => Some(*matrix),
+        _ => None,
+    }))
+}
+
+/// Bytes at the start of an AV1 item among which its sequence header is looked for.
+pub(crate) const AV1_HEAD: usize = 1024;
+
+/// Whether only the data of an `av01` item give its colour matrix: `av1C` may go without the
+/// sequence header.
+pub(crate) fn matrix_is_in_av1_data(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
+    Ok(file.item(id)?.item_type.0 == *b"av01"
+        && nclx_matrix(file, id)?.is_none()
+        && matches!(file.av1_config(id)?, Some(c) if av1_coding(&c)?.1.is_none()))
+}
+
+/// Bit depth that the pixels of an `hvc1` or `av01` item have once decoded, from its headers, or
+/// `None` for an item of another type or without configuration.
+pub(crate) fn coded_item_depth(file: &HeifFile<'_>, id: ItemId) -> Result<Option<u8>, Error> {
+    let (bit_depth, matrix) = match &file.item(id)?.item_type.0 {
+        b"hvc1" => match file.hevc_config(id)? {
+            Some(config) => hevc_coding(config).map(|(bit_depth, m)| (bit_depth, Some(m)))?,
+            None => return Ok(None),
+        },
+        b"av01" => match file.av1_config(id)? {
+            Some(config) => av1_coding(&config)?,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let matrix = nclx_matrix(file, id)?.or(matrix);
+    let matrix = matrix.or_else(|| {
+        let data = file.item_data(id).ok()?;
+        let head = &data[..data.len().min(AV1_HEAD)];
+        Some(sequence_info(head).ok()??.3)
+    });
+    Ok(Some(effective_rgb_depth(
+        bit_depth.max(8),
+        matrix.unwrap_or(2),
+    )))
 }
 
 fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
@@ -605,18 +681,15 @@ fn hvc1_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
     let sps = sps_from_config(config)?;
     let (width, height) = match (file.image_size(id)?, sps) {
         // `ispe` is authoritative unless malformed/oversized; decoded pixels never exceed SPS bounds.
-        (Some((w, h)), Some((sw, sh, _))) => (w.min(sw), h.min(sh)),
+        (Some((w, h)), Some((sw, sh, ..))) => (w.min(sw), h.min(sh)),
         (Some((w, h)), None) => (w, h),
-        (None, Some((sw, sh, _))) => (sw, sh),
+        (None, Some((sw, sh, ..))) => (sw, sh),
         (None, None) => return Err(Error::Invalid("image has no size")),
     };
     if width == 0 || height == 0 {
         return Err(Error::Invalid("image size is zero or too large"));
     }
-    let bit_depth = sps
-        .map(|(_, _, bd)| bd)
-        .unwrap_or_else(|| config.bit_depth_luma.max(config.bit_depth_chroma))
-        .max(8);
+    let bit_depth = coded_item_depth(file, id)?.unwrap_or(8);
     let has_alpha = has_alpha_aux(file, id)?;
     Ok((width, height, bit_depth, has_alpha))
 }
@@ -627,21 +700,18 @@ fn av01_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
     let config = file
         .av1_config(id)?
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
-    #[cfg(feature = "avif")]
-    let seq = av1::sequence_info(&config.config_obus)?;
-    #[cfg(not(feature = "avif"))]
-    let seq: Option<(u32, u32, u8)> = None;
+    let seq = sequence_info(&config.config_obus)?;
     let (width, height) = match (file.image_size(id)?, seq) {
         // `ispe` is authoritative unless malformed/oversized; decoded pixels never exceed sequence bounds.
-        (Some((w, h)), Some((sw, sh, _))) => (w.min(sw), h.min(sh)),
+        (Some((w, h)), Some((sw, sh, ..))) => (w.min(sw), h.min(sh)),
         (Some((w, h)), None) => (w, h),
-        (None, Some((sw, sh, _))) => (sw, sh),
+        (None, Some((sw, sh, ..))) => (sw, sh),
         (None, None) => return Err(Error::Invalid("image has no size")),
     };
     if width == 0 || height == 0 {
         return Err(Error::Invalid("image size is zero or too large"));
     }
-    let bit_depth = seq.map(|(_, _, bd)| bd).unwrap_or(config.bit_depth).max(8);
+    let bit_depth = coded_item_depth(file, id)?.unwrap_or(8);
     Ok((width, height, bit_depth, false))
 }
 
@@ -673,8 +743,8 @@ fn item_core_info(
             if grid.output_width == 0 || grid.output_height == 0 {
                 return Err(Error::Invalid("image size is zero or too large"));
             }
-            let bit_depth = match file.hevc_config(tiles[0])? {
-                Some(c) => hevc_config_bit_depth(c)?.unwrap_or(8),
+            let bit_depth = match coded_item_depth(file, tiles[0])? {
+                Some(bit_depth) => bit_depth,
                 None => item_core_info(file, tiles[0], depth + 1)?.2,
             };
             let mut tile_alpha = false;
@@ -693,14 +763,15 @@ fn item_core_info(
             if header.width == 0 || header.height == 0 {
                 return Err(Error::Invalid("image size is zero or too large"));
             }
-            let mut bit_depth = 8u8;
+            // The deepest input, below 8 bits too, as `decode_overlay` does.
+            let mut bit_depth = None;
             for &input in inputs {
-                bit_depth = bit_depth.max(item_core_info(file, input, depth + 1)?.2);
+                bit_depth = bit_depth.max(Some(item_core_info(file, input, depth + 1)?.2));
             }
             (
                 header.width,
                 header.height,
-                bit_depth,
+                bit_depth.unwrap_or(8),
                 header.fill[3] != 65535,
             )
         }
@@ -1555,21 +1626,11 @@ fn find_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ItemId>, Er
     Ok(None)
 }
 
-#[cfg(feature = "avif")]
-fn av1_tile_bit_depth(file: &HeifFile<'_>, id: ItemId) -> Result<Option<u8>, Error> {
-    Ok(file.av1_config(id)?.map(|c| c.bit_depth))
-}
-
-#[cfg(not(feature = "avif"))]
-fn av1_tile_bit_depth(_file: &HeifFile<'_>, _id: ItemId) -> Result<Option<u8>, Error> {
-    Ok(None)
-}
-
 pub(crate) struct GridRegionPlan {
     pub(crate) crop: (u32, u32, u32, u32),
     pub(crate) xform: GridTransform,
     pub(crate) roi_size: (u32, u32),
-    pub(crate) raw_bit_depth: u8,
+    pub(crate) bit_depth: u8,
     pub(crate) tile_ids: Vec<ItemId>,
 }
 
@@ -1599,11 +1660,7 @@ pub(crate) fn grid_region_plan(
     if tw == 0 || th == 0 {
         return Err(Error::Invalid("grid tile size is zero"));
     }
-    let raw_bit_depth = if let Some(c) = file.hevc_config(tiles[0])? {
-        c.bit_depth_luma.max(c.bit_depth_chroma)
-    } else if let Some(c) = av1_tile_bit_depth(file, tiles[0])? {
-        c
-    } else {
+    let Some(bit_depth) = coded_item_depth(file, tiles[0])? else {
         return Ok(None);
     };
     let max = u64::from(u32::MAX);
@@ -1657,7 +1714,7 @@ pub(crate) fn grid_region_plan(
         crop: (cx, cy, cw, ch),
         xform,
         roi_size: (rw, rh),
-        raw_bit_depth,
+        bit_depth,
         tile_ids,
     }))
 }
@@ -1677,7 +1734,7 @@ pub(crate) fn decode_region_item<S: Sample>(
         if max_pixels == 0 {
             return Err(Error::Invalid("image exceeds size limit"));
         }
-        let bit_depth = S::depth(plan.raw_bit_depth);
+        let bit_depth = S::depth(plan.bit_depth);
         if plan.roi_size.0 == 0 || plan.roi_size.1 == 0 {
             return Ok(Image::filled_samples(0, 0, bit_depth, [S::default(); 4]));
         }
@@ -1929,6 +1986,15 @@ fn decode_hvc1<S: Sample>(
         };
         check_size(width, height, max_pixels)?;
         let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
+        let [luma, chroma, ..] = view.bit_depth();
+        let bit_depth = effective_rgb_depth(luma.max(chroma), params.matrix);
+        // Parameter sets in the data of the item, where they are not allowed, can contradict it.
+        let (info_w, info_h, info_bd, _) = hvc1_info(file, id)?;
+        if (width, height, bit_depth) != (info_w, info_h, info_bd) {
+            return Err(Error::Invalid(
+                "HEVC bitstream dimensions or bit depth do not match container header",
+            ));
+        }
         frame_view_to_rgba_sized_with_transfer(
             &view,
             params,
@@ -2005,13 +2071,14 @@ fn decode_av01<S: Sample>(
         None => (view.width(), view.height()),
     };
     let (info_w, info_h, info_bd, _) = av01_info(file, id)?;
-    if (width, height, view.bit_depth()[0].max(8)) != (info_w, info_h, info_bd) {
+    let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
+    let bit_depth = effective_rgb_depth(view.bit_depth()[0].max(8), params.matrix);
+    if (width, height, bit_depth) != (info_w, info_h, info_bd) {
         return Err(Error::Invalid(
             "AV1 bitstream dimensions or bit depth do not match container header",
         ));
     }
     check_size(width, height, max_pixels)?;
-    let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
     let mut image = frame_view_to_rgba_sized_with_transfer(
         &view,
         params,
@@ -2516,21 +2583,7 @@ fn decode_grid_controlled<S: Sample>(
     // Tile size and bit depth come from the tiles' `ispe` and `hvcC`/`av1C` properties, so that
     // all tiles can be decoded in parallel without reading out-of-ROI tiles first.
     let mut first_tile = None;
-    let tile_matrix = file
-        .item_properties(tiles[0])?
-        .find_map(|p| match p {
-            Property::Color(ColorInfo::Nclx { matrix, .. }) => Some(*matrix),
-            _ => None,
-        })
-        .unwrap_or(2);
-    let tile_depth = if let Some(c) = file.hevc_config(tiles[0])? {
-        Some(S::depth(effective_rgb_depth(
-            c.bit_depth_luma.max(c.bit_depth_chroma),
-            tile_matrix,
-        )))
-    } else {
-        av1_tile_bit_depth(file, tiles[0])?.map(|bd| S::depth(effective_rgb_depth(bd, tile_matrix)))
-    };
+    let tile_depth = coded_item_depth(file, tiles[0])?.map(S::depth);
     let (tw, th, bit_depth) = match (file.image_size(tiles[0])?, tile_depth) {
         (Some((w, h)), Some(depth)) => (w, h, depth),
         _ => {

@@ -68,13 +68,29 @@ fn gain_map_regressions_do_not_panic() {
     }
 }
 
+/// With the assertions of the `info` target: most of its findings are functions that disagree.
 #[test]
-fn info_regressions_do_not_panic() {
+fn info_regressions_agree_with_decoding() {
     let options = options();
     for data in inputs("info") {
-        let _ = heifer::read_info(&data);
-        let _ = heifer::read_info_reader(Cursor::new(&data));
-        let _ = heifer::decode_reader_rgba8(Cursor::new(&data), &options);
+        let info = heifer::read_info(&data);
+        if let (Ok(a), Ok(b)) = (&info, heifer::read_info_reader(Cursor::new(&data))) {
+            assert_eq!(a, &b, "read_info and read_info_reader differ");
+        }
+        let decoded = heifer::decode_with_options(&data, &options);
+        let rgba8 = heifer::decode_reader_rgba8(Cursor::new(&data), &options);
+        let Ok(image) = decoded else { continue };
+        let info = info.expect("read_info must succeed when decode succeeds");
+        assert_eq!(
+            (info.width, info.height, info.bit_depth),
+            (image.width, image.height, image.bit_depth)
+        );
+        if info.item_type.0 != *b"iovl" {
+            assert_eq!(info.has_alpha, image.has_alpha);
+        }
+        if let (8, Ok(rgba8)) = (image.bit_depth, rgba8) {
+            assert_eq!(image.to_rgba8(), rgba8.data);
+        }
     }
 }
 

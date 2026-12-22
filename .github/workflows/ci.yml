@@ -58,10 +58,17 @@ jobs:
   # While preparing 1.0.0 from 0.x (intentional #[non_exhaustive] breaking changes vs 0.10.2),
   # allow major changes; once Cargo.toml is >= 1.0.0, strict semver enforcement activates
   # automatically.
+  # `heifer` 1.9.0 defines `Image`, `Sample`, `DecodeControl` and `DecodeProgress`, which it now
+  # re-exports from `heifer-core`: the tool does not follow re-exports and calls them removed. While
+  # 1.9.0 is the latest release, compare with e6eeaaf, the commit that moved them and broke nothing
+  # else; the next release ends this by itself. `heifer/tests/api_traits.rs` checks the four.
+  # Once heifer-webp-dec and heifer-webp-enc are published, add them: they have no baseline yet.
   semver:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # for the baseline commit
       - id: version
         shell: bash
         run: |
@@ -69,11 +76,18 @@ jobs:
           if [[ "$ver" == 0.* ]]; then
             echo "release_type=major" >> "$GITHUB_OUTPUT"
           fi
+          index=$(curl -sSf --retry 3 https://index.crates.io/he/if/heifer)
+          published=$(jq -r 'select(.yanked | not) | .vers' <<< "$index" | grep -v -e - | sort -V | tail -n 1)
+          echo "Latest release: $published"
+          if [[ "$published" == 1.9.0 ]]; then
+            echo "baseline_rev=e6eeaaf0455f0134ed08e44b4f2cc0bf5f2c7733" >> "$GITHUB_OUTPUT"
+          fi
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
-          package: heifer,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec,heifer-av1-enc
+          package: heifer,heifer-core,heifer-isobmff,heifer-hevc-dec,heifer-hevc-enc,heifer-av1-dec,heifer-av1-enc
           feature-group: all-features
           release-type: ${{ steps.version.outputs.release_type }}
+          baseline-rev: ${{ steps.version.outputs.baseline_rev }}
   # Release builds wrap integer overflows instead of panicking: replay the fuzz regressions
   # and the robustness tests the way users run the library.
   release:

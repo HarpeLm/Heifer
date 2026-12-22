@@ -148,7 +148,7 @@ pub fn decode_error(e: Error, _index: usize) -> crate::Error {
 }
 
 /// Without parameter sets, the size and bit depth come from the container.
-pub fn sps_from_config(_config: &HevcConfig) -> Result<Option<(u32, u32, u8)>, crate::Error> {
+pub fn sps_from_config(_config: &HevcConfig) -> Result<Option<(u32, u32, u8, u16)>, crate::Error> {
     Ok(None)
 }
 
