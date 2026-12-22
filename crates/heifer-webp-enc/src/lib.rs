@@ -1,10 +1,14 @@
 //! WebP encoder: lossy (VP8, RFC 6386) and lossless (VP8L, RFC 9649) images, alpha and animation.
 
 pub mod alpha;
-pub mod animation;
+mod animation;
 pub mod riff;
+mod still;
 pub mod vp8;
 pub mod vp8l;
+
+pub use animation::AnimationEncoder;
+pub use still::{Config, encode};
 
 /// Errors produced while encoding an image.
 #[derive(Debug, Clone, PartialEq, Eq)]

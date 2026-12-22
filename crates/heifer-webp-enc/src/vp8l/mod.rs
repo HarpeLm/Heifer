@@ -6,7 +6,7 @@ mod entropy;
 mod image;
 mod lz77;
 mod prefix;
-mod threads;
+pub(crate) mod threads;
 mod transform;
 
 #[cfg(test)]
@@ -21,13 +21,32 @@ use std::borrow::Cow;
 use transform::{Cross, SKIP, TileMap};
 
 /// Largest width and height of an image.
-const MAX_SIZE: u32 = (1 << 14) - 1;
+pub(crate) const MAX_SIZE: u32 = (1 << 14) - 1;
 
 /// Encodes an RGBA image as the payload of a `VP8L` chunk. All four channels are kept exactly, even
 /// colours under a zero alpha.
 ///
-/// The output does not depend on the number of threads of the machine.
-pub fn encode(width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) -> Result<Vec<u8>, Error> {
+/// `threads` is the number of threads (`0` = one per core; always one on WASM). The output does not
+/// depend on it.
+pub fn encode(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    speed: SpeedPreset,
+    threads: usize,
+) -> Result<Vec<u8>, Error> {
+    encode_pixels(width, height, rgba, speed, true, threads)
+}
+
+/// [`encode`], where `exact` is whether to keep the colours of fully transparent pixels.
+pub(crate) fn encode_pixels(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    speed: SpeedPreset,
+    exact: bool,
+    threads: usize,
+) -> Result<Vec<u8>, Error> {
     let pixels = checked_size(width, height)?;
     if rgba.len() != pixels * 4 {
         return Err(Error::InvalidInput("wrong number of RGBA bytes"));
@@ -43,29 +62,52 @@ pub fn encode(width: u32, height: u32, rgba: &[u8], speed: SpeedPreset) -> Resul
     let translucent = px.iter().any(|p| p >> 24 != 0xff);
     w.put(u32::from(translucent), 1);
     w.put(0, 3);
-    encode_stream(&mut w, px, width as usize, speed, threads::available());
+    encode_stream(
+        &mut w,
+        px,
+        width as usize,
+        speed,
+        exact,
+        threads::effective(threads),
+    );
     Ok(w.finish())
 }
 
 /// Encodes an alpha plane as the headerless stream of an `ALPH` chunk with lossless compression.
+/// `threads` is as for [`encode`].
 pub fn encode_alpha(
     width: u32,
     height: u32,
     alpha: &[u8],
     speed: SpeedPreset,
+    threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    let pixels = checked_size(width, height)?;
-    if alpha.len() != pixels {
+    check_alpha(width, height, alpha)?;
+    let threads = threads::effective(threads);
+    let mut w = BitWriter::default();
+    encode_stream(&mut w, green(alpha), width as usize, speed, true, threads);
+    Ok(w.finish())
+}
+
+/// Checks the size of an alpha plane.
+pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), Error> {
+    if alpha.len() != checked_size(width, height)? {
         return Err(Error::InvalidInput("wrong number of alpha bytes"));
     }
-    // Decoders read the green channel only.
-    let px = alpha
-        .iter()
-        .map(|&a| 0xff00_0000 | u32::from(a) << 8)
-        .collect();
-    let mut w = BitWriter::default();
-    encode_stream(&mut w, px, width as usize, speed, threads::available());
-    Ok(w.finish())
+    Ok(())
+}
+
+/// Roughly the bits that [`encode_alpha`] takes, judged on bands of rows when the plane is large.
+pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
+    let px = green(alpha);
+    let px = ranked_rows(&px, width);
+    rank_families(&px, width, transform::palette(&px).as_deref())[0].cost
+}
+
+/// Pixels for an alpha plane: decoders read the green channel only.
+fn green(alpha: &[u8]) -> Vec<u32> {
+    let pixel = |&a| 0xff00_0000 | u32::from(a) << 8;
+    alpha.iter().map(pixel).collect()
 }
 
 fn checked_size(width: u32, height: u32) -> Result<usize, Error> {
@@ -98,6 +140,8 @@ struct Settings {
     /// Rounds of choosing the transforms: with a general model, with that of the residuals, then
     /// with those of the prefix codes that they led to.
     rounds: usize,
+    /// Whether to keep the colours of fully transparent pixels.
+    exact: bool,
     coding: Coding,
 }
 
@@ -118,6 +162,7 @@ impl Settings {
             cross_bits: None,
             modes: &[1, 2, 7, 11, 12],
             rounds: 1,
+            exact: true,
             coding: Coding {
                 cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 17),
@@ -149,6 +194,7 @@ impl Settings {
             cross_bits: Some(5),
             modes: &ALL_MODES,
             rounds: 2,
+            exact: true,
             coding: Coding {
                 cache_bits: (0, 10),
                 cache_sampling: sampling(pixels, 18),
@@ -211,6 +257,7 @@ impl Settings {
             cross_bits: Some(5),
             modes: &ALL_MODES,
             rounds: 3,
+            exact: true,
             coding: Coding {
                 cache_bits: (0, 11),
                 cache_sampling: 1,
@@ -245,41 +292,52 @@ fn encode_stream(
     px: Vec<u32>,
     width: usize,
     speed: SpeedPreset,
+    exact: bool,
     workers: usize,
 ) {
     let colours = transform::palette(&px);
     let colours = colours.as_deref();
     let encode = |family, settings: &Settings, workers| {
-        encode_with(&px, width, colours, family, settings, workers)
+        let settings = Settings { exact, ..*settings };
+        encode_with(&px, width, colours, family, &settings, workers)
     };
     // Large images are judged on bands of rows.
-    let step = match speed {
-        SpeedPreset::Slow | SpeedPreset::Thorough => 1,
-        SpeedPreset::Fast | SpeedPreset::Medium => sampling(px.len(), 18),
-    };
-    let families = if step == 1 {
-        rank_families(&px, width, colours)
-    } else {
-        let bands = px.chunks(width * RANKED_ROWS).step_by(step);
-        rank_families(
-            &bands.flatten().copied().collect::<Vec<_>>(),
-            width,
-            colours,
-        )
+    let families = match speed {
+        SpeedPreset::Slow | SpeedPreset::Thorough => rank_families(&px, width, colours),
+        SpeedPreset::Fast | SpeedPreset::Medium => {
+            rank_families(&ranked_rows(&px, width), width, colours)
+        }
     };
     let best = families[0];
-    let family = best.family;
-    let single = match speed {
-        SpeedPreset::Fast => Some(Settings::fast(family, px.len())),
-        SpeedPreset::Medium => Some(Settings::medium(family, px.len())),
-        SpeedPreset::Thorough => Some(Settings::thorough(family, px.len())),
+    let settings = match speed {
+        SpeedPreset::Fast => Some(Settings::fast as fn(Family, usize) -> Settings),
+        SpeedPreset::Medium => Some(Settings::medium as _),
+        SpeedPreset::Thorough => Some(Settings::thorough as _),
         SpeedPreset::Slow => None,
     };
-    if let Some(mut settings) = single {
-        if best.mode == SMOOTH {
-            settings.keep_one_mode();
+    if let Some(settings) = settings {
+        // The estimates are off by more than they differ, and small images take little time: these
+        // try the best transforms of each kind.
+        let mut trials = vec![best];
+        if speed != SpeedPreset::Fast && px.len() <= SMALL {
+            let kind = |c: &Candidate| (c.family.predictor, c.mode == SMOOTH);
+            for c in &families {
+                if c.cost < best.cost * SMALL_RATIO && trials.iter().all(|t| kind(t) != kind(c)) {
+                    trials.push(*c);
+                }
+            }
         }
-        w.append(&encode(family, &settings, workers));
+        let together = workers.min(trials.len());
+        let results = threads::map(trials.len(), together, |i| {
+            let mut settings = settings(trials[i].family, px.len());
+            if trials[i].mode == SMOOTH {
+                settings.keep_one_mode();
+            }
+            encode(trials[i].family, &settings, workers.div_ceil(together))
+        });
+        if let Some(smallest) = results.iter().min_by_key(|r| r.bits()) {
+            w.append(smallest);
+        }
         return;
     }
     // Try the promising transforms quickly, then work on the best.
@@ -333,6 +391,10 @@ const TRIAL_PIXELS: usize = 1 << 26;
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
 
+/// Pixels of an image that is quick to encode several times, and like [`RATIO`] for these.
+const SMALL: usize = 1 << 16;
+const SMALL_RATIO: f32 = 1.12;
+
 /// One in how many pixels to look at, for about `1 << bits` of them.
 fn sampling(pixels: usize, bits: usize) -> usize {
     (pixels >> bits).max(1)
@@ -340,6 +402,16 @@ fn sampling(pixels: usize, bits: usize) -> usize {
 
 /// Rows in each band of large images that decides the transforms.
 const RANKED_ROWS: usize = 32;
+
+/// All the pixels, or bands of rows of a large image.
+fn ranked_rows(px: &[u32], width: usize) -> Cow<'_, [u32]> {
+    let step = sampling(px.len(), 18);
+    if step == 1 {
+        return px.into();
+    }
+    let bands = px.chunks(width * RANKED_ROWS).step_by(step);
+    bands.flatten().copied().collect()
+}
 
 /// Transforms that may suit an image.
 #[derive(Clone, Copy, Debug)]
@@ -472,25 +544,30 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
     for &mode in settings.modes {
         prices[usize::from(mode)] = 4 * 256;
     }
+    let mut px = Cow::Borrowed(px);
     let mut cross = None;
     let mut round = 1;
     loop {
         let model = |x: usize, y: usize| &costs[groups.as_ref().map_or(0, |g| g.at(x, y))];
         let modes = transform::choose_predictors(
-            px,
+            &px,
             width,
             settings.predictor_bits,
             &prices,
             model,
             cross.as_ref(),
+            settings.exact,
             workers,
         );
+        if !settings.exact {
+            transform::hide(px.to_mut(), width, &modes);
+        }
         for (price, new) in prices.iter_mut().zip(transform::mode_prices(&modes)) {
             if *price != SKIP {
                 *price = new;
             }
         }
-        let mut residual = transform::predict(px, width, &modes, workers);
+        let mut residual = transform::predict(&px, width, &modes, workers);
         // Images of one channel have nothing to gain.
         if let Some(bits) = settings.cross_bits
             && residual.iter().any(|&p| p & 0x00ff_00ff != 0)

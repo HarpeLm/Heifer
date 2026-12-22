@@ -169,7 +169,7 @@ fn threads_do_not_change_the_bytes() {
         ] {
             let encode = |workers| {
                 let mut w = BitWriter::default();
-                encode_stream(&mut w, px.clone(), WIDTH, speed, workers);
+                encode_stream(&mut w, px.clone(), WIDTH, speed, true, workers);
                 w.finish()
             };
             let one = encode(1);
