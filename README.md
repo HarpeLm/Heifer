@@ -50,6 +50,8 @@ anywhere Rust builds, with nothing to install.
   and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
 - **WebP** (next release). Lossy, lossless, alpha and animation, decoded and encoded by heifer's own
   codecs, with the `webp` and `webp-encoder` features. Decoded pixels are those of libwebp.
+- **TIFF** (next release). Classic and BigTIFF, every page and sample type, on up to 16 bits, decoded and
+  encoded by heifer's own codec, with the `tiff` and `tiff-encoder` features.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
 
 ## Install
@@ -141,6 +143,11 @@ take a whole file then read it, and `EncodeCodec::WebP` writes it. `EncodeOption
 sharper edges between vivid colours in lossy files, and `with_near_lossless` makes lossless ones smaller
 with pixels that differ a little. The EXIF orientation is left to the caller, as libwebp does. heifer-js does not read WebP.
 
+**TIFF** works the same way: `tiff` decodes (`heifer-tiff` crate), and `tiff-encoder` adds
+`EncodeCodec::Tiff`, which is lossless on 8 or 16 bits. `heifer::decode_all` gives every page. For
+regions, files larger than the memory, floating-point samples and other compressions, use
+`heifer-tiff` itself. heifer-js does not read TIFF.
+
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
 - **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
@@ -231,7 +238,8 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-av1-dec   AV1 decoder
 ├── heifer-av1-enc   AV1 encoder (AVIF)
 ├── heifer-webp-dec  WebP decoder
-└── heifer-webp-enc  WebP encoder
+├── heifer-webp-enc  WebP encoder
+└── heifer-tiff      TIFF decoder and encoder
 ```
 
 ## Stability & MSRV
