@@ -386,7 +386,7 @@ mod tests {
             file.resize(HEADER_SIZE, 0);
             file.append(&mut out);
             let source = file.as_slice();
-            assert_eq!(Tiff::parse(&source).unwrap().page_count(), Ok(2));
+            assert_eq!(Tiff::parse(&source).unwrap().pages().count(), 2);
         }
     }
 }
