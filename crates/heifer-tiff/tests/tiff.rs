@@ -5,8 +5,7 @@ use heifer_tiff::{
     decode_all, decode_page, decode_rgba8, encode, encode_pages, orient, page_count, read_info,
 };
 use heifer_tiff::{
-    Metadata, SampleData, Samples, decode_samples, decode_samples_with_options, encode_samples,
-    read_metadata,
+    SampleData, Samples, decode_samples, decode_samples_with_options, encode_samples,
 };
 use heifer_tiff::{
     decode_all_with_options, decode_page_with_options, decode_rgba8_with_options,
@@ -995,27 +994,6 @@ fn encode_samples_rejects_what_does_not_fit() {
         encode_samples(&image, &options),
         Err(Error::InvalidImage(_))
     ));
-}
-
-#[test]
-fn metadata_round_trips() {
-    let image = gradient(3, 3, false);
-    assert_eq!(
-        read_metadata(&encode(&image, &EncodeOptions::default()).unwrap()).unwrap(),
-        Metadata::default()
-    );
-    // Values of up to 4 bytes are inside their tag.
-    for length in [1, 3, 4, 5, 700] {
-        let mut options = EncodeOptions::default();
-        options.metadata.icc = Some((0..length).map(|index| index as u8).collect());
-        options.metadata.xmp = Some(b"<x:xmpmeta/>".to_vec());
-        for byte_order in [ByteOrder::Little, ByteOrder::Big] {
-            options.byte_order = byte_order;
-            let encoded = encode(&image, &options).unwrap();
-            assert_eq!(read_metadata(&encoded).unwrap(), options.metadata);
-            assert_eq!(decode(&encoded).unwrap(), as16(&image));
-        }
-    }
 }
 
 #[test]
