@@ -60,7 +60,7 @@ pub(crate) const MAX_DEPTH: u32 = 4;
 const MAX_DERIVED_VISITS: u64 = 1 << 17;
 /// Derived images (`grid`, `iovl`, `iden`) may decode at most this multiple of `max_pixels`
 /// across their walk (overlay canvases and inputs count together).
-const DERIVED_PIXEL_MULTIPLIER: u64 = 3;
+pub(crate) const DERIVED_PIXEL_MULTIPLIER: u64 = 3;
 /// Coded bytes a derived image may always read, repeats included: small tiles can repeat often.
 const MIN_DERIVED_BYTES: u64 = 64 << 20;
 
@@ -189,7 +189,8 @@ pub enum FileTypeResult {
 /// `hevc`, `hevx`, with the `heic` feature) and AV1 images (`avif`, with the `avif` feature) are
 /// [`FileTypeResult::Supported`], and a generic `mif1`/`mif2`/`msf1` file is
 /// [`FileTypeResult::MayBe`] even when it holds HEVC. WebP files are
-/// [`FileTypeResult::Supported`] with the `webp` feature, and [`FileTypeResult::No`] without it.
+/// [`FileTypeResult::Supported`] with the `webp` feature, and [`FileTypeResult::No`] without it;
+/// the same for TIFF files and the `tiff` feature.
 ///
 /// ```
 /// # #[cfg(feature = "heic")]
@@ -214,6 +215,10 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
             Some(b"WEBP") => FileTypeResult::Supported,
             Some(_) => FileTypeResult::No,
         };
+    }
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(data) {
+        return FileTypeResult::Supported;
     }
     if &data[4..8] != b"ftyp" {
         return FileTypeResult::No;
@@ -248,6 +253,8 @@ pub enum FileKind {
     /// WebP file, still or animated (see [`ImageInfo::has_sequence`]). Only with the `webp`
     /// feature.
     WebP,
+    /// TIFF or BigTIFF file. Only with the `tiff` feature.
+    Tiff,
 }
 
 impl FileKind {
@@ -259,6 +266,7 @@ impl FileKind {
             Self::Sequence => "heics",
             Self::Avif => "avif",
             Self::WebP => "webp",
+            Self::Tiff => "tiff",
         }
     }
 
@@ -270,6 +278,7 @@ impl FileKind {
             Self::Sequence => "image/heic-sequence",
             Self::Avif => "image/avif",
             Self::WebP => "image/webp",
+            Self::Tiff => "image/tiff",
         }
     }
 }
@@ -288,13 +297,13 @@ pub struct ImageInfo {
     /// Whether the image carries an alpha channel or transparency.
     pub has_alpha: bool,
     /// Container kind ([`FileKind::Heic`], [`FileKind::Heif`], [`FileKind::Sequence`],
-    /// [`FileKind::Avif`] or [`FileKind::WebP`]).
+    /// [`FileKind::Avif`], [`FileKind::WebP`] or [`FileKind::Tiff`]).
     pub kind: FileKind,
-    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`), or `WEBP`.
+    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`), `WEBP` or `TIFF`.
     pub major_brand: FourCC,
     /// Primary item type (e.g. `hvc1`, `grid`, `iovl`, `unci`), or sequence sample coding
     /// (`hvc1` / `hev1`) when the file has no still image. For WebP, `VP8 ` (lossy) or `VP8L`
-    /// (lossless), the coding of the first frame.
+    /// (lossless), the coding of the first frame. For TIFF, `TIFF`.
     pub item_type: FourCC,
     /// Whether the file has a still primary image item (`pitm` in `meta`).
     pub has_primary_image: bool,
@@ -318,10 +327,14 @@ pub(crate) fn classify_file_kind(major_brand: FourCC, has_sequence: bool) -> Fil
 /// pixel data (supports still images and sequence-only `.heics` / MP4 files).
 pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return webp::read_info(bytes);
     }
-    webp::refuse(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return tiff::read_info(bytes);
+    }
+    format::refuse(bytes)?;
     match HeifFile::parse(bytes) {
         Ok(file) => {
             let mut info = item_info(&file, file.primary_id)?;
@@ -344,7 +357,7 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
 /// Like [`read_info`], requiring a still primary image item (skipping sequence track lookup).
 #[cfg(feature = "image")]
 pub(crate) fn read_still_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     item_info(&file, file.primary_id)
 }
 
@@ -822,7 +835,7 @@ impl OutputColor<'_> {
     pub(crate) const SRGB: Self = Self::Space(icc::TargetColorSpace::Srgb);
 }
 
-/// Decodes the primary image of a HEIF file, or a WebP file.
+/// Decodes the primary image of a HEIF file, a WebP file, or the first page of a TIFF file.
 fn decode_primary<S: Sample>(
     bytes: &[u8],
     options: &Options,
@@ -833,10 +846,14 @@ fn decode_primary<S: Sample>(
         c.check()?;
     }
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return webp::decode(bytes, options, color);
     }
-    let file = webp::heif(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return tiff::decode(bytes, options, color);
+    }
+    let file = format::heif(bytes)?;
     decode_item_to(&file, file.primary_id, options, control, color)
 }
 
@@ -1055,7 +1072,7 @@ pub fn decode_region_with_options(
     region: Region,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, None)
 }
 
@@ -1067,7 +1084,7 @@ pub fn decode_region_with_control(
     control: &DecodeControl,
 ) -> Result<Image, Error> {
     control.check()?;
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, Some(control))
 }
 
@@ -1077,7 +1094,7 @@ pub fn decode_region_rgba8(
     region: Region,
     options: &Options,
 ) -> Result<Image<u8>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, None)
 }
 
@@ -1089,7 +1106,7 @@ pub fn decode_region_rgba8_with_control(
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
     control.check()?;
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_region_item(&file, file.primary_id, region, options, Some(control))
 }
 
@@ -1104,7 +1121,7 @@ pub fn decode_region_srgb_with_options(
     region: Region,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
 }
 
@@ -1114,7 +1131,7 @@ pub fn decode_region_srgb_rgba8(
     region: Region,
     options: &Options,
 ) -> Result<Image<u8>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, None)
 }
 
@@ -1126,7 +1143,7 @@ pub fn decode_region_srgb_rgba8_with_control(
     control: &DecodeControl,
 ) -> Result<Image<u8>, Error> {
     control.check()?;
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_srgb_item_controlled(&file, file.primary_id, Some(region), options, Some(control))
 }
 
@@ -1200,7 +1217,7 @@ impl AuxiliaryImage {
 /// The primary image itself is not listed, and neither are thumbnails or grid tiles. Use
 /// [`decode_auxiliary`] to decode one of them.
 pub fn auxiliary_images(bytes: &[u8]) -> Result<Vec<AuxiliaryImage>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     item_auxiliary_images(&file, file.primary_id)
 }
 
@@ -1279,7 +1296,7 @@ pub fn decode_auxiliary_with_options(
     id: ItemId,
     options: &Options,
 ) -> Result<Image, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     decode_item_with(&file, id, 0, options)
 }
 
@@ -1298,7 +1315,7 @@ pub fn decode_auxiliary_urn_with_options(
     urn: &str,
     options: &Options,
 ) -> Result<Option<Image>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     let Some(aux) = item_auxiliary_images(&file, file.primary_id)?
         .into_iter()
         .find(|aux| aux.urn == urn)
@@ -1314,10 +1331,14 @@ fn decode_all_images<S: Sample>(
     color: OutputColor<'_>,
 ) -> Result<Vec<Image<S>>, Error> {
     #[cfg(feature = "webp")]
-    if webp::is_webp(bytes) {
+    if format::is_webp(bytes) {
         return Ok(vec![webp::decode(bytes, options, color)?]);
     }
-    let file = &webp::heif(bytes)?;
+    #[cfg(feature = "tiff")]
+    if format::is_tiff(bytes) {
+        return tiff::decode_all(bytes, options, color);
+    }
+    let file = &format::heif(bytes)?;
     // All images are held at once, and many small ones can each take a large decode.
     let max_pixels = options.max_pixels_for::<S>();
     let limit = max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER);
@@ -1587,7 +1608,7 @@ pub fn decode_thumbnail_with_options(
     bytes: &[u8],
     options: &Options,
 ) -> Result<Option<Image>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     match smallest_thumbnail_id(&file) {
         Some(id) => Ok(Some(decode_item_with(&file, id, 0, options)?)),
         None => Ok(None),
@@ -1600,7 +1621,7 @@ pub fn decode_thumbnail_srgb_rgba8(
     bytes: &[u8],
     options: &Options,
 ) -> Result<Option<Image<u8>>, Error> {
-    let file = webp::heif(bytes)?;
+    let file = format::heif(bytes)?;
     match smallest_thumbnail_id(&file) {
         Some(id) => Ok(Some(decode_srgb_item(&file, id, options)?)),
         None => Ok(None),
