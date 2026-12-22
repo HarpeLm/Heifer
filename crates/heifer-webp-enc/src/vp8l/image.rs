@@ -41,9 +41,9 @@ pub(super) struct Parsed {
 
 /// Parses an image and groups its tiles.
 pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -> Parsed {
-    let chains = (coding.search.long_depth > 0).then(|| Chains::new(px));
+    let mut chains = (coding.search.long_depth > 0).then(|| Chains::new(px, coding.passes > 0));
     let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min, coding.diagonals);
-    let (bits, hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
+    let (bits, mut hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
     let layout = Layout { cache_bits: bits };
     // Looks at all the tile sizes, or starts from the groups of the last parse.
     let group = |tokens: &[Token], from: Option<&Groups>| {
@@ -59,23 +59,29 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         Some(groups) if coding.fresh == 0 => regroup(px, width, &tokens, layout, groups),
         _ => group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout)),
     };
-    if let Some(chains) = &chains {
-        let mut before = f32::MAX;
-        for pass in 0..coding.passes {
-            let old = &clustering.groups;
-            let new = lz77::optimal(px, width, &hits, chains, old, coding.search, workers);
-            let from = (pass >= coding.fresh).then_some(old);
-            let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
-            let bits = groups.bits + extra_bits(&new) as f32;
-            if bits < before {
-                (tokens, clustering) = (new, groups);
-            }
-            // Later passes gain less.
-            if bits > before * (1.0 - MIN_GAIN) {
-                break;
-            }
-            before = bits;
+    let mut before = f32::MAX;
+    for pass in 0..coding.passes {
+        let Some(links) = &chains else { break };
+        if pass == 0 {
+            // Always replaced.
+            tokens = Vec::new();
         }
+        let old = &clustering.groups;
+        let new = lz77::optimal(px, width, &hits, links, old, coding.search, workers);
+        if pass + 1 == coding.passes {
+            (chains, hits) = (None, Vec::new());
+        }
+        let from = (pass >= coding.fresh).then_some(old);
+        let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
+        let bits = groups.bits + extra_bits(&new) as f32;
+        if bits < before {
+            (tokens, clustering) = (new, groups);
+        }
+        // Later passes gain less.
+        if bits > before * (1.0 - MIN_GAIN) {
+            break;
+        }
+        before = bits;
     }
     let Clustering { groups, counts, .. } = clustering;
     Parsed {
