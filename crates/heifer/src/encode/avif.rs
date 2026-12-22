@@ -24,7 +24,7 @@ impl EncodeOptions {
 
     fn av1_speed(&self) -> SpeedPreset {
         match self.speed {
-            EncodeSpeed::Fast => SpeedPreset::Fast,
+            EncodeSpeed::Fast | EncodeSpeed::Fastest => SpeedPreset::Fast,
             EncodeSpeed::Medium => SpeedPreset::Medium,
             EncodeSpeed::Thorough => SpeedPreset::Thorough,
             EncodeSpeed::Slow => SpeedPreset::Slow,
