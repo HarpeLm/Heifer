@@ -186,8 +186,9 @@ friction rather than adding another large codec subsystem:
 
 - `heifer-av1-dec` matches dav1d's output. Against dav1d 1.5.5 with its NEON assembly on an Apple M5
   (December 2026, [measurements](AVIF_DECODE_PERF_EXPERIMENTS.md)), geometric means:
-  - stills take 9% more time on one thread, and 9 to 10% less on four and ten threads, over 14
-    pictures that now include 10-bit, film grain and loop restoration, the furthest from dav1d
+  - stills take 5% more time on one thread, and 6 to 8% less on four and ten threads, over 24
+    pictures: 8 and 10 bits, 4:4:4, film grain, lossless. Without loop restoration they are 3%
+    behind on one thread; with it, 10%
     ([#44](https://github.com/HarpeLm/Heifer/issues/44), [#45](https://github.com/HarpeLm/Heifer/issues/45));
   - sequences take 1.5 times as long on one thread and 2.1 times on ten. dav1d decodes several
     frames at once, which needs a decoder that is given frames ahead, so an addition to the API.
