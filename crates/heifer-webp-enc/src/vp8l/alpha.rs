@@ -22,7 +22,8 @@ pub fn encode_alpha(
 ) -> Result<Vec<u8>, Error> {
     check_alpha(width, height, alpha)?;
     let workers = threads::effective(threads);
-    Ok(encode_plane(width as usize, alpha, speed, true, workers))
+    let slow = matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow);
+    Ok(encode_plane(width as usize, alpha, speed, slow, workers))
 }
 
 /// Checks the size of an alpha plane.
@@ -39,8 +40,12 @@ fn green(alpha: &[u8]) -> Vec<u32> {
     alpha.iter().map(pixel).collect()
 }
 
-/// [`encode_alpha`] of a plane of the right size. `predict` is whether the slower presets may
-/// predict the values: little use after a filter, which does.
+/// Values that share a pixel with a palette. With more of them, it only takes bits: codes know which
+/// values there are.
+const PACKED: usize = 16;
+
+/// [`encode_alpha`] of a plane of the right size. `predict` is whether to also try to predict the
+/// values: little use after a filter, which does.
 pub(crate) fn encode_plane(
     width: usize,
     plane: &[u8],
@@ -52,13 +57,15 @@ pub(crate) fn encode_plane(
     let mut seen = [false; 256];
     plane.iter().for_each(|&v| seen[usize::from(v)] = true);
     let values: Vec<u8> = (0..=255).filter(|&v| seen[usize::from(v)]).collect();
+    let packed = values.len() <= PACKED;
     let colours = transform::palette(&green(&values));
     let slow = matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow);
     // Whether there is a palette, then a predictor.
-    let kinds: &[(bool, bool)] = if slow && predict {
-        &[(true, false), (true, true), (false, true)]
-    } else {
-        &[(true, false)]
+    let kinds: &[(bool, bool)] = match (packed, predict) {
+        (true, true) => &[(true, false), (true, true), (false, true)],
+        (true, false) => &[(true, false)],
+        (false, true) => &[(false, false), (false, true)],
+        (false, false) => &[(false, false)],
     };
     let families: Vec<Family> = kinds
         .iter()
