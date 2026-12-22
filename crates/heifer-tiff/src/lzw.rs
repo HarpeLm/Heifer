@@ -12,6 +12,17 @@ const MAX: usize = 4096;
 /// Every string of the table is the previous string plus one byte, so it already lies in the
 /// output: the table only stores where, and a code is one copy.
 pub(crate) fn decode(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    // The first code clears the table: this is how it starts if the bits are in the other order.
+    if matches!(input, [0, second, ..] if second & 1 == 1) {
+        decode_codes::<true>(input, out)
+    } else {
+        decode_codes::<false>(input, out)
+    }
+}
+
+/// With `OLD`, the codes are LSB-first and widen when they must, not one code early: files from
+/// before TIFF 6.0 are like that.
+fn decode_codes<const OLD: bool>(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
     // Start in the output (low 48 bits) and length (high 16 bits) of the string of each code.
     let mut table = [0u64; MAX];
     let mut next = FIRST;
@@ -24,7 +35,14 @@ pub(crate) fn decode(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
 
     while at < out.len() {
         if bits < width {
-            if let Some(bytes) = input
+            if OLD {
+                while bits < width {
+                    let byte = *input.get(position).ok_or(Error::Decompression)?;
+                    buffer |= u64::from(byte) << bits;
+                    position += 1;
+                    bits += 8;
+                }
+            } else if let Some(bytes) = input
                 .get(position..)
                 .and_then(|rest| rest.first_chunk::<4>())
             {
@@ -41,7 +59,13 @@ pub(crate) fn decode(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
             }
         }
         bits -= width;
-        let code = (buffer >> bits) as usize & ((1 << width) - 1);
+        let code = if OLD {
+            let code = buffer as usize & ((1 << width) - 1);
+            buffer >>= width;
+            code
+        } else {
+            (buffer >> bits) as usize & ((1 << width) - 1)
+        };
 
         let start = at;
         if code < 256 {
@@ -72,7 +96,7 @@ pub(crate) fn decode(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
             if next < MAX {
                 table[next] = from as u64 | ((length as u64 + 1) << 48);
                 next += 1;
-                if next == (1 << width) - 1 && width < 12 {
+                if next == (1 << width) - usize::from(!OLD) && width < 12 {
                     width += 1;
                 }
             }
@@ -192,6 +216,33 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_codes_are_reversed_and_widen_late() {
+        // Bytes as they are: each one still defines a code, so the width grows.
+        let bytes: Vec<u8> = (0..3000).map(|i| (i * i / 7) as u8).collect();
+        let mut codes = vec![(CLEAR, 9)];
+        for (index, &byte) in bytes.iter().enumerate() {
+            let defined = FIRST + index.saturating_sub(1);
+            codes.push((byte.into(), (defined.ilog2() + 1).max(9)));
+        }
+        // Padding.
+        codes.push((0, 16));
+        let mut packed = Vec::new();
+        let (mut buffer, mut bits) = (0u32, 0);
+        for (code, width) in codes {
+            buffer |= (code as u32) << bits;
+            bits += width;
+            while bits >= 8 {
+                packed.push(buffer as u8);
+                buffer >>= 8;
+                bits -= 8;
+            }
+        }
+        let mut out = vec![0; bytes.len()];
+        decode(&packed, &mut out).unwrap();
+        assert_eq!(out, bytes);
+    }
 
     #[test]
     fn round_trips_every_width_and_reset() {
