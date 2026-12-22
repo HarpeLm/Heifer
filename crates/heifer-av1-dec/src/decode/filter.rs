@@ -1851,21 +1851,10 @@ fn vertical_groups<const H: usize, const L: usize, const C: usize, S: Sample>(
             });
             v.copy_from_slice(&transpose_square(lines));
         } else if size_of::<S>() == 2 {
-            // The low and the high bytes apart, through the transpose of 8-bit samples: on lines
-            // of 16-bit samples, which take two vectors, compilers do its steps sample by sample.
-            let mut low = [[0u8; LINES]; LINES];
-            let mut high = [[0u8; LINES]; LINES];
-            for ((low, high), row) in low.iter_mut().zip(&mut high).zip(&rows) {
-                let row: &[S; 8] = row[left..].first_chunk().expect("8 samples");
-                *low = std::array::from_fn(|i| row[i % 8].to_u16() as u8);
-                *high = std::array::from_fn(|i| (row[i % 8].to_u16() >> 8) as u8);
-            }
-            let (low, high) = (transpose(&low), transpose(&high));
-            for (v, (low, high)) in v.iter_mut().zip(low.iter().zip(&high)) {
-                *v = std::array::from_fn(|k| {
-                    S::from_u16(u16::from(low[k]) | u16::from(high[k]) << 8)
-                });
-            }
+            // Lines of 16-bit samples take two vectors: compilers do the steps of [`transpose`] on
+            // them sample by sample. The loads here have the size of the stores before.
+            let lines = std::array::from_fn(|k| *rows[k][left..].first_chunk().expect("8 samples"));
+            transpose_wide(&lines, v.first_chunk_mut().expect("C == 8"));
         } else {
             let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
                 let row = &rows[k][left..left + 8];
@@ -2436,6 +2425,11 @@ fn transpose<S: Sample>(rows: &[Lines<S>; LINES]) -> [Lines<S>; 8] {
 /// the row and column indices, in either direction.
 #[inline(always)]
 fn transpose_square<S: Sample>(mut lines: [Lines<S>; LINES]) -> [Lines<S>; LINES] {
+    if size_of::<S>() == 2 {
+        let mut columns = [[S::ZERO; LINES]; LINES];
+        transpose_square_wide(&lines, &mut columns);
+        return columns;
+    }
     for _ in 0..4 {
         let mut next = lines;
         for i in 0..8 {
@@ -2455,6 +2449,22 @@ fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut 
             to[N * k + j] = from[LEN / N * j + k];
         }
     }
+}
+
+/// [`transpose`] for samples of 16 bits, through memory.
+#[inline(never)]
+fn transpose_wide<S: Sample>(rows: &[[S; 8]; LINES], columns: &mut [Lines<S>; 8]) {
+    let mut half = [S::ZERO; 8 * LINES];
+    interleave::<4, 128, S>(rows.as_flattened(), &mut half);
+    interleave::<4, 128, S>(&half, columns.as_flattened_mut());
+}
+
+/// [`transpose_square`] for samples of 16 bits, through memory.
+#[inline(never)]
+fn transpose_square_wide<S: Sample>(rows: &[Lines<S>; LINES], columns: &mut [Lines<S>; LINES]) {
+    let mut half = [S::ZERO; LINES * LINES];
+    interleave::<4, 256, S>(rows.as_flattened(), &mut half);
+    interleave::<4, 256, S>(&half, columns.as_flattened_mut());
 }
 
 /// The reverse of [`transpose`], through memory. Like the function below, it is not inlined:
