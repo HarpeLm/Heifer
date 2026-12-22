@@ -477,6 +477,65 @@ fn distance_cost(costs: &[u16], layout: Layout, code: u32) -> u32 {
     u32::from(costs[layout.distance() + symbol]) + extra * 256
 }
 
+/// Which pixels of a block are the same as those at the nearby distances: a bit for each distance.
+/// Whole blocks take much less time than a pixel after the other.
+struct Same<'a> {
+    distances: &'a [usize],
+    start: usize,
+    masks: Vec<[u8; SAME_BLOCK]>,
+}
+
+const SAME_BLOCK: usize = 256;
+
+impl<'a> Same<'a> {
+    fn new(near: &'a Near, count: usize) -> Self {
+        Self {
+            distances: &near.distances[..count],
+            start: usize::MAX,
+            masks: vec![[0; SAME_BLOCK]; count.div_ceil(8)],
+        }
+    }
+
+    /// Moves the lengths of the matches from pixel `i + 1` to pixel `i`, and returns the longest.
+    /// Pixels are asked for backwards, down to `base`.
+    #[inline]
+    fn extend(&mut self, px: &[u32], base: usize, i: usize, runs: &mut [[u16; 8]]) -> u16 {
+        if i < self.start {
+            self.compare(px, (i + 1).saturating_sub(SAME_BLOCK).max(base), i + 1);
+        }
+        let mut longest = 0;
+        for (runs, masks) in runs.iter_mut().zip(&self.masks) {
+            let mask = masks[i - self.start];
+            if mask == 0 {
+                *runs = [0; 8];
+                continue;
+            }
+            for (bit, run) in runs.iter_mut().enumerate() {
+                let longer = (*run + 1).min(MAX_LENGTH as u16);
+                *run = if mask & (1 << bit) != 0 { longer } else { 0 };
+                longest = longest.max(*run);
+            }
+        }
+        longest
+    }
+
+    fn compare(&mut self, px: &[u32], start: usize, end: usize) {
+        self.start = start;
+        for (masks, distances) in self.masks.iter_mut().zip(self.distances.chunks(8)) {
+            masks.fill(0);
+            for (bit, &d) in distances.iter().enumerate() {
+                let first = start.max(d);
+                if first < end {
+                    let pairs = px[first..end].iter().zip(&px[first - d..end - d]);
+                    for (mask, (a, b)) in masks[first - start..].iter_mut().zip(pairs) {
+                        *mask |= u8::from(a == b) << bit;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "one caller")]
 fn parse_band(
     px: &[u32],
@@ -496,8 +555,8 @@ fn parse_band(
     let mut to_go = vec![0u32; n + 1];
     let mut choice = vec![Token::LITERAL; n];
     // Length of the match at each nearby distance, one pixel further on.
-    let mut runs = [0u16; NEAR_CODES];
-    let classes = prices[0].len();
+    let mut runs = [[0u16; 8]; NEAR_CODES / 8];
+    let mut same = Same::new(near, search.near);
     let mut far = (0usize, 0usize);
     let layout = groups.layout;
     let (mut x, mut y) = (range.end % width, range.end / width);
@@ -514,29 +573,15 @@ fn parse_band(
         let at = i - base;
         let after = to_go[at + 1];
 
-        // Nearby copies: the longest for each distance symbol.
-        let mut tops = [0u16; NEAR_ENDS.len()];
-        let mut longest = 0;
-        let mut first = 0;
-        for (top, &end) in tops[..classes].iter_mut().zip(&NEAR_ENDS) {
-            for (run, &d) in runs[first..end].iter_mut().zip(&near.distances[first..end]) {
-                let same = px.get(i.wrapping_sub(d)) == Some(&p);
-                *run = if same {
-                    (*run + 1).min(MAX_LENGTH as u16)
-                } else {
-                    0
-                };
-                *top = (*top).max(*run);
-            }
-            longest = longest.max(*top);
-            first = end;
-        }
+        // Nearby copies.
+        let longest = usize::from(same.extend(px, base, i, &mut runs));
         // Inside a long nearby copy, one pixel more of it is hard to beat.
         let next = choice.get(at + 1).copied().unwrap_or(Token::LITERAL);
         let mut more = (next.length() + 1).min(MAX_LENGTH);
         if more > 4 * search.nice
-            && usize::from(longest) <= more
+            && longest <= more
             && runs
+                .as_flattened()
                 .get((next.code() as usize).wrapping_sub(1))
                 .is_some_and(|&run| usize::from(run) == more)
         {
@@ -562,7 +607,8 @@ fn parse_band(
                 more = (more + 1).min(MAX_LENGTH);
             }
             let passed = last - i;
-            for (run, &d) in runs[..first].iter_mut().zip(&near.distances) {
+            let runs = runs.as_flattened_mut()[..search.near].iter_mut();
+            for (run, &d) in runs.zip(&near.distances) {
                 if passed > 0 {
                     let same = if d <= i {
                         common(px, i - d, i, passed)
@@ -614,15 +660,17 @@ fn parse_band(
                 }
             }
         };
-        let longest = usize::from(longest);
         let mut done = 0;
         if longest > 0 {
+            let runs = runs.as_flattened();
             for &(class, price) in &prices[group] {
-                let length = usize::from(tops[class]);
+                // The longest for each distance symbol.
+                let first = if class == 0 { 0 } else { NEAR_ENDS[class - 1] };
+                let runs = &runs[first..NEAR_ENDS[class]];
+                let length = usize::from(runs.iter().copied().max().unwrap_or(0));
                 if length > done {
                     let is_it = |&run: &u16| usize::from(run) == length;
-                    let first = if class == 0 { 0 } else { NEAR_ENDS[class - 1] };
-                    let code = first + runs[first..].iter().position(is_it).unwrap_or(0) + 1;
+                    let code = first + runs.iter().position(is_it).unwrap_or(0) + 1;
                     consider(code as u32, price, length, done);
                     done = length;
                     if done == longest {
