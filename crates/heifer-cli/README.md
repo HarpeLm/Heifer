@@ -35,8 +35,8 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
   differ by at most 3 (1 at level 80, 7 at 40).
 - `.tif` output is lossless, on 8 or 16 bits per sample, compressed with LZW. Of a `.tif` input with
   several pages, the first one is converted; floating-point samples become 16-bit ones.
-- `--speed fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
-  `.heics` output (`thorough` codes HEIC like `medium`).
+- `--speed fastest|fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
+  `.heics` output (`thorough` codes HEIC like `medium`, `fastest` is for HEIC images).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
   structure and timing (with `--b-frames >= 3` enabling hierarchical B-frames).
 
