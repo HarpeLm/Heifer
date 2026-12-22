@@ -49,6 +49,7 @@ pub trait Sample:
     + Shr<u32, Output = Self>
     + Send
     + Sync
+    + crate::motion::Lanes
     + 'static
 {
     const ZERO: Self;
@@ -63,6 +64,8 @@ pub trait Sample:
     fn saturating_sub(self, other: Self) -> Self;
     fn abs_diff(self, other: Self) -> Self;
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes;
+    /// The planes, if their samples have this type.
+    fn planes(planes: &crate::decode::SamplePlanes) -> Option<&[Vec<Self>]>;
 }
 
 impl Sample for u8 {
@@ -111,6 +114,13 @@ impl Sample for u8 {
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
         crate::decode::SamplePlanes::U8(planes)
     }
+    #[inline(always)]
+    fn planes(planes: &crate::decode::SamplePlanes) -> Option<&[Vec<Self>]> {
+        match planes {
+            crate::decode::SamplePlanes::U8(planes) => Some(planes),
+            _ => None,
+        }
+    }
 }
 
 impl Sample for u16 {
@@ -158,6 +168,13 @@ impl Sample for u16 {
     #[inline(always)]
     fn into_sample_planes(planes: Vec<Vec<Self>>) -> crate::decode::SamplePlanes {
         crate::decode::SamplePlanes::U16(planes)
+    }
+    #[inline(always)]
+    fn planes(planes: &crate::decode::SamplePlanes) -> Option<&[Vec<Self>]> {
+        match planes {
+            crate::decode::SamplePlanes::U16(planes) => Some(planes),
+            _ => None,
+        }
     }
 }
 
