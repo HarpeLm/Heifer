@@ -26,7 +26,7 @@ mod mc;
 mod paint;
 
 use inter::{MvStack, NONE};
-use paint::{Batch, Cfl, Op, Painter, Queue, Residual};
+use paint::{Cfl, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1733,6 +1733,9 @@ const QUEUED: usize = 64;
 /// Rows of superblocks below which a thread to paint them costs more than it saves.
 const MIN_ROWS_SPLIT: usize = 2;
 
+/// Luma samples of an inter frame for which one more thread is worth starting.
+const INTER_AREA: usize = 1 << 17;
+
 /// Takes one of the `spare` threads, if there is one.
 fn take_spare(spare: &AtomicUsize) -> bool {
     let mut count = spare.load(Ordering::Relaxed);
@@ -1996,7 +1999,19 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     /// `decode_tile()`; returns the tile's final CDFs and the painter, for the next tile. A thread
     /// among the `spare` ones, once there is one, makes the changes to the samples.
     fn decode(mut self, spare: &AtomicUsize) -> Result<(Box<Cdfs>, Painter<S>), Error> {
-        // Inter blocks and block copies are predicted as they are read.
+        if !self.f.fh.is_intra() {
+            let area = 16 * (self.row_end - self.row_start) * (self.col_end - self.col_start);
+            let workers = (0..area / INTER_AREA)
+                .take_while(|_| take_spare(spare))
+                .count();
+            if workers > 0 {
+                self.decode_inter(workers)?;
+                spare.fetch_add(workers, Ordering::Relaxed);
+                self.sd.finish()?;
+                return Ok((self.cdf, self.paint));
+            }
+        }
+        // Block copies are predicted as they are read.
         let splits = self.f.fh.is_intra() && !self.f.fh.allow_intrabc;
         let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
         std::thread::scope(|scope| {
@@ -2008,9 +2023,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     let (to, from) = std::sync::mpsc::sync_channel(QUEUED);
                     let (send_back, back) = std::sync::mpsc::channel();
                     self.queue = Some(Queue {
-                        batch: Batch::default(),
-                        to,
-                        back,
+                        painter: Some((to, back)),
+                        ..Queue::default()
                     });
                     let planes = std::mem::take(&mut self.f.planes);
                     let painter = Painter::new(self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
@@ -2032,6 +2046,54 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         })?;
         self.sd.finish()?;
         Ok((self.cdf, self.paint))
+    }
+
+    /// Reads the blocks of an inter frame while `workers` threads make the predictions of the rows
+    /// of superblocks already read, which need the reference frames alone. The other changes
+    /// depend on the samples around them: they are made in order, at the end.
+    fn decode_inter(&mut self, workers: usize) -> Result<(), Error> {
+        let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
+        let rows = (self.row_start..self.row_end).step_by(sb4);
+        let mut planes = std::mem::take(&mut self.f.planes);
+        let (x0, y0): (Vec<_>, Vec<_>) = planes.iter().map(|p| (p.x0, p.y0)).unzip();
+        let starts: Vec<usize> = rows.clone().map(|r| 4 * r - y0[0]).collect();
+        let mut bands = self.f.bands(&mut planes, &starts);
+        for (band, y0) in bands.iter_mut().flat_map(|bands| bands.iter_mut().zip(&y0)) {
+            band.first += y0;
+        }
+        self.queue = Some(Queue::default());
+        let refs = self.f.refs.clone();
+        let (bit_depth, sub) = (self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
+        let (to, from) = std::sync::mpsc::channel::<(Vec<filter::Band<'_, S>>, Vec<mc::Move>)>();
+        let from = Mutex::new(from);
+        let next = || from.lock().unwrap_or_else(PoisonError::into_inner).recv();
+        let work = |mover: &mut mc::Mover<S>| {
+            while let Ok((mut bands, moves)) = next() {
+                mover.moves(&mut bands, &x0, &refs, &moves);
+            }
+        };
+        std::thread::scope(|scope| {
+            // Dropped at the end of the rows, or on an error: the threads stop.
+            let to = to;
+            for _ in 0..workers {
+                scope.spawn(|| work(&mut mc::Mover::new(bit_depth, sub)));
+            }
+            for (r, bands) in rows.zip(bands) {
+                self.decode_row(r, sb4)?;
+                if let Some(queue) = &mut self.queue {
+                    let _ = to.send((bands, std::mem::take(&mut queue.moves)));
+                }
+            }
+            drop(to);
+            work(&mut self.paint.inter);
+            Ok(())
+        })?;
+        drop(from);
+        if let Some(queue) = self.queue.take() {
+            self.paint.batch(&mut planes, &self.f.refs, &queue.batch);
+        }
+        self.f.planes = planes;
+        Ok(())
     }
 
     /// Decodes the row of superblocks that starts at `r`.
