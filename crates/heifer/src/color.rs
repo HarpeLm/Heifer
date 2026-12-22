@@ -266,7 +266,7 @@ pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
 
 /// Converts the rows of the image from `first_row` on into `out_rows`.
 #[allow(clippy::too_many_arguments)]
-fn view_to_rgba_rows<'o, S: Sample + 'o>(
+pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
     transfer: Option<u16>,
