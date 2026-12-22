@@ -2,6 +2,7 @@
 //!
 //! heifer-benchmarks decode <file.heic> <threads> <out_dir> [decoder,...]   (with RAYON_NUM_THREADS=<threads>)
 //! heifer-benchmarks encode <image.png> <out_dir>
+//! heifer-benchmarks webp-encode <image.png> <out_dir> <lossy|lossless>
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
@@ -24,6 +25,9 @@ fn median(v: &[f64]) -> f64 {
 fn best(v: &[f64]) -> f64 {
     v.iter().fold(f64::MAX, |m, &x| m.min(x))
 }
+
+/// Decoders of other formats than HEIC: selected by name from run.py, never in the default run.
+const NOT_HEIC: [&str; 3] = ["imgalifier-avif", "heifer-webp", "heifer-webp-animation"];
 
 fn decoders(threads: usize) -> Vec<(&'static str, Decoder)> {
     let zune = |hw: bool| -> Decoder {
@@ -121,7 +125,6 @@ fn decoders(threads: usize) -> Vec<(&'static str, Decoder)> {
                 Ok((img.width, img.height, img.data))
             }),
         ),
-        // AVIF only: selected by name from run.py, never in the default HEIC run.
         (
             "imgalifier-avif",
             Box::new(move |data: &[u8]| {
@@ -136,6 +139,30 @@ fn decoders(threads: usize) -> Vec<(&'static str, Decoder)> {
                     .and_then(|d| d.decode_primary())
                     .map_err(|e| e.to_string())?;
                 Ok((img.width, img.height, img.data))
+            }),
+        ),
+        (
+            "heifer-webp",
+            Box::new(move |data: &[u8]| {
+                let img = heifer_webp_dec::decode_with_threads(data, 1 << 30, threads)
+                    .map_err(|e| e.to_string())?;
+                Ok((img.width, img.height, img.rgba))
+            }),
+        ),
+        // Every frame, composed: gives the last one.
+        (
+            "heifer-webp-animation",
+            Box::new(move |data: &[u8]| {
+                let file =
+                    heifer_webp_dec::container::WebpFile::parse(data).map_err(|e| e.to_string())?;
+                let control = heifer::DecodeControl::new();
+                let frames = heifer_webp_dec::animation::frames(&file, 1 << 30, threads, &control)
+                    .map_err(|e| e.to_string())?;
+                let mut last = Vec::new();
+                for frame in frames {
+                    last = frame.map_err(|e| e.to_string())?.rgba;
+                }
+                Ok((file.width, file.height, last))
             }),
         ),
     ]
@@ -154,7 +181,7 @@ fn main() {
             for (name, dec) in decoders(threads) {
                 let wanted = match &only {
                     Some(names) => names.contains(&name),
-                    None => name != "imgalifier-avif",
+                    None => !NOT_HEIC.contains(&name),
                 };
                 if !wanted {
                     continue;
@@ -251,6 +278,50 @@ fn main() {
                         Ok(Err(e)) => println!("{ename}\tqp{qp}\tERR {e:?}"),
                         Err(_) => println!("{ename}\tqp{qp}\tPANIC"),
                     }
+                }
+            }
+        }
+        "webp-encode" => {
+            use heifer_webp_enc::{Config, SpeedPreset, encode};
+            let img = image::open(&a[2]).unwrap().to_rgba8();
+            let (w, h) = img.dimensions();
+            let out = std::path::Path::new(&a[3]);
+            std::fs::create_dir_all(out).unwrap();
+            let lossless = a[4] == "lossless";
+            let qualities: &[u8] = if lossless {
+                &[100]
+            } else {
+                &[40, 60, 75, 85, 95]
+            };
+            for (speed_name, speed) in [
+                ("fast", SpeedPreset::Fast),
+                ("medium", SpeedPreset::Medium),
+                ("slow", SpeedPreset::Slow),
+            ] {
+                for &q in qualities {
+                    let config = Config::default()
+                        .with_lossless(lossless)
+                        .with_quality(f32::from(q))
+                        .with_speed(speed);
+                    // On every core, then on one.
+                    let mut file = Vec::new();
+                    let [all, one] = [0, 1].map(|threads| {
+                        let config = config.with_threads(threads);
+                        let mut times = [0.0; 3];
+                        for time in &mut times {
+                            let t = Instant::now();
+                            file = encode(w, h, img.as_raw(), &config).unwrap();
+                            *time = t.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        median(&times)
+                    });
+                    let p = out.join(format!("heifer-{speed_name}_q{q}.webp"));
+                    std::fs::write(&p, &file).unwrap();
+                    println!(
+                        "heifer-{speed_name}\t{q}\t{}\t{all:.1}\t{one:.1}\t{}",
+                        file.len(),
+                        p.display()
+                    );
                 }
             }
         }
@@ -442,6 +513,6 @@ fn main() {
                 median(&times)
             );
         }
-        _ => panic!("decode|encode|profile|ab|sequence|av1-yuv"),
+        _ => panic!("decode|encode|webp-encode|profile|ab|sequence|av1-yuv"),
     }
 }
