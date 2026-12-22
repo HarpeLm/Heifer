@@ -275,7 +275,7 @@ pub trait Sink {
 /// Packed CABAC context table for [`Parser`]: each context is kept as `(state << 1) | mps`
 /// so hot decoding paths avoid packing and unpacking [`crate::cabac::ContextModel`].
 #[derive(Debug, Clone, Copy)]
-struct PackedContexts {
+pub(crate) struct PackedContexts {
     models: [u8; ctx::COUNT],
     stat_coeff: [u8; 4],
 }
@@ -408,6 +408,36 @@ impl<'a> Picture<'a> {
         }
     }
 
+    /// Copies the state that the row of CTBs below reads from CTB `cx`: the depth of its last
+    /// coding units and its SAO parameters.
+    pub(crate) fn export_above(&self, cx: u32, depth: &mut [u8], sao: &mut SaoParams) {
+        let columns = self.above_columns(cx);
+        let row = (2 * self.sps.ctb_size() as usize / 4 - 1) * self.w4;
+        let row = row.min(self.ct_depth.len() - self.w4);
+        depth[columns.clone()].copy_from_slice(&self.ct_depth[row..][columns]);
+        *sao = self.sao[(self.layout.width + cx) as usize];
+    }
+
+    /// Puts what [`export_above`](Self::export_above) gave for CTB `cx` in the first row of CTBs.
+    pub(crate) fn import_above(&mut self, cx: u32, depth: &[u8], sao: &SaoParams) {
+        let columns = self.above_columns(cx);
+        let row = (self.sps.ctb_size() as usize / 4 - 1) * self.w4;
+        self.ct_depth[row..][columns.clone()].copy_from_slice(&depth[columns.clone()]);
+        self.slice_addr[row..][columns].fill(self.slice_addr_rs);
+        self.sao[cx as usize] = *sao;
+    }
+
+    fn above_columns(&self, cx: u32) -> std::ops::Range<usize> {
+        let size = self.sps.ctb_size() as usize / 4;
+        let start = cx as usize * size;
+        start..(start + size).min(self.w4)
+    }
+
+    /// Sets the address of the current slice, for [`decode_ctb_row`].
+    pub(crate) fn set_slice_address(&mut self, address: u32) {
+        self.slice_addr_rs = address;
+    }
+
     /// Whether all CTBs of the picture have been decoded.
     pub fn is_complete(&self) -> bool {
         self.decoded_ctbs == self.layout.width * self.layout.height
@@ -508,46 +538,7 @@ pub fn decode_slice_segment(
     if refs.is_some() && pic.motion.is_empty() {
         pic.motion.resize(pic.slice_addr.len(), Motion::NONE);
     }
-    let (sps, pps) = (pic.sps, pic.pps);
-    let init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
-    let mut p = Parser {
-        sps,
-        pps,
-        pic,
-        data,
-        pos: 0,
-        engine: ArithmeticDecoder::new(data)?,
-        ctx: PackedContexts::new_with_type(slice_qp_y, init_type),
-        slice_qp_y,
-        init_type,
-        qp_bd_offset: 6 * (i32::from(sps.bit_depth_luma) - 8),
-        is_cu_qp_delta_coded: false,
-        cu_qp_delta_val: 0,
-        is_cu_chroma_qp_offset_coded: false,
-        cu_qp_offset: (0, 0),
-        qp_y_pred: slice_qp_y,
-        last_qp_y: slice_qp_y,
-        first_qg_in_substream: true,
-        current_qg: None,
-        cu_transquant_bypass: false,
-        coeffs: vec![0; 32 * 32],
-        coeff_bounds: (0, 0, 0),
-        sao_luma: header.slice_sao_luma_flag,
-        sao_chroma: header.slice_sao_chroma_flag,
-        cu_chroma_qp_offset_enabled: header.cu_chroma_qp_offset_enabled_flag,
-        refs,
-        max_num_merge_cand: 5 - usize::from(header.five_minus_max_num_merge_cand),
-        num_ref_idx: [
-            usize::from(header.num_ref_idx_l0_active_minus1) + 1,
-            if header.slice_type == SliceType::B {
-                usize::from(header.num_ref_idx_l1_active_minus1) + 1
-            } else {
-                0
-            },
-        ],
-        mvd_l1_zero: header.mvd_l1_zero_flag,
-        explicit_rdpcm: None,
-    };
+    let mut p = Parser::new(pic, header, slice_qp_y, data, refs)?;
     if header.dependent_slice_segment_flag {
         // QP prediction continues across the segments of a slice (§8.6.1).
         p.first_qg_in_substream = false;
@@ -598,6 +589,97 @@ struct Parser<'p, 'a> {
     mvd_l1_zero: bool,
     /// Explicit RDPCM direction of the last `residual_coding`, if used.
     explicit_rdpcm: Option<bool>,
+}
+
+impl<'p, 'a> Parser<'p, 'a> {
+    fn new(
+        pic: &'p mut Picture<'a>,
+        header: &SliceHeader,
+        slice_qp_y: i32,
+        data: &'p [u8],
+        refs: Option<SliceRefs<'p>>,
+    ) -> Result<Self, Error> {
+        let (sps, pps) = (pic.sps, pic.pps);
+        let init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
+        Ok(Self {
+            sps,
+            pps,
+            pic,
+            data,
+            pos: 0,
+            engine: ArithmeticDecoder::new(data)?,
+            ctx: PackedContexts::new_with_type(slice_qp_y, init_type),
+            slice_qp_y,
+            init_type,
+            qp_bd_offset: 6 * (i32::from(sps.bit_depth_luma) - 8),
+            is_cu_qp_delta_coded: false,
+            cu_qp_delta_val: 0,
+            is_cu_chroma_qp_offset_coded: false,
+            cu_qp_offset: (0, 0),
+            qp_y_pred: slice_qp_y,
+            last_qp_y: slice_qp_y,
+            first_qg_in_substream: true,
+            current_qg: None,
+            cu_transquant_bypass: false,
+            coeffs: vec![0; 32 * 32],
+            coeff_bounds: (0, 0, 0),
+            sao_luma: header.slice_sao_luma_flag,
+            sao_chroma: header.slice_sao_chroma_flag,
+            cu_chroma_qp_offset_enabled: header.cu_chroma_qp_offset_enabled_flag,
+            refs,
+            max_num_merge_cand: 5 - usize::from(header.five_minus_max_num_merge_cand),
+            num_ref_idx: [
+                usize::from(header.num_ref_idx_l0_active_minus1) + 1,
+                if header.slice_type == SliceType::B {
+                    usize::from(header.num_ref_idx_l1_active_minus1) + 1
+                } else {
+                    0
+                },
+            ],
+            mvd_l1_zero: header.mvd_l1_zero_flag,
+            explicit_rdpcm: None,
+        })
+    }
+}
+
+/// Parses one row of CTBs of an I slice coded as a wavefront, from its own substream: the second
+/// row of `pic`, whose first row stands for the one above.
+///
+/// `before` is called ahead of every CTB, to bring what the parser and the sink need of the row
+/// above; for the first CTB it returns the contexts to start from, if not the initial ones.
+/// `after` is called once a CTB is decoded, with the contexts at that point.
+#[allow(clippy::too_many_arguments)] // As many as the parser needs, and the two calls.
+pub(crate) fn decode_ctb_row<K: Sink>(
+    pic: &mut Picture<'_>,
+    header: &SliceHeader,
+    slice_qp_y: i32,
+    data: &[u8],
+    last_row: bool,
+    sink: &mut K,
+    mut before: impl FnMut(u32, &mut Picture<'_>, &mut K) -> Result<Option<PackedContexts>, Error>,
+    mut after: impl FnMut(u32, &Picture<'_>, &K, &PackedContexts),
+) -> Result<(), Error> {
+    let mut p = Parser::new(pic, header, slice_qp_y, data, None)?;
+    let (width, size) = (p.pic.layout.width, p.sps.ctb_size());
+    for cx in 0..width {
+        if let Some(ctx) = before(cx, p.pic, sink)? {
+            p.ctx = ctx;
+        }
+        p.coding_tree_unit(cx * size, size, cx, 1, width + cx, sink)?;
+        let end_of_slice_segment = p.engine.decode_terminate() == 1;
+        if end_of_slice_segment != (last_row && cx + 1 == width) {
+            return Err(Error::Invalid("the slice does not end with the picture"));
+        }
+        after(cx, p.pic, sink, &p.ctx);
+    }
+    if !last_row && p.engine.decode_terminate() != 1 {
+        return Err(Error::Invalid("end_of_subset_one_bit must be 1"));
+    }
+    p.engine.check_overrun()?;
+    if !last_row && p.engine.aligned_position_after_terminate() != data.len() {
+        return Err(Error::Invalid("entry point outside its substream"));
+    }
+    Ok(())
 }
 
 /// Helpers to decode bins with a context index.
