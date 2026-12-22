@@ -114,7 +114,7 @@ fn icc_profile_replaces_nclx_on_every_item() {
         eprintln!("skipping: no system sRGB profile");
         return;
     };
-    let image = gradient(1100, 1100); // a grid of four tiles, plus a thumbnail
+    let image = gradient(4200, 1000); // a grid of four tiles, plus a thumbnail
     let metadata = Metadata::new().with_icc_profile(icc.clone());
     let bytes = heifer::encode_with_metadata(&image, &metadata, &EncodeOptions::default()).unwrap();
 
