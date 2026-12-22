@@ -7,6 +7,8 @@
 //! probable mode list and the coefficient scan order), coding tree depths (for contexts),
 //! and luma QPs (prediction of the QP from neighbours).
 
+use std::hint::select_unpredictable;
+
 use crate::Error;
 use crate::bitreader::BitReader;
 use crate::cabac::ArithmeticDecoder;
@@ -2054,75 +2056,52 @@ impl Parser<'_, '_> {
             if greater1_ctx_state == 0 {
                 ctx_set += 1;
             }
-            let mut greater1_mask = 0u8;
-            let mut greater1_count = 0u32;
             let g1_base =
                 ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + ctx_set * 4 + if luma { 0 } else { 16 };
             let n_g1 = n_sig.min(8);
-            // State machine for `greater1Ctx`: starts at 1, advances 1 -> 2 -> 3 -> 3 on zeros,
-            // and jumps permanently to 0 on the first `1`. Keeping each context in a register
-            // avoids the `[u8; 4]` stack array and never touches unused contexts.
-            let mut g0_start = n_g1;
-            {
-                let mut g1 = self.ctx.models[g1_base + 1];
-                let b = engine.decode_packed(&mut g1);
-                self.ctx.models[g1_base + 1] = g1;
-                if b == 1 {
-                    greater1_mask = 1;
-                    greater1_ctx_state = 0;
-                    greater1_count = 1;
-                    g0_start = 1;
-                } else {
-                    greater1_ctx_state = 2;
-                }
-            }
-            if greater1_ctx_state != 0 && n_g1 >= 2 {
-                let mut g2 = self.ctx.models[g1_base + 2];
-                let b = engine.decode_packed(&mut g2);
-                self.ctx.models[g1_base + 2] = g2;
-                if b == 1 {
-                    greater1_mask = 2;
-                    greater1_ctx_state = 0;
-                    greater1_count = 1;
-                    g0_start = 2;
-                } else {
-                    greater1_ctx_state = 3;
-                }
-            }
-            if greater1_ctx_state != 0 && n_g1 >= 3 {
-                let mut e3 = ArithmeticDecoder::context_entry(self.ctx.models[g1_base + 3]);
-                for k in 2..n_g1 {
-                    if engine.decode_entry(&mut e3) == 1 {
-                        greater1_mask = 1u8 << k;
-                        greater1_ctx_state = 0;
-                        greater1_count = 1;
-                        g0_start = k + 1;
-                        break;
-                    }
-                }
-                self.ctx.models[g1_base + 3] = ArithmeticDecoder::entry_state_mps(e3);
-            }
-            if g0_start < n_g1 {
-                let mut e0 = ArithmeticDecoder::context_entry(self.ctx.models[g1_base]);
-                for j in g0_start..n_g1 {
-                    let b = engine.decode_entry(&mut e0);
-                    greater1_mask |= b << j;
-                    greater1_count += u32::from(b);
-                }
-                self.ctx.models[g1_base] = ArithmeticDecoder::entry_state_mps(e0);
-            }
-            let first_g1 = if greater1_mask == 0 {
-                None
-            } else {
-                Some(greater1_mask.trailing_zeros() as usize)
+            // `greater1Ctx` advances 1 -> 2 -> 3 -> 3 on zeros and falls to 0 for good at the
+            // first one. That one comes anywhere: it chooses a context, never a branch.
+            let models = &mut self.ctx.models[g1_base..g1_base + 4];
+            let mut ones = ArithmeticDecoder::context_entry(models[0]);
+            let mut entry = ArithmeticDecoder::context_entry(models[1]);
+            let mut greater1_mask = u32::from(engine.decode_entry(&mut entry));
+            models[1] = ArithmeticDecoder::entry_state_mps(entry);
+            let mut next_flag = |engine: &mut ArithmeticDecoder<'_>, k: usize, zeros: &mut u64| {
+                let seen = greater1_mask != 0;
+                let mut entry = select_unpredictable(seen, ones, *zeros);
+                greater1_mask |= u32::from(engine.decode_entry(&mut entry)) << k;
+                ones = select_unpredictable(seen, entry, ones);
+                *zeros = select_unpredictable(seen, *zeros, entry);
             };
-            let mut greater2 = false;
-            if first_g1.is_some() {
-                greater2 = self.flag_with(
+            if n_g1 >= 2 {
+                let mut zeros = ArithmeticDecoder::context_entry(models[2]);
+                next_flag(&mut engine, 1, &mut zeros);
+                models[2] = ArithmeticDecoder::entry_state_mps(zeros);
+            }
+            if n_g1 >= 3 {
+                let mut zeros = ArithmeticDecoder::context_entry(models[3]);
+                for k in 2..n_g1 {
+                    next_flag(&mut engine, k, &mut zeros);
+                }
+                models[3] = ArithmeticDecoder::entry_state_mps(zeros);
+            }
+            models[0] = ArithmeticDecoder::entry_state_mps(ones);
+            greater1_ctx_state = u8::from(greater1_mask == 0);
+            // The bit of the first level above 1, and the same if it is above 2.
+            let first_g1 = greater1_mask & greater1_mask.wrapping_neg();
+            let mut greater2_mask = 0;
+            if first_g1 != 0
+                && self.flag_with(
                     &mut engine,
                     ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + ctx_set + if luma { 0 } else { 4 },
-                );
+                )
+            {
+                greater2_mask = first_g1;
             }
+            // The levels that go on with `coeff_abs_level_remaining`: those that reached the
+            // largest value their flags can tell.
+            let mut escapes =
+                ((greater1_mask ^ first_g1) | greater2_mask | 0xff00) & ((1 << n_sig) - 1);
 
             // `escapeDataPresent` of §7.3.8.11: a second greater1 flag, more
             // than eight significant coefficients, or greater2. With
@@ -2130,8 +2109,7 @@ impl Parser<'_, '_> {
             // levels of this sub-block start from `ivlCurrRange = 256`
             // (§9.3.4.3.6). It is evaluated per sub-block, as the reference
             // decoder does.
-            let escape_data_present = n_sig > 8 || greater1_count > 1 || greater2;
-            if escape_data_present && self.sps.range_extension.cabac_bypass_alignment_enabled_flag {
+            if escapes != 0 && self.sps.range_extension.cabac_bypass_alignment_enabled_flag {
                 engine.align_bypass();
             }
 
@@ -2142,108 +2120,69 @@ impl Parser<'_, '_> {
             // The sign flags come as one run of bypass bins, `sig[0]`'s first, with the hidden
             // one (the lowest position) absent from the end.
             let coded_signs = n_sig - usize::from(sign_hidden);
-            let signs = if coded_signs == 1 {
-                u32::from(engine.decode_bypass())
-            } else {
-                engine.decode_bypass_run(coded_signs as u32)
-            };
-            let sb_base = (ys << 2) * size + (xs << 2);
-            let (mut max_rx, mut max_ry) = (0usize, 0usize);
+            let mut signs = engine.decode_bypass_run(coded_signs as u32) << (32 - coded_signs);
 
-            if greater1_count == 0 && n_sig <= 8 {
-                // Fast path: every significant coefficient has magnitude 1 and no escape levels.
-                let neg_mask = if sign_hidden {
-                    (signs << 1) | ((n_sig as u32) & 1)
-                } else {
-                    signs
-                };
-                let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
-                for (k, &pos) in sig[..n_sig].iter().enumerate() {
-                    let raster = usize::from(sr[usize::from(pos) & 15]);
-                    let rx = raster & 3;
-                    let ry = (raster >> 2) & 3;
-                    let neg = ((neg_mask >> (n_sig - 1 - k)) & 1) as i32;
-                    sb[ry * size + rx] = 1 - 2 * neg;
-                    max_rx = max_rx.max(rx);
-                    max_ry = max_ry.max(ry);
-                }
+            // coeff_abs_level_remaining.
+            let mut remaining = [0i32; 16];
+            let mut rice: u32 = if persistent_rice {
+                u32::from(self.ctx.stat_coeff[sb_type] / 4)
             } else {
-                // coeff_abs_level_remaining and final levels.
-                let mut rice: u32 = if persistent_rice {
-                    u32::from(self.ctx.stat_coeff[sb_type] / 4)
-                } else {
-                    0
+                0
+            };
+            let mut first_remaining = persistent_rice;
+            let mut parity =
+                n_sig as u32 + greater1_mask.count_ones() + (greater2_mask != 0) as u32;
+            while escapes != 0 {
+                let k = escapes.trailing_zeros();
+                escapes &= escapes - 1;
+                let rem = match engine.decode_short_remaining(rice) {
+                    Some(rem) => rem,
+                    None => {
+                        // By value: a reference would keep the engine in memory.
+                        let rem;
+                        (engine, rem) = Self::coeff_abs_level_remaining(engine, rice);
+                        rem?
+                    }
                 };
-                let first_g1_idx = first_g1.unwrap_or(usize::MAX);
-                let mut first_remaining = true;
-                let mut sum_parity: i32 = 0;
-                let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
-                for (k, &pos) in sig[..n_sig.min(16)].iter().enumerate() {
-                    let is_first_g1 = k == first_g1_idx;
-                    let g1 = i32::from(k < 8 && (greater1_mask >> k) & 1 != 0);
-                    let base = 1 + g1 + i32::from(is_first_g1 && greater2);
-                    let threshold = if k < 8 {
-                        if is_first_g1 { 3 } else { 2 }
-                    } else {
-                        1
-                    };
-                    let mut abs = base;
-                    if base == threshold {
-                        let rem = match engine.decode_short_remaining(rice) {
-                            Some(rem) => rem,
-                            None => {
-                                // By value: a reference would keep the engine in memory.
-                                let rem;
-                                (engine, rem) = Self::coeff_abs_level_remaining(engine, rice);
-                                rem?
-                            }
-                        };
-                        if persistent_rice && first_remaining {
-                            let stat = &mut self.ctx.stat_coeff[sb_type];
-                            // In u64: the shift reaches 32 before `rem` stops raising it.
-                            let (rem, shift) = (u64::from(rem), *stat / 4);
-                            if rem >= (3u64 << shift) {
-                                *stat += 1;
-                            } else if 2 * rem < (1u64 << shift) && *stat > 0 {
-                                *stat -= 1;
-                            }
-                        }
-                        first_remaining = false;
-                        abs = i32::try_from(rem)
-                            .ok()
-                            .and_then(|r| base.checked_add(r))
-                            .ok_or(Error::Invalid("coefficient overflow"))?;
-                        if abs > 3 * (1 << rice) {
-                            // Capped at 4 unless persistent Rice adaptation is enabled (§9.3.3.11).
-                            rice = if persistent_rice {
-                                rice + 1
-                            } else {
-                                (rice + 1).min(4)
-                            };
-                        }
+                if first_remaining {
+                    first_remaining = false;
+                    let stat = &mut self.ctx.stat_coeff[sb_type];
+                    // In u64: the shift reaches 32 before `rem` stops raising it.
+                    let (rem, shift) = (u64::from(rem), *stat / 4);
+                    if rem >= (3u64 << shift) {
+                        *stat += 1;
+                    } else if 2 * rem < (1u64 << shift) && *stat > 0 {
+                        *stat -= 1;
                     }
-                    let raster = usize::from(sr[usize::from(pos) & 15]);
-                    let rx = raster & 3;
-                    let ry = (raster >> 2) & 3;
-                    let mut level = abs;
-                    if k < coded_signs && (signs >> (coded_signs - 1 - k)) & 1 != 0 {
-                        level = -level;
-                    }
-                    if sign_hidden {
-                        sum_parity ^= abs;
-                        if k == n_sig - 1 && (sum_parity & 1) != 0 {
-                            level = -level;
-                        }
-                    }
-                    // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
-                    // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
-                    sb[ry * size + rx] = level.clamp(coeff_min, coeff_max);
-                    max_rx = max_rx.max(rx);
-                    max_ry = max_ry.max(ry);
                 }
+                let base = 1 + ((greater1_mask >> k) & 1) + ((greater2_mask >> k) & 1);
+                // Capped at 4 unless persistent Rice adaptation is enabled (§9.3.3.11).
+                let raised = rem + base > 3 * (1 << rice) && (rice < 4 || persistent_rice);
+                rice += u32::from(raised);
+                parity += rem;
+                remaining[k as usize & 15] = rem as i32;
             }
-            self.coeff_bounds.1 = self.coeff_bounds.1.max((xs << 2) + max_rx + 1);
-            self.coeff_bounds.2 = self.coeff_bounds.2.max((ys << 2) + max_ry + 1);
+            // The hidden sign is that of the last level: negative if the sum of all is odd.
+            signs |= (parity & u32::from(sign_hidden)) << (32 - n_sig);
+
+            let sb_base = (ys << 2) * size + (xs << 2);
+            let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
+            let mut positions = 0u32;
+            for (k, (&pos, rem)) in sig.iter().zip(remaining).enumerate().take(n_sig) {
+                let raster = usize::from(sr[usize::from(pos) & 15]) & 15;
+                positions |= 1 << raster;
+                let above = ((greater1_mask >> k) & 1) + ((greater2_mask >> k) & 1);
+                let sign = (signs << k) as i32 >> 31;
+                let level = ((1 + above as i32 + rem) ^ sign) - sign;
+                // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
+                // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
+                sb[(raster >> 2) * size + (raster & 3)] = level.clamp(coeff_min, coeff_max);
+            }
+            // Smallest rectangle holding the levels.
+            let columns = (positions | positions >> 4 | positions >> 8 | positions >> 12) & 15;
+            let (cols, rows) = (columns.ilog2() as usize, positions.ilog2() as usize >> 2);
+            self.coeff_bounds.1 = self.coeff_bounds.1.max((xs << 2) + cols + 1);
+            self.coeff_bounds.2 = self.coeff_bounds.2.max((ys << 2) + rows + 1);
         }
         self.engine = engine;
         Ok(transform_skip)
@@ -2274,7 +2213,11 @@ impl Parser<'_, '_> {
             }
             let base = ((1u64 << (prefix - 3)) + 2) << rice;
             let v = base + u64::from(engine.decode_bypass_bits(n));
-            u32::try_from(v).map_err(|_| Error::Invalid("coeff_abs_level_remaining overflow"))
+            // The level adds at most 3.
+            match u32::try_from(v) {
+                Ok(v) if v <= i32::MAX as u32 - 3 => Ok(v),
+                _ => Err(Error::Invalid("coeff_abs_level_remaining overflow")),
+            }
         };
         let result = remaining();
         (engine, result)
