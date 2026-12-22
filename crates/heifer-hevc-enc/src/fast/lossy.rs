@@ -670,6 +670,17 @@ impl Picture<'_> {
             }
         }
         let quantizer = block.quantizers[c][N.ilog2() as usize - 2];
+        // No weight of the transform is above 90, so this bounds the coefficients. Below a level,
+        // as in flat areas, the prediction stands.
+        let sum: u32 = r.as_flattened().iter().map(|v| v.unsigned_abs()).sum();
+        let scale = 2 * N.ilog2() + u32::from(self.bit_depth) - 3;
+        let bound = ((u64::from(sum) * 90 * 90) >> scale) + 2;
+        if bound < 1 << 15 && quantizer.exact(bound as i32) + ROUND < 1 << FRACTION {
+            for (j, p) in pred.iter().enumerate() {
+                decoded[at + j * stride..][..N].copy_from_slice(p);
+            }
+            return false;
+        }
         // 4×4 luma blocks use the DST, of which only that size exists.
         let mut coefficients = [[0; N]; N];
         if c == 0 && N == 4 {
