@@ -313,6 +313,12 @@ struct Block<'a> {
     left: Contexts,
 }
 
+/// Levels over black of what is almost black, as the dim ends of a glow.
+const ALMOST: u8 = 6;
+/// Cost of a bit there, against that of other macroblocks: an error of one or two levels shows, and
+/// prediction spreads it over all the black that follows.
+const DARK_LAMBDA: f32 = 0.35;
+
 /// Encodes row `mb_y`.
 pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: RowOutput<'_>) {
     let done = &wavefront.done[mb_y - wavefront.first_row];
@@ -367,6 +373,10 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
         }
         let extreme = |v: &u8| u8::from(*v <= BLACK) | u8::from(*v >= WHITE);
         block.extremes = block.luma.iter().map(extreme).fold(0, |a, b| a | b) != 0;
+        let most = block.luma.iter().fold(0, |a, &b| b.max(a));
+        if most <= BLACK + ALMOST && block.luma.iter().any(|v| *v != most) {
+            block.lambda *= DARK_LAMBDA;
+        }
         for (plane, from) in block.chroma.iter_mut().zip(&source.uv) {
             for (i, row) in plane.chunks_exact_mut(8).enumerate() {
                 row.copy_from_slice(&from[(mb_y * 8 + i) * width / 2 + mb_x * 8..][..8]);
