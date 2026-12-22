@@ -80,28 +80,7 @@ pub(crate) fn decode_samples(data: &[u8], options: &Options) -> Result<Samples, 
 
 pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result<Image, Error> {
     let tiff = Tiff::parse(data)?;
-    let mut offset = tiff.first_ifd;
-    let mut seen: Vec<u64> = Vec::new();
-    for _ in 0..page {
-        if offset == 0 {
-            return Err(Error::Corrupt("page index out of range"));
-        }
-        if seen.contains(&offset) {
-            return Err(Error::Corrupt("IFD cycle"));
-        }
-        if seen.len() >= 1024 {
-            return Err(Error::Corrupt("too many IFDs"));
-        }
-        seen.push(offset);
-        offset = tiff.ifd(offset)?.next;
-    }
-    if offset == 0 {
-        return Err(Error::Corrupt("page index out of range"));
-    }
-    if seen.contains(&offset) {
-        return Err(Error::Corrupt("IFD cycle"));
-    }
-    let ifd = tiff.ifd(offset)?;
+    let ifd = tiff.page(page)?;
     parse_layout(&tiff, &ifd, options)?.image(&tiff, options)
 }
 
