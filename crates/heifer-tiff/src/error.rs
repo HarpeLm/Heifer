@@ -26,7 +26,7 @@ pub enum Error {
     /// Only integers of 1 to 16, 24, 32 and 64 bits, and floating-point samples of 16, 32 and 64
     /// bits are supported.
     UnsupportedBitsPerSample(u16),
-    /// The photometric interpretation needs more samples, or there are more than 32.
+    /// The photometric interpretation or the compression needs another number of samples.
     UnsupportedSamplesPerPixel(u16),
     /// Only chunky (1) and planar (2) configurations are supported.
     UnsupportedPlanarConfiguration(u16),
@@ -35,7 +35,7 @@ pub enum Error {
     UnsupportedFillOrder(u16),
     /// Only predictors 1 (none), 2 (horizontal differencing) and 3 (floating point) are supported.
     UnsupportedPredictor(u16),
-    /// Signed and complex samples are not supported.
+    /// Complex samples are not supported, nor signed ones that are not gray or RGB.
     UnsupportedSampleFormat(u16),
     /// YCbCr subsampling other than 1, 2 or 4 in each direction, or in separate planes.
     UnsupportedSubSampling(u16, u16),
