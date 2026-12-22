@@ -154,6 +154,22 @@ fn odd_sizes_decode() {
     }
 }
 
+/// Each row is the one above moved by a pixel, once predicted.
+#[test]
+fn smooth_ramps_take_next_to_nothing() {
+    let (w, h) = (700, 500);
+    let ramps = picture(w, h, |x, y| {
+        [x * 255 / w, y * 255 / h, (x + y) * 255 / (w + h), 255].map(|v| v as u8)
+    });
+    for speed in PRESETS {
+        let size = encode(w, h, &ramps, speed, 0).unwrap().len();
+        assert!(size < 2000, "{speed:?}: {size} bytes");
+        if let Some(tool) = tool("dwebp") {
+            check(&tool, "ramps", w, h, &ramps, speed);
+        }
+    }
+}
+
 /// Payload of a chunk of a WebP file.
 fn chunk<'a>(file: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     let mut rest = &file[12..];
