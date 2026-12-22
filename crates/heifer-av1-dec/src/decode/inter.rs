@@ -40,8 +40,6 @@ pub(super) const TRANSLATION: u8 = 1;
 const SEG_LVL_REF_FRAME: usize = 5;
 const SEG_LVL_GLOBALMV: usize = 7;
 const LEAST_SQUARES_SAMPLES_MAX: usize = 8;
-/// The invalid motion vector of the motion field.
-pub(super) const INVALID_MV: i32 = -1 << 15;
 
 /// `RefStackMv`, `WeightStack`, `NumMvFound` and what the find MV stack process leaves for the
 /// syntax elements that follow.
@@ -1092,13 +1090,16 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         if center {
             s.zero_mv_ctx = 1;
         }
+        let (mv, ref_offset) = self.f.motion_field[at];
+        if ref_offset == 0 {
+            return;
+        }
+        let fh = self.f.fh;
         let mut mvs = [[0; 2]; 2];
         for list in 0..1 + usize::from(compound) {
-            let mv = self.f.motion_field[self.b.ref_frame[list] as usize][at];
-            if mv[0] == INVALID_MV {
-                return;
-            }
-            mvs[list] = mv;
+            let hint = fh.order_hints[self.b.ref_frame[list] as usize];
+            let ref_to_dst = relative_dist(self.f.seq, fh.order_hint, hint);
+            mvs[list] = mv_projection(mv, ref_to_dst, ref_offset);
             self.lower_precision(&mut mvs[list]);
         }
         if center {
