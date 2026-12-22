@@ -181,6 +181,58 @@ fn limits_are_those_of_a_region() {
 }
 
 #[test]
+fn limits_are_those_of_the_strips_a_region_needs() {
+    let mut options = EncodeOptions::default();
+    options.rows_per_strip = 1000;
+    let image = picture(1000, 1000, 1);
+    let file = encode_samples(&image, &options).unwrap();
+    let region = Region {
+        x: 500,
+        y: 900,
+        width: 100,
+        height: 50,
+    };
+    let decode = |max_alloc| {
+        let limits = Options {
+            max_alloc,
+            ..Options::default()
+        };
+        let decoder = Decoder::with_options(Cursor::new(&file), &limits).unwrap();
+        decoder.decode_samples(region)
+    };
+    // The strip and its compressed data, not the whole page as RGBA.
+    let needed = 2_100_000 + file.len() as u64;
+    assert_eq!(decode(needed).unwrap(), crop(&image, region));
+    assert_eq!(decode(file.len() as u64), Err(Error::Limits));
+    assert_eq!(decode(2_000_000), Err(Error::Limits));
+}
+
+#[test]
+fn files_have_thousands_of_pages() {
+    let options = EncodeOptions::default();
+    let mut encoder = Encoder::new(Cursor::new(Vec::new()), &options);
+    for page in 0..3000u16 {
+        encoder.start_page(1, &Metadata::default()).unwrap();
+        let value = SampleData::U16(vec![page]);
+        encoder.write_rows(&Samples::new(1, 1, 1, value)).unwrap();
+    }
+    let file = encoder.finish().unwrap().into_inner();
+    let mut decoder = Decoder::new(Cursor::new(&file)).unwrap();
+    assert_eq!(decoder.info().page_count, 3000);
+    let region = Region {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    for page in [2999, 0, 1500] {
+        decoder.set_page(page.into()).unwrap();
+        let samples = decoder.decode_samples(region).unwrap();
+        assert_eq!(samples.data, SampleData::U16(vec![page]));
+    }
+}
+
+#[test]
 fn a_file_is_the_same_piece_by_piece() {
     let mut options = EncodeOptions::default();
     // Strips of an odd size.
@@ -331,6 +383,9 @@ fn errors_of_readers_and_writers_are_given() {
     assert_eq!(encoder.write_rows(&rows), full);
     // Trying again would leave a hole.
     assert!(encoder.write_rows(&rows).is_err());
+    for _ in 0..2 {
+        assert!(encoder.start_page(4, &Metadata::default()).is_err());
+    }
     assert!(encoder.finish().is_err());
 
     let error = Decoder::new(disk()).map(drop);
