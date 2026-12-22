@@ -95,6 +95,13 @@ fn decode_packbits(mut input: &[u8], out: &mut [u8]) -> Result<(), Error> {
             input = &rest[128..];
         } else if header < 128 {
             let count = usize::from(header) + 1;
+            // Copies of a constant size are much faster; the next ones overwrite what is too much.
+            if count <= 32 && at + 32 <= out.len() && rest.len() >= 32 {
+                out[at..at + 32].copy_from_slice(&rest[..32]);
+                at += count;
+                input = &rest[count..];
+                continue;
+            }
             let taken = count.min(out.len() - at);
             let bytes = rest.get(..taken).ok_or(Error::Decompression)?;
             out[at..at + taken].copy_from_slice(bytes);
@@ -102,8 +109,13 @@ fn decode_packbits(mut input: &[u8], out: &mut [u8]) -> Result<(), Error> {
             input = rest.get(count..).unwrap_or_default();
         } else if header > 128 {
             let (&value, rest) = rest.split_first().ok_or(Error::Decompression)?;
-            let end = (at + 257 - usize::from(header)).min(out.len());
-            out[at..end].fill(value);
+            let count = 257 - usize::from(header);
+            let end = (at + count).min(out.len());
+            if count <= 32 && at + 32 <= out.len() {
+                out[at..at + 32].fill(value);
+            } else {
+                out[at..end].fill(value);
+            }
             at = end;
             input = rest;
         } else {
