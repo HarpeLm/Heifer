@@ -1,6 +1,6 @@
 //! TIFF tag numbers and the enums exposed in [`ImageInfo`](crate::ImageInfo).
 
-/// Tag numbers used by the decoder (TIFF 6.0, section 3).
+/// Tag numbers (TIFF 6.0, its technical notes and the ICC specification).
 pub(crate) mod tag {
     pub const IMAGE_WIDTH: u16 = 256;
     pub const IMAGE_LENGTH: u16 = 257;
@@ -14,6 +14,7 @@ pub(crate) mod tag {
     pub const ROWS_PER_STRIP: u16 = 278;
     pub const STRIP_BYTE_COUNTS: u16 = 279;
     pub const PLANAR_CONFIGURATION: u16 = 284;
+    pub const T4_OPTIONS: u16 = 292;
     pub const PREDICTOR: u16 = 317;
     pub const COLOR_MAP: u16 = 320;
     pub const TILE_WIDTH: u16 = 322;
@@ -22,7 +23,12 @@ pub(crate) mod tag {
     pub const TILE_BYTE_COUNTS: u16 = 325;
     pub const EXTRA_SAMPLES: u16 = 338;
     pub const SAMPLE_FORMAT: u16 = 339;
+    pub const JPEG_TABLES: u16 = 347;
+    pub const YCBCR_COEFFICIENTS: u16 = 529;
     pub const YCBCR_SUBSAMPLING: u16 = 530;
+    pub const REFERENCE_BLACK_WHITE: u16 = 532;
+    pub const XMP: u16 = 700;
+    pub const ICC_PROFILE: u16 = 34675;
 }
 
 /// How the samples of a TIFF image are compressed.
@@ -31,6 +37,14 @@ pub(crate) mod tag {
 pub enum Compression {
     /// Compression 1: samples are stored as they are.
     None,
+    /// Compression 2: CCITT modified Huffman run lengths, for bilevel images. Read only.
+    CcittRle,
+    /// Compression 3: CCITT T.4 (Group 3 fax), for bilevel images. Read only.
+    Group3,
+    /// Compression 4: CCITT T.6 (Group 4 fax), for bilevel images. Read only.
+    Group4,
+    /// Compression 7: JPEG. Read only.
+    Jpeg,
     /// Compression 5: TIFF LZW.
     Lzw,
     /// Compression 8 or 32946: Deflate (zlib).
@@ -45,6 +59,10 @@ impl Compression {
     pub(crate) fn from_u16(value: u16) -> Self {
         match value {
             1 => Self::None,
+            2 => Self::CcittRle,
+            3 => Self::Group3,
+            4 => Self::Group4,
+            7 => Self::Jpeg,
             5 => Self::Lzw,
             8 | 32946 => Self::Deflate,
             32773 => Self::PackBits,
@@ -56,6 +74,10 @@ impl Compression {
     pub(crate) fn code(self) -> u16 {
         match self {
             Self::None => 1,
+            Self::CcittRle => 2,
+            Self::Group3 => 3,
+            Self::Group4 => 4,
+            Self::Jpeg => 7,
             Self::Lzw => 5,
             Self::Deflate => 8,
             Self::PackBits => 32773,
