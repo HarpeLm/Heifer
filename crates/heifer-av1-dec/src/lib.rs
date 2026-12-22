@@ -21,6 +21,7 @@ pub mod symbol;
 pub mod tile;
 
 mod bits;
+mod motion;
 // Internal too, shared with the `heifer-av1-enc` encoder so that it predicts and reconstructs
 // exactly as this decoder does.
 #[doc(hidden)]
