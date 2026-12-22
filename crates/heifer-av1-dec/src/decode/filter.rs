@@ -1353,13 +1353,12 @@ impl<S: Sample> FrameState<'_, S> {
             if units.iter().all(|unit| !matches!(unit.kind, 1 | 2)) {
                 return;
             }
-            // The filters read samples that the previous unit has replaced.
-            let cdef = band.data[..h * band.stride].to_vec();
             let row = |k: usize| &edges[m.plane][(stripe_num * 4 + k) * band.stride..];
-            let src = Source {
+            let mut src = Source {
                 above: (y > 0).then(|| [row(0), row(1)]),
                 below: (y + h <= m.end_y).then(|| [row(6), row(7)]),
-                cdef: &cdef,
+                rows: band.data,
+                left: [[S::ZERO; LR_PAD]; STRIPE],
                 stride: band.stride,
                 width: m.end_x + 1,
             };
@@ -1376,12 +1375,9 @@ impl<S: Sample> FrameState<'_, S> {
                     w: last + 1 - x,
                     h,
                 };
-                let out = (&mut band.data[x..], band.stride);
-                match unit.kind {
-                    1 => wiener(&src, unit, &region, self.bit_depth, &mut scratch, out),
-                    2 => self_guided(&src, unit, &region, self.bit_depth, &mut scratch, out),
-                    _ => {}
-                }
+                let next_left = src.columns_before(last + 1, h);
+                filter_unit(&mut src, unit, &region, self.bit_depth, &mut scratch);
+                src.left = next_left;
             }
         });
         self.planes = planes;
@@ -2287,19 +2283,14 @@ pub fn lr_wiener_region<S: Sample>(
     wiener_taps: [[i32; 3]; 2],
     bit_depth: u32,
 ) -> Vec<S> {
-    let region = Region { x, w, h };
-    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
-    let src = Source::from_planes(cur, cdef, end, stripe, &region, y);
     let unit = LrUnit {
         kind: 1,
         wiener: wiener_taps,
         sgr_set: 0,
         sgr_xqd: [0; 2],
     };
-    let mut out = vec![S::ZERO; w * h];
-    let scratch = &mut LrScratch::default();
-    wiener(&src, &unit, &region, bit_depth, scratch, (&mut out, w));
-    out
+    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
+    restored_region(cur, cdef, end, stripe, (x, y), (w, h), &unit, bit_depth)
 }
 
 /// Runs the AV1 self-guided (SGR) loop restoration filter (§7.17.2) on one stripe region.
@@ -2320,19 +2311,57 @@ pub fn lr_sgr_region<S: Sample>(
     sgr_xqd: [i32; 2],
     bit_depth: u32,
 ) -> Vec<S> {
-    let region = Region { x, w, h };
-    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
-    let src = Source::from_planes(cur, cdef, end, stripe, &region, y);
     let unit = LrUnit {
         kind: 2,
         wiener: [[0; 3]; 2],
         sgr_set,
         sgr_xqd,
     };
-    let mut out = vec![S::ZERO; w * h];
-    let scratch = &mut LrScratch::default();
-    self_guided(&src, &unit, &region, bit_depth, scratch, (&mut out, w));
-    out
+    let (end, stripe) = ((end_x, end_y), [stripe_start, stripe_end]);
+    restored_region(cur, cdef, end, stripe, (x, y), (w, h), &unit, bit_depth)
+}
+
+/// A region of `size` at `at` filtered as `unit` says, from deblocked and CDEF planes.
+#[allow(clippy::too_many_arguments)] // Those of its callers.
+fn restored_region<S: Sample>(
+    cur: &Plane<S>,
+    cdef: &Plane<S>,
+    (end_x, end_y): (isize, isize),
+    stripe: [isize; 2],
+    (x, y): (usize, usize),
+    (w, h): (usize, usize),
+    unit: &LrUnit,
+    bit_depth: u32,
+) -> Vec<S> {
+    // Only the columns that the filters read.
+    let first = x.saturating_sub(LR_PAD);
+    let stride = (x + w + LR_PAD).min(end_x as usize + 1) - first;
+    let mut rows = Vec::with_capacity(h * stride);
+    for row in cdef.data[y * cdef.stride..].chunks(cdef.stride).take(h) {
+        rows.extend_from_slice(&row[first..][..stride]);
+    }
+    let row = |y: isize| &cur.data[y.clamp(0, end_y) as usize * cur.stride + first..];
+    let mut src = Source {
+        above: (stripe[0] > 0).then(|| [row(stripe[0] - 2), row(stripe[0] - 1)]),
+        below: (stripe[1] < end_y).then(|| [row(stripe[1] + 1), row(stripe[1] + 2)]),
+        rows: &mut rows,
+        left: [[S::ZERO; LR_PAD]; STRIPE],
+        stride,
+        width: stride,
+    };
+    let region = Region { x: x - first, w, h };
+    src.left = src.columns_before(region.x, h);
+    filter_unit(
+        &mut src,
+        unit,
+        &region,
+        bit_depth,
+        &mut LrScratch::default(),
+    );
+    let rows = rows.chunks(stride);
+    rows.flat_map(|row| &row[region.x..][..w])
+        .copied()
+        .collect()
 }
 
 /// How many lines that cross an edge are filtered together.
@@ -3265,58 +3294,67 @@ fn cdef_direction<S: Sample>(data: &[S], stride: usize, coeff_shift: u32) -> (us
     (y_dir, (best_cost - cost_of[(y_dir + 4) & 7]) >> 10)
 }
 
-/// What the get source sample process (§7.17.6) reads from, for one stripe.
+/// The most rows in a stripe.
+const STRIPE: usize = 64;
+/// Rows and columns of source samples around a region that the restoration filters read.
+const LR_PAD: usize = 3;
+
+/// One stripe: what the get source sample process (§7.17.6) reads from, filtered in place.
 struct Source<'a, S: Sample = u16> {
     /// The 2 deblocked rows on each side of the stripe, from the top; None outside the plane.
     above: Option<[&'a [S]; 2]>,
     below: Option<[&'a [S]; 2]>,
     /// The rows of the stripe after CDEF.
-    cdef: &'a [S],
+    rows: &'a mut [S],
+    /// In every row, the samples before the region from before that one was filtered.
+    left: [[S; LR_PAD]; STRIPE],
     stride: usize,
     /// Samples in a row of the plane.
     width: usize,
 }
 
-impl<'a, S: Sample> Source<'a, S> {
-    /// The source samples from deblocked and CDEF planes, for the functions that take those.
-    fn from_planes(
-        cur: &'a Plane<S>,
-        cdef: &'a Plane<S>,
-        (end_x, end_y): (isize, isize),
-        stripe: [isize; 2],
-        b: &Region,
-        y: usize,
-    ) -> Self {
-        let row = |y: isize| &cur.data[y.clamp(0, end_y) as usize * cur.stride..];
-        Self {
-            above: (stripe[0] > 0).then(|| [row(stripe[0] - 2), row(stripe[0] - 1)]),
-            below: (stripe[1] < end_y).then(|| [row(stripe[1] + 1), row(stripe[1] + 2)]),
-            cdef: &cdef.data[y * cdef.stride..][..b.h * cdef.stride],
-            stride: cdef.stride,
-            width: end_x as usize + 1,
+impl<S: Sample> Source<'_, S> {
+    /// The samples of the `h` rows before column `x`, if they have as many.
+    fn columns_before(&self, x: usize, h: usize) -> [[S; LR_PAD]; STRIPE] {
+        let mut columns = [[S::ZERO; LR_PAD]; STRIPE];
+        if let Some(first) = x.checked_sub(LR_PAD) {
+            for (out, row) in columns
+                .iter_mut()
+                .zip(self.rows.chunks(self.stride))
+                .take(h)
+            {
+                out.copy_from_slice(&row[first..][..LR_PAD]);
+            }
         }
+        columns
     }
 
-    /// The row of samples that get_source_sample() reads for row `y` of the stripe.
-    fn row(&self, y: isize, h: usize) -> &[S] {
-        let last = h as isize - 1;
-        let row = match (self.above, self.below) {
-            (Some(above), _) if y < 0 => above[usize::from(y == -1)],
-            (_, Some(below)) if y > last => below[usize::from(y > last + 1)],
-            _ => &self.cdef[y.clamp(0, last) as usize * self.stride..],
+    /// Samples `x - LR_PAD .. x + w + LR_PAD` of row `y - LR_PAD`, the columns clamped to the plane.
+    fn padded(&self, y: usize, b: &Region, out: &mut [i16]) {
+        let (y, last) = (y as isize - LR_PAD as isize, b.h as isize - 1);
+        let (row, left) = match (self.above, self.below) {
+            (Some(above), _) if y < 0 => (above[usize::from(y == -1)], None),
+            (_, Some(below)) if y > last => (below[usize::from(y > last + 1)], None),
+            _ => {
+                let y = y.clamp(0, last) as usize;
+                (&self.rows[y * self.stride..], Some(&self.left[y]))
+            }
         };
-        &row[..self.width]
-    }
-
-    /// Samples `x - pad .. x + w + pad` of row `y`, the columns clamped to the plane.
-    fn padded(&self, y: usize, b: &Region, pad: usize, out: &mut Vec<i16>) {
-        let row = self.row(y as isize - pad as isize, b.h);
-        out.clear();
-        if b.x >= pad && b.x + b.w + pad <= row.len() {
-            out.extend(row[b.x - pad..b.x + b.w + pad].iter().map(|&v| v.to_i16()));
-        } else {
-            let x = |i: usize| (b.x + i).saturating_sub(pad).min(row.len() - 1);
-            out.extend((0..b.w + 2 * pad).map(|i| row[x(i)].to_i16()));
+        let row = &row[..self.width];
+        let (before, out) = out.split_at_mut(LR_PAD);
+        let (middle, after) = out.split_at_mut(b.w);
+        for (i, out) in before.iter_mut().enumerate() {
+            let v = match left {
+                Some(left) if b.x >= LR_PAD => left[i],
+                _ => row[(b.x + i).saturating_sub(LR_PAD)],
+            };
+            *out = v.to_i16();
+        }
+        for (out, v) in middle.iter_mut().zip(&row[b.x..][..b.w]) {
+            *out = v.to_i16();
+        }
+        for (i, out) in after[..LR_PAD].iter_mut().enumerate() {
+            *out = row[(b.x + b.w + i).min(row.len() - 1)].to_i16();
         }
     }
 }
@@ -3328,6 +3366,14 @@ struct Region {
     h: usize,
 }
 
+impl Region {
+    /// The width of the rows between two steps of a filter: at least that of the region, and
+    /// whole vectors.
+    fn lanes(&self) -> usize {
+        self.w.next_multiple_of(16)
+    }
+}
+
 /// Buffers of the restoration filters, kept from one region to the next.
 #[derive(Default)]
 struct LrScratch {
@@ -3335,52 +3381,108 @@ struct LrScratch {
     row: Vec<i16>,
     /// Horizontally filtered rows of the Wiener filter.
     inter: Vec<i16>,
-    /// The output of each box filter pass, and a row of their sums.
-    filtered: [Vec<i32>; 2],
-    sums: Vec<i32>,
-    /// Integral images of the samples and of their squares.
-    images: [Vec<u32>; 2],
-    /// A and B of the box filter.
-    ab: [Vec<u32>; 2],
+    /// The passes of the self guided filter, with boxes of 5 and of 3 rows.
+    passes: [BoxPass; 2],
 }
 
-/// The Wiener filter process (§7.17.4), on a region, into the rows of `out` (and its stride).
-fn wiener<S: Sample>(
-    src: &Source<'_, S>,
+/// Filters a region of `src` as `unit` says.
+fn filter_unit<S: Sample>(
+    src: &mut Source<'_, S>,
     unit: &LrUnit,
     b: &Region,
     bit_depth: u32,
     scratch: &mut LrScratch,
-    (out, stride): (&mut [S], usize),
+) {
+    match unit.kind {
+        1 => wiener(src, unit, b, bit_depth, scratch),
+        2 => self_guided(src, unit, b, bit_depth, scratch),
+        _ => {}
+    }
+}
+
+/// Between the two passes of the Wiener filter, the samples are less this: the sum of two of them
+/// then has 16 bits.
+const WIENER_MIDDLE: i32 = 1 << 13;
+
+/// The Wiener filter process (§7.17.4), on a region of `src`.
+fn wiener<S: Sample>(
+    src: &mut Source<'_, S>,
+    unit: &LrUnit,
+    b: &Region,
+    bit_depth: u32,
+    scratch: &mut LrScratch,
 ) {
     // The rounding variables with isCompound equal to 0.
     let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
     let coefficients = |c: [i32; 3]| [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2])];
     let (vfilter, hfilter) = (coefficients(unit.wiener[0]), coefficients(unit.wiener[1]));
-    // Less `MIDDLE`, the sum of two values between the passes has 16 bits.
-    const MIDDLE: i32 = 1 << 13;
     let offset = 1 << (bit_depth + FILTER_BITS - round0 - 1);
     let limit = (1 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
-    let (low, high) = ((-offset - MIDDLE) as i16, (limit - offset - MIDDLE) as i16);
-    let round = (1 << (round0 - 1)) - (MIDDLE << round0);
+    let low = (-offset - WIENER_MIDDLE) as i16;
+    let high = (limit - offset - WIENER_MIDDLE) as i16;
+    let round = (1 << (round0 - 1)) - (WIENER_MIDDLE << round0);
+    let split = (bit_depth == 8).then(|| wiener_split(&hfilter)).flatten();
+    let w = b.lanes();
     let LrScratch { row, inter, .. } = scratch;
-    inter.resize((b.h + 6) * b.w, 0);
-    for (r, out) in inter.chunks_exact_mut(b.w).enumerate() {
-        src.padded(r, b, 3, row);
-        convolve(std::array::from_fn(|t| &row[t..]), &hfilter, out, |s| {
-            // At most 28 000 before `MIDDLE`, at least -12 000.
+    row.resize(w + 2 * LR_PAD, 0);
+    inter.resize((b.h + 2 * LR_PAD) * w, 0);
+    for (r, out) in inter.chunks_exact_mut(w).enumerate() {
+        src.padded(r, b, row);
+        let taps = std::array::from_fn(|t| &row[t..]);
+        if let Some(split) = split {
+            wiener_row_8bit(taps, &hfilter, split, out);
+            continue;
+        }
+        convolve(taps, &hfilter, out, |s| {
+            // At most 28 000 before `WIENER_MIDDLE`, at least -12 000.
             (((s + round) >> round0) as i16).max(low).min(high)
         });
     }
     let max = ((1 << bit_depth) - 1) as i16;
-    let round = (1 << (round1 - 1)) + (MIDDLE << FILTER_BITS);
-    for (r, out) in out.chunks_mut(stride).take(b.h).enumerate() {
+    let round = (1 << (round1 - 1)) + (WIENER_MIDDLE << FILTER_BITS);
+    for (r, out) in src.rows.chunks_mut(src.stride).take(b.h).enumerate() {
         convolve(
-            std::array::from_fn(|t| &inter[(r + t) * b.w..]),
+            std::array::from_fn(|t| &inter[(r + t) * w..]),
             &vfilter,
-            &mut out[..b.w],
+            &mut out[b.x..][..b.w],
             |s| S::from_i16((((s + round) >> round1) as i16).max(0).min(max)),
         );
+    }
+}
+
+/// What to add to the sum of the outer taps of `f` in [`wiener_row_8bit()`], if it fits.
+fn wiener_split(f: &[i32; 4]) -> Option<i16> {
+    let outer = f[..3].iter().map(|f| 2 * f);
+    let positive: i32 = outer.clone().filter(|f| *f > 0).sum();
+    let negative: i32 = -outer.filter(|f| *f < 0).sum::<i32>();
+    // The taps of a stream are below 64 and 45. With the largest sum of the outer ones, the
+    // other term cannot pass 16 bits.
+    (positive <= 128 && negative <= 128)
+        .then(|| (i16::MAX as i32 - 255 * positive).min(1 << 14) as i16)
+}
+
+/// The horizontal pass of [`wiener()`] on 8-bit samples, in 16 bits: with the 2 terms of the sum
+/// shifted by `split`, which cancels out, only their addition overflows, exactly where the
+/// specification clamps the sum.
+#[inline(never)]
+fn wiener_row_8bit(taps: [&[i16]; 7], f: &[i32; 4], split: i16, out: &mut [i16]) {
+    let n = out.len();
+    let [a, b, c, d, e, g, h] = taps.map(|t| &t[..n]);
+    let f = f.map(|f| f as i16);
+    // The rounding, and what brings the lowest sum that is not clamped, -(1 << 14), to the
+    // lowest value of 16 bits.
+    let base = (4 + (1 << 14) + i32::from(i16::MIN) - i32::from(split)) as i16;
+    let pass = |outer: [i16; 7]| {
+        let [a, b, c, d, e, g, h] = outer;
+        let pair = |v: i16, w: i16, f: i16| (v + w).wrapping_mul(f);
+        let sides = pair(a, h, f[0])
+            .wrapping_add(pair(b, g, f[1]))
+            .wrapping_add(pair(c, e, f[2]));
+        let sum = d.wrapping_mul(f[3]).wrapping_add(base);
+        (sum.saturating_add(sides.wrapping_add(split)) >> 3) + (4096 - 2048 - WIENER_MIDDLE as i16)
+    };
+    for i in 0..n {
+        out[i] = pass([a[i], b[i], c[i], d[i], e[i], g[i], h[i]]);
     }
 }
 
@@ -3405,209 +3507,302 @@ fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i3
     }
 }
 
-/// Rows and columns of source samples around a region that the box filters read: one for A
-/// and B, and up to two for the box.
-const SGR_PAD: usize = 3;
+/// One pass of the box filter process (§7.17.3), a row at a time: only the rows that the next
+/// row of the output reads are kept.
+#[derive(Default)]
+struct BoxPass {
+    /// The sums of the samples and of their squares in 3 or 5 columns, of the last 5 rows.
+    sums: Vec<u16>,
+    squares: Vec<u32>,
+    /// 256 - A, and B, of a row of boxes.
+    a: Vec<i16>,
+    b: Vec<i32>,
+    /// `a` and `b` weighted with their neighbours, of the last rows.
+    weighted_a: Vec<i16>,
+    weighted_b: Vec<i32>,
+    /// A row of the output, less the source samples.
+    out: Vec<i16>,
+}
 
-/// The self guided filter process (§7.17.2), on a region, into the rows of `out` (and its stride).
+/// Row `y` of rows `w` wide, of which `N` are kept.
+fn ring<const N: usize, T>(rows: &[T], w: usize, y: usize) -> &[T] {
+    &rows[y % N * w..][..w]
+}
+
+fn ring_mut<const N: usize, T>(rows: &mut [T], w: usize, y: usize) -> &mut [T] {
+    &mut rows[y % N * w..][..w]
+}
+
+impl BoxPass {
+    /// For an output of `w` samples, in whole vectors.
+    fn resize(&mut self, w: usize) {
+        // One more column on each side.
+        let boxes = w + 16;
+        self.sums.resize(5 * boxes, 0);
+        self.squares.resize(5 * boxes, 0);
+        self.a.resize(boxes, 0);
+        self.b.resize(boxes, 0);
+        // Two weightings of 3 rows.
+        self.weighted_a.resize(6 * w, 0);
+        self.weighted_b.resize(6 * w, 0);
+        self.out.clear();
+        self.out.resize(w, 0);
+    }
+
+    /// Adds up row `y` of the source, for boxes `D` samples wide.
+    fn add_row<const D: usize>(&mut self, y: usize, row: &[i16]) {
+        let w = self.a.len();
+        let sums = ring_mut::<5, _>(&mut self.sums, w, y);
+        let squares = ring_mut::<5, _>(&mut self.squares, w, y);
+        // One more column on each side is for A and B, the other two for the largest box.
+        box_sums::<D>(&row[(5 - D) / 2..], sums, squares);
+    }
+
+    /// A and B of the boxes of `D` rows from row `y` of the source.
+    fn boxes<const D: usize>(&mut self, y: usize, eps: u8, bit_depth: u32) {
+        let w = self.a.len();
+        box_row::<D>(
+            std::array::from_fn(|i| ring::<5, _>(&self.sums, w, y + i)),
+            std::array::from_fn(|i| ring::<5, _>(&self.squares, w, y + i)),
+            (u32::from(eps), bit_depth - 8),
+            &mut self.a,
+            &mut self.b,
+        );
+    }
+
+    /// Weights A and B of row `y` of the boxes: 3 4 3 above and below a sample, 4 4 4 beside it.
+    fn weigh_3(&mut self, y: usize) {
+        let w = self.out.len();
+        let (sides_a, middle_a) = self.weighted_a.split_at_mut(3 * w);
+        let (sides_b, middle_b) = self.weighted_b.split_at_mut(3 * w);
+        let (sides, middle) = (
+            ring_mut::<3, _>(sides_a, w, y),
+            ring_mut::<3, _>(middle_a, w, y),
+        );
+        weigh_3(&self.a, sides, middle);
+        let (sides, middle) = (
+            ring_mut::<3, _>(sides_b, w, y),
+            ring_mut::<3, _>(middle_b, w, y),
+        );
+        weigh_3(&self.b, sides, middle);
+    }
+
+    /// Weights A and B of row `2 * y` of the boxes: 5 6 5.
+    fn weigh_5(&mut self, y: usize) {
+        let w = self.out.len();
+        weigh_5(&self.a, ring_mut::<2, _>(&mut self.weighted_a, w, y));
+        weigh_5(&self.b, ring_mut::<2, _>(&mut self.weighted_b, w, y));
+    }
+
+    /// Row `y` of the output of the pass with boxes of 3 rows.
+    fn blend_3<S: Sample>(&mut self, y: usize, src: &[S]) {
+        let w = self.out.len();
+        let (sides_a, middle_a) = self.weighted_a.split_at(3 * w);
+        let (sides_b, middle_b) = self.weighted_b.split_at(3 * w);
+        let a = [
+            ring::<3, _>(sides_a, w, y),
+            ring::<3, _>(middle_a, w, y + 1),
+            ring::<3, _>(sides_a, w, y + 2),
+        ];
+        let b = [
+            ring::<3, _>(sides_b, w, y),
+            ring::<3, _>(middle_b, w, y + 1),
+            ring::<3, _>(sides_b, w, y + 2),
+        ];
+        blend(src, a, b, &mut self.out);
+    }
+
+    /// Row `y` of the output of the pass with boxes of 5 rows, which only has every other row
+    /// of them.
+    fn blend_5<S: Sample>(&mut self, y: usize, src: &[S]) {
+        let w = self.out.len();
+        let a = |y: usize| ring::<2, _>(&self.weighted_a, w, y);
+        let b = |y: usize| ring::<2, _>(&self.weighted_b, w, y);
+        let above = y / 2;
+        if y % 2 == 0 {
+            let (a, b) = ([a(above), a(above + 1)], [b(above), b(above + 1)]);
+            blend(src, a, b, &mut self.out);
+        } else {
+            blend(src, [a(above + 1)], [b(above + 1)], &mut self.out);
+        }
+    }
+}
+
+/// The self guided filter process (§7.17.2), on a region of `src`.
 fn self_guided<S: Sample>(
-    src: &Source<'_, S>,
+    src: &mut Source<'_, S>,
     unit: &LrUnit,
     b: &Region,
     bit_depth: u32,
     scratch: &mut LrScratch,
-    (out, stride): (&mut [S], usize),
 ) {
-    // Integral images of the source samples and of their squares, SGR_PAD around the region.
-    let (gw, gh) = (b.w + 2 * SGR_PAD, b.h + 2 * SGR_PAD);
-    // They wrap: only the sums of a box are used, and those fit.
+    let [r5, eps5, r3, eps3] = SGR_PARAMS[usize::from(unit.sgr_set)];
+    let [w0, w1] = unit.sgr_xqd;
+    let weights = [w0, (1 << SGRPROJ_PRJ_BITS) - w0 - w1].map(|w| w as i16);
+    let max = ((1 << bit_depth) - 1) as i16;
     let LrScratch {
         row,
-        filtered,
-        sums,
-        images,
-        ab,
+        passes: [five, three],
         ..
     } = scratch;
-    for image in &mut *images {
-        image.clear();
-        image.resize((gw + 1) * (gh + 1), 0);
-    }
-    let [sum, sq] = images;
-    for gy in 0..gh {
-        src.padded(gy, b, SGR_PAD, row);
-        for (image, power) in [(&mut *sum, 1), (&mut *sq, 2)] {
-            let (above, out) = image[gy * (gw + 1)..][..2 * (gw + 1)].split_at_mut(gw + 1);
-            let mut total = 0u32;
-            for ((out, above), &c) in out[1..].iter_mut().zip(&above[1..]).zip(&*row) {
-                total = total.wrapping_add((c as u32).pow(power));
-                *out = above.wrapping_add(total);
+    let w = b.lanes();
+    row.resize(w + 16 + 4, 0);
+    five.resize(w);
+    three.resize(w);
+    // Row `i` of the boxes is centred on row `i - 1` of the region, `i + 2` of the padded source.
+    for i in 0..b.h + 2 {
+        for y in if i == 0 { 0..5 } else { i + 4..i + 5 } {
+            src.padded(y, b, row);
+            if r5 != 0 {
+                five.add_row::<5>(y, row);
+            }
+            if r3 != 0 {
+                three.add_row::<3>(y, row);
             }
         }
+        if r5 != 0 && i % 2 == 0 {
+            five.boxes::<5>(i, eps5, bit_depth);
+            five.weigh_5(i / 2);
+        }
+        if r3 != 0 {
+            three.boxes::<3>(i + 1, eps3, bit_depth);
+            three.weigh_3(i);
+        }
+        let Some(y) = i.checked_sub(2) else { continue };
+        // The rows below `y` that the next steps read are not filtered yet.
+        let samples = &mut src.rows[y * src.stride + b.x..][..b.w];
+        if r5 != 0 {
+            five.blend_5(y, samples);
+        }
+        if r3 != 0 {
+            three.blend_3(y, samples);
+        }
+        add_guided([&five.out, &three.out], weights, max, samples);
     }
-    let set = usize::from(unit.sgr_set);
-    let [w0, w1] = unit.sgr_xqd;
-    let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-    let [f0, f1] = filtered;
-    let used = [
-        box_filter(src, b, set, 0, bit_depth, images, ab, f0),
-        box_filter(src, b, set, 1, bit_depth, images, ab, f1),
-    ];
-    let passes = [
-        (w0, used[0].then_some(&f0[..])),
-        (w2, used[1].then_some(&f1[..])),
-    ];
-    let max = (1 << bit_depth) - 1;
-    sums.resize(b.w, 0);
-    for (i, out) in out.chunks_mut(stride).take(b.h).enumerate() {
-        let src_row = &src.cdef[i * src.stride + b.x..][..b.w];
-        for (v, &sample) in sums.iter_mut().zip(src_row) {
-            *v = sample.to_i32() << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+}
+
+/// The sums of `D` samples in a row from each, and of their squares.
+#[inline(never)]
+fn box_sums<const D: usize>(row: &[i16], sums: &mut [u16], squares: &mut [u32]) {
+    let n = sums.len();
+    let columns: [&[i16]; D] = std::array::from_fn(|i| &row[i..][..n]);
+    let squares = &mut squares[..n];
+    for x in 0..n {
+        let (mut sum, mut square) = (0u16, 0u32);
+        for column in &columns {
+            let v = column[x] as u16;
+            sum = sum.wrapping_add(v);
+            square = square.wrapping_add(u32::from(v) * u32::from(v));
         }
-        for (weight, filtered) in &passes {
-            let Some(filtered) = filtered else { continue };
-            for ((v, &sample), f) in sums
-                .iter_mut()
-                .zip(src_row)
-                .zip(&filtered[i * b.w..][..b.w])
-            {
-                *v += weight * (f - (sample.to_i32() << SGRPROJ_RST_BITS));
-            }
+        sums[x] = sum;
+        squares[x] = square;
+    }
+}
+
+/// 256 - A and B of a row of boxes, from the sums of their `D` rows.
+#[inline(never)]
+fn box_row<const D: usize>(
+    sums: [&[u16]; D],
+    squares: [&[u32]; D],
+    (eps, bd_shift): (u32, u32),
+    a: &mut [i16],
+    b: &mut [i32],
+) {
+    let w = a.len();
+    let (sums, squares) = (sums.map(|s| &s[..w]), squares.map(|s| &s[..w]));
+    let b = &mut b[..w];
+    let n = (D * D) as u32;
+    let n2e = n * n * eps;
+    let s = ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e;
+    let one_over_n = ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n;
+    for x in 0..w {
+        let (mut total, mut square) = (0u32, 0u32);
+        for i in 0..D {
+            total += u32::from(sums[i][x]);
+            square = square.wrapping_add(squares[i][x]);
         }
-        for (out, &v) in out[..b.w].iter_mut().zip(&*sums) {
-            *out = S::from_i32(round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS).clamp(0, max));
+        let d = round2_u32(total, bd_shift);
+        let p = (round2_u32(square, 2 * bd_shift) * n).saturating_sub(d * d);
+        let z = round2_u32(p.wrapping_mul(s), SGRPROJ_MTABLE_BITS) as i32;
+        let inverse = one_over_z_plus_1(z);
+        a[x] = inverse as i16;
+        b[x] = round2_u32(inverse as u32 * total * one_over_n, SGRPROJ_RECIP_BITS) as i32;
+    }
+}
+
+/// 256 less the value that the specification finds in the table for `z`, 0 from 255 on. Unlike a
+/// table, a division has vector instructions; a test compares all the values.
+#[inline(always)]
+fn one_over_z_plus_1(z: i32) -> i32 {
+    let v = (256.0 / (z as f32 + 257.0 / 256.0) + 255.0 / 512.0) as i32;
+    if z < 255 { v } else { 0 }
+}
+
+/// A row of A or B weighted with its neighbours: 3 4 3 for `sides`, 4 4 4 for `middle`.
+#[inline(always)]
+fn weigh_3<T: Weigh>(v: &[T], sides: &mut [T], middle: &mut [T]) {
+    let n = sides.len();
+    let (left, centre, right) = (&v[..n], &v[1..][..n], &v[2..][..n]);
+    let middle = &mut middle[..n];
+    for x in 0..n {
+        let (outer, all) = (left[x] + right[x], left[x] + right[x] + centre[x]);
+        let all = all + all + all + all;
+        middle[x] = all;
+        sides[x] = all - outer;
+    }
+}
+
+/// A row of A or B weighted with its neighbours: 5 6 5.
+#[inline(always)]
+fn weigh_5<T: Weigh>(v: &[T], out: &mut [T]) {
+    let n = out.len();
+    let (left, centre, right) = (&v[..n], &v[1..][..n], &v[2..][..n]);
+    for x in 0..n {
+        let all = left[x] + right[x] + centre[x];
+        let four = all + all + all + all;
+        out[x] = four + all + centre[x];
+    }
+}
+
+/// A or B.
+trait Weigh: Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> {}
+impl Weigh for i16 {}
+impl Weigh for i32 {}
+
+/// The output of a pass less the source samples, from the `N` weighted rows of 256 - A and B
+/// around them. A single row has half the weight of several.
+#[inline(never)]
+fn blend<const N: usize, S: Sample>(src: &[S], a: [&[i16]; N], b: [&[i32]; N], out: &mut [i16]) {
+    let n = src.len();
+    let (out, a, b) = (&mut out[..n], a.map(|a| &a[..n]), b.map(|b| &b[..n]));
+    let shift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS - u32::from(N == 1);
+    for x in 0..n {
+        let (mut weight, mut total) = (0i16, 0i32);
+        for i in 0..N {
+            weight += a[i][x];
+            total += b[i][x];
         }
+        let v = total - i32::from(weight) * i32::from(src[x].to_i16());
+        // Far below 16 bits: A is near 256 where a sample is far from the mean of its box.
+        out[x] = ((v + (1 << (shift - 1))) >> shift) as i16;
+    }
+}
+
+/// Adds the outputs of the two passes to the source samples.
+#[inline(never)]
+fn add_guided<S: Sample>(passes: [&[i16]; 2], weights: [i16; 2], max: i16, samples: &mut [S]) {
+    const BITS: u32 = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
+    let [five, three] = passes.map(|p| &p[..samples.len()]);
+    let [w5, w3] = weights.map(i32::from);
+    for (x, sample) in samples.iter_mut().enumerate() {
+        let v = i32::from(five[x]) * w5 + i32::from(three[x]) * w3;
+        let v = ((v + (1 << (BITS - 1))) >> BITS) as i16;
+        *sample = S::from_i16((sample.to_i16() + v).max(0).min(max));
     }
 }
 
 fn round2_u32(x: u32, n: u32) -> u32 {
     (x + ((1 << n) >> 1)) >> n
-}
-
-const SGR_X_BY_X: [u32; 256] = {
-    let mut table = [0u32; 256];
-    table[0] = 1;
-    let mut z = 1usize;
-    while z < 255 {
-        table[z] = ((z as u32) << SGRPROJ_SGR_BITS) + (z as u32) / 2;
-        table[z] /= (z as u32) + 1;
-        z += 1;
-    }
-    table[255] = 256;
-    table
-};
-
-/// The box filter process (§7.17.3), into `f`; false when the pass is unused. `sum` and `sq` are
-/// the integral images of `self_guided()`.
-#[allow(clippy::too_many_arguments)] // Buffers of the caller.
-fn box_filter<S: Sample>(
-    src: &Source<'_, S>,
-    b: &Region,
-    set: usize,
-    pass: usize,
-    bit_depth: u32,
-    [sum, sq]: &[Vec<u32>; 2],
-    [aa, bb]: &mut [Vec<u32>; 2],
-    f: &mut Vec<i32>,
-) -> bool {
-    let r = usize::from(SGR_PARAMS[set][pass * 2]);
-    if r == 0 {
-        return false;
-    }
-    let eps = u32::from(SGR_PARAMS[set][pass * 2 + 1]);
-    let n = ((2 * r + 1) * (2 * r + 1)) as u32;
-    let n2e = n * n * eps;
-    let s = ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e;
-    let one_over_n = ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n;
-    let gw = b.w + 2 * SGR_PAD + 1;
-    let d = 2 * r + 1;
-    let bd_shift = bit_depth - 8;
-    // A and B, with one extra sample on each side.
-    let (aw, ah) = (b.w + 2, b.h + 2);
-    aa.resize(aw * ah, 0);
-    bb.resize(aw * ah, 0);
-    // Pass 0 only samples even rows (`(i + dy) & 1 == 0`) in the blend below.
-    let row_step = if pass == 0 { 2 } else { 1 };
-    for i in (0..ah).step_by(row_step) {
-        let first = (i + SGR_PAD - 1 - r) * gw + SGR_PAD - 1 - r;
-        // The sums of the boxes, from an integral image.
-        let boxes = |image: &[u32], out: &mut [u32]| {
-            let (top, bottom) = (
-                &image[first..][..aw + d],
-                &image[first + d * gw..][..aw + d],
-            );
-            let top = top[..aw].iter().zip(&top[d..]);
-            let bottom = bottom[..aw].iter().zip(&bottom[d..]);
-            for ((out, (tl, tr)), (bl, br)) in out.iter_mut().zip(top).zip(bottom) {
-                *out = br.wrapping_sub(*tr).wrapping_sub(*bl).wrapping_add(*tl);
-            }
-        };
-        let (aa, bb) = (&mut aa[i * aw..][..aw], &mut bb[i * aw..][..aw]);
-        boxes(sq, aa);
-        boxes(sum, bb);
-        for (a, &mut total) in aa.iter_mut().zip(&mut *bb) {
-            let d = round2_u32(total, bd_shift);
-            let p = (round2_u32(*a, 2 * bd_shift) * n).saturating_sub(d * d);
-            *a = round2_u32(p.wrapping_mul(s), SGRPROJ_MTABLE_BITS).min(255);
-        }
-        for a in &mut *aa {
-            *a = SGR_X_BY_X[*a as usize & 255];
-        }
-        for (a, total) in aa.iter().zip(bb) {
-            let b = ((1 << SGRPROJ_SGR_BITS) - a) * *total * one_over_n;
-            *total = round2_u32(b, SGRPROJ_RECIP_BITS);
-        }
-    }
-    f.resize(b.w * b.h, 0);
-    if pass == 0 {
-        for i in 0..b.h {
-            let row = &src.cdef[i * src.stride + b.x..][..b.w];
-            let out_row = &mut f[i * b.w..(i + 1) * b.w];
-            if i & 1 == 0 {
-                let aa0 = &aa[i * aw..][..aw];
-                let aa2 = &aa[(i + 2) * aw..][..aw];
-                let bb0 = &bb[i * aw..][..aw];
-                let bb2 = &bb[(i + 2) * aw..][..aw];
-                let rshift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
-                for j in 0..b.w {
-                    let a = 5 * (aa0[j] + aa0[j + 2] + aa2[j] + aa2[j + 2])
-                        + 6 * (aa0[j + 1] + aa2[j + 1]);
-                    let total = 5 * (bb0[j] + bb0[j + 2] + bb2[j] + bb2[j + 2])
-                        + 6 * (bb0[j + 1] + bb2[j + 1]);
-                    out_row[j] = round2_u32(a * u32::from(row[j].to_u16()) + total, rshift) as i32;
-                }
-            } else {
-                let aa1 = &aa[(i + 1) * aw..][..aw];
-                let bb1 = &bb[(i + 1) * aw..][..aw];
-                let rshift = SGRPROJ_SGR_BITS + 4 - SGRPROJ_RST_BITS;
-                for j in 0..b.w {
-                    let a = 5 * (aa1[j] + aa1[j + 2]) + 6 * aa1[j + 1];
-                    let total = 5 * (bb1[j] + bb1[j + 2]) + 6 * bb1[j + 1];
-                    out_row[j] = round2_u32(a * u32::from(row[j].to_u16()) + total, rshift) as i32;
-                }
-            }
-        }
-    } else {
-        let rshift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS;
-        for i in 0..b.h {
-            let row = &src.cdef[i * src.stride + b.x..][..b.w];
-            let out_row = &mut f[i * b.w..(i + 1) * b.w];
-            let aa0 = &aa[i * aw..][..aw];
-            let aa1 = &aa[(i + 1) * aw..][..aw];
-            let aa2 = &aa[(i + 2) * aw..][..aw];
-            let bb0 = &bb[i * aw..][..aw];
-            let bb1 = &bb[(i + 1) * aw..][..aw];
-            let bb2 = &bb[(i + 2) * aw..][..aw];
-            for j in 0..b.w {
-                let a = 3 * (aa0[j] + aa0[j + 2] + aa2[j] + aa2[j + 2])
-                    + 4 * (aa0[j + 1] + aa1[j] + aa1[j + 1] + aa1[j + 2] + aa2[j + 1]);
-                let total = 3 * (bb0[j] + bb0[j + 2] + bb2[j] + bb2[j + 2])
-                    + 4 * (bb0[j + 1] + bb1[j] + bb1[j + 1] + bb1[j + 2] + bb2[j + 1]);
-                out_row[j] = round2_u32(a * u32::from(row[j].to_u16()) + total, rshift) as i32;
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -4419,6 +4614,166 @@ mod tests {
                     let expected = cdef_sample(&edges, at, f, taps);
                     assert_eq!(i32::from(edge_out[i * 8 + j]), expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn division_matches_the_table_of_the_specification() {
+        for z in 0..5000 {
+            let a = match z {
+                0 => 1,
+                255.. => 256,
+                _ => ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1),
+            };
+            assert_eq!(256 - a, one_over_z_plus_1(z), "{z}");
+        }
+    }
+
+    /// The restoration filters as the specification writes them, on a plane that is one stripe.
+    fn restored(plane: &Plane<u16>, unit: &LrUnit, w: i32, h: i32, bit_depth: u32) -> Vec<u16> {
+        let at = |x: i32, y: i32| {
+            let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+            i32::from(plane.data[y as usize * plane.stride + x as usize])
+        };
+        let max = (1 << bit_depth) - 1;
+        let round2 = |v: i64, n: u32| (v + ((1 << n) >> 1)) >> n;
+        let wiener = |x: i32, y: i32| {
+            let taps = |c: [i32; 3]| {
+                let middle = 128 - 2 * (c[0] + c[1] + c[2]);
+                [c[0], c[1], c[2], middle, c[2], c[1], c[0]]
+            };
+            let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
+            let offset = 1i64 << (bit_depth + FILTER_BITS - round0 - 1);
+            let limit = (1i64 << (bit_depth + 1 + FILTER_BITS - round0)) - 1;
+            let mut out = 0;
+            for (r, v) in (-3..).zip(taps(unit.wiener[0])) {
+                let row = (-3..).zip(taps(unit.wiener[1]));
+                let sum: i32 = row.map(|(c, f)| f * at(x + c, y + r)).sum();
+                out += i64::from(v) * round2(sum.into(), round0).clamp(-offset, limit - offset);
+            }
+            round2(out, round1).clamp(0, max) as u16
+        };
+        let set = SGR_PARAMS[usize::from(unit.sgr_set)].map(i64::from);
+        let boxes = |x: i32, y: i32, pass: usize| {
+            let (r, eps) = (set[2 * pass] as i32, set[2 * pass + 1]);
+            let (mut a, mut b) = (0i64, 0i64);
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let c = i64::from(at(x + dx, y + dy));
+                    (a, b) = (a + c * c, b + c);
+                }
+            }
+            let n = i64::from((2 * r + 1) * (2 * r + 1));
+            let s = ((1 << SGRPROJ_MTABLE_BITS) + n * n * eps / 2) / (n * n * eps);
+            let d = round2(b, bit_depth - 8);
+            let p = (round2(a, 2 * (bit_depth - 8)) * n - d * d).max(0);
+            let a2 = match round2(p * s, SGRPROJ_MTABLE_BITS) {
+                0 => 1,
+                255.. => 256,
+                z => ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1),
+            };
+            let one_over_n = ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n;
+            (a2, round2((256 - a2) * b * one_over_n, SGRPROJ_RECIP_BITS))
+        };
+        let guided = |x: i32, y: i32| {
+            let [w0, w2] = unit.sgr_xqd.map(i64::from);
+            let u = i64::from(at(x, y)) << SGRPROJ_RST_BITS;
+            let mut v = u << SGRPROJ_PRJ_BITS;
+            for (pass, weight) in [w0, (1 << SGRPROJ_PRJ_BITS) - w0 - w2]
+                .into_iter()
+                .enumerate()
+            {
+                if set[2 * pass] == 0 {
+                    continue;
+                }
+                let shift = if pass == 0 && y & 1 != 0 { 4 } else { 5 };
+                let (mut a, mut b) = (0, 0);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let weight = match (pass, (y + dy) & 1 != 0) {
+                            (0, false) => continue,
+                            (0, true) => 6 - i64::from(dx != 0),
+                            _ => 4 - i64::from(dx != 0 && dy != 0),
+                        };
+                        let (a2, b2) = boxes(x + dx, y + dy, pass);
+                        (a, b) = (a + weight * a2, b + weight * b2);
+                    }
+                }
+                let f = round2(
+                    a * i64::from(at(x, y)) + b,
+                    SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS,
+                );
+                v += weight * (f - u);
+            }
+            round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS).clamp(0, max) as u16
+        };
+        let positions = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        positions
+            .map(|(x, y)| {
+                if unit.kind == 1 {
+                    wiener(x, y)
+                } else {
+                    guided(x, y)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restoration_matches_the_specification() {
+        let mut state = 1u32;
+        let mut random = move |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % n
+        };
+        for case in 0..150u32 {
+            let bit_depth = [8, 10, 12][case as usize % 3];
+            let (w, h) = (1 + random(40) as usize, 1 + random(20) as usize);
+            let max = (1u32 << bit_depth) - 1;
+            // Noise of every strength, and blocks of the two extreme values.
+            let noise = 1 + random(max);
+            let data = (0..w * h).map(|_| match case % 4 {
+                0 => (random(2) * max) as u16,
+                _ => (random(noise) + (max - noise) / 2) as u16,
+            });
+            let plane = Plane {
+                data: data.collect(),
+                stride: w,
+                x0: 0,
+                y0: 0,
+            };
+            let mut taps = || {
+                [(-5, 16), (-23, 32), (-17, 64)].map(|(low, n)| match case % 8 {
+                    0 => low,
+                    4 => low + n - 1,
+                    _ => low + random(n as u32) as i32,
+                })
+            };
+            let unit = LrUnit {
+                kind: 1 + (case / 3 % 2) as u8,
+                wiener: [taps(), taps()],
+                sgr_set: random(16) as u8,
+                sgr_xqd: [random(128) as i32 - 96, random(128) as i32 - 32],
+            };
+            let expected = restored(&plane, &unit, w as i32, h as i32, bit_depth);
+            let end = (w as isize - 1, h as isize - 1);
+            let whole = [0, h as isize - 1];
+            let size = (w, h);
+            let out = restored_region(&plane, &plane, end, whole, (0, 0), size, &unit, bit_depth);
+            assert_eq!(out, expected, "case {case}");
+            if bit_depth == 8 {
+                let plane = Plane {
+                    data: plane.data.iter().map(|&v| v as u8).collect(),
+                    stride: w,
+                    x0: 0,
+                    y0: 0,
+                };
+                let out = restored_region(&plane, &plane, end, whole, (0, 0), size, &unit, 8);
+                assert!(
+                    out.iter().map(|&v| u16::from(v)).eq(expected),
+                    "case {case}"
+                );
             }
         }
     }
