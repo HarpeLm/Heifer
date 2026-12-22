@@ -490,7 +490,8 @@ impl<'a> AnimationEncoder<'a> {
         let limit = limit / self.rates.lossless;
         let mut best: Option<(Pixels, Image)> = None;
         for &(fresh, way) in ways.iter().take(tries) {
-            if fresh as f32 >= limit {
+            // The rate says little of small frames, which are mostly headers.
+            if !quick && fresh as f32 >= limit {
                 break;
             }
             let (width, height) = (area.width() as u32, area.height() as u32);
