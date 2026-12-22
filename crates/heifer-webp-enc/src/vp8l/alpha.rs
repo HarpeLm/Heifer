@@ -60,27 +60,35 @@ pub(crate) fn encode_plane(
     } else {
         &[(true, false)]
     };
-    let mut trials = Vec::new();
-    for &(palette, predictor) in kinds {
-        let family = Family {
+    let families: Vec<Family> = kinds
+        .iter()
+        .map(|&(palette, predictor)| Family {
             palette,
             subtract_green: false,
             predictor,
-        };
-        trials.push((family, settings(speed, family, px.len())));
-        if speed == SpeedPreset::Slow {
-            // Looking harder does not always end better.
-            trials.push((family, settings(SpeedPreset::Thorough, family, px.len())));
+        })
+        .collect();
+    let encode = |family, speed, workers| {
+        let settings = settings(speed, family, px.len());
+        let colours = colours.as_deref();
+        encode_with((&px).into(), width, colours, family, &settings, workers)
+    };
+    let first = if slow { SpeedPreset::Thorough } else { speed };
+    let together = together(workers, px.len()).min(families.len());
+    let best = smallest(families.len(), together, |i| {
+        encode(families[i], first, workers.div_ceil(together))
+    });
+    let Some((i, mut best)) = best else {
+        return Vec::new();
+    };
+    if speed == SpeedPreset::Slow {
+        // Looking harder does not always end better.
+        let harder = encode(families[i], speed, workers);
+        if harder.bits() < best.bits() {
+            best = harder;
         }
     }
-    let together = together(workers, px.len()).min(trials.len());
-    let best = smallest(trials.len(), together, |i| {
-        let (family, settings) = &trials[i];
-        let workers = workers.div_ceil(together);
-        let colours = colours.as_deref();
-        encode_with((&px).into(), width, colours, *family, settings, workers)
-    });
-    best.map(|(_, w)| w.finish()).unwrap_or_default()
+    best.finish()
 }
 
 /// Pixels from which several groups of prefix codes are worth their headers.
