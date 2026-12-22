@@ -1,0 +1,155 @@
+//! TIFF tag numbers and the enums exposed in [`ImageInfo`](crate::ImageInfo).
+
+/// Tag numbers used by the decoder (TIFF 6.0, section 3).
+pub(crate) mod tag {
+    pub const IMAGE_WIDTH: u16 = 256;
+    pub const IMAGE_LENGTH: u16 = 257;
+    pub const BITS_PER_SAMPLE: u16 = 258;
+    pub const COMPRESSION: u16 = 259;
+    pub const PHOTOMETRIC_INTERPRETATION: u16 = 262;
+    pub const FILL_ORDER: u16 = 266;
+    pub const STRIP_OFFSETS: u16 = 273;
+    pub const ORIENTATION: u16 = 274;
+    pub const SAMPLES_PER_PIXEL: u16 = 277;
+    pub const ROWS_PER_STRIP: u16 = 278;
+    pub const STRIP_BYTE_COUNTS: u16 = 279;
+    pub const PLANAR_CONFIGURATION: u16 = 284;
+    pub const PREDICTOR: u16 = 317;
+    pub const COLOR_MAP: u16 = 320;
+    pub const TILE_WIDTH: u16 = 322;
+    pub const TILE_LENGTH: u16 = 323;
+    pub const TILE_OFFSETS: u16 = 324;
+    pub const TILE_BYTE_COUNTS: u16 = 325;
+    pub const EXTRA_SAMPLES: u16 = 338;
+    pub const SAMPLE_FORMAT: u16 = 339;
+    pub const YCBCR_SUBSAMPLING: u16 = 530;
+}
+
+/// How the samples of a TIFF image are compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Compression {
+    /// Compression 1: samples are stored as they are.
+    None,
+    /// Compression 5: TIFF LZW.
+    Lzw,
+    /// Compression 8 or 32946: Deflate (zlib).
+    Deflate,
+    /// Compression 32773: PackBits run-length encoding.
+    PackBits,
+    /// A compression scheme this decoder does not implement.
+    Other(u16),
+}
+
+impl Compression {
+    pub(crate) fn from_u16(value: u16) -> Self {
+        match value {
+            1 => Self::None,
+            5 => Self::Lzw,
+            8 | 32946 => Self::Deflate,
+            32773 => Self::PackBits,
+            other => Self::Other(other),
+        }
+    }
+
+    /// The compression number written in the TIFF tag.
+    pub(crate) fn code(self) -> u16 {
+        match self {
+            Self::None => 1,
+            Self::Lzw => 5,
+            Self::Deflate => 8,
+            Self::PackBits => 32773,
+            Self::Other(value) => value,
+        }
+    }
+}
+
+/// How the samples of a TIFF image map to colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Photometric {
+    /// 0: grayscale, 0 is white.
+    WhiteIsZero,
+    /// 1: grayscale, 0 is black.
+    BlackIsZero,
+    /// 2: red, green and blue samples.
+    Rgb,
+    /// 3: an index into the `ColorMap` tag.
+    Palette,
+    /// 4: a transparency mask.
+    TransparencyMask,
+    /// 5: cyan, magenta, yellow and black samples.
+    Cmyk,
+    /// 6: luminance and chrominance samples.
+    YCbCr,
+    /// An interpretation this decoder does not implement.
+    Other(u16),
+}
+
+impl Photometric {
+    pub(crate) fn from_u16(value: u16) -> Self {
+        match value {
+            0 => Self::WhiteIsZero,
+            1 => Self::BlackIsZero,
+            2 => Self::Rgb,
+            3 => Self::Palette,
+            4 => Self::TransparencyMask,
+            5 => Self::Cmyk,
+            6 => Self::YCbCr,
+            other => Self::Other(other),
+        }
+    }
+
+    /// The number of colour channels before any extra sample.
+    pub(crate) fn colour_channels(self) -> Option<usize> {
+        match self {
+            Self::WhiteIsZero | Self::BlackIsZero | Self::Palette | Self::TransparencyMask => {
+                Some(1)
+            }
+            Self::Rgb => Some(3),
+            Self::Cmyk => Some(4),
+            Self::YCbCr => Some(3),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// The orientation tag, as stored in TIFF (1 to 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Orientation {
+    /// 1: row 0 is the top, column 0 is the left.
+    TopLeft,
+    /// 2: row 0 is the top, column 0 is the right.
+    TopRight,
+    /// 3: row 0 is the bottom, column 0 is the right.
+    BottomRight,
+    /// 4: row 0 is the bottom, column 0 is the left.
+    BottomLeft,
+    /// 5: row 0 is the left, column 0 is the top.
+    LeftTop,
+    /// 6: row 0 is the right, column 0 is the top.
+    RightTop,
+    /// 7: row 0 is the right, column 0 is the bottom.
+    RightBottom,
+    /// 8: row 0 is the left, column 0 is the bottom.
+    LeftBottom,
+    /// An orientation value outside 1 to 8.
+    Other(u16),
+}
+
+impl Orientation {
+    pub(crate) fn from_u16(value: u16) -> Self {
+        match value {
+            1 => Self::TopLeft,
+            2 => Self::TopRight,
+            3 => Self::BottomRight,
+            4 => Self::BottomLeft,
+            5 => Self::LeftTop,
+            6 => Self::RightTop,
+            7 => Self::RightBottom,
+            8 => Self::LeftBottom,
+            other => Self::Other(other),
+        }
+    }
+}
