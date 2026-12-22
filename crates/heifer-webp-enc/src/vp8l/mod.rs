@@ -101,7 +101,7 @@ pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), E
 /// Roughly the bits that [`encode_alpha`] takes, judged on bands of rows when the plane is large.
 pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
     let px = green(alpha);
-    let px = ranked_rows(&px, width);
+    let px = ranked_rows(&px, width, 17);
     rank_families(&px, width, transform::palette(&px).as_deref())[0].cost
 }
 
@@ -278,6 +278,19 @@ impl Settings {
             SpeedPreset::Thorough => Self::thorough(family, pixels),
             SpeedPreset::Slow => Self::slow(family, Self::medium(family, pixels).predictor_bits),
         };
+        if speed == SpeedPreset::Fast {
+            if look.is_quick() {
+                settings.coding.passes = 2;
+                settings.group_tiles((3, 4));
+            } else if density >= SMOOTH && pixels <= DETAILED {
+                settings.predictor_bits = 3;
+                settings.rounds = 2;
+                settings.modes = &ALL_MODES;
+            }
+        }
+        if matches!(speed, SpeedPreset::Thorough | SpeedPreset::Slow) && look.is_quick() {
+            settings.coding.search.near = 120;
+        }
         if speed == SpeedPreset::Medium {
             if look.is_quick() {
                 settings.careful();
@@ -286,12 +299,17 @@ impl Settings {
                 settings.coding.passes = 2;
                 settings.coding.search.near = 12;
                 settings.group_tiles((4, 6));
+            } else if density < SMOOTH {
+                settings.group_tiles((4, 4));
             }
         }
         if let Some(((first, _), effort)) = &mut settings.coding.groups {
             // Tiles of photos differ less.
             if density >= GRAPHIC || speed == SpeedPreset::Medium && look.is_quick() {
                 effort.start = effort.start.min(32);
+            }
+            if look.is_quick() {
+                effort.rounds = effort.rounds.max(2);
             }
             if density >= GRAPHIC && pixels < DETAILED && speed != SpeedPreset::Fast {
                 *first = 2;
@@ -381,7 +399,7 @@ fn encode_stream(
         let settings = Settings { exact, ..*settings };
         encode_with(px, width, colours, family, &settings, workers)
     };
-    let judged = ranked_rows(&px, width);
+    let judged = ranked_rows(&px, width, if speed == SpeedPreset::Fast { 16 } else { 17 });
     let mut families = rank_families(&judged, width, colours);
     let look = Look {
         pixels: px.len(),
@@ -449,6 +467,12 @@ fn encode_stream(
             results.push(encode((&px).into(), candidate.family, &settings, workers));
         }
         let settings = Settings::new(speed, look, &families[0]);
+        if speed == SpeedPreset::Thorough && quick {
+            // Whether a cache pays is not clear before the last parse.
+            let mut settings = settings;
+            settings.coding.cache_bits = (0, 0);
+            results.push(encode((&px).into(), families[0].family, &settings, workers));
+        }
         results.push(encode(px.into(), families[0].family, &settings, workers));
     }
     let best = results.into_iter().min_by_key(BitWriter::bits);
@@ -606,11 +630,11 @@ fn sampling(pixels: usize, bits: usize) -> usize {
 }
 
 /// Rows in each band of large images that decides the transforms.
-const RANKED_ROWS: usize = 32;
+const RANKED_ROWS: usize = 16;
 
-/// All the pixels, or bands of rows of a large image.
-fn ranked_rows(px: &[u32], width: usize) -> Cow<'_, [u32]> {
-    let step = sampling(px.len(), 17);
+/// All the pixels, or about `1 << bits` in bands of rows of a large image.
+fn ranked_rows(px: &[u32], width: usize, bits: usize) -> Cow<'_, [u32]> {
+    let step = sampling(px.len(), bits);
     if step == 1 {
         return px.into();
     }
@@ -666,6 +690,18 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         predictor: false,
     };
     let mut ranking = vec![candidate(plain, 0, raw, &tokens)];
+    if colours.is_some() && px.len() <= SMALL {
+        // The palette itself may cost more than it saves.
+        let tokens = lz77::greedy(px, width, Some(&Chains::new(px, false)), FAR_MIN.0, false);
+        let family = Family {
+            palette: false,
+            subtract_green: true,
+            predictor: false,
+        };
+        let mut green = px.to_vec();
+        transform::subtract_green(&mut green);
+        ranking.push(candidate(family, 0, &green, &tokens));
+    }
     let mut green = px.to_vec();
     transform::subtract_green(&mut green);
     if colours.is_none() {
