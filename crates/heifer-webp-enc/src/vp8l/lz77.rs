@@ -403,9 +403,11 @@ pub(super) struct Search {
     pub long_depth: usize,
     /// Length from which a copy is good enough to stop looking.
     pub nice: usize,
+    /// Length of a copy over which others from afar are only looked for at its end.
+    pub goes_on: usize,
 }
 
-/// Length of a nearby copy from which others are not looked for.
+/// Length of a nearby copy from which no others are looked for.
 const SETTLED: usize = 256;
 
 /// Pixels parsed independently of the ones after them. Fixed, so that the result does not depend
@@ -701,6 +703,16 @@ fn parse_band(
                 length >= search.nice.min(limit)
             };
             let mut longest = done;
+            // The copy of the next pixel goes on: another would mostly have been found there.
+            if more > search.goes_on && longest.max(kept.1) >= more {
+                if kept.1 > longest {
+                    found(kept.0, kept.1);
+                } else {
+                    far = kept;
+                }
+                to_go[at] = after.wrapping_add(best);
+                continue;
+            }
             if kept.1 >= search.nice.min(limit) && kept.1 > longest {
                 // Looking for a longer one at each pixel of a long copy would take forever.
                 found(kept.0, kept.1);
@@ -781,6 +793,49 @@ mod tests {
     }
 
     #[test]
+    fn copies_repeat_what_is_there() {
+        // Rows of earlier rows, each with a few pixels changed.
+        let (width, rows) = (90, 120);
+        let mut seed = 5u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            (seed >> 16) as usize % n
+        };
+        let mut px: Vec<u32> = (0..width).map(|x| x as u32 / 20).collect();
+        for y in 1..rows {
+            let from = random(y) * width;
+            px.extend_from_within(from..from + width);
+            for _ in 0..random(3) {
+                px[y * width + random(width)] = random(4) as u32;
+            }
+        }
+        let layout = Layout { cache_bits: 0 };
+        let groups = Groups::single(layout, width, rows, &vec![1; layout.symbols()]);
+        let search = Search {
+            near: 12,
+            depth: 8,
+            long_depth: 4,
+            nice: 1024,
+            goes_on: 16,
+        };
+        let distances = Near::new(width).distances;
+        let mut i = 0;
+        for t in optimal(&px, width, &mut Links::default(), &groups, search, 1) {
+            if t.length() > 0 {
+                let code = t.code() as usize;
+                let distance = distances
+                    .get(code - 1)
+                    .copied()
+                    .unwrap_or(code.saturating_sub(NEAR_CODES));
+                let (from, to) = (i - distance, i + t.length());
+                assert_eq!(px[i..to], px[from..from + t.length()], "at {i}: {t:?}");
+            }
+            i += t.pixels();
+        }
+        assert_eq!(i, px.len());
+    }
+
+    #[test]
     fn parses_of_several_windows_cover_the_image() {
         // Noise that comes back after 700 rows, so that copies reach into the window before.
         let (width, rows) = (1000, WINDOW / 1000 + 500);
@@ -802,6 +857,7 @@ mod tests {
             depth: 1,
             long_depth: 1,
             nice: 64,
+            goes_on: 16,
         };
         let parse = |workers| optimal(&px, width, &mut Links::default(), &groups, search, workers);
         let tokens = parse(4);
