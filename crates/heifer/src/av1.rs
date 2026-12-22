@@ -197,9 +197,9 @@ pub(crate) fn picture_to_frame(picture: heifer_av1_dec::Picture, seq: &SequenceH
     }
 }
 
-/// Returns `(max_frame_width, max_frame_height, bit_depth)` from the first `SequenceHeader`
-/// OBU in `config_obus`, if present.
-pub(crate) fn sequence_info(config_obus: &[u8]) -> Result<Option<(u32, u32, u8)>, Error> {
+/// Returns `(max_frame_width, max_frame_height, bit_depth, matrix)` from the first
+/// `SequenceHeader` OBU in `config_obus`, if present.
+pub(crate) fn sequence_info(config_obus: &[u8]) -> Result<Option<(u32, u32, u8, u16)>, Error> {
     for obu in heifer_av1_dec::obus(config_obus) {
         let obu = obu?;
         if obu.obu_type == ObuType::SequenceHeader {
@@ -208,6 +208,7 @@ pub(crate) fn sequence_info(config_obus: &[u8]) -> Result<Option<(u32, u32, u8)>
                 seq.max_frame_width,
                 seq.max_frame_height,
                 seq.color.bit_depth,
+                u16::from(seq.color.matrix_coefficients),
             )));
         }
     }
