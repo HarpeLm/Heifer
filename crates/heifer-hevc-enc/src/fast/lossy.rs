@@ -23,6 +23,13 @@ const ROUND: u32 = 21;
 /// Estimated bits of a level that is not zero, in quarters, besides those of its magnitude.
 const LEVEL_BITS: u32 = 6;
 
+/// Bits below which a block of 32×32, or of 16×16 samples is not split.
+const ENOUGH_32: u32 = 80;
+const ENOUGH_16: u32 = 60;
+
+/// The mean logarithm of the variance below which 32×32 blocks are tried before smaller ones.
+const FLAT: f64 = 2.0;
+
 /// 8×8 blocks that cost fewer bits than this are not split.
 const SMALL_FROM: u32 = 60;
 
@@ -81,9 +88,10 @@ pub(crate) fn encode_lossy(
         bit_depth: planes.bit_depth,
         qp: params.qp,
         qps: Vec::new(),
+        energies: Vec::new(),
         initial: Contexts::new(params.qp),
     };
-    picture.qps = picture.adapted_qps(config.threads);
+    picture.adapt_qps(config.threads);
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
     let edges: Vec<OnceLock<Edge>> = (0..rows * columns).map(|_| OnceLock::new()).collect();
@@ -143,6 +151,8 @@ struct Picture<'a> {
     qp: i32,
     /// The QP of each coding tree block.
     qps: Vec<i32>,
+    /// How busy each coding tree block is: the mean logarithm of the variance of its quarters.
+    energies: Vec<f64>,
     initial: Contexts,
 }
 
@@ -187,12 +197,9 @@ impl Quantizer {
 impl Picture<'_> {
     /// The QP of each tree block: lower where the picture is smooth, higher where it is busy, as
     /// in the other presets.
-    fn adapted_qps(&self, threads: usize) -> Vec<i32> {
+    fn adapt_qps(&mut self, threads: usize) {
         let plane = &self.src[0];
         let columns = self.width / CTB;
-        if columns * self.height == CTB {
-            return vec![self.qp];
-        }
         let shift = self.bit_depth - 8;
         let energies = for_rows(
             self.height / CTB,
@@ -222,13 +229,14 @@ impl Picture<'_> {
         )
         .concat();
         let mean = energies.iter().sum::<f64>() / energies.len() as f64;
-        energies
+        self.qps = energies
             .iter()
             .map(|e| {
                 let delta = (1.2 * (e - mean)).round() as i32;
                 (self.qp + delta.clamp(-8, 8)).clamp(0, 51)
             })
-            .collect()
+            .collect();
+        self.energies = energies;
     }
 
     /// The QPs of the three planes for a luma QP, with the offset of the bit depth.
@@ -264,7 +272,8 @@ impl Picture<'_> {
         let columns = self.width / CTB;
         for x in 0..columns {
             let quantizers = self.quantizers(self.qps[row * columns + x])[0];
-            self.decide(x * CTB, y0, &quantizers, &mut modes, units);
+            let flat = self.energies[row * columns + x] < FLAT;
+            self.decide((x * CTB, y0), flat, &quantizers, &mut modes, units);
             ends.push(units.len());
         }
         let mut depths = Depths::new(self.width, y0, units);
@@ -291,6 +300,7 @@ impl Picture<'_> {
             wait(1, decoded, &mut depths);
         }
         let mut coder = Coder::new(*start.wait(), std::mem::take(bytes));
+        let (mut levels, mut exact) = ([[[0; 16]; 64]; 3], [[0; 16]; 64]);
         let mut qp = self.qp;
         let mut from = 0;
         for (i, &end) in ends.iter().enumerate() {
@@ -305,6 +315,8 @@ impl Picture<'_> {
                 delta: Some(target - qp),
                 modes: &modes,
                 decoded,
+                levels: &mut levels,
+                exact: &mut exact,
                 y0,
             };
             let at = (i * CTB, y0);
@@ -348,40 +360,65 @@ impl Picture<'_> {
     /// Chooses how to code a coding tree block.
     fn decide(
         &self,
-        x: usize,
-        y: usize,
+        (x, y): (usize, usize),
+        flat: bool,
         quantizers: &[Quantizer; 4],
         modes: &mut Modes,
         units: &mut Vec<Unit>,
     ) {
         let first = units.len();
-        let (whole, mode) = self.try_block::<32, 16>(x, y, &quantizers[3], modes);
+        // Flat areas stop at the first blocks tried.
+        let mut whole = (u32::MAX, 0);
+        if flat {
+            whole = self.try_block::<32, 16>(x, y, &quantizers[3], modes);
+        }
         let mut split = 0;
-        for k in 0..4 {
-            let (x, y) = (x + (k & 1) * 16, y + (k >> 1) * 16);
-            let first = units.len();
-            let (whole, mode) = self.try_block::<16, 8>(x, y, &quantizers[2], modes);
-            let mut four = 0;
+        if whole.0 > ENOUGH_32 * BIT {
+            for k in 0..4 {
+                let (x, y) = (x + (k & 1) * 16, y + (k >> 1) * 16);
+                split += self.decide16(x, y, quantizers, modes, units);
+            }
+            // Where a quarter was split, the whole never wins.
+            if !flat && units.len() == first + 4 {
+                whole = self.try_block::<32, 16>(x, y, &quantizers[3], modes);
+            }
+        }
+        if whole.0 <= split || split == 0 {
+            units.truncate(first);
+            units.push(Unit::new(x, y, 5, whole.1));
+            modes.set(x, y, 32, whole.1);
+        }
+    }
+
+    /// Chooses how to code 16×16 samples; returns their cost.
+    fn decide16(
+        &self,
+        x: usize,
+        y: usize,
+        quantizers: &[Quantizer; 4],
+        modes: &mut Modes,
+        units: &mut Vec<Unit>,
+    ) -> u32 {
+        let first = units.len();
+        let (whole, mode) = self.try_block::<16, 8>(x, y, &quantizers[2], modes);
+        if whole > ENOUGH_16 * BIT {
+            let mut split = 0;
             for k in 0..4 {
                 let (x, y) = (x + (k & 1) * 8, y + (k >> 1) * 8);
                 let (cost, mode) = self.try_block::<8, 4>(x, y, &quantizers[1], modes);
                 modes.set(x, y, 8, mode);
                 let mut unit = Unit::new(x, y, 3, mode);
-                four += self.try_small(&mut unit, cost, &quantizers[0], modes);
+                split += self.try_small(&mut unit, cost, &quantizers[0], modes);
                 units.push(unit);
             }
-            split += four.min(whole);
-            if whole <= four {
-                units.truncate(first);
-                units.push(Unit::new(x, y, 4, mode));
-                modes.set(x, y, 16, mode);
+            if split < whole {
+                return split;
             }
         }
-        if whole <= split {
-            units.truncate(first);
-            units.push(Unit::new(x, y, 5, mode));
-            modes.set(x, y, 32, mode);
-        }
+        units.truncate(first);
+        units.push(Unit::new(x, y, 4, mode));
+        modes.set(x, y, 16, mode);
+        whole
     }
 
     /// Splits the 8×8 unit, of cost `cost`, into 4×4 blocks if that is better; returns its cost.
@@ -558,9 +595,8 @@ impl Picture<'_> {
         }
         let log2 = unit.log2 - u8::from(unit.four);
         let log2_chroma = if self.half == 1 { unit.log2 - 1 } else { log2 };
-        let mut levels = [[[0; 16]; 64]; 3];
         let mut coded = [[false; 3]; 4];
-        for c in 0..self.src.len() {
+        for (c, _) in self.src.iter().enumerate() {
             let (log2, blocks) = if c == 0 {
                 (log2, blocks)
             } else {
@@ -569,12 +605,11 @@ impl Picture<'_> {
             for k in 0..blocks {
                 let (x, y) = (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
                 let at = (c, x, y, unit.blocks[k].mode);
-                let levels = &mut levels[c][k..];
                 coded[k][c] = match log2 {
-                    2 => self.code_block::<4, 2>(at, block, levels),
-                    3 => self.code_block::<8, 4>(at, block, levels),
-                    4 => self.code_block::<16, 8>(at, block, levels),
-                    _ => self.code_block::<32, 16>(at, block, levels),
+                    2 => self.code_block::<4, 2>(at, k, block),
+                    3 => self.code_block::<8, 4>(at, k, block),
+                    4 => self.code_block::<16, 8>(at, k, block),
+                    _ => self.code_block::<32, 16>(at, k, block),
                 };
             }
         }
@@ -602,7 +637,7 @@ impl Picture<'_> {
             }
             if coded[k][0] {
                 let scan = scan_of(unit.blocks[k].mode, log2);
-                code_levels(coder, &levels[0][k..], log2, true, scan);
+                code_levels(coder, &block.levels[0][k..], log2, true, scan);
             }
             // One block of chroma comes after the last one of luma.
             let k = if chroma_blocks == blocks {
@@ -615,7 +650,7 @@ impl Picture<'_> {
             for c in 1..3 {
                 if coded[k][c] {
                     let scan = self.chroma_scan(unit.blocks[k].mode, log2_chroma);
-                    code_levels(coder, &levels[c][k..], log2_chroma, false, scan);
+                    code_levels(coder, &block.levels[c][k..], log2_chroma, false, scan);
                 }
             }
         }
@@ -627,14 +662,14 @@ impl Picture<'_> {
         scan_of(mode, log2 + self.half as u8)
     }
 
-    /// Predicts, transforms, quantizes and decodes the block of plane `c` of the unit at `(x, y)`;
-    /// returns whether it has levels.
+    /// Predicts, transforms, quantizes and decodes the block of plane `c` of the unit at `(x, y)`,
+    /// whose levels go from the 4×4 block `first` of the buffer on; returns whether it has levels.
     #[inline(never)]
     fn code_block<const N: usize, const H: usize>(
         &self,
         (c, x, y, mode): (usize, usize, usize, u8),
+        first: usize,
         block: &mut Block<'_>,
-        out: &mut [[i16; 16]],
     ) -> bool {
         let half = if c > 0 { self.half } else { 0 };
         let stride = self.width >> half;
@@ -691,16 +726,17 @@ impl Picture<'_> {
         }
         let any = levels.as_flattened().iter().fold(0, |a, l| a | l) != 0;
         if any {
-            to_blocks(&levels, &mut out[..]);
-            let mut fine = [[0; 16]; 64];
-            to_blocks(&exact, &mut fine);
+            let out = &mut block.levels[c][first..][..N * N / 16];
+            let fine = &mut block.exact[..N * N / 16];
+            to_blocks(&levels, out);
+            to_blocks(&exact, fine);
             let log2 = N.ilog2() as u8;
             let scan = if c == 0 {
                 scan_of(mode, log2)
             } else {
                 self.chroma_scan(mode, log2)
             };
-            for (k, (block, fine)) in out[..N * N / 16].iter_mut().zip(&fine).enumerate() {
+            for (k, (block, fine)) in out.iter_mut().zip(fine).enumerate() {
                 let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
                 let negative = |p: usize| coefficients[j + p / 4][i + p % 4] < 0;
                 if let Some((p, level)) = hide_sign(block, fine, scan, negative) {
@@ -756,6 +792,9 @@ struct Block<'a> {
     delta: Option<i32>,
     modes: &'a Modes,
     decoded: &'a mut [Vec<u16>; 3],
+    levels: &'a mut [Levels; 3],
+    /// The magnitudes of a block of coefficients in 1/64 of a level.
+    exact: &'a mut [[u16; 16]; 64],
     /// First line of the row.
     y0: usize,
 }
