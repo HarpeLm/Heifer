@@ -1,6 +1,6 @@
 # Roadmap
 
-heifer is a pure-Rust HEIC and AVIF decoder and encoder. The goal is not to copy every codec of
+heifer is a pure-Rust HEIC, AVIF and WebP decoder and encoder. The goal is not to copy every codec of
 libheif: it is to be the best library for HEVC- and AV1-coded HEIF files, with a small wasm build,
 no C toolchain and a permissive licence.
 
@@ -147,6 +147,17 @@ with `heifer-av1-dec` and `dav1d`.
 - `.avis` inter compression (`1.3.0`, #28): inherited CDFs (`primary_ref_frame`), `skip_mode`, and
   inter TX splitting.
 
+### WebP encoding and decoding (next release)
+
+Two new crates, `heifer-webp-dec` and `heifer-webp-enc`, behind the `webp` and `webp-encoder`
+features, off by default until they have been fuzzed and released once.
+
+- Decoding: lossy (VP8), lossless (VP8L), alpha and animations, with the exact pixels of libwebp.
+- Encoding: the same, with the four speed presets, ICC, EXIF and XMP. Files do not depend on the
+  number of threads.
+- Library, `HeifEncoder` and CLI. WebP files have no regions, thumbnails, gain maps or HDR, and their
+  metadata cannot be edited without encoding again.
+
 ## Next
 
 ### Product consolidation
@@ -188,12 +199,13 @@ friction rather than adding another large codec subsystem:
 
 ### 5. Smaller items
 
+- WebP: less memory for the lossless `Slow` preset on very large images, and WebP in heifer-js.
 - Advanced HEVC encoder parameters for users who need them.
 
 ## Out of scope
 
 These codecs and features belong to other libraries. Adding them to the core would break the
-pure-Rust, lightweight HEVC/AV1 promise.
+pure-Rust, lightweight HEVC/AV1/WebP promise.
 
 - VVC / H.266, AVC / H.264: no mature pure-Rust implementation.
 - JPEG and JPEG 2000 inside HEIF.

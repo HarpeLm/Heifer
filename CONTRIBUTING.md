@@ -5,13 +5,13 @@ it before opening a pull request.
 
 ## Scope
 
-heifer decodes and encodes HEIC and AVIF files: still images, and `.heics` and `.avis` image
-sequences. It is deliberately narrow:
+heifer decodes and encodes HEIC, AVIF and WebP files: still images, `.heics` and `.avis` image
+sequences, and WebP animations. It is deliberately narrow:
 
 - **Pure Rust.** No C or C++ dependency, no system library, no build script that needs one.
   `#![forbid(unsafe_code)]` is a workspace lint, and the workspace must build for
   `wasm32-unknown-unknown`.
-- **HEVC and AV1 only.** VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
+- **HEVC, AV1 and WebP only.** VVC, AVC, JPEG-in-HEIF and JPEG 2000 are other codecs and out of scope.
   Uncompressed (`unci`) items are the one deliberate exception.
 - **Additive API.** Existing public signatures do not change in a patch release. New behaviour
   goes behind a new function, an option field with a default, or a new type.
@@ -37,19 +37,20 @@ The last command needs `rustup target add wasm32-unknown-unknown`. For a change 
 decoder, also run the conformance suite (see "Conformance" in the README). For a change to the
 AV1 decoder, fuzz it with `./scripts/fuzz.sh 15m av1`, and compare its output with dav1d's by
 setting `HEIFER_DAV1D` to a `dav1d` binary before running the tests (the tests that need it skip
-without it). For a change to a parser, fuzz the affected target with
+without it). For a change to the WebP codecs, have `cwebp`, `dwebp`, `webpinfo` and `webpmux` in the
+`PATH`: their tests compare with these and skip without them. For a change to a parser, fuzz the affected target with
 `./scripts/fuzz.sh 30m <target>` (nightly toolchain and `cargo install cargo-fuzz`).
 
 ## Crates and features
 
 Each codec lives in its own crates, one for decoding and one for encoding (`heifer-hevc-dec`,
-`heifer-hevc-enc`, `heifer-av1-dec`, `heifer-av1-enc`). Types that every codec shares and that need
+`heifer-hevc-enc`, `heifer-av1-dec`, `heifer-av1-enc`, `heifer-webp-dec`, `heifer-webp-enc`). Types that every codec shares and that need
 no codec (`Image`, `Sample`, `DecodeControl`) live in `heifer-core`, which has no dependencies.
 `heifer` ties them together, and each codec crate is an optional dependency behind its own feature:
 
-- the decoder feature is named after the format (`heic`, `avif`);
-- the encoder feature adds `-encoder` and enables the decoder feature (`avif-encoder`; `encoder`
-  is the older HEIC name and stays for compatibility);
+- the decoder feature is named after the format (`heic`, `avif`, `webp`);
+- the encoder feature adds `-encoder` and enables the decoder feature (`avif-encoder`,
+  `webp-encoder`; `encoder` is the older HEIC name and stays for compatibility);
 - a new codec is off by default until it has been fuzzed and released once;
 - every codec crate gets `opt-level = 3` under `[profile.dev.package.<crate>]` in the workspace
   `Cargo.toml`, so that debug builds and tests stay fast.

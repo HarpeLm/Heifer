@@ -254,7 +254,7 @@ let iptc: Option<Vec<u8>> = meta.iptc;         // raw IPTC-IIM block (parsed via
 ```
 
 `heifer::read_metadata` never decodes the picture, so it is cheap. To inspect dimensions, bit
-depth, alpha presence and container kind (`heic`/`heif`/`heics`/`avif`) without decoding pixels
+depth, alpha presence and container kind (`heic`/`heif`/`heics`/`avif`/`webp`) without decoding pixels
 either, use `read_info` (or `read_info_reader` from a `Read + Seek`):
 
 ```rust
@@ -430,7 +430,9 @@ typed [`heifer::Error`](https://docs.rs/heifer/latest/heifer/enum.Error.html):
 | `Error::Container` | the HEIF container is invalid |
 | `Error::Hevc` | the HEVC bitstream could not be decoded |
 | `Error::Av1` | the AV1 bitstream could not be decoded (`avif` feature) |
+| `Error::WebP` | the WebP file could not be decoded (`webp` feature) |
 | `Error::Encode` | HEVC encoding failed (`encoder` feature) |
+| `Error::WebPEncode` | WebP encoding failed (`webp-encoder` feature) |
 | `Error::Unsupported(String)` | a feature `heifer` does not implement yet (e.g. a non-RGB, non-grey ICC profile such as CMYK/Lab) |
 | `Error::Invalid(&'static str)` | the file is internally inconsistent |
 

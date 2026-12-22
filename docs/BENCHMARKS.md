@@ -161,3 +161,45 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 | `heifer (medium, q=60)` | 11.7 KB | 115 ms | 30 ms | 41.1 dB |
 | `heifer (medium, q=85)` | 21.9 KB | 132 ms | 30 ms | 45.7 dB |
 | `avifenc (aom s6, q=60)` | 18.9 KB | 316 ms | 60 ms | 46.1 dB |
+
+## WebP
+
+Against libwebp 1.6.0. Times are those of the codec alone, without PNG: in-process for heifer, printed by `cwebp -v` and `dwebp -v` (in whole milliseconds) for libwebp, whose tools only have `-mt` to use more threads.
+
+### WebP decoding
+
+To RGBA, median of 5 runs. Files made by `cwebp` and `img2webp`; `dwebp` does not read animations.
+
+| File | Size | heifer, 1 thread | `dwebp` | heifer, 10 threads | `dwebp -mt` | Same pixels |
+|---|---|---|---|---|---|---|
+| lossy, 2 MP | 201 KB | 8.9 ms | 10.0 ms | 5.5 ms | 8.0 ms | yes |
+| lossy, 12 MP | 530 KB | 33.9 ms | 37.0 ms | 14.4 ms | 24.0 ms | yes |
+| lossy with alpha | 42 KB | 3.3 ms | 4.0 ms | 1.6 ms | 3.0 ms | yes |
+| lossless photo | 1307 KB | 11.5 ms | 19.0 ms | 11.4 ms | 19.0 ms | yes |
+| lossless graphics | 59 KB | 1.9 ms | 3.0 ms | 1.8 ms | 3.0 ms | yes |
+| lossy animation, 10 frames | 81 KB | 5.9 ms | — | 1.5 ms | — | — |
+| lossless animation, 10 frames | 1079 KB | 15.0 ms | — | 3.9 ms | — | — |
+
+### Lossy WebP encoding (`photo.png`)
+
+Qualities 40 to 95. BD-rate against `heifer-medium` (negative: smaller files at equal quality), mean of the median times of 3 runs. The times of `cwebp` leave out the conversion to YUV, which it does while it reads the PNG.
+
+| Encoder | BD-rate (PSNR) | BD-rate (SSIM) | 1 thread | 10 threads (`-mt`) |
+|---|---|---|---|---|
+| `heifer-fast` | +9.3% | +2.0% | 34 ms | 10 ms |
+| `heifer-medium` | reference | reference | 74 ms | 18 ms |
+| `heifer-slow` | -1.1% | +0.6% | 147 ms | 29 ms |
+| `cwebp -m 4` | +3.6% | +8.6% | 87 ms | 82 ms |
+| `cwebp -m 6` | +1.2% | +6.8% | 163 ms | 158 ms |
+
+### Lossless WebP encoding
+
+Size of each image, and time for all of them (median of 3 runs).
+
+| Encoder | `photo` | `graphics` | `alpha` | 1 thread | 10 threads (`-mt`) |
+|---|---|---|---|---|---|
+| `heifer-fast` | 1296.5 KB | 62.1 KB | 80.5 KB | 264 ms | 157 ms |
+| `heifer-medium` | 1206.6 KB | 58.4 KB | 76.5 KB | 804 ms | 365 ms |
+| `heifer-slow` | 1191.8 KB | 58.0 KB | 73.1 KB | 12596 ms | 4080 ms |
+| `cwebp -z 6` | 1307.1 KB | 58.7 KB | 77.7 KB | 923 ms | 924 ms |
+| `cwebp -z 9` | 1284.4 KB | 57.7 KB | 76.2 KB | 13929 ms | 7966 ms |
