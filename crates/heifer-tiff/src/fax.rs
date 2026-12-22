@@ -236,6 +236,170 @@ fn fill(row: &mut [u8], start: usize, end: usize) {
     }
 }
 
+/// Appends rows of `width` samples, 0 for black and 255 for white, to `out`. Fails on any other
+/// value.
+pub(crate) fn encode(
+    pixels: &[u8],
+    coding: Coding,
+    width: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut bits = Writer {
+        out,
+        buffer: 0,
+        count: 0,
+    };
+    let mut above = vec![width];
+    let mut changes = Vec::new();
+    for row in pixels.chunks_exact(width) {
+        find_changes(row, &mut changes)?;
+        match coding {
+            Coding::Rows => bits.align(),
+            Coding::Group3 { .. } => bits.put(END_OF_LINE, 12),
+            Coding::Group4 => {
+                write_against(&mut bits, &above, &changes, width);
+                std::mem::swap(&mut above, &mut changes);
+                continue;
+            }
+        }
+        let mut start = 0;
+        for (index, &end) in changes.iter().enumerate() {
+            bits.run([&WHITE, &BLACK][index % 2], end - start);
+            start = end;
+        }
+    }
+    if coding == Coding::Group4 {
+        // The end of the data.
+        bits.put(END_OF_LINE, 12);
+        bits.put(END_OF_LINE, 12);
+    }
+    bits.align();
+    Ok(())
+}
+
+const END_OF_LINE: u32 = 1;
+
+/// Finds where the colour changes in a row, to black at even indices. The width ends the list.
+fn find_changes(row: &[u8], changes: &mut Vec<usize>) -> Result<(), Error> {
+    changes.clear();
+    let mut colour = 255u8;
+    let mut at = 0;
+    while at < row.len() {
+        // Eight samples of the same colour, or the first one of the other.
+        if let Some(samples) = row[at..].first_chunk::<8>() {
+            let different = u64::from_le_bytes(*samples) ^ u64::from_le_bytes([colour; 8]);
+            let same = (different.trailing_zeros() / 8) as usize;
+            at += same;
+            if same == 8 {
+                continue;
+            }
+        } else if row[at] == colour {
+            at += 1;
+            continue;
+        }
+        colour = !colour;
+        if row[at] != colour {
+            return Err(Error::InvalidImage(
+                "fax needs samples that are black or white",
+            ));
+        }
+        changes.push(at);
+    }
+    changes.push(row.len());
+    Ok(())
+}
+
+/// Codes a row against the row above (T.4 section 4.2, T.6).
+fn write_against(bits: &mut Writer<'_>, above: &[usize], changes: &[usize], width: usize) {
+    let change = |list: &[usize], index: usize| list.get(index).copied().unwrap_or(width);
+    let mut at = 0;
+    // The next change of this row, whose parity is the current colour, and the first one of the
+    // row above that is after `at` and towards the other colour.
+    let mut next = 0;
+    let mut index = 0;
+    // The first pixel counts as after the start of the row.
+    let mut first = true;
+    while at < width {
+        while change(above, index) <= at && change(above, index) < width && !first {
+            index += 2;
+        }
+        let (reference, end) = (change(above, index), change(changes, next));
+        let below = change(above, index + 1);
+        if below < end {
+            // Both changes of the row above come first: they have no part here.
+            bits.put(0b0001, 4);
+            at = below;
+        } else {
+            let vertical = match end as i64 - reference as i64 {
+                0 => Some((0b1, 1)),
+                1 => Some((0b011, 3)),
+                -1 => Some((0b010, 3)),
+                2 => Some((0b00_0011, 6)),
+                -2 => Some((0b00_0010, 6)),
+                3 => Some((0b000_0011, 7)),
+                -3 => Some((0b000_0010, 7)),
+                _ => None,
+            };
+            if let Some((code, length)) = vertical {
+                bits.put(code, length);
+                at = end;
+                next += 1;
+                index = if index > 0 { index - 1 } else { 1 };
+            } else {
+                bits.put(0b001, 3);
+                let last = change(changes, next + 1);
+                let codes = [&WHITE, &BLACK];
+                bits.run(codes[next % 2], end - at);
+                bits.run(codes[1 - next % 2], last - end);
+                at = last;
+                next += 2;
+            }
+        }
+        first = false;
+    }
+}
+
+/// Bits written from the most significant one down.
+struct Writer<'a> {
+    out: &'a mut Vec<u8>,
+    buffer: u64,
+    count: u32,
+}
+
+impl Writer<'_> {
+    /// Writes at most 32 bits.
+    fn put(&mut self, value: u32, length: u32) {
+        self.buffer = self.buffer << length | u64::from(value);
+        self.count += length;
+        if self.count >= 32 {
+            self.count -= 32;
+            let word = (self.buffer >> self.count) as u32;
+            self.out.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    /// Writes a run: as many multiples of 64 as it takes, then a length below 64.
+    fn run(&mut self, codes: &Codes, mut length: usize) {
+        while length >= 64 {
+            let part = (length / 64).min(40);
+            let (bits, code) = codes[63 + part];
+            self.put(code.into(), bits.into());
+            length -= 64 * part;
+        }
+        let (bits, code) = codes[length];
+        self.put(code.into(), bits.into());
+    }
+
+    /// Fills the last byte with zeros.
+    fn align(&mut self) {
+        self.put(0, self.count.wrapping_neg() % 8);
+        while self.count > 0 {
+            self.count -= 8;
+            self.out.push((self.buffer >> self.count) as u8);
+        }
+    }
+}
+
 /// MSB-first bits. Past the end of the input it gives zeros, and counts them.
 struct Bits<'a> {
     input: &'a [u8],
