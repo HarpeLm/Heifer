@@ -143,7 +143,9 @@ fn choose_cache(
         place.advance(t.pixels(), width);
     }
     let (first, last) = coding.cache_bits;
-    let trials = threads::map((last - first) as usize + 1, workers, |i| {
+    // Each looks up all the sampled pixels.
+    let together = workers.min((1 << 28) / sample.len()).max(1);
+    let trials = threads::map((last - first) as usize + 1, together, |i| {
         let bits = first as usize + i;
         let layout = Layout {
             cache_bits: bits as u32,
@@ -174,15 +176,15 @@ fn choose_cache(
         }
         let groups = counts.chunks_exact(symbols);
         let total: f32 = groups.map(|c| total_bits(c, layout)).sum();
+        index.hits = Vec::new();
         (total, index)
     });
     let best = trials.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
     let Some((_, mut index)) = best.filter(|b| b.1.bits > 0) else {
         return (0, Vec::new(), Some(groups));
     };
-    if step > 1 {
-        index.hits = lz77::cache_hits(px, index.bits as u32);
-    }
+    drop((sample, singles));
+    index.hits = lz77::cache_hits(px, index.bits as u32);
     let mut place = Place::default();
     for t in tokens {
         if t.length == 0 {
