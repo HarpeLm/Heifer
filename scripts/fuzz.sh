@@ -140,8 +140,8 @@ run av1_encode    "$(share 1)" -max_len=8192
 run webp          "$(share 1)" -dict=dicts/webp.dict -max_len=400000
 run webp_encode   "$(share 1)" -max_len=8192
 
-# Why up to 5 problem inputs fail: in fork mode, libFuzzer only logs "deadly signal". The lines are
-# indented, for GitHub to take none as a command, and cut, as an assertion can print whole images.
+# Why up to 5 problem inputs fail: in fork mode, libFuzzer only logs "deadly signal". The lines have
+# a prefix, for GitHub to take none as a command, and are cut, as an assertion can print whole images.
 explain() {
   local file
   while read -r file; do
@@ -149,7 +149,7 @@ explain() {
     { cargo +nightly fuzz run -O -s none "$(basename "$(dirname "$file")")" "$file" -- \
         -rss_limit_mb=2048 -timeout=20 -malloc_limit_mb=1024 2>&1 < /dev/null || true; } \
       | { grep -a -m 1 -A 3 -e 'panicked at' -e 'ERROR: libFuzzer' || echo "no failure this time"; } \
-      | cut -c 1-300 | sed 's/^/    /'
+      | cut -c 1-300 | sed 's/^/    | /'
   done < <(find artifacts -type f | head -n 5)
 }
 
