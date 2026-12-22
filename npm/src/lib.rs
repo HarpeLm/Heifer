@@ -170,6 +170,13 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, JsError> {
     Ok(heifer::decode_srgb_rgba8(bytes, &base_options())?.into())
 }
 
+/// Decodes every top-level image of a HEIC/HEIF file to 8-bit sRGB RGBA.
+#[wasm_bindgen]
+pub fn decode_all(bytes: &[u8]) -> Result<Vec<Decoded>, JsError> {
+    let images = heifer::decode_all_srgb_rgba8(bytes, &base_options())?;
+    Ok(images.into_iter().map(Decoded::from).collect())
+}
+
 /// Decodes the primary image of a HEIC/HEIF file to 8-bit Display P3 RGBA.
 #[wasm_bindgen]
 pub fn decode_display_p3(bytes: &[u8]) -> Result<Decoded, JsError> {
