@@ -9,49 +9,52 @@
 use crate::predict::Sample;
 use crate::spec_tables::{SUBPEL_FILTERS, WARPED_FILTERS};
 
-/// What a filter reads: the arithmetic wide enough for its sums.
+/// How the samples of a depth are filtered.
 pub trait Lanes: Copy {
-    type Acc: Copy + Default;
-    /// What `Raw` predictions made of these samples are less by.
+    /// What holds the sum of a filter with half taps: 16 bits are enough for 255 * 92.
+    type Acc: Acc;
+    /// What `Raw` predictions made of these samples are less by: with 10 and 12 bits they go from
+    /// -20588 to 36956.
     const BIAS: i32;
-    fn mla(acc: Self::Acc, v: Self, tap: i16) -> Self::Acc;
-    /// `(acc + round) >> shift`.
-    fn shift(acc: Self::Acc, round: i16, shift: u32) -> i16;
 }
 
 impl Lanes for u8 {
     type Acc = i16;
     const BIAS: i32 = 0;
+}
+
+impl Lanes for u16 {
+    type Acc = i32;
+    const BIAS: i32 = 1 << 13;
+}
+
+pub trait Acc: Copy + Default {
+    fn mla(self, v: i16, tap: i16) -> Self;
+    /// `(self + round) >> shift`, which fits in 16 bits.
+    fn shift(self, round: i32, shift: u32) -> i16;
+}
+
+impl Acc for i16 {
     #[inline(always)]
-    fn mla(acc: i16, v: Self, tap: i16) -> i16 {
-        // With half taps, sums are at most 255 * 92.
-        acc.wrapping_add(i16::from(v).wrapping_mul(tap))
+    fn mla(self, v: i16, tap: i16) -> i16 {
+        self.wrapping_add(v.wrapping_mul(tap))
     }
     #[inline(always)]
-    fn shift(acc: i16, round: i16, shift: u32) -> i16 {
-        acc.wrapping_add(round) >> shift
+    fn shift(self, round: i32, shift: u32) -> i16 {
+        self.wrapping_add(round as i16) >> shift
     }
 }
 
-macro_rules! wide_lanes {
-    ($t:ty, $bias:expr) => {
-        impl Lanes for $t {
-            type Acc = i32;
-            const BIAS: i32 = $bias;
-            #[inline(always)]
-            fn mla(acc: i32, v: Self, tap: i16) -> i32 {
-                acc + i32::from(v as i16) * i32::from(tap)
-            }
-            #[inline(always)]
-            fn shift(acc: i32, round: i16, shift: u32) -> i16 {
-                ((acc + i32::from(round)) >> shift) as i16
-            }
-        }
-    };
+impl Acc for i32 {
+    #[inline(always)]
+    fn mla(self, v: i16, tap: i16) -> i32 {
+        self + i32::from(v) * i32::from(tap)
+    }
+    #[inline(always)]
+    fn shift(self, round: i32, shift: u32) -> i16 {
+        ((self + round) >> shift) as i16
+    }
 }
-// Compounds of 10 and 12 bits reach 36956 and -20588.
-wide_lanes!(u16, 1 << 13);
-wide_lanes!(i16, 0);
 
 /// `Warped_Filters`, longer so that an index on 8 bits needs no check.
 static WARP_TAPS: [[i8; 8]; 256] = {
@@ -187,7 +190,10 @@ impl<S: Sample> RefPlane<'_, S> {
 #[derive(Default)]
 pub(crate) struct Scratch<S> {
     window: Vec<S>,
-    rows: Vec<i16>,
+    /// What the first pass of a filter leaves to the second.
+    first: Vec<i16>,
+    /// A block before it is stored as samples.
+    block: Vec<i16>,
 }
 
 /// The rounding of a sequence's bit depth: `InterRound0`, and the bits that are left after both
@@ -214,18 +220,32 @@ impl Depth {
 /// How predicted samples are kept.
 pub(crate) trait Kind<S: Sample> {
     type Out: Copy;
-    /// The second round of a block filtered in both directions, on half taps: its rounding term
-    /// and shift, then the end result.
-    fn second(d: Depth) -> (i16, u32);
-    /// The rounding term and shift of a block filtered in one direction, on half taps.
-    fn vertical(d: Depth) -> (i16, u32);
-    fn horizontal(d: Depth) -> (i16, u32);
-    fn copy(v: S, d: Depth) -> Self::Out;
-    fn end(v: i16, max: i16) -> Self::Out;
     /// `InterRound1`.
     fn round1(d: Depth) -> u32;
     /// From a value after both rounds.
     fn rounded(v: i32, max: i16) -> Self::Out;
+    /// From one that may have wrapped past 16 bits.
+    fn end(v: i16, max: i16) -> Self::Out;
+    /// `block( rows )` fills the rows of a `W` samples wide block, `h` of them, with values after
+    /// both rounds less [`Self::BIAS`].
+    fn store<const W: usize>(
+        size: (usize, usize),
+        max: i16,
+        out: &mut [Self::Out],
+        out_stride: usize,
+        buf: &mut Vec<i16>,
+        block: impl FnOnce(&mut [[i16; W]]),
+    );
+    /// A block that is not filtered.
+    fn copy<const W: usize>(
+        src: &[S],
+        stride: usize,
+        size: (usize, usize),
+        d: Depth,
+        out: &mut [Self::Out],
+        out_stride: usize,
+    );
+    const BIAS: i32;
 }
 
 pub(crate) enum Pixels {}
@@ -233,27 +253,7 @@ pub(crate) enum Raw {}
 
 impl<S: Sample> Kind<S> for Pixels {
     type Out = S;
-    #[inline(always)]
-    fn second(d: Depth) -> (i16, u32) {
-        (1 << (12 - d.round0), 13 - d.round0)
-    }
-    #[inline(always)]
-    fn vertical(_: Depth) -> (i16, u32) {
-        (32, 6)
-    }
-    #[inline(always)]
-    fn horizontal(d: Depth) -> (i16, u32) {
-        // Rounded by `InterRound0`, then by the bits left.
-        (32 + (1 << (d.round0 - 2)), 6)
-    }
-    #[inline(always)]
-    fn copy(v: S, _: Depth) -> S {
-        v
-    }
-    #[inline(always)]
-    fn end(v: i16, max: i16) -> S {
-        S::from_i16(v.max(0).min(max))
-    }
+    const BIAS: i32 = 0;
     fn round1(d: Depth) -> u32 {
         14 - d.round0
     }
@@ -261,31 +261,44 @@ impl<S: Sample> Kind<S> for Pixels {
     fn rounded(v: i32, max: i16) -> S {
         S::from_i32_clamped(v, i32::from(max))
     }
+    #[inline(always)]
+    fn end(v: i16, max: i16) -> S {
+        S::from_i16(v.max(0).min(max))
+    }
+    #[inline(always)]
+    fn store<const W: usize>(
+        (w, h): (usize, usize),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+        buf: &mut Vec<i16>,
+        block: impl FnOnce(&mut [[i16; W]]),
+    ) {
+        let rows = at_least(buf, W * h).as_chunks_mut::<W>().0;
+        block(rows);
+        store_pixels(rows, w, max, out, out_stride);
+    }
+    fn copy<const W: usize>(
+        src: &[S],
+        stride: usize,
+        (w, h): (usize, usize),
+        _: Depth,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        for (out, row) in out.chunks_mut(out_stride).zip(src.chunks(stride)).take(h) {
+            if w < W {
+                out[..w].copy_from_slice(&row[..w]);
+            } else {
+                out[..W].copy_from_slice(&row[..W]);
+            }
+        }
+    }
 }
 
 impl<S: Sample> Kind<S> for Raw {
     type Out = i16;
-    #[inline(always)]
-    fn second(_: Depth) -> (i16, u32) {
-        (32, 6)
-    }
-    #[inline(always)]
-    fn vertical(d: Depth) -> (i16, u32) {
-        (1 << (d.round0 - 2), d.round0 - 1)
-    }
-    #[inline(always)]
-    fn horizontal(d: Depth) -> (i16, u32) {
-        <Self as Kind<S>>::vertical(d)
-    }
-    #[inline(always)]
-    fn copy(v: S, d: Depth) -> i16 {
-        (v.to_i16() << d.post).wrapping_sub(S::BIAS as i16)
-    }
-    #[inline(always)]
-    fn end(v: i16, _: i16) -> i16 {
-        // The shifted sum may have wrapped past 16 bits: subtracting the bias wraps it back.
-        v.wrapping_sub(S::BIAS as i16)
-    }
+    const BIAS: i32 = S::BIAS;
     fn round1(_: Depth) -> u32 {
         7
     }
@@ -293,35 +306,135 @@ impl<S: Sample> Kind<S> for Raw {
     fn rounded(v: i32, _: i16) -> i16 {
         (v - S::BIAS) as i16
     }
+    #[inline(always)]
+    fn end(v: i16, _: i16) -> i16 {
+        v.wrapping_sub(S::BIAS as i16)
+    }
+    #[inline(always)]
+    fn store<const W: usize>(
+        (_, h): (usize, usize),
+        _: i16,
+        out: &mut [i16],
+        _: usize,
+        _: &mut Vec<i16>,
+        block: impl FnOnce(&mut [[i16; W]]),
+    ) {
+        // The blocks of a compound are packed, and at least 4 samples wide.
+        block(&mut out.as_chunks_mut::<W>().0[..h]);
+    }
+    fn copy<const W: usize>(
+        src: &[S],
+        stride: usize,
+        (_, h): (usize, usize),
+        d: Depth,
+        out: &mut [i16],
+        _: usize,
+    ) {
+        widen::<S, W>(
+            src,
+            stride,
+            d.post,
+            S::BIAS,
+            &mut out.as_chunks_mut().0[..h],
+        );
+    }
 }
 
-/// A filter of `T` taps, `step` samples apart, over `w`×`h` samples, `N` at a time.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)] // Blocks, their strides, and the filter.
-fn fir<L: Lanes, O: Copy, const N: usize, const T: usize>(
-    src: &[L],
-    (src_stride, step): (usize, usize),
-    (w, h): (usize, usize),
-    taps: &[i16; T],
-    (round, shift): (i16, u32),
-    out: &mut [O],
+/// The first `len` values of `buf`, which only grows.
+pub(crate) fn at_least<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut [T] {
+    if buf.len() < len {
+        buf.resize(len, T::default());
+    }
+    &mut buf[..len]
+}
+
+#[inline(never)]
+fn store_pixels<S: Sample, const W: usize>(
+    rows: &[[i16; W]],
+    w: usize,
+    max: i16,
+    out: &mut [S],
     out_stride: usize,
-    end: impl Fn(i16) -> O,
 ) {
-    let n = w / N;
-    for (r, out) in out.chunks_mut(out_stride).take(h).enumerate() {
-        let rows: [&[[L; N]]; T] =
-            std::array::from_fn(|t| &src[r * src_stride + t * step..][..w].as_chunks().0[..n]);
-        for (k, out) in out[..w].as_chunks_mut::<N>().0[..n].iter_mut().enumerate() {
-            let mut acc = [L::Acc::default(); N];
+    for (out, row) in out.chunks_mut(out_stride).zip(rows) {
+        if w < W {
+            for (out, v) in out[..w].iter_mut().zip(row) {
+                *out = S::from_i16((*v).max(0).min(max));
+            }
+            continue;
+        }
+        let out: &mut [S; W] = out.first_chunk_mut().expect("W samples");
+        for (out, v) in out.iter_mut().zip(row) {
+            *out = S::from_i16((*v).max(0).min(max));
+        }
+    }
+}
+
+/// The samples at `src`, times `1 << shift`, less `bias`.
+#[inline(never)]
+fn widen<S: Sample, const W: usize>(
+    src: &[S],
+    stride: usize,
+    shift: u32,
+    bias: i32,
+    out: &mut [[i16; W]],
+) {
+    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
+        let row: &[S; W] = row.first_chunk().expect("W samples");
+        for (out, v) in out.iter_mut().zip(row) {
+            *out = (v.to_i16() << shift).wrapping_sub(bias as i16);
+        }
+    }
+}
+
+/// A filter along rows, `N` samples at a time: the sums of `taps` rounded by `round` and `shift`.
+#[inline(never)]
+fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
+    src: &[S],
+    stride: usize,
+    taps: [i16; T],
+    round: i32,
+    shift: u32,
+    out: &mut [[i16; W]],
+) {
+    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
+        let row = &row[..W + T - 1];
+        for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+            let mut acc = [S::Acc::default(); N];
             for t in 0..T {
-                let v = &rows[t][k];
+                let v: &[S; N] = row[k * N + t..][..N].try_into().expect("N samples");
                 for i in 0..N {
-                    acc[i] = L::mla(acc[i], v[i], taps[t]);
+                    acc[i] = acc[i].mla(v[i].to_i16(), taps[t]);
                 }
             }
             for i in 0..N {
-                out[i] = end(L::shift(acc[i], round, shift));
+                out[i] = acc[i].shift(round, shift);
+            }
+        }
+    }
+}
+
+/// A filter along columns, `N` at a time.
+#[inline(never)]
+fn vertical<A: Acc, const W: usize, const N: usize, const T: usize>(
+    rows: &[[i16; W]],
+    taps: [i16; T],
+    round: i32,
+    shift: u32,
+    out: &mut [[i16; W]],
+) {
+    for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
+        let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
+        for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+            let mut acc = [A::default(); N];
+            for t in 0..T {
+                let v: &[i16; N] = &rows[t].as_chunks().0[k];
+                for i in 0..N {
+                    acc[i] = acc[i].mla(v[i], taps[t]);
+                }
+            }
+            for i in 0..N {
+                out[i] = acc[i].shift(round, shift);
             }
         }
     }
@@ -335,27 +448,31 @@ fn half<const T: usize>(taps: &[i16; 8], from: usize) -> [i16; T] {
 
 /// The block inter prediction process (§7.11.3.4) from a reference of the frame's size: `w`×`h`
 /// samples at `x`, `y` in 1/1024 samples, with the `InterpFilters` `filters` (vertical first).
+/// `Raw` blocks are packed: their stride is `w`.
 #[allow(clippy::too_many_arguments)] // The block, its source, its destination.
 pub(crate) fn translate<S: Sample, K: Kind<S>>(
     src: &RefPlane<'_, S>,
-    (x, y): (i32, i32),
-    (w, h): (usize, usize),
+    at: (i32, i32),
+    size: (usize, usize),
     filters: [u8; 2],
     d: Depth,
     out: &mut [K::Out],
-    out_stride: usize,
+    stride: usize,
     scratch: &mut Scratch<S>,
 ) {
-    match w {
-        2 => translate_n::<S, K, 2>(src, (x, y), (w, h), filters, d, out, out_stride, scratch),
-        4 => translate_n::<S, K, 4>(src, (x, y), (w, h), filters, d, out, out_stride, scratch),
-        8 => translate_n::<S, K, 8>(src, (x, y), (w, h), filters, d, out, out_stride, scratch),
-        _ => translate_n::<S, K, 16>(src, (x, y), (w, h), filters, d, out, out_stride, scratch),
+    match size.0 {
+        2 | 4 => translate_w::<S, K, 4, 4>(src, at, size, filters, d, out, stride, scratch),
+        8 => translate_w::<S, K, 8, 8>(src, at, size, filters, d, out, stride, scratch),
+        16 => translate_w::<S, K, 16, 16>(src, at, size, filters, d, out, stride, scratch),
+        32 => translate_w::<S, K, 32, 16>(src, at, size, filters, d, out, stride, scratch),
+        64 => translate_w::<S, K, 64, 16>(src, at, size, filters, d, out, stride, scratch),
+        _ => translate_w::<S, K, 128, 16>(src, at, size, filters, d, out, stride, scratch),
     }
 }
 
+/// [`translate()`] of a block `W` samples wide (2 in 4), filtered `N` at a time.
 #[allow(clippy::too_many_arguments)] // As `translate()`.
-fn translate_n<S: Sample, K: Kind<S>, const N: usize>(
+fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     src: &RefPlane<'_, S>,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
@@ -376,64 +493,68 @@ fn translate_n<S: Sample, K: Kind<S>, const N: usize>(
     let taps_h = &SUBPEL_FILTERS[narrow(filters[1], w)][fx];
     let taps_v = &SUBPEL_FILTERS[narrow(filters[0], h)][fy];
     let eight = |taps: &[i16; 8]| taps[0] != 0 || taps[7] != 0;
-    let end = |v| K::end(v, d.max);
+    let Scratch {
+        window,
+        first,
+        block,
+    } = scratch;
+    let round0 = 1 << (d.round0 - 2);
+    let shift1 = K::round1(d) - 1;
+    // Half taps alone, in one direction, round as both would.
+    let one_shift = d.round0 + shift1 - 7;
+    let one_round = 1 << (one_shift - 1);
+    let bias = |shift: u32| K::BIAS << shift;
+    let filter_v = |rows: &[[i16; W]], round: i32, shift: u32, wide: bool, out: &mut [[i16; W]]| {
+        let round = round - bias(shift);
+        match (eight(taps_v), wide) {
+            (true, true) => vertical::<i32, W, N, 8>(rows, half(taps_v, 0), round, shift, out),
+            (false, true) => vertical::<i32, W, N, 6>(rows, half(taps_v, 1), round, shift, out),
+            (true, false) => vertical::<S::Acc, W, N, 8>(rows, half(taps_v, 0), round, shift, out),
+            (false, false) => vertical::<S::Acc, W, N, 6>(rows, half(taps_v, 1), round, shift, out),
+        }
+    };
+    let filter_h = |src: &[S], stride: usize, round: i32, shift: u32, out: &mut [[i16; W]]| {
+        if eight(taps_h) {
+            horizontal::<S, W, N, 8>(src, stride, half(taps_h, 0), round, shift, out);
+        } else {
+            horizontal::<S, W, N, 6>(&src[1..], stride, half(taps_h, 1), round, shift, out);
+        }
+    };
+    // The rows only an 8-tap filter reads are left out with 6 taps.
+    let (above, more) = if eight(taps_v) { (3, 7) } else { (2, 5) };
+    let (size, max) = ((w, h), d.max);
     match (fx != 0, fy != 0) {
         (false, false) => {
-            let (src, stride) = src.window(x, y, w, h, &mut scratch.window);
-            for (out, row) in out.chunks_mut(out_stride).zip(src.chunks(stride)).take(h) {
-                for (out, &v) in out[..w].iter_mut().zip(&row[..w]) {
-                    *out = K::copy(v, d);
-                }
-            }
+            let (src, stride) = src.window(x, y, W, h, window);
+            K::copy::<W>(src, stride, size, d, out, out_stride);
         }
         (true, false) => {
-            let (src, stride) = src.window(x - 3, y, w + 7, h, &mut scratch.window);
-            let round = K::horizontal(d);
-            if eight(taps_h) {
-                let taps = half::<8>(taps_h, 0);
-                fir::<_, _, N, 8>(src, (stride, 1), (w, h), &taps, round, out, out_stride, end);
+            let (src, stride) = src.window(x - 3, y, W + 7, h, window);
+            // Rounded by `InterRound0`, then by the bits left.
+            let round = if one_shift + 1 > d.round0 {
+                one_round + round0
             } else {
-                let (src, taps) = (&src[1..], half::<6>(taps_h, 1));
-                fir::<_, _, N, 6>(src, (stride, 1), (w, h), &taps, round, out, out_stride, end);
-            }
+                one_round
+            };
+            K::store::<W>(size, max, out, out_stride, block, |out| {
+                filter_h(src, stride, round - bias(one_shift), one_shift, out);
+            });
         }
         (false, true) => {
-            let (src, stride) = src.window(x, y - 3, w, h + 7, &mut scratch.window);
-            let (step, round) = ((stride, stride), K::vertical(d));
-            if eight(taps_v) {
-                let taps = half::<8>(taps_v, 0);
-                fir::<_, _, N, 8>(src, step, (w, h), &taps, round, out, out_stride, end);
-            } else {
-                let (src, taps) = (&src[stride..], half::<6>(taps_v, 1));
-                fir::<_, _, N, 6>(src, step, (w, h), &taps, round, out, out_stride, end);
-            }
+            let (src, stride) = src.window(x, y - above, W, h + more, window);
+            let rows = at_least(first, W * (h + more)).as_chunks_mut::<W>().0;
+            widen(src, stride, 0, 0, rows);
+            K::store::<W>(size, max, out, out_stride, block, |out| {
+                filter_v(rows, one_round, one_shift, false, out);
+            });
         }
         (true, true) => {
-            let (src, stride) = src.window(x - 3, y - 3, w + 7, h + 7, &mut scratch.window);
-            if scratch.rows.len() < w * (h + 7) {
-                scratch.rows.resize(w * (h + 7), 0);
-            }
-            let rows = &mut scratch.rows[..w * (h + 7)];
-            let first = (1 << (d.round0 - 2), d.round0 - 1);
-            // Rows only an 8-tap vertical filter reads are left out with 6 taps.
-            let (skip, extra) = if eight(taps_v) { (0, 7) } else { (1, 5) };
-            let src = &src[skip * stride..];
-            let size = (w, h + extra);
-            if eight(taps_h) {
-                let taps = half::<8>(taps_h, 0);
-                fir::<_, _, N, 8>(src, (stride, 1), size, &taps, first, rows, w, |v| v);
-            } else {
-                let (src, taps) = (&src[1..], half::<6>(taps_h, 1));
-                fir::<_, _, N, 6>(src, (stride, 1), size, &taps, first, rows, w, |v| v);
-            }
-            let round = K::second(d);
-            if eight(taps_v) {
-                let taps = half::<8>(taps_v, 0);
-                fir::<_, _, N, 8>(rows, (w, w), (w, h), &taps, round, out, out_stride, end);
-            } else {
-                let taps = half::<6>(taps_v, 1);
-                fir::<_, _, N, 6>(rows, (w, w), (w, h), &taps, round, out, out_stride, end);
-            }
+            let (src, stride) = src.window(x - 3, y - above, W + 7, h + more, window);
+            let rows = at_least(first, W * (h + more)).as_chunks_mut::<W>().0;
+            filter_h(src, stride, round0, d.round0 - 1, rows);
+            K::store::<W>(size, max, out, out_stride, block, |out| {
+                filter_v(rows, 1 << (shift1 - 1), shift1, true, out);
+            });
         }
     }
 }
@@ -682,6 +803,10 @@ mod tests {
                 .collect();
             let got: Vec<i32> = pixels.iter().map(|v| v.to_i32()).collect();
             assert_eq!(got, want, "pixels {case}");
+            // Compounds need blocks of 8x8, which 4:2:0 makes 4 wide.
+            if w < 4 {
+                continue;
+            }
             let mut raw = vec![0; w * h];
             translate::<S, Raw>(&src, (x, y), (w, h), filters, d, &mut raw, w, &mut scratch);
             let got: Vec<i32> = raw.iter().map(|&v| i32::from(v) + S::BIAS).collect();
