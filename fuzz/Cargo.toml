@@ -17,6 +17,7 @@ heifer-hevc-enc = { path = "../crates/heifer-hevc-enc" }
 heifer-av1-enc = { path = "../crates/heifer-av1-enc" }
 heifer-webp-dec = { path = "../crates/heifer-webp-dec" }
 heifer-webp-enc = { path = "../crates/heifer-webp-enc" }
+heifer-tiff = { path = "../crates/heifer-tiff" }
 image = { version = "0.25.8", default-features = false }
 
 # Kept out of the main workspace.
@@ -116,6 +117,13 @@ bench = false
 [[bin]]
 name = "webp_encode"
 path = "fuzz_targets/webp_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tiff"
+path = "fuzz_targets/tiff.rs"
 test = false
 doc = false
 bench = false
