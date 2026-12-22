@@ -211,108 +211,125 @@ impl Decoder {
             ] {
                 data = table.read(data, mode, code)?;
             }
-            let mut bits = Bits::new(data)?;
-            bits.refill();
-            let mut literal_length = bits.take(self.literal_lengths.bits) as usize;
-            let mut offset = bits.take(self.offsets.bits) as usize;
-            let mut match_length = bits.take(self.match_lengths.bits) as usize;
-            let mut recent = self.recent;
-            for index in 0..count {
-                let literal_entry = self.literal_lengths.entries[literal_length & 511];
-                let offset_entry = self.offsets.entries[offset & 511];
-                let match_entry = self.match_lengths.entries[match_length & 511];
-                bits.refill();
-                let value = bits.value(offset_entry) as usize;
-                let length = bits.value(match_entry) as usize;
-                bits.count -= u32::from(offset_entry.extra) + u32::from(match_entry.extra);
-                let rest = u32::from(literal_entry.extra)
-                    + u32::from(literal_entry.bits)
-                    + u32::from(match_entry.bits)
-                    + u32::from(offset_entry.bits);
-                // Nearly never, so that the processor predicts it well.
-                if bits.count < rest {
-                    bits.refill();
-                }
-                let run = bits.value(literal_entry) as usize;
-                if index + 1 < count {
-                    literal_length = bits.next_state(literal_entry);
-                    match_length = bits.next_state(match_entry);
-                    offset = bits.next_state(offset_entry);
-                    bits.count -= rest;
-                } else {
-                    bits.count -= u32::from(literal_entry.extra);
-                }
-
-                let [first, second, third] = recent;
-                let distance = if value > 3 {
-                    recent = [value - 3, first, second];
-                    value - 3
-                } else {
-                    // Without literals, the last offset would only extend the last match.
-                    match value - 1 + usize::from(run == 0) {
-                        0 => first,
-                        1 => {
-                            recent = [second, first, third];
-                            second
-                        }
-                        2 => {
-                            recent = [third, first, second];
-                            third
-                        }
-                        _ => {
-                            let distance = first.wrapping_sub(1);
-                            recent = [distance, first, second];
-                            distance
-                        }
-                    }
-                };
-
-                // Copies of a constant size are much faster; the match overwrites what is too much.
-                if run <= 16
-                    && let (Some(source), Some(target)) = (
-                        literals.first_chunk::<16>(),
-                        out.get_mut(at..)
-                            .and_then(|rest| rest.first_chunk_mut::<16>()),
-                    )
-                {
-                    *target = *source;
-                    literals = &literals[run..];
-                    at += run;
-                } else {
-                    let (source, rest) =
-                        literals.split_at_checked(run).ok_or(Error::Decompression)?;
-                    let taken = run.min(out.len() - at);
-                    out[at..at + taken].copy_from_slice(&source[..taken]);
-                    literals = rest;
-                    at += taken;
-                }
-                if distance == 0 || distance > at - start {
-                    return Err(Error::Decompression);
-                }
-                let end = at + length;
-                if end + 32 <= out.len() {
-                    copy(out, at, distance, end);
-                } else {
-                    let end = end.min(out.len());
-                    for to in at..end {
-                        out[to] = out[to - distance];
-                    }
-                    if end == out.len() {
-                        *position = end;
-                        return Ok(());
-                    }
-                }
-                at = end;
-            }
-            self.recent = recent;
-            if bits.overrun() {
-                return Err(Error::Decompression);
-            }
+            (at, literals) =
+                self.carry_out(data, count, literals, &mut out[start..], at - start)?;
+            at += start;
         }
         let taken = literals.len().min(out.len() - at);
         out[at..at + taken].copy_from_slice(&literals[..taken]);
         *position = at + taken;
         Ok(())
+    }
+
+    /// Carries out `count` sequences, of which `data` has the numbers, from `at`. Gives where they
+    /// end, and the literals left.
+    ///
+    /// A function of its own, so that more of its values stay in registers.
+    #[inline(never)]
+    fn carry_out<'a>(
+        &mut self,
+        data: &[u8],
+        count: usize,
+        mut literals: &'a [u8],
+        out: &mut [u8],
+        mut at: usize,
+    ) -> Result<(usize, &'a [u8]), Error> {
+        let mut bits = Bits::new(data)?;
+        bits.refill();
+        let mut literal_length = bits.take(self.literal_lengths.bits) as usize;
+        let mut offset = bits.take(self.offsets.bits) as usize;
+        let mut match_length = bits.take(self.match_lengths.bits) as usize;
+        let mut recent = self.recent;
+        for index in 0..count {
+            let literal_entry = self.literal_lengths.entries[literal_length & 511];
+            let offset_entry = self.offsets.entries[offset & 511];
+            let match_entry = self.match_lengths.entries[match_length & 511];
+            bits.refill();
+            let value = bits.value(offset_entry) as usize;
+            let length = bits.value(match_entry) as usize;
+            bits.count -= u32::from(offset_entry.extra) + u32::from(match_entry.extra);
+            let rest = u32::from(literal_entry.extra)
+                + u32::from(literal_entry.bits)
+                + u32::from(match_entry.bits)
+                + u32::from(offset_entry.bits);
+            // Nearly never, so that the processor predicts it well.
+            if bits.count < rest {
+                bits.refill();
+            }
+            let run = bits.value(literal_entry) as usize;
+            if index + 1 < count {
+                literal_length = bits.next_state(literal_entry);
+                match_length = bits.next_state(match_entry);
+                offset = bits.next_state(offset_entry);
+                bits.count -= rest;
+            } else {
+                bits.count -= u32::from(literal_entry.extra);
+            }
+
+            let [first, second, third] = recent;
+            let distance = if value > 3 {
+                recent = [value - 3, first, second];
+                value - 3
+            } else {
+                // Without literals, the last offset would only extend the last match.
+                match value - 1 + usize::from(run == 0) {
+                    0 => first,
+                    1 => {
+                        recent = [second, first, third];
+                        second
+                    }
+                    2 => {
+                        recent = [third, first, second];
+                        third
+                    }
+                    _ => {
+                        let distance = first.wrapping_sub(1);
+                        recent = [distance, first, second];
+                        distance
+                    }
+                }
+            };
+
+            // Copies of a constant size are much faster; the match overwrites what is too much.
+            if run <= 16
+                && let (Some(source), Some(target)) = (
+                    literals.first_chunk::<16>(),
+                    out.get_mut(at..)
+                        .and_then(|rest| rest.first_chunk_mut::<16>()),
+                )
+            {
+                *target = *source;
+                literals = &literals[run..];
+                at += run;
+            } else {
+                let (source, rest) = literals.split_at_checked(run).ok_or(Error::Decompression)?;
+                let taken = run.min(out.len() - at);
+                out[at..at + taken].copy_from_slice(&source[..taken]);
+                literals = rest;
+                at += taken;
+            }
+            if distance == 0 || distance > at {
+                return Err(Error::Decompression);
+            }
+            let end = at + length;
+            if end + 32 <= out.len() {
+                copy(out, at, distance, end);
+            } else {
+                let end = end.min(out.len());
+                for to in at..end {
+                    out[to] = out[to - distance];
+                }
+                if end == out.len() {
+                    return Ok((end, &[]));
+                }
+            }
+            at = end;
+        }
+        self.recent = recent;
+        if bits.overrun() {
+            return Err(Error::Decompression);
+        }
+        Ok((at, literals))
     }
 }
 
