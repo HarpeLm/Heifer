@@ -56,8 +56,8 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
     };
     let mut clustering = match plain {
         // The next parse, or a fast one, does with the groups that chose the cache.
-        Some(groups) if coding.fresh == 0 => regroup(px, width, &tokens, layout, groups),
-        _ => group(&tokens, None).unwrap_or_else(|| single_group(px, width, &tokens, layout)),
+        Some(groups) => regroup(px, width, &tokens, layout, groups),
+        None => single_group(px, width, &tokens, layout),
     };
     let mut before = f32::MAX;
     for pass in 0..coding.passes {
@@ -145,8 +145,7 @@ fn choose_cache(
     let (first, last) = coding.cache_bits;
     // Each looks up all the sampled pixels.
     let together = workers.min((1 << 28) / sample.len()).max(1);
-    let trials = threads::map((last - first) as usize + 1, together, |i| {
-        let bits = first as usize + i;
+    let trial = |bits: usize| {
         let layout = Layout {
             cache_bits: bits as u32,
         };
@@ -187,8 +186,29 @@ fn choose_cache(
         let total: f32 = totals.iter().sum();
         index.hits = Vec::new();
         (total, index)
-    });
+    };
+    // Some sizes, then those next to the best as long as they are better.
+    let (first, last) = (first as usize, last as usize);
+    let coarse: Vec<usize> = (first..=last).step_by(CACHE_STEP).collect();
+    let trials = threads::map(coarse.len(), together, |i| trial(coarse[i]));
     let best = trials.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+    let best = best.map(|best| {
+        let start = best.1.bits;
+        [-1isize, 1].into_iter().fold(best, |mut best, step| {
+            while best.1.bits == start || (best.1.bits > start) == (step > 0) {
+                let next = best.1.bits.wrapping_add_signed(step);
+                if !(first..=last).contains(&next) || coarse.contains(&next) {
+                    break;
+                }
+                let new = trial(next);
+                if new.0 >= best.0 {
+                    break;
+                }
+                best = new;
+            }
+            best
+        })
+    });
     let Some((_, mut index)) = best.filter(|b| b.1.bits > 0) else {
         return (0, Vec::new(), Some(groups));
     };
@@ -204,6 +224,9 @@ fn choose_cache(
     }
     (index.bits as u32, index.hits, Some(groups))
 }
+
+/// Distance of the sizes of the colour cache that are tried first.
+const CACHE_STEP: usize = 3;
 
 /// Share of the size that a round of parsing must gain for another one to follow.
 const MIN_GAIN: f32 = 0.0005;
