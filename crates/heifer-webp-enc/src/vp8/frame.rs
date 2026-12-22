@@ -150,7 +150,7 @@ fn first_partition(frame: &Frame<'_>, log2_partitions: u32) -> Vec<u8> {
     w.literal(log2_partitions, 2);
     w.literal(frame.indices[0] as u32, 7);
     // First-order DC, second-order DC and AC, chroma DC and AC.
-    for delta in [0, 0, frame.deltas.y2_ac, 0, 0] {
+    for delta in [0, 0, frame.deltas.y2_ac, frame.deltas.uv_dc, 0] {
         w.optional_signed(delta, 4);
     }
     w.literal(0, 1); // Probabilities need not be kept: there is no other frame.
