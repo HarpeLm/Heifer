@@ -505,15 +505,15 @@ impl Picture<'_> {
             };
             // Of 8 bits, for sums that fit.
             let deeper = self.bit_depth - 8;
+            let (mut block, mut buffer) = ([0; 64], [0; 64]);
             for rows in r.chunks_exact(8) {
                 for i in (0..N).step_by(8) {
-                    let mut block = [[0; 8]; 8];
-                    for (b, r) in block.iter_mut().zip(rows) {
+                    for (b, r) in block.chunks_exact_mut(8).zip(rows) {
                         for (b, r) in b.iter_mut().zip(&r[i..i + 8]) {
                             *b = r >> deeper;
                         }
                     }
-                    cost += satd8(&block) << deeper;
+                    cost += satd8(&mut block, &mut buffer) << deeper;
                 }
             }
             if cost < best.0 {
