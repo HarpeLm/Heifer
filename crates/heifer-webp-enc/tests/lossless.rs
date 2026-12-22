@@ -4,7 +4,7 @@
 //! binary. `cwebp` and `webpinfo` are looked for next to it.
 
 use heifer_webp_enc::vp8l::{encode, encode_alpha};
-use heifer_webp_enc::{Error, SpeedPreset, riff};
+use heifer_webp_enc::{Config, Error, SpeedPreset, riff};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -195,6 +195,134 @@ fn slower_presets_choose_no_worse_transforms() {
     }
 }
 
+/// An icon of few colours with softened edges, on an opaque or a clear ground.
+fn icon(width: u32, height: u32, kind: usize, colours: u32, clear: bool, seed: u32) -> Vec<u8> {
+    let mut random = Random(seed);
+    let period = (random.next() % 40 + 17) as f32;
+    let step = random.next() % 200 + 20;
+    let discs: Vec<[f32; 3]> = (0..4)
+        .map(|_| {
+            let [x, y, r] = [width, height, height / 3].map(|n| (random.next() % n) as f32);
+            [x, y, r + 5.0]
+        })
+        .collect();
+    let steps = colours.min(5) as f32 - 1.0;
+    // How much of a pixel is inside, by the distance to the edge.
+    let soft = |inside: f32| ((inside + 0.5).clamp(0.0, 1.0) * steps) as u32;
+    picture(width, height, |x, y| {
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let apart = |v: f32| (v % period - period / 2.0).abs();
+        let c = match kind {
+            0 => soft(2.0 - apart(fx)) + soft(2.0 - apart(fy)),
+            1 => soft(period * 0.3 - apart(fx).hypot(apart(fy))),
+            2 => x * colours / width,
+            3 => y * colours / height + soft(2.0 - apart(fx)),
+            _ => {
+                let of = |(i, [cx, cy, r]): (usize, &[f32; 3])| {
+                    soft(r - (fx - cx).hypot(fy - cy)) * (i as u32 * colours / 16 + 1)
+                };
+                discs.iter().enumerate().map(of).max().unwrap_or(0)
+            }
+        };
+        let grey = (c % colours * step) as u8;
+        let alpha = if clear && c == 0 { 0 } else { 255 };
+        [grey, grey, if colours > 30 { !grey } else { grey }, alpha]
+    })
+}
+
+/// A gradient without noise, which one predictor suits everywhere.
+fn gradient(width: u32, height: u32, kind: usize, clear: bool, seed: u32) -> Vec<u8> {
+    let mut random = Random(seed);
+    let [a, b, c] = [0; 3].map(|_| (random.next() % 100) as f32 / 25.0 + 1.0);
+    picture(width, height, |x, y| {
+        let (fx, fy) = (x as f32 / width as f32, y as f32 / height as f32);
+        let wave = |v: f32| 127.0 + 120.0 * v.sin();
+        let ramp = |v: f32| v * 63.0;
+        let far = (fx - 0.5).hypot(fy - 0.5);
+        let [r, g, b] = match kind {
+            0 => [ramp(fx * a), ramp(fy * b), ramp((fx + fy) * c / 2.0)],
+            1 => [
+                wave(fx * 5.0 * a),
+                wave(fy * 4.0 * b),
+                wave((fx + fy) * 3.0 * c),
+            ],
+            _ => [ramp(far * a), 255.0 - ramp(far * b), ramp(far * c)],
+        };
+        let alpha = if clear { 255 - y * 255 / height } else { 255 };
+        [r as u8, g as u8, b as u8, alpha as u8]
+    })
+}
+
+fn assert_no_larger(name: &str, width: u32, height: u32, rgba: &[u8]) -> [usize; 4] {
+    let sizes = PRESETS.map(|speed| encode(width, height, rgba, speed, 0).unwrap().len());
+    for pair in sizes.windows(2) {
+        let most = (pair[0] + 8).max(pair[0] * 101 / 100);
+        assert!(pair[1] <= most, "{width}x{height}, {name}: {sizes:?}");
+    }
+    sizes
+}
+
+/// Files of some hundred bytes, where fixed costs mislead the estimates.
+#[test]
+fn slower_presets_are_no_larger_on_icons() {
+    let mut seed = 40;
+    for (w, h) in [(64, 64), (300, 220), (640, 480)] {
+        for kind in 0..5 {
+            for (colours, clear) in [(2, false), (22, false), (60, true)] {
+                seed += 1;
+                let rgba = icon(w, h, kind, colours, clear, seed);
+                assert_no_larger(&format!("icon {kind}, {colours}, {clear}"), w, h, &rgba);
+            }
+        }
+    }
+}
+
+/// What is left of these by a predictor in each tile takes much more than by the same everywhere.
+#[test]
+fn clean_gradients_are_small() {
+    let mut seed = 80;
+    // About a third over what they take.
+    for (w, h, most) in [
+        (200, 150, [850, 1550, 5900]),
+        (480, 270, [6200, 3700, 18600]),
+    ] {
+        for (kind, most) in most.into_iter().enumerate() {
+            for clear in [false, true] {
+                seed += 1;
+                let rgba = gradient(w, h, kind, clear, seed);
+                let sizes = assert_no_larger(&format!("gradient {kind}, {clear}"), w, h, &rgba);
+                assert!(sizes[0] <= most, "{w}x{h}, gradient {kind}: {sizes:?}");
+            }
+        }
+    }
+}
+
+/// Alpha that varies along an edge must not cost a bit for each opaque pixel.
+#[test]
+fn shadows_do_not_cost_all_the_other_pixels() {
+    let (w, h) = (200, 160);
+    let mut random = Random(3);
+    let opaque = picture(w, h, |x, _| {
+        let [r, g, b, _] = random.next().to_le_bytes();
+        [r >> 4, (g >> 4) + (x / 2) as u8, b >> 4, 255]
+    });
+    let mut shadowed = opaque.clone();
+    for (i, p) in shadowed.chunks_exact_mut(4).enumerate() {
+        let x = i as u32 % w;
+        if x < 8 {
+            p[3] = (x * 30) as u8;
+        }
+    }
+    for speed in PRESETS {
+        let [plain, shadow] =
+            [&opaque, &shadowed].map(|p| encode(w, h, p, speed, 0).unwrap().len());
+        assert!(
+            shadow < plain + (w * h / 16) as usize,
+            "{speed:?}: {plain}, {shadow}"
+        );
+    }
+}
+
 /// Payload of a chunk of a WebP file.
 fn chunk<'a>(file: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     let mut rest = &file[12..];
@@ -280,4 +408,81 @@ fn threads_do_not_change_the_output() {
             }
         }
     }
+}
+
+/// A photo with a flat band and hidden pixels, or few colours that come back.
+fn near_pictures(width: u32, height: u32) -> [Vec<u8>; 2] {
+    let mut seed = 5u32;
+    let mut noise = |n: u32| {
+        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+        (seed >> 24) % n
+    };
+    let mut pixels = |photo: bool| {
+        let mut out = Vec::new();
+        for i in 0..width * height {
+            let (x, y) = (i % width, i / width);
+            let v = if photo {
+                (x + y) / 2 + noise(12)
+            } else {
+                x / 9 % 3 * 70 + noise(3)
+            };
+            let [r, g, b] = [v + 30, v, 255 - v].map(|v| v.min(255) as u8);
+            let flat = (20..40).contains(&y);
+            let alpha = if x < 9 { x as u8 * 25 } else { 255 };
+            out.extend(if flat {
+                [90, 80, 70, alpha]
+            } else {
+                [r, g, b, alpha]
+            });
+        }
+        out
+    };
+    [pixels(true), pixels(false)]
+}
+
+#[test]
+fn near_lossless_files_are_smaller_and_near() {
+    let tool = tool("dwebp");
+    let (w, h) = (150, 100);
+    for rgba in near_pictures(w, h) {
+        for speed in [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow] {
+            let config = Config::default().with_lossless(true).with_speed(speed);
+            let exact = heifer_webp_enc::encode(w, h, &rgba, &config).unwrap();
+            assert_eq!(
+                heifer_webp_enc::encode(w, h, &rgba, &config.with_near_lossless(100)).unwrap(),
+                exact
+            );
+            for (level, most) in [(80, 1), (60, 3), (40, 7), (0, 31)] {
+                let config = config.with_near_lossless(level);
+                let file = heifer_webp_enc::encode(w, h, &rgba, &config.with_threads(1)).unwrap();
+                assert!(
+                    file == heifer_webp_enc::encode(w, h, &rgba, &config).unwrap(),
+                    "threads change the file"
+                );
+                let small = level > 40 || file.len() < exact.len() * 3 / 4;
+                assert!(small, "{speed:?} {level}: {}", file.len());
+                let Some(tool) = &tool else { continue };
+                let decoded = dwebp(tool, "near", &file);
+                for (i, (new, old)) in decoded.chunks(4).zip(rgba.chunks(4)).enumerate() {
+                    assert_eq!(new[3], old[3], "alpha");
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    let flat = (21..39).contains(&y) && (10..w - 1).contains(&x);
+                    let most = if flat { 0 } else { most };
+                    let near = new[..3]
+                        .iter()
+                        .zip(old)
+                        .all(|(a, b)| a.abs_diff(*b) <= most);
+                    assert!(
+                        old[3] == 0 || near,
+                        "{speed:?} {level}: {new:?} for {old:?}"
+                    );
+                }
+            }
+        }
+    }
+    let config = Config::default().with_near_lossless(101);
+    assert!(matches!(
+        heifer_webp_enc::encode(1, 1, &[0; 4], &config),
+        Err(Error::InvalidInput(_))
+    ));
 }
