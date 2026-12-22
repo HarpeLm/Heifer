@@ -103,7 +103,7 @@ fn warp_horizontal<A: Acc>(
     for (k, column) in columns.iter_mut().enumerate() {
         let mut sums = [A::default(); 16];
         let mut at = s;
-        for (sum, row) in sums.iter_mut().zip(rows) {
+        for (sum, row) in sums.iter_mut().zip(&rows[..15]) {
             *sum = warp_sum(&row[k..k + 8], at);
             at += beta;
         }
@@ -121,10 +121,9 @@ fn warp_vertical(
     s: i32,
     gamma: i32,
     delta: i32,
-    shift: u32,
+    (round, shift): (i32, u32),
     out: &mut [[i16; 8]; 8],
 ) {
-    let round = 1 << (shift - 1);
     let mut s = s + 512;
     for (r, out) in out.iter_mut().enumerate() {
         let mut sums = [0i32; 8];
@@ -240,8 +239,8 @@ pub(crate) trait Kind<S: Sample> {
     fn round1(d: Depth) -> u32;
     /// From a value after both rounds.
     fn rounded(v: i32, max: i16) -> Self::Out;
-    /// From one that may have wrapped past 16 bits.
-    fn end(v: i16, max: i16) -> Self::Out;
+    /// Stores values after both rounds less [`Self::BIAS`].
+    fn put(rows: &[[i16; 8]; 8], max: i16, out: &mut [Self::Out], out_stride: usize);
     /// `block( rows )` fills the rows of a `W` samples wide block, `h` of them, with values after
     /// both rounds less [`Self::BIAS`].
     fn store<const W: usize>(
@@ -278,8 +277,8 @@ impl<S: Sample> Kind<S> for Pixels {
         S::from_i32_clamped(v, i32::from(max))
     }
     #[inline(always)]
-    fn end(v: i16, max: i16) -> S {
-        S::from_i16(v.max(0).min(max))
+    fn put(rows: &[[i16; 8]; 8], max: i16, out: &mut [S], out_stride: usize) {
+        store_pixels(rows, 8, max, out, out_stride);
     }
     #[inline(always)]
     fn store<const W: usize>(
@@ -323,8 +322,10 @@ impl<S: Sample> Kind<S> for Raw {
         (v - S::BIAS) as i16
     }
     #[inline(always)]
-    fn end(v: i16, _: i16) -> i16 {
-        v.wrapping_sub(S::BIAS as i16)
+    fn put(rows: &[[i16; 8]; 8], _: i16, out: &mut [i16], out_stride: usize) {
+        for (out, row) in out.chunks_mut(out_stride).zip(rows) {
+            out[..8].copy_from_slice(row);
+        }
     }
     #[inline(always)]
     fn store<const W: usize>(
@@ -595,6 +596,8 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
     let mut wide = [[0i16; 16]; 16];
     let mut columns = [[0i16; 16]; 8];
     let mut rows = [[0; 8]; 8];
+    let shift = K::round1(d);
+    let round = (1 << (shift - 1)) - (K::BIAS << shift);
     for y8 in (0..h).step_by(8) {
         for x8 in (0..w).step_by(8) {
             let src_x = ((x + x8 + 4) << sx) as i64;
@@ -611,12 +614,9 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             let s = sx4 - 7 * beta - 4 * alpha;
             warp_horizontal::<S::Acc>(&wide, s, alpha, beta, d.round0, &mut columns);
             let s = sy4 - 4 * delta - 4 * gamma;
-            warp_vertical(&columns, s, gamma, delta, K::round1(d), &mut rows);
-            let out = out[y8 * out_stride + x8..].chunks_mut(out_stride);
-            for (out, row) in out.zip(&rows) {
-                let out: &mut [K::Out; 8] = out.first_chunk_mut().expect("8 samples");
-                *out = row.map(|v| K::end(v, d.max));
-            }
+            let out = &mut out[y8 * out_stride + x8..];
+            warp_vertical(&columns, s, gamma, delta, (round, shift), &mut rows);
+            K::put(&rows, d.max, out, out_stride);
         }
     }
 }
