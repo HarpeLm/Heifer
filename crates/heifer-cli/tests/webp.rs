@@ -310,6 +310,8 @@ fn stills_are_written_lossless_or_at_a_quality() {
         });
         assert!(sizes[0] < sizes[1] && sizes[1] != sizes[2], "{sizes:?}");
     }
+    let plain = written("opaque.png out.webp -q 90");
+    assert!(plain != written("opaque.png out.webp -q 90 --sharp-yuv"));
     // 16-bit inputs are reduced.
     let deep = DynamicImage::ImageRgba8(alpha.clone()).into_rgba16();
     deep.save(dir.join("deep.png")).unwrap();
@@ -335,9 +337,15 @@ fn stills_are_written_lossless_or_at_a_quality() {
         ("--format 444", "4:4:4"),
         ("--max-size 10K", "--max-size only applies"),
         ("--fps 10", "--frames"),
+        ("--sharp-yuv", "with -q"),
+        ("--sharp-yuv --lossless -q 90", "with -q"),
     ] {
         let error = error(&dir, &format!("opaque.png new.webp {args}"));
         assert!(error.contains(message), "{error}");
+    }
+    for output in ["new.png", "new.heic", "new.heics", "new.png --frames"] {
+        let error = error(&dir, &format!("opaque.png {output} --sharp-yuv -q 90"));
+        assert!(error.contains("--sharp-yuv only applies"), "{error}");
     }
     assert!(!dir.join("new.webp").exists() && !dir.join("new.partial").exists());
 }
