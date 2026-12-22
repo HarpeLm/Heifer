@@ -19,6 +19,8 @@ pub struct Config<'a> {
     /// Number of threads (`0` = one per core; always one on WASM). The output does not depend on
     /// it.
     pub threads: usize,
+    /// Whether lossy pictures are converted for sharper edges between colours, more slowly.
+    pub sharp_yuv: bool,
     /// ICC colour profile to store.
     pub icc: Option<&'a [u8]>,
     /// Exif metadata to store: a TIFF structure, without the `Exif\0\0` prefix of JPEG.
@@ -34,6 +36,7 @@ impl Default for Config<'_> {
             quality: 75.0,
             speed: SpeedPreset::Medium,
             threads: 0,
+            sharp_yuv: false,
             icc: None,
             exif: None,
             xmp: None,
@@ -67,6 +70,13 @@ impl<'a> Config<'a> {
     #[must_use]
     pub const fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
+        self
+    }
+
+    /// Sets [`sharp_yuv`](Self::sharp_yuv).
+    #[must_use]
+    pub const fn with_sharp_yuv(mut self, sharp_yuv: bool) -> Self {
+        self.sharp_yuv = sharp_yuv;
         self
     }
 
@@ -164,6 +174,7 @@ impl Image {
         let lossy = vp8::Config::default()
             .with_quality(config.quality)
             .with_speed(speed)
+            .with_sharp_yuv(config.sharp_yuv)
             .with_threads(threads);
         let alpha = if has_alpha(rgba) {
             let plane: Vec<u8> = rgba.chunks_exact(4).map(|px| px[3]).collect();
