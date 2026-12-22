@@ -19,6 +19,8 @@ pub(super) enum Op {
         colors: [u16; 8],
     },
     Residual(Residual),
+    /// The inter half of an inter-intra block, over the intra one.
+    InterIntra(mc::Inter),
 }
 
 /// The chroma from luma prediction of a transform block.
@@ -61,20 +63,25 @@ pub(super) struct Batch {
     pub indices: Vec<u8>,
 }
 
-/// Where the changes go while another thread paints.
+/// Where the changes go while they are not made as they are read.
+#[derive(Default)]
 pub(super) struct Queue {
     pub batch: Batch,
-    pub to: SyncSender<Batch>,
-    /// Batches painted, to reuse their memory.
-    pub back: Receiver<Batch>,
+    /// The changes of inter frames that do not depend on others.
+    pub moves: Vec<mc::Move>,
+    /// The thread that paints the batches, and those it has painted, to reuse their memory.
+    /// Without it, `batch` waits for the end of the tile.
+    pub painter: Option<(SyncSender<Batch>, Receiver<Batch>)>,
 }
 
 impl Queue {
     /// Hands over what was read.
     pub fn flush(&mut self) {
-        let next = self.back.try_recv().unwrap_or_default();
-        // The receiver only stops early when it panics, which joining it tells.
-        let _ = self.to.send(std::mem::replace(&mut self.batch, next));
+        if let Some((to, back)) = &self.painter {
+            let next = back.try_recv().unwrap_or_default();
+            // The receiver only stops early when it panics, which joining it tells.
+            let _ = to.send(std::mem::replace(&mut self.batch, next));
+        }
     }
 }
 
@@ -90,7 +97,7 @@ pub(super) struct Painter<S> {
     residual: Vec<i32>,
     transform_scratch: Box<transform::Scratch>,
     pub intra: Box<predict::Scratch>,
-    pub(super) inter: mc::Buffers<S>,
+    pub(super) inter: mc::Mover<S>,
 }
 
 impl<S: Sample> Painter<S> {
@@ -103,7 +110,7 @@ impl<S: Sample> Painter<S> {
             residual: vec![0; 64 * 64],
             transform_scratch: Box::new([0; transform::SCRATCH]),
             intra: predict::Scratch::new(),
-            inter: mc::Buffers::default(),
+            inter: mc::Mover::new(bit_depth, sub),
         }
     }
 
@@ -120,48 +127,8 @@ impl<S: Sample> Painter<S> {
         back: &std::sync::mpsc::Sender<Batch>,
     ) -> Vec<Plane<S>> {
         for mut batch in from {
-            let (mut coefs, mut indices) = (&batch.coefs[..], &batch.indices[..]);
-            for op in &batch.ops {
-                match op {
-                    Op::Intra(plane, intra) => {
-                        let plane = &mut planes[usize::from(*plane)];
-                        predict::predict_intra(plane, intra, &mut self.intra);
-                    }
-                    Op::Cfl(cfl) => self.cfl(&mut planes, cfl),
-                    &Op::Palette {
-                        plane,
-                        x,
-                        y,
-                        w,
-                        h,
-                        colors,
-                    } => {
-                        let (w, h) = (usize::from(w), usize::from(h));
-                        let (map, rest) = indices.split_at(w * h);
-                        indices = rest;
-                        palette(
-                            &mut planes[usize::from(plane)],
-                            (x, y),
-                            w,
-                            map.chunks_exact(w),
-                            &colors,
-                        );
-                    }
-                    Op::Residual(r) => {
-                        let (block, rest) = coefs.split_at(r.count);
-                        coefs = rest;
-                        let narrow = self.narrow_coefs(r.lossless);
-                        for &(at, coef) in block {
-                            if narrow {
-                                self.coefs_8bit[usize::from(at)] = coef as i16;
-                            } else {
-                                self.dequant[usize::from(at)] = coef;
-                            }
-                        }
-                        self.residual(&mut planes, r);
-                    }
-                }
-            }
+            // Only intra frames are painted this way.
+            self.batch(&mut planes, &mc::Refs::default(), &batch);
             batch.ops.clear();
             batch.coefs.clear();
             batch.indices.clear();
@@ -169,6 +136,56 @@ impl<S: Sample> Painter<S> {
             let _ = back.send(batch);
         }
         planes
+    }
+
+    /// Paints the changes of `batch`.
+    pub fn batch(&mut self, planes: &mut [Plane<S>], refs: &mc::Refs, batch: &Batch) {
+        let (mut coefs, mut indices) = (&batch.coefs[..], &batch.indices[..]);
+        for op in &batch.ops {
+            match op {
+                Op::Intra(plane, intra) => {
+                    let plane = &mut planes[usize::from(*plane)];
+                    predict::predict_intra(plane, intra, &mut self.intra);
+                }
+                Op::Cfl(cfl) => self.cfl(planes, cfl),
+                &Op::Palette {
+                    plane,
+                    x,
+                    y,
+                    w,
+                    h,
+                    colors,
+                } => {
+                    let (w, h) = (usize::from(w), usize::from(h));
+                    let (map, rest) = indices.split_at(w * h);
+                    indices = rest;
+                    palette(
+                        &mut planes[usize::from(plane)],
+                        (x, y),
+                        w,
+                        map.chunks_exact(w),
+                        &colors,
+                    );
+                }
+                Op::Residual(r) => {
+                    let (block, rest) = coefs.split_at(r.count);
+                    coefs = rest;
+                    let narrow = self.narrow_coefs(r.lossless);
+                    for &(at, coef) in block {
+                        if narrow {
+                            self.coefs_8bit[usize::from(at)] = coef as i16;
+                        } else {
+                            self.dequant[usize::from(at)] = coef;
+                        }
+                    }
+                    self.residual(planes, r);
+                }
+                Op::InterIntra(op) => {
+                    let out = mc::corner(&mut planes[usize::from(op.plane)], op.x, op.y);
+                    self.inter.block(out, refs, op);
+                }
+            }
+        }
     }
 
     /// The predict chroma from luma process.
