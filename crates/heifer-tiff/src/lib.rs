@@ -294,7 +294,7 @@ impl<R: Read + Seek + Send> Decoder<R> {
     }
 
     /// Decodes a region to the channels and the sample type of the file, like
-    /// [`decode_samples`](crate::decode_samples).
+    /// [`decode_samples`].
     pub fn decode_samples(&self, region: Region) -> Result<Samples, Error> {
         let tiff = ifd::Tiff::parse(&self.source)?;
         self.layout
