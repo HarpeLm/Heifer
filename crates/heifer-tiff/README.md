@@ -17,16 +17,19 @@ The decoder reads classic TIFF 6.0 and BigTIFF, in little- or big-endian byte or
 - any number of other channels, such as the bands of satellite images;
 - ICC profiles, XMP packets, EXIF and GPS data, orientation, resolution and texts;
 - multiple pages (`page_count`, `decode_page`, `decode_all`), with limits on pixels and memory;
+- one region at a time, from any `Read + Seek`, for files larger than the memory;
 - errors instead of panics on malformed files.
 
-The encoder writes classic TIFF in little- or big-endian byte order:
+The encoder writes classic TIFF and BigTIFF, in little- or big-endian byte order:
 
 - grayscale or RGB, with alpha and any number of other channels, in integers of 8 to 64 bits,
   signed or not, or in floating point of 32 or 64 bits;
 - compressed with none, PackBits, LZW (the default) or Deflate, with optional prediction for LZW
   and Deflate;
-- strips (automatic strip height by default), the same metadata as the decoder reads, and multiple
-  pages with `encode_pages`.
+- JPEG, for 8-bit gray or RGB, and CCITT fax (RLE, Group 3 and Group 4), for black and white;
+- strips (automatic strip height by default) or tiles, the same metadata as the decoder reads, and
+  multiple pages with `encode_pages`;
+- a few rows at a time, to any `Write + Seek`. Files of more than 4 GiB become BigTIFF ones.
 
 Every codec is written in this repository, in safe Rust. Strips and tiles are shared by all cores
 (`max_threads` limits them); the result does not depend on their number.
@@ -86,6 +89,31 @@ let tiff = encode(&rgba_image, &options)?;
 
 `encode_samples` writes every type of `SampleData`, with any number of channels.
 
+## Large files
+
+`Decoder` reads only the strips or tiles that a region needs, and `Encoder` writes them as soon as
+their rows are there:
+
+```rust
+use heifer_tiff::{Decoder, EncodeOptions, Encoder, Region};
+
+let decoder = Decoder::new(std::fs::File::open("scan.tiff")?)?;
+let (width, height) = (decoder.info().width, decoder.info().height);
+
+let mut options = EncodeOptions::default();
+options.tile_size = Some((256, 256));
+let mut encoder = Encoder::new(std::fs::File::create("tiles.tiff")?, &options);
+encoder.start_page(height, &decoder.metadata()?)?;
+for y in (0..height).step_by(1024) {
+    let height = 1024.min(height - y);
+    encoder.write_rows(&decoder.decode_samples(Region { x: 0, y, width, height })?)?;
+}
+encoder.finish()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The limits of `Options` are then those of each region.
+
 ## Metadata
 
 `read_metadata` gives what `options.metadata` takes, so a conversion loses nothing:
@@ -111,8 +139,9 @@ them. The orientation is written, not applied: after turning the pixels, set it 
   the L*a*b* of colour faxes, complex samples, or YCbCr that is both subsampled and planar or
   predicted.
 - ICC profiles are read, not applied. CMYK is converted without its profile.
-- The encoder writes classic TIFF (not BigTIFF, so at most 4 GiB) and strips only. It does not
-  write palette, CMYK, YCbCr, fax or JPEG data.
+- The encoder does not write Zstandard, LZMA or WebP data, nor palette, CMYK or CIELab images. JPEG
+  data have one chroma sample for 2x2 pixels, and Group 3 data have no two-dimensional codes.
+- Files of more than 1024 pages are refused.
 
 Part of the plan to replace the `image` crate with heifer-native codecs. See
 [`docs/PROJECT.md`](../../docs/PROJECT.md).
