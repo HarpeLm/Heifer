@@ -142,7 +142,8 @@ pub(crate) fn decode_all<S: Sample>(
     // All images are held at once.
     let mut left = limits.max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER);
     let mut images = Vec::new();
-    for page in 0..decoder.info().page_count {
+    // An error if a link between pages is damaged, rather than fewer images.
+    for page in 0..heifer_tiff::page_count(bytes)? {
         decoder.set_page(page)?;
         let info = decoder.info();
         let (width, height, photometric) = (info.width, info.height, info.photometric);
@@ -198,10 +199,13 @@ pub(crate) fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
 
 pub(crate) fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     let metadata = heifer_tiff::read_metadata(bytes)?;
+    // Pixels that are not supported are no reason to hide the rest.
+    let photometric = metadata.icc.as_ref().and_then(|_| describe(bytes).ok());
+    let photometric = photometric.map(|info| info.photometric);
     Ok(Metadata {
         exif: metadata.exif,
         xmp: metadata.xmp,
-        icc_profile: usable(metadata.icc, describe(bytes)?.photometric),
+        icc_profile: photometric.and_then(|photometric| usable(metadata.icc, photometric)),
         ..Metadata::default()
     })
 }
