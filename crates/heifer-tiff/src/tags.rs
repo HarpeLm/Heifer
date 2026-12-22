@@ -33,6 +33,13 @@ pub(crate) mod tag {
     pub const EXTRA_SAMPLES: u16 = 338;
     pub const SAMPLE_FORMAT: u16 = 339;
     pub const JPEG_TABLES: u16 = 347;
+    pub const JPEG_PROC: u16 = 512;
+    pub const JPEG_INTERCHANGE_FORMAT: u16 = 513;
+    pub const JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 514;
+    pub const JPEG_RESTART_INTERVAL: u16 = 515;
+    pub const JPEG_Q_TABLES: u16 = 519;
+    pub const JPEG_DC_TABLES: u16 = 520;
+    pub const JPEG_AC_TABLES: u16 = 521;
     pub const YCBCR_COEFFICIENTS: u16 = 529;
     pub const YCBCR_SUBSAMPLING: u16 = 530;
     pub const REFERENCE_BLACK_WHITE: u16 = 532;
@@ -56,6 +63,8 @@ pub enum Compression {
     Group3,
     /// Compression 4: CCITT T.6 (Group 4 fax), for bilevel images. Read only.
     Group4,
+    /// Compression 6: JPEG as TIFF 6.0 first described it. Read only.
+    OldJpeg,
     /// Compression 7: JPEG. Read only.
     Jpeg,
     /// Compression 5: TIFF LZW.
@@ -64,6 +73,12 @@ pub enum Compression {
     Deflate,
     /// Compression 32773: PackBits run-length encoding.
     PackBits,
+    /// Compression 34925: LZMA2. Read only.
+    Lzma,
+    /// Compression 50000: Zstandard. Read only.
+    Zstd,
+    /// Compression 50001: WebP. Read only.
+    WebP,
     /// A compression scheme this decoder does not implement.
     Other(u16),
 }
@@ -75,10 +90,14 @@ impl Compression {
             2 => Self::CcittRle,
             3 => Self::Group3,
             4 => Self::Group4,
+            6 => Self::OldJpeg,
             7 => Self::Jpeg,
             5 => Self::Lzw,
             8 | 32946 => Self::Deflate,
             32773 => Self::PackBits,
+            34925 => Self::Lzma,
+            50000 => Self::Zstd,
+            50001 => Self::WebP,
             other => Self::Other(other),
         }
     }
@@ -90,10 +109,14 @@ impl Compression {
             Self::CcittRle => 2,
             Self::Group3 => 3,
             Self::Group4 => 4,
+            Self::OldJpeg => 6,
             Self::Jpeg => 7,
             Self::Lzw => 5,
             Self::Deflate => 8,
             Self::PackBits => 32773,
+            Self::Lzma => 34925,
+            Self::Zstd => 50000,
+            Self::WebP => 50001,
             Self::Other(value) => value,
         }
     }
@@ -117,6 +140,10 @@ pub enum Photometric {
     Cmyk,
     /// 6: luminance and chrominance samples.
     YCbCr,
+    /// 8: CIE L\*a\*b\*, with signed a\* and b\*.
+    CieLab,
+    /// 9: CIE L\*a\*b\* as ICC profiles store it.
+    IccLab,
     /// An interpretation this decoder does not implement.
     Other(u16),
 }
@@ -131,6 +158,8 @@ impl Photometric {
             4 => Self::TransparencyMask,
             5 => Self::Cmyk,
             6 => Self::YCbCr,
+            8 => Self::CieLab,
+            9 => Self::IccLab,
             other => Self::Other(other),
         }
     }
@@ -141,9 +170,8 @@ impl Photometric {
             Self::WhiteIsZero | Self::BlackIsZero | Self::Palette | Self::TransparencyMask => {
                 Some(1)
             }
-            Self::Rgb => Some(3),
+            Self::Rgb | Self::YCbCr | Self::CieLab | Self::IccLab => Some(3),
             Self::Cmyk => Some(4),
-            Self::YCbCr => Some(3),
             Self::Other(_) => None,
         }
     }
