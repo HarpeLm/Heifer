@@ -110,7 +110,7 @@ fn hdr_follows_the_format() {
 
 #[test]
 fn gain_map_of_a_grid_is_a_hidden_half_size_grid() {
-    let (base, hdr) = synthetic(2100, 700);
+    let (base, hdr) = synthetic(4200, 128);
     let options = EncodeOptions::new().with_quality(60);
     let bytes = encode_hdr(&base, &hdr, &options).unwrap();
 
@@ -125,8 +125,8 @@ fn gain_map_of_a_grid_is_a_hidden_half_size_grid() {
         panic!("expected two dimg references, got {references:?}");
     };
     assert_eq!(*base_id, file.primary_id);
-    assert_eq!(file.image_size(tmap.id).unwrap(), Some((2100, 700)));
-    assert_eq!(file.image_size(*map_id).unwrap(), Some((1050, 350)));
+    assert_eq!(file.image_size(tmap.id).unwrap(), Some((4200, 128)));
+    assert_eq!(file.image_size(*map_id).unwrap(), Some((2100, 64)));
     assert!(file.item(*map_id).unwrap().hidden);
     let grid = file.grid(*map_id).unwrap();
     assert_eq!((grid.rows, grid.columns), (1, 2));
@@ -136,7 +136,7 @@ fn gain_map_of_a_grid_is_a_hidden_half_size_grid() {
 
     let decoded =
         heifer::decode_hdr_with_options(&bytes, &Default::default(), f32::INFINITY).unwrap();
-    assert_eq!((decoded.width, decoded.height), (2100, 700));
+    assert_eq!((decoded.width, decoded.height), (4200, 128));
     assert!((decoded.headroom - 4.0).abs() < 0.01);
 }
 
