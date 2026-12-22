@@ -599,11 +599,12 @@ fn encode_nearly(
     // On libwebp's scale, 20 levels less double the step between the values of residuals.
     let step = ((100.0 - f32::from(near)) / 20.0).exp2();
     // Bits that a uniform quantizer of that step saves for each unit of squared error.
-    let weight = 6.0 / (std::f32::consts::LN_2 * step * step);
-    let loss = Loss {
+    let weight = |step: f32| 6.0 / (std::f32::consts::LN_2 * step * step);
+    let loss = |step: f32| Loss {
         step: step.round() as i32,
-        weight: (weight * 256.0) as u32,
+        weight: (weight(step) * 256.0) as u32,
     };
+    let weight = weight(step);
     let judged = ranked_rows(&px, width, 17);
     let mut families = rank_families(&judged, width, px.len(), None);
     let look = Look {
@@ -618,7 +619,7 @@ fn encode_nearly(
     let mut best = (kept.bits() as f32, kept);
     // Differences were asked for: they count half.
     let cost = |w: &BitWriter, error: u64| w.bits() as f32 + error as f32 * weight / 2.0;
-    if let Some(merged) = transform::merge_colours(&px, width, loss) {
+    if let Some(merged) = transform::merge_colours(&px, width, loss(step)) {
         let error = transform::error(&merged, &px, false);
         let new = encode_stream(merged.into(), width, speed, false, workers);
         let cost = cost(&new, error);
@@ -626,30 +627,43 @@ fn encode_nearly(
             best = (cost, new);
         }
     }
-    for candidate in families {
-        let green_subtracted = candidate.family.subtract_green;
-        let mut settings = Settings::new(speed, look, &candidate);
-        settings.exact = false;
-        // A third round would keep fewer of the residuals at multiples of the step.
-        settings.rounds = 2;
-        let mut coded = px.clone();
-        if green_subtracted {
-            transform::subtract_green(&mut coded);
+    // Errors as large as the pixels differ make worse predictions, that take more bits: then a
+    // smaller step is better in all respects.
+    let mut tried = step;
+    loop {
+        let before = best.0;
+        for candidate in &families {
+            let green_subtracted = candidate.family.subtract_green;
+            let mut settings = Settings::new(speed, look, candidate);
+            settings.exact = false;
+            // A third round would keep fewer of the residuals at multiples of the step.
+            settings.rounds = 2;
+            let mut coded = px.clone();
+            if green_subtracted {
+                transform::subtract_green(&mut coded);
+            }
+            let near = Some((&px[..], green_subtracted, loss(tried)));
+            let chosen = choose_transforms(coded.into(), width, &settings, near, workers);
+            let mut w = BitWriter::default();
+            if green_subtracted {
+                w.put(0b101, 3);
+            }
+            write_transformed(&mut w, width, &chosen);
+            let cost = cost(&w, chosen.error);
+            if cost < best.0 {
+                best = (cost, w);
+            }
         }
-        let near = Some((&px[..], green_subtracted, loss));
-        let chosen = choose_transforms(coded.into(), width, &settings, near, workers);
-        let mut w = BitWriter::default();
-        if green_subtracted {
-            w.put(0b101, 3);
+        if tried < LARGE_STEP || tried < step && best.0 >= before {
+            break;
         }
-        write_transformed(&mut w, width, &chosen);
-        let cost = cost(&w, chosen.error);
-        if cost < best.0 {
-            best = (cost, w);
-        }
+        tried /= 2.0;
     }
     best.1
 }
+
+/// Steps from which half of them is tried too.
+const LARGE_STEP: f32 = 7.0;
 
 /// How much larger than the best an estimate may be for its transforms to be tried on pixels near
 /// those of the image.
