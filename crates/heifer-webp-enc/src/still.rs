@@ -225,14 +225,20 @@ fn fill_hidden(width: usize, rgba: &[u8]) -> Cow<'_, [u8]> {
     for y in (0..height).step_by(MB) {
         for x in (0..width).step_by(MB) {
             let mb = Area::new(x, y, MB, width, height);
-            let hidden = mb
-                .pixels()
-                .filter(|&(x, y)| rgba[(y * width + x) * 4 + 3] == 0);
-            if hidden.count() == 0 {
+            let hidden: usize = (mb.y..mb.bottom)
+                .map(|y| {
+                    let row = &rgba[(y * width + mb.x) * 4..(y * width + mb.right) * 4];
+                    let hidden = row.chunks_exact(4).map(|px| u8::from(px[3] == 0));
+                    usize::from(hidden.sum::<u8>())
+                })
+                .sum();
+            if hidden == 0 {
                 continue;
             }
             let visible = |px: &[u8]| px[3] != 0;
-            let Some(colour) = mean(rgba, width, mb.pixels(), visible) else {
+            let any = hidden < (mb.right - mb.x) * (mb.bottom - mb.y);
+            let shown = any.then(|| mean(rgba, width, mb.pixels(), visible));
+            let Some(colour) = shown.flatten() else {
                 let above = (mb.x..mb.right).filter(|_| y > 0).map(|x| (x, y - 1));
                 let left = (mb.y..mb.bottom).filter(|_| x > 0).map(|y| (x - 1, y));
                 // VP8 starts from the middle of the range.
@@ -277,10 +283,11 @@ impl Area {
 
     /// Gives `colour` to the fully transparent pixels.
     fn fill(&self, rgba: &mut [u8], width: usize, colour: [u8; 3]) {
-        for (x, y) in self.pixels() {
-            let px = &mut rgba[(y * width + x) * 4..][..4];
-            if px[3] == 0 {
-                px[..3].copy_from_slice(&colour);
+        let [r, g, b] = colour;
+        for y in self.y..self.bottom {
+            let row = &mut rgba[(y * width + self.x) * 4..(y * width + self.right) * 4];
+            for px in row.as_chunks_mut().0 {
+                *px = if px[3] == 0 { [r, g, b, 0] } else { *px };
             }
         }
     }
