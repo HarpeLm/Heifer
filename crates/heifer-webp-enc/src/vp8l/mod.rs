@@ -146,6 +146,9 @@ struct Settings {
     coding: Coding,
 }
 
+/// Tile size of the cross-colour transform.
+const CROSS_BITS: u32 = 5;
+
 /// `Coding::far_min` without and with a predictor.
 const FAR_MIN: (usize, usize) = (8, 12);
 
@@ -169,7 +172,7 @@ impl Settings {
         let predicted = family.predictor;
         Self {
             predictor_bits: 4,
-            cross_bits: None,
+            cross_bits: Some(CROSS_BITS),
             modes: &[1, 2, 7, 11, 12],
             rounds: 1,
             exact: true,
@@ -211,7 +214,7 @@ impl Settings {
         let predicted = family.predictor;
         Self {
             predictor_bits: if pixels < 40_000 { 2 } else { 3 },
-            cross_bits: Some(5),
+            cross_bits: Some(CROSS_BITS),
             modes: &ALL_MODES,
             rounds: 2,
             exact: true,
@@ -264,14 +267,10 @@ impl Settings {
     }
 
     /// For [`SMOOTH`] images.
-    fn suit_smooth(&mut self, family: Family, speed: SpeedPreset) {
-        if !family.predictor {
-            return;
-        }
-        // The residuals of ramps repeat, but not all from the same place.
-        self.coding.search.long_depth = 32;
-        if speed != SpeedPreset::Fast || !family.subtract_green {
-            self.cross_bits = Some(cross_bits(speed));
+    fn suit_smooth(&mut self, family: Family) {
+        if family.predictor {
+            // The residuals of ramps repeat, but not all from the same place.
+            self.coding.search.long_depth = 32;
         }
     }
 
@@ -302,7 +301,7 @@ impl Settings {
     fn slow(family: Family, predictor_bits: u32) -> Self {
         Self {
             predictor_bits,
-            cross_bits: Some(5),
+            cross_bits: Some(CROSS_BITS),
             modes: &ALL_MODES,
             rounds: 3,
             exact: true,
@@ -416,7 +415,7 @@ fn encode_stream(
                 settings.group_tiles((2, 2));
             }
             if density < SMOOTH {
-                settings.suit_smooth(family, speed);
+                settings.suit_smooth(family);
             }
             if SINGLE_MODES.contains(&mode) {
                 settings.keep_one_mode(mode);
@@ -452,7 +451,7 @@ fn encode_stream(
         }
         let mut settings = Settings::medium(family, px.len());
         if density < SMOOTH {
-            settings.suit_smooth(family, speed);
+            settings.suit_smooth(family);
         }
         if SINGLE_MODES.contains(&mode) {
             settings.keep_one_mode(mode);
@@ -497,7 +496,7 @@ fn encode_stream(
         let &(family, mode, settings) = quick[i].0;
         let mut settings = Settings::slow(family, settings.predictor_bits);
         if density < SMOOTH {
-            settings.suit_smooth(family, speed);
+            settings.suit_smooth(family);
         }
         if SINGLE_MODES.contains(&mode) {
             settings.keep_one_mode(mode);
@@ -582,8 +581,13 @@ impl Candidate {
     }
 }
 
+/// The cross-colour transform does what subtracting green does, and better in small tiles, which the
+/// estimates of [`rank_families`] show only in part.
+const GREEN_TWICE: f32 = 1.02;
+
 /// Transforms that may suit an image, the best first.
 fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candidate> {
+    let smooth = SMOOTH * px.len() as f32;
     // Without a predictor.
     let indexed = colours.map(|c| transform::index_colours(px, width, c));
     let raw = indexed.as_deref().unwrap_or(px);
@@ -628,7 +632,12 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
             predictor: true,
         };
         let modes = TileMap::new(width, px.len() / width, 9, mode);
-        let residual = transform::predict(px, width, &modes, 1);
+        let mut residual = transform::predict(px, width, &modes, 1);
+        if mode == SELECT {
+            let costs = transform::measured_costs(&residual);
+            let cross = transform::choose_cross(&residual, width, CROSS_BITS, |_, _| &costs, 16, 1);
+            transform::cross_colour(&mut residual, width, &cross, 1);
+        }
         let tokens = lz77::greedy(
             &residual,
             width,
@@ -636,12 +645,16 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
             FAR_MIN.1,
             mode == GRADIENT,
         );
-        let candidate = candidate(family, mode, &residual, &tokens);
+        let mut candidate = candidate(family, mode, &residual, &tokens);
+        if mode == SELECT && subtract_green {
+            candidate.cost *= GREEN_TWICE;
+        }
         ranking.push(candidate);
         candidate.cost
     };
     let (green, plain) = (predicted(true, SELECT), predicted(false, SELECT));
-    if unpredicted * RATIO > green.min(plain) {
+    // The same mode everywhere suits smooth images only.
+    if green.min(plain) < smooth.min(unpredicted * RATIO) {
         predicted(green < plain, LEFT);
         // Leaves nothing of channels that are ramps, which subtracting green would mix.
         predicted(false, GRADIENT);
@@ -689,9 +702,6 @@ fn refine(
         if let Some((_, effort)) = &mut settings.coding.groups {
             effort.start = 16;
         }
-        if smooth && !family.subtract_green {
-            settings.cross_bits = Some(cross_bits(speed));
-        }
         if SINGLE_MODES.contains(&mode) {
             settings.keep_one_mode(mode);
         }
@@ -704,11 +714,6 @@ fn refine(
         candidate.cost = cost;
     }
     families.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-}
-
-/// Cross-colour tiles of [`SMOOTH`] images.
-fn cross_bits(speed: SpeedPreset) -> u32 {
-    if speed == SpeedPreset::Fast { 5 } else { 6 }
 }
 
 /// Encodes with the given transforms.
