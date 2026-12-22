@@ -1,0 +1,295 @@
+//! Decoding the rows of CTBs of a picture side by side, when it is coded for that
+//! (`entropy_coding_sync_enabled_flag`, §9.3.1): each row has its own substream, and starts from
+//! the contexts of the row above after two CTBs.
+//!
+//! Every row is decoded as a small picture of its own, two rows of CTBs high, whose first row
+//! holds what intra prediction and the parser read of the row above.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+use crate::Error;
+use crate::nal::emulation_prevention_bytes;
+use crate::params::{Pps, Sps};
+use crate::recon::{PlaneSample, ReconFrame, Reconstructor};
+use crate::slice::{SliceHeader, SliceType};
+use crate::syntax::{PackedContexts, Picture, SaoParams, Sink, decode_ctb_row};
+
+/// The substream of every row of CTBs, if the slice covers the whole picture as a wavefront.
+/// `payload` is the NAL unit after its header, `rbsp` the same without its emulation prevention
+/// bytes, which the entry points count.
+pub(crate) fn substreams<'d>(
+    header: &SliceHeader,
+    sps: &Sps,
+    pps: &Pps,
+    payload: &[u8],
+    rbsp: &'d [u8],
+) -> Option<Vec<&'d [u8]>> {
+    let rows = sps.pic_size_in_ctbs().1 as usize;
+    if !pps.entropy_coding_sync_enabled_flag
+        || pps.tiles.is_some()
+        || header.slice_type != SliceType::I
+        || header.slice_segment_address != 0
+        || rows < 2
+        || header.entry_point_offsets.len() != rows - 1
+    {
+        return None;
+    }
+    let removed: Vec<usize> = emulation_prevention_bytes(payload).collect();
+    let mut start = header.header_size;
+    let before_start = |&(i, p): &(usize, &usize)| p - i <= start;
+    let mut position = start + removed.iter().enumerate().take_while(before_start).count();
+    let mut out = Vec::with_capacity(rows);
+    for &size in &header.entry_point_offsets {
+        position = position.checked_add(size as usize)?;
+        let end = position - removed.partition_point(|&p| p < position);
+        out.push(rbsp.get(start..end)?);
+        start = end;
+    }
+    out.push(rbsp.get(start..)?);
+    Some(out)
+}
+
+/// What a row of CTBs leaves to the one below.
+struct Below<T> {
+    /// Number of CTBs decoded, and whether there will be no more.
+    done: u32,
+    closed: bool,
+    contexts: Option<PackedContexts>,
+    /// The last line of samples of each component.
+    lines: [Vec<T>; 3],
+    depth: Vec<u8>,
+    sao: Vec<SaoParams>,
+}
+
+/// A row of CTBs in progress.
+struct Row<T> {
+    below: Mutex<Below<T>>,
+    progress: Condvar,
+}
+
+impl<T: PlaneSample> Row<T> {
+    fn new(widths: [u32; 3], w4: usize, ctbs: usize) -> Self {
+        Self {
+            below: Mutex::new(Below {
+                done: 0,
+                closed: false,
+                contexts: None,
+                lines: widths.map(|w| vec![T::default(); w as usize]),
+                depth: vec![0; w4],
+                sao: vec![SaoParams::default(); ctbs],
+            }),
+            progress: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Below<T>> {
+        self.below.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until `count` CTBs are decoded: an error if the row stopped before.
+    fn wait(&self, count: u32) -> Result<MutexGuard<'_, Below<T>>, Error> {
+        let mut below = self.lock();
+        while below.done < count {
+            if below.closed {
+                return Err(Error::Invalid("the row of CTBs above is damaged"));
+            }
+            below = self
+                .progress
+                .wait(below)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(below)
+    }
+}
+
+/// Closes a row when dropped, however its decoding ended: the row below never waits forever.
+struct CloseOnDrop<'r, T: PlaneSample>(&'r Row<T>);
+
+impl<T: PlaneSample> Drop for CloseOnDrop<'_, T> {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.progress.notify_all();
+    }
+}
+
+/// The part of the picture that one row of CTBs decodes.
+struct Output<'f, T> {
+    planes: [&'f mut [T]; 3],
+    edges: &'f mut [u8],
+    intra: &'f mut [bool],
+    coded: &'f mut [bool],
+    qp_y: &'f mut [i8],
+    no_filter: &'f mut [bool],
+    sao: &'f mut [SaoParams],
+}
+
+/// Decodes a picture from the [`substreams`] of its rows into `picture`, on as many threads as it
+/// may use, without the in-loop filters.
+///
+/// An error leaves `picture` as before, but for its samples: decoding it in order may still work.
+pub(crate) fn decode<F>(
+    picture: &mut Reconstructor<'_, F>,
+    header: &SliceHeader,
+    slice_qp_y: i32,
+    substreams: &[&[u8]],
+) -> Result<(), Error>
+where
+    F: ReconFrame + Default,
+    for<'r> Reconstructor<'r, F>: Sink,
+{
+    let (sps, pps, threads) = (picture.sps, picture.pps, picture.threads);
+    let (frame, info) = (&mut picture.frame, &mut picture.filter_info);
+    let (widths, w4) = (*frame.widths(), info.w4);
+    let ctbs = sps.pic_size_in_ctbs().0 as usize;
+    let ctb = sps.ctb_size() as usize;
+    let sh = sps.chroma_subsampling().1 as usize;
+    // Lines of each component, and of 4×4 blocks, in a row of CTBs.
+    let lines = [ctb, ctb / sh, ctb / sh];
+    let blocks = w4 * (ctb / 4);
+
+    let [y, cb, cr] = frame.planes_mut();
+    let mut planes = [(y, 0), (cb, 1), (cr, 2)]
+        .map(|(p, c)| p.chunks_mut((lines[c] * widths[c] as usize).max(1)));
+    let mut edges = info.edges.chunks_mut(blocks);
+    let mut intra = info.intra.chunks_mut(blocks);
+    let mut coded = info.coded.chunks_mut(blocks);
+    let mut qp_y = info.qp_y.chunks_mut(blocks);
+    let mut no_filter = info.no_filter.chunks_mut(blocks);
+    let mut sao = info.sao.chunks_mut(ctbs);
+    let outputs: Vec<_> = (0..substreams.len())
+        .map(|_| {
+            Mutex::new(Output {
+                planes: planes.each_mut().map(|p| p.next().unwrap_or_default()),
+                edges: edges.next().unwrap_or_default(),
+                intra: intra.next().unwrap_or_default(),
+                coded: coded.next().unwrap_or_default(),
+                qp_y: qp_y.next().unwrap_or_default(),
+                no_filter: no_filter.next().unwrap_or_default(),
+                sao: sao.next().unwrap_or_default(),
+            })
+        })
+        .collect();
+    let rows: Vec<Row<F::Sample>> = (0..substreams.len())
+        .map(|_| Row::new(widths, w4, ctbs))
+        .collect();
+
+    let next = AtomicUsize::new(0);
+    let error = Mutex::new(None);
+    let work = || {
+        let mut row_frame = F::default();
+        let mut buffers = Default::default();
+        let mut grids = Default::default();
+        loop {
+            let r = next.fetch_add(1, Ordering::Relaxed);
+            let Some(row) = rows.get(r) else { break };
+            let _close = CloseOnDrop(row);
+            let above = r.checked_sub(1).map(|r| &rows[r]);
+            let height = sps.pic_height_in_luma_samples - (r * ctb) as u32;
+            let mut row_sps = sps.clone();
+            row_sps.pic_height_in_luma_samples = (ctb as u32 + height).min(2 * ctb as u32);
+
+            let mut pic = Picture::from_buffers(&row_sps, pps, std::mem::take(&mut grids));
+            // The first row has none above: the slice starts with it.
+            pic.set_slice_address(if r == 0 { ctbs as u32 } else { 0 });
+            let mut recon = Reconstructor::unfiltered(
+                &row_sps,
+                pps,
+                std::mem::take(&mut row_frame),
+                std::mem::take(&mut buffers),
+            );
+            recon.start_slice(header);
+            let columns = |c: usize, cx: u32| {
+                let size = if c == 0 {
+                    ctb
+                } else {
+                    ctb / sps.chroma_subsampling().0 as usize
+                };
+                let (start, width) = (cx as usize * size, widths[c] as usize);
+                start.min(width)..(start + size).min(width)
+            };
+            let mut imported = 0;
+            let result = decode_ctb_row(
+                &mut pic,
+                header,
+                slice_qp_y,
+                substreams[r],
+                r + 1 == rows.len(),
+                &mut recon,
+                |cx, pic, recon| {
+                    let Some(above) = above else { return Ok(None) };
+                    // Prediction reads as far as the CTB above on the right.
+                    let needed = (cx + 2).min(ctbs as u32);
+                    let above = above.wait(needed)?;
+                    while imported < needed {
+                        let sao = &above.sao[imported as usize];
+                        pic.import_above(imported, &above.depth, sao);
+                        for (c, line) in above.lines.iter().enumerate() {
+                            let columns = columns(c, imported);
+                            if !columns.is_empty() {
+                                recon.import_above(c, columns.start, &line[columns]);
+                            }
+                        }
+                        imported += 1;
+                    }
+                    Ok(above.contexts.filter(|_| cx == 0))
+                },
+                |cx, pic, recon, contexts| {
+                    let mut below = row.lock();
+                    let below = &mut *below;
+                    pic.export_above(cx, &mut below.depth, &mut below.sao[cx as usize]);
+                    for (c, line) in below.lines.iter_mut().enumerate() {
+                        let columns = columns(c, cx);
+                        let last = 2 * lines[c] - 1;
+                        let start = last * widths[c] as usize;
+                        // The last row may be shorter: none is below it.
+                        if let Some(samples) = recon.frame.plane(c).get(start..) {
+                            line[columns.clone()].copy_from_slice(&samples[columns]);
+                        }
+                    }
+                    if cx == 1 {
+                        below.contexts = Some(*contexts);
+                    }
+                    below.done = cx + 1;
+                    row.progress.notify_all();
+                },
+            );
+            let result = result.and_then(|()| recon.error.take().map_or(Ok(()), Err));
+            if let Err(e) = result {
+                *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                next.store(rows.len(), Ordering::Relaxed);
+                break;
+            }
+
+            let mut out = outputs[r].lock().unwrap_or_else(PoisonError::into_inner);
+            let out = &mut *out;
+            for (c, plane) in out.planes.iter_mut().enumerate() {
+                let start = lines[c] * widths[c] as usize;
+                plane.copy_from_slice(&recon.frame.plane(c)[start..]);
+            }
+            let done = &recon.filter_info;
+            out.edges.copy_from_slice(&done.edges[blocks..]);
+            out.intra.copy_from_slice(&done.intra[blocks..]);
+            out.coded.copy_from_slice(&done.coded[blocks..]);
+            out.qp_y.copy_from_slice(&done.qp_y[blocks..]);
+            out.no_filter.copy_from_slice(&done.no_filter[blocks..]);
+            out.sao.copy_from_slice(&done.sao[ctbs..]);
+            grids = pic.into_buffers();
+            (row_frame, buffers) = recon.into_unfiltered();
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads.min(rows.len()) {
+            s.spawn(work);
+        }
+        work();
+    });
+    drop(outputs);
+    if let Some(e) = error.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        let slices = std::mem::take(&mut info.slices);
+        info.reset(sps, &picture.layout);
+        info.slices = slices;
+        return Err(e);
+    }
+    Ok(())
+}
