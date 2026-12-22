@@ -2,8 +2,8 @@
 
 use super::bits::{BitWriter, Bits};
 use super::cluster::{
-    Clustering, Effort, Groups, Layout, cluster, histogram, regroup, single_group, symbol_costs,
-    total_bits,
+    Clustering, Effort, Groups, Layout, cluster, histogram, regroup, scaled_bits, single_group,
+    symbol_costs, total_bits,
 };
 use super::lz77::{self, Cache, Links, MISS, Place, Search, Token, prefix};
 use super::prefix::{Code, write_code};
@@ -171,7 +171,7 @@ fn choose_cache(
             let costs = index.costs.chunks_exact_mut(1 << bits);
             let groups = counts.chunks_exact(symbols).zip(costs).zip(&mut totals);
             for ((counts, costs), total) in groups {
-                let new = total_bits(counts, layout);
+                let new = scaled_bits(counts, layout, step as f32);
                 if new < *total {
                     *total = new;
                     symbol_costs(&counts[..layout.red()], Layout::CACHE, costs);
