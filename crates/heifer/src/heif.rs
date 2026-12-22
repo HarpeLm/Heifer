@@ -2015,7 +2015,9 @@ fn decode_hvc1<S: Sample>(
         return Err(Error::Invalid("image exceeds size limit"));
     }
     let hevc_options = |id| -> Result<_, Error> {
-        Ok(DecodeOptions::new().with_max_pixels(coded_pixels(file, id, max_pixels)?))
+        Ok(DecodeOptions::new()
+            .with_max_pixels(coded_pixels(file, id, max_pixels)?)
+            .with_max_threads(options.threads()))
     };
     let mut bitstream = Vec::new();
     let mut workspace = DecodeWorkspace::default();
@@ -2032,6 +2034,8 @@ fn decode_hvc1<S: Sample>(
                 DecodedFrameView::U16(&predicted, crop)
             }
         };
+        // Not needed any more, when the memory of the image comes on top.
+        bitstream = Vec::new();
         // `ispe` is authoritative; HEVC may code a slightly larger picture.
         let (width, height) = match file.image_size(id)? {
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
