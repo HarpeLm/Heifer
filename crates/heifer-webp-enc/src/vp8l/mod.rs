@@ -90,23 +90,53 @@ pub fn encode_alpha(
     Ok(w.finish())
 }
 
-/// Like [`encode_alpha`], for a mask of a few values with large flat areas: quick, and smaller when
-/// these are multiples of 8 pixels wide.
-pub(crate) fn encode_mask(width: u32, height: u32, mask: &[u8]) -> Result<Vec<u8>, Error> {
-    check_alpha(width, height, mask)?;
-    let px = green(mask);
-    let colours = transform::palette(&px);
+/// [`encode_alpha`] for the alpha of an RGBA image when it is a mask, with 4 values at most: quick,
+/// and small when it has large flat areas, in multiples of 8 pixels wide.
+pub(crate) fn encode_mask(width: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut values: Vec<u8> = Vec::new();
+    for px in rgba.chunks_exact(4) {
+        if !values.contains(&px[3]) {
+            values.push(px[3]);
+        }
+        if values.len() > 4 {
+            return None;
+        }
+    }
+    values.sort_unstable();
+    let colours = green(&values);
+    let mut w = BitWriter::default();
+    write_palette(&mut w, &colours);
+    let packing = transform::bundling(colours.len());
+    let index = |value: u8| values.iter().position(|&v| v == value).unwrap_or(0) as u32;
+    let mut px = Vec::with_capacity(transform::tiles(width, packing) * (rgba.len() / width / 4));
+    for row in rgba.chunks_exact(width * 4) {
+        px.extend(row.chunks(4 << packing).map(|group| {
+            let indices = group.chunks_exact(4).zip((0..).step_by(8 >> packing));
+            let green = indices.fold(0, |sum, (px, shift)| sum | index(px[3]) << shift);
+            0xff00_0000 | green << 8
+        }));
+    }
+    w.put(0, 1);
     let family = Family {
         palette: true,
         subtract_green: false,
         predictor: false,
     };
-    let mut settings = Settings::fast(family, px.len());
-    settings.coding.cache_bits = (0, 0);
-    settings.coding.groups = None;
-    settings.coding.passes = 1;
-    let (width, colours) = (width as usize, colours.as_deref());
-    Ok(encode_with(px.into(), width, colours, family, &settings, 1).finish())
+    let mut coding = Settings::fast(family, px.len()).coding;
+    coding.cache_bits = (0, 0);
+    coding.groups = None;
+    coding.passes = 1;
+    let width = transform::tiles(width, packing);
+    let parsed = image::parse(&px, width, &coding, 1);
+    image::write(&mut w, &px, width, &parsed, true);
+    Some(w.finish())
+}
+
+fn write_palette(w: &mut BitWriter, colours: &[u32]) {
+    w.put(1, 1);
+    w.put(3, 2);
+    w.put(colours.len() as u32 - 1, 8);
+    image::write_small(w, &transform::palette_deltas(colours), colours.len());
 }
 
 /// Checks the size of an alpha plane.
@@ -747,9 +777,7 @@ fn encode_with(
     if let Some(colours) = colours
         && family.palette
     {
-        transform(&mut w, 3);
-        w.put(colours.len() as u32 - 1, 8);
-        image::write_small(&mut w, &transform::palette_deltas(colours), colours.len());
+        write_palette(&mut w, colours);
         px = transform::index_colours(&px, width, colours).into();
         width = transform::tiles(width, transform::bundling(colours.len()));
     }
