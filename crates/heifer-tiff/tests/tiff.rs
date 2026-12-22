@@ -1,0 +1,914 @@
+//! Integration tests for the TIFF decoder and encoder.
+
+use heifer_tiff::{
+    ByteOrder, Compression, EncodeOptions, Error, Image, Options, Orientation, Photometric, decode,
+    decode_all, decode_page, decode_rgba8, encode, encode_pages, orient, page_count, read_info,
+};
+use heifer_tiff::{
+    decode_all_with_options, decode_page_with_options, decode_rgba8_with_options,
+    decode_with_options, read_info_with_options,
+};
+
+fn gradient(width: u32, height: u32, alpha: bool) -> Image<u8> {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.push((x * 7 + y * 3) as u8);
+            data.push(((x * 5) ^ y.wrapping_mul(11)) as u8);
+            data.push((x + y * 13) as u8);
+            data.push(if alpha { (x * 17 + y * 29) as u8 } else { 255 });
+        }
+    }
+    Image::new(width, height, 8, alpha, data)
+}
+
+fn as16(image: &Image<u8>) -> Image {
+    Image::new(
+        image.width,
+        image.height,
+        image.bit_depth,
+        image.has_alpha,
+        image.data.iter().map(|&value| u16::from(value)).collect(),
+    )
+}
+
+fn gradient16(width: u32, height: u32, alpha: bool) -> Image<u16> {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.push((x * 4111 + y * 997) as u16);
+            data.push(((x * 2731) ^ y.wrapping_mul(3571)) as u16);
+            data.push((x * 1237 + y * 7919) as u16);
+            data.push(if alpha {
+                (x * 65521 + y * 3001) as u16
+            } else {
+                65535
+            });
+        }
+    }
+    Image::new(width, height, 16, alpha, data)
+}
+
+#[test]
+fn round_trip_all_compressions_orders_depths_and_strips() {
+    let mut compressions = vec![Compression::None, Compression::PackBits, Compression::Lzw];
+    if cfg!(feature = "deflate") {
+        compressions.push(Compression::Deflate);
+    }
+    for compression in compressions {
+        for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+            for predictor in [false, true] {
+                for rows_per_strip in [1, 3, 0] {
+                    let mut options = EncodeOptions::default();
+                    options.compression = compression;
+                    options.byte_order = byte_order;
+                    options.predictor = predictor;
+                    options.rows_per_strip = rows_per_strip;
+
+                    // 8-bit RGB and RGBA, odd dimensions.
+                    for alpha in [false, true] {
+                        let image = gradient(7, 5, alpha);
+                        let encoded = encode(&image, &options).unwrap();
+                        let info = read_info(&encoded).unwrap();
+                        assert_eq!((info.width, info.height), (7, 5));
+                        assert_eq!(info.bit_depth, 8);
+                        assert_eq!(info.samples_per_pixel, if alpha { 4 } else { 3 });
+                        assert_eq!(info.has_alpha, alpha);
+                        assert_eq!(info.photometric, Photometric::Rgb);
+                        assert_eq!(info.compression, compression);
+                        assert_eq!(info.orientation, Orientation::TopLeft);
+                        assert_eq!(info.page_count, 1);
+                        let decoded = decode(&encoded).unwrap();
+                        assert_eq!(decoded, as16(&image));
+                        assert_eq!(decoded.to_rgba8(), image.data);
+                        let rgba = decode_rgba8(&encoded).unwrap();
+                        assert_eq!(rgba.data, image.data);
+                        assert_eq!(rgba.has_alpha, alpha);
+                        assert_eq!(rgba.bit_depth, 8);
+                    }
+
+                    // 16-bit RGB and RGBA.
+                    for alpha in [false, true] {
+                        let image = gradient16(5, 4, alpha);
+                        let encoded = encode(&image, &options).unwrap();
+                        let info = read_info(&encoded).unwrap();
+                        assert_eq!(info.bit_depth, 16);
+                        assert_eq!(info.samples_per_pixel, if alpha { 4 } else { 3 });
+                        let decoded = decode(&encoded).unwrap();
+                        assert_eq!(decoded, image);
+                        let rgba =
+                            decode_rgba8_with_options(&encoded, &Options::default()).unwrap();
+                        assert_eq!(rgba.data, image.to_rgba8());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn round_trip_single_pixel_and_large_strip() {
+    for (width, height) in [(1, 1), (1, 23), (23, 1)] {
+        let image = gradient(width, height, true);
+        for compression in [Compression::None, Compression::PackBits, Compression::Lzw] {
+            let mut options = EncodeOptions::default();
+            options.compression = compression;
+            options.rows_per_strip = 2;
+            let encoded = encode(&image, &options).unwrap();
+            assert_eq!(decode(&encoded).unwrap(), as16(&image));
+        }
+    }
+}
+
+#[test]
+fn multi_page_round_trip() {
+    let images = vec![
+        gradient(3, 2, false),
+        gradient(5, 4, true),
+        gradient(1, 1, false),
+    ];
+    let mut options = EncodeOptions::default();
+    options.compression = Compression::PackBits;
+    options.byte_order = ByteOrder::Big;
+    let encoded = encode_pages(&images, &options).unwrap();
+    assert_eq!(page_count(&encoded).unwrap(), 3);
+    let info = read_info(&encoded).unwrap();
+    assert_eq!(info.page_count, 3);
+    assert_eq!((info.width, info.height), (3, 2));
+    assert!(!info.has_alpha);
+    let expected: Vec<Image> = images.iter().map(as16).collect();
+    let decoded = decode_all(&encoded).unwrap();
+    assert_eq!(decoded, expected);
+    for (index, image) in expected.iter().enumerate() {
+        assert_eq!(&decode_page(&encoded, index).unwrap(), image);
+    }
+    assert!(decode_page(&encoded, 3).is_err());
+    assert!(decode_page(&encoded, usize::MAX).is_err());
+}
+
+#[test]
+fn encoder_rejects_invalid_images_and_options() {
+    let image = gradient(2, 2, false);
+    let mut options = EncodeOptions::default();
+    options.compression = Compression::Other(42);
+    assert_eq!(
+        encode(&image, &options),
+        Err(Error::UnsupportedCompression(42))
+    );
+    assert!(matches!(
+        encode_pages::<u8>(&[], &EncodeOptions::default()),
+        Err(Error::InvalidImage(_))
+    ));
+
+    let bad = Image::new(2, 2, 8, false, vec![0u8; 15]);
+    assert!(matches!(
+        encode(&bad, &EncodeOptions::default()),
+        Err(Error::InvalidImage(_))
+    ));
+
+    let wrong_depth = Image::new(1, 1, 10, false, vec![0u8; 4]);
+    assert_eq!(
+        encode(&wrong_depth, &EncodeOptions::default()),
+        Err(Error::UnsupportedBitsPerSample(10))
+    );
+    let sixteen_in_u8 = Image::new(1, 1, 16, false, vec![0u8; 4]);
+    assert_eq!(
+        encode(&sixteen_in_u8, &EncodeOptions::default()),
+        Err(Error::UnsupportedBitsPerSample(16))
+    );
+    let too_high = Image::new(1, 1, 8, false, vec![256u16, 0, 0, 0]);
+    assert!(matches!(
+        encode(&too_high, &EncodeOptions::default()),
+        Err(Error::InvalidImage(_))
+    ));
+    let zero: Image<u8> = Image::new(0, 2, 8, false, vec![]);
+    assert!(matches!(
+        encode(&zero, &EncodeOptions::default()),
+        Err(Error::InvalidImage(_))
+    ));
+}
+
+#[test]
+fn no_default_features_deflate_is_reported() {
+    #[cfg(not(feature = "deflate"))]
+    {
+        let image = gradient(2, 2, false);
+        let mut options = EncodeOptions::default();
+        options.compression = Compression::Deflate;
+        assert_eq!(
+            encode(&image, &options),
+            Err(Error::UnsupportedCompression(8))
+        );
+    }
+}
+
+// --- Hand-built TIFF fixtures -------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Endian {
+    Little,
+    Big,
+}
+
+struct Entry {
+    tag: u16,
+    field_type: u16,
+    values: Vec<u64>,
+}
+
+impl Entry {
+    fn short(tag: u16, values: &[u16]) -> Self {
+        Self {
+            tag,
+            field_type: 3,
+            values: values.iter().map(|&value| u64::from(value)).collect(),
+        }
+    }
+
+    fn long(tag: u16, values: &[u32]) -> Self {
+        Self {
+            tag,
+            field_type: 4,
+            values: values.iter().map(|&value| u64::from(value)).collect(),
+        }
+    }
+}
+
+fn push16(out: &mut Vec<u8>, value: u16, endian: Endian) {
+    match endian {
+        Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+        Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+    }
+}
+
+fn push32(out: &mut Vec<u8>, value: u32, endian: Endian) {
+    match endian {
+        Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+        Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+    }
+}
+
+fn push64(out: &mut Vec<u8>, value: u64, endian: Endian) {
+    match endian {
+        Endian::Little => out.extend_from_slice(&value.to_le_bytes()),
+        Endian::Big => out.extend_from_slice(&value.to_be_bytes()),
+    }
+}
+
+fn patch32(out: &mut [u8], offset: usize, value: u32, endian: Endian) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    out[offset..offset + 4].copy_from_slice(&bytes);
+}
+
+fn patch64(out: &mut [u8], offset: usize, value: u64, endian: Endian) {
+    let bytes = match endian {
+        Endian::Little => value.to_le_bytes(),
+        Endian::Big => value.to_be_bytes(),
+    };
+    out[offset..offset + 8].copy_from_slice(&bytes);
+}
+
+/// Builds a single-page TIFF with one IFD. `blocks` are the strip or tile payloads; when
+/// `offset_tags` is set, the offsets and counts of the blocks are added as entries of the
+/// right integer type (LONG in classic TIFF, LONG8 in BigTIFF).
+fn build_tiff(
+    endian: Endian,
+    bigtiff: bool,
+    blocks: &[Vec<u8>],
+    mut entries: Vec<Entry>,
+    offset_tags: Option<(u16, u16)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    match endian {
+        Endian::Little => out.extend_from_slice(b"II"),
+        Endian::Big => out.extend_from_slice(b"MM"),
+    }
+    if bigtiff {
+        push16(&mut out, 43, endian);
+        push16(&mut out, 8, endian);
+        push16(&mut out, 0, endian);
+        push64(&mut out, 0, endian);
+    } else {
+        push16(&mut out, 42, endian);
+        push32(&mut out, 0, endian);
+    }
+    let mut offsets = Vec::new();
+    let mut counts = Vec::new();
+    for block in blocks {
+        if out.len() % 2 != 0 {
+            out.push(0);
+        }
+        offsets.push(out.len() as u64);
+        counts.push(block.len() as u64);
+        out.extend_from_slice(block);
+    }
+    if let Some((offset_tag, count_tag)) = offset_tags {
+        let field_type = if bigtiff { 16 } else { 4 };
+        entries.push(Entry {
+            tag: offset_tag,
+            field_type,
+            values: offsets,
+        });
+        entries.push(Entry {
+            tag: count_tag,
+            field_type,
+            values: counts,
+        });
+    }
+    entries.sort_by_key(|entry| entry.tag);
+    if out.len() % 2 != 0 {
+        out.push(0);
+    }
+    let ifd_offset = out.len() as u64;
+    if bigtiff {
+        patch64(&mut out, 8, ifd_offset, endian);
+        push64(&mut out, entries.len() as u64, endian);
+    } else {
+        patch32(&mut out, 4, ifd_offset as u32, endian);
+        push16(&mut out, entries.len() as u16, endian);
+    }
+    let mut external: Vec<(usize, Vec<u8>)> = Vec::new();
+    for entry in entries {
+        let size = match entry.field_type {
+            3 => 2,
+            4 => 4,
+            16 => 8,
+            _ => unreachable!("test fixture field type"),
+        };
+        let mut bytes = Vec::new();
+        for &value in &entry.values {
+            match size {
+                2 => push16(&mut bytes, value as u16, endian),
+                4 => push32(&mut bytes, value as u32, endian),
+                8 => push64(&mut bytes, value, endian),
+                _ => unreachable!(),
+            }
+        }
+        push16(&mut out, entry.tag, endian);
+        push16(&mut out, entry.field_type, endian);
+        if bigtiff {
+            push64(&mut out, entry.values.len() as u64, endian);
+        } else {
+            push32(&mut out, entry.values.len() as u32, endian);
+        }
+        let inline_size = if bigtiff { 8 } else { 4 };
+        if bytes.len() <= inline_size {
+            out.extend_from_slice(&bytes);
+            out.resize(out.len() + (inline_size - bytes.len()), 0);
+        } else {
+            let field = out.len();
+            if bigtiff {
+                push64(&mut out, 0, endian);
+            } else {
+                push32(&mut out, 0, endian);
+            }
+            external.push((field, bytes));
+        }
+    }
+    if bigtiff {
+        push64(&mut out, 0, endian);
+    } else {
+        push32(&mut out, 0, endian);
+    }
+    for (field, bytes) in external {
+        if out.len() % 2 != 0 {
+            out.push(0);
+        }
+        let offset = out.len() as u64;
+        if bigtiff {
+            patch64(&mut out, field, offset, endian);
+        } else {
+            patch32(&mut out, field, offset as u32, endian);
+        }
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+fn base_entries(
+    width: u32,
+    height: u32,
+    bits: &[u16],
+    photometric: u16,
+    samples: u16,
+) -> Vec<Entry> {
+    vec![
+        Entry::long(256, &[width]),
+        Entry::long(257, &[height]),
+        Entry::short(258, bits),
+        Entry::short(262, &[photometric]),
+        Entry::short(277, &[samples]),
+    ]
+}
+
+#[test]
+fn fixture_packed_grayscale_low_bits_and_white_is_zero() {
+    let entries = {
+        let mut entries = base_entries(5, 3, &[1], 0, 1);
+        entries.push(Entry::long(278, &[2]));
+        entries
+    };
+    // Rows: 10110, 01001, 10000 (MSB first) packed into one byte each.
+    let blocks = vec![vec![0b1011_0000, 0b0100_1000], vec![0b1000_0000]];
+    let tiff = build_tiff(Endian::Little, false, &blocks, entries, Some((273, 279)));
+    let info = read_info(&tiff).unwrap();
+    assert_eq!(info.bit_depth, 1);
+    assert_eq!(info.photometric, Photometric::WhiteIsZero);
+    let image = decode(&tiff).unwrap();
+    assert_eq!((image.width, image.height, image.bit_depth), (5, 3, 1));
+    assert!(!image.has_alpha);
+    let rows: Vec<Vec<u8>> = image
+        .to_rgba8()
+        .chunks(5 * 4)
+        .map(|row| row.chunks(4).map(|pixel| pixel[0]).collect())
+        .collect();
+    // WhiteIsZero inverts: 1 is black, 0 is white.
+    assert_eq!(rows[0], vec![0, 255, 0, 0, 255]);
+    assert_eq!(rows[1], vec![255, 0, 255, 255, 0]);
+    assert_eq!(rows[2], vec![0, 255, 255, 255, 255]);
+
+    // Two-bit BlackIsZero packed four samples per byte.
+    let entries = base_entries(4, 1, &[2], 1, 1);
+    let block = vec![0b00_01_10_11];
+    let tiff = build_tiff(Endian::Little, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(image.bit_depth, 2);
+    let values: Vec<u16> = image.data.chunks(4).map(|pixel| pixel[0]).collect();
+    assert_eq!(values, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn fixture_fill_order_two_and_sixteen_bit_big_endian() {
+    // 4-bit BlackIsZero, fill order 2: each byte of the packed row has its bits reversed.
+    let mut entries = base_entries(3, 1, &[4], 1, 1);
+    entries.push(Entry::short(266, &[2]));
+    let block = vec![0x07u8.reverse_bits(), 0xF0u8.reverse_bits()];
+    let tiff = build_tiff(Endian::Little, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    let values: Vec<u16> = image.data.chunks(4).map(|pixel| pixel[0]).collect();
+    assert_eq!(values, vec![0, 7, 15]);
+
+    // 16-bit big-endian grayscale samples.
+    let entries = base_entries(2, 1, &[16], 1, 1);
+    let mut block = Vec::new();
+    push16(&mut block, 0x1234, Endian::Big);
+    push16(&mut block, 0xABCD, Endian::Big);
+    let tiff = build_tiff(Endian::Big, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(image.bit_depth, 16);
+    let values: Vec<u16> = image.data.chunks(4).map(|pixel| pixel[0]).collect();
+    assert_eq!(values, vec![0x1234, 0xABCD]);
+}
+
+#[test]
+fn fixture_palette_and_alpha() {
+    let mut entries = base_entries(3, 1, &[4], 3, 1);
+    let mut map = Vec::with_capacity(3 * 16);
+    for index in 0..16u16 {
+        map.push(index * 0x1111);
+    }
+    for index in 0..16u16 {
+        map.push((15 - index) * 0x1111);
+    }
+    for index in 0..16u16 {
+        map.push(if index % 2 == 0 { 0xFFFF } else { 0x0000 });
+    }
+    entries.push(Entry {
+        tag: 320,
+        field_type: 3,
+        values: map.iter().map(|&value| u64::from(value)).collect(),
+    });
+    // Three 4-bit indices: 1, 15, 8 -> bytes 0x1F, 0x80.
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0x1F, 0x80]],
+        entries,
+        Some((273, 279)),
+    );
+    let image = decode(&tiff).unwrap();
+    assert_eq!(image.bit_depth, 8);
+    assert!(!image.has_alpha);
+    let pixels: Vec<[u16; 4]> = image
+        .data
+        .chunks(4)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+        .collect();
+    assert_eq!(pixels[0], [0x11, 0xEE, 0, 255]);
+    assert_eq!(pixels[1], [0xFF, 0x00, 0, 255]);
+    assert_eq!(pixels[2], [0x88, 0x77, 255, 255]);
+    let info = read_info(&tiff).unwrap();
+    assert_eq!(info.photometric, Photometric::Palette);
+}
+
+#[test]
+fn fixture_planar_rgb_and_tiles() {
+    // Planar configuration 2: three strips, one per channel.
+    let mut entries = base_entries(2, 2, &[8, 8, 8], 2, 3);
+    entries.push(Entry::short(284, &[2]));
+    let blocks = vec![
+        vec![10, 20, 30, 40],
+        vec![50, 60, 70, 80],
+        vec![90, 100, 110, 120],
+    ];
+    let tiff = build_tiff(Endian::Little, false, &blocks, entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(
+        image.data,
+        vec![
+            10, 50, 90, 255, 20, 60, 100, 255, 30, 70, 110, 255, 40, 80, 120, 255
+        ]
+    );
+
+    // Tiled RGB 5x4 with 4x4 tiles: the second tile only contributes one column.
+    let mut entries = base_entries(5, 4, &[8, 8, 8], 2, 3);
+    entries.push(Entry::short(259, &[1]));
+    entries.push(Entry::long(322, &[4]));
+    entries.push(Entry::long(323, &[4]));
+    let mut tile0 = vec![0u8; 4 * 4 * 3];
+    let mut tile1 = vec![0u8; 4 * 4 * 3];
+    for y in 0..4 {
+        for x in 0..4 {
+            let pixel = (y * 4 + x) * 3;
+            tile0[pixel] = (x * 10) as u8;
+            tile0[pixel + 1] = (y * 10) as u8;
+            tile0[pixel + 2] = 7;
+        }
+        let pixel = y * 12;
+        tile1[pixel] = 200;
+        tile1[pixel + 1] = y as u8;
+        tile1[pixel + 2] = 99;
+    }
+    let tiff = build_tiff(
+        Endian::Big,
+        false,
+        &[tile0, tile1],
+        entries,
+        Some((324, 325)),
+    );
+    let image = decode(&tiff).unwrap();
+    assert_eq!((image.width, image.height), (5, 4));
+    for y in 0..4usize {
+        for x in 0..5usize {
+            let pixel = (y * 5 + x) * 4;
+            if x < 4 {
+                assert_eq!(image.data[pixel], (x * 10) as u16);
+                assert_eq!(image.data[pixel + 1], (y * 10) as u16);
+                assert_eq!(image.data[pixel + 2], 7);
+            } else {
+                assert_eq!(image.data[pixel], 200);
+                assert_eq!(image.data[pixel + 1], y as u16);
+                assert_eq!(image.data[pixel + 2], 99);
+            }
+        }
+    }
+}
+
+#[test]
+fn fixture_bigtiff_little_and_big_endian() {
+    for endian in [Endian::Little, Endian::Big] {
+        let mut entries = base_entries(2, 1, &[8, 8, 8], 2, 3);
+        entries.push(Entry::short(259, &[1]));
+        let block = vec![1, 2, 3, 4, 5, 6];
+        let tiff = build_tiff(endian, true, &[block], entries, Some((273, 279)));
+        let image = decode(&tiff).unwrap();
+        assert_eq!(image.data, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(page_count(&tiff).unwrap(), 1);
+    }
+}
+
+#[test]
+fn fixture_cmyk_ycbcr_and_grayscale_alpha() {
+    // CMYK: white, cyan, black.
+    let mut entries = base_entries(3, 1, &[8, 8, 8, 8], 5, 4);
+    entries.push(Entry::short(259, &[1]));
+    let block = vec![0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255];
+    let tiff = build_tiff(Endian::Little, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(&image.data[0..4], &[255, 255, 255, 255]);
+    assert_eq!(&image.data[4..8], &[0, 255, 255, 255]);
+    assert_eq!(&image.data[8..12], &[0, 0, 0, 255]);
+    assert!(!image.has_alpha);
+
+    // YCbCr 4:4:4: neutral gray and red.
+    let mut entries = base_entries(2, 1, &[8, 8, 8], 6, 3);
+    entries.push(Entry::short(259, &[1]));
+    entries.push(Entry::short(530, &[1, 1]));
+    let block = vec![128, 128, 128, 76, 85, 255];
+    let tiff = build_tiff(Endian::Little, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(&image.data[0..3], &[128, 128, 128]);
+    assert!((i32::from(image.data[4]) - 255).abs() <= 2);
+    assert!(image.data[5] <= 2);
+    assert!(image.data[6] <= 2);
+    assert_eq!(image.bit_depth, 8);
+
+    // YCbCr with default subsampling (2x2) is rejected.
+    let mut entries = base_entries(2, 1, &[8, 8, 8], 6, 3);
+    entries.push(Entry::short(259, &[1]));
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0; 6]],
+        entries,
+        Some((273, 279)),
+    );
+    assert_eq!(
+        decode(&tiff).err(),
+        Some(Error::UnsupportedSubSampling(2, 2))
+    );
+
+    // BlackIsZero with an unassociated alpha sample.
+    let mut entries = base_entries(2, 1, &[8, 8], 1, 2);
+    entries.push(Entry::short(259, &[1]));
+    entries.push(Entry::short(338, &[2]));
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![10, 20, 30, 40]],
+        entries,
+        Some((273, 279)),
+    );
+    let image = decode(&tiff).unwrap();
+    assert!(image.has_alpha);
+    assert_eq!(image.data, vec![10, 10, 10, 20, 30, 30, 30, 40]);
+}
+
+#[test]
+fn fixture_transparency_mask() {
+    let mut entries = base_entries(4, 1, &[1], 4, 1);
+    entries.push(Entry::short(259, &[1]));
+    let block = vec![0b1010_0000];
+    let tiff = build_tiff(Endian::Little, false, &[block], entries, Some((273, 279)));
+    let image = decode(&tiff).unwrap();
+    assert_eq!(image.bit_depth, 1);
+    assert!(!image.has_alpha);
+    let values: Vec<u16> = image.data.chunks(4).map(|pixel| pixel[0]).collect();
+    assert_eq!(values, vec![1, 0, 1, 0]);
+}
+
+#[test]
+fn orientation_maps_every_orientation() {
+    let mut data = Vec::new();
+    for value in 1..=6u8 {
+        data.extend_from_slice(&[value, 0, 0, 255]);
+    }
+    let image = Image::new(2, 3, 8, false, data);
+    let reds = |img: &Image<u8>| -> Vec<u8> { img.data.chunks(4).map(|pixel| pixel[0]).collect() };
+    assert_eq!(
+        reds(&orient(&image, Orientation::TopLeft)),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        reds(&orient(&image, Orientation::TopRight)),
+        vec![2, 1, 4, 3, 6, 5]
+    );
+    assert_eq!(
+        reds(&orient(&image, Orientation::BottomRight)),
+        vec![6, 5, 4, 3, 2, 1]
+    );
+    assert_eq!(
+        reds(&orient(&image, Orientation::BottomLeft)),
+        vec![5, 6, 3, 4, 1, 2]
+    );
+    let transpose = orient(&image, Orientation::LeftTop);
+    assert_eq!((transpose.width, transpose.height), (3, 2));
+    assert_eq!(reds(&transpose), vec![1, 3, 5, 2, 4, 6]);
+    let cw = orient(&image, Orientation::RightTop);
+    assert_eq!((cw.width, cw.height), (3, 2));
+    assert_eq!(reds(&cw), vec![5, 3, 1, 6, 4, 2]);
+    let transverse = orient(&image, Orientation::RightBottom);
+    assert_eq!((transverse.width, transverse.height), (3, 2));
+    assert_eq!(reds(&transverse), vec![6, 4, 2, 5, 3, 1]);
+    let ccw = orient(&image, Orientation::LeftBottom);
+    assert_eq!((ccw.width, ccw.height), (3, 2));
+    assert_eq!(reds(&ccw), vec![2, 4, 6, 1, 3, 5]);
+    assert_eq!(orient(&image, Orientation::Other(99)), image);
+    // Invalid data length is returned unchanged instead of panicking.
+    let broken = Image::new(2, 2, 8, false, vec![0u8; 3]);
+    assert_eq!(orient(&broken, Orientation::TopRight), broken);
+}
+
+#[test]
+fn orientation_tag_is_reported_not_applied() {
+    let image = gradient(3, 2, false);
+    let encoded = encode(&image, &EncodeOptions::default()).unwrap();
+    let mut tagged = encoded.clone();
+    // Rebuild the same page with Orientation = 6 in place of the existing Orientation = 1
+    // entry (both SHORT count 1, so the value field is inline).
+    let first_ifd = u32::from_le_bytes(tagged[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(tagged[first_ifd..first_ifd + 2].try_into().unwrap()) as usize;
+    let mut found = false;
+    for index in 0..count {
+        let entry = first_ifd + 2 + index * 12;
+        let tag = u16::from_le_bytes(tagged[entry..entry + 2].try_into().unwrap());
+        if tag == 274 {
+            tagged[entry + 8..entry + 10].copy_from_slice(&6u16.to_le_bytes());
+            found = true;
+        }
+    }
+    assert!(found);
+    let info = read_info(&tagged).unwrap();
+    assert_eq!(info.orientation, Orientation::RightTop);
+    let decoded = decode(&tagged).unwrap();
+    assert_eq!(decoded, as16(&image));
+    assert_eq!(
+        orient(&decoded, info.orientation),
+        as16(&image.rotate_ccw(3))
+    );
+}
+
+// --- Robustness ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_headers_and_ifds_are_errors() {
+    assert_eq!(decode(&[]), Err(Error::UnexpectedEof));
+    assert_eq!(decode(b"II*\0"), Err(Error::UnexpectedEof));
+    assert_eq!(decode(b"XX*\0\x08\0\0\0"), Err(Error::InvalidHeader));
+    assert_eq!(decode(b"II+\0\x08\0\0\0"), Err(Error::UnexpectedEof));
+    assert_eq!(
+        decode(b"II+\0\x09\0\0\0\x0c\0\0\0\0\0\0\0"),
+        Err(Error::UnsupportedBigTiff)
+    );
+    assert_eq!(
+        decode(b"II\x01\0\x08\0\0\0\0\0\0\0"),
+        Err(Error::InvalidHeader)
+    );
+    assert_eq!(decode(b"II*\0\x04\0\0\0"), Err(Error::InvalidHeader));
+    assert_eq!(decode(b"II*\0\xff\0\0\0"), Err(Error::UnexpectedEof));
+    assert_eq!(page_count(&[]), Err(Error::UnexpectedEof));
+}
+
+#[test]
+fn unsupported_tags_and_limits() {
+    // Unsupported compression (JPEG).
+    let mut entries = base_entries(1, 1, &[8], 1, 1);
+    entries.push(Entry::short(259, &[7]));
+    let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
+    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedCompression(7)));
+
+    // Unsupported photometric interpretation, bit depth, sample format and planar config.
+    let mut entries = base_entries(1, 1, &[8], 8, 1);
+    entries.push(Entry::short(259, &[1]));
+    let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
+    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedPhotometric(8)));
+
+    let mut entries = base_entries(1, 1, &[32], 1, 1);
+    entries.push(Entry::short(259, &[1]));
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0; 4]],
+        entries,
+        Some((273, 279)),
+    );
+    assert_eq!(
+        decode(&tiff).err(),
+        Some(Error::UnsupportedBitsPerSample(32))
+    );
+
+    let mut entries = base_entries(1, 1, &[8], 1, 1);
+    entries.push(Entry::short(339, &[2]));
+    let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
+    assert_eq!(decode(&tiff).err(), Some(Error::UnsupportedSampleFormat(2)));
+
+    let mut entries = base_entries(1, 1, &[8], 1, 1);
+    entries.push(Entry::short(284, &[3]));
+    let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
+    assert_eq!(
+        decode(&tiff).err(),
+        Some(Error::UnsupportedPlanarConfiguration(3))
+    );
+
+    // Missing required tag.
+    let entries = vec![Entry::short(262, &[1])];
+    let tiff = build_tiff(Endian::Little, false, &[vec![0]], entries, Some((273, 279)));
+    assert_eq!(decode(&tiff).err(), Some(Error::MissingTag("ImageWidth")));
+
+    // Pixel and allocation limits.
+    let image = gradient(4, 4, false);
+    let encoded = encode(&image, &EncodeOptions::default()).unwrap();
+    let options = Options {
+        max_pixels: 15,
+        ..Options::default()
+    };
+    assert_eq!(
+        decode_with_options(&encoded, &options).err(),
+        Some(Error::Limits)
+    );
+    assert_eq!(
+        read_info_with_options(&encoded, &options).err(),
+        Some(Error::Limits)
+    );
+    let options = Options {
+        max_alloc: 100,
+        ..Options::default()
+    };
+    assert_eq!(
+        decode_with_options(&encoded, &options).err(),
+        Some(Error::Limits)
+    );
+    assert_eq!(
+        decode_all_with_options(&encoded, &options).err(),
+        Some(Error::Limits)
+    );
+    assert_eq!(
+        decode_rgba8_with_options(&encoded, &options).err(),
+        Some(Error::Limits)
+    );
+
+    // A huge tile declaration is rejected before decoding or allocating it.
+    let mut entries = base_entries(1, 1, &[8, 8, 8], 2, 3);
+    entries.push(Entry::short(259, &[1]));
+    entries.push(Entry::long(322, &[1_000_000]));
+    entries.push(Entry::long(323, &[1_000_000]));
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0, 0, 0]],
+        entries,
+        Some((324, 325)),
+    );
+    // max_pixels allows the 1x1 page; the tile itself exceeds max_alloc.
+    let small = Options {
+        max_pixels: 1,
+        max_alloc: 1024,
+    };
+    assert_eq!(
+        decode_with_options(&tiff, &small).err(),
+        Some(Error::Limits)
+    );
+}
+
+#[test]
+fn corrupt_offsets_compression_and_cycles() {
+    // Strip outside the file.
+    let mut entries = base_entries(2, 2, &[8], 1, 1);
+    entries.push(Entry::short(259, &[1]));
+    let mut tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0, 0, 0, 0]],
+        entries,
+        Some((273, 279)),
+    );
+    // Truncating the file makes the metadata unreadable.
+    tiff.truncate(tiff.len() - 2);
+    assert!(decode(&tiff).is_err());
+
+    // A strip whose offset points outside the file is rejected before decompression.
+    let mut entries = base_entries(2, 2, &[8], 1, 1);
+    entries.push(Entry::short(259, &[1]));
+    let mut tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0, 0, 0, 0]],
+        entries,
+        Some((273, 279)),
+    );
+    let first_ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(tiff[first_ifd..first_ifd + 2].try_into().unwrap()) as usize;
+    for index in 0..count {
+        let entry = first_ifd + 2 + index * 12;
+        let tag = u16::from_le_bytes(tiff[entry..entry + 2].try_into().unwrap());
+        if tag == 273 {
+            tiff[entry + 8..entry + 12].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        }
+    }
+    assert_eq!(
+        decode(&tiff).err(),
+        Some(Error::Corrupt("strip outside file"))
+    );
+
+    // Malformed LZW strip.
+    let mut entries = base_entries(4, 4, &[8], 1, 1);
+    entries.push(Entry::short(259, &[5]));
+    let tiff = build_tiff(
+        Endian::Little,
+        false,
+        &[vec![0xFF, 0xFF]],
+        entries,
+        Some((273, 279)),
+    );
+    assert_eq!(decode(&tiff).err(), Some(Error::Decompression));
+
+    // A valid page whose next IFD pointer loops back to itself.
+    let image = gradient(2, 2, false);
+    let encoded = encode(&image, &EncodeOptions::default()).unwrap();
+    let first_ifd = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+    let entries =
+        u16::from_le_bytes(encoded[first_ifd..first_ifd + 2].try_into().unwrap()) as usize;
+    let next = first_ifd + 2 + entries * 12;
+    let mut cyclic = encoded.clone();
+    cyclic[next..next + 4].copy_from_slice(&(first_ifd as u32).to_le_bytes());
+    assert_eq!(page_count(&cyclic), Err(Error::Corrupt("IFD cycle")));
+    assert_eq!(decode_all(&cyclic), Err(Error::Corrupt("IFD cycle")));
+    assert!(decode(&cyclic).is_ok());
+    assert_eq!(
+        decode_page_with_options(&cyclic, 1, &Options::default()),
+        Err(Error::Corrupt("IFD cycle"))
+    );
+}
