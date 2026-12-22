@@ -1,6 +1,6 @@
 //! Groups of prefix codes shared by tiles whose symbols are alike (RFC 9649 §3.7.2.2).
 
-use super::entropy::{coded_bits, log2, n_log_n, symbol_bits};
+use super::entropy::{are_zeros, coded_bits, log2, n_log_n, symbol_bits};
 use super::lz77::{Place, Token, prefix};
 use super::threads;
 use super::transform::{ChannelCosts, TileMap, costs_of_counts, tiles};
@@ -250,8 +250,9 @@ fn tile_histograms(
 
 /// Estimated bits of the header of a code for these counts.
 fn header_bits(counts: &[u32]) -> f32 {
-    let total: u32 = counts.iter().sum();
-    let used = counts.iter().filter(|&&n| n > 0).count();
+    let (total, used) = counts.iter().fold((0, 0), |(total, used), &n| {
+        (total + n, used + u32::from(n > 0))
+    });
     if used <= 2 {
         return if used < 2 { 11.0 } else { 19.0 };
     }
@@ -260,22 +261,29 @@ fn header_bits(counts: &[u32]) -> f32 {
     let mut extra = 0;
     let mut zeros = 0u32;
     let mut previous = 8;
-    for &n in counts {
-        if n == 0 {
-            zeros += 1;
+    for counts in counts.chunks(16) {
+        // Most symbols do not occur.
+        if are_zeros(counts) {
+            zeros += counts.len() as u32;
             continue;
         }
-        if zeros > 0 {
-            extra += zero_run(zeros, &mut of_lengths);
-            zeros = 0;
+        for &n in counts {
+            if n == 0 {
+                zeros += 1;
+                continue;
+            }
+            if zeros > 0 {
+                extra += zero_run(zeros, &mut of_lengths);
+                zeros = 0;
+            }
+            let length = ((whole - log2(n as f32) + 0.5) as usize).clamp(1, 15);
+            // Repeats are not modelled: one symbol for each length, half of one when it repeats.
+            if length == previous {
+                extra -= 1;
+            }
+            of_lengths[length] += 1;
+            previous = length;
         }
-        let length = ((whole - log2(n as f32) + 0.5) as usize).clamp(1, 15);
-        // Repeats are not modelled: one symbol for each length, half of one when it repeats.
-        if length == previous {
-            extra -= 1;
-        }
-        of_lengths[length] += 1;
-        previous = length;
     }
     if zeros > 0 {
         extra += zero_run(zeros, &mut of_lengths);
