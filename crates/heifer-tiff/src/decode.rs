@@ -48,6 +48,8 @@ pub(crate) struct Layout {
     chunk_height: usize,
     offsets: Vec<u64>,
     byte_counts: Vec<u64>,
+    /// Size of the largest strip or tile if it is copied to memory, before its decompression.
+    input_bytes: u64,
 }
 
 /// The alpha sample of each pixel.
@@ -93,15 +95,9 @@ pub(crate) fn decode_page(data: &[u8], page: usize, options: &Options) -> Result
 pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, Error> {
     let tiff = Tiff::parse(&data)?;
     let mut images = Vec::new();
-    let mut offset = tiff.first_ifd;
-    let mut seen: Vec<u64> = Vec::new();
     let mut total_bytes = 0u64;
-    while offset != 0 {
-        if seen.contains(&offset) || seen.len() >= 1024 {
-            return Err(Error::Corrupt("IFD cycle"));
-        }
-        seen.push(offset);
-        let ifd = tiff.ifd(offset)?;
+    for offset in tiff.pages() {
+        let ifd = tiff.ifd(offset?)?;
         let layout = Layout::parse(&tiff, &ifd)?;
         let whole = layout.whole();
         layout.check_limits(options, whole)?;
@@ -110,7 +106,6 @@ pub(crate) fn decode_all(data: &[u8], options: &Options) -> Result<Vec<Image>, E
             return Err(Error::Limits);
         }
         images.push(layout.image(&tiff, options, whole)?);
-        offset = ifd.next;
     }
     Ok(images)
 }
@@ -372,6 +367,7 @@ fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd) -> Result<Layout, Error> {
         chunk_height: usize::try_from(chunk_height).map_err(|_| Error::Limits)?,
         offsets,
         byte_counts,
+        input_bytes: 0,
     };
     layout.split_uncompressed_strips()?;
     Ok(layout)
@@ -599,6 +595,14 @@ impl Layout {
         parse_layout(tiff, ifd)
     }
 
+    /// Like `parse`, for a file that is not in memory.
+    pub(crate) fn parse_streamed(tiff: &Tiff<'_>, ifd: &Ifd) -> Result<Self, Error> {
+        let mut layout = parse_layout(tiff, ifd)?;
+        let largest = layout.byte_counts.iter().max();
+        layout.input_bytes = layout.input_size(largest.copied().unwrap_or(0));
+        Ok(layout)
+    }
+
     pub(crate) fn whole(&self) -> Area {
         Area {
             x: 0,
@@ -620,7 +624,10 @@ impl Layout {
         // Rust allocates no more than `isize::MAX` bytes at once, which matters on 32 bits.
         let most = options.max_alloc.min(isize::MAX as u64);
         pixels
-            .and_then(|pixels| self.output_bytes(pixels).checked_add(self.band_bytes()?))
+            .and_then(|pixels| {
+                self.output_bytes(pixels)
+                    .checked_add(self.band_bytes(area)?)
+            })
             .filter(|&bytes| bytes <= most)
             .map(|_| ())
             .ok_or(Error::Limits)
@@ -643,19 +650,20 @@ impl Layout {
         if self.float { bytes.max(4) } else { bytes }
     }
 
-    /// Size of the buffers one thread needs.
-    fn band_bytes(&self) -> Option<u64> {
+    /// Size of the buffers one thread needs to decode a part of the page.
+    fn band_bytes(&self, area: Area) -> Option<u64> {
         let channels = self.channels() as u64;
         let chunk = (self.chunk_width as u64)
             .checked_mul(self.chunk_height as u64)?
             .checked_mul(channels * u64::from(self.bits).div_ceil(8))?;
-        let band = u64::from(self.width) * (self.chunk_height as u64).min(self.height.into());
+        let band = area.width as u64 * self.chunk_height.min(area.height) as u64;
         // A JPEG chunk also has its components before their upsampling, and its coefficients if it
         // is progressive.
         let jpeg = matches!(self.compression, Compression::Jpeg | Compression::OldJpeg);
         chunk
             .checked_mul(if jpeg { 4 } else { 2 })?
-            .checked_add(band.checked_mul(channels * self.sample_bytes().max(4) as u64)?)
+            .checked_add(band.checked_mul(channels * self.sample_bytes().max(4) as u64)?)?
+            .checked_add(self.input_bytes)
     }
 
     /// Splits large uncompressed strips, so that threads can share them.
@@ -723,7 +731,7 @@ impl Layout {
         };
         // `check_limits` has made sure that one thread has enough memory.
         let memory = (options.max_alloc - self.output_bytes(area.pixels() as u64))
-            / self.band_bytes().unwrap_or(1).max(1);
+            / self.band_bytes(area).unwrap_or(1).max(1);
         let threads = parallel::threads(options.max_threads, last - first + 1, area.pixels())
             .min(usize::try_from(memory).unwrap_or(usize::MAX));
         let row = area.width * channels;
@@ -1103,11 +1111,15 @@ impl Layout {
         // `parse_layout` has checked the number of strips, and that they are inside the file.
         let location = self.offsets.get(index).zip(self.byte_counts.get(index));
         let (&offset, &count) = location.ok_or(Error::Corrupt("missing strip"))?;
-        // No coder makes data much larger: the rest cannot be needed, and may be huge.
-        let most = 4 * self.chunk_width as u64 * self.chunk_height as u64;
+        tiff.source.read(offset, self.input_size(count) as usize)
+    }
+
+    /// The bytes to read of a strip or tile of `count` bytes. No coder makes data much larger: the
+    /// rest cannot be needed, and may be huge.
+    fn input_size(&self, count: u64) -> u64 {
+        let most = (4 * self.chunk_width as u64).saturating_mul(self.chunk_height as u64);
         let most = most.saturating_mul(self.channels() as u64 * u64::from(self.bits).div_ceil(8));
-        let count = count.min(most.saturating_add(1 << 20));
-        tiff.source.read(offset, count as usize)
+        count.min(most.saturating_add(1 << 20))
     }
 
     /// Reads a strip or tile as rows of packed samples.
