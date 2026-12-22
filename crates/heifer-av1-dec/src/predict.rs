@@ -245,9 +245,13 @@ pub struct IntraBlock {
     pub bit_depth: u32,
 }
 
-/// Room before index 0 of the edge arrays: upsampling writes down to index -2.
-const OFF: usize = 16;
+/// Room before index 0 of the edge arrays: a corner, and the samples that whole vectors read
+/// before it.
+const OFF: usize = 80;
 const EDGE: usize = OFF + 2 * 128 + 16;
+
+/// The samples on one side of a block, from index `OFF - 1`, its corner.
+type Edge = [u16; EDGE];
 
 fn round2(x: i32, n: u32) -> i32 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
@@ -265,9 +269,8 @@ fn sm_weights(log2: u32) -> &'static [u8] {
 
 /// Working memory of the intra prediction process, kept between blocks.
 pub struct Scratch {
-    above: [i32; EDGE],
-    left: [i32; EDGE],
-    pred: [i32; 64 * 64],
+    above: Edge,
+    left: Edge,
 }
 
 impl Scratch {
@@ -276,7 +279,6 @@ impl Scratch {
         Box::new(Scratch {
             above: [0; EDGE],
             left: [0; EDGE],
-            pred: [0; 64 * 64],
         })
     }
 }
@@ -330,14 +332,15 @@ pub(crate) fn fill_rect<T: Copy>(
 }
 
 /// Fills `edge` with `samples`, the last one repeated past their end.
-fn fill_edge<'a, S: Sample>(edge: &mut [i32], samples: impl Iterator<Item = &'a S>) {
-    let (mut last, mut n) = (0, 0);
-    for (e, &v) in edge.iter_mut().zip(samples) {
-        last = v.to_i32();
-        *e = last;
-        n += 1;
+#[inline(always)]
+fn fill_edge<'a, S: Sample>(edge: &mut [u16], samples: impl ExactSizeIterator<Item = &'a S>) {
+    let (filled, rest) = edge.split_at_mut(samples.len().min(edge.len()));
+    for (e, &v) in filled.iter_mut().zip(samples) {
+        *e = v.to_u16();
     }
-    edge[n..].fill(last);
+    if let Some(&last) = filled.last() {
+        rest.fill(last);
+    }
 }
 
 /// The intra prediction process: writes the predicted block into `plane`.
@@ -442,7 +445,7 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
         }
     }
 
-    let Scratch { above, left, pred } = scratch;
+    let Scratch { above, left } = scratch;
     // The samples of each edge that the mode reads: only directional modes read past the
     // block's sides, below 90 degrees only above it, past 180 only on its left.
     let past = b.filter_intra_mode.is_none() && is_directional(b.mode);
@@ -458,8 +461,8 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     if above_len > 0 {
         let edge = &mut above[OFF..][..above_len];
         match (b.have_above, b.have_left) {
-            (false, true) => edge.fill(plane.at(x - 1, y)),
-            (false, false) => edge.fill(base_value - 1),
+            (false, true) => edge.fill(plane.at(x - 1, y) as u16),
+            (false, false) => edge.fill((base_value - 1) as u16),
             _ => {
                 let available = if b.have_above_right { 2 * w } else { w };
                 let n = available.min(b.max_x + 1 - x);
@@ -470,8 +473,8 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     if left_len > 0 {
         let edge = &mut left[OFF..][..left_len];
         match (b.have_left, b.have_above) {
-            (false, true) => edge.fill(plane.at(x, y - 1)),
-            (false, false) => edge.fill(base_value + 1),
+            (false, true) => edge.fill(plane.at(x, y - 1) as u16),
+            (false, false) => edge.fill((base_value + 1) as u16),
             _ => {
                 let available = if b.have_below_left { 2 * h } else { h };
                 let n = available.min(b.max_y + 1 - y);
@@ -486,33 +489,37 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
         (false, true) => plane.at(x - 1, y),
         (false, false) => base_value,
     };
-    above[OFF - 1] = corner;
-    left[OFF - 1] = corner;
+    above[OFF - 1] = corner as u16;
+    left[OFF - 1] = corner as u16;
 
-    let max = (1i32 << b.bit_depth) - 1;
-    let pred = &mut pred[..w * h];
     let start = plane.idx(x, y);
+    let (out, stride) = (&mut plane.data[start..], plane.stride);
     if let Some(mode) = b.filter_intra_mode {
-        recursive(pred, above, left, w, h, usize::from(mode), max);
-    } else if is_directional(b.mode) {
-        directional(pred, above, left, b, w, h, max);
+        recursive(
+            out,
+            stride,
+            above,
+            left,
+            (w, h),
+            usize::from(mode),
+            b.bit_depth,
+        );
+    } else if past {
+        match b.log2w {
+            2 => directional::<4, S>(out, stride, above, left, b),
+            3 => directional::<8, S>(out, stride, above, left, b),
+            4 => directional::<16, S>(out, stride, above, left, b),
+            5 => directional::<32, S>(out, stride, above, left, b),
+            _ => directional::<64, S>(out, stride, above, left, b),
+        }
     } else {
-        let out = &mut plane.data[start..];
-        let (above, left, stride) = (&above[OFF - 1..], &left[OFF..][..h], plane.stride);
+        let (above, left) = (&above[OFF - 1..], &left[OFF..][..h]);
         match b.log2w {
             2 => smooth_or_paeth::<4, S>(out, stride, above, left, b),
             3 => smooth_or_paeth::<8, S>(out, stride, above, left, b),
             4 => smooth_or_paeth::<16, S>(out, stride, above, left, b),
             5 => smooth_or_paeth::<32, S>(out, stride, above, left, b),
             _ => smooth_or_paeth::<64, S>(out, stride, above, left, b),
-        }
-        return;
-    }
-    for (i, pred_row) in pred.chunks_exact(w).enumerate() {
-        let start = plane.idx(x, y + i);
-        let dst = &mut plane.data[start..][..w];
-        for (d, &s) in dst.iter_mut().zip(pred_row) {
-            *d = S::from_i32(s);
         }
     }
 }
@@ -522,20 +529,20 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
 fn smooth_or_paeth<const W: usize, S: Sample>(
     out: &mut [S],
     stride: usize,
-    above: &[i32],
-    left: &[i32],
+    above: &[u16],
+    left: &[u16],
     b: &IntraBlock,
 ) {
-    let corner = above[0] as u16;
-    let top: [u16; W] = std::array::from_fn(|j| above[1 + j] as u16);
-    let (bottom, right) = (left[left.len() - 1] as u16, top[W - 1]);
+    let corner = above[0];
+    let top: [u16; W] = *above[1..].first_chunk().expect("W samples");
+    let (bottom, right) = (left[left.len() - 1], top[W - 1]);
     let wx: &[u8; W] = sm_weights(b.log2w).first_chunk().expect("W weights");
     let wx = wx.map(u16::from);
     let wy = sm_weights(b.log2h);
     let rows = out.chunks_mut(stride).zip(left).zip(wy);
     for ((row, &left), &wy) in rows {
         let row: &mut [S; W] = row.first_chunk_mut().expect("W samples");
-        let (left, wy) = (left as u16, u16::from(wy));
+        let wy = u16::from(wy);
         // In 8-bit pictures, the sums below have 16 bits.
         match (b.mode, b.bit_depth) {
             (SMOOTH_PRED, 8) => {
@@ -588,26 +595,31 @@ fn smooth_or_paeth<const W: usize, S: Sample>(
 }
 
 /// The recursive intra prediction process (filter intra).
-fn recursive(
-    pred: &mut [i32],
-    above: &[i32],
-    left: &[i32],
-    w: usize,
-    h: usize,
+#[inline(never)]
+fn recursive<S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    above: &Edge,
+    left: &Edge,
+    (w, h): (usize, usize),
     mode: usize,
-    max: i32,
+    bit_depth: u32,
 ) {
+    let max = (1i32 << bit_depth) - 1;
     // The taps of each neighbour, on the 8 samples of a 4×2 block.
     let taps: [[i32; 8]; 7] =
         std::array::from_fn(|i| std::array::from_fn(|k| i32::from(INTRA_FILTER_TAPS[mode][k][i])));
     let mut top = [0; 33];
-    top[..=w].copy_from_slice(&above[OFF - 1..][..=w]);
-    for (i2, rows) in pred.chunks_exact_mut(2 * w).take(h >> 1).enumerate() {
-        let (row0, row1) = rows.split_at_mut(w);
-        let sides = &left[OFF + (i2 << 1)..][..2];
-        let mut side = [sides[0], sides[1]];
-        let blocks = row0.as_chunks_mut::<4>().0.iter_mut();
-        for (j4, (out0, out1)) in blocks.zip(row1.as_chunks_mut::<4>().0).enumerate() {
+    for (top, v) in top.iter_mut().zip(&above[OFF - 1..][..=w]) {
+        *top = i32::from(*v);
+    }
+    let sides = left[OFF..][..h].as_chunks::<2>().0;
+    for (rows, sides) in out.chunks_mut(2 * stride).zip(sides) {
+        let (mut row0, mut row1) = ([0; 32], [0; 32]);
+        let mut side = sides.map(i32::from);
+        let blocks = row0[..w].as_chunks_mut::<4>().0.iter_mut();
+        let blocks = blocks.zip(row1[..w].as_chunks_mut::<4>().0);
+        for (j4, (out0, out1)) in blocks.enumerate() {
             let p: &[i32; 5] = top[j4 << 2..].first_chunk().expect("5 samples above");
             let p = [p[0], p[1], p[2], p[3], p[4], side[0], side[1]];
             let mut sum = [0; 8];
@@ -622,8 +634,13 @@ fn recursive(
             out1.copy_from_slice(&v[4..]);
             side = [v[3], v[7]];
         }
-        top[0] = sides[1];
-        top[1..=w].copy_from_slice(row1);
+        for (out, row) in rows.chunks_mut(stride).zip([&row0, &row1]) {
+            for (out, v) in out[..w].iter_mut().zip(row) {
+                *out = S::from_i32(*v);
+            }
+        }
+        top[0] = i32::from(sides[1]);
+        top[1..=w].copy_from_slice(&row1[..w]);
     }
 }
 
@@ -662,167 +679,236 @@ fn use_upsample(w: usize, h: usize, filter_type: bool, delta: i32) -> bool {
 }
 
 /// The intra edge filter process on `buf` (indices -1 and up), `sz` samples.
-fn edge_filter(buf: &mut [i32], sz: usize, strength: usize) {
+#[inline(never)]
+fn edge_filter(buf: &mut Edge, sz: usize, strength: usize) {
     if strength == 0 {
         return;
     }
-    let kernel = INTRA_EDGE_KERNEL[strength - 1].map(i32::from);
+    let [far, near, middle, ..] = INTRA_EDGE_KERNEL[strength - 1].map(u16::from);
+    // The samples as they were, the first repeated once before them and the last twice after.
+    let mut old = [0; 1 + 129 + 2];
     let edge = &mut buf[OFF - 1..][..sz];
-    // The samples before i, as they were.
-    let (mut before2, mut before) = (edge[0], edge[0]);
-    for i in 1..sz {
-        let at = edge[i];
-        let (after, after2) = (edge[(i + 1).min(sz - 1)], edge[(i + 2).min(sz - 1)]);
-        let s = kernel[0] * (before2 + after2) + kernel[1] * (before + after) + kernel[2] * at;
-        edge[i] = (s + 8) >> 4;
-        (before2, before) = (before, at);
+    old[0] = edge[0];
+    for (old, edge) in old[1..].iter_mut().zip(&*edge) {
+        *old = *edge;
+    }
+    old[sz + 1] = edge[sz - 1];
+    old[sz + 2] = edge[sz - 1];
+    // 16 samples of 12 bits and the rounding fit in 16 bits.
+    for (v, old) in edge[1..].iter_mut().zip(old.windows(5)) {
+        let sum = far * (old[0] + old[4]) + near * (old[1] + old[3]) + middle * old[2];
+        *v = (sum + 8) >> 4;
     }
 }
 
 /// The intra edge upsample process on `buf`, `num_px` samples.
-fn upsample(buf: &mut [i32], num_px: usize, max: i32) {
+fn upsample(buf: &mut Edge, num_px: usize, bit_depth: u32) {
+    let max = (1i32 << bit_depth) - 1;
     // At most 16 samples are upsampled.
     let mut dup = [0i32; 20];
-    dup[0] = buf[OFF - 1];
-    for i in -1..num_px as isize {
-        dup[(i + 2) as usize] = buf[(OFF as isize + i) as usize];
+    dup[0] = i32::from(buf[OFF - 1]);
+    for (dup, v) in dup[1..].iter_mut().zip(&buf[OFF - 1..][..=num_px]) {
+        *dup = i32::from(*v);
     }
-    dup[num_px + 2] = buf[OFF + num_px - 1];
-    buf[OFF - 2] = dup[0];
-    for i in 0..num_px {
-        let s = -dup[i] + 9 * dup[i + 1] + 9 * dup[i + 2] - dup[i + 3];
-        buf[OFF + 2 * i - 1] = round2(s, 4).clamp(0, max);
-        buf[OFF + 2 * i] = dup[i + 2];
+    dup[num_px + 2] = dup[num_px + 1];
+    buf[OFF - 2] = dup[0] as u16;
+    let out = buf[OFF - 1..].as_chunks_mut::<2>().0;
+    for (out, dup) in out.iter_mut().zip(dup.windows(4)).take(num_px) {
+        let s = 9 * (dup[1] + dup[2]) - dup[0] - dup[3];
+        *out = [round2(s, 4).clamp(0, max) as u16, dup[2] as u16];
     }
 }
 
-/// The directional intra prediction process.
-fn directional(
-    pred: &mut [i32],
-    above: &mut [i32],
-    left: &mut [i32],
-    b: &IntraBlock,
-    w: usize,
-    h: usize,
-    max: i32,
+/// `N` samples between those of `edge` from `at`, `1 << up` apart, and the next ones: `shift` 32nds
+/// of the way.
+#[inline(always)]
+fn interpolate<const N: usize, S: Sample>(
+    edge: &Edge,
+    at: usize,
+    up: u32,
+    shift: u16,
+    bit_depth: u32,
+    out: &mut [S; N],
 ) {
+    let (from, to): ([u16; N], [u16; N]) = if up == 0 {
+        let from = edge[at..].first_chunk().expect("N samples");
+        (*from, *edge[at + 1..].first_chunk().expect("N samples"))
+    } else {
+        let pairs = edge[at..].as_chunks::<2>().0;
+        let pairs: &[[u16; 2]; N] = pairs.first_chunk().expect("N pairs");
+        (pairs.map(|p| p[0]), pairs.map(|p| p[1]))
+    };
+    // 32 samples of 10 bits fit in 16 bits. It only wraps on what vectors read past the samples of
+    // the edge, where nothing keeps the result.
+    let blend = |i: usize| {
+        let sum = from[i].wrapping_mul(32 - shift);
+        let sum = sum.wrapping_add(to[i].wrapping_mul(shift));
+        sum.wrapping_add(16) >> 5
+    };
+    if size_of::<S>() == 1 {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = S::from_u16(blend(i));
+        }
+        return;
+    }
+    // In an array of its own, which keeps the loops vectorized.
+    let mut samples = [0u16; N];
+    if bit_depth > 10 {
+        for i in 0..N {
+            let sum =
+                u32::from(from[i]) * u32::from(32 - shift) + u32::from(to[i]) * u32::from(shift);
+            samples[i] = ((sum + 16) >> 5) as u16;
+        }
+    } else {
+        for (i, sample) in samples.iter_mut().enumerate() {
+            *sample = blend(i);
+        }
+    }
+    *out = samples.map(S::from_u16);
+}
+
+/// Where a row or a column starts on an edge, `idx` 64ths of a sample from its start, and the
+/// weight of the next sample in 32nds.
+#[inline(always)]
+fn position(idx: i32, up: u32) -> (i32, u16) {
+    (idx >> (6 - up), (((idx << up) >> 1) & 0x1F) as u16)
+}
+
+/// The directional intra prediction process, on `W` columns.
+#[inline(never)]
+fn directional<const W: usize, S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    above: &mut Edge,
+    left: &mut Edge,
+    b: &IntraBlock,
+) {
+    let h = 1usize << b.log2h;
     let p_angle = i32::from(MODE_TO_ANGLE[usize::from(b.mode)]) + b.angle_delta * 3;
     let (mut up_above, mut up_left) = (0u32, 0u32);
     if b.edge_filter {
-        if p_angle != 90 && p_angle != 180 {
-            if p_angle > 90 && p_angle < 180 && w + h >= 24 {
-                // The filter corner process.
-                let s = left[OFF] * 5 + above[OFF - 1] * 6 + above[OFF] * 5;
-                above[OFF - 1] = round2(s, 4);
-                left[OFF - 1] = above[OFF - 1];
-            }
-            let filter_type = b.smooth_neighbour;
-            // Past 180 degrees the edge above is not read, below 90 the one on the left.
-            if b.have_above && p_angle < 180 {
-                let strength = edge_strength(w, h, filter_type, p_angle - 90);
-                let num_px = w.min(b.max_x - b.x + 1) + if p_angle < 90 { h } else { 0 } + 1;
-                edge_filter(above, num_px, strength);
-            }
-            if b.have_left && p_angle > 90 {
-                let strength = edge_strength(w, h, filter_type, p_angle - 180);
-                let num_px = h.min(b.max_y - b.y + 1) + if p_angle > 180 { w } else { 0 } + 1;
-                edge_filter(left, num_px, strength);
-            }
+        if p_angle > 90 && p_angle < 180 && W + h >= 24 {
+            // The filter corner process.
+            let s = (left[OFF] + above[OFF]) * 5 + above[OFF - 1] * 6;
+            above[OFF - 1] = (s + 8) >> 4;
+            left[OFF - 1] = above[OFF - 1];
         }
         let filter_type = b.smooth_neighbour;
-        if use_upsample(w, h, filter_type, p_angle - 90) {
-            up_above = 1;
-            upsample(above, w + if p_angle < 90 { h } else { 0 }, max);
+        // Past 180 degrees the edge above is not read, below 90 the one on the left.
+        if p_angle < 180 {
+            let past = if p_angle < 90 { h } else { 0 };
+            if b.have_above {
+                let strength = edge_strength(W, h, filter_type, p_angle - 90);
+                edge_filter(above, W.min(b.max_x - b.x + 1) + past + 1, strength);
+            }
+            if use_upsample(W, h, filter_type, p_angle - 90) {
+                up_above = 1;
+                upsample(above, W + past, b.bit_depth);
+            }
         }
-        if use_upsample(w, h, filter_type, p_angle - 180) {
-            up_left = 1;
-            upsample(left, h + if p_angle > 180 { w } else { 0 }, max);
+        if p_angle > 90 {
+            let past = if p_angle > 180 { W } else { 0 };
+            if b.have_left {
+                let strength = edge_strength(W, h, filter_type, p_angle - 180);
+                edge_filter(left, h.min(b.max_y - b.y + 1) + past + 1, strength);
+            }
+            if use_upsample(W, h, filter_type, p_angle - 180) {
+                up_left = 1;
+                upsample(left, h + past, b.bit_depth);
+            }
         }
     }
-    // Interpolates `out` from the samples of `edge` at `base`, `1 << up` apart.
-    let interpolate = |out: &mut [i32], edge: &[i32], base: i32, up: u32, shift: i32| {
-        let edge = &edge[(OFF as i32 + base) as usize..];
-        let len = out.len();
-        if up == 0 {
-            if shift == 0 {
-                out.copy_from_slice(&edge[..len]);
-            } else {
-                let w0 = 32 - shift;
-                for ((p, &e0), &e1) in out.iter_mut().zip(&edge[..len]).zip(&edge[1..len + 1]) {
-                    *p = (e0 * w0 + e1 * shift + 16) >> 5;
-                }
-            }
-        } else {
-            let w0 = 32 - shift;
-            for (p, e) in out.iter_mut().zip(edge.chunks_exact(2)) {
-                *p = (e[0] * w0 + e[1] * shift + 16) >> 5;
-            }
-        }
-    };
-    if p_angle < 90 {
-        let dx = i32::from(DR_INTRA_DERIVATIVE[p_angle as usize]);
-        let max_base = ((w + h - 1) << up_above) as i32;
-        for (i, row) in pred.chunks_exact_mut(w).enumerate() {
-            let idx = (i as i32 + 1) * dx;
-            let base = idx >> (6 - up_above);
-            // The samples that start before maxBaseX.
-            let n = (max_base - base + up_above as i32).max(0) as usize >> up_above;
-            let (row, rest) = row.split_at_mut(n.min(w));
-            if !row.is_empty() {
-                interpolate(row, above, base, up_above, ((idx << up_above) >> 1) & 0x1F);
-            }
-            rest.fill(above[OFF + max_base as usize]);
-        }
-    } else if p_angle > 90 && p_angle < 180 {
-        let dx = i32::from(DR_INTRA_DERIVATIVE[(180 - p_angle) as usize]);
-        let dy = i32::from(DR_INTRA_DERIVATIVE[(p_angle - 90) as usize]);
-        for (i, row) in pred.chunks_exact_mut(w).enumerate() {
-            // The samples that the left edge predicts: j * 64 - (i + 1) * dx < -64.
-            let from_above = (i as i32 + 1) * dx;
-            let n = ((from_above - 64 + 63).max(0) >> 6) as usize;
-            let (from_left, row) = row.split_at_mut(n.min(w));
-            for (j, p) in from_left.iter_mut().enumerate() {
-                let idx = ((i as i32) << 6) - (j as i32 + 1) * dy;
-                let at = (OFF as i32 + (idx >> (6 - up_left))) as usize;
-                let shift = ((idx << up_left) >> 1) & 0x1F;
-                // `interpolate()` of one sample, upsampled or not.
-                *p = (left[at] * (32 - shift) + left[at + 1] * shift + 16) >> 5;
-            }
-            if !row.is_empty() {
-                let idx = ((n as i32) << 6) - from_above;
-                interpolate(
-                    row,
-                    above,
-                    idx >> (6 - up_above),
-                    up_above,
-                    ((idx << up_above) >> 1) & 0x1F,
-                );
-            }
-        }
-    } else if p_angle > 180 {
-        let dy = i32::from(DR_INTRA_DERIVATIVE[(270 - p_angle) as usize]);
-        // Where each column starts on the left edge, and its weights: row `i` reads `i` samples
-        // further, `1 << up_left` apart.
-        let (mut at, mut weights) = ([0usize; 64], [(0i32, 0i32); 64]);
-        for j in 0..w {
-            let idx = (j as i32 + 1) * dy;
-            at[j] = (OFF as i32 + (idx >> (6 - up_left))) as usize;
-            let shift = ((idx << up_left) >> 1) & 0x1F;
-            weights[j] = (32 - shift, shift);
-        }
-        for (i, row) in pred.chunks_exact_mut(w).enumerate() {
-            let step = i << up_left;
-            for ((p, &at), &(w0, w1)) in row.iter_mut().zip(&at).zip(&weights) {
-                *p = (left[at + step] * w0 + left[at + step + 1] * w1 + 16) >> 5;
-            }
-        }
-    } else if p_angle == 90 {
-        for i in 0..h {
-            pred[i * w..(i + 1) * w].copy_from_slice(&above[OFF..OFF + w]);
-        }
+    let from_left = if h == 4 {
+        from_left::<4, S>
     } else {
-        for i in 0..h {
-            pred[i * w..(i + 1) * w].fill(left[OFF + i]);
+        from_left::<8, S>
+    };
+    let derivative = |angle: i32| i32::from(DR_INTRA_DERIVATIVE[angle as usize]);
+    if p_angle < 90 {
+        let dx = derivative(p_angle);
+        // The last sample goes on past the end of the edge.
+        let last = (W + h - 1) << up_above;
+        let v = above[OFF + last];
+        above[OFF + last + 1..][..(W << up_above) + 1].fill(v);
+        for (i, row) in out.chunks_mut(stride).take(h).enumerate() {
+            let (base, shift) = position((i as i32 + 1) * dx, up_above);
+            let at = OFF + (base as usize).min(last);
+            let row: &mut [S; W] = row.first_chunk_mut().expect("W samples");
+            interpolate(above, at, up_above, shift, b.bit_depth, row);
+        }
+        return;
+    }
+    if p_angle > 180 {
+        let dy = derivative(270 - p_angle);
+        from_left(out, stride, left, (W, h), dy, up_left, b.bit_depth);
+        return;
+    }
+    let (dx, dy) = (derivative(180 - p_angle), derivative(p_angle - 90));
+    // How many samples of row `i` the left edge predicts: j * 64 - (i + 1) * dx < -64.
+    let on_left = |i: usize| (((i as i32 + 1) * dx - 1) >> 6) as usize;
+    let cols = on_left(h - 1).min(W);
+    from_left(out, stride, left, (cols, h), -dy, up_left, b.bit_depth);
+    for (i, row) in out.chunks_mut(stride).take(h).enumerate() {
+        let n = on_left(i);
+        if n >= W {
+            break;
+        }
+        let (base, shift) = position(-(i as i32 + 1) * dx, up_above);
+        let at = (OFF as i32 + base) as usize;
+        let mut samples = [S::ZERO; W];
+        interpolate(above, at, up_above, shift, b.bit_depth, &mut samples);
+        let row: &mut [S; W] = row.first_chunk_mut().expect("W samples");
+        let mut mask = [S::ZERO; W];
+        for (j, mask) in mask.iter_mut().enumerate() {
+            *mask = if j as u8 >= n as u8 {
+                !S::ZERO
+            } else {
+                S::ZERO
+            };
+        }
+        for j in 0..W {
+            row[j] = (samples[j] & mask[j]) | (row[j] & !mask[j]);
+        }
+    }
+}
+
+/// Predicts the first columns of a block, `cols` or up to 3 more, from its left edge: column `j`
+/// starts `(j + 1) * step` 64ths of a sample after its first one. The samples of a column are next
+/// to each other on the edge: they are predicted by tiles of 4 columns and `R` rows.
+#[inline(never)]
+fn from_left<const R: usize, S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    left: &Edge,
+    (cols, h): (usize, usize),
+    step: i32,
+    up: u32,
+    bit_depth: u32,
+) {
+    for x in (0..cols).step_by(4) {
+        let columns: [_; 4] = std::array::from_fn(|j| position((x + j + 1) as i32 * step, up));
+        for y in (0..h).step_by(R) {
+            let mut tile = [[S::ZERO; R]; 4];
+            for (out, (base, shift)) in tile.iter_mut().zip(columns) {
+                // Columns that start further before the edge are not read there.
+                let at = (OFF as i32 + base + (y << up) as i32).max(0) as usize;
+                interpolate(left, at, up, shift, bit_depth, out);
+            }
+            let mut rows = [[S::ZERO; 4]; R];
+            transpose(&tile, &mut rows);
+            for (i, row) in rows.iter().enumerate() {
+                out[(y + i) * stride + x..][..4].copy_from_slice(row);
+            }
+        }
+    }
+}
+
+/// Turns 4 columns into rows. It is not inlined: in a larger function, its loop is not vectorized.
+#[inline(never)]
+fn transpose<const R: usize, S: Sample>(columns: &[[S; R]; 4], rows: &mut [[S; 4]; R]) {
+    for i in 0..R {
+        for j in 0..4 {
+            rows[i][j] = columns[j][i];
         }
     }
 }
@@ -1008,7 +1094,7 @@ mod tests {
                         };
                         // Edge samples left unfilled hold one of two values: the output must
                         // not depend on which.
-                        let [a, c] = [1000, -1000].map(|unfilled| {
+                        let [a, c] = [u16::MAX, 0].map(|unfilled| {
                             let mut scratch = Scratch::new();
                             scratch.above.fill(unfilled);
                             scratch.left.fill(unfilled);
@@ -1025,6 +1111,36 @@ mod tests {
                             a == c,
                             "mode {mode} delta {angle_delta} {log2w}x{log2h} {flags}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interpolation_is_exact_at_every_depth() {
+        for bit_depth in [8, 10, 12] {
+            let max = (1u16 << bit_depth) - 1;
+            // The extremes next to each other, then samples in between.
+            let edge: Edge = std::array::from_fn(|i| match i % 4 {
+                0 | 1 => max,
+                2 => 0,
+                _ => (i as u16 * 37) % (max + 1),
+            });
+            for up in 0..2 {
+                for shift in 0..32 {
+                    let at = |i: usize| i32::from(edge[OFF + i]);
+                    let want: [i32; 16] = std::array::from_fn(|i| {
+                        let (from, to) = (at(i << up), at((i << up) + 1));
+                        round2(from * (32 - shift) + to * shift, 5)
+                    });
+                    let mut out = [0u16; 16];
+                    interpolate(&edge, OFF, up, shift as u16, bit_depth, &mut out);
+                    assert_eq!(out.map(i32::from), want);
+                    if bit_depth == 8 {
+                        let mut out = [0u8; 16];
+                        interpolate(&edge, OFF, up, shift as u16, bit_depth, &mut out);
+                        assert_eq!(out.map(i32::from), want);
                     }
                 }
             }
@@ -1130,12 +1246,12 @@ mod tests {
             match seed >> 30 {
                 0 => 0,
                 1 | 2 => 255,
-                _ => (seed >> 16 & 255) as i32,
+                _ => (seed >> 16 & 255) as u16,
             }
         };
         for _ in 0..200 {
-            let above: [i32; 17] = std::array::from_fn(|_| sample());
-            let left: [i32; 32] = std::array::from_fn(|_| sample());
+            let above: [u16; 17] = std::array::from_fn(|_| sample());
+            let left: [u16; 32] = std::array::from_fn(|_| sample());
             for mode in [SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED] {
                 let [narrow, wide] = [8, 10].map(|bit_depth| {
                     let b = IntraBlock {
