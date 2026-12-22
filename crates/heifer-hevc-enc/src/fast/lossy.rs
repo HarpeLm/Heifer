@@ -7,7 +7,7 @@
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
-use super::transform::{forward, inverse, satd8};
+use super::transform::{forward, forward_dst, inverse, inverse_dst, satd8};
 use super::*;
 
 /// Costs count squared errors in units of `(quantization step / 64)²`: the Lagrangian is then the
@@ -21,7 +21,13 @@ const BIT: u32 = 310;
 const ROUND: u32 = 21;
 
 /// Estimated bits of a level that is not zero, in quarters, besides those of its magnitude.
-const LEVEL_BITS: u32 = 12;
+const LEVEL_BITS: u32 = 6;
+
+/// 8×8 blocks that cost fewer bits than this are not split.
+const SMALL_FROM: u32 = 60;
+
+/// What the split costs besides the four blocks.
+const SMALL_BITS: u32 = 14;
 
 /// The cost of a bit of the mode, in 1/64 of the quantization step.
 const MODE_BIT: u32 = 32;
@@ -359,9 +365,10 @@ impl Picture<'_> {
             for k in 0..4 {
                 let (x, y) = (x + (k & 1) * 8, y + (k >> 1) * 8);
                 let (cost, mode) = self.try_block::<8, 4>(x, y, &quantizers[1], modes);
-                four += cost;
                 modes.set(x, y, 8, mode);
-                units.push(Unit::new(x, y, 3, mode));
+                let mut unit = Unit::new(x, y, 3, mode);
+                four += self.try_small(&mut unit, cost, &quantizers[0], modes);
+                units.push(unit);
             }
             split += four.min(whole);
             if whole <= four {
@@ -375,6 +382,81 @@ impl Picture<'_> {
             units.push(Unit::new(x, y, 5, mode));
             modes.set(x, y, 32, mode);
         }
+    }
+
+    /// Splits the 8×8 unit, of cost `cost`, into 4×4 blocks if that is better; returns its cost.
+    fn try_small(
+        &self,
+        unit: &mut Unit,
+        cost: u32,
+        quantizer: &Quantizer,
+        modes: &mut Modes,
+    ) -> u32 {
+        if cost < SMALL_FROM * BIT {
+            return cost;
+        }
+        let p = &self.src[0];
+        let mode = unit.blocks[0].mode;
+        let mut blocks = unit.blocks;
+        let mut split = SMALL_BITS * BIT;
+        for (k, block) in blocks.iter_mut().enumerate() {
+            let (x, y) = (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
+            let at = y * p.width + x;
+            let mut refs = Refs::EMPTY;
+            let around = Around::new(x, y, 4, self.width);
+            refs.read(&p.samples, p.width, at, 4, around, self.bit_depth);
+            let likely = modes.likely(x, y);
+            let mut best = (u32::MAX, 0);
+            let mut attempt = |mode: u8| {
+                let pred = self.predicted::<4>(0, &refs, mode);
+                let mut r = [[0i32; 4]; 4];
+                for (j, (r, p)) in r.iter_mut().zip(&pred).enumerate() {
+                    let row = &self.src[0].samples[at + j * self.width..][..4];
+                    for ((r, &s), &p) in r.iter_mut().zip(row).zip(p) {
+                        *r = i32::from(s) - i32::from(p);
+                    }
+                }
+                let bits = if likely.contains(&mode) { 3 } else { 6 };
+                let c = forward_dst(&r, self.bit_depth);
+                let cost = rate_distortion(&c, quantizer) + bits * BIT;
+                if cost < best.0 {
+                    best = (cost, mode);
+                }
+            };
+            for mode in [0, 1, 10, 26] {
+                attempt(mode);
+            }
+            if ![0, 1, 10, 26].contains(&mode) {
+                attempt(mode);
+            }
+            block.mode = best.1;
+            modes.set(x, y, 4, best.1);
+            split += best.0;
+            if split >= cost {
+                modes.set(unit.x, unit.y, 8, mode);
+                return cost;
+            }
+        }
+        unit.four = true;
+        unit.blocks = blocks;
+        split
+    }
+
+    /// The prediction of a block of plane `c` by `mode`, from references smoothed as it needs.
+    #[inline(always)]
+    fn predicted<const N: usize>(&self, c: usize, refs: &Refs, mode: u8) -> [[u16; N]; N] {
+        let max = (1 << self.bit_depth) - 1;
+        let mut pred = [[0u16; N]; N];
+        predict(refs, mode, c == 0 && N < 32, max, &mut pred);
+        if (2..18).contains(&mode) {
+            let turned = pred;
+            for (j, row) in pred.iter_mut().enumerate() {
+                for (i, p) in row.iter_mut().enumerate() {
+                    *p = turned[i][j];
+                }
+            }
+        }
+        pred
     }
 
     /// The best mode of a block by its Hadamard cost, and its estimated cost.
@@ -466,46 +548,83 @@ impl Picture<'_> {
         }
         code_modes(coder, unit, block.modes);
         let colour = self.src.len() == 3;
+        // In 4:2:0 the chroma of four 4×4 blocks is one block.
+        let blocks = if unit.four { 4 } else { 1 };
+        let chroma_blocks = if self.half == 1 { 1 } else { blocks };
         if colour {
-            coder.bin(ctx::INTRA_CHROMA_PRED_MODE, false);
+            for _ in 0..chroma_blocks {
+                coder.bin(ctx::INTRA_CHROMA_PRED_MODE, false);
+            }
         }
-        let mode = unit.blocks[0].mode;
+        let log2 = unit.log2 - u8::from(unit.four);
+        let log2_chroma = if self.half == 1 { unit.log2 - 1 } else { log2 };
         let mut levels = [[[0; 16]; 64]; 3];
-        let mut coded = [false; 3];
-        let log2_chroma = unit.log2 - self.half as u8;
+        let mut coded = [[false; 3]; 4];
         for c in 0..self.src.len() {
-            let log2 = if c == 0 { unit.log2 } else { log2_chroma };
-            let levels = &mut levels[c];
-            let at = (c, unit.x, unit.y, mode);
-            coded[c] = match log2 {
-                2 => self.code_block::<4, 2>(at, block, levels),
-                3 => self.code_block::<8, 4>(at, block, levels),
-                4 => self.code_block::<16, 8>(at, block, levels),
-                _ => self.code_block::<32, 16>(at, block, levels),
+            let (log2, blocks) = if c == 0 {
+                (log2, blocks)
+            } else {
+                (log2_chroma, chroma_blocks)
             };
-        }
-        if colour {
-            coder.bin(ctx::CBF_CHROMA, coded[1]);
-            coder.bin(ctx::CBF_CHROMA, coded[2]);
-        }
-        coder.bin(ctx::CBF_LUMA + 1, coded[0]);
-        if coded.contains(&true) {
-            if let Some(delta) = block.delta.take() {
-                code_qp_delta(coder, delta);
-            }
-        }
-        for (c, coded) in coded.iter().enumerate() {
-            if *coded {
-                let log2 = if c == 0 { unit.log2 } else { log2_chroma };
-                let scan = if c == 0 || self.half == 0 {
-                    scan_of(mode, log2)
-                } else {
-                    // 4×4 blocks only in 4:2:0 (§7.4.9.11).
-                    scan_of(mode, log2 + 1)
+            for k in 0..blocks {
+                let (x, y) = (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
+                let at = (c, x, y, unit.blocks[k].mode);
+                let levels = &mut levels[c][k..];
+                coded[k][c] = match log2 {
+                    2 => self.code_block::<4, 2>(at, block, levels),
+                    3 => self.code_block::<8, 4>(at, block, levels),
+                    4 => self.code_block::<16, 8>(at, block, levels),
+                    _ => self.code_block::<32, 16>(at, block, levels),
                 };
-                code_levels(coder, &levels[c], log2, c == 0, scan);
             }
         }
+        let any = [1, 2].map(|c| coded.iter().any(|k| k[c]));
+        if colour {
+            any.iter().for_each(|&any| coder.bin(ctx::CBF_CHROMA, any));
+        }
+        for k in 0..blocks {
+            let mut chroma = any;
+            if k > 0 || chroma_blocks > 1 {
+                chroma = [coded[k][1], coded[k][2]];
+            }
+            if chroma_blocks > 1 {
+                for c in 0..2 {
+                    if any[c] {
+                        coder.bin(ctx::CBF_CHROMA + 1, chroma[c]);
+                    }
+                }
+            }
+            coder.bin(ctx::CBF_LUMA + usize::from(!unit.four), coded[k][0]);
+            if coded[k][0] || chroma.contains(&true) {
+                if let Some(delta) = block.delta.take() {
+                    code_qp_delta(coder, delta);
+                }
+            }
+            if coded[k][0] {
+                let scan = scan_of(unit.blocks[k].mode, log2);
+                code_levels(coder, &levels[0][k..], log2, true, scan);
+            }
+            // One block of chroma comes after the last one of luma.
+            let k = if chroma_blocks == blocks {
+                k
+            } else if k == 3 {
+                0
+            } else {
+                continue;
+            };
+            for c in 1..3 {
+                if coded[k][c] {
+                    let scan = self.chroma_scan(unit.blocks[k].mode, log2_chroma);
+                    code_levels(coder, &levels[c][k..], log2_chroma, false, scan);
+                }
+            }
+        }
+    }
+
+    /// The scan of the levels of a chroma block: 8×8 blocks of 4:2:0 are always diagonal
+    /// (§7.4.9.11).
+    fn chroma_scan(&self, mode: u8, log2: u8) -> ScanType {
+        scan_of(mode, log2 + self.half as u8)
     }
 
     /// Predicts, transforms, quantizes and decodes the block of plane `c` of the unit at `(x, y)`;
@@ -515,7 +634,7 @@ impl Picture<'_> {
         &self,
         (c, x, y, mode): (usize, usize, usize, u8),
         block: &mut Block<'_>,
-        out: &mut Levels,
+        out: &mut [[i16; 16]],
     ) -> bool {
         let half = if c > 0 { self.half } else { 0 };
         let stride = self.width >> half;
@@ -534,16 +653,7 @@ impl Picture<'_> {
             &sharp
         };
         let max = (1 << self.bit_depth) - 1;
-        let mut pred = [[0u16; N]; N];
-        predict(refs, mode, c == 0 && N < 32, max, &mut pred);
-        if (2..18).contains(&mode) {
-            let turned = pred;
-            for (j, row) in pred.iter_mut().enumerate() {
-                for (i, p) in row.iter_mut().enumerate() {
-                    *p = turned[i][j];
-                }
-            }
-        }
+        let pred = self.predicted::<N>(c, refs, mode);
         let src = &self.src[c];
         let from = (y >> half) * stride + (x >> half);
         let mut r = [[0i32; N]; N];
@@ -554,7 +664,18 @@ impl Picture<'_> {
             }
         }
         let quantizer = block.quantizers[c][N.ilog2() as usize - 2];
-        let coefficients = forward::<N, H>(&r, self.bit_depth);
+        // 4×4 luma blocks use the DST, of which only that size exists.
+        let mut coefficients = [[0; N]; N];
+        if c == 0 && N == 4 {
+            let mut four = [[0; 4]; 4];
+            four.as_flattened_mut().copy_from_slice(r.as_flattened());
+            let four = forward_dst(&four, self.bit_depth);
+            coefficients
+                .as_flattened_mut()
+                .copy_from_slice(four.as_flattened());
+        } else {
+            coefficients = forward::<N, H>(&r, self.bit_depth);
+        }
         let mut levels = [[0i16; N]; N];
         let mut exact = [[0u16; N]; N];
         for ((l, e), &c) in levels
@@ -573,10 +694,11 @@ impl Picture<'_> {
             to_blocks(&levels, &mut out[..]);
             let mut fine = [[0; 16]; 64];
             to_blocks(&exact, &mut fine);
-            let scan = if c == 0 || self.half == 0 {
-                scan_of(mode, N.ilog2() as u8)
+            let log2 = N.ilog2() as u8;
+            let scan = if c == 0 {
+                scan_of(mode, log2)
             } else {
-                scan_of(mode, N.ilog2() as u8 + 1)
+                self.chroma_scan(mode, log2)
             };
             for (k, (block, fine)) in out[..N * N / 16].iter_mut().zip(&fine).enumerate() {
                 let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
@@ -604,15 +726,23 @@ impl Picture<'_> {
                     width = i + 1;
                 }
             }
+            let plane = c;
             let c = levels.map(|row| row.map(|l| quantizer.restore(l)));
-            r = inverse::<N, H>(&c, (width, height), self.bit_depth);
+            if plane == 0 && N == 4 {
+                let mut four = [[0; 4]; 4];
+                four.as_flattened_mut().copy_from_slice(c.as_flattened());
+                let four = inverse_dst(&four, self.bit_depth);
+                r.as_flattened_mut().copy_from_slice(four.as_flattened());
+            } else {
+                r = inverse::<N, H>(&c, (width, height), self.bit_depth);
+            }
         } else {
             r = [[0; N]; N];
         }
         for (j, (r, p)) in r.iter().zip(&pred).enumerate() {
             let row = &mut decoded[at + j * stride..][..N];
             for ((d, &r), &p) in row.iter_mut().zip(r).zip(p) {
-                *d = (i32::from(p) + r).clamp(0, i32::from(max)) as u16;
+                *d = (i32::from(p) + r).clamp(0, max) as u16;
             }
         }
         any
