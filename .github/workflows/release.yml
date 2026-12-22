@@ -327,7 +327,7 @@ jobs:
       - name: Publish workspace crates to crates.io
         run: |
           ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          for pkg in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+          for pkg in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-tiff heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
             if curl -sfA "heifer-release-ci (https://github.com/HarpeLm/Heifer)" "https://crates.io/api/v1/crates/$pkg/$ver" >/dev/null; then
               echo "$pkg@$ver already published, skipping"
             else
