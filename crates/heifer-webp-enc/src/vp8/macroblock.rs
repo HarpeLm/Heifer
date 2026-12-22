@@ -6,7 +6,7 @@ use heifer_webp_dec::vp8::predict::{chroma8, luma16};
 use heifer_webp_dec::vp8::tables::{BlockMode, SubMode, ZIGZAG};
 use heifer_webp_dec::vp8::transform::{idct_add, idct_dc_add, iwht};
 
-use super::convert::{Planes, same_shown};
+use super::convert::{BLACK, Planes, WHITE, visible};
 use super::modes::{MODE_COSTS, sub_candidates};
 use super::quant::{Lanes, Quantized, Quantizer, Steps, dequantize, fdct, fwht, round, trellis};
 use super::tokens::{CHROMA, TokenBuffer, TokenCosts, Y_AFTER_Y2, Y_WITH_DC, Y2};
@@ -304,6 +304,8 @@ struct Block<'a> {
     /// Cost of a bit, in squared error of the luma coefficients (four times that of the pixels).
     lambda: f32,
     luma: [u8; 256],
+    /// Some of the luma is black or white: see [`visible`].
+    extremes: bool,
     chroma: [[u8; 64]; 2],
     has_above: bool,
     has_left: bool,
@@ -353,6 +355,7 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
             quantizer: &pass.quantizers[usize::from(planned.segment & 3)],
             lambda: pass.lambda_map[mb],
             luma: [0; 256],
+            extremes: false,
             chroma: [[0; 64]; 2],
             has_above: mb_y > 0,
             has_left: mb_x > 0,
@@ -362,6 +365,8 @@ pub fn encode_row(pass: &Pass<'_>, wavefront: &Wavefront, mb_y: usize, mut out: 
         for (i, row) in block.luma.chunks_exact_mut(16).enumerate() {
             row.copy_from_slice(&source.y[(mb_y * 16 + i) * width + mb_x * 16..][..16]);
         }
+        let extreme = |v: &u8| u8::from(*v <= BLACK) | u8::from(*v >= WHITE);
+        block.extremes = block.luma.iter().map(extreme).fold(0, |a, b| a | b) != 0;
         for (plane, from) in block.chroma.iter_mut().zip(&source.uv) {
             for (i, row) in plane.chunks_exact_mut(8).enumerate() {
                 row.copy_from_slice(&from[(mb_y * 8 + i) * width / 2 + mb_x * 8..][..8]);
@@ -652,6 +657,12 @@ impl Block<'_> {
         for (m, mode) in BlockMode::ALL.into_iter().enumerate() {
             let (coeffs, y2) = &mut out.coeffs[m];
             *coeffs = neighbours.residual(&source, mode);
+            if self.extremes {
+                let source = source.as_flattened();
+                for (c, &src) in coeffs.as_flattened_mut().iter_mut().zip(source) {
+                    *c = visible(src, *c);
+                }
+            }
             fdct(coeffs);
             *y2 = fwht(&coeffs[0]);
             let ac: f32 = y1.estimate(coeffs, 1).iter().sum();
@@ -769,10 +780,13 @@ impl Block<'_> {
                 // Transposed, as the transform wants them.
                 let (i, j) = (k % 4, k / 4);
                 let src = i16::from(self.luma[(y * 4 + i) * 16 + x * 4 + j]);
-                let (low, high) = same_shown(src);
                 for (c, &p) in row.iter_mut().zip(&predicted[i * 4 + j]) {
-                    let p = i16::from(p);
-                    *c = (low - p).max(0) + (high - p).min(0);
+                    *c = src - i16::from(p);
+                }
+                if self.extremes {
+                    for c in row {
+                        *c = visible(src, *c);
+                    }
                 }
             }
             fdct(&mut coeffs);
@@ -796,7 +810,7 @@ impl Block<'_> {
                 }
             });
             let (mut cost, m, mut block) = best;
-            let mut reconstruct = |block: &Quantized| {
+            let reconstruct = |buf: &mut Luma16, block: &Quantized| {
                 for i in 0..4 {
                     let row: [u8; 4] = std::array::from_fn(|j| predicted[i * 4 + j][m]);
                     buf[pos + i * STRIDE..][..4].copy_from_slice(&row);
@@ -804,30 +818,29 @@ impl Block<'_> {
                 if block.nonzero {
                     idct_add(&dequantize(&block.levels, steps), buf, pos, STRIDE);
                 }
-                // The transposed residual of the closest pixels that look like the source, when
-                // they are not the source.
+            };
+            reconstruct(buf, &block);
+            if self.extremes && self.pass.effort.trellis && block.nonzero {
+                // The ringing of black and white costs nothing beyond them. With less to correct,
+                // the bits serve the other pixels.
                 let mut target: Lanes<1> = [[0]; 16];
-                let mut moved = false;
+                let mut moved = 0;
                 for (k, target) in target.iter_mut().enumerate() {
                     let (i, j) = (k % 4, k / 4);
                     let src = i16::from(self.luma[(y * 4 + i) * 16 + x * 4 + j]);
-                    let (low, high) = same_shown(src);
-                    let closest = i16::from(buf[pos + i * STRIDE + j]).clamp(low, high);
-                    moved |= closest != src;
-                    target[0] = closest - i16::from(predicted[i * 4 + j][m]);
+                    let error = src - i16::from(buf[pos + i * STRIDE + j]);
+                    let beyond = error - visible(src, error);
+                    moved |= beyond;
+                    target[0] = src - beyond - i16::from(predicted[i * 4 + j][m]);
                 }
-                moved.then_some(target)
-            };
-            let moved = reconstruct(&block);
-            if let Some(mut target) = moved.filter(|_| self.pass.effort.trellis && block.nonzero) {
-                // The ringing of black and white costs nothing beyond them: with less to correct,
-                // the bits serve the other pixels.
-                fdct(&mut target);
-                let mut again = trellis(lane(&target, 0), 0, ctx, steps, costs, self.lambda);
-                again.cost += bit * mode_costs[m];
-                if again.cost < cost {
-                    (cost, block) = (again.cost, again);
-                    reconstruct(&block);
+                if moved != 0 {
+                    fdct(&mut target);
+                    let mut again = trellis(lane(&target, 0), 0, ctx, steps, costs, self.lambda);
+                    again.cost += bit * mode_costs[m];
+                    if again.cost < cost {
+                        (cost, block) = (again.cost, again);
+                        reconstruct(buf, &block);
+                    }
                 }
             }
             total += cost;
