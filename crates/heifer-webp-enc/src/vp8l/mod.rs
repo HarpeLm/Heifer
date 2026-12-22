@@ -1,5 +1,6 @@
 //! Lossless bitstream, VP8L (RFC 9649 §3).
 
+mod alpha;
 mod bits;
 mod cluster;
 mod entropy;
@@ -13,6 +14,8 @@ mod transform;
 mod tests;
 
 use crate::{Error, SpeedPreset};
+pub use alpha::encode_alpha;
+pub(crate) use alpha::{check_alpha, encode_mask, encode_plane, estimate_plane};
 use bits::BitWriter;
 use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
@@ -68,96 +71,11 @@ pub(crate) fn encode_pixels(
     Ok(w.finish())
 }
 
-/// Encodes an alpha plane as the headerless stream of an `ALPH` chunk with lossless compression.
-/// `threads` is as for [`encode`].
-pub fn encode_alpha(
-    width: u32,
-    height: u32,
-    alpha: &[u8],
-    speed: SpeedPreset,
-    threads: usize,
-) -> Result<Vec<u8>, Error> {
-    check_alpha(width, height, alpha)?;
-    let threads = threads::effective(threads);
-    let mut w = BitWriter::default();
-    w.append(&encode_stream(
-        green(alpha),
-        width as usize,
-        speed,
-        true,
-        threads,
-    ));
-    Ok(w.finish())
-}
-
-/// [`encode_alpha`] for the alpha of an RGBA image when it is a mask, with 4 values at most: quick,
-/// and small when it has large flat areas, in multiples of 8 pixels wide.
-pub(crate) fn encode_mask(width: usize, rgba: &[u8]) -> Option<Vec<u8>> {
-    let mut values: Vec<u8> = Vec::new();
-    for px in rgba.chunks_exact(4) {
-        if !values.contains(&px[3]) {
-            values.push(px[3]);
-        }
-        if values.len() > 4 {
-            return None;
-        }
-    }
-    values.sort_unstable();
-    let colours = green(&values);
-    let mut w = BitWriter::default();
-    write_palette(&mut w, &colours);
-    let packing = transform::bundling(colours.len());
-    let index = |value: u8| values.iter().position(|&v| v == value).unwrap_or(0) as u32;
-    let mut px = Vec::with_capacity(transform::tiles(width, packing) * (rgba.len() / width / 4));
-    for row in rgba.chunks_exact(width * 4) {
-        px.extend(row.chunks(4 << packing).map(|group| {
-            let indices = group.chunks_exact(4).zip((0..).step_by(8 >> packing));
-            let green = indices.fold(0, |sum, (px, shift)| sum | index(px[3]) << shift);
-            0xff00_0000 | green << 8
-        }));
-    }
-    w.put(0, 1);
-    let family = Family {
-        palette: true,
-        subtract_green: false,
-        predictor: false,
-    };
-    let mut coding = Settings::fast(family, px.len()).coding;
-    coding.cache_bits = (0, 0);
-    coding.groups = None;
-    coding.passes = 1;
-    let width = transform::tiles(width, packing);
-    let parsed = image::parse(&px, width, &coding, 1);
-    image::write(&mut w, &px, width, &parsed, true);
-    Some(w.finish())
-}
-
 fn write_palette(w: &mut BitWriter, colours: &[u32]) {
     w.put(1, 1);
     w.put(3, 2);
     w.put(colours.len() as u32 - 1, 8);
     image::write_small(w, &transform::palette_deltas(colours), colours.len());
-}
-
-/// Checks the size of an alpha plane.
-pub(crate) fn check_alpha(width: u32, height: u32, alpha: &[u8]) -> Result<(), Error> {
-    if alpha.len() != checked_size(width, height)? {
-        return Err(Error::InvalidInput("wrong number of alpha bytes"));
-    }
-    Ok(())
-}
-
-/// Roughly the bits that [`encode_alpha`] takes, judged on bands of rows when the plane is large.
-pub(crate) fn estimate_alpha(width: usize, alpha: &[u8]) -> f32 {
-    let px = green(alpha);
-    let px = ranked_rows(&px, width);
-    rank_families(&px, width, transform::palette(&px).as_deref())[0].cost
-}
-
-/// Pixels for an alpha plane: decoders read the green channel only.
-fn green(alpha: &[u8]) -> Vec<u32> {
-    let pixel = |&a| 0xff00_0000 | u32::from(a) << 8;
-    alpha.iter().map(pixel).collect()
 }
 
 fn checked_size(width: u32, height: u32) -> Result<usize, Error> {

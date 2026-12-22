@@ -197,6 +197,126 @@ fn threads_do_not_change_the_output() {
     }
 }
 
+/// Mean squared error of the luma and of the components that decoders show.
+fn shown_error(width: u32, height: u32, rgba: &[u8], config: &Config) -> [f32; 2] {
+    let data = encode(width, height, rgba, config).unwrap();
+    let shown = heifer_webp_dec::vp8::decode(&data, 1 << 20)
+        .unwrap()
+        .to_rgba();
+    let mut sums = [0.0; 2];
+    for (a, b) in rgba.chunks_exact(4).zip(shown.chunks_exact(4)) {
+        let d: [f32; 3] = std::array::from_fn(|c| f32::from(a[c]) - f32::from(b[c]));
+        sums[0] += (0.299 * d[0] + 0.587 * d[1] + 0.114 * d[2]).powi(2);
+        sums[1] += d.iter().map(|d| d * d).sum::<f32>() / 3.0;
+    }
+    sums.map(|s| s / (width * height) as f32)
+}
+
+/// Chroma at half resolution blurs the edges of vivid colours, but not their brightness; the sharp
+/// conversion also keeps more of the colours. All sizes, as the planes are padded.
+#[test]
+fn vivid_edges_stay() {
+    for (width, height) in [(64, 64), (61, 47), (17, 1), (1, 17), (2, 3)] {
+        let colours = [
+            [255, 0, 0],
+            [0, 0, 0],
+            [0, 0, 255],
+            [255, 0, 255],
+            [0, 255, 0],
+        ];
+        let rgba: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                let [r, g, b] = colours[((x + y) / 7 % 5) as usize];
+                [r, g, b, 255]
+            })
+            .collect();
+        let config = Config::default().with_quality(100.0);
+        let [luma, colour] = shown_error(width, height, &rgba, &config);
+        let [_, sharp] = shown_error(width, height, &rgba, &config.with_sharp_yuv(true));
+        assert!(luma < 40.0, "{width}x{height}: {luma}");
+        assert!(sharp <= colour, "{width}x{height}: {sharp} {colour}");
+    }
+}
+
+/// Pixels nobody sees take no bits, whatever their colours.
+#[test]
+fn hidden_macroblocks_are_free() {
+    let mut rgba = picture(160, 160, Content::Noise);
+    let size = |rgba: &[u8], speed| {
+        let config = Config::default().with_speed(speed);
+        encode(160, 160, rgba, &config).unwrap().len()
+    };
+    rgba.chunks_exact_mut(4).for_each(|px| px[3] = 0);
+    let grey = vec![128; 160 * 160 * 4];
+    for speed in SPEEDS {
+        assert!(size(&rgba, speed) <= size(&grey, speed) + 2, "{speed:?}");
+    }
+}
+
+/// Alpha saves bits, but a faint picture keeps its details.
+#[test]
+fn faint_pictures_keep_their_details() {
+    let opaque = picture(128, 128, Content::Photo);
+    let mut faint = opaque.clone();
+    faint.chunks_exact_mut(4).for_each(|px| px[3] = 20);
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        let [size, faint_size] =
+            [&opaque, &faint].map(|rgba| encode(128, 128, rgba, &config).unwrap().len());
+        assert!(
+            faint_size < size && faint_size * 4 > size,
+            "{speed:?}: {faint_size} {size}"
+        );
+    }
+}
+
+/// The map of the segments is most of what a soft light over black would cost.
+#[test]
+fn segments_must_save_more_than_their_map() {
+    let (width, height) = (320, 256);
+    let light: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = ((i % width) as f32 - 150.0, (i / width) as f32 - 120.0);
+            let v = 250.0 * (-(x * x + y * y) / 5000.0).exp();
+            [v as u8, (v * 0.7) as u8, (v * 0.4) as u8, 255]
+        })
+        .collect();
+    // Grain of two strengths: the error shows less in the coarse one.
+    let mut grain = picture(width, height, Content::Noise);
+    for (i, px) in grain.chunks_exact_mut(4).enumerate() {
+        let divisor = if i % 320 < 160 { 2 } else { 12 };
+        let v = px[0] / divisor + 60;
+        px[..3].fill(v);
+    }
+    for speed in SPEEDS {
+        let config = Config::default().with_speed(speed);
+        // The third bit of the first partition (RFC 6386 §9.3).
+        let segmented = |rgba: &[u8]| encode(width, height, rgba, &config).unwrap()[10] >= 32;
+        assert!(!segmented(&light), "{speed:?}");
+        assert!(segmented(&grain), "{speed:?}");
+    }
+}
+
+/// Decoders cut what is over white and under black: the ringing around letters is not an error.
+#[test]
+fn black_and_white_edges_are_cheap() {
+    let art = |black: u8, white: u8| -> Vec<u8> {
+        (0..128 * 128)
+            .flat_map(|i| {
+                let (x, y) = (i % 128 - 64, i / 128 - 64);
+                let ring = (x * x + y * y) / 300 % 2 == 0;
+                let v = if ring { black } else { white };
+                [v, v, v, 255]
+            })
+            .collect()
+    };
+    let config = Config::default();
+    let cut = shown_error(128, 128, &art(0, 255), &config)[0];
+    let inside = shown_error(128, 128, &art(5, 250), &config)[0];
+    assert!(cut < inside * 0.8, "{cut} {inside}");
+}
+
 #[test]
 fn quality_orders_the_sizes() {
     let rgba = picture(256, 256, Content::Photo);

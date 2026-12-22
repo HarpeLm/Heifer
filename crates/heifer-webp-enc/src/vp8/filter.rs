@@ -3,8 +3,8 @@
 
 use std::sync::Mutex;
 
-use super::convert::Planes;
-use super::macroblock::{CHROMA_WEIGHT, Luma, MbInfo};
+use super::convert::{Planes, visible};
+use super::macroblock::{Luma, MbInfo};
 use super::threads::for_each_item;
 
 /// Limits of one level (§15.2 to §15.4).
@@ -196,9 +196,11 @@ pub struct Search<'a> {
     pub infos: &'a [MbInfo],
     /// Weight of the error of each macroblock.
     pub weights: &'a [f32],
+    /// See [`Pass`](super::macroblock::Pass).
+    pub chroma_weight: f32,
     /// AC step of each segment.
     pub steps: [f32; 4],
-    /// Two rows of macroblocks in this many are looked at.
+    /// Two rows of macroblocks in this many are looked at: those with the most coefficients.
     pub sampling: usize,
 }
 
@@ -211,9 +213,17 @@ impl Search<'_> {
             .map(|r| self.steps.map(|s| (r * s).round().min(63.0) as u8))
             .collect();
         let errors = Mutex::new(vec![[0u64; 4]; candidates.len()]);
-        let starts = (0..self.source.mb_h).step_by(self.sampling.max(2));
+        let mb_h = self.source.mb_h;
+        let coded = |first: &usize| {
+            let rows = first * mb_w..(first + 2).min(mb_h) * mb_w;
+            self.infos[rows].iter().filter(|i| !i.skip).count()
+        };
+        let starts = (0..mb_h).step_by(self.sampling).filter_map(|group| {
+            let rows = group..(group + self.sampling).min(mb_h);
+            rows.step_by(2).max_by_key(coded)
+        });
         for_each_item(starts, threads, |first| {
-            let rows = first..(first + 2).min(self.source.mb_h);
+            let rows = first..(first + 2).min(mb_h);
             let cut = |plane: &[u8], size: usize| {
                 plane[rows.start * mb_w * size..rows.end * mb_w * size].to_vec()
             };
@@ -232,10 +242,10 @@ impl Search<'_> {
                 // Integers, so that the order of the sum does not matter.
                 let mut sums = [0u64; 4];
                 for (mb, (info, &w)) in infos.iter().zip(weights).enumerate() {
-                    let chroma = squared_error::<8>(&u, &source[1], mb, mb_w)
-                        + squared_error::<8>(&v, &source[2], mb, mb_w);
-                    let error = squared_error::<16>(&y, &source[0], mb, mb_w) as f32
-                        + CHROMA_WEIGHT * chroma as f32;
+                    let chroma = squared_error::<8, false>(&u, &source[1], mb, mb_w)
+                        + squared_error::<8, false>(&v, &source[2], mb, mb_w);
+                    let error = squared_error::<16, true>(&y, &source[0], mb, mb_w) as f32
+                        + self.chroma_weight * chroma as f32;
                     sums[usize::from(info.segment & 3)] += (error * w) as u64;
                 }
                 let mut errors = errors.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,16 +267,24 @@ impl Search<'_> {
     }
 }
 
-/// Squared error of the `N`×`N` pixels of macroblock `mb`.
+/// Squared error of the `N`×`N` pixels `a` of macroblock `mb`, against `b` or pixels that look the
+/// same.
 #[inline(always)]
-fn squared_error<const N: usize>(a: &[u8], b: &[u8], mb: usize, mb_w: usize) -> u32 {
+fn squared_error<const N: usize, const LUMA: bool>(
+    a: &[u8],
+    b: &[u8],
+    mb: usize,
+    mb_w: usize,
+) -> u32 {
     let stride = mb_w * N;
     let pos = mb / mb_w * N * stride + mb % mb_w * N;
     let mut sum = 0;
     for y in 0..N {
         let (a, b) = (&a[pos + y * stride..][..N], &b[pos + y * stride..][..N]);
         for (&a, &b) in a.iter().zip(b) {
-            let d = a.abs_diff(b);
+            let (a, b) = (i16::from(a), i16::from(b));
+            let d = if LUMA { visible(b, b - a) } else { b - a };
+            let d = d.unsigned_abs();
             sum += u32::from(d) * u32::from(d);
         }
     }

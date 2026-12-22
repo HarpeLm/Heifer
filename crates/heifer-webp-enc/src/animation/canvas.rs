@@ -14,6 +14,9 @@ const LINE: usize = BLOCK * 4;
 /// How long, in milliseconds, a change just within the tolerance may be missing.
 const PATIENCE: f32 = 80.0;
 
+/// How much sooner a change that has ended is coded: what is coded then lasts.
+const ENDED: f32 = 2.0;
+
 /// Mean change of a square of 4×4 pixels that may stay missing, in levels.
 const UNSEEN: f32 = 1.0;
 
@@ -32,11 +35,19 @@ pub(super) struct Canvas {
     pub(super) coded: Vec<u8>,
     /// What decoders show. Empty for lossless animations, where it would be the same.
     pub(super) shown: Vec<u8>,
-    /// For each block of a lossy animation, how visible the changes that it does not show were, for
-    /// how long: see [`Canvas::settle`].
-    pub(super) debts: Vec<f32>,
+    /// For each block of a lossy animation, the changes that it does not show.
+    pub(super) debts: Vec<Debt>,
     /// For each block of a lossy animation, washes since it was coded.
     pub(super) washes: Vec<u8>,
+}
+
+/// How visible the changes that a block does not show are: see [`Canvas::settle`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Debt {
+    /// In the last picture.
+    seen: f32,
+    /// In all of them, times how long these were shown.
+    total: f32,
 }
 
 /// A rectangle of the canvas, not empty. `x` and `y` are even.
@@ -112,7 +123,7 @@ impl Canvas {
         Self {
             shown: if lossy { rgba.clone() } else { Vec::new() },
             coded: rgba,
-            debts: vec![0.0; blocks.len()],
+            debts: vec![Debt::default(); blocks.len()],
             washes: vec![0; blocks.len()],
             blocks,
         }
@@ -172,12 +183,18 @@ impl Canvas {
         let mut excess = vec![0.0; cols * rows];
         for (index, (excess, debt)) in excess.iter_mut().zip(&mut debts).enumerate() {
             let missing = self.missing(source, self.blocks[index], width, tolerance);
-            *debt = if missing.0 == 0.0 {
-                0.0
-            } else {
-                *debt + missing.1 * duration as f32
+            // Only changes that have ended are seen the same twice.
+            let ended = debt.seen == missing.1;
+            let weight = if ended { ENDED } else { 1.0 };
+            *debt = Debt {
+                seen: missing.1,
+                total: if missing.0 == 0.0 {
+                    0.0
+                } else {
+                    debt.total + missing.1 * weight * duration as f32
+                },
             };
-            *excess = missing.0.max(*debt / PATIENCE);
+            *excess = missing.0.max(debt.total / PATIENCE);
         }
         // Around a block to code again, those that will soon be too: together they take fewer bits.
         let mut again = vec![false; excess.len()];
@@ -192,7 +209,7 @@ impl Canvas {
         while let Some(index) = next.pop() {
             again[index] = true;
             excess[index] = 0.0;
-            debts[index] = 0.0;
+            debts[index] = Debt::default();
             let (col, row) = (index % cols, index / cols);
             let across = (row.saturating_sub(1)..(row + 2).min(rows)).flat_map(|row| {
                 (col.saturating_sub(1)..(col + 2).min(cols)).map(move |col| (row, col))
