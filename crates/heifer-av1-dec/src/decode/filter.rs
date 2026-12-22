@@ -781,7 +781,9 @@ impl<S: Sample> FrameState<'_, S> {
             let mut block = left & (((1 << units) - 1) << first);
             left &= !block;
             let mut side = !inside_block(size, row, col, (sx, sy), pass);
-            let skipped = self.skips[mi] && self.units[mi].refs[0] > INTRA_FRAME;
+            // Intra frames may have no `units`.
+            let skipped =
+                !self.fh.is_intra() && self.skips[mi] && self.units[mi].refs[0] > INTRA_FRAME;
             let lvl = if per_edge && (side || !skipped) {
                 self.filter_level(row_mi, col_mi, plane, pass)
             } else {
