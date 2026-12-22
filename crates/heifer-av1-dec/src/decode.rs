@@ -3575,7 +3575,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         queue.batch.ops.push(Op::Residual(*residual));
         let tx = usize::from(residual.tx);
         let (bwl, bhl) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
-        let narrow = self.paint.narrow_coefs(residual.lossless);
+        let narrow = residual.narrow;
         queue
             .batch
             .coefs
@@ -3584,7 +3584,9 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                     let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
                     (
                         at,
-                        i32::from(std::mem::take(&mut self.paint.coefs_8bit[usize::from(at)])),
+                        i32::from(std::mem::take(
+                            &mut self.paint.coefs_narrow[usize::from(at)],
+                        )),
                     )
                 } else {
                     (
@@ -3728,7 +3730,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         let mut tx_type = DCT_DCT;
         // Rows and columns that hold coefficients, and the bits that their positions have.
         let (mut rows, mut cols, mut positions) = (0, 0, 0);
-        let mut count = 0;
+        let (mut count, mut narrow) = (0, false);
         let ctx = self.all_zero_ctx(plane, tx, x4, y4, w4, h4);
         if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 1 {
             if plane == 0 {
@@ -3771,7 +3773,10 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             let dc_ctx = self.dc_sign_ctx(plane, x4, y4, w4, h4);
             let eob_ctx = self.coeff_base_eob_ctx(tx, eob - 1);
             let dq = self.dequantizer(plane, tx, tx_type);
-            let narrow = self.paint.narrow_coefs(self.b.lossless);
+            narrow = !self.b.lossless;
+            // How much more the coefficients may add up to and stay narrow: 8-bit pictures always
+            // do.
+            let mut left = transform::narrow_sum(tx_type);
             let bhl = u32::from(TX_HEIGHT_LOG2[tx].min(5));
             let cdf = &mut *self.cdf;
             let reader = LevelReader {
@@ -3793,7 +3798,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             };
             count = count.min(1024);
             // Signs and the rest of the levels, in scan order.
-            for &pos in nonzero[..count].iter().rev() {
+            for (done, &pos) in nonzero[..count].iter().rev().enumerate() {
                 let pos = usize::from(pos);
                 let row = pos >> bwl;
                 rows = rows.max(row + 1);
@@ -3830,9 +3835,19 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 }
                 cul_level += q;
                 let coef = dq.apply(q, sign, pos);
+                if size_of::<S>() == 2 && narrow {
+                    match left.checked_sub(coef.unsigned_abs()) {
+                        Some(rest) => left = rest,
+                        None => {
+                            let before = nonzero[..count].iter().rev().take(done);
+                            self.paint.widen(before.copied(), bwl, bhl);
+                            narrow = false;
+                        }
+                    }
+                }
                 if narrow {
-                    // At most 16 bits, as `Dequantizer::limit` says.
-                    self.paint.coefs_8bit[(pos - (row << bwl)) << bhl | row] = coef as i16;
+                    // At most 16 bits, as `Dequantizer::limit` or `narrow_sum()` says.
+                    self.paint.coefs_narrow[(pos - (row << bwl)) << bhl | row] = coef as i16;
                 } else {
                     self.paint.dequant[pos] = coef;
                 }
@@ -3851,6 +3866,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             tx: tx as u8,
             tx_type,
             lossless: self.b.lossless,
+            narrow,
             eob,
             rows,
             cols,
