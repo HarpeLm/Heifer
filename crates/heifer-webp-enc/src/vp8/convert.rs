@@ -1,15 +1,27 @@
 //! RGBA to the 4:2:0 planes of VP8: BT.601, limited range.
 
+use crate::still::has_alpha;
+
 use super::fit::{fit_brightness, fit_colours};
 use super::threads::for_each_item;
 
-/// The lowest and highest luma that look like `luma`: decoders show 235 and more as white, 16 and
-/// less as black.
+/// Luma up to this looks black, and from [`WHITE`] on white.
+pub const BLACK: u8 = 16;
+pub const WHITE: u8 = 235;
+
+/// The part that shows of `error`, how much `luma` is above another one.
 #[inline(always)]
-pub fn same_shown(luma: i16) -> (i16, i16) {
-    let low = if luma <= 16 { 0 } else { luma };
-    let high = if luma >= 235 { 255 } else { luma };
-    (low, high)
+pub fn visible(luma: i16, error: i16) -> i16 {
+    let error = if luma <= i16::from(BLACK) {
+        error.min(0)
+    } else {
+        error
+    };
+    if luma >= i16::from(WHITE) {
+        error.max(0)
+    } else {
+        error
+    }
 }
 
 /// The picture, padded to whole macroblocks by repeating its last column and row.
@@ -100,6 +112,9 @@ fn coverage(width: usize, rgba: &[u8], threads: usize) -> Vec<f32> {
     let mut out = vec![0f32; mb_w * rgba.len().div_ceil(width * 4 * 16)];
     let rows = out.chunks_exact_mut(mb_w).zip(rgba.chunks(width * 4 * 16));
     for_each_item(rows, threads, |(out, rgba)| {
+        if !has_alpha(rgba) {
+            return out.fill(1.0);
+        }
         for line in rgba.chunks_exact(width * 4) {
             for (sum, px) in out.iter_mut().zip(line.chunks(16 * 4)) {
                 let squares = px
