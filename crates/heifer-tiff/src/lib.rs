@@ -1,9 +1,10 @@
 //! Pure-Rust TIFF decoder and encoder for heifer.
 //!
 //! The decoder reads classic TIFF 6.0 and BigTIFF, in strips and tiles: uncompressed, PackBits,
-//! LZW, Deflate, CCITT fax and JPEG data, integer samples of 1 to 64 bits and floating-point ones,
-//! as gray, palette, RGB, CMYK or YCbCr. The encoder writes classic TIFF with uncompressed,
-//! PackBits, LZW or Deflate strips of gray, RGB or RGBA samples.
+//! LZW, Deflate, Zstandard, LZMA, WebP, CCITT fax and JPEG data, integer samples of 1 to 64 bits
+//! and floating-point ones, as gray, palette, RGB, CMYK, CIELab or YCbCr, with any number of other
+//! channels. The encoder writes classic TIFF with uncompressed, PackBits, LZW or Deflate strips of
+//! gray or RGB samples of any of these types.
 //!
 //! [`decode`] and [`decode_rgba8`] give RGBA images; [`decode_samples`] keeps the channels and the
 //! sample type of the file.
@@ -21,12 +22,15 @@ mod error;
 mod fax;
 mod ifd;
 mod jpeg;
+mod lzma;
 mod lzw;
 mod metadata;
+mod old_jpeg;
 mod parallel;
 mod samples;
 mod tags;
 mod writer;
+mod zstd;
 
 pub use encode::{ByteOrder, EncodeOptions, encode, encode_pages, encode_samples};
 pub use error::Error;
@@ -75,8 +79,10 @@ pub struct ImageInfo {
     pub bit_depth: u8,
     /// Whether the samples are floating-point ones: [`decode_samples`] keeps their range.
     pub is_float: bool,
+    /// Whether the samples are signed integers.
+    pub is_signed: bool,
     /// Samples per pixel, including alpha and any other extra sample.
-    pub samples_per_pixel: u8,
+    pub samples_per_pixel: u16,
     /// Whether the page has an alpha sample.
     pub has_alpha: bool,
     /// How the samples map to colours.
@@ -105,6 +111,7 @@ pub fn read_info_with_options(data: &[u8], options: &Options) -> Result<ImageInf
         height: layout.height,
         bit_depth: layout.output_bits,
         is_float: layout.float,
+        is_signed: layout.signed,
         samples_per_pixel: layout.samples_per_pixel,
         has_alpha: layout.alpha.is_some(),
         photometric: layout.photometric,
