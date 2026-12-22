@@ -93,6 +93,9 @@ pub enum EncodeSpeed {
     /// about 4% smaller. WebP: between [`Medium`](Self::Medium) and [`Slow`](Self::Slow). HEIC:
     /// same as [`Medium`](Self::Medium).
     Thorough,
+    /// HEIC images: the quickest encoding, for larger files than [`Fast`](Self::Fast). The same as
+    /// [`Fast`](Self::Fast) for 4:2:2 and lossless images, sequences, AVIF and WebP.
+    Fastest,
 }
 
 impl EncodeSpeed {
@@ -101,6 +104,7 @@ impl EncodeSpeed {
             Self::Fast => SpeedPreset::Fast,
             Self::Medium | Self::Thorough => SpeedPreset::Medium,
             Self::Slow => SpeedPreset::Slow,
+            Self::Fastest => SpeedPreset::Fastest,
         }
     }
 }
