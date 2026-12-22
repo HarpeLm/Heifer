@@ -5,7 +5,7 @@ use super::cluster::{
     Clustering, Effort, Groups, Layout, cluster, histogram, regroup, single_group, symbol_costs,
     total_bits,
 };
-use super::lz77::{self, Chains, MISS, Place, Search, Token, prefix};
+use super::lz77::{self, Cache, Links, MISS, Place, Search, Token, prefix};
 use super::prefix::{Code, write_code};
 use super::threads;
 use super::transform::tiles;
@@ -41,9 +41,8 @@ pub(super) struct Parsed {
 
 /// Parses an image and groups its tiles.
 pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -> Parsed {
-    let mut chains = (coding.search.long_depth > 0).then(|| Chains::new(px, coding.passes > 0));
-    let mut tokens = lz77::greedy(px, width, chains.as_ref(), coding.far_min, coding.diagonals);
-    let (bits, mut hits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
+    let mut tokens = lz77::greedy(px, width, coding.far_min, coding.diagonals);
+    let (bits, plain) = choose_cache(px, width, &mut tokens, coding, workers);
     let layout = Layout { cache_bits: bits };
     // Looks at all the tile sizes, or starts from the groups of the last parse.
     let group = |tokens: &[Token], from: Option<&Groups>| {
@@ -60,17 +59,14 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
         None => single_group(px, width, &tokens, layout),
     };
     let mut before = f32::MAX;
+    let mut links = Links::default();
     for pass in 0..coding.passes {
-        let Some(links) = &chains else { break };
         if pass == 0 {
             // Always replaced.
             tokens = Vec::new();
         }
         let old = &clustering.groups;
-        let new = lz77::optimal(px, width, &hits, links, old, coding.search, workers);
-        if pass + 1 == coding.passes {
-            (chains, hits) = (None, Vec::new());
-        }
+        let new = lz77::optimal(px, width, &mut links, old, coding.search, workers);
         let from = (pass >= coding.fresh).then_some(old);
         let groups = group(&new, from).unwrap_or_else(|| single_group(px, width, &new, layout));
         let bits = groups.bits + extra_bits(&new) as f32;
@@ -92,16 +88,16 @@ pub(super) fn parse(px: &[u32], width: usize, coding: &Coding, workers: usize) -
 }
 
 /// Chooses the size of the colour cache and the single pixels of a parse that use it. Returns the
-/// size, the cache hits and the groups that the choice was based on.
+/// size and the groups that the choice was based on.
 fn choose_cache(
     px: &[u32],
     width: usize,
     tokens: &mut [Token],
     coding: &Coding,
     workers: usize,
-) -> (u32, Vec<u16>, Option<Groups>) {
+) -> (u32, Option<Groups>) {
     if coding.cache_bits.1 == 0 {
-        return (0, Vec::new(), None);
+        return (0, None);
     }
     // Small residuals gain most: count each kind of tile apart.
     let plain = Layout { cache_bits: 0 };
@@ -134,7 +130,7 @@ fn choose_cache(
     let mut place = Place::default();
     for t in &*tokens {
         let rows = place.y / SAMPLED_ROWS;
-        if t.length == 0 && rows % step == 0 {
+        if t.length() == 0 && rows % step == 0 {
             let (group, cost) = literal(place);
             // The bands left out are no longer above.
             let i = place.index - (rows - rows / step) * band;
@@ -153,9 +149,10 @@ fn choose_cache(
         let mut counts = vec![0; symbols * groups.count()];
         let mut index = IndexCosts {
             bits,
-            hits: lz77::cache_hits(&sample, bits as u32),
             costs: Vec::new(),
         };
+        let mut cache = Cache::new(bits as u32);
+        let hits: Vec<u16> = sample.iter().map(|&p| cache.look_up(p)).collect();
         // In each group, every hit or those worth it given the cost of their index, whichever is
         // smaller.
         let mut totals = vec![f32::MAX; groups.count()];
@@ -167,7 +164,7 @@ fn choose_cache(
             for &(i, group, cost) in &singles {
                 let (i, group) = (i as usize, usize::from(group));
                 let counts = &mut counts[group * symbols..][..symbols];
-                let token = index.cheapest(i, group, cost);
+                let token = index.cheapest(hits[i], group, cost);
                 layout.symbols_of(token, sample[i], |s| counts[s] += 1);
             }
             index.costs.resize(groups.count() << bits, 0);
@@ -184,7 +181,6 @@ fn choose_cache(
             }
         }
         let total: f32 = totals.iter().sum();
-        index.hits = Vec::new();
         (total, index)
     };
     // Some sizes, then those next to the best as long as they are better.
@@ -209,20 +205,24 @@ fn choose_cache(
             best
         })
     });
-    let Some((_, mut index)) = best.filter(|b| b.1.bits > 0) else {
-        return (0, Vec::new(), Some(groups));
+    let Some((_, index)) = best.filter(|b| b.1.bits > 0) else {
+        return (0, Some(groups));
     };
     drop((sample, singles));
-    index.hits = lz77::cache_hits(px, index.bits as u32);
+    let mut cache = Cache::new(index.bits as u32);
     let mut place = Place::default();
     for t in tokens {
-        if t.length == 0 {
+        let hit = cache.look_up(px[place.index]);
+        if t.length() == 0 {
             let (group, cost) = literal(place);
-            *t = index.cheapest(place.index, group, cost);
+            *t = index.cheapest(hit, group, cost);
+        }
+        for &p in &px[place.index + 1..place.index + t.pixels()] {
+            cache.look_up(p);
         }
         place.advance(t.pixels(), width);
     }
-    (index.bits as u32, index.hits, Some(groups))
+    (index.bits as u32, Some(groups))
 }
 
 /// Distance of the sizes of the colour cache that are tried first.
@@ -237,7 +237,6 @@ const SAMPLED_ROWS: usize = 16;
 /// A colour cache size with the cost of each index.
 struct IndexCosts {
     bits: usize,
-    hits: Vec<u16>,
     /// By group, then index; none when not known yet.
     costs: Vec<u16>,
 }
@@ -245,8 +244,7 @@ struct IndexCosts {
 impl IndexCosts {
     /// The cheaper of a literal and a cache index for a pixel.
     #[inline]
-    fn cheapest(&self, i: usize, group: usize, literal: u16) -> Token {
-        let hit = self.hits.get(i).copied().unwrap_or(MISS);
+    fn cheapest(&self, hit: u16, group: usize, literal: u16) -> Token {
         let place = (group << self.bits) + usize::from(hit);
         if hit == MISS || self.costs.get(place).is_some_and(|&cost| cost > literal) {
             Token::LITERAL
@@ -264,9 +262,9 @@ pub(super) fn estimate(px: &[u32], tokens: &[Token]) -> f32 {
 
 /// Bits of the lengths and distances of copies that prefix codes do not hold.
 fn extra_bits(tokens: &[Token]) -> u32 {
-    let copies = tokens.iter().filter(|t| t.length > 0);
+    let copies = tokens.iter().filter(|t| t.length() > 0);
     copies
-        .map(|t| prefix(u32::from(t.length)).1 + prefix(t.code).1)
+        .map(|t| prefix(t.length() as u32).1 + prefix(t.code()).1)
         .sum()
 }
 
@@ -304,15 +302,15 @@ pub(super) fn write(w: &mut BitWriter, px: &[u32], width: usize, parsed: &Parsed
         let [green, red, blue, alpha, distance] = &codes[groups.at(place.x, place.y)];
         // At most 60 bits.
         let mut bits = Bits::default();
-        if token.length > 0 {
-            let (symbol, count, extra) = prefix(u32::from(token.length));
+        if token.length() > 0 {
+            let (symbol, count, extra) = prefix(token.length() as u32);
             green.put(&mut bits, 256 + symbol);
             bits.put(extra, count);
-            let (symbol, count, extra) = prefix(token.code);
+            let (symbol, count, extra) = prefix(token.code());
             distance.put(&mut bits, symbol);
             bits.put(extra, count);
-        } else if token.code > 0 {
-            green.put(&mut bits, Layout::CACHE + token.code as usize - 1);
+        } else if token.code() > 0 {
+            green.put(&mut bits, Layout::CACHE + token.code() as usize - 1);
         } else {
             let [b, g, r, a] = px[place.index].to_le_bytes().map(usize::from);
             green.put(&mut bits, g);
