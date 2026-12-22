@@ -1068,7 +1068,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         );
         if self.is_inside(r, c) {
             let cand = self.f.mi(r as usize, c as usize);
-            if self.f.units[cand].refs[0] != REF_UNWRITTEN {
+            if self.f.units[cand].refs != REFS_UNWRITTEN {
                 self.add_ref_mv_candidate(s, cand, compound, 4);
             }
         }
@@ -1403,7 +1403,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
             return;
         }
         let refs = self.f.units[self.f.mi(r as usize, c as usize)].refs;
-        if refs[0] == REF_UNWRITTEN || refs[0] != self.b.ref_frame[0] || refs[1] != NONE {
+        if refs[0] != self.b.ref_frame[0] || refs[1] != NONE {
             return;
         }
         let size = usize::from(self.f.mi_sizes[self.f.mi(r as usize, c as usize)]);
