@@ -159,6 +159,29 @@ impl<'a> Tiff<'a> {
         parse_ifd(self.data, self.endian, self.kind, offset)
     }
 
+    /// The IFD of a page, counting from zero.
+    pub(crate) fn page(&self, page: usize) -> Result<Ifd, Error> {
+        let mut offset = self.first_ifd;
+        let mut seen: Vec<u64> = Vec::new();
+        loop {
+            if offset == 0 {
+                return Err(Error::Corrupt("page index out of range"));
+            }
+            if seen.contains(&offset) {
+                return Err(Error::Corrupt("IFD cycle"));
+            }
+            if seen.len() >= 1024 {
+                return Err(Error::Corrupt("too many IFDs"));
+            }
+            let ifd = self.ifd(offset)?;
+            if seen.len() == page {
+                return Ok(ifd);
+            }
+            seen.push(offset);
+            offset = ifd.next;
+        }
+    }
+
     /// Counts the IFDs in the chain, rejecting cycles and absurd chains.
     pub(crate) fn page_count(&self) -> Result<usize, Error> {
         let mut seen: Vec<u64> = Vec::new();
