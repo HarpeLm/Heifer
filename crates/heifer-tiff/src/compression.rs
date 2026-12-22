@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::error::Error;
 use crate::tags::Compression;
-use crate::{deflate, fax, jpeg, lzw};
+use crate::{deflate, fax, jpeg, lzma, lzw, old_jpeg, zstd};
 
 /// What some compressions need to know beyond their input.
 pub(crate) struct Context<'a> {
@@ -17,6 +17,8 @@ pub(crate) struct Context<'a> {
     pub(crate) channels: usize,
     pub(crate) two_dimensional: bool,
     pub(crate) jpeg_tables: &'a jpeg::Tables,
+    /// What to add before the data of old JPEG files.
+    pub(crate) old_jpeg: Option<&'a old_jpeg::Header>,
     /// Convert the YCbCr samples of JPEG data to RGB.
     pub(crate) jpeg_rgb: bool,
 }
@@ -24,7 +26,11 @@ pub(crate) struct Context<'a> {
 /// Fills `out` with the content of a strip or tile.
 pub(crate) fn decompress(context: &Context<'_>, input: &[u8], out: &mut [u8]) -> Result<(), Error> {
     // JPEG has its own bit order. The other codings read the reversed bytes.
-    let input = if context.reversed && context.compression != Compression::Jpeg {
+    let jpeg = matches!(
+        context.compression,
+        Compression::Jpeg | Compression::OldJpeg
+    );
+    let input = if context.reversed && !jpeg {
         Cow::Owned(input.iter().map(|byte| byte.reverse_bits()).collect())
     } else {
         Cow::Borrowed(input)
@@ -39,6 +45,8 @@ pub(crate) fn decompress(context: &Context<'_>, input: &[u8], out: &mut [u8]) ->
         Compression::PackBits => decode_packbits(&input, out),
         Compression::Lzw => lzw::decode(&input, out),
         Compression::Deflate => deflate::decode(&input, out),
+        Compression::Lzma => lzma::decode(&input, out),
+        Compression::Zstd => zstd::decode(&input, out),
         Compression::CcittRle => fax(fax::Coding::Rows, out),
         Compression::Group3 => fax(
             fax::Coding::Group3 {
@@ -47,14 +55,23 @@ pub(crate) fn decompress(context: &Context<'_>, input: &[u8], out: &mut [u8]) ->
             out,
         ),
         Compression::Group4 => fax(fax::Coding::Group4, out),
-        Compression::Jpeg => jpeg::decode(
-            &input,
-            context.jpeg_tables,
-            context.width,
-            context.channels,
-            context.jpeg_rgb,
-            out,
-        ),
+        Compression::Jpeg | Compression::OldJpeg => {
+            let input = if let Some(header) = context.old_jpeg {
+                let rows = out.len() / (context.width * context.channels);
+                Cow::Owned(header.stream(rows, &input)?)
+            } else {
+                input
+            };
+            jpeg::decode(
+                &input,
+                context.jpeg_tables,
+                context.width,
+                context.channels,
+                context.jpeg_rgb,
+                out,
+            )
+        }
+        Compression::WebP => decode_webp(&input, context.width, context.channels, out),
         Compression::Other(value) => Err(Error::UnsupportedCompression(value)),
     }
 }
@@ -77,6 +94,25 @@ pub(crate) fn compress(
         Compression::Lzw => lzw::encode(input, out),
         Compression::Deflate => deflate::encode(input, out),
         other => return Err(Error::UnsupportedCompression(other.code())),
+    }
+    Ok(())
+}
+
+fn decode_webp(input: &[u8], width: usize, channels: usize, out: &mut [u8]) -> Result<(), Error> {
+    let pixels = out.len() / channels;
+    // A thread of its own already reads each strip.
+    let image = heifer_webp_dec::decode_with_threads(input, pixels as u64, 1)
+        .map_err(|_| Error::Decompression)?;
+    if image.width as usize != width || image.rgba.len() < pixels * 4 {
+        return Err(Error::Decompression);
+    }
+    let source = image.rgba.as_chunks::<4>().0;
+    if channels == 4 {
+        out.copy_from_slice(&source.as_flattened()[..out.len()]);
+        return Ok(());
+    }
+    for (out, &[r, g, b, _]) in out.as_chunks_mut::<3>().0.iter_mut().zip(source) {
+        *out = [r, g, b];
     }
     Ok(())
 }
