@@ -16,7 +16,7 @@ use crate::{Error, SpeedPreset};
 use bits::BitWriter;
 use cluster::{Effort, Groups};
 use image::{Coding, Parsed};
-use lz77::{Chains, Search, Token};
+use lz77::{Search, Token};
 use std::borrow::Cow;
 use std::sync::Mutex;
 use transform::{Cross, SKIP, TileMap};
@@ -276,7 +276,7 @@ impl Settings {
             SpeedPreset::Fast => Self::fast(family, pixels),
             SpeedPreset::Medium => Self::medium(family, pixels),
             SpeedPreset::Thorough => Self::thorough(family, pixels),
-            SpeedPreset::Slow => Self::slow(family, Self::medium(family, pixels).predictor_bits),
+            SpeedPreset::Slow => Self::slow(family, pixels),
         };
         if speed == SpeedPreset::Fast {
             if look.is_quick() {
@@ -328,7 +328,7 @@ impl Settings {
     /// Several parses, with small tiles.
     fn thorough(family: Family, pixels: usize) -> Self {
         let medium = Self::medium(family, pixels);
-        let slow = Self::slow(family, medium.predictor_bits);
+        let slow = Self::slow(family, pixels);
         Self {
             rounds: 2,
             coding: Coding {
@@ -349,9 +349,9 @@ impl Settings {
     }
 
     /// Little is left to gain by looking harder.
-    fn slow(family: Family, predictor_bits: u32) -> Self {
+    fn slow(family: Family, pixels: usize) -> Self {
         Self {
-            predictor_bits,
+            predictor_bits: Self::medium(family, pixels).predictor_bits,
             cross_bits: Some(CROSS_BITS),
             modes: &ALL_MODES,
             rounds: 3,
@@ -672,13 +672,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
     let packed_width = colours.map_or(width, |c| {
         transform::tiles(width, transform::bundling(c.len()))
     });
-    let tokens = lz77::greedy(
-        raw,
-        packed_width,
-        Some(&Chains::new(raw, false)),
-        FAR_MIN.0,
-        false,
-    );
+    let tokens = lz77::greedy(raw, packed_width, FAR_MIN.0, false);
     let candidate = |family, mode, px: &[u32], tokens: &[Token]| Candidate {
         family,
         mode,
@@ -692,7 +686,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
     let mut ranking = vec![candidate(plain, 0, raw, &tokens)];
     if colours.is_some() && px.len() <= SMALL {
         // The palette itself may cost more than it saves.
-        let tokens = lz77::greedy(px, width, Some(&Chains::new(px, false)), FAR_MIN.0, false);
+        let tokens = lz77::greedy(px, width, FAR_MIN.0, false);
         let family = Family {
             palette: false,
             subtract_green: true,
@@ -728,13 +722,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
             let cross = transform::choose_cross(&residual, width, CROSS_BITS, |_, _| &costs, 16, 1);
             transform::cross_colour(&mut residual, width, &cross, 1);
         }
-        let tokens = lz77::greedy(
-            &residual,
-            width,
-            Some(&Chains::new(&residual, false)),
-            FAR_MIN.1,
-            mode == GRADIENT,
-        );
+        let tokens = lz77::greedy(&residual, width, FAR_MIN.1, mode == GRADIENT);
         let mut candidate = candidate(family, mode, &residual, &tokens);
         if mode == SELECT && subtract_green {
             candidate.cost *= GREEN_TWICE;
