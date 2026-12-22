@@ -148,8 +148,17 @@ struct Settings {
 /// `Coding::far_min` without and with a predictor.
 const FAR_MIN: (usize, usize) = (8, 12);
 
-/// The mode that predicts the pixel to the left.
-const SMOOTH: u8 = 1;
+/// The mode that stands for a mode in each tile when the transforms are ranked: the pixel to the
+/// left or above.
+const SELECT: u8 = 11;
+
+/// The pixel to the left, and that plus the one above minus the one between them.
+const LEFT: u8 = 1;
+const GRADIENT: u8 = 12;
+
+/// Modes worth having everywhere: they keep what the channels and the rows of a smooth image have in
+/// common.
+const SINGLE_MODES: [u8; 2] = [LEFT, GRADIENT];
 
 const ALL_MODES: [u8; transform::MODES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
@@ -169,11 +178,12 @@ impl Settings {
                 passes: 0,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
+                diagonals: false,
                 search: Search {
-                    near: 0,
-                    depth: 0,
+                    near: 4,
+                    depth: 1,
                     long_depth: 1,
-                    nice: 0,
+                    nice: 64,
                 },
                 groups: Some((
                     (4, 4),
@@ -184,6 +194,14 @@ impl Settings {
                 )),
             },
         }
+    }
+
+    /// With one good parse, which gains little on photos but much on everything else.
+    fn fast_graphic(family: Family, pixels: usize) -> Self {
+        let mut settings = Self::fast(family, pixels);
+        settings.modes = &ALL_MODES;
+        settings.coding.passes = 1;
+        settings
     }
 
     /// One pass with everything in moderation.
@@ -201,6 +219,7 @@ impl Settings {
                 passes: 1,
                 fresh: 0,
                 far_min: if predicted { FAR_MIN.1 } else { FAR_MIN.0 },
+                diagonals: false,
                 search: Search {
                     near: 12,
                     depth: if predicted { 2 } else { 8 },
@@ -218,13 +237,28 @@ impl Settings {
         }
     }
 
-    /// The same simple prediction everywhere, which keeps what the channels and the rows of a smooth
-    /// image have in common.
-    fn keep_one_mode(&mut self) {
-        self.modes = &[SMOOTH];
+    /// For [`SIMPLE`] images: few codes, but good ones.
+    fn medium_simple(family: Family, pixels: usize) -> Self {
+        let mut settings = Self::medium(family, pixels);
+        settings.coding.passes = 2;
+        settings.coding.fresh = 1;
+        settings.group_tiles((5, 6));
+        settings
+    }
+
+    fn group_tiles(&mut self, sizes: (u32, u32)) {
+        if let Some((old, _)) = &mut self.coding.groups {
+            *old = sizes;
+        }
+    }
+
+    /// Predicts with one of [`SINGLE_MODES`] everywhere.
+    fn keep_one_mode(&mut self, mode: u8) {
+        self.modes = if mode == LEFT { &[LEFT] } else { &[GRADIENT] };
         self.predictor_bits = 9;
         self.cross_bits = None;
         self.rounds = 1;
+        self.coding.diagonals = mode == GRADIENT;
     }
 
     /// Several parses, with small tiles.
@@ -268,6 +302,7 @@ impl Settings {
                 } else {
                     FAR_MIN.0
                 },
+                diagonals: false,
                 search: Search {
                     near: if family.predictor { 12 } else { 120 },
                     depth: if family.predictor { 16 } else { 64 },
@@ -302,38 +337,52 @@ fn encode_stream(
         encode_with(&px, width, colours, family, &settings, workers)
     };
     // Large images are judged on bands of rows.
-    let families = match speed {
-        SpeedPreset::Slow | SpeedPreset::Thorough => rank_families(&px, width, colours),
-        SpeedPreset::Fast | SpeedPreset::Medium => {
-            rank_families(&ranked_rows(&px, width), width, colours)
-        }
+    let judged = match speed {
+        SpeedPreset::Slow | SpeedPreset::Thorough => Cow::Borrowed(&px[..]),
+        SpeedPreset::Fast | SpeedPreset::Medium => ranked_rows(&px, width),
     };
+    let families = rank_families(&judged, width, colours);
     let best = families[0];
+    let density = best.cost / judged.len() as f32;
+    drop(judged);
+    let simple = density < SIMPLE;
     let settings = match speed {
-        SpeedPreset::Fast => Some(Settings::fast as fn(Family, usize) -> Settings),
+        SpeedPreset::Fast if best.family.palette || px.len() <= SMALL || density < GRAPHIC => {
+            Some(Settings::fast_graphic as fn(Family, usize) -> Settings)
+        }
+        SpeedPreset::Fast => Some(Settings::fast as _),
+        SpeedPreset::Medium if simple => Some(Settings::medium_simple as _),
         SpeedPreset::Medium => Some(Settings::medium as _),
         SpeedPreset::Thorough => Some(Settings::thorough as _),
         SpeedPreset::Slow => None,
     };
     if let Some(settings) = settings {
         // The estimates are off by more than they differ, and small images take little time: these
-        // try the best transforms of each kind.
+        // try the best transforms of each kind. So do simple ones, with fewer kinds.
         let mut trials = vec![best];
-        if speed != SpeedPreset::Fast && px.len() <= SMALL {
-            let kind = |c: &Candidate| (c.family.predictor, c.mode == SMOOTH);
+        if speed != SpeedPreset::Fast && (simple || px.len() <= SMALL) {
+            let ratio = if simple { RATIO } else { SMALL_RATIO };
+            let single = |c: &Candidate| !simple && SINGLE_MODES.contains(&c.mode);
+            let kind = |c: &Candidate| (c.family.predictor, single(c));
             for c in &families {
-                if c.cost < best.cost * SMALL_RATIO && trials.iter().all(|t| kind(t) != kind(c)) {
+                if c.cost < best.cost * ratio && trials.iter().all(|t| kind(t) != kind(c)) {
                     trials.push(*c);
                 }
             }
         }
-        let together = workers.min(trials.len());
+        let packed = colours.is_some_and(|c| transform::bundling(c.len()) > 0);
+        let together = together(workers, px.len()).min(trials.len());
         let results = threads::map(trials.len(), together, |i| {
-            let mut settings = settings(trials[i].family, px.len());
-            if trials[i].mode == SMOOTH {
-                settings.keep_one_mode();
+            let Candidate { family, mode, .. } = trials[i];
+            let mut settings = settings(family, px.len());
+            if simple && packed && family.palette && speed != SpeedPreset::Fast {
+                // Several pixels in one: the same area takes smaller tiles.
+                settings.group_tiles((2, 2));
             }
-            encode(trials[i].family, &settings, workers.div_ceil(together))
+            if SINGLE_MODES.contains(&mode) {
+                settings.keep_one_mode(mode);
+            }
+            encode(family, &settings, workers.div_ceil(together))
         });
         if let Some(smallest) = results.iter().min_by_key(|r| r.bits()) {
             w.append(smallest);
@@ -347,10 +396,20 @@ fn encode_stream(
             break;
         }
         let mut settings = Settings::medium(family, px.len());
-        if mode == SMOOTH {
-            settings.keep_one_mode();
+        if SINGLE_MODES.contains(&mode) {
+            settings.keep_one_mode(mode);
+            for subtract_green in [false, true] {
+                trials.push((
+                    Family {
+                        subtract_green,
+                        ..family
+                    },
+                    settings,
+                ));
+            }
+            continue;
         }
-        if !family.predictor || mode == SMOOTH {
+        if !family.predictor {
             trials.push((family, settings));
             continue;
         }
@@ -359,8 +418,7 @@ fn encode_stream(
             trials.push((family, settings));
         }
     }
-    // Each trial takes several times the memory of the image.
-    let together = workers.min(TRIAL_PIXELS / px.len()).max(1);
+    let together = together(workers, px.len());
     let results = threads::map(trials.len(), together, |i| {
         encode(trials[i].0, &trials[i].1, workers.div_ceil(together))
     });
@@ -385,11 +443,18 @@ fn encode_stream(
     });
 }
 
-/// Most pixels, over all the trials that run at the same time.
-const TRIAL_PIXELS: usize = 1 << 26;
+/// Trials to run at the same time: each takes several times the memory of the image.
+fn together(workers: usize, pixels: usize) -> usize {
+    workers.min((1 << 26) / pixels).max(1)
+}
 
 /// How much larger than the best an estimate may be for its transforms to be tried.
 const RATIO: f32 = 1.5;
+
+/// Bits per pixel, as estimated, below which an image is not a photo, and below which it repeats
+/// itself so much that the estimates are poor but encoding is quick.
+const GRAPHIC: f32 = 4.5;
+const SIMPLE: f32 = 0.15;
 
 /// Pixels of an image that is quick to encode several times, and like [`RATIO`] for these.
 const SMALL: usize = 1 << 16;
@@ -431,7 +496,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
     let packed_width = colours.map_or(width, |c| {
         transform::tiles(width, transform::bundling(c.len()))
     });
-    let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0);
+    let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0, false);
     let candidate = |family, mode, px: &[u32], tokens: &[Token]| Candidate {
         family,
         mode,
@@ -453,8 +518,9 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         };
         ranking.push(candidate(subtracted, 0, &green, &tokens));
     }
+    let unpredicted = ranking.iter().map(|c| c.cost).fold(f32::MAX, f32::min);
     // With the same predictor everywhere.
-    for (subtract_green, mode) in [(false, 11), (true, 11), (false, SMOOTH), (true, SMOOTH)] {
+    let mut predicted = |subtract_green: bool, mode: u8| {
         let px = if subtract_green { &green } else { px };
         let family = Family {
             palette: false,
@@ -463,10 +529,26 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         };
         let modes = TileMap::new(width, px.len() / width, 9, mode);
         let residual = transform::predict(px, width, &modes, 1);
-        let tokens = lz77::greedy(&residual, width, Some(&Chains::new(&residual)), FAR_MIN.1);
-        ranking.push(candidate(family, mode, &residual, &tokens));
+        let tokens = lz77::greedy(
+            &residual,
+            width,
+            Some(&Chains::new(&residual)),
+            FAR_MIN.1,
+            mode == GRADIENT,
+        );
+        let candidate = candidate(family, mode, &residual, &tokens);
+        ranking.push(candidate);
+        candidate.cost
+    };
+    let (green, plain) = (predicted(true, SELECT), predicted(false, SELECT));
+    if unpredicted * RATIO > green.min(plain) {
+        predicted(green < plain, LEFT);
+        // Leaves nothing of channels that are ramps, which subtracting green would mix.
+        predicted(false, GRADIENT);
     }
-    ranking.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    // A mode in each tile gains more over `GRADIENT` than it does over `SELECT`.
+    let rank = |c: &Candidate| c.cost * if c.mode == GRADIENT { 1.5 } else { 1.0 };
+    ranking.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
     ranking
 }
 
