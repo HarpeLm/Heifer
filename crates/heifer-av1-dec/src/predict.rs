@@ -331,15 +331,13 @@ pub(crate) fn fill_rect<T: Copy>(
     }
 }
 
-/// Fills `edge` with `samples`, the last one repeated past their end.
+/// Repeats sample `n - 1` of `edge` up to `len`, at least. In whole vectors: loops that end at the
+/// exact sample cost more than the samples.
 #[inline(always)]
-fn fill_edge<'a, S: Sample>(edge: &mut [u16], samples: impl ExactSizeIterator<Item = &'a S>) {
-    let (filled, rest) = edge.split_at_mut(samples.len().min(edge.len()));
-    for (e, &v) in filled.iter_mut().zip(samples) {
-        *e = v.to_u16();
-    }
-    if let Some(&last) = filled.last() {
-        rest.fill(last);
+fn extend_edge(edge: &mut Edge, n: usize, len: usize) {
+    let last = edge[OFF + n - 1];
+    for at in (n..len).step_by(16) {
+        *edge[OFF + at..].first_chunk_mut().expect("16 samples") = [last; 16];
     }
 }
 
@@ -465,8 +463,20 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             (false, false) => edge.fill((base_value - 1) as u16),
             _ => {
                 let available = if b.have_above_right { 2 * w } else { w };
-                let n = available.min(b.max_x + 1 - x);
-                fill_edge(edge, plane.data[plane.idx(x, y - 1)..][..n].iter());
+                let n = available.min(b.max_x + 1 - x).min(above_len);
+                let row = &plane.data[plane.idx(x, y - 1)..];
+                // Whole vectors, except at the end of the plane.
+                if let Some(row) = row.get(..n.next_multiple_of(8)) {
+                    let edge = above[OFF..].as_chunks_mut::<8>().0;
+                    for (edge, row) in edge.iter_mut().zip(row.as_chunks::<8>().0) {
+                        *edge = row.map(S::to_u16);
+                    }
+                } else {
+                    for (edge, v) in edge.iter_mut().zip(&row[..n]) {
+                        *edge = v.to_u16();
+                    }
+                }
+                extend_edge(above, n, above_len);
             }
         }
     }
@@ -477,9 +487,12 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             (false, false) => edge.fill((base_value + 1) as u16),
             _ => {
                 let available = if b.have_below_left { 2 * h } else { h };
-                let n = available.min(b.max_y + 1 - y);
+                let n = available.min(b.max_y + 1 - y).min(left_len);
                 let column = plane.data[plane.idx(x - 1, y)..].iter();
-                fill_edge(edge, column.step_by(plane.stride).take(n));
+                for (edge, v) in edge.iter_mut().zip(column.step_by(plane.stride).take(n)) {
+                    *edge = v.to_u16();
+                }
+                extend_edge(left, n, left_len);
             }
         }
     }
@@ -818,10 +831,10 @@ fn directional<const W: usize, S: Sample>(
             }
         }
     }
-    let from_left = if h == 4 {
-        from_left::<4, S>
-    } else {
-        from_left::<8, S>
+    let from_left = match h {
+        4 => from_left::<4, S>,
+        8 => from_left::<8, S>,
+        _ => from_left::<16, S>,
     };
     let derivative = |angle: i32| i32::from(DR_INTRA_DERIVATIVE[angle as usize]);
     if p_angle < 90 {
