@@ -658,6 +658,7 @@ def bench_webp(images, threads):
 
     def tool_ms(cmd, runs):
         times = []
+        run(cmd, check=True)
         for _ in range(runs):
             r = run(cmd, check=True)
             times.append(float(re.search(r"Time to (?:en|de)code picture: ([\d.]+)s", r.stderr + r.stdout).group(1)) * 1000)
@@ -679,6 +680,8 @@ def bench_webp(images, threads):
     decode_rows = []
     for label, webp, decoder in files:
         row = {"label": label, "size": os.path.getsize(webp)}
+        # The first decoding after a pause is slower: not measured, as for dwebp below.
+        run([HARNESS, "decode", webp, "1", out, decoder])
         for key, n in (("t1", 1), ("tall", threads)):
             name, *rest = run([HARNESS, "decode", webp, str(n), out, decoder]).stdout.strip().split("\t")
             if rest[0] in ("ERR", "PANIC"):
