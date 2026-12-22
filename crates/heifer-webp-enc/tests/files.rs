@@ -483,7 +483,7 @@ fn alpha_is_exact_in_animations() {
         return;
     }
     for seed in 1..=24 {
-        let mut state = seed * 0x9e37_79b9_7f4a_7c15_u64;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
         let mut random = |limit: i32| {
             state ^= state << 13;
             state ^= state >> 7;
