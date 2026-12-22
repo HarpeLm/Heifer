@@ -157,8 +157,13 @@ fn choose_cache(
             hits: lz77::cache_hits(&sample, bits as u32),
             costs: Vec::new(),
         };
-        // Every hit first, then those worth it given the cost of their index.
-        for _ in 0..if bits > 0 { 2 } else { 1 } {
+        // In each group, every hit or those worth it given the cost of their index, whichever is
+        // smaller.
+        let mut totals = vec![f32::MAX; groups.count()];
+        for all in [true, false] {
+            if bits == 0 && !all {
+                break;
+            }
             counts.fill(0);
             for &(i, group, cost) in &singles {
                 let (i, group) = (i as usize, usize::from(group));
@@ -166,16 +171,20 @@ fn choose_cache(
                 let token = index.cheapest(i, group, cost);
                 layout.symbols_of(token, sample[i], |s| counts[s] += 1);
             }
-            if bits > 0 {
-                index.costs = vec![0; groups.count() << bits];
-                let costs = index.costs.chunks_exact_mut(1 << bits);
-                for (costs, counts) in costs.zip(counts.chunks_exact(symbols)) {
+            index.costs.resize(groups.count() << bits, 0);
+            let costs = index.costs.chunks_exact_mut(1 << bits);
+            let groups = counts.chunks_exact(symbols).zip(costs).zip(&mut totals);
+            for ((counts, costs), total) in groups {
+                let new = total_bits(counts, layout);
+                if new < *total {
+                    *total = new;
                     symbol_costs(&counts[..layout.red()], Layout::CACHE, costs);
+                } else {
+                    costs.fill(0);
                 }
             }
         }
-        let groups = counts.chunks_exact(symbols);
-        let total: f32 = groups.map(|c| total_bits(c, layout)).sum();
+        let total: f32 = totals.iter().sum();
         index.hits = Vec::new();
         (total, index)
     });
