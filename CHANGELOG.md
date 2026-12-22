@@ -18,6 +18,7 @@
 **Fixed**
 
 - **YCgCo-Re and YCgCo-Ro depth (`heifer`)**: since 1.9.0 `decode` gives these images their RGB depth, 2 or 1 bits below the coded one, but `read_info`, and the `image` decoder with it, still announced the coded depth. Grids whose tiles have this matrix only in their bitstream, and regions and previews of any grid with it, were refused. Found by fuzzing.
+- **Contradicting parameter sets (`heifer`)**: an `hvc1` image whose data hold parameter sets, which the format does not allow there, of another size or depth than its `hvcC` is now an error, as for AV1: `read_info` announced one image and `decode` gave another.
 
 ## 1.9.0 — 2026-12-21
 
