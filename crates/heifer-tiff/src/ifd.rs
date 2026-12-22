@@ -1,9 +1,13 @@
 //! TIFF header, IFD and tag-value parsing, including BigTIFF.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use crate::error::Error;
 use crate::source::Source;
+
+/// Like libtiff.
+const MAX_PAGES: usize = 1 << 20;
 
 /// Byte order of a TIFF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +75,14 @@ impl Kind {
             Self::Big => 8,
         }
     }
+
+    /// Reads a count or an offset: 32 bits, or 64 in BigTIFF.
+    fn number(self, endian: Endian, bytes: &[u8], at: usize) -> Result<u64, Error> {
+        Ok(match self {
+            Self::Classic => u64::from(endian.u32(bytes_at(bytes, at)?)),
+            Self::Big => endian.u64(bytes_at(bytes, at)?),
+        })
+    }
 }
 
 /// A TIFF file, whose header has been read.
@@ -127,43 +139,41 @@ impl<'a> Tiff<'a> {
 
     /// The IFD of a page, counting from zero.
     pub(crate) fn page(&self, page: usize) -> Result<Ifd, Error> {
-        let mut offset = self.first_ifd;
-        let mut seen: Vec<u64> = Vec::new();
-        loop {
-            if offset == 0 {
-                return Err(Error::Corrupt("page index out of range"));
-            }
-            if seen.contains(&offset) {
-                return Err(Error::Corrupt("IFD cycle"));
-            }
-            if seen.len() >= 1024 {
-                return Err(Error::Corrupt("too many IFDs"));
-            }
-            let ifd = self.ifd(offset)?;
-            if seen.len() == page {
-                return Ok(ifd);
-            }
-            seen.push(offset);
-            offset = ifd.next;
-        }
+        let offset = self.pages().nth(page);
+        self.ifd(offset.ok_or(Error::Corrupt("page index out of range"))??)
     }
 
-    /// Counts the IFDs in the chain, rejecting cycles and absurd chains.
-    pub(crate) fn page_count(&self) -> Result<usize, Error> {
-        let mut seen: Vec<u64> = Vec::new();
-        let mut offset = self.first_ifd;
-        while offset != 0 {
-            if seen.contains(&offset) {
-                return Err(Error::Corrupt("IFD cycle"));
+    /// The offsets of the IFDs, until the last one or the first error: damaged files may have a
+    /// loop.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = Result<u64, Error>> {
+        let mut next = self.first_ifd;
+        let mut seen = HashSet::new();
+        std::iter::from_fn(move || {
+            let offset = std::mem::take(&mut next);
+            if offset == 0 {
+                return None;
             }
-            if seen.len() >= 1024 {
-                return Err(Error::Corrupt("too many IFDs"));
+            if !seen.insert(offset) {
+                return Some(Err(Error::Corrupt("IFD cycle")));
             }
-            seen.push(offset);
-            let ifd = self.ifd(offset)?;
-            offset = ifd.next;
-        }
-        Ok(seen.len())
+            if seen.len() > MAX_PAGES {
+                return Some(Err(Error::Corrupt("too many IFDs")));
+            }
+            Some(self.next_ifd(offset).map(|following| {
+                next = following;
+                offset
+            }))
+        })
+    }
+
+    /// The offset that is after the entries of an IFD.
+    fn next_ifd(&self, offset: u64) -> Result<u64, Error> {
+        let count = entry_count(self.source, self.endian, self.kind, offset)?;
+        let entries = self.kind.count_size() as u64 + count * self.kind.entry_size() as u64;
+        let bytes = self
+            .source
+            .read(offset + entries, self.kind.inline_size())?;
+        self.kind.number(self.endian, &bytes, 0)
     }
 }
 
@@ -309,11 +319,10 @@ impl IfdEntry {
     }
 }
 
-/// A parsed IFD: its entries and the offset of the next IFD.
+/// The entries of an IFD.
 #[derive(Debug, Clone)]
 pub(crate) struct Ifd {
     pub(crate) entries: Vec<IfdEntry>,
-    pub(crate) next: u64,
 }
 
 impl Ifd {
@@ -326,26 +335,25 @@ impl Ifd {
     }
 }
 
-fn parse_ifd(source: &dyn Source, endian: Endian, kind: Kind, offset: u64) -> Result<Ifd, Error> {
-    let count_size = kind.count_size();
-    let count = source.read(offset, count_size)?;
+fn entry_count(source: &dyn Source, endian: Endian, kind: Kind, offset: u64) -> Result<u64, Error> {
+    let count = source.read(offset, kind.count_size())?;
     let count = match kind {
         Kind::Classic => u64::from(endian.u16(bytes_at(&count, 0)?)),
         Kind::Big => endian.u64(bytes_at(&count, 0)?),
     };
-    let entry_size = kind.entry_size();
-    if count > source.size() / entry_size as u64 || count > 1_000_000 {
+    if count > source.size() / kind.entry_size() as u64 || count > 1_000_000 {
         return Err(Error::InvalidIfd);
     }
+    Ok(count)
+}
+
+fn parse_ifd(source: &dyn Source, endian: Endian, kind: Kind, offset: u64) -> Result<Ifd, Error> {
+    let count = entry_count(source, endian, kind, offset)?;
+    let entry_size = kind.entry_size();
     // The entries, and the offset of the next IFD.
     let size = count as usize * entry_size + kind.inline_size();
-    let bytes = source.read(offset + count_size as u64, size)?;
-    let number = |at| {
-        Ok::<_, Error>(match kind {
-            Kind::Classic => u64::from(endian.u32(bytes_at(&bytes, at)?)),
-            Kind::Big => endian.u64(bytes_at(&bytes, at)?),
-        })
-    };
+    let bytes = source.read(offset + kind.count_size() as u64, size)?;
+    let number = |at| kind.number(endian, &bytes, at);
     let mut entries = Vec::with_capacity(count as usize);
     for start in (0..count as usize).map(|index| index * entry_size) {
         let inline_size = kind.inline_size();
@@ -361,8 +369,7 @@ fn parse_ifd(source: &dyn Source, endian: Endian, kind: Kind, offset: u64) -> Re
             value_offset: number(value)?,
         });
     }
-    let next = number(count as usize * entry_size)?;
-    Ok(Ifd { entries, next })
+    Ok(Ifd { entries })
 }
 
 fn field_type_size(field_type: u16) -> Result<usize, Error> {
