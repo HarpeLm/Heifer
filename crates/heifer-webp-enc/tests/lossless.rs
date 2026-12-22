@@ -4,7 +4,7 @@
 //! binary. `cwebp` and `webpinfo` are looked for next to it.
 
 use heifer_webp_enc::vp8l::{encode, encode_alpha};
-use heifer_webp_enc::{Error, SpeedPreset, riff};
+use heifer_webp_enc::{Config, Error, SpeedPreset, riff};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -306,4 +306,81 @@ fn threads_do_not_change_the_output() {
             }
         }
     }
+}
+
+/// A photo with a flat band and hidden pixels, or few colours that come back.
+fn near_pictures(width: u32, height: u32) -> [Vec<u8>; 2] {
+    let mut seed = 5u32;
+    let mut noise = |n: u32| {
+        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+        (seed >> 24) % n
+    };
+    let mut pixels = |photo: bool| {
+        let mut out = Vec::new();
+        for i in 0..width * height {
+            let (x, y) = (i % width, i / width);
+            let v = if photo {
+                (x + y) / 2 + noise(12)
+            } else {
+                x / 9 % 3 * 70 + noise(3)
+            };
+            let [r, g, b] = [v + 30, v, 255 - v].map(|v| v.min(255) as u8);
+            let flat = (20..40).contains(&y);
+            let alpha = if x < 9 { x as u8 * 25 } else { 255 };
+            out.extend(if flat {
+                [90, 80, 70, alpha]
+            } else {
+                [r, g, b, alpha]
+            });
+        }
+        out
+    };
+    [pixels(true), pixels(false)]
+}
+
+#[test]
+fn near_lossless_files_are_smaller_and_near() {
+    let tool = tool("dwebp");
+    let (w, h) = (150, 100);
+    for rgba in near_pictures(w, h) {
+        for speed in [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow] {
+            let config = Config::default().with_lossless(true).with_speed(speed);
+            let exact = heifer_webp_enc::encode(w, h, &rgba, &config).unwrap();
+            assert_eq!(
+                heifer_webp_enc::encode(w, h, &rgba, &config.with_near_lossless(100)).unwrap(),
+                exact
+            );
+            for (level, most) in [(80, 1), (60, 3), (40, 7), (0, 31)] {
+                let config = config.with_near_lossless(level);
+                let file = heifer_webp_enc::encode(w, h, &rgba, &config.with_threads(1)).unwrap();
+                assert!(
+                    file == heifer_webp_enc::encode(w, h, &rgba, &config).unwrap(),
+                    "threads change the file"
+                );
+                let small = level > 40 || file.len() < exact.len() * 3 / 4;
+                assert!(small, "{speed:?} {level}: {}", file.len());
+                let Some(tool) = &tool else { continue };
+                let decoded = dwebp(tool, "near", &file);
+                for (i, (new, old)) in decoded.chunks(4).zip(rgba.chunks(4)).enumerate() {
+                    assert_eq!(new[3], old[3], "alpha");
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    let flat = (21..39).contains(&y) && (10..w - 1).contains(&x);
+                    let most = if flat { 0 } else { most };
+                    let near = new[..3]
+                        .iter()
+                        .zip(old)
+                        .all(|(a, b)| a.abs_diff(*b) <= most);
+                    assert!(
+                        old[3] == 0 || near,
+                        "{speed:?} {level}: {new:?} for {old:?}"
+                    );
+                }
+            }
+        }
+    }
+    let config = Config::default().with_near_lossless(101);
+    assert!(matches!(
+        heifer_webp_enc::encode(1, 1, &[0; 4], &config),
+        Err(Error::InvalidInput(_))
+    ));
 }
