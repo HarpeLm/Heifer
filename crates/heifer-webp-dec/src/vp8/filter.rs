@@ -59,9 +59,9 @@ pub(super) fn macroblock(px: &mut Block, simple: bool, strength: FilterStrength,
     }
     let (outer, inner) = (Edge::outer(strength), Edge::inner(strength));
     if edges.left || edges.inside {
-        let mut lines = load_columns(&px.luma);
+        let mut lines = load_luma_columns(&px.luma);
         filter_luma(&mut lines, simple, outer, inner, edges.left, edges.inside);
-        store_columns(&mut px.luma, &lines);
+        store_luma_columns(&mut px.luma, &lines);
     }
     if edges.top || edges.inside {
         let mut lines = px.luma.map(|row| part(&row, OVERLAP));
@@ -275,63 +275,104 @@ fn part<const N: usize>(row: &[u8], start: usize) -> [u8; N] {
     *row[start..].first_chunk().expect("a constant range")
 }
 
-/// Interleaves the halves of 16 lines: applied 4 times, transposes them.
+/// Transposes two blocks of 8 rows of 8 pixels side by side: `rows[y]` has row `y` of both. In whole
+/// words and without a loop: what the compiler makes of loops over bytes depends on link-time
+/// optimization, and can be twice as slow.
 #[inline(always)]
-fn interleave(v: &[Line; 16]) -> [Line; 16] {
-    let mut out = [[0; 16]; 16];
-    for i in 0..8 {
-        let (a, b) = (&v[i], &v[i + 8]);
-        for j in 0..8 {
-            out[2 * i][2 * j] = a[j];
-            out[2 * i][2 * j + 1] = b[j];
-            out[2 * i + 1][2 * j] = a[8 + j];
-            out[2 * i + 1][2 * j + 1] = b[8 + j];
-        }
+fn transpose(rows: [[u64; 2]; 8]) -> [[u64; 2]; 8] {
+    /// Exchanges the high parts of `a` with the low parts of `b`.
+    #[inline(always)]
+    fn exchange(a: [u64; 2], b: [u64; 2], bits: u32, low: u64) -> ([u64; 2], [u64; 2]) {
+        let first = |i: usize| a[i] & low | (b[i] & low) << bits;
+        let second = |i: usize| a[i] >> bits & low | b[i] & !low;
+        ([first(0), first(1)], [second(0), second(1)])
     }
-    out
+    let [a, b, c, d, e, f, g, h] = rows;
+    let wide = |a, b| exchange(a, b, 32, 0x0000_0000_FFFF_FFFF);
+    let ((a, e), (b, f), (c, g), (d, h)) = (wide(a, e), wide(b, f), wide(c, g), wide(d, h));
+    let pairs = |a, b| exchange(a, b, 16, 0x0000_FFFF_0000_FFFF);
+    let ((a, c), (b, d), (e, g), (f, h)) = (pairs(a, c), pairs(b, d), pairs(e, g), pairs(f, h));
+    let bytes = |a, b| exchange(a, b, 8, 0x00FF_00FF_00FF_00FF);
+    let ((a, b), (c, d), (e, f), (g, h)) = (bytes(a, b), bytes(c, d), bytes(e, f), bytes(g, h));
+    [a, b, c, d, e, f, g, h]
+}
+
+/// `std::array::from_fn` for 8 values, always unrolled.
+#[inline(always)]
+fn eight<T>(f: impl Fn(usize) -> T) -> [T; 8] {
+    [f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7)]
+}
+
+/// A line from its two halves, and back.
+#[inline(always)]
+fn line([low, high]: [u64; 2]) -> Line {
+    (u128::from(low) | u128::from(high) << 64).to_le_bytes()
 }
 
 #[inline(always)]
-fn transpose(v: &[Line; 16]) -> [Line; 16] {
-    interleave(&interleave(&interleave(&interleave(v))))
+fn halves(line: &Line) -> [u64; 2] {
+    [0, 8].map(|start| u64::from_le_bytes(part(line, start)))
+}
+
+/// 8 columns, from column `x`, of the last 8 rows of two blocks, as lines.
+#[inline(always)]
+fn load_columns(rows: impl Fn(usize) -> [u64; 2]) -> [Line; 8] {
+    let c = transpose(eight(rows));
+    eight(|x| line(c[x]))
+}
+
+#[inline(always)]
+fn word(row: &[u8], x: usize) -> u64 {
+    u64::from_le_bytes(part(row, x))
 }
 
 /// The 20 columns of the last 16 rows, as lines.
 #[inline(always)]
-fn load_columns(px: &[[u8; 20]; 20]) -> [Line; 20] {
-    let first = transpose(&std::array::from_fn(|y| part(&px[OVERLAP + y], 0)));
-    let last = transpose(&std::array::from_fn(|y| part(&px[OVERLAP + y], 4)));
-    std::array::from_fn(|x| if x < 16 { first[x] } else { last[x - 4] })
+fn load_luma_columns(px: &[[u8; 20]; 20]) -> [Line; 20] {
+    let [a0, a1, a2, a3, b0, b1, b2, b3] =
+        load_columns(|y| [word(&px[OVERLAP + y], 0), word(&px[OVERLAP + 8 + y], 0)]);
+    let [c0, c1, c2, c3, d0, d1, d2, d3] =
+        load_columns(|y| [word(&px[OVERLAP + y], 8), word(&px[OVERLAP + 8 + y], 8)]);
+    let [.., e0, e1, e2, e3] =
+        load_columns(|y| [word(&px[OVERLAP + y], 12), word(&px[OVERLAP + 8 + y], 12)]);
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, e0, e1, e2, e3,
+    ]
 }
 
 #[inline(always)]
-fn store_columns(px: &mut [[u8; 20]; 20], lines: &[Line; 20]) {
-    let first = transpose(&std::array::from_fn(|x| lines[x]));
-    let last = transpose(&std::array::from_fn(|x| lines[4 + x]));
-    for (y, row) in px[OVERLAP..].iter_mut().enumerate() {
-        row[..16].copy_from_slice(&first[y]);
-        row[16..].copy_from_slice(&last[y][12..]);
+fn store_luma_columns(px: &mut [[u8; 20]; 20], lines: &[Line; 20]) {
+    let first = transpose(eight(|x| halves(&lines[x])));
+    let second = transpose(eight(|x| halves(&lines[8 + x])));
+    let last = transpose(eight(|x| halves(&lines[12 + x])));
+    for y in 0..8 {
+        for bottom in 0..2 {
+            let row = &mut px[OVERLAP + 8 * bottom + y];
+            row[..8].copy_from_slice(&first[y][bottom].to_le_bytes());
+            row[8..16].copy_from_slice(&second[y][bottom].to_le_bytes());
+            row[16..].copy_from_slice(&last[y][bottom].to_le_bytes()[4..]);
+        }
     }
 }
 
 /// The 12 columns of the last 8 rows of U, then of V, as lines.
 #[inline(always)]
 fn load_chroma_columns([u, v]: &[[[u8; 12]; 12]; 2]) -> [Line; 12] {
-    let lines = transpose(&std::array::from_fn(|y| {
-        let row = if y < 8 { &u[4 + y] } else { &v[y - 4] };
-        let mut line = [0; 16];
-        line[..12].copy_from_slice(row);
-        line
-    }));
-    std::array::from_fn(|x| lines[x])
+    let [a0, a1, a2, a3, b0, b1, b2, b3] =
+        load_columns(|y| [word(&u[OVERLAP + y], 0), word(&v[OVERLAP + y], 0)]);
+    let [.., c0, c1, c2, c3] =
+        load_columns(|y| [word(&u[OVERLAP + y], 4), word(&v[OVERLAP + y], 4)]);
+    [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3]
 }
 
 #[inline(always)]
-fn store_chroma_columns([u, v]: &mut [[[u8; 12]; 12]; 2], lines: &[Line; 12]) {
-    let mut columns = [[0; 16]; 16];
-    columns[..12].copy_from_slice(lines);
-    let rows = transpose(&columns);
-    for (row, from) in u[OVERLAP..].iter_mut().chain(&mut v[OVERLAP..]).zip(&rows) {
-        *row = part(from, 0);
+fn store_chroma_columns(px: &mut [[[u8; 12]; 12]; 2], lines: &[Line; 12]) {
+    let first = transpose(eight(|x| halves(&lines[x])));
+    let last = transpose(eight(|x| halves(&lines[4 + x])));
+    for (plane, px) in px.iter_mut().enumerate() {
+        for y in 0..8 {
+            px[OVERLAP + y][..8].copy_from_slice(&first[y][plane].to_le_bytes());
+            px[OVERLAP + y][8..].copy_from_slice(&last[y][plane].to_le_bytes()[4..]);
+        }
     }
 }
