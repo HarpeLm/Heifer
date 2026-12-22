@@ -1,7 +1,7 @@
 //! Baseline JPEG encoder for strips and tiles (compression 7): gray, or YCbCr with one chroma
 //! sample for 2x2 pixels. The tables are apart, in the `JPEGTables` tag.
 
-use crate::jpeg::ZIGZAG;
+use crate::jpeg::{Square, ZIGZAG, transpose, transpose_bytes};
 
 /// The tables of the JPEG standard for quality 50, row by row (T.81 annex K.1).
 #[rustfmt::skip]
@@ -105,9 +105,23 @@ pub(crate) struct Encoder {
 /// Buffers of a thread.
 #[derive(Default)]
 pub(crate) struct Scratch {
-    /// A row of blocks of luma and chroma, before and after the chroma is made smaller.
-    planes: [Vec<u8>; 3],
-    small: [Vec<u8>; 2],
+    /// A row of blocks of luma, and the chroma for it.
+    luma: Vec<u8>,
+    chroma: [Vec<u8>; 2],
+    blocks: Vec<Block>,
+}
+
+/// Blocks computed before they are coded. The branches of the coding are hard to predict: this way
+/// they do not wait for the computation, nor does the one of the next blocks wait for them.
+const BATCH: usize = 64;
+
+/// The quantized coefficients of a block, of which the first one is less that of the last block.
+struct Block {
+    values: [i16; 64],
+    /// The other ones that are not 0, in zigzag order.
+    present: u64,
+    /// 0 for luma and 1 for chroma.
+    kind: usize,
 }
 
 impl Encoder {
@@ -199,79 +213,80 @@ impl Encoder {
             count: 0,
         };
         let mut last = [0; 3];
-        for plane in &mut scratch.planes[..self.channels] {
-            plane.resize(stride * unit, 0);
+        scratch.luma.resize(stride * unit, 0);
+        for plane in &mut scratch.chroma {
+            plane.resize(if colour { stride / 2 * 8 } else { 0 }, 0);
         }
         for band in pixels.chunks(width * self.channels * unit) {
             let rows = band.len() / (width * self.channels);
-            for (y, row) in band.chunks_exact(width * self.channels).enumerate() {
-                let line = y * stride..(y + 1) * stride;
-                if colour {
-                    let [luma, blue, red] = &mut scratch.planes;
-                    let mut lines = [luma, blue, red].map(|plane| &mut plane[line.clone()]);
-                    to_ycbcr(row, &mut lines);
-                    for line in lines {
-                        let edge = line[width - 1];
-                        line[width..].fill(edge);
-                    }
-                } else {
-                    let line = &mut scratch.planes[0][line];
+            if colour {
+                let [blue, red] = &mut scratch.chroma;
+                let lines = scratch.luma.chunks_exact_mut(2 * stride);
+                let lines = lines.zip(blue.chunks_exact_mut(stride / 2));
+                let lines = lines.zip(red.chunks_exact_mut(stride / 2));
+                for (pair, ((luma, blue), red)) in band.chunks(2 * width * 3).zip(lines) {
+                    let (above, below) = pair.split_at(width * 3);
+                    let below = if below.is_empty() { above } else { below };
+                    let (luma, luma_below) = luma.split_at_mut(stride);
+                    to_ycbcr([above, below], [luma, luma_below], [blue, red]);
+                }
+            } else {
+                for (line, row) in scratch
+                    .luma
+                    .chunks_exact_mut(stride)
+                    .zip(band.chunks(width))
+                {
                     line[..width].copy_from_slice(row);
                     line[width..].fill(row[width - 1]);
                 }
             }
             // The last row again and again, below the image.
-            for plane in &mut scratch.planes[..self.channels] {
-                for y in rows..unit {
-                    plane.copy_within((rows - 1) * stride..rows * stride, y * stride);
-                }
+            repeat_last(&mut scratch.luma, stride, rows);
+            for plane in &mut scratch.chroma {
+                repeat_last(plane, stride / 2, rows.div_ceil(2));
             }
 
             if !colour {
                 for x in (0..stride).step_by(8) {
-                    self.block(&scratch.planes[0], stride, x, 0, &mut last[0], &mut bits);
+                    let block = self.block(&scratch.luma, stride, x, 0, &mut last[0]);
+                    scratch.blocks.push(block);
+                    if scratch.blocks.len() >= BATCH {
+                        self.write(&mut scratch.blocks, &mut bits);
+                    }
                 }
                 continue;
-            }
-            let half = stride / 2;
-            for (small, plane) in scratch.small.iter_mut().zip(&scratch.planes[1..]) {
-                small.resize(half * 8, 0);
-                let pairs = plane.chunks_exact(2 * stride).take(rows.div_ceil(2));
-                for (out, rows) in small.chunks_exact_mut(half).zip(pairs) {
-                    halve(rows.split_at(stride), out);
-                }
-                for y in rows.div_ceil(2)..8 {
-                    small.copy_within((y - 1) * half..y * half, y * half);
-                }
             }
             for x in (0..stride).step_by(16) {
                 for (x, y) in [(x, 0), (x + 8, 0), (x, 8), (x + 8, 8)] {
                     if x >= width || y >= rows {
                         // Outside the image: a flat block, which costs a few bits.
-                        bits.number(&self.codes[0], 0, 0);
-                        bits.symbol(self.codes[1][0]);
+                        scratch.blocks.push(Block {
+                            values: [0; 64],
+                            present: 0,
+                            kind: 0,
+                        });
                         continue;
                     }
                     let start = y * stride + x;
-                    self.block(
-                        &scratch.planes[0],
-                        stride,
-                        start,
-                        0,
-                        &mut last[0],
-                        &mut bits,
-                    );
+                    let block = self.block(&scratch.luma, stride, start, 0, &mut last[0]);
+                    scratch.blocks.push(block);
                 }
-                for (small, last) in scratch.small.iter().zip(&mut last[1..]) {
-                    self.block(small, half, x / 2, 1, last, &mut bits);
+                for (plane, last) in scratch.chroma.iter().zip(&mut last[1..]) {
+                    let block = self.block(plane, stride / 2, x / 2, 1, last);
+                    scratch.blocks.push(block);
+                }
+                if scratch.blocks.len() >= BATCH {
+                    self.write(&mut scratch.blocks, &mut bits);
                 }
             }
         }
+        self.write(&mut scratch.blocks, &mut bits);
         bits.finish();
         out.extend([0xFF, 0xD9]);
     }
 
-    /// Codes the block of 8x8 samples at `start`. `kind` is 0 for luma and 1 for chroma.
+    /// Computes the block of 8x8 samples at `start`. `last` is the first coefficient of the block
+    /// before it.
     #[inline(always)]
     fn block(
         &self,
@@ -279,21 +294,17 @@ impl Encoder {
         stride: usize,
         start: usize,
         kind: usize,
-        last: &mut i32,
-        bits: &mut Bits<'_>,
-    ) {
-        let mut samples = [[0i16; 8]; 8];
-        for (samples, source) in samples.iter_mut().zip(plane[start..].chunks(stride)) {
-            for (sample, &value) in samples.iter_mut().zip(&source[..8]) {
-                *sample = i16::from(value) - 128;
-            }
+        last: &mut i16,
+    ) -> Block {
+        let mut samples = [0; 8];
+        for (row, source) in samples.iter_mut().zip(plane[start..].chunks(stride)) {
+            *row = u64::from_le_bytes(*source.first_chunk().expect("a whole block"));
         }
-        let coefficients = transform(&samples);
-        let values = quantize(&coefficients, &self.divisors[kind]);
-
-        let (dc, ac) = (&self.codes[2 * kind], &self.codes[2 * kind + 1]);
-        let first = i32::from(values[0]);
-        bits.number(dc, 0, first - *last);
+        let coefficients = transform(samples);
+        let mut values = quantize(&coefficients, &self.divisors[kind]);
+        let first = values[0];
+        // 8-bit samples give at most 12 bits.
+        values[0] = first - *last;
         *last = first;
 
         // A bit for each coefficient that is not 0, then the same in zigzag order.
@@ -308,29 +319,42 @@ impl Encoder {
         }
         natural &= !1;
         let mut present = 0u64;
-        while natural != 0 {
-            present |= 1 << ZIGZAG_PLACE[natural.trailing_zeros() as usize & 63];
-            natural &= natural - 1;
+        for half in 0..16 {
+            present |= ZIGZAG_BITS[half][(natural >> (4 * half)) as usize & 15];
         }
-        let mut done = 0;
-        while present != 0 {
-            let at = present.trailing_zeros() as usize;
-            let mut zeros = at - done - 1;
-            while zeros >= 16 {
-                bits.symbol(ac[0xF0]);
-                zeros -= 16;
+        Block {
+            values,
+            present,
+            kind,
+        }
+    }
+
+    /// Codes blocks, and removes them.
+    fn write(&self, blocks: &mut Vec<Block>, bits: &mut Bits<'_>) {
+        for block in &*blocks {
+            let values = &block.values;
+            let codes = &self.codes[2 * block.kind..][..2];
+            let (dc, ac) = (&codes[0], &codes[1]);
+            bits.number(dc, 0, values[0].into());
+            let mut present = block.present;
+            let mut done = 0;
+            while present != 0 {
+                let at = present.trailing_zeros() as usize;
+                let mut zeros = at - done - 1;
+                while zeros >= 16 {
+                    bits.symbol(ac[0xF0]);
+                    zeros -= 16;
+                }
+                let value = values[usize::from(ZIGZAG[at & 63] & 63)];
+                bits.number(ac, zeros << 4, value.into());
+                done = at;
+                present &= present - 1;
             }
-            bits.number(
-                ac,
-                zeros << 4,
-                values[usize::from(ZIGZAG[at & 63] & 63)].into(),
-            );
-            done = at;
-            present &= present - 1;
+            if done < 63 {
+                bits.symbol(ac[0]);
+            }
         }
-        if done < 63 {
-            bits.symbol(ac[0]);
-        }
+        blocks.clear();
     }
 }
 
@@ -394,67 +418,108 @@ impl Bits<'_> {
     }
 }
 
-/// Converts a row of RGB pixels, in fractions of 65536 like libjpeg.
-fn to_ycbcr(row: &[u8], [luma, blue, red]: &mut [&mut [u8]; 3]) {
-    const HALF: i32 = 32768;
-    const MIDDLE: i32 = (128 << 16) + HALF - 1;
-    let (pixels, rest) = row.as_chunks::<48>();
-    let whole = pixels.len() * 16;
-    let out = luma.as_chunks_mut::<16>().0.iter_mut();
-    let out = out.zip(blue.as_chunks_mut::<16>().0);
-    let out = out.zip(red.as_chunks_mut::<16>().0);
-    let convert = |r: u8, g: u8, b: u8| {
-        let [r, g, b] = [i32::from(r), i32::from(g), i32::from(b)];
-        [
-            ((19595 * r + 38470 * g + 7471 * b + HALF) >> 16) as u8,
-            ((-11059 * r - 21709 * g + 32768 * b + MIDDLE) >> 16) as u8,
-            ((32768 * r - 27439 * g - 5329 * b + MIDDLE) >> 16) as u8,
-        ]
-    };
-    for (((y, cb), cr), pixels) in out.zip(pixels) {
-        for i in 0..16 {
-            [y[i], cb[i], cr[i]] = convert(pixels[3 * i], pixels[3 * i + 1], pixels[3 * i + 2]);
+/// Copies row `rows - 1` to the ones after it.
+fn repeat_last(plane: &mut [u8], stride: usize, rows: usize) {
+    for start in (rows * stride..plane.len()).step_by(stride) {
+        plane.copy_within((rows - 1) * stride..rows * stride, start);
+    }
+}
+
+/// Converts two rows of RGB pixels to two of luma and one of each chroma, which is that of the
+/// average of 2x2 pixels. The right edge repeats up to the end of the rows.
+fn to_ycbcr(rows: [&[u8]; 2], luma: [&mut [u8]; 2], chroma: [&mut [u8]; 2]) {
+    let (above, rest) = rows[0].as_chunks::<96>();
+    let below = rows[1].as_chunks::<96>().0;
+    let whole = 32 * above.len();
+    let [first, second] = luma;
+    let [blue, red] = chroma;
+    {
+        let out = first.as_chunks_mut::<32>().0.iter_mut();
+        let out = out.zip(second.as_chunks_mut::<32>().0);
+        let out = out.zip(blue.as_chunks_mut::<16>().0);
+        let out = out.zip(red.as_chunks_mut::<16>().0);
+        for ((((first, second), blue), red), (above, below)) in out.zip(above.iter().zip(below)) {
+            convert(above, below, [first, second], [blue, red]);
         }
     }
-    for (i, &[r, g, b]) in (whole..).zip(rest.as_chunks::<3>().0) {
-        [luma[i], blue[i], red[i]] = convert(r, g, b);
+    if first.len() > whole {
+        let mut pixels = [[0; 96]; 2];
+        for (pixels, row) in pixels.iter_mut().zip(rows) {
+            let edge = &row[row.len() - 3..];
+            pixels[..rest.len()].copy_from_slice(&row[3 * whole..]);
+            for pixel in pixels[rest.len()..].chunks_exact_mut(3) {
+                pixel.copy_from_slice(edge);
+            }
+        }
+        let (mut luma, mut chroma) = ([[0; 32]; 2], [[0; 16]; 2]);
+        let ([a, b], [c, d]) = (&mut luma, &mut chroma);
+        convert(&pixels[0], &pixels[1], [a, b], [c, d]);
+        let left = first.len() - whole;
+        first[whole..].copy_from_slice(&luma[0][..left]);
+        second[whole..].copy_from_slice(&luma[1][..left]);
+        blue[whole / 2..].copy_from_slice(&chroma[0][..left / 2]);
+        red[whole / 2..].copy_from_slice(&chroma[1][..left / 2]);
     }
 }
 
-/// Averages 2x2 samples. Like libjpeg, halves are rounded down then up in turns.
-fn halve((above, below): (&[u8], &[u8]), out: &mut [u8]) {
-    let above = above.as_chunks::<4>().0.iter();
-    let below = below.as_chunks::<4>().0;
-    let out = out.as_chunks_mut::<2>().0;
-    for (out, (above, below)) in out.iter_mut().zip(above.zip(below)) {
-        let sum = |at: usize| {
-            u16::from(above[at])
-                + u16::from(above[at + 1])
-                + u16::from(below[at])
-                + u16::from(below[at + 1])
-        };
-        *out = [((sum(0) + 1) >> 2) as u8, ((sum(2) + 2) >> 2) as u8];
+/// Converts two rows of 32 pixels, in fractions of 65536 like libjpeg.
+#[inline(always)]
+fn convert(
+    above: &[u8; 96],
+    below: &[u8; 96],
+    [first, second]: [&mut [u8; 32]; 2],
+    [blue, red]: [&mut [u8; 16]; 2],
+) {
+    let sum = |x: [u16; 3], factors: [u16; 3], rest: u32| {
+        let product = |i: usize| u32::from(x[i]) * u32::from(factors[i]);
+        product(0) + product(1) + product(2) + rest
+    };
+    let luma = |pixels: &[u8; 96], i: usize| {
+        let pixel = [0, 1, 2].map(|channel| u16::from(pixels[3 * i + channel]));
+        (sum(pixel, [19595, 38470, 7471], 32768) >> 16) as u8
+    };
+    let mut pairs = [[0; 32]; 3];
+    for i in 0..32 {
+        first[i] = luma(above, i);
+        second[i] = luma(below, i);
+        for (channel, pairs) in pairs.iter_mut().enumerate() {
+            pairs[i] = u16::from(above[3 * i + channel]) + u16::from(below[3 * i + channel]);
+        }
+    }
+    for i in 0..16 {
+        let [r, g, b] = [0, 1, 2].map(|channel| pairs[channel][2 * i] + pairs[channel][2 * i + 1]);
+        // `-c * x` is `c * (1020 - x) - 1020 * c`: without a sign, 16 bits of each factor are
+        // enough.
+        blue[i] = (sum([1020 - r, 1020 - g, b], [11059, 21709, 32768], 0x3FFFF) >> 18) as u8;
+        red[i] = (sum([r, 1020 - g, 1020 - b], [32768, 27439, 5329], 0x3FFFF) >> 18) as u8;
     }
 }
 
-/// The place in zigzag order of each coefficient.
-const ZIGZAG_PLACE: [u8; 64] = {
-    let mut places = [0; 64];
+/// For each half row of coefficients and set of them, their bits in zigzag order.
+const ZIGZAG_BITS: [[u64; 16]; 16] = {
+    let mut bits = [[0; 16]; 16];
     let mut at = 0;
     while at < 64 {
-        places[ZIGZAG[at] as usize] = at as u8;
+        let place = ZIGZAG[at] as usize;
+        let mut set = 0;
+        while set < 16 {
+            if set >> (place % 4) & 1 != 0 {
+                bits[place / 4][set] |= 1 << at;
+            }
+            set += 1;
+        }
         at += 1;
     }
-    places
+    bits
 };
 
 /// Divides the coefficients, rounded to the nearest.
 #[inline(always)]
-fn quantize(coefficients: &[[i16; 8]; 8], divisors: &Divisors) -> [i16; 64] {
+fn quantize(coefficients: &Square, divisors: &Divisors) -> [i16; 64] {
     let mut out = [0; 64];
     let values = coefficients.as_flattened();
     for at in 0..64 {
-        let value = values[at];
+        let value = i16::from_le_bytes(values[at]);
         let sum = value.unsigned_abs() + divisors.half[at];
         let product = u32::from(sum) * u32::from(divisors.inverse[at]);
         let quotient = ((product >> 16) as u16 >> (divisors.shift[at] & 15)) as i16;
@@ -465,37 +530,30 @@ fn quantize(coefficients: &[[i16; 8]; 8], divisors: &Divisors) -> [i16; 64] {
 
 /// The discrete cosine transform times 8, with the exact values of libjpeg's accurate one.
 #[inline(always)]
-fn transform(samples: &[[i16; 8]; 8]) -> [[i16; 8]; 8] {
+fn transform(rows: [u64; 8]) -> Square {
     // Along the rows, then the columns.
-    let rows = butterfly::<false>(&transpose(samples));
-    butterfly::<true>(&transpose(&rows))
-}
-
-#[inline(always)]
-fn transpose(block: &[[i16; 8]; 8]) -> [[i16; 8]; 8] {
-    let mut out = [[0; 8]; 8];
-    for (row, values) in block.iter().enumerate() {
-        for (column, &value) in values.iter().enumerate() {
-            out[column][row] = value;
+    let mut samples = [[[0; 2]; 8]; 8];
+    for (samples, column) in samples.iter_mut().zip(transpose_bytes(rows)) {
+        for (sample, value) in samples.iter_mut().zip(column.to_le_bytes()) {
+            *sample = (i16::from(value) - 128).to_le_bytes();
         }
     }
-    out
+    let mut turned = samples;
+    transpose::<8>(&butterfly::<false>(&samples), &mut turned);
+    butterfly::<true>(&turned)
 }
 
 /// One pass over 8 columns at once. The first one keeps two more bits.
 #[inline(always)]
-fn butterfly<const LAST: bool>(input: &[[i16; 8]; 8]) -> [[i16; 8]; 8] {
+fn butterfly<const LAST: bool>(input: &Square) -> Square {
     let shift = if LAST { 15 } else { 11 };
-    let mut out = [[0; 8]; 8];
+    let mut out = [[[0; 2]; 8]; 8];
     for i in 0..8 {
-        let value = |row: usize| i32::from(input[row][i]);
-        let descale = |value: i32| ((value + (1 << (shift - 1))) >> shift) as i16;
+        let value = |row: usize| i32::from(i16::from_le_bytes(input[row][i]));
+        let descale = |value: i32| (((value + (1 << (shift - 1))) >> shift) as i16).to_le_bytes();
         let whole = |value: i32| {
-            if LAST {
-                ((value + 2) >> 2) as i16
-            } else {
-                (value << 2) as i16
-            }
+            let whole = if LAST { (value + 2) >> 2 } else { value << 2 };
+            (whole as i16).to_le_bytes()
         };
         let (s07, d07) = (value(0) + value(7), value(0) - value(7));
         let (s16, d16) = (value(1) + value(6), value(1) - value(6));
