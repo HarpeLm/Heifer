@@ -44,6 +44,8 @@ Options:
       --lossless              same as --format lossless
       --speed <preset>        HEIC/AVIF/WebP speed preset: fast, medium (default), thorough or slow
       --sharp-yuv             sharper edges between vivid colours in WebP with -q
+      --near-lossless <0-100> smaller lossless WebP images: 100 is exact, and each 20 less about
+                              doubles the differences allowed
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
       --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
       --fps <n>               frame rate for sequences from still images (default: 25)
@@ -113,6 +115,7 @@ struct Args {
     format: Option<EncodeFormat>,
     speed: Option<EncodeSpeed>,
     sharp_yuv: bool,
+    near_lossless: Option<u8>,
     keyframe_interval: Option<usize>,
     b_frames: Option<usize>,
     fps: Option<f64>,
@@ -262,6 +265,12 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             "--lossless" => set_format(&mut args, EncodeFormat::Lossless)?,
             "--speed" => args.speed = Some(parse_speed(&value(&arg)?)?),
             "--sharp-yuv" => args.sharp_yuv = true,
+            "--near-lossless" => {
+                let level = value(&arg)?;
+                args.near_lossless = Some(level.parse::<u8>().ok().filter(|&l| l <= 100).ok_or(
+                    format!("the near-lossless level must be 0 to 100, not `{level}`"),
+                )?);
+            }
             "--keyframe-interval" => {
                 let raw_val = value(&arg)?;
                 args.keyframe_interval = Some(
@@ -678,7 +687,8 @@ fn encode_options(args: &Args, output: &Path, quality: u8) -> EncodeOptions {
         .with_quality(quality)
         .with_codec(codec)
         .with_format(args.format.unwrap_or(format))
-        .with_sharp_yuv(args.sharp_yuv);
+        .with_sharp_yuv(args.sharp_yuv)
+        .with_near_lossless(args.near_lossless.unwrap_or(100));
     if let Some(speed) = args.speed {
         options = options.with_speed(speed);
     }
@@ -737,6 +747,9 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         return Err("auxiliary options (--aux, --depth, --gain-map) do not apply to .heics".into());
     }
     check_webp_only(args, output)?;
+    if args.near_lossless.is_some() {
+        return Err("--near-lossless does not apply to animations, which stay exact".into());
+    }
     if args.max_size.is_some() {
         if is_webp(output) {
             return Err(MAX_SIZE_OUTPUTS.into());
@@ -1107,6 +1120,9 @@ fn check_webp_only(args: &Args, output: &Path) -> Result<(), String> {
     let lossless = encode_options(args, output, 0).format == EncodeFormat::Lossless;
     if args.sharp_yuv && (!is_webp(output) || lossless) {
         return Err("--sharp-yuv only applies to lossy WebP output: a .webp with -q".into());
+    }
+    if args.near_lossless.is_some() && (!is_webp(output) || !lossless) {
+        return Err("--near-lossless only applies to lossless WebP output".into());
     }
     Ok(())
 }
