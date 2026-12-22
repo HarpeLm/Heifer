@@ -63,14 +63,8 @@ pub(crate) fn encode_pixels(
     let translucent = px.iter().any(|p| p >> 24 != 0xff);
     w.put(u32::from(translucent), 1);
     w.put(0, 3);
-    encode_stream(
-        &mut w,
-        px,
-        width as usize,
-        speed,
-        exact,
-        threads::effective(threads),
-    );
+    let threads = threads::effective(threads);
+    w.append(&encode_stream(px, width as usize, speed, exact, threads));
     Ok(w.finish())
 }
 
@@ -86,7 +80,13 @@ pub fn encode_alpha(
     check_alpha(width, height, alpha)?;
     let threads = threads::effective(threads);
     let mut w = BitWriter::default();
-    encode_stream(&mut w, green(alpha), width as usize, speed, true, threads);
+    w.append(&encode_stream(
+        green(alpha),
+        width as usize,
+        speed,
+        true,
+        threads,
+    ));
     Ok(w.finish())
 }
 
@@ -263,6 +263,18 @@ impl Settings {
         self.coding.diagonals = mode == GRADIENT;
     }
 
+    /// For [`SMOOTH`] images.
+    fn suit_smooth(&mut self, family: Family, speed: SpeedPreset) {
+        if !family.predictor {
+            return;
+        }
+        // The residuals of ramps repeat, but not all from the same place.
+        self.coding.search.long_depth = 32;
+        if speed != SpeedPreset::Fast || !family.subtract_green {
+            self.cross_bits = Some(cross_bits(speed));
+        }
+    }
+
     /// Several parses, with small tiles.
     fn thorough(family: Family, pixels: usize) -> Self {
         let medium = Self::medium(family, pixels);
@@ -323,15 +335,14 @@ impl Settings {
     }
 }
 
-/// Writes the transforms and the image.
+/// The transforms and the image.
 fn encode_stream(
-    w: &mut BitWriter,
     px: Vec<u32>,
     width: usize,
     speed: SpeedPreset,
     exact: bool,
     workers: usize,
-) {
+) -> BitWriter {
     let colours = transform::palette(&px);
     let colours = colours.as_deref();
     let encode = |px, family, settings: &Settings, workers| {
@@ -343,11 +354,34 @@ fn encode_stream(
         SpeedPreset::Slow | SpeedPreset::Thorough => Cow::Borrowed(&px[..]),
         SpeedPreset::Fast | SpeedPreset::Medium => ranked_rows(&px, width),
     };
-    let families = rank_families(&judged, width, colours);
-    let best = families[0];
-    let density = best.cost / judged.len() as f32;
+    let mut families = rank_families(&judged, width, colours);
+    let density = families[0].cost / judged.len() as f32;
     drop(judged);
+    if speed != SpeedPreset::Slow && density < GRAPHIC && px.len() > SMALL {
+        let smooth = density < SMOOTH;
+        let sample = ranked_rows(&px, width);
+        let quick = |family, settings: &Settings| {
+            let settings = Settings { exact, ..*settings };
+            encode_with((&sample[..]).into(), width, colours, family, &settings, 1)
+        };
+        refine(&mut families, speed, smooth, sample.len(), quick, workers);
+    }
+    let best = families[0];
     let simple = density < SIMPLE;
+    // Where little is left to code, looking harder does not always end better.
+    let faster = match speed {
+        SpeedPreset::Slow if density < SMOOTH => Some(SpeedPreset::Thorough),
+        SpeedPreset::Thorough if density < SMOOTH => Some(SpeedPreset::Medium),
+        _ => None,
+    };
+    let faster = faster.map(|speed| encode_stream(px.clone(), width, speed, exact, workers));
+    let or_faster = |mut results: Vec<BitWriter>| {
+        results.extend(faster);
+        results
+            .into_iter()
+            .min_by_key(BitWriter::bits)
+            .unwrap_or_default()
+    };
     let settings = match speed {
         SpeedPreset::Fast if best.family.palette || px.len() <= SMALL || density < GRAPHIC => {
             Some(Settings::fast_graphic as fn(Family, usize) -> Settings)
@@ -381,9 +415,8 @@ fn encode_stream(
                 // Several pixels in one: the same area takes smaller tiles.
                 settings.group_tiles((2, 2));
             }
-            if family.predictor && density < SMOOTH {
-                // The residuals of ramps repeat, but not all from the same place.
-                settings.coding.search.long_depth = 32;
+            if density < SMOOTH {
+                settings.suit_smooth(family, speed);
             }
             if SINGLE_MODES.contains(&mode) {
                 settings.keep_one_mode(mode);
@@ -392,8 +425,12 @@ fn encode_stream(
         };
         if trials.len() == 1 {
             // Without a copy of the pixels.
-            w.append(&encode(px.into(), best.family, &settings(best), workers));
-            return;
+            return or_faster(vec![encode(
+                px.into(),
+                best.family,
+                &settings(best),
+                workers,
+            )]);
         }
         let result = smallest(trials.len(), together, |i| {
             let settings = settings(trials[i]);
@@ -404,69 +441,71 @@ fn encode_stream(
                 workers.div_ceil(together),
             )
         });
-        if let Some((_, smallest)) = result {
-            w.append(&smallest);
-        }
-        return;
+        return or_faster(result.into_iter().map(|r| r.1).collect());
     }
-    // Try the promising transforms quickly, then work on the best.
+    // Try the promising transforms quickly, then work on the best, with and without a predictor when
+    // these are close.
     let mut trials = Vec::new();
     for &Candidate { cost, family, mode } in &families {
         if !trials.is_empty() && cost > best.cost * RATIO {
             break;
         }
         let mut settings = Settings::medium(family, px.len());
+        if density < SMOOTH {
+            settings.suit_smooth(family, speed);
+        }
         if SINGLE_MODES.contains(&mode) {
             settings.keep_one_mode(mode);
             for subtract_green in [false, true] {
-                trials.push((
-                    Family {
-                        subtract_green,
-                        ..family
-                    },
-                    settings,
-                ));
+                let family = Family {
+                    subtract_green,
+                    ..family
+                };
+                trials.push((family, mode, settings));
             }
             continue;
         }
         if !family.predictor {
-            trials.push((family, settings));
+            trials.push((family, mode, settings));
             continue;
         }
         for predictor_bits in 2..=5 {
             settings.predictor_bits = predictor_bits;
-            trials.push((family, settings));
+            trials.push((family, mode, settings));
         }
     }
     let together = together(workers, px.len());
-    let result = smallest(trials.len(), together, |i| {
-        encode(
-            (&px).into(),
-            trials[i].0,
-            &trials[i].1,
-            workers.div_ceil(together),
-        )
-    });
-    let Some((i, quick)) = result else {
-        return;
+    let best_of = |predictor: bool| {
+        let kind: Vec<_> = trials
+            .iter()
+            .filter(|t| t.0.predictor == predictor)
+            .collect();
+        let (i, quick) = smallest(kind.len(), together, |i| {
+            let (family, _, settings) = kind[i];
+            encode((&px).into(), *family, settings, workers.div_ceil(together))
+        })?;
+        Some((kind[i], quick))
     };
-    let (family, settings) = trials[i];
-    let slow = encode(
-        (&px).into(),
-        family,
-        &Settings {
-            cross_bits: settings.cross_bits,
-            modes: settings.modes,
-            rounds: if settings.modes.len() == 1 { 1 } else { 3 },
-            ..Settings::slow(family, settings.predictor_bits)
-        },
-        workers,
-    );
-    w.append(if slow.bits() < quick.bits() {
-        &slow
-    } else {
-        &quick
+    let mut quick: Vec<_> = [false, true].into_iter().filter_map(best_of).collect();
+    quick.sort_by_key(|q| q.1.bits());
+    if let [best, other] = &quick[..]
+        && other.1.bits() > best.1.bits() / 50 * 51
+    {
+        quick.pop();
+    }
+    let slow = smallest(quick.len(), 1, |i| {
+        let &(family, mode, settings) = quick[i].0;
+        let mut settings = Settings::slow(family, settings.predictor_bits);
+        if density < SMOOTH {
+            settings.suit_smooth(family, speed);
+        }
+        if SINGLE_MODES.contains(&mode) {
+            settings.keep_one_mode(mode);
+        }
+        encode((&px).into(), family, &settings, workers)
     });
+    let quick = quick.into_iter().map(|q| q.1);
+    or_faster(quick.chain(slow.map(|s| s.1)).collect())
 }
 
 /// The smallest of `count` results, the first of equals, and its number. Keeps no other.
@@ -536,6 +575,13 @@ struct Candidate {
     mode: u8,
 }
 
+impl Candidate {
+    /// A mode in each tile gains more over `GRADIENT` than it does over `SELECT`.
+    fn rank(&self) -> f32 {
+        self.cost * if self.mode == GRADIENT { 1.5 } else { 1.0 }
+    }
+}
+
 /// Transforms that may suit an image, the best first.
 fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candidate> {
     // Without a predictor.
@@ -600,10 +646,69 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         // Leaves nothing of channels that are ramps, which subtracting green would mix.
         predicted(false, GRADIENT);
     }
-    // A mode in each tile gains more over `GRADIENT` than it does over `SELECT`.
-    let rank = |c: &Candidate| c.cost * if c.mode == GRADIENT { 1.5 } else { 1.0 };
-    ranking.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+    ranking.sort_by(|a, b| a.rank().total_cmp(&b.rank()));
     ranking
+}
+
+/// Transforms whose estimates are this close are compared again by [`refine`].
+const CLOSE: f32 = 1.26;
+const CLOSER: f32 = 1.1;
+
+/// What a mode in each tile gains with the slower presets over a quick encoding.
+const TILED: f32 = 0.95;
+
+/// Ranks the best candidates by quick encodings, with `encode`, of a sample of `pixels`. The estimates know neither the colour cache, nor
+/// groups, nor what a mode and a cross-colour element in each tile gain, which matters most where
+/// little is left to code.
+fn refine(
+    families: &mut Vec<Candidate>,
+    speed: SpeedPreset,
+    smooth: bool,
+    pixels: usize,
+    encode: impl Fn(Family, &Settings) -> BitWriter + Sync,
+    workers: usize,
+) {
+    let limit = families[0].rank() * if smooth { CLOSE } else { CLOSER };
+    families.retain(|c| c.rank() <= limit);
+    if !smooth {
+        // The best with a predictor and the best without.
+        let best = families[0].family.predictor;
+        let other = families
+            .iter()
+            .copied()
+            .find(|c| c.family.predictor != best);
+        families.truncate(1);
+        families.extend(other);
+    }
+    if families.len() < 2 {
+        return;
+    }
+    let costs = threads::map(families.len(), workers, |i| {
+        let Candidate { family, mode, .. } = families[i];
+        let mut settings = Settings::fast(family, pixels);
+        if let Some((_, effort)) = &mut settings.coding.groups {
+            effort.start = 16;
+        }
+        if smooth && !family.subtract_green {
+            settings.cross_bits = Some(cross_bits(speed));
+        }
+        if SINGLE_MODES.contains(&mode) {
+            settings.keep_one_mode(mode);
+        }
+        let bits = encode(family, &settings).bits() as f32;
+        // The other presets choose better modes.
+        let tiled = mode == SELECT && speed != SpeedPreset::Fast;
+        bits * if tiled { TILED } else { 1.0 }
+    });
+    for (candidate, cost) in families.iter_mut().zip(costs) {
+        candidate.cost = cost;
+    }
+    families.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+}
+
+/// Cross-colour tiles of [`SMOOTH`] images.
+fn cross_bits(speed: SpeedPreset) -> u32 {
+    if speed == SpeedPreset::Fast { 5 } else { 6 }
 }
 
 /// Encodes with the given transforms.

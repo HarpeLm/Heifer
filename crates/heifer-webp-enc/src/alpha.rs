@@ -36,7 +36,7 @@ pub fn encode(
     vp8l::check_alpha(width, height, alpha)?;
     let threads = effective(threads);
     let row = width as usize;
-    let filters: Vec<Filter> = match speed {
+    let mut filters: Vec<Filter> = match speed {
         SpeedPreset::Slow | SpeedPreset::Thorough => FILTERS.to_vec(),
         SpeedPreset::Fast | SpeedPreset::Medium => {
             let mut bits = map(FILTERS.len(), threads, |i| {
@@ -51,11 +51,25 @@ pub fn encode(
             best.map(|i| FILTERS[i]).into_iter().collect()
         }
     };
-    let together = threads.min(filters.len());
-    let trials = map(filters.len(), together, |i| {
-        let plane = filtered(alpha, row, filters[i]);
-        vp8l::encode_alpha(width, height, &plane, speed, threads.div_ceil(together))
-    });
+    let try_all = |filters: &[Filter], speed| {
+        let together = threads.min(filters.len());
+        map(filters.len(), together, |i| {
+            let plane = filtered(alpha, row, filters[i]);
+            vp8l::encode_alpha(width, height, &plane, speed, threads.div_ceil(together))
+        })
+    };
+    if speed == SpeedPreset::Slow {
+        // Searching takes long: leave out what a faster preset finds more than 10% worse
+        // than the best, or no smaller than the plane.
+        let sizes: Vec<usize> = try_all(&filters, SpeedPreset::Thorough)
+            .into_iter()
+            .map(|r| r.map(|s| s.len()))
+            .collect::<Result<_, _>>()?;
+        let limit = sizes.iter().min().map_or(0, |&s| s + s / 10);
+        let mut sizes = sizes.into_iter();
+        filters.retain(|_| sizes.next().is_some_and(|s| s <= limit && s < alpha.len()));
+    }
+    let trials = try_all(&filters, speed);
     let mut best = (0, alpha.to_vec());
     for (filter, stream) in filters.into_iter().zip(trials) {
         let stream = stream?;

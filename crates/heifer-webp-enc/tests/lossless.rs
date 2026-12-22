@@ -170,6 +170,31 @@ fn smooth_ramps_take_next_to_nothing() {
     }
 }
 
+/// Quick estimates get the transforms of flat colours under a varying alpha wrong.
+#[test]
+fn slower_presets_choose_no_worse_transforms() {
+    let (w, h) = (750u32, 500u32);
+    let bars = picture(w, h, |x, y| {
+        let bar = x / 125 + 1;
+        let mut p = [0, 1, 2].map(|c| (bar >> c & 1) * 255).to_vec();
+        if y.abs_diff(x / 3 + 10) < 5 {
+            p = vec![x * 255 / w, 255 - x * 255 / w, y * 255 / h];
+        }
+        let wave = (y % 124).abs_diff(62) * 255 / 62;
+        let alpha = if x < w / 2 { 255 } else { wave };
+        [p[0], p[1], p[2], alpha].map(|v| v as u8)
+    });
+    let mut before = 3500;
+    for speed in PRESETS {
+        let size = encode(w, h, &bars, speed, 0).unwrap().len();
+        assert!(size <= before, "{speed:?}: {size} bytes");
+        before = size;
+        if let Some(tool) = tool("dwebp") {
+            check(&tool, "bars", w, h, &bars, speed);
+        }
+    }
+}
+
 /// Payload of a chunk of a WebP file.
 fn chunk<'a>(file: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     let mut rest = &file[12..];
