@@ -332,9 +332,9 @@ fn encode_stream(
 ) {
     let colours = transform::palette(&px);
     let colours = colours.as_deref();
-    let encode = |family, settings: &Settings, workers| {
+    let encode = |px, family, settings: &Settings, workers| {
         let settings = Settings { exact, ..*settings };
-        encode_with(&px, width, colours, family, &settings, workers)
+        encode_with(px, width, colours, family, &settings, workers)
     };
     // Large images are judged on bands of rows.
     let judged = match speed {
@@ -372,9 +372,9 @@ fn encode_stream(
         }
         let packed = colours.is_some_and(|c| transform::bundling(c.len()) > 0);
         let together = together(workers, px.len()).min(trials.len());
-        let results = threads::map(trials.len(), together, |i| {
-            let Candidate { family, mode, .. } = trials[i];
-            let mut settings = settings(family, px.len());
+        let pixels = px.len();
+        let settings = |Candidate { family, mode, .. }: Candidate| {
+            let mut settings = settings(family, pixels);
             if simple && packed && family.palette && speed != SpeedPreset::Fast {
                 // Several pixels in one: the same area takes smaller tiles.
                 settings.group_tiles((2, 2));
@@ -382,7 +382,21 @@ fn encode_stream(
             if SINGLE_MODES.contains(&mode) {
                 settings.keep_one_mode(mode);
             }
-            encode(family, &settings, workers.div_ceil(together))
+            settings
+        };
+        if trials.len() == 1 {
+            // Without a copy of the pixels.
+            w.append(&encode(px.into(), best.family, &settings(best), workers));
+            return;
+        }
+        let results = threads::map(trials.len(), together, |i| {
+            let settings = settings(trials[i]);
+            encode(
+                (&px).into(),
+                trials[i].family,
+                &settings,
+                workers.div_ceil(together),
+            )
         });
         if let Some(smallest) = results.iter().min_by_key(|r| r.bits()) {
             w.append(smallest);
@@ -420,13 +434,19 @@ fn encode_stream(
     }
     let together = together(workers, px.len());
     let results = threads::map(trials.len(), together, |i| {
-        encode(trials[i].0, &trials[i].1, workers.div_ceil(together))
+        encode(
+            (&px).into(),
+            trials[i].0,
+            &trials[i].1,
+            workers.div_ceil(together),
+        )
     });
     let Some((quick, &(family, settings))) = results.iter().zip(&trials).min_by_key(|r| r.0.bits())
     else {
         return;
     };
     let slow = encode(
+        (&px).into(),
         family,
         &Settings {
             cross_bits: settings.cross_bits,
@@ -496,7 +516,13 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
     let packed_width = colours.map_or(width, |c| {
         transform::tiles(width, transform::bundling(c.len()))
     });
-    let tokens = lz77::greedy(raw, packed_width, Some(&Chains::new(raw)), FAR_MIN.0, false);
+    let tokens = lz77::greedy(
+        raw,
+        packed_width,
+        Some(&Chains::new(raw, false)),
+        FAR_MIN.0,
+        false,
+    );
     let candidate = |family, mode, px: &[u32], tokens: &[Token]| Candidate {
         family,
         mode,
@@ -532,7 +558,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
         let tokens = lz77::greedy(
             &residual,
             width,
-            Some(&Chains::new(&residual)),
+            Some(&Chains::new(&residual, false)),
             FAR_MIN.1,
             mode == GRADIENT,
         );
@@ -554,7 +580,7 @@ fn rank_families(px: &[u32], width: usize, colours: Option<&[u32]>) -> Vec<Candi
 
 /// Encodes with the given transforms.
 fn encode_with(
-    px: &[u32],
+    mut px: Cow<'_, [u32]>,
     mut width: usize,
     colours: Option<&[u32]>,
     family: Family,
@@ -566,7 +592,6 @@ fn encode_with(
         w.put(1, 1);
         w.put(kind, 2);
     };
-    let mut px = Cow::Borrowed(px);
     if let Some(colours) = colours
         && family.palette
     {
@@ -586,7 +611,7 @@ fn encode_with(
         image::write(&mut w, &px, width, &parsed, true);
         return w;
     }
-    let chosen = choose_transforms(&px, width, settings, workers);
+    let chosen = choose_transforms(px, width, settings, workers);
     transform(&mut w, 0);
     w.put(chosen.modes.bits - 2, 3);
     let names: Vec<u32> = chosen
@@ -618,7 +643,12 @@ struct Transformed {
     parsed: Parsed,
 }
 
-fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usize) -> Transformed {
+fn choose_transforms(
+    mut px: Cow<'_, [u32]>,
+    width: usize,
+    settings: &Settings,
+    workers: usize,
+) -> Transformed {
     // First with a model of residuals in general, then with that of these residuals.
     let mut costs = vec![transform::default_costs()];
     let mut groups: Option<Groups> = None;
@@ -626,7 +656,6 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
     for &mode in settings.modes {
         prices[usize::from(mode)] = 4 * 256;
     }
-    let mut px = Cow::Borrowed(px);
     let mut cross = None;
     let mut round = 1;
     loop {
@@ -667,6 +696,7 @@ fn choose_transforms(px: &[u32], width: usize, settings: &Settings, workers: usi
             costs = vec![transform::measured_costs(&residual)];
         } else {
             if round >= settings.rounds {
+                drop(px);
                 let parsed = image::parse(&residual, width, &settings.coding, workers);
                 return Transformed {
                     modes,
