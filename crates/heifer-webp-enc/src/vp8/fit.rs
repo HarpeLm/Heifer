@@ -22,7 +22,7 @@ pub fn fit_brightness(
 
 /// Changes luma and chroma for pixels close to those of `rgba`.
 pub fn fit_colours(planes: &mut Planes, width: usize, height: usize, rgba: &[u8], threads: usize) {
-    const ROUNDS: usize = 4;
+    const ROUNDS: usize = 6;
     for _ in 0..ROUNDS {
         // Halfway between the formula of luma and the mean, best for red, green and blue.
         adjust::<true>(planes, (width, height), rgba, [9, 13, 6], threads);
@@ -119,13 +119,14 @@ fn adjust<const CHROMA: bool>(
             else {
                 continue;
             };
-            // The last row of an odd height stands for two.
-            let shift = if row % 2 == 1 { 6 } else { 5 };
+            // The last row of an odd height stands for two. Eleven eighths of the
+            // difference, to get there in fewer rounds.
+            let shift = if row % 2 == 1 { 9 } else { 8 };
             for (plane, sums) in [u, v].into_iter().zip(&sums) {
                 let out = &mut plane[i / 2 * half..][..half];
                 for (px, &d) in out.iter_mut().zip(sums) {
-                    *px =
-                        (i16::from(*px) + ((d + (1 << (shift - 1))) >> shift)).clamp(0, 255) as u8;
+                    let change = (i32::from(d) * 11 + (1 << (shift - 1))) >> shift;
+                    *px = (i32::from(*px) + change).clamp(0, 255) as u8;
                 }
                 let last = out[chroma_width - 1];
                 out[chroma_width..].fill(last);
