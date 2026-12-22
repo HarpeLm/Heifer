@@ -184,12 +184,13 @@ friction rather than adding another large codec subsystem:
 
 ### 3. AVIF decoding speed
 
-- `heifer-av1-dec` matches dav1d's output and, on one thread, its speed: within 4% of dav1d
-  1.5.5 with its NEON assembly on an Apple M5 (December 2026). Two gaps remain, both to close in
-  safe Rust:
-  - on ten threads, dav1d is up to 18% faster on a 12 MP image, probably in how the loop
-    filters are spread across threads ([#44](https://github.com/HarpeLm/Heifer/issues/44));
-  - on one thread, deblocking and CDEF still cost more than dav1d's on large images ([#45](https://github.com/HarpeLm/Heifer/issues/45)).
+- `heifer-av1-dec` matches dav1d's output. Against dav1d 1.5.5 with its NEON assembly on an Apple M5
+  (December 2026, [measurements](AVIF_DECODE_PERF_EXPERIMENTS.md)), geometric means:
+  - stills take 9% more time on one thread, and 9 to 10% less on four and ten threads
+    ([#44](https://github.com/HarpeLm/Heifer/issues/44), [#45](https://github.com/HarpeLm/Heifer/issues/45));
+  - sequences take 1.5 times as long on one thread and 2.1 times on ten. dav1d decodes several
+    frames at once, which needs a decoder that is given frames ahead, so an addition to the API;
+    on one thread it uses instructions (i8mm) that safe Rust cannot ask for.
 - No x86-64 measurement yet, where dav1d has AVX2 and AVX-512 code ([#43](https://github.com/HarpeLm/Heifer/issues/43)).
 
 ### 4. Single-thread hot loops
