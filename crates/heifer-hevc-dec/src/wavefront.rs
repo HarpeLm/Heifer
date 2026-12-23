@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
+use crate::inter::{ColMotion, SliceRefs};
 use crate::nal::{emulation_prevention_bytes, unescape_rbsp};
 use crate::params::{Pps, Sps};
 use crate::recon::{PlaneSample, ReconFrame, Reconstructor};
 use crate::slice::{SliceHeader, SliceType};
-use crate::syntax::{PackedContexts, Picture, SaoParams, Sink, decode_ctb_row};
+use crate::syntax::{AboveBlocks, PackedContexts, Picture, SaoParams, Sink, decode_ctb_row};
 
 /// The substream of every row of CTBs, if the slice covers the whole picture as a wavefront: parts
 /// of `payload`, the NAL unit after its header, with its emulation prevention bytes, which the
@@ -27,7 +28,8 @@ pub(crate) fn substreams<'d>(
     let rows = sps.pic_size_in_ctbs().1 as usize;
     if !pps.entropy_coding_sync_enabled_flag
         || pps.tiles.is_some()
-        || header.slice_type != SliceType::I
+        // Intra prediction then reads which blocks above are inter ones.
+        || (header.slice_type != SliceType::I && pps.constrained_intra_pred_flag)
         || header.slice_segment_address != 0
         || rows < 2
         || header.entry_point_offsets.len() != rows - 1
@@ -64,8 +66,7 @@ struct Below<T> {
     contexts: Option<PackedContexts>,
     /// The last line of samples of each component.
     lines: [Vec<T>; 3],
-    depth: Vec<u8>,
-    sao: Vec<SaoParams>,
+    blocks: AboveBlocks,
 }
 
 /// A row of CTBs in progress.
@@ -75,15 +76,14 @@ struct Row<T> {
 }
 
 impl<T: PlaneSample> Row<T> {
-    fn new(widths: [u32; 3], w4: usize, ctbs: usize) -> Self {
+    fn new(widths: [u32; 3], blocks: AboveBlocks) -> Self {
         Self {
             below: Mutex::new(Below {
                 done: 0,
                 closed: false,
                 contexts: None,
                 lines: widths.map(|w| vec![T::default(); w as usize]),
-                depth: vec![0; w4],
-                sao: vec![SaoParams::default(); ctbs],
+                blocks,
             }),
             progress: Condvar::new(),
         }
@@ -119,6 +119,10 @@ impl<T: PlaneSample> Drop for CloseOnDrop<'_, T> {
     }
 }
 
+// Pictures decoded by rows on this thread: decoding in order would hide rows that never work.
+#[cfg(test)]
+thread_local!(pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// The part of the picture that one row of CTBs decodes.
 struct Output<'f, T> {
     planes: [&'f mut [T]; 3],
@@ -127,11 +131,13 @@ struct Output<'f, T> {
     coded: &'f mut [bool],
     qp_y: &'f mut [i8],
     no_filter: &'f mut [bool],
+    /// Empty in I slices.
+    motion: &'f mut [ColMotion],
     sao: &'f mut [SaoParams],
 }
 
 /// Decodes a picture from the [`substreams`] of its rows into `picture`, on as many threads as it
-/// may use, without the in-loop filters.
+/// may use, without the in-loop filters. `refs` describes the reference pictures of a P or B slice.
 ///
 /// An error leaves `picture` as before, but for its samples: decoding it in order may still work.
 pub(crate) fn decode<F>(
@@ -139,13 +145,18 @@ pub(crate) fn decode<F>(
     header: &SliceHeader,
     slice_qp_y: i32,
     substreams: &[&[u8]],
+    refs: Option<&SliceRefs<'_>>,
 ) -> Result<(), Error>
 where
     F: ReconFrame + Default,
     for<'r> Reconstructor<'r, F>: Sink,
 {
     let (sps, pps, threads) = (picture.sps, picture.pps, picture.threads);
+    let references = picture.references();
     let (frame, info) = (&mut picture.frame, &mut picture.filter_info);
+    if refs.is_some() {
+        info.motion.resize(info.w4 * info.h4, ColMotion::default());
+    }
     let (widths, w4) = (*frame.widths(), info.w4);
     let ctbs = sps.pic_size_in_ctbs().0 as usize;
     let ctb = sps.ctb_size() as usize;
@@ -162,6 +173,7 @@ where
     let mut coded = info.coded.chunks_mut(blocks);
     let mut qp_y = info.qp_y.chunks_mut(blocks);
     let mut no_filter = info.no_filter.chunks_mut(blocks);
+    let mut motion = info.motion.chunks_mut(blocks);
     let mut sao = info.sao.chunks_mut(ctbs);
     let outputs: Vec<_> = (0..substreams.len())
         .map(|_| {
@@ -172,12 +184,13 @@ where
                 coded: coded.next().unwrap_or_default(),
                 qp_y: qp_y.next().unwrap_or_default(),
                 no_filter: no_filter.next().unwrap_or_default(),
+                motion: motion.next().unwrap_or_default(),
                 sao: sao.next().unwrap_or_default(),
             })
         })
         .collect();
     let rows: Vec<Row<F::Sample>> = (0..substreams.len())
-        .map(|_| Row::new(widths, w4, ctbs))
+        .map(|_| Row::new(widths, AboveBlocks::new(w4, ctbs, refs.is_some())))
         .collect();
 
     let next = AtomicUsize::new(0);
@@ -205,6 +218,8 @@ where
                 std::mem::take(&mut buffers),
             );
             recon.start_slice(header);
+            let y_offset = (r as i32 - 1) * ctb as i32;
+            recon.set_row_of(&references, y_offset);
             let columns = |c: usize, cx: u32| {
                 let size = if c == 0 {
                     ctb
@@ -220,6 +235,8 @@ where
                 header,
                 slice_qp_y,
                 &unescape_rbsp(substreams[r]),
+                refs,
+                y_offset,
                 r + 1 == rows.len(),
                 &mut recon,
                 |cx, pic, recon| {
@@ -228,8 +245,7 @@ where
                     let needed = (cx + 2).min(ctbs as u32);
                     let above = above.wait(needed)?;
                     while imported < needed {
-                        let sao = &above.sao[imported as usize];
-                        pic.import_above(imported, &above.depth, sao);
+                        pic.import_above(imported, &above.blocks);
                         for (c, line) in above.lines.iter().enumerate() {
                             let columns = columns(c, imported);
                             if !columns.is_empty() {
@@ -243,7 +259,7 @@ where
                 |cx, pic, recon, contexts| {
                     let mut below = row.lock();
                     let below = &mut *below;
-                    pic.export_above(cx, &mut below.depth, &mut below.sao[cx as usize]);
+                    pic.export_above(cx, &mut below.blocks);
                     for (c, line) in below.lines.iter_mut().enumerate() {
                         let columns = columns(c, cx);
                         let last = 2 * lines[c] - 1;
@@ -279,6 +295,10 @@ where
             out.coded.copy_from_slice(&done.coded[blocks..]);
             out.qp_y.copy_from_slice(&done.qp_y[blocks..]);
             out.no_filter.copy_from_slice(&done.no_filter[blocks..]);
+            // A row of intra blocks leaves no motion.
+            if let Some(motion) = done.motion.get(blocks..) {
+                out.motion.copy_from_slice(motion);
+            }
             out.sao.copy_from_slice(&done.sao[ctbs..]);
             grids = pic.into_buffers();
             (row_frame, buffers) = recon.into_unfiltered();
@@ -297,5 +317,48 @@ where
         info.slices = slices;
         return Err(e);
     }
+    #[cfg(test)]
+    DECODED.with(|n| n.set(n.get() + 1));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nal::access_units;
+    use crate::{DecodeOptions, SequenceDecoder};
+
+    /// Seven 1024x512 frames of a test pattern by x265, with P and B pictures, weighted
+    /// prediction, and the hash of every picture.
+    #[test]
+    fn inter_pictures_decode_by_rows() {
+        let data = include_bytes!("../tests/data/wavefront.hevc");
+        for threads in [1, 4] {
+            super::DECODED.set(0);
+            let options = DecodeOptions::new()
+                .with_verify_hash(true)
+                .with_max_threads(threads);
+            let mut decoder = SequenceDecoder::new(options);
+            for unit in access_units(data) {
+                decoder.decode(unit).unwrap();
+            }
+            let by_rows = super::DECODED.get();
+            assert_eq!(by_rows, if threads == 1 { 0 } else { 7 });
+        }
+    }
+
+    /// Damaged rows end as they do when decoded in order.
+    #[test]
+    fn damaged_inter_pictures_end_the_same_way() {
+        let data = include_bytes!("../tests/data/wavefront.hevc");
+        let decode = |data: &[u8], threads| {
+            let mut decoder = SequenceDecoder::new(DecodeOptions::new().with_max_threads(threads));
+            let units = access_units(data).into_iter();
+            units.map(|u| decoder.decode(u).ok()).collect::<Vec<_>>()
+        };
+        for at in (200..data.len()).step_by(331) {
+            let mut damaged = data.to_vec();
+            damaged[at] ^= 0x55;
+            assert_eq!(decode(&damaged, 1), decode(&damaged, 4), "byte {at}");
+        }
+    }
 }
