@@ -371,9 +371,8 @@ pub fn encode_picture16_with(
         && options.chroma_format != ChromaFormat::Chroma422
     {
         check_planes(width, height, &planes, options.chroma_format, config.qp)?;
-        let format = options.chroma_format.idc();
         return Ok(crate::fast::encode_lossy(
-            width, height, planes, format, config,
+            width, height, planes, options, config,
         ));
     }
     encode_with_reconstruction(width, height, planes, options, config).map(|(picture, ..)| picture)
@@ -894,7 +893,7 @@ fn aq_qps_grid(
 /// The chroma QP offset of a picture. The table of §8.6.1 lowers the chroma QP in 4:2:0 only;
 /// 4:4:4 codes four times as many chroma samples, more coarsely where luma holds most of the
 /// detail. Where chroma holds as much (coloured noise, saturated graphics), it is coded finely.
-fn chroma_qp_offset(planes: &Planes16<'_>, w: usize, options: &CodingOptions) -> i32 {
+pub(crate) fn chroma_qp_offset(planes: &Planes16<'_>, w: usize, options: &CodingOptions) -> i32 {
     let Some((cb, cr)) = planes.chroma else {
         return 0;
     };
