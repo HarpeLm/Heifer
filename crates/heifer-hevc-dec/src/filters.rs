@@ -476,7 +476,12 @@ fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
         return false;
     }
 
-    let mut lines = block.map(|row| row.map(T::lane));
+    let mut lines = [[T::Lane::from(0); 8]; 8];
+    for (line, row) in lines.iter_mut().zip(block.iter()) {
+        for (o, &v) in line.iter_mut().zip(row) {
+            *o = v.lane();
+        }
+    }
     if VERTICAL {
         lines = transpose8x8(lines);
     }
@@ -501,7 +506,11 @@ fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
     if VERTICAL {
         lines = transpose8x8(lines);
     }
-    *block = lines.map(|row| row.map(T::from_lane));
+    for (row, line) in block.iter_mut().zip(&lines) {
+        for (o, &v) in row.iter_mut().zip(line) {
+            *o = T::from_lane(v);
+        }
+    }
     true
 }
 
