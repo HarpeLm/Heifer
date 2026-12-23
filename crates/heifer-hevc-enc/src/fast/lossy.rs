@@ -20,9 +20,9 @@ mod search;
 /// same for every QP.
 const FRACTION: u32 = 6;
 
-/// Pictures of up to so many pixels are one substream: starting one per row, which lets readers use
-/// threads, takes up to a tenth of their size.
-const SMALL: usize = 1 << 18;
+/// Pictures with at most so many tree blocks that are not flat are one substream: starting one per
+/// row, which lets readers use threads, takes up to a tenth of a small file.
+const SMALL: usize = 256;
 
 /// The Lagrangian: the cost of a bit.
 const BIT: u32 = 310;
@@ -70,7 +70,7 @@ pub(crate) fn encode_lossy(
     let chroma_format = options.chroma_format.idc();
     let half = u32::from(chroma_format == 1);
     let rows = h.div_ceil(CTB);
-    let params = StreamParams {
+    let mut params = StreamParams {
         width: width.next_multiple_of(CTB as u32),
         height: height.next_multiple_of(CTB as u32),
         output_width: width.next_multiple_of(1 + half),
@@ -83,7 +83,7 @@ pub(crate) fn encode_lossy(
         lossless: false,
         inter: false,
         reorder_pics: 0,
-        wpp: rows > 1 && (config.speed == SpeedPreset::Fastest || w * h > SMALL),
+        wpp: rows > 1,
         log2_ctb: LOG2_CTB,
         tu_depth: 0,
         range_tools: RangeTools::default(),
@@ -115,6 +115,12 @@ pub(crate) fn encode_lossy(
         rates: (config.speed != SpeedPreset::Fastest).then(Rates::new),
     };
     picture.adapt_qps(config.threads);
+    if picture.rates.is_some() {
+        // The mean logarithm of a flat block is that of the constant.
+        let busy = picture.energies.iter().filter(|&&e| e > 5.9).count();
+        params.wpp &= busy > SMALL;
+        picture.wpp = params.wpp;
+    }
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
     let coders: Vec<Mutex<Option<(Coder, i32)>>> = (0..=rows).map(|_| Mutex::new(None)).collect();
@@ -247,10 +253,11 @@ impl Picture<'_> {
         )
         .concat();
         let mean = energies.iter().sum::<f64>() / energies.len() as f64;
+        let strength = if self.rates.is_some() { 1.6 } else { 1.4 };
         self.qps = energies
             .iter()
             .map(|e| {
-                let delta = (1.4 * (e - mean)).round() as i32;
+                let delta = (strength * (e - mean)).round() as i32;
                 (self.qp + delta.clamp(-8, 8)).clamp(0, 51)
             })
             .collect();
