@@ -116,8 +116,8 @@ impl DecodeOptions {
 #[derive(Default)]
 pub struct DecodeWorkspace {}
 
-pub fn decode_picture_view_into<'w>(
-    _stream: &[u8],
+pub fn decode_units_view_into<'w>(
+    _units: Vec<&[u8]>,
     _options: DecodeOptions,
     _workspace: &'w mut DecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, ()), Error> {
