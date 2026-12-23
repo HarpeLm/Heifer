@@ -468,9 +468,9 @@ struct Reading<'a, S: Sample> {
 struct RowSamples<S: Sample> {
     /// The changes to make, of each tile.
     read: Vec<paint::Row>,
-    /// `RefFrame::saved_mvs` of the tiles read: which one, the first column of the tile, and the
-    /// motion vectors in its columns.
-    mvs: Vec<(usize, usize, SavedMvs)>,
+    /// `RefFrame::saved_mvs` of the tiles read: which one, and the motion vectors of each
+    /// tile.
+    mvs: Vec<(usize, Vec<SavedMvs>)>,
     /// All but the first row start with a line for the last one of the row before.
     planes: Vec<Plane<S>>,
 }
@@ -590,7 +590,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let needs = read.needs;
         let ats = (row * sb4 / 16..end.min(tile.f.mi_rows).div_ceil(16)).map(|at| {
             let mvs = tile.f.mvs_to_save(at)?;
-            Some((at, tile.f.mi_col0, mvs))
+            Some((at, mvs))
         });
         let mvs: Vec<_> = ats.flatten().collect();
         let mut samples = lock(&self.rows[row]);
@@ -636,24 +636,17 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     }
 
     /// Puts together the motion vectors that all the tiles of a row of superblocks keep.
-    fn give_mvs(&self, mut mvs: Vec<(usize, usize, SavedMvs)>) {
-        mvs.sort_unstable_by_key(|&(at, col, _)| (at, col));
-        let starts = &self.frame.header.tile_info.mi_col_starts;
+    fn give_mvs(&self, mut mvs: Vec<(usize, Vec<SavedMvs>)>) {
+        mvs.sort_unstable_by_key(|&(at, _)| at);
         for tiles in mvs.chunk_by_mut(|a, b| a.0 == b.0) {
             let saved = &self.out.saved_mvs[tiles[0].0];
-            if let [(_, _, mvs)] = tiles {
-                let _ = saved.set(std::mem::take(mvs));
-                continue;
+            let mut all = std::mem::take(&mut tiles[0].1);
+            for (_, mvs) in &mut tiles[1..] {
+                all.append(mvs);
             }
-            let widths = starts.windows(2).map(|s| (s[1] - s[0]) as usize >> 1);
-            let mut rows: Vec<_> = tiles
-                .iter()
-                .zip(widths)
-                .map(|((_, _, mvs), w)| mvs.chunks_exact(w))
-                .collect();
-            let mut all = Vec::with_capacity(tiles.iter().map(|t| t.2.len()).sum());
-            for _ in 0..rows[0].len() {
-                all.extend(rows.iter_mut().filter_map(Iterator::next).flatten());
+            if tiles.len() > 1 {
+                // The order in which they are projected matters.
+                all.sort_unstable_by_key(|mvs| (mvs.row, mvs.start));
             }
             let _ = saved.set(all);
         }
