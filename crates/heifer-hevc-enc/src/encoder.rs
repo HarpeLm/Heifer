@@ -1248,7 +1248,8 @@ fn encode_kind_sharing(
             w.aq_qps.clone_from(&enc.aq_qps);
             w
         };
-        let (ctus, bins, kinds) = wavefront(worker, (ctbs_x, ctbs_y), config.threads, spare)?;
+        let (ctus, bins, kinds) =
+            wavefront(worker, initial_ctx, (ctbs_x, ctbs_y), config.threads, spare)?;
         for (i, ctu) in ctus.iter().enumerate() {
             let (cx, cy) = (i as u32 % ctbs_x, i as u32 / ctbs_x);
             enc.import_ctu(cx * ctb, cy * ctb, ctu);
@@ -1555,25 +1556,62 @@ struct CtuState {
     filter: FilterState,
 }
 
-/// What the wavefront threads share: the coded CTUs, their bins, and the contexts and
-/// transform skip statistics each row starts with.
-struct Wavefront {
+/// What the wavefront threads share: the coded CTUs, their bins, and the rows.
+struct Wavefront<'a> {
     ctus: Vec<Option<std::sync::Arc<CtuState>>>,
     bins: Vec<Option<Vec<u16>>>,
-    row_ctx: Vec<Option<(Contexts, (u32, u32))>>,
-    kinds: [usize; 4],
+    rows: Vec<WavefrontRow<'a>>,
+    /// CTUs that no thread has taken yet.
+    left: usize,
+    /// Encoders of the rows that are done, for the next ones.
+    encoders: Vec<Box<Encoder<'a>>>,
     /// Whether a thread panicked: the others stop waiting for its CTUs.
     aborted: bool,
     error: Option<Error>,
 }
 
-/// Codes the CTUs of a still picture row by row on `threads` threads, each with its own encoder
-/// from `new_encoder`: a CTU starts once the CTU above and to its right is coded. Returns the
+/// A row of CTUs of a [`Wavefront`]. Its encoder goes from thread to thread.
+struct WavefrontRow<'a> {
+    encoder: Option<Box<Encoder<'a>>>,
+    /// Contexts and transform skip statistics the row starts with.
+    start: (Contexts, (u32, u32)),
+    /// Next CTU to code, and whether a thread is coding the one before it.
+    next: u32,
+    busy: bool,
+    /// CTUs of the row above the encoder knows of.
+    imported: u32,
+}
+
+impl Wavefront<'_> {
+    /// The row whose next CTU can be coded now and holds up the most: the one with the longest
+    /// way to the end of the picture, where each row starts two CTUs after the one above.
+    fn ready_row(&self, ctbs_x: u32) -> Option<usize> {
+        let mut best = None;
+        for (cy, row) in self.rows.iter().enumerate() {
+            let way = i64::from(ctbs_x - row.next) - 2 * cy as i64;
+            let ready = !row.busy
+                && row.next < ctbs_x
+                && (cy == 0 || {
+                    let above = &self.rows[cy - 1];
+                    above.next - u32::from(above.busy) >= (row.next + 2).min(ctbs_x)
+                });
+            if ready && best.is_none_or(|(b, _)| way > b) {
+                best = Some((way, cy));
+            }
+        }
+        best.map(|(_, cy)| cy)
+    }
+}
+
+/// Codes the CTUs of a still picture on `threads` threads, each row with its own encoder from
+/// `new_encoder`: a CTU starts once the CTU above and to its right is coded. A thread takes any CTU
+/// that is ready, so that a row on a slow core does not hold up the threads below. Returns the
 /// coded CTUs and their bins in raster order, as the sequential loop would make them, and the
 /// counts of coding unit kinds. Threads given to `spare` meanwhile join.
 #[allow(clippy::type_complexity)] // Private, used once.
 fn wavefront<'a>(
     new_encoder: impl Fn() -> Encoder<'a> + Sync,
+    initial_ctx: Contexts,
     (ctbs_x, ctbs_y): (u32, u32),
     threads: usize,
     spare: Option<&SpareThreads>,
@@ -1584,21 +1622,29 @@ fn wavefront<'a>(
     let shared = Mutex::new(Wavefront {
         ctus: vec![None; count],
         bins: vec![None; count],
-        row_ctx: vec![None; ctbs_y as usize],
-        kinds: [0; 4],
+        rows: (0..ctbs_y)
+            .map(|_| WavefrontRow {
+                encoder: None,
+                start: (initial_ctx, (0, 0)),
+                next: 0,
+                busy: false,
+                imported: 0,
+            })
+            .collect(),
+        left: count,
+        encoders: Vec::new(),
         aborted: false,
         error: None,
     });
     let ready = Condvar::new();
-    let next_row = std::sync::atomic::AtomicU32::new(0);
     let lock = || {
         shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     /// Wakes the other threads when its thread unwinds, so that a panic does not hang them.
-    struct Abort<'s>(&'s Mutex<Wavefront>, &'s Condvar);
-    impl Drop for Abort<'_> {
+    struct Abort<'s, 'e>(&'s Mutex<Wavefront<'e>>, &'s Condvar);
+    impl Drop for Abort<'_, '_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
                 let mut state = self
@@ -1614,88 +1660,77 @@ fn wavefront<'a>(
     // `recruit` is called between CTUs.
     let run = |recruit: &dyn Fn()| {
         let _abort = Abort(&shared, &ready);
-        let mut enc = new_encoder();
-        let initial_ctx = enc.ctx;
-        loop {
-            let cy = next_row.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if cy >= ctbs_y {
-                break;
-            }
-            let mut imported = 0; // CTUs of the row above already imported
-            for cx in 0..ctbs_x {
-                recruit();
-                if cy > 0 {
-                    // Wait for the CTU above and to the right, then take the ones above.
-                    let needed = (cx + 2).min(ctbs_x);
-                    let above = ((cy - 1) * ctbs_x) as usize;
-                    let mut state = lock();
-                    while state.error.is_none()
-                        && !state.aborted
-                        && state.ctus[above + needed as usize - 1].is_none()
-                    {
-                        state = ready
-                            .wait(state)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    if state.error.is_some() || state.aborted {
-                        return;
-                    }
-                    let ctus: Vec<_> = (imported..needed)
-                        .map(|x| state.ctus[above + x as usize].clone())
-                        .collect();
-                    let row_ctx = state.row_ctx[cy as usize];
-                    drop(state);
-                    for (x, ctu) in (imported..needed).zip(ctus) {
-                        if let Some(ctu) = ctu {
-                            enc.import_above(x * ctb, (cy - 1) * ctb, &ctu);
-                        }
-                    }
-                    imported = needed;
-                    if cx == 0 {
-                        (enc.ctx, enc.ts_trials) = row_ctx.unwrap_or((initial_ctx, (0, 0)));
-                    }
-                } else if cx == 0 {
-                    (enc.ctx, enc.ts_trials) = (initial_ctx, (0, 0));
-                }
-                if cx == 0 {
-                    enc.last_qp_y = enc.slice_qp;
-                }
-                enc.cu_qp_delta_coded = false;
-                enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
-                let bins = enc.log.take();
-                let ctu = std::sync::Arc::new(enc.export_ctu(cx * ctb, cy * ctb));
-                let mut state = lock();
-                if let Some(e) = enc.recon.error.take() {
-                    state.error = Some(e.into());
-                }
-                let i = (cy * ctbs_x + cx) as usize;
-                state.ctus[i] = Some(ctu);
-                state.bins[i] = Some(bins);
-                if cx == 1 && cy + 1 < ctbs_y {
-                    state.row_ctx[cy as usize + 1] = Some((enc.ctx, enc.ts_trials));
-                }
-                drop(state);
-                ready.notify_all();
-            }
-        }
         let mut state = lock();
-        for (total, n) in state.kinds.iter_mut().zip(enc.kinds) {
-            *total += n;
+        loop {
+            if state.error.is_some() || state.aborted || state.left == 0 {
+                return;
+            }
+            let Some(row) = state.ready_row(ctbs_x) else {
+                state = ready
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            };
+            // Take the CTU, and those of the row above that it sees.
+            let (cx, cy) = (state.rows[row].next, row as u32);
+            let needed = if cy > 0 { (cx + 2).min(ctbs_x) } else { 0 };
+            let imported = std::mem::replace(&mut state.rows[row].imported, needed);
+            let above: Vec<_> = (imported..needed)
+                .map(|x| (x, state.ctus[((cy - 1) * ctbs_x + x) as usize].clone()))
+                .collect();
+            state.rows[row].next += 1;
+            state.rows[row].busy = true;
+            state.left -= 1;
+            let start = state.rows[row].start;
+            let encoder = state.rows[row].encoder.take();
+            let encoder = encoder.or_else(|| state.encoders.pop());
+            drop(state);
+
+            recruit();
+            let mut enc = encoder.unwrap_or_else(|| Box::new(new_encoder()));
+            for (x, ctu) in above {
+                if let Some(ctu) = ctu {
+                    enc.import_above(x * ctb, (cy - 1) * ctb, &ctu);
+                }
+            }
+            if cx == 0 {
+                (enc.ctx, enc.ts_trials) = start;
+                enc.last_qp_y = enc.slice_qp;
+            }
+            enc.cu_qp_delta_coded = false;
+            enc.quadtree(cx * ctb, cy * ctb, LOG2_CTB, 0);
+            let bins = enc.log.take();
+            let ctu = std::sync::Arc::new(enc.export_ctu(cx * ctb, cy * ctb));
+
+            state = lock();
+            if let Some(e) = enc.recon.error.take() {
+                state.error = Some(e.into());
+            }
+            let i = (cy * ctbs_x + cx) as usize;
+            state.ctus[i] = Some(ctu);
+            state.bins[i] = Some(bins);
+            if cx == 1 && cy + 1 < ctbs_y {
+                state.rows[row + 1].start = (enc.ctx, enc.ts_trials);
+            }
+            state.rows[row].busy = false;
+            if cx + 1 < ctbs_x {
+                state.rows[row].encoder = Some(enc);
+            } else {
+                state.encoders.push(enc);
+            }
+            ready.notify_all();
         }
     };
     std::thread::scope(|scope| {
         // More threads would only wait for each other: a row starts two CTUs after the one above.
         let most = (ctbs_x as usize).div_ceil(2).min(ctbs_y as usize);
-        let started = std::cell::Cell::new(threads.min(ctbs_y as usize));
+        let started = std::cell::Cell::new(threads.min(most).max(1));
         for _ in 1..started.get() {
             scope.spawn(|| run(&|| {}));
         }
         run(&|| {
             let Some(spare) = spare else { return };
-            // A row without a thread, for each new one.
-            let left = ctbs_y.saturating_sub(next_row.load(std::sync::atomic::Ordering::Relaxed));
-            let free = most.saturating_sub(started.get()).min(left as usize);
-            for _ in 0..spare.take(free) {
+            for _ in 0..spare.take(most.saturating_sub(started.get())) {
                 started.set(started.get() + 1);
                 scope.spawn(|| {
                     run(&|| {});
@@ -1720,7 +1755,13 @@ fn wavefront<'a>(
         .into_iter()
         .map(|b| b.expect("every CTU is coded"))
         .collect();
-    Ok((ctus, bins, state.kinds))
+    let mut kinds = [0; 4];
+    for encoder in &state.encoders {
+        for (total, n) in kinds.iter_mut().zip(encoder.kinds) {
+            *total += n;
+        }
+    }
+    Ok((ctus, bins, kinds))
 }
 
 struct Encoder<'a> {
