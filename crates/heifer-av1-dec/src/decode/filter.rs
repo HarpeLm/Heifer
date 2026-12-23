@@ -3352,17 +3352,23 @@ fn wiener_row_8bit(taps: [&[i16]; 7], f: &[i32; 4], split: i16, out: &mut [i16])
     // The rounding, and what brings the lowest sum that is not clamped, -(1 << 14), to the
     // lowest value of 16 bits.
     let base = (4 + (1 << 14) + i32::from(i16::MIN) - i32::from(split)) as i16;
-    let pass = |outer: [i16; 7]| {
-        let [a, b, c, d, e, g, h] = outer;
-        let pair = |v: i16, w: i16, f: i16| (v + w).wrapping_mul(f);
-        let sides = pair(a, h, f[0])
+    let pair = |v: i16, w: i16, f: i16| (v + w).wrapping_mul(f);
+    let pass = |outer: i16, [b, c, d, e, g]: [i16; 5]| {
+        let sides = outer
             .wrapping_add(pair(b, g, f[1]))
             .wrapping_add(pair(c, e, f[2]));
         let sum = d.wrapping_mul(f[3]).wrapping_add(base);
         (sum.saturating_add(sides.wrapping_add(split)) >> 3) + (4096 - 2048 - WIENER_MIDDLE as i16)
     };
-    for i in 0..n {
-        out[i] = pass([a[i], b[i], c[i], d[i], e[i], g[i], h[i]]);
+    // As in [`convolve()`].
+    if f[0] == 0 {
+        for i in 0..n {
+            out[i] = pass(0, [b[i], c[i], d[i], e[i], g[i]]);
+        }
+    } else {
+        for i in 0..n {
+            out[i] = pass(pair(a[i], h[i], f[0]), [b[i], c[i], d[i], e[i], g[i]]);
+        }
     }
 }
 
