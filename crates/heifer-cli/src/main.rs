@@ -42,7 +42,8 @@ Options:
       --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless; WebP has 420
                               and lossless
       --lossless              same as --format lossless
-      --speed <preset>        HEIC/AVIF/WebP speed preset: fast, medium (default), thorough or slow
+      --speed <preset>        HEIC/AVIF/WebP speed preset: fastest (HEIC images), fast, medium
+                              (default), thorough or slow
       --sharp-yuv             sharper edges between vivid colours in WebP with -q
       --near-lossless <0-100> smaller lossless WebP images: 100 is exact, and each 20 less about
                               doubles the differences allowed
@@ -177,12 +178,13 @@ fn parse_format(name: &str) -> Result<EncodeFormat, String> {
 
 fn parse_speed(name: &str) -> Result<EncodeSpeed, String> {
     match name.to_lowercase().as_str() {
+        "fastest" => Ok(EncodeSpeed::Fastest),
         "fast" => Ok(EncodeSpeed::Fast),
         "medium" | "default" => Ok(EncodeSpeed::Medium),
         "thorough" => Ok(EncodeSpeed::Thorough),
         "slow" => Ok(EncodeSpeed::Slow),
         _ => Err(format!(
-            "unknown speed preset `{name}`: use fast, medium, thorough or slow"
+            "unknown speed preset `{name}`: use fastest, fast, medium, thorough or slow"
         )),
     }
 }

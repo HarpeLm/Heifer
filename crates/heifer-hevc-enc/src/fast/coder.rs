@@ -397,7 +397,7 @@ impl Coder {
 
 /// The nonzero levels of a 4×4 block, as bits in scan order.
 #[inline(always)]
-fn mask(block: &[i16; 16], scan: ScanType) -> u32 {
+pub(crate) fn mask(block: &[i16; 16], scan: ScanType) -> u32 {
     let flags = block.map(|v| u8::from(v != 0));
     // The product gathers the low bits of eight bytes in its high byte.
     let byte = |eight: &[u8]| {

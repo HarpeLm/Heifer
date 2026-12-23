@@ -58,6 +58,9 @@ pub enum SpeedPreset {
     Medium,
     /// Thorough local search: wider motion search window and full partition trials.
     Slow,
+    /// The fastest encoding of still pictures, all decided from the source and coded in one pass.
+    /// The same as [`Fast`](Self::Fast) for sequences, 4:2:2 and lossless pictures.
+    Fastest,
 }
 
 /// Whether any block of a transform tree has a residual.
@@ -362,6 +365,16 @@ pub fn encode_picture16_with(
     {
         check_planes(width, height, &planes, options.chroma_format, config.qp)?;
         return Ok(crate::fast::encode_lossless(width, height, planes, config));
+    }
+    if config.speed == SpeedPreset::Fastest
+        && !options.lossless
+        && options.chroma_format != ChromaFormat::Chroma422
+    {
+        check_planes(width, height, &planes, options.chroma_format, config.qp)?;
+        let format = options.chroma_format.idc();
+        return Ok(crate::fast::encode_lossy(
+            width, height, planes, format, config,
+        ));
     }
     encode_with_reconstruction(width, height, planes, options, config).map(|(picture, ..)| picture)
 }
@@ -1037,6 +1050,9 @@ pub(crate) fn encode_kind(
         log2_ctb: LOG2_CTB,
         tu_depth: MAX_TU_DEPTH,
         range_tools: Default::default(),
+        sao: !options.lossless,
+        transform_skip: TRANSFORM_SKIP && !options.lossless,
+        qp_delta_depth: crate::params::DIFF_CU_QP_DELTA_DEPTH,
     };
     let parameter_sets = vec![params.vps(), params.sps(), params.pps()];
 
@@ -2825,7 +2841,7 @@ impl<'a> Encoder<'a> {
         // Every integer vector of a small window around zero motion: a diamond search alone
         // gets lost in textures, whose cost has no slope to follow.
         let search_range: i16 = match self.speed {
-            SpeedPreset::Fast => 16,
+            SpeedPreset::Fast | SpeedPreset::Fastest => 16,
             SpeedPreset::Medium => 32,
             SpeedPreset::Slow => 48,
         };
@@ -2841,7 +2857,7 @@ impl<'a> Encoder<'a> {
         }
         let steps: &[i16] = match self.speed {
             SpeedPreset::Slow => &[64, 32, 16, 8, 4],
-            SpeedPreset::Fast | SpeedPreset::Medium => &[32, 16, 8, 4],
+            SpeedPreset::Fast | SpeedPreset::Fastest | SpeedPreset::Medium => &[32, 16, 8, 4],
         };
         for &step in steps {
             loop {
@@ -3083,7 +3099,7 @@ impl<'a> Encoder<'a> {
         // Blocks that cost little per pixel are smooth enough: splitting them almost never pays.
         let per_pixel = j_whole / (outer_lambda * f64::from(size * size));
         let split_thresh = match self.speed {
-            SpeedPreset::Fast => split_threshold(log2_size) * 2.5,
+            SpeedPreset::Fast | SpeedPreset::Fastest => split_threshold(log2_size) * 2.5,
             SpeedPreset::Medium => split_threshold(log2_size),
             SpeedPreset::Slow => split_threshold(log2_size) * 0.75,
         };
@@ -3615,7 +3631,7 @@ impl<'a> Encoder<'a> {
             return (costs[0].1, costs[0].2);
         }
         let tried = match self.speed {
-            SpeedPreset::Fast => 1,
+            SpeedPreset::Fast | SpeedPreset::Fastest => 1,
             SpeedPreset::Medium => 2,
             SpeedPreset::Slow => 3,
         };
@@ -3828,7 +3844,7 @@ impl<'a> Encoder<'a> {
         }
         let mpm = self.mpm_candidates(x0, y0);
         let mode_count = match self.speed {
-            SpeedPreset::Fast => 2,
+            SpeedPreset::Fast | SpeedPreset::Fastest => 2,
             SpeedPreset::Medium => 4,
             SpeedPreset::Slow => 6,
         };
@@ -3897,7 +3913,7 @@ impl<'a> Encoder<'a> {
             // block costs much more than usual: Medium tries them only then (13% faster, no
             // measurable loss on photos).
             let four = match self.speed {
-                SpeedPreset::Fast => false,
+                SpeedPreset::Fast | SpeedPreset::Fastest => false,
                 SpeedPreset::Medium => {
                     best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
                         || per_pixel >= small_thresh * 8.0
