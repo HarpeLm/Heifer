@@ -29,7 +29,7 @@ mod paint;
 mod still;
 
 use inter::{MvStack, NONE};
-use paint::{Batch, Cfl, IntraCopy, Op, Painter, Queue, Residual};
+use paint::{Batch, Cfl, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2059,6 +2059,9 @@ struct TileDecoder<'h, S: Sample = u16> {
     /// where no block can have a palette.
     above_palettes: [Vec<Palette>; 2],
     left_palettes: [Vec<Palette>; 2],
+    /// Reusable buffers of intra block copy.
+    inter_tmp: Vec<i32>,
+    inter_pred: Vec<i32>,
 }
 
 /// `Wiener_Taps_Mid`, `Sgrproj_Xqd_Mid`.
@@ -2247,6 +2250,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             left_seg_pred: vec![0; left],
             above_palettes: palettes(above),
             left_palettes: palettes(left),
+            inter_tmp: Vec::new(),
+            inter_pred: Vec::new(),
             f,
         })
     }
@@ -3531,6 +3536,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
     /// the block's own motion vector, since all its neighbours are intra blocks.
     fn predict_intrabc(&mut self) {
         let b = &self.b;
+        let bd = self.f.bit_depth;
+        // Rounding variables of single prediction.
+        let rounds = if bd == 12 { [5, 9] } else { [3, 11] };
+        let max = (1 << bd) - 1;
         for plane in 0..1 + 2 * usize::from(b.has_chroma) {
             let plane_size = self.residual_size(b.size, plane);
             let w = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[plane_size]);
@@ -3547,19 +3556,47 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             let last_x = ((self.col_end * 4) >> sx) as i32 - x0 as i32 - 1;
             let last_y = ((self.row_end * 4) >> sy) as i32 - y0 as i32 - 1;
             let (src_x, src_y) = (pos(x - x0, b.mv[0][1], sx), pos(y - y0, b.mv[0][0], sy));
-            let copy = IntraCopy {
-                plane: plane as u8,
-                to: (x, y),
-                size: (w, h),
-                tile: (x0, y0),
-                last: (last_x, last_y),
-                from: (src_x, src_y),
-            };
-            if let Some(queue) = &mut self.queue {
-                queue.row.batch.ops.push(Op::Copy(copy));
-            } else {
-                self.paint.copy(&mut self.f.planes, &copy);
+            let src = &mut self.f.planes[plane];
+            let start = src.idx(x0, y0);
+            if (src_x | src_y) & 1023 == 32 {
+                // Whole samples: a copy.
+                let from = start + (src_y >> 10) as usize * src.stride + (src_x >> 10) as usize;
+                let to = src.idx(x, y);
+                for i in 0..h {
+                    let from = from + i * src.stride;
+                    src.data.copy_within(from..from + w, to + i * src.stride);
+                }
+                continue;
             }
+            let mut tmp = std::mem::take(&mut self.inter_tmp);
+            let mut pred = std::mem::take(&mut self.inter_pred);
+            {
+                let src = &self.f.planes[plane];
+                predict::block_inter_into(
+                    &src.data[start..],
+                    src.stride,
+                    last_x,
+                    last_y,
+                    src_x,
+                    src_y,
+                    1 << 10,
+                    1 << 10,
+                    w,
+                    h,
+                    [usize::from(BILINEAR); 2],
+                    rounds,
+                    &mut tmp,
+                    &mut pred,
+                );
+            }
+            let out = &mut self.f.planes[plane];
+            for i in 0..h {
+                for j in 0..w {
+                    out.set(x + j, y + i, pred[i * w + j].clamp(0, max));
+                }
+            }
+            self.inter_tmp = tmp;
+            self.inter_pred = pred;
         }
     }
 
@@ -3808,7 +3845,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             return;
         };
         // Only the samples of the block, whose prediction needs no other ones.
-        let coefs = if self.b.ref_frame[0] > INTRA_FRAME && self.b.ref_frame[1] != INTRA_FRAME {
+        let coefs = if self.b.is_inter && self.b.ref_frame[1] != INTRA_FRAME {
             queue.row.moves.ops.push(mc::Move::Residual(*residual));
             &mut queue.row.moves.coefs
         } else {
