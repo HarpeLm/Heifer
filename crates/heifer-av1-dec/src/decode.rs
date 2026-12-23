@@ -362,10 +362,9 @@ struct RefFrame {
     cdfs: OnceLock<Box<Cdfs>>,
     /// `SavedSegmentIds`: empty when they are all 0.
     segment_ids: OnceLock<Arc<Vec<u8>>>,
-    /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read, with half of
-    /// `mi_cols` entries per row. The reference frame is 0 where no motion vector is kept. Each of
-    /// these is for 64 rows of samples, and is only there in the frames that may be projected.
-    saved_mvs: Vec<OnceLock<SavedMvs>>,
+    /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read. Each of these
+    /// is for 64 rows of samples, and is only there in the frames that may be projected.
+    saved_mvs: Vec<OnceLock<Vec<SavedMvs>>>,
     /// `RefUpscaledWidth`, `RefFrameHeight`, `RefMiRows` and `RefMiCols`.
     upscaled_width: u32,
     frame_height: u32,
@@ -377,7 +376,16 @@ struct RefFrame {
     order_hints: [u32; 8],
 }
 
-type SavedMvs = Vec<([i16; 2], u8)>;
+/// Units of 8×8 samples next to each other whose block keeps a motion vector.
+struct SavedMvs {
+    /// Their row in the 64 rows of samples.
+    row: u8,
+    /// Their columns.
+    start: u16,
+    end: u16,
+    mv: [i16; 2],
+    ref_frame: u8,
+}
 
 /// The `band_log2` of a frame in one band.
 const WHOLE: u32 = 31;
@@ -1290,8 +1298,10 @@ struct MotionField {
     projections: Vec<Projection>,
     /// The motion vectors that `MotionFieldMvs` are projections of, and the distance between the
     /// frames of each: 0 where there is none. `mi_cols >> 1` entries per row.
-    rows: Vec<OnceLock<SavedMvs>>,
+    rows: Vec<OnceLock<FieldRows>>,
 }
+
+type FieldRows = Vec<([i16; 2], u8)>;
 
 impl MotionField {
     /// Whether the motion vectors that the rows of units `rows` need are read.
@@ -1736,9 +1746,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
         }
     }
 
-    /// What `RefFrame::saved_mvs` keeps of the 64 rows of samples `at`, for the columns of the state:
-    /// none if the frame may not be projected.
-    fn mvs_to_save(&self, at: usize) -> Option<SavedMvs> {
+    /// What `RefFrame::saved_mvs` keeps of the 64 rows of samples `at`, row after row, for the columns
+    /// of the state: none if the frame may not be projected.
+    fn mvs_to_save(&self, at: usize) -> Option<Vec<SavedMvs>> {
         let fh = self.fh;
         let still = self.seq.reduced_still_picture_header;
         if still || fh.refresh_frame_flags == 0 || fh.is_intra() {
@@ -1749,23 +1759,31 @@ impl<'h, S: Sample> FrameState<'h, S> {
         });
         let (start, cols) = (16 * at, self.mi_col_end - self.mi_col0);
         let end = (start + 16).min(self.mi_rows);
-        let mut mvs = Vec::with_capacity(((end - start) >> 1) * (cols >> 1));
-        for row in (start + 1..end).step_by(2) {
-            let units = &self.units[(row - self.mi_row0) * self.mi_stride..][..cols];
-            mvs.extend(units.chunks_exact(2).map(|pair| {
-                // The second list first: it wins.
-                for list in [1, 0] {
-                    let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
-                    // REFMVS_LIMIT
-                    if r > INTRA_FRAME
-                        && backward[r as usize]
-                        && mv.iter().all(|v| v.abs() < 1 << 12)
-                    {
-                        return (mv, r as u8);
-                    }
+        let mut mvs = Vec::new();
+        for (row, y) in (start + 1..end).step_by(2).enumerate() {
+            let units = &self.units[(y - self.mi_row0) * self.mi_stride..][..cols];
+            let mut x = 1;
+            while x < cols {
+                let unit = &units[x];
+                // The first column of units after the block.
+                let w4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(unit.size)]);
+                let next = ((x & !(w4 - 1)) + w4).max(x + 1).min(cols);
+                // The second list first: it wins. REFMVS_LIMIT is `(1 << 12) - 1`.
+                let kept = [1, 0].into_iter().find(|&list| {
+                    let (r, mv) = (unit.refs[list], unit.mvs[list]);
+                    r > INTRA_FRAME && backward[r as usize] && mv.iter().all(|v| v.abs() < 1 << 12)
+                });
+                if let Some(list) = kept {
+                    mvs.push(SavedMvs {
+                        row: row as u8,
+                        start: ((self.mi_col0 + x) >> 1) as u16,
+                        end: ((self.mi_col0 + next) >> 1) as u16,
+                        mv: unit.mvs[list],
+                        ref_frame: unit.refs[list] as u8,
+                    });
                 }
-                ([0; 2], 0)
-            }));
+                x = next | 1;
+            }
         }
         Some(mvs)
     }
@@ -1844,7 +1862,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     }
 
     /// The projection process (§7.9.2) of the 64 rows of samples `at`.
-    fn project(&self, at: usize) -> SavedMvs {
+    fn project(&self, at: usize) -> FieldRows {
         let w8 = self.mi_cols >> 1;
         let h8 = (self.mi_rows >> 1).min(8 * (at + 1)) - 8 * at;
         let mut motion_field = vec![([0; 2], 0); w8 * h8];
@@ -1860,41 +1878,41 @@ impl<'h, S: Sample> FrameState<'h, S> {
             let mut last = (([0; 2], 0), [0; 2]);
             // `MotionField::ready()`
             let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
-            for (y8, row) in saved.chunks_exact(w8).enumerate() {
-                let mut end = 0;
-                while let Some(&(mv, src_ref)) = row.get(end) {
-                    let start = end;
-                    end += 1;
-                    let ref_offset = ref_offsets[usize::from(src_ref & 7)];
-                    if ref_offset == 0 {
-                        continue;
-                    }
-                    while row.get(end) == Some(&(mv, src_ref)) {
-                        end += 1;
-                    }
-                    if last.0 != (mv, ref_offset) {
-                        let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                        last = ((mv, ref_offset), proj.map(offset8));
-                    }
-                    let [dy, dx] = last.1;
-                    // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
-                    // most MAX_OFFSET_WIDTH (8) out of it.
-                    let py = y8 as isize + dy;
-                    if !(0..h8 as isize).contains(&py) {
-                        continue;
-                    }
-                    let out = &mut motion_field[py as usize * w8..][..w8];
-                    if dx.abs() <= 8 {
-                        let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
-                        out[at(start)..at(end)].fill((mv, ref_offset));
-                        continue;
-                    }
-                    for x8 in start as isize..end as isize {
-                        let px = x8 + dx;
-                        let base = x8 & !7;
-                        if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
-                            out[px as usize] = (mv, ref_offset);
-                        }
+            for &SavedMvs {
+                row,
+                start,
+                end,
+                mv,
+                ref_frame,
+            } in saved
+            {
+                let (start, end) = (usize::from(start), usize::from(end));
+                let ref_offset = ref_offsets[usize::from(ref_frame & 7)];
+                if ref_offset == 0 {
+                    continue;
+                }
+                if last.0 != (mv, ref_offset) {
+                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                    last = ((mv, ref_offset), proj.map(offset8));
+                }
+                let [dy, dx] = last.1;
+                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
+                // most MAX_OFFSET_WIDTH (8) out of it.
+                let py = row as isize + dy;
+                if !(0..h8 as isize).contains(&py) {
+                    continue;
+                }
+                let out = &mut motion_field[py as usize * w8..][..w8];
+                if dx.abs() <= 8 {
+                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
+                    out[at(start)..at(end)].fill((mv, ref_offset));
+                    continue;
+                }
+                for x8 in start as isize..end as isize {
+                    let px = x8 + dx;
+                    let base = x8 & !7;
+                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
+                        out[px as usize] = (mv, ref_offset);
                     }
                 }
             }
