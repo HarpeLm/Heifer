@@ -2991,10 +2991,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
     /// The colors of the Y (`plane` 0, deltas offset by 1) or U (`plane` 1) palette.
     fn palette_colors(&mut self, plane: usize, n: usize, offset: i32) -> Result<[u16; 8], Error> {
         let bd = self.f.bit_depth;
-        let cache = self.palette_cache(plane);
+        let (cache, cached) = self.palette_cache(plane);
         let mut colors = [0u16; 8];
         let mut idx = 0;
-        for &c in &cache {
+        for &c in &cache[..cached] {
             if idx == n {
                 break;
             }
@@ -3028,21 +3028,40 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         Ok(colors)
     }
 
-    /// `get_palette_cache()`: the above and left palettes, merged without duplicates.
-    fn palette_cache(&self, plane: usize) -> Vec<u16> {
+    /// `get_palette_cache()`: the above and left palettes, both sorted, merged without duplicates,
+    /// and how many colors that makes.
+    fn palette_cache(&self, plane: usize) -> ([u16; 16], usize) {
         let (row, col) = (self.b.row, self.b.col);
-        let mut colors = Vec::with_capacity(16);
-        if (row * 4) % 64 != 0 && self.b.avail_u {
-            let (n, above) = self.above_palettes[plane][col];
-            colors.extend_from_slice(&above[..usize::from(n)]);
+        let none = (0, [0; 8]);
+        let above = match (row * 4) % 64 != 0 && self.b.avail_u {
+            true => &self.above_palettes[plane][col],
+            false => &none,
+        };
+        let left = match self.b.avail_l {
+            true => &self.left_palettes[plane][row],
+            false => &none,
+        };
+        let mut above = &above.1[..usize::from(above.0)];
+        let mut left = &left.1[..usize::from(left.0)];
+        let (mut colors, mut n) = ([0; 16], 0);
+        while let Some(&color) = above.iter().chain(left).next() {
+            let color = left.first().map_or(color, |&other| color.min(other));
+            while let [first, rest @ ..] = above {
+                if *first != color {
+                    break;
+                }
+                above = rest;
+            }
+            while let [first, rest @ ..] = left {
+                if *first != color {
+                    break;
+                }
+                left = rest;
+            }
+            colors[n] = color;
+            n += 1;
         }
-        if self.b.avail_l {
-            let (n, left) = self.left_palettes[plane][row];
-            colors.extend_from_slice(&left[..usize::from(n)]);
-        }
-        colors.sort_unstable();
-        colors.dedup();
-        colors
+        (colors, n)
     }
 
     /// `palette_tokens()`: the color index maps.
