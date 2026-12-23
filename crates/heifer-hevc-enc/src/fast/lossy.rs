@@ -1,5 +1,6 @@
-//! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest) and
-//! [`SpeedPreset::Fast`](crate::SpeedPreset::Fast).
+//! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest),
+//! [`SpeedPreset::Fast`](crate::SpeedPreset::Fast) and, but in 4:4:4,
+//! [`SpeedPreset::Medium`](crate::SpeedPreset::Medium).
 //!
 //! Sizes and modes of the blocks are decided from the source, for all rows at once; rows are then
 //! predicted from what was decoded, transformed, quantized and coded in one pass, each two tree
@@ -8,6 +9,8 @@
 //!
 //! `Fast` takes these decisions as hints: before a tree block is coded, [`search`] compares sizes
 //! and modes around them on what was decoded, by their errors and bits, and chooses levels and SAO.
+//! `Medium` compares more modes, and transforms of half the size, weighs the errors of 8×8 blocks by
+//! their activity, and chooses SAO on deblocked samples.
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
@@ -15,9 +18,11 @@ use super::transform::{forward, forward_dst, inverse, inverse_dst, satd8};
 use super::*;
 use crate::encoder::SpeedPreset;
 use crate::sao::{self, CtbSao};
+use deblock::Edges;
 use heifer_hevc_dec::syntax::SaoParams;
-use search::{Costs, Rates, Search};
+use search::{AllRates, Costs, NEUTRAL, Search, TreeCosts};
 
+mod deblock;
 mod search;
 
 /// Costs count squared errors in units of `(quantization step / 64)²`: the Lagrangian is then the
@@ -27,6 +32,10 @@ const FRACTION: u32 = 6;
 /// Pictures with at most so many tree blocks that are not flat are one substream: starting one per
 /// row, which lets readers use threads, takes up to a tenth of a small file.
 const SMALL: usize = 256;
+
+/// `Medium` raises that limit with the quantization step from this QP on: the rows of coarser
+/// pictures have fewer bits.
+const COARSE_FROM: i32 = 28;
 
 /// The Lagrangian: the cost of a bit.
 const BIT: u32 = 310;
@@ -59,14 +68,14 @@ const MODE_BIT: u32 = 32;
 /// What hiding a sign pays for a level that comes or saves for one that goes, in 1/64 of a level.
 const HIDE: i32 = 16;
 
-/// Whether [`SpeedPreset::Fast`](crate::SpeedPreset::Fast) uses this engine too.
-pub(crate) const SEARCHES_FAST: bool = true;
+/// Of the variance of luma, what that of chroma is at least in pictures that are not nearly grey.
+const COLOURED: f64 = 0.01;
 
 /// Encodes a 4:2:0, 4:4:4 or monochrome picture whose planes were checked by the caller.
 pub(crate) fn encode_lossy(
     width: u32,
     height: u32,
-    planes: Planes16<'_>,
+    rows16: &Rows16<'_>,
     options: &CodingOptions,
     config: &EncoderConfig,
 ) -> EncodedPicture {
@@ -74,13 +83,29 @@ pub(crate) fn encode_lossy(
     let chroma_format = options.chroma_format.idc();
     let half = u32::from(chroma_format == 1);
     let rows = h.div_ceil(CTB);
+    let bit_depth = rows16.bit_depth;
+    let source = &Source {
+        rows: rows16,
+        width: w,
+        height: h,
+        half: half as usize,
+        mono: chroma_format == 0,
+    };
+    let components = if source.mono { 1 } else { 3 };
+    let thorough = config.speed == SpeedPreset::Medium;
+    let rates = (config.speed != SpeedPreset::Fastest).then(|| AllRates::new(thorough));
+    let survey = Survey::new(source, config);
+    let coloured = {
+        let [y, cb, cr] = survey.details.map(|d| d.mean(bit_depth));
+        cb + cr >= COLOURED * y
+    };
     let mut params = StreamParams {
         width: width.next_multiple_of(CTB as u32),
         height: height.next_multiple_of(CTB as u32),
         output_width: width.next_multiple_of(1 + half),
         output_height: height.next_multiple_of(1 + half),
         chroma_format,
-        bit_depth: planes.bit_depth,
+        bit_depth,
         qp: i32::from(config.qp),
         full_range: config.full_range,
         colour: config.colour,
@@ -89,66 +114,79 @@ pub(crate) fn encode_lossy(
         reorder_pics: 0,
         wpp: rows > 1,
         log2_ctb: LOG2_CTB,
-        tu_depth: 0,
+        tu_depth: u8::from(thorough),
         range_tools: RangeTools::default(),
         sao: config.speed != SpeedPreset::Fastest,
         transform_skip: config.speed != SpeedPreset::Fastest,
         qp_delta_depth: 0,
-        // One less in 4:2:0: sizes are chosen for luma only, which costs chroma quality.
-        chroma_qp_offset: chroma_qp_offset(&planes, w, options) - i32::from(chroma_format == 1),
+        // One less in 4:2:0: sizes are chosen for luma only, which costs chroma quality. With more
+        // sizes and modes, only nearly grey pictures need it, where it costs few bits.
+        chroma_qp_offset: chroma_qp_offset(&survey.details, bit_depth, options)
+            - i32::from(chroma_format == 1 && !(thorough && coloured)),
     };
-    let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
-    if let Some((cb, cr)) = planes.chroma {
-        let (w, h) = (w.div_ceil(1 << half), h.div_ceil(1 << half));
-        src.extend([cb, cr].map(|p| Plane::padded(p, w, h, CTB >> half)));
+    let columns = params.width as usize / CTB;
+    if rates.is_some() {
+        // The mean logarithm of a flat block is that of the constant.
+        let busy = survey.energies.iter().filter(|&&e| e > 5.9).count();
+        let coarse = if thorough {
+            (params.qp - COARSE_FROM).clamp(0, 18)
+        } else {
+            0
+        };
+        params.wpp &= busy as f64 > SMALL as f64 * 2f64.powf(f64::from(coarse) / 6.0);
     }
-    let columns = src[0].width / CTB;
-    let mut picture = Picture {
-        width: src[0].width,
+    let picture = Picture {
+        width: params.width as usize,
         height: rows * CTB,
-        src,
+        src: &[],
         half: half as usize,
-        bit_depth: planes.bit_depth,
+        bit_depth,
         qp: params.qp,
         chroma_offset: params.chroma_qp_offset,
-        qps: Vec::new(),
-        energies: Vec::new(),
+        qps: &survey.qps,
+        energies: &survey.energies,
         initial: Contexts::new(params.qp),
         wpp: params.wpp,
-        rates: (config.speed != SpeedPreset::Fastest).then(Rates::new),
+        rates: rates.as_ref(),
+        thorough,
     };
-    picture.adapt_qps(config.threads);
-    if picture.rates.is_some() {
-        // The mean logarithm of a flat block is that of the constant.
-        let busy = picture.energies.iter().filter(|&&e| e > 5.9).count();
-        params.wpp &= busy > SMALL;
-        picture.wpp = params.wpp;
-    }
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
     let coders: Vec<Mutex<Option<(Coder, i32)>>> = (0..=rows).map(|_| Mutex::new(None)).collect();
     let edges: Vec<OnceLock<Edge>> = (0..rows * columns).map(|_| OnceLock::new()).collect();
+    let threads = threads_for(picture.width * picture.height, config.threads).min(rows);
     let mut substreams = code_rows(
         (picture.width, rows),
-        config.threads,
+        threads,
         Scratch::default,
-        |y| picture.decide_row(y),
+        |y, scratch| {
+            // Decisions are made on luma. One thread codes the row next, with all its planes.
+            let count = if threads > 1 { 1 } else { components };
+            let src = &scratch.band.load(source, y, count)[..1];
+            Picture { src, ..picture }.decide_row(y)
+        },
         |y, decided, depths, scratch| {
             let above = (y > 0).then(|| &edges[(y - 1) * columns..][..columns]);
             let here = &edges[y * columns..][..columns];
             let (start, next) = (&starts[y], &starts[y + 1]);
             let coders = [&coders[y], &coders[y + 1]];
-            picture.code_row(
+            let Scratch {
+                bytes,
+                decoded,
+                band,
+            } = scratch;
+            let src = band.load(source, y, components);
+            Picture { src, ..picture }.code_row(
                 (y, decided, depths),
                 (start, above),
                 (next, here),
                 coders,
-                scratch,
+                (bytes, decoded),
             )
         },
     );
     substreams.retain(|s| !s.is_empty());
-    encoded(&params, &substreams)
+    encoded(&params, substreams)
 }
 
 /// The last lines of the planes of a coded tree block, its coding depths there, and its SAO, for
@@ -161,26 +199,31 @@ struct Scratch {
     bytes: Vec<u8>,
     /// The decoded samples of the row, below the last line of the row above.
     decoded: [Vec<u16>; 3],
+    band: Band,
 }
 
+#[derive(Clone, Copy)]
 struct Picture<'a> {
     width: usize,
     height: usize,
-    src: Vec<Plane<'a>>,
+    /// The planes of the row at hand.
+    src: &'a [Plane],
     /// 1 when chroma has half the width and height.
     half: usize,
     bit_depth: u8,
     qp: i32,
     chroma_offset: i32,
     /// The QP of each coding tree block.
-    qps: Vec<i32>,
+    qps: &'a [i32],
     /// How busy each coding tree block is: the mean logarithm of the variance of its
     /// 8×8 blocks.
-    energies: Vec<f64>,
+    energies: &'a [f64],
     initial: Contexts,
     wpp: bool,
     /// For the presets that compare modes and levels by their bits.
-    rates: Option<Rates>,
+    rates: Option<&'a AllRates>,
+    /// Whether to search as `Medium` does.
+    thorough: bool,
 }
 
 /// Quantization with a QP, for blocks of a size.
@@ -221,52 +264,100 @@ impl Quantizer {
     }
 }
 
-impl Picture<'_> {
-    /// The QP of each tree block: lower where the picture is smooth, higher where it is busy, as
+/// The logarithm of the activity of 8×8 samples, as SSIM sees it.
+fn energy(plane: &Plane, x: usize, y: usize, shift: u8) -> f64 {
+    let (mut sum, mut squares) = (0u32, 0u32);
+    for y in y..y + 8 {
+        for &v in &plane.samples[plane.at(x, y)..][..8] {
+            let v = u32::from(v >> shift);
+            sum += v;
+            squares += v * v;
+        }
+    }
+    let variance = f64::from(squares) / 64.0 - f64::from(sum).powi(2) / 4096.0;
+    (2.0 * variance + 58.5).log2()
+}
+
+/// What the coding needs to know of the whole picture.
+struct Survey {
+    /// The QP of each coding tree block.
+    qps: Vec<i32>,
+    energies: Vec<f64>,
+    /// Of the planes, where the offset of chroma depends on them.
+    details: [Detail; 3],
+}
+
+impl Survey {
+    /// The QP of each tree block is lower where the picture is smooth, higher where it is busy, as
     /// in the other presets.
-    fn adapt_qps(&mut self, threads: usize) {
-        let plane = &self.src[0];
-        let columns = self.width / CTB;
-        let shift = self.bit_depth - 8;
-        let energies = for_rows(
-            self.height / CTB,
-            threads,
-            || (),
-            |row, ()| {
-                let energy = |x: usize, y: usize| {
-                    let (mut sum, mut squares) = (0u32, 0u32);
-                    for y in y..y + 8 {
-                        for &v in &plane.samples[y * self.width + x..][..8] {
-                            let v = u32::from(v >> shift);
-                            sum += v;
-                            squares += v * v;
-                        }
-                    }
-                    let variance = f64::from(squares) / 64.0 - f64::from(sum).powi(2) / 4096.0;
-                    (2.0 * variance + 58.5).log2()
-                };
-                (0..columns)
+    fn new(source: &Source<'_>, config: &EncoderConfig) -> Self {
+        let columns = source.width.div_ceil(CTB);
+        let rows = source.height.div_ceil(CTB);
+        let shift = source.rows.bit_depth - 8;
+        let thorough = config.speed == SpeedPreset::Medium;
+        let planes = if source.mono || source.half > 0 && !thorough {
+            1
+        } else {
+            3
+        };
+        let of_rows = for_rows(
+            rows,
+            threads_for(columns * rows * CTB * CTB / 8, config.threads),
+            Band::default,
+            |row, band| {
+                let src = band.load(source, row, planes);
+                let plane = &src[0];
+                let energies = (0..columns)
                     .map(|c| {
                         let (x, y) = (c * CTB, row * CTB);
-                        let windows = (0..16).map(|i| energy(x + i % 4 * 8, y + i / 4 * 8));
+                        let windows =
+                            (0..16).map(|i| energy(plane, x + i % 4 * 8, y + i / 4 * 8, shift));
                         windows.sum::<f64>() / 16.0
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                let mut details = [Detail::default(); 3];
+                if planes == 3 {
+                    let lines = CTB.min(source.height - row * CTB);
+                    for (c, (detail, p)) in details.iter_mut().zip(src).enumerate() {
+                        let half = if c > 0 { source.half } else { 0 };
+                        let at = p.at(0, (row * CTB) >> half);
+                        let samples = &p.samples[at..][..(lines >> half) * p.width];
+                        *detail = Detail::of(samples, p.width, source.width >> half);
+                    }
+                }
+                (energies, details)
             },
-        )
-        .concat();
+        );
+        let mut details = [Detail::default(); 3];
+        for (_, of_row) in &of_rows {
+            for (all, of_row) in details.iter_mut().zip(of_row) {
+                all.add(of_row);
+            }
+        }
+        let energies: Vec<f64> = of_rows.into_iter().flat_map(|(e, _)| e).collect();
         let mean = energies.iter().sum::<f64>() / energies.len() as f64;
-        let strength = if self.rates.is_some() { 1.6 } else { 1.4 };
-        self.qps = energies
+        let strength = if config.speed == SpeedPreset::Fastest {
+            1.4
+        } else {
+            1.6
+        };
+        let qp = i32::from(config.qp);
+        let qps = energies
             .iter()
             .map(|e| {
                 let delta = (strength * (e - mean)).round() as i32;
-                (self.qp + delta.clamp(-8, 8)).clamp(0, 51)
+                (qp + delta.clamp(-8, 8)).clamp(0, 51)
             })
             .collect();
-        self.energies = energies;
+        Self {
+            qps,
+            energies,
+            details,
+        }
     }
+}
 
+impl Picture<'_> {
     /// The QPs of the three planes for a luma QP, with the offset of the bit depth.
     fn plane_qps(&self, qp: i32) -> [i32; 3] {
         let c = (qp + self.chroma_offset).max(-6 * (i32::from(self.bit_depth) - 8));
@@ -294,7 +385,7 @@ impl Picture<'_> {
         (next, edges): (&OnceLock<Contexts>, &[OnceLock<Edge>]),
         // Without a substream per row, the coder and its last QP go from row to row.
         [coder_above, coder_below]: [&Mutex<Option<(Coder, i32)>>; 2],
-        scratch: &mut Scratch,
+        (bytes, decoded): (&mut Vec<u8>, &mut [Vec<u16>; 3]),
     ) -> Vec<u8> {
         let _contexts = Release(next, || self.initial);
         let _edges: Vec<_> = edges
@@ -302,13 +393,12 @@ impl Picture<'_> {
             .map(|e| Release(e, || ([[0; CTB]; 3], [0; CTB / 8], SaoParams::default())))
             .collect();
         let y0 = row * CTB;
+        let decided_units = decided.take_units();
         let Decided {
             modes: decided_modes,
-            units: decided_units,
             ends,
             ..
         } = decided;
-        let Scratch { bytes, decoded } = scratch;
         let mut searched = self.rates.as_ref().map(|_| Modes::new(self.width, y0));
         let mut found = Vec::new();
         let mut depths = depths.clone();
@@ -352,10 +442,18 @@ impl Picture<'_> {
             let target = self.qps[row * columns + i];
             let quantizers = self.quantizers(target);
             let mut modes = decided_modes;
-            let costs = self
-                .rates
-                .as_ref()
-                .map(|r| Costs::new(r, &coder.contexts.models));
+            let models = &coder.contexts.models;
+            let costs = self.rates.map(|rates| {
+                let mut classes = [NEUTRAL; 16];
+                if self.thorough {
+                    let shift = self.bit_depth - 8;
+                    classes = search::classes(std::array::from_fn(|k| {
+                        let (x, y) = (i * CTB + k % 4 * 8, y0 + k / 4 * 8);
+                        energy(&self.src[0], x, y, shift)
+                    }));
+                }
+                TreeCosts::new(rates, classes, models)
+            });
             let mut chosen = None;
             if let (Some(costs), Some(searched)) = (&costs, &mut searched) {
                 found.clear();
@@ -374,7 +472,7 @@ impl Picture<'_> {
                 decoded,
                 levels: &mut levels,
                 exact: &mut exact,
-                costs: costs.as_ref(),
+                costs: costs.as_ref().map(TreeCosts::chroma),
                 chosen,
                 y0,
             };
@@ -388,7 +486,7 @@ impl Picture<'_> {
             let mut sao = SaoParams::default();
             if self.rates.is_some() {
                 let up = above.and_then(|a| a[i].get()).map(|e| e.2);
-                let choice = self.choose_sao(i * CTB, y0, block.decoded, target, left, up);
+                let choice = self.choose_sao((i * CTB, y0), block.decoded, target, left, up, units);
                 let mut code = |model: Option<usize>, value: u32, bits: u32| match model {
                     Some(model) => coder.bin(model, value != 0),
                     None => coder.bypass(value, bits),
@@ -526,7 +624,7 @@ impl Picture<'_> {
         let mut split = SMALL_BITS * BIT;
         for (k, block) in blocks.iter_mut().enumerate() {
             let (x, y) = (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
-            let at = y * p.width + x;
+            let at = p.at(x, y);
             let mut refs = Refs::EMPTY;
             let around = Around::new(x, y, 4, self.width);
             refs.read(&p.samples, p.width, at, 4, around, self.bit_depth);
@@ -594,7 +692,7 @@ impl Picture<'_> {
         modes: &Modes,
     ) -> (u32, u8) {
         let p = &self.src[0];
-        let at = y * p.width + x;
+        let at = p.at(x, y);
         let mut refs = Refs::EMPTY;
         let around = Around::new(x, y, N, self.width);
         refs.read(&p.samples, p.width, at, N, around, self.bit_depth);
@@ -670,11 +768,8 @@ impl Picture<'_> {
     /// Decodes a unit; its levels go from the 4×4 block `first` of those of the tree block.
     fn decode_unit(&self, unit: &Unit, first: usize, block: &mut Block<'_>) -> Coded {
         let colour = self.src.len() == 3;
-        // In 4:2:0 the chroma of four 4×4 blocks is one block.
-        let blocks = if unit.four { 4 } else { 1 };
-        let chroma_blocks = if self.half == 1 { 1 } else { blocks };
-        let log2 = unit.log2 - u8::from(unit.four);
-        let log2_chroma = if self.half == 1 { unit.log2 - 1 } else { log2 };
+        let (blocks, log2) = unit.transforms();
+        let (chroma_blocks, log2_chroma) = self.chroma_transforms(unit);
         // The chroma modes, and their `intra_chroma_pred_mode`: 4 is the mode of luma.
         let mut chroma_modes = unit.blocks.map(|b| (b.mode, 4, [false; 2]));
         let mut coded = [[false; 3]; 4];
@@ -685,18 +780,20 @@ impl Picture<'_> {
             4 => self.code_block::<16, 8>(at, k, block),
             _ => self.code_block::<32, 16>(at, k, block),
         };
-        let place = |k: usize| (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
+        let place = |k: usize| (unit.x + ((k & 1) << log2), unit.y + ((k >> 1) << log2));
+        let of_luma = 1 << (2 * (log2 - 2));
+        let of_chroma = 1 << (2 * (log2_chroma - 2));
         for (k, coded) in coded.iter_mut().enumerate().take(blocks) {
             let (x, y) = place(k);
             let Some(chosen) = &block.chosen else {
                 let at = (0, x, y, unit.blocks[k].mode, unit.skips[k]);
-                coded[0] = code(at, first + k, log2, block);
+                coded[0] = code(at, first + k * of_luma, log2, block);
                 continue;
             };
             let n = 1 << (log2 - 2);
             let from = y % CTB / 4 * 8 + x % CTB / 4;
             let mut any = 0;
-            let lines = block.levels[0][first + k..].chunks_mut(n).take(n);
+            let lines = block.levels[0][first + k * of_luma..].chunks_mut(n).take(n);
             for (line, chosen) in lines.zip(chosen[from..].chunks(8)) {
                 line.copy_from_slice(&chosen[..n]);
                 any |= line.as_flattened().iter().fold(0, |a, l| a | l);
@@ -706,9 +803,16 @@ impl Picture<'_> {
         // Block by block: the choice of a chroma mode reads the decoded neighbours of both planes.
         for k in 0..if colour { chroma_blocks } else { 0 } {
             let (x, y) = place(k);
-            if let Some(costs) = block.costs {
+            if unit.split && k > 0 {
+                chroma_modes[k] = chroma_modes[0];
+            } else if let Some(costs) = block.costs {
                 let mode = unit.blocks[k].mode;
-                chroma_modes[k] = match log2_chroma {
+                let whole = if unit.four {
+                    log2_chroma
+                } else {
+                    unit.log2 - self.half as u8
+                };
+                chroma_modes[k] = match whole {
                     2 => self.chroma_mode::<4, 2>(costs, (x, y), mode, block),
                     3 => self.chroma_mode::<8, 4>(costs, (x, y), mode, block),
                     4 => self.chroma_mode::<16, 8>(costs, (x, y), mode, block),
@@ -718,7 +822,12 @@ impl Picture<'_> {
             for c in 1..3 {
                 let (mode, _, skips) = chroma_modes[k];
                 let at = (c, x, y, mode, skips[c - 1]);
-                coded[k][c] = code(at, (first >> (2 * self.half)) + k, log2_chroma, block);
+                coded[k][c] = code(
+                    at,
+                    (first >> (2 * self.half)) + k * of_chroma,
+                    log2_chroma,
+                    block,
+                );
             }
         }
         Coded {
@@ -728,13 +837,22 @@ impl Picture<'_> {
         }
     }
 
+    /// The number of transform blocks of each chroma plane, and the logarithm of their size. In
+    /// 4:2:0 the chroma of four 4×4 blocks is one block.
+    fn chroma_transforms(&self, unit: &Unit) -> (usize, u8) {
+        let (blocks, log2) = unit.transforms();
+        match (self.half, log2) {
+            (1, 2) => (1, 2),
+            (1, _) => (blocks, log2 - 1),
+            _ => (blocks, log2),
+        }
+    }
+
     /// Codes a unit.
     fn code_unit(&self, coder: &mut Coder, unit: &Unit, decoded: &Coded, block: &mut Block<'_>) {
         let colour = self.src.len() == 3;
-        let blocks = if unit.four { 4 } else { 1 };
-        let chroma_blocks = if self.half == 1 { 1 } else { blocks };
-        let log2 = unit.log2 - u8::from(unit.four);
-        let log2_chroma = if self.half == 1 { unit.log2 - 1 } else { log2 };
+        let (blocks, log2) = unit.transforms();
+        let (chroma_blocks, log2_chroma) = self.chroma_transforms(unit);
         let &Coded {
             first,
             chroma_modes,
@@ -745,12 +863,18 @@ impl Picture<'_> {
         }
         code_modes(coder, unit, block.modes);
         if colour {
-            for &(_, index, _) in &chroma_modes[..chroma_blocks] {
+            for &(_, index, _) in &chroma_modes[..if unit.four { chroma_blocks } else { 1 }] {
                 coder.bin(ctx::INTRA_CHROMA_PRED_MODE, index < 4);
                 if index < 4 {
                     coder.bypass(index, 2);
                 }
             }
+        }
+        if self.thorough && !unit.four {
+            coder.bin(
+                ctx::SPLIT_TRANSFORM_FLAG + 5 - usize::from(unit.log2),
+                unit.split,
+            );
         }
         let any = [1, 2].map(|c| coded.iter().any(|k| k[c]));
         if colour {
@@ -768,7 +892,7 @@ impl Picture<'_> {
                     }
                 }
             }
-            coder.bin(ctx::CBF_LUMA + usize::from(!unit.four), coded[k][0]);
+            coder.bin(ctx::CBF_LUMA + usize::from(blocks == 1), coded[k][0]);
             if coded[k][0] || chroma.contains(&true) {
                 if let Some(delta) = block.delta.take() {
                     code_qp_delta(coder, delta);
@@ -779,7 +903,13 @@ impl Picture<'_> {
                 if self.rates.is_some() && log2 == 2 {
                     coder.bin(ctx::TRANSFORM_SKIP_FLAG_LUMA, unit.skips[k]);
                 }
-                code_levels(coder, &block.levels[0][first + k..], log2, true, scan);
+                code_levels(
+                    coder,
+                    &block.levels[0][first + (k << (2 * (log2 - 2)))..],
+                    log2,
+                    true,
+                    scan,
+                );
             }
             // One block of chroma comes after the last one of luma.
             let k = if chroma_blocks == blocks {
@@ -795,7 +925,8 @@ impl Picture<'_> {
                     if self.rates.is_some() && log2_chroma == 2 {
                         coder.bin(ctx::TRANSFORM_SKIP_FLAG_CHROMA, chroma_modes[k].2[c - 1]);
                     }
-                    let levels = &block.levels[c][(first >> (2 * self.half)) + k..];
+                    let at = (first >> (2 * self.half)) + (k << (2 * (log2_chroma - 2)));
+                    let levels = &block.levels[c][at..];
                     code_levels(coder, levels, log2_chroma, false, scan);
                 }
             }
@@ -806,17 +937,19 @@ impl Picture<'_> {
     /// those on the right and below are not known.
     fn choose_sao(
         &self,
-        x: usize,
-        y: usize,
+        (x, y): (usize, usize),
         decoded: &[Vec<u16>; 3],
         qp: i32,
         left: Option<SaoParams>,
         up: Option<SaoParams>,
+        units: &[Unit],
     ) -> (CtbSao, SaoParams) {
+        let edges = self.thorough.then(|| Edges::of(units, x > 0));
+        let qps = self.plane_qps(qp);
         // With the sample on the left and that above, where there are some.
-        let (before, over) = (usize::from(x > 0), usize::from(y > 0));
-        let mut rec = [0u16; (CTB + 1) * (CTB + 1)];
-        let mut wanted = [0u16; (CTB + 1) * (CTB + 1)];
+        let (before, over) = (4 * usize::from(x > 0), usize::from(y > 0));
+        let mut rec = [0u16; (CTB + 4) * (CTB + 1)];
+        let mut wanted = [0u16; (CTB + 4) * (CTB + 1)];
         let mut all = Vec::with_capacity(3);
         for (c, src) in self.src.iter().enumerate() {
             let half = if c > 0 { self.half } else { 0 };
@@ -830,13 +963,21 @@ impl Picture<'_> {
             {
                 line.copy_from_slice(&d[..w]);
             }
-            let from = ((y >> half) - over) * stride + (x >> half) - before;
+            let from = src.at((x >> half) - before, (y >> half) - over);
             for (line, s) in wanted
                 .chunks_mut(w)
                 .zip(src.samples[from..].chunks(stride))
                 .take(h)
             {
                 line.copy_from_slice(&s[..w]);
+            }
+            if let Some(edges) = &edges {
+                edges.filter(
+                    (&mut rec, w, over * w + before),
+                    (c == 0, half),
+                    qps[c],
+                    self.bit_depth,
+                );
             }
             let area = (before, over, n, n);
             all.push(sao::stats(
@@ -956,7 +1097,7 @@ impl Picture<'_> {
         let stride = self.width >> half;
         let smoothed = (c == 0 || self.half == 0) && smooths(mode, N);
         let pred = self.predicted::<N>(c, &refs[usize::from(smoothed)], mode);
-        let from = (y >> half) * stride + (x >> half);
+        let from = self.src[c].at(x >> half, y >> half);
         let mut r = [[0i32; N]; N];
         for (j, (r, p)) in r.iter_mut().zip(&pred).enumerate() {
             let row = &self.src[c].samples[from + j * stride..][..N];
