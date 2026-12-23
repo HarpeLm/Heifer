@@ -10,6 +10,7 @@ use crate::scan::tiles_fit;
 use crate::sei::{PictureHash, parse_picture_hash};
 use crate::slice::SliceHeader;
 use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
+use crate::wavefront;
 
 /// Options for [`decode_picture`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,6 +24,9 @@ pub struct DecodeOptions {
     /// Maximum picture size, in luma samples, accepted before allocating memory (protects
     /// against malicious streams). `0` means [`DEFAULT_MAX_PIXELS`].
     pub max_pixels: u64,
+    /// Number of threads that may share the work of a large picture; `0` and `1` use only the
+    /// calling thread. The picture is the same whatever the number.
+    pub max_threads: usize,
 }
 
 /// Construction methods: they keep working when new options are added, unlike a struct
@@ -34,6 +38,7 @@ impl DecodeOptions {
             skip_loop_filters: false,
             verify_hash: false,
             max_pixels: 0,
+            max_threads: 1,
         }
     }
 
@@ -55,6 +60,13 @@ impl DecodeOptions {
     #[must_use]
     pub const fn with_max_pixels(mut self, max_pixels: u64) -> Self {
         self.max_pixels = max_pixels;
+        self
+    }
+
+    /// Sets [`max_threads`](Self::max_threads).
+    #[must_use]
+    pub const fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = max_threads;
         self
     }
 }
@@ -100,6 +112,37 @@ enum ReconState<'a> {
 }
 
 impl<'a> ReconState<'a> {
+    /// Threads only pay for themselves on pictures of some size.
+    fn set_threads(&mut self, max_threads: usize) {
+        const PIXELS_PER_THREAD: usize = 1 << 17;
+        let threads =
+            |[w, h, ..]: [u32; 2]| max_threads.min(w as usize * h as usize / PIXELS_PER_THREAD);
+        match self {
+            Self::U8 { recon, .. } => {
+                recon.threads = threads([recon.frame.widths[0], recon.frame.heights[0]]);
+            }
+            Self::U16(recon) => {
+                recon.threads = threads([recon.frame.widths[0], recon.frame.heights[0]]);
+            }
+        }
+    }
+
+    fn threads(&self) -> usize {
+        match self {
+            Self::U8 { recon, .. } => recon.threads,
+            Self::U16(recon) => recon.threads,
+        }
+    }
+
+    /// Decodes a picture by rows of CTBs, and tells whether it worked.
+    fn decode_rows(&mut self, header: &SliceHeader, qp: i32, rows: &[&[u8]]) -> bool {
+        match self {
+            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows),
+            Self::U16(recon) => wavefront::decode(recon, header, qp, rows),
+        }
+        .is_ok()
+    }
+
     fn start_slice(&mut self, header: &SliceHeader) {
         match self {
             Self::U8 { recon, .. } => recon.start_slice(header),
@@ -209,20 +252,23 @@ fn decode_picture_with_workspace(
     ws: &mut DecodeWorkspace,
     allow_u8: bool,
 ) -> Result<DecodeMeta, Error> {
-    let nals: Vec<NalUnit<'_>> = split_annex_b(stream)
-        .map(NalUnit::parse)
+    let nals: Vec<(&[u8], NalUnit<'_>)> = split_annex_b(stream)
+        .map(|nal| Ok((nal, NalUnit::parse(nal)?)))
         .collect::<Result<_, _>>()?;
     // Parameter sets are activated in stream order: those sent before the first slice are
     // used for the first picture (later ones may redefine the same IDs for following pictures).
     let mut sets = ParameterSets::default();
-    for nal in nals.iter().take_while(|n| !n.header.unit_type.is_slice()) {
+    for (_, nal) in nals
+        .iter()
+        .take_while(|(_, n)| !n.header.unit_type.is_slice())
+    {
         sets.add(nal)?;
     }
 
     let mut state: Option<(Picture<'_>, ReconState<'_>)> = None;
     let mut previous: Option<SliceHeader> = None;
     let mut hash: Option<PictureHash> = None;
-    for nal in &nals {
+    for (escaped, nal) in &nals {
         match nal.header.unit_type {
             // The hash of a picture is sent in a suffix SEI after its slices.
             NalUnitType::SuffixSei if state.is_some() && hash.is_none() && options.verify_hash => {
@@ -296,8 +342,19 @@ fn decode_picture_with_workspace(
             ));
         }
         recon_state.start_slice(&header);
-        let data = &nal.rbsp[header.header_size..];
-        recon_state.decode_slice(pic, &header, header.slice_qp_y(&sets)?, data)?;
+        let qp = header.slice_qp_y(&sets)?;
+        recon_state.set_threads(options.max_threads);
+        let rows = (recon_state.threads() > 1)
+            .then(|| wavefront::substreams(&header, sps, pps, &escaped[2..], &nal.rbsp))
+            .flatten();
+        // A picture whose rows do not decode side by side is decoded in order, which tells what
+        // is wrong with it, if anything.
+        if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows)) {
+            pic.decoded_ctbs = pic.layout.width * pic.layout.height;
+        } else {
+            let data = &nal.rbsp[header.header_size..];
+            recon_state.decode_slice(pic, &header, qp, data)?;
+        }
         if !header.dependent_slice_segment_flag {
             previous = Some(header);
         }
@@ -308,7 +365,16 @@ fn decode_picture_with_workspace(
     }
     let sps: &Sps = pic.sps;
     let has_crop = !allow_u8 && sps.conf_win_offsets != [0; 4];
-    ws.pic = pic.into_buffers();
+    // Kept for the next picture if small, as grid tiles are; it would only add to the peak
+    // memory of a large one.
+    let pixels =
+        u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples);
+    let keep_buffers = pixels <= 1 << 22;
+    if keep_buffers {
+        ws.pic = pic.into_buffers();
+    } else {
+        drop(pic);
+    }
     match recon_state {
         ReconState::U8 {
             recon,
@@ -319,7 +385,9 @@ fn decode_picture_with_workspace(
                 recon.finish_into_buffers_8(options.skip_loop_filters, orig_frame, orig_sao);
             ws.frame8 = frame8;
             ws.sao_scratch8 = sao8;
-            ws.recon = buf;
+            if keep_buffers {
+                ws.recon = buf;
+            }
             let check = check_hash(&hash, options.skip_loop_filters, |h| {
                 h.compute_like_8(&ws.frame8)
             })?;
@@ -333,6 +401,11 @@ fn decode_picture_with_workspace(
         }
         ReconState::U16(recon) => {
             ws.recon = recon.finish_into_buffers(options.skip_loop_filters);
+            if !keep_buffers {
+                let frame = std::mem::take(&mut ws.recon.frame);
+                ws.recon = ReconstructorBuffers::default();
+                ws.recon.frame = frame;
+            }
             let check = check_hash(&hash, options.skip_loop_filters, |h| {
                 h.compute_like(&ws.recon.frame)
             })?;
