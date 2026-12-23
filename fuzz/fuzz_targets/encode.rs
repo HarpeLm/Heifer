@@ -64,8 +64,25 @@ fuzz_target!(|data: &[u8]| {
     let options = CodingOptions::new(chroma_format, lossless);
     let picture =
         encode_picture16_with(w, h, planes, &options, &config).expect("valid input must encode");
-    let frame = decode_picture(&picture.annex_b(), DecodeOptions::default())
+    let stream = picture.annex_b();
+    let threaded = encode_picture16_with(w, h, planes, &options, &config.with_threads(3))
+        .expect("valid input must encode");
+    assert!(
+        threaded.annex_b() == stream,
+        "the stream depends on the threads"
+    );
+    let frame = decode_picture(&stream, DecodeOptions::default())
         .expect("the encoder's stream must decode");
+    let threaded = decode_picture(&stream, DecodeOptions::default().with_max_threads(4))
+        .expect("the encoder's stream must decode on several threads");
+    assert!(threaded == frame, "the picture depends on the threads");
+    if lossless {
+        assert!(frame.planes[0] == y, "lossless luma differs");
+        assert!(
+            !colour || (frame.planes[1] == cb && frame.planes[2] == cr),
+            "lossless chroma differs"
+        );
+    }
     assert_eq!(
         (frame.widths[0], frame.heights[0]),
         (picture.width, picture.height)
