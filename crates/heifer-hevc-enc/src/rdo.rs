@@ -248,6 +248,24 @@ pub(crate) fn rdoq(
         let right = xs + 1 < sb_width && (coded_sb & (1u64 << ((ys << 3) | (xs + 1)))) != 0;
         let below = ys + 1 < sb_width && (coded_sb & (1u64 << (((ys + 1) << 3) | xs))) != 0;
         let prev_csbf = u8::from(right) | (u8::from(below) << 1);
+        let sb_base = sb * 16;
+        // Nothing rounds above 0 in most sub-blocks: they are dropped.
+        if sb > 0
+            && sb < last_sb
+            && !magnitudes[sb_base..sb_base + 16]
+                .iter()
+                .fold(false, |any, &e| any | (e >= 0.5))
+        {
+            for g in sb_base..sb_base + 16 {
+                let e = magnitudes[g];
+                chosen[g] = 0;
+                cost_level[g] = e * e;
+                cost_zero[g] = e * e;
+            }
+            let inc = usize::from(prev_csbf != 0) + if luma { 0 } else { 2 };
+            sb_flag[sb] = lambda * ctx_bits(ctx::CODED_SUB_BLOCK_FLAG + inc, false);
+            continue;
+        }
         let mut ctx_set = if sb == 0 || !luma { 0 } else { 2 };
         if greater1_ctx_state == 0 {
             ctx_set += 1;
@@ -269,7 +287,6 @@ pub(crate) fn rdoq(
         let (mut count, mut seen_g1, mut rice) = (0usize, false, 0u32);
         let sig_ctxs = sig_ctx_table(log2_size, scan, luma, prev_csbf, xs + ys == 0);
         let top = if sb == last_sb { last_start % 16 } else { 15 };
-        let sb_base = sb * 16;
         let mut coded_cost = 0.0f32;
         let mut zero_cost = 0.0f32;
         let mut any = false;
