@@ -548,7 +548,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             let picture = decode_coded(frame, &self.slots, 1, self.max_pixels, &self.out)?;
             return Ok(self.publish(picture));
         }
-        let state = begin::<S>(frame, &self.slots, self.max_pixels, false)?;
+        let state = begin::<S>(frame, &self.slots, self.max_pixels, false, true)?;
         let _ = self
             .begun
             .set((state.refs.clone(), Arc::clone(&state.motion_field)));
@@ -699,6 +699,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let mut above = before.map(|before| lock(&self.rows[before]));
         let mut samples = lock(&self.rows[row]);
         state.restore_row(
+            &state.lr_units,
             above.as_mut().map(|s| s.bands(row - 1)).as_deref_mut(),
             &mut samples.bands(row),
             before.map(edges).transpose()?,
