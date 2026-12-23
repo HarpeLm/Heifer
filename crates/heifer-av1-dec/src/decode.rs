@@ -619,7 +619,8 @@ fn decode_coded_typed<S: Sample>(
         && ti.mi_row_starts[1..tile_rows].iter().all(|&r| r % 16 == 0);
     let threads = if pipelined {
         // Threads in excess wait for the tiles of an inter frame, and wake each other up.
-        let tile_area = fh.frame_width as usize * fh.frame_height as usize / frame.tiles.len();
+        let area = (fh.frame_width as usize).saturating_mul(fh.frame_height as usize);
+        let tile_area = area / frame.tiles.len();
         threads.min(frame.tiles.len() * (1 + tile_area / (2 * INTER_AREA)))
     } else {
         threads
