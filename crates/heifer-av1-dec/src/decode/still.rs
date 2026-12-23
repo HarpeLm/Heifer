@@ -156,7 +156,7 @@ pub(super) fn threads(frame: &CodedFrame<'_>, threads: usize) -> usize {
     let area = fh.frame_width as usize * fh.frame_height as usize;
     // With intra block copy, there is little to paint, and no filter.
     threads.min(if fh.allow_intrabc {
-        tiles.max(1 + (area >> 19))
+        tiles
     } else {
         1 + (area >> 15)
     })
