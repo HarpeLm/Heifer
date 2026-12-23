@@ -153,6 +153,26 @@ impl<'a> SymbolDecoder<'a> {
         self.finish_symbol(cdf, symbol, prev, cur)
     }
 
+    /// [`SymbolDecoder::symbol`] where the first symbol is much more likely than the others.
+    #[inline(always)]
+    pub(crate) fn symbol_likely_first<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
+        if L == 3 {
+            return self.symbol(cdf);
+        }
+        let n = L - 1;
+        let f = ((1 << 15) - u32::from(cdf[0])) >> EC_PROB_SHIFT;
+        let v = (((self.range >> 8) * f) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * (n - 1) as u32;
+        if self.value() < v {
+            return self.symbol(cdf);
+        }
+        self.window -= u64::from(v) << 48;
+        self.renormalize(self.range - v);
+        if !self.disable_update {
+            adapt(cdf, 0);
+        }
+        0
+    }
+
     /// `read_symbol()` with a CDF of 2 symbols: its first value and its counter.
     #[inline(always)]
     pub(crate) fn symbol2(&mut self, [first, count]: &mut [u16; 2]) -> bool {
