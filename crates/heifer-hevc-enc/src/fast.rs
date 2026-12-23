@@ -294,7 +294,7 @@ impl<T, F: Fn() -> T> Drop for Release<'_, T, F> {
 
 /// Runs `row(y, state)` for every row, each worker with its own state from `new`, on `threads`
 /// threads; the results are in order.
-fn for_rows<S, T: Send>(
+pub(crate) fn for_rows<S, T: Send>(
     rows: usize,
     threads: usize,
     new: impl Fn() -> S + Sync,

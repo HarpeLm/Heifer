@@ -9,21 +9,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
-use crate::nal::emulation_prevention_bytes;
+use crate::nal::{emulation_prevention_bytes, unescape_rbsp};
 use crate::params::{Pps, Sps};
 use crate::recon::{PlaneSample, ReconFrame, Reconstructor};
 use crate::slice::{SliceHeader, SliceType};
 use crate::syntax::{PackedContexts, Picture, SaoParams, Sink, decode_ctb_row};
 
-/// The substream of every row of CTBs, if the slice covers the whole picture as a wavefront.
-/// `payload` is the NAL unit after its header, `rbsp` the same without its emulation prevention
-/// bytes, which the entry points count.
+/// The substream of every row of CTBs, if the slice covers the whole picture as a wavefront: parts
+/// of `payload`, the NAL unit after its header, with its emulation prevention bytes, which the
+/// entry points count.
 pub(crate) fn substreams<'d>(
     header: &SliceHeader,
     sps: &Sps,
     pps: &Pps,
-    payload: &[u8],
-    rbsp: &'d [u8],
+    payload: &'d [u8],
 ) -> Option<Vec<&'d [u8]>> {
     let rows = sps.pic_size_in_ctbs().1 as usize;
     if !pps.entropy_coding_sync_enabled_flag
@@ -35,18 +34,25 @@ pub(crate) fn substreams<'d>(
     {
         return None;
     }
-    let removed: Vec<usize> = emulation_prevention_bytes(payload).collect();
-    let mut start = header.header_size;
-    let before_start = |&(i, p): &(usize, &usize)| p - i <= start;
-    let mut position = start + removed.iter().enumerate().take_while(before_start).count();
+    let size = header.header_size;
+    let in_header = emulation_prevention_bytes(payload)
+        .enumerate()
+        .take_while(|&(i, p)| p - i <= size)
+        .count();
+    let mut start = size + in_header;
     let mut out = Vec::with_capacity(rows);
     for &size in &header.entry_point_offsets {
-        position = position.checked_add(size as usize)?;
-        let end = position - removed.partition_point(|&p| p < position);
-        out.push(rbsp.get(start..end)?);
+        let end = start.checked_add(size as usize)?;
+        let row = payload.get(start..end)?;
+        // The bit that ends a row makes its last byte non-zero. After zeros, the next row could
+        // start with an emulation prevention byte, unseen when rows are unescaped apart.
+        if row.last().is_none_or(|&b| b == 0) {
+            return None;
+        }
+        out.push(row);
         start = end;
     }
-    out.push(rbsp.get(start..)?);
+    out.push(payload.get(start..)?);
     Some(out)
 }
 
@@ -213,7 +219,7 @@ where
                 &mut pic,
                 header,
                 slice_qp_y,
-                substreams[r],
+                &unescape_rbsp(substreams[r]),
                 r + 1 == rows.len(),
                 &mut recon,
                 |cx, pic, recon| {

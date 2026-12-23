@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::params::{Pps, Sps};
 use crate::recon::PlaneSample;
 use crate::scan::CtbLayout;
-use crate::syntax::SaoParams;
+use crate::syntax::{SaoParams, reset_grid};
 
 /// Per-slice parameters used by the filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,25 +61,16 @@ impl FilterInfo {
         let n = w4 * h4;
         self.w4 = w4;
         self.h4 = h4;
-        self.edges.clear();
-        self.edges.resize(n, 0);
+        reset_grid(&mut self.edges, n);
         self.intra.clear();
         self.intra.resize(n, true);
-        self.coded.clear();
-        self.coded.resize(n, false);
+        reset_grid(&mut self.coded, n);
         self.motion.clear();
-        self.qp_y.clear();
-        self.qp_y.resize(n, 0);
-        self.no_filter.clear();
-        self.no_filter.resize(n, false);
-        self.slice.clear();
-        self.slice.resize(n, 0);
+        reset_grid(&mut self.qp_y, n);
+        reset_grid(&mut self.no_filter, n);
+        reset_grid(&mut self.slice, n);
         self.slices.clear();
-        self.sao.clear();
-        self.sao.resize(
-            (layout.width * layout.height) as usize,
-            SaoParams::default(),
-        );
+        reset_grid(&mut self.sao, (layout.width * layout.height) as usize);
     }
 
     fn at(&self, x: u32, y: u32) -> usize {

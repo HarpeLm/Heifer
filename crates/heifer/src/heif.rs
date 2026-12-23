@@ -14,9 +14,10 @@ use heifer_hevc_dec::{
     params::ParameterSets,
 };
 use heifer_isobmff::boxes::{ColorInfo, FileType, Property};
+use heifer_isobmff::hevc_nal_units;
 use hevc::{
     CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, SequenceDecoder,
-    decode_picture_view_into,
+    decode_units_view_into,
 };
 #[cfg(not(feature = "heic"))]
 pub(crate) use hevc::{sps_from_config, sps_pixels, vui_colour};
@@ -2019,23 +2020,17 @@ fn decode_hvc1<S: Sample>(
             .with_max_pixels(coded_pixels(file, id, max_pixels)?)
             .with_max_threads(options.threads()))
     };
-    let mut bitstream = Vec::new();
     let mut workspace = DecodeWorkspace::default();
     let predicted;
     let (mut image, size) = {
         let view = match file.referenced_items(id, b"pred") {
-            [] => {
-                file.hevc_bitstream_into(id, &mut bitstream)?;
-                decode_picture_view_into(&bitstream, hevc_options(id)?, &mut workspace)?.0
-            }
+            [] => decode_hevc_item(file, id, hevc_options(id)?, &mut workspace)?,
             refs => {
-                predicted = decode_predicted(file, refs, id, hevc_options(id)?, &mut bitstream)?;
+                predicted = decode_predicted(file, refs, id, hevc_options(id)?)?;
                 let crop = CropWindow::full(predicted.widths, predicted.heights);
                 DecodedFrameView::U16(&predicted, crop)
             }
         };
-        // Not needed any more, when the memory of the image comes on top.
-        bitstream = Vec::new();
         // `ispe` is authoritative; HEVC may code a slightly larger picture.
         let (width, height) = match file.image_size(id)? {
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
@@ -2075,8 +2070,7 @@ fn decode_hvc1<S: Sample>(
             attach_alpha_image(&mut image, &alpha)?;
             break;
         }
-        file.hevc_bitstream_into(aux, &mut bitstream)?;
-        let (alpha, _) = decode_picture_view_into(&bitstream, hevc_options(aux)?, &mut workspace)?;
+        let alpha = decode_hevc_item(file, aux, hevc_options(aux)?, &mut workspace)?;
         // The alpha plane is the luma of the auxiliary image, with its own range.
         let range = color_params_view(file, aux, &alpha)?;
         attach_alpha_view(&mut image, &alpha, range.full_range)?;
@@ -2193,15 +2187,26 @@ fn decode_predicted(
     refs: &[ItemId],
     id: ItemId,
     options: DecodeOptions,
-    bitstream: &mut Vec<u8>,
 ) -> Result<Frame, Error> {
     let mut decoder = SequenceDecoder::new(options);
     for &item in refs {
-        file.hevc_bitstream_into(item, bitstream)?;
-        decoder.decode(bitstream)?;
+        decoder.decode(&file.hevc_bitstream(item)?)?;
     }
-    file.hevc_bitstream_into(id, bitstream)?;
-    Ok(decoder.decode(bitstream)?)
+    Ok(decoder.decode(&file.hevc_bitstream(id)?)?)
+}
+
+/// Decodes the picture of an `hvc1` item, whose data are only copied if the file scatters them.
+fn decode_hevc_item<'w>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    options: DecodeOptions,
+    workspace: &'w mut DecodeWorkspace,
+) -> Result<DecodedFrameView<'w>, Error> {
+    let missing = heifer_isobmff::Error::MissingBox(FourCC(*b"hvcC"));
+    let config = file.hevc_config(id)?.ok_or(missing)?;
+    let data = file.item_data(id)?;
+    let units = hevc_nal_units(config, &data)?;
+    Ok(decode_units_view_into(units, options, workspace)?.0)
 }
 
 /// Whether an `auxC` / `auxi` type denotes an alpha plane.
@@ -2417,7 +2422,6 @@ pub(crate) fn fusable_grid_transforms(
 /// Reusable per-worker decode buffers for plain grid tiles (`48`–`768` tiles per photo).
 #[derive(Default)]
 pub(crate) struct TileDecodeWorkspace {
-    pub(crate) bitstream: Vec<u8>,
     pub(crate) hevc: DecodeWorkspace,
     #[cfg(feature = "avif")]
     pub(crate) av1: Option<av1::Av1Frame>,
@@ -2559,14 +2563,10 @@ pub(crate) fn decode_plain_tile<'w>(
         )?);
         frame.as_view()
     } else {
-        file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
-        decode_picture_view_into(&ws.bitstream, hevc_options, &mut ws.hevc)?.0
+        decode_hevc_item(file, tile_id, hevc_options, &mut ws.hevc)?
     };
     #[cfg(not(feature = "avif"))]
-    let view = {
-        file.hevc_bitstream_into(tile_id, &mut ws.bitstream)?;
-        decode_picture_view_into(&ws.bitstream, hevc_options, &mut ws.hevc)?.0
-    };
+    let view = decode_hevc_item(file, tile_id, hevc_options, &mut ws.hevc)?;
     let (params, transfer) = color_params_and_transfer_view(file, tile_id, &view)?;
     if view.width() < tw
         || view.height() < th

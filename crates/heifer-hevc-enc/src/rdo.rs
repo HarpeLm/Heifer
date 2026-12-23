@@ -248,6 +248,24 @@ pub(crate) fn rdoq(
         let right = xs + 1 < sb_width && (coded_sb & (1u64 << ((ys << 3) | (xs + 1)))) != 0;
         let below = ys + 1 < sb_width && (coded_sb & (1u64 << (((ys + 1) << 3) | xs))) != 0;
         let prev_csbf = u8::from(right) | (u8::from(below) << 1);
+        let sb_base = sb * 16;
+        // Nothing rounds above 0 in most sub-blocks: they are dropped.
+        if sb > 0
+            && sb < last_sb
+            && !magnitudes[sb_base..sb_base + 16]
+                .iter()
+                .fold(false, |any, &e| any | (e >= 0.5))
+        {
+            for g in sb_base..sb_base + 16 {
+                let e = magnitudes[g];
+                chosen[g] = 0;
+                cost_level[g] = e * e;
+                cost_zero[g] = e * e;
+            }
+            let inc = usize::from(prev_csbf != 0) + if luma { 0 } else { 2 };
+            sb_flag[sb] = lambda * ctx_bits(ctx::CODED_SUB_BLOCK_FLAG + inc, false);
+            continue;
+        }
         let mut ctx_set = if sb == 0 || !luma { 0 } else { 2 };
         if greater1_ctx_state == 0 {
             ctx_set += 1;
@@ -269,7 +287,6 @@ pub(crate) fn rdoq(
         let (mut count, mut seen_g1, mut rice) = (0usize, false, 0u32);
         let sig_ctxs = sig_ctx_table(log2_size, scan, luma, prev_csbf, xs + ys == 0);
         let top = if sb == last_sb { last_start % 16 } else { 15 };
-        let sb_base = sb * 16;
         let mut coded_cost = 0.0f32;
         let mut zero_cost = 0.0f32;
         let mut any = false;
@@ -532,6 +549,12 @@ pub(crate) fn hide_signs(
         .chunks_exact(16)
         .take(sub_blocks)
     {
+        // All scans of a sub-block start at its top left corner.
+        let corner = usize::from(positions[0].0);
+        let rows = levels[corner..].chunks(1 << log2_size).take(4);
+        if rows.flat_map(|row| &row[..4]).fold(0, |any, &v| any | v) == 0 {
+            continue;
+        }
         let mut v = [0i32; 16];
         let mut first = 16usize;
         let mut last = 0usize;
@@ -550,6 +573,7 @@ pub(crate) fn hide_signs(
         if first == 16 || last - first <= 3 {
             continue;
         }
+        let unrounded: [f32; 16] = core::array::from_fn(|n| exact[usize::from(positions[n].0)]);
         let mut changed = false;
         // A few passes: a change can move the first or last level, which changes the rule.
         for pass in 0..4 {
@@ -574,36 +598,38 @@ pub(crate) fn hide_signs(
             if (sum & 1 == 1) == negative {
                 break;
             }
-            // Cheapest ±1 change of one level (`step` in the direction of its magnitude).
-            let mut best = (f32::MAX, 0usize, 0i32);
-            for (n, &lv) in v.iter().enumerate() {
-                let e = exact[usize::from(positions[n].0)];
+            // Cheapest ±1 change of one level (`step` in the direction of its magnitude). The
+            // costs are computed without branches, which would be hard to predict.
+            let mut costs = [(0.0f32, 0i32); 16];
+            for (n, (cost, (&lv, &e))) in costs.iter_mut().zip(v.iter().zip(&unrounded)).enumerate()
+            {
                 let error = e.abs() - lv.abs() as f32; // unrounded minus rounded magnitude
-                if lv != 0 {
-                    let c_up = 1.0 - 2.0 * error;
-                    if c_up < best.0 {
-                        best = (c_up, n, 1);
-                    }
-                    if lv.abs() > 1 {
-                        let c_dn = 1.0 + 2.0 * error;
-                        if c_dn < best.0 {
-                            best = (c_dn, n, -1);
-                        }
-                    } else if n != first {
-                        let c_dn = 1.0 + 2.0 * error - rate_weight;
-                        if c_dn < best.0 {
-                            best = (c_dn, n, -1);
-                        }
-                    }
-                } else if e != 0.0 && n < last {
-                    // A new level takes the sign of its coefficient. Below the first level, it
-                    // becomes the hidden one: its sign must be the one the new parity gives.
-                    if n > first || (e < 0.0) == negative {
-                        let c_up = 1.0 - 2.0 * error + rate_weight;
-                        if c_up < best.0 {
-                            best = (c_up, n, 1);
-                        }
-                    }
+                let (raised, lowered) = (1.0 - 2.0 * error, 1.0 + 2.0 * error);
+                let dropped = if n == first {
+                    f32::MAX
+                } else {
+                    lowered - rate_weight
+                };
+                let lowered = if lv.abs() == 1 { dropped } else { lowered };
+                // A new level takes the sign of its coefficient. Below the first level, it
+                // becomes the hidden one: its sign must be the one the new parity gives.
+                let allowed = (e != 0.0) & (n < last) & ((n > first) | ((e < 0.0) == negative));
+                let new = if allowed {
+                    raised + rate_weight
+                } else {
+                    f32::MAX
+                };
+                let changed = if lowered < raised {
+                    (lowered, -1)
+                } else {
+                    (raised, 1)
+                };
+                *cost = if lv == 0 { (new, 1) } else { changed };
+            }
+            let mut best = (f32::MAX, 0usize, 0i32);
+            for (n, &(cost, step)) in costs.iter().enumerate() {
+                if cost < best.0 {
+                    best = (cost, n, step);
                 }
             }
             let (cost, n, step) = best;
@@ -611,8 +637,7 @@ pub(crate) fn hide_signs(
                 // Always possible, and keeps the positions: raise the last level.
                 v[last] += v[last].signum();
             } else if v[n] == 0 {
-                let e = exact[usize::from(positions[n].0)];
-                v[n] = if e < 0.0 { -1 } else { 1 };
+                v[n] = if unrounded[n] < 0.0 { -1 } else { 1 };
             } else {
                 v[n] += step * v[n].signum();
             }
