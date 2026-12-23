@@ -92,6 +92,12 @@ impl<'a> SymbolDecoder<'a> {
     pub(crate) fn symbol<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
         let n = L - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
+        if L == 3 {
+            let mut pair = [cdf[0], cdf[2]];
+            let symbol = self.symbol2(&mut pair);
+            [cdf[0], cdf[2]] = pair;
+            return usize::from(symbol);
+        }
         let value = self.value();
         let r8 = self.range >> 8;
         let (mut symbol, mut prev, mut cur) = (n - 1, self.range, 0);
@@ -145,6 +151,25 @@ impl<'a> SymbolDecoder<'a> {
             prev = v;
         }
         self.finish_symbol(cdf, symbol, prev, cur)
+    }
+
+    /// `read_symbol()` with a CDF of 2 symbols: its first value and its counter.
+    #[inline(always)]
+    pub(crate) fn symbol2(&mut self, [first, count]: &mut [u16; 2]) -> bool {
+        let p = u32::from(*first);
+        let v = (((self.range >> 8) * (((1 << 15) - p) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+            + EC_MIN_PROB;
+        let symbol = self.value() < v;
+        let (cur, range) = if symbol { (0, v) } else { (v, self.range - v) };
+        self.window -= u64::from(cur) << 48;
+        self.renormalize(range);
+        if !self.disable_update {
+            let rate = 4 + u32::from(*count > 15) + u32::from(*count > 31);
+            let (fallen, risen) = (p - (p >> rate), p + (((1 << 15) - p) >> rate));
+            *first = if symbol { fallen } else { risen } as u16;
+            *count += u16::from(*count < 32);
+        }
+        symbol
     }
 
     /// `read_symbol()` with a CDF of 4 symbols in one word.
