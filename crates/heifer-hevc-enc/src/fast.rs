@@ -18,7 +18,7 @@ use heifer_hevc_dec::contexts::ctx;
 use heifer_hevc_dec::scan::ScanType;
 
 pub(crate) use lossless::encode_lossless;
-pub(crate) use lossy::encode_lossy;
+pub(crate) use lossy::{SEARCHES_FAST, encode_lossy};
 
 /// Size of the coding tree blocks: 32×32, for a short wavefront and transform blocks as large as
 /// they get.
@@ -93,6 +93,8 @@ struct Unit {
     four: bool,
     /// Per block: the prediction mode, and eighths of the residual of G that predict B and R.
     blocks: [Choice; 4],
+    /// Whether the luma of 4×4 blocks skips the transform.
+    skips: [bool; 4],
 }
 
 impl Unit {
@@ -105,6 +107,7 @@ impl Unit {
             log2,
             four: false,
             blocks: [Choice { mode, scales }; 4],
+            skips: [false; 4],
         }
     }
 }
@@ -203,15 +206,20 @@ struct Depths {
 impl Depths {
     fn new(width: usize, y0: usize, units: &[Unit]) -> Self {
         let stride = width / 8;
-        let mut depths = vec![0; stride * (1 + CTB / 8)];
+        let depths = vec![0; stride * (1 + CTB / 8)];
+        let mut out = Self { depths, stride, y0 };
+        out.set(units);
+        out
+    }
+
+    fn set(&mut self, units: &[Unit]) {
         for u in units {
             let n = (1 << u.log2) / 8;
-            let at = ((u.y - y0) / 8 + 1) * stride + u.x / 8;
-            for line in depths[at..].chunks_mut(stride).take(n) {
+            let at = ((u.y - self.y0) / 8 + 1) * self.stride + u.x / 8;
+            for line in self.depths[at..].chunks_mut(self.stride).take(n) {
                 line[..n].fill(LOG2_CTB - u.log2);
             }
         }
-        Self { depths, stride, y0 }
     }
 
     /// Fills in the line above from the depths of the row above.
@@ -462,7 +470,8 @@ mod tests {
 
     #[test]
     fn lossy_pictures_are_close_on_any_number_of_threads() {
-        for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131)] {
+        // The last one has enough tree blocks for a substream per row with both presets.
+        for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131), (640, 640)] {
             for (depth, format) in [
                 (8, ChromaFormat::Chroma420),
                 (10, ChromaFormat::Chroma420),
@@ -470,6 +479,9 @@ mod tests {
                 (10, ChromaFormat::Chroma444),
                 (8, ChromaFormat::Monochrome),
             ] {
+                if w == 640 && (depth, format) != (8, ChromaFormat::Chroma420) {
+                    continue;
+                }
                 let planes = planes(w, h, depth);
                 let (cw, ch) = if format == ChromaFormat::Chroma420 {
                     (w.div_ceil(2), h.div_ceil(2))
@@ -483,11 +495,19 @@ mod tests {
                         .then_some((&chroma[0], &chroma[1])),
                     bit_depth: depth,
                 };
-                for (qp, most) in [(0, 1.5), (30, 30.0), (51, 120.0)] {
+                for (speed, qp, most) in [
+                    (SpeedPreset::Fastest, 0, 1.5),
+                    (SpeedPreset::Fastest, 30, 30.0),
+                    (SpeedPreset::Fastest, 51, 120.0),
+                    (SpeedPreset::Fast, 0, 1.5),
+                    (SpeedPreset::Fast, 30, 30.0),
+                    (SpeedPreset::Fast, 51, 120.0),
+                ] {
                     let options = CodingOptions::new(format, false);
                     let encode = |threads| {
                         let config = EncoderConfig {
                             qp,
+                            speed,
                             threads,
                             ..Default::default()
                         };
@@ -506,7 +526,10 @@ mod tests {
                         }
                     }
                     let error = (sum / count).sqrt() / f64::from(1 << (depth - 8));
-                    assert!(error < most, "{w}x{h} {depth} {format:?} {qp}: {error}");
+                    assert!(
+                        error < most,
+                        "{w}x{h} {depth} {format:?} {speed:?} {qp}: {error}"
+                    );
                 }
             }
         }

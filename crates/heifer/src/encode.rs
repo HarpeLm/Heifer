@@ -1524,7 +1524,7 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     let fast = match format {
         EncodeFormat::Lossless => true,
         EncodeFormat::Ycbcr422 => false,
-        _ => config.speed == SpeedPreset::Fastest,
+        _ => matches!(config.speed, SpeedPreset::Fast | SpeedPreset::Fastest),
     };
     let factor = if fast && options.max_threads == 0 && threads > 1 {
         3

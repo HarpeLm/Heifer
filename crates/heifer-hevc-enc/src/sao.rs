@@ -10,7 +10,7 @@ use heifer_hevc_dec::syntax::SaoParams;
 
 /// Error statistics of one CTB component: count and sum of (source − reconstruction) of the
 /// samples of each band (32) and of each edge category (4 classes × 4 categories).
-struct Stats {
+pub(crate) struct Stats {
     band: [(i64, i64); 32],
     edge: [[(i64, i64); 4]; 4],
 }
@@ -22,7 +22,7 @@ type Shapes = [[i64; 625]; 4];
 
 /// Adds a row of samples (at most 64) to `shapes`. `rows` hold the row above, the row itself and
 /// the row below, with one more sample at each end.
-fn add_shapes(rows: [&[u16]; 3], src: &[i32], shapes: &mut Shapes) {
+fn add_shapes<T: Copy + Into<i32>>(rows: [&[u16]; 3], src: &[T], shapes: &mut Shapes) {
     let n = src.len();
     let [up, row, down] = rows.map(|r| &r[..n + 2]);
     let samples = &row[1..=n];
@@ -39,7 +39,7 @@ fn add_shapes(rows: [&[u16]; 3], src: &[i32], shapes: &mut Shapes) {
         }
     }
     for (x, ((&i, &s), &v)) in index.iter().zip(src).zip(samples).enumerate() {
-        shapes[x % 4][i as usize] += (1 << 32) + i64::from(s - i32::from(v));
+        shapes[x % 4][i as usize] += (1 << 32) + i64::from(s.into() - i32::from(v));
     }
 }
 
@@ -51,10 +51,10 @@ fn unpack(packed: i64) -> (i64, i64) {
 
 /// Gathers the statistics of the CTB area (`x0`, `y0`, `w`, `h`) of a component.
 #[allow(clippy::too_many_arguments)]
-fn stats(
+pub(crate) fn stats<T: Copy + Into<i32>>(
     rec: &[u16],
     rec_stride: usize,
-    src: &[i32],
+    src: &[T],
     src_stride: usize,
     (pw, ph): (usize, usize),
     (x0, y0, w, h): (usize, usize, usize, usize),
@@ -87,7 +87,7 @@ fn stats(
         for x in x0..x0 + w {
             let at = |x: usize, y: usize| i32::from(rec[y * rec_stride + x]);
             let v = at(x, y);
-            let err = i64::from(src[y * src_stride + x] - v);
+            let err = i64::from(src[y * src_stride + x].into() - v);
             bands[x % 4][(v >> shift) as usize & 31] += (1 << 32) + err;
             if inner.contains(&x) {
                 continue;
@@ -257,6 +257,101 @@ pub(crate) enum CtbSao {
     Own(SaoParams),
 }
 
+/// Chooses the SAO parameters of a CTB from the statistics of its components and the parameters of
+/// the CTBs on the left and above.
+pub(crate) fn choose(
+    all: &[Stats],
+    left: Option<SaoParams>,
+    up: Option<SaoParams>,
+    lambda: f64,
+    bit_depth: u8,
+) -> (CtbSao, SaoParams) {
+    // Largest offset: (1 << (min(bit depth, 10) − 5)) − 1.
+    let max = (1i64 << (bit_depth.min(10) - 5)) - 1;
+    // Own parameters: luma alone; Cb and Cr share the type and the edge class.
+    let mut p = SaoParams::default();
+    let type_bits = |t: u8| if t == 0 { 1.0 } else { 2.0 };
+    let mut cost = 0.0;
+    {
+        let s = &all[0];
+        let mut best = OFF;
+        best.cost = lambda * type_bits(0);
+        let band = band_choice(s, lambda, max);
+        if band.cost + lambda * type_bits(1) < best.cost {
+            best = Choice {
+                cost: band.cost + lambda * type_bits(1),
+                ..band
+            };
+        }
+        for class in 0..4 {
+            let e = edge_choice(s, class, lambda, true, max);
+            if e.cost + lambda * type_bits(2) < best.cost {
+                best = Choice {
+                    cost: e.cost + lambda * type_bits(2),
+                    ..e
+                };
+            }
+        }
+        p.type_idx[0] = best.type_idx;
+        p.offsets[0] = best.offsets;
+        p.band_position[0] = best.band;
+        p.eo_class[0] = best.class;
+        cost += best.cost;
+    }
+    if all.len() > 1 {
+        let (sb, sr) = (&all[1], &all[2]);
+        let mut best = (lambda * type_bits(0), OFF, OFF);
+        let (bb, br) = (band_choice(sb, lambda, max), band_choice(sr, lambda, max));
+        let c = bb.cost + br.cost + lambda * type_bits(1);
+        if c < best.0 {
+            best = (c, bb, br);
+        }
+        for class in 0..4 {
+            let (eb, er) = (
+                edge_choice(sb, class, lambda, true, max),
+                edge_choice(sr, class, lambda, false, max),
+            );
+            let c = eb.cost + er.cost + lambda * type_bits(2);
+            if c < best.0 {
+                best = (c, eb, er);
+            }
+        }
+        for (k, choice) in [(1, best.1), (2, best.2)] {
+            p.type_idx[k] = choice.type_idx;
+            p.offsets[k] = choice.offsets;
+            p.band_position[k] = choice.band;
+            p.eo_class[k] = best.1.class;
+        }
+        cost += best.0;
+    }
+
+    // Merging costs one bin and applies the neighbour's parameters.
+    let merge_cost = |params: &SaoParams| -> f64 {
+        (0..all.len())
+            .map(|c| apply_cost(&all[c], params, c))
+            .sum::<f64>()
+            + lambda
+    };
+    let mut decision = (
+        CtbSao::Own(p),
+        p,
+        cost + lambda * f64::from(u8::from(left.is_some()) + u8::from(up.is_some())),
+    );
+    if let Some(left) = left {
+        let c = merge_cost(&left);
+        if c < decision.2 {
+            decision = (CtbSao::MergeLeft, left, c);
+        }
+    }
+    if let Some(up) = up {
+        let c = merge_cost(&up) + lambda * f64::from(u8::from(left.is_some()));
+        if c < decision.2 {
+            decision = (CtbSao::MergeUp, up, c);
+        }
+    }
+    (decision.0, decision.1)
+}
+
 /// Chooses the SAO parameters of every CTB of a picture, from the picture reconstructed
 /// before SAO (`rec`, cropped to `width`×`height`) and the source planes (`src[c]`, of width
 /// `src_widths[c]`). Returns them in raster order, with the parameters each one ends up with.
@@ -274,8 +369,6 @@ pub(crate) fn decide(
     let (w, h) = (rec.widths[0] as usize, rec.heights[0] as usize);
     let (cols, rows) = (w.div_ceil(ctb), h.div_ceil(ctb));
     let comps = if chroma { 3 } else { 1 };
-    // Largest offset: (1 << (min(bit depth, 10) − 5)) − 1.
-    let max = (1i64 << (bit_depth.min(10) - 5)) - 1;
     let mut out: Vec<(CtbSao, SaoParams)> = Vec::with_capacity(cols * rows);
     let gathered = crate::fast::for_rows(
         rows,
@@ -311,99 +404,18 @@ pub(crate) fn decide(
     );
     for (cy, row) in gathered.iter().enumerate() {
         for (cx, all) in row.iter().enumerate() {
-            // Own parameters: luma alone; Cb and Cr share the type and the edge class.
-            let mut p = SaoParams::default();
-            let type_bits = |t: u8| if t == 0 { 1.0 } else { 2.0 };
-            let mut cost = 0.0;
-            {
-                let s = &all[0];
-                let mut best = OFF;
-                best.cost = lambda * type_bits(0);
-                let band = band_choice(s, lambda, max);
-                if band.cost + lambda * type_bits(1) < best.cost {
-                    best = Choice {
-                        cost: band.cost + lambda * type_bits(1),
-                        ..band
-                    };
-                }
-                for class in 0..4 {
-                    let e = edge_choice(s, class, lambda, true, max);
-                    if e.cost + lambda * type_bits(2) < best.cost {
-                        best = Choice {
-                            cost: e.cost + lambda * type_bits(2),
-                            ..e
-                        };
-                    }
-                }
-                p.type_idx[0] = best.type_idx;
-                p.offsets[0] = best.offsets;
-                p.band_position[0] = best.band;
-                p.eo_class[0] = best.class;
-                cost += best.cost;
-            }
-            if chroma {
-                let (sb, sr) = (&all[1], &all[2]);
-                let mut best = (lambda * type_bits(0), OFF, OFF);
-                let (bb, br) = (band_choice(sb, lambda, max), band_choice(sr, lambda, max));
-                let c = bb.cost + br.cost + lambda * type_bits(1);
-                if c < best.0 {
-                    best = (c, bb, br);
-                }
-                for class in 0..4 {
-                    let (eb, er) = (
-                        edge_choice(sb, class, lambda, true, max),
-                        edge_choice(sr, class, lambda, false, max),
-                    );
-                    let c = eb.cost + er.cost + lambda * type_bits(2);
-                    if c < best.0 {
-                        best = (c, eb, er);
-                    }
-                }
-                for (k, choice) in [(1, best.1), (2, best.2)] {
-                    p.type_idx[k] = choice.type_idx;
-                    p.offsets[k] = choice.offsets;
-                    p.band_position[k] = choice.band;
-                    p.eo_class[k] = best.1.class;
-                }
-                cost += best.0;
-            }
-
-            // Merging costs one bin and applies the neighbour's parameters.
-            let merge_cost = |params: &SaoParams| -> f64 {
-                (0..comps)
-                    .map(|c| apply_cost(&all[c], params, c))
-                    .sum::<f64>()
-                    + lambda
-            };
-            let mut decision = (
-                CtbSao::Own(p),
-                p,
-                cost + lambda * f64::from(u8::from(cx > 0) + u8::from(cy > 0)),
-            );
-            if cx > 0 {
-                let left = out[out.len() - 1].1;
-                let c = merge_cost(&left);
-                if c < decision.2 {
-                    decision = (CtbSao::MergeLeft, left, c);
-                }
-            }
-            if cy > 0 {
-                let up = out[out.len() - cols].1;
-                let c = merge_cost(&up) + lambda * f64::from(u8::from(cx > 0));
-                if c < decision.2 {
-                    decision = (CtbSao::MergeUp, up, c);
-                }
-            }
-            out.push((decision.0, decision.1));
+            let left = (cx > 0).then(|| out[out.len() - 1].1);
+            let up = (cy > 0).then(|| out[out.len() - cols].1);
+            out.push(choose(all, left, up, lambda, bit_depth));
         }
     }
     out
 }
 
-/// Writes `sao()` (§7.3.8.3) of one CTB, the mirror of the decoder's parsing.
+/// Writes `sao()` (§7.3.8.3) of one CTB, the mirror of the decoder's parsing: `code` gets each bin
+/// with its context, or a value and its number of bypass bins.
 pub(crate) fn write(
-    coder: &mut crate::cabac::ArithmeticEncoder,
-    ctx: &mut heifer_hevc_dec::contexts::Contexts,
+    code: &mut impl FnMut(Option<usize>, u32, u32),
     decision: &CtbSao,
     (left_ok, up_ok): (bool, bool),
     chroma: bool,
@@ -412,14 +424,14 @@ pub(crate) fn write(
     use heifer_hevc_dec::contexts::ctx as c;
     if left_ok {
         let merge = matches!(decision, CtbSao::MergeLeft);
-        coder.encode(&mut ctx[c::SAO_MERGE_FLAG], u8::from(merge));
+        code(Some(c::SAO_MERGE_FLAG), u32::from(merge), 1);
         if merge {
             return;
         }
     }
     if up_ok {
         let merge = matches!(decision, CtbSao::MergeUp);
-        coder.encode(&mut ctx[c::SAO_MERGE_FLAG], u8::from(merge));
+        code(Some(c::SAO_MERGE_FLAG), u32::from(merge), 1);
         if merge {
             return;
         }
@@ -431,9 +443,9 @@ pub(crate) fn write(
     for comp in 0..if chroma { 3 } else { 1 } {
         let t = p.type_idx[comp];
         if comp < 2 {
-            coder.encode(&mut ctx[c::SAO_TYPE_IDX], u8::from(t != 0));
+            code(Some(c::SAO_TYPE_IDX), u32::from(t != 0), 1);
             if t != 0 {
-                coder.encode_bypass(u8::from(t == 2));
+                code(None, u32::from(t == 2), 1);
             }
         }
         if t == 0 {
@@ -442,21 +454,21 @@ pub(crate) fn write(
         for &o in &p.offsets[comp] {
             let a = u32::from(o.unsigned_abs());
             for _ in 0..a {
-                coder.encode_bypass(1);
+                code(None, 1, 1);
             }
             if a < max {
-                coder.encode_bypass(0);
+                code(None, 0, 1);
             }
         }
         if t == 1 {
             for &o in &p.offsets[comp] {
                 if o != 0 {
-                    coder.encode_bypass(u8::from(o < 0));
+                    code(None, u32::from(o < 0), 1);
                 }
             }
-            coder.encode_bypass_bits(u32::from(p.band_position[comp]), 5);
+            code(None, u32::from(p.band_position[comp]), 5);
         } else if comp < 2 {
-            coder.encode_bypass_bits(u32::from(p.eo_class[comp]), 2);
+            code(None, u32::from(p.eo_class[comp]), 2);
         }
     }
 }

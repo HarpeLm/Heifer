@@ -37,7 +37,7 @@ static STEP: [u64; 128] = {
 /// without a bounds check.
 #[derive(Clone, Copy)]
 pub(crate) struct Contexts {
-    models: [u8; 256],
+    pub(super) models: [u8; 256],
     /// `StatCoeff` of the persistent Rice adaptation.
     stat: [u8; 4],
 }
@@ -344,24 +344,11 @@ impl Coder {
                 let (x, y) = (xs << 2 | (p & 3), ys << 2 | p >> 2);
                 last_position(&mut e, models, out, (x, y), log2_size, luma, scan);
             }
-            let chroma = if luma { 0 } else { 27 };
             let (pattern, base, dc) = if tools.single_context {
                 let c = if luma { 42 } else { 43 };
                 (5, c, c)
-            } else if log2_blocks == 0 {
-                (4, chroma, chroma)
             } else {
-                let first = xs + ys == 0;
-                let add = match (luma, log2_blocks) {
-                    (true, 1) if scan == ScanType::Diagonal => 9,
-                    (true, 1) => 15,
-                    (true, _) => 21,
-                    (false, 1) => 27 + 9,
-                    (false, _) => 27 + 12,
-                } + if luma && !first { 3 } else { 0 };
-                let pattern = usize::from(right) | usize::from(below) << 1;
-                let table = &SIG[scan as usize][pattern];
-                (pattern, add, if first { chroma } else { add + table[0] })
+                significance(luma, log2_blocks, scan, xs + ys == 0, right, below)
             };
             let base = ctx::SIG_COEFF_FLAG as u8 + base;
             if tools.single_context {
@@ -393,6 +380,54 @@ impl Coder {
         }
         self.engine = e;
     }
+}
+
+/// The context increments of `sig_coeff_flag` in a 4×4 block (§9.3.4.2.5): the row of [`SIG`],
+/// what is added to it, and the increment of the first position. `right` and `below` tell whether
+/// the blocks there have levels.
+#[inline(always)]
+fn significance(
+    luma: bool,
+    log2_blocks: u8,
+    scan: ScanType,
+    first: bool,
+    right: bool,
+    below: bool,
+) -> (usize, u8, u8) {
+    let chroma = if luma { 0 } else { 27 };
+    if log2_blocks == 0 {
+        return (4, chroma, chroma);
+    }
+    let add = match (luma, log2_blocks) {
+        (true, 1) if scan == ScanType::Diagonal => 9,
+        (true, 1) => 15,
+        (true, _) => 21,
+        (false, 1) => 27 + 9,
+        (false, _) => 27 + 12,
+    } + if luma && !first { 3 } else { 0 };
+    let pattern = usize::from(right) | usize::from(below) << 1;
+    let dc = if first {
+        chroma
+    } else {
+        add + SIG[scan as usize][pattern][0]
+    };
+    (pattern, add, dc)
+}
+
+/// The contexts of `sig_coeff_flag` of the 16 positions of a 4×4 block in scan order.
+#[inline(always)]
+pub(crate) fn significance_contexts(
+    luma: bool,
+    log2_blocks: u8,
+    scan: ScanType,
+    first: bool,
+    (right, below): (bool, bool),
+) -> [u8; 16] {
+    let (pattern, base, dc) = significance(luma, log2_blocks, scan, first, right, below);
+    let base = ctx::SIG_COEFF_FLAG as u8 + base;
+    let mut models = SIG[scan as usize][pattern].map(|c| c + base);
+    models[0] = ctx::SIG_COEFF_FLAG as u8 + dc;
+    models
 }
 
 /// The nonzero levels of a 4×4 block, as bits in scan order.

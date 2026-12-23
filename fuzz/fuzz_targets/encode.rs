@@ -49,10 +49,11 @@ fuzz_target!(|data: &[u8]| {
         chroma: colour.then_some((&cb[..], &cr[..])),
         bit_depth,
     };
-    let speed = match (flags >> 6) % 3 {
+    let speed = match flags >> 6 {
         0 => SpeedPreset::Fast,
         1 => SpeedPreset::Medium,
-        _ => SpeedPreset::Slow,
+        2 => SpeedPreset::Slow,
+        _ => SpeedPreset::Fastest,
     };
     let config = EncoderConfig::default().with_qp(qp % 52).with_speed(speed);
     let chroma_format = if colour {

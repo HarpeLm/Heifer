@@ -265,6 +265,7 @@ impl Picture<'_> {
             log2: LOG2_CTB,
             four: false,
             blocks: [choice; 4],
+            skips: [false; 4],
         });
         modes.set(x, y, CTB, choice.mode);
     }
@@ -349,6 +350,7 @@ impl Picture<'_> {
             log2,
             four: false,
             blocks: [choice; 4],
+            skips: [false; 4],
         };
         if whole > 12 * BIT {
             let split = if log2 > 3 {
