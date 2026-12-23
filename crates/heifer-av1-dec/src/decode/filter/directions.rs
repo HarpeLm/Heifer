@@ -75,7 +75,11 @@ impl Directions {
 }
 
 /// The 8 most significant bits of the samples of a block.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn load<S: Sample>(block: &Block<S>, coeff_shift: u32, to: &mut [[u8; 8]; 8]) {
     for (i, to) in to.iter_mut().enumerate() {
         let row: &[S; 8] = block[i * CDEF_PATCH..].first_chunk().expect("8 samples");
@@ -86,7 +90,11 @@ fn load<S: Sample>(block: &Block<S>, coeff_shift: u32, to: &mut [[u8; 8]; 8]) {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn interleave_2(a: &[[u8; 8]; 8], b: &[[u8; 8]; 8], to: &mut [[[u8; 2]; 8]; 8]) {
     let samples = a.as_flattened().iter().zip(b.as_flattened());
     for (to, (a, b)) in to.as_flattened_mut().iter_mut().zip(samples) {
@@ -94,7 +102,11 @@ fn interleave_2(a: &[[u8; 8]; 8], b: &[[u8; 8]; 8], to: &mut [[[u8; 2]; 8]; 8]) 
     }
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn interleave_4(from: &[[[[u8; 2]; 8]; 8]; 4], to: &mut [[[[u8; 2]; 4]; 8]; 8]) {
     let from: [&[[u8; 2]; 64]; 4] =
         std::array::from_fn(|k| from[k].as_flattened().first_chunk().expect("64 samples"));
@@ -107,7 +119,11 @@ fn interleave_4(from: &[[[[u8; 2]; 8]; 8]; 4], to: &mut [[[[u8; 2]; 4]; 8]; 8]) 
 }
 
 /// The samples around 0, in 16 bits.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn center(from: &[[[[u8; 2]; 4]; 8]; 8], to: &mut [[OfBlocks; 8]; 8]) {
     let from = from.as_flattened().as_flattened().as_flattened();
     let to = to.as_flattened_mut().as_flattened_mut();
@@ -116,7 +132,11 @@ fn center(from: &[[[[u8; 2]; 4]; 8]; 8], to: &mut [[OfBlocks; 8]; 8]) {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_rows(a: &[OfBlocks; 8], b: &[OfBlocks; 8], to: &mut [OfBlocks; 8]) {
     for j in 0..8 {
         for k in 0..8 {
@@ -125,7 +145,11 @@ fn add_rows(a: &[OfBlocks; 8], b: &[OfBlocks; 8], to: &mut [OfBlocks; 8]) {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_columns(rows: &[[OfBlocks; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
     for (to, row) in to.iter_mut().zip(rows) {
         for (to, [a, b]) in to.iter_mut().zip(row.as_chunks().0) {
@@ -137,7 +161,11 @@ fn add_columns(rows: &[[OfBlocks; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
 }
 
 /// The sums of each row, from those of 2 columns, and of each column, from those of 2 rows.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn straight(
     column_pairs: &[[OfBlocks; 4]; 8],
     row_pairs: &[[OfBlocks; 8]; 4],
@@ -159,7 +187,11 @@ fn straight(
 
 /// Sums `rows` along both diagonals: value `j` of row `i` goes to `down[i + j]` and to
 /// `up[H - 1 - i + j]`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn diagonals<const W: usize, const H: usize>(
     rows: &[[OfBlocks; W]; H],
     down: &mut [OfBlocks; 16],
@@ -180,7 +212,11 @@ fn diagonals<const W: usize, const H: usize>(
 }
 
 /// The squares of `sums`, times `weights` from both ends and 105 between them.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn cost<const N: usize>(sums: &[OfBlocks], weights: &[i32; N], cost: &mut [i32; 8]) {
     let square = |v: i16| i32::from(v) * i32::from(v);
     let (first, sums) = sums.split_at(N);
@@ -203,7 +239,11 @@ fn cost<const N: usize>(sums: &[OfBlocks], weights: &[i32; N], cost: &mut [i32; 
 }
 
 /// Keeps `cost`, of direction `d`, where it is higher than `best`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn keep_best(cost: &[i32; 8], d: i32, best: &mut [i32; 8], dir: &mut [i32; 8]) {
     for k in 0..8 {
         // With a mask rather than an `if`, which becomes a branch per block.
