@@ -3057,24 +3057,12 @@ fn cdef_directions_patch<S: Sample>(
         patch[at..].first_chunk().expect("8x8 block in patch")
     };
     let mut directions = Directions::default();
-    let (groups, rest) = blocks.as_chunks::<8>();
-    let (dirs, last) = dirs[..blocks.len()].as_chunks_mut::<8>();
-    for (dirs, group) in dirs.iter_mut().zip(groups) {
-        let [a, b, c, d, e, f, g, h] = group;
-        let group = [
-            block(a),
-            block(b),
-            block(c),
-            block(d),
-            block(e),
-            block(f),
-            block(g),
-            block(h),
-        ];
+    for (dirs, group) in dirs.chunks_mut(8).zip(blocks.chunks(8)) {
+        // A last group is filled up with its first block: still faster than one block at a time.
+        let at = |i: usize| block(group.get(i).unwrap_or(&group[0]));
+        let group = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7)];
+        let dirs = dirs.first_chunk_mut().expect("8 directions");
         directions.search(group, coeff_shift, dirs);
-    }
-    for (dir, at) in last.iter_mut().zip(rest) {
-        *dir = cdef_direction(block(at), CDEF_PATCH, coeff_shift);
     }
 }
 
