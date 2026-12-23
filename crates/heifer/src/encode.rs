@@ -1296,20 +1296,32 @@ fn thumbnail<F: Fn(usize) -> [u16; 4]>(source: &Source<F>) -> (u32, u32, Vec<[u1
     let th = ((h as f64 * scale).round() as usize).max(1);
     let span = |o: usize, n: usize, t: usize| (o * n / t, ((o + 1) * n / t).max(o * n / t + 1));
     let mut pixels = Vec::with_capacity(tw * th);
+    let mut line = [(); 4].map(|()| vec![0u16; w]);
     for oy in 0..th {
         let (y0, y1) = span(oy, h, th);
-        for ox in 0..tw {
-            let (x0, x1) = span(ox, w, tw);
-            let mut sum = [0u64; 4];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    for (s, v) in sum.iter_mut().zip((source.pixel)(y * w + x)) {
-                        *s += u64::from(v);
-                    }
+        // The sum of each column of the rows.
+        let mut sums = [(); 4].map(|()| vec![0u32; w]);
+        for y in y0..y1 {
+            split_line(
+                source,
+                (0, 0),
+                y,
+                line.each_mut().map(|l| &mut l[..]),
+                |p| p,
+            );
+            for (sums, line) in sums.iter_mut().zip(&line) {
+                for (s, &v) in sums.iter_mut().zip(line) {
+                    *s += u32::from(v);
                 }
             }
+        }
+        for ox in 0..tw {
+            let (x0, x1) = span(ox, w, tw);
             let n = ((y1 - y0) * (x1 - x0)) as u64;
-            pixels.push(sum.map(|s| ((s + n / 2) / n) as u16));
+            pixels.push(sums.each_ref().map(|sums| {
+                let sum: u64 = sums[x0..x1].iter().map(|&s| u64::from(s)).sum();
+                ((sum + n / 2) / n) as u16
+            }));
         }
     }
     (tw as u32, th as u32, pixels)
