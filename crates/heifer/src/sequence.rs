@@ -838,16 +838,16 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     }
 }
 
-/// The image of a decoded frame, at the track's display size, with optional alpha plane.
+/// The image of a decoded frame of `track`, at its display size, with optional alpha plane.
 pub(crate) fn frame_image(
     frame: &Frame,
     alpha: Option<&Frame>,
-    (track_width, track_height): (u32, u32),
+    track: &Track,
 ) -> Result<Image, Error> {
     // The track size is the display size; HEVC may code a slightly larger picture.
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
-    let width = size(track_width, frame.widths[0]);
-    let height = size(track_height, frame.heights[0]);
+    let width = size(track.width, frame.widths[0]);
+    let height = size(track.height, frame.heights[0]);
     let params = ColorParams::from_frame(frame);
     if frame.chroma_format != 0 {
         crate::check_matrix(params.matrix)?;
@@ -855,6 +855,9 @@ pub(crate) fn frame_image(
     let mut image = frame_to_rgba_sized(frame, params, width, height);
     if let Some(alpha) = alpha {
         crate::attach_alpha_frame(&mut image, alpha, ColorParams::from_frame(alpha).full_range)?;
+        if track.references.iter().any(|(kind, _)| kind.0 == *b"prem") {
+            crate::unpremultiply(&mut image);
+        }
     }
     Ok(image)
 }
@@ -1026,7 +1029,7 @@ impl<'a> TrackFrames<'a> {
             Ok(Some(frame_image(
                 &frame,
                 alpha_frame.as_ref(),
-                (self.track.width, self.track.height),
+                &self.track,
             )?))
         } else {
             Ok(None)
@@ -1050,10 +1053,9 @@ impl<'a> TrackFrames<'a> {
                 self.max_pixels,
                 self.control.as_ref(),
             )?;
-            let size = (self.track.width, self.track.height);
             return Some((
                 index,
-                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), size)),
+                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), &self.track)),
             ));
         }
         if self.next >= self.track.samples.len() {
@@ -1292,5 +1294,36 @@ mod tests {
         assert!(frames.next().unwrap().is_ok());
         frames.decoded = 1 << 17;
         assert!(frames.any(|frame| frame.is_err()));
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn premultiplied_colours_are_divided_by_alpha() {
+        let mut frame = Image::filled(16, 16, 8, [30, 60, 90, 120]);
+        frame.has_alpha = true;
+        let frames = vec![frame; 2];
+        let bytes = crate::encode_sequence(&frames, &[0.1; 2], &Default::default()).unwrap();
+        let decode = |references: &[[u8; 4]], threads| {
+            let mut track = main_track(&bytes).unwrap().unwrap();
+            let alpha = alpha_track(&bytes, &track).unwrap().unwrap();
+            let references = references
+                .iter()
+                .map(|kind| (FourCC(*kind), vec![alpha.id]));
+            track.references.extend(references);
+            let options = Options::new().with_max_threads(threads);
+            let frames = TrackFrames::new(&bytes[..], track, 0, &options, None).unwrap();
+            frames.map(Result::unwrap).collect::<Vec<_>>()
+        };
+        for threads in [1, 4] {
+            let (stored, divided) = (decode(&[], threads), decode(&[*b"prem"], threads));
+            assert_eq!(divided.len(), 2);
+            for (stored, divided) in stored.iter().zip(&divided) {
+                let (p, q) = (&stored.data[..4], &divided.data[..4]);
+                assert!((115..=125).contains(&p[3]) && p[3] == q[3]);
+                for c in 0..3 {
+                    assert_eq!(q[c], (p[c] * 255 + p[3] / 2) / p[3]);
+                }
+            }
+        }
     }
 }
