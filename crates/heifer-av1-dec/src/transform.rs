@@ -530,7 +530,11 @@ enum Kind {
 ///
 /// The loop on the rows or columns is the outer one, with no exit: this is what compilers
 /// vectorize, and they remove the steps on zeros.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn for_each<const LEN: usize, const USED: usize, const N: usize, const WIDE: bool, V>(
     t: &mut [[V; N]],
     transform: impl Fn(&mut [V; LEN]),
@@ -552,6 +556,10 @@ fn for_each<const LEN: usize, const USED: usize, const N: usize, const WIDE: boo
 
 /// Transforms the first `1 << n` values of `N` rows or columns, of which only the first `used` are
 /// set: the others are zero.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn transform_1d<const N: usize, const WIDE: bool, V: Value<WIDE>>(
     t: &mut [[V; N]],
     kind: Kind,
@@ -603,6 +611,10 @@ fn transform_1d<const N: usize, const WIDE: bool, V: Value<WIDE>>(
 }
 
 /// [`transform_1d`] of 8-bit rows or columns.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn transform_1d_8bit<const N: usize>(t: &mut [[i16; N]], kind: Kind, n: u32, used: usize) {
     if kind == Kind::Dct && n == 6 {
         // Compilers do not vectorize the loop on the rows or columns of these long transforms.
@@ -619,7 +631,11 @@ fn transform_1d_8bit<const N: usize>(t: &mut [[i16; N]], kind: Kind, n: u32, use
 
 /// The DCT of 64 values of `N` rows or columns at once, of which the first `used` are set and the
 /// others zero, `used` being at most `USED`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn dct64_lanes<const N: usize, const USED: usize>(t: &mut [[i16; N]; 64], used: usize) {
     // Values from `USED` on are known zeros, whose steps compilers remove.
     let mut v = [[0; N]; 64];
@@ -734,6 +750,10 @@ fn max_of<S>(max: i16) -> i16 {
 /// and for blocks of deeper ones whose coefficients add up to [`narrow_sum`] or less. `coefs` holds the coefficients column by column, zero from row `rows` and column
 /// `cols` on, and is zeroed; the residual is added to `out`.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub(crate) fn add_inverse_2d_narrow<S: Sample>(
     coefs: &mut [i16],
     (rows, cols): (usize, usize),
@@ -821,7 +841,11 @@ fn lanes<const LEN: usize, const L: usize>(t: &mut [[i16; L]; LEN], kind: Kind, 
 /// [`add_inverse_2d_narrow`] for `W` by `H` blocks of 4 to 16 samples whose row shift is `SHIFT`,
 /// `L` rows or columns at once, with `WL = W / L` and `HL = H / L`: the block stays in fixed-size
 /// arrays, with no loop on runtime sizes but the one on groups of `L` rows of coefficients.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_inverse_small<
     const W: usize,
     const H: usize,
@@ -897,7 +921,11 @@ fn add_inverse_small<
 /// with one row of coefficients and a DCT down the columns, or one column and a DCT across the
 /// rows: as in [`add_inverse_2d`], every row or column of the residual is then the same, and one
 /// 1D transform gives it.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_inverse_line<const W: usize, const H: usize, const SHIFT: u32, S: Sample>(
     coefs: &mut [i16],
     (rows, cols): (usize, usize),
@@ -1231,6 +1259,10 @@ pub fn inverse_2d_into(
 /// to `out`. The rows take 32 bits, but the columns have 16 (`colRange`), as in 8-bit pictures:
 /// they go through the 16-bit column transforms of [`add_inverse_2d_narrow`], 8 at once.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub(crate) fn add_inverse_2d_10bit<S: Sample>(
     dequant: &[i32],
     rows: usize,
@@ -1254,7 +1286,11 @@ pub(crate) fn add_inverse_2d_10bit<S: Sample>(
 
 /// [`add_inverse_2d_10bit`] with columns in strips of `N`.
 #[allow(clippy::too_many_arguments)] // As [`inverse_2d_into`].
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_inverse_2d_10bit_n<const N: usize, S: Sample>(
     dequant: &[i32],
     rows: usize,
