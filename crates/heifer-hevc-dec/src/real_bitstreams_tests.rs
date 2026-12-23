@@ -363,3 +363,39 @@ fn decoding_matches_ffmpeg_with_loop_filters() {
         );
     }
 }
+
+/// Without the fallback of the decoder, which would hide a wavefront that never works.
+#[test]
+fn libheif_example_decodes_as_a_wavefront() {
+    use crate::recon::{Frame, Reconstructor};
+    use crate::slice::SliceHeader;
+    use crate::wavefront;
+    let Some(stream) = bitstream("libheif_example.heic", 20004) else {
+        return;
+    };
+    let mut sets = crate::params::ParameterSets::default();
+    for raw in split_annex_b(&stream) {
+        let nal = NalUnit::parse(raw).unwrap();
+        if sets.add(&nal).unwrap() || !nal.header.unit_type.is_slice() {
+            continue;
+        }
+        let header = SliceHeader::parse(&nal.rbsp, &nal.header, &sets, None).unwrap();
+        let (pps, sps) = sets
+            .get(usize::from(header.slice_pic_parameter_set_id))
+            .unwrap();
+        let rows = wavefront::substreams(&header, sps, pps, &raw[2..], &nal.rbsp).unwrap();
+        for threads in [1, 4] {
+            let mut picture = Reconstructor::<Frame>::new(sps, pps);
+            picture.threads = threads;
+            picture.start_slice(&header);
+            let qp = header.slice_qp_y(&sets).unwrap();
+            wavefront::decode(&mut picture, &header, qp, &rows).unwrap();
+            let frame = picture.finish(false).cropped(sps);
+            assert_eq!(
+                frame_hash(&frame),
+                0x60f0_97ce_ac23_83f9,
+                "{threads} threads"
+            );
+        }
+    }
+}

@@ -6,6 +6,7 @@ use av1::sequence_info;
 use color::{
     ColorParams, ColorScratch, effective_rgb_depth, frame_view_to_rgba_into_with_scratch,
     frame_view_to_rgba_sized_with_transfer, frame_view_to_rgba_strided_with_scratch,
+    view_to_rgba_rows,
 };
 #[cfg(feature = "heic")]
 use heifer_hevc_dec::{
@@ -2014,7 +2015,9 @@ fn decode_hvc1<S: Sample>(
         return Err(Error::Invalid("image exceeds size limit"));
     }
     let hevc_options = |id| -> Result<_, Error> {
-        Ok(DecodeOptions::new().with_max_pixels(coded_pixels(file, id, max_pixels)?))
+        Ok(DecodeOptions::new()
+            .with_max_pixels(coded_pixels(file, id, max_pixels)?)
+            .with_max_threads(options.threads()))
     };
     let mut bitstream = Vec::new();
     let mut workspace = DecodeWorkspace::default();
@@ -2031,6 +2034,8 @@ fn decode_hvc1<S: Sample>(
                 DecodedFrameView::U16(&predicted, crop)
             }
         };
+        // Not needed any more, when the memory of the image comes on top.
+        bitstream = Vec::new();
         // `ispe` is authoritative; HEVC may code a slightly larger picture.
         let (width, height) = match file.image_size(id)? {
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
@@ -2435,115 +2440,93 @@ impl<S> Default for GridWorkspace<S> {
     }
 }
 
-/// Writes an `h × w` sub-rectangle at `(tx0, ty0)` from `src` (row stride `src_w * 4`) into `dst`
-/// (`dw × dh`, row stride `dst_stride`) applying `xform` in 32×32 cache blocks.
+/// Converts the `w × h` pixels at `(tx0, ty0)` of a tile and writes them with `xform` applied into
+/// `dst_rows`, the row segments of the final image that the tile owns. Chroma is interpolated
+/// inside the first `visible` columns and rows of the tile.
+///
+/// Rows go through a small buffer, so that they are still in the first cache when they become
+/// columns.
 #[allow(clippy::too_many_arguments)]
-fn copy_tile_transformed<S: Copy>(
-    src: &[S],
-    src_w: usize,
-    tx0: usize,
-    ty0: usize,
-    w: usize,
-    h: usize,
-    dst: &mut [S],
-    dst_stride: usize,
-    dx0: usize,
-    dy0: usize,
+fn convert_tile_transformed<S: Sample>(
+    view: &DecodedFrameView<'_>,
+    params: ColorParams,
+    transfer: Option<u16>,
+    (tx0, ty0): (usize, usize),
+    (w, h): (usize, usize),
+    visible: (usize, usize),
+    dst_rows: &mut [&mut [S]],
     xform: GridTransform,
+    color: &mut ColorScratch,
+    buffer: &mut Vec<S>,
 ) {
-    let (dw, dh) = if xform.swap_xy { (h, w) } else { (w, h) };
-    let src_stride = src_w * 4;
-    if !xform.swap_xy {
-        if !xform.flip_x {
-            for ldy in 0..dh {
-                let sy = ty0 + if xform.flip_y { dh - 1 - ldy } else { ldy };
-                let s = sy * src_stride + tx0 * 4;
-                let d = (dy0 + ldy) * dst_stride + dx0 * 4;
-                dst[d..d + dw * 4].copy_from_slice(&src[s..s + dw * 4]);
-            }
-            return;
-        }
-        for ldy in 0..dh {
-            let sy = ty0 + if xform.flip_y { dh - 1 - ldy } else { ldy };
-            let src_row = &src[sy * src_stride + tx0 * 4..sy * src_stride + (tx0 + dw) * 4];
-            let dst_row = &mut dst
-                [(dy0 + ldy) * dst_stride + dx0 * 4..(dy0 + ldy) * dst_stride + (dx0 + dw) * 4];
-            for ldx in 0..dw {
-                let s = (dw - 1 - ldx) * 4;
-                let d = ldx * 4;
-                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
-            }
-        }
-        return;
-    }
-
-    const BLOCK: usize = 32;
-    for by in (0..dh).step_by(BLOCK) {
-        let y_end = (by + BLOCK).min(dh);
-        for bx in (0..dw).step_by(BLOCK) {
-            let x_end = (bx + BLOCK).min(dw);
-            for ldy in by..y_end {
-                let sx = tx0 + if xform.flip_x { dh - 1 - ldy } else { ldy };
-                let dst_row = &mut dst[(dy0 + ldy) * dst_stride + dx0 * 4..];
-                for ldx in bx..x_end {
-                    let sy = ty0 + if xform.flip_y { dw - 1 - ldx } else { ldx };
-                    let s = sy * src_stride + sx * 4;
-                    let d = ldx * 4;
-                    dst_row[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                }
-            }
-        }
+    const BAND: usize = 32;
+    // The next chroma sample pair is all that interpolation needs past the pixels.
+    let src_w = (tx0 + w + 2).min(visible.0);
+    let src_h = (ty0 + h + 2).min(visible.1);
+    let stride = src_w * 4;
+    buffer.resize(stride * BAND, S::default());
+    for y in (0..h).step_by(BAND) {
+        let rows = BAND.min(h - y);
+        let band = &mut buffer[..stride * rows];
+        let out = band.chunks_exact_mut(stride);
+        view_to_rgba_rows(view, params, transfer, out, ty0 + y, src_w, src_h, color);
+        // Where the band goes among the rows of the tile, or columns once swapped.
+        let at = if xform.flip_y { h - y - rows } else { y };
+        copy_transformed(band, stride, (tx0, w), dst_rows, at, xform);
     }
 }
 
-/// Like [`copy_tile_transformed`], targeting disjoint row segments owned by a single tile.
-#[allow(clippy::too_many_arguments)]
-fn copy_tile_transformed_segments<S: Copy>(
+/// Writes the rows of `src` (`w` pixels from column `x0` on) with `xform` applied into `dst_rows`,
+/// from row `at` on, or from column `at` on when `xform` swaps the axes.
+fn copy_transformed<S: Sample>(
     src: &[S],
-    src_w: usize,
-    tx0: usize,
-    ty0: usize,
-    w: usize,
-    h: usize,
+    stride: usize,
+    (x0, w): (usize, usize),
     dst_rows: &mut [&mut [S]],
+    at: usize,
     xform: GridTransform,
 ) {
-    let (dw, dh) = if xform.swap_xy { (h, w) } else { (w, h) };
-    let src_stride = src_w * 4;
+    let rows = src.len() / stride;
+    let row = |y: usize| {
+        let y = if xform.flip_y { rows - 1 - y } else { y };
+        src[y * stride..][x0 * 4..(x0 + w) * 4].as_chunks::<4>().0
+    };
     if !xform.swap_xy {
-        if !xform.flip_x {
-            for (ldy, dst_row) in dst_rows.iter_mut().enumerate().take(dh) {
-                let sy = ty0 + if xform.flip_y { dh - 1 - ldy } else { ldy };
-                let s = sy * src_stride + tx0 * 4;
-                dst_row[..dw * 4].copy_from_slice(&src[s..s + dw * 4]);
-            }
-            return;
-        }
-        for (ldy, dst_row) in dst_rows.iter_mut().enumerate().take(dh) {
-            let sy = ty0 + if xform.flip_y { dh - 1 - ldy } else { ldy };
-            let src_row = &src[sy * src_stride + tx0 * 4..sy * src_stride + (tx0 + dw) * 4];
-            for ldx in 0..dw {
-                let s = (dw - 1 - ldx) * 4;
-                let d = ldx * 4;
-                dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+        for (y, dst) in dst_rows[at..at + rows].iter_mut().enumerate() {
+            let dst = dst[..w * 4].as_chunks_mut::<4>().0;
+            dst.copy_from_slice(row(y));
+            if xform.flip_x {
+                dst.reverse();
             }
         }
         return;
     }
-
-    const BLOCK: usize = 32;
-    for by in (0..dh).step_by(BLOCK) {
-        let y_end = (by + BLOCK).min(dh);
-        for bx in (0..dw).step_by(BLOCK) {
-            let x_end = (bx + BLOCK).min(dw);
-            for (dy, dst_row) in dst_rows[by..y_end].iter_mut().enumerate() {
-                let ldy = by + dy;
-                let sx = tx0 + if xform.flip_x { dh - 1 - ldy } else { ldy };
-                for ldx in bx..x_end {
-                    let sy = ty0 + if xform.flip_y { dw - 1 - ldx } else { ldx };
-                    let s = sy * src_stride + sx * 4;
-                    let d = ldx * 4;
-                    dst_row[d..d + 4].copy_from_slice(&src[s..s + 4]);
+    // Squares of N pixels, which the compiler transposes in vectors.
+    const N: usize = 8;
+    let source_x = |y: usize| if xform.flip_x { w - 1 - y } else { y };
+    for by in (0..w).step_by(N) {
+        let dst_rows = &mut dst_rows[by..w.min(by + N)];
+        for bx in (0..rows).step_by(N) {
+            if dst_rows.len() == N && bx + N <= rows {
+                let x = source_x(by).min(source_x(by + N - 1));
+                let square: [&[[S; 4]; N]; N] = std::array::from_fn(|i| {
+                    row(bx + i)[x..]
+                        .first_chunk()
+                        .expect("the square is inside")
+                });
+                for (y, dst) in dst_rows.iter_mut().enumerate() {
+                    let dst = &mut dst[(at + bx) * 4..(at + bx + N) * 4];
+                    let dst: &mut [[S; 4]; N] =
+                        dst.as_chunks_mut().0.first_chunk_mut().expect("N pixels");
+                    let sx = source_x(by + y) - x;
+                    *dst = std::array::from_fn(|i| square[i][sx]);
+                }
+                continue;
+            }
+            for (y, dst) in dst_rows.iter_mut().enumerate() {
+                let dst = dst[(at + bx) * 4..].as_chunks_mut::<4>().0;
+                for (i, px) in dst.iter_mut().enumerate().take(N.min(rows - bx)) {
+                    *px = row(bx + i)[source_x(by + y)];
                 }
             }
         }
@@ -2681,34 +2664,20 @@ fn decode_grid_controlled<S: Sample>(
         let mut canvas = Image::filled_samples(final_w, final_h, bit_depth, [S::default(); 4]);
         let stride = final_w as usize * 4;
 
-        let active_cols: Vec<(u32, usize, usize, usize)> = (0..columns)
+        let active_cols: Vec<(u32, usize, usize)> = (0..columns)
             .filter_map(|c| {
                 let x0 = c * tw;
                 let ix0 = x0.max(cx);
                 let ix1 = (x0 + tw).min(grid.output_width).min(cx + cw);
-                (ix0 < ix1).then(|| {
-                    (
-                        c,
-                        (ix0 - x0) as usize,
-                        (ix0 - cx) as usize,
-                        (ix1 - ix0) as usize,
-                    )
-                })
+                (ix0 < ix1).then(|| (c, (ix0 - x0) as usize, (ix1 - ix0) as usize))
             })
             .collect();
-        let active_rows: Vec<(u32, usize, usize, usize)> = (0..rows)
+        let active_rows: Vec<(u32, usize, usize)> = (0..rows)
             .filter_map(|r| {
                 let y0 = r * th;
                 let iy0 = y0.max(cy);
                 let iy1 = (y0 + th).min(grid.output_height).min(cy + ch);
-                (iy0 < iy1).then(|| {
-                    (
-                        r,
-                        (iy0 - y0) as usize,
-                        (iy0 - cy) as usize,
-                        (iy1 - iy0) as usize,
-                    )
-                })
+                (iy0 < iy1).then(|| (r, (iy0 - y0) as usize, (iy1 - iy0) as usize))
             })
             .collect();
         let (n_c, n_r) = (active_cols.len(), active_rows.len());
@@ -2720,32 +2689,20 @@ fn decode_grid_controlled<S: Sample>(
             h: usize,
             vis_w: usize,
             vis_h: usize,
-            dx0: usize,
-            dy0: usize,
             slot: usize,
         }
         let mut jobs = Vec::with_capacity(n_c * n_r);
         let n_xb = if xform.swap_xy { n_r } else { n_c };
-        for (r_idx, &(r, ty0, sy0, h)) in active_rows.iter().enumerate() {
+        for (r_idx, &(r, ty0, h)) in active_rows.iter().enumerate() {
             let py_idx = if xform.flip_y { n_r - 1 - r_idx } else { r_idx };
-            let ry0 = if xform.flip_y {
-                ch as usize - sy0 - h
-            } else {
-                sy0
-            };
             let vis_h = th.min(end_y - r * th) as usize;
-            for (c_idx, &(c, tx0, sx0, w)) in active_cols.iter().enumerate() {
+            for (c_idx, &(c, tx0, w)) in active_cols.iter().enumerate() {
                 let px_idx = if xform.flip_x { n_c - 1 - c_idx } else { c_idx };
-                let rx0 = if xform.flip_x {
-                    cw as usize - sx0 - w
-                } else {
-                    sx0
-                };
                 let vis_w = tw.min(end_x - c * tw) as usize;
-                let (dst_xb, dst_yb, dx0, dy0) = if xform.swap_xy {
-                    (py_idx, px_idx, ry0, rx0)
+                let (dst_xb, dst_yb) = if xform.swap_xy {
+                    (py_idx, px_idx)
                 } else {
-                    (px_idx, py_idx, rx0, ry0)
+                    (px_idx, py_idx)
                 };
                 jobs.push(TileJob {
                     tile_id: tiles[r as usize * columns as usize + c as usize],
@@ -2755,8 +2712,6 @@ fn decode_grid_controlled<S: Sample>(
                     h,
                     vis_w,
                     vis_h,
-                    dx0,
-                    dy0,
                     slot: dst_yb * n_xb + dst_xb,
                 });
             }
@@ -2764,100 +2719,27 @@ fn decode_grid_controlled<S: Sample>(
         let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         let total = jobs.len();
         let threads = options.threads().min(total);
-        if threads <= 1 {
-            let mut ws = GridWorkspace::<S>::default();
-            for (done, job) in jobs.iter().enumerate() {
-                if let Some(c) = control {
-                    c.check()?;
-                }
-                let (view, params, transfer) = decode_plain_tile(
-                    file,
-                    job.tile_id,
-                    tw,
-                    th,
-                    bit_depth,
-                    S::depth,
-                    hevc_options,
-                    &mut ws.decode,
-                )?;
-                if xform.is_identity()
-                    && job.tx0 == 0
-                    && job.ty0 == 0
-                    && job.w == job.vis_w
-                    && job.h == job.vis_h
-                {
-                    frame_view_to_rgba_strided_with_scratch(
-                        &view,
-                        params,
-                        transfer,
-                        &mut canvas.data,
-                        stride,
-                        job.dx0,
-                        job.dy0,
-                        job.w,
-                        job.h,
-                        &mut ws.color,
-                    );
-                } else {
-                    // Extend to at least the next chroma sample pair inside `vis_w × vis_h` so
-                    // 4:2:0 / 4:2:2 bilinear chroma upsampling matches full-tile decoding bit-for-bit.
-                    let src_w = (job.tx0 + job.w + 2).min(job.vis_w);
-                    let src_h = (job.ty0 + job.h + 2).min(job.vis_h);
-                    ws.tile_rgba.resize(src_w * src_h * 4, S::default());
-                    frame_view_to_rgba_strided_with_scratch(
-                        &view,
-                        params,
-                        transfer,
-                        &mut ws.tile_rgba,
-                        src_w * 4,
-                        0,
-                        0,
-                        src_w,
-                        src_h,
-                        &mut ws.color,
-                    );
-                    copy_tile_transformed(
-                        &ws.tile_rgba,
-                        src_w,
-                        job.tx0,
-                        job.ty0,
-                        job.w,
-                        job.h,
-                        &mut canvas.data,
-                        stride,
-                        job.dx0,
-                        job.dy0,
-                        xform,
-                    );
-                }
-                if let Some(c) = control {
-                    c.report(done + 1, total);
-                }
-            }
-            return Ok((canvas, true));
-        }
-
         let col_widths: Vec<usize> = if xform.swap_xy {
             if xform.flip_y {
-                active_rows.iter().rev().map(|t| t.3).collect()
+                active_rows.iter().rev().map(|t| t.2).collect()
             } else {
-                active_rows.iter().map(|t| t.3).collect()
+                active_rows.iter().map(|t| t.2).collect()
             }
         } else if xform.flip_x {
-            active_cols.iter().rev().map(|t| t.3).collect()
+            active_cols.iter().rev().map(|t| t.2).collect()
         } else {
-            active_cols.iter().map(|t| t.3).collect()
+            active_cols.iter().map(|t| t.2).collect()
         };
         let row_heights: Vec<usize> = if xform.swap_xy {
             if xform.flip_x {
-                active_cols.iter().rev().map(|t| t.3).collect()
+                active_cols.iter().rev().map(|t| t.2).collect()
             } else {
-                active_cols.iter().map(|t| t.3).collect()
+                active_cols.iter().map(|t| t.2).collect()
             }
         } else if xform.flip_y {
-            active_rows.iter().rev().map(|t| t.3).collect()
+            active_rows.iter().rev().map(|t| t.2).collect()
         } else {
-            active_rows.iter().map(|t| t.3).collect()
+            active_rows.iter().map(|t| t.2).collect()
         };
         let mut segments: Vec<Vec<&mut [S]>> = (0..jobs.len())
             .map(|slot| Vec::with_capacity(row_heights[slot / n_xb]))
@@ -2881,106 +2763,92 @@ fn decode_grid_controlled<S: Sample>(
         let next = std::sync::atomic::AtomicUsize::new(0);
         let completed = std::sync::atomic::AtomicUsize::new(0);
         let error = std::sync::Mutex::new(None);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut ws = GridWorkspace::<S>::default();
-                    loop {
-                        if let Some(c) = control
-                            && c.is_cancelled()
-                        {
-                            error
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get_or_insert(Error::Cancelled);
-                            next.store(total, std::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= total {
-                            break;
-                        }
-                        let job = &jobs[i];
-                        let step = (|| -> Result<(), Error> {
-                            let (view, params, transfer) = decode_plain_tile(
-                                file,
-                                job.tile_id,
-                                tw,
-                                th,
-                                bit_depth,
-                                S::depth,
-                                hevc_options,
-                                &mut ws.decode,
-                            )?;
-                            if xform.is_identity()
-                                && job.tx0 == 0
-                                && job.ty0 == 0
-                                && job.w == job.vis_w
-                                && job.h == job.vis_h
-                            {
-                                let mut out =
-                                    segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
-                                frame_view_to_rgba_into_with_scratch(
-                                    &view,
-                                    params,
-                                    transfer,
-                                    &mut out,
-                                    job.w,
-                                    job.h,
-                                    &mut ws.color,
-                                );
-                            } else {
-                                let src_w = (job.tx0 + job.w + 2).min(job.vis_w);
-                                let src_h = (job.ty0 + job.h + 2).min(job.vis_h);
-                                ws.tile_rgba.resize(src_w * src_h * 4, S::default());
-                                frame_view_to_rgba_strided_with_scratch(
-                                    &view,
-                                    params,
-                                    transfer,
-                                    &mut ws.tile_rgba,
-                                    src_w * 4,
-                                    0,
-                                    0,
-                                    src_w,
-                                    src_h,
-                                    &mut ws.color,
-                                );
-                                let mut out =
-                                    segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
-                                copy_tile_transformed_segments(
-                                    &ws.tile_rgba,
-                                    src_w,
-                                    job.tx0,
-                                    job.ty0,
-                                    job.w,
-                                    job.h,
-                                    &mut out,
-                                    xform,
-                                );
-                            }
-                            Ok(())
-                        })();
-                        match step {
-                            Ok(()) => {
-                                if let Some(c) = control {
-                                    let done = completed
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                        + 1;
-                                    c.report(done, total);
-                                }
-                            }
-                            Err(e) => {
-                                error
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get_or_insert(e);
-                                next.store(total, std::sync::atomic::Ordering::Relaxed);
-                            }
+        let work = || {
+            let mut ws = GridWorkspace::<S>::default();
+            loop {
+                if let Some(c) = control
+                    && c.is_cancelled()
+                {
+                    error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert(Error::Cancelled);
+                    next.store(total, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= total {
+                    break;
+                }
+                let job = &jobs[i];
+                let step = (|| -> Result<(), Error> {
+                    let (view, params, transfer) = decode_plain_tile(
+                        file,
+                        job.tile_id,
+                        tw,
+                        th,
+                        bit_depth,
+                        S::depth,
+                        hevc_options,
+                        &mut ws.decode,
+                    )?;
+                    let mut out = segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
+                    if xform.is_identity()
+                        && (job.tx0, job.ty0) == (0, 0)
+                        && (job.w, job.h) == (job.vis_w, job.vis_h)
+                    {
+                        frame_view_to_rgba_into_with_scratch(
+                            &view,
+                            params,
+                            transfer,
+                            &mut out,
+                            job.w,
+                            job.h,
+                            &mut ws.color,
+                        );
+                    } else {
+                        convert_tile_transformed(
+                            &view,
+                            params,
+                            transfer,
+                            (job.tx0, job.ty0),
+                            (job.w, job.h),
+                            (job.vis_w, job.vis_h),
+                            &mut out,
+                            xform,
+                            &mut ws.color,
+                            &mut ws.tile_rgba,
+                        );
+                    }
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => {
+                        if let Some(c) = control {
+                            let done =
+                                completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            c.report(done, total);
                         }
                     }
-                });
+                    Err(e) => {
+                        error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(e);
+                        next.store(total, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
-        });
+        };
+        if threads <= 1 {
+            work();
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(work);
+                }
+            });
+        }
         drop(segments);
         if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(e);
@@ -3405,14 +3273,23 @@ mod tests {
     #[test]
     fn grid_transform_matches_image_ops_over_d4() {
         let base = Image::<u8>::new(
-            5,
-            3,
+            21,
+            19,
             8,
             false,
-            (0..15)
-                .flat_map(|i| [i as u8, i as u8 + 20, i as u8 + 40, 255])
+            (0..21 * 19u32)
+                .flat_map(|i| [i as u8, (i >> 8) as u8, 40, 255])
                 .collect(),
         );
+        // In two bands, as tiles are.
+        let apply = |xform: GridTransform, out: &mut Image<u8>| {
+            let stride = out.width as usize * 4;
+            let mut rows: Vec<&mut [u8]> = out.data.chunks_exact_mut(stride).collect();
+            let (first, second) = base.data.split_at(17 * 21 * 4);
+            let (y0, y1) = if xform.flip_y { (2, 0) } else { (0, 17) };
+            copy_transformed(first, 21 * 4, (0, 21), &mut rows, y0, xform);
+            copy_transformed(second, 21 * 4, (0, 21), &mut rows, y1, xform);
+        };
         let all_d4 = [false, true].into_iter().flat_map(|swap_xy| {
             [false, true].into_iter().flat_map(move |flip_x| {
                 [false, true].into_iter().map(move |flip_y| GridTransform {
@@ -3429,19 +3306,7 @@ mod tests {
                 8,
                 [0u8; 4],
             );
-            copy_tile_transformed(
-                &base.data,
-                base.width as usize,
-                0,
-                0,
-                base.width as usize,
-                base.height as usize,
-                &mut img.data,
-                img.width as usize * 4,
-                0,
-                0,
-                start,
-            );
+            apply(start, &mut img);
             for op in 0..5 {
                 let mut xf = start;
                 let expected = match op {
@@ -3468,37 +3333,8 @@ mod tests {
                 };
                 let (ow, oh) = xf.output_size(base.width, base.height);
                 let mut got = Image::filled_samples(ow, oh, 8, [0u8; 4]);
-                copy_tile_transformed(
-                    &base.data,
-                    base.width as usize,
-                    0,
-                    0,
-                    base.width as usize,
-                    base.height as usize,
-                    &mut got.data,
-                    ow as usize * 4,
-                    0,
-                    0,
-                    xf,
-                );
+                apply(xf, &mut got);
                 assert_eq!(got, expected, "start={start:?}, op={op}");
-
-                let mut segs: Vec<Vec<u8>> = (0..oh as usize)
-                    .map(|_| vec![0u8; ow as usize * 4])
-                    .collect();
-                let mut refs: Vec<&mut [u8]> = segs.iter_mut().map(Vec::as_mut_slice).collect();
-                copy_tile_transformed_segments(
-                    &base.data,
-                    base.width as usize,
-                    0,
-                    0,
-                    base.width as usize,
-                    base.height as usize,
-                    &mut refs,
-                    xf,
-                );
-                let flat: Vec<u8> = segs.into_iter().flatten().collect();
-                assert_eq!(flat, expected.data, "segments start={start:?}, op={op}");
             }
         }
     }

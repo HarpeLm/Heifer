@@ -36,7 +36,9 @@ fn conformance_bitstreams() {
         let Some(path) = stream else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         let data = std::fs::read(&path).unwrap();
-        let options = DecodeOptions::new().with_verify_hash(true);
+        let options = DecodeOptions::new()
+            .with_verify_hash(true)
+            .with_max_threads(4);
         match decode_picture_checked(&data, options) {
             Ok((_, HashCheck::Verified(_))) => verified += 1,
             Ok((_, HashCheck::NotChecked)) => unchecked += 1,
