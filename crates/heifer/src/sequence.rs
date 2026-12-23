@@ -267,6 +267,7 @@ fn decode_sequence_frame_impl(
         .rposition(|s| s.sync)
         .ok_or(Error::Invalid("no keyframe before the frame"))?;
     let mut frames = TrackFrames::new(bytes, track, start, options, control.clone())?;
+    frames.last = sample;
     let total = sample - start + 1;
     for step in start..sample {
         frames.decode_next(false)?;
@@ -474,6 +475,8 @@ struct TrackFrames<'a> {
     alpha: Option<(Track, TrackDecoder)>,
     /// Next sample to decode, in decoding order.
     next: usize,
+    /// Last sample that may be decoded: none is decoded ahead after it.
+    last: usize,
     /// Samples decoded so far, again after a rewind included.
     decoded: usize,
     /// Sample indices in presentation order (display order, edited by the edit list).
@@ -517,6 +520,8 @@ struct Parallel {
     /// Groups being decoded, in decoding order: the frames of the first one come next.
     running: std::collections::VecDeque<std::sync::mpsc::Receiver<DecodedFrame>>,
     running_max: usize,
+    /// Threads of each group: more than one when there are fewer groups than threads.
+    group_threads: usize,
 }
 
 #[derive(Clone)]
@@ -545,7 +550,7 @@ impl TrackConfig {
 pub(crate) enum TrackDecoder {
     Hevc(Box<SequenceDecoder>),
     #[cfg(feature = "avif")]
-    Av1(Box<(heifer_av1_dec::Decoder, heifer_av1_dec::FrameParser)>),
+    Av1(Box<crate::av1::SampleDecoder>),
 }
 
 /// What a group-of-pictures thread needs, owned: it outlives no borrow.
@@ -557,6 +562,7 @@ struct GroupJob {
     alpha: Option<(TrackConfig, Vec<Vec<u8>>)>,
     first: usize,
     max_pixels: u64,
+    threads: usize,
     control: Option<DecodeControl>,
 }
 
@@ -574,12 +580,11 @@ pub(crate) fn new_sequence_decoder(
             Ok(TrackDecoder::Hevc(Box::new(decoder)))
         }
         #[cfg(feature = "avif")]
-        TrackConfig::Av1(cfg) => Ok(TrackDecoder::Av1(Box::new((
-            heifer_av1_dec::Decoder::new()
-                .with_threads(threads)
-                .with_max_pixels(max_pixels),
-            heifer_av1_dec::FrameParser::from_config(&cfg.config_obus)?,
-        )))),
+        TrackConfig::Av1(cfg) => Ok(TrackDecoder::Av1(Box::new(crate::av1::SampleDecoder::new(
+            &cfg.config_obus,
+            max_pixels,
+            threads,
+        )?))),
     }
 }
 
@@ -615,25 +620,46 @@ pub(crate) fn decode_sample_frame_or_skip(
                 .map_err(|e| decode_error(e, index))
         }
         #[cfg(feature = "avif")]
-        (TrackConfig::Av1(_), TrackDecoder::Av1(state)) => Ok(Some(
-            crate::av1::decode_sample(&mut state.0, &mut state.1, data, max_pixels)?.ok_or(
-                Error::Invalid("AV1 sequence sample produced no shown frame"),
-            )?,
-        )),
+        (TrackConfig::Av1(_), TrackDecoder::Av1(decoder)) => {
+            Ok(Some(decoder.decode(data)?.ok_or(Error::Invalid(
+                "AV1 sequence sample produced no shown frame",
+            ))?))
+        }
         #[cfg(feature = "avif")]
         _ => unreachable!("decoder kind always matches track config"),
     }
+}
+
+/// Decodes some of the next `samples` at once, when it is faster: decoding them one by one then
+/// takes what is ready.
+fn decode_samples_ahead<'a>(decoder: &mut TrackDecoder, samples: impl Iterator<Item = &'a [u8]>) {
+    #[cfg(feature = "avif")]
+    if let TrackDecoder::Av1(decoder) = decoder {
+        decoder.decode_ahead(samples);
+    }
+    #[cfg(not(feature = "avif"))]
+    let _ = (decoder, samples);
+}
+
+/// The samples of `track` from `index` to `last`, up to one that cannot be read.
+fn samples<'a>(
+    track: &'a Track,
+    bytes: &'a [u8],
+    index: usize,
+    last: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+    (index..=last).map_while(move |i| track.sample_data(bytes, i).ok())
 }
 
 impl GroupJob {
     /// Decodes the group from its sync sample, sending each frame in decoding order. Stops at
     /// the first error, or when the receiver is gone.
     fn run(self, tx: &std::sync::mpsc::Sender<DecodedFrame>) {
-        let mut decoder = new_sequence_decoder(&self.config, self.max_pixels, 1);
+        let mut decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads);
         let mut alpha_decoder = self
             .alpha
             .as_ref()
-            .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, 1));
+            .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, self.threads));
         for (k, data) in self.samples.iter().enumerate() {
             if let Some(c) = &self.control
                 && let Err(e) = c.check()
@@ -643,11 +669,15 @@ impl GroupJob {
             }
             let index = self.first + k;
             let frame = match &mut decoder {
-                Ok(dec) => decode_sample_frame(&self.config, dec, data, index, self.max_pixels),
+                Ok(dec) => {
+                    decode_samples_ahead(dec, self.samples[k..].iter().map(Vec::as_slice));
+                    decode_sample_frame(&self.config, dec, data, index, self.max_pixels)
+                }
                 Err(e) => Err(decode_setup_error(e)),
             };
             let alpha_frame = match (&frame, &self.alpha, &mut alpha_decoder) {
                 (Ok(_), Some((cfg, samples)), Some(Ok(dec))) => {
+                    decode_samples_ahead(dec, samples[k..].iter().map(Vec::as_slice));
                     match decode_sample_frame(cfg, dec, &samples[k], index, self.max_pixels) {
                         Ok(a) => Some(a),
                         Err(e) => {
@@ -718,6 +748,7 @@ impl Parallel {
             return None;
         }
         Some(Self {
+            group_threads: (threads / running_max.min(groups.len())).max(1),
             todo: groups.into(),
             running: std::collections::VecDeque::new(),
             running_max,
@@ -761,6 +792,7 @@ impl Parallel {
                 alpha: alpha_job,
                 first: range.start,
                 max_pixels,
+                threads: self.group_threads,
                 control: control.cloned(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
@@ -886,6 +918,7 @@ impl<'a> TrackFrames<'a> {
             }
             None => None,
         };
+        let last = track.samples.len().saturating_sub(1);
         Ok(Self {
             parallel,
             max_pixels,
@@ -898,6 +931,7 @@ impl<'a> TrackFrames<'a> {
             decoder,
             alpha,
             next: start,
+            last,
             decoded: 0,
             shown: 0,
             pending: Vec::new(),
@@ -946,12 +980,20 @@ impl<'a> TrackFrames<'a> {
         }
         let config = TrackConfig::from_track(&self.track, "sequence")?;
         let data = self.track.sample_data(&self.bytes, index)?;
+        decode_samples_ahead(
+            &mut self.decoder,
+            samples(&self.track, &self.bytes, index, self.last),
+        );
         let Some(frame) =
             decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.max_pixels)?
         else {
             if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
                 let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+                decode_samples_ahead(
+                    alpha_dec,
+                    samples(alpha_track, &self.bytes, index, self.last),
+                );
                 let _ = decode_sample_frame_or_skip(
                     &alpha_cfg,
                     alpha_dec,
@@ -966,6 +1008,10 @@ impl<'a> TrackFrames<'a> {
             Some((alpha_track, alpha_dec)) => {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
                 let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+                decode_samples_ahead(
+                    alpha_dec,
+                    samples(alpha_track, &self.bytes, index, self.last),
+                );
                 Some(decode_sample_frame(
                     &alpha_cfg,
                     alpha_dec,
