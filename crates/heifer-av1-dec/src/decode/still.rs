@@ -15,6 +15,9 @@ const BAND: usize = 4 * BAND4;
 const PAINT_FROM: usize = 8;
 const WAIT_FROM: usize = 32;
 
+/// Most tiles being read, for each thread: a decoder has some 200 KB, in up to 4096 tiles.
+const OPEN: usize = 8;
+
 #[derive(Clone, Copy)]
 enum Task {
     /// Reads the next row of superblocks of a tile, and paints it or queues it.
@@ -42,6 +45,8 @@ struct TileProgress {
     end: usize,
     /// Work left: the time it takes, in no unit.
     left: usize,
+    /// Its first row is read, or being read.
+    open: bool,
     reading: bool,
     painting: bool,
     /// What is read and not painted, with the row that each ends, if it does.
@@ -69,8 +74,9 @@ struct State {
     bands: Vec<BandProgress>,
     /// The bands before it are done.
     first: usize,
-    /// Tiles that are not read.
+    /// Tiles that are not read, and those of them that are open.
     unread: usize,
+    open: usize,
     idle: usize,
     stop: bool,
     error: Option<Error>,
@@ -236,6 +242,7 @@ pub(super) fn decode<S: Sample>(
             row,
             end,
             left: cost(tile.data.len(), (end - row) * cols as usize),
+            open: false,
             reading: false,
             painting: false,
             batches: VecDeque::new(),
@@ -274,6 +281,7 @@ pub(super) fn decode<S: Sample>(
             bands: progress,
             first: 0,
             unread: frame.tiles.len(),
+            open: 0,
             idle: 0,
             stop: false,
             error: None,
@@ -398,8 +406,12 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     /// The next task. The tile with the most work left decides when the picture ends: it is first.
     fn next(&self, state: &State, last: Option<usize>) -> Option<Task> {
         let tiles = state.tiles.iter().enumerate();
+        let more = state.open < OPEN * self.threads;
         let readable = |tile: &TileProgress| {
-            !tile.reading && tile.row < tile.end && tile.batches.len() < WAIT_FROM
+            !tile.reading
+                && tile.row < tile.end
+                && tile.batches.len() < WAIT_FROM
+                && (tile.open || more)
         };
         // The state of the last tile is in the caches of this core.
         let left = |&(num, tile): &(usize, &TileProgress)| match last {
@@ -491,7 +503,12 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     /// Notes that `task` runs.
     fn start(&self, state: &mut State, task: Task) {
         match task {
-            Task::Read { tile, .. } => state.tiles[tile].reading = true,
+            Task::Read { tile, .. } => {
+                let tile = &mut state.tiles[tile];
+                tile.reading = true;
+                state.open += usize::from(!std::mem::replace(&mut tile.open, true));
+                debug_assert!(state.open <= OPEN * self.threads);
+            }
             Task::Paint(tile) => state.tiles[tile].painting = true,
             Task::Seam(band) | Task::Restore(band) => {
                 state.bands[band].busy = true;
@@ -514,6 +531,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
                 tile.row = (row + self.sb4).min(tile.end);
                 if tile.row == tile.end {
                     state.unread -= 1;
+                    state.open -= 1;
                 }
                 self.fill(state, row, if queued { 1 } else { 2 });
             }
