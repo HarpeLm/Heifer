@@ -4269,6 +4269,49 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
     }
 }
 
+/// `get_palette_color_context()`: from the colors on the left, above and between them (3 bits each,
+/// from the lowest), all the colors, the most likely first (3 bits each too), then the context.
+static COLOR_CONTEXTS: [u32; 512] = {
+    let mut contexts = [0; 512];
+    let mut i = 0;
+    while i < 512 {
+        let (left, top, corner) = (i as u32 & 7, i as u32 >> 3 & 7, i as u32 >> 6);
+        let (context, known) = if left == top {
+            if corner == top {
+                (4, [top, top, top])
+            } else {
+                (3, [top, corner, corner])
+            }
+        } else if corner == top {
+            (2, [top, left, left])
+        } else if corner == left {
+            (2, [left, top, top])
+        } else if left < top {
+            (1, [left, top, corner])
+        } else {
+            (1, [top, left, corner])
+        };
+        let mut order = context;
+        // From the last: the other colors, in order, then those known.
+        let mut color = 8;
+        while color > 0 {
+            color -= 1;
+            if color != known[0] && color != known[1] && color != known[2] {
+                order = order << 3 | color;
+            }
+        }
+        if known[2] != known[1] {
+            order = order << 3 | known[2];
+        }
+        if known[1] != known[0] {
+            order = order << 3 | known[1];
+        }
+        contexts[i] = order << 3 | known[0];
+        i += 1;
+    }
+    contexts
+};
+
 /// Reads the color indices of a palette block after the first, diagonal by diagonal.
 fn color_indices<const L: usize>(
     map: &mut [u8],
@@ -4277,43 +4320,31 @@ fn color_indices<const L: usize>(
     (w, h): (usize, usize),
 ) {
     const STRIDE: usize = 64;
+    let map: &mut [u8; STRIDE * STRIDE] = map.first_chunk_mut().expect("a map of 64 rows");
+    // Indices never leave the map: `%` only tells the compiler.
+    let at = |i: usize| i % (STRIDE * STRIDE);
+    let color = |order: u32, symbol: usize| (order >> (3 * symbol) & 7) as u8;
+    let order = |left: u8, top: u8, corner: u8| {
+        let colors = usize::from(left) | usize::from(top) << 3 | usize::from(corner) << 6;
+        COLOR_CONTEXTS[colors & 511]
+    };
     for i in 1..h + w - 1 {
-        for c in (i.saturating_sub(h - 1)..=i.min(w - 1)).rev() {
-            let at = (i - c) * STRIDE + c;
-            // get_palette_color_context(): the colors around, the most likely first.
-            let (ctx, order, known) = if c == 0 {
-                (0, [map[at - STRIDE], 0, 0], 1)
-            } else if at < STRIDE {
-                (0, [map[at - 1], 0, 0], 1)
-            } else {
-                let (left, top, corner) = (map[at - 1], map[at - STRIDE], map[at - STRIDE - 1]);
-                if left == top {
-                    if corner == top {
-                        (4, [top, 0, 0], 1)
-                    } else {
-                        (3, [top, corner, 0], 2)
-                    }
-                } else if corner == top {
-                    (2, [top, left, 0], 2)
-                } else if corner == left {
-                    (2, [left, top, 0], 2)
-                } else {
-                    (1, [left.min(top), left.max(top), corner], 3)
-                }
-            };
-            let symbol = sd.symbol(&mut cdfs[ctx]);
-            map[at] = if symbol < known {
-                order[symbol]
-            } else {
-                // The other colors follow in order.
-                let mut color = (symbol - known) as u8;
-                let mut around = order;
-                around[..known].sort_unstable();
-                for &c in &around[..known] {
-                    color += u8::from(c <= color);
-                }
-                color
-            };
+        let (low, high) = (i.saturating_sub(h - 1), i.min(w - 1));
+        let mut to = (i - high) * STRIDE + high;
+        if i == high {
+            let left = map[at(to - 1)];
+            map[at(to)] = color(order(left, left, left), sd.symbol(&mut cdfs[0]));
+            to += STRIDE - 1;
+        }
+        for _ in low.max(1)..(high + 1).min(i) {
+            let (left, top) = (map[at(to - 1)], map[at(to - STRIDE)]);
+            let order = order(left, top, map[at(to - STRIDE - 1)]);
+            map[at(to)] = color(order, sd.symbol(&mut cdfs[(order >> 24) as usize]));
+            to += STRIDE - 1;
+        }
+        if low == 0 {
+            let top = map[at(to - STRIDE)];
+            map[at(to)] = color(order(top, top, top), sd.symbol(&mut cdfs[0]));
         }
     }
 }
@@ -4520,6 +4551,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `COLOR_CONTEXTS` against the loops of `get_palette_color_context()`.
+    #[test]
+    fn color_contexts_match_the_specification() {
+        for (i, &found) in COLOR_CONTEXTS.iter().enumerate() {
+            let around = [i & 7, i >> 3 & 7, i >> 6];
+            let mut scores = [0; 8];
+            for (color, weight) in around.into_iter().zip([2, 2, 1]) {
+                scores[color] += weight;
+            }
+            let mut order: Vec<usize> = (0..8).collect();
+            order.sort_by_key(|&color| std::cmp::Reverse(scores[color]));
+            let hash = scores[order[0]] + 2 * scores[order[1]] + 2 * scores[order[2]];
+            let context = match hash {
+                8 => 1,
+                7 => 2,
+                6 => 3,
+                5 => 4,
+                _ => unreachable!(),
+            };
+            let expected = order
+                .iter()
+                .rev()
+                .fold(context, |all, color| all << 3 | color);
+            assert_eq!(found as usize, expected, "{around:?}");
         }
     }
 
