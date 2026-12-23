@@ -847,12 +847,22 @@ fn sao_ctb_row<T: PlaneSample>(
             }
             if clean {
                 let (xs, xe) = (x0 as usize, x1 as usize);
+                let lane = T::Lane::from;
+                // Four comparisons instead of a table: they work on many samples at a time.
+                let bands = [0, 1, 2, 3].map(|k| lane(i16::from(band.wrapping_add(k) & 31)));
+                let offsets = offsets.map(lane);
+                let (zero, max) = (lane(0), T::from_clamped(max, max).lane());
                 for y in y0..y1 {
                     let row = (y - y0) as usize * stride;
                     for d in &mut dst[row + xs..row + xe] {
-                        let v = d.to_i32();
-                        let b = (v >> shift) as usize & 31;
-                        *d = T::from_clamped(v + band_lut[b], max);
+                        let v = d.lane();
+                        let mut offset = zero;
+                        for k in 0..4 {
+                            if v >> shift == bands[k] {
+                                offset = offsets[k];
+                            }
+                        }
+                        *d = T::from_lane((v + offset).clamp(zero, max));
                     }
                 }
             } else {
