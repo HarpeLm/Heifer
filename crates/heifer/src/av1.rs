@@ -137,15 +137,24 @@ impl SampleDecoder {
 
     fn decode_batch(&mut self, samples: &[&[u8]]) {
         let (mut frames, mut ends, mut error) = (Vec::new(), Vec::new(), None);
+        let mut largest = 1;
         for data in samples {
+            let (parser, start) = (self.parser.clone(), frames.len());
             if let Err(e) = self.parse(data, &mut frames) {
                 error = Some(e);
                 break;
             }
+            let sizes = frames[start..].iter().map(|f| pixels(&f.header));
+            largest = sizes.fold(largest, u64::max);
+            // Larger pictures than those that `batch` was chosen for: the rest is for the next call.
+            if !ends.is_empty() && largest * (ends.len() as u64 + 1) > BATCH_PIXELS {
+                self.parser = parser;
+                frames.truncate(start);
+                break;
+            }
             ends.push(frames.len());
         }
-        let largest = frames.iter().map(|f| pixels(&f.header)).max();
-        let room = BATCH_PIXELS / largest.unwrap_or(0).max(1);
+        let room = BATCH_PIXELS / largest;
         self.batch = (2 * samples.len()).min(BATCH).min(room as usize).max(1);
         let ready = &mut self.ready;
         let (mut ends, mut shown) = (ends.into_iter().peekable(), None);
@@ -318,4 +327,29 @@ pub(crate) fn colour(file: &HeifFile<'_>, id: ItemId) -> Result<Option<(u16, u16
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_pictures_after_small_ones_are_not_all_kept() {
+        // A gray key frame of 4096x4096 made by aomenc.
+        let sample = [
+            0x12, 0x00, 0x0a, 0x07, 0x1c, 0x2e, 0xff, 0xff, 0xff, 0xf8, 0x54, 0x32, 0x26, 0x18,
+            0x3c, 0x00, 0x00, 0x04, 0x00, 0x00, 0x0e, 0x4b, 0xab, 0x9f, 0x38, 0xb3, 0xf8, 0xdb,
+            0x0a, 0xe6, 0x1e, 0xf8, 0xcf, 0x4f, 0xb7, 0x10, 0x4b, 0xab, 0x9f, 0x38, 0xb3, 0xf8,
+            0xdb, 0x0a, 0xe6, 0x1e, 0xf8, 0xcf, 0x4f, 0xb7, 0x10,
+        ];
+        let samples = [&sample[..]; 5];
+        let mut decoder = SampleDecoder::new(&[], 1 << 24, 2).unwrap();
+        decoder.batch = BATCH; // As after small pictures.
+        for i in 0..samples.len() {
+            decoder.decode_ahead(samples[i..].iter().copied());
+            assert!(decoder.ready.len() as u64 <= BATCH_PIXELS >> 24);
+            let frame = decoder.decode(samples[i]).unwrap().unwrap();
+            assert_eq!((frame.widths[0], frame.heights[0]), (4096, 4096));
+        }
+    }
 }
