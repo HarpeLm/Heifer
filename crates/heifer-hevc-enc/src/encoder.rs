@@ -864,19 +864,23 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
 
 /// Adaptive quantization: the QP of each quantization group, lower where errors show. SSIM divides
 /// the errors of an 8×8 window by twice its variance plus a constant (58.5 for 8 bits), so the
-/// ideal λ of a block follows that sum, which is 3 QP steps per doubling. Half of that keeps most
-/// of the gain in SSIM and costs little PSNR.
+/// ideal λ of a block follows that sum, which is 3 QP steps per doubling. Less than half of that
+/// keeps most of the gain in SSIM and costs little PSNR. Within a group, which has one QP, the
+/// 8×8 blocks get weights for their distortion, by the same rule but weaker. Returns the QPs and
+/// the weights, both in raster order.
 fn aq_qps_grid(
     luma: &[u16],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     bit_depth: u8,
     slice_qp: i32,
     qg_size: usize,
     (qgs_x, qgs_y): (usize, usize),
-) -> Vec<i32> {
-    let shift = bit_depth.saturating_sub(8);
+    strength: f64,
+) -> (Vec<i32>, Vec<f32>) {
     let n_qgs = qgs_x * qgs_y;
+    let shift = bit_depth.saturating_sub(8);
+    let blocks = qg_size / 8; // per side of a group
+    let mut weights = vec![0.0f32; n_qgs * blocks * blocks];
     let mut energies = vec![0.0f64; n_qgs];
     let mut total_energy = 0.0f64;
     let mut active = 0usize;
@@ -906,13 +910,26 @@ fn aq_qps_grid(
                     }
                     if n > 0 {
                         let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
-                        qg_sum += (2.0 * var + 58.5).log2();
+                        let energy = (2.0 * var + 58.5).log2();
+                        weights[sy / 8 * qgs_x * blocks + sx / 8] = energy as f32;
+                        qg_sum += energy;
                         sub_count += 1;
                     }
                 }
             }
             if sub_count > 0 {
                 let e = qg_sum / (sub_count as f64);
+                for by in 0..blocks {
+                    let start = (qy * blocks + by) * qgs_x * blocks + qx * blocks;
+                    for weight in &mut weights[start..start + blocks] {
+                        // Blocks outside the picture have none.
+                        *weight = if *weight > 0.0 {
+                            (0.15 * (e as f32 - *weight)).exp2()
+                        } else {
+                            1.0
+                        };
+                    }
+                }
                 energies[qy * qgs_x + qx] = e;
                 total_energy += e;
                 active += 1;
@@ -924,13 +941,14 @@ fn aq_qps_grid(
     } else {
         0.0
     };
-    energies
+    let qps = energies
         .into_iter()
         .map(|e| {
-            let delta = (1.4 * (e - avg)).round() as i32;
+            let delta = (strength * (e - avg)).round() as i32;
             (slice_qp + delta.clamp(-8, 8)).clamp(0, 51)
         })
-        .collect()
+        .collect();
+    (qps, weights)
 }
 
 /// The chroma QP offset of a picture. The table of §8.6.1 lowers the chroma QP in 4:2:0 only;
@@ -1226,16 +1244,22 @@ fn encode_kind_sharing(
     let qgs_x = (pw as usize).div_ceil(qg_size);
     let qgs_y = (ph as usize).div_ceil(qg_size);
     if !options.lossless && ctbs_x * ctbs_y > 1 {
-        let qps = aq_qps_grid(
+        let fast = enc.speed == SpeedPreset::Fast;
+        // The weights do part of the work of the QPs.
+        let strength = if fast { 1.4 } else { 1.3 };
+        let (qps, weights) = aq_qps_grid(
             planes.y,
-            w,
-            h,
+            (w, h),
             planes.bit_depth,
             enc.slice_qp,
             qg_size,
             (qgs_x, qgs_y),
+            strength,
         );
         enc.aq_qps = Some((qps, qgs_x));
+        if matches!(kind, Kind::Still) && !fast {
+            enc.weights = Some((weights.into(), qgs_x * qg_size / 8));
+        }
     }
     let mut blocks = Vec::with_capacity((ctbs_x * ctbs_y) as usize);
     let initial_ctx = enc.ctx;
@@ -1246,6 +1270,7 @@ fn encode_kind_sharing(
             let src = std::sync::Arc::clone(src);
             let mut w = Encoder::new(sps, pps, &params, src, planes, &header, config.speed);
             w.aq_qps.clone_from(&enc.aq_qps);
+            w.weights.clone_from(&enc.weights);
             w
         };
         let (ctus, bins, kinds) =
@@ -1793,6 +1818,9 @@ struct Encoder<'a> {
     qp_pred: i32,
     cu_qp_delta_coded: bool,
     aq_qps: Option<(Vec<i32>, usize)>,
+    /// Weight of the luma distortion of each 8×8 block (see [`aq_qps_grid`]), and their number
+    /// per row; still pictures of Medium and Slow only.
+    weights: Option<(std::sync::Arc<[f32]>, usize)>,
     cu_qp_map: Vec<i8>,
     /// `QpY`, and the quantization parameters `Qp′Y` and `Qp′C` (with `QpBdOffset`).
     qp: i32,
@@ -1965,6 +1993,7 @@ impl<'a> Encoder<'a> {
             qp_pred: qp,
             cu_qp_delta_coded: false,
             aq_qps: None,
+            weights: None,
             cu_qp_map: vec![qp as i8; grid_w * (ph / 4)],
             qp,
             qp_luma,
@@ -2125,6 +2154,17 @@ impl<'a> Encoder<'a> {
     /// Largest `log2` of a chroma transform block (32×32, or 16×16 in 4:2:0).
     fn max_chroma_log2(&self) -> u8 {
         LOG2_MAX_TB - self.csx.trailing_zeros() as u8
+    }
+
+    /// Mean weight of the distortion in a luma block.
+    fn luma_weight(&self, x: u32, y: u32, log2_size: u8) -> f32 {
+        let Some((weights, width)) = &self.weights else {
+            return 1.0;
+        };
+        let (x, y) = (x as usize / 8, y as usize / 8);
+        let n = (1usize << log2_size).div_ceil(8);
+        let rows = (y..y + n).map(|y| &weights[y * width + x..][..n]);
+        rows.flatten().sum::<f32>() / (n * n) as f32
     }
 
     fn chroma_weight(&self) -> f64 {
@@ -2900,7 +2940,7 @@ impl<'a> Encoder<'a> {
                 Vec::new()
             }
         } else {
-            self.quantize(c, log2_size, 1, false)
+            self.quantize(c, log2_size, 1, false, 1.0)
         };
         let sse = self.reconstruct(c, x, y, log2_size, 1, &levels, false);
         let w = if c == 0 { 1.0 } else { self.chroma_weight() };
@@ -3317,7 +3357,7 @@ impl<'a> Encoder<'a> {
                     .sum();
             }
         }
-        // The whole block first: when it needs no residual, smaller blocks cannot do better.
+        // The whole block first, then the split if it is worth trying.
         let start_bits = self.log.bit_count();
         let outer_lambda = self.lambda;
         let start = self.snapshot(x0, y0, size, false, self.log.checkpoint());
@@ -3332,10 +3372,12 @@ impl<'a> Encoder<'a> {
                 split_threshold(log2_size) * 2.5
             }
             SpeedPreset::Fast | SpeedPreset::Fastest => split_threshold(log2_size) * 1.5,
-            SpeedPreset::Medium => split_threshold(log2_size),
-            SpeedPreset::Slow => split_threshold(log2_size) * 0.75,
+            SpeedPreset::Medium => split_threshold(log2_size) * 0.5,
+            SpeedPreset::Slow => split_threshold(log2_size) * 0.3,
         };
-        if !residual || per_pixel < split_thresh {
+        // Without residual, smaller blocks may still predict better: worth it in still pictures.
+        let stop = !residual && (self.inter_slice || self.speed == SpeedPreset::Fast);
+        if stop || per_pixel < split_thresh {
             self.recycle(start);
             return d_whole;
         }
@@ -3555,8 +3597,17 @@ impl<'a> Encoder<'a> {
                 sse: 0.0,
             };
         }
-        let w = if c == 0 { 1.0 } else { self.chroma_weight() };
-        let levels = self.quantize(c, log2_size, mode, false);
+        let weight = if c == 0 {
+            self.luma_weight(x, y, log2_size)
+        } else {
+            1.0
+        };
+        let w = if c == 0 {
+            f64::from(weight)
+        } else {
+            self.chroma_weight()
+        };
+        let levels = self.quantize(c, log2_size, mode, false, weight);
         let sse = self.distortion(c, x, y, log2_size, mode, &levels, false);
         let tb = Tb {
             c,
@@ -3574,7 +3625,7 @@ impl<'a> Encoder<'a> {
         // 4×4 blocks can also code the residual without transform, which suits sharp edges
         // (text, graphics): keep the cheaper in rate and distortion.
         self.ts_trials.0 += 1;
-        let levels = self.quantize(c, 2, mode, true);
+        let levels = self.quantize(c, 2, mode, true, weight);
         if levels.is_empty() {
             return tb;
         }
@@ -3675,8 +3726,16 @@ impl<'a> Encoder<'a> {
     }
 
     /// Transforms (unless `transform_skip`) and quantizes the residual in `self.diff`, with
-    /// rate-distortion optimized levels; returns the levels, or nothing when all are zero.
-    fn quantize(&mut self, c: usize, log2_size: u8, mode: u8, transform_skip: bool) -> Vec<i32> {
+    /// rate-distortion optimized levels, their distortion being multiplied by `weight`; returns
+    /// the levels, or nothing when all are zero.
+    fn quantize(
+        &mut self,
+        c: usize,
+        log2_size: u8,
+        mode: u8,
+        transform_skip: bool,
+        weight: f32,
+    ) -> Vec<i32> {
         let n = 1usize << log2_size;
         let mut coeffs = std::mem::take(&mut self.coeffs);
         let qp = if c == 0 { self.qp_luma } else { self.qp_c };
@@ -3716,7 +3775,7 @@ impl<'a> Encoder<'a> {
                     &exact[..n * n],
                     log2_size,
                     scan,
-                    self.sdh_rate,
+                    self.sdh_rate / weight,
                     n * n / 16,
                 );
             }
@@ -3741,7 +3800,7 @@ impl<'a> Encoder<'a> {
             self.rdoq_lambda_luma
         } else {
             self.rdoq_lambda_chroma
-        };
+        } / weight;
         let levels = &mut coeffs[..n * n];
         let last = rdoq(
             levels,
@@ -3761,7 +3820,7 @@ impl<'a> Encoder<'a> {
                     &exact[..n * n],
                     log2_size,
                     scan,
-                    self.sdh_rate,
+                    self.sdh_rate / weight,
                     last / 16 + 1,
                 );
                 levels.to_vec()
@@ -5246,6 +5305,27 @@ mod tests {
             plane(1, &mut noise),
             plane(2, &mut noise),
         ]
+    }
+
+    #[test]
+    fn flat_blocks_weigh_more_than_busy_ones() {
+        // 40×32: the left half of the first group is busy, the rest is flat.
+        let luma: Vec<u16> = (0..40 * 32u32)
+            .map(|i| {
+                let busy = i % 40 < 16;
+                if busy && (i + i / 40) % 2 == 0 {
+                    255
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let (qps, weights) = aq_qps_grid(&luma, (40, 32), 8, 30, 32, (2, 1), 1.3);
+        assert!(qps[0] > qps[1]);
+        assert_eq!(weights.len(), 8 * 4);
+        assert!(weights[0] < 1.0 && weights[2] > 1.0);
+        // Alone in its group, and outside the picture.
+        assert_eq!((weights[4], weights[5]), (1.0, 1.0));
     }
 
     #[test]
