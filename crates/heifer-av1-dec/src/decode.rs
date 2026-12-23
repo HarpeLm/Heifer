@@ -26,9 +26,10 @@ pub mod filter;
 mod inter;
 mod mc;
 mod paint;
+mod still;
 
 use inter::{MvStack, NONE};
-use paint::{Cfl, Op, Painter, Queue, Residual};
+use paint::{Batch, Cfl, IntraCopy, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,11 +528,13 @@ fn decode_coded(
 }
 
 /// The state of a frame before its tiles, given the reference slots: they have the symbols it needs.
+/// Unless it is `whole`, it has no memory for what the blocks leave.
 fn begin<'h, S: Sample>(
     frame: &'h CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
     max_pixels: u64,
     alloc_planes: bool,
+    whole: bool,
 ) -> Result<Box<FrameState<'h, S>>, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
@@ -553,7 +556,16 @@ fn begin<'h, S: Sample>(
             _ => 3,
         }),
     };
-    let mut f = Box::new(FrameState::<S>::with_planes(seq, fh, cdfs, alloc_planes));
+    let area = |units: u32| 0..if whole { units as usize } else { 0 };
+    let (rows, cols) = (area(fh.mi_rows), area(fh.mi_cols));
+    let mut f = Box::new(FrameState::<S>::with_area(
+        seq,
+        fh,
+        cdfs,
+        rows,
+        cols,
+        alloc_planes,
+    ));
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
             let slot = slots[usize::from(idx)].clone();
@@ -589,6 +601,11 @@ fn decode_coded_typed<S: Sample>(
     out: &RefFrame,
 ) -> Result<NativePicture, Error> {
     let fh = &frame.header;
+    let count = still::threads(frame, threads);
+    if count > 1 {
+        return still::decode::<S>(frame, slots, count, max_pixels, out);
+    }
+    let threads = if fh.is_intra() { 1 } else { threads };
     let multi_tile_par = threads > 1 && frame.tiles.len() > 1;
     let ti = &fh.tile_info;
     let tile_rows = ti.rows as usize;
@@ -598,14 +615,14 @@ fn decode_coded_typed<S: Sample>(
         && frame.tiles.len() == tile_rows * tile_cols
         && ti.mi_row_starts.len() == tile_rows + 1
         && ti.mi_row_starts[1..tile_rows].iter().all(|&r| r % 16 == 0);
-    let threads = if pipelined && !fh.is_intra() {
+    let threads = if pipelined {
         // Threads in excess wait for the tiles of an inter frame, and wake each other up.
         let tile_area = fh.frame_width as usize * fh.frame_height as usize / frame.tiles.len();
         threads.min(frame.tiles.len() * (1 + tile_area / (2 * INTER_AREA)))
     } else {
         threads
     };
-    let mut f = begin::<S>(frame, slots, max_pixels, !multi_tile_par || pipelined)?;
+    let mut f = begin::<S>(frame, slots, max_pixels, !multi_tile_par || pipelined, true)?;
     let mut saved = None;
     let keep = |num: usize| keeps_cdfs(fh, num);
     // The threads that have no tile to decode help those that do.
@@ -713,8 +730,6 @@ fn decode_multi_tile_pipelined<'h, S: Sample>(
 
     let limits = filter::Limits::<S>::table(fh.loop_filter.sharpness, f.bit_depth);
     let uniform_levels = do_deblock.then(|| f.deblock_uniform_levels()).flatten();
-    let fast_row_meta =
-        fh.is_intra() && !fh.allow_intrabc && uniform_levels.is_some() && !need_frame_meta;
 
     // Split frame planes into disjoint 64-row luma bands before entering the worker scope.
     let mut planes = std::mem::take(&mut f.planes);
@@ -976,14 +991,10 @@ fn decode_multi_tile_pipelined<'h, S: Sample>(
                             f_ref.cdfs.clone(),
                             row_lo..row_hi,
                             0..f_ref.mi_cols,
-                            fast_row_meta,
+                            false,
                         );
                         for (_, mut t) in tiles {
-                            if fast_row_meta {
-                                rs.merge_filter_only(&t);
-                            } else {
-                                rs.merge(&t);
-                            }
+                            rs.merge(&t);
                             rs.lr_written.append(&mut t.lr_written);
                             tp_list.push(TilePlanes {
                                 planes: std::mem::take(&mut t.planes),
@@ -1371,22 +1382,6 @@ struct TilePlanes<S: Sample> {
 }
 
 impl<'h, S: Sample> FrameState<'h, S> {
-    fn with_planes(
-        seq: &'h SequenceHeader,
-        fh: &'h FrameHeader,
-        cdfs: Box<Cdfs>,
-        alloc_planes: bool,
-    ) -> Self {
-        Self::with_area(
-            seq,
-            fh,
-            cdfs,
-            0..fh.mi_rows as usize,
-            0..fh.mi_cols as usize,
-            alloc_planes,
-        )
-    }
-
     /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks.
     fn with_area(
         seq: &'h SequenceHeader,
@@ -1497,11 +1492,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         } else {
             units
         };
-        let level_units = if filter_only || filter::same_levels(fh) {
-            0
-        } else {
-            units
-        };
+        let level_units = if filter::same_levels(fh) { 0 } else { units };
         Self {
             seq,
             fh,
@@ -1541,14 +1532,18 @@ impl<'h, S: Sample> FrameState<'h, S> {
         }
     }
 
-    /// Merges only the arrays read by uniform intra deblocking and CDEF (`skips`, `lf_sizes`, `cdef_idx`).
+    /// Merges only what the deblocking of intra frames and CDEF read, of the rows of this state.
     fn merge_filter_only(&mut self, t: &Self) {
-        let (rows, cols) = (t.mi_row0..t.mi_row_end, t.mi_col0..t.mi_col_end);
+        let rows = t.mi_row0.max(self.mi_row0)..t.mi_row_end.min(self.mi_row_end);
+        let cols = t.mi_col0..t.mi_col_end;
         let (dst, src) = (
             (self.mi_stride, self.mi_row0, self.mi_col0),
             (t.mi_stride, t.mi_row0, t.mi_col0),
         );
         copy_rect(&mut self.skips, dst, &t.skips, src, &rows, &cols);
+        if !filter::same_levels(self.fh) {
+            copy_rect(&mut self.lf_levels, dst, &t.lf_levels, src, &rows, &cols);
+        }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
         for plane in 0..self.num_planes {
             let (sx, sy) = self.sub(plane);
@@ -2006,12 +2001,6 @@ struct Block {
     max_luma_h: usize,
 }
 
-/// Superblocks read ahead of the thread that paints them.
-const QUEUED: usize = 64;
-
-/// Rows of superblocks below which a thread to paint them costs more than it saves.
-const MIN_ROWS_SPLIT: usize = 2;
-
 /// Luma samples of an inter frame for which one more thread is worth starting.
 const INTER_AREA: usize = 1 << 17;
 
@@ -2070,9 +2059,6 @@ struct TileDecoder<'h, S: Sample = u16> {
     /// where no block can have a palette.
     above_palettes: [Vec<Palette>; 2],
     left_palettes: [Vec<Palette>; 2],
-    /// Reusable buffers of intra block copy.
-    inter_tmp: Vec<i32>,
-    inter_pred: Vec<i32>,
 }
 
 /// `Wiener_Taps_Mid`, `Sgrproj_Xqd_Mid`.
@@ -2261,8 +2247,6 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             left_seg_pred: vec![0; left],
             above_palettes: palettes(above),
             left_palettes: palettes(left),
-            inter_tmp: Vec::new(),
-            inter_pred: Vec::new(),
             f,
         })
     }
@@ -2311,39 +2295,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 return Ok((self.f, self.cdf, self.paint));
             }
         }
-        // Block copies are predicted as they are read.
-        let splits = self.f.fh.is_intra() && !self.f.fh.allow_intrabc;
         let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
-        std::thread::scope(|scope| {
-            let mut helper = None;
-            let mut result = Ok(());
-            for r in (self.row_start..self.row_end).step_by(sb4) {
-                let worth_it = splits && (self.row_end - r).div_ceil(sb4) >= MIN_ROWS_SPLIT;
-                if worth_it && helper.is_none() && take_spare(spare) {
-                    let (to, from) = std::sync::mpsc::sync_channel(QUEUED);
-                    let (send_back, back) = std::sync::mpsc::channel();
-                    self.queue = Some(Queue {
-                        painter: Some((to, back)),
-                        ..Queue::default()
-                    });
-                    let planes = std::mem::take(&mut self.f.planes);
-                    let painter = Painter::new(self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
-                    helper = Some(scope.spawn(move || painter.run(planes, &from, &send_back)));
-                }
-                result = self.decode_row(r, sb4);
-                if result.is_err() {
-                    break;
-                }
-            }
-            if let Some(helper) = helper {
-                self.queue = None;
-                self.f.planes = helper
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                spare.fetch_add(1, Ordering::Relaxed);
-            }
-            result
-        })?;
+        for r in (self.row_start..self.row_end).step_by(sb4) {
+            self.decode_row(r, sb4)?;
+        }
         self.sd.finish()?;
         Ok((self.f, self.cdf, self.paint))
     }
@@ -2402,6 +2357,16 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
 
     /// Decodes the row of superblocks that starts at `r`.
     fn decode_row(&mut self, r: usize, sb4: usize) -> Result<(), Error> {
+        self.decode_row_with(r, sb4, |_| ())
+    }
+
+    /// [`decode_row`](Self::decode_row), which calls `read` after each superblock.
+    fn decode_row_with(
+        &mut self,
+        r: usize,
+        sb4: usize,
+        mut read: impl FnMut(&mut Self),
+    ) -> Result<(), Error> {
         self.f.project_rows(r, sb4);
         let sb_size = self.sb_size();
         for left in &mut self.left_coefs {
@@ -2414,9 +2379,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             self.clear_block_decoded_flags(r, c, sb4);
             self.read_lr(r, c, sb_size)?;
             self.decode_partition(r, c, sb_size)?;
-            if let Some(queue) = &mut self.queue {
-                queue.flush();
-            }
+            read(self);
         }
         Ok(())
     }
@@ -3568,10 +3531,6 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
     /// the block's own motion vector, since all its neighbours are intra blocks.
     fn predict_intrabc(&mut self) {
         let b = &self.b;
-        let bd = self.f.bit_depth;
-        // Rounding variables of single prediction.
-        let rounds = if bd == 12 { [5, 9] } else { [3, 11] };
-        let max = (1 << bd) - 1;
         for plane in 0..1 + 2 * usize::from(b.has_chroma) {
             let plane_size = self.residual_size(b.size, plane);
             let w = 4 * usize::from(NUM_4X4_BLOCKS_WIDE[plane_size]);
@@ -3588,47 +3547,19 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             let last_x = ((self.col_end * 4) >> sx) as i32 - x0 as i32 - 1;
             let last_y = ((self.row_end * 4) >> sy) as i32 - y0 as i32 - 1;
             let (src_x, src_y) = (pos(x - x0, b.mv[0][1], sx), pos(y - y0, b.mv[0][0], sy));
-            let src = &mut self.f.planes[plane];
-            let start = src.idx(x0, y0);
-            if (src_x | src_y) & 1023 == 32 {
-                // Whole samples: a copy.
-                let from = start + (src_y >> 10) as usize * src.stride + (src_x >> 10) as usize;
-                let to = src.idx(x, y);
-                for i in 0..h {
-                    let from = from + i * src.stride;
-                    src.data.copy_within(from..from + w, to + i * src.stride);
-                }
-                continue;
+            let copy = IntraCopy {
+                plane: plane as u8,
+                to: (x, y),
+                size: (w, h),
+                tile: (x0, y0),
+                last: (last_x, last_y),
+                from: (src_x, src_y),
+            };
+            if let Some(queue) = &mut self.queue {
+                queue.row.batch.ops.push(Op::Copy(copy));
+            } else {
+                self.paint.copy(&mut self.f.planes, &copy);
             }
-            let mut tmp = std::mem::take(&mut self.inter_tmp);
-            let mut pred = std::mem::take(&mut self.inter_pred);
-            {
-                let src = &self.f.planes[plane];
-                predict::block_inter_into(
-                    &src.data[start..],
-                    src.stride,
-                    last_x,
-                    last_y,
-                    src_x,
-                    src_y,
-                    1 << 10,
-                    1 << 10,
-                    w,
-                    h,
-                    [usize::from(BILINEAR); 2],
-                    rounds,
-                    &mut tmp,
-                    &mut pred,
-                );
-            }
-            let out = &mut self.f.planes[plane];
-            for i in 0..h {
-                for j in 0..w {
-                    out.set(x + j, y + i, pred[i * w + j].clamp(0, max));
-                }
-            }
-            self.inter_tmp = tmp;
-            self.inter_pred = pred;
         }
     }
 
@@ -3877,7 +3808,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             return;
         };
         // Only the samples of the block, whose prediction needs no other ones.
-        let coefs = if self.b.is_inter && self.b.ref_frame[1] != INTRA_FRAME {
+        let coefs = if self.b.ref_frame[0] > INTRA_FRAME && self.b.ref_frame[1] != INTRA_FRAME {
             queue.row.moves.ops.push(mc::Move::Residual(*residual));
             &mut queue.row.moves.coefs
         } else {
