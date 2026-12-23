@@ -24,6 +24,7 @@
 pub mod cabac;
 pub mod encoder;
 mod estimate;
+mod fast;
 mod params;
 mod rdo;
 mod sao;
