@@ -143,6 +143,8 @@ const TX_CLASS_HORIZ: usize = 1;
 const TX_CLASS_VERT: usize = 2;
 /// Levels per row: 32, and 4 that stay 0 so that contexts read past a row without a check.
 const LEVEL_STRIDE: usize = 36;
+/// Length of the levels: as many as the 11 bits of a [`Place`] reach, and those read after the last.
+const LEVELS: usize = 2048 + 2 * LEVEL_STRIDE + 1;
 
 /// Default limit on the pixels of a decoded frame: 2^28 (e.g. 16384×16384).
 pub const DEFAULT_MAX_PIXELS: u64 = 1 << 28;
@@ -2044,7 +2046,7 @@ struct TileDecoder<'h, S: Sample = u16> {
     stack: MvStack,
     cand_list: [[i32; 4]; 8],
     /// Coefficient levels, `LEVEL_STRIDE` per row, all 0 between transform blocks.
-    levels: Box<[u8; LEVEL_STRIDE * 36]>,
+    levels: Box<[u8; LEVELS]>,
     paint: Painter<S>,
     /// Where the changes to the samples go, if another thread makes them.
     queue: Option<Queue>,
@@ -2155,6 +2157,64 @@ fn scan(tx: usize, tx_type: u8) -> &'static [u16] {
     }
 }
 
+/// What [`LevelReader`] needs of a position of a 2D scan: its place in the levels in 11 bits, then
+/// from bit 16 what it adds to the context of `coeff_base`, and from bit 24 to that of `coeff_br`.
+type Place = u32;
+
+const fn places<const N: usize>(scan: &[u16; N], tx: usize) -> [Place; N] {
+    const fn min(v: usize, max: usize) -> usize {
+        if v < max { v } else { max }
+    }
+    // Only the first 32 columns of a transform have coefficients.
+    let log2w = min(TX_WIDTH_LOG2[tx] as usize, 5);
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        let pos = scan[i] as usize;
+        let (row, col) = (pos >> log2w, pos & ((1 << log2w) - 1));
+        let base = COEFF_BASE_CTX_OFFSET[tx][min(row, 4)][min(col, 4)] as u32;
+        let br = if row < 2 && col < 2 { 7 } else { 14 };
+        out[i] = (row * LEVEL_STRIDE + col) as u32 | base << 16 | br << 24;
+        i += 1;
+    }
+    out
+}
+
+/// The [`Place`]s of the scan of 2D transforms.
+fn scan_places(tx: usize) -> &'static [Place] {
+    macro_rules! places {
+        ($($tx:literal $(| $same:literal)? $scan:ident,)*) => {
+            match tx {
+                $($tx $(| $same)? => {
+                    static PLACES: [Place; $scan.len()] = places(&$scan, $tx);
+                    &PLACES
+                })*
+                _ => {
+                    static PLACES: [Place; 1024] = places(&DEFAULT_SCAN_32X32, 3);
+                    &PLACES
+                }
+            }
+        };
+    }
+    places!(
+        0 DEFAULT_SCAN_4X4,
+        1 DEFAULT_SCAN_8X8,
+        2 DEFAULT_SCAN_16X16,
+        5 DEFAULT_SCAN_4X8,
+        6 DEFAULT_SCAN_8X4,
+        7 DEFAULT_SCAN_8X16,
+        8 DEFAULT_SCAN_16X8,
+        9 | 17 DEFAULT_SCAN_16X32,
+        10 | 18 DEFAULT_SCAN_32X16,
+        11 DEFAULT_SCAN_32X32,
+        12 DEFAULT_SCAN_32X32,
+        13 DEFAULT_SCAN_4X16,
+        14 DEFAULT_SCAN_16X4,
+        15 DEFAULT_SCAN_8X32,
+        16 DEFAULT_SCAN_32X8,
+    )
+}
+
 /// `neg_deinterleave()`.
 fn neg_deinterleave(diff: i32, r: i32, max: i32) -> i32 {
     if r == 0 {
@@ -2241,7 +2301,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             b: Block::default(),
             stack: MvStack::default(),
             cand_list: Default::default(),
-            levels: Box::new([0; LEVEL_STRIDE * 36]),
+            levels: Box::new([0; LEVELS]),
             paint,
             queue: None,
             nonzero: Box::new([0; 1024]),
@@ -4061,7 +4121,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 base: &mut cdf.coeff_base[tx_ctx][ptype],
                 br: &mut cdf.coeff_br[tx_ctx.min(3)][ptype],
                 levels: &mut self.levels,
-                offsets: &COEFF_BASE_CTX_OFFSET[tx],
+                places: scan_places(tx),
                 bwl,
             };
             let eob_cdf = &mut cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx];
@@ -4375,9 +4435,34 @@ struct LevelReader<'a, 'h> {
     sd: SymbolDecoder<'h>,
     base: &'a mut [Cdf4; 42],
     br: &'a mut [Cdf4; 21],
-    levels: &'a mut [u8; LEVEL_STRIDE * 36],
-    offsets: &'static [[u8; 5]; 5],
+    levels: &'a mut [u8; LEVELS],
+    /// For 2D transforms.
+    places: &'static [Place],
     bwl: u32,
+}
+
+/// The level of a position, from the context of `coeff_base`, the sum of the nearest levels, and
+/// what adds to the context of `coeff_br`.
+#[inline(always)]
+fn read_level(
+    sd: &mut SymbolDecoder<'_>,
+    base: &mut [Cdf4; 42],
+    br: &mut [Cdf4; 21],
+    (base_ctx, mag, br_ctx): (usize, u32, usize),
+) -> usize {
+    let mut level = sd.symbol4(&mut base[base_ctx.min(41)]);
+    if level > 2 {
+        let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
+        let cdf = &mut br[(mag + br_ctx).min(20)];
+        for _ in 0..4 {
+            let br = sd.symbol4(cdf);
+            level += br;
+            if br < 3 {
+                break;
+            }
+        }
+    }
+    level
 }
 
 impl<'h> LevelReader<'_, 'h> {
@@ -4427,63 +4512,60 @@ impl<'h> LevelReader<'_, 'h> {
             count = 1;
         }
 
-        let offsets = self.offsets;
+        // The sum of the top bits: when that of the low ones carries, it is over 8.
+        let near = |sum: u32| ((sum + 64) >> 7).min(4) as usize;
+        let levels = &mut *self.levels;
+        if CLASS == TX_CLASS_2D {
+            let Some((&dc, rest)) = rest.split_first() else {
+                return (count, sd);
+            };
+            let places = &self.places[1..][..rest.len()];
+            for (&pos, &place) in rest.iter().zip(places).rev() {
+                let around = &mut levels[(place & 2047) as usize..][..2 * LEVEL_STRIDE + 1];
+                let level = |at: usize| u32::from(around[at]);
+                let mag = level(1) + level(LEVEL_STRIDE) + level(LEVEL_STRIDE + 1);
+                let ctx = near(mag + level(2) + level(2 * LEVEL_STRIDE));
+                let base = (place >> 16 & 0xFF) as usize;
+                let br = (place >> 24) as usize;
+                let level = read_level(&mut sd, self.base, self.br, (ctx + base, mag, br));
+                // Without a branch on the level: a 0 over a 0, and an item that the next one
+                // replaces.
+                around[0] = (level | level.min(3) << 6) as u8;
+                nonzero[count & 1023] = pos;
+                count += usize::from(level != 0);
+            }
+            let level = |at: usize| u32::from(levels[at]);
+            let mag = level(1) + level(LEVEL_STRIDE) + level(LEVEL_STRIDE + 1);
+            let level = read_level(&mut sd, self.base, self.br, (0, mag, 0));
+            levels[0] = (level | level.min(3) << 6) as u8;
+            nonzero[count & 1023] = dc;
+            count += usize::from(level != 0);
+            return (count, sd);
+        }
         for &pos in rest.iter().rev() {
             let p = usize::from(pos);
             let row = (p >> self.bwl) & 31;
             let col = p & col_mask & 31;
             let start = row * LEVEL_STRIDE + col;
-            let levels = &mut *self.levels;
-            let (mag, far_sum, first) = match CLASS {
-                TX_CLASS_2D => (
-                    u32::from(levels[start + 1])
-                        + u32::from(levels[start + LEVEL_STRIDE])
-                        + u32::from(levels[start + LEVEL_STRIDE + 1]),
-                    u32::from(levels[start + 2]) + u32::from(levels[start + 2 * LEVEL_STRIDE]),
-                    row < 2 && col < 2,
-                ),
-                TX_CLASS_HORIZ => (
-                    u32::from(levels[start + 1])
-                        + u32::from(levels[start + LEVEL_STRIDE])
-                        + u32::from(levels[start + 2]),
-                    u32::from(levels[start + 3]) + u32::from(levels[start + 4]),
-                    col == 0,
-                ),
-                _ => (
-                    u32::from(levels[start + 1])
-                        + u32::from(levels[start + LEVEL_STRIDE])
-                        + u32::from(levels[start + 2 * LEVEL_STRIDE]),
-                    u32::from(levels[start + 3 * LEVEL_STRIDE])
-                        + u32::from(levels[start + 4 * LEVEL_STRIDE]),
-                    row == 0,
-                ),
+            let level = |at: usize| u32::from(levels[start + at]);
+            let mag = level(1) + level(LEVEL_STRIDE);
+            let (mag, far_sum, along) = if CLASS == TX_CLASS_HORIZ {
+                (mag + level(2), level(3) + level(4), col)
+            } else {
+                (
+                    mag + level(2 * LEVEL_STRIDE),
+                    level(3 * LEVEL_STRIDE) + level(4 * LEVEL_STRIDE),
+                    row,
+                )
             };
-            // The sum of the top bits: when that of the low ones carries, it is over 8.
-            let ctx = ((mag + far_sum + 64) >> 7).min(4) as usize;
-            let ctx = match CLASS {
-                TX_CLASS_2D if p == 0 => 0,
-                TX_CLASS_2D => ctx + usize::from(offsets[row.min(4)][col.min(4)]),
-                TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
-                _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
+            let base = usize::from(COEFF_BASE_POS_CTX_OFFSET[along.min(2)]);
+            let br = match (p, along) {
+                (0, _) => 0,
+                (_, 0) => 7,
+                _ => 14,
             };
-            let mut level = sd.symbol4(&mut self.base[ctx.min(41)]);
-            if level > 2 {
-                let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
-                let ctx = match (p, first) {
-                    (0, _) => mag,
-                    (_, true) => mag + 7,
-                    _ => mag + 14,
-                };
-                let cdf = &mut self.br[ctx.min(20)];
-                for _ in 0..4 {
-                    let br = sd.symbol4(cdf);
-                    level += br;
-                    if br < 3 {
-                        break;
-                    }
-                }
-            }
-            // Without a branch on the level: a 0 over a 0, and an item that the next one replaces.
+            let ctx = near(mag + far_sum) + base;
+            let level = read_level(&mut sd, self.base, self.br, (ctx, mag, br));
             levels[start] = (level | level.min(3) << 6) as u8;
             nonzero[count & 1023] = pos;
             count += usize::from(level != 0);
@@ -4509,6 +4591,22 @@ fn clear_block_decoded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_match_the_positions_of_the_scan() {
+        for tx in 0..19 {
+            let bwl = TX_WIDTH_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])];
+            let (scan, places) = (scan(tx, DCT_DCT), scan_places(tx));
+            assert_eq!(scan.len(), places.len());
+            for (&pos, &place) in scan.iter().zip(places) {
+                let (row, col) = (usize::from(pos >> bwl), usize::from(pos & ((1 << bwl) - 1)));
+                assert_eq!((place & 0xFFFF) as usize, row * LEVEL_STRIDE + col);
+                let base = COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)];
+                assert_eq!(place >> 16 & 0xFF, u32::from(base));
+                assert_eq!(place >> 24, if row < 2 && col < 2 { 7 } else { 14 });
+            }
+        }
+    }
 
     #[test]
     fn block_decoded_bits_match_the_spec_loop() {
