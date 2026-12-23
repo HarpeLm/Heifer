@@ -1917,7 +1917,7 @@ pub(crate) fn decode_item_controlled<S: Sample>(
             } => {
                 let (w, h) = full_size.take().unwrap_or((image.width, image.height));
                 let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
-                image.crop(x, y, w, h)
+                image.into_cropped(x, y, w, h)
             }
             Property::Rotation(0) => image,
             Property::Rotation(q) => {
