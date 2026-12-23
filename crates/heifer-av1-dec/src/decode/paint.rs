@@ -89,7 +89,7 @@ pub(super) struct Queue {
 }
 
 /// Working memory to change the samples of the planes.
-pub(super) struct Painter<S> {
+pub(super) struct Painter<S: Sample> {
     pub(super) bit_depth: u32,
     pub(super) sub: (usize, usize),
     /// The dequantized coefficients of the transform block being reconstructed, all 0 between
