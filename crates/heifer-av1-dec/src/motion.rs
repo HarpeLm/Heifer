@@ -201,6 +201,75 @@ fn warp_vertical(
     }
 }
 
+/// The filters of 8 columns, from their first taps to their last. Out of line, or what compilers know
+/// of the taps spoils the sums.
+#[inline(never)]
+fn warp_columns(s: i32, alpha: i32) -> [[i8; 8]; 8] {
+    let mut taps = [[0; 8]; 8];
+    let mut s = s + 512;
+    for k in 0..8 {
+        for (taps, &tap) in taps.iter_mut().zip(&WARP_TAPS[(s >> 10 & 255) as usize]) {
+            taps[k] = tap;
+        }
+        s += alpha;
+    }
+    taps
+}
+
+/// [`warp_horizontal`] where `beta` is 0: every row has the same filters. To rows, 8 columns at a
+/// time.
+///
+/// Compilers do better with `round` where the sums start, and with one that is not a constant.
+#[inline(never)]
+fn warp_horizontal_same<S: Lanes>(
+    rows: &[[S::Centered; 16]; 16],
+    s: i32,
+    alpha: i32,
+    (round, shift): (i32, u32),
+    out: &mut [[i16; 8]; 15],
+) {
+    let shift = if size_of::<S>() == 1 { 3 } else { shift };
+    let center = (S::CENTER << 7 >> shift) as i16;
+    let taps = warp_columns(s, alpha);
+    for (out, row) in out.iter_mut().zip(rows) {
+        let mut sums = [S::Acc::new(round); 8];
+        for t in 0..8 {
+            for k in 0..8 {
+                sums[k] = sums[k].mla(row[t + k].widen(), taps[t][k].into());
+            }
+        }
+        for k in 0..8 {
+            out[k] = sums[k].shift(0, shift) + center;
+        }
+    }
+}
+
+/// [`warp_vertical`] where `gamma` is 0: every column has the same filters. From rows.
+#[inline(never)]
+fn warp_vertical_same(
+    rows: &[[i16; 8]; 15],
+    s: i32,
+    delta: i32,
+    (round, shift): (i32, u32),
+    out: &mut [[i16; 8]; 8],
+) {
+    let mut s = s + 512;
+    for (out, rows) in out.iter_mut().zip(rows.windows(8)) {
+        let rows: &[[i16; 8]; 8] = rows.try_into().expect("8 rows");
+        let taps = &WARP_TAPS[(s >> 10 & 255) as usize];
+        s += delta;
+        let mut sums = [round; 8];
+        for t in 0..8 {
+            for k in 0..8 {
+                sums[k] = sums[k].mla(rows[t][k], taps[t].into());
+            }
+        }
+        for k in 0..8 {
+            out[k] = sums[k].shift(0, shift);
+        }
+    }
+}
+
 /// The samples of a frame, in bands of rows from the top: each is there once it is decoded.
 pub(crate) type Bands = [OnceLock<SamplePlanes>];
 
@@ -819,6 +888,7 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
     // 15 rows and columns, and a last one that nothing uses.
     let mut centered = [[S::Centered::default(); 16]; 16];
     let mut columns = [[0i16; 16]; 8];
+    let mut first = [[0i16; 8]; 15];
     let mut rows = [[0; 8]; 8];
     let shift = K::round1(d);
     let round = (1 << (shift - 1)) - (K::BIAS << shift);
@@ -838,11 +908,17 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
                 let row: &[S; 16] = row.first_chunk().expect("16 samples");
                 *out = row.map(Lanes::centered);
             }
-            let s = sx4 - 7 * beta - 4 * alpha;
-            warp_horizontal::<S>(&centered, s, alpha, beta, d.round0, &mut columns);
-            let s = sy4 - 4 * delta - 4 * gamma;
+            let sh = sx4 - 7 * beta - 4 * alpha;
+            let sv = sy4 - 4 * delta - 4 * gamma;
+            if beta == 0 && gamma == 0 {
+                let round0 = (1 << (d.round0 - 1), d.round0);
+                warp_horizontal_same::<S>(&centered, sh, alpha, round0, &mut first);
+                warp_vertical_same(&first, sv, delta, (round, shift), &mut rows);
+            } else {
+                warp_horizontal::<S>(&centered, sh, alpha, beta, d.round0, &mut columns);
+                warp_vertical(&columns, sv, gamma, delta, (round, shift), &mut rows);
+            }
             let out = &mut out[y8 * out_stride + x8..];
-            warp_vertical(&columns, s, gamma, delta, (round, shift), &mut rows);
             K::put(&rows, d.max, out, out_stride);
         }
     }
@@ -1159,7 +1235,11 @@ mod tests {
             };
             // Shears the setup process accepts.
             let mut within = |n: i32| random(&mut seed, 2 * n as u32 + 1) as i32 - n;
-            let shear = [within(127), within(64), within(127), within(127)].map(|v| v * 64);
+            let mut shear = [within(127), within(64), within(127), within(127)].map(|v| v * 64);
+            if round / 6 % 2 == 0 {
+                // The same filters in all rows, then in all columns.
+                (shear[1], shear[2]) = (0, 0);
+            }
             let p = [
                 within(1 << 22),
                 within(1 << 22),
