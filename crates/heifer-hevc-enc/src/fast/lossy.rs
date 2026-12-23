@@ -90,9 +90,8 @@ pub(crate) fn encode_lossy(
         sao: config.speed != SpeedPreset::Fastest,
         transform_skip: config.speed != SpeedPreset::Fastest,
         qp_delta_depth: 0,
-        // One less in 4:2:0 where modes are chosen for luma only, which costs chroma quality.
-        chroma_qp_offset: chroma_qp_offset(&planes, w, options)
-            - i32::from(chroma_format == 1 && config.speed == SpeedPreset::Fastest),
+        // One less in 4:2:0: sizes are chosen for luma only, which costs chroma quality.
+        chroma_qp_offset: chroma_qp_offset(&planes, w, options) - i32::from(chroma_format == 1),
     };
     let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
@@ -673,7 +672,7 @@ impl Picture<'_> {
         let log2 = unit.log2 - u8::from(unit.four);
         let log2_chroma = if self.half == 1 { unit.log2 - 1 } else { log2 };
         // The chroma modes, and their `intra_chroma_pred_mode`: 4 is the mode of luma.
-        let mut chroma_modes = unit.blocks.map(|b| (b.mode, 4));
+        let mut chroma_modes = unit.blocks.map(|b| (b.mode, 4, [false; 2]));
         let mut coded = [[false; 3]; 4];
         let code = |at: (usize, usize, usize, u8, bool), k, log2, block: &mut Block<'_>| match log2
         {
@@ -713,7 +712,8 @@ impl Picture<'_> {
                 };
             }
             for c in 1..3 {
-                let at = (c, x, y, chroma_modes[k].0, false);
+                let (mode, _, skips) = chroma_modes[k];
+                let at = (c, x, y, mode, skips[c - 1]);
                 coded[k][c] = code(at, (first >> (2 * self.half)) + k, log2_chroma, block);
             }
         }
@@ -741,7 +741,7 @@ impl Picture<'_> {
         }
         code_modes(coder, unit, block.modes);
         if colour {
-            for &(_, index) in &chroma_modes[..chroma_blocks] {
+            for &(_, index, _) in &chroma_modes[..chroma_blocks] {
                 coder.bin(ctx::INTRA_CHROMA_PRED_MODE, index < 4);
                 if index < 4 {
                     coder.bypass(index, 2);
@@ -789,7 +789,7 @@ impl Picture<'_> {
                 if coded[k][c] {
                     let scan = self.chroma_scan(chroma_modes[k].0, log2_chroma);
                     if self.rates.is_some() && log2_chroma == 2 {
-                        coder.bin(ctx::TRANSFORM_SKIP_FLAG_CHROMA, false);
+                        coder.bin(ctx::TRANSFORM_SKIP_FLAG_CHROMA, chroma_modes[k].2[c - 1]);
                     }
                     let levels = &block.levels[c][(first >> (2 * self.half)) + k..];
                     code_levels(coder, levels, log2_chroma, false, scan);
@@ -1043,12 +1043,15 @@ impl Picture<'_> {
     }
 }
 
+/// A chroma mode, its `intra_chroma_pred_mode`, 4 for the mode of luma, and whether Cb and Cr skip
+/// the transform.
+type ChromaMode = (u8, u32, [bool; 2]);
+
 /// What there is to code of a decoded unit.
 struct Coded {
     /// Its first 4×4 block among those of luma of the tree block.
     first: usize,
-    /// Per block, the chroma mode and its `intra_chroma_pred_mode`, 4 for the mode of luma.
-    chroma_modes: [(u8, u32); 4],
+    chroma_modes: [ChromaMode; 4],
     /// Per block and plane, whether it has levels.
     coded: [[bool; 3]; 4],
 }
