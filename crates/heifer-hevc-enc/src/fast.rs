@@ -18,7 +18,7 @@ use heifer_hevc_dec::contexts::ctx;
 use heifer_hevc_dec::scan::ScanType;
 
 pub(crate) use lossless::encode_lossless;
-pub(crate) use lossy::encode_lossy;
+pub(crate) use lossy::{SEARCHES_FAST, encode_lossy};
 
 /// Size of the coding tree blocks: 32×32, for a short wavefront and transform blocks as large as
 /// they get.
@@ -93,6 +93,8 @@ struct Unit {
     four: bool,
     /// Per block: the prediction mode, and eighths of the residual of G that predict B and R.
     blocks: [Choice; 4],
+    /// Whether the luma of 4×4 blocks skips the transform.
+    skips: [bool; 4],
 }
 
 impl Unit {
@@ -105,6 +107,7 @@ impl Unit {
             log2,
             four: false,
             blocks: [Choice { mode, scales }; 4],
+            skips: [false; 4],
         }
     }
 }
@@ -203,15 +206,20 @@ struct Depths {
 impl Depths {
     fn new(width: usize, y0: usize, units: &[Unit]) -> Self {
         let stride = width / 8;
-        let mut depths = vec![0; stride * (1 + CTB / 8)];
+        let depths = vec![0; stride * (1 + CTB / 8)];
+        let mut out = Self { depths, stride, y0 };
+        out.set(units);
+        out
+    }
+
+    fn set(&mut self, units: &[Unit]) {
         for u in units {
             let n = (1 << u.log2) / 8;
-            let at = ((u.y - y0) / 8 + 1) * stride + u.x / 8;
-            for line in depths[at..].chunks_mut(stride).take(n) {
+            let at = ((u.y - self.y0) / 8 + 1) * self.stride + u.x / 8;
+            for line in self.depths[at..].chunks_mut(self.stride).take(n) {
                 line[..n].fill(LOG2_CTB - u.log2);
             }
         }
-        Self { depths, stride, y0 }
     }
 
     /// Fills in the line above from the depths of the row above.
