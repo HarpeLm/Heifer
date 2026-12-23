@@ -13,7 +13,7 @@ const BAND: usize = 4 * BAND4;
 
 /// Superblocks read of a tile from which a thread paints them, and from which their tile waits.
 const PAINT_FROM: usize = 8;
-const WAIT_FROM: usize = 256;
+const WAIT_FROM: usize = 32;
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -580,6 +580,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             Task::Restore(band) => self.restore(band)?,
             Task::Emit(band) => {
                 let band = &mut *lock(&self.bands[band]);
+                band.f = None;
                 for (out, from) in band.out.iter_mut().zip(&band.samples) {
                     let rows = out.data.chunks_exact_mut(out.stride);
                     for (out, row) in rows.zip(from.data.chunks_exact(from.stride)) {
