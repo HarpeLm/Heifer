@@ -86,22 +86,29 @@ fn conformance_sequences() {
         let Some(path) = stream else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         let data = std::fs::read(&path).unwrap();
-        let mut decoder = SequenceDecoder::new(DecodeOptions::new().with_verify_hash(true));
         let mut ok = true;
-        for (i, unit) in access_units(&data).into_iter().enumerate() {
-            match decoder.decode(unit) {
-                Ok(_) => pictures += 1,
-                // RASL pictures of the first random access point are not output (§8.1.3).
-                Err(Error::Unimplemented(what)) if what.contains("RASL") => {}
-                Err(Error::Unimplemented(_)) => {
-                    unsupported += 1;
-                    ok = false;
-                    break;
-                }
-                Err(e) => {
-                    failures.push(format!("{name}: picture {i}: {e}"));
-                    ok = false;
-                    break;
+        // The rows of CTBs of large pictures are decoded side by side on several threads.
+        for threads in [1, 4] {
+            let mut decoder = SequenceDecoder::new(
+                DecodeOptions::new()
+                    .with_verify_hash(true)
+                    .with_max_threads(threads),
+            );
+            for (i, unit) in access_units(&data).into_iter().enumerate() {
+                match decoder.decode(unit) {
+                    Ok(_) => pictures += 1,
+                    // RASL pictures of the first random access point are not output (§8.1.3).
+                    Err(Error::Unimplemented(what)) if what.contains("RASL") => {}
+                    Err(Error::Unimplemented(_)) => {
+                        unsupported += 1;
+                        ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        failures.push(format!("{name}: {threads} threads, picture {i}: {e}"));
+                        ok = false;
+                        break;
+                    }
                 }
             }
         }
