@@ -1,0 +1,17 @@
+[package]
+name = "x86-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Times heifer-av1-dec and dav1d in turn, in one process, on the same AV1 streams"
+
+[dependencies]
+heifer-av1-dec = { path = "../../crates/heifer-av1-dec" }
+
+# As the `dist` profile of heifer.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Kept out of the main workspace: it links dav1d, which nothing of heifer does.
+[workspace]
