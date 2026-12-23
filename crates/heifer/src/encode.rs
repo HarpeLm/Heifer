@@ -22,7 +22,7 @@
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
-    SequenceEncoder, SpareThreads, SpeedPreset, encode_picture16_sharing,
+    Rows16, SequenceEncoder, SpareThreads, SpeedPreset, encode_rows16,
 };
 use heifer_isobmff::ItemId;
 use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
@@ -94,7 +94,7 @@ pub enum EncodeSpeed {
     /// same as [`Medium`](Self::Medium).
     Thorough,
     /// HEIC images: the quickest encoding, for larger files than [`Fast`](Self::Fast). The same as
-    /// [`Fast`](Self::Fast) for 4:2:2 and lossless images, sequences, AVIF and WebP.
+    /// [`Fast`](Self::Fast) for 4:2:2 images, sequences, AVIF and WebP.
     Fastest,
 }
 
@@ -397,14 +397,16 @@ pub fn encode_rgba8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgba.len(), 4)?;
-    // Long runs first, whose loop has no early exit: vector instructions apply.
-    let has_alpha = rgba
-        .chunks(4096)
-        .any(|run| run.chunks_exact(4).fold(255, |all, p| all & p[3]) != 255);
-    encode_pixels(width, height, 8, has_alpha, None, options, |i| {
-        let p = &rgba[i * 4..i * 4 + 4];
-        [p[0], p[1], p[2], p[3]].map(u16::from)
-    })
+    let has_alpha = has_alpha8(rgba);
+    encode_pixels(
+        width,
+        height,
+        8,
+        has_alpha,
+        None,
+        options,
+        rgba_pixels(rgba, u16::from),
+    )
 }
 
 /// Encodes 8-bit RGB pixels (row-major, 3 bytes per pixel) as a HEIC file.
@@ -415,10 +417,66 @@ pub fn encode_rgb8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgb.len(), 3)?;
-    encode_pixels(width, height, 8, false, None, options, |i| {
-        let p = &rgb[i * 3..i * 3 + 3];
-        [p[0], p[1], p[2], 255].map(u16::from)
+    encode_pixels(width, height, 8, false, None, options, |start, out| {
+        for (out, p) in out.iter_mut().zip(rgb[start * 3..].chunks_exact(3)) {
+            *out = [p[0], p[1], p[2], 255].map(u16::from);
+        }
     })
+}
+
+/// Like [`encode_rgba8`], from blue, green, red and alpha samples in this order.
+pub fn encode_bgra8(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, Error> {
+    check_input(width, height, bgra.len(), 4)?;
+    let has_alpha = has_alpha8(bgra);
+    encode_pixels(width, height, 8, has_alpha, None, options, |start, out| {
+        for (out, p) in out.iter_mut().zip(bgra[start * 4..].chunks_exact(4)) {
+            *out = [p[2], p[1], p[0], p[3]].map(u16::from);
+        }
+    })
+}
+
+/// Like [`encode_rgb8`], from blue, green and red samples in this order, as in OpenCV.
+pub fn encode_bgr8(
+    width: u32,
+    height: u32,
+    bgr: &[u8],
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, Error> {
+    check_input(width, height, bgr.len(), 3)?;
+    encode_pixels(width, height, 8, false, None, options, |start, out| {
+        for (out, p) in out.iter_mut().zip(bgr[start * 3..].chunks_exact(3)) {
+            *out = [p[2], p[1], p[0], 255].map(u16::from);
+        }
+    })
+}
+
+/// Encodes 8-bit gray pixels (row-major, 1 byte per pixel) as a HEIC file: the one that
+/// [`encode_rgb8`] makes of three equal samples per pixel.
+pub fn encode_gray8(
+    width: u32,
+    height: u32,
+    gray: &[u8],
+    options: &EncodeOptions,
+) -> Result<Vec<u8>, Error> {
+    check_input(width, height, gray.len(), 1)?;
+    encode_pixels(width, height, 8, false, None, options, |start, out| {
+        for (out, &v) in out.iter_mut().zip(&gray[start..]) {
+            *out = [v, v, v, 255].map(u16::from);
+        }
+    })
+}
+
+/// Whether some pixel, of four samples with alpha last, is not opaque.
+fn has_alpha8(pixels: &[u8]) -> bool {
+    // Long runs first, whose loop has no early exit: vector instructions apply.
+    pixels
+        .chunks(4096)
+        .any(|run| run.chunks_exact(4).fold(255, |all, p| all & p[3]) != 255)
 }
 
 /// Encodes an [`Image`] (e.g. one decoded by [`decode`](crate::decode)) as a HEIC file: in
@@ -449,7 +507,7 @@ pub fn encode_with_metadata(
     let max = u32::from(image.max_value());
     let bit_depth = options.target_bit_depth(image.bit_depth);
     let target = (1u32 << bit_depth) - 1;
-    let scale = |v: u16| ((u32::from(v) * target + max / 2) / max) as u16;
+    let scale = scaled(max, target);
     encode_pixels(
         image.width,
         image.height,
@@ -457,10 +515,7 @@ pub fn encode_with_metadata(
         image.has_alpha,
         Some(metadata),
         options,
-        |i| {
-            let p = &image.data[i * 4..i * 4 + 4];
-            [scale(p[0]), scale(p[1]), scale(p[2]), scale(p[3])]
-        },
+        rgba_pixels(&image.data, scale),
     )
 }
 
@@ -571,7 +626,7 @@ pub fn encode_sequence_with_metadata(
     let bit_depth = options.target_bit_depth(src_bit_depth);
     let src_max = u32::from(first.max_value());
     let target_max = (1u32 << bit_depth) - 1;
-    let scale = |v: u16| ((u32::from(v) * target_max + src_max / 2) / src_max) as u16;
+    let scale = scaled(src_max, target_max);
     let mut has_alpha = false;
     for frame in frames {
         if (frame.width, frame.height, frame.bit_depth) != (width, height, src_bit_depth) {
@@ -624,7 +679,7 @@ pub fn encode_sequence_with_metadata(
         has_alpha,
         None,
         options,
-        |i| pixel_at(first, i),
+        one_by_one(|i| pixel_at(first, i)),
     )?;
 
     // Groups of pictures, encoded in parallel: an IDR picture, then reordered P and B pictures.
@@ -693,7 +748,7 @@ pub fn encode_sequence_with_metadata(
                         width,
                         height,
                         bit_depth,
-                        pixel: |i| pixel_at(frame, i),
+                        pixels: one_by_one(|i| pixel_at(frame, i)),
                     };
                     let size = (width as usize, height as usize);
                     ycbcr_planes_with_matrix(&source, (0, 0), size, options.format, matrix, 1)
@@ -973,7 +1028,7 @@ pub fn encode_hdr_with_metadata(
     let max = u32::from(base.max_value());
     let bit_depth = options.target_bit_depth(base.bit_depth);
     let target = (1u32 << bit_depth) - 1;
-    let scale = |v: u16| ((u32::from(v) * target + max / 2) / max) as u16;
+    let scale = scaled(max, target);
     let mut writer = HeifWriter::new();
     let image = encode_into(
         &mut writer,
@@ -983,10 +1038,7 @@ pub fn encode_hdr_with_metadata(
         base.has_alpha,
         Some(metadata),
         options,
-        |i| {
-            let p = &base.data[i * 4..i * 4 + 4];
-            [scale(p[0]), scale(p[1]), scale(p[2]), scale(p[3])]
-        },
+        rgba_pixels(&base.data, scale),
     )?;
 
     let map = gain_map(base, hdr);
@@ -1062,7 +1114,11 @@ fn encode_monochrome(
         width,
         height,
         bit_depth: 8,
-        pixel: |i: usize| [0, 0, 0, u16::from(map[i])],
+        pixels: |start: usize, out: &mut [[u16; 4]]| {
+            for (out, &v) in out.iter_mut().zip(&map[start..]) {
+                *out = [0, 0, 0, u16::from(v)];
+            }
+        },
     };
     // The gain map shapes every tone: code it with the same quality as the base image.
     let config = EncoderConfig::default()
@@ -1144,7 +1200,7 @@ const COLOR_GBR: ColorInfo = ColorInfo::Nclx {
     full_range: true,
 };
 
-/// Encodes an image given by a function returning the RGBA pixel at an index, of `bit_depth`
+/// Encodes an image given by a function that fills RGBA pixels from an index on, of `bit_depth`
 /// (8, 10, 12 or 16) bits per sample, with its metadata.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_pixels(
@@ -1154,8 +1210,10 @@ pub(crate) fn encode_pixels(
     has_alpha: bool,
     metadata: Option<&Metadata>,
     options: &EncodeOptions,
-    pixel: impl Fn(usize) -> [u16; 4] + Sync,
+    pixels: impl Fn(usize, &mut [[u16; 4]]) + Sync,
 ) -> Result<Vec<u8>, Error> {
+    #[cfg(any(feature = "webp-encoder", feature = "tiff-encoder"))]
+    let pixel = |i: usize| pixel_of(&pixels, i);
     #[cfg(feature = "webp-encoder")]
     if options.codec == EncodeCodec::WebP {
         let metadata = metadata.unwrap_or(const { &Metadata::new() });
@@ -1178,7 +1236,7 @@ pub(crate) fn encode_pixels(
         has_alpha,
         metadata,
         options,
-        pixel,
+        pixels,
     )?;
     Ok(writer.finish())
 }
@@ -1193,13 +1251,13 @@ fn encode_into(
     has_alpha: bool,
     metadata: Option<&Metadata>,
     options: &EncodeOptions,
-    pixel: impl Fn(usize) -> [u16; 4] + Sync,
+    pixels: impl Fn(usize, &mut [[u16; 4]]) + Sync,
 ) -> Result<ItemId, Error> {
     let source = Source {
         width,
         height,
         bit_depth,
-        pixel,
+        pixels,
     };
     // With an ICC profile the colour space is the profile's: it is attached to every image
     // item, and no `nclx` is written next to it (as in iPhone photos).
@@ -1211,7 +1269,9 @@ fn encode_into(
             width: tw,
             height: th,
             bit_depth,
-            pixel: |i: usize| pixels[i],
+            pixels: |start: usize, out: &mut [[u16; 4]]| {
+                out.copy_from_slice(&pixels[start..][..out.len()]);
+            },
         };
         // A preview needs less quality: at most 60 (QP 32), a few kilobytes.
         let preview = EncodeOptions {
@@ -1278,7 +1338,62 @@ struct Source<F> {
     width: u32,
     height: u32,
     bit_depth: u8,
-    pixel: F,
+    /// Fills RGBA pixels from an index on.
+    pixels: F,
+}
+
+impl<F: Fn(usize, &mut [[u16; 4]])> Source<F> {
+    #[cfg(feature = "avif-encoder")]
+    fn pixel(&self, i: usize) -> [u16; 4] {
+        pixel_of(&self.pixels, i)
+    }
+}
+
+/// The pixel at an index, of a function that fills them.
+#[cfg(any(
+    feature = "avif-encoder",
+    feature = "webp-encoder",
+    feature = "tiff-encoder"
+))]
+#[inline(always)]
+fn pixel_of(pixels: &impl Fn(usize, &mut [[u16; 4]]), i: usize) -> [u16; 4] {
+    let mut pixel = [[0; 4]];
+    pixels(i, &mut pixel);
+    pixel[0]
+}
+
+/// The pixels of `data`, RGBA samples that `value` converts.
+fn rgba_pixels<T: Copy + Sync>(
+    data: &[T],
+    value: impl Fn(T) -> u16 + Sync,
+) -> impl Fn(usize, &mut [[u16; 4]]) + Sync {
+    move |start, out| {
+        for (out, p) in out.iter_mut().zip(data[start * 4..].chunks_exact(4)) {
+            *out = [value(p[0]), value(p[1]), value(p[2]), value(p[3])];
+        }
+    }
+}
+
+/// The pixels that `pixel` gives by their index.
+pub(crate) fn one_by_one(
+    pixel: impl Fn(usize) -> [u16; 4] + Sync,
+) -> impl Fn(usize, &mut [[u16; 4]]) + Sync {
+    move |start, out| {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = pixel(start + i);
+        }
+    }
+}
+
+/// Converts samples of `0..=from` to `0..=to`.
+fn scaled(from: u32, to: u32) -> impl Fn(u16) -> u16 + Copy + Sync {
+    move |v| {
+        if from == to {
+            v // without a division for each sample
+        } else {
+            ((u32::from(v) * to + from / 2) / from) as u16
+        }
+    }
 }
 
 /// Longest side of thumbnails, in pixels (as in iPhone photos).
@@ -1290,7 +1405,7 @@ const HEVC_THUMBNAIL_PIXELS: u64 = 1 << 22;
 
 /// A thumbnail of the image: its size and RGBA pixels, each the average of the pixels it
 /// covers.
-fn thumbnail<F: Fn(usize) -> [u16; 4]>(source: &Source<F>) -> (u32, u32, Vec<[u16; 4]>) {
+fn thumbnail<F: Fn(usize, &mut [[u16; 4]])>(source: &Source<F>) -> (u32, u32, Vec<[u16; 4]>) {
     let (w, h) = (source.width as usize, source.height as usize);
     let scale = f64::from(THUMBNAIL) / w.max(h) as f64;
     let tw = ((w as f64 * scale).round() as usize).max(1);
@@ -1330,7 +1445,7 @@ fn thumbnail<F: Fn(usize) -> [u16; 4]>(source: &Source<F>) -> (u32, u32, Vec<[u1
 
 /// Encodes the pixels into `writer`; returns the ID of the image (picture or grid). `icc`, if
 /// given, is attached to every image item and replaces the `nclx` colour information.
-fn encode_image<F: Fn(usize) -> [u16; 4] + Sync>(
+fn encode_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
     icc: Option<&[u8]>,
@@ -1382,7 +1497,7 @@ fn hevc_colour(icc: Option<&[u8]>, options: &EncodeOptions, format: EncodeFormat
 }
 
 /// Codes the pixels as a picture, or the tiles of a grid, and its alpha, for [`add_image`].
-fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
+fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
     icc: Option<&[u8]>,
@@ -1406,22 +1521,31 @@ fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
 
     let (columns, rows, tile) = hevc_tiles(width, height);
     if columns * rows == 1 {
-        let picture = encode_region(source, (0, 0), (width, height), false, &color, format, None)?;
-        let alpha = if has_alpha {
-            // Same coded size as the colour picture, so that both are cropped alike.
-            let coded = (picture.width, picture.height);
-            Some(encode_region(
-                source,
-                (0, 0),
-                coded,
-                true,
-                &alpha,
-                format,
-                None,
-            )?)
-        } else {
-            None
+        let colour = || encode_region(source, (0, 0), (width, height), false, &color, format, None);
+        if !has_alpha {
+            return Ok(Coded::Single(colour()?, None));
+        }
+        // Same coded size as the colour picture, so that both are cropped alike.
+        let coded = match format {
+            EncodeFormat::Ycbcr420 => (width.next_multiple_of(2), height.next_multiple_of(2)),
+            EncodeFormat::Ycbcr422 => (width.next_multiple_of(2), height),
+            EncodeFormat::Ycbcr444 | EncodeFormat::Lossless => (width, height),
         };
+        let alpha = || encode_region(source, (0, 0), coded, true, &alpha, format, None);
+        let (picture, alpha) = if options.threads() > 1 {
+            std::thread::scope(|scope| {
+                let alpha = scope.spawn(alpha);
+                let picture = colour();
+                let alpha = alpha
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                (picture, alpha)
+            })
+        } else {
+            (colour(), alpha())
+        };
+        let (picture, alpha) = (picture?, Some(alpha?));
+        debug_assert_eq!(coded, (picture.width, picture.height));
         return Ok(Coded::Single(picture, alpha));
     }
 
@@ -1507,7 +1631,7 @@ fn add_image(
 }
 
 /// Encodes all the tiles of a grid, in parallel. Returns them row by row.
-fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
+fn encode_tiles<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     (columns, rows): (u32, u32),
     size: (u32, u32),
@@ -1573,7 +1697,7 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
 /// Encodes the `size` region at `origin` of the image: its colour, in the chroma format and
 /// coding mode of `format`, or its alpha channel (monochrome, lossless when `format` is).
 /// Pixels outside the image repeat the nearest edge.
-fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
+fn encode_region<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     origin: (u32, u32),
     size: (u32, u32),
@@ -1582,65 +1706,53 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     format: EncodeFormat,
     spare: Option<&SpareThreads>,
 ) -> Result<EncodedPicture, Error> {
-    let (w, h) = (size.0 as usize, size.1 as usize);
     let bit_depth = source.bit_depth;
     let lossless = format == EncodeFormat::Lossless;
+    let w = size.0 as usize;
+    let encode = |chroma, read: &(dyn Fn(usize, [&mut [u16]; 3]) + Sync)| {
+        let rows = Rows16 { bit_depth, read };
+        let options = CodingOptions::new(chroma, lossless);
+        Ok(encode_rows16(
+            size.0, size.1, &rows, &options, config, spare,
+        )?)
+    };
     if alpha {
-        let [a] = split_planes(source, origin, (w, h), config.threads, |p| [p[3]]);
-        let planes = Planes16 {
-            y: &a,
-            chroma: None,
-            bit_depth,
-        };
-        let options = CodingOptions::new(ChromaFormat::Monochrome, lossless);
-        return Ok(encode_picture16_sharing(
-            size.0, size.1, planes, &options, config, spare,
-        )?);
+        return encode(ChromaFormat::Monochrome, &|first, [a, ..]| {
+            for (i, a) in a.chunks_mut(w).enumerate() {
+                split_line(source, origin, first + i, [a], |p| [p[3]]);
+            }
+        });
     }
     if lossless {
-        let [g, b, r] = split_planes(source, origin, (w, h), config.threads, |[r, g, b, _]| {
-            [g, b, r]
+        return encode(ChromaFormat::Chroma444, &|first, [g, b, r]| {
+            let lines = g.chunks_mut(w).zip(b.chunks_mut(w)).zip(r.chunks_mut(w));
+            for (i, ((g, b), r)) in lines.enumerate() {
+                split_line(source, origin, first + i, [g, b, r], |[r, g, b, _]| {
+                    [g, b, r]
+                });
+            }
         });
-        let planes = Planes16 {
-            y: &g,
-            chroma: Some((&b, &r)),
-            bit_depth,
-        };
-        let options = CodingOptions::new(ChromaFormat::Chroma444, true);
-        return Ok(encode_picture16_sharing(
-            size.0, size.1, planes, &options, config, spare,
-        )?);
     }
-
-    let (y, cb, cr) = ycbcr_planes_with_matrix(
-        source,
-        origin,
-        (w, h),
-        format,
-        u16::from(config.colour.2),
-        config.threads,
-    );
-    let planes = Planes16 {
-        y: &y,
-        chroma: Some((&cb, &cr)),
-        bit_depth,
-    };
-    let chroma = match format {
-        EncodeFormat::Ycbcr422 => ChromaFormat::Chroma422,
-        EncodeFormat::Ycbcr444 => ChromaFormat::Chroma444,
-        _ => ChromaFormat::Chroma420,
-    };
-    let options = CodingOptions::new(chroma, false);
-    Ok(encode_picture16_sharing(
-        size.0, size.1, planes, &options, config, spare,
-    )?)
+    let matrix = u16::from(config.colour.2);
+    let size = (w, size.1 as usize);
+    match format {
+        EncodeFormat::Ycbcr422 => encode(ChromaFormat::Chroma422, &|first, planes| {
+            ycbcr_lines(source, origin, size, format, matrix, first, planes);
+        }),
+        EncodeFormat::Ycbcr444 => encode(ChromaFormat::Chroma444, &|first, planes| {
+            ycbcr_lines(source, origin, size, format, matrix, first, planes);
+        }),
+        _ => encode(ChromaFormat::Chroma420, &|first, planes| {
+            ycbcr_lines(source, origin, size, format, matrix, first, planes);
+        }),
+    }
 }
 
 /// What `pick` makes of the pixels of line `y` of a region. Pixels outside the image repeat the
 /// nearest edge.
 #[inline(always)]
 fn split_line<const N: usize>(
-    source: &Source<impl Fn(usize) -> [u16; 4]>,
+    source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
     origin: (u32, u32),
     y: usize,
     mut out: [&mut [u16]; N],
@@ -1651,10 +1763,16 @@ fn split_line<const N: usize>(
     let start = (y0 + y).min(height - 1) * width + x0;
     let w = out[0].len();
     let inside = w.min(width - x0);
-    for i in 0..inside {
-        let values = pick((source.pixel)(start + i));
-        for (out, v) in out.iter_mut().zip(values) {
-            out[i] = v;
+    let mut pixels = [[0; 4]; 64];
+    for at in (0..inside).step_by(pixels.len()) {
+        let n = pixels.len().min(inside - at);
+        let pixels = &mut pixels[..n];
+        (source.pixels)(start + at, pixels);
+        let mut out = out.each_mut().map(|out| &mut out[at..at + n]);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            for (out, v) in out.iter_mut().zip(pick(pixel)) {
+                out[i] = v;
+            }
         }
     }
     for out in out {
@@ -1663,36 +1781,12 @@ fn split_line<const N: usize>(
     }
 }
 
-/// The planes that `pick` makes of the pixels of a region, converted on `threads` threads. Pixels
-/// outside the image repeat the nearest edge.
-fn split_planes<const N: usize>(
-    source: &Source<impl Fn(usize) -> [u16; 4] + Sync>,
-    origin: (u32, u32),
-    (w, h): (usize, usize),
-    threads: usize,
-    pick: impl Fn([u16; 4]) -> [u16; N] + Sync,
-) -> [Vec<u16>; N] {
-    let mut planes = [(); N].map(|()| vec![0; w * h]);
-    let convert = |first: usize, mut rows: [&mut [u16]; N]| {
-        for y in 0..rows[0].len() / w {
-            let out = rows.each_mut().map(|plane| &mut plane[y * w..][..w]);
-            split_line(source, origin, first + y, out, &pick);
-        }
-    };
-    let band = h.div_ceil(threads.max(1));
-    if band == h {
-        convert(0, planes.each_mut().map(|p| &mut p[..]));
-        return planes;
-    }
-    let mut parts = planes.each_mut().map(|p| p.chunks_mut(band * w));
-    std::thread::scope(|scope| {
-        for first in (0..h).step_by(band) {
-            let rows = parts.each_mut().map(|p| p.next().unwrap_or_default());
-            let convert = &convert;
-            scope.spawn(move || convert(first, rows));
-        }
-    });
-    planes
+/// How many of `threads` threads the conversion of `pixels` pixels is worth: starting one takes as
+/// long as converting ten thousand of them.
+fn threads_for(pixels: usize, threads: usize) -> usize {
+    // Tests and fuzzing use small pictures, and must reach the threads.
+    let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 16 };
+    threads.min(pixels / per_thread).max(1)
 }
 
 /// Converts RGBA pixels into GBR planes (G = Y, B = Cb, R = Cr) with identity colour matrix for
@@ -1718,17 +1812,59 @@ fn gbr_planes(
     (g, b, r)
 }
 
-/// Converts RGBA pixels to YCbCr planes: BT.601, full range, with the chroma subsampled for
-/// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
-/// The area has `w`×`h` pixels from `origin` on; those outside the image repeat the nearest edge.
+/// Converts RGBA pixels to YCbCr planes, as [`ycbcr_lines`] does, on `threads` threads.
 fn ycbcr_planes_with_matrix(
-    source: &Source<impl Fn(usize) -> [u16; 4] + Sync>,
+    source: &Source<impl Fn(usize, &mut [[u16; 4]]) + Sync>,
     origin: (u32, u32),
     (w, h): (usize, usize),
     format: EncodeFormat,
     matrix: u16,
     threads: usize,
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let (sx, sy) = subsampling(format);
+    let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
+    let lines = |first: usize, planes: [&mut [u16]; 3]| {
+        ycbcr_lines(source, origin, (w, h), format, matrix, first, planes);
+    };
+    let mut y = vec![0u16; w * h];
+    let (mut cb, mut cr) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
+    let band = ch.div_ceil(threads_for(w * h, threads));
+    if band == ch {
+        lines(0, [&mut y, &mut cb, &mut cr]);
+    } else {
+        std::thread::scope(|scope| {
+            let chroma = cb.chunks_mut(band * cw).zip(cr.chunks_mut(band * cw));
+            for (i, (luma, (cb, cr))) in y.chunks_mut(band * sy * w).zip(chroma).enumerate() {
+                let lines = &lines;
+                scope.spawn(move || lines(i * band * sy, [luma, cb, cr]));
+            }
+        });
+    }
+    (y, cb, cr)
+}
+
+/// How many luma samples a chroma sample stands for.
+fn subsampling(format: EncodeFormat) -> (usize, usize) {
+    match format {
+        EncodeFormat::Ycbcr444 => (1, 1),
+        EncodeFormat::Ycbcr422 => (2, 1),
+        _ => (2, 2),
+    }
+}
+
+/// Converts RGBA pixels to YCbCr: BT.601, full range, with the chroma subsampled for
+/// `format` (4:4:4, or 4:2:2 and 4:2:0 with a [1 2 1] filter around the even positions).
+/// The area has `w`×`h` pixels from `origin` on; those outside the image repeat the nearest edge.
+/// Fills the lines that `planes` hold, from luma line `first` on; without chroma if it is empty.
+fn ycbcr_lines(
+    source: &Source<impl Fn(usize, &mut [[u16; 4]])>,
+    origin: (u32, u32),
+    (w, h): (usize, usize),
+    format: EncodeFormat,
+    matrix: u16,
+    first: usize,
+    planes: [&mut [u16]; 3],
+) {
     // Full-range RGB -> YCbCr in 16-bit fixed point.
     let (kr, kb) = match matrix {
         1 => (0.2126f64, 0.0722f64), // BT.709
@@ -1746,14 +1882,10 @@ fn ycbcr_planes_with_matrix(
     let crg = (-(0.5 * kg / (1.0 - kr)) * 65536.0).round() as i32;
     let crb = (-(0.5 * kb / (1.0 - kr)) * 65536.0).round() as i32;
     let chroma = [[cbr, cbg, cbb], [crr, crg, crb]];
-    // How many luma samples a chroma sample stands for. Filters are [1 2 1] around the even
-    // positions, where Apple's decoder (and heifer's) puts the chroma samples.
-    let (sx, sy) = match format {
-        EncodeFormat::Ycbcr444 => (1, 1),
-        EncodeFormat::Ycbcr422 => (2, 1),
-        _ => (2, 2),
-    };
-    let (cw, ch) = (w.div_ceil(sx), h.div_ceil(sy));
+    // Filters are [1 2 1] around the even positions, where Apple's decoder (and heifer's) puts the
+    // chroma samples.
+    let (sx, sy) = subsampling(format);
+    let cw = w.div_ceil(sx);
     let shift = match (sx, sy) {
         (1, _) => 16,
         (_, 1) => 18,
@@ -1763,6 +1895,10 @@ fn ycbcr_planes_with_matrix(
     let max = (1i64 << bit_depth) - 1;
     let offset = (1i64 << (shift + bit_depth - 1)) + (1 << (shift - 1));
 
+    let weigh = |[r, g, b]: [u16; 3], m: [i32; 3]| {
+        m[0] * i32::from(r) + m[1] * i32::from(g) + m[2] * i32::from(b)
+    };
+    let to_luma = |rgb: [u16; 3]| ((weigh(rgb, [yr, yg, yb]) + 32768) >> 16) as u16;
     // The chroma of line `row`, unrounded, and its luma if asked for.
     let convert = |row: usize, rgb: &mut [u16], luma: Option<&mut [u16]>, out: [&mut [i32]; 2]| {
         let (r, gb) = rgb.split_at_mut(w);
@@ -1774,12 +1910,9 @@ fn ycbcr_planes_with_matrix(
             [&mut *r, &mut *g, &mut *b],
             |[r, g, b, _]| [r, g, b],
         );
-        let weigh = |[r, g, b]: [u16; 3], m: [i32; 3]| {
-            m[0] * i32::from(r) + m[1] * i32::from(g) + m[2] * i32::from(b)
-        };
         if let Some(luma) = luma {
             for (((y, &r), &g), &b) in luma.iter_mut().zip(&*r).zip(&*g).zip(&*b) {
-                *y = ((weigh([r, g, b], [yr, yg, yb]) + 32768) >> 16) as u16;
+                *y = to_luma([r, g, b]);
             }
         }
         for (out, m) in out.into_iter().zip(chroma) {
@@ -1788,86 +1921,77 @@ fn ycbcr_planes_with_matrix(
             }
         }
     };
-    // Lines of chroma from `first` on, and their luma.
-    let rows = |first: usize, luma: &mut [u16], planes: [&mut [u16]; 2]| {
-        let mut rgb = vec![0; 3 * w];
-        // The lines above, at and below each line of chroma, one more sample at both ends.
-        let mut lines = [(); 3].map(|()| [vec![0; w + 3], vec![0; w + 3]]);
-        let mut sums = vec![0i32; w + 3];
-        let [cb, cr] = planes;
-        let mut luma = luma.chunks_mut(w);
-        if sy == 2 && first > 0 {
-            let [a, b] = &mut lines[2];
-            convert(
-                2 * first - 1,
-                &mut rgb,
-                None,
-                [&mut a[1..=w], &mut b[1..=w]],
-            );
+    let mut rgb = vec![0; 3 * w];
+    // The lines above, at and below each line of chroma, one more sample at both ends.
+    let mut lines = [(); 3].map(|()| [vec![0; w + 3], vec![0; w + 3]]);
+    let mut sums = vec![0i32; w + 3];
+    let [luma, cb, cr] = planes;
+    let mut luma = luma.chunks_mut(w);
+    if cb.is_empty() {
+        for (i, luma) in luma.enumerate() {
+            split_line(source, origin, first + i, [luma], |[r, g, b, _]| {
+                [to_luma([r, g, b])]
+            });
         }
-        for (i, (cb, cr)) in cb.chunks_mut(cw).zip(cr.chunks_mut(cw)).enumerate() {
-            let row = (first + i) * sy;
-            lines.swap(0, 2);
-            let [a, b] = &mut lines[1];
-            convert(row, &mut rgb, luma.next(), [&mut a[1..=w], &mut b[1..=w]]);
-            if sy == 2 {
-                if row + 1 < h {
-                    let [a, b] = &mut lines[2];
-                    convert(
-                        row + 1,
-                        &mut rgb,
-                        luma.next(),
-                        [&mut a[1..=w], &mut b[1..=w]],
-                    );
-                } else {
-                    let (at, below) = lines.split_at_mut(2);
-                    below[0].clone_from(&at[1]);
-                }
-                if row == 0 {
-                    let (above, at) = lines.split_at_mut(1);
-                    above[0].clone_from(&at[0]);
-                }
-            }
-            for (k, out) in [cb, cr].into_iter().enumerate() {
-                let [above, at, below] = [0, 1, 2].map(|l| &lines[l][k][..]);
-                if sy == 2 {
-                    for (((s, &a), &b), &c) in sums.iter_mut().zip(above).zip(at).zip(below) {
-                        *s = a + 2 * b + c;
-                    }
-                } else {
-                    sums.copy_from_slice(at);
-                }
-                let round = |v: i64| ((v + offset) >> shift).clamp(0, max) as u16;
-                if sx == 2 {
-                    sums[0] = sums[1];
-                    sums[w + 1] = sums[w];
-                    let pairs = sums.chunks_exact(2).zip(sums[2..].chunks_exact(2));
-                    for (o, (a, b)) in out.iter_mut().zip(pairs) {
-                        *o = round(i64::from(a[0]) + 2 * i64::from(a[1]) + i64::from(b[0]));
-                    }
-                } else {
-                    for (o, &v) in out.iter_mut().zip(&sums[1..=w]) {
-                        *o = round(i64::from(v));
-                    }
-                }
-            }
-        }
-    };
-    let mut y = vec![0u16; w * h];
-    let (mut cb, mut cr) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
-    let band = ch.div_ceil(threads.max(1));
-    if band == ch {
-        rows(0, &mut y, [&mut cb, &mut cr]);
-    } else {
-        std::thread::scope(|scope| {
-            let chroma = cb.chunks_mut(band * cw).zip(cr.chunks_mut(band * cw));
-            for (i, (luma, (cb, cr))) in y.chunks_mut(band * sy * w).zip(chroma).enumerate() {
-                let rows = &rows;
-                scope.spawn(move || rows(i * band, luma, [cb, cr]));
-            }
-        });
+        return;
     }
-    (y, cb, cr)
+    let first = first / sy;
+    if sy == 2 && first > 0 {
+        let [a, b] = &mut lines[2];
+        convert(
+            2 * first - 1,
+            &mut rgb,
+            None,
+            [&mut a[1..=w], &mut b[1..=w]],
+        );
+    }
+    for (i, (cb, cr)) in cb.chunks_mut(cw).zip(cr.chunks_mut(cw)).enumerate() {
+        let row = (first + i) * sy;
+        lines.swap(0, 2);
+        let [a, b] = &mut lines[1];
+        convert(row, &mut rgb, luma.next(), [&mut a[1..=w], &mut b[1..=w]]);
+        if sy == 2 {
+            if row + 1 < h {
+                let [a, b] = &mut lines[2];
+                convert(
+                    row + 1,
+                    &mut rgb,
+                    luma.next(),
+                    [&mut a[1..=w], &mut b[1..=w]],
+                );
+            } else {
+                let (at, below) = lines.split_at_mut(2);
+                below[0].clone_from(&at[1]);
+            }
+            if row == 0 {
+                let (above, at) = lines.split_at_mut(1);
+                above[0].clone_from(&at[0]);
+            }
+        }
+        for (k, out) in [cb, cr].into_iter().enumerate() {
+            let [above, at, below] = [0, 1, 2].map(|l| &lines[l][k][..]);
+            if sy == 2 {
+                for (((s, &a), &b), &c) in sums.iter_mut().zip(above).zip(at).zip(below) {
+                    *s = a + 2 * b + c;
+                }
+            } else {
+                sums.copy_from_slice(at);
+            }
+            let round = |v: i64| ((v + offset) >> shift).clamp(0, max) as u16;
+            if sx == 2 {
+                sums[0] = sums[1];
+                sums[w + 1] = sums[w];
+                let pairs = sums.chunks_exact(2).zip(sums[2..].chunks_exact(2));
+                for (o, (a, b)) in out.iter_mut().zip(pairs) {
+                    *o = round(i64::from(a[0]) + 2 * i64::from(a[1]) + i64::from(b[0]));
+                }
+            } else {
+                for (o, &v) in out.iter_mut().zip(&sums[1..=w]) {
+                    *o = round(i64::from(v));
+                }
+            }
+        }
+    }
 }
 
 fn hevc_config(picture: &EncodedPicture, bit_depth: u8) -> HevcConfig {
@@ -1932,7 +2056,7 @@ mod tests {
                 width: w as u32,
                 height: h as u32,
                 bit_depth: 8,
-                pixel,
+                pixels: one_by_one(pixel),
             };
             for (format, sx, sy) in [
                 (EncodeFormat::Ycbcr444, 1, 1),
