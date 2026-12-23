@@ -470,7 +470,8 @@ mod tests {
 
     #[test]
     fn lossy_pictures_are_close_on_any_number_of_threads() {
-        for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131)] {
+        // The last one has enough tree blocks for a substream per row with both presets.
+        for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131), (640, 640)] {
             for (depth, format) in [
                 (8, ChromaFormat::Chroma420),
                 (10, ChromaFormat::Chroma420),
@@ -478,6 +479,9 @@ mod tests {
                 (10, ChromaFormat::Chroma444),
                 (8, ChromaFormat::Monochrome),
             ] {
+                if w == 640 && (depth, format) != (8, ChromaFormat::Chroma420) {
+                    continue;
+                }
                 let planes = planes(w, h, depth);
                 let (cw, ch) = if format == ChromaFormat::Chroma420 {
                     (w.div_ceil(2), h.div_ceil(2))
@@ -491,11 +495,19 @@ mod tests {
                         .then_some((&chroma[0], &chroma[1])),
                     bit_depth: depth,
                 };
-                for (qp, most) in [(0, 1.5), (30, 30.0), (51, 120.0)] {
+                for (speed, qp, most) in [
+                    (SpeedPreset::Fastest, 0, 1.5),
+                    (SpeedPreset::Fastest, 30, 30.0),
+                    (SpeedPreset::Fastest, 51, 120.0),
+                    (SpeedPreset::Fast, 0, 1.5),
+                    (SpeedPreset::Fast, 30, 30.0),
+                    (SpeedPreset::Fast, 51, 120.0),
+                ] {
                     let options = CodingOptions::new(format, false);
                     let encode = |threads| {
                         let config = EncoderConfig {
                             qp,
+                            speed,
                             threads,
                             ..Default::default()
                         };
@@ -514,7 +526,10 @@ mod tests {
                         }
                     }
                     let error = (sum / count).sqrt() / f64::from(1 << (depth - 8));
-                    assert!(error < most, "{w}x{h} {depth} {format:?} {qp}: {error}");
+                    assert!(
+                        error < most,
+                        "{w}x{h} {depth} {format:?} {speed:?} {qp}: {error}"
+                    );
                 }
             }
         }
