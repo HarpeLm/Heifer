@@ -46,6 +46,7 @@ picture small10 136x72 yuv420p10le
 picture small12 136x72 yuv420p12le
 # Without noise aomenc detects screen content, which turns on palettes.
 picture screen 264x200 yuv420p ""
+picture wide 1216x128 gray ""
 # Exact repeats, which intra block copy predicts: one 66×40 picture tiled 4×5.
 ffmpeg -loglevel error -y -f lavfi -i "testsrc2=s=66x40:d=1" -frames:v 1 "$tmp/tile.png"
 tiled() { # name format [filters]
@@ -98,6 +99,8 @@ stream restoration small --cq-level=45 --loopfilter-control=0 --enable-cdef=0 $b
 stream restoration_large large --cq-level=35 --loopfilter-control=0 --enable-cdef=0
 stream filters large --cq-level=40
 stream filters_tiles large --cq-level=50 --sb-size=128 --tile-columns=1 --tile-rows=1
+# 19 tiles of two rows of superblocks: more than two threads may open at once (OPEN in still.rs).
+stream tiles_many wide --cq-level=63 --cpu-used=6 --monochrome --sb-size=64 --tile-columns=5
 stream filters_segmentation large --cq-level=40 --aq-mode=1
 stream filters_monochrome gray --cq-level=40 --monochrome
 stream filters_yuv444 small444 --cq-level=40 --profile=1
