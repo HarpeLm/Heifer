@@ -148,6 +148,13 @@ impl BinLog {
     }
 }
 
+/// Updates `contexts` as [`replay`] does, without coding the bins.
+pub(crate) fn replay_contexts(ops: &[u16], contexts: &mut Contexts) {
+    for &op in ops.iter().filter(|&&op| op & BYPASS == 0) {
+        contexts[usize::from(op >> 1)].update((op & 1) as u8);
+    }
+}
+
 /// Codes logged bins for real, with `contexts` as they were when they were logged. The
 /// contexts end as the logging left them.
 pub(crate) fn replay(ops: &[u16], contexts: &mut Contexts, coder: &mut ArithmeticEncoder) {
