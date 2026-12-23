@@ -159,7 +159,9 @@ impl<'a> Iterator for BoxIter<'a> {
 
 /// The top-level boxes of a whole file. Like [`BoxIter`], except that fewer bytes than a box
 /// header (8) after the last box are ignored instead of being an error: such a tail (padding, a
-/// truncated copy) holds no box. The reader-based API applies the same rule.
+/// truncated copy) holds no box. An `mdat` box that runs past the end of the file stops there:
+/// items whose data is missing are errors of their own, and the others can be read. The
+/// reader-based API applies the same rules.
 pub(crate) fn top_level_boxes(data: &[u8]) -> impl Iterator<Item = Result<RawBox<'_>, Error>> {
     let mut end = 0;
     BoxIter::new(data).map_while(move |b| match b {
@@ -168,7 +170,10 @@ pub(crate) fn top_level_boxes(data: &[u8]) -> impl Iterator<Item = Result<RawBox
             Some(Ok(b))
         }
         Err(_) if data.len() - end < 8 => None,
-        Err(e) => Some(Err(e)),
+        Err(e) => match read_box_header(&data[end..]) {
+            Ok(h) if h.box_type.0 == *b"mdat" => None,
+            _ => Some(Err(e)),
+        },
     })
 }
 
@@ -293,11 +298,15 @@ mod top_level_tests {
             padded.extend(std::iter::repeat_n(0xAB, n));
             assert_eq!(boxes(&padded).unwrap(), [*b"ftyp", *b"free"], "{n} bytes");
         }
-        // A box running past the end is still an error, at any length.
-        let mut cut = file.clone();
-        cut.extend_from_slice(b"\0\0\0\x40mdat\x01\x02");
-        assert!(boxes(&cut).is_err());
-        // So is a full header with an impossible size.
+        // Only the data box may be cut.
+        for (kind, read) in [(b"mdat", true), (b"meta", false)] {
+            let mut cut = file.clone();
+            cut.extend_from_slice(b"\0\0\0\x20");
+            cut.extend_from_slice(kind);
+            cut.extend_from_slice(b"some");
+            assert_eq!(boxes(&cut).is_ok(), read, "{kind:?}");
+        }
+        // A full header with an impossible size is an error.
         let mut bad = file.clone();
         bad.extend_from_slice(b"\0\0\0\x02junk");
         assert!(boxes(&bad).is_err());
