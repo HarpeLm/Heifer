@@ -595,7 +595,7 @@ impl HeifWriter {
                 crop: image.crop,
             },
         );
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(image.slices.iter().map(|nal| 4 + nal.len()).sum());
         for nal in image.slices {
             data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
