@@ -52,13 +52,17 @@ pub(crate) fn decode_frame(
         Property::Unknown(FourCC([b'a', b'1', b'o', b'p']), data) => data.first().copied(),
         _ => None,
     });
-    let frames = heifer_av1_dec::FrameParser::from_config(&config.config_obus)?
+    let mut frames = heifer_av1_dec::FrameParser::from_config(&config.config_obus)?
         .with_operating_point(usize::from(operating_point.unwrap_or(0)))
         .parse(&data)?;
     // One temporal unit holds at most a frame per layer (4 spatial × 8 temporal); each frame
     // costs a full decode, hidden ones included.
     if frames.len() > 32 {
         return Err(Error::Invalid("AV1 item with more than 32 frames"));
+    }
+    // No frame follows: without this, the decoder keeps the picture and returns a copy.
+    if let Some(last) = frames.last_mut() {
+        last.header.refresh_frame_flags = 0;
     }
     // An AVIF image item is one temporal unit: layered images hold several frames, and the
     // picture is the last one shown (the highest spatial layer).
