@@ -238,53 +238,9 @@ fn satd_n<const N: usize>(diff: &[i32]) -> u64 {
     total
 }
 
-/// Like [`satd`], on 8×8 blocks (`n` from 8 to 32), at the scale that suits noise: closer to the cost of the
-/// larger transforms, and slower.
-pub fn satd8(diff: &[i32], n: usize) -> u64 {
-    let butterflies = |m: &mut [[i32; 8]; 8]| {
-        for half in [4usize, 2, 1] {
-            for i in (0..8).filter(|i| i & half == 0) {
-                for x in 0..8 {
-                    let (a, b) = (m[i][x], m[i + half][x]);
-                    (m[i][x], m[i + half][x]) = (a + b, a - b);
-                }
-            }
-        }
-    };
-    let mut total = 0u64;
-    for rows in diff.chunks_exact(8 * n) {
-        for x0 in (0..n).step_by(8) {
-            let mut m = [[0i32; 8]; 8];
-            for (out, row) in m.iter_mut().zip(rows.chunks_exact(n)) {
-                out.copy_from_slice(&row[x0..x0 + 8]);
-            }
-            butterflies(&mut m);
-            let mut m: [[i32; 8]; 8] = core::array::from_fn(|y| core::array::from_fn(|x| m[x][y]));
-            butterflies(&mut m);
-            let sum: u32 = m.iter().flatten().map(|v| v.unsigned_abs()).sum();
-            total += u64::from(sum);
-        }
-    }
-    total / 4
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn larger_satd_favours_flat_differences() {
-        for n in [8, 16, 32] {
-            // One coefficient per block holds a flat difference; a dot spreads over all.
-            let flat = vec![7; n * n];
-            assert_eq!(satd(&flat, n), (n * n * 7 / 2) as u64);
-            assert_eq!(satd8(&flat, n), (n * n * 7 / 4) as u64);
-            let mut dot = vec![0; n * n];
-            dot[n + 1] = 8;
-            assert_eq!(satd(&dot, n), 64);
-            assert_eq!(satd8(&dot, n), 128);
-        }
-    }
 
     #[test]
     fn flat_residual_has_only_dc() {
