@@ -1,0 +1,89 @@
+name: x86-64 bench
+
+# heifer-av1-dec against dav1d with its AVX2 and AVX-512 code, on GitHub's x86-64 machines. They are
+# shared: read the ratios, not the times, and compare several machines.
+on:
+  push:
+    branches: [bench/x86-64]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DAV1D: "1.5.5"
+  DAV1D_SHA256: ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update -q && sudo apt-get install -yq nasm meson ninja-build aom-tools ffmpeg
+      - name: Build dav1d
+        run: |
+          curl -fsSL --retry 4 -o dav1d.tar.xz "https://downloads.videolan.org/pub/videolan/dav1d/$DAV1D/dav1d-$DAV1D.tar.xz"
+          echo "$DAV1D_SHA256  dav1d.tar.xz" | sha256sum -c
+          tar xf dav1d.tar.xz
+          meson setup build "dav1d-$DAV1D" --buildtype release --prefix "$PWD/kit/dav1d" --libdir lib \
+            -Denable_asm=true -Denable_tests=false -Denable_tools=false | tee setup.log
+          grep -i nasm setup.log
+          ninja -C build install
+      - name: Build heifer twice, and make the streams
+        run: |
+          export DAV1D_PREFIX="$PWD/kit/dav1d"
+          SOURCES="$PWD/src" benchmarks/x86/streams.sh kit/streams > streams.log 2>&1 & streams=$!
+          cd benchmarks/x86
+          cargo build --release --target-dir sse2
+          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2
+          cp sse2/release/x86-bench ../../kit/heifer-sse2
+          cp avx2/release/x86-bench ../../kit/heifer-avx2
+          wait $streams || { cat ../../streams.log; exit 1; }
+          cat ../../streams.log
+      - run: tar cf kit.tar kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit
+          path: kit.tar
+          retention-days: 5
+
+  bench:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [photos, clips]
+        machine: [1, 2, 3, 4]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kit
+      - name: Measure
+        run: |
+          tar xf kit.tar && cd kit
+          export LD_LIBRARY_PATH="$PWD/dav1d/lib"
+          if [ "${{ matrix.set }}" = photos ]; then files=(streams/p*.ivf); ms=1500; else files=(streams/v*.ivf); ms=5000; fi
+          {
+            echo "## ${{ matrix.set }}, machine ${{ matrix.machine }}"
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
+            echo "Vector sets: $(grep -m1 flags /proc/cpuinfo | grep -oE 'avx2|avx512f|avx512_vbmi2|avx512_bitalg' | sort -u | tr '\n' ' ')"
+            for build in sse2 avx2; do ./heifer-$build check 1 "${files[@]}" || true; ./heifer-$build check 4 "${files[@]}" || true; done
+            for threads in 1 4; do for build in sse2 avx2; do
+              printf '\n### heifer %s, %s threads\n\n' $build $threads
+              ./heifer-$build time $threads $ms "${files[@]}"
+            done; done
+          } 2>&1 | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.set }}-${{ matrix.machine }}
+          path: kit/result.md
