@@ -65,14 +65,31 @@ pub(super) struct Batch {
     pub indices: Vec<u8>,
 }
 
+/// Changes that need the samples of their block alone, in decoding order.
+#[derive(Default)]
+pub(super) struct Moves {
+    pub ops: Vec<mc::Move>,
+    /// Positions and values of the coefficients of the `Move::Residual`.
+    pub coefs: Vec<(u16, i32)>,
+}
+
+/// The changes of a row of superblocks.
+#[derive(Default)]
+pub(super) struct Row {
+    /// Those of an inter frame that do not depend on others.
+    pub moves: Moves,
+    /// The others, to make after them and after those of the rows above.
+    pub batch: Batch,
+    /// How many rows of luma of each reference frame they need, from the top.
+    pub needs: [u32; 8],
+}
+
 /// Where the changes go while they are not made as they are read.
 #[derive(Default)]
 pub(super) struct Queue {
-    pub batch: Batch,
-    /// The changes of inter frames that do not depend on others.
-    pub moves: Vec<mc::Move>,
+    pub row: Row,
     /// The thread that paints the batches, and those it has painted, to reuse their memory.
-    /// Without it, `batch` waits for the end of the tile.
+    /// Without it, `row` waits until the reader takes it.
     pub painter: Option<(SyncSender<Batch>, Receiver<Batch>)>,
 }
 
@@ -82,7 +99,7 @@ impl Queue {
         if let Some((to, back)) = &self.painter {
             let next = back.try_recv().unwrap_or_default();
             // The receiver only stops early when it panics, which joining it tells.
-            let _ = to.send(std::mem::replace(&mut self.batch, next));
+            let _ = to.send(std::mem::replace(&mut self.row.batch, next));
         }
     }
 }
@@ -177,21 +194,57 @@ impl<S: Sample> Painter<S> {
                     );
                 }
                 Op::Residual(r) => {
-                    let (block, rest) = coefs.split_at(r.count);
-                    coefs = rest;
-                    for &(at, coef) in block {
-                        if r.narrow {
-                            self.coefs_narrow[usize::from(at)] = coef as i16;
-                        } else {
-                            self.dequant[usize::from(at)] = coef;
-                        }
-                    }
-                    self.residual(planes, r);
+                    self.take_coefs(r, &mut coefs);
+                    let out = mc::corner(&mut planes[usize::from(r.plane)], r.x, r.y);
+                    self.residual(out, r);
                 }
                 Op::InterIntra(op) => {
                     let out = mc::corner(&mut planes[usize::from(op.plane)], op.x, op.y);
                     self.inter.block(out, refs, op);
                 }
+            }
+        }
+    }
+
+    /// Makes `moves` in the `bands` of the planes, whose first columns are `x0`.
+    pub fn moves(
+        &mut self,
+        bands: &mut [filter::Band<'_, S>],
+        x0: &[usize],
+        refs: &mc::Refs,
+        moves: &Moves,
+    ) {
+        let mut coefs = &moves.coefs[..];
+        for op in &moves.ops {
+            let (plane, x, y) = match op {
+                mc::Move::Block(op) => (op.plane, op.x, op.y),
+                mc::Move::Overlap(op) => (op.plane, op.x, op.y),
+                mc::Move::Residual(r) => (r.plane, r.x, r.y),
+            };
+            let plane = usize::from(plane);
+            let band = &mut bands[plane];
+            let start = (y - band.first) * band.stride + x - x0[plane];
+            let out = (&mut band.data[start..], band.stride);
+            match op {
+                mc::Move::Block(op) => self.inter.block(out, refs, op),
+                mc::Move::Overlap(op) => self.inter.overlap(out, refs, op),
+                mc::Move::Residual(r) => {
+                    self.take_coefs(r, &mut coefs);
+                    self.residual(out, r);
+                }
+            }
+        }
+    }
+
+    /// Puts the first of `coefs`, those of `r`, where `residual()` takes them.
+    fn take_coefs(&mut self, r: &Residual, coefs: &mut &[(u16, i32)]) {
+        let (block, rest) = coefs.split_at(r.count);
+        *coefs = rest;
+        for &(at, coef) in block {
+            if r.narrow {
+                self.coefs_narrow[usize::from(at)] = coef as i16;
+            } else {
+                self.dequant[usize::from(at)] = coef;
             }
         }
     }
@@ -302,13 +355,10 @@ impl<S: Sample> Painter<S> {
         }
     }
 
-    /// The reconstruct process: inverse transform, then adding the residual. The coefficients are in
-    /// `coefs_narrow` or `dequant`.
-    pub fn residual(&mut self, planes: &mut [Plane<S>], r: &Residual) {
+    /// The reconstruct process: inverse transform, then adding the residual to `out`: samples from
+    /// the corner of the block, and their stride. The coefficients are in `coefs_narrow` or `dequant`.
+    pub fn residual(&mut self, (out, stride): (&mut [S], usize), r: &Residual) {
         let &Residual {
-            plane,
-            x,
-            y,
             tx,
             tx_type,
             lossless,
@@ -318,7 +368,7 @@ impl<S: Sample> Painter<S> {
             cols,
             ..
         } = r;
-        let (plane, tx) = (usize::from(plane), usize::from(tx));
+        let tx = usize::from(tx);
         let bd = self.bit_depth;
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let (w, h) = (1usize << log2w, 1usize << log2h);
@@ -339,24 +389,14 @@ impl<S: Sample> Painter<S> {
             dc = round2(dc, u32::from(TRANSFORM_ROW_SHIFT[tx])).clamp(lo, hi);
             dc = round2(dc * 2896, 12);
             let dc = round2(dc, 4) as i32;
-            let out = &mut planes[plane];
             if narrow {
                 // `dc` has at most 12 bits: 16-bit lanes are enough.
-                let start = out.idx(x, y);
                 let row = [dc as i16; 64];
-                transform::add_rows_narrow(
-                    &mut out.data[start..],
-                    out.stride,
-                    log2w,
-                    &[0; 64][..h],
-                    &row,
-                    max as i16,
-                );
+                transform::add_rows_narrow(out, stride, log2w, &[0; 64][..h], &row, max as i16);
                 return;
             }
-            for i in 0..h {
-                let start = out.idx(x, y + i);
-                for px in out.data[start..][..w].chunks_exact_mut(4) {
+            for row in out.chunks_mut(stride).take(h) {
+                for px in row[..w].chunks_exact_mut(4) {
                     for p in px {
                         *p = S::from_i32(((*p).to_i32() + dc).clamp(0, max));
                     }
@@ -367,12 +407,10 @@ impl<S: Sample> Painter<S> {
         let row_shift = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let flip_ud = matches!(tx_type, 4 | 8 | 14 | 6);
         let flip_lr = matches!(tx_type, 5 | 7 | 15 | 6);
-        let out = &mut planes[plane];
         if narrow {
-            let start = out.idx(x, y);
             let out = transform::Output {
-                data: &mut out.data[start..],
-                stride: out.stride,
+                data: out,
+                stride,
                 flip_ud,
                 flip_lr,
                 max: max as i16,
@@ -393,10 +431,9 @@ impl<S: Sample> Painter<S> {
         }
         let count = w.min(32) * h.min(32);
         if bd == 10 && !lossless {
-            let start = out.idx(x, y);
             let out = transform::Output {
-                data: &mut out.data[start..],
-                stride: out.stride,
+                data: out,
+                stride,
                 flip_ud,
                 flip_lr,
                 max: max as i16,
@@ -427,8 +464,8 @@ impl<S: Sample> Painter<S> {
         );
         self.dequant[..rows * w.min(32)].fill(0);
         for (i, res) in self.residual[..w * h].chunks_exact(w).enumerate() {
-            let start = out.idx(x, y + if flip_ud { h - i - 1 } else { i });
-            let row = &mut out.data[start..][..w];
+            let row = if flip_ud { h - i - 1 } else { i };
+            let row = &mut out[row * stride..][..w];
             if flip_lr {
                 for (px, &r) in row.iter_mut().rev().zip(res) {
                     *px = S::from_i32((px.to_i32() + r).clamp(0, max));
@@ -571,23 +608,23 @@ mod tests {
                 };
                 let mut narrow = Painter::new(8, (0, 0));
                 narrow.coefs_narrow[0] = coef;
-                let mut planes = vec![Plane {
+                let mut planes = [Plane {
                     data: samples.clone(),
                     stride,
                     x0: 0,
                     y0: 0,
                 }];
-                narrow.residual(&mut planes, &r);
+                narrow.residual(mc::corner(&mut planes[0], r.x, r.y), &r);
                 let mut wide = Painter::new(10, (0, 0));
                 wide.dequant[0] = i32::from(coef);
-                let mut wide_planes = vec![Plane {
+                let mut wide_planes = [Plane {
                     data: samples.iter().map(|&v| u16::from(v)).collect(),
                     stride,
                     x0: 0,
                     y0: 0,
                 }];
                 let r = Residual { narrow: false, ..r };
-                wide.residual(&mut wide_planes, &r);
+                wide.residual(mc::corner(&mut wide_planes[0], r.x, r.y), &r);
                 let want: Vec<u8> = wide_planes[0]
                     .data
                     .iter()
