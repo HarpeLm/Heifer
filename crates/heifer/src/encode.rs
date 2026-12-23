@@ -1510,10 +1510,18 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     let count = (columns * rows) as usize;
     let threads = options.threads().min(count);
     // The cores the tiles leave go to the rows of each tile (wavefront), not more: every row
-    // thread has its own encoder state. The fast engine has next to none, and threads to spare
-    // keep every core busy up to the last tile.
-    let fast = config.speed == SpeedPreset::Fastest || format == EncodeFormat::Lossless;
-    let spare = if fast && threads > 1 { 3 } else { 1 };
+    // thread has its own encoder state. The fast engine has next to none: without a limit on
+    // the threads, some to spare keep every core busy up to the last tile.
+    let fast = match format {
+        EncodeFormat::Lossless => true,
+        EncodeFormat::Ycbcr422 => false,
+        _ => config.speed == SpeedPreset::Fastest,
+    };
+    let spare = if fast && options.max_threads == 0 && threads > 1 {
+        3
+    } else {
+        1
+    };
     let config = &config.with_threads(spare * options.threads().div_ceil(threads.max(1)));
     let tile = |i: usize| {
         let origin = ((i as u32 % columns) * size.0, (i as u32 / columns) * size.1);
