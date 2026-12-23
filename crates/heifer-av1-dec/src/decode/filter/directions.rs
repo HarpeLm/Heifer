@@ -18,9 +18,9 @@ pub(super) struct Directions {
     by_2: [[[[u8; 2]; 8]; 8]; 4],
     by_8: [[[[u8; 2]; 4]; 8]; 8],
     rows: [[OfBlocks; 8]; 8],
-    /// The sums of 2 rows, and those of 2 columns.
-    row_pairs: [[OfBlocks; 8]; 4],
+    /// The sums of 2 columns, per row, and those of 2 rows, per column.
     column_pairs: [[OfBlocks; 4]; 8],
+    row_pairs: [[OfBlocks; 4]; 8],
 }
 
 impl Directions {
@@ -31,8 +31,6 @@ impl Directions {
         coeff_shift: u32,
         dirs: &mut [(usize, i32); 8],
     ) {
-        const DIAGONAL: [i32; 7] = [840, 420, 280, 210, 168, 140, 120];
-        const SLANTED: [i32; 3] = [420, 210, 140];
         for (to, block) in self.blocks.iter_mut().zip(blocks) {
             load(block, coeff_shift, to);
         }
@@ -41,27 +39,26 @@ impl Directions {
         }
         interleave_4(&self.by_2, &mut self.by_8);
         center(&self.by_8, &mut self.rows);
-        for (to, [a, b]) in self.row_pairs.iter_mut().zip(self.rows.as_chunks().0) {
-            add_rows(a, b, to);
+        for (y, to) in self.column_pairs.iter_mut().enumerate() {
+            add_pairs(|x| &self.rows[y][x], to);
         }
-        add_columns(&self.rows, &mut self.column_pairs);
+        for (x, to) in self.row_pairs.iter_mut().enumerate() {
+            add_pairs(|y| &self.rows[y][x], to);
+        }
 
         let mut costs = [[0; 8]; 8];
-        let mut sums = [[[0; 8]; 16]; 6];
-        let [down, up, down_1, up_3, down_7, up_5] = &mut sums;
-        diagonals(&self.rows, down, up);
-        diagonals(&self.column_pairs, down_1, up_3);
-        diagonals(&self.row_pairs, down_7, up_5);
-        cost(&down[..15], &DIAGONAL, &mut costs[0]);
-        cost(&down_1[..11], &SLANTED, &mut costs[1]);
-        cost(&up_3[..11], &SLANTED, &mut costs[3]);
-        cost(&up[..15], &DIAGONAL, &mut costs[4]);
-        cost(&up_5[..11], &SLANTED, &mut costs[5]);
-        cost(&down_7[..11], &SLANTED, &mut costs[7]);
-        let (mut across, mut along) = ([[0; 8]; 8], [[0; 8]; 8]);
-        straight(&self.column_pairs, &self.row_pairs, &mut across, &mut along);
-        cost(&across, &[], &mut costs[2]);
-        cost(&along, &[], &mut costs[6]);
+        diagonal(&self.rows, &mut costs[0]);
+        slanted(&self.column_pairs, &mut costs[1]);
+        straight(&self.column_pairs, &mut costs[2]);
+        straight(&self.row_pairs, &mut costs[6]);
+        slanted(&self.row_pairs, &mut costs[7]);
+        // The other way: the same diagonals from the last row up.
+        self.rows.reverse();
+        self.column_pairs.reverse();
+        self.row_pairs.reverse();
+        diagonal(&self.rows, &mut costs[4]);
+        slanted(&self.column_pairs, &mut costs[3]);
+        slanted(&self.row_pairs, &mut costs[5]);
 
         let (mut best, mut dir) = ([0; 8], [0; 8]);
         for (d, cost) in (0..).zip(&costs) {
@@ -116,90 +113,76 @@ fn center(from: &[[[[u8; 2]; 4]; 8]; 8], to: &mut [[OfBlocks; 8]; 8]) {
     }
 }
 
-#[inline(never)]
-fn add_rows(a: &[OfBlocks; 8], b: &[OfBlocks; 8], to: &mut [OfBlocks; 8]) {
-    for j in 0..8 {
+#[inline(always)]
+fn add_pairs<'a>(of: impl Fn(usize) -> &'a OfBlocks, to: &mut [OfBlocks; 4]) {
+    for (j, to) in to.iter_mut().enumerate() {
+        let (a, b) = (of(2 * j), of(2 * j + 1));
         for k in 0..8 {
-            to[j][k] = a[j][k] + b[j][k];
+            to[k] = a[k] + b[k];
         }
     }
 }
 
+/// The square of the sum of the samples `$i, $j` of block `$b`.
+macro_rules! square {
+    ($from:ident, $b:ident: $($i:literal $j:literal),*) => {{
+        let sum = i32::from(0 $(+ $from[$i][$j][$b])*);
+        sum * sum
+    }};
+}
+
+/// The cost of the direction whose lines have the samples `(i, j)` of a same `i + j`. This loop and
+/// those of the next functions have all their sums in one body: each value stays in a register,
+/// where a loop on the lines reads and writes them all for each row.
 #[inline(never)]
-fn add_columns(rows: &[[OfBlocks; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
-    for (to, row) in to.iter_mut().zip(rows) {
-        for (to, [a, b]) in to.iter_mut().zip(row.as_chunks().0) {
-            for k in 0..8 {
-                to[k] = a[k] + b[k];
-            }
-        }
+fn diagonal(v: &[[OfBlocks; 8]; 8], cost: &mut [i32; 8]) {
+    for b in 0..8 {
+        cost[b] = 840 * (square!(v, b: 0 0) + square!(v, b: 7 7))
+            + 420 * (square!(v, b: 0 1, 1 0) + square!(v, b: 6 7, 7 6))
+            + 280 * (square!(v, b: 0 2, 1 1, 2 0) + square!(v, b: 5 7, 6 6, 7 5))
+            + 210 * (square!(v, b: 0 3, 1 2, 2 1, 3 0) + square!(v, b: 4 7, 5 6, 6 5, 7 4))
+            + 168
+                * (square!(v, b: 0 4, 1 3, 2 2, 3 1, 4 0) + square!(v, b: 3 7, 4 6, 5 5, 6 4, 7 3))
+            + 140
+                * (square!(v, b: 0 5, 1 4, 2 3, 3 2, 4 1, 5 0)
+                    + square!(v, b: 2 7, 3 6, 4 5, 5 4, 6 3, 7 2))
+            + 120
+                * (square!(v, b: 0 6, 1 5, 2 4, 3 3, 4 2, 5 1, 6 0)
+                    + square!(v, b: 1 7, 2 6, 3 5, 4 4, 5 3, 6 2, 7 1))
+            + 105 * square!(v, b: 0 7, 1 6, 2 5, 3 4, 4 3, 5 2, 6 1, 7 0);
     }
 }
 
-/// The sums of each row, from those of 2 columns, and of each column, from those of 2 rows.
+/// [`diagonal`] on pairs of samples.
 #[inline(never)]
-fn straight(
-    column_pairs: &[[OfBlocks; 4]; 8],
-    row_pairs: &[[OfBlocks; 8]; 4],
-    rows: &mut [OfBlocks; 8],
-    columns: &mut [OfBlocks; 8],
-) {
-    for (to, [a, b, c, d]) in rows.iter_mut().zip(column_pairs) {
-        for k in 0..8 {
-            to[k] = a[k] + b[k] + c[k] + d[k];
-        }
-    }
-    let [a, b, c, d] = row_pairs;
-    for (j, to) in columns.iter_mut().enumerate() {
-        for k in 0..8 {
-            to[k] = a[j][k] + b[j][k] + c[j][k] + d[j][k];
-        }
+fn slanted(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
+    for b in 0..8 {
+        cost[b] = 420 * (square!(v, b: 0 0) + square!(v, b: 7 3))
+            + 210 * (square!(v, b: 0 1, 1 0) + square!(v, b: 6 3, 7 2))
+            + 140 * (square!(v, b: 0 2, 1 1, 2 0) + square!(v, b: 5 3, 6 2, 7 1))
+            + 105
+                * (square!(v, b: 0 3, 1 2, 2 1, 3 0)
+                    + square!(v, b: 1 3, 2 2, 3 1, 4 0)
+                    + square!(v, b: 2 3, 3 2, 4 1, 5 0)
+                    + square!(v, b: 3 3, 4 2, 5 1, 6 0)
+                    + square!(v, b: 4 3, 5 2, 6 1, 7 0));
     }
 }
 
-/// Sums `rows` along both diagonals: value `j` of row `i` goes to `down[i + j]` and to
-/// `up[H - 1 - i + j]`.
+/// The cost of the direction whose lines are the rows of `v`.
 #[inline(never)]
-fn diagonals<const W: usize, const H: usize>(
-    rows: &[[OfBlocks; W]; H],
-    down: &mut [OfBlocks; 16],
-    up: &mut [OfBlocks; 16],
-) {
-    let add = |sums: &mut [OfBlocks; 16], at: usize, row: &[OfBlocks; W]| {
-        let sums: &mut [OfBlocks; W] = sums[at & 7..].first_chunk_mut().expect("W sums");
-        for (sum, v) in sums.iter_mut().zip(row) {
-            for k in 0..8 {
-                sum[k] += v[k];
-            }
-        }
-    };
-    for (i, row) in rows.iter().enumerate() {
-        add(down, i, row);
-        add(up, H - 1 - i, row);
+fn straight(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
+    for b in 0..8 {
+        cost[b] = 105
+            * (square!(v, b: 0 0, 0 1, 0 2, 0 3)
+                + square!(v, b: 1 0, 1 1, 1 2, 1 3)
+                + square!(v, b: 2 0, 2 1, 2 2, 2 3)
+                + square!(v, b: 3 0, 3 1, 3 2, 3 3)
+                + square!(v, b: 4 0, 4 1, 4 2, 4 3)
+                + square!(v, b: 5 0, 5 1, 5 2, 5 3)
+                + square!(v, b: 6 0, 6 1, 6 2, 6 3)
+                + square!(v, b: 7 0, 7 1, 7 2, 7 3));
     }
-}
-
-/// The squares of `sums`, times `weights` from both ends and 105 between them.
-#[inline(never)]
-fn cost<const N: usize>(sums: &[OfBlocks], weights: &[i32; N], cost: &mut [i32; 8]) {
-    let square = |v: i16| i32::from(v) * i32::from(v);
-    let (first, sums) = sums.split_at(N);
-    let (sums, last) = sums.split_at(sums.len() - N);
-    let mut total = [0; 8];
-    for sum in sums {
-        for k in 0..8 {
-            total[k] += square(sum[k]);
-        }
-    }
-    for total in &mut total {
-        *total *= 105;
-    }
-    for ((a, b), weight) in first.iter().zip(last.iter().rev()).zip(weights) {
-        for k in 0..8 {
-            total[k] += (square(a[k]) + square(b[k])) * weight;
-        }
-    }
-    *cost = total;
 }
 
 /// Keeps `cost`, of direction `d`, where it is higher than `best`.
