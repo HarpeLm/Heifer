@@ -366,7 +366,8 @@ pub fn encode_picture16_with(
         check_planes(width, height, &planes, options.chroma_format, config.qp)?;
         return Ok(crate::fast::encode_lossless(width, height, planes, config));
     }
-    if config.speed == SpeedPreset::Fastest
+    if (config.speed == SpeedPreset::Fastest
+        || config.speed == SpeedPreset::Fast && crate::fast::SEARCHES_FAST)
         && !options.lossless
         && options.chroma_format != ChromaFormat::Chroma422
     {
