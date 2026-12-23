@@ -137,6 +137,8 @@ pub(super) struct Costs {
     /// Those of the coordinates of the last level: for luma or chroma, by the logarithm of the size
     /// less 2, for x or y.
     last: [[[[u32; 32]; 2]; 4]; 2],
+    /// The least that the significance of a level costs; only the last one does without.
+    significant: u32,
 }
 
 impl Costs {
@@ -169,10 +171,13 @@ impl Costs {
                 }
             }
         }
+        let contexts = &bins[ctx::SIG_COEFF_FLAG..ctx::SIG_COEFF_FLAG + 44];
+        let significant = contexts.iter().map(|b| b[1]).min().unwrap_or(0);
         Self {
             lambda: rates.1,
             bins,
             last,
+            significant,
         }
     }
 
@@ -205,6 +210,9 @@ impl Costs {
         };
         let none = self.bin(cbf, false);
         let mut squares = [0u32; 64];
+        // The least that each 4×4 block may cost: errors, and the sign and significance of levels.
+        let level = self.lambda + self.significant;
+        let mut floors = [0u32; 64];
         let mut busy = 0u64;
         let mut total = 0u32;
         for (i, block) in exact.iter().enumerate() {
@@ -213,7 +221,19 @@ impl Costs {
             let sum: u32 = block.iter().map(|&e| u32::from(e.min(1023)).pow(2)).sum();
             squares[i] = sum;
             total += sum;
+            // Each magnitude costs its square, or a level and at least the distance to the nearest.
+            floors[i] = block
+                .iter()
+                .map(|&e| {
+                    let away = u32::from((e.wrapping_add(32) & 63).abs_diff(32));
+                    (u32::from(e.min(1023)).pow(2)).min(away * away + level)
+                })
+                .sum();
             busy |= u64::from(most >= NOTHING) << i;
+        }
+        let mut to_come: u32 = floors[..exact.len()].iter().sum();
+        if to_come.saturating_sub(self.significant) + none.min(self.bin(cbf, true)) >= limit {
+            return None;
         }
         levels.fill([0; 16]);
         if busy == 0 {
@@ -236,10 +256,12 @@ impl Costs {
         let mut searching = true;
         for i in (last + 1..blocks.len()).rev() {
             after += squares[place(i)];
+            to_come -= floors[place(i)];
         }
         for i in (0..=last).rev() {
             let (xs, ys) = (usize::from(blocks[i].0), usize::from(blocks[i].1));
             let at = place(i);
+            to_come -= floors[at];
             let right = xs + 1 < width && coded >> (at + 1) & 1 != 0;
             let below = ys + 1 < width && coded >> (at + width) & 1 != 0;
             let flagged = i > 0;
@@ -369,12 +391,18 @@ impl Costs {
                 }
             }
             cost += block_cost;
-            // The last level is known: what follows only adds.
-            if let (false, Some((change, ..))) = (searching, best) {
-                let least = (i64::from(cost) + change + coded_flag).min(i64::from(total + none));
-                if least >= i64::from(limit) {
-                    return None;
-                }
+            // What follows only adds. The last level is one of those seen, or comes after errors.
+            let seen = best.map_or(i64::MAX, |(change, ..)| i64::from(cost) + change);
+            let later = if searching {
+                i64::from(after) - i64::from(self.significant)
+            } else {
+                i64::MAX
+            };
+            let coded_cost = seen
+                .min(later)
+                .saturating_add(coded_flag + i64::from(to_come));
+            if coded_cost.min(i64::from(total + none)) >= i64::from(limit) {
+                return None;
             }
         }
         let choice = best.map(|(change, i, n)| (i64::from(cost) + change + coded_flag, i, n));
@@ -783,7 +811,9 @@ impl Picture<'_> {
         let step = (1u32 << (quantizer.shift + FRACTION)) / quantizer.scale;
         let step = step >> (15 - u32::from(self.bit_depth) - u32::from(log2));
         // The best modes by their Hadamard cost.
-        let mut ranked = [(u32::MAX, 0u8); 8];
+        let mut ranked = [(u32::MAX, 0u8); FULL[1]];
+        let ranked = &mut ranked[..FULL[usize::from(self.thorough)]];
+        let near = |least: u32| u64::from(least) * u64::from(NEAR[usize::from(self.thorough)]) / 16;
         let mut seen = 0u64;
         let mut attempt = |mode: u8| {
             if mode > 34 || seen >> mode & 1 != 0 {
@@ -795,17 +825,25 @@ impl Picture<'_> {
                 Some(_) => 3,
                 None => 6,
             };
-            let cost = hadamard(&residual(mode), self.bit_depth) + bits * step * MODE_BIT / 64;
-            let place = ranked.partition_point(|r| r.0 <= cost);
-            if place < ranked.len() {
-                ranked[place..].rotate_right(1);
+            let bits = bits * step * MODE_BIT / 64;
+            // From this cost on, the mode is not compared below.
+            let last = ranked[ranked.len() - 1].0;
+            let enough = near(ranked[0].0).saturating_add(1).min(u64::from(last)) as u32;
+            let cost =
+                bits + hadamard(&residual(mode), self.bit_depth, enough.saturating_sub(bits));
+            if cost < enough {
+                let mut place = ranked.len() - 1;
+                while place > 0 && ranked[place - 1].0 > cost {
+                    ranked[place] = ranked[place - 1];
+                    place -= 1;
+                }
                 ranked[place] = (cost, mode);
             }
             ranked[0].1
         };
         let hint = s.hints[y % CTB / 4 * 8 + x % CTB / 4];
-        let angle = direction(&source);
         if only.is_none() {
+            let angle = direction(&source);
             for mode in [0, 1, hint, angle, 10, 26, likely[0], likely[1], likely[2]] {
                 attempt(mode);
             }
@@ -827,13 +865,14 @@ impl Picture<'_> {
         }
         let mut best = (limit, 0, false);
         let mut found = false;
-        let mut chosen = ([[0; N]; N], [[0i16; 16]; 64], [[0u16; 16]; 64]);
-        let (mut levels, mut exact) = ([[0; 16]; 64], [[0; 16]; 64]);
-        let blocks = N * N / 16;
-        let far =
-            (u64::from(ranked[0].0) * u64::from(NEAR[usize::from(self.thorough)]) / 16) as u32;
-        for &(cost, mode) in &ranked[..FULL[usize::from(self.thorough)]] {
-            if cost == u32::MAX || cost > far {
+        // Levels and magnitudes, as 4×4 blocks.
+        let mut chosen = ([[0; N]; N], [[0i16; N]; N], [[0u16; N]; N]);
+        let (mut levels, mut exact) = ([[0i16; N]; N], [[0u16; N]; N]);
+        let levels = levels.as_flattened_mut().as_chunks_mut::<16>().0;
+        let exact = exact.as_flattened_mut().as_chunks_mut::<16>().0;
+        let far = near(ranked[0].0);
+        for &(cost, mode) in &*ranked {
+            if cost == u32::MAX || u64::from(cost) > far {
                 break;
             }
             let r = residual(mode);
@@ -866,20 +905,19 @@ impl Picture<'_> {
                 } else {
                     self.transform::<N, H>(true, &wide)
                 };
-                let (out, fine) = (&mut levels[..blocks], &mut exact[..blocks]);
                 let mut header = header;
                 if N == 4 {
                     header += costs.bin(ctx::TRANSFORM_SKIP_FLAG_LUMA, skip);
                 }
                 let limit = best.0.saturating_sub(header);
-                let cost = costs.choose(&c, &quantizer, (0, scan), out, fine, limit);
+                let cost = costs.choose(&c, &quantizer, (0, scan), levels, exact, limit);
                 if let Some(cost) = cost {
                     let cost = cost + header;
                     found = true;
                     best = (cost, mode, skip);
                     chosen.0 = c;
-                    chosen.1[..blocks].copy_from_slice(&levels[..blocks]);
-                    chosen.2[..blocks].copy_from_slice(&exact[..blocks]);
+                    (chosen.1.as_flattened_mut()).copy_from_slice(levels.as_flattened());
+                    (chosen.2.as_flattened_mut()).copy_from_slice(exact.as_flattened());
                 }
             }
         }
@@ -887,13 +925,9 @@ impl Picture<'_> {
             return (u32::MAX, 0, false);
         }
         let (coefficients, levels, exact) = &mut chosen;
-        let levels = &mut levels[..blocks];
-        hide_signs(
-            coefficients,
-            scan_of(best.1, log2),
-            levels,
-            &exact[..blocks],
-        );
+        let levels = levels.as_flattened_mut().as_chunks_mut::<16>().0;
+        let exact = exact.as_flattened().as_chunks::<16>().0;
+        hide_signs(coefficients, scan_of(best.1, log2), levels, exact);
         // Black and white blocks: a level too many is clipped to the exact value, where one too few
         // leaves an error that the blocks around would copy.
         let v = i32::from(source[0][0]);
@@ -929,9 +963,9 @@ impl Picture<'_> {
     }
 }
 
-/// The Hadamard cost of a residual.
+/// The Hadamard cost of a residual, or a part of it that already reaches `limit`.
 #[inline(always)]
-fn hadamard<const N: usize>(r: &[[i16; N]; N], bit_depth: u8) -> u32 {
+pub(super) fn hadamard<const N: usize>(r: &[[i16; N]; N], bit_depth: u8, limit: u32) -> u32 {
     let deeper = bit_depth - 8;
     if N == 4 {
         return satd4(r);
@@ -946,6 +980,9 @@ fn hadamard<const N: usize>(r: &[[i16; N]; N], bit_depth: u8) -> u32 {
                 }
             }
             cost += satd8(&mut block, &mut buffer) << deeper;
+            if cost >= limit {
+                return cost;
+            }
         }
     }
     cost
@@ -961,19 +998,19 @@ fn satd4<const N: usize>(r: &[[i16; N]; N]) -> u32 {
             *m = i32::from(r);
         }
     }
-    for _ in 0..2 {
-        let [a, b, c, d] = m;
-        for i in 0..4 {
-            let (p, q, r, s) = (a[i] + b[i], a[i] - b[i], c[i] + d[i], c[i] - d[i]);
-            m[i] = [p + r, q + s, p - r, q - s];
-        }
+    let [a, b, c, d] = m;
+    for i in 0..4 {
+        let (p, q, r, s) = (a[i] + b[i], a[i] - b[i], c[i] + d[i], c[i] - d[i]);
+        m[i] = [p + r, q + s, p - r, q - s];
     }
-    (m.as_flattened()
-        .iter()
-        .map(|v| v.unsigned_abs())
-        .sum::<u32>()
-        + 2)
-        >> 2
+    // The last of the four steps and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
+    let [a, b, c, d] = m;
+    let mut sum = 0;
+    for i in 0..4 {
+        let (p, q, r, s) = (a[i] + b[i], a[i] - b[i], c[i] + d[i], c[i] - d[i]);
+        sum += p.unsigned_abs().max(r.unsigned_abs()) + q.unsigned_abs().max(s.unsigned_abs());
+    }
+    (sum + 1) >> 1
 }
 
 /// Bits of `coeff_abs_level_remaining`.
@@ -985,5 +1022,44 @@ fn remaining(value: u32, rice: u32) -> u32 {
     } else {
         let extra = (quotient - 2).ilog2();
         4 + 2 * extra + rice
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A limit only stops blocks that would reach it, whatever their size and levels.
+    #[test]
+    fn a_limit_keeps_the_costs_below_it() {
+        let rates = AllRates::new(true);
+        let mut seed = 7u32;
+        let mut random = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        for round in 0..4000 {
+            let models: [u8; 256] = std::array::from_fn(|_| random(124) as u8);
+            let costs = Costs::new(&rates.luma[round % WEIGHTS.len()], &models);
+            let log2_blocks = (round % 4) as u8;
+            let blocks = 1 << (2 * log2_blocks);
+            // From blocks with a level here and there to full ones.
+            let (often, high) = (1 + random(40), 40 + random(400));
+            let exact: Vec<[u16; 16]> = (0..blocks)
+                .map(|_| {
+                    std::array::from_fn(|_| {
+                        let high = if random(often) == 0 { high } else { 30 };
+                        random(high) as u16
+                    })
+                })
+                .collect();
+            let (mut all, mut some) = (vec![[0; 16]; blocks], vec![[0; 16]; blocks]);
+            let quantize = |levels: &mut Vec<[i16; 16]>, limit| {
+                costs.quantize(&exact, log2_blocks, true, ScanType::Diagonal, levels, limit)
+            };
+            let cost = quantize(&mut all, u32::MAX).expect("no limit");
+            assert_eq!(quantize(&mut some, cost + 1), Some(cost));
+            assert_eq!(some, all);
+        }
     }
 }
