@@ -20,7 +20,9 @@ pub mod track;
 pub mod writer;
 
 pub use boxes::{ContentLightLevel, MasteringDisplayColourVolume};
-pub use file::{HeifFile, Item, ItemId, hevc_annex_b, hevc_annex_b_into, is_image_item};
+pub use file::{
+    HeifFile, Item, ItemId, hevc_annex_b, hevc_annex_b_into, hevc_nal_units, is_image_item,
+};
 pub use header::{BoxHeader, BoxIter, FourCC, RawBox, read_box_header};
 pub use remux::{
     CleanAperture, MetadataAction, MetadataUpdate, RemuxError, TransformAction,
