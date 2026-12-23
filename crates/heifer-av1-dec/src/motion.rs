@@ -686,22 +686,22 @@ fn horizontal_by<S: Sample, const W: usize, const N: usize>(
     }
 }
 
-/// A filter along columns, `N` at a time: the sums of the half taps `taps`, rounded by `shift`,
-/// less `bias`.
+/// A filter along columns, `N` at a time: the sums of the half taps `taps` and of `round`, shifted by
+/// `shift`.
 #[inline(never)]
 fn vertical<S: Sample, A: Acc, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: [i8; T],
-    bias: i32,
+    round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
     // The shifts of 8-bit samples, after a horizontal filter and without.
     match (shift, size_of::<A>()) {
-        (10, 4) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, 0, 10, out),
-        (6, _) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, 0, 6, out),
-        (2, 2) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, 0, 2, out),
-        _ => vertical_by::<A, W, N, T>(rows, taps, bias, shift, out),
+        (10, 4) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 10, out),
+        (6, _) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 6, out),
+        (2, 2) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 2, out),
+        _ => vertical_by::<A, W, N, T>(rows, taps, round, shift, out),
     }
 }
 
@@ -709,15 +709,15 @@ fn vertical<S: Sample, A: Acc, const W: usize, const N: usize, const T: usize>(
 fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: [i8; T],
-    bias: i32,
+    round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    let round = (1 << (shift - 1)) - (bias << shift);
     for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
         let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-            let mut acc = [A::default(); N];
+            // As in `horizontal_by()`.
+            let mut acc = [A::new(round); N];
             for t in 0..T {
                 let v: &[i16; N] = &rows[t].as_chunks().0[k];
                 for i in 0..N {
@@ -725,7 +725,7 @@ fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
                 }
             }
             for i in 0..N {
-                out[i] = acc[i].shift(round, shift);
+                out[i] = acc[i].shift(0, shift);
             }
         }
     }
@@ -802,14 +802,14 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     // Half taps alone, in one direction, round as both would.
     let one_shift = d.round0 + shift1 - 7;
     let filter_v = |rows: &[[i16; W]], shift: u32, wide: bool, out: &mut [[i16; W]]| {
-        let bias = K::BIAS;
+        let round = (1 << (shift - 1)) - (K::BIAS << shift);
         match (long_v, wide) {
-            (8, true) => vertical::<S, i32, W, E, 8>(rows, half(taps_v), bias, shift, out),
-            (6, true) => vertical::<S, i32, W, E, 6>(rows, half(taps_v), bias, shift, out),
-            (_, true) => vertical::<S, i32, W, E, 4>(rows, half(taps_v), bias, shift, out),
-            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, half(taps_v), bias, shift, out),
-            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, half(taps_v), bias, shift, out),
-            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, half(taps_v), bias, shift, out),
+            (8, true) => vertical::<S, i32, W, E, 8>(rows, half(taps_v), round, shift, out),
+            (6, true) => vertical::<S, i32, W, E, 6>(rows, half(taps_v), round, shift, out),
+            (_, true) => vertical::<S, i32, W, E, 4>(rows, half(taps_v), round, shift, out),
+            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, half(taps_v), round, shift, out),
+            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, half(taps_v), round, shift, out),
+            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, half(taps_v), round, shift, out),
         }
     };
     let mut filter_h = |src: &[S], stride: usize, round: i32, shift: u32, out: &mut [[i16; W]]| {
