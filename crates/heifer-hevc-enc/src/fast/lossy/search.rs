@@ -81,14 +81,13 @@ impl Costs {
     /// Chooses the levels of a block from its magnitudes `exact` in 1/64 of a level, both as 4×4
     /// blocks in raster order: each one is rounded up, down or to zero, 4×4 blocks may be left
     /// out, and the last levels too. Returns the errors and bits, with those of the coded block
-    /// flag at context `cbf`, or `None` as soon as they are sure to reach `limit`.
+    /// flag, or `None` as soon as they are sure to reach `limit`.
     pub(super) fn quantize(
         &self,
         exact: &[[u16; 16]],
         log2_blocks: u8,
         luma: bool,
         scan: ScanType,
-        cbf: usize,
         levels: &mut [[i16; 16]],
         limit: u32,
     ) -> Option<u32> {
@@ -96,6 +95,11 @@ impl Costs {
         let blocks = scan_order(log2_blocks, scan);
         let raster = sub_raster(scan);
         let last_costs = &self.last[usize::from(!luma)][usize::from(log2_blocks) & 3];
+        let cbf = if luma {
+            ctx::CBF_LUMA + usize::from(log2_blocks > 0)
+        } else {
+            ctx::CBF_CHROMA
+        };
         let none = self.bin(cbf, false);
         let mut squares = [0u32; 64];
         let mut busy = 0u64;
@@ -322,11 +326,7 @@ impl Costs {
             return Some(rate_distortion(coefficients, quantizer)).filter(|&cost| cost < limit);
         }
         let log2 = N.ilog2() as u8;
-        let cbf = match c {
-            0 => ctx::CBF_LUMA + usize::from(N > 4),
-            _ => ctx::CBF_CHROMA,
-        };
-        let cost = self.quantize(exact, log2 - 2, c == 0, scan, cbf, levels, limit)?;
+        let cost = self.quantize(exact, log2 - 2, c == 0, scan, levels, limit)?;
         for (k, block) in levels.iter_mut().enumerate() {
             for (p, l) in block.iter_mut().enumerate() {
                 if negative(k, p) {
@@ -410,7 +410,7 @@ impl Picture<'_> {
             }
         }
         let whole = u32::from(most) + UP >= u32::from(log2);
-        let split = u32::from(least) <= u32::from(log2) + DOWN - 1;
+        let split = u32::from(least) < u32::from(log2) + DOWN;
         let first = units.len();
         let mut best = u32::MAX;
         let mut mode = 0;
