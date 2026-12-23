@@ -39,7 +39,7 @@ use crate::rdo::{
     RdoqScratch, hide_signs, last_ctx, last_level, last_prefix, rdoq, scan_positions, sig_ctx_table,
 };
 use crate::sao::{self, CtbSao};
-use crate::transform::{chroma_qp, forward_transform, quantize_levels, satd, satd8};
+use crate::transform::{chroma_qp, forward_transform, quantize_levels, satd};
 
 /// Wavefront parallel processing for pictures of more than one row of CTUs.
 const WPP: bool = true;
@@ -3515,12 +3515,6 @@ impl<'a> Encoder<'a> {
     ) -> Vec<u8> {
         let n = 1usize << log2_size;
         let mut costs: Vec<(f64, u8)> = Vec::with_capacity(20);
-        // Slow measures the differences more closely.
-        let difference = if n > 4 && self.speed == SpeedPreset::Slow {
-            satd8
-        } else {
-            satd
-        };
         let eval = |enc: &mut Self, costs: &mut Vec<(f64, u8)>, mode: u8| {
             if costs.iter().any(|&(_, m)| m == mode) {
                 return;
@@ -3532,14 +3526,11 @@ impl<'a> Encoder<'a> {
                 None => 6.0,
             };
             costs.push((
-                difference(&enc.diff[..n * n], n) as f64 + enc.sqrt_lambda * bits,
+                satd(&enc.diff[..n * n], n) as f64 + enc.sqrt_lambda * bits,
                 mode,
             ));
         };
-        // Slow tries every mode, the others the ones around the best of a first few.
-        const COARSE: [u8; 11] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34];
-        let slow = self.speed == SpeedPreset::Slow;
-        for mode in (0..35).filter(|m| slow || COARSE.contains(m)).chain(mpm) {
+        for &mode in [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34].iter().chain(&mpm) {
             eval(self, &mut costs, mode);
         }
         let best_angle = costs
@@ -3562,7 +3553,7 @@ impl<'a> Encoder<'a> {
         // Only modes whose estimate is close to the best one are worth coding for real. Slow
         // keeps a wider margin: Medium is 11% faster for about 0.4% larger photos.
         let factor = if self.speed == SpeedPreset::Slow {
-            1.5
+            1.25
         } else {
             1.12
         };
@@ -4224,7 +4215,7 @@ impl<'a> Encoder<'a> {
         let mode_count = match self.speed {
             SpeedPreset::Fast | SpeedPreset::Fastest => 1,
             SpeedPreset::Medium => 4,
-            SpeedPreset::Slow => 12,
+            SpeedPreset::Slow => 6,
         };
         let modes = match self.mode_cache.take() {
             Some((key, modes)) if key == (x0, y0, log2_size) => modes,
