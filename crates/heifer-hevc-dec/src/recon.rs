@@ -1197,10 +1197,10 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 }
 
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
-/// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to scalar
+/// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
 fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
-    _m: &[[i32; N]; N],
+    m: &[[i32; N]; N],
     d: &[i32],
     g: &mut [i32],
     rows: usize,
@@ -1244,7 +1244,22 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         }
         return;
     }
-    if N == 4 || cols < 3 {
+    if FLAT_ROW && cols == 2 {
+        // Every row is a sum of the first two basis rows, common in coarse pictures.
+        let mut col = [[0i32; N]; 2];
+        for (j, row) in b.chunks_exact(N).take(rows).enumerate() {
+            (col[0][j], col[1][j]) = (row[0], row[1]);
+        }
+        let [even, odd] =
+            col.map(|c| idct_1d::<N>(&c, rows).map(|v| ((v + 64) >> 7).clamp(-32768, 32767)));
+        for ((o, even), odd) in out.as_chunks_mut::<N>().0.iter_mut().zip(even).zip(odd) {
+            for x in 0..N {
+                o[x] = (64 * even + odd * m[1][x] + rnd) >> bd_shift;
+            }
+        }
+        return;
+    }
+    if N == 4 {
         inverse_2d_scalar::<N, FLAT_ROW>(b, g, rows, cols, bd_shift, out);
         return;
     }
