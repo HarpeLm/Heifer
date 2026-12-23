@@ -282,6 +282,9 @@ pub(crate) fn rdoq(
     let ctx_bits = |i: usize, bin: bool| bits(table, &contexts[i], bin);
     let mut coded_sb: u64 = 0;
     let mut greater1_ctx_state: u8 = 1;
+    // The errors of dropping everything from each position on.
+    let mut dropped = 0.0f32;
+    zero_after[last_start + 1] = 0.0;
     // Cost of the coded sub-block flag of each sub-block, where there is one.
     let mut sb_flag = [0.0f32; 64];
 
@@ -294,10 +297,12 @@ pub(crate) fn rdoq(
         let sb_base = sb * 16;
         // Nothing rounds above 0 in most sub-blocks: they are dropped.
         if sb > 0 && (busy >> sb) & 1 == 0 {
-            for g in sb_base..sb_base + 16 {
+            for g in (sb_base..sb_base + 16).rev() {
                 let e = magnitudes[g];
                 chosen[g] = 0;
                 cost_level[g] = e * e;
+                dropped += e * e;
+                zero_after[g] = dropped;
             }
             let inc = usize::from(prev_csbf != 0) + if luma { 0 } else { 2 };
             sb_flag[sb] = lambda * ctx_bits(ctx::CODED_SUB_BLOCK_FLAG + inc, false);
@@ -441,7 +446,10 @@ pub(crate) fn rdoq(
             }
         }
         for g in (sb_base..=sb_base + top).rev() {
-            zero_cost += magnitudes[g] * magnitudes[g];
+            let error = magnitudes[g] * magnitudes[g];
+            dropped += error;
+            zero_after[g] = dropped;
+            zero_cost += error;
             coded_cost += cost_level[g];
         }
         // Dropping the whole sub-block (not possible for the first and last ones).
@@ -513,20 +521,12 @@ pub(crate) fn rdoq(
     // chosen costs before it, its own cost without sig flag, the dropped errors after it.
     let mut best = (f32::MAX, 0);
     let mut before = 0.0f32;
-    let total_zero_after = {
-        zero_after[last_start + 1] = 0.0;
-        for g in (0..=last_start).rev() {
-            let e = magnitudes[g];
-            zero_after[g] = zero_after[g + 1] + e * e;
-        }
-        &*zero_after
-    };
     for g in 0..=last_start {
         // Without a branch, which no one can predict.
         let (_, x, y) = positions[g];
         let (a, b) = if vertical { (y, x) } else { (x, y) };
         let cost = before + cost_level[g] - cost_sig1[g]
-            + total_zero_after[g + 1]
+            + zero_after[g + 1]
             + lambda * (first_axis[usize::from(a & 31)] + second_axis[usize::from(b & 31)]);
         if (chosen[g] > 0) & (cost < best.0) {
             best = (cost, g);
@@ -546,7 +546,7 @@ pub(crate) fn rdoq(
     } else {
         ctx::CBF_CHROMA
     };
-    if total_zero_after[0] + lambda * ctx_bits(cbf, false) <= cost + lambda * ctx_bits(cbf, true) {
+    if zero_after[0] + lambda * ctx_bits(cbf, false) <= cost + lambda * ctx_bits(cbf, true) {
         return None;
     }
     for (&(i, _, _), &level) in positions.iter().zip(chosen.iter()).take(last + 1) {
