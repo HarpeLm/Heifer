@@ -1503,7 +1503,7 @@ impl TNode {
 }
 
 /// The reference samples of the block of a component at (x, y), of size n.
-type BlockReferences = ((u32, u32, usize), IntraReferences);
+type BlockReferences = (Option<(u32, u32, usize)>, IntraReferences);
 
 /// Sample, depth and mode buffers of a [`Snapshot`].
 type SnapshotBuffers = ([Vec<u16>; 3], Vec<u8>, Vec<u8>, Vec<u8>);
@@ -1829,7 +1829,7 @@ struct Encoder<'a> {
     pred: Vec<i32>,
     /// The last reference samples gathered for each component, with the position and size of
     /// their block: several modes of a block are predicted from them.
-    refs: [Option<BlockReferences>; 3],
+    refs: [Option<Box<BlockReferences>>; 3],
     /// The source samples of the last block predicted in each component, with its position and
     /// size.
     sources: [((u32, u32, usize), Vec<i32>); 3],
@@ -3396,12 +3396,14 @@ impl<'a> Encoder<'a> {
     /// and puts the difference between the source and the prediction in `self.diff`.
     fn predict(&mut self, c: usize, x: u32, y: u32, log2_size: u8, mode: u8) {
         let n = 1usize << log2_size;
-        if self.refs[c].as_ref().is_none_or(|r| r.0 != (x, y, n)) {
-            self.refs[c] = Some(((x, y, n), self.recon.intra_references(c, x, y, n)));
+        let recon = &self.recon;
+        let (block, refs) = &mut **self.refs[c]
+            .get_or_insert_with(|| Box::new((None, recon.intra_references(c, x, y, n))));
+        if *block != Some((x, y, n)) {
+            *block = Some((x, y, n));
+            recon.update_references(refs, c, x, y, n);
         }
-        if let Some((_, refs)) = &self.refs[c] {
-            self.recon.predict_from(refs, mode, &mut self.pred[..n * n]);
-        }
+        recon.predict_from(refs, mode, &mut self.pred[..n * n]);
         self.diff_from_prediction(c, x, y, n);
     }
 
@@ -3411,12 +3413,15 @@ impl<'a> Encoder<'a> {
         let (csx, csy) = (self.csx as u32, self.csy as u32);
         for (c, slot) in self.refs.iter_mut().enumerate() {
             let (sx, sy) = if c == 0 { (1, 1) } else { (csx, csy) };
-            let around = |&((bx, by, n), _): &BlockReferences| {
+            let Some((block, _)) = slot.as_deref_mut() else {
+                continue;
+            };
+            let around = |(bx, by, n): (u32, u32, usize)| {
                 let (bx, by, n) = (bx * sx, by * sy, n as u32);
                 bx <= x && by <= y && x + w <= bx + n * sx && y + h <= by + n * sy
             };
-            if !slot.as_ref().is_some_and(around) {
-                *slot = None;
+            if !block.is_some_and(around) {
+                *block = None;
             }
         }
     }
