@@ -3,6 +3,7 @@
 use crate::hevc::{DecodedFrameView, Frame, Frame8};
 use crate::{Error, Options, check_size};
 use heifer_av1_dec::{CodedFrame, ObuType, SamplePlanes, SequenceHeader};
+use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 use std::collections::VecDeque;
 
@@ -46,7 +47,14 @@ pub(crate) fn decode_frame(
         .av1_config(id)?
         .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"av1C")))?;
     let data = file.item_data(id)?;
-    let frames = heifer_av1_dec::frames(&data, &config.config_obus)?;
+    // `a1op`: which version of a layered image to show.
+    let operating_point = file.item_properties(id)?.find_map(|p| match p {
+        Property::Unknown(FourCC([b'a', b'1', b'o', b'p']), data) => data.first().copied(),
+        _ => None,
+    });
+    let frames = heifer_av1_dec::FrameParser::from_config(&config.config_obus)?
+        .with_operating_point(usize::from(operating_point.unwrap_or(0)))
+        .parse(&data)?;
     // One temporal unit holds at most a frame per layer (4 spatial × 8 temporal); each frame
     // costs a full decode, hidden ones included.
     if frames.len() > 32 {
