@@ -1536,17 +1536,29 @@ impl<'a> Reconstructor<'a, Frame> {
     /// [`predict_block`](Self::predict_block)), to predict it with several modes at once with
     /// [`predict_from`](Self::predict_from).
     pub fn intra_references(&self, c: usize, x0: u32, y0: u32, n: usize) -> IntraReferences {
-        let mut samples = [0i32; 4 * 32 + 1];
-        self.reference_samples_into(c, x0, y0, n, &mut samples);
-        let mut smoothed = [0i32; 4 * 32 + 1];
-        if n != 4 && self.smooths_references(c) {
-            self.smooth_references(c, n, &samples, &mut smoothed);
-        }
-        IntraReferences {
-            samples,
-            smoothed,
+        let mut refs = IntraReferences {
+            samples: [0; 4 * 32 + 1],
+            smoothed: [0; 4 * 32 + 1],
             c,
             n,
+        };
+        self.update_references(&mut refs, c, x0, y0, n);
+        refs
+    }
+
+    /// Like [`intra_references`](Self::intra_references), into `refs`: spares its copies.
+    pub fn update_references(
+        &self,
+        refs: &mut IntraReferences,
+        c: usize,
+        x0: u32,
+        y0: u32,
+        n: usize,
+    ) {
+        (refs.c, refs.n) = (c, n);
+        self.reference_samples_into(c, x0, y0, n, &mut refs.samples);
+        if n != 4 && self.smooths_references(c) {
+            self.smooth_references(c, n, &refs.samples, &mut refs.smoothed);
         }
     }
 
