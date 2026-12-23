@@ -84,7 +84,7 @@ impl<'a> SymbolDecoder<'a> {
     /// large functions slower.
     #[inline(never)]
     fn symbol_of_many<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
-        self.symbol(cdf)
+        self.symbol_likely_first(cdf)
     }
 
     /// `read_symbol()` with a CDF of a known size.
