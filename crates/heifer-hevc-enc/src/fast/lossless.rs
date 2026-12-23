@@ -17,6 +17,8 @@
 //! heifer up to 1.9 does not smooth its edges with implicit RDPCM. The slow presets also try the
 //! picture without RDPCM, with every mode in every block.
 
+use std::sync::LazyLock;
+
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
 use super::*;
@@ -42,6 +44,11 @@ struct Search {
     full: usize,
 }
 
+const FASTEST: Search = Search {
+    skip: true,
+    modes: [1, 1],
+    full: 1,
+};
 const FAST: Search = Search {
     skip: true,
     modes: [4, 12],
@@ -71,12 +78,21 @@ const BIT: u32 = 16;
 pub(crate) fn encode_lossless(
     width: u32,
     height: u32,
-    planes: Planes16<'_>,
+    rows: &Rows16<'_>,
+    mono: bool,
     config: &EncoderConfig,
 ) -> EncodedPicture {
-    let encode = |search, rdpcm| encode_with(width, height, planes, config, search, rdpcm);
+    let source = Source {
+        rows,
+        width: width as usize,
+        height: height as usize,
+        half: 0,
+        mono,
+    };
+    let encode = |search, rdpcm| encode_with(&source, config, search, rdpcm);
     match config.speed {
-        SpeedPreset::Fast | SpeedPreset::Fastest => encode(&FAST, true),
+        SpeedPreset::Fastest => encode(&FASTEST, true),
+        SpeedPreset::Fast => encode(&FAST, true),
         SpeedPreset::Medium => encode(&MEDIUM, true),
         _ => {
             // Costs are estimates: the search of Medium wins at times. Drawings may do better with
@@ -94,23 +110,22 @@ pub(crate) fn encode_lossless(
 }
 
 fn encode_with(
-    width: u32,
-    height: u32,
-    planes: Planes16<'_>,
+    source: &Source<'_>,
     config: &EncoderConfig,
     search: &'static Search,
     rdpcm: bool,
 ) -> EncodedPicture {
-    let mono = planes.chroma.is_none();
-    let (w, h) = (width as usize, height as usize);
-    let rows = h.div_ceil(CTB);
+    let (width, height) = (source.width as u32, source.height as u32);
+    let (mono, bit_depth) = (source.mono, source.rows.bit_depth);
+    let components = if mono { 1 } else { 3 };
+    let rows = source.height.div_ceil(CTB);
     let params = StreamParams {
         width: width.next_multiple_of(CTB as u32),
         height: height.next_multiple_of(CTB as u32),
         output_width: width,
         output_height: height,
         chroma_format: if mono { 0 } else { 3 },
-        bit_depth: planes.bit_depth,
+        bit_depth,
         qp: i32::from(config.qp),
         full_range: config.full_range,
         colour: config.colour,
@@ -131,16 +146,12 @@ fn encode_with(
         transform_skip: false,
         qp_delta_depth: 0,
     };
-    let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
-    if let Some((cb, cr)) = planes.chroma {
-        src.extend([Plane::padded(cb, w, h, CTB), Plane::padded(cr, w, h, CTB)]);
-    }
     let picture = Picture {
-        width: src[0].width,
+        width: params.width as usize,
         height: rows * CTB,
-        src,
-        bit_depth: planes.bit_depth,
-        costs: level_costs(),
+        src: &[],
+        bit_depth,
+        costs: &LEVEL_COSTS,
         initial: Contexts::new(params.qp),
         rdpcm,
         search,
@@ -151,21 +162,31 @@ fn encode_with(
         (picture.width, rows),
         config.threads,
         Scratch::new,
-        |y| {
+        |y, scratch| {
+            let src = scratch.band.load(source, y, components);
+            let picture = Picture { src, ..picture };
             Decided::new(picture.width, y * CTB, |x, modes, units| {
                 picture.decide(x, y * CTB, modes, units);
             })
         },
         |y, decided, depths, scratch| {
-            picture.code_row(y, decided, depths, (&starts[y], &starts[y + 1]), scratch)
+            let Scratch {
+                levels,
+                bytes,
+                band,
+            } = scratch;
+            let src = band.load(source, y, components);
+            let picture = Picture { src, ..picture };
+            let contexts = (&starts[y], &starts[y + 1]);
+            picture.code_row(y, decided, depths, contexts, (levels, bytes))
         },
     );
-    encoded(&params, &substreams)
+    encoded(&params, substreams)
 }
 
 /// Estimated cost of a 4×4 block of residuals by the sum of their magnitudes: that of a geometric
 /// distribution of this mean.
-fn level_costs() -> Vec<u16> {
+static LEVEL_COSTS: LazyLock<Vec<u16>> = LazyLock::new(|| {
     (0..4096)
         .map(|sum| {
             let mean = f64::from(sum) / 16.0;
@@ -177,14 +198,16 @@ fn level_costs() -> Vec<u16> {
             ((16.5 * bits + 1.0) * f64::from(BIT)) as u16
         })
         .collect()
-}
+});
 
+#[derive(Clone, Copy)]
 struct Picture<'a> {
     width: usize,
     height: usize,
-    src: Vec<Plane<'a>>,
+    /// The planes of the row at hand.
+    src: &'a [Plane],
     bit_depth: u8,
-    costs: Vec<u16>,
+    costs: &'static [u16],
     initial: Contexts,
     search: &'static Search,
     /// Whether the picture uses implicit RDPCM.
@@ -195,6 +218,7 @@ struct Picture<'a> {
 struct Scratch {
     levels: Box<[Levels; 3]>,
     bytes: Vec<u8>,
+    band: Band,
 }
 
 impl Scratch {
@@ -202,6 +226,7 @@ impl Scratch {
         Self {
             levels: Box::new([[[0; 16]; 64]; 3]),
             bytes: Vec::new(),
+            band: Band::default(),
         }
     }
 }
@@ -214,14 +239,12 @@ impl Picture<'_> {
         decided: &Decided,
         depths: &Depths,
         (start, next): (&OnceLock<Contexts>, &OnceLock<Contexts>),
-        scratch: &mut Scratch,
+        (levels, bytes): (&mut Box<[Levels; 3]>, &mut Vec<u8>),
     ) -> Vec<u8> {
         let _release = Release(next, || self.initial);
         let y0 = row * CTB;
-        let Decided {
-            modes, units, ends, ..
-        } = decided;
-        let Scratch { levels, bytes } = scratch;
+        let units = &decided.take_units();
+        let Decided { modes, ends, .. } = decided;
         let mut coder = Coder::new(*start.wait(), std::mem::take(bytes));
         let ctbs = ends.len();
         let mut from = 0;
@@ -264,6 +287,7 @@ impl Picture<'_> {
             y,
             log2: LOG2_CTB,
             four: false,
+            split: false,
             blocks: [choice; 4],
             skips: [false; 4],
         });
@@ -311,7 +335,7 @@ impl Picture<'_> {
     fn source<const N: usize>(&self, c: usize, x: usize, y: usize, out: &mut [[[i16; N]; N]; 2]) {
         let p = &self.src[c];
         for j in 0..N {
-            let row = &p.samples[(y + j) * p.width + x..][..N];
+            let row = &p.samples[p.at(x, y + j)..][..N];
             for i in 0..N {
                 out[0][j][i] = row[i] as i16;
                 out[1][i][j] = row[i] as i16;
@@ -349,6 +373,7 @@ impl Picture<'_> {
             y,
             log2,
             four: false,
+            split: false,
             blocks: [choice; 4],
             skips: [false; 4],
         };
@@ -367,6 +392,7 @@ impl Picture<'_> {
                 }
                 units.push(Unit {
                     four: true,
+                    split: false,
                     blocks,
                     ..unit
                 });
@@ -511,21 +537,14 @@ impl Picture<'_> {
     fn refs(&self, c: usize, x: usize, y: usize, n: usize, refs: &mut Refs) {
         let p = &self.src[c];
         let around = Around::new(x, y, n, self.width);
-        refs.read(
-            &p.samples,
-            p.width,
-            y * p.width + x,
-            n,
-            around,
-            self.bit_depth,
-        );
+        refs.read(&p.samples, p.width, p.at(x, y), n, around, self.bit_depth);
     }
 
     /// Whether the horizontal or vertical mode leaves no residual in a 32×32 block, as in the flat
     /// areas of screenshots.
     fn is_exact(&self, x: usize, y: usize, mode: u8) -> bool {
         self.src.iter().all(|p| {
-            let at = y * p.width + x;
+            let at = p.at(x, y);
             if mode == HORIZONTAL {
                 // Each row repeats the sample to its left.
                 x > 0
@@ -624,7 +643,7 @@ impl Picture<'_> {
     fn steps(&self, c: usize, x: usize, y: usize, mode: u8) -> [[[i16; CTB]; CTB]; 2] {
         let p = &self.src[c];
         let s = &p.samples[..];
-        let at = y * p.width + x;
+        let at = p.at(x, y);
         let mut steps = [[0i16; CTB]; CTB];
         let mut halves = [[0i16; CTB]; CTB];
         let first = 1 << (self.bit_depth - 1);
@@ -776,7 +795,7 @@ impl Picture<'_> {
             let p = &self.src[c];
             let mut residual = [[0i16; N]; N];
             for (j, out) in residual.iter_mut().enumerate() {
-                let row = &p.samples[(y + j) * p.width + x..][..N];
+                let row = &p.samples[p.at(x, y + j)..][..N];
                 for (i, (o, &s)) in out.iter_mut().zip(row).enumerate() {
                     let predicted = if transposed { pred[i][j] } else { pred[j][i] };
                     *o = s as i16 - predicted as i16;
