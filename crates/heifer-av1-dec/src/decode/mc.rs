@@ -131,13 +131,68 @@ pub(super) struct Overlap {
     pub reference: Reference,
 }
 
-/// An inter prediction that needs no other sample of its frame.
+/// A change of an inter frame that needs the samples of its block alone.
 pub(super) enum Move {
     Block(Inter),
     Overlap(Overlap),
+    /// The coefficients come from the same [`paint::Moves`].
+    Residual(Residual),
 }
 
 pub(super) type Refs = [Option<Arc<RefFrame>>; 8];
+
+impl Reference {
+    /// How many rows of luma of `rf` the prediction of a block needs, from the top.
+    fn rows(
+        &self,
+        rf: &RefFrame,
+        (sx, sy): (usize, usize),
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> u32 {
+        // The last row of the filters.
+        let last = match self.motion {
+            Motion::Translate([_, y, 1024, 1024], _) => i64::from(y >> 10) + h as i64 + 3,
+            // The whole frame is put together.
+            Motion::Translate(..) => i64::from(rf.frame_height),
+            // The furthest of the blocks of 8x8, whose centers the warp moves, is in a corner.
+            Motion::Warp(p, _) => [(0, 0), (w - 8, 0), (0, h - 8), (w - 8, h - 8)]
+                .map(|(x8, y8)| {
+                    let (x, y) = (((x + x8 + 4) << sx) as i64, ((y + y8 + 4) << sy) as i64);
+                    let y4 = i64::from(p[4]) * x + i64::from(p[5]) * y + i64::from(p[1]);
+                    (y4 >> sy >> 16) + 8
+                })
+                .into_iter()
+                .fold(0, i64::max),
+        };
+        ((last + 1) << sy).clamp(1, i64::from(rf.frame_height)) as u32
+    }
+}
+
+impl paint::Row {
+    /// Notes the rows of the reference frames that the prediction of a block needs.
+    fn needs(
+        &mut self,
+        refs: &Refs,
+        blend: &Blend,
+        sub: (usize, usize),
+        at: (usize, usize),
+        size: (usize, usize),
+    ) {
+        let (first, second) = match blend {
+            Blend::Single(r) | Blend::InterIntra(r, _) | Blend::InterIntraWedge(r, _) => (r, None),
+            Blend::Average([a, b]) | Blend::Distance([a, b], _) | Blend::Masked([a, b], _) => {
+                (a, Some(b))
+            }
+        };
+        for r in [Some(first), second].into_iter().flatten() {
+            let frame = usize::from(r.frame);
+            if let Some(rf) = &refs[frame] {
+                self.needs[frame] = self.needs[frame].max(r.rows(rf, sub, at, size));
+            }
+        }
+    }
+}
 
 /// Makes the inter predictions, with memory reused from block to block.
 pub(super) struct Mover<S> {
@@ -173,18 +228,17 @@ impl Area {
         scratch: &mut motion::Scratch<S>,
         wide: &mut [Vec<i32>; 2],
     ) {
-        let rf = refs[usize::from(reference.frame)].as_deref();
-        let Some((rf, planes)) = rf.and_then(|rf| Some((rf, S::planes(&rf.picture.planes)?)))
-        else {
-            // `FrameState::reference()` found it, and all frames of a sequence have one depth.
+        // `FrameState::reference()` found it.
+        let Some(rf) = refs[usize::from(reference.frame)].as_deref() else {
             return;
         };
         let (sx, sy) = self.sub;
-        let stride = (rf.upscaled_width as usize + sx) >> sx;
         let src = RefPlane {
-            data: &planes[self.plane],
-            stride,
-            last_x: stride as i32 - 1,
+            bands: &rf.bands,
+            band_log2: rf.band_log2 - if rf.band_log2 == WHOLE { 0 } else { sy as u32 },
+            plane: self.plane,
+            stride: (rf.stride + sx) >> sx,
+            last_x: ((rf.upscaled_width as usize + sx) >> sx) as i32 - 1,
             last_y: ((rf.frame_height as usize + sy) >> sy) as i32 - 1,
         };
         let (d, (w, h)) = (self.depth, self.size);
@@ -208,9 +262,12 @@ impl Area {
             }
             Motion::Translate([x, y, step_x, step_y], filters) => {
                 let [tmp, pred] = wide;
+                let Some(planes) = rf.whole().and_then(S::planes) else {
+                    return;
+                };
                 predict::block_inter_into(
-                    src.data,
-                    src.stride,
+                    &planes[self.plane],
+                    src.last_x as usize + 1,
                     src.last_x,
                     src.last_y,
                     x,
@@ -252,30 +309,6 @@ impl<S: Sample> Mover<S> {
             mask_w: 0,
             chroma_mask: Vec::new(),
             wide: Default::default(),
-        }
-    }
-
-    /// Makes `moves` in the `bands` of the planes, whose first columns are `x0`.
-    pub fn moves(
-        &mut self,
-        bands: &mut [filter::Band<'_, S>],
-        x0: &[usize],
-        refs: &Refs,
-        moves: &[Move],
-    ) {
-        for op in moves {
-            let (plane, x, y) = match op {
-                Move::Block(op) => (op.plane, op.x, op.y),
-                Move::Overlap(op) => (op.plane, op.x, op.y),
-            };
-            let plane = usize::from(plane);
-            let band = &mut bands[plane];
-            let start = (y - band.first) * band.stride + x - x0[plane];
-            let out = (&mut band.data[start..], band.stride);
-            match op {
-                Move::Block(op) => self.block(out, refs, op),
-                Move::Overlap(op) => self.overlap(out, refs, op),
-            }
         }
     }
 
@@ -501,6 +534,10 @@ impl<S: Sample> FrameState<'_, S> {
 
     /// `xScale` and `yScale` of a reference frame.
     fn ref_scale(&self, rf: &RefFrame) -> (i64, i64) {
+        // Almost always, and without divisions.
+        if (rf.upscaled_width, rf.frame_height) == (self.fh.frame_width, self.fh.frame_height) {
+            return (1 << 14, 1 << 14);
+        }
         let (fw, fh) = (
             i64::from(self.fh.frame_width),
             i64::from(self.fh.frame_height),
@@ -515,6 +552,16 @@ impl<S: Sample> FrameState<'_, S> {
     pub(super) fn is_scaled(&self, r: i8) -> bool {
         self.reference(r)
             .is_ok_and(|rf| self.ref_scale(rf) != (1 << 14, 1 << 14))
+    }
+
+    /// The global motion of the blocks from each reference frame, where it is a warp, with its
+    /// setup shear process.
+    pub(super) fn global_warps(&self) -> [Option<([i32; 6], [i32; 4])>; 8] {
+        std::array::from_fn(|r| {
+            let gm = self.fh.gm_params[r];
+            let warps = self.fh.gm_types[r] > TRANSLATION && !self.is_scaled(r as i8);
+            warps.then(|| Some((gm, setup_shear(&gm)?))).flatten()
+        })
     }
 
     /// The motion vector scaling process (§7.11.3.3): `[startX, startY, stepX, stepY]`.
@@ -568,7 +615,7 @@ impl<S: Sample> FrameState<'_, S> {
     }
 }
 
-impl<S: Sample> TileDecoder<'_, '_, S> {
+impl<S: Sample> TileDecoder<'_, S> {
     /// `compute_prediction()` of an inter block (of an inter frame).
     pub(super) fn predict_inter_block(&mut self) -> Result<(), Error> {
         let (row, col, size) = (self.b.row, self.b.col, self.b.size);
@@ -617,7 +664,7 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                     bit_depth: self.f.bit_depth,
                 };
                 if let Some(queue) = &mut self.queue {
-                    queue.batch.ops.push(Op::Intra(plane as u8, intra));
+                    queue.row.batch.ops.push(Op::Intra(plane as u8, intra));
                 } else {
                     let out = &mut self.f.planes[plane];
                     predict::predict_intra(out, &intra, &mut self.paint.intra);
@@ -682,9 +729,8 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
                 None
             } else if self.b.motion_mode == LOCALWARP && self.b.local_warp.is_some() {
                 self.b.local_warp
-            } else if global && fh.gm_types[rf as usize] > TRANSLATION && !self.f.is_scaled(rf) {
-                let gm = fh.gm_params[rf as usize];
-                setup_shear(&gm).map(|shear| (gm, shear))
+            } else if global {
+                self.global_warps[rf as usize]
             } else {
                 None
             };
@@ -727,10 +773,13 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             blend,
         };
         if let Some(queue) = &mut self.queue {
+            queue
+                .row
+                .needs(&self.f.refs, &op.blend, self.f.sub(plane), (x, y), (w, h));
             if self.b.ref_frame[1] == INTRA_FRAME {
-                queue.batch.ops.push(Op::InterIntra(op));
+                queue.row.batch.ops.push(Op::InterIntra(op));
             } else {
-                queue.moves.push(Move::Block(op));
+                queue.row.moves.ops.push(Move::Block(op));
             }
         } else {
             let out = corner(&mut self.f.planes[plane], x, y);
@@ -889,7 +938,11 @@ impl<S: Sample> TileDecoder<'_, '_, S> {
             reference: self.f.translation(plane, x, y, cand, 0)?,
         };
         if let Some(queue) = &mut self.queue {
-            queue.moves.push(Move::Overlap(op));
+            let blend = Blend::Single(op.reference);
+            queue
+                .row
+                .needs(&self.f.refs, &blend, (sx, sy), (x, y), (w, h));
+            queue.row.moves.ops.push(Move::Overlap(op));
         } else {
             let out = corner(&mut self.f.planes[plane], x, y);
             self.paint.inter.overlap(out, &self.f.refs, &op);
