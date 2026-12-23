@@ -2051,7 +2051,7 @@ struct TileDecoder<'h, S: Sample = u16> {
     paint: Painter<S>,
     /// Where the changes to the samples go, if another thread makes them.
     queue: Option<Queue>,
-    /// Positions of the nonzero coefficients of a transform block.
+    /// Positions and levels of the nonzero coefficients of a transform block: see [`POSITION`].
     nonzero: Box<[u16; 1024]>,
     /// `ColorMapY` and `ColorMapUV`, 64 entries per row.
     color_maps: [Vec<u8>; 2],
@@ -2158,8 +2158,9 @@ fn scan(tx: usize, tx_type: u8) -> &'static [u16] {
     }
 }
 
-/// What [`LevelReader`] needs of a position of a 2D scan: its place in the levels in 11 bits, then
-/// from bit 16 what it adds to the context of `coeff_base`, and from bit 24 to that of `coeff_br`.
+/// What [`LevelReader`] needs of a position of a 2D scan: its place in the levels in 11 bits, the
+/// position in 10 bits, then what it adds to the context of `coeff_base` in 5 bits, and to that of
+/// `coeff_br`.
 type Place = u32;
 
 const fn places<const N: usize>(scan: &[u16; N], tx: usize) -> [Place; N] {
@@ -2175,7 +2176,7 @@ const fn places<const N: usize>(scan: &[u16; N], tx: usize) -> [Place; N] {
         let (row, col) = (pos >> log2w, pos & ((1 << log2w) - 1));
         let base = COEFF_BASE_CTX_OFFSET[tx][min(row, 4)][min(col, 4)] as u32;
         let br = if row < 2 && col < 2 { 7 } else { 14 };
-        out[i] = (row * LEVEL_STRIDE + col) as u32 | base << 16 | br << 24;
+        out[i] = (row * LEVEL_STRIDE + col) as u32 | (pos as u32) << 11 | base << 21 | br << 26;
         i += 1;
     }
     out
@@ -3916,7 +3917,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let tx = usize::from(residual.tx);
         let (bwl, bhl) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
         let narrow = residual.narrow;
-        coefs.extend(self.nonzero[..residual.count].iter().map(|&pos| {
+        coefs.extend(self.nonzero[..residual.count].iter().map(|&at| {
+            let pos = at & POSITION;
             if narrow {
                 let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
                 (
@@ -4065,8 +4067,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let mut cul_level = 0u32;
         let mut dc_category = 0u8;
         let mut tx_type = DCT_DCT;
-        // Rows and columns that hold coefficients, and the bits that their positions have.
-        let (mut rows, mut cols, mut positions) = (0, 0, 0);
+        // Rows and columns that hold coefficients.
+        let (mut rows, mut cols) = (0, 0);
         let (mut count, mut narrow) = (0, false);
         let around = self.contexts_around(plane, x4, y4, w4, h4);
         let ctx = self.all_zero_ctx(plane, tx, around);
@@ -4112,9 +4114,6 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             let eob_ctx = self.coeff_base_eob_ctx(tx, eob - 1);
             let dq = self.dequantizer(plane, tx, tx_type);
             narrow = !self.b.lossless;
-            // How much more the coefficients may add up to and stay narrow: 8-bit pictures always
-            // do.
-            let mut left = transform::narrow_sum(tx_type);
             let bhl = u32::from(TX_HEIGHT_LOG2[tx].min(5));
             let cdf = &mut *self.cdf;
             let reader = LevelReader {
@@ -4135,62 +4134,70 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
             };
             count = count.min(1024);
-            // Signs and the rest of the levels, in scan order.
-            for (done, &pos) in nonzero[..count].iter().rev().enumerate() {
-                let pos = usize::from(pos);
-                let row = pos >> bwl;
-                rows = rows.max(row + 1);
-                positions |= pos;
-                let lvl_idx = row * LEVEL_STRIDE + pos - (row << bwl);
-                let level = self.levels[lvl_idx];
-                self.levels[lvl_idx] = 0;
-                let mut q = u32::from(level) & LEVEL_MASK;
-                // The first position of every scan is the DC.
-                let sign = if pos == 0 {
-                    sd.symbol(&mut cdf.dc_sign[ptype][dc_ctx]) == 1
-                } else {
-                    sd.bit()
-                };
-                if q > 14 {
-                    let mut length = 0;
-                    loop {
-                        length += 1;
-                        if sd.bit() {
-                            break;
-                        }
-                        if length == 32 {
-                            return Err(Error::Invalid("coefficient golomb length"));
-                        }
-                    }
-                    let mut x = 1u64;
-                    for _ in 0..length - 1 {
-                        x = (x << 1) | u64::from(sd.bit());
-                    }
-                    q = ((x + 14) & 0xFFFFF) as u32;
-                }
-                if pos == 0 && q > 0 {
+            // Signs and the rest of the levels, in scan order. The first position of every scan is
+            // the DC, whose sign has a context.
+            let mut listed = &nonzero[..count];
+            let mut signs = Signs {
+                dq,
+                bwl,
+                bhl,
+                left: transform::narrow_sum(tx_type),
+                sum: 0,
+                rows: 1,
+                positions: 0,
+            };
+            if let Some((&at, others)) = listed.split_last()
+                && at & POSITION == 0
+            {
+                listed = others;
+                let sign = sd.symbol(&mut cdf.dc_sign[ptype][dc_ctx]) == 1;
+                let step = signs.dq.step(signs.dq.dc_q, 0);
+                let (level, value) = signs.dq.value(&mut sd, at >> 10, step, sign)?;
+                signs.sum = level;
+                if level > 0 {
                     dc_category = if sign { 1 } else { 2 };
                 }
-                cul_level += q;
-                let coef = dq.apply(q, sign, pos);
-                if size_of::<S>() == 2 && narrow {
-                    match left.checked_sub(coef.unsigned_abs()) {
-                        Some(rest) => left = rest,
-                        None => {
-                            let before = nonzero[..count].iter().rev().take(done);
-                            self.paint.widen(before.copied(), bwl, bhl);
-                            narrow = false;
-                        }
-                    }
+                let coef = if sign { -(value as i32) } else { value as i32 };
+                if size_of::<S>() == 2 {
+                    narrow &= value <= signs.left;
+                    signs.left = signs.left.saturating_sub(value);
                 }
                 if narrow {
-                    // At most 16 bits, as `Dequantizer::limit` or `narrow_sum()` says.
-                    self.paint.coefs_narrow[(pos - (row << bwl)) << bhl | row] = coef as i16;
+                    self.paint.coefs_narrow[0] = coef as i16;
                 } else {
-                    self.paint.dequant[pos] = coef;
+                    self.paint.dequant[0] = coef;
                 }
             }
-            cols = ((positions & ((1 << bwl) - 1)) + 1).next_power_of_two();
+            if narrow {
+                let coefs = &mut *self.paint.coefs_narrow;
+                let too_large = signs.read::<i16>(&mut sd, listed, coefs, size_of::<S>() == 2)?;
+                if let Some((rest, pos, coef)) = too_large {
+                    let before = nonzero[rest + 1..count].iter().map(|&at| at & POSITION);
+                    self.paint.widen(before, bwl, bhl);
+                    self.paint.dequant[pos] = coef;
+                    narrow = false;
+                    listed = &listed[..rest];
+                }
+            }
+            if !narrow {
+                let coefs = self
+                    .paint
+                    .dequant
+                    .first_chunk_mut()
+                    .expect("1024 coefficients");
+                signs.read::<i32>(&mut sd, listed, coefs, false)?;
+            }
+            cul_level = signs.sum;
+            rows = signs.rows;
+            // Sizes known by the compiler: most blocks are small, and a call would cost more.
+            if rows <= 4 {
+                self.levels[..4 * LEVEL_STRIDE].fill(0);
+            } else if rows <= 8 {
+                self.levels[..8 * LEVEL_STRIDE].fill(0);
+            } else {
+                self.levels[..rows.min(32) * LEVEL_STRIDE].fill(0);
+            }
+            cols = ((signs.positions & ((1 << bwl) - 1)) + 1).next_power_of_two();
             self.sd = sd;
             cul_level = cul_level.min(63);
         }
@@ -4409,24 +4416,169 @@ struct Dequantizer {
     matrix: Option<&'static [u8]>,
     /// log2 of dqDenom, which divides a positive value.
     shift: u32,
-    limit: i32,
+    limit: u32,
 }
 
 impl Dequantizer {
-    /// The coefficient at `pos`, whose level has at most 20 bits.
+    /// `step`, which is `dc_q` or `ac_q`, for the coefficient at `pos`.
     #[inline(always)]
-    fn apply(&self, level: u32, negative: bool, pos: usize) -> i32 {
-        let mut step = if pos == 0 { self.dc_q } else { self.ac_q };
-        if let Some(matrix) = self.matrix {
-            step = (step * u32::from(matrix[pos]) + 16) >> 5;
+    fn step(&self, step: u32, pos: usize) -> u32 {
+        match self.matrix {
+            Some(matrix) => (step * u32::from(matrix[pos]) + 16) >> 5,
+            None => step,
         }
+    }
+
+    /// The whole level, of which `level` is up to 15, and the absolute value of the coefficient.
+    #[inline(always)]
+    fn value(
+        &self,
+        sd: &mut SymbolDecoder<'_>,
+        level: u16,
+        step: u32,
+        negative: bool,
+    ) -> Result<(u32, u32), Error> {
+        let level = u32::from(level);
+        if level > 14 {
+            // A copy, for `sd` to stay in registers.
+            let mut copy = sd.clone();
+            let level = golomb(&mut copy)?;
+            *sd = copy;
+            return Ok((level, self.large(level, step, negative)));
+        }
+        if self.matrix.is_some() {
+            return Ok((level, self.large(level, step, negative)));
+        }
+        // Below the limit: without a matrix, steps are at most 1828, 7312 and 29247 in 8, 10 and
+        // 12 bits.
+        Ok((level, (level * step) >> self.shift))
+    }
+
+    /// The absolute value of a coefficient whose level has at most 20 bits.
+    #[inline(always)]
+    fn large(&self, level: u32, step: u32, negative: bool) -> u32 {
         // The low 24 bits of the product are those of the wrapped one.
-        let value = ((level.wrapping_mul(step) & 0xFF_FFFF) >> self.shift) as i32;
-        // Signs are random: a branch here would be mispredicted half of the time.
-        let sign = -i32::from(negative);
-        ((value ^ sign) - sign).clamp(-self.limit, self.limit - 1)
+        let value = (level.wrapping_mul(step) & 0xFF_FFFF) >> self.shift;
+        value.min(self.limit - u32::from(!negative))
     }
 }
+
+/// Reads the signs of the coefficients of a transform block but the DC, and dequantizes them.
+struct Signs {
+    dq: Dequantizer,
+    bwl: u32,
+    bhl: u32,
+    /// How much more the coefficients may add up to and have the 16-bit transforms exact: those of
+    /// 8-bit pictures always are.
+    left: u32,
+    /// The sum of the levels.
+    sum: u32,
+    /// Rows that hold coefficients, at least 1, and the bits that the positions have.
+    rows: usize,
+    positions: usize,
+}
+
+impl Signs {
+    /// Reads those of `listed`, items of `nonzero`, from the last. The coefficients go to `coefs`:
+    /// column by column in 16 bits, at their position in 32 bits. When `limited` and they add up
+    /// to more than `left`, stops and returns how many are not read, then the position and the
+    /// value of the one that did not fit.
+    #[inline(never)]
+    fn read<C: Coef>(
+        &mut self,
+        out: &mut SymbolDecoder<'_>,
+        listed: &[u16],
+        coefs: &mut [C; 1024],
+        limited: bool,
+    ) -> Result<Option<(usize, usize, i32)>, Error> {
+        // Local values, which stay in registers.
+        let mut sd = out.clone();
+        let (bwl, bhl, ac_q) = (self.bwl & 31, self.bhl & 31, self.dq.ac_q);
+        let col_mask = (1 << bwl) - 1;
+        let (mut left, mut sum, mut last_row, mut positions) =
+            (self.left, self.sum, self.rows - 1, self.positions);
+        let mut rest = listed.len();
+        let mut too_large = None;
+        while let Some(&at) = listed[..rest].last() {
+            let pos = usize::from(at & POSITION);
+            let sign = sd.bit();
+            let step = self.dq.step(ac_q, pos);
+            let (level, value) = self.dq.value(&mut sd, at >> 10, step, sign)?;
+            sum += level;
+            let row = pos >> bwl;
+            last_row = last_row.max(row);
+            positions |= pos;
+            // Signs are random: a branch here would be mispredicted half of the time.
+            let mask = -i32::from(sign);
+            let coef = (value as i32 ^ mask) - mask;
+            let to = if C::NARROW {
+                (pos & col_mask) << bhl | row
+            } else {
+                pos
+            };
+            rest -= 1;
+            if limited {
+                match left.checked_sub(value) {
+                    Some(l) => left = l,
+                    None => {
+                        too_large = Some((rest, pos, coef));
+                        break;
+                    }
+                }
+            }
+            coefs[to & 1023] = C::from_i32(coef);
+        }
+        *out = sd;
+        (self.left, self.sum, self.rows, self.positions) = (left, sum, last_row + 1, positions);
+        Ok(too_large)
+    }
+}
+
+/// A coefficient, in 16 bits or not.
+trait Coef: Copy {
+    const NARROW: bool;
+    fn from_i32(v: i32) -> Self;
+}
+
+impl Coef for i16 {
+    const NARROW: bool = true;
+    /// It fits, as `Dequantizer::large` or `narrow_sum()` says.
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v as i16
+    }
+}
+
+impl Coef for i32 {
+    const NARROW: bool = false;
+    #[inline(always)]
+    fn from_i32(v: i32) -> Self {
+        v
+    }
+}
+
+/// `read_golomb()`, for a level above 14.
+#[inline(never)]
+fn golomb(sd: &mut SymbolDecoder<'_>) -> Result<u32, Error> {
+    let mut length = 0;
+    loop {
+        length += 1;
+        if sd.bit() {
+            break;
+        }
+        if length == 32 {
+            return Err(Error::Invalid("coefficient golomb length"));
+        }
+    }
+    let mut x = 1u64;
+    for _ in 0..length - 1 {
+        x = (x << 1) | u64::from(sd.bit());
+    }
+    Ok(((x + 14) & 0xFFFFF) as u32)
+}
+
+/// The position in an item of `nonzero`, below its level up to 15.
+const POSITION: u16 = 1023;
 
 /// The level in an item of `levels`, whose 2 top bits are that level up to 3.
 const LEVEL_MASK: u32 = 63;
@@ -4442,32 +4594,34 @@ struct LevelReader<'a, 'h> {
     bwl: u32,
 }
 
-/// The level of a position, from the context of `coeff_base`, the sum of the nearest levels, and
-/// what adds to the context of `coeff_br`.
+/// The item of `levels` for a position, from the context of `coeff_base`, the sum of the nearest
+/// levels, and what adds to the context of `coeff_br`.
 #[inline(always)]
 fn read_level(
     sd: &mut SymbolDecoder<'_>,
     base: &mut [Cdf4; 42],
     br: &mut [Cdf4; 21],
     (base_ctx, mag, br_ctx): (usize, u32, usize),
-) -> usize {
-    let mut level = sd.symbol4(&mut base[base_ctx.min(41)]);
+) -> u8 {
+    let level = sd.symbol4(&mut base[base_ctx.min(41)]);
+    let mut item = level * 0x41;
     if level > 2 {
         let mag = (((mag & LEVEL_MASK) + 1) >> 1).min(6) as usize;
         let cdf = &mut br[(mag + br_ctx).min(20)];
         for _ in 0..4 {
             let br = sd.symbol4(cdf);
-            level += br;
+            item += br;
             if br < 3 {
                 break;
             }
         }
     }
-    level
+    item as u8
 }
 
 impl<'h> LevelReader<'_, 'h> {
-    /// Returns how many positions are not 0; `nonzero` lists them, from the last of the scan.
+    /// Returns how many positions are not 0; `nonzero` lists them, from the last of the scan,
+    /// with their levels.
     fn read<const CLASS: usize>(
         self,
         scan: &[u16],
@@ -4509,7 +4663,7 @@ impl<'h> LevelReader<'_, 'h> {
                 }
             }
             self.levels[start] = (level | level.min(3) << 6) as u8;
-            nonzero[0] = eob_pos;
+            nonzero[0] = eob_pos | (level as u16) << 10;
             count = 1;
         }
 
@@ -4517,30 +4671,30 @@ impl<'h> LevelReader<'_, 'h> {
         let near = |sum: u32| ((sum + 64) >> 7).min(4) as usize;
         let levels = &mut *self.levels;
         if CLASS == TX_CLASS_2D {
-            let Some((&dc, rest)) = rest.split_first() else {
+            // The DC, whose contexts are its own, comes last.
+            let Some((_, places)) = self.places[..rest.len()].split_first() else {
                 return (count, sd);
             };
-            let places = &self.places[1..][..rest.len()];
-            for (&pos, &place) in rest.iter().zip(places).rev() {
+            for &place in places.iter().rev() {
                 let around = &mut levels[(place & 2047) as usize..][..2 * LEVEL_STRIDE + 1];
                 let level = |at: usize| u32::from(around[at]);
                 let mag = level(1) + level(LEVEL_STRIDE) + level(LEVEL_STRIDE + 1);
                 let ctx = near(mag + level(2) + level(2 * LEVEL_STRIDE));
-                let base = (place >> 16 & 0xFF) as usize;
-                let br = (place >> 24) as usize;
-                let level = read_level(&mut sd, self.base, self.br, (ctx + base, mag, br));
-                // Without a branch on the level: a 0 over a 0, and an item that the next one
+                let base = (place >> 21 & 31) as usize;
+                let br = (place >> 26) as usize;
+                let item = read_level(&mut sd, self.base, self.br, (ctx + base, mag, br));
+                // Without a branch on the level: a 0 over a 0, and a position that the next one
                 // replaces.
-                around[0] = (level | level.min(3) << 6) as u8;
-                nonzero[count & 1023] = pos;
-                count += usize::from(level != 0);
+                around[0] = item;
+                nonzero[count & 1023] = (place >> 11) as u16 & POSITION | u16::from(item) << 10;
+                count += usize::from(item != 0);
             }
             let level = |at: usize| u32::from(levels[at]);
             let mag = level(1) + level(LEVEL_STRIDE) + level(LEVEL_STRIDE + 1);
-            let level = read_level(&mut sd, self.base, self.br, (0, mag, 0));
-            levels[0] = (level | level.min(3) << 6) as u8;
-            nonzero[count & 1023] = dc;
-            count += usize::from(level != 0);
+            let item = read_level(&mut sd, self.base, self.br, (0, mag, 0));
+            levels[0] = item;
+            nonzero[count & 1023] = u16::from(item) << 10;
+            count += usize::from(item != 0);
             return (count, sd);
         }
         for &pos in rest.iter().rev() {
@@ -4566,10 +4720,10 @@ impl<'h> LevelReader<'_, 'h> {
                 _ => 14,
             };
             let ctx = near(mag + far_sum) + base;
-            let level = read_level(&mut sd, self.base, self.br, (ctx, mag, br));
-            levels[start] = (level | level.min(3) << 6) as u8;
-            nonzero[count & 1023] = pos;
-            count += usize::from(level != 0);
+            let item = read_level(&mut sd, self.base, self.br, (ctx, mag, br));
+            levels[start] = item;
+            nonzero[count & 1023] = pos | u16::from(item) << 10;
+            count += usize::from(item != 0);
         }
         (count, sd)
     }
@@ -4601,10 +4755,11 @@ mod tests {
             assert_eq!(scan.len(), places.len());
             for (&pos, &place) in scan.iter().zip(places) {
                 let (row, col) = (usize::from(pos >> bwl), usize::from(pos & ((1 << bwl) - 1)));
-                assert_eq!((place & 0xFFFF) as usize, row * LEVEL_STRIDE + col);
+                assert_eq!((place & 2047) as usize, row * LEVEL_STRIDE + col);
+                assert_eq!((place >> 11 & 1023) as u16, pos);
                 let base = COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)];
-                assert_eq!(place >> 16 & 0xFF, u32::from(base));
-                assert_eq!(place >> 24, if row < 2 && col < 2 { 7 } else { 14 });
+                assert_eq!(place >> 21 & 31, u32::from(base));
+                assert_eq!(place >> 26, if row < 2 && col < 2 { 7 } else { 14 });
             }
         }
     }
