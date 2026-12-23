@@ -344,7 +344,7 @@ impl Picture<'_> {
                 found.clear();
                 let mut search = Search::new(costs, &quantizers[0], &mut decoded[0], searched, y0);
                 search.hint(units);
-                self.search((i * CTB, y0), LOG2_CTB, &mut search, &mut found);
+                self.search((i * CTB, y0), LOG2_CTB, &mut search, &mut found, u32::MAX);
                 chosen = Some(search.coded);
                 depths.set(&found);
                 (units, modes) = (&found, searched);
@@ -895,7 +895,7 @@ impl Picture<'_> {
         let out = &mut block.levels[c][first..][..N * N / 16];
         let fine = &mut block.exact[..N * N / 16];
         if let Some(costs) = block.costs {
-            costs.choose(&coefficients, &quantizer, (c, scan), out, fine);
+            costs.choose(&coefficients, &quantizer, (c, scan), out, fine, u32::MAX);
             levels = from_blocks(out);
         } else {
             for ((l, e), &c) in levels
