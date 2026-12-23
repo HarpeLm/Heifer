@@ -45,14 +45,18 @@ anywhere Rust builds, with nothing to install.
 - **Complete.** Alpha, overlays, crop, rotation, mirror, 8 to 12 bits, EXIF, XMP, ICC, IPTC,
   depth maps, HDR gain maps, conversion to sRGB.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
-  lossless, 8 or 10 bits. Files match x265 `slow` at equal PSNR and are 8% smaller at equal SSIM.
+  lossless, 8 or 10 bits.
+- **Smaller and faster HEIC files** (next release). On [66 test pictures](docs/BENCHMARKS.md#heic-encoding-in-the-next-release)
+  at equal SSIM, `Slow` files are 6.5% smaller than those of x265 `slow` (0.4% on photos). The new `EncodeSpeed::Fastest` is
+  twice as fast as `heic-rs` 0.2.0, with files 21% smaller.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
   and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
 - **WebP** (next release). Lossy, lossless, alpha and animation, decoded and encoded by heifer's own
   codecs, with the `webp` and `webp-encoder` features. Decoded pixels are those of libwebp.
 - **TIFF** (next release). Classic and BigTIFF, every page and sample type, on up to 16 bits, decoded and
   encoded by heifer's own codec, with the `tiff` and `tiff-encoder` features.
-- **Portable.** Optional `image` crate integration, and a WebAssembly build of about 250 KB.
+- **Portable.** Optional `image` crate integration, and a WebAssembly build: reading HEIC takes about
+  280 KB, compressed.
 
 ## Install
 
@@ -98,6 +102,8 @@ Encode:
 let options = heifer::EncodeOptions::new().with_quality(80);
 let heic = heifer::encode_rgba8(width, height, &rgba, &options)?;
 ```
+
+`with_speed` trades time for size: `Fastest` (next release), `Fast`, `Medium` (the default), `Thorough` or `Slow`.
 
 Read without decoding pixels:
 
@@ -164,7 +170,7 @@ and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding unt
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
-Fourteen fuzz targets run continuously on CI (**10,328+ hours** accumulated so far). Corrupted and
+Fifteen fuzz targets run continuously on CI (**10,328+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
 
 <!-- fuzz-hours:start -->
@@ -204,26 +210,26 @@ truncated files return errors, never panics.
 
 ## Performance
 
-Decode time on a 10-core Apple Silicon Mac, against ffmpeg on the same file.
+Decode time of the code on `main` (next release) on a 10-core Apple M5, against ffmpeg on the same file.
 
 | Image | heifer | 1 thread | ffmpeg |
 |---|---|---|---|
-| Xiaomi, 5 MP | 13 ms | 64 ms | 11 ms |
-| iPhone 13 Pro, 12 MP | 19 ms | 104 ms | 21 ms |
-| 8000 × 6000, 48 MP | 106 ms | 0.62 s | 95 ms |
-| Galaxy S24 Ultra, 200 MP | 0.19 s | 0.88 s | fails |
+| Xiaomi, 5 MP | 10 ms | 49 ms | 11 ms |
+| iPhone 13 Pro, 12 MP | 14 ms | 84 ms | 21 ms |
+| 8000 × 6000, 48 MP | 75 ms | 0.43 s | 97 ms |
+| Galaxy S24 Ultra, 200 MP | 0.15 s | 0.85 s | fails |
 
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | `heifer` (`1.7.0`) | `libheif-rs` (C/C++) | `heic-rs` (`0.1.5`) | `heic` (`0.1.6`) |
+| | `heifer` (next release) | `libheif-rs` (C/C++) | `heic-rs` (`0.2.0`) | `heic` (`0.2.1`) |
 |---|---|---|---|---|
 | Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
 | License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
-| Scope | HEIC + AVIF dec/enc + `.heics`/`.avis` + `unci` | HEIC + AVIF / VVC / AVC | HEIC decode | HEIC decode |
-| 12 MP Apple photo, in memory (1t / 10t) | **73 ms / 19 ms** (`decode_rgba8`) | not measured | 107 ms / 21 ms | 176 ms / 192 ms |
-| 12 MP iPhone photo to PNG, whole command | **86 ms** | 399 ms (`heif-convert`) | – | – |
-| Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB | 47.0 / 32.6 dB |
+| Scope | HEIC + AVIF dec/enc + `.heics`/`.avis` + `unci` | HEIC + AVIF / VVC / AVC | HEIC dec, 8-bit still enc | HEIC decode |
+| 12 MP iPhone photo, in memory (1t / 10t) | **74 ms / 13 ms** (`decode_rgba8`) | not measured | 118 ms / 20 ms | 123 ms / 120 ms |
+| 12 MP iPhone photo to PNG, whole command | **88 ms** | 377 ms (`heif-convert`) | – | – |
+| Colours vs Apple (median / worst) | **50.2 / 49.3 dB** | 47.4–50.3 dB | 48.1 / 39.7 dB (`0.1.5`) | 47.0 / 32.6 dB |
 | HDR gain maps (Apple + ISO) | ✓ (decode + encode) | ✓ | – | extraction only |
 
 ## Crates
