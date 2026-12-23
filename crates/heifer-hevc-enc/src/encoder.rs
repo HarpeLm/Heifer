@@ -1300,7 +1300,11 @@ fn encode_kind_sharing(
         let write_sao = |i: usize, ctx: &mut Contexts, coder: &mut ArithmeticEncoder| {
             if let Some((decision, _)) = sao.get(i) {
                 let inside = (i as u32 % ctbs_x > 0, i as u32 / ctbs_x > 0);
-                sao::write(coder, ctx, decision, inside, chroma, bit_depth);
+                let mut code = |model: Option<usize>, value: u32, bits: u32| match model {
+                    Some(model) => coder.encode(&mut ctx[model], value as u8),
+                    None => coder.encode_bypass_bits(value, bits),
+                };
+                sao::write(&mut code, decision, inside, chroma, bit_depth);
             }
         };
         let initial = Contexts::new_with_type(enc.slice_qp, enc_init_type);
