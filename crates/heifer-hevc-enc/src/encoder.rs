@@ -1406,6 +1406,7 @@ enum CuKind {
 }
 
 /// A transform block of one component, with its levels (empty when all are zero).
+#[derive(Clone)]
 struct Tb {
     c: usize,
     /// Position, in samples of the component.
@@ -1848,6 +1849,10 @@ struct Encoder<'a> {
     pool: Vec<SnapshotBuffers>,
     /// Chroma mode chosen for a luma mode, in the current coding unit.
     chroma_choice: Option<u8>,
+    /// Chroma blocks of the current coding unit coded as one transform unit, by chroma mode, to
+    /// reuse with the other luma modes: with the transform skip statistics before and their
+    /// change.
+    chroma_blocks_cache: Vec<(u8, Vec<Tb>, Option<bool>, (u32, u32))>,
     /// Coding units chosen of each kind, then transform-skipped blocks, for tests.
     kinds: [usize; 4],
     /// Rate cost of a level made significant or zero, for sign data hiding, in units of the
@@ -1987,6 +1992,7 @@ impl<'a> Encoder<'a> {
             exact: vec![0.0; 32 * 32],
             kinds: [0; 4],
             chroma_choice: None,
+            chroma_blocks_cache: Vec::new(),
             rdoq: RdoqScratch::new(),
             last_satd: 0.0,
             mode_cache: None,
@@ -3521,10 +3527,7 @@ impl<'a> Encoder<'a> {
             transform_skip: false,
             sse: sse as f64 * w,
         };
-        // Tried while it wins often enough (graphics, text), not on photos where it hardly does.
-        let worth = self.speed != SpeedPreset::Fast
-            && (self.ts_trials.0 < 256 || self.ts_trials.1 * 32 >= self.ts_trials.0);
-        if log2_size != 2 || !tb.coded() || !TRANSFORM_SKIP || !worth {
+        if log2_size != 2 || !tb.coded() || !TRANSFORM_SKIP || !self.tries_transform_skip() {
             return tb;
         }
         // 4×4 blocks can also code the residual without transform, which suits sharp edges
@@ -3856,7 +3859,7 @@ impl<'a> Encoder<'a> {
             for y in (yc..yc + tall * (1 << log2_c)).step_by((tall * step) as usize) {
                 for x in (xc..xc + (1 << log2_c)).step_by(step as usize) {
                     for tb in self
-                        .chroma_blocks(x, y, log2_tb, mode)
+                        .unit_chroma_blocks(x, y, log2_tb, mode)
                         .into_iter()
                         .flatten()
                     {
@@ -3897,6 +3900,53 @@ impl<'a> Encoder<'a> {
             }
         }
         Some(tbs)
+    }
+
+    /// [`chroma_blocks`](Self::chroma_blocks) of a whole coding unit, reused from an earlier trial
+    /// if any. They only depend on the chroma mode: in deferred trials, the contexts and the
+    /// neighbours are those of the start of the unit, and nothing reads their reconstruction.
+    fn unit_chroma_blocks(&mut self, xc: u32, yc: u32, log2_size: u8, mode: u8) -> Option<Vec<Tb>> {
+        if !self.deferred {
+            return self.chroma_blocks(xc, yc, log2_size, mode);
+        }
+        let steady = self.steady_transform_skip();
+        let known = self
+            .chroma_blocks_cache
+            .iter()
+            .find(|(m, _, before, _)| *m == mode && (log2_size > 2 || steady == *before));
+        if let Some((_, tbs, before, (trials, wins))) = known
+            && (log2_size > 2 || before.is_some())
+        {
+            self.ts_trials.0 += trials;
+            self.ts_trials.1 += wins;
+            self.kinds[3] += *wins as usize;
+            return Some(tbs.clone());
+        }
+        let (trials, wins) = self.ts_trials;
+        let tbs = self.chroma_blocks(xc, yc, log2_size, mode)?;
+        let change = (self.ts_trials.0 - trials, self.ts_trials.1 - wins);
+        self.chroma_blocks_cache
+            .push((mode, tbs.clone(), steady, change));
+        Some(tbs)
+    }
+
+    /// Whether 4×4 blocks are tried without transform, if the next two blocks cannot change it.
+    fn steady_transform_skip(&self) -> Option<bool> {
+        let (trials, wins) = self.ts_trials;
+        if !self.tries_transform_skip() {
+            Some(false)
+        } else if trials + 2 < 256 || wins * 32 >= trials + 2 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Whether 4×4 blocks are tried without transform: while it wins often enough (graphics,
+    /// text), not on photos where it hardly does.
+    fn tries_transform_skip(&self) -> bool {
+        self.speed != SpeedPreset::Fast
+            && (self.ts_trials.0 < 256 || self.ts_trials.1 * 32 >= self.ts_trials.0)
     }
 
     /// Whether the chroma is 4:2:2.
@@ -4051,6 +4101,7 @@ impl<'a> Encoder<'a> {
             _ => self.choose_modes(x0, y0, log2_size.min(LOG2_MAX_TB), mpm, mode_count),
         };
         self.chroma_choice = None;
+        self.chroma_blocks_cache.clear();
 
         // (cost, distortion, kind, mode, residual, snapshot after coding)
         let mut best = None;
@@ -4352,7 +4403,7 @@ impl<'a> Encoder<'a> {
         let chroma = if self.chroma && (log2_size > 2 || self.csx == 1) {
             let log2_c = self.chroma_log2(log2_size);
             let (xc, yc) = self.chroma_pos(x, y);
-            self.chroma_blocks(xc, yc, log2_c, chroma)
+            self.unit_chroma_blocks(xc, yc, log2_c, chroma)
         } else {
             None
         };
