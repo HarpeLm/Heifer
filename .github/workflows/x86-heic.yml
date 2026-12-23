@@ -62,7 +62,8 @@ jobs:
             for threads in 1 4; do for mode in dec raw enc; do for build in sse2 avx2; do
               case $mode in dec) files=(pictures/*.heic);; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
               echo "== $build"
-              ./bench-$build $mode $threads 700 "${files[@]}"
+              # heic-rs takes its threads from rayon.
+              RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
             done; done; done
           } 2>&1 | tee result.txt
       - uses: actions/upload-artifact@v4
