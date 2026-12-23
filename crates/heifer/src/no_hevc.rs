@@ -108,6 +108,9 @@ impl DecodeOptions {
     pub fn with_max_pixels(self, max_pixels: u64) -> Self {
         Self { max_pixels }
     }
+    pub fn with_max_threads(self, _max_threads: usize) -> Self {
+        self
+    }
 }
 
 #[derive(Default)]

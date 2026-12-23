@@ -4,8 +4,10 @@
 //! strength of each edge (§8.7.2.4) comes from the prediction mode, the coded residual and the
 //! motion on both sides.
 
+use std::sync::{Mutex, PoisonError};
+
 use crate::params::{Pps, Sps};
-use crate::recon::{Frame, Frame8, PlaneSample};
+use crate::recon::PlaneSample;
 use crate::scan::CtbLayout;
 use crate::syntax::SaoParams;
 
@@ -192,71 +194,93 @@ pub(crate) fn chroma_qp(qpi: i32, chroma_array_type: u8) -> i32 {
     }
 }
 
-/// Applies the deblocking filter to `frame` in place (§8.7.2).
-pub fn deblock(frame: &mut Frame, info: &FilterInfo, sps: &Sps, pps: &Pps, layout: &CtbLayout) {
-    deblock_planes(
-        &mut frame.planes,
-        frame.widths,
-        frame.heights,
-        info,
-        sps,
-        pps,
-        layout,
-    );
-}
-
-pub(crate) fn deblock_8(
-    frame: &mut Frame8,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
+/// Runs `work` on every job, on up to `threads` threads. The calling thread works with `state`,
+/// the others with one of their own.
+fn run_jobs<J: Send, S: Default>(
+    threads: usize,
+    jobs: Vec<J>,
+    state: &mut S,
+    work: impl Fn(&mut S, J) + Sync,
 ) {
-    deblock_planes(
-        &mut frame.planes,
-        frame.widths,
-        frame.heights,
-        info,
-        sps,
-        pps,
-        layout,
-    );
-}
-
-fn deblock_planes<T: PlaneSample>(
-    planes: &mut [Vec<T>; 3],
-    widths: [u32; 3],
-    heights: [u32; 3],
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
-) {
-    if info.slices.len() == 1 && info.slices[0].deblocking_disabled {
+    let threads = threads.min(jobs.len());
+    if threads <= 1 {
+        jobs.into_iter().for_each(|job| work(state, job));
         return;
     }
-    deblock_luma::<true, T>(&mut planes[0], widths[0], info, sps, pps, layout);
-    deblock_luma::<false, T>(&mut planes[0], widths[0], info, sps, pps, layout);
-    if sps.chroma_array_type() != 0 {
-        deblock_chroma::<true, T>(
-            &mut planes[1..],
-            widths[1],
-            heights[1],
-            info,
-            sps,
-            pps,
-            layout,
-        );
-        deblock_chroma::<false, T>(
-            &mut planes[1..],
-            widths[1],
-            heights[1],
-            info,
-            sps,
-            pps,
-            layout,
-        );
+    let jobs = Mutex::new(jobs.into_iter());
+    let run = |state: &mut S| {
+        loop {
+            let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(job) = job else { break };
+            work(state, job);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(|| run(&mut S::default()));
+        }
+        run(state);
+    });
+}
+
+/// What the filters read: the same for all planes and rows.
+#[derive(Clone, Copy)]
+pub(crate) struct FilterContext<'a> {
+    pub(crate) info: &'a FilterInfo,
+    pub(crate) sps: &'a Sps,
+    pub(crate) pps: &'a Pps,
+    pub(crate) layout: &'a CtbLayout,
+    pub(crate) threads: usize,
+}
+
+impl FilterContext<'_> {
+    /// Whether no slice or tile border stops the filters.
+    fn single_area(&self) -> bool {
+        self.info.slices.len() == 1
+            && self
+                .pps
+                .tiles
+                .as_ref()
+                .is_none_or(|t| t.loop_filter_across_tiles_enabled_flag)
     }
+}
+
+/// Applies the deblocking filter to a picture in place (§8.7.2).
+///
+/// Bands of rows are independent once cut half way between two horizontal edges of the 8×8
+/// grid: filtering an edge reads 4 rows and changes 3 on both sides.
+pub(crate) fn deblock<T: PlaneSample>(
+    planes: &mut [Vec<T>; 3],
+    widths: [u32; 3],
+    ctx: FilterContext<'_>,
+) {
+    const BAND: usize = 64;
+    if ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled {
+        return;
+    }
+    let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
+    let mut jobs = Vec::new();
+    for (c, plane) in planes.iter_mut().enumerate() {
+        let stride = widths[c] as usize;
+        if stride == 0 || (c > 0 && ctx.sps.chroma_array_type() == 0) {
+            continue;
+        }
+        let first_band = ((BAND + 4) * stride).min(plane.len());
+        let (head, rest) = plane.split_at_mut(first_band);
+        jobs.push((c, 0, head));
+        for (i, rows) in rest.chunks_mut(BAND * stride).enumerate() {
+            jobs.push((c, ((i + 1) * BAND + 4) as u32, rows));
+        }
+    }
+    run_jobs(ctx.threads, jobs, &mut (), |(), (c, first, rows)| {
+        if c == 0 {
+            deblock_luma::<true, T>(rows, first, widths[0], ctx, has_no_filter);
+            deblock_luma::<false, T>(rows, first, widths[0], ctx, has_no_filter);
+        } else {
+            deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, has_no_filter);
+            deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, has_no_filter);
+        }
+    });
 }
 
 /// Whether the edge between unit `p` (left/above) and unit `q` (the current block) at luma
@@ -295,38 +319,42 @@ fn edge_filtered(
 /// Applies the luma deblocking filter (§8.7.2.4) across vertical (`VERTICAL`) or horizontal
 /// edges.
 ///
+/// `plane` holds the rows of the picture from `first` on.
+///
 /// `VERTICAL` is a compile-time constant so both the sample addressing and the outer/inner
 /// cache-friendly row-major traversal collapse with no per-sample branch.
 fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     plane: &mut [T],
-    width: u32,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
+    first: u32,
+    w: u32,
+    ctx: FilterContext<'_>,
+    has_no_filter: bool,
 ) {
-    let (w, h) = (
-        sps.pic_width_in_luma_samples,
-        sps.pic_height_in_luma_samples,
-    );
-    let stride = width as usize;
+    let FilterContext {
+        info,
+        sps,
+        pps,
+        layout,
+        ..
+    } = ctx;
+    let stride = w as usize;
+    let end = first + (plane.len() / stride) as u32;
     let bit_depth = i32::from(sps.bit_depth_luma);
     let max = (1 << bit_depth) - 1;
     let edge_bit = if VERTICAL { 1 } else { 2 };
     let any_edge = edge_bit | (edge_bit << 2);
-    let all_edges_filtered = info.slices.len() == 1
-        && pps
-            .tiles
-            .as_ref()
-            .is_none_or(|t| t.loop_filter_across_tiles_enabled_flag);
-    let has_no_filter = info.no_filter.iter().any(|&v| v);
+    let all_edges_filtered = ctx.single_area();
 
     let w4 = info.w4;
     let single_slice = info.slices.len() == 1;
 
     // Each segment: 4 lines across an edge on the 8×8 grid, traversed in row-major order.
-    let (y_start, y_step, x_start, x_step) = if VERTICAL { (0, 4, 8, 8) } else { (8, 8, 0, 4) };
-    for yq in (y_start..h).step_by(y_step) {
+    let (y_start, y_step, x_start, x_step) = if VERTICAL {
+        (first, 4, 8, 8)
+    } else {
+        (first.next_multiple_of(8).max(8), 8, 0, 4)
+    };
+    for yq in (y_start..end).step_by(y_step) {
         let row_iq = (yq as usize >> 2) * w4;
         for xq in (x_start..w).step_by(x_step) {
             let iq = row_iq + (xq as usize >> 2);
@@ -366,7 +394,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
             };
 
             if VERTICAL {
-                let base = yq as usize * stride + (xq as usize - 4);
+                let base = (yq - first) as usize * stride + (xq as usize - 4);
                 let load = |plane: &[T], k: usize| -> [i32; 8] {
                     let row = &plane[base + k * stride..base + k * stride + 8];
                     [
@@ -450,7 +478,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
                 }
             } else {
                 // Horizontal edges: load the 8 contiguous 4-sample rows `p3..q3` once into registers.
-                let r_start = (yq as usize - 4) * stride + xq as usize;
+                let r_start = (yq - first - 4) as usize * stride + xq as usize;
                 let load4 = |r: usize| -> [i32; 4] {
                     let s = &plane[r..r + 4];
                     [s[0].to_i32(), s[1].to_i32(), s[2].to_i32(), s[3].to_i32()]
@@ -560,48 +588,50 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     }
 }
 
-/// Applies the chroma deblocking filter across vertical (`VERTICAL`) or horizontal edges.
-#[allow(clippy::too_many_arguments)]
+/// Applies the chroma deblocking filter across vertical (`VERTICAL`) or horizontal edges of the
+/// rows of component `c` from `first` on.
 fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
-    chroma_planes: &mut [Vec<T>],
+    c: usize,
+    plane: &mut [T],
+    first: u32,
     cw: u32,
-    ch: u32,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
+    ctx: FilterContext<'_>,
+    has_no_filter: bool,
 ) {
+    let FilterContext {
+        info,
+        sps,
+        pps,
+        layout,
+        ..
+    } = ctx;
     let (sw, sh) = sps.chroma_subsampling();
     let stride = cw as usize;
+    let end = first + (plane.len() / stride) as u32;
     let bit_depth = i32::from(sps.bit_depth_chroma);
     let max = (1 << bit_depth) - 1;
     let edge_bit = if VERTICAL { 1 } else { 2 };
     let any_edge = edge_bit | (edge_bit << 2);
     let chroma_type = sps.chroma_array_type();
-    let all_edges_filtered = info.slices.len() == 1
-        && pps
-            .tiles
-            .as_ref()
-            .is_none_or(|t| t.loop_filter_across_tiles_enabled_flag);
-    let has_no_filter = info.no_filter.iter().any(|&v| v);
+    let all_edges_filtered = ctx.single_area();
     let unit_y = (4 / sh).max(1) as usize;
     let unit_x = (4 / sw).max(1) as usize;
 
     let (yc_start, yc_step, xc_start, xc_step) = if VERTICAL {
-        (0, unit_y, 8, 8)
+        (first, unit_y, 8, 8)
     } else {
-        (8, 8, 0, unit_x)
+        (first.next_multiple_of(8).max(8), 8, 0, unit_x)
     };
-    for (idx, plane) in chroma_planes.iter_mut().enumerate() {
-        let pic_offset = i32::from(if idx == 0 {
+    {
+        let pic_offset = i32::from(if c == 1 {
             pps.pps_cb_qp_offset
         } else {
             pps.pps_cr_qp_offset
         });
         // Chroma edges lie on an 8×8 grid of chroma samples, traversed row-major in 4×4-luma groups.
-        for yc in (yc_start..ch).step_by(yc_step) {
+        for yc in (yc_start..end).step_by(yc_step) {
             let y_count = if VERTICAL {
-                (ch - yc).min(unit_y as u32) as usize
+                (end - yc).min(unit_y as u32) as usize
             } else {
                 1
             };
@@ -641,7 +671,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
                 };
                 if VERTICAL {
                     for dy in 0..y_count {
-                        let base = (yc as usize + dy) * stride + (xc as usize - 2);
+                        let base = ((yc - first) as usize + dy) * stride + (xc as usize - 2);
                         let s = &plane[base..base + 4];
                         let (p1, p0, q0, q1) =
                             (s[0].to_i32(), s[1].to_i32(), s[2].to_i32(), s[3].to_i32());
@@ -655,7 +685,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
                     }
                 } else {
                     for dx in 0..x_count {
-                        let base = (yc as usize - 2) * stride + xc as usize + dx;
+                        let base = (yc - first - 2) as usize * stride + xc as usize + dx;
                         let (p1, p0, q0, q1) = (
                             plane[base].to_i32(),
                             plane[base + stride].to_i32(),
@@ -676,115 +706,95 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     }
 }
 
-/// Applies SAO to `frame` in place (§8.7.3). `frame` must already be deblocked.
-///
-/// Band offset only reads the sample it writes, so a plane that uses it exclusively is processed
-/// in place. Edge offset reads neighbouring samples of the *pre-SAO* picture, so a plane that
-/// uses it is copied first — and only then.
-/// Applies SAO to `frame` in place (§8.7.3), reusing `scratch` when an edge-offset plane needs
-/// a pre-SAO copy. `frame` must already be deblocked.
-pub fn sao(
-    frame: &mut Frame,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
-    scratch: &mut Vec<u16>,
-) {
-    sao_planes(
-        &mut frame.planes,
-        frame.widths,
-        frame.heights,
-        info,
-        sps,
-        pps,
-        layout,
-        scratch,
-    );
-}
-
-pub(crate) fn sao_8(
-    frame: &mut Frame8,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
-    scratch: &mut Vec<u8>,
-) {
-    sao_planes(
-        &mut frame.planes,
-        frame.widths,
-        frame.heights,
-        info,
-        sps,
-        pps,
-        layout,
-        scratch,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sao_planes<T: PlaneSample>(
+/// Applies SAO in place to a deblocked picture (§8.7.3), one row of CTBs at a time, on a copy of
+/// that row in `scratch`: the samples before SAO.
+pub(crate) fn sao<T: PlaneSample>(
     planes: &mut [Vec<T>; 3],
     widths: [u32; 3],
     heights: [u32; 3],
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
+    ctx: FilterContext<'_>,
     scratch: &mut Vec<T>,
 ) {
-    let num_comps = if sps.chroma_array_type() != 0 { 3 } else { 1 };
-    let ctb = sps.ctb_size();
-    let num_ctb = (layout.width * layout.height) as usize;
-    for (c, dst_plane) in planes.iter_mut().enumerate().take(num_comps) {
-        let mut any_sao = false;
-        let mut has_edge = false;
-        for p in &info.sao[..num_ctb] {
-            let t = p.type_idx[c];
-            any_sao |= t != 0;
-            has_edge |= t == 2;
-        }
-        if !any_sao {
+    let num_comps = if ctx.sps.chroma_array_type() != 0 {
+        3
+    } else {
+        1
+    };
+    let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
+    let ctbs = ctx.layout.width as usize;
+    let used = |c: usize, cy: usize| {
+        let row = ctx.info.sao.chunks_exact(ctbs).nth(cy);
+        row.is_some_and(|row| row.iter().any(|p| p.type_idx[c] != 0))
+    };
+    let mut jobs = Vec::new();
+    for (c, plane) in planes.iter_mut().enumerate().take(num_comps) {
+        let stride = widths[c] as usize;
+        let sh = if c == 0 {
+            1
+        } else {
+            ctx.sps.chroma_subsampling().1
+        };
+        let rows = (ctx.sps.ctb_size() / sh) as usize * stride;
+        if rows == 0 {
             continue;
         }
-        let (pw, ph) = (widths[c], heights[c]);
-        if has_edge {
-            scratch.clear();
-            scratch.extend_from_slice(dst_plane);
-            sao_plane(
-                Some(scratch),
-                dst_plane,
-                c,
-                info,
-                sps,
-                pps,
-                layout,
-                ctb,
-                pw,
-                ph,
-            );
-        } else {
-            sao_plane(None, dst_plane, c, info, sps, pps, layout, ctb, pw, ph);
+        // The samples next to each row of CTBs, saved before that row or the other changes.
+        let mut above: Option<Vec<T>> = None;
+        let mut rest: &mut [T] = plane;
+        for cy in 0..ctx.layout.height as usize {
+            let (row, after) = rest.split_at_mut(rows.min(rest.len()));
+            rest = after;
+            if row.is_empty() {
+                break;
+            }
+            let last = &row[row.len() - stride..];
+            let next_above = used(c, cy + 1).then(|| last.to_vec());
+            if used(c, cy) {
+                let below = rest.get(..stride).map(<[T]>::to_vec);
+                jobs.push((c, cy as u32, row, above, below));
+            }
+            above = next_above;
         }
     }
+    run_jobs(
+        ctx.threads,
+        jobs,
+        scratch,
+        |scratch, (c, cy, row, above, below)| {
+            let stride = widths[c] as usize;
+            scratch.clear();
+            match above {
+                Some(line) => scratch.extend_from_slice(&line),
+                None => scratch.resize(stride, T::default()),
+            }
+            scratch.extend_from_slice(row);
+            scratch.extend_from_slice(&below.unwrap_or_default());
+            let size = (widths[c], heights[c]);
+            sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter);
+        },
+    );
 }
 
-/// Applies SAO to one colour plane. `src` is the pre-SAO copy used by edge offset; `None` means
-/// the plane holds no edge-offset CTB and may be filtered in place.
-#[allow(clippy::too_many_arguments)]
-fn sao_plane<T: PlaneSample>(
-    src: Option<&[T]>,
+/// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
+/// before SAO, after one line above them (any samples for the first row) and, except at the
+/// bottom of the picture, before one line below them.
+fn sao_ctb_row<T: PlaneSample>(
+    src: &[T],
     dst: &mut [T],
     c: usize,
-    info: &FilterInfo,
-    sps: &Sps,
-    pps: &Pps,
-    layout: &CtbLayout,
-    ctb: u32,
-    pw: u32,
-    ph: u32,
+    cy: u32,
+    (pw, ph): (u32, u32),
+    ctx: FilterContext<'_>,
+    has_no_filter: bool,
 ) {
+    let FilterContext {
+        info,
+        sps,
+        pps,
+        layout,
+        ..
+    } = ctx;
+    let ctb = sps.ctb_size();
     let (sw, sh) = if c == 0 {
         (1, 1)
     } else {
@@ -797,14 +807,9 @@ fn sao_plane<T: PlaneSample>(
         sps.bit_depth_chroma
     };
     let max = (1i32 << bit_depth) - 1;
-    let all_neighbours_ok = info.slices.len() == 1
-        && pps
-            .tiles
-            .as_ref()
-            .is_none_or(|t| t.loop_filter_across_tiles_enabled_flag);
-    let has_no_filter = info.no_filter.iter().any(|&v| v);
-    for rs in 0..layout.width * layout.height {
-        let params = &info.sao[rs as usize];
+    let all_neighbours_ok = ctx.single_area();
+    for cx in 0..layout.width {
+        let params = &info.sao[(cy * layout.width + cx) as usize];
         let type_idx = params.type_idx[c];
         if type_idx == 0 {
             continue;
@@ -813,8 +818,8 @@ fn sao_plane<T: PlaneSample>(
         if offsets == [0; 4] {
             continue;
         }
-        let x0 = (rs % layout.width) * ctb / sw;
-        let y0 = (rs / layout.width) * ctb / sh;
+        let x0 = cx * ctb / sw;
+        let y0 = cy * ctb / sh;
         let (x1, y1) = ((x0 + ctb / sw).min(pw), (y0 + ctb / sh).min(ph));
         let clean = !has_no_filter
             || (y0 * sh..y1 * sh).step_by(4).all(|yl| {
@@ -832,22 +837,11 @@ fn sao_plane<T: PlaneSample>(
             if clean {
                 let (xs, xe) = (x0 as usize, x1 as usize);
                 for y in y0..y1 {
-                    let row = y as usize * stride;
-                    if let Some(src) = src {
-                        for (d, &sv) in dst[row + xs..row + xe]
-                            .iter_mut()
-                            .zip(&src[row + xs..row + xe])
-                        {
-                            let v = sv.to_i32();
-                            let b = (v >> shift) as usize & 31;
-                            *d = T::from_clamped(v + band_lut[b], max);
-                        }
-                    } else {
-                        for d in &mut dst[row + xs..row + xe] {
-                            let v = d.to_i32();
-                            let b = (v >> shift) as usize & 31;
-                            *d = T::from_clamped(v + band_lut[b], max);
-                        }
+                    let row = (y - y0) as usize * stride;
+                    for d in &mut dst[row + xs..row + xe] {
+                        let v = d.to_i32();
+                        let b = (v >> shift) as usize & 31;
+                        *d = T::from_clamped(v + band_lut[b], max);
                     }
                 }
             } else {
@@ -856,15 +850,14 @@ fn sao_plane<T: PlaneSample>(
                         if info.no_filter[info.at(x * sw, y * sh)] {
                             continue;
                         }
-                        let i = y as usize * stride + x as usize;
-                        let v = src.map_or(dst[i], |s| s[i]).to_i32();
+                        let i = (y - y0) as usize * stride + x as usize;
+                        let v = dst[i].to_i32();
                         let b = (v >> shift) as usize & 31;
                         dst[i] = T::from_clamped(v + band_lut[b], max);
                     }
                 }
             }
         } else {
-            let src = src.expect("edge offset needs the pre-SAO picture");
             let (dx, dy): (i32, i32) = match params.eo_class[c] {
                 0 => (1, 0),
                 1 => (0, 1),
@@ -877,14 +870,15 @@ fn sao_plane<T: PlaneSample>(
             for y in y0..y1 {
                 let interior = clean && y > y0 && y + 1 < y1 && x1 > x0 + 2;
                 if interior {
-                    let row = y as usize * stride;
+                    let row = (y - y0) as usize * stride;
                     let (xs, xe) = ((x0 + 1) as usize, (x1 - 1) as usize);
                     let len = xe - xs;
-                    let a_start = ((row + xs) as isize - step) as usize;
-                    let b_start = ((row + xs) as isize + step) as usize;
+                    let at = row + stride + xs;
+                    let a_start = (at as isize - step) as usize;
+                    let b_start = (at as isize + step) as usize;
                     T::sao_eo_row(
                         &mut dst[row + xs..row + xe],
-                        &src[row + xs..row + xe],
+                        &src[at..at + len],
                         &src[a_start..a_start + len],
                         &src[b_start..b_start + len],
                         offsets,
@@ -926,10 +920,11 @@ fn sao_plane<T: PlaneSample>(
                     {
                         return;
                     }
-                    let i = y as usize * stride + x as usize;
-                    let v = src[i].to_i32();
-                    let a = src[ay as usize * stride + ax as usize].to_i32();
-                    let b = src[by as usize * stride + bx as usize].to_i32();
+                    let i = (y - y0) as usize * stride + x as usize;
+                    let at = i + stride;
+                    let v = src[at].to_i32();
+                    let a = src[(at as isize - step) as usize].to_i32();
+                    let b = src[(at as isize + step) as usize].to_i32();
                     let edge = (2 + (v - a).signum() + (v - b).signum()) as usize;
                     let off = eo[edge];
                     if off != 0 {

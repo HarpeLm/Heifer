@@ -43,6 +43,7 @@ pub mod slice;
 pub mod syntax;
 #[cfg(test)]
 mod testutil;
+mod wavefront;
 
 /// Errors produced while decoding an HEVC bitstream.
 #[derive(Debug, PartialEq, Eq)]
