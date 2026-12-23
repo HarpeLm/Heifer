@@ -426,15 +426,14 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
                     }
                     _ => {
                         let n = h.min(b.max_y + 1 - y);
-                        let last_val = plane.data[plane.idx(x - 1, y + n - 1)];
-                        for i in 0..n {
-                            let v = plane.data[plane.idx(x - 1, y + i)];
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], v);
-                        }
-                        for i in n..h {
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], last_val);
+                        let start = plane.idx(x - 1, y);
+                        let from_left = &mut plane.data[start..];
+                        match b.log2w {
+                            2 => horizontal::<4, S>(from_left, plane.stride, n, h),
+                            3 => horizontal::<8, S>(from_left, plane.stride, n, h),
+                            4 => horizontal::<16, S>(from_left, plane.stride, n, h),
+                            5 => horizontal::<32, S>(from_left, plane.stride, n, h),
+                            _ => horizontal::<64, S>(from_left, plane.stride, n, h),
                         }
                     }
                 }
@@ -534,6 +533,18 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             5 => smooth_or_paeth::<32, S>(out, stride, above, left, b),
             _ => smooth_or_paeth::<64, S>(out, stride, above, left, b),
         }
+    }
+}
+
+/// `H_PRED` on `W` columns and `h` rows: `out` starts with the sample on the left of the block, of
+/// which the first `n` rows are in the plane.
+fn horizontal<const W: usize, S: Sample>(out: &mut [S], stride: usize, n: usize, h: usize) {
+    let mut left = S::ZERO;
+    for (i, row) in out.chunks_mut(stride).take(h).enumerate() {
+        if i < n {
+            left = row[0];
+        }
+        *row[1..].first_chunk_mut().expect("W samples") = [left; W];
     }
 }
 
