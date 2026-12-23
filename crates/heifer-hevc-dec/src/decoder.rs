@@ -115,7 +115,8 @@ enum ReconState<'a> {
 impl<'a> ReconState<'a> {
     /// Threads only pay for themselves on pictures of some size.
     fn set_threads(&mut self, max_threads: usize) {
-        const PIXELS_PER_THREAD: usize = 1 << 17;
+        // Fuzzed pictures are small: they would never use threads.
+        const PIXELS_PER_THREAD: usize = if cfg!(fuzzing) { 1 << 10 } else { 1 << 17 };
         let threads =
             |[w, h, ..]: [u32; 2]| max_threads.min(w as usize * h as usize / PIXELS_PER_THREAD);
         match self {
