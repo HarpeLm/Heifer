@@ -54,6 +54,10 @@ image = ["dep:image"]
 heifer-tiff.workspace = true
 image = { version = "0.25.8", default-features = false, features = ["png"] }
 
+[[test]]
+name = "avif_sequence"
+required-features = ["avif"]
+
 # Tests of HEIC files need the decoder.
 [[test]]
 name = "decode"
