@@ -38,6 +38,20 @@ fn content_detection_from_memory() {
     assert_eq!(img.dimensions(), (3024, 4032));
 }
 
+/// The major brand can be a generic one, or that of a sequence, and name no still image codec.
+#[test]
+fn content_detection_with_other_major_brands() {
+    heifer::image_crate::register_image_decoder_hooks();
+    let rgb = [140u8; 64 * 48 * 3];
+    let mut file = heifer::encode_rgb8(64, 48, &rgb, &heifer::EncodeOptions::default()).unwrap();
+    for brand in [b"mif1", b"mif2", b"msf1", b"hevc", b"hevx"] {
+        file[8..12].copy_from_slice(brand);
+        let name = String::from_utf8_lossy(brand);
+        let img = image::load_from_memory(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(img.dimensions(), (64, 48), "{name}");
+    }
+}
+
 /// AVIF image sequences (`avis` brand, `.avis` extension) decode to their primary image.
 #[cfg(feature = "avif")]
 #[test]
