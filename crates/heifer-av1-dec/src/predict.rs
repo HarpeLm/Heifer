@@ -342,6 +342,10 @@ fn extend_edge(edge: &mut Edge, n: usize, len: usize) {
 }
 
 /// The intra prediction process: writes the predicted block into `plane`.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &mut Scratch) {
     let (w, h) = (1usize << b.log2w, 1usize << b.log2h);
     let (x, y) = (b.x, b.y);
@@ -538,7 +542,11 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
 }
 
 /// The smooth prediction processes and Paeth's, on `W` columns: `above` starts at the corner.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn smooth_or_paeth<const W: usize, S: Sample>(
     out: &mut [S],
     stride: usize,
@@ -608,7 +616,11 @@ fn smooth_or_paeth<const W: usize, S: Sample>(
 }
 
 /// The recursive intra prediction process (filter intra).
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn recursive<S: Sample>(
     out: &mut [S],
     stride: usize,
@@ -692,7 +704,11 @@ fn use_upsample(w: usize, h: usize, filter_type: bool, delta: i32) -> bool {
 }
 
 /// The intra edge filter process on `buf` (indices -1 and up), `sz` samples.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn edge_filter(buf: &mut Edge, sz: usize, strength: usize) {
     if strength == 0 {
         return;
@@ -788,7 +804,11 @@ fn position(idx: i32, up: u32) -> (i32, u16) {
 }
 
 /// The directional intra prediction process, on `W` columns.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn directional<const W: usize, S: Sample>(
     out: &mut [S],
     stride: usize,
@@ -888,7 +908,11 @@ fn directional<const W: usize, S: Sample>(
 /// Predicts the first columns of a block, `cols` or up to 3 more, from its left edge: column `j`
 /// starts `(j + 1) * step` 64ths of a sample after its first one. The samples of a column are next
 /// to each other on the edge: they are predicted by tiles of 4 columns and `R` rows.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn from_left<const R: usize, S: Sample>(
     out: &mut [S],
     stride: usize,
@@ -917,7 +941,11 @@ fn from_left<const R: usize, S: Sample>(
 }
 
 /// Turns 4 columns into rows. It is not inlined: in a larger function, its loop is not vectorized.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn transpose<const R: usize, S: Sample>(columns: &[[S; R]; 4], rows: &mut [[S; 4]; R]) {
     for i in 0..R {
         for j in 0..4 {
@@ -968,6 +996,10 @@ pub fn block_inter<S: Sample>(
 
 /// Like [`block_inter`], reusing `intermediate` and `pred` scratch buffers across blocks.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub fn block_inter_into<S: Sample>(
     src: &[S],
     stride: usize,
