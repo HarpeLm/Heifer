@@ -1268,11 +1268,62 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
     2 * (n * n - 16) + matrix_id * n * n
 }
 
+/// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
+/// `transposed`, from the samples along them: `refs[base]` is the one before the first.
+fn predict_lines(
+    n: usize,
+    refs: &[i32],
+    base: usize,
+    angle: i32,
+    transposed: bool,
+    pred: &mut [i32],
+) {
+    match n {
+        4 => predict_lines_of::<4>(refs, base, angle, transposed, pred),
+        8 => predict_lines_of::<8>(refs, base, angle, transposed, pred),
+        16 => predict_lines_of::<16>(refs, base, angle, transposed, pred),
+        _ => predict_lines_of::<32>(refs, base, angle, transposed, pred),
+    }
+}
+
+/// [`predict_lines`] for one size, which the compiler vectorizes.
+fn predict_lines_of<const N: usize>(
+    refs: &[i32],
+    base: usize,
+    angle: i32,
+    transposed: bool,
+    pred: &mut [i32],
+) {
+    let pred = &mut pred.as_chunks_mut::<N>().0[..N];
+    for (step, line) in (1..).zip(pred.iter_mut()) {
+        let step = step * angle;
+        let (index, fact) = (step >> 5, step & 31);
+        let start = (base as i32 + index + 1) as usize;
+        if fact == 0 {
+            line.copy_from_slice(&refs[start..start + N]);
+        } else {
+            let near = &refs[start..start + N + 1];
+            for (x, o) in line.iter_mut().enumerate() {
+                *o = ((32 - fact) * near[x] + fact * near[x + 1] + 16) >> 5;
+            }
+        }
+    }
+    if transposed {
+        for y in 0..N {
+            for x in y + 1..N {
+                (pred[y][x], pred[x][y]) = (pred[x][y], pred[y][x]);
+            }
+        }
+    }
+}
+
 /// Reference samples of an intra-predicted block, from
 /// [`Reconstructor::intra_references`].
 #[derive(Debug, Clone)]
 pub struct IntraReferences {
     samples: [i32; 4 * 32 + 1],
+    /// The filtered samples, for the modes that take them.
+    smoothed: [i32; 4 * 32 + 1],
     c: usize,
     n: usize,
 }
@@ -1487,22 +1538,27 @@ impl<'a> Reconstructor<'a, Frame> {
     pub fn intra_references(&self, c: usize, x0: u32, y0: u32, n: usize) -> IntraReferences {
         let mut samples = [0i32; 4 * 32 + 1];
         self.reference_samples_into(c, x0, y0, n, &mut samples);
-        IntraReferences { samples, c, n }
+        let mut smoothed = [0i32; 4 * 32 + 1];
+        if n != 4 && self.smooths_references(c) {
+            self.smooth_references(c, n, &samples, &mut smoothed);
+        }
+        IntraReferences {
+            samples,
+            smoothed,
+            c,
+            n,
+        }
     }
 
     /// Intra prediction with `mode` from reference samples given by
     /// [`intra_references`](Self::intra_references), into `pred` (row-major).
     pub fn predict_from(&self, refs: &IntraReferences, mode: u8, pred: &mut [i32]) {
-        let mut smooth = [0i32; 4 * 32 + 1];
-        self.predict_with(
-            refs.c,
-            refs.n,
-            mode,
-            false,
-            &refs.samples,
-            &mut smooth,
-            pred,
-        );
+        let samples = if self.takes_smoothed(refs.c, refs.n, mode) {
+            &refs.smoothed
+        } else {
+            &refs.samples
+        };
+        self.predict_mode(refs.c, refs.n, mode, false, samples, pred);
     }
 
     /// Like [`Sink::transform_block`], with the intra prediction of the block already
@@ -2080,6 +2136,83 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         smoothed: &mut [i32; 4 * 32 + 1],
         pred: &mut [i32],
     ) {
+        let mut refs = all_refs;
+        if self.takes_smoothed(c, n, mode) {
+            self.smooth_references(c, n, all_refs, smoothed);
+            refs = smoothed;
+        }
+        self.predict_mode(c, n, mode, transquant_bypass, refs, pred);
+    }
+
+    /// Whether some modes predict component `c` from filtered neighbouring samples (§8.4.4.2.3).
+    fn smooths_references(&self, c: usize) -> bool {
+        (c == 0 || self.sps.chroma_array_type() == 3)
+            && !self.sps.range_extension.intra_smoothing_disabled_flag
+    }
+
+    /// Whether `mode` takes the filtered samples.
+    fn takes_smoothed(&self, c: usize, n: usize, mode: u8) -> bool {
+        let mode = i32::from(mode);
+        let thres = match n {
+            4 => return false,
+            8 => 7,
+            16 => 1,
+            _ => 0,
+        };
+        mode != 1 && (mode - 26).abs().min((mode - 10).abs()) > thres && self.smooths_references(c)
+    }
+
+    /// Filters the reference samples (§8.4.4.2.3).
+    fn smooth_references(
+        &self,
+        c: usize,
+        n: usize,
+        refs: &[i32; 4 * 32 + 1],
+        smoothed: &mut [i32; 4 * 32 + 1],
+    ) {
+        let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
+        let total = 4 * n + 1;
+        let refs = &refs[..total];
+        let left = |r: &[i32], y: i32| r[(2 * n as i32 - 1 - y) as usize];
+        let top = |r: &[i32], x: i32| r[(2 * n as i32 + 1 + x) as usize];
+        let corner = refs[2 * n];
+        let n2 = 2 * n as i32;
+        let bi_int = self.sps.strong_intra_smoothing_enabled_flag
+            && c == 0
+            && n == 32
+            && (corner + top(refs, n2 - 1) - 2 * top(refs, n as i32 - 1)).abs()
+                < (1 << (bit_depth - 5))
+            && (corner + left(refs, n2 - 1) - 2 * left(refs, n as i32 - 1)).abs()
+                < (1 << (bit_depth - 5));
+        let f = &mut smoothed[..total];
+        f[0] = refs[0];
+        f[total - 1] = refs[total - 1];
+        if bi_int {
+            f[2 * n] = corner;
+            let (l63, t63) = (left(refs, 63), top(refs, 63));
+            for y in 0..63 {
+                f[(63 - y) as usize] = ((63 - y) * corner + (y + 1) * l63 + 32) >> 6;
+            }
+            for x in 0..63 {
+                f[(65 + x) as usize] = ((63 - x) * corner + (x + 1) * t63 + 32) >> 6;
+            }
+        } else {
+            for (dst, w) in f[1..total - 1].iter_mut().zip(refs.windows(3)) {
+                *dst = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
+            }
+        }
+    }
+
+    /// Intra prediction from the reference samples of the mode, filtered or not.
+    fn predict_mode(
+        &self,
+        c: usize,
+        n: usize,
+        mode: u8,
+        transquant_bypass: bool,
+        refs: &[i32; 4 * 32 + 1],
+        pred: &mut [i32],
+    ) {
         // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
         // the DC mode (§8.4.4.2.5) keeps its filter.
         let dc_filter = c == 0 && n < 32;
@@ -2087,53 +2220,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             && !(self.sps.range_extension.implicit_rdpcm_enabled_flag && transquant_bypass);
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let total = 4 * n + 1;
-        let mut refs: &[i32] = &all_refs[..total];
+        let refs = &refs[..total];
         // p[-1][y] = left(y), p[x][-1] = top(x), with -1 meaning the corner.
         let left = |r: &[i32], y: i32| r[(2 * n as i32 - 1 - y) as usize];
         let top = |r: &[i32], x: i32| r[(2 * n as i32 + 1 + x) as usize];
-
-        // Filtering of neighbouring samples (§8.4.4.2.3).
-        let filter_allowed = (c == 0 || self.sps.chroma_array_type() == 3)
-            && !self.sps.range_extension.intra_smoothing_disabled_flag;
-        if filter_allowed && mode != 1 && n != 4 {
-            let min_dist = (i32::from(mode) - 26)
-                .abs()
-                .min((i32::from(mode) - 10).abs());
-            let thres = match n {
-                8 => 7,
-                16 => 1,
-                _ => 0,
-            };
-            if min_dist > thres {
-                let corner = refs[2 * n];
-                let n2 = 2 * n as i32;
-                let bi_int = self.sps.strong_intra_smoothing_enabled_flag
-                    && c == 0
-                    && n == 32
-                    && (corner + top(refs, n2 - 1) - 2 * top(refs, n as i32 - 1)).abs()
-                        < (1 << (bit_depth - 5))
-                    && (corner + left(refs, n2 - 1) - 2 * left(refs, n as i32 - 1)).abs()
-                        < (1 << (bit_depth - 5));
-                let f = &mut smoothed[..total];
-                f[0] = refs[0];
-                f[total - 1] = refs[total - 1];
-                if bi_int {
-                    f[2 * n] = corner;
-                    let (l63, t63) = (left(refs, 63), top(refs, 63));
-                    for y in 0..63 {
-                        f[(63 - y) as usize] = ((63 - y) * corner + (y + 1) * l63 + 32) >> 6;
-                    }
-                    for x in 0..63 {
-                        f[(65 + x) as usize] = ((63 - x) * corner + (x + 1) * t63 + 32) >> 6;
-                    }
-                } else {
-                    for (dst, w) in f[1..total - 1].iter_mut().zip(refs.windows(3)) {
-                        *dst = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
-                    }
-                }
-                refs = &smoothed[..total];
-            }
-        }
 
         let max = (1 << bit_depth) - 1;
         let n_i = n as i32;
@@ -2201,23 +2291,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 // j runs along the prediction direction: rows for vertical modes. Rows are
                 // computed contiguously (vectorizable), then transposed for horizontal modes.
                 if vertical && angle >= 0 {
-                    let ref_base = 2 * n;
-                    for (j, line) in pred.chunks_exact_mut(n).enumerate() {
-                        let step = (j as i32 + 1) * angle;
-                        let idx = step >> 5;
-                        let fact = step & 31;
-                        let start = (idx + 1 + ref_base as i32) as usize;
-                        if fact == 0 {
-                            line.copy_from_slice(&refs[start..start + n]);
-                        } else {
-                            let w0 = 32 - fact;
-                            let s0 = &refs[start..start + n];
-                            let s1 = &refs[start + 1..start + n + 1];
-                            for ((o, &a), &b) in line.iter_mut().zip(s0).zip(s1) {
-                                *o = (w0 * a + fact * b + 16) >> 5;
-                            }
-                        }
-                    }
+                    predict_lines(n, refs, 2 * n, angle, false, pred);
                 } else {
                     let mut r = [0i32; 3 * 32 + 1];
                     let main = |i: i32| {
@@ -2250,29 +2324,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                             r[(x + n_i) as usize] = main(x);
                         }
                     }
-                    for (j, line) in pred.chunks_exact_mut(n).enumerate() {
-                        let step = (j as i32 + 1) * angle;
-                        let idx = step >> 5;
-                        let fact = step & 31;
-                        let start = (idx + 1 + n_i) as usize;
-                        if fact == 0 {
-                            line.copy_from_slice(&r[start..start + n]);
-                        } else {
-                            let w0 = 32 - fact;
-                            let s0 = &r[start..start + n];
-                            let s1 = &r[start + 1..start + n + 1];
-                            for ((o, &a), &b) in line.iter_mut().zip(s0).zip(s1) {
-                                *o = (w0 * a + fact * b + 16) >> 5;
-                            }
-                        }
-                    }
-                    if !vertical {
-                        for y in 0..n {
-                            for x in y + 1..n {
-                                pred.swap(y * n + x, x * n + y);
-                            }
-                        }
-                    }
+                    predict_lines(n, &r, n, angle, !vertical, pred);
                 }
             }
         }
