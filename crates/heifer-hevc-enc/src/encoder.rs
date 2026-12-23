@@ -1318,9 +1318,9 @@ fn encode_kind_sharing(
             if row_ctbs > 1 {
                 ctx = starts[starts.len() - 1];
                 let first = (starts.len() - 1) * row_ctbs;
-                for i in first..first + 2 {
+                for (i, bins) in blocks.iter().enumerate().skip(first).take(2) {
                     write_sao(i, &mut ctx, &mut ArithmeticEncoder::new());
-                    crate::estimate::replay_contexts(&blocks[i], &mut ctx);
+                    crate::estimate::replay_contexts(bins, &mut ctx);
                 }
             }
             starts.push(ctx);
@@ -1424,6 +1424,16 @@ impl Tb {
     fn coded(&self) -> bool {
         !self.levels.is_empty()
     }
+}
+
+/// Chroma blocks coded in an earlier trial of a coding unit.
+struct UnitChroma {
+    mode: u8,
+    tbs: Vec<Tb>,
+    /// [`Encoder::steady_transform_skip`] before they were coded, and what they added to the
+    /// transform skip statistics.
+    steady: Option<bool>,
+    ts_trials: (u32, u32),
 }
 
 /// How one prediction block of a partitioned coding unit is coded.
@@ -1839,9 +1849,8 @@ struct Encoder<'a> {
     /// Chroma mode chosen for a luma mode, in the current coding unit.
     chroma_choice: Option<u8>,
     /// Chroma blocks of the current coding unit coded as one transform unit, by chroma mode, to
-    /// reuse with the other luma modes: with the transform skip statistics before and their
-    /// change.
-    chroma_blocks_cache: Vec<(u8, Vec<Tb>, Option<bool>, (u32, u32))>,
+    /// reuse with the other luma modes.
+    unit_chroma: Vec<UnitChroma>,
     /// Coding units chosen of each kind, then transform-skipped blocks, for tests.
     kinds: [usize; 4],
     /// Rate cost of a level made significant or zero, for sign data hiding, in units of the
@@ -1981,7 +1990,7 @@ impl<'a> Encoder<'a> {
             exact: vec![0.0; 32 * 32],
             kinds: [0; 4],
             chroma_choice: None,
-            chroma_blocks_cache: Vec::new(),
+            unit_chroma: Vec::new(),
             rdoq: RdoqScratch::new(),
             last_satd: 0.0,
             mode_cache: None,
@@ -3909,23 +3918,25 @@ impl<'a> Encoder<'a> {
             return self.chroma_blocks(xc, yc, log2_size, mode);
         }
         let steady = self.steady_transform_skip();
-        let known = self
-            .chroma_blocks_cache
-            .iter()
-            .find(|(m, _, before, _)| *m == mode && (log2_size > 2 || steady == *before));
-        if let Some((_, tbs, before, (trials, wins))) = known
-            && (log2_size > 2 || before.is_some())
-        {
+        let known = self.unit_chroma.iter().find(|known| {
+            let same_trials = steady.is_some() && steady == known.steady;
+            known.mode == mode && (log2_size > 2 || same_trials)
+        });
+        if let Some(known) = known {
+            let (trials, wins) = known.ts_trials;
             self.ts_trials.0 += trials;
             self.ts_trials.1 += wins;
-            self.kinds[3] += *wins as usize;
-            return Some(tbs.clone());
+            self.kinds[3] += wins as usize;
+            return Some(known.tbs.clone());
         }
         let (trials, wins) = self.ts_trials;
         let tbs = self.chroma_blocks(xc, yc, log2_size, mode)?;
-        let change = (self.ts_trials.0 - trials, self.ts_trials.1 - wins);
-        self.chroma_blocks_cache
-            .push((mode, tbs.clone(), steady, change));
+        self.unit_chroma.push(UnitChroma {
+            mode,
+            tbs: tbs.clone(),
+            steady,
+            ts_trials: (self.ts_trials.0 - trials, self.ts_trials.1 - wins),
+        });
         Some(tbs)
     }
 
@@ -4100,7 +4111,7 @@ impl<'a> Encoder<'a> {
             _ => self.choose_modes(x0, y0, log2_size.min(LOG2_MAX_TB), mpm, mode_count),
         };
         self.chroma_choice = None;
-        self.chroma_blocks_cache.clear();
+        self.unit_chroma.clear();
 
         // (cost, distortion, kind, mode, residual, snapshot after coding)
         let mut best = None;
@@ -6401,6 +6412,14 @@ mod tests {
                     "{w}x{h} mono {mono}, {threads} threads"
                 );
             }
+            // Threads that join while the picture is coded.
+            let spare = SpareThreads::default();
+            spare.give(3);
+            let config = EncoderConfig::default().with_qp(30);
+            let (w, h) = (w as u32, h as u32);
+            let shared = encode_picture16_sharing(w, h, planes, &options, &config, Some(&spare));
+            assert!(shared.unwrap().annex_b() == one, "{w}x{h} mono {mono}");
+            assert_eq!(spare.take(4), 3, "every thread is given back");
         }
     }
 }
