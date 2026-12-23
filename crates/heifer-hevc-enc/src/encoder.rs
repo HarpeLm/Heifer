@@ -60,7 +60,8 @@ pub enum SpeedPreset {
     /// Thorough local search: wider motion search window and full partition trials.
     Slow,
     /// The fastest encoding of still pictures, all decided from the source and coded in one pass.
-    /// The same as [`Fast`](Self::Fast) for sequences, 4:2:2 and lossless pictures.
+    /// Lossless pictures try fewer modes than with [`Fast`](Self::Fast); sequences and 4:2:2
+    /// pictures are the same.
     Fastest,
 }
 
@@ -397,27 +398,141 @@ pub fn encode_picture16_sharing(
     config: &EncoderConfig,
     spare: Option<&SpareThreads>,
 ) -> Result<EncodedPicture, Error> {
-    if options.lossless
-        && matches!(
-            options.chroma_format,
-            ChromaFormat::Monochrome | ChromaFormat::Chroma444
-        )
-    {
+    if has_fast_engine(options, config) {
         check_planes(width, height, &planes, options.chroma_format, config.qp)?;
-        return Ok(crate::fast::encode_lossless(width, height, planes, config));
-    }
-    if (config.speed == SpeedPreset::Fastest
-        || config.speed == SpeedPreset::Fast && crate::fast::SEARCHES_FAST)
-        && !options.lossless
-        && options.chroma_format != ChromaFormat::Chroma422
-    {
-        check_planes(width, height, &planes, options.chroma_format, config.qp)?;
-        return Ok(crate::fast::encode_lossy(
-            width, height, planes, options, config,
-        ));
+        let half = usize::from(options.chroma_format == ChromaFormat::Chroma420);
+        let (cb, cr) = planes.chroma.unwrap_or_default();
+        let w = width as usize;
+        let read = |first: usize, out: [&mut [u16]; 3]| {
+            let chroma = (first >> half) * w.div_ceil(1 << half);
+            let from = [first * w, chroma, chroma];
+            for ((out, plane), from) in out.into_iter().zip([planes.y, cb, cr]).zip(from) {
+                if !out.is_empty() {
+                    out.copy_from_slice(&plane[from..][..out.len()]);
+                }
+            }
+        };
+        let rows = Rows16 {
+            bit_depth: planes.bit_depth,
+            read: &read,
+        };
+        return Ok(encode_fast(width, height, &rows, options, config));
     }
     encode_kind_sharing(width, height, planes, options, config, Kind::Still, spare)
         .map(|(picture, ..)| picture)
+}
+
+/// A picture that the encoder reads a few lines at a time, as it needs them. The whole of its
+/// planes may then never be in memory.
+#[derive(Clone, Copy)]
+pub struct Rows16<'a> {
+    /// Bits per sample, 8 to 10.
+    pub bit_depth: u8,
+    /// Called with the number of a luma line, always even, and the luma, Cb and Cr planes from
+    /// that line on (from half of it for 4:2:0 chroma): fills as many whole lines as they hold.
+    /// Planes that are not needed are empty. Several threads call it, for the same lines at times.
+    pub read: &'a (dyn Fn(usize, [&mut [u16]; 3]) + Sync),
+}
+
+/// Like [`encode_picture16_sharing`], with the samples read as they are needed. Presets that
+/// search most still hold the whole planes.
+pub fn encode_rows16(
+    width: u32,
+    height: u32,
+    rows: &Rows16<'_>,
+    options: &CodingOptions,
+    config: &EncoderConfig,
+    spare: Option<&SpareThreads>,
+) -> Result<EncodedPicture, Error> {
+    check_picture(width, height, rows.bit_depth, config.qp)?;
+    if has_fast_engine(options, config) {
+        // The engine relies on the depth: larger samples are cut, then reported.
+        let used = std::sync::atomic::AtomicU16::new(0);
+        let read = |first: usize, mut out: [&mut [u16]; 3]| {
+            (rows.read)(first, out.each_mut().map(|p| &mut p[..]));
+            let bits = out
+                .iter()
+                .flat_map(|p| p.iter())
+                .fold(0, |bits, &v| bits | v);
+            if bits >> rows.bit_depth != 0 {
+                used.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+                let max = (1 << rows.bit_depth) - 1;
+                out.iter_mut()
+                    .flat_map(|p| p.iter_mut())
+                    .for_each(|v| *v &= max);
+            }
+        };
+        let checked = Rows16 {
+            bit_depth: rows.bit_depth,
+            read: &read,
+        };
+        let picture = encode_fast(width, height, &checked, options, config);
+        if used.into_inner() != 0 {
+            return Err(Error::InvalidInput(TOO_LARGE));
+        }
+        return Ok(picture);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = chroma_size(w, h, options.chroma_format);
+    let (mut y, mut cb, mut cr) = (vec![0; w * h], vec![0; cw * ch], vec![0; cw * ch]);
+    // Starting a thread takes as long as reading ten thousand pixels.
+    let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 16 };
+    let threads = config.threads.min(w * h / per_thread).max(1);
+    let band = h.div_ceil(threads).next_multiple_of(2);
+    let chroma_band = if ch < h { band / 2 } else { band };
+    if threads == 1 {
+        (rows.read)(0, [&mut y, &mut cb, &mut cr]);
+    } else {
+        std::thread::scope(|scope| {
+            let mut chroma = [&mut cb, &mut cr].map(|p| p.chunks_mut((chroma_band * cw).max(1)));
+            for (i, y) in y.chunks_mut(band * w).enumerate() {
+                let [cb, cr] = chroma.each_mut().map(|p| p.next().unwrap_or_default());
+                scope.spawn(move || (rows.read)(i * band, [y, cb, cr]));
+            }
+        });
+    }
+    let planes = Planes16 {
+        y: &y,
+        chroma: (cw > 0).then_some((&cb, &cr)),
+        bit_depth: rows.bit_depth,
+    };
+    encode_picture16_sharing(width, height, planes, options, config, spare)
+}
+
+/// Whether the fast engine codes such pictures.
+fn has_fast_engine(options: &CodingOptions, config: &EncoderConfig) -> bool {
+    if options.lossless {
+        return matches!(
+            options.chroma_format,
+            ChromaFormat::Monochrome | ChromaFormat::Chroma444
+        );
+    }
+    match config.speed {
+        SpeedPreset::Fastest | SpeedPreset::Fast => {
+            options.chroma_format != ChromaFormat::Chroma422
+        }
+        // In 4:4:4 the other engine keeps the colours better.
+        SpeedPreset::Medium => matches!(
+            options.chroma_format,
+            ChromaFormat::Monochrome | ChromaFormat::Chroma420
+        ),
+        SpeedPreset::Slow => false,
+    }
+}
+
+fn encode_fast(
+    width: u32,
+    height: u32,
+    rows: &Rows16<'_>,
+    options: &CodingOptions,
+    config: &EncoderConfig,
+) -> EncodedPicture {
+    if options.lossless {
+        let mono = options.chroma_format == ChromaFormat::Monochrome;
+        crate::fast::encode_lossless(width, height, rows, mono, config)
+    } else {
+        crate::fast::encode_lossy(width, height, rows, options, config)
+    }
 }
 
 /// One picture emitted by [`SequenceEncoder::push`] / [`SequenceEncoder::flush`], in decoding
@@ -954,34 +1069,83 @@ fn aq_qps_grid(
 /// The chroma QP offset of a picture. The table of §8.6.1 lowers the chroma QP in 4:2:0 only;
 /// 4:4:4 codes four times as many chroma samples, more coarsely where luma holds most of the
 /// detail. Where chroma holds as much (coloured noise, saturated graphics), it is coded finely.
-pub(crate) fn chroma_qp_offset(planes: &Planes16<'_>, w: usize, options: &CodingOptions) -> i32 {
-    let Some((cb, cr)) = planes.chroma else {
-        return 0;
-    };
+pub(crate) fn chroma_qp_offset(
+    [y, cb, cr]: &[Detail; 3],
+    bit_depth: u8,
+    options: &CodingOptions,
+) -> i32 {
     if options.chroma_format != ChromaFormat::Chroma444 || options.lossless {
         return 0;
     }
-    // The mean variance of the whole 8×8 blocks, in 8-bit units.
-    let scale = 4f64.powi(i32::from(planes.bit_depth - 8));
-    let detail = |plane: &[u16]| -> f64 {
-        let (mut sum, mut blocks) = (0u64, 0u64);
-        for rows in plane.chunks_exact(8 * w) {
-            for x in (0..w / 8 * 8).step_by(8) {
-                let (mut s, mut sq) = (0u64, 0u64);
-                for &v in (0..8).flat_map(|y| &rows[y * w + x..][..8]) {
-                    s += u64::from(v);
-                    sq += u64::from(v) * u64::from(v);
-                }
-                sum += 64 * sq - s * s;
-                blocks += 1;
-            }
-        }
-        sum as f64 / (4096 * blocks.max(1)) as f64 / scale
-    };
-    if detail(cb) + detail(cr) < 0.8 * detail(planes.y) {
+    if cb.mean(bit_depth) + cr.mean(bit_depth) < 0.8 * y.mean(bit_depth) {
         3
     } else {
         -1
+    }
+}
+
+/// The variance of the whole 8×8 blocks of a plane.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Detail {
+    sum: u64,
+    blocks: u64,
+}
+
+impl Detail {
+    /// Of lines of `stride` samples, the first `w` of which count.
+    pub(crate) fn of(plane: &[u16], stride: usize, w: usize) -> Self {
+        let mut detail = Self::default();
+        for rows in plane.chunks_exact(8 * stride) {
+            for x in (0..w / 8 * 8).step_by(8) {
+                let (mut s, mut sq) = (0u64, 0u64);
+                for &v in (0..8).flat_map(|y| &rows[y * stride + x..][..8]) {
+                    s += u64::from(v);
+                    sq += u64::from(v) * u64::from(v);
+                }
+                detail.sum += 64 * sq - s * s;
+                detail.blocks += 1;
+            }
+        }
+        detail
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.sum += other.sum;
+        self.blocks += other.blocks;
+    }
+
+    /// The mean, in 8-bit units.
+    pub(crate) fn mean(&self, bit_depth: u8) -> f64 {
+        let scale = 4f64.powi(i32::from(bit_depth - 8));
+        self.sum as f64 / (4096 * self.blocks.max(1)) as f64 / scale
+    }
+}
+
+const TOO_LARGE: &str = "sample larger than the bit depth allows";
+
+/// Checks the size, depth and QP of a picture.
+fn check_picture(width: u32, height: u32, bit_depth: u8, qp: u8) -> Result<(), Error> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(Error::InvalidInput(
+            "picture size must be 1 to 16384 pixels",
+        ));
+    }
+    if qp > 51 {
+        return Err(Error::InvalidInput("QP must be 0 to 51"));
+    }
+    if !(8..=10).contains(&bit_depth) {
+        return Err(Error::InvalidInput("bit depth must be 8 to 10"));
+    }
+    Ok(())
+}
+
+/// The width and height of the chroma planes.
+fn chroma_size(w: usize, h: usize, format: ChromaFormat) -> (usize, usize) {
+    match format {
+        ChromaFormat::Monochrome => (0, 0),
+        ChromaFormat::Chroma420 => (w.div_ceil(2), h.div_ceil(2)),
+        ChromaFormat::Chroma422 => (w.div_ceil(2), h),
+        ChromaFormat::Chroma444 => (w, h),
     }
 }
 
@@ -993,23 +1157,11 @@ fn check_planes(
     format: ChromaFormat,
     qp: u8,
 ) -> Result<(), Error> {
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(Error::InvalidInput(
-            "picture size must be 1 to 16384 pixels",
-        ));
-    }
-    if qp > 51 {
-        return Err(Error::InvalidInput("QP must be 0 to 51"));
-    }
-    if !(8..=10).contains(&planes.bit_depth) {
-        return Err(Error::InvalidInput("bit depth must be 8 to 10"));
-    }
+    check_picture(width, height, planes.bit_depth, qp)?;
     let chroma = planes.chroma.map_or([&[][..]; 2], |(cb, cr)| [cb, cr]);
     let used = |plane: &[u16]| plane.iter().fold(0, |bits, &v| bits | v);
     if (used(planes.y) | used(chroma[0]) | used(chroma[1])) >> planes.bit_depth != 0 {
-        return Err(Error::InvalidInput(
-            "sample larger than the bit depth allows",
-        ));
+        return Err(Error::InvalidInput(TOO_LARGE));
     }
     let (w, h) = (width as usize, height as usize);
     if planes.y.len() != w * h {
@@ -1017,12 +1169,7 @@ fn check_planes(
             "luma plane size does not match the picture",
         ));
     }
-    let (cw, ch) = match format {
-        ChromaFormat::Monochrome => (0, 0),
-        ChromaFormat::Chroma420 => (w.div_ceil(2), h.div_ceil(2)),
-        ChromaFormat::Chroma422 => (w.div_ceil(2), h),
-        ChromaFormat::Chroma444 => (w, h),
-    };
+    let (cw, ch) = chroma_size(w, h, format);
     match (planes.chroma, format) {
         (
             Some((cb, cr)),
@@ -1116,7 +1263,13 @@ fn encode_kind_sharing(
             && matches!(kind, Kind::Still)
             && height.next_multiple_of(8).div_ceil(1 << LOG2_CTB) > 1,
         chroma_qp_offset: if matches!(kind, Kind::Still) {
-            chroma_qp_offset(&planes, w, options)
+            let details = match planes.chroma {
+                Some((cb, cr)) if options.chroma_format == ChromaFormat::Chroma444 => {
+                    [planes.y, cb, cr].map(|p| Detail::of(p, w, w))
+                }
+                _ => [Detail::default(); 3],
+            };
+            chroma_qp_offset(&details, planes.bit_depth, options)
         } else {
             0 // the pictures of a sequence share one PPS
         },
@@ -5335,12 +5488,8 @@ mod tests {
             .collect();
         let flat = vec![128u16; 32 * 32];
         let offset = |y, c, format, lossless| {
-            let planes = Planes16 {
-                y,
-                chroma: Some((c, c)),
-                bit_depth: 8,
-            };
-            chroma_qp_offset(&planes, 32, &CodingOptions::new(format, lossless))
+            let details = [y, c, c].map(|p: &Vec<u16>| Detail::of(p, 32, 32));
+            chroma_qp_offset(&details, 8, &CodingOptions::new(format, lossless))
         };
         assert_eq!(offset(&noise, &flat, ChromaFormat::Chroma444, false), 3);
         assert_eq!(offset(&flat, &noise, ChromaFormat::Chroma444, false), -1);
