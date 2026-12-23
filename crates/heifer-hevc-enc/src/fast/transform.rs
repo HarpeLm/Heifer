@@ -153,6 +153,29 @@ pub(crate) fn inverse<const N: usize, const H: usize>(
     out
 }
 
+/// [`DST4`] as `[position][frequency]`.
+static DST4_BY_POSITION: [[i32; 4]; 4] = {
+    let mut t = [[0; 4]; 4];
+    let mut i = 0;
+    while i < 16 {
+        t[i % 4][i / 4] = DST4[i / 4][i % 4];
+        i += 1;
+    }
+    t
+};
+
+/// The sum of four rows of weights, each times a value.
+#[inline(always)]
+fn weigh4(values: [i32; 4], weights: &[[i32; 4]; 4]) -> [i32; 4] {
+    let mut sum = [0; 4];
+    for (v, w) in values.into_iter().zip(weights) {
+        for (s, w) in sum.iter_mut().zip(w) {
+            *s += v * w;
+        }
+    }
+    sum
+}
+
 /// Forward DST of 4×4 intra luma blocks.
 #[inline(always)]
 pub(crate) fn forward_dst(r: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
@@ -161,10 +184,8 @@ pub(crate) fn forward_dst(r: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
     for (out, basis) in out.iter_mut().zip(&DST4) {
         let mut row = [0; 4];
         weigh(r, basis, &mut row, 1 << shift1 >> 1);
-        for (l, o) in out.iter_mut().enumerate() {
-            let sum: i32 = (0..4).map(|x| DST4[l][x] * (row[x] >> shift1)).sum();
-            *o = (sum + 128) >> 8;
-        }
+        let row = row.map(|v| v >> shift1);
+        *out = weigh4(row, &DST4_BY_POSITION).map(|v| (v + 128) >> 8);
     }
     out
 }
@@ -178,10 +199,7 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
         let mut row = [0; 4];
         weigh(c, &DST4.map(|b| b[y]), &mut row, 64);
         let row = row.map(|v| (v >> 7).clamp(-32768, 32767));
-        for (x, o) in out.iter_mut().enumerate() {
-            let sum: i32 = (0..4).map(|k| DST4[k][x] * row[k]).sum();
-            *o = (sum + (1 << (shift2 - 1))) >> shift2;
-        }
+        *out = weigh4(row, &DST4).map(|v| (v + (1 << (shift2 - 1))) >> shift2);
     }
     out
 }

@@ -675,10 +675,17 @@ impl<'a> HeifFile<'a> {
 pub fn hevc_annex_b_into(config: &HevcConfig, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     out.clear();
     out.reserve(data.len() + 256);
-    for nal in &config.nal_units {
+    for nal in hevc_nal_units(config, data)? {
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);
     }
+    Ok(())
+}
+
+/// The NAL units of an HEVC picture, without copying them: the parameter sets of `config`, then
+/// the length-prefixed ones of `data` (an item's data or a track sample).
+pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<&'n [u8]>, Error> {
+    let mut units: Vec<&[u8]> = config.nal_units.iter().map(|nal| &nal[..]).collect();
     let len_size = usize::from(config.nal_length_size);
     let mut rest: &[u8] = data;
     while !rest.is_empty() {
@@ -695,13 +702,11 @@ pub fn hevc_annex_b_into(config: &HevcConfig, data: &[u8], out: &mut Vec<u8>) ->
         // bytes too long and overlaps the following Exif item, whose leading zero
         // exif_tiff_header_offset reads as such a prefix. Tolerate it like ffmpeg, which skips
         // NAL units of size 0, instead of emitting a bare start code the decoder cannot parse.
-        if nal.is_empty() {
-            continue;
+        if !nal.is_empty() {
+            units.push(nal);
         }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
     }
-    Ok(())
+    Ok(units)
 }
 
 /// An Annex B HEVC stream: the parameter sets of `config`, then the length-prefixed NAL units of

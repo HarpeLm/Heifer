@@ -6,7 +6,9 @@ use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterPar
 use crate::inter;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
-use crate::syntax::{CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock};
+use crate::syntax::{
+    CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, next_mark, reset_grid,
+};
 
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
 pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
@@ -1344,10 +1346,12 @@ pub struct Reconstructor<'a, F = Frame> {
     single_tile: bool,
     /// The picture being reconstructed (coded size, before cropping).
     pub frame: F,
-    /// Slice that reconstructed each 4×4 luma block (`u32::MAX` = not yet).
-    decoded: Vec<u32>,
+    /// Mark of the slice that reconstructed each 4×4 luma block (0 = not yet).
+    decoded: Vec<u8>,
     w4: usize,
     slice_addr: u32,
+    /// What the current slice writes in `decoded`.
+    slice_mark: u8,
     slice_cb_qp_offset: i32,
     slice_cr_qp_offset: i32,
     /// Luma residual of the current transform unit, for cross-component prediction (4:4:4).
@@ -1377,7 +1381,7 @@ pub struct Reconstructor<'a, F = Frame> {
 #[derive(Debug, Default)]
 pub struct ReconstructorBuffers {
     pub(crate) frame: Frame,
-    decoded: Vec<u32>,
+    decoded: Vec<u8>,
     luma_residual: Vec<i32>,
     scratch: Vec<i32>,
     factors: Vec<u8>,
@@ -1409,8 +1413,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
     let layout = CtbLayout::new(sps, pps);
     frame.reset(sps);
     buf.filter_info.reset(sps, &layout);
-    buf.decoded.clear();
-    buf.decoded.resize(w4 * h4, u32::MAX);
+    reset_grid(&mut buf.decoded, w4 * h4);
     buf.luma_residual.clear();
     buf.luma_residual.resize(32 * 32, 0);
     buf.scratch.clear();
@@ -1430,6 +1433,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         decoded: buf.decoded,
         w4,
         slice_addr: 0,
+        slice_mark: 1,
         slice_cb_qp_offset: 0,
         slice_cr_qp_offset: 0,
         luma_residual: buf.luma_residual,
@@ -1693,7 +1697,11 @@ impl<'a, F> Reconstructor<'a, F> {
     /// Must be called before the blocks of each slice segment.
     pub fn start_slice(&mut self, header: &crate::slice::SliceHeader) {
         if !header.dependent_slice_segment_flag {
-            self.slice_addr = header.slice_segment_address;
+            // An encoder may start the same slice again.
+            if self.slice_addr != header.slice_segment_address {
+                self.slice_addr = header.slice_segment_address;
+                next_mark(&mut self.slice_mark, &mut self.decoded);
+            }
         }
         self.slice_cb_qp_offset = i32::from(header.slice_cb_qp_offset);
         self.slice_cr_qp_offset = i32::from(header.slice_cr_qp_offset);
@@ -1828,7 +1836,7 @@ impl<'a, F> Reconstructor<'a, F> {
             let h4 = self.decoded.len() / self.w4;
             for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(h4) {
                 for xx in (x as usize >> 2)..((x + w) as usize).div_ceil(4).min(self.w4) {
-                    self.decoded[yy * self.w4 + xx] = u32::MAX;
+                    self.decoded[yy * self.w4 + xx] = 0;
                 }
             }
         }
@@ -1844,7 +1852,7 @@ impl<'a, F> Reconstructor<'a, F> {
         }
         for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(h4) {
             let row = yy * self.w4;
-            self.decoded[row + x4..row + x4_end].fill(self.slice_addr);
+            self.decoded[row + x4..row + x4_end].fill(self.slice_mark);
         }
     }
 
@@ -1866,7 +1874,7 @@ impl<'a, F> Reconstructor<'a, F> {
             return false;
         }
         let (xn, yn) = (xn as u32, yn as u32);
-        if self.decoded[(yn as usize >> 2) * self.w4 + (xn as usize >> 2)] != self.slice_addr {
+        if self.decoded[(yn as usize >> 2) * self.w4 + (xn as usize >> 2)] != self.slice_mark {
             return false;
         }
         if self.single_tile {
@@ -1937,7 +1945,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let shu = sh as usize;
             let x4_left = ((x0u - 1) * swu) >> 2;
             let y4_above = ((y0u - 1) * shu) >> 2;
-            let addr = self.slice_addr;
+            let addr = self.slice_mark;
             let try_fast = |refs: &mut [i32]| -> bool {
                 if self.decoded[y4_above * self.w4 + x4_left] != addr {
                     return false;
@@ -2019,7 +2027,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             while k < 2 * n {
                 let y = y0u + k;
                 let len = (unit_y - y % unit_y).min(2 * n - k);
-                if self.decoded[((y * sh as usize) >> 2) * self.w4 + x4_left] == self.slice_addr {
+                if self.decoded[((y * sh as usize) >> 2) * self.w4 + x4_left] == self.slice_mark {
                     for j in 0..len {
                         refs[2 * n - 1 - k - j] = plane[(y + j) * stride + x0u - 1].to_i32();
                     }
@@ -2029,7 +2037,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 }
                 k += len;
             }
-            if self.decoded[y4_above * self.w4 + x4_left] == self.slice_addr {
+            if self.decoded[y4_above * self.w4 + x4_left] == self.slice_mark {
                 refs[2 * n] = plane[(y0u - 1) * stride + x0u - 1].to_i32();
                 avail_lo |= 1u128 << (2 * n);
             } else {
@@ -2039,7 +2047,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             while k < 2 * n {
                 let x = x0u + k;
                 let len = (unit_x - x % unit_x).min(2 * n - k);
-                if self.decoded[y4_above * self.w4 + ((x * sw as usize) >> 2)] == self.slice_addr {
+                if self.decoded[y4_above * self.w4 + ((x * sw as usize) >> 2)] == self.slice_mark {
                     let row = (y0u - 1) * stride + x;
                     let start = 2 * n + 1 + k;
                     for (r, &v) in refs[start..start + len]

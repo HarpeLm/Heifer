@@ -28,7 +28,7 @@ const ENOUGH_32: u32 = 80;
 const ENOUGH_16: u32 = 60;
 
 /// The mean logarithm of the variance below which 32×32 blocks are tried before smaller ones.
-const FLAT: f64 = 2.0;
+const FLAT: f64 = 6.2;
 
 /// 8×8 blocks that cost fewer bits than this are not split.
 const SMALL_FROM: u32 = 60;
@@ -42,18 +42,16 @@ const MODE_BIT: u32 = 32;
 /// What hiding a sign pays for a level that comes or saves for one that goes, in 1/64 of a level.
 const HIDE: i32 = 16;
 
-/// The offset of the QP of chroma.
-const CHROMA_OFFSET: i32 = -2;
-
 /// Encodes a 4:2:0, 4:4:4 or monochrome picture whose planes were checked by the caller.
 pub(crate) fn encode_lossy(
     width: u32,
     height: u32,
     planes: Planes16<'_>,
-    chroma_format: u8,
+    options: &CodingOptions,
     config: &EncoderConfig,
 ) -> EncodedPicture {
     let (w, h) = (width as usize, height as usize);
+    let chroma_format = options.chroma_format.idc();
     let half = u32::from(chroma_format == 1);
     let rows = h.div_ceil(CTB);
     let params = StreamParams {
@@ -76,7 +74,8 @@ pub(crate) fn encode_lossy(
         sao: false,
         transform_skip: false,
         qp_delta_depth: 0,
-        chroma_qp_offset: CHROMA_OFFSET,
+        // One less in 4:2:0: the modes are chosen for luma only, which costs chroma quality.
+        chroma_qp_offset: chroma_qp_offset(&planes, w, options) - i32::from(chroma_format == 1),
     };
     let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
@@ -91,6 +90,7 @@ pub(crate) fn encode_lossy(
         half: half as usize,
         bit_depth: planes.bit_depth,
         qp: params.qp,
+        chroma_offset: params.chroma_qp_offset,
         qps: Vec::new(),
         energies: Vec::new(),
         initial: Contexts::new(params.qp),
@@ -133,9 +133,11 @@ struct Picture<'a> {
     half: usize,
     bit_depth: u8,
     qp: i32,
+    chroma_offset: i32,
     /// The QP of each coding tree block.
     qps: Vec<i32>,
-    /// How busy each coding tree block is: the mean logarithm of the variance of its quarters.
+    /// How busy each coding tree block is: the mean logarithm of the variance of its
+    /// 8×8 blocks.
     energies: Vec<f64>,
     initial: Contexts,
 }
@@ -192,21 +194,21 @@ impl Picture<'_> {
             |row, ()| {
                 let energy = |x: usize, y: usize| {
                     let (mut sum, mut squares) = (0u32, 0u32);
-                    for y in y..y + 16 {
-                        for &v in &plane.samples[y * self.width + x..][..16] {
+                    for y in y..y + 8 {
+                        for &v in &plane.samples[y * self.width + x..][..8] {
                             let v = u32::from(v >> shift);
                             sum += v;
                             squares += v * v;
                         }
                     }
-                    let variance = f64::from(squares) / 256.0 - f64::from(sum).powi(2) / 65536.0;
-                    (variance + 1.0).ln()
+                    let variance = f64::from(squares) / 64.0 - f64::from(sum).powi(2) / 4096.0;
+                    (2.0 * variance + 58.5).log2()
                 };
                 (0..columns)
                     .map(|c| {
                         let (x, y) = (c * CTB, row * CTB);
-                        let four = [(x, y), (x + 16, y), (x, y + 16), (x + 16, y + 16)];
-                        four.map(|(x, y)| energy(x, y)).iter().sum::<f64>() / 4.0
+                        let windows = (0..16).map(|i| energy(x + i % 4 * 8, y + i / 4 * 8));
+                        windows.sum::<f64>() / 16.0
                     })
                     .collect::<Vec<_>>()
             },
@@ -216,7 +218,7 @@ impl Picture<'_> {
         self.qps = energies
             .iter()
             .map(|e| {
-                let delta = (1.2 * (e - mean)).round() as i32;
+                let delta = (1.4 * (e - mean)).round() as i32;
                 (self.qp + delta.clamp(-8, 8)).clamp(0, 51)
             })
             .collect();
@@ -225,7 +227,7 @@ impl Picture<'_> {
 
     /// The QPs of the three planes for a luma QP, with the offset of the bit depth.
     fn plane_qps(&self, qp: i32) -> [i32; 3] {
-        let c = (qp + CHROMA_OFFSET).max(-6 * (i32::from(self.bit_depth) - 8));
+        let c = (qp + self.chroma_offset).max(-6 * (i32::from(self.bit_depth) - 8));
         let c = match self.half {
             1 if c >= 30 => crate::transform::chroma_qp(c),
             _ => c.min(51),
