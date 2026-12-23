@@ -383,7 +383,7 @@ fn libheif_example_decodes_as_a_wavefront() {
         let (pps, sps) = sets
             .get(usize::from(header.slice_pic_parameter_set_id))
             .unwrap();
-        let rows = wavefront::substreams(&header, sps, pps, &raw[2..], &nal.rbsp).unwrap();
+        let rows = wavefront::substreams(&header, sps, pps, &raw[2..]).unwrap();
         for threads in [1, 4] {
             let mut picture = Reconstructor::<Frame>::new(sps, pps);
             picture.threads = threads;
