@@ -1111,22 +1111,27 @@ impl Loaded {
         // Read their extents, in file order, into the data of an `mdat` box.
         let mut data = Vec::new();
         let mut moved = HashMap::new();
+        let mut missing = Vec::new();
         for (id, src_extents) in plan {
             if let Some(c) = control {
                 c.check()?;
             }
+            // Of a truncated copy. The image may not need the item: only using it is an error.
+            let past_end = |e: &Extent| match e.offset.checked_add(e.length) {
+                Some(stop) => stop > end,
+                None => true,
+            };
+            if src_extents.iter().any(past_end) {
+                missing.push(*id);
+                continue;
+            }
             let mut extents = Vec::with_capacity(src_extents.len());
             for e in src_extents {
                 let length = if e.length == 0 {
-                    end.checked_sub(e.offset).ok_or(Error::Invalid(
-                        "item extent starts past the end of the file",
-                    ))?
+                    end - e.offset
                 } else {
                     e.length
                 };
-                if e.offset.checked_add(length).is_none_or(|stop| stop > end) {
-                    return Err(Error::Invalid("item extent runs past the end of the file").into());
-                }
                 // Extents may overlap, so a few bytes of `iloc` could ask for the file many times
                 // over: same budget as `HeifFile::item_data`.
                 if (data.len() as u64).saturating_add(length) > end.saturating_mul(2) {
@@ -1161,6 +1166,13 @@ impl Loaded {
                 e.offset += base;
             }
         }
+        // Out of the buffer: reading them fails, as it does from a slice.
+        let nowhere = Extent {
+            offset: u64::MAX,
+            length: 1,
+            index: 0,
+        };
+        moved.extend(missing.into_iter().map(|id| (id, vec![nowhere])));
         Ok(Self {
             buffer,
             locations: moved,
@@ -1221,6 +1233,10 @@ fn top_level_boxes<R: Read + Seek>(
             n => u64::from(n),
         };
         if size < 8 || at.checked_add(size).is_none_or(|stop| stop > end) {
+            // The data of a truncated copy: each item says whether its own is there.
+            if size >= 8 && &kind == b"mdat" {
+                break;
+            }
             return Err(Error::Invalid("top-level box size out of range").into());
         }
         let wanted = matches!(&kind, b"ftyp" | b"meta" | b"mini");
