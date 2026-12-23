@@ -312,7 +312,7 @@ pub struct Picture<'a> {
     // Grids at 4×4 luma granularity.
     w4: usize,
     /// `SliceAddrRs` of the slice that decoded each 4×4 block (`u32::MAX` = not decoded yet).
-    slice_addr: Vec<u32>,
+    slice_marks: Vec<u8>,
     ct_depth: Vec<u8>,
     intra_mode: Vec<u8>,
     pcm: Vec<bool>,
@@ -324,6 +324,8 @@ pub struct Picture<'a> {
     wpp_saved: Option<PackedContexts>,
     ds_saved: Option<PackedContexts>,
     slice_addr_rs: u32,
+    /// What the current slice writes in `slice_marks`.
+    slice_mark: u8,
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
 }
@@ -332,7 +334,7 @@ pub struct Picture<'a> {
 #[derive(Debug, Default)]
 pub struct PictureBuffers {
     sao: Vec<SaoParams>,
-    slice_addr: Vec<u32>,
+    slice_marks: Vec<u8>,
     ct_depth: Vec<u8>,
     intra_mode: Vec<u8>,
     pcm: Vec<bool>,
@@ -354,23 +356,14 @@ impl<'a> Picture<'a> {
         let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
         let h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
         let n = w4 * h4;
-        buf.sao.clear();
-        buf.sao.resize(
-            (layout.width * layout.height) as usize,
-            SaoParams::default(),
-        );
-        buf.slice_addr.clear();
-        buf.slice_addr.resize(n, u32::MAX);
-        buf.ct_depth.clear();
-        buf.ct_depth.resize(n, 0);
+        reset_grid(&mut buf.sao, (layout.width * layout.height) as usize);
+        reset_grid(&mut buf.slice_marks, n);
+        reset_grid(&mut buf.ct_depth, n);
         buf.intra_mode.clear();
         buf.intra_mode.resize(n, 1);
-        buf.pcm.clear();
-        buf.pcm.resize(n, false);
-        buf.qp_y.clear();
-        buf.qp_y.resize(n, 0);
-        buf.skip.clear();
-        buf.skip.resize(n, false);
+        reset_grid(&mut buf.pcm, n);
+        reset_grid(&mut buf.qp_y, n);
+        reset_grid(&mut buf.skip, n);
         buf.motion.clear();
         Self {
             sao: buf.sao,
@@ -380,7 +373,7 @@ impl<'a> Picture<'a> {
             pps,
             decoded_ctbs: 0,
             w4,
-            slice_addr: buf.slice_addr,
+            slice_marks: buf.slice_marks,
             ct_depth: buf.ct_depth,
             intra_mode: buf.intra_mode,
             pcm: buf.pcm,
@@ -390,6 +383,7 @@ impl<'a> Picture<'a> {
             wpp_saved: None,
             ds_saved: None,
             slice_addr_rs: 0,
+            slice_mark: 1,
             last_qp_y: 0,
         }
     }
@@ -398,7 +392,7 @@ impl<'a> Picture<'a> {
     pub fn into_buffers(self) -> PictureBuffers {
         PictureBuffers {
             sao: self.sao,
-            slice_addr: self.slice_addr,
+            slice_marks: self.slice_marks,
             ct_depth: self.ct_depth,
             intra_mode: self.intra_mode,
             pcm: self.pcm,
@@ -423,7 +417,7 @@ impl<'a> Picture<'a> {
         let columns = self.above_columns(cx);
         let row = (self.sps.ctb_size() as usize / 4 - 1) * self.w4;
         self.ct_depth[row..][columns.clone()].copy_from_slice(&depth[columns.clone()]);
-        self.slice_addr[row..][columns].fill(self.slice_addr_rs);
+        self.slice_marks[row..][columns].fill(self.slice_mark);
         self.sao[cx as usize] = *sao;
     }
 
@@ -433,9 +427,12 @@ impl<'a> Picture<'a> {
         start..(start + size).min(self.w4)
     }
 
-    /// Sets the address of the current slice, for [`decode_ctb_row`].
+    /// Sets the address of the current slice.
     pub(crate) fn set_slice_address(&mut self, address: u32) {
-        self.slice_addr_rs = address;
+        if address != self.slice_addr_rs {
+            self.slice_addr_rs = address;
+            next_mark(&mut self.slice_mark, &mut self.slice_marks);
+        }
     }
 
     /// Whether all CTBs of the picture have been decoded.
@@ -466,7 +463,7 @@ impl<'a> Picture<'a> {
             return false;
         }
         let (xn, yn) = (xn as u32, yn as u32);
-        self.slice_addr[self.idx(xn, yn)] == self.slice_addr_rs
+        self.slice_marks[self.idx(xn, yn)] == self.slice_mark
             && (self.single_tile
                 || self.layout.tile_of_rs(self.ctb_rs(xn, yn))
                     == self.layout.tile_of_rs(self.ctb_rs(x, y)))
@@ -487,7 +484,7 @@ impl<'a> Picture<'a> {
             y as usize >> 2,
             (size as usize).div_ceil(4),
         );
-        let h4 = pic.slice_addr.len() / w4;
+        let h4 = pic.slice_marks.len() / w4;
         let x4_end = (x4 + n4).min(w4);
         if x4 >= x4_end {
             return;
@@ -498,6 +495,27 @@ impl<'a> Picture<'a> {
             grid[row + x4..row + x4_end].fill(v);
         }
     }
+}
+
+/// Makes `grid` hold `n` default values. New memory comes zeroed from the system, which gives it
+/// only once written: a wavefront leaves most grids of a picture alone.
+pub(crate) fn reset_grid<T: Clone + Default>(grid: &mut Vec<T>, n: usize) {
+    if grid.capacity() < n {
+        *grid = vec![T::default(); n];
+    } else {
+        grid.clear();
+        grid.resize(n, T::default());
+    }
+}
+
+/// Changes the mark that the blocks of a slice leave in `marks`: 0 stands for none. Marks repeat
+/// every 255 slices, once those of older slices, which no block looks for, are erased.
+pub(crate) fn next_mark(mark: &mut u8, marks: &mut [u8]) {
+    if *mark == u8::MAX {
+        marks.fill(0);
+        *mark = 0;
+    }
+    *mark += 1;
 }
 
 /// Result of parsing a slice segment.
@@ -536,7 +554,7 @@ pub fn decode_slice_segment(
         }
     };
     if refs.is_some() && pic.motion.is_empty() {
-        pic.motion.resize(pic.slice_addr.len(), Motion::NONE);
+        pic.motion.resize(pic.slice_marks.len(), Motion::NONE);
     }
     let mut p = Parser::new(pic, header, slice_qp_y, data, refs)?;
     if header.dependent_slice_segment_flag {
@@ -739,7 +757,7 @@ impl Parser<'_, '_> {
             return Err(Error::Invalid("slice segments overlap or leave a gap"));
         }
         if !header.dependent_slice_segment_flag {
-            self.pic.slice_addr_rs = header.slice_segment_address;
+            self.pic.set_slice_address(header.slice_segment_address);
         }
         let wpp = self.pps.entropy_coding_sync_enabled_flag;
         let ctb_size = self.sps.ctb_size();
@@ -1038,8 +1056,8 @@ impl Parser<'_, '_> {
     ) -> Result<(), Error> {
         let size = 1u32 << log2_size;
         // Mark the area as decoded by this slice (neighbours inside the CU are decoded in z-order).
-        let slice_addr = self.pic.slice_addr_rs;
-        Picture::fill(|p| &mut p.slice_addr, self.pic, x0, y0, size, slice_addr);
+        let mark = self.pic.slice_mark;
+        Picture::fill(|p| &mut p.slice_marks, self.pic, x0, y0, size, mark);
         Picture::fill(|p| &mut p.ct_depth, self.pic, x0, y0, size, depth);
 
         self.predict_qp(x0, y0);
@@ -2374,8 +2392,20 @@ struct TreeCtx {
 
 #[cfg(test)]
 mod tests {
-    use super::{SIG_CTX_BY_SCAN, SIG_FLAT, SIG_MAP_4X4, SIG_PATTERN, chroma_qp_offset};
+    use super::{SIG_CTX_BY_SCAN, SIG_FLAT, SIG_MAP_4X4, SIG_PATTERN, chroma_qp_offset, next_mark};
     use crate::scan::{ScanType, sub_raster};
+
+    /// With more slices than marks, blocks of an old slice never look like the current one's.
+    #[test]
+    fn slice_marks_never_repeat_while_in_use() {
+        let mut marks = [0u8; 600];
+        let mut mark = 1;
+        for slice in 0..marks.len() {
+            assert!(mark != 0 && !marks.contains(&mark), "slice {slice}");
+            marks[slice] = mark;
+            next_mark(&mut mark, &mut marks);
+        }
+    }
 
     #[test]
     fn empty_chroma_qp_offset_list_is_ignored() {
