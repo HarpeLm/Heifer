@@ -15,6 +15,40 @@ struct Stats {
     edge: [[(i64, i64); 4]; 4],
 }
 
+/// Count (upper half) and sum of the errors (lower half) of the samples of each shape: the edge
+/// indices of the four classes, 0 to 4 each, as the digits of a number. Neighbours, which often
+/// have the same shape, go to different tables: no sum waits for the previous one.
+type Shapes = [[i64; 625]; 4];
+
+/// Adds a row of samples (at most 64) to `shapes`. `rows` hold the row above, the row itself and
+/// the row below, with one more sample at each end.
+fn add_shapes(rows: [&[u16]; 3], src: &[i32], shapes: &mut Shapes) {
+    let n = src.len();
+    let [up, row, down] = rows.map(|r| &r[..n + 2]);
+    let samples = &row[1..=n];
+    let mut index = [0i16; 64];
+    for (a, b) in [
+        (&row[..n], &row[2..]),
+        (&up[1..=n], &down[1..=n]),
+        (&up[..n], &down[2..]),
+        (&up[2..], &down[..n]),
+    ] {
+        for (((i, v), a), b) in index.iter_mut().zip(samples).zip(a).zip(b) {
+            let signs = i16::from(v > a) - i16::from(v < a) + i16::from(v > b) - i16::from(v < b);
+            *i = *i * 5 + 2 + signs;
+        }
+    }
+    for (x, ((&i, &s), &v)) in index.iter().zip(src).zip(samples).enumerate() {
+        shapes[x % 4][i as usize] += (1 << 32) + i64::from(s - i32::from(v));
+    }
+}
+
+/// The count and the sum of the errors packed in an entry of [`Shapes`].
+fn unpack(packed: i64) -> (i64, i64) {
+    let sum = i64::from(packed as i32);
+    ((packed - sum) >> 32, sum)
+}
+
 /// Gathers the statistics of the CTB area (`x0`, `y0`, `w`, `h`) of a component.
 #[allow(clippy::too_many_arguments)]
 fn stats(
@@ -34,29 +68,28 @@ fn stats(
     // edgeIdx 0, 1, 2, 3, 4 → categories 0, 1, none (4, ignored), 2, 3 (§8.7.3.2).
     const CATEGORY: [usize; 5] = [0, 1, 4, 2, 3];
     let mut edge = [[(0i64, 0i64); 5]; 4];
+    let mut shapes = [[0i64; 625]; 4];
+    let mut bands = [[0i64; 32]; 4]; // packed and split like the shapes
     for y in y0..y0 + h {
         // Samples whose neighbours in every direction exist take the fast path.
-        let inner_row = y > 0 && y + 1 < ph;
+        let inner = if y > 0 && y + 1 < ph {
+            x0.max(1)..(x0 + w).min(pw - 1)
+        } else {
+            x0..x0
+        };
+        if !inner.is_empty() {
+            let at = y * rec_stride + inner.start;
+            let rows =
+                [at - rec_stride, at, at + rec_stride].map(|i| &rec[i - 1..][..inner.len() + 2]);
+            let src = &src[y * src_stride + inner.start..][..inner.len()];
+            add_shapes(rows, src, &mut shapes);
+        }
         for x in x0..x0 + w {
             let at = |x: usize, y: usize| i32::from(rec[y * rec_stride + x]);
             let v = at(x, y);
             let err = i64::from(src[y * src_stride + x] - v);
-            let b = &mut s.band[(v >> shift) as usize & 31];
-            b.0 += 1;
-            b.1 += err;
-            if inner_row && x > 0 && x + 1 < pw {
-                let pairs = [
-                    (at(x - 1, y), at(x + 1, y)),
-                    (at(x, y - 1), at(x, y + 1)),
-                    (at(x - 1, y - 1), at(x + 1, y + 1)),
-                    (at(x + 1, y - 1), at(x - 1, y + 1)),
-                ];
-                for (class, (a, b)) in pairs.into_iter().enumerate() {
-                    let idx = (2 + (v - a).signum() + (v - b).signum()) as usize;
-                    let e = &mut edge[class][CATEGORY[idx]];
-                    e.0 += 1;
-                    e.1 += err;
-                }
+            bands[x % 4][(v >> shift) as usize & 31] += (1 << 32) + err;
+            if inner.contains(&x) {
                 continue;
             }
             for (class, (dx, dy)) in [(1i32, 0i32), (0, 1), (1, 1), (-1, 1)]
@@ -76,6 +109,20 @@ fn stats(
                 let e = &mut edge[class][CATEGORY[idx]];
                 e.0 += 1;
                 e.1 += err;
+            }
+        }
+    }
+    for (band, total) in s.band.iter_mut().enumerate() {
+        *total = unpack(bands.iter().map(|b| b[band]).sum());
+    }
+    for shape in 0..625 {
+        let packed = shapes.iter().map(|t| t[shape]).sum();
+        if packed != 0 {
+            let (count, sum) = unpack(packed);
+            for (class, digit) in [125, 25, 5, 1].into_iter().enumerate() {
+                let e = &mut edge[class][CATEGORY[shape / digit % 5]];
+                e.0 += count;
+                e.1 += sum;
             }
         }
     }
@@ -229,8 +276,8 @@ pub(crate) fn decide(
     let comps = if chroma { 3 } else { 1 };
     // Largest offset: (1 << (min(bit depth, 10) − 5)) − 1.
     let max = (1i64 << (bit_depth.min(10) - 5)) - 1;
-    // Each row on its own, but for the choices that depend on the neighbours.
-    let measured = crate::fast::for_rows(
+    let mut out: Vec<(CtbSao, SaoParams)> = Vec::with_capacity(cols * rows);
+    let gathered = crate::fast::for_rows(
         rows,
         threads,
         || (),
@@ -262,8 +309,7 @@ pub(crate) fn decide(
             (0..cols).map(ctb_stats).collect::<Vec<_>>()
         },
     );
-    let mut out: Vec<(CtbSao, SaoParams)> = Vec::with_capacity(cols * rows);
-    for (cy, row) in measured.iter().enumerate() {
+    for (cy, row) in gathered.iter().enumerate() {
         for (cx, all) in row.iter().enumerate() {
             // Own parameters: luma alone; Cb and Cr share the type and the edge class.
             let mut p = SaoParams::default();

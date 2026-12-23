@@ -1490,20 +1490,6 @@ impl TNode {
     }
 }
 
-/// `diff` = `src` − `pred` for an `N`×`N` block, from the rows of the source starting at it.
-fn subtract<'s, const N: usize>(
-    diff: &mut [i32],
-    src: impl Iterator<Item = &'s [i32]>,
-    pred: &[i32],
-) {
-    let (diff, pred) = (diff.as_chunks_mut::<N>().0, pred.as_chunks::<N>().0);
-    for ((diff, pred), src) in diff.iter_mut().zip(pred).zip(src) {
-        for ((d, &p), &v) in diff.iter_mut().zip(pred).zip(&src[..N]) {
-            *d = v - p;
-        }
-    }
-}
-
 /// The reference samples of the block of a component at (x, y), of size n.
 type BlockReferences = ((u32, u32, usize), IntraReferences);
 
@@ -1832,6 +1818,9 @@ struct Encoder<'a> {
     /// The last reference samples gathered for each component, with the position and size of
     /// their block: several modes of a block are predicted from them.
     refs: [Option<BlockReferences>; 3],
+    /// The source samples of the last block predicted in each component, with its position and
+    /// size.
+    sources: [((u32, u32, usize), Vec<i32>); 3],
     coeffs: Vec<i32>,
     exact: Vec<f32>,
     rdoq: RdoqScratch,
@@ -1997,6 +1986,7 @@ impl<'a> Encoder<'a> {
             last_satd: 0.0,
             mode_cache: None,
             refs: [None, None, None],
+            sources: Default::default(),
             quadrant_search: None,
             pool: Vec::new(),
             ts_trials: (0, 0),
@@ -3409,15 +3399,20 @@ impl<'a> Encoder<'a> {
 
     /// `self.diff` = source − `self.pred`, for an `n`×`n` block.
     fn diff_from_prediction(&mut self, c: usize, x: u32, y: u32, n: usize) {
-        let src = &self.src[c];
-        let start = y as usize * src.width + x as usize;
-        let rows = src.samples[start..].chunks(src.width);
-        let (diff, pred) = (&mut self.diff[..n * n], &self.pred[..n * n]);
-        match n {
-            4 => subtract::<4>(diff, rows, pred),
-            8 => subtract::<8>(diff, rows, pred),
-            16 => subtract::<16>(diff, rows, pred),
-            _ => subtract::<32>(diff, rows, pred),
+        let (block, source) = &mut self.sources[c];
+        if *block != (x, y, n) {
+            *block = (x, y, n);
+            source.clear();
+            let src = &self.src[c];
+            for row in src.samples[y as usize * src.width + x as usize..]
+                .chunks(src.width)
+                .take(n)
+            {
+                source.extend_from_slice(&row[..n]);
+            }
+        }
+        for ((d, &v), &p) in self.diff.iter_mut().zip(&*source).zip(&self.pred) {
+            *d = v - p;
         }
     }
 
@@ -3472,8 +3467,8 @@ impl<'a> Encoder<'a> {
                 eval(self, &mut costs, mode);
             }
         }
-        costs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.last_satd = costs[0].0 / f64::from(1u32 << (2 * log2_size)) / self.sqrt_lambda;
+        let cheapest = costs.iter().fold(f64::MAX, |min, c| min.min(c.0));
+        self.last_satd = cheapest / f64::from(1u32 << (2 * log2_size)) / self.sqrt_lambda;
         // Only modes whose estimate is close to the best one are worth coding for real. Slow
         // keeps a wider margin: Medium is 11% faster for about 0.4% larger photos.
         let factor = if self.speed == SpeedPreset::Slow {
@@ -3481,13 +3476,17 @@ impl<'a> Encoder<'a> {
         } else {
             1.12
         };
-        let limit = costs[0].0 * factor;
-        costs
-            .into_iter()
-            .take(count)
-            .take_while(|&(c, _)| c <= limit)
-            .map(|(_, m)| m)
-            .collect()
+        let limit = cheapest * factor;
+        // Selected one by one: they are few, a sort takes longer.
+        let mut modes = Vec::with_capacity(count);
+        while modes.len() < count {
+            let best = (0..costs.len()).min_by(|&a, &b| costs[a].0.total_cmp(&costs[b].0));
+            match best {
+                Some(i) if costs[i].0 <= limit => modes.push(costs.remove(i).1),
+                _ => break,
+            }
+        }
+        modes
     }
 
     /// Computes the residual levels of one transform block and reconstructs it.
