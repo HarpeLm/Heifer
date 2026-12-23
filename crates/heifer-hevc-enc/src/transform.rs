@@ -200,32 +200,42 @@ pub fn chroma_qp(qp_y: i32) -> i32 {
     }
 }
 
-/// Sum of absolute Hadamard-transformed differences, on 4×4 blocks (`n` ≥ 4).
+/// Half the sum of absolute Hadamard-transformed differences, on 4×4 blocks (`n` from 4 to 32).
 pub fn satd(diff: &[i32], n: usize) -> u64 {
-    let mut total = 0u64;
-    for by in (0..n).step_by(4) {
-        for bx in (0..n).step_by(4) {
-            let mut m = [[0i32; 4]; 4];
-            for (y, row) in m.iter_mut().enumerate() {
-                let d = &diff[(by + y) * n + bx..];
-                let (a, b) = (d[0] + d[3], d[0] - d[3]);
-                let (c, e) = (d[1] + d[2], d[1] - d[2]);
-                *row = [a + c, b + e, a - c, b - e];
-            }
-            let [m0, m1, m2, m3] = m;
-            let mut block_sum = 0u32;
-            for x in 0..4 {
-                let (a, b) = (m0[x] + m3[x], m0[x] - m3[x]);
-                let (c, e) = (m1[x] + m2[x], m1[x] - m2[x]);
-                block_sum += (a + c).unsigned_abs()
-                    + (b + e).unsigned_abs()
-                    + (a - c).unsigned_abs()
-                    + (b - e).unsigned_abs();
-            }
-            total += u64::from(block_sum);
-        }
+    match n {
+        4 => satd_n::<4>(diff),
+        8 => satd_n::<8>(diff),
+        16 => satd_n::<16>(diff),
+        _ => satd_n::<32>(diff),
     }
-    total / 2
+}
+
+/// 16 bits hold 16 times a difference of 10-bit samples.
+fn satd_n<const N: usize>(diff: &[i32]) -> u64 {
+    let mut total = 0u64;
+    for rows in diff.as_chunks::<N>().0[..N].as_chunks::<4>().0 {
+        let [r0, r1, r2, r3] = rows;
+        let mut m = [[0i16; N]; 4];
+        for x in 0..N {
+            let (p0, p1, p2, p3) = (r0[x] as i16, r1[x] as i16, r2[x] as i16, r3[x] as i16);
+            let (a, b, c, e) = (p0 + p3, p0 - p3, p1 + p2, p1 - p2);
+            m[0][x] = a + c;
+            m[1][x] = b + e;
+            m[2][x] = a - c;
+            m[3][x] = b - e;
+        }
+        let mut sum = 0u32;
+        for row in &m {
+            for q in row.as_chunks::<4>().0 {
+                let (a, b, c, e) = (q[0] + q[3], q[0] - q[3], q[1] + q[2], q[1] - q[2]);
+                // |a + c| + |a - c| is twice the larger magnitude; the sum is halved.
+                sum += u32::from(a.unsigned_abs().max(c.unsigned_abs()));
+                sum += u32::from(b.unsigned_abs().max(e.unsigned_abs()));
+            }
+        }
+        total += u64::from(sum);
+    }
+    total
 }
 
 #[cfg(test)]

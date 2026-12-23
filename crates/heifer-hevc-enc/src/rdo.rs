@@ -532,6 +532,12 @@ pub(crate) fn hide_signs(
         .chunks_exact(16)
         .take(sub_blocks)
     {
+        // All scans of a sub-block start at its top left corner.
+        let corner = usize::from(positions[0].0);
+        let rows = levels[corner..].chunks(1 << log2_size).take(4);
+        if rows.flat_map(|row| &row[..4]).fold(0, |any, &v| any | v) == 0 {
+            continue;
+        }
         let mut v = [0i32; 16];
         let mut first = 16usize;
         let mut last = 0usize;
@@ -550,6 +556,7 @@ pub(crate) fn hide_signs(
         if first == 16 || last - first <= 3 {
             continue;
         }
+        let unrounded: [f32; 16] = core::array::from_fn(|n| exact[usize::from(positions[n].0)]);
         let mut changed = false;
         // A few passes: a change can move the first or last level, which changes the rule.
         for pass in 0..4 {
@@ -574,36 +581,38 @@ pub(crate) fn hide_signs(
             if (sum & 1 == 1) == negative {
                 break;
             }
-            // Cheapest ±1 change of one level (`step` in the direction of its magnitude).
-            let mut best = (f32::MAX, 0usize, 0i32);
-            for (n, &lv) in v.iter().enumerate() {
-                let e = exact[usize::from(positions[n].0)];
+            // Cheapest ±1 change of one level (`step` in the direction of its magnitude). The
+            // costs are computed without branches, which would be hard to predict.
+            let mut costs = [(0.0f32, 0i32); 16];
+            for (n, (cost, (&lv, &e))) in costs.iter_mut().zip(v.iter().zip(&unrounded)).enumerate()
+            {
                 let error = e.abs() - lv.abs() as f32; // unrounded minus rounded magnitude
-                if lv != 0 {
-                    let c_up = 1.0 - 2.0 * error;
-                    if c_up < best.0 {
-                        best = (c_up, n, 1);
-                    }
-                    if lv.abs() > 1 {
-                        let c_dn = 1.0 + 2.0 * error;
-                        if c_dn < best.0 {
-                            best = (c_dn, n, -1);
-                        }
-                    } else if n != first {
-                        let c_dn = 1.0 + 2.0 * error - rate_weight;
-                        if c_dn < best.0 {
-                            best = (c_dn, n, -1);
-                        }
-                    }
-                } else if e != 0.0 && n < last {
-                    // A new level takes the sign of its coefficient. Below the first level, it
-                    // becomes the hidden one: its sign must be the one the new parity gives.
-                    if n > first || (e < 0.0) == negative {
-                        let c_up = 1.0 - 2.0 * error + rate_weight;
-                        if c_up < best.0 {
-                            best = (c_up, n, 1);
-                        }
-                    }
+                let (raised, lowered) = (1.0 - 2.0 * error, 1.0 + 2.0 * error);
+                let dropped = if n == first {
+                    f32::MAX
+                } else {
+                    lowered - rate_weight
+                };
+                let lowered = if lv.abs() == 1 { dropped } else { lowered };
+                // A new level takes the sign of its coefficient. Below the first level, it
+                // becomes the hidden one: its sign must be the one the new parity gives.
+                let allowed = (e != 0.0) & (n < last) & ((n > first) | ((e < 0.0) == negative));
+                let new = if allowed {
+                    raised + rate_weight
+                } else {
+                    f32::MAX
+                };
+                let changed = if lowered < raised {
+                    (lowered, -1)
+                } else {
+                    (raised, 1)
+                };
+                *cost = if lv == 0 { (new, 1) } else { changed };
+            }
+            let mut best = (f32::MAX, 0usize, 0i32);
+            for (n, &(cost, step)) in costs.iter().enumerate() {
+                if cost < best.0 {
+                    best = (cost, n, step);
                 }
             }
             let (cost, n, step) = best;
@@ -611,8 +620,7 @@ pub(crate) fn hide_signs(
                 // Always possible, and keeps the positions: raise the last level.
                 v[last] += v[last].signum();
             } else if v[n] == 0 {
-                let e = exact[usize::from(positions[n].0)];
-                v[n] = if e < 0.0 { -1 } else { 1 };
+                v[n] = if unrounded[n] < 0.0 { -1 } else { 1 };
             } else {
                 v[n] += step * v[n].signum();
             }
