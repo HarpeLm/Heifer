@@ -343,6 +343,30 @@ pub struct PictureBuffers {
     motion: Vec<Motion>,
 }
 
+/// What the parser reads of the row of CTBs above, when rows are decoded side by side: the last row
+/// of 4×4 blocks, and the SAO parameters of the CTBs.
+#[derive(Debug)]
+pub(crate) struct AboveBlocks {
+    depth: Vec<u8>,
+    /// Empty in I slices, as `motion`.
+    skip: Vec<bool>,
+    motion: Vec<Motion>,
+    sao: Vec<SaoParams>,
+}
+
+impl AboveBlocks {
+    /// For rows of `w4` blocks and `ctbs` CTBs.
+    pub(crate) fn new(w4: usize, ctbs: usize, inter: bool) -> Self {
+        let moving = if inter { w4 } else { 0 };
+        Self {
+            depth: vec![0; w4],
+            skip: vec![false; moving],
+            motion: vec![Motion::NONE; moving],
+            sao: vec![SaoParams::default(); ctbs],
+        }
+    }
+}
+
 impl<'a> Picture<'a> {
     /// Creates the state for a new picture.
     pub fn new(sps: &'a Sps, pps: &'a Pps) -> Self {
@@ -402,23 +426,31 @@ impl<'a> Picture<'a> {
         }
     }
 
-    /// Copies the state that the row of CTBs below reads from CTB `cx`: the depth of its last
-    /// coding units and its SAO parameters.
-    pub(crate) fn export_above(&self, cx: u32, depth: &mut [u8], sao: &mut SaoParams) {
+    /// Copies the state that the row of CTBs below reads from CTB `cx`: the depth and the motion of
+    /// its last coding units, and its SAO parameters.
+    pub(crate) fn export_above(&self, cx: u32, above: &mut AboveBlocks) {
         let columns = self.above_columns(cx);
         let row = (2 * self.sps.ctb_size() as usize / 4 - 1) * self.w4;
         let row = row.min(self.ct_depth.len() - self.w4);
-        depth[columns.clone()].copy_from_slice(&self.ct_depth[row..][columns]);
-        *sao = self.sao[(self.layout.width + cx) as usize];
+        above.depth[columns.clone()].copy_from_slice(&self.ct_depth[row..][columns.clone()]);
+        if !self.motion.is_empty() {
+            above.skip[columns.clone()].copy_from_slice(&self.skip[row..][columns.clone()]);
+            above.motion[columns.clone()].copy_from_slice(&self.motion[row..][columns]);
+        }
+        above.sao[cx as usize] = self.sao[(self.layout.width + cx) as usize];
     }
 
     /// Puts what [`export_above`](Self::export_above) gave for CTB `cx` in the first row of CTBs.
-    pub(crate) fn import_above(&mut self, cx: u32, depth: &[u8], sao: &SaoParams) {
+    pub(crate) fn import_above(&mut self, cx: u32, above: &AboveBlocks) {
         let columns = self.above_columns(cx);
         let row = (self.sps.ctb_size() as usize / 4 - 1) * self.w4;
-        self.ct_depth[row..][columns.clone()].copy_from_slice(&depth[columns.clone()]);
+        self.ct_depth[row..][columns.clone()].copy_from_slice(&above.depth[columns.clone()]);
+        if !self.motion.is_empty() {
+            self.skip[row..][columns.clone()].copy_from_slice(&above.skip[columns.clone()]);
+            self.motion[row..][columns.clone()].copy_from_slice(&above.motion[columns.clone()]);
+        }
         self.slice_marks[row..][columns].fill(self.slice_mark);
-        self.sao[cx as usize] = *sao;
+        self.sao[cx as usize] = above.sao[cx as usize];
     }
 
     fn above_columns(&self, cx: u32) -> std::ops::Range<usize> {
@@ -607,6 +639,9 @@ struct Parser<'p, 'a> {
     mvd_l1_zero: bool,
     /// Explicit RDPCM direction of the last `residual_coding`, if used.
     explicit_rdpcm: Option<bool>,
+    /// Luma lines from `pic` to the picture whose row of CTBs it is: only motion vector prediction
+    /// needs places of the whole picture.
+    y_offset: i32,
 }
 
 impl<'p, 'a> Parser<'p, 'a> {
@@ -656,12 +691,16 @@ impl<'p, 'a> Parser<'p, 'a> {
             ],
             mvd_l1_zero: header.mvd_l1_zero_flag,
             explicit_rdpcm: None,
+            y_offset: 0,
         })
     }
 }
 
-/// Parses one row of CTBs of an I slice coded as a wavefront, from its own substream: the second
-/// row of `pic`, whose first row stands for the one above.
+/// Parses one row of CTBs of a slice coded as a wavefront, from its own substream: the second row
+/// of `pic`, whose first row stands for the one above.
+///
+/// `refs` describes the reference pictures of a P or B slice, and `y_offset` is the number of luma
+/// lines from `pic` to the whole picture.
 ///
 /// `before` is called ahead of every CTB, to bring what the parser and the sink need of the row
 /// above; for the first CTB it returns the contexts to start from, if not the initial ones.
@@ -672,12 +711,18 @@ pub(crate) fn decode_ctb_row<K: Sink>(
     header: &SliceHeader,
     slice_qp_y: i32,
     data: &[u8],
+    refs: Option<&SliceRefs<'_>>,
+    y_offset: i32,
     last_row: bool,
     sink: &mut K,
     mut before: impl FnMut(u32, &mut Picture<'_>, &mut K) -> Result<Option<PackedContexts>, Error>,
     mut after: impl FnMut(u32, &Picture<'_>, &K, &PackedContexts),
 ) -> Result<(), Error> {
-    let mut p = Parser::new(pic, header, slice_qp_y, data, None)?;
+    if refs.is_some() {
+        pic.motion.resize(pic.slice_marks.len(), Motion::NONE);
+    }
+    let mut p = Parser::new(pic, header, slice_qp_y, data, refs.copied())?;
+    p.y_offset = y_offset;
     let (width, size) = (p.pic.layout.width, p.sps.ctb_size());
     for cx in 0..width {
         if let Some(ctx) = before(cx, p.pic, sink)? {
@@ -1236,6 +1281,12 @@ impl Parser<'_, '_> {
         let refs = self
             .refs
             .ok_or(Error::Invalid("inter block in an I slice"))?;
+        // The place of the block in the whole picture.
+        let placed = PuGeom {
+            y_cb: g.y_cb.wrapping_add_signed(self.y_offset),
+            y: g.y.wrapping_add_signed(self.y_offset),
+            ..*g
+        };
         let merge = skip || self.flag(ctx::MERGE_FLAG);
         let motion = if merge {
             let mut merge_idx = 0;
@@ -1248,7 +1299,7 @@ impl Parser<'_, '_> {
             inter::merge(
                 &*self,
                 &refs,
-                g,
+                &placed,
                 merge_idx,
                 self.max_num_merge_cand,
                 self.pps.log2_parallel_merge_level,
@@ -1282,7 +1333,7 @@ impl Parser<'_, '_> {
                     self.mvd_coding()?
                 };
                 let mvp_flag = self.flag(ctx::MVP_LX_FLAG);
-                let mvp = inter::amvp(&*self, &refs, g, ref_idx, list)[usize::from(mvp_flag)];
+                let mvp = inter::amvp(&*self, &refs, &placed, ref_idx, list)[usize::from(mvp_flag)];
                 motion.ref_idx[list] = ref_idx;
                 // (mvp + mvd) wrapped to 16 bits (8-197 to 8-200).
                 motion.mv[list] = [0, 1].map(|k| (i32::from(mvp[k]) + mvd[k]) as u16 as i16);
@@ -2350,11 +2401,14 @@ impl MotionSource for Parser<'_, '_> {
                 && yc + i64::from(g.h) <= yn
                 && xc + i64::from(g.w) > xn)
         } else {
-            self.pic.available(g.x, g.y, xn, yn)
+            let y = g.y.wrapping_add_signed(-self.y_offset);
+            self.pic
+                .available(g.x, y, xn, yn - i64::from(self.y_offset))
         };
         if !available {
             return None;
         }
+        let yn = yn - i64::from(self.y_offset);
         let m = self.pic.motion[self.pic.idx(xn as u32, yn as u32)];
         m.is_inter().then_some(m)
     }
