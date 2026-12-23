@@ -195,7 +195,7 @@ impl paint::Row {
 }
 
 /// Makes the inter predictions, with memory reused from block to block.
-pub(super) struct Mover<S> {
+pub(super) struct Mover<S: Sample> {
     bit_depth: u32,
     sub: (usize, usize),
     scratch: motion::Scratch<S>,
