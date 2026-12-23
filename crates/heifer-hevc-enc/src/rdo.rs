@@ -91,7 +91,6 @@ pub(crate) struct RdoqScratch {
     chosen: Vec<u32>,
     cost_level: Vec<f32>,
     cost_sig1: Vec<f32>,
-    cost_zero: Vec<f32>,
     zero_after: Vec<f32>,
     magnitudes: Vec<f32>,
 }
@@ -103,7 +102,6 @@ impl RdoqScratch {
             chosen: vec![0; 1024],
             cost_level: vec![0.0; 1024],
             cost_sig1: vec![0.0; 1024],
-            cost_zero: vec![0.0; 1024],
             zero_after: vec![0.0; 1025],
             magnitudes: vec![0.0; 1024],
         }
@@ -213,24 +211,35 @@ pub(crate) fn rdoq(
     let sb_scan = scan_order(log2_sb, scan);
     let sb_width = 1usize << log2_sb;
     let n = 1usize << (2 * log2_size);
-    // Per scan position: chosen magnitude, cost when coded, cost of the sig flag alone, cost
-    // of zero (error² plus the sig flag). Every position up to `last_start` is written below
+    // Per scan position: chosen magnitude, its cost, the part of the sig flag. Every position up to `last_start` is written below
     // before being read.
     let RdoqScratch {
         bits: table,
         chosen,
         cost_level,
         cost_sig1,
-        cost_zero,
         zero_after,
         magnitudes,
     } = scratch;
     let positions = scan_positions(log2_size, scan);
     levels[..n].fill(0);
-    // The last position worth coding, then the unrounded magnitudes up to it.
-    let last_start = positions[..n]
-        .iter()
-        .rposition(|&(i, _, _)| exact[usize::from(i)].abs() >= 0.5)?;
+    // The sub-blocks where a level may round above 0, the last position worth coding, then the
+    // unrounded magnitudes up to it.
+    let mut busy = [false; 64];
+    for (busy, &(xs, ys)) in busy.iter_mut().zip(sb_scan) {
+        let first = (usize::from(ys) << (log2_size + 2)) + usize::from(xs) * 4;
+        *busy = exact[first..]
+            .chunks(sb_width * 4)
+            .take(4)
+            .fold(false, |any, row| {
+                row[..4].iter().fold(any, |any, e| any | (e.abs() >= 0.5))
+            });
+    }
+    let last_busy = busy.iter().rposition(|&b| b)? * 16;
+    let last_start = last_busy
+        + positions[last_busy..last_busy + 16]
+            .iter()
+            .rposition(|&(i, _, _)| exact[usize::from(i)].abs() >= 0.5)?;
     for (m, &(i, _, _)) in magnitudes.iter_mut().zip(&positions[..=last_start]) {
         *m = exact[usize::from(i)].abs();
     }
@@ -250,17 +259,11 @@ pub(crate) fn rdoq(
         let prev_csbf = u8::from(right) | (u8::from(below) << 1);
         let sb_base = sb * 16;
         // Nothing rounds above 0 in most sub-blocks: they are dropped.
-        if sb > 0
-            && sb < last_sb
-            && !magnitudes[sb_base..sb_base + 16]
-                .iter()
-                .fold(false, |any, &e| any | (e >= 0.5))
-        {
+        if sb > 0 && !busy[sb] {
             for g in sb_base..sb_base + 16 {
                 let e = magnitudes[g];
                 chosen[g] = 0;
                 cost_level[g] = e * e;
-                cost_zero[g] = e * e;
             }
             let inc = usize::from(prev_csbf != 0) + if luma { 0 } else { 2 };
             sb_flag[sb] = lambda * ctx_bits(ctx::CODED_SUB_BLOCK_FLAG + inc, false);
@@ -304,7 +307,6 @@ pub(crate) fn rdoq(
                 lambda * bits(table, sig_model, false)
             };
             let c_zero = e_sq + sig0_l;
-            cost_zero[g] = c_zero;
 
             // Fast path for the ~75% of coefficients below 0.5 (never rounded above 0).
             if e < 0.5 && !is_last {
@@ -434,7 +436,6 @@ pub(crate) fn rdoq(
                     chosen[g] = 0;
                     let e = magnitudes[g];
                     cost_level[g] = e * e;
-                    cost_zero[g] = e * e;
                 }
                 sb_flag[sb] = zero;
                 any = false;
@@ -479,7 +480,7 @@ pub(crate) fn rdoq(
     let vertical = scan == ScanType::Vertical;
     // Cost of everything up to and including position g when g is the last one: the sum of the
     // chosen costs before it, its own cost without sig flag, the dropped errors after it.
-    let mut best: Option<(f32, usize)> = None;
+    let mut best = (f32::MAX, 0);
     let mut before = 0.0f32;
     let total_zero_after = {
         zero_after[last_start + 1] = 0.0;
@@ -490,28 +491,24 @@ pub(crate) fn rdoq(
         &*zero_after
     };
     for g in 0..=last_start {
-        if chosen[g] > 0 {
-            let (_, x, y) = positions[g];
-            let (a, b) = if vertical {
-                (usize::from(y), usize::from(x))
-            } else {
-                (usize::from(x), usize::from(y))
-            };
-            let cost = before + cost_level[g] - cost_sig1[g]
-                + total_zero_after[g + 1]
-                + lambda * (first_axis[a] + second_axis[b]);
-            if best.is_none_or(|(c, _)| cost < c) {
-                best = Some((cost, g));
-            }
-            before += cost_level[g];
-        } else {
-            before += cost_zero[g];
+        // Without a branch, which no one can predict.
+        let (_, x, y) = positions[g];
+        let (a, b) = if vertical { (y, x) } else { (x, y) };
+        let cost = before + cost_level[g] - cost_sig1[g]
+            + total_zero_after[g + 1]
+            + lambda * (first_axis[usize::from(a & 31)] + second_axis[usize::from(b & 31)]);
+        if (chosen[g] > 0) & (cost < best.0) {
+            best = (cost, g);
         }
+        before += cost_level[g];
         if g % 16 == 15 {
             before += sb_flag[g / 16];
         }
     }
-    let (cost, last) = best?;
+    let (cost, last) = best;
+    if chosen[last] == 0 {
+        return None;
+    }
     // Coding nothing at all (cbf 0) may be cheaper.
     let cbf = if luma {
         ctx::CBF_LUMA + 1
@@ -522,11 +519,9 @@ pub(crate) fn rdoq(
         return None;
     }
     for (&(i, _, _), &level) in positions.iter().zip(chosen.iter()).take(last + 1) {
-        if level != 0 {
-            let i = usize::from(i);
-            let level = level as i32;
-            levels[i] = if exact[i] < 0.0 { -level } else { level };
-        }
+        let i = usize::from(i);
+        let level = level as i32;
+        levels[i] = if exact[i] < 0.0 { -level } else { level };
     }
     Some(last)
 }
