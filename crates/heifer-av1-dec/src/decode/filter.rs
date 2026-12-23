@@ -1142,19 +1142,24 @@ impl<S: Sample> FrameState<'_, S> {
         }
         run(jobs, threads, |(plane, stripe, band)| {
             let edge = |k: usize| &edges[plane][(stripe * 4 + k) * band.stride..];
-            self.restore_stripe(plane, stripe, band.data, band.stride, edge);
+            self.restore_stripe(&self.lr_units, plane, stripe, band.data, band.stride, edge);
         });
         self.planes = planes;
     }
 
     /// The restoration units of a stripe: `None` if they all leave it as it is.
-    fn stripe_units(&self, plane: usize, stripe: usize) -> Option<&[LrUnit]> {
+    fn stripe_units<'u>(
+        &self,
+        units: &'u [Vec<LrUnit>; 3],
+        plane: usize,
+        stripe: usize,
+    ) -> Option<&'u [LrUnit]> {
         let sy = self.sub(plane).1;
         let unit_size = usize::from(self.fh.restoration.unit_size[plane]);
         let (unit_rows, unit_cols) = self.lr_unit_counts(plane);
         // unitRow of every 4×4 block of the stripe.
         let unit_row = (unit_rows - 1).min(((stripe * 64) >> sy) / unit_size);
-        let units = self.lr_units[plane].get(unit_row * unit_cols..)?;
+        let units = units[plane].get(unit_row * unit_cols..)?;
         let units = units.get(..unit_cols)?;
         units
             .iter()
@@ -1175,13 +1180,14 @@ impl<S: Sample> FrameState<'_, S> {
     /// stripe. `edge` gives deblocked rows: 0 and 1 are those before it, 6 and 7 those after.
     fn restore_stripe<'e>(
         &self,
+        units: &[Vec<LrUnit>; 3],
         plane: usize,
         stripe: usize,
         rows: &mut [S],
         stride: usize,
         edge: impl Fn(usize) -> &'e [S],
     ) {
-        let Some(units) = self.stripe_units(plane, stripe) else {
+        let Some(units) = self.stripe_units(units, plane, stripe) else {
             return;
         };
         let (sx, sy) = self.sub(plane);
@@ -1406,9 +1412,10 @@ impl<S: Sample> FrameState<'_, S> {
 
     /// The loop restoration process of the stripes that end in `row`, and of the one after them in
     /// the last row. The first of them starts in the row `above`. `before` and `edges` are the
-    /// `row_edges()` of these rows.
+    /// `row_edges()` of these rows, and `units` the restoration units of each plane.
     pub(super) fn restore_row(
         &self,
+        units: &[Vec<LrUnit>; 3],
         mut above: Option<&mut [Band<'_, S>]>,
         row: &mut [Band<'_, S>],
         before: Option<&StripeEdges<S>>,
@@ -1426,7 +1433,7 @@ impl<S: Sample> FrameState<'_, S> {
             let to = edges.get(stripe - first);
             for (plane, band) in row.iter_mut().enumerate() {
                 let rows = self.stripe_rows(plane, stripe);
-                if rows.is_empty() || self.stripe_units(plane, stripe).is_none() {
+                if rows.is_empty() || self.stripe_units(units, plane, stripe).is_none() {
                     continue;
                 }
                 let stride = band.stride;
@@ -1436,7 +1443,7 @@ impl<S: Sample> FrameState<'_, S> {
                 };
                 if rows.start >= band.first {
                     let at = (rows.start - band.first) * stride;
-                    self.restore_stripe(plane, stripe, &mut band.data[at..], stride, edge);
+                    self.restore_stripe(units, plane, stripe, &mut band.data[at..], stride, edge);
                     continue;
                 }
                 let Some(above) = above.as_deref_mut().map(|above| &mut above[plane]) else {
@@ -1449,7 +1456,7 @@ impl<S: Sample> FrameState<'_, S> {
                 both.clear();
                 both.extend_from_slice(&above.data[at..]);
                 both.extend_from_slice(&band.data[..inside]);
-                self.restore_stripe(plane, stripe, &mut both, stride, edge);
+                self.restore_stripe(units, plane, stripe, &mut both, stride, edge);
                 let (first, second) = both.split_at(outside);
                 above.data[at..].copy_from_slice(first);
                 band.data[..inside].copy_from_slice(second);
