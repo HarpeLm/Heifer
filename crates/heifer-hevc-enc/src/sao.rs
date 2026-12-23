@@ -222,38 +222,49 @@ pub(crate) fn decide(
     ctb: usize,
     bit_depth: u8,
     lambda: f64,
+    threads: usize,
 ) -> Vec<(CtbSao, SaoParams)> {
     let (w, h) = (rec.widths[0] as usize, rec.heights[0] as usize);
     let (cols, rows) = (w.div_ceil(ctb), h.div_ceil(ctb));
     let comps = if chroma { 3 } else { 1 };
     // Largest offset: (1 << (min(bit depth, 10) − 5)) − 1.
     let max = (1i64 << (bit_depth.min(10) - 5)) - 1;
+    // Each row on its own, but for the choices that depend on the neighbours.
+    let measured = crate::fast::for_rows(
+        rows,
+        threads,
+        || (),
+        |cy, ()| {
+            let ctb_stats = |cx: usize| -> Vec<Stats> {
+                (0..comps)
+                    .map(|c| {
+                        let (sw, sh) = match (c, rec.chroma_format) {
+                            (0, _) => (1, 1),
+                            (_, 1) => (2, 2),
+                            (_, 2) => (2, 1),
+                            _ => (1, 1),
+                        };
+                        let (pw, ph) = (rec.widths[c] as usize, rec.heights[c] as usize);
+                        let (x0, y0) = (cx * ctb / sw, cy * ctb / sh);
+                        let (bw, bh) = ((ctb / sw).min(pw - x0), (ctb / sh).min(ph - y0));
+                        stats(
+                            &rec.planes[c],
+                            pw,
+                            src[c],
+                            src_widths[c],
+                            (pw, ph),
+                            (x0, y0, bw, bh),
+                            bit_depth,
+                        )
+                    })
+                    .collect()
+            };
+            (0..cols).map(ctb_stats).collect::<Vec<_>>()
+        },
+    );
     let mut out: Vec<(CtbSao, SaoParams)> = Vec::with_capacity(cols * rows);
-    for cy in 0..rows {
-        for cx in 0..cols {
-            let all: Vec<Stats> = (0..comps)
-                .map(|c| {
-                    let (sw, sh) = match (c, rec.chroma_format) {
-                        (0, _) => (1, 1),
-                        (_, 1) => (2, 2),
-                        (_, 2) => (2, 1),
-                        _ => (1, 1),
-                    };
-                    let (pw, ph) = (rec.widths[c] as usize, rec.heights[c] as usize);
-                    let (x0, y0) = (cx * ctb / sw, cy * ctb / sh);
-                    let (bw, bh) = ((ctb / sw).min(pw - x0), (ctb / sh).min(ph - y0));
-                    stats(
-                        &rec.planes[c],
-                        pw,
-                        src[c],
-                        src_widths[c],
-                        (pw, ph),
-                        (x0, y0, bw, bh),
-                        bit_depth,
-                    )
-                })
-                .collect();
-
+    for (cy, row) in measured.iter().enumerate() {
+        for (cx, all) in row.iter().enumerate() {
             // Own parameters: luma alone; Cb and Cr share the type and the edge class.
             let mut p = SaoParams::default();
             let type_bits = |t: u8| if t == 0 { 1.0 } else { 2.0 };
