@@ -17,7 +17,6 @@ pub(super) enum Op {
         colors: [u16; 8],
     },
     Residual(Residual),
-    Copy(IntraCopy),
     /// The inter half of an inter-intra block, over the intra one.
     InterIntra(mc::Inter),
 }
@@ -52,19 +51,6 @@ pub(super) struct Residual {
     pub cols: usize,
     /// How many coefficients are not 0.
     pub count: usize,
-}
-
-/// An intra block copy in a plane.
-#[derive(Clone, Copy)]
-pub(super) struct IntraCopy {
-    pub plane: u8,
-    pub to: (usize, usize),
-    pub size: (usize, usize),
-    /// The first sample of the tile, and the last one from there.
-    pub tile: (usize, usize),
-    pub last: (i32, i32),
-    /// Where the samples come from in the tile, in 1/1024 samples.
-    pub from: (i32, i32),
 }
 
 /// Changes in decoding order.
@@ -115,8 +101,6 @@ pub(super) struct Painter<S> {
     transform_scratch: Box<transform::Scratch>,
     pub intra: Box<predict::Scratch>,
     pub(super) inter: mc::Mover<S>,
-    copy_tmp: Vec<i32>,
-    copy_pred: Vec<i32>,
 }
 
 impl<S: Sample> Painter<S> {
@@ -130,8 +114,6 @@ impl<S: Sample> Painter<S> {
             transform_scratch: Box::new([0; transform::SCRATCH]),
             intra: predict::Scratch::new(),
             inter: mc::Mover::new(bit_depth, sub),
-            copy_tmp: Vec::new(),
-            copy_pred: Vec::new(),
         }
     }
 
@@ -181,7 +163,6 @@ impl<S: Sample> Painter<S> {
                     let out = mc::corner(&mut planes[usize::from(r.plane)], r.x, r.y);
                     self.residual(out, r);
                 }
-                Op::Copy(copy) => self.copy(planes, copy),
                 Op::InterIntra(op) => {
                     let out = mc::corner(&mut planes[usize::from(op.plane)], op.x, op.y);
                     self.inter.block(out, refs, op);
@@ -216,59 +197,6 @@ impl<S: Sample> Painter<S> {
                     self.take_coefs(r, &mut coefs);
                     self.residual(out, r);
                 }
-            }
-        }
-    }
-
-    /// The prediction of a plane of an intra block copy block.
-    pub fn copy(&mut self, planes: &mut [Plane<S>], copy: &IntraCopy) {
-        let &IntraCopy {
-            to: (x, y),
-            size: (w, h),
-            tile: (x0, y0),
-            last: (last_x, last_y),
-            from: (src_x, src_y),
-            ..
-        } = copy;
-        let plane = &mut planes[usize::from(copy.plane)];
-        let start = plane.idx(x0, y0);
-        if (src_x | src_y) & 1023 == 32 {
-            // Whole samples: a copy.
-            let from = start + (src_y >> 10) as usize * plane.stride + (src_x >> 10) as usize;
-            let to = plane.idx(x, y);
-            for i in 0..h {
-                let from = from + i * plane.stride;
-                let to = to + i * plane.stride;
-                plane.data.copy_within(from..from + w, to);
-            }
-            return;
-        }
-        // Rounding variables of single prediction.
-        let rounds = if self.bit_depth == 12 {
-            [5, 9]
-        } else {
-            [3, 11]
-        };
-        predict::block_inter_into(
-            &plane.data[start..],
-            plane.stride,
-            last_x,
-            last_y,
-            src_x,
-            src_y,
-            1 << 10,
-            1 << 10,
-            w,
-            h,
-            [usize::from(BILINEAR); 2],
-            rounds,
-            &mut self.copy_tmp,
-            &mut self.copy_pred,
-        );
-        let max = (1 << self.bit_depth) - 1;
-        for i in 0..h {
-            for j in 0..w {
-                plane.set(x + j, y + i, self.copy_pred[i * w + j].clamp(0, max));
             }
         }
     }
