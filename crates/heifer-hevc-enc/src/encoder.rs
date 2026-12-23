@@ -36,7 +36,7 @@ use crate::estimate::{BinLog, LogPoint, replay};
 use crate::fast::for_rows;
 use crate::params::{NalType, StreamParams, emulation_prevention_bytes, nal_unit};
 use crate::rdo::{
-    RdoqScratch, hide_signs, last_ctx, last_prefix, rdoq, scan_positions, sig_ctx_table,
+    RdoqScratch, hide_signs, last_ctx, last_level, last_prefix, rdoq, scan_positions, sig_ctx_table,
 };
 use crate::sao::{self, CtbSao};
 use crate::transform::{chroma_qp, forward_transform, quantize_levels, satd};
@@ -3506,7 +3506,10 @@ impl<'a> Encoder<'a> {
         while modes.len() < count {
             let best = (0..costs.len()).min_by(|&a, &b| costs[a].0.total_cmp(&costs[b].0));
             match best {
-                Some(i) if costs[i].0 <= limit => modes.push(costs.remove(i).1),
+                Some(i) if costs[i].0 <= limit => {
+                    modes.push(costs[i].1);
+                    costs[i].0 = f64::INFINITY;
+                }
                 _ => break,
             }
         }
@@ -4628,10 +4631,8 @@ impl<'a> Encoder<'a> {
         let positions = scan_positions(log2_size, scan);
 
         // Last significant coefficient, in scan order.
-        let last_index = positions
-            .iter()
-            .rposition(|&(i, _, _)| coeffs[usize::from(i)] != 0)
-            .expect("the block has a non-zero level");
+        let last_index =
+            last_level(coeffs, log2_size, scan).expect("the block has a non-zero level");
         let (last_sb, last_pos) = (last_index >> 4, last_index & 15);
         let (_, x, y) = positions[last_index];
         let mut last = [u32::from(x), u32::from(y)];
@@ -4707,13 +4708,12 @@ impl<'a> Encoder<'a> {
                     let v = sb_levels[n];
                     let nz = v != 0;
                     self.bin(ctx::SIG_COEFF_FLAG + usize::from(sig_ctxs[n]), nz);
-                    if nz {
-                        infer_sb_dc = false;
-                        sig[n_sig] = v;
-                        sig_abs[n_sig] = v.abs();
-                        sig_pos[n_sig] = n as u8;
-                        n_sig += 1;
-                    }
+                    // Without a branch, which no one can predict.
+                    infer_sb_dc &= !nz;
+                    sig[n_sig] = v;
+                    sig_abs[n_sig] = v.abs();
+                    sig_pos[n_sig] = n as u8;
+                    n_sig += usize::from(nz);
                 }
                 // Position 0 (DC of the sub-block): inferred significant if all other levels were 0.
                 let v0 = sb_levels[0];
