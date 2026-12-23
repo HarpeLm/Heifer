@@ -190,6 +190,35 @@ fn remaining_bits(value: u32, rice: u32) -> f32 {
     }
 }
 
+/// One bit per value of a sub-block that passes `test`, the first one lowest.
+#[inline(always)]
+fn mask<T: Copy>(values: &[T; 16], test: impl Fn(T) -> bool) -> u16 {
+    let mut mask = 0;
+    for (i, &v) in values.iter().enumerate() {
+        mask |= u16::from(test(v)) << i;
+    }
+    mask
+}
+
+/// The values of a sub-block in scan order.
+#[inline(always)]
+fn gather<T: Copy + Default>(values: &[T], positions: &[(u16, u8, u8); 16]) -> [T; 16] {
+    let mut gathered = [T::default(); 16];
+    for (g, &(i, _, _)) in gathered.iter_mut().zip(positions) {
+        *g = values[usize::from(i)];
+    }
+    gathered
+}
+
+/// The scan position of the last non-zero level.
+pub(crate) fn last_level(levels: &[i32], log2_size: u8, scan: ScanType) -> Option<usize> {
+    let positions = scan_positions(log2_size, scan).as_chunks::<16>().0;
+    positions.iter().enumerate().rev().find_map(|(i, p)| {
+        let coded = mask(&gather(levels, p), |v| v != 0);
+        (coded != 0).then(|| i * 16 + coded.ilog2() as usize)
+    })
+}
+
 /// Rate-distortion optimized quantization, after the HM reference encoder: chooses each level
 /// among the rounded-up and rounded-down values of `exact` (unrounded levels) and zero, then
 /// whether to drop whole 4×4 sub-blocks, then the last significant position, minimizing
@@ -225,29 +254,34 @@ pub(crate) fn rdoq(
     levels[..n].fill(0);
     // The sub-blocks where a level may round above 0, the last position worth coding, then the
     // unrounded magnitudes up to it.
-    let mut busy = [false; 64];
-    for (busy, &(xs, ys)) in busy.iter_mut().zip(sb_scan) {
+    let mut busy = 0u64;
+    for (i, &(xs, ys)) in sb_scan.iter().enumerate() {
         let first = (usize::from(ys) << (log2_size + 2)) + usize::from(xs) * 4;
-        *busy = exact[first..]
-            .chunks(sb_width * 4)
-            .take(4)
-            .fold(false, |any, row| {
-                row[..4].iter().fold(any, |any, e| any | (e.abs() >= 0.5))
-            });
+        let rows = exact[first..].chunks(sb_width * 4).take(4);
+        let any = rows.fold(false, |any, row| {
+            row[..4].iter().fold(any, |any, e| any | (e.abs() >= 0.5))
+        });
+        busy |= u64::from(any) << i;
     }
-    let last_busy = busy.iter().rposition(|&b| b)? * 16;
-    let last_start = last_busy
-        + positions[last_busy..last_busy + 16]
-            .iter()
-            .rposition(|&(i, _, _)| exact[usize::from(i)].abs() >= 0.5)?;
-    for (m, &(i, _, _)) in magnitudes.iter_mut().zip(&positions[..=last_start]) {
-        *m = exact[usize::from(i)].abs();
+    let last_sb = busy.checked_ilog2()? as usize;
+    let sub_blocks = positions.as_chunks::<16>().0;
+    for (m, p) in magnitudes
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(&sub_blocks[..=last_sb])
+    {
+        *m = gather(exact, p);
+        for m in m {
+            *m = m.abs();
+        }
     }
     let magnitudes = &*magnitudes;
+    let candidates = |sb: usize| mask(&magnitudes.as_chunks::<16>().0[sb], |e| e >= 0.5);
+    let last_start = last_sb * 16 + candidates(last_sb).ilog2() as usize;
     let ctx_bits = |i: usize, bin: bool| bits(table, &contexts[i], bin);
     let mut coded_sb: u64 = 0;
     let mut greater1_ctx_state: u8 = 1;
-    let last_sb = last_start / 16;
     // Cost of the coded sub-block flag of each sub-block, where there is one.
     let mut sb_flag = [0.0f32; 64];
 
@@ -259,7 +293,7 @@ pub(crate) fn rdoq(
         let prev_csbf = u8::from(right) | (u8::from(below) << 1);
         let sb_base = sb * 16;
         // Nothing rounds above 0 in most sub-blocks: they are dropped.
-        if sb > 0 && !busy[sb] {
+        if sb > 0 && (busy >> sb) & 1 == 0 {
             for g in sb_base..sb_base + 16 {
                 let e = magnitudes[g];
                 chosen[g] = 0;
@@ -294,29 +328,23 @@ pub(crate) fn rdoq(
         let mut zero_cost = 0.0f32;
         let mut any = false;
 
-        for pos in (0..=top).rev() {
+        for (pos, &sig_ctx) in sig_ctxs.iter().enumerate() {
             let g = sb_base + pos;
             let e = magnitudes[g];
-            let e_sq = e * e;
-            zero_cost += e_sq;
+            let sig_model = &contexts[ctx::SIG_COEFF_FLAG + usize::from(sig_ctx)];
+            chosen[g] = 0;
+            cost_level[g] = e * e + lambda * bits(table, sig_model, false);
+        }
+        // The levels that may round above 0, from the last one.
+        let mut todo = candidates(sb);
+        while todo != 0 {
+            let pos = todo.ilog2() as usize;
+            todo ^= 1 << pos;
+            let g = sb_base + pos;
+            let e = magnitudes[g];
             let is_last = g == last_start;
+            let c_zero = cost_level[g];
             let sig_model = &contexts[ctx::SIG_COEFF_FLAG + usize::from(sig_ctxs[pos])];
-            let sig0_l = if is_last {
-                0.0
-            } else {
-                lambda * bits(table, sig_model, false)
-            };
-            let c_zero = e_sq + sig0_l;
-
-            // Fast path for the ~75% of coefficients below 0.5 (never rounded above 0).
-            if e < 0.5 && !is_last {
-                cost_sig1[g] = 0.0;
-                chosen[g] = 0;
-                cost_level[g] = c_zero;
-                coded_cost += c_zero;
-                continue;
-            }
-
             let sig1_l = if is_last {
                 0.0
             } else {
@@ -391,7 +419,6 @@ pub(crate) fn rdoq(
             }
             chosen[g] = best.1;
             cost_level[g] = best.0;
-            coded_cost += best.0;
             if best.1 > 0 {
                 any = true;
                 if count < 8 {
@@ -412,6 +439,10 @@ pub(crate) fn rdoq(
                 }
                 count += 1;
             }
+        }
+        for g in (sb_base..=sb_base + top).rev() {
+            zero_cost += magnitudes[g] * magnitudes[g];
+            coded_cost += cost_level[g];
         }
         // Dropping the whole sub-block (not possible for the first and last ones).
         sb_flag[sb] = 0.0;
@@ -541,7 +572,9 @@ pub(crate) fn hide_signs(
     sub_blocks: usize,
 ) {
     for positions in scan_positions(log2_size, scan)
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .take(sub_blocks)
     {
         // All scans of a sub-block start at its top left corner.
@@ -550,42 +583,25 @@ pub(crate) fn hide_signs(
         if rows.flat_map(|row| &row[..4]).fold(0, |any, &v| any | v) == 0 {
             continue;
         }
-        let mut v = [0i32; 16];
-        let mut first = 16usize;
-        let mut last = 0usize;
-        let mut sum = 0i32;
-        for (n, &(i, _, _)) in positions.iter().enumerate() {
-            let lv = levels[usize::from(i)];
-            v[n] = lv;
-            if lv != 0 {
-                if first == 16 {
-                    first = n;
-                }
-                last = n;
-                sum += lv.abs();
-            }
-        }
-        if first == 16 || last - first <= 3 {
+        let mut v = gather(levels, positions);
+        // The first and last levels, and the sum of the magnitudes.
+        let measure = |v: &[i32; 16]| {
+            let coded = mask(v, |v| v != 0);
+            let sum: i32 = v.iter().map(|v| v.abs()).sum();
+            let last = coded.checked_ilog2().unwrap_or(0) as usize;
+            (coded.trailing_zeros() as usize, last, sum)
+        };
+        let (mut first, mut last, mut sum) = measure(&v);
+        if last.saturating_sub(first) <= 3 {
             continue;
         }
-        let unrounded: [f32; 16] = core::array::from_fn(|n| exact[usize::from(positions[n].0)]);
+        let unrounded = gather(exact, positions);
         let mut changed = false;
         // A few passes: a change can move the first or last level, which changes the rule.
         for pass in 0..4 {
             if pass > 0 {
-                first = 16;
-                last = 0;
-                sum = 0;
-                for (n, &lv) in v.iter().enumerate() {
-                    if lv != 0 {
-                        if first == 16 {
-                            first = n;
-                        }
-                        last = n;
-                        sum += lv.abs();
-                    }
-                }
-                if first == 16 || last - first <= 3 {
+                (first, last, sum) = measure(&v);
+                if last.saturating_sub(first) <= 3 {
                     break;
                 }
             }
