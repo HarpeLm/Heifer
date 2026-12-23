@@ -269,6 +269,11 @@ impl<'a> SymbolDecoder<'a> {
         Ok(x)
     }
 
+    /// Bytes that are not read yet, but for a few.
+    pub fn left(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     /// `exit_symbol()`: checks that the tile was not read past its end.
     pub fn finish(self) -> Result<(), Error> {
         // Bits shifted into SymbolValue after the first 15.
