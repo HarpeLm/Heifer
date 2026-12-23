@@ -358,8 +358,10 @@ struct RefFrame {
     whole: OnceLock<Option<SamplePlanes>>,
     bit_depth: u8,
     subsampling: (bool, bool),
-    /// What reading the symbols of the frame gives, which reading those of others needs.
-    symbols: OnceLock<Symbols>,
+    /// The CDFs at the end of the frame (`save_cdfs()`), which reading the symbols of others needs.
+    cdfs: OnceLock<Box<Cdfs>>,
+    /// `SavedSegmentIds`: empty when they are all 0.
+    segment_ids: OnceLock<Arc<Vec<u8>>>,
     /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read, with half of
     /// `mi_cols` entries per row. The reference frame is 0 where no motion vector is kept. Each of
     /// these is for 64 rows of samples, and is only there in the frames that may be projected.
@@ -376,13 +378,6 @@ struct RefFrame {
 }
 
 type SavedMvs = Vec<([i16; 2], u8)>;
-
-struct Symbols {
-    /// The CDFs at the end of the frame (`save_cdfs()`).
-    cdfs: Box<Cdfs>,
-    /// `SavedSegmentIds`: empty when they are all 0.
-    segment_ids: Arc<Vec<u8>>,
-}
 
 /// The `band_log2` of a frame in one band.
 const WHOLE: u32 = 31;
@@ -408,7 +403,8 @@ impl RefFrame {
                 frame.sequence.color.subsampling_x,
                 frame.sequence.color.subsampling_y,
             ),
-            symbols: OnceLock::new(),
+            cdfs: OnceLock::new(),
+            segment_ids: OnceLock::new(),
             saved_mvs: (0..fh.mi_rows.div_ceil(16))
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -547,7 +543,7 @@ fn begin<'h, S: Sample>(
             // load_cdfs()
             let slot = slots[usize::from(fh.ref_frame_idx[usize::from(p)])].as_ref();
             let slot = slot.ok_or(Error::Invalid("reference to an empty slot"))?;
-            let mut cdfs = slot.symbols.get().ok_or(MISSING)?.cdfs.clone();
+            let mut cdfs = slot.cdfs.get().ok_or(MISSING)?.clone();
             cdfs.clear_counters();
             cdfs
         }
@@ -580,7 +576,7 @@ fn begin<'h, S: Sample>(
         if let Some(prev) = prev
             .filter(|r| fh.segmentation.enabled && r.mi_rows == f.mi_rows && r.mi_cols == f.mi_cols)
         {
-            f.prev_segment_ids = prev.symbols.get().ok_or(MISSING)?.segment_ids.clone();
+            f.prev_segment_ids = prev.segment_ids.get().ok_or(MISSING)?.clone();
         }
     }
     if fh.use_ref_frame_mvs {
@@ -1731,40 +1727,47 @@ impl<'h, S: Sample> FrameState<'h, S> {
     /// The motion field motion vector storage process (§7.19) of the units before `end`: those that
     /// `out` does not have.
     fn save_mvs(&self, out: &RefFrame, end: usize) {
+        for (at, saved) in out.saved_mvs.iter().enumerate().take(end.div_ceil(16)) {
+            if saved.get().is_none()
+                && let Some(mvs) = self.mvs_to_save(at)
+            {
+                let _ = saved.set(mvs);
+            }
+        }
+    }
+
+    /// What `RefFrame::saved_mvs` keeps of the 64 rows of samples `at`, for the columns of the state:
+    /// none if the frame may not be projected.
+    fn mvs_to_save(&self, at: usize) -> Option<SavedMvs> {
         let fh = self.fh;
         let still = self.seq.reduced_still_picture_header;
         if still || fh.refresh_frame_flags == 0 || fh.is_intra() {
-            return;
+            return None;
         }
         let backward: [bool; 8] = std::array::from_fn(|r| {
             r > 0 && relative_dist(self.seq, fh.order_hints[r], fh.order_hint) < 0
         });
-        let rows = (0..self.mi_rows).step_by(16).zip(&out.saved_mvs);
-        for (start, saved) in rows.take(end.div_ceil(16)) {
-            if saved.get().is_some() {
-                continue;
-            }
-            let end = (start + 16).min(self.mi_rows);
-            let mut mvs = Vec::with_capacity(((end - start) >> 1) * (self.mi_cols >> 1));
-            for row in (start + 1..end).step_by(2) {
-                let units = row * self.mi_stride..row * self.mi_stride + self.mi_cols;
-                mvs.extend(self.units[units].chunks_exact(2).map(|pair| {
-                    // The second list first: it wins.
-                    for list in [1, 0] {
-                        let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
-                        // REFMVS_LIMIT
-                        if r > INTRA_FRAME
-                            && backward[r as usize]
-                            && mv.iter().all(|v| v.abs() < 1 << 12)
-                        {
-                            return (mv, r as u8);
-                        }
+        let (start, cols) = (16 * at, self.mi_col_end - self.mi_col0);
+        let end = (start + 16).min(self.mi_rows);
+        let mut mvs = Vec::with_capacity(((end - start) >> 1) * (cols >> 1));
+        for row in (start + 1..end).step_by(2) {
+            let units = &self.units[(row - self.mi_row0) * self.mi_stride..][..cols];
+            mvs.extend(units.chunks_exact(2).map(|pair| {
+                // The second list first: it wins.
+                for list in [1, 0] {
+                    let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
+                    // REFMVS_LIMIT
+                    if r > INTRA_FRAME
+                        && backward[r as usize]
+                        && mv.iter().all(|v| v.abs() < 1 << 12)
+                    {
+                        return (mv, r as u8);
                     }
-                    ([0; 2], 0)
-                }));
-            }
-            let _ = saved.set(mvs);
+                }
+                ([0; 2], 0)
+            }));
         }
+        Some(mvs)
     }
 
     /// What else the reference frame update process (§7.20) keeps of the symbols. `cdfs` are those
@@ -1776,10 +1779,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
             seg if !seg.update_map => Arc::clone(&self.prev_segment_ids),
             _ => Arc::new(self.segment_ids.clone()),
         };
-        let _ = out.symbols.set(Symbols {
-            cdfs: cdfs.unwrap_or_else(|| Box::new(Cdfs::clone(&self.cdfs))),
-            segment_ids,
-        });
+        out.cdfs
+            .get_or_init(|| cdfs.unwrap_or_else(|| Box::new(Cdfs::clone(&self.cdfs))));
+        let _ = out.segment_ids.set(segment_ids);
     }
 
     /// The motion field estimation process (§7.9), but for the projections themselves.
