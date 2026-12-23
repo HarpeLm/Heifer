@@ -2,10 +2,12 @@
 //! horizontal superres upscaling (§7.16), then loop restoration.
 
 mod directions;
+mod upscale;
 
 use std::sync::{Mutex, PoisonError};
 
 use self::directions::Directions;
+use self::upscale::Upscaler;
 use super::inter::{GLOBAL_GLOBALMV, GLOBALMV, NEARESTMV};
 use super::{FrameState, INTRA_FRAME, LrUnit, round2};
 use crate::frame::{FrameHeader, RestorationType};
@@ -47,74 +49,6 @@ const SGRPROJ_RECIP_BITS: u32 = 12;
 const SGRPROJ_SGR_BITS: u32 = 8;
 const FILTER_BITS: u32 = 7;
 
-/// Normative 8-tap polyphase filter for AV1 §7.16 horizontal super-resolution upscaling.
-const UPSCALING_FILTER: [[i16; 8]; 64] = [
-    [0, 0, 0, 128, 0, 0, 0, 0],
-    [0, 0, -1, 128, 2, -1, 0, 0],
-    [0, 1, -3, 127, 4, -2, 1, 0],
-    [0, 1, -4, 127, 6, -3, 1, 0],
-    [0, 2, -6, 126, 8, -3, 1, 0],
-    [0, 2, -7, 125, 11, -4, 1, 0],
-    [-1, 2, -8, 125, 13, -5, 2, 0],
-    [-1, 3, -9, 124, 15, -6, 2, 0],
-    [-1, 3, -10, 123, 18, -6, 2, -1],
-    [-1, 3, -11, 122, 20, -7, 3, -1],
-    [-1, 4, -12, 121, 22, -8, 3, -1],
-    [-1, 4, -13, 120, 25, -9, 3, -1],
-    [-1, 4, -14, 118, 28, -9, 3, -1],
-    [-1, 4, -15, 117, 30, -10, 4, -1],
-    [-1, 5, -16, 116, 32, -11, 4, -1],
-    [-1, 5, -16, 114, 35, -12, 4, -1],
-    [-1, 5, -17, 112, 38, -12, 4, -1],
-    [-1, 5, -18, 111, 40, -13, 5, -1],
-    [-1, 5, -18, 109, 43, -14, 5, -1],
-    [-1, 6, -19, 107, 45, -14, 5, -1],
-    [-1, 6, -19, 105, 48, -15, 5, -1],
-    [-1, 6, -19, 103, 51, -16, 5, -1],
-    [-1, 6, -20, 101, 53, -16, 6, -1],
-    [-1, 6, -20, 99, 56, -17, 6, -1],
-    [-1, 6, -20, 97, 58, -17, 6, -1],
-    [-1, 6, -20, 95, 61, -18, 6, -1],
-    [-2, 7, -20, 93, 64, -18, 6, -2],
-    [-2, 7, -20, 91, 66, -19, 6, -1],
-    [-2, 7, -20, 88, 69, -19, 6, -1],
-    [-2, 7, -20, 86, 71, -19, 6, -1],
-    [-2, 7, -20, 84, 74, -20, 7, -2],
-    [-2, 7, -20, 81, 76, -20, 7, -1],
-    [-2, 7, -20, 79, 79, -20, 7, -2],
-    [-1, 7, -20, 76, 81, -20, 7, -2],
-    [-2, 7, -20, 74, 84, -20, 7, -2],
-    [-1, 6, -19, 71, 86, -20, 7, -2],
-    [-1, 6, -19, 69, 88, -20, 7, -2],
-    [-1, 6, -19, 66, 91, -20, 7, -2],
-    [-2, 6, -18, 64, 93, -20, 7, -2],
-    [-1, 6, -18, 61, 95, -20, 6, -1],
-    [-1, 6, -17, 58, 97, -20, 6, -1],
-    [-1, 6, -17, 56, 99, -20, 6, -1],
-    [-1, 6, -16, 53, 101, -20, 6, -1],
-    [-1, 5, -16, 51, 103, -19, 6, -1],
-    [-1, 5, -15, 48, 105, -19, 6, -1],
-    [-1, 5, -14, 45, 107, -19, 6, -1],
-    [-1, 5, -14, 43, 109, -18, 5, -1],
-    [-1, 5, -13, 40, 111, -18, 5, -1],
-    [-1, 4, -12, 38, 112, -17, 5, -1],
-    [-1, 4, -12, 35, 114, -16, 5, -1],
-    [-1, 4, -11, 32, 116, -16, 5, -1],
-    [-1, 4, -10, 30, 117, -15, 4, -1],
-    [-1, 3, -9, 28, 118, -14, 4, -1],
-    [-1, 3, -9, 25, 120, -13, 4, -1],
-    [-1, 3, -8, 22, 121, -12, 4, -1],
-    [-1, 3, -7, 20, 122, -11, 3, -1],
-    [-1, 2, -6, 18, 123, -10, 3, -1],
-    [0, 2, -6, 15, 124, -9, 3, -1],
-    [0, 2, -5, 13, 125, -8, 2, -1],
-    [0, 1, -4, 11, 125, -7, 2, 0],
-    [0, 1, -3, 8, 126, -6, 2, 0],
-    [0, 1, -3, 6, 127, -4, 1, 0],
-    [0, 1, -2, 4, 127, -3, 1, 0],
-    [0, 0, -1, 2, 128, -1, 0, 0],
-];
-
 impl<S: Sample> FrameState<'_, S> {
     /// Runs all loop-filter stages that follow deblocking (CDEF, superres upscaling, loop restoration).
     pub(super) fn apply_post_deblock_filters(&mut self, threads: usize) {
@@ -124,24 +58,16 @@ impl<S: Sample> FrameState<'_, S> {
         if !uses_cdef && !uses_superres && !uses_lr {
             return;
         }
-        // Restoration reads deblocked rows next to its stripes only: saved before CDEF, or after
-        // the upscaling that they need too.
-        let deblocked = (uses_superres && uses_lr && uses_cdef).then(|| self.planes.clone());
+        // Restoration reads deblocked rows next to its stripes only: saved before CDEF.
         let mut edges = Vec::new();
-        if uses_lr && !uses_superres {
+        if uses_lr {
             edges = self.stripe_edges(&self.planes);
         }
         if uses_cdef {
             self.cdef(threads);
         }
         if uses_superres {
-            self.planes = self.upscale_planes(&self.planes, threads);
-            if uses_lr {
-                edges = match deblocked {
-                    Some(planes) => self.stripe_edges(&self.upscale_planes(&planes, threads)),
-                    None => self.stripe_edges(&self.planes),
-                };
-            }
+            edges = self.upscale(&edges, threads);
         }
         if uses_lr {
             self.restore(&edges, threads);
@@ -161,61 +87,46 @@ impl<S: Sample> FrameState<'_, S> {
         self.apply_post_deblock_filters(threads);
     }
 
-    /// §7.16 horizontal super-resolution upscaling (`upscale()`).
-    fn upscale_planes(&self, src: &[Plane<S>], threads: usize) -> Vec<Plane<S>> {
-        let max_sample = (1i32 << self.bit_depth) - 1;
-        let mut out = Vec::with_capacity(self.num_planes);
-        for (plane_idx, p) in src.iter().enumerate() {
-            let (sx, sy) = self.sub(plane_idx);
-            let down_w = ((self.fh.frame_width as usize) + sx) >> sx;
-            let up_w = ((self.fh.upscaled_width as usize) + sx) >> sx;
-            let rows = (p.data.len() / p.stride).max(((self.fh.frame_height as usize) + sy) >> sy);
-            let mut dst = Plane {
-                data: vec![S::ZERO; rows * up_w],
-                stride: up_w,
+    /// The upscaling process (§7.16) of the planes, and of the rows that `stripe_edges()` gave.
+    fn upscale(&mut self, edges: &[Vec<S>], threads: usize) -> Vec<Vec<S>> {
+        let planes = std::mem::take(&mut self.planes);
+        let height = self.fh.frame_height as usize;
+        let mut sources = Vec::new();
+        for (plane, p) in planes.iter().enumerate() {
+            let (sx, sy) = self.sub(plane);
+            let columns = ((self.mi_cols * 4) >> sx).min(p.stride);
+            let widths =
+                [self.fh.frame_width, self.fh.upscaled_width].map(|w| (w as usize + sx) >> sx);
+            let upscaler = Upscaler::new(widths, columns, self.bit_depth);
+            let rows = &p.data[..((height + sy) >> sy) * p.stride];
+            sources.push((upscaler, p.stride, rows));
+            sources.push((upscaler, p.stride, edges.get(plane).map_or(&[][..], |e| e)));
+        }
+        let mut upscaled: Vec<Vec<S>> = sources
+            .iter()
+            .map(|(up, stride, rows)| vec![S::ZERO; rows.len() / stride * up.width])
+            .collect();
+        let mut jobs = Vec::new();
+        for ((up, stride, rows), out) in sources.iter().zip(&mut upscaled) {
+            let bands = rows.chunks(64 * stride).zip(out.chunks_mut(64 * up.width));
+            jobs.extend(bands.map(|(rows, out)| (up, *stride, rows, out)));
+        }
+        run(jobs, threads, |(up, stride, rows, out)| {
+            up.rows(rows, stride, out)
+        });
+        let mut edges = Vec::new();
+        let mut upscaled = upscaled.into_iter();
+        while let (Some(data), Some(rows)) = (upscaled.next(), upscaled.next()) {
+            let stride = sources[2 * edges.len()].0.width;
+            self.planes.push(Plane {
+                data,
+                stride,
                 x0: 0,
                 y0: 0,
-            };
-            if down_w == up_w {
-                for (d, s) in dst.data.chunks_mut(up_w).zip(p.data.chunks(p.stride)) {
-                    d.copy_from_slice(&s[..up_w]);
-                }
-                out.push(dst);
-                continue;
-            }
-            let dw = down_w as i64;
-            let uw = up_w as i64;
-            let step = ((dw << 14) + uw / 2) / uw;
-            let err = uw * step - (dw << 14);
-            let initial_subpel_x = (((-(uw - dw) << 13) + uw / 2) / uw) + (1 << 7) - err / 2;
-            let max_x = (((self.mi_cols >> sx) * 4).min(p.stride)) as isize - 1;
-            let band_rows = (64 >> sy).max(1);
-            let s_data = &p.data;
-            let s_stride = p.stride;
-            let jobs: Vec<_> = dst.data.chunks_mut(band_rows * up_w).enumerate().collect();
-            run(jobs, threads, |(chunk_idx, band)| {
-                let first_row = chunk_idx * band_rows;
-                for (local_y, out_row) in band.chunks_mut(up_w).enumerate() {
-                    let y = first_row + local_y;
-                    let src_row = &s_data[y * s_stride..(y + 1) * s_stride];
-                    let mut subpel_x = initial_subpel_x;
-                    for out_px in out_row.iter_mut() {
-                        let int_x = (subpel_x >> 14) as isize;
-                        let phase = ((subpel_x >> 8) & 63) as usize;
-                        let coeffs = &UPSCALING_FILTER[phase];
-                        let mut sum = 0i32;
-                        for (k, &c) in coeffs.iter().enumerate() {
-                            let sx = (int_x + k as isize - 3).clamp(0, max_x) as usize;
-                            sum += src_row[sx].to_i32() * i32::from(c);
-                        }
-                        *out_px = S::from_i32(round2(sum, FILTER_BITS).clamp(0, max_sample));
-                        subpel_x += step;
-                    }
-                }
             });
-            out.push(dst);
+            edges.push(rows);
         }
-        out
+        edges
     }
 
     /// The first luma row of each band of 64 rows that the filters split the frame into.
