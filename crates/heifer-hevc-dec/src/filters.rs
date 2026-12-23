@@ -388,7 +388,19 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
         (first.next_multiple_of(8).max(8), 0)
     };
     for yq in (y_start..end).step_by(8) {
+        let row = (yq as usize >> 2) * w4;
+        // Most places have no edge: whether the two segments of each have one.
+        let near = &info.edges[row..row + w4];
+        let far = match info.edges.get(row + w4..row + 2 * w4) {
+            Some(far) if VERTICAL => far,
+            _ => near,
+        };
         for xq in (x_start..w).step_by(8) {
+            let x4 = xq as usize >> 2;
+            let edges = near[x4] | if VERTICAL { far[x4] } else { near[x4 + 1] };
+            if edges & any_edge == 0 {
+                continue;
+            }
             let two = if VERTICAL {
                 [
                     segment(xq, yq),
