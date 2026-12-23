@@ -18,6 +18,10 @@ mod search;
 /// same for every QP.
 const FRACTION: u32 = 6;
 
+/// Pictures of up to so many pixels are one substream: starting one per row, which lets readers use
+/// threads, takes up to a tenth of their size.
+const SMALL: usize = 1 << 18;
+
 /// The Lagrangian: the cost of a bit.
 const BIT: u32 = 310;
 
@@ -74,7 +78,7 @@ pub(crate) fn encode_lossy(
         lossless: false,
         inter: false,
         reorder_pics: 0,
-        wpp: rows > 1,
+        wpp: rows > 1 && (config.speed == SpeedPreset::Fastest || w * h > SMALL),
         log2_ctb: LOG2_CTB,
         tu_depth: 0,
         range_tools: RangeTools::default(),
@@ -102,13 +106,15 @@ pub(crate) fn encode_lossy(
         qps: Vec::new(),
         energies: Vec::new(),
         initial: Contexts::new(params.qp),
+        wpp: params.wpp,
         rates: (config.speed != SpeedPreset::Fastest).then(Rates::new),
     };
     picture.adapt_qps(config.threads);
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
+    let coders: Vec<Mutex<Option<(Coder, i32)>>> = (0..=rows).map(|_| Mutex::new(None)).collect();
     let edges: Vec<OnceLock<Edge>> = (0..rows * columns).map(|_| OnceLock::new()).collect();
-    let substreams = code_rows(
+    let mut substreams = code_rows(
         (picture.width, rows),
         config.threads,
         Scratch::default,
@@ -117,9 +123,17 @@ pub(crate) fn encode_lossy(
             let above = (y > 0).then(|| &edges[(y - 1) * columns..][..columns]);
             let here = &edges[y * columns..][..columns];
             let (start, next) = (&starts[y], &starts[y + 1]);
-            picture.code_row((y, decided, depths), (start, above), (next, here), scratch)
+            let coders = [&coders[y], &coders[y + 1]];
+            picture.code_row(
+                (y, decided, depths),
+                (start, above),
+                (next, here),
+                coders,
+                scratch,
+            )
         },
     );
+    substreams.retain(|s| !s.is_empty());
     encoded(&params, &substreams)
 }
 
@@ -150,6 +164,7 @@ struct Picture<'a> {
     /// 8×8 blocks.
     energies: Vec<f64>,
     initial: Contexts,
+    wpp: bool,
     /// For the presets that compare modes and levels by their bits.
     rates: Option<Rates>,
 }
@@ -262,6 +277,8 @@ impl Picture<'_> {
         (row, decided, depths): (usize, &Decided, &Depths),
         (start, above): (&OnceLock<Contexts>, Option<&[OnceLock<Edge>]>),
         (next, edges): (&OnceLock<Contexts>, &[OnceLock<Edge>]),
+        // Without a substream per row, the coder and its last QP go from row to row.
+        [coder_above, coder_below]: [&Mutex<Option<(Coder, i32)>>; 2],
         scratch: &mut Scratch,
     ) -> Vec<u8> {
         let _contexts = Release(next, || self.initial);
@@ -303,9 +320,11 @@ impl Picture<'_> {
         if columns > 1 {
             wait(1, decoded, &mut depths);
         }
-        let mut coder = Coder::new(*start.wait(), std::mem::take(bytes));
+        let start = start.wait();
+        let carried = coder_above.lock().ok().and_then(|mut c| c.take());
+        let (mut coder, mut qp) =
+            carried.unwrap_or_else(|| (Coder::new(*start, std::mem::take(bytes)), self.qp));
         let (mut levels, mut exact) = ([[[0; 16]; 64]; 3], [[0; 16]; 64]);
-        let mut qp = self.qp;
         let mut from = 0;
         for (i, &end) in ends.iter().enumerate() {
             if i > 0 {
@@ -357,12 +376,20 @@ impl Picture<'_> {
                 line[..n].copy_from_slice(&decoded[c][n * stride + i * n..][..n]);
             }
             let _ = edges[i].set(edge);
-            if i == 1 {
+            if i == 1 && self.wpp {
                 let _ = next.set(coder.contexts);
             }
             if i + 1 < columns || y0 + CTB < self.height {
                 coder.go_on();
             }
+        }
+        if !self.wpp && y0 + CTB < self.height {
+            let contexts = coder.contexts;
+            if let Ok(mut below) = coder_below.lock() {
+                *below = Some((coder, qp));
+            }
+            let _ = next.set(contexts);
+            return Vec::new();
         }
         *bytes = coder.finish();
         let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 64);
