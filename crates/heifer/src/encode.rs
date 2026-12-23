@@ -22,7 +22,7 @@
 
 use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
-    SequenceEncoder, SpeedPreset, encode_picture16, encode_picture16_with,
+    SequenceEncoder, SpareThreads, SpeedPreset, encode_picture16_sharing,
 };
 use heifer_isobmff::ItemId;
 use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
@@ -1078,6 +1078,7 @@ fn encode_monochrome(
             true,
             &config,
             EncodeFormat::Ycbcr420,
+            None,
         )?;
         return Ok(add_picture(
             writer,
@@ -1393,11 +1394,19 @@ fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
 
     let (columns, rows, tile) = hevc_tiles(width, height);
     if columns * rows == 1 {
-        let picture = encode_region(source, (0, 0), (width, height), false, &color, format)?;
+        let picture = encode_region(source, (0, 0), (width, height), false, &color, format, None)?;
         let alpha = if has_alpha {
             // Same coded size as the colour picture, so that both are cropped alike.
             let coded = (picture.width, picture.height);
-            Some(encode_region(source, (0, 0), coded, true, &alpha, format)?)
+            Some(encode_region(
+                source,
+                (0, 0),
+                coded,
+                true,
+                &alpha,
+                format,
+                None,
+            )?)
         } else {
             None
         };
@@ -1500,9 +1509,12 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
     // The cores the tiles leave go to the rows of each tile (wavefront), not more: every row
     // thread has its own encoder state.
     let config = &config.with_threads(options.threads().div_ceil(threads.max(1)));
+    // The threads that find no tile left code rows of the last tiles.
+    let spare = SpareThreads::default();
     let tile = |i: usize| {
         let origin = ((i as u32 % columns) * size.0, (i as u32 / columns) * size.1);
-        encode_region(source, origin, size, alpha, config, format)
+        let spare = (threads > 1).then_some(&spare);
+        encode_region(source, origin, size, alpha, config, format, spare)
     };
     if threads <= 1 {
         // No thread at all: WebAssembly without threads cannot spawn any.
@@ -1521,6 +1533,7 @@ fn encode_tiles<F: Fn(usize) -> [u16; 4] + Sync>(
                     }
                     *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(tile(i));
                 }
+                spare.give(config.threads);
             });
         }
     });
@@ -1544,6 +1557,7 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
     alpha: bool,
     config: &EncoderConfig,
     format: EncodeFormat,
+    spare: Option<&SpareThreads>,
 ) -> Result<EncodedPicture, Error> {
     let (w, h) = (size.0 as usize, size.1 as usize);
     let bit_depth = source.bit_depth;
@@ -1556,8 +1570,8 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
             bit_depth,
         };
         let options = CodingOptions::new(ChromaFormat::Monochrome, lossless);
-        return Ok(encode_picture16_with(
-            size.0, size.1, planes, &options, config,
+        return Ok(encode_picture16_sharing(
+            size.0, size.1, planes, &options, config, spare,
         )?);
     }
     if lossless {
@@ -1570,8 +1584,8 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
             bit_depth,
         };
         let options = CodingOptions::new(ChromaFormat::Chroma444, true);
-        return Ok(encode_picture16_with(
-            size.0, size.1, planes, &options, config,
+        return Ok(encode_picture16_sharing(
+            size.0, size.1, planes, &options, config, spare,
         )?);
     }
 
@@ -1588,21 +1602,15 @@ fn encode_region<F: Fn(usize) -> [u16; 4] + Sync>(
         chroma: Some((&cb, &cr)),
         bit_depth,
     };
-    if matches!(format, EncodeFormat::Ycbcr422 | EncodeFormat::Ycbcr444) {
-        let options = CodingOptions::new(
-            if format == EncodeFormat::Ycbcr422 {
-                ChromaFormat::Chroma422
-            } else {
-                ChromaFormat::Chroma444
-            },
-            false,
-        );
-        Ok(encode_picture16_with(
-            size.0, size.1, planes, &options, config,
-        )?)
-    } else {
-        Ok(encode_picture16(size.0, size.1, planes, config)?)
-    }
+    let chroma = match format {
+        EncodeFormat::Ycbcr422 => ChromaFormat::Chroma422,
+        EncodeFormat::Ycbcr444 => ChromaFormat::Chroma444,
+        _ => ChromaFormat::Chroma420,
+    };
+    let options = CodingOptions::new(chroma, false);
+    Ok(encode_picture16_sharing(
+        size.0, size.1, planes, &options, config, spare,
+    )?)
 }
 
 /// What `pick` makes of the pixels of line `y` of a region. Pixels outside the image repeat the
