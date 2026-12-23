@@ -1565,7 +1565,11 @@ impl TransformEdges<'_> {
 /// The edges between units of sizes `before` and `after`, at `pos` in units: the first of the row
 /// for the vertical edges (`SHIFT` 0), the row for the horizontal ones (`SHIFT` 4). Like the
 /// functions on lines, it is not inlined and has no exit, to be vectorized.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn edges_between<const SHIFT: u8>(
     after: &Edges,
     before: &Edges,
@@ -1658,7 +1662,11 @@ fn for_each_group(
 }
 
 /// The largest filter size of each column of 4 rows of [`Edges`].
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn largest_sizes(edges: &[Edges; 4]) -> Edges {
     let mut largest = [0; UNITS];
     for i in 0..UNITS {
@@ -1691,6 +1699,10 @@ fn groups_by_size<const N: usize>(sizes: &[u8; N]) -> [(u8, u64); 3] {
 /// starts at `row`, before the columns `x0 + 4 * i` for the bits `i` of a size, or the horizontal
 /// edges above that row, from the columns `x0 + 16 * g` for the bits `g`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn deblock_groups<S: Sample>(
     band: &mut Band<'_, S>,
     x0: usize,
@@ -1764,7 +1776,11 @@ type Strip<S> = [Lines<S>; STRIP];
 
 /// Filters the 16 lines of the vertical edges of [`deblock_groups`]. The rows are transposed
 /// once for all of them, by squares, and only the squares that change are written back.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn vertical_groups<S: Sample>(
     d: &mut [S],
     (row, x0, stride): (usize, usize, usize),
@@ -1848,7 +1864,11 @@ fn squares(from: usize, to: usize) -> u32 {
 
 /// Filters the edges `bits` of one size, before the columns `x0 + 4 * i` of the strip: `H` samples
 /// are read on each side, `L` in all. Returns the [`squares`] that change.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn vertical_edges<const H: usize, const L: usize, S: Sample>(
     strip: &mut Strip<S>,
     x0: usize,
@@ -1886,7 +1906,11 @@ const fn changed_by<const H: usize>() -> usize {
 
 /// Transposes the square at the start of `d`. Like its reverse, it is not inlined: in a larger
 /// function, its loops are not vectorized.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES]) {
     let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
         let row = d[k * stride..].first_chunk();
@@ -1898,7 +1922,11 @@ fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES
 }
 
 /// The reverse of [`load_square`].
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usize) {
     let mut half = [S::ZERO; LINES * LINES];
     let mut lines = [[S::ZERO; LINES]; LINES];
@@ -1911,6 +1939,10 @@ fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usi
 
 /// Deblocks the horizontal seam between the bottom rows of `above` and top rows of `below`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn deblock_seam_groups<S: Sample>(
     above: &mut Band<'_, S>,
     below: &mut Band<'_, S>,
@@ -1933,7 +1965,11 @@ fn deblock_seam_groups<S: Sample>(
     }
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn horizontal_seam<const H: usize, const L: usize, S: Sample>(
     above: &mut Band<'_, S>,
     below: &mut Band<'_, S>,
@@ -1963,7 +1999,11 @@ fn horizontal_seam<const H: usize, const L: usize, S: Sample>(
 
 /// Filters the horizontal edges of one size of [`deblock_groups`]: columns are lines. `H` samples
 /// are read on each side, `L` in all.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn horizontal_groups<const H: usize, const L: usize, S: Sample>(
     d: &mut [S],
     (row, x0, stride): (usize, usize, usize),
@@ -2453,7 +2493,11 @@ fn interleave<const N: usize, const LEN: usize, S: Sample>(from: &[S], to: &mut 
 /// before the edge, then the `H` after. Each line is filtered with `limits` and the size of its edge, which
 /// can be smaller than `H`: `sizes` has their sizes, as [`Edges`]. Returns whether any line
 /// changes.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn filter_group<const H: usize, const L: usize, S: Sample>(
     v: &mut [Lines<S>; L],
     limits: &Limits<S>,
@@ -2698,6 +2742,10 @@ const CDEF_PATCH_LEN: usize = CDEF_PATCH_MASK + 1 + CDEF_LANES;
 /// Filters the `h` rows of `W` samples of a CDEF block that starts at `start`, [`CDEF_LANES`]
 /// samples at a time so that the loops vectorize. The primary taps follow `dir`.
 #[allow(clippy::too_many_arguments)] // A block in two images.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
     from: &[F],
     start: usize,
@@ -2729,6 +2777,10 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
 
 /// [`cdef_rows`] on the patch of a 64×64 block, without a copy.
 #[allow(clippy::too_many_arguments)] // A block in two images.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn cdef_patch_rows<const W: usize, const PRI: bool, const SEC: bool, S: Sample>(
     patch: &[S; CDEF_PATCH_LEN],
     start: usize,
@@ -2931,6 +2983,10 @@ fn cdef_wide<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
 }
 
 /// Computes CDEF directions (§7.15.2) for all `blocks` of a 64×64 block in `patch`.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn cdef_directions_patch<S: Sample>(
     patch: &[S; CDEF_PATCH_LEN],
     first: usize,
@@ -3232,7 +3288,11 @@ fn wiener_split(f: &[i32; 4]) -> Option<i16> {
 /// The horizontal pass of [`wiener()`] on 8-bit samples, in 16 bits: with the 2 terms of the sum
 /// shifted by `split`, which cancels out, only their addition overflows, exactly where the
 /// specification clamps the sum.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn wiener_row_8bit(taps: [&[i16]; 7], f: &[i32; 4], split: i16, out: &mut [i16]) {
     let n = out.len();
     let [a, b, c, d, e, g, h] = taps.map(|t| &t[..n]);
@@ -3455,7 +3515,11 @@ fn self_guided<S: Sample>(
 }
 
 /// The sums of `D` samples in a row from each, and of their squares.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn box_sums<const D: usize>(row: &[i16], sums: &mut [u16], squares: &mut [u32]) {
     let n = sums.len();
     let columns: [&[i16]; D] = std::array::from_fn(|i| &row[i..][..n]);
@@ -3473,7 +3537,11 @@ fn box_sums<const D: usize>(row: &[i16], sums: &mut [u16], squares: &mut [u32]) 
 }
 
 /// 256 - A and B of a row of boxes, from the sums of their `D` rows.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn box_row<const D: usize, const DEEP: bool>(
     sums: [&[u16]; D],
     squares: [&[u32]; D],
@@ -3546,7 +3614,11 @@ impl Weigh for i32 {}
 
 /// The output of a pass less the source samples, from the `N` weighted rows of 256 - A and B
 /// around them. A single row has half the weight of several.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn blend<const N: usize, S: Sample>(src: &[S], a: [&[i16]; N], b: [&[i32]; N], out: &mut [i16]) {
     let n = src.len();
     let (out, a, b) = (&mut out[..n], a.map(|a| &a[..n]), b.map(|b| &b[..n]));
@@ -3564,7 +3636,11 @@ fn blend<const N: usize, S: Sample>(src: &[S], a: [&[i16]; N], b: [&[i32]; N], o
 }
 
 /// Adds the outputs of the two passes to the source samples.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_guided<S: Sample>(passes: [&[i16]; 2], weights: [i16; 2], max: i16, samples: &mut [S]) {
     const BITS: u32 = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
     let [five, three] = passes.map(|p| &p[..samples.len()]);
