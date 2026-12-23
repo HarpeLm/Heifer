@@ -145,6 +145,8 @@ pub(crate) struct StreamParams {
     /// Wavefront parallel processing (`entropy_coding_sync_enabled_flag`): each row of CTUs
     /// starts its own substream, with the contexts of the second CTU of the row above.
     pub wpp: bool,
+    /// `pps_cb_qp_offset`, the same for Cr.
+    pub chroma_qp_offset: i32,
     /// Size of the coding tree blocks (log2).
     pub log2_ctb: u8,
     /// `max_transform_hierarchy_depth_intra` (and inter).
@@ -323,7 +325,8 @@ impl StreamParams {
         if !self.lossless {
             w.ue(u32::from(self.qp_delta_depth));
         }
-        w.se(-2).se(-2).bit(false); // chroma QP offsets (-2), not in slice headers
+        let chroma_qp_offset = self.chroma_qp_offset; // not in slice headers
+        w.se(chroma_qp_offset).se(chroma_qp_offset).bit(false);
         w.bit(false).bit(false).bit(self.lossless); // weighted pred / bipred, transquant bypass
         w.bit(false).bit(self.wpp); // tiles, entropy_coding_sync
         w.bit(false); // pps_loop_filter_across_slices_enabled_flag

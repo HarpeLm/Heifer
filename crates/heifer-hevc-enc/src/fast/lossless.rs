@@ -118,6 +118,7 @@ fn encode_with(
         inter: false,
         reorder_pics: 0,
         wpp: rows > 1,
+        chroma_qp_offset: 0,
         log2_ctb: LOG2_CTB,
         tu_depth: 0,
         range_tools: RangeTools {

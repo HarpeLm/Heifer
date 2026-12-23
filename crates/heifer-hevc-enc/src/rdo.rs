@@ -239,6 +239,8 @@ pub(crate) fn rdoq(
     let mut coded_sb: u64 = 0;
     let mut greater1_ctx_state: u8 = 1;
     let last_sb = last_start / 16;
+    // Cost of the coded sub-block flag of each sub-block, where there is one.
+    let mut sb_flag = [0.0f32; 64];
 
     for sb in (0..=last_sb).rev() {
         let (xs, ys) = sb_scan[sb];
@@ -392,26 +394,37 @@ pub(crate) fn rdoq(
                 count += 1;
             }
         }
-        if count > 0 {
-            greater1_ctx_state = state;
-        }
-
         // Dropping the whole sub-block (not possible for the first and last ones).
+        sb_flag[sb] = 0.0;
         if sb > 0 && sb < last_sb {
+            // The first level alone is known to be there.
+            if any && count == 1 && chosen[sb_base] > 0 {
+                coded_cost -= cost_sig1[sb_base];
+                cost_level[sb_base] -= cost_sig1[sb_base];
+                cost_sig1[sb_base] = 0.0;
+            }
             let inc = usize::from(prev_csbf != 0) + if luma { 0 } else { 2 };
             let flag = ctx::CODED_SUB_BLOCK_FLAG + inc;
-            let sb_c = coded_cost + lambda * ctx_bits(flag, true);
-            let sb_z = zero_cost + lambda * ctx_bits(flag, false);
+            let (one, zero) = (
+                lambda * ctx_bits(flag, true),
+                lambda * ctx_bits(flag, false),
+            );
+            sb_flag[sb] = one;
+            let sb_c = coded_cost + one;
+            let sb_z = zero_cost + zero;
             if !any || sb_z < sb_c {
                 for g in sb_base..=sb_base + top {
                     chosen[g] = 0;
                     let e = magnitudes[g];
                     cost_level[g] = e * e;
+                    cost_zero[g] = e * e;
                 }
+                sb_flag[sb] = zero;
                 any = false;
             }
         }
         if any {
+            greater1_ctx_state = state;
             coded_sb |= 1u64 << ((ys << 3) | xs);
         }
     }
@@ -476,6 +489,9 @@ pub(crate) fn rdoq(
             before += cost_level[g];
         } else {
             before += cost_zero[g];
+        }
+        if g % 16 == 15 {
+            before += sb_flag[g / 16];
         }
     }
     let (cost, last) = best?;
