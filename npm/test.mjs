@@ -134,7 +134,8 @@ test("readMetadata, remuxMetadata, and stripGps keep pixels identical", async ()
 });
 
 test("a damaged file rejects, and the next one still decodes", async () => {
-  await assert.rejects(decode(heic.subarray(0, heic.length / 2)), Error);
+  // The data of the image end before the middle of this file.
+  await assert.rejects(decode(heic.subarray(0, heic.length / 4)), Error);
   await assert.rejects(readInfo(new Uint8Array()), Error);
   assert.ok((await decode(heic)).width > 0);
 });
