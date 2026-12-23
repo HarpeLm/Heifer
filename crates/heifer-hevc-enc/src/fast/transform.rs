@@ -222,12 +222,19 @@ fn pairs(from: &[i16; 64], to: &mut [i16; 64]) {
 /// of a sum of absolute differences. `block` is lost.
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
-    for _ in 0..3 {
+    for _ in 0..2 {
         pairs(block, buffer);
         pairs(buffer, block);
     }
-    let sum: u32 = block.iter().map(|v| u32::from(v.unsigned_abs())).sum();
-    (sum + 4) >> 3
+    pairs(block, buffer);
+    // The sixth step and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
+    let sum: u32 = buffer
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| u32::from(a.unsigned_abs().max(b.unsigned_abs())))
+        .sum();
+    (sum + 2) >> 2
 }
 
 #[cfg(test)]
@@ -272,6 +279,22 @@ mod tests {
         let mut expected = [0; 16];
         forward_transform(r.as_flattened(), 2, true, 8, &mut expected);
         assert_eq!(forward_dst(&r, 8).as_flattened(), expected);
+    }
+
+    /// The six steps, sample by sample.
+    #[test]
+    fn satd_matches_all_the_steps() {
+        let r = residual::<8>(255);
+        let mut block: [i16; 64] = std::array::from_fn(|i| r[i / 8][i % 8] as i16);
+        let mut all = block.map(i32::from);
+        for bit in 0..6 {
+            for i in (0..64).filter(|i| i >> bit & 1 == 0) {
+                let (a, b) = (all[i], all[i | 1 << bit]);
+                (all[i], all[i | 1 << bit]) = (a + b, a - b);
+            }
+        }
+        let sum: u32 = all.iter().map(|v| v.unsigned_abs()).sum();
+        assert_eq!(satd8(&mut block, &mut [0; 64]), (sum + 4) >> 3);
     }
 
     #[test]
