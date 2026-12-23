@@ -527,6 +527,7 @@ mod encoder {
     use image::error::{EncodingError, ImageFormatHint, UnsupportedError, UnsupportedErrorKind};
     use image::{ExtendedColorType, ImageEncoder, ImageError, ImageResult};
 
+    use crate::encode::{encode_pixels, one_by_one};
     use crate::{EncodeOptions, Metadata};
 
     /// Encodes images as HEIC, AVIF, WebP or TIFF files (according to [`EncodeOptions::codec`](crate::EncodeOptions::with_codec)),
@@ -635,14 +636,27 @@ mod encoder {
             };
             let n = width as usize * height as usize;
             let has_alpha = channels % 2 == 0 && (0..n).any(|i| pixel(i)[3] != top);
-            let heic = crate::encode::encode_pixels(
+            let heic = encode_pixels(
                 width,
                 height,
                 bit_depth,
                 has_alpha,
                 Some(&self.metadata),
                 &self.options,
-                pixel,
+                |start: usize, out: &mut [[u16; 4]]| match (wide, channels) {
+                    // The usual ones, without a check for each sample.
+                    (false, 3) => {
+                        for (out, p) in out.iter_mut().zip(buf[start * 3..].chunks_exact(3)) {
+                            *out = [p[0], p[1], p[2], 255].map(u16::from);
+                        }
+                    }
+                    (false, 4) => {
+                        for (out, p) in out.iter_mut().zip(buf[start * 4..].chunks_exact(4)) {
+                            *out = [p[0], p[1], p[2], p[3]].map(u16::from);
+                        }
+                    }
+                    _ => one_by_one(pixel)(start, out),
+                },
             )
             .map_err(|e| ImageError::Encoding(EncodingError::new(hint(&self.options), e)))?;
             self.writer.write_all(&heic).map_err(ImageError::IoError)
