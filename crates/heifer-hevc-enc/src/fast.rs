@@ -7,52 +7,114 @@ mod lossless;
 mod lossy;
 mod transform;
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::encoder::{CodingOptions, EncodedPicture, EncoderConfig, Planes16, chroma_qp_offset};
+use crate::encoder::{
+    CodingOptions, Detail, EncodedPicture, EncoderConfig, Rows16, chroma_qp_offset,
+};
 use crate::params::{NalType, RangeTools, StreamParams, nal_unit};
 use coder::{Coder, Contexts, escape};
 use heifer_hevc_dec::contexts::ctx;
 use heifer_hevc_dec::scan::ScanType;
 
 pub(crate) use lossless::encode_lossless;
-pub(crate) use lossy::{SEARCHES_FAST, encode_lossy};
+pub(crate) use lossy::encode_lossy;
 
 /// Size of the coding tree blocks: 32×32, for a short wavefront and transform blocks as large as
 /// they get.
 const LOG2_CTB: u8 = 5;
 const CTB: usize = 1 << LOG2_CTB;
 
-/// A source plane whose sides are multiples of the size of the tree blocks: the last column and row are repeated.
-struct Plane<'a> {
+/// Lines of a source plane, from line `first` on. Its sides are multiples of the size of the tree
+/// blocks: the last column and line are repeated.
+#[derive(Default)]
+struct Plane {
     width: usize,
-    samples: Cow<'a, [u16]>,
+    first: usize,
+    samples: Vec<u16>,
 }
 
-impl<'a> Plane<'a> {
-    fn padded(samples: &'a [u16], w: usize, h: usize, unit: usize) -> Self {
-        let (width, height) = (w.next_multiple_of(unit), h.next_multiple_of(unit));
-        let samples = if (width, height) == (w, h) {
-            Cow::Borrowed(samples)
-        } else {
-            let mut out = Vec::with_capacity(width * height);
-            for y in 0..height {
-                let row = &samples[y.min(h - 1) * w..][..w];
-                out.extend_from_slice(row);
-                out.extend(std::iter::repeat_n(row[w - 1], width - w));
-            }
-            Cow::Owned(out)
+impl Plane {
+    /// The index of the sample at column `x` of line `y`.
+    #[inline(always)]
+    fn at(&self, x: usize, y: usize) -> usize {
+        (y - self.first) * self.width + x
+    }
+}
+
+/// The picture to code.
+struct Source<'a> {
+    rows: &'a Rows16<'a>,
+    width: usize,
+    height: usize,
+    /// 1 when chroma has half the width and height.
+    half: usize,
+    mono: bool,
+}
+
+/// The source of one row of coding tree blocks and of the line above it, which a thread keeps
+/// until it needs another: the whole picture is never in memory.
+#[derive(Default)]
+struct Band {
+    row: Option<(usize, usize)>,
+    planes: Vec<Plane>,
+}
+
+impl Band {
+    /// The first `count` planes of a row of coding tree blocks.
+    fn load(&mut self, source: &Source<'_>, row: usize, count: usize) -> &[Plane] {
+        if self.row == Some((row, count)) {
+            return &self.planes;
+        }
+        self.row = Some((row, count));
+        self.planes.resize_with(count, Plane::default);
+        // An even line, for 4:2:0.
+        let first = (row * CTB).saturating_sub(2);
+        let last = ((row + 1) * CTB).min(source.height);
+        let half = |c: usize| if c > 0 { source.half } else { 0 };
+        // The lines of the picture, one after the other, then in their places.
+        let size = |c: usize| {
+            let round = (1 << half(c)) - 1;
+            let width = (source.width + round) >> half(c);
+            (width, (last - first + round) >> half(c))
         };
-        Self { width, samples }
+        for (c, plane) in self.planes.iter_mut().enumerate() {
+            plane.first = first >> half(c);
+            plane.width = source.width.next_multiple_of(CTB) >> half(c);
+            let lines = ((row + 1) * CTB - first) >> half(c);
+            plane.samples.resize(plane.width * lines, 0);
+        }
+        let mut out = [(); 3].map(|()| &mut [][..]);
+        for (c, (out, plane)) in out.iter_mut().zip(&mut self.planes).enumerate() {
+            let (width, lines) = size(c);
+            *out = &mut plane.samples[..width * lines];
+        }
+        (source.rows.read)(first, out);
+        for (c, plane) in self.planes.iter_mut().enumerate() {
+            let ((width, lines), to) = (size(c), plane.width);
+            for y in (0..lines).rev() {
+                plane
+                    .samples
+                    .copy_within(y * width..(y + 1) * width, y * to);
+                let edge = plane.samples[y * to + width - 1];
+                plane.samples[y * to + width..(y + 1) * to].fill(edge);
+            }
+            for y in lines..plane.samples.len() / to {
+                plane
+                    .samples
+                    .copy_within((lines - 1) * to..lines * to, y * to);
+            }
+        }
+        &self.planes
     }
 }
 
 /// How to code a row of coding tree blocks.
 struct Decided {
     modes: Modes,
-    units: Vec<Unit>,
+    /// Taken by the coding of the row, to free them early.
+    units: Mutex<Vec<Unit>>,
     /// The number of units up to the end of each coding tree block.
     ends: Vec<usize>,
     depths: Depths,
@@ -74,10 +136,14 @@ impl Decided {
         let depths = Depths::new(width, y0, &units);
         Self {
             modes,
-            units,
+            units: Mutex::new(units),
             ends,
             depths,
         }
+    }
+
+    fn take_units(&self) -> Vec<Unit> {
+        std::mem::take(&mut *self.units.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -91,6 +157,8 @@ struct Unit {
     y: usize,
     log2: u8,
     four: bool,
+    /// Whether one block has four transforms, each predicted from the ones before.
+    split: bool,
     /// Per block: the prediction mode, and eighths of the residual of G that predict B and R.
     blocks: [Choice; 4],
     /// Whether the luma of 4×4 blocks skips the transform.
@@ -106,8 +174,18 @@ impl Unit {
             y,
             log2,
             four: false,
+            split: false,
             blocks: [Choice { mode, scales }; 4],
             skips: [false; 4],
+        }
+    }
+
+    /// The number of transform blocks of luma, and the logarithm of their size.
+    fn transforms(&self) -> (usize, u8) {
+        if self.four || self.split {
+            (4, self.log2 - 1)
+        } else {
+            (1, self.log2)
         }
     }
 }
@@ -292,6 +370,14 @@ impl<T, F: Fn() -> T> Drop for Release<'_, T, F> {
     }
 }
 
+/// How many of `threads` threads the coding of `pixels` pixels is worth: starting one takes as long
+/// as coding a thousand of them.
+fn threads_for(pixels: usize, threads: usize) -> usize {
+    // Tests and fuzzing use small pictures, and must reach the threads.
+    let per_thread = if cfg!(any(test, fuzzing)) { 1 } else { 1 << 12 };
+    threads.min(pixels / per_thread)
+}
+
 /// Runs `row(y, state)` for every row, each worker with its own state from `new`, on `threads`
 /// threads; the results are in order.
 pub(crate) fn for_rows<S, T: Send>(
@@ -328,19 +414,19 @@ pub(crate) fn for_rows<S, T: Send>(
         .collect()
 }
 
-/// The substreams of the rows of coding tree blocks of a picture: `decide(y)` chooses how to code
-/// a row, `code(y, decided, depths, state)` codes it, and may wait for the rows above.
+/// The substreams of the rows of coding tree blocks of a picture: `decide(y, state)` chooses
+/// how to code a row, `code(y, decided, depths, state)` codes it, and may wait for the rows above.
 fn code_rows<S>(
     (width, rows): (usize, usize),
     threads: usize,
     new: impl Fn() -> S + Sync,
-    decide: impl Fn(usize) -> Decided + Sync,
+    decide: impl Fn(usize, &mut S) -> Decided + Sync,
     code: impl Fn(usize, &Decided, &Depths, &mut S) -> Vec<u8> + Sync,
 ) -> Vec<Vec<u8>> {
     let decided: Vec<OnceLock<Decided>> = (0..rows).map(|_| OnceLock::new()).collect();
-    let decide = |y: usize| {
+    let decide = |y: usize, state: &mut S| {
         let _release = Release(&decided[y], || Decided::new(width, y * CTB, |_, _, _| {}));
-        let _ = decided[y].set(decide(y));
+        let _ = decided[y].set(decide(y, state));
     };
     let code = |y: usize, state: &mut S| {
         let row = decided[y].wait();
@@ -350,9 +436,10 @@ fn code_rows<S>(
         }
         code(y, row, &depths, state)
     };
+    let threads = threads_for(width * rows * CTB, threads);
     if threads.min(rows) <= 1 {
         return for_rows(rows, 1, new, |y, state| {
-            decide(y);
+            decide(y, state);
             code(y, state)
         });
     }
@@ -360,7 +447,7 @@ fn code_rows<S>(
     let coded = for_rows(2 * rows, threads, new, |i, state| {
         match i.checked_sub(rows) {
             None => {
-                decide(i);
+                decide(i, state);
                 None
             }
             Some(y) => Some(code(y, state)),
@@ -370,13 +457,13 @@ fn code_rows<S>(
 }
 
 /// The picture made of the substreams of its rows, which hold emulation prevention bytes.
-fn encoded(params: &StreamParams, substreams: &[Vec<u8>]) -> EncodedPicture {
+fn encoded(params: &StreamParams, substreams: Vec<Vec<u8>>) -> EncodedPicture {
     let sizes: Vec<u32> = substreams.iter().map(|s| s.len() as u32).collect();
     let header = params.slice_header(&sizes[..sizes.len() - 1]);
     let mut nal = nal_unit(NalType::IdrWRadl, &header);
     nal.reserve_exact(substreams.iter().map(Vec::len).sum());
     for s in substreams {
-        nal.extend_from_slice(s);
+        nal.extend_from_slice(&s);
     }
     EncodedPicture {
         parameter_sets: vec![params.vps(), params.sps(), params.pps()],
@@ -395,7 +482,7 @@ mod tests {
 
     use super::*;
     use crate::encoder::ChromaFormat;
-    use crate::encoder::SpeedPreset;
+    use crate::encoder::{Planes16, SpeedPreset, encode_picture16_with};
 
     /// Random numbers that need no crate.
     fn noise(seed: &mut u32) -> u32 {
@@ -438,7 +525,17 @@ mod tests {
             chroma: (!mono).then_some((&planes[1], &planes[2])),
             bit_depth: depth,
         };
-        encode_lossless(w as u32, h as u32, planes, config).annex_b()
+        let options = CodingOptions::new(
+            if mono {
+                ChromaFormat::Monochrome
+            } else {
+                ChromaFormat::Chroma444
+            },
+            true,
+        );
+        encode_picture16_with(w as u32, h as u32, planes, &options, config)
+            .unwrap()
+            .annex_b()
     }
 
     #[test]
@@ -447,7 +544,12 @@ mod tests {
         for (w, h) in sizes {
             for (depth, mono) in [(8, false), (10, false), (8, true), (10, true)] {
                 let planes = planes(w, h, depth);
-                for speed in [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow] {
+                for speed in [
+                    SpeedPreset::Fastest,
+                    SpeedPreset::Fast,
+                    SpeedPreset::Medium,
+                    SpeedPreset::Slow,
+                ] {
                     let mut config = EncoderConfig {
                         speed,
                         threads: 1,
@@ -502,6 +604,9 @@ mod tests {
                     (SpeedPreset::Fast, 0, 1.5),
                     (SpeedPreset::Fast, 30, 30.0),
                     (SpeedPreset::Fast, 51, 120.0),
+                    (SpeedPreset::Medium, 0, 1.5),
+                    (SpeedPreset::Medium, 30, 30.0),
+                    (SpeedPreset::Medium, 51, 120.0),
                 ] {
                     let options = CodingOptions::new(format, false);
                     let encode = |threads| {
@@ -511,7 +616,9 @@ mod tests {
                             threads,
                             ..Default::default()
                         };
-                        encode_lossy(w as u32, h as u32, source, &options, &config).annex_b()
+                        encode_picture16_with(w as u32, h as u32, source, &options, &config)
+                            .unwrap()
+                            .annex_b()
                     };
                     let stream = encode(1);
                     assert_eq!(stream, encode(5));
@@ -531,6 +638,28 @@ mod tests {
                         "{w}x{h} {depth} {format:?} {speed:?} {qp}: {error}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn black_and_white_stay_exact_in_coarse_pictures() {
+        for v in [0, 255] {
+            let y = vec![v; 96 * 64];
+            let planes = Planes16 {
+                y: &y,
+                chroma: None,
+                bit_depth: 8,
+            };
+            let options = CodingOptions::new(ChromaFormat::Monochrome, false);
+            for qp in 30..=51 {
+                let config = EncoderConfig {
+                    qp,
+                    ..Default::default()
+                };
+                let picture = encode_picture16_with(96, 64, planes, &options, &config).unwrap();
+                let frame = decode_picture(&picture.annex_b(), DecodeOptions::default()).unwrap();
+                assert!(frame.planes[0].iter().all(|&s| s == v), "{v} at QP {qp}");
             }
         }
     }
