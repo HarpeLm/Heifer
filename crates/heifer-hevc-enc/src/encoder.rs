@@ -1428,6 +1428,8 @@ impl Tb {
 
 /// Chroma blocks coded in an earlier trial of a coding unit.
 struct UnitChroma {
+    /// Position and `log2` of the size of the chroma block.
+    block: (u32, u32, u8),
     mode: u8,
     tbs: Vec<Tb>,
     /// [`Encoder::steady_transform_skip`] before they were coded, and what they added to the
@@ -1534,7 +1536,7 @@ struct Snapshot {
     qp: i32,
     log: LogPoint,
     ctx: Contexts,
-    /// Reconstructed samples of the block, per component.
+    /// Reconstructed samples of the block, per component; empty if not needed.
     samples: [Vec<u16>; 3],
     depth: Vec<u8>,
     modes: Vec<u8>,
@@ -2121,9 +2123,21 @@ impl<'a> Encoder<'a> {
         chroma_weight(self.csx, self.chroma_qp_offset)
     }
 
-    /// Saves the state of a block, to try another coding of it and come back. The buffers come
-    /// from the ones given back with [`recycle`](Self::recycle).
+    /// Saves the state of a block, to try another coding of it and come back. Nothing reads the
+    /// samples of a block not coded yet: they are not saved.
     fn snapshot(&mut self, x0: u32, y0: u32, size: u32, coded: bool, log: LogPoint) -> Snapshot {
+        self.snapshot_with((x0, y0, size), coded, coded, log)
+    }
+
+    /// Like [`snapshot`](Self::snapshot), with or without the reconstructed samples. The buffers
+    /// come from the ones given back with [`recycle`](Self::recycle).
+    fn snapshot_with(
+        &mut self,
+        (x0, y0, size): (u32, u32, u32),
+        coded: bool,
+        with_samples: bool,
+        log: LogPoint,
+    ) -> Snapshot {
         let (mut samples, mut depth, mut modes, mut edges) = self.pool.pop().unwrap_or_default();
         for v in &mut samples {
             v.clear();
@@ -2132,7 +2146,8 @@ impl<'a> Encoder<'a> {
         modes.clear();
         edges.clear();
         self.recon.save_edges(x0, y0, size, size, &mut edges);
-        for (c, x, y, w, h) in self.regions(x0, y0, size) {
+        let regions = self.regions(x0, y0, size);
+        for (c, x, y, w, h) in regions.filter(|_| with_samples) {
             let stride = self.recon.frame.widths[c] as usize;
             let plane = &self.recon.frame.planes[c];
             for row in y..y + h {
@@ -2198,10 +2213,10 @@ impl<'a> Encoder<'a> {
         for (c, x, y, w, h) in self.regions(x0, y0, size) {
             let stride = self.recon.frame.widths[c] as usize;
             let plane = &mut self.recon.frame.planes[c];
-            for (i, row) in (y..y + h).enumerate() {
+            let saved = s.samples[c].chunks_exact(w as usize); // empty if not saved
+            for (row, saved) in (y..y + h).zip(saved) {
                 let start = row as usize * stride + x as usize;
-                let w = w as usize;
-                plane[start..start + w].copy_from_slice(&s.samples[c][i * w..(i + 1) * w]);
+                plane[start..start + w as usize].copy_from_slice(saved);
             }
         }
         let mut k = 0;
@@ -3611,17 +3626,22 @@ impl<'a> Encoder<'a> {
             TNode::Split(..) => unreachable!("deferred trials code whole blocks"),
         };
         for tb in blocks.iter().chain(chroma.iter().flatten()) {
-            self.predict(tb.c, tb.x, tb.y, tb.log2_size, tb.mode);
-            self.reconstruct(
-                tb.c,
-                tb.x,
-                tb.y,
-                tb.log2_size,
-                tb.mode,
-                &tb.levels,
-                tb.transform_skip,
-            );
+            self.reconstruct_tb(tb);
         }
+    }
+
+    /// Reconstructs a transform block already coded.
+    fn reconstruct_tb(&mut self, tb: &Tb) {
+        self.predict(tb.c, tb.x, tb.y, tb.log2_size, tb.mode);
+        self.reconstruct(
+            tb.c,
+            tb.x,
+            tb.y,
+            tb.log2_size,
+            tb.mode,
+            &tb.levels,
+            tb.transform_skip,
+        );
     }
 
     /// Rate-distortion cost of a coded transform block: its distortion and the estimated bits of
@@ -3748,15 +3768,19 @@ impl<'a> Encoder<'a> {
         transform_skip: bool,
     ) -> i64 {
         let n = 1usize << log2_size;
-        let (mut cols, mut rows) = (0usize, 0usize);
-        if !levels.is_empty() {
-            for (r, row) in levels[..n * n].chunks_exact(n).enumerate() {
-                if let Some(c_last) = row.iter().rposition(|&v| v != 0) {
-                    cols = cols.max(c_last + 1);
-                    rows = r + 1;
-                }
+        let mut rows = 0;
+        let mut columns = [0i32; 32]; // the levels of each column, merged
+        for (r, row) in levels.chunks_exact(n).enumerate() {
+            let mut any = 0;
+            for (column, &v) in columns.iter_mut().zip(row) {
+                *column |= v;
+                any |= v;
+            }
+            if any != 0 {
+                rows = r + 1;
             }
         }
+        let cols = columns.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
         let (sx, sy) = if c == 0 { (1, 1) } else { (self.csx, self.csy) };
         let (sx, sy, size) = (sx as u32, sy as u32, n as u32);
         self.forget_references(x * sx, y * sy, size * sx, size * sy);
@@ -3910,33 +3934,42 @@ impl<'a> Encoder<'a> {
         Some(tbs)
     }
 
-    /// [`chroma_blocks`](Self::chroma_blocks) of a whole coding unit, reused from an earlier trial
-    /// if any. They only depend on the chroma mode: in deferred trials, the contexts and the
-    /// neighbours are those of the start of the unit, and nothing reads their reconstruction.
+    /// Like [`chroma_blocks`](Self::chroma_blocks), reusing the blocks of an earlier trial of the
+    /// coding unit if any. Those that cover the whole unit only depend on the chroma mode: the
+    /// contexts and the neighbours are those of the start of the unit.
     fn unit_chroma_blocks(&mut self, xc: u32, yc: u32, log2_size: u8, mode: u8) -> Option<Vec<Tb>> {
-        if !self.deferred {
-            return self.chroma_blocks(xc, yc, log2_size, mode);
-        }
+        let block = (xc, yc, log2_size);
         let steady = self.steady_transform_skip();
         let known = self.unit_chroma.iter().find(|known| {
             let same_trials = steady.is_some() && steady == known.steady;
-            known.mode == mode && (log2_size > 2 || same_trials)
+            known.block == block && known.mode == mode && (log2_size > 2 || same_trials)
         });
         if let Some(known) = known {
             let (trials, wins) = known.ts_trials;
             self.ts_trials.0 += trials;
             self.ts_trials.1 += wins;
             self.kinds[3] += wins as usize;
-            return Some(known.tbs.clone());
+            let tbs = known.tbs.clone();
+            // Nothing reads the reconstruction of deferred trials.
+            if !self.deferred {
+                for tb in &tbs {
+                    self.reconstruct_tb(tb);
+                }
+            }
+            return Some(tbs);
         }
         let (trials, wins) = self.ts_trials;
         let tbs = self.chroma_blocks(xc, yc, log2_size, mode)?;
-        self.unit_chroma.push(UnitChroma {
-            mode,
-            tbs: tbs.clone(),
-            steady,
-            ts_trials: (self.ts_trials.0 - trials, self.ts_trials.1 - wins),
-        });
+        // Deferred trials code units whole.
+        if self.deferred {
+            self.unit_chroma.push(UnitChroma {
+                block,
+                mode,
+                tbs: tbs.clone(),
+                steady,
+                ts_trials: (self.ts_trials.0 - trials, self.ts_trials.1 - wins),
+            });
+        }
         Some(tbs)
     }
 
@@ -4139,7 +4172,8 @@ impl<'a> Encoder<'a> {
             let j = d + enc.lambda * (enc.log.bit_count() - start_bits);
             if best.as_ref().is_none_or(|b| j < b.0) {
                 let after = enc.log.checkpoint_since(&start.log);
-                let snapshot = enc.snapshot(x0, y0, size, true, after);
+                // A deferred coding is reconstructed if chosen.
+                let snapshot = enc.snapshot_with((x0, y0, size), true, deferred.is_none(), after);
                 if let Some(old) = best.replace((j, d, kind, mode, residual, snapshot, deferred)) {
                     enc.recycle(old.5);
                 }
@@ -4267,7 +4301,7 @@ impl<'a> Encoder<'a> {
             // after the last of them.
             let chroma = if self.chroma && self.csx != 1 {
                 let (xc, yc) = self.chroma_pos(x0, y0);
-                self.chroma_blocks(xc, yc, log2_half, chroma_syntaxes[0].1)
+                self.unit_chroma_blocks(xc, yc, log2_half, chroma_syntaxes[0].1)
             } else {
                 None
             };
@@ -4439,7 +4473,7 @@ impl<'a> Encoder<'a> {
         }
         let chroma = if self.chroma && self.csx == 2 && log2_size == 3 {
             let (xc, yc) = self.chroma_pos(x0, y0);
-            self.chroma_blocks(xc, yc, 2, chroma)
+            self.unit_chroma_blocks(xc, yc, 2, chroma)
         } else {
             None
         };
