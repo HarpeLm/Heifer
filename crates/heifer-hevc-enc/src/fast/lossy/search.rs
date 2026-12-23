@@ -1,0 +1,646 @@
+//! What the coding pass of [`SpeedPreset::Fast`](crate::SpeedPreset::Fast) adds to the decisions
+//! made from the source: a choice between the best modes and sizes from what was decoded, by their
+//! errors and bits, and levels chosen the same way.
+
+use super::super::coder;
+use super::*;
+use heifer_hevc_dec::scan::{scan_order, sub_raster};
+
+/// The Lagrangian: the cost of a bit, in the units of the errors of [`super`].
+const LAMBDA: u32 = 310;
+
+/// Magnitudes, in 1/64 of a level, below which a level is zero without a comparison.
+const NOTHING: u16 = 38;
+
+/// How many modes are compared by their errors and bits.
+const FULL: u32 = 3;
+
+/// How many sizes above and below those chosen from the source are compared.
+const UP: u32 = 1;
+const DOWN: u32 = 1;
+
+/// Bits below which a block is not split.
+const ENOUGH: u32 = 10;
+
+/// The cost of a bin per context (`state << 1 | mps`).
+pub(super) struct Rates([[u32; 2]; 128]);
+
+impl Rates {
+    pub(super) fn new() -> Self {
+        let bits = crate::estimate::entropy_bits();
+        Self(std::array::from_fn(|i| {
+            [0, 1].map(|bin| (bits[i >> 1][usize::from(bin != i & 1)] * LAMBDA as f32) as u32)
+        }))
+    }
+
+    #[inline(always)]
+    fn bin(&self, models: &[u8; 256], index: usize, bin: bool) -> u32 {
+        self.0[usize::from(models[index & 255] & 127)][usize::from(bin)]
+    }
+
+    /// The cost of the position of the last level, in a block of `4 << log2_blocks` samples a side.
+    fn last(&self, models: &[u8; 256], (x, y): (usize, usize), log2: u8, luma: bool) -> u32 {
+        let (offset, shift) = crate::rdo::last_ctx(log2, luma);
+        let longest = 2 * u32::from(log2) - 1;
+        let one = |base: usize, at: usize| {
+            let (prefix, suffix) = crate::rdo::last_prefix(at as u32);
+            let model = |i: u32| base + usize::from(offset) + (i >> shift) as usize;
+            let mut cost = suffix.map_or(0, |(_, n)| n * LAMBDA);
+            for i in 0..prefix {
+                cost += self.bin(models, model(i), true);
+            }
+            if prefix < longest {
+                cost += self.bin(models, model(prefix), false);
+            }
+            cost
+        };
+        one(ctx::LAST_SIG_COEFF_X_PREFIX, x) + one(ctx::LAST_SIG_COEFF_Y_PREFIX, y)
+    }
+
+    /// Chooses the levels of a block from its magnitudes `exact` in 1/64 of a level, both as 4×4
+    /// blocks in raster order: each one is rounded up, down or to zero, 4×4 blocks may be left
+    /// out, and the last levels too. Returns the errors and bits, with those of the coded block
+    /// flag at context `cbf`.
+    pub(super) fn quantize(
+        &self,
+        models: &[u8; 256],
+        exact: &[[u16; 16]],
+        log2_blocks: u8,
+        luma: bool,
+        scan: ScanType,
+        cbf: usize,
+        levels: &mut [[i16; 16]],
+    ) -> u32 {
+        let width = 1usize << log2_blocks;
+        let blocks = scan_order(log2_blocks, scan);
+        let raster = sub_raster(scan);
+        let none = self.bin(models, cbf, false);
+        let mut squares = [0u32; 64];
+        let mut busy = 0u64;
+        let mut total = 0u32;
+        for (i, block) in exact.iter().enumerate() {
+            let most = block.iter().fold(0, |a, &e| a.max(e));
+            // Large magnitudes are never left out: a limit keeps the sums small.
+            let sum: u32 = block.iter().map(|&e| u32::from(e.min(1023)).pow(2)).sum();
+            squares[i] = sum;
+            total += sum;
+            busy |= u64::from(most >= NOTHING) << i;
+        }
+        levels.fill([0; 16]);
+        if busy == 0 {
+            return total + none;
+        }
+        let place = |i: usize| usize::from(blocks[i].1) << log2_blocks | usize::from(blocks[i].0);
+        let mut last = blocks.len() - 1;
+        while busy >> place(last) & 1 == 0 {
+            last -= 1;
+        }
+        // The cost of the positions seen so far, and their errors without levels. With another
+        // last position, the errors after it replace the costs up to it: `best` is the position
+        // where that changes the total most.
+        let mut cost = 0u32;
+        let mut after = 0u32;
+        let mut best: Option<(i64, usize, usize)> = None;
+        let mut coded = 0u64;
+        let mut greater1_state = 1u8;
+        let mut searching = true;
+        for i in (last + 1..blocks.len()).rev() {
+            after += squares[place(i)];
+        }
+        for i in (0..=last).rev() {
+            let (xs, ys) = (usize::from(blocks[i].0), usize::from(blocks[i].1));
+            let at = place(i);
+            let right = xs + 1 < width && coded >> (at + 1) & 1 != 0;
+            let below = ys + 1 < width && coded >> (at + width) & 1 != 0;
+            let flagged = i > 0;
+            let flag =
+                ctx::CODED_SUB_BLOCK_FLAG + usize::from(right | below) + if luma { 0 } else { 2 };
+            if busy >> at & 1 == 0 && flagged {
+                let skip = squares[at] + self.bin(models, flag, false);
+                cost += skip;
+                if searching {
+                    after += squares[at];
+                }
+                continue;
+            }
+            let sigs =
+                coder::significance_contexts(luma, log2_blocks, scan, xs + ys == 0, (right, below));
+            let set = if i == 0 || !luma { 0 } else { 2 } + usize::from(greater1_state == 0);
+            let base = ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + set * 4 + if luma { 0 } else { 16 };
+            let greater2 = ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + set + if luma { 0 } else { 4 };
+            let (mut state, mut count, mut above1, mut rice) = (1u8, 0, false, 0u32);
+            let mut block_cost = if flagged {
+                self.bin(models, flag, true)
+            } else {
+                0
+            };
+            let started = (after, best, searching);
+            let mut block_after = 0;
+            let out = &mut levels[at];
+            for n in (0..16).rev() {
+                let p = usize::from(raster[n] & 15);
+                let e = i32::from(exact[at][p]);
+                let square = (e.min(1023) * e.min(1023)) as u32;
+                let sig = usize::from(sigs[n]);
+                let zero = square + self.bin(models, sig, false);
+                let mut choice = (zero, 0i32, 0u32);
+                if e >= i32::from(NOTHING) {
+                    let one = self.bin(models, sig, true);
+                    let up = (e + 32) >> 6;
+                    for level in [up, up - 1] {
+                        if level < 1 {
+                            continue;
+                        }
+                        let error = (e - (level << 6)).pow(2) as u32;
+                        let mut bits = LAMBDA;
+                        let mut threshold = 1;
+                        if count < 8 {
+                            bits += self.bin(models, base + usize::from(state), level > 1);
+                            threshold = 2;
+                            if !above1 {
+                                threshold = 3;
+                                if level > 1 {
+                                    bits += self.bin(models, greater2, level > 2);
+                                }
+                            }
+                        }
+                        if level >= threshold {
+                            bits += LAMBDA * remaining((level - threshold) as u32, rice);
+                        }
+                        if error + one + bits < choice.0 {
+                            choice = (error + one + bits, level, one);
+                        }
+                    }
+                }
+                let (paid, level, one) = choice;
+                out[p] = level as i16;
+                block_cost += paid;
+                if level > 0 {
+                    if searching {
+                        // This one as the last: nothing before it is coded, nor is its own flag.
+                        let end = after + block_after + paid - one
+                            + self.last(
+                                models,
+                                (xs << 2 | (p & 3), ys << 2 | p >> 2),
+                                log2_blocks + 2,
+                                luma,
+                            );
+                        let change = i64::from(end) - i64::from(cost + block_cost);
+                        if best.is_none_or(|b| change < b.0) {
+                            best = Some((change, i, n));
+                        }
+                        if level > 1 {
+                            searching = false;
+                        }
+                    }
+                    if count < 8 {
+                        if level > 1 {
+                            above1 = true;
+                            state = 0;
+                        } else if state > 0 && state < 3 {
+                            state += 1;
+                        }
+                    }
+                    count += 1;
+                    if level > 3 << rice && rice < 4 {
+                        rice += 1;
+                    }
+                }
+                block_after += square;
+            }
+            if searching {
+                after += block_after;
+            }
+            if count > 0 {
+                coded |= 1 << at;
+                greater1_state = state;
+            }
+            // Leaving out the whole block, when it is not the first one.
+            let skip = squares[at] + self.bin(models, flag, false);
+            if flagged && skip < block_cost {
+                out.fill(0);
+                coded &= !(1 << at);
+                block_cost = skip;
+                (after, best, searching) = started;
+                if searching {
+                    after += squares[at];
+                }
+            }
+            cost += block_cost;
+        }
+        let coded_flag = i64::from(self.bin(models, cbf, true));
+        let choice = best.map(|(change, i, n)| (i64::from(cost) + change + coded_flag, i, n));
+        let Some((whole, block, position)) = choice.filter(|c| c.0 < i64::from(total + none))
+        else {
+            levels.fill([0; 16]);
+            return total + none;
+        };
+        for i in block + 1..=last {
+            levels[place(i)] = [0; 16];
+        }
+        for n in position + 1..16 {
+            levels[place(block)][usize::from(raster[n] & 15)] = 0;
+        }
+        whole as u32
+    }
+}
+
+/// What the search of a tree block works with.
+pub(super) struct Search<'a> {
+    rates: &'a Rates,
+    models: &'a [u8; 256],
+    quantizers: &'a [Quantizer; 4],
+    /// The decoded luma of the row, below the last line of the row above.
+    decoded: &'a mut [u16],
+    modes: &'a mut Modes,
+    y0: usize,
+    /// Per 8×8 samples, the logarithm of the size of the blocks chosen from the source, 2 for 4×4.
+    sizes: [u8; 16],
+    /// Their modes, per 4×4 samples.
+    hints: [u8; 64],
+    levels: Levels,
+    exact: Levels16,
+}
+
+type Levels16 = [[u16; 16]; 64];
+
+impl<'a> Search<'a> {
+    pub(super) fn new(
+        rates: &'a Rates,
+        models: &'a [u8; 256],
+        quantizers: &'a [Quantizer; 4],
+        decoded: &'a mut [u16],
+        modes: &'a mut Modes,
+        y0: usize,
+    ) -> Self {
+        Self {
+            rates,
+            models,
+            quantizers,
+            decoded,
+            modes,
+            y0,
+            sizes: [0; 16],
+            hints: [0; 64],
+            levels: [[0; 16]; 64],
+            exact: [[0; 16]; 64],
+        }
+    }
+
+    /// Takes the units chosen from the source.
+    pub(super) fn hint(&mut self, units: &[Unit]) {
+        for u in units {
+            let n = 1usize << u.log2;
+            for y in (0..n).step_by(4) {
+                for x in (0..n).step_by(4) {
+                    let (at_x, at_y) = ((u.x + x) % CTB / 4, (u.y + y) % CTB / 4);
+                    let k = if u.four { y / 4 * 2 + x / 4 } else { 0 };
+                    self.hints[at_y * 8 + at_x] = u.blocks[k].mode;
+                    self.sizes[at_y / 2 * 4 + at_x / 2] = if u.four { 2 } else { u.log2 };
+                }
+            }
+        }
+    }
+}
+
+impl Picture<'_> {
+    /// Chooses the units of the block at `(x, y)` and decodes its luma; returns its cost.
+    pub(super) fn search(
+        &self,
+        (x, y): (usize, usize),
+        log2: u8,
+        s: &mut Search<'_>,
+        units: &mut Vec<Unit>,
+    ) -> u32 {
+        let n = 1usize << log2;
+        let (mut least, mut most) = (5, 2);
+        for j in 0..n / 8 {
+            for i in 0..n / 8 {
+                let size = s.sizes[((y % CTB) / 8 + j) * 4 + (x % CTB) / 8 + i];
+                (least, most) = (least.min(size), most.max(size));
+            }
+        }
+        let whole = u32::from(most) + UP >= u32::from(log2);
+        let split = u32::from(least) <= u32::from(log2) + DOWN - 1;
+        let first = units.len();
+        let mut best = u32::MAX;
+        let mut mode = 0;
+        if whole {
+            (best, mode, _) = match log2 {
+                5 => self.best::<32, 16>(x, y, s),
+                4 => self.best::<16, 8>(x, y, s),
+                _ => self.best::<8, 4>(x, y, s),
+            };
+            if log2 > 3 {
+                best += s.rates.bin(s.models, ctx::SPLIT_CU_FLAG + 1, false);
+            } else {
+                best += s.rates.bin(s.models, ctx::PART_MODE, true);
+            }
+        }
+        let mut unit = Unit::new(x, y, log2, mode);
+        if split && best > ENOUGH * LAMBDA {
+            let at = (y - s.y0 + 1) * self.width + x;
+            let mut kept = [[0u16; CTB]; CTB];
+            for (kept, line) in kept
+                .iter_mut()
+                .zip(s.decoded[at..].chunks(self.width))
+                .take(n)
+            {
+                kept[..n].copy_from_slice(&line[..n]);
+            }
+            let flag = if log2 > 3 {
+                ctx::SPLIT_CU_FLAG + 1
+            } else {
+                ctx::PART_MODE
+            };
+            let mut cost = s.rates.bin(s.models, flag, log2 > 3);
+            let mut parts = unit;
+            for k in 0..4 {
+                let (x, y) = (x + (k & 1) * n / 2, y + (k >> 1) * n / 2);
+                if log2 > 3 {
+                    cost += self.search((x, y), log2 - 1, s, units);
+                } else {
+                    let (c, m, skip) = self.best::<4, 2>(x, y, s);
+                    cost += c;
+                    parts.blocks[k].mode = m;
+                    parts.skips[k] = skip;
+                }
+                if cost >= best {
+                    break;
+                }
+            }
+            if cost < best {
+                if log2 == 3 {
+                    parts.four = true;
+                    units.push(parts);
+                }
+                return cost;
+            }
+            for (kept, line) in kept
+                .iter()
+                .zip(s.decoded[at..].chunks_mut(self.width))
+                .take(n)
+            {
+                line[..n].copy_from_slice(&kept[..n]);
+            }
+        }
+        units.truncate(first);
+        unit.log2 = log2;
+        units.push(unit);
+        s.modes.set(x, y, n, mode);
+        best
+    }
+
+    /// The best chroma mode of a block whose luma has `luma`, and its `intra_chroma_pred_mode`.
+    #[inline(never)]
+    pub(super) fn chroma_mode<const N: usize, const H: usize>(
+        &self,
+        rates: &Rates,
+        (x, y): (usize, usize),
+        luma: u8,
+        block: &mut Block<'_>,
+    ) -> (u8, u32) {
+        let log2 = N.ilog2() as u8;
+        let refs = [1, 2].map(|c| self.references::<N>((c, x, y), block));
+        let mut best = (u32::MAX, (luma, 4));
+        let mut levels = [[0; 16]; 64];
+        for (index, mode) in [(4, luma), (0, 0), (1, 26), (2, 10), (3, 1)] {
+            // The mode of luma has its own index: 34 takes its place.
+            let mode = if index < 4 && mode == luma { 34 } else { mode };
+            let model = ctx::INTRA_CHROMA_PRED_MODE;
+            let mut cost = rates.bin(&block.models, model, index < 4);
+            if index < 4 {
+                cost += 2 * LAMBDA;
+            }
+            let scan = self.chroma_scan(mode, log2);
+            for (c, refs) in [1, 2].into_iter().zip(&refs) {
+                let quantizer = block.quantizers[c][usize::from(log2) - 2];
+                let (_, r) = self.difference::<N>((c, x, y, mode), refs);
+                let e = self.transform::<N, H>(false, &r);
+                let e = e.map(|row| row.map(|c| quantizer.exact(c).min(65535) as u16));
+                let exact = &mut block.exact[..N * N / 16];
+                to_blocks(&e, exact);
+                let levels = &mut levels[..N * N / 16];
+                let cbf = ctx::CBF_CHROMA;
+                cost += rates.quantize(&block.models, exact, log2 - 2, false, scan, cbf, levels);
+                if cost >= best.0 {
+                    break;
+                }
+            }
+            if cost < best.0 {
+                best = (cost, (mode, index));
+            }
+        }
+        best.1
+    }
+
+    /// The best mode of a block, by its errors and bits, its cost, and whether it skips the
+    /// transform. Decodes it.
+    #[inline(never)]
+    fn best<const N: usize, const H: usize>(
+        &self,
+        x: usize,
+        y: usize,
+        s: &mut Search<'_>,
+    ) -> (u32, u8, bool) {
+        let log2 = N.ilog2() as u8;
+        let quantizer = s.quantizers[usize::from(log2) - 2];
+        let at = (y - s.y0 + 1) * self.width + x;
+        let mut sharp = Refs::EMPTY;
+        let around = Around::new(x, y, N, self.width);
+        sharp.read(s.decoded, self.width, at, N, around, self.bit_depth);
+        let mut smoothed = Refs::EMPTY;
+        if N < 32 || !sharp.strong(self.bit_depth, &mut smoothed) {
+            sharp.smooth(N, &mut smoothed);
+        }
+        let samples = &self.src[0].samples[y * self.width + x..];
+        let mut source = [[0i16; N]; N];
+        let mut turned = [[0i16; N]; N];
+        for j in 0..N {
+            for i in 0..N {
+                let v = samples[j * self.width + i] as i16;
+                (source[j][i], turned[i][j]) = (v, v);
+            }
+        }
+        let max = (1 << self.bit_depth) - 1;
+        let residual = |mode: u8| {
+            let refs = if smooths(mode, N) { &smoothed } else { &sharp };
+            let mut pred = [[0u16; N]; N];
+            predict(refs, mode, N < 32, max, &mut pred);
+            let mut r = if (2..18).contains(&mode) {
+                turned
+            } else {
+                source
+            };
+            for (r, &p) in r.as_flattened_mut().iter_mut().zip(pred.as_flattened()) {
+                *r -= p as i16;
+            }
+            r
+        };
+        let likely = s.modes.likely(x, y);
+        let step = (1u32 << (quantizer.shift + FRACTION)) / quantizer.scale;
+        let step = step >> (15 - u32::from(self.bit_depth) - u32::from(log2));
+        // The best modes by their Hadamard cost.
+        let mut ranked = [(u32::MAX, 0u8); 8];
+        let mut seen = 0u64;
+        let mut attempt = |mode: u8| {
+            if mode > 34 || seen >> mode & 1 != 0 {
+                return ranked[0].1;
+            }
+            seen |= 1 << mode;
+            let bits = match likely.iter().position(|&m| m == mode) {
+                Some(0) => 2,
+                Some(_) => 3,
+                None => 6,
+            };
+            let cost = hadamard(&residual(mode), self.bit_depth) + bits * step * MODE_BIT / 64;
+            let place = ranked.partition_point(|r| r.0 <= cost);
+            if place < ranked.len() {
+                ranked[place..].rotate_right(1);
+                ranked[place] = (cost, mode);
+            }
+            ranked[0].1
+        };
+        let hint = s.hints[y % CTB / 4 * 8 + x % CTB / 4];
+        let angle = direction(&source);
+        for mode in [0, 1, hint, angle, 10, 26, likely[0], likely[1], likely[2]] {
+            attempt(mode);
+        }
+        for step in [2, 1] {
+            let best = attempt(0);
+            if best > 1 {
+                attempt((best - step).max(2));
+                attempt((best + step).min(34));
+            }
+        }
+        let mut best = (u32::MAX, 0, false);
+        let mut chosen = [[0i16; N]; N];
+        let (levels, exact) = (&mut s.levels[..N * N / 16], &mut s.exact[..N * N / 16]);
+        for &(cost, mode) in &ranked[..FULL as usize] {
+            if cost == u32::MAX {
+                break;
+            }
+            let r = residual(mode);
+            let flip = (2..18).contains(&mode);
+            let mut wide = [[0i32; N]; N];
+            for j in 0..N {
+                for i in 0..N {
+                    wide[j][i] = i32::from(if flip { r[i][j] } else { r[j][i] });
+                }
+            }
+            let place = likely.iter().position(|&m| m == mode);
+            let bits = match place {
+                Some(0) => 1,
+                Some(_) => 2,
+                None => 5,
+            };
+            let model = ctx::PREV_INTRA_LUMA_PRED_FLAG;
+            let header = bits * LAMBDA + s.rates.bin(s.models, model, place.is_some());
+            let cbf = ctx::CBF_LUMA + usize::from(N > 4);
+            let scan = scan_of(mode, log2);
+            for skip in [false, true] {
+                if skip && N > 4 {
+                    break;
+                }
+                let c = if skip {
+                    wide.map(|row| row.map(|v| v << (15 - self.bit_depth - log2)))
+                } else {
+                    self.transform::<N, H>(true, &wide)
+                };
+                let e = c.map(|row| row.map(|c| quantizer.exact(c).min(65535) as u16));
+                to_blocks(&e, exact);
+                let mut cost = header
+                    + s.rates
+                        .quantize(s.models, exact, log2 - 2, true, scan, cbf, levels);
+                if N == 4 {
+                    let model = ctx::TRANSFORM_SKIP_FLAG_LUMA;
+                    cost += s.rates.bin(s.models, model, skip);
+                }
+                if cost < best.0 {
+                    best = (cost, mode, skip);
+                    for (k, block) in levels.iter().enumerate() {
+                        let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
+                        for (p, &l) in block.iter().enumerate() {
+                            let (j, i) = (j + p / 4, i + p % 4);
+                            chosen[j][i] = if c[j][i] < 0 { -l } else { l };
+                        }
+                    }
+                }
+            }
+        }
+        let refs = if smooths(best.1, N) {
+            &smoothed
+        } else {
+            &sharp
+        };
+        let pred = self.predicted::<N>(0, refs, best.1);
+        let r = self.restore::<N, H>(true, best.2, &chosen, &quantizer);
+        for (j, (r, p)) in r.iter().zip(&pred).enumerate() {
+            let row = &mut s.decoded[at + j * self.width..][..N];
+            for ((d, &r), &p) in row.iter_mut().zip(r).zip(p) {
+                *d = (i32::from(p) + r).clamp(0, i32::from(max)) as u16;
+            }
+        }
+        s.modes.set(x, y, N, best.1);
+        best
+    }
+}
+
+/// The Hadamard cost of a residual.
+#[inline(always)]
+fn hadamard<const N: usize>(r: &[[i16; N]; N], bit_depth: u8) -> u32 {
+    let deeper = bit_depth - 8;
+    if N == 4 {
+        return satd4(r);
+    }
+    let mut cost = 0;
+    let (mut block, mut buffer) = ([0; 64], [0; 64]);
+    for rows in r.chunks_exact(8) {
+        for i in (0..N).step_by(8) {
+            for (b, r) in block.chunks_exact_mut(8).zip(rows) {
+                for (b, r) in b.iter_mut().zip(&r[i..i + 8]) {
+                    *b = r >> deeper;
+                }
+            }
+            cost += satd8(&mut block, &mut buffer) << deeper;
+        }
+    }
+    cost
+}
+
+/// Sum of absolute Hadamard-transformed differences of a 4×4 block, on the scale of a sum of
+/// absolute differences.
+#[inline(always)]
+fn satd4<const N: usize>(r: &[[i16; N]; N]) -> u32 {
+    let mut m = [[0i32; 4]; 4];
+    for (m, r) in m.iter_mut().zip(r) {
+        for (m, &r) in m.iter_mut().zip(r) {
+            *m = i32::from(r);
+        }
+    }
+    for _ in 0..2 {
+        let [a, b, c, d] = m;
+        for i in 0..4 {
+            let (p, q, r, s) = (a[i] + b[i], a[i] - b[i], c[i] + d[i], c[i] - d[i]);
+            m[i] = [p + r, q + s, p - r, q - s];
+        }
+    }
+    (m.as_flattened()
+        .iter()
+        .map(|v| v.unsigned_abs())
+        .sum::<u32>()
+        + 2)
+        >> 2
+}
+
+/// Bits of `coeff_abs_level_remaining`.
+#[inline(always)]
+fn remaining(value: u32, rice: u32) -> u32 {
+    let quotient = value >> rice;
+    if quotient < 4 {
+        quotient + 1 + rice
+    } else {
+        let extra = (quotient - 2).ilog2();
+        4 + 2 * extra + rice
+    }
+}
