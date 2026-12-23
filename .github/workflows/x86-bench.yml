@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # for the base
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update -q && sudo apt-get install -yq nasm meson ninja-build aom-tools ffmpeg
       - name: Build dav1d
@@ -35,17 +37,21 @@ jobs:
             -Denable_asm=true -Denable_tests=false -Denable_tools=false | tee setup.log
           grep -i nasm setup.log
           ninja -C build install
-      - name: Build heifer twice, and make the streams
+      - name: Build heifer three times, and make the streams
         run: |
           export DAV1D_PREFIX="$PWD/kit/dav1d"
           SOURCES="$PWD/src" benchmarks/x86/streams.sh kit/streams > streams.log 2>&1 & streams=$!
-          cd benchmarks/x86
-          cargo build --release --target-dir sse2
-          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2
-          cp sse2/release/x86-bench ../../kit/heifer-sse2
-          cp avx2/release/x86-bench ../../kit/heifer-avx2
-          wait $streams || { cat ../../streams.log; exit 1; }
-          cat ../../streams.log
+          # base: main without the trial. auto: the trial, which picks AVX2 when it runs.
+          git worktree add -q "$PWD/base" 842bd050
+          mkdir -p base/benchmarks && cp -r benchmarks/x86 base/benchmarks/
+          (cd benchmarks/x86 && cargo build --release --target-dir auto)
+          (cd base/benchmarks/x86 && cargo build --release --target-dir sse2 \
+            && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2)
+          cp benchmarks/x86/auto/release/x86-bench kit/heifer-auto
+          for b in sse2 avx2; do cp base/benchmarks/x86/$b/release/x86-bench kit/heifer-$b; done
+          ls -l kit
+          wait $streams || { cat streams.log; exit 1; }
+          cat streams.log
       - run: tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
@@ -75,8 +81,8 @@ jobs:
             echo "## ${{ matrix.set }}, machine ${{ matrix.machine }}"
             lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
             echo "Vector sets: $(grep -m1 flags /proc/cpuinfo | grep -oE 'avx2|avx512f|avx512_vbmi2|avx512_bitalg' | sort -u | tr '\n' ' ')"
-            for build in sse2 avx2; do ./heifer-$build check 1 "${files[@]}" || true; ./heifer-$build check 4 "${files[@]}" || true; done
-            for threads in 1 4; do for build in sse2 avx2; do
+            for build in sse2 auto avx2; do ./heifer-$build check 1 "${files[@]}" || true; ./heifer-$build check 4 "${files[@]}" || true; done
+            for threads in 1 4; do for build in sse2 auto avx2; do
               printf '\n### heifer %s, %s threads\n\n' $build $threads
               ./heifer-$build time $threads $ms "${files[@]}"
             done; done
