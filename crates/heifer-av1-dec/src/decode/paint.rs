@@ -490,10 +490,11 @@ pub(super) fn palette<'a, S: Sample>(
     rows: impl Iterator<Item = &'a [u8]>,
     colors: &[u16; 8],
 ) {
+    let colors = colors.map(S::from_u16);
     for (i, row) in rows.enumerate() {
         let start = out.idx(x, y + i);
         for (px, &index) in out.data[start..][..w].iter_mut().zip(row) {
-            *px = S::from_i32(i32::from(colors[usize::from(index)]));
+            *px = colors[usize::from(index & 7)];
         }
     }
 }
