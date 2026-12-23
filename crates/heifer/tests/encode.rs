@@ -1,6 +1,9 @@
 //! Round trips through the encoder and the decoder.
 
-use heifer::{EncodeOptions, Image, decode, encode, encode_rgb8, encode_rgba8};
+use heifer::{
+    EncodeOptions, Image, decode, encode, encode_bgr8, encode_bgra8, encode_gray8, encode_rgb8,
+    encode_rgba8,
+};
 
 /// A synthetic photo-like RGBA image: smooth gradients, edges and some texture, with an alpha
 /// gradient in the bottom half when `alpha` is set.
@@ -161,6 +164,51 @@ fn rejects_bad_input() {
     assert!(encode_rgba8(0, 1, &[], &options).is_err());
     assert!(encode_rgba8(2, 2, &[0; 15], &options).is_err());
     assert!(encode_rgb8(2, 2, &[0; 16], &options).is_err());
+    assert!(encode_bgra8(2, 2, &[0; 12], &options).is_err());
+    assert!(encode_bgr8(2, 2, &[0; 16], &options).is_err());
+    assert!(encode_gray8(2, 2, &[0; 3], &options).is_err());
+}
+
+#[test]
+fn bgr_and_gray_make_the_files_of_rgb() {
+    let (w, h) = (90, 70);
+    for format in [
+        heifer::EncodeFormat::Ycbcr420,
+        heifer::EncodeFormat::Lossless,
+    ] {
+        let options = EncodeOptions::default().with_format(format);
+        for alpha in [false, true] {
+            let rgba = test_image(w, h, alpha);
+            let mut bgra = rgba.clone();
+            bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            let file = encode_bgra8(w, h, &bgra, &options).unwrap();
+            assert_eq!(file, encode_rgba8(w, h, &rgba, &options).unwrap());
+            assert_eq!(decode(&file).unwrap().has_alpha, alpha);
+        }
+        let rgba = test_image(w, h, false);
+        let three = |order: [usize; 3]| -> Vec<u8> {
+            let pixels = rgba.chunks_exact(4);
+            pixels.flat_map(|p| order.map(|i| p[i])).collect()
+        };
+        assert_eq!(
+            encode_bgr8(w, h, &three([2, 1, 0]), &options).unwrap(),
+            encode_rgb8(w, h, &three([0, 1, 2]), &options).unwrap()
+        );
+        let gray: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+        let file = encode_gray8(w, h, &gray, &options).unwrap();
+        assert_eq!(
+            file,
+            encode_rgb8(w, h, &three([0, 0, 0]), &options).unwrap()
+        );
+        if format == heifer::EncodeFormat::Lossless {
+            let same = decode(&file).unwrap().to_rgba8();
+            assert!(
+                same.chunks_exact(4)
+                    .zip(&gray)
+                    .all(|(p, &v)| p == [v, v, v, 255])
+            );
+        }
+    }
 }
 
 #[test]
