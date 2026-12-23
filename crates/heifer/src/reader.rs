@@ -691,7 +691,7 @@ impl<R: Read + Seek> TrackReader<R> {
             Ok(Some(frame_image(
                 &frame,
                 alpha_frame.as_ref(),
-                (self.track.width, self.track.height),
+                &self.track,
             )?))
         } else {
             Ok(None)
