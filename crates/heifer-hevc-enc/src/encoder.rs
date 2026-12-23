@@ -1395,6 +1395,23 @@ impl TNode {
     }
 }
 
+/// `diff` = `src` − `pred` for an `N`×`N` block, from the rows of the source starting at it.
+fn subtract<'s, const N: usize>(
+    diff: &mut [i32],
+    src: impl Iterator<Item = &'s [i32]>,
+    pred: &[i32],
+) {
+    let (diff, pred) = (diff.as_chunks_mut::<N>().0, pred.as_chunks::<N>().0);
+    for ((diff, pred), src) in diff.iter_mut().zip(pred).zip(src) {
+        for ((d, &p), &v) in diff.iter_mut().zip(pred).zip(&src[..N]) {
+            *d = v - p;
+        }
+    }
+}
+
+/// The reference samples of the block of a component at (x, y), of size n.
+type BlockReferences = ((u32, u32, usize), IntraReferences);
+
 /// Sample, depth and mode buffers of a [`Snapshot`].
 type SnapshotBuffers = ([Vec<u16>; 3], Vec<u8>, Vec<u8>, Vec<u8>);
 
@@ -1659,6 +1676,9 @@ struct Encoder<'a> {
     // Scratch buffers.
     diff: Vec<i32>,
     pred: Vec<i32>,
+    /// The last reference samples gathered for each component, with the position and size of
+    /// their block: several modes of a block are predicted from them.
+    refs: [Option<BlockReferences>; 3],
     coeffs: Vec<i32>,
     exact: Vec<f32>,
     rdoq: RdoqScratch,
@@ -1802,6 +1822,7 @@ impl<'a> Encoder<'a> {
             rdoq: RdoqScratch::new(),
             last_satd: 0.0,
             mode_cache: None,
+            refs: [None, None, None],
             quadrant_search: None,
             pool: Vec::new(),
             ts_trials: (0, 0),
@@ -1991,6 +2012,7 @@ impl<'a> Encoder<'a> {
     }
 
     fn restore(&mut self, x0: u32, y0: u32, size: u32, s: &Snapshot) {
+        self.forget_references(x0, y0, size, size);
         // Intra prediction must see the block as the decoder will: coded or not yet.
         self.recon.set_reconstructed(x0, y0, size, size, s.coded);
         self.cu_qp_delta_coded = s.cu_qp_delta_coded;
@@ -2066,6 +2088,7 @@ impl<'a> Encoder<'a> {
         let ctb = 1u32 << LOG2_CTB;
         let (w, h) = (ctb.min(self.width - x0), ctb.min(self.height - y0));
         self.recon.set_reconstructed(x0, y0, w, h, true);
+        self.refs = [None, None, None];
         let (sx, sy) = (self.csx as u32, self.csy as u32);
         let n = if self.chroma { 3 } else { 1 };
         for (c, v) in s.samples.iter().enumerate().take(n) {
@@ -2247,6 +2270,7 @@ impl<'a> Encoder<'a> {
     fn code_pu(&mut self, g: &PuGeom, option: PuCoding) {
         self.write_pu_syntax(g, option);
         let motion = option.motion();
+        self.refs = [None, None, None];
         self.recon.prediction_unit(&PredictionUnit {
             x: g.x,
             y: g.y,
@@ -2301,6 +2325,7 @@ impl<'a> Encoder<'a> {
         let mut best: Option<(f64, PuCoding)> = None;
         let candidates = self.merge_candidates_of(g);
         let mut consider = |enc: &mut Self, motion: Motion, option: PuCoding| {
+            enc.refs = [None, None, None];
             enc.recon.prediction_unit(&PredictionUnit {
                 x: g.x,
                 y: g.y,
@@ -2469,6 +2494,7 @@ impl<'a> Encoder<'a> {
             intra: false,
             qp_y: self.qp,
         });
+        self.refs = [None, None, None];
         self.recon.prediction_unit(&PredictionUnit {
             x: x0,
             y: y0,
@@ -3163,43 +3189,43 @@ impl<'a> Encoder<'a> {
     /// and puts the difference between the source and the prediction in `self.diff`.
     fn predict(&mut self, c: usize, x: u32, y: u32, log2_size: u8, mode: u8) {
         let n = 1usize << log2_size;
-        let mut pred = std::mem::take(&mut self.pred);
-        self.recon
-            .predict_block(c, x, y, n, mode, &mut pred[..n * n]);
-        self.pred = pred;
+        if self.refs[c].as_ref().is_none_or(|r| r.0 != (x, y, n)) {
+            self.refs[c] = Some(((x, y, n), self.recon.intra_references(c, x, y, n)));
+        }
+        if let Some((_, refs)) = &self.refs[c] {
+            self.recon.predict_from(refs, mode, &mut self.pred[..n * n]);
+        }
         self.diff_from_prediction(c, x, y, n);
     }
 
-    /// Like [`predict`](Self::predict), from reference samples gathered once for several modes.
-    #[allow(clippy::too_many_arguments)]
-    fn predict_from(
-        &mut self,
-        refs: &IntraReferences,
-        c: usize,
-        x: u32,
-        y: u32,
-        log2_size: u8,
-        mode: u8,
-    ) {
-        let n = 1usize << log2_size;
-        let mut pred = std::mem::take(&mut self.pred);
-        self.recon.predict_from(refs, mode, &mut pred[..n * n]);
-        self.pred = pred;
-        self.diff_from_prediction(c, x, y, n);
+    /// Forgets the reference samples that a change of the picture in a luma block can alter:
+    /// all but those of the blocks around it, which lie outside.
+    fn forget_references(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let (csx, csy) = (self.csx as u32, self.csy as u32);
+        for (c, slot) in self.refs.iter_mut().enumerate() {
+            let (sx, sy) = if c == 0 { (1, 1) } else { (csx, csy) };
+            let around = |&((bx, by, n), _): &BlockReferences| {
+                let (bx, by, n) = (bx * sx, by * sy, n as u32);
+                bx <= x && by <= y && x + w <= bx + n * sx && y + h <= by + n * sy
+            };
+            if !slot.as_ref().is_some_and(around) {
+                *slot = None;
+            }
+        }
     }
 
     /// `self.diff` = source − `self.pred`, for an `n`×`n` block.
     fn diff_from_prediction(&mut self, c: usize, x: u32, y: u32, n: usize) {
-        let pred = std::mem::take(&mut self.pred);
         let src = &self.src[c];
-        for row in 0..n {
-            let s = (y as usize + row) * src.width + x as usize;
-            let (d, p) = (&mut self.diff[row * n..][..n], &pred[row * n..][..n]);
-            for ((d, &p), &v) in d.iter_mut().zip(p).zip(&src.samples[s..s + n]) {
-                *d = v - p;
-            }
+        let start = y as usize * src.width + x as usize;
+        let rows = src.samples[start..].chunks(src.width);
+        let (diff, pred) = (&mut self.diff[..n * n], &self.pred[..n * n]);
+        match n {
+            4 => subtract::<4>(diff, rows, pred),
+            8 => subtract::<8>(diff, rows, pred),
+            16 => subtract::<16>(diff, rows, pred),
+            _ => subtract::<32>(diff, rows, pred),
         }
-        self.pred = pred;
     }
 
     /// The `count` most promising luma intra modes of a block, best first, by SATD and estimated
@@ -3215,12 +3241,11 @@ impl<'a> Encoder<'a> {
     ) -> Vec<u8> {
         let n = 1usize << log2_size;
         let mut costs: Vec<(f64, u8)> = Vec::with_capacity(20);
-        let refs = self.recon.intra_references(0, x0, y0, n);
         let eval = |enc: &mut Self, costs: &mut Vec<(f64, u8)>, mode: u8| {
             if costs.iter().any(|&(_, m)| m == mode) {
                 return;
             }
-            enc.predict_from(&refs, 0, x0, y0, log2_size, mode);
+            enc.predict(0, x0, y0, log2_size, mode);
             let bits = match mpm.iter().position(|&m| m == mode) {
                 Some(0) => 2.0,
                 Some(_) => 3.0,
@@ -3534,6 +3559,9 @@ impl<'a> Encoder<'a> {
                 }
             }
         }
+        let (sx, sy) = if c == 0 { (1, 1) } else { (self.csx, self.csy) };
+        let (sx, sy, size) = (sx as u32, sy as u32, n as u32);
+        self.forget_references(x * sx, y * sy, size * sx, size * sy);
         let prediction = std::mem::take(&mut self.pred);
         self.recon.reconstruct(
             &TransformBlock {
@@ -3592,7 +3620,6 @@ impl<'a> Encoder<'a> {
         luma_coded: bool,
     ) -> (u8, u8) {
         let n = 1usize << log2_c;
-        let refs = [1, 2].map(|c| self.recon.intra_references(c, xc, yc, n));
         let mut costs = Vec::with_capacity(5);
         for syntax in [4u8, 0, 1, 2, 3] {
             let mode = match syntax {
@@ -3605,7 +3632,7 @@ impl<'a> Encoder<'a> {
             let mut cost = self.sqrt_lambda * if syntax == 4 { 1.0 } else { 3.0 };
             let predicted = self.chroma_mode(mode);
             for c in 1..=2 {
-                self.predict_from(&refs[c - 1], c, xc, yc, log2_c, predicted);
+                self.predict(c, xc, yc, log2_c, predicted);
                 cost += satd(&self.diff[..n * n], n) as f64;
             }
             costs.push((cost, syntax, mode));
