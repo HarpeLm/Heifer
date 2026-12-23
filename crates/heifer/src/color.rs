@@ -270,12 +270,14 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
     transfer: Option<u16>,
-    out_rows: impl Iterator<Item = &'o mut [S]>,
+    mut out_rows: impl Iterator<Item = &'o mut [S]>,
     first_row: usize,
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
 ) {
+    // One copy of the conversion for every caller: it is called once per row.
+    let out_rows: &mut dyn Iterator<Item = &'o mut [S]> = &mut out_rows;
     match *view {
         DecodedFrameView::U8(f, crop) => planes_to_rgba_into_with_scratch(
             [&f.planes[0], &f.planes[1], &f.planes[2]],
@@ -314,7 +316,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     bit_depth: [u8; 2],
     params: ColorParams,
     transfer: Option<u16>,
-    out_rows: impl Iterator<Item = &'o mut [S]>,
+    out_rows: &mut dyn Iterator<Item = &'o mut [S]>,
     first_row: usize,
     width: usize,
     height: usize,
