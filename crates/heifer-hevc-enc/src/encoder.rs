@@ -807,8 +807,10 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
     }
 }
 
-/// Variance-based adaptive quantization (x264/x265 VAQ style): computes per-QG target QPs by
-/// lowering QP on smooth 16×16 blocks and raising it on busy high-variance blocks.
+/// Adaptive quantization: the QP of each quantization group, lower where errors show. SSIM divides
+/// the errors of an 8×8 window by twice its variance plus a constant (58.5 for 8 bits), so the
+/// ideal λ of a block follows that sum, which is 3 QP steps per doubling. Half of that keeps most
+/// of the gain in SSIM and costs little PSNR.
 fn aq_qps_grid(
     luma: &[u16],
     w: usize,
@@ -831,10 +833,10 @@ fn aq_qps_grid(
             let y1 = (y0 + qg_size).min(h);
             let mut qg_sum = 0.0f64;
             let mut sub_count = 0usize;
-            for sy in (y0..y1).step_by(16) {
-                let sy1 = (sy + 16).min(y1);
-                for sx in (x0..x1).step_by(16) {
-                    let sx1 = (sx + 16).min(x1);
+            for sy in (y0..y1).step_by(8) {
+                let sy1 = (sy + 8).min(y1);
+                for sx in (x0..x1).step_by(8) {
+                    let sx1 = (sx + 8).min(x1);
                     let mut sum = 0u64;
                     let mut sum_sq = 0u64;
                     let mut n = 0u64;
@@ -849,7 +851,7 @@ fn aq_qps_grid(
                     }
                     if n > 0 {
                         let var = ((sum_sq * n - sum * sum) as f64) / ((n * n) as f64);
-                        qg_sum += (var + 1.0).ln();
+                        qg_sum += (2.0 * var + 58.5).log2();
                         sub_count += 1;
                     }
                 }
@@ -870,10 +872,44 @@ fn aq_qps_grid(
     energies
         .into_iter()
         .map(|e| {
-            let delta = (1.2 * (e - avg)).round() as i32;
+            let delta = (1.4 * (e - avg)).round() as i32;
             (slice_qp + delta.clamp(-8, 8)).clamp(0, 51)
         })
         .collect()
+}
+
+/// The chroma QP offset of a picture. The table of §8.6.1 lowers the chroma QP in 4:2:0 only;
+/// 4:4:4 codes four times as many chroma samples, more coarsely where luma holds most of the
+/// detail. Where chroma holds as much (coloured noise, saturated graphics), it is coded finely.
+fn chroma_qp_offset(planes: &Planes16<'_>, w: usize, options: &CodingOptions) -> i32 {
+    let Some((cb, cr)) = planes.chroma else {
+        return 0;
+    };
+    if options.chroma_format != ChromaFormat::Chroma444 || options.lossless {
+        return 0;
+    }
+    // The mean variance of the whole 8×8 blocks, in 8-bit units.
+    let scale = 4f64.powi(i32::from(planes.bit_depth - 8));
+    let detail = |plane: &[u16]| -> f64 {
+        let (mut sum, mut blocks) = (0u64, 0u64);
+        for rows in plane.chunks_exact(8 * w) {
+            for x in (0..w / 8 * 8).step_by(8) {
+                let (mut s, mut sq) = (0u64, 0u64);
+                for &v in (0..8).flat_map(|y| &rows[y * w + x..][..8]) {
+                    s += u64::from(v);
+                    sq += u64::from(v) * u64::from(v);
+                }
+                sum += 64 * sq - s * s;
+                blocks += 1;
+            }
+        }
+        sum as f64 / (4096 * blocks.max(1)) as f64 / scale
+    };
+    if detail(cb) + detail(cr) < 0.8 * detail(planes.y) {
+        3
+    } else {
+        -1
+    }
 }
 
 /// Checks the picture given to the encoder.
@@ -993,6 +1029,11 @@ pub(crate) fn encode_kind(
         wpp: WPP
             && matches!(kind, Kind::Still)
             && height.next_multiple_of(8).div_ceil(1 << LOG2_CTB) > 1,
+        chroma_qp_offset: if matches!(kind, Kind::Still) {
+            chroma_qp_offset(&planes, w, options)
+        } else {
+            0 // the pictures of a sequence share one PPS
+        },
         log2_ctb: LOG2_CTB,
         tu_depth: MAX_TU_DEPTH,
         range_tools: Default::default(),
@@ -1585,6 +1626,8 @@ struct Encoder<'a> {
     qp: i32,
     qp_luma: i32,
     qp_c: i32,
+    /// `pps_cb_qp_offset`; Cr has the same.
+    chroma_qp_offset: i32,
     bit_depth: u8,
     lambda: f64,
     sqrt_lambda: f64,
@@ -1687,22 +1730,23 @@ impl<'a> Encoder<'a> {
         recon.start_slice(header);
         let qp = params.qp + i32::from(header.slice_qp_delta);
         let bd_offset = 6 * i32::from(planes.bit_depth - 8);
-        // λ of the HM reference encoder for intra pictures, for distortions measured on
-        // `bit_depth`-bit samples (4× larger per extra bit, squared).
-        let lambda =
-            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(planes.bit_depth - 8));
+        // For distortions measured on `bit_depth`-bit samples (4× larger per extra bit, squared).
+        let lambda = LAMBDA_FACTOR
+            * 2f64.powf(f64::from(qp - 12) / 3.0)
+            * 4f64.powi(i32::from(planes.bit_depth - 8));
         let grid_w = pw / 4;
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
+        let chroma_qp_offset = i32::from(pps.pps_cb_qp_offset);
         let qp_c = if params.chroma_format != 1 {
-            (qp - 2).clamp(0, 51)
+            (qp + chroma_qp_offset).clamp(0, 51)
         } else {
-            chroma_qp((qp - 2).clamp(0, 51))
+            chroma_qp((qp + chroma_qp_offset).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
         let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
-        let chroma_w = if csx == 1 { 1.0 } else { CHROMA_WEIGHT };
+        let chroma_w = chroma_weight(csx, chroma_qp_offset);
         Self {
             recon,
             log: BinLog::new(),
@@ -1728,6 +1772,7 @@ impl<'a> Encoder<'a> {
             qp,
             qp_luma,
             qp_c: qp_c_eff,
+            chroma_qp_offset,
             bit_depth: planes.bit_depth,
             lambda,
             sqrt_lambda: lambda.sqrt(),
@@ -1780,18 +1825,19 @@ impl<'a> Encoder<'a> {
             return;
         }
         let bd_offset = 6 * i32::from(self.bit_depth - 8);
-        let qp_c = if self.csx == 1 && self.csy == 1 {
-            (qp - 2).clamp(0, 51)
+        let qp_c = if self.csy == 1 {
+            (qp + self.chroma_qp_offset).clamp(0, 51)
         } else {
-            chroma_qp((qp - 2).clamp(0, 51))
+            chroma_qp((qp + self.chroma_qp_offset).clamp(0, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
         let step2_luma = 2f64.powf(f64::from(qp_luma - 4) / 3.0);
         let step2_chroma = 2f64.powf(f64::from(qp_c_eff - 4) / 3.0);
-        let chroma_w = if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT };
-        let lambda =
-            0.48 * 2f64.powf(f64::from(qp - 12) / 3.0) * 4f64.powi(i32::from(self.bit_depth - 8));
+        let chroma_w = self.chroma_weight();
+        let lambda = LAMBDA_FACTOR
+            * 2f64.powf(f64::from(qp - 12) / 3.0)
+            * 4f64.powi(i32::from(self.bit_depth - 8));
         self.qp = qp;
         self.qp_luma = qp_luma;
         self.qp_c = qp_c_eff;
@@ -1877,10 +1923,8 @@ impl<'a> Encoder<'a> {
         LOG2_MAX_TB - self.csx.trailing_zeros() as u8
     }
 
-    /// Weight of chroma distortion against luma in rate-distortion decisions. 4:4:4 chroma
-    /// samples are as numerous as luma samples, so they weigh as much.
     fn chroma_weight(&self) -> f64 {
-        if self.csx == 1 { 1.0 } else { CHROMA_WEIGHT }
+        chroma_weight(self.csx, self.chroma_qp_offset)
     }
 
     /// Saves the state of a block, to try another coding of it and come back. The buffers come
@@ -4541,9 +4585,19 @@ fn small_blocks_threshold(log2_size: u8) -> f64 {
     }
 }
 
-/// Weight of chroma distortion against luma in rate-distortion decisions: chroma errors weigh
-/// more in RGB than their share of the samples (measured on RGB PSNR, photos and graphics).
-const CHROMA_WEIGHT: f64 = 3.0;
+/// Weight of chroma distortion against luma in rate-distortion decisions, for a horizontal chroma
+/// subsampling factor and the chroma QP offset. Both share the bits between luma and colours
+/// (measured on luma, SSIM, U, V and RGB, on photos and graphics).
+fn chroma_weight(csx: usize, qp_offset: i32) -> f64 {
+    match (csx, qp_offset) {
+        (1, 1..) => 0.5,
+        (1, _) => 1.0,
+        _ => 1.5,
+    }
+}
+
+/// λ is this times `2^((QP − 12) / 3)`: the value of the HM reference encoder for intra pictures.
+const LAMBDA_FACTOR: f64 = 0.57;
 
 /// Scan order of a block (§7.4.9.11): mode-dependent for small blocks, diagonal otherwise.
 fn scan_type(log2_size: u8, luma: bool, intra_mode: u8) -> ScanType {
@@ -4865,6 +4919,26 @@ mod tests {
             plane(1, &mut noise),
             plane(2, &mut noise),
         ]
+    }
+
+    #[test]
+    fn chroma_offset_of_444_follows_the_detail() {
+        let noise: Vec<u16> = (0..32 * 32u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 25) as u16)
+            .collect();
+        let flat = vec![128u16; 32 * 32];
+        let offset = |y, c, format, lossless| {
+            let planes = Planes16 {
+                y,
+                chroma: Some((c, c)),
+                bit_depth: 8,
+            };
+            chroma_qp_offset(&planes, 32, &CodingOptions::new(format, lossless))
+        };
+        assert_eq!(offset(&noise, &flat, ChromaFormat::Chroma444, false), 3);
+        assert_eq!(offset(&flat, &noise, ChromaFormat::Chroma444, false), -1);
+        assert_eq!(offset(&noise, &flat, ChromaFormat::Chroma444, true), 0);
+        assert_eq!(offset(&noise, &flat, ChromaFormat::Chroma420, false), 0);
     }
 
     #[test]
