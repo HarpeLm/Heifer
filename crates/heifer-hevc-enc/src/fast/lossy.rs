@@ -42,6 +42,9 @@ const MODE_BIT: u32 = 32;
 /// What hiding a sign pays for a level that comes or saves for one that goes, in 1/64 of a level.
 const HIDE: i32 = 16;
 
+/// The offset of the QP of chroma.
+const CHROMA_OFFSET: i32 = -2;
+
 /// Encodes a 4:2:0, 4:4:4 or monochrome picture whose planes were checked by the caller.
 pub(crate) fn encode_lossy(
     width: u32,
@@ -73,6 +76,7 @@ pub(crate) fn encode_lossy(
         sao: false,
         transform_skip: false,
         qp_delta_depth: 0,
+        chroma_qp_offset: CHROMA_OFFSET,
     };
     let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
@@ -221,8 +225,7 @@ impl Picture<'_> {
 
     /// The QPs of the three planes for a luma QP, with the offset of the bit depth.
     fn plane_qps(&self, qp: i32) -> [i32; 3] {
-        // The parameter sets lower the QP of chroma by 2.
-        let c = (qp - 2).max(-6 * (i32::from(self.bit_depth) - 8));
+        let c = (qp + CHROMA_OFFSET).max(-6 * (i32::from(self.bit_depth) - 8));
         let c = match self.half {
             1 if c >= 30 => crate::transform::chroma_qp(c),
             _ => c.min(51),
