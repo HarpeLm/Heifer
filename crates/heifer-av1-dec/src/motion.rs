@@ -749,7 +749,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
         } else {
             let to = W + 16;
             let buf = at_least(centered, to * out.len());
-            center::<S, E>(src, stride, W + long_h - 1, buf, to);
+            center::<S, N>(src, stride, W + long_h - 1, buf, to);
             (&*buf, to)
         };
         match long_h {
