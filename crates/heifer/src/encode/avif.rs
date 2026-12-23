@@ -11,7 +11,7 @@ use heifer_isobmff::writer::{Av1ImageSpec, HeifWriter, SequenceTrack};
 
 use super::{
     COLOR, COLOR_GBR, EncodeFormat, EncodeOptions, EncodeSpeed, SEQUENCE_TIMESCALE, Source,
-    gbr_planes, rgba_at, ycbcr_planes_with_matrix,
+    gbr_planes, one_by_one, rgba_at, ycbcr_planes_with_matrix,
 };
 use crate::{Error, Image};
 
@@ -134,7 +134,7 @@ pub(super) struct Coded {
 
 /// Codes the pixels as an AVIF image and its alpha plane, for [`add_image`]. `icc`, if given,
 /// replaces the `nclx` colour information.
-pub(super) fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
+pub(super) fn code_image<F: Fn(usize, &mut [[u16; 4]]) + Sync>(
     source: &Source<F>,
     has_alpha: bool,
     icc: Option<&[u8]>,
@@ -144,7 +144,7 @@ pub(super) fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
     let (lossless, chroma_format, q_index) = chroma_and_q(format, options);
     let (width, height) = (source.width, source.height);
     let (w, h) = (width as usize, height as usize);
-    let at = |x: usize, y: usize| (source.pixel)(y * w + x);
+    let at = |x: usize, y: usize| source.pixel(y * w + x);
     let bit_depth = source.bit_depth;
     let matrix = if lossless {
         0
@@ -171,7 +171,7 @@ pub(super) fn code_image<F: Fn(usize) -> [u16; 4] + Sync>(
     };
     let picture = encode_av1(width, height, planes, &config)?;
     let alpha = if has_alpha {
-        let a: Vec<u16> = (0..w * h).map(|i| (source.pixel)(i)[3]).collect();
+        let a: Vec<u16> = (0..w * h).map(|i| source.pixel(i)[3]).collect();
         let config = alpha_encoder_config(lossless, q_index, options, options.threads());
         let planes = Planes {
             y: &a,
@@ -314,7 +314,7 @@ pub(super) fn encode_sequence(
                         width: w as u32,
                         height: h as u32,
                         bit_depth,
-                        pixel: |i| pixel_at(frame, i),
+                        pixels: one_by_one(|i| pixel_at(frame, i)),
                     };
                     ycbcr_planes_with_matrix(&source, (0, 0), (w, h), options.format, matrix, 1)
                 }
