@@ -1,6 +1,8 @@
 //! Picture reconstruction: intra prediction (§8.4.4.2), scaling and inverse transforms
 //! (§8.6), and adding the residual. In-loop filters (deblocking, SAO) are applied afterwards.
 
+use std::ops::{Add, Mul, Shr, Sub};
+
 use crate::Error;
 use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
@@ -10,8 +12,27 @@ use crate::syntax::{
     CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, next_mark, reset_grid,
 };
 
+/// A signed number, of which the compiler puts several in a vector.
+pub(crate) trait Lane:
+    Copy
+    + Ord
+    + From<i16>
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Shr<u8, Output = Self>
+{
+}
+
+impl Lane for i16 {}
+impl Lane for i32 {}
+
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
 pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
+    /// The narrowest type in which the filters of deblocking do not overflow.
+    type Lane: Lane;
+    fn lane(self) -> Self::Lane;
+    fn from_lane(v: Self::Lane) -> Self;
     fn to_i32(self) -> i32;
     fn from_clamped(v: i32, max: i32) -> Self;
     fn from_in_range(v: i32) -> Self;
@@ -54,6 +75,18 @@ fn sao_eo_row_scalar<T: PlaneSample>(
 }
 
 impl PlaneSample for u8 {
+    type Lane = i16;
+
+    #[inline(always)]
+    fn lane(self) -> i16 {
+        i16::from(self)
+    }
+
+    #[inline(always)]
+    fn from_lane(v: i16) -> Self {
+        v as u8
+    }
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -114,6 +147,18 @@ impl PlaneSample for u8 {
 }
 
 impl PlaneSample for u16 {
+    type Lane = i32;
+
+    #[inline(always)]
+    fn lane(self) -> i32 {
+        i32::from(self)
+    }
+
+    #[inline(always)]
+    fn from_lane(v: i32) -> Self {
+        v as u16
+    }
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -729,7 +774,7 @@ fn idct_1d<const N: usize>(src: &[i32; N], terms: usize) -> [i32; N] {
 }
 
 /// One 4-lane vector across four adjacent columns or rows of a transform pass.
-pub(crate) type V4 = [i32; 4];
+type V4 = [i32; 4];
 
 #[inline(always)]
 fn vadd(a: V4, b: V4) -> V4 {
@@ -777,7 +822,7 @@ fn vshift(a: V4, rnd: i32, shift: i32) -> V4 {
 }
 
 #[inline(always)]
-pub(crate) fn transpose4x4(r: [V4; 4]) -> [V4; 4] {
+fn transpose4x4(r: [V4; 4]) -> [V4; 4] {
     [
         [r[0][0], r[1][0], r[2][0], r[3][0]],
         [r[0][1], r[1][1], r[2][1], r[3][1]],
