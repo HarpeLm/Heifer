@@ -38,6 +38,8 @@
 
 **Fixed**
 
+- **Premultiplied alpha (`heifer`)**: images and sequences whose colours are stored multiplied by alpha (`prem` references, as `avifenc --premultiply` writes) are now returned with straight alpha, like every other image. Their translucent pixels came out too dark.
+- **Layered AVIF files (`heifer`, `heifer-av1-dec`)**: the `a1op` property, which chooses the operating point to show, is followed instead of always showing the first one. New `FrameParser::with_operating_point`.
 - **Truncated HEIC and AVIF files (`heifer-isobmff`, `heifer`)**: a file whose end is missing is read when the data of the image itself are all there, as in iPhone photos, where a gain map or a depth map comes last. If any of the image is missing it is still an error, never a partial picture.
 - **Detection by the `image` crate (`heifer`)**: HEIC and AVIF files whose major brand is `mif1`, `mif2`, `msf1`, `hevc` or `hevx` are recognised from their content. Before, `image::load_from_memory` did not know their format.
 - **`mini` files (`heifer-isobmff`, `heifer`)**: HEIC and AVIF files with a `mini` box, the low-overhead form of ISO/IEC 23008-12 (brand `mif3`), are read by every function and by the `image` decoder, with alpha, ICC, EXIF, XMP, orientation, `clli` and `mdcv`. They used to fail for want of a `meta` box. Those with a gain map or floating-point samples give `Error::Unimplemented`, and lossless metadata edits still need a `meta` box.
