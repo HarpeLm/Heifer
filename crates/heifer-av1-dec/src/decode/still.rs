@@ -158,7 +158,8 @@ pub(super) fn threads(frame: &CodedFrame<'_>, threads: usize) -> usize {
     threads.min(if fh.allow_intrabc {
         tiles
     } else {
-        1 + (area >> 15)
+        // Fuzzers only make small pictures.
+        1 + (area >> if cfg!(fuzzing) { 8 } else { 15 })
     })
 }
 
