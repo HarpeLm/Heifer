@@ -43,7 +43,13 @@ pub(crate) fn substreams<'d>(
     let mut out = Vec::with_capacity(rows);
     for &size in &header.entry_point_offsets {
         let end = start.checked_add(size as usize)?;
-        out.push(payload.get(start..end)?);
+        let row = payload.get(start..end)?;
+        // The bit that ends a row makes its last byte non-zero. After zeros, the next row could
+        // start with an emulation prevention byte, unseen when rows are unescaped apart.
+        if row.last().is_none_or(|&b| b == 0) {
+            return None;
+        }
+        out.push(row);
         start = end;
     }
     out.push(payload.get(start..)?);
