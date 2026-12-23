@@ -74,7 +74,8 @@ pub(crate) fn encode_lossy(
         sao: false,
         transform_skip: false,
         qp_delta_depth: 0,
-        chroma_qp_offset: chroma_qp_offset(&planes, w, options),
+        // One less in 4:2:0: the modes are chosen for luma only, which costs chroma quality.
+        chroma_qp_offset: chroma_qp_offset(&planes, w, options) - i32::from(chroma_format == 1),
     };
     let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
