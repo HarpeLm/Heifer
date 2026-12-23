@@ -1976,7 +1976,11 @@ impl<'a> Encoder<'a> {
             ref_motions: [None, None],
             temporal_mvp: header.slice_temporal_mvp_enabled_flag,
             collocated_from_l0: header.collocated_from_l0_flag,
-            speed,
+            // Fastest comes here only for what its own engine leaves out.
+            speed: match speed {
+                SpeedPreset::Fastest => SpeedPreset::Fast,
+                speed => speed,
+            },
             poc: 0,
             ref_pocs: [Vec::new(), Vec::new()],
             ref_long_term: [Vec::new(), Vec::new()],
@@ -3263,7 +3267,10 @@ impl<'a> Encoder<'a> {
         // blocks are tried whole only when quite flat: elsewhere, the split wins 96% of the time. 64×64
         // blocks are predicted in 32×32 transform blocks: their modes are estimated on the
         // first one.
-        if log2_size >= LOG2_MAX_TB {
+        // Fast does the same with 16×16 blocks, and tries one mode there: that pays for its
+        // optimized levels.
+        let fast = self.speed == SpeedPreset::Fast;
+        if log2_size >= LOG2_MAX_TB || (fast && log2_size == 4) {
             // The first 32×32 block of a 64×64 block is searched once for both.
             let modes = match self.quadrant_search.take() {
                 Some((at, modes, satd)) if at == (x0, y0) && log2_size == LOG2_MAX_TB => {
@@ -3272,7 +3279,8 @@ impl<'a> Encoder<'a> {
                 }
                 _ => {
                     let mpm = self.mpm_candidates(x0, y0);
-                    self.choose_modes(x0, y0, LOG2_MAX_TB, mpm, 3)
+                    let count = if log2_size == 4 { 1 } else { 3 };
+                    self.choose_modes(x0, y0, log2_size.min(LOG2_MAX_TB), mpm, count)
                 }
             };
             if log2_size > LOG2_MAX_TB {
@@ -3300,7 +3308,10 @@ impl<'a> Encoder<'a> {
         // Blocks that cost little per pixel are smooth enough: splitting them almost never pays.
         let per_pixel = j_whole / (outer_lambda * f64::from(size * size));
         let split_thresh = match self.speed {
-            SpeedPreset::Fast | SpeedPreset::Fastest => split_threshold(log2_size) * 2.5,
+            SpeedPreset::Fast | SpeedPreset::Fastest if log2_size < LOG2_MAX_TB => {
+                split_threshold(log2_size) * 2.5
+            }
+            SpeedPreset::Fast | SpeedPreset::Fastest => split_threshold(log2_size) * 1.5,
             SpeedPreset::Medium => split_threshold(log2_size),
             SpeedPreset::Slow => split_threshold(log2_size) * 0.75,
         };
@@ -3452,12 +3463,7 @@ impl<'a> Encoder<'a> {
                 mode,
             ));
         };
-        let coarse: &[u8] = if self.speed == SpeedPreset::Fast {
-            &[0, 1, 2, 10, 18, 26, 34]
-        } else {
-            &[0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34]
-        };
-        for &mode in coarse.iter().chain(&mpm) {
+        for &mode in [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34].iter().chain(&mpm) {
             eval(self, &mut costs, mode);
         }
         let best_angle = costs
@@ -3534,7 +3540,7 @@ impl<'a> Encoder<'a> {
             transform_skip: false,
             sse: sse as f64 * w,
         };
-        if log2_size != 2 || !tb.coded() || !TRANSFORM_SKIP || !self.tries_transform_skip() {
+        if log2_size != 2 || !tb.coded() || !TRANSFORM_SKIP || !self.tries_transform_skip(c) {
             return tb;
         }
         // 4×4 blocks can also code the residual without transform, which suits sharp edges
@@ -3659,7 +3665,8 @@ impl<'a> Encoder<'a> {
             );
         }
         let mut exact = std::mem::take(&mut self.exact);
-        let fast = self.speed == SpeedPreset::Fast;
+        // Fast optimizes the levels of luma only, where most of the bits are.
+        let simple = self.speed == SpeedPreset::Fast && c > 0;
         let has_levels = quantize_levels(
             &mut coeffs[..n * n],
             log2_size,
@@ -3667,7 +3674,7 @@ impl<'a> Encoder<'a> {
             bd,
             Some(&mut exact[..n * n]),
         );
-        if fast {
+        if simple {
             let levels = &mut coeffs[..n * n];
             if has_levels {
                 let scan = scan_type(log2_size, c == 0 || self.csx == 1, mode);
@@ -3942,7 +3949,7 @@ impl<'a> Encoder<'a> {
     /// Whether 4×4 blocks are tried without transform, if the next two blocks cannot change it.
     fn steady_transform_skip(&self) -> Option<bool> {
         let (trials, wins) = self.ts_trials;
-        if !self.tries_transform_skip() {
+        if !self.tries_transform_skip(1) {
             Some(false)
         } else if trials + 2 < 256 || wins * 32 >= trials + 2 {
             Some(true)
@@ -3951,10 +3958,10 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// Whether 4×4 blocks are tried without transform: while it wins often enough (graphics,
-    /// text), not on photos where it hardly does.
-    fn tries_transform_skip(&self) -> bool {
-        self.speed != SpeedPreset::Fast
+    /// Whether 4×4 blocks of component `c` are tried without transform: while it wins often enough
+    /// (graphics, text), not on photos where it hardly does. Fast tries luma only.
+    fn tries_transform_skip(&self, c: usize) -> bool {
+        (c == 0 || self.speed != SpeedPreset::Fast)
             && (self.ts_trials.0 < 256 || self.ts_trials.1 * 32 >= self.ts_trials.0)
     }
 
@@ -4101,7 +4108,7 @@ impl<'a> Encoder<'a> {
         }
         let mpm = self.mpm_candidates(x0, y0);
         let mode_count = match self.speed {
-            SpeedPreset::Fast | SpeedPreset::Fastest => 2,
+            SpeedPreset::Fast | SpeedPreset::Fastest => 1,
             SpeedPreset::Medium => 4,
             SpeedPreset::Slow => 6,
         };
@@ -4171,7 +4178,9 @@ impl<'a> Encoder<'a> {
             // block costs much more than usual: Medium tries them only then (13% faster, no
             // measurable loss on photos).
             let four = match self.speed {
-                SpeedPreset::Fast | SpeedPreset::Fastest => false,
+                SpeedPreset::Fast | SpeedPreset::Fastest => {
+                    best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
+                }
                 SpeedPreset::Medium => {
                     best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
                         || per_pixel >= small_thresh * 8.0
@@ -6365,6 +6374,26 @@ mod tests {
             decoded.extend(dec.flush());
             assert_eq!(decoded.len(), pictures.len());
         }
+    }
+
+    /// What the engine of Fastest leaves out is coded as Fast does.
+    #[test]
+    fn fastest_is_fast_in_422() {
+        let (w, h) = (96usize, 72usize);
+        let luma: Vec<u16> = (0..w * h).map(|i| (i * i / 7 % 251) as u16).collect();
+        let chroma: Vec<u16> = (0..w / 2 * h).map(|i| (i * 5 % 199) as u16).collect();
+        let planes = Planes16 {
+            y: &luma,
+            chroma: Some((&chroma, &chroma)),
+            bit_depth: 8,
+        };
+        let options = CodingOptions::new(ChromaFormat::Chroma422, false);
+        let encode = |speed| {
+            let config = EncoderConfig::default().with_speed(speed);
+            let picture = encode_picture16_with(w as u32, h as u32, planes, &options, &config);
+            picture.unwrap().annex_b()
+        };
+        assert!(encode(SpeedPreset::Fastest) == encode(SpeedPreset::Fast));
     }
 
     /// Coding the rows of CTUs on several threads gives the bytes of the sequential encoder,
