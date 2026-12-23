@@ -10,7 +10,7 @@ use super::intra::{Around, Refs, predict, smooths};
 use super::transform::{forward, forward_dst, inverse, inverse_dst, satd8};
 use super::*;
 use crate::encoder::SpeedPreset;
-use search::{Rates, Search};
+use search::{Costs, Rates, Search};
 
 mod search;
 
@@ -81,8 +81,9 @@ pub(crate) fn encode_lossy(
         sao: false,
         transform_skip: config.speed != SpeedPreset::Fastest,
         qp_delta_depth: 0,
-        // One less in 4:2:0: the modes are chosen for luma only, which costs chroma quality.
-        chroma_qp_offset: chroma_qp_offset(&planes, w, options) - i32::from(chroma_format == 1),
+        // One less in 4:2:0 where modes are chosen for luma only, which costs chroma quality.
+        chroma_qp_offset: chroma_qp_offset(&planes, w, options)
+            - i32::from(chroma_format == 1 && config.speed == SpeedPreset::Fastest),
     };
     let mut src = vec![Plane::padded(planes.y, w, h, CTB)];
     if let Some((cb, cr)) = planes.chroma {
@@ -315,13 +316,17 @@ impl Picture<'_> {
             let target = self.qps[row * columns + i];
             let quantizers = self.quantizers(target);
             let mut modes = decided_modes;
-            if let (Some(rates), Some(searched)) = (&self.rates, &mut searched) {
+            let costs = self
+                .rates
+                .as_ref()
+                .map(|r| Costs::new(r, &coder.contexts.models));
+            let mut chosen = None;
+            if let (Some(costs), Some(searched)) = (&costs, &mut searched) {
                 found.clear();
-                let models = &coder.contexts.models;
-                let mut search =
-                    Search::new(rates, models, &quantizers[0], &mut decoded[0], searched, y0);
+                let mut search = Search::new(costs, &quantizers[0], &mut decoded[0], searched, y0);
                 search.hint(units);
                 self.search((i * CTB, y0), LOG2_CTB, &mut search, &mut found);
+                chosen = Some(search.coded);
                 depths.set(&found);
                 (units, modes) = (&found, searched);
             }
@@ -333,7 +338,8 @@ impl Picture<'_> {
                 decoded,
                 levels: &mut levels,
                 exact: &mut exact,
-                models: coder.contexts.models,
+                costs: costs.as_ref(),
+                chosen,
                 y0,
             };
             let at = (i * CTB, y0);
@@ -602,39 +608,46 @@ impl Picture<'_> {
         // The chroma modes, and their `intra_chroma_pred_mode`: 4 is the mode of luma.
         let mut chroma_modes = unit.blocks.map(|b| (b.mode, 4));
         let mut coded = [[false; 3]; 4];
-        let mut code =
-            |at: (usize, usize, usize, u8, bool), k: usize, log2, block: &mut Block<'_>| {
-                coded[k][at.0] = match log2 {
-                    2 => self.code_block::<4, 2>(at, k, block),
-                    3 => self.code_block::<8, 4>(at, k, block),
-                    4 => self.code_block::<16, 8>(at, k, block),
-                    _ => self.code_block::<32, 16>(at, k, block),
-                };
-            };
+        let code = |at: (usize, usize, usize, u8, bool), k, log2, block: &mut Block<'_>| match log2
+        {
+            2 => self.code_block::<4, 2>(at, k, block),
+            3 => self.code_block::<8, 4>(at, k, block),
+            4 => self.code_block::<16, 8>(at, k, block),
+            _ => self.code_block::<32, 16>(at, k, block),
+        };
         let place = |k: usize| (unit.x + (k & 1) * 4, unit.y + (k >> 1) * 4);
-        for k in 0..blocks {
+        for (k, coded) in coded.iter_mut().enumerate().take(blocks) {
             let (x, y) = place(k);
-            code(
-                (0, x, y, unit.blocks[k].mode, unit.skips[k]),
-                k,
-                log2,
-                block,
-            );
+            let Some(chosen) = &block.chosen else {
+                let at = (0, x, y, unit.blocks[k].mode, unit.skips[k]);
+                coded[0] = code(at, k, log2, block);
+                continue;
+            };
+            let n = 1 << (log2 - 2);
+            let from = y % CTB / 4 * 8 + x % CTB / 4;
+            let mut any = 0;
+            let lines = block.levels[0][k..].chunks_mut(n).take(n);
+            for (line, chosen) in lines.zip(chosen[from..].chunks(8)) {
+                line.copy_from_slice(&chosen[..n]);
+                any |= line.as_flattened().iter().fold(0, |a, l| a | l);
+            }
+            coded[0] = any != 0;
         }
         // Block by block: the choice of a chroma mode reads the decoded neighbours of both planes.
         for k in 0..if colour { chroma_blocks } else { 0 } {
             let (x, y) = place(k);
-            if let Some(rates) = &self.rates {
+            if let Some(costs) = block.costs {
                 let mode = unit.blocks[k].mode;
                 chroma_modes[k] = match log2_chroma {
-                    2 => self.chroma_mode::<4, 2>(rates, (x, y), mode, block),
-                    3 => self.chroma_mode::<8, 4>(rates, (x, y), mode, block),
-                    4 => self.chroma_mode::<16, 8>(rates, (x, y), mode, block),
-                    _ => self.chroma_mode::<32, 16>(rates, (x, y), mode, block),
+                    2 => self.chroma_mode::<4, 2>(costs, (x, y), mode, block),
+                    3 => self.chroma_mode::<8, 4>(costs, (x, y), mode, block),
+                    4 => self.chroma_mode::<16, 8>(costs, (x, y), mode, block),
+                    _ => self.chroma_mode::<32, 16>(costs, (x, y), mode, block),
                 };
             }
             for c in 1..3 {
-                code((c, x, y, chroma_modes[k].0, false), k, log2_chroma, block);
+                let at = (c, x, y, chroma_modes[k].0, false);
+                coded[k][c] = code(at, k, log2_chroma, block);
             }
         }
         if unit.log2 == 3 {
@@ -854,35 +867,9 @@ impl Picture<'_> {
         };
         let out = &mut block.levels[c][first..][..N * N / 16];
         let fine = &mut block.exact[..N * N / 16];
-        // Levels above 1023, at the lowest QPs, do not fit the estimates.
-        let most = coefficients
-            .as_flattened()
-            .iter()
-            .fold(0, |a, c| a.max(c.unsigned_abs()));
-        let fits = quantizer.exact(most as i32) < 1 << 16;
-        if let Some(rates) = self.rates.as_ref().filter(|_| fits) {
-            for (e, &c) in exact
-                .as_flattened_mut()
-                .iter_mut()
-                .zip(coefficients.as_flattened())
-            {
-                *e = quantizer.exact(c).min(65535) as u16;
-            }
-            to_blocks(&exact, fine);
-            let cbf = match c {
-                0 => ctx::CBF_LUMA + usize::from(N > 4),
-                _ => ctx::CBF_CHROMA,
-            };
-            rates.quantize(&block.models, fine, log2 - 2, c == 0, scan, cbf, out);
-            for (k, block) in out.iter_mut().enumerate() {
-                let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
-                for (p, l) in block.iter_mut().enumerate() {
-                    if coefficients[j + p / 4][i + p % 4] < 0 {
-                        *l = -*l;
-                    }
-                    levels[j + p / 4][i + p % 4] = *l;
-                }
-            }
+        if let Some(costs) = block.costs {
+            costs.choose(&coefficients, &quantizer, (c, scan), out, fine);
+            levels = from_blocks(out);
         } else {
             for ((l, e), &c) in levels
                 .as_flattened_mut()
@@ -900,14 +887,8 @@ impl Picture<'_> {
         }
         let mut any = levels.as_flattened().iter().fold(0, |a, l| a | l) != 0;
         if any {
-            for (k, (block, fine)) in out.iter_mut().zip(fine).enumerate() {
-                let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
-                let negative = |p: usize| coefficients[j + p / 4][i + p % 4] < 0;
-                if let Some((p, level)) = hide_sign(block, fine, scan, negative) {
-                    block[p] = level;
-                    levels[j + p / 4][i + p % 4] = level;
-                }
-            }
+            hide_signs(&coefficients, scan, out, fine);
+            levels = from_blocks(out);
             any = levels.as_flattened().iter().fold(0, |a, l| a | l) != 0;
             r = self.restore::<N, H>(c == 0, skip, &levels, &quantizer);
         } else {
@@ -933,8 +914,9 @@ struct Block<'a> {
     levels: &'a mut [Levels; 3],
     /// The magnitudes of a block of coefficients in 1/64 of a level.
     exact: &'a mut [[u16; 16]; 64],
-    /// The contexts at the start of the tree block, to estimate bits.
-    models: [u8; 256],
+    costs: Option<&'a Costs>,
+    /// The levels of luma, where the search has decoded it.
+    chosen: Option<Levels>,
     /// First line of the row.
     y0: usize,
 }
@@ -968,6 +950,37 @@ fn direction<const N: usize>(s: &[[i16; N]; N]) -> u8 {
         (26 - nearest(dx / dy)) as u8
     } else {
         (10 + nearest(dy / dx)) as u8
+    }
+}
+
+/// The inverse of [`to_blocks`].
+#[inline(always)]
+fn from_blocks<const N: usize>(blocks: &[[i16; 16]]) -> [[i16; N]; N] {
+    let mut out = [[0; N]; N];
+    for (rows, line) in out.chunks_exact_mut(4).zip(blocks.chunks_exact(N / 4)) {
+        for (i, block) in line.iter().enumerate() {
+            for (row, b) in rows.iter_mut().zip(block.chunks_exact(4)) {
+                row[i * 4..i * 4 + 4].copy_from_slice(b);
+            }
+        }
+    }
+    out
+}
+
+/// Hides a sign in each 4×4 block of levels that allows it.
+#[inline(always)]
+fn hide_signs<const N: usize>(
+    coefficients: &[[i32; N]; N],
+    scan: ScanType,
+    levels: &mut [[i16; 16]],
+    exact: &[[u16; 16]],
+) {
+    for (k, (block, fine)) in levels.iter_mut().zip(exact).enumerate() {
+        let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
+        let negative = |p: usize| coefficients[j + p / 4][i + p % 4] < 0;
+        if let Some((p, level)) = hide_sign(block, fine, scan, negative) {
+            block[p] = level;
+        }
     }
 }
 
