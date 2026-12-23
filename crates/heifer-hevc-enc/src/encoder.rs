@@ -870,12 +870,12 @@ fn slice_qp_for(base_qp: u8, kind: &Kind<'_>, lossless: bool) -> u8 {
 /// the weights, both in raster order.
 fn aq_qps_grid(
     luma: &[u16],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     bit_depth: u8,
     slice_qp: i32,
     qg_size: usize,
     (qgs_x, qgs_y): (usize, usize),
+    strength: f64,
 ) -> (Vec<i32>, Vec<f32>) {
     let n_qgs = qgs_x * qgs_y;
     let shift = bit_depth.saturating_sub(8);
@@ -944,7 +944,7 @@ fn aq_qps_grid(
     let qps = energies
         .into_iter()
         .map(|e| {
-            let delta = (1.3 * (e - avg)).round() as i32;
+            let delta = (strength * (e - avg)).round() as i32;
             (slice_qp + delta.clamp(-8, 8)).clamp(0, 51)
         })
         .collect();
@@ -1244,17 +1244,20 @@ fn encode_kind_sharing(
     let qgs_x = (pw as usize).div_ceil(qg_size);
     let qgs_y = (ph as usize).div_ceil(qg_size);
     if !options.lossless && ctbs_x * ctbs_y > 1 {
+        let fast = enc.speed == SpeedPreset::Fast;
+        // The weights do part of the work of the QPs.
+        let strength = if fast { 1.4 } else { 1.3 };
         let (qps, weights) = aq_qps_grid(
             planes.y,
-            w,
-            h,
+            (w, h),
             planes.bit_depth,
             enc.slice_qp,
             qg_size,
             (qgs_x, qgs_y),
+            strength,
         );
         enc.aq_qps = Some((qps, qgs_x));
-        if matches!(kind, Kind::Still) {
+        if matches!(kind, Kind::Still) && !fast {
             enc.weights = Some((weights.into(), qgs_x * qg_size / 8));
         }
     }
@@ -1816,7 +1819,7 @@ struct Encoder<'a> {
     cu_qp_delta_coded: bool,
     aq_qps: Option<(Vec<i32>, usize)>,
     /// Weight of the luma distortion of each 8×8 block (see [`aq_qps_grid`]), and their number
-    /// per row; still pictures only.
+    /// per row; still pictures of Medium and Slow only.
     weights: Option<(std::sync::Arc<[f32]>, usize)>,
     cu_qp_map: Vec<i8>,
     /// `QpY`, and the quantization parameters `Qp′Y` and `Qp′C` (with `QpBdOffset`).
@@ -5326,7 +5329,7 @@ mod tests {
                 }
             })
             .collect();
-        let (qps, weights) = aq_qps_grid(&luma, 40, 32, 8, 30, 32, (2, 1));
+        let (qps, weights) = aq_qps_grid(&luma, (40, 32), 8, 30, 32, (2, 1), 1.3);
         assert!(qps[0] > qps[1]);
         assert_eq!(weights.len(), 8 * 4);
         assert!(weights[0] < 1.0 && weights[2] > 1.0);
