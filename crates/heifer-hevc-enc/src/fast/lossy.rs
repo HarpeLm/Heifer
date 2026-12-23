@@ -1,9 +1,13 @@
-//! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest).
+//! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest) and
+//! [`SpeedPreset::Fast`](crate::SpeedPreset::Fast).
 //!
 //! Sizes and modes of the blocks are decided from the source, for all rows at once; rows are then
 //! predicted from what was decoded, transformed, quantized and coded in one pass, each two tree
 //! blocks behind the one above. Nothing is coded twice, and since the in-loop filters do not take
-//! part in intra prediction, they are left to the decoder: deblocking is on, SAO is off.
+//! part in intra prediction, they are left to the decoder: deblocking is on.
+//!
+//! `Fast` takes these decisions as hints: before a tree block is coded, [`search`] compares sizes
+//! and modes around them on what was decoded, by their errors and bits, and chooses levels and SAO.
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
