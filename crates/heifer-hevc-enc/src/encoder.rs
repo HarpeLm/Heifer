@@ -36,7 +36,7 @@ use crate::estimate::{BinLog, LogPoint, replay};
 use crate::fast::for_rows;
 use crate::params::{NalType, StreamParams, emulation_prevention_bytes, nal_unit};
 use crate::rdo::{
-    RdoqScratch, hide_signs, last_ctx, last_prefix, rdoq, scan_positions, sig_ctx_table,
+    RdoqScratch, hide_signs, last_ctx, last_level, last_prefix, rdoq, scan_positions, sig_ctx_table,
 };
 use crate::sao::{self, CtbSao};
 use crate::transform::{chroma_qp, forward_transform, quantize_levels, satd};
@@ -1427,6 +1427,8 @@ impl Tb {
 
 /// Chroma blocks coded in an earlier trial of a coding unit.
 struct UnitChroma {
+    /// Position and `log2` of the size of the chroma block.
+    block: (u32, u32, u8),
     mode: u8,
     tbs: Vec<Tb>,
     /// [`Encoder::steady_transform_skip`] before they were coded, and what they added to the
@@ -1500,7 +1502,7 @@ impl TNode {
 }
 
 /// The reference samples of the block of a component at (x, y), of size n.
-type BlockReferences = ((u32, u32, usize), IntraReferences);
+type BlockReferences = (Option<(u32, u32, usize)>, IntraReferences);
 
 /// Sample, depth and mode buffers of a [`Snapshot`].
 type SnapshotBuffers = ([Vec<u16>; 3], Vec<u8>, Vec<u8>, Vec<u8>);
@@ -1533,7 +1535,7 @@ struct Snapshot {
     qp: i32,
     log: LogPoint,
     ctx: Contexts,
-    /// Reconstructed samples of the block, per component.
+    /// Reconstructed samples of the block, per component; empty if not needed.
     samples: [Vec<u16>; 3],
     depth: Vec<u8>,
     modes: Vec<u8>,
@@ -1826,7 +1828,7 @@ struct Encoder<'a> {
     pred: Vec<i32>,
     /// The last reference samples gathered for each component, with the position and size of
     /// their block: several modes of a block are predicted from them.
-    refs: [Option<BlockReferences>; 3],
+    refs: [Option<Box<BlockReferences>>; 3],
     /// The source samples of the last block predicted in each component, with its position and
     /// size.
     sources: [((u32, u32, usize), Vec<i32>); 3],
@@ -2124,9 +2126,21 @@ impl<'a> Encoder<'a> {
         chroma_weight(self.csx, self.chroma_qp_offset)
     }
 
-    /// Saves the state of a block, to try another coding of it and come back. The buffers come
-    /// from the ones given back with [`recycle`](Self::recycle).
+    /// Saves the state of a block, to try another coding of it and come back. Nothing reads the
+    /// samples of a block not coded yet: they are not saved.
     fn snapshot(&mut self, x0: u32, y0: u32, size: u32, coded: bool, log: LogPoint) -> Snapshot {
+        self.snapshot_with((x0, y0, size), coded, coded, log)
+    }
+
+    /// Like [`snapshot`](Self::snapshot), with or without the reconstructed samples. The buffers
+    /// come from the ones given back with [`recycle`](Self::recycle).
+    fn snapshot_with(
+        &mut self,
+        (x0, y0, size): (u32, u32, u32),
+        coded: bool,
+        with_samples: bool,
+        log: LogPoint,
+    ) -> Snapshot {
         let (mut samples, mut depth, mut modes, mut edges) = self.pool.pop().unwrap_or_default();
         for v in &mut samples {
             v.clear();
@@ -2135,7 +2149,8 @@ impl<'a> Encoder<'a> {
         modes.clear();
         edges.clear();
         self.recon.save_edges(x0, y0, size, size, &mut edges);
-        for (c, x, y, w, h) in self.regions(x0, y0, size) {
+        let regions = self.regions(x0, y0, size);
+        for (c, x, y, w, h) in regions.filter(|_| with_samples) {
             let stride = self.recon.frame.widths[c] as usize;
             let plane = &self.recon.frame.planes[c];
             for row in y..y + h {
@@ -2201,10 +2216,10 @@ impl<'a> Encoder<'a> {
         for (c, x, y, w, h) in self.regions(x0, y0, size) {
             let stride = self.recon.frame.widths[c] as usize;
             let plane = &mut self.recon.frame.planes[c];
-            for (i, row) in (y..y + h).enumerate() {
+            let saved = s.samples[c].chunks_exact(w as usize); // empty if not saved
+            for (row, saved) in (y..y + h).zip(saved) {
                 let start = row as usize * stride + x as usize;
-                let w = w as usize;
-                plane[start..start + w].copy_from_slice(&s.samples[c][i * w..(i + 1) * w]);
+                plane[start..start + w as usize].copy_from_slice(saved);
             }
         }
         let mut k = 0;
@@ -3391,12 +3406,14 @@ impl<'a> Encoder<'a> {
     /// and puts the difference between the source and the prediction in `self.diff`.
     fn predict(&mut self, c: usize, x: u32, y: u32, log2_size: u8, mode: u8) {
         let n = 1usize << log2_size;
-        if self.refs[c].as_ref().is_none_or(|r| r.0 != (x, y, n)) {
-            self.refs[c] = Some(((x, y, n), self.recon.intra_references(c, x, y, n)));
+        let recon = &self.recon;
+        let (block, refs) = &mut **self.refs[c]
+            .get_or_insert_with(|| Box::new((None, recon.intra_references(c, x, y, n))));
+        if *block != Some((x, y, n)) {
+            *block = Some((x, y, n));
+            recon.update_references(refs, c, x, y, n);
         }
-        if let Some((_, refs)) = &self.refs[c] {
-            self.recon.predict_from(refs, mode, &mut self.pred[..n * n]);
-        }
+        recon.predict_from(refs, mode, &mut self.pred[..n * n]);
         self.diff_from_prediction(c, x, y, n);
     }
 
@@ -3406,12 +3423,15 @@ impl<'a> Encoder<'a> {
         let (csx, csy) = (self.csx as u32, self.csy as u32);
         for (c, slot) in self.refs.iter_mut().enumerate() {
             let (sx, sy) = if c == 0 { (1, 1) } else { (csx, csy) };
-            let around = |&((bx, by, n), _): &BlockReferences| {
+            let Some((block, _)) = slot.as_deref_mut() else {
+                continue;
+            };
+            let around = |(bx, by, n): (u32, u32, usize)| {
                 let (bx, by, n) = (bx * sx, by * sy, n as u32);
                 bx <= x && by <= y && x + w <= bx + n * sx && y + h <= by + n * sy
             };
-            if !slot.as_ref().is_some_and(around) {
-                *slot = None;
+            if !block.is_some_and(around) {
+                *block = None;
             }
         }
     }
@@ -3496,7 +3516,10 @@ impl<'a> Encoder<'a> {
         while modes.len() < count {
             let best = (0..costs.len()).min_by(|&a, &b| costs[a].0.total_cmp(&costs[b].0));
             match best {
-                Some(i) if costs[i].0 <= limit => modes.push(costs.remove(i).1),
+                Some(i) if costs[i].0 <= limit => {
+                    modes.push(costs[i].1);
+                    costs[i].0 = f64::INFINITY;
+                }
                 _ => break,
             }
         }
@@ -3616,17 +3639,22 @@ impl<'a> Encoder<'a> {
             TNode::Split(..) => unreachable!("deferred trials code whole blocks"),
         };
         for tb in blocks.iter().chain(chroma.iter().flatten()) {
-            self.predict(tb.c, tb.x, tb.y, tb.log2_size, tb.mode);
-            self.reconstruct(
-                tb.c,
-                tb.x,
-                tb.y,
-                tb.log2_size,
-                tb.mode,
-                &tb.levels,
-                tb.transform_skip,
-            );
+            self.reconstruct_tb(tb);
         }
+    }
+
+    /// Reconstructs a transform block already coded.
+    fn reconstruct_tb(&mut self, tb: &Tb) {
+        self.predict(tb.c, tb.x, tb.y, tb.log2_size, tb.mode);
+        self.reconstruct(
+            tb.c,
+            tb.x,
+            tb.y,
+            tb.log2_size,
+            tb.mode,
+            &tb.levels,
+            tb.transform_skip,
+        );
     }
 
     /// Rate-distortion cost of a coded transform block: its distortion and the estimated bits of
@@ -3754,15 +3782,19 @@ impl<'a> Encoder<'a> {
         transform_skip: bool,
     ) -> i64 {
         let n = 1usize << log2_size;
-        let (mut cols, mut rows) = (0usize, 0usize);
-        if !levels.is_empty() {
-            for (r, row) in levels[..n * n].chunks_exact(n).enumerate() {
-                if let Some(c_last) = row.iter().rposition(|&v| v != 0) {
-                    cols = cols.max(c_last + 1);
-                    rows = r + 1;
-                }
+        let mut rows = 0;
+        let mut columns = [0i32; 32]; // the levels of each column, merged
+        for (r, row) in levels.chunks_exact(n).enumerate() {
+            let mut any = 0;
+            for (column, &v) in columns.iter_mut().zip(row) {
+                *column |= v;
+                any |= v;
+            }
+            if any != 0 {
+                rows = r + 1;
             }
         }
+        let cols = columns.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
         let (sx, sy) = if c == 0 { (1, 1) } else { (self.csx, self.csy) };
         let (sx, sy, size) = (sx as u32, sy as u32, n as u32);
         self.forget_references(x * sx, y * sy, size * sx, size * sy);
@@ -3916,33 +3948,42 @@ impl<'a> Encoder<'a> {
         Some(tbs)
     }
 
-    /// [`chroma_blocks`](Self::chroma_blocks) of a whole coding unit, reused from an earlier trial
-    /// if any. They only depend on the chroma mode: in deferred trials, the contexts and the
-    /// neighbours are those of the start of the unit, and nothing reads their reconstruction.
+    /// Like [`chroma_blocks`](Self::chroma_blocks), reusing the blocks of an earlier trial of the
+    /// coding unit if any. Those that cover the whole unit only depend on the chroma mode: the
+    /// contexts and the neighbours are those of the start of the unit.
     fn unit_chroma_blocks(&mut self, xc: u32, yc: u32, log2_size: u8, mode: u8) -> Option<Vec<Tb>> {
-        if !self.deferred {
-            return self.chroma_blocks(xc, yc, log2_size, mode);
-        }
+        let block = (xc, yc, log2_size);
         let steady = self.steady_transform_skip();
         let known = self.unit_chroma.iter().find(|known| {
             let same_trials = steady.is_some() && steady == known.steady;
-            known.mode == mode && (log2_size > 2 || same_trials)
+            known.block == block && known.mode == mode && (log2_size > 2 || same_trials)
         });
         if let Some(known) = known {
             let (trials, wins) = known.ts_trials;
             self.ts_trials.0 += trials;
             self.ts_trials.1 += wins;
             self.kinds[3] += wins as usize;
-            return Some(known.tbs.clone());
+            let tbs = known.tbs.clone();
+            // Nothing reads the reconstruction of deferred trials.
+            if !self.deferred {
+                for tb in &tbs {
+                    self.reconstruct_tb(tb);
+                }
+            }
+            return Some(tbs);
         }
         let (trials, wins) = self.ts_trials;
         let tbs = self.chroma_blocks(xc, yc, log2_size, mode)?;
-        self.unit_chroma.push(UnitChroma {
-            mode,
-            tbs: tbs.clone(),
-            steady,
-            ts_trials: (self.ts_trials.0 - trials, self.ts_trials.1 - wins),
-        });
+        // Deferred trials code units whole.
+        if self.deferred {
+            self.unit_chroma.push(UnitChroma {
+                block,
+                mode,
+                tbs: tbs.clone(),
+                steady,
+                ts_trials: (self.ts_trials.0 - trials, self.ts_trials.1 - wins),
+            });
+        }
         Some(tbs)
     }
 
@@ -4145,7 +4186,8 @@ impl<'a> Encoder<'a> {
             let j = d + enc.lambda * (enc.log.bit_count() - start_bits);
             if best.as_ref().is_none_or(|b| j < b.0) {
                 let after = enc.log.checkpoint_since(&start.log);
-                let snapshot = enc.snapshot(x0, y0, size, true, after);
+                // A deferred coding is reconstructed if chosen.
+                let snapshot = enc.snapshot_with((x0, y0, size), true, deferred.is_none(), after);
                 if let Some(old) = best.replace((j, d, kind, mode, residual, snapshot, deferred)) {
                     enc.recycle(old.5);
                 }
@@ -4275,7 +4317,7 @@ impl<'a> Encoder<'a> {
             // after the last of them.
             let chroma = if self.chroma && self.csx != 1 {
                 let (xc, yc) = self.chroma_pos(x0, y0);
-                self.chroma_blocks(xc, yc, log2_half, chroma_syntaxes[0].1)
+                self.unit_chroma_blocks(xc, yc, log2_half, chroma_syntaxes[0].1)
             } else {
                 None
             };
@@ -4447,7 +4489,7 @@ impl<'a> Encoder<'a> {
         }
         let chroma = if self.chroma && self.csx == 2 && log2_size == 3 {
             let (xc, yc) = self.chroma_pos(x0, y0);
-            self.chroma_blocks(xc, yc, 2, chroma)
+            self.unit_chroma_blocks(xc, yc, 2, chroma)
         } else {
             None
         };
@@ -4602,10 +4644,8 @@ impl<'a> Encoder<'a> {
         let positions = scan_positions(log2_size, scan);
 
         // Last significant coefficient, in scan order.
-        let last_index = positions
-            .iter()
-            .rposition(|&(i, _, _)| coeffs[usize::from(i)] != 0)
-            .expect("the block has a non-zero level");
+        let last_index =
+            last_level(coeffs, log2_size, scan).expect("the block has a non-zero level");
         let (last_sb, last_pos) = (last_index >> 4, last_index & 15);
         let (_, x, y) = positions[last_index];
         let mut last = [u32::from(x), u32::from(y)];
@@ -4681,13 +4721,12 @@ impl<'a> Encoder<'a> {
                     let v = sb_levels[n];
                     let nz = v != 0;
                     self.bin(ctx::SIG_COEFF_FLAG + usize::from(sig_ctxs[n]), nz);
-                    if nz {
-                        infer_sb_dc = false;
-                        sig[n_sig] = v;
-                        sig_abs[n_sig] = v.abs();
-                        sig_pos[n_sig] = n as u8;
-                        n_sig += 1;
-                    }
+                    // Without a branch, which no one can predict.
+                    infer_sb_dc &= !nz;
+                    sig[n_sig] = v;
+                    sig_abs[n_sig] = v.abs();
+                    sig_pos[n_sig] = n as u8;
+                    n_sig += usize::from(nz);
                 }
                 // Position 0 (DC of the sub-block): inferred significant if all other levels were 0.
                 let v0 = sb_levels[0];
