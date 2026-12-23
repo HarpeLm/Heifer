@@ -268,13 +268,25 @@ fn broken_real_files_return_errors() {
     for name in [
         "heif_corrupted__corrupted.heic",
         "heif_corrupted__empty.heic",
-        "heif_truncated__truncated.heic",
     ] {
         let Some(bytes) = load_real(name) else {
             continue;
         };
         assert!(heifer::decode(&bytes).is_err(), "{name}");
     }
+}
+
+#[test]
+fn a_truncated_real_file_keeps_its_complete_image() {
+    let Some(bytes) = load_real("heif_truncated__truncated.heic") else {
+        return;
+    };
+    // The primary image ends at byte 1648; the second one lacks its last byte.
+    let image = heifer::decode(&bytes).unwrap();
+    assert_eq!((image.width, image.height), (16, 16));
+    assert_eq!(heifer::decode(&bytes[..1648]).unwrap(), image);
+    assert!(heifer::decode(&bytes[..1647]).is_err());
+    assert!(heifer::decode_all(&bytes).is_err());
 }
 
 #[test]
