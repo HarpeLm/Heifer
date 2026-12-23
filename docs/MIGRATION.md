@@ -316,7 +316,7 @@ let bytes = ctx.write_to_bytes()?;
 ```rust
 // after — heifer, from 8-bit RGB(A) slices
 let bytes = heifer::encode_rgb8(w, h, &rgb, &heifer::EncodeOptions::default())?;
-// or: heifer::encode_rgba8(w, h, &rgba, &options)?
+// or: heifer::encode_rgba8(w, h, &rgba, &options)?, and encode_bgr8, encode_bgra8, encode_gray8
 
 // or from a decoded / built `heifer::Image` (keeps 10-bit when bit_depth > 8)
 let bytes = heifer::encode(&image, &heifer::EncodeOptions::new().with_quality(80))?;
@@ -463,7 +463,7 @@ match heifer::decode(&bytes) {
 | `handle.metadata_block_ids(...)` / `handle.metadata(id)` | `heifer::read_metadata(&bytes)` → `.exif` / `.xmp` / `.icc_profile` / `.iptc` |
 | `handle.color_profile_raw()` / `handle.color_profile_nclx()` | `read_metadata()?.icc_profile` / `HeifFile::item_properties` (`ColorInfo::Nclx`) |
 | `image.scale(w, h, None)` | `decode_preview_rgba8` / `decode_reader_preview_rgba8` (bounded memory, or resize with `image`) |
-| `HeifContext::new()` + `encode_image(...)` | `heifer::encode*(&image, &EncodeOptions)`, `encode_rgb8`, `encode_rgba8` |
+| `HeifContext::new()` + `encode_image(...)` | `heifer::encode*(&image, &EncodeOptions)`, `encode_rgb8`, `encode_rgba8`, `encode_bgr8`, `encode_bgra8`, `encode_gray8` |
 | `RgbChroma::C444` / `EncoderQuality::Lossless` | `EncodeFormat::Ycbcr444` / `EncodeFormat::Lossless` with `EncodeOptions::with_format` |
 | `EncodingOptions` / `EncoderQuality` | `EncodeOptions::new().with_quality(q).with_max_threads(n)` |
 | `DecodingOptions::set_max_decoding_threads` | `Options::new().with_max_threads(n).with_max_pixels(p)` |
