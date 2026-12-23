@@ -159,7 +159,7 @@ pub(super) fn threads(frame: &CodedFrame<'_>, threads: usize) -> usize {
     if !fh.is_intra() || tiles != fh.tile_info.rows as usize * fh.tile_info.cols as usize {
         return 1;
     }
-    let area = fh.frame_width as usize * fh.frame_height as usize;
+    let area = (fh.frame_width as usize).saturating_mul(fh.frame_height as usize);
     // With intra block copy, there is little to paint, and no filter.
     threads.min(if fh.allow_intrabc {
         tiles
