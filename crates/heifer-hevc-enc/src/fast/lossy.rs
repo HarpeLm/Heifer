@@ -30,8 +30,9 @@ mod search;
 const FRACTION: u32 = 6;
 
 /// Pictures with at most so many tree blocks that are not flat are one substream: starting one per
-/// row, which lets readers use threads, takes up to a tenth of a small file.
-const SMALL: usize = 256;
+/// row, which lets readers use threads, takes up to a tenth of a small file. Fuzzed pictures have
+/// nine at most.
+const SMALL: usize = if cfg!(fuzzing) { 2 } else { 256 };
 
 /// `Medium` raises that limit with the quantization step from this QP on: the rows of coarser
 /// pictures have fewer bits.
