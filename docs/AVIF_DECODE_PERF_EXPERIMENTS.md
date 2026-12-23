@@ -143,7 +143,7 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 
 ### Où dav1d reste devant
 
-- **Vidéo à plusieurs threads** : dav1d décode plusieurs images à la fois. `Decoder::decode_native` rend chaque image avant de recevoir la suivante ; l'analyse syntaxique d'une image à une tuile reste donc sur un seul thread (environ 62 % du temps à 10 threads). Il faudrait une API qui reçoit les images d'avance.
+- **Vidéo à plusieurs threads** : dav1d décode plusieurs images à la fois. `Decoder::decode_native` rend chaque image avant de recevoir la suivante ; l'analyse syntaxique d'une image à une tuile reste donc sur un seul thread (environ 62 % du temps à 10 threads). Il faudrait une API qui reçoit les images d'avance. (Ajoutée depuis : voir « images décodées d'avance » plus bas.)
 - **Création des threads** : quatre groupes par image, 12 à 24 % du temps du thread principal à 10 threads. Un groupe permanent demande de partager les tampons autrement que par emprunt.
 - **Vidéo à 1 thread** : heifer exécute 1,6 à 2 fois plus d'instructions que l'assembleur de dav1d, réparties sur toutes les étapes. Les instructions i8mm n'y sont presque pour rien : sans elles (`--cpumask neon`), dav1d ne perd que 0 à 1,7 %. Ni les instructions explicites ni l'assembleur ne sont permis ici ([`PROJECT.md`](PROJECT.md)).
 - **Non mesuré** : la vitesse sur x86-64, avant comme après cette campagne, où dav1d a du code AVX2 et AVX-512.
@@ -218,3 +218,58 @@ Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à da
 - **Restauration** : 6 à 14 % derrière dav1d à 1 thread. L'écart est réparti entre la restauration, la prédiction intra et les petites transformées ; aucune étape ne domine.
 - **Images de synthèse** : 9 à 13 % derrière, pour 0,7 million de cycles, surtout dans la lecture des palettes, symbole par symbole.
 - **Non essayé** : transposer en 16 bits par mots de 64 bits dans le déblocage. Un essai isolé promet `-0,8 %` sur les photos de 10 bits, pour une quarantaine de lignes.
+
+## Suite de décembre 2026 : images décodées d'avance (branche `perf/av1-video`)
+
+Base `842bd05`, même machine et même dav1d. Chaque étape est identique au bit près à dav1d sur 72 flux à 1, 4 et 10 threads.
+
+`Decoder::decode_ahead` reçoit plusieurs images d'un flux et en décode jusqu'à 8 à la fois. Le travail est découpé en petites tâches (lire, peindre, filtrer une ligne de superblocs), prises par n'importe quel thread dès que leurs références sont prêtes : aucun thread n'en attend un autre tant qu'il reste une tâche. Les fichiers `.avis` l'utilisent par lots de 1, 2, 4, 8 puis 16 images.
+
+### Résultat
+
+Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à dav1d (moins de 1 : heifer devant) : en cycles à 1 thread, en temps médian à 4 et 10 threads. Contrairement aux tableaux précédents (`lto = "fat"`, `codegen-units = 1`), heifer est compilé avec le profil `release` par défaut de Cargo, celui de la plupart des programmes qui l'utilisent.
+
+| Flux | Base | Maintenant | dav1d | `h/d` 1T | `h/d` 4T | `h/d` 10T |
+|---|---:|---:|---:|---:|---:|---:|
+| Vidéo 720p (aom) | 405,1 | 373,1 | 263,1 | 1,54 → 1,42 | 1,38 → 0,91 | 2,01 → 0,99 |
+| Vidéo 720p 10 bits | 441,6 | 427,5 | 348,2 | 1,27 → 1,23 | 1,12 → 0,80 | 1,71 → 0,88 |
+| Vidéo 720p, haute qualité | 612,2 | 587,9 | 462,7 | 1,32 → 1,27 | 1,79 → 0,91 | 2,40 → 1,02 |
+| Vidéo 720p (SVT-AV1) | 327,9 | 306,3 | 215,0 | 1,52 → 1,42 | 1,51 → 1,02 | 1,83 → 1,05 |
+| Vidéo 720p 10 bits avec grain (SVT-AV1) | 446,4 | 437,3 | 337,0 | 1,32 → 1,30 | 1,40 → 1,01 | 1,92 → 1,07 |
+| Vidéo 720p, mouvement | 148,7 | 142,0 | 100,0 | 1,49 → 1,42 | 2,04 → 1,10 | 2,38 → 1,23 |
+| Vidéo 720p, mouvement, 4 tuiles | 147,7 | 141,1 | 100,9 | 1,46 → 1,40 | 2,20 → 1,45 | 2,46 → 1,55 |
+| Vidéo 256×144 | 41,6 | 39,5 | 30,9 | 1,35 → 1,28 | 1,78 → 0,92 | 1,76 → 0,96 |
+| **Moyenne géométrique** | | **-5 %** | | **1,41 → 1,34** | **1,61 → 1,00** | **2,04 → 1,08** |
+
+- **Fichiers `.avis` (40 images 720p, conversion RGBA comprise)** : `-2` à `-13 %` sur 1 thread, `-15` à `-21 %` sur 4, `-27` à `-29 %` sur 10. La première image sort aussi vite qu'avant. Avec deux groupes d'images, chacun reçoit la moitié des threads : `142 ms` → `81 ms` et `118 ms` → `77 ms` sur 10 threads.
+- **Image par image (`decode_native`)** : les vidéos prennent 4 à 5 % de temps en moins sur 4 et 10 threads.
+- **Photos, 1 thread** : de `-0,4` à `+0,5 %` de cycles sur sept photos, `+1 %` sur deux photos de 10 bits. À 4 et 10 threads, même vitesse à 2 % près.
+- **Mémoire (pic, vidéo 720p)** : le décodeur seul prend 25 Mo sur 1 thread comme avant, `38` → `62 Mo` sur 4, `51` → `85 Mo` sur 10, pour les images décodées à la fois. Un fichier `.avis`, dont les images attendent aussi d'être rendues, prend 90 à 130 Mo de plus sur 4 ou 10 threads. Des lots de 8 images au lieu de 16 coûtent 4 % de vitesse et économisent 30 Mo.
+- **Non mesuré** : WebAssembly et x86-64 pour cette étape.
+
+### Ce qui a compté
+
+1. Plusieurs images à la fois, sans attente bloquante entre les threads.
+2. Images gardées par bandes de superblocs : une image peut lire les lignes finies d'une autre qui est encore en cours.
+3. Filtres de mouvement à 8 coefficients : passer les coefficients en tranche de longueur variable. Avec une longueur constante, LLVM vectorise chaque échantillon à part au lieu d'en calculer 16 côte à côte ; sans la borne de 8 coefficients, le profil par défaut déroule la boucle et perd tout le gain.
+4. Niveaux du filtre de déblocage calculés une fois par bloc, et aucun bord cherché à l'intérieur des grands blocs sans résidu.
+5. Déformations calculées sur des octets signés, bords des références remplis par écritures de 16 échantillons.
+
+### Ce qui n'a rien donné (annulé)
+
+| Essai | Effet |
+|---|---|
+| Réserve de tampons d'images | aucun défaut de page en régime établi : rien à gagner |
+| Coefficients séparés par signe (`umlal`) | pas mieux que des blocs plus larges |
+| Boucle de recentrage déroulée | plus lent |
+| Palettes : contexte choisi sans branchement, état des symboles en local, lecture à 3 valeurs déroulée | de `-0,5` à `+3 %` |
+| Filtre vertical avec des coefficients en tranche | aucun gain par défaut, `+7 %` avec `lto = "fat"` |
+| Autres découpages du noyau de déformation | gain en essai isolé, aucun dans le décodeur |
+
+### Où dav1d reste devant
+
+- **1 thread** : l'écart est réparti entre les déformations, la lecture des vecteurs candidats, le déblocage et les moyennes de deux prédictions.
+- **10 threads** : la lecture des symboles d'une image à une tuile reste en série. Sur le clip SVT-AV1, les deux premières images portent 245 des 295 Ko. L'écart le plus grand est celui du clip à 4 tuiles.
+- **`.avis`** : la conversion en RGBA se fait sur le thread qui appelle, soit la moitié de son temps à 10 threads. `decode_sequence_reader`, qui lit un fichier au fur et à mesure, décode encore image par image.
+
+**Leçon de mesure** : comparer aussi avec le profil par défaut de Cargo. Une étape gagnait 9 % avec `lto = "fat"` et perdait 4 % par défaut.
