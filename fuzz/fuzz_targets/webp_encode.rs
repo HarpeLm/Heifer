@@ -78,10 +78,12 @@ fuzz_target!(|data: &[u8]| {
 
     // Any shape up to 256 pixels wide or high, in a bounded area. The slower presets search the
     // alpha plane of a lossy picture once for each filter: 4096 pixels of noise took over 2 s.
+    // They encode lossless pictures and animations many times: 2048 pixels took over 10 s.
     let area = match (animated, flags & 2 != 0) {
         (false, false) => 1 << 12,
-        (false, true) | (true, false) => 1 << 11,
-        (true, true) => 1 << 9,
+        (true, false) => 1 << 11,
+        (false, true) if !lossless => 1 << 11,
+        (_, true) => 1 << 9,
     };
     let w = usize::from(*w) + 1;
     let h = usize::from(*h) % (area / w) + 1;
