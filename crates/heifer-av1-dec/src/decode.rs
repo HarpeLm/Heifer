@@ -4,6 +4,7 @@
 //! (`filter`).
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
@@ -19,6 +20,7 @@ use crate::symbol::{Cdf4, SymbolDecoder};
 use crate::tile::{CodedFrame, Tile};
 use crate::transform::{self, DCT_DCT, IDTX};
 
+mod ahead;
 #[doc(hidden)]
 pub mod filter;
 mod inter;
@@ -153,11 +155,9 @@ pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
 /// Decodes a single frame into native-width sample planes (`u8` for 8-bit, `u16` for 10/12-bit).
 pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Error> {
     if frame.header.is_intra() && frame.header.show_existing_frame.is_none() {
-        return Ok(with_grain(
-            decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS)?.picture,
-            frame,
-            1,
-        ));
+        let out = RefFrame::new(frame, WHOLE);
+        let picture = decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS, &out)?;
+        return Ok(with_grain(picture, frame, 1));
     }
     Decoder::new()
         .decode_native(frame)?
@@ -214,9 +214,7 @@ fn with_grain(mut picture: NativePicture, frame: &CodedFrame<'_>, threads: usize
 /// Decodes the frames of a stream in order, keeping the eight reference slots (§7.20).
 #[derive(Default)]
 pub struct Decoder {
-    slots: [Option<Arc<RefFrame>>; 8],
-    /// Sequence header of the last decoded frame: the slots were filled under it.
-    sequence: Option<SequenceHeader>,
+    references: References,
     /// Threads the tiles and loop filters run on; 0 like 1.
     threads: usize,
     /// Largest frame accepted, in pixels; 0 means [`DEFAULT_MAX_PIXELS`].
@@ -259,7 +257,55 @@ impl Decoder {
         &mut self,
         frame: &CodedFrame<'_>,
     ) -> Result<Option<NativePicture>, Error> {
+        self.references.enter(frame);
         let fh = &frame.header;
+        let mut own = None;
+        let current = match fh.show_existing_frame {
+            Some(idx) => self.references.existing(idx)?,
+            None => {
+                let current = Arc::new(RefFrame::new(frame, WHOLE));
+                let slots = &self.references.slots;
+                let threads = self.threads.max(1);
+                let picture = decode_coded(frame, slots, threads, self.max_pixels(), &current)?;
+                if fh.refresh_frame_flags == 0 {
+                    own = Some(picture);
+                } else {
+                    let _ = current.bands[0].set(picture.planes);
+                }
+                current
+            }
+        };
+        self.references.refresh(frame, &current);
+        if !fh.show_frame {
+            return Ok(None);
+        }
+        let picture = match own {
+            Some(picture) => picture,
+            None => RefFrame::picture(current).ok_or(MISSING)?,
+        };
+        Ok(Some(with_grain(picture, frame, self.threads)))
+    }
+
+    fn max_pixels(&self) -> u64 {
+        if self.max_pixels == 0 {
+            DEFAULT_MAX_PIXELS
+        } else {
+            self.max_pixels
+        }
+    }
+}
+
+/// What the frames decoded so far leave to the next one.
+#[derive(Default, Clone)]
+struct References {
+    slots: [Option<Arc<RefFrame>>; 8],
+    /// Sequence header of the last decoded frame: the slots were filled under it.
+    sequence: Option<SequenceHeader>,
+}
+
+impl References {
+    /// Empties the slots that `frame`, about to be decoded, cannot refer to.
+    fn enter(&mut self, frame: &CodedFrame<'_>) {
         // A new sequence header starts a new coded video sequence (§7.5): earlier pictures may
         // have another plane count or subsampling, and predicting from them read out of bounds.
         if self.sequence.as_ref() != Some(&frame.sequence) {
@@ -269,43 +315,52 @@ impl Decoder {
         // Drop slots invalidated by a shown key frame reset, `mark_ref_frames()`, or
         // `ref_order_hint[]` mismatch in `error_resilient_mode` before looking up references.
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if fh.invalidated_slots >> i & 1 == 1 {
+            if frame.header.invalidated_slots >> i & 1 == 1 {
                 *slot = None;
             }
         }
-        let current = match fh.show_existing_frame {
-            Some(idx) => self.slots[usize::from(idx)]
-                .clone()
-                .ok_or(Error::Invalid("shows an empty reference slot"))?,
-            None => Arc::new(decode_coded(
-                frame,
-                &self.slots,
-                self.threads.max(1),
-                if self.max_pixels == 0 {
-                    DEFAULT_MAX_PIXELS
-                } else {
-                    self.max_pixels
-                },
-            )?),
-        };
+    }
+
+    /// The frame that `show_existing_frame` shows.
+    fn existing(&self, idx: u8) -> Result<Arc<RefFrame>, Error> {
+        self.slots[usize::from(idx)]
+            .clone()
+            .ok_or(Error::Invalid("shows an empty reference slot"))
+    }
+
+    /// The reference frame update process (§7.20), `current` being what `frame` decodes to.
+    fn refresh(&mut self, frame: &CodedFrame<'_>, current: &Arc<RefFrame>) {
         let still = frame.sequence.reduced_still_picture_header;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             // With this header, no frame refers to another.
-            if !still && fh.refresh_frame_flags >> i & 1 == 1 {
+            if !still && frame.header.refresh_frame_flags >> i & 1 == 1 {
                 *slot = Some(current.clone());
             }
         }
-        Ok(fh.show_frame.then(|| match Arc::try_unwrap(current) {
-            Ok(frame_state) => with_grain(frame_state.picture, frame, self.threads),
-            Err(shared) => with_grain(shared.picture.clone(), frame, self.threads),
-        }))
     }
 }
 
-/// What a decoded frame leaves in a reference slot.
+/// Never reported: what a frame needs of others is there before it is decoded.
+const MISSING: Error = Error::Invalid("reference to a frame not decoded");
+
+/// What a decoded frame leaves in a reference slot: its headers at once, then the rest as it is
+/// decoded.
 struct RefFrame {
-    /// `LrFrame`.
-    picture: NativePicture,
+    /// `LrFrame`, in bands of 2 to the power of `band_log2` rows of luma.
+    bands: Vec<OnceLock<SamplePlanes>>,
+    band_log2: u32,
+    /// Samples per row of luma. All the bands but the first start with a row that is not theirs.
+    stride: usize,
+    /// Those bands together, once a frame of another size needs them.
+    whole: OnceLock<Option<SamplePlanes>>,
+    bit_depth: u8,
+    subsampling: (bool, bool),
+    /// What reading the symbols of the frame gives, which reading those of others needs.
+    symbols: OnceLock<Symbols>,
+    /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read, with half of
+    /// `mi_cols` entries per row. The reference frame is 0 where no motion vector is kept. Each of
+    /// these is for 64 rows of samples, and is only there in the frames that may be projected.
+    saved_mvs: Vec<OnceLock<SavedMvs>>,
     /// `RefUpscaledWidth`, `RefFrameHeight`, `RefMiRows` and `RefMiCols`.
     upscaled_width: u32,
     frame_height: u32,
@@ -315,35 +370,169 @@ struct RefFrame {
     intra: bool,
     /// `SavedOrderHints`.
     order_hints: [u32; 8],
-    /// The CDFs at the end of the frame (`save_cdfs()`).
-    cdfs: Box<Cdfs>,
-    /// `SavedMvs` and `SavedRefFrames` of the odd rows and columns, the only ones read: `mi_cols
-    /// >> 1` entries per row. The reference frame is 0 where no motion vector is kept.
-    saved_mvs: Vec<([i16; 2], u8)>,
-    /// `SavedSegmentIds`.
-    segment_ids: Vec<u8>,
 }
 
-/// Decodes a frame (not a shown existing one), given the reference slots.
+type SavedMvs = Vec<([i16; 2], u8)>;
+
+struct Symbols {
+    /// The CDFs at the end of the frame (`save_cdfs()`).
+    cdfs: Box<Cdfs>,
+    /// `SavedSegmentIds`: empty when they are all 0.
+    segment_ids: Arc<Vec<u8>>,
+}
+
+/// The `band_log2` of a frame in one band.
+const WHOLE: u32 = 31;
+
+impl RefFrame {
+    fn new(frame: &CodedFrame<'_>, band_log2: u32) -> Self {
+        let fh = &frame.header;
+        let mut order_hints = fh.order_hints;
+        order_hints[0] = fh.order_hint;
+        Self {
+            bands: (0..fh.frame_height.div_ceil(1 << band_log2))
+                .map(|_| OnceLock::new())
+                .collect(),
+            band_log2,
+            stride: if band_log2 == WHOLE {
+                fh.upscaled_width as usize
+            } else {
+                fh.upscaled_width.next_multiple_of(128) as usize
+            },
+            whole: OnceLock::new(),
+            bit_depth: frame.sequence.color.bit_depth,
+            subsampling: (
+                frame.sequence.color.subsampling_x,
+                frame.sequence.color.subsampling_y,
+            ),
+            symbols: OnceLock::new(),
+            saved_mvs: (0..fh.mi_rows.div_ceil(16))
+                .map(|_| OnceLock::new())
+                .collect(),
+            upscaled_width: fh.upscaled_width,
+            frame_height: fh.frame_height,
+            mi_rows: fh.mi_rows as usize,
+            mi_cols: fh.mi_cols as usize,
+            intra: fh.is_intra(),
+            order_hints,
+        }
+    }
+
+    /// The samples of the whole frame, if all are there.
+    fn whole(&self) -> Option<&SamplePlanes> {
+        if self.band_log2 == WHOLE {
+            return self.bands.first()?.get();
+        }
+        self.whole.get_or_init(|| self.join()).as_ref()
+    }
+
+    /// The width and the stride of a plane, then its height and how many of its rows a band has.
+    fn plane_size(&self, plane: usize) -> [usize; 4] {
+        let (sx, sy) = match plane {
+            0 => (0, 0),
+            _ => (self.subsampling.0.into(), self.subsampling.1.into()),
+        };
+        let rows = (1 << self.band_log2) >> sy;
+        let (w, h) = (self.upscaled_width as usize, self.frame_height as usize);
+        [
+            (w + sx) >> sx,
+            (self.stride + sx) >> sx,
+            (h + sy) >> sy,
+            rows,
+        ]
+    }
+
+    fn join(&self) -> Option<SamplePlanes> {
+        fn join<S: Sample>(frame: &RefFrame) -> Option<SamplePlanes> {
+            let bands = frame.bands.iter().map(|b| S::planes(b.get()?));
+            let bands: Vec<_> = bands.collect::<Option<_>>()?;
+            let planes = (0..bands.first()?.len()).map(|plane| {
+                let [w, stride, h, rows] = frame.plane_size(plane);
+                let mut out = Vec::with_capacity(w * h);
+                for (i, band) in bands.iter().enumerate() {
+                    let band = band[plane].chunks(stride).skip(usize::from(i > 0));
+                    for row in band.take(rows.min(h - i * rows)) {
+                        out.extend_from_slice(&row[..w]);
+                    }
+                }
+                out
+            });
+            Some(S::into_sample_planes(planes.collect()))
+        }
+        match self.bands.first()?.get()? {
+            SamplePlanes::U8(_) => join::<u8>(self),
+            SamplePlanes::U16(_) => join::<u16>(self),
+        }
+    }
+
+    /// Gives the samples of the frame to those that wait for them.
+    fn publish(&self, picture: &NativePicture) {
+        fn cut<S: Sample>(frame: &RefFrame, planes: &[Vec<S>], band: usize) -> SamplePlanes {
+            let planes = planes.iter().enumerate().map(|(plane, samples)| {
+                let [w, stride, h, rows] = frame.plane_size(plane);
+                let first = band * rows;
+                let mut out = vec![S::ZERO; if band > 0 { stride } else { 0 }];
+                for row in samples[first * w..h.min(first + rows) * w].chunks(w) {
+                    out.extend_from_slice(row);
+                    out.resize(out.len() + stride - w, S::ZERO);
+                }
+                out
+            });
+            S::into_sample_planes(planes.collect())
+        }
+        for (i, band) in self.bands.iter().enumerate() {
+            let _ = band.set(match &picture.planes {
+                SamplePlanes::U8(planes) => cut(self, planes, i),
+                SamplePlanes::U16(planes) => cut(self, planes, i),
+            });
+        }
+    }
+
+    /// The picture of `frame`, all decoded.
+    fn picture(mut frame: Arc<Self>) -> Option<NativePicture> {
+        let alone = Arc::get_mut(&mut frame).and_then(|frame| match &mut frame.bands[..] {
+            [band, ..] if frame.band_log2 == WHOLE => band.take(),
+            _ => None,
+        });
+        let planes = match alone {
+            Some(planes) => planes,
+            None if frame.band_log2 == WHOLE => frame.bands.first()?.get()?.clone(),
+            None => frame.join()?,
+        };
+        Some(NativePicture {
+            width: frame.upscaled_width,
+            height: frame.frame_height,
+            bit_depth: frame.bit_depth,
+            subsampling_x: frame.subsampling.0,
+            subsampling_y: frame.subsampling.1,
+            planes,
+        })
+    }
+}
+
+/// Decodes a frame (not a shown existing one), given the reference slots: its picture and, in
+/// `out`, its symbols.
 fn decode_coded(
     frame: &CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
     threads: usize,
     max_pixels: u64,
-) -> Result<RefFrame, Error> {
+    out: &RefFrame,
+) -> Result<NativePicture, Error> {
     if frame.sequence.color.bit_depth == 8 {
-        decode_coded_typed::<u8>(frame, slots, threads, max_pixels)
+        decode_coded_typed::<u8>(frame, slots, threads, max_pixels, out)
     } else {
-        decode_coded_typed::<u16>(frame, slots, threads, max_pixels)
+        decode_coded_typed::<u16>(frame, slots, threads, max_pixels, out)
     }
 }
 
-fn decode_coded_typed<S: Sample>(
-    frame: &CodedFrame<'_>,
+/// The state of a frame before its tiles, given the reference slots: they have the symbols it needs.
+fn begin<'h, S: Sample>(
+    frame: &'h CodedFrame<'_>,
     slots: &[Option<Arc<RefFrame>>; 8],
-    threads: usize,
     max_pixels: u64,
-) -> Result<RefFrame, Error> {
+    alloc_planes: bool,
+) -> Result<Box<FrameState<'h, S>>, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
         return Err(Error::Unsupported("frame larger than the pixel limit"));
@@ -351,12 +540,9 @@ fn decode_coded_typed<S: Sample>(
     let cdfs = match fh.primary_ref_frame {
         Some(p) => {
             // load_cdfs()
-            let slot = &slots[usize::from(fh.ref_frame_idx[usize::from(p)])];
-            let mut cdfs = slot
-                .as_ref()
-                .ok_or(Error::Invalid("reference to an empty slot"))?
-                .cdfs
-                .clone();
+            let slot = slots[usize::from(fh.ref_frame_idx[usize::from(p)])].as_ref();
+            let slot = slot.ok_or(Error::Invalid("reference to an empty slot"))?;
+            let mut cdfs = slot.symbols.get().ok_or(MISSING)?.cdfs.clone();
             cdfs.clear_counters();
             cdfs
         }
@@ -367,6 +553,42 @@ fn decode_coded_typed<S: Sample>(
             _ => 3,
         }),
     };
+    let mut f = Box::new(FrameState::<S>::with_planes(seq, fh, cdfs, alloc_planes));
+    if !fh.is_intra() {
+        for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
+            let slot = slots[usize::from(idx)].clone();
+            f.refs[i + 1] = Some(slot.ok_or(Error::Invalid("reference to an empty slot"))?);
+        }
+    }
+    if let Some(p) = fh.primary_ref_frame {
+        // load_previous_segment_ids()
+        let prev = f.refs[usize::from(p) + 1].clone();
+        if let Some(prev) = prev
+            .filter(|r| fh.segmentation.enabled && r.mi_rows == f.mi_rows && r.mi_cols == f.mi_cols)
+        {
+            f.prev_segment_ids = prev.symbols.get().ok_or(MISSING)?.segment_ids.clone();
+        }
+    }
+    if fh.use_ref_frame_mvs {
+        f.motion_field = Arc::new(f.motion_field_estimation());
+    }
+    Ok(f)
+}
+
+/// Whether the frame keeps the CDFs of tile `num`: the exit process for the symbol decoder keeps
+/// those of one.
+fn keeps_cdfs(fh: &FrameHeader, num: usize) -> bool {
+    num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf
+}
+
+fn decode_coded_typed<S: Sample>(
+    frame: &CodedFrame<'_>,
+    slots: &[Option<Arc<RefFrame>>; 8],
+    threads: usize,
+    max_pixels: u64,
+    out: &RefFrame,
+) -> Result<NativePicture, Error> {
+    let fh = &frame.header;
     let multi_tile_par = threads > 1 && frame.tiles.len() > 1;
     let ti = &fh.tile_info;
     let tile_rows = ti.rows as usize;
@@ -383,30 +605,9 @@ fn decode_coded_typed<S: Sample>(
     } else {
         threads
     };
-    let mut f = FrameState::<S>::with_planes(seq, fh, cdfs, !multi_tile_par || pipelined);
-    if !fh.is_intra() {
-        for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
-            let slot = slots[usize::from(idx)].clone();
-            f.refs[i + 1] = Some(slot.ok_or(Error::Invalid("reference to an empty slot"))?);
-        }
-    }
-    if let Some(p) = fh.primary_ref_frame {
-        // load_previous_segment_ids()
-        let prev = f.refs[usize::from(p) + 1].clone();
-        if let Some(prev) = prev
-            .filter(|r| fh.segmentation.enabled && r.mi_rows == f.mi_rows && r.mi_cols == f.mi_cols)
-        {
-            f.prev_segment_ids = Arc::new(prev.segment_ids.clone());
-        }
-    }
-    if fh.use_ref_frame_mvs {
-        f.motion_field_estimation();
-    }
+    let mut f = begin::<S>(frame, slots, max_pixels, !multi_tile_par || pipelined)?;
     let mut saved = None;
-    let keep = |num: usize| {
-        // The exit process for the symbol decoder keeps one tile's CDFs.
-        num == fh.tile_info.context_update_tile_id as usize && !fh.disable_frame_end_update_cdf
-    };
+    let keep = |num: usize| keeps_cdfs(fh, num);
     // The threads that have no tile to decode help those that do.
     let spare = AtomicUsize::new(threads.saturating_sub(if multi_tile_par {
         frame.tiles.len()
@@ -415,10 +616,8 @@ fn decode_coded_typed<S: Sample>(
     }));
     if pipelined {
         saved = decode_multi_tile_pipelined(&mut f, frame, threads, &spare, keep)?;
-        if let Some(cdfs) = saved {
-            f.cdfs = cdfs; // frame_end_update_cdf()
-        }
-        return Ok(f.into_ref_frame());
+        f.save_symbols(out, saved);
+        return Ok(f.picture());
     }
     if multi_tile_par {
         let mut results: Vec<_> = frame.tiles.iter().map(|_| None).collect();
@@ -468,17 +667,15 @@ fn decode_coded_typed<S: Sample>(
         let mut paint = Painter::new(f.bit_depth, (f.sub_x, f.sub_y));
         for (num, tile) in frame.tiles.iter().enumerate() {
             let cdfs;
-            (cdfs, paint) = TileDecoder::new(&mut f, tile, paint)?.decode(&spare)?;
+            (f, cdfs, paint) = TileDecoder::new(f, tile, paint)?.decode(&spare)?;
             if keep(num) {
                 saved = Some(cdfs);
             }
         }
     }
-    if let Some(cdfs) = saved {
-        f.cdfs = cdfs; // frame_end_update_cdf()
-    }
+    f.save_symbols(out, saved);
     f.apply_filters(threads);
-    Ok(f.into_ref_frame())
+    Ok(f.picture())
 }
 
 /// Single-scope tile-row-pipelined decode, plane merge, deblocking, horizontal seams, and CDEF.
@@ -1056,14 +1253,12 @@ struct FrameState<'h, S: Sample = u16> {
     refs: [Option<Arc<RefFrame>>; 8],
     /// `PrevSegmentIds`: empty when they are all 0.
     prev_segment_ids: Arc<Vec<u8>>,
-    /// The motion vectors that `MotionFieldMvs` are projections of, and the distance between the
-    /// frames of each: 0 where there is none. `mi_cols >> 1` entries per row.
-    motion_field: Arc<Vec<([i16; 2], u8)>>,
+    motion_field: Arc<MotionField>,
     tx_types: Vec<u8>,
     /// `cdef_idx` per 64×64 block.
     cdef_idx: Vec<i8>,
-    /// `DeltaLFs`.
-    delta_lfs: Vec<[i8; 4]>,
+    /// The [`filter::block_levels`] of the blocks: empty when the whole frame has the same.
+    lf_levels: Vec<[u8; 4]>,
     /// `LoopfilterTxSizes` per plane and 4×4 unit of that plane, `mi_stride` units per row.
     lf_sizes: [Vec<u8>; 3],
     /// Loop restoration units of each plane, row after row. Empty in the state of one tile
@@ -1075,6 +1270,37 @@ struct FrameState<'h, S: Sample = u16> {
     deblocked_inside: bool,
     /// Rows, columns and `deblocked_inside` of the tiles merged.
     tile_areas: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)>,
+}
+
+/// The motion field estimation process (§7.9), 64 rows of samples at a time: a projection stays in
+/// them.
+#[derive(Default)]
+struct MotionField {
+    /// In the order they are made: the last one wins.
+    projections: Vec<Projection>,
+    /// The motion vectors that `MotionFieldMvs` are projections of, and the distance between the
+    /// frames of each: 0 where there is none. `mi_cols >> 1` entries per row.
+    rows: Vec<OnceLock<SavedMvs>>,
+}
+
+impl MotionField {
+    /// Whether the motion vectors that the rows of units `rows` need are read.
+    fn ready(&self, rows: Range<usize>) -> bool {
+        let rows = rows.start / 16..rows.end.div_ceil(16);
+        self.projections.iter().all(|p| {
+            let saved = p.from.saved_mvs.iter().take(rows.end).skip(rows.start);
+            saved.into_iter().all(|row| row.get().is_some())
+        })
+    }
+}
+
+/// The projection process (§7.9.2) of the motion vectors of a reference frame.
+struct Projection {
+    from: Arc<RefFrame>,
+    ref_to_cur: i32,
+    dst_sign: i32,
+    /// Per `MfRefFrames`: the distance to its frame, 0 if it is not used.
+    ref_offsets: [u8; 8],
 }
 
 /// What a block leaves for others in each of its 4×4 units, where it may be an inter block.
@@ -1198,7 +1424,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         } else {
             units
         };
-        let delta_lf_units = if fh.delta_lf_present { units } else { 0 };
+        let level_units = if filter::same_levels(fh) { 0 } else { units };
         let mut f = Self {
             seq,
             fh,
@@ -1229,7 +1455,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             motion_field: Arc::default(),
             tx_types: vec![0; units],
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
-            delta_lfs: vec![[0; 4]; delta_lf_units],
+            lf_levels: vec![[0; 4]; level_units],
             lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
             lr_written: Vec::new(),
@@ -1271,7 +1497,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         } else {
             units
         };
-        let delta_lf_units = if filter_only || !fh.delta_lf_present {
+        let level_units = if filter_only || filter::same_levels(fh) {
             0
         } else {
             units
@@ -1292,9 +1518,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
             mi_col_end: area_cols.end,
             mi_stride,
             planes: Vec::new(),
-            y_modes: vec![0; meta_units],
+            y_modes: Vec::new(),
             uv_modes: Vec::new(),
-            mi_sizes: vec![0; meta_units],
+            mi_sizes: Vec::new(),
             skips: vec![false; units],
             segment_ids: vec![0; meta_units],
             tx_sizes: Vec::new(),
@@ -1306,7 +1532,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             motion_field: Arc::default(),
             tx_types: Vec::new(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
-            delta_lfs: vec![[0; 4]; delta_lf_units],
+            lf_levels: vec![[0; 4]; level_units],
             lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
             lr_units: Default::default(),
             lr_written: Vec::new(),
@@ -1374,6 +1600,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
         tile: &Tile<'h>,
         spare: &AtomicUsize,
     ) -> Result<(Self, Box<Cdfs>), Error> {
+        let t = Box::new(self.tile_state(tile, true));
+        let paint = Painter::new(t.bit_depth, (t.sub_x, t.sub_y));
+        let (t, cdfs, _) = TileDecoder::new(t, tile, paint)?.decode(spare)?;
+        Ok((*t, cdfs))
+    }
+
+    /// An empty state for a tile.
+    fn tile_state(&self, tile: &Tile<'h>, alloc_planes: bool) -> Self {
         let info = &self.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let at = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
@@ -1383,16 +1617,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
             self.cdfs.clone(),
             at(&info.mi_row_starts, row),
             at(&info.mi_col_starts, col),
-            true,
+            alloc_planes,
         );
         // Whole-frame unit tables in every tile multiplied memory by the tile count.
         t.lr_units = Default::default();
         t.refs.clone_from(&self.refs);
         t.prev_segment_ids = Arc::clone(&self.prev_segment_ids);
         t.motion_field = Arc::clone(&self.motion_field);
-        let paint = Painter::new(t.bit_depth, (t.sub_x, t.sub_y));
-        let (cdfs, _) = TileDecoder::new(&mut t, tile, paint)?.decode(spare)?;
-        Ok((t, cdfs))
+        t
     }
 
     /// Copies what a tile decoded into its own state (`decode_tile()`) into the frame state,
@@ -1410,12 +1642,12 @@ impl<'h, S: Sample> FrameState<'h, S> {
             )*};
         }
         // The other arrays only serve the blocks of the tile.
-        copy!(y_modes, mi_sizes, skips, segment_ids);
+        copy!(skips, segment_ids);
         if !self.fh.is_intra() || self.fh.allow_intrabc {
             copy!(units);
         }
-        if self.fh.delta_lf_present {
-            copy!(delta_lfs);
+        if !filter::same_levels(self.fh) {
+            copy!(lf_levels);
         }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
         for plane in 0..self.num_planes {
@@ -1498,21 +1730,27 @@ impl<'h, S: Sample> FrameState<'h, S> {
         (row16 - self.mi_row0 / 16) * (self.mi_stride / 16) + col16 - self.mi_col0 / 16
     }
 
-    /// The motion field motion vector storage process (§7.19) and the frame state that the
-    /// reference frame update process (§7.20) keeps.
-    fn into_ref_frame(mut self) -> RefFrame {
+    /// The motion field motion vector storage process (§7.19) of the units before `end`: those that
+    /// `out` does not have.
+    fn save_mvs(&self, out: &RefFrame, end: usize) {
         let fh = self.fh;
-        let saved = !self.seq.reduced_still_picture_header && fh.refresh_frame_flags != 0;
-        let units = self.y_modes.len();
-        let mut saved_mvs = Vec::new();
-        if saved && !fh.is_intra() {
-            let backward: [bool; 8] = std::array::from_fn(|r| {
-                r > 0 && relative_dist(self.seq, fh.order_hints[r], fh.order_hint) < 0
-            });
-            saved_mvs.reserve((self.mi_rows >> 1) * (self.mi_cols >> 1));
-            for row in (1..self.mi_rows).step_by(2) {
+        let still = self.seq.reduced_still_picture_header;
+        if still || fh.refresh_frame_flags == 0 || fh.is_intra() {
+            return;
+        }
+        let backward: [bool; 8] = std::array::from_fn(|r| {
+            r > 0 && relative_dist(self.seq, fh.order_hints[r], fh.order_hint) < 0
+        });
+        let rows = (0..self.mi_rows).step_by(16).zip(&out.saved_mvs);
+        for (start, saved) in rows.take(end.div_ceil(16)) {
+            if saved.get().is_some() {
+                continue;
+            }
+            let end = (start + 16).min(self.mi_rows);
+            let mut mvs = Vec::with_capacity(((end - start) >> 1) * (self.mi_cols >> 1));
+            for row in (start + 1..end).step_by(2) {
                 let units = row * self.mi_stride..row * self.mi_stride + self.mi_cols;
-                saved_mvs.extend(self.units[units].chunks_exact(2).map(|pair| {
+                mvs.extend(self.units[units].chunks_exact(2).map(|pair| {
                     // The second list first: it wins.
                     for list in [1, 0] {
                         let (r, mv) = (pair[1].refs[list], pair[1].mvs[list]);
@@ -1527,129 +1765,141 @@ impl<'h, S: Sample> FrameState<'h, S> {
                     ([0; 2], 0)
                 }));
             }
-        }
-        let seg = &fh.segmentation;
-        if saved && seg.enabled && !seg.update_map {
-            self.segment_ids = if self.prev_segment_ids.is_empty() {
-                vec![0; units]
-            } else {
-                Arc::unwrap_or_clone(std::mem::take(&mut self.prev_segment_ids))
-            };
-        }
-        let mut order_hints = fh.order_hints;
-        order_hints[0] = fh.order_hint;
-        let segment_ids = if saved {
-            std::mem::take(&mut self.segment_ids)
-        } else {
-            Vec::new()
-        };
-        let mi_rows = self.mi_rows;
-        let mi_cols = self.mi_cols;
-        let picture = self.picture();
-        let cdfs = self.cdfs;
-        RefFrame {
-            upscaled_width: fh.upscaled_width,
-            frame_height: fh.frame_height,
-            mi_rows,
-            mi_cols,
-            intra: fh.is_intra(),
-            order_hints,
-            cdfs,
-            saved_mvs,
-            segment_ids,
-            picture,
+            let _ = saved.set(mvs);
         }
     }
 
-    /// The motion field estimation process (§7.9).
-    fn motion_field_estimation(&mut self) {
-        let (w8, h8) = (self.mi_cols >> 1, self.mi_rows >> 1);
-        self.motion_field = Arc::new(vec![([0; 2], 0); w8 * h8]);
+    /// What else the reference frame update process (§7.20) keeps of the symbols. `cdfs` are those
+    /// of `frame_end_update_cdf()`.
+    fn save_symbols(&self, out: &RefFrame, cdfs: Option<Box<Cdfs>>) {
+        self.save_mvs(out, self.mi_rows);
+        let segment_ids = match &self.fh.segmentation {
+            seg if !seg.enabled => Arc::default(),
+            seg if !seg.update_map => Arc::clone(&self.prev_segment_ids),
+            _ => Arc::new(self.segment_ids.clone()),
+        };
+        let _ = out.symbols.set(Symbols {
+            cdfs: cdfs.unwrap_or_else(|| self.cdfs.clone()),
+            segment_ids,
+        });
+    }
+
+    /// The motion field estimation process (§7.9), but for the projections themselves.
+    fn motion_field_estimation(&self) -> MotionField {
         let hints = self.fh.order_hints;
         let dist = |a: u32| relative_dist(self.seq, a, self.fh.order_hint);
+        let mut projections = Vec::new();
+        let mut project = |src: usize, dst_sign: i32| {
+            let same_size = |r: &&Arc<RefFrame>| {
+                r.mi_rows == self.mi_rows && r.mi_cols == self.mi_cols && !r.intra
+            };
+            let Some(from) = self.refs[src].as_ref().filter(same_size) else {
+                return false;
+            };
+            let ref_to_cur = dist(hints[src]);
+            if ref_to_cur.abs() <= 31 {
+                projections.push(Projection {
+                    from: Arc::clone(from),
+                    ref_to_cur,
+                    dst_sign,
+                    ref_offsets: std::array::from_fn(|r| {
+                        let offset = relative_dist(self.seq, hints[src], from.order_hints[r]);
+                        if r > 0 && (1..32).contains(&offset) {
+                            offset as u8
+                        } else {
+                            0
+                        }
+                    }),
+                });
+            }
+            true
+        };
         let last_alt = self.refs[1].as_ref().map_or(0, |r| r.order_hints[7]);
         if last_alt != hints[4] {
-            self.project(1, -1);
+            project(1, -1);
         }
         let mut stamp = 1; // MFMV_STACK_SIZE - 2
         for src in [5, 6, 7] {
-            if dist(hints[src]) > 0 && (src < 7 || stamp >= 0) && self.project(src, 1) {
+            if dist(hints[src]) > 0 && (src < 7 || stamp >= 0) && project(src, 1) {
                 stamp -= 1;
             }
         }
         if stamp >= 0 {
-            self.project(2, -1);
+            project(2, -1);
+        }
+        MotionField {
+            projections,
+            rows: (0..self.mi_rows.div_ceil(16))
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
 
-    /// The projection process (§7.9.2).
-    fn project(&mut self, src: usize, dst_sign: i32) -> bool {
-        let Some(rf) = self.refs[src].clone() else {
-            return false;
-        };
-        if rf.mi_rows != self.mi_rows || rf.mi_cols != self.mi_cols || rf.intra {
-            return false;
+    /// Makes the motion field of the superblocks that start at row `r`, `sb4` units high.
+    fn project_rows(&self, r: usize, sb4: usize) {
+        let rows = self.motion_field.rows.iter().enumerate();
+        for (at, row) in rows.take((r + sb4) / 16).skip(r / 16) {
+            row.get_or_init(|| self.project(at));
         }
-        let (w8, h8) = (self.mi_cols >> 1, self.mi_rows >> 1);
-        let seq = self.seq;
-        let hints = self.fh.order_hints;
-        let cur = self.fh.order_hint;
-        let ref_to_cur = relative_dist(seq, hints[src], cur);
-        if ref_to_cur.abs() > 31 {
-            return true;
-        }
-        // Per `MfRefFrames`: the distance to its frame, 0 if it is not used.
-        let ref_offsets: [u8; 8] = std::array::from_fn(|r| {
-            let offset = relative_dist(seq, hints[src], rf.order_hints[r]);
-            if r > 0 && (1..32).contains(&offset) {
-                offset as u8
-            } else {
-                0
-            }
-        });
-        let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
-        let motion_field = Arc::make_mut(&mut self.motion_field);
-        // Neighbours often have the same motion vector.
-        let mut last = (([0; 2], 0), [0; 2]);
-        for (y8, row) in rf.saved_mvs.chunks_exact(w8).enumerate() {
-            let mut end = 0;
-            while let Some(&(mv, src_ref)) = row.get(end) {
-                let start = end;
-                end += 1;
-                let ref_offset = ref_offsets[usize::from(src_ref & 7)];
-                if ref_offset == 0 {
-                    continue;
-                }
-                while row.get(end) == Some(&(mv, src_ref)) {
+    }
+
+    /// The projection process (§7.9.2) of the 64 rows of samples `at`.
+    fn project(&self, at: usize) -> SavedMvs {
+        let w8 = self.mi_cols >> 1;
+        let h8 = (self.mi_rows >> 1).min(8 * (at + 1)) - 8 * at;
+        let mut motion_field = vec![([0; 2], 0); w8 * h8];
+        for projection in &self.motion_field.projections {
+            let &Projection {
+                ref from,
+                ref_to_cur,
+                dst_sign,
+                ref_offsets,
+            } = projection;
+            let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
+            // Neighbours often have the same motion vector.
+            let mut last = (([0; 2], 0), [0; 2]);
+            // `MotionField::ready()`
+            let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
+            for (y8, row) in saved.chunks_exact(w8).enumerate() {
+                let mut end = 0;
+                while let Some(&(mv, src_ref)) = row.get(end) {
+                    let start = end;
                     end += 1;
-                }
-                if last.0 != (mv, ref_offset) {
-                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                    last = ((mv, ref_offset), proj.map(offset8));
-                }
-                let [dy, dx] = last.1;
-                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at most
-                // MAX_OFFSET_WIDTH (8) out of it.
-                let py = y8 as isize + dy;
-                if py >> 3 != y8 as isize >> 3 || py >= h8 as isize {
-                    continue;
-                }
-                let out = &mut motion_field[py as usize * w8..][..w8];
-                if dx.abs() <= 8 {
-                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
-                    out[at(start)..at(end)].fill((mv, ref_offset));
-                    continue;
-                }
-                for x8 in start as isize..end as isize {
-                    let px = x8 + dx;
-                    let base = x8 & !7;
-                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
-                        out[px as usize] = (mv, ref_offset);
+                    let ref_offset = ref_offsets[usize::from(src_ref & 7)];
+                    if ref_offset == 0 {
+                        continue;
+                    }
+                    while row.get(end) == Some(&(mv, src_ref)) {
+                        end += 1;
+                    }
+                    if last.0 != (mv, ref_offset) {
+                        let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                        last = ((mv, ref_offset), proj.map(offset8));
+                    }
+                    let [dy, dx] = last.1;
+                    // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
+                    // most MAX_OFFSET_WIDTH (8) out of it.
+                    let py = y8 as isize + dy;
+                    if !(0..h8 as isize).contains(&py) {
+                        continue;
+                    }
+                    let out = &mut motion_field[py as usize * w8..][..w8];
+                    if dx.abs() <= 8 {
+                        let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
+                        out[at(start)..at(end)].fill((mv, ref_offset));
+                        continue;
+                    }
+                    for x8 in start as isize..end as isize {
+                        let px = x8 + dx;
+                        let base = x8 & !7;
+                        if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
+                            out[px as usize] = (mv, ref_offset);
+                        }
                     }
                 }
             }
         }
-        true
+        motion_field
     }
 
     fn picture(&mut self) -> NativePicture {
@@ -1780,8 +2030,8 @@ fn take_spare(spare: &AtomicUsize) -> bool {
 /// A number of colors, then the colors.
 type Palette = (u8, [u16; 8]);
 
-struct TileDecoder<'h, 'f, S: Sample = u16> {
-    f: &'f mut FrameState<'h, S>,
+struct TileDecoder<'h, S: Sample = u16> {
+    f: Box<FrameState<'h, S>>,
     sd: SymbolDecoder<'h>,
     cdf: Box<Cdfs>,
     row_start: usize,
@@ -1790,6 +2040,8 @@ struct TileDecoder<'h, 'f, S: Sample = u16> {
     col_end: usize,
     current_q_index: i32,
     delta_lf: [i32; 4],
+    /// See `global_warps()`.
+    global_warps: [Option<([i32; 6], [i32; 4])>; 8],
     read_deltas: bool,
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     ref_sgr_xqd: [[i32; 2]; 3],
@@ -1969,13 +2221,9 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
     }
 }
 
-impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
+impl<'h, S: Sample> TileDecoder<'h, S> {
     /// The decoder of `tile`, which paints with `paint`: one whose buffers are back to zero.
-    fn new(
-        f: &'f mut FrameState<'h, S>,
-        tile: &Tile<'h>,
-        paint: Painter<S>,
-    ) -> Result<Self, Error> {
+    fn new(f: Box<FrameState<'h, S>>, tile: &Tile<'h>, paint: Painter<S>) -> Result<Self, Error> {
         let info = &f.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let q = f.fh.quantization.base_q_idx;
@@ -1994,6 +2242,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             col_end: info.mi_col_starts[col + 1] as usize,
             current_q_index: i32::from(q),
             delta_lf: [0; 4],
+            global_warps: f.global_warps(),
             read_deltas: false,
             ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
             ref_sgr_xqd: [SGRPROJ_XQD_MID; 3],
@@ -2043,9 +2292,13 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         }
     }
 
-    /// `decode_tile()`; returns the tile's final CDFs and the painter, for the next tile. A thread
-    /// among the `spare` ones, once there is one, makes the changes to the samples.
-    fn decode(mut self, spare: &AtomicUsize) -> Result<(Box<Cdfs>, Painter<S>), Error> {
+    /// `decode_tile()`; returns the state, the tile's final CDFs and the painter, for the next tile.
+    /// Threads among the `spare` ones, once there are some, make the changes to the samples.
+    #[allow(clippy::type_complexity)] // What the decoder was made of.
+    fn decode(
+        mut self,
+        spare: &AtomicUsize,
+    ) -> Result<(Box<FrameState<'h, S>>, Box<Cdfs>, Painter<S>), Error> {
         if !self.f.fh.is_intra() {
             let area = 16 * (self.row_end - self.row_start) * (self.col_end - self.col_start);
             let workers = (0..area / INTER_AREA)
@@ -2055,7 +2308,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 self.decode_inter(workers)?;
                 spare.fetch_add(workers, Ordering::Relaxed);
                 self.sd.finish()?;
-                return Ok((self.cdf, self.paint));
+                return Ok((self.f, self.cdf, self.paint));
             }
         }
         // Block copies are predicted as they are read.
@@ -2092,12 +2345,12 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             result
         })?;
         self.sd.finish()?;
-        Ok((self.cdf, self.paint))
+        Ok((self.f, self.cdf, self.paint))
     }
 
-    /// Reads the blocks of an inter frame while `workers` threads make the predictions of the rows
-    /// of superblocks already read, which need the reference frames alone. The other changes
-    /// depend on the samples around them: they are made in order, at the end.
+    /// Reads the blocks of an inter frame while `workers` threads make the changes to the
+    /// samples of the rows of superblocks already read that need no other samples of the frame.
+    /// The other changes are made in order, at the end.
     fn decode_inter(&mut self, workers: usize) -> Result<(), Error> {
         let sb4 = usize::from(NUM_4X4_BLOCKS_WIDE[self.sb_size()]);
         let rows = (self.row_start..self.row_end).step_by(sb4);
@@ -2111,33 +2364,37 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         self.queue = Some(Queue::default());
         let refs = self.f.refs.clone();
         let (bit_depth, sub) = (self.f.bit_depth, (self.f.sub_x, self.f.sub_y));
-        let (to, from) = std::sync::mpsc::channel::<(Vec<filter::Band<'_, S>>, Vec<mc::Move>)>();
+        let (to, from) = std::sync::mpsc::channel::<(Vec<filter::Band<'_, S>>, paint::Moves)>();
         let from = Mutex::new(from);
         let next = || from.lock().unwrap_or_else(PoisonError::into_inner).recv();
-        let work = |mover: &mut mc::Mover<S>| {
+        let work = |painter: &mut Painter<S>| {
             while let Ok((mut bands, moves)) = next() {
-                mover.moves(&mut bands, &x0, &refs, &moves);
+                painter.moves(&mut bands, &x0, &refs, &moves);
             }
         };
+        let mut batches = Vec::new();
         std::thread::scope(|scope| {
             // Dropped at the end of the rows, or on an error: the threads stop.
             let to = to;
             for _ in 0..workers {
-                scope.spawn(|| work(&mut mc::Mover::new(bit_depth, sub)));
+                scope.spawn(|| work(&mut Painter::new(bit_depth, sub)));
             }
             for (r, bands) in rows.zip(bands) {
                 self.decode_row(r, sb4)?;
                 if let Some(queue) = &mut self.queue {
-                    let _ = to.send((bands, std::mem::take(&mut queue.moves)));
+                    let row = std::mem::take(&mut queue.row);
+                    let _ = to.send((bands, row.moves));
+                    batches.push(row.batch);
                 }
             }
             drop(to);
-            work(&mut self.paint.inter);
+            work(&mut self.paint);
             Ok(())
         })?;
         drop(from);
-        if let Some(queue) = self.queue.take() {
-            self.paint.batch(&mut planes, &self.f.refs, &queue.batch);
+        self.queue = None;
+        for batch in &batches {
+            self.paint.batch(&mut planes, &refs, batch);
         }
         self.f.planes = planes;
         Ok(())
@@ -2145,6 +2402,7 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
 
     /// Decodes the row of superblocks that starts at `r`.
     fn decode_row(&mut self, r: usize, sb4: usize) -> Result<(), Error> {
+        self.f.project_rows(r, sb4);
         let sb_size = self.sb_size();
         for left in &mut self.left_coefs {
             left.fill(0);
@@ -2535,9 +2793,16 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
         if b.segment_id > 0 {
             predict::fill_rect(&mut f.segment_ids, start, stride, wh, b.segment_id as u8);
         }
-        if f.fh.delta_lf_present {
-            let delta_lf = self.delta_lf.map(|d| d as i8);
-            predict::fill_rect(&mut f.delta_lfs, start, stride, wh, delta_lf);
+        if !filter::same_levels(f.fh) {
+            let levels =
+                filter::block_levels(f.fh, b.segment_id, b.ref_frame[0], b.y_mode, self.delta_lf);
+            predict::fill_rect(&mut f.lf_levels, start, stride, wh, levels);
+            // Only the edges of prediction blocks are filtered in a skipped inter block, whose
+            // transforms are as large as itself but without loss or over 64 samples, 32 in chroma.
+            let largest = if sx & sy == 1 { 16 } else { 8 };
+            if b.skip && b.ref_frame[0] > INTRA_FRAME && (b.lossless || bw4.max(bh4) > largest) {
+                filter::mark_inside(&mut f.lf_levels[start..], stride, wh, (sx, sy));
+            }
         }
         if self.f.fh.allow_screen_content_tools {
             for (plane, n, colors) in [
@@ -3447,8 +3712,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
                 .take(h)
                 .map(|row| &row[..w]);
             if let Some(queue) = &mut self.queue {
-                queue.batch.indices.extend(map.flatten());
-                queue.batch.ops.push(Op::Palette {
+                queue.row.batch.indices.extend(map.flatten());
+                queue.row.batch.ops.push(Op::Palette {
                     plane: plane as u8,
                     x: start_x,
                     y: start_y,
@@ -3574,8 +3839,8 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
             luma_end: (b.max_luma_w, b.max_luma_h),
         });
         if let Some(queue) = &mut self.queue {
-            queue.batch.ops.push(Op::Intra(plane as u8, intra));
-            queue.batch.ops.extend(cfl.map(Op::Cfl));
+            queue.row.batch.ops.push(Op::Intra(plane as u8, intra));
+            queue.row.batch.ops.extend(cfl.map(Op::Cfl));
             return;
         }
         predict::predict_intra(&mut self.f.planes[plane], &intra, &mut self.paint.intra);
@@ -3587,32 +3852,38 @@ impl<'h, 'f, S: Sample> TileDecoder<'h, 'f, S> {
     /// Adds the residual whose coefficients were just read.
     fn reconstruct(&mut self, residual: &Residual) {
         let Some(queue) = &mut self.queue else {
-            self.paint.residual(&mut self.f.planes, residual);
+            let out = &mut self.f.planes[usize::from(residual.plane)];
+            let out = mc::corner(out, residual.x, residual.y);
+            self.paint.residual(out, residual);
             return;
         };
-        queue.batch.ops.push(Op::Residual(*residual));
+        // Only the samples of the block, whose prediction needs no other ones.
+        let coefs = if self.b.is_inter && self.b.ref_frame[1] != INTRA_FRAME {
+            queue.row.moves.ops.push(mc::Move::Residual(*residual));
+            &mut queue.row.moves.coefs
+        } else {
+            queue.row.batch.ops.push(Op::Residual(*residual));
+            &mut queue.row.batch.coefs
+        };
         let tx = usize::from(residual.tx);
         let (bwl, bhl) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
         let narrow = residual.narrow;
-        queue
-            .batch
-            .coefs
-            .extend(self.nonzero[..residual.count].iter().map(|&pos| {
-                if narrow {
-                    let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
-                    (
-                        at,
-                        i32::from(std::mem::take(
-                            &mut self.paint.coefs_narrow[usize::from(at)],
-                        )),
-                    )
-                } else {
-                    (
-                        pos,
-                        std::mem::take(&mut self.paint.dequant[usize::from(pos)]),
-                    )
-                }
-            }));
+        coefs.extend(self.nonzero[..residual.count].iter().map(|&pos| {
+            if narrow {
+                let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
+                (
+                    at,
+                    i32::from(std::mem::take(
+                        &mut self.paint.coefs_narrow[usize::from(at)],
+                    )),
+                )
+            } else {
+                (
+                    pos,
+                    std::mem::take(&mut self.paint.dequant[usize::from(pos)]),
+                )
+            }
+        }));
     }
 
     /// `get_tx_set()`.
