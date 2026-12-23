@@ -13,6 +13,9 @@ exclude = ["tests/streams/**"]
 
 [dependencies]
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+multiversion = "0.9.2"
+
 [dev-dependencies]
 heifer-isobmff.workspace = true
 
