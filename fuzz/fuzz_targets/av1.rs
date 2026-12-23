@@ -29,7 +29,9 @@ fn read(data: &[u8], config_obus: &[u8]) {
         }
     }
     // Keeps the planes small (256K px): the size limit is the caller's job.
-    frames.retain(|f| f.header.upscaled_width * f.header.frame_height <= 1 << 18);
+    frames.retain(|f| {
+        u64::from(f.header.upscaled_width) * u64::from(f.header.frame_height) <= 1 << 18
+    });
     if threads == 1 {
         for frame in &frames {
             let _ = decoder.decode(frame);
