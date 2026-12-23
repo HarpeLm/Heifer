@@ -147,6 +147,30 @@ fn slice_and_reader_agree_on_a_short_junk_tail() {
 }
 
 #[test]
+fn a_truncated_copy_is_read_when_the_image_is_complete() {
+    // The metadata comes last: the image does not need it.
+    let samples = (0..64 * 64 * 4).map(|i| i % 251).collect();
+    let image = heifer::Image::new(64, 64, 8, true, samples);
+    let mut metadata = heifer::Metadata::new();
+    metadata.xmp = Some(vec![b' '; 200]);
+    let file = heifer::encode_with_metadata(&image, &metadata, &Default::default()).unwrap();
+    let whole = heifer::decode(&file).unwrap();
+    let mut read = 0;
+    for len in 0..file.len() {
+        let cut = &file[..len];
+        let from_slice = heifer::decode(cut);
+        let from_reader = heifer::decode_reader(std::io::Cursor::new(cut));
+        assert_eq!(from_slice.is_ok(), from_reader.is_ok(), "{len} bytes");
+        // The whole image or an error, never a part of it.
+        for image in [from_slice.ok(), from_reader.ok()].into_iter().flatten() {
+            assert_eq!(image, whole, "{len} bytes");
+            read += 1;
+        }
+    }
+    assert!((300..500).contains(&read), "{read}");
+}
+
+#[test]
 fn option_constructors_match_the_defaults() {
     let (o, d) = (heifer::Options::new(), heifer::Options::default());
     assert_eq!((o.max_threads, o.max_pixels), (d.max_threads, d.max_pixels));
@@ -345,7 +369,7 @@ fn decode_thumbnail_with_options_honors_limits() {
 
     let ok_opts = heifer::Options::new()
         .with_max_threads(1)
-        .with_max_memory_bytes(32 * 16 * 24);
+        .with_max_memory_bytes(32 * 32 * 24); // coded in whole blocks of 32×32
     let decoded = heifer::decode_thumbnail_with_options(&bytes, &ok_opts)
         .unwrap()
         .expect("thumbnail should be present");
