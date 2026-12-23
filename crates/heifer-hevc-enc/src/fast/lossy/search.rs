@@ -485,7 +485,8 @@ impl Picture<'_> {
         best
     }
 
-    /// The best chroma mode of a block whose luma has `luma`, and its `intra_chroma_pred_mode`.
+    /// The best chroma mode of a block whose luma has `luma`, its `intra_chroma_pred_mode`, and
+    /// whether each plane skips the transform, for 4×4 blocks.
     #[inline(never)]
     pub(super) fn chroma_mode<const N: usize, const H: usize>(
         &self,
@@ -493,10 +494,10 @@ impl Picture<'_> {
         (x, y): (usize, usize),
         luma: u8,
         block: &mut Block<'_>,
-    ) -> (u8, u32) {
+    ) -> ChromaMode {
         let log2 = N.ilog2() as u8;
         let refs = [1, 2].map(|c| self.references::<N>((c, x, y), block));
-        let mut best = (u32::MAX, (luma, 4));
+        let mut best = (u32::MAX, (luma, 4, [false; 2]));
         let mut levels = [[0; 16]; 64];
         for (index, mode) in [(4, luma), (0, 0), (1, 26), (2, 10), (3, 1)] {
             // The mode of luma has its own index: 34 takes its place.
@@ -507,20 +508,42 @@ impl Picture<'_> {
                 cost += 2 * LAMBDA;
             }
             let scan = self.chroma_scan(mode, log2);
+            let mut skips = [false; 2];
             for (c, refs) in [1, 2].into_iter().zip(&refs) {
                 let quantizer = block.quantizers[c][usize::from(log2) - 2];
                 let (_, r) = self.difference::<N>((c, x, y, mode), refs);
-                let coefficients = self.transform::<N, H>(false, &r);
-                let (levels, exact) = (&mut levels[..N * N / 16], &mut block.exact[..N * N / 16]);
-                let limit = best.0.saturating_sub(cost);
-                let paid = costs.choose(&coefficients, &quantizer, (c, scan), levels, exact, limit);
-                cost = cost.saturating_add(paid.unwrap_or(u32::MAX));
+                let mut least = best.0.saturating_sub(cost);
+                let mut paid = u32::MAX;
+                for skip in [false, true] {
+                    let mut flag = 0;
+                    let coefficients = if !skip {
+                        self.transform::<N, H>(false, &r)
+                    } else if N == 4 {
+                        r.map(|row| row.map(|v| v << (15 - self.bit_depth - log2)))
+                    } else {
+                        break;
+                    };
+                    if N == 4 {
+                        flag = costs.bin(ctx::TRANSFORM_SKIP_FLAG_CHROMA, skip);
+                    }
+                    let (levels, exact) =
+                        (&mut levels[..N * N / 16], &mut block.exact[..N * N / 16]);
+                    let limit = least.saturating_sub(flag);
+                    let chosen =
+                        costs.choose(&coefficients, &quantizer, (c, scan), levels, exact, limit);
+                    if let Some(chosen) = chosen {
+                        paid = chosen + flag;
+                        least = paid;
+                        skips[c - 1] = skip;
+                    }
+                }
+                cost = cost.saturating_add(paid);
                 if cost >= best.0 {
                     break;
                 }
             }
             if cost < best.0 {
-                best = (cost, (mode, index));
+                best = (cost, (mode, index, skips));
             }
         }
         best.1
