@@ -460,7 +460,6 @@ struct Coded<'a, S: Sample> {
 /// What the tiles read so far give.
 struct Reading<'a, S: Sample> {
     state: Option<Box<FrameState<'a, S>>>,
-    cdfs: Option<Box<Cdfs>>,
     /// Tiles that are not read.
     left: usize,
 }
@@ -469,6 +468,9 @@ struct Reading<'a, S: Sample> {
 struct RowSamples<S: Sample> {
     /// The changes to make, of each tile.
     read: Vec<paint::Row>,
+    /// `RefFrame::saved_mvs` of the tiles read: which one, the first column of the tile, and the
+    /// motion vectors in its columns.
+    mvs: Vec<(usize, usize, SavedMvs)>,
     /// All but the first row start with a line for the last one of the row before.
     planes: Vec<Plane<S>>,
 }
@@ -501,6 +503,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let rows = (frame.header.mi_rows as usize).div_ceil(superblock(frame));
         let empty = || RowSamples {
             read: Vec::new(),
+            mvs: Vec::new(),
             planes: Vec::new(),
         };
         Self {
@@ -512,7 +515,6 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             tiles: frame.tiles.iter().map(|_| Mutex::new(None)).collect(),
             reading: Mutex::new(Reading {
                 state: None,
-                cdfs: None,
                 left: frame.tiles.len(),
             }),
             filters: OnceLock::new(),
@@ -549,6 +551,9 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             return Ok(self.publish(picture));
         }
         let state = begin::<S>(frame, &self.slots, self.max_pixels, false, true)?;
+        if frame.header.disable_frame_end_update_cdf {
+            let _ = self.out.cdfs.set(state.cdfs.clone());
+        }
         let _ = self
             .begun
             .set((state.refs.clone(), Arc::clone(&state.motion_field)));
@@ -583,30 +588,39 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         tile.decode_row(row * sb4, sb4)?;
         let read = tile.queue.take().unwrap_or_default().row;
         let needs = read.needs;
-        lock(&self.rows[row]).read.push(read);
-        if self.tiles.len() == 1 {
-            tile.f.save_mvs(&self.out, end);
+        let ats = (row * sb4 / 16..end.min(tile.f.mi_rows).div_ceil(16)).map(|at| {
+            let mvs = tile.f.mvs_to_save(at)?;
+            Some((at, tile.f.mi_col0, mvs))
+        });
+        let mvs: Vec<_> = ats.flatten().collect();
+        let mut samples = lock(&self.rows[row]);
+        samples.read.push(read);
+        samples.mvs.extend(mvs);
+        if samples.read.len() == self.frame.header.tile_info.cols as usize {
+            // Other frames may need them before the other rows are read.
+            self.give_mvs(std::mem::take(&mut samples.mvs));
         }
+        drop(samples);
         if end < tile.row_end {
             *slot = Some(tile);
             return Ok(Outcome::Read(needs, None));
         }
         tile.sd.finish()?;
+        if keeps_cdfs(&self.frame.header, num) {
+            let _ = self.out.cdfs.set(tile.cdf);
+        }
         let mut reading = lock(&self.reading);
         if let Some(state) = &mut reading.state {
             state.merge(&tile.f);
         } else {
             reading.state = Some(tile.f);
         }
-        if keeps_cdfs(&self.frame.header, num) {
-            reading.cdfs = Some(tile.cdf);
-        }
         reading.left -= 1;
         if reading.left > 0 {
             return Ok(Outcome::Read(needs, None));
         }
         let state = reading.state.take().ok_or(MISSING)?;
-        state.save_symbols(&self.out, reading.cdfs.take());
+        state.save_symbols(&self.out, None);
         let filters = filter::RowFilters::new(&state);
         let how = match &filters {
             None => Filters::Whole,
@@ -619,6 +633,30 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             reading.state = Some(state);
         }
         Ok(Outcome::Read(needs, Some(how)))
+    }
+
+    /// Puts together the motion vectors that all the tiles of a row of superblocks keep.
+    fn give_mvs(&self, mut mvs: Vec<(usize, usize, SavedMvs)>) {
+        mvs.sort_unstable_by_key(|&(at, col, _)| (at, col));
+        let starts = &self.frame.header.tile_info.mi_col_starts;
+        for tiles in mvs.chunk_by_mut(|a, b| a.0 == b.0) {
+            let saved = &self.out.saved_mvs[tiles[0].0];
+            if let [(_, _, mvs)] = tiles {
+                let _ = saved.set(std::mem::take(mvs));
+                continue;
+            }
+            let widths = starts.windows(2).map(|s| (s[1] - s[0]) as usize >> 1);
+            let mut rows: Vec<_> = tiles
+                .iter()
+                .zip(widths)
+                .map(|((_, _, mvs), w)| mvs.chunks_exact(w))
+                .collect();
+            let mut all = Vec::with_capacity(tiles.iter().map(|t| t.2.len()).sum());
+            for _ in 0..rows[0].len() {
+                all.extend(rows.iter_mut().filter_map(Iterator::next).flatten());
+            }
+            let _ = saved.set(all);
+        }
     }
 
     fn moves(&self, row: usize, painter: &mut Painter<S>) -> Result<Outcome, Error> {
@@ -772,7 +810,11 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
                 .primary_ref_frame
                 .map(|p| fh.ref_frame_idx[usize::from(p)]);
             let primary = primary.and_then(|idx| self.slots[usize::from(idx)].as_ref());
-            let ready = primary.is_none_or(|rf| rf.symbols.get().is_some());
+            // As `begin()` reads them.
+            let ready = primary.is_none_or(|rf| {
+                let segments = !fh.segmentation.enabled || rf.segment_ids.get().is_some();
+                segments && rf.cdfs.get().is_some()
+            });
             return ready.then_some(Task::Begin);
         }
         let mut tiles = 0..progress.tiles.len();
