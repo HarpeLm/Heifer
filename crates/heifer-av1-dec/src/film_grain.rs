@@ -129,7 +129,11 @@ fn stripe_blocks(seed: u16, stripe: usize, count: usize) -> Vec<u8> {
 
 /// `lut` of every value of `index`. Groups of 4 values are written at once: loads and stores are
 /// what a table costs.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn scale_row<S: Sample>(scaling: &mut [u8], index: &[S], lut: &[u8; 4096]) {
     let at = |v: S| lut[usize::from(v.to_u16()) & 4095];
     let (groups, rest) = scaling.as_chunks_mut::<4>();
@@ -147,7 +151,11 @@ fn scale_row<S: Sample>(scaling: &mut [u8], index: &[S], lut: &[u8; 4096]) {
 }
 
 /// Adds to a row its noise, scaled by `scaling` (§7.18.3.5).
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn add_noise<S: Sample>(
     row: &mut [S],
     scaling: &[u8],
@@ -300,7 +308,11 @@ pub(crate) fn apply<S: Sample>(
 }
 
 /// The indices of the scaling of a chroma row, from the luma ones in `index`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn mix_chroma<S: Sample>(
     index: &mut [u16],
     row: &[S],
