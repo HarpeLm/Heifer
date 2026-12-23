@@ -133,9 +133,10 @@ pub use control::{DecodeControl, DecodeProgress};
 pub use depth::{DepthInfo, DepthRepresentation};
 #[cfg(feature = "encoder")]
 pub use encode::{
-    EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_hdr,
-    encode_hdr_with_metadata, encode_rgb8, encode_rgba8, encode_sequence, encode_sequence_to_size,
-    encode_sequence_with_metadata, encode_to_size, encode_with_metadata, fit_to_size,
+    EncodeCodec, EncodeFormat, EncodeOptions, EncodeSpeed, encode, encode_bgr8, encode_bgra8,
+    encode_gray8, encode_hdr, encode_hdr_with_metadata, encode_rgb8, encode_rgba8, encode_sequence,
+    encode_sequence_to_size, encode_sequence_with_metadata, encode_to_size, encode_with_metadata,
+    fit_to_size,
 };
 pub use hdr::{
     APPLE_GAIN_MAP, APPLE_MAX_HEADROOM, GainMap, HdrImage, ToneMapCurve, decode_hdr,
