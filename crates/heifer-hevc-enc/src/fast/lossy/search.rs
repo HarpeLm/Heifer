@@ -154,53 +154,73 @@ impl Costs {
             let (mut state, mut count, mut above1, mut rice) = (1u8, 0, false, 0u32);
             let mut block_cost = if flagged { self.bin(flag, true) } else { 0 };
             let started = (after, best, searching);
-            let mut block_after = 0;
             let out = &mut levels[at];
-            for n in (0..16).rev() {
-                let p = usize::from(raster[n] & 15);
+            // What the positions from each one to the last cost without levels, and their errors
+            // alone; only the sums are needed once the last level is known.
+            let (mut zeros, mut errors) = ([0u32; 17], [0u32; 17]);
+            let mut free = squares[at];
+            if searching {
+                for n in (0..16).rev() {
+                    let e = u32::from(exact[at][usize::from(raster[n] & 15)].min(1023));
+                    errors[n] = errors[n + 1] + e * e;
+                    zeros[n] = zeros[n + 1] + e * e + self.bins[usize::from(sigs[n])][0];
+                }
+                free = zeros[0];
+            } else {
+                free += sigs
+                    .iter()
+                    .map(|&s| self.bins[usize::from(s)][0])
+                    .sum::<u32>();
+            }
+            // What the levels chosen change.
+            let mut change = 0i32;
+            let mut likely = coder::mask(&exact[at].map(|e| i16::from(e >= NOTHING)), scan);
+            while likely != 0 {
+                let n = 31 - likely.leading_zeros() as usize;
+                likely &= !(1 << n);
+                let p = usize::from(raster[n & 15] & 15);
                 let e = i32::from(exact[at][p]);
                 let square = (e.min(1023) * e.min(1023)) as u32;
-                let sig = usize::from(sigs[n]);
+                let sig = usize::from(sigs[n & 15]);
                 let zero = square + self.bin(sig, false);
                 let mut choice = (zero, 0i32, 0u32);
-                if e >= i32::from(NOTHING) {
-                    let one = self.bin(sig, true);
-                    let up = (e + 32) >> 6;
-                    for level in [up, up - 1] {
-                        if level < 1 {
-                            continue;
-                        }
-                        let error = (e - (level << 6)).pow(2) as u32;
-                        let mut bits = LAMBDA;
-                        let mut threshold = 1;
-                        if count < 8 {
-                            bits += self.bin(base + usize::from(state), level > 1);
-                            threshold = 2;
-                            if !above1 {
-                                threshold = 3;
-                                if level > 1 {
-                                    bits += self.bin(greater2, level > 2);
-                                }
+                let one = self.bin(sig, true);
+                let up = (e + 32) >> 6;
+                for level in [up, up - 1] {
+                    if level < 1 {
+                        continue;
+                    }
+                    let error = (e - (level << 6)).pow(2) as u32;
+                    let mut bits = LAMBDA;
+                    let mut threshold = 1;
+                    if count < 8 {
+                        bits += self.bin(base + usize::from(state), level > 1);
+                        threshold = 2;
+                        if !above1 {
+                            threshold = 3;
+                            if level > 1 {
+                                bits += self.bin(greater2, level > 2);
                             }
                         }
-                        if level >= threshold {
-                            bits += LAMBDA * remaining((level - threshold) as u32, rice);
-                        }
-                        if error + one + bits < choice.0 {
-                            choice = (error + one + bits, level, one);
-                        }
+                    }
+                    if level >= threshold {
+                        bits += LAMBDA * remaining((level - threshold) as u32, rice);
+                    }
+                    if error + one + bits < choice.0 {
+                        choice = (error + one + bits, level, one);
                     }
                 }
                 let (paid, level, one) = choice;
                 out[p] = level as i16;
-                block_cost += paid;
+                change += paid as i32 - zero as i32;
                 if level > 0 {
                     if searching {
                         // This one as the last: nothing before it is coded, nor is its own flag.
-                        let end = after + block_after + paid - one
+                        let end = after + errors[n + 1] + paid - one
                             + last_costs[0][(xs << 2 | (p & 3)) & 31]
                             + last_costs[1][(ys << 2 | p >> 2) & 31];
-                        let change = i64::from(end) - i64::from(cost + block_cost);
+                        let here = i64::from(cost + block_cost + zeros[n]) + i64::from(change);
+                        let change = i64::from(end) - here;
                         if best.is_none_or(|b| change < b.0) {
                             best = Some((change, i, n));
                         }
@@ -221,10 +241,10 @@ impl Costs {
                         rice += 1;
                     }
                 }
-                block_after += square;
             }
+            block_cost = (block_cost + free).wrapping_add_signed(change);
             if searching {
-                after += block_after;
+                after += errors[0];
             }
             if count > 0 {
                 coded |= 1 << at;
