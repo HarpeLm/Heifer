@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::encoder::{EncodedPicture, EncoderConfig, Planes16};
+use crate::encoder::{CodingOptions, EncodedPicture, EncoderConfig, Planes16, chroma_qp_offset};
 use crate::params::{NalType, RangeTools, StreamParams, nal_unit};
 use coder::{Coder, Contexts, escape};
 use heifer_hevc_dec::contexts::ctx;
@@ -386,6 +386,7 @@ mod tests {
     use heifer_hevc_dec::decoder::{DecodeOptions, decode_picture};
 
     use super::*;
+    use crate::encoder::ChromaFormat;
     use crate::encoder::SpeedPreset;
 
     /// Random numbers that need no crate.
@@ -462,9 +463,15 @@ mod tests {
     #[test]
     fn lossy_pictures_are_close_on_any_number_of_threads() {
         for (w, h) in [(1, 1), (6, 70), (70, 6), (32, 96), (203, 131)] {
-            for (depth, format) in [(8, 1), (10, 1), (8, 3), (10, 3), (8, 0)] {
+            for (depth, format) in [
+                (8, ChromaFormat::Chroma420),
+                (10, ChromaFormat::Chroma420),
+                (8, ChromaFormat::Chroma444),
+                (10, ChromaFormat::Chroma444),
+                (8, ChromaFormat::Monochrome),
+            ] {
                 let planes = planes(w, h, depth);
-                let (cw, ch) = if format == 1 {
+                let (cw, ch) = if format == ChromaFormat::Chroma420 {
                     (w.div_ceil(2), h.div_ceil(2))
                 } else {
                     (w, h)
@@ -472,17 +479,19 @@ mod tests {
                 let chroma = [1, 2].map(|c| planes[c][..cw * ch].to_vec());
                 let source = Planes16 {
                     y: &planes[0],
-                    chroma: (format != 0).then_some((&chroma[0], &chroma[1])),
+                    chroma: (format != ChromaFormat::Monochrome)
+                        .then_some((&chroma[0], &chroma[1])),
                     bit_depth: depth,
                 };
                 for (qp, most) in [(0, 1.5), (30, 30.0), (51, 120.0)] {
+                    let options = CodingOptions::new(format, false);
                     let encode = |threads| {
                         let config = EncoderConfig {
                             qp,
                             threads,
                             ..Default::default()
                         };
-                        encode_lossy(w as u32, h as u32, source, format, &config).annex_b()
+                        encode_lossy(w as u32, h as u32, source, &options, &config).annex_b()
                     };
                     let stream = encode(1);
                     assert_eq!(stream, encode(5));
@@ -497,7 +506,7 @@ mod tests {
                         }
                     }
                     let error = (sum / count).sqrt() / f64::from(1 << (depth - 8));
-                    assert!(error < most, "{w}x{h} {depth} {format} {qp}: {error}");
+                    assert!(error < most, "{w}x{h} {depth} {format:?} {qp}: {error}");
                 }
             }
         }
