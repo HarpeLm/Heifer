@@ -2,8 +2,9 @@
 
 use crate::hevc::{DecodedFrameView, Frame, Frame8};
 use crate::{Error, Options, check_size};
-use heifer_av1_dec::{ObuType, SamplePlanes, SequenceHeader};
+use heifer_av1_dec::{CodedFrame, ObuType, SamplePlanes, SequenceHeader};
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
+use std::collections::VecDeque;
 
 impl From<heifer_av1_dec::Error> for Error {
     fn from(e: heifer_av1_dec::Error) -> Self {
@@ -78,33 +79,109 @@ pub(crate) fn decode_frame(
     Ok(native_picture_to_frame(picture, &frame.sequence))
 }
 
-/// Decodes one `.avis` sample into `decoder`, keeping `parser`'s sequence and reference headers
-/// across samples, and returning the last shown picture if any.
-pub(crate) fn decode_sample(
-    decoder: &mut heifer_av1_dec::Decoder,
-    parser: &mut heifer_av1_dec::FrameParser,
-    data: &[u8],
+/// Decodes the samples of an `.avis` track in order.
+pub(crate) struct SampleDecoder {
+    decoder: heifer_av1_dec::Decoder,
+    /// Keeps the sequence and reference headers across samples.
+    parser: heifer_av1_dec::FrameParser,
     max_pixels: u64,
-) -> Result<Option<Frame>, Error> {
-    if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit"));
-    }
-    let frames = parser.parse(data)?;
-    if frames.len() > 32 {
-        return Err(Error::Invalid("AV1 sample with more than 32 frames"));
-    }
-    let mut shown = None;
-    for frame in &frames {
-        check_size(
-            frame.header.upscaled_width,
-            frame.header.frame_height,
+    threads: usize,
+    /// What `decode_ahead()` decoded: the last shown picture of each sample, up to an error.
+    ready: VecDeque<Result<Option<Frame>, Error>>,
+    /// Samples to decode at once next time: few at first, not to delay the first picture.
+    batch: usize,
+}
+
+/// Most samples decoded at once.
+const BATCH: usize = 16;
+/// Most pixels of the pictures decoded at once, that wait to be shown: 16 bits per sample.
+const BATCH_PIXELS: u64 = 1 << 25;
+
+impl SampleDecoder {
+    pub(crate) fn new(config_obus: &[u8], max_pixels: u64, threads: usize) -> Result<Self, Error> {
+        Ok(Self {
+            decoder: heifer_av1_dec::Decoder::new()
+                .with_threads(threads)
+                .with_max_pixels(max_pixels),
+            parser: heifer_av1_dec::FrameParser::from_config(config_obus)?,
             max_pixels,
-        )?;
-        if let Some(picture) = decoder.decode(frame)? {
-            shown = Some(picture_to_frame(picture, &frame.sequence));
+            threads,
+            ready: VecDeque::new(),
+            batch: 1,
+        })
+    }
+
+    /// The last picture that the next sample, `data`, shows.
+    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Option<Frame>, Error> {
+        if self.ready.is_empty() {
+            self.decode_batch(&[data]);
+        }
+        self.ready.pop_front().unwrap_or(Ok(None))
+    }
+
+    /// Decodes some of the next `samples` at once, if there are threads for it and none is ready.
+    pub(crate) fn decode_ahead<'a>(&mut self, samples: impl Iterator<Item = &'a [u8]>) {
+        if self.threads > 1 && self.ready.is_empty() {
+            let samples: Vec<_> = samples.take(self.batch).collect();
+            self.decode_batch(&samples);
         }
     }
-    Ok(shown)
+
+    fn decode_batch(&mut self, samples: &[&[u8]]) {
+        let (mut frames, mut ends, mut error) = (Vec::new(), Vec::new(), None);
+        for data in samples {
+            if let Err(e) = self.parse(data, &mut frames) {
+                error = Some(e);
+                break;
+            }
+            ends.push(frames.len());
+        }
+        let largest = frames.iter().map(|f| pixels(&f.header)).max();
+        let room = BATCH_PIXELS / largest.unwrap_or(0).max(1);
+        self.batch = (2 * samples.len()).min(BATCH).min(room as usize).max(1);
+        let ready = &mut self.ready;
+        let (mut ends, mut shown) = (ends.into_iter().peekable(), None);
+        let mut end = |at: usize, shown: &mut Option<Frame>| {
+            while ends.next_if_eq(&at).is_some() {
+                ready.push_back(Ok(shown.take()));
+            }
+        };
+        end(0, &mut shown);
+        let mut coded = frames.iter().enumerate();
+        let decoded = self.decoder.decode_ahead(&frames, |picture| {
+            let Some((at, frame)) = coded.next() else {
+                return;
+            };
+            if let Some(picture) = picture {
+                shown = Some(picture_to_frame(picture.into(), &frame.sequence));
+            }
+            end(at + 1, &mut shown);
+        });
+        if let Some(error) = decoded.err().map(Error::from).or(error) {
+            self.ready.push_back(Err(error));
+        }
+    }
+
+    /// Adds the frames of a sample to `frames`, up to an error.
+    fn parse<'a>(&mut self, data: &'a [u8], frames: &mut Vec<CodedFrame<'a>>) -> Result<(), Error> {
+        if self.max_pixels == 0 {
+            return Err(Error::Invalid("image exceeds size limit"));
+        }
+        let sample = self.parser.parse(data)?;
+        if sample.len() > 32 {
+            return Err(Error::Invalid("AV1 sample with more than 32 frames"));
+        }
+        for frame in sample {
+            let (w, h) = (frame.header.upscaled_width, frame.header.frame_height);
+            check_size(w, h, self.max_pixels)?;
+            frames.push(frame);
+        }
+        Ok(())
+    }
+}
+
+fn pixels(header: &heifer_av1_dec::FrameHeader) -> u64 {
+    u64::from(header.upscaled_width) * u64::from(header.frame_height)
 }
 
 /// Converts a decoded AV1 `NativePicture` and its sequence header into `Av1Frame`.
