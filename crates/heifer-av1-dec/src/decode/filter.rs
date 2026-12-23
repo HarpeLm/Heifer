@@ -3060,7 +3060,18 @@ fn cdef_directions_patch<S: Sample>(
     let (groups, rest) = blocks.as_chunks::<8>();
     let (dirs, last) = dirs[..blocks.len()].as_chunks_mut::<8>();
     for (dirs, group) in dirs.iter_mut().zip(groups) {
-        directions.search(group.each_ref().map(block), coeff_shift, dirs);
+        let [a, b, c, d, e, f, g, h] = group;
+        let group = [
+            block(a),
+            block(b),
+            block(c),
+            block(d),
+            block(e),
+            block(f),
+            block(g),
+            block(h),
+        ];
+        directions.search(group, coeff_shift, dirs);
     }
     for (dir, at) in last.iter_mut().zip(rest) {
         *dir = cdef_direction(block(at), CDEF_PATCH, coeff_shift);
