@@ -721,24 +721,13 @@ impl Picture<'_> {
             for (r, &p) in r.as_flattened_mut().iter_mut().zip(pred.as_flattened()) {
                 *r -= p as i16;
             }
-            let mut cost = match likely.iter().position(|&m| m == mode) {
+            let bits = match likely.iter().position(|&m| m == mode) {
                 Some(0) => 2 * bit,
                 Some(_) => 3 * bit,
                 None => 6 * bit,
             };
-            // Of 8 bits, for sums that fit.
-            let deeper = self.bit_depth - 8;
-            let (mut block, mut buffer) = ([0; 64], [0; 64]);
-            for rows in r.chunks_exact(8) {
-                for i in (0..N).step_by(8) {
-                    for (b, r) in block.chunks_exact_mut(8).zip(rows) {
-                        for (b, r) in b.iter_mut().zip(&r[i..i + 8]) {
-                            *b = r >> deeper;
-                        }
-                    }
-                    cost += satd8(&mut block, &mut buffer) << deeper;
-                }
-            }
+            let limit = best.0.saturating_sub(bits);
+            let cost = bits + search::hadamard(&r, self.bit_depth, limit);
             if cost < best.0 {
                 best = (cost, mode, r);
             }
