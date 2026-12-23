@@ -4352,18 +4352,24 @@ fn color_indices<const L: usize>(
         let mut to = (i - high) * STRIDE + high;
         if i == high {
             let left = map[at(to - 1)];
-            map[at(to)] = color(order(left, left, left), sd.symbol(&mut cdfs[0]));
+            map[at(to)] = color(
+                order(left, left, left),
+                sd.symbol_likely_first(&mut cdfs[0]),
+            );
             to += STRIDE - 1;
         }
         for _ in low.max(1)..(high + 1).min(i) {
             let (left, top) = (map[at(to - 1)], map[at(to - STRIDE)]);
             let order = order(left, top, map[at(to - STRIDE - 1)]);
-            map[at(to)] = color(order, sd.symbol(&mut cdfs[(order >> 24) as usize]));
+            map[at(to)] = color(
+                order,
+                sd.symbol_likely_first(&mut cdfs[(order >> 24) as usize]),
+            );
             to += STRIDE - 1;
         }
         if low == 0 {
             let top = map[at(to - STRIDE)];
-            map[at(to)] = color(order(top, top, top), sd.symbol(&mut cdfs[0]));
+            map[at(to)] = color(order(top, top, top), sd.symbol_likely_first(&mut cdfs[0]));
         }
     }
 }
