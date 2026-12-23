@@ -691,7 +691,7 @@ fn horizontal_by<S: Sample, const W: usize, const N: usize>(
 #[inline(never)]
 fn vertical<S: Sample, A: Acc, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
-    taps: [i8; T],
+    taps: &[i8; T],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
@@ -708,7 +708,7 @@ fn vertical<S: Sample, A: Acc, const W: usize, const N: usize, const T: usize>(
 #[inline(always)]
 fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
-    taps: [i8; T],
+    taps: &[i8; T],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
@@ -804,12 +804,12 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     let filter_v = |rows: &[[i16; W]], shift: u32, wide: bool, out: &mut [[i16; W]]| {
         let round = (1 << (shift - 1)) - (K::BIAS << shift);
         match (long_v, wide) {
-            (8, true) => vertical::<S, i32, W, E, 8>(rows, half(taps_v), round, shift, out),
-            (6, true) => vertical::<S, i32, W, E, 6>(rows, half(taps_v), round, shift, out),
-            (_, true) => vertical::<S, i32, W, E, 4>(rows, half(taps_v), round, shift, out),
-            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, half(taps_v), round, shift, out),
-            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, half(taps_v), round, shift, out),
-            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, half(taps_v), round, shift, out),
+            (8, true) => vertical::<S, i32, W, E, 8>(rows, &half(taps_v), round, shift, out),
+            (6, true) => vertical::<S, i32, W, E, 6>(rows, &half(taps_v), round, shift, out),
+            (_, true) => vertical::<S, i32, W, E, 4>(rows, &half(taps_v), round, shift, out),
+            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, &half(taps_v), round, shift, out),
+            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, &half(taps_v), round, shift, out),
+            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, &half(taps_v), round, shift, out),
         }
     };
     let mut filter_h = |src: &[S], stride: usize, round: i32, shift: u32, out: &mut [[i16; W]]| {
