@@ -127,7 +127,7 @@ fn ref_count_ctx(a: u32, b: u32) -> usize {
     }
 }
 
-impl<S: super::Sample> TileDecoder<'_, '_, S> {
+impl<S: super::Sample> TileDecoder<'_, S> {
     fn gm_type(&self, r: i8) -> u8 {
         if r > INTRA_FRAME {
             self.f.fh.gm_types[r as usize]
@@ -1083,9 +1083,14 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         s.zero_mv_ctx =
             usize::from(self.is_inside(self.b.row as isize | 1, self.b.col as isize | 1));
         let mut samples = TemporalSamples::default();
+        // All the samples are in the same 64 rows.
+        let field = self.f.motion_field.rows[self.b.row >> 4].get();
+        let Some(field) = field else {
+            return;
+        };
         for dr in (0..bh4.min(16)).step_by(step_h) {
             for dc in (0..bw4.min(16)).step_by(step_w) {
-                self.add_tpl_ref_mv(s, &mut samples, dr, dc, compound);
+                self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
             }
         }
         if (2..16).contains(&bh4) && (2..16).contains(&bw4) {
@@ -1093,7 +1098,7 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
                 let r = (self.b.row & 15) as isize + dr;
                 let c = (self.b.col & 15) as isize + dc;
                 if (0..16).contains(&r) && (0..16).contains(&c) {
-                    self.add_tpl_ref_mv(s, &mut samples, dr, dc, compound);
+                    self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
                 }
             }
         }
@@ -1102,9 +1107,11 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
 
     /// The temporal sample process (§7.10.2.6).
     #[inline]
+    #[allow(clippy::too_many_arguments)] // The samples, where they come from and where they go.
     fn add_tpl_ref_mv(
         &self,
         s: &mut MvStack,
+        field: &[([i16; 2], u8)],
         samples: &mut TemporalSamples,
         dr: isize,
         dc: isize,
@@ -1115,8 +1122,8 @@ impl<S: super::Sample> TileDecoder<'_, '_, S> {
         if !self.is_inside(mv_row, mv_col) {
             return;
         }
-        let at = (mv_row as usize >> 1) * (self.f.mi_cols >> 1) + (mv_col as usize >> 1);
-        let sample = self.f.motion_field[at];
+        let row = (mv_row as usize >> 1) - (self.b.row >> 4 << 3);
+        let sample = field[row * (self.f.mi_cols >> 1) + (mv_col as usize >> 1)];
         if sample.1 == 0 {
             return;
         }
