@@ -443,8 +443,6 @@ impl Costs {
                 }
             }
         }
-        let negative =
-            |k: usize, p: usize| coefficients[k / (N / 4) * 4 + p / 4][k % (N / 4) * 4 + p % 4] < 0;
         // Levels above 1023, at the lowest QPs, do not fit the estimates.
         if most > 65535 {
             for (k, block) in levels.iter_mut().enumerate() {
@@ -459,9 +457,12 @@ impl Costs {
         let log2 = N.ilog2() as u8;
         let cost = self.quantize(exact, log2 - 2, c == 0, scan, levels, limit)?;
         for (k, block) in levels.iter_mut().enumerate() {
-            for (p, l) in block.iter_mut().enumerate() {
-                if negative(k, p) {
-                    *l = -*l;
+            let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
+            for (l, row) in block.chunks_exact_mut(4).zip(&coefficients[j..j + 4]) {
+                for (l, &c) in l.iter_mut().zip(&row[i..i + 4]) {
+                    // The sign of the coefficient, as 0 or -1.
+                    let sign = (c >> 31) as i16;
+                    *l = (*l ^ sign) - sign;
                 }
             }
         }
