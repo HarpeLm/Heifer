@@ -1,8 +1,9 @@
 //! Decoding of a complete still picture from an HEVC Annex B bitstream.
 
+use std::borrow::Cow;
+
 use crate::Error;
-use crate::nal::NalUnitType;
-use crate::nal::{NalUnit, split_annex_b};
+use crate::nal::{NalHeader, NalUnit, NalUnitType, split_annex_b, unescape_rbsp};
 use crate::params::{ParameterSets, Sps};
 pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8};
 use crate::recon::{Reconstructor, ReconstructorBuffers};
@@ -187,7 +188,7 @@ pub fn decode_picture_checked(
     options: DecodeOptions,
 ) -> Result<(Frame, HashCheck), Error> {
     let mut workspace = DecodeWorkspace::default();
-    let meta = decode_picture_with_workspace(stream, options, &mut workspace, false)?;
+    let meta = decode_units_with_workspace(split_annex_b(stream), options, &mut workspace, false)?;
     let frame = if meta.has_crop {
         workspace.cropped
     } else {
@@ -203,7 +204,7 @@ pub fn decode_picture_into<'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(&'w Frame, HashCheck), Error> {
-    let meta = decode_picture_with_workspace(stream, options, workspace, false)?;
+    let meta = decode_units_with_workspace(split_annex_b(stream), options, workspace, false)?;
     let frame = if meta.has_crop {
         &workspace.cropped
     } else {
@@ -220,7 +221,17 @@ pub fn decode_picture_view_into<'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
-    let meta = decode_picture_with_workspace(stream, options, workspace, true)?;
+    decode_units_view_into(split_annex_b(stream), options, workspace)
+}
+
+/// Like [`decode_picture_view_into`], from the NAL units of the picture, without start codes: a
+/// container that stores them apart does not have to join them.
+pub fn decode_units_view_into<'n, 'w>(
+    units: impl IntoIterator<Item = &'n [u8]>,
+    options: DecodeOptions,
+    workspace: &'w mut DecodeWorkspace,
+) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
+    let meta = decode_units_with_workspace(units, options, workspace, true)?;
     let view = if meta.is_u8 {
         DecodedFrameView::U8(&workspace.frame8, meta.crop)
     } else {
@@ -246,14 +257,28 @@ fn check_hash(
     }
 }
 
-fn decode_picture_with_workspace(
-    stream: &[u8],
+/// Bytes of a slice that nearly always hold its header.
+const SLICE_START: usize = 1 << 16;
+
+fn decode_units_with_workspace<'n>(
+    units: impl IntoIterator<Item = &'n [u8]>,
     options: DecodeOptions,
     ws: &mut DecodeWorkspace,
     allow_u8: bool,
 ) -> Result<DecodeMeta, Error> {
-    let nals: Vec<(&[u8], NalUnit<'_>)> = split_annex_b(stream)
-        .map(|nal| Ok((nal, NalUnit::parse(nal)?)))
+    let nals: Vec<(&[u8], NalUnit<'_>)> = units
+        .into_iter()
+        .map(|nal| {
+            let header = NalHeader::parse(nal)?;
+            // The rows of a wavefront are unescaped one by one: the start tells if it is one.
+            let end = if header.unit_type.is_slice() {
+                nal.len().min(SLICE_START)
+            } else {
+                nal.len()
+            };
+            let rbsp = unescape_rbsp(&nal[2..end]);
+            Ok((nal, NalUnit { header, rbsp }))
+        })
         .collect::<Result<_, _>>()?;
     // Parameter sets are activated in stream order: those sent before the first slice are
     // used for the first picture (later ones may redefine the same IDs for following pictures).
@@ -289,7 +314,18 @@ fn decode_picture_with_workspace(
         if first_in_pic && state.is_some() {
             break; // Only the first picture is decoded.
         }
-        let header = SliceHeader::parse(&nal.rbsp, &nal.header, &sets, previous.as_ref())?;
+        let parse = |rbsp: &[u8]| SliceHeader::parse(rbsp, &nal.header, &sets, previous.as_ref());
+        let whole = || {
+            if escaped.len() > SLICE_START {
+                unescape_rbsp(&escaped[2..])
+            } else {
+                Cow::Borrowed(&nal.rbsp[..])
+            }
+        };
+        let header = match parse(&nal.rbsp) {
+            Err(_) if escaped.len() > SLICE_START => parse(&whole())?,
+            header => header?,
+        };
         let (pps, sps) = sets.get(usize::from(header.slice_pic_parameter_set_id))?;
         let max_pixels = if options.max_pixels == 0 {
             DEFAULT_MAX_PIXELS
@@ -345,14 +381,15 @@ fn decode_picture_with_workspace(
         let qp = header.slice_qp_y(&sets)?;
         recon_state.set_threads(options.max_threads);
         let rows = (recon_state.threads() > 1)
-            .then(|| wavefront::substreams(&header, sps, pps, &escaped[2..], &nal.rbsp))
+            .then(|| wavefront::substreams(&header, sps, pps, &escaped[2..]))
             .flatten();
         // A picture whose rows do not decode side by side is decoded in order, which tells what
         // is wrong with it, if anything.
         if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows)) {
             pic.decoded_ctbs = pic.layout.width * pic.layout.height;
         } else {
-            let data = &nal.rbsp[header.header_size..];
+            let rbsp = whole();
+            let data = &rbsp[header.header_size..];
             recon_state.decode_slice(pic, &header, qp, data)?;
         }
         if !header.dependent_slice_segment_flag {
