@@ -25,6 +25,8 @@ heifer-tiff = { path = "crates/heifer-tiff", version = "=1.9.0" }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+# Set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
