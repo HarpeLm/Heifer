@@ -1460,6 +1460,12 @@ impl<'a> Reconstructor<'a, Frame> {
         }
     }
 
+    /// Sets the number of threads of the in-loop filters, 1 at first. The picture does not depend
+    /// on it.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
+    }
+
     /// The deblocked picture, leaving this one as it is: for encoders that choose SAO parameters
     /// on it.
     pub fn deblocked(&self) -> Frame {
