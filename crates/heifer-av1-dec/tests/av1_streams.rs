@@ -339,6 +339,11 @@ fn filters_tiles() {
 }
 
 #[test]
+fn tiles_many() {
+    check("tiles_many");
+}
+
+#[test]
 fn filters_segmentation() {
     check("filters_segmentation");
 }
