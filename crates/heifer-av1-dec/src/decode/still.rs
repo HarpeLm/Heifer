@@ -424,11 +424,13 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     fn read_next(&self, state: &State, num: usize) -> Task {
         let tile = &state.tiles[num];
         // The threads without a tile paint what is read of the tiles with the most work left.
+        // Block copies are painted as they are read.
         let spare = self.threads.saturating_sub(state.unread);
         let more = |other: &&TileProgress| other.row < other.end && other.left > tile.left;
-        let queued = tile.painting
-            || !tile.batches.is_empty()
-            || state.tiles.iter().filter(more).count() < spare;
+        let queued = !self.f.fh.allow_intrabc
+            && (tile.painting
+                || !tile.batches.is_empty()
+                || state.tiles.iter().filter(more).count() < spare);
         Task::Read {
             tile: num,
             row: tile.row,
