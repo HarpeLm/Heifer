@@ -87,7 +87,11 @@ fn warp_sum<A: Acc>(v: &[i16], s: i32) -> A {
 /// Compilers vectorize it, and [`warp_vertical`], only out of line, when the filters that follow
 /// each other read values that do not overlap and when their sums go to memory before they are
 /// rounded.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn warp_horizontal<A: Acc>(
     rows: &[[i16; 16]; 16],
     s: i32,
@@ -115,7 +119,11 @@ fn warp_horizontal<A: Acc>(
 }
 
 /// The vertical filters of a warp, to 8 rows.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn warp_vertical(
     columns: &[[i16; 16]; 8],
     s: i32,
@@ -365,7 +373,11 @@ pub(crate) fn at_least<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut 
     &mut buf[..len]
 }
 
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn store_pixels<S: Sample, const W: usize>(
     rows: &[[i16; W]],
     w: usize,
@@ -389,7 +401,11 @@ fn store_pixels<S: Sample, const W: usize>(
 }
 
 /// The samples at `src`, times `1 << shift`, less `bias`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn widen<S: Sample, const W: usize>(
     src: &[S],
     stride: usize,
@@ -406,7 +422,11 @@ fn widen<S: Sample, const W: usize>(
 }
 
 /// A filter along rows, `N` samples at a time: the sums of `taps` rounded by `round` and `shift`.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
     src: &[S],
     stride: usize,
@@ -433,7 +453,11 @@ fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
 }
 
 /// A filter along columns, `N` at a time.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 fn vertical<A: Acc, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: [i16; T],
@@ -490,6 +514,10 @@ pub(crate) fn translate<S: Sample, K: Kind<S>>(
 
 /// [`translate()`] of a block `W` samples wide (2 in 4), filtered `N` at a time.
 #[allow(clippy::too_many_arguments)] // As `translate()`.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     src: &RefPlane<'_, S>,
     (x, y): (i32, i32),
@@ -580,6 +608,10 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
 /// The block warp process (§7.11.3.5) over a whole `w`×`h` block, 8×8 samples at a time.
 /// `shear` are the parameters of the setup shear process for the warp `p`.
 #[allow(clippy::too_many_arguments)] // The block, its source, its destination, the warp.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub(crate) fn warp<S: Sample, K: Kind<S>>(
     src: &RefPlane<'_, S>,
     (sx, sy): (usize, usize),
@@ -622,7 +654,11 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
 }
 
 /// The average of two `Raw` predictions, `w` values per row.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 pub(crate) fn average<S: Sample>(
     a: &[i16],
     b: &[i16],
@@ -647,7 +683,11 @@ pub(crate) fn average<S: Sample>(
 }
 
 /// `COMPOUND_DISTANCE`: two `Raw` predictions with weights that add up to 16.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 pub(crate) fn weighted<S: Sample>(
     (a, b): (&[i16], &[i16]),
     (fwd, bck): (i32, i32),
@@ -668,7 +708,11 @@ pub(crate) fn weighted<S: Sample>(
 }
 
 /// The mask blend process (§7.11.3.14) of two `Raw` predictions, with a row of mask per row.
-#[inline(never)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
 pub(crate) fn masked<S: Sample>(
     (a, b): (&[i16], &[i16]),
     mask: &[u8],
