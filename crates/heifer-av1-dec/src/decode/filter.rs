@@ -3347,8 +3347,8 @@ fn wiener_split(f: &[i32; 4]) -> Option<i16> {
 #[inline(never)]
 fn wiener_row_8bit(taps: [&[i16]; 7], f: &[i32; 4], split: i16, out: &mut [i16]) {
     let n = out.len();
-    let [a, b, c, d, e, g, h] = taps.map(|t| &t[..n]);
-    let f = f.map(|f| f as i16);
+    let [a, b, c, d, e, g, h] = cut(taps, n);
+    let f = [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
     // The rounding, and what brings the lowest sum that is not clamped, -(1 << 14), to the
     // lowest value of 16 bits.
     let base = (4 + (1 << 14) + i32::from(i16::MIN) - i32::from(split)) as i16;
@@ -3366,11 +3366,21 @@ fn wiener_row_8bit(taps: [&[i16]; 7], f: &[i32; 4], split: i16, out: &mut [i16])
     }
 }
 
+/// The first `n` items of each row. The `map` of arrays is not always inlined: the compiler then does
+/// not know the lengths, and leaves the last samples of a loop out of its vectors.
+#[inline(always)]
+fn cut<const N: usize, T>(mut rows: [&[T]; N], n: usize) -> [&[T]; N] {
+    for row in &mut rows {
+        *row = &row[..n];
+    }
+    rows
+}
+
 /// Applies the symmetric filter whose first 4 taps are `f`, each reading from one slice.
 #[inline(always)]
 fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
-    let [a, b, c, d, e, g, h] = taps.map(|t| &t[..out.len()]);
-    let f = f.map(|f| f as i16);
+    let [a, b, c, d, e, g, h] = cut(taps, out.len());
+    let f = [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
     let mul = |v: i16, f: i16| i32::from(v) * i32::from(f);
     let inner = |i: usize| {
         mul(b[i].wrapping_add(g[i]), f[1]) + mul(c[i].wrapping_add(e[i]), f[2]) + mul(d[i], f[3])
@@ -3594,7 +3604,7 @@ fn box_row<const D: usize, const DEEP: bool>(
     b: &mut [i32],
 ) {
     let w = a.len();
-    let (sums, squares) = (sums.map(|s| &s[..w]), squares.map(|s| &s[..w]));
+    let (sums, squares) = (cut(sums, w), cut(squares, w));
     let b = &mut b[..w];
     let n = (D * D) as u32;
     let n2e = n * n * eps;
@@ -3661,7 +3671,7 @@ impl Weigh for i32 {}
 #[inline(never)]
 fn blend<const N: usize, S: Sample>(src: &[S], a: [&[i16]; N], b: [&[i32]; N], out: &mut [i16]) {
     let n = src.len();
-    let (out, a, b) = (&mut out[..n], a.map(|a| &a[..n]), b.map(|b| &b[..n]));
+    let (out, a, b) = (&mut out[..n], cut(a, n), cut(b, n));
     let shift = SGRPROJ_SGR_BITS + 5 - SGRPROJ_RST_BITS - u32::from(N == 1);
     for x in 0..n {
         let (mut weight, mut total) = (0i16, 0i32);
@@ -3679,7 +3689,7 @@ fn blend<const N: usize, S: Sample>(src: &[S], a: [&[i16]; N], b: [&[i32]; N], o
 #[inline(never)]
 fn add_guided<S: Sample>(passes: [&[i16]; 2], weights: [i16; 2], max: i16, samples: &mut [S]) {
     const BITS: u32 = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
-    let [five, three] = passes.map(|p| &p[..samples.len()]);
+    let [five, three] = cut(passes, samples.len());
     let [w5, w3] = weights.map(i32::from);
     for (x, sample) in samples.iter_mut().enumerate() {
         let v = i32::from(five[x]) * w5 + i32::from(three[x]) * w3;
