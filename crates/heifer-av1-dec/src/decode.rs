@@ -4168,35 +4168,41 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                     self.paint.dequant[0] = coef;
                 }
             }
-            if narrow {
-                let coefs = &mut *self.paint.coefs_narrow;
-                let too_large = signs.read::<i16>(&mut sd, listed, coefs, size_of::<S>() == 2)?;
-                if let Some((rest, pos, coef)) = too_large {
-                    let before = nonzero[rest + 1..count].iter().map(|&at| at & POSITION);
-                    self.paint.widen(before, bwl, bhl);
-                    self.paint.dequant[pos] = coef;
-                    narrow = false;
-                    listed = &listed[..rest];
+            if listed.is_empty() {
+                // Only a DC, as in many blocks: nothing to call, and one level to clear.
+                self.levels[0] = 0;
+            } else {
+                if narrow {
+                    let coefs = &mut *self.paint.coefs_narrow;
+                    let too_large =
+                        signs.read::<i16>(&mut sd, listed, coefs, size_of::<S>() == 2)?;
+                    if let Some((rest, pos, coef)) = too_large {
+                        let before = nonzero[rest + 1..count].iter().map(|&at| at & POSITION);
+                        self.paint.widen(before, bwl, bhl);
+                        self.paint.dequant[pos] = coef;
+                        narrow = false;
+                        listed = &listed[..rest];
+                    }
                 }
-            }
-            if !narrow {
-                let coefs = self
-                    .paint
-                    .dequant
-                    .first_chunk_mut()
-                    .expect("1024 coefficients");
-                signs.read::<i32>(&mut sd, listed, coefs, false)?;
+                if !narrow {
+                    let coefs = self
+                        .paint
+                        .dequant
+                        .first_chunk_mut()
+                        .expect("1024 coefficients");
+                    signs.read::<i32>(&mut sd, listed, coefs, false)?;
+                }
+                // Sizes known by the compiler: most blocks are small, and a call would cost more.
+                if signs.rows <= 4 {
+                    self.levels[..4 * LEVEL_STRIDE].fill(0);
+                } else if signs.rows <= 8 {
+                    self.levels[..8 * LEVEL_STRIDE].fill(0);
+                } else {
+                    self.levels[..signs.rows.min(32) * LEVEL_STRIDE].fill(0);
+                }
             }
             cul_level = signs.sum;
             rows = signs.rows;
-            // Sizes known by the compiler: most blocks are small, and a call would cost more.
-            if rows <= 4 {
-                self.levels[..4 * LEVEL_STRIDE].fill(0);
-            } else if rows <= 8 {
-                self.levels[..8 * LEVEL_STRIDE].fill(0);
-            } else {
-                self.levels[..rows.min(32) * LEVEL_STRIDE].fill(0);
-            }
             cols = ((signs.positions & ((1 << bwl) - 1)) + 1).next_power_of_two();
             self.sd = sd;
             cul_level = cul_level.min(63);
