@@ -54,6 +54,22 @@ impl ChromaTerms {
     }
 }
 
+/// Fractional bits of the fixed-point conversion, and half a unit.
+const FRAC: u32 = 14;
+const HALF: i32 = 1 << (FRAC - 1);
+
+/// [`ChromaTerms::widen`] for one channel, `NEGATIVE` or not, rounded to whole samples.
+#[inline(always)]
+fn widen_rounded<const NEGATIVE: bool>(out: &mut [i16], t: &[i32], interpolated: usize) {
+    let round = |t: i32| ((if NEGATIVE { -t } else { t } + HALF) >> FRAC) as i16;
+    let (pairs, rest) = out.split_at_mut(interpolated);
+    for ((o, &a), &b) in pairs.chunks_exact_mut(2).zip(t).zip(&t[1..]) {
+        o[0] = round(a);
+        o[1] = round((a + b + 1) >> 1);
+    }
+    rest.fill(round(t[t.len() - 1]));
+}
+
 /// Reusable per-thread row buffers for [`frame_to_rgba_into_with_scratch`].
 #[derive(Debug, Default)]
 pub(crate) struct ColorScratch {
@@ -61,6 +77,7 @@ pub(crate) struct ColorScratch {
     below: ChromaTerms,
     blended: ChromaTerms,
     wide: ChromaTerms,
+    rounded: [Vec<i16>; 3],
 }
 
 /// How to interpret YCbCr samples.
@@ -582,8 +599,6 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     if params.matrix != 0 {
         // Fixed point with FRAC fractional bits. Every step is a plain loop over a row, with the
         // chroma terms kept apart per channel: that is what the compiler vectorizes.
-        const FRAC: u32 = 14;
-        const HALF: i32 = 1 << (FRAC - 1);
         let scale = max_out * f64::from(1u32 << FRAC);
         let fixed = |v: f64| (v * scale).round() as i32;
         let y_base = y_off as i32;
@@ -636,9 +651,12 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         scratch.above.resize(chroma_cols);
         scratch.below.resize(chroma_cols);
         scratch.blended.resize(chroma_cols);
-        if sx == 2 {
+        if sx == 2 && same_scale {
+            scratch.rounded.each_mut().map(|row| row.resize(width, 0));
+        } else if sx == 2 {
             scratch.wide.resize(width);
         }
+        let [wide_r, wide_g, wide_b] = &mut scratch.rounded;
         let (mut above, mut below, blended, wide) = (
             &mut scratch.above,
             &mut scratch.below,
@@ -676,7 +694,26 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             let tg_s = &terms.g;
             let tb_s = &terms.b;
             let luma = luma_row(y);
-            if sx <= 2 {
+            if sx == 2 && same_scale {
+                // The luma term has no fractional bits: only the chroma ones are rounded.
+                widen_rounded::<false>(wide_r, tr_s, done);
+                widen_rounded::<true>(wide_g, tg_s, done);
+                widen_rounded::<false>(wide_b, tb_s, done);
+                let columns = out_row[..width * 4]
+                    .chunks_exact_mut(4)
+                    .zip(luma)
+                    .zip(&*wide_r)
+                    .zip(&*wide_g)
+                    .zip(&*wide_b);
+                for ((((px, &yv), &r), &g), &b) in columns {
+                    let yv = yv.into() as i16;
+                    let add = |t| S::from_u16(yv.wrapping_add(t).clamp(0, max as i16) as u16);
+                    px[0] = add(r);
+                    px[1] = add(g);
+                    px[2] = add(b);
+                    px[3] = alpha;
+                }
+            } else if sx <= 2 {
                 // Widening the terms first leaves one plain loop per pixel, which vectorizes.
                 let wide = if sx == 2 {
                     wide.widen(terms, done);
