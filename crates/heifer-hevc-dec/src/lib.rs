@@ -15,6 +15,7 @@ pub use nal::{access_units, split_annex_b};
 pub use recon::Frame;
 pub use sequence::SequenceDecoder;
 
+mod avx2;
 mod bitreader;
 #[doc(hidden)]
 pub mod cabac;
