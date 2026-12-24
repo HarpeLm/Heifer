@@ -186,9 +186,14 @@ fn copy(data: &[u8], room: &mut usize) -> Option<Vec<u8>> {
 }
 
 fn unpack(data: &[u8], room: &mut usize) -> Option<Vec<u8>> {
-    let data = decode_to_vec(data, *room).ok()?;
-    take(room, data.len())?;
-    Some(data)
+    let Ok(unpacked) = decode_to_vec(data, *room) else {
+        // Data in vain cost time too, up to 1032 times their size: without this, a file full of
+        // them would take minutes.
+        *room -= data.len().saturating_mul(1032).min(*room) / 2;
+        return None;
+    };
+    take(room, unpacked.len())?;
+    Some(unpacked)
 }
 
 fn latin1(text: &[u8], room: &mut usize) -> Option<String> {
@@ -370,10 +375,14 @@ mod tests {
         let file = file(&[(b"zTXt", &bomb), (b"tEXt", b"key\0text")]);
         let mut chunks = crate::chunks::Chunks::new(&file).unwrap();
         let (bomb, small) = (chunks.next().unwrap(), chunks.next().unwrap());
-        let mut room = 2500;
+        let mut room = 4500;
         assert!(metadata.read(&bomb, true, &mut room).is_some());
-        assert!(metadata.read(&bomb, true, &mut room).is_none());
-        assert!(metadata.read(&small, true, &mut room).is_some());
+        assert!(metadata.read(&bomb, true, &mut room).is_some());
+        for _ in 0..9 {
+            assert!(metadata.read(&bomb, true, &mut room).is_none());
+        }
+        assert_eq!(room, 1);
+        assert!(metadata.read(&small, true, &mut room).is_none());
         assert_eq!(metadata.texts.len(), 2);
     }
 }
