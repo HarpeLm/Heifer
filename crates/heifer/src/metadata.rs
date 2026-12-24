@@ -342,7 +342,7 @@ impl<'a> Exif<'a> {
                 } else {
                     (f64::from(n), f64::from(d))
                 };
-                (d != 0.0).then(|| n / d)
+                (d != 0.0).then_some(n / d)
             }
             _ => None,
         }
