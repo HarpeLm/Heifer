@@ -431,7 +431,8 @@ impl<S: Sample> Default for RegionSnapshot<S> {
 /// The bits of the symbols of coefficients, with the CDFs of the current superblock.
 struct TrellisCosts {
     base: [[f64; 4]; 42],
-    br: [[f64; 4]; 21],
+    /// `coeff_br` for each level from 3 to 15.
+    high: [[f64; 16]; 21],
     base_eob: [[f64; 3]; 4],
     extra: [[f64; 2]; 9],
 }
@@ -444,7 +445,15 @@ impl TrellisCosts {
 
         Self {
             base: cdf.coeff_base[tx_ctx][ptype].map(|c| costs(&c.unpacked())),
-            br: cdf.coeff_br[tx_ctx.min(3)][ptype].map(|c| costs(&c.unpacked())),
+            high: cdf.coeff_br[tx_ctx.min(3)][ptype].map(|c| {
+                let br: [f64; 4] = costs(&c.unpacked());
+                // Each symbol of 3 says that another follows, up to 4.
+                std::array::from_fn(|level| match level.wrapping_sub(3) {
+                    rest @ 0..12 => (rest / 3) as f64 * br[3] + br[rest % 3],
+                    12 => 4.0 * br[3],
+                    _ => 0.0,
+                })
+            }),
             base_eob: cdf.coeff_base_eob[tx_ctx][ptype].map(|c| costs(&c)),
             extra: cdf.eob_extra[tx_ctx][ptype].map(|c| costs(&c)),
         }
@@ -453,13 +462,7 @@ impl TrellisCosts {
     /// The bits of `coeff_br` and of the escape code for `level`, over 2.
     #[inline]
     fn high(&self, ctx: usize, level: u32) -> f64 {
-        let br = &self.br[ctx];
-        let rest = level.min(15) - 3;
-        // Each symbol of 3 says that another follows, up to 4.
-        let mut bits = f64::from(rest / 3) * br[3];
-        if rest < 12 {
-            bits += br[rest as usize % 3];
-        }
+        let mut bits = self.high[ctx][level.min(15) as usize];
         if level > 14 {
             bits += f64::from(2 * (32 - (level - 14).leading_zeros()) - 1);
         }
@@ -496,7 +499,9 @@ struct Order {
     near: [usize; 5],
     /// 1 more than the highest of `near`.
     window: usize,
-    /// The length of the levels already coded, whose rows have 4 more columns than the block.
+    /// The length of the rows of the levels already coded, 4 more than those of the block.
+    stride: usize,
+    /// The length of the levels already coded.
     coded: usize,
 }
 
@@ -554,17 +559,22 @@ impl Order {
             reach,
             near,
             window: near.into_iter().max().unwrap_or(0) + 1,
+            stride,
             coded: stride * (h + 4),
         }
     }
 
     /// 1 more than the index in `places` of the last of `levels` that is not 0.
     fn eob(&self, levels: &[i32]) -> usize {
-        let ranks = levels.iter().zip(&self.rank);
-        let last = ranks.fold(0, |last, (&l, &rank)| {
-            last.max(if l == 0 { 0 } else { rank })
-        });
-        last as usize
+        // Eight at a time, which the compiler makes vectors of.
+        let (levels, ranks) = (levels.as_chunks::<8>().0, self.rank.as_chunks::<8>().0);
+        let mut last = [0; 8];
+        for (levels, ranks) in levels.iter().zip(ranks) {
+            for i in 0..8 {
+                last[i] = last[i].max(if levels[i] == 0 { 0 } else { ranks[i] });
+            }
+        }
+        last.into_iter().max().unwrap_or(0) as usize
     }
 
     /// How `coded` holds a level: what `coeff_base` contexts add up in the low bits, and what
@@ -574,16 +584,16 @@ impl Order {
     }
 
     /// The contexts of `coeff_base` and `coeff_br` at `place`, from the levels already coded.
-    #[inline]
+    #[inline(always)]
     fn contexts(&self, place: &Coeff, coded: &[u8]) -> (usize, usize) {
         let at = usize::from(place.at);
         let around = &coded[at..][..self.window];
-        let [a, b, c, d, e] = self.near.map(|n| u32::from(around[n]));
-        let three = a + b + c;
+        let level = |k: usize| u32::from(around[self.near[k]]);
+        let three = level(0) + level(1) + level(2);
         let base = if place.base == Coeff::FIXED {
             0
         } else {
-            let sum = (three + d + e) & 15;
+            let sum = (three + level(3) + level(4)) & 15;
             usize::from(place.base) + sum.div_ceil(2).min(4) as usize
         };
         let br = usize::from(place.br) + (three >> 4).div_ceil(2).min(6) as usize;
@@ -1648,9 +1658,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             SpeedPreset::Fast | SpeedPreset::Medium | SpeedPreset::Thorough => BLOCK_8X8,
             SpeedPreset::Slow => BLOCK_4X4,
         };
-        let allow_rect = self.f.speed == SpeedPreset::Slow
-            || (self.f.speed == SpeedPreset::Medium
-                && (bsize == BLOCK_16X16 || (self.f.base_q_idx >= 120 && bsize == BLOCK_32X32)));
         let allow_ab_4 = self.f.speed == SpeedPreset::Slow;
 
         let mut p_cdf = [0u16; 16];
@@ -1696,7 +1703,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let skip_none_fast = (self.f.speed == SpeedPreset::Fast
             && bsize == BLOCK_64X64
             && luma_var > 400.0)
-            || (self.f.speed == SpeedPreset::Medium && bsize == BLOCK_64X64 && luma_var > 1200.0);
+            || (self.f.speed == SpeedPreset::Medium && bsize == BLOCK_64X64 && luma_var > 300.0);
 
         let mut none_allow_4x4 = true;
         let mut none_skip = false;
@@ -1750,67 +1757,87 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         // 2. PARTITION_SPLIT (with branch-and-bound pruning)
         let allow_split = bsize > min_bsize
             && (self.f.speed != SpeedPreset::Medium || bsize > BLOCK_8X8 || none_allow_4x4);
+        // Once one part costs too much, the others are taken as costing as much.
+        let mut split_cost = f64::INFINITY;
         if allow_split {
             let split_sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
             let split_overhead = self.lambda * sym_bits(&p_cdf, PARTITION_SPLIT);
-            let (c0, rd0) = self.choose_partition(r, c, split_sub);
-            let mut sum_rd = rd0;
-            if sum_rd + split_overhead < best_cost {
-                let (c1, rd1) = self.choose_partition(r, c + half, split_sub);
-                sum_rd += rd1;
-                if sum_rd + split_overhead < best_cost {
-                    let (c2, rd2) = self.choose_partition(r + half, c, split_sub);
-                    sum_rd += rd2;
-                    if sum_rd + split_overhead < best_cost {
-                        let (c3, rd3) = self.choose_partition(r + half, c + half, split_sub);
-                        try_part(
-                            self,
-                            &mut best_cost,
-                            &mut best_node,
-                            &mut best_snap,
-                            PARTITION_SPLIT,
-                            vec![c0, c1, c2, c3],
-                            sum_rd + rd3,
-                        );
-                    }
+            let mut children = Vec::with_capacity(4);
+            let mut sum_rd = 0.0;
+            for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
+                let (child, rd) = self.choose_partition(r + dr, c + dc, split_sub);
+                children.push(child);
+                sum_rd += rd;
+                split_cost = sum_rd * 4.0 / children.len() as f64 + split_overhead;
+                if children.len() < 4 && sum_rd + split_overhead >= best_cost {
+                    break;
                 }
+            }
+            if children.len() == 4 {
+                try_part(
+                    self,
+                    &mut best_cost,
+                    &mut best_node,
+                    &mut best_snap,
+                    PARTITION_SPLIT,
+                    children,
+                    sum_rd,
+                );
             }
             self.restore_region(r, c, num4x4, num4x4, &initial_snap);
         }
 
-        // 3. PARTITION_HORZ and PARTITION_VERT (Medium & Slow)
-        let allow_hv = allow_rect
-            && bsize > min_bsize
-            && (self.f.speed == SpeedPreset::Slow || (!none_skip && bsize == BLOCK_32X32));
-        if allow_hv {
-            for part in [PARTITION_HORZ, PARTITION_VERT] {
-                let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
-                if !self.size_valid(sub) {
-                    continue;
+        // 3. PARTITION_HORZ and PARTITION_VERT. Medium tries the one whose halves vary less, when
+        // neither the whole block nor its four quarters are much better than the other.
+        let halves: &[usize] = match self.f.speed {
+            SpeedPreset::Slow if bsize > min_bsize => &[PARTITION_HORZ, PARTITION_VERT],
+            SpeedPreset::Medium
+                if !none_skip
+                    && matches!(bsize, BLOCK_16X16 | BLOCK_32X32)
+                    && split_cost < none_cost * 1.2
+                    && none_cost < split_cost * 1.2 =>
+            {
+                let variance = |x: usize, y: usize, w: usize, h: usize| {
+                    block_variance_sub(&self.f.source[0], c * 4 + x, r * 4 + y, w, h)
+                };
+                let (w, h) = (vis_w.min(num4x4 * 2), vis_h.min(num4x4 * 2));
+                let horz = variance(0, 0, vis_w, h) + variance(0, h, vis_w, vis_h - h);
+                let vert = variance(0, 0, w, vis_h) + variance(w, 0, vis_w - w, vis_h);
+                if horz < vert {
+                    &[PARTITION_HORZ]
+                } else {
+                    &[PARTITION_VERT]
                 }
-                let p_overhead = self.lambda * sym_bits(&p_cdf, part);
-                let (l0, rd0) = self.encode_block(r, c, sub);
-                if rd0 + p_overhead < best_cost {
-                    let (l1, rd1) = if part == PARTITION_HORZ {
-                        self.encode_block(r + half, c, sub)
-                    } else {
-                        self.encode_block(r, c + half, sub)
-                    };
-                    try_part(
-                        self,
-                        &mut best_cost,
-                        &mut best_node,
-                        &mut best_snap,
-                        part,
-                        vec![
-                            PartitionNode::Leaf(Box::new(l0)),
-                            PartitionNode::Leaf(Box::new(l1)),
-                        ],
-                        rd0 + rd1,
-                    );
-                }
-                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
             }
+            _ => &[],
+        };
+        for &part in halves {
+            let sub = usize::from(PARTITION_SUBSIZE[part][bsize]);
+            if !self.size_valid(sub) {
+                continue;
+            }
+            let p_overhead = self.lambda * sym_bits(&p_cdf, part);
+            let (l0, rd0) = self.encode_block(r, c, sub);
+            if rd0 + p_overhead < best_cost {
+                let (l1, rd1) = if part == PARTITION_HORZ {
+                    self.encode_block(r + half, c, sub)
+                } else {
+                    self.encode_block(r, c + half, sub)
+                };
+                try_part(
+                    self,
+                    &mut best_cost,
+                    &mut best_node,
+                    &mut best_snap,
+                    part,
+                    vec![
+                        PartitionNode::Leaf(Box::new(l0)),
+                        PartitionNode::Leaf(Box::new(l1)),
+                    ],
+                    rd0 + rd1,
+                );
+            }
+            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
         }
 
         // 4. 3-way (HORZ_A/B, VERT_A/B) and 4-way (HORZ_4, VERT_4) on Slow when splitting helped
@@ -2274,7 +2301,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             1
         } else if self.f.speed == SpeedPreset::Slow {
             2
-        } else if size > BLOCK_32X32 {
+        } else if size > BLOCK_32X32 || (bw != bh && !lossless) {
             0
         } else {
             1
@@ -2364,8 +2391,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         }
                     }
                 }
+                // A block of 32x32 that is far from the source will be split.
+                let coarse = size == BLOCK_32X32
+                    && best_luma_sse as f64 > 0.02 * self.q_step_sq * (vis_w * vis_h) as f64;
                 if self.f.speed == SpeedPreset::Medium
-                    && (cand_idx > 0 || best_y_txbs.iter().all(|t| t.eob == 0))
+                    && (cand_idx > 0 || coarse || best_y_txbs.iter().all(|t| t.eob == 0))
                 {
                     break;
                 }
@@ -4284,11 +4314,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let base_cost = &costs.base[base_ctx];
 
             let l_init = self.dequant_buf[p].unsigned_abs();
-            if l_init == 0 {
-                self.rdoq_rd_kept[i] = d0 + lambda * base_cost[0];
-                self.rdoq_eob_diff[i] = 0.0;
-                continue;
-            }
 
             let mut q = if p == 0 { dc_q } else { ac_q };
             if let Some(m) = qm {
@@ -4300,55 +4325,50 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 1.0
             };
 
-            let (cands, n_cands): ([u32; 3], usize) = if l_init == 1 {
-                ([0, 1, 0], 2)
-            } else if l_init == 2 {
-                ([0, 1, 2], 3)
-            } else {
-                ([l_init - 1, l_init, 0], 2)
+            let rd_of = |level: u32, br_bits: f64| {
+                let deq = f64::from((level.wrapping_mul(q) & 0xFF_FFFF) >> shift);
+                let diff = c_abs - deq;
+                let bits = base_cost[level.min(3) as usize] + sign_bits + br_bits;
+                sse_scale * diff * diff + lambda * bits
             };
-
-            let mut best_rd = f64::INFINITY;
-            let mut best_l = l_init;
-            let mut best_base_bits = 0.0f64;
-            for &cand in &cands[..n_cands] {
-                let base_bits = base_cost[cand.min(3) as usize];
-                let (d, r) = if cand == 0 {
-                    (d0, base_bits)
-                } else {
-                    let deq = f64::from((cand.wrapping_mul(q) & 0xFF_FFFF) >> shift);
-                    let diff = c_abs - deq;
-                    let d = sse_scale * diff * diff;
-                    let br_bits = if cand > 2 {
-                        costs.high(br_ctx, cand)
+            let zero_rd = d0 + lambda * base_cost[0];
+            let (best_rd, best_l) = if l_init <= 2 {
+                // Computing the two others even when they are not candidates costs less than
+                // the branches, which are hard to predict.
+                let one_rd = rd_of(1, 0.0);
+                let two_rd = rd_of(2, 0.0);
+                let one = l_init >= 1 && one_rd < zero_rd;
+                let (rd, level) = if one { (one_rd, 1) } else { (zero_rd, 0) };
+                let two = l_init == 2 && two_rd < rd;
+                if two { (two_rd, 2) } else { (rd, level) }
+            } else {
+                let high = |level: u32| {
+                    if level > 2 {
+                        costs.high(br_ctx, level)
                     } else {
                         0.0
-                    };
-                    (d, base_bits + sign_bits + br_bits)
+                    }
                 };
-                let rd = d + lambda * r;
-                if rd < best_rd {
-                    best_rd = rd;
-                    best_l = cand;
-                    best_base_bits = base_bits;
+                let lower_rd = rd_of(l_init - 1, high(l_init - 1));
+                let rd = rd_of(l_init, high(l_init));
+                if rd < lower_rd {
+                    (rd, l_init)
+                } else {
+                    (lower_rd, l_init - 1)
                 }
-            }
+            };
 
             self.rdoq_rd_kept[i] = best_rd;
-            self.dequant_buf[p] = if best_l == 0 {
-                0
-            } else if c_raw < 0 {
+            self.dequant_buf[p] = if c_raw < 0 {
                 -(best_l as i32)
             } else {
                 best_l as i32
             };
             self.rdoq_coded[usize::from(place.at)] = Order::packed(best_l);
-            if best_l > 0 {
-                let eob_base = costs.base_eob[eob_ctx(i + 1, area)][best_l.min(3) as usize - 1];
-                self.rdoq_eob_diff[i] = eob_base - best_base_bits;
-            } else {
-                self.rdoq_eob_diff[i] = 0.0;
-            }
+            // Unused for a level of 0, which cannot be the last.
+            let last = (best_l.min(3) as usize).max(1);
+            self.rdoq_eob_diff[i] =
+                costs.base_eob[eob_ctx(i + 1, area)][last - 1] - base_cost[last];
         }
 
         let mut best_rd = total_d_zero + lambda * skip_bits_1;
@@ -4408,6 +4428,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let order = Order::of(tx, t.tx_type);
         let coded = &mut self.rdoq_coded[..order.coded];
         coded.fill(0);
+        for (row, levels) in coded
+            .chunks_exact_mut(order.stride)
+            .zip(t.levels.chunks(order.stride - 4))
+        {
+            for (packed, level) in row.iter_mut().zip(levels) {
+                *packed = Order::packed(level.unsigned_abs());
+            }
+        }
         for (i, place) in order.places[..eob].iter().enumerate().rev() {
             let (base_ctx, br_ctx) = order.contexts(place, coded);
             let level = t.levels[usize::from(place.pos)].unsigned_abs();
@@ -4419,7 +4447,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if level > 0 {
                 // The sign.
                 bits += 1.0;
-                coded[usize::from(place.at)] = Order::packed(level);
                 if level > 2 {
                     bits += costs.high(br_ctx, level);
                 }
