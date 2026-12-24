@@ -643,7 +643,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             reading.state.take()
         } else {
             let state = reading.state.as_ref();
-            state.map(|state| Box::new(state.tile_state(tile, false)))
+            state.map(|state| Box::new(state.tile_state(tile, false, false)))
         };
         drop(reading);
         let painter = Painter::new(self.frame.sequence.color.bit_depth.into(), self.sub());
