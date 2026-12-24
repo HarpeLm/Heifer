@@ -2,7 +2,7 @@
 name = "heifer-webp-dec"
 description = "Pure-Rust WebP decoder: lossy, lossless, alpha and animation — no C/libwebp dependency, no unsafe code"
 readme = "README.md"
-version.workspace = true
+version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
