@@ -83,13 +83,19 @@ impl<'a> SymbolDecoder<'a> {
         macro_rules! sized {
             ($($few:literal)*; $($len:literal)*) => {
                 match cdf.len() {
-                    $($len => <&mut [u16; $len]>::try_from(cdf).map(|cdf| self.symbol_of_many(cdf)),)*
-                    $($few => <&mut [u16; $few]>::try_from(cdf).map(|cdf| self.symbol(cdf)),)*
+                    $($len => {
+                        let cdf: &mut [u16; $len] = cdf.first_chunk_mut().expect("its length");
+                        self.symbol_of_many(cdf)
+                    })*
+                    $($few => {
+                        let cdf: &mut [u16; $few] = cdf.first_chunk_mut().expect("its length");
+                        self.symbol(cdf)
+                    })*
                     _ => return Err(Error::Invalid("CDF size")),
                 }
             };
         }
-        Ok(sized!(3 4 5; 6 7 8 9 10 11 12 13 14 15 16 17).unwrap_or_default())
+        Ok(sized!(3 4 5; 6 7 8 9 10 11 12 13 14 15 16 17))
     }
 
     /// [`SymbolDecoder::symbol`] for the CDFs that are read less often, whose copies would make
