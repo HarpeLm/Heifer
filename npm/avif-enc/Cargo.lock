@@ -24,6 +24,7 @@ dependencies = [
  "heifer-hevc-dec",
  "heifer-hevc-enc",
  "heifer-isobmff",
+ "multiversion",
 ]
 
 [[package]]
@@ -44,12 +45,16 @@ version = "1.9.0"
 [[package]]
 name = "heifer-hevc-dec"
 version = "1.9.0"
+dependencies = [
+ "multiversion",
+]
 
 [[package]]
 name = "heifer-hevc-enc"
 version = "1.9.0"
 dependencies = [
  "heifer-hevc-dec",
+ "multiversion",
 ]
 
 [[package]]
@@ -62,6 +67,27 @@ version = "0.0.0"
 dependencies = [
  "heifer",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "multiversion"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18f07d0ab403c0c662001890da44da2500990d86e15788489cf9a94895f19e4e"
+dependencies = [
+ "multiversion-macros",
+]
+
+[[package]]
+name = "multiversion-macros"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e521b4032cf166c0d10a5d8598abd9858696612b9e2a4576ef97c7af4626bd6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn",
 ]
 
 [[package]]
