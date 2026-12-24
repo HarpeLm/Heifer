@@ -1025,11 +1025,16 @@ impl Picture<'_> {
         levels: &[[i16; N]; N],
         quantizer: &Quantizer,
     ) -> [[i32; N]; N] {
+        let mut c = [[0; N]; N];
+        for (c, &l) in c.as_flattened_mut().iter_mut().zip(levels.as_flattened()) {
+            *c = quantizer.restore(l);
+        }
         if skip {
             let shift = 20 - self.bit_depth;
-            return levels.map(|row| {
-                row.map(|l| ((quantizer.restore(l) << 7) + (1 << (shift - 1))) >> shift)
-            });
+            for c in c.as_flattened_mut() {
+                *c = ((*c << 7) + (1 << (shift - 1))) >> shift;
+            }
+            return c;
         }
         // The extent of the levels.
         let (mut width, mut height) = (0, 0);
@@ -1049,7 +1054,6 @@ impl Picture<'_> {
                 width = i + 1;
             }
         }
-        let c = levels.map(|row| row.map(|l| quantizer.restore(l)));
         if !luma || N > 4 {
             return inverse::<N, H>(&c, (width, height), self.bit_depth);
         }
