@@ -41,9 +41,10 @@ enum Task {
 /// What a task did, but for what the frame keeps.
 enum Outcome {
     Done,
-    /// Rows of luma that the row needs of each reference frame and, once all the tiles are read,
-    /// how the frame is filtered.
-    Read([u32; 8], Option<Filters>),
+    /// How the frame is filtered.
+    Begun(Filters),
+    /// Rows of luma that the row needs of each reference frame.
+    Read([u32; 8]),
     /// The frame is decoded.
     Decoded(Option<NativePicture>),
 }
@@ -88,7 +89,7 @@ struct Progress {
     begun: bool,
     tiles: Vec<Unread>,
     rows: Vec<Row>,
-    /// As in `Outcome::Read`.
+    /// Known from `Task::Begin`.
     filters: Option<Filters>,
     /// Rows that `Task::Finish` and `Task::Restore` have done, and whether they run.
     finished: usize,
@@ -407,14 +408,15 @@ impl Progress {
             Task::Begin | Task::Whole => {
                 self.alone = false;
                 self.begun = true;
+                if let Outcome::Begun(filters) = outcome {
+                    self.filters = Some(*filters);
+                }
             }
             Task::Read { tile, row } => {
                 self.tiles[tile].busy = false;
                 self.tiles[tile].rows.start = row + 1;
                 self.rows[row].unread -= 1;
-                if let Outcome::Read(needs, filters) = outcome {
-                    // The last tile read may not be the last one to get here.
-                    self.filters = self.filters.or(*filters);
+                if let Outcome::Read(needs) = outcome {
                     for (all, needs) in self.rows[row].needs.iter_mut().zip(needs) {
                         *all = (*all).max(*needs);
                     }
@@ -445,9 +447,13 @@ struct Coded<'a, S: Sample> {
     begun: OnceLock<(mc::Refs, Arc<MotionField>)>,
     tiles: Vec<Mutex<Option<TileDecoder<'a, S>>>>,
     reading: Mutex<Reading<'a, S>>,
-    /// Once everything is read, if the rows are filtered one by one.
-    filters: OnceLock<(Box<FrameState<'a, S>>, filter::RowFilters<S>)>,
+    /// If the rows are filtered one by one. The state has nothing of the blocks.
+    filters: OnceLock<(FrameState<'a, S>, filter::RowFilters<S>)>,
     rows: Vec<Mutex<RowSamples<S>>>,
+    /// What the filters need of the blocks of each row, and of those just above it.
+    blocks: Vec<Mutex<Option<FrameState<'a, S>>>>,
+    /// The loop restoration units read.
+    lr_units: Mutex<[Vec<LrUnit>; 3]>,
     /// The last lines of the planes of each row, before the filters: the next row is predicted from
     /// them.
     last_lines: Vec<OnceLock<Vec<Vec<S>>>>,
@@ -519,6 +525,8 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             }),
             filters: OnceLock::new(),
             rows: (0..rows).map(|_| Mutex::new(empty())).collect(),
+            blocks: (0..rows).map(|_| Mutex::new(None)).collect(),
+            lr_units: Mutex::default(),
             last_lines: (0..rows).map(|_| OnceLock::new()).collect(),
             seam: Mutex::new(None),
             edges: (0..rows).map(|_| OnceLock::new()).collect(),
@@ -550,15 +558,81 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             let picture = decode_coded(frame, &self.slots, 1, self.max_pixels, &self.out)?;
             return Ok(self.publish(picture));
         }
-        let state = begin::<S>(frame, &self.slots, self.max_pixels, false, true)?;
+        let fh = &frame.header;
+        // What the filters read of the blocks is put together row by row, unless the frame is upscaled.
+        let by_rows = fh.upscaled_width == fh.frame_width;
+        let whole = frame.tiles.len() == 1 || !by_rows || fh.segmentation.enabled;
+        let mut state = begin::<S>(frame, &self.slots, self.max_pixels, false, whole)?;
         if frame.header.disable_frame_end_update_cdf {
             let _ = self.out.cdfs.set(Box::new(Cdfs::clone(&state.cdfs)));
         }
         let _ = self
             .begun
             .set((state.refs.clone(), Arc::clone(&state.motion_field)));
+        let how = if let Some(filters) = Self::row_filters(&state) {
+            // The tiles log their units instead.
+            *lock(&self.lr_units) = std::mem::take(&mut state.lr_units);
+            let restores = filters.1.restores;
+            let _ = self.filters.set(filters);
+            if restores {
+                Filters::Restored
+            } else {
+                Filters::Rows
+            }
+        } else {
+            Filters::Whole
+        };
         lock(&self.reading).state = Some(state);
-        Ok(Outcome::Done)
+        Ok(Outcome::Begun(how))
+    }
+
+    /// The filters of the rows, with a state that has nothing of the blocks: none is read yet, and
+    /// the header tells what they may need.
+    fn row_filters(f: &FrameState<'a, S>) -> Option<(FrameState<'a, S>, filter::RowFilters<S>)> {
+        let (fh, cdef) = (f.fh, &f.fh.cdef);
+        let mut state = FrameState::for_row_merge(f.seq, fh, Arc::clone(&f.cdfs), 0..0, 0..0, true);
+        let strengths = [
+            cdef.y_pri_strength,
+            cdef.y_sec_strength,
+            cdef.uv_pri_strength,
+            cdef.uv_sec_strength,
+        ];
+        // As if one block used each filter.
+        if strengths.iter().flatten().any(|&s| s != 0) {
+            state.cdef_idx = vec![0];
+        }
+        let types = &fh.restoration.types[..f.num_planes];
+        if types.iter().any(|&t| t != RestorationType::None) {
+            state.lr_units[0] = vec![LrUnit {
+                kind: 1,
+                ..LrUnit::default()
+            }];
+        }
+        let filters = filter::RowFilters::new(&state)?;
+        Some((state, filters))
+    }
+
+    /// Keeps what the filters need of the blocks of `row` that `tile` has just read.
+    fn keep_blocks(&self, tile: &mut FrameState<'a, S>, row: usize) {
+        let sb4 = superblock(self.frame);
+        // Those above come from the same tile, but for its last row: the next one is in another.
+        let last = (row + 1) * sb4 >= tile.mi_row_end;
+        for row in (row..self.rows.len()).take(1 + usize::from(last)) {
+            // The rows of units are rounded up to 32: with superblocks of 64, those above are free.
+            let rows = (row * sb4).saturating_sub(16)..(row + 1) * sb4;
+            let mut blocks = lock(&self.blocks[row]);
+            let state = blocks.get_or_insert_with(|| {
+                let cols = 0..tile.mi_cols;
+                FrameState::for_row_merge(tile.seq, tile.fh, tile.cdfs.clone(), rows, cols, true)
+            });
+            state.merge_filter_only(tile);
+        }
+        if !tile.lr_written.is_empty() {
+            let mut units = lock(&self.lr_units);
+            for (plane, index, unit) in tile.lr_written.drain(..) {
+                units[plane][index] = unit;
+            }
+        }
     }
 
     /// The decoder of a tile that nothing is read of.
@@ -588,6 +662,9 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         tile.decode_row(row * sb4, sb4)?;
         let read = tile.queue.take().unwrap_or_default().row;
         let needs = read.needs;
+        if self.filters.get().is_some() {
+            self.keep_blocks(&mut tile.f, row);
+        }
         let ats = (row * sb4 / 16..end.min(tile.f.mi_rows).div_ceil(16)).map(|at| {
             let mvs = tile.f.mvs_to_save(at)?;
             Some((at, mvs))
@@ -603,7 +680,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         drop(samples);
         if end < tile.row_end {
             *slot = Some(tile);
-            return Ok(Outcome::Read(needs, None));
+            return Ok(Outcome::Read(needs));
         }
         tile.sd.finish()?;
         if keeps_cdfs(&self.frame.header, num) {
@@ -611,28 +688,21 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         }
         let mut reading = lock(&self.reading);
         if let Some(state) = &mut reading.state {
-            state.merge(&tile.f);
+            if !state.skips.is_empty() {
+                state.merge(&tile.f);
+            }
         } else {
             reading.state = Some(tile.f);
         }
         reading.left -= 1;
-        if reading.left > 0 {
-            return Ok(Outcome::Read(needs, None));
+        if reading.left == 0 {
+            let state = reading.state.as_ref().ok_or(MISSING)?;
+            state.save_symbols(&self.out, None);
+            if self.filters.get().is_some() {
+                reading.state = None;
+            }
         }
-        let state = reading.state.take().ok_or(MISSING)?;
-        state.save_symbols(&self.out, None);
-        let filters = filter::RowFilters::new(&state);
-        let how = match &filters {
-            None => Filters::Whole,
-            Some(filters) if filters.restores => Filters::Restored,
-            Some(_) => Filters::Rows,
-        };
-        if let Some(filters) = filters {
-            let _ = self.filters.set((state, filters));
-        } else {
-            reading.state = Some(state);
-        }
-        Ok(Outcome::Read(needs, Some(how)))
+        Ok(Outcome::Read(needs))
     }
 
     /// Puts together the motion vectors that all the tiles of a row of superblocks keep.
@@ -698,8 +768,12 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     }
 
     fn deblock(&self, row: usize) -> Result<Outcome, Error> {
-        let (state, filters) = self.filters.get().ok_or(MISSING)?;
-        filters.deblock(state, &mut lock(&self.rows[row]).bands(row));
+        let (_, filters) = self.filters.get().ok_or(MISSING)?;
+        // In the same order as `finish()`.
+        let mut samples = lock(&self.rows[row]);
+        let blocks = lock(&self.blocks[row]);
+        let blocks = blocks.as_ref().ok_or(MISSING)?;
+        filters.deblock(blocks, &mut samples.bands(row));
         Ok(Outcome::Done)
     }
 
@@ -707,15 +781,21 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let (state, filters) = self.filters.get().ok_or(MISSING)?;
         let mut samples = lock(&self.rows[row]);
         let mut seam = lock(&self.seam);
-        let after = self.rows.get(row + 1).and_then(|next| {
-            let mut next = lock(next);
-            filters.seam(state, &mut samples.bands(row), &mut next.bands(row + 1))
-        });
+        let blocks = lock(&self.blocks[row]).take().ok_or(MISSING)?;
+        let after = match self.rows.get(row + 1) {
+            Some(next) => {
+                let mut next = lock(next);
+                let below = lock(&self.blocks[row + 1]);
+                let below = below.as_ref().ok_or(MISSING)?;
+                filters.seam(below, &mut samples.bands(row), &mut next.bands(row + 1))
+            }
+            None => None,
+        };
         let mut bands = samples.bands(row);
         if filters.restores {
             let _ = self.edges[row].set(state.row_edges(&bands));
         }
-        filters.cdef(state, &mut bands, seam.as_ref(), after.as_ref());
+        filters.cdef(&blocks, &mut bands, seam.as_ref(), after.as_ref());
         *seam = after;
         if filters.restores {
             return Ok(Outcome::Done);
@@ -729,8 +809,10 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let before = row.checked_sub(1);
         let mut above = before.map(|before| lock(&self.rows[before]));
         let mut samples = lock(&self.rows[row]);
+        // A copy: other rows may be read meanwhile.
+        let units = lock(&self.lr_units).clone();
         state.restore_row(
-            &state.lr_units,
+            &units,
             above.as_mut().map(|s| s.bands(row - 1)).as_deref_mut(),
             &mut samples.bands(row),
             before.map(edges).transpose()?,
