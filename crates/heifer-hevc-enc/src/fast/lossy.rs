@@ -558,7 +558,7 @@ impl Picture<'_> {
         // Flat areas stop at the first blocks tried.
         let mut whole = (u32::MAX, 0);
         if flat {
-            whole = self.try_block::<32, 16>(x, y, &quantizers[3], modes);
+            whole = Self::try_block::<32, 16>(self, x, y, &quantizers[3], modes);
         }
         let mut split = 0;
         if whole.0 > ENOUGH_32 * BIT {
@@ -568,7 +568,7 @@ impl Picture<'_> {
             }
             // Where a quarter was split, the whole never wins.
             if !flat && units.len() == first + 4 {
-                whole = self.try_block::<32, 16>(x, y, &quantizers[3], modes);
+                whole = Self::try_block::<32, 16>(self, x, y, &quantizers[3], modes);
             }
         }
         if whole.0 <= split || split == 0 {
@@ -588,12 +588,12 @@ impl Picture<'_> {
         units: &mut Vec<Unit>,
     ) -> u32 {
         let first = units.len();
-        let (whole, mode) = self.try_block::<16, 8>(x, y, &quantizers[2], modes);
+        let (whole, mode) = Self::try_block::<16, 8>(self, x, y, &quantizers[2], modes);
         if whole > ENOUGH_16 * BIT {
             let mut split = 0;
             for k in 0..4 {
                 let (x, y) = (x + (k & 1) * 8, y + (k >> 1) * 8);
-                let (cost, mode) = self.try_block::<8, 4>(x, y, &quantizers[1], modes);
+                let (cost, mode) = Self::try_block::<8, 4>(self, x, y, &quantizers[1], modes);
                 modes.set(x, y, 8, mode);
                 let mut unit = Unit::new(x, y, 3, mode);
                 split += self.try_small(&mut unit, cost, &quantizers[0], modes);
@@ -685,21 +685,25 @@ impl Picture<'_> {
     }
 
     /// The best mode of a block by its Hadamard cost, and its estimated cost.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+    )]
     #[inline(never)]
     fn try_block<const N: usize, const H: usize>(
-        &self,
+        picture: &Picture<'_>,
         x: usize,
         y: usize,
         quantizer: &Quantizer,
         modes: &Modes,
     ) -> (u32, u8) {
-        let p = &self.src[0];
+        let p = &picture.src[0];
         let at = p.at(x, y);
         let mut refs = Refs::EMPTY;
-        let around = Around::new(x, y, N, self.width);
-        refs.read(&p.samples, p.width, at, N, around, self.bit_depth);
+        let around = Around::new(x, y, N, picture.width);
+        refs.read(&p.samples, p.width, at, N, around, picture.bit_depth);
         let mut smoothed = Refs::EMPTY;
-        if N < 32 || !refs.strong(self.bit_depth, &mut smoothed) {
+        if N < 32 || !refs.strong(picture.bit_depth, &mut smoothed) {
             refs.smooth(N, &mut smoothed);
         }
         let mut source = [[[0i16; N]; N]; 2];
@@ -713,12 +717,12 @@ impl Picture<'_> {
         let likely = modes.likely(x, y);
         // One step of the quantizer is worth this many bits of mode.
         let bit = (1u32 << (quantizer.shift + FRACTION)) / quantizer.scale;
-        let bit = (bit >> (15 - u32::from(self.bit_depth) - N.ilog2())) * MODE_BIT / 64;
+        let bit = (bit >> (15 - u32::from(picture.bit_depth) - N.ilog2())) * MODE_BIT / 64;
         let mut best = (u32::MAX, 0, [[0i16; N]; N]);
         let mut attempt = |mode: u8| {
             let refs = if smooths(mode, N) { &smoothed } else { &refs };
             let mut pred = [[0u16; N]; N];
-            predict(refs, mode, N < 32, (1 << self.bit_depth) - 1, &mut pred);
+            predict(refs, mode, N < 32, (1 << picture.bit_depth) - 1, &mut pred);
             let mut r = source[usize::from((2..18).contains(&mode))];
             for (r, &p) in r.as_flattened_mut().iter_mut().zip(pred.as_flattened()) {
                 *r -= p as i16;
@@ -729,7 +733,7 @@ impl Picture<'_> {
                 None => 6 * bit,
             };
             let limit = best.0.saturating_sub(bits);
-            let cost = bits + search::hadamard(&r, self.bit_depth, limit);
+            let cost = bits + search::hadamard(&r, picture.bit_depth, limit);
             if cost < best.0 {
                 best = (cost, mode, r);
             }
@@ -752,7 +756,7 @@ impl Picture<'_> {
         }
         let (_, mode, r) = best;
         let bits = if likely.contains(&mode) { 3 } else { 6 } + 3;
-        let c = forward::<N, H>(&r.map(|row| row.map(i32::from)), self.bit_depth);
+        let c = forward::<N, H>(&r.map(|row| row.map(i32::from)), picture.bit_depth);
         (rate_distortion(&c, quantizer) + bits * BIT, mode)
     }
 
@@ -766,10 +770,10 @@ impl Picture<'_> {
         let mut coded = [[false; 3]; 4];
         let code = |at: (usize, usize, usize, u8, bool), k, log2, block: &mut Block<'_>| match log2
         {
-            2 => self.code_block::<4, 2>(at, k, block),
-            3 => self.code_block::<8, 4>(at, k, block),
-            4 => self.code_block::<16, 8>(at, k, block),
-            _ => self.code_block::<32, 16>(at, k, block),
+            2 => Self::code_block::<4, 2>(self, at, k, block),
+            3 => Self::code_block::<8, 4>(self, at, k, block),
+            4 => Self::code_block::<16, 8>(self, at, k, block),
+            _ => Self::code_block::<32, 16>(self, at, k, block),
         };
         let place = |k: usize| (unit.x + ((k & 1) << log2), unit.y + ((k >> 1) << log2));
         let of_luma = 1 << (2 * (log2 - 2));
@@ -804,10 +808,10 @@ impl Picture<'_> {
                     unit.log2 - self.half as u8
                 };
                 chroma_modes[k] = match whole {
-                    2 => self.chroma_mode::<4, 2>(costs, (x, y), mode, block),
-                    3 => self.chroma_mode::<8, 4>(costs, (x, y), mode, block),
-                    4 => self.chroma_mode::<16, 8>(costs, (x, y), mode, block),
-                    _ => self.chroma_mode::<32, 16>(costs, (x, y), mode, block),
+                    2 => Self::chroma_mode::<4, 2>(self, costs, (x, y), mode, block),
+                    3 => Self::chroma_mode::<8, 4>(self, costs, (x, y), mode, block),
+                    4 => Self::chroma_mode::<16, 8>(self, costs, (x, y), mode, block),
+                    _ => Self::chroma_mode::<32, 16>(self, costs, (x, y), mode, block),
                 };
             }
             for c in 1..3 {
@@ -1025,11 +1029,16 @@ impl Picture<'_> {
         levels: &[[i16; N]; N],
         quantizer: &Quantizer,
     ) -> [[i32; N]; N] {
+        let mut c = [[0; N]; N];
+        for (c, &l) in c.as_flattened_mut().iter_mut().zip(levels.as_flattened()) {
+            *c = quantizer.restore(l);
+        }
         if skip {
             let shift = 20 - self.bit_depth;
-            return levels.map(|row| {
-                row.map(|l| ((quantizer.restore(l) << 7) + (1 << (shift - 1))) >> shift)
-            });
+            for c in c.as_flattened_mut() {
+                *c = ((*c << 7) + (1 << (shift - 1))) >> shift;
+            }
+            return c;
         }
         // The extent of the levels.
         let (mut width, mut height) = (0, 0);
@@ -1049,7 +1058,6 @@ impl Picture<'_> {
                 width = i + 1;
             }
         }
-        let c = levels.map(|row| row.map(|l| quantizer.restore(l)));
         if !luma || N > 4 {
             return inverse::<N, H>(&c, (width, height), self.bit_depth);
         }
@@ -1107,26 +1115,30 @@ impl Picture<'_> {
 
     /// Predicts, transforms, quantizes and decodes the block of plane `c` of the unit at `(x, y)`,
     /// whose levels go from the 4×4 block `first` of the buffer on; returns whether it has levels.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+    )]
     #[inline(never)]
     fn code_block<const N: usize, const H: usize>(
-        &self,
+        picture: &Picture<'_>,
         (c, x, y, mode, skip): (usize, usize, usize, u8, bool),
         first: usize,
         block: &mut Block<'_>,
     ) -> bool {
-        let half = if c > 0 { self.half } else { 0 };
-        let stride = self.width >> half;
+        let half = if c > 0 { picture.half } else { 0 };
+        let stride = picture.width >> half;
         let at = (((y - block.y0) >> half) + 1) * stride + (x >> half);
-        let max = (1 << self.bit_depth) - 1;
-        let refs = self.references::<N>((c, x, y), block);
-        let (pred, mut r) = self.difference::<N>((c, x, y, mode), &refs);
+        let max = (1 << picture.bit_depth) - 1;
+        let refs = picture.references::<N>((c, x, y), block);
+        let (pred, mut r) = picture.difference::<N>((c, x, y, mode), &refs);
         let decoded = &mut block.decoded[c];
         let log2 = N.ilog2() as u8;
         let quantizer = block.quantizers[c][usize::from(log2) - 2];
         // No weight of the transform is above 90, so this bounds the coefficients. Below a level,
         // as in flat areas, the prediction stands.
         let sum: u32 = r.as_flattened().iter().map(|v| v.unsigned_abs()).sum();
-        let scale = 2 * N.ilog2() + u32::from(self.bit_depth) - 3;
+        let scale = 2 * N.ilog2() + u32::from(picture.bit_depth) - 3;
         let bound = ((u64::from(sum) * 90 * 90) >> scale) + 2;
         if !skip && bound < 1 << 15 && quantizer.exact(bound as i32) + ROUND < 1 << FRACTION {
             for (j, p) in pred.iter().enumerate() {
@@ -1135,16 +1147,16 @@ impl Picture<'_> {
             return false;
         }
         let coefficients = if skip {
-            r.map(|row| row.map(|v| v << (15 - self.bit_depth - log2)))
+            r.map(|row| row.map(|v| v << (15 - picture.bit_depth - log2)))
         } else {
-            self.transform::<N, H>(c == 0, &r)
+            picture.transform::<N, H>(c == 0, &r)
         };
         let mut levels = [[0i16; N]; N];
         let mut exact = [[0u16; N]; N];
         let scan = if c == 0 {
             scan_of(mode, log2)
         } else {
-            self.chroma_scan(mode, log2)
+            picture.chroma_scan(mode, log2)
         };
         let out = &mut block.levels[c][first..][..N * N / 16];
         let fine = &mut block.exact[..N * N / 16];
@@ -1171,7 +1183,7 @@ impl Picture<'_> {
             hide_signs(&coefficients, scan, out, fine);
             levels = from_blocks(out);
             any = levels.as_flattened().iter().fold(0, |a, l| a | l) != 0;
-            r = self.restore::<N, H>(c == 0, skip, &levels, &quantizer);
+            r = picture.restore::<N, H>(c == 0, skip, &levels, &quantizer);
         } else {
             r = [[0; N]; N];
         }
@@ -1216,6 +1228,10 @@ struct Block<'a> {
 }
 
 /// The angular mode along the main direction of a block, from the gradients of its samples.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn direction<const N: usize>(s: &[[i16; N]; N]) -> u8 {
     let (mut xx, mut yy, mut xy) = (0i32, 0i32, 0i32);
     for (a, b) in s.iter().zip(&s[1..]) {
