@@ -10,7 +10,10 @@ fuzz_target!(|data: &[u8]| {
     let options = DecodeOptions::new()
         .with_verify_hash(true)
         .with_max_pixels(1 << 17);
-    let _ = decode_picture(data, options);
+    // Rows of blocks decoded on several threads give the same picture, or fail too.
+    let picture = decode_picture(data, options).ok();
+    let threaded = decode_picture(data, options.with_max_threads(4)).ok();
+    assert!(picture == threaded, "the picture depends on the threads");
     // The same bytes as a sequence: inter prediction, reference pictures, POC, TMVP and bumping.
     let mut decoder = SequenceDecoder::new(options);
     let mut display_decoder = SequenceDecoder::new(options);

@@ -99,7 +99,8 @@ pub struct DecodeWorkspace {
 /// The threads worth using for a picture, `max_threads` at most: they only pay for themselves on
 /// pictures of some size.
 pub(crate) fn picture_threads(sps: &Sps, max_threads: usize) -> usize {
-    const PIXELS_PER_THREAD: usize = 1 << 17;
+    // Fuzzed pictures are small: they would never use threads.
+    const PIXELS_PER_THREAD: usize = if cfg!(fuzzing) { 1 << 10 } else { 1 << 17 };
     let (w, h) = (
         sps.pic_width_in_luma_samples,
         sps.pic_height_in_luma_samples,

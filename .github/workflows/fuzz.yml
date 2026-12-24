@@ -27,28 +27,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 20 entries: GitHub runs no more jobs at the same time, others would wait for hours.
+        # Every target of fuzz/Cargo.toml, and a second machine for the newest or deepest code. 20 entries:
+        # GitHub runs no more jobs at the same time, others would wait for hours.
         include:
           - { target: hevc,          shard: 1 }
+          - { target: hevc,          shard: 2, overflow_checks: true }
           - { target: decode,        shard: 1 }
           - { target: parallel,      shard: 1 }
           - { target: container,     shard: 1 }
           - { target: cabac,         shard: 1 }
           - { target: encode,        shard: 1 }
+          - { target: encode,        shard: 2, overflow_checks: true }
           - { target: info,          shard: 1 }
           - { target: image_decoder, shard: 1 }
-          - { target: preview,       shard: 1 }
-          - { target: preview,       shard: 2, overflow_checks: true }
+          - { target: preview,       shard: 1, overflow_checks: true }
           - { target: gain_map,      shard: 1 }
           - { target: av1,           shard: 1 }
-          - { target: av1,           shard: 2 }
-          - { target: av1,           shard: 3, overflow_checks: true }
-          - { target: av1_encode,    shard: 1 }
-          - { target: av1_encode,    shard: 2, overflow_checks: true }
+          - { target: av1,           shard: 2, overflow_checks: true }
+          - { target: av1_encode,    shard: 1, overflow_checks: true }
           - { target: webp,          shard: 1 }
           - { target: webp,          shard: 2, overflow_checks: true }
-          - { target: webp_encode,   shard: 1 }
-          - { target: webp_encode,   shard: 2, overflow_checks: true }
+          - { target: webp_encode,   shard: 1, overflow_checks: true }
+          - { target: tiff,          shard: 1 }
+          - { target: tiff,          shard: 2, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

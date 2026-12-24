@@ -96,6 +96,24 @@ BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 and SSIM on YUV, photo
 | `medium` | -2.0% | -7.5% |
 | `slow` | +0.3% | -8.6% |
 
+## HEIC encoding in the next release
+
+The code of commit 82a619f2 (23 December 2026) against `heic-rs` 0.2.0 and x265 4.3 (through `heif-enc`), on an Apple M5. Sizes: 66 pictures that were not used to tune the encoder (photos, games, screenshots, textures, cutouts, icons, synthetic), BD-rate at equal SSIM of luma, negative when heifer's files are smaller. Speeds: 15 of these pictures and 3 of 6 to 28 MP, at about 40 dB, in memory against `heic-rs` and for the whole command against x265 (`heif-enc` reads an uncompressed PNG and heifer raw pixels, which favours heifer a little).
+
+| heifer | Against | Size, all pictures | Size, photos | Speed, 1 thread | Speed, 10 threads |
+|---|---|---|---|---|---|
+| `Fastest` | `heic-rs` | -21% | -15% | 1.9 times faster | 2.0 times faster |
+| `Fast` | `heic-rs` | -38% | -27% | 2.6 times slower | 2.7 times slower |
+| `Fast` | x265 `veryfast` | -5.4% | +0.1% | 2.7 times faster | 4.3 times faster |
+| `Medium` | x265 `medium` | -8.5% | -3.2% | 1.4 times faster | 1.5 times faster |
+| `Slow` | x265 `slow` | -6.5% | -0.4% | 1.4 times faster | 1.5 times faster |
+| lossless, `Fast` | `heic-rs` | -37% | -23% | 2.0 times faster | 1.9 times faster |
+
+- These are averages. On one thread `Medium` took 1.3 and 1.5 times as long as x265 `medium` on two busy pictures of the 18, and `Slow` 1.1 times as long as x265 `slow` on one.
+- `Medium` has moved to the engine of `Fast` since: for the same size on average, it is 1.2 to 1.6 times faster on one thread than in this table, and 1.8 to 2.2 times on ten, on seven pictures at quality 50 and 80.
+- The bits are shared differently between luma and colours than in 1.9.0: at equal PSNR of U and V, `Medium` and `Slow` files are about 15% larger than before, and still smaller than those of x265 on average.
+- Lossless files use tools of the Range Extensions that libheif, ffmpeg and macOS read, but `heic-rs`, `heic`, `heic-decoder` and `zune-heic` do not.
+
 ## Against libheif
 
 libheif 1.23.7, with libde265 1.1.3 for decoding and x265 4.3 for encoding, through `heif-convert` and `heif-enc` (Homebrew builds). Same machine and files.

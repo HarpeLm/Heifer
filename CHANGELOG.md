@@ -11,7 +11,7 @@
 - **CLI**: `.webp` files are read and written by heifer, animations included, and folders include their `.webp` files. `-q` makes `.webp` output lossy. New `--sharp-yuv` and `--near-lossless`. `.tif` files are read and written by heifer too: BigTIFF and every compression of `heifer-tiff` are read, EXIF data and profiles are kept, and `--color-space` converts their colours.
 - **`EncodeSpeed::Fastest` and `--speed fastest`**: writes HEIC images in one pass, with decisions made on the source. Several times faster than `Fast`, for larger files. Lossless images try fewer modes than with `Fast`. The same as `Fast` for 4:2:2, sequences, AVIF and WebP. `SpeedPreset::Fastest` in `heifer-hevc-enc`.
 - **`encode_bgr8`, `encode_bgra8` and `encode_gray8` (`heifer`)**: encode 8-bit pixels in these layouts, in every format, without a conversion to RGB first.
-- **Fuzzing and benchmarks**: `webp` and `webp_encode` fuzz targets, and WebP against libwebp in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+- **Fuzzing and benchmarks**: `webp`, `webp_encode` and `tiff` fuzz targets, all run on CI; small fuzzed HEIC pictures now use the code for several threads, which they were too small to reach. WebP against libwebp in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 **Changed**
 
