@@ -12,7 +12,7 @@ const BAND4: usize = 16;
 const BAND: usize = 4 * BAND4;
 
 /// Superblocks read of a tile from which a thread paints them, and from which their tile waits.
-const PAINT_FROM: usize = 8;
+const PAINT_FROM: usize = 2;
 const WAIT_FROM: usize = 32;
 
 /// Most tiles being read, for each thread: a decoder has some 200 KB, in up to 4096 tiles.
@@ -34,7 +34,7 @@ enum Task {
     Cdef(usize),
     /// Restores a band but for its last lines, and those of the band before.
     Restore(usize),
-    /// Copies a finished band to the picture.
+    /// Forgets what the filters of a finished band needed.
     Emit(usize),
 }
 
@@ -49,8 +49,6 @@ struct TileProgress {
     painting: bool,
     /// What is read and not painted, with the row that each ends, if it does.
     batches: VecDeque<(Batch, Option<usize>)>,
-    /// Batches to use again.
-    spare: Vec<Batch>,
 }
 
 /// How far a band is.
@@ -81,6 +79,8 @@ struct State {
     unread: usize,
     open: usize,
     idle: usize,
+    /// Batches to use again.
+    spare: Vec<Batch>,
     stop: bool,
     error: Option<Error>,
 }
@@ -89,7 +89,6 @@ struct State {
 struct BandWork<'a, 'h, S: Sample> {
     f: Option<FrameState<'h, S>>,
     samples: Vec<Band<'a, S>>,
-    out: Vec<Band<'a, S>>,
 }
 
 struct TileWork<'h, S: Sample> {
@@ -114,9 +113,11 @@ struct Still<'a, 'h, S: Sample> {
     changed: Condvar,
     tiles: Vec<TileWork<'h, S>>,
     bands: Vec<Mutex<BandWork<'a, 'h, S>>>,
-    /// The 2 rows before each band and its 2 first ones, deblocked.
-    seams: Vec<OnceLock<Vec<Vec<S>>>>,
-    edges: Vec<OnceLock<StripeEdges<S>>>,
+    /// Deblocked: the 2 rows before each band, until its CDEF takes them, and its 2 first ones,
+    /// until the CDEF of the band before does.
+    seams: Vec<Mutex<[Vec<Vec<S>>; 2]>>,
+    /// Until the band is over, as is the restoration of the next one.
+    edges: Vec<Mutex<Option<Arc<StripeEdges<S>>>>>,
     lr_units: Mutex<[Vec<LrUnit>; 3]>,
     cdfs: Mutex<Option<Box<Cdfs>>>,
 }
@@ -209,27 +210,14 @@ pub(super) fn decode<S: Sample>(
     // The filters change whole blocks: the picture may be narrower.
     let coded = |&(sx, sy): &(usize, usize)| plane((f.mi_cols * 4) >> sx, sy);
     let shown = |&(sx, sy): &(usize, usize)| plane((fh.frame_width as usize + sx) >> sx, sy);
-    let mut picture: Vec<_> = subs.iter().map(shown).collect();
-    let emits = filters && !upscales && f.mi_cols * 4 != fh.frame_width as usize;
-    let mut work = Vec::new();
-    if upscales || emits {
-        work = subs.iter().map(coded).collect();
-    }
-    let cuts: Vec<_> = (0..count).map(|band| band * BAND).collect();
-    let (bands, outs) = if emits {
-        (f.bands(&mut work, &cuts), f.bands(&mut picture, &cuts))
+    let mut planes: Vec<_> = if filters || upscales {
+        subs.iter().map(coded).collect()
     } else {
-        let planes = if upscales { &mut work } else { &mut picture };
-        let none = (0..count).map(|_| Vec::new()).collect();
-        (f.bands(planes, &cuts), none)
+        subs.iter().map(shown).collect()
     };
-    let bands = bands.into_iter().zip(outs).map(|(samples, out)| {
-        Mutex::new(BandWork {
-            f: None,
-            samples,
-            out,
-        })
-    });
+    let cuts: Vec<_> = (0..count).map(|band| band * BAND).collect();
+    let bands = f.bands(&mut planes, &cuts).into_iter();
+    let bands = bands.map(|samples| Mutex::new(BandWork { f: None, samples }));
     let bands: Vec<_> = bands.collect();
 
     let sb4 = 16 << usize::from(frame.sequence.use_128x128_superblock);
@@ -248,7 +236,6 @@ pub(super) fn decode<S: Sample>(
             reading: false,
             painting: false,
             batches: VecDeque::new(),
-            spare: Vec::new(),
         }
     });
     let tiles: Vec<_> = tiles.collect();
@@ -264,12 +251,12 @@ pub(super) fn decode<S: Sample>(
     progress[0].seam = true;
     let zeros = || -> Vec<Vec<S>> {
         let strides = subs.iter().map(|&(sx, _)| (f.mi_cols * 4) >> sx);
-        strides.map(|stride| vec![S::ZERO; 4 * stride]).collect()
+        strides.map(|stride| vec![S::ZERO; 2 * stride]).collect()
     };
-    let seams: Vec<_> = (0..count + 1).map(|_| OnceLock::new()).collect();
+    let mut seams: Vec<_> = (0..count + 1).map(|_| Mutex::default()).collect();
     if cdef {
-        let _ = seams[0].set(zeros());
-        let _ = seams[count].set(zeros());
+        seams[0] = Mutex::new([zeros(), Vec::new()]);
+        seams[count] = Mutex::new([Vec::new(), zeros()]);
     }
     let still = Still {
         frame,
@@ -290,6 +277,7 @@ pub(super) fn decode<S: Sample>(
             unread: frame.tiles.len(),
             open: 0,
             idle: 0,
+            spare: Vec::new(),
             stop: false,
             error: None,
         }),
@@ -305,7 +293,7 @@ pub(super) fn decode<S: Sample>(
             .collect(),
         bands,
         seams,
-        edges: (0..count).map(|_| OnceLock::new()).collect(),
+        edges: (0..count).map(|_| Mutex::new(None)).collect(),
         lr_units: Mutex::new(f.lr_units.clone()),
         cdfs: Mutex::new(None),
     };
@@ -328,8 +316,10 @@ pub(super) fn decode<S: Sample>(
         ..
     } = still;
     drop(bands);
-    let state = state.into_inner().unwrap_or_else(PoisonError::into_inner);
-    if let Some(error) = state.error {
+    // With all it holds, before the upscaling.
+    let error = lock(&state).error.take();
+    drop(state);
+    if let Some(error) = error {
         return Err(error);
     }
     if whole {
@@ -342,11 +332,97 @@ pub(super) fn decode<S: Sample>(
         out,
         cdfs.into_inner().unwrap_or_else(PoisonError::into_inner),
     );
-    f.planes = if upscales { work } else { picture };
+    f.planes = planes;
     if upscales {
         f.apply_post_deblock_filters(threads);
+    } else if filters {
+        let size = |&(sx, sy): &(usize, usize)| {
+            let (width, height) = (fh.frame_width as usize, fh.frame_height as usize);
+            ((width + sx) >> sx, (height + sy) >> sy)
+        };
+        let sizes: Vec<_> = subs.iter().map(size).collect();
+        // Half a million samples are worth a thread.
+        pack(
+            &mut f.planes,
+            &sizes,
+            threads.min(1 + ((sizes[0].0 * sizes[0].1) >> 19)),
+        );
     }
     Ok(f.picture())
+}
+
+/// Some rows of a plane that `pack()` moves: they go to the start of `data`.
+struct Rows<'a, S> {
+    data: &'a mut [S],
+    /// The samples of these rows that are after `data`.
+    rest: Vec<S>,
+    /// Where the first one is, in `data` and then `rest`, and how many there are.
+    first: usize,
+    count: usize,
+    stride: usize,
+    width: usize,
+}
+
+impl<S: Sample> Rows<'_, S> {
+    fn pack(self) {
+        let (data, width) = (self.data, self.width);
+        let len = data.len();
+        for row in 0..self.count {
+            let (from, to) = (self.first + row * self.stride, row * width);
+            let (start, end) = (from.min(len), (from + width).min(len));
+            data.copy_within(start..end, to);
+            let rest = (from + width - len.min(from + width)).min(width);
+            if rest > 0 {
+                let after = from + width - rest - len;
+                data[to + width - rest..to + width]
+                    .copy_from_slice(&self.rest[after..after + rest]);
+            }
+        }
+    }
+}
+
+/// Takes the columns after the width of each plane out of it, in place: a second picture would
+/// double the memory. Each thread fills a part, and first copies what the part after it covers.
+fn pack<S: Sample>(planes: &mut [Plane<S>], sizes: &[(usize, usize)], threads: usize) {
+    let mut parts: Vec<Vec<Rows<'_, S>>> = (0..threads).map(|_| Vec::new()).collect();
+    for (plane, &(width, height)) in planes.iter_mut().zip(sizes) {
+        let stride = std::mem::replace(&mut plane.stride, width);
+        if stride == width {
+            continue;
+        }
+        let each = height.div_ceil(threads);
+        let mut data = &mut plane.data[..stride * height];
+        for (num, part) in parts.iter_mut().enumerate() {
+            let rows = (num * each).min(height)..((num + 1) * each).min(height);
+            // Where the part starts, and where its rows do.
+            let (at, from) = (rows.start * width, rows.start * stride);
+            let place = if rows.end == height {
+                data.len()
+            } else {
+                rows.len() * width
+            };
+            let rest = data[place..].get(..(rows.end * stride - at).saturating_sub(place));
+            let rest = rest.unwrap_or_default().to_vec();
+            let (own, after) = std::mem::take(&mut data).split_at_mut(place);
+            data = after;
+            part.push(Rows {
+                data: own,
+                rest,
+                first: from - at,
+                count: rows.len(),
+                stride,
+                width,
+            });
+        }
+    }
+    std::thread::scope(|scope| {
+        let mut parts = parts.into_iter();
+        let own = parts.next();
+        for part in parts.filter(|part| !part.is_empty()) {
+            scope.spawn(|| part.into_iter().for_each(Rows::pack));
+        }
+        own.into_iter().flatten().for_each(Rows::pack);
+    });
 }
 
 /// Stops the threads when dropped, by a panic.
@@ -639,15 +715,9 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             Task::Seam(band) => self.seam(band)?,
             Task::Cdef(band) => self.cdef(band)?,
             Task::Restore(band) => self.restore(band)?,
-            Task::Emit(band) => {
-                let band = &mut *lock(&self.bands[band]);
-                band.f = None;
-                for (out, from) in band.out.iter_mut().zip(&band.samples) {
-                    let rows = out.data.chunks_exact_mut(out.stride);
-                    for (out, row) in rows.zip(from.data.chunks_exact(from.stride)) {
-                        out.copy_from_slice(&row[..out.len()]);
-                    }
-                }
+            Task::Emit(num) => {
+                lock(&self.bands[num]).f = None;
+                *lock(&self.edges[num]) = None;
             }
         }
         Ok(0)
@@ -659,25 +729,31 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             Some(tile) => tile,
             None => {
                 let tile = &self.frame.tiles[num];
-                let f = Box::new(self.f.tile_state(tile, false));
+                let f = Box::new(self.f.tile_state(tile, false, !self.whole));
                 *lock(&self.tiles[num].planes) = tile_planes(&f, self.sb4);
                 let painter = Painter::new(f.bit_depth, (f.sub_x, f.sub_y));
                 TileDecoder::new(f, tile, painter)?
             }
         };
         if queued {
-            tile.queue = Some(Queue::default());
+            let mut queue = Queue::default();
+            queue.row.batch = lock(&self.state).spare.pop().unwrap_or_default();
+            tile.queue = Some(queue);
             let mut left = (tile.col_end - tile.col_start).div_ceil(self.sb4);
             tile.decode_row_with(row, self.sb4, |tile| {
                 left -= 1;
                 let queue = tile.queue.get_or_insert_default();
                 let batch = std::mem::take(&mut queue.row.batch);
                 let mut state = lock(&self.state);
+                if left > 0 {
+                    // A batch that grows leaves memory behind, which costs as much as itself.
+                    let spare = state.spare.pop();
+                    queue.row.batch = spare.unwrap_or_else(|| batch.like());
+                }
                 let progress = &mut state.tiles[num];
                 progress
                     .batches
                     .push_back((batch, (left == 0).then_some(row)));
-                queue.row.batch = progress.spare.pop().unwrap_or_default();
                 let ready = !progress.painting && progress.batches.len() >= PAINT_FROM;
                 if ready && state.idle > 0 {
                     self.changed.notify_one();
@@ -749,7 +825,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
                 self.give(num, row, &mut planes);
             }
             let mut state = lock(&self.state);
-            state.tiles[num].spare.push(batch);
+            state.spare.push(batch);
             if let Some(row) = ends {
                 self.fill(&mut state, row, 1);
                 self.wake(&state);
@@ -759,7 +835,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
 
     /// Copies the row of superblocks that starts at `row` from the planes of a tile to the bands,
     /// and makes the planes ready for the next one.
-    fn give(&self, num: usize, row: usize, planes: &mut [Plane<S>]) {
+    fn give(&self, num: usize, row: usize, planes: &mut Vec<Plane<S>>) {
         let info = &self.frame.header.tile_info;
         let col = self.frame.tiles[num].col as usize;
         let cols = info.mi_col_starts[col] as usize..info.mi_col_starts[col + 1] as usize;
@@ -777,6 +853,10 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
                     &((cols.start * 4) >> sx..end),
                 );
             }
+        }
+        let tile_row = self.frame.tiles[num].row as usize;
+        if row + self.sb4 >= info.mi_row_starts[tile_row + 1] as usize {
+            *planes = Vec::new();
         }
         if self.f.fh.allow_intrabc {
             return;
@@ -799,11 +879,12 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             f.deblock_seam(before, samples, after, &self.levels, limits);
         }
         if self.cdef {
-            let edges = samples.iter().zip(after).map(|(above, below)| {
-                let last = above.data.len() - 2 * above.stride;
-                [&above.data[last..], &below.data[..2 * below.stride]].concat()
-            });
-            let _ = self.seams[num].set(edges.collect());
+            let last = |band: &Band<'_, S>| band.data[band.data.len() - 2 * band.stride..].to_vec();
+            let first = |band: &Band<'_, S>| band.data[..2 * band.stride].to_vec();
+            *lock(&self.seams[num]) = [
+                samples.iter().map(last).collect(),
+                after.iter().map(first).collect(),
+            ];
         }
         Ok(())
     }
@@ -811,22 +892,24 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     fn cdef(&self, num: usize) -> Result<(), Error> {
         let band = &mut *lock(&self.bands[num]);
         let f = band.f.as_ref().ok_or(MISSING)?;
+        let samples = &mut band.samples;
         if self.restores {
-            let _ = self.edges[num].set(f.row_edges(&band.samples));
+            *lock(&self.edges[num]) = Some(Arc::new(f.row_edges(samples)));
         }
         if self.cdef {
-            let seam = |num: usize| self.seams[num].get().ok_or(MISSING);
-            let before = seam(num)?.iter().map(|e| &e[..e.len() / 2]);
-            let after = seam(num + 1)?.iter().map(|e| &e[e.len() / 2..]);
-            let (before, after): (Vec<_>, Vec<_>) = (before.collect(), after.collect());
-            let samples = &mut band.samples;
+            let before = std::mem::take(&mut lock(&self.seams[num])[0]);
+            let after = std::mem::take(&mut lock(&self.seams[num + 1])[1]);
+            let (before, after): (Vec<_>, Vec<_>) = (
+                before.iter().map(|e| &e[..]).collect(),
+                after.iter().map(|e| &e[..]).collect(),
+            );
             f.cdef_band_with_edges(samples, &before, &after);
         }
         Ok(())
     }
 
     fn restore(&self, num: usize) -> Result<(), Error> {
-        let edges = |num: usize| self.edges[num].get().ok_or(MISSING);
+        let edges = |num: usize| lock(&self.edges[num]).clone().ok_or(MISSING);
         let before = num.checked_sub(1);
         let mut above = before.map(|num| lock(&self.bands[num]));
         let mut band = lock(&self.bands[num]);
@@ -835,8 +918,8 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             &units,
             above.as_mut().map(|above| &mut above.samples[..]),
             &mut band.samples,
-            before.map(edges).transpose()?,
-            edges(num)?,
+            before.map(edges).transpose()?.as_deref(),
+            &*edges(num)?,
             num + 1 == self.bands.len(),
         );
         Ok(())
@@ -846,6 +929,28 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_in_place() {
+        for (width, height, more) in [(1, 1, 7), (5, 3, 3), (9, 64, 7), (100, 37, 4), (8, 8, 0)] {
+            for threads in [1, 2, 3, 10, 70] {
+                let stride = width + more;
+                let data: Vec<u16> = (0..(stride * (height + 2)) as u16).collect();
+                let shown = data.chunks(stride).take(height);
+                let expected: Vec<_> = shown.flat_map(|row| &row[..width]).copied().collect();
+                let plane = Plane {
+                    data,
+                    stride,
+                    x0: 0,
+                    y0: 0,
+                };
+                let mut planes = [plane];
+                pack(&mut planes, &[(width, height)], threads);
+                assert_eq!(planes[0].stride, width);
+                assert!(planes[0].data[..width * height] == expected);
+            }
+        }
+    }
 
     /// The streams of `tests/streams`, whole and damaged, give on threads what they give on one.
     #[test]
