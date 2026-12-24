@@ -291,7 +291,17 @@ impl<S: Sample> FrameState<'_, S> {
             let mut n = 0;
             let idx = self.cdef_idx[(first / 16 - self.mi_row0 / 16) * stride + (c0 >> 4)];
             if idx != -1 {
-                n = self.cdef_coded_blocks(first..end, c0, &mut blocks);
+                for r in (first..end).step_by(2) {
+                    for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
+                        let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                            .iter()
+                            .all(|&(r, c)| self.skips[self.mi(r, c)]);
+                        if !skip {
+                            blocks[n] = (r, c);
+                            n += 1;
+                        }
+                    }
+                }
             }
             if n == 0 {
                 left_saved = [false; 3];
@@ -699,7 +709,17 @@ impl<S: Sample> FrameState<'_, S> {
                 let mut n = 0;
                 let idx = self.cdef_idx[(first >> 4) * stride + (c0 >> 4)];
                 if idx != -1 {
-                    n = self.cdef_coded_blocks(first..end, c0, &mut blocks);
+                    for r in (first..end).step_by(2) {
+                        for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
+                            let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
+                                .iter()
+                                .all(|&(r, c)| self.skips[self.mi(r, c)]);
+                            if !skip {
+                                blocks[n] = (r, c);
+                                n += 1;
+                            }
+                        }
+                    }
                 }
                 let cdef = self.fh.cdef;
                 if n == 0 {
@@ -772,27 +792,6 @@ impl<S: Sample> FrameState<'_, S> {
             }
         });
         self.planes = planes;
-    }
-
-    /// Finds the 8×8 blocks with coefficients in `rows` of the 64×64 block that starts at column
-    /// `c0`, in 4×4 units of luma, and returns how many there are.
-    fn cdef_coded_blocks(
-        &self,
-        rows: std::ops::Range<usize>,
-        c0: usize,
-        blocks: &mut [(usize, usize); 64],
-    ) -> usize {
-        let cols = 16.min(self.mi_cols - c0);
-        let mut n = 0;
-        for r in rows.step_by(2) {
-            let row = |r: usize| self.skips[self.mi(r, c0)..][..cols].as_chunks::<2>().0;
-            for (i, ([a, b], [c, d])) in row(r).iter().zip(row(r + 1)).enumerate() {
-                // Written in any case: which blocks are skipped is hard to predict.
-                blocks[n & 63] = (r, c0 + 2 * i);
-                n += usize::from(!(a & b & c & d));
-            }
-        }
-        n
     }
 
     /// Copies into `patch` the 64×64 block of `band` that starts at column `c0` (in 4×4 units of
@@ -1073,18 +1072,12 @@ impl<S: Sample> FrameState<'_, S> {
         let (max_y, max_x) = ((self.mi_rows * 4) >> sy, (self.mi_cols * 4) >> sx);
         let out = &mut band.data[(y0 - band.first) * stride + x0..];
         let mut buf = [UNAVAILABLE as u16; CDEF_BUF * CDEF_BUF];
+        let (x_lo, x_hi) = (x0.max(2) - 2, (x0 + w + 2).min(max_x));
         for y in y0.max(2) - 2..(y0 + h + 2).min(max_y) {
-            let to = &mut buf[(y + 2 - y0) * CDEF_BUF..][..CDEF_BUF];
-            let row: &[S; CDEF_BUF] = patch[at(x0, y) - 2..].first_chunk().expect("a row");
-            for (to, s) in to.iter_mut().zip(row) {
-                *to = s.to_u16();
-            }
-            // Whole rows are copied at once, then what is not in the picture is taken away.
-            if x0 < 2 {
-                to[..2].fill(UNAVAILABLE as u16);
-            }
-            if x0 + w + 2 > max_x {
-                to[w + 2..].fill(UNAVAILABLE as u16);
+            let to = (y + 2 - y0) * CDEF_BUF + x_lo + 2 - x0;
+            let row = &patch[at(x_lo, y)..][..x_hi - x_lo];
+            for (d, &s) in buf[to..][..x_hi - x_lo].iter_mut().zip(row) {
+                *d = s.to_u16();
             }
         }
         dispatch_cdef_rows(
