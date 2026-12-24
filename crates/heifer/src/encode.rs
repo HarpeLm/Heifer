@@ -1323,11 +1323,7 @@ fn encode_into(
     let main = |writer: &mut HeifWriter| {
         encode_image(&source, has_alpha, icc, options, options.format, writer)
     };
-    let min_pixels = match options.codec {
-        EncodeCodec::Hevc => HEVC_THUMBNAIL_PIXELS,
-        _ => 0,
-    };
-    let small = u64::from(width) * u64::from(height) < min_pixels;
+    let small = u64::from(width) * u64::from(height) < THUMBNAIL_PIXELS;
     let (image, thumb) = if small || width.max(height) <= TILE {
         (main(writer), None)
     } else if options.threads() > 1 {
@@ -1438,9 +1434,9 @@ fn scaled(from: u32, to: u32) -> impl Fn(u16) -> u16 + Copy + Sync {
 /// Longest side of thumbnails, in pixels (as in iPhone photos).
 const THUMBNAIL: u32 = 320;
 
-/// Fewest pixels of an HEVC image that gets a thumbnail. Below, it would be 5 to 20% of the file,
+/// Fewest pixels of an image that gets a thumbnail. Below, it would be 5 to 20% of the file,
 /// to spare viewers a few milliseconds.
-const HEVC_THUMBNAIL_PIXELS: u64 = 1 << 22;
+const THUMBNAIL_PIXELS: u64 = 1 << 22;
 
 /// A thumbnail of the image: its size and RGBA pixels, each the average of the pixels it
 /// covers.
