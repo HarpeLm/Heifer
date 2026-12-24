@@ -11,8 +11,25 @@ use super::*;
 /// Most frames decoded at once.
 const FRAMES: usize = 8;
 
+/// The same for small frames, as long as they have at most this many pixels together: their symbols
+/// are read one frame after the other, and too few of them leave threads without work.
+const SMALL_FRAMES: usize = 16;
+const SMALL_PIXELS: u64 = 1 << 23;
+
 /// Most pixels of the frames decoded at once: each has its symbols in memory, and its samples.
 const PIXELS: u64 = 1 << 26;
+
+/// How many of `threads` are worth starting for an inter frame alone: the others would wait for its
+/// tiles, and take the place of those that read them.
+pub(super) fn threads(frame: &CodedFrame<'_>, threads: usize) -> usize {
+    let fh = &frame.header;
+    let area = (fh.frame_width as usize).saturating_mul(fh.frame_height as usize);
+    // Fuzzers only make small pictures.
+    let small = 1 + (area >> if cfg!(fuzzing) { 8 } else { 16 });
+    threads
+        .min((frame.tiles.len() + (area >> 19)).max(4))
+        .min(small)
+}
 
 /// The picture of a frame, if it is shown.
 type Decoded = Result<Option<NativePicture>, Error>;
@@ -104,7 +121,9 @@ struct Progress {
 
 /// A frame being decoded, whatever its type of sample.
 trait Work: Send + Sync {
-    /// The next task whose needs are there.
+    /// The next task that other frames wait for to read their symbols, if its needs are there.
+    fn urgent(&self, progress: &Progress) -> Option<Task>;
+    /// The next task whose needs are there, but for those.
     fn next(&self, progress: &Progress) -> Option<Task>;
     /// The task that reads the next row of `tile`, if its needs are there.
     fn read_next(&self, progress: &Progress, tile: usize) -> Option<Task>;
@@ -141,6 +160,8 @@ struct Shared<'a> {
     decoded: Condvar,
     /// Most frames at once.
     ahead: usize,
+    /// Threads for a task that is alone.
+    spare: usize,
     max_pixels: u64,
 }
 
@@ -161,13 +182,27 @@ impl Decoder {
             u64::from(f.header.upscaled_width) * u64::from(f.header.frame_height)
         };
         let largest = frames.iter().map(pixels).max().unwrap_or(0).max(1);
-        let ahead = FRAMES.min(frames.len()).min((PIXELS / largest) as usize);
+        let small = SMALL_FRAMES.min((SMALL_PIXELS / largest) as usize);
+        let ahead = FRAMES.min((PIXELS / largest) as usize).max(small);
+        let ahead = ahead.min(frames.len());
         if ahead < 2 || self.threads < 2 {
             for frame in frames {
                 done(self.decode_native(frame)?);
             }
             return Ok(());
         }
+        self.decode_on(self.threads, ahead, frames, done)
+    }
+
+    /// Decodes `frames` on `threads` threads, up to `ahead` of them at once.
+    pub(super) fn decode_on(
+        &mut self,
+        threads: usize,
+        ahead: usize,
+        frames: &[CodedFrame<'_>],
+        mut done: impl FnMut(Option<NativePicture>),
+    ) -> Result<(), Error> {
+        let alone = frames.len() == 1;
         let shared = Shared {
             frames,
             state: Mutex::new(State {
@@ -180,13 +215,17 @@ impl Decoder {
             changed: Condvar::new(),
             decoded: Condvar::new(),
             ahead,
+            spare: if alone { threads } else { 1 },
             max_pixels: self.max_pixels(),
         };
         std::thread::scope(|scope| {
             // On an error, or a panic of `done`: the threads stop.
             let _stop = Stop(&shared);
-            for _ in 0..self.threads {
+            for _ in usize::from(alone)..threads {
                 scope.spawn(|| shared.work());
+            }
+            if alone {
+                shared.work();
             }
             for frame in frames {
                 let (current, decoded) = shared.take();
@@ -222,10 +261,6 @@ impl<'a> Shared<'a> {
     fn take(&self) -> (Option<Arc<RefFrame>>, Decoded) {
         let mut state = self.lock();
         loop {
-            // A thread panicked: so will the scope.
-            if state.stop {
-                return (None, Err(MISSING));
-            }
             let first = state.flights.front_mut();
             if let Some((decoded, current)) =
                 first.and_then(|f| Some((f.decoded.take()?, f.current.take())))
@@ -236,6 +271,10 @@ impl<'a> Shared<'a> {
                 // For the frame that can begin.
                 self.changed.notify_one();
                 return (current, decoded);
+            }
+            // A thread panicked: so will the scope.
+            if state.stop {
+                return (None, Err(MISSING));
             }
             let waited = self.decoded.wait(state);
             state = waited.unwrap_or_else(PoisonError::into_inner);
@@ -287,6 +326,10 @@ impl<'a> Shared<'a> {
             };
             flight.work = None;
             flight.decoded.get_or_insert(decoded);
+            if self.frames.len() == 1 {
+                state.stop = true;
+                self.changed.notify_all();
+            }
             if at == Some(0) {
                 self.decoded.notify_one();
             }
@@ -316,9 +359,9 @@ impl<'a> Shared<'a> {
                     state.references.refresh(frame, &current);
                     let out = Arc::clone(&current);
                     let work: Arc<dyn Work + 'a> = if frame.sequence.color.bit_depth == 8 {
-                        Arc::new(Coded::<u8>::new(frame, slots, out, self.max_pixels))
+                        Arc::new(Coded::<u8>::new(frame, slots, out, self))
                     } else {
-                        Arc::new(Coded::<u16>::new(frame, slots, out, self.max_pixels))
+                        Arc::new(Coded::<u16>::new(frame, slots, out, self))
                     };
                     Flight {
                         work: Some(work),
@@ -351,10 +394,14 @@ impl State<'_> {
         Some((at, task))
     }
 
-    /// The next task: of the first frame that has one.
+    /// The next task: of the first frame that has one, the urgent ones before the others.
     fn next(&self) -> Option<(usize, Task)> {
-        let mut flights = self.flights.iter().enumerate();
-        flights.find_map(|(at, f)| Some((at, f.work.as_ref()?.next(&f.progress)?)))
+        let flights = || self.flights.iter().enumerate();
+        let urgent = |(at, f): (_, &Flight)| Some((at, f.work.as_ref()?.urgent(&f.progress)?));
+        let next = |(at, f): (_, &Flight)| Some((at, f.work.as_ref()?.next(&f.progress)?));
+        flights()
+            .find_map(urgent)
+            .or_else(|| flights().find_map(next))
     }
 }
 
@@ -466,6 +513,8 @@ struct Coded<'a, S: Sample> {
     slots: [Option<Arc<RefFrame>>; 8],
     out: Arc<RefFrame>,
     max_pixels: u64,
+    /// Threads for a task that is alone.
+    spare: usize,
     /// What `Task::Begin` finds out: the reference frames, and the motion field.
     begun: OnceLock<(mc::Refs, Arc<MotionField>)>,
     tiles: Vec<Mutex<Option<TileDecoder<'a, S>>>>,
@@ -527,7 +576,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         frame: &'a CodedFrame<'a>,
         slots: [Option<Arc<RefFrame>>; 8],
         out: Arc<RefFrame>,
-        max_pixels: u64,
+        shared: &Shared<'_>,
     ) -> Self {
         let rows = (frame.header.mi_rows as usize).div_ceil(superblock(frame));
         let empty = || RowSamples {
@@ -539,7 +588,8 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             frame,
             slots,
             out,
-            max_pixels,
+            max_pixels: shared.max_pixels,
+            spare: shared.spare,
             begun: OnceLock::new(),
             tiles: frame.tiles.iter().map(|_| Mutex::new(None)).collect(),
             reading: Mutex::new(Reading {
@@ -559,6 +609,12 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     fn sub(&self) -> (usize, usize) {
         let color = &self.frame.sequence.color;
         (color.subsampling_x.into(), color.subsampling_y.into())
+    }
+
+    /// If a row is the first of its tiles: it is not predicted from the row above.
+    fn starts_tiles(&self, row: usize) -> bool {
+        let starts = &self.frame.header.tile_info.mi_row_starts;
+        starts.contains(&((row * superblock(self.frame)) as u32))
     }
 
     /// The painter of the thread.
@@ -613,7 +669,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     /// the header tells what they may need.
     fn row_filters(f: &FrameState<'a, S>) -> Option<(FrameState<'a, S>, filter::RowFilters<S>)> {
         let (fh, cdef) = (f.fh, &f.fh.cdef);
-        let mut state = FrameState::for_row_merge(f.seq, fh, Arc::clone(&f.cdfs), 0..0, 0..0, true);
+        let mut state = FrameState::for_row_merge(f.seq, fh, Arc::clone(&f.cdfs), 0..0, 0..0);
         let strengths = [
             cdef.y_pri_strength,
             cdef.y_sec_strength,
@@ -646,7 +702,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             let mut blocks = lock(&self.blocks[row]);
             let state = blocks.get_or_insert_with(|| {
                 let cols = 0..tile.mi_cols;
-                FrameState::for_row_merge(tile.seq, tile.fh, tile.cdfs.clone(), rows, cols, true)
+                FrameState::for_row_merge(tile.seq, tile.fh, tile.cdfs.clone(), rows, cols)
             });
             state.merge_filter_only(tile);
         }
@@ -666,7 +722,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             reading.state.take()
         } else {
             let state = reading.state.as_ref();
-            state.map(|state| Box::new(state.tile_state(tile, false, false)))
+            state.map(|state| Box::new(state.tile_state(tile, false)))
         };
         drop(reading);
         let painter = Painter::new(self.frame.sequence.color.bit_depth.into(), self.sub());
@@ -779,7 +835,8 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let mut samples = lock(&self.rows[row]);
         let read = std::mem::take(&mut samples.read);
         if read.iter().any(|tile| !tile.batch.ops.is_empty()) {
-            if let Some(lines) = row.checked_sub(1).and_then(|r| self.last_lines[r].get()) {
+            let above = row.checked_sub(1).filter(|_| !self.starts_tiles(row));
+            if let Some(lines) = above.and_then(|above| self.last_lines[above].get()) {
                 for (plane, line) in samples.planes.iter_mut().zip(lines) {
                     plane.data[..line.len()].copy_from_slice(line);
                 }
@@ -866,7 +923,9 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             return Ok(Outcome::Decoded(None));
         }
         let picture = RefFrame::picture(Arc::clone(&self.out)).ok_or(MISSING)?;
-        Ok(Outcome::Decoded(Some(with_grain(picture, self.frame, 1))))
+        Ok(Outcome::Decoded(Some(with_grain(
+            picture, self.frame, self.spare,
+        ))))
     }
 
     /// The filters of the whole frame.
@@ -883,7 +942,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             }
             samples.planes = Vec::new();
         }
-        state.apply_filters(1);
+        state.apply_filters(self.spare);
         Ok(self.publish(state.picture()))
     }
 
@@ -893,19 +952,15 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             self.out.publish(&picture);
         }
         let show = self.frame.header.show_frame;
-        Outcome::Decoded(show.then(|| with_grain(picture, self.frame, 1)))
+        Outcome::Decoded(show.then(|| with_grain(picture, self.frame, self.spare)))
     }
 }
 
 impl<S: Sample + 'static> Work for Coded<'_, S> {
-    fn next(&self, progress: &Progress) -> Option<Task> {
+    fn urgent(&self, progress: &Progress) -> Option<Task> {
         let fh = &self.frame.header;
-        if progress.alone {
+        if progress.alone || fh.show_existing_frame.is_some() {
             return None;
-        }
-        if fh.show_existing_frame.is_some() {
-            let decoded = self.out.bands.iter().all(|band| band.get().is_some());
-            return decoded.then_some(Task::Whole);
         }
         if !progress.begun {
             let primary = fh
@@ -918,6 +973,25 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
                 segments && rf.cdfs.get().is_some()
             });
             return ready.then_some(Task::Begin);
+        }
+        let tile = fh.tile_info.context_update_tile_id as usize;
+        if fh.disable_frame_end_update_cdf {
+            return None;
+        }
+        self.read_next(progress, tile)
+    }
+
+    fn next(&self, progress: &Progress) -> Option<Task> {
+        let fh = &self.frame.header;
+        if progress.alone {
+            return None;
+        }
+        if fh.show_existing_frame.is_some() {
+            let decoded = self.out.bands.iter().all(|band| band.get().is_some());
+            return decoded.then_some(Task::Whole);
+        }
+        if !progress.begun {
+            return None;
         }
         let read = |&tile: &usize| {
             let read = self.read_next(progress, tile)?;
@@ -967,7 +1041,9 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
                 Stage::Unread if row.unread == 0 && there(&row.needs) => {
                     return Some(Task::Moves(num));
                 }
-                Stage::Moved if above >= Stage::Painted => return Some(Task::Paint(num)),
+                Stage::Moved if self.starts_tiles(num) || above >= Stage::Painted => {
+                    return Some(Task::Paint(num));
+                }
                 Stage::Painted if by_rows => return Some(Task::Deblock(num)),
                 _ => {}
             }
@@ -996,7 +1072,7 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
             Task::Whole => {
                 let picture = RefFrame::picture(Arc::clone(&self.out)).ok_or(MISSING)?;
                 let show = self.frame.header.show_frame;
-                let picture = show.then(|| with_grain(picture, self.frame, 1));
+                let picture = show.then(|| with_grain(picture, self.frame, self.spare));
                 Ok(Outcome::Decoded(picture))
             }
         }
