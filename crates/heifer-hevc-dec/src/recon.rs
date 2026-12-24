@@ -1338,17 +1338,6 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
     2 * (n * n - 16) + matrix_id * n * n
 }
 
-/// Each sample of `out` from three neighbours of `refs` (§8.4.4.2.3).
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
-fn smooth(refs: &[i32], out: &mut [i32]) {
-    for (o, w) in out.iter_mut().zip(refs.windows(3)) {
-        *o = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
-    }
-}
-
 /// Planar prediction (§8.4.4.2.4) of an `n`×`n` block.
 #[cfg_attr(
     target_arch = "x86_64",
@@ -2400,7 +2389,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 f[(65 + x) as usize] = ((63 - x) * corner + (x + 1) * t63 + 32) >> 6;
             }
         } else {
-            smooth(refs, &mut f[1..total - 1]);
+            for (dst, w) in f[1..total - 1].iter_mut().zip(refs.windows(3)) {
+                *dst = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
+            }
         }
     }
 
