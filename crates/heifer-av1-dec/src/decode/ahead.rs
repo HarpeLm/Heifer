@@ -654,14 +654,28 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         if frame.header.allow_intrabc
             || frame.tiles.len() != info.rows as usize * info.cols as usize
         {
-            let picture = decode_coded(frame, &self.slots, 1, self.max_pixels, &self.out)?;
+            let picture = decode_coded(
+                frame,
+                &self.slots,
+                1,
+                self.max_pixels,
+                &self.out,
+                &mut Spare::default(),
+            )?;
             return Ok(self.publish(picture));
         }
         let fh = &frame.header;
         // What the filters read of the blocks is put together row by row, unless the frame is upscaled.
         let by_rows = fh.upscaled_width == fh.frame_width;
         let whole = frame.tiles.len() == 1 || !by_rows || fh.segmentation.enabled;
-        let mut state = begin::<S>(frame, &self.slots, self.max_pixels, false, whole)?;
+        let mut state = begin::<S>(
+            frame,
+            &self.slots,
+            self.max_pixels,
+            false,
+            whole,
+            &mut Spare::default(),
+        )?;
         if frame.header.disable_frame_end_update_cdf {
             let _ = self.out.cdfs.set(Box::new(Cdfs::clone(&state.cdfs)));
         }
