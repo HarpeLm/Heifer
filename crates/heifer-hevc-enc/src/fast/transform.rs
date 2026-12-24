@@ -45,6 +45,7 @@ const LANES: usize = 4;
 fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
     if N == 32 || cfg!(target_arch = "x86_64") && N == 16 {
         // Whole rows, for registers of any width; four at once, to read and write `out` less.
+        // NEON is slower with whole rows of 16.
         *out = [add; N];
         let (fours, rest) = rows.as_chunks::<4>();
         let (weights, last) = weights[..rows.len()].as_chunks::<4>();
