@@ -164,13 +164,15 @@ gh run list --workflow publish-npm.yml --limit 5
 
 ### Release
 
-All crates, the CLI and `heifer-js` share one version; one tag releases everything. Details in
+`heifer`, the CLI and `heifer-js` share one version; the other crates get a new one only when they
+change. One tag releases everything. Details in
 [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ```bash
-# 1. Bump the version: root Cargo.toml (workspace.package.version + every "=X.Y.Z" path
-#    constraint), npm/package.json, and CHANGELOG.md (Unreleased -> X.Y.Z - date).
-#    Then check the exact constraints:
+# 1. Bump the version: root Cargo.toml (workspace.package.version), npm/package.json, and
+#    CHANGELOG.md (Unreleased -> X.Y.Z - date). For each other crate that changed, its
+#    Cargo.toml and its "=X.Y.Z" constraint in the root Cargo.toml. Then check:
+./scripts/check-versions.sh
 cargo test --workspace --all-features
 git add -- Cargo.toml && git commit -m "chore(release): X.Y.Z" -- Cargo.toml && git push
 git add -- npm/package.json && git commit -m "chore(release): X.Y.Z" -- npm/package.json && git push
