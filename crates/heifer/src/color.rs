@@ -23,124 +23,34 @@ impl ChromaTerms {
 
     /// Doubles the width of `terms`: odd columns are half way between their neighbours, up to
     /// column `interpolated`; past it they repeat the last sample.
+    #[inline(always)]
     fn widen(&mut self, terms: &Self, interpolated: usize) {
         for (out, t) in [
             (&mut self.r, &terms.r),
             (&mut self.g, &terms.g),
             (&mut self.b, &terms.b),
         ] {
-            widen(out, t, interpolated);
+            let (pairs, rest) = out.split_at_mut(interpolated);
+            for ((o, &a), &b) in pairs.chunks_exact_mut(2).zip(t).zip(&t[1..]) {
+                o[0] = a;
+                o[1] = (a + b + 1) >> 1;
+            }
+            rest.fill(t[t.len() - 1]);
         }
     }
 
     /// Sets this row half way between `a` and `b`.
+    #[inline(always)]
     fn average(&mut self, a: &Self, b: &Self) {
         for (out, a, b) in [
             (&mut self.r, &a.r, &b.r),
             (&mut self.g, &a.g, &b.g),
             (&mut self.b, &a.b, &b.b),
         ] {
-            average(out, a, b);
+            for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                *o = (a + b + 1) >> 1;
+            }
         }
-    }
-}
-
-/// Fractional bits of the fixed-point conversion, and half a unit.
-const FRAC: u32 = 14;
-const HALF: i32 = 1 << (FRAC - 1);
-
-/// See [`ChromaTerms::widen`].
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
-fn widen(out: &mut [i32], t: &[i32], interpolated: usize) {
-    let (pairs, rest) = out.split_at_mut(interpolated);
-    for ((o, &a), &b) in pairs.chunks_exact_mut(2).zip(t).zip(&t[1..]) {
-        o[0] = a;
-        o[1] = (a + b + 1) >> 1;
-    }
-    rest.fill(t[t.len() - 1]);
-}
-
-/// See [`ChromaTerms::average`].
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
-fn average(out: &mut [i32], a: &[i32], b: &[i32]) {
-    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-        *o = (a + b + 1) >> 1;
-    }
-}
-
-/// The terms of a row of chroma: `mid` is no colour, and `muls` are the weights of Cr in red, Cb
-/// in blue, then Cr and Cb in green.
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
-fn chroma_row<P: Copy + Into<i32>>(
-    terms: &mut ChromaTerms,
-    cb_row: &[P],
-    cr_row: &[P],
-    mid: i32,
-    muls: [i32; 4],
-) {
-    let [r_mul, b_mul, gr_mul, gb_mul] = muls;
-    for (r, &cr) in terms.r.iter_mut().zip(cr_row) {
-        *r = r_mul * (cr.into() - mid);
-    }
-    for (b, &cb) in terms.b.iter_mut().zip(cb_row) {
-        *b = b_mul * (cb.into() - mid);
-    }
-    for ((g, &cb), &cr) in terms.g.iter_mut().zip(cb_row).zip(cr_row) {
-        *g = gr_mul * (cr.into() - mid) + gb_mul * (cb.into() - mid);
-    }
-}
-
-/// A row of pixels from its luma and as many chroma terms. Luma is multiplied and biased by
-/// `y_scale`; without, it is at the scale of the output.
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
-fn rgba_row<P: Copy + Into<i32>, S: Sample>(
-    out: &mut [S],
-    luma: &[P],
-    terms: &ChromaTerms,
-    y_scale: Option<(i32, i32)>,
-    max: i32,
-) {
-    let alpha = S::from_u16(max as u16);
-    let columns = out
-        .chunks_exact_mut(4)
-        .zip(luma)
-        .zip(&terms.r)
-        .zip(&terms.g)
-        .zip(&terms.b);
-    let Some((y_mul, y_bias)) = y_scale else {
-        for ((((px, &yv), &r), &g), &b) in columns {
-            // The luma term has no fractional bits: only the chroma ones are rounded.
-            let yv = yv.into() as i16;
-            let add = |t: i32| {
-                let v = yv.wrapping_add(((t + HALF) >> FRAC) as i16);
-                S::from_u16(v.clamp(0, max as i16) as u16)
-            };
-            px[0] = add(r);
-            px[1] = add(-g);
-            px[2] = add(b);
-            px[3] = alpha;
-        }
-        return;
-    };
-    let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
-    for ((((px, &yv), &r), &g), &b) in columns {
-        let yf = y_mul * yv.into() + y_bias;
-        px[0] = to_out(yf + r);
-        px[1] = to_out(yf - g);
-        px[2] = to_out(yf + b);
-        px[3] = alpha;
     }
 }
 
@@ -402,6 +312,10 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     }
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 #[allow(clippy::too_many_arguments)]
 fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     planes: [&[P]; 3],
@@ -668,6 +582,8 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     if params.matrix != 0 {
         // Fixed point with FRAC fractional bits. Every step is a plain loop over a row, with the
         // chroma terms kept apart per channel: that is what the compiler vectorizes.
+        const FRAC: u32 = 14;
+        const HALF: i32 = 1 << (FRAC - 1);
         let scale = max_out * f64::from(1u32 << FRAC);
         let fixed = |v: f64| (v * scale).round() as i32;
         let y_base = y_off as i32;
@@ -675,14 +591,13 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         let y_bias = HALF - y_mul * y_base;
         // Full range at the output depth: luma is added as it is, in 16-bit lanes.
         let same_scale = y_base == 0 && y_mul == 1 << FRAC && out_depth <= 12;
-        let y_scale = (!same_scale).then_some((y_mul, y_bias));
         let c_base = c_mid as i32;
-        let muls = [
+        let (r_mul, b_mul, gr_mul, gb_mul) = (
             fixed(2.0 * (1.0 - kr) / c_scale),
             fixed(2.0 * (1.0 - kb) / c_scale),
             fixed(kr * 2.0 * (1.0 - kr) / kg / c_scale),
             fixed(kb * 2.0 * (1.0 - kb) / kg / c_scale),
-        ];
+        );
         let c_mul = fixed(1.0 / c_scale);
         let max = (1i32 << out_depth) - 1;
         let to_out = |v: i32| S::from_u16((v >> FRAC).clamp(0, max) as u16);
@@ -707,7 +622,15 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 }
                 return;
             }
-            chroma_row(t, cb_row, cr_row, c_base, muls);
+            for (r, &cr) in t.r.iter_mut().zip(cr_row) {
+                *r = r_mul * (cr.into() - c_base);
+            }
+            for (b, &cb) in t.b.iter_mut().zip(cb_row) {
+                *b = b_mul * (cb.into() - c_base);
+            }
+            for ((g, &cb), &cr) in t.g.iter_mut().zip(cb_row).zip(cr_row) {
+                *g = gr_mul * (cr.into() - c_base) + gb_mul * (cb.into() - c_base);
+            }
         };
         // Terms of the chroma rows above and below the current luma row.
         scratch.above.resize(chroma_cols);
@@ -761,7 +684,34 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                 } else {
                     terms
                 };
-                rgba_row(&mut out_row[..width * 4], luma, wide, y_scale, max);
+                let columns = out_row[..width * 4]
+                    .chunks_exact_mut(4)
+                    .zip(luma)
+                    .zip(&wide.r)
+                    .zip(&wide.g)
+                    .zip(&wide.b);
+                if same_scale {
+                    for ((((px, &yv), &r), &g), &b) in columns {
+                        // The luma term has no fractional bits: only the chroma ones are rounded.
+                        let yv = yv.into() as i16;
+                        let add = |t: i32| {
+                            let v = yv.wrapping_add(((t + HALF) >> FRAC) as i16);
+                            S::from_u16(v.clamp(0, max as i16) as u16)
+                        };
+                        px[0] = add(r);
+                        px[1] = add(-g);
+                        px[2] = add(b);
+                        px[3] = alpha;
+                    }
+                    continue;
+                }
+                for ((((px, &yv), &r), &g), &b) in columns {
+                    let yf = y_mul * yv.into() + y_bias;
+                    px[0] = to_out(yf + r);
+                    px[1] = to_out(yf - g);
+                    px[2] = to_out(yf + b);
+                    px[3] = alpha;
+                }
             } else {
                 // 4:1:1, for `unci` images.
                 let pixels = out_row[..width * 4].chunks_exact_mut(4).zip(luma);
