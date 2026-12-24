@@ -14,6 +14,7 @@ use crate::inter::{
     ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, NONE, REF_UNWRITTEN,
     RefBuffer,
 };
+use crate::intrabc::Repeats;
 use crate::palette::is_screen_content;
 use crate::tile::{AnalyzedTile, EmitState, FrameState, TileEncoder, emit_tile};
 use crate::transform::Forward;
@@ -1398,6 +1399,22 @@ fn encode_internal_typed<S: Sample>(
     let enable_jnt_comp = seq.enable_jnt_comp && is_inter_frame;
     let screen_content =
         !is_inter_frame && is_screen_content(&source[0], (w, h), u32::from(bit_depth));
+    let tiling = Tiling::new(mi_cols, mi_rows, tiles);
+    let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
+        .row_starts
+        .windows(2)
+        .flat_map(|r| {
+            tiling
+                .col_starts
+                .windows(2)
+                .map(move |c| (r[0], r[1], c[0], c[1]))
+        })
+        .collect();
+    let repeats = screen_content
+        .then(|| Repeats::new(&source[0], w, h))
+        .filter(|r| lossless || r.worth_it(&source[0], &tile_bounds, u32::from(bit_depth)))
+        .map(Arc::new);
+    let has_vectors = is_inter_frame || repeats.is_some();
     let (seg_q_deltas, seg_map, seg_map_stride) =
         if still_picture && !lossless && base_q_idx > 1 && w * h > 64 * 64 {
             SequenceEncoder::build_vaq_segmentation(&source[0], w, h, bit_depth, base_q_idx)
@@ -1433,6 +1450,7 @@ fn encode_internal_typed<S: Sample>(
         edge_filter: seq.enable_intra_edge_filter,
         filter_intra: seq.enable_filter_intra,
         screen_content,
+        repeats: repeats.clone(),
         speed,
         thorough_intra,
         is_inter_frame,
@@ -1453,26 +1471,14 @@ fn encode_internal_typed<S: Sample>(
         uv_modes: vec![0; mi_len],
         skips: vec![false; mi_len],
         skip_modes: vec![false; if is_inter_frame { mi_len } else { 0 }],
-        is_inters: vec![false; if is_inter_frame { mi_len } else { 0 }],
-        ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { mi_len } else { 0 }],
-        mvs: vec![[[0; 2]; 2]; if is_inter_frame { mi_len } else { 0 }],
+        is_inters: vec![false; if has_vectors { mi_len } else { 0 }],
+        ref_frames: vec![[REF_UNWRITTEN, NONE]; if has_vectors { mi_len } else { 0 }],
+        mvs: vec![[[0; 2]; 2]; if has_vectors { mi_len } else { 0 }],
         compound_idxs: vec![1; if enable_jnt_comp { mi_len } else { 0 }],
         tx_sizes: vec![0; mi_len],
         tx_types: vec![0; mi_len],
         lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_len]),
     };
-    let tiling = Tiling::new(mi_cols, mi_rows, tiles);
-    let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
-        .row_starts
-        .windows(2)
-        .flat_map(|r| {
-            tiling
-                .col_starts
-                .windows(2)
-                .map(move |c| (r[0], r[1], c[0], c[1]))
-        })
-        .collect();
-
     let analyzed: Vec<AnalyzedTile> = if tile_bounds.len() <= 1 || threads <= 1 {
         let mut fwd = Forward::new(u32::from(bit_depth));
         tile_bounds
@@ -1530,6 +1536,7 @@ fn encode_internal_typed<S: Sample>(
                 edge_filter: seq.enable_intra_edge_filter,
                 filter_intra: seq.enable_filter_intra,
                 screen_content,
+                repeats: repeats.clone(),
                 speed,
                 thorough_intra,
                 is_inter_frame,
@@ -1550,9 +1557,9 @@ fn encode_internal_typed<S: Sample>(
                 uv_modes: vec![0; t_len],
                 skips: vec![false; t_len],
                 skip_modes: vec![false; if is_inter_frame { t_len } else { 0 }],
-                is_inters: vec![false; if is_inter_frame { t_len } else { 0 }],
-                ref_frames: vec![[REF_UNWRITTEN, NONE]; if is_inter_frame { t_len } else { 0 }],
-                mvs: vec![[[0; 2]; 2]; if is_inter_frame { t_len } else { 0 }],
+                is_inters: vec![false; if has_vectors { t_len } else { 0 }],
+                ref_frames: vec![[REF_UNWRITTEN, NONE]; if has_vectors { t_len } else { 0 }],
+                mvs: vec![[[0; 2]; 2]; if has_vectors { t_len } else { 0 }],
                 compound_idxs: vec![1; if enable_jnt_comp { t_len } else { 0 }],
                 tx_sizes: vec![0; t_len],
                 tx_types: vec![0; t_len],
@@ -1602,7 +1609,7 @@ fn encode_internal_typed<S: Sample>(
                 f.y_modes[di..][..mc].copy_from_slice(&tf.y_modes[si..][..mc]);
                 f.uv_modes[di..][..mc].copy_from_slice(&tf.uv_modes[si..][..mc]);
                 f.skips[di..][..mc].copy_from_slice(&tf.skips[si..][..mc]);
-                if is_inter_frame {
+                if has_vectors {
                     f.is_inters[di..][..mc].copy_from_slice(&tf.is_inters[si..][..mc]);
                     f.ref_frames[di..][..mc].copy_from_slice(&tf.ref_frames[si..][..mc]);
                     f.mvs[di..][..mc].copy_from_slice(&tf.mvs[si..][..mc]);
@@ -1619,7 +1626,8 @@ fn encode_internal_typed<S: Sample>(
     } else {
         None
     };
-    let filter_res = if !lossless {
+    // Pictures with block copies are not filtered.
+    let filter_res = if !lossless && repeats.is_none() {
         filters::optimize_and_apply(
             &f.source,
             &mut f.planes,
@@ -1730,6 +1738,7 @@ fn encode_internal_typed<S: Sample>(
         is_inter_frame,
         show_frame: plan.show_frame || still_picture,
         screen_content,
+        block_copy: repeats.is_some(),
         order_hint: if still_picture { 0 } else { plan.order_hint },
         primary_ref_frame,
         disable_frame_end_update_cdf: still_picture,
@@ -1828,9 +1837,16 @@ mod tests {
             .collect()
     }
 
+    /// A drawing where the same 40 rows come back, each time 3 samples further to the right.
+    fn repeated(w: usize, h: usize, seed: u32) -> Vec<u16> {
+        let rows = drawing(w, 40, seed);
+        let from = |x: usize, y: usize| y % 40 * w + (x + w - y / 40 * 3 % w) % w;
+        (0..w * h).map(|i| rows[from(i % w, i / w)]).collect()
+    }
+
     #[test]
     fn decoder_reproduces_the_reconstruction() {
-        for picture in [gradient, drawing] {
+        for picture in [gradient, drawing, repeated] {
             check_reconstruction(picture);
         }
     }
@@ -1857,6 +1873,8 @@ mod tests {
             (130, 70, 12, Yuv444, 1),
             (200, 130, 8, Yuv444, 4),
             (64, 320, 8, Yuv420, 2), // Slow: several rows of restoration units
+            (100, 200, 12, Yuv420, 1),
+            (72, 200, 8, Yuv444, 1),
         ];
         for (i, &(w, h, bit_depth, format, tiles)) in cases.iter().enumerate() {
             let monochrome = format == Monochrome;
@@ -1930,6 +1948,35 @@ mod tests {
             assert_eq!(decode(&image).planes[0], y);
             let size = image.data.len();
             assert!(size < 128 * 128 / 8 * 5 / 4, "{speed:?}: {size} bytes");
+        }
+    }
+
+    #[test]
+    fn copies_shrink_repeats() {
+        let size = |h: usize, q: u8, speed: SpeedPreset| {
+            let config = EncoderConfig::default()
+                .with_base_q_idx(q)
+                .with_chroma_format(ChromaFormat::Monochrome)
+                .with_speed(speed);
+            let y = repeated(128, h, 1);
+            let planes = Planes {
+                y: &y,
+                chroma: None,
+                bit_depth: 8,
+            };
+            let image = encode_image(128, h as u32, planes, &config).unwrap();
+            image.data.len()
+        };
+        for speed in [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow] {
+            for q in [0, 60] {
+                // The rows after the first superblocks are copies: 4 times more, but not twice
+                // as large.
+                let (part, all) = (size(128, q, speed), size(512, q, speed));
+                assert!(
+                    all < part * 2,
+                    "{speed:?} q {q}: {part}, then {all} bytes"
+                );
+            }
         }
     }
 
