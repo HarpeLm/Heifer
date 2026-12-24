@@ -148,21 +148,6 @@ const INVERSE_ANGLE: [i32; 15] = [
     -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096,
 ];
 
-/// The angular prediction from the references `line[origin + i]`.
-///
-/// A function for the compiler: its arguments do not overlap, which the vector loop needs.
-#[inline(always)]
-fn interpolate<const N: usize>(line: &[u16], origin: i32, angle: i32, out: &mut [[u16; N]; N]) {
-    for (y, row) in out.iter_mut().enumerate() {
-        let step = (y as i32 + 1) * angle;
-        let (at, weight) = ((step >> 5) + 1 + origin, (step & 31) as u16);
-        let refs = &line[at as usize..][..N + 1];
-        for (o, w) in row.iter_mut().zip(refs.windows(2)) {
-            *o = ((32 - weight) * w[0] + weight * w[1] + 16) >> 5;
-        }
-    }
-}
-
 /// Predicts an `N`×`N` block. Angular modes below 18 come out transposed. `edges` turns on the
 /// boundary smoothing of the DC, horizontal and vertical modes (luma below 32×32).
 #[inline(always)]
@@ -210,8 +195,18 @@ pub(crate) fn predict<const N: usize>(
                 (&refs.left, &refs.top)
             };
             let angle = ANGLE[usize::from(mode - 2) % 33];
+            let mut interpolate = |line: &[u16], origin: i32| {
+                for (y, row) in out.iter_mut().enumerate() {
+                    let step = (y as i32 + 1) * angle;
+                    let (at, weight) = ((step >> 5) + 1 + origin, (step & 31) as u16);
+                    let refs = &line[at as usize..][..N + 1];
+                    for (o, w) in row.iter_mut().zip(refs.windows(2)) {
+                        *o = ((32 - weight) * w[0] + weight * w[1] + 16) >> 5;
+                    }
+                }
+            };
             if angle >= 0 {
-                interpolate(main, 0, angle, out);
+                interpolate(main, 0);
             } else {
                 // `line[N + i]` is `ref[i]` of the standard.
                 let mut line = [0u16; 32 + 33];
@@ -220,7 +215,7 @@ pub(crate) fn predict<const N: usize>(
                 for i in (N as i32 * angle) >> 5..=-1 {
                     line[(N as i32 + i) as usize] = side[((i * inverse + 128) >> 8) as usize];
                 }
-                interpolate(&line, N as i32, angle, out);
+                interpolate(&line, N as i32);
             }
             if angle == 0 && edges {
                 let corner = i32::from(side[0]);
