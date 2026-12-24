@@ -37,21 +37,33 @@ const fn basis(n: usize) -> Basis {
 /// The matrices of 4 to 32 samples.
 static BASES: [Basis; 4] = [basis(4), basis(8), basis(16), basis(32)];
 
-/// Samples handled at once: a vector register holds them.
+/// Sums made at once: a vector register holds them.
 const LANES: usize = 4;
 
 /// The sum of the first `weights.len()` rows, each times its weight.
 #[inline(always)]
 fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
-    for x in (0..N).step_by(LANES) {
-        let mut sum = [add; LANES];
-        for (row, &w) in rows.iter().zip(weights) {
-            let row: &[i32; LANES] = row[x..x + LANES].try_into().expect("four samples");
-            for (s, &v) in sum.iter_mut().zip(row) {
-                *s += w * v;
+    /// Whole rows, for registers of any width; several at once, to read and write `out` less.
+    #[inline(always)]
+    fn add_rows<const R: usize, const N: usize>(
+        rows: &[[i32; N]; R],
+        weights: &[i32; R],
+        out: &mut [i32; N],
+    ) {
+        for (x, out) in out.iter_mut().enumerate() {
+            for (row, w) in rows.iter().zip(weights) {
+                *out += w * row[x];
             }
         }
-        out[x..x + LANES].copy_from_slice(&sum);
+    }
+    *out = [add; N];
+    let (fours, rest) = rows[..weights.len()].as_chunks::<4>();
+    let (weights, last) = weights.as_chunks::<4>();
+    for (rows, weights) in fours.iter().zip(weights) {
+        add_rows(rows, weights, out);
+    }
+    for (row, w) in rest.iter().zip(last) {
+        add_rows(std::array::from_ref(row), std::array::from_ref(w), out);
     }
 }
 
