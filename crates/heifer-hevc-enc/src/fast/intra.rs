@@ -195,27 +195,25 @@ pub(crate) fn predict<const N: usize>(
                 (&refs.left, &refs.top)
             };
             let angle = ANGLE[usize::from(mode - 2) % 33];
-            let mut interpolate = |line: &[u16], origin: i32| {
-                for (y, row) in out.iter_mut().enumerate() {
-                    let step = (y as i32 + 1) * angle;
-                    let (at, weight) = ((step >> 5) + 1 + origin, (step & 31) as u16);
-                    let refs = &line[at as usize..][..N + 1];
-                    for (o, w) in row.iter_mut().zip(refs.windows(2)) {
-                        *o = ((32 - weight) * w[0] + weight * w[1] + 16) >> 5;
-                    }
-                }
-            };
-            if angle >= 0 {
-                interpolate(main, 0);
+            // `line[origin + i]` is `ref[i]` of the standard.
+            let mut line = [0u16; 32 + 33];
+            let (line, origin): (&[u16], i32) = if angle >= 0 {
+                (main, 0)
             } else {
-                // `line[N + i]` is `ref[i]` of the standard.
-                let mut line = [0u16; 32 + 33];
                 line[N..=2 * N].copy_from_slice(&main[..=N]);
                 let inverse = INVERSE_ANGLE[usize::from(mode - 11) % 15];
                 for i in (N as i32 * angle) >> 5..=-1 {
                     line[(N as i32 + i) as usize] = side[((i * inverse + 128) >> 8) as usize];
                 }
-                interpolate(&line, N as i32);
+                (&line, N as i32)
+            };
+            for (y, row) in out.iter_mut().enumerate() {
+                let step = (y as i32 + 1) * angle;
+                let (at, weight) = ((step >> 5) + 1 + origin, (step & 31) as u16);
+                let refs = &line[at as usize..][..N + 1];
+                for (o, w) in row.iter_mut().zip(refs.windows(2)) {
+                    *o = ((32 - weight) * w[0] + weight * w[1] + 16) >> 5;
+                }
             }
             if angle == 0 && edges {
                 let corner = i32::from(side[0]);
