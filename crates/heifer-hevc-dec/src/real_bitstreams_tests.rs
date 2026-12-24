@@ -394,7 +394,7 @@ fn libheif_example_decodes_as_a_wavefront() {
             picture.threads = threads;
             picture.start_slice(&header);
             let qp = header.slice_qp_y(&sets).unwrap();
-            wavefront::decode(&mut picture, &header, qp, &rows).unwrap();
+            wavefront::decode(&mut picture, &header, qp, &rows, None).unwrap();
             let frame = picture.finish(false).cropped(sps);
             assert_eq!(
                 frame_hash(&frame),

@@ -96,6 +96,17 @@ pub struct DecodeWorkspace {
     sao_scratch8: Vec<u8>,
 }
 
+/// The threads worth using for a picture, `max_threads` at most: they only pay for themselves on
+/// pictures of some size.
+pub(crate) fn picture_threads(sps: &Sps, max_threads: usize) -> usize {
+    const PIXELS_PER_THREAD: usize = 1 << 17;
+    let (w, h) = (
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    );
+    max_threads.min(w as usize * h as usize / PIXELS_PER_THREAD)
+}
+
 struct DecodeMeta {
     is_u8: bool,
     crop: CropWindow,
@@ -113,18 +124,10 @@ enum ReconState<'a> {
 }
 
 impl<'a> ReconState<'a> {
-    /// Threads only pay for themselves on pictures of some size.
     fn set_threads(&mut self, max_threads: usize) {
-        const PIXELS_PER_THREAD: usize = 1 << 17;
-        let threads =
-            |[w, h, ..]: [u32; 2]| max_threads.min(w as usize * h as usize / PIXELS_PER_THREAD);
         match self {
-            Self::U8 { recon, .. } => {
-                recon.threads = threads([recon.frame.widths[0], recon.frame.heights[0]]);
-            }
-            Self::U16(recon) => {
-                recon.threads = threads([recon.frame.widths[0], recon.frame.heights[0]]);
-            }
+            Self::U8 { recon, .. } => recon.threads = picture_threads(recon.sps, max_threads),
+            Self::U16(recon) => recon.threads = picture_threads(recon.sps, max_threads),
         }
     }
 
@@ -138,8 +141,8 @@ impl<'a> ReconState<'a> {
     /// Decodes a picture by rows of CTBs, and tells whether it worked.
     fn decode_rows(&mut self, header: &SliceHeader, qp: i32, rows: &[&[u8]]) -> bool {
         match self {
-            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows),
-            Self::U16(recon) => wavefront::decode(recon, header, qp, rows),
+            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows, None),
+            Self::U16(recon) => wavefront::decode(recon, header, qp, rows, None),
         }
         .is_ok()
     }

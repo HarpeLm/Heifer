@@ -573,9 +573,10 @@ pub(crate) fn new_sequence_decoder(
 ) -> Result<TrackDecoder, Error> {
     match config {
         TrackConfig::Hevc(cfg) => {
-            let _ = threads;
-            let mut decoder =
-                SequenceDecoder::new(DecodeOptions::new().with_max_pixels(max_pixels));
+            let options = DecodeOptions::new()
+                .with_max_pixels(max_pixels)
+                .with_max_threads(threads);
+            let mut decoder = SequenceDecoder::new(options);
             decoder.add_parameter_sets(&hevc_annex_b(cfg, &[])?)?;
             Ok(TrackDecoder::Hevc(Box::new(decoder)))
         }

@@ -227,3 +227,37 @@ pub(crate) fn predict<const N: usize>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check<const N: usize>(v: u16, max: u16) {
+        let sharp = Refs {
+            top: [v; 66],
+            left: [v; 66],
+        };
+        let mut smoothed = Refs::EMPTY;
+        sharp.smooth(N, &mut smoothed);
+        let mut strong = Refs::EMPTY;
+        assert!(sharp.strong(if max > 255 { 10 } else { 8 }, &mut strong));
+        for refs in [&sharp, &smoothed, &strong] {
+            for mode in 0..35 {
+                let mut out = [[0; N]; N];
+                predict(refs, mode, N < 32, max, &mut out);
+                assert_eq!(out, [[v; N]; N], "mode {mode}, {N} samples");
+            }
+        }
+    }
+
+    /// The search counts on it to skip the predictions of flat blocks.
+    #[test]
+    fn every_mode_is_exact_among_equal_samples() {
+        for (v, max) in [(0, 255), (77, 255), (255, 255), (1023, 1023)] {
+            check::<4>(v, max);
+            check::<8>(v, max);
+            check::<16>(v, max);
+            check::<32>(v, max);
+        }
+    }
+}

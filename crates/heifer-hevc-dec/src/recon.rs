@@ -1,6 +1,8 @@
 //! Picture reconstruction: intra prediction (§8.4.4.2), scaling and inverse transforms
 //! (§8.6), and adding the residual. In-loop filters (deblocking, SAO) are applied afterwards.
 
+use std::ops::{Add, Mul, Shr, Sub};
+
 use crate::Error;
 use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
@@ -10,8 +12,27 @@ use crate::syntax::{
     CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, next_mark, reset_grid,
 };
 
+/// A signed number, of which the compiler puts several in a vector.
+pub(crate) trait Lane:
+    Copy
+    + Ord
+    + From<i16>
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Shr<u8, Output = Self>
+{
+}
+
+impl Lane for i16 {}
+impl Lane for i32 {}
+
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
 pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
+    /// The narrowest type in which the filters of deblocking do not overflow.
+    type Lane: Lane;
+    fn lane(self) -> Self::Lane;
+    fn from_lane(v: Self::Lane) -> Self;
     fn to_i32(self) -> i32;
     fn from_clamped(v: i32, max: i32) -> Self;
     fn from_in_range(v: i32) -> Self;
@@ -54,6 +75,18 @@ fn sao_eo_row_scalar<T: PlaneSample>(
 }
 
 impl PlaneSample for u8 {
+    type Lane = i16;
+
+    #[inline(always)]
+    fn lane(self) -> i16 {
+        i16::from(self)
+    }
+
+    #[inline(always)]
+    fn from_lane(v: i16) -> Self {
+        v as u8
+    }
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -114,6 +147,18 @@ impl PlaneSample for u8 {
 }
 
 impl PlaneSample for u16 {
+    type Lane = i32;
+
+    #[inline(always)]
+    fn lane(self) -> i32 {
+        i32::from(self)
+    }
+
+    #[inline(always)]
+    fn from_lane(v: i32) -> Self {
+        v as u16
+    }
+
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -1152,10 +1197,10 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 }
 
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
-/// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to scalar
+/// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
 fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
-    _m: &[[i32; N]; N],
+    m: &[[i32; N]; N],
     d: &[i32],
     g: &mut [i32],
     rows: usize,
@@ -1199,7 +1244,22 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         }
         return;
     }
-    if N == 4 || cols < 3 {
+    if FLAT_ROW && cols == 2 {
+        // Every row is a sum of the first two basis rows, common in coarse pictures.
+        let mut col = [[0i32; N]; 2];
+        for (j, row) in b.chunks_exact(N).take(rows).enumerate() {
+            (col[0][j], col[1][j]) = (row[0], row[1]);
+        }
+        let [even, odd] =
+            col.map(|c| idct_1d::<N>(&c, rows).map(|v| ((v + 64) >> 7).clamp(-32768, 32767)));
+        for ((o, even), odd) in out.as_chunks_mut::<N>().0.iter_mut().zip(even).zip(odd) {
+            for x in 0..N {
+                o[x] = (64 * even + odd * m[1][x] + rnd) >> bd_shift;
+            }
+        }
+        return;
+    }
+    if N == 4 {
         inverse_2d_scalar::<N, FLAT_ROW>(b, g, rows, cols, bd_shift, out);
         return;
     }
@@ -1319,6 +1379,50 @@ fn predict_lines_of<const N: usize>(
     }
 }
 
+/// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
+/// `stride` samples apart.
+fn store_block<T: PlaneSample>(
+    n: usize,
+    block: &mut [T],
+    stride: usize,
+    pred: &[i32],
+    residual: Option<&[i32]>,
+    max: i32,
+) {
+    match n {
+        4 => store_block_of::<4, T>(block, stride, pred, residual, max),
+        8 => store_block_of::<8, T>(block, stride, pred, residual, max),
+        16 => store_block_of::<16, T>(block, stride, pred, residual, max),
+        _ => store_block_of::<32, T>(block, stride, pred, residual, max),
+    }
+}
+
+/// [`store_block`] for one size, which the compiler vectorizes.
+fn store_block_of<const N: usize, T: PlaneSample>(
+    block: &mut [T],
+    stride: usize,
+    pred: &[i32],
+    residual: Option<&[i32]>,
+    max: i32,
+) {
+    let rows = block.chunks_mut(stride).zip(pred.as_chunks::<N>().0);
+    if let Some(residual) = residual {
+        for ((row, p), r) in rows.zip(residual.as_chunks::<N>().0) {
+            let row: &mut [T] = &mut row[..N];
+            for x in 0..N {
+                row[x] = T::from_clamped(p[x] + r[x], max);
+            }
+        }
+    } else {
+        for (row, p) in rows {
+            let row: &mut [T] = &mut row[..N];
+            for x in 0..N {
+                row[x] = T::from_clamped(p[x], max);
+            }
+        }
+    }
+}
+
 /// Reference samples of an intra-predicted block, from
 /// [`Reconstructor::intra_references`].
 #[derive(Debug, Clone)]
@@ -1367,6 +1471,10 @@ pub struct Reconstructor<'a, F = Frame> {
     refs: [Vec<(&'a Frame, i32, bool)>; 2],
     /// Explicit weighted prediction of the current slice, per entry of each list.
     weights: [Option<Vec<crate::slice::PredWeight>>; 2],
+    /// Luma lines from `frame` to the picture whose row of CTBs it is, and the heights of that
+    /// picture: those of its references.
+    y_offset: i32,
+    ref_heights: [u32; 3],
     /// Prediction buffers of inter blocks (two lists), reused across blocks.
     inter_scratch: Vec<i32>,
     /// Pre-SAO plane copy buffer, reused across components and frames.
@@ -1375,6 +1483,13 @@ pub struct Reconstructor<'a, F = Frame> {
     pub(crate) threads: usize,
     /// Deferred error (the sink interface cannot return errors).
     pub error: Option<Error>,
+}
+
+/// The reference pictures of a slice, for the rows of CTBs decoded side by side.
+pub(crate) struct References<'a> {
+    lists: [Vec<(&'a Frame, i32, bool)>; 2],
+    weights: [Option<Vec<crate::slice::PredWeight>>; 2],
+    heights: [u32; 3],
 }
 
 /// Reusable backing storage for [`Reconstructor`], avoiding allocations across repeated decodes.
@@ -1426,6 +1541,8 @@ fn init_reconstructor<'a, F: ReconFrame>(
     Reconstructor {
         sps,
         pps,
+        y_offset: 0,
+        ref_heights: *frame.heights(),
         filter_info: buf.filter_info,
         single_tile: layout.col_bd.len() == 2 && layout.row_bd.len() == 2,
         layout,
@@ -1649,6 +1766,24 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         buf: ReconstructorBuffers,
     ) -> Self {
         init_reconstructor(sps, pps, frame, SaoScratch::U8(Vec::new()), buf)
+    }
+
+    /// Decodes a row of CTBs of `picture`, `y_offset` luma lines below this one: its blocks refer
+    /// to the same pictures.
+    pub(crate) fn set_row_of<'r: 'a>(&mut self, picture: &References<'r>, y_offset: i32) {
+        self.refs = picture.lists.clone();
+        self.weights = picture.weights.clone();
+        self.ref_heights = picture.heights;
+        self.y_offset = y_offset;
+    }
+
+    /// The reference pictures of the current slice.
+    pub(crate) fn references(&self) -> References<'a> {
+        References {
+            lists: self.refs.clone(),
+            weights: self.weights.clone(),
+            heights: self.ref_heights,
+        }
     }
 
     /// The picture without in-loop filters, and the buffers.
@@ -1987,14 +2122,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if !bl_all && !bl_none {
                     return false;
                 }
-                for j in 0..n {
-                    refs[2 * n - 1 - j] = plane[(y0u + j) * stride + x0u - 1].to_i32();
+                let first = if bl_all { 0 } else { n };
+                let column = plane[y0u * stride + x0u - 1..].chunks(stride);
+                for (r, row) in refs[first..2 * n].iter_mut().rev().zip(column) {
+                    *r = row[0].to_i32();
                 }
-                if bl_all {
-                    for j in n..2 * n {
-                        refs[2 * n - 1 - j] = plane[(y0u + j) * stride + x0u - 1].to_i32();
-                    }
-                } else {
+                if !bl_all {
                     let fill_bl = refs[n];
                     refs[..n].fill(fill_bl);
                 }
@@ -2600,12 +2733,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let stride = self.frame.widths()[c] as usize;
                 if let Some(p) = prediction {
                     let plane = self.frame.plane_mut(c);
-                    for (y, p) in p[..n * n].chunks_exact(n).enumerate() {
-                        let row = (tb.y as usize + y) * stride + tb.x as usize;
-                        for (o, &p) in plane[row..row + n].iter_mut().zip(p) {
-                            *o = F::Sample::from_clamped(p, max);
-                        }
-                    }
+                    let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
+                    store_block(n, block, stride, &p[..n * n], None, max);
                 } else {
                     let mut scratch = std::mem::take(&mut self.scratch);
                     let (pred_buf, rest) = scratch.split_at_mut(32 * 32);
@@ -2627,12 +2756,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                         pred,
                     );
                     let plane = self.frame.plane_mut(c);
-                    for (y, p) in pred.chunks_exact(n).enumerate() {
-                        let row = (tb.y as usize + y) * stride + tb.x as usize;
-                        for (o, &p) in plane[row..row + n].iter_mut().zip(p) {
-                            *o = F::Sample::from_clamped(p, max);
-                        }
-                    }
+                    let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
+                    store_block(n, block, stride, pred, None, max);
                     self.scratch = scratch;
                 }
             }
@@ -2707,16 +2832,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
         let stride = self.frame.widths()[c] as usize;
         let plane = self.frame.plane_mut(c);
-        for (y, (p, r)) in pred_slice
-            .chunks_exact(n)
-            .zip(residual.chunks_exact(n))
-            .enumerate()
-        {
-            let row = (tb.y as usize + y) * stride + tb.x as usize;
-            for ((o, &p), &r) in plane[row..row + n].iter_mut().zip(p).zip(r) {
-                *o = F::Sample::from_clamped(p + r, max);
-            }
-        }
+        let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
+        store_block(n, block, stride, pred_slice, Some(residual), max);
         self.scratch = scratch;
         if c == 0 {
             // With constrained intra prediction, inter samples are never intra references.
@@ -2752,9 +2869,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (reference, poc, lt) = *self.refs[list]
                 .get(i)
                 .ok_or(Error::Invalid("reference index outside the reference list"))?;
-            if reference.widths != *self.frame.widths()
-                || reference.heights != *self.frame.heights()
-            {
+            if reference.widths != *self.frame.widths() || reference.heights != self.ref_heights {
                 return Err(Error::Invalid("reference picture of another size"));
             }
             let weight = match &self.weights[list] {
@@ -2790,8 +2905,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (out0, out1) = (&mut buf0[..len], &mut buf1[..len]);
             for (list, out) in [(0, &mut *out0), (1, &mut *out1)] {
                 if let Some((reference, _, _)) = used[list] {
+                    let y = pu.y.wrapping_add_signed(self.y_offset);
                     inter::predict_component(
-                        reference, c, pu.x, pu.y, pu.w, pu.h, m.mv[list], sub, out,
+                        reference, c, pu.x, y, pu.w, pu.h, m.mv[list], sub, out,
                     );
                 }
             }

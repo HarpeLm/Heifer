@@ -7,7 +7,7 @@
 //! supported, with short- and long-term reference pictures.
 
 use crate::Error;
-use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions};
+use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, picture_threads};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, split_annex_b};
 use crate::params::ParameterSets;
@@ -17,6 +17,7 @@ use crate::scan::tiles_fit;
 use crate::sei::parse_picture_hash;
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
 use crate::syntax::{Picture, decode_slice_segment};
+use crate::wavefront;
 
 /// A decoded picture kept for reference.
 #[derive(Debug, Clone)]
@@ -104,8 +105,10 @@ impl SequenceDecoder {
     /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
-        let nals: Vec<NalUnit<'_>> = split_annex_b(stream)
-            .map(NalUnit::parse)
+        let units: Vec<&[u8]> = split_annex_b(stream).collect();
+        let nals: Vec<NalUnit<'_>> = units
+            .iter()
+            .map(|nal| NalUnit::parse(nal))
             .collect::<Result<_, _>>()?;
         for nal in nals.iter().take_while(|n| !n.header.unit_type.is_slice()) {
             self.sets.add(nal)?;
@@ -211,7 +214,7 @@ impl SequenceDecoder {
             ));
         }
 
-        let (frame, motion) = self.decode_slices(&nals, poc)?;
+        let (frame, motion) = self.decode_slices(&units, &nals, poc)?;
         // The decoded picture hash, sent in a suffix SEI after the slices (uncropped picture).
         if self.options.verify_hash && !self.options.skip_loop_filters {
             let components = if sps.chroma_format_idc == 0 { 1 } else { 3 };
@@ -339,8 +342,13 @@ impl SequenceDecoder {
         self.pending.remove(i).2
     }
 
-    /// Decodes the slices of the current picture, whose POC is `poc`.
-    fn decode_slices(&self, nals: &[NalUnit<'_>], poc: i32) -> Result<(Frame, MotionField), Error> {
+    /// Decodes the slices of the current picture, whose POC is `poc`: `nals`, from `units`.
+    fn decode_slices(
+        &self,
+        units: &[&[u8]],
+        nals: &[NalUnit<'_>],
+        poc: i32,
+    ) -> Result<(Frame, MotionField), Error> {
         let dpb = &self.dpb;
         let pictures: Vec<RefPic> = dpb
             .iter()
@@ -353,7 +361,10 @@ impl SequenceDecoder {
             .collect();
         let mut state: Option<(Picture<'_>, Reconstructor<'_>)> = None;
         let mut previous: Option<SliceHeader> = None;
-        for nal in nals.iter().filter(|n| n.header.unit_type.is_slice()) {
+        for (unit, nal) in units.iter().zip(nals) {
+            if !nal.header.unit_type.is_slice() {
+                continue;
+            }
             let first_in_pic = nal.rbsp.first().is_some_and(|b| b & 0x80 != 0);
             if first_in_pic && state.is_some() {
                 return Err(Error::Invalid("access unit holds more than one picture"));
@@ -370,6 +381,7 @@ impl SequenceDecoder {
                 ));
             }
             recon.start_slice(&header);
+            recon.threads = picture_threads(sps, self.options.max_threads);
 
             // Reference picture lists (§8.3.4) and the collocated picture (§8.5.3.2.8).
             let inter = header.slice_type != SliceType::I;
@@ -440,17 +452,21 @@ impl SequenceDecoder {
                 ),
                 log2_ctb: sps.log2_ctb_size,
             };
-            let data = &nal.rbsp[header.header_size..];
-            decode_slice_segment(
-                pic,
-                &header,
-                header.slice_qp_y(&self.sets)?,
-                data,
-                inter.then_some(&refs),
-                recon,
-            )?;
-            if let Some(e) = recon.error.take() {
-                return Err(e);
+            let refs = inter.then_some(&refs);
+            let qp = header.slice_qp_y(&self.sets)?;
+            let rows = (recon.threads > 1)
+                .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
+                .flatten();
+            // As for a still picture, decoding in order tells what is wrong with the rows, if
+            // anything.
+            if rows.is_some_and(|rows| wavefront::decode(recon, &header, qp, &rows, refs).is_ok()) {
+                pic.decoded_ctbs = pic.layout.width * pic.layout.height;
+            } else {
+                let data = &nal.rbsp[header.header_size..];
+                decode_slice_segment(pic, &header, qp, data, refs, recon)?;
+                if let Some(e) = recon.error.take() {
+                    return Err(e);
+                }
             }
             if !header.dependent_slice_segment_flag {
                 previous = Some(header);
