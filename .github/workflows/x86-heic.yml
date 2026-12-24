@@ -100,8 +100,19 @@ jobs:
         with:
           name: quick-kit
       - run: sudo apt-get update -q && sudo apt-get install -yq libheif1 libavcodec60 linux-tools-common "linux-tools-$(uname -r)"
-      - run: |
+      - env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
           tar xf kit.tar && cd kit
+          # A push whose last commit says [same]: what the builds write with many options.
+          if [[ $MESSAGE == *'[same]'* ]]; then
+            lscpu | grep 'Model name' | tee result.txt
+            for b in bench-*; do ./$b same *.ppm > same.${b#bench-}; done
+            wc -l same.* | tee -a result.txt
+            for f in same.*; do diff -q same.sse2 $f || diff same.sse2 $f | head -20; done | tee -a result.txt
+            md5sum same.* | tee -a result.txt; cp same.auto perf.txt
+            exit
+          fi
           {
             lscpu | grep -E 'Model name|^Flags'
             for round in 1 2 3 4 5; do for speed in fast medium; do for b in bench-*; do
