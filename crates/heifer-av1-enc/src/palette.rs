@@ -3,7 +3,6 @@
 
 use heifer_av1_dec::cdf_tables::Cdfs;
 use heifer_av1_dec::predict::{Plane, Sample};
-use heifer_av1_dec::symbol::adapt;
 
 use crate::symbol::SymbolEncoder;
 use crate::tile::sym_bits;
@@ -206,19 +205,6 @@ impl Palette {
         enc.ns(self.n as u32, u32::from(self.map[0]));
         index_cdfs!(c, [&mut] cdf, self.chroma, self.n, {
             self.for_each_index(|ctx, rank| enc.symbol(&mut c[ctx], rank));
-        });
-    }
-
-    /// Adapts `cdf` as writing the palette would.
-    pub(crate) fn adapt(&self, cdf: &mut Cdfs, size_ctx: usize) {
-        let sizes = if self.chroma {
-            &mut cdf.palette_uv_size[size_ctx]
-        } else {
-            &mut cdf.palette_y_size[size_ctx]
-        };
-        adapt(sizes, self.n - 2);
-        index_cdfs!(c, [&mut] cdf, self.chroma, self.n, {
-            self.for_each_index(|ctx, rank| adapt(&mut c[ctx], rank));
         });
     }
 
