@@ -969,6 +969,12 @@ impl Picture<'_> {
                     self.bit_depth,
                 );
             }
+            // Without errors, offsets only cost bits, but those of a neighbour may be taken over.
+            let taken = |p: &Option<SaoParams>| p.is_some_and(|p| p.type_idx[c] != 0);
+            if rec[..w * h] == wanted[..w * h] && !taken(&left) && !taken(&up) {
+                all.push(sao::Stats::EMPTY);
+                continue;
+            }
             let area = (before, over, n, n);
             all.push(sao::stats(
                 &rec,
