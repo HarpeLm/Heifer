@@ -675,6 +675,63 @@ fn interleave2(from: &[i16], to: &mut [i16], f: impl Fn(i16) -> i16) {
     }
 }
 
+/// Turns 4 rows of 8 samples into columns. It is not inlined: compilers would mix its moves with
+/// those of its caller, and make many more of them.
+#[inline(never)]
+fn transpose4x8(rows: &[[i16; 8]; 4], columns: &mut [[i16; 4]; 8]) {
+    for i in 0..8 {
+        for k in 0..4 {
+            columns[i][k] = rows[k][i];
+        }
+    }
+}
+
+/// Turns 4 columns of 8 samples into rows, as [`transpose4x8`].
+#[inline(never)]
+fn transpose8x4(columns: &[[i16; 4]; 8], rows: &mut [[i16; 8]; 4]) {
+    for i in 0..8 {
+        for k in 0..4 {
+            rows[k][i] = columns[i][k];
+        }
+    }
+}
+
+/// [`transpose16`] of 4 or 8 lanes into 4 or 8.
+#[inline(always)]
+fn transpose_lanes<const A: usize, const B: usize>(
+    from: &[[i16; A]; B],
+    to: &mut [[i16; B]; A],
+    f: impl Fn(i16) -> i16,
+) {
+    let (from, to) = (from.as_flattened(), to.as_flattened_mut());
+    match (A, B) {
+        (4, 4) => transpose16::<4>(chunked(from), chunked_mut(to), f),
+        (8, 8) => transpose16::<8>(chunked(from), chunked_mut(to), f),
+        _ => {
+            if A == 8 {
+                transpose4x8(chunked(from), chunked_mut(to));
+            } else {
+                transpose8x4(chunked(from), chunked_mut(to));
+            }
+            for v in to {
+                *v = f(*v);
+            }
+        }
+    }
+}
+
+/// `v` as `M` arrays of `N` samples.
+#[inline(always)]
+fn chunked<const N: usize, const M: usize>(v: &[i16]) -> &[[i16; N]; M] {
+    v.as_chunks().0.first_chunk().expect("M arrays")
+}
+
+/// [`chunked`], to write them.
+#[inline(always)]
+fn chunked_mut<const N: usize, const M: usize>(v: &mut [i16]) -> &mut [[i16; N]; M] {
+    v.as_chunks_mut().0.first_chunk_mut().expect("M arrays")
+}
+
 /// Transposes `from`, `f` applied. Compilers vectorize these loops, and not moving the samples
 /// one by one.
 #[inline(always)]
@@ -683,20 +740,21 @@ fn transpose16<const N: usize>(
     to: &mut [[i16; N]; N],
     f: impl Fn(i16) -> i16,
 ) {
-    let mut half = [[0; N]; N];
     if N == 8 {
-        let (a, b) = from.split_at(4);
-        let (a0, a1) = a.as_flattened().split_at(16);
-        let (b0, b1) = b.as_flattened().split_at(16);
-        let quarters = a0.iter().zip(a1).zip(b0.iter().zip(b1));
-        for (to, ((&a0, &a1), (&b0, &b1))) in
-            half.as_flattened_mut().chunks_exact_mut(4).zip(quarters)
-        {
-            to.copy_from_slice(&[a0, a1, b0, b1]);
+        let (first, last) = from.as_flattened().split_at(32);
+        let (mut left, mut right) = ([[0; 4]; 8], [[0; 4]; 8]);
+        transpose4x8(chunked(first), &mut left);
+        transpose4x8(chunked(last), &mut right);
+        for (to, (left, right)) in to.iter_mut().zip(left.iter().zip(&right)) {
+            for k in 0..4 {
+                to[k] = f(left[k]);
+                to[4 + k] = f(right[k]);
+            }
         }
-    } else {
-        interleave2(from.as_flattened(), half.as_flattened_mut(), |v| v);
+        return;
     }
+    let mut half = [[0; N]; N];
+    interleave2(from.as_flattened(), half.as_flattened_mut(), |v| v);
     interleave2(half.as_flattened(), to.as_flattened_mut(), f);
 }
 
@@ -749,18 +807,32 @@ pub(crate) fn add_inverse_2d_narrow<S: Sample>(
     let (row_kind, col_kind) = kinds(tx_type);
     let one = (rows == 1 && col_kind == Kind::Dct) || (cols == 1 && row_kind == Kind::Dct);
     match (log2w, log2h, row_shift, one) {
-        (2, 2, 0, _) => return add_inverse_small::<4, 4, 4, 1, 1, 0, S>(coefs, rc, tx_type, out),
+        (2, 2, 0, _) => {
+            return add_inverse_small::<4, 4, 4, 4, 1, 1, 0, S>(coefs, rc, tx_type, out);
+        }
         (3, 3, 1, false) => {
-            return add_inverse_small::<8, 8, 8, 1, 1, 1, S>(coefs, rc, tx_type, out);
+            return add_inverse_small::<8, 8, 8, 8, 1, 1, 1, S>(coefs, rc, tx_type, out);
         }
         (4, 4, 2, false) => {
-            return add_inverse_small::<16, 16, 8, 2, 2, 2, S>(coefs, rc, tx_type, out);
+            return add_inverse_small::<16, 16, 8, 8, 2, 2, 2, S>(coefs, rc, tx_type, out);
         }
         (3, 4, 1, false) => {
-            return add_inverse_small::<8, 16, 8, 1, 2, 1, S>(coefs, rc, tx_type, out);
+            return add_inverse_small::<8, 16, 8, 8, 1, 2, 1, S>(coefs, rc, tx_type, out);
         }
         (4, 3, 1, false) => {
-            return add_inverse_small::<16, 8, 8, 2, 1, 1, S>(coefs, rc, tx_type, out);
+            return add_inverse_small::<16, 8, 8, 8, 2, 1, 1, S>(coefs, rc, tx_type, out);
+        }
+        (2, 3, 0, false) => {
+            return add_inverse_small::<4, 8, 8, 4, 1, 1, 0, S>(coefs, rc, tx_type, out);
+        }
+        (3, 2, 0, false) => {
+            return add_inverse_small::<8, 4, 4, 8, 1, 1, 0, S>(coefs, rc, tx_type, out);
+        }
+        (2, 4, 1, false) => {
+            return add_inverse_small::<4, 16, 8, 4, 1, 2, 1, S>(coefs, rc, tx_type, out);
+        }
+        (4, 2, 1, false) => {
+            return add_inverse_small::<16, 4, 4, 8, 2, 1, 1, S>(coefs, rc, tx_type, out);
         }
         (3, 3, 1, true) => return add_inverse_line::<8, 8, 1, S>(coefs, rc, tx_type, out),
         (4, 4, 2, true) => return add_inverse_line::<16, 16, 2, S>(coefs, rc, tx_type, out),
@@ -819,13 +891,14 @@ fn lanes<const LEN: usize, const L: usize>(t: &mut [[i16; L]; LEN], kind: Kind, 
 }
 
 /// [`add_inverse_2d_narrow`] for `W` by `H` blocks of 4 to 16 samples whose row shift is `SHIFT`,
-/// `L` rows or columns at once, with `WL = W / L` and `HL = H / L`: the block stays in fixed-size
-/// arrays, with no loop on runtime sizes but the one on groups of `L` rows of coefficients.
+/// `RL` rows then `CL` columns at once, with `WL = W / CL` and `HL = H / RL`: the block stays in
+/// fixed-size arrays, with no loop on runtime sizes but the one on groups of rows of coefficients.
 #[inline(never)]
 fn add_inverse_small<
     const W: usize,
     const H: usize,
-    const L: usize,
+    const RL: usize,
+    const CL: usize,
     const WL: usize,
     const HL: usize,
     const SHIFT: u32,
@@ -836,19 +909,20 @@ fn add_inverse_small<
     tx_type: u8,
     out: Output<'_, S>,
 ) {
-    const { assert!(WL * L == W && HL * L == H && W <= 16 && H <= 16) };
+    const { assert!(WL * CL == W && HL * RL == H && W <= 16 && H <= 16) };
     let (row_kind, col_kind) = kinds(tx_type);
     let coefs: &mut [[i16; H]; W] = (coefs.as_chunks_mut().0)
         .first_chunk_mut()
         .expect("W columns");
-    // The block as strips of `L` columns, which the column transforms change in place.
-    let mut strips = [[[0; L]; H]; WL];
-    for g in 0..rows.div_ceil(L).min(HL) {
-        // Column `j` of this group of `L` rows, as the values of these rows.
-        let mut t = [[0; L]; W];
+    // The block as strips of `CL` columns, which the column transforms change in place.
+    let mut strips = [[[0; CL]; H]; WL];
+    for g in 0..rows.div_ceil(RL).min(HL) {
+        // Column `j` of this group of `RL` rows, as the values of these rows.
+        let mut t = [[0; RL]; W];
         for (t, column) in t.iter_mut().zip(coefs.iter_mut()) {
-            let column: &mut [i16; L] = column[g * L..].first_chunk_mut().expect("L rows");
-            *t = std::mem::replace(column, [0; L]);
+            let column: &mut [i16; RL] = column[g * RL..].first_chunk_mut().expect("RL rows");
+            *t = *column;
+            *column = [0; RL];
         }
         if W == 2 * H || H == 2 * W {
             for v in t.as_flattened_mut() {
@@ -856,10 +930,10 @@ fn add_inverse_small<
             }
         }
         lanes(&mut t, row_kind, cols);
-        for (strip, t) in strips.iter_mut().zip(t.as_chunks::<L>().0) {
-            let to: &mut [[i16; L]; L] = strip[g * L..].first_chunk_mut().expect("L rows");
+        for (strip, t) in strips.iter_mut().zip(t.as_chunks::<CL>().0) {
+            let to: &mut [[i16; CL]; RL] = strip[g * RL..].first_chunk_mut().expect("RL rows");
             // `Round2( v, SHIFT )` without wider integers.
-            transpose16(t, to, |v| {
+            transpose_lanes(t, to, |v| {
                 if SHIFT == 0 {
                     v
                 } else {
@@ -883,12 +957,8 @@ fn add_inverse_small<
     let max = max_of::<S>(out.max);
     for r in 0..H {
         let px: &mut [S; W] = (out.data[r * out.stride..].first_chunk_mut()).expect("W samples");
-        for (px, strip) in px.as_chunks_mut::<L>().0.iter_mut().zip(&strips) {
-            let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
-            let sum: [i16; L] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
-            for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, max));
-            }
+        for (px, strip) in px.as_chunks_mut::<CL>().0.iter_mut().zip(&strips) {
+            add_residual(px, &strip[r], max);
         }
     }
 }
@@ -1063,6 +1133,19 @@ fn add_inverse_2d<const N: usize, S: Sample>(
     }
 }
 
+/// Adds `Round2( v, 4 )` to `px`. `v` is not copied: 4 samples would go through an integer register,
+/// out of which compilers take them one by one.
+#[inline(always)]
+fn add_residual<const N: usize, S: Sample>(px: &mut [S; N], v: &[i16; N], max: i16) {
+    let sum: [i16; N] = std::array::from_fn(|k| {
+        let v = (v[k] >> 4) + (v[k] >> 3 & 1);
+        px[k].to_i16().saturating_add(v)
+    });
+    for (px, sum) in px.iter_mut().zip(sum) {
+        *px = S::from_i16(sum.clamp(0, max));
+    }
+}
+
 /// Adds `STRIPS` strips of `h` rows, side by side in `strips`, to the rows of `data` as
 /// [`add_strip`] adds them: a whole row at a time, so the loop and its bookkeeping run once per
 /// row and not once per row of each strip.
@@ -1078,11 +1161,7 @@ fn add_strips<const N: usize, const STRIPS: usize, S: Sample>(
     for r in 0..h {
         let row = &mut data[r * stride..][..N * STRIPS];
         for (px, strip) in row.as_chunks_mut::<N>().0.iter_mut().zip(strips) {
-            let v = strip[r].map(|v| (v >> 4) + (v >> 3 & 1));
-            let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
-            for (px, sum) in px.iter_mut().zip(sum) {
-                *px = S::from_i16(sum.clamp(0, max));
-            }
+            add_residual(px, &strip[r], max);
         }
     }
 }
