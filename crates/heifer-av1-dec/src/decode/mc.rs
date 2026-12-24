@@ -163,15 +163,14 @@ impl Reference {
             Motion::Translate([_, y, 1024, 1024], _) => i64::from(y >> 10) + h as i64 + 3,
             // The whole frame is put together.
             Motion::Translate(..) => i64::from(rf.frame_height),
-            // The furthest of the blocks of 8x8, whose centers the warp moves, is in a corner.
-            Motion::Warp(p, _) => [(0, 0), (w - 8, 0), (0, h - 8), (w - 8, h - 8)]
-                .map(|(x8, y8)| {
-                    let (x, y) = (((x + x8 + 4) << sx) as i64, ((y + y8 + 4) << sy) as i64);
-                    let y4 = i64::from(p[4]) * x + i64::from(p[5]) * y + i64::from(p[1]);
-                    (y4 >> sy >> 16) + 8
-                })
-                .into_iter()
-                .fold(0, i64::max),
+            Motion::Warp(p, _) => {
+                // The furthest of the blocks of 8x8, whose centers the warp moves, is in a corner.
+                let x8 = if p[4] > 0 { w - 8 } else { 0 };
+                let y8 = if p[5] > 0 { h - 8 } else { 0 };
+                let (x, y) = (((x + x8 + 4) << sx) as i64, ((y + y8 + 4) << sy) as i64);
+                let y4 = i64::from(p[4]) * x + i64::from(p[5]) * y + i64::from(p[1]);
+                (y4 >> sy >> 16) + 8
+            }
         };
         ((last + 1) << sy).clamp(1, i64::from(rf.frame_height)) as u32
     }
