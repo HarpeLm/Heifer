@@ -37,6 +37,11 @@ cargo build --workspace --target wasm32-unknown-unknown
 - Batch files in one commit: one commit (and push) per file.
 - Mention Claude or add a Co-Authored-By trailer in commits or PRs.
 
+## Speed work
+
+Read `docs/PERF_DEAD_ENDS.md` before trying anything: what it lists failed already, and is only tried again
+when its last column says so, or for a new reason. Add a line to it for each change you undo, the same day.
+
 ## Hooks (`.claude/hooks/`)
 
 `fmt.sh` runs rustfmt after each edit, `git-guard.sh` enforces the git rules above,
