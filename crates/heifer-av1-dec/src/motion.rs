@@ -6,6 +6,7 @@
 //! fits. The filter taps are all even, so half of each is enough and 8-bit samples are filtered in
 //! 16 bits.
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use crate::decode::SamplePlanes;
@@ -294,6 +295,21 @@ impl RefPlane<'_> {
         let samples = planes.and_then(S::planes).map(|planes| &planes[self.plane]);
         let start = if band > 0 { self.stride } else { 0 };
         samples.and_then(|s| s.get(start..)).unwrap_or_default()
+    }
+
+    /// The rows of a block, `h` from `y`, in runs that each are in one band: `window()` then has
+    /// nothing to copy.
+    #[inline]
+    fn by_band(&self, y: i32, h: usize) -> impl Iterator<Item = Range<usize>> {
+        let rows = 1 << self.band_log2;
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let start = next;
+            // Those above the plane are a run too.
+            let before = (y + start as i32) as u32 as usize & (rows - 1);
+            next = h.min(start + rows - before);
+            (start < h).then_some(start..next)
+        })
     }
 
     /// The `w`×`h` samples at `x`, `y` and their stride: in place, or in `buf` when they are in two
@@ -852,34 +868,48 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     let (size, max) = ((w, h), d.max);
     match (fx != 0, fy != 0) {
         (false, false) => {
-            let (src, stride) = src.window(x, y, W, h, window);
-            K::copy::<W>(src, stride, size, d, out, out_stride);
+            for rows in src.by_band(y, h) {
+                let (y, h) = (y + rows.start as i32, rows.len());
+                let (src, stride) = src.window(x, y, W, h, window);
+                let out = &mut out[rows.start * out_stride..];
+                K::copy::<W>(src, stride, (w, h), d, out, out_stride);
+            }
         }
         (true, false) => {
-            let (src, stride) = src.window(x_left, y, cols, h, window);
             // Rounded by `InterRound0`, then by the bits left.
             let mut round = 1 << (one_shift - 1);
             if one_shift + 1 > d.round0 {
                 round += round0;
             }
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                filter_h(src, stride, round - (K::BIAS << one_shift), one_shift, out);
+                let round = round - (K::BIAS << one_shift);
+                for rows in src.by_band(y, h) {
+                    let y = y + rows.start as i32;
+                    let (src, stride) = src.window(x_left, y, cols, rows.len(), window);
+                    filter_h(src, stride, round, one_shift, &mut out[rows]);
+                }
             });
         }
         (false, true) => {
-            let (src, stride) = src.window(x, y_above, W, rows, window);
-            let rows = at_least(first, W * rows).as_chunks_mut::<W>().0;
-            widen(src, stride, 0, 0, rows);
+            let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
+            for rows in src.by_band(y_above, rows) {
+                let y = y_above + rows.start as i32;
+                let (src, stride) = src.window(x, y, W, rows.len(), window);
+                widen(src, stride, 0, 0, &mut filtered[rows]);
+            }
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                filter_v(rows, one_shift, false, out);
+                filter_v(filtered, one_shift, false, out);
             });
         }
         (true, true) => {
-            let (src, stride) = src.window(x_left, y_above, cols, rows, window);
-            let rows = at_least(first, W * rows).as_chunks_mut::<W>().0;
-            filter_h(src, stride, round0, d.round0 - 1, rows);
+            let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
+            for rows in src.by_band(y_above, rows) {
+                let y = y_above + rows.start as i32;
+                let (src, stride) = src.window(x_left, y, cols, rows.len(), window);
+                filter_h(src, stride, round0, d.round0 - 1, &mut filtered[rows]);
+            }
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                filter_v(rows, shift1, true, out);
+                filter_v(filtered, shift1, true, out);
             });
         }
     }
