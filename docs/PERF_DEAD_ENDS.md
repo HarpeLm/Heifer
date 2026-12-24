@@ -163,7 +163,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | AVX2 pour le filtre de contours des couleurs et le lissage des références (x86-64) | 0 | | |
 | Transformées à 8 voies avec AVX2 (x86-64) | -1,5 % sur q50, mais +4 % sur M5 | la forme en boucles perd sur ARM | deux versions du code acceptées |
 | Couleurs arrondies à 16 bits avant les pixels (x86-64) | -2 % sur q20 et 0 sur q90 lors de l'essai ; 0 sur M5 | 45 lignes et une deuxième boucle pour si peu | |
-| `fearless_simd` 0.5.0 au lieu de `multiversion`, pour n'avoir aucun `unsafe` chez nous (x86-64) | +2 à +3 % sur les HEIC, +1 à +2,5 % sans AVX2, +4 % sur q20 avec un M5 | une fermeture perd la garantie que ses références ne se recouvrent pas | tableaux locaux limités à x86-64 |
+| `fearless_simd` 0.5.0 au lieu de `multiversion`, pour n'avoir aucun `unsafe` chez nous (x86-64) | +2 à +3 % sur les HEIC, +1 à +2,5 % sans AVX2, +4 % sur q20 avec un M5 | une fermeture perd la garantie que ses références ne se recouvrent pas | jamais : dépendance refusée le 24 décembre 2026 |
 | Attente active entre threads (`wavefront.rs`) | 4 threads -4 %, 10 threads 0, une photo +3 à +5 % | à 4 threads, la photo q20 atteint déjà le débit maximal du Mac | |
 
 ## HEIC, encodeur
