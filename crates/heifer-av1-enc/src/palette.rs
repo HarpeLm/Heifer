@@ -412,8 +412,9 @@ impl Colors {
             }
             let mut moved = false;
             for (center, [a, b, n]) in centers.iter_mut().zip(sums) {
-                if n > 0 {
-                    let mean = [((a + n / 2) / n) as u16, ((b + n / 2) / n) as u16];
+                let mean = |sum: u64| (sum + n / 2).checked_div(n);
+                if let (Some(a), Some(b)) = (mean(a), mean(b)) {
+                    let mean = [a as u16, b as u16];
                     moved |= mean != *center;
                     *center = mean;
                 }
