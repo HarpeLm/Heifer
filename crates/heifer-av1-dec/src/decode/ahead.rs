@@ -658,10 +658,10 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         };
         let sb4 = superblock(self.frame);
         let end = (row + 1) * sb4;
-        tile.queue = Some(Queue::default());
+        tile.queue.get_or_insert_default();
         tile.decode_row(row * sb4, sb4)?;
         let read = tile.queue.take().unwrap_or_default().row;
-        let needs = read.needs;
+        let (needs, moves) = (read.needs, read.moves.ops.len());
         if self.filters.get().is_some() {
             self.keep_blocks(&mut tile.f, row);
         }
@@ -679,6 +679,10 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         }
         drop(samples);
         if end < tile.row_end {
+            // The next row has about as many: growing would copy them.
+            let mut queue = Queue::default();
+            queue.row.moves.ops.reserve(moves);
+            tile.queue = Some(queue);
             *slot = Some(tile);
             return Ok(Outcome::Read(needs));
         }
