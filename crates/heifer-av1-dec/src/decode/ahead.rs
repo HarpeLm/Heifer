@@ -157,6 +157,9 @@ struct State<'a> {
     /// Threads that wait.
     idle: usize,
     stop: bool,
+    /// How many of the first frames have their urgent tasks done before any other task: each keeps
+    /// its symbols in memory until it is painted.
+    hurried: usize,
 }
 
 struct Shared<'a> {
@@ -219,6 +222,7 @@ impl Decoder {
                 references: self.references.clone(),
                 idle: 0,
                 stop: false,
+                hurried: threads.saturating_sub(1),
             }),
             changed: Condvar::new(),
             decoded: Condvar::new(),
@@ -402,14 +406,15 @@ impl State<'_> {
         Some((at, task))
     }
 
-    /// The next task: of the first frame that has one, the urgent ones before the others.
+    /// The next task: the urgent ones of the first frames, then of the first frame that has one.
     fn next(&self) -> Option<(usize, Task)> {
         let flights = || self.flights.iter().enumerate();
         let urgent = |(at, f): (_, &Flight)| Some((at, f.work.as_ref()?.urgent(&f.progress)?));
         let next = |(at, f): (_, &Flight)| Some((at, f.work.as_ref()?.next(&f.progress)?));
         flights()
+            .take(self.hurried)
             .find_map(urgent)
-            .or_else(|| flights().find_map(next))
+            .or_else(|| flights().find_map(|flight| next(flight).or_else(|| urgent(flight))))
     }
 }
 
