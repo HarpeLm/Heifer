@@ -30,6 +30,23 @@ fn test_image(w: usize, h: usize, seed: u32) -> Vec<u16> {
         .collect()
 }
 
+/// A drawing: every 16 by 16 block has 1 to 9 colors of its own, for palettes.
+fn drawing(w: usize, h: usize, seed: u32) -> Vec<u16> {
+    let random = |v: usize| {
+        let v = (v as u32 ^ seed << 24).wrapping_mul(0x9E37_79B1);
+        (v ^ v >> 15).wrapping_mul(0x85EB_CA77) >> 16
+    };
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let block = y / 16 * 1000 + x / 16;
+            let stroke = random(y * w + x / (1 + x / 64)) % (1 + block as u32 % 9);
+            let color = random(block * 16 + stroke as usize) % 256;
+            (if block % 2 == 0 { color } else { color & 0xC0 }) as u16
+        })
+        .collect()
+}
+
 fn dav1d(bin: &Path, image: &EncodedImage, dir: &Path) -> Vec<u8> {
     let (input, output) = (dir.join("picture.obu"), dir.join("picture.yuv"));
     // A temporal delimiter, then the picture.
@@ -49,11 +66,20 @@ fn dav1d(bin: &Path, image: &EncodedImage, dir: &Path) -> Vec<u8> {
 
 #[test]
 fn dav1d_decodes_like_heifer() {
+    check_pictures("photo", test_image);
+}
+
+#[test]
+fn dav1d_decodes_drawings() {
+    check_pictures("drawing", drawing);
+}
+
+fn check_pictures(name: &str, picture_of: fn(usize, usize, u32) -> Vec<u16>) {
     let Some(bin) = std::env::var_os("HEIFER_DAV1D") else {
         eprintln!("HEIFER_DAV1D not set, skipping");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("heifer-av1-enc-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("heifer-av1-enc-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 4160 pixels wide: two tile columns.
     let cases = [
@@ -91,8 +117,8 @@ fn dav1d_decodes_like_heifer() {
             };
             let scale =
                 |p: Vec<u16>| -> Vec<u16> { p.into_iter().map(|v| v << (bit_depth - 8)).collect() };
-            let y = scale(test_image(w, h, 1));
-            let (u, v) = (scale(test_image(cw, ch, 2)), scale(test_image(cw, ch, 3)));
+            let y = scale(picture_of(w, h, 1));
+            let (u, v) = (scale(picture_of(cw, ch, 2)), scale(picture_of(cw, ch, 3)));
             let planes = Planes {
                 y: &y,
                 chroma: (!monochrome).then_some((&u[..], &v[..])),
