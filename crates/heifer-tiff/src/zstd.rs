@@ -1,7 +1,7 @@
 //! Zstandard decoder (compression 50000, RFC 8878), without dictionaries.
 
-use crate::deflate::copy;
 use crate::error::Error;
+use heifer_deflate::copy;
 
 /// The largest block, and the most literals in one.
 const MAX_BLOCK: usize = 1 << 17;
