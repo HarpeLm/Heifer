@@ -1972,10 +1972,7 @@ mod tests {
                 // The rows after the first superblocks are copies: 4 times more, but not twice
                 // as large.
                 let (part, all) = (size(128, q, speed), size(512, q, speed));
-                assert!(
-                    all < part * 2,
-                    "{speed:?} q {q}: {part}, then {all} bytes"
-                );
+                assert!(all < part * 2, "{speed:?} q {q}: {part}, then {all} bytes");
             }
         }
     }
