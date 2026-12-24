@@ -273,3 +273,101 @@ Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à da
 - **`.avis`** : la conversion en RGBA se fait sur le thread qui appelle, soit la moitié de son temps à 10 threads. `decode_sequence_reader`, qui lit un fichier au fur et à mesure, décode encore image par image.
 
 **Leçon de mesure** : comparer aussi avec le profil par défaut de Cargo. Une étape gagnait 9 % avec `lto = "fat"` et perdait 4 % par défaut.
+
+## Nuit du 23 au 24 décembre 2026 : photos sous dav1d, vidéos aussi sur 4 et 10 threads
+
+Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défaut, face à dav1d 1.5.5 (NEON). Départ : `fce5d1a3`. Chaque valeur est le temps de heifer divisé par celui de dav1d, avant → maintenant ; sous 1, heifer est plus rapide. Bruit : environ 0,4 % sur 1 thread (cycles), 1 à 3 % sur 4 et 10.
+
+### Résultat : images fixes
+
+| Catégorie | 1T | 4T | 10T |
+|---|---:|---:|---:|
+| Photos 12 bits | 0,62 → 0,60 | 0,65 → 0,59 | 0,68 → 0,54 |
+| Textures | 0,88 → 0,83 | 0,87 → 0,80 | 0,91 → 0,80 |
+| Photos sans perte | 0,91 → 0,87 | 0,89 → 0,82 | 0,93 → 0,86 |
+| Photos 8 bits, 1 ou 2 tuiles | 0,98 → 0,94 | 0,90 → 0,80 | 0,90 → 0,79 |
+| Photos 8 bits, 8 tuiles | 0,94 → 0,89 | 0,96 → 0,86 | 1,10 → 0,90 |
+| Photos 10 bits, 1 tuile | 1,05 → 0,99 | 0,97 → 0,80 | 0,90 → 0,81 |
+| Photos 10 bits, 8 tuiles | 0,96 → 0,91 | 1,03 → 0,90 | 1,20 → 0,89 |
+| Photos avec grain | 0,99 → 0,95 | 0,97 → 0,87 | 1,01 → 0,88 |
+| Petites images, 64 à 512 px | 0,99 → 0,93 | 0,88 → 0,67 | 0,71 → 0,55 |
+| Captures de jeux | 0,99 → 0,95 | 0,97 → 0,84 | 0,91 → 0,81 |
+| Images détourées 4:4:4 | 1,03 → 0,99 | 1,02 → 0,91 | 0,92 → 0,86 |
+| Icônes | 1,10 → 0,98 | 0,95 → 0,89 | 0,88 → 0,83 |
+| Photos avec restauration | 1,11 → 1,01 | 1,03 → 0,80 | 0,95 → 0,80 |
+| Photo très compressée (q20) | 1,16 → 1,01 | 1,17 → 0,99 | 1,07 → 0,97 |
+| Écrans et images de synthèse | 1,08 → 0,95 | 1,12 → 0,91 | 1,12 → 0,89 |
+| 39 Mpx, 16 tuiles | 0,94 → 0,90 | 1,01 → 0,92 | 1,21 → 0,97 |
+| Super-résolution | 1,88 → 0,56 | 1,61 → 0,73 | 1,36 → 0,73 |
+
+### Résultat : vidéos (`decode_ahead`)
+
+| Extrait | 1T | 4T | 10T |
+|---|---:|---:|---:|
+| `h1_aerial_svt` | 1,46 → 1,24 | 1,03 → 0,78 | 1,09 → 0,84 |
+| `h2_rush_svt` | 1,39 → 1,19 | 1,27 → 0,97 | 1,26 → 0,90 |
+| `h3_ducks_svt` | 1,24 → 1,06 | 0,94 → 0,77 | 0,90 → 0,72 |
+| `h4_minecraft_svt` | 1,12 → 1,04 | 0,68 → 0,64 | 0,77 → 0,73 |
+| `h5_screen_svt` | 1,22 → 1,10 | 1,00 → 0,88 | 1,06 → 0,94 |
+| `h6_aerial_aom_2tiles` | 1,50 → 1,34 | 1,53 → 1,24 | 1,63 → 1,06 |
+| `v1_vid` | 1,41 → 1,21 | 0,88 → 0,75 | 0,97 → 0,77 |
+| `v2_vid10b` | 1,26 → 1,05 | 0,78 → 0,63 | 0,89 → 0,67 |
+| `v3_vid_hq` | 1,29 → 1,16 | 0,92 → 0,76 | 1,06 → 0,90 |
+| `v4_svt` | 1,41 → 1,22 | 1,04 → 0,85 | 1,04 → 0,87 |
+| `v5_svt10b_grain` | 1,33 → 1,22 | 0,99 → 0,86 | 1,07 → 0,90 |
+| `v6_move` | 1,38 → 1,27 | 1,10 → 0,98 | 1,23 → 1,02 |
+| `v7_move_tiles` | 1,37 → 1,26 | 1,48 → 1,21 | 1,60 → 1,12 |
+| `v8_sea` | 1,28 → 1,21 | 0,92 → 0,87 | 0,98 → 0,93 |
+| **Moyenne géométrique** | **1,33 → 1,18** | **1,02 → 0,85** | **1,09 → 0,87** |
+
+**Pixels** : 2 496 comparaisons au bit près avec dav1d sur 1, 4 et 10 threads, et 3 412 images du web, sans aucune différence.
+
+### Ce qui a compté
+
+1. **Images fixes en petites tâches** (`still.rs`) : lecture par rangée de superblocs, peinture, filtres et copie dans un même graphe de tâches, sans barrière entre les étapes. C'est le gain principal à 4 et 10 threads.
+2. **Super-résolution** : agrandir 16 lignes à la fois, et seulement les lignes que la restauration lit.
+3. **Symboles** : lire d'abord le symbole le plus probable, choisir les voies d'une CDF par masque, lire les signes dans une boucle à part (`-4,5 %` d'instructions).
+4. **CDEF** : directions de 8 blocs à la fois en vecteurs ; sommes sans recentrage des échantillons ; une seule vérification de bornes par bloc.
+5. **Restauration** : Wiener à 5 coefficients quand les coefficients extérieurs sont nuls ; bandes à cheval sur deux rangées restaurées sur place.
+6. **Vidéo à tuiles** : donner les vecteurs et les CDF avant la fin de la lecture (`-17 %` à 10 threads), lire d'abord la tuile que les autres images attendent, filtrer chaque rangée dès qu'elle est lue (`-7 %` sur l'extrait à 4 tuiles).
+7. **Mouvement** : filtres avec juste le nombre de coefficients utile (`-2,2 %`), déformations dont les lignes partagent leur filtre (`-4 %`), blocs à cheval sur deux bandes lus sur place (la copie prenait 13 % du temps processeur d'un extrait à 4 threads).
+8. **Petites opérations** : transpositions des petits blocs (`-0,7 %`), DC avec la largeur connue à la compilation, contextes des coefficients par table.
+9. **Mémoire** : deux rangées de blocs par tuile au lieu de toute l'image, étapes de peinture de 24 octets au lieu de 128, filtres dans l'image elle-même. Une photo de 21 Mpx passe de `151` à `75 Mo` à 4 threads et de `157` à `79 Mo` à 10 (dav1d : `73` et `75`). La vidéo à 2 tuiles passe de `112` à `86 Mo` à 10 threads au fil de la nuit.
+10. **Milliers de petites tuiles** : quelques tuiles ouvertes à la fois. Un fichier de 128 Ko demandait 837 Mo, il en prend 117 à 130.
+
+### Ce qui n'a rien donné (annulé)
+
+| Essai | Effet |
+|---|---|
+| **Symboles** : vecteurs qui se chevauchent dans `adapt` | `+2,7 %` |
+| Recherche du symbole par table dans `adapt` | jusqu'à `+9 %` |
+| Cibles choisies par déplacement conditionnel | `+5,7 %` |
+| Produits sans mise à l'échelle | `-0,2 %` sur cœur performant, `+1,1 %` sur cœur économe |
+| `coeffs` hors ligne ; décodeur de symboles local dans les palettes ; table des vitesses d'adaptation | `+0,7 %` ; 0 ; 0 |
+| Remplissages (`fill_rect`, contextes) par masque | `+0,7 %` ; 0 |
+| **Threads** : `decode_ahead` pour les images fixes | `1,49` contre `1,09` |
+| Filtres avant les tuiles, tuiles dans l'ordre de l'image, répartition selon la vitesse des cœurs, lots plus gros | aucun gain |
+| Peindre dès 2 superblocs à 10 threads | `+4` à `+10 %` sur certains flux |
+| Peindre avant de lire les autres tuiles (vidéo) | 0 à 2 et 4 threads, `+2 %` à 10 |
+| **CDEF** : fenêtre bornée ; listes de blocs | `0,995` à `1,011` ; `1,000` à `1,012` |
+| Recherche des blocs et copie des bords réécrites | `-0,3 %` sur les photos, mais `+3` à `+15 %` sur quatre vidéos à nombre d'instructions égal ; cause non trouvée |
+| **Déblocage** : sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges ; transpositions en 16 bits | `1,008` ; `1,003` ; `0,993` à `1,005` ; plus lent |
+| **Restauration** : anneau de lignes pour Wiener ; filtrage rangée par rangée sur 1 thread | `1,000` ; `1,004` |
+| **Prédiction** : filtre des bords et suréchantillonnage en vecteurs, préparation des bords à part, filtre intra en 16 bits | 0 |
+| CfL 4:2:0 à nombre de lignes fixe | `+1,5 %` d'instructions |
+| Tables de cosinus opaques | `+0,7 %` |
+| **Mouvement** : `translation` toujours en ligne | `+1,5 %` |
+| Mélange ligne par ligne par fermeture | `+0,6` à `+3,2 %` |
+| Variantes des filtres à 8 coefficients ; autres découpages des déformations | `+8` à `+18 %` ; plus lents |
+| Coefficients de déformation transposés dans les registres | `+3 %`, puis 0 une fois corrigé |
+| Champ de mouvement sur 8 octets par entrée | `-0,4 %`, dans le bruit |
+| **Mémoire** : tampons par bande ou réserve de tampons | macOS garde les blocs libérés : `111 Mo` sur la photo de 21 Mpx |
+| Tasser les lignes de l'image sur un seul thread | `+2` à `+4 %` |
+
+### Où dav1d reste devant
+
+- **Vidéo, 1 thread** : l'écart est réparti entre la compensation de mouvement et les filtres. heifer exécute environ 1,3 à 1,5 fois plus d'instructions, faute d'instructions NEON que le Rust sûr n'atteint pas.
+- **Vidéo à tuiles** : proche de son rapport sur 1 thread, donc limitée par lui.
+- **Photos très filtrées, 1 thread** : une quinzaine d'images prises une à une restent entre 1,00 et 1,05. Le noyau CDEF en 8 bits occupe déjà les 4 unités vectorielles du M5.
+- **Mémoire** : quelques flux dépassent encore dav1d de 0,4 à 1,7 Mo à 4 et 10 threads.
+- **Non mesuré** : x86-64, et la mémoire sous Linux.
