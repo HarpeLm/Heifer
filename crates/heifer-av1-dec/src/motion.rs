@@ -295,10 +295,10 @@ pub(crate) struct RefPlane<'a> {
     pub last_y: i32,
 }
 
-impl RefPlane<'_> {
+impl<'a> RefPlane<'a> {
     /// The rows of a band: none if it is not there, or has samples of another type.
     #[inline(always)]
-    fn band<S: Sample>(&self, band: usize) -> &[S] {
+    fn band<S: Sample>(&self, band: usize) -> &'a [S] {
         let planes = self.bands.get(band).and_then(OnceLock::get);
         let samples = planes.and_then(S::planes).map(|planes| &planes[self.plane]);
         let start = if band > 0 { self.stride } else { 0 };
@@ -323,14 +323,17 @@ impl RefPlane<'_> {
     /// The `w`×`h` samples at `x`, `y` and their stride: in place, or in `buf` when they are in two
     /// bands or when some are outside of the plane, whose edges are repeated.
     #[inline]
-    fn window<'b, S: Sample>(
-        &'b self,
+    pub fn window<'b, S: Sample>(
+        &self,
         x: i32,
         y: i32,
         w: usize,
         h: usize,
         buf: &'b mut Vec<S>,
-    ) -> (&'b [S], usize) {
+    ) -> (&'b [S], usize)
+    where
+        'a: 'b,
+    {
         let (right, bottom) = (x + w as i32 - 1, y + h as i32 - 1);
         if x >= 0 && y >= 0 && right <= self.last_x && bottom <= self.last_y {
             let band = y >> self.band_log2;
@@ -388,7 +391,7 @@ impl RefPlane<'_> {
 /// Memory reused from block to block.
 #[derive(Default)]
 pub(crate) struct Scratch<S: Sample> {
-    window: Vec<S>,
+    pub window: Vec<S>,
     /// What the first pass of a filter leaves to the second.
     first: Vec<i16>,
     /// A block before it is stored as samples.
@@ -632,7 +635,7 @@ fn filter_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
 fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
     src: &[S],
     stride: usize,
-    taps: &[i8; 8],
+    taps: &[u8; 8],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
@@ -653,49 +656,50 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
 fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
     src: &[S],
     stride: usize,
-    taps: &[i8; 8],
+    taps: &[u8; 8],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    let taps = middle::<T>(taps).map(i8::unsigned_abs);
+    let taps = *middle::<_, T>(taps);
     let start = S::Acc::new(round);
-    let rows = src.chunks(stride);
+    // Rows found by a product: `chunks()` starts with a division.
     if DOWN {
-        let mut rows = rows.map(|row| row.first_chunk().expect("W samples"));
-        let mut v: [&[S; W]; T] = std::array::from_fn(|_| rows.next().expect("T - 1 more rows"));
-        for out in out {
+        let row = |r: usize| src.get(r * stride..).and_then(|row| row.first_chunk());
+        let mut v: [&[S; W]; T] = std::array::from_fn(|t| row(t).expect("T - 1 more rows"));
+        for (r, out) in out.iter_mut().enumerate() {
             filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
-            if let Some(next) = rows.next() {
+            if let Some(next) = row(r + T) {
                 v.copy_within(1.., 0);
                 v[T - 1] = next;
             }
         }
     } else {
-        for (out, row) in out.iter_mut().zip(rows) {
+        for (r, out) in out.iter_mut().enumerate() {
+            let row = &src[r * stride..][..W + T - 1];
             let v = std::array::from_fn(|t| row[t..].first_chunk().expect("T - 1 more samples"));
             filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
         }
     }
 }
 
-/// [`filter()`] with the kernel for `taps`, of which the `long` in the middle are not all 0.
+/// [`filter()`] with the kernel for `taps`.
 fn filter_samples<S: Sample, const W: usize, const DOWN: bool>(
     (src, stride): (&[S], usize),
-    (taps, long): (&[i8; 8], usize),
+    taps: &Taps,
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    let kernel = match (long, taps[2] < 0, taps[1].min(taps[6]) < 0) {
-        (8, ..) => filter::<S, W, 8, SHARP, DOWN>,
-        (6, true, _) => filter::<S, W, 6, SHARP, DOWN>,
-        (6, _, true) => filter::<S, W, 6, SMOOTH, DOWN>,
-        (6, ..) => filter::<S, W, 6, POSITIVE, DOWN>,
-        (_, true, _) => filter::<S, W, 4, SHARP, DOWN>,
+    let kernel = match (taps.long, taps.signs) {
+        (8, _) => filter::<S, W, 8, SHARP, DOWN>,
+        (6, SHARP) => filter::<S, W, 6, SHARP, DOWN>,
+        (6, SMOOTH) => filter::<S, W, 6, SMOOTH, DOWN>,
+        (6, _) => filter::<S, W, 6, POSITIVE, DOWN>,
+        (_, SHARP) => filter::<S, W, 4, SHARP, DOWN>,
         _ => filter::<S, W, 4, POSITIVE, DOWN>,
     };
-    kernel(src, stride, taps, round, shift, out);
+    kernel(src, stride, &taps.sizes, round, shift, out);
 }
 
 /// A filter along columns of what one along rows made, `N` at a time: the sums of the half taps
@@ -742,21 +746,55 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
     }
 }
 
-/// `Subpel_Filters`, whose taps are all even, halved.
-static HALF_FILTERS: [[[i8; 8]; 16]; 6] = {
-    let mut taps = [[[0; 8]; 16]; 6];
+/// A filter of `Subpel_Filters`, and what each block would find out about it again.
+#[derive(Clone, Copy)]
+struct Taps {
+    /// The taps, which are all even, halved.
+    half: [i8; 8],
+    sizes: [u8; 8],
+    /// How many taps go from the first to the last that is not 0, in the middle: 4, 6 or 8.
+    long: u8,
+    /// `SHARP`, `SMOOTH` or `POSITIVE`.
+    signs: u8,
+}
+
+static FILTERS: [[Taps; 16]; 6] = {
+    let none = Taps {
+        half: [0; 8],
+        sizes: [0; 8],
+        long: 4,
+        signs: POSITIVE,
+    };
+    let mut filters = [[none; 16]; 6];
     let mut i = 0;
-    while i < 6 * 16 * 8 {
-        let (filter, at, t) = (i / 128, i / 8 % 16, i % 8);
-        taps[filter][at][t] = (SUBPEL_FILTERS[filter][at][t] >> 1) as i8;
+    while i < 6 * 16 {
+        let taps = &mut filters[i / 16][i % 16];
+        let mut t = 0;
+        while t < 8 {
+            let half = (SUBPEL_FILTERS[i / 16][i % 16][t] >> 1) as i8;
+            taps.half[t] = half;
+            taps.sizes[t] = half.unsigned_abs();
+            t += 1;
+        }
+        let half = taps.half;
+        if half[0] != 0 || half[7] != 0 {
+            taps.long = 8;
+        } else if half[1] != 0 || half[6] != 0 {
+            taps.long = 6;
+        }
+        if half[2] < 0 {
+            taps.signs = SHARP;
+        } else if half[1] < 0 || half[6] < 0 {
+            taps.signs = SMOOTH;
+        }
         i += 1;
     }
-    taps
+    filters
 };
 
 /// The `T` taps in the middle.
 #[inline(always)]
-fn middle<const T: usize>(taps: &[i8; 8]) -> &[i8; T] {
+fn middle<V, const T: usize>(taps: &[V; 8]) -> &[V; T] {
     taps[(8 - T) / 2..].first_chunk().expect("T taps")
 }
 
@@ -804,15 +842,10 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     };
     let (fx, fy) = ((x >> 6 & 15) as usize, (y >> 6 & 15) as usize);
     let (x, y) = (x >> 10, y >> 10);
-    let taps_h = &HALF_FILTERS[narrow(filters[1], w)][fx];
-    let taps_v = &HALF_FILTERS[narrow(filters[0], h)][fy];
-    // The taps from the first to the last that is not 0, and how many samples come before.
-    let long = |taps: &[i8; 8]| match () {
-        () if taps[0] != 0 || taps[7] != 0 => (8, 3),
-        () if taps[1] != 0 || taps[6] != 0 => (6, 2),
-        () => (4, 1),
-    };
-    let ((long_h, left), (long_v, above)) = (long(taps_h), long(taps_v));
+    let taps_h = &FILTERS[narrow(filters[1], w)][fx];
+    let taps_v = &FILTERS[narrow(filters[0], h)][fy];
+    let (long_h, long_v) = (usize::from(taps_h.long), usize::from(taps_v.long));
+    let (left, above) = (taps_h.long as i32 / 2 - 1, taps_v.long as i32 / 2 - 1);
     let Scratch {
         window,
         first,
@@ -845,13 +878,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
                 for rows in src.by_band(y, h) {
                     let y = y + rows.start as i32;
                     let src = src.window(x_left, y, cols, rows.len(), window);
-                    filter_samples::<S, W, false>(
-                        src,
-                        (taps_h, long_h),
-                        round,
-                        one_shift,
-                        &mut out[rows],
-                    );
+                    filter_samples::<S, W, false>(src, taps_h, round, one_shift, &mut out[rows]);
                 }
             });
         }
@@ -859,7 +886,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
             K::store::<W>(size, max, out, out_stride, block, |out| {
                 let round = (1 << (one_shift - 1)) - (K::BIAS << one_shift);
                 let src = src.window(x, y_above, W, rows, window);
-                filter_samples::<S, W, true>(src, (taps_v, long_v), round, one_shift, out);
+                filter_samples::<S, W, true>(src, taps_v, round, one_shift, out);
             });
         }
         (true, true) => {
@@ -869,7 +896,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
                 let src = src.window(x_left, y, cols, rows.len(), window);
                 filter_samples::<S, W, false>(
                     src,
-                    (taps_h, long_h),
+                    taps_h,
                     round0,
                     d.round0 - 1,
                     &mut filtered[rows],
@@ -878,9 +905,9 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
             K::store::<W>(size, max, out, out_stride, block, |out| {
                 let round = (1 << (shift1 - 1)) - (K::BIAS << shift1);
                 match long_v {
-                    8 => vertical::<S, W, N, 8>(filtered, taps_v, round, shift1, out),
-                    6 => vertical::<S, W, N, 6>(filtered, middle(taps_v), round, shift1, out),
-                    _ => vertical::<S, W, N, 4>(filtered, middle(taps_v), round, shift1, out),
+                    8 => vertical::<S, W, N, 8>(filtered, &taps_v.half, round, shift1, out),
+                    6 => vertical::<S, W, N, 6>(filtered, middle(&taps_v.half), round, shift1, out),
+                    _ => vertical::<S, W, N, 4>(filtered, middle(&taps_v.half), round, shift1, out),
                 }
             });
         }
@@ -961,6 +988,44 @@ pub(crate) fn average<S: Sample>(
         32 => average_w::<S, 32>(a, b, d, out, out_stride),
         64 => average_w::<S, 64>(a, b, d, out, out_stride),
         _ => average_w::<S, 128>(a, b, d, out, out_stride),
+    }
+}
+
+/// [`average()`] of blocks that no filter changes: of their samples in the frames, with the strides
+/// of each. The rounding of 16-bit predictions comes to this.
+pub(crate) fn average_whole<S: Sample>(
+    a: (&[S], usize),
+    b: (&[S], usize),
+    (w, h): (usize, usize),
+    out: &mut [S],
+    out_stride: usize,
+) {
+    match w {
+        4 => average_whole_w::<S, 4>(a, b, h, out, out_stride),
+        8 => average_whole_w::<S, 8>(a, b, h, out, out_stride),
+        16 => average_whole_w::<S, 16>(a, b, h, out, out_stride),
+        32 => average_whole_w::<S, 32>(a, b, h, out, out_stride),
+        64 => average_whole_w::<S, 64>(a, b, h, out, out_stride),
+        _ => average_whole_w::<S, 128>(a, b, h, out, out_stride),
+    }
+}
+
+/// Out of line, as `average_w()`.
+#[inline(never)]
+fn average_whole_w<S: Sample, const W: usize>(
+    (a, a_stride): (&[S], usize),
+    (b, b_stride): (&[S], usize),
+    h: usize,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    for r in 0..h {
+        let a: &[S; W] = a[r * a_stride..].first_chunk().expect("a row");
+        let b: &[S; W] = b[r * b_stride..].first_chunk().expect("a row");
+        let out: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("a row");
+        for i in 0..W {
+            out[i] = S::from_i32((a[i].to_i32() + b[i].to_i32() + 1) >> 1);
+        }
     }
 }
 
@@ -1201,6 +1266,28 @@ mod tests {
             let got: Vec<i32> = raw.iter().map(|&v| i32::from(v) + S::BIAS).collect();
             assert_eq!(got, spec(7), "raw {case}");
         }
+    }
+
+    /// Averages of samples are those of the 16-bit predictions that copy them.
+    #[test]
+    fn whole_averages_match_the_others() {
+        fn check<S: Sample>(bit_depth: u32) {
+            let (d, mut seed) = (Depth::new(bit_depth), 3);
+            for w in [4, 8, 16, 32, 64, 128] {
+                let [a, b] = [0, 0].map(|k| plane::<S>(&mut seed, k, w * 8, d.max.into()));
+                let raw = |v: &[S]| -> Vec<i16> {
+                    let one = |v: &S| ((v.to_i32() << d.post) - S::BIAS) as i16;
+                    v.iter().map(one).collect()
+                };
+                let (mut got, mut want) = (vec![S::ZERO; w * 8], vec![S::ZERO; w * 8]);
+                average_whole((&a, w), (&b, w), (w, 8), &mut got, w);
+                average(&raw(&a), &raw(&b), w, d, &mut want, w);
+                assert!(got == want, "{bit_depth} bits, {w} wide");
+            }
+        }
+        check::<u8>(8);
+        check::<u16>(10);
+        check::<u16>(12);
     }
 
     #[test]
