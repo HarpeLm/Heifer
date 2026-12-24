@@ -728,6 +728,9 @@ impl Picture<'_> {
             if index < 4 {
                 cost += 2 * costs.lambda;
             }
+            if cost >= best.0 {
+                continue;
+            }
             let scan = self.chroma_scan(mode, log2);
             let mut skips = [false; 2];
             for (c, refs) in [1, 2].into_iter().zip(&refs) {
@@ -809,7 +812,16 @@ impl Picture<'_> {
             }
         }
         let max = (1 << self.bit_depth) - 1;
+        // Every mode is exact in a flat block with nothing else around it.
+        let v = source[0][0];
+        let exactly = |r: &[u16; 66]| r[..=2 * N].iter().all(|&r| r as i16 == v);
+        let still = exactly(&sharp.top)
+            && exactly(&sharp.left)
+            && source.as_flattened().iter().all(|&s| s == v);
         let residual = |mode: u8| {
+            if still {
+                return [[0; N]; N];
+            }
             let refs = if smooths(mode, N) { &smoothed } else { &sharp };
             let mut pred = [[0u16; N]; N];
             predict(refs, mode, N < 32, max, &mut pred);
@@ -845,8 +857,10 @@ impl Picture<'_> {
             // From this cost on, the mode is not compared below.
             let last = ranked[ranked.len() - 1].0;
             let enough = near(ranked[0].0).saturating_add(1).min(u64::from(last)) as u32;
-            let cost =
-                bits + hadamard(&residual(mode), self.bit_depth, enough.saturating_sub(bits));
+            let mut cost = bits;
+            if !still {
+                cost += hadamard(&residual(mode), self.bit_depth, enough.saturating_sub(bits));
+            }
             if cost < enough {
                 let mut place = ranked.len() - 1;
                 while place > 0 && ranked[place - 1].0 > cost {
@@ -891,14 +905,6 @@ impl Picture<'_> {
             if cost == u32::MAX || u64::from(cost) > far {
                 break;
             }
-            let r = residual(mode);
-            let flip = (2..18).contains(&mode);
-            let mut wide = [[0i32; N]; N];
-            for j in 0..N {
-                for i in 0..N {
-                    wide[j][i] = i32::from(if flip { r[i][j] } else { r[j][i] });
-                }
-            }
             let place = likely.iter().position(|&m| m == mode);
             let bits = match place {
                 Some(0) => 1,
@@ -911,6 +917,17 @@ impl Picture<'_> {
             } else {
                 bits * costs.lambda + costs.bin(model, place.is_some())
             };
+            if header >= best.0 {
+                continue;
+            }
+            let r = residual(mode);
+            let flip = (2..18).contains(&mode);
+            let mut wide = [[0i32; N]; N];
+            for j in 0..N {
+                for i in 0..N {
+                    wide[j][i] = i32::from(if flip { r[i][j] } else { r[j][i] });
+                }
+            }
             let scan = scan_of(mode, log2);
             for skip in [false, true] {
                 if skip && N > 4 {
