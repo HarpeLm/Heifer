@@ -634,7 +634,7 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// Adds the levels of the blocks to the `edges` from `(row, col)`: the level after the edge, or
-    /// else the one before. Removes those without a level, and those that [`mark_inside`] marked.
+    /// else the one before. Removes those without a level, and those that [`fill_inside`] marked.
     /// `before` has the blocks before the edges.
     fn edge_levels(
         &self,
@@ -1653,20 +1653,26 @@ pub(super) fn block_levels(
 /// is filtered; half of it, for its horizontal edge.
 const INSIDE: u8 = 128;
 
-/// Marks the edges inside a block of `w`×`h` units in its `levels`.
-pub(super) fn mark_inside(
+/// Gives the units of a block of `w`×`h` the levels `v`, with the edges inside of it marked.
+pub(super) fn fill_inside(
     levels: &mut [[u8; 4]],
     stride: usize,
     (w, h): (usize, usize),
     (sx, sy): (usize, usize),
+    v: [u8; 4],
 ) {
+    // The units of a row past the second are alike.
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        std::array::from_fn(|i| {
+            let (sx, sy) = if i < 2 { (0, 0) } else { (sx, sy) };
+            v[i] | (INSIDE * u8::from(x >> sx > 0)) | ((INSIDE >> 1) * u8::from(y >> sy > 0))
+        })
+    };
     for (y, row) in levels.chunks_mut(stride).take(h).enumerate() {
-        for (x, levels) in row[..w].iter_mut().enumerate() {
-            for (i, level) in levels.iter_mut().enumerate() {
-                let (sx, sy) = if i < 2 { (0, 0) } else { (sx, sy) };
-                *level |=
-                    (INSIDE * u8::from(x >> sx > 0)) | ((INSIDE >> 1) * u8::from(y >> sy > 0));
-            }
+        let row = &mut row[..w];
+        crate::predict::fill(row, at(2, y));
+        for (x, levels) in row.iter_mut().take(2).enumerate() {
+            *levels = at(x, y);
         }
     }
 }
