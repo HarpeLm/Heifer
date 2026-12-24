@@ -31,7 +31,7 @@ pub enum SpeedPreset {
     /// Thorough compression: full partitions (incl. AB & 4-way), angle deltas, filter intra, full tx set, CDEF & loop restoration.
     Slow,
     // Declared after Slow so the existing variants keep their discriminants.
-    /// Medium with every luma intra mode and angle deltas: about 20% slower, files about 4% smaller.
+    /// Medium with every transform type on photos too: about 50% slower, files about 2% smaller.
     Thorough,
 }
 
@@ -1286,9 +1286,9 @@ fn encode_internal_typed<S: Sample>(
     bit_depth: u8,
 ) -> Result<(EncodedImage, RefBuffer), Error> {
     let (w, h) = (width as usize, height as usize);
-    // Thorough codes like Medium with a wider luma intra search.
-    let thorough_intra = config.speed == SpeedPreset::Thorough;
-    let speed = if thorough_intra {
+    // Thorough codes like Medium with a wider search of transforms.
+    let thorough = config.speed == SpeedPreset::Thorough;
+    let speed = if thorough {
         SpeedPreset::Medium
     } else {
         config.speed
@@ -1306,7 +1306,6 @@ fn encode_internal_typed<S: Sample>(
     let enable_cdef = !lossless;
     let enable_restoration = !lossless && speed == SpeedPreset::Slow;
     let tx_mode_select = !lossless && matches!(speed, SpeedPreset::Medium | SpeedPreset::Slow);
-    let reduced_tx_set = speed != SpeedPreset::Slow || is_inter_frame;
     let enable_filter_intra = speed == SpeedPreset::Slow;
     let skip_mode_frames = if plan.reference_select && is_inter_frame {
         crate::headers::skip_mode_frames(&plan.ref_order_hints, plan.order_hint)
@@ -1399,6 +1398,14 @@ fn encode_internal_typed<S: Sample>(
     let enable_jnt_comp = seq.enable_jnt_comp && is_inter_frame;
     let screen_content =
         !is_inter_frame && is_screen_content(&source[0], (w, h), u32::from(bit_depth));
+    // Few blocks of graphics have coefficients: with every type, icons are 4% smaller for 3% more
+    // work, but photos 2% smaller for 50% more.
+    let every_tx_type = match speed {
+        SpeedPreset::Fast => false,
+        SpeedPreset::Medium => thorough || screen_content,
+        SpeedPreset::Thorough | SpeedPreset::Slow => true,
+    };
+    let reduced_tx_set = !every_tx_type || is_inter_frame;
     let tiling = Tiling::new(mi_cols, mi_rows, tiles);
     let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
         .row_starts
@@ -1452,7 +1459,7 @@ fn encode_internal_typed<S: Sample>(
         screen_content,
         repeats: repeats.clone(),
         speed,
-        thorough_intra,
+        every_tx_type,
         is_inter_frame,
         reference_select: plan.reference_select && is_inter_frame,
         skip_mode_frames,
@@ -1538,7 +1545,7 @@ fn encode_internal_typed<S: Sample>(
                 screen_content,
                 repeats: repeats.clone(),
                 speed,
-                thorough_intra,
+                every_tx_type,
                 is_inter_frame,
                 reference_select: plan.reference_select && is_inter_frame,
                 skip_mode_frames,
