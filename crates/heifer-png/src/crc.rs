@@ -56,7 +56,7 @@ mod tests {
     fn known_checksums() {
         assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
         assert_eq!(crc32(&[b"IEND"]), 0xAE42_6082);
-        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 >> 2) as u8).collect();
+        let data: Vec<u8> = (0..1000u32).map(|i| ((i * 7) >> 2) as u8).collect();
         let whole = crc32(&[&data]);
         for split in 0..40 {
             assert_eq!(crc32(&[&data[..split], &data[split..]]), whole);
