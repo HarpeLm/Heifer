@@ -810,8 +810,12 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
             });
             return ready.then_some(Task::Begin);
         }
-        let mut tiles = 0..progress.tiles.len();
-        if let Some(read) = tiles.find_map(|tile| self.read_next(progress, tile)) {
+        // First the tile whose CDFs let other frames begin, then the one with the most rows left.
+        let tiles = (0..progress.tiles.len()).filter_map(|tile| {
+            let read = self.read_next(progress, tile)?;
+            Some((keeps_cdfs(fh, tile), progress.tiles[tile].rows.len(), read))
+        });
+        if let Some((.., read)) = tiles.max_by_key(|&(keeps, left, _)| (keeps, left)) {
             return Some(read);
         }
         let (refs, _) = self.begun.get()?;
