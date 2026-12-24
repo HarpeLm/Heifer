@@ -83,33 +83,42 @@ impl AllRates {
 
 /// The costs in a tree block.
 pub(super) struct TreeCosts {
-    neutral: Costs,
-    /// Those of the other classes there are.
-    others: [Option<Costs>; WEIGHTS.len()],
+    /// By class: only those of the tree block, and the neutral one, are up to date.
+    luma: [Costs; WEIGHTS.len()],
     chroma: Option<Costs>,
     /// The class of each 8×8 samples.
     classes: [u8; 16],
 }
 
 impl TreeCosts {
-    pub(super) fn new(rates: &AllRates, classes: [u8; 16], models: &[u8; 256]) -> Self {
-        let (least, most) = classes
-            .iter()
-            .fold((NEUTRAL, NEUTRAL), |(l, m), &c| (l.min(c), m.max(c)));
+    pub(super) fn new(rates: &AllRates) -> Self {
         Self {
-            neutral: Costs::new(&rates.luma[usize::from(NEUTRAL)], models),
-            others: std::array::from_fn(|class| {
-                let used = class != usize::from(NEUTRAL)
-                    && (usize::from(least)..=usize::from(most)).contains(&class);
-                used.then(|| Costs::new(&rates.luma[class], models))
-            }),
-            chroma: rates.chroma.as_ref().map(|r| Costs::new(r, models)),
-            classes,
+            luma: [Costs::EMPTY; WEIGHTS.len()],
+            chroma: rates.chroma.is_some().then_some(Costs::EMPTY),
+            classes: [NEUTRAL; 16],
         }
     }
 
+    /// Takes the contexts at the start of the next tree block.
+    pub(super) fn update(&mut self, rates: &AllRates, classes: [u8; 16], models: &[u8; 256]) {
+        let (least, most) = classes
+            .iter()
+            .fold((NEUTRAL, NEUTRAL), |(l, m), &c| (l.min(c), m.max(c)));
+        for class in usize::from(least)..=usize::from(most) {
+            self.luma[class].update(&rates.luma[class], models);
+        }
+        if let (Some(costs), Some(rates)) = (&mut self.chroma, &rates.chroma) {
+            costs.update(rates, models);
+        }
+        self.classes = classes;
+    }
+
+    fn neutral(&self) -> &Costs {
+        &self.luma[usize::from(NEUTRAL)]
+    }
+
     pub(super) fn chroma(&self) -> &Costs {
-        self.chroma.as_ref().unwrap_or(&self.neutral)
+        self.chroma.as_ref().unwrap_or(self.neutral())
     }
 
     /// The costs in the block of `n` samples a side at `(x, y)`, and the weight of its errors, in
@@ -123,14 +132,12 @@ impl TreeCosts {
             }
         }
         let class = (sum + side * side / 2) / (side * side);
-        (
-            self.others[class].as_ref().unwrap_or(&self.neutral),
-            WEIGHTS[class],
-        )
+        (&self.luma[class], WEIGHTS[class])
     }
 }
 
 /// The costs with the contexts at the start of a tree block.
+#[derive(Clone, Copy)]
 pub(super) struct Costs {
     lambda: u32,
     bins: [[u32; 2]; 256],
@@ -142,10 +149,19 @@ pub(super) struct Costs {
 }
 
 impl Costs {
-    fn new(rates: &Rates, models: &[u8; 256]) -> Self {
-        let bins = models.map(|m| rates.0[usize::from(m & 127)]);
-        let mut last = [[[[0; 32]; 2]; 4]; 2];
-        for (chroma, sizes) in last.iter_mut().enumerate() {
+    const EMPTY: Self = Self {
+        lambda: 0,
+        bins: [[0; 2]; 256],
+        last: [[[[0; 32]; 2]; 4]; 2],
+        significant: 0,
+    };
+
+    fn update(&mut self, rates: &Rates, models: &[u8; 256]) {
+        for (costs, &m) in self.bins.iter_mut().zip(models) {
+            *costs = rates.0[usize::from(m & 127)];
+        }
+        let bins = &self.bins;
+        for (chroma, sizes) in self.last.iter_mut().enumerate() {
             for (size, both) in sizes.iter_mut().enumerate() {
                 let log2 = size as u8 + 2;
                 let (offset, shift) = crate::rdo::last_ctx(log2, chroma == 0);
@@ -172,13 +188,8 @@ impl Costs {
             }
         }
         let contexts = &bins[ctx::SIG_COEFF_FLAG..ctx::SIG_COEFF_FLAG + 44];
-        let significant = contexts.iter().map(|b| b[1]).min().unwrap_or(0);
-        Self {
-            lambda: rates.1,
-            bins,
-            last,
-            significant,
-        }
+        self.significant = contexts.iter().map(|b| b[1]).min().unwrap_or(0);
+        self.lambda = rates.1;
     }
 
     #[inline(always)]
@@ -511,7 +522,7 @@ impl<'a> Search<'a> {
     }
 
     fn neutral(&self) -> &'a Costs {
-        &self.costs.neutral
+        self.costs.neutral()
     }
 
     /// Takes the units chosen from the source.
@@ -1045,7 +1056,8 @@ mod tests {
         };
         for round in 0..4000 {
             let models: [u8; 256] = std::array::from_fn(|_| random(124) as u8);
-            let costs = Costs::new(&rates.luma[round % WEIGHTS.len()], &models);
+            let mut costs = Costs::EMPTY;
+            costs.update(&rates.luma[round % WEIGHTS.len()], &models);
             let log2_blocks = (round % 4) as u8;
             let blocks = 1 << (2 * log2_blocks);
             // From blocks with a level here and there to full ones.
