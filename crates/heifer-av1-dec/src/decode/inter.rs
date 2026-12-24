@@ -1023,7 +1023,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                 break;
             }
             let cand = self.f.mi(r as usize, c as usize);
-            let size = usize::from(self.f.mi_sizes[cand]);
+            let size = usize::from(self.f.units[cand].size);
             let (cand4, depth4) = (NUM_4X4_BLOCKS_WIDE[size], NUM_4X4_BLOCKS_HIGH[size]);
             let mut len = bw4.min(usize::from(cand4));
             if delta_row.abs() > 1 {
@@ -1058,7 +1058,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                 break;
             }
             let cand = self.f.mi(r as usize, c as usize);
-            let size = usize::from(self.f.mi_sizes[cand]);
+            let size = usize::from(self.f.units[cand].size);
             let (cand4, depth4) = (NUM_4X4_BLOCKS_HIGH[size], NUM_4X4_BLOCKS_WIDE[size]);
             let mut len = bh4.min(usize::from(cand4));
             if delta_col.abs() > 1 {
@@ -1103,8 +1103,11 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         let Some(field) = field else {
             return;
         };
-        for dr in (0..bh4.min(16)).step_by(step_h) {
-            for dc in (0..bw4.min(16)).step_by(step_w) {
+        // Tiles start and end with an even unit, as blocks of 8×8 samples do.
+        let h = bh4.min(16).min(self.row_end as isize - self.b.row as isize);
+        let w = bw4.min(16).min(self.col_end as isize - self.b.col as isize);
+        for dr in (0..h).step_by(step_h) {
+            for dc in (0..w).step_by(step_w) {
                 self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
             }
         }
@@ -1112,7 +1115,8 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             for (dr, dc) in [(bh4, -2), (bh4, bw4), (bh4 - 2, bw4)] {
                 let r = (self.b.row & 15) as isize + dr;
                 let c = (self.b.col & 15) as isize + dc;
-                if (0..16).contains(&r) && (0..16).contains(&c) {
+                let inside = self.is_inside(self.b.row as isize + dr, self.b.col as isize + dc);
+                if inside && (0..16).contains(&r) && (0..16).contains(&c) {
                     self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
                 }
             }
@@ -1134,9 +1138,6 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     ) {
         let mv_row = (self.b.row as isize + dr) | 1;
         let mv_col = (self.b.col as isize + dc) | 1;
-        if !self.is_inside(mv_row, mv_col) {
-            return;
-        }
         let row = (mv_row as usize >> 1) - (self.b.row >> 4 << 3);
         let sample = field[row * (self.f.mi_cols >> 1) + (mv_col as usize >> 1)];
         if sample.1 == 0 {
@@ -1175,7 +1176,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
 
     /// The add reference motion vector process (§7.10.2.7) and the search stack processes.
     fn add_ref_mv_candidate(&self, s: &mut MvStack, cand: usize, compound: bool, weight: u32) {
-        if !self.f.is_inters[cand] {
+        if !self.f.is_inter(cand) {
             return;
         }
         let unit = &self.f.units[cand];
@@ -1275,7 +1276,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                         }
                     }
                 }
-                let size = usize::from(self.f.mi_sizes[cand]);
+                let size = usize::from(self.f.units[cand].size);
                 idx += usize::from(if pass == 0 {
                     NUM_4X4_BLOCKS_WIDE[size]
                 } else {
@@ -1363,7 +1364,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         let (mut do_top_left, mut do_top_right) = (true, true);
         if self.b.avail_u {
             let src_w = usize::from(
-                NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[self.f.mi(row - 1, col)])],
+                NUM_4X4_BLOCKS_WIDE[usize::from(self.f.units[self.f.mi(row - 1, col)].size)],
             );
             if w4 <= src_w {
                 let col_offset = -((col & (src_w - 1)) as isize);
@@ -1377,7 +1378,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             } else {
                 let mut i = 0;
                 while i < w4.min(self.f.mi_cols - col) {
-                    let size = usize::from(self.f.mi_sizes[self.f.mi(row - 1, col + i)]);
+                    let size = usize::from(self.f.units[self.f.mi(row - 1, col + i)].size);
                     self.add_sample(-1, i as isize);
                     i += w4.min(usize::from(NUM_4X4_BLOCKS_WIDE[size]));
                 }
@@ -1385,7 +1386,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         }
         if self.b.avail_l {
             let src_h = usize::from(
-                NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[self.f.mi(row, col - 1)])],
+                NUM_4X4_BLOCKS_HIGH[usize::from(self.f.units[self.f.mi(row, col - 1)].size)],
             );
             if h4 <= src_h {
                 if row & (src_h - 1) != 0 {
@@ -1395,7 +1396,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             } else {
                 let mut i = 0;
                 while i < h4.min(self.f.mi_rows - row) {
-                    let size = usize::from(self.f.mi_sizes[self.f.mi(row + i, col - 1)]);
+                    let size = usize::from(self.f.units[self.f.mi(row + i, col - 1)].size);
                     self.add_sample(i as isize, -1);
                     i += h4.min(usize::from(NUM_4X4_BLOCKS_HIGH[size]));
                 }
@@ -1428,7 +1429,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if refs[0] != self.b.ref_frame[0] || refs[1] != NONE {
             return;
         }
-        let size = usize::from(self.f.mi_sizes[self.f.mi(r as usize, c as usize)]);
+        let size = usize::from(self.f.units[self.f.mi(r as usize, c as usize)].size);
         let cand_w4 = usize::from(NUM_4X4_BLOCKS_WIDE[size]);
         let cand_h4 = usize::from(NUM_4X4_BLOCKS_HIGH[size]);
         let cand_row = r as usize & !(cand_h4 - 1);
