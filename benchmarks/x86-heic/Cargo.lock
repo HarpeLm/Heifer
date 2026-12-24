@@ -107,6 +107,7 @@ name = "heifer-hevc-enc"
 version = "1.9.0"
 dependencies = [
  "heifer-hevc-dec",
+ "multiversion",
 ]
 
 [[package]]
