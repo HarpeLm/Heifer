@@ -3537,23 +3537,30 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             narrow = !self.b.lossless;
             let bhl = u32::from(TX_HEIGHT_LOG2[tx].min(5));
             let cdf = &mut *self.cdf;
-            let reader = LevelReader {
-                sd: self.sd.clone(),
-                base: &mut cdf.coeff_base[tx_ctx][ptype],
-                br: &mut cdf.coeff_br[tx_ctx.min(3)][ptype],
-                levels: &mut self.levels,
-                places: scan_places(tx),
-                bwl,
-            };
+            let br = &mut cdf.coeff_br[tx_ctx.min(3)][ptype];
             let eob_cdf = &mut cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx];
             let nonzero = &mut *self.nonzero;
-            let scan = &scan[..eob];
-            let mut sd;
-            (count, sd) = match class {
-                TX_CLASS_2D => reader.read::<TX_CLASS_2D>(scan, eob_cdf, nonzero),
-                TX_CLASS_HORIZ => reader.read::<TX_CLASS_HORIZ>(scan, eob_cdf, nonzero),
-                _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
-            };
+            let mut sd = self.sd.clone();
+            if eob == 1 {
+                // Only a DC, as in many blocks: nothing to call.
+                nonzero[0] = (last_level(&mut sd, eob_cdf, &mut br[0]) as u16) << 10;
+                count = 1;
+            } else {
+                let reader = LevelReader {
+                    sd,
+                    base: &mut cdf.coeff_base[tx_ctx][ptype],
+                    br,
+                    levels: &mut self.levels,
+                    places: scan_places(tx),
+                    bwl,
+                };
+                let scan = &scan[..eob];
+                (count, sd) = match class {
+                    TX_CLASS_2D => reader.read::<TX_CLASS_2D>(scan, eob_cdf, nonzero),
+                    TX_CLASS_HORIZ => reader.read::<TX_CLASS_HORIZ>(scan, eob_cdf, nonzero),
+                    _ => reader.read::<TX_CLASS_VERT>(scan, eob_cdf, nonzero),
+                };
+            }
             count = count.min(1024);
             // Signs and the rest of the levels, in scan order. The first position of every scan is
             // the DC, whose sign has a context.
@@ -4046,6 +4053,22 @@ fn read_level(
     item as u8
 }
 
+/// The level at the last position of the scan that is not 0.
+#[inline(always)]
+fn last_level(sd: &mut SymbolDecoder<'_>, eob_cdf: &mut [u16; 4], br_cdf: &mut Cdf4) -> usize {
+    let mut level = sd.symbol(eob_cdf) + 1;
+    if level > 2 {
+        for _ in 0..4 {
+            let br = sd.symbol4(br_cdf);
+            level += br;
+            if br < 3 {
+                break;
+            }
+        }
+    }
+    level
+}
+
 impl<'h> LevelReader<'_, 'h> {
     /// Returns how many positions are not 0; `nonzero` lists them, from the last of the scan,
     /// with their levels.
@@ -4073,22 +4096,12 @@ impl<'h> LevelReader<'_, 'h> {
                 TX_CLASS_HORIZ => col == 0,
                 _ => row == 0,
             };
-            let mut level = sd.symbol(eob_cdf) + 1;
-            if level > 2 {
-                let ctx = match (p, first) {
-                    (0, _) => 0,
-                    (_, true) => 7,
-                    _ => 14,
-                };
-                let cdf = &mut self.br[ctx];
-                for _ in 0..4 {
-                    let br = sd.symbol4(cdf);
-                    level += br;
-                    if br < 3 {
-                        break;
-                    }
-                }
-            }
+            let ctx = match (p, first) {
+                (0, _) => 0,
+                (_, true) => 7,
+                _ => 14,
+            };
+            let level = last_level(&mut sd, eob_cdf, &mut self.br[ctx]);
             self.levels[start] = (level | level.min(3) << 6) as u8;
             nonzero[0] = eob_pos | (level as u16) << 10;
             count = 1;
