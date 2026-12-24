@@ -1,7 +1,7 @@
 //! LZMA2 decoder (compression 34925), for data in the .xz format.
 
-use crate::deflate::copy;
 use crate::error::Error;
+use heifer_deflate::copy;
 
 /// Fills `out` with the content of the blocks of an .xz stream.
 // shortcut: checksums are not verified, to add if files that carry them turn up (libtiff does
