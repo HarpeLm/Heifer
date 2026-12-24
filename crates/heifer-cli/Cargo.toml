@@ -1,6 +1,6 @@
 [package]
 name = "heifer-cli"
-description = "Convert HEIC/HEIF/AVIF photos and .heics/.avis sequences to/from PNG, JPEG, WebP, GIF and APNG — pure Rust, no libheif or ffmpeg"
+description = "Convert HEIC/HEIF/AVIF photos and .heics/.avis sequences to/from PNG, JPEG, WebP, TIFF, GIF and APNG — pure Rust, no libheif or ffmpeg"
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -19,7 +19,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-heifer = { path = "../heifer", version = "1.9.0", features = ["image", "avif-encoder", "webp-encoder", "tiff-encoder"] }
+heifer = { path = "../heifer", version = "1.10.0", features = ["image", "avif-encoder", "webp-encoder", "tiff-encoder"] }
 image = { version = "0.25.8", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 # APNG output (already used by `image` for PNG).
 png = "0.18"
