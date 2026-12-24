@@ -670,7 +670,11 @@ impl<S: Sample> TileDecoder<'_, S> {
                     bit_depth: self.f.bit_depth,
                 };
                 if let Some(queue) = &mut self.queue {
-                    queue.row.batch.ops.push(Op::Intra(plane as u8, intra));
+                    queue
+                        .row
+                        .batch
+                        .ops
+                        .push(Op::Intra(plane as u8, Intra::of(&intra)));
                 } else {
                     let out = &mut self.f.planes[plane];
                     predict::predict_intra(out, &intra, &mut self.paint.intra);
@@ -783,7 +787,7 @@ impl<S: Sample> TileDecoder<'_, S> {
                 .row
                 .needs(&self.f.refs, &op.blend, self.f.sub(plane), (x, y), (w, h));
             if self.b.ref_frame[1] == INTRA_FRAME {
-                queue.row.batch.ops.push(Op::InterIntra(op));
+                queue.row.batch.ops.push(Op::InterIntra(Box::new(op)));
             } else {
                 queue.row.moves.ops.push(Move::Block(op));
             }
