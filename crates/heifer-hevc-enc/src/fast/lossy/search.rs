@@ -201,8 +201,12 @@ impl Costs {
     /// blocks in raster order: each one is rounded up, down or to zero, 4×4 blocks may be left
     /// out, and the last levels too. Returns the errors and bits, with those of the coded block
     /// flag, or `None` as soon as they are sure to reach `limit`.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+    )]
     pub(super) fn quantize(
-        &self,
+        costs: &Costs,
         exact: &[[u16; 16]],
         log2_blocks: u8,
         luma: bool,
@@ -213,16 +217,16 @@ impl Costs {
         let width = 1usize << log2_blocks;
         let blocks = scan_order(log2_blocks, scan);
         let raster = sub_raster(scan);
-        let last_costs = &self.last[usize::from(!luma)][usize::from(log2_blocks) & 3];
+        let last_costs = &costs.last[usize::from(!luma)][usize::from(log2_blocks) & 3];
         let cbf = if luma {
             ctx::CBF_LUMA + usize::from(log2_blocks > 0)
         } else {
             ctx::CBF_CHROMA
         };
-        let none = self.bin(cbf, false);
+        let none = costs.bin(cbf, false);
         let mut squares = [0u32; 64];
         // The least that each 4×4 block may cost: errors, and the sign and significance of levels.
-        let level = self.lambda + self.significant;
+        let level = costs.lambda + costs.significant;
         let mut floors = [0u32; 64];
         let mut to_come = 0u32;
         let mut busy = 0u64;
@@ -244,14 +248,14 @@ impl Costs {
             to_come += floor;
             busy |= u64::from(most >= NOTHING) << i;
         }
-        if to_come.saturating_sub(self.significant) + none.min(self.bin(cbf, true)) >= limit {
+        if to_come.saturating_sub(costs.significant) + none.min(costs.bin(cbf, true)) >= limit {
             return None;
         }
         levels.fill([0; 16]);
         if busy == 0 {
             return Some(total + none);
         }
-        let coded_flag = i64::from(self.bin(cbf, true));
+        let coded_flag = i64::from(costs.bin(cbf, true));
         let place = |i: usize| usize::from(blocks[i].1) << log2_blocks | usize::from(blocks[i].0);
         let mut last = blocks.len() - 1;
         while busy >> place(last) & 1 == 0 {
@@ -280,7 +284,7 @@ impl Costs {
             let flag =
                 ctx::CODED_SUB_BLOCK_FLAG + usize::from(right | below) + if luma { 0 } else { 2 };
             if busy >> at & 1 == 0 && flagged {
-                let skip = squares[at] + self.bin(flag, false);
+                let skip = squares[at] + costs.bin(flag, false);
                 cost += skip;
                 if searching {
                     after += squares[at];
@@ -293,7 +297,7 @@ impl Costs {
             let base = ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + set * 4 + if luma { 0 } else { 16 };
             let greater2 = ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + set + if luma { 0 } else { 4 };
             let (mut state, mut count, mut above1, mut rice) = (1u8, 0, false, 0u32);
-            let mut block_cost = if flagged { self.bin(flag, true) } else { 0 };
+            let mut block_cost = if flagged { costs.bin(flag, true) } else { 0 };
             let started = (after, best, searching);
             let out = &mut levels[at];
             // What the positions from each one to the last cost without levels, and their errors
@@ -304,13 +308,13 @@ impl Costs {
                 for n in (0..16).rev() {
                     let e = u32::from(exact[at][usize::from(raster[n] & 15)].min(1023));
                     errors[n] = errors[n + 1] + e * e;
-                    zeros[n] = zeros[n + 1] + e * e + self.bins[usize::from(sigs[n])][0];
+                    zeros[n] = zeros[n + 1] + e * e + costs.bins[usize::from(sigs[n])][0];
                 }
                 free = zeros[0];
             } else {
                 free += sigs
                     .iter()
-                    .map(|&s| self.bins[usize::from(s)][0])
+                    .map(|&s| costs.bins[usize::from(s)][0])
                     .sum::<u32>();
             }
             // What the levels chosen change.
@@ -323,29 +327,29 @@ impl Costs {
                 let e = i32::from(exact[at][p]);
                 let square = (e.min(1023) * e.min(1023)) as u32;
                 let sig = usize::from(sigs[n & 15]);
-                let zero = square + self.bin(sig, false);
+                let zero = square + costs.bin(sig, false);
                 let mut choice = (zero, 0i32, 0u32);
-                let one = self.bin(sig, true);
+                let one = costs.bin(sig, true);
                 let up = (e + 32) >> 6;
                 for level in [up, up - 1] {
                     if level < 1 {
                         continue;
                     }
                     let error = (e - (level << 6)).pow(2) as u32;
-                    let mut bits = self.lambda;
+                    let mut bits = costs.lambda;
                     let mut threshold = 1;
                     if count < 8 {
-                        bits += self.bin(base + usize::from(state), level > 1);
+                        bits += costs.bin(base + usize::from(state), level > 1);
                         threshold = 2;
                         if !above1 {
                             threshold = 3;
                             if level > 1 {
-                                bits += self.bin(greater2, level > 2);
+                                bits += costs.bin(greater2, level > 2);
                             }
                         }
                     }
                     if level >= threshold {
-                        bits += self.lambda * remaining((level - threshold) as u32, rice);
+                        bits += costs.lambda * remaining((level - threshold) as u32, rice);
                     }
                     if error + one + bits < choice.0 {
                         choice = (error + one + bits, level, one);
@@ -392,7 +396,7 @@ impl Costs {
                 greater1_state = state;
             }
             // Leaving out the whole block, when it is not the first one.
-            let skip = squares[at] + self.bin(flag, false);
+            let skip = squares[at] + costs.bin(flag, false);
             if flagged && skip < block_cost {
                 out.fill(0);
                 coded &= !(1 << at);
@@ -406,7 +410,7 @@ impl Costs {
             // What follows only adds. The last level is one of those seen, or comes after errors.
             let seen = best.map_or(i64::MAX, |(change, ..)| i64::from(cost) + change);
             let later = if searching {
-                i64::from(after) - i64::from(self.significant)
+                i64::from(after) - i64::from(costs.significant)
             } else {
                 i64::MAX
             };
@@ -470,7 +474,7 @@ impl Costs {
             return Some(rate_distortion(coefficients, quantizer)).filter(|&cost| cost < limit);
         }
         let log2 = N.ilog2() as u8;
-        let cost = self.quantize(exact, log2 - 2, c == 0, scan, levels, limit)?;
+        let cost = Self::quantize(self, exact, log2 - 2, c == 0, scan, levels, limit)?;
         for (k, block) in levels.iter_mut().enumerate() {
             let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
             for (l, row) in block.chunks_exact_mut(4).zip(&coefficients[j..j + 4]) {
@@ -568,9 +572,9 @@ impl Picture<'_> {
         let mut tree = None;
         if whole {
             (best, mode, _) = match log2 {
-                5 => self.best::<32, 16>(x, y, s, limit, None),
-                4 => self.best::<16, 8>(x, y, s, limit, None),
-                _ => self.best::<8, 4>(x, y, s, limit, None),
+                5 => Self::best::<32, 16>(self, x, y, s, limit, None),
+                4 => Self::best::<16, 8>(self, x, y, s, limit, None),
+                _ => Self::best::<8, 4>(self, x, y, s, limit, None),
             };
             if self.thorough && best < u32::MAX {
                 let flag = ctx::SPLIT_TRANSFORM_FLAG + 5 - usize::from(log2);
@@ -616,7 +620,7 @@ impl Picture<'_> {
                     let part = self.search((x, y), log2 - 1, s, units, left);
                     cost = cost.saturating_add(part);
                 } else {
-                    let (c, m, skip) = self.best::<4, 2>(x, y, s, left, None);
+                    let (c, m, skip) = Self::best::<4, 2>(self, x, y, s, left, None);
                     cost = cost.saturating_add(c);
                     parts.blocks[k].mode = m;
                     parts.skips[k] = skip;
@@ -681,9 +685,9 @@ impl Picture<'_> {
             let (x, y) = (x + (k & 1) * n / 2, y + (k >> 1) * n / 2);
             let left = best.saturating_sub(cost);
             let part = match log2 {
-                5 => self.best::<16, 8>(x, y, s, left, Some(mode)),
-                4 => self.best::<8, 4>(x, y, s, left, Some(mode)),
-                _ => self.best::<4, 2>(x, y, s, left, Some(mode)),
+                5 => Self::best::<16, 8>(self, x, y, s, left, Some(mode)),
+                4 => Self::best::<8, 4>(self, x, y, s, left, Some(mode)),
+                _ => Self::best::<4, 2>(self, x, y, s, left, Some(mode)),
             };
             cost = cost.saturating_add(part.0);
             *skip = part.2;
@@ -708,16 +712,20 @@ impl Picture<'_> {
 
     /// The best chroma mode of a block whose luma has `luma`, its `intra_chroma_pred_mode`, and
     /// whether each plane skips the transform, for 4×4 blocks.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+    )]
     #[inline(never)]
     pub(super) fn chroma_mode<const N: usize, const H: usize>(
-        &self,
+        picture: &Picture<'_>,
         costs: &Costs,
         (x, y): (usize, usize),
         luma: u8,
         block: &mut Block<'_>,
     ) -> ChromaMode {
         let log2 = N.ilog2() as u8;
-        let refs = [1, 2].map(|c| self.references::<N>((c, x, y), block));
+        let refs = [1, 2].map(|c| picture.references::<N>((c, x, y), block));
         let mut best = (u32::MAX, (luma, 4, [false; 2]));
         let mut levels = [[0; 16]; 64];
         for (index, mode) in [(4, luma), (0, 0), (1, 26), (2, 10), (3, 1)] {
@@ -731,19 +739,19 @@ impl Picture<'_> {
             if cost >= best.0 {
                 continue;
             }
-            let scan = self.chroma_scan(mode, log2);
+            let scan = picture.chroma_scan(mode, log2);
             let mut skips = [false; 2];
             for (c, refs) in [1, 2].into_iter().zip(&refs) {
                 let quantizer = block.quantizers[c][usize::from(log2) - 2];
-                let (_, r) = self.difference::<N>((c, x, y, mode), refs);
+                let (_, r) = picture.difference::<N>((c, x, y, mode), refs);
                 let mut least = best.0.saturating_sub(cost);
                 let mut paid = u32::MAX;
                 for skip in [false, true] {
                     let mut flag = 0;
                     let coefficients = if !skip {
-                        self.transform::<N, H>(false, &r)
+                        picture.transform::<N, H>(false, &r)
                     } else if N == 4 {
-                        r.map(|row| row.map(|v| v << (15 - self.bit_depth - log2)))
+                        r.map(|row| row.map(|v| v << (15 - picture.bit_depth - log2)))
                     } else {
                         break;
                     };
@@ -775,9 +783,13 @@ impl Picture<'_> {
 
     /// The best mode of a block, by its errors and bits, its cost, and whether it skips the
     /// transform. Decodes it, if its cost is below `limit`; else the cost is `u32::MAX`.
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+    )]
     #[inline(never)]
     fn best<const N: usize, const H: usize>(
-        &self,
+        picture: &Picture<'_>,
         x: usize,
         y: usize,
         s: &mut Search<'_>,
@@ -794,24 +806,24 @@ impl Picture<'_> {
             ((u64::from(limit) << 8) / u64::from(weight)).min(u64::from(u32::MAX - 1)) as u32
         };
         let quantizer = s.quantizers[usize::from(log2) - 2];
-        let at = (y - s.y0 + 1) * self.width + x;
+        let at = (y - s.y0 + 1) * picture.width + x;
         let mut sharp = Refs::EMPTY;
-        let around = Around::new(x, y, N, self.width);
-        sharp.read(s.decoded, self.width, at, N, around, self.bit_depth);
+        let around = Around::new(x, y, N, picture.width);
+        sharp.read(s.decoded, picture.width, at, N, around, picture.bit_depth);
         let mut smoothed = Refs::EMPTY;
-        if N < 32 || !sharp.strong(self.bit_depth, &mut smoothed) {
+        if N < 32 || !sharp.strong(picture.bit_depth, &mut smoothed) {
             sharp.smooth(N, &mut smoothed);
         }
-        let samples = &self.src[0].samples[self.src[0].at(x, y)..];
+        let samples = &picture.src[0].samples[picture.src[0].at(x, y)..];
         let mut source = [[0i16; N]; N];
         let mut turned = [[0i16; N]; N];
         for j in 0..N {
             for i in 0..N {
-                let v = samples[j * self.width + i] as i16;
+                let v = samples[j * picture.width + i] as i16;
                 (source[j][i], turned[i][j]) = (v, v);
             }
         }
-        let max = (1 << self.bit_depth) - 1;
+        let max = (1 << picture.bit_depth) - 1;
         // Every mode is exact in a flat block with nothing else around it.
         let v = source[0][0];
         let exactly = |r: &[u16; 66]| r[..=2 * N].iter().all(|&r| r as i16 == v);
@@ -837,11 +849,12 @@ impl Picture<'_> {
         };
         let likely = s.modes.likely(x, y);
         let step = (1u32 << (quantizer.shift + FRACTION)) / quantizer.scale;
-        let step = step >> (15 - u32::from(self.bit_depth) - u32::from(log2));
+        let step = step >> (15 - u32::from(picture.bit_depth) - u32::from(log2));
         // The best modes by their Hadamard cost.
         let mut ranked = [(u32::MAX, 0u8); FULL[1]];
-        let ranked = &mut ranked[..FULL[usize::from(self.thorough)]];
-        let near = |least: u32| u64::from(least) * u64::from(NEAR[usize::from(self.thorough)]) / 16;
+        let ranked = &mut ranked[..FULL[usize::from(picture.thorough)]];
+        let near =
+            |least: u32| u64::from(least) * u64::from(NEAR[usize::from(picture.thorough)]) / 16;
         let mut seen = 0u64;
         let mut attempt = |mode: u8| {
             if mode > 34 || seen >> mode & 1 != 0 {
@@ -859,7 +872,11 @@ impl Picture<'_> {
             let enough = near(ranked[0].0).saturating_add(1).min(u64::from(last)) as u32;
             let mut cost = bits;
             if !still {
-                cost += hadamard(&residual(mode), self.bit_depth, enough.saturating_sub(bits));
+                cost += hadamard(
+                    &residual(mode),
+                    picture.bit_depth,
+                    enough.saturating_sub(bits),
+                );
             }
             if cost < enough {
                 let mut place = ranked.len() - 1;
@@ -877,7 +894,7 @@ impl Picture<'_> {
             for mode in [0, 1, hint, angle, 10, 26, likely[0], likely[1], likely[2]] {
                 attempt(mode);
             }
-            if self.thorough {
+            if picture.thorough {
                 for mode in (2..35).step_by(2) {
                     attempt(mode);
                 }
@@ -934,9 +951,9 @@ impl Picture<'_> {
                     break;
                 }
                 let c = if skip {
-                    wide.map(|row| row.map(|v| v << (15 - self.bit_depth - log2)))
+                    wide.map(|row| row.map(|v| v << (15 - picture.bit_depth - log2)))
                 } else {
-                    self.transform::<N, H>(true, &wide)
+                    picture.transform::<N, H>(true, &wide)
                 };
                 let mut header = header;
                 if N == 4 {
@@ -964,7 +981,7 @@ impl Picture<'_> {
         // Black and white blocks: a level too many is clipped to the exact value, where one too few
         // leaves an error that the blocks around would copy.
         let v = i32::from(source[0][0]);
-        if self.thorough
+        if picture.thorough
             && (v == 0 || v == i32::from(max))
             && levels[0][0] != 0
             && source.as_flattened().iter().all(|&s| i32::from(s) == v)
@@ -982,10 +999,10 @@ impl Picture<'_> {
         } else {
             &sharp
         };
-        let pred = self.predicted::<N>(0, refs, best.1);
-        let r = self.restore::<N, H>(true, best.2, &from_blocks(levels), &quantizer);
+        let pred = picture.predicted::<N>(0, refs, best.1);
+        let r = picture.restore::<N, H>(true, best.2, &from_blocks(levels), &quantizer);
         for (j, (r, p)) in r.iter().zip(&pred).enumerate() {
-            let row = &mut s.decoded[at + j * self.width..][..N];
+            let row = &mut s.decoded[at + j * picture.width..][..N];
             for ((d, &r), &p) in row.iter_mut().zip(r).zip(p) {
                 *d = (i32::from(p) + r).clamp(0, i32::from(max)) as u16;
             }
@@ -1089,7 +1106,15 @@ mod tests {
                 .collect();
             let (mut all, mut some) = (vec![[0; 16]; blocks], vec![[0; 16]; blocks]);
             let quantize = |levels: &mut Vec<[i16; 16]>, limit| {
-                costs.quantize(&exact, log2_blocks, true, ScanType::Diagonal, levels, limit)
+                Costs::quantize(
+                    &costs,
+                    &exact,
+                    log2_blocks,
+                    true,
+                    ScanType::Diagonal,
+                    levels,
+                    limit,
+                )
             };
             let cost = quantize(&mut all, u32::MAX).expect("no limit");
             assert_eq!(quantize(&mut some, cost + 1), Some(cost));
