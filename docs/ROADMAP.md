@@ -147,7 +147,7 @@ with `heifer-av1-dec` and `dav1d`.
 - `.avis` inter compression (`1.3.0`, #28): inherited CDFs (`primary_ref_frame`), `skip_mode`, and
   inter TX splitting.
 
-### WebP encoding and decoding (next release)
+### WebP encoding and decoding (`1.10.0`)
 
 Two new crates, `heifer-webp-dec` and `heifer-webp-enc`, behind the `webp` and `webp-encoder`
 features, off by default until they have been fuzzed and released once.
@@ -165,8 +165,7 @@ features, off by default until they have been fuzzed and released once.
 The codec and container foundations are mature. The next phase focuses on reducing adoption
 friction rather than adding another large codec subsystem:
 
-- keep Rust, CLI and npm releases aligned at the same version unless a deliberate exception is
-  documented;
+- keep `heifer`, the CLI and npm releases aligned at the same version;
 - test the npm/WASM build and Node API in CI, not only during releases;
 - keep compatibility, resource-limit and migration documentation current;
 - grow the set of real-device fixtures, especially recent iPhone, Pixel, Samsung and Xiaomi files;
