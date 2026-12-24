@@ -618,7 +618,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         // Those above come from the same tile, but for its last row: the next one is in another.
         let last = (row + 1) * sb4 >= tile.mi_row_end;
         for row in (row..self.rows.len()).take(1 + usize::from(last)) {
-            // The rows of units are rounded up to 32: with superblocks of 64, those above are free.
+            // With the 64 rows of samples above, that the first edge needs.
             let rows = (row * sb4).saturating_sub(16)..(row + 1) * sb4;
             let mut blocks = lock(&self.blocks[row]);
             let state = blocks.get_or_insert_with(|| {
