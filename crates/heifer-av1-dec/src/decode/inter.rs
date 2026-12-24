@@ -41,16 +41,57 @@ const SEG_LVL_REF_FRAME: usize = 5;
 const SEG_LVL_GLOBALMV: usize = 7;
 const LEAST_SQUARES_SAMPLES_MAX: usize = 8;
 
+/// The two motion vectors of a block (the second 0 without a compound), row then column from the low
+/// bits: in one word, they are compared at once and never go through memory.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct MvPair(u64);
+
+impl MvPair {
+    /// Those of valid streams have 15 bits.
+    #[inline(always)]
+    fn new(mvs: [[i32; 2]; 2]) -> Self {
+        let one = |[row, col]: [i32; 2]| u64::from(row as u16) | u64::from(col as u16) << 16;
+        Self(one(mvs[0]) | one(mvs[1]) << 32)
+    }
+
+    /// Those of a unit.
+    #[inline(always)]
+    fn of(unit: &Unit) -> Self {
+        let [[a, b], [c, d]] = unit.mvs.map(|mv| mv.map(|v| u64::from(v as u16)));
+        Self(a | b << 16 | c << 32 | d << 48)
+    }
+
+    #[inline(always)]
+    fn get(self, list: usize) -> [i32; 2] {
+        let mv = (self.0 >> (32 * list)) as u32;
+        [i32::from(mv as i16), (mv as i32) >> 16]
+    }
+
+    /// The one of these components.
+    #[inline(always)]
+    fn pack(v: [i32; 4]) -> Self {
+        let [a, b, c, d] = v.map(|v| u64::from(v as u16));
+        Self(a | b << 16 | c << 32 | d << 48)
+    }
+
+    /// `f` of the four components, given with their positions: at once, as they are a vector.
+    #[inline(always)]
+    fn map(self, f: impl Fn(usize, i32) -> i32) -> Self {
+        let v: [i16; 4] = std::array::from_fn(|k| (self.0 >> (16 * k)) as i16);
+        Self::pack(std::array::from_fn(|k| f(k, i32::from(v[k]))))
+    }
+}
+
 /// `RefStackMv`, `WeightStack`, `NumMvFound` and what the find MV stack process leaves for the
 /// syntax elements that follow.
 #[derive(Default)]
 pub(super) struct MvStack {
-    pub(super) mvs: [[[i32; 2]; 2]; MAX_REF_MV_STACK_SIZE],
+    mvs: [MvPair; MAX_REF_MV_STACK_SIZE],
     weights: [u32; MAX_REF_MV_STACK_SIZE],
-    pub(super) count: usize,
+    count: usize,
     found_match: bool,
     new_mv_count: u32,
-    pub(super) global_mvs: [[i32; 2]; 2],
+    global_mvs: [[i32; 2]; 2],
     zero_mv_ctx: usize,
     new_mv_ctx: usize,
     ref_mv_ctx: usize,
@@ -82,15 +123,20 @@ impl MvStack {
         }
     }
 
-    /// Adds `mvs` (the second 0 without a compound) with `weight`, or adds the weight to an equal
-    /// entry.
-    fn add(&mut self, mvs: [[i32; 2]; 2], weight: u32) {
-        if let Some(i) = (0..self.count).find(|&i| self.mvs[i] == mvs) {
-            self.weights[i] += weight;
-        } else if self.count < MAX_REF_MV_STACK_SIZE {
-            self.mvs[self.count] = mvs;
-            self.weights[self.count] = weight;
-            self.count += 1;
+    /// Adds `mvs` with `weight`, or adds the weight to an equal entry.
+    #[inline(always)]
+    fn add(&mut self, mvs: MvPair, weight: u32) {
+        let n = self.count;
+        for (entry, sum) in self.mvs.iter().zip(&mut self.weights).take(n) {
+            if *entry == mvs {
+                *sum += weight;
+                return;
+            }
+        }
+        if n < MAX_REF_MV_STACK_SIZE {
+            self.mvs[n] = mvs;
+            self.weights[n] = weight;
+            self.count = n + 1;
         }
     }
 }
@@ -99,9 +145,11 @@ impl MvStack {
 /// the stack once.
 #[derive(Default)]
 struct TemporalSamples {
-    /// The entry of the motion field: its second value is 0 before the first sample only.
-    sample: ([i16; 2], u8),
-    mvs: [[i32; 2]; 2],
+    /// From each reference of the block to the frame, at most 31.
+    distances: [i32; 2],
+    /// `0` before the first sample only.
+    sample: FieldMv,
+    mvs: MvPair,
     weight: u32,
 }
 
@@ -625,7 +673,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                 } else {
                     self.b.ref_mv_idx
                 };
-                s.mvs[pos][i]
+                s.mvs[pos].get(i)
             };
             self.b.mv[i] = if mode == NEWMV {
                 let diff = self.read_mv(0)?;
@@ -641,9 +689,9 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     pub(super) fn intrabc_mv(&mut self) -> Result<[i32; 2], Error> {
         self.find_mv_stack(false);
         let s = &self.stack;
-        let mut pred = s.mvs[0][0];
+        let mut pred = s.mvs[0].get(0);
         if pred == [0, 0] {
-            pred = s.mvs[1][0];
+            pred = s.mvs[1].get(0);
         }
         if pred == [0, 0] {
             let sb4 = usize::from(NUM_4X4_BLOCKS_HIGH[self.sb_size()]) as i32;
@@ -885,7 +933,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     // §7.10.2: motion vector prediction.
 
     /// `lower_mv_precision()`.
-    fn lower_precision(&self, mv: &mut [i32; 2]) {
+    fn lower_precision<const N: usize>(&self, mv: &mut [i32; N]) {
         let fh = self.f.fh;
         if fh.allow_high_precision_mv {
             return;
@@ -934,12 +982,12 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if compound {
             s.global_mvs[1] = self.global_mv(self.b.ref_frame[1]);
         }
-        let rows = self.scan_row(&mut s, -1, compound);
+        let mut rows = self.scan_row(&mut s, -1, compound);
         let mut found_above = std::mem::take(&mut s.found_match);
-        let cols = self.scan_col(&mut s, -1, compound);
+        let mut cols = self.scan_col(&mut s, -1, compound);
         let mut found_left = std::mem::take(&mut s.found_match);
         if bw4.max(bh4) <= 16 {
-            self.scan_point(&mut s, -1, bw4 as isize, compound);
+            self.scan_point(&mut s, bw4 as isize, compound);
         }
         found_above |= std::mem::take(&mut s.found_match);
         let close_matches = usize::from(found_above) + usize::from(found_left);
@@ -951,14 +999,14 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if self.f.fh.use_ref_frame_mvs {
             self.temporal_scan(&mut s, compound);
         }
-        self.scan_point(&mut s, -1, -1, compound);
+        self.scan_point(&mut s, -1, compound);
         found_above |= std::mem::take(&mut s.found_match);
         if rows < 2 {
-            self.scan_row(&mut s, -3, compound);
+            rows += self.scan_row(&mut s, -3, compound);
         }
         found_above |= std::mem::take(&mut s.found_match);
         if cols < 2 {
-            self.scan_col(&mut s, -3, compound);
+            cols += self.scan_col(&mut s, -3, compound);
         }
         found_left |= std::mem::take(&mut s.found_match);
         if bh4 > 1 && rows < 3 {
@@ -975,13 +1023,14 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if s.count < 2 {
             self.extra_search(&mut s, compound);
         }
-        // The context and clamping process (§7.10.2.14), without `DrlCtxStack`.
+        // The context and clamping process (§7.10.2.14), without `DrlCtxStack`. The second vector stays
+        // 0 without a compound.
         let (bw, bh) = (4 * bw4 as i32, 4 * bh4 as i32);
+        let [top, bottom] = self.mv_rows(MV_BORDER + bh * 8);
+        let [left, right] = self.mv_cols(MV_BORDER + bw * 8);
+        let (min, max) = ([top, left, top, left], [bottom, right, bottom, right]);
         for entry in &mut s.mvs[..s.count] {
-            for mv in &mut entry[..1 + usize::from(compound)] {
-                mv[0] = self.clamp_mv_row(mv[0], MV_BORDER + bh * 8);
-                mv[1] = self.clamp_mv_col(mv[1], MV_BORDER + bw * 8);
-            }
+            *entry = entry.map(|k, v| v.max(min[k]).min(max[k]));
         }
         (s.new_mv_ctx, s.ref_mv_ctx) = match close_matches {
             0 => (total_matches.min(1), total_matches),
@@ -992,100 +1041,94 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     }
 
     /// How many of the 3 scans of rows (or columns) above a block of `len4`×`other4` units meet only
-    /// the same neighbour, `cand4` units long and `depth4` deep, which is then added once.
-    fn scans(len4: usize, other4: usize, cand4: u8, depth4: u8) -> usize {
+    /// the same neighbour from the one at `delta`, which is then added once: this neighbour is
+    /// `cand4` units long and `depth4` deep.
+    fn scans(delta: isize, len4: usize, other4: usize, cand4: u8, depth4: u8) -> usize {
         if len4 < 2 || usize::from(cand4) < len4 {
             return 1;
         }
-        match depth4 {
-            ..4 => 1,
-            4 => 2,
-            // Blocks of one unit have no third scan.
-            _ => 2 + usize::from(other4 > 1),
+        // Blocks of one unit have no third scan.
+        let third = usize::from(other4 > 1);
+        match (delta, depth4) {
+            (-1, 4) => 2,
+            (-1, 5..) => 2 + third,
+            (-3, 4..) => 1 + third,
+            _ => 1,
         }
     }
 
     /// The scan row process (§7.10.2.2). Returns how many scans it stands for.
-    fn scan_row(&self, s: &mut MvStack, delta_row: isize, compound: bool) -> usize {
-        let (row, col, bw4) = (self.b.row as isize, self.b.col as isize, self.b.bw4);
-        let end4 = bw4.min(self.f.mi_cols - self.b.col).min(16);
-        let (mut delta_row, mut delta_col) = (delta_row, 0);
-        let use_step16 = bw4 >= 16;
-        let mut scans = 1;
-        if delta_row.abs() > 1 {
-            delta_row += row & 1;
-            delta_col = 1 - (col & 1);
+    fn scan_row(&self, s: &mut MvStack, delta: isize, compound: bool) -> usize {
+        let (row, col, bw4) = (self.b.row, self.b.col, self.b.bw4);
+        // Tiles start and end with an even unit: an odd first column is in the tile too.
+        let end4 = bw4.min(self.col_end - col).min(16);
+        let far = delta != -1;
+        let above = delta.unsigned_abs() - usize::from(far && row & 1 == 1);
+        if row < self.row_start + above {
+            return 1;
         }
+        let first = self.f.mi(row - above, if far { col | 1 } else { col });
+        let min = if bw4 >= 16 { 4 } else { 1 + usize::from(far) };
+        let mut scans = 1;
         let mut i = 0;
         while i < end4 {
-            let (r, c) = (row + delta_row, col + delta_col + i as isize);
-            if !self.is_inside(r, c) {
-                break;
-            }
-            let cand = self.f.mi(r as usize, c as usize);
-            let size = usize::from(self.f.units[cand].size);
+            let size = usize::from(self.f.units[first + i].size);
             let (cand4, depth4) = (NUM_4X4_BLOCKS_WIDE[size], NUM_4X4_BLOCKS_HIGH[size]);
-            let mut len = bw4.min(usize::from(cand4));
-            if delta_row.abs() > 1 {
-                len = len.max(2);
-            } else if i == 0 {
-                scans = Self::scans(bw4, self.b.bh4, cand4, depth4);
+            if i == 0 {
+                scans = Self::scans(delta, bw4, self.b.bh4, cand4, depth4);
             }
-            if use_step16 {
-                len = len.max(4);
-            }
-            self.add_ref_mv_candidate(s, cand, compound, 2 * (len * scans) as u32);
+            let len = bw4.min(usize::from(cand4)).max(min);
+            self.add_ref_mv_candidate(s, first + i, compound, 2 * (len * scans) as u32);
             i += len;
         }
         scans
     }
 
     /// The scan col process (§7.10.2.3). Returns how many scans it stands for.
-    fn scan_col(&self, s: &mut MvStack, delta_col: isize, compound: bool) -> usize {
-        let (row, col, bh4) = (self.b.row as isize, self.b.col as isize, self.b.bh4);
-        let end4 = bh4.min(self.f.mi_rows - self.b.row).min(16);
-        let (mut delta_row, mut delta_col) = (0, delta_col);
-        let use_step16 = bh4 >= 16;
-        let mut scans = 1;
-        if delta_col.abs() > 1 {
-            delta_row = 1 - (row & 1);
-            delta_col += col & 1;
+    fn scan_col(&self, s: &mut MvStack, delta: isize, compound: bool) -> usize {
+        let (row, col, bh4) = (self.b.row, self.b.col, self.b.bh4);
+        let end4 = bh4.min(self.row_end - row).min(16);
+        let far = delta != -1;
+        let before = delta.unsigned_abs() - usize::from(far && col & 1 == 1);
+        if col < self.col_start + before {
+            return 1;
         }
+        let first = if far { row | 1 } else { row };
+        let min = if bh4 >= 16 { 4 } else { 1 + usize::from(far) };
+        let mut scans = 1;
         let mut i = 0;
         while i < end4 {
-            let (r, c) = (row + delta_row + i as isize, col + delta_col);
-            if !self.is_inside(r, c) {
-                break;
-            }
-            let cand = self.f.mi(r as usize, c as usize);
+            let cand = self.f.mi(first + i, col - before);
             let size = usize::from(self.f.units[cand].size);
             let (cand4, depth4) = (NUM_4X4_BLOCKS_HIGH[size], NUM_4X4_BLOCKS_WIDE[size]);
-            let mut len = bh4.min(usize::from(cand4));
-            if delta_col.abs() > 1 {
-                len = len.max(2);
-            } else if i == 0 {
-                scans = Self::scans(bh4, self.b.bw4, cand4, depth4);
+            if i == 0 {
+                scans = Self::scans(delta, bh4, self.b.bw4, cand4, depth4);
             }
-            if use_step16 {
-                len = len.max(4);
-            }
+            let len = bh4.min(usize::from(cand4)).max(min);
             self.add_ref_mv_candidate(s, cand, compound, 2 * (len * scans) as u32);
             i += len;
         }
         scans
     }
 
-    /// The scan point process (§7.10.2.4): only where a block of this frame was decoded.
-    fn scan_point(&self, s: &mut MvStack, delta_row: isize, delta_col: isize, compound: bool) {
-        let (r, c) = (
-            self.b.row as isize + delta_row,
-            self.b.col as isize + delta_col,
-        );
-        if self.is_inside(r, c) {
-            let cand = self.f.mi(r as usize, c as usize);
-            if self.f.units[cand].refs != REFS_UNWRITTEN {
-                self.add_ref_mv_candidate(s, cand, compound, 4);
-            }
+    /// Whether the unit above, `delta_col` columns after the first of the block, is in the tile and
+    /// in a block of this frame: `units` has those of another frame until a block writes them.
+    fn decoded_above(&self, delta_col: isize) -> bool {
+        let sb_mask = if self.f.seq.use_128x128_superblock {
+            31
+        } else {
+            15
+        };
+        let x = (self.b.col & sb_mask) as isize + delta_col + 1;
+        self.is_inside(self.b.row as isize - 1, self.b.col as isize + delta_col)
+            && self.block_decoded[0][self.b.row & sb_mask] >> x & 1 == 1
+    }
+
+    /// The scan point process (§7.10.2.4) in the row above.
+    fn scan_point(&self, s: &mut MvStack, delta_col: isize, compound: bool) {
+        if self.decoded_above(delta_col) {
+            let col = self.b.col.wrapping_add_signed(delta_col);
+            self.add_ref_mv_candidate(s, self.f.mi(self.b.row - 1, col), compound, 4);
         }
     }
 
@@ -1097,7 +1140,14 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         // The first sample is the one of the center (`deltaRow` and `deltaCol` 0).
         s.zero_mv_ctx =
             usize::from(self.is_inside(self.b.row as isize | 1, self.b.col as isize | 1));
+        let fh = self.f.fh;
         let mut samples = TemporalSamples::default();
+        for (distance, r) in
+            (samples.distances.iter_mut().zip(self.b.ref_frame)).take(1 + usize::from(compound))
+        {
+            let hint = fh.order_hints[r as usize];
+            *distance = relative_dist(self.f.seq, fh.order_hint, hint).clamp(-31, 31);
+        }
         // All the samples are in the same 64 rows.
         let field = self.f.motion_field.rows[self.b.row >> 4].get();
         let Some(field) = field else {
@@ -1136,89 +1186,96 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     fn add_tpl_ref_mv(
         &self,
         s: &mut MvStack,
-        sample: ([i16; 2], u8),
+        sample: FieldMv,
         samples: &mut TemporalSamples,
         first: bool,
         compound: bool,
     ) {
-        if sample.1 == 0 {
+        if sample == 0 {
             return;
         }
         if samples.sample != sample {
             samples.add_to(s);
             *samples = TemporalSamples {
                 sample,
-                mvs: self.project_sample(sample, compound),
+                mvs: self.project_sample(sample, samples.distances),
                 weight: 0,
+                ..*samples
             };
         }
         samples.weight += 2;
         if first {
             let far = |l: usize| {
-                (samples.mvs[l][0] - s.global_mvs[l][0]).abs() >= 16
-                    || (samples.mvs[l][1] - s.global_mvs[l][1]).abs() >= 16
+                let (mv, global) = (samples.mvs.get(l), s.global_mvs[l]);
+                (mv[0] - global[0]).abs() >= 16 || (mv[1] - global[1]).abs() >= 16
             };
             s.zero_mv_ctx = usize::from(far(0) || (compound && far(1)));
         }
     }
 
-    /// The motion vectors of the block that a sample of the motion field predicts.
-    fn project_sample(&self, (mv, ref_offset): ([i16; 2], u8), compound: bool) -> [[i32; 2]; 2] {
-        let fh = self.f.fh;
-        let mut mvs = [[0; 2]; 2];
-        for list in 0..1 + usize::from(compound) {
-            let hint = fh.order_hints[self.b.ref_frame[list] as usize];
-            let ref_to_dst = relative_dist(self.f.seq, fh.order_hint, hint);
-            mvs[list] = mv_projection(mv, ref_to_dst, ref_offset);
-            self.lower_precision(&mut mvs[list]);
-        }
-        mvs
+    /// The motion vectors of the block that a sample of the motion field predicts (§7.9.3), all their
+    /// components at once. `distances` are those of the references of the block, 0 without one.
+    #[inline(always)]
+    fn project_sample(&self, sample: FieldMv, distances: [i32; 2]) -> MvPair {
+        let ([row, col], ref_offset) = unpack_field_mv(sample);
+        let factors = distances.map(|d| d * i32::from(DIV_MULT[usize::from(ref_offset & 31)]));
+        let v = [row, col, row, col].map(i32::from);
+        let mut mvs: [i32; 4] = std::array::from_fn(|k| {
+            let x = v[k] * factors[k / 2];
+            // `round2_signed()`
+            let x = (x + (1 << 13) + (x >> 31)) >> 14;
+            x.clamp(-(1 << 14) + 1, (1 << 14) - 1)
+        });
+        self.lower_precision(&mut mvs);
+        MvPair::pack(mvs)
     }
 
     /// The add reference motion vector process (§7.10.2.7) and the search stack processes.
     fn add_ref_mv_candidate(&self, s: &mut MvStack, cand: usize, compound: bool, weight: u32) {
-        if !self.f.is_inter(cand) {
-            return;
-        }
         let unit = &self.f.units[cand];
         let (refs, mode) = (unit.refs, unit.mode);
         let rf = self.b.ref_frame;
+        // Block copies have the references of intra blocks: only there can these be alike.
+        if rf[0] == INTRA_FRAME && !self.f.is_inter(cand) {
+            return;
+        }
+        // The vectors of the units have the precision of the frame: only the global ones are rounded,
+        // when they are made.
+        let own = MvPair::of(unit);
         if !compound {
             for (list, r) in refs.into_iter().enumerate() {
                 if r == rf[0] {
                     // The search stack process (§7.10.2.8).
-                    let size = usize::from(unit.size);
-                    let large = NUM_4X4_BLOCKS_WIDE[size].min(NUM_4X4_BLOCKS_HIGH[size]) >= 2;
-                    let mut mv = if (mode == GLOBALMV || mode == GLOBAL_GLOBALMV)
+                    let mvs = if (mode == GLOBALMV || mode == GLOBAL_GLOBALMV)
                         && self.gm_type(rf[0]) > TRANSLATION
-                        && large
-                    {
-                        s.global_mvs[0]
+                        && {
+                            let size = usize::from(unit.size);
+                            NUM_4X4_BLOCKS_WIDE[size].min(NUM_4X4_BLOCKS_HIGH[size]) >= 2
+                        } {
+                        MvPair::new([s.global_mvs[0], [0; 2]])
                     } else {
-                        unit.mv(list)
+                        MvPair(own.0 >> (32 * list) & u64::from(u32::MAX))
                     };
-                    self.lower_precision(&mut mv);
-                    if has_newmv(mode) {
-                        s.new_mv_count += 1;
-                    }
+                    s.new_mv_count += u32::from(has_newmv(mode));
                     s.found_match = true;
-                    s.add([mv, [0; 2]], weight);
+                    s.add(mvs, weight);
                 }
             }
         } else if refs == rf {
             // The compound search stack process (§7.10.2.9).
-            let mut mvs = [0, 1].map(|list| unit.mv(list));
-            for (list, mv) in mvs.iter_mut().enumerate() {
-                if mode == GLOBAL_GLOBALMV && self.gm_type(rf[list]) > TRANSLATION {
-                    *mv = s.global_mvs[list];
-                }
-                self.lower_precision(mv);
+            let mut mvs = own;
+            if mode == GLOBAL_GLOBALMV {
+                mvs = MvPair::new([0, 1].map(|list| {
+                    if self.gm_type(rf[list]) > TRANSLATION {
+                        s.global_mvs[list]
+                    } else {
+                        own.get(list)
+                    }
+                }));
             }
+            s.new_mv_count += u32::from(has_newmv(mode));
             s.found_match = true;
             s.add(mvs, weight);
-            if has_newmv(mode) {
-                s.new_mv_count += 1;
-            }
         }
     }
 
@@ -1270,8 +1327,9 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                         }
                     } else {
                         let mv = flipped(b.ref_frame[0]);
-                        if !s.mvs[..s.count].iter().any(|m| m[0] == mv) {
-                            s.mvs[s.count][0] = mv;
+                        let mv = MvPair::new([mv, [0; 2]]);
+                        if !s.mvs[..s.count].contains(&mv) {
+                            s.mvs[s.count] = mv;
                             s.weights[s.count] = 2;
                             s.count += 1;
                         }
@@ -1305,6 +1363,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
                     n += 1;
                 }
             }
+            let combined = combined.map(MvPair::new);
             if s.count == 1 {
                 s.mvs[1] = if combined[0] == s.mvs[0] {
                     combined[1]
@@ -1322,25 +1381,23 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             }
         } else {
             for idx in s.count..2 {
-                s.mvs[idx][0] = s.global_mvs[0];
+                s.mvs[idx] = MvPair::new([s.global_mvs[0], [0; 2]]);
             }
         }
     }
 
-    /// `clamp_mv_row()`.
-    fn clamp_mv_row(&self, mv: i32, border: i32) -> i32 {
+    /// The least and the largest row that `clamp_mv_row()` leaves.
+    fn mv_rows(&self, border: i32) -> [i32; 2] {
         let (row, bh4) = (self.b.row as i32, self.b.bh4 as i32);
-        let to_top = -(row * 4 * 8);
         let to_bottom = (self.f.mi_rows as i32 - bh4 - row) * 4 * 8;
-        mv.clamp(to_top - border, to_bottom + border)
+        [-(row * 4 * 8) - border, to_bottom + border]
     }
 
-    /// `clamp_mv_col()`.
-    fn clamp_mv_col(&self, mv: i32, border: i32) -> i32 {
+    /// The least and the largest column that `clamp_mv_col()` leaves.
+    fn mv_cols(&self, border: i32) -> [i32; 2] {
         let (col, bw4) = (self.b.col as i32, self.b.bw4 as i32);
-        let to_left = -(col * 4 * 8);
         let to_right = (self.f.mi_cols as i32 - bw4 - col) * 4 * 8;
-        mv.clamp(to_left - border, to_right + border)
+        [-(col * 4 * 8) - border, to_right + border]
     }
 
     /// The has overlappable candidates process (§7.10.3).
@@ -1406,7 +1463,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if do_top_left {
             self.add_sample(-1, -1);
         }
-        if do_top_right && w4.max(h4) <= 16 {
+        if do_top_right && w4.max(h4) <= 16 && self.decoded_above(w4 as isize) {
             self.add_sample(-1, w4 as isize);
         }
         if self.b.num_samples == 0 && self.b.num_samples_scanned > 0 {
@@ -1454,5 +1511,19 @@ impl<S: super::Sample> TileDecoder<'_, S> {
         if valid {
             self.b.num_samples += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn components_go_through_words() {
+        let mvs = [[-3, 16383], [-16384, 5]];
+        let pair = MvPair::new(mvs);
+        assert_eq!([pair.get(0), pair.get(1)], mvs);
+        let twice = pair.map(|k, v| v + k as i32);
+        assert_eq!([twice.get(0), twice.get(1)], [[-3, 16384], [-16382, 8]]);
     }
 }
