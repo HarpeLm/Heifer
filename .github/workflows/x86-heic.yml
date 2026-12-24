@@ -21,7 +21,85 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Milliseconds of the encoders alone, one thread, the builds in turn on the same machine.
+  quick-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ppm
+          key: x86-heic-ppm-1
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libheif-dev libavcodec-dev
+      - run: |
+          mkdir -p ppm kit src && cd src
+          if [ ! -s ../ppm/deer.ppm ]; then
+            curl -fsSL --retry 4 -o rgb8bit.zip https://imagecompression.info/test_images/rgb8bit.zip
+            for p in deer hdr cathedral flower_foveon; do
+              unzip -oq rgb8bit.zip "$p.ppm"
+              ffmpeg -v error -y -i "$p.ppm" -vf scale=1600:1200:flags=lanczos "../ppm/$p.ppm" < /dev/null
+            done
+          fi
+          cp ../ppm/*.ppm ../kit
+      # benchmarks/x86-heic/builds: a name, a commit and RUSTFLAGS per line.
+      - run: |
+          while read -r name commit flags; do
+            [ -n "$name" ] || continue
+            git worktree add -q --detach "$PWD/w-$name" "$commit"
+            cp benchmarks/x86-heic/src/main.rs "w-$name/benchmarks/x86-heic/src/main.rs"
+            (cd "w-$name/benchmarks/x86-heic" && RUSTFLAGS="$flags" cargo build --release --target-dir target)
+            cp "w-$name/benchmarks/x86-heic/target/release/x86-heic" "kit/bench-$name"
+            size "kit/bench-$name"
+          done < benchmarks/x86-heic/builds
+          tar cf kit.tar kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quick-kit
+          path: kit.tar
+          retention-days: 3
+
+  quick:
+    needs: quick-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: quick-kit
+      - run: sudo apt-get update -q && sudo apt-get install -yq libheif1 libavcodec60 linux-tools-common "linux-tools-$(uname -r)"
+      - run: |
+          tar xf kit.tar && cd kit
+          {
+            lscpu | grep -E 'Model name|^Flags'
+            for round in 1 2 3 4 5 6; do for speed in fast medium; do for b in bench-*; do
+              echo "== ${b#bench-}"
+              ./$b time $speed 5 *.ppm
+            done; done; done
+          } 2>&1 | tee result.txt
+          for b in bench-*; do for speed in fast medium; do
+            echo "== ${b#bench-} $speed"
+            sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed 10 *.ppm > /dev/null
+            sudo perf report -i p.data --no-children --stdio -g none --percent-limit 0.3 -F sample,overhead,symbol 2> /dev/null | grep -v '^#'
+          done; done > perf.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quick-${{ matrix.machine }}
+          path: |
+            kit/result.txt
+            kit/perf.txt
+
+  # The whole comparison, for a push whose last commit says [full].
   prepare:
+    if: contains(github.event.head_commit.message, '[full]')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
