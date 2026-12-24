@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../tests/conformance"
 BASE=https://www.itu.int/wftp3/av-arch/jctvc-site/bitstream_exchange/draft_conformance
 while read -r path; do
   name=$(basename "$path")
-  [ -f "$name.zip" ] || curl -fsSL "$BASE/$path.zip" -o "$name.zip"
+  [ -f "$name.zip" ] || curl -fsSL --retry 8 --retry-all-errors "$BASE/$path.zip" -o "$name.zip"
   mkdir -p "$name" && unzip -oq "$name.zip" -d "$name"
 done <<EOF
 HEVC_v1/CONFWIN_A_Sony_1
