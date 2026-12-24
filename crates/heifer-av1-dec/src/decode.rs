@@ -1598,6 +1598,34 @@ impl<'h, S: Sample> FrameState<'h, S> {
         (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
     }
 
+    /// `MiSizes` of a unit.
+    #[inline(always)]
+    fn mi_size(&self, at: usize) -> usize {
+        match self.units.is_empty() {
+            true => self.mi_sizes[at].into(),
+            false => self.units[at].size.into(),
+        }
+    }
+
+    /// `YModes` of a unit.
+    #[inline(always)]
+    fn y_mode(&self, at: usize) -> u8 {
+        match self.units.is_empty() {
+            true => self.y_modes[at],
+            false => self.units[at].mode,
+        }
+    }
+
+    /// `IsInters` of a unit.
+    #[inline(always)]
+    fn is_inter(&self, at: usize) -> bool {
+        match self.fh.is_intra() {
+            // Block copies are from `INTRA_FRAME`.
+            true => self.is_inters.get(at).is_some_and(|&inter| inter),
+            false => self.units[at].refs[0] > INTRA_FRAME,
+        }
+    }
+
     /// Decodes a tile into a state of its own, for `merge()`.
     fn decode_tile(
         &self,
@@ -1759,7 +1787,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         });
         let (start, cols) = (16 * at, self.mi_col_end - self.mi_col0);
         let end = (start + 16).min(self.mi_rows);
-        let mut mvs = Vec::new();
+        let mut mvs: Vec<SavedMvs> = Vec::new();
         for (row, y) in (start + 1..end).step_by(2).enumerate() {
             let units = &self.units[(y - self.mi_row0) * self.mi_stride..][..cols];
             let mut x = 1;
@@ -1774,13 +1802,23 @@ impl<'h, S: Sample> FrameState<'h, S> {
                     r > INTRA_FRAME && backward[r as usize] && mv.iter().all(|v| v.abs() < 1 << 12)
                 });
                 if let Some(list) = kept {
-                    mvs.push(SavedMvs {
+                    let saved = SavedMvs {
                         row: row as u8,
                         start: ((self.mi_col0 + x) >> 1) as u16,
                         end: ((self.mi_col0 + next) >> 1) as u16,
                         mv: unit.mvs[list],
                         ref_frame: unit.refs[list] as u8,
-                    });
+                    };
+                    match mvs.last_mut() {
+                        // Neighbours that move together are projected together.
+                        Some(last)
+                            if (last.row, last.end, last.mv, last.ref_frame)
+                                == (saved.row, saved.start, saved.mv, saved.ref_frame) =>
+                        {
+                            last.end = saved.end;
+                        }
+                        _ => mvs.push(saved),
+                    }
                 }
                 x = next | 1;
             }
@@ -2658,10 +2696,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             PARTITION_NONE
         } else {
             let bsl = MI_WIDTH_LOG2[bsize];
-            let above =
-                avail_u && MI_WIDTH_LOG2[usize::from(self.f.mi_sizes[self.f.mi(r - 1, c)])] < bsl;
-            let left =
-                avail_l && MI_HEIGHT_LOG2[usize::from(self.f.mi_sizes[self.f.mi(r, c - 1)])] < bsl;
+            let above = avail_u && MI_WIDTH_LOG2[self.f.mi_size(self.f.mi(r - 1, c))] < bsl;
+            let left = avail_l && MI_HEIGHT_LOG2[self.f.mi_size(self.f.mi(r, c - 1))] < bsl;
             let ctx = usize::from(left) * 2 + usize::from(above);
             if has_rows && has_cols {
                 self.sym(|cdf| partition_cdf(cdf, bsl, ctx))?
@@ -2810,11 +2846,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let b = &self.b;
         let (start, stride, wh) = (self.f.mi(r, c), self.f.mi_stride, (bw4, bh4));
         let f = &mut *self.f;
-        predict::fill_rect(&mut f.y_modes, start, stride, wh, b.y_mode);
         if b.ref_frame[0] == INTRA_FRAME && has_chroma {
             predict::fill_rect(&mut f.uv_modes, start, stride, wh, b.uv_mode);
         }
-        if !f.fh.is_intra() || f.fh.allow_intrabc {
+        if !f.units.is_empty() {
             let mut unit = Unit {
                 refs: b.ref_frame,
                 mode: b.y_mode,
@@ -2829,6 +2864,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 unit.compound_idx = b.compound_idx;
             }
             fill_units(&mut f.units, start, stride, wh, &unit);
+        } else {
+            predict::fill_rect(&mut f.y_modes, start, stride, wh, b.y_mode);
         }
         if b.skip {
             self.reset_block_context();
@@ -2840,10 +2877,14 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 self.predict_inter_block()?;
             }
         }
-        self.residual()?;
+        if self.b.is_inter && self.b.skip && !self.b.lossless {
+            self.no_residual();
+        } else {
+            self.residual()?;
+        }
         let b = &self.b;
         let f = &mut *self.f;
-        if b.is_inter {
+        if b.is_inter && intra_frame {
             predict::fill_rect(&mut f.is_inters, start, stride, wh, true);
         }
         if b.skip_mode {
@@ -2852,7 +2893,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         if b.skip {
             predict::fill_rect(&mut f.skips, start, stride, wh, true);
         }
-        predict::fill_rect(&mut f.mi_sizes, start, stride, wh, size as u8);
+        if f.units.is_empty() {
+            predict::fill_rect(&mut f.mi_sizes, start, stride, wh, size as u8);
+        }
         if b.segment_id > 0 {
             predict::fill_rect(&mut f.segment_ids, start, stride, wh, b.segment_id as u8);
         }
@@ -2928,12 +2971,12 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
 
         let (row, col) = (self.b.row, self.b.col);
         let above = if self.b.avail_u {
-            self.f.y_modes[self.f.mi(row - 1, col)]
+            self.f.y_mode(self.f.mi(row - 1, col))
         } else {
             DC_PRED
         };
         let left = if self.b.avail_l {
-            self.f.y_modes[self.f.mi(row, col - 1)]
+            self.f.y_mode(self.f.mi(row, col - 1))
         } else {
             DC_PRED
         };
@@ -3448,11 +3491,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 return 64;
             }
             let i = self.f.mi(row - 1, col);
-            if self.f.skips[i]
-                && (!self.f.fh.is_intra() || self.f.fh.allow_intrabc)
-                && self.f.is_inters[i]
-            {
-                return 4 * usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[i])]);
+            if self.f.skips[i] && self.f.is_inter(i) {
+                return 4 * usize::from(NUM_4X4_BLOCKS_WIDE[self.f.mi_size(i)]);
             }
         }
         usize::from(TX_WIDTH[usize::from(self.f.tx_sizes[self.f.mi(row - 1, col)])])
@@ -3465,11 +3505,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 return 64;
             }
             let i = self.f.mi(row, col - 1);
-            if self.f.skips[i]
-                && (!self.f.fh.is_intra() || self.f.fh.allow_intrabc)
-                && self.f.is_inters[i]
-            {
-                return 4 * usize::from(NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[i])]);
+            if self.f.skips[i] && self.f.is_inter(i) {
+                return 4 * usize::from(NUM_4X4_BLOCKS_HIGH[self.f.mi_size(i)]);
             }
         }
         usize::from(TX_HEIGHT[usize::from(self.f.tx_sizes[self.f.mi(row, col - 1)])])
@@ -3487,10 +3524,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         self.b.tx_size = max_rect;
         if size > BLOCK_4X4 && allow_select && self.f.fh.tx_mode == TxMode::Select {
             let (row, col) = (self.b.row, self.b.col);
-            let block = |i: usize| self.f.mi_sizes[i] as usize;
+            let block = |i: usize| self.f.mi_size(i);
             let above_w = if self.b.avail_u {
                 let i = self.f.mi(row - 1, col);
-                if (!self.f.fh.is_intra() || self.f.fh.allow_intrabc) && self.f.is_inters[i] {
+                if self.f.is_inter(i) {
                     4 * NUM_4X4_BLOCKS_WIDE[block(i)]
                 } else {
                     self.above_tx_width(row, col) as u8
@@ -3500,7 +3537,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             };
             let left_h = if self.b.avail_l {
                 let i = self.f.mi(row, col - 1);
-                if (!self.f.fh.is_intra() || self.f.fh.allow_intrabc) && self.f.is_inters[i] {
+                if self.f.is_inter(i) {
                     4 * NUM_4X4_BLOCKS_HIGH[block(i)]
                 } else {
                     self.left_tx_height(row, col) as u8
@@ -3549,6 +3586,40 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             return TX_32X32;
         }
         uv
+    }
+
+    /// [`residual`](Self::residual) of an inter block without one: only what its transform blocks leave
+    /// to others.
+    fn no_residual(&mut self) {
+        let b = &self.b;
+        let sb_mask = if self.f.seq.use_128x128_superblock {
+            31
+        } else {
+            15
+        };
+        for plane in 0..1 + 2 * usize::from(b.has_chroma) {
+            let (sx, sy) = self.plane_sub(plane);
+            let tx = self.plane_tx_size(plane);
+            let size = self.residual_size(b.size, plane);
+            let w = usize::from(NUM_4X4_BLOCKS_WIDE[size]);
+            let h = usize::from(NUM_4X4_BLOCKS_HIGH[size]);
+            let (row, col) = (b.row >> sy, b.col >> sx);
+            // Transform blocks that start past the frame are not decoded.
+            let inside = |len: usize, end: usize, step: u8| {
+                len.min(end.next_multiple_of(usize::from(step) >> 2))
+            };
+            let cols = inside(w, (self.f.mi_cols >> sx) - col, TX_WIDTH[tx]);
+            let rows = inside(h, (self.f.mi_rows >> sy) - row, TX_HEIGHT[tx]);
+            let (sub_row, sub_col) = ((b.row & sb_mask) >> sy, (b.col & sb_mask) >> sx);
+            let bits = ((1 << cols) - 1) << (sub_col + 1);
+            for row in &mut self.block_decoded[plane][sub_row + 1..][..rows] {
+                *row |= bits;
+            }
+            let f = &mut *self.f;
+            let start = (row - (f.mi_row0 >> sy)) * f.mi_stride + col - (f.mi_col0 >> sx);
+            let edge = filter::EDGE_SIZES[tx];
+            predict::fill_rect(&mut f.lf_sizes[plane], start, f.mi_stride, (w, h), edge);
+        }
     }
 
     fn residual(&mut self) -> Result<(), Error> {
@@ -3609,6 +3680,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let luma = usize::from(self.f.tx_sizes[self.f.mi(y >> 2, x >> 2)]);
         if w <= usize::from(TX_WIDTH[luma]) && h <= usize::from(TX_HEIGHT[luma]) {
             // find_tx_size()
+            if w == usize::from(TX_WIDTH[luma]) && h == usize::from(TX_HEIGHT[luma]) {
+                return self.transform_block(0, x, y, luma, 0, 0);
+            }
             let tx = (0..TX_WIDTH.len())
                 .find(|&t| usize::from(TX_WIDTH[t]) == w && usize::from(TX_HEIGHT[t]) == h)
                 .ok_or(Error::Invalid("transform tree size"))?;
@@ -3702,7 +3776,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let smooth = |r: usize, c: usize| {
             let i = self.f.mi(r, c);
             if plane == 0 {
-                is_smooth(self.f.y_modes[i])
+                is_smooth(self.f.y_mode(i))
             } else {
                 (self.f.fh.is_intra() && !self.f.fh.allow_intrabc
                     || self.f.units[i].refs[0] <= INTRA_FRAME)
@@ -4012,8 +4086,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         }
     }
 
-    /// `transform_type()`: the luma transform type, stored for the block's 4×4 units.
-    fn transform_type(&mut self, x4: usize, y4: usize, tx: usize) -> Result<(), Error> {
+    /// `transform_type()`: the luma transform type.
+    fn transform_type(&mut self, x4: usize, y4: usize, tx: usize) -> Result<u8, Error> {
         let set = self.tx_set(tx);
         let seg = &self.f.fh.segmentation;
         let q = if seg.enabled {
@@ -4042,26 +4116,22 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         } else {
             DCT_DCT
         };
-        self.set_tx_types(x4, y4, tx, tx_type);
-        Ok(())
+        // The chroma of inter blocks reads it again. The array starts with `DCT_DCT`.
+        if self.b.is_inter && tx_type != DCT_DCT {
+            let (w4, h4) = (
+                usize::from(TX_WIDTH[tx]) >> 2,
+                usize::from(TX_HEIGHT[tx]) >> 2,
+            );
+            let (start, stride) = (self.f.mi(y4, x4), self.f.mi_stride);
+            predict::fill_rect(&mut self.f.tx_types, start, stride, (w4, h4), tx_type);
+        }
+        Ok(tx_type)
     }
 
-    fn set_tx_types(&mut self, x4: usize, y4: usize, tx: usize, tx_type: u8) {
-        let (w4, h4) = (
-            usize::from(TX_WIDTH[tx]) >> 2,
-            usize::from(TX_HEIGHT[tx]) >> 2,
-        );
-        let (start, stride) = (self.f.mi(y4, x4), self.f.mi_stride);
-        predict::fill_rect(&mut self.f.tx_types, start, stride, (w4, h4), tx_type);
-    }
-
-    /// `compute_tx_type()`.
-    fn compute_tx_type(&self, plane: usize, tx: usize, x4: usize, y4: usize) -> u8 {
+    /// `compute_tx_type()` of a chroma transform block.
+    fn chroma_tx_type(&self, tx: usize, x4: usize, y4: usize) -> u8 {
         if self.b.lossless || TX_SIZE_SQR_UP[tx] > 3 {
             return DCT_DCT;
-        }
-        if plane == 0 {
-            return self.f.tx_types[self.f.mi(y4, x4)];
         }
         if self.b.is_inter {
             // The luma transform type at the same place.
@@ -4106,15 +4176,13 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let (mut count, mut narrow) = (0, false);
         let around = self.contexts_around(plane, x4, y4, w4, h4);
         let ctx = self.all_zero_ctx(plane, tx, around);
-        if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 1 {
-            if plane == 0 {
-                self.set_tx_types(x4, y4, tx, DCT_DCT);
-            }
-        } else {
-            if plane == 0 {
-                self.transform_type(x4, y4, tx)?;
-            }
-            tx_type = self.compute_tx_type(plane, tx, x4, y4);
+        if self.sym(|c| &mut c.txb_skip[tx_ctx][ctx])? == 0 {
+            // Lossless blocks and those over 32 samples have no type to read: `DCT_DCT`.
+            tx_type = if plane == 0 {
+                self.transform_type(x4, y4, tx)?
+            } else {
+                self.chroma_tx_type(tx, x4, y4)
+            };
             let class = tx_class(tx_type);
             let scan = scan(tx, tx_type);
             let multisize = u32::from(TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5)) - 4;
