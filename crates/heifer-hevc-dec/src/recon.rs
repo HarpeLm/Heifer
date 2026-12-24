@@ -41,7 +41,7 @@ pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32);
 }
 
-#[inline]
+#[inline(always)]
 fn sao_eo_row_scalar<T: PlaneSample>(
     dst: &mut [T],
     src: &[T],
@@ -112,7 +112,7 @@ impl PlaneSample for u8 {
         v as u8
     }
 
-    #[inline]
+    #[inline(always)]
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32) {
         if max == 255 {
             if let (Ok(e0), Ok(e1), Ok(e2), Ok(e3)) = (
@@ -184,7 +184,7 @@ impl PlaneSample for u16 {
         v
     }
 
-    #[inline]
+    #[inline(always)]
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32) {
         sao_eo_row_scalar(dst, src, a, b, eo, max);
     }
@@ -831,7 +831,7 @@ fn transpose4x4(r: [V4; 4]) -> [V4; 4] {
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn butterfly_x4<const N: usize, const H: usize>(
     odd: &[[i32; H]; H],
     even: [V4; H],
@@ -859,7 +859,7 @@ fn butterfly_x4<const N: usize, const H: usize>(
     out
 }
 
-#[inline]
+#[inline(always)]
 fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
     if terms == 0 {
         return [[0i32; 4]; 4];
@@ -878,7 +878,7 @@ fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
     [vadd(e0, o0), vadd(e1, o1), vsub(e1, o1), vsub(e0, o0)]
 }
 
-#[inline]
+#[inline(always)]
 fn idct8_x4(src: &[V4], terms: usize) -> [V4; 8] {
     if terms == 0 {
         return [[0i32; 4]; 8];
@@ -891,7 +891,7 @@ fn idct8_x4(src: &[V4], terms: usize) -> [V4; 8] {
     butterfly_x4(&ODD8, idct4_x4(&e, t), src, terms)
 }
 
-#[inline]
+#[inline(always)]
 fn idct16_x4(src: &[V4], terms: usize) -> [V4; 16] {
     if terms == 0 {
         return [[0i32; 4]; 16];
@@ -907,7 +907,7 @@ fn idct16_x4(src: &[V4], terms: usize) -> [V4; 16] {
     butterfly_x4(&ODD16, idct8_x4(&e, t), src, terms)
 }
 
-#[inline]
+#[inline(always)]
 fn idct32_x4(src: &[V4], terms: usize) -> [V4; 32] {
     if terms == 0 {
         return [[0i32; 4]; 32];
@@ -950,7 +950,7 @@ impl Idct4Col<32> for IdctDispatch {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn load_col_tile<const N: usize>(b: &[i32], x: usize, rows: usize, cols: usize, out: &mut [V4; N]) {
     let rem = cols - x;
     if rem >= 4 {
@@ -968,7 +968,7 @@ fn load_col_tile<const N: usize>(b: &[i32], x: usize, rows: usize, cols: usize, 
     }
 }
 
-#[inline]
+#[inline(always)]
 fn inverse_2d_dct_x4<const N: usize>(
     b: &[i32],
     g: &mut [i32],
@@ -1035,6 +1035,7 @@ fn inverse_1d_scalar<const N: usize, const FLAT_ROW: bool>(
     }
 }
 
+#[inline(always)]
 fn inverse_2d_scalar<const N: usize, const FLAT_ROW: bool>(
     b: &[i32],
     g: &mut [i32],
@@ -1199,6 +1200,10 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
 /// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
     m: &[[i32; N]; N],
     d: &[i32],
@@ -1332,6 +1337,10 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
 
 /// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
 /// `transposed`, from the samples along them: `refs[base]` is the one before the first.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn predict_lines(
     n: usize,
     refs: &[i32],
@@ -1349,6 +1358,7 @@ fn predict_lines(
 }
 
 /// [`predict_lines`] for one size, which the compiler vectorizes.
+#[inline(always)]
 fn predict_lines_of<const N: usize>(
     refs: &[i32],
     base: usize,
@@ -1381,6 +1391,10 @@ fn predict_lines_of<const N: usize>(
 
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn store_block<T: PlaneSample>(
     n: usize,
     block: &mut [T],
@@ -1398,6 +1412,7 @@ fn store_block<T: PlaneSample>(
 }
 
 /// [`store_block`] for one size, which the compiler vectorizes.
+#[inline(always)]
 fn store_block_of<const N: usize, T: PlaneSample>(
     block: &mut [T],
     stride: usize,
