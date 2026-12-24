@@ -729,6 +729,70 @@ impl MotionField {
             saved.into_iter().all(|row| row.get().is_some())
         })
     }
+
+    /// Makes the rows `at`, unless they are.
+    fn make(&self, at: usize, fh: &FrameHeader) {
+        self.rows[at].get_or_init(|| self.project(at, fh));
+    }
+
+    /// The projection process (§7.9.2) of the 64 rows of samples `at`.
+    fn project(&self, at: usize, fh: &FrameHeader) -> FieldRows {
+        let w8 = fh.mi_cols as usize >> 1;
+        let h8 = (fh.mi_rows as usize >> 1).min(8 * (at + 1)) - 8 * at;
+        let mut motion_field = vec![([0; 2], 0); w8 * h8];
+        for projection in &self.projections {
+            let &Projection {
+                ref from,
+                ref_to_cur,
+                dst_sign,
+                ref_offsets,
+            } = projection;
+            let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
+            // Neighbours often have the same motion vector.
+            let mut last = (([0; 2], 0), [0; 2]);
+            // `ready()`
+            let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
+            for &SavedMvs {
+                row,
+                start,
+                end,
+                mv,
+                ref_frame,
+            } in saved
+            {
+                let (start, end) = (usize::from(start), usize::from(end));
+                let ref_offset = ref_offsets[usize::from(ref_frame & 7)];
+                if ref_offset == 0 {
+                    continue;
+                }
+                if last.0 != (mv, ref_offset) {
+                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
+                    last = ((mv, ref_offset), proj.map(offset8));
+                }
+                let [dy, dx] = last.1;
+                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
+                // most MAX_OFFSET_WIDTH (8) out of it.
+                let py = row as isize + dy;
+                if !(0..h8 as isize).contains(&py) {
+                    continue;
+                }
+                let out = &mut motion_field[py as usize * w8..][..w8];
+                if dx.abs() <= 8 {
+                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
+                    out[at(start)..at(end)].fill((mv, ref_offset));
+                    continue;
+                }
+                for x8 in start as isize..end as isize {
+                    let px = x8 + dx;
+                    let base = x8 & !7;
+                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
+                        out[px as usize] = (mv, ref_offset);
+                    }
+                }
+            }
+        }
+        motion_field
+    }
 }
 
 /// The projection process (§7.9.2) of the motion vectors of a reference frame.
@@ -1070,7 +1134,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         t
     }
 
-    /// Copies what a tile decoded into its own state (`decode_tile()`) into the frame state,
+    /// Copies what a tile decoded into its own state into the frame state,
     /// but for the planes.
     fn merge(&mut self, t: &Self) {
         // Nothing reads what blocks write past the frame.
@@ -1284,69 +1348,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
 
     /// Makes the motion field of the superblocks that start at row `r`, `sb4` units high.
     fn project_rows(&self, r: usize, sb4: usize) {
-        let rows = self.motion_field.rows.iter().enumerate();
-        for (at, row) in rows.take((r + sb4) / 16).skip(r / 16) {
-            row.get_or_init(|| self.project(at));
+        for at in r / 16..((r + sb4) / 16).min(self.motion_field.rows.len()) {
+            self.motion_field.make(at, self.fh);
         }
-    }
-
-    /// The projection process (§7.9.2) of the 64 rows of samples `at`.
-    fn project(&self, at: usize) -> FieldRows {
-        let w8 = self.mi_cols >> 1;
-        let h8 = (self.mi_rows >> 1).min(8 * (at + 1)) - 8 * at;
-        let mut motion_field = vec![([0; 2], 0); w8 * h8];
-        for projection in &self.motion_field.projections {
-            let &Projection {
-                ref from,
-                ref_to_cur,
-                dst_sign,
-                ref_offsets,
-            } = projection;
-            let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
-            // Neighbours often have the same motion vector.
-            let mut last = (([0; 2], 0), [0; 2]);
-            // `MotionField::ready()`
-            let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
-            for &SavedMvs {
-                row,
-                start,
-                end,
-                mv,
-                ref_frame,
-            } in saved
-            {
-                let (start, end) = (usize::from(start), usize::from(end));
-                let ref_offset = ref_offsets[usize::from(ref_frame & 7)];
-                if ref_offset == 0 {
-                    continue;
-                }
-                if last.0 != (mv, ref_offset) {
-                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                    last = ((mv, ref_offset), proj.map(offset8));
-                }
-                let [dy, dx] = last.1;
-                // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
-                // most MAX_OFFSET_WIDTH (8) out of it.
-                let py = row as isize + dy;
-                if !(0..h8 as isize).contains(&py) {
-                    continue;
-                }
-                let out = &mut motion_field[py as usize * w8..][..w8];
-                if dx.abs() <= 8 {
-                    let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
-                    out[at(start)..at(end)].fill((mv, ref_offset));
-                    continue;
-                }
-                for x8 in start as isize..end as isize {
-                    let px = x8 + dx;
-                    let base = x8 & !7;
-                    if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
-                        out[px as usize] = (mv, ref_offset);
-                    }
-                }
-            }
-        }
-        motion_field
     }
 
     fn picture(&mut self) -> NativePicture {
