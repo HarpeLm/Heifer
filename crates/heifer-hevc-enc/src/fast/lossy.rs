@@ -433,6 +433,7 @@ impl Picture<'_> {
         let mut from = 0;
         let mut written: Vec<Coded> = Vec::new();
         let mut left = None;
+        let mut costs = self.rates.map(TreeCosts::new);
         for (i, &end) in ends.iter().enumerate() {
             if i > 0 {
                 wait(i + 1, decoded, &mut depths);
@@ -443,7 +444,7 @@ impl Picture<'_> {
             let quantizers = self.quantizers(target);
             let mut modes = decided_modes;
             let models = &coder.contexts.models;
-            let costs = self.rates.map(|rates| {
+            if let (Some(rates), Some(costs)) = (self.rates, &mut costs) {
                 let mut classes = [NEUTRAL; 16];
                 if self.thorough {
                     let shift = self.bit_depth - 8;
@@ -452,8 +453,8 @@ impl Picture<'_> {
                         energy(&self.src[0], x, y, shift)
                     }));
                 }
-                TreeCosts::new(rates, classes, models)
-            });
+                costs.update(rates, classes, models);
+            }
             let mut chosen = None;
             if let (Some(costs), Some(searched)) = (&costs, &mut searched) {
                 found.clear();
