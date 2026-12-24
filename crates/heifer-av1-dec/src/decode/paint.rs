@@ -343,6 +343,17 @@ impl<S: Sample> Painter<S> {
         let h = 1usize << log2h;
         let (sx, sy) = self.sub;
         let max = (1 << self.bit_depth) - 1;
+        if self.bit_depth == 8 && start_x + W <= luma_end.0 >> sx && start_y + h <= luma_end.1 >> sy
+        {
+            let (luma, chroma) = planes.split_at_mut(1);
+            let (luma, out) = (&luma[0], &mut chroma[plane - 1]);
+            let strides = (luma.stride, out.stride);
+            let luma = &luma.data[luma.idx(start_x << sx, start_y << sy)..];
+            let start = out.idx(start_x, start_y);
+            let out = &mut out.data[start..];
+            cfl_8bit::<W, S>(luma, out, strides, h, (sx, sy), alpha as i16);
+            return;
+        }
         // 4:4:4 inside the decoded luma: the samples straight from it, with no copy.
         if (sx, sy) == (0, 0) && start_x + W <= luma_end.0 && start_y + h <= luma_end.1 {
             let (luma, chroma) = planes.split_at_mut(1);
@@ -461,7 +472,7 @@ impl<S: Sample> Painter<S> {
             if narrow {
                 // `dc` has at most 12 bits: 16-bit lanes are enough.
                 let row = [dc as i16; 64];
-                transform::add_rows_narrow(out, stride, log2w, &[0; 64][..h], &row, max as i16);
+                transform::add_row_narrow(out, stride, log2w, h, &row, max as i16);
                 return;
             }
             for row in out.chunks_mut(stride).take(h) {
@@ -551,6 +562,49 @@ impl<S: Sample> Painter<S> {
     }
 }
 
+/// [`Painter::cfl`] of 8-bit samples whose luma is all decoded: 16-bit lanes hold the sums, 2040 at
+/// most, and their products by `alpha`, 16 at most. Luma has 1 << `sx` columns and 1 << `sy` rows
+/// for each of the `W` columns and `h` rows of `out`.
+#[inline(always)]
+fn cfl_8bit<const W: usize, S: Sample>(
+    luma: &[S],
+    out: &mut [S],
+    (luma_stride, stride): (usize, usize),
+    h: usize,
+    (sx, sy): (usize, usize),
+    alpha: i16,
+) {
+    let mut sums = [[0i16; W]; 32];
+    let sums = &mut sums[..h];
+    let mut total = 0;
+    for (sums, rows) in sums.iter_mut().zip(luma.chunks(luma_stride << sy)) {
+        if sx == 0 {
+            let row: &[S; W] = rows.first_chunk().expect("W samples");
+            for (sum, v) in sums.iter_mut().zip(row) {
+                *sum = v.to_i16() << 3;
+            }
+        } else {
+            // 4:2:2 counts its only row twice.
+            let top = &rows.as_chunks::<2>().0[..W];
+            let bottom = &rows[luma_stride * sy..].as_chunks::<2>().0[..W];
+            for k in 0..W {
+                let sum = |pair: [S; 2]| pair[0].to_i16() + pair[1].to_i16();
+                sums[k] = 2 * (sum(top[k]) + sum(bottom[k]));
+            }
+        }
+        total += sums.iter().map(|&v| i32::from(v)).sum::<i32>();
+    }
+    let average = round2(total, W.ilog2() + h.ilog2()) as i16;
+    for (out, sums) in out.chunks_mut(stride).zip(sums) {
+        let out: &mut [S; W] = out.first_chunk_mut().expect("W samples");
+        for k in 0..W {
+            let scaled = alpha * (sums[k] - average);
+            let scaled = (scaled + 32 - i16::from(scaled < 0)) >> 6;
+            out[k] = S::from_i16((out[k].to_i16() + scaled).clamp(0, 255));
+        }
+    }
+}
+
 /// The palette prediction process, from rows of color indices.
 pub(super) fn palette<'a, S: Sample>(
     out: &mut Plane<S>,
@@ -572,16 +626,17 @@ pub(super) fn palette<'a, S: Sample>(
 mod tests {
     use super::*;
 
-    /// 4:4:4 CfL against the spec (§7.11.5), with all of the luma decoded or only part of it.
+    /// CfL against the spec (§7.11.5), with all of the luma decoded or only part of it.
     #[test]
-    fn cfl_444_matches_the_spec() {
+    fn cfl_matches_the_spec() {
         let mut seed = 5u32;
         let mut random = |n: u32| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (seed >> 8) % n
         };
-        let (stride, rows) = (80, 80);
-        for tx in 0..TX_WIDTH_LOG2.len() {
+        let (stride, rows) = (96, 96);
+        let subs = [(0, 0), (1, 0), (1, 1)];
+        for (tx, (sx, sy)) in (0..TX_WIDTH_LOG2.len()).flat_map(|tx| subs.map(|sub| (tx, sub))) {
             let (log2w, log2h) = (TX_WIDTH_LOG2[tx], TX_HEIGHT_LOG2[tx]);
             if log2w > 5 || log2h > 5 {
                 continue;
@@ -597,7 +652,12 @@ mod tests {
                         y + 1 + random(h as u32) as usize,
                     ),
                 };
-                let alpha = random(33) as i32 - 16;
+                let luma_end = (luma_end.0 << sx, luma_end.1 << sy);
+                let alpha = if round < 2 {
+                    16
+                } else {
+                    random(33) as i32 - 16
+                };
                 let mut planes: Vec<Plane<u8>> = (0..3)
                     .map(|_| Plane {
                         data: (0..stride * rows).map(|_| random(256) as u8).collect(),
@@ -607,8 +667,13 @@ mod tests {
                     })
                     .collect();
                 let luma = |i: usize, j: usize| {
-                    let (ly, lx) = ((y + i).min(luma_end.1 - 1), (x + j).min(luma_end.0 - 1));
-                    i32::from(planes[0].data[ly * stride + lx]) << 3
+                    let ly = ((y + i) << sy).min(luma_end.1 - (1 << sy));
+                    let lx = ((x + j) << sx).min(luma_end.0 - (1 << sx));
+                    let sum: i32 = (0..=sy)
+                        .flat_map(|dy| (0..=sx).map(move |dx| (ly + dy) * stride + lx + dx))
+                        .map(|at| i32::from(planes[0].data[at]))
+                        .sum();
+                    sum << (3 - sx - sy)
                 };
                 let sum: i32 = (0..h)
                     .flat_map(|i| (0..w).map(move |j| (i, j)))
@@ -636,8 +701,8 @@ mod tests {
                     alpha: alpha as i8,
                     luma_end: (luma_end.0 as u32, luma_end.1 as u32),
                 };
-                Painter::new(8, (0, 0)).cfl(&mut planes, &cfl);
-                assert!(planes[1].data == want, "tx {tx} round {round}");
+                Painter::new(8, (sx, sy)).cfl(&mut planes, &cfl);
+                assert!(planes[1].data == want, "tx {tx} {sx}{sy} round {round}");
             }
         }
     }
