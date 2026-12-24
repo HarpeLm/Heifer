@@ -90,6 +90,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Recherche dans la pile entière | 1,001 | | |
 | Champ de mouvement sur 8 octets par entrée | -0,4 %, dans le bruit | | testeur de placement disponible |
 | Échantillons temporels répétés non relus | 0,998, dans le bruit | | testeur de placement disponible |
+| Tri de la pile de vecteurs sans branches | 1,001 ± 0,002 | la pile est trop courte | |
+| `mvs_to_save` sans branches | 1,004, avec le tri dans le même essai | | |
 
 ### Déblocage
 
@@ -101,6 +103,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Transpositions en 16 bits par mots de 64 bits | plus lent | un essai isolé promettait -0,8 % | |
 | Sauter un groupe de lignes plates | 0 | | |
 | Sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges | 1,008 ; 1,003 ; 0,993 à 1,005 | | |
+| Débloquer et garder les vecteurs après chaque rangée de superblocs (1 thread) | 1,010 | même raison supposée que pour CDEF | x86-64 ou 4K |
 
 ### CDEF
 
@@ -111,6 +114,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Lignes de chroma 4×4 écrites à part | 0 | | |
 | Fenêtre bornée ; listes de blocs | 0,995 à 1,011 ; 1,000 à 1,012 | | |
 | Recherche des blocs et copie des bords réécrites | 0,997 ± 0,004 | le `+3` à `+15 %` mesuré d'abord sur quatre vidéos venait sans doute du placement du code : il disparaît sur la moyenne de six placements | |
+| Recherche des blocs sans branches | 0,998 ± 0,003 | dans le bruit | les indicateurs `skip` changent de disposition |
+| Filtrer juste derrière le décodage, une rangée de superblocs à la fois (1 thread) | 1,009 | non cherchée : le cache du M5 contient sans doute déjà l'image | x86-64 ou 4K |
 
 ### Restauration
 
@@ -143,7 +148,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
-| Réutiliser les tampons, ou les plans, des images | 0 ; 1,002 | `calloc` coûte autant que remettre à zéro ; aucun défaut de page en régime établi | autre système que macOS |
+| Réutiliser aussi `uv_modes`, `tx_sizes`, `lf_levels` et `lf_sizes` d'une image à l'autre | 1,004 ± 0,011, jusqu'à 1,4 Mo de plus | les plans et `units`, eux, sont réutilisés sur 1 thread (0,992 ± 0,006) ; un premier essai avait donné 0 | |
 | Tampons par bande ou réserve de tampons | 111 Mo sur la photo de 21 Mpx, contre 75 | macOS garde les blocs libérés | autre système que macOS |
 | Tasser les lignes de l'image sur 1 thread | +2 à +4 % | | |
 | Éviter la copie de la dernière image d'un flux non marqué fixe | 0 | | |
