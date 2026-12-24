@@ -7,7 +7,7 @@ mkdir -p real
 BASE=https://raw.githubusercontent.com/bigcat88/pillow_heif/b16be1196dfa465a342d68894696e685ca3655cb
 while read -r path; do
   out="real/$(echo "$path" | sed "s#^tests/images/##; s#/#__#g")"
-  [ -f "$out" ] || curl -fsSL "$BASE/$path" -o "$out"
+  [ -f "$out" ] || curl -fsSL --retry 8 --retry-all-errors "$BASE/$path" -o "$out"
 done <<EOF
 benchmarks/image_large.heic
 tests/images/heif/LA_8__128x128.heif
