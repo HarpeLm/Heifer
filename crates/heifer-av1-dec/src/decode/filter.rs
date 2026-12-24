@@ -166,6 +166,19 @@ impl<S: Sample> FrameState<'_, S> {
         uniform.then(|| block_levels(self.fh, 0, INTRA_FRAME, 0, [0; 4]).map(i32::from))
     }
 
+    /// [`filter_planes`] of the frame.
+    fn filter_planes(
+        &self,
+        levels: &Option<[i32; 4]>,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + use<S> {
+        filter_planes(
+            self.num_planes,
+            self.fh.loop_filter.level,
+            *levels,
+            same_chroma_levels(self.fh),
+        )
+    }
+
     /// Deblocks pass 0 (vertical) and interior pass 1 (horizontal, skipping the first row of
     /// non-top bands) for a single 64-row band across all planes.
     pub(super) fn deblock_band(
@@ -174,7 +187,7 @@ impl<S: Sample> FrameState<'_, S> {
         levels: &Option<[i32; 4]>,
         limits: &[Limits<S>; 64],
     ) {
-        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, *levels) {
+        for group in self.filter_planes(levels) {
             let plane = group.start;
             let bands = &mut bands[group];
             let band = &bands[0];
@@ -210,7 +223,7 @@ impl<S: Sample> FrameState<'_, S> {
     ) {
         let same_levels = same_levels(self.fh);
         let cols = 0..self.mi_cols.min(self.fh.frame_width.div_ceil(4) as usize);
-        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, *levels) {
+        for group in self.filter_planes(levels) {
             let plane = group.start;
             let (sx, sy) = self.sub(plane);
             let row = (below[group.start].first << sy) / 4;
@@ -226,8 +239,7 @@ impl<S: Sample> FrameState<'_, S> {
             let mut chroma_v = a_other
                 .first_mut()
                 .zip(b_other.first_mut())
-                .zip(levels.as_ref())
-                .map(|((av, bv), lvls)| (av, bv, GroupLimits::Uniform(&limits[lvls[3] as usize])));
+                .map(|(av, bv)| (av, bv, v_limits(levels, limits)));
             let g_limits = match uniform {
                 Some(lvl) => GroupLimits::Uniform(&limits[lvl as usize]),
                 None => GroupLimits::PerEdge(limits),
@@ -240,13 +252,11 @@ impl<S: Sample> FrameState<'_, S> {
                 let at_b = y_b * self.mi_stride + x;
                 let at_a = y_a * above_state.mi_stride + x;
                 let (mut after, mut before) = ([0; UNITS], [0; UNITS]);
-                after[..units].copy_from_slice(&self.lf_sizes[plane][at_b..][..units]);
-                before[..units].copy_from_slice(&above_state.lf_sizes[plane][at_a..][..units]);
+                after[..units].copy_from_slice(&self.lf_sizes[plane.min(1)][at_b..][..units]);
+                before[..units]
+                    .copy_from_slice(&above_state.lf_sizes[plane.min(1)][at_a..][..units]);
                 let mut found = edges_between::<4>(&after, &before, (row >> sy) as u8, max_s, 0);
                 found[units..].fill(0);
-                if !same_levels && found != [0; UNITS] {
-                    self.edge_levels(&mut found, (row, col), plane, 1, above_state);
-                }
                 found
             };
             for_each_group(
@@ -255,7 +265,10 @@ impl<S: Sample> FrameState<'_, S> {
                 cols.clone(),
                 (sx, sy),
                 find,
-                |_row, col, groups, edges| {
+                |row, col, groups, edges| {
+                    if !same_levels {
+                        self.edge_levels(groups, edges, (row, col), plane, 1, above_state);
+                    }
                     let x = (col * 4) >> sx;
                     let bit_depth = self.bit_depth;
                     deblock_seam_groups(
@@ -457,7 +470,7 @@ impl<S: Sample> FrameState<'_, S> {
                 self.deblock_area(plane, pass, rows, 0..self.mi_cols, bands, &levels, &limits);
             };
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
-            for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
+            for group in self.filter_planes(&levels) {
                 let plane = group.start;
                 let bands = &mut bands[group];
                 let band = &bands[0];
@@ -471,7 +484,7 @@ impl<S: Sample> FrameState<'_, S> {
         });
         let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
         run(self.bands(&mut planes, &around), 1, |mut bands| {
-            for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
+            for group in self.filter_planes(&levels) {
                 let plane = group.start;
                 let bands = &mut bands[group];
                 let band = &bands[0];
@@ -498,7 +511,7 @@ impl<S: Sample> FrameState<'_, S> {
     ) {
         let (sx, sy) = self.sub(plane);
         let edges = TransformEdges {
-            sizes: &self.lf_sizes[plane],
+            sizes: &self.lf_sizes[plane.min(1)],
             stride: self.mi_stride,
             first: (self.mi_row0, self.mi_col0),
             sub: (sx, sy),
@@ -512,22 +525,13 @@ impl<S: Sample> FrameState<'_, S> {
             return;
         }
         let (band, other) = bands.split_first_mut().expect("at least one plane");
-        let mut chroma_v = other
-            .first_mut()
-            .zip(levels.as_ref())
-            .map(|(v, levels)| (v, GroupLimits::Uniform(&limits[levels[3] as usize])));
+        let mut chroma_v = other.first_mut().map(|v| (v, v_limits(levels, limits)));
         let limits = match uniform {
             Some(lvl) => GroupLimits::Uniform(&limits[lvl as usize]),
             None => GroupLimits::PerEdge(limits),
         };
         let same_levels = same_levels(self.fh);
-        let find = |row, col, units| {
-            let mut found = edges.find(row, col, units, 0);
-            if !same_levels && found != [0; UNITS] {
-                self.edge_levels(&mut found, (row, col), plane, pass, self);
-            }
-            found
-        };
+        let find = |row, col, units| edges.find(row, col, units, 0);
         let mut strip = [[S::ZERO; LINES]; STRIP];
         for_each_group(
             pass,
@@ -536,6 +540,9 @@ impl<S: Sample> FrameState<'_, S> {
             (sx, sy),
             find,
             |row, col, groups, edges| {
+                if !same_levels {
+                    self.edge_levels(groups, edges, (row, col), plane, pass, self);
+                }
                 let x = ((col - self.mi_col0) * 4) >> sx;
                 let y = (row * 4) >> sy;
                 let bit_depth = self.bit_depth;
@@ -551,43 +558,68 @@ impl<S: Sample> FrameState<'_, S> {
         );
     }
 
-    /// Adds the levels of the blocks to the `edges` from `(row, col)`: the level after the edge, or
-    /// else the one before. Removes those without a level, and those that [`fill_inside`] marked.
-    /// `before` has the blocks before the edges.
+    /// Adds the levels of the blocks to the `edges` of [`for_each_group`] from `(row, col)`: the level
+    /// after the edge, or else the one before, from the state `before`. Removes the edges without a
+    /// level and those that [`fill_inside`] marked, then the `groups` that have no other.
     fn edge_levels(
         &self,
-        edges: &mut Edges,
+        groups: &mut [(u8, u64); 3],
+        edges: &mut [Edges; 4],
         (row, col): (usize, usize),
         plane: usize,
         pass: usize,
         before: &Self,
     ) {
         let (sx, sy) = self.sub(plane);
-        let (row, col) = (row | sy, col | sx);
-        let after = self.levels_from(self.mi(row, col), plane, pass);
-        let before = if pass == 1 {
-            before.levels_from(before.mi(row - (1 << sy), col), plane, pass)
+        let level = if plane == 0 { pass } else { plane + 1 };
+        // The four edges of a group are the bytes of a word.
+        let step = if pass == 0 {
+            self.mi_stride << sy
         } else {
-            let mut before = [0; UNITS];
-            before[1..].copy_from_slice(&after[..UNITS - 1]);
-            // Nothing is filtered on the sides of the picture.
-            if col > sx {
-                let left = self.lf_levels[self.mi(row, col - (1 << sx))];
-                before[0] = left[if plane == 0 { 0 } else { plane + 1 }];
-            }
-            before
+            1 << sx
         };
-        add_levels(edges, &after, &before, INSIDE >> pass);
-    }
-
-    /// The `lf_levels` for a pass on a plane of the `UNITS` units of the plane from `at`.
-    fn levels_from(&self, at: usize, plane: usize, pass: usize) -> Edges {
-        let shift = 8 * if plane == 0 { pass } else { plane + 1 };
-        let levels = &self.lf_levels[at..];
-        if self.sub(plane).0 == 0 {
-            every::<1, UNITS>(levels, shift)
-        } else {
-            every::<2, { 2 * UNITS }>(levels, shift)
+        for (_, bits) in groups {
+            for i in ones(*bits) {
+                let (row, col) = (row | sy, (col | sx) + (i << sx));
+                let at = self.mi(row, col);
+                let own: [u8; 4] = std::array::from_fn(|k| self.lf_levels[at + k * step][level]);
+                let own = u32::from_le_bytes(own);
+                let found: [u8; 4] = if pass == 0 {
+                    std::array::from_fn(|k| edges[k][i])
+                } else {
+                    *edges[0][i..].first_chunk().expect("4 edges")
+                };
+                let found = u32::from_le_bytes(found);
+                let not_zero = |v: u32| (((v & 0x7F7F_7F7F) + 0x7F7F_7F7F) | v) >> 7 & 0x0101_0101;
+                let mut levels = own & 0x3F3F_3F3F;
+                let mut missing = not_zero(found) & !not_zero(levels);
+                while missing != 0 {
+                    let shift = missing.trailing_zeros();
+                    let k = shift as usize / 8;
+                    // Nothing is filtered on the sides of the picture.
+                    let at = if pass == 0 {
+                        at + k * step - (1 << sx)
+                    } else {
+                        before.mi(row - (1 << sy), col) + k * step
+                    };
+                    let level = before.lf_levels[at][level] & MAX_LOOP_FILTER as u8;
+                    levels |= u32::from(level) << shift;
+                    missing &= missing - 1;
+                }
+                let inside = own >> (7 - pass) & 0x0101_0101;
+                let kept = (not_zero(found) & not_zero(levels) & !inside) * 255;
+                let kept_edges = ((found | levels << 2) & kept).to_le_bytes();
+                if pass == 0 {
+                    for (line, edge) in edges.iter_mut().zip(kept_edges) {
+                        line[i] = edge;
+                    }
+                } else {
+                    edges[0][i..][..4].copy_from_slice(&kept_edges);
+                }
+                if kept == 0 {
+                    *bits &= !(1 << i);
+                }
+            }
         }
     }
 
@@ -1418,17 +1450,18 @@ const UNITS: usize = 64;
 type Edges = [u8; UNITS];
 
 /// The chroma planes use the same transform sizes and skip flags. When
-/// both levels are uniform, find their edges once and apply the two sets
-/// of limits independently.
+/// both levels are uniform, or the `same_chroma` for each block, find their edges
+/// once and apply the two sets of limits independently.
 fn filter_planes(
     num_planes: usize,
     level: [u8; 4],
     levels: Option<[i32; 4]>,
+    same_chroma: bool,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
     let paired = num_planes == 3
         && level[2] != 0
         && level[3] != 0
-        && levels.is_some_and(|l| l[2] != 0 && l[3] != 0);
+        && levels.map_or(same_chroma, |l| l[2] != 0 && l[3] != 0);
     (0..num_planes).filter_map(move |p| match p {
         1 if paired => Some(1..3),
         2 if paired => None,
@@ -1460,34 +1493,31 @@ impl TransformEdges<'_> {
         }
         let at = ((row - self.first.0) >> sy) * self.stride + ((col - self.first.1) >> sx);
         let max = if self.plane == 0 { 2 } else { 1 };
-        // Full runs away from the left border already have both slices. Avoid
-        // copying and padding them before the fixed-width comparison.
-        if units == UNITS && (self.pass == 1 || x != 0) {
-            let after = self.sizes[at..].first_chunk().expect("full edge row");
-            if self.pass == 0 {
-                let before = self.sizes[at - 1..].first_chunk().expect("previous column");
-                return edges_between::<0>(after, before, x as u8, max, lvl);
-            }
-            let before = self.sizes[at - self.stride..]
-                .first_chunk()
-                .expect("previous row");
-            return edges_between::<4>(after, before, y as u8, max, lvl);
-        }
+        let step = if self.pass == 0 { 1 } else { self.stride };
+        let sizes = |at: Option<usize>| self.sizes.get(at?..)?.first_chunk::<UNITS>();
         let (mut after, mut before) = ([0; UNITS], [0; UNITS]);
-        after[..units].copy_from_slice(&self.sizes[at..][..units]);
-        let mut edges = if self.pass == 0 {
-            let skip = usize::from(x == 0);
-            before[skip..units].copy_from_slice(&self.sizes[at + skip - 1..][..units - skip]);
-            let mut edges = edges_between::<0>(&after, &before, x as u8, max, lvl);
-            if x == 0 {
-                edges[0] = 0;
+        // What follows the run is read too, then removed: copies are only for the ends of `sizes`.
+        let (after, before) = match (sizes(Some(at)), sizes(at.checked_sub(step))) {
+            (Some(after), Some(before)) => (after, before),
+            _ => {
+                let skip = usize::from(self.pass == 0 && x == 0);
+                after[..units].copy_from_slice(&self.sizes[at..][..units]);
+                before[skip..units]
+                    .copy_from_slice(&self.sizes[at + skip - step..][..units - skip]);
+                (&after, &before)
             }
-            edges
-        } else {
-            before[..units].copy_from_slice(&self.sizes[at - self.stride..][..units]);
-            edges_between::<4>(&after, &before, y as u8, max, lvl)
         };
-        edges[units..].fill(0);
+        let mut edges = if self.pass == 0 {
+            edges_between::<0>(after, before, x as u8, max, lvl)
+        } else {
+            edges_between::<4>(after, before, y as u8, max, lvl)
+        };
+        if self.pass == 0 && x == 0 {
+            edges[0] = 0;
+        }
+        if units < UNITS {
+            edges[units..].fill(0);
+        }
         edges
     }
 }
@@ -1522,6 +1552,17 @@ fn edges_between<const SHIFT: u8>(
 /// `lf_levels` is not needed. Intra frames only use the delta of `INTRA_FRAME`.
 pub(super) fn same_levels(fh: &FrameHeader) -> bool {
     fh.is_intra() && !fh.delta_lf_present && !fh.segmentation.enabled
+}
+
+/// Whether [`block_levels`] gives U and V the same level in every block.
+fn same_chroma_levels(fh: &FrameHeader) -> bool {
+    let (lf, seg) = (&fh.loop_filter, &fh.segmentation);
+    let feature = SEG_LVL_ALT_LF_Y_V + 2;
+    lf.level[2] == lf.level[3]
+        && !(fh.delta_lf_present && fh.delta_lf_multi)
+        && (!seg.enabled
+            || (seg.feature_enabled.iter()).all(|e| e[feature] == e[feature + 1])
+                && (seg.feature_data.iter()).all(|d| d[feature] == d[feature + 1]))
 }
 
 /// The adaptive filter strength selection process (§7.14.4, §7.14.5) for a block: `lvl` for the
@@ -1587,34 +1628,6 @@ pub(super) fn fill_inside(
     }
 }
 
-/// The bytes at `shift` of one in `STEP` of the first `LEN` levels, or 0 after the last one.
-#[inline(never)]
-fn every<const STEP: usize, const LEN: usize>(levels: &[[u8; 4]], shift: usize) -> Edges {
-    let mut padded = [[0; 4]; LEN];
-    let levels = levels.first_chunk::<LEN>().unwrap_or_else(|| {
-        padded[..levels.len()].copy_from_slice(levels);
-        &padded
-    });
-    std::array::from_fn(|i| (u32::from_le_bytes(levels[STEP * i]) >> shift) as u8)
-}
-
-/// Adds to `edges` the levels `after` them, or else `before`. Removes the edges without a level or
-/// `inside` a block.
-#[inline(never)]
-fn add_levels(edges: &mut Edges, after: &Edges, before: &Edges, inside: u8) {
-    for i in 0..UNITS {
-        let own = after[i] & MAX_LOOP_FILTER as u8;
-        let lvl = if own == 0 {
-            before[i] & MAX_LOOP_FILTER as u8
-        } else {
-            own
-        };
-        let kept =
-            mask::<u8>(lvl != 0) & mask::<u8>(edges[i] != 0) & mask::<u8>(after[i] & inside == 0);
-        edges[i] = (edges[i] | lvl << 2) & kept;
-    }
-}
-
 /// Whether an edge is inside a block of size `mi_size`, and not on its side.
 fn inside_block(
     mi_size: u8,
@@ -1637,7 +1650,7 @@ fn inside_block(
 /// row and column of their area, their size and the bits of the groups of that size, then the
 /// edges of the area. Vertical edges (pass 0) are grouped down: 4 rows of edges, and bit `i` for
 /// the column `col + (i << sx)`. Horizontal ones are grouped to the right: a row of edges, and bit
-/// `g` for its units `4 * g..4 * g + 4`. The order of the groups does not matter, as no edge reads
+/// `i`, a multiple of 4, for its units `i..i + 4`. The order of the groups does not matter, as no edge reads
 /// a sample that another one of the same pass changes.
 fn for_each_group(
     pass: usize,
@@ -1645,7 +1658,7 @@ fn for_each_group(
     cols: std::ops::Range<usize>,
     (sx, sy): (usize, usize),
     find: impl Fn(usize, usize, usize) -> Edges,
-    mut f: impl FnMut(usize, usize, &[(u8, u64); 3], &[Edges; 4]),
+    mut f: impl FnMut(usize, usize, &mut [(u8, u64); 3], &mut [Edges; 4]),
 ) {
     if pass == 1 {
         for row in rows.step_by(1 << sy) {
@@ -1653,15 +1666,19 @@ fn for_each_group(
                 let units = (cols.end - col).div_ceil(1 << sx).min(UNITS);
                 let mut edges = [[0; UNITS]; 4];
                 edges[0] = find(row, col, units);
-                if edges[0] == [0; UNITS] {
-                    continue;
-                }
-                let groups: &[[u8; 4]; UNITS / 4] =
-                    edges[0].as_chunks().0.try_into().expect("16 groups");
-                let largest = groups.map(|g| (g[0] & 3).max(g[1] & 3).max(g[2] & 3).max(g[3] & 3));
-                let groups = groups_by_size(&largest);
+                let [(_, small), (_, medium), (_, large)] = groups_by_size(&edges[0]);
+                let any = |bits: u64| {
+                    let pairs = bits | bits >> 1;
+                    (pairs | pairs >> 2) & 0x1111_1111_1111_1111
+                };
+                let (small, medium, large) = (any(small), any(medium), any(large));
+                let mut groups = [
+                    (1, small & !medium & !large),
+                    (2, medium & !large),
+                    (3, large),
+                ];
                 if groups.iter().any(|(_, bits)| *bits != 0) {
-                    f(row, col, &groups, &edges);
+                    f(row, col, &mut groups, &mut edges);
                 }
             }
         }
@@ -1676,9 +1693,9 @@ fn for_each_group(
             for (edges, row) in edges.iter_mut().zip(lines.clone()) {
                 *edges = find(row, col, units);
             }
-            let groups = groups_by_size(&largest_sizes(&edges));
+            let mut groups = groups_by_size(&largest_sizes(&edges));
             if groups.iter().any(|(_, bits)| *bits != 0) {
-                f(start, col, &groups, &edges);
+                f(start, col, &mut groups, &mut edges);
             }
         }
     }
@@ -1716,7 +1733,7 @@ fn groups_by_size<const N: usize>(sizes: &[u8; N]) -> [(u8, u64); 3] {
 
 /// Filters the groups of [`for_each_group`]: the vertical edges of the 16 lines from the row that
 /// starts at `row`, before the columns `x0 + 4 * i` for the bits `i` of a size, or the horizontal
-/// edges above that row, from the columns `x0 + 16 * g` for the bits `g`.
+/// edges above that row, from the columns `x0 + 4 * i` too.
 #[allow(clippy::too_many_arguments)]
 fn deblock_groups<S: Sample>(
     band: &mut Band<'_, S>,
@@ -1768,7 +1785,15 @@ fn group_lanes<'a, S: Sample>(
 ) -> (&'static [u8; LINES], &'a Limits<S>) {
     let limits = match limits {
         GroupLimits::Uniform(limits) => limits,
-        GroupLimits::PerEdge(table) => mixed.insert(Limits::mixed(edges, table)),
+        GroupLimits::PerEdge(table) => {
+            // Nearly always the same level; what has no edge is not filtered.
+            let level = edges[0].max(edges[1]).max(edges[2]).max(edges[3]) >> 2;
+            if edges.iter().all(|&e| e == 0 || e >> 2 == level) {
+                &table[usize::from(level)]
+            } else {
+                mixed.insert(Limits::mixed(edges, table))
+            }
+        }
     };
     (group_sizes(edges), limits)
 }
@@ -1778,6 +1803,14 @@ fn group_lanes<'a, S: Sample>(
 enum GroupLimits<'a, S> {
     Uniform(&'a Limits<S>),
     PerEdge(&'a [Limits<S>; 64]),
+}
+
+/// The limits of V where its edges are those of U.
+fn v_limits<'a, S>(levels: &Option<[i32; 4]>, limits: &'a [Limits<S>; 64]) -> GroupLimits<'a, S> {
+    match levels {
+        Some(levels) => GroupLimits::Uniform(&limits[levels[3] as usize]),
+        None => GroupLimits::PerEdge(limits),
+    }
 }
 
 /// The bits, edges, filter limits and bit depth shared by groups of one size.
@@ -2029,10 +2062,10 @@ fn horizontal_groups_rows<const H: usize, const L: usize, S: Sample>(
     let mut mixed = None;
     let changed = changed_by::<H>();
     while bits != 0 {
-        let g = bits.trailing_zeros() as usize;
+        let i = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let x = x0 + 16 * g;
-        let group = *edges[0][4 * g..].first_chunk().expect("4 edges");
+        let x = x0 + 4 * i;
+        let group = *edges[0][i..].first_chunk().expect("4 edges");
         let (sizes, limits) = group_lanes(group, limits, &mut mixed);
         let mut v = [[S::ZERO; LINES]; L];
         // Keep the width check outside the row loops so full groups use fixed-size
@@ -3680,12 +3713,13 @@ mod tests {
     fn shared_chroma_edges_require_two_active_uniform_levels() {
         let levels = Some([8, 8, 4, 12]);
         let active = [8, 8, 4, 12];
-        assert!(filter_planes(3, active, levels).eq([0..1, 1..3]));
-        assert!(filter_planes(3, active, None).eq([0..1, 1..2, 2..3]));
-        assert!(filter_planes(3, active, Some([8, 8, 0, 12])).eq([0..1, 1..2, 2..3]));
-        assert!(filter_planes(3, [8, 8, 0, 12], levels).eq([0..1, 2..3]));
-        assert!(filter_planes(3, [8, 8, 4, 0], levels).eq([0..1, 1..2]));
-        assert!(filter_planes(1, active, levels).eq(std::iter::once(0..1)));
+        assert!(filter_planes(3, active, levels, false).eq([0..1, 1..3]));
+        assert!(filter_planes(3, active, None, false).eq([0..1, 1..2, 2..3]));
+        assert!(filter_planes(3, active, None, true).eq([0..1, 1..3]));
+        assert!(filter_planes(3, active, Some([8, 8, 0, 12]), true).eq([0..1, 1..2, 2..3]));
+        assert!(filter_planes(3, [8, 8, 0, 12], levels, false).eq([0..1, 2..3]));
+        assert!(filter_planes(3, [8, 8, 4, 0], levels, false).eq([0..1, 1..2]));
+        assert!(filter_planes(1, active, levels, false).eq(std::iter::once(0..1)));
     }
 
     #[test]
@@ -3896,7 +3930,7 @@ mod tests {
                                 .collect()
                         } else {
                             (0..4)
-                                .map(|k| (row, col + (4 * bit + k) * dx, edges[0][4 * bit + k]))
+                                .map(|k| (row, col + (bit + k) * dx, edges[0][bit + k]))
                                 .collect()
                         };
                         assert_eq!(units.iter().map(|u| u.2 & 3).max(), Some(size));
