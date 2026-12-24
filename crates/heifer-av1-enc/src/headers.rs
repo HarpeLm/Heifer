@@ -292,6 +292,8 @@ pub(crate) fn skip_mode_frames(ref_order_hints: &[u8; 8], order_hint: u8) -> Opt
 pub(crate) struct FrameParams {
     pub(crate) is_inter_frame: bool,
     pub(crate) show_frame: bool,
+    /// `allow_screen_content_tools`, for intra frames only.
+    pub(crate) screen_content: bool,
     pub(crate) order_hint: u8,
     pub(crate) primary_ref_frame: u8,
     pub(crate) disable_frame_end_update_cdf: bool,
@@ -345,7 +347,10 @@ pub(crate) fn frame_obu(
         // For KEY_FRAME with show_frame == true, error_resilient_mode is implicitly true.
     }
     w.bit(false); // disable_cdf_update
-    w.bit(false); // allow_screen_content_tools
+    w.bit(params.screen_content); // allow_screen_content_tools
+    if params.screen_content {
+        w.bit(true); // force_integer_mv
+    }
     if !seq.still_picture {
         w.bit(false); // frame_size_override_flag
         w.f(7, u32::from(params.order_hint & 0x7F));
@@ -363,6 +368,9 @@ pub(crate) fn frame_obu(
         }
     }
     w.bit(false); // render_and_frame_size_different
+    if params.screen_content {
+        w.bit(false); // allow_intrabc
+    }
     if inter {
         w.bit(false); // allow_high_precision_mv = false (quarter-pel even MVs)
         w.bit(false); // is_filter_switchable = false
