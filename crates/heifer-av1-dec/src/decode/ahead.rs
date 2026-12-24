@@ -1002,3 +1002,34 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame has up to 4096 tiles: those that are over are not gone through for each task.
+    #[test]
+    fn only_tiles_to_read_are_looked_at() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/streams/tiles_many.obu");
+        let data = std::fs::read(path).unwrap();
+        let frames = crate::frames(&data, &[]).unwrap();
+        let mut progress = Progress::new(&frames[0]);
+        let count = progress.tiles.len();
+        assert!(count > 1);
+        for done in 0..count {
+            assert_eq!(
+                (progress.closed.len(), progress.open.len()),
+                (count - done, 0)
+            );
+            let tile = *progress.closed.last().unwrap();
+            let first = |&tile: &usize| first(&frames[0].header, &progress.tiles, tile);
+            assert_eq!(progress.closed.iter().map(first).max(), Some(first(&tile)));
+            for row in progress.tiles[tile].rows.clone() {
+                progress.start(Task::Read { tile, row });
+                assert_eq!(progress.open, [tile]);
+                progress.end(Task::Read { tile, row }, &Outcome::Read([0; 8]));
+            }
+        }
+        assert!(progress.closed.is_empty() && progress.open.is_empty());
+    }
+}
