@@ -595,30 +595,26 @@ fn widen<S: Sample, const W: usize>(
     }
 }
 
-/// The `w`×`h` samples at `src`, less `Lanes::CENTER`.
+/// The samples at `src`, less `Lanes::CENTER`: `W` per row, then the last `N` of the `w` that the
+/// filters read, over some of those again. Rows of a known length need no loop.
 #[inline(never)]
-fn center<S: Sample, const N: usize>(
+fn center<S: Sample, const W: usize, const N: usize>(
     src: &[S],
     stride: usize,
     w: usize,
     out: &mut [S::Centered],
     out_stride: usize,
 ) {
-    let copy = |out: &mut [S::Centered; N], row: &[S; N]| {
-        for (out, v) in out.iter_mut().zip(row) {
-            *out = v.centered();
-        }
-    };
     for (out, row) in out.chunks_exact_mut(out_stride).zip(src.chunks(stride)) {
         let (out, row) = (&mut out[..w], &row[..w]);
-        for (out, row) in out.as_chunks_mut().0.iter_mut().zip(row.as_chunks().0) {
-            copy(out, row);
+        let to: &mut [S::Centered; W] = out.first_chunk_mut().expect("W samples");
+        for (out, v) in to.iter_mut().zip(row) {
+            *out = v.centered();
         }
-        // Over some of those again.
-        copy(
-            out.last_chunk_mut().expect("N samples"),
-            row.last_chunk().expect("N samples"),
-        );
+        let to: &mut [S::Centered; N] = out.last_chunk_mut().expect("N samples");
+        for (out, v) in to.iter_mut().zip(&row[w - N..]) {
+            *out = v.centered();
+        }
     }
 }
 
@@ -848,7 +844,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
         } else {
             let to = W + 16;
             let buf = at_least(centered, to * out.len());
-            center::<S, N>(src, stride, W + long_h - 1, buf, to);
+            center::<S, W, N>(src, stride, W + long_h - 1, buf, to);
             (&*buf, to)
         };
         match long_h {
