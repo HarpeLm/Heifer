@@ -7,6 +7,9 @@
 //! probable mode list and the coefficient scan order), coding tree depths (for contexts),
 //! and luma QPs (prediction of the QP from neighbours).
 
+#[cfg(target_arch = "x86_64")]
+use multiversion::multiversion;
+
 use std::hint::select_unpredictable;
 
 use crate::Error;
@@ -1826,7 +1829,7 @@ impl Parser<'_, '_> {
         let n = 1usize << (2 * b.log2_size);
         self.explicit_rdpcm = None;
         let transform_skip =
-            cbf && self.residual_coding(b.log2_size, b.c_idx, b.intra_mode, b.inter)?;
+            cbf && residual_coding(self, b.log2_size, b.c_idx, b.intra_mode, b.inter)?;
         let coeffs = std::mem::take(&mut self.coeffs);
         let (cols, rows) = (self.coeff_bounds.1, self.coeff_bounds.2);
         sink.transform_block(&TransformBlock {
@@ -1886,6 +1889,7 @@ impl Parser<'_, '_> {
 
     /// `residual_coding()` (§7.3.8.11). Fills `self.coeffs[..size²]` and
     /// `self.explicit_rdpcm`, and returns `transform_skip_flag`.
+    #[inline(always)]
     fn residual_coding(
         &mut self,
         log2_size: u8,
@@ -2385,6 +2389,21 @@ fn chroma_qp_offset(list: &[(i8, i8)], flag: bool, idx: usize) -> (i8, i8) {
     } else {
         (0, 0)
     }
+}
+
+/// [`Parser::residual_coding`], with the shifts of BMI2 if the processor has them.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
+fn residual_coding(
+    parser: &mut Parser<'_, '_>,
+    log2_size: u8,
+    c_idx: u8,
+    intra_mode: u8,
+    inter: bool,
+) -> Result<bool, Error> {
+    parser.residual_coding(log2_size, c_idx, intra_mode, inter)
 }
 
 impl MotionSource for Parser<'_, '_> {
