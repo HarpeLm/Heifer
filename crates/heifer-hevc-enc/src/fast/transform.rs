@@ -73,6 +73,27 @@ fn combine<const H: usize>(values: &[i32], weights: &Half) -> [i32; H] {
     out
 }
 
+/// [`combine`] for the weights of even frequencies: those of the second half of the values are the
+/// same as in the first one, with the other sign for every other frequency.
+#[inline(always)]
+fn combine_even<const H: usize>(values: &[i32; H], weights: &Half) -> [i32; H] {
+    let mut out = [0; H];
+    for l in (0..H).step_by(LANES) {
+        let lanes = LANES.min(H - l);
+        let mut sum = [0; LANES];
+        for (x, w) in weights[..H / 2].iter().enumerate() {
+            let (a, b) = (values[x], values[H - 1 - x]);
+            let folded = [a + b, a - b, a + b, a - b];
+            let w: &[i32; LANES] = w[l..l + LANES].try_into().expect("four weights");
+            for k in 0..LANES {
+                sum[k] += w[k] * folded[k];
+            }
+        }
+        out[l..l + lanes].copy_from_slice(&sum[..lanes]);
+    }
+    out
+}
+
 /// Forward DCT of a residual; `H` is `N / 2`. Same results as `transform::forward_transform`.
 #[inline(always)]
 pub(crate) fn forward<const N: usize, const H: usize>(
@@ -89,18 +110,32 @@ pub(crate) fn forward<const N: usize, const H: usize>(
             folded[1][y][x] = r[y][x] - r[N - 1 - y][x];
         }
     }
+    // The rows of the even frequencies have the same symmetry again.
+    let quarter = H / 2;
+    let mut twice = [[[0; N]; H]; 2];
+    for y in 0..quarter {
+        for x in 0..N {
+            twice[0][y][x] = folded[0][y][x] + folded[0][H - 1 - y][x];
+            twice[1][y][x] = folded[0][y][x] - folded[0][H - 1 - y][x];
+        }
+    }
     let mut out = [[0; N]; N];
     for (k, out) in out.iter_mut().enumerate() {
         let mut row = [0; N];
-        let weights = &basis.by_frequency[k % 2][k / 2][..H];
-        weigh(&folded[k % 2], weights, &mut row, 1 << shift1 >> 1);
+        let weights = &basis.by_frequency[k % 2][k / 2];
+        if k % 2 == 0 {
+            let rows = &twice[k / 2 % 2][..quarter];
+            weigh(rows, &weights[..quarter], &mut row, 1 << shift1 >> 1);
+        } else {
+            weigh(&folded[1], &weights[..H], &mut row, 1 << shift1 >> 1);
+        }
         let mut half = [[0; H]; 2];
         for x in 0..H {
             let (a, b) = (row[x] >> shift1, row[N - 1 - x] >> shift1);
             half[0][x] = a + b;
             half[1][x] = a - b;
         }
-        let even: [i32; H] = combine(&half[0], &basis.by_position[0]);
+        let even: [i32; H] = combine_even(&half[0], &basis.by_position[0]);
         let odd: [i32; H] = combine(&half[1], &basis.by_position[1]);
         for ((out, e), o) in out.chunks_exact_mut(2).zip(even).zip(odd) {
             out[0] = (e + (1 << (shift2 - 1))) >> shift2;
