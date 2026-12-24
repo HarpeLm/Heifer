@@ -179,8 +179,8 @@ struct Shared<'a> {
 impl Decoder {
     /// Decodes `frames`, the next ones of the stream in order, and calls `done` after each with what
     /// [`decode_native`] would return: its picture, if it is shown. With several threads, up to 8
-    /// frames are decoded at once, which is faster and takes more memory: the more frames in a
-    /// call, the better. An error is one of those of the first frame that `done` was not called for, and
+    /// frames, or 16 small ones, are decoded at once, which is faster and takes more memory: the
+    /// more frames in a call, the better. An error is one of those of the first frame that `done` was not called for, and
     /// leaves the decoder as [`decode_native`] would.
     ///
     /// [`decode_native`]: Decoder::decode_native
