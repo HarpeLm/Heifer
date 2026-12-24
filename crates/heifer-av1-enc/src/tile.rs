@@ -26,6 +26,7 @@ use heifer_av1_dec::spec_tables::{
     TX_TYPE_INTER_INV_SET3, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH,
     TX_WIDTH_LOG2,
 };
+use heifer_av1_dec::symbol::adapt;
 use heifer_av1_dec::transform::{DCT_DCT, IDTX, inverse_2d_into};
 
 use crate::encoder::SpeedPreset;
@@ -36,6 +37,7 @@ use crate::inter::{
     NEAREST_NEARESTMV, NEAREST_NEWMV, NEARESTMV, NEARMV, NEW_NEARESTMV, NEW_NEARMV, NEW_NEWMV,
     NEWMV, NONE, REF_UNWRITTEN, RefBuffer,
 };
+use crate::palette::{Colors, Neighbours, Palette};
 use crate::symbol::SymbolEncoder;
 use crate::transform::{Forward, fwht4x4};
 
@@ -98,6 +100,8 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) reduced_tx_set: bool,
     pub(crate) edge_filter: bool,
     pub(crate) filter_intra: bool,
+    /// `allow_screen_content_tools`: blocks may have palettes.
+    pub(crate) screen_content: bool,
     pub(crate) speed: SpeedPreset,
     /// Every luma intra mode and angle deltas (the Thorough preset), on top of `speed`.
     pub(crate) thorough_intra: bool,
@@ -173,7 +177,9 @@ pub(crate) struct EmitState {
     pub(crate) segment_ids: Vec<u8>,
     pub(crate) tx_mode_select: bool,
     pub(crate) reduced_tx_set: bool,
+    pub(crate) bit_depth: u32,
     pub(crate) filter_intra: bool,
+    pub(crate) screen_content: bool,
     pub(crate) is_inter_frame: bool,
     pub(crate) reference_select: bool,
     pub(crate) skip_mode_frames: Option<[i8; 2]>,
@@ -224,7 +230,9 @@ impl EmitState {
             },
             tx_mode_select: f.tx_mode_select,
             reduced_tx_set: f.reduced_tx_set,
+            bit_depth: f.bit_depth,
             filter_intra: f.filter_intra,
+            screen_content: f.screen_content,
             is_inter_frame: f.is_inter_frame,
             reference_select: f.reference_select,
             skip_mode_frames: f.skip_mode_frames,
@@ -280,6 +288,8 @@ struct Block {
     cfl_alpha_v: i32,
     angle_delta_uv: i32,
     filter_intra_mode: Option<u8>,
+    /// For Y, then for U and V.
+    palettes: [Option<Arc<Palette>>; 2],
     tx_size: usize,
     tx_depth: usize,
     max_luma_w: usize,
@@ -321,6 +331,9 @@ pub(crate) struct BlockDecision {
     cfl_alpha_v: i32,
     angle_delta_uv: i32,
     filter_intra_mode: Option<u8>,
+    palettes: [Option<Arc<Palette>>; 2],
+    /// The context of `has_palette_y`.
+    palette_ctx: usize,
     tx_size: usize,
     tx_depth: usize,
     txbs: Vec<TxBlock>,
@@ -372,6 +385,7 @@ struct RegionSnapshot<S: Sample> {
     above_dc: [Vec<u8>; 3],
     left_level: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
+    palettes: Neighbours,
     block_decoded: [[[bool; 34]; 34]; 3],
 }
 
@@ -392,6 +406,7 @@ impl<S: Sample> Default for RegionSnapshot<S> {
             above_dc: Default::default(),
             left_level: Default::default(),
             left_dc: Default::default(),
+            palettes: Neighbours::default(),
             block_decoded: [[[false; 34]; 34]; 3],
         }
     }
@@ -433,6 +448,7 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     above_dc: [Vec<u8>; 3],
     left_level: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
+    palettes: Neighbours,
     /// `BlockDecoded`, offset by one so that index 0 is the spec's -1.
     block_decoded: [[[bool; 34]; 34]; 3],
     b: Block,
@@ -618,7 +634,7 @@ fn fast_log2_u32(v: u32) -> f64 {
 
 /// Approximate Shannon bit cost `-log2(p / 32768)` of `sym` under `cdf` (read-only).
 #[inline]
-fn sym_bits(cdf: &[u16], sym: usize) -> f64 {
+pub(crate) fn sym_bits(cdf: &[u16], sym: usize) -> f64 {
     let hi = u32::from(cdf[sym]);
     let lo = if sym == 0 { 0 } else { u32::from(cdf[sym - 1]) };
     let prob = hi.saturating_sub(lo).max(1);
@@ -816,6 +832,17 @@ fn neg_interleave(x: i32, r: i32, max: i32) -> i32 {
     }
 }
 
+/// Whether blocks of `size` can have a palette: 8 samples a side at least (or 4 by 16) and 64 at
+/// most.
+fn palette_size(size: usize) -> bool {
+    size >= BLOCK_8X8 && NUM_4X4_BLOCKS_WIDE[size].max(NUM_4X4_BLOCKS_HIGH[size]) <= 16
+}
+
+/// `bsizeCtx` of the palette syntax.
+fn palette_size_ctx(size: usize) -> usize {
+    usize::from(MI_WIDTH_LOG2[size] + MI_HEIGHT_LOG2[size]) - 2
+}
+
 fn is_smooth(mode: u8) -> bool {
     matches!(mode, SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED)
 }
@@ -878,6 +905,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             above_dc: std::array::from_fn(|_| vec![0; above]),
             left_level: std::array::from_fn(|_| vec![0; left]),
             left_dc: std::array::from_fn(|_| vec![0; left]),
+            palettes: if f.screen_content {
+                Neighbours::new(above, left)
+            } else {
+                Neighbours::default()
+            },
             block_decoded: [[[false; 34]; 34]; 3],
             b: Block::default(),
             scratch: Scratch::new(),
@@ -957,7 +989,22 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 if b.avail_l {
                     ctx += usize::from(f.skips[f.mi(b.row, b.col - 1)]);
                 }
-                heifer_av1_dec::symbol::adapt(&mut self.cdf.skip[ctx], usize::from(skip));
+                adapt(&mut self.cdf.skip[ctx], usize::from(skip));
+                if self.f.screen_content && !b.is_inter && palette_size(b.size) {
+                    let size_ctx = palette_size_ctx(b.size);
+                    let [y, uv] = &b.palettes;
+                    if b.y_mode == DC_PRED {
+                        let cdf = &mut self.cdf.palette_y_mode[size_ctx][b.palette_ctx];
+                        adapt(cdf, usize::from(y.is_some()));
+                    }
+                    if b.has_chroma && b.uv_mode == DC_PRED {
+                        let cdf = &mut self.cdf.palette_uv_mode[usize::from(y.is_some())];
+                        adapt(cdf, usize::from(uv.is_some()));
+                    }
+                    for palette in b.palettes.iter().flatten() {
+                        palette.adapt(&mut self.cdf, size_ctx);
+                    }
+                }
             }
             PartitionNode::Branch { children, .. } => {
                 for ch in children {
@@ -1167,6 +1214,16 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw]);
             }
         }
+        if self.f.screen_content {
+            let (c0, r0) = (c - self.col_start, r - self.row_start);
+            for plane in 0..2 {
+                let (above, left) = (&self.palettes.above[plane], &self.palettes.left[plane]);
+                snap.palettes.above[plane].clear();
+                snap.palettes.above[plane].extend_from_slice(&above[c0..c0 + bw4]);
+                snap.palettes.left[plane].clear();
+                snap.palettes.left[plane].extend_from_slice(&left[r0..r0 + bh4]);
+            }
+        }
         snap.block_decoded = self.block_decoded;
         snap
     }
@@ -1222,6 +1279,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 let start = self.f.lf_mi(plane, r0 + dy, c0);
                 self.f.lf_tx_sizes[plane][start..][..pw]
                     .copy_from_slice(&snap.lf_tx_sizes[plane][dy * pw..][..pw]);
+            }
+        }
+        if self.f.screen_content {
+            let (c0, r0) = (c - self.col_start, r - self.row_start);
+            for plane in 0..2 {
+                self.palettes.above[plane][c0..c0 + bw4]
+                    .copy_from_slice(&snap.palettes.above[plane]);
+                self.palettes.left[plane][r0..r0 + bh4].copy_from_slice(&snap.palettes.left[plane]);
             }
         }
         self.block_decoded = snap.block_decoded;
@@ -1795,6 +1860,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             cfl_alpha_v: 0,
             angle_delta_uv: 0,
             filter_intra_mode: None,
+            palettes: [None, None],
             tx_size: if lossless {
                 0
             } else {
@@ -2022,6 +2088,23 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
 
+        let mut y_candidates: Vec<_> = y_candidates
+            .into_iter()
+            .map(|(mode, ad, fi, _)| (mode, ad, fi, None))
+            .collect();
+        let palette_ctx = self.f.screen_content.then(|| {
+            let (row, col) = (r - self.row_start, c - self.col_start);
+            self.palettes.ctx(row, col, avail_u, avail_l)
+        });
+        let palette_flag = palette_ctx
+            .filter(|_| palette_size(size))
+            .map(|ctx| self.cdf.palette_y_mode[palette_size_ctx(size)][ctx]);
+        if palette_flag.is_some() {
+            if let Some((palette, bits)) = self.search_palette(false) {
+                y_candidates.push((DC_PRED, 0, None, Some((Arc::new(palette), bits))));
+            }
+        }
+
         // 2. Full RD evaluation of top luma (mode, tx_size, tx_type) candidates.
         let max_rect = usize::from(MAX_TX_SIZE_RECT[size]);
         let max_tx_depth = if lossless || !self.f.tx_mode_select || size == BLOCK_4X4 {
@@ -2043,12 +2126,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut best_y_mode = DC_PRED;
         let mut best_ad_y = 0;
         let mut best_fi = None;
+        let mut best_palette = None;
         let mut best_tx_size = if lossless { 0 } else { max_rect };
         let mut best_tx_depth = 0usize;
         let mut best_y_txbs: Vec<TxBlock> = Vec::new();
         let mut best_y_snap: Option<RegionSnapshot<S>> = None;
 
-        for (cand_idx, (y_mode, ad_y, fi_mode, _)) in y_candidates.into_iter().enumerate() {
+        for (cand_idx, (y_mode, ad_y, fi_mode, palette)) in y_candidates.into_iter().enumerate() {
             let mut cur_tx = if lossless { 0 } else { max_rect };
             for depth in 0..=max_tx_depth {
                 if depth > 0 {
@@ -2060,6 +2144,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 self.b.y_mode = y_mode;
                 self.b.angle_delta_y = ad_y;
                 self.b.filter_intra_mode = fi_mode;
+                self.b.palettes[0] = palette.as_ref().map(|(p, _)| Arc::clone(p));
                 self.b.tx_size = cur_tx;
                 self.b.tx_depth = depth;
                 let (txbs, coeff_bits) = self.analyse_luma();
@@ -2078,7 +2163,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         (ad_y + 3) as usize,
                     );
                 }
-                if self.f.filter_intra && y_mode == DC_PRED && bw.max(bh) <= 32 {
+                if let Some(cdf) = palette_flag.filter(|_| y_mode == DC_PRED) {
+                    header_bits += sym_bits(&cdf, usize::from(palette.is_some()));
+                }
+                if let Some((_, bits)) = &palette {
+                    header_bits += bits;
+                } else if self.f.filter_intra && y_mode == DC_PRED && bw.max(bh) <= 32 {
                     header_bits +=
                         sym_bits(&self.cdf.filter_intra[size], usize::from(fi_mode.is_some()));
                     if let Some(m) = fi_mode {
@@ -2103,6 +2193,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_y_mode = y_mode;
                     best_ad_y = ad_y;
                     best_fi = fi_mode;
+                    best_palette.clone_from(&self.b.palettes[0]);
                     best_tx_size = cur_tx;
                     best_tx_depth = depth;
                     best_y_txbs = txbs;
@@ -2130,6 +2221,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         self.b.y_mode = best_y_mode;
         self.b.angle_delta_y = best_ad_y;
         self.b.filter_intra_mode = best_fi;
+        self.b.palettes[0] = best_palette;
         self.b.tx_size = best_tx_size;
         self.b.tx_depth = best_tx_depth;
 
@@ -2137,6 +2229,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut all_txbs = best_y_txbs;
         let mut chroma_rd = 0.0;
         let mut best_uv_mode = DC_PRED;
+        let mut best_uv_palette = None;
         let mut best_cfl_u = 0i32;
         let mut best_cfl_v = 0i32;
         if has_chroma {
@@ -2249,6 +2342,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 (0, 0)
             };
 
+            let mut uv_candidates: Vec<_> = uv_candidates.into_iter().map(|m| (m, None)).collect();
+            if palette_flag.is_some() {
+                if let Some((palette, bits)) = self.search_palette(true) {
+                    uv_candidates.push((DC_PRED, Some((Arc::new(palette), bits))));
+                }
+            }
             let single_uv = uv_candidates.len() == 1;
             let after_y_snap = (!single_uv).then(|| self.snapshot_chroma(r, c, bw4, bh4));
             let mut best_uv_rd = f64::INFINITY;
@@ -2256,12 +2355,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let mut best_uv_snap: Option<RegionSnapshot<S>> = None;
             let n_uv = uv_candidates.len();
 
-            for (uv_idx, uv_mode) in uv_candidates.into_iter().enumerate() {
+            for (uv_idx, (uv_mode, palette)) in uv_candidates.into_iter().enumerate() {
                 if !single_uv && uv_idx > 0 {
                     self.restore_chroma(r, c, bw4, bh4, after_y_snap.as_ref().unwrap());
                 }
                 self.b.uv_mode = uv_mode;
                 self.b.angle_delta_uv = 0;
+                self.b.palettes[1] = palette.as_ref().map(|(p, _)| Arc::clone(p));
                 if uv_mode == UV_CFL_PRED {
                     self.b.cfl_alpha_u = cfl_alphas.0;
                     self.b.cfl_alpha_v = cfl_alphas.1;
@@ -2287,6 +2387,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     vis_ch,
                 );
                 let mut uv_bits = sym_bits(&uv_cdf, usize::from(uv_mode)) + uv_coeff_bits;
+                if palette_flag.is_some() && uv_mode == DC_PRED {
+                    let ctx = usize::from(self.b.palettes[0].is_some());
+                    let cdf = &self.cdf.palette_uv_mode[ctx];
+                    uv_bits += sym_bits(cdf, usize::from(palette.is_some()));
+                }
+                uv_bits += palette.as_ref().map_or(0.0, |(_, bits)| *bits);
                 if uv_mode == UV_CFL_PRED {
                     uv_bits += self.cfl_alpha_bits(self.b.cfl_alpha_u, self.b.cfl_alpha_v);
                 }
@@ -2297,6 +2403,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 if rd < best_uv_rd {
                     best_uv_rd = rd;
                     best_uv_mode = uv_mode;
+                    best_uv_palette.clone_from(&self.b.palettes[1]);
                     best_cfl_u = self.b.cfl_alpha_u;
                     best_cfl_v = self.b.cfl_alpha_v;
                     best_uv_txbs = uv_txbs;
@@ -2322,6 +2429,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             chroma_rd = best_uv_rd;
         }
         self.b.uv_mode = best_uv_mode;
+        self.b.palettes[1] = best_uv_palette;
         self.b.cfl_alpha_u = best_cfl_u;
         self.b.cfl_alpha_v = best_cfl_v;
 
@@ -2361,6 +2469,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             cfl_alpha_v: best_cfl_v,
             angle_delta_uv: 0,
             filter_intra_mode: best_fi,
+            palettes: self.b.palettes.clone(),
+            palette_ctx: palette_ctx.unwrap_or(0),
             tx_size: best_tx_size,
             tx_depth: best_tx_depth,
             txbs: ordered_txbs,
@@ -2401,7 +2511,35 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         ordered_txbs
     }
 
+    /// A palette to try for the current block, for U and V or for Y, with its bits.
+    fn search_palette(&self, chroma: bool) -> Option<(Palette, f64)> {
+        let b = &self.b;
+        let plane = usize::from(chroma);
+        let (sx, sy) = self.f.sub(plane);
+        let at = ((b.col >> sx) * 4, (b.row >> sy) * 4);
+        let size = ((b.bw4 * 4 >> sx).max(4), (b.bh4 * 4 >> sy).max(4));
+        let coded = (
+            size.0.min((self.f.mi_cols * 4 >> sx) - at.0),
+            size.1.min((self.f.mi_rows * 4 >> sy) - at.1),
+        );
+        let planes = if chroma { 1..3 } else { 0..1 };
+        let colors = Colors::new(&self.f.source[planes], at, size, coded)?;
+        let (row, col) = (b.row - self.row_start, b.col - self.col_start);
+        let cache = self.palettes.cache(plane, row, col, b.avail_u, b.avail_l);
+        let size_ctx = palette_size_ctx(b.size);
+        // The estimate misses a part of what the indices cost. On 30 pictures, factors of 1.0, 1.15
+        // and 1.5 gave larger files on average at equal SSIM.
+        colors.best_palette(self.lambda, |p| {
+            1.3 * p.bits(&self.cdf, size_ctx, &cache, self.f.bit_depth)
+        })
+    }
+
     fn finalize_block_state(&mut self, dec: &BlockDecision) {
+        if self.f.screen_content {
+            let at = (dec.row - self.row_start, dec.col - self.col_start);
+            let palettes = dec.palettes.each_ref().map(Option::as_deref);
+            self.palettes.fill(at, (dec.bw4, dec.bh4), palettes);
+        }
         if dec.skip {
             self.reset_block_context();
         } else {
@@ -2733,6 +2871,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         cfl_alpha_v: 0,
                         angle_delta_uv: 0,
                         filter_intra_mode: None,
+                        palettes: [None, None],
+                        palette_ctx: 0,
                         tx_size: chosen_tx_size,
                         tx_depth: chosen_tx_depth,
                         txbs: Vec::new(),
@@ -2875,6 +3015,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 cfl_alpha_v: 0,
                 angle_delta_uv: 0,
                 filter_intra_mode: None,
+                palettes: [None, None],
+                palette_ctx: 0,
                 tx_size: final_tx_size,
                 tx_depth: final_tx_depth,
                 txbs: ordered_txbs,
@@ -3000,6 +3142,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 cfl_alpha_v: 0,
                 angle_delta_uv: 0,
                 filter_intra_mode: None,
+                palettes: [None, None],
+                palette_ctx: 0,
                 tx_size,
                 tx_depth: 0,
                 txbs: Vec::new(),
@@ -3574,6 +3718,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     }
                 } else {
                     match (set, self.f.speed, best_t.eob <= 2) {
+                        (_, SpeedPreset::Medium, _) if self.f.screen_content => &[1, 2, 3, IDTX],
                         (1, SpeedPreset::Slow, _) => &TX_TYPE_INTRA_INV_SET1[1..],
                         (1, SpeedPreset::Medium, true) => &[],
                         (1, SpeedPreset::Medium, false) => {
@@ -4077,6 +4222,16 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         max_y: usize,
     ) {
         let b = &self.b;
+        if let Some(palette) = &b.palettes[usize::from(plane > 0)] {
+            palette.predict(
+                &mut self.f.planes[plane],
+                plane == 2,
+                (start_x - 4 * x, start_y - 4 * y),
+                (4 * x, 4 * y),
+                (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx])),
+            );
+            return;
+        }
         let is_cfl = plane > 0 && b.uv_mode == UV_CFL_PRED;
         let mode = match plane {
             0 => b.y_mode,
@@ -4676,6 +4831,7 @@ pub(crate) struct TileEmitter<'a> {
     above_dc: [Vec<u8>; 3],
     left_level: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
+    palettes: Neighbours,
     b: Block,
     enable_cdef: bool,
     cdef_bits: u8,
@@ -4718,6 +4874,11 @@ pub(crate) fn emit_tile(
         above_dc: std::array::from_fn(|_| vec![0; above]),
         left_level: std::array::from_fn(|_| vec![0; left]),
         left_dc: std::array::from_fn(|_| vec![0; left]),
+        palettes: if f.screen_content {
+            Neighbours::new(above, left)
+        } else {
+            Neighbours::default()
+        },
         b: Block::default(),
         enable_cdef,
         cdef_bits,
@@ -5233,8 +5394,17 @@ impl TileEmitter<'_> {
                 }
             }
 
-            // 5. filter_intra_mode_info()
-            if self.f.filter_intra && b.y_mode == DC_PRED && bw.max(bh) <= 32 {
+            // 5. palette_mode_info()
+            if self.f.screen_content && palette_size(size) {
+                self.write_palette_info(b);
+            }
+
+            // 6. filter_intra_mode_info()
+            if self.f.filter_intra
+                && b.y_mode == DC_PRED
+                && b.palettes[0].is_none()
+                && bw.max(bh) <= 32
+            {
                 self.enc.symbol(
                     &mut self.cdf.filter_intra[size],
                     usize::from(b.filter_intra_mode.is_some()),
@@ -5246,7 +5416,12 @@ impl TileEmitter<'_> {
             }
         }
 
-        // 6. read_block_tx_size()
+        // 7. palette_tokens()
+        for palette in b.palettes.iter().flatten() {
+            palette.write_indices(&mut self.enc, &mut self.cdf);
+        }
+
+        // 8. read_block_tx_size()
         if self.f.base_q_idx > 0 && size > BLOCK_4X4 && self.f.tx_mode_select {
             if b.is_inter {
                 if !skip {
@@ -5296,7 +5471,12 @@ impl TileEmitter<'_> {
             }
         }
 
-        // 7. Update neighbor state before residual coding (exact decoder order).
+        // 9. Update neighbor state before residual coding (exact decoder order).
+        if self.f.screen_content {
+            let at = (r - self.row_start, c - self.col_start);
+            let palettes = b.palettes.each_ref().map(Option::as_deref);
+            self.palettes.fill(at, (bw4, bh4), palettes);
+        }
         for row in r..r + bh4 {
             let i = self.f.mi(row, c);
             self.f.y_modes[i..i + bw4].fill(b.y_mode);
@@ -5326,7 +5506,7 @@ impl TileEmitter<'_> {
             self.f.mi_sizes[i..i + bw4].fill(size as u8);
         }
 
-        // 8. coeffs
+        // 10. coeffs
         if skip {
             for plane in 0..1 + 2 * usize::from(b.has_chroma) {
                 let (sx, sy) = self.f.sub(plane);
@@ -5347,6 +5527,31 @@ impl TileEmitter<'_> {
             for t in &b.txbs {
                 self.write_coeffs(t);
             }
+        }
+    }
+
+    /// `palette_mode_info()`.
+    fn write_palette_info(&mut self, b: &BlockDecision) {
+        let size_ctx = palette_size_ctx(b.size);
+        let (row, col) = (b.row - self.row_start, b.col - self.col_start);
+        let [y, uv] = &b.palettes;
+        let bd = self.f.bit_depth;
+        if b.y_mode == DC_PRED {
+            let ctx = self.palettes.ctx(row, col, b.avail_u, b.avail_l);
+            let cdf = &mut self.cdf.palette_y_mode[size_ctx][ctx];
+            self.enc.symbol(cdf, usize::from(y.is_some()));
+        }
+        if let Some(y) = y {
+            let cache = self.palettes.cache(0, row, col, b.avail_u, b.avail_l);
+            y.write_colors(&mut self.enc, &mut self.cdf, size_ctx, &cache, bd);
+        }
+        if b.has_chroma && b.uv_mode == DC_PRED {
+            let cdf = &mut self.cdf.palette_uv_mode[usize::from(y.is_some())];
+            self.enc.symbol(cdf, usize::from(uv.is_some()));
+        }
+        if let Some(uv) = uv {
+            let cache = self.palettes.cache(1, row, col, b.avail_u, b.avail_l);
+            uv.write_colors(&mut self.enc, &mut self.cdf, size_ctx, &cache, bd);
         }
     }
 
