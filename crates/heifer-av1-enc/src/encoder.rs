@@ -1487,7 +1487,7 @@ fn encode_internal_typed<S: Sample>(
         lf_tx_sizes: std::array::from_fn(|_| vec![0; mi_len]),
     };
     let analyzed: Vec<AnalyzedTile> = if tile_bounds.len() <= 1 || threads <= 1 {
-        let mut fwd = Forward::new(u32::from(bit_depth));
+        let mut fwd = Forward::new();
         tile_bounds
             .iter()
             .map(|&(r0, r1, c0, c1)| {
@@ -1572,7 +1572,7 @@ fn encode_internal_typed<S: Sample>(
                 tx_types: vec![0; t_len],
                 lf_tx_sizes: std::array::from_fn(|_| vec![0; t_len]),
             };
-            let mut fwd = Forward::new(u32::from(bit_depth));
+            let mut fwd = Forward::new();
             let analyzed =
                 TileEncoder::new(&mut tile_f, &mut fwd, (r0, r1), (c0, c1), init_cdf).analyze();
             *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((tile_f, analyzed));
