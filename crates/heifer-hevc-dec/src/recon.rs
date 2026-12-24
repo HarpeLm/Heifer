@@ -776,83 +776,75 @@ fn idct_1d<const N: usize>(src: &[i32; N], terms: usize) -> [i32; N] {
     out
 }
 
-/// One 4-lane vector across four adjacent columns or rows of a transform pass.
-type V4 = [i32; 4];
+/// `L` adjacent columns or rows of a transform pass, each in a lane.
+type V<const L: usize> = [i32; L];
 
 #[inline(always)]
-fn vadd(a: V4, b: V4) -> V4 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+fn vadd<const L: usize>(mut a: V<L>, b: V<L>) -> V<L> {
+    for k in 0..L {
+        a[k] += b[k];
+    }
+    a
 }
 
 #[inline(always)]
-fn vsub(a: V4, b: V4) -> V4 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+fn vsub<const L: usize>(mut a: V<L>, b: V<L>) -> V<L> {
+    for k in 0..L {
+        a[k] -= b[k];
+    }
+    a
 }
 
 #[inline(always)]
-fn vmul(a: V4, k: i32) -> V4 {
-    [a[0] * k, a[1] * k, a[2] * k, a[3] * k]
+fn vmul<const L: usize>(mut a: V<L>, m: i32) -> V<L> {
+    for v in &mut a {
+        *v *= m;
+    }
+    a
 }
 
 #[inline(always)]
-fn vmla(acc: V4, a: V4, k: i32) -> V4 {
-    [
-        acc[0] + a[0] * k,
-        acc[1] + a[1] * k,
-        acc[2] + a[2] * k,
-        acc[3] + a[3] * k,
-    ]
+fn vmla<const L: usize>(mut acc: V<L>, a: V<L>, m: i32) -> V<L> {
+    for k in 0..L {
+        acc[k] += a[k] * m;
+    }
+    acc
 }
 
 #[inline(always)]
-fn vclip16(a: V4) -> V4 {
-    [
-        ((a[0] + 64) >> 7).clamp(-32768, 32767),
-        ((a[1] + 64) >> 7).clamp(-32768, 32767),
-        ((a[2] + 64) >> 7).clamp(-32768, 32767),
-        ((a[3] + 64) >> 7).clamp(-32768, 32767),
-    ]
+fn vclip16<const L: usize>(mut a: V<L>) -> V<L> {
+    for v in &mut a {
+        *v = ((*v + 64) >> 7).clamp(-32768, 32767);
+    }
+    a
 }
 
 #[inline(always)]
-fn vshift(a: V4, rnd: i32, shift: i32) -> V4 {
-    [
-        (a[0] + rnd) >> shift,
-        (a[1] + rnd) >> shift,
-        (a[2] + rnd) >> shift,
-        (a[3] + rnd) >> shift,
-    ]
+fn vshift<const L: usize>(mut a: V<L>, rnd: i32, shift: i32) -> V<L> {
+    for v in &mut a {
+        *v = (*v + rnd) >> shift;
+    }
+    a
 }
 
 #[inline(always)]
-fn transpose4x4(r: [V4; 4]) -> [V4; 4] {
-    [
-        [r[0][0], r[1][0], r[2][0], r[3][0]],
-        [r[0][1], r[1][1], r[2][1], r[3][1]],
-        [r[0][2], r[1][2], r[2][2], r[3][2]],
-        [r[0][3], r[1][3], r[2][3], r[3][3]],
-    ]
-}
-
-#[inline(always)]
-fn butterfly_x4<const N: usize, const H: usize>(
+fn butterfly_lanes<const N: usize, const H: usize, const L: usize>(
     odd: &[[i32; H]; H],
-    even: [V4; H],
-    src: &[V4],
+    even: [V<L>; H],
+    src: &[V<L>],
     terms: usize,
-) -> [V4; N] {
+) -> [V<L>; N] {
     let odd_terms = terms.min(N) / 2;
+    let mut out = [[0i32; L]; N];
     if odd_terms == 0 {
-        let mut out = [[0i32; 4]; N];
         for j in 0..H {
             out[j] = even[j];
             out[N - 1 - j] = even[j];
         }
         return out;
     }
-    let mut out = [[0i32; 4]; N];
     for j in 0..H {
-        let mut acc = [0i32; 4];
+        let mut acc = [0i32; L];
         for i in 0..odd_terms {
             acc = vmla(acc, src[2 * i + 1], odd[i][j]);
         }
@@ -863,14 +855,14 @@ fn butterfly_x4<const N: usize, const H: usize>(
 }
 
 #[inline(always)]
-fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
+fn idct4_lanes<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 4] {
     if terms == 0 {
-        return [[0i32; 4]; 4];
+        return [[0i32; L]; 4];
     }
     if terms == 1 {
         return [vmul(src[0], 64); 4];
     }
-    let z = [0i32; 4];
+    let z = [0i32; L];
     let s0 = src[0];
     let s1 = src[1];
     let s2 = if terms > 2 { src[2] } else { z };
@@ -882,97 +874,127 @@ fn idct4_x4(src: &[V4], terms: usize) -> [V4; 4] {
 }
 
 #[inline(always)]
-fn idct8_x4(src: &[V4], terms: usize) -> [V4; 8] {
+fn idct8_lanes<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 8] {
     if terms == 0 {
-        return [[0i32; 4]; 8];
+        return [[0i32; L]; 8];
     }
     if terms == 1 {
         return [vmul(src[0], 64); 8];
     }
     let t = terms.min(8).div_ceil(2);
     let e = [src[0], src[2], src[4], src[6]];
-    butterfly_x4(&ODD8, idct4_x4(&e, t), src, terms)
+    butterfly_lanes(&ODD8, idct4_lanes(&e, t), src, terms)
 }
 
 #[inline(always)]
-fn idct16_x4(src: &[V4], terms: usize) -> [V4; 16] {
+fn idct16_lanes<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 16] {
     if terms == 0 {
-        return [[0i32; 4]; 16];
+        return [[0i32; L]; 16];
     }
     if terms == 1 {
         return [vmul(src[0], 64); 16];
     }
     let t = terms.min(16).div_ceil(2);
-    let mut e = [[0i32; 4]; 8];
+    let mut e = [[0i32; L]; 8];
     for i in 0..t {
         e[i] = src[2 * i];
     }
-    butterfly_x4(&ODD16, idct8_x4(&e, t), src, terms)
+    butterfly_lanes(&ODD16, idct8_lanes(&e, t), src, terms)
 }
 
 #[inline(always)]
-fn idct32_x4(src: &[V4], terms: usize) -> [V4; 32] {
+fn idct32_lanes<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 32] {
     if terms == 0 {
-        return [[0i32; 4]; 32];
+        return [[0i32; L]; 32];
     }
     if terms == 1 {
         return [vmul(src[0], 64); 32];
     }
     let t = terms.min(32).div_ceil(2);
-    let mut e = [[0i32; 4]; 16];
+    let mut e = [[0i32; L]; 16];
     for i in 0..t {
         e[i] = src[2 * i];
     }
-    butterfly_x4(&ODD32, idct16_x4(&e, t), src, terms)
+    butterfly_lanes(&ODD32, idct16_lanes(&e, t), src, terms)
 }
 
-trait Idct4Col<const N: usize> {
-    fn idct_x4(src: &[V4], terms: usize) -> [V4; N];
+/// The inverse DCT of each size.
+trait Idct<const N: usize> {
+    fn idct<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; N];
 }
 
-struct IdctDispatch;
+/// Swaps the rows and columns of a square of lanes.
+trait Transpose<const L: usize> {
+    fn transpose(m: [V<L>; L]) -> [V<L>; L];
+}
 
-impl Idct4Col<8> for IdctDispatch {
+struct Kernels;
+
+impl Idct<8> for Kernels {
     #[inline(always)]
-    fn idct_x4(src: &[V4], terms: usize) -> [V4; 8] {
-        idct8_x4(src, terms)
+    fn idct<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 8] {
+        idct8_lanes(src, terms)
     }
 }
 
-impl Idct4Col<16> for IdctDispatch {
+impl Idct<16> for Kernels {
     #[inline(always)]
-    fn idct_x4(src: &[V4], terms: usize) -> [V4; 16] {
-        idct16_x4(src, terms)
+    fn idct<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 16] {
+        idct16_lanes(src, terms)
     }
 }
 
-impl Idct4Col<32> for IdctDispatch {
+impl Idct<32> for Kernels {
     #[inline(always)]
-    fn idct_x4(src: &[V4], terms: usize) -> [V4; 32] {
-        idct32_x4(src, terms)
+    fn idct<const L: usize>(src: &[V<L>], terms: usize) -> [V<L>; 32] {
+        idct32_lanes(src, terms)
+    }
+}
+
+impl Transpose<4> for Kernels {
+    #[inline(always)]
+    fn transpose(r: [V<4>; 4]) -> [V<4>; 4] {
+        [0, 1, 2, 3].map(|k| [r[0][k], r[1][k], r[2][k], r[3][k]])
+    }
+}
+
+impl Transpose<8> for Kernels {
+    /// Each step is one AVX2 instruction per row: it leaves both halves of a register apart until
+    /// the last.
+    #[inline(always)]
+    fn transpose(r: [V<8>; 8]) -> [V<8>; 8] {
+        let low = |a: V<8>, b: V<8>| [a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]];
+        let high = |a: V<8>, b: V<8>| [a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]];
+        let round = |r: [V<8>; 8]| {
+            [
+                low(r[0], r[2]),
+                high(r[0], r[2]),
+                low(r[1], r[3]),
+                high(r[1], r[3]),
+                low(r[4], r[6]),
+                high(r[4], r[6]),
+                low(r[5], r[7]),
+                high(r[5], r[7]),
+            ]
+        };
+        let r = round(round(r));
+        let first = |a: V<8>, b: V<8>| [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        let last = |a: V<8>, b: V<8>| [a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]];
+        [
+            first(r[0], r[4]),
+            first(r[1], r[5]),
+            first(r[2], r[6]),
+            first(r[3], r[7]),
+            last(r[0], r[4]),
+            last(r[1], r[5]),
+            last(r[2], r[6]),
+            last(r[3], r[7]),
+        ]
     }
 }
 
 #[inline(always)]
-fn load_col_tile<const N: usize>(b: &[i32], x: usize, rows: usize, cols: usize, out: &mut [V4; N]) {
-    let rem = cols - x;
-    if rem >= 4 {
-        for j in 0..rows {
-            let row = &b[j * N + x..j * N + x + 4];
-            out[j] = [row[0], row[1], row[2], row[3]];
-        }
-    } else {
-        for j in 0..rows {
-            let row = &b[j * N + x..j * N + x + rem];
-            let mut v = [0i32; 4];
-            v[..rem].copy_from_slice(row);
-            out[j] = v;
-        }
-    }
-}
-
-#[inline(always)]
-fn inverse_2d_dct_x4<const N: usize>(
+fn inverse_2d_dct<const N: usize, const L: usize>(
     b: &[i32],
     g: &mut [i32],
     rows: usize,
@@ -980,46 +1002,40 @@ fn inverse_2d_dct_x4<const N: usize>(
     bd_shift: i32,
     out: &mut [i32],
 ) where
-    IdctDispatch: Idct4Col<N>,
+    Kernels: Idct<N> + Transpose<L>,
 {
     let rnd = 1 << (bd_shift - 1);
-    // Column pass: 4 columns at a time, storing transposed 4×4 blocks so row strips are contiguous.
-    let mut col_vecs = [[0i32; 4]; N];
-    for x in (0..cols).step_by(4) {
-        load_col_tile::<N>(b, x, rows, cols, &mut col_vecs);
-        let e = IdctDispatch::idct_x4(&col_vecs, rows);
-        for y0 in (0..N).step_by(4) {
-            let tile = transpose4x4([
-                vclip16(e[y0]),
-                vclip16(e[y0 + 1]),
-                vclip16(e[y0 + 2]),
-                vclip16(e[y0 + 3]),
-            ]);
-            let take_cols = (cols - x).min(4);
-            for (r, tv) in tile.iter().take(take_cols).enumerate() {
-                g[(x + r) * N + y0..(x + r) * N + y0 + 4].copy_from_slice(tv);
+    // Column pass: `L` columns at a time, storing transposed blocks so row strips are contiguous.
+    let mut lanes = [[0i32; L]; N];
+    for x in (0..cols).step_by(L) {
+        // What is past `cols` is not zero in the buffer.
+        let mut used = [0i32; L];
+        used[..(cols - x).min(L)].fill(-1);
+        for (v, row) in lanes.iter_mut().zip(b.chunks_exact(N)).take(rows) {
+            let row = &row[x..x + L];
+            for k in 0..L {
+                v[k] = row[k] & used[k];
+            }
+        }
+        let e = Kernels::idct(&lanes, rows);
+        for (y0, tile) in e.as_chunks::<L>().0.iter().enumerate() {
+            let tile = Kernels::transpose(tile.map(vclip16));
+            for (row, v) in g[x * N..].chunks_exact_mut(N).zip(&tile) {
+                row[y0 * L..][..L].copy_from_slice(v);
             }
         }
     }
-    // Row pass: 4 rows at a time, writing transposed 4×4 blocks to `out`.
-    let mut row_vecs = [[0i32; 4]; N];
-    for y0 in (0..N).step_by(4) {
-        for k in 0..cols {
-            let s = &g[k * N + y0..k * N + y0 + 4];
-            row_vecs[k] = [s[0], s[1], s[2], s[3]];
+    // Row pass: `L` rows at a time, writing transposed blocks to `out`.
+    for (y0, strip) in out.chunks_exact_mut(N * L).enumerate() {
+        for (v, row) in lanes.iter_mut().zip(g.chunks_exact(N)).take(cols) {
+            v.copy_from_slice(&row[y0 * L..][..L]);
         }
-        let r = IdctDispatch::idct_x4(&row_vecs, cols);
-        for x0 in (0..N).step_by(4) {
-            let tile = transpose4x4([
-                vshift(r[x0], rnd, bd_shift),
-                vshift(r[x0 + 1], rnd, bd_shift),
-                vshift(r[x0 + 2], rnd, bd_shift),
-                vshift(r[x0 + 3], rnd, bd_shift),
-            ]);
-            out[y0 * N + x0..y0 * N + x0 + 4].copy_from_slice(&tile[0]);
-            out[(y0 + 1) * N + x0..(y0 + 1) * N + x0 + 4].copy_from_slice(&tile[1]);
-            out[(y0 + 2) * N + x0..(y0 + 2) * N + x0 + 4].copy_from_slice(&tile[2]);
-            out[(y0 + 3) * N + x0..(y0 + 3) * N + x0 + 4].copy_from_slice(&tile[3]);
+        let r = Kernels::idct(&lanes, cols);
+        for (x0, tile) in r.as_chunks::<L>().0.iter().enumerate() {
+            let tile = Kernels::transpose(tile.map(|v| vshift(v, rnd, bd_shift)));
+            for (row, v) in strip.chunks_exact_mut(N).zip(&tile) {
+                row[x0 * L..][..L].copy_from_slice(v);
+            }
         }
     }
 }
@@ -1202,7 +1218,7 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
 /// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
-/// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
+/// kernels and dense `N >= 8` blocks (`cols >= 3`) to vectorized kernels.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
@@ -1271,10 +1287,18 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         inverse_2d_scalar::<N, FLAT_ROW>(b, g, rows, cols, bd_shift, out);
         return;
     }
+    // As many lanes as a register holds.
+    #[cfg(target_arch = "x86_64")]
+    let eight = multiversion::target::target_cfg_f!(target_feature = "avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let eight = false;
     match N {
-        8 => inverse_2d_dct_x4::<8>(b, g, rows, cols, bd_shift, out),
-        16 => inverse_2d_dct_x4::<16>(b, g, rows, cols, bd_shift, out),
-        _ => inverse_2d_dct_x4::<32>(b, g, rows, cols, bd_shift, out),
+        8 if eight => inverse_2d_dct::<8, 8>(b, g, rows, cols, bd_shift, out),
+        16 if eight => inverse_2d_dct::<16, 8>(b, g, rows, cols, bd_shift, out),
+        32 if eight => inverse_2d_dct::<32, 8>(b, g, rows, cols, bd_shift, out),
+        8 => inverse_2d_dct::<8, 4>(b, g, rows, cols, bd_shift, out),
+        16 => inverse_2d_dct::<16, 4>(b, g, rows, cols, bd_shift, out),
+        _ => inverse_2d_dct::<32, 4>(b, g, rows, cols, bd_shift, out),
     }
 }
 
@@ -1336,6 +1360,48 @@ fn scaling_factors(list: &ScalingList, out: &mut Vec<u8>) {
 fn factors_start(n: usize, matrix_id: usize) -> usize {
     // 6 matrices of each smaller size come first: 16 + 64 + … = (n² - 16) / 3.
     2 * (n * n - 16) + matrix_id * n * n
+}
+
+/// Each sample of `out` but the ends from three neighbours of `refs` (§8.4.4.2.3).
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
+fn smooth(refs: &[i32], out: &mut [i32]) {
+    let end = out.len() - 1;
+    for (o, w) in out[1..end].iter_mut().zip(refs.windows(3)) {
+        *o = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
+    }
+}
+
+/// Planar prediction (§8.4.4.2.4) of an `n`×`n` block.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
+fn predict_planar(n: usize, refs: &[i32], pred: &mut [i32]) {
+    match n {
+        4 => predict_planar_of::<4>(refs, pred),
+        8 => predict_planar_of::<8>(refs, pred),
+        16 => predict_planar_of::<16>(refs, pred),
+        _ => predict_planar_of::<32>(refs, pred),
+    }
+}
+
+/// [`predict_planar`] for one size, which the compiler vectorizes.
+#[inline(always)]
+fn predict_planar_of<const N: usize>(refs: &[i32], pred: &mut [i32]) {
+    let n = N as i32;
+    let (left, top) = refs.split_at(2 * N);
+    let (bottom_left, top_right) = (left[N - 1], top[N + 1]);
+    let (left, top) = (left[N..].iter().rev(), &top[1..=N]);
+    for ((y, row), &l) in (0..).zip(pred.as_chunks_mut::<N>().0).zip(left) {
+        let base = (n - 1) * l + top_right + (y + 1) * bottom_left + n;
+        let (step, below) = (top_right - l, n - 1 - y);
+        for x in 0..N {
+            row[x] = (base + x as i32 * step + below * top[x]) >> (N.ilog2() + 1);
+        }
+    }
 }
 
 /// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
@@ -2368,9 +2434,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 f[(65 + x) as usize] = ((63 - x) * corner + (x + 1) * t63 + 32) >> 6;
             }
         } else {
-            for (dst, w) in f[1..total - 1].iter_mut().zip(refs.windows(3)) {
-                *dst = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
-            }
+            smooth(refs, f);
         }
     }
 
@@ -2401,19 +2465,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let log2n = n.trailing_zeros();
         match mode {
             0 => {
-                // Planar.
-                let (tr, bl) = (top(refs, n_i), left(refs, n_i));
-                let tops = &refs[2 * n + 1..3 * n + 1];
-                for (y, row) in pred.chunks_exact_mut(n).enumerate() {
-                    let y = y as i32;
-                    let l = left(refs, y);
-                    let row_base = (n_i - 1) * l + tr + (y + 1) * bl + n_i;
-                    let dl = tr - l;
-                    let ym = n_i - 1 - y;
-                    for (x, (o, &t)) in row.iter_mut().zip(tops).enumerate() {
-                        *o = (row_base + (x as i32) * dl + ym * t) >> (log2n + 1);
-                    }
-                }
+                predict_planar(n, refs, pred);
             }
             1 => {
                 // DC.
