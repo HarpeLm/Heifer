@@ -573,6 +573,13 @@ impl<S: Sample> FrameState<'_, S> {
         y: usize,
         mv: [i32; 2],
     ) -> Result<[i32; 4], Error> {
+        let (sx, sy) = self.sub(plane);
+        if (rf.upscaled_width, rf.frame_height) == (self.fh.frame_width, self.fh.frame_height) {
+            // What follows comes to this without a scale.
+            let start =
+                |at: usize, mv: i32, sub: usize| (((at as i32) << 4) + ((2 * mv) >> sub)) * 64 + 32;
+            return Ok([start(x, mv[1], sx), start(y, mv[0], sy), 1 << 10, 1 << 10]);
+        }
         let (fw, fh) = (
             i64::from(self.fh.frame_width),
             i64::from(self.fh.frame_height),
@@ -582,7 +589,6 @@ impl<S: Sample> FrameState<'_, S> {
             return Err(Error::Invalid("reference frame size"));
         }
         let (x_scale, y_scale) = self.ref_scale(rf);
-        let (sx, sy) = self.sub(plane);
         let orig_x = ((x as i64) << 4) + ((2 * i64::from(mv[1])) >> sx) + 8;
         let orig_y = ((y as i64) << 4) + ((2 * i64::from(mv[0])) >> sy) + 8;
         let start_x = round2_signed_64(orig_x * x_scale - (8 << 14), 8) + 32;
@@ -884,7 +890,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             let (mut n, mut x4) = (0, col);
             while n < n_limit && x4 < self.f.mi_cols.min(col + self.b.bw4) {
                 let cand = self.f.mi(row - 1, x4 | 1);
-                let step4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[cand])])
+                let step4 = usize::from(NUM_4X4_BLOCKS_WIDE[usize::from(self.f.units[cand].size)])
                     .clamp(2, 16);
                 if self.f.units[cand].refs[0] > INTRA_FRAME {
                     n += 1;
@@ -900,7 +906,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             let (mut n, mut y4) = (0, row);
             while n < n_limit && y4 < self.f.mi_rows.min(row + self.b.bh4) {
                 let cand = self.f.mi(y4 | 1, col - 1);
-                let step4 = usize::from(NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[cand])])
+                let step4 = usize::from(NUM_4X4_BLOCKS_HIGH[usize::from(self.f.units[cand].size)])
                     .clamp(2, 16);
                 if self.f.units[cand].refs[0] > INTRA_FRAME {
                     n += 1;
