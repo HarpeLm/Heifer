@@ -1783,7 +1783,10 @@ enum GroupLimits<'a, S> {
 /// The bits, edges, filter limits and bit depth shared by groups of one size.
 type Groups<'a, S> = (u64, &'a [Edges; 4], GroupLimits<'a, S>, u32);
 
-/// Columns of a [`Strip`]: those that a vertical edge reads on its left, then its units.
+/// The columns of a [`Strip`] before the first edge: at least those that it reads.
+const BEFORE: usize = LINES / 2;
+
+/// Columns of a [`Strip`]: half a square on each side of its units.
 const STRIP: usize = LINES + 4 * UNITS;
 
 /// 16 rows of a plane, transposed: a column is a vector. Between two calls it only is a buffer.
@@ -1800,10 +1803,9 @@ fn vertical_groups<S: Sample>(
     g: (&[Edges; 4], GroupLimits<'_, S>, u32),
     strip: &mut Strip<S>,
 ) {
-    // The strip starts at most a square before the first edge.
-    let before = x0.min(LINES);
-    let at = row + x0 - before;
-    let width = stride - (x0 - before);
+    // Edges are mostly at multiples of the side of a square: in its middle, they need only one.
+    // The strip starts before the plane if the edges are on its side, but nothing reads there: the
+    // squares hold the end of the lines before, which does not change.
     let rows = ((d.len() - row) / stride).min(LINES);
     // The squares that each edge reads.
     let mut read = 0u32;
@@ -1815,20 +1817,23 @@ fn vertical_groups<S: Sample>(
             _ => 7,
         };
         for i in ones(bits) {
-            let x = before + 4 * i;
-            read |= squares(x.saturating_sub(half), x + half);
+            let x = BEFORE + 4 * i;
+            read |= squares(x - half, x + half);
         }
     }
     for i in ones(read.into()) {
         let to = strip[LINES * i..].first_chunk_mut().expect("in the strip");
-        let (from, width) = (&d[at + LINES * i..], width - LINES * i);
-        if rows == LINES && width >= LINES {
-            load_square(from, stride, to);
+        let at = (row + x0 + LINES * i).checked_sub(BEFORE);
+        let square = at.and_then(|at| d.get(at..at + (LINES - 1) * stride + LINES));
+        if let Some(square) = square {
+            load_square(square, stride, to);
         } else {
+            // Next to the start or the end of the plane.
             let mut whole = [[S::ZERO; LINES]; LINES];
-            let width = width.min(LINES);
-            for (line, row) in whole.iter_mut().zip(from.chunks(stride)).take(rows) {
-                line[..width].copy_from_slice(&row[..width]);
+            let (skip, x) = in_plane(x0 + LINES * i);
+            let n = (stride - x).min(LINES - skip);
+            for (line, row) in whole.iter_mut().zip(d[row + x..].chunks(stride)).take(rows) {
+                line[skip..][..n].copy_from_slice(&row[..n]);
             }
             load_square(whole.as_flattened(), LINES, to);
         }
@@ -1836,26 +1841,32 @@ fn vertical_groups<S: Sample>(
     let mut changed = 0;
     for &(size, bits) in groups.iter().filter(|(_, bits)| *bits != 0) {
         changed |= match (size, plane) {
-            (1, _) => vertical_edges::<2, 4, S>(strip, before, bits, g),
-            (_, 1..) => vertical_edges::<3, 6, S>(strip, before, bits, g),
-            (2, _) => vertical_edges::<4, 8, S>(strip, before, bits, g),
-            _ => vertical_edges::<7, 14, S>(strip, before, bits, g),
+            (1, _) => vertical_edges::<2, 4, S>(strip, BEFORE, bits, g),
+            (_, 1..) => vertical_edges::<3, 6, S>(strip, BEFORE, bits, g),
+            (2, _) => vertical_edges::<4, 8, S>(strip, BEFORE, bits, g),
+            _ => vertical_edges::<7, 14, S>(strip, BEFORE, bits, g),
         };
     }
     for i in ones(changed.into()) {
         let from = strip[LINES * i..].first_chunk().expect("in the strip");
-        let (to, width) = (&mut d[at + LINES * i..], width - LINES * i);
-        if rows == LINES && width >= LINES {
-            store_square(from, to, stride);
+        let at = (row + x0 + LINES * i).checked_sub(BEFORE);
+        if let Some(at) = at.filter(|_| rows == LINES && x0 + LINES * (i + 1) <= stride + BEFORE) {
+            store_square(from, &mut d[at..], stride);
         } else {
             let mut whole = [[S::ZERO; LINES]; LINES];
             store_square(from, whole.as_flattened_mut(), LINES);
-            let width = width.min(LINES);
-            for (line, row) in whole.iter().zip(to.chunks_mut(stride)).take(rows) {
-                row[..width].copy_from_slice(&line[..width]);
+            let (skip, x) = in_plane(x0 + LINES * i);
+            let n = (stride - x).min(LINES - skip);
+            for (line, row) in whole.iter().zip(d[row + x..].chunks_mut(stride)).take(rows) {
+                row[..n].copy_from_slice(&line[skip..][..n]);
             }
         }
     }
+}
+
+/// The first column of the plane in the square whose middle is `middle`, after how many others.
+fn in_plane(middle: usize) -> (usize, usize) {
+    (BEFORE.saturating_sub(middle), middle.saturating_sub(BEFORE))
 }
 
 /// The positions of the bits of `bits`.
@@ -1926,7 +1937,7 @@ fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES
 
 /// The reverse of [`load_square`].
 #[inline(never)]
-fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usize) {
+pub(crate) fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usize) {
     let mut half = [S::ZERO; LINES * LINES];
     let mut lines = [[S::ZERO; LINES]; LINES];
     interleave::<4, 256, S>(columns.as_flattened(), &mut half);
