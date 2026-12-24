@@ -56,7 +56,7 @@ jobs:
           cp base/benchmarks/x86-heic/sse2/release/x86-heic ../../kit/bench-sse2
           # none: the trial on a processor without AVX2.
           git worktree add -q "$PWD/none" HEAD
-          grep -rl 'LazyLock::new(Level::new)' none/crates | xargs sed -i 's/LazyLock::new(Level::new)/LazyLock::new(Level::baseline)/'
+          grep -rl 'x86_64+avx2+bmi1' none/crates | xargs sed -i -E 's/x86_64\+avx2\+bmi1\+bmi2\+(fma\+)?lzcnt/x86_64+sm4/'
           git -C none diff --stat
           (cd none/benchmarks/x86-heic && cargo build --release --target-dir none)
           cp none/benchmarks/x86-heic/none/release/x86-heic ../../kit/bench-none
@@ -99,7 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: rustc -vV | grep host; pwsh -c '"AVX2 " + [System.Runtime.Intrinsics.X86.Avx2]::IsSupported'
       - run: ./scripts/fetch-fixtures.sh
-      - run: cargo test --release --all-features -p heifer-hevc-dec -p heifer
+      - run: cargo test --release --all-features -p heifer-hevc-dec -p heifer-hevc-enc -p heifer
 
   msrv:
     runs-on: ubuntu-24.04
@@ -138,18 +138,6 @@ jobs:
               RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
             done; done; done
           } 2>&1 | tee result.txt
-      - name: Profile
-        run: |
-          sudo apt-get install -yq "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
-          cd kit
-          for what in 'dec q20.heic' 'dec q50.heic' 'dec q90.heic' 'raw q20.h265' 'raw q50.h265'; do
-            read -r mode class <<< "$what"
-            for build in auto trial; do
-              echo "== $mode $class $build"
-              sudo ALONE=1 perf record -q -e cpu-clock -F 1999 -o perf.data ./bench-$build $mode 1 1000 pictures/*-$class
-              sudo perf report -i perf.data --stdio --no-inline --sort symbol --percent-limit 0.4 2> /dev/null | grep -E '^ +[0-9]'
-            done
-          done 2>&1 | tee profile.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
