@@ -552,7 +552,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         }
         let state = begin::<S>(frame, &self.slots, self.max_pixels, false, true)?;
         if frame.header.disable_frame_end_update_cdf {
-            let _ = self.out.cdfs.set(state.cdfs.clone());
+            let _ = self.out.cdfs.set(Box::new(Cdfs::clone(&state.cdfs)));
         }
         let _ = self
             .begun
