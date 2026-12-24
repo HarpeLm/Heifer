@@ -85,15 +85,15 @@ pub(super) struct Reference {
 #[derive(Clone, Copy)]
 pub(super) enum Blend {
     /// One reference.
-    Single(Reference),
-    Average([Reference; 2]),
+    Single,
+    Average,
     /// With `FwdWeight` and `BckWeight`.
-    Distance([Reference; 2], (i32, i32)),
+    Distance((i32, i32)),
     /// With the mask that the luma of the block made.
-    Masked([Reference; 2], Mask),
+    Masked(Mask),
     /// Over the intra prediction already painted: `interintra_mode`.
-    InterIntra(Reference, u8),
-    InterIntraWedge(Reference, Mask),
+    InterIntra(u8),
+    InterIntraWedge(Mask),
 }
 
 /// Where the mask of a block comes from.
@@ -116,6 +116,9 @@ pub(super) struct Inter {
     pub y: usize,
     pub w: u8,
     pub h: u8,
+    /// Filled in place: copies of what was just written part by part are slow. Only a compound has
+    /// the second.
+    pub references: [Reference; 2],
     pub blend: Blend,
 }
 
@@ -142,6 +145,11 @@ pub(super) enum Move {
 pub(super) type Refs = [Option<Arc<RefFrame>>; 8];
 
 impl Reference {
+    const NONE: Self = Self {
+        frame: 0,
+        motion: Motion::Translate([0; 4], [0; 2]),
+    };
+
     /// How many rows of luma of `rf` the prediction of a block needs, from the top.
     fn rows(
         &self,
@@ -174,18 +182,12 @@ impl paint::Row {
     fn needs(
         &mut self,
         refs: &Refs,
-        blend: &Blend,
+        references: &[Reference],
         sub: (usize, usize),
         at: (usize, usize),
         size: (usize, usize),
     ) {
-        let (first, second) = match blend {
-            Blend::Single(r) | Blend::InterIntra(r, _) | Blend::InterIntraWedge(r, _) => (r, None),
-            Blend::Average([a, b]) | Blend::Distance([a, b], _) | Blend::Masked([a, b], _) => {
-                (a, Some(b))
-            }
-        };
-        for r in [Some(first), second].into_iter().flatten() {
+        for r in references {
             let frame = usize::from(r.frame);
             if let Some(rf) = &refs[frame] {
                 self.needs[frame] = self.needs[frame].max(r.rows(rf, sub, at, size));
@@ -344,18 +346,20 @@ impl<S: Sample> Mover<S> {
             ..
         } = self;
         match &op.blend {
-            Blend::Single(r) => {
+            Blend::Single => {
+                let r = &op.references[0];
                 area.predict::<S, Pixels>(refs, r, (out, stride), scratch, wide);
             }
-            Blend::Average(both) | Blend::Distance(both, _) | Blend::Masked(both, _) => {
+            Blend::Average | Blend::Distance(_) | Blend::Masked(_) => {
+                let both = &op.references;
                 let [a, b] = raw.each_mut().map(|raw| at_least(raw, w * h));
                 area.predict::<S, Raw>(refs, &both[0], (a, w), scratch, wide);
                 area.predict::<S, Raw>(refs, &both[1], (b, w), scratch, wide);
                 match op.blend {
-                    Blend::Distance(_, weights) => {
+                    Blend::Distance(weights) => {
                         motion::weighted((a, b), weights, w, d, out, stride);
                     }
-                    Blend::Masked(_, from) => {
+                    Blend::Masked(from) => {
                         if area.plane == 0 {
                             match from {
                                 Mask::Wedge { size, sign, index } => {
@@ -373,11 +377,12 @@ impl<S: Sample> Mover<S> {
                     _ => motion::average(a, b, w, d, out, stride),
                 }
             }
-            Blend::InterIntra(r, _) | Blend::InterIntraWedge(r, _) => {
+            Blend::InterIntra(_) | Blend::InterIntraWedge(_) => {
+                let r = &op.references[0];
                 let pred = at_least(pixels, w * h);
                 area.predict::<S, Pixels>(refs, r, (pred, w), scratch, wide);
                 let rows = out.chunks_mut(stride).zip(pred.chunks_exact(w)).enumerate();
-                if let &Blend::InterIntra(_, mode) = &op.blend {
+                if let &Blend::InterIntra(mode) = &op.blend {
                     let weights = &II_WEIGHTS_1D;
                     let scale = 128 / w.max(h);
                     for (i, (out, pred)) in rows {
@@ -392,7 +397,7 @@ impl<S: Sample> Mover<S> {
                         }
                     }
                 } else {
-                    if let (0, &Blend::InterIntraWedge(_, Mask::Wedge { size, sign, index })) =
+                    if let (0, &Blend::InterIntraWedge(Mask::Wedge { size, sign, index })) =
                         (area.plane, &op.blend)
                     {
                         wedge_mask(size, sign, index, mask);
@@ -606,7 +611,7 @@ impl<S: Sample> FrameState<'_, S> {
         ])
     }
 
-    /// The translation of the block of `plane` at `x`, `y` by the motion vector `list` of unit
+    /// Puts in `out` the translation of the block of `plane` at `x`, `y` by the motion vector `list` of unit
     /// `cand`, with its filters.
     fn translation(
         &self,
@@ -615,14 +620,16 @@ impl<S: Sample> FrameState<'_, S> {
         y: usize,
         cand: usize,
         list: usize,
-    ) -> Result<Reference, Error> {
+        out: &mut Reference,
+    ) -> Result<(), Error> {
         let frame = self.units[cand].refs[list];
         let rf = self.reference(frame)?;
         let start = self.scale_mv(rf, plane, x, y, self.units[cand].mv(list))?;
-        Ok(Reference {
+        *out = Reference {
             frame: frame as u8,
             motion: Motion::Translate(start, self.units[cand].filters),
-        })
+        };
+        Ok(())
     }
 }
 
@@ -737,7 +744,17 @@ impl<S: Sample> TileDecoder<'_, S> {
                 .and_then(|p| Some((p, setup_shear(&p)?)));
         }
         let global = self.b.y_mode == GLOBALMV || self.b.y_mode == GLOBAL_GLOBALMV;
-        let reference = |list: usize| {
+        let mut op = Inter {
+            plane: plane as u8,
+            x,
+            y,
+            w: w as u8,
+            h: h as u8,
+            references: [Reference::NONE; 2],
+            blend: Blend::Single,
+        };
+        let used = 1 + usize::from(compound);
+        for (list, out) in op.references[..used].iter_mut().enumerate() {
             let rf = refs[list];
             let warp = if w < 8 || h < 8 || fh.force_integer_mv {
                 None
@@ -749,47 +766,39 @@ impl<S: Sample> TileDecoder<'_, S> {
                 None
             };
             match warp {
-                Some((p, shear)) => self.f.reference(rf).map(|_| Reference {
-                    frame: rf as u8,
-                    motion: Motion::Warp(p, shear),
-                }),
-                None => self.f.translation(plane, x, y, cand, list),
+                Some((p, shear)) => {
+                    self.f.reference(rf)?;
+                    *out = Reference {
+                        frame: rf as u8,
+                        motion: Motion::Warp(p, shear),
+                    };
+                }
+                None => self.f.translation(plane, x, y, cand, list, out)?,
             }
-        };
+        }
         let b = &self.b;
         let wedge = Mask::Wedge {
             size: b.size as u8,
             sign: b.wedge_sign as u8,
             index: b.wedge_index as u8,
         };
-        let first = reference(0)?;
-        let blend = if compound {
-            let both = [first, reference(1)?];
+        op.blend = if compound {
             match b.compound_type {
-                COMPOUND_DISTANCE => Blend::Distance(both, self.distance_weights(cand)),
-                COMPOUND_WEDGE => Blend::Masked(both, wedge),
-                COMPOUND_DIFFWTD => Blend::Masked(both, Mask::Difference(b.mask_type)),
-                _ => Blend::Average(both),
+                COMPOUND_DISTANCE => Blend::Distance(self.distance_weights(cand)),
+                COMPOUND_WEDGE => Blend::Masked(wedge),
+                COMPOUND_DIFFWTD => Blend::Masked(Mask::Difference(b.mask_type)),
+                _ => Blend::Average,
             }
         } else if b.ref_frame[1] != INTRA_FRAME {
-            Blend::Single(first)
+            Blend::Single
         } else if b.wedge_interintra {
-            Blend::InterIntraWedge(first, wedge)
+            Blend::InterIntraWedge(wedge)
         } else {
-            Blend::InterIntra(first, b.interintra_mode)
-        };
-        let mut op = Inter {
-            plane: plane as u8,
-            x,
-            y,
-            w: w as u8,
-            h: h as u8,
-            blend,
+            Blend::InterIntra(b.interintra_mode)
         };
         if let Some(queue) = &mut self.queue {
-            queue
-                .row
-                .needs(&self.f.refs, &op.blend, self.f.sub(plane), (x, y), (w, h));
+            let (refs, sub) = (&op.references[..used], self.f.sub(plane));
+            queue.row.needs(&self.f.refs, refs, sub, (x, y), (w, h));
             for plane in alike(plane) {
                 op.plane = plane as u8;
                 if self.b.ref_frame[1] == INTRA_FRAME {
@@ -955,13 +964,15 @@ impl<S: Sample> TileDecoder<'_, S> {
             w: w as u8,
             h: h as u8,
             from_left,
-            reference: self.f.translation(plane, x, y, cand, 0)?,
+            reference: Reference::NONE,
         };
+        self.f
+            .translation(plane, x, y, cand, 0, &mut op.reference)?;
         if let Some(queue) = &mut self.queue {
-            let blend = Blend::Single(op.reference);
+            let refs = std::slice::from_ref(&op.reference);
             queue
                 .row
-                .needs(&self.f.refs, &blend, (sx, sy), (x, y), (w, h));
+                .needs(&self.f.refs, refs, (sx, sy), (x, y), (w, h));
             for plane in alike(plane) {
                 op.plane = plane as u8;
                 queue.row.moves.ops.push(Move::Overlap(op));
