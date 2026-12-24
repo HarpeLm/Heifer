@@ -7,12 +7,10 @@
 //! probable mode list and the coefficient scan order), coding tree depths (for contexts),
 //! and luma QPs (prediction of the QP from neighbours).
 
-#[cfg(target_arch = "x86_64")]
-use multiversion::multiversion;
-
 use std::hint::select_unpredictable;
 
 use crate::Error;
+use crate::avx2::with_avx2;
 use crate::bitreader::BitReader;
 use crate::cabac::ArithmeticDecoder;
 use crate::contexts::{Contexts, ctx};
@@ -2392,10 +2390,6 @@ fn chroma_qp_offset(list: &[(i8, i8)], flag: bool, idx: usize) -> (i8, i8) {
 }
 
 /// [`Parser::residual_coding`], with the shifts of BMI2 if the processor has them.
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
 fn residual_coding(
     parser: &mut Parser<'_, '_>,
     log2_size: u8,
@@ -2403,7 +2397,10 @@ fn residual_coding(
     intra_mode: u8,
     inter: bool,
 ) -> Result<bool, Error> {
-    parser.residual_coding(log2_size, c_idx, intra_mode, inter)
+    with_avx2(
+        #[inline(always)]
+        || parser.residual_coding(log2_size, c_idx, intra_mode, inter),
+    )
 }
 
 impl MotionSource for Parser<'_, '_> {
