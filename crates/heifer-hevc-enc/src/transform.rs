@@ -49,6 +49,10 @@ pub fn forward_transform(
 }
 
 /// Even/odd butterfly forward 2-D DCT (bit-exact with [`forward`], half the multiplications).
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn forward_dct_sym<const N: usize, const H: usize>(
     residual: &[i32],
     basis: &[[i32; N]; N],
@@ -163,6 +167,10 @@ pub fn quantize(coeffs: &mut [i32], log2_size: u8, qp: i32) -> bool {
 
 /// Quantization of the coefficients of `bit_depth`-bit samples with `qp` = `Qp′`, the QP plus
 /// `QpBdOffset` (6 per bit above 8). Optionally gives the unrounded levels in `exact`.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 pub fn quantize_levels(
     coeffs: &mut [i32],
     log2_size: u8,
