@@ -24,6 +24,9 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # for the pictures of an earlier run
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,9 +34,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libheif-dev libavcodec-dev libheif-examples libheif-plugin-x265 libheif-plugin-libde265
       - name: Build heifer three times, and make the pictures
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir kit && cd benchmarks/x86-heic
-          SOURCES="$PWD/src-pictures" ./pictures.sh ../../kit/pictures > pictures.log 2>&1 & pictures=$!
+          # imagecompression.info does not always answer: the pictures of an earlier run.
+          gh run download 51548634495 -n kit -D old && tar xf old/kit.tar kit/pictures && rm -r old
+          cd benchmarks/x86-heic
           # base: without the trial. auto: the trial, whose decoder picks AVX2 when it runs.
           # Only names for the profile: the code is the same.
           export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
@@ -62,16 +68,15 @@ jobs:
           for tree in base keep ../..; do
             (cd $tree && cargo build --release -p heifer-cli --target-dir cli && strip -o heifer.stripped cli/release/heifer && size heifer.stripped && stat -c '%s bytes %n' "$PWD/heifer.stripped")
           done | tee ../../kit/sizes.txt
-          wait $pictures || { cat pictures.log; exit 1; }
-          tail -40 pictures.log
           # Like a phone: 4032x3024 in 48 tiles of 512x512, by an encoder patched for that size.
           cli="$PWD/base/cli/release/heifer"; cp "$cli" "$PWD/heifer-cli"; encode=base/crates/heifer/src/encode.rs
           sed -i 's/side.div_ceil(count).next_multiple_of(64)/count.min(1) * 512/; s/(2048, 1 << 21)/(512, 1 << 18)/' $encode
           (cd base && git diff --stat && cargo build --release -p heifer-cli --target-dir cli)
           for p in deer hdr cathedral flower_foveon; do
-            ffmpeg -v error -y -i "src-pictures/$p.ppm" -vf scale=4032:3024:flags=lanczos big.png < /dev/null
+            ffmpeg -v error -y -i "../../kit/pictures/$p.ppm" small.png < /dev/null
+            ffmpeg -v error -y -loop 1 -i small.png -vf tile=3x3,crop=4032:3024:0:0 -frames:v 1 big.png < /dev/null
             "$cli" big.png "../../kit/pictures/$p-grid.heic" -q 70
-            ./heifer-cli "src-pictures/$p.png" "../../kit/pictures/$p-avif.avif" -q 70
+            ./heifer-cli small.png "../../kit/pictures/$p-avif.avif" -q 70
           done
           "$cli" info ../../kit/pictures/deer-grid.heic; ls -l ../../kit/pictures/*-{grid,avif}.*
       - run: tar cf kit.tar kit
