@@ -1,6 +1,10 @@
 sse2 f861b685
-avx2 f861b685 -C target-cpu=x86-64-v3
-auto 9127b174
-twice 9284757b
-base 7b16fad0
-oldbase 7b16fad0
+auto 7b16fad0
+no-try_block 7b16fad0
+no-code_block 7b16fad0
+no-direction 7b16fad0
+no-quantize 7b16fad0
+no-chroma_mode 7b16fad0
+no-best 7b16fad0
+no-forward_dct_sym 7b16fad0
+no-quantize_levels 7b16fad0
