@@ -124,6 +124,7 @@ dependencies = [
  "heifer-webp-enc",
  "image",
  "miniz_oxide 0.8.9",
+ "multiversion",
 ]
 
 [[package]]
@@ -160,6 +161,7 @@ name = "heifer-hevc-dec"
 version = "1.9.0"
 dependencies = [
  "heifer-isobmff",
+ "multiversion",
 ]
 
 [[package]]
