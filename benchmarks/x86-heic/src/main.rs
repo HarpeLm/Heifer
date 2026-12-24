@@ -18,6 +18,9 @@ type Run<'a> = (&'a str, Box<dyn FnMut() + 'a>);
 
 /// The median time of each function, run in turn for `budget` ms and at least 5 times.
 fn race(budget: f64, runs: &mut [Run<'_>]) -> Vec<f64> {
+    // ALONE: heifer without its rivals, for a profile.
+    let alone = std::env::var_os("ALONE").map_or(runs.len(), |_| 1);
+    let runs = &mut runs[..alone];
     runs.iter_mut().for_each(|(_, run)| run());
     let mut times = vec![vec![]; runs.len()];
     let start = Instant::now();
@@ -138,7 +141,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 data.resize(len + 64, 0);
                 let options = heifer_hevc_dec::DecodeOptions::new().with_max_threads(threads);
                 let decode = || heifer_hevc_dec::decode_picture(&data[..len], options);
-                let sum = fnv(decode()?.planes[0].iter().map(|&s| s.into()));
+                let picture = decode()?;
+                let sum = fnv(picture.planes[0].iter().map(|&s| s.into()));
+                let all = fnv(picture.planes.iter().flatten().map(|&s| s.into()));
                 let ffmpeg =
                     |sum| unsafe { av_dec(data.as_ptr(), len as i32, threads as i32, sum) };
                 let mut theirs = 0;
@@ -161,7 +166,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     threads,
                     &mut runs,
                     budget,
-                    &format!("{more} {sum:016x}"),
+                    &format!("{more} {sum:016x} {all:016x}"),
                 );
             }
             "enc" => {
