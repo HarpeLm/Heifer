@@ -1,5 +1,4 @@
 sse2 f861b685
 avx2 f861b685 -C target-cpu=x86-64-v3
-dir 3526002a
-weigh 5eb10b8e
-oldweigh 5eb10b8e
+auto 378df1af
+old 378df1af
