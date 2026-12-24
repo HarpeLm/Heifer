@@ -1840,7 +1840,9 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 // The second list first: it wins. REFMVS_LIMIT is `(1 << 12) - 1`.
                 let kept = [1, 0].into_iter().find(|&list| {
                     let (r, mv) = (unit.refs[list], unit.mvs[list]);
-                    r > INTRA_FRAME && backward[r as usize] && mv.iter().all(|v| v.abs() < 1 << 12)
+                    r > INTRA_FRAME
+                        && backward[r as usize]
+                        && mv.iter().all(|v| v.unsigned_abs() < 1 << 12)
                 });
                 if let Some(list) = kept {
                     let saved = SavedMvs {
@@ -4914,6 +4916,33 @@ mod tests {
                 assert_eq!(place >> 26, if row < 2 && col < 2 { 7 } else { 14 });
             }
         }
+    }
+
+    /// Damaged streams have motion vectors that no frame keeps: `i16::MIN` has no absolute value.
+    #[test]
+    fn motion_vectors_out_of_range_are_not_kept() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/streams/inter.obu");
+        let data = std::fs::read(path).unwrap();
+        let mut kept = 0;
+        for frame in crate::frames(&data, &[]).unwrap() {
+            let (seq, fh) = (&frame.sequence, &frame.header);
+            let (rows, cols) = (0..fh.mi_rows as usize, 0..fh.mi_cols as usize);
+            let cdfs = Cdfs::new(0).into();
+            let mut f = FrameState::<u8>::with_area(seq, fh, cdfs, rows, cols, false, false);
+            for r in 1..8 {
+                for (mv, is_kept) in [(-4095, true), (-4096, false), (i16::MIN, false)] {
+                    f.units.fill(Unit {
+                        refs: [r, NONE],
+                        mvs: [[mv, 0]; 2],
+                        ..Unit::default()
+                    });
+                    let saved = f.mvs_to_save(0).is_some_and(|mvs| !mvs.is_empty());
+                    assert!(is_kept || !saved, "{mv}");
+                    kept += usize::from(saved);
+                }
+            }
+        }
+        assert!(kept > 0);
     }
 
     #[test]
