@@ -2947,12 +2947,13 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         if !filter::same_levels(f.fh) {
             let levels =
                 filter::block_levels(f.fh, b.segment_id, b.ref_frame[0], b.y_mode, self.delta_lf);
-            predict::fill_rect(&mut f.lf_levels, start, stride, wh, levels);
             // Only the edges of prediction blocks are filtered in a skipped inter block, whose
             // transforms are as large as itself but without loss or over 64 samples, 32 in chroma.
             let largest = if sx & sy == 1 { 16 } else { 8 };
             if b.skip && b.ref_frame[0] > INTRA_FRAME && (b.lossless || bw4.max(bh4) > largest) {
-                filter::mark_inside(&mut f.lf_levels[start..], stride, wh, (sx, sy));
+                filter::fill_inside(&mut f.lf_levels[start..], stride, wh, (sx, sy), levels);
+            } else {
+                predict::fill_rect(&mut f.lf_levels, start, stride, wh, levels);
             }
         }
         if self.f.fh.allow_screen_content_tools {
