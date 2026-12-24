@@ -27,7 +27,7 @@ heifer-webp-enc = { workspace = true, optional = true }
 image = { version = "0.25.8", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-fearless_simd = { version = "=0.5.0", default-features = false, features = ["std"] }
+multiversion = "=0.9.2"
 
 [features]
 default = ["heic", "encoder", "avif", "unci-compression"]
