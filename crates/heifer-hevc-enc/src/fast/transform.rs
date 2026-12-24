@@ -239,37 +239,34 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
     out
 }
 
-/// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples in a
-/// row: sums of neighbours to the first half, differences to the second one.
-///
-/// Not inlined: next to the other steps, the compiler takes the buffers apart into single samples
-/// and loses the vector loop.
-#[inline(never)]
-fn pairs(from: &[i16; 64], to: &mut [i16; 64]) {
-    for i in 0..32 {
-        let (a, b) = (from[2 * i], from[2 * i + 1]);
-        to[i] = a + b;
-        to[i + 32] = a - b;
-    }
-}
-
 /// Sum of absolute Hadamard-transformed differences of an 8×8 block of up to 8 bits, on the scale
 /// of a sum of absolute differences. `block` is lost.
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
-    for _ in 0..2 {
-        pairs(block, buffer);
-        pairs(buffer, block);
+    /// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples
+    /// in a row: sums and differences of the two halves, in turn. SSE2 interleaves 16-bit samples
+    /// in one instruction, but has none to take them apart.
+    ///
+    /// Not inlined: next to the other steps, the compiler takes the buffers apart into single
+    /// samples and loses the vector loop.
+    #[inline(never)]
+    fn halves(from: &[i16; 64], to: &mut [i16; 64]) {
+        let (a, b) = from.split_at(32);
+        for ((to, a), b) in to.as_chunks_mut::<2>().0.iter_mut().zip(a).zip(b) {
+            *to = [a + b, a - b];
+        }
     }
-    pairs(block, buffer);
+
+    for _ in 0..2 {
+        halves(block, buffer);
+        halves(buffer, block);
+    }
+    halves(block, buffer);
     // The sixth step and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
-    let sum: u32 = buffer
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[a, b]| u32::from(a.unsigned_abs().max(b.unsigned_abs())))
-        .sum();
-    (sum + 2) >> 2
+    let (a, b) = buffer.split_at(32);
+    let larger = |(a, b): (&i16, &i16)| i32::from(a.abs().max(b.abs()));
+    let sum: i32 = a.iter().zip(b).map(larger).sum();
+    (sum as u32 + 2) >> 2
 }
 
 #[cfg(test)]
