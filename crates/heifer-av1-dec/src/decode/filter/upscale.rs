@@ -97,6 +97,8 @@ impl Upscaler {
         let step = ((down << 14) + up / 2) / up;
         let err = up * step - (down << 14);
         let first = (-((up - down) << 13) + up / 2) / up + (1 << 7) - err / 2;
+        // The mask matters from 3346 columns: `err / 2` can then be more than the rest.
+        let first = (first & 16383) - 16384;
         Self {
             width: widths[1],
             columns,
@@ -229,6 +231,7 @@ mod tests {
         let step = ((down << 14) + up / 2) / up;
         let err = up * step - (down << 14);
         let first = (-((up - down) << 13) + up / 2) / up + (1 << 7) - err / 2;
+        let first = (first & 16383) - 16384;
         let sample = |x: i64| {
             let at = first + x * step;
             let filter = UPSCALING_FILTER[(at >> 8 & 63) as usize];
@@ -280,6 +283,16 @@ mod tests {
                 check::<u16>(up, denom, rows, 10);
                 check::<u16>(up, denom, rows, 12);
             }
+        }
+    }
+
+    /// The start position before its mask is positive for the first three and under -16384 for the
+    /// last one.
+    #[test]
+    fn wide_planes_start_in_the_sample_before_the_first() {
+        for (up, denom) in [(3488, 9), (4016, 9), (8048, 10), (65536, 13)] {
+            check::<u8>(up, denom, 1, 8);
+            check::<u16>(up, denom, 1, 10);
         }
     }
 
