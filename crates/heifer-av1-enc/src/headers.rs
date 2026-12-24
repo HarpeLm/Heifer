@@ -294,6 +294,8 @@ pub(crate) struct FrameParams {
     pub(crate) show_frame: bool,
     /// `allow_screen_content_tools`, for intra frames only.
     pub(crate) screen_content: bool,
+    /// `allow_intrabc`, without filters.
+    pub(crate) block_copy: bool,
     pub(crate) order_hint: u8,
     pub(crate) primary_ref_frame: u8,
     pub(crate) disable_frame_end_update_cdf: bool,
@@ -369,7 +371,7 @@ pub(crate) fn frame_obu(
     }
     w.bit(false); // render_and_frame_size_different
     if params.screen_content {
-        w.bit(false); // allow_intrabc
+        w.bit(params.block_copy); // allow_intrabc
     }
     if inter {
         w.bit(false); // allow_high_precision_mv = false (quarter-pel even MVs)
@@ -410,57 +412,9 @@ pub(crate) fn frame_obu(
     }
     let coded_lossless = params.base_q_idx == 0;
     if !coded_lossless {
-        // loop_filter_params()
-        let lf = params.loop_filter;
-        w.f(6, u32::from(lf[0]));
-        w.f(6, u32::from(lf[1]));
-        if !seq.monochrome && (lf[0] != 0 || lf[1] != 0) {
-            w.f(6, u32::from(lf[2]));
-            w.f(6, u32::from(lf[3]));
+        if !params.block_copy {
+            write_filters(&mut w, seq, params);
         }
-        w.f(3, u32::from(params.loop_filter_sharpness));
-        w.bit(false); // loop_filter_delta_enabled
-
-        // cdef_params()
-        if seq.enable_cdef {
-            let cdef = params.cdef.expect("cdef enabled in sequence header");
-            w.f(2, u32::from(cdef.damping - 3));
-            w.f(2, u32::from(cdef.bits));
-            let encode_sec = |s: u8| if s >= 4 { 3 } else { u32::from(s) };
-            for i in 0..1usize << cdef.bits {
-                w.f(4, u32::from(cdef.y_pri[i]));
-                w.f(2, encode_sec(cdef.y_sec[i]));
-                if !seq.monochrome {
-                    w.f(4, u32::from(cdef.uv_pri[i]));
-                    w.f(2, encode_sec(cdef.uv_sec[i]));
-                }
-            }
-        }
-
-        // lr_params()
-        if seq.enable_restoration {
-            let lr = params
-                .restoration
-                .expect("restoration enabled in sequence header");
-            let num_planes = if seq.monochrome { 1 } else { 3 };
-            for &t in &lr.types[..num_planes] {
-                w.f(2, u32::from(t));
-            }
-            let uses_lr = lr.types[..num_planes].iter().any(|&t| t != 0);
-            if uses_lr {
-                if lr.luma_shift == 0 {
-                    w.bit(false);
-                } else {
-                    w.bit(true);
-                    w.bit(lr.luma_shift > 1);
-                }
-                let uses_chroma_lr = !seq.monochrome && lr.types[1..].iter().any(|&t| t != 0);
-                if seq.sub_x && seq.sub_y && uses_chroma_lr {
-                    w.bit(lr.uv_shift);
-                }
-            }
-        }
-
         w.bit(params.tx_mode_select);
     }
     if inter {
@@ -492,6 +446,59 @@ pub(crate) fn frame_obu(
         payload.extend_from_slice(tile);
     }
     obu(OBU_FRAME, &payload)
+}
+
+/// `loop_filter_params()`, `cdef_params()` and `lr_params()`.
+fn write_filters(w: &mut BitWriter, seq: &Sequence, params: &FrameParams) {
+    let lf = params.loop_filter;
+    w.f(6, u32::from(lf[0]));
+    w.f(6, u32::from(lf[1]));
+    if !seq.monochrome && (lf[0] != 0 || lf[1] != 0) {
+        w.f(6, u32::from(lf[2]));
+        w.f(6, u32::from(lf[3]));
+    }
+    w.f(3, u32::from(params.loop_filter_sharpness));
+    w.bit(false); // loop_filter_delta_enabled
+
+    // cdef_params()
+    if seq.enable_cdef {
+        let cdef = params.cdef.expect("cdef enabled in sequence header");
+        w.f(2, u32::from(cdef.damping - 3));
+        w.f(2, u32::from(cdef.bits));
+        let encode_sec = |s: u8| if s >= 4 { 3 } else { u32::from(s) };
+        for i in 0..1usize << cdef.bits {
+            w.f(4, u32::from(cdef.y_pri[i]));
+            w.f(2, encode_sec(cdef.y_sec[i]));
+            if !seq.monochrome {
+                w.f(4, u32::from(cdef.uv_pri[i]));
+                w.f(2, encode_sec(cdef.uv_sec[i]));
+            }
+        }
+    }
+
+    // lr_params()
+    if seq.enable_restoration {
+        let lr = params
+            .restoration
+            .expect("restoration enabled in sequence header");
+        let num_planes = if seq.monochrome { 1 } else { 3 };
+        for &t in &lr.types[..num_planes] {
+            w.f(2, u32::from(t));
+        }
+        let uses_lr = lr.types[..num_planes].iter().any(|&t| t != 0);
+        if uses_lr {
+            if lr.luma_shift == 0 {
+                w.bit(false);
+            } else {
+                w.bit(true);
+                w.bit(lr.luma_shift > 1);
+            }
+            let uses_chroma_lr = !seq.monochrome && lr.types[1..].iter().any(|&t| t != 0);
+            if seq.sub_x && seq.sub_y && uses_chroma_lr {
+                w.bit(lr.uv_shift);
+            }
+        }
+    }
 }
 
 /// `seq_level_idx` of the smallest level whose picture size limits allow `width × height`, 31
