@@ -1850,7 +1850,9 @@ fn vertical_groups<S: Sample>(
     for i in ones(changed.into()) {
         let from = strip[LINES * i..].first_chunk().expect("in the strip");
         let at = (row + x0 + LINES * i).checked_sub(BEFORE);
-        if let Some(at) = at.filter(|_| rows == LINES && x0 + LINES * (i + 1) <= stride + BEFORE) {
+        // In rows shorter than a square, the end of the line before is in the square twice.
+        let whole = rows == LINES && stride >= LINES && x0 + LINES * (i + 1) <= stride + BEFORE;
+        if let Some(at) = at.filter(|_| whole) {
             store_square(from, &mut d[at..], stride);
         } else {
             let mut whole = [[S::ZERO; LINES]; LINES];
@@ -4190,7 +4192,9 @@ mod tests {
     /// on pictures of random sizes, transforms, levels and samples.
     fn check_planes<S: Sample>(round: u32, bit_depth: u32, (sub_x, sub_y): (usize, usize)) {
         let mut random = lcg(round);
-        let (width, height) = (1 + random() as usize % 300, 1 + random() as usize % 200);
+        // From round 24, rows shorter than a square.
+        let most = if round < 24 { 300 } else { 24 };
+        let (width, height) = (1 + random() as usize % most, 1 + random() as usize % 200);
         let (mi_cols, mi_rows) = (2 * width.div_ceil(8), 2 * height.div_ceil(8));
         // Planes of a frame, or as narrow as those of a tile.
         let (mi_stride, rows) = if round % 2 == 0 {
@@ -4329,7 +4333,7 @@ mod tests {
     /// subsampling.
     #[test]
     fn planes_are_deblocked_as_the_specification_says() {
-        for round in 0..24 {
+        for round in 0..48 {
             let sub = [(0, 0), (1, 1), (1, 0)][round as usize % 3];
             check_planes::<u8>(round, 8, sub);
             check_planes::<u16>(round, [10, 12][round as usize % 2], sub);
