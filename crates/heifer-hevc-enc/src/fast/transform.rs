@@ -40,7 +40,7 @@ static BASES: [Basis; 4] = [basis(4), basis(8), basis(16), basis(32)];
 /// Sums made at once: a vector register holds them.
 const LANES: usize = 4;
 
-/// The sum of the first `weights.len()` rows, each times its weight.
+/// The sum of the rows, each times its weight.
 #[inline(always)]
 fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
     /// Whole rows, for registers of any width; several at once, to read and write `out` less.
@@ -57,8 +57,8 @@ fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N],
         }
     }
     *out = [add; N];
-    let (fours, rest) = rows[..weights.len()].as_chunks::<4>();
-    let (weights, last) = weights.as_chunks::<4>();
+    let (fours, rest) = rows.as_chunks::<4>();
+    let (weights, last) = weights[..rows.len()].as_chunks::<4>();
     for (rows, weights) in fours.iter().zip(weights) {
         add_rows(rows, weights, out);
     }
