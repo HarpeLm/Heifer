@@ -132,16 +132,22 @@ jobs:
     if: contains(github.event.head_commit.message, '[full]')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # for the pictures of an earlier run
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0 # for the base
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libheif-dev libavcodec-dev libheif-examples libheif-plugin-x265 libheif-plugin-libde265
-      - name: Build heifer three times, and make the pictures
+      - name: Build heifer three times
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir kit && cd benchmarks/x86-heic
-          SOURCES="$PWD/src-pictures" ./pictures.sh ../../kit/pictures > pictures.log 2>&1 & pictures=$!
+          # imagecompression.info does not always answer: the pictures of an earlier run.
+          gh run download 51475753956 -n kit -D old && tar xf old/kit.tar kit/pictures && rm -r old
+          cd benchmarks/x86-heic
           # base: without the trial. auto: the trial, whose decoder picks AVX2 when it runs.
           git worktree add -q "$PWD/base" "$(git log -1 --format=%H --grep='^ci: base of the x86 trial$')"
           (cd base/benchmarks/x86-heic && cargo build --release --target-dir sse2) & sse2=$!
@@ -150,8 +156,7 @@ jobs:
           (cd base/benchmarks/x86-heic && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2)
           cp auto/release/x86-heic ../../kit/bench-auto
           for b in sse2 avx2; do cp base/benchmarks/x86-heic/$b/release/x86-heic ../../kit/bench-$b; done
-          wait $pictures || { cat pictures.log; exit 1; }
-          tail -40 pictures.log
+          ls -l ../../kit/pictures
       - run: tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
