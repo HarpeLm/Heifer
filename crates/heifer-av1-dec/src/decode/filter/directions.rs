@@ -8,16 +8,17 @@ use crate::predict::Sample;
 /// The rows of an 8×8 block in a patch.
 pub(super) type Block<S> = [S; 7 * CDEF_PATCH + 8];
 
-/// A value of each of the 8 blocks.
-type OfBlocks = [i16; 8];
+/// A value of each of the 8 blocks. The samples are not centered around 0 as in the specification,
+/// which adds the same number to the costs of all the directions: at most 64 × 840 × 255², which
+/// 32 bits hold.
+type OfBlocks = [u16; 8];
 
 /// The samples of 8 blocks, on their way from one block after the other to side by side.
 #[derive(Default)]
 pub(super) struct Directions {
     blocks: [[[u8; 8]; 8]; 8],
     by_2: [[[[u8; 2]; 8]; 8]; 4],
-    by_8: [[[[u8; 2]; 4]; 8]; 8],
-    rows: [[OfBlocks; 8]; 8],
+    rows: [[[u8; 8]; 8]; 8],
     /// The sums of 2 columns, per row, and those of 2 rows, per column.
     column_pairs: [[OfBlocks; 4]; 8],
     row_pairs: [[OfBlocks; 4]; 8],
@@ -37,8 +38,7 @@ impl Directions {
         for (to, [a, b]) in self.by_2.iter_mut().zip(self.blocks.as_chunks().0) {
             interleave_2(a, b, to);
         }
-        interleave_4(&self.by_2, &mut self.by_8);
-        center(&self.by_8, &mut self.rows);
+        interleave_4(&self.by_2, &mut self.rows);
         add_columns(&self.rows, &mut self.column_pairs);
         add_rows(&self.rows, &mut self.row_pairs);
 
@@ -81,84 +81,78 @@ fn interleave_2(a: &[[u8; 8]; 8], b: &[[u8; 8]; 8], to: &mut [[[u8; 2]; 8]; 8]) 
 }
 
 #[inline(never)]
-fn interleave_4(from: &[[[[u8; 2]; 8]; 8]; 4], to: &mut [[[[u8; 2]; 4]; 8]; 8]) {
+fn interleave_4(from: &[[[[u8; 2]; 8]; 8]; 4], to: &mut [[[u8; 8]; 8]; 8]) {
     let from: [&[[u8; 2]; 64]; 4] =
         std::array::from_fn(|k| from[k].as_flattened().first_chunk().expect("64 samples"));
-    let to: &mut [[[u8; 2]; 4]; 64] = to.as_flattened_mut().first_chunk_mut().expect("64 samples");
+    let to: &mut [[u8; 8]; 64] = to.as_flattened_mut().first_chunk_mut().expect("64 samples");
     for i in 0..64 {
+        let to = to[i].as_chunks_mut().0;
         for k in 0..4 {
-            to[i][k] = from[k][i];
+            to[k] = from[k][i];
         }
     }
 }
 
-/// The samples around 0, in 16 bits.
 #[inline(never)]
-fn center(from: &[[[[u8; 2]; 4]; 8]; 8], to: &mut [[OfBlocks; 8]; 8]) {
-    let from = from.as_flattened().as_flattened().as_flattened();
-    let to = to.as_flattened_mut().as_flattened_mut();
-    for (to, from) in to.iter_mut().zip(from) {
-        *to = i16::from(*from) - 128;
-    }
-}
-
-#[inline(never)]
-fn add_columns(rows: &[[OfBlocks; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
+fn add_columns(rows: &[[[u8; 8]; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
     for (to, row) in to.iter_mut().zip(rows) {
         for (to, [a, b]) in to.iter_mut().zip(row.as_chunks().0) {
             for k in 0..8 {
-                to[k] = a[k] + b[k];
+                to[k] = u16::from(a[k]) + u16::from(b[k]);
             }
         }
     }
 }
 
 #[inline(never)]
-fn add_rows(rows: &[[OfBlocks; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
+fn add_rows(rows: &[[[u8; 8]; 8]; 8], to: &mut [[OfBlocks; 4]; 8]) {
     for (i, [a, b]) in rows.as_chunks().0.iter().enumerate() {
         for x in 0..8 {
             for k in 0..8 {
-                to[x][i & 3][k] = a[x][k] + b[x][k];
+                to[x][i & 3][k] = u16::from(a[x][k]) + u16::from(b[x][k]);
             }
         }
     }
+}
+
+/// The cost of the direction whose lines have the samples `(i, j)` of a same `i + j`, the rows
+/// numbered from the last one if `UP`.
+#[inline(never)]
+fn diagonal<const UP: bool>(v: &[[[u8; 8]; 8]; 8], cost: &mut [u32; 8]) {
+    const FACTORS: [u32; 15] = [
+        840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840,
+    ];
+    let mut sums = [[0; 8]; 15];
+    for i in 0..8 {
+        for j in 0..8 {
+            for b in 0..8 {
+                sums[i + j][b] += u16::from(v[if UP { 7 - i } else { i }][j][b]);
+            }
+        }
+    }
+    let mut total = [0; 8];
+    for (sums, factor) in sums.iter().zip(FACTORS) {
+        for b in 0..8 {
+            let sum = u32::from(sums[b]);
+            total[b] += sum * sum * factor;
+        }
+    }
+    *cost = total;
 }
 
 /// The square of the sum of the samples `$i, $j` of block `$b`, the last row first if `$up`.
 macro_rules! square {
     ($from:ident, $up:tt, $b:ident: $($i:literal $j:literal),*) => {{
-        let sum = i32::from(0 $(+ $from[if $up { 7 - $i } else { $i }][$j][$b])*);
+        let sum = u32::from(0 $(+ $from[if $up { 7 - $i } else { $i }][$j][$b])*);
         sum * sum
     }};
 }
 
-/// The cost of the direction whose lines have the samples `(i, j)` of a same `i + j`, the rows
-/// numbered from the last one if `UP`. This loop and
-/// those of the next functions have all their sums in one body: each value stays in a register,
-/// where a loop on the lines reads and writes them all for each row.
+/// [`diagonal`] on pairs of samples. This loop and that of the next function have all their sums in
+/// one body: each value stays in a register, where a loop on the lines reads and writes them all
+/// for each row.
 #[inline(never)]
-fn diagonal<const UP: bool>(v: &[[OfBlocks; 8]; 8], cost: &mut [i32; 8]) {
-    for b in 0..8 {
-        cost[b] = 840 * (square!(v, UP, b: 0 0) + square!(v, UP, b: 7 7))
-            + 420 * (square!(v, UP, b: 0 1, 1 0) + square!(v, UP, b: 6 7, 7 6))
-            + 280 * (square!(v, UP, b: 0 2, 1 1, 2 0) + square!(v, UP, b: 5 7, 6 6, 7 5))
-            + 210 * (square!(v, UP, b: 0 3, 1 2, 2 1, 3 0) + square!(v, UP, b: 4 7, 5 6, 6 5, 7 4))
-            + 168
-                * (square!(v, UP, b: 0 4, 1 3, 2 2, 3 1, 4 0)
-                    + square!(v, UP, b: 3 7, 4 6, 5 5, 6 4, 7 3))
-            + 140
-                * (square!(v, UP, b: 0 5, 1 4, 2 3, 3 2, 4 1, 5 0)
-                    + square!(v, UP, b: 2 7, 3 6, 4 5, 5 4, 6 3, 7 2))
-            + 120
-                * (square!(v, UP, b: 0 6, 1 5, 2 4, 3 3, 4 2, 5 1, 6 0)
-                    + square!(v, UP, b: 1 7, 2 6, 3 5, 4 4, 5 3, 6 2, 7 1))
-            + 105 * square!(v, UP, b: 0 7, 1 6, 2 5, 3 4, 4 3, 5 2, 6 1, 7 0);
-    }
-}
-
-/// [`diagonal`] on pairs of samples.
-#[inline(never)]
-fn slanted<const UP: bool>(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
+fn slanted<const UP: bool>(v: &[[OfBlocks; 4]; 8], cost: &mut [u32; 8]) {
     for b in 0..8 {
         cost[b] = 420 * (square!(v, UP, b: 0 0) + square!(v, UP, b: 7 3))
             + 210 * (square!(v, UP, b: 0 1, 1 0) + square!(v, UP, b: 6 3, 7 2))
@@ -174,7 +168,7 @@ fn slanted<const UP: bool>(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
 
 /// The cost of the direction whose lines are the rows of `v`.
 #[inline(never)]
-fn straight(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
+fn straight(v: &[[OfBlocks; 4]; 8], cost: &mut [u32; 8]) {
     for b in 0..8 {
         cost[b] = 105
             * (square!(v, false, b: 0 0, 0 1, 0 2, 0 3)
@@ -190,18 +184,18 @@ fn straight(v: &[[OfBlocks; 4]; 8], cost: &mut [i32; 8]) {
 
 /// The first direction of the highest cost, and `var` from that of the opposite one.
 #[inline(never)]
-fn keep_best(costs: &[[i32; 8]; 8], dir: &mut [i32; 8], var: &mut [i32; 8]) {
+fn keep_best(costs: &[[u32; 8]; 8], dir: &mut [u32; 8], var: &mut [i32; 8]) {
     for b in 0..8 {
         let (mut best, mut opposite, mut best_dir) = (0, costs[4][b], 0);
         for d in 0..8 {
             // With a mask rather than an `if`, which becomes a branch per block.
-            let higher = -i32::from(costs[d][b] > best);
-            best_dir = (best_dir & !higher) | (d as i32 & higher);
+            let higher = u32::from(costs[d][b] > best).wrapping_neg();
+            best_dir = (best_dir & !higher) | (d as u32 & higher);
             opposite = (opposite & !higher) | (costs[(d + 4) & 7][b] & higher);
             best = best.max(costs[d][b]);
         }
         dir[b] = best_dir;
-        var[b] = (best - opposite) >> 10;
+        var[b] = ((best - opposite) >> 10) as i32;
     }
 }
 
