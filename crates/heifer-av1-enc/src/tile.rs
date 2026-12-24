@@ -2205,14 +2205,21 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         screen_w,
                         screen_h,
                     );
-                    let mode_bits = sym_bits(&y_mode_cdf, usize::from(top_dir)) + 2.8;
+                    let angles = &self.cdf.angle_delta[usize::from(top_dir) - 1];
+                    let mode_bits = sym_bits(&y_mode_cdf, usize::from(top_dir))
+                        + sym_bits(angles, (delta + 3) as usize);
                     let cost = s as f64 + lambda_satd * mode_bits;
                     if cost < best_ad.1 {
                         best_ad = (delta, cost);
                     }
                 }
                 if best_ad.0 != 0 {
-                    y_candidates.push((top_dir, best_ad.0, None, best_ad.1));
+                    // Without a clear gain, the angle of the mode itself stays the second choice.
+                    let refined = (top_dir, best_ad.0, None, best_ad.1);
+                    let replaced = std::mem::replace(&mut y_candidates[0], refined);
+                    if best_ad.1 > 0.9 * replaced.3 {
+                        y_candidates.insert(1, replaced);
+                    }
                 }
             }
             if self.f.filter_intra && bw.max(bh) <= 32 {
@@ -2383,6 +2390,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut all_txbs = best_y_txbs;
         let mut chroma_rd = 0.0;
         let mut best_uv_mode = DC_PRED;
+        let mut best_ad_uv = 0;
         let mut best_uv_palette = None;
         let mut best_cfl_u = 0i32;
         let mut best_cfl_v = 0i32;
@@ -2410,14 +2418,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let vis_cw = cw.min(fw_uv.saturating_sub(cx0));
             let vis_ch = ch.min(fh_uv.saturating_sub(cy0));
 
-            let mut uv_candidates: Vec<u8> = Vec::with_capacity(6);
+            let mut uv_candidates: Vec<(u8, i32)> = Vec::with_capacity(6);
             if self.f.speed == SpeedPreset::Fast {
-                uv_candidates.push(DC_PRED);
+                uv_candidates.push((DC_PRED, 0));
                 if best_y_mode <= 12 && best_y_mode != DC_PRED {
-                    uv_candidates.push(best_y_mode);
+                    uv_candidates.push((best_y_mode, 0));
                 }
                 if cfl_allowed {
-                    uv_candidates.push(UV_CFL_PRED);
+                    uv_candidates.push((UV_CFL_PRED, 0));
                 }
             } else {
                 let uv_screen_tx = self.plane_tx_size(1);
@@ -2426,70 +2434,62 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 if cx0 < uv_max_x && cy0 < uv_max_y {
                     let sw = cw.min(usize::from(TX_WIDTH[uv_screen_tx]));
                     let sh = ch.min(usize::from(TX_HEIGHT[uv_screen_tx]));
-                    let mut scored = [(0u8, 0u64); 14];
-                    let mut scored_len = 0usize;
+                    let mut modes: Vec<(u8, i32)> = Vec::with_capacity(16);
                     if self.f.speed == SpeedPreset::Medium {
-                        let base_uv = [0u8, 1, 2, 9, 12];
-                        for &m in &base_uv {
-                            self.b.uv_mode = m;
-                            self.b.angle_delta_uv = 0;
-                            self.predict(1, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            self.predict(2, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            let sad_u =
-                                block_sad(&self.f.source[1], cx0, cy0, &self.f.planes[1], sw, sh);
-                            let sad_v =
-                                block_sad(&self.f.source[2], cx0, cy0, &self.f.planes[2], sw, sh);
-                            scored[scored_len] = (m, sad_u + sad_v);
-                            scored_len += 1;
-                        }
-                        if best_y_mode < 13 && !base_uv.contains(&best_y_mode) {
-                            self.b.uv_mode = best_y_mode;
-                            self.b.angle_delta_uv = 0;
-                            self.predict(1, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            self.predict(2, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            let sad_u =
-                                block_sad(&self.f.source[1], cx0, cy0, &self.f.planes[1], sw, sh);
-                            let sad_v =
-                                block_sad(&self.f.source[2], cx0, cy0, &self.f.planes[2], sw, sh);
-                            scored[scored_len] = (best_y_mode, sad_u + sad_v);
-                            scored_len += 1;
-                        }
+                        modes.extend([0, 1, 2, 9, 12].map(|m| (m, 0)));
                     } else {
-                        for &m in ALL_UV_MODES {
-                            self.b.uv_mode = m;
-                            self.b.angle_delta_uv = 0;
-                            self.predict(1, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            self.predict(2, cx0, cy0, uv_screen_tx, 0, 0, uv_max_x, uv_max_y);
-                            let sad_u =
-                                block_sad(&self.f.source[1], cx0, cy0, &self.f.planes[1], sw, sh);
-                            let sad_v =
-                                block_sad(&self.f.source[2], cx0, cy0, &self.f.planes[2], sw, sh);
-                            scored[scored_len] = (m, sad_u + sad_v);
-                            scored_len += 1;
-                        }
+                        modes.extend(ALL_UV_MODES.iter().map(|&m| (m, 0)));
                     }
-                    scored[..scored_len].sort_by_key(|&(_, s)| s);
+                    if !modes.contains(&(best_y_mode, 0)) {
+                        modes.push((best_y_mode, 0));
+                    }
+                    if best_ad_y != 0 {
+                        modes.push((best_y_mode, best_ad_y));
+                    }
+                    let mut scored: Vec<_> = modes
+                        .into_iter()
+                        .map(|(mode, delta)| {
+                            self.b.uv_mode = mode;
+                            self.b.angle_delta_uv = delta;
+                            let sad: u64 = (1..3)
+                                .map(|p| {
+                                    self.predict(
+                                        p,
+                                        cx0,
+                                        cy0,
+                                        uv_screen_tx,
+                                        0,
+                                        0,
+                                        uv_max_x,
+                                        uv_max_y,
+                                    );
+                                    let (source, plane) = (&self.f.source[p], &self.f.planes[p]);
+                                    block_sad(source, cx0, cy0, plane, sw, sh)
+                                })
+                                .sum();
+                            ((mode, delta), sad)
+                        })
+                        .collect();
+                    scored.sort_by_key(|&(_, s)| s);
                     let keep = if self.f.speed == SpeedPreset::Medium {
                         1
                     } else {
                         3
                     };
-                    for &(m, _) in scored[..scored_len].iter().take(keep) {
-                        uv_candidates.push(m);
-                    }
+                    uv_candidates.extend(scored.iter().take(keep).map(|&(m, _)| m));
                 }
-                if !uv_candidates.contains(&DC_PRED) {
-                    uv_candidates.push(DC_PRED);
+                if !uv_candidates.contains(&(DC_PRED, 0)) {
+                    uv_candidates.push((DC_PRED, 0));
                 }
                 if cfl_allowed {
-                    uv_candidates.push(UV_CFL_PRED);
+                    uv_candidates.push((UV_CFL_PRED, 0));
                 }
             }
 
-            let cfl_alphas = if uv_candidates.contains(&UV_CFL_PRED) {
+            let cfl_alphas = if uv_candidates.contains(&(UV_CFL_PRED, 0)) {
                 let (au, av) = self.estimate_cfl_alphas();
                 if au == 0 && av == 0 {
-                    uv_candidates.retain(|&m| m != UV_CFL_PRED);
+                    uv_candidates.retain(|&(m, _)| m != UV_CFL_PRED);
                 }
                 (au, av)
             } else {
@@ -2499,7 +2499,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let mut uv_candidates: Vec<_> = uv_candidates.into_iter().map(|m| (m, None)).collect();
             if palette_flag.is_some() {
                 if let Some((palette, bits)) = self.search_palette(true) {
-                    uv_candidates.push((DC_PRED, Some((Arc::new(palette), bits))));
+                    uv_candidates.push(((DC_PRED, 0), Some((Arc::new(palette), bits))));
                 }
             }
             let single_uv = uv_candidates.len() == 1;
@@ -2509,12 +2509,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let mut best_uv_snap: Option<Snapshot<S>> = None;
             let n_uv = uv_candidates.len();
 
-            for (uv_idx, (uv_mode, palette)) in uv_candidates.into_iter().enumerate() {
+            for (uv_idx, ((uv_mode, delta), palette)) in uv_candidates.into_iter().enumerate() {
                 if !single_uv && uv_idx > 0 {
                     self.restore_chroma(r, c, bw4, bh4, after_y_snap.as_ref().unwrap());
                 }
                 self.b.uv_mode = uv_mode;
-                self.b.angle_delta_uv = 0;
+                self.b.angle_delta_uv = delta;
                 self.b.palettes[1] = palette.as_ref().map(|(p, _)| Arc::clone(p));
                 if uv_mode == UV_CFL_PRED {
                     self.b.cfl_alpha_u = cfl_alphas.0;
@@ -2551,12 +2551,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     uv_bits += self.cfl_alpha_bits(self.b.cfl_alpha_u, self.b.cfl_alpha_v);
                 }
                 if size >= BLOCK_8X8 && predict::is_directional(uv_mode) {
-                    uv_bits += sym_bits(&self.cdf.angle_delta[usize::from(uv_mode) - 1], 3);
+                    let angles = &self.cdf.angle_delta[usize::from(uv_mode) - 1];
+                    uv_bits += sym_bits(angles, (delta + 3) as usize);
                 }
                 let rd = (sse_u + sse_v) as f64 + self.lambda * uv_bits;
                 if rd < best_uv_rd {
                     best_uv_rd = rd;
                     best_uv_mode = uv_mode;
+                    best_ad_uv = delta;
                     best_uv_palette.clone_from(&self.b.palettes[1]);
                     best_cfl_u = self.b.cfl_alpha_u;
                     best_cfl_v = self.b.cfl_alpha_v;
@@ -2583,6 +2585,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             chroma_rd = best_uv_rd;
         }
         self.b.uv_mode = best_uv_mode;
+        self.b.angle_delta_uv = best_ad_uv;
         self.b.palettes[1] = best_uv_palette;
         self.b.cfl_alpha_u = best_cfl_u;
         self.b.cfl_alpha_v = best_cfl_v;
@@ -2620,7 +2623,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             uv_mode: best_uv_mode,
             cfl_alpha_u: best_cfl_u,
             cfl_alpha_v: best_cfl_v,
-            angle_delta_uv: 0,
+            angle_delta_uv: best_ad_uv,
             filter_intra_mode: best_fi,
             palettes: self.b.palettes.clone(),
             tx_size: best_tx_size,
