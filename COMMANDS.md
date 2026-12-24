@@ -22,6 +22,8 @@ cargo clippy -p heifer --no-default-features --features webp --all-targets -- -D
 cargo clippy -p heifer --no-default-features --features webp-encoder --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features tiff --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features tiff-encoder --all-targets -- -D warnings
+cargo clippy -p heifer --no-default-features --features png --all-targets -- -D warnings
+cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
 cargo clippy -p heifer --no-default-features --features heic,image --all-targets -- -D warnings
 ```
 
