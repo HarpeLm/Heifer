@@ -314,6 +314,10 @@ fn edge_filtered(
 ///
 /// `VERTICAL` is a compile-time constant so both the sample addressing and the outer/inner
 /// cache-friendly row-major traversal collapse with no per-sample branch.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     plane: &mut [T],
     first: u32,
@@ -600,6 +604,10 @@ fn transpose8x8<L: Copy>(m: [[L; 8]; 8]) -> [[L; 8]; 8] {
 
 /// Applies the chroma deblocking filter across vertical (`VERTICAL`) or horizontal edges of the
 /// rows of component `c` from `first` on.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     c: usize,
     plane: &mut [T],
@@ -789,6 +797,10 @@ pub(crate) fn sao<T: PlaneSample>(
 /// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
 /// before SAO, after one line above them (any samples for the first row) and, except at the
 /// bottom of the picture, before one line below them.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn sao_ctb_row<T: PlaneSample>(
     src: &[T],
     dst: &mut [T],
