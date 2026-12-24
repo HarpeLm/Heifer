@@ -320,6 +320,14 @@ Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défau
 | `v8_sea` | 1,28 → 1,21 | 0,92 → 0,87 | 0,98 → 0,93 |
 | **Moyenne géométrique** | **1,33 → 1,18** | **1,02 → 0,85** | **1,09 → 0,87** |
 
+### Résultat : 3 412 images AVIF du web
+
+| | 1T | 4T | 10T |
+|---|---:|---:|---:|
+| Temps total | 1,02 → 0,97 | 0,93 → 0,82 | 0,91 → 0,80 |
+| Moyenne géométrique, image par image | 1,08 → 1,03 | 0,93 → 0,80 | 0,84 → 0,72 |
+| Images où heifer est plus rapide | 29 → 45 % | 77 → 93 % | 85 → 96 % |
+
 **Pixels** : 2 496 comparaisons au bit près avec dav1d sur 1, 4 et 10 threads, et 3 412 images du web, sans aucune différence.
 
 ### Ce qui a compté
@@ -369,5 +377,6 @@ Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défau
 - **Vidéo, 1 thread** : l'écart est réparti entre la compensation de mouvement et les filtres. heifer exécute environ 1,3 à 1,5 fois plus d'instructions, faute d'instructions NEON que le Rust sûr n'atteint pas.
 - **Vidéo à tuiles** : proche de son rapport sur 1 thread, donc limitée par lui.
 - **Photos très filtrées, 1 thread** : une quinzaine d'images prises une à une restent entre 1,00 et 1,05. Le noyau CDEF en 8 bits occupe déjà les 4 unités vectorielles du M5.
+- **Images du web, 1 thread** : devant au total, mais 3 % derrière en moyenne géométrique : encore plus lent sur un peu plus de la moitié des images.
 - **Mémoire** : quelques flux dépassent encore dav1d de 0,4 à 1,7 Mo à 4 et 10 threads.
 - **Non mesuré** : x86-64, et la mémoire sous Linux.
