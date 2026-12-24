@@ -291,6 +291,11 @@ impl Area {
     }
 }
 
+/// The planes that `plane` stands for: both of chroma have the same predictions.
+fn alike(plane: usize) -> std::ops::Range<usize> {
+    plane..plane + 1 + usize::from(plane > 0)
+}
+
 /// The samples of a plane from the top left corner of a block, and its stride.
 pub(super) fn corner<S: Sample>(plane: &mut Plane<S>, x: usize, y: usize) -> (&mut [S], usize) {
     let start = plane.idx(x, y);
@@ -630,7 +635,7 @@ impl<S: Sample> TileDecoder<'_, S> {
         } else {
             15
         };
-        for plane in 0..1 + 2 * usize::from(self.b.has_chroma) {
+        for plane in 0..1 + usize::from(self.b.has_chroma) {
             let plane_size = self.residual_size(size, plane);
             let n4w = usize::from(NUM_4X4_BLOCKS_WIDE[plane_size]);
             let n4h = usize::from(NUM_4X4_BLOCKS_HIGH[plane_size]);
@@ -669,15 +674,14 @@ impl<S: Sample> TileDecoder<'_, S> {
                     max_y: ((self.f.mi_rows * 4) >> sy) - 1,
                     bit_depth: self.f.bit_depth,
                 };
-                if let Some(queue) = &mut self.queue {
-                    queue
-                        .row
-                        .batch
-                        .ops
-                        .push(Op::Intra(plane as u8, Intra::of(&intra)));
-                } else {
-                    let out = &mut self.f.planes[plane];
-                    predict::predict_intra(out, &intra, &mut self.paint.intra);
+                for plane in alike(plane) {
+                    if let Some(queue) = &mut self.queue {
+                        let op = Op::Intra(plane as u8, Intra::of(&intra));
+                        queue.row.batch.ops.push(op);
+                    } else {
+                        let out = &mut self.f.planes[plane];
+                        predict::predict_intra(out, &intra, &mut self.paint.intra);
+                    }
                 }
             }
             let (mut cand_row, mut cand_col) = ((row >> sy) << sy, (col >> sx) << sx);
@@ -774,7 +778,7 @@ impl<S: Sample> TileDecoder<'_, S> {
         } else {
             Blend::InterIntra(first, b.interintra_mode)
         };
-        let op = Inter {
+        let mut op = Inter {
             plane: plane as u8,
             x,
             y,
@@ -786,14 +790,20 @@ impl<S: Sample> TileDecoder<'_, S> {
             queue
                 .row
                 .needs(&self.f.refs, &op.blend, self.f.sub(plane), (x, y), (w, h));
-            if self.b.ref_frame[1] == INTRA_FRAME {
-                queue.row.batch.ops.push(Op::InterIntra(Box::new(op)));
-            } else {
-                queue.row.moves.ops.push(Move::Block(op));
+            for plane in alike(plane) {
+                op.plane = plane as u8;
+                if self.b.ref_frame[1] == INTRA_FRAME {
+                    queue.row.batch.ops.push(Op::InterIntra(Box::new(op)));
+                } else {
+                    queue.row.moves.ops.push(Move::Block(op));
+                }
             }
         } else {
-            let out = corner(&mut self.f.planes[plane], x, y);
-            self.paint.inter.block(out, &self.f.refs, &op);
+            for plane in alike(plane) {
+                op.plane = plane as u8;
+                let out = corner(&mut self.f.planes[plane], x, y);
+                self.paint.inter.block(out, &self.f.refs, &op);
+            }
         }
         if self.b.motion_mode == OBMC {
             self.overlapped(plane, w, h)?;
@@ -938,7 +948,7 @@ impl<S: Sample> TileDecoder<'_, S> {
     ) -> Result<(), Error> {
         let (sx, sy) = self.plane_sub(plane);
         let (x, y) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
-        let op = Overlap {
+        let mut op = Overlap {
             plane: plane as u8,
             x,
             y,
@@ -952,10 +962,16 @@ impl<S: Sample> TileDecoder<'_, S> {
             queue
                 .row
                 .needs(&self.f.refs, &blend, (sx, sy), (x, y), (w, h));
-            queue.row.moves.ops.push(Move::Overlap(op));
+            for plane in alike(plane) {
+                op.plane = plane as u8;
+                queue.row.moves.ops.push(Move::Overlap(op));
+            }
         } else {
-            let out = corner(&mut self.f.planes[plane], x, y);
-            self.paint.inter.overlap(out, &self.f.refs, &op);
+            for plane in alike(plane) {
+                op.plane = plane as u8;
+                let out = corner(&mut self.f.planes[plane], x, y);
+                self.paint.inter.overlap(out, &self.f.refs, &op);
+            }
         }
         Ok(())
     }
