@@ -6,7 +6,7 @@
 //! Stage 3 (`emit_tile`) writes the final tile bitstream from `TileDecisions` plus the frame-level
 //! CDEF and loop-restoration parameters chosen in Stage 2.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use heifer_av1_dec::cdf_tables::Cdfs;
 use heifer_av1_dec::predict::{self, DC_PRED, IntraBlock, Plane, Sample, Scratch};
@@ -26,7 +26,6 @@ use heifer_av1_dec::spec_tables::{
     TX_TYPE_INTER_INV_SET3, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH,
     TX_WIDTH_LOG2,
 };
-use heifer_av1_dec::symbol::adapt;
 use heifer_av1_dec::transform::{DCT_DCT, IDTX, inverse_2d_into};
 
 use crate::encoder::SpeedPreset;
@@ -348,8 +347,6 @@ pub(crate) struct BlockDecision {
     angle_delta_uv: i32,
     filter_intra_mode: Option<u8>,
     palettes: [Option<Arc<Palette>>; 2],
-    /// The context of `has_palette_y`.
-    palette_ctx: usize,
     tx_size: usize,
     tx_depth: usize,
     txbs: Vec<TxBlock>,
@@ -431,9 +428,7 @@ impl<S: Sample> Default for RegionSnapshot<S> {
     }
 }
 
-// Analysis adapts the block skip CDF between superblocks, but the coefficient
-// CDFs stay fixed until tile emission. Share their bit costs across transform
-// trials, keeping the tables local to the tile's initial CDFs.
+/// The bits of the symbols of coefficients, with the CDFs of the current superblock.
 struct TrellisCosts {
     base: [[f64; 4]; 42],
     br: [[f64; 4]; 21],
@@ -453,6 +448,179 @@ impl TrellisCosts {
             base_eob: cdf.coeff_base_eob[tx_ctx][ptype].map(|c| costs(&c)),
             extra: cdf.eob_extra[tx_ctx][ptype].map(|c| costs(&c)),
         }
+    }
+
+    /// The bits of `coeff_br` and of the escape code for `level`, over 2.
+    #[inline]
+    fn high(&self, ctx: usize, level: u32) -> f64 {
+        let br = &self.br[ctx];
+        let rest = level.min(15) - 3;
+        // Each symbol of 3 says that another follows, up to 4.
+        let mut bits = f64::from(rest / 3) * br[3];
+        if rest < 12 {
+            bits += br[rest as usize % 3];
+        }
+        if level > 14 {
+            bits += f64::from(2 * (32 - (level - 14).leading_zeros()) - 1);
+        }
+        bits
+    }
+}
+
+/// A coefficient in coding order.
+struct Coeff {
+    /// Its index in the coefficients.
+    pos: u16,
+    /// Its index in the levels already coded ([`Order::near`]).
+    at: u16,
+    /// What its place adds to the context of `coeff_base`, or [`FIXED`](Self::FIXED).
+    base: u8,
+    /// What its place adds to the context of `coeff_br`.
+    br: u8,
+}
+
+impl Coeff {
+    /// The context of `coeff_base` is 0, whatever the levels around.
+    const FIXED: u8 = u8::MAX;
+}
+
+/// The coding order of a transform block, with what depends only on places.
+struct Order {
+    places: Vec<Coeff>,
+    /// For each coefficient, 1 more than its index in `places`.
+    rank: Vec<i32>,
+    /// For each number of places, 1 more than the highest `pos` among them.
+    reach: Vec<u16>,
+    /// The offsets, in the levels already coded, of those that contexts look at: three for
+    /// `coeff_base` and `coeff_br`, then two for `coeff_base` only.
+    near: [usize; 5],
+    /// 1 more than the highest of `near`.
+    window: usize,
+    /// The length of the levels already coded, whose rows have 4 more columns than the block.
+    coded: usize,
+}
+
+impl Order {
+    /// The order of `tx` with `tx_type`.
+    fn of(tx: usize, tx_type: u8) -> &'static Self {
+        static ORDERS: [[OnceLock<Order>; 3]; 19] = [const { [const { OnceLock::new() }; 3] }; 19];
+        let class = tx_class(tx_type);
+        ORDERS[tx][class].get_or_init(|| Self::new(tx, class, scan(tx, tx_type)))
+    }
+
+    fn new(tx: usize, class: usize, scan: &[u16]) -> Self {
+        let adjusted = usize::from(ADJUSTED_TX_SIZE[tx]);
+        let (w, h) = (
+            usize::from(TX_WIDTH[adjusted]),
+            usize::from(TX_HEIGHT[adjusted]),
+        );
+        let stride = w + 4;
+        let place = |&pos: &u16| {
+            let (row, col) = (usize::from(pos) / w, usize::from(pos) % w);
+            let (base, first) = match class {
+                TX_CLASS_2D if pos == 0 => (Coeff::FIXED, true),
+                TX_CLASS_2D => (
+                    COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)],
+                    row < 2 && col < 2,
+                ),
+                TX_CLASS_HORIZ => (COEFF_BASE_POS_CTX_OFFSET[col.min(2)], col == 0),
+                _ => (COEFF_BASE_POS_CTX_OFFSET[row.min(2)], row == 0),
+            };
+            Coeff {
+                pos,
+                at: (row * stride + col) as u16,
+                base,
+                br: match (pos, first) {
+                    (0, _) => 0,
+                    (_, true) => 7,
+                    _ => 14,
+                },
+            }
+        };
+        let mut rank = vec![0; scan.len()];
+        let mut reach = vec![0];
+        for (i, &pos) in scan.iter().enumerate() {
+            rank[usize::from(pos)] = i as i32 + 1;
+            reach.push(reach[i].max(pos + 1));
+        }
+        let near = match class {
+            TX_CLASS_2D => [1, stride, stride + 1, 2, 2 * stride],
+            TX_CLASS_HORIZ => [1, stride, 2, 3, 4],
+            _ => [1, stride, 2 * stride, 3 * stride, 4 * stride],
+        };
+        Self {
+            places: scan.iter().map(place).collect(),
+            rank,
+            reach,
+            near,
+            window: near.into_iter().max().unwrap_or(0) + 1,
+            coded: stride * (h + 4),
+        }
+    }
+
+    /// 1 more than the index in `places` of the last of `levels` that is not 0.
+    fn eob(&self, levels: &[i32]) -> usize {
+        let ranks = levels.iter().zip(&self.rank);
+        let last = ranks.fold(0, |last, (&l, &rank)| {
+            last.max(if l == 0 { 0 } else { rank })
+        });
+        last as usize
+    }
+
+    /// How `coded` holds a level: what `coeff_base` contexts add up in the low bits, and what
+    /// `coeff_br` contexts add up in the high ones.
+    fn packed(level: u32) -> u8 {
+        (level.min(3) | level.min(15) << 4) as u8
+    }
+
+    /// The contexts of `coeff_base` and `coeff_br` at `place`, from the levels already coded.
+    #[inline]
+    fn contexts(&self, place: &Coeff, coded: &[u8]) -> (usize, usize) {
+        let at = usize::from(place.at);
+        let around = &coded[at..][..self.window];
+        let [a, b, c, d, e] = self.near.map(|n| u32::from(around[n]));
+        let three = a + b + c;
+        let base = if place.base == Coeff::FIXED {
+            0
+        } else {
+            let sum = (three + d + e) & 15;
+            usize::from(place.base) + sum.div_ceil(2).min(4) as usize
+        };
+        let br = usize::from(place.br) + (three >> 4).div_ceil(2).min(6) as usize;
+        (base, br)
+    }
+}
+
+/// The CDF of `eobPt` for a transform of size `tx`.
+fn eob_pt_cdf(c: &Cdfs, tx: usize, ptype: usize, class: usize) -> &[u16] {
+    let ctx = usize::from(class != TX_CLASS_2D);
+    match TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5) {
+        4 => &c.eob_pt_16[ptype][ctx],
+        5 => &c.eob_pt_32[ptype][ctx],
+        6 => &c.eob_pt_64[ptype][ctx],
+        7 => &c.eob_pt_128[ptype][ctx],
+        8 => &c.eob_pt_256[ptype][ctx],
+        9 => &c.eob_pt_512[ptype],
+        _ => &c.eob_pt_1024[ptype],
+    }
+}
+
+/// `eobPt` of a last coefficient at `eob - 1`.
+fn eob_pt(eob: usize) -> usize {
+    if eob <= 2 {
+        eob
+    } else {
+        (eob - 1).ilog2() as usize + 2
+    }
+}
+
+/// The context of `coeff_base_eob` in a block of `area` coefficients.
+fn eob_ctx(eob: usize, area: usize) -> usize {
+    match eob - 1 {
+        0 => 0,
+        c if c <= area / 8 => 1,
+        c if c <= area / 4 => 2,
+        _ => 3,
     }
 }
 
@@ -897,9 +1065,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         // With variance-based segmentation, high-contrast edges already get coarser
         // quantization. Penalizing bits as heavily in the mode and partition search
         // loses detail there. Keep the per-segment trellis costs below unchanged.
-        // On 60 pictures, 0.015 gave larger files than 0.020 at equal SSIM (0.5% on photos).
+        // Set on 60 pictures, along with the lambdas of `rdoq_trellis` and the factor of
+        // `best_palette`, for the smallest files at equal SSIM, PSNR and SSIMULACRA2.
         let lambda = if f.bit_depth == 8 && f.seg_q_deltas.is_some() {
-            (0.020 * q_step_sq).max(0.01)
+            (0.027 * q_step_sq).max(0.01)
         } else {
             compute_lambda(f.base_q_idx)
         };
@@ -971,15 +1140,38 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
     /// Stage 1: chooses adaptive partitions, modes, transform types/sizes and reconstructs planes.
     pub(crate) fn analyze(mut self) -> AnalyzedTile {
         let mut superblocks = Vec::new();
+        // Codes each superblock once chosen, only for the CDFs the next one starts from: the filters
+        // that the final coding also writes are not known yet.
+        let (rows, cols) = (
+            (self.row_start, self.row_end),
+            (self.col_start, self.col_end),
+        );
+        let mut state = EmitState::for_tile(self.f, rows.0, rows.1, cols.0, cols.1);
+        let no_units = Default::default();
+        let start = self.cdf.clone();
+        let mut emitter = TileEmitter::new(
+            rows,
+            cols,
+            &mut state,
+            0,
+            &[],
+            0,
+            None,
+            &no_units,
+            Some(&start),
+        );
         for r in (self.row_start..self.row_end).step_by(16) {
             for p in 0..3 {
                 self.left_level[p].fill(0);
                 self.left_dc[p].fill(0);
             }
+            emitter.start_row();
             for c in (self.col_start..self.col_end).step_by(16) {
                 self.clear_block_decoded_flags(r, c);
                 let (node, _) = self.choose_partition(r, c, BLOCK_64X64);
-                self.update_cdf_tree(&node);
+                emitter.emit_partition(&node);
+                self.cdf.clone_from(&emitter.cdf);
+                self.trellis_costs = Default::default();
                 crate::progress::tick();
                 superblocks.push((r, c, node));
             }
@@ -990,49 +1182,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             col_start: self.col_start,
             col_end: self.col_end,
             superblocks,
-        }
-    }
-
-    /// Updates `self.cdf` cleanly along a finalized superblock tree so following superblocks have
-    /// accurate probability estimates without cloning `Cdfs` during small block RDO searches.
-    fn update_cdf_tree(&mut self, node: &PartitionNode) {
-        match node {
-            PartitionNode::Leaf(b) => {
-                // Lightweight CDF touch for block skip / y_mode / uv_mode across SBs.
-                let skip = b.txbs.iter().all(|t| t.eob == 0);
-                let f = &*self.f;
-                let mut ctx = 0;
-                if b.avail_u {
-                    ctx += usize::from(f.skips[f.mi(b.row - 1, b.col)]);
-                }
-                if b.avail_l {
-                    ctx += usize::from(f.skips[f.mi(b.row, b.col - 1)]);
-                }
-                adapt(&mut self.cdf.skip[ctx], usize::from(skip));
-                if self.f.repeats.is_some() {
-                    adapt(&mut self.cdf.intrabc, usize::from(b.is_inter));
-                }
-                if self.f.screen_content && !b.is_inter && palette_size(b.size) {
-                    let size_ctx = palette_size_ctx(b.size);
-                    let [y, uv] = &b.palettes;
-                    if b.y_mode == DC_PRED {
-                        let cdf = &mut self.cdf.palette_y_mode[size_ctx][b.palette_ctx];
-                        adapt(cdf, usize::from(y.is_some()));
-                    }
-                    if b.has_chroma && b.uv_mode == DC_PRED {
-                        let cdf = &mut self.cdf.palette_uv_mode[usize::from(y.is_some())];
-                        adapt(cdf, usize::from(uv.is_some()));
-                    }
-                    for palette in b.palettes.iter().flatten() {
-                        palette.adapt(&mut self.cdf, size_ctx);
-                    }
-                }
-            }
-            PartitionNode::Branch { children, .. } => {
-                for ch in children {
-                    self.update_cdf_tree(ch);
-                }
-            }
         }
     }
 
@@ -2190,7 +2339,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     };
                     header_bits += sym_bits(cdf, depth);
                 }
-                let psy_cost = 0.8 * self.lambda.sqrt() * (psy as f64);
+                let psy_cost = 0.5 * self.lambda.sqrt() * (psy as f64);
                 let rd = sse as f64 + psy_cost + self.lambda * (header_bits + coeff_bits);
                 if rd < best_luma_rd {
                     best_luma_rd = rd;
@@ -2474,7 +2623,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             angle_delta_uv: 0,
             filter_intra_mode: best_fi,
             palettes: self.b.palettes.clone(),
-            palette_ctx: palette_ctx.unwrap_or(0),
             tx_size: best_tx_size,
             tx_depth: best_tx_depth,
             txbs: all_txbs,
@@ -2504,10 +2652,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (row, col) = (b.row - self.row_start, b.col - self.col_start);
         let cache = self.palettes.cache(plane, row, col, b.avail_u, b.avail_l);
         let size_ctx = palette_size_ctx(b.size);
-        // The estimate misses a part of what the indices cost. On 30 pictures, factors of 1.0, 1.15
-        // and 1.5 gave larger files on average at equal SSIM.
+        // The estimate misses a part of what the indices cost.
         colors.best_palette(self.lambda, |p| {
-            1.3 * p.bits(&self.cdf, size_ctx, &cache, self.f.bit_depth)
+            1.15 * p.bits(&self.cdf, size_ctx, &cache, self.f.bit_depth)
         })
     }
 
@@ -2851,7 +2998,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         angle_delta_uv: 0,
                         filter_intra_mode: None,
                         palettes: [None, None],
-                        palette_ctx: 0,
                         tx_size: chosen_tx_size,
                         tx_depth: chosen_tx_depth,
                         txbs: Vec::new(),
@@ -2994,7 +3140,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 angle_delta_uv: 0,
                 filter_intra_mode: None,
                 palettes: [None, None],
-                palette_ctx: 0,
                 tx_size: final_tx_size,
                 tx_depth: final_tx_depth,
                 txbs: all_txbs,
@@ -3121,7 +3266,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 angle_delta_uv: 0,
                 filter_intra_mode: None,
                 palettes: [None, None],
-                palette_ctx: 0,
                 tx_size,
                 tx_depth: 0,
                 txbs: Vec::new(),
@@ -3528,7 +3672,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 vis.1,
             );
             let luma_rd = sse as f64
-                + 0.8 * self.lambda.sqrt() * psy as f64
+                + 0.5 * self.lambda.sqrt() * psy as f64
                 + self.lambda * (bits + 1.5 * depth as f64);
             let empty = txbs.iter().all(|t| t.eob == 0);
             if luma_rd < rd {
@@ -3608,7 +3752,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             angle_delta_uv: 0,
             filter_intra_mode: None,
             palettes: [None, None],
-            palette_ctx: 0,
             tx_size: if skip { max_tx } else { self.b.tx_size },
             tx_depth: if skip { 0 } else { depth },
             txbs,
@@ -3872,12 +4015,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if t.eob > 0 {
                 self.reconstruct(&t);
             }
-            let bits = self.estimate_txb_bits(&t);
+            let bits = self.txb_bits(&t);
             (t, bits)
         } else {
             let t0 = self.quantize(plane, start_x, start_y, tx, DCT_DCT);
             if t0.eob == 0 {
-                let bits = self.estimate_txb_bits(&t0);
+                let bits = self.txb_bits(&t0);
                 (t0, bits)
             } else {
                 let p = &self.f.planes[plane];
@@ -3896,7 +4039,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     w,
                     h,
                 );
-                let bits0 = self.estimate_txb_bits(&t0);
+                let bits0 = self.txb_bits(&t0);
                 let mut best_rd = sse0 as f64 + self.lambda * bits0;
                 let mut best_t = t0;
                 let mut best_bits = bits0;
@@ -3944,7 +4087,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         w,
                         h,
                     );
-                    let bits = self.estimate_txb_bits(&t);
+                    let bits = self.txb_bits(&t);
                     let rd = sse as f64 + self.lambda * bits;
                     last_tried = tx_type;
                     if rd < best_rd {
@@ -4098,23 +4241,18 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
         let sse_scale =
             ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64);
-        // Half these lambdas gave files 1.5-2.6% larger at equal PSNR and up to 0.6% larger at
-        // equal SSIM (four photos, Medium and Slow).
+        // Lower than `self.lambda`: dropping coefficients blurs more than the squared error says.
         let lambda = if self.f.base_q_idx >= 120 {
-            0.20 * self.block_lambda()
+            0.14 * self.block_lambda()
         } else {
-            0.40 * self.block_lambda()
+            0.28 * self.block_lambda()
         };
-        let scan_order = &scan(tx, tx_type)[..eob];
+        let order = Order::of(tx, tx_type);
+        let places = &order.places[..eob];
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
         let class = tx_class(tx_type);
-        let adj = usize::from(ADJUSTED_TX_SIZE[tx]);
-        let bwl = u32::from(TX_WIDTH_LOG2[adj]);
-        let txh = 1usize << TX_HEIGHT_LOG2[adj];
-        let txw = 1usize << bwl;
-        let stride = txw + 4;
-        self.rdoq_coded[..stride * (txh + 4)].fill(0);
+        self.rdoq_coded[..order.coded].fill(0);
 
         let all_zero_ctx = self.all_zero_ctx(plane, tx, start_x >> 2, start_y >> 2);
         let skip_bits_0 = sym_bits(&self.cdf.txb_skip[tx_ctx][all_zero_ctx], 0);
@@ -4125,55 +4263,21 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             0.0
         };
         let dc_ctx = self.dc_sign_ctx(plane, tx, start_x >> 2, start_y >> 2);
-        let multisize = u32::from(TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5)) - 4;
-        let eob_pt_ctx = usize::from(class != TX_CLASS_2D);
-        let eob_pt_cdf: &[u16] = match multisize {
-            0 => &self.cdf.eob_pt_16[ptype][eob_pt_ctx],
-            1 => &self.cdf.eob_pt_32[ptype][eob_pt_ctx],
-            2 => &self.cdf.eob_pt_64[ptype][eob_pt_ctx],
-            3 => &self.cdf.eob_pt_128[ptype][eob_pt_ctx],
-            4 => &self.cdf.eob_pt_256[ptype][eob_pt_ctx],
-            5 => &self.cdf.eob_pt_512[ptype],
-            _ => &self.cdf.eob_pt_1024[ptype],
-        };
-        let area = txh * txw;
+        let eob_pt_cdf = eob_pt_cdf(&self.cdf, tx, ptype, class);
+        let area = order.places.len();
         let qm = self.qm_slice(plane, tx, tx_type);
         let costs = self.trellis_costs[tx_ctx][ptype]
             .get_or_insert_with(|| Box::new(TrellisCosts::new(&self.cdf, tx_ctx, ptype)));
-        let (close, far) = match class {
-            TX_CLASS_2D => ([(0, 1), (1, 0), (1, 1)], [(0, 2), (2, 0)]),
-            TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)]),
-            _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)]),
-        };
         let mut total_d_zero = 0.0f64;
-        for (i, &pos) in scan_order.iter().enumerate().rev() {
-            let p = usize::from(pos);
-            let (row, col) = (p >> bwl, p & (txw - 1));
+        for (i, place) in places.iter().enumerate().rev() {
+            let p = usize::from(place.pos);
             let c_raw = self.coeff_buf[p];
             let c_abs = f64::from(c_raw.unsigned_abs()) * (1.0 / 16.0);
             let d0 = sse_scale * c_abs * c_abs;
             self.rdoq_d_zero[i] = d0;
             total_d_zero += d0;
 
-            let first = match class {
-                TX_CLASS_2D => row < 2 && col < 2,
-                TX_CLASS_HORIZ => col == 0,
-                _ => row == 0,
-            };
-            let at =
-                |(r, c): (usize, usize)| u32::from(self.rdoq_coded[(row + r) * stride + col + c]);
-            let near = close.map(at);
-            let mag_base: u32 = near.iter().map(|&v| v.min(3)).sum::<u32>()
-                + far.map(at).iter().map(|&v| v.min(3)).sum::<u32>();
-            let base_ctx_off = ((mag_base + 1) >> 1).min(4) as usize;
-            let base_ctx = match class {
-                TX_CLASS_2D if p == 0 => 0,
-                TX_CLASS_2D => {
-                    base_ctx_off + usize::from(COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)])
-                }
-                TX_CLASS_HORIZ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
-                _ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
-            };
+            let (base_ctx, br_ctx) = order.contexts(place, &self.rdoq_coded[..]);
             let base_cost = &costs.base[base_ctx];
 
             let l_init = self.dequant_buf[p].unsigned_abs();
@@ -4187,14 +4291,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if let Some(m) = qm {
                 q = (q * u32::from(m[p]) + 16) >> 5;
             }
-            let mag_br: u32 = near.iter().sum();
-            let mag_br = ((mag_br + 1) >> 1).min(6) as usize;
-            let br_ctx = match (p, first) {
-                (0, _) => mag_br,
-                (_, true) => mag_br + 7,
-                _ => mag_br + 14,
-            };
-            let br_cost = &costs.br[br_ctx];
             let sign_bits = if p == 0 {
                 sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
             } else {
@@ -4220,24 +4316,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     let deq = f64::from((cand.wrapping_mul(q) & 0xFF_FFFF) >> shift);
                     let diff = c_abs - deq;
                     let d = sse_scale * diff * diff;
-                    let mut br_bits = 0.0f64;
-                    let capped = cand.min(15);
-                    if capped > 2 {
-                        let mut rest = capped - 3;
-                        for _ in 0..4 {
-                            let br = rest.min(3);
-                            br_bits += br_cost[br as usize];
-                            rest -= br;
-                            if br < 3 {
-                                break;
-                            }
-                        }
-                    }
-                    if cand > 14 {
-                        let x = cand - 14;
-                        let length = 32 - x.leading_zeros();
-                        br_bits += f64::from(2 * length - 1);
-                    }
+                    let br_bits = if cand > 2 {
+                        costs.high(br_ctx, cand)
+                    } else {
+                        0.0
+                    };
                     (d, base_bits + sign_bits + br_bits)
                 };
                 let rd = d + lambda * r;
@@ -4256,18 +4339,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             } else {
                 best_l as i32
             };
-            self.rdoq_coded[row * stride + col] = best_l.min(15) as u8;
+            self.rdoq_coded[usize::from(place.at)] = Order::packed(best_l);
             if best_l > 0 {
-                let eob_ctx = if i == 0 {
-                    0
-                } else if i <= area / 8 {
-                    1
-                } else if i <= area / 4 {
-                    2
-                } else {
-                    3
-                };
-                let eob_base = costs.base_eob[eob_ctx][best_l.min(3) as usize - 1];
+                let eob_base = costs.base_eob[eob_ctx(i + 1, area)][best_l.min(3) as usize - 1];
                 self.rdoq_eob_diff[i] = eob_base - best_base_bits;
             } else {
                 self.rdoq_eob_diff[i] = 0.0;
@@ -4278,16 +4352,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut best_eob = 0usize;
         let mut prefix_rd = 0.0f64;
         let mut prefix_d0 = 0.0f64;
-        for (k, &pos) in scan_order.iter().enumerate() {
+        for (k, place) in places.iter().enumerate() {
             prefix_rd += self.rdoq_rd_kept[k];
             prefix_d0 += self.rdoq_d_zero[k];
-            if self.dequant_buf[usize::from(pos)] != 0 {
+            if self.dequant_buf[usize::from(place.pos)] != 0 {
                 let cand_eob = k + 1;
-                let eob_pt = if cand_eob <= 2 {
-                    cand_eob
-                } else {
-                    (cand_eob - 1).ilog2() as usize + 2
-                };
+                let eob_pt = eob_pt(cand_eob);
                 let mut eob_bits = skip_bits_0
                     + tx_type_bits
                     + sym_bits(eob_pt_cdf, eob_pt - 1)
@@ -4304,36 +4374,52 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
         }
-        for &pos in &scan_order[best_eob..] {
-            self.dequant_buf[usize::from(pos)] = 0;
+        for place in &places[best_eob..] {
+            self.dequant_buf[usize::from(place.pos)] = 0;
         }
         best_eob
     }
 
-    fn estimate_txb_bits(&self, t: &TxBlock) -> f64 {
-        let tx = t.tx;
+    /// The bits of `t` with the CDFs of the current superblock.
+    fn txb_bits(&mut self, t: &TxBlock) -> f64 {
+        let (plane, tx, eob) = (t.plane, t.tx, t.eob);
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
-        let ctx = self.all_zero_ctx(t.plane, tx, t.start_x >> 2, t.start_y >> 2);
-        let mut bits = sym_bits(&self.cdf.txb_skip[tx_ctx][ctx], usize::from(t.eob == 0));
-        if t.eob == 0 {
+        let ptype = usize::from(plane > 0);
+        let ctx = self.all_zero_ctx(plane, tx, t.start_x >> 2, t.start_y >> 2);
+        let mut bits = sym_bits(&self.cdf.txb_skip[tx_ctx][ctx], usize::from(eob == 0));
+        if eob == 0 {
             return bits;
         }
-        if t.plane == 0 && self.f.base_q_idx > 0 {
+        if plane == 0 && self.f.base_q_idx > 0 {
             bits += self.tx_type_bits(tx, t.tx_type);
         }
-        let scan_order = &scan(tx, t.tx_type)[..t.eob];
-        bits += 2.0
-            + if t.eob > 0 {
-                fast_log2_u32(t.eob as u32)
+        let class = tx_class(t.tx_type);
+        let costs = self.trellis_costs[tx_ctx][ptype]
+            .get_or_insert_with(|| Box::new(TrellisCosts::new(&self.cdf, tx_ctx, ptype)));
+        let eob_pt = eob_pt(eob);
+        bits += sym_bits(eob_pt_cdf(&self.cdf, tx, ptype, class), eob_pt - 1);
+        if eob_pt >= 3 {
+            let extra = eob - ((1 << (eob_pt - 2)) + 1);
+            bits += costs.extra[eob_pt - 3][(extra >> (eob_pt - 3)) & 1] + (eob_pt - 3) as f64;
+        }
+        let order = Order::of(tx, t.tx_type);
+        let coded = &mut self.rdoq_coded[..order.coded];
+        coded.fill(0);
+        for (i, place) in order.places[..eob].iter().enumerate().rev() {
+            let (base_ctx, br_ctx) = order.contexts(place, coded);
+            let level = t.levels[usize::from(place.pos)].unsigned_abs();
+            bits += if i + 1 == eob {
+                costs.base_eob[eob_ctx(eob, order.places.len())][level.min(3) as usize - 1]
             } else {
-                0.0
+                costs.base[base_ctx][level.min(3) as usize]
             };
-        for &pos in scan_order {
-            let q = t.levels[usize::from(pos)].unsigned_abs();
-            if q == 0 {
+            if level > 0 {
+                // The sign.
                 bits += 1.0;
-            } else {
-                bits += 2.5 + if q > 2 { 2.0 + fast_log2_u32(q) } else { 0.0 };
+                coded[usize::from(place.at)] = Order::packed(level);
+                if level > 2 {
+                    bits += costs.high(br_ctx, level);
+                }
             }
         }
         bits
@@ -4688,13 +4774,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
         let coeff_len = tw * th;
-        let scan_order = scan(tx, tx_type);
+        let order = Order::of(tx, tx_type);
         if self.f.base_q_idx == 0 {
             let wht = fwht4x4(residual);
-            let eob = scan_order
-                .iter()
-                .rposition(|&pos| wht[usize::from(pos)] != 0)
-                .map_or(0, |i| i + 1);
+            let eob = order.eob(&wht);
             let levels = if eob == 0 { Vec::new() } else { wht.to_vec() };
             return TxBlock {
                 plane,
@@ -4830,14 +4913,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
         }
-        let mut eob = if !any_nz {
-            0
-        } else {
-            scan_order
-                .iter()
-                .rposition(|&pos| dequant_buf[usize::from(pos)] != 0)
-                .map_or(0, |i| i + 1)
-        };
+        let mut eob = if any_nz { order.eob(dequant_buf) } else { 0 };
         if !self.skip_rdoq
             && ((self.f.speed == SpeedPreset::Slow && eob > 1)
                 || (self.f.speed == SpeedPreset::Medium
@@ -4846,22 +4922,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         {
             eob = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, dc_q, ac_q, shift, eob);
         }
-        let levels = if eob == 0 {
-            Vec::new()
-        } else {
-            let max_pos = scan_order[..eob]
-                .iter()
-                .map(|&p| usize::from(p))
-                .max()
-                .unwrap_or(0);
-            self.dequant_buf[..=max_pos].to_vec()
-        };
+        let levels = self.dequant_buf[..usize::from(order.reach[eob])].to_vec();
         TxBlock {
             plane,
             start_x,
             start_y,
             tx,
-            tx_type,
+            // An empty block has no type in the file, and chroma takes its types from luma.
+            tx_type: if eob == 0 { DCT_DCT } else { tx_type },
             eob,
             levels,
         }
@@ -5034,50 +5102,22 @@ pub(crate) fn emit_tile(
     lr_units: &[Vec<LrUnit>; 3],
     init_cdf: Option<&Cdfs>,
 ) -> (Vec<u8>, Box<Cdfs>) {
-    let above = (tile.col_end - tile.col_start).next_multiple_of(32) + 32;
-    let left = (tile.row_end - tile.row_start).next_multiple_of(32) + 32;
-    let enable_cdef = f.base_q_idx > 0 && !cdef_idx.is_empty();
-    let lr_emitted = std::array::from_fn(|p| vec![false; lr_units[p].len()]);
-    let mut emitter = TileEmitter {
-        enc: SymbolEncoder::new(false),
-        cdf: init_cdf
-            .cloned()
-            .map(Box::new)
-            .unwrap_or_else(|| Cdfs::new(q_ctx(f.base_q_idx))),
-        row_start: tile.row_start,
-        row_end: tile.row_end,
-        col_start: tile.col_start,
-        col_end: tile.col_end,
-        above_level: std::array::from_fn(|_| vec![0; above]),
-        above_dc: std::array::from_fn(|_| vec![0; above]),
-        left_level: std::array::from_fn(|_| vec![0; left]),
-        left_dc: std::array::from_fn(|_| vec![0; left]),
-        palettes: if f.screen_content {
-            Neighbours::new(above, left)
-        } else {
-            Neighbours::default()
-        },
-        b: Block::default(),
-        enable_cdef,
+    let mut emitter = TileEmitter::new(
+        (tile.row_start, tile.row_end),
+        (tile.col_start, tile.col_end),
+        f,
         cdef_bits,
         cdef_idx,
         cdef_stride,
-        cdef_emitted: vec![false; cdef_idx.len().max(1)],
         restoration,
         lr_units,
-        ref_lr_wiener: [[[3, -7, 15]; 2]; 3],
-        ref_sgr_xqd: [[-32, 31]; 3],
-        lr_emitted,
-        f,
-    };
+        init_cdf,
+    );
     let mut cur_r = usize::MAX;
     for &(r, c, ref node) in &tile.superblocks {
         if r != cur_r {
             cur_r = r;
-            for p in 0..3 {
-                emitter.left_level[p].fill(0);
-                emitter.left_dc[p].fill(0);
-            }
+            emitter.start_row();
         }
         emitter.emit_lr(r, c);
         emitter.emit_partition(node);
@@ -5087,7 +5127,65 @@ pub(crate) fn emit_tile(
     (bytes, emitter.cdf)
 }
 
-impl TileEmitter<'_> {
+impl<'a> TileEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rows: (usize, usize),
+        cols: (usize, usize),
+        f: &'a mut EmitState,
+        cdef_bits: u8,
+        cdef_idx: &'a [i8],
+        cdef_stride: usize,
+        restoration: Option<LrParams>,
+        lr_units: &'a [Vec<LrUnit>; 3],
+        init_cdf: Option<&Cdfs>,
+    ) -> Self {
+        let above = (cols.1 - cols.0).next_multiple_of(32) + 32;
+        let left = (rows.1 - rows.0).next_multiple_of(32) + 32;
+        let enable_cdef = f.base_q_idx > 0 && !cdef_idx.is_empty();
+        let lr_emitted = std::array::from_fn(|p| vec![false; lr_units[p].len()]);
+        Self {
+            enc: SymbolEncoder::new(false),
+            cdf: init_cdf
+                .cloned()
+                .map(Box::new)
+                .unwrap_or_else(|| Cdfs::new(q_ctx(f.base_q_idx))),
+            row_start: rows.0,
+            row_end: rows.1,
+            col_start: cols.0,
+            col_end: cols.1,
+            above_level: std::array::from_fn(|_| vec![0; above]),
+            above_dc: std::array::from_fn(|_| vec![0; above]),
+            left_level: std::array::from_fn(|_| vec![0; left]),
+            left_dc: std::array::from_fn(|_| vec![0; left]),
+            palettes: if f.screen_content {
+                Neighbours::new(above, left)
+            } else {
+                Neighbours::default()
+            },
+            b: Block::default(),
+            enable_cdef,
+            cdef_bits,
+            cdef_idx,
+            cdef_stride,
+            cdef_emitted: vec![false; cdef_idx.len().max(1)],
+            restoration,
+            lr_units,
+            ref_lr_wiener: [[[3, -7, 15]; 2]; 3],
+            ref_sgr_xqd: [[-32, 31]; 3],
+            lr_emitted,
+            f,
+        }
+    }
+
+    /// Starts a row of superblocks.
+    fn start_row(&mut self) {
+        for p in 0..3 {
+            self.left_level[p].fill(0);
+            self.left_dc[p].fill(0);
+        }
+    }
+
     fn is_inside(&self, row: isize, col: isize) -> bool {
         col >= self.col_start as isize
             && col < self.col_end as isize
