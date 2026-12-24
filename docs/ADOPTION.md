@@ -22,7 +22,7 @@ The guide for the Rust code change itself is [`MIGRATION.md`](MIGRATION.md). Thi
 
 The npm side has the same shape as the Rust side: the dominant packages are thin wrappers
 around `libheif-js`, a LGPL wasm build of libheif. `heifer-js` is the pure-Rust wasm
-alternative: MIT OR Apache-2.0, one self-contained package, no libheif. Version 1.9.0 is
+alternative: MIT OR Apache-2.0, one self-contained package, no libheif. Version 1.10.0 is
 published with npm trusted publishing (OIDC, no stored token).
 
 ### Market snapshot
