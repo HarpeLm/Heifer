@@ -55,6 +55,9 @@ jobs:
             cp "w-$name/benchmarks/x86-heic/target/release/x86-heic" "kit/bench-$name"
             size "kit/bench-$name"
           done < benchmarks/x86-heic/builds
+          for m in benchmarks/x86-heic/*.rs; do for cpu in x86-64 x86-64-v3; do
+            [ "$m" = benchmarks/x86-heic/build.rs ] || rustc -O -C target-cpu=$cpu --edition 2024 "$m" -o "kit/micro-$(basename "$m" .rs)-$cpu"
+          done; done
           tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
@@ -79,14 +82,15 @@ jobs:
           tar xf kit.tar && cd kit
           {
             lscpu | grep -E 'Model name|^Flags'
-            for round in 1 2 3 4 5 6; do for speed in fast medium; do for b in bench-*; do
+            for round in 1 2 3 4 5; do for speed in fast medium; do for b in bench-*; do
               echo "== ${b#bench-}"
-              ./$b time $speed 5 *.ppm
+              ./$b time $speed 3 *.ppm
             done; done; done
           } 2>&1 | tee result.txt
+          for m in micro-*; do echo "== $m"; ./$m; done > micro.txt
           for b in bench-*; do for speed in fast medium; do
             echo "== ${b#bench-} $speed"
-            sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed 10 *.ppm > /dev/null
+            sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed 6 *.ppm > /dev/null
             sudo perf report -i p.data --no-children --stdio -g none --percent-limit 0.3 -F sample,overhead,symbol 2> /dev/null | grep -v '^#'
           done; done > perf.txt
       - uses: actions/upload-artifact@v4
@@ -96,6 +100,7 @@ jobs:
           path: |
             kit/result.txt
             kit/perf.txt
+            kit/micro.txt
 
   # The whole comparison, for a push whose last commit says [full].
   prepare:
