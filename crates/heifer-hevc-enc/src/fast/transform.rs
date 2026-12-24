@@ -40,9 +40,26 @@ static BASES: [Basis; 4] = [basis(4), basis(8), basis(16), basis(32)];
 /// Samples handled at once: a vector register holds them.
 const LANES: usize = 4;
 
-/// The sum of the first `weights.len()` rows, each times its weight.
+/// The sum of the rows, each times its weight.
 #[inline(always)]
 fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
+    if N == 32 {
+        // Whole rows, four at once, to read and write `out` less: slower for rows of 16.
+        *out = [add; N];
+        let (fours, rest) = rows.as_chunks::<4>();
+        let (weights, last) = weights[..rows.len()].as_chunks::<4>();
+        for ([a, b, c, d], w) in fours.iter().zip(weights) {
+            for x in 0..N {
+                out[x] += w[0] * a[x] + w[1] * b[x] + w[2] * c[x] + w[3] * d[x];
+            }
+        }
+        for (row, w) in rest.iter().zip(last) {
+            for (o, &v) in out.iter_mut().zip(row) {
+                *o += w * v;
+            }
+        }
+        return;
+    }
     for x in (0..N).step_by(LANES) {
         let mut sum = [add; LANES];
         for (row, &w) in rows.iter().zip(weights) {
@@ -239,36 +256,44 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
     out
 }
 
-/// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples in a
-/// row: sums of neighbours to the first half, differences to the second one.
-///
-/// Not inlined: next to the other steps, the compiler takes the buffers apart into single samples
-/// and loses the vector loop.
-#[inline(never)]
-fn pairs(from: &[i16; 64], to: &mut [i16; 64]) {
-    for i in 0..32 {
-        let (a, b) = (from[2 * i], from[2 * i + 1]);
-        to[i] = a + b;
-        to[i + 32] = a - b;
-    }
-}
-
 /// Sum of absolute Hadamard-transformed differences of an 8×8 block of up to 8 bits, on the scale
 /// of a sum of absolute differences. `block` is lost.
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
-    for _ in 0..2 {
-        pairs(block, buffer);
-        pairs(buffer, block);
+    /// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples
+    /// in a row: sums and differences of neighbours, put in the two halves, or of the halves, put
+    /// next to each other. SSE2 has no instruction to take neighbours apart, others do it faster.
+    ///
+    /// Not inlined: next to the other steps, the compiler takes the buffers apart into single
+    /// samples and loses the vector loop.
+    #[inline(never)]
+    fn step(from: &[i16; 64], to: &mut [i16; 64]) {
+        for i in 0..32 {
+            if HALVES {
+                let (a, b) = (from[i], from[i + 32]);
+                (to[2 * i], to[2 * i + 1]) = (a + b, a - b);
+            } else {
+                let (a, b) = (from[2 * i], from[2 * i + 1]);
+                (to[i], to[i + 32]) = (a + b, a - b);
+            }
+        }
     }
-    pairs(block, buffer);
+    const HALVES: bool = cfg!(target_arch = "x86_64");
+
+    for _ in 0..2 {
+        step(block, buffer);
+        step(buffer, block);
+    }
+    step(block, buffer);
     // The sixth step and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
-    let sum: u32 = buffer
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[a, b]| u32::from(a.unsigned_abs().max(b.unsigned_abs())))
-        .sum();
+    let larger = |a: i16, b: i16| u32::from(a.unsigned_abs().max(b.unsigned_abs()));
+    let sum: u32 = if HALVES {
+        let (a, b) = buffer.split_at(32);
+        a.iter().zip(b).map(|(&a, &b)| larger(a, b)).sum()
+    } else {
+        let pairs = buffer.as_chunks::<2>().0;
+        pairs.iter().map(|&[a, b]| larger(a, b)).sum()
+    };
     (sum + 2) >> 2
 }
 
