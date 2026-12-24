@@ -42,6 +42,7 @@
 
 **Fixed**
 
+- **Names with several dots (CLI)**: `--to png` turns `photo.edit.heic` into `photo.edit.png` instead of `photo.png`, so that `photo.edit.heic` and `photo.original.heic` can be converted together (#97).
 - **Premultiplied alpha (`heifer`)**: images and sequences whose colours are stored multiplied by alpha (`prem` references, as `avifenc --premultiply` writes) are now returned with straight alpha, like every other image. Their translucent pixels came out too dark.
 - **Layered AVIF files (`heifer`, `heifer-av1-dec`)**: the `a1op` property, which chooses the operating point to show, is followed instead of always showing the first one. New `FrameParser::with_operating_point`.
 - **AV1 super-resolution (`heifer-av1-dec`)**: some pictures more than 3345 pixels wide coded with super-resolution came out with rows shifted by one sample.
