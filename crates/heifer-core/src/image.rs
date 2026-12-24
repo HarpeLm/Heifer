@@ -152,6 +152,25 @@ impl<S: Sample> Image<S> {
         self.remap(w, h, |px, py| (px + x, py + y))
     }
 
+    /// [`crop`](Self::crop) without a second image in memory.
+    pub fn into_cropped(mut self, x: u32, y: u32, w: u32, h: u32) -> Self {
+        let (x, y) = (x.min(self.width), y.min(self.height));
+        let (w, h) = (w.min(self.width - x), h.min(self.height - y));
+        let (row, len) = (self.width as usize * 4, w as usize * 4);
+        let start = y as usize * row + x as usize * 4;
+        // Rows only move towards the start, over samples already moved or cropped out.
+        if len != row || start != 0 {
+            for r in 0..h as usize {
+                let from = start + r * row;
+                self.data.copy_within(from..from + len, r * len);
+            }
+        }
+        self.data.truncate(h as usize * len);
+        self.data.shrink_to_fit();
+        (self.width, self.height) = (w, h);
+        self
+    }
+
     /// Rotates anti-clockwise by `quarters` × 90° (`irot`).
     pub fn rotate_ccw(&self, quarters: u8) -> Self {
         let (w, h) = (self.width, self.height);
@@ -347,6 +366,21 @@ mod tests {
         assert_eq!(reds(&img.mirror(false)), vec![2, 1, 0, 5, 4, 3]);
         assert_eq!(reds(&img.mirror(true)), vec![3, 4, 5, 0, 1, 2]);
         assert_eq!(reds(&img.crop(1, 1, 5, 5)), vec![4, 5]);
+    }
+
+    #[test]
+    fn into_cropped_matches_crop() {
+        let img = numbered(5, 4);
+        for (x, y, w, h) in [
+            (0, 0, 5, 4),
+            (0, 0, 3, 2),
+            (2, 0, 3, 4),
+            (0, 1, 5, 3),
+            (1, 2, 9, 9),
+            (9, 9, 1, 1),
+        ] {
+            assert_eq!(img.clone().into_cropped(x, y, w, h), img.crop(x, y, w, h));
+        }
     }
 
     #[test]

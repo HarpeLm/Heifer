@@ -1,7 +1,7 @@
 //! Decodes the small AV1 streams of `tests/streams` and compares every sample with the picture
 //! aomdec made from the same stream (`scripts/make-av1-streams.sh`).
 
-use heifer_av1_dec::Picture;
+use heifer_av1_dec::{CodedFrame, Decoder, NativePicture, Picture};
 use std::path::Path;
 
 fn read(name: &str) -> (Vec<u8>, Vec<u8>) {
@@ -55,6 +55,108 @@ fn check_sequence(name: &str) {
         assert!(shown > 1, "{name}: {shown} frames shown");
         assert_eq!(offset, expected.len(), "{name}: size");
     }
+    let frames = heifer_av1_dec::frames(&data, &[]).unwrap();
+    for threads in [1, 2, 4, 16] {
+        for batch in [2, 5, frames.len()] {
+            let case = format!("{name}, {threads} threads, batches of {batch}");
+            same(&case, &ahead(&frames, threads, batch), &in_order(&frames));
+        }
+    }
+}
+
+/// The streams to damage: one per tool that changes how frames wait for each other.
+const SEQUENCES: [&str; 7] = [
+    "inter",
+    "inter_obmc",
+    "inter_segmentation",
+    "inter_tiles_delta_lf",
+    "inter_threads",
+    "inter_resize",
+    "grain_inter",
+];
+
+/// What decoding gives: the pictures shown, and whether an error ended it. Which one of a frame
+/// with several depends on the threads.
+type Decoded = (Vec<NativePicture>, bool);
+
+/// Checks that decoding gave `want`, without printing the pictures.
+fn same(case: &str, got: &Decoded, want: &Decoded) {
+    assert_eq!(got.1, want.1, "{case}");
+    assert_eq!(got.0.len(), want.0.len(), "{case}: pictures");
+    for (i, (got, want)) in got.0.iter().zip(&want.0).enumerate() {
+        assert!(got == want, "{case}: picture {i} differs");
+    }
+}
+
+/// `frames` decoded one after the other, on one thread, up to the first error.
+fn in_order(frames: &[CodedFrame]) -> Decoded {
+    let mut decoder = Decoder::new();
+    let mut shown = Vec::new();
+    for frame in frames {
+        match decoder.decode_native(frame) {
+            Ok(picture) => shown.extend(picture),
+            Err(_) => return (shown, true),
+        }
+    }
+    (shown, false)
+}
+
+/// `frames` decoded several at once, `batch` in each call, up to the first error.
+fn ahead(frames: &[CodedFrame], threads: usize, batch: usize) -> Decoded {
+    let mut decoder = Decoder::new().with_threads(threads);
+    let mut shown = Vec::new();
+    for frames in frames.chunks(batch) {
+        if decoder
+            .decode_ahead(frames, |picture| shown.extend(picture))
+            .is_err()
+        {
+            return (shown, true);
+        }
+    }
+    (shown, false)
+}
+
+/// Damaged streams give the same pictures and an error at the same frame in both ways, and the
+/// decoder goes on in the same way after it.
+#[test]
+fn damaged_streams_decode_the_same_ahead() {
+    let mut errors = 0;
+    for name in SEQUENCES {
+        let (data, _) = read(name);
+        for round in 0..24usize {
+            let mut data = data.clone();
+            // Past the headers of the first frame, which would refuse the whole stream.
+            let at = data.len() / 8 + data.len() * 7 / 8 * round / 24;
+            if round % 2 == 0 {
+                data[at] ^= 1 << (round / 2 % 8);
+            } else {
+                data[at..][..8].fill(0xff);
+            }
+            let Ok(frames) = heifer_av1_dec::frames(&data, &[]) else {
+                continue;
+            };
+            let want = in_order(&frames);
+            errors += usize::from(want.1);
+            for threads in [2, 6] {
+                let got = ahead(&frames, threads, frames.len());
+                let case = format!("{name}, round {round}, {threads} threads");
+                same(&case, &got, &want);
+            }
+            // After the error, the later frames find the same references.
+            let (mut a, mut b) = (Decoder::new(), Decoder::new().with_threads(4));
+            for frames in frames.chunks(3) {
+                let mut want = Vec::new();
+                let error = frames
+                    .iter()
+                    .any(|f| a.decode_native(f).map(|p| want.extend(p)).is_err());
+                let mut got = Vec::new();
+                let result = b.decode_ahead(frames, |picture| got.extend(picture));
+                let case = format!("{name}, round {round}, after an error");
+                same(&case, &(got, result.is_err()), &(want, error));
+            }
+        }
+    }
+    assert!(errors > 0, "no damage was found");
 }
 
 /// Compares `picture` with aomdec's samples at `offset` of `expected`, and moves past them.
@@ -234,6 +336,11 @@ fn filters() {
 #[test]
 fn filters_tiles() {
     check("filters_tiles");
+}
+
+#[test]
+fn tiles_many() {
+    check("tiles_many");
 }
 
 #[test]

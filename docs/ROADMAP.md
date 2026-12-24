@@ -190,8 +190,8 @@ friction rather than adding another large codec subsystem:
     pictures: 8 and 10 bits, 4:4:4, film grain, lossless. Without loop restoration they are 3%
     behind on one thread; with it, 10%
     ([#44](https://github.com/HarpeLm/Heifer/issues/44), [#45](https://github.com/HarpeLm/Heifer/issues/45));
-  - sequences take 1.5 times as long on one thread and 2.1 times on ten. dav1d decodes several
-    frames at once, which needs a decoder that is given frames ahead, so an addition to the API.
+  - sequences given to `Decoder::decode_ahead`, over 8 clips, take 34% more cycles on one thread, as
+    long on four and 8% longer on ten.
 - No x86-64 measurement yet, where dav1d has AVX2 and AVX-512 code ([#43](https://github.com/HarpeLm/Heifer/issues/43)).
 
 ### 4. Single-thread hot loops

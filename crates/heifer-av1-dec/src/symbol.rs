@@ -22,8 +22,11 @@ pub struct SymbolDecoder<'a> {
     window: u64,
     /// Counted data bits below `SymbolValue`; negative only before a refill.
     lookahead: i32,
+    /// `SymbolRange` in the 16 high bits, the others being 0.
     range: u32,
     disable_update: bool,
+    /// For [`Cdf4`]: steps of 0 when `disable_update` is set.
+    rates: &'static [Rate; 4],
 }
 
 impl<'a> SymbolDecoder<'a> {
@@ -38,8 +41,9 @@ impl<'a> SymbolDecoder<'a> {
             window: 0,
             // SymbolValue starts as the first 15 bits, inverted.
             lookahead: -15,
-            range: 1 << 15,
+            range: 1 << 31,
             disable_update: disable_cdf_update,
+            rates: &RATES[usize::from(disable_cdf_update)],
         };
         decoder.refill();
         Ok(decoder)
@@ -64,6 +68,14 @@ impl<'a> SymbolDecoder<'a> {
         (self.window >> 48) as u32
     }
 
+    /// Where `SymbolValue` is split before the last `left` symbols, `inverse` being 32768 minus
+    /// the CDF there, over 64: `EC_MIN_PROB * left` more than their scaled probability.
+    #[inline(always)]
+    fn split(&self, inverse: u32, left: u32) -> u32 {
+        // One multiply-add then one shift: this is on the longest chain of dependencies.
+        ((self.range >> 24) * inverse + 2 * EC_MIN_PROB * left) >> (7 - EC_PROB_SHIFT)
+    }
+
     /// `read_symbol()`: a symbol below `N = cdf.len() - 1`, adapting `cdf`.
     #[inline(always)]
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> Result<usize, Error> {
@@ -84,7 +96,7 @@ impl<'a> SymbolDecoder<'a> {
     /// large functions slower.
     #[inline(never)]
     fn symbol_of_many<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
-        self.symbol(cdf)
+        self.symbol_likely_first(cdf)
     }
 
     /// `read_symbol()` with a CDF of a known size.
@@ -92,21 +104,22 @@ impl<'a> SymbolDecoder<'a> {
     pub(crate) fn symbol<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
         let n = L - 1;
         debug_assert!(n >= 2 && cdf[n - 1] == 1 << 15);
-        let value = self.value();
-        let r8 = self.range >> 8;
-        let (mut symbol, mut prev, mut cur) = (n - 1, self.range, 0);
+        if L == 3 {
+            let mut pair = [cdf[0], cdf[2]];
+            let symbol = self.symbol2(&mut pair);
+            [cdf[0], cdf[2]] = pair;
+            return usize::from(symbol);
+        }
+        let (value, range) = (self.value(), self.range >> 16);
+        let split = |s: usize| {
+            let inverse = ((1 << 15) - u32::from(cdf[s])) >> EC_PROB_SHIFT;
+            self.split(inverse, (n - 1 - s) as u32)
+        };
+        let (mut symbol, mut prev, mut cur) = (n - 1, range, 0);
         // Few symbols: without a branch, which would often be mispredicted. The last values of
         // the loop win, so it goes from the last symbol to the first.
         if L == 5 {
-            let v1 = ((r8 * (((1 << 15) - u32::from(cdf[0])) >> EC_PROB_SHIFT))
-                >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * 3;
-            let v2 = ((r8 * (((1 << 15) - u32::from(cdf[1])) >> EC_PROB_SHIFT))
-                >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * 2;
-            let v3 = ((r8 * (((1 << 15) - u32::from(cdf[2])) >> EC_PROB_SHIFT))
-                >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB;
+            let (v1, v2, v3) = (split(0), split(1), split(2));
             let (mut symbol, mut prev, mut cur) = (3, v3, 0);
             if value >= v3 {
                 (symbol, prev, cur) = (2, v2, v3);
@@ -115,16 +128,14 @@ impl<'a> SymbolDecoder<'a> {
                 (symbol, prev, cur) = (1, v1, v2);
             }
             if value >= v1 {
-                (symbol, prev, cur) = (0, self.range, v1);
+                (symbol, prev, cur) = (0, range, v1);
             }
             return self.finish_symbol(cdf, symbol, prev, cur);
         }
         if L <= 5 {
-            let mut v = [self.range; 5];
+            let mut v = [range; 5];
             for s in 0..n - 1 {
-                let f = (1 << 15) - u32::from(cdf[s]);
-                v[s + 1] = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                    + EC_MIN_PROB * (n - 1 - s) as u32;
+                v[s + 1] = split(s);
             }
             prev = v[n - 1];
             for s in (0..n - 1).rev() {
@@ -134,10 +145,8 @@ impl<'a> SymbolDecoder<'a> {
             }
             return self.finish_symbol(cdf, symbol, prev, cur);
         }
-        for (s, &c) in cdf[..n - 1].iter().enumerate() {
-            let f = (1 << 15) - u32::from(c);
-            let v = ((r8 * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (n - 1 - s) as u32;
+        for s in 0..n - 1 {
+            let v = split(s);
             if value >= v {
                 (symbol, cur) = (s, v);
                 break;
@@ -147,33 +156,75 @@ impl<'a> SymbolDecoder<'a> {
         self.finish_symbol(cdf, symbol, prev, cur)
     }
 
+    /// [`SymbolDecoder::symbol`] where the first symbol is much more likely than the others.
+    #[inline(always)]
+    pub(crate) fn symbol_likely_first<const L: usize>(&mut self, cdf: &mut [u16; L]) -> usize {
+        if L == 3 {
+            return self.symbol(cdf);
+        }
+        let n = L - 1;
+        let f = ((1 << 15) - u32::from(cdf[0])) >> EC_PROB_SHIFT;
+        let v = self.split(f, (n - 1) as u32);
+        if self.value() < v {
+            return self.symbol(cdf);
+        }
+        self.window -= u64::from(v) << 48;
+        self.renormalize((self.range >> 16) - v);
+        if !self.disable_update {
+            adapt(cdf, 0);
+        }
+        0
+    }
+
+    /// `read_symbol()` with a CDF of 2 symbols: its first value and its counter.
+    #[inline(always)]
+    pub(crate) fn symbol2(&mut self, [first, count]: &mut [u16; 2]) -> bool {
+        let p = u32::from(*first);
+        let v = self.split(((1 << 15) - p) >> EC_PROB_SHIFT, 1);
+        let symbol = self.value() < v;
+        let (cur, range) = if symbol {
+            (0, v)
+        } else {
+            (v, (self.range >> 16) - v)
+        };
+        self.window -= u64::from(cur) << 48;
+        self.renormalize(range);
+        if !self.disable_update {
+            let rate = (4 + (*count >> 4)) & 15;
+            let (fallen, risen) = (p - (p >> rate), p + (((1 << 15) - p) >> rate));
+            *first = if symbol { fallen } else { risen } as u16;
+            *count += u16::from(*count < 32);
+        }
+        symbol
+    }
+
     /// `read_symbol()` with a CDF of 4 symbols in one word.
     #[inline(always)]
     pub(crate) fn symbol4(&mut self, cdf: &mut Cdf4) -> usize {
         let x = cdf.0;
-        let (value, r8) = (self.value(), self.range >> 8);
+        let value = self.value();
         let v = |lane: u32| {
-            ((r8 * ((x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF) as u32) >> (7 - EC_PROB_SHIFT))
-                + EC_MIN_PROB * (3 - lane)
+            let inverse = (x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF;
+            self.split(inverse as u32, 3 - lane)
         };
         let (v1, v2, v3) = (v(0), v(1), v(2));
+        // The new range, what leaves the window, the lanes that rise, and the symbol in the bits of
+        // the counter: one choice for all four.
         let low = if value >= v1 {
-            (0, self.range.wrapping_sub(v1), v1, 0x0000_FFFF_FFFF_FFFF)
+            ((self.range >> 16).wrapping_sub(v1), v1, 0)
         } else {
-            (1, v1.wrapping_sub(v2), v2, 0x0000_FFFF_FFFF_0000)
+            (v1.wrapping_sub(v2), v2, 0x0001_0000_0000_FFFF)
         };
         let high = if value >= v3 {
-            (2, v2.wrapping_sub(v3), v3, 0x0000_FFFF_0000_0000)
+            (v2.wrapping_sub(v3), v3, 0x0002_0000_FFFF_FFFF)
         } else {
-            (3, v3, 0, 0)
+            (v3, 0, 0x0003_FFFF_FFFF_FFFF)
         };
-        let (symbol, range, cur, falling) = if value >= v2 { low } else { high };
+        let (range, cur, rising) = if value >= v2 { low } else { high };
         self.window -= u64::from(cur) << 48;
         self.renormalize(range);
-        if !self.disable_update {
-            cdf.adapt(falling);
-        }
-        symbol
+        cdf.adapt(rising, self.rates);
+        (rising >> 48) as usize
     }
 
     /// The end of `read_symbol()`: `symbol` takes the values from `cur` to `prev`.
@@ -202,12 +253,12 @@ impl<'a> SymbolDecoder<'a> {
     /// `read_bool()`, which cannot fail.
     #[inline(always)]
     pub(crate) fn bit(&mut self) -> bool {
-        let cur = ((self.range >> 8) << 7) + EC_MIN_PROB;
+        let cur = ((self.range >> 24) << 7) + EC_MIN_PROB;
         let bit = self.value() < cur;
         let (sub, range) = if bit {
             (0, cur)
         } else {
-            (cur, self.range - cur)
+            (cur, (self.range >> 16) - cur)
         };
         self.window -= u64::from(sub) << 48;
         self.renormalize(range);
@@ -224,6 +275,11 @@ impl<'a> SymbolDecoder<'a> {
         Ok(x)
     }
 
+    /// Bytes that are not read yet, but for a few.
+    pub fn left(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     /// `exit_symbol()`: checks that the tile was not read past its end.
     pub fn finish(self) -> Result<(), Error> {
         // Bits shifted into SymbolValue after the first 15.
@@ -238,9 +294,10 @@ impl<'a> SymbolDecoder<'a> {
     /// The renormalization of `read_symbol()`, with the new `SymbolRange`.
     #[inline(always)]
     fn renormalize(&mut self, range: u32) {
+        let zeros = range.leading_zeros();
+        self.range = range << zeros;
         // 15 - FloorLog2(range), range being below 2^16.
-        let bits = range.leading_zeros() - 16;
-        self.range = range << bits;
+        let bits = zeros - 16;
         self.window <<= bits;
         self.lookahead -= bits as i32;
         if self.lookahead < 0 {
@@ -272,13 +329,51 @@ static RISING: [u16; 32] = {
     mask
 };
 
-/// The CDF update of `read_symbol()`. The mask comes from memory because the compiler turns a
+/// What [`adapt`] adds to CDFs that fill a vector with their counter.
+struct Whole<const L: usize>;
+
+impl<const L: usize> Whole<L> {
+    /// For each symbol, a mask of the values that rise.
+    const RISING: [[u16; L]; L] = {
+        let mut masks = [[0; L]; L];
+        let mut symbol = 0;
+        while symbol < L {
+            let mut i = symbol;
+            while i < L - 1 {
+                masks[symbol][i] = u16::MAX;
+                i += 1;
+            }
+            symbol += 1;
+        }
+        masks
+    };
+    /// What is added when the counter is below 32, then when it is 32.
+    const COUNT: [[u16; L]; 2] = {
+        let mut steps = [[0; L]; 2];
+        steps[0][L - 1] = 1;
+        steps
+    };
+}
+
+/// The CDF update of `read_symbol()`. The masks come from memory because the compiler turns a
 /// comparison with `symbol` into unpredictable branches.
 #[inline(always)]
 pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     let n = L - 1;
     let count = cdf[n];
-    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
+    // The counter is at most 32.
+    let rate = (3 + (n.ilog2().min(2) as u16) + (count >> 4)) & 15;
+    if L == 4 || L == 8 {
+        // The counter as one more lane, which only `count` changes.
+        let rising: &'static [u16; L] = &const { &Whole::<L>::RISING }[symbol % L];
+        let count: &'static [u16; L] = &const { &Whole::<L>::COUNT }[usize::from(count >> 5 & 1)];
+        for ((p, &up), &one) in cdf.iter_mut().zip(rising).zip(count) {
+            let moved =
+                (*p - ((*p >> rate) & !up)) + (((1u16 << 15).wrapping_sub(*p) >> rate) & up);
+            *p = moved + one;
+        }
+        return;
+    }
     let rising = &RISING[16 - (symbol & 15)..][..16];
     // The last value stays at 32768; with it, the loop has a number of steps that vectorizes.
     for (p, &up) in cdf[..n].iter_mut().zip(rising) {
@@ -311,25 +406,65 @@ impl Cdf4 {
         self.0 &= 0x0000_FFFF_FFFF_FFFF;
     }
 
-    /// `adapt()`, the lanes of `falling` going towards 0 and the others towards 32768. No lane
-    /// carries into the next one: they all stay from 0 to 32768.
+    /// `adapt()`: the lanes of `rising` go towards 32768 and the others towards 0. The bits of the
+    /// counter in `rising` do nothing. No lane carries into the next one: they all stay from 0 to
+    /// 32767, as no CDF starts at 0.
     #[inline(always)]
-    fn adapt(&mut self, falling: u64) {
+    fn adapt(&mut self, rising: u64, rates: &[Rate; 4]) {
         let x = self.0;
-        let count = x >> 48;
-        let (rate, kept) = if count > 31 {
-            (7, 0x01FF_01FF_01FF_01FF)
-        } else if count > 15 {
-            (6, 0x03FF_03FF_03FF_03FF)
-        } else {
-            (5, 0x07FF_07FF_07FF_07FF)
+        // The counter, at most 32, over 16.
+        let class = (x >> 52) as usize & 3;
+        let rate = &rates[class];
+        // Both ways before the symbol is known: the next one may wait for this CDF.
+        let to = |target: u64| {
+            let moved = (target.wrapping_sub(x) >> (5 + class)) & rate.kept;
+            x.wrapping_add(rate.step).wrapping_add(moved)
         };
-        let down = x - ((x >> rate) & kept);
-        let up = x + (((0x8000_8000_8000_8000 - x) >> rate) & kept);
-        let up = (up & 0x0000_FFFF_FFFF_FFFF) | (count + u64::from(count < 32)) << 48;
-        self.0 = up ^ ((up ^ down) & falling);
+        let (fallen, risen) = (to(rate.falling), to(rate.rising));
+        self.0 = fallen ^ ((fallen ^ risen) & rising);
     }
 }
+
+/// How [`Cdf4::adapt`] moves the lanes for a range of counters. With `n` the bits of the rate,
+/// `v - (v >> n)` is `v + ((2^15 - 1 - v) >> n) - c` and `v + ((2^15 - v) >> n)` is
+/// `v + ((2^16 - 2^n - v) >> n) - c`, where `c = 2^(15 - n) - 1` keeps what is shifted positive.
+#[derive(Debug)]
+#[repr(align(32))]
+struct Rate {
+    /// What the lanes that fall and rise are subtracted from.
+    falling: u64,
+    rising: u64,
+    /// The bits of each lane that hold its own shifted value.
+    kept: u64,
+    /// `-c` in each lane, and 1 in the counter until it is 32.
+    step: u64,
+}
+
+/// By counter over 16, for CDFs that adapt, then for those that do not.
+static RATES: [[Rate; 4]; 2] = {
+    const LANES: u64 = 0x0000_0001_0001_0001;
+    const fn rate(class: u32) -> Rate {
+        let n = 5 + class;
+        let count = if class < 2 { 1 << 48 } else { 0u64 };
+        Rate {
+            falling: ((1 << 15) - 1) * (LANES | 1 << 48),
+            rising: (((1 << 16) - (1 << n)) * LANES) | (0xFFFF << 48),
+            kept: ((1 << (16 - n)) - 1) * LANES,
+            step: count.wrapping_sub(((1 << (15 - n)) - 1) * LANES),
+        }
+    }
+    const FIXED: Rate = Rate {
+        falling: 0,
+        rising: 0,
+        kept: 0,
+        step: 0,
+    };
+    // The counter never gives the last class.
+    [
+        [rate(0), rate(1), rate(2), rate(2)],
+        [FIXED, FIXED, FIXED, FIXED],
+    ]
+};
 
 #[cfg(test)]
 mod tests {
@@ -339,8 +474,8 @@ mod tests {
     /// `SymbolValue`, then the update value by value. The reference for [`SymbolDecoder::symbol`].
     fn spec_symbol<const L: usize>(d: &mut SymbolDecoder, cdf: &mut [u16; L]) -> usize {
         let n = L - 1;
-        let (value, r8) = (d.value(), d.range >> 8);
-        let (mut symbol, mut prev, mut cur) = (n - 1, d.range, 0);
+        let (value, r8) = (d.value(), d.range >> 24);
+        let (mut symbol, mut prev, mut cur) = (n - 1, d.range >> 16, 0);
         for (s, &c) in cdf[..n - 1].iter().enumerate() {
             let v = ((r8 * ((32768 - u32::from(c)) >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
                 + EC_MIN_PROB * (n - 1 - s) as u32;
@@ -691,6 +826,8 @@ mod tests {
             for cdf in values.chunks(n) {
                 assert_eq!(cdf[n - 1], 0, "{name}: counter");
                 assert_eq!(cdf[n - 2], 1 << 15, "{name}: last value");
+                // As `Cdf4` needs it.
+                assert!(cdf[0] > 0, "{name}: {cdf:?}");
                 assert!(
                     cdf.windows(2).take(n - 2).all(|w| w[0] <= w[1]),
                     "{name}: {cdf:?}"

@@ -10,15 +10,12 @@ fn read(data: &[u8], config_obus: &[u8]) {
             let _ = SequenceHeader::parse(obu.payload);
         }
     }
-    // Run single-threaded most of the time to maximise exec/s under -fork, while still
-    // exercising the multi-threaded tile path on 1/16 inputs.
-    let threads = if data.first().is_some_and(|b| b & 0x0f == 0) {
-        2
-    } else {
-        1
-    };
+    // On one thread most of the time, to maximise exec/s under -fork. The length decides: the
+    // first bytes are those of the same few OBU headers.
+    let threads = if data.len() % 8 == 0 { 3 } else { 1 };
     let mut decoder = Decoder::new().with_threads(threads);
-    for frame in frames(data, config_obus).into_iter().flatten() {
+    let mut frames = frames(data, config_obus).unwrap_or_default();
+    for frame in &frames {
         for tile in &frame.tiles {
             if let Ok(mut symbols) = SymbolDecoder::new(tile.data, frame.header.disable_cdf_update)
             {
@@ -30,11 +27,37 @@ fn read(data: &[u8], config_obus: &[u8]) {
                 let _ = symbols.finish();
             }
         }
-        // Keeps the planes small (256K px): the size limit is the caller's job.
-        if frame.header.upscaled_width * frame.header.frame_height <= 1 << 18 {
-            let _ = decoder.decode(&frame);
+    }
+    // Keeps the planes small (256K px): the size limit is the caller's job.
+    frames.retain(|f| {
+        u64::from(f.header.upscaled_width) * u64::from(f.header.frame_height) <= 1 << 18
+    });
+    if threads == 1 {
+        for frame in &frames {
+            let _ = decoder.decode(frame);
+        }
+        return;
+    }
+    // All the pictures are kept.
+    frames.truncate(64);
+    // Several frames at once give what they give one after the other, up to the first error.
+    let mut ahead = Vec::new();
+    let error = decoder
+        .decode_ahead(&frames, |picture| ahead.push(picture))
+        .err();
+    let mut decoder = Decoder::new().with_threads(1 + data.len() / 8 % 2);
+    let mut ahead = ahead.into_iter();
+    for frame in &frames {
+        match decoder.decode_native(frame) {
+            Ok(picture) => assert!(ahead.next() == Some(picture)),
+            Err(_) => {
+                // Which error of a frame with several is found first may change.
+                assert!(error.is_some() && ahead.next().is_none());
+                return;
+            }
         }
     }
+    assert!(error.is_none() && ahead.next().is_none());
 }
 
 fuzz_target!(|data: &[u8]| {

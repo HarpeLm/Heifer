@@ -638,3 +638,33 @@ fn decode_all_still_skips_auxiliary_images() {
     assert_eq!(heifer::auxiliary_images(&with_depth).unwrap().len(), 1);
     assert_eq!(heifer::decode_all(&with_depth).unwrap().len(), 1);
 }
+
+#[test]
+fn premultiplied_colours_are_divided_by_alpha() {
+    let side = 16;
+    let gray = |sample: &dyn Fn(u32) -> u8| {
+        let y: Vec<u8> = (0..side * side).map(sample).collect();
+        let options = CodingOptions::new(ChromaFormat::Monochrome, true);
+        let planes = Planes {
+            y: &y,
+            chroma: None,
+        };
+        encode_picture_with(side, side, planes, &options, &EncoderConfig::default()).unwrap()
+    };
+    let color = gray(&|i| if i % 2 == 0 { 30 } else { 0 });
+    let alpha = gray(&|i| [0, 20, 60, 255][(i / 2 % 4) as usize]);
+    let decode = |premultiplied: bool| {
+        let mut writer = HeifWriter::new();
+        let id = writer.add_image(&spec(&color, None));
+        let plane = writer.add_alpha(id, &spec(&alpha, Some(ALPHA_URN)));
+        if premultiplied {
+            writer.add_reference(*b"prem", id, &[plane]);
+        }
+        let image = heifer::decode_rgba8(&writer.finish(), &heifer::Options::new()).unwrap();
+        // Even samples of the first row: a colour of 30 under each alpha.
+        [0, 2, 4, 6].map(|x| [image.data[4 * x], image.data[4 * x + 3]])
+    };
+    assert_eq!(decode(false), [[30, 0], [30, 20], [30, 60], [30, 255]]);
+    // 30 × 255 / alpha, at most 255; no colour under a transparent pixel.
+    assert_eq!(decode(true), [[0, 0], [255, 20], [128, 60], [30, 255]]);
+}

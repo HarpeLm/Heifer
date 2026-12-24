@@ -43,6 +43,7 @@ pub struct CodedFrame<'a> {
 pub struct FrameParser {
     sequence: Option<SequenceHeader>,
     refs: RefHeaders,
+    operating_point: usize,
 }
 
 impl FrameParser {
@@ -57,8 +58,16 @@ impl FrameParser {
         }
         Ok(Self {
             sequence,
-            refs: Default::default(),
+            ..Self::default()
         })
+    }
+
+    /// Keeps the layers of operating point `index` only, instead of the first one. The `a1op`
+    /// property of an AVIF item gives it. Every layer is kept when the stream has no such point.
+    #[must_use]
+    pub fn with_operating_point(mut self, index: usize) -> Self {
+        self.operating_point = index;
+        self
     }
 
     /// Parses the frames of one temporal chunk (`data`), updating sequence and reference headers.
@@ -85,8 +94,9 @@ impl FrameParser {
                 .sequence
                 .as_ref()
                 .ok_or(Error::Invalid("frame before any sequence header"))?;
-            // Drop the OBUs of layers outside operating point 0 (§7.1).
-            let idc = seq.operating_point_idc.first().copied().unwrap_or(0);
+            // Drop the OBUs of layers outside the operating point (§7.1).
+            let idc = seq.operating_point_idc.get(self.operating_point);
+            let idc = idc.copied().unwrap_or(0);
             if obu.has_extension
                 && idc != 0
                 && (idc >> obu.temporal_id & 1 == 0 || idc >> (obu.spatial_id + 8) & 1 == 0)
@@ -308,5 +318,59 @@ mod tests {
             super::frames(&data, &[]),
             Err(Error::Invalid("tile group without a frame header"))
         );
+    }
+
+    #[test]
+    fn operating_points_choose_the_layers() {
+        // The still sequence of the frame tests with a full header and two operating points:
+        // spatial layers 0 and 1, then layer 0 alone.
+        let mut fields = vec![
+            (0, 3),      // seq_profile
+            (1, 1),      // still_picture
+            (0, 3),      // reduced header, timing info, initial display delay
+            (1, 5),      // operating_points_cnt_minus_1
+            (0x301, 12), // operating_point_idc[0]
+            (0, 5),      // seq_level_idx[0]
+            (0x101, 12), // operating_point_idc[1]
+            (0, 5),      // seq_level_idx[1]
+            (15, 4),     // frame_width_bits_minus_1
+            (15, 4),     // frame_height_bits_minus_1
+            (99, 16),    // max_frame_width_minus_1
+            (49, 16),    // max_frame_height_minus_1
+            (0, 1),      // frame_id_numbers_present_flag
+            (0, 7),      // use_128x128_superblock to enable_dual_filter
+            (0, 1),      // enable_order_hint
+            (0, 2),      // seq_choose_screen_content_tools, seq_force_screen_content_tools
+        ];
+        fields.extend([(0, 3), (0, 4), (0, 2), (0, 2)]); // no tool, 8-bit 4:2:0
+        let mut data = obu(1, &pack(&fields));
+        for spatial_id in 0..2u8 {
+            // show_existing_frame, frame_type and show_frame of a key frame, then the fields that
+            // the frame needs before its tiles: one tile, lossless.
+            let header = pack(&[
+                (0, 1), // show_existing_frame
+                (0, 2), // frame_type
+                (1, 1), // show_frame
+                (1, 1), // disable_cdf_update
+                (0, 1), // frame_size_override_flag
+                (0, 1), // render_and_frame_size_different
+                (1, 1), // uniform_tile_spacing_flag
+                (0, 1), // increment_tile_cols_log2
+                (0, 8), // base_q_idx
+                (0, 5), // no delta, matrix or segmentation
+                (0, 1), // reduced_tx_set
+            ]);
+            data.extend([6 << 3 | 0b110, spatial_id << 3, header.len() as u8 + 1]);
+            data.extend(header);
+            data.push(0xA0 + spatial_id);
+        }
+        let layers = |point| {
+            let mut parser = FrameParser::default().with_operating_point(point);
+            let frames = parser.parse(&data).unwrap();
+            frames.iter().map(|f| f.spatial_id).collect::<Vec<_>>()
+        };
+        assert_eq!(layers(0), [0, 1]);
+        assert_eq!(layers(1), [0]);
+        assert_eq!(layers(2), [0, 1], "no such operating point");
     }
 }

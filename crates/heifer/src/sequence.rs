@@ -267,6 +267,7 @@ fn decode_sequence_frame_impl(
         .rposition(|s| s.sync)
         .ok_or(Error::Invalid("no keyframe before the frame"))?;
     let mut frames = TrackFrames::new(bytes, track, start, options, control.clone())?;
+    frames.last = sample;
     let total = sample - start + 1;
     for step in start..sample {
         frames.decode_next(false)?;
@@ -474,6 +475,8 @@ struct TrackFrames<'a> {
     alpha: Option<(Track, TrackDecoder)>,
     /// Next sample to decode, in decoding order.
     next: usize,
+    /// Last sample that may be decoded: none is decoded ahead after it.
+    last: usize,
     /// Samples decoded so far, again after a rewind included.
     decoded: usize,
     /// Sample indices in presentation order (display order, edited by the edit list).
@@ -517,6 +520,8 @@ struct Parallel {
     /// Groups being decoded, in decoding order: the frames of the first one come next.
     running: std::collections::VecDeque<std::sync::mpsc::Receiver<DecodedFrame>>,
     running_max: usize,
+    /// Threads of each group: more than one when there are fewer groups than threads.
+    group_threads: usize,
 }
 
 #[derive(Clone)]
@@ -545,7 +550,7 @@ impl TrackConfig {
 pub(crate) enum TrackDecoder {
     Hevc(Box<SequenceDecoder>),
     #[cfg(feature = "avif")]
-    Av1(Box<(heifer_av1_dec::Decoder, heifer_av1_dec::FrameParser)>),
+    Av1(Box<crate::av1::SampleDecoder>),
 }
 
 /// What a group-of-pictures thread needs, owned: it outlives no borrow.
@@ -557,6 +562,7 @@ struct GroupJob {
     alpha: Option<(TrackConfig, Vec<Vec<u8>>)>,
     first: usize,
     max_pixels: u64,
+    threads: usize,
     control: Option<DecodeControl>,
 }
 
@@ -567,19 +573,19 @@ pub(crate) fn new_sequence_decoder(
 ) -> Result<TrackDecoder, Error> {
     match config {
         TrackConfig::Hevc(cfg) => {
-            let _ = threads;
-            let mut decoder =
-                SequenceDecoder::new(DecodeOptions::new().with_max_pixels(max_pixels));
+            let options = DecodeOptions::new()
+                .with_max_pixels(max_pixels)
+                .with_max_threads(threads);
+            let mut decoder = SequenceDecoder::new(options);
             decoder.add_parameter_sets(&hevc_annex_b(cfg, &[])?)?;
             Ok(TrackDecoder::Hevc(Box::new(decoder)))
         }
         #[cfg(feature = "avif")]
-        TrackConfig::Av1(cfg) => Ok(TrackDecoder::Av1(Box::new((
-            heifer_av1_dec::Decoder::new()
-                .with_threads(threads)
-                .with_max_pixels(max_pixels),
-            heifer_av1_dec::FrameParser::from_config(&cfg.config_obus)?,
-        )))),
+        TrackConfig::Av1(cfg) => Ok(TrackDecoder::Av1(Box::new(crate::av1::SampleDecoder::new(
+            &cfg.config_obus,
+            max_pixels,
+            threads,
+        )?))),
     }
 }
 
@@ -615,25 +621,46 @@ pub(crate) fn decode_sample_frame_or_skip(
                 .map_err(|e| decode_error(e, index))
         }
         #[cfg(feature = "avif")]
-        (TrackConfig::Av1(_), TrackDecoder::Av1(state)) => Ok(Some(
-            crate::av1::decode_sample(&mut state.0, &mut state.1, data, max_pixels)?.ok_or(
-                Error::Invalid("AV1 sequence sample produced no shown frame"),
-            )?,
-        )),
+        (TrackConfig::Av1(_), TrackDecoder::Av1(decoder)) => {
+            Ok(Some(decoder.decode(data)?.ok_or(Error::Invalid(
+                "AV1 sequence sample produced no shown frame",
+            ))?))
+        }
         #[cfg(feature = "avif")]
         _ => unreachable!("decoder kind always matches track config"),
     }
+}
+
+/// Decodes some of the next `samples` at once, when it is faster: decoding them one by one then
+/// takes what is ready.
+fn decode_samples_ahead<'a>(decoder: &mut TrackDecoder, samples: impl Iterator<Item = &'a [u8]>) {
+    #[cfg(feature = "avif")]
+    if let TrackDecoder::Av1(decoder) = decoder {
+        decoder.decode_ahead(samples);
+    }
+    #[cfg(not(feature = "avif"))]
+    let _ = (decoder, samples);
+}
+
+/// The samples of `track` from `index` to `last`, up to one that cannot be read.
+fn samples<'a>(
+    track: &'a Track,
+    bytes: &'a [u8],
+    index: usize,
+    last: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+    (index..=last).map_while(move |i| track.sample_data(bytes, i).ok())
 }
 
 impl GroupJob {
     /// Decodes the group from its sync sample, sending each frame in decoding order. Stops at
     /// the first error, or when the receiver is gone.
     fn run(self, tx: &std::sync::mpsc::Sender<DecodedFrame>) {
-        let mut decoder = new_sequence_decoder(&self.config, self.max_pixels, 1);
+        let mut decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads);
         let mut alpha_decoder = self
             .alpha
             .as_ref()
-            .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, 1));
+            .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, self.threads));
         for (k, data) in self.samples.iter().enumerate() {
             if let Some(c) = &self.control
                 && let Err(e) = c.check()
@@ -643,11 +670,15 @@ impl GroupJob {
             }
             let index = self.first + k;
             let frame = match &mut decoder {
-                Ok(dec) => decode_sample_frame(&self.config, dec, data, index, self.max_pixels),
+                Ok(dec) => {
+                    decode_samples_ahead(dec, self.samples[k..].iter().map(Vec::as_slice));
+                    decode_sample_frame(&self.config, dec, data, index, self.max_pixels)
+                }
                 Err(e) => Err(decode_setup_error(e)),
             };
             let alpha_frame = match (&frame, &self.alpha, &mut alpha_decoder) {
                 (Ok(_), Some((cfg, samples)), Some(Ok(dec))) => {
+                    decode_samples_ahead(dec, samples[k..].iter().map(Vec::as_slice));
                     match decode_sample_frame(cfg, dec, &samples[k], index, self.max_pixels) {
                         Ok(a) => Some(a),
                         Err(e) => {
@@ -718,6 +749,7 @@ impl Parallel {
             return None;
         }
         Some(Self {
+            group_threads: (threads / running_max.min(groups.len())).max(1),
             todo: groups.into(),
             running: std::collections::VecDeque::new(),
             running_max,
@@ -761,6 +793,7 @@ impl Parallel {
                 alpha: alpha_job,
                 first: range.start,
                 max_pixels,
+                threads: self.group_threads,
                 control: control.cloned(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
@@ -806,16 +839,16 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     }
 }
 
-/// The image of a decoded frame, at the track's display size, with optional alpha plane.
+/// The image of a decoded frame of `track`, at its display size, with optional alpha plane.
 pub(crate) fn frame_image(
     frame: &Frame,
     alpha: Option<&Frame>,
-    (track_width, track_height): (u32, u32),
+    track: &Track,
 ) -> Result<Image, Error> {
     // The track size is the display size; HEVC may code a slightly larger picture.
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
-    let width = size(track_width, frame.widths[0]);
-    let height = size(track_height, frame.heights[0]);
+    let width = size(track.width, frame.widths[0]);
+    let height = size(track.height, frame.heights[0]);
     let params = ColorParams::from_frame(frame);
     if frame.chroma_format != 0 {
         crate::check_matrix(params.matrix)?;
@@ -823,6 +856,9 @@ pub(crate) fn frame_image(
     let mut image = frame_to_rgba_sized(frame, params, width, height);
     if let Some(alpha) = alpha {
         crate::attach_alpha_frame(&mut image, alpha, ColorParams::from_frame(alpha).full_range)?;
+        if track.references.iter().any(|(kind, _)| kind.0 == *b"prem") {
+            crate::unpremultiply(&mut image);
+        }
     }
     Ok(image)
 }
@@ -886,6 +922,7 @@ impl<'a> TrackFrames<'a> {
             }
             None => None,
         };
+        let last = track.samples.len().saturating_sub(1);
         Ok(Self {
             parallel,
             max_pixels,
@@ -898,6 +935,7 @@ impl<'a> TrackFrames<'a> {
             decoder,
             alpha,
             next: start,
+            last,
             decoded: 0,
             shown: 0,
             pending: Vec::new(),
@@ -946,12 +984,20 @@ impl<'a> TrackFrames<'a> {
         }
         let config = TrackConfig::from_track(&self.track, "sequence")?;
         let data = self.track.sample_data(&self.bytes, index)?;
+        decode_samples_ahead(
+            &mut self.decoder,
+            samples(&self.track, &self.bytes, index, self.last),
+        );
         let Some(frame) =
             decode_sample_frame_or_skip(&config, &mut self.decoder, data, index, self.max_pixels)?
         else {
             if let Some((alpha_track, alpha_dec)) = &mut self.alpha {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
                 let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+                decode_samples_ahead(
+                    alpha_dec,
+                    samples(alpha_track, &self.bytes, index, self.last),
+                );
                 let _ = decode_sample_frame_or_skip(
                     &alpha_cfg,
                     alpha_dec,
@@ -966,6 +1012,10 @@ impl<'a> TrackFrames<'a> {
             Some((alpha_track, alpha_dec)) => {
                 let alpha_cfg = TrackConfig::from_track(alpha_track, "alpha sequence")?;
                 let alpha_data = alpha_track.sample_data(&self.bytes, index)?;
+                decode_samples_ahead(
+                    alpha_dec,
+                    samples(alpha_track, &self.bytes, index, self.last),
+                );
                 Some(decode_sample_frame(
                     &alpha_cfg,
                     alpha_dec,
@@ -980,7 +1030,7 @@ impl<'a> TrackFrames<'a> {
             Ok(Some(frame_image(
                 &frame,
                 alpha_frame.as_ref(),
-                (self.track.width, self.track.height),
+                &self.track,
             )?))
         } else {
             Ok(None)
@@ -1004,10 +1054,9 @@ impl<'a> TrackFrames<'a> {
                 self.max_pixels,
                 self.control.as_ref(),
             )?;
-            let size = (self.track.width, self.track.height);
             return Some((
                 index,
-                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), size)),
+                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), &self.track)),
             ));
         }
         if self.next >= self.track.samples.len() {
@@ -1246,5 +1295,36 @@ mod tests {
         assert!(frames.next().unwrap().is_ok());
         frames.decoded = 1 << 17;
         assert!(frames.any(|frame| frame.is_err()));
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn premultiplied_colours_are_divided_by_alpha() {
+        let mut frame = Image::filled(16, 16, 8, [30, 60, 90, 120]);
+        frame.has_alpha = true;
+        let frames = vec![frame; 2];
+        let bytes = crate::encode_sequence(&frames, &[0.1; 2], &Default::default()).unwrap();
+        let decode = |references: &[[u8; 4]], threads| {
+            let mut track = main_track(&bytes).unwrap().unwrap();
+            let alpha = alpha_track(&bytes, &track).unwrap().unwrap();
+            let references = references
+                .iter()
+                .map(|kind| (FourCC(*kind), vec![alpha.id]));
+            track.references.extend(references);
+            let options = Options::new().with_max_threads(threads);
+            let frames = TrackFrames::new(&bytes[..], track, 0, &options, None).unwrap();
+            frames.map(Result::unwrap).collect::<Vec<_>>()
+        };
+        for threads in [1, 4] {
+            let (stored, divided) = (decode(&[], threads), decode(&[*b"prem"], threads));
+            assert_eq!(divided.len(), 2);
+            for (stored, divided) in stored.iter().zip(&divided) {
+                let (p, q) = (&stored.data[..4], &divided.data[..4]);
+                assert!((115..=125).contains(&p[3]) && p[3] == q[3]);
+                for c in 0..3 {
+                    assert_eq!(q[c], (p[c] * 255 + p[3] / 2) / p[3]);
+                }
+            }
+        }
     }
 }

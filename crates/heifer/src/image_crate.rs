@@ -64,7 +64,7 @@ const EXTENSIONS: &[&str] = &[
     "avis",
 ];
 
-/// HEVC-based HEIF brands recognised from the file content (the `ftyp` major brand).
+/// Brands recognised from the file content (the `ftyp` major brand).
 const SIGNATURES: &[(&str, &[u8])] = &[
     #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheic"),
@@ -74,6 +74,15 @@ const SIGNATURES: &[(&str, &[u8])] = &[
     ("heic", b"\0\0\0\0ftypheim"),
     #[cfg(feature = "heic")]
     ("heic", b"\0\0\0\0ftypheis"),
+    // HEVC image sequences: the primary image decodes like a `.heic` file's.
+    #[cfg(feature = "heic")]
+    ("heic", b"\0\0\0\0ftyphevc"),
+    #[cfg(feature = "heic")]
+    ("heic", b"\0\0\0\0ftyphevx"),
+    // Generic brands: the decoder finds the codec in the file.
+    ("heif", b"\0\0\0\0ftypmif1"),
+    ("heif", b"\0\0\0\0ftypmif2"),
+    ("heif", b"\0\0\0\0ftypmsf1"),
     #[cfg(feature = "avif")]
     ("avif", b"\0\0\0\0ftypavif"),
     // AVIF image sequences: the primary image decodes like an `.avif` file's.

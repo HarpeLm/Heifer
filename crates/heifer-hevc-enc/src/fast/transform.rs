@@ -73,6 +73,27 @@ fn combine<const H: usize>(values: &[i32], weights: &Half) -> [i32; H] {
     out
 }
 
+/// [`combine`] for the weights of even frequencies: those of the second half of the values are the
+/// same as in the first one, with the other sign for every other frequency.
+#[inline(always)]
+fn combine_even<const H: usize>(values: &[i32; H], weights: &Half) -> [i32; H] {
+    let mut out = [0; H];
+    for l in (0..H).step_by(LANES) {
+        let lanes = LANES.min(H - l);
+        let mut sum = [0; LANES];
+        for (x, w) in weights[..H / 2].iter().enumerate() {
+            let (a, b) = (values[x], values[H - 1 - x]);
+            let folded = [a + b, a - b, a + b, a - b];
+            let w: &[i32; LANES] = w[l..l + LANES].try_into().expect("four weights");
+            for k in 0..LANES {
+                sum[k] += w[k] * folded[k];
+            }
+        }
+        out[l..l + lanes].copy_from_slice(&sum[..lanes]);
+    }
+    out
+}
+
 /// Forward DCT of a residual; `H` is `N / 2`. Same results as `transform::forward_transform`.
 #[inline(always)]
 pub(crate) fn forward<const N: usize, const H: usize>(
@@ -89,18 +110,32 @@ pub(crate) fn forward<const N: usize, const H: usize>(
             folded[1][y][x] = r[y][x] - r[N - 1 - y][x];
         }
     }
+    // The rows of the even frequencies have the same symmetry again.
+    let quarter = H / 2;
+    let mut twice = [[[0; N]; H]; 2];
+    for y in 0..quarter {
+        for x in 0..N {
+            twice[0][y][x] = folded[0][y][x] + folded[0][H - 1 - y][x];
+            twice[1][y][x] = folded[0][y][x] - folded[0][H - 1 - y][x];
+        }
+    }
     let mut out = [[0; N]; N];
     for (k, out) in out.iter_mut().enumerate() {
         let mut row = [0; N];
-        let weights = &basis.by_frequency[k % 2][k / 2][..H];
-        weigh(&folded[k % 2], weights, &mut row, 1 << shift1 >> 1);
+        let weights = &basis.by_frequency[k % 2][k / 2];
+        if k % 2 == 0 {
+            let rows = &twice[k / 2 % 2][..quarter];
+            weigh(rows, &weights[..quarter], &mut row, 1 << shift1 >> 1);
+        } else {
+            weigh(&folded[1], &weights[..H], &mut row, 1 << shift1 >> 1);
+        }
         let mut half = [[0; H]; 2];
         for x in 0..H {
             let (a, b) = (row[x] >> shift1, row[N - 1 - x] >> shift1);
             half[0][x] = a + b;
             half[1][x] = a - b;
         }
-        let even: [i32; H] = combine(&half[0], &basis.by_position[0]);
+        let even: [i32; H] = combine_even(&half[0], &basis.by_position[0]);
         let odd: [i32; H] = combine(&half[1], &basis.by_position[1]);
         for ((out, e), o) in out.chunks_exact_mut(2).zip(even).zip(odd) {
             out[0] = (e + (1 << (shift2 - 1))) >> shift2;
@@ -222,12 +257,19 @@ fn pairs(from: &[i16; 64], to: &mut [i16; 64]) {
 /// of a sum of absolute differences. `block` is lost.
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
-    for _ in 0..3 {
+    for _ in 0..2 {
         pairs(block, buffer);
         pairs(buffer, block);
     }
-    let sum: u32 = block.iter().map(|v| u32::from(v.unsigned_abs())).sum();
-    (sum + 4) >> 3
+    pairs(block, buffer);
+    // The sixth step and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
+    let sum: u32 = buffer
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[a, b]| u32::from(a.unsigned_abs().max(b.unsigned_abs())))
+        .sum();
+    (sum + 2) >> 2
 }
 
 #[cfg(test)]
@@ -272,6 +314,22 @@ mod tests {
         let mut expected = [0; 16];
         forward_transform(r.as_flattened(), 2, true, 8, &mut expected);
         assert_eq!(forward_dst(&r, 8).as_flattened(), expected);
+    }
+
+    /// The six steps, sample by sample.
+    #[test]
+    fn satd_matches_all_the_steps() {
+        let r = residual::<8>(255);
+        let mut block: [i16; 64] = std::array::from_fn(|i| r[i / 8][i % 8] as i16);
+        let mut all = block.map(i32::from);
+        for bit in 0..6 {
+            for i in (0..64).filter(|i| i >> bit & 1 == 0) {
+                let (a, b) = (all[i], all[i | 1 << bit]);
+                (all[i], all[i | 1 << bit]) = (a + b, a - b);
+            }
+        }
+        let sum: u32 = all.iter().map(|v| v.unsigned_abs()).sum();
+        assert_eq!(satd8(&mut block, &mut [0; 64]), (sum + 4) >> 3);
     }
 
     #[test]

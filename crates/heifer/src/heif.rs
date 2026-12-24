@@ -1903,6 +1903,9 @@ pub(crate) fn decode_item_controlled<S: Sample>(
             &decode_item_controlled(file, aux, depth + 1, options, control)?,
         )?;
     }
+    if image.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
+        unpremultiply(&mut image);
+    }
     if fused_transforms {
         return Ok(image);
     }
@@ -1917,7 +1920,7 @@ pub(crate) fn decode_item_controlled<S: Sample>(
             } => {
                 let (w, h) = full_size.take().unwrap_or((image.width, image.height));
                 let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
-                image.crop(x, y, w, h)
+                image.into_cropped(x, y, w, h)
             }
             Property::Rotation(0) => image,
             Property::Rotation(q) => {
@@ -2307,6 +2310,22 @@ pub(crate) fn attach_alpha_view<S: Sample>(
     }
     image.has_alpha = true;
     Ok(())
+}
+
+/// Divides the colours by alpha, for files that store them multiplied by it (`prem` references).
+pub(crate) fn unpremultiply<S: Sample>(image: &mut Image<S>) {
+    let max = u32::from(image.max_value());
+    for pixel in image.data.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3].to_u16());
+        if alpha == max {
+            continue;
+        }
+        for sample in &mut pixel[..3] {
+            let color = u32::from(sample.to_u16()) * max + alpha / 2;
+            // Nothing is left of the colour of a transparent pixel.
+            *sample = S::from_u16(color.checked_div(alpha).unwrap_or(0).min(max) as u16);
+        }
+    }
 }
 
 /// Uses the first channel of a decoded alpha image (e.g. a grid of monochrome tiles) as the

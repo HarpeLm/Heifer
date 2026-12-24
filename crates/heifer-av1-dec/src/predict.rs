@@ -351,46 +351,13 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     // neither reads the perpendicular/extended edge, runs edge_filter/upsample, nor needs i32 scratch.
     if b.filter_intra_mode.is_none() {
         if b.mode == DC_PRED {
-            let max = (1i32 << b.bit_depth) - 1;
-            let above_sum = if b.have_above {
-                let n = w.min(b.max_x + 1 - x);
-                let row = &plane.data[plane.idx(x, y - 1)..][..n];
-                let mut s: i32 = row.iter().map(|v| v.to_i32()).sum();
-                if n < w {
-                    s += (w - n) as i32 * row[n - 1].to_i32();
-                }
-                s
-            } else {
-                0
+            return match b.log2w {
+                2 => dc::<4, S>(plane, b),
+                3 => dc::<8, S>(plane, b),
+                4 => dc::<16, S>(plane, b),
+                5 => dc::<32, S>(plane, b),
+                _ => dc::<64, S>(plane, b),
             };
-            let left_sum = if b.have_left {
-                let n = h.min(b.max_y + 1 - y);
-                let mut s = 0i32;
-                let mut last = 0i32;
-                for v in plane.data[plane.idx(x - 1, y)..]
-                    .iter()
-                    .step_by(plane.stride)
-                    .take(n)
-                {
-                    last = v.to_i32();
-                    s += last;
-                }
-                if n < h {
-                    s += (h - n) as i32 * last;
-                }
-                s
-            } else {
-                0
-            };
-            let avg = S::from_i32(match (b.have_left, b.have_above) {
-                (true, true) => (left_sum + above_sum + ((w + h) as i32 >> 1)) / (w + h) as i32,
-                (true, false) => ((left_sum + (h as i32 >> 1)) >> b.log2h).clamp(0, max),
-                (false, true) => ((above_sum + (w as i32 >> 1)) >> b.log2w).clamp(0, max),
-                (false, false) => base_value,
-            });
-            let start = plane.idx(x, y);
-            fill_rect(&mut plane.data, start, plane.stride, (w, h), avg);
-            return;
         }
         if b.angle_delta == 0 {
             if b.mode == 1 {
@@ -426,15 +393,14 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
                     }
                     _ => {
                         let n = h.min(b.max_y + 1 - y);
-                        let last_val = plane.data[plane.idx(x - 1, y + n - 1)];
-                        for i in 0..n {
-                            let v = plane.data[plane.idx(x - 1, y + i)];
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], v);
-                        }
-                        for i in n..h {
-                            let start = plane.idx(x, y + i);
-                            fill(&mut plane.data[start..][..w], last_val);
+                        let start = plane.idx(x - 1, y);
+                        let from_left = &mut plane.data[start..];
+                        match b.log2w {
+                            2 => horizontal::<4, S>(from_left, plane.stride, n, h),
+                            3 => horizontal::<8, S>(from_left, plane.stride, n, h),
+                            4 => horizontal::<16, S>(from_left, plane.stride, n, h),
+                            5 => horizontal::<32, S>(from_left, plane.stride, n, h),
+                            _ => horizontal::<64, S>(from_left, plane.stride, n, h),
                         }
                     }
                 }
@@ -534,6 +500,58 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             5 => smooth_or_paeth::<32, S>(out, stride, above, left, b),
             _ => smooth_or_paeth::<64, S>(out, stride, above, left, b),
         }
+    }
+}
+
+/// `DC_PRED` on `W` columns.
+#[inline(never)]
+fn dc<const W: usize, S: Sample>(plane: &mut Plane<S>, b: &IntraBlock) {
+    let (x, y, h) = (b.x, b.y, 1usize << b.log2h);
+    let mut sum = 0;
+    if b.have_above {
+        let row = &plane.data[plane.idx(x, y - 1)..];
+        let n = b.max_x + 1 - x;
+        sum += if n >= W {
+            let row: &[S; W] = row.first_chunk().expect("W samples");
+            row.iter().map(|v| v.to_i32()).sum::<i32>()
+        } else {
+            let row = &row[..n];
+            row.iter().map(|v| v.to_i32()).sum::<i32>() + (W - n) as i32 * row[n - 1].to_i32()
+        };
+    }
+    if b.have_left {
+        let n = h.min(b.max_y + 1 - y);
+        let column = &plane.data[plane.idx(x - 1, y)..];
+        let mut last = 0;
+        for i in 0..n {
+            last = column[i * plane.stride].to_i32();
+            sum += last;
+        }
+        sum += (h - n) as i32 * last;
+    }
+    let avg = match (b.have_left, b.have_above) {
+        (true, true) => (sum as u32 + ((W + h) as u32 >> 1)) / (W + h) as u32,
+        (true, false) => (sum as u32 + (h as u32 >> 1)) >> b.log2h,
+        (false, true) => (sum as u32 + (W as u32 >> 1)) >> b.log2w,
+        (false, false) => 1 << (b.bit_depth - 1),
+    };
+    let start = plane.idx(x, y);
+    for i in 0..h {
+        *plane.data[start + i * plane.stride..]
+            .first_chunk_mut()
+            .expect("W samples") = [S::from_i32(avg as i32); W];
+    }
+}
+
+/// `H_PRED` on `W` columns and `h` rows: `out` starts with the sample on the left of the block, of
+/// which the first `n` rows are in the plane.
+fn horizontal<const W: usize, S: Sample>(out: &mut [S], stride: usize, n: usize, h: usize) {
+    let mut left = S::ZERO;
+    for (i, row) in out.chunks_mut(stride).take(h).enumerate() {
+        if i < n {
+            left = row[0];
+        }
+        *row[1..].first_chunk_mut().expect("W samples") = [left; W];
     }
 }
 
@@ -1060,6 +1078,60 @@ mod tests {
                 units, expected,
                 "w {w}, h {h}, stride {stride}, start {start}"
             );
+        }
+    }
+
+    #[test]
+    fn dc_is_the_mean_of_the_edges() {
+        let at = |x: usize, y: usize| (x * 797 + y * y * 61) % 4096;
+        let data: Vec<u16> = (0..128 * 128)
+            .map(|i| at(i % 128, i / 128) as u16)
+            .collect();
+        for case in 0..5 * 5 * 4 * 2 {
+            let (log2w, log2h) = (2 + case % 5, 2 + case / 5 % 5);
+            let (have_left, have_above) = ((case / 25) % 2 == 1, (case / 50) % 2 == 1);
+            let (w, h) = (1usize << log2w, 1usize << log2h);
+            // The frame ends in the block or after it.
+            let (max_x, max_y) = if case >= 100 { (34, 33) } else { (127, 127) };
+            let b = IntraBlock {
+                x: 32,
+                y: 32,
+                log2w: log2w as u32,
+                log2h: log2h as u32,
+                have_left,
+                have_above,
+                have_above_right: false,
+                have_below_left: false,
+                mode: DC_PRED,
+                angle_delta: 0,
+                filter_intra_mode: None,
+                edge_filter: false,
+                smooth_neighbour: false,
+                max_x,
+                max_y,
+                bit_depth: 12,
+            };
+            let above = (32..32 + w).map(|x| at(x.min(max_x), 31));
+            let left = (32..32 + h).map(|y| at(31, y.min(max_y)));
+            let edges = above
+                .filter(|_| have_above)
+                .chain(left.filter(|_| have_left));
+            let n = edges.clone().count();
+            let mean = (edges.sum::<usize>() + n / 2)
+                .checked_div(n)
+                .unwrap_or(2048);
+            let mut plane = Plane {
+                data: data.clone(),
+                stride: 128,
+                x0: 0,
+                y0: 0,
+            };
+            predict_intra(&mut plane, &b, &mut Scratch::new());
+            for (i, (&got, &was)) in plane.data.iter().zip(&data).enumerate() {
+                let inside = (32..32 + w).contains(&(i % 128)) && (32..32 + h).contains(&(i / 128));
+                let want = if inside { mean as u16 } else { was };
+                assert_eq!(got, want, "{w}x{h} {have_left} {have_above} {max_x} {i}");
+            }
         }
     }
 
