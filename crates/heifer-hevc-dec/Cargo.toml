@@ -15,7 +15,7 @@ categories = ["multimedia::images", "multimedia::video", "parser-implementations
 [dependencies]
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-fearless_simd = { version = "=0.5.0", default-features = false, features = ["std"] }
+multiversion = "=0.9.2"
 
 [dev-dependencies]
 heifer-isobmff.workspace = true
