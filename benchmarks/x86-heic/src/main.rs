@@ -5,6 +5,7 @@
 //! `x86-heic enc THREADS MS files.ppm`: at the quality of each encoder closest to `Fast` at 60.
 //!
 //! `x86-heic time SPEED COUNT files.ppm`: the median ms of `COUNT` encodings at 60 on one thread.
+//! `x86-heic same files.ppm`: sums of what is written with many options, to compare builds.
 //!
 //! The first line of each file holds the times (ms, median) and the rest what proves that the
 //! builds of heifer and FFmpeg give the same samples.
@@ -140,10 +141,63 @@ fn time(speed: &str, count: usize, files: &[String]) -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// Sums of the files written from a part of each picture: every speed, format, depth and thread
+/// count, several qualities, gray pictures and sequences.
+fn same(files: &[String]) -> Result<(), Box<dyn Error>> {
+    use heifer::{EncodeFormat::*, EncodeSpeed::*};
+    const W: usize = 331;
+    const H: usize = 257;
+    for file in files {
+        let data = std::fs::read(file)?;
+        let ends = data.iter().enumerate().filter(|(_, b)| **b == b'\n');
+        let start = ends.map(|(at, _)| at).nth(2).unwrap() + 1;
+        let head = std::str::from_utf8(&data[..start])?;
+        let width: usize = head.split_whitespace().nth(1).unwrap().parse()?;
+        let rows = data[start..].chunks_exact(width * 3).skip(100).take(H);
+        let rgb: Vec<u8> = rows.flat_map(|row| &row[300..][..W * 3]).copied().collect();
+        let gray: Vec<u8> = rgb.chunks_exact(3).map(|p| p[1]).collect();
+        let (w, h) = (W as u32, H as u32);
+        let name = file.rsplit('/').next().unwrap();
+        for speed in [Fastest, Fast, Medium, Slow] {
+            for format in [Ycbcr420, Ycbcr422, Ycbcr444, Lossless] {
+                for depth in [8, 10] {
+                    for quality in [1, 15, 35, 60, 80, 95, 100] {
+                        let options = heifer::EncodeOptions::new().with_speed(speed);
+                        let options = options.with_format(format).with_quality(quality);
+                        let options = options.with_bit_depth(depth);
+                        let mut sums = vec![];
+                        for threads in [1, 4] {
+                            let options = options.with_max_threads(threads);
+                            sums.push(heifer::encode_rgb8(w, h, &rgb, &options));
+                        }
+                        sums.push(heifer::encode_gray8(w, h, &gray, &options));
+                        if quality == 60 {
+                            let whole = heifer::encode_rgb8(w, h, &rgb, &options)?;
+                            let image = heifer::decode(&whole)?;
+                            let frames = [image.clone(), image.clone(), image];
+                            sums.push(heifer::encode_sequence(&frames, &[0.1; 3], &options));
+                        }
+                        let sums = sums.into_iter().map(|file| match file {
+                            Ok(file) => format!("{:016x}", fnv(file.iter().map(|&b| b.into()))),
+                            Err(error) => error.to_string(),
+                        });
+                        let sums = sums.collect::<Vec<_>>().join(" ");
+                        println!("{name} {speed:?} {format:?} {depth} {quality}: {sums}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args[0] == "time" {
         return time(&args[1], args[2].parse()?, &args[3..]);
+    }
+    if args[0] == "same" {
+        return same(&args[1..]);
     }
     if args[0] == "versions" {
         unsafe { versions() };
