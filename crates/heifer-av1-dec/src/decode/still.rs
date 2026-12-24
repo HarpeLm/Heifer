@@ -11,8 +11,7 @@ use super::*;
 const BAND4: usize = 16;
 const BAND: usize = 4 * BAND4;
 
-/// Superblocks read of a tile from which a thread paints them, and from which their tile waits.
-const PAINT_FROM: usize = 2;
+/// Superblocks read of a tile from which their tile waits.
 const WAIT_FROM: usize = 32;
 
 /// Most tiles being read, for each thread: a decoder has some 200 KB, in up to 4096 tiles.
@@ -497,6 +496,12 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
         std::mem::forget(stop);
     }
 
+    /// Superblocks read of a tile from which a thread paints them. What waits takes memory, but many
+    /// threads lose time over a few superblocks at once.
+    fn paint_from(&self) -> usize {
+        (self.threads / 2).max(2)
+    }
+
     /// Wakes a thread up if there is a task for it, which wakes the next one.
     fn wake(&self, state: &State) {
         if state.idle > 0 && self.next(state, None).is_some() {
@@ -527,7 +532,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
         }
         let ready = |tile: &TileProgress| {
             let count = tile.batches.len();
-            !tile.painting && count > 0 && (count >= PAINT_FROM || !tile.reading)
+            !tile.painting && count > 0 && (count >= self.paint_from() || !tile.reading)
         };
         let next = tiles.filter(|(_, tile)| ready(tile));
         if let Some((num, _)) = next.max_by_key(left) {
@@ -754,7 +759,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
                 progress
                     .batches
                     .push_back((batch, (left == 0).then_some(row)));
-                let ready = !progress.painting && progress.batches.len() >= PAINT_FROM;
+                let ready = !progress.painting && progress.batches.len() >= self.paint_from();
                 if ready && state.idle > 0 {
                     self.changed.notify_one();
                 }
