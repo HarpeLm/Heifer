@@ -39,6 +39,8 @@ type Decoded = Result<Option<NativePicture>, Error>;
 enum Task {
     /// Everything before its tiles.
     Begin,
+    /// Makes rows of the motion field, so that no tile has to as it is read.
+    Project(usize),
     /// Reads a row of a tile.
     Read { tile: usize, row: usize },
     /// Makes the changes to a row that need no other one.
@@ -47,12 +49,14 @@ enum Task {
     Paint(usize),
     /// Deblocks inside of a row.
     Deblock(usize),
-    /// Filters what is left of a row, once the next one is deblocked, but for loop restoration.
+    /// Filters what is left of a row, once those around it are deblocked, but for loop restoration.
     Finish(usize),
     /// Restores a row, and the last lines of the one before.
     Restore(usize),
-    /// Filters the whole frame, or shows it again.
+    /// Filters the whole frame.
     Whole,
+    /// Gives the frame, whose rows are all there.
+    Show,
 }
 
 /// What a task did, but for what the frame keeps.
@@ -62,6 +66,8 @@ enum Outcome {
     Begun(Filters),
     /// Rows of luma that the row needs of each reference frame.
     Read([u32; 8]),
+    /// The row had nothing but the moves.
+    Painted,
     /// The frame is decoded.
     Decoded(Option<NativePicture>),
 }
@@ -83,6 +89,7 @@ enum Stage {
     Moved,
     Painted,
     Deblocked,
+    Finished,
 }
 
 struct Row {
@@ -101,9 +108,11 @@ struct Unread {
 
 /// How far a frame is.
 struct Progress {
-    /// The task that is alone in its frame, `Begin` or `Whole`, runs or has run.
+    /// The task that is alone in its frame, `Begin`, `Whole` or `Show`, runs or has run.
     alone: bool,
     begun: bool,
+    /// Rows of the motion field that `Task::Project` has made or makes.
+    projected: usize,
     tiles: Vec<Unread>,
     /// The tiles that nothing is read of, the one to read first at the end, and the others that are
     /// not over. Looking for a task goes through these alone: there may be thousands of tiles.
@@ -112,9 +121,8 @@ struct Progress {
     rows: Vec<Row>,
     /// Known from `Task::Begin`.
     filters: Option<Filters>,
-    /// Rows that `Task::Finish` and `Task::Restore` have done, and whether they run.
+    /// Rows from the top that `Task::Finish` has done, and `Task::Restore`, which may run.
     finished: usize,
-    finishing: bool,
     restored: usize,
     restoring: bool,
 }
@@ -436,13 +444,13 @@ impl Progress {
         Self {
             alone: false,
             begun: false,
+            projected: 0,
             rows: rows.collect(),
             tiles,
             closed,
             open: Vec::new(),
             filters: None,
             finished: 0,
-            finishing: false,
             restored: 0,
             restoring: false,
         }
@@ -451,7 +459,8 @@ impl Progress {
     /// Notes that `task` runs.
     fn start(&mut self, task: Task) {
         match task {
-            Task::Begin | Task::Whole => self.alone = true,
+            Task::Begin | Task::Whole | Task::Show => self.alone = true,
+            Task::Project(at) => self.projected = at + 1,
             Task::Read { tile, .. } => {
                 self.tiles[tile].busy = true;
                 if !self.open.contains(&tile) {
@@ -459,8 +468,9 @@ impl Progress {
                     self.open.push(tile);
                 }
             }
-            Task::Moves(row) | Task::Paint(row) | Task::Deblock(row) => self.rows[row].busy = true,
-            Task::Finish(_) => self.finishing = true,
+            Task::Moves(row) | Task::Paint(row) | Task::Deblock(row) | Task::Finish(row) => {
+                self.rows[row].busy = true;
+            }
             Task::Restore(_) => self.restoring = true,
         }
     }
@@ -472,7 +482,7 @@ impl Progress {
             self.rows[row].busy = false;
         };
         match task {
-            Task::Begin | Task::Whole => {
+            Task::Begin | Task::Whole | Task::Show => {
                 self.alone = false;
                 self.begun = true;
                 if let Outcome::Begun(filters) = outcome {
@@ -492,12 +502,17 @@ impl Progress {
                     }
                 }
             }
-            Task::Moves(row) => reach(row, Stage::Moved),
+            Task::Project(_) => {}
+            Task::Moves(row) => match outcome {
+                Outcome::Painted => reach(row, Stage::Painted),
+                _ => reach(row, Stage::Moved),
+            },
             Task::Paint(row) => reach(row, Stage::Painted),
             Task::Deblock(row) => reach(row, Stage::Deblocked),
             Task::Finish(row) => {
-                self.finishing = false;
-                self.finished = row + 1;
+                reach(row, Stage::Finished);
+                let rows = self.rows[self.finished..].iter();
+                self.finished += rows.take_while(|row| row.stage == Stage::Finished).count();
             }
             Task::Restore(row) => {
                 self.restoring = false;
@@ -529,8 +544,8 @@ struct Coded<'a, S: Sample> {
     /// The last lines of the planes of each row, before the filters: the next row is predicted from
     /// them.
     last_lines: Vec<OnceLock<Vec<Vec<S>>>>,
-    /// The seam after the last row finished.
-    seam: Mutex<Option<filter::Seam<S>>>,
+    /// The seam after each row: the first of the two rows to finish makes it. `None` on an error.
+    seams: Vec<OnceLock<Option<Option<filter::Seam<S>>>>>,
     /// What loop restoration needs of each row.
     edges: Vec<OnceLock<filter::StripeEdges<S>>>,
 }
@@ -601,7 +616,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             blocks: (0..rows).map(|_| Mutex::new(None)).collect(),
             lr_units: Mutex::default(),
             last_lines: (0..rows).map(|_| OnceLock::new()).collect(),
-            seam: Mutex::new(None),
+            seams: (0..rows).map(|_| OnceLock::new()).collect(),
             edges: (0..rows).map(|_| OnceLock::new()).collect(),
         }
     }
@@ -799,7 +814,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             }
             if tiles.len() > 1 {
                 // The order in which they are projected matters.
-                all.sort_unstable_by_key(|mvs| (mvs.row, mvs.start));
+                all.sort_by_key(|mvs| (mvs.row, mvs.start));
             }
             let _ = saved.set(all);
         }
@@ -827,28 +842,35 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             read.moves = paint::Moves::default();
             samples.read.push(read);
         }
-        Ok(Outcome::Done)
+        if samples.read.iter().any(|tile| !tile.batch.ops.is_empty()) {
+            return Ok(Outcome::Done);
+        }
+        self.painted(row, &mut samples);
+        Ok(Outcome::Painted)
     }
 
     fn paint(&self, row: usize, painter: &mut Painter<S>) -> Result<Outcome, Error> {
         let (refs, _) = self.begun.get().ok_or(MISSING)?;
         let mut samples = lock(&self.rows[row]);
-        let read = std::mem::take(&mut samples.read);
-        if read.iter().any(|tile| !tile.batch.ops.is_empty()) {
-            let above = row.checked_sub(1).filter(|_| !self.starts_tiles(row));
-            if let Some(lines) = above.and_then(|above| self.last_lines[above].get()) {
-                for (plane, line) in samples.planes.iter_mut().zip(lines) {
-                    plane.data[..line.len()].copy_from_slice(line);
-                }
-            }
-            for tile in &read {
-                painter.batch(&mut samples.planes, refs, &tile.batch);
+        let above = row.checked_sub(1).filter(|_| !self.starts_tiles(row));
+        if let Some(lines) = above.and_then(|above| self.last_lines[above].get()) {
+            for (plane, line) in samples.planes.iter_mut().zip(lines) {
+                plane.data[..line.len()].copy_from_slice(line);
             }
         }
+        for tile in std::mem::take(&mut samples.read) {
+            painter.batch(&mut samples.planes, refs, &tile.batch);
+        }
+        self.painted(row, &mut samples);
+        Ok(Outcome::Done)
+    }
+
+    /// Lets the next row be predicted from `row`.
+    fn painted(&self, row: usize, samples: &mut RowSamples<S>) {
+        samples.read = Vec::new();
         let planes = samples.planes.iter();
         let lines = planes.map(|p| p.data[p.data.len() - p.stride..].to_vec());
         let _ = self.last_lines[row].set(lines.collect());
-        Ok(Outcome::Done)
     }
 
     fn deblock(&self, row: usize) -> Result<Outcome, Error> {
@@ -861,30 +883,41 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         Ok(Outcome::Done)
     }
 
+    /// Deblocks the edge between two rows, if that is not done. Locks them, in order.
+    fn seam(&self, above: usize) -> Result<Option<&filter::Seam<S>>, Error> {
+        let (_, filters) = self.filters.get().ok_or(MISSING)?;
+        let seam = self.seams[above].get_or_init(|| {
+            let mut samples = lock(&self.rows[above]);
+            let mut next = lock(&self.rows[above + 1]);
+            let below = lock(&self.blocks[above + 1]);
+            let mut next = next.bands(above + 1);
+            Some(filters.seam(below.as_ref()?, &mut samples.bands(above), &mut next))
+        });
+        Ok(seam.as_ref().ok_or(MISSING)?.as_ref())
+    }
+
     fn finish(&self, row: usize) -> Result<Outcome, Error> {
         let (state, filters) = self.filters.get().ok_or(MISSING)?;
-        let mut samples = lock(&self.rows[row]);
-        let mut seam = lock(&self.seam);
-        let blocks = lock(&self.blocks[row]).take().ok_or(MISSING)?;
-        let after = match self.rows.get(row + 1) {
-            Some(next) => {
-                let mut next = lock(next);
-                let below = lock(&self.blocks[row + 1]);
-                let below = below.as_ref().ok_or(MISSING)?;
-                filters.seam(below, &mut samples.bands(row), &mut next.bands(row + 1))
-            }
+        // Both before the locks: the rows around this one may finish now.
+        let before = match row.checked_sub(1) {
+            Some(above) => self.seam(above)?,
             None => None,
         };
+        let after = match row + 1 < self.rows.len() {
+            true => self.seam(row)?,
+            false => None,
+        };
+        let mut samples = lock(&self.rows[row]);
+        let blocks = lock(&self.blocks[row]).take().ok_or(MISSING)?;
         let mut bands = samples.bands(row);
         if filters.restores {
             let _ = self.edges[row].set(state.row_edges(&bands));
         }
-        filters.cdef(&blocks, &mut bands, seam.as_ref(), after.as_ref());
-        *seam = after;
-        if filters.restores {
-            return Ok(Outcome::Done);
+        filters.cdef(&blocks, &mut bands, before, after);
+        if !filters.restores {
+            self.give(row, &mut samples);
         }
-        self.give(row, &mut samples)
+        Ok(Outcome::Done)
     }
 
     fn restore(&self, row: usize) -> Result<Outcome, Error> {
@@ -904,28 +937,27 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             row + 1 == self.rows.len(),
         );
         if let Some(mut above) = above {
-            self.give(row - 1, &mut above)?;
+            self.give(row - 1, &mut above);
         }
-        if row + 1 < self.rows.len() {
-            return Ok(Outcome::Done);
+        if row + 1 == self.rows.len() {
+            self.give(row, &mut samples);
         }
-        self.give(row, &mut samples)
+        Ok(Outcome::Done)
     }
 
     /// Gives the samples of a row, finished, to the frames that refer to them.
-    fn give(&self, row: usize, samples: &mut RowSamples<S>) -> Result<Outcome, Error> {
+    fn give(&self, row: usize, samples: &mut RowSamples<S>) {
         let planes = samples.planes.drain(..).map(|plane| plane.data);
         let _ = self.out.bands[row].set(S::into_sample_planes(planes.collect()));
-        if row + 1 < self.rows.len() {
-            return Ok(Outcome::Done);
-        }
+    }
+
+    fn show(&self) -> Result<Outcome, Error> {
         if !self.frame.header.show_frame {
             return Ok(Outcome::Decoded(None));
         }
         let picture = RefFrame::picture(Arc::clone(&self.out)).ok_or(MISSING)?;
-        Ok(Outcome::Decoded(Some(with_grain(
-            picture, self.frame, self.spare,
-        ))))
+        let picture = with_grain(picture, self.frame, self.spare);
+        Ok(Outcome::Decoded(Some(picture)))
     }
 
     /// The filters of the whole frame.
@@ -988,10 +1020,17 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
         }
         if fh.show_existing_frame.is_some() {
             let decoded = self.out.bands.iter().all(|band| band.get().is_some());
-            return decoded.then_some(Task::Whole);
+            return decoded.then_some(Task::Show);
         }
         if !progress.begun {
             return None;
+        }
+        let (refs, field) = self.begun.get()?;
+        let mut unmade = field.rows.iter().enumerate().skip(progress.projected);
+        if let Some((at, _)) = unmade.find(|(_, rows)| rows.get().is_none())
+            && field.ready(16 * at..16 * (at + 1))
+        {
+            return Some(Task::Project(at));
         }
         let read = |&tile: &usize| {
             let read = self.read_next(progress, tile)?;
@@ -1002,21 +1041,24 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
         if let Some((_, read)) = tiles.max_by_key(|&(first, _)| first) {
             return Some(read);
         }
-        let (refs, _) = self.begun.get()?;
         let (rows, finished) = (&progress.rows, progress.finished);
         let by_rows = matches!(progress.filters, Some(Filters::Rows | Filters::Restored));
-        let mut next = rows[finished..].iter().take(2);
-        if by_rows
-            && !progress.finishing
-            && finished < rows.len()
-            && next.all(|row| row.stage == Stage::Deblocked)
-        {
-            return Some(Task::Finish(finished));
+        let deblocked = |row: &Row| row.stage >= Stage::Deblocked;
+        let finish = |&row: &usize| {
+            let around = &rows[row.saturating_sub(1)..rows.len().min(row + 2)];
+            let left = rows[row].stage == Stage::Deblocked && !rows[row].busy;
+            left && around.iter().all(deblocked)
+        };
+        if by_rows && let Some(row) = (finished..rows.len()).find(finish) {
+            return Some(Task::Finish(row));
         }
         let restored = progress.restored;
         let restores = progress.filters == Some(Filters::Restored);
         if restores && !progress.restoring && restored < finished {
             return Some(Task::Restore(restored));
+        }
+        if by_rows && (if restores { restored } else { finished }) == rows.len() {
+            return Some(Task::Show);
         }
         if progress.filters == Some(Filters::Whole)
             && rows.iter().all(|row| row.stage == Stage::Painted)
@@ -1028,10 +1070,11 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
                 let (Some(last), Some(rf)) = (needs.checked_sub(1), rf) else {
                     return true;
                 };
-                rf.bands[(last >> rf.band_log2) as usize].get().is_some()
+                let bands = &rf.bands[..=(last >> rf.band_log2) as usize];
+                bands.iter().rev().all(|band| band.get().is_some())
             })
         };
-        let mut above = Stage::Deblocked;
+        let mut above = Stage::Finished;
         for (num, row) in rows.iter().enumerate().skip(finished) {
             let above = std::mem::replace(&mut above, row.stage);
             if row.busy {
@@ -1062,19 +1105,19 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
     fn run(&self, task: Task, tools: &mut Option<Box<dyn Any>>) -> Result<Outcome, Error> {
         match task {
             Task::Begin => self.begin(),
+            Task::Project(at) => {
+                let (_, field) = self.begun.get().ok_or(MISSING)?;
+                field.make(at, &self.frame.header);
+                Ok(Outcome::Done)
+            }
             Task::Read { tile, row } => self.read(tile, row),
             Task::Moves(row) => self.moves(row, self.painter(tools)),
             Task::Paint(row) => self.paint(row, self.painter(tools)),
             Task::Deblock(row) => self.deblock(row),
             Task::Finish(row) => self.finish(row),
             Task::Restore(row) => self.restore(row),
-            Task::Whole if self.frame.header.show_existing_frame.is_none() => self.whole(),
-            Task::Whole => {
-                let picture = RefFrame::picture(Arc::clone(&self.out)).ok_or(MISSING)?;
-                let show = self.frame.header.show_frame;
-                let picture = show.then(|| with_grain(picture, self.frame, self.spare));
-                Ok(Outcome::Decoded(picture))
-            }
+            Task::Whole => self.whole(),
+            Task::Show => self.show(),
         }
     }
 }
