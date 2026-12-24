@@ -634,52 +634,59 @@ fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
     match shift {
         // The shift of 8-bit samples before a vertical filter.
         2 if size_of::<S>() == 1 => {
-            horizontal_by::<S, W, N>(src, stride, taps, |_| start, 2, out);
+            horizontal_by::<S, W, N>(src, stride, taps, start, 2, out);
         }
-        _ => horizontal_by::<S, W, N>(src, stride, taps, |_| start, shift, out),
-    }
-}
-
-/// [`horizontal()`] with 8 taps. Their number is not a constant, or compilers make each sum on its
-/// own instead of `N` together.
-#[inline(never)]
-fn horizontal_long<S: Sample, const W: usize, const N: usize>(
-    src: &[S::Centered],
-    stride: usize,
-    taps: &[i8],
-    round: i32,
-    shift: u32,
-    out: &mut [[i16; W]],
-) {
-    // Without this bound, the loop over the taps is unrolled for long filters.
-    let taps = &taps[..taps.len().min(8)];
-    let start = [S::Acc::new(round + (S::CENTER << 6)); N];
-    horizontal_by::<S, W, N>(src, stride, taps, |_| start, shift, out);
-}
-
-/// The last 2 taps of 8, for sums that fit in 16 bits: `out` has those of the others.
-#[inline(never)]
-fn horizontal_end<S: Sample, const W: usize, const N: usize>(
-    src: &[S::Centered],
-    stride: usize,
-    taps: &[i8; 2],
-    shift: u32,
-    out: &mut [[i16; W]],
-) {
-    let start = |sums: &[i16; N]| sums.map(|v| S::Acc::new(v.into()));
-    match shift {
-        2 if size_of::<S>() == 1 => horizontal_by::<S, W, N>(src, stride, taps, start, 2, out),
         _ => horizontal_by::<S, W, N>(src, stride, taps, start, shift, out),
     }
 }
 
-/// The sums of `taps` and of what `start` makes of `out`, shifted by `shift`.
+/// [`horizontal()`] with 8 taps, written out: in a loop over them, compilers make each sum on its
+/// own instead of several together.
+#[inline(never)]
+fn horizontal_long<S: Sample, const W: usize>(
+    src: &[S::Centered],
+    stride: usize,
+    taps: &[i8; 8],
+    round: i32,
+    shift: u32,
+    out: &mut [[i16; W]],
+) {
+    let start = S::Acc::new(round + (S::CENTER << 6));
+    let taps = taps.map(i16::from);
+    // The shift of 8-bit samples before a vertical filter.
+    match shift {
+        2 if size_of::<S>() == 1 => horizontal_8::<S, W>(src, stride, &taps, start, 2, out),
+        _ => horizontal_8::<S, W>(src, stride, &taps, start, shift, out),
+    }
+}
+
+#[inline(always)]
+fn horizontal_8<S: Sample, const W: usize>(
+    src: &[S::Centered],
+    stride: usize,
+    taps: &[i16; 8],
+    start: S::Acc,
+    shift: u32,
+    out: &mut [[i16; W]],
+) {
+    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
+        let v: [&[S::Centered; W]; 8] =
+            std::array::from_fn(|t| row[t..].first_chunk().expect("W samples"));
+        for i in 0..W {
+            let add = |acc: S::Acc, t: usize| acc.mla(v[t][i].widen(), taps[t]);
+            let acc = add(add(add(add(start, 0), 1), 2), 3);
+            out[i] = add(add(add(add(acc, 4), 5), 6), 7).shift(0, shift);
+        }
+    }
+}
+
+/// The sums of `taps` and of `start`, shifted by `shift`.
 #[inline(always)]
 fn horizontal_by<S: Sample, const W: usize, const N: usize>(
     src: &[S::Centered],
     stride: usize,
     taps: &[i8],
-    start: impl Fn(&[i16; N]) -> [S::Acc; N],
+    start: [S::Acc; N],
     shift: u32,
     out: &mut [[i16; W]],
 ) {
@@ -687,7 +694,7 @@ fn horizontal_by<S: Sample, const W: usize, const N: usize>(
         let row = &row[..W + taps.len() - 1];
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             // Compilers do better with the rounding here than after the sums.
-            let mut acc = start(out);
+            let mut acc = start;
             for (v, &tap) in row[k * N..].windows(N).zip(taps) {
                 for i in 0..N {
                     acc[i] = acc[i].mla(v[i].widen(), tap.into());
@@ -848,13 +855,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
             (&*buf, to)
         };
         match long_h {
-            8 if size_of::<S>() == 1 => {
-                let first = taps_h.first_chunk().expect("6 taps");
-                let end = taps_h.last_chunk().expect("2 taps");
-                horizontal::<S, W, N, 6>(src, to, first, round, 0, out);
-                horizontal_end::<S, W, N>(&src[6..], to, end, shift, out);
-            }
-            8 => horizontal_long::<S, W, N>(src, to, taps_h, round, shift, out),
+            8 => horizontal_long::<S, W>(src, to, taps_h, round, shift, out),
             6 => horizontal::<S, W, N, 6>(src, to, middle(taps_h), round, shift, out),
             _ => horizontal::<S, W, N, 4>(src, to, middle(taps_h), round, shift, out),
         }
