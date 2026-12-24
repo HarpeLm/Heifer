@@ -88,6 +88,10 @@ struct Progress {
     alone: bool,
     begun: bool,
     tiles: Vec<Unread>,
+    /// The tiles that nothing is read of, the one to read first at the end, and the others that are
+    /// not over. Looking for a task goes through these alone: there may be thousands of tiles.
+    closed: Vec<usize>,
+    open: Vec<usize>,
     rows: Vec<Row>,
     /// Known from `Task::Begin`.
     filters: Option<Filters>,
@@ -359,6 +363,12 @@ fn superblock(frame: &CodedFrame<'_>) -> usize {
     16 << usize::from(frame.sequence.use_128x128_superblock)
 }
 
+/// The tile to read before the others has the highest: the one whose CDFs let other frames begin, then
+/// the one with the most rows left.
+fn first(fh: &FrameHeader, tiles: &[Unread], tile: usize) -> (bool, usize) {
+    (keeps_cdfs(fh, tile), tiles[tile].rows.len())
+}
+
 impl Progress {
     fn new(frame: &CodedFrame<'_>) -> Self {
         let (fh, sb4) = (&frame.header, superblock(frame));
@@ -368,6 +378,8 @@ impl Progress {
             Unread { rows, busy: false }
         });
         let tiles: Vec<_> = tiles.collect();
+        let mut closed: Vec<_> = (0..tiles.len()).collect();
+        closed.sort_by_key(|&tile| first(fh, &tiles, tile));
         let rows = (0..(fh.mi_rows as usize).div_ceil(sb4)).map(|row| Row {
             unread: tiles.iter().filter(|t| t.rows.contains(&row)).count(),
             needs: [0; 8],
@@ -379,6 +391,8 @@ impl Progress {
             begun: false,
             rows: rows.collect(),
             tiles,
+            closed,
+            open: Vec::new(),
             filters: None,
             finished: 0,
             finishing: false,
@@ -391,7 +405,13 @@ impl Progress {
     fn start(&mut self, task: Task) {
         match task {
             Task::Begin | Task::Whole => self.alone = true,
-            Task::Read { tile, .. } => self.tiles[tile].busy = true,
+            Task::Read { tile, .. } => {
+                self.tiles[tile].busy = true;
+                if !self.open.contains(&tile) {
+                    self.closed.retain(|&closed| closed != tile);
+                    self.open.push(tile);
+                }
+            }
             Task::Moves(row) | Task::Paint(row) | Task::Deblock(row) => self.rows[row].busy = true,
             Task::Finish(_) => self.finishing = true,
             Task::Restore(_) => self.restoring = true,
@@ -415,6 +435,9 @@ impl Progress {
             Task::Read { tile, row } => {
                 self.tiles[tile].busy = false;
                 self.tiles[tile].rows.start = row + 1;
+                if self.tiles[tile].rows.is_empty() {
+                    self.open.retain(|&open| open != tile);
+                }
                 self.rows[row].unread -= 1;
                 if let Outcome::Read(needs) = outcome {
                     for (all, needs) in self.rows[row].needs.iter_mut().zip(needs) {
@@ -896,12 +919,13 @@ impl<S: Sample + 'static> Work for Coded<'_, S> {
             });
             return ready.then_some(Task::Begin);
         }
-        // First the tile whose CDFs let other frames begin, then the one with the most rows left.
-        let tiles = (0..progress.tiles.len()).filter_map(|tile| {
+        let read = |&tile: &usize| {
             let read = self.read_next(progress, tile)?;
-            Some((keeps_cdfs(fh, tile), progress.tiles[tile].rows.len(), read))
-        });
-        if let Some((.., read)) = tiles.max_by_key(|&(keeps, left, _)| (keeps, left)) {
+            Some((first(fh, &progress.tiles, tile), read))
+        };
+        let open = progress.open.iter().filter_map(read);
+        let tiles = open.chain(progress.closed.iter().rev().find_map(read));
+        if let Some((_, read)) = tiles.max_by_key(|&(first, _)| first) {
             return Some(read);
         }
         let (refs, _) = self.begun.get()?;
