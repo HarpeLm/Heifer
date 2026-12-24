@@ -21,8 +21,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Functions alone, for a push whose last commit says [micro].
+  micro:
+    if: contains(github.event.head_commit.message, '[micro]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          lscpu | grep 'Model name'
+          for m in benchmarks/x86-heic/micro/*.rs; do for cpu in x86-64 x86-64-v3; do
+            rustc -O -C target-cpu=$cpu --edition 2024 "$m" -o micro-$cpu && echo "== $(basename "$m") $cpu" && ./micro-$cpu
+          done; done
+
   # Milliseconds of the encoders alone, one thread, the builds in turn on the same machine.
   quick-build:
+    if: "!contains(github.event.head_commit.message, '[micro]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -55,9 +73,6 @@ jobs:
             cp "w-$name/benchmarks/x86-heic/target/release/x86-heic" "kit/bench-$name"
             size "kit/bench-$name"
           done < benchmarks/x86-heic/builds
-          for m in benchmarks/x86-heic/*.rs; do for cpu in x86-64 x86-64-v3; do
-            [ "$m" = benchmarks/x86-heic/build.rs ] || rustc -O -C target-cpu=$cpu --edition 2024 "$m" -o "kit/micro-$(basename "$m" .rs)-$cpu"
-          done; done
           tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
@@ -87,7 +102,6 @@ jobs:
               ./$b time $speed 3 *.ppm
             done; done; done
           } 2>&1 | tee result.txt
-          for m in micro-*; do echo "== $m"; ./$m; done > micro.txt
           for b in bench-*; do for speed in fast medium; do
             echo "== ${b#bench-} $speed"
             sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed 6 *.ppm > /dev/null
@@ -100,7 +114,6 @@ jobs:
           path: |
             kit/result.txt
             kit/perf.txt
-            kit/micro.txt
 
   # The whole comparison, for a push whose last commit says [full].
   prepare:

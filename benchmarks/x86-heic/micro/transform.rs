@@ -184,113 +184,99 @@ pub fn forward<const N: usize, const H: usize>(
     out
 }
 
-/// `[frequency / 2][position / 2]`, two positions together, per parity of the frequency.
-type Pairs = [[[[i16; 2]; 8]; 16]; 2];
-/// `[position / 2][frequency]`, two positions together.
-type PairsBack = [[[i16; 2]; 32]; 16];
-const fn pairs_of(n: usize) -> Pairs {
-    let mut p = [[[[0; 2]; 8]; 16]; 2];
-    let mut k = 0;
-    while k < n {
-        let mut x = 0;
-        while x < n / 2 { p[k % 2][k / 2][x / 2][x % 2] = DCT32[k * (32 / n)][x] as i16; x += 1; }
-        k += 1;
-    }
-    p
-}
-const fn back_of(n: usize) -> PairsBack {
-    let mut p = [[[0; 2]; 32]; 16];
-    let mut k = 0;
-    while k < n {
-        let mut x = 0;
-        while x < n { p[x / 2][k][x % 2] = DCT32[k * (32 / n)][x] as i16; x += 1; }
-        k += 1;
-    }
-    p
-}
-static PAIRS: [Pairs; 4] = [pairs_of(4), pairs_of(8), pairs_of(16), pairs_of(32)];
-static BACK: [PairsBack; 4] = [back_of(4), back_of(8), back_of(16), back_of(32)];
-
 #[inline(always)]
-fn madd<const L: usize>(sum: &mut [i32; L], a: &[[i16; 2]; L], w: [i16; 2]) {
-    for i in 0..L { sum[i] += i32::from(a[i][0]) * i32::from(w[0]) + i32::from(a[i][1]) * i32::from(w[1]); }
-}
-#[inline(always)]
-fn sums<const L: usize, const N: usize>(rows: &[[[i16; 2]; N]], weights: &[[i16; 2]], out: &mut [i32; N], add: i32) {
+fn weigh_l<const L: usize, const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
     for x in (0..N).step_by(L) {
         let mut sum = [add; L];
-        for (row, &w) in rows.iter().zip(weights) { madd(&mut sum, row[x..x + L].try_into().unwrap(), w); }
+        for (row, &w) in rows.iter().zip(weights) {
+            let row: &[i32; L] = row[x..x + L].try_into().expect("lanes");
+            for (s, &v) in sum.iter_mut().zip(row) { *s += w * v; }
+        }
         out[x..x + L].copy_from_slice(&sum);
     }
 }
 #[inline(always)]
-fn weigh_pairs<const N: usize>(rows: &[[[i16; 2]; N]], weights: &[[i16; 2]], out: &mut [i32; N], add: i32) {
-    if N < 8 { sums::<4, N>(rows, weights, out, add) } else { sums::<8, N>(rows, weights, out, add) }
+fn combine_l<const L: usize, const H: usize>(values: &[i32], weights: &Half) -> [i32; H] {
+    let mut out = [0; H];
+    for l in (0..H).step_by(L) {
+        let lanes = L.min(H - l);
+        let mut sum = [0; L];
+        for (&v, w) in values.iter().zip(weights) {
+            let w: &[i32; L] = w[l..l + L].try_into().expect("weights");
+            for (s, &w) in sum.iter_mut().zip(w) { *s += w * v; }
+        }
+        out[l..l + lanes].copy_from_slice(&sum[..lanes]);
+    }
+    out
 }
 #[inline(always)]
-pub fn forward_new<const N: usize, const H: usize, const BOTH: bool>(r: &[[i16; N]; N], bit_depth: u8) -> [[i32; N]; N] {
+fn combine_even_l<const L: usize, const H: usize>(values: &[i32; H], weights: &Half) -> [i32; H] {
+    let mut out = [0; H];
+    for l in (0..H).step_by(L) {
+        let lanes = L.min(H - l);
+        let mut sum = [0; L];
+        for (x, w) in weights[..H / 2].iter().enumerate() {
+            let (a, b) = (values[x], values[H - 1 - x]);
+            let folded = [a + b, a - b];
+            let w: &[i32; L] = w[l..l + L].try_into().expect("weights");
+            for k in 0..L { sum[k] += w[k] * folded[k % 2]; }
+        }
+        out[l..l + lanes].copy_from_slice(&sum[..lanes]);
+    }
+    out
+}
+#[inline(always)]
+pub fn forward_l<const N: usize, const H: usize, const L: usize, const M: usize>(r: &[[i32; N]; N], bit_depth: u8) -> [[i32; N]; N] {
     let log2 = N.trailing_zeros() as i32;
-    let at = log2 as usize - 2;
+    let basis = &BASES[log2 as usize - 2];
     let (shift1, shift2) = (log2 + i32::from(bit_depth) - 9, log2 + 6);
+    let mut folded = [[[0; N]; H]; 2];
+    for y in 0..H { for x in 0..N {
+        folded[0][y][x] = r[y][x] + r[N - 1 - y][x];
+        folded[1][y][x] = r[y][x] - r[N - 1 - y][x];
+    } }
     let quarter = H / 2;
-    let mut odds = [[[0i16; 2]; N]; H];
-    let mut evens = [[[[0i16; 2]; N]; H]; 2];
-    for y in 0..H { for x in 0..N { odds[y / 2][x][y % 2] = r[y][x] - r[N - 1 - y][x]; } }
+    let mut twice = [[[0; N]; H]; 2];
     for y in 0..quarter { for x in 0..N {
-        let (a, b) = (r[y][x] + r[N - 1 - y][x], r[H - 1 - y][x] + r[H + y][x]);
-        evens[0][y / 2][x][y % 2] = a + b;
-        evens[1][y / 2][x][y % 2] = a - b;
+        twice[0][y][x] = folded[0][y][x] + folded[0][H - 1 - y][x];
+        twice[1][y][x] = folded[0][y][x] - folded[0][H - 1 - y][x];
     } }
     let mut out = [[0; N]; N];
     for (k, out) in out.iter_mut().enumerate() {
         let mut row = [0; N];
-        let weights = &PAIRS[at][k % 2][k / 2];
-        let add = 1 << shift1 >> 1;
-        if k % 2 == 0 { weigh_pairs(&evens[k / 2 % 2][..quarter.div_ceil(2)], &weights[..quarter.div_ceil(2)], &mut row, add); }
-        else { weigh_pairs(&odds[..quarter], &weights[..quarter], &mut row, add); }
-        if BOTH {
-            let mut half = [[0i16; 2]; H];
-            for x in 0..H { half[x] = [(row[2 * x] >> shift1) as i16, (row[2 * x + 1] >> shift1) as i16]; }
-            // sums of the frequencies: weights in pairs, values repeated
-            #[inline(always)]
-            fn back<const L: usize, const N: usize, const H: usize>(half: &[[i16; 2]; H], w: &PairsBack, out: &mut [i32; N], shift: i32) {
-                for f in (0..N).step_by(L) {
-                    let mut sum = [1 << (shift - 1); L];
-                    for (&v, w) in half.iter().zip(w) { madd(&mut sum, w[f..f + L].try_into().unwrap(), v); }
-                    for i in 0..L { out[f + i] = sum[i] >> shift; }
-                }
-            }
-            if N < 8 { back::<4, N, H>(&half, &BACK[at], out, shift2) } else { back::<8, N, H>(&half, &BACK[at], out, shift2) }
-        } else {
-            let basis = &BASES[at];
-            let mut half = [[0; H]; 2];
-            for x in 0..H { let (a, b) = (row[x] >> shift1, row[N - 1 - x] >> shift1); half[0][x] = a + b; half[1][x] = a - b; }
-            let even: [i32; H] = combine_even(&half[0], &basis.by_position[0]);
-            let odd: [i32; H] = combine(&half[1], &basis.by_position[1]);
-            for ((out, e), o) in out.chunks_exact_mut(2).zip(even).zip(odd) {
-                out[0] = (e + (1 << (shift2 - 1))) >> shift2;
-                out[1] = (o + (1 << (shift2 - 1))) >> shift2;
-            }
+        let weights = &basis.by_frequency[k % 2][k / 2];
+        if k % 2 == 0 { weigh_l::<L, N>(&twice[k / 2 % 2][..quarter], &weights[..quarter], &mut row, 1 << shift1 >> 1); }
+        else { weigh_l::<L, N>(&folded[1], &weights[..H], &mut row, 1 << shift1 >> 1); }
+        let mut half = [[0; H]; 2];
+        for x in 0..H {
+            let (a, b) = (row[x] >> shift1, row[N - 1 - x] >> shift1);
+            half[0][x] = a + b;
+            half[1][x] = a - b;
+        }
+        let even: [i32; H] = combine_even_l::<M, H>(&half[0], &basis.by_position[0]);
+        let odd: [i32; H] = combine_l::<M, H>(&half[1], &basis.by_position[1]);
+        for ((out, e), o) in out.chunks_exact_mut(2).zip(even).zip(odd) {
+            out[0] = (e + (1 << (shift2 - 1))) >> shift2;
+            out[1] = (o + (1 << (shift2 - 1))) >> shift2;
         }
     }
     out
 }
-#[inline(never)] pub fn f_old<const N: usize, const H: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { let mut w = [[0; N]; N]; for j in 0..N { for i in 0..N { w[j][i] = i32::from(r[j][i]); } } forward::<N, H>(&w, 8) }
-#[inline(never)] pub fn f_first<const N: usize, const H: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { forward_new::<N, H, false>(r, 8) }
-#[inline(never)] pub fn f_both<const N: usize, const H: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { forward_new::<N, H, true>(r, 8) }
-fn go<const N: usize, const H: usize>() {
+fn widen<const N: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { let mut w = [[0; N]; N]; for j in 0..N { for i in 0..N { w[j][i] = i32::from(r[j][i]); } } w }
+#[inline(never)] pub fn f_old<const N: usize, const H: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { forward::<N, H>(&widen(r), 8) }
+#[inline(never)] pub fn f_l<const N: usize, const H: usize, const L: usize, const M: usize>(r: &[[i16; N]; N]) -> [[i32; N]; N] { forward_l::<N, H, L, M>(&widen(r), 8) }
+fn go<const N: usize, const H: usize, const L: usize, const M: usize>() {
     use std::{hint::black_box, time::Instant};
     let mut seed = 3u32;
     let mut next = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as i32 };
-    for m in [255, 20] { let r = [[0i16; N]; N].map(|r| r.map(|_| (next() % (2 * m + 1) - m) as i16)); assert_eq!(f_old::<N, H>(&r), f_first::<N, H>(&r)); assert_eq!(f_old::<N, H>(&r), f_both::<N, H>(&r)); }
-    for v in [255, -255] { let r = [[v; N]; N]; assert_eq!(f_old::<N, H>(&r), f_both::<N, H>(&r)); assert_eq!(f_old::<N, H>(&r), f_first::<N, H>(&r)); }
     let r = [[0i16; N]; N].map(|r| r.map(|_| (next() % 511 - 255) as i16));
+    assert_eq!(f_old::<N, H>(&r), f_l::<N, H, 8, 8>(&r)); assert_eq!(f_old::<N, H>(&r), f_l::<N, H, L, M>(&r)); 
     let n = 400_000_000 / (N * N * N);
-    for (name, f) in [("old", f_old::<N, H> as fn(&_) -> _), ("first", f_first::<N, H>), ("both", f_both::<N, H>)] {
+    for (name, f) in [("old", f_old::<N, H> as fn(&_) -> _), ("4/4", f_l::<N, H, 4, 4>), ("8/4", f_l::<N, H, 8, 4>), ("4/8", f_l::<N, H, 4, 8>), ("8/8", f_l::<N, H, 8, 8>), ("L/M", f_l::<N, H, L, M>), ("N/8", f_l::<N, H, N, 8>), ("8/M", f_l::<N, H, 8, M>)] {
         let mut best = f64::MAX;
         for _ in 0..5 { let t = Instant::now(); for _ in 0..n / 5 { black_box(f(black_box(&r))); } best = best.min(t.elapsed().as_secs_f64() / (n / 5) as f64 * 1e9); }
         print!("{N} {name} {best:.0} ns  ");
     }
     println!();
 }
-fn main() { go::<4, 2>(); go::<8, 4>(); go::<16, 8>(); go::<32, 16>(); }
+fn main() { go::<8, 4, 8, 4>(); go::<16, 8, 16, 8>(); go::<32, 16, 16, 16>(); }
