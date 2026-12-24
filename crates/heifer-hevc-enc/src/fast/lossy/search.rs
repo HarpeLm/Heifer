@@ -213,25 +213,26 @@ impl Costs {
         // The least that each 4×4 block may cost: errors, and the sign and significance of levels.
         let level = self.lambda + self.significant;
         let mut floors = [0u32; 64];
+        let mut to_come = 0u32;
         let mut busy = 0u64;
         let mut total = 0u32;
         for (i, block) in exact.iter().enumerate() {
             let most = block.iter().fold(0, |a, &e| a.max(e));
-            // Large magnitudes are never left out: a limit keeps the sums small.
-            let sum: u32 = block.iter().map(|&e| u32::from(e.min(1023)).pow(2)).sum();
+            let (mut sum, mut floor) = (0, 0);
+            for &e in block {
+                // Large magnitudes are never left out: a limit keeps the sums small.
+                let square = u32::from(e.min(1023)).pow(2);
+                // Each one costs its square, or a level and at least the distance to the nearest.
+                let away = u32::from((e.wrapping_add(32) & 63).abs_diff(32));
+                sum += square;
+                floor += square.min(away * away + level);
+            }
             squares[i] = sum;
             total += sum;
-            // Each magnitude costs its square, or a level and at least the distance to the nearest.
-            floors[i] = block
-                .iter()
-                .map(|&e| {
-                    let away = u32::from((e.wrapping_add(32) & 63).abs_diff(32));
-                    (u32::from(e.min(1023)).pow(2)).min(away * away + level)
-                })
-                .sum();
+            floors[i] = floor;
+            to_come += floor;
             busy |= u64::from(most >= NOTHING) << i;
         }
-        let mut to_come: u32 = floors[..exact.len()].iter().sum();
         if to_come.saturating_sub(self.significant) + none.min(self.bin(cbf, true)) >= limit {
             return None;
         }
@@ -435,13 +436,16 @@ impl Costs {
         let mut most = 0;
         for (k, exact) in exact.iter_mut().enumerate() {
             let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
-            for (e, row) in exact.chunks_exact_mut(4).zip(&coefficients[j..j + 4]) {
+            // Written at once: the next loop reads it wider than its rows.
+            let mut block = [0; 16];
+            for (e, row) in block.chunks_exact_mut(4).zip(&coefficients[j..j + 4]) {
                 for (e, &c) in e.iter_mut().zip(&row[i..i + 4]) {
                     let x = quantizer.exact(c);
                     most |= x;
                     *e = x.min(65535) as u16;
                 }
             }
+            *exact = block;
         }
         // Levels above 1023, at the lowest QPs, do not fit the estimates.
         if most > 65535 {
