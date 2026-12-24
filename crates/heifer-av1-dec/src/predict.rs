@@ -4,6 +4,7 @@
 
 use std::ops::{Add, BitAnd, BitOr, Mul, Not, Shr};
 
+use crate::decode::filter::store_square;
 use crate::spec_tables::{
     DR_INTRA_DERIVATIVE, INTRA_EDGE_KERNEL, INTRA_FILTER_TAPS, MODE_TO_ANGLE, SM_WEIGHTS_TX_4X4,
     SM_WEIGHTS_TX_8X8, SM_WEIGHTS_TX_16X16, SM_WEIGHTS_TX_32X32, SM_WEIGHTS_TX_64X64,
@@ -361,25 +362,13 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
         }
         if b.angle_delta == 0 {
             if b.mode == 1 {
-                let mut row = [S::from_i32(0); 64];
-                let dst = &mut row[..w];
-                match (b.have_above, b.have_left) {
-                    (false, true) => dst.fill(S::from_i32(plane.at(x - 1, y))),
-                    (false, false) => dst.fill(S::from_i32(base_value - 1)),
-                    _ => {
-                        let n = w.min(b.max_x + 1 - x);
-                        let src = &plane.data[plane.idx(x, y - 1)..][..n];
-                        dst[..n].copy_from_slice(src);
-                        if n < w {
-                            dst[n..].fill(src[n - 1]);
-                        }
-                    }
-                }
-                for i in 0..h {
-                    let start = plane.idx(x, y + i);
-                    plane.data[start..][..w].copy_from_slice(dst);
-                }
-                return;
+                return match b.log2w {
+                    2 => vertical::<4, S>(plane, b),
+                    3 => vertical::<8, S>(plane, b),
+                    4 => vertical::<16, S>(plane, b),
+                    5 => vertical::<32, S>(plane, b),
+                    _ => vertical::<64, S>(plane, b),
+                };
             }
             if b.mode == 2 {
                 match (b.have_left, b.have_above) {
@@ -454,9 +443,9 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
             _ => {
                 let available = if b.have_below_left { 2 * h } else { h };
                 let n = available.min(b.max_y + 1 - y).min(left_len);
-                let column = plane.data[plane.idx(x - 1, y)..].iter();
-                for (edge, v) in edge.iter_mut().zip(column.step_by(plane.stride).take(n)) {
-                    *edge = v.to_u16();
+                let column = &plane.data[plane.idx(x - 1, y)..];
+                for (i, edge) in edge[..n].iter_mut().enumerate() {
+                    *edge = column[i * plane.stride].to_u16();
                 }
                 extend_edge(left, n, left_len);
             }
@@ -540,6 +529,30 @@ fn dc<const W: usize, S: Sample>(plane: &mut Plane<S>, b: &IntraBlock) {
         *plane.data[start + i * plane.stride..]
             .first_chunk_mut()
             .expect("W samples") = [S::from_i32(avg as i32); W];
+    }
+}
+
+/// `V_PRED` on `W` columns.
+fn vertical<const W: usize, S: Sample>(plane: &mut Plane<S>, b: &IntraBlock) {
+    let row = match (b.have_above, b.have_left) {
+        (false, true) => [S::from_i32(plane.at(b.x - 1, b.y)); W],
+        (false, false) => [S::from_i32((1 << (b.bit_depth - 1)) - 1); W],
+        _ => {
+            let above = &plane.data[plane.idx(b.x, b.y - 1)..];
+            let mut row: [S; W] = *above.first_chunk().expect("W samples");
+            let n = b.max_x + 1 - b.x;
+            if n < W {
+                row[n..].fill(above[n - 1]);
+            }
+            row
+        }
+    };
+    let start = plane.idx(b.x, b.y);
+    for out in plane.data[start..]
+        .chunks_mut(plane.stride)
+        .take(1 << b.log2h)
+    {
+        *out.first_chunk_mut().expect("W samples") = row;
     }
 }
 
@@ -903,9 +916,9 @@ fn directional<const W: usize, S: Sample>(
     }
 }
 
-/// Predicts the first columns of a block, `cols` or up to 3 more, from its left edge: column `j`
+/// Predicts the first columns of a block, `cols` or a few more, from its left edge: column `j`
 /// starts `(j + 1) * step` 64ths of a sample after its first one. The samples of a column are next
-/// to each other on the edge: they are predicted by tiles of 4 columns and `R` rows.
+/// to each other on the edge: they are predicted by tiles of 4 columns and `R` rows, or 16 of each.
 #[inline(never)]
 fn from_left<const R: usize, S: Sample>(
     out: &mut [S],
@@ -916,14 +929,29 @@ fn from_left<const R: usize, S: Sample>(
     up: u32,
     bit_depth: u32,
 ) {
-    for x in (0..cols).step_by(4) {
-        let columns: [_; 4] = std::array::from_fn(|j| position((x + j + 1) as i32 * step, up));
+    let column = |x: usize, y: usize, out: &mut [S; R]| {
+        let (base, shift) = position((x + 1) as i32 * step, up);
+        // Columns that start further before the edge are not read there.
+        let at = (OFF as i32 + base + (y << up) as i32).max(0) as usize;
+        interpolate(left, at, up, shift, bit_depth, out);
+    };
+    let mut done = 0;
+    // The block has 16 columns more if it has over 8 of them.
+    while R == 16 && cols > done + 8 {
+        for y in (0..h).step_by(16) {
+            let mut columns = [[S::ZERO; 16]; 16];
+            for (j, out) in columns.iter_mut().enumerate() {
+                column(done + j, y, out.first_chunk_mut().expect("R samples"));
+            }
+            store_square(&columns, &mut out[y * stride + done..], stride);
+        }
+        done += 16;
+    }
+    for x in (done..cols).step_by(4) {
         for y in (0..h).step_by(R) {
             let mut tile = [[S::ZERO; R]; 4];
-            for (out, (base, shift)) in tile.iter_mut().zip(columns) {
-                // Columns that start further before the edge are not read there.
-                let at = (OFF as i32 + base + (y << up) as i32).max(0) as usize;
-                interpolate(left, at, up, shift, bit_depth, out);
+            for (j, out) in tile.iter_mut().enumerate() {
+                column(x + j, y, out);
             }
             let mut rows = [[S::ZERO; 4]; R];
             transpose(&tile, &mut rows);
