@@ -397,6 +397,31 @@ impl<S: Sample> Default for RegionSnapshot<S> {
     }
 }
 
+// Analysis adapts the block skip CDF between superblocks, but the coefficient
+// CDFs stay fixed until tile emission. Share their bit costs across transform
+// trials, keeping the tables local to the tile's initial CDFs.
+struct TrellisCosts {
+    base: [[f64; 4]; 42],
+    br: [[f64; 4]; 21],
+    base_eob: [[f64; 3]; 4],
+    extra: [[f64; 2]; 9],
+}
+
+impl TrellisCosts {
+    fn new(cdf: &Cdfs, tx_ctx: usize, ptype: usize) -> Self {
+        fn costs<const N: usize>(cdf: &[u16]) -> [f64; N] {
+            std::array::from_fn(|s| sym_bits(cdf, s))
+        }
+
+        Self {
+            base: cdf.coeff_base[tx_ctx][ptype].map(|c| costs(&c.unpacked())),
+            br: cdf.coeff_br[tx_ctx.min(3)][ptype].map(|c| costs(&c.unpacked())),
+            base_eob: cdf.coeff_base_eob[tx_ctx][ptype].map(|c| costs(&c)),
+            extra: cdf.eob_extra[tx_ctx][ptype].map(|c| costs(&c)),
+        }
+    }
+}
+
 pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     f: &'f mut FrameState<S>,
     cdf: Box<Cdfs>,
@@ -423,6 +448,7 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     rdoq_d_zero: Box<[f64; 1024]>,
     rdoq_rd_kept: Box<[f64; 1024]>,
     rdoq_eob_diff: Box<[f64; 1024]>,
+    trellis_costs: [[Option<Box<TrellisCosts>>; 2]; 5],
     skip_rdoq: bool,
     pred_buf: Box<[S; 4096]>,
     snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
@@ -822,7 +848,15 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
         };
-        let lambda = compute_lambda(f.base_q_idx);
+        // With variance-based segmentation, high-contrast edges already get coarser
+        // quantization. Penalizing bits as heavily in the mode and partition search
+        // loses detail there. Keep the per-segment trellis costs below unchanged.
+        // On 48 pictures, 0.008, 0.011, 0.020 and 0.027 gave larger files at equal SSIM.
+        let lambda = if f.bit_depth == 8 && f.seg_q_deltas.is_some() {
+            (0.015 * q_step_sq).max(0.01)
+        } else {
+            compute_lambda(f.base_q_idx)
+        };
         let seg_lambdas = if let Some(deltas) = f.seg_q_deltas {
             std::array::from_fn(|i| {
                 let q = (i32::from(f.base_q_idx) + i32::from(deltas[i])).clamp(1, 255) as u8;
@@ -858,6 +892,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             rdoq_d_zero: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             rdoq_rd_kept: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             rdoq_eob_diff: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
+            trellis_costs: Default::default(),
             skip_rdoq: false,
             pred_buf: vec![S::ZERO; 4096]
                 .into_boxed_slice()
@@ -3779,31 +3814,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             _ => &self.cdf.eob_pt_1024[ptype],
         };
         let area = txh * txw;
-        let br_tx_ctx = tx_ctx.min(3);
-
         let qm = self.qm_slice(plane, tx, tx_type);
-        // Bit costs of the symbols of each context, computed on first use: the same values as
-        // `sym_bits` on the context's CDF.
-        let base_cdfs = self.cdf.coeff_base[tx_ctx][ptype];
-        let br_cdfs = self.cdf.coeff_br[br_tx_ctx][ptype];
-        let (mut base_cost, mut base_known) = ([[0.0f64; 4]; 42], 0u64);
-        let (mut br_cost, mut br_known) = ([[0.0f64; 4]; 21], 0u32);
-        let mut base_bits = |ctx: usize| -> [f64; 4] {
-            if base_known & (1 << ctx) == 0 {
-                let cdf = base_cdfs[ctx].unpacked();
-                base_cost[ctx] = [0, 1, 2, 3].map(|s| sym_bits(&cdf, s));
-                base_known |= 1 << ctx;
-            }
-            base_cost[ctx]
-        };
-        let mut br_bits_of = |ctx: usize| -> [f64; 4] {
-            if br_known & (1 << ctx) == 0 {
-                let cdf = br_cdfs[ctx].unpacked();
-                br_cost[ctx] = [0, 1, 2, 3].map(|s| sym_bits(&cdf, s));
-                br_known |= 1 << ctx;
-            }
-            br_cost[ctx]
-        };
+        let costs = self.trellis_costs[tx_ctx][ptype]
+            .get_or_insert_with(|| Box::new(TrellisCosts::new(&self.cdf, tx_ctx, ptype)));
         let (close, far) = match class {
             TX_CLASS_2D => ([(0, 1), (1, 0), (1, 1)], [(0, 2), (2, 0)]),
             TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)]),
@@ -3838,7 +3851,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 TX_CLASS_HORIZ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
                 _ => base_ctx_off + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
             };
-            let base_cost = base_bits(base_ctx);
+            let base_cost = &costs.base[base_ctx];
 
             let l_init = self.dequant_buf[p].unsigned_abs();
             if l_init == 0 {
@@ -3858,7 +3871,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 (_, true) => mag_br + 7,
                 _ => mag_br + 14,
             };
-            let br_cost = br_bits_of(br_ctx);
+            let br_cost = &costs.br[br_ctx];
             let sign_bits = if p == 0 {
                 sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
             } else {
@@ -3931,10 +3944,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 } else {
                     3
                 };
-                let eob_base = sym_bits(
-                    &self.cdf.coeff_base_eob[tx_ctx][ptype][eob_ctx],
-                    best_l.min(3) as usize - 1,
-                );
+                let eob_base = costs.base_eob[eob_ctx][best_l.min(3) as usize - 1];
                 self.rdoq_eob_diff[i] = eob_base - best_base_bits;
             } else {
                 self.rdoq_eob_diff[i] = 0.0;
@@ -3961,10 +3971,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     + self.rdoq_eob_diff[k];
                 if eob_pt >= 3 {
                     let extra = cand_eob - ((1 << (eob_pt - 2)) + 1);
-                    eob_bits += sym_bits(
-                        &self.cdf.eob_extra[tx_ctx][ptype][eob_pt - 3],
-                        (extra >> (eob_pt - 3)) & 1,
-                    );
+                    eob_bits += costs.extra[eob_pt - 3][(extra >> (eob_pt - 3)) & 1];
                     eob_bits += (eob_pt - 3) as f64;
                 }
                 let cand_rd = prefix_rd + (total_d_zero - prefix_d0) + lambda * eob_bits;
