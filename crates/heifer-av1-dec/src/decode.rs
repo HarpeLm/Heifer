@@ -3,6 +3,7 @@
 //! reference frames, in `inter` and `mc`), adds their residuals, then runs the loop filters
 //! (`filter`).
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -123,9 +124,6 @@ const TX_64X16: usize = 18;
 const UV_CFL_PRED: u8 = 13;
 /// `RefFrame[ 0 ]` of intra blocks, intra block copy included.
 const INTRA_FRAME: i8 = 0;
-/// `RefFrames` of a unit no block of this frame has written yet: the second one of an intra block
-/// is `NONE`. Zeros, for memory that needs no writing.
-const REFS_UNWRITTEN: [i8; 2] = [0; 2];
 const MAX_VARTX_DEPTH: usize = 2;
 const MAX_REF_MV_STACK_SIZE: usize = 8;
 const REF_CAT_LEVEL: u32 = 640;
@@ -158,7 +156,14 @@ pub fn decode_frame(frame: &CodedFrame<'_>) -> Result<Picture, Error> {
 pub fn decode_frame_native(frame: &CodedFrame<'_>) -> Result<NativePicture, Error> {
     if frame.header.is_intra() && frame.header.show_existing_frame.is_none() {
         let out = RefFrame::new(frame, WHOLE);
-        let picture = decode_coded(frame, &Default::default(), 1, DEFAULT_MAX_PIXELS, &out)?;
+        let picture = decode_coded(
+            frame,
+            &Default::default(),
+            1,
+            DEFAULT_MAX_PIXELS,
+            &out,
+            &mut Spare::default(),
+        )?;
         return Ok(with_grain(picture, frame, 1));
     }
     Decoder::new()
@@ -221,6 +226,40 @@ pub struct Decoder {
     threads: usize,
     /// Largest frame accepted, in pixels; 0 means [`DEFAULT_MAX_PIXELS`].
     max_pixels: u64,
+    spare: Spare,
+}
+
+/// Memory of the last frames for the next one, which writes all of it: clearing it took as long as a
+/// copy of the picture.
+#[derive(Default)]
+struct Spare {
+    /// Those of the last frame that left the reference slots.
+    planes: Option<SamplePlanes>,
+    /// `FrameState::units`, read only once written.
+    units: Vec<Unit>,
+}
+
+impl Spare {
+    /// `len` units, of any value.
+    fn units(&mut self, len: usize) -> Vec<Unit> {
+        let units = std::mem::take(&mut self.units);
+        if units.len() == len {
+            return units;
+        }
+        drop(units);
+        vec![Unit::default(); len]
+    }
+
+    /// The memory of a plane for `len` samples, of any value.
+    fn plane<S: Sample>(planes: &mut [Vec<S>], plane: usize, len: usize) -> Vec<S> {
+        match planes.get_mut(plane).map(std::mem::take) {
+            Some(mut samples) if samples.capacity() >= len => {
+                samples.resize(len, S::ZERO);
+                samples
+            }
+            _ => vec![S::ZERO; len],
+        }
+    }
 }
 
 impl Decoder {
@@ -274,7 +313,8 @@ impl Decoder {
                 let current = Arc::new(RefFrame::new(frame, WHOLE));
                 let slots = &self.references.slots;
                 let threads = self.threads.max(1);
-                let picture = decode_coded(frame, slots, threads, self.max_pixels(), &current)?;
+                let (max_pixels, spare) = (self.max_pixels(), &mut self.spare);
+                let picture = decode_coded(frame, slots, threads, max_pixels, &current, spare)?;
                 if fh.refresh_frame_flags == 0 {
                     own = Some(picture);
                 } else {
@@ -283,7 +323,9 @@ impl Decoder {
                 current
             }
         };
-        self.references.refresh(frame, &current);
+        // Frames decoded on several threads are not kept in this form.
+        let old = self.references.refresh(frame, &current);
+        self.spare.planes = old.filter(|_| self.threads <= 1);
         if !fh.show_frame {
             return Ok(None);
         }
@@ -336,15 +378,21 @@ impl References {
             .ok_or(Error::Invalid("shows an empty reference slot"))
     }
 
-    /// The reference frame update process (§7.20), `current` being what `frame` decodes to.
-    fn refresh(&mut self, frame: &CodedFrame<'_>, current: &Arc<RefFrame>) {
+    /// The reference frame update process (§7.20), `current` being what `frame` decodes to. Returns the
+    /// planes of a frame that nothing refers to any more.
+    fn refresh(&mut self, frame: &CodedFrame<'_>, current: &Arc<RefFrame>) -> Option<SamplePlanes> {
         let still = frame.sequence.reduced_still_picture_header;
+        let mut spare = None;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             // With this header, no frame refers to another.
             if !still && frame.header.refresh_frame_flags >> i & 1 == 1 {
-                *slot = Some(current.clone());
+                let old = slot.replace(current.clone()).and_then(Arc::into_inner);
+                if let Some(mut old) = old.filter(|old| old.band_log2 == WHOLE) {
+                    spare = old.bands[0].take().or(spare);
+                }
             }
         }
+        spare
     }
 }
 
@@ -530,11 +578,12 @@ fn decode_coded(
     threads: usize,
     max_pixels: u64,
     out: &RefFrame,
+    spare: &mut Spare,
 ) -> Result<NativePicture, Error> {
     if frame.sequence.color.bit_depth == 8 {
-        decode_coded_typed::<u8>(frame, slots, threads, max_pixels, out)
+        decode_coded_typed::<u8>(frame, slots, threads, max_pixels, out, spare)
     } else {
-        decode_coded_typed::<u16>(frame, slots, threads, max_pixels, out)
+        decode_coded_typed::<u16>(frame, slots, threads, max_pixels, out, spare)
     }
 }
 
@@ -546,6 +595,7 @@ fn begin<'h, S: Sample>(
     max_pixels: u64,
     alloc_planes: bool,
     whole: bool,
+    spare: &mut Spare,
 ) -> Result<Box<FrameState<'h, S>>, Error> {
     let (seq, fh) = (&frame.sequence, &frame.header);
     if u64::from(fh.upscaled_width) * u64::from(fh.frame_height) > max_pixels {
@@ -577,6 +627,7 @@ fn begin<'h, S: Sample>(
         cols,
         alloc_planes,
         false,
+        spare,
     ));
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
@@ -611,13 +662,19 @@ fn decode_coded_typed<S: Sample>(
     threads: usize,
     max_pixels: u64,
     out: &RefFrame,
+    spare: &mut Spare,
 ) -> Result<NativePicture, Error> {
     let fh = &frame.header;
     let count = still::threads(frame, threads);
     if count > 1 {
         return still::decode::<S>(frame, slots, count, max_pixels, out);
     }
-    let mut f = begin::<S>(frame, slots, max_pixels, true, true)?;
+    let info = &fh.tile_info;
+    if frame.tiles.len() != info.rows as usize * info.cols as usize {
+        // Nothing writes the missing tiles.
+        *spare = Spare::default();
+    }
+    let mut f = begin::<S>(frame, slots, max_pixels, true, true, spare)?;
     let mut saved = None;
     // One painter for all the tiles: clearing its buffers for each costs more than small tiles take
     // to decode.
@@ -630,6 +687,7 @@ fn decode_coded_typed<S: Sample>(
         }
     }
     f.save_symbols(out, saved);
+    spare.units = std::mem::take(&mut f.units);
     f.apply_filters(1);
     Ok(f.picture())
 }
@@ -698,8 +756,9 @@ struct FrameState<'h, S: Sample = u16> {
     cdef_idx: Vec<i8>,
     /// The [`filter::block_levels`] of the blocks: empty when the whole frame has the same.
     lf_levels: Vec<[u8; 4]>,
-    /// `LoopfilterTxSizes` per plane and 4×4 unit of that plane, `mi_stride` units per row.
-    lf_sizes: [Vec<u8>; 3],
+    /// `LoopfilterTxSizes` per 4×4 unit of luma, then of chroma where V has those of U, `mi_stride`
+    /// units per row.
+    lf_sizes: [Vec<u8>; 2],
     /// Loop restoration units of each plane, row after row. Empty in the state of one tile
     /// decoded on its own, which logs its units in `lr_written` instead.
     lr_units: [Vec<LrUnit>; 3],
@@ -714,11 +773,27 @@ struct MotionField {
     /// In the order they are made: the last one wins.
     projections: Vec<Projection>,
     /// The motion vectors that `MotionFieldMvs` are projections of, and the distance between the
-    /// frames of each: 0 where there is none. `mi_cols >> 1` entries per row.
+    /// frames of each. `mi_cols >> 1` entries per row.
     rows: Vec<OnceLock<FieldRows>>,
 }
 
-type FieldRows = Vec<([i16; 2], u8)>;
+type FieldRows = Vec<FieldMv>;
+
+/// An entry of the motion field in one word: a motion vector of `SavedMvs`, 13 bits for its row and
+/// for its column, then the distance. 0 for none.
+type FieldMv = u32;
+
+fn field_mv(mv: [i16; 2], ref_offset: u8) -> FieldMv {
+    let [row, col] = mv.map(|v| u32::from(v as u16 & 0x1FFF));
+    row | col << 13 | u32::from(ref_offset) << 26
+}
+
+/// The reverse of [`field_mv`].
+#[inline(always)]
+fn unpack_field_mv(v: FieldMv) -> ([i16; 2], u8) {
+    let signed = |shift: u32| ((v << shift) as i32 >> 19) as i16;
+    ([signed(19), signed(6)], (v >> 26) as u8)
+}
 
 impl MotionField {
     /// Whether the motion vectors that the rows of units `rows` need are read.
@@ -739,7 +814,7 @@ impl MotionField {
     fn project(&self, at: usize, fh: &FrameHeader) -> FieldRows {
         let w8 = fh.mi_cols as usize >> 1;
         let h8 = (fh.mi_rows as usize >> 1).min(8 * (at + 1)) - 8 * at;
-        let mut motion_field = vec![([0; 2], 0); w8 * h8];
+        let mut motion_field = vec![0; w8 * h8];
         for projection in &self.projections {
             let &Projection {
                 ref from,
@@ -749,7 +824,7 @@ impl MotionField {
             } = projection;
             let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
             // Neighbours often have the same motion vector.
-            let mut last = (([0; 2], 0), [0; 2]);
+            let mut last = (0, [0; 2]);
             // `ready()`
             let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
             for &SavedMvs {
@@ -765,9 +840,10 @@ impl MotionField {
                 if ref_offset == 0 {
                     continue;
                 }
-                if last.0 != (mv, ref_offset) {
+                let entry = field_mv(mv, ref_offset);
+                if last.0 != entry {
                     let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                    last = ((mv, ref_offset), proj.map(offset8));
+                    last = (entry, proj.map(offset8));
                 }
                 let [dy, dx] = last.1;
                 // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
@@ -779,14 +855,14 @@ impl MotionField {
                 let out = &mut motion_field[py as usize * w8..][..w8];
                 if dx.abs() <= 8 {
                     let at = |x8: usize| (x8 as isize + dx).clamp(0, w8 as isize) as usize;
-                    out[at(start)..at(end)].fill((mv, ref_offset));
+                    out[at(start)..at(end)].fill(entry);
                     continue;
                 }
                 for x8 in start as isize..end as isize {
                     let px = x8 + dx;
                     let base = x8 & !7;
                     if (0..w8 as isize).contains(&px) && (base - 8..base + 16).contains(&px) {
-                        out[px as usize] = (mv, ref_offset);
+                        out[px as usize] = entry;
                     }
                 }
             }
@@ -809,7 +885,7 @@ struct Projection {
 struct Unit {
     /// `Mvs`, row then column, in 1/8 samples.
     mvs: [[i16; 2]; 2],
-    /// `RefFrames`: `REFS_UNWRITTEN` until the unit is decoded.
+    /// `RefFrames`.
     refs: [i8; 2],
     /// `YModes` and `MiSizes`.
     mode: u8,
@@ -842,6 +918,7 @@ struct LrUnit {
     sgr_xqd: [i32; 2],
 }
 
+#[allow(clippy::too_many_arguments)] // The format, the area, then memory to use again.
 fn alloc_area_planes<S: Sample>(
     num_planes: usize,
     sub_x: usize,
@@ -850,13 +927,22 @@ fn alloc_area_planes<S: Sample>(
     rows: usize,
     area_rows: &std::ops::Range<usize>,
     area_cols: &std::ops::Range<usize>,
+    spare: Option<SamplePlanes>,
 ) -> Vec<Plane<S>> {
+    let spare: Option<Box<dyn Any>> = spare.map(|planes| match planes {
+        SamplePlanes::U8(planes) => Box::new(planes) as _,
+        SamplePlanes::U16(planes) => Box::new(planes) as _,
+    });
+    // Those of another sample width are of no use.
+    let mut spare: Vec<Vec<S>> = spare
+        .and_then(|planes| planes.downcast().ok())
+        .map_or_else(Vec::new, |planes| *planes);
     (0..num_planes)
         .map(|p| {
             let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
             let stride = (mi_stride * 4) >> sx;
             Plane {
-                data: vec![S::ZERO; stride * ((rows * 4) >> sy)],
+                data: Spare::plane(&mut spare, p, stride * ((rows * 4) >> sy)),
                 stride,
                 x0: (area_cols.start * 4) >> sx,
                 y0: (area_rows.start * 4) >> sy,
@@ -869,6 +955,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks. If it
     /// `rolls`, it only has room for two rows of superblocks, one after the other, but for the
     /// planes: see `start_row()`.
+    #[allow(clippy::too_many_arguments)] // The frame, the area, then how to keep it.
     fn with_area(
         seq: &'h SequenceHeader,
         fh: &'h FrameHeader,
@@ -877,6 +964,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         area_cols: std::ops::Range<usize>,
         alloc_planes: bool,
         rolls: bool,
+        spare: &mut Spare,
     ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
         let mi_stride = area_cols.len().next_multiple_of(32);
@@ -895,7 +983,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 mi_stride
             };
             alloc_area_planes(
-                num_planes, sub_x, sub_y, stride, rows, &area_rows, &area_cols,
+                num_planes,
+                sub_x,
+                sub_y,
+                stride,
+                rows,
+                &area_rows,
+                &area_cols,
+                spare.planes.take(),
             )
         } else {
             Vec::new()
@@ -912,6 +1007,8 @@ impl<'h, S: Sample> FrameState<'h, S> {
         } else {
             (units, rows, usize::MAX)
         };
+        // `units` has the sizes and the modes otherwise.
+        let intra_units = if inter_units == 0 { near_units } else { 0 };
         let chroma_units = units >> sub_y;
         let level_units = if filter::same_levels(fh) { 0 } else { units };
         let mut f = Self {
@@ -932,22 +1029,22 @@ impl<'h, S: Sample> FrameState<'h, S> {
             near_mask,
             mi_mask,
             planes,
-            y_modes: vec![0; near_units],
+            y_modes: vec![0; intra_units],
             uv_modes: vec![0; near_units],
-            mi_sizes: vec![0; near_units],
+            mi_sizes: vec![0; intra_units],
             skips: vec![false; units],
             segment_ids: vec![0; units],
             tx_sizes: vec![0; near_units],
             is_inters: vec![false; inter_units],
             skip_modes: vec![false; inter_units],
-            units: vec![Unit::default(); inter_units],
+            units: spare.units(inter_units),
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
             tx_types: vec![0; near_units],
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             lf_levels: vec![[0; 4]; level_units],
-            lf_sizes: [units, chroma_units, chroma_units].map(|units| vec![0; units]),
+            lf_sizes: [units, chroma_units].map(|units| vec![0; units]),
             lr_units: Default::default(),
             lr_written: Vec::new(),
         };
@@ -1012,7 +1109,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_types: Vec::new(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             lf_levels: vec![[0; 4]; level_units],
-            lf_sizes: [units, chroma_units, chroma_units].map(|units| vec![0; units]),
+            lf_sizes: [units, chroma_units].map(|units| vec![0; units]),
             lr_units: Default::default(),
             lr_written: Vec::new(),
         }
@@ -1033,7 +1130,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             copy_rect(&mut self.lf_levels, dst, &t.lf_levels, src, &rows, &cols);
         }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
-        for plane in 0..self.num_planes {
+        for plane in 0..self.num_planes.min(2) {
             let (sx, sy) = self.sub(plane);
             copy_rect(
                 &mut self.lf_sizes[plane],
@@ -1125,6 +1222,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             at(&info.mi_col_starts, col),
             false,
             rolls,
+            &mut Spare::default(),
         );
         // Whole-frame unit tables in every tile multiplied memory by the tile count.
         t.lr_units = Default::default();
@@ -1157,7 +1255,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             copy!(lf_levels);
         }
         let scaled = |r: &std::ops::Range<usize>, n: usize| r.start / n..r.end.div_ceil(n);
-        for plane in 0..self.num_planes {
+        for plane in 0..self.num_planes.min(2) {
             let (sx, sy) = self.sub(plane);
             copy_rect(
                 &mut self.lf_sizes[plane],
@@ -1196,6 +1294,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 rows,
                 &(self.mi_row0..self.mi_row_end),
                 &(self.mi_col0..self.mi_col_end),
+                None,
             );
         }
     }
@@ -2743,6 +2842,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         }
         let allow_select = !b.skip || !b.is_inter;
         self.read_tx_size(allow_select)?;
+        if !allow_select {
+            // The neighbours only read the size of the block.
+            return Ok(());
+        }
         let (start, stride) = (self.f.near(row, col), self.f.mi_stride);
         let tx = self.b.tx_size as u8;
         predict::fill_rect(&mut self.f.tx_sizes, start, stride, (bw4, bh4), tx);
@@ -2932,6 +3035,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             let bits = ((1 << cols) - 1) << (sub_col + 1);
             for row in &mut self.block_decoded[plane][sub_row + 1..][..rows] {
                 *row |= bits;
+            }
+            if plane == 2 {
+                continue;
             }
             let f = &mut *self.f;
             let start = (row - (f.mi_row0 >> sy)) * f.mi_stride + col - (f.mi_col0 >> sx);
@@ -3216,6 +3322,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let bits = ((1 << step_x) - 1) << (sub_col + 1);
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
             *row |= bits;
+        }
+        if plane == 2 {
+            return Ok(());
         }
         let stride = self.f.mi_stride;
         let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
@@ -4214,7 +4323,16 @@ mod tests {
             let (seq, fh) = (&frame.sequence, &frame.header);
             let (rows, cols) = (0..fh.mi_rows as usize, 0..fh.mi_cols as usize);
             let cdfs = Cdfs::new(0).into();
-            let mut f = FrameState::<u8>::with_area(seq, fh, cdfs, rows, cols, false, false);
+            let mut f = FrameState::<u8>::with_area(
+                seq,
+                fh,
+                cdfs,
+                rows,
+                cols,
+                false,
+                false,
+                &mut Spare::default(),
+            );
             for r in 1..8 {
                 for (mv, is_kept) in [(-4095, true), (-4096, false), (i16::MIN, false)] {
                     f.units.fill(Unit {
