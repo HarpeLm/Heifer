@@ -4,10 +4,9 @@
 //! strength of each edge (§8.7.2.4) comes from the prediction mode, the coded residual and the
 //! motion on both sides.
 
-#[cfg(target_arch = "x86_64")]
-use multiversion::multiversion;
 use std::sync::{Mutex, PoisonError};
 
+use crate::avx2::with_avx2;
 use crate::params::{Pps, Sps};
 use crate::recon::{Lane, PlaneSample};
 use crate::scan::CtbLayout;
@@ -435,10 +434,6 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
 
 /// [`deblock_luma`] across horizontal edges: AVX2 is no faster for the vertical ones, which are
 /// transposed.
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
 fn deblock_luma_horizontal<T: PlaneSample>(
     plane: &mut [T],
     first: u32,
@@ -446,7 +441,12 @@ fn deblock_luma_horizontal<T: PlaneSample>(
     ctx: FilterContext<'_>,
     has_no_filter: bool,
 ) {
-    deblock_luma::<false, T>(plane, first, w, ctx, has_no_filter);
+    with_avx2(
+        #[inline(always)]
+        || {
+            deblock_luma::<false, T>(plane, first, w, ctx, has_no_filter);
+        },
+    )
 }
 
 /// How four lines across a luma edge are filtered.
@@ -800,7 +800,10 @@ pub(crate) fn sao<T: PlaneSample>(
             scratch.extend_from_slice(row);
             scratch.extend_from_slice(&below.unwrap_or_default());
             let size = (widths[c], heights[c]);
-            sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter);
+            with_avx2(
+                #[inline(always)]
+                || sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter),
+            );
         },
     );
 }
@@ -808,10 +811,7 @@ pub(crate) fn sao<T: PlaneSample>(
 /// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
 /// before SAO, after one line above them (any samples for the first row) and, except at the
 /// bottom of the picture, before one line below them.
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn sao_ctb_row<T: PlaneSample>(
     src: &[T],
     dst: &mut [T],
