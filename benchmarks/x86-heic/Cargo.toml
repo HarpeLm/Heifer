@@ -1,0 +1,14 @@
+[package]
+name = "x86-heic"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Times heifer, heic-rs, libheif and FFmpeg in turn, in one process, on the same HEIC pictures"
+
+[dependencies]
+heifer = { path = "../../crates/heifer" }
+heifer-hevc-dec = { path = "../../crates/heifer-hevc-dec" }
+heic-rs = "=0.2.0"
+
+# Kept out of the main workspace: it links libheif and libavcodec, which nothing of heifer does.
+[workspace]
