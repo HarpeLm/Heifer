@@ -1142,7 +1142,8 @@ impl<S: Sample> FrameState<'_, S> {
         }
         run(jobs, threads, |(plane, stripe, band)| {
             let edge = |k: usize| &edges[plane][(stripe * 4 + k) * band.stride..];
-            self.restore_stripe(&self.lr_units, plane, stripe, band.data, band.stride, edge);
+            let rows = [&mut [][..], band.data];
+            self.restore_stripe(&self.lr_units, plane, stripe, rows, band.stride, edge);
         });
         self.planes = planes;
     }
@@ -1176,14 +1177,14 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The loop restoration process of a stripe, run on regions that share a restoration unit
-    /// rather than on 4×4 blocks, which gives the same output. `rows` start with those of the
-    /// stripe. `edge` gives deblocked rows: 0 and 1 are those before it, 6 and 7 those after.
+    /// rather than on 4×4 blocks, which gives the same output. The first of `rows` are the rows of the
+    /// stripe that come before those of the second. `edge` gives deblocked rows: 0 and 1 are those before it, 6 and 7 those after.
     fn restore_stripe<'e>(
         &self,
         units: &[Vec<LrUnit>; 3],
         plane: usize,
         stripe: usize,
-        rows: &mut [S],
+        rows: [&mut [S]; 2],
         stride: usize,
         edge: impl Fn(usize) -> &'e [S],
     ) {
@@ -1199,6 +1200,7 @@ impl<S: Sample> FrameState<'_, S> {
         let mut src = Source {
             above: (y.start > 0).then(|| [edge(0), edge(1)]),
             below: (y.end < height).then(|| [edge(6), edge(7)]),
+            first: rows[0].len() / stride,
             rows,
             left: [[S::ZERO; LR_PAD]; STRIPE],
             stride,
@@ -1395,6 +1397,9 @@ impl<S: Sample> FrameState<'_, S> {
         let stripes = first + 1..first + 1 + row[0].rows() / 64;
         let edges = stripes.map(|stripe| {
             let planes = row.iter().enumerate().map(|(plane, band)| {
+                if self.fh.restoration.types[plane] == RestorationType::None {
+                    return Vec::new();
+                }
                 let sy = self.sub(plane).1;
                 let last = round2(self.fh.frame_height as i32, sy as u32) as usize - 1;
                 let start = (stripe * 64 - 8) >> sy;
@@ -1423,7 +1428,6 @@ impl<S: Sample> FrameState<'_, S> {
         last: bool,
     ) {
         let first = row[0].first / 64;
-        let mut both = Vec::new();
         for stripe in first..first + edges.len() + usize::from(last) {
             // Around the stripe: those of its start, then those of the next one's.
             let from = match stripe.checked_sub(first + 1) {
@@ -1443,23 +1447,16 @@ impl<S: Sample> FrameState<'_, S> {
                 };
                 if rows.start >= band.first {
                     let at = (rows.start - band.first) * stride;
-                    self.restore_stripe(units, plane, stripe, &mut band.data[at..], stride, edge);
+                    let rows = [&mut [][..], &mut band.data[at..]];
+                    self.restore_stripe(units, plane, stripe, rows, stride, edge);
                     continue;
                 }
                 let Some(above) = above.as_deref_mut().map(|above| &mut above[plane]) else {
                     continue;
                 };
-                // The stripe is in two buffers.
-                let outside = (band.first - rows.start) * stride;
-                let inside = (rows.len() * stride).saturating_sub(outside);
-                let at = above.data.len() - outside;
-                both.clear();
-                both.extend_from_slice(&above.data[at..]);
-                both.extend_from_slice(&band.data[..inside]);
-                self.restore_stripe(units, plane, stripe, &mut both, stride, edge);
-                let (first, second) = both.split_at(outside);
-                above.data[at..].copy_from_slice(first);
-                band.data[..inside].copy_from_slice(second);
+                let at = above.data.len() - (band.first - rows.start) * stride;
+                let rows = [&mut above.data[at..], &mut *band.data];
+                self.restore_stripe(units, plane, stripe, rows, stride, edge);
             }
         }
     }
@@ -2453,7 +2450,8 @@ fn restored_region<S: Sample>(
     let mut src = Source {
         above: (stripe[0] > 0).then(|| [row(stripe[0] - 2), row(stripe[0] - 1)]),
         below: (stripe[1] < end_y).then(|| [row(stripe[1] + 1), row(stripe[1] + 2)]),
-        rows: &mut rows,
+        rows: [&mut [], &mut rows],
+        first: 0,
         left: [[S::ZERO; LR_PAD]; STRIPE],
         stride,
         width: stride,
@@ -3204,8 +3202,9 @@ struct Source<'a, S: Sample = u16> {
     /// The 2 deblocked rows on each side of the stripe, from the top; None outside the plane.
     above: Option<[&'a [S]; 2]>,
     below: Option<[&'a [S]; 2]>,
-    /// The rows of the stripe after CDEF.
-    rows: &'a mut [S],
+    /// The rows of the stripe after CDEF, in two buffers: `first` rows in the first one.
+    rows: [&'a mut [S]; 2],
+    first: usize,
     /// In every row, the samples before the region from before that one was filtered.
     left: [[S; LR_PAD]; STRIPE],
     stride: usize,
@@ -3214,16 +3213,29 @@ struct Source<'a, S: Sample = u16> {
 }
 
 impl<S: Sample> Source<'_, S> {
+    /// The buffer of row `y`, from that row.
+    fn row(&self, y: usize) -> &[S] {
+        match y.checked_sub(self.first) {
+            None => &self.rows[0][y * self.stride..],
+            Some(y) => &self.rows[1][y * self.stride..],
+        }
+    }
+
+    /// The samples of region `b` in row `y`.
+    fn row_mut(&mut self, y: usize, b: &Region) -> &mut [S] {
+        let (rows, y) = match y.checked_sub(self.first) {
+            None => (&mut *self.rows[0], y),
+            Some(y) => (&mut *self.rows[1], y),
+        };
+        &mut rows[y * self.stride + b.x..][..b.w]
+    }
+
     /// The samples of the `h` rows before column `x`, if they have as many.
     fn columns_before(&self, x: usize, h: usize) -> [[S; LR_PAD]; STRIPE] {
         let mut columns = [[S::ZERO; LR_PAD]; STRIPE];
         if let Some(first) = x.checked_sub(LR_PAD) {
-            for (out, row) in columns
-                .iter_mut()
-                .zip(self.rows.chunks(self.stride))
-                .take(h)
-            {
-                out.copy_from_slice(&row[first..][..LR_PAD]);
+            for (y, out) in columns.iter_mut().enumerate().take(h) {
+                out.copy_from_slice(&self.row(y)[first..][..LR_PAD]);
             }
         }
         columns
@@ -3237,7 +3249,7 @@ impl<S: Sample> Source<'_, S> {
             (_, Some(below)) if y > last => (below[usize::from(y > last + 1)], None),
             _ => {
                 let y = y.clamp(0, last) as usize;
-                (&self.rows[y * self.stride..], Some(&self.left[y]))
+                (self.row(y), Some(&self.left[y]))
             }
         };
         let row = &row[..self.width];
@@ -3340,11 +3352,11 @@ fn wiener<S: Sample>(
     }
     let max = ((1 << bit_depth) - 1) as i16;
     let round = (1 << (round1 - 1)) + (WIENER_MIDDLE << FILTER_BITS);
-    for (r, out) in src.rows.chunks_mut(src.stride).take(b.h).enumerate() {
+    for r in 0..b.h {
         convolve(
             std::array::from_fn(|t| &inter[(r + t) * w..]),
             &vfilter,
-            &mut out[b.x..][..b.w],
+            src.row_mut(r, b),
             |s| S::from_i16((((s + round) >> round1) as i16).max(0).min(max)),
         );
     }
@@ -3405,7 +3417,8 @@ fn cut<const N: usize, T>(mut rows: [&[T]; N], n: usize) -> [&[T]; N] {
 /// Applies the symmetric filter whose first 4 taps are `f`, each reading from one slice.
 #[inline(always)]
 fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
-    let [a, b, c, d, e, g, h] = cut(taps, out.len());
+    let n = out.len();
+    let [a, b, c, d, e, g, h] = cut(taps, n);
     let f = [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
     let mul = |v: i16, f: i16| i32::from(v) * i32::from(f);
     let inner = |i: usize| {
@@ -3413,12 +3426,12 @@ fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i3
     };
     // Chroma never has the outer taps.
     if f[0] == 0 {
-        for (i, out) in out.iter_mut().enumerate() {
-            *out = round(inner(i));
+        for i in 0..n {
+            out[i] = round(inner(i));
         }
     } else {
-        for (i, out) in out.iter_mut().enumerate() {
-            *out = round(mul(a[i].wrapping_add(h[i]), f[0]) + inner(i));
+        for i in 0..n {
+            out[i] = round(mul(a[i].wrapping_add(h[i]), f[0]) + inner(i));
         }
     }
 }
@@ -3591,7 +3604,7 @@ fn self_guided<S: Sample>(
         }
         let Some(y) = i.checked_sub(2) else { continue };
         // The rows below `y` that the next steps read are not filtered yet.
-        let samples = &mut src.rows[y * src.stride + b.x..][..b.w];
+        let samples = src.row_mut(y, b);
         if r5 != 0 {
             five.blend_5(y, samples);
         }
