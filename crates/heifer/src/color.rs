@@ -3,8 +3,26 @@
 use crate::hevc::{CropWindow, DecodedFrameView, Frame};
 
 use crate::image::{Image, Sample};
-#[cfg(target_arch = "x86_64")]
-use multiversion::multiversion;
+
+/// Runs `f`, compiled for AVX2 if the processor has it. `f` must be `#[inline(always)]`.
+#[inline(always)]
+fn with_avx2<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use fearless_simd::{Level, Simd};
+        static LEVEL: std::sync::LazyLock<Level> = std::sync::LazyLock::new(Level::new);
+        #[inline(never)]
+        fn without<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        match LEVEL.as_avx2() {
+            Some(avx2) => avx2.vectorize(f),
+            None => without(f),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    f()
+}
 
 /// The R, G and B contributions of chroma along a row.
 #[derive(Debug, Default)]
@@ -312,12 +330,35 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     }
 }
 
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
-)]
 #[allow(clippy::too_many_arguments)]
 fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
+    planes: [&[P]; 3],
+    strides: [usize; 3],
+    crop: CropWindow,
+    bit_depth: [u8; 2],
+    params: ColorParams,
+    transfer: Option<u16>,
+    out_rows: &mut dyn Iterator<Item = &'o mut [S]>,
+    first_row: usize,
+    width: usize,
+    height: usize,
+    scratch: &mut ColorScratch,
+) {
+    with_avx2(
+        #[inline(always)]
+        || {
+            planes_to_rgba_rows(
+                planes, strides, crop, bit_depth, params, transfer, out_rows, first_row, width,
+                height, scratch,
+            )
+        },
+    );
+}
+
+/// [`planes_to_rgba_into_with_scratch`] for the processor of its caller.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn planes_to_rgba_rows<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     planes: [&[P]; 3],
     strides: [usize; 3],
     crop: CropWindow,
