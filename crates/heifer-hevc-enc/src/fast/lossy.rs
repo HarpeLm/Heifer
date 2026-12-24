@@ -1228,6 +1228,10 @@ struct Block<'a> {
 }
 
 /// The angular mode along the main direction of a block, from the gradients of its samples.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn direction<const N: usize>(s: &[[i16; N]; N]) -> u8 {
     let (mut xx, mut yy, mut xy) = (0i32, 0i32, 0i32);
     for (a, b) in s.iter().zip(&s[1..]) {
