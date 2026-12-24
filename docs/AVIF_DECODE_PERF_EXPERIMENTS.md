@@ -133,13 +133,7 @@ Millions de cycles pour 6 décodages de chaque photo et de chaque clip, démarra
 
 ### Ce qui n'a rien donné (annulé)
 
-| Essai | Effet |
-|---|---|
-| Multiplications 8 bits élargies (`umlal`) dans la prédiction inter | aucun gain, parfois plus lent |
-| Pile de vecteurs candidats en `i16` | aucun gain |
-| `zip` générique sur la largeur | la version 8 bits n'est plus vectorisée : photos `+50 %` |
-| Réutiliser les tampons des images | `calloc` coûte autant que remettre à zéro |
-| Limiter les threads de toutes les images inter à tuiles | 1080p à 2 colonnes plus lent ; limite gardée pour les seules petites images |
+La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEAD_ENDS.md`](PERF_DEAD_ENDS.md).
 
 ### Où dav1d reste devant
 
@@ -202,16 +196,7 @@ Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à da
 
 ### Ce qui n'a rien donné (annulé)
 
-| Essai | Effet |
-|---|---|
-| Recherche vectorielle des symboles | de `0` à `+5 %` |
-| Transpositions du déblocage par valeur | `+3` à `+7 %` |
-| Réseau de `zip` en 8 bits pour ces transpositions | `+15` à `+20 %` |
-| Entrelacement de longueur variable, ou 4 fois par 2 | `+4` à `+10 %` |
-| Sauter un groupe de lignes plates dans `filter_group` | aucun gain |
-| Direction de CDEF bloc par bloc, avec chargements en diagonale | plus lent que 8 blocs côte à côte |
-| Lignes de chroma 4×4 de CDEF écrites par une fonction à part | aucun gain |
-| Éviter la copie de la dernière image d'un flux non marqué fixe | aucun gain mesurable |
+La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEAD_ENDS.md`](PERF_DEAD_ENDS.md).
 
 ### Ce qui reste
 
@@ -257,14 +242,7 @@ Millions de cycles par décodage à 1 thread, puis `h/d`, heifer rapporté à da
 
 ### Ce qui n'a rien donné (annulé)
 
-| Essai | Effet |
-|---|---|
-| Réserve de tampons d'images | aucun défaut de page en régime établi : rien à gagner |
-| Coefficients séparés par signe (`umlal`) | pas mieux que des blocs plus larges |
-| Boucle de recentrage déroulée | plus lent |
-| Palettes : contexte choisi sans branchement, état des symboles en local, lecture à 3 valeurs déroulée | de `-0,5` à `+3 %` |
-| Filtre vertical avec des coefficients en tranche | aucun gain par défaut, `+7 %` avec `lto = "fat"` |
-| Autres découpages du noyau de déformation | gain en essai isolé, aucun dans le décodeur |
+La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEAD_ENDS.md`](PERF_DEAD_ENDS.md).
 
 ### Où dav1d reste devant
 
@@ -345,32 +323,7 @@ Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défau
 
 ### Ce qui n'a rien donné (annulé)
 
-| Essai | Effet |
-|---|---|
-| **Symboles** : vecteurs qui se chevauchent dans `adapt` | `+2,7 %` |
-| Recherche du symbole par table dans `adapt` | jusqu'à `+9 %` |
-| Cibles choisies par déplacement conditionnel | `+5,7 %` |
-| Produits sans mise à l'échelle | `-0,2 %` sur cœur performant, `+1,1 %` sur cœur économe |
-| `coeffs` hors ligne ; décodeur de symboles local dans les palettes ; table des vitesses d'adaptation | `+0,7 %` ; 0 ; 0 |
-| Remplissages (`fill_rect`, contextes) par masque | `+0,7 %` ; 0 |
-| **Threads** : `decode_ahead` pour les images fixes | `1,49` contre `1,09` |
-| Filtres avant les tuiles, tuiles dans l'ordre de l'image, répartition selon la vitesse des cœurs, lots plus gros | aucun gain |
-| Peindre dès 2 superblocs à 10 threads | `+4` à `+10 %` sur certains flux |
-| Peindre avant de lire les autres tuiles (vidéo) | 0 à 2 et 4 threads, `+2 %` à 10 |
-| **CDEF** : fenêtre bornée ; listes de blocs | `0,995` à `1,011` ; `1,000` à `1,012` |
-| Recherche des blocs et copie des bords réécrites | `-0,3 %` sur les photos, mais `+3` à `+15 %` sur quatre vidéos à nombre d'instructions égal ; cause non trouvée |
-| **Déblocage** : sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges ; transpositions en 16 bits | `1,008` ; `1,003` ; `0,993` à `1,005` ; plus lent |
-| **Restauration** : anneau de lignes pour Wiener ; filtrage rangée par rangée sur 1 thread | `1,000` ; `1,004` |
-| **Prédiction** : filtre des bords et suréchantillonnage en vecteurs, préparation des bords à part, filtre intra en 16 bits | 0 |
-| CfL 4:2:0 à nombre de lignes fixe | `+1,5 %` d'instructions |
-| Tables de cosinus opaques | `+0,7 %` |
-| **Mouvement** : `translation` toujours en ligne | `+1,5 %` |
-| Mélange ligne par ligne par fermeture | `+0,6` à `+3,2 %` |
-| Variantes des filtres à 8 coefficients ; autres découpages des déformations | `+8` à `+18 %` ; plus lents |
-| Coefficients de déformation transposés dans les registres | `+3 %`, puis 0 une fois corrigé |
-| Champ de mouvement sur 8 octets par entrée | `-0,4 %`, dans le bruit |
-| **Mémoire** : tampons par bande ou réserve de tampons | macOS garde les blocs libérés : `111 Mo` sur la photo de 21 Mpx |
-| Tasser les lignes de l'image sur un seul thread | `+2` à `+4 %` |
+La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEAD_ENDS.md`](PERF_DEAD_ENDS.md).
 
 ### Où dav1d reste devant
 
