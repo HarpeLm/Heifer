@@ -5,7 +5,7 @@
 - **Chercher d'abord ici** l'étape visée. Un essai déjà fait ne se refait que si la condition de la dernière colonne est remplie, ou avec une raison nouvelle, écrite dans la ligne.
 - **Une ligne par essai**, ajoutée le jour même : ce qui a été changé, l'effet mesuré, la cause si elle est connue (« non cherchée » sinon), et ce qui changerait la réponse.
 - **Effet** : temps ou cycles, sur 1 thread sauf mention contraire. `1,003` veut dire 0,3 % plus lent. Mesuré sur Apple M5 sauf mention contraire : sur x86-64, la réponse peut être différente.
-- **Sous 1 %, se méfier** : le même code compilé deux fois, avec ses fonctions rangées autrement, peut varier davantage. Les lignes marquées « dans le bruit » n'ont pas de réponse sûre.
+- **Sous 1 %, se méfier** : le même code, avec ses fonctions rangées autrement, varie de ± 1 % et parfois bien plus. Pour trancher, relier chaque version plusieurs fois avec un ordre de fonctions au hasard (`-order_file` sur macOS) et comparer les moyennes. Les lignes marquées « dans le bruit » n'ont pas de réponse sûre.
 
 Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECODE_PERF_EXPERIMENTS.md) pour l'AV1, et dans [`CHANGELOG.md`](../CHANGELOG.md).
 
@@ -110,7 +110,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Direction bloc par bloc, chargements en diagonale | plus lent | 8 blocs côte à côte sont meilleurs | |
 | Lignes de chroma 4×4 écrites à part | 0 | | |
 | Fenêtre bornée ; listes de blocs | 0,995 à 1,011 ; 1,000 à 1,012 | | |
-| Recherche des blocs et copie des bords réécrites | photos -0,3 %, quatre vidéos +3 à +15 % | même nombre d'instructions : placement du code soupçonné, pas prouvé | testeur de placement disponible |
+| Recherche des blocs et copie des bords réécrites | 0,997 ± 0,004 | le `+3` à `+15 %` mesuré d'abord sur quatre vidéos venait sans doute du placement du code : il disparaît sur la moyenne de six placements | |
 
 ### Restauration
 
@@ -136,6 +136,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Peindre dès 2 superblocs à 10 threads | +4 à +10 % sur certains flux | | |
 | Peindre avant de lire les autres tuiles (vidéo) | 0 à 2 et 4 threads, +2 % à 10 | | |
 | Moins de threads pour toutes les images inter à tuiles | 1080p à 2 colonnes plus lent | limite gardée pour les petites images | |
+| Lire d'abord les symboles que les images suivantes attendent, pour toutes les images | 4 threads -1,5 %, mais 3 à 8 Mo de plus | chaque image lue garde ses symboles en mémoire ; limité au nombre de threads moins un | |
 | Rangées décalées de 8 lignes | 0, simulé seulement | le filtrage dans n'importe quel ordre suffit | |
 
 ### Mémoire et copies
