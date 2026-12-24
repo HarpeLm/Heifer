@@ -4,71 +4,171 @@
 use super::*;
 
 /// A change to the samples of a plane, with all it needs but the coefficients and the colors,
-/// which come from the same `Paint`.
+/// which come from the same `Paint`. Threads hold many: they are kept small.
 pub(super) enum Op {
-    Intra(u8, IntraBlock),
+    Intra(u8, Intra),
     Cfl(Cfl),
     Palette {
         plane: u8,
-        x: usize,
-        y: usize,
+        x: u16,
+        y: u16,
         w: u8,
         h: u8,
         colors: [u16; 8],
     },
     Residual(Residual),
     /// The inter half of an inter-intra block, over the intra one.
-    InterIntra(mc::Inter),
+    InterIntra(Box<mc::Inter>),
 }
+
+/// An [`IntraBlock`] in small fields, but for its bit depth.
+pub(super) struct Intra {
+    x: u16,
+    y: u16,
+    max_x: u16,
+    max_y: u16,
+    log2w: u8,
+    log2h: u8,
+    have_left: bool,
+    have_above: bool,
+    have_above_right: bool,
+    have_below_left: bool,
+    mode: u8,
+    angle_delta: i8,
+    filter_intra_mode: Option<u8>,
+    edge_filter: bool,
+    smooth_neighbour: bool,
+}
+
+impl Intra {
+    pub fn of(b: &IntraBlock) -> Self {
+        Self {
+            x: b.x as u16,
+            y: b.y as u16,
+            max_x: b.max_x as u16,
+            max_y: b.max_y as u16,
+            log2w: b.log2w as u8,
+            log2h: b.log2h as u8,
+            have_left: b.have_left,
+            have_above: b.have_above,
+            have_above_right: b.have_above_right,
+            have_below_left: b.have_below_left,
+            mode: b.mode,
+            angle_delta: b.angle_delta as i8,
+            filter_intra_mode: b.filter_intra_mode,
+            edge_filter: b.edge_filter,
+            smooth_neighbour: b.smooth_neighbour,
+        }
+    }
+
+    fn block(&self, bit_depth: u32) -> IntraBlock {
+        IntraBlock {
+            x: self.x.into(),
+            y: self.y.into(),
+            max_x: self.max_x.into(),
+            max_y: self.max_y.into(),
+            log2w: self.log2w.into(),
+            log2h: self.log2h.into(),
+            have_left: self.have_left,
+            have_above: self.have_above,
+            have_above_right: self.have_above_right,
+            have_below_left: self.have_below_left,
+            mode: self.mode,
+            angle_delta: self.angle_delta.into(),
+            filter_intra_mode: self.filter_intra_mode,
+            edge_filter: self.edge_filter,
+            smooth_neighbour: self.smooth_neighbour,
+            bit_depth,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<Op>() <= 24);
 
 /// The chroma from luma prediction of a transform block.
 #[derive(Clone, Copy)]
 pub(super) struct Cfl {
     pub plane: u8,
-    pub x: usize,
-    pub y: usize,
+    pub x: u16,
+    pub y: u16,
     pub tx: u8,
-    pub alpha: i32,
+    pub alpha: i8,
     /// `MaxLumaW` and `MaxLumaH`.
-    pub luma_end: (usize, usize),
+    pub luma_end: (u32, u32),
 }
 
 /// The residual of a transform block.
 #[derive(Clone, Copy)]
 pub(super) struct Residual {
     pub plane: u8,
-    pub x: usize,
-    pub y: usize,
+    pub x: u16,
+    pub y: u16,
     pub tx: u8,
     pub tx_type: u8,
     pub lossless: bool,
     /// Whether the coefficients are in `coefs_narrow`.
     pub narrow: bool,
-    pub eob: usize,
+    pub eob: u16,
     /// Rows that hold coefficients.
-    pub rows: usize,
+    pub rows: u8,
     /// Columns that hold coefficients, rounded up to a power of 2.
-    pub cols: usize,
+    pub cols: u8,
     /// How many coefficients are not 0.
-    pub count: usize,
+    pub count: u16,
+}
+
+/// Positions and values of coefficients.
+#[derive(Default)]
+pub(super) struct Coefs {
+    /// Those of the residuals that are `narrow`.
+    pub narrow: Vec<(u16, i16)>,
+    pub wide: Vec<(u16, i32)>,
+}
+
+/// The [`Coefs`] that are not used yet.
+type CoefsLeft<'a> = (&'a [(u16, i16)], &'a [(u16, i32)]);
+
+impl Coefs {
+    fn left(&self) -> CoefsLeft<'_> {
+        (&self.narrow, &self.wide)
+    }
+
+    pub fn clear(&mut self) {
+        self.narrow.clear();
+        self.wide.clear();
+    }
 }
 
 /// Changes in decoding order.
 #[derive(Default)]
 pub(super) struct Batch {
     pub ops: Vec<Op>,
-    /// Positions and values of the coefficients of the `Op::Residual`.
-    pub coefs: Vec<(u16, i32)>,
+    /// The coefficients of the `Op::Residual`.
+    pub coefs: Coefs,
     /// Color indices of the `Op::Palette`, row by row.
     pub indices: Vec<u8>,
+}
+
+impl Batch {
+    /// An empty batch, with room for as much as this one has.
+    pub fn like(&self) -> Self {
+        Self {
+            ops: Vec::with_capacity(self.ops.len()),
+            coefs: Coefs {
+                narrow: Vec::with_capacity(self.coefs.narrow.len()),
+                wide: Vec::with_capacity(self.coefs.wide.len()),
+            },
+            indices: Vec::with_capacity(self.indices.len()),
+        }
+    }
 }
 
 /// Changes that need the samples of their block alone, in decoding order.
 #[derive(Default)]
 pub(super) struct Moves {
     pub ops: Vec<mc::Move>,
-    /// Positions and values of the coefficients of the `Move::Residual`.
-    pub coefs: Vec<(u16, i32)>,
+    /// The coefficients of the `Move::Residual`.
+    pub coefs: Coefs,
 }
 
 /// The changes of a row of superblocks.
@@ -131,12 +231,12 @@ impl<S: Sample> Painter<S> {
 
     /// Paints the changes of `batch`.
     pub fn batch(&mut self, planes: &mut [Plane<S>], refs: &mc::Refs, batch: &Batch) {
-        let (mut coefs, mut indices) = (&batch.coefs[..], &batch.indices[..]);
+        let (mut coefs, mut indices) = (batch.coefs.left(), &batch.indices[..]);
         for op in &batch.ops {
             match op {
                 Op::Intra(plane, intra) => {
                     let plane = &mut planes[usize::from(*plane)];
-                    predict::predict_intra(plane, intra, &mut self.intra);
+                    predict::predict_intra(plane, &intra.block(self.bit_depth), &mut self.intra);
                 }
                 Op::Cfl(cfl) => self.cfl(planes, cfl),
                 &Op::Palette {
@@ -152,7 +252,7 @@ impl<S: Sample> Painter<S> {
                     indices = rest;
                     palette(
                         &mut planes[usize::from(plane)],
-                        (x, y),
+                        (x.into(), y.into()),
                         w,
                         map.chunks_exact(w),
                         &colors,
@@ -160,7 +260,7 @@ impl<S: Sample> Painter<S> {
                 }
                 Op::Residual(r) => {
                     self.take_coefs(r, &mut coefs);
-                    let out = mc::corner(&mut planes[usize::from(r.plane)], r.x, r.y);
+                    let out = mc::corner(&mut planes[usize::from(r.plane)], r.x.into(), r.y.into());
                     self.residual(out, r);
                 }
                 Op::InterIntra(op) => {
@@ -179,12 +279,12 @@ impl<S: Sample> Painter<S> {
         refs: &mc::Refs,
         moves: &Moves,
     ) {
-        let mut coefs = &moves.coefs[..];
+        let mut coefs = moves.coefs.left();
         for op in &moves.ops {
             let (plane, x, y) = match op {
                 mc::Move::Block(op) => (op.plane, op.x, op.y),
                 mc::Move::Overlap(op) => (op.plane, op.x, op.y),
-                mc::Move::Residual(r) => (r.plane, r.x, r.y),
+                mc::Move::Residual(r) => (r.plane, r.x.into(), r.y.into()),
             };
             let plane = usize::from(plane);
             let band = &mut bands[plane];
@@ -202,13 +302,14 @@ impl<S: Sample> Painter<S> {
     }
 
     /// Puts the first of `coefs`, those of `r`, where `residual()` takes them.
-    fn take_coefs(&mut self, r: &Residual, coefs: &mut &[(u16, i32)]) {
-        let (block, rest) = coefs.split_at(r.count);
-        *coefs = rest;
-        for &(at, coef) in block {
-            if r.narrow {
-                self.coefs_narrow[usize::from(at)] = coef as i16;
-            } else {
+    fn take_coefs(&mut self, r: &Residual, (narrow, wide): &mut CoefsLeft<'_>) {
+        let count = usize::from(r.count);
+        if r.narrow {
+            for &(at, coef) in narrow.split_off(..count).unwrap_or_default() {
+                self.coefs_narrow[usize::from(at)] = coef;
+            }
+        } else {
+            for &(at, coef) in wide.split_off(..count).unwrap_or_default() {
                 self.dequant[usize::from(at)] = coef;
             }
         }
@@ -235,6 +336,8 @@ impl<S: Sample> Painter<S> {
             alpha,
             luma_end,
         } = cfl;
+        let (start_x, start_y) = (usize::from(start_x), usize::from(start_y));
+        let (alpha, luma_end) = (i32::from(alpha), (luma_end.0 as usize, luma_end.1 as usize));
         let plane = usize::from(plane);
         let log2h = u32::from(TX_HEIGHT_LOG2[usize::from(tx)]);
         let h = 1usize << log2h;
@@ -333,6 +436,7 @@ impl<S: Sample> Painter<S> {
             cols,
             ..
         } = r;
+        let (rows, cols) = (usize::from(rows), usize::from(cols));
         let tx = usize::from(tx);
         let bd = self.bit_depth;
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
@@ -526,11 +630,11 @@ mod tests {
                 }
                 let cfl = Cfl {
                     plane: 1,
-                    x,
-                    y,
+                    x: x as u16,
+                    y: y as u16,
                     tx: tx as u8,
-                    alpha,
-                    luma_end,
+                    alpha: alpha as i8,
+                    luma_end: (luma_end.0 as u32, luma_end.1 as u32),
                 };
                 Painter::new(8, (0, 0)).cfl(&mut planes, &cfl);
                 assert!(planes[1].data == want, "tx {tx} round {round}");
@@ -580,7 +684,7 @@ mod tests {
                     x0: 0,
                     y0: 0,
                 }];
-                narrow.residual(mc::corner(&mut planes[0], r.x, r.y), &r);
+                narrow.residual(mc::corner(&mut planes[0], r.x.into(), r.y.into()), &r);
                 let mut wide = Painter::new(10, (0, 0));
                 wide.dequant[0] = i32::from(coef);
                 let mut wide_planes = [Plane {
@@ -590,7 +694,7 @@ mod tests {
                     y0: 0,
                 }];
                 let r = Residual { narrow: false, ..r };
-                wide.residual(mc::corner(&mut wide_planes[0], r.x, r.y), &r);
+                wide.residual(mc::corner(&mut wide_planes[0], r.x.into(), r.y.into()), &r);
                 let want: Vec<u8> = wide_planes[0]
                     .data
                     .iter()
