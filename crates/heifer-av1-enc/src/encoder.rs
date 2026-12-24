@@ -14,6 +14,7 @@ use crate::inter::{
     ALTREF_FRAME, BWDREF_FRAME, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, NONE, REF_UNWRITTEN,
     RefBuffer,
 };
+use crate::palette::is_screen_content;
 use crate::tile::{AnalyzedTile, EmitState, FrameState, TileEncoder, emit_tile};
 use crate::transform::Forward;
 
@@ -1395,6 +1396,8 @@ fn encode_internal_typed<S: Sample>(
         }
     }
     let enable_jnt_comp = seq.enable_jnt_comp && is_inter_frame;
+    let screen_content =
+        !is_inter_frame && is_screen_content(&source[0], (w, h), u32::from(bit_depth));
     let (seg_q_deltas, seg_map, seg_map_stride) =
         if still_picture && !lossless && base_q_idx > 1 && w * h > 64 * 64 {
             SequenceEncoder::build_vaq_segmentation(&source[0], w, h, bit_depth, base_q_idx)
@@ -1429,6 +1432,7 @@ fn encode_internal_typed<S: Sample>(
         reduced_tx_set,
         edge_filter: seq.enable_intra_edge_filter,
         filter_intra: seq.enable_filter_intra,
+        screen_content,
         speed,
         thorough_intra,
         is_inter_frame,
@@ -1525,6 +1529,7 @@ fn encode_internal_typed<S: Sample>(
                 reduced_tx_set,
                 edge_filter: seq.enable_intra_edge_filter,
                 filter_intra: seq.enable_filter_intra,
+                screen_content,
                 speed,
                 thorough_intra,
                 is_inter_frame,
@@ -1724,6 +1729,7 @@ fn encode_internal_typed<S: Sample>(
     let params = FrameParams {
         is_inter_frame,
         show_frame: plan.show_frame || still_picture,
+        screen_content,
         order_hint: if still_picture { 0 } else { plan.order_hint },
         primary_ref_frame,
         disable_frame_end_update_cdf: still_picture,
@@ -1804,8 +1810,32 @@ mod tests {
             .collect()
     }
 
+    /// A drawing: every 16 by 16 block has 1 to 9 colors of its own, from few or from all values.
+    fn drawing(w: usize, h: usize, seed: u32) -> Vec<u16> {
+        let random = |v: usize| {
+            let v = (v as u32 ^ seed << 24).wrapping_mul(0x9E37_79B1);
+            (v ^ v >> 15).wrapping_mul(0x85EB_CA77) >> 16
+        };
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let block = y / 16 * 1000 + x / 16;
+                // Wider and wider strokes to the right.
+                let stroke = random(y * w + x / (1 + x / 64)) % (1 + block as u32 % 9);
+                let color = random(block * 16 + stroke as usize) % 256;
+                (if block % 2 == 0 { color } else { color & 0xC0 }) as u16
+            })
+            .collect()
+    }
+
     #[test]
     fn decoder_reproduces_the_reconstruction() {
+        for picture in [gradient, drawing] {
+            check_reconstruction(picture);
+        }
+    }
+
+    fn check_reconstruction(picture_of: fn(usize, usize, u32) -> Vec<u16>) {
         use ChromaFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
         // (width, height, bit depth, chroma format, tiles wanted).
         let cases = [
@@ -1843,9 +1873,9 @@ mod tests {
                 let scale = |p: Vec<u16>| -> Vec<u16> {
                     p.into_iter().map(|v| v << (bit_depth - 8)).collect()
                 };
-                let y = scale(gradient(w, h, 7));
-                let u = scale(gradient(cw, ch, 3));
-                let v = scale(gradient(cw, ch, 5));
+                let y = scale(picture_of(w, h, 7));
+                let u = scale(picture_of(cw, ch, 3));
+                let v = scale(picture_of(cw, ch, 5));
                 let planes = Planes {
                     y: &y,
                     chroma: (!monochrome).then_some((&u[..], &v[..])),
@@ -1878,6 +1908,31 @@ mod tests {
     }
 
     /// Chroma modes are tried on blocks far down a second row of tiles.
+    #[test]
+    fn palettes_shrink_drawings() {
+        // Random dots of 2 colors: a bit per sample at best, which only palettes come close to.
+        let y: Vec<u16> = drawing(128, 128, 1)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| if (v + i as u16 / 3) & 1 == 0 { 40 } else { 200 })
+            .collect();
+        for speed in [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow] {
+            let config = EncoderConfig::default()
+                .with_base_q_idx(0)
+                .with_chroma_format(ChromaFormat::Monochrome)
+                .with_speed(speed);
+            let planes = Planes {
+                y: &y,
+                chroma: None,
+                bit_depth: 8,
+            };
+            let image = encode_image(128, 128, planes, &config).unwrap();
+            assert_eq!(decode(&image).planes[0], y);
+            let size = image.data.len();
+            assert!(size < 128 * 128 / 8 * 5 / 4, "{speed:?}: {size} bytes");
+        }
+    }
+
     #[test]
     fn tall_tile_rows_are_encoded() {
         let (w, h) = (64usize, 320usize);
