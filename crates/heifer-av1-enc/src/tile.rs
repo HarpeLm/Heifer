@@ -405,6 +405,9 @@ struct RegionSnapshot<S: Sample> {
     block_decoded: [[[bool; 34]; 34]; 3],
 }
 
+/// Boxed: a snapshot has some 20 vectors, and moves between blocks and `snap_pool` all the time.
+type Snapshot<S> = Box<RegionSnapshot<S>>;
+
 impl<S: Sample> Default for RegionSnapshot<S> {
     fn default() -> Self {
         Self {
@@ -483,7 +486,7 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     trellis_costs: [[Option<Box<TrellisCosts>>; 2]; 5],
     skip_rdoq: bool,
     pred_buf: Box<[S; 4096]>,
-    snap_pool: std::cell::RefCell<Vec<RegionSnapshot<S>>>,
+    snap_pool: std::cell::RefCell<Vec<Snapshot<S>>>,
     /// Lazy 40-bit reciprocals for 8-bit `qm` quantization, indexed by `[is_inter * 8 + seg]`.
     qm_ac_recip: Box<[([u32; 65], bool); 16]>,
 }
@@ -1051,11 +1054,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
     }
 
     #[inline]
-    fn put_snap(&self, snap: RegionSnapshot<S>) {
+    fn put_snap(&self, snap: Snapshot<S>) {
         self.snap_pool.borrow_mut().push(snap);
     }
 
-    fn snapshot_luma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
+    fn snapshot_luma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> Snapshot<S> {
         let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
         let (px, py, pw, ph) = (c * 4, r * 4, bw4 * 4, bh4 * 4);
         let p = &self.f.planes[0];
@@ -1099,7 +1102,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         self.block_decoded[0] = snap.block_decoded[0];
     }
 
-    fn snapshot_chroma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
+    fn snapshot_chroma(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> Snapshot<S> {
         let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
         for plane in 1..self.f.num_planes {
             let (sx, sy) = self.f.sub(plane);
@@ -1158,7 +1161,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
     }
 
-    fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> RegionSnapshot<S> {
+    fn snapshot_region(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> Snapshot<S> {
         let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
         for plane in 0..self.f.num_planes {
             let (sx, sy) = self.f.sub(plane);
@@ -1510,7 +1513,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let try_part = |this: &Self,
                         best_cost: &mut f64,
                         best_node: &mut Option<PartitionNode>,
-                        best_snap: &mut Option<RegionSnapshot<S>>,
+                        best_snap: &mut Option<Snapshot<S>>,
                         part: usize,
                         children: Vec<PartitionNode>,
                         child_cost: f64| {
@@ -1907,7 +1910,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
         // 0. If encoding an inter frame and block >= 8×8, evaluate P-frame inter candidates.
         let mut inter_flag_zero_bits = 0.0;
-        let mut best_inter: Option<(BlockDecision, f64, RegionSnapshot<S>)> = None;
+        let mut best_inter: Option<(BlockDecision, f64, Snapshot<S>)> = None;
         if self.f.is_inter_frame {
             let above_ref = if avail_u {
                 self.f.ref_frames[self.f.mi(r - 1, c)]
@@ -2132,7 +2135,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut best_tx_size = if lossless { 0 } else { max_rect };
         let mut best_tx_depth = 0usize;
         let mut best_y_txbs: Vec<TxBlock> = Vec::new();
-        let mut best_y_snap: Option<RegionSnapshot<S>> = None;
+        let mut best_y_snap: Option<Snapshot<S>> = None;
 
         for (cand_idx, (y_mode, ad_y, fi_mode, palette)) in y_candidates.into_iter().enumerate() {
             let mut cur_tx = if lossless { 0 } else { max_rect };
@@ -2354,7 +2357,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let after_y_snap = (!single_uv).then(|| self.snapshot_chroma(r, c, bw4, bh4));
             let mut best_uv_rd = f64::INFINITY;
             let mut best_uv_txbs = Vec::new();
-            let mut best_uv_snap: Option<RegionSnapshot<S>> = None;
+            let mut best_uv_snap: Option<Snapshot<S>> = None;
             let n_uv = uv_candidates.len();
 
             for (uv_idx, (uv_mode, palette)) in uv_candidates.into_iter().enumerate() {
@@ -2591,7 +2594,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         is_inter_one_bits: f64,
         vis_w: usize,
         vis_h: usize,
-    ) -> Option<(BlockDecision, f64, Option<RegionSnapshot<S>>)> {
+    ) -> Option<(BlockDecision, f64, Option<Snapshot<S>>)> {
         let (r, c, size, bw4, bh4) = (self.b.row, self.b.col, self.b.size, self.b.bw4, self.b.bh4);
         let (bw, bh) = (4 * bw4, 4 * bh4);
         let has_chroma = self.b.has_chroma;
@@ -3004,7 +3007,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             (dec, rd, sse_y + sse_uv)
         };
 
-        let mut best: Option<(BlockDecision, f64, RegionSnapshot<S>)> = None;
+        let mut best: Option<(BlockDecision, f64, Snapshot<S>)> = None;
         let mut cand_idx = 0usize;
         let mut best_single_mv = [[0i32; 2]; 8];
         let lambda_sad = self.lambda.sqrt() * 2.0;
