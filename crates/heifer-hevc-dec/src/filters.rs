@@ -4,6 +4,8 @@
 //! strength of each edge (§8.7.2.4) comes from the prediction mode, the coded residual and the
 //! motion on both sides.
 
+#[cfg(target_arch = "x86_64")]
+use multiversion::multiversion;
 use std::sync::{Mutex, PoisonError};
 
 use crate::params::{Pps, Sps};
@@ -266,7 +268,7 @@ pub(crate) fn deblock<T: PlaneSample>(
     run_jobs(ctx.threads, jobs, &mut (), |(), (c, first, rows)| {
         if c == 0 {
             deblock_luma::<true, T>(rows, first, widths[0], ctx, has_no_filter);
-            deblock_luma::<false, T>(rows, first, widths[0], ctx, has_no_filter);
+            deblock_luma_horizontal(rows, first, widths[0], ctx, has_no_filter);
         } else {
             deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, has_no_filter);
             deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, has_no_filter);
@@ -314,6 +316,7 @@ fn edge_filtered(
 ///
 /// `VERTICAL` is a compile-time constant so both the sample addressing and the outer/inner
 /// cache-friendly row-major traversal collapse with no per-sample branch.
+#[inline(always)]
 fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     plane: &mut [T],
     first: u32,
@@ -428,6 +431,22 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
             }
         }
     }
+}
+
+/// [`deblock_luma`] across horizontal edges: AVX2 is no faster for the vertical ones, which are
+/// transposed.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
+fn deblock_luma_horizontal<T: PlaneSample>(
+    plane: &mut [T],
+    first: u32,
+    w: u32,
+    ctx: FilterContext<'_>,
+    has_no_filter: bool,
+) {
+    deblock_luma::<false, T>(plane, first, w, ctx, has_no_filter);
 }
 
 /// How four lines across a luma edge are filtered.
@@ -789,6 +808,10 @@ pub(crate) fn sao<T: PlaneSample>(
 /// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
 /// before SAO, after one line above them (any samples for the first row) and, except at the
 /// bottom of the picture, before one line below them.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 fn sao_ctb_row<T: PlaneSample>(
     src: &[T],
     dst: &mut [T],
