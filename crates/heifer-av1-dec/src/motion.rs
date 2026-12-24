@@ -920,10 +920,13 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             let near = |v: i64, last: i32| (v >> 16).clamp(-16, i64::from(last) + 16) as i32;
             let (ix4, sx4) = (near(x4, src.last_x), (x4 & 0xffff) as i32);
             let (iy4, sy4) = (near(y4, src.last_y), (y4 & 0xffff) as i32);
-            let (samples, stride) = src.window(ix4 - 7, iy4 - 7, 16, 15, &mut scratch.window);
-            for (out, row) in centered.iter_mut().zip(samples.chunks(stride)).take(15) {
-                let row: &[S; 16] = row.first_chunk().expect("16 samples");
-                *out = row.map(Lanes::centered);
+            for rows in src.by_band(iy4 - 7, 15) {
+                let (y, h) = (iy4 - 7 + rows.start as i32, rows.len());
+                let (samples, stride) = src.window(ix4 - 7, y, 16, h, &mut scratch.window);
+                for (out, row) in centered[rows].iter_mut().zip(samples.chunks(stride)) {
+                    let row: &[S; 16] = row.first_chunk().expect("16 samples");
+                    *out = row.map(Lanes::centered);
+                }
             }
             let sh = sx4 - 7 * beta - 4 * alpha;
             let sv = sy4 - 4 * delta - 4 * gamma;
