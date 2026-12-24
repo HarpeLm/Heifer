@@ -73,6 +73,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Mélange ligne par ligne par fermeture | +0,6 à +3,2 % | | |
 | Copie à part pour les échantillons entiers | 1,000 | | |
 | Bords des références réécrits | 1,003 | | |
+| Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
 
 ### Déformations (warp)
 
@@ -81,6 +82,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Autres découpages du noyau | gain en essai isolé, 0 ou perte dans le décodeur | non cherchée | |
 | Coefficients transposés dans les registres | +3 %, puis 0 une fois corrigé | | |
 | Sommes par paires | 0 | LLVM les remet comme avant | SIMD explicite permis |
+| Lignes déformées partagées entre blocs 8×8 superposés (trois variantes) | 0,94 à 1,07 selon l'extrait, et d'un passage à l'autre | les instructions augmentent presque partout : LLVM vectorise d'une ligne à l'autre quand leur nombre varie, et recentre à chacun des 8 chargements | nombre de lignes fixe et recentrage fait avant, essai non terminé |
+| Ligne déformée recentrée une fois, à travers `black_box` | 0,97 à 1,03, pour 1 à 6 % d'instructions en moins | non établi ; sans doute la ligne écrite puis relue aussitôt | |
+| Coefficients de déformation sur 16 bits | 0,999 | | |
 
 ### Vecteurs de mouvement
 
