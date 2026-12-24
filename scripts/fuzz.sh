@@ -115,6 +115,8 @@ share() {
   [ "$n" -lt 1 ] && n=1
   echo "$n"
 }
+# Without -report_slow_units, inputs of 10 s are written as problems, below the timeout: CI machines
+# reach that where the encoders take 0.1 s without the fuzzer.
 # -malloc_limit_mb catches single huge allocations: zeroed pages that are never touched do not
 # count towards -rss_limit_mb, so a 2 GB canvas from a 100-byte file went unnoticed.
 run() {
@@ -124,7 +126,7 @@ run() {
   echo "  $target: $jobs process(es)"
   cargo +nightly fuzz run -O -s none "$target" "corpus/$target" -- \
     -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
-    -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=20 \
+    -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=20 -report_slow_units=20 \
     -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
