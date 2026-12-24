@@ -925,7 +925,6 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
 }
 
 /// The average of two `Raw` predictions, `w` values per row.
-#[inline(never)]
 pub(crate) fn average<S: Sample>(
     a: &[i16],
     b: &[i16],
@@ -934,19 +933,38 @@ pub(crate) fn average<S: Sample>(
     out: &mut [S],
     out_stride: usize,
 ) {
+    // The blocks of a compound are at least 4 samples wide.
+    match w {
+        4 => average_w::<S, 4>(a, b, d, out, out_stride),
+        8 => average_w::<S, 8>(a, b, d, out, out_stride),
+        16 => average_w::<S, 16>(a, b, d, out, out_stride),
+        32 => average_w::<S, 32>(a, b, d, out, out_stride),
+        64 => average_w::<S, 64>(a, b, d, out, out_stride),
+        _ => average_w::<S, 128>(a, b, d, out, out_stride),
+    }
+}
+
+/// Out of line, or compilers merge the loops of all widths into one that knows none.
+#[inline(never)]
+fn average_w<S: Sample, const W: usize>(
+    a: &[i16],
+    b: &[i16],
+    d: Depth,
+    out: &mut [S],
+    out_stride: usize,
+) {
     let d = d.known::<S>();
     let round = (S::BIAS + (1 << (d.post - 1))) as i16;
-    let end = |a: i16, b: i16| {
-        // The two rounds of a halving sum give those of the whole; what saturates is over `max`.
-        let half = ((i32::from(a) + i32::from(b)) >> 1) as i16;
-        let v = half.saturating_add(round) >> d.post;
-        S::from_i16(v.max(0).min(d.max))
-    };
-    rows(a, b, w, out, out_stride, |_, a, b, out| {
-        for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
-            *out = end(a, b);
+    let ab = a.as_chunks::<W>().0.iter().zip(b.as_chunks::<W>().0);
+    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
+        let out = out.first_chunk_mut::<W>().expect("a row");
+        for i in 0..W {
+            // The two rounds of a halving sum give those of the whole; what saturates is over `max`.
+            let half = ((i32::from(a[i]) + i32::from(b[i])) >> 1) as i16;
+            let v = half.saturating_add(round) >> d.post;
+            out[i] = S::from_i16(v.max(0).min(d.max));
         }
-    });
+    }
 }
 
 /// `COMPOUND_DISTANCE`: two `Raw` predictions with weights that add up to 16.
