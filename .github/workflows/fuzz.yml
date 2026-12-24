@@ -48,8 +48,8 @@ jobs:
           - { target: webp,          shard: 1 }
           - { target: webp,          shard: 2, overflow_checks: true }
           - { target: webp_encode,   shard: 1, overflow_checks: true }
-          - { target: tiff,          shard: 1 }
-          - { target: tiff,          shard: 2, overflow_checks: true }
+          - { target: tiff,          shard: 1, overflow_checks: true }
+          - { target: png,           shard: 1, overflow_checks: true }
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly
