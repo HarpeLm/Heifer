@@ -45,8 +45,6 @@ struct TileProgress {
     end: usize,
     /// Work left: the time it takes, in no unit.
     left: usize,
-    /// Its first row is read, or being read.
-    open: bool,
     reading: bool,
     painting: bool,
     /// What is read and not painted, with the row that each ends, if it does.
@@ -71,6 +69,11 @@ struct BandProgress {
 
 struct State {
     tiles: Vec<TileProgress>,
+    /// The tiles whose first row is not read, those with the least work first.
+    closed: Vec<usize>,
+    /// The others that are not over. Looking for a task goes through them alone: there may be
+    /// thousands of tiles.
+    active: Vec<usize>,
     bands: Vec<BandProgress>,
     /// The bands before it are done.
     first: usize,
@@ -242,13 +245,15 @@ pub(super) fn decode<S: Sample>(
             row,
             end,
             left: cost(tile.data.len(), (end - row) * cols as usize),
-            open: false,
             reading: false,
             painting: false,
             batches: VecDeque::new(),
             spare: Vec::new(),
         }
     });
+    let tiles: Vec<_> = tiles.collect();
+    let mut closed: Vec<_> = (0..tiles.len()).collect();
+    closed.sort_by_key(|&num| tiles[num].left);
     let mut progress = vec![
         BandProgress {
             missing: 2 * info.cols as usize,
@@ -277,7 +282,9 @@ pub(super) fn decode<S: Sample>(
         restores,
         whole,
         state: Mutex::new(State {
-            tiles: tiles.collect(),
+            tiles,
+            closed,
+            active: Vec::new(),
             bands: progress,
             first: 0,
             unread: frame.tiles.len(),
@@ -345,6 +352,24 @@ pub(super) fn decode<S: Sample>(
 /// Stops the threads when dropped, by a panic.
 struct Stop<'a, 'b, 'h, S: Sample>(&'a Still<'b, 'h, S>);
 
+impl State {
+    /// Tiles with their numbers.
+    fn of<'a>(
+        &'a self,
+        nums: &'a [usize],
+    ) -> impl Iterator<Item = (usize, &'a TileProgress)> + Clone {
+        nums.iter().map(|&num| (num, &self.tiles[num]))
+    }
+
+    /// Forgets a tile once it is read and painted.
+    fn retire(&mut self, num: usize) {
+        let tile = &self.tiles[num];
+        if tile.row == tile.end && !tile.reading && !tile.painting && tile.batches.is_empty() {
+            self.active.retain(|&active| active != num);
+        }
+    }
+}
+
 impl<S: Sample> Drop for Stop<'_, '_, '_, S> {
     fn drop(&mut self) {
         lock(&self.0.state).stop = true;
@@ -405,20 +430,22 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
 
     /// The next task. The tile with the most work left decides when the picture ends: it is first.
     fn next(&self, state: &State, last: Option<usize>) -> Option<Task> {
-        let tiles = state.tiles.iter().enumerate();
+        let tiles = state.of(&state.active);
         let more = state.open < OPEN * self.threads;
+        let closed = &state.closed[if more {
+            state.closed.len().saturating_sub(1)
+        } else {
+            state.closed.len()
+        }..];
         let readable = |tile: &TileProgress| {
-            !tile.reading
-                && tile.row < tile.end
-                && tile.batches.len() < WAIT_FROM
-                && (tile.open || more)
+            !tile.reading && tile.row < tile.end && tile.batches.len() < WAIT_FROM
         };
         // The state of the last tile is in the caches of this core.
         let left = |&(num, tile): &(usize, &TileProgress)| match last {
             Some(last) if last == num => tile.left + tile.left / 8,
             _ => tile.left,
         };
-        let next = tiles.clone().filter(|(_, tile)| readable(tile));
+        let next = (tiles.clone().filter(|(_, tile)| readable(tile))).chain(state.of(closed));
         if let Some((num, _)) = next.max_by_key(left) {
             return Some(self.read_next(state, num));
         }
@@ -439,11 +466,16 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
         // The threads without a tile paint what is read of the tiles with the most work left.
         // Block copies are painted as they are read.
         let spare = self.threads.saturating_sub(state.unread);
-        let more = |other: &&TileProgress| other.row < other.end && other.left > tile.left;
+        let more =
+            |(_, other): &(usize, &TileProgress)| other.row < other.end && other.left > tile.left;
         let queued = !self.f.fh.allow_intrabc
             && (tile.painting
                 || !tile.batches.is_empty()
-                || state.tiles.iter().filter(more).count() < spare);
+                || spare > 0
+                    && (state.of(&state.active).chain(state.of(&state.closed)))
+                        .filter(more)
+                        .count()
+                        < spare);
         Task::Read {
             tile: num,
             row: tile.row,
@@ -503,10 +535,13 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     /// Notes that `task` runs.
     fn start(&self, state: &mut State, task: Task) {
         match task {
-            Task::Read { tile, .. } => {
-                let tile = &mut state.tiles[tile];
-                tile.reading = true;
-                state.open += usize::from(!std::mem::replace(&mut tile.open, true));
+            Task::Read { tile: num, .. } => {
+                state.tiles[num].reading = true;
+                if state.closed.last() == Some(&num) {
+                    state.closed.pop();
+                    state.active.push(num);
+                    state.open += 1;
+                }
                 debug_assert!(state.open <= OPEN * self.threads);
             }
             Task::Paint(tile) => state.tiles[tile].painting = true,
@@ -525,14 +560,19 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
     /// Notes that `task` has run.
     fn end(&self, state: &mut State, task: Task) {
         match task {
-            Task::Read { tile, row, queued } => {
-                let tile = &mut state.tiles[tile];
+            Task::Read {
+                tile: num,
+                row,
+                queued,
+            } => {
+                let tile = &mut state.tiles[num];
                 tile.reading = false;
                 tile.row = (row + self.sb4).min(tile.end);
                 if tile.row == tile.end {
                     state.unread -= 1;
                     state.open -= 1;
                 }
+                state.retire(num);
                 self.fill(state, row, if queued { 1 } else { 2 });
             }
             // It noted its rows.
@@ -697,6 +737,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             let tile = &mut state.tiles[num];
             let Some((mut batch, ends)) = tile.batches.pop_front() else {
                 tile.painting = false;
+                state.retire(num);
                 return;
             };
             drop(state);
