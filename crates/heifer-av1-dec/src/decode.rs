@@ -29,7 +29,7 @@ mod paint;
 mod still;
 
 use inter::{MvStack, NONE};
-use paint::{Batch, Cfl, Op, Painter, Queue, Residual};
+use paint::{Batch, Cfl, Intra, Op, Painter, Queue, Residual};
 
 /// A decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -571,6 +571,7 @@ fn begin<'h, S: Sample>(
         rows,
         cols,
         alloc_planes,
+        false,
     ));
     if !fh.is_intra() {
         for (i, &idx) in fh.ref_frame_idx.iter().enumerate() {
@@ -1255,7 +1256,12 @@ struct FrameState<'h, S: Sample = u16> {
     mi_col_end: usize,
     /// Row stride of the per-unit arrays, which cover whole superblocks.
     mi_stride: usize,
+    /// The rows that the arrays indexed by `near()` have, less 1, or `usize::MAX` if they have all.
+    near_mask: usize,
+    /// The same for the other arrays: a tile whose rows are merged one by one has only the last.
+    mi_mask: usize,
     planes: Vec<Plane<S>>,
+    /// Indexed by `near()`, like `uv_modes`, `mi_sizes`, `tx_sizes` and `tx_types`.
     y_modes: Vec<u8>,
     uv_modes: Vec<u8>,
     mi_sizes: Vec<u8>,
@@ -1391,7 +1397,9 @@ struct TilePlanes<S: Sample> {
 }
 
 impl<'h, S: Sample> FrameState<'h, S> {
-    /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks.
+    /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks. If it
+    /// `rolls`, it only has room for two rows of superblocks, one after the other, but for the
+    /// planes: see `start_row()`.
     fn with_area(
         seq: &'h SequenceHeader,
         fh: &'h FrameHeader,
@@ -1399,6 +1407,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         area_rows: std::ops::Range<usize>,
         area_cols: std::ops::Range<usize>,
         alloc_planes: bool,
+        rolls: bool,
     ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
         let mi_stride = area_cols.len().next_multiple_of(32);
@@ -1423,11 +1432,18 @@ impl<'h, S: Sample> FrameState<'h, S> {
             Vec::new()
         };
         let units = mi_stride * rows;
-        let inter_units = if fh.is_intra() && !fh.allow_intrabc {
-            0
+        let (inter_units, near_mask) = if fh.is_intra() && !fh.allow_intrabc {
+            (0, if seq.use_128x128_superblock { 63 } else { 31 })
         } else {
-            units
+            (units, usize::MAX)
         };
+        let near_units = units.min(mi_stride.saturating_mul(near_mask.saturating_add(1)));
+        let (units, rows, mi_mask) = if rolls && near_mask != usize::MAX {
+            (near_units, near_units / mi_stride, near_mask)
+        } else {
+            (units, rows, usize::MAX)
+        };
+        let chroma_units = units >> sub_y;
         let level_units = if filter::same_levels(fh) { 0 } else { units };
         let mut f = Self {
             seq,
@@ -1444,23 +1460,25 @@ impl<'h, S: Sample> FrameState<'h, S> {
             mi_row_end: area_rows.end,
             mi_col_end: area_cols.end,
             mi_stride,
+            near_mask,
+            mi_mask,
             planes,
-            y_modes: vec![0; units],
-            uv_modes: vec![0; units],
-            mi_sizes: vec![0; units],
+            y_modes: vec![0; near_units],
+            uv_modes: vec![0; near_units],
+            mi_sizes: vec![0; near_units],
             skips: vec![false; units],
             segment_ids: vec![0; units],
-            tx_sizes: vec![0; units],
+            tx_sizes: vec![0; near_units],
             is_inters: vec![false; inter_units],
             skip_modes: vec![false; inter_units],
             units: vec![Unit::default(); inter_units],
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
-            tx_types: vec![0; units],
+            tx_types: vec![0; near_units],
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             lf_levels: vec![[0; 4]; level_units],
-            lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
+            lf_sizes: [units, chroma_units, chroma_units].map(|units| vec![0; units]),
             lr_units: Default::default(),
             lr_written: Vec::new(),
             deblocked_inside: false,
@@ -1488,13 +1506,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
     ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
         let mi_stride = area_cols.len().next_multiple_of(32);
-        let rows = area_rows.len().next_multiple_of(32);
+        let rows = area_rows.len().next_multiple_of(16);
         let num_planes = if seq.color.monochrome { 1 } else { 3 };
         let (sub_x, sub_y) = (
             usize::from(seq.color.subsampling_x),
             usize::from(seq.color.subsampling_y),
         );
         let units = mi_stride * rows;
+        let chroma_units = units >> sub_y;
         let meta_units = if filter_only { 0 } else { units };
         let inter_units = if filter_only || (fh.is_intra() && !fh.allow_intrabc) {
             0
@@ -1517,6 +1536,8 @@ impl<'h, S: Sample> FrameState<'h, S> {
             mi_row_end: area_rows.end,
             mi_col_end: area_cols.end,
             mi_stride,
+            near_mask: usize::MAX,
+            mi_mask: usize::MAX,
             planes: Vec::new(),
             y_modes: Vec::new(),
             uv_modes: Vec::new(),
@@ -1533,7 +1554,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             tx_types: Vec::new(),
             cdef_idx: vec![-1; (mi_stride / 16) * (rows / 16)],
             lf_levels: vec![[0; 4]; level_units],
-            lf_sizes: [vec![0; units], vec![0; units], vec![0; units]],
+            lf_sizes: [units, chroma_units, chroma_units].map(|units| vec![0; units]),
             lr_units: Default::default(),
             lr_written: Vec::new(),
             deblocked_inside: false,
@@ -1545,9 +1566,11 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn merge_filter_only(&mut self, t: &Self) {
         let rows = t.mi_row0.max(self.mi_row0)..t.mi_row_end.min(self.mi_row_end);
         let cols = t.mi_col0..t.mi_col_end;
+        // The rows are together in `t` even if it rolls: they are of one row of superblocks.
+        let row0 = rows.start - ((rows.start - t.mi_row0) & t.mi_mask);
         let (dst, src) = (
             (self.mi_stride, self.mi_row0, self.mi_col0),
-            (t.mi_stride, t.mi_row0, t.mi_col0),
+            (t.mi_stride, row0, t.mi_col0),
         );
         copy_rect(&mut self.skips, dst, &t.skips, src, &rows, &cols);
         if !filter::same_levels(self.fh) {
@@ -1560,7 +1583,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 &mut self.lf_sizes[plane],
                 (self.mi_stride, self.mi_row0 >> sy, self.mi_col0 >> sx),
                 &t.lf_sizes[plane],
-                (t.mi_stride, t.mi_row0 >> sy, t.mi_col0 >> sx),
+                (t.mi_stride, row0 >> sy, t.mi_col0 >> sx),
                 &scaled(&rows, 1 << sy),
                 &scaled(&cols, 1 << sx),
             );
@@ -1569,7 +1592,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             &mut self.cdef_idx,
             (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16),
             &t.cdef_idx,
-            (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16),
+            (t.mi_stride / 16, row0 / 16, t.mi_col0 / 16),
             &scaled(&rows, 16),
             &scaled(&cols, 16),
         );
@@ -1595,7 +1618,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
     }
 
     fn mi(&self, row: usize, col: usize) -> usize {
-        (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
+        ((row - self.mi_row0) & self.mi_mask) * self.mi_stride + col - self.mi_col0
+    }
+
+    /// Like `mi()`, in the arrays that only the next blocks read. An intra frame reads no further
+    /// than the row above the block: these arrays then have two rows of superblocks in turn. An
+    /// inter frame, or intra block copy, has them whole, and both indexes are the same.
+    fn near(&self, row: usize, col: usize) -> usize {
+        ((row - self.mi_row0) & self.near_mask) * self.mi_stride + col - self.mi_col0
     }
 
     /// `MiSizes` of a unit.
@@ -1632,14 +1662,14 @@ impl<'h, S: Sample> FrameState<'h, S> {
         tile: &Tile<'h>,
         spare: &AtomicUsize,
     ) -> Result<(Self, Box<Cdfs>), Error> {
-        let t = Box::new(self.tile_state(tile, true));
+        let t = Box::new(self.tile_state(tile, true, false));
         let paint = Painter::new(t.bit_depth, (t.sub_x, t.sub_y));
         let (t, cdfs, _) = TileDecoder::new(t, tile, paint)?.decode(spare)?;
         Ok((*t, cdfs))
     }
 
-    /// An empty state for a tile.
-    fn tile_state(&self, tile: &Tile<'h>, alloc_planes: bool) -> Self {
+    /// An empty state for a tile: see `with_area()`.
+    fn tile_state(&self, tile: &Tile<'h>, alloc_planes: bool, rolls: bool) -> Self {
         let info = &self.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let at = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
@@ -1650,6 +1680,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             at(&info.mi_row_starts, row),
             at(&info.mi_col_starts, col),
             alloc_planes,
+            rolls,
         );
         // Whole-frame unit tables in every tile multiplied memory by the tile count.
         t.lr_units = Default::default();
@@ -1759,7 +1790,17 @@ impl<'h, S: Sample> FrameState<'h, S> {
 
     /// Index in `cdef_idx` of a 64×64 block.
     fn cdef_at(&self, row16: usize, col16: usize) -> usize {
-        (row16 - self.mi_row0 / 16) * (self.mi_stride / 16) + col16 - self.mi_col0 / 16
+        let row = (row16 - self.mi_row0 / 16) & (self.mi_mask / 16);
+        row * (self.mi_stride / 16) + col16 - self.mi_col0 / 16
+    }
+
+    /// Makes the arrays ready for the row of superblocks that starts at `r`: the blocks only write
+    /// what is not 0 there.
+    fn start_row(&mut self, r: usize, sb4: usize) {
+        if self.mi_mask != usize::MAX {
+            let start = self.mi(r, self.mi_col0);
+            self.skips[start..start + sb4 * self.mi_stride].fill(false);
+        }
     }
 
     /// The motion field motion vector storage process (§7.19) of the units before `end`: those that
@@ -2506,6 +2547,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         mut read: impl FnMut(&mut Self),
     ) -> Result<(), Error> {
         self.f.project_rows(r, sb4);
+        self.f.start_row(r, sb4);
         let sb_size = self.sb_size();
         for left in &mut self.left_coefs {
             left.fill(0);
@@ -2696,8 +2738,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             PARTITION_NONE
         } else {
             let bsl = MI_WIDTH_LOG2[bsize];
-            let above = avail_u && MI_WIDTH_LOG2[self.f.mi_size(self.f.mi(r - 1, c))] < bsl;
-            let left = avail_l && MI_HEIGHT_LOG2[self.f.mi_size(self.f.mi(r, c - 1))] < bsl;
+            let above = avail_u && MI_WIDTH_LOG2[self.f.mi_size(self.f.near(r - 1, c))] < bsl;
+            let left = avail_l && MI_HEIGHT_LOG2[self.f.mi_size(self.f.near(r, c - 1))] < bsl;
             let ctx = usize::from(left) * 2 + usize::from(above);
             if has_rows && has_cols {
                 self.sym(|cdf| partition_cdf(cdf, bsl, ctx))?
@@ -2845,9 +2887,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         self.read_block_tx_size()?;
         let b = &self.b;
         let (start, stride, wh) = (self.f.mi(r, c), self.f.mi_stride, (bw4, bh4));
+        let near = self.f.near(r, c);
         let f = &mut *self.f;
         if b.ref_frame[0] == INTRA_FRAME && has_chroma {
-            predict::fill_rect(&mut f.uv_modes, start, stride, wh, b.uv_mode);
+            predict::fill_rect(&mut f.uv_modes, near, stride, wh, b.uv_mode);
         }
         if !f.units.is_empty() {
             let mut unit = Unit {
@@ -2865,7 +2908,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             }
             fill_units(&mut f.units, start, stride, wh, &unit);
         } else {
-            predict::fill_rect(&mut f.y_modes, start, stride, wh, b.y_mode);
+            predict::fill_rect(&mut f.y_modes, near, stride, wh, b.y_mode);
         }
         if b.skip {
             self.reset_block_context();
@@ -2894,7 +2937,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             predict::fill_rect(&mut f.skips, start, stride, wh, true);
         }
         if f.units.is_empty() {
-            predict::fill_rect(&mut f.mi_sizes, start, stride, wh, size as u8);
+            predict::fill_rect(&mut f.mi_sizes, near, stride, wh, size as u8);
         }
         if b.segment_id > 0 {
             predict::fill_rect(&mut f.segment_ids, start, stride, wh, b.segment_id as u8);
@@ -2971,12 +3014,12 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
 
         let (row, col) = (self.b.row, self.b.col);
         let above = if self.b.avail_u {
-            self.f.y_mode(self.f.mi(row - 1, col))
+            self.f.y_mode(self.f.near(row - 1, col))
         } else {
             DC_PRED
         };
         let left = if self.b.avail_l {
-            self.f.y_mode(self.f.mi(row, col - 1))
+            self.f.y_mode(self.f.near(row, col - 1))
         } else {
             DC_PRED
         };
@@ -3425,7 +3468,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         }
         let allow_select = !b.skip || !b.is_inter;
         self.read_tx_size(allow_select)?;
-        let (start, stride) = (self.f.mi(row, col), self.f.mi_stride);
+        let (start, stride) = (self.f.near(row, col), self.f.mi_stride);
         let tx = self.b.tx_size as u8;
         predict::fill_rect(&mut self.f.tx_sizes, start, stride, (bw4, bh4), tx);
         Ok(())
@@ -3476,7 +3519,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         } else {
             // Units past the frame edge are written too: the arrays cover whole superblocks.
             for i in 0..h4 {
-                let start = self.f.mi(row + i, col);
+                let start = self.f.near(row + i, col);
                 predict::fill(&mut self.f.tx_sizes[start..start + w4], tx as u8);
             }
             self.b.tx_size = tx;
@@ -3495,7 +3538,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 return 4 * usize::from(NUM_4X4_BLOCKS_WIDE[self.f.mi_size(i)]);
             }
         }
-        usize::from(TX_WIDTH[usize::from(self.f.tx_sizes[self.f.mi(row - 1, col)])])
+        usize::from(TX_WIDTH[usize::from(self.f.tx_sizes[self.f.near(row - 1, col)])])
     }
 
     /// `get_left_tx_height()`.
@@ -3509,7 +3552,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 return 4 * usize::from(NUM_4X4_BLOCKS_HIGH[self.f.mi_size(i)]);
             }
         }
-        usize::from(TX_HEIGHT[usize::from(self.f.tx_sizes[self.f.mi(row, col - 1)])])
+        usize::from(TX_HEIGHT[usize::from(self.f.tx_sizes[self.f.near(row, col - 1)])])
     }
 
     /// `read_tx_size( allowSelect )`.
@@ -3677,7 +3720,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         if x >= self.f.mi_cols * 4 || y >= self.f.mi_rows * 4 {
             return Ok(());
         }
-        let luma = usize::from(self.f.tx_sizes[self.f.mi(y >> 2, x >> 2)]);
+        let luma = usize::from(self.f.tx_sizes[self.f.near(y >> 2, x >> 2)]);
         if w <= usize::from(TX_WIDTH[luma]) && h <= usize::from(TX_HEIGHT[luma]) {
             // find_tx_size()
             if w == usize::from(TX_WIDTH[luma]) && h == usize::from(TX_HEIGHT[luma]) {
@@ -3774,7 +3817,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let b = &self.b;
         let (sx, sy) = (self.f.sub_x == 1, self.f.sub_y == 1);
         let smooth = |r: usize, c: usize| {
-            let i = self.f.mi(r, c);
+            let i = self.f.near(r, c);
             if plane == 0 {
                 is_smooth(self.f.y_mode(i))
             } else {
@@ -3872,8 +3915,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 queue.row.batch.indices.extend(map.flatten());
                 queue.row.batch.ops.push(Op::Palette {
                     plane: plane as u8,
-                    x: start_x,
-                    y: start_y,
+                    x: start_x as u16,
+                    y: start_y as u16,
                     w: w as u8,
                     h: h as u8,
                     colors: *colors,
@@ -3901,7 +3944,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         }
         let stride = self.f.mi_stride;
         let (row0, col0) = (self.f.mi_row0 >> sy, self.f.mi_col0 >> sx);
-        let start = ((row >> sy) - row0) * stride + (col >> sx) - col0;
+        let row = ((row >> sy) - row0) & (self.f.mi_mask >> sy);
+        let start = row * stride + (col >> sx) - col0;
         let size = filter::EDGE_SIZES[tx];
         predict::fill_rect(
             &mut self.f.lf_sizes[plane],
@@ -3985,18 +4029,22 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         };
         let cfl = is_cfl.then_some(Cfl {
             plane: plane as u8,
-            x: start_x,
-            y: start_y,
+            x: start_x as u16,
+            y: start_y as u16,
             tx: tx as u8,
             alpha: if plane == 1 {
-                b.cfl_alpha_u
+                b.cfl_alpha_u as i8
             } else {
-                b.cfl_alpha_v
+                b.cfl_alpha_v as i8
             },
-            luma_end: (b.max_luma_w, b.max_luma_h),
+            luma_end: (b.max_luma_w as u32, b.max_luma_h as u32),
         });
         if let Some(queue) = &mut self.queue {
-            queue.row.batch.ops.push(Op::Intra(plane as u8, intra));
+            queue
+                .row
+                .batch
+                .ops
+                .push(Op::Intra(plane as u8, Intra::of(&intra)));
             queue.row.batch.ops.extend(cfl.map(Op::Cfl));
             return;
         }
@@ -4010,7 +4058,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
     fn reconstruct(&mut self, residual: &Residual) {
         let Some(queue) = &mut self.queue else {
             let out = &mut self.f.planes[usize::from(residual.plane)];
-            let out = mc::corner(out, residual.x, residual.y);
+            let out = mc::corner(out, residual.x.into(), residual.y.into());
             self.paint.residual(out, residual);
             return;
         };
@@ -4024,24 +4072,20 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         };
         let tx = usize::from(residual.tx);
         let (bwl, bhl) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
-        let narrow = residual.narrow;
-        coefs.extend(self.nonzero[..residual.count].iter().map(|&at| {
-            let pos = at & POSITION;
-            if narrow {
+        let positions = self.nonzero[..usize::from(residual.count)].iter();
+        let positions = positions.map(|&at| at & POSITION);
+        if residual.narrow {
+            coefs.narrow.extend(positions.map(|pos| {
                 let at = (pos & ((1 << bwl) - 1)) << bhl | pos >> bwl;
-                (
-                    at,
-                    i32::from(std::mem::take(
-                        &mut self.paint.coefs_narrow[usize::from(at)],
-                    )),
-                )
-            } else {
-                (
-                    pos,
-                    std::mem::take(&mut self.paint.dequant[usize::from(pos)]),
-                )
-            }
-        }));
+                let coef = &mut self.paint.coefs_narrow[usize::from(at)];
+                (at, std::mem::take(coef))
+            }));
+        } else {
+            coefs.wide.extend(positions.map(|pos| {
+                let coef = &mut self.paint.dequant[usize::from(pos)];
+                (pos, std::mem::take(coef))
+            }));
+        }
     }
 
     /// `get_tx_set()`.
@@ -4137,7 +4181,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             // The luma transform type at the same place.
             let x = self.b.col.max(x4 << self.f.sub_x);
             let y = self.b.row.max(y4 << self.f.sub_y);
-            let tx_type = self.f.tx_types[self.f.mi(y, x)];
+            let tx_type = self.f.tx_types[self.f.near(y, x)];
             return if TX_TYPE_IN_SET_INTER[self.tx_set(tx)][usize::from(tx_type)] == 1 {
                 tx_type
             } else {
@@ -4314,16 +4358,16 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         predict::fill(&mut self.left_coefs[plane][y4..y4 + h4], context);
         Ok(Residual {
             plane: plane as u8,
-            x: start_x,
-            y: start_y,
+            x: start_x as u16,
+            y: start_y as u16,
             tx: tx as u8,
             tx_type,
             lossless: self.b.lossless,
             narrow,
-            eob,
-            rows,
-            cols,
-            count,
+            eob: eob as u16,
+            rows: rows as u8,
+            cols: cols as u8,
+            count: count as u16,
         })
     }
 
