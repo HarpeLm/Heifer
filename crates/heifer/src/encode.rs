@@ -91,8 +91,8 @@ pub enum EncodeSpeed {
     /// Thorough search: wider motion search window and full partition trials.
     Slow,
     // Declared after Slow so the existing variants keep their discriminants.
-    /// AVIF: [`Medium`](Self::Medium) with a wider intra mode search, about 20% slower for files
-    /// about 4% smaller. WebP: between [`Medium`](Self::Medium) and [`Slow`](Self::Slow). HEIC:
+    /// AVIF: [`Medium`](Self::Medium) with a wider search of transforms, about 50% slower on photos
+    /// for files about 2% smaller. WebP: between [`Medium`](Self::Medium) and [`Slow`](Self::Slow). HEIC:
     /// same as [`Medium`](Self::Medium).
     Thorough,
     /// HEIC images: the quickest encoding, for larger files than [`Fast`](Self::Fast). The same as
