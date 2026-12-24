@@ -734,7 +734,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             Some(tile) => tile,
             None => {
                 let tile = &self.frame.tiles[num];
-                let f = Box::new(self.f.tile_state(tile, false, !self.whole));
+                let f = Box::new(self.f.tile_state(tile, !self.whole));
                 *lock(&self.tiles[num].planes) = tile_planes(&f, self.sb4);
                 let painter = Painter::new(f.bit_depth, (f.sub_x, f.sub_y));
                 TileDecoder::new(f, tile, painter)?
@@ -782,7 +782,6 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
                     self.f.cdfs.clone(),
                     rows,
                     0..self.f.mi_cols,
-                    true,
                 )
             };
             let f = &mut lock(&self.bands[band]).f;
