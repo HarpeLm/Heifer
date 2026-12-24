@@ -3,6 +3,8 @@
 use crate::hevc::{CropWindow, DecodedFrameView, Frame};
 
 use crate::image::{Image, Sample};
+#[cfg(target_arch = "x86_64")]
+use multiversion::multiversion;
 
 /// The R, G and B contributions of chroma along a row.
 #[derive(Debug, Default)]
@@ -21,6 +23,7 @@ impl ChromaTerms {
 
     /// Doubles the width of `terms`: odd columns are half way between their neighbours, up to
     /// column `interpolated`; past it they repeat the last sample.
+    #[inline(always)]
     fn widen(&mut self, terms: &Self, interpolated: usize) {
         for (out, t) in [
             (&mut self.r, &terms.r),
@@ -37,6 +40,7 @@ impl ChromaTerms {
     }
 
     /// Sets this row half way between `a` and `b`.
+    #[inline(always)]
     fn average(&mut self, a: &Self, b: &Self) {
         for (out, a, b) in [
             (&mut self.r, &a.r, &b.r),
@@ -308,6 +312,10 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     }
 }
 
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 #[allow(clippy::too_many_arguments)]
 fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     planes: [&[P]; 3],
