@@ -17,9 +17,12 @@ mod crc;
 mod decode;
 mod encode;
 mod error;
+mod filter;
 mod metadata;
 mod parallel;
+mod reduce;
 mod samples;
+mod write_metadata;
 
 pub use animation::Animation;
 pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};
