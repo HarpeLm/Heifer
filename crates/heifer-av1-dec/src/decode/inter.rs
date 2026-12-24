@@ -1091,7 +1091,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
 
     /// The temporal scan process (§7.10.2.5).
     fn temporal_scan(&self, s: &mut MvStack, compound: bool) {
-        let (bw4, bh4) = (self.b.bw4 as isize, self.b.bh4 as isize);
+        let (bw4, bh4) = (self.b.bw4, self.b.bh4);
         let step_w = if bw4 >= 16 { 4 } else { 2 };
         let step_h = if bh4 >= 16 { 4 } else { 2 };
         // The first sample is the one of the center (`deltaRow` and `deltaCol` 0).
@@ -1104,42 +1104,43 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             return;
         };
         // Tiles start and end with an even unit, as blocks of 8×8 samples do.
-        let h = bh4.min(16).min(self.row_end as isize - self.b.row as isize);
-        let w = bw4.min(16).min(self.col_end as isize - self.b.col as isize);
-        for dr in (0..h).step_by(step_h) {
-            for dc in (0..w).step_by(step_w) {
-                self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
+        let h = bh4.min(16).min(self.row_end - self.b.row);
+        let w = bw4.min(16).min(self.col_end - self.b.col);
+        let cols8 = self.f.mi_cols >> 1;
+        let start = ((self.b.row & 15) >> 1) * cols8 + (self.b.col >> 1);
+        let rows = field[start..].chunks(cols8 * step_h / 2);
+        for (dr, row) in rows.take(h.div_ceil(step_h)).enumerate() {
+            let row = row[..w.div_ceil(2)].iter().step_by(step_w / 2);
+            for (dc, &sample) in row.enumerate() {
+                self.add_tpl_ref_mv(s, sample, &mut samples, (dr, dc) == (0, 0), compound);
             }
         }
         if (2..16).contains(&bh4) && (2..16).contains(&bw4) {
+            let (bw4, bh4) = (bw4 as isize, bh4 as isize);
             for (dr, dc) in [(bh4, -2), (bh4, bw4), (bh4 - 2, bw4)] {
                 let r = (self.b.row & 15) as isize + dr;
                 let c = (self.b.col & 15) as isize + dc;
                 let inside = self.is_inside(self.b.row as isize + dr, self.b.col as isize + dc);
                 if inside && (0..16).contains(&r) && (0..16).contains(&c) {
-                    self.add_tpl_ref_mv(s, field, &mut samples, dr, dc, compound);
+                    let col = ((self.b.col as isize + dc) >> 1) as usize;
+                    let sample = field[(r >> 1) as usize * cols8 + col];
+                    self.add_tpl_ref_mv(s, sample, &mut samples, false, compound);
                 }
             }
         }
         samples.add_to(s);
     }
 
-    /// The temporal sample process (§7.10.2.6).
-    #[inline]
-    #[allow(clippy::too_many_arguments)] // The samples, where they come from and where they go.
+    /// The temporal sample process (§7.10.2.6). `first` is the sample at the start of the block.
+    #[inline(always)]
     fn add_tpl_ref_mv(
         &self,
         s: &mut MvStack,
-        field: &[([i16; 2], u8)],
+        sample: ([i16; 2], u8),
         samples: &mut TemporalSamples,
-        dr: isize,
-        dc: isize,
+        first: bool,
         compound: bool,
     ) {
-        let mv_row = (self.b.row as isize + dr) | 1;
-        let mv_col = (self.b.col as isize + dc) | 1;
-        let row = (mv_row as usize >> 1) - (self.b.row >> 4 << 3);
-        let sample = field[row * (self.f.mi_cols >> 1) + (mv_col as usize >> 1)];
         if sample.1 == 0 {
             return;
         }
@@ -1152,7 +1153,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             };
         }
         samples.weight += 2;
-        if dr == 0 && dc == 0 {
+        if first {
             let far = |l: usize| {
                 (samples.mvs[l][0] - s.global_mvs[l][0]).abs() >= 16
                     || (samples.mvs[l][1] - s.global_mvs[l][1]).abs() >= 16
