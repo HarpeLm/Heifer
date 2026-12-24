@@ -220,6 +220,37 @@ struct Area {
 }
 
 impl Area {
+    /// The plane of a reference frame.
+    fn source<'a>(&self, rf: &'a RefFrame) -> RefPlane<'a> {
+        let (sx, sy) = self.sub;
+        RefPlane {
+            bands: &rf.bands,
+            band_log2: rf.band_log2 - if rf.band_log2 == WHOLE { 0 } else { sy as u32 },
+            plane: self.plane,
+            stride: (rf.stride + sx) >> sx,
+            last_x: ((rf.upscaled_width as usize + sx) >> sx) as i32 - 1,
+            last_y: ((rf.frame_height as usize + sy) >> sy) as i32 - 1,
+        }
+    }
+
+    /// The samples that the prediction from a reference copies, if it filters none.
+    fn copied<'b, S: Sample>(
+        &self,
+        refs: &'b Refs,
+        reference: &Reference,
+        buf: &'b mut Vec<S>,
+    ) -> Option<(&'b [S], usize)> {
+        let Motion::Translate([x, y, 1024, 1024], _) = reference.motion else {
+            return None;
+        };
+        if (x | y) >> 6 & 15 != 0 {
+            return None;
+        }
+        let rf = refs[usize::from(reference.frame)].as_deref()?;
+        let (x, y, (w, h)) = (x >> 10, y >> 10, self.size);
+        Some(self.source(rf).window(x, y, w, h, buf))
+    }
+
     /// The prediction of the block from one reference, into `out`.
     fn predict<S: Sample, K: Kind<S>>(
         &self,
@@ -233,15 +264,7 @@ impl Area {
         let Some(rf) = refs[usize::from(reference.frame)].as_deref() else {
             return;
         };
-        let (sx, sy) = self.sub;
-        let src = RefPlane {
-            bands: &rf.bands,
-            band_log2: rf.band_log2 - if rf.band_log2 == WHOLE { 0 } else { sy as u32 },
-            plane: self.plane,
-            stride: (rf.stride + sx) >> sx,
-            last_x: ((rf.upscaled_width as usize + sx) >> sx) as i32 - 1,
-            last_y: ((rf.frame_height as usize + sy) >> sy) as i32 - 1,
-        };
+        let src = self.source(rf);
         let (d, (w, h)) = (self.depth, self.size);
         match reference.motion {
             Motion::Warp(p, shear) => {
@@ -351,6 +374,12 @@ impl<S: Sample> Mover<S> {
             }
             Blend::Average | Blend::Distance(_) | Blend::Masked(_) => {
                 let both = &op.references;
+                if matches!(op.blend, Blend::Average)
+                    && let Some(a) = area.copied(refs, &both[0], &mut scratch.window)
+                    && let Some(b) = area.copied(refs, &both[1], pixels)
+                {
+                    return motion::average_whole(a, b, (w, h), out, stride);
+                }
                 let [a, b] = raw.each_mut().map(|raw| at_least(raw, w * h));
                 area.predict::<S, Raw>(refs, &both[0], (a, w), scratch, wide);
                 area.predict::<S, Raw>(refs, &both[1], (b, w), scratch, wide);
@@ -776,6 +805,18 @@ impl<S: Sample> TileDecoder<'_, S> {
             }
         }
         let b = &self.b;
+        if b.ref_frame[1] != INTRA_FRAME {
+            // Nothing reads the rows past the last unit. At least 8 are left in each plane, for blocks
+            // of 4 have other filters, and warps make 8 at a time.
+            let rows = 4 * (self.f.mi_rows - b.row);
+            let warps = |r: &Reference| matches!(r.motion, Motion::Warp(..));
+            let rows = if op.references[..used].iter().any(warps) {
+                rows.next_multiple_of(16)
+            } else {
+                rows.max(16)
+            };
+            op.h = h.min(rows >> self.f.sub(plane).1) as u8;
+        }
         let wedge = Mask::Wedge {
             size: b.size as u8,
             sign: b.wedge_sign as u8,
@@ -797,7 +838,8 @@ impl<S: Sample> TileDecoder<'_, S> {
         };
         if let Some(queue) = &mut self.queue {
             let (refs, sub) = (&op.references[..used], self.f.sub(plane));
-            queue.row.needs(&self.f.refs, refs, sub, (x, y), (w, h));
+            let size = (w, usize::from(op.h));
+            queue.row.needs(&self.f.refs, refs, sub, (x, y), size);
             for plane in alike(plane) {
                 op.plane = plane as u8;
                 if self.b.ref_frame[1] == INTRA_FRAME {
