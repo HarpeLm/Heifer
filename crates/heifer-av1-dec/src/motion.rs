@@ -24,8 +24,8 @@ pub trait Lanes: Copy {
     type Centered: Copy + Default + Widen + Send + Sync;
     const CENTER: i32;
     fn centered(self) -> Self::Centered;
-    /// `samples` if they are centered as they are.
-    fn all_centered(samples: &[Self]) -> Option<&[Self::Centered]>;
+    /// `sum`, plus or less this sample times the size of a half tap.
+    fn mla(self, sum: Self::Acc, tap: u8, minus: bool) -> Self::Acc;
 }
 
 impl Lanes for u8 {
@@ -37,8 +37,14 @@ impl Lanes for u8 {
     fn centered(self) -> i8 {
         (self ^ 128) as i8
     }
-    fn all_centered(_: &[u8]) -> Option<&[i8]> {
-        None
+    #[inline(always)]
+    fn mla(self, sum: i16, tap: u8, minus: bool) -> i16 {
+        let v = u16::from(self).wrapping_mul(tap.into()) as i16;
+        if minus {
+            sum.wrapping_sub(v)
+        } else {
+            sum.wrapping_add(v)
+        }
     }
 }
 
@@ -51,8 +57,10 @@ impl Lanes for u16 {
     fn centered(self) -> u16 {
         self
     }
-    fn all_centered(samples: &[u16]) -> Option<&[u16]> {
-        Some(samples)
+    #[inline(always)]
+    fn mla(self, sum: i32, tap: u8, minus: bool) -> i32 {
+        let v = (u32::from(self) * u32::from(tap)) as i32;
+        if minus { sum - v } else { sum + v }
     }
 }
 
@@ -335,7 +343,7 @@ impl RefPlane<'_> {
             }
         }
         self.pad(x, y, w, h, buf);
-        (buf, w)
+        (&buf[..w * h], w)
     }
 
     #[cold]
@@ -381,8 +389,6 @@ impl RefPlane<'_> {
 #[derive(Default)]
 pub(crate) struct Scratch<S: Sample> {
     window: Vec<S>,
-    /// The samples of a horizontal filter less `Lanes::CENTER`.
-    centered: Vec<S::Centered>,
     /// What the first pass of a filter leaves to the second.
     first: Vec<i16>,
     /// A block before it is stored as samples.
@@ -595,139 +601,123 @@ fn widen<S: Sample, const W: usize>(
     }
 }
 
-/// The samples at `src`, less `Lanes::CENTER`: `W` per row, then the last `N` of the `w` that the
-/// filters read, over some of those again. Rows of a known length need no loop.
-#[inline(never)]
-fn center<S: Sample, const W: usize, const N: usize>(
-    src: &[S],
-    stride: usize,
-    w: usize,
-    out: &mut [S::Centered],
-    out_stride: usize,
-) {
-    for (out, row) in out.chunks_exact_mut(out_stride).zip(src.chunks(stride)) {
-        let (out, row) = (&mut out[..w], &row[..w]);
-        let to: &mut [S::Centered; W] = out.first_chunk_mut().expect("W samples");
-        for (out, v) in to.iter_mut().zip(row) {
-            *out = v.centered();
-        }
-        let to: &mut [S::Centered; N] = out.last_chunk_mut().expect("N samples");
-        for (out, v) in to.iter_mut().zip(&row[w - N..]) {
-            *out = v.centered();
-        }
-    }
-}
+/// Which of the 8 taps of a filter are negative, a bit each: the kernels know it, for unsigned
+/// samples are multiplied by the sizes of the taps without a pass that makes them signed.
+const SHARP: u8 = 0b1010_0101;
+const SMOOTH: u8 = 0b0100_0010;
+const POSITIVE: u8 = 0;
 
-/// A filter along rows, `N` samples at a time: the sums of the half taps `taps` and of `round`,
-/// shifted by `shift`.
-#[inline(never)]
-fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
-    src: &[S::Centered],
-    stride: usize,
-    taps: &[i8; T],
-    round: i32,
+/// The sums of a row: `v` has the samples of each of the middle `T` taps.
+#[inline(always)]
+fn filter_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
+    v: &[&[S; W]; T],
+    taps: &[u8; T],
+    start: S::Acc,
     shift: u32,
-    out: &mut [[i16; W]],
+    out: &mut [i16; W],
 ) {
-    // The half taps add up to 64.
-    let start = [S::Acc::new(round + (S::CENTER << 6)); N];
-    match shift {
-        // The shift of 8-bit samples before a vertical filter.
-        2 if size_of::<S>() == 1 => {
-            horizontal_by::<S, W, N>(src, stride, taps, start, 2, out);
+    for i in 0..W {
+        let mut sum = start;
+        for t in 0..T {
+            let minus = SIGNS >> (t + (8 - T) / 2) & 1 != 0;
+            sum = v[t][i].mla(sum, taps[t], minus);
         }
-        _ => horizontal_by::<S, W, N>(src, stride, taps, start, shift, out),
+        out[i] = sum.shift(0, shift);
     }
 }
 
-/// [`horizontal()`] with 8 taps, written out: in a loop over them, compilers make each sum on its
-/// own instead of several together.
+/// A filter along rows, or along columns if `DOWN`, of samples as they are in a frame: the sums of
+/// the `T` half taps in the middle of `taps` and of `round`, shifted by `shift`.
 #[inline(never)]
-fn horizontal_long<S: Sample, const W: usize>(
-    src: &[S::Centered],
+fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
+    src: &[S],
     stride: usize,
     taps: &[i8; 8],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    let start = S::Acc::new(round + (S::CENTER << 6));
-    let taps = taps.map(i16::from);
-    // The shift of 8-bit samples before a vertical filter.
+    // The shifts of 8-bit samples: before a vertical filter, and of one filter alone.
     match shift {
-        2 if size_of::<S>() == 1 => horizontal_8::<S, W>(src, stride, &taps, start, 2, out),
-        _ => horizontal_8::<S, W>(src, stride, &taps, start, shift, out),
+        2 if size_of::<S>() == 1 => {
+            filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, 2, out);
+        }
+        6 if size_of::<S>() == 1 => {
+            filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, 6, out);
+        }
+        _ => filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, shift, out),
     }
 }
 
 #[inline(always)]
-fn horizontal_8<S: Sample, const W: usize>(
-    src: &[S::Centered],
+fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
+    src: &[S],
     stride: usize,
-    taps: &[i16; 8],
-    start: S::Acc,
+    taps: &[i8; 8],
+    round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
-        let v: [&[S::Centered; W]; 8] =
-            std::array::from_fn(|t| row[t..].first_chunk().expect("W samples"));
-        for i in 0..W {
-            let add = |acc: S::Acc, t: usize| acc.mla(v[t][i].widen(), taps[t]);
-            let acc = add(add(add(add(start, 0), 1), 2), 3);
-            out[i] = add(add(add(add(acc, 4), 5), 6), 7).shift(0, shift);
+    let taps = middle::<T>(taps).map(i8::unsigned_abs);
+    let start = S::Acc::new(round);
+    let rows = src.chunks(stride);
+    if DOWN {
+        let mut rows = rows.map(|row| row.first_chunk().expect("W samples"));
+        let mut v: [&[S; W]; T] = std::array::from_fn(|_| rows.next().expect("T - 1 more rows"));
+        for out in out {
+            filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
+            if let Some(next) = rows.next() {
+                v.copy_within(1.., 0);
+                v[T - 1] = next;
+            }
+        }
+    } else {
+        for (out, row) in out.iter_mut().zip(rows) {
+            let v = std::array::from_fn(|t| row[t..].first_chunk().expect("T - 1 more samples"));
+            filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
         }
     }
 }
 
-/// The sums of `taps` and of `start`, shifted by `shift`.
-#[inline(always)]
-fn horizontal_by<S: Sample, const W: usize, const N: usize>(
-    src: &[S::Centered],
-    stride: usize,
-    taps: &[i8],
-    start: [S::Acc; N],
+/// [`filter()`] with the kernel for `taps`, of which the `long` in the middle are not all 0.
+fn filter_samples<S: Sample, const W: usize, const DOWN: bool>(
+    (src, stride): (&[S], usize),
+    (taps, long): (&[i8; 8], usize),
+    round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
-        let row = &row[..W + taps.len() - 1];
-        for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-            // Compilers do better with the rounding here than after the sums.
-            let mut acc = start;
-            for (v, &tap) in row[k * N..].windows(N).zip(taps) {
-                for i in 0..N {
-                    acc[i] = acc[i].mla(v[i].widen(), tap.into());
-                }
-            }
-            for i in 0..N {
-                out[i] = acc[i].shift(0, shift);
-            }
-        }
-    }
+    let kernel = match (long, taps[2] < 0, taps[1].min(taps[6]) < 0) {
+        (8, ..) => filter::<S, W, 8, SHARP, DOWN>,
+        (6, true, _) => filter::<S, W, 6, SHARP, DOWN>,
+        (6, _, true) => filter::<S, W, 6, SMOOTH, DOWN>,
+        (6, ..) => filter::<S, W, 6, POSITIVE, DOWN>,
+        (_, true, _) => filter::<S, W, 4, SHARP, DOWN>,
+        _ => filter::<S, W, 4, POSITIVE, DOWN>,
+    };
+    kernel(src, stride, taps, round, shift, out);
 }
 
-/// A filter along columns, `N` at a time: the sums of the half taps `taps` and of `round`, shifted by
-/// `shift`.
+/// A filter along columns of what one along rows made, `N` at a time: the sums of the half taps
+/// `taps` and of `round`, shifted by `shift`.
 #[inline(never)]
-fn vertical<S: Sample, A: Acc, const W: usize, const N: usize, const T: usize>(
+fn vertical<S: Sample, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: &[i8; T],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    // The shifts of 8-bit samples, after a horizontal filter and without.
-    match (shift, size_of::<A>()) {
-        (10, 4) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 10, out),
-        (6, _) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 6, out),
-        (2, 2) if size_of::<S>() == 1 => vertical_by::<A, W, N, T>(rows, taps, round, 2, out),
-        _ => vertical_by::<A, W, N, T>(rows, taps, round, shift, out),
+    // The shifts of 8-bit samples.
+    match shift {
+        10 if size_of::<S>() == 1 => vertical_by::<W, N, T>(rows, taps, round, 10, out),
+        6 if size_of::<S>() == 1 => vertical_by::<W, N, T>(rows, taps, round, 6, out),
+        _ => vertical_by::<W, N, T>(rows, taps, round, shift, out),
     }
 }
 
 #[inline(always)]
-fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
+fn vertical_by<const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: &[i8; T],
     round: i32,
@@ -737,8 +727,8 @@ fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
     for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
         let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-            // As in `horizontal_by()`.
-            let mut acc = [A::new(round); N];
+            // Compilers do better with the rounding here than after the sums.
+            let mut acc = [round; N];
             for t in 0..T {
                 let v: &[i16; N] = &rows[t].as_chunks().0[k];
                 for i in 0..N {
@@ -785,19 +775,18 @@ pub(crate) fn translate<S: Sample, K: Kind<S>>(
     scratch: &mut Scratch<S>,
 ) {
     match size.0 {
-        2 | 4 => translate_w::<S, K, 4, 4, 4>(src, at, size, filters, d, out, stride, scratch),
-        8 => translate_w::<S, K, 8, 8, 8>(src, at, size, filters, d, out, stride, scratch),
-        16 => translate_w::<S, K, 16, 16, 8>(src, at, size, filters, d, out, stride, scratch),
-        32 => translate_w::<S, K, 32, 16, 8>(src, at, size, filters, d, out, stride, scratch),
-        64 => translate_w::<S, K, 64, 16, 8>(src, at, size, filters, d, out, stride, scratch),
-        _ => translate_w::<S, K, 128, 16, 8>(src, at, size, filters, d, out, stride, scratch),
+        2 | 4 => translate_w::<S, K, 4, 4>(src, at, size, filters, d, out, stride, scratch),
+        8 => translate_w::<S, K, 8, 8>(src, at, size, filters, d, out, stride, scratch),
+        16 => translate_w::<S, K, 16, 8>(src, at, size, filters, d, out, stride, scratch),
+        32 => translate_w::<S, K, 32, 8>(src, at, size, filters, d, out, stride, scratch),
+        64 => translate_w::<S, K, 64, 8>(src, at, size, filters, d, out, stride, scratch),
+        _ => translate_w::<S, K, 128, 8>(src, at, size, filters, d, out, stride, scratch),
     }
 }
 
-/// [`translate()`] of a block `W` samples wide (2 in 4), filtered `N` at a time in 16 bits, and `E`
-/// in 32.
+/// [`translate()`] of a block `W` samples wide (2 in 4), whose second filter makes `N` at a time.
 #[allow(clippy::too_many_arguments)] // As `translate()`.
-fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: usize>(
+fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     src: &RefPlane<'_>,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
@@ -826,7 +815,6 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     let ((long_h, left), (long_v, above)) = (long(taps_h), long(taps_v));
     let Scratch {
         window,
-        centered,
         first,
         block,
     } = scratch;
@@ -834,32 +822,6 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     let shift1 = K::round1(d) - 1;
     // Half taps alone, in one direction, round as both would.
     let one_shift = d.round0 + shift1 - 7;
-    let filter_v = |rows: &[[i16; W]], shift: u32, wide: bool, out: &mut [[i16; W]]| {
-        let round = (1 << (shift - 1)) - (K::BIAS << shift);
-        match (long_v, wide) {
-            (8, true) => vertical::<S, i32, W, E, 8>(rows, middle(taps_v), round, shift, out),
-            (6, true) => vertical::<S, i32, W, E, 6>(rows, middle(taps_v), round, shift, out),
-            (_, true) => vertical::<S, i32, W, E, 4>(rows, middle(taps_v), round, shift, out),
-            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, middle(taps_v), round, shift, out),
-            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, middle(taps_v), round, shift, out),
-            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, middle(taps_v), round, shift, out),
-        }
-    };
-    let mut filter_h = |src: &[S], stride: usize, round: i32, shift: u32, out: &mut [[i16; W]]| {
-        let (src, to) = if let Some(src) = S::all_centered(src) {
-            (src, stride)
-        } else {
-            let to = W + 16;
-            let buf = at_least(centered, to * out.len());
-            center::<S, W, N>(src, stride, W + long_h - 1, buf, to);
-            (&*buf, to)
-        };
-        match long_h {
-            8 => horizontal_long::<S, W>(src, to, taps_h, round, shift, out),
-            6 => horizontal::<S, W, N, 6>(src, to, middle(taps_h), round, shift, out),
-            _ => horizontal::<S, W, N, 4>(src, to, middle(taps_h), round, shift, out),
-        }
-    };
     let (x_left, y_above) = (x - left, y - above);
     let (cols, rows) = (W + long_h - 1, h + long_v - 1);
     let (size, max) = ((w, h), d.max);
@@ -882,31 +844,44 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
                 let round = round - (K::BIAS << one_shift);
                 for rows in src.by_band(y, h) {
                     let y = y + rows.start as i32;
-                    let (src, stride) = src.window(x_left, y, cols, rows.len(), window);
-                    filter_h(src, stride, round, one_shift, &mut out[rows]);
+                    let src = src.window(x_left, y, cols, rows.len(), window);
+                    filter_samples::<S, W, false>(
+                        src,
+                        (taps_h, long_h),
+                        round,
+                        one_shift,
+                        &mut out[rows],
+                    );
                 }
             });
         }
         (false, true) => {
-            let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
-            for rows in src.by_band(y_above, rows) {
-                let y = y_above + rows.start as i32;
-                let (src, stride) = src.window(x, y, W, rows.len(), window);
-                widen(src, stride, 0, 0, &mut filtered[rows]);
-            }
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                filter_v(filtered, one_shift, false, out);
+                let round = (1 << (one_shift - 1)) - (K::BIAS << one_shift);
+                let src = src.window(x, y_above, W, rows, window);
+                filter_samples::<S, W, true>(src, (taps_v, long_v), round, one_shift, out);
             });
         }
         (true, true) => {
             let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
             for rows in src.by_band(y_above, rows) {
                 let y = y_above + rows.start as i32;
-                let (src, stride) = src.window(x_left, y, cols, rows.len(), window);
-                filter_h(src, stride, round0, d.round0 - 1, &mut filtered[rows]);
+                let src = src.window(x_left, y, cols, rows.len(), window);
+                filter_samples::<S, W, false>(
+                    src,
+                    (taps_h, long_h),
+                    round0,
+                    d.round0 - 1,
+                    &mut filtered[rows],
+                );
             }
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                filter_v(filtered, shift1, true, out);
+                let round = (1 << (shift1 - 1)) - (K::BIAS << shift1);
+                match long_v {
+                    8 => vertical::<S, W, N, 8>(filtered, taps_v, round, shift1, out),
+                    6 => vertical::<S, W, N, 6>(filtered, middle(taps_v), round, shift1, out),
+                    _ => vertical::<S, W, N, 4>(filtered, middle(taps_v), round, shift1, out),
+                }
             });
         }
     }
