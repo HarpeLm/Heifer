@@ -2436,8 +2436,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         self.b.cfl_alpha_v = best_cfl_v;
 
         // 4. Write skip / mode / size arrays into FrameState and reorder `txbs` into decoder order.
-        let ordered_txbs = Self::reorder_txbs(all_txbs);
-        let skip = ordered_txbs.iter().all(|t| t.eob == 0);
+        let skip = all_txbs.iter().all(|t| t.eob == 0);
         let skip_ctx = usize::from(avail_u && self.f.skips[self.f.mi(r - 1, c)])
             + usize::from(avail_l && self.f.skips[self.f.mi(r, c - 1)]);
         let skip_bits = sym_bits(&self.cdf.skip[skip_ctx], usize::from(skip));
@@ -2475,7 +2474,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             palette_ctx: palette_ctx.unwrap_or(0),
             tx_size: best_tx_size,
             tx_depth: best_tx_depth,
-            txbs: ordered_txbs,
+            txbs: all_txbs,
             skip,
             skip_mode: false,
             comp_idx: 1,
@@ -2484,33 +2483,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         self.finalize_block_state(&dec);
         (dec, intra_rd)
-    }
-
-    fn reorder_txbs(all_txbs: Vec<TxBlock>) -> Vec<TxBlock> {
-        let mut ordered_txbs = Vec::with_capacity(all_txbs.len());
-        let mut y_idx = 0usize;
-        let mut uv_idx = all_txbs
-            .iter()
-            .position(|t| t.plane > 0)
-            .unwrap_or(all_txbs.len());
-        let u_end = all_txbs
-            .iter()
-            .rposition(|t| t.plane == 1)
-            .map_or(uv_idx, |i| i + 1);
-        let mut v_idx = u_end;
-        while y_idx < uv_idx {
-            ordered_txbs.push(all_txbs[y_idx].clone());
-            y_idx += 1;
-        }
-        while uv_idx < u_end {
-            ordered_txbs.push(all_txbs[uv_idx].clone());
-            uv_idx += 1;
-        }
-        while v_idx < all_txbs.len() {
-            ordered_txbs.push(all_txbs[v_idx].clone());
-            v_idx += 1;
-        }
-        ordered_txbs
     }
 
     /// A palette to try for the current block, for U and V or for Y, with its bits.
@@ -2992,8 +2964,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     vis_ch,
                 );
             }
-            let ordered_txbs = Self::reorder_txbs(all_txbs);
-            let skip = ordered_txbs.iter().all(|t| t.eob == 0);
+            let skip = all_txbs.iter().all(|t| t.eob == 0);
             let skip_bits = sym_bits(&this.cdf.skip[skip_ctx], usize::from(skip));
             let total_bits = hdr_bits + coeff_bits + skip_bits;
             let rd = (sse_y + sse_uv) as f64 + this.lambda * total_bits;
@@ -3023,7 +2994,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 palette_ctx: 0,
                 tx_size: final_tx_size,
                 tx_depth: final_tx_depth,
-                txbs: ordered_txbs,
+                txbs: all_txbs,
                 skip,
                 skip_mode: false,
                 comp_idx,
@@ -3605,7 +3576,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 ) as f64;
             }
         }
-        let txbs = Self::reorder_txbs(txbs);
         let skip = txbs.iter().all(|t| t.eob == 0);
         let (avail_u, avail_l) = (self.b.avail_u, self.b.avail_l);
         let skip_ctx = usize::from(avail_u && self.f.skips[self.f.mi(r - 1, c)])
