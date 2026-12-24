@@ -414,14 +414,15 @@ impl<S: super::Sample> TileDecoder<'_, S> {
     /// `count_refs()` of each frame.
     fn count_refs(&self) -> [u8; 8] {
         let b = &self.b;
-        let mut counts = [0; 8];
+        // A byte per frame, added without going through memory.
+        let mut counts = 0u64;
         for (avail, refs) in [(b.avail_u, b.above_ref), (b.avail_l, b.left_ref)] {
             for r in refs {
                 // Those of no frame count for `INTRA_FRAME`, which no context looks at.
-                counts[r.max(0) as usize & 7] += u8::from(avail);
+                counts += u64::from(avail) << (8 * (r.max(0) & 7));
             }
         }
-        counts
+        counts.to_le_bytes()
     }
 
     /// `read_ref_frames()`.
