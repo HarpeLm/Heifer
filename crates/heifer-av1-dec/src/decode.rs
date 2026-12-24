@@ -563,7 +563,7 @@ fn begin<'h, S: Sample>(
     let mut f = Box::new(FrameState::<S>::with_area(
         seq,
         fh,
-        cdfs,
+        cdfs.into(),
         rows,
         cols,
         alloc_planes,
@@ -1235,8 +1235,8 @@ fn copy_rect<T: Copy>(
 struct FrameState<'h, S: Sample = u16> {
     seq: &'h SequenceHeader,
     fh: &'h FrameHeader,
-    /// The CDFs every tile starts from, then those kept at the end of the frame.
-    cdfs: Box<Cdfs>,
+    /// The CDFs every tile starts from.
+    cdfs: Arc<Cdfs>,
     sub_x: usize,
     sub_y: usize,
     num_planes: usize,
@@ -1389,7 +1389,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn with_area(
         seq: &'h SequenceHeader,
         fh: &'h FrameHeader,
-        cdfs: Box<Cdfs>,
+        cdfs: Arc<Cdfs>,
         area_rows: std::ops::Range<usize>,
         area_cols: std::ops::Range<usize>,
         alloc_planes: bool,
@@ -1475,7 +1475,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     fn for_row_merge(
         seq: &'h SequenceHeader,
         fh: &'h FrameHeader,
-        cdfs: Box<Cdfs>,
+        cdfs: Arc<Cdfs>,
         area_rows: std::ops::Range<usize>,
         area_cols: std::ops::Range<usize>,
         filter_only: bool,
@@ -1777,7 +1777,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             _ => Arc::new(self.segment_ids.clone()),
         };
         let _ = out.symbols.set(Symbols {
-            cdfs: cdfs.unwrap_or_else(|| self.cdfs.clone()),
+            cdfs: cdfs.unwrap_or_else(|| Box::new(Cdfs::clone(&self.cdfs))),
             segment_ids,
         });
     }
@@ -2059,7 +2059,8 @@ struct TileDecoder<'h, S: Sample = u16> {
     above_seg_pred: Vec<u8>,
     left_seg_pred: Vec<u8>,
     /// `PaletteSizes` and `PaletteColors` for Y and U, of the blocks above and on the left: empty
-    /// where no block can have a palette.
+    /// where no block can have a palette. From the first column of the tile, and by row of the
+    /// superblock, 128 samples high at most: tiles may be many, and much smaller than the frame.
     above_palettes: [Vec<Palette>; 2],
     left_palettes: [Vec<Palette>; 2],
     /// Reusable buffers of intra block copy.
@@ -2272,6 +2273,17 @@ fn inverse_recenter(r: i32, v: i32) -> i32 {
     }
 }
 
+/// Masks of the first bytes of 16, by their number.
+static FIRST_BYTES: [u128; 17] = {
+    let mut masks = [0; 17];
+    let mut n = 1;
+    while n < 17 {
+        masks[n] = u128::MAX >> (128 - 8 * n);
+        n += 1;
+    }
+    masks
+};
+
 impl<'h, S: Sample> TileDecoder<'h, S> {
     /// The decoder of `tile`, which paints with `paint`: one whose buffers are back to zero.
     fn new(f: Box<FrameState<'h, S>>, tile: &Tile<'h>, paint: Painter<S>) -> Result<Self, Error> {
@@ -2280,13 +2292,14 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let q = f.fh.quantization.base_q_idx;
         let above = f.mi_cols.next_multiple_of(32) + 32;
         let left = f.mi_rows.next_multiple_of(32) + 32;
+        let width = (info.mi_col_starts[col + 1] - info.mi_col_starts[col]) as usize;
         let palettes = |len| {
             let len = len * usize::from(f.fh.allow_screen_content_tools);
             std::array::from_fn(|_| vec![(0, [0; 8]); len])
         };
         Ok(Self {
             sd: SymbolDecoder::new(tile.data, f.fh.disable_cdf_update)?,
-            cdf: f.cdfs.clone(),
+            cdf: Box::new(Cdfs::clone(&f.cdfs)),
             row_start: info.mi_row_starts[row] as usize,
             row_end: info.mi_row_starts[row + 1] as usize,
             col_start: info.mi_col_starts[col] as usize,
@@ -2310,8 +2323,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             color_maps: [vec![0; 64 * 64], vec![0; 64 * 64]],
             above_seg_pred: vec![0; above],
             left_seg_pred: vec![0; left],
-            above_palettes: palettes(above),
-            left_palettes: palettes(left),
+            above_palettes: palettes(width.next_multiple_of(32) + 32),
+            left_palettes: palettes(32),
             inter_tmp: Vec::new(),
             inter_pred: Vec::new(),
             f,
@@ -2839,8 +2852,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 (0, b.palette_size_y, b.palette_y),
                 (1, b.palette_size_uv, b.palette_u),
             ] {
-                let above = &mut self.above_palettes[plane][c..c + bw4];
-                let left = &mut self.left_palettes[plane][r..r + bh4];
+                let above = &mut self.above_palettes[plane][c - self.col_start..][..bw4];
+                let left = &mut self.left_palettes[plane][r & 31..][..bh4];
                 if n > 0 {
                     above.fill((n as u8, colors));
                     left.fill((n as u8, colors));
@@ -2973,8 +2986,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let bd = self.f.bit_depth;
         let (row, col) = (self.b.row, self.b.col);
         if self.b.y_mode == DC_PRED {
-            let ctx = usize::from(self.b.avail_u && self.above_palettes[0][col].0 > 0)
-                + usize::from(self.b.avail_l && self.left_palettes[0][row].0 > 0);
+            let ctx =
+                usize::from(self.b.avail_u && self.above_palettes[0][col - self.col_start].0 > 0)
+                    + usize::from(self.b.avail_l && self.left_palettes[0][row & 31].0 > 0);
             if self.sym(|c| &mut c.palette_y_mode[bsize_ctx][ctx])? == 1 {
                 let n = self.sym(|c| &mut c.palette_y_size[bsize_ctx])? + 2;
                 self.b.palette_size_y = n;
@@ -3064,11 +3078,11 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let (row, col) = (self.b.row, self.b.col);
         let none = (0, [0; 8]);
         let above = match (row * 4) % 64 != 0 && self.b.avail_u {
-            true => &self.above_palettes[plane][col],
+            true => &self.above_palettes[plane][col - self.col_start],
             false => &none,
         };
         let left = match self.b.avail_l {
-            true => &self.left_palettes[plane][row],
+            true => &self.left_palettes[plane][row & 31],
             false => &none,
         };
         let mut above = &above.1[..usize::from(above.0)];
@@ -4241,7 +4255,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         // on so few bytes cost branches that no predictor knows.
         let read = |contexts: &[u8], at: usize, n: usize| {
             let bytes = contexts[at..].first_chunk().expect("16 contexts");
-            u128::from_le_bytes(*bytes) & (u128::MAX >> ((128 - 8 * n) & 127))
+            u128::from_le_bytes(*bytes) & FIRST_BYTES[n]
         };
         [
             read(
