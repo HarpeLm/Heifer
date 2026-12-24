@@ -1177,8 +1177,9 @@ impl<S: Sample> FrameState<'_, S> {
     }
 
     /// The loop restoration process of a stripe, run on regions that share a restoration unit
-    /// rather than on 4×4 blocks, which gives the same output. The first of `rows` are the rows of the
-    /// stripe that come before those of the second. `edge` gives deblocked rows: 0 and 1 are those before it, 6 and 7 those after.
+    /// rather than on 4×4 blocks, which gives the same output. The first of `rows` are the rows of
+    /// the stripe that come before those of the second. `edge` gives deblocked rows: 0 and 1 are
+    /// those before it, 6 and 7 those after.
     fn restore_stripe<'e>(
         &self,
         units: &[Vec<LrUnit>; 3],
