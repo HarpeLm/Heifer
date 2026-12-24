@@ -103,10 +103,15 @@ jobs:
               echo "== ${b#bench-}"
               ./$b time $speed 3 *.ppm
             done; done; done
+            for round in 1 2 3; do for speed in fastest slow; do for b in bench-*; do
+              echo "== ${b#bench-}"
+              ./$b time $speed 1 *.ppm
+            done; done; done
           } 2>&1 | tee result.txt
-          for b in bench-*; do for speed in fast medium; do
+          for b in bench-*; do for speed in fast medium slow; do
             echo "== ${b#bench-} $speed"
-            sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed 6 *.ppm > /dev/null
+            count=6; [ $speed != slow ] || count=1
+            sudo perf record -q -e cpu-clock -F 1999 -o p.data ./$b time $speed $count *.ppm > /dev/null
             sudo perf report -i p.data --no-children --stdio -g none --percent-limit 0.3 -F sample,overhead,symbol 2> /dev/null | grep -v '^#'
           done; done > perf.txt
       - uses: actions/upload-artifact@v4
