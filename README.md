@@ -46,14 +46,14 @@ anywhere Rust builds, with nothing to install.
   depth maps, HDR gain maps, conversion to sRGB.
 - **Encoder.** HEIC photos and `.heics` sequences with P and B frames, in 4:2:0, 4:2:2, 4:4:4 or
   lossless, 8 or 10 bits.
-- **Smaller and faster HEIC files** (next release). On [66 test pictures](docs/BENCHMARKS.md#heic-encoding-in-the-next-release)
+- **Smaller and faster HEIC files** (1.10). On [66 test pictures](docs/BENCHMARKS.md#heic-encoding-in-1100)
   at equal SSIM, `Slow` files are 6.5% smaller than those of x265 `slow` (0.4% on photos). The new `EncodeSpeed::Fastest` is
   twice as fast as `heic-rs` 0.2.0, with files 21% smaller.
 - **AVIF.** AV1 decoding with intra and inter frames, layered images, film grain, every bit depth
   and chroma format. AVIF and `.avis` encoding with the `avif-encoder` feature.
-- **WebP** (next release). Lossy, lossless, alpha and animation, decoded and encoded by heifer's own
+- **WebP** (since 1.10). Lossy, lossless, alpha and animation, decoded and encoded by heifer's own
   codecs, with the `webp` and `webp-encoder` features. Decoded pixels are those of libwebp.
-- **TIFF** (next release). Classic and BigTIFF, every page and sample type, on up to 16 bits, decoded and
+- **TIFF** (since 1.10). Classic and BigTIFF, every page and sample type, on up to 16 bits, decoded and
   encoded by heifer's own codec, with the `tiff` and `tiff-encoder` features.
 - **Portable.** Optional `image` crate integration, and a WebAssembly build: reading HEIC takes about
   280 KB, compressed.
@@ -103,7 +103,7 @@ let options = heifer::EncodeOptions::new().with_quality(80);
 let heic = heifer::encode_rgba8(width, height, &rgba, &options)?;
 ```
 
-`with_speed` trades time for size: `Fastest` (next release), `Fast`, `Medium` (the default), `Thorough` or `Slow`.
+`with_speed` trades time for size: `Fastest`, `Fast`, `Medium` (the default), `Thorough` or `Slow`.
 
 Read without decoding pixels:
 
@@ -211,7 +211,7 @@ truncated files return errors, never panics.
 
 ## Performance
 
-Decode time of the code on `main` (next release) on a 10-core Apple M5, against ffmpeg on the same file.
+Decode time of heifer 1.10.0 on a 10-core Apple M5, against ffmpeg on the same file.
 
 | Image | heifer | 1 thread | ffmpeg |
 |---|---|---|---|
@@ -223,7 +223,7 @@ Decode time of the code on `main` (next release) on a 10-core Apple M5, against 
 Full comparisons with libheif, heic-rs, heic, still265, x265 and Apple are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| | `heifer` (next release) | `libheif-rs` (C/C++) | `heic-rs` (`0.2.0`) | `heic` (`0.2.1`) |
+| | `heifer` (`1.10.0`) | `libheif-rs` (C/C++) | `heic-rs` (`0.2.0`) | `heic` (`0.2.1`) |
 |---|---|---|---|---|
 | Safety & toolchain | 100 % safe Rust, WASM | C/C++ FFI, no WASM | Pure Rust | Pure Rust |
 | License | MIT OR Apache-2.0 | LGPL-3.0 / GPL-2.0+ | MIT OR Apache-2.0 | AGPL-3.0 |
