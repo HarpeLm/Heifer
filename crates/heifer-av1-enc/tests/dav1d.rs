@@ -47,6 +47,13 @@ fn drawing(w: usize, h: usize, seed: u32) -> Vec<u16> {
         .collect()
 }
 
+/// A drawing where the same 40 rows come back, each time 3 samples further to the right.
+fn repeated(w: usize, h: usize, seed: u32) -> Vec<u16> {
+    let rows = drawing(w, 40, seed);
+    let from = |x: usize, y: usize| y % 40 * w + (x + w - y / 40 * 3 % w) % w;
+    (0..w * h).map(|i| rows[from(i % w, i / w)]).collect()
+}
+
 fn dav1d(bin: &Path, image: &EncodedImage, dir: &Path) -> Vec<u8> {
     let (input, output) = (dir.join("picture.obu"), dir.join("picture.yuv"));
     // A temporal delimiter, then the picture.
@@ -74,6 +81,11 @@ fn dav1d_decodes_drawings() {
     check_pictures("drawing", drawing);
 }
 
+#[test]
+fn dav1d_decodes_block_copies() {
+    check_pictures("repeated", repeated);
+}
+
 fn check_pictures(name: &str, picture_of: fn(usize, usize, u32) -> Vec<u16>) {
     let Some(bin) = std::env::var_os("HEIFER_DAV1D") else {
         eprintln!("HEIFER_DAV1D not set, skipping");
@@ -90,6 +102,7 @@ fn check_pictures(name: &str, picture_of: fn(usize, usize, u32) -> Vec<u16>) {
         (1, 1),
         (17, 300),
         (4160, 16),
+        (100, 200),
     ];
     for (i, (w, h)) in cases.into_iter().enumerate() {
         for q in [0u8, 1, 60, 200] {
