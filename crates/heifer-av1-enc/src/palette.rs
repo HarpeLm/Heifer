@@ -1,0 +1,504 @@
+//! Palette blocks (AV1 §5.11.46 to §5.11.50): blocks drawn with 2 to 8 colors of their own and one
+//! index per sample, for the flat areas and the text of screenshots.
+
+use heifer_av1_dec::cdf_tables::Cdfs;
+use heifer_av1_dec::predict::{Plane, Sample};
+use heifer_av1_dec::symbol::adapt;
+
+use crate::symbol::SymbolEncoder;
+use crate::tile::sym_bits;
+
+/// `PALETTE_COLORS`.
+const MAX_COLORS: usize = 8;
+/// Blocks with more colors than this are pictures, not drawings.
+const MAX_DISTINCT: usize = 64;
+
+/// The colors of a block and the index of each of its samples.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Palette {
+    /// Number of colors, 2 to 8.
+    pub(crate) n: usize,
+    /// Increasing Y values, or U values with the V value of each color.
+    pub(crate) colors: [[u16; MAX_COLORS]; 2],
+    chroma: bool,
+    /// `w * h` indices, row by row.
+    map: Vec<u8>,
+    w: usize,
+    h: usize,
+    /// The coded part of the block, inside the picture.
+    coded: (usize, usize),
+}
+
+/// The CDFs of the indices of a palette of `$n` colors, as `$c`.
+macro_rules! index_cdfs {
+    ($c:ident, [$($r:tt)*] $cdf:ident, $chroma:expr, $n:expr, $e:expr) => {
+        match ($chroma, $n) {
+            (false, 2) => { let $c = $($r)* $cdf.palette_size_2_y_color; $e }
+            (false, 3) => { let $c = $($r)* $cdf.palette_size_3_y_color; $e }
+            (false, 4) => { let $c = $($r)* $cdf.palette_size_4_y_color; $e }
+            (false, 5) => { let $c = $($r)* $cdf.palette_size_5_y_color; $e }
+            (false, 6) => { let $c = $($r)* $cdf.palette_size_6_y_color; $e }
+            (false, 7) => { let $c = $($r)* $cdf.palette_size_7_y_color; $e }
+            (false, _) => { let $c = $($r)* $cdf.palette_size_8_y_color; $e }
+            (true, 2) => { let $c = $($r)* $cdf.palette_size_2_uv_color; $e }
+            (true, 3) => { let $c = $($r)* $cdf.palette_size_3_uv_color; $e }
+            (true, 4) => { let $c = $($r)* $cdf.palette_size_4_uv_color; $e }
+            (true, 5) => { let $c = $($r)* $cdf.palette_size_5_uv_color; $e }
+            (true, 6) => { let $c = $($r)* $cdf.palette_size_6_uv_color; $e }
+            (true, 7) => { let $c = $($r)* $cdf.palette_size_7_uv_color; $e }
+            (true, _) => { let $c = $($r)* $cdf.palette_size_8_uv_color; $e }
+        }
+    };
+}
+
+/// `get_palette_color_context()`: the context of an index, and its rank when the neighbours come
+/// first.
+fn context(index: u8, left: u8, top: u8, corner: u8) -> (usize, usize) {
+    let (ctx, first, len) = if left == top {
+        if corner == top {
+            (4, [top; 3], 1)
+        } else {
+            (3, [top, corner, corner], 2)
+        }
+    } else if corner == top {
+        (2, [top, left, left], 2)
+    } else if corner == left {
+        (2, [left, top, top], 2)
+    } else {
+        (1, [left.min(top), left.max(top), corner], 3)
+    };
+    let first = &first[..len];
+    let rank = first
+        .iter()
+        .position(|&i| i == index)
+        .unwrap_or_else(|| len + usize::from(index) - first.iter().filter(|&&i| i < index).count());
+    (ctx, rank)
+}
+
+impl Palette {
+    /// Calls `f` with the context and the symbol of each index after the first, in coding order.
+    fn for_each_index(&self, mut f: impl FnMut(usize, usize)) {
+        let (w, h) = self.coded;
+        for i in 1..w + h - 1 {
+            for x in (i.saturating_sub(h - 1)..=i.min(w - 1)).rev() {
+                let at = (i - x) * self.w + x;
+                let index = self.map[at];
+                let (ctx, rank) = if x == i {
+                    let left = self.map[at - 1];
+                    (0, context(index, left, left, left).1)
+                } else if x == 0 {
+                    let top = self.map[at - self.w];
+                    (0, context(index, top, top, top).1)
+                } else {
+                    let (left, top) = (self.map[at - 1], self.map[at - self.w]);
+                    context(index, left, top, self.map[at - self.w - 1])
+                };
+                f(ctx, rank);
+            }
+        }
+    }
+
+    /// Calls `lit` with the length and the value of each literal of the colors.
+    fn for_each_color_literal(&self, cache: &[u16], bd: u32, mut lit: impl FnMut(u32, u32)) {
+        let colors = &self.colors[0][..self.n];
+        let mut rest = colors.to_vec();
+        for color in cache {
+            if rest.is_empty() {
+                break;
+            }
+            let at = rest.iter().position(|c| c == color);
+            lit(1, u32::from(at.is_some()));
+            if let Some(at) = at {
+                rest.remove(at);
+            }
+        }
+        if let Some(&first) = rest.first() {
+            lit(bd, u32::from(first));
+        }
+        // Two Y values always differ.
+        let offset = u32::from(!self.chroma);
+        let bit_len = |v: u32| 32 - v.leading_zeros();
+        if let Some(delta) = rest.windows(2).map(|c| u32::from(c[1] - c[0])).max() {
+            let mut bits = bit_len(delta - offset).max(bd - 3);
+            lit(2, bits + 3 - bd);
+            for c in rest.windows(2) {
+                lit(bits, u32::from(c[1] - c[0]) - offset);
+                let range = (1 << bd) - u32::from(c[1]) - offset;
+                bits = bits.min(bit_len(range.saturating_sub(1)));
+            }
+        }
+        if !self.chroma {
+            return;
+        }
+        let v = &self.colors[1][..self.n];
+        let half = 1i32 << (bd - 1);
+        let deltas = v.windows(2).map(|c| {
+            // Modulo `1 << bd`, the closest to zero.
+            (i32::from(c[1]) - i32::from(c[0]) + half).rem_euclid(2 * half) - half
+        });
+        let largest = deltas.clone().map(i32::unsigned_abs).max().unwrap_or(0);
+        let bits = bit_len(largest).max(bd - 4);
+        let signs = deltas.clone().filter(|&d| d != 0).count() as u32;
+        let steps = self.n as u32 - 1;
+        if bits < bd && 2 + steps * bits + signs < steps * bd {
+            lit(1, 1);
+            lit(2, bits + 4 - bd);
+            lit(bd, u32::from(v[0]));
+            for d in deltas {
+                lit(bits, d.unsigned_abs());
+                if d != 0 {
+                    lit(1, u32::from(d < 0));
+                }
+            }
+        } else {
+            lit(1, 0);
+            for &v in v {
+                lit(bd, u32::from(v));
+            }
+        }
+    }
+
+    /// Writes the number of colors and the colors.
+    pub(crate) fn write_colors(
+        &self,
+        enc: &mut SymbolEncoder,
+        cdf: &mut Cdfs,
+        size_ctx: usize,
+        cache: &[u16],
+        bd: u32,
+    ) {
+        let sizes = if self.chroma {
+            &mut cdf.palette_uv_size[size_ctx]
+        } else {
+            &mut cdf.palette_y_size[size_ctx]
+        };
+        enc.symbol(sizes, self.n - 2);
+        self.for_each_color_literal(cache, bd, |n, v| enc.literal(n, v));
+    }
+
+    /// `palette_tokens()` of one map.
+    pub(crate) fn write_indices(&self, enc: &mut SymbolEncoder, cdf: &mut Cdfs) {
+        enc.ns(self.n as u32, u32::from(self.map[0]));
+        index_cdfs!(c, [&mut] cdf, self.chroma, self.n, {
+            self.for_each_index(|ctx, rank| enc.symbol(&mut c[ctx], rank));
+        });
+    }
+
+    /// Adapts `cdf` as writing the palette would.
+    pub(crate) fn adapt(&self, cdf: &mut Cdfs, size_ctx: usize) {
+        let sizes = if self.chroma {
+            &mut cdf.palette_uv_size[size_ctx]
+        } else {
+            &mut cdf.palette_y_size[size_ctx]
+        };
+        adapt(sizes, self.n - 2);
+        index_cdfs!(c, [&mut] cdf, self.chroma, self.n, {
+            self.for_each_index(|ctx, rank| adapt(&mut c[ctx], rank));
+        });
+    }
+
+    /// The cost of the colors and the indices, in bits.
+    pub(crate) fn bits(&self, cdf: &Cdfs, size_ctx: usize, cache: &[u16], bd: u32) -> f64 {
+        let sizes = if self.chroma {
+            &cdf.palette_uv_size[size_ctx]
+        } else {
+            &cdf.palette_y_size[size_ctx]
+        };
+        let mut literals = self.n.ilog2();
+        self.for_each_color_literal(cache, bd, |n, _| literals += n);
+        let mut counts = [[0u32; MAX_COLORS]; 5];
+        self.for_each_index(|ctx, rank| counts[ctx][rank] += 1);
+        let indices: f64 = index_cdfs!(c, [&] cdf, self.chroma, self.n, {
+            (0..5 * self.n)
+                .map(|i| (i / self.n, i % self.n))
+                .filter(|&(ctx, rank)| counts[ctx][rank] > 0)
+                .map(|(ctx, rank)| f64::from(counts[ctx][rank]) * sym_bits(&c[ctx], rank))
+                .sum()
+        });
+        sym_bits(sizes, self.n - 2) + f64::from(literals) + indices
+    }
+
+    /// The palette prediction process, for the `w` by `h` samples at `(x, y)` of the block, which
+    /// starts at `(x0, y0)` of `out`. `second` for the V plane.
+    pub(crate) fn predict<S: Sample>(
+        &self,
+        out: &mut Plane<S>,
+        second: bool,
+        (x0, y0): (usize, usize),
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+    ) {
+        let colors = self.colors[usize::from(second)].map(S::from_u16);
+        for row in y..y + h {
+            let to = out.idx(x0 + x, y0 + row);
+            let from = &self.map[row * self.w + x..][..w];
+            for (o, &i) in out.data[to..][..w].iter_mut().zip(from) {
+                *o = colors[usize::from(i)];
+            }
+        }
+    }
+}
+
+/// `PaletteSizes` and `PaletteColors` of the blocks above and on the left, for Y and U, by column
+/// and row of the tile. Empty when the frame has no palette.
+#[derive(Default)]
+pub(crate) struct Neighbours {
+    pub(crate) above: [Vec<(u8, [u16; MAX_COLORS])>; 2],
+    pub(crate) left: [Vec<(u8, [u16; MAX_COLORS])>; 2],
+}
+
+impl Neighbours {
+    pub(crate) fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            above: std::array::from_fn(|_| vec![(0, [0; MAX_COLORS]); cols]),
+            left: std::array::from_fn(|_| vec![(0, [0; MAX_COLORS]); rows]),
+        }
+    }
+
+    /// The context of `has_palette_y`.
+    pub(crate) fn ctx(&self, row: usize, col: usize, avail_u: bool, avail_l: bool) -> usize {
+        usize::from(avail_u && self.above[0][col].0 > 0)
+            + usize::from(avail_l && self.left[0][row].0 > 0)
+    }
+
+    /// `get_palette_cache()`: the colors above and on the left, increasing, without duplicates.
+    pub(crate) fn cache(
+        &self,
+        plane: usize,
+        row: usize,
+        col: usize,
+        avail_u: bool,
+        avail_l: bool,
+    ) -> Vec<u16> {
+        let mut cache = Vec::with_capacity(2 * MAX_COLORS);
+        // Not from the superblock above.
+        if avail_u && row % 16 != 0 {
+            let (n, colors) = &self.above[plane][col];
+            cache.extend_from_slice(&colors[..usize::from(*n)]);
+        }
+        if avail_l {
+            let (n, colors) = &self.left[plane][row];
+            cache.extend_from_slice(&colors[..usize::from(*n)]);
+        }
+        cache.sort_unstable();
+        cache.dedup();
+        cache
+    }
+
+    /// Records the palettes of a block, or that it has none.
+    pub(crate) fn fill(
+        &mut self,
+        (row, col): (usize, usize),
+        (bw4, bh4): (usize, usize),
+        palettes: [Option<&Palette>; 2],
+    ) {
+        for (plane, palette) in palettes.into_iter().enumerate() {
+            let entry = palette.map_or((0, [0; MAX_COLORS]), |p| (p.n as u8, p.colors[0]));
+            self.above[plane][col..col + bw4].fill(entry);
+            self.left[plane][row..row + bh4].fill(entry);
+        }
+    }
+}
+
+/// The distinct colors of a block.
+pub(crate) struct Colors {
+    /// Each color and its number of samples, in order of appearance.
+    points: Vec<([u16; 2], u32)>,
+    /// The point of each coded sample.
+    samples: Vec<u8>,
+    chroma: bool,
+    size: (usize, usize),
+    coded: (usize, usize),
+}
+
+impl Colors {
+    /// The colors of the `size` block at `(x, y)` of `planes` (Y, or U and V), whose `coded` part
+    /// is in the picture. `None` with one color or too many.
+    pub(crate) fn new<S: Sample>(
+        planes: &[Plane<S>],
+        (x, y): (usize, usize),
+        size: (usize, usize),
+        coded: (usize, usize),
+    ) -> Option<Self> {
+        let chroma = planes.len() == 2;
+        let mut points: Vec<([u16; 2], u32)> = Vec::with_capacity(MAX_DISTINCT);
+        let mut samples = Vec::with_capacity(coded.0 * coded.1);
+        let mut last = 0;
+        for row in y..y + coded.1 {
+            let first = &planes[0].data[planes[0].idx(x, row)..][..coded.0];
+            let second = planes.last()?;
+            let second = &second.data[second.idx(x, row)..][..coded.0];
+            for (a, b) in first.iter().zip(second) {
+                let color = [a.to_u16(), if chroma { b.to_u16() } else { 0 }];
+                if points.get(last).is_none_or(|p| p.0 != color) {
+                    last = match points.iter().position(|p| p.0 == color) {
+                        Some(i) => i,
+                        None if points.len() == MAX_DISTINCT => return None,
+                        None => {
+                            points.push((color, 0));
+                            points.len() - 1
+                        }
+                    };
+                }
+                points[last].1 += 1;
+                samples.push(last as u8);
+            }
+        }
+        (points.len() > 1).then_some(Self {
+            points,
+            samples,
+            chroma,
+            size,
+            coded,
+        })
+    }
+
+    /// The best palette by `lambda * bits` plus the squared error, with its bits. `None` when 8
+    /// colors cover less than half of the block.
+    pub(crate) fn best_palette(
+        &self,
+        lambda: f64,
+        bits: impl Fn(&Palette) -> f64,
+    ) -> Option<(Palette, f64)> {
+        let mut by_count = self.points.clone();
+        by_count.sort_by_key(|p| std::cmp::Reverse(p.1));
+        let main: u32 = by_count.iter().take(MAX_COLORS).map(|p| p.1).sum();
+        if (main as usize) < self.samples.len() / 2 {
+            return None;
+        }
+        let mut best_cost = f64::INFINITY;
+        let mut best = None;
+        for n in 2..=self.points.len().min(MAX_COLORS) {
+            let common: Vec<[u16; 2]> = by_count[..n].iter().map(|p| p.0).collect();
+            let settled = self.settle(common.clone());
+            let other = (settled != common).then_some(settled);
+            for centers in std::iter::once(common).chain(other) {
+                let Some((centers, index, sse)) = self.assign(centers) else {
+                    continue;
+                };
+                if sse as f64 >= best_cost {
+                    continue;
+                }
+                let palette = self.palette(&centers, &index);
+                let bits = bits(&palette);
+                let cost = sse as f64 + lambda * bits;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best = Some((palette, bits));
+                }
+            }
+        }
+        best
+    }
+
+    fn nearest(color: [u16; 2], centers: &[[u16; 2]]) -> (usize, u32) {
+        let distance = |c: &[u16; 2]| {
+            let d = [0, 1].map(|i| u32::from(color[i].abs_diff(c[i])));
+            d[0] * d[0] + d[1] * d[1]
+        };
+        let nearest = centers.iter().map(distance).enumerate();
+        nearest.min_by_key(|&(_, d)| d).unwrap_or((0, 0))
+    }
+
+    /// Moves `centers` to the mean of the samples closest to them (k-means).
+    fn settle(&self, mut centers: Vec<[u16; 2]>) -> Vec<[u16; 2]> {
+        for _ in 0..8 {
+            let mut sums = [[0u64; 3]; MAX_COLORS];
+            for &(color, count) in &self.points {
+                let sum = &mut sums[Self::nearest(color, &centers).0];
+                sum[0] += u64::from(color[0]) * u64::from(count);
+                sum[1] += u64::from(color[1]) * u64::from(count);
+                sum[2] += u64::from(count);
+            }
+            let mut moved = false;
+            for (center, [a, b, n]) in centers.iter_mut().zip(sums) {
+                if n > 0 {
+                    let mean = [((a + n / 2) / n) as u16, ((b + n / 2) / n) as u16];
+                    moved |= mean != *center;
+                    *center = mean;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        centers
+    }
+
+    /// Sorts `centers`, then gives the closest to each point and the squared error. `None` when
+    /// fewer than 2 differ.
+    fn assign(
+        &self,
+        mut centers: Vec<[u16; 2]>,
+    ) -> Option<(Vec<[u16; 2]>, [u8; MAX_DISTINCT], u64)> {
+        centers.sort_unstable();
+        centers.dedup();
+        if centers.len() < 2 {
+            return None;
+        }
+        let mut index = [0u8; MAX_DISTINCT];
+        let mut sse = 0;
+        for (index, &(color, count)) in index.iter_mut().zip(&self.points) {
+            let (i, d) = Self::nearest(color, &centers);
+            *index = i as u8;
+            sse += u64::from(d) * u64::from(count);
+        }
+        Some((centers, index, sse))
+    }
+
+    /// The palette of `centers`, where `index` gives the color of each point.
+    fn palette(&self, centers: &[[u16; 2]], index: &[u8; MAX_DISTINCT]) -> Palette {
+        let mut colors = [[0; MAX_COLORS]; 2];
+        for (i, c) in centers.iter().enumerate() {
+            (colors[0][i], colors[1][i]) = (c[0], c[1]);
+        }
+        let (w, h) = self.size;
+        let mut map = Vec::with_capacity(w * h);
+        for row in self.samples.chunks_exact(self.coded.0) {
+            map.extend(row.iter().map(|&s| index[usize::from(s)]));
+            // Outside the picture, the last column and row repeat.
+            let last = map[map.len() - 1];
+            map.resize(map.len().next_multiple_of(w), last);
+        }
+        let last_row = (self.coded.1 - 1) * w;
+        for _ in self.coded.1..h {
+            map.extend_from_within(last_row..last_row + w);
+        }
+        Palette {
+            n: centers.len(),
+            colors,
+            chroma: self.chroma,
+            map,
+            w,
+            h,
+            coded: self.coded,
+        }
+    }
+}
+
+/// Whether `luma` has the sharp drawing of a screenshot, an icon or a diagram: some of its 16 by 16
+/// blocks have 2 to 8 colors that are not all close.
+pub(crate) fn is_screen_content<S: Sample>(
+    luma: &Plane<S>,
+    (w, h): (usize, usize),
+    bit_depth: u32,
+) -> bool {
+    let (cols, rows) = (w / 16, h / 16);
+    let drawn = (0..cols * rows)
+        .filter(|i| {
+            let at = (i % cols * 16, i / cols * 16);
+            let colors = Colors::new(std::slice::from_ref(luma), at, (16, 16), (16, 16));
+            colors.is_some_and(|c| {
+                let values = c.points.iter().map(|p| p.0[0]);
+                let range = values
+                    .clone()
+                    .max()
+                    .zip(values.min())
+                    .map_or(0, |(a, b)| a - b);
+                c.points.len() <= MAX_COLORS && range >= 16 << (bit_depth - 8)
+            })
+        })
+        .count();
+    // 0 to 0.1 % of the blocks of photos, over 0.25 % of those of pictures that palettes shrink.
+    drawn * 400 > cols * rows
+}
