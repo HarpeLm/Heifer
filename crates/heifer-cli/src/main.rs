@@ -532,7 +532,7 @@ fn output_path(input: &Path, args: &Args) -> Result<PathBuf, String> {
         return Ok(out.clone());
     }
     let to = args.to.as_deref().ok_or("no output format")?;
-    let stem = input.file_stem().ok_or("not a file name")?;
+    let name = input.file_name().ok_or("not a file name")?;
     let dir = match &args.out_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -540,7 +540,7 @@ fn output_path(input: &Path, args: &Args) -> Result<PathBuf, String> {
         }
         None => input.parent().map(Path::to_path_buf).unwrap_or_default(),
     };
-    Ok(dir.join(stem).with_extension(to))
+    Ok(dir.join(name).with_extension(to))
 }
 
 fn is_heics(path: &Path) -> bool {
@@ -2279,6 +2279,11 @@ mod tests {
         assert_eq!(
             output_path(&a.inputs[0], &a).ok(),
             Some(PathBuf::from("dir/a.png"))
+        );
+        // Only the extension is replaced, not every part after a dot.
+        assert_eq!(
+            output_path(Path::new("photo.edit.heic"), &a).ok(),
+            Some(PathBuf::from("photo.edit.png"))
         );
     }
 
