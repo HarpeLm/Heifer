@@ -156,6 +156,10 @@ name = "heifer-core"
 version = "1.0.0"
 
 [[package]]
+name = "heifer-deflate"
+version = "1.0.0"
+
+[[package]]
 name = "heifer-hevc-dec"
 version = "1.10.0"
 dependencies = [
@@ -174,10 +178,19 @@ name = "heifer-isobmff"
 version = "1.10.0"
 
 [[package]]
+name = "heifer-png"
+version = "1.0.0"
+dependencies = [
+ "heifer-core",
+ "heifer-deflate",
+]
+
+[[package]]
 name = "heifer-tiff"
 version = "1.0.0"
 dependencies = [
  "heifer-core",
+ "heifer-deflate",
  "heifer-webp-dec",
 ]
 
