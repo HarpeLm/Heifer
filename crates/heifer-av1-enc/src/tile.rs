@@ -657,13 +657,14 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     resid_buf: Box<[i32; 4096]>,
     coeff_buf: Box<[i32; 1024]>,
     dequant_buf: Box<[i32; 1024]>,
+    /// `coeff_buf` and `dequant_buf` of the two best transform types.
+    kept: [[Box<[i32; 1024]>; 2]; 2],
     rdoq_coded: Box<[u8; 1296]>,
     rdoq_d_zero: Box<[f64; 1024]>,
     rdoq_rd_kept: Box<[f64; 1024]>,
+    rdoq_bits: Box<[f64; 1024]>,
     rdoq_eob_diff: Box<[f64; 1024]>,
     trellis_costs: [[Option<Box<TrellisCosts>>; 2]; 5],
-    skip_rdoq: bool,
-    pred_buf: Box<[S; 4096]>,
     snap_pool: std::cell::RefCell<Vec<Snapshot<S>>>,
     /// Lazy 40-bit reciprocals for 8-bit `qm` quantization, indexed by `[is_inter * 8 + seg]`.
     qm_ac_recip: Box<[([u32; 65], bool); 16]>,
@@ -1117,17 +1118,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             q_step_sq,
             resid_buf: vec![0i32; 4096].into_boxed_slice().try_into().unwrap(),
             coeff_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
-            dequant_buf: vec![0i32; 1024].into_boxed_slice().try_into().unwrap(),
+            dequant_buf: Box::new([0; 1024]),
+            kept: std::array::from_fn(|_| std::array::from_fn(|_| Box::new([0; 1024]))),
             rdoq_coded: vec![0u8; 1296].into_boxed_slice().try_into().unwrap(),
             rdoq_d_zero: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             rdoq_rd_kept: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
+            rdoq_bits: Box::new([0.0; 1024]),
             rdoq_eob_diff: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             trellis_costs: Default::default(),
-            skip_rdoq: false,
-            pred_buf: vec![S::ZERO; 4096]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!()),
             snap_pool: std::cell::RefCell::new(Vec::with_capacity(32)),
             qm_ac_recip: Box::new([([0u32; 65], false); 16]),
             f,
@@ -4032,134 +4030,65 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.predict(plane, start_x, start_y, tx, x, y, max_x, max_y);
         }
 
-        // Save prediction so RDO tx_type evaluation can test multiple transform types cleanly.
-        let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
-        let (t, bits) = if plane > 0
-            || self.f.base_q_idx == 0
-            || !self.f.tx_mode_select
-            || self.tx_set(tx) == 0
-        {
-            let tx_type = if self.f.base_q_idx == 0 || plane == 0 {
-                DCT_DCT
-            } else {
-                self.chroma_tx_type(tx, start_x >> 2, start_y >> 2)
-            };
-            let t = self.quantize(plane, start_x, start_y, tx, tx_type);
-            if t.eob > 0 {
-                self.reconstruct(&t);
-            }
-            let bits = self.txb_bits(&t, f64::INFINITY);
-            (t, bits)
+        self.load_residual(plane, start_x, start_y, tx);
+        let at = (plane, start_x, start_y, tx);
+        let searched =
+            plane == 0 && self.f.base_q_idx > 0 && self.f.tx_mode_select && self.tx_set(tx) > 0;
+        let tx_type = if plane > 0 && self.f.base_q_idx > 0 {
+            self.chroma_tx_type(tx, start_x >> 2, start_y >> 2)
         } else {
-            let t0 = self.quantize(plane, start_x, start_y, tx, DCT_DCT);
-            if t0.eob == 0 {
-                let bits = self.txb_bits(&t0, f64::INFINITY);
-                (t0, bits)
+            DCT_DCT
+        };
+        let eob = self.quantize(plane, tx, tx_type);
+        let others = if searched && eob > 0 {
+            self.other_tx_types(tx, eob)
+        } else {
+            &[]
+        };
+        let (t, bits) = if others.is_empty() {
+            self.finish_block(at, tx_type, eob)
+        } else {
+            // An estimate picks the two best types, which then get their exact costs. On 48
+            // pictures, three gave files of the same size, and one gave files 0.3% larger.
+            let (error, bits) = self.estimated_cost(plane, tx, tx_type, eob);
+            let mut best = [
+                (error + self.lambda * bits, tx_type, eob),
+                (f64::INFINITY, tx_type, 0),
+            ];
+            self.swap_kept(0);
+            for &tx_type in others {
+                let eob = self.quantize(plane, tx, tx_type);
+                let (error, bits) = self.estimated_cost(plane, tx, tx_type, eob);
+                let cost = error + self.lambda * bits;
+                if cost < best[1].0 {
+                    self.swap_kept(1);
+                    best[1] = (cost, tx_type, eob);
+                    if cost < best[0].0 {
+                        best.swap(0, 1);
+                        self.kept.swap(0, 1);
+                    }
+                }
+            }
+            self.swap_kept(0);
+            let first = self.finish_block(at, best[0].1, best[0].2);
+            if best[1].0 > 1.07 * best[0].0 {
+                first
             } else {
-                let p = &self.f.planes[plane];
-                for dy in 0..h {
-                    let src = p.idx(start_x, start_y + dy);
-                    self.pred_buf[dy * w..][..w].copy_from_slice(&p.data[src..][..w]);
-                }
-                // Re-apply quantized prediction difference before saving? No: `reconstruct`
-                // hasn't run yet so `planes[plane]` IS the pure prediction right here!
-                self.reconstruct(&t0);
-                let sse0 = block_sse(
-                    &self.f.source[plane],
-                    &self.f.planes[plane],
-                    start_x,
-                    start_y,
-                    w,
-                    h,
-                );
-                let bits0 = self.txb_bits(&t0, f64::INFINITY);
-                let mut best_rd = sse0 as f64 + self.lambda * bits0;
-                let mut best_t = t0;
-                let mut best_bits = bits0;
-
-                let set = self.tx_set(tx);
-                let rest: &[u8] = if self.b.is_inter {
-                    match (set, self.f.speed, best_t.eob <= 2) {
-                        (3, _, _) if self.f.screen_content => &[IDTX],
-                        (3, _, _) => &[],
-                        (1, SpeedPreset::Slow, _) => &[1, 2, 3, IDTX],
-                        (2, SpeedPreset::Slow, _) => &[1, 2, 3, IDTX],
-                        (_, _, true) => &[1, IDTX],
-                        (_, _, false) => &[1, 2, 3, IDTX],
-                    }
+                let error = self.estimated_cost(plane, tx, best[0].1, first.0.eob).0;
+                let cost = error + self.lambda * first.1;
+                self.swap_kept(1);
+                let second = self.finish_block(at, best[1].1, best[1].2);
+                let error = self.estimated_cost(plane, tx, best[1].1, second.0.eob).0;
+                if error + self.lambda * second.1 < cost {
+                    second
                 } else {
-                    match (self.f.every_tx_type, set) {
-                        (true, 1) if self.f.screen_content => &[IDTX, 10, 11, 3, 1, 2],
-                        (true, 1) => &[10, 11, 3, 1, 2],
-                        (true, _) if self.f.screen_content => &[IDTX, 3, 1, 2],
-                        (true, _) => &[3, 1, 2],
-                        (false, _) if best_t.eob > 8 && w.max(h) <= 8 => &[1],
-                        (false, _) => &[],
-                    }
-                };
-                let restore = |this: &mut Self| {
-                    let pl = &mut this.f.planes[plane];
-                    for dy in 0..h {
-                        let dst = pl.idx(start_x, start_y + dy);
-                        pl.data[dst..][..w].copy_from_slice(&this.pred_buf[dy * w..][..w]);
-                    }
-                };
-                if !rest.is_empty() {
-                    // An estimate tells which types are worth the exact cost. On 48 pictures, half
-                    // of them are not, and leaving them out keeps the same size.
-                    restore(self);
-                    self.load_residual(plane, start_x, start_y, tx);
-                    let prev_skip_rdoq = self.skip_rdoq;
-                    if self.f.speed == SpeedPreset::Medium {
-                        self.skip_rdoq = true;
-                    }
-                    let mut others = Vec::with_capacity(rest.len());
-                    for &tx_type in rest {
-                        let t = self.quantize_residual(plane, start_x, start_y, tx, tx_type);
-                        others.push((self.estimated_cost(&t), t));
-                    }
-                    self.skip_rdoq = prev_skip_rdoq;
-                    others.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    // Whether the plane holds the prediction, and whether it holds `best_t`.
-                    let (mut predicted, mut in_place) = (true, false);
-                    for (estimate, t) in others {
-                        if estimate > 1.07 * best_rd {
-                            break;
-                        }
-                        if !predicted {
-                            restore(self);
-                        }
-                        (predicted, in_place) = (false, false);
-                        if t.eob > 0 {
-                            self.reconstruct(&t);
-                        }
-                        let sse = block_sse(
-                            &self.f.source[plane],
-                            &self.f.planes[plane],
-                            start_x,
-                            start_y,
-                            w,
-                            h,
-                        );
-                        let bits = self.txb_bits(&t, (best_rd - sse as f64) / self.lambda);
-                        let rd = sse as f64 + self.lambda * bits;
-                        if rd < best_rd {
-                            in_place = true;
-                            best_rd = rd;
-                            best_t = t;
-                            best_bits = bits;
-                        }
-                    }
-                    if !in_place {
-                        if !predicted {
-                            restore(self);
-                        }
-                        self.reconstruct(&best_t);
-                    }
+                    first
                 }
-                (best_t, best_bits)
             }
         };
+        if t.eob > 0 {
+            self.reconstruct(&t);
+        }
 
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
             row[sub_col + 1..sub_col + 1 + step_x].fill(true);
@@ -4173,6 +4102,36 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.f.lf_tx_sizes[plane][start..start + step_x].fill(tx as u8);
         }
         Some((t, bits))
+    }
+
+    /// The transform types to try after `DCT_DCT`, which gave `eob` coefficients.
+    fn other_tx_types(&self, tx: usize, eob: usize) -> &'static [u8] {
+        let set = self.tx_set(tx);
+        if self.b.is_inter {
+            match (set, self.f.speed, eob <= 2) {
+                (3, _, _) if self.f.screen_content => &[IDTX],
+                (3, _, _) => &[],
+                (1 | 2, SpeedPreset::Slow, _) => &[1, 2, 3, IDTX],
+                (_, _, true) => &[1, IDTX],
+                (_, _, false) => &[1, 2, 3, IDTX],
+            }
+        } else {
+            match (self.f.every_tx_type, set) {
+                (true, 1) if self.f.screen_content => &[IDTX, 10, 11, 3, 1, 2],
+                (true, 1) => &[10, 11, 3, 1, 2],
+                (true, _) if self.f.screen_content => &[IDTX, 3, 1, 2],
+                (true, _) => &[3, 1, 2],
+                (false, _) if eob > 8 && TX_WIDTH[tx].max(TX_HEIGHT[tx]) <= 8 => &[1],
+                (false, _) => &[],
+            }
+        }
+    }
+
+    /// Exchanges the coefficients and the levels with those kept at `i`.
+    fn swap_kept(&mut self, i: usize) {
+        let [coeffs, levels] = &mut self.kept[i];
+        std::mem::swap(&mut self.coeff_buf, coeffs);
+        std::mem::swap(&mut self.dequant_buf, levels);
     }
 
     #[inline]
@@ -4281,11 +4240,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         start_y: usize,
         tx: usize,
         tx_type: u8,
-        dc_q: u32,
-        ac_q: u32,
-        shift: u32,
         eob: usize,
-    ) -> usize {
+    ) -> (usize, f64) {
+        let (dc_q, ac_q, shift) = self.quantizer(tx);
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let rect = u32::from(log2w.abs_diff(log2h) == 1);
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
@@ -4376,6 +4333,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             };
 
             self.rdoq_rd_kept[i] = best_rd;
+            let base_bits = base_cost[best_l.min(3) as usize];
+            self.rdoq_bits[i] = match best_l {
+                0 => base_bits,
+                1 | 2 => base_bits + sign_bits,
+                _ => base_bits + sign_bits + costs.high(br_ctx, best_l),
+            };
             self.dequant_buf[p] = if c_raw < 0 {
                 -(best_l as i32)
             } else {
@@ -4390,11 +4353,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
         let mut best_rd = total_d_zero + lambda * skip_bits_1;
         let mut best_eob = 0usize;
+        let mut best_bits = skip_bits_1;
+        let mut prefix_bits = 0.0f64;
         let mut prefix_rd = 0.0f64;
         let mut prefix_d0 = 0.0f64;
         for (k, place) in places.iter().enumerate() {
             prefix_rd += self.rdoq_rd_kept[k];
             prefix_d0 += self.rdoq_d_zero[k];
+            prefix_bits += self.rdoq_bits[k];
             if self.dequant_buf[usize::from(place.pos)] != 0 {
                 let cand_eob = k + 1;
                 let eob_pt = eob_pt(cand_eob);
@@ -4411,26 +4377,24 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 if cand_rd < best_rd {
                     best_rd = cand_rd;
                     best_eob = cand_eob;
+                    best_bits = prefix_bits + eob_bits;
                 }
             }
         }
         for place in &places[best_eob..] {
             self.dequant_buf[usize::from(place.pos)] = 0;
         }
-        best_eob
+        (best_eob, best_bits)
     }
 
-    /// About what `t` costs, right after its quantization: the error of its coefficients, plus the
-    /// weight of its bits by a linear fit on graphics.
-    fn estimated_cost(&self, t: &TxBlock) -> f64 {
-        let (log2w, log2h) = (
-            u32::from(TX_WIDTH_LOG2[t.tx]),
-            u32::from(TX_HEIGHT_LOG2[t.tx]),
-        );
+    /// The squared error of the levels in `dequant_buf`, and about their bits, by a linear fit on
+    /// graphics.
+    fn estimated_cost(&self, plane: usize, tx: usize, tx_type: u8, eob: usize) -> (f64, f64) {
+        let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let rect = u32::from(log2w.abs_diff(log2h) == 1);
-        let shifts = 18 + 2 * u32::from(TRANSFORM_ROW_SHIFT[t.tx]) + rect;
+        let shifts = 18 + 2 * u32::from(TRANSFORM_ROW_SHIFT[tx]) + rect;
         let scale = (1u32 << (log2w + log2h)) as f32 / (1u32 << shifts) as f32;
-        let (dc_q, ac_q, shift) = self.quantizer(t.tx);
+        let (dc_q, ac_q, shift) = self.quantizer(tx);
         let error = |coeff: i32, level: i32, base: u32, weight: u8| {
             let step = (base * u32::from(weight) + 16) >> 5;
             let value = (level.unsigned_abs().wrapping_mul(step) >> shift) << 4;
@@ -4452,7 +4416,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         // 32 is a weight of 1.
         let mut dc_weight = 32;
-        if let Some(weights) = self.qm_slice(t.plane, t.tx, t.tx_type) {
+        if let Some(weights) = self.qm_slice(plane, tx, tx_type) {
             dc_weight = weights[0];
             let weights = weights.as_chunks::<8>().0;
             for ((coeffs, levels), weights) in coeffs.iter().zip(levels).zip(weights) {
@@ -4467,13 +4431,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let dc = error(coeff, level, dc_q, dc_weight) - error(coeff, level, ac_q, dc_weight);
         let nonzero: u32 = nonzero.iter().sum();
         let lengths: u32 = lengths.iter().sum();
-        let bits = 1.7 * f64::from(nonzero) + f64::from(lengths) + 0.4 * t.eob as f64 + 5.0;
-        f64::from(scale * (errors.iter().sum::<f32>() + dc)) + self.lambda * bits
+        let bits = 1.7 * f64::from(nonzero) + f64::from(lengths) + 0.4 * eob as f64 + 5.0;
+        (f64::from(scale * (errors.iter().sum::<f32>() + dc)), bits)
     }
 
-    /// The bits of `t` with the CDFs of the current superblock, or only a part of them once over
-    /// `limit`.
-    fn txb_bits(&mut self, t: &TxBlock, limit: f64) -> f64 {
+    /// The bits of `t` with the CDFs of the current superblock.
+    fn txb_bits(&mut self, t: &TxBlock) -> f64 {
         let (plane, tx, eob) = (t.plane, t.tx, t.eob);
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
@@ -4506,9 +4469,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
         for (i, place) in order.places[..eob].iter().enumerate().rev() {
-            if bits > limit {
-                break;
-            }
             let (base_ctx, br_ctx) = order.contexts(place, coded);
             let level = t.levels[usize::from(place.pos)].unsigned_abs();
             bits += if i + 1 == eob {
@@ -4851,19 +4811,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         )
     }
 
-    /// Transforms and quantizes the residual of a predicted transform block.
-    fn quantize(
-        &mut self,
-        plane: usize,
-        start_x: usize,
-        start_y: usize,
-        tx: usize,
-        tx_type: u8,
-    ) -> TxBlock {
-        self.load_residual(plane, start_x, start_y, tx);
-        self.quantize_residual(plane, start_x, start_y, tx, tx_type)
-    }
-
     /// Puts in `resid_buf` the difference between the source and the prediction.
     fn load_residual(&mut self, plane: usize, start_x: usize, start_y: usize, tx: usize) {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
@@ -4880,15 +4827,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
     }
 
-    /// [`quantize`](Self::quantize) with the residual already in `resid_buf`, which stays there.
-    fn quantize_residual(
-        &mut self,
-        plane: usize,
-        start_x: usize,
-        start_y: usize,
-        tx: usize,
-        tx_type: u8,
-    ) -> TxBlock {
+    /// Puts the coefficients of `resid_buf` in `coeff_buf` and their levels in `dequant_buf`, then
+    /// gives the number of coefficients to code.
+    fn quantize(&mut self, plane: usize, tx: usize, tx_type: u8) -> usize {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let (tw, th) = (w.min(32), h.min(32));
         let (dc_q, ac_q, shift) = self.quantizer(tx);
@@ -4898,17 +4839,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let order = Order::of(tx, tx_type);
         if self.f.base_q_idx == 0 {
             let wht = fwht4x4(residual);
-            let eob = order.eob(&wht);
-            let levels = if eob == 0 { Vec::new() } else { wht.to_vec() };
-            return TxBlock {
-                plane,
-                start_x,
-                start_y,
-                tx,
-                tx_type,
-                eob,
-                levels,
-            };
+            self.dequant_buf[..wht.len()].copy_from_slice(&wht);
+            return order.eob(&wht);
         }
         let coeffs = &mut self.coeff_buf[..coeff_len];
         self.fwd.transform_q4(tx, tx_type, residual, coeffs);
@@ -5034,17 +4966,31 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
         }
-        let mut eob = if any_nz { order.eob(dequant_buf) } else { 0 };
-        if !self.skip_rdoq
-            && ((self.f.speed == SpeedPreset::Slow && eob > 1)
-                || (self.f.speed == SpeedPreset::Medium
-                    && plane == 0
-                    && eob >= if self.f.base_q_idx >= 120 { 2 } else { 6 }))
-        {
-            eob = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, dc_q, ac_q, shift, eob);
+        if any_nz { order.eob(dequant_buf) } else { 0 }
+    }
+
+    /// Makes a block at `(plane, start_x, start_y, tx)` of the result of
+    /// [`quantize`](Self::quantize), with its bits.
+    fn finish_block(
+        &mut self,
+        (plane, start_x, start_y, tx): (usize, usize, usize, usize),
+        tx_type: u8,
+        mut eob: usize,
+    ) -> (TxBlock, f64) {
+        let trellis = match self.f.speed {
+            SpeedPreset::Slow => eob > 1,
+            SpeedPreset::Medium => {
+                plane == 0 && eob >= if self.f.base_q_idx >= 120 { 2 } else { 6 }
+            }
+            SpeedPreset::Fast | SpeedPreset::Thorough => false,
+        };
+        let mut bits = None;
+        if trellis && self.f.base_q_idx > 0 {
+            let (last, cost) = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, eob);
+            (eob, bits) = (last, Some(cost));
         }
-        let levels = self.dequant_buf[..usize::from(order.reach[eob])].to_vec();
-        TxBlock {
+        let reach = Order::of(tx, tx_type).reach[eob];
+        let t = TxBlock {
             plane,
             start_x,
             start_y,
@@ -5052,8 +4998,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             // An empty block has no type in the file, and chroma takes its types from luma.
             tx_type: if eob == 0 { DCT_DCT } else { tx_type },
             eob,
-            levels,
-        }
+            levels: self.dequant_buf[..usize::from(reach)].to_vec(),
+        };
+        let bits = bits.unwrap_or_else(|| self.txb_bits(&t));
+        (t, bits)
     }
 
     /// The decoder's reconstruct process for the levels of `t`.
