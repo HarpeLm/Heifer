@@ -7,7 +7,7 @@ mkdir -p seeds/libheif
 BASE=https://raw.githubusercontent.com/strukturag/libheif/bb5e04a1c93d5e421e0936374fc11e01930f6768
 while read -r path; do
   out="seeds/libheif/$(basename "$path")"
-  [ -f "$out" ] || curl -fsSL "$BASE/$path" -o "$out"
+  [ -f "$out" ] || curl -fsSL --retry 8 --retry-all-errors "$BASE/$path" -o "$out"
 done <<EOF
 fuzzing/data/corpus/av1-huge-frame-header-oom.heic
 fuzzing/data/corpus/avc32.heif
