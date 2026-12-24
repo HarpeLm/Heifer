@@ -40,18 +40,26 @@ jobs:
           git worktree add -q "$PWD/base" "$(git log -1 --format=%H --grep='^ci: base of the x86 trial$')"
           cp src/main.rs base/benchmarks/x86-heic/src/main.rs
           (cd base/benchmarks/x86-heic && cargo build --release --target-dir sse2) & sse2=$!
-          cargo build --release --target-dir auto
+          cargo build --release --target-dir trial
           wait $sse2
-          (cd base/benchmarks/x86-heic && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2)
-          cp auto/release/x86-heic ../../kit/bench-auto
-          for b in sse2 avx2; do cp base/benchmarks/x86-heic/$b/release/x86-heic ../../kit/bench-$b; done
-          # none: the trial on a processor without AVX2 (these have no Key Locker, kl).
+          # auto: the state to keep, with multiversion. trial: this commit, with fearless_simd.
+          git worktree add -q "$PWD/keep" 01c7ba14
+          (cd keep/benchmarks/x86-heic && cargo build --release --target-dir auto)
+          cp trial/release/x86-heic ../../kit/bench-trial
+          cp keep/benchmarks/x86-heic/auto/release/x86-heic ../../kit/bench-auto
+          cp base/benchmarks/x86-heic/sse2/release/x86-heic ../../kit/bench-sse2
+          # none: the trial on a processor without AVX2.
           git worktree add -q "$PWD/none" HEAD
-          grep -rl 'x86_64+avx2' none/crates | xargs sed -i 's/x86_64+avx2/x86_64+kl+avx2/'
+          grep -rl 'LazyLock::new(Level::new)' none/crates | xargs sed -i 's/LazyLock::new(Level::new)/LazyLock::new(Level::baseline)/'
+          git -C none diff --stat
           (cd none/benchmarks/x86-heic && cargo build --release --target-dir none)
           cp none/benchmarks/x86-heic/none/release/x86-heic ../../kit/bench-none
+          # What the macros write in our crates.
+          for tree in keep .; do for c in heifer-hevc-dec heifer; do
+            (cd $tree && [ $tree = . ] && cd ../..; RUSTC_BOOTSTRAP=1 cargo rustc -q -p $c --lib --target-dir expand -- -Zunpretty=expanded > expanded.rs; echo "$tree $c: $(grep -cE 'unsafe *(\{|fn|extern)' expanded.rs) unsafe in $(wc -l < expanded.rs) lines"; grep -nE 'unsafe *(\{|fn|extern)' expanded.rs | head -5 || true)
+          done; done | tee ../../kit/unsafe.txt
           unset CARGO_PROFILE_RELEASE_DEBUG
-          for tree in base none/../../..; do
+          for tree in base keep ../..; do
             (cd $tree && cargo build --release -p heifer-cli --target-dir cli && strip -o heifer.stripped cli/release/heifer && size heifer.stripped && stat -c '%s bytes %n' "$PWD/heifer.stripped")
           done | tee ../../kit/sizes.txt
           wait $pictures || { cat pictures.log; exit 1; }
@@ -114,12 +122,12 @@ jobs:
         run: |
           tar xf kit.tar && cd kit
           {
-            cat sizes.txt
+            cat sizes.txt unsafe.txt
             lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
             ./bench-sse2 versions
-            case $GITHUB_REF_NAME in *dec*) modes=dec;; *enc*) modes=enc;; *) modes='raw dec enc';; esac
-            for threads in 1 4; do for mode in $modes; do for build in sse2 none auto avx2; do
-              case $mode in dec) files=(pictures/*-{grid.heic,avif.avif});; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
+            case $GITHUB_REF_NAME in *dec*) modes='raw dec';; *enc*) modes=enc;; *) modes='raw dec enc';; esac
+            for threads in 1 4; do for mode in $modes; do for build in sse2 none auto trial; do
+              case $mode in dec) files=(pictures/*.heic pictures/*.avif);; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
               echo "== $build"
               # heic-rs takes its threads from rayon.
               RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
@@ -129,9 +137,9 @@ jobs:
         run: |
           sudo apt-get install -yq "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
           cd kit
-          for what in 'dec grid.heic' 'dec avif.avif'; do
+          for what in 'dec q20.heic' 'dec q50.heic' 'dec q90.heic' 'raw q20.h265' 'raw q50.h265'; do
             read -r mode class <<< "$what"
-            for build in sse2 auto avx2; do
+            for build in auto trial; do
               echo "== $mode $class $build"
               sudo ALONE=1 perf record -q -e cpu-clock -F 1999 -o perf.data ./bench-$build $mode 1 1000 pictures/*-$class
               sudo perf report -i perf.data --stdio --no-inline --sort symbol --percent-limit 0.4 2> /dev/null | grep -E '^ +[0-9]'
