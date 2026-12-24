@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.0 - 2026-12-24
 
 **Added**
 
@@ -19,6 +19,7 @@
 - **New crate `heifer-core`**: `Image`, `Sample`, `DecodeControl` and `DecodeProgress` moved there so that future codec crates can share them without depending on `heifer`. `heifer` re-exports them at the same paths, so no caller changes. `DecodeControl::report_progress` is new: it lets a codec crate call the progress callback.
 - **HEIC encoding (`heifer`)**: images of up to 2 megapixels and 2048 pixels a side are coded as one picture instead of 1024×1024 tiles, and larger ones as tiles that share the image evenly. HEIC images of less than 4 megapixels no longer get a thumbnail, for which `decode_thumbnail` now returns `None`: `decode_preview` reads a small version of any image. A 1200×1024 photo takes 8% fewer bytes at quality 68, 19% fewer at quality 45. AVIF files do not change.
 - **`heifer`**: the HEIF decoding code moved from `lib.rs` to a private `heif` module. No public item changed.
+- **Versions**: a crate now gets a new version only when it, or a crate it uses, changes. `heifer`, `heifer-cli` and `heifer-js` keep one common version. `heifer-core`, `heifer-webp-dec`, `heifer-webp-enc` and `heifer-tiff` start at 1.0.0.
 
 **Performance**
 
