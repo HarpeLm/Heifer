@@ -35,6 +35,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Remplissages de contextes par masque, `fill_rect` | 0 ; +0,7 % | | |
 | Remplissages de contextes par paires | 0,998, dans le bruit | | |
 | `try_into()` d'avance dans `LevelReader::read` | plus lent, mesuré avec deux autres changements | vérifications en trop | essayé seul |
+| Contextes lus à leur taille exacte | +0,6 % | | |
+| Table du parcours cherchée plus tard | 0 | | |
+| Moins d'écritures dans les contextes de blocs | -0,8 % d'instructions, 0 en cycles | | |
 
 ### Transformées et résidu
 
@@ -44,6 +47,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Autres formes 1D et 2D (`transform-03`, `-03b`, `-04`, `-06`) | 0 à +5,8 % | non cherchée | |
 | `zip` générique sur la largeur | photos +50 % | la version 8 bits n'est plus vectorisée | |
 | Tables de cosinus opaques | +0,7 % | | |
+| Une fonction de transformée par plan | +1,7 % | | |
 
 ### Prédiction intra
 
@@ -52,6 +56,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Copie élargie des bords, `fill_block` à largeur constante (`predict-01`, `-02`) | -1,8 à +0,3 %, dans le bruit | mesuré sur une machine chargée | mesure au calme |
 | Filtre des bords et suréchantillonnage en vecteurs ; bords préparés à part ; filtre intra en 16 bits | 0 | | |
 | CfL 4:2:0 à nombre de lignes fixe | +1,5 % d'instructions | | |
+| Filtre des bords et suréchantillonnage ensemble, en vecteurs entiers | +0,8 % | chacun seul : 0 | |
+| Bord gauche par carrés de 8×8 | 0 | les carrés de 16×16 gagnent 0,6 % | |
+| Plans remplis d'avance | +0,4 % | | |
 
 ### Compensation de mouvement
 
