@@ -8,7 +8,7 @@ NOKIA=https://raw.githubusercontent.com/nokiatech/heif/gh-pages/content/nokia
 CONFORMANCE=https://raw.githubusercontent.com/nokiatech/heif_conformance/master/conformance_files
 # pillow-heif (BSD-3-Clause) test samples, copied by name with `/` replaced by `__`.
 PILLOW=https://raw.githubusercontent.com/bigcat88/pillow_heif/b16be1196dfa465a342d68894696e685ca3655cb
-fetch() { [ -f "$2" ] || curl -fsSL "$1" -o "$2" && echo "ok  $2"; }
+fetch() { [ -f "$2" ] || curl -fsSL --retry 8 --retry-all-errors "$1" -o "$2" && echo "ok  $2"; }
 
 mkdir -p real
 
