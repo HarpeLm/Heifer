@@ -210,19 +210,18 @@ pub(crate) fn predict<const N: usize>(
                 (&refs.left, &refs.top)
             };
             let angle = ANGLE[usize::from(mode - 2) % 33];
-            // `line[origin + i]` is `ref[i]` of the standard.
-            let mut line = [0u16; 32 + 33];
-            let (line, origin): (&[u16], i32) = if angle >= 0 {
-                (main, 0)
+            if angle >= 0 {
+                interpolate(main, 0, angle, out);
             } else {
+                // `line[N + i]` is `ref[i]` of the standard.
+                let mut line = [0u16; 32 + 33];
                 line[N..=2 * N].copy_from_slice(&main[..=N]);
                 let inverse = INVERSE_ANGLE[usize::from(mode - 11) % 15];
                 for i in (N as i32 * angle) >> 5..=-1 {
                     line[(N as i32 + i) as usize] = side[((i * inverse + 128) >> 8) as usize];
                 }
-                (&line, N as i32)
-            };
-            interpolate(line, origin, angle, out);
+                interpolate(&line, N as i32, angle, out);
+            }
             if angle == 0 && edges {
                 let corner = i32::from(side[0]);
                 for (row, &s) in out.iter_mut().zip(&side[1..]) {
