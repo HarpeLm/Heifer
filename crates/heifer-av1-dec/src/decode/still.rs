@@ -184,7 +184,14 @@ pub(super) fn decode<S: Sample>(
     let upscales = fh.upscaled_width != fh.frame_width;
     // What the tiles leave together, but for the samples.
     let whole = upscales || fh.segmentation.enabled;
-    let mut f = begin::<S>(frame, slots, max_pixels, false, whole)?;
+    let mut f = begin::<S>(
+        frame,
+        slots,
+        max_pixels,
+        false,
+        whole,
+        &mut Spare::default(),
+    )?;
     let limits = (fh.loop_filter.level[..2] != [0; 2])
         .then(|| Limits::table(fh.loop_filter.sharpness, f.bit_depth));
     let strengths = [
@@ -962,7 +969,14 @@ mod tests {
         let on = |frame: &CodedFrame<'_>, threads: usize| {
             let (slots, out) = (Default::default(), RefFrame::new(frame, WHOLE));
             if threads == 1 {
-                decode_coded(frame, &slots, 1, DEFAULT_MAX_PIXELS, &out)
+                decode_coded(
+                    frame,
+                    &slots,
+                    1,
+                    DEFAULT_MAX_PIXELS,
+                    &out,
+                    &mut Spare::default(),
+                )
             } else if frame.sequence.color.bit_depth == 8 {
                 decode::<u8>(frame, &slots, threads, DEFAULT_MAX_PIXELS, &out)
             } else {
