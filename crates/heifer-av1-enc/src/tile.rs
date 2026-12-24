@@ -4048,12 +4048,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if t.eob > 0 {
                 self.reconstruct(&t);
             }
-            let bits = self.txb_bits(&t);
+            let bits = self.txb_bits(&t, f64::INFINITY);
             (t, bits)
         } else {
             let t0 = self.quantize(plane, start_x, start_y, tx, DCT_DCT);
             if t0.eob == 0 {
-                let bits = self.txb_bits(&t0);
+                let bits = self.txb_bits(&t0, f64::INFINITY);
                 (t0, bits)
             } else {
                 let p = &self.f.planes[plane];
@@ -4072,7 +4072,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     w,
                     h,
                 );
-                let bits0 = self.txb_bits(&t0);
+                let bits0 = self.txb_bits(&t0, f64::INFINITY);
                 let mut best_rd = sse0 as f64 + self.lambda * bits0;
                 let mut best_t = t0;
                 let mut best_bits = bits0;
@@ -4097,46 +4097,63 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         (false, _) => &[],
                     }
                 };
-                let mut last_tried = DCT_DCT;
-                let prev_skip_rdoq = self.skip_rdoq;
-                if self.f.speed == SpeedPreset::Medium {
-                    self.skip_rdoq = true;
-                }
-                for &tx_type in rest {
-                    let pl = &mut self.f.planes[plane];
+                let restore = |this: &mut Self| {
+                    let pl = &mut this.f.planes[plane];
                     for dy in 0..h {
                         let dst = pl.idx(start_x, start_y + dy);
-                        pl.data[dst..][..w].copy_from_slice(&self.pred_buf[dy * w..][..w]);
+                        pl.data[dst..][..w].copy_from_slice(&this.pred_buf[dy * w..][..w]);
                     }
-                    let t = self.quantize(plane, start_x, start_y, tx, tx_type);
-                    if t.eob > 0 {
-                        self.reconstruct(&t);
+                };
+                if !rest.is_empty() {
+                    // An estimate tells which types are worth the exact cost. On 48 pictures, half
+                    // of them are not, and leaving them out keeps the same size.
+                    restore(self);
+                    self.load_residual(plane, start_x, start_y, tx);
+                    let prev_skip_rdoq = self.skip_rdoq;
+                    if self.f.speed == SpeedPreset::Medium {
+                        self.skip_rdoq = true;
                     }
-                    let sse = block_sse(
-                        &self.f.source[plane],
-                        &self.f.planes[plane],
-                        start_x,
-                        start_y,
-                        w,
-                        h,
-                    );
-                    let bits = self.txb_bits(&t);
-                    let rd = sse as f64 + self.lambda * bits;
-                    last_tried = tx_type;
-                    if rd < best_rd {
-                        best_rd = rd;
-                        best_t = t;
-                        best_bits = bits;
+                    let mut others = Vec::with_capacity(rest.len());
+                    for &tx_type in rest {
+                        let t = self.quantize_residual(plane, start_x, start_y, tx, tx_type);
+                        others.push((self.estimated_cost(&t), t));
                     }
-                }
-                self.skip_rdoq = prev_skip_rdoq;
-                if best_t.tx_type != last_tried {
-                    let pl = &mut self.f.planes[plane];
-                    for dy in 0..h {
-                        let dst = pl.idx(start_x, start_y + dy);
-                        pl.data[dst..][..w].copy_from_slice(&self.pred_buf[dy * w..][..w]);
+                    self.skip_rdoq = prev_skip_rdoq;
+                    others.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    // Whether the plane holds the prediction, and whether it holds `best_t`.
+                    let (mut predicted, mut in_place) = (true, false);
+                    for (estimate, t) in others {
+                        if estimate > 1.07 * best_rd {
+                            break;
+                        }
+                        if !predicted {
+                            restore(self);
+                        }
+                        (predicted, in_place) = (false, false);
+                        if t.eob > 0 {
+                            self.reconstruct(&t);
+                        }
+                        let sse = block_sse(
+                            &self.f.source[plane],
+                            &self.f.planes[plane],
+                            start_x,
+                            start_y,
+                            w,
+                            h,
+                        );
+                        let bits = self.txb_bits(&t, (best_rd - sse as f64) / self.lambda);
+                        let rd = sse as f64 + self.lambda * bits;
+                        if rd < best_rd {
+                            in_place = true;
+                            best_rd = rd;
+                            best_t = t;
+                            best_bits = bits;
+                        }
                     }
-                    if best_t.eob > 0 {
+                    if !in_place {
+                        if !predicted {
+                            restore(self);
+                        }
                         self.reconstruct(&best_t);
                     }
                 }
@@ -4403,8 +4420,60 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         best_eob
     }
 
-    /// The bits of `t` with the CDFs of the current superblock.
-    fn txb_bits(&mut self, t: &TxBlock) -> f64 {
+    /// About what `t` costs, right after its quantization: the error of its coefficients, plus the
+    /// weight of its bits by a linear fit on graphics.
+    fn estimated_cost(&self, t: &TxBlock) -> f64 {
+        let (log2w, log2h) = (
+            u32::from(TX_WIDTH_LOG2[t.tx]),
+            u32::from(TX_HEIGHT_LOG2[t.tx]),
+        );
+        let rect = u32::from(log2w.abs_diff(log2h) == 1);
+        let shifts = 18 + 2 * u32::from(TRANSFORM_ROW_SHIFT[t.tx]) + rect;
+        let scale = (1u32 << (log2w + log2h)) as f32 / (1u32 << shifts) as f32;
+        let (dc_q, ac_q, shift) = self.quantizer(t.tx);
+        let error = |coeff: i32, level: i32, base: u32, weight: u8| {
+            let step = (base * u32::from(weight) + 16) >> 5;
+            let value = (level.unsigned_abs().wrapping_mul(step) >> shift) << 4;
+            let error = coeff.unsigned_abs() as f32 - value as f32;
+            error * error
+        };
+        // Eight sums, which the compiler makes vectors of.
+        let mut errors = [0f32; 8];
+        let (mut nonzero, mut lengths) = ([0; 8], [0; 8]);
+        let n = 1usize << (log2w.min(5) + log2h.min(5));
+        let coeffs = self.coeff_buf[..n].as_chunks::<8>().0;
+        let levels = self.dequant_buf[..n].as_chunks::<8>().0;
+        let mut add = |coeffs: &[i32; 8], levels: &[i32; 8], weights: &[u8; 8]| {
+            for i in 0..8 {
+                errors[i] += error(coeffs[i], levels[i], ac_q, weights[i]);
+                nonzero[i] += u32::from(levels[i] != 0);
+                lengths[i] += 32 - levels[i].unsigned_abs().leading_zeros();
+            }
+        };
+        // 32 is a weight of 1.
+        let mut dc_weight = 32;
+        if let Some(weights) = self.qm_slice(t.plane, t.tx, t.tx_type) {
+            dc_weight = weights[0];
+            let weights = weights.as_chunks::<8>().0;
+            for ((coeffs, levels), weights) in coeffs.iter().zip(levels).zip(weights) {
+                add(coeffs, levels, weights);
+            }
+        } else {
+            for (coeffs, levels) in coeffs.iter().zip(levels) {
+                add(coeffs, levels, &[32; 8]);
+            }
+        }
+        let (coeff, level) = (self.coeff_buf[0], self.dequant_buf[0]);
+        let dc = error(coeff, level, dc_q, dc_weight) - error(coeff, level, ac_q, dc_weight);
+        let nonzero: u32 = nonzero.iter().sum();
+        let lengths: u32 = lengths.iter().sum();
+        let bits = 1.7 * f64::from(nonzero) + f64::from(lengths) + 0.4 * t.eob as f64 + 5.0;
+        f64::from(scale * (errors.iter().sum::<f32>() + dc)) + self.lambda * bits
+    }
+
+    /// The bits of `t` with the CDFs of the current superblock, or only a part of them once over
+    /// `limit`.
+    fn txb_bits(&mut self, t: &TxBlock, limit: f64) -> f64 {
         let (plane, tx, eob) = (t.plane, t.tx, t.eob);
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
@@ -4437,6 +4506,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
         for (i, place) in order.places[..eob].iter().enumerate().rev() {
+            if bits > limit {
+                break;
+            }
             let (base_ctx, br_ctx) = order.contexts(place, coded);
             let level = t.levels[usize::from(place.pos)].unsigned_abs();
             bits += if i + 1 == eob {
@@ -4788,10 +4860,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         tx: usize,
         tx_type: u8,
     ) -> TxBlock {
+        self.load_residual(plane, start_x, start_y, tx);
+        self.quantize_residual(plane, start_x, start_y, tx, tx_type)
+    }
+
+    /// Puts in `resid_buf` the difference between the source and the prediction.
+    fn load_residual(&mut self, plane: usize, start_x: usize, start_y: usize, tx: usize) {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
-        let (tw, th) = (w.min(32), h.min(32));
-        let (dc_q, ac_q, shift) = self.quantizer(tx);
-        let qm = self.qm_slice(plane, tx, tx_type);
         let src = &self.f.source[plane];
         let rec = &self.f.planes[plane];
         let residual = &mut self.resid_buf[..w * h];
@@ -4803,6 +4878,22 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 out_row[j] = s_row[j].to_i32() - r_row[j].to_i32();
             }
         }
+    }
+
+    /// [`quantize`](Self::quantize) with the residual already in `resid_buf`, which stays there.
+    fn quantize_residual(
+        &mut self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        tx: usize,
+        tx_type: u8,
+    ) -> TxBlock {
+        let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
+        let (tw, th) = (w.min(32), h.min(32));
+        let (dc_q, ac_q, shift) = self.quantizer(tx);
+        let qm = self.qm_slice(plane, tx, tx_type);
+        let residual = &self.resid_buf[..w * h];
         let coeff_len = tw * th;
         let order = Order::of(tx, tx_type);
         if self.f.base_q_idx == 0 {
