@@ -106,8 +106,8 @@ pub(crate) struct FrameState<S: Sample = u16> {
     /// `allow_intrabc`, with what blocks may copy.
     pub(crate) repeats: Option<Arc<Repeats>>,
     pub(crate) speed: SpeedPreset,
-    /// Every luma intra mode and angle deltas (the Thorough preset), on top of `speed`.
-    pub(crate) thorough_intra: bool,
+    /// Try every transform type on luma intra blocks.
+    pub(crate) every_tx_type: bool,
     pub(crate) is_inter_frame: bool,
     pub(crate) reference_select: bool,
     pub(crate) skip_mode_frames: Option<[i8; 2]>,
@@ -894,9 +894,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         // With variance-based segmentation, high-contrast edges already get coarser
         // quantization. Penalizing bits as heavily in the mode and partition search
         // loses detail there. Keep the per-segment trellis costs below unchanged.
-        // On 48 pictures, 0.008, 0.011, 0.020 and 0.027 gave larger files at equal SSIM.
+        // On 60 pictures, 0.015 gave larger files than 0.020 at equal SSIM (0.5% on photos).
         let lambda = if f.bit_depth == 8 && f.seg_q_deltas.is_some() {
-            (0.015 * q_step_sq).max(0.01)
+            (0.020 * q_step_sq).max(0.01)
         } else {
             compute_lambda(f.base_q_idx)
         };
@@ -1983,9 +1983,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
         // 1. Pre-screen luma intra modes with fast Hadamard SATD.
         let candidate_y_modes = match self.f.speed {
-            SpeedPreset::Medium if self.f.thorough_intra => ALL_Y_MODES,
-            SpeedPreset::Fast | SpeedPreset::Medium | SpeedPreset::Thorough => FAST_Y_MODES,
-            SpeedPreset::Slow => ALL_Y_MODES,
+            SpeedPreset::Fast => FAST_Y_MODES,
+            SpeedPreset::Medium | SpeedPreset::Thorough | SpeedPreset::Slow => ALL_Y_MODES,
         };
         let lambda_satd = self.lambda.sqrt() * 2.5;
         let mut y_candidates: Vec<(u8, i32, Option<u8>, f64)> = Vec::with_capacity(14);
@@ -2017,35 +2016,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             y_candidates.push((mode, 0, None, s as f64 + lambda_satd * mode_bits));
         }
         y_candidates.sort_by(|a, b| a.3.total_cmp(&b.3));
-        if self.f.speed == SpeedPreset::Medium {
-            let extra: &[u8] = match y_candidates[0].0 {
-                1 => &[5, 8],   // V_PRED -> D113, D67
-                2 => &[6, 7],   // H_PRED -> D157, D203
-                3 => &[8],      // D45 -> D67
-                4 => &[5, 6],   // D135 -> D113, D157
-                9 => &[10, 11], // SMOOTH -> SMOOTH_V, SMOOTH_H
-                _ => &[],
-            };
-            if !extra.is_empty() {
-                for &mode in extra {
-                    self.b.y_mode = mode;
-                    self.b.angle_delta_y = 0;
-                    self.b.filter_intra_mode = None;
-                    self.predict_luma_for_screen(screen_tx, max_x, max_y);
-                    let s = satd(
-                        &self.f.source[0],
-                        c * 4,
-                        r * 4,
-                        &self.f.planes[0],
-                        screen_w,
-                        screen_h,
-                    );
-                    let mode_bits = sym_bits(&y_mode_cdf, usize::from(mode));
-                    y_candidates.push((mode, 0, None, s as f64 + lambda_satd * mode_bits));
-                }
-                y_candidates.sort_by(|a, b| a.3.total_cmp(&b.3));
-            }
-        }
         let top_k = match self.f.speed {
             SpeedPreset::Fast => 1,
             SpeedPreset::Medium | SpeedPreset::Thorough => {
@@ -2061,9 +2031,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         y_candidates.truncate(top_k);
 
-        // Slow and Thorough: refine angle_delta for the top directional mode and try filter_intra
-        // (enabled on Slow only) on DC.
-        if self.f.speed == SpeedPreset::Slow || self.f.thorough_intra {
+        // Refine angle_delta for the top directional mode and try filter_intra (enabled on Slow
+        // only) on DC.
+        if self.f.speed != SpeedPreset::Fast {
             if size >= BLOCK_8X8 && predict::is_directional(y_candidates[0].0) {
                 let top_dir = y_candidates[0].0;
                 let mut best_ad = (0i32, y_candidates[0].3);
@@ -3969,30 +3939,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         (_, _, false) => &[1, 2, 3, IDTX],
                     }
                 } else {
-                    match (set, self.f.speed, best_t.eob <= 2) {
-                        (_, SpeedPreset::Medium, _) if self.f.screen_content => &[1, 2, 3, IDTX],
-                        (1, SpeedPreset::Slow, _) => &TX_TYPE_INTRA_INV_SET1[1..],
-                        (1, SpeedPreset::Medium, true) => &[],
-                        (1, SpeedPreset::Medium, false) => {
-                            if best_t.eob > 8 && w.max(h) <= 8 {
-                                &[1]
-                            } else {
-                                &[]
-                            }
-                        }
-                        (1, _, true) => &[1, IDTX],
-                        (1, _, false) => &[1, 2, 3, IDTX],
-                        (_, SpeedPreset::Slow, _) => &TX_TYPE_INTRA_INV_SET2[1..],
-                        (_, SpeedPreset::Medium, true) => &[],
-                        (_, SpeedPreset::Medium, false) => {
-                            if best_t.eob > 8 && w.max(h) <= 8 {
-                                &[1]
-                            } else {
-                                &[]
-                            }
-                        }
-                        (_, _, true) => &[1],
-                        (_, _, false) => &[1, 2, 3],
+                    match (self.f.every_tx_type, set) {
+                        (true, 1) if self.f.screen_content => &[IDTX, 10, 11, 3, 1, 2],
+                        (true, 1) => &[10, 11, 3, 1, 2],
+                        (true, _) if self.f.screen_content => &[IDTX, 3, 1, 2],
+                        (true, _) => &[3, 1, 2],
+                        (false, _) if best_t.eob > 8 && w.max(h) <= 8 => &[1],
+                        (false, _) => &[],
                     }
                 };
                 let mut last_tried = DCT_DCT;
