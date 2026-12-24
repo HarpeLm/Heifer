@@ -4,6 +4,8 @@
 //! `x86-heic raw THREADS MS files.h265`: one HEVC picture to planes, against FFmpeg.
 //! `x86-heic enc THREADS MS files.ppm`: at the quality of each encoder closest to `Fast` at 60.
 //!
+//! `x86-heic time SPEED COUNT files.ppm`: the median ms of `COUNT` encodings at 60 on one thread.
+//!
 //! The first line of each file holds the times (ms, median) and the rest what proves that the
 //! builds of heifer and FFmpeg give the same samples.
 use std::{error::Error, hint::black_box, time::Instant};
@@ -92,8 +94,57 @@ fn closest(rgb: &[u8], target: f64, encode: &dyn Fn(u8) -> Vec<u8>) -> (u8, usiz
     best
 }
 
+/// The width, height and samples of a binary PPM, as FFmpeg writes it: "P6\nW H\n255\n" first.
+fn ppm(file: &str) -> Result<(u32, u32, Vec<u8>), Box<dyn Error>> {
+    let mut data = std::fs::read(file)?;
+    let mut ends = data.iter().enumerate().filter(|(_, b)| **b == b'\n');
+    let end = ends.nth(2).ok_or("no header")?.0;
+    let head = std::str::from_utf8(&data[..end])?.to_owned();
+    let mut size = head.split_whitespace().skip(1).map(str::parse::<u32>);
+    let (w, h) = (size.next().ok_or("width")??, size.next().ok_or("height")??);
+    Ok((w, h, data.split_off(end + 1)))
+}
+
+fn time(speed: &str, count: usize, files: &[String]) -> Result<(), Box<dyn Error>> {
+    use heifer::EncodeSpeed::{Fast, Fastest, Medium, Slow};
+    let speeds = [
+        ("fastest", Fastest),
+        ("fast", Fast),
+        ("medium", Medium),
+        ("slow", Slow),
+    ];
+    let speed = speeds.into_iter().find(|s| s.0 == speed).ok_or("speed")?.1;
+    let options = heifer::EncodeOptions::new()
+        .with_speed(speed)
+        .with_quality(60)
+        .with_max_threads(1);
+    for file in files {
+        let (w, h, rgb) = ppm(file)?;
+        let mut times = vec![];
+        let mut sum = 0;
+        for _ in 0..count {
+            let start = Instant::now();
+            let out = heifer::encode_rgb8(w, h, &rgb, &options)?;
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+            sum = fnv(out.iter().map(|&b| b.into()));
+        }
+        times.sort_by(f64::total_cmp);
+        let name = file.rsplit('/').next().unwrap_or(file);
+        println!(
+            "time\t{}\t{name}\t{:.3}\t{:.3}\t{sum:016x}",
+            std::env::args().nth(2).unwrap_or_default(),
+            times[count / 2],
+            times[0]
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "time" {
+        return time(&args[1], args[2].parse()?, &args[3..]);
+    }
     if args[0] == "versions" {
         unsafe { versions() };
         return Ok(());
