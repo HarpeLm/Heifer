@@ -1,0 +1,85 @@
+name: x86-64 HEIC bench
+
+# heifer against heic-rs, libheif and FFmpeg on HEIC, on GitHub's x86-64 machines. They are shared:
+# read the ratios, not the times, and compare several machines. The AVX2 build also gives AVX2 to
+# heic-rs: compare the builds of heifer through FFmpeg and libheif, which do not change.
+# base: the commit named "ci: base of the x86 trial", without the trial. auto: the trial.
+on:
+  push:
+    branches: ['bench/x86-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: x86-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # for the base
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libheif-dev libavcodec-dev libheif-examples libheif-plugin-x265 libheif-plugin-libde265
+      - name: Build heifer three times, and make the pictures
+        run: |
+          mkdir kit && cd benchmarks/x86-heic
+          SOURCES="$PWD/src-pictures" ./pictures.sh ../../kit/pictures > pictures.log 2>&1 & pictures=$!
+          # base: without the trial. auto: the trial, whose decoder picks AVX2 when it runs.
+          git worktree add -q "$PWD/base" "$(git log -1 --format=%H --grep='^ci: base of the x86 trial$')"
+          (cd base/benchmarks/x86-heic && cargo build --release --target-dir sse2) & sse2=$!
+          cargo build --release --target-dir auto
+          wait $sse2
+          (cd base/benchmarks/x86-heic && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2)
+          cp auto/release/x86-heic ../../kit/bench-auto
+          for b in sse2 avx2; do cp base/benchmarks/x86-heic/$b/release/x86-heic ../../kit/bench-$b; done
+          wait $pictures || { cat pictures.log; exit 1; }
+          tail -40 pictures.log
+      - run: tar cf kit.tar kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit
+          path: kit.tar
+          retention-days: 5
+
+  bench:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kit
+      - run: sudo apt-get update -q && sudo apt-get install -yq libheif1 libheif-plugin-libde265 libavcodec60
+      - name: Measure
+        run: |
+          tar xf kit.tar && cd kit
+          {
+            lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
+            ./bench-sse2 versions
+            case $GITHUB_REF_NAME in *dec*) modes='raw dec';; *enc*) modes=enc;; *) modes='raw dec enc';; esac
+            for threads in 1 4; do for mode in $modes; do for build in sse2 auto avx2; do
+              case $mode in dec) files=(pictures/*.heic);; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
+              echo "== $build"
+              # heic-rs takes its threads from rayon.
+              RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
+            done; done; done
+          } 2>&1 | tee result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.machine }}
+          path: kit/result.txt
