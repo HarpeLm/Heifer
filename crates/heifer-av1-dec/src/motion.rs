@@ -465,6 +465,8 @@ impl<S: Sample> Kind<S> for Pixels {
         block(rows);
         store_pixels(rows, w, max, out, out_stride);
     }
+    /// Out of line, as `average_w()`.
+    #[inline(never)]
     fn copy<const W: usize>(
         src: &[S],
         stride: usize,
