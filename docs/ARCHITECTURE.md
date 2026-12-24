@@ -162,14 +162,15 @@ path.
 
 ## Versioning and releases
 
-All crates are released in lockstep:
+A crate gets a new version only when it changes:
 
-- the workspace version lives once in the root `Cargo.toml`; every crate uses
-  `version.workspace = true`;
+- the version of the release lives in the root `Cargo.toml`: `heifer`, `heifer-cli` and
+  `heifer-js` have it. Every other crate has its own in its `Cargo.toml`;
 - path dependencies use exact `=X.Y.Z` constraints because crates use each other's
-  internals, which may change in any release;
-- one tag (`vX.Y.Z`) releases the whole suite. There are no per-crate tags and no
-  independent crate versions.
+  internals, which may change in any release. So a crate also gets a new version when a
+  crate it uses does. `scripts/check-versions.sh`, run by CI, checks both rules;
+- one tag (`vX.Y.Z`, the version of `heifer`) releases everything that has a new version.
+  There are no per-crate tags.
 
 Pushing the tag starts two workflows:
 
