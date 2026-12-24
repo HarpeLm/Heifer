@@ -1067,7 +1067,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
         if out.flip_lr {
             row[..w].reverse();
         }
-        add_rows_narrow(out.data, out.stride, log2w, &[0; 64][..h], &row, out.max);
+        add_row_narrow(out.data, out.stride, log2w, h, &row, out.max);
         return;
     }
     if cols == 1 && row_kind == Kind::Dct {
@@ -1086,7 +1086,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
         if out.flip_ud {
             column[..h].reverse();
         }
-        add_rows_narrow(out.data, out.stride, log2w, &column[..h], &[0; 64], out.max);
+        add_column_narrow(out.data, out.stride, log2w, &column[..h], out.max);
         return;
     }
     let (used, rows) = (rows, rows.next_multiple_of(N));
@@ -1186,41 +1186,78 @@ fn add_strip<const N: usize, S: Sample>(
     }
 }
 
-/// Adds `column[ i ] + row[ k ]` to sample `k` of row `i` of a block `1 << log2w` samples
-/// wide and `column.len()` rows high, as [`add_strip`] adds. `row` has at least that many values.
-pub(crate) fn add_rows_narrow<S: Sample>(
+/// Calls `$rows::<W, S>( $args )` for the `1 << $log2w` samples of the width of a block, so that its
+/// rows are changed in vectors as wide as they are.
+macro_rules! for_width {
+    ($log2w:expr, $rows:ident($($args:expr),*)) => {
+        match $log2w {
+            2 => $rows::<4, S>($($args),*),
+            3 => $rows::<8, S>($($args),*),
+            4 => $rows::<16, S>($($args),*),
+            5 => $rows::<32, S>($($args),*),
+            _ => $rows::<64, S>($($args),*),
+        }
+    };
+}
+
+/// Adds `row` to the `h` rows of a block `1 << log2w` samples wide, as [`add_strip`] adds. `row`
+/// has at least that many values.
+pub(crate) fn add_row_narrow<S: Sample>(
+    data: &mut [S],
+    stride: usize,
+    log2w: u32,
+    h: usize,
+    row: &[i16],
+    max: i16,
+) {
+    fn rows<const W: usize, S: Sample>(
+        data: &mut [S],
+        stride: usize,
+        h: usize,
+        row: &[i16],
+        max: i16,
+    ) {
+        // What rises and what falls, for the samples to stay in lanes of their own size.
+        let (mut rise, mut fall) = ([S::ZERO; W], [S::ZERO; W]);
+        for ((rise, fall), &v) in rise.iter_mut().zip(&mut fall).zip(&row[..W]) {
+            *rise = S::from_i16(v.clamp(0, max));
+            *fall = S::from_i16(v.saturating_neg().clamp(0, max));
+        }
+        let max = S::from_i16(max);
+        for px in data.chunks_mut(stride).take(h) {
+            let px: &mut [S; W] = px.first_chunk_mut().expect("W samples");
+            for k in 0..W {
+                px[k] = px[k]
+                    .saturating_add(rise[k])
+                    .min(max)
+                    .saturating_sub(fall[k]);
+            }
+        }
+    }
+    let max = max_of::<S>(max);
+    for_width!(log2w, rows(data, stride, h, row, max));
+}
+
+/// Adds `column[ i ]` to the samples of row `i` of a block `1 << log2w` samples wide and
+/// `column.len()` rows high, as [`add_strip`] adds.
+fn add_column_narrow<S: Sample>(
     data: &mut [S],
     stride: usize,
     log2w: u32,
     column: &[i16],
-    row: &[i16],
     max: i16,
 ) {
-    /// The rows `W` samples wide, so that they are added in vectors as wide as they are.
-    fn rows<const W: usize, S: Sample>(
-        data: &mut [S],
-        stride: usize,
-        column: &[i16],
-        row: &[i16],
-        max: i16,
-    ) {
-        let row: &[i16; W] = row.first_chunk().expect("W values");
+    fn rows<const W: usize, S: Sample>(data: &mut [S], stride: usize, column: &[i16], max: i16) {
         for (px, &c) in data.chunks_mut(stride).zip(column) {
             let px: &mut [S; W] = px.first_chunk_mut().expect("W samples");
-            let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c + row[k]));
+            let sum: [i16; W] = std::array::from_fn(|k| px[k].to_i16().saturating_add(c));
             for (px, sum) in px.iter_mut().zip(sum) {
                 *px = S::from_i16(sum.clamp(0, max));
             }
         }
     }
     let max = max_of::<S>(max);
-    match log2w {
-        2 => rows::<4, S>(data, stride, column, row, max),
-        3 => rows::<8, S>(data, stride, column, row, max),
-        4 => rows::<16, S>(data, stride, column, row, max),
-        5 => rows::<32, S>(data, stride, column, row, max),
-        _ => rows::<64, S>(data, stride, column, row, max),
-    }
+    for_width!(log2w, rows(data, stride, column, max));
 }
 
 /// The 2D inverse transform process: `dequant` holds the `min(32, w)` by `min(32, h)` dequantized
@@ -1679,7 +1716,7 @@ mod tests {
         assert!(cases > 2000, "{cases}");
     }
 
-    /// The constant rows of [`add_rows_8bit`] against [`add_strip`], at every width.
+    /// [`add_row_narrow`] and [`add_column_narrow`] against [`add_strip`], at every width.
     #[test]
     fn rows_add_as_strips_do() {
         for log2w in 2..=6 {
@@ -1690,9 +1727,9 @@ mod tests {
                     .map(|i| base.wrapping_add(i as u8))
                     .collect();
                 let mut by_rows = before.clone();
-                add_rows_narrow(&mut by_rows, stride, log2w, &[0; 5], &[dc; 64], 255);
+                add_row_narrow(&mut by_rows, stride, log2w, 5, &[dc; 64], 255);
                 let mut by_columns = before.clone();
-                add_rows_narrow(&mut by_columns, stride, log2w, &[dc; 5], &[0; 64], 255);
+                add_column_narrow(&mut by_columns, stride, log2w, &[dc; 5], 255);
                 let mut by_strips = before.clone();
                 // `add_strip` rounds by 4 bits first.
                 let strip = [[dc << 4; 4]; 5];
