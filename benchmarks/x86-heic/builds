@@ -1,5 +1,4 @@
 sse2 f861b685
 avx2 f861b685 -C target-cpu=x86-64-v3
-plain 97edd7f45b5b649c75593b57822f9963f9429eaa
-auto 2854e6a7aa59b9fbaa59b35d58090bc74fc2948e
-autov3 2854e6a7aa59b9fbaa59b35d58090bc74fc2948e -C target-cpu=x86-64-v3
+auto 6cf6b931
+autov3 6cf6b931 -C target-cpu=x86-64-v3
