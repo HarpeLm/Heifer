@@ -84,14 +84,16 @@ pub(crate) fn stats<T: Copy + Into<i32>>(
             let src = &src[y * src_stride + inner.start..][..inner.len()];
             add_shapes(rows, src, &mut shapes);
         }
-        for x in x0..x0 + w {
+        let line = &rec[y * rec_stride + x0..][..w];
+        let wanted = &src[y * src_stride + x0..][..w];
+        for (x, (&v, &s)) in line.iter().zip(wanted).enumerate() {
+            let err = i64::from(s.into() - i32::from(v));
+            bands[x % 4][usize::from(v >> shift) & 31] += (1 << 32) + err;
+        }
+        for x in (x0..inner.start).chain(inner.end..x0 + w) {
             let at = |x: usize, y: usize| i32::from(rec[y * rec_stride + x]);
             let v = at(x, y);
             let err = i64::from(src[y * src_stride + x].into() - v);
-            bands[x % 4][(v >> shift) as usize & 31] += (1 << 32) + err;
-            if inner.contains(&x) {
-                continue;
-            }
             for (class, (dx, dy)) in [(1i32, 0i32), (0, 1), (1, 1), (-1, 1)]
                 .into_iter()
                 .enumerate()
