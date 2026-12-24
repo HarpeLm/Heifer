@@ -4313,6 +4313,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn motion_field_entries_go_through_words() {
+        for mv in [[0, 0], [4095, -4095], [-4095, 4095], [-1, 7]] {
+            for ref_offset in [1, 31] {
+                let entry = field_mv(mv, ref_offset);
+                assert_ne!(entry, 0);
+                assert_eq!(unpack_field_mv(entry), (mv, ref_offset));
+            }
+        }
+    }
+
     /// Damaged streams have motion vectors that no frame keeps: `i16::MIN` has no absolute value.
     #[test]
     fn motion_vectors_out_of_range_are_not_kept() {
