@@ -2805,8 +2805,10 @@ const CDEF_LANES: usize = 16;
 const CDEF_PATCH: usize = 72;
 /// Above the last index of a patch: 68 rows of 72.
 const CDEF_PATCH_MASK: usize = 8191;
-/// Length of a patch, with the lanes read past the mask.
-const CDEF_PATCH_LEN: usize = CDEF_PATCH_MASK + 1 + CDEF_LANES;
+/// Length of 8 rows of 8 samples in a patch.
+const CDEF_PATCH_ROWS: usize = 7 * CDEF_PATCH + 8;
+/// Length of a patch, with the rows read past the mask.
+const CDEF_PATCH_LEN: usize = CDEF_PATCH_MASK + 1 + CDEF_PATCH_ROWS;
 
 /// Filters the `h` rows of `W` samples of a CDEF block that starts at `start`, [`CDEF_LANES`]
 /// samples at a time so that the loops vectorize. The primary taps follow `dir`.
@@ -2821,14 +2823,16 @@ fn cdef_rows<const W: usize, const PRI: bool, const SEC: bool, F: Sample, S: Sam
     stride: usize,
     h: usize,
 ) {
+    // 8 rows of 8 samples in `block`.
+    const ROWS: usize = 7 * 16 + 8;
     // The block and the 2 samples around it, in rows of 16.
-    let mut block = [F::ZERO; 256 + CDEF_LANES];
+    let mut block = [F::ZERO; 256 + ROWS];
     let rows = from[start - 2 * from_stride - 2..].chunks(from_stride);
     for (to, row) in block.chunks_exact_mut(16).zip(rows).take(h + 4) {
         to[..W].copy_from_slice(&row[..W]);
         to[W..W + 4].copy_from_slice(&row[W..W + 4]);
     }
-    cdef_block_rows::<W, 16, 255, { 256 + CDEF_LANES }, PRI, SEC, F, S>(
+    cdef_block_rows::<W, 16, 255, { 256 + ROWS }, ROWS, PRI, SEC, F, S>(
         &block,
         2 * 16 + 2,
         dir,
@@ -2852,9 +2856,17 @@ fn cdef_patch_rows<const W: usize, const PRI: bool, const SEC: bool, S: Sample>(
     stride: usize,
     h: usize,
 ) {
-    cdef_block_rows::<W, CDEF_PATCH, CDEF_PATCH_MASK, CDEF_PATCH_LEN, PRI, SEC, S, S>(
-        patch, start, dir, taps, out, x0, stride, h,
-    );
+    cdef_block_rows::<
+        W,
+        CDEF_PATCH,
+        CDEF_PATCH_MASK,
+        CDEF_PATCH_LEN,
+        CDEF_PATCH_ROWS,
+        PRI,
+        SEC,
+        S,
+        S,
+    >(patch, start, dir, taps, out, x0, stride, h);
 }
 
 /// The filter of [`cdef_rows`] on `block`, rows `STRIDE` apart, the block starting at `start`:
@@ -2866,6 +2878,7 @@ fn cdef_block_rows<
     const STRIDE: usize,
     const MASK: usize,
     const LEN: usize,
+    const ROWS: usize,
     const PRI: bool,
     const SEC: bool,
     F: Sample,
@@ -2887,26 +2900,31 @@ fn cdef_block_rows<
         let [oy, ox] = CDEF_DIRECTIONS[d & 7][k];
         oy * STRIDE as isize + ox
     };
-    let offsets = [0, 1].map(|k| [offset(dir, k), offset(dir + 6, k), offset(dir + 2, k)]);
-    let rows = CDEF_LANES / W;
-    assert!(x0 + W <= stride);
-    let mut row_start = start;
-    for y in (0..h).step_by(rows) {
-        let load = |off: isize| {
+    // The samples of the block moved by `off`, with a known length: nothing to check in the loop.
+    let moved = |off: isize| -> &[F; ROWS] {
+        let at = start.wrapping_add_signed(off) & MASK;
+        block[at..].first_chunk().expect("8 rows of the block")
+    };
+    let sides = |d: usize, k: usize| [moved(offset(d, k)), moved(-offset(d, k))];
+    let own = moved(0);
+    let around = [
+        [sides(dir, 0), sides(dir + 6, 0), sides(dir + 2, 0)],
+        [sides(dir, 1), sides(dir + 6, 1), sides(dir + 2, 1)],
+    ];
+    assert!(x0 + W <= stride && h <= 8);
+    for y in (0..h).step_by(CDEF_LANES / W) {
+        let load = |rows: &[F; ROWS]| {
             let mut lanes = [F::ZERO; CDEF_LANES];
             for (k, lanes) in lanes.as_chunks_mut::<W>().0.iter_mut().enumerate() {
-                let at = (row_start + k * STRIDE).wrapping_add_signed(off);
-                *lanes = *block[at & MASK..]
-                    .first_chunk()
-                    .expect("a row of the block");
+                *lanes = *rows[((y + k) & 7) * STRIDE..].first_chunk().expect("a row");
             }
             lanes
         };
-        let v = load(0);
+        let v = load(own);
         let filtered: [S; CDEF_LANES] = if size_of::<F>() == 1 {
-            cdef_narrow::<PRI, SEC, F, S>(v, &offsets, load, [pri, sec])
+            cdef_narrow::<PRI, SEC, ROWS, F, S>(v, &around, load, [pri, sec])
         } else {
-            cdef_wide::<PRI, SEC, F, S>(v, &offsets, load, [pri, sec])
+            cdef_wide::<PRI, SEC, ROWS, F, S>(v, &around, load, [pri, sec])
         };
         for (k, row) in filtered.as_chunks::<W>().0.iter().enumerate() {
             // The rows past the end of the picture have no place.
@@ -2915,17 +2933,20 @@ fn cdef_block_rows<
                 to.copy_from_slice(row);
             }
         }
-        row_start += rows * STRIDE;
     }
 }
 
-/// The filter of [`cdef_block_rows`] on the samples `v`, of 8 bits: `load` gives those at an
-/// offset.
+/// For the 2 distances, then the primary and the 2 secondary directions: the samples on both sides
+/// of those that CDEF filters.
+type CdefAround<'a, const ROWS: usize, F> = [[[&'a [F; ROWS]; 2]; 3]; 2];
+
+/// The filter of [`cdef_block_rows`] on the samples `v`, of 8 bits: `load` gives those of
+/// `around`.
 #[inline(always)]
-fn cdef_narrow<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
+fn cdef_narrow<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S: Sample>(
     v: [F; CDEF_LANES],
-    offsets: &[[isize; 3]; 2],
-    load: impl Fn(isize) -> [F; CDEF_LANES],
+    around: &CdefAround<'_, ROWS, F>,
+    load: impl Fn(&[F; ROWS]) -> [F; CDEF_LANES],
     [pri, sec]: [(F, u32, [i16; 2]); 2],
 ) -> [S; CDEF_LANES] {
     // What the taps add and take away: at most 12 × 15 + 12 × 4, so these sums fit in 8 bits.
@@ -2935,11 +2956,10 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
         // Sum the two symmetric primary taps at distance `k` before multiplying by `weight`,
         // halving NEON `mul`/`mla` count.
         let (strength, adj, weights) = pri;
-        for (k, offsets) in offsets.iter().enumerate() {
+        for (k, around) in around.iter().enumerate() {
             let weight = F::from_i16(weights[k]);
-            let off = offsets[0];
             let (mut m, mut l) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
-            for p in [load(off), load(-off)] {
+            for p in [load(around[0][0]), load(around[0][1])] {
                 for j in 0..CDEF_LANES {
                     let up = p[j].saturating_sub(v[j]);
                     let down = v[j].saturating_sub(p[j]);
@@ -2954,15 +2974,15 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
             }
         }
     } else {
-        for (k, offsets) in offsets.iter().enumerate() {
-            for (t, off) in offsets.iter().enumerate() {
+        for (k, around) in around.iter().enumerate() {
+            for (t, sides) in around.iter().enumerate() {
                 if if t == 0 { !PRI } else { !SEC } {
                     continue;
                 }
                 // Copied out, or the loop below does not vectorize.
                 let (strength, adj, weights) = if t == 0 { pri } else { sec };
                 let weight = F::from_i16(weights[k]);
-                for p in [load(*off), load(-off)] {
+                for p in [load(sides[0]), load(sides[1])] {
                     for j in 0..CDEF_LANES {
                         // constrain(), where one of `up` and `down` is 0.
                         let up = p[j].saturating_sub(v[j]);
@@ -2999,22 +3019,22 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
 /// [`cdef_narrow`] on samples of 16 bits, where differences and sums have a sign. Some may be
 /// [`UNAVAILABLE`].
 #[inline(always)]
-fn cdef_wide<const PRI: bool, const SEC: bool, F: Sample, S: Sample>(
+fn cdef_wide<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S: Sample>(
     v: [F; CDEF_LANES],
-    offsets: &[[isize; 3]; 2],
-    load: impl Fn(isize) -> [F; CDEF_LANES],
+    around: &CdefAround<'_, ROWS, F>,
+    load: impl Fn(&[F; ROWS]) -> [F; CDEF_LANES],
     [pri, sec]: [(F, u32, [i16; 2]); 2],
 ) -> [S; CDEF_LANES] {
     let mut sum = [0i16; CDEF_LANES];
     let (mut max, mut min) = (v, v);
-    for (k, offsets) in offsets.iter().enumerate() {
-        for (t, off) in offsets.iter().enumerate() {
+    for (k, around) in around.iter().enumerate() {
+        for (t, sides) in around.iter().enumerate() {
             if if t == 0 { !PRI } else { !SEC } {
                 continue;
             }
             let (strength, adj, weights) = if t == 0 { pri } else { sec };
             let weight = weights[k];
-            for p in [load(*off), load(-off)] {
+            for p in [load(sides[0]), load(sides[1])] {
                 for j in 0..CDEF_LANES {
                     // constrain(), where the limit of UNAVAILABLE is 0.
                     let far = p[j].abs_diff(v[j]) >> adj;
