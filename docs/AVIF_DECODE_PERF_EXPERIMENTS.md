@@ -260,51 +260,51 @@ Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défau
 
 | Catégorie | 1T | 4T | 10T |
 |---|---:|---:|---:|
-| Photos 12 bits | 0,62 → 0,60 | 0,65 → 0,58 | 0,68 → 0,54 |
-| Textures | 0,88 → 0,83 | 0,87 → 0,80 | 0,91 → 0,80 |
-| Photos sans perte | 0,91 → 0,87 | 0,89 → 0,81 | 0,93 → 0,85 |
-| Photos 8 bits, 1 ou 2 tuiles | 0,98 → 0,93 | 0,90 → 0,79 | 0,90 → 0,79 |
-| Photos 8 bits, 8 tuiles | 0,94 → 0,89 | 0,96 → 0,88 | 1,10 → 0,91 |
-| Photos 10 bits, 1 tuile | 1,05 → 0,99 | 0,97 → 0,80 | 0,90 → 0,80 |
-| Photos 10 bits, 8 tuiles | 0,96 → 0,90 | 1,03 → 0,87 | 1,20 → 0,90 |
-| Photos avec grain | 0,99 → 0,95 | 0,97 → 0,90 | 1,01 → 0,89 |
-| Petites images, 64 à 512 px | 0,99 → 0,92 | 0,88 → 0,66 | 0,71 → 0,54 |
-| Captures de jeux | 0,99 → 0,94 | 0,97 → 0,84 | 0,91 → 0,82 |
-| Images détourées 4:4:4 | 1,03 → 0,98 | 1,02 → 0,90 | 0,92 → 0,85 |
-| Icônes | 1,10 → 0,96 | 0,95 → 0,85 | 0,88 → 0,79 |
+| Photos 12 bits | 0,62 → 0,59 | 0,65 → 0,58 | 0,68 → 0,54 |
+| Textures | 0,88 → 0,83 | 0,87 → 0,80 | 0,91 → 0,79 |
+| Photos sans perte | 0,91 → 0,86 | 0,89 → 0,80 | 0,93 → 0,84 |
+| Photos 8 bits, 1 ou 2 tuiles | 0,98 → 0,94 | 0,90 → 0,79 | 0,90 → 0,79 |
+| Photos 8 bits, 8 tuiles | 0,94 → 0,90 | 0,96 → 0,87 | 1,10 → 0,91 |
+| Photos 10 bits, 1 tuile | 1,05 → 0,98 | 0,97 → 0,79 | 0,90 → 0,78 |
+| Photos 10 bits, 8 tuiles | 0,96 → 0,90 | 1,03 → 0,88 | 1,20 → 0,90 |
+| Photos avec grain | 0,99 → 0,95 | 0,97 → 0,87 | 1,01 → 0,89 |
+| Petites images, 64 à 512 px | 0,99 → 0,92 | 0,88 → 0,66 | 0,71 → 0,53 |
+| Captures de jeux | 0,99 → 0,94 | 0,97 → 0,83 | 0,91 → 0,81 |
+| Images détourées 4:4:4 | 1,03 → 0,97 | 1,02 → 0,90 | 0,92 → 0,85 |
+| Icônes | 1,10 → 0,96 | 0,95 → 0,84 | 0,88 → 0,77 |
 | Photos avec restauration | 1,11 → 1,00 | 1,03 → 0,79 | 0,95 → 0,79 |
-| Photo très compressée (q20) | 1,16 → 1,00 | 1,17 → 0,99 | 1,07 → 0,99 |
-| Écrans et images de synthèse | 1,08 → 0,94 | 1,12 → 0,92 | 1,12 → 0,89 |
-| 39 Mpx, 16 tuiles | 0,94 → 0,91 | 1,01 → 0,91 | 1,21 → 0,96 |
-| Super-résolution | 1,88 → 0,55 | 1,61 → 0,74 | 1,36 → 0,73 |
+| Photo très compressée (q20) | 1,16 → 1,01 | 1,17 → 1,00 | 1,07 → 0,99 |
+| Écrans et images de synthèse | 1,08 → 0,93 | 1,12 → 0,91 | 1,12 → 0,88 |
+| 39 Mpx, 16 tuiles | 0,94 → 0,91 | 1,01 → 0,91 | 1,21 → 0,95 |
+| Super-résolution | 1,88 → 0,55 | 1,61 → 0,73 | 1,36 → 0,73 |
 
 ### Résultat : vidéos (`decode_ahead`)
 
 | Extrait | 1T | 4T | 10T |
 |---|---:|---:|---:|
-| `h1_aerial_svt` | 1,46 → 1,15 | 1,03 → 0,82 | 1,09 → 0,79 |
-| `h2_rush_svt` | 1,39 → 1,14 | 1,27 → 0,92 | 1,26 → 0,82 |
-| `h3_ducks_svt` | 1,24 → 1,03 | 0,94 → 0,83 | 0,90 → 0,67 |
-| `h4_minecraft_svt` | 1,12 → 0,98 | 0,68 → 0,62 | 0,77 → 0,68 |
-| `h5_screen_svt` | 1,22 → 1,05 | 1,00 → 0,91 | 1,06 → 0,92 |
-| `h6_aerial_aom_2tiles` | 1,50 → 1,26 | 1,53 → 1,14 | 1,63 → 1,02 |
-| `v1_vid` | 1,41 → 1,17 | 0,88 → 0,67 | 0,97 → 0,70 |
-| `v2_vid10b` | 1,26 → 0,97 | 0,78 → 0,58 | 0,89 → 0,63 |
-| `v3_vid_hq` | 1,29 → 1,06 | 0,92 → 0,68 | 1,06 → 0,83 |
-| `v4_svt` | 1,41 → 1,15 | 1,04 → 0,78 | 1,04 → 0,84 |
-| `v5_svt10b_grain` | 1,33 → 1,26 | 0,99 → 0,82 | 1,07 → 0,82 |
-| `v6_move` | 1,38 → 1,25 | 1,10 → 0,89 | 1,23 → 1,01 |
-| `v7_move_tiles` | 1,37 → 1,21 | 1,48 → 1,16 | 1,60 → 1,10 |
-| `v8_sea` | 1,28 → 1,19 | 0,92 → 0,86 | 0,98 → 0,93 |
-| **Moyenne géométrique** | **1,33 → 1,13** | **1,02 → 0,82** | **1,09 → 0,83** |
+| `h1_aerial_svt` | 1,46 → 1,11 | 1,03 → 0,75 | 1,09 → 0,78 |
+| `h2_rush_svt` | 1,39 → 1,12 | 1,27 → 0,97 | 1,26 → 0,97 |
+| `h3_ducks_svt` | 1,24 → 1,00 | 0,94 → 0,72 | 0,90 → 0,66 |
+| `h4_minecraft_svt` | 1,12 → 0,97 | 0,68 → 0,57 | 0,77 → 0,68 |
+| `h5_screen_svt` | 1,22 → 1,01 | 1,00 → 0,84 | 1,06 → 0,87 |
+| `h6_aerial_aom_2tiles` | 1,50 → 1,22 | 1,53 → 1,09 | 1,63 → 0,98 |
+| `v1_vid` | 1,41 → 1,15 | 0,88 → 0,66 | 0,97 → 0,66 |
+| `v2_vid10b` | 1,26 → 1,02 | 0,78 → 0,58 | 0,89 → 0,61 |
+| `v3_vid_hq` | 1,29 → 1,10 | 0,92 → 0,67 | 1,06 → 0,85 |
+| `v4_svt` | 1,41 → 1,10 | 1,04 → 0,78 | 1,04 → 0,83 |
+| `v5_svt10b_grain` | 1,33 → 1,14 | 0,99 → 0,84 | 1,07 → 0,89 |
+| `v6_move` | 1,38 → 1,16 | 1,10 → 0,88 | 1,23 → 0,96 |
+| `v7_move_tiles` | 1,37 → 1,15 | 1,48 → 1,18 | 1,60 → 1,16 |
+| `v8_sea` | 1,28 → 1,16 | 0,92 → 0,86 | 0,98 → 0,92 |
+| **Moyenne géométrique** | **1,33 → 1,10** | **1,02 → 0,80** | **1,09 → 0,83** |
 
 ### Résultat : 3 412 images AVIF du web
 
 | | 1T | 4T | 10T |
 |---|---:|---:|---:|
-| Temps total | 1,02 → 0,97 | 0,93 → 0,83 | 0,91 → 0,80 |
-| Moyenne géométrique, image par image | 1,08 → 1,03 | 0,93 → 0,80 | 0,84 → 0,71 |
-| Images où heifer est plus rapide | 29 → 46 % | 77 → 92 % | 85 → 96 % |
+| Temps total | 1,02 → 0,96 | 0,93 → 0,82 | 0,91 → 0,80 |
+| Moyenne géométrique, image par image | 1,08 → 1,02 | 0,93 → 0,79 | 0,84 → 0,71 |
+| Images où heifer est plus rapide | 29 → 49 % | 77 → 93 % | 85 → 96 % |
 
 **Pixels** : 2 496 comparaisons au bit près avec dav1d sur 1, 4 et 10 threads, et 3 412 images du web, sans aucune différence.
 
@@ -316,12 +316,13 @@ Apple M5 (4 cœurs performants, 6 cœurs économes), profil `release` par défau
 4. **CDEF** : directions de 8 blocs à la fois en vecteurs ; sommes sans recentrage des échantillons ; une seule vérification de bornes par bloc.
 5. **Restauration** : Wiener à 5 coefficients quand les coefficients extérieurs sont nuls ; bandes à cheval sur deux rangées restaurées sur place.
 6. **Vidéo à tuiles** : donner les vecteurs et les CDF avant la fin de la lecture (`-17 %` à 10 threads), lire d'abord la tuile que les autres images attendent, filtrer chaque rangée dès qu'elle est lue (`-7 %` sur l'extrait à 4 tuiles), filtrer les rangées dans n'importe quel ordre et faire le champ de mouvement avant les tuiles (`-7 %` sur le même).
-7. **Mouvement** : filtres avec juste le nombre de coefficients utile (`-2,2 %`), déformations dont les lignes partagent leur filtre (`-4 %`), blocs à cheval sur deux bandes lus sur place (la copie prenait 13 % du temps processeur d'un extrait à 4 threads), filtres sur des échantillons non signés, les deux plans de chroma préparés ensemble, vecteurs temporels lus par rangée : ensemble, `-4,5 %` sur 14 extraits à 1 thread.
+7. **Mouvement** : filtres avec juste le nombre de coefficients utile (`-2,2 %`), déformations dont les lignes partagent leur filtre (`-4 %`), blocs à cheval sur deux bandes lus sur place (la copie prenait 13 % du temps processeur d'un extrait à 4 threads), filtres sur des échantillons non signés, les deux plans de chroma préparés ensemble, vecteurs temporels lus par rangée : ensemble, `-4,5 %` sur 14 extraits à 1 thread. Puis moyenne de deux copies faite sans passer par 16 bits, et aucune prédiction sous la dernière rangée de blocs (`-1,3 %` ensemble).
 8. **Petites opérations** : transpositions des petits blocs (`-0,7 %`), DC avec la largeur connue à la compilation, contextes des coefficients par table, DC seul lu sans appel, CfL en 16 bits (`-1,3 %` en 4:4:4), carrés du déblocage centrés sur les bords (`-0,4` à `-0,7 %` avec le CfL).
 9. **Mémoire** : deux rangées de blocs par tuile au lieu de toute l'image, étapes de peinture de 24 octets au lieu de 128, filtres dans l'image elle-même. Une photo de 21 Mpx passe de `151` à `75 Mo` à 4 threads et de `157` à `79 Mo` à 10 (dav1d : `73` et `75`). La vidéo à 2 tuiles passe de `112` à `86 Mo` à 10 threads au fil de la nuit.
 10. **Une image inter à la fois** (`decode_native`) : elle passe par les tâches de `decode_ahead`, ce qui retire 750 lignes et 14 % du temps à 4 et 10 threads.
 11. **Images en avance** : lire d'abord les symboles que les images suivantes attendent, mais pour un thread de moins que leur nombre. Pour toutes, 4 threads gagnaient encore 1,5 % et prenaient 3 à 7 Mo de plus.
-12. **Milliers de petites tuiles** : quelques tuiles ouvertes à la fois. Un fichier de 128 Ko demandait 837 Mo, il en prend 117 à 130.
+12. **Mémoire des images précédentes** : sur 1 thread, une image est décodée dans celle d'une image qui ne sert plus. Avec les deux vecteurs d'une pile comparés à la fois et les niveaux de déblocage lus aux seuls bords : `-2,1 %`, pour 0,4 Mo de plus.
+13. **Milliers de petites tuiles** : quelques tuiles ouvertes à la fois. Un fichier de 128 Ko demandait 837 Mo, il en prend 117 à 130.
 
 ### Ce qui n'a rien donné (annulé)
 
@@ -329,10 +330,10 @@ La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEA
 
 ### Où dav1d reste devant
 
-- **Vidéo, 1 thread** : 13 % de plus en moyenne sur 14 extraits, de 0,97 à 1,26. L'écart est réparti entre la compensation de mouvement et les filtres. heifer exécute environ 1,3 à 1,5 fois plus d'instructions, faute d'instructions NEON que le Rust sûr n'atteint pas.
+- **Vidéo, 1 thread** : 10 % de plus en moyenne sur 14 extraits, de 0,97 à 1,22. L'écart est réparti entre la compensation de mouvement et les filtres. heifer exécute environ 1,3 à 1,5 fois plus d'instructions, faute d'instructions NEON que le Rust sûr n'atteint pas.
 - **Vidéo à tuiles** : proche de son rapport sur 1 thread, donc limitée par lui.
 - **Photos très filtrées, 1 thread** : une quinzaine d'images prises une à une restent entre 1,00 et 1,05. Le noyau CDEF en 8 bits occupe déjà les 4 unités vectorielles du M5.
-- **Images du web, 1 thread** : devant au total, mais 3 % derrière en moyenne géométrique : encore plus lent sur un peu plus de la moitié des images.
+- **Images du web, 1 thread** : devant au total, mais 2 % derrière en moyenne géométrique : encore plus lent sur un peu plus de la moitié des images.
 - **Mémoire** : la plupart des vidéos en prennent plus que dav1d à 4 et 10 threads, et quelques images fixes de 0,4 à 1,7 Mo de plus.
 - **x86-64** : dav1d est 2 à 3,6 fois plus rapide (machines de GitHub, avant les derniers changements).
 - **Non mesuré** : la mémoire sous Linux.
