@@ -612,7 +612,7 @@ fn center<S: Sample, const N: usize>(
 fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
     src: &[S::Centered],
     stride: usize,
-    taps: [i8; T],
+    taps: &[i8; T],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
@@ -622,9 +622,9 @@ fn horizontal<S: Sample, const W: usize, const N: usize, const T: usize>(
     match shift {
         // The shift of 8-bit samples before a vertical filter.
         2 if size_of::<S>() == 1 => {
-            horizontal_by::<S, W, N>(src, stride, &taps, |_| start, 2, out);
+            horizontal_by::<S, W, N>(src, stride, taps, |_| start, 2, out);
         }
-        _ => horizontal_by::<S, W, N>(src, stride, &taps, |_| start, shift, out),
+        _ => horizontal_by::<S, W, N>(src, stride, taps, |_| start, shift, out),
     }
 }
 
@@ -650,14 +650,14 @@ fn horizontal_long<S: Sample, const W: usize, const N: usize>(
 fn horizontal_end<S: Sample, const W: usize, const N: usize>(
     src: &[S::Centered],
     stride: usize,
-    taps: [i8; 2],
+    taps: &[i8; 2],
     shift: u32,
     out: &mut [[i16; W]],
 ) {
     let start = |sums: &[i16; N]| sums.map(|v| S::Acc::new(v.into()));
     match shift {
-        2 if size_of::<S>() == 1 => horizontal_by::<S, W, N>(src, stride, &taps, start, 2, out),
-        _ => horizontal_by::<S, W, N>(src, stride, &taps, start, shift, out),
+        2 if size_of::<S>() == 1 => horizontal_by::<S, W, N>(src, stride, taps, start, 2, out),
+        _ => horizontal_by::<S, W, N>(src, stride, taps, start, shift, out),
     }
 }
 
@@ -733,10 +733,22 @@ fn vertical_by<A: Acc, const W: usize, const N: usize, const T: usize>(
     }
 }
 
-/// The `T` taps in the middle, halved.
+/// `Subpel_Filters`, whose taps are all even, halved.
+static HALF_FILTERS: [[[i8; 8]; 16]; 6] = {
+    let mut taps = [[[0; 8]; 16]; 6];
+    let mut i = 0;
+    while i < 6 * 16 * 8 {
+        let (filter, at, t) = (i / 128, i / 8 % 16, i % 8);
+        taps[filter][at][t] = (SUBPEL_FILTERS[filter][at][t] >> 1) as i8;
+        i += 1;
+    }
+    taps
+};
+
+/// The `T` taps in the middle.
 #[inline(always)]
-fn half<const T: usize>(taps: &[i16; 8]) -> [i8; T] {
-    std::array::from_fn(|t| (taps[(8 - T) / 2 + t] >> 1) as i8)
+fn middle<const T: usize>(taps: &[i8; 8]) -> &[i8; T] {
+    taps[(8 - T) / 2..].first_chunk().expect("T taps")
 }
 
 /// The block inter prediction process (§7.11.3.4) from a reference of the frame's size: `w`×`h`
@@ -784,10 +796,10 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     };
     let (fx, fy) = ((x >> 6 & 15) as usize, (y >> 6 & 15) as usize);
     let (x, y) = (x >> 10, y >> 10);
-    let taps_h = &SUBPEL_FILTERS[narrow(filters[1], w)][fx];
-    let taps_v = &SUBPEL_FILTERS[narrow(filters[0], h)][fy];
+    let taps_h = &HALF_FILTERS[narrow(filters[1], w)][fx];
+    let taps_v = &HALF_FILTERS[narrow(filters[0], h)][fy];
     // The taps from the first to the last that is not 0, and how many samples come before.
-    let long = |taps: &[i16; 8]| match () {
+    let long = |taps: &[i8; 8]| match () {
         () if taps[0] != 0 || taps[7] != 0 => (8, 3),
         () if taps[1] != 0 || taps[6] != 0 => (6, 2),
         () => (4, 1),
@@ -806,12 +818,12 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
     let filter_v = |rows: &[[i16; W]], shift: u32, wide: bool, out: &mut [[i16; W]]| {
         let round = (1 << (shift - 1)) - (K::BIAS << shift);
         match (long_v, wide) {
-            (8, true) => vertical::<S, i32, W, E, 8>(rows, &half(taps_v), round, shift, out),
-            (6, true) => vertical::<S, i32, W, E, 6>(rows, &half(taps_v), round, shift, out),
-            (_, true) => vertical::<S, i32, W, E, 4>(rows, &half(taps_v), round, shift, out),
-            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, &half(taps_v), round, shift, out),
-            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, &half(taps_v), round, shift, out),
-            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, &half(taps_v), round, shift, out),
+            (8, true) => vertical::<S, i32, W, E, 8>(rows, middle(taps_v), round, shift, out),
+            (6, true) => vertical::<S, i32, W, E, 6>(rows, middle(taps_v), round, shift, out),
+            (_, true) => vertical::<S, i32, W, E, 4>(rows, middle(taps_v), round, shift, out),
+            (8, false) => vertical::<S, S::Acc, W, N, 8>(rows, middle(taps_v), round, shift, out),
+            (6, false) => vertical::<S, S::Acc, W, N, 6>(rows, middle(taps_v), round, shift, out),
+            (_, false) => vertical::<S, S::Acc, W, N, 4>(rows, middle(taps_v), round, shift, out),
         }
     };
     let mut filter_h = |src: &[S], stride: usize, round: i32, shift: u32, out: &mut [[i16; W]]| {
@@ -825,13 +837,14 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize, const E: u
         };
         match long_h {
             8 if size_of::<S>() == 1 => {
-                let [first @ .., a, b] = half::<8>(taps_h);
+                let first = taps_h.first_chunk().expect("6 taps");
+                let end = taps_h.last_chunk().expect("2 taps");
                 horizontal::<S, W, N, 6>(src, to, first, round, 0, out);
-                horizontal_end::<S, W, N>(&src[6..], to, [a, b], shift, out);
+                horizontal_end::<S, W, N>(&src[6..], to, end, shift, out);
             }
-            8 => horizontal_long::<S, W, N>(src, to, &half::<8>(taps_h), round, shift, out),
-            6 => horizontal::<S, W, N, 6>(src, to, half(taps_h), round, shift, out),
-            _ => horizontal::<S, W, N, 4>(src, to, half(taps_h), round, shift, out),
+            8 => horizontal_long::<S, W, N>(src, to, taps_h, round, shift, out),
+            6 => horizontal::<S, W, N, 6>(src, to, middle(taps_h), round, shift, out),
+            _ => horizontal::<S, W, N, 4>(src, to, middle(taps_h), round, shift, out),
         }
     };
     let (x_left, y_above) = (x - left, y - above);
