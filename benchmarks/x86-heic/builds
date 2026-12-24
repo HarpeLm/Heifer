@@ -1,4 +1,6 @@
 sse2 f861b685
 avx2 f861b685 -C target-cpu=x86-64-v3
-auto 90e73e79
-old 90e73e79
+auto 9127b174
+twice 9284757b
+base 7b16fad0
+oldbase 7b16fad0
