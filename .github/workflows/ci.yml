@@ -74,7 +74,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # for the baseline commit
+          fetch-depth: 0 # for the baseline commit and the tags
+      - run: ./scripts/check-versions.sh
       - id: version
         shell: bash
         run: |
