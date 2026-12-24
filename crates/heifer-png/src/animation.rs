@@ -530,9 +530,11 @@ mod tests {
     #[test]
     fn animations_have_limits() {
         let file = animation(Some(&[0; 5]), &[], u32::MAX >> 1);
-        let mut options = Options::default();
         // Three times the canvas and the frame to give, of 8 bytes, the data and a row.
-        options.max_alloc = 4 * 8 + 5 + 4;
+        let mut options = Options {
+            max_alloc: 4 * 8 + 5 + 4,
+            ..Options::default()
+        };
         assert!(Animation::<u8>::new(&file, &options).is_ok());
         options.max_alloc -= 1;
         assert!(matches!(
