@@ -3423,6 +3423,7 @@ fn cut<const N: usize, T>(mut rows: [&[T]; N], n: usize) -> [&[T]; N] {
 
 /// Applies the symmetric filter whose first 4 taps are `f`, each reading from one slice.
 #[inline(always)]
+#[allow(clippy::needless_range_loop)] // An iterator over `out` leaves its last samples out of the vectors.
 fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
     let n = out.len();
     let [a, b, c, d, e, g, h] = cut(taps, n);
