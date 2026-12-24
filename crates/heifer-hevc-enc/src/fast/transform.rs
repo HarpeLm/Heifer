@@ -241,6 +241,10 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
 
 /// Sum of absolute Hadamard-transformed differences of an 8×8 block of up to 8 bits, on the scale
 /// of a sum of absolute differences. `block` is lost.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
     /// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples
@@ -249,6 +253,7 @@ pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
     ///
     /// Not inlined: next to the other steps, the compiler takes the buffers apart into single
     /// samples and loses the vector loop.
+    #[cfg_attr(target_arch = "x86_64", multiversion::inherit_target)]
     #[inline(never)]
     fn halves(from: &[i16; 64], to: &mut [i16; 64]) {
         let (a, b) = from.split_at(32);
