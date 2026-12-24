@@ -454,22 +454,7 @@ impl<S: Sample> FrameState<'_, S> {
         let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
         let run_edges =
             |plane: usize, pass: usize, bands: &mut [Band<'_, S>], rows: std::ops::Range<usize>| {
-                if self.tile_areas.is_empty() {
-                    self.deblock_area(plane, pass, rows, 0..self.mi_cols, bands, &levels, &limits);
-                    return;
-                }
-                // Rows of the same 64 samples are in the same tiles.
-                let step = if pass == 0 {
-                    16
-                } else {
-                    1 << self.sub(plane).1
-                };
-                for row in rows.clone().step_by(step) {
-                    for cols in self.columns_left(pass, row) {
-                        let rows = row..(row + step).min(rows.end);
-                        self.deblock_area(plane, pass, rows, cols, bands, &levels, &limits);
-                    }
-                }
+                self.deblock_area(plane, pass, rows, 0..self.mi_cols, bands, &levels, &limits);
             };
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
             for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
@@ -497,73 +482,6 @@ impl<S: Sample> FrameState<'_, S> {
             }
         });
         self.planes = planes;
-    }
-
-    /// Deblocks the edges of a tile whose filters stay in it, 64 columns from its sides: what the
-    /// neighbours change there is not known yet. `columns_left()` gives the others.
-    pub(super) fn deblock_inside(&mut self) {
-        let lf = &self.fh.loop_filter;
-        let (rows, cols) = (self.mi_row0..self.mi_row_end, self.mi_col0..self.mi_col_end);
-        if (lf.level[0] == 0 && lf.level[1] == 0) || cols.len() < 2 * TILE_MARGIN {
-            return;
-        }
-        let fh = self.fh;
-        let levels = self.deblock_uniform_levels();
-        let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
-        let first_col = cols.start + TILE_MARGIN;
-        let mut planes = std::mem::take(&mut self.planes);
-        let mut bands: Vec<_> = planes
-            .iter_mut()
-            .map(|p| Band {
-                data: &mut p.data,
-                first: p.y0,
-                stride: p.stride,
-            })
-            .collect();
-        for group in filter_planes(self.num_planes, self.fh.loop_filter.level, levels) {
-            let plane = group.start;
-            let bands = &mut bands[group];
-            let sy = self.sub(plane).1;
-            for start in rows.clone().step_by(16) {
-                for pass in 0..2 {
-                    let end = if pass == 0 {
-                        cols.end
-                    } else {
-                        last_inside(&cols)
-                    };
-                    // The edges on the first row of the tile are not inside.
-                    let skip = if pass == 1 && start == rows.start {
-                        1 << sy
-                    } else {
-                        0
-                    };
-                    let rows = start + skip..(start + 16).min(rows.end);
-                    let cols = first_col..end;
-                    self.deblock_area(plane, pass, rows, cols, bands, &levels, &limits);
-                }
-            }
-        }
-        self.planes = planes;
-        self.deblocked_inside = true;
-    }
-
-    /// The columns of `row` whose edges `deblock_inside()` did not filter.
-    fn columns_left(&self, pass: usize, row: usize) -> Vec<std::ops::Range<usize>> {
-        let mut left = Vec::new();
-        for (rows, cols, inside) in &self.tile_areas {
-            if !rows.contains(&row) {
-                continue;
-            }
-            if !inside || (pass == 1 && row == rows.start) {
-                left.push(cols.clone());
-                continue;
-            }
-            left.push(cols.start..cols.start + TILE_MARGIN);
-            if pass == 1 {
-                left.push(last_inside(cols)..cols.end);
-            }
-        }
-        left
     }
 
     /// Deblocks the edges of a pass that start in `rows` and `cols`.
@@ -1221,14 +1139,6 @@ impl<S: Sample> FrameState<'_, S> {
             src.left = next_left;
         }
     }
-}
-
-/// Units `deblock_inside()` leaves at the sides of a tile: the largest transform.
-const TILE_MARGIN: usize = 16;
-
-/// The column where `deblock_inside()` stops along horizontal edges: no transform crosses it.
-fn last_inside(cols: &std::ops::Range<usize>) -> usize {
-    (cols.end - TILE_MARGIN) & !(TILE_MARGIN - 1)
 }
 
 /// Rows `first..` of a plane, as far as the band goes.
