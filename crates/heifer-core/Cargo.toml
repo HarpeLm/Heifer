@@ -2,7 +2,7 @@
 name = "heifer-core"
 description = "Types shared by the Heifer image codecs: RGBA images, samples, decode cancellation and progress — no dependencies, no unsafe code"
 readme = "README.md"
-version.workspace = true
+version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
