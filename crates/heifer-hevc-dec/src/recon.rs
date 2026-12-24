@@ -1410,9 +1410,11 @@ fn predict_lines_of<const N: usize>(
             line.copy_from_slice(&refs[start..start + N]);
         } else {
             let near = &refs[start..start + N + 1];
-            for (x, o) in line.iter_mut().enumerate() {
+            let mut out = [0i32; N];
+            for (x, o) in out.iter_mut().enumerate() {
                 *o = ((32 - fact) * near[x] + fact * near[x + 1] + 16) >> 5;
             }
+            *line = out;
         }
     }
     if transposed {
@@ -1457,17 +1459,20 @@ fn store_block_of<const N: usize, T: PlaneSample>(
     let rows = block.chunks_mut(stride).zip(pred.as_chunks::<N>().0);
     if let Some(residual) = residual {
         for ((row, p), r) in rows.zip(residual.as_chunks::<N>().0) {
-            let row: &mut [T] = &mut row[..N];
+            // Through an array: in a closure, the compiler does not know that `row` is apart.
+            let mut line = [T::default(); N];
             for x in 0..N {
-                row[x] = T::from_clamped(p[x] + r[x], max);
+                line[x] = T::from_clamped(p[x] + r[x], max);
             }
+            row[..N].copy_from_slice(&line);
         }
     } else {
         for (row, p) in rows {
-            let row: &mut [T] = &mut row[..N];
+            let mut line = [T::default(); N];
             for x in 0..N {
-                row[x] = T::from_clamped(p[x], max);
+                line[x] = T::from_clamped(p[x], max);
             }
+            row[..N].copy_from_slice(&line);
         }
     }
 }
