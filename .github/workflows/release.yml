@@ -326,8 +326,10 @@ jobs:
         uses: rust-lang/crates-io-auth-action@v1
       - name: Publish workspace crates to crates.io
         run: |
-          ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          # Each crate has its own version: those that did not change are already published.
+          meta=$(cargo metadata --no-deps --format-version 1)
           for pkg in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-tiff heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+            ver=$(jq -r --arg pkg "$pkg" '.packages[] | select(.name == $pkg).version' <<< "$meta")
             if curl -sfA "heifer-release-ci (https://github.com/HarpeLm/Heifer)" "https://crates.io/api/v1/crates/$pkg/$ver" >/dev/null; then
               echo "$pkg@$ver already published, skipping"
             else
