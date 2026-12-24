@@ -96,7 +96,7 @@ BD-rate of heifer's HEVC encoder against x265 (PSNR 6:1:1 and SSIM on YUV, photo
 | `medium` | -2.0% | -7.5% |
 | `slow` | +0.3% | -8.6% |
 
-## HEIC encoding in the next release
+## HEIC encoding in 1.10.0
 
 The code of commit 82a619f2 (23 December 2026) against `heic-rs` 0.2.0 and x265 4.3 (through `heif-enc`), on an Apple M5. Sizes: 66 pictures that were not used to tune the encoder (photos, games, screenshots, textures, cutouts, icons, synthetic), BD-rate at equal SSIM of luma, negative when heifer's files are smaller. Speeds: 15 of these pictures and 3 of 6 to 28 MP, at about 40 dB, in memory against `heic-rs` and for the whole command against x265 (`heif-enc` reads an uncompressed PNG and heifer raw pixels, which favours heifer a little).
 
