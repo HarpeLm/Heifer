@@ -56,6 +56,16 @@ jobs:
           done | tee ../../kit/sizes.txt
           wait $pictures || { cat pictures.log; exit 1; }
           tail -40 pictures.log
+          # Like a phone: 4032x3024 in 48 tiles of 512x512, by an encoder patched for that size.
+          cli="$PWD/base/cli/release/heifer"; cp "$cli" "$PWD/heifer-cli"; encode=base/crates/heifer/src/encode.rs
+          sed -i 's/side.div_ceil(count).next_multiple_of(64)/count.min(1) * 512/; s/(2048, 1 << 21)/(512, 1 << 18)/' $encode
+          (cd base && git diff --stat && cargo build --release -p heifer-cli --target-dir cli)
+          for p in deer hdr cathedral flower_foveon; do
+            ffmpeg -v error -y -i "src-pictures/$p.ppm" -vf scale=4032:3024:flags=lanczos big.png < /dev/null
+            "$cli" big.png "../../kit/pictures/$p-grid.heic" -q 70
+            ./heifer-cli "src-pictures/$p.png" "../../kit/pictures/$p-avif.avif" -q 70
+          done
+          "$cli" info ../../kit/pictures/deer-grid.heic; ls -l ../../kit/pictures/*-{grid,avif}.*
       - run: tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
@@ -65,13 +75,27 @@ jobs:
 
   # The AVX2 code only runs here: the conformance streams check every plane.
   test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+      - run: rustc -vV | grep host; pwsh -c '"AVX2 " + [System.Runtime.Intrinsics.X86.Avx2]::IsSupported'
       - run: ./scripts/fetch-fixtures.sh
-      - run: grep -c avx2 /proc/cpuinfo && cargo test --release --all-features -p heifer-hevc-dec -p heifer
+      - run: cargo test --release --all-features -p heifer-hevc-dec -p heifer
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.88
+      - run: rustc -V && cargo check --locked -p heifer-hevc-dec -p heifer --all-features --all-targets
+      - run: cargo check --locked -p heifer --no-default-features --features heic
+      - run: cargo check --locked -p heifer --no-default-features --features avif,image
 
   bench:
     needs: prepare
@@ -85,7 +109,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: kit
-      - run: sudo apt-get update -q && sudo apt-get install -yq libheif1 libheif-plugin-libde265 libavcodec60
+      - run: sudo apt-get update -q && sudo apt-get install -yq libheif1 libheif-plugin-libde265 libheif-plugin-dav1d libavcodec60
       - name: Measure
         run: |
           tar xf kit.tar && cd kit
@@ -93,9 +117,9 @@ jobs:
             cat sizes.txt
             lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
             ./bench-sse2 versions
-            case $GITHUB_REF_NAME in *dec*) modes='raw dec';; *enc*) modes=enc;; *) modes='raw dec enc';; esac
+            case $GITHUB_REF_NAME in *dec*) modes=dec;; *enc*) modes=enc;; *) modes='raw dec enc';; esac
             for threads in 1 4; do for mode in $modes; do for build in sse2 none auto avx2; do
-              case $mode in dec) files=(pictures/*.heic);; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
+              case $mode in dec) files=(pictures/*-{grid.heic,avif.avif});; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
               echo "== $build"
               # heic-rs takes its threads from rayon.
               RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
@@ -105,7 +129,7 @@ jobs:
         run: |
           sudo apt-get install -yq "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
           cd kit
-          for what in 'dec q20.heic' 'dec q50.heic' 'dec q90.heic' 'raw q20.h265' 'raw q50.h265' 'raw 10bit.h265'; do
+          for what in 'dec grid.heic' 'dec avif.avif'; do
             read -r mode class <<< "$what"
             for build in sse2 auto avx2; do
               echo "== $mode $class $build"
