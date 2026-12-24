@@ -3,8 +3,10 @@
 
 use std::ops::{Add, Mul, Shr, Sub};
 
+#[cfg(target_arch = "x86_64")]
+use multiversion::multiversion;
+
 use crate::Error;
-use crate::avx2::with_avx2;
 use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
 use crate::params::{Pps, ScalingList, Sps};
@@ -1201,24 +1203,11 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
 /// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
-    m: &[[i32; N]; N],
-    d: &[i32],
-    g: &mut [i32],
-    rows: usize,
-    cols: usize,
-    bd_shift: i32,
-    out: &mut [i32],
-) {
-    with_avx2(
-        #[inline(always)]
-        || inverse_2d_of::<N, FLAT_ROW>(m, d, g, rows, cols, bd_shift, out),
-    );
-}
-
-/// [`inverse_2d`] for the processor of its caller.
-#[inline(always)]
-fn inverse_2d_of<const N: usize, const FLAT_ROW: bool>(
     m: &[[i32; N]; N],
     d: &[i32],
     g: &mut [i32],
@@ -1350,29 +1339,32 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
 }
 
 /// Planar prediction (§8.4.4.2.4) of an `n`×`n` block.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 fn predict_planar(n: usize, refs: &[i32], pred: &mut [i32]) {
-    with_avx2(
-        #[inline(always)]
-        || {
-            let (n_i, log2n) = (n as i32, n.trailing_zeros());
-            let (tr, bl) = (refs[3 * n + 1], refs[n - 1]);
-            let tops = &refs[2 * n + 1..3 * n + 1];
-            for (y, row) in pred.chunks_exact_mut(n).enumerate() {
-                let l = refs[2 * n - 1 - y];
-                let y = y as i32;
-                let row_base = (n_i - 1) * l + tr + (y + 1) * bl + n_i;
-                let dl = tr - l;
-                let ym = n_i - 1 - y;
-                for (x, (o, &t)) in row.iter_mut().zip(tops).enumerate() {
-                    *o = (row_base + (x as i32) * dl + ym * t) >> (log2n + 1);
-                }
-            }
-        },
-    )
+    let (n_i, log2n) = (n as i32, n.trailing_zeros());
+    let (tr, bl) = (refs[3 * n + 1], refs[n - 1]);
+    let tops = &refs[2 * n + 1..3 * n + 1];
+    for (y, row) in pred.chunks_exact_mut(n).enumerate() {
+        let l = refs[2 * n - 1 - y];
+        let y = y as i32;
+        let row_base = (n_i - 1) * l + tr + (y + 1) * bl + n_i;
+        let dl = tr - l;
+        let ym = n_i - 1 - y;
+        for (x, (o, &t)) in row.iter_mut().zip(tops).enumerate() {
+            *o = (row_base + (x as i32) * dl + ym * t) >> (log2n + 1);
+        }
+    }
 }
 
 /// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
 /// `transposed`, from the samples along them: `refs[base]` is the one before the first.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 fn predict_lines(
     n: usize,
     refs: &[i32],
@@ -1381,15 +1373,12 @@ fn predict_lines(
     transposed: bool,
     pred: &mut [i32],
 ) {
-    with_avx2(
-        #[inline(always)]
-        || match n {
-            4 => predict_lines_of::<4>(refs, base, angle, transposed, pred),
-            8 => predict_lines_of::<8>(refs, base, angle, transposed, pred),
-            16 => predict_lines_of::<16>(refs, base, angle, transposed, pred),
-            _ => predict_lines_of::<32>(refs, base, angle, transposed, pred),
-        },
-    )
+    match n {
+        4 => predict_lines_of::<4>(refs, base, angle, transposed, pred),
+        8 => predict_lines_of::<8>(refs, base, angle, transposed, pred),
+        16 => predict_lines_of::<16>(refs, base, angle, transposed, pred),
+        _ => predict_lines_of::<32>(refs, base, angle, transposed, pred),
+    }
 }
 
 /// [`predict_lines`] for one size, which the compiler vectorizes.
@@ -1426,6 +1415,10 @@ fn predict_lines_of<const N: usize>(
 
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion(targets("x86_64+avx2+bmi1+bmi2+lzcnt"))
+)]
 fn store_block<T: PlaneSample>(
     n: usize,
     block: &mut [T],
@@ -1434,15 +1427,12 @@ fn store_block<T: PlaneSample>(
     residual: Option<&[i32]>,
     max: i32,
 ) {
-    with_avx2(
-        #[inline(always)]
-        || match n {
-            4 => store_block_of::<4, T>(block, stride, pred, residual, max),
-            8 => store_block_of::<8, T>(block, stride, pred, residual, max),
-            16 => store_block_of::<16, T>(block, stride, pred, residual, max),
-            _ => store_block_of::<32, T>(block, stride, pred, residual, max),
-        },
-    )
+    match n {
+        4 => store_block_of::<4, T>(block, stride, pred, residual, max),
+        8 => store_block_of::<8, T>(block, stride, pred, residual, max),
+        16 => store_block_of::<16, T>(block, stride, pred, residual, max),
+        _ => store_block_of::<32, T>(block, stride, pred, residual, max),
+    }
 }
 
 /// [`store_block`] for one size, which the compiler vectorizes.
