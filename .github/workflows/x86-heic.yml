@@ -35,7 +35,10 @@ jobs:
           mkdir kit && cd benchmarks/x86-heic
           SOURCES="$PWD/src-pictures" ./pictures.sh ../../kit/pictures > pictures.log 2>&1 & pictures=$!
           # base: without the trial. auto: the trial, whose decoder picks AVX2 when it runs.
+          # Only names for the profile: the code is the same.
+          export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
           git worktree add -q "$PWD/base" "$(git log -1 --format=%H --grep='^ci: base of the x86 trial$')"
+          cp src/main.rs base/benchmarks/x86-heic/src/main.rs
           (cd base/benchmarks/x86-heic && cargo build --release --target-dir sse2) & sse2=$!
           cargo build --release --target-dir auto
           wait $sse2
@@ -50,6 +53,16 @@ jobs:
           name: kit
           path: kit.tar
           retention-days: 5
+
+  # The AVX2 code only runs here: the conformance streams check every plane.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: ./scripts/fetch-fixtures.sh
+      - run: grep -c avx2 /proc/cpuinfo && cargo test --release --all-features -p heifer-hevc-dec -p heifer
 
   bench:
     needs: prepare
@@ -78,8 +91,22 @@ jobs:
               RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
             done; done; done
           } 2>&1 | tee result.txt
+      - name: Profile
+        run: |
+          sudo apt-get install -yq "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
+          cd kit
+          for what in 'dec q20.heic' 'dec q50.heic' 'dec q90.heic' 'raw q20.h265' 'raw q50.h265' 'raw 10bit.h265'; do
+            read -r mode class <<< "$what"
+            for build in sse2 auto avx2; do
+              echo "== $mode $class $build"
+              sudo ALONE=1 perf record -q -e cpu-clock -F 1999 -o perf.data ./bench-$build $mode 1 1000 pictures/*-$class
+              sudo perf report -i perf.data --stdio --no-inline --sort symbol --percent-limit 0.4 2> /dev/null | grep -E '^ +[0-9]'
+            done
+          done 2>&1 | tee profile.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-${{ matrix.machine }}
-          path: kit/result.txt
+          path: |
+            kit/result.txt
+            kit/profile.txt
