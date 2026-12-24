@@ -37,6 +37,7 @@ use crate::inter::{
     NEAREST_NEARESTMV, NEAREST_NEWMV, NEARESTMV, NEARMV, NEW_NEARESTMV, NEW_NEARMV, NEW_NEWMV,
     NEWMV, NONE, REF_UNWRITTEN, RefBuffer,
 };
+use crate::intrabc::{self, Place, Repeats};
 use crate::palette::{Colors, Neighbours, Palette};
 use crate::symbol::SymbolEncoder;
 use crate::transform::{Forward, fwht4x4};
@@ -102,6 +103,8 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) filter_intra: bool,
     /// `allow_screen_content_tools`: blocks may have palettes.
     pub(crate) screen_content: bool,
+    /// `allow_intrabc`, with what blocks may copy.
+    pub(crate) repeats: Option<Arc<Repeats>>,
     pub(crate) speed: SpeedPreset,
     /// Every luma intra mode and angle deltas (the Thorough preset), on top of `speed`.
     pub(crate) thorough_intra: bool,
@@ -135,6 +138,11 @@ pub(crate) struct FrameState<S: Sample = u16> {
 }
 
 impl<S: Sample> FrameState<S> {
+    /// Whether blocks may have motion vectors.
+    pub(crate) fn has_vectors(&self) -> bool {
+        self.is_inter_frame || self.repeats.is_some()
+    }
+
     pub(crate) fn mi(&self, row: usize, col: usize) -> usize {
         (row - self.mi_row0) * self.mi_stride + col - self.mi_col0
     }
@@ -180,6 +188,8 @@ pub(crate) struct EmitState {
     pub(crate) bit_depth: u32,
     pub(crate) filter_intra: bool,
     pub(crate) screen_content: bool,
+    /// `allow_intrabc`.
+    pub(crate) block_copy: bool,
     pub(crate) is_inter_frame: bool,
     pub(crate) reference_select: bool,
     pub(crate) skip_mode_frames: Option<[i8; 2]>,
@@ -200,6 +210,11 @@ pub(crate) struct EmitState {
 }
 
 impl EmitState {
+    /// Whether blocks may have motion vectors.
+    fn has_vectors(&self) -> bool {
+        self.is_inter_frame || self.block_copy
+    }
+
     pub(crate) fn for_tile<S: Sample>(
         f: &FrameState<S>,
         row_start: usize,
@@ -233,6 +248,7 @@ impl EmitState {
             bit_depth: f.bit_depth,
             filter_intra: f.filter_intra,
             screen_content: f.screen_content,
+            block_copy: f.repeats.is_some(),
             is_inter_frame: f.is_inter_frame,
             reference_select: f.reference_select,
             skip_mode_frames: f.skip_mode_frames,
@@ -245,9 +261,9 @@ impl EmitState {
             uv_modes: vec![0; len],
             skips: vec![false; len],
             skip_modes: vec![false; if f.is_inter_frame { len } else { 0 }],
-            is_inters: vec![false; if f.is_inter_frame { len } else { 0 }],
-            ref_frames: vec![[REF_UNWRITTEN, NONE]; if f.is_inter_frame { len } else { 0 }],
-            mvs: vec![[[0; 2]; 2]; if f.is_inter_frame { len } else { 0 }],
+            is_inters: vec![false; if f.has_vectors() { len } else { 0 }],
+            ref_frames: vec![[REF_UNWRITTEN, NONE]; if f.has_vectors() { len } else { 0 }],
+            mvs: vec![[[0; 2]; 2]; if f.has_vectors() { len } else { 0 }],
             compound_idxs: vec![1; if f.enable_jnt_comp { len } else { 0 }],
             tx_sizes: vec![0; len],
         }
@@ -990,6 +1006,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     ctx += usize::from(f.skips[f.mi(b.row, b.col - 1)]);
                 }
                 adapt(&mut self.cdf.skip[ctx], usize::from(skip));
+                if self.f.repeats.is_some() {
+                    adapt(&mut self.cdf.intrabc, usize::from(b.is_inter));
+                }
                 if self.f.screen_content && !b.is_inter && palette_size(b.size) {
                     let size_ctx = palette_size_ctx(b.size);
                     let [y, uv] = &b.palettes;
@@ -1167,7 +1186,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         snap.uv_modes.reserve(mr * mc);
         snap.skips.reserve(mr * mc);
         snap.tx_sizes.reserve(mr * mc);
-        if self.f.is_inter_frame {
+        if self.f.has_vectors() {
             snap.is_inters.clear();
             snap.ref_frames.clear();
             snap.mvs.clear();
@@ -1181,7 +1200,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             snap.y_modes.extend_from_slice(&self.f.y_modes[i..i + mc]);
             snap.uv_modes.extend_from_slice(&self.f.uv_modes[i..i + mc]);
             snap.skips.extend_from_slice(&self.f.skips[i..i + mc]);
-            if self.f.is_inter_frame {
+            if self.f.has_vectors() {
                 snap.is_inters
                     .extend_from_slice(&self.f.is_inters[i..i + mc]);
                 snap.ref_frames
@@ -1256,7 +1275,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.f.y_modes[i..i + mc].copy_from_slice(&snap.y_modes[src.clone()]);
             self.f.uv_modes[i..i + mc].copy_from_slice(&snap.uv_modes[src.clone()]);
             self.f.skips[i..i + mc].copy_from_slice(&snap.skips[src.clone()]);
-            if self.f.is_inter_frame {
+            if self.f.has_vectors() {
                 self.f.is_inters[i..i + mc].copy_from_slice(&snap.is_inters[src.clone()]);
                 self.f.ref_frames[i..i + mc].copy_from_slice(&snap.ref_frames[src.clone()]);
                 self.f.mvs[i..i + mc].copy_from_slice(&snap.mvs[src.clone()]);
@@ -1931,6 +1950,19 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
 
+        if self.f.repeats.is_some() {
+            inter_flag_zero_bits = sym_bits(&self.cdf.intrabc, 0);
+            let entry_snap = self.snapshot_region(r, c, bw4, bh4);
+            if let Some((dec, rd)) = self.evaluate_block_copy((vis_w, vis_h)) {
+                let snap = self.snapshot_region(r, c, bw4, bh4);
+                self.restore_region(r, c, bw4, bh4, &entry_snap);
+                best_inter = Some((dec, rd, snap));
+            }
+            self.put_snap(entry_snap);
+            self.init_block(r, c, size);
+            self.b.segment_id = self.f.seg_for(r, c);
+        }
+
         let y_mode_cdf = if self.f.is_inter_frame {
             self.cdf.y_mode[usize::from(SIZE_GROUP[size])]
         } else {
@@ -2517,10 +2549,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let plane = usize::from(chroma);
         let (sx, sy) = self.f.sub(plane);
         let at = ((b.col >> sx) * 4, (b.row >> sy) * 4);
-        let size = ((b.bw4 * 4 >> sx).max(4), (b.bh4 * 4 >> sy).max(4));
+        let size = (((b.bw4 * 4) >> sx).max(4), ((b.bh4 * 4) >> sy).max(4));
         let coded = (
-            size.0.min((self.f.mi_cols * 4 >> sx) - at.0),
-            size.1.min((self.f.mi_rows * 4 >> sy) - at.1),
+            size.0.min(((self.f.mi_cols * 4) >> sx) - at.0),
+            size.1.min(((self.f.mi_rows * 4) >> sy) - at.1),
         );
         let planes = if chroma { 1..3 } else { 0..1 };
         let colors = Colors::new(&self.f.source[planes], at, size, coded)?;
@@ -2552,9 +2584,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if !dec.is_inter && dec.has_chroma {
                 self.f.uv_modes[i..i + dec.bw4].fill(dec.uv_mode);
             }
-            if self.f.is_inter_frame {
+            if self.f.has_vectors() {
                 self.f.is_inters[i..i + dec.bw4].fill(dec.is_inter);
-                self.f.skip_modes[i..i + dec.bw4].fill(dec.skip_mode);
+                if self.f.is_inter_frame {
+                    self.f.skip_modes[i..i + dec.bw4].fill(dec.skip_mode);
+                }
                 self.f.ref_frames[i..i + dec.bw4].fill(dec.ref_frame);
                 if self.f.enable_jnt_comp {
                     self.f.compound_idxs[i..i + dec.bw4].fill(dec.comp_idx);
@@ -3427,6 +3461,223 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         None
     }
 
+    /// The best copy of an earlier block of the picture, left in the planes, and its cost.
+    fn evaluate_block_copy(&mut self, vis: (usize, usize)) -> Option<(BlockDecision, f64)> {
+        let repeats = Arc::clone(self.f.repeats.as_ref()?);
+        let (r, c, size, bw4, bh4) = (self.b.row, self.b.col, self.b.size, self.b.bw4, self.b.bh4);
+        if bw4.min(bh4) < 2 {
+            return None;
+        }
+        let (rows, cols) = (self.row_start..self.row_end, self.col_start..self.col_end);
+        let place = Place {
+            row: r,
+            col: c,
+            bw4,
+            bh4,
+            rows: rows.clone(),
+            cols: cols.clone(),
+        };
+        let grid = MiGrid {
+            mi_rows: self.f.mi_rows,
+            mi_cols: self.f.mi_cols,
+            mi_row0: self.f.mi_row0,
+            mi_col0: self.f.mi_col0,
+            mi_stride: self.f.mi_stride,
+            row_start: self.row_start,
+            row_end: self.row_end,
+            col_start: self.col_start,
+            col_end: self.col_end,
+            is_inters: &self.f.is_inters,
+            ref_frames: &self.f.ref_frames,
+            mvs: &self.f.mvs,
+            y_modes: &self.f.y_modes,
+            mi_sizes: &self.f.mi_sizes,
+        };
+        let copied = [INTRA_FRAME, NONE];
+        let stack = inter::find_mv_stack(&grid, r, c, bw4, bh4, copied, &[false; 8]);
+        let near = [stack.mvs[0][0], stack.mvs[1][0]];
+        let pred = place.predicted(near);
+
+        // The copy closest to the source, with the bits of its vector.
+        let (source, rec) = (&self.f.source[0], &self.f.planes[0]);
+        let bits_weight = 2.0 * self.lambda.sqrt();
+        let mut best = (f64::INFINITY, [0; 2], 0.0);
+        let near = near.map(|mv| mv.map(|v| v / 8));
+        let near = near.into_iter().filter(|&dv| place.allows(dv));
+        for dv in near.chain(repeats.vectors(&place)) {
+            let diff = [dv[0] * 8 - pred[0], dv[1] * 8 - pred[1]];
+            if diff.iter().any(|v| v.abs() > intrabc::LONGEST * 8) {
+                continue;
+            }
+            let bits = intrabc::vector_bits(&self.cdf, diff);
+            let mut cost = bits_weight * bits;
+            let from = |at: usize, d: i32| (at as i32 * 4 + d) as usize;
+            for y in 0..vis.1 {
+                let s = &source.data[source.idx(c * 4, r * 4 + y)..][..vis.0];
+                let p = &rec.data[rec.idx(from(c, dv[1]), from(r, dv[0]) + y)..][..vis.0];
+                let sad: u32 = s
+                    .iter()
+                    .zip(p)
+                    .map(|(s, p)| s.to_i32().abs_diff(p.to_i32()))
+                    .sum();
+                cost += f64::from(sad);
+                if cost >= best.0 {
+                    break;
+                }
+            }
+            if cost < best.0 {
+                best = (cost, dv, bits);
+            }
+        }
+        let (_, dv, vector_bits) = best;
+        if dv == [0; 2] {
+            return None;
+        }
+
+        let max_tx = if self.f.base_q_idx == 0 {
+            0
+        } else {
+            usize::from(MAX_TX_SIZE_RECT[size])
+        };
+        self.b.is_inter = true;
+        self.b.y_mode = DC_PRED;
+        self.b.uv_mode = DC_PRED;
+        let planes = if self.b.has_chroma {
+            self.f.num_planes
+        } else {
+            1
+        };
+        for plane in 0..planes {
+            let (sx, sy) = self.f.sub(plane);
+            intrabc::predict(
+                &mut self.f.planes[plane],
+                ((c * 4) >> sx, (r * 4) >> sy),
+                ((bw4 * 4) >> sx, (bh4 * 4) >> sy),
+                [(dv[0] * 16) >> sy, (dv[1] * 16) >> sx],
+                (
+                    (cols.start * 4) >> sx..(cols.end * 4) >> sx,
+                    (rows.start * 4) >> sy..(rows.end * 4) >> sy,
+                ),
+                self.f.bit_depth,
+            );
+        }
+
+        // Luma, with the largest transforms, then with smaller ones.
+        let depths =
+            1 + usize::from(self.f.tx_mode_select && usize::from(SPLIT_TX_SIZE[max_tx]) != max_tx);
+        let predicted = self.snapshot_luma(r, c, bw4, bh4);
+        let (mut rd, mut luma) = (f64::INFINITY, None);
+        for depth in 0..depths {
+            self.b.tx_depth = depth;
+            self.b.tx_size = max_tx;
+            if depth > 0 {
+                self.b.tx_size = usize::from(SPLIT_TX_SIZE[max_tx]);
+                self.restore_luma(r, c, bw4, bh4, &predicted);
+            }
+            let (txbs, bits) = self.analyse_luma();
+            let (sse, psy) = block_sse_psy(
+                &self.f.source[0],
+                &self.f.planes[0],
+                c * 4,
+                r * 4,
+                vis.0,
+                vis.1,
+            );
+            let luma_rd = sse as f64
+                + 0.8 * self.lambda.sqrt() * psy as f64
+                + self.lambda * (bits + 1.5 * depth as f64);
+            let empty = txbs.iter().all(|t| t.eob == 0);
+            if luma_rd < rd {
+                rd = luma_rd;
+                let snap = self.snapshot_luma(r, c, bw4, bh4);
+                if let Some((.., old)) = luma.replace((sse, txbs, depth, snap)) {
+                    self.put_snap(old);
+                }
+            }
+            if empty {
+                break;
+            }
+        }
+        self.put_snap(predicted);
+        let (sse, mut txbs, depth, snap) = luma?;
+        self.restore_luma(r, c, bw4, bh4, &snap);
+        self.put_snap(snap);
+        self.b.tx_depth = depth;
+        self.b.tx_size = if depth > 0 {
+            usize::from(SPLIT_TX_SIZE[max_tx])
+        } else {
+            max_tx
+        };
+        for t in txbs.iter() {
+            // Chroma takes its transform types from luma.
+            let (w4, h4) = (
+                usize::from(TX_WIDTH[t.tx]) >> 2,
+                usize::from(TX_HEIGHT[t.tx]) >> 2,
+            );
+            for row in 0..h4 {
+                let i = self.f.mi((t.start_y >> 2) + row, t.start_x >> 2);
+                self.f.tx_types[i..i + w4].fill(t.tx_type);
+            }
+        }
+        if planes > 1 {
+            let (uv, bits) = self.analyse_chroma();
+            txbs.extend(uv);
+            rd += self.lambda * bits;
+            for plane in 1..planes {
+                let (sx, sy) = self.f.sub(plane);
+                rd += block_sse(
+                    &self.f.source[plane],
+                    &self.f.planes[plane],
+                    (c * 4) >> sx,
+                    (r * 4) >> sy,
+                    vis.0.div_ceil(1 << sx),
+                    vis.1.div_ceil(1 << sy),
+                ) as f64;
+            }
+        }
+        let txbs = Self::reorder_txbs(txbs);
+        let skip = txbs.iter().all(|t| t.eob == 0);
+        let (avail_u, avail_l) = (self.b.avail_u, self.b.avail_l);
+        let skip_ctx = usize::from(avail_u && self.f.skips[self.f.mi(r - 1, c)])
+            + usize::from(avail_l && self.f.skips[self.f.mi(r, c - 1)]);
+        rd += self.lambda
+            * (sym_bits(&self.cdf.intrabc, 1)
+                + vector_bits
+                + sym_bits(&self.cdf.skip[skip_ctx], usize::from(skip)));
+        let dec = BlockDecision {
+            row: r,
+            col: c,
+            size,
+            bw4,
+            bh4,
+            has_chroma: self.b.has_chroma,
+            avail_u,
+            avail_l,
+            is_inter: true,
+            ref_frame: copied,
+            ref_mv_idx: 0,
+            mvs: [dv.map(|v| v * 8), [0; 2]],
+            y_mode: DC_PRED,
+            angle_delta_y: 0,
+            uv_mode: DC_PRED,
+            cfl_alpha_u: 0,
+            cfl_alpha_v: 0,
+            angle_delta_uv: 0,
+            filter_intra_mode: None,
+            palettes: [None, None],
+            palette_ctx: 0,
+            tx_size: if skip { max_tx } else { self.b.tx_size },
+            tx_depth: if skip { 0 } else { depth },
+            txbs,
+            skip,
+            skip_mode: false,
+            comp_idx: 1,
+            segment_id: self.b.segment_id,
+            luma_mse: sse as f64 / (vis.0 * vis.1).max(1) as f64,
+        };
+        Some((dec, rd))
+    }
+
     /// Predicts the luma block once for fast SATD mode pre-screening.
     fn predict_luma_for_screen(&mut self, tx: usize, max_x: usize, max_y: usize) {
         let b = &self.b;
@@ -3462,7 +3713,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (r, c) = (self.b.row, self.b.col);
         let above_w = if self.b.avail_u {
             let i = self.f.mi(r - 1, c);
-            if self.f.is_inter_frame && self.f.is_inters[i] {
+            if self.f.has_vectors() && self.f.is_inters[i] {
                 4 * NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[i])]
             } else {
                 TX_WIDTH[usize::from(self.f.tx_sizes[i])]
@@ -3472,7 +3723,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         let left_h = if self.b.avail_l {
             let i = self.f.mi(r, c - 1);
-            if self.f.is_inter_frame && self.f.is_inters[i] {
+            if self.f.has_vectors() && self.f.is_inters[i] {
                 4 * NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[i])]
             } else {
                 TX_HEIGHT[usize::from(self.f.tx_sizes[i])]
@@ -3710,6 +3961,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 let set = self.tx_set(tx);
                 let rest: &[u8] = if self.b.is_inter {
                     match (set, self.f.speed, best_t.eob <= 2) {
+                        (3, _, _) if self.f.screen_content => &[IDTX],
                         (3, _, _) => &[],
                         (1, SpeedPreset::Slow, _) => &[1, 2, 3, IDTX],
                         (2, SpeedPreset::Slow, _) => &[1, 2, 3, IDTX],
@@ -4169,7 +4421,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             if plane == 0 {
                 is_smooth(self.f.y_modes[i])
             } else {
-                (!self.f.is_inter_frame || !self.f.is_inters[i]) && is_smooth(self.f.uv_modes[i])
+                (!self.f.has_vectors() || !self.f.is_inters[i]) && is_smooth(self.f.uv_modes[i])
             }
         };
         let mut above = false;
@@ -4533,7 +4785,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let max_level = (1u64 << 19) as i32;
         let mut any_nz = false;
         let dequant_buf = &mut self.dequant_buf[..coeff_len];
-        let (q_mult, q_dz_mult, q_div_mult) = if self.b.is_inter {
+        let (q_mult, q_dz_mult, q_div_mult) = if self.b.is_inter && self.f.is_inter_frame {
             (6u64, 16u64, 96u64)
         } else {
             (5u64, 36u64, 80u64)
@@ -5200,7 +5452,40 @@ impl TileEmitter<'_> {
         // 3. inter / intra mode info
         let bw = 4 * bw4;
         let bh = 4 * bh4;
-        if self.f.is_inter_frame {
+        if self.f.block_copy {
+            self.enc
+                .symbol(&mut self.cdf.intrabc, usize::from(b.is_inter));
+        }
+        if self.f.block_copy && b.is_inter {
+            let grid = MiGrid {
+                mi_rows: self.f.mi_rows,
+                mi_cols: self.f.mi_cols,
+                mi_row0: self.f.mi_row0,
+                mi_col0: self.f.mi_col0,
+                mi_stride: self.f.mi_stride,
+                row_start: self.row_start,
+                row_end: self.row_end,
+                col_start: self.col_start,
+                col_end: self.col_end,
+                is_inters: &self.f.is_inters,
+                ref_frames: &self.f.ref_frames,
+                mvs: &self.f.mvs,
+                y_modes: &self.f.y_modes,
+                mi_sizes: &self.f.mi_sizes,
+            };
+            let stack = inter::find_mv_stack(&grid, r, c, bw4, bh4, b.ref_frame, &[false; 8]);
+            let place = Place {
+                row: r,
+                col: c,
+                bw4,
+                bh4,
+                rows: self.row_start..self.row_end,
+                cols: self.col_start..self.col_end,
+            };
+            let pred = place.predicted([stack.mvs[0][0], stack.mvs[1][0]]);
+            let diff = [b.mvs[0][0] - pred[0], b.mvs[0][1] - pred[1]];
+            intrabc::write_vector(&mut self.enc, &mut self.cdf, diff);
+        } else if self.f.is_inter_frame {
             let above_ref = if b.avail_u {
                 self.f.ref_frames[self.f.mi(r - 1, c)]
             } else {
@@ -5442,7 +5727,7 @@ impl TileEmitter<'_> {
                 let max_rect = usize::from(MAX_TX_SIZE_RECT[size]);
                 let above_w = if b.avail_u {
                     let i = self.f.mi(r - 1, c);
-                    if self.f.is_inter_frame && self.f.is_inters[i] {
+                    if self.f.has_vectors() && self.f.is_inters[i] {
                         4 * NUM_4X4_BLOCKS_WIDE[usize::from(self.f.mi_sizes[i])]
                     } else {
                         TX_WIDTH[usize::from(self.f.tx_sizes[i])]
@@ -5452,7 +5737,7 @@ impl TileEmitter<'_> {
                 };
                 let left_h = if b.avail_l {
                     let i = self.f.mi(r, c - 1);
-                    if self.f.is_inter_frame && self.f.is_inters[i] {
+                    if self.f.has_vectors() && self.f.is_inters[i] {
                         4 * NUM_4X4_BLOCKS_HIGH[usize::from(self.f.mi_sizes[i])]
                     } else {
                         TX_HEIGHT[usize::from(self.f.tx_sizes[i])]
@@ -5483,9 +5768,11 @@ impl TileEmitter<'_> {
             if !b.is_inter && b.has_chroma {
                 self.f.uv_modes[i..i + bw4].fill(b.uv_mode);
             }
-            if self.f.is_inter_frame {
+            if self.f.has_vectors() {
                 self.f.is_inters[i..i + bw4].fill(b.is_inter);
-                self.f.skip_modes[i..i + bw4].fill(false);
+                if self.f.is_inter_frame {
+                    self.f.skip_modes[i..i + bw4].fill(false);
+                }
                 self.f.ref_frames[i..i + bw4].fill(b.ref_frame);
                 if self.f.enable_jnt_comp {
                     self.f.compound_idxs[i..i + bw4].fill(b.comp_idx);
