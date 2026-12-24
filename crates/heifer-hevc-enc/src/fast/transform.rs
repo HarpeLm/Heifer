@@ -37,33 +37,38 @@ const fn basis(n: usize) -> Basis {
 /// The matrices of 4 to 32 samples.
 static BASES: [Basis; 4] = [basis(4), basis(8), basis(16), basis(32)];
 
-/// Sums made at once: a vector register holds them.
+/// Samples handled at once: a vector register holds them.
 const LANES: usize = 4;
 
 /// The sum of the rows, each times its weight.
 #[inline(always)]
 fn weigh<const N: usize>(rows: &[[i32; N]], weights: &[i32], out: &mut [i32; N], add: i32) {
-    /// Whole rows, for registers of any width; several at once, to read and write `out` less.
-    #[inline(always)]
-    fn add_rows<const R: usize, const N: usize>(
-        rows: &[[i32; N]; R],
-        weights: &[i32; R],
-        out: &mut [i32; N],
-    ) {
-        for (x, out) in out.iter_mut().enumerate() {
-            for (row, w) in rows.iter().zip(weights) {
-                *out += w * row[x];
+    if N == 32 || cfg!(target_arch = "x86_64") && N == 16 {
+        // Whole rows, for registers of any width; four at once, to read and write `out` less.
+        *out = [add; N];
+        let (fours, rest) = rows.as_chunks::<4>();
+        let (weights, last) = weights[..rows.len()].as_chunks::<4>();
+        for ([a, b, c, d], w) in fours.iter().zip(weights) {
+            for x in 0..N {
+                out[x] += w[0] * a[x] + w[1] * b[x] + w[2] * c[x] + w[3] * d[x];
             }
         }
+        for (row, w) in rest.iter().zip(last) {
+            for (o, &v) in out.iter_mut().zip(row) {
+                *o += w * v;
+            }
+        }
+        return;
     }
-    *out = [add; N];
-    let (fours, rest) = rows.as_chunks::<4>();
-    let (weights, last) = weights[..rows.len()].as_chunks::<4>();
-    for (rows, weights) in fours.iter().zip(weights) {
-        add_rows(rows, weights, out);
-    }
-    for (row, w) in rest.iter().zip(last) {
-        add_rows(std::array::from_ref(row), std::array::from_ref(w), out);
+    for x in (0..N).step_by(LANES) {
+        let mut sum = [add; LANES];
+        for (row, &w) in rows.iter().zip(weights) {
+            let row: &[i32; LANES] = row[x..x + LANES].try_into().expect("four samples");
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += w * v;
+            }
+        }
+        out[x..x + LANES].copy_from_slice(&sum);
     }
 }
 
@@ -260,30 +265,41 @@ pub(crate) fn inverse_dst(c: &[[i32; 4]; 4], bit_depth: u8) -> [[i32; 4]; 4] {
 #[inline(never)]
 pub(crate) fn satd8(block: &mut [i16; 64], buffer: &mut [i16; 64]) -> u32 {
     /// One of the six steps of the Hadamard transform of 8×8 samples, which is that of 64 samples
-    /// in a row: sums and differences of the two halves, in turn. SSE2 interleaves 16-bit samples
-    /// in one instruction, but has none to take them apart.
+    /// in a row: sums and differences of neighbours, put in the two halves, or of the halves, put
+    /// next to each other. SSE2 has no instruction to take neighbours apart, others do it faster.
     ///
     /// Not inlined: next to the other steps, the compiler takes the buffers apart into single
     /// samples and loses the vector loop.
     #[cfg_attr(target_arch = "x86_64", multiversion::inherit_target)]
     #[inline(never)]
-    fn halves(from: &[i16; 64], to: &mut [i16; 64]) {
-        let (a, b) = from.split_at(32);
-        for ((to, a), b) in to.as_chunks_mut::<2>().0.iter_mut().zip(a).zip(b) {
-            *to = [a + b, a - b];
+    fn step(from: &[i16; 64], to: &mut [i16; 64]) {
+        for i in 0..32 {
+            if HALVES {
+                let (a, b) = (from[i], from[i + 32]);
+                (to[2 * i], to[2 * i + 1]) = (a + b, a - b);
+            } else {
+                let (a, b) = (from[2 * i], from[2 * i + 1]);
+                (to[i], to[i + 32]) = (a + b, a - b);
+            }
         }
     }
+    const HALVES: bool = cfg!(target_arch = "x86_64");
 
     for _ in 0..2 {
-        halves(block, buffer);
-        halves(buffer, block);
+        step(block, buffer);
+        step(buffer, block);
     }
-    halves(block, buffer);
+    step(block, buffer);
     // The sixth step and the sum: |a + b| + |a - b| is twice the larger of |a| and |b|.
-    let (a, b) = buffer.split_at(32);
-    let larger = |(a, b): (&i16, &i16)| i32::from(a.abs().max(b.abs()));
-    let sum: i32 = a.iter().zip(b).map(larger).sum();
-    (sum as u32 + 2) >> 2
+    let larger = |a: i16, b: i16| u32::from(a.unsigned_abs().max(b.unsigned_abs()));
+    let sum: u32 = if HALVES {
+        let (a, b) = buffer.split_at(32);
+        a.iter().zip(b).map(|(&a, &b)| larger(a, b)).sum()
+    } else {
+        let pairs = buffer.as_chunks::<2>().0;
+        pairs.iter().map(|&[a, b]| larger(a, b)).sum()
+    };
+    (sum + 2) >> 2
 }
 
 #[cfg(test)]
