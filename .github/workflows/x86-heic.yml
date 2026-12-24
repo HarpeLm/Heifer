@@ -24,9 +24,6 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read # for the pictures of an earlier run
     steps:
       - uses: actions/checkout@v6
         with:
@@ -34,23 +31,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libheif-dev libavcodec-dev libheif-examples libheif-plugin-x265 libheif-plugin-libde265
       - name: Build heifer three times, and make the pictures
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          # imagecompression.info does not always answer: the pictures of an earlier run.
-          # sse2, auto (01c7ba14) and the first trial are those of the previous run.
-          gh run download 51554121573 -n kit -D old && tar xf old/kit.tar && rm -r old
-          mv kit/bench-trial kit/bench-trial1
-          cd benchmarks/x86-heic
+          mkdir kit && cd benchmarks/x86-heic
+          SOURCES="$PWD/src-pictures" ./pictures.sh ../../kit/pictures > pictures.log 2>&1 & pictures=$!
+          # base: without the trial. auto: the trial, whose decoder picks AVX2 when it runs.
+          # Only names for the profile: the code is the same.
           export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-          cargo build --release --target-dir trial
-          cp trial/release/x86-heic ../../kit/bench-trial
+          git worktree add -q "$PWD/base" "$(git log -1 --format=%H --grep='^ci: base of the x86 trial$')"
+          cp src/main.rs base/benchmarks/x86-heic/src/main.rs
+          (cd base/benchmarks/x86-heic && cargo build --release --target-dir sse2) & sse2=$!
+          cargo build --release --target-dir auto
+          wait $sse2
+          (cd base/benchmarks/x86-heic && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target-dir avx2)
+          cp auto/release/x86-heic ../../kit/bench-auto
+          for b in sse2 avx2; do cp base/benchmarks/x86-heic/$b/release/x86-heic ../../kit/bench-$b; done
+          # none: the trial on a processor without AVX2 (these have no Key Locker, kl).
           git worktree add -q "$PWD/none" HEAD
-          grep -rl 'LazyLock::new(Level::new)' none/crates | xargs sed -i 's/LazyLock::new(Level::new)/LazyLock::new(Level::baseline)/'
+          grep -rl 'x86_64+avx2' none/crates | xargs sed -i 's/x86_64+avx2/x86_64+kl+avx2/'
           (cd none/benchmarks/x86-heic && cargo build --release --target-dir none)
           cp none/benchmarks/x86-heic/none/release/x86-heic ../../kit/bench-none
           unset CARGO_PROFILE_RELEASE_DEBUG
-          (cd ../.. && cargo build --release -p heifer-cli --target-dir cli && strip -o heifer.stripped cli/release/heifer && stat -c '%s bytes trial 2' heifer.stripped) | tee -a ../../kit/sizes.txt
+          for tree in base none/../../..; do
+            (cd $tree && cargo build --release -p heifer-cli --target-dir cli && strip -o heifer.stripped cli/release/heifer && size heifer.stripped && stat -c '%s bytes %n' "$PWD/heifer.stripped")
+          done | tee ../../kit/sizes.txt
+          wait $pictures || { cat pictures.log; exit 1; }
+          tail -40 pictures.log
+          # Like a phone: 4032x3024 in 48 tiles of 512x512, by an encoder patched for that size.
+          cli="$PWD/base/cli/release/heifer"; cp "$cli" "$PWD/heifer-cli"; encode=base/crates/heifer/src/encode.rs
+          sed -i 's/side.div_ceil(count).next_multiple_of(64)/count.min(1) * 512/; s/(2048, 1 << 21)/(512, 1 << 18)/' $encode
+          (cd base && git diff --stat && cargo build --release -p heifer-cli --target-dir cli)
+          for p in deer hdr cathedral flower_foveon; do
+            ffmpeg -v error -y -i "src-pictures/$p.ppm" -vf scale=4032:3024:flags=lanczos big.png < /dev/null
+            "$cli" big.png "../../kit/pictures/$p-grid.heic" -q 70
+            ./heifer-cli "src-pictures/$p.png" "../../kit/pictures/$p-avif.avif" -q 70
+          done
+          "$cli" info ../../kit/pictures/deer-grid.heic; ls -l ../../kit/pictures/*-{grid,avif}.*
       - run: tar cf kit.tar kit
       - uses: actions/upload-artifact@v4
         with:
@@ -99,24 +114,24 @@ jobs:
         run: |
           tar xf kit.tar && cd kit
           {
-            cat sizes.txt unsafe.txt
+            cat sizes.txt
             lscpu | grep -E 'Model name|^CPU\(s\)|Thread'
             ./bench-sse2 versions
-            case $GITHUB_REF_NAME in *dec*) modes='raw dec';; *enc*) modes=enc;; *) modes='raw dec enc';; esac
-            for threads in 1 4; do for mode in $modes; do for build in sse2 none auto trial1 trial; do
-              case $mode in dec) files=(pictures/*.heic pictures/*.avif);; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
+            case $GITHUB_REF_NAME in *dec*) modes=dec;; *enc*) modes=enc;; *) modes='raw dec enc';; esac
+            for threads in 1 4; do for mode in $modes; do for build in sse2 none auto avx2; do
+              case $mode in dec) files=(pictures/*-{grid.heic,avif.avif});; raw) files=(pictures/*.h265);; enc) files=(pictures/*.ppm);; esac
               echo "== $build"
               # heic-rs takes its threads from rayon.
-              RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 400 "${files[@]}"
+              RAYON_NUM_THREADS=$threads ./bench-$build $mode $threads 700 "${files[@]}"
             done; done; done
           } 2>&1 | tee result.txt
       - name: Profile
         run: |
           sudo apt-get install -yq "linux-tools-$(uname -r)" || sudo apt-get install -yq linux-tools-azure
           cd kit
-          for what in 'dec q20.heic' 'raw q20.h265'; do
+          for what in 'dec grid.heic' 'dec avif.avif'; do
             read -r mode class <<< "$what"
-            for build in auto trial; do
+            for build in sse2 auto avx2; do
               echo "== $mode $class $build"
               sudo ALONE=1 perf record -q -e cpu-clock -F 1999 -o perf.data ./bench-$build $mode 1 1000 pictures/*-$class
               sudo perf report -i perf.data --stdio --no-inline --sort symbol --percent-limit 0.4 2> /dev/null | grep -E '^ +[0-9]'
