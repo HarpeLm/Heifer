@@ -167,12 +167,20 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Transformées écrites en boucles, 4 voies | +4,6 % | | |
 | Planar à taille constante | +2,4 % ; 0 avec AVX2 | | |
 | Entrées des transformées réduites à `i16` au chargement, pour `pmaddwd` (x86-64) | 0 | perdu en passant par les tableaux de la pile | tables en `i16` |
+| AVX2 pour les bords verticaux de luminance (x86-64) | +12 % sur cette étape | les échantillons y sont transposés | |
+| AVX2 pour le filtre de contours des couleurs et le lissage des références (x86-64) | 0 | | |
+| Transformées à 8 voies avec AVX2 (x86-64) | -1,5 % sur q50, mais +4 % sur M5 | la forme en boucles perd sur ARM | deux versions du code acceptées |
+| Couleurs arrondies à 16 bits avant les pixels (x86-64) | -2 % sur q20 et 0 sur q90 lors de l'essai ; 0 sur M5 | 45 lignes et une deuxième boucle pour si peu | |
+| AVX2 choisi à l'exécution avec `multiversion` 0.9.2 (x86-64, PR 101) | écriture -30 à -51 %, lecture -7 à -21 %, mais la lecture perd 1 % sans AVX2 | la macro écrit de l'`unsafe` dans nos crates | jamais avec elle : dépendance refusée le 24 décembre 2026 ; à refaire si Rust le permet sans `unsafe` |
+| `fearless_simd` 0.5.0 au lieu de `multiversion`, pour n'avoir aucun `unsafe` chez nous (x86-64) | +2 à +3 % sur les HEIC, +1 à +2,5 % sans AVX2, +4 % sur q20 avec un M5 | une fermeture perd la garantie que ses références ne se recouvrent pas | jamais : dépendance refusée le 24 décembre 2026 |
 | Attente active entre threads (`wavefront.rs`) | 4 threads -4 %, 10 threads 0, une photo +3 à +5 % | à 4 threads, la photo q20 atteint déjà le débit maximal du Mac | |
 
 ## HEIC, encodeur
 
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
+| Transformées 16×16 par lignes entières (x86-64) | 0 à +1 % ; +70 % sur cette étape avec un M5 | seules les transformées 32×32 y gagnent, sur M5 | |
+| Niveaux d'un bloc remis à l'échelle dans une seule boucle | 0 sur x86-64 ; 0,994 à 0,997 sur M5 | dans le bruit | |
 | Transformée de Hadamard par colonnes | plus lent | non cherchée | |
 | Borne de quantification plus serrée ; niveaux sans branches | 0 | | |
 | Attente active avant d'endormir un thread | 0 | le temps des images unies est séquentiel | |
