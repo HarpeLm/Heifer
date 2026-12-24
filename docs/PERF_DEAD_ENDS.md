@@ -1,0 +1,179 @@
+# Essais de vitesse qui n'ont rien donné
+
+À lire avant tout travail de vitesse, et à compléter après : un essai annulé qui n'est pas écrit ici sera refait.
+
+- **Chercher d'abord ici** l'étape visée. Un essai déjà fait ne se refait que si la condition de la dernière colonne est remplie, ou avec une raison nouvelle, écrite dans la ligne.
+- **Une ligne par essai**, ajoutée le jour même : ce qui a été changé, l'effet mesuré, la cause si elle est connue (« non cherchée » sinon), et ce qui changerait la réponse.
+- **Effet** : temps ou cycles, sur 1 thread sauf mention contraire. `1,003` veut dire 0,3 % plus lent. Mesuré sur Apple M5 sauf mention contraire : sur x86-64, la réponse peut être différente.
+- **Sous 1 %, se méfier** : le même code compilé deux fois, avec ses fonctions rangées autrement, peut varier davantage. Les lignes marquées « dans le bruit » n'ont pas de réponse sûre.
+
+Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECODE_PERF_EXPERIMENTS.md) pour l'AV1, et dans [`CHANGELOG.md`](../CHANGELOG.md).
+
+## Leçons communes
+
+1. **LLVM vectorise une forme précise de la boucle.** Tableaux de taille fixe et fonctions hors ligne aident. Une fermeture non intégrée ou une largeur variable font souvent tout perdre. Regarder l'assembleur avant de conclure.
+2. **Un gain en essai isolé ne vaut rien** tant qu'il n'est pas mesuré dans le décodeur entier.
+3. **Mesurer avec le profil `release` par défaut** : un essai gagnait 9 % avec `lto = "fat"` et perdait 4 % par défaut.
+4. **Un gain sur M5 peut être une perte sur x86-64**, et l'inverse : NEON sépare les voisins en une instruction, SSE2 non.
+5. **Quand les threads sont occupés à 97 % ou plus**, l'ordre des tâches ne peut plus rien donner : seul compte le travail total.
+
+## AV1, décodeur
+
+### Symboles et coefficients
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Recherche vectorielle du symbole | 0 à +5 % | non cherchée | SIMD explicite permis |
+| Recherche sans branche dans les petites CDF (`entropy-02`) | +0,8 à +1 % | non cherchée | |
+| Vecteurs qui se chevauchent dans `adapt` | +2,7 % | non cherchée | |
+| Recherche du symbole par table dans `adapt` | jusqu'à +9 % | non cherchée | |
+| Cibles choisies par déplacement conditionnel | +5,7 % | non cherchée | |
+| Produits sans mise à l'échelle | -0,2 % sur cœur performant, +1,1 % sur cœur économe | | |
+| `coeffs` hors ligne | +0,7 % | | |
+| Table des vitesses d'adaptation ; décodeur local dans les palettes | 0 | | |
+| Palettes : contexte sans branchement, état local, lecture à 3 valeurs déroulée | -0,5 à +3 % | non cherchée | |
+| Remplissages de contextes par masque, `fill_rect` | 0 ; +0,7 % | | |
+| Remplissages de contextes par paires | 0,998, dans le bruit | | |
+| `try_into()` d'avance dans `LevelReader::read` | plus lent, mesuré avec deux autres changements | vérifications en trop | essayé seul |
+
+### Transformées et résidu
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Supprimer l'aller-retour par `residual` (`transform-01`) | +2,4 à +9,8 % | LLVM ne vectorise plus | |
+| Autres formes 1D et 2D (`transform-03`, `-03b`, `-04`, `-06`) | 0 à +5,8 % | non cherchée | |
+| `zip` générique sur la largeur | photos +50 % | la version 8 bits n'est plus vectorisée | |
+| Tables de cosinus opaques | +0,7 % | | |
+
+### Prédiction intra
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Copie élargie des bords, `fill_block` à largeur constante (`predict-01`, `-02`) | -1,8 à +0,3 %, dans le bruit | mesuré sur une machine chargée | mesure au calme |
+| Filtre des bords et suréchantillonnage en vecteurs ; bords préparés à part ; filtre intra en 16 bits | 0 | | |
+| CfL 4:2:0 à nombre de lignes fixe | +1,5 % d'instructions | | |
+
+### Compensation de mouvement
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Multiplications 8 bits élargies (`umlal`) ; coefficients séparés par signe | 0, parfois plus lent | des blocs plus larges font aussi bien | |
+| Filtre à 8 coefficients de longueur constante | perd le gain des tranches | LLVM vectorise chaque échantillon à part au lieu de 16 côte à côte | nouvelle version majeure de LLVM |
+| Filtre vertical avec des coefficients en tranche | 0 par défaut, +7 % avec `lto = "fat"` | | |
+| Autres variantes des filtres à 8 coefficients | +8 à +18 % | non cherchée | recherche automatique de variantes |
+| Boucle de recentrage déroulée | plus lent | | |
+| `translation` toujours en ligne | +1,5 % | | |
+| Mélange ligne par ligne par fermeture | +0,6 à +3,2 % | | |
+| Copie à part pour les échantillons entiers | 1,000 | | |
+| Bords des références réécrits | 1,003 | | |
+
+### Déformations (warp)
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Autres découpages du noyau | gain en essai isolé, 0 ou perte dans le décodeur | non cherchée | |
+| Coefficients transposés dans les registres | +3 %, puis 0 une fois corrigé | | |
+| Sommes par paires | 0 | LLVM les remet comme avant | SIMD explicite permis |
+
+### Vecteurs de mouvement
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Pile de vecteurs candidats en `i16` | 0 | | |
+| Recherche dans la pile entière | 1,001 | | |
+| Champ de mouvement sur 8 octets par entrée | -0,4 %, dans le bruit | | testeur de placement disponible |
+| Échantillons temporels répétés non relus | 0,998, dans le bruit | | testeur de placement disponible |
+
+### Déblocage
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Voies `i16` et arêtes horizontales fusionnées (`deblock-04`) | +6,8 à +8,3 % | registres renvoyés en mémoire | |
+| Prototype complet, niveau constant, chargement partiel (`deblock-00` à `-02`) | dans le bruit | | |
+| Transpositions par valeur ; réseau de `zip` en 8 bits ; entrelacement variable ou 4 fois par 2 | +3 à +7 % ; +15 à +20 % ; +4 à +10 % | le double entrelacement en mémoire (`st4`) est meilleur | |
+| Transpositions en 16 bits par mots de 64 bits | plus lent | un essai isolé promettait -0,8 % | |
+| Sauter un groupe de lignes plates | 0 | | |
+| Sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges | 1,008 ; 1,003 ; 0,993 à 1,005 | | |
+
+### CDEF
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Sur place, avec une fenêtre d'une ligne de blocs (`cdef-lr-04`) | 0 ; -2,6 % à 10 threads, non confirmé | dépassé : les filtres sont maintenant dans l'image | |
+| Direction bloc par bloc, chargements en diagonale | plus lent | 8 blocs côte à côte sont meilleurs | |
+| Lignes de chroma 4×4 écrites à part | 0 | | |
+| Fenêtre bornée ; listes de blocs | 0,995 à 1,011 ; 1,000 à 1,012 | | |
+| Recherche des blocs et copie des bords réécrites | photos -0,3 %, quatre vidéos +3 à +15 % | même nombre d'instructions : placement du code soupçonné, pas prouvé | testeur de placement disponible |
+
+### Restauration
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Unités en tuiles de 64 de large (`cdef-lr-03`) | perte sur les photos restaurées | | |
+| Anneau de lignes pour Wiener ; rangée par rangée sur 1 thread | 1,000 ; 1,004 | | |
+| Tampons réutilisés d'une rangée à l'autre | 1,002 | | |
+
+### Grain
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Indices lus par mots de 64 bits | 8 bits +6 %, 16 bits -2 % | non cherchée | une version par profondeur vaut son code |
+
+### Threads
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| `pipeline-05` | gain non confirmé au second essai | bruit | |
+| `decode_ahead` pour les images fixes | 1,49 contre 1,09 fois dav1d | | |
+| Filtres avant les tuiles, tuiles dans l'ordre, répartition selon la vitesse des cœurs, lots plus gros | 0 | | |
+| Peindre dès 2 superblocs à 10 threads | +4 à +10 % sur certains flux | | |
+| Peindre avant de lire les autres tuiles (vidéo) | 0 à 2 et 4 threads, +2 % à 10 | | |
+| Moins de threads pour toutes les images inter à tuiles | 1080p à 2 colonnes plus lent | limite gardée pour les petites images | |
+| Rangées décalées de 8 lignes | 0, simulé seulement | le filtrage dans n'importe quel ordre suffit | |
+
+### Mémoire et copies
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Réutiliser les tampons, ou les plans, des images | 0 ; 1,002 | `calloc` coûte autant que remettre à zéro ; aucun défaut de page en régime établi | autre système que macOS |
+| Tampons par bande ou réserve de tampons | 111 Mo sur la photo de 21 Mpx, contre 75 | macOS garde les blocs libérés | autre système que macOS |
+| Tasser les lignes de l'image sur 1 thread | +2 à +4 % | | |
+| Éviter la copie de la dernière image d'un flux non marqué fixe | 0 | | |
+| Opérations en attente plus petites | 1,003 | | |
+| État des blocs glissant pour les images inter | 1,003 | | |
+
+### Conversion des couleurs
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| `row_terms` en une passe (`color-02`) ; boucle 4:4:4 fusionnée (`color-03`) | -0,4 %, +2,2 % à 10 threads ; dans le bruit | | |
+
+## HEIC, décodeur
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Prédiction intra en 16 bits, 4 variantes | 0 à +4 % | non cherchée | |
+| Référence lue par 4 | 0,5 %, dans le bruit | | testeur de placement disponible |
+| Conversion des couleurs réécrite | 0 | | |
+| Conversion des couleurs découpée en fonctions de ligne | +5,6 % | | |
+| Transformées écrites en boucles, 4 voies | +4,6 % | | |
+| Planar à taille constante | +2,4 % ; 0 avec AVX2 | | |
+| Entrées des transformées réduites à `i16` au chargement, pour `pmaddwd` (x86-64) | 0 | perdu en passant par les tableaux de la pile | tables en `i16` |
+| Attente active entre threads (`wavefront.rs`) | 4 threads -4 %, 10 threads 0, une photo +3 à +5 % | à 4 threads, la photo q20 atteint déjà le débit maximal du Mac | |
+
+## HEIC, encodeur
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Transformée de Hadamard par colonnes | plus lent | non cherchée | |
+| Borne de quantification plus serrée ; niveaux sans branches | 0 | | |
+| Attente active avant d'endormir un thread | 0 | le temps des images unies est séquentiel | |
+| Thread bloqué qui prend une autre ligne | pas codé | à 10 threads, on est à 13 % du débit maximal du Mac ; à 4, à 2 % | |
+| `interpolate` appelée une seule fois sur une tranche réunie | M5 : `Fast` +4,3 %, `Medium` +6,3 % ; perte aussi sur x86-64 | non cherchée | |
+| Transformée par lignes entières en 16×16, sur M5 | +70 % | bonne pour le 32×32 seulement | |
+| `pmaddwd` par lignes appariées à la main (x86-64) | plus lent | LLVM ne le trouve pas | SIMD explicite permis |
+| `Slow` avec les 35 directions | taille -0,9 %, calculs +60 % | | |
+| Poids plus forts sur les zones lisses | jusqu'à +8 % de taille à luminance égale sur les photos | | |
+| Réglages du choix des coefficients | aucun gain, 1,7 fois plus lent | | |
+| Blocs de 64×64 dans `Medium` ; poids fixe de la chroma | 0 sur les photos ; pas d'aide | | |
+| Baisser la qualité des couleurs pour les images de synthèse | pas fait | le retard ne vient que du SSIM de la luminance seule ; avec les couleurs, heifer est 14 à 24 % plus petit | |
