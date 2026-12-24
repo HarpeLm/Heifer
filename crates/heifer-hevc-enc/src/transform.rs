@@ -31,10 +31,6 @@ pub fn forward_dct(residual: &[i32], log2_size: u8, out: &mut [i32]) {
 
 /// Forward transform of an `n`×`n` residual of `bit_depth`-bit samples: the DCT, or the 4×4
 /// DST-VII when `dst` is set (4×4 intra luma blocks).
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
-)]
 pub fn forward_transform(
     residual: &[i32],
     log2_size: u8,
@@ -53,7 +49,10 @@ pub fn forward_transform(
 }
 
 /// Even/odd butterfly forward 2-D DCT (bit-exact with [`forward`], half the multiplications).
-#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
+)]
 fn forward_dct_sym<const N: usize, const H: usize>(
     residual: &[i32],
     basis: &[[i32; N]; N],
@@ -126,7 +125,6 @@ fn forward_dct_sym<const N: usize, const H: usize>(
 
 /// Separable forward transform with `basis[frequency][position]`: columns first, then rows.
 /// The sums fit in `i32`: residuals of up to 10 bits, basis values of at most 90 in magnitude.
-#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn forward<const N: usize>(
     residual: &[i32],
     basis: &[[i32; N]; N],
@@ -211,10 +209,6 @@ pub fn chroma_qp(qp_y: i32) -> i32 {
 }
 
 /// Half the sum of absolute Hadamard-transformed differences, on 4×4 blocks (`n` from 4 to 32).
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2+bmi1+bmi2+fma+lzcnt"))
-)]
 pub fn satd(diff: &[i32], n: usize) -> u64 {
     match n {
         4 => satd_n::<4>(diff),
@@ -225,7 +219,6 @@ pub fn satd(diff: &[i32], n: usize) -> u64 {
 }
 
 /// 16 bits hold 16 times a difference of 10-bit samples.
-#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn satd_n<const N: usize>(diff: &[i32]) -> u64 {
     let mut total = 0u64;
     for rows in diff.as_chunks::<N>().0[..N].as_chunks::<4>().0 {
