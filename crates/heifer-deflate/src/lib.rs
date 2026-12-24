@@ -1,0 +1,208 @@
+//! Deflate (RFC 1951) in its zlib wrapper (RFC 1950), both ways, for the heifer codecs whose files
+//! contain such data: PNG and TIFF.
+//!
+//! All code is safe Rust (`#![forbid(unsafe_code)]`), and damaged data return an [`Error`].
+//!
+//! ```
+//! let data = b"heifer heifer heifer".repeat(10);
+//! let mut compressed = Vec::new();
+//! heifer_deflate::encode(&data, &mut compressed);
+//! let mut decoded = vec![0; data.len()];
+//! heifer_deflate::decode(&compressed, &mut decoded)?;
+//! assert_eq!(decoded, data);
+//! # Ok::<(), heifer_deflate::Error>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod deflate;
+mod inflate;
+
+pub use deflate::encode;
+pub use inflate::{copy, decode, decode_to_vec};
+
+/// Why data could not be decompressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The data are damaged, or end too early.
+    Corrupt,
+    /// The decompressed data are larger than allowed.
+    TooLarge,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Corrupt => "damaged Deflate data",
+            Self::TooLarge => "decompressed data exceed the limit",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub(crate) const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+pub(crate) const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+pub(crate) const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+pub(crate) const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+/// Order in which the lengths of the code length code are stored.
+pub(crate) const LENGTH_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// The lengths of the fixed literal/length code.
+pub(crate) fn fixed_lengths() -> [u8; 288] {
+    let mut lengths = [8u8; 288];
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    lengths
+}
+
+/// Adler-32, in rows of 32 bytes so that the compiler vectorizes it.
+pub fn adler32(data: &[u8]) -> u32 {
+    const MODULO: u32 = 65521;
+    let (mut a, mut b) = (1u32, 0u32);
+    // 5536 bytes: the most that cannot overflow `b`, rounded down to whole rows.
+    for part in data.chunks(5536) {
+        let (rows, rest) = part.as_chunks::<32>();
+        // The sum of each column, and the sum of what it was before each row.
+        let mut sums = [0u16; 32];
+        let mut earlier = [0u32; 32];
+        for row in rows {
+            for ((sum, earlier), &byte) in sums.iter_mut().zip(&mut earlier).zip(row) {
+                *earlier += u32::from(*sum);
+                *sum += u16::from(byte);
+            }
+        }
+        b += 32 * (a * rows.len() as u32 + earlier.iter().sum::<u32>());
+        for (&sum, weight) in sums.iter().zip((1..=32).rev()) {
+            a += u32::from(sum);
+            b += weight * u32::from(sum);
+        }
+        for &byte in rest {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MODULO;
+        b %= MODULO;
+    }
+    b << 16 | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deflate::code_lengths;
+
+    fn round_trip(input: &[u8]) -> usize {
+        let mut encoded = Vec::new();
+        encode(input, &mut encoded);
+        let mut decoded = vec![0; input.len()];
+        decode(&encoded, &mut decoded).unwrap();
+        assert!(decoded == input);
+        encoded.len()
+    }
+
+    #[test]
+    fn round_trips_stored_fixed_and_dynamic_blocks() {
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 24
+        };
+        let noise: Vec<u8> = (0..200_000).map(|_| random() as u8).collect();
+        let skewed: Vec<u8> = (0..300_000)
+            .map(|_| (random().leading_zeros() * 3) as u8)
+            .collect();
+        let far: Vec<u8> = [&noise[..40_000], &noise[..40_000], &noise[8_000..39_000]].concat();
+        for length in 0..300 {
+            round_trip(&noise[..length]);
+            round_trip(&vec![7; length]);
+            round_trip(&skewed[..length]);
+        }
+        assert!(round_trip(&noise) < 200_100);
+        assert!(round_trip(&skewed) < 120_000);
+        // The second part is out of the window, the third one is just inside.
+        assert!(round_trip(&far) < 82_000);
+        assert!(round_trip(&vec![0; 1_000_000]) < 1_200);
+        let pattern: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        assert!(round_trip(&pattern) < 1_500);
+    }
+
+    #[test]
+    fn damaged_streams_are_errors() {
+        let input: Vec<u8> = (0..5000u32).map(|i| ((i * i) >> 5) as u8).collect();
+        let mut encoded = Vec::new();
+        encode(&input, &mut encoded);
+        // Without its last bits, a stream may still have all of its output.
+        for length in 0..encoded.len() - 4 {
+            let mut out = vec![0; input.len()];
+            let result = decode(&encoded[..length], &mut out);
+            assert!(result.is_err() || out == input, "{length}");
+            assert!(result.is_err() || length + 6 >= encoded.len(), "{length}");
+        }
+        // The checksum notices what the codes let through, unless the output is full too early.
+        let unnoticed = (2..encoded.len())
+            .filter(|&index| {
+                let mut damaged = encoded.clone();
+                damaged[index] ^= 0x10;
+                decode(&damaged, &mut vec![0; input.len()]).is_ok()
+            })
+            .count();
+        assert!(
+            unnoticed < encoded.len() / 2,
+            "{unnoticed} of {}",
+            encoded.len()
+        );
+        let mut out = vec![0; input.len()];
+        // Too short for the output, and longer than it.
+        assert!(decode(&encoded, &mut vec![0; input.len() + 1]).is_err());
+        let mut start = vec![0; 1234];
+        decode(&encoded, &mut start).unwrap();
+        assert_eq!(start, input[..1234]);
+        // Without the zlib wrapper.
+        decode(&encoded[2..encoded.len() - 4], &mut out).unwrap();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn unknown_lengths_have_a_limit() {
+        for length in [0, 1, 1023, 1024, 1025, 70_000] {
+            let input = vec![3; length];
+            let mut encoded = Vec::new();
+            encode(&input, &mut encoded);
+            assert_eq!(decode_to_vec(&encoded, length).unwrap(), input);
+            assert_eq!(decode_to_vec(&encoded, usize::MAX).unwrap(), input);
+            if length > 0 {
+                assert_eq!(decode_to_vec(&encoded, length - 1), Err(Error::TooLarge));
+            }
+            assert!(decode_to_vec(&encoded[..encoded.len() - 5], length).is_err());
+        }
+    }
+
+    #[test]
+    fn code_lengths_respect_the_limit() {
+        let mut counts = [0u32; 30];
+        let (mut a, mut b) = (1u32, 1u32);
+        for count in &mut counts {
+            *count = a;
+            (a, b) = (b, a + b);
+        }
+        let lengths = code_lengths(&counts, 15);
+        let room: usize = lengths.iter().map(|&length| 1usize << (15 - length)).sum();
+        assert_eq!(room, 1 << 15);
+        assert!(lengths[29] < lengths[0]);
+    }
+}
