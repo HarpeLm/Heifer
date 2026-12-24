@@ -25,7 +25,9 @@ heifer-cli
     ├── heifer-av1-enc      AV1 encoder (depends on heifer-av1-dec)
     ├── heifer-webp-dec     WebP decoder (VP8, VP8L, alpha, animation)
     ├── heifer-webp-enc     WebP encoder (depends on heifer-webp-dec)
-    └── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec)
+    ├── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec, heifer-deflate)
+    ├── heifer-png          PNG and APNG decoder and encoder (depends on heifer-deflate)
+    └── heifer-deflate      Deflate and zlib, both ways — no dependencies
 
 npm/                        wasm-bindgen wrapper around heifer, published as heifer-js
 ```
@@ -58,7 +60,8 @@ Each codec has a decoder crate and an encoder crate:
 - `heifer-webp-dec` / `heifer-webp-enc`
 
 `heifer-tiff` does both, and reads the WebP strips and tiles that TIFF files may have with
-`heifer-webp-dec`.
+`heifer-webp-dec`. `heifer-png` does both too. The Deflate data of the two are the work of
+`heifer-deflate`.
 
 A decoder crate owns only its bitstream and algorithm. An encoder crate may depend on
 its decoder for shared types and analysis (HEVC and AV1 do; WebP does too), but codec
@@ -83,7 +86,7 @@ The facade is the public library API. It:
 - handles WebP still images and animations, and TIFF pages, through paths of their own.
 
 The facade is feature-gated so a decode-only build does not compile an encoder or a
-codec it does not need. Feature names follow the format (`heic`, `avif`, `webp`, `tiff`), with
+codec it does not need. Feature names follow the format (`heic`, `avif`, `webp`, `tiff`, `png`), with
 `-encoder` for the encoder (`encoder` remains the HEIC encoder's historical name).
 
 ### `heifer-cli`
@@ -115,6 +118,8 @@ features are:
 | `webp-encoder` | WebP encoding via `EncodeOptions::codec` | `encoder`, `webp`, `heifer-webp-enc` |
 | `tiff` | TIFF and BigTIFF decoding | `heifer-tiff` |
 | `tiff-encoder` | TIFF encoding via `EncodeOptions::codec` | `encoder`, `tiff` |
+| `png` | PNG and APNG decoding | `heifer-png` |
+| `png-encoder` | PNG and APNG encoding via `EncodeOptions::codec` | `encoder`, `png` |
 | `image` | `image` crate decoder, encoder and `image::open` hooks | `image` 0.25 |
 | `unci-compression` | compressed `unci` items (`defl`, `zlib`, `brot`) | `miniz_oxide`, `brotli-decompressor` |
 
