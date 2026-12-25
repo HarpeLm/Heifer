@@ -551,8 +551,10 @@ mod encoder {
     /// 10 bits for HEVC, up to 12 bits for AV1, 8 bits for WebP, or 16 bits for TIFF and PNG). The ICC profile and EXIF metadata given by
     /// `image` are stored in the file. The pixels are stored as given: HEIC and AVIF files show them
     /// as the EXIF orientation says, with a rotation and mirroring of their own, and the tag is set
-    /// to 1. It is also set to 1 in the other formats, which have no such transforms: apply the
-    /// orientation to the pixels first.
+    /// to 1. If you already turned the pixels, reset the tag first, with
+    /// [`Orientation::remove_from_exif_chunk`](image::metadata::Orientation::remove_from_exif_chunk).
+    /// The other formats have no such transforms, and their tag is also set to 1: turn the pixels
+    /// first.
     #[derive(Debug)]
     pub struct HeifEncoder<W: Write> {
         writer: W,
@@ -661,7 +663,10 @@ mod encoder {
                         ImageError::Encoding(EncodingError::new(hint(&self.options), e))
                     })?;
             }
-            let orientation = self.metadata.exif_fields().and_then(|e| e.orientation());
+            // Only a tag that `exif_upright` resets: any other would turn the image again later.
+            let exif = self.metadata.exif_fields();
+            let exif = exif.filter(|e| e.orientation_position().is_some());
+            let orientation = exif.and_then(|e| e.orientation());
             let n = width as usize * height as usize;
             let has_alpha = channels % 2 == 0 && (0..n).any(|i| pixel(i)[3] != top);
             let heic = encode_pixels(
