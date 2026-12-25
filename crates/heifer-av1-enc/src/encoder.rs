@@ -1932,7 +1932,6 @@ mod tests {
         }
     }
 
-    /// Chroma modes are tried on blocks far down a second row of tiles.
     #[test]
     fn palettes_shrink_drawings() {
         // Random dots of 2 colors: a bit per sample at best, which only palettes come close to.
@@ -1984,6 +1983,7 @@ mod tests {
         }
     }
 
+    /// Chroma modes are tried on blocks far down a second row of tiles.
     #[test]
     fn tall_tile_rows_are_encoded() {
         let (w, h) = (64usize, 320usize);
