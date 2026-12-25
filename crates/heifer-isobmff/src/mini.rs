@@ -217,17 +217,7 @@ impl Mini {
             main.push(Property::Color(ColorInfo::Icc(icc.to_vec())));
         }
         main.append(&mut hdr);
-        // The EXIF orientation as an anti-clockwise rotation, then a mirroring.
-        let (quarters, mirror) = match orientation {
-            1 => (0, None),
-            2 => (0, Some(false)),
-            3 => (2, None),
-            4 => (0, Some(true)),
-            5 => (1, Some(true)),
-            6 => (3, None),
-            7 => (1, Some(false)),
-            _ => (1, None),
-        };
+        let (quarters, mirror) = orientation_transforms(orientation as u16);
         let mut transforms = Vec::new();
         if quarters != 0 {
             transforms.push(Property::Rotation(quarters));
@@ -308,6 +298,21 @@ impl Mini {
             from,
             to: vec![to],
         });
+    }
+}
+
+/// An EXIF orientation as an anti-clockwise rotation, in quarters, then a mirroring that exchanges
+/// top and bottom (`true`) or left and right.
+pub(crate) fn orientation_transforms(orientation: u16) -> (u8, Option<bool>) {
+    match orientation {
+        2 => (0, Some(false)),
+        3 => (2, None),
+        4 => (0, Some(true)),
+        5 => (1, Some(true)),
+        6 => (3, None),
+        7 => (1, Some(false)),
+        8 => (1, None),
+        _ => (0, None),
     }
 }
 
