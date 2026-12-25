@@ -988,7 +988,8 @@ impl Picture<'_> {
             ));
         }
         let step = 2f64.powf(f64::from(qp - 4) / 6.0) * f64::from(1 << (self.bit_depth - 8));
-        let lambda = f64::from(SAO_BIT) / 4096.0 * step * step;
+        // The bits of an `f32` keep the sums of costs exact: ties are the same on every system.
+        let lambda = f64::from((f64::from(SAO_BIT) / 4096.0 * step * step) as f32);
         sao::choose(&all, left, up, lambda, self.bit_depth)
     }
 
@@ -1229,8 +1230,15 @@ fn direction<const N: usize>(s: &[[i16; N]; N]) -> u8 {
         }
     }
     // The gradient is across the edges: turn it by a quarter to get (dx, dy) along them.
-    let angle = 0.5 * (2.0 * xy as f32).atan2((xx - yy) as f32);
-    let (dy, dx) = (angle.cos(), -angle.sin());
+    // Half the angle whose cosine and sine are as `c` and `s`, by a square root: unlike `atan2`, it
+    // is the same on every system.
+    let (c, s) = ((xx - yy) as f32, 2.0 * xy as f32);
+    let length = (c * c + s * s).sqrt();
+    let (dy, dx) = if c < 0.0 {
+        (s, c - length)
+    } else {
+        (length + c, -s)
+    };
     // Vertical modes predict from (angle / 32) samples to the right per line, going up.
     let nearest = |tangent: f32| {
         let t = (tangent.abs() * 32.0) as i32;
