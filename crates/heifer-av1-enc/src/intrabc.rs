@@ -281,31 +281,39 @@ impl Repeats {
 fn hashes<S: Sample>(luma: &Plane<S>, w: usize, h: usize) -> Vec<u32> {
     const MUL: u32 = 0x9E37_79B1;
     let mut hashes = vec![NO_HASH; w * h];
-    // The last 8 rows: the hash of 8 samples and whether they differ.
-    let mut rows = vec![(0u32, false); w * SIDE];
+    let Some(across) = (w + 1).checked_sub(SIDE) else {
+        return hashes;
+    };
+    // The last 8 rows: the hash of 8 samples, and 0 when they are the same. Each loop does one step
+    // for a whole row, which the compiler makes vectors of.
+    let mut rows = vec![vec![(0u32, 0u32); across]; SIDE];
+    let mut blocks = vec![(0u32, 0u32); across];
     for y in 0..h {
         let line = &luma.data[luma.idx(0, y)..][..w];
-        let row = &mut rows[y % SIDE * w..][..w];
-        for (out, s) in row.iter_mut().zip(line.windows(SIDE)) {
-            let hash = s.iter().fold(0u32, |hash, v| {
-                hash.wrapping_mul(MUL)
-                    .wrapping_add(u32::from(v.to_u16()) + 1)
-            });
-            *out = (hash, s.iter().any(|v| v.to_u16() != s[0].to_u16()));
+        let row = &mut rows[y % SIDE];
+        row.fill((0, 0));
+        for i in 0..SIDE {
+            for ((out, v), first) in row.iter_mut().zip(&line[i..]).zip(line) {
+                let (v, first) = (u32::from(v.to_u16()), u32::from(first.to_u16()));
+                out.0 = out.0.wrapping_mul(MUL).wrapping_add(v + 1);
+                out.1 |= v ^ first;
+            }
         }
         let Some(top) = (y + 1).checked_sub(SIDE) else {
             continue;
         };
-        for x in 0..(w + 1).saturating_sub(SIDE) {
-            let first = rows[top % SIDE * w + x].0;
-            let (mut hash, mut differ) = (0u32, false);
-            for i in top..=y {
-                let row = rows[i % SIDE * w + x];
-                hash = (hash ^ row.0).wrapping_mul(0x85EB_CA77).rotate_left(13);
-                differ |= row.1 || row.0 != first;
+        blocks.fill((0, 0));
+        let first = &rows[top % SIDE];
+        for i in top..=y {
+            for ((block, row), first) in blocks.iter_mut().zip(&rows[i % SIDE]).zip(first) {
+                let hash = (block.0 ^ row.0).wrapping_mul(0x85EB_CA77);
+                block.0 = hash.rotate_left(13);
+                block.1 |= row.1 | (row.0 ^ first.0);
             }
-            if differ {
-                hashes[top * w + x] = hash.wrapping_mul(MUL) >> (32 - HASH_BITS);
+        }
+        for (out, &(hash, differ)) in hashes[top * w..].iter_mut().zip(&blocks) {
+            if differ != 0 {
+                *out = hash.wrapping_mul(MUL) >> (32 - HASH_BITS);
             }
         }
     }
