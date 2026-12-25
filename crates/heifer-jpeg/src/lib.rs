@@ -4,6 +4,33 @@
 //! samples. The pixels are those of libjpeg-turbo with its default settings: the accurate integer
 //! transform and the interpolation of chroma. [`encode`] and [`encode_samples`] write files.
 //!
+//! # What the decoder reads
+//!
+//! Baseline, extended sequential and progressive files with Huffman codes and samples of 8 bits:
+//! gray, YCbCr, RGB, CMYK and YCCK, with every sampling ratio, restart intervals and any legal
+//! order of scans. Arithmetic, lossless and hierarchical coding, 12-bit samples and other numbers
+//! of components are an [`Error::Unsupported`] or an [`Error::UnsupportedPrecision`], from
+//! [`read_info`] too.
+//!
+//! The samples differ from those of libjpeg-turbo in three cases only:
+//!
+//! - ratios that are not whole, such as 3 to 2, which it refuses, repeat the nearest sample;
+//! - progressive files that end before the last bits of their coefficients are decoded as they are,
+//!   where it smooths the blocks to guess what is missing;
+//! - quantization tables so large that the transform overflows, where its own versions, with and
+//!   without SIMD, do not agree either.
+//!
+//! # Truncated and damaged files
+//!
+//! A file that ends before all its coefficients is an [`Error::UnexpectedEof`], and one with damaged
+//! coefficients or restart markers an [`Error::Corrupt`]. libjpeg-turbo gives a warning and an image
+//! whose rest is plain gray, which a program that ignores warnings takes for the real one: half of
+//! the rows for half of a baseline file. Here, an image that is returned is the whole image. Only the
+//! end marker may be missing, and what follows the last scan does not matter.
+//!
+//! A progressive file that has an end marker is whole for its writer, even if its scans leave out
+//! the last bits: it is decoded with what it has. Without that marker, every bit has to be there.
+//!
 //! All code is safe Rust (`#![forbid(unsafe_code)]`), damaged files return an [`Error`], and
 //! decoded images use [`heifer_core::Image`].
 
@@ -13,10 +40,16 @@ pub mod abbreviated;
 mod decode;
 mod encode;
 mod error;
+mod frame;
+mod huffman;
 mod metadata;
+mod output;
+mod parallel;
 mod read;
 mod read_metadata;
 mod samples;
+mod stream;
+mod transform;
 mod write;
 
 pub use error::Error;
