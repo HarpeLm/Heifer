@@ -17,6 +17,7 @@ mod chunks;
 mod crc;
 mod decode;
 mod encode;
+mod encode_animation;
 mod error;
 mod expand;
 mod filter;
@@ -24,12 +25,15 @@ mod metadata;
 mod parallel;
 mod read_metadata;
 mod reduce;
+mod rows;
 mod samples;
 mod unfilter;
+mod wave;
 mod write_metadata;
 
 pub use animation::Animation;
-pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};
+pub use encode::{EncodeOptions, Speed, encode, encode_samples};
+pub use encode_animation::encode_animation;
 pub use error::Error;
 pub use heifer_core::{Image, Sample};
 pub use metadata::{

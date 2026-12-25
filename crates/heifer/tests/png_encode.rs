@@ -99,7 +99,7 @@ fn sequences_come_back_exactly() {
     for (depth, alpha) in [(8, false), (8, true), (16, true)] {
         let first = picture(depth, false, alpha);
         let mut second = first.clone();
-        second.data[400..440].fill(9);
+        second.data.copy_within(0..40, 400);
         let frames = [first.clone(), second, first];
         let options = PNG.with_loop_count(4);
         let file = heifer::encode_sequence(&frames, &[0.04, 1.5, 0.0], &options).unwrap();

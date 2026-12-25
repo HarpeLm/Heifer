@@ -1,4 +1,4 @@
-//! Encoding of images and animations.
+//! Encoding of images.
 
 use heifer_deflate::{Level, adler32, encode_part, join_adler32};
 
@@ -6,7 +6,7 @@ use crate::filter::filter;
 use crate::parallel::{for_each, threads};
 use crate::reduce::{Format, Reduced, Source};
 use crate::write_metadata::{MAX_INTEGER, allowed_colours, chunk, write_metadata};
-use crate::{ColorType, Error, Frame, Image, Metadata, Sample, SampleData, Samples};
+use crate::{ColorType, Error, Image, Metadata, Sample, SampleData, Samples};
 
 /// How much time to spend on smaller files. They are all lossless.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -88,15 +88,6 @@ pub fn encode_samples(samples: &Samples, options: &EncodeOptions) -> Result<Vec<
         SampleData::U8(data) => encode(samples, 8, data, options),
         SampleData::U16(data) => encode(samples, 16, data, options),
     }
-}
-
-/// Encodes frames of the same size as an animated PNG file, whose first frame is the image that
-/// viewers without support for animations show.
-pub fn encode_animation<S: Sample>(
-    _frames: &[Frame<S>],
-    _options: &EncodeOptions,
-) -> Result<Vec<u8>, Error> {
-    Err(Error::InvalidInput("not written yet"))
 }
 
 fn encode_source<S: Sample>(
