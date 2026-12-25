@@ -375,7 +375,8 @@ fn rgb_to_xyz(
 fn primaries_matrix(primaries: u16, target: TargetColorSpace) -> Option<[[f32; 3]; 3]> {
     // Code points are H.273 colour primaries.
     let (r, g, b, w) = match primaries {
-        1 | 2 => {
+        // 0 is reserved: some streams write it for "unspecified".
+        0..=2 => {
             if target == TargetColorSpace::Srgb {
                 return Some(IDENTITY);
             }
