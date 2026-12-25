@@ -1840,12 +1840,16 @@ impl<'a, F> Reconstructor<'a, F> {
         }
         self.slice_cb_qp_offset = i32::from(header.slice_cb_qp_offset);
         self.slice_cr_qp_offset = i32::from(header.slice_cr_qp_offset);
-        self.filter_info.slices.push(SliceFilterParams {
-            deblocking_disabled: header.slice_deblocking_filter_disabled_flag,
-            beta_offset_div2: header.slice_beta_offset_div2,
-            tc_offset_div2: header.slice_tc_offset_div2,
-            loop_filter_across_slices: header.slice_loop_filter_across_slices_enabled_flag,
-        });
+        // A dependent segment goes on with the slice before it, and has the same parameters: a new
+        // entry would make its start a slice border for the filters.
+        if !header.dependent_slice_segment_flag || self.filter_info.slices.is_empty() {
+            self.filter_info.slices.push(SliceFilterParams {
+                deblocking_disabled: header.slice_deblocking_filter_disabled_flag,
+                beta_offset_div2: header.slice_beta_offset_div2,
+                tc_offset_div2: header.slice_tc_offset_div2,
+                loop_filter_across_slices: header.slice_loop_filter_across_slices_enabled_flag,
+            });
+        }
     }
 
     /// Sets `RefPicList0` and `RefPicList1` of the slice whose blocks follow: the reference
@@ -3426,5 +3430,134 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![3125; 16]);
+    }
+
+    /// A 32x32 4:2:0 IDR picture of four flat PCM coding tree units, a little apart, whose slices
+    /// are not filtered across their borders: smoothed by the deblocking filter, or by the edge
+    /// offset of SAO of class `sao`. `segments` gives, for each slice segment, its number of coding
+    /// tree units, and whether it depends on the one before.
+    fn picture_in_segments(sao: Option<u32>, segments: &[(u32, bool)]) -> Vec<u8> {
+        use crate::contexts::{Contexts, ctx};
+        use crate::testutil::{BitWriter, CabacWriter};
+
+        let mut sps = BitWriter::default();
+        sps.bits(0, 4).bits(0, 3).bit(true);
+        crate::params::tests::ptl(&mut sps);
+        sps.ue(0).ue(1).ue(32).ue(32); // 4:2:0
+        sps.bit(false).ue(0).ue(0).ue(0); // no crop, 8 bits
+        sps.bit(true).ue(0).ue(0).ue(0);
+        sps.ue(1).ue(0).ue(0).ue(2).ue(0).ue(0); // CB 16, TB 4..16
+        sps.bit(false).bit(false).bit(sao.is_some()); // scaling, amp, sao
+        sps.bit(true).bits(7, 4).bits(7, 4).ue(1).ue(0).bit(false); // PCM, 8 bits, 16x16, filtered
+        sps.ue(0)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false);
+        let mut pps = BitWriter::default();
+        pps.ue(0).ue(0).bit(true).bit(false).bits(0, 3); // dependent slice segments
+        pps.bit(false).bit(false).ue(0).ue(0).se(11); // QP 37
+        pps.bit(false).bit(false).bit(false).se(0).se(0);
+        pps.bit(false).bit(false).bit(false).bit(false);
+        pps.bit(false).bit(false); // no tiles, no wavefront
+        pps.bit(true); // the slices choose whether they are filtered across
+        pps.bit(true).bit(false).bit(sao.is_some()); // deblocking, unless SAO is under test
+        if sao.is_none() {
+            pps.se(0).se(0);
+        }
+        pps.bit(false).bit(false).ue(0).bit(false).bit(false);
+
+        let mut stream = Vec::new();
+        let mut unit = |unit_type: u8, payload: &[u8]| {
+            stream.extend_from_slice(&[0, 0, 1, unit_type << 1, 1]);
+            let mut zeros = 0;
+            for &b in payload {
+                if zeros >= 2 && b <= 3 {
+                    stream.push(3);
+                    zeros = 0;
+                }
+                stream.push(b);
+                zeros = if b == 0 { zeros + 1 } else { 0 };
+            }
+        };
+        unit(33, &sps.finish());
+        unit(34, &pps.finish());
+
+        let mut contexts = Contexts::new(37);
+        let (mut address, mut slice_address) = (0, 0);
+        for &(count, dependent) in segments {
+            let mut header = BitWriter::default();
+            header.bit(address == 0).bit(false).ue(0);
+            if address > 0 {
+                header.bit(dependent).bits(address, 2);
+            }
+            if !dependent {
+                (slice_address, contexts) = (address, Contexts::new(37));
+                header.ue(2); // I slice
+                if sao.is_some() {
+                    header.bit(true).bit(true);
+                }
+                header.se(0).bit(false); // not filtered across its borders
+            }
+            let mut data = header.finish();
+            let mut cabac = CabacWriter::new();
+            for n in 0..count {
+                let ctb = address + n;
+                if let Some(class) = sao {
+                    if ctb % 2 == 1 && ctb > slice_address {
+                        cabac.bin(&mut contexts[ctx::SAO_MERGE_FLAG], false);
+                    }
+                    if ctb >= slice_address + 2 {
+                        cabac.bin(&mut contexts[ctx::SAO_MERGE_FLAG], false);
+                    }
+                    for c in 0..3 {
+                        if c < 2 {
+                            cabac.bin(&mut contexts[ctx::SAO_TYPE_IDX], true);
+                            cabac.bypass(1, 1); // edge offset
+                        }
+                        cabac.bypass(0b110_110_110_110, 12); // four offsets of 2
+                        if c < 2 {
+                            cabac.bypass(class, 2);
+                        }
+                    }
+                }
+                cabac.bin(&mut contexts[ctx::PART_MODE], true); // 2Nx2N
+                let level = [100, 106, 112, 104][ctb as usize];
+                data.extend(cabac.stop(&[level; 16 * 16 * 3 / 2])); // pcm_flag
+                cabac = CabacWriter::new();
+                if n + 1 < count {
+                    cabac.go_on();
+                }
+            }
+            data.extend(cabac.stop(&[]));
+            unit(19, &data);
+            address += count;
+        }
+        stream
+    }
+
+    /// Dependent slice segments belong to the slice before them: the filters see no border there.
+    #[test]
+    fn dependent_segments_are_not_slice_borders() {
+        for sao in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let decode = |segments: &[(u32, bool)]| {
+                let data = picture_in_segments(sao, segments);
+                let [one, four] = [1, 4].map(|threads| {
+                    let options = crate::DecodeOptions::new().with_max_threads(threads);
+                    crate::decoder::decode_picture(&data, options).unwrap()
+                });
+                assert_eq!(one, four);
+                one
+            };
+            let whole = decode(&[(4, false)]);
+            let split = decode(&[(1, false), (1, true), (1, true), (1, true)]);
+            assert!(split == whole, "SAO {sao:?}: a border inside the slice");
+            // Slices of their own do have borders, also with dependent segments in them.
+            let slices = decode(&[(1, false), (3, false)]);
+            assert!(slices != whole, "SAO {sao:?}: no border between slices");
+            let split = decode(&[(1, false), (1, false), (1, true), (1, true)]);
+            assert!(split == slices, "SAO {sao:?}: a border inside two slices");
+        }
     }
 }
