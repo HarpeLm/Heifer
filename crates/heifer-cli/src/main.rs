@@ -1497,9 +1497,15 @@ fn write_auxiliary(output: &Path, bytes: &[u8], args: &Args) -> Result<(), Strin
     if args.depth && !auxiliary.iter().any(heifer::AuxiliaryImage::is_depth) {
         return Err("no depth map in this file".into());
     }
-    if args.gain_map && !auxiliary.iter().any(heifer::AuxiliaryImage::is_gain_map) {
-        return Err("no HDR gain map in this file".into());
-    }
+    // ISO 21496-1 gain maps are not auxiliary images.
+    let iso_gain_map =
+        if args.gain_map && !auxiliary.iter().any(heifer::AuxiliaryImage::is_gain_map) {
+            let map = heifer::read_gain_map(bytes).map_err(|e| e.to_string())?;
+            let map = map.ok_or("no HDR gain map in this file")?;
+            Some((output.with_extension("gain-map.png"), map))
+        } else {
+            None
+        };
     let mut seen = Vec::new();
     let selected: Vec<_> = auxiliary
         .into_iter()
@@ -1512,7 +1518,8 @@ fn write_auxiliary(output: &Path, bytes: &[u8], args: &Args) -> Result<(), Strin
         })
         .collect();
     // Check every target before writing any, so that a conflict leaves no partial output.
-    for (path, _) in &selected {
+    let paths = selected.iter().map(|(path, _)| path);
+    for path in paths.chain(iso_gain_map.iter().map(|(path, _)| path)) {
         if path.exists() && !args.force {
             return Err(format!(
                 "{} exists (use --force to overwrite)",
@@ -1522,7 +1529,8 @@ fn write_auxiliary(output: &Path, bytes: &[u8], args: &Args) -> Result<(), Strin
     }
     for (path, aux) in selected {
         let image = heifer::decode_auxiliary(bytes, aux.id).map_err(|e| e.to_string())?;
-        write_auxiliary_png(&path, &aux, &image)?;
+        let grayscale = aux.is_depth() || aux.is_gain_map() || aux.is_alpha();
+        write_auxiliary_png(&path, grayscale, &image)?;
         println!(
             "  {} ({} {}×{}, {}-bit)",
             path.display(),
@@ -1530,6 +1538,19 @@ fn write_auxiliary(output: &Path, bytes: &[u8], args: &Args) -> Result<(), Strin
             aux.width,
             aux.height,
             aux.bit_depth
+        );
+    }
+    if let Some((path, map)) = iso_gain_map {
+        // The gamma of the gain maps of Apple, so that all the PNG files read the same way.
+        let sample = |gain: &f32| (gain.powf(1.0 / 2.2) * 65535.0).round() as u16;
+        let data = map.data.iter().flat_map(|gain| [sample(gain); 4]).collect();
+        let image = heifer::Image::new(map.width, map.height, 16, false, data);
+        write_auxiliary_png(&path, true, &image)?;
+        println!(
+            "  {} (HDR gain map {}×{}, 16-bit)",
+            path.display(),
+            map.width,
+            map.height
         );
     }
     Ok(())
@@ -1590,19 +1611,14 @@ fn auxiliary_kind(aux: &heifer::AuxiliaryImage) -> &'static str {
     }
 }
 
-/// Writes a decoded auxiliary image as PNG: grayscale for depth, alpha and gain maps, RGBA for
+/// Writes a decoded auxiliary image as PNG: `grayscale` for depth, alpha and gain maps, RGBA for
 /// other refinements, at the coded bit depth. Samples below 8 bits are widened to 8, above to 16,
 /// so that the PNG viewer sees the full range.
-fn write_auxiliary_png(
-    path: &Path,
-    aux: &heifer::AuxiliaryImage,
-    image: &heifer::Image,
-) -> Result<(), String> {
+fn write_auxiliary_png(path: &Path, grayscale: bool, image: &heifer::Image) -> Result<(), String> {
     let partial = path.with_extension("partial");
     let file =
         std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    let grayscale = aux.is_depth() || aux.is_gain_map() || aux.is_alpha();
     let width = image.width;
     let height = image.height;
     let max = u32::from(image.max_value());
