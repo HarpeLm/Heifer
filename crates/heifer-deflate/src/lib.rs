@@ -257,7 +257,22 @@ mod tests {
             &adler32(&input[..500]).to_be_bytes(),
         ]
         .concat();
-        for (encoded, input) in [(&encoded, &input[..]), (&stored, &input[..500])] {
+        // Literals with short codes, of which two are read at once.
+        let mut state = 1u32;
+        let noise: Vec<u8> = (0..90_000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16 & 7) * (state >> 24 & 31)) as u8
+            })
+            .collect();
+        let mut literals = Vec::new();
+        encode(&noise, &mut literals);
+        let streams = [
+            (&encoded, &input[..]),
+            (&stored, &input[..500]),
+            (&literals, &noise[..]),
+        ];
+        for (encoded, input) in streams {
             for piece in [1, 2, 7, 100, 291, 5000, 32768, 80_000] {
                 let mut stream = Inflate::new(encoded);
                 let mut out = vec![0; input.len()];
