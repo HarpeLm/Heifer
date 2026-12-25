@@ -18,8 +18,8 @@ const END_OF_BLOCK: u32 = 1 << 14;
 
 const LITERAL_BITS: u32 = 11;
 const DISTANCE_BITS: u32 = 8;
-/// Pairs of literals are worth their time if so many symbols of 32768 are literals.
-const SHARE: u32 = 26000;
+/// Pairs of literals are worth their time if so many of 32768 lookups find one.
+const CHANCE: u32 = 16000;
 /// And if so many bytes are left to read.
 const INPUT: usize = 4096;
 // The tables of 11- and 8-bit first levels never need more than 2342 and 402 entries. Powers of
@@ -124,10 +124,20 @@ fn build_literals(table: &mut LiteralTable, lengths: &[u8], input: usize) -> Res
         257..286 => with_extra(LENGTH_BASE[symbol - 257], LENGTH_EXTRA[symbol - 257], bits),
         _ => 0,
     })?;
-    // How often the next symbol is a literal, if the code suits the data.
-    let share: u32 = lengths[..256].iter().map(|&length| 1 << 15 >> length).sum();
-    let zeros = lengths[..256].iter().filter(|&&length| length == 0).count() as u32;
-    let pairs = share - (zeros << 15) > SHARE && input >= INPUT;
+    // How many of 32768 symbols are literals with codes of each length, if the code suits the data.
+    let mut shares = [0u32; 16];
+    for &length in &lengths[..256] {
+        shares[usize::from(length)] += 1 << 15 >> length;
+    }
+    // How often a literal follows another one, and both codes fit.
+    let first = 1..LITERAL_BITS as usize;
+    let chance: u32 = first
+        .map(|bits| {
+            let second: u32 = shares[1..=LITERAL_BITS as usize - bits].iter().sum();
+            (shares[bits] * second) >> 15
+        })
+        .sum();
+    let pairs = chance > CHANCE && input >= INPUT;
     if pairs {
         // From the end on, since the second literal is at a lower index. The bits above it are
         // zeros there, but a code that fits does not depend on them.
@@ -512,11 +522,11 @@ fn block<const PAIRS: bool>(
                 } else if let Some(target) = out.get_mut(at) {
                     *target = (entry >> 8) as u8;
                     at += 1;
-                    bits.skip(if entry & PAIR != 0 {
-                        entry >> 24 & 15
+                    if PAIRS && entry & PAIR != 0 {
+                        bits.skip(entry >> 24 & 15);
                     } else {
-                        entry & 63
-                    });
+                        bits.skip_entry(entry);
+                    }
                 } else {
                     *position = at;
                     return Ok(Some((0, 1)));
