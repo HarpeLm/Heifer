@@ -596,6 +596,7 @@ pub(crate) fn new_sequence_decoder(
     config: &TrackConfig,
     max_pixels: u64,
     threads: usize,
+    control: Option<&DecodeControl>,
 ) -> Result<TrackDecoder, Error> {
     match config {
         TrackConfig::Hevc(cfg) => {
@@ -603,6 +604,9 @@ pub(crate) fn new_sequence_decoder(
                 .with_max_pixels(max_pixels)
                 .with_max_threads(threads);
             let mut decoder = SequenceDecoder::new(options);
+            if let Some(control) = control {
+                decoder.set_cancel(control.cancel_flag());
+            }
             decoder.add_parameter_sets(&hevc_annex_b(cfg, &[])?)?;
             Ok(TrackDecoder::Hevc(Box::new(decoder)))
         }
@@ -682,11 +686,15 @@ impl GroupJob {
     /// Decodes the group from its sync sample, sending each frame in decoding order. Stops at
     /// the first error, or when the receiver is gone.
     fn run(self, tx: &std::sync::mpsc::Sender<DecodedFrame>) {
-        let mut decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads);
-        let mut alpha_decoder = self
-            .alpha
-            .as_ref()
-            .map(|(cfg, _)| new_sequence_decoder(cfg, self.max_pixels, self.threads));
+        let mut decoder = new_sequence_decoder(
+            &self.config,
+            self.max_pixels,
+            self.threads,
+            self.control.as_ref(),
+        );
+        let mut alpha_decoder = self.alpha.as_ref().map(|(cfg, _)| {
+            new_sequence_decoder(cfg, self.max_pixels, self.threads, self.control.as_ref())
+        });
         for (k, data) in self.samples.iter().enumerate() {
             if let Some(c) = &self.control
                 && let Err(e) = c.check()
@@ -861,7 +869,7 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
         crate::hevc::Error::Unimplemented(what) => {
             Error::Unsupported(format!("sequence frame {index}: {what}"))
         }
-        e => Error::Hevc(e),
+        e => e.into(),
     }
 }
 
@@ -907,7 +915,7 @@ impl<'a> TrackFrames<'a> {
         }
         let threads = options.threads();
         let config = TrackConfig::from_track(&track, "sequence")?;
-        let decoder = new_sequence_decoder(&config, max_pixels, threads)?;
+        let decoder = new_sequence_decoder(&config, max_pixels, threads, control.as_ref())?;
         let alpha_track = alpha_track(&bytes, &track)?;
         let order: Vec<usize> = track.presentation().into_iter().map(|(i, _)| i).collect();
         let mut rank = vec![usize::MAX; track.samples.len()];
@@ -924,7 +932,8 @@ impl<'a> TrackFrames<'a> {
         let alpha = match alpha_track {
             Some(alpha_track) => {
                 let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
-                let mut alpha_dec = new_sequence_decoder(&alpha_cfg, max_pixels, threads)?;
+                let mut alpha_dec =
+                    new_sequence_decoder(&alpha_cfg, max_pixels, threads, control.as_ref())?;
                 if start > 0 && !alpha_track.samples[start].sync {
                     let alpha_start = alpha_track.samples[..=start]
                         .iter()
@@ -985,7 +994,12 @@ impl<'a> TrackFrames<'a> {
             .map(|(track, decoder)| (&*track, decoder));
         for (track, decoder) in [(&self.track, &mut self.decoder)].into_iter().chain(alpha) {
             let config = TrackConfig::from_track(track, "sequence")?;
-            *decoder = new_sequence_decoder(&config, self.max_pixels, self.threads)?;
+            *decoder = new_sequence_decoder(
+                &config,
+                self.max_pixels,
+                self.threads,
+                self.control.as_ref(),
+            )?;
         }
         self.pending.clear();
         self.pending_pixels = 0;
