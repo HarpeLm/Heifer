@@ -2,9 +2,9 @@
 //!
 //! A 200 MP photo encoded as a grid of 512×512 tiles takes ~800 MB as a full RGBA8 canvas.
 //! [`decode_preview_rgba8`] and [`decode_reader_preview_rgba8`](crate::decode_reader_preview_rgba8)
-//! decode plain HEVC grid tiles straight into the downscaled preview buffer (applying `clap`,
-//! `irot` and `imir` on the fly and skipping out-of-crop tiles), keeping memory bounded by the
-//! tile size plus the preview rather than the full canvas — ideal for WebAssembly, photo
+//! decode grid tiles straight into the downscaled preview buffer (applying `clap`, `irot` and
+//! `imir` on the fly and skipping out-of-crop tiles), keeping memory bounded by the tile size
+//! plus the preview rather than the full canvas — ideal for WebAssembly, photo
 //! galleries, and upload servers.
 
 use crate::control::ControlExt as _;
@@ -17,9 +17,10 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
-    DecodeControl, Error, GridTransform, GridWorkspace, Image, MAX_PIXELS, Options, Sample,
-    check_size, coded_item_depth, decode_item_controlled, decode_plain_tile, format,
-    fusable_grid_transforms, is_plain_coded_image, item_info, to_srgb_with_options,
+    DecodeControl, Error, GridTransform, GridWorkspace, Image, InGrid, MAX_DEPTH, MAX_PIXELS,
+    Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image, check_size, check_tiles,
+    colour_for_inputs, decode_item_controlled, decode_item_in, decode_plain_tile, format,
+    fusable_grid_transforms, grid_tiles, item_info, to_srgb_with_options, unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -95,10 +96,10 @@ impl PreviewOptions {
 /// Decodes the primary image of a HEIF/HEIC file into an 8-bit RGBA preview fitting within
 /// `options.max_width × options.max_height` (preserving aspect ratio, never upscaling).
 ///
-/// For plain HEVC grids (iPhone 12 MP / 48 MP, Galaxy 200 MP, etc.) without an alpha auxiliary
-/// plane, tiles are decoded into the preview accumulator directly — skipping out-of-crop tiles
-/// and never allocating the full-resolution canvas. For single images, overlays, uncompressed
-/// items or grids with alpha, the image is decoded under `options.decode` and downscaled.
+/// For grids (iPhone 12 MP / 48 MP, Galaxy 200 MP, etc.), tiles are decoded into the preview
+/// accumulator directly — skipping out-of-crop tiles and never allocating the full-resolution
+/// canvas — and so are those of an alpha plane of the same size. Single images, overlays and
+/// uncompressed items are decoded under `options.decode` and downscaled.
 pub fn decode_preview_rgba8(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
     decode_preview(bytes, options, None)
 }
@@ -154,10 +155,8 @@ pub(crate) fn decode_preview_from_file_controlled(
     );
     check_size(dst_w, dst_h, options.decode.max_pixels_for::<u8>())?;
 
-    if !info.has_alpha {
-        if let Some(preview) = try_decode_grid_preview(file, id, dst_w, dst_h, options, control)? {
-            return finish_preview(file, id, preview, options);
-        }
+    if let Some(preview) = decode_grid_preview(file, id, 0, (dst_w, dst_h), options, control)? {
+        return finish_preview(file, id, preview, options);
     }
 
     let decoded: Image<u8> = decode_item_controlled(file, id, 0, &options.decode, control)?;
@@ -303,69 +302,50 @@ fn accum_to_rgba8<S: AccumSum>(accum: Vec<Accum<S>>) -> Vec<u8> {
     data
 }
 
-fn try_decode_grid_preview(
+/// `None` for an image that is not a grid, or one to decode whole.
+fn decode_grid_preview(
     file: &HeifFile<'_>,
     id: ItemId,
-    dst_w: u32,
-    dst_h: u32,
+    depth: u32,
+    (dst_w, dst_h): (u32, u32),
     options: &PreviewOptions,
     control: Option<&DecodeControl>,
 ) -> Result<Option<Image<u8>>, Error> {
-    let item = file.item(id)?;
-    if item.item_type != FourCC(*b"grid") {
+    if depth > MAX_DEPTH {
+        return Err(Error::Invalid("derived images nested too deeply"));
+    }
+    if file.item(id)?.item_type != FourCC(*b"grid") {
+        return Ok(None);
+    }
+    let alpha = alpha_item(file, id)?;
+    if let Some(alpha) = alpha
+        && !alpha_is_aligned(file, id, alpha)?
+    {
         return Ok(None);
     }
     let Some((crop, xform)) = fusable_grid_transforms(file, id)? else {
         return Ok(None);
     };
-    let grid = file.grid(id)?;
-    let tiles = file.referenced_items(id, b"dimg");
-    let columns = u32::from(grid.columns);
-    let rows = u32::from(grid.rows);
-    if tiles.is_empty() || tiles.len() != rows as usize * columns as usize {
-        return Err(Error::Invalid(
-            "grid tile count does not match its rows and columns",
-        ));
-    }
-    check_size(
-        grid.output_width,
-        grid.output_height,
-        options.max_canvas_pixels(),
-    )?;
-
-    // Require plain HEVC tiles with known `ispe` and `hvcC` so we can validate per-tile limits
-    // and decode each tile cleanly without recursion.
-    let (Some((tw, th)), Some(_), Some(bit_depth)) = (
-        file.image_size(tiles[0])?,
-        file.hevc_config(tiles[0])?,
-        coded_item_depth(file, tiles[0])?,
-    ) else {
-        return Ok(None);
-    };
-    if tw == 0 || th == 0 {
-        return Err(Error::Invalid("grid tile size is zero"));
-    }
-    let max_pixels = options.decode.max_pixels_for::<u8>();
+    let grid = grid_tiles(file, id, depth)?;
+    let (tw, th) = grid.tile;
+    let (grid_w, grid_h) = grid.output;
+    check_size(grid_w, grid_h, options.max_canvas_pixels())?;
+    let max_pixels = options.decode.max_canvas_for::<u8>();
     check_size(tw, th, max_pixels)?;
-    let all_plain = tiles
-        .iter()
-        .all(|&tile_id| is_plain_coded_image(file, tile_id).unwrap_or(false));
-    let tiles_cover_grid = u64::from(columns) * u64::from(tw) >= u64::from(grid.output_width)
-        && u64::from(rows) * u64::from(th) >= u64::from(grid.output_height);
-    if !all_plain || !tiles_cover_grid {
+    if !grid.cover {
         return Ok(None);
     }
 
-    let (crop_x, crop_y, crop_w, crop_h) =
-        crop.unwrap_or((0, 0, grid.output_width, grid.output_height));
+    let (crop_x, crop_y, crop_w, crop_h) = crop.unwrap_or((0, 0, grid_w, grid_h));
     let (out_w, out_h) = xform.output_size(crop_w, crop_h);
     if out_w == 0 || out_h == 0 {
-        return Err(Error::Invalid("image size is zero or too large"));
+        return Err(Error::Invalid("image size is zero"));
     }
     let (dst_w, dst_h) = fit_dimensions(out_w, out_h, dst_w, dst_h);
 
-    let bit_depth = u8::depth(bit_depth);
+    let bit_depth = u8::depth(grid.bit_depth);
     let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
+    let colour = colour_for_inputs(file, id, None)?;
 
     struct TileWork {
         tile_id: ItemId,
@@ -377,13 +357,13 @@ fn try_decode_grid_preview(
         cy0: u32,
     }
     let mut visible = Vec::new();
-    for (index, &tile_id) in tiles.iter().enumerate() {
-        let col = index as u32 % columns;
-        let row = index as u32 / columns;
+    for (index, &tile_id) in grid.items.iter().enumerate() {
+        let col = index as u32 % grid.columns;
+        let row = index as u32 / grid.columns;
         let gx0 = col.saturating_mul(tw);
         let gy0 = row.saturating_mul(th);
-        let gx1 = gx0.saturating_add(tw).min(grid.output_width);
-        let gy1 = gy0.saturating_add(th).min(grid.output_height);
+        let gx1 = gx0.saturating_add(tw).min(grid_w);
+        let gy1 = gy0.saturating_add(th).min(grid_h);
         let ix0 = gx0.max(crop_x);
         let iy0 = gy0.max(crop_y);
         let ix1 = gx1.min(crop_x + crop_w);
@@ -401,6 +381,59 @@ fn try_decode_grid_preview(
         }
     }
 
+    check_tiles(file, visible.iter().map(|work| work.tile_id), depth)?;
+
+    let has_alpha = AtomicBool::new(false);
+    // Leaves the pixels of a tile in the workspace, and returns their width.
+    let decode_tile = |work: &TileWork, ws: &mut GridWorkspace<u8>| -> Result<u32, Error> {
+        let (src_w, src_h) = (work.tx0 + work.w, work.ty0 + work.h);
+        if !grid.plain {
+            let within = InGrid {
+                visible: Some((src_w, src_h)),
+                colour,
+            };
+            let (id, options) = (work.tile_id, &options.decode);
+            let tile: Image<u8> = decode_item_in(file, id, depth + 1, options, control, within)?;
+            let size = (tile.width, tile.height);
+            if size != (tw, th) && size != (src_w, src_h) {
+                return Err(Error::Invalid(
+                    "grid tiles have different sizes or bit depths",
+                ));
+            }
+            if tile.has_alpha {
+                has_alpha.store(true, Ordering::Relaxed);
+            }
+            ws.tile_rgba = tile.data;
+            return Ok(tile.width);
+        }
+        let (view, params, transfer) = decode_plain_tile(
+            file,
+            work.tile_id,
+            tw,
+            th,
+            bit_depth,
+            u8::depth,
+            colour,
+            hevc_options,
+            &mut ws.decode,
+        )?;
+        let (width, height) = (src_w as usize, src_h as usize);
+        ws.tile_rgba.resize(width * 4 * height, 0);
+        frame_view_to_rgba_strided_with_scratch(
+            &view,
+            params,
+            transfer,
+            &mut ws.tile_rgba,
+            width * 4,
+            0,
+            0,
+            width,
+            height,
+            &mut ws.color,
+        );
+        Ok(src_w)
+    };
+
     let mut accum = Accums::new(out_w, out_h, dst_w, dst_h);
     let threads = options.decode.threads();
 
@@ -411,35 +444,10 @@ fn try_decode_grid_preview(
             if let Some(c) = control {
                 c.check()?;
             }
-            let (view, params, transfer) = decode_plain_tile(
-                file,
-                work.tile_id,
-                tw,
-                th,
-                bit_depth,
-                u8::depth,
-                hevc_options,
-                &mut ws.decode,
-            )?;
-            let src_w = (work.tx0 + work.w) as usize;
-            let src_h = (work.ty0 + work.h) as usize;
-            let src_stride = src_w * 4;
-            ws.tile_rgba.resize(src_stride * src_h, 0);
-            frame_view_to_rgba_strided_with_scratch(
-                &view,
-                params,
-                transfer,
-                &mut ws.tile_rgba,
-                src_stride,
-                0,
-                0,
-                src_w,
-                src_h,
-                &mut ws.color,
-            );
+            let src_w = decode_tile(work, &mut ws)?;
             with_accums!(&mut accum, a => accumulate_tile(
                 &ws.tile_rgba,
-                src_w as u32,
+                src_w,
                 work.tx0,
                 work.ty0,
                 work.w,
@@ -463,10 +471,11 @@ fn try_decode_grid_preview(
         let worker_count = threads.min(total);
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
-        let (tx, rx) = mpsc::sync_channel::<Result<(usize, usize, Vec<u8>), Error>>(worker_count);
+        let (tx, rx) = mpsc::sync_channel::<Result<(usize, u32, Vec<u8>), Error>>(worker_count);
         let visible_ref = &visible;
         let next_ref = &next;
         let failed_ref = &failed;
+        let decode_tile = &decode_tile;
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
@@ -488,35 +497,8 @@ fn try_decode_grid_preview(
                         let Some(work) = visible_ref.get(idx) else {
                             break;
                         };
-                        let res = decode_plain_tile(
-                            file,
-                            work.tile_id,
-                            tw,
-                            th,
-                            bit_depth,
-                            u8::depth,
-                            hevc_options,
-                            &mut ws.decode,
-                        )
-                        .map(|(view, params, transfer)| {
-                            let src_w = (work.tx0 + work.w) as usize;
-                            let src_h = (work.ty0 + work.h) as usize;
-                            let src_stride = src_w * 4;
-                            let mut tile_rgba = vec![0u8; src_stride * src_h];
-                            frame_view_to_rgba_strided_with_scratch(
-                                &view,
-                                params,
-                                transfer,
-                                &mut tile_rgba,
-                                src_stride,
-                                0,
-                                0,
-                                src_w,
-                                src_h,
-                                &mut ws.color,
-                            );
-                            (idx, src_w, tile_rgba)
-                        });
+                        let res = decode_tile(work, &mut ws)
+                            .map(|src_w| (idx, src_w, std::mem::take(&mut ws.tile_rgba)));
                         let is_err = res.is_err();
                         if is_err {
                             failed_ref.store(true, Ordering::Relaxed);
@@ -538,7 +520,7 @@ fn try_decode_grid_preview(
                             let work = &visible_ref[idx];
                             with_accums!(&mut accum, a => accumulate_tile(
                                 &tile_rgba,
-                                src_w as u32,
+                                src_w,
                                 work.tx0,
                                 work.ty0,
                                 work.w,
@@ -576,7 +558,23 @@ fn try_decode_grid_preview(
     }
 
     let data = with_accums!(accum, a => accum_to_rgba8(a));
-    Ok(Some(Image::new(dst_w, dst_h, 8, false, data)))
+    let mut preview = Image::new(dst_w, dst_h, 8, has_alpha.into_inner(), data);
+    if let Some(alpha) = alpha {
+        let size = (dst_w, dst_h);
+        let plane = match decode_grid_preview(file, alpha, depth + 1, size, options, control)? {
+            Some(plane) => plane,
+            None => {
+                let options = &options.decode;
+                let plane = decode_item_controlled(file, alpha, depth + 1, options, control)?;
+                downscale_rgba8(&plane, dst_w, dst_h)
+            }
+        };
+        attach_alpha_image(&mut preview, &plane, size)?;
+    }
+    if preview.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
+        unpremultiply(&mut preview);
+    }
+    Ok(Some(preview))
 }
 
 #[allow(clippy::too_many_arguments)]
