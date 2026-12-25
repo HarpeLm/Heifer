@@ -619,3 +619,38 @@ fn wrong_animations() {
     };
     assert!(invalid(encode_animation(&[deep(10), deep(12)], &options)));
 }
+
+/// Threads see more or less of the alpha samples that do not count: the file must not show it.
+#[test]
+fn unused_alpha_does_not_change_animations() {
+    let mut random = Random(5);
+    let side = 1024;
+    // One colour for all the clear pixels, that no other pixel has.
+    let mut data: Vec<u8> = (0..side * side * 4)
+        .map(|_| random.next() as u8 | 1)
+        .collect();
+    for (at, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel[3] = 255;
+        if at % 5 == 0 {
+            *pixel = [0; 4];
+        }
+    }
+    let file = |unused: u8, threads: usize| {
+        let mut other = data.clone();
+        for (place, pixel) in other.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel[0] |= 1;
+            pixel[3] = if place > 200_000 { unused } else { 255 };
+        }
+        let frames = [(true, data.clone()), (false, other)].map(|(alpha, data)| Frame {
+            image: Image::<u8>::new(side, side, 8, alpha, data),
+            delay: Duration::ZERO,
+        });
+        let mut options = at(Speed::Fast);
+        options.max_threads = threads;
+        encode_animation(&frames, &options).unwrap()
+    };
+    let clean = file(255, 1);
+    for threads in 1..7 {
+        assert!(file(7, threads) == clean, "{threads} threads");
+    }
+}
