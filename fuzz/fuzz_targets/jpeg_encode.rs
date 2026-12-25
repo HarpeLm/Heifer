@@ -73,7 +73,7 @@ fuzz_target!(|data: &[u8]| {
         metadata.exif = Some([b"II*\0", pixels].concat());
         metadata.density = Some(Density {
             x: u16::from(*w) + 1,
-            y: u16::from(*h) * 257 + 1 - u16::from(*h == 255),
+            y: (u16::from(*h) * 257).max(1),
             unit: [DensityUnit::Aspect, DensityUnit::Inch][usize::from(h & 1)],
         });
     }
