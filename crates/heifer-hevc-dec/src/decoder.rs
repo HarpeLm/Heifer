@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::Error;
-use crate::nal::{NalHeader, NalUnit, NalUnitType, split_annex_b, unescape_rbsp};
+use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, split_annex_b, unescape_rbsp};
 use crate::params::{ParameterSets, Sps};
 pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8};
 use crate::recon::{Reconstructor, ReconstructorBuffers};
@@ -270,8 +270,9 @@ fn decode_units_with_workspace<'n>(
     ws: &mut DecodeWorkspace,
     allow_u8: bool,
 ) -> Result<DecodeMeta, Error> {
-    let nals: Vec<(&[u8], NalUnit<'_>)> = units
+    let mut nals: Vec<(&[u8], NalUnit<'_>)> = units
         .into_iter()
+        .filter(|nal| is_read(nal))
         .map(|nal| {
             let header = NalHeader::parse(nal)?;
             // The rows of a wavefront are unescaped one by one: the start tells if it is one.
@@ -284,6 +285,8 @@ fn decode_units_with_workspace<'n>(
             Ok((nal, NalUnit { header, rbsp }))
         })
         .collect::<Result<_, _>>()?;
+    // Other layers hold an alpha plane or more views: a decoder of one layer drops them (§F.8.1).
+    nals.retain(|(_, nal)| nal.header.layer_id == 0);
     // Parameter sets are activated in stream order: those sent before the first slice are
     // used for the first picture (later ones may redefine the same IDs for following pictures).
     let mut sets = ParameterSets::default();
