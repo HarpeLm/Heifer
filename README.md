@@ -39,8 +39,8 @@ anywhere Rust builds, with nothing to install.
 ## Features
 
 - **Correct.** Every picture of the 205 official HEVC conformance bitstreams (version 1, Range
-  Extensions and MV-HEVC) matches its MD5. Every AV1 item of the av1-avif test set (238 of 238)
-  matches dav1d.
+  Extensions and MV-HEVC) matches its MD5. Every AV1 item and image of the av1-avif test set matches
+  dav1d. CI checks both.
 - **Real photos.** iPhone grids, rotation and spatial photos. Samsung 200 MP, Xiaomi, Sony.
 - **Safe.** No `unsafe`, size limits against hostile files, fuzzed around the clock.
 - **Complete.** Alpha, overlays, crop, rotation, mirror, 8 to 12 bits, EXIF, XMP, ICC, IPTC,
@@ -167,13 +167,15 @@ and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding unt
 
 ## Conformance
 
+CI runs these checks, and fails if a file is missing.
+
 | Check | Result |
 |---|---|
 | HEVC version 1 streams identical to their reference MD5, every picture | 147 / 147 |
 | HEVC Range Extensions streams, same check | 49 / 49 |
 | MV-HEVC streams, same check on every view | 9 / 9 |
-| AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
-| AVIF files identical to dav1d after RGB conversion | 180 / 180 |
+| AV1 items of the av1-avif test set identical to dav1d | 210 / 210 |
+| Files of the same set identical to dav1d after RGB conversion | 172 / 172 |
 
 Fifteen fuzz targets run continuously on CI (**11,028+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics.
