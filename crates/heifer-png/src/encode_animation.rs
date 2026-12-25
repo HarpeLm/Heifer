@@ -57,7 +57,8 @@ struct Step {
 /// image that viewers without support for animations show.
 ///
 /// Delays are at most 65,535 seconds. Those that are not whole milliseconds take the closest
-/// fraction of 16-bit numbers.
+/// fraction of 16-bit numbers. The frames come back with an alpha channel even if they are opaque,
+/// when transparent pixels stand for those that do not change.
 pub fn encode_animation<S: Sample>(
     frames: &[Frame<S>],
     options: &EncodeOptions,
