@@ -1983,6 +1983,33 @@ mod tests {
         }
     }
 
+    /// In the first superblocks, the vectors are predicted another way.
+    #[test]
+    fn blocks_copy_from_the_left() {
+        let (w, h) = (640, 64);
+        let half = drawing(320, h, 1);
+        let y: Vec<u16> = (0..w * h).map(|i| half[i / w * 320 + i % 320]).collect();
+        for q in [0, 60] {
+            let size = |w: usize| {
+                let y: Vec<u16> = y.chunks(640).flat_map(|row| &row[..w]).copied().collect();
+                let planes = Planes {
+                    y: &y,
+                    chroma: None,
+                    bit_depth: 8,
+                };
+                let config = EncoderConfig::default()
+                    .with_base_q_idx(q)
+                    .with_chroma_format(ChromaFormat::Monochrome)
+                    .with_speed(SpeedPreset::Medium);
+                let image = encode_image(w as u32, h as u32, planes, &config).unwrap();
+                assert_eq!(decode(&image).planes, image.reconstruction, "q {q}");
+                image.data.len()
+            };
+            let (part, all) = (size(320), size(640));
+            assert!(all < part * 11 / 10, "q {q}: {part}, then {all} bytes");
+        }
+    }
+
     /// Chroma modes are tried on blocks far down a second row of tiles.
     #[test]
     fn tall_tile_rows_are_encoded() {
