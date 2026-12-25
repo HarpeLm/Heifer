@@ -29,11 +29,15 @@ fuzz_target!(|data: &[u8]| {
     };
     let seq_mode = flags & 64 != 0;
     let use_gop = flags & 128 != 0;
+    let drawing = extra & 2 != 0 && !seq_mode;
     // Sequences at the slow preset search every partition of up to 6 frames: at 36×36 (12-bit
     // 4:4:4, q 1) one run took over 10 s under the sanitizers on CI and was reported as slow.
     let limit = match (seq_mode, speed == SpeedPreset::Slow) {
         (true, true) => 20,
         (true, false) | (false, true) => 36,
+        // A drawing of tiles that repeat: a block copies another only from 256 samples before it
+        // or from the superblocks above.
+        (false, false) if drawing => 192,
         (false, false) => 64,
     };
     let (w, h) = (usize::from(*w % limit) + 1, usize::from(*h % limit) + 1);
@@ -46,6 +50,19 @@ fuzz_target!(|data: &[u8]| {
     };
     let max = (1u16 << bit_depth) - 1;
     let make_plane = |n: usize, seed: usize| -> Vec<u16> {
+        if drawing {
+            let width = if seed == 0 { w } else { cw };
+            let tile = 8 << ((extra >> 2) & 3);
+            return (0..n)
+                .map(|i| {
+                    let at = i / width % tile * tile + i % width % tile;
+                    let v = samples.get((at + seed) % samples.len().max(1)).copied();
+                    // Changes in a few places.
+                    let spot = u16::from(i % 509 < usize::from(extra >> 4));
+                    ((u16::from(v.unwrap_or(0)) << (bit_depth - 8)) + spot) & max
+                })
+                .collect();
+        }
         (0..n)
             .map(|i| {
                 let v = samples.get((i + seed) % samples.len().max(1)).copied();
@@ -81,6 +98,10 @@ fuzz_target!(|data: &[u8]| {
         let picture = heifer_av1_dec::decode_frame(&frames[0]).expect("decodable");
         assert_eq!((picture.width, picture.height), (w as u32, h as u32));
         assert_eq!(picture.planes.len(), if monochrome { 1 } else { 3 });
+        if *q == 0 {
+            let source = [y, u, v];
+            assert!(picture.planes[..] == source[..picture.planes.len()]);
+        }
         return;
     }
 
