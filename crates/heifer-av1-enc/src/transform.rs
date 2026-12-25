@@ -416,7 +416,7 @@ fn fidentity<const L: usize>(t: &mut [[f32; L]], n: u32) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Dct,
     Adst,
@@ -441,13 +441,21 @@ fn ftransform_1d<const L: usize>(t: &mut [[f32; L]], kind: Kind, n: u32) {
 pub(crate) struct Forward {
     /// Intermediate `th × w` buffer reused across blocks (heap-backed once per tile).
     tmp: Vec<f32>,
+    /// The size and the kind of the columns in `tmp`, which rows of several kinds share.
+    columns: Option<(usize, Kind)>,
 }
 
 impl Forward {
     pub(crate) fn new() -> Self {
         Self {
             tmp: vec![0.0; 64 * 32],
+            columns: None,
         }
+    }
+
+    /// To call before the first transform of each residual.
+    pub(crate) fn new_residual(&mut self) {
+        self.columns = None;
     }
 
     /// Computes forward 2D transform coefficients in Q4 fixed-point (`value * 16`) into `out_q4`.
@@ -486,7 +494,9 @@ impl Forward {
             _ => Kind::Identity,
         };
         let mut line = [[0.0; L]; 64];
-        for x in (0..w).step_by(L) {
+        let columns = Some((tx, col_kind));
+        let done = std::mem::replace(&mut self.columns, columns) == columns;
+        for x in (0..if done { 0 } else { w }).step_by(L) {
             for (v, row) in line.iter_mut().zip(residual.chunks_exact(w)) {
                 for (v, &r) in v.iter_mut().zip(&row[x..x + L]) {
                     *v = r as f32;
@@ -567,6 +577,7 @@ mod tests {
                             as i32
                     })
                     .collect();
+                fwd.new_residual();
                 fwd.transform_q4(tx, tx_type, &residual, &mut coeffs_q4[..tw * th]);
                 for i in 0..tw * th {
                     dequant[i] = round2_i64(i64::from(coeffs_q4[i]), 4) as i32;
