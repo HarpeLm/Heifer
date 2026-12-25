@@ -335,9 +335,9 @@ impl<'a> image::AnimationDecoder<'a> for HeifSequenceDecoder {
 
 fn options_max_pixels(options: &Options, info: &ImageInfo) -> u64 {
     if info.bit_depth > 8 {
-        options.max_pixels_for::<u16>()
+        options.max_canvas_for::<u16>()
     } else {
-        options.max_pixels_for::<u8>()
+        options.max_canvas_for::<u8>()
     }
 }
 
