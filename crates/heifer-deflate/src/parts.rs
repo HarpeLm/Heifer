@@ -5,6 +5,7 @@ use crate::optimal;
 
 /// How much time to spend on smaller data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Level {
     /// The fastest: only the last occurrence of the same bytes is tried.
     Fastest,
