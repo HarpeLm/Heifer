@@ -11,6 +11,7 @@
 - **Timing of HEVC streams (`heifer-hevc-dec`)**: the time scale and buffering parameters of the VPS and SPS (`TimingInfo`, `HrdParameters`), and the field or frame structure of each picture (`PicTiming`).
 - **`Error::LimitExceeded` (`heifer`)**: an image over `max_pixels` or `max_memory_bytes`, which gave the `Error::Invalid` of damaged files.
 - **Cancelling inside a picture (`heifer`, `heifer-hevc-dec`, `heifer-core`)**: a cancelled `DecodeControl` stops a large HEVC picture, still or in a sequence, at the next row of blocks: a 16384×16384 image returned up to 0.7 s later. New `DecodeControl::cancel_flag`, and in `heifer-hevc-dec` `DecodeWorkspace::set_cancel`, `SequenceDecoder::set_cancel` and `Error::Cancelled`.
+- **Truncated and damaged photos (`heifer`, `heifer-core`, CLI)**: `DecodeControl::with_damaged_tiles`, off by default, keeps the tiles of a grid that decode, as after an interrupted download, with black in place of the others; `damaged_tiles` counts them. In the CLI, `--partial`. Images made of a single picture still give an error, and so do truncated grids whose description comes after the tiles, as in the files that heifer writes.
 - **`HdrImage::gain_map_failed` (`heifer`)**: see the damaged gain maps below.
 - **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
 - **`--bit-depth 8|10|12` (CLI)**: for HEIC and AVIF files.
