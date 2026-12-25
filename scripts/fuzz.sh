@@ -39,14 +39,14 @@ else
 fi
 
 # Seed corpora (existing corpora are kept and grow across runs).
-mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png} logs artifacts
+mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png,jpeg,jpeg_encode} logs artifacts
 seed() { [ -e "$2" ] && find "$2" -type f -size -400k -exec cp -n {} "corpus/$1/" \; 2>/dev/null || true; }
 for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/tests/fixtures"
   seed "$t" "$ROOT/fuzz/seeds/libheif"
 done
 # Every input that ever crashed a target, reduced to the smallest set that keeps its coverage.
-for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png; do
+for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png jpeg jpeg_encode; do
   seed "$t" "$ROOT/fuzz/regressions/$t"
 done
 [ -d "$ROOT/tests/conformance" ] && find "$ROOT/tests/conformance" \( -name '*.bit' -o -name '*.bin' \) -size -100k \
@@ -80,6 +80,10 @@ done
 for t in png decode info preview; do
   seed "$t" "$ROOT/crates/heifer-png/tests/data/pngsuite"
 done
+for t in jpeg decode info preview; do
+  seed "$t" "$ROOT/crates/heifer-jpeg/tests/data"
+done
+[ -n "$(ls corpus/jpeg_encode)" ] || printf '\x21\x13\x5a\x34\x13\x00\x40\x80\xc0\xff\x20\x10' > corpus/jpeg_encode/seed
 [ -n "$(ls corpus/tiff)" ] || printf 'II\x2a\x00\x08\x00\x00\x00' > corpus/tiff/seed
 
 # Keep corpora lean over long runs: merge redundant inputs once >4000 files accumulate.
@@ -135,7 +139,7 @@ run() {
     -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
-mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png}
+mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png,jpeg,jpeg_encode}
 run hevc          "$(share 4)" -dict=dicts/hevc.dict -max_len=200000
 run decode        "$(share 3)" -dict=dicts/heif.dict -max_len=400000
 run parallel      "$(share 1)" -dict=dicts/heif.dict -max_len=400000
@@ -152,6 +156,8 @@ run webp          "$(share 1)" -dict=dicts/webp.dict -max_len=400000
 run webp_encode   "$(share 1)" -max_len=8192
 run tiff          "$(share 1)" -max_len=65536
 run png           "$(share 1)" -max_len=65536
+run jpeg          "$(share 1)" -dict=dicts/jpeg.dict -max_len=65536
+run jpeg_encode   "$(share 1)" -max_len=8192
 # A target without a line above would pass without a single run.
 [ -n "$started" ] || { echo "nothing to run for target: $only"; exit 1; }
 
@@ -174,7 +180,7 @@ wait
 
 echo
 echo "Done. Corpus sizes:"
-for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png; do
+for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png jpeg jpeg_encode; do
   printf "  %-10s %6s inputs\n" "$t" "$(ls "corpus/$t" | wc -l | tr -d ' ')"
 done
 crashes=$(find artifacts -type f | wc -l | tr -d ' ')
