@@ -16,6 +16,8 @@ pub(crate) struct SymbolEncoder {
     /// Output bytes before carry propagation, one per `u16`.
     precarry: Vec<u16>,
     disable_update: bool,
+    /// Adapts the CDFs without writing anything.
+    pub(crate) dry: bool,
 }
 
 impl SymbolEncoder {
@@ -26,6 +28,7 @@ impl SymbolEncoder {
             cnt: -9,
             precarry: Vec::new(),
             disable_update: disable_cdf_update,
+            dry: false,
         }
     }
 
@@ -54,6 +57,9 @@ impl SymbolEncoder {
     }
 
     fn encode(&mut self, cdf: &[u16], symbol: usize) {
+        if self.dry {
+            return;
+        }
         let nsyms = (cdf.len() - 1) as u32;
         let icdf = |i: usize| 32768 - u32::from(cdf[i]);
         let fl = if symbol > 0 { icdf(symbol - 1) } else { 32768 };
