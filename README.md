@@ -178,7 +178,8 @@ CI runs these checks, and fails if a file is missing.
 | Files of the same set identical to dav1d after RGB conversion | 172 / 172 |
 
 Fifteen fuzz targets run continuously on CI (**11,121+ hours** accumulated so far). Corrupted and
-truncated files return errors, never panics.
+truncated files return errors, never panics; `DecodeControl::with_damaged_tiles` keeps the tiles
+that are left of a photo.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
