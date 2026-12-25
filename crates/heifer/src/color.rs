@@ -571,7 +571,9 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
         return;
     }
 
-    if params.matrix != 0 {
+    // The identity matrix needs whole planes (H.265, E.3.1): with subsampled chroma, it stands for
+    // "unspecified".
+    if params.matrix != 0 || (sx, sy) != (1, 1) {
         // Fixed point with FRAC fractional bits. Every step is a plain loop over a row, with the
         // chroma terms kept apart per channel: that is what the compiler vectorizes.
         const FRAC: u32 = 14;
