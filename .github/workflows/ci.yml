@@ -170,7 +170,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           set -euo pipefail
-          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-deflate heifer-tiff heifer-png heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-deflate heifer-jpeg heifer-tiff heifer-png heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
             cmp -s LICENSE-MIT "crates/$p/LICENSE-MIT"
             cmp -s LICENSE-APACHE "crates/$p/LICENSE-APACHE"
             cargo package -p "$p" --list --allow-dirty | grep -qx "LICENSE-MIT"
