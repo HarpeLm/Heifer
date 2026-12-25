@@ -305,10 +305,10 @@ impl<'a> Inflate<'a> {
         Ok(end)
     }
 
-    /// Checks the end of the stream, if it is there, once `out` has all the data that are wanted.
-    pub fn finish(mut self, out: &mut [u8]) -> Result<(), Error> {
+    /// Checks the end of the stream, if it is there, once all the data that are wanted were given.
+    pub fn finish(mut self) -> Result<(), Error> {
         // Whatever comes instead of the end has no meaning.
-        while self.go_on(out, &mut out.len()) == Ok(true) {}
+        while self.go_on(&mut [], &mut 0) == Ok(true) {}
         let (State::End, Some(sum)) = (self.state, self.sum) else {
             return Ok(());
         };
@@ -407,7 +407,7 @@ pub fn decode(input: &[u8], out: &mut [u8]) -> Result<(), Error> {
     if stream.fill(out, 0)? < out.len() {
         return Err(Error::Corrupt);
     }
-    stream.finish(out)
+    stream.finish()
 }
 
 /// Decompresses a whole zlib stream, or a bare Deflate one, of at most `most` bytes.
@@ -433,7 +433,7 @@ pub fn decode_to_vec(input: &[u8], most: usize) -> Result<Vec<u8>, Error> {
         return Err(Error::TooLarge);
     }
     out.truncate(end);
-    stream.finish(&mut out)?;
+    stream.finish()?;
     Ok(out)
 }
 
