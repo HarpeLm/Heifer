@@ -19,6 +19,17 @@ jobs:
       # conformance and Nokia cases actually run.
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
+      # Install reference codecs on Linux so the dav1d, aom-tools, webp and ffmpeg tests run
+      # instead of skipping silently.
+      - name: Install reference codecs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dav1d webp ffmpeg aom-tools
+          echo "HEIFER_DAV1D=$(command -v dav1d)" >> "$GITHUB_ENV"
+          echo "HEIFER_AOMENC=$(command -v aomenc)" >> "$GITHUB_ENV"
+          echo "HEIFER_DWEBP=$(command -v dwebp)" >> "$GITHUB_ENV"
       - run: cargo test --workspace --all-features
   # A decode-only build, without the encoder: what downstream decoders depend on.
   decode-only:
