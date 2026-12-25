@@ -72,15 +72,16 @@ fn pixels_of_libpng() {
 
 #[test]
 fn gamma_of_the_suite() {
-    let mut count = 0;
     for (name, data, ..) in suite() {
+        let expected = match name.as_str() {
+            "ftbbn0g01.png" => None,
+            "ftbbn0g02.png" => Some(45_455),
+            // The interlaced ones have lost it.
+            _ => (!name.contains("ibas") && !name.contains("ift")).then_some(100_000),
+        };
         let gamma = read_metadata(&data).unwrap().gamma;
-        if name.contains("bas") {
-            assert_eq!(gamma, Some(100_000), "{name}");
-            count += 1;
-        }
+        assert_eq!(gamma, expected, "{name}");
     }
-    assert_eq!(count, 30);
 }
 
 #[test]
