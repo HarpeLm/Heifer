@@ -530,6 +530,8 @@ pub(crate) fn decode_hdr_from_file(
     if let Some(c) = control {
         c.check()?;
     }
+    // The linear pixels, 12 bytes each, are held next to the 16-bit image, 8 bytes each.
+    let options = &options.with_memory_share(2, 5);
     if let Some(hdr) = iso21496::decode_controlled(file, options, max_headroom, region, control)? {
         return Ok(hdr);
     }
