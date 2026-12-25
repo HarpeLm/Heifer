@@ -496,26 +496,7 @@ impl<'a> HeifFile<'a> {
     pub fn exif(&self, image: ItemId) -> Result<Option<Vec<u8>>, Error> {
         for id in self.metadata_items(image, |i| i.item_type.0 == *b"Exif") {
             let data = self.item_data(id)?;
-            // In a `mini` box the TIFF data comes without the offset: no file is so large that
-            // these bytes could be one.
-            if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
-                return Ok(Some(data.into_owned()));
-            }
-            // ExifDataBlock: exif_tiff_header_offset (u32), then the data.
-            let Some(offset) = data
-                .get(..4)
-                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
-            else {
-                continue;
-            };
-            let Some(mut tiff) = offset.checked_add(4).and_then(|start| data.get(start..)) else {
-                continue;
-            };
-            // Some writers keep the JPEG APP1 "Exif\0\0" prefix.
-            if tiff.starts_with(b"Exif\0\0") {
-                tiff = &tiff[6..];
-            }
-            if tiff.starts_with(b"II*\0") || tiff.starts_with(b"MM\0*") {
+            if let Some(tiff) = exif_tiff(&data) {
                 return Ok(Some(tiff.to_vec()));
             }
         }
@@ -723,6 +704,32 @@ pub fn hevc_annex_b(config: &HevcConfig, data: &[u8]) -> Result<Vec<u8>, Error> 
     Ok(out)
 }
 
+/// The TIFF data (starting with `II*\0` or `MM\0*`) in the data of an `Exif` item, or `None` if it
+/// has none.
+pub fn exif_tiff(item_data: &[u8]) -> Option<&[u8]> {
+    let is_tiff = |data: &[u8]| data.starts_with(b"II*\0") || data.starts_with(b"MM\0*");
+    // In a `mini` box the TIFF data comes without the offset: no file is so large that these
+    // bytes could be one.
+    if is_tiff(item_data) {
+        return Some(item_data);
+    }
+    // ExifDataBlock: exif_tiff_header_offset (u32), then the data.
+    let (offset, data) = item_data.split_first_chunk()?;
+    let find = |data| -> Option<&[u8]> {
+        let tiff = <[u8]>::get(data, u32::from_be_bytes(*offset) as usize..)?;
+        // Some writers keep the JPEG APP1 "Exif\0\0" prefix.
+        let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
+        is_tiff(tiff).then_some(tiff)
+    };
+    // Xiaomi phones store a whole APP1 segment, then megabytes of their own data. The length of
+    // the segment counts its own two bytes, but not the marker.
+    let segment = match *data {
+        [0xFF, 0xE1, high, low, ..] => data.get(..2 + usize::from(u16::from_be_bytes([high, low]))),
+        _ => None,
+    };
+    segment.and_then(find).or_else(|| find(data))
+}
+
 /// Which of the `meta` boxes of a file describes its images, from their contents: the first with a
 /// `pict` handler, or else the first.
 pub(crate) fn image_meta(metas: &[&[u8]]) -> Option<usize> {
@@ -868,6 +875,30 @@ mod tests {
     fn annex_b_rejects_truncated_nal_units() {
         assert!(hevc_annex_b(&config(), &[0, 0, 0, 5, 0x26, 0x01]).is_err());
         assert!(hevc_annex_b(&config(), &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn exif_items_hold_tiff_data_in_several_ways() {
+        let tiff = b"MM\0*\0\0\0\x08\0\0";
+        let get = |item: &[u8]| exif_tiff(item).map(<[u8]>::to_vec);
+        let whole = Some(tiff.to_vec());
+        assert_eq!(get(tiff), whole);
+        assert_eq!(get(&[b"\0\0\0\0", &tiff[..]].concat()), whole);
+        assert_eq!(get(&[b"\0\0\0\x06Exif\0\0", &tiff[..]].concat()), whole);
+        assert_eq!(get(&[b"\0\0\0\0Exif\0\0", &tiff[..]].concat()), whole);
+        // A JPEG segment of 18 bytes, then other data.
+        let segment = |len: u8| {
+            let header = [0, 0, 0, 10, 0xFF, 0xE1, 0, len];
+            [&header, &b"Exif\0\0"[..], tiff, b"vendor"].concat()
+        };
+        assert_eq!(get(&segment(18)), whole);
+        // A wrong length.
+        let rest = Some([&tiff[..], b"vendor"].concat());
+        assert_eq!(get(&segment(200)), rest);
+        assert_eq!(get(&segment(3)), rest);
+        assert_eq!(get(b"\0\0\0\0vendor"), None);
+        assert_eq!(get(b"\xFF\xFF\xFF\xFF\xFF\xE1\0"), None);
+        assert_eq!(get(b"\0\0"), None);
     }
 
     #[test]
