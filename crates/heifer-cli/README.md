@@ -43,6 +43,9 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
   structure and timing. B-frames make `.heics` files smaller (`--b-frames >= 3` makes them
   hierarchical), but macOS does not show these files: there are none by default.
 
+- `--partial` also converts truncated or damaged HEIC and AVIF photos, with black in place of the
+  tiles that are lost, and says how many there are. It needs a photo made of tiles, as those of
+  iPhones are.
 - `--aux` writes every auxiliary image next to the output as PNG: `photo.depth.png`,
   `photo.gain-map.png`, `photo.alpha.png`, and `photo.aux-<id>.png` for other refinements.
   `--depth` and `--gain-map` select one type and fail when the file has none. Depth maps, alpha
