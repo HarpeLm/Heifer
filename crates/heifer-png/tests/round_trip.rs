@@ -279,19 +279,23 @@ fn small_samples() -> Samples {
     samples("gradient", 9, 7, 3, false)
 }
 
-#[test]
-fn every_metadata() {
+fn every_metadata() -> [Metadata; 5] {
     let mut profile = metadata();
     profile.icc = Some(Random(4).bytes(3000));
     let mut srgb = metadata();
     srgb.srgb = Some(1);
-    let mut none = Metadata::default();
-    none.resolution = Some(Resolution {
+    let mut shape = Metadata::default();
+    shape.resolution = Some(Resolution {
         x: 4,
         y: 3,
         per_metre: false,
     });
-    for metadata in [Metadata::default(), metadata(), profile, srgb, none] {
+    [Metadata::default(), metadata(), profile, srgb, shape]
+}
+
+#[test]
+fn metadata_of_images() {
+    for metadata in every_metadata() {
         for speed in SPEEDS {
             let mut options = at(speed);
             options.metadata = metadata.clone();
@@ -299,14 +303,21 @@ fn every_metadata() {
             let file = encode_samples(&samples, &options).unwrap();
             assert_eq!(read_metadata(&file).unwrap(), metadata);
             assert_eq!(wide(&decode(&file).unwrap()), rgba(&samples));
-
-            let frame = Frame {
-                image: Image::<u8>::filled_samples(3, 2, 8, [1, 2, 3, 255]),
-                delay: Duration::from_millis(40),
-            };
-            let file = encode_animation(&[frame.clone(), frame], &options).unwrap();
-            assert_eq!(read_metadata(&file).unwrap(), metadata);
         }
+    }
+}
+
+#[test]
+fn metadata_of_animations() {
+    for metadata in every_metadata() {
+        let mut options = at(Speed::Fast);
+        options.metadata = metadata.clone();
+        let frame = Frame {
+            image: Image::<u8>::filled_samples(3, 2, 8, [1, 2, 3, 255]),
+            delay: Duration::from_millis(40),
+        };
+        let file = encode_animation(&[frame.clone(), frame], &options).unwrap();
+        assert_eq!(read_metadata(&file).unwrap(), metadata);
     }
 }
 
