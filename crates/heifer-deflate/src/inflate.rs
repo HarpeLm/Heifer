@@ -151,6 +151,7 @@ fn with_extra(base: u16, extra: u8, bits: u32) -> u32 {
 }
 
 /// LSB-first bits. Past the end of the input it gives zeros, and counts them.
+#[derive(Clone, Copy)]
 struct Bits<'a> {
     input: &'a [u8],
     position: usize,
@@ -173,12 +174,13 @@ impl Bits<'_> {
             self.position += ((63 - self.count) >> 3) as usize;
             self.count |= 56;
         } else {
-            self.refill_at_end();
+            *self = self.refilled_at_end();
         }
     }
 
+    // By value: a reference would keep the bits in memory instead of registers.
     #[cold]
-    fn refill_at_end(&mut self) {
+    fn refilled_at_end(mut self) -> Self {
         while self.count < 56 {
             match self.input.get(self.position) {
                 Some(&byte) => {
@@ -189,6 +191,7 @@ impl Bits<'_> {
             }
             self.count += 8;
         }
+        self
     }
 
     #[inline(always)]
@@ -366,12 +369,15 @@ impl<'a> Inflate<'a> {
                 let rest = if left > 0 {
                     Some((left, distance))
                 } else {
-                    let block = if self.pairs {
-                        block::<true>
+                    // A copy, for the same reason as in `refilled_at_end`.
+                    let mut bits = self.bits;
+                    let rest = if self.pairs {
+                        block::<true>(&mut bits, &self.literals, &self.distances, out, at)?
                     } else {
-                        block::<false>
+                        block::<false>(&mut bits, &self.literals, &self.distances, out, at)?
                     };
-                    block(&mut self.bits, &self.literals, &self.distances, out, at)?
+                    self.bits = bits;
+                    rest
                 };
                 if self.bits.overrun() {
                     return Err(Error::Corrupt);
@@ -474,6 +480,7 @@ fn read_tables(
 
 /// Decodes the symbols of a block until its end, or until `out` is full: then it gives the length
 /// and the distance of what is left of a match. `PAIRS`: whether `literals` has pairs.
+#[inline(always)]
 fn block<const PAIRS: bool>(
     bits: &mut Bits<'_>,
     literals: &LiteralTable,
