@@ -91,6 +91,14 @@ pub fn encode_animation<S: Sample>(
         opaque: S::from_u16(first.image.max_value()),
     };
     let mut steps = animation.steps();
+    if format.depth < 8 && steps.iter().any(|step| step.area.width < width) {
+        // FFmpeg reads smaller samples as if every frame had the width of the image.
+        if format.color == ColorType::Gray {
+            let scale = 255 / ((1 << format.depth) - 1);
+            format.key = format.key.map(|key| key.map(|value| value * scale));
+        }
+        format.depth = 8;
+    }
     let pixels: usize = steps.iter().map(|step| step.area.pixels()).sum();
     let count = threads(options.max_threads, steps.len(), pixels);
     for_each(
@@ -636,6 +644,41 @@ mod tests {
                 .map(|bottom| error((seconds * bottom).round().min(65_535.0), bottom))
                 .fold(f64::MAX, f64::min);
             assert!(error(top, bottom) <= best + 1e-15, "{delay:?}");
+        }
+    }
+
+    #[test]
+    fn small_samples_are_only_for_whole_rows() {
+        // Four grays, one of them for the clear pixels.
+        let gray = |level: u8| {
+            [
+                level * 85,
+                level * 85,
+                level * 85,
+                if level == 2 { 0 } else { 255 },
+            ]
+        };
+        let data = (0..20 * 20).flat_map(|at| gray((at * at / 7 % 4) as u8));
+        let first = Image::<u8>::new(20, 20, 8, true, data.collect());
+        for (width, depth) in [(20, 2), (3, 8)] {
+            let mut second = first.clone();
+            for pixel in second.data[4 * 20 * 5..].as_chunks_mut::<4>().0[..width].iter_mut() {
+                *pixel = gray((pixel[0] / 85 + 1) % 4);
+            }
+            let frames = [first.clone(), second].map(|image| Frame {
+                image,
+                delay: Duration::ZERO,
+            });
+            for speed in &SPEEDS[1..] {
+                choices(&frames.each_ref().map(|frame| frame.image.clone()), *speed);
+                let options = EncodeOptions {
+                    speed: *speed,
+                    ..EncodeOptions::default()
+                };
+                let file = encode_animation(&frames, &options).unwrap();
+                // The depth and the colour type.
+                assert_eq!(file[24..26], [depth, 0]);
+            }
         }
     }
 }
