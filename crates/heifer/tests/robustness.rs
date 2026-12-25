@@ -59,7 +59,7 @@ fn grid_tile_with_zero_size_is_rejected() {
 
 /// An alpha plane with the right width but a smaller height used to be read out of bounds.
 #[test]
-fn alpha_plane_shorter_than_the_image_is_rejected() {
+fn alpha_plane_shorter_than_the_image_is_scaled() {
     let image = grey(64, 32);
     let alpha = grey(64, 16);
     let mut writer = HeifWriter::new();
@@ -67,12 +67,8 @@ fn alpha_plane_shorter_than_the_image_is_rejected() {
     writer.add_alpha(id, &spec(64, 16, &alpha, Some(ALPHA_URN)));
     writer.set_primary(id);
 
-    let error =
-        heifer::decode(&writer.finish()).expect_err("a smaller alpha plane must be rejected");
-    assert!(
-        matches!(error, heifer::Error::Unsupported(_)),
-        "unexpected error: {error}"
-    );
+    let decoded = heifer::decode(&writer.finish()).expect("valid file");
+    assert!(decoded.data.chunks_exact(4).all(|pixel| pixel[3] == 128));
 }
 
 /// The same width and height as the image: the alpha plane is applied.
@@ -283,8 +279,8 @@ fn max_memory_bytes_limits_pixel_buffers_and_distinguishes_sample_width() {
     let bytes = writer.finish();
 
     let pixels = u64::from(w) * u64::from(h);
-    let cap_u8 = pixels * 12;
-    let cap_u16 = pixels * 24;
+    let cap_u8 = pixels * 4;
+    let cap_u16 = pixels * 8;
 
     // 8-bit budget fits `decode_rgba8`, rejects `decode_with_options` (`u16`), and accepts `u16` at `cap_u16`.
     assert!(
