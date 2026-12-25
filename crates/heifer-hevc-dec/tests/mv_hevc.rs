@@ -7,7 +7,7 @@ use heifer_hevc_dec::cabac::{ContextModel, RANGE_TAB_LPS, TRANS_IDX_LPS};
 use heifer_hevc_dec::contexts::{Contexts, ctx};
 use heifer_hevc_dec::slice::SliceType;
 use heifer_hevc_dec::{
-    DecodeOptions, Error, PicStruct, SequenceDecoder, SourceScanType, access_units,
+    DecodeOptions, Error, PicStruct, SequenceDecoder, SourceScanType, access_units, decode_picture,
 };
 
 #[derive(Default)]
@@ -522,6 +522,53 @@ fn mv_hevc_two_views_decode_and_match_ffmpeg() {
             assert_eq!(ours, ff, "MV-HEVC view {view_id} differs from ffmpeg");
         }
     }
+}
+
+#[test]
+fn the_base_layer_decodes_without_the_other_layers() {
+    let (y, cb, cr) = sample_yuv_pattern(40);
+    let vps = build_mv_hevc_vps(16, 16);
+    let stream = |vps: &[u8], extra: &[u8]| {
+        let mut s = annex_b_nal(32, 0, vps);
+        s.extend(annex_b_nal(33, 0, &build_sps_16x16_pcm(false)));
+        s.extend(annex_b_nal(34, 0, &build_pps(0, 0)));
+        s.extend_from_slice(extra);
+        s.extend(annex_b_nal(
+            19,
+            0,
+            &build_pcm_layer0_idr_rbsp(&y, &cb, &cr, 26),
+        ));
+        s
+    };
+    let decoded = |s: &[u8]| {
+        let still = decode_picture(s, DecodeOptions::new()).unwrap();
+        let mut sequence = SequenceDecoder::new(DecodeOptions::new());
+        assert_eq!(sequence.decode(s).unwrap().planes, still.planes);
+        still.planes
+    };
+    let expected = decoded(&stream(&vps, &[]));
+    let luma: Vec<u16> = y.iter().map(|&v| u16::from(v)).collect();
+    assert_eq!(expected[0], luma);
+
+    // A VPS cut short, a reserved NAL unit whose temporal ID is not valid, and a layer 1 whose
+    // SPS reuses ID 0 with other content.
+    let cut = &vps[..vps.len() / 3];
+    let reserved = [0, 0, 1, 63 << 1, 0, 0x80];
+    let layer1 = [
+        annex_b_nal(33, 1, &[0xFF; 4]),
+        annex_b_nal(34, 1, &build_pps(0, 0)),
+    ]
+    .concat();
+    assert_eq!(decoded(&stream(cut, &[])), expected);
+    assert_eq!(decoded(&stream(&vps, &reserved)), expected);
+    assert_eq!(decoded(&stream(&vps, &layer1)), expected);
+
+    // The other layers do need the VPS.
+    let mut two_layers = stream(cut, &annex_b_nal(33, 1, &build_multilayer_sps_16x16_pcm()));
+    two_layers.extend(annex_b_nal(34, 1, &build_pps(1, 1)));
+    two_layers.extend(annex_b_nal(19, 1, &build_pskip_layer1_idr_rbsp(1, 0, 26)));
+    let mut dec = SequenceDecoder::new(DecodeOptions::new());
+    assert!(dec.decode_layers(&two_layers).is_err());
 }
 
 #[test]
