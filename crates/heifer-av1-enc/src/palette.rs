@@ -101,23 +101,74 @@ impl Palette {
     fn index_counts(&self) -> [[u32; MAX_COLORS]; 5] {
         let mut counts = [[0; MAX_COLORS]; 5];
         let (w, h) = self.coded;
-        let mut count = |ctx: Option<usize>, index, left, top, corner| {
-            let (own, rank) = context(index, left, top, corner);
-            counts[ctx.unwrap_or(own)][rank] += 1;
-        };
-        let mut rows = self.map.chunks_exact(self.w).take(h).map(|row| &row[..w]);
-        let Some(mut above) = rows.next() else {
-            return counts;
-        };
-        for i in above.windows(2) {
-            count(Some(0), i[1], i[0], i[0], i[0]);
-        }
-        for row in rows {
-            count(Some(0), row[0], above[0], above[0], above[0]);
-            for (i, a) in row.windows(2).zip(above.windows(2)) {
-                count(None, i[1], i[0], a[1], a[0]);
+        // The context, times 8, plus the symbol of each index of a row. The same as `context()`,
+        // without branches, for the compiler to make vectors of the loop.
+        let mut keys = [0u8; 64];
+        let mut count = |keys: &[u8]| {
+            for &key in keys {
+                counts[usize::from(key / 8) % 5][usize::from(key % 8)] += 1;
             }
-            above = row;
+        };
+        let alone = |index: u8, only: u8| {
+            let rank = index + u8::from(only > index);
+            if only == index { 0 } else { rank }
+        };
+        for y in 0..h {
+            let row = &self.map[y * self.w..][..w];
+            if y == 0 {
+                for (key, i) in keys.iter_mut().zip(row.windows(2)) {
+                    *key = alone(i[1], i[0]);
+                }
+                count(&keys[..w - 1]);
+                continue;
+            }
+            let above = &self.map[(y - 1) * self.w..][..w];
+            count(&[alone(row[0], above[0])]);
+            let (index, left) = (&row[1..], &row[..w - 1]);
+            let (top, corner) = (&above[1..], &above[..w - 1]);
+            let keys = &mut keys[..w - 1];
+            for i in 0..w - 1 {
+                let (index, left, top, corner) = (index[i], left[i], top[i], corner[i]);
+                // The neighbours that come first, or `NO` when they repeat.
+                const NO: i8 = -1;
+                let (sides, tops, lefts) = (left == top, corner == top, corner == left);
+                let first = if sides | tops {
+                    top
+                } else if lefts {
+                    left
+                } else {
+                    left.min(top)
+                } as i8;
+                let second = if sides & tops {
+                    NO
+                } else if sides {
+                    corner as i8
+                } else if tops {
+                    left as i8
+                } else if lefts {
+                    top as i8
+                } else {
+                    left.max(top) as i8
+                };
+                let third = if sides | tops | lefts {
+                    NO
+                } else {
+                    corner as i8
+                };
+                let ctx = if sides {
+                    3 + u8::from(tops)
+                } else {
+                    1 + u8::from(tops | lefts)
+                };
+                let index = index as i8;
+                let after = |neighbour: i8| u8::from(neighbour > index);
+                let rank = index as u8 + after(first) + after(second) + after(third);
+                let rank = if index == third { 2 } else { rank };
+                let rank = if index == second { 1 } else { rank };
+                let rank = if index == first { 0 } else { rank };
+                keys[i] = ctx * 8 + rank;
+            }
+            count(keys);
         }
         counts
     }
@@ -623,4 +674,35 @@ pub(crate) fn is_screen_content<S: Sample>(
         .count();
     // 0 to 0.1 % of the blocks of photos, over 0.25 % of those of pictures that palettes shrink.
     drawn * 400 > cols * rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The counts, made without branches, are those of the indices written.
+    #[test]
+    fn counts_match_the_indices_written() {
+        let mut seed = 1u32;
+        for n in 2..=MAX_COLORS {
+            for (w, h, coded) in [(8, 8, (8, 8)), (16, 8, (12, 8)), (64, 32, (64, 28))] {
+                let map = (0..w * h).map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    (seed >> 16) as u8 % n as u8
+                });
+                let palette = Palette {
+                    n,
+                    colors: [[0; MAX_COLORS]; 2],
+                    chroma: false,
+                    map: map.collect(),
+                    w,
+                    h,
+                    coded,
+                };
+                let mut counts = [[0; MAX_COLORS]; 5];
+                palette.for_each_index(|ctx, rank| counts[ctx][rank] += 1);
+                assert_eq!(palette.index_counts(), counts);
+            }
+        }
+    }
 }
