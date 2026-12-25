@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use common::{chunk, file, ihdr, sound, unfiltered, zlib};
 use heifer_png::{
-    Animation, AnimationInfo, Error, Options, decode, decode_rgba8, encode_animation, read_frames,
-    read_info,
+    Animation, Error, Options, decode, decode_rgba8, encode_animation, read_frames, read_info,
 };
 
 const RED: [u8; 4] = [255, 0, 0, 255];
