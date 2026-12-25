@@ -589,6 +589,22 @@ fn cancellation_and_progress_for_grids_preview_and_sequences() {
     assert!(matches!(iter.next(), Some(Err(Error::Cancelled))));
 }
 
+/// Frames count three times: in the decoder, as references and as images.
+#[cfg(feature = "encoder")]
+#[test]
+fn sequences_follow_the_memory_budget() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/bframes.mp4");
+    let bytes = std::fs::read(path).unwrap();
+    let info = heifer::read_sequence(&bytes).unwrap().unwrap();
+    let frame = u64::from(info.width) * u64::from(info.height) * 8;
+    let decode = |budget: u64| {
+        let options = Options::new().with_max_memory_bytes(budget);
+        heifer::decode_sequence_with_options(&bytes, &options)?.collect::<Result<Vec<_>, _>>()
+    };
+    assert_eq!(decode(4 * frame).unwrap().len(), 24);
+    assert!(decode(2 * frame).is_err());
+}
+
 #[cfg(feature = "encoder")]
 #[test]
 fn lossless_metadata_remux_preserves_pixels_across_single_grid_and_sequence() {
