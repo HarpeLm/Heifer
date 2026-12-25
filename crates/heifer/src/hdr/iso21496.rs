@@ -32,16 +32,18 @@ pub(super) fn decode(
     options: &Options,
     max_headroom: f32,
 ) -> Result<Option<HdrImage>, Error> {
-    decode_controlled(file, options, max_headroom, None, None)
+    decode_controlled(file, options, max_headroom, None, None, &mut false)
 }
 
-/// Like [`decode`], supporting optional ROI `region` and [`DecodeControl`].
+/// Like [`decode`], supporting optional ROI `region` and [`DecodeControl`]. Without a usable gain
+/// map, gives `None` with `failed` set.
 pub(super) fn decode_controlled(
     file: &HeifFile<'_>,
     options: &Options,
     max_headroom: f32,
     region: Option<Region>,
     control: Option<&DecodeControl>,
+    failed: &mut bool,
 ) -> Result<Option<HdrImage>, Error> {
     if let Some(c) = control {
         c.check()?;
@@ -68,7 +70,10 @@ pub(super) fn decode_controlled(
         Some(r) => decode_region_item::<u16>(file, gain.base, r, options, control)?,
         None => decode_item_controlled(file, gain.base, 0, options, control)?,
     };
-    let map = decode_item_controlled(file, gain.map, 0, options, control)?;
+    let map = decode_item_controlled(file, gain.map, 0, options, control);
+    let Some(map) = super::optional(map, failed)? else {
+        return Ok(None);
+    };
     let full_region = match (region, full_size) {
         (Some(r), Some((fw, fh))) => Some((r.x, r.y, fw, fh)),
         _ => None,
@@ -409,6 +414,7 @@ fn apply(
         width: base.width,
         height: base.height,
         headroom: transfer.headroom() * headroom,
+        gain_map_failed: false,
         data,
     })
 }
