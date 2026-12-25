@@ -31,7 +31,17 @@ fn avif_files() -> Vec<PathBuf> {
 fn dav1d_frame(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> Frame {
     let config = file.av1_config(id).unwrap().expect("av1C");
     let data = file.item_data(id).unwrap();
-    let frames = heifer_av1_dec::frames(&data, &config.config_obus).unwrap();
+    // `a1op`: which version of a layered image to show.
+    let operating_point = file.item_properties(id).unwrap().find_map(|p| match p {
+        Property::Unknown(kind, data) if kind.0 == *b"a1op" => data.first().copied(),
+        _ => None,
+    });
+    let operating_point = operating_point.unwrap_or(0);
+    let frames = heifer_av1_dec::FrameParser::from_config(&config.config_obus)
+        .unwrap()
+        .with_operating_point(usize::from(operating_point))
+        .parse(&data)
+        .unwrap();
     // The last frame shown is the item's picture (its highest spatial layer).
     let shown = frames.iter().rev().find(|f| f.header.show_frame).unwrap();
     let sequence = &shown.sequence;
@@ -50,6 +60,8 @@ fn dav1d_frame(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> Frame
             "--demuxer",
             "section5",
             "--quiet",
+            "--oppoint",
+            &operating_point.to_string(),
         ])
         .arg("-i")
         .arg(&input)
@@ -160,6 +172,24 @@ fn reference_coded(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> I
             (w.min(frame.widths[0]), h.min(frame.heights[0]))
         });
     let mut image = frame_to_rgba_sized::<u8>(&frame, params(file, id, &frame), w, h);
+    // The picture ends where a leading aperture does: chroma beyond does not blend into its edges.
+    let first = file.item_properties(id).unwrap().find(|p| {
+        matches!(
+            p,
+            Property::CleanAperture { .. } | Property::Rotation(_) | Property::Mirror(_)
+        )
+    });
+    if let Some((x, y, cw, ch)) = first.and_then(|p| aperture(p, w, h)) {
+        let (cw, ch) = (x + cw, y + ch);
+        let cut = frame_to_rgba_sized::<u8>(&frame, params(file, id, &frame), cw, ch);
+        for (row, cut) in image
+            .data
+            .chunks_exact_mut(w as usize * 4)
+            .zip(cut.data.chunks_exact(cw as usize * 4))
+        {
+            row[..cut.len()].copy_from_slice(cut);
+        }
+    }
     let alpha = file.auxiliary_items(id).into_iter().find(|&a| {
         file.item_properties(a).unwrap().any(|p| {
             matches!(p, Property::AuxiliaryType(t)
@@ -187,29 +217,36 @@ fn reference_coded(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> I
     image
 }
 
+/// The left, top, width and height of a `clap` property in an image of `w` × `h`.
+fn aperture(property: &Property, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    let &Property::CleanAperture {
+        width,
+        height,
+        horiz_offset,
+        vert_offset,
+    } = property
+    else {
+        return None;
+    };
+    // ISO/IEC 14496-12: the aperture is centred on the image plus the offsets.
+    let side = |(n, d): (u32, u32), (on, od): (i32, u32), full: u32| {
+        let size = f64::from(n) / f64::from(d);
+        let centre = f64::from(on) / f64::from(od) + (f64::from(full) - 1.0) / 2.0;
+        let start = ((centre - (size - 1.0) / 2.0).round().max(0.0) as u32).min(full);
+        (start, (size.round() as u32).min(full - start))
+    };
+    let (x, cw) = side(width, horiz_offset, w);
+    let (y, ch) = side(height, vert_offset, h);
+    Some((x, y, cw, ch))
+}
+
 /// An item with its `clap`, `irot` and `imir` applied in association order.
 fn transformed(bin: &Path, file: &HeifFile<'_>, id: ItemId, dir: &Path) -> Image<u8> {
     let mut image = reference_coded(bin, file, id, dir);
     for property in file.item_properties(id).unwrap() {
         image = match *property {
-            Property::CleanAperture {
-                width,
-                height,
-                horiz_offset,
-                vert_offset,
-            } => {
-                // ISO/IEC 14496-12: the aperture is centred on the image plus the offsets.
-                let f = |(n, d): (u32, u32)| f64::from(n) / f64::from(d);
-                let o = |(n, d): (i32, u32)| f64::from(n) / f64::from(d);
-                let (cw, ch) = (f(width), f(height));
-                let cx = o(horiz_offset) + (f64::from(image.width) - 1.0) / 2.0;
-                let cy = o(vert_offset) + (f64::from(image.height) - 1.0) / 2.0;
-                let x = ((cx - (cw - 1.0) / 2.0).round().max(0.0) as u32).min(image.width);
-                let y = ((cy - (ch - 1.0) / 2.0).round().max(0.0) as u32).min(image.height);
-                let (w, h) = (
-                    (cw.round() as u32).min(image.width - x),
-                    (ch.round() as u32).min(image.height - y),
-                );
+            Property::CleanAperture { .. } => {
+                let (x, y, w, h) = aperture(property, image.width, image.height).unwrap();
                 image.crop(x, y, w, h)
             }
             Property::Rotation(q) if q != 0 => image.rotate_ccw(q),
@@ -264,5 +301,5 @@ fn rgb_matches_dav1d() {
     for u in &unsupported {
         eprintln!("  {u}");
     }
-    assert!(matched > 0);
+    assert!(matched > 0 && unsupported.is_empty());
 }
