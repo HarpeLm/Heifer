@@ -7,9 +7,9 @@ use crate::{DISTANCE_EXTRA, LENGTH_EXTRA};
 /// How much time to spend on smaller data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Level {
-    /// The fastest: only the last occurrence of the same bytes is tried.
+    /// The fastest: only the last occurrence of the same eight bytes is tried.
     Fastest,
-    /// Few matches are compared.
+    /// The same with five bytes, in more places.
     Fast,
     /// Many matches are compared, at the next position too.
     Medium,
@@ -50,9 +50,9 @@ pub fn encode_part(input: &[u8], start: usize, last: bool, level: Level, out: &m
     }
     let mut blocks = Blocks::new(input, start, level, out);
     match level {
-        Level::Fastest => single(&mut blocks),
-        Level::Fast => chained(&mut blocks, &FAST),
-        _ => chained(&mut blocks, &MEDIUM),
+        Level::Fastest => single::<8, 12, 0>(&mut blocks),
+        Level::Fast => single::<5, 14, 2>(&mut blocks),
+        _ => chained(&mut blocks),
     }
     blocks.finish(last);
 }
@@ -146,7 +146,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
         }
         let counts = Counts::new(&self.input[start..end], &self.sequences[self.chunk..]);
         self.literal_price = counts.literal_price().unwrap_or(self.literal_price);
-        if self.level != Level::Fastest {
+        if self.level == Level::Medium {
             let literals =
                 Counts::new(&self.input[start..end], &[Sequence::new(end - start, 0, 0)]).entropy();
             // How much shorter the matches make the chunk, in thousandths.
@@ -290,31 +290,14 @@ pub(crate) fn log2(count: u32) -> i64 {
     i64::from(top << LOG_BITS | u32::from(LOGS[step]))
 }
 
-/// How the matches are searched.
-struct Search {
-    /// Earlier positions compared with each one.
-    depth: u32,
-    /// The same for the position after a match, where a better one may start; 0 skips it.
-    next_depth: u32,
-    /// After a match of this length, no better one is searched.
-    lazy: usize,
-    /// Literals in a row, as a power of two, after which one more position is left out at a time.
-    patience: u32,
-}
-
-const FAST: Search = Search {
-    depth: 4,
-    next_depth: 0,
-    lazy: 0,
-    patience: 4,
-};
-const MEDIUM: Search = Search {
-    depth: 32,
-    next_depth: 16,
-    lazy: 32,
-    patience: 5,
-};
-
+/// Earlier positions that the medium level compares with each one.
+const DEPTH: u32 = 32;
+/// The same for the position after a match, where a better one may start.
+const NEXT_DEPTH: u32 = 16;
+/// After a match of this length, no better one is searched.
+const LAZY: usize = 32;
+/// Literals in a row, as a power of two, after which one more position is left out at a time.
+const PATIENCE: u32 = 5;
 /// Positions left out at most, where there are only literals.
 const LONGEST_STEP: usize = 31;
 /// A match of this length is taken without looking for a better one.
@@ -468,7 +451,7 @@ impl<'a> Chains<'a> {
 }
 
 /// Takes the match that saves the most at each position, unless the next one has a better one.
-fn chained(blocks: &mut Blocks<'_, '_>, search: &Search) {
+fn chained(blocks: &mut Blocks<'_, '_>) {
     let input = blocks.input;
     let mut chains = Chains::new(input);
     let mut at = blocks.matched;
@@ -479,16 +462,16 @@ fn chained(blocks: &mut Blocks<'_, '_>, search: &Search) {
     while at < end {
         let price = blocks.literal_price;
         let least = blocks.match_price - MATCH_PRICE;
-        let Some(mut found) = chains.find(at, least, price, search.depth) else {
+        let Some(mut found) = chains.find(at, least, price, DEPTH) else {
             // Where there are no matches, as in photos, they are not worth the time.
-            let step = 1 + ((at - blocks.matched) >> search.patience).min(LONGEST_STEP);
+            let step = 1 + ((at - blocks.matched) >> PATIENCE).min(LONGEST_STEP);
             at = (at + step).min(input.len());
             blocks.literals(at);
             continue;
         };
         let mut recorded = at + 1;
-        while found.length < search.lazy && at + 1 < end {
-            let next = chains.find(at + 1, found.gain, price, search.next_depth);
+        while found.length < LAZY && at + 1 < end {
+            let next = chains.find(at + 1, found.gain, price, NEXT_DEPTH);
             recorded = at + 2;
             let Some(next) = next else {
                 break;
@@ -521,26 +504,33 @@ fn long_word(input: &[u8], at: usize) -> u64 {
         .map_or(0, |bytes| u64::from_le_bytes(*bytes))
 }
 
-/// Tries the last position with the same six bytes, and looks at fewer and fewer positions where
-/// there are no matches.
-fn single(blocks: &mut Blocks<'_, '_>) {
-    const BITS: u32 = 12;
+/// Tries the last position with the same `BYTES` bytes, at most 8, found with a hash of `BITS` bits,
+/// and looks at fewer and fewer positions where there are no matches. Inside matches, one position
+/// out of `INSIDE` is recorded, or none for 0.
+fn single<const BYTES: u32, const BITS: u32, const INSIDE: usize>(blocks: &mut Blocks<'_, '_>) {
     let input = blocks.input;
-    let mut heads = [0u16; 1 << BITS];
+    let hash = |word: u64| long_hash(word << (64 - 8 * BYTES), BITS);
+    let mut heads = vec![0u16; 1 << BITS];
     let mut at = blocks.matched;
     let end = input.len().saturating_sub(8);
     let mut misses = 0;
     while at < end {
         let word = long_word(input, at);
-        let hash = long_hash(word, BITS);
-        let distance = usize::from((at as u16).wrapping_sub(heads[hash]));
-        heads[hash] = at as u16;
+        let head = &mut heads[hash(word)];
+        let distance = usize::from((at as u16).wrapping_sub(*head));
+        *head = at as u16;
         // A hash that is new gives the position 0, one window before the start of most parts.
         if distance.wrapping_sub(1) < (WINDOW - 1).min(at) {
             let same = (word ^ long_word(input, at - distance)).trailing_zeros() / 8;
-            if same >= 8 {
+            if same >= 8 || same >= BYTES && gain(same as usize, distance, blocks.literal_price) > 0
+            {
                 let longest = MAX_MATCH.min(input.len() - at);
                 let mut length = common_length(input, at - distance, at, longest);
+                if INSIDE > 0 {
+                    for inside in (at + 1..(at + length).min(end)).step_by(INSIDE) {
+                        heads[hash(long_word(input, inside))] = inside as u16;
+                    }
+                }
                 // The positions that were left out may be part of it.
                 while at > blocks.matched
                     && at > distance
