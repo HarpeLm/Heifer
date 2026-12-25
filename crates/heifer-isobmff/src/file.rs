@@ -168,7 +168,9 @@ impl<'a> HeifFile<'a> {
             .map(|info| Item {
                 id: info.id,
                 properties: associations_by_id.remove(&info.id).unwrap_or_default(),
-                location: locations_by_id.remove(&info.id),
+                location: locations_by_id
+                    .remove(&info.id)
+                    .map(|l| without_empty_metadata(l, info.item_type)),
                 item_type: info.item_type,
                 name: info.name,
                 hidden: info.hidden,
@@ -483,7 +485,12 @@ impl<'a> HeifFile<'a> {
         let find = |id: ItemId| -> Vec<ItemId> {
             self.referencing_items(id, b"cdsc")
                 .into_iter()
-                .filter(|&m| self.item(m).is_ok_and(&accept))
+                .filter(|&m| {
+                    self.item(m).is_ok_and(|item| {
+                        let stored = item.location.as_ref();
+                        accept(item) && stored.is_some_and(|l| !l.extents.is_empty())
+                    })
+                })
                 .collect()
         };
         let direct = find(image);
@@ -710,6 +717,17 @@ pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<
         let (nal, tail) = tail.split_at_checked(len).ok_or(Error::UnexpectedEof)?;
         rest = tail;
         // A NAL unit has at least a 2-byte header (H.265 §7.3.1), so a zero length prefix is
+/// The location of an item, without the empty extents of metadata: Apple gives them a length of 0,
+/// which otherwise means "to the end of the file".
+fn without_empty_metadata(mut location: ItemLocation, item_type: FourCC) -> ItemLocation {
+    if location.construction_method == ConstructionMethod::File
+        && matches!(&item_type.0, b"Exif" | b"mime" | b"iptc")
+    {
+        location.extents.retain(|e| e.length != 0);
+    }
+    location
+}
+
         // malformed. It occurs in practice: the `hvc1` item of Nokia conformance file C034 is 4
         // bytes too long and overlaps the following Exif item, whose leading zero
         // exif_tiff_header_offset reads as such a prefix. Tolerate it like ffmpeg, which skips
