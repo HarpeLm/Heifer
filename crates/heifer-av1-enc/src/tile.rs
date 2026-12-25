@@ -4167,10 +4167,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         } else {
             match (self.f.every_tx_type, set) {
-                (true, 1) if self.f.screen_content => &[IDTX, 10, 11, 3, 1, 2],
-                (true, 1) => &[10, 11, 3, 1, 2],
-                (true, _) if self.f.screen_content => &[IDTX, 3, 1, 2],
-                (true, _) => &[3, 1, 2],
+                // Those with the same columns together.
+                (true, 1) if self.f.screen_content => &[10, 2, 1, 3, IDTX, 11],
+                (true, 1) => &[10, 2, 1, 3, 11],
+                (true, _) if self.f.screen_content => &[2, 1, 3, IDTX],
+                (true, _) => &[2, 1, 3],
                 (false, _) if eob > 8 && TX_WIDTH[tx].max(TX_HEIGHT[tx]) <= 8 => &[1],
                 (false, _) => &[],
             }
@@ -4866,6 +4867,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (w, h) = (usize::from(TX_WIDTH[tx]), usize::from(TX_HEIGHT[tx]));
         let src = &self.f.source[plane];
         let rec = &self.f.planes[plane];
+        self.fwd.new_residual();
         let residual = &mut self.resid_buf[..w * h];
         for i in 0..h {
             let s_row = &src.data[src.idx(start_x, start_y + i)..][..w];
