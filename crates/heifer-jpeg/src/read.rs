@@ -179,8 +179,9 @@ fn colours(frame: &Frame, jfif: bool, adobe: Option<u8>) -> Result<(ColorType, C
             }
         }
         [_, _, _, _] => match adobe {
-            Some(2) => (ColorType::Ycck, Colour::Ycck),
-            Some(_) => (ColorType::Cmyk, Colour::InvertedCmyk),
+            Some(0) => (ColorType::Cmyk, Colour::InvertedCmyk),
+            // 2 says so, and libjpeg takes the codes it does not know for the same.
+            Some(_) => (ColorType::Ycck, Colour::Ycck),
             None => (ColorType::Cmyk, Colour::Same),
         },
         _ => return Err(Error::Unsupported("number of components")),
