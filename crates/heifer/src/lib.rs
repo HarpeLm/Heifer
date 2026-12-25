@@ -253,6 +253,9 @@ pub enum Error {
     Invalid(&'static str),
     /// Decoding was cancelled via [`DecodeControl::cancel`].
     Cancelled,
+    /// The image is larger than [`Options::max_pixels`] or [`Options::max_memory_bytes`] allow. The
+    /// file itself can be valid.
+    LimitExceeded(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -278,6 +281,7 @@ impl std::fmt::Display for Error {
             Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Self::Invalid(msg) => write!(f, "invalid file: {msg}"),
             Self::Cancelled => f.write_str("decoding cancelled"),
+            Self::LimitExceeded(msg) => write!(f, "over the decoding limits: {msg}"),
         }
     }
 }
@@ -302,7 +306,9 @@ impl std::error::Error for Error {
             Self::Av1Encode(err) => Some(err),
             #[cfg(feature = "webp-encoder")]
             Self::WebPEncode(err) => Some(err),
-            Self::Unsupported(_) | Self::Invalid(_) | Self::Cancelled => None,
+            Self::Unsupported(_) | Self::Invalid(_) | Self::Cancelled | Self::LimitExceeded(_) => {
+                None
+            }
         }
     }
 }
