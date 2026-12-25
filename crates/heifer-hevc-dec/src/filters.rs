@@ -6,6 +6,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use crate::Cancel;
 use crate::params::{Pps, Sps};
 use crate::recon::{Lane, PlaneSample};
 use crate::scan::CtbLayout;
@@ -185,20 +186,21 @@ pub(crate) fn chroma_qp(qpi: i32, chroma_array_type: u8) -> i32 {
     }
 }
 
-/// Runs `work` on every job, on up to `threads` threads. The calling thread works with `state`,
-/// the others with one of their own.
+/// Runs `work` on every job, on the threads of `ctx` and until it is cancelled. The calling thread
+/// works with `state`, the others with one of their own.
 fn run_jobs<J: Send, S: Default>(
-    threads: usize,
+    ctx: FilterContext<'_>,
     jobs: Vec<J>,
     state: &mut S,
     work: impl Fn(&mut S, J) + Sync,
 ) {
-    let threads = threads.min(jobs.len());
+    let threads = ctx.threads.min(jobs.len());
+    let jobs = jobs.into_iter().take_while(|_| !ctx.cancel.is_raised());
     if threads <= 1 {
-        jobs.into_iter().for_each(|job| work(state, job));
+        jobs.for_each(|job| work(state, job));
         return;
     }
-    let jobs = Mutex::new(jobs.into_iter());
+    let jobs = Mutex::new(jobs.fuse());
     let run = |state: &mut S| {
         loop {
             let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -222,6 +224,7 @@ pub(crate) struct FilterContext<'a> {
     pub(crate) pps: &'a Pps,
     pub(crate) layout: &'a CtbLayout,
     pub(crate) threads: usize,
+    pub(crate) cancel: &'a Cancel,
 }
 
 impl FilterContext<'_> {
@@ -263,7 +266,7 @@ pub(crate) fn deblock<T: PlaneSample>(
             jobs.push((c, ((i + 1) * BAND + 4) as u32, rows));
         }
     }
-    run_jobs(ctx.threads, jobs, &mut (), |(), (c, first, rows)| {
+    run_jobs(ctx, jobs, &mut (), |(), (c, first, rows)| {
         if c == 0 {
             deblock_luma::<true, T>(rows, first, widths[0], ctx, has_no_filter);
             deblock_luma::<false, T>(rows, first, widths[0], ctx, has_no_filter);
@@ -767,23 +770,18 @@ pub(crate) fn sao<T: PlaneSample>(
             above = next_above;
         }
     }
-    run_jobs(
-        ctx.threads,
-        jobs,
-        scratch,
-        |scratch, (c, cy, row, above, below)| {
-            let stride = widths[c] as usize;
-            scratch.clear();
-            match above {
-                Some(line) => scratch.extend_from_slice(&line),
-                None => scratch.resize(stride, T::default()),
-            }
-            scratch.extend_from_slice(row);
-            scratch.extend_from_slice(&below.unwrap_or_default());
-            let size = (widths[c], heights[c]);
-            sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter);
-        },
-    );
+    run_jobs(ctx, jobs, scratch, |scratch, (c, cy, row, above, below)| {
+        let stride = widths[c] as usize;
+        scratch.clear();
+        match above {
+            Some(line) => scratch.extend_from_slice(&line),
+            None => scratch.resize(stride, T::default()),
+        }
+        scratch.extend_from_slice(row);
+        scratch.extend_from_slice(&below.unwrap_or_default());
+        let size = (widths[c], heights[c]);
+        sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter);
+    });
 }
 
 /// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
