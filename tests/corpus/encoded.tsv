@@ -1,0 +1,2960 @@
+black 1x1 Chroma420 10 bits Fastest QP 0	92	ac6ed67a972da908
+black 1x1 Chroma422 8 bits Fast QP 14	90	5f15ceeaea350413
+black 1x1 Chroma444 8 bits Medium QP 26	89	9d75b33115b53d27
+black 1x1 Monochrome 10 bits Slow QP 38	89	7cadf088899a6e1b
+black 1x2 Chroma422 8 bits Fastest QP 14	90	59eed3eeff8221cf
+black 1x2 Chroma444 8 bits Fast QP 26	90	4cb4e8b35a1b58bd
+black 1x2 Monochrome 10 bits Medium QP 38	89	0e5ca826d063a9a2
+black 1x2 Chroma420 8 bits Slow QP 51	87	1861a85588e00575
+black 2x1 Chroma444 8 bits Fastest QP 26	89	d76ba20735969fc8
+black 2x1 Monochrome 10 bits Fast QP 38	89	b792cdec6e9d0fd7
+black 2x1 Chroma420 8 bits Medium QP 51	90	61515cbe7f85a49f
+black 2x1 Chroma422 8 bits Slow lossless	116	04f8bedb92ac6b26
+black 3x3 Monochrome 10 bits Fastest QP 38	88	7a7c5e57513371d2
+black 3x3 Chroma420 8 bits Fast QP 51	89	fc46883d18fcf7f9
+black 3x3 Chroma422 8 bits Medium lossless	116	538c089999a03ab5
+black 3x3 Chroma444 10 bits Slow QP 0	92	5238c48044a27733
+black 1x200 Chroma420 8 bits Fastest lossless	164	2b71de2350111f88
+black 1x200 Chroma422 8 bits Fast QP 0	140	94dc377b948c054f
+black 1x200 Chroma444 10 bits Medium QP 14	127	ceb05fcf06376478
+black 1x200 Monochrome 8 bits Slow QP 26	108	6e8e3f21b484889a
+black 200x1 Chroma422 8 bits Fastest QP 0	113	35911d23805b98c5
+black 200x1 Chroma444 10 bits Fast QP 14	101	1a216b0651799c80
+black 200x1 Monochrome 8 bits Medium QP 26	94	b909c94e46e01736
+black 200x1 Chroma420 8 bits Slow QP 38	98	06fd1357bca6eb3e
+black 7x9 Chroma444 10 bits Fastest QP 14	91	c183adcf6416889d
+black 7x9 Monochrome 8 bits Fast QP 26	88	ba8b4c5d42b120a9
+black 7x9 Chroma420 8 bits Medium QP 38	89	1756157fd8d5b021
+black 7x9 Chroma422 10 bits Slow QP 51	88	f924420f17f12bfa
+black 8x8 Monochrome 8 bits Fastest QP 26	87	de27d2000dff2b32
+black 8x8 Chroma420 8 bits Fast QP 38	90	9e4715027184e404
+black 8x8 Chroma422 10 bits Medium QP 51	86	3dacb655199aeb43
+black 8x8 Chroma444 8 bits Slow lossless	126	94fcd840da2550fb
+black 9x7 Chroma420 8 bits Fastest QP 51	87	0c7096900b9a7a5a
+black 9x7 Chroma422 10 bits Fast lossless	126	ba1e3f0aca2d8197
+black 9x7 Chroma444 8 bits Medium QP 0	93	a96c4e2f72de0026
+black 9x7 Monochrome 8 bits Slow QP 14	90	47bea168e57d93b1
+black 15x16 Chroma422 10 bits Fastest lossless	129	6209ac09845c36c0
+black 15x16 Chroma444 8 bits Fast QP 0	93	caa3696151de19d2
+black 15x16 Monochrome 8 bits Medium QP 14	89	8cb15dac831fd8aa
+black 15x16 Chroma420 10 bits Slow QP 26	87	3c2d488700f7c4b8
+black 17x16 Chroma444 8 bits Fastest QP 0	92	935b0f27c05c734a
+black 17x16 Monochrome 8 bits Fast QP 14	89	b371e816b71ba9a2
+black 17x16 Chroma420 10 bits Medium QP 26	89	2038df5d378aee6c
+black 17x16 Chroma422 8 bits Slow QP 38	90	984726754e4c5481
+black 31x33 Monochrome 8 bits Fastest QP 14	92	ddec46e14373c221
+black 31x33 Chroma420 10 bits Fast QP 26	91	484104632db1f95d
+black 31x33 Chroma422 8 bits Medium QP 38	94	9846d647369f3ef3
+black 31x33 Chroma444 8 bits Slow QP 51	91	748701a9b6150880
+black 32x32 Chroma420 10 bits Fastest QP 38	86	e9e7e3d5cb0d6a5a
+black 32x32 Chroma422 8 bits Fast QP 51	87	0af86881546dc2e2
+black 32x32 Chroma444 8 bits Medium lossless	123	427a9df78a5e3c89
+black 32x32 Monochrome 10 bits Slow QP 0	92	64b3b5120f960537
+black 33x31 Chroma422 8 bits Fastest QP 51	91	5bd56162121aaa87
+black 33x31 Chroma444 8 bits Fast lossless	128	72ade80c33262719
+black 33x31 Monochrome 10 bits Medium QP 0	93	12bcd631807fbc3e
+black 33x31 Chroma420 8 bits Slow QP 14	98	90f70ced3502ea37
+black 63x65 Chroma444 8 bits Fastest lossless	139	6e8ecfc6fce71ebf
+black 63x65 Monochrome 10 bits Fast QP 0	97	ff494ed4d94a2803
+black 63x65 Chroma420 8 bits Medium QP 14	97	3599323731cce9c8
+black 63x65 Chroma422 8 bits Slow QP 26	104	7575e6fbf7c11ff2
+black 64x64 Monochrome 10 bits Fastest QP 0	95	ac9ae68ac2acfa49
+black 64x64 Chroma420 8 bits Fast QP 14	93	273c4f2dcff59c87
+black 64x64 Chroma422 8 bits Medium QP 26	94	39b449375fcbcf3d
+black 64x64 Chroma444 10 bits Slow QP 38	94	4f2fbbcb352287e3
+black 65x63 Chroma420 8 bits Fastest QP 26	96	d2eff9e606e4c3b0
+black 65x63 Chroma422 8 bits Fast QP 38	100	53ff99fc8264bc82
+black 65x63 Chroma444 10 bits Medium QP 51	95	24c7c15cfc15e72e
+black 65x63 Monochrome 8 bits Slow lossless	124	55ad4698ede974f7
+black 127x5 Chroma422 8 bits Fastest QP 38	95	4009289fddb2eee6
+black 127x5 Chroma444 10 bits Fast QP 51	92	bd1ba2b2098c53d8
+black 127x5 Monochrome 8 bits Medium lossless	120	0b8c5403ded1e7e3
+black 127x5 Chroma420 8 bits Slow QP 0	108	13f6480d7fed2343
+black 5x129 Chroma444 10 bits Fastest QP 51	99	4a42a91f6482627a
+black 5x129 Monochrome 8 bits Fast lossless	136	43979420e4b9766c
+black 5x129 Chroma420 8 bits Medium QP 0	100	25b1efd2a86503e6
+black 5x129 Chroma422 10 bits Slow QP 14	117	f01e9e5c416a468e
+black 100x76 Monochrome 8 bits Fastest lossless	133	e2cf66cc135091ad
+black 100x76 Chroma420 8 bits Fast QP 0	107	460eba9d96ad1ce9
+black 100x76 Chroma422 10 bits Medium QP 14	115	b794302c34b11cab
+black 100x76 Chroma444 8 bits Slow QP 26	108	0110c112a8f44666
+black 255x257 Chroma420 8 bits Fastest QP 14	158	8e1044735e485fa4
+black 255x257 Chroma422 10 bits Fast QP 26	138	7f965999fee9476e
+black 255x257 Chroma444 8 bits Medium QP 38	130	989a02336f49d8f7
+black 255x257 Monochrome 8 bits Slow QP 51	120	c819ab3b868e0a3d
+black 1025x3 Chroma422 10 bits Fastest QP 26	128	cbdfb138ac91bc71
+black 1025x3 Chroma444 8 bits Fast QP 38	108	7ff1444c83b422b8
+black 1025x3 Monochrome 8 bits Medium QP 51	105	e89461480219f3a2
+black 1025x3 Chroma420 10 bits Slow lossless	220	4df1c284c28e7694
+black 3x1025 Chroma444 8 bits Fastest QP 38	168	325a7b28fef1c5cf
+black 3x1025 Monochrome 8 bits Fast QP 51	104	22781c68f681e541
+black 3x1025 Chroma420 10 bits Medium lossless	364	9cf188de8a191925
+black 3x1025 Chroma422 8 bits Slow QP 0	344	59d7da8aa25a547d
+black 511x65 Monochrome 8 bits Fastest QP 51	108	8089841d906237eb
+black 511x65 Chroma420 10 bits Fast lossless	180	71203e55e296f809
+black 511x65 Chroma422 8 bits Medium QP 0	164	6e51b50c2ed684a4
+black 511x65 Chroma444 8 bits Slow QP 14	136	2e96ba5271f12147
+black 320x240 Chroma420 10 bits Fastest QP 0	171	b1fca355442df876
+black 320x240 Chroma422 8 bits Fast QP 14	141	83f956ae281b4929
+black 320x240 Chroma444 8 bits Medium QP 26	131	09922e62f0ad0796
+black 320x240 Monochrome 10 bits Slow QP 38	122	160034daa7e8e043
+black 640x416 Chroma422 8 bits Fastest QP 14	174	368a784914d6b7f9
+black 640x416 Chroma444 8 bits Fast QP 26	161	99db441e9a57551a
+black 640x416 Monochrome 10 bits Medium QP 38	154	01526704a8e7e762
+black 640x416 Chroma420 8 bits Slow QP 51	141	2c8a59e6216be7d4
+black 70x53 Chroma420 8 bits Fastest QP 0	103	a775d407bbbbfd73
+black 70x53 Chroma420 8 bits Fast QP 0	100	b5ccddb5a34297d5
+black 70x53 Chroma420 8 bits Medium QP 0	100	2adbb127f1e63036
+black 70x53 Chroma420 8 bits Slow QP 0	117	b576d86bf911ba23
+black 70x53 Chroma420 8 bits Fastest QP 14	100	9efc70875d7a5c85
+black 70x53 Chroma420 8 bits Fast QP 14	98	c8b64fdef732dd0a
+black 70x53 Chroma420 8 bits Medium QP 14	97	aa4d4a1ba541f9d8
+black 70x53 Chroma420 8 bits Slow QP 14	109	fb9b1d924788e9a6
+black 70x53 Chroma420 8 bits Fastest QP 26	96	298ba804677ec3ae
+black 70x53 Chroma420 8 bits Fast QP 26	94	456ccfbe300f7a84
+black 70x53 Chroma420 8 bits Medium QP 26	94	2d263a640231bcfe
+black 70x53 Chroma420 8 bits Slow QP 26	103	521d142a73bda8c3
+black 70x53 Chroma420 8 bits Fastest QP 38	94	e6f0aa0cdaa8a814
+black 70x53 Chroma420 8 bits Fast QP 38	94	5a06d7709cf06970
+black 70x53 Chroma420 8 bits Medium QP 38	93	e4c6bb348ceea171
+black 70x53 Chroma420 8 bits Slow QP 38	101	b62227bbaa34095e
+black 70x53 Chroma420 8 bits Fastest QP 51	93	a7ffcafa8835ddd3
+black 70x53 Chroma420 8 bits Fast QP 51	92	e4a0e85bb3b5f30a
+black 70x53 Chroma420 8 bits Medium QP 51	92	ade7275ca142679d
+black 70x53 Chroma420 8 bits Slow QP 51	97	527051bb6a34a316
+black 70x53 Chroma420 8 bits Fastest lossless	144	46a8923491ee9307
+black 70x53 Chroma420 8 bits Fast lossless	144	46a8923491ee9307
+black 70x53 Chroma420 8 bits Medium lossless	144	f58e2eae852a1350
+black 70x53 Chroma420 8 bits Slow lossless	144	f58e2eae852a1350
+black 70x53 Chroma420 10 bits Fastest QP 0	104	1f081d5590a7b54d
+black 70x53 Chroma420 10 bits Fast QP 0	101	bcb00af5f831cd1d
+black 70x53 Chroma420 10 bits Medium QP 0	101	8c2a9c6e0087bf7d
+black 70x53 Chroma420 10 bits Slow QP 0	117	322d7609bcbfd036
+black 70x53 Chroma420 10 bits Fastest QP 14	101	8186bf46efcd8cd3
+black 70x53 Chroma420 10 bits Fast QP 14	99	1f56582347dc6f52
+black 70x53 Chroma420 10 bits Medium QP 14	98	fef29344393424a9
+black 70x53 Chroma420 10 bits Slow QP 14	109	5ace59fce664948b
+black 70x53 Chroma420 10 bits Fastest QP 26	97	32184534d66696c4
+black 70x53 Chroma420 10 bits Fast QP 26	95	9d223af619229adc
+black 70x53 Chroma420 10 bits Medium QP 26	95	31e00d6497563481
+black 70x53 Chroma420 10 bits Slow QP 26	103	9d9e6e555bb0e5a6
+black 70x53 Chroma420 10 bits Fastest QP 38	95	3697d0c1bf48503e
+black 70x53 Chroma420 10 bits Fast QP 38	94	05b96f73e9961030
+black 70x53 Chroma420 10 bits Medium QP 38	94	c8314047e2898310
+black 70x53 Chroma420 10 bits Slow QP 38	100	cb9efce53aa3aae7
+black 70x53 Chroma420 10 bits Fastest QP 51	94	698aeddc770af731
+black 70x53 Chroma420 10 bits Fast QP 51	93	6f99ef8b6f756322
+black 70x53 Chroma420 10 bits Medium QP 51	93	2fa6a72189af320e
+black 70x53 Chroma420 10 bits Slow QP 51	97	9fe7a7db4681dde7
+black 70x53 Chroma420 10 bits Fastest lossless	152	c08f061bdc701f45
+black 70x53 Chroma420 10 bits Fast lossless	152	c08f061bdc701f45
+black 70x53 Chroma420 10 bits Medium lossless	152	17cfa240a72b816c
+black 70x53 Chroma420 10 bits Slow lossless	152	17cfa240a72b816c
+black 70x53 Chroma422 8 bits Fastest QP 0	117	340fe46e9254487a
+black 70x53 Chroma422 8 bits Fast QP 0	117	340fe46e9254487a
+black 70x53 Chroma422 8 bits Medium QP 0	118	a5eecc51ec438a55
+black 70x53 Chroma422 8 bits Slow QP 0	118	a5eecc51ec438a55
+black 70x53 Chroma422 8 bits Fastest QP 14	111	ee29955885e7aa7b
+black 70x53 Chroma422 8 bits Fast QP 14	111	ee29955885e7aa7b
+black 70x53 Chroma422 8 bits Medium QP 14	110	7e8749b4020fb29f
+black 70x53 Chroma422 8 bits Slow QP 14	110	7e8749b4020fb29f
+black 70x53 Chroma422 8 bits Fastest QP 26	105	29026f663c624303
+black 70x53 Chroma422 8 bits Fast QP 26	105	29026f663c624303
+black 70x53 Chroma422 8 bits Medium QP 26	103	8b6fbf72723f4dac
+black 70x53 Chroma422 8 bits Slow QP 26	103	8b6fbf72723f4dac
+black 70x53 Chroma422 8 bits Fastest QP 38	102	bb8a767ec9c5c009
+black 70x53 Chroma422 8 bits Fast QP 38	102	bb8a767ec9c5c009
+black 70x53 Chroma422 8 bits Medium QP 38	101	190040b88e549975
+black 70x53 Chroma422 8 bits Slow QP 38	101	190040b88e549975
+black 70x53 Chroma422 8 bits Fastest QP 51	97	a243a9d6434f2335
+black 70x53 Chroma422 8 bits Fast QP 51	97	a243a9d6434f2335
+black 70x53 Chroma422 8 bits Medium QP 51	97	a243a9d6434f2335
+black 70x53 Chroma422 8 bits Slow QP 51	97	a243a9d6434f2335
+black 70x53 Chroma422 8 bits Fastest lossless	143	68ff4360cc16e87f
+black 70x53 Chroma422 8 bits Fast lossless	143	68ff4360cc16e87f
+black 70x53 Chroma422 8 bits Medium lossless	144	f331075389d08dfc
+black 70x53 Chroma422 8 bits Slow lossless	144	f331075389d08dfc
+black 70x53 Chroma422 10 bits Fastest QP 0	117	2f33ff130fa1e9e0
+black 70x53 Chroma422 10 bits Fast QP 0	117	2f33ff130fa1e9e0
+black 70x53 Chroma422 10 bits Medium QP 0	118	db4e4c4d0d495163
+black 70x53 Chroma422 10 bits Slow QP 0	118	db4e4c4d0d495163
+black 70x53 Chroma422 10 bits Fastest QP 14	111	6fd4f5e3e99e1139
+black 70x53 Chroma422 10 bits Fast QP 14	111	6fd4f5e3e99e1139
+black 70x53 Chroma422 10 bits Medium QP 14	110	84ad0ad1ac477eb1
+black 70x53 Chroma422 10 bits Slow QP 14	110	84ad0ad1ac477eb1
+black 70x53 Chroma422 10 bits Fastest QP 26	105	cdb9917742635a33
+black 70x53 Chroma422 10 bits Fast QP 26	105	cdb9917742635a33
+black 70x53 Chroma422 10 bits Medium QP 26	103	89bb0e85a4f6dc3a
+black 70x53 Chroma422 10 bits Slow QP 26	103	89bb0e85a4f6dc3a
+black 70x53 Chroma422 10 bits Fastest QP 38	101	a031769a111e5541
+black 70x53 Chroma422 10 bits Fast QP 38	101	a031769a111e5541
+black 70x53 Chroma422 10 bits Medium QP 38	100	e80f70acb69d7c14
+black 70x53 Chroma422 10 bits Slow QP 38	100	e80f70acb69d7c14
+black 70x53 Chroma422 10 bits Fastest QP 51	97	5ebac726cca5055f
+black 70x53 Chroma422 10 bits Fast QP 51	97	5ebac726cca5055f
+black 70x53 Chroma422 10 bits Medium QP 51	97	5ebac726cca5055f
+black 70x53 Chroma422 10 bits Slow QP 51	97	5ebac726cca5055f
+black 70x53 Chroma422 10 bits Fastest lossless	151	58a59a7fbb8e2684
+black 70x53 Chroma422 10 bits Fast lossless	151	58a59a7fbb8e2684
+black 70x53 Chroma422 10 bits Medium lossless	152	b9f7538cffa4438b
+black 70x53 Chroma422 10 bits Slow lossless	152	b9f7538cffa4438b
+black 70x53 Chroma444 8 bits Fastest QP 0	104	3cc360194e08e051
+black 70x53 Chroma444 8 bits Fast QP 0	101	89c6cbe2fc70cf1d
+black 70x53 Chroma444 8 bits Medium QP 0	117	0e4015fc7e2d735e
+black 70x53 Chroma444 8 bits Slow QP 0	117	0e4015fc7e2d735e
+black 70x53 Chroma444 8 bits Fastest QP 14	101	a3d56be00493b64f
+black 70x53 Chroma444 8 bits Fast QP 14	99	b198aeede1d5a152
+black 70x53 Chroma444 8 bits Medium QP 14	109	4dfb37c23a905e71
+black 70x53 Chroma444 8 bits Slow QP 14	109	4dfb37c23a905e71
+black 70x53 Chroma444 8 bits Fastest QP 26	97	3e14b12a8623a758
+black 70x53 Chroma444 8 bits Fast QP 26	95	79f4dd2e77e9acdc
+black 70x53 Chroma444 8 bits Medium QP 26	103	0d34b1c454e4284a
+black 70x53 Chroma444 8 bits Slow QP 26	103	0d34b1c454e4284a
+black 70x53 Chroma444 8 bits Fastest QP 38	95	02afa7d8695b88ca
+black 70x53 Chroma444 8 bits Fast QP 38	95	111578e70e282658
+black 70x53 Chroma444 8 bits Medium QP 38	101	192418d803c2e355
+black 70x53 Chroma444 8 bits Slow QP 38	101	192418d803c2e355
+black 70x53 Chroma444 8 bits Fastest QP 51	94	229cc754e429ccfd
+black 70x53 Chroma444 8 bits Fast QP 51	93	332286ce6f482522
+black 70x53 Chroma444 8 bits Medium QP 51	97	703ff597dc74687f
+black 70x53 Chroma444 8 bits Slow QP 51	97	703ff597dc74687f
+black 70x53 Chroma444 8 bits Fastest lossless	136	1cf89c04755bcc80
+black 70x53 Chroma444 8 bits Fast lossless	136	1cf89c04755bcc80
+black 70x53 Chroma444 8 bits Medium lossless	136	1cf89c04755bcc80
+black 70x53 Chroma444 8 bits Slow lossless	134	ff5cf3036fe0e1de
+black 70x53 Chroma444 10 bits Fastest QP 0	105	2be543124ec44b90
+black 70x53 Chroma444 10 bits Fast QP 0	102	6a1fc75e367b8472
+black 70x53 Chroma444 10 bits Medium QP 0	118	dbcf1f9348e79978
+black 70x53 Chroma444 10 bits Slow QP 0	118	dbcf1f9348e79978
+black 70x53 Chroma444 10 bits Fastest QP 14	102	68c0f0190a524bac
+black 70x53 Chroma444 10 bits Fast QP 14	100	f01f4969dd38f61d
+black 70x53 Chroma444 10 bits Medium QP 14	110	620f072a3adb5dcb
+black 70x53 Chroma444 10 bits Slow QP 14	110	620f072a3adb5dcb
+black 70x53 Chroma444 10 bits Fastest QP 26	98	e40a9ebd0b64e81b
+black 70x53 Chroma444 10 bits Fast QP 26	96	26ae79389272d45f
+black 70x53 Chroma444 10 bits Medium QP 26	104	4786ba5625cad330
+black 70x53 Chroma444 10 bits Slow QP 26	104	4786ba5625cad330
+black 70x53 Chroma444 10 bits Fastest QP 38	96	bd462b85b92cb35d
+black 70x53 Chroma444 10 bits Fast QP 38	95	300b422f93985b79
+black 70x53 Chroma444 10 bits Medium QP 38	101	a3cc488cfbfb45e7
+black 70x53 Chroma444 10 bits Slow QP 38	101	a3cc488cfbfb45e7
+black 70x53 Chroma444 10 bits Fastest QP 51	95	605751bbc855de8c
+black 70x53 Chroma444 10 bits Fast QP 51	94	6096309eb4f26155
+black 70x53 Chroma444 10 bits Medium QP 51	98	0c1dabd1ae81fdd1
+black 70x53 Chroma444 10 bits Slow QP 51	98	0c1dabd1ae81fdd1
+black 70x53 Chroma444 10 bits Fastest lossless	143	a7d5c8a144b97c54
+black 70x53 Chroma444 10 bits Fast lossless	143	a7d5c8a144b97c54
+black 70x53 Chroma444 10 bits Medium lossless	143	a7d5c8a144b97c54
+black 70x53 Chroma444 10 bits Slow lossless	141	57e0164097003ba0
+black 70x53 Monochrome 8 bits Fastest QP 0	98	a3f97acba80bff51
+black 70x53 Monochrome 8 bits Fast QP 0	96	b080abb9e3133ebc
+black 70x53 Monochrome 8 bits Medium QP 0	97	0f7df6b1054da094
+black 70x53 Monochrome 8 bits Slow QP 0	105	9a8037b28dae4a75
+black 70x53 Monochrome 8 bits Fastest QP 14	95	fa63eb5cf6357aa6
+black 70x53 Monochrome 8 bits Fast QP 14	93	5202d7eca3ce4481
+black 70x53 Monochrome 8 bits Medium QP 14	95	841e3e90847a4dce
+black 70x53 Monochrome 8 bits Slow QP 14	103	fc88ac01d9eb5847
+black 70x53 Monochrome 8 bits Fastest QP 26	93	7302577567f2b254
+black 70x53 Monochrome 8 bits Fast QP 26	92	c1cae0c26c7d6ec7
+black 70x53 Monochrome 8 bits Medium QP 26	93	157c452bbd8680e5
+black 70x53 Monochrome 8 bits Slow QP 26	100	b84dede18b6f6a7e
+black 70x53 Monochrome 8 bits Fastest QP 38	93	a375073846a41fb5
+black 70x53 Monochrome 8 bits Fast QP 38	93	0b471728e2522372
+black 70x53 Monochrome 8 bits Medium QP 38	93	1dd4bc877c318811
+black 70x53 Monochrome 8 bits Slow QP 38	100	21b80ebf1c3f6129
+black 70x53 Monochrome 8 bits Fastest QP 51	93	ab6119e3abc2ebe2
+black 70x53 Monochrome 8 bits Fast QP 51	92	8766e46c0e2c1ce2
+black 70x53 Monochrome 8 bits Medium QP 51	93	928d035a0b3e82c0
+black 70x53 Monochrome 8 bits Slow QP 51	96	a8f1c24cfd7e0002
+black 70x53 Monochrome 8 bits Fastest lossless	127	a8f66d1b81f72a38
+black 70x53 Monochrome 8 bits Fast lossless	127	a8f66d1b81f72a38
+black 70x53 Monochrome 8 bits Medium lossless	127	a8f66d1b81f72a38
+black 70x53 Monochrome 8 bits Slow lossless	125	6589648ec6210936
+black 70x53 Monochrome 10 bits Fastest QP 0	99	7a170b520708ac3a
+black 70x53 Monochrome 10 bits Fast QP 0	97	f424ffc74655146b
+black 70x53 Monochrome 10 bits Medium QP 0	97	366b870c6ecefaf7
+black 70x53 Monochrome 10 bits Slow QP 0	105	90dfb37eb31537e0
+black 70x53 Monochrome 10 bits Fastest QP 14	96	3737319cfcb78003
+black 70x53 Monochrome 10 bits Fast QP 14	94	57bcb488c4e6e538
+black 70x53 Monochrome 10 bits Medium QP 14	95	53671ab02066d819
+black 70x53 Monochrome 10 bits Slow QP 14	103	5c50593e031c9b96
+black 70x53 Monochrome 10 bits Fastest QP 26	94	3bf1455840550505
+black 70x53 Monochrome 10 bits Fast QP 26	93	1b6ef8bce3e62498
+black 70x53 Monochrome 10 bits Medium QP 26	93	a5eeb684d2afc15e
+black 70x53 Monochrome 10 bits Slow QP 26	100	86c2647fdf8ebec9
+black 70x53 Monochrome 10 bits Fastest QP 38	94	cc369b5a8c6c48e8
+black 70x53 Monochrome 10 bits Fast QP 38	93	20f41fbdf4302b02
+black 70x53 Monochrome 10 bits Medium QP 38	93	8b52f291bb687aaa
+black 70x53 Monochrome 10 bits Slow QP 38	99	f9ff2cb46fe50f71
+black 70x53 Monochrome 10 bits Fastest QP 51	94	1e15548bb4fad9e7
+black 70x53 Monochrome 10 bits Fast QP 51	93	db852ed2fe344d99
+black 70x53 Monochrome 10 bits Medium QP 51	93	947af67f07dffc9b
+black 70x53 Monochrome 10 bits Slow QP 51	96	76f94cb2d0e19d61
+black 70x53 Monochrome 10 bits Fastest lossless	133	1c645e48bece09b4
+black 70x53 Monochrome 10 bits Fast lossless	133	1c645e48bece09b4
+black 70x53 Monochrome 10 bits Medium lossless	133	1c645e48bece09b4
+black 70x53 Monochrome 10 bits Slow lossless	132	643c253bf1c049b3
+white 1x1 Chroma422 8 bits Fastest QP 14	90	11dd2bd6cdc591df
+white 1x1 Chroma444 8 bits Fast QP 26	90	f3e7a2520650e06e
+white 1x1 Monochrome 10 bits Medium QP 38	89	8770b8d091757f58
+white 1x1 Chroma420 8 bits Slow QP 51	87	17f222558881cd0c
+white 1x2 Chroma444 8 bits Fastest QP 26	89	9610bafcc69c5a3c
+white 1x2 Monochrome 10 bits Fast QP 38	89	85f8883e44a20c42
+white 1x2 Chroma420 8 bits Medium QP 51	90	bbe4d3be2196cf76
+white 1x2 Chroma422 8 bits Slow lossless	116	67faaf0bf17ca9da
+white 2x1 Monochrome 10 bits Fastest QP 38	88	efbdc8b1b53bc2df
+white 2x1 Chroma420 8 bits Fast QP 51	89	beb880df6314c2e9
+white 2x1 Chroma422 8 bits Medium lossless	116	63121e6e42e8a65c
+white 2x1 Chroma444 10 bits Slow QP 0	92	3fb538cd289e825f
+white 3x3 Chroma420 8 bits Fastest QP 51	87	7edbb048d19e21c2
+white 3x3 Chroma422 8 bits Fast lossless	116	72a3925eaee605a9
+white 3x3 Chroma444 10 bits Medium QP 0	92	814df2196aa58961
+white 3x3 Monochrome 8 bits Slow QP 14	89	e10a07911c0ab90d
+white 1x200 Chroma422 8 bits Fastest QP 0	140	b2ef9d5a6f5dd0e9
+white 1x200 Chroma444 10 bits Fast QP 14	101	a50fed796e746ee9
+white 1x200 Monochrome 8 bits Medium QP 26	94	e244c0e9ac472660
+white 1x200 Chroma420 8 bits Slow QP 38	108	6da6a5f4ed473650
+white 200x1 Chroma444 10 bits Fastest QP 14	99	deba955f8b19ad7a
+white 200x1 Monochrome 8 bits Fast QP 26	93	506b717b0a1bbcee
+white 200x1 Chroma420 8 bits Medium QP 38	94	d0fdd69536865b9a
+white 200x1 Chroma422 10 bits Slow QP 51	96	410bd689bdb55bf6
+white 7x9 Monochrome 8 bits Fastest QP 26	87	af277ade0b1bd96a
+white 7x9 Chroma420 8 bits Fast QP 38	90	335fc611ba28321a
+white 7x9 Chroma422 10 bits Medium QP 51	88	08f1ee0e908f3076
+white 7x9 Chroma444 8 bits Slow lossless	126	9b219828a3f3f7b6
+white 8x8 Chroma420 8 bits Fastest QP 38	88	65ae4df17bb8e9d4
+white 8x8 Chroma422 10 bits Fast QP 51	86	3e0b765519eb1307
+white 8x8 Chroma444 8 bits Medium lossless	126	65470e060c5a15af
+white 8x8 Monochrome 8 bits Slow QP 0	87	1dd6f323fe06effa
+white 9x7 Chroma422 10 bits Fastest lossless	126	a1e4a14fc0056e76
+white 9x7 Chroma444 8 bits Fast QP 0	93	f74ba79833ec13c7
+white 9x7 Monochrome 8 bits Medium QP 14	89	b4b22284da432729
+white 9x7 Chroma420 10 bits Slow QP 26	89	99370a1466c9fdd8
+white 15x16 Chroma444 8 bits Fastest QP 0	92	3e8cfe074e43e7aa
+white 15x16 Monochrome 8 bits Fast QP 14	89	c59668882255c0eb
+white 15x16 Chroma420 10 bits Medium QP 26	89	7593b54549c0e214
+white 15x16 Chroma422 8 bits Slow QP 38	88	3270628dfba43bb4
+white 17x16 Monochrome 8 bits Fastest QP 14	88	6dad68c13d72bd19
+white 17x16 Chroma420 10 bits Fast QP 26	89	af2edeeefbea849e
+white 17x16 Chroma422 8 bits Medium QP 38	90	17abe13ef713e27e
+white 17x16 Chroma444 8 bits Slow QP 51	90	b1ea38dba2fbfccf
+white 31x33 Chroma420 10 bits Fastest QP 26	92	aaa6ffede0e9d923
+white 31x33 Chroma422 8 bits Fast QP 38	95	a64be304574e911e
+white 31x33 Chroma444 8 bits Medium QP 51	91	abea32b44efefb88
+white 31x33 Monochrome 10 bits Slow lossless	130	ec9648a0d1bba757
+white 32x32 Chroma422 8 bits Fastest QP 51	87	9962f881a62d7212
+white 32x32 Chroma444 8 bits Fast lossless	123	1091787b31e8e3f5
+white 32x32 Monochrome 10 bits Medium QP 0	89	8ed9d700eedcedac
+white 32x32 Chroma420 8 bits Slow QP 14	93	920b592c55f27399
+white 33x31 Chroma444 8 bits Fastest lossless	128	ce2bc2364b48987d
+white 33x31 Monochrome 10 bits Fast QP 0	92	065f4f77a799255b
+white 33x31 Chroma420 8 bits Medium QP 14	92	bc23b6ec2a4709eb
+white 33x31 Chroma422 8 bits Slow QP 26	95	0640c22de724371f
+white 63x65 Monochrome 10 bits Fastest QP 0	100	b75a40d2110fd470
+white 63x65 Chroma420 8 bits Fast QP 14	98	63596799842a2c81
+white 63x65 Chroma422 8 bits Medium QP 26	104	29aaf3a4cf01f43d
+white 63x65 Chroma444 10 bits Slow QP 38	102	f430e5254d74fa2d
+white 64x64 Chroma420 8 bits Fastest QP 14	95	a6eb722137d18ce8
+white 64x64 Chroma422 8 bits Fast QP 26	96	20fe8518079dbb16
+white 64x64 Chroma444 10 bits Medium QP 38	94	6868221ff139f6d1
+white 64x64 Monochrome 8 bits Slow QP 51	89	9b243d5342b39a7d
+white 65x63 Chroma422 8 bits Fastest QP 38	98	2848d3809f5f3402
+white 65x63 Chroma444 10 bits Fast QP 51	93	ef675379c4449504
+white 65x63 Monochrome 8 bits Medium lossless	126	d7649f0970c3c2a5
+white 65x63 Chroma420 8 bits Slow QP 0	110	f5085bd897133ddd
+white 127x5 Chroma444 10 bits Fastest QP 51	90	8310fb12fbf0bd58
+white 127x5 Monochrome 8 bits Fast lossless	120	84053b876693644a
+white 127x5 Chroma420 8 bits Medium QP 0	98	b9f55f3db473bb6c
+white 127x5 Chroma422 10 bits Slow QP 14	105	1d3afc5960796f60
+white 5x129 Monochrome 8 bits Fastest lossless	136	1f6d193f9cd3f8a9
+white 5x129 Chroma420 8 bits Fast QP 0	100	ee13b3e71c3dc896
+white 5x129 Chroma422 10 bits Medium QP 14	117	a2b56d3af497189f
+white 5x129 Chroma444 8 bits Slow QP 26	108	aeb17f7ebc73dc04
+white 100x76 Chroma420 8 bits Fastest QP 0	112	514446c3b5b723f1
+white 100x76 Chroma422 10 bits Fast QP 14	115	3062f69b53ffde39
+white 100x76 Chroma444 8 bits Medium QP 26	108	46acde059b8b751d
+white 100x76 Monochrome 8 bits Slow QP 38	102	6d2ffaaa08091d52
+white 255x257 Chroma422 10 bits Fastest QP 26	138	a507b79ed7080b39
+white 255x257 Chroma444 8 bits Fast QP 38	118	9ee1fcbbaa7bcffc
+white 255x257 Monochrome 8 bits Medium QP 51	114	545011204044d9d0
+white 255x257 Chroma420 10 bits Slow lossless	196	889cc10fc3e04efd
+white 1025x3 Chroma444 8 bits Fastest QP 38	102	bddaf09e24db96d2
+white 1025x3 Monochrome 8 bits Fast QP 51	104	b13729f3ea2c97d4
+white 1025x3 Chroma420 10 bits Medium lossless	220	eab6790b769d557c
+white 1025x3 Chroma422 8 bits Slow QP 0	183	201c31f08bc9d196
+white 3x1025 Monochrome 8 bits Fastest QP 51	163	01c4c9d25317fcdb
+white 3x1025 Chroma420 10 bits Fast lossless	379	380a724c5b904206
+white 3x1025 Chroma422 8 bits Medium QP 0	344	ed29ee381dcdd5c3
+white 3x1025 Chroma444 8 bits Slow QP 14	277	a583b25f297a6bef
+white 511x65 Chroma420 10 bits Fastest lossless	180	448e114f209d4100
+white 511x65 Chroma422 8 bits Fast QP 0	143	d63f9a1f666fce71
+white 511x65 Chroma444 8 bits Medium QP 14	136	58cc3d7c39bd3a94
+white 511x65 Monochrome 10 bits Slow QP 26	122	2e2d0316564c611b
+white 320x240 Chroma422 8 bits Fastest QP 14	141	acc6af6389c8561d
+white 320x240 Chroma444 8 bits Fast QP 26	122	d2ea71e10d43aaac
+white 320x240 Monochrome 10 bits Medium QP 38	116	6b47ad7865a90741
+white 320x240 Chroma420 8 bits Slow QP 51	117	ca68dbafdd50893d
+white 640x416 Chroma444 8 bits Fastest QP 26	216	f3dfa8e2864616e3
+white 640x416 Monochrome 10 bits Fast QP 38	152	825f44005afd6c1b
+white 640x416 Chroma420 8 bits Medium QP 51	159	f20a8a50d210ee28
+white 640x416 Chroma422 8 bits Slow lossless	223	67ac31dd1faeac80
+white 70x53 Chroma420 8 bits Fastest QP 0	103	b5c62af5f25b72e5
+white 70x53 Chroma420 8 bits Fast QP 0	100	3f24881d56a8d920
+white 70x53 Chroma420 8 bits Medium QP 0	100	3aabf85762dc98ba
+white 70x53 Chroma420 8 bits Slow QP 0	117	ad0c7b5652ebe33e
+white 70x53 Chroma420 8 bits Fastest QP 14	100	22bbf75417e46ccb
+white 70x53 Chroma420 8 bits Fast QP 14	98	5396cb20aa4b4d13
+white 70x53 Chroma420 8 bits Medium QP 14	97	fecfa17b7c0a3e4f
+white 70x53 Chroma420 8 bits Slow QP 14	109	8eccf869efe50210
+white 70x53 Chroma420 8 bits Fastest QP 26	96	b40c59d2d1717635
+white 70x53 Chroma420 8 bits Fast QP 26	94	34c4b1795e0d850a
+white 70x53 Chroma420 8 bits Medium QP 26	94	e43dbf22e14e8241
+white 70x53 Chroma420 8 bits Slow QP 26	103	dd5bdb1ab8da33ce
+white 70x53 Chroma420 8 bits Fastest QP 38	94	166211113b221a43
+white 70x53 Chroma420 8 bits Fast QP 38	93	007a21508beebb22
+white 70x53 Chroma420 8 bits Medium QP 38	93	31d73dff91ce6fc2
+white 70x53 Chroma420 8 bits Slow QP 38	100	7812fa0afbf2bbd5
+white 70x53 Chroma420 8 bits Fastest QP 51	93	fdc3045ad37f797b
+white 70x53 Chroma420 8 bits Fast QP 51	92	a1b861bd7b822967
+white 70x53 Chroma420 8 bits Medium QP 51	92	9c5f9df077f65eaa
+white 70x53 Chroma420 8 bits Slow QP 51	97	6e939ad2393989ee
+white 70x53 Chroma420 8 bits Fastest lossless	144	c41ee79768d995cb
+white 70x53 Chroma420 8 bits Fast lossless	144	c41ee79768d995cb
+white 70x53 Chroma420 8 bits Medium lossless	144	066f4e8bc35f5d2a
+white 70x53 Chroma420 8 bits Slow lossless	144	066f4e8bc35f5d2a
+white 70x53 Chroma420 10 bits Fastest QP 0	104	fcc0ae91eac6bfa1
+white 70x53 Chroma420 10 bits Fast QP 0	101	f460b8443a8d12c8
+white 70x53 Chroma420 10 bits Medium QP 0	101	f4554a7d80381a33
+white 70x53 Chroma420 10 bits Slow QP 0	117	eba4efbef9dc2c1f
+white 70x53 Chroma420 10 bits Fastest QP 14	101	6ca680754c579a85
+white 70x53 Chroma420 10 bits Fast QP 14	99	27013c5fb1580808
+white 70x53 Chroma420 10 bits Medium QP 14	98	61597495798077cf
+white 70x53 Chroma420 10 bits Slow QP 14	109	291bf2b8f47ff664
+white 70x53 Chroma420 10 bits Fastest QP 26	97	592748fe8db74fb7
+white 70x53 Chroma420 10 bits Fast QP 26	95	c72ccf3204b0f415
+white 70x53 Chroma420 10 bits Medium QP 26	95	c09b773ef2a5d958
+white 70x53 Chroma420 10 bits Slow QP 26	104	583e05fcebeaa0a2
+white 70x53 Chroma420 10 bits Fastest QP 38	95	46dbb1884e9a63a9
+white 70x53 Chroma420 10 bits Fast QP 38	94	82199a0dbd072bca
+white 70x53 Chroma420 10 bits Medium QP 38	94	d741fde7713ca378
+white 70x53 Chroma420 10 bits Slow QP 38	100	54ddbdb8e74061d2
+white 70x53 Chroma420 10 bits Fastest QP 51	94	af3ce375d480de09
+white 70x53 Chroma420 10 bits Fast QP 51	93	846ccd72d0af3abf
+white 70x53 Chroma420 10 bits Medium QP 51	93	e451329c4912f309
+white 70x53 Chroma420 10 bits Slow QP 51	97	d30ad2830ab0a9af
+white 70x53 Chroma420 10 bits Fastest lossless	152	e45395c7be247c5e
+white 70x53 Chroma420 10 bits Fast lossless	152	e45395c7be247c5e
+white 70x53 Chroma420 10 bits Medium lossless	152	632bc894920c87a9
+white 70x53 Chroma420 10 bits Slow lossless	152	632bc894920c87a9
+white 70x53 Chroma422 8 bits Fastest QP 0	117	b09b79fbfa361b89
+white 70x53 Chroma422 8 bits Fast QP 0	117	b09b79fbfa361b89
+white 70x53 Chroma422 8 bits Medium QP 0	118	625d051ec3bb63ad
+white 70x53 Chroma422 8 bits Slow QP 0	118	625d051ec3bb63ad
+white 70x53 Chroma422 8 bits Fastest QP 14	111	fc21fcb00d5973c7
+white 70x53 Chroma422 8 bits Fast QP 14	111	fc21fcb00d5973c7
+white 70x53 Chroma422 8 bits Medium QP 14	110	5b35176aff5822a2
+white 70x53 Chroma422 8 bits Slow QP 14	110	5b35176aff5822a2
+white 70x53 Chroma422 8 bits Fastest QP 26	105	498f32daa26cc5e2
+white 70x53 Chroma422 8 bits Fast QP 26	105	498f32daa26cc5e2
+white 70x53 Chroma422 8 bits Medium QP 26	103	caa55772dd380f9e
+white 70x53 Chroma422 8 bits Slow QP 26	103	caa55772dd380f9e
+white 70x53 Chroma422 8 bits Fastest QP 38	101	99336690f910378d
+white 70x53 Chroma422 8 bits Fast QP 38	101	99336690f910378d
+white 70x53 Chroma422 8 bits Medium QP 38	100	7ade62bdc5d279c2
+white 70x53 Chroma422 8 bits Slow QP 38	100	7ade62bdc5d279c2
+white 70x53 Chroma422 8 bits Fastest QP 51	97	f506d0b2060f8d65
+white 70x53 Chroma422 8 bits Fast QP 51	97	f506d0b2060f8d65
+white 70x53 Chroma422 8 bits Medium QP 51	97	f506d0b2060f8d65
+white 70x53 Chroma422 8 bits Slow QP 51	97	f506d0b2060f8d65
+white 70x53 Chroma422 8 bits Fastest lossless	143	ffaecbd3ca1a97e0
+white 70x53 Chroma422 8 bits Fast lossless	143	ffaecbd3ca1a97e0
+white 70x53 Chroma422 8 bits Medium lossless	144	94ef2c29185af422
+white 70x53 Chroma422 8 bits Slow lossless	144	94ef2c29185af422
+white 70x53 Chroma422 10 bits Fastest QP 0	117	6fba78ce71775d00
+white 70x53 Chroma422 10 bits Fast QP 0	117	6fba78ce71775d00
+white 70x53 Chroma422 10 bits Medium QP 0	118	6c16ec53f3484d3a
+white 70x53 Chroma422 10 bits Slow QP 0	118	6c16ec53f3484d3a
+white 70x53 Chroma422 10 bits Fastest QP 14	111	12eb6e20cb062242
+white 70x53 Chroma422 10 bits Fast QP 14	111	12eb6e20cb062242
+white 70x53 Chroma422 10 bits Medium QP 14	110	6ebfa9ac2f2fed77
+white 70x53 Chroma422 10 bits Slow QP 14	110	6ebfa9ac2f2fed77
+white 70x53 Chroma422 10 bits Fastest QP 26	106	2a80b6b9d6607451
+white 70x53 Chroma422 10 bits Fast QP 26	106	2a80b6b9d6607451
+white 70x53 Chroma422 10 bits Medium QP 26	104	b92645a8849a96f6
+white 70x53 Chroma422 10 bits Slow QP 26	104	b92645a8849a96f6
+white 70x53 Chroma422 10 bits Fastest QP 38	101	3fdadfa90960db57
+white 70x53 Chroma422 10 bits Fast QP 38	101	3fdadfa90960db57
+white 70x53 Chroma422 10 bits Medium QP 38	100	6a29d44b24da3b70
+white 70x53 Chroma422 10 bits Slow QP 38	100	6a29d44b24da3b70
+white 70x53 Chroma422 10 bits Fastest QP 51	97	36ad452f406c760f
+white 70x53 Chroma422 10 bits Fast QP 51	97	36ad452f406c760f
+white 70x53 Chroma422 10 bits Medium QP 51	97	36ad452f406c760f
+white 70x53 Chroma422 10 bits Slow QP 51	97	36ad452f406c760f
+white 70x53 Chroma422 10 bits Fastest lossless	151	859309f6fd3c29f5
+white 70x53 Chroma422 10 bits Fast lossless	151	859309f6fd3c29f5
+white 70x53 Chroma422 10 bits Medium lossless	152	05cc24ee2382e29e
+white 70x53 Chroma422 10 bits Slow lossless	152	05cc24ee2382e29e
+white 70x53 Chroma444 8 bits Fastest QP 0	104	b16ec429adbe9d67
+white 70x53 Chroma444 8 bits Fast QP 0	101	a12b42b4402c8138
+white 70x53 Chroma444 8 bits Medium QP 0	117	bf9575cfaad59dc3
+white 70x53 Chroma444 8 bits Slow QP 0	117	bf9575cfaad59dc3
+white 70x53 Chroma444 8 bits Fastest QP 14	101	4fa91f6c81f75d15
+white 70x53 Chroma444 8 bits Fast QP 14	99	173076786f85a67b
+white 70x53 Chroma444 8 bits Medium QP 14	109	8b25113c656428ff
+white 70x53 Chroma444 8 bits Slow QP 14	109	8b25113c656428ff
+white 70x53 Chroma444 8 bits Fastest QP 26	97	15b420da853081f3
+white 70x53 Chroma444 8 bits Fast QP 26	95	47c54df35eeb6722
+white 70x53 Chroma444 8 bits Medium QP 26	103	d9d4fbd0f41c63af
+white 70x53 Chroma444 8 bits Slow QP 26	103	d9d4fbd0f41c63af
+white 70x53 Chroma444 8 bits Fastest QP 38	95	59661f0983dd4c1d
+white 70x53 Chroma444 8 bits Fast QP 38	94	95f4a0e67026d1ca
+white 70x53 Chroma444 8 bits Medium QP 38	100	ee8eb2dae076aff4
+white 70x53 Chroma444 8 bits Slow QP 38	100	ee8eb2dae076aff4
+white 70x53 Chroma444 8 bits Fastest QP 51	94	90208894061ca165
+white 70x53 Chroma444 8 bits Fast QP 51	93	47f564b5d081fcbf
+white 70x53 Chroma444 8 bits Medium QP 51	97	375c11f463b32c57
+white 70x53 Chroma444 8 bits Slow QP 51	97	375c11f463b32c57
+white 70x53 Chroma444 8 bits Fastest lossless	136	09f873ef7c302df4
+white 70x53 Chroma444 8 bits Fast lossless	136	09f873ef7c302df4
+white 70x53 Chroma444 8 bits Medium lossless	136	09f873ef7c302df4
+white 70x53 Chroma444 8 bits Slow lossless	134	b6b405b41029a1c2
+white 70x53 Chroma444 10 bits Fastest QP 0	105	4af579ccc2206da4
+white 70x53 Chroma444 10 bits Fast QP 0	102	6a10acb15d6e23db
+white 70x53 Chroma444 10 bits Medium QP 0	118	10a425323ecfa231
+white 70x53 Chroma444 10 bits Slow QP 0	118	10a425323ecfa231
+white 70x53 Chroma444 10 bits Fastest QP 14	102	edb5311700fd8fa6
+white 70x53 Chroma444 10 bits Fast QP 14	100	ebae6be7f005ecab
+white 70x53 Chroma444 10 bits Medium QP 14	110	abf502bd367503a4
+white 70x53 Chroma444 10 bits Slow QP 14	110	abf502bd367503a4
+white 70x53 Chroma444 10 bits Fastest QP 26	98	f4d971d5d2a1b318
+white 70x53 Chroma444 10 bits Fast QP 26	96	a4f0debe300c6e02
+white 70x53 Chroma444 10 bits Medium QP 26	105	30cadd71271826a0
+white 70x53 Chroma444 10 bits Slow QP 26	105	30cadd71271826a0
+white 70x53 Chroma444 10 bits Fastest QP 38	96	debf631c62c5e70a
+white 70x53 Chroma444 10 bits Fast QP 38	95	fef4fbba7bcb0437
+white 70x53 Chroma444 10 bits Medium QP 38	101	2d0b0960a897fcd2
+white 70x53 Chroma444 10 bits Slow QP 38	101	2d0b0960a897fcd2
+white 70x53 Chroma444 10 bits Fastest QP 51	95	5357bcb49ad4aae4
+white 70x53 Chroma444 10 bits Fast QP 51	94	5db259489f014228
+white 70x53 Chroma444 10 bits Medium QP 51	98	22dc4271d1822ac9
+white 70x53 Chroma444 10 bits Slow QP 51	98	22dc4271d1822ac9
+white 70x53 Chroma444 10 bits Fastest lossless	143	20bef444a8de9007
+white 70x53 Chroma444 10 bits Fast lossless	143	20bef444a8de9007
+white 70x53 Chroma444 10 bits Medium lossless	143	20bef444a8de9007
+white 70x53 Chroma444 10 bits Slow lossless	141	6b97499ac85656a3
+white 70x53 Monochrome 8 bits Fastest QP 0	98	44d10dffc1fad59b
+white 70x53 Monochrome 8 bits Fast QP 0	96	e5c3ba4397455bba
+white 70x53 Monochrome 8 bits Medium QP 0	97	9efe79e95f3547fd
+white 70x53 Monochrome 8 bits Slow QP 0	105	948f8feb90913b38
+white 70x53 Monochrome 8 bits Fastest QP 14	95	f632fae790aca7d7
+white 70x53 Monochrome 8 bits Fast QP 14	93	aea5c0e000fd167c
+white 70x53 Monochrome 8 bits Medium QP 14	95	a7e6e73bf265f76b
+white 70x53 Monochrome 8 bits Slow QP 14	103	d7cac112217e478a
+white 70x53 Monochrome 8 bits Fastest QP 26	93	32ade50746a801ec
+white 70x53 Monochrome 8 bits Fast QP 26	92	5556be5c2f2c92b0
+white 70x53 Monochrome 8 bits Medium QP 26	93	fca0069ff0927a0c
+white 70x53 Monochrome 8 bits Slow QP 26	100	7e7c546ad30878e3
+white 70x53 Monochrome 8 bits Fastest QP 38	93	42978ac0561425a9
+white 70x53 Monochrome 8 bits Fast QP 38	92	4772b9735ee99fd0
+white 70x53 Monochrome 8 bits Medium QP 38	93	457c187bb9577b5e
+white 70x53 Monochrome 8 bits Slow QP 38	99	c118539e63bc7be6
+white 70x53 Monochrome 8 bits Fastest QP 51	93	0b56c0028773f72e
+white 70x53 Monochrome 8 bits Fast QP 51	92	8196553e9479a7c9
+white 70x53 Monochrome 8 bits Medium QP 51	93	4a40d969117c4226
+white 70x53 Monochrome 8 bits Slow QP 51	96	e2ee16a1d9200cac
+white 70x53 Monochrome 8 bits Fastest lossless	127	9c9be6a0e93d3265
+white 70x53 Monochrome 8 bits Fast lossless	127	9c9be6a0e93d3265
+white 70x53 Monochrome 8 bits Medium lossless	127	9c9be6a0e93d3265
+white 70x53 Monochrome 8 bits Slow lossless	125	b62222bc478b7e1f
+white 70x53 Monochrome 10 bits Fastest QP 0	99	d17a3cf71b2ecc93
+white 70x53 Monochrome 10 bits Fast QP 0	97	31bfffa577923765
+white 70x53 Monochrome 10 bits Medium QP 0	97	83e77493e28bdf23
+white 70x53 Monochrome 10 bits Slow QP 0	105	2d77e08572d152d1
+white 70x53 Monochrome 10 bits Fastest QP 14	96	552968084559ef99
+white 70x53 Monochrome 10 bits Fast QP 14	94	91a135c07e49eb9a
+white 70x53 Monochrome 10 bits Medium QP 14	95	4ac861255b4119f5
+white 70x53 Monochrome 10 bits Slow QP 14	103	fcb6c2061cb5176b
+white 70x53 Monochrome 10 bits Fastest QP 26	94	d4e62dd027174ab4
+white 70x53 Monochrome 10 bits Fast QP 26	93	9d5fdd464813004e
+white 70x53 Monochrome 10 bits Medium QP 26	93	0e7f42ac8371d68d
+white 70x53 Monochrome 10 bits Slow QP 26	101	3d94871590eae244
+white 70x53 Monochrome 10 bits Fastest QP 38	94	c371d06862778db4
+white 70x53 Monochrome 10 bits Fast QP 38	93	b4ee30b17447f5ab
+white 70x53 Monochrome 10 bits Medium QP 38	93	569a1f9fb4276eff
+white 70x53 Monochrome 10 bits Slow QP 38	99	caf08bc97331e623
+white 70x53 Monochrome 10 bits Fastest QP 51	94	951490d85dad9e6b
+white 70x53 Monochrome 10 bits Fast QP 51	93	8e5fbdf6a7e96cb2
+white 70x53 Monochrome 10 bits Medium QP 51	93	8b5ad73a07980785
+white 70x53 Monochrome 10 bits Slow QP 51	96	90cb732bdea1920f
+white 70x53 Monochrome 10 bits Fastest lossless	133	2bae37dcf76c8a45
+white 70x53 Monochrome 10 bits Fast lossless	133	2bae37dcf76c8a45
+white 70x53 Monochrome 10 bits Medium lossless	133	2bae37dcf76c8a45
+white 70x53 Monochrome 10 bits Slow lossless	132	8555358e0f5b6ac0
+gradient 1x1 Chroma444 8 bits Fastest QP 26	95	4732e30e7943a986
+gradient 1x1 Monochrome 10 bits Fast QP 38	89	43e2a2a0b7f1ca49
+gradient 1x1 Chroma420 8 bits Medium QP 51	94	57efe3d11fd42ac9
+gradient 1x1 Chroma422 8 bits Slow lossless	169	64f5bde8d1a92d8a
+gradient 1x2 Monochrome 10 bits Fastest QP 38	88	8e2f6c9be657a0af
+gradient 1x2 Chroma420 8 bits Fast QP 51	93	ba2004d1038fc462
+gradient 1x2 Chroma422 8 bits Medium lossless	169	47943afa0ee6c3bc
+gradient 1x2 Chroma444 10 bits Slow QP 0	147	acb00bde02942119
+gradient 2x1 Chroma420 8 bits Fastest QP 51	91	d529b8bd0726d697
+gradient 2x1 Chroma422 8 bits Fast lossless	169	3d0feead4d1aba0e
+gradient 2x1 Chroma444 10 bits Medium QP 0	213	a72f8cf9e5edaace
+gradient 2x1 Monochrome 8 bits Slow QP 14	89	3e7b26b1e8dca169
+gradient 3x3 Chroma422 8 bits Fastest lossless	170	f26aa07afbad8f8b
+gradient 3x3 Chroma444 10 bits Fast QP 0	143	21879730ee53ff76
+gradient 3x3 Monochrome 8 bits Medium QP 14	89	1fcd50f51174f059
+gradient 3x3 Chroma420 8 bits Slow QP 26	92	3252fa472335aee1
+gradient 1x200 Chroma444 10 bits Fastest QP 14	285	b76adf69a325fb32
+gradient 1x200 Monochrome 8 bits Fast QP 26	119	ee7c36e0ee2f5b7a
+gradient 1x200 Chroma420 8 bits Medium QP 38	122	89e548f2811df8de
+gradient 1x200 Chroma422 10 bits Slow QP 51	111	d883654f460c4cbe
+gradient 200x1 Monochrome 8 bits Fastest QP 26	114	2e90e8c5c6fdec08
+gradient 200x1 Chroma420 8 bits Fast QP 38	125	b25a0de058c919e9
+gradient 200x1 Chroma422 10 bits Medium QP 51	100	cda565a44408afe0
+gradient 200x1 Chroma444 8 bits Slow lossless	852	1d09f567f8a0bebb
+gradient 7x9 Chroma420 8 bits Fastest QP 38	93	66f865cf9c0b0932
+gradient 7x9 Chroma422 10 bits Fast QP 51	89	60d82d18f32ee6b4
+gradient 7x9 Chroma444 8 bits Medium lossless	200	46dc56bb06bbedb3
+gradient 7x9 Monochrome 8 bits Slow QP 0	109	b96d68b4f34e87b3
+gradient 8x8 Chroma422 10 bits Fastest QP 51	87	679ee786f75383a9
+gradient 8x8 Chroma444 8 bits Fast lossless	175	f69ddd68bd274166
+gradient 8x8 Monochrome 8 bits Medium QP 0	111	d44a673b31b3579f
+gradient 8x8 Chroma420 10 bits Slow QP 14	96	20ac08820abe442d
+gradient 9x7 Chroma444 8 bits Fastest QP 0	189	80abdb5cda1c3c56
+gradient 9x7 Monochrome 8 bits Fast QP 14	95	da6a73776d1ff267
+gradient 9x7 Chroma420 10 bits Medium QP 26	97	1364ba1d6b38ecf0
+gradient 9x7 Chroma422 8 bits Slow QP 38	92	70defbf85828ba56
+gradient 15x16 Monochrome 8 bits Fastest QP 14	100	5ce56fb1b99a4544
+gradient 15x16 Chroma420 10 bits Fast QP 26	100	a4a3d592555b9a42
+gradient 15x16 Chroma422 8 bits Medium QP 38	92	3dbecd1dd8522062
+gradient 15x16 Chroma444 8 bits Slow QP 51	91	5b17996e3305dcfd
+gradient 17x16 Chroma420 10 bits Fastest QP 26	99	0cbb2c9a2a0ef59e
+gradient 17x16 Chroma422 8 bits Fast QP 38	95	51ff2fdc545ada2d
+gradient 17x16 Chroma444 8 bits Medium QP 51	93	49327ee764e7f259
+gradient 17x16 Monochrome 10 bits Slow lossless	236	a9ef57f7bbad77e0
+gradient 31x33 Chroma422 8 bits Fastest QP 38	108	d20c668c8c18c086
+gradient 31x33 Chroma444 8 bits Fast QP 51	97	42117dea68b0482e
+gradient 31x33 Monochrome 10 bits Medium lossless	506	309ff891ee2cdcb3
+gradient 31x33 Chroma420 8 bits Slow QP 0	410	d981b29e3cb40a17
+gradient 32x32 Chroma444 8 bits Fastest lossless	730	48bddd4c0a42b4ed
+gradient 32x32 Monochrome 10 bits Fast QP 0	120	e5c573fd37954f5b
+gradient 32x32 Chroma420 8 bits Medium QP 14	112	2bf0f62f5ed15802
+gradient 32x32 Chroma422 8 bits Slow QP 26	110	751715e9f78dc7ab
+gradient 33x31 Monochrome 10 bits Fastest QP 0	137	2408fedd9915a238
+gradient 33x31 Chroma420 8 bits Fast QP 14	128	92f70904a6901b0b
+gradient 33x31 Chroma422 8 bits Medium QP 26	121	c8a101457dc3dc44
+gradient 33x31 Chroma444 10 bits Slow QP 38	110	50a5eee58dd0ff06
+gradient 63x65 Chroma420 8 bits Fastest QP 14	288	79827aaecfa784a7
+gradient 63x65 Chroma422 8 bits Fast QP 26	171	e3c047a2d5c21916
+gradient 63x65 Chroma444 10 bits Medium QP 38	134	cec607eed8b1894f
+gradient 63x65 Monochrome 8 bits Slow QP 51	98	aed3c8ccebb2c1e8
+gradient 64x64 Chroma422 8 bits Fastest QP 26	152	22ea5d2c4294d19c
+gradient 64x64 Chroma444 10 bits Fast QP 38	121	3843c2f12c0d683b
+gradient 64x64 Monochrome 8 bits Medium QP 51	91	b9af305395795ab3
+gradient 64x64 Chroma420 8 bits Slow lossless	1205	d9c5ce113a37be58
+gradient 65x63 Chroma444 10 bits Fastest QP 51	111	7e8cfb48f5d98699
+gradient 65x63 Monochrome 8 bits Fast lossless	885	74a776920aa37da2
+gradient 65x63 Chroma420 8 bits Medium QP 0	712	82a11c136a5b1109
+gradient 65x63 Chroma422 10 bits Slow QP 14	256	2bfd53f464564920
+gradient 127x5 Monochrome 8 bits Fastest lossless	403	211b4c473609bdd0
+gradient 127x5 Chroma420 8 bits Fast QP 0	449	9315cf8406564bf3
+gradient 127x5 Chroma422 10 bits Medium QP 14	180	7f9b3daae86960f0
+gradient 127x5 Chroma444 8 bits Slow QP 26	138	c31fac4aac4556ed
+gradient 5x129 Chroma420 8 bits Fastest QP 0	551	893fa98a64a484b4
+gradient 5x129 Chroma422 10 bits Fast QP 14	202	ef86be9f5c9acfb1
+gradient 5x129 Chroma444 8 bits Medium QP 26	152	fbe39ac487c5e539
+gradient 5x129 Monochrome 8 bits Slow QP 38	104	e121e98d274c6862
+gradient 100x76 Chroma422 10 bits Fastest QP 14	389	b642610a7e2f7133
+gradient 100x76 Chroma444 8 bits Fast QP 26	236	1441cf2a61238106
+gradient 100x76 Monochrome 8 bits Medium QP 38	114	0698b16329e0d1d9
+gradient 100x76 Chroma420 10 bits Slow QP 51	115	c9a1653aa874852b
+gradient 255x257 Chroma444 8 bits Fastest QP 38	2220	ee71fd6102a98b12
+gradient 255x257 Monochrome 8 bits Fast QP 51	183	d410d3feee9c8da1
+gradient 255x257 Chroma420 10 bits Medium lossless	35108	37194674f710cc0b
+gradient 255x257 Chroma422 8 bits Slow QP 0	18362	03b77e9e208cd19c
+gradient 1025x3 Monochrome 8 bits Fastest QP 51	130	50f36020c6c7b4c7
+gradient 1025x3 Chroma420 10 bits Fast lossless	4861	6d0545ea40be848b
+gradient 1025x3 Chroma422 8 bits Medium QP 0	2982	bb10e22850879d7d
+gradient 1025x3 Chroma444 8 bits Slow QP 14	1005	596aefcecc1ff7ab
+gradient 3x1025 Chroma420 10 bits Fastest lossless	6015	c604f62c677b1383
+gradient 3x1025 Chroma422 8 bits Fast QP 0	3747	369b2f7a36f2eb49
+gradient 3x1025 Chroma444 8 bits Medium QP 14	1235	646ee1666c657276
+gradient 3x1025 Monochrome 10 bits Slow QP 26	322	53d6fed91050f3df
+gradient 511x65 Chroma422 8 bits Fastest QP 0	10769	812c629474517949
+gradient 511x65 Chroma444 8 bits Fast QP 14	6861	a6f5abd5c1122eea
+gradient 511x65 Monochrome 10 bits Medium QP 26	426	f80564ffd545905b
+gradient 511x65 Chroma420 8 bits Slow QP 38	398	613649258123d3f9
+gradient 320x240 Chroma444 8 bits Fastest QP 26	8561	dcc691e0c8138254
+gradient 320x240 Monochrome 10 bits Fast QP 38	474	38273db728037ddc
+gradient 320x240 Chroma420 8 bits Medium QP 51	300	fcc3be991dbc57b1
+gradient 320x240 Chroma422 8 bits Slow lossless	22340	e97fc295f6af380d
+gradient 640x416 Monochrome 10 bits Fastest QP 38	1489	f864ca0b7428c38a
+gradient 640x416 Chroma420 8 bits Fast QP 51	1028	ad3488898536b897
+gradient 640x416 Chroma422 8 bits Medium lossless	76143	1918cca6c9df6c3e
+gradient 640x416 Chroma444 10 bits Slow QP 0	74164	d4570f2152235d3f
+gradient 70x53 Chroma420 8 bits Fastest QP 0	895	469cea71a616ad41
+gradient 70x53 Chroma420 8 bits Fast QP 0	770	b45d2de667e02ded
+gradient 70x53 Chroma420 8 bits Medium QP 0	810	d42fdfc3101a398a
+gradient 70x53 Chroma420 8 bits Slow QP 0	1187	b041430384c3de1d
+gradient 70x53 Chroma420 8 bits Fastest QP 14	310	604b68b47b618bd5
+gradient 70x53 Chroma420 8 bits Fast QP 14	246	79ff59a2f7b6dff7
+gradient 70x53 Chroma420 8 bits Medium QP 14	237	ac82375e897c5f5a
+gradient 70x53 Chroma420 8 bits Slow QP 14	235	cb2565a9a024507a
+gradient 70x53 Chroma420 8 bits Fastest QP 26	141	e3e8584012096db7
+gradient 70x53 Chroma420 8 bits Fast QP 26	135	7cd8fcd55eedbb36
+gradient 70x53 Chroma420 8 bits Medium QP 26	133	37d7e8aa31c4e601
+gradient 70x53 Chroma420 8 bits Slow QP 26	154	aae8a2f3c241661f
+gradient 70x53 Chroma420 8 bits Fastest QP 38	119	6448ba3443268203
+gradient 70x53 Chroma420 8 bits Fast QP 38	117	f358c81d2bb69be6
+gradient 70x53 Chroma420 8 bits Medium QP 38	116	3f744af4d442d23d
+gradient 70x53 Chroma420 8 bits Slow QP 38	122	72deeb5d9af1b1df
+gradient 70x53 Chroma420 8 bits Fastest QP 51	104	32a95bc897f32c02
+gradient 70x53 Chroma420 8 bits Fast QP 51	102	989c214f881507e2
+gradient 70x53 Chroma420 8 bits Medium QP 51	102	75297d4cde9322fb
+gradient 70x53 Chroma420 8 bits Slow QP 51	104	727c2c9d6915a339
+gradient 70x53 Chroma420 8 bits Fastest lossless	1271	8f878967b3fe6c8d
+gradient 70x53 Chroma420 8 bits Fast lossless	1271	8f878967b3fe6c8d
+gradient 70x53 Chroma420 8 bits Medium lossless	1213	9f6db70c6d9a319c
+gradient 70x53 Chroma420 8 bits Slow lossless	1208	68426a43aa41b94f
+gradient 70x53 Chroma420 10 bits Fastest QP 0	536	869609a62aec2159
+gradient 70x53 Chroma420 10 bits Fast QP 0	444	e76b695cf46350e3
+gradient 70x53 Chroma420 10 bits Medium QP 0	432	76723fc7d66dfd33
+gradient 70x53 Chroma420 10 bits Slow QP 0	500	5021ac483b054470
+gradient 70x53 Chroma420 10 bits Fastest QP 14	233	30f5b38b7bddc47f
+gradient 70x53 Chroma420 10 bits Fast QP 14	206	fae4a704909fe8e9
+gradient 70x53 Chroma420 10 bits Medium QP 14	201	ceb482f623135dc9
+gradient 70x53 Chroma420 10 bits Slow QP 14	215	e0f909a7d3991174
+gradient 70x53 Chroma420 10 bits Fastest QP 26	148	d868a471748da802
+gradient 70x53 Chroma420 10 bits Fast QP 26	139	8c73068269e13bc1
+gradient 70x53 Chroma420 10 bits Medium QP 26	136	7cf90061595b4b17
+gradient 70x53 Chroma420 10 bits Slow QP 26	155	fe5227b1d6b01e30
+gradient 70x53 Chroma420 10 bits Fastest QP 38	122	f81c8c4124c96cd9
+gradient 70x53 Chroma420 10 bits Fast QP 38	120	9bff06114d05ca03
+gradient 70x53 Chroma420 10 bits Medium QP 38	116	38aadae29e8392c5
+gradient 70x53 Chroma420 10 bits Slow QP 38	121	806de4de66b8d395
+gradient 70x53 Chroma420 10 bits Fastest QP 51	106	b420b582d04f53d3
+gradient 70x53 Chroma420 10 bits Fast QP 51	103	5eea25b99c376b16
+gradient 70x53 Chroma420 10 bits Medium QP 51	103	91c539dc1ece0b89
+gradient 70x53 Chroma420 10 bits Slow QP 51	106	b26d1a60bef1d07f
+gradient 70x53 Chroma420 10 bits Fastest lossless	2454	06e90c7b90f4c81c
+gradient 70x53 Chroma420 10 bits Fast lossless	2454	06e90c7b90f4c81c
+gradient 70x53 Chroma420 10 bits Medium lossless	2404	abbe3317c508f5ae
+gradient 70x53 Chroma420 10 bits Slow lossless	2399	56513fb385ad37e1
+gradient 70x53 Chroma422 8 bits Fastest QP 0	1474	2dc6e9640a4871f4
+gradient 70x53 Chroma422 8 bits Fast QP 0	1474	2dc6e9640a4871f4
+gradient 70x53 Chroma422 8 bits Medium QP 0	1295	8f7b76f66b8aaa0b
+gradient 70x53 Chroma422 8 bits Slow QP 0	1287	8f84be62409be887
+gradient 70x53 Chroma422 8 bits Fastest QP 14	324	339b6479bcf711fa
+gradient 70x53 Chroma422 8 bits Fast QP 14	324	339b6479bcf711fa
+gradient 70x53 Chroma422 8 bits Medium QP 14	297	9e8daf593b750aa4
+gradient 70x53 Chroma422 8 bits Slow QP 14	292	56e210693a7ba851
+gradient 70x53 Chroma422 8 bits Fastest QP 26	175	9c3c6b3943410ded
+gradient 70x53 Chroma422 8 bits Fast QP 26	175	9c3c6b3943410ded
+gradient 70x53 Chroma422 8 bits Medium QP 26	166	b5f7758acaef3657
+gradient 70x53 Chroma422 8 bits Slow QP 26	168	5d30e7148fb9878f
+gradient 70x53 Chroma422 8 bits Fastest QP 38	133	fa07f1254c0c87b1
+gradient 70x53 Chroma422 8 bits Fast QP 38	133	fa07f1254c0c87b1
+gradient 70x53 Chroma422 8 bits Medium QP 38	127	20decc42b20566cb
+gradient 70x53 Chroma422 8 bits Slow QP 38	130	e387fcad0175a6d3
+gradient 70x53 Chroma422 8 bits Fastest QP 51	105	c09a72a656a573c5
+gradient 70x53 Chroma422 8 bits Fast QP 51	105	c09a72a656a573c5
+gradient 70x53 Chroma422 8 bits Medium QP 51	105	84845d22b3eda2e4
+gradient 70x53 Chroma422 8 bits Slow QP 51	105	84845d22b3eda2e4
+gradient 70x53 Chroma422 8 bits Fastest lossless	1457	d95ab16c8dc42bf7
+gradient 70x53 Chroma422 8 bits Fast lossless	1457	d95ab16c8dc42bf7
+gradient 70x53 Chroma422 8 bits Medium lossless	1465	6390bf8973d8c56e
+gradient 70x53 Chroma422 8 bits Slow lossless	1462	6f4226c8d9c95dde
+gradient 70x53 Chroma422 10 bits Fastest QP 0	745	3306c11296aa2518
+gradient 70x53 Chroma422 10 bits Fast QP 0	745	3306c11296aa2518
+gradient 70x53 Chroma422 10 bits Medium QP 0	680	74260af925918ad8
+gradient 70x53 Chroma422 10 bits Slow QP 0	678	d600e145af9437e0
+gradient 70x53 Chroma422 10 bits Fastest QP 14	282	dc88d1d7c49af9d3
+gradient 70x53 Chroma422 10 bits Fast QP 14	282	dc88d1d7c49af9d3
+gradient 70x53 Chroma422 10 bits Medium QP 14	277	ef33deb28b71b240
+gradient 70x53 Chroma422 10 bits Slow QP 14	266	65575bb65b13b38b
+gradient 70x53 Chroma422 10 bits Fastest QP 26	176	9250e5d91c195ff3
+gradient 70x53 Chroma422 10 bits Fast QP 26	176	9250e5d91c195ff3
+gradient 70x53 Chroma422 10 bits Medium QP 26	176	8102e38a4b6f8b34
+gradient 70x53 Chroma422 10 bits Slow QP 26	182	263efb7d6c708979
+gradient 70x53 Chroma422 10 bits Fastest QP 38	131	24ae96773fe36f55
+gradient 70x53 Chroma422 10 bits Fast QP 38	131	24ae96773fe36f55
+gradient 70x53 Chroma422 10 bits Medium QP 38	126	4d5665bcac2f8290
+gradient 70x53 Chroma422 10 bits Slow QP 38	126	9615b164d2f96311
+gradient 70x53 Chroma422 10 bits Fastest QP 51	106	51739609de0a9784
+gradient 70x53 Chroma422 10 bits Fast QP 51	106	51739609de0a9784
+gradient 70x53 Chroma422 10 bits Medium QP 51	105	e7d25c3eab04b322
+gradient 70x53 Chroma422 10 bits Slow QP 51	105	e7d25c3eab04b322
+gradient 70x53 Chroma422 10 bits Fastest lossless	2897	27b657f21fa42268
+gradient 70x53 Chroma422 10 bits Fast lossless	2897	27b657f21fa42268
+gradient 70x53 Chroma422 10 bits Medium lossless	2849	2eafc25d9d22d23c
+gradient 70x53 Chroma422 10 bits Slow lossless	2850	5a0ec87f697fc2fc
+gradient 70x53 Chroma444 8 bits Fastest QP 0	1402	a453ef7c5139e2d7
+gradient 70x53 Chroma444 8 bits Fast QP 0	1186	7465f00043d6ec8c
+gradient 70x53 Chroma444 8 bits Medium QP 0	1668	cfd5b561c93b71a8
+gradient 70x53 Chroma444 8 bits Slow QP 0	1563	63c6ac6ffd7974ef
+gradient 70x53 Chroma444 8 bits Fastest QP 14	457	4136d88a7d080300
+gradient 70x53 Chroma444 8 bits Fast QP 14	381	da71180460f4266e
+gradient 70x53 Chroma444 8 bits Medium QP 14	348	59566bf57c71bd99
+gradient 70x53 Chroma444 8 bits Slow QP 14	341	f80bff4b68ac95c4
+gradient 70x53 Chroma444 8 bits Fastest QP 26	180	f8622fdd956494bd
+gradient 70x53 Chroma444 8 bits Fast QP 26	170	de91136efd93e8af
+gradient 70x53 Chroma444 8 bits Medium QP 26	189	bceb979dc23fe77c
+gradient 70x53 Chroma444 8 bits Slow QP 26	182	ec44b3fee9f1fce2
+gradient 70x53 Chroma444 8 bits Fastest QP 38	132	b24cfa927f73e904
+gradient 70x53 Chroma444 8 bits Fast QP 38	126	9502f6d64c2f60d4
+gradient 70x53 Chroma444 8 bits Medium QP 38	138	6b58694e30ec97fe
+gradient 70x53 Chroma444 8 bits Slow QP 38	136	a8e1aa551bd2a2c6
+gradient 70x53 Chroma444 8 bits Fastest QP 51	109	775cd7828d75ff20
+gradient 70x53 Chroma444 8 bits Fast QP 51	108	71ae9368237fb336
+gradient 70x53 Chroma444 8 bits Medium QP 51	110	c4322859969fc352
+gradient 70x53 Chroma444 8 bits Slow QP 51	109	4888d73c4b596219
+gradient 70x53 Chroma444 8 bits Fastest lossless	2418	e21ebe4c5443b2f5
+gradient 70x53 Chroma444 8 bits Fast lossless	2379	4e2b46341218278a
+gradient 70x53 Chroma444 8 bits Medium lossless	2446	863d1d5fcb8b00c7
+gradient 70x53 Chroma444 8 bits Slow lossless	2446	863d1d5fcb8b00c7
+gradient 70x53 Chroma444 10 bits Fastest QP 0	826	17b9f2409c7b949e
+gradient 70x53 Chroma444 10 bits Fast QP 0	628	6ee19b7d5ae4e9a7
+gradient 70x53 Chroma444 10 bits Medium QP 0	1027	00a0aec9d58822ba
+gradient 70x53 Chroma444 10 bits Slow QP 0	996	3373c160653249f2
+gradient 70x53 Chroma444 10 bits Fastest QP 14	327	5aa0b382388366af
+gradient 70x53 Chroma444 10 bits Fast QP 14	262	caff4fcfcf1da8eb
+gradient 70x53 Chroma444 10 bits Medium QP 14	303	c0659f992b4b3901
+gradient 70x53 Chroma444 10 bits Slow QP 14	287	aa80a72876bfa5de
+gradient 70x53 Chroma444 10 bits Fastest QP 26	194	36451431be157c68
+gradient 70x53 Chroma444 10 bits Fast QP 26	172	e057a19a1c9ce500
+gradient 70x53 Chroma444 10 bits Medium QP 26	180	980cb62f2292edf6
+gradient 70x53 Chroma444 10 bits Slow QP 26	181	0714944924554517
+gradient 70x53 Chroma444 10 bits Fastest QP 38	134	969a8ccb35353c7a
+gradient 70x53 Chroma444 10 bits Fast QP 38	129	5ddd3b9bb4f1d9ed
+gradient 70x53 Chroma444 10 bits Medium QP 38	135	830d151ab1f3a990
+gradient 70x53 Chroma444 10 bits Slow QP 38	135	69d2a91133f811bf
+gradient 70x53 Chroma444 10 bits Fastest QP 51	112	86b1c39f30f699c1
+gradient 70x53 Chroma444 10 bits Fast QP 51	109	39297031d32b908b
+gradient 70x53 Chroma444 10 bits Medium QP 51	111	f6c44da2e3f1a6d4
+gradient 70x53 Chroma444 10 bits Slow QP 51	110	a3152e77f7ee2c3f
+gradient 70x53 Chroma444 10 bits Fastest lossless	2359	21fa5734e4599acf
+gradient 70x53 Chroma444 10 bits Fast lossless	2393	6c25c989b6242925
+gradient 70x53 Chroma444 10 bits Medium lossless	2359	21fa5734e4599acf
+gradient 70x53 Chroma444 10 bits Slow lossless	2359	21fa5734e4599acf
+gradient 70x53 Monochrome 8 bits Fastest QP 0	570	bf2b627da7b679ad
+gradient 70x53 Monochrome 8 bits Fast QP 0	498	1b81408b13672780
+gradient 70x53 Monochrome 8 bits Medium QP 0	542	a2c626e216b91ca8
+gradient 70x53 Monochrome 8 bits Slow QP 0	755	5be58be911458704
+gradient 70x53 Monochrome 8 bits Fastest QP 14	200	b213254d73a3fe0c
+gradient 70x53 Monochrome 8 bits Fast QP 14	172	78ac6c7604fc513f
+gradient 70x53 Monochrome 8 bits Medium QP 14	166	0a72ce282ed5033c
+gradient 70x53 Monochrome 8 bits Slow QP 14	165	5a77dde2d991222a
+gradient 70x53 Monochrome 8 bits Fastest QP 26	114	277f3ae07da71708
+gradient 70x53 Monochrome 8 bits Fast QP 26	111	7491b33ff2946e57
+gradient 70x53 Monochrome 8 bits Medium QP 26	111	8a9970856368a044
+gradient 70x53 Monochrome 8 bits Slow QP 26	121	7e979616f2ede0e2
+gradient 70x53 Monochrome 8 bits Fastest QP 38	102	bf147ae467da937a
+gradient 70x53 Monochrome 8 bits Fast QP 38	100	edc3f2d3c1df49e6
+gradient 70x53 Monochrome 8 bits Medium QP 38	102	33d529be5af9ee18
+gradient 70x53 Monochrome 8 bits Slow QP 38	107	8cde6b8afe4334e8
+gradient 70x53 Monochrome 8 bits Fastest QP 51	96	95577b7421900a23
+gradient 70x53 Monochrome 8 bits Fast QP 51	94	3521c47cfe77cd48
+gradient 70x53 Monochrome 8 bits Medium QP 51	96	f8d03f73216e35c3
+gradient 70x53 Monochrome 8 bits Slow QP 51	97	8adbda609e3745e4
+gradient 70x53 Monochrome 8 bits Fastest lossless	882	b196c6122abbe4da
+gradient 70x53 Monochrome 8 bits Fast lossless	862	7d625cc1d825d63e
+gradient 70x53 Monochrome 8 bits Medium lossless	799	0733688602212d16
+gradient 70x53 Monochrome 8 bits Slow lossless	742	a9261dd9db62f09f
+gradient 70x53 Monochrome 10 bits Fastest QP 0	336	21b6eb42e52853bd
+gradient 70x53 Monochrome 10 bits Fast QP 0	292	3f4ade1fa4784b4f
+gradient 70x53 Monochrome 10 bits Medium QP 0	285	f1273d90d7ee4cfc
+gradient 70x53 Monochrome 10 bits Slow QP 0	320	58fecdc129dbee9e
+gradient 70x53 Monochrome 10 bits Fastest QP 14	162	4c307a97d5ce675c
+gradient 70x53 Monochrome 10 bits Fast QP 14	151	6b4aafd6cd741ba8
+gradient 70x53 Monochrome 10 bits Medium QP 14	149	8f25ae3879ab6be0
+gradient 70x53 Monochrome 10 bits Slow QP 14	161	61fffd19788a2243
+gradient 70x53 Monochrome 10 bits Fastest QP 26	118	6ce7a0d0fe85e434
+gradient 70x53 Monochrome 10 bits Fast QP 26	115	39bf6ab3e27483c2
+gradient 70x53 Monochrome 10 bits Medium QP 26	114	ca1d9f5f7c7b95ae
+gradient 70x53 Monochrome 10 bits Slow QP 26	121	1af82c8c9a63db1a
+gradient 70x53 Monochrome 10 bits Fastest QP 38	102	66b0977fe11e0b81
+gradient 70x53 Monochrome 10 bits Fast QP 38	102	de7a308a8d57dd76
+gradient 70x53 Monochrome 10 bits Medium QP 38	101	ab0ac69046a44dcb
+gradient 70x53 Monochrome 10 bits Slow QP 38	106	75b7d623f7e30ffd
+gradient 70x53 Monochrome 10 bits Fastest QP 51	98	a45d223783fdf8fe
+gradient 70x53 Monochrome 10 bits Fast QP 51	95	d44863444e0f0943
+gradient 70x53 Monochrome 10 bits Medium QP 51	95	033a40b7de141c71
+gradient 70x53 Monochrome 10 bits Slow QP 51	97	9d9830905318fd05
+gradient 70x53 Monochrome 10 bits Fastest lossless	1467	5360580823a9f9b0
+gradient 70x53 Monochrome 10 bits Fast lossless	1552	c578e734396407e4
+gradient 70x53 Monochrome 10 bits Medium lossless	1459	d4dfb5eb55d11857
+gradient 70x53 Monochrome 10 bits Slow lossless	1412	0e92bc4b41cb6d97
+noise 1x1 Monochrome 10 bits Fastest QP 38	88	480cdf310cf0c5e0
+noise 1x1 Chroma420 8 bits Fast QP 51	90	c7945aec435474aa
+noise 1x1 Chroma422 8 bits Medium lossless	140	341e041e86d499d6
+noise 1x1 Chroma444 10 bits Slow QP 0	151	0b6a559340f68b53
+noise 1x2 Chroma420 8 bits Fastest QP 51	88	17d6911ab8890f5b
+noise 1x2 Chroma422 8 bits Fast lossless	156	bac0c4b9c25dec17
+noise 1x2 Chroma444 10 bits Medium QP 0	175	e8236ffcf8bb3710
+noise 1x2 Monochrome 8 bits Slow QP 14	98	8f763120438f0f45
+noise 2x1 Chroma422 8 bits Fastest lossless	139	1284a0822fb3e6c1
+noise 2x1 Chroma444 10 bits Fast QP 0	159	e728e92ca8215e6f
+noise 2x1 Monochrome 8 bits Medium QP 14	104	11687ca648c6f454
+noise 2x1 Chroma420 8 bits Slow QP 26	94	0714fa9903335ec9
+noise 3x3 Chroma444 10 bits Fastest QP 0	194	a9d9c8d75ae60ebb
+noise 3x3 Monochrome 8 bits Fast QP 14	112	329684c7171b15d8
+noise 3x3 Chroma420 8 bits Medium QP 26	137	b52f34da38c42acc
+noise 3x3 Chroma422 10 bits Slow QP 38	110	94b8e6baaea647c6
+noise 1x200 Monochrome 8 bits Fastest QP 26	432	58f9eefdf8b72023
+noise 1x200 Chroma420 8 bits Fast QP 38	459	5d26c3434beb07a1
+noise 1x200 Chroma422 10 bits Medium QP 51	290	73632e8c5118c676
+noise 1x200 Chroma444 8 bits Slow lossless	1561	09b07f1166612975
+noise 200x1 Chroma420 8 bits Fastest QP 38	481	3fb728669a935ed6
+noise 200x1 Chroma422 10 bits Fast QP 51	242	98ca5e5ebea79427
+noise 200x1 Chroma444 8 bits Medium lossless	1222	ce3334b650634afb
+noise 200x1 Monochrome 8 bits Slow QP 0	580	15b52b6e20bdd66a
+noise 7x9 Chroma422 10 bits Fastest QP 51	101	6ab0c183b1503882
+noise 7x9 Chroma444 8 bits Fast lossless	991	f1887e05034bee8a
+noise 7x9 Monochrome 8 bits Medium QP 0	216	602e11ad2817790a
+noise 7x9 Chroma420 10 bits Slow QP 14	232	e72cd66c5396a5a9
+noise 8x8 Chroma444 8 bits Fastest lossless	1042	84af23d667b14ea1
+noise 8x8 Monochrome 8 bits Fast QP 0	190	e1e4fe03fd000735
+noise 8x8 Chroma420 10 bits Medium QP 14	206	4a839ea82024a94b
+noise 8x8 Chroma422 8 bits Slow QP 26	181	8e265f7bd21ee408
+noise 9x7 Monochrome 8 bits Fastest QP 14	191	e4504ef804c0bc01
+noise 9x7 Chroma420 10 bits Fast QP 26	195	9aa4709c3dfa72c1
+noise 9x7 Chroma422 8 bits Medium QP 38	166	0fdc05c4cc0cb020
+noise 9x7 Chroma444 8 bits Slow QP 51	97	9ae5b43c5688b522
+noise 15x16 Chroma420 10 bits Fastest QP 26	391	23a0b9629b35874d
+noise 15x16 Chroma422 8 bits Fast QP 38	291	0a7c8dd8d15b1b58
+noise 15x16 Chroma444 8 bits Medium QP 51	87	7cf450cb3bd3ee98
+noise 15x16 Monochrome 10 bits Slow lossless	485	99d59c24d156e22d
+noise 17x16 Chroma422 8 bits Fastest QP 38	335	dc7909fe6811042a
+noise 17x16 Chroma444 8 bits Fast QP 51	139	b6d63a2f27f2285b
+noise 17x16 Monochrome 10 bits Medium lossless	872	219a2980fea0dc29
+noise 17x16 Chroma420 8 bits Slow QP 0	751	bb5ae9805b437cb4
+noise 31x33 Chroma444 8 bits Fastest QP 51	324	72f487d96cb99dbe
+noise 31x33 Monochrome 10 bits Fast lossless	1645	364be7c7cda2826f
+noise 31x33 Chroma420 8 bits Medium QP 0	2539	f6e3bd5a5ba520b6
+noise 31x33 Chroma422 8 bits Slow QP 14	2175	8bf38fe39a3db36b
+noise 32x32 Monochrome 10 bits Fastest QP 0	1621	b94fdcdba604111c
+noise 32x32 Chroma420 8 bits Fast QP 14	1602	347a7551091bc929
+noise 32x32 Chroma422 8 bits Medium QP 26	1382	608050724072cac7
+noise 32x32 Chroma444 10 bits Slow QP 38	1185	3c0e4df8427c5201
+noise 33x31 Chroma420 8 bits Fastest QP 14	1831	6ba63ac874a1d269
+noise 33x31 Chroma422 8 bits Fast QP 26	1593	3667fcc21ab74845
+noise 33x31 Chroma444 10 bits Medium QP 38	1288	7abc9feb9215e4e3
+noise 33x31 Monochrome 8 bits Slow QP 51	101	ff92e449c991f2bc
+noise 63x65 Chroma422 8 bits Fastest QP 26	5484	7d804ff9c89c91e4
+noise 63x65 Chroma444 10 bits Fast QP 38	4554	91cf3b2376757f63
+noise 63x65 Monochrome 8 bits Medium QP 51	140	de803adb4e50f51e
+noise 63x65 Chroma420 8 bits Slow lossless	8830	1eef200d48749079
+noise 64x64 Chroma444 10 bits Fastest QP 38	4332	361603114979fa19
+noise 64x64 Monochrome 8 bits Fast QP 51	87	6fa069f5fca5516c
+noise 64x64 Chroma420 8 bits Medium lossless	8181	ff8c87b5a75f6c82
+noise 64x64 Chroma422 10 bits Slow QP 0	12155	f8788f323e3843db
+noise 65x63 Monochrome 8 bits Fastest lossless	4871	e61dfc7661b99264
+noise 65x63 Chroma420 8 bits Fast QP 0	9444	ce5f7a28eb62667a
+noise 65x63 Chroma422 10 bits Medium QP 14	8035	dce5e14e63b6d0be
+noise 65x63 Chroma444 8 bits Slow QP 26	8057	d139b136f9863fe2
+noise 127x5 Chroma420 8 bits Fastest QP 0	2347	05eb1ad76260e4da
+noise 127x5 Chroma422 10 bits Fast QP 14	1767	67c0ff81e67dfa89
+noise 127x5 Chroma444 8 bits Medium QP 26	1714	38fa46da4d97cc46
+noise 127x5 Monochrome 8 bits Slow QP 38	417	642280c4fb4fa89f
+noise 5x129 Chroma422 10 bits Fastest QP 14	2072	27bcda62acc0b7a3
+noise 5x129 Chroma444 8 bits Fast QP 26	1808	aaec7dd19be082aa
+noise 5x129 Monochrome 8 bits Medium QP 38	451	a3df2f6073b2bfeb
+noise 5x129 Chroma420 10 bits Slow QP 51	162	bd3c155cb4976cb1
+noise 100x76 Chroma444 8 bits Fastest QP 26	14503	457f6a1a295905d1
+noise 100x76 Monochrome 8 bits Fast QP 38	2660	a3d4289e16e8d6f5
+noise 100x76 Chroma420 10 bits Medium QP 51	958	bec10bdf1b95d4d5
+noise 100x76 Chroma422 8 bits Slow lossless	20974	09e36b3654651f5d
+noise 255x257 Monochrome 8 bits Fastest QP 51	3053	db26deeb18f156a0
+noise 255x257 Chroma420 10 bits Fast lossless	190817	b025e42a827d4ab7
+noise 255x257 Chroma422 8 bits Medium QP 0	194094	39ad9d3ae0f44435
+noise 255x257 Chroma444 8 bits Slow QP 14	185297	2e929b3d333fa737
+noise 1025x3 Chroma420 10 bits Fastest lossless	18497	e378de6901eb25b1
+noise 1025x3 Chroma422 8 bits Fast QP 0	16760	ec08e5d57ce83ccb
+noise 1025x3 Chroma444 8 bits Medium QP 14	12771	c482b6e1e6eee958
+noise 1025x3 Monochrome 10 bits Slow QP 26	3019	98eefa3f8510de6d
+noise 3x1025 Chroma422 8 bits Fastest QP 0	19723	7eb4f4523a636fd8
+noise 3x1025 Chroma444 8 bits Fast QP 14	13895	e71b765ac75c82a2
+noise 3x1025 Monochrome 10 bits Medium QP 26	3389	f37b3ce5dc86040c
+noise 3x1025 Chroma420 8 bits Slow QP 38	3903	2942a6c175c46599
+noise 511x65 Chroma444 8 bits Fastest QP 14	96896	a4e1070487baed48
+noise 511x65 Monochrome 10 bits Fast QP 26	20626	c9bdb26603dcf0de
+noise 511x65 Chroma420 8 bits Medium QP 38	18504	b751abc5eea7c49e
+noise 511x65 Chroma422 8 bits Slow QP 51	2087	f265fc96cf069c05
+noise 320x240 Monochrome 10 bits Fastest QP 38	25518	12143b2e6dd2347e
+noise 320x240 Chroma420 8 bits Fast QP 51	7793	14a2ff236be38009
+noise 320x240 Chroma422 8 bits Medium lossless	201996	f07489c05acfe5db
+noise 320x240 Chroma444 10 bits Slow QP 0	337264	74c30f389b0f01b2
+noise 640x416 Chroma420 8 bits Fastest QP 51	36172	a345c91131565b33
+noise 640x416 Chroma422 8 bits Fast lossless	708931	9b4d7949db307132
+noise 640x416 Chroma444 10 bits Medium QP 0	1168674	ee9b35df85651dc9
+noise 640x416 Monochrome 8 bits Slow QP 14	247504	94f573f889bcb62e
+noise 70x53 Chroma420 8 bits Fastest QP 0	9110	9c4c5a6dbb791ca0
+noise 70x53 Chroma420 8 bits Fast QP 0	8962	ab34f9fa5f245d70
+noise 70x53 Chroma420 8 bits Medium QP 0	8935	32291ec10ca6ebad
+noise 70x53 Chroma420 8 bits Slow QP 0	8923	a6e7f36d61030f3f
+noise 70x53 Chroma420 8 bits Fastest QP 14	5998	25e43d37452bc73c
+noise 70x53 Chroma420 8 bits Fast QP 14	5873	eea6381238228f9d
+noise 70x53 Chroma420 8 bits Medium QP 14	5855	097953d26d8cc2d5
+noise 70x53 Chroma420 8 bits Slow QP 14	5724	dc36d59d05b0c29f
+noise 70x53 Chroma420 8 bits Fastest QP 26	4076	fc7816692a426f19
+noise 70x53 Chroma420 8 bits Fast QP 26	4010	3cbbd7441127b49c
+noise 70x53 Chroma420 8 bits Medium QP 26	3950	ef559598f5c0d1de
+noise 70x53 Chroma420 8 bits Slow QP 26	3844	5b9f5cf9ec27a4c5
+noise 70x53 Chroma420 8 bits Fastest QP 38	2447	fa670a11c3e036c3
+noise 70x53 Chroma420 8 bits Fast QP 38	2450	1b7a370dea79119e
+noise 70x53 Chroma420 8 bits Medium QP 38	2385	b9f36f0f6d37be3f
+noise 70x53 Chroma420 8 bits Slow QP 38	2326	b1508ed47eab8b60
+noise 70x53 Chroma420 8 bits Fastest QP 51	793	18988a4eabdd4262
+noise 70x53 Chroma420 8 bits Fast QP 51	643	0863bee5dca7a388
+noise 70x53 Chroma420 8 bits Medium QP 51	594	721fc68930204894
+noise 70x53 Chroma420 8 bits Slow QP 51	150	c318ef1539140d41
+noise 70x53 Chroma420 8 bits Fastest lossless	8086	559fe69d90a94953
+noise 70x53 Chroma420 8 bits Fast lossless	8086	559fe69d90a94953
+noise 70x53 Chroma420 8 bits Medium lossless	8062	282e46179208205b
+noise 70x53 Chroma420 8 bits Slow lossless	8038	3ba2f31948e5ea0d
+noise 70x53 Chroma420 10 bits Fastest QP 0	9258	e9bd6015b129a504
+noise 70x53 Chroma420 10 bits Fast QP 0	9140	e7f2c13e900c4fb3
+noise 70x53 Chroma420 10 bits Medium QP 0	9089	ee1f3e79ee27d7e5
+noise 70x53 Chroma420 10 bits Slow QP 0	8974	5e4fab5995f599d3
+noise 70x53 Chroma420 10 bits Fastest QP 14	5981	20f21584e8550522
+noise 70x53 Chroma420 10 bits Fast QP 14	5861	981fc5f9fb9768b7
+noise 70x53 Chroma420 10 bits Medium QP 14	5887	158da29a7a2267eb
+noise 70x53 Chroma420 10 bits Slow QP 14	5689	f3609bff310a8ac3
+noise 70x53 Chroma420 10 bits Fastest QP 26	4060	8db65297b07ffd69
+noise 70x53 Chroma420 10 bits Fast QP 26	4004	a84553e5b79f8509
+noise 70x53 Chroma420 10 bits Medium QP 26	3943	b66501c4720b6a8d
+noise 70x53 Chroma420 10 bits Slow QP 26	3840	f937d8bb3fad5f63
+noise 70x53 Chroma420 10 bits Fastest QP 38	2446	b095ea8f6a601bb9
+noise 70x53 Chroma420 10 bits Fast QP 38	2437	0a5e522fab2d48ae
+noise 70x53 Chroma420 10 bits Medium QP 38	2393	70ccb54250659feb
+noise 70x53 Chroma420 10 bits Slow QP 38	2339	9373f7d3c4178a31
+noise 70x53 Chroma420 10 bits Fastest QP 51	791	08a9b273d665191f
+noise 70x53 Chroma420 10 bits Fast QP 51	641	ee7ef52ea2e7b3ff
+noise 70x53 Chroma420 10 bits Medium QP 51	599	0741a87daf7a4a8a
+noise 70x53 Chroma420 10 bits Slow QP 51	149	bcc6658f8aaadefb
+noise 70x53 Chroma420 10 bits Fastest lossless	11487	092f2435a9b1a835
+noise 70x53 Chroma420 10 bits Fast lossless	11487	092f2435a9b1a835
+noise 70x53 Chroma420 10 bits Medium lossless	11440	4e61f84e9bfe3b9b
+noise 70x53 Chroma420 10 bits Slow lossless	11386	54b1c3bf49700c70
+noise 70x53 Chroma422 8 bits Fastest QP 0	11777	8a676b0a1502e124
+noise 70x53 Chroma422 8 bits Fast QP 0	11777	8a676b0a1502e124
+noise 70x53 Chroma422 8 bits Medium QP 0	11740	65ab7c6ca7bafe35
+noise 70x53 Chroma422 8 bits Slow QP 0	11694	ea44d365d06e4a77
+noise 70x53 Chroma422 8 bits Fastest QP 14	7482	74b71eec4e445b62
+noise 70x53 Chroma422 8 bits Fast QP 14	7482	74b71eec4e445b62
+noise 70x53 Chroma422 8 bits Medium QP 14	7500	4d7cb172751c67c7
+noise 70x53 Chroma422 8 bits Slow QP 14	7482	66b7f8c464241f68
+noise 70x53 Chroma422 8 bits Fastest QP 26	5082	937727cd63d2995d
+noise 70x53 Chroma422 8 bits Fast QP 26	5082	937727cd63d2995d
+noise 70x53 Chroma422 8 bits Medium QP 26	5010	6c1594cd58859ad1
+noise 70x53 Chroma422 8 bits Slow QP 26	5008	28ef0feb7e186540
+noise 70x53 Chroma422 8 bits Fastest QP 38	2841	73a3d60429b5be98
+noise 70x53 Chroma422 8 bits Fast QP 38	2841	73a3d60429b5be98
+noise 70x53 Chroma422 8 bits Medium QP 38	2858	73960d83b23e7bd4
+noise 70x53 Chroma422 8 bits Slow QP 38	2851	3a8e427ef2a82587
+noise 70x53 Chroma422 8 bits Fastest QP 51	352	1ae6ac6fbcbf7e89
+noise 70x53 Chroma422 8 bits Fast QP 51	352	1ae6ac6fbcbf7e89
+noise 70x53 Chroma422 8 bits Medium QP 51	197	620d510bdf0f323f
+noise 70x53 Chroma422 8 bits Slow QP 51	181	d9deeda27dab2669
+noise 70x53 Chroma422 8 bits Fastest lossless	10800	0602a667de7c1582
+noise 70x53 Chroma422 8 bits Fast lossless	10800	0602a667de7c1582
+noise 70x53 Chroma422 8 bits Medium lossless	10775	ad31f8597eed24df
+noise 70x53 Chroma422 8 bits Slow lossless	10754	6b8ec7d64b56aa38
+noise 70x53 Chroma422 10 bits Fastest QP 0	11767	89ef92ea5d1c1678
+noise 70x53 Chroma422 10 bits Fast QP 0	11767	89ef92ea5d1c1678
+noise 70x53 Chroma422 10 bits Medium QP 0	11742	780ee0886e252cc7
+noise 70x53 Chroma422 10 bits Slow QP 0	11735	538bb6e91299a2b0
+noise 70x53 Chroma422 10 bits Fastest QP 14	7499	fbe34cab5188c4ba
+noise 70x53 Chroma422 10 bits Fast QP 14	7499	fbe34cab5188c4ba
+noise 70x53 Chroma422 10 bits Medium QP 14	7467	a44fca1420bbbb7b
+noise 70x53 Chroma422 10 bits Slow QP 14	7456	5924d8bd4b6ac5c2
+noise 70x53 Chroma422 10 bits Fastest QP 26	5094	bfa50f15b2cadffe
+noise 70x53 Chroma422 10 bits Fast QP 26	5094	bfa50f15b2cadffe
+noise 70x53 Chroma422 10 bits Medium QP 26	5004	e0f42d25c1400947
+noise 70x53 Chroma422 10 bits Slow QP 26	5002	2c130b7b7da42f57
+noise 70x53 Chroma422 10 bits Fastest QP 38	2835	9de8f7d0adfb3b43
+noise 70x53 Chroma422 10 bits Fast QP 38	2835	9de8f7d0adfb3b43
+noise 70x53 Chroma422 10 bits Medium QP 38	2863	96a03ac46c51251e
+noise 70x53 Chroma422 10 bits Slow QP 38	2863	982e86ba0a519ee1
+noise 70x53 Chroma422 10 bits Fastest QP 51	354	a48847c37cd49928
+noise 70x53 Chroma422 10 bits Fast QP 51	354	a48847c37cd49928
+noise 70x53 Chroma422 10 bits Medium QP 51	197	084a25836110c2c7
+noise 70x53 Chroma422 10 bits Slow QP 51	204	aea59d2e74db75b3
+noise 70x53 Chroma422 10 bits Fastest lossless	15371	81598dff7ae246be
+noise 70x53 Chroma422 10 bits Fast lossless	15371	81598dff7ae246be
+noise 70x53 Chroma422 10 bits Medium lossless	15310	2e8189038f800559
+noise 70x53 Chroma422 10 bits Slow lossless	15253	5f4289223fef2e0f
+noise 70x53 Chroma444 8 bits Fastest QP 0	17710	b950e8984f581bc6
+noise 70x53 Chroma444 8 bits Fast QP 0	17247	129cc57c6c084667
+noise 70x53 Chroma444 8 bits Medium QP 0	17311	2bacad281a848cad
+noise 70x53 Chroma444 8 bits Slow QP 0	17239	e111c635f9e9eaa5
+noise 70x53 Chroma444 8 bits Fastest QP 14	11705	bb2161462103757d
+noise 70x53 Chroma444 8 bits Fast QP 14	11297	4b27cdaf152f5b00
+noise 70x53 Chroma444 8 bits Medium QP 14	11187	e150356a9906e0b8
+noise 70x53 Chroma444 8 bits Slow QP 14	11216	1d5b6fa6140bd344
+noise 70x53 Chroma444 8 bits Fastest QP 26	7922	14736dfe658958e7
+noise 70x53 Chroma444 8 bits Fast QP 26	7639	e3eb6056dc718601
+noise 70x53 Chroma444 8 bits Medium QP 26	7535	c57884c094dd5442
+noise 70x53 Chroma444 8 bits Slow QP 26	7526	4ca962a02b6392f4
+noise 70x53 Chroma444 8 bits Fastest QP 38	4477	8a7ebca95537d6cb
+noise 70x53 Chroma444 8 bits Fast QP 38	4438	c93f831aa1b5e6c8
+noise 70x53 Chroma444 8 bits Medium QP 38	4322	f16166ef6179ec9c
+noise 70x53 Chroma444 8 bits Slow QP 38	4314	8bed15da0c720e61
+noise 70x53 Chroma444 8 bits Fastest QP 51	897	f174a2c1223fed9d
+noise 70x53 Chroma444 8 bits Fast QP 51	347	abb650965d8876bb
+noise 70x53 Chroma444 8 bits Medium QP 51	197	358ce3ff06537078
+noise 70x53 Chroma444 8 bits Slow QP 51	185	4012e7b392ca70d3
+noise 70x53 Chroma444 8 bits Fastest lossless	13380	0e6d518cafc292d0
+noise 70x53 Chroma444 8 bits Fast lossless	13380	0e6d518cafc292d0
+noise 70x53 Chroma444 8 bits Medium lossless	13380	0e6d518cafc292d0
+noise 70x53 Chroma444 8 bits Slow lossless	13150	cbad1152876b4c2f
+noise 70x53 Chroma444 10 bits Fastest QP 0	18196	7a9e8afbb7ff8ccd
+noise 70x53 Chroma444 10 bits Fast QP 0	17723	b1a20fc95221bbe3
+noise 70x53 Chroma444 10 bits Medium QP 0	17791	1c5f9d57c81dae3a
+noise 70x53 Chroma444 10 bits Slow QP 0	17817	95005ac236559344
+noise 70x53 Chroma444 10 bits Fastest QP 14	11635	1d343a002069da32
+noise 70x53 Chroma444 10 bits Fast QP 14	11285	e67500660271145f
+noise 70x53 Chroma444 10 bits Medium QP 14	11190	6c3049fc667e58b4
+noise 70x53 Chroma444 10 bits Slow QP 14	11210	920174a040620c4e
+noise 70x53 Chroma444 10 bits Fastest QP 26	7906	45d2594938f9b1d9
+noise 70x53 Chroma444 10 bits Fast QP 26	7639	99eb618cf387236e
+noise 70x53 Chroma444 10 bits Medium QP 26	7533	cbe227059184ded5
+noise 70x53 Chroma444 10 bits Slow QP 26	7519	6c44e2254bf03976
+noise 70x53 Chroma444 10 bits Fastest QP 38	4491	3eb91c135a7c03f8
+noise 70x53 Chroma444 10 bits Fast QP 38	4454	4de5781ade30f3a9
+noise 70x53 Chroma444 10 bits Medium QP 38	4315	41f23b620da19cd1
+noise 70x53 Chroma444 10 bits Slow QP 38	4310	af5df51f1e7c8908
+noise 70x53 Chroma444 10 bits Fastest QP 51	896	c6e6044dd3633d99
+noise 70x53 Chroma444 10 bits Fast QP 51	345	96ba179826a6d387
+noise 70x53 Chroma444 10 bits Medium QP 51	192	d1cca2965885381f
+noise 70x53 Chroma444 10 bits Slow QP 51	184	d1306b40257603fa
+noise 70x53 Chroma444 10 bits Fastest lossless	16303	6165e0c095c9e00b
+noise 70x53 Chroma444 10 bits Fast lossless	16303	6165e0c095c9e00b
+noise 70x53 Chroma444 10 bits Medium lossless	16303	6165e0c095c9e00b
+noise 70x53 Chroma444 10 bits Slow lossless	16075	711ce20cd439484e
+noise 70x53 Monochrome 8 bits Fastest QP 0	6029	40f2eaef658ff6eb
+noise 70x53 Monochrome 8 bits Fast QP 0	5931	4fbfbbe6b298d7f1
+noise 70x53 Monochrome 8 bits Medium QP 0	5934	1ab9ded4b5e4ef74
+noise 70x53 Monochrome 8 bits Slow QP 0	5936	9868aaa8593144a7
+noise 70x53 Monochrome 8 bits Fastest QP 14	3936	e08fad65dcd7bbc2
+noise 70x53 Monochrome 8 bits Fast QP 14	3853	91822e8887aea886
+noise 70x53 Monochrome 8 bits Medium QP 14	3908	283206cb19b5c9f8
+noise 70x53 Monochrome 8 bits Slow QP 14	3797	17f38b32b8249b8a
+noise 70x53 Monochrome 8 bits Fastest QP 26	2665	7d0f1b0012704713
+noise 70x53 Monochrome 8 bits Fast QP 26	2627	e77f07119bf87b55
+noise 70x53 Monochrome 8 bits Medium QP 26	2626	b1b38296bcd06c12
+noise 70x53 Monochrome 8 bits Slow QP 26	2613	28f8357fa808037c
+noise 70x53 Monochrome 8 bits Fastest QP 38	1497	70cdab0f7593ac28
+noise 70x53 Monochrome 8 bits Fast QP 38	1502	bc16e455ee817d36
+noise 70x53 Monochrome 8 bits Medium QP 38	1505	2321a072248c0755
+noise 70x53 Monochrome 8 bits Slow QP 38	1469	7c2466d593e35351
+noise 70x53 Monochrome 8 bits Fastest QP 51	325	2482cd4ca355ffc1
+noise 70x53 Monochrome 8 bits Fast QP 51	168	eba8a16745d37ac2
+noise 70x53 Monochrome 8 bits Medium QP 51	171	276928c76c09e4f5
+noise 70x53 Monochrome 8 bits Slow QP 51	128	7362b073de729adf
+noise 70x53 Monochrome 8 bits Fastest lossless	4534	16d3d5faa032fa2f
+noise 70x53 Monochrome 8 bits Fast lossless	4534	16d3d5faa032fa2f
+noise 70x53 Monochrome 8 bits Medium lossless	4534	16d3d5faa032fa2f
+noise 70x53 Monochrome 8 bits Slow lossless	4454	aebaa6b7840850d6
+noise 70x53 Monochrome 10 bits Fastest QP 0	6055	eccbca2da56b72e7
+noise 70x53 Monochrome 10 bits Fast QP 0	5995	06b07e568b352fd2
+noise 70x53 Monochrome 10 bits Medium QP 0	6017	38f6e35f6a2eb115
+noise 70x53 Monochrome 10 bits Slow QP 0	5922	72764b27f152b02f
+noise 70x53 Monochrome 10 bits Fastest QP 14	3925	d921c78ab4b17cda
+noise 70x53 Monochrome 10 bits Fast QP 14	3852	506a5964eccb69b2
+noise 70x53 Monochrome 10 bits Medium QP 14	3933	4d56c0a02f1a7ae0
+noise 70x53 Monochrome 10 bits Slow QP 14	3792	baa7f85ef00af1e7
+noise 70x53 Monochrome 10 bits Fastest QP 26	2656	a5c374ab0b529551
+noise 70x53 Monochrome 10 bits Fast QP 26	2625	1e35f463294f417f
+noise 70x53 Monochrome 10 bits Medium QP 26	2622	a73f1c365d791a99
+noise 70x53 Monochrome 10 bits Slow QP 26	2613	9ca39184a60bb477
+noise 70x53 Monochrome 10 bits Fastest QP 38	1497	1815afd6f73d726b
+noise 70x53 Monochrome 10 bits Fast QP 38	1496	ce45fb6152d3a7df
+noise 70x53 Monochrome 10 bits Medium QP 38	1499	a0eac25639ae9859
+noise 70x53 Monochrome 10 bits Slow QP 38	1470	f34290e0937c68b4
+noise 70x53 Monochrome 10 bits Fastest QP 51	325	dc97a417869e3da3
+noise 70x53 Monochrome 10 bits Fast QP 51	168	790d3c7fa78498f7
+noise 70x53 Monochrome 10 bits Medium QP 51	171	1ab3a8376c6915e7
+noise 70x53 Monochrome 10 bits Slow QP 51	128	befc21389d0cddec
+noise 70x53 Monochrome 10 bits Fastest lossless	5519	8a32d73aa8fbeb78
+noise 70x53 Monochrome 10 bits Fast lossless	5519	8a32d73aa8fbeb78
+noise 70x53 Monochrome 10 bits Medium lossless	5519	8a32d73aa8fbeb78
+noise 70x53 Monochrome 10 bits Slow lossless	5442	573604824ca83964
+extremes 1x1 Chroma420 8 bits Fastest QP 51	92	4ceba668f68f5b83
+extremes 1x1 Chroma422 8 bits Fast lossless	179	6eb6a77f9950b9ce
+extremes 1x1 Chroma444 10 bits Medium QP 0	164	48841fa17c8ca129
+extremes 1x1 Monochrome 8 bits Slow QP 14	89	75d706e60fc4f80b
+extremes 1x2 Chroma422 8 bits Fastest lossless	179	b7b5e8ac2098fbe6
+extremes 1x2 Chroma444 10 bits Fast QP 0	189	16879c24621240ea
+extremes 1x2 Monochrome 8 bits Medium QP 14	90	90d15d5f94d157e3
+extremes 1x2 Chroma420 8 bits Slow QP 26	93	d6509e7d6ea0fb4e
+extremes 2x1 Chroma444 10 bits Fastest QP 0	186	f23892d2b488de7b
+extremes 2x1 Monochrome 8 bits Fast QP 14	89	b0cfdd2cba859fe5
+extremes 2x1 Chroma420 8 bits Medium QP 26	96	32d76377d559c0f5
+extremes 2x1 Chroma422 10 bits Slow QP 38	93	78423126a53d930c
+extremes 3x3 Monochrome 8 bits Fastest QP 14	107	5f2f2d4f797fb62d
+extremes 3x3 Chroma420 8 bits Fast QP 26	139	c99d5035f6624e7e
+extremes 3x3 Chroma422 10 bits Medium QP 38	114	7a7bbff162cc20ea
+extremes 3x3 Chroma444 8 bits Slow QP 51	102	332cc66287f6378a
+extremes 1x200 Chroma420 8 bits Fastest QP 38	620	28c1409766ff790d
+extremes 1x200 Chroma422 10 bits Fast QP 51	385	3958b1f825a927c9
+extremes 1x200 Chroma444 8 bits Medium lossless	1164	e9008e7453f1adb1
+extremes 1x200 Monochrome 8 bits Slow QP 0	672	1fcf2e4c2d3fccc8
+extremes 200x1 Chroma422 10 bits Fastest QP 51	337	cab428a3fc9724c6
+extremes 200x1 Chroma444 8 bits Fast lossless	841	f95fd6aca38f1903
+extremes 200x1 Monochrome 8 bits Medium QP 0	649	2d71568193902ec5
+extremes 200x1 Chroma420 10 bits Slow QP 14	858	214901eeeb74761f
+extremes 7x9 Chroma444 8 bits Fastest lossless	698	9bc220ba62d828e6
+extremes 7x9 Monochrome 8 bits Fast QP 0	212	1caf8e9f0dcea056
+extremes 7x9 Chroma420 10 bits Medium QP 14	229	e7cda081a3262ccc
+extremes 7x9 Chroma422 8 bits Slow QP 26	203	8074ae96875d30df
+extremes 8x8 Monochrome 8 bits Fastest QP 0	213	b1b3ae70b109ba0a
+extremes 8x8 Chroma420 10 bits Fast QP 14	219	e7a411ccd62ac16c
+extremes 8x8 Chroma422 8 bits Medium QP 26	188	087ea070aef37355
+extremes 8x8 Chroma444 8 bits Slow QP 38	192	a997b245c4c50af7
+extremes 9x7 Chroma420 10 bits Fastest QP 26	223	d39803d41303b8c3
+extremes 9x7 Chroma422 8 bits Fast QP 38	179	dd4278eab27ca69e
+extremes 9x7 Chroma444 8 bits Medium QP 51	136	dc296a0c72a2e564
+extremes 9x7 Monochrome 10 bits Slow lossless	213	20d2d06a85fa4738
+extremes 15x16 Chroma422 8 bits Fastest QP 38	363	66740ef8d5b97d48
+extremes 15x16 Chroma444 8 bits Fast QP 51	260	9d10397dedd47bb6
+extremes 15x16 Monochrome 10 bits Medium lossless	621	a0507eb72bfef540
+extremes 15x16 Chroma420 8 bits Slow QP 0	579	7ec287ae4d8122ce
+extremes 17x16 Chroma444 8 bits Fastest QP 51	285	8bd0b6578f4a72f8
+extremes 17x16 Monochrome 10 bits Fast lossless	618	1706cf4d413e7c8c
+extremes 17x16 Chroma420 8 bits Medium QP 0	693	2ba98e90a20862e4
+extremes 17x16 Chroma422 8 bits Slow QP 14	689	12d11a1eb4d31f78
+extremes 31x33 Monochrome 10 bits Fastest lossless	1182	6aa9b14296b8befb
+extremes 31x33 Chroma420 8 bits Fast QP 0	2105	a56ef91b66cc829c
+extremes 31x33 Chroma422 8 bits Medium QP 14	2266	62ce80a54a06bf58
+extremes 31x33 Chroma444 10 bits Slow QP 26	2239	c6bd4dcc6a487f2a
+extremes 32x32 Chroma420 8 bits Fastest QP 14	1819	3cbcdf06080d0153
+extremes 32x32 Chroma422 8 bits Fast QP 26	1565	dffbe00918532300
+extremes 32x32 Chroma444 10 bits Medium QP 38	1550	b498c138b71adde3
+extremes 32x32 Monochrome 8 bits Slow QP 51	264	a71d7f6ed722c02f
+extremes 33x31 Chroma422 8 bits Fastest QP 26	1817	614e2bb4f1be71e6
+extremes 33x31 Chroma444 10 bits Fast QP 38	1596	45609ab1809aeb09
+extremes 33x31 Monochrome 8 bits Medium QP 51	254	a15155c3f2416ab3
+extremes 33x31 Chroma420 8 bits Slow lossless	2027	a7d2627826e0be98
+extremes 63x65 Chroma444 10 bits Fastest QP 38	6027	f901d88cdef7229d
+extremes 63x65 Monochrome 8 bits Fast QP 51	721	3a5ca4c92fee367b
+extremes 63x65 Chroma420 8 bits Medium lossless	8333	e4d2e053dcf842d6
+extremes 63x65 Chroma422 10 bits Slow QP 0	10686	50993ceef4be8eec
+extremes 64x64 Monochrome 8 bits Fastest QP 51	665	62eae39c98d73c5f
+extremes 64x64 Chroma420 8 bits Fast lossless	8368	8b73a763299d3dbd
+extremes 64x64 Chroma422 10 bits Medium QP 0	11835	cbb818a328bbc855
+extremes 64x64 Chroma444 8 bits Slow QP 14	11388	324690cfc55d1a36
+extremes 65x63 Chroma420 8 bits Fastest QP 0	11153	2311c0444651e571
+extremes 65x63 Chroma422 10 bits Fast QP 14	8794	3f83e17cc6d198d6
+extremes 65x63 Chroma444 8 bits Medium QP 26	9072	2cbb987e4c2936d1
+extremes 65x63 Monochrome 8 bits Slow QP 38	1753	5475bec644e33181
+extremes 127x5 Chroma422 10 bits Fastest QP 14	1823	0ab0bd37462d8837
+extremes 127x5 Chroma444 8 bits Fast QP 26	1763	78c3e1712e20afa9
+extremes 127x5 Monochrome 8 bits Medium QP 38	485	23c7d88a3357d96f
+extremes 127x5 Chroma420 10 bits Slow QP 51	407	4b137fab8edfe053
+extremes 5x129 Chroma444 8 bits Fastest QP 26	2358	bb04b568f9f697df
+extremes 5x129 Monochrome 8 bits Fast QP 38	524	a77d592b0f524a1c
+extremes 5x129 Chroma420 10 bits Medium QP 51	471	18caa4513ad990ef
+extremes 5x129 Chroma422 8 bits Slow lossless	2398	71ae0bdeae2c821e
+extremes 100x76 Monochrome 8 bits Fastest QP 38	3479	8f326fac1d32b907
+extremes 100x76 Chroma420 10 bits Fast QP 51	2605	ceb6b59c679e843e
+extremes 100x76 Chroma422 8 bits Medium lossless	20330	4fd67dd1d43739d7
+extremes 100x76 Chroma444 8 bits Slow QP 0	28277	c44e1dddd5a1286a
+extremes 255x257 Chroma420 10 bits Fastest lossless	198781	2e5b0ec1365869b8
+extremes 255x257 Chroma422 8 bits Fast QP 0	197098	d6b1897e06c5167a
+extremes 255x257 Chroma444 8 bits Medium QP 14	193073	0396d26593af5a5d
+extremes 255x257 Monochrome 10 bits Slow QP 26	39741	6f31cfa7bc1cd432
+extremes 1025x3 Chroma422 8 bits Fastest QP 0	14794	e61fc3cdd5951021
+extremes 1025x3 Chroma444 8 bits Fast QP 14	11518	f980764ee6f5beda
+extremes 1025x3 Monochrome 10 bits Medium QP 26	2798	48f4242a550b7854
+extremes 1025x3 Chroma420 8 bits Slow QP 38	3482	e870348f96757c6f
+extremes 3x1025 Chroma444 8 bits Fastest QP 14	16981	4c198c26fcf7fc55
+extremes 3x1025 Monochrome 10 bits Fast QP 26	2968	6b94cc0e8d6fc57a
+extremes 3x1025 Chroma420 8 bits Medium QP 38	3974	264b2d08aa1d6065
+extremes 3x1025 Chroma422 8 bits Slow QP 51	2560	bf993c86dce18fb4
+extremes 511x65 Monochrome 10 bits Fastest QP 26	25382	36979ae186000eda
+extremes 511x65 Chroma420 8 bits Fast QP 38	22806	12c623934b9f0de2
+extremes 511x65 Chroma422 8 bits Medium QP 51	11321	5c336e5814612102
+extremes 511x65 Chroma444 10 bits Slow lossless	87759	1a27c6eafeb4c5f5
+extremes 320x240 Chroma420 8 bits Fastest QP 51	22453	0e09720e3e08991a
+extremes 320x240 Chroma422 8 bits Fast lossless	236405	3a3357e5dbead4d5
+extremes 320x240 Chroma444 10 bits Medium QP 0	386631	805cb033cd204ad3
+extremes 320x240 Monochrome 8 bits Slow QP 14	66097	50c606559411d545
+extremes 640x416 Chroma422 8 bits Fastest lossless	819601	7614c0cde3dfd908
+extremes 640x416 Chroma444 10 bits Fast QP 0	971768	0a25b65078ea542b
+extremes 640x416 Monochrome 8 bits Medium QP 14	242602	323968b090806562
+extremes 640x416 Chroma420 8 bits Slow QP 26	240826	222a08f7cf844840
+extremes 70x53 Chroma420 8 bits Fastest QP 0	10306	a52eba9fe26eb9cb
+extremes 70x53 Chroma420 8 bits Fast QP 0	7849	32815a402c35c32f
+extremes 70x53 Chroma420 8 bits Medium QP 0	7316	bf7aa43b9fa31627
+extremes 70x53 Chroma420 8 bits Slow QP 0	7272	9483bf029daa5d16
+extremes 70x53 Chroma420 8 bits Fastest QP 14	6752	dcec8e2e4d78c0da
+extremes 70x53 Chroma420 8 bits Fast QP 14	5686	90c09f04b43085b3
+extremes 70x53 Chroma420 8 bits Medium QP 14	5401	1a80abbcbe5afa0a
+extremes 70x53 Chroma420 8 bits Slow QP 14	5351	1aee43006b3765a6
+extremes 70x53 Chroma420 8 bits Fastest QP 26	4716	68f62d6cadcbdbcf
+extremes 70x53 Chroma420 8 bits Fast QP 26	4068	58b561948bfba92d
+extremes 70x53 Chroma420 8 bits Medium QP 26	3945	ab0837248577245d
+extremes 70x53 Chroma420 8 bits Slow QP 26	3780	b68eb175909a2fee
+extremes 70x53 Chroma420 8 bits Fastest QP 38	3059	7b2f55f43fe1b304
+extremes 70x53 Chroma420 8 bits Fast QP 38	2779	a33d999ee11faf9a
+extremes 70x53 Chroma420 8 bits Medium QP 38	2794	b2b44f64f3303741
+extremes 70x53 Chroma420 8 bits Slow QP 38	2552	b33765203dc96060
+extremes 70x53 Chroma420 8 bits Fastest QP 51	1405	8b0b8dce94b0edc4
+extremes 70x53 Chroma420 8 bits Fast QP 51	1414	d2fa466cccc61141
+extremes 70x53 Chroma420 8 bits Medium QP 51	1351	a38fff3c62609b08
+extremes 70x53 Chroma420 8 bits Slow QP 51	1303	ec84989591e51445
+extremes 70x53 Chroma420 8 bits Fastest lossless	8380	484504745016cac6
+extremes 70x53 Chroma420 8 bits Fast lossless	8380	484504745016cac6
+extremes 70x53 Chroma420 8 bits Medium lossless	7376	c2d07326dba6bde5
+extremes 70x53 Chroma420 8 bits Slow lossless	6591	febfde8276d3c031
+extremes 70x53 Chroma420 10 bits Fastest QP 0	10395	48c4f9f446b071d2
+extremes 70x53 Chroma420 10 bits Fast QP 0	7872	94ac337e5d96bddf
+extremes 70x53 Chroma420 10 bits Medium QP 0	7286	63e61ddd891cc055
+extremes 70x53 Chroma420 10 bits Slow QP 0	7319	d143a4fdf6c742d7
+extremes 70x53 Chroma420 10 bits Fastest QP 14	6721	1d0d1a2563332075
+extremes 70x53 Chroma420 10 bits Fast QP 14	5640	5d8cd4fe773a5031
+extremes 70x53 Chroma420 10 bits Medium QP 14	5387	4f351d3481891c90
+extremes 70x53 Chroma420 10 bits Slow QP 14	5321	3920e771eb19910a
+extremes 70x53 Chroma420 10 bits Fastest QP 26	4717	796301b720102225
+extremes 70x53 Chroma420 10 bits Fast QP 26	4070	3e7a37cc47fd4a42
+extremes 70x53 Chroma420 10 bits Medium QP 26	3958	853e05c468c60814
+extremes 70x53 Chroma420 10 bits Slow QP 26	3778	eea4c93df11afe81
+extremes 70x53 Chroma420 10 bits Fastest QP 38	3041	d0685c191f2c24e0
+extremes 70x53 Chroma420 10 bits Fast QP 38	2813	85cc30b41440ab5e
+extremes 70x53 Chroma420 10 bits Medium QP 38	2791	f11564f39d31c608
+extremes 70x53 Chroma420 10 bits Slow QP 38	2557	b31fd88a896b3b55
+extremes 70x53 Chroma420 10 bits Fastest QP 51	1416	79634121774d0a42
+extremes 70x53 Chroma420 10 bits Fast QP 51	1411	98fe1148a9119013
+extremes 70x53 Chroma420 10 bits Medium QP 51	1364	5d6a3e74a628c8e7
+extremes 70x53 Chroma420 10 bits Slow QP 51	1288	c8e62df1b5d08373
+extremes 70x53 Chroma420 10 bits Fastest lossless	10348	5b8044e4c98adc1a
+extremes 70x53 Chroma420 10 bits Fast lossless	10348	5b8044e4c98adc1a
+extremes 70x53 Chroma420 10 bits Medium lossless	9277	eb93fb3ec8081525
+extremes 70x53 Chroma420 10 bits Slow lossless	8030	89e3ec2a424921ab
+extremes 70x53 Chroma422 8 bits Fastest QP 0	11660	cbcd36b1023015f5
+extremes 70x53 Chroma422 8 bits Fast QP 0	11660	cbcd36b1023015f5
+extremes 70x53 Chroma422 8 bits Medium QP 0	10964	17bfc590c0c69298
+extremes 70x53 Chroma422 8 bits Slow QP 0	9806	d9b1d971cebfecb0
+extremes 70x53 Chroma422 8 bits Fastest QP 14	7816	b6a306a8dc9df9cf
+extremes 70x53 Chroma422 8 bits Fast QP 14	7816	b6a306a8dc9df9cf
+extremes 70x53 Chroma422 8 bits Medium QP 14	7642	09ad19de8f59d69a
+extremes 70x53 Chroma422 8 bits Slow QP 14	7186	02d579b90573b977
+extremes 70x53 Chroma422 8 bits Fastest QP 26	5505	9e7b7badfefe21ab
+extremes 70x53 Chroma422 8 bits Fast QP 26	5505	9e7b7badfefe21ab
+extremes 70x53 Chroma422 8 bits Medium QP 26	5374	fa2fa2299984c3df
+extremes 70x53 Chroma422 8 bits Slow QP 26	5029	b1f7b5dc35dfe091
+extremes 70x53 Chroma422 8 bits Fastest QP 38	3666	7fa9a5cbc9534af7
+extremes 70x53 Chroma422 8 bits Fast QP 38	3666	7fa9a5cbc9534af7
+extremes 70x53 Chroma422 8 bits Medium QP 38	3539	93f0810c51c2ff6c
+extremes 70x53 Chroma422 8 bits Slow QP 38	3226	2c69629d7690e1a1
+extremes 70x53 Chroma422 8 bits Fastest QP 51	1329	9343fcc8a16758a2
+extremes 70x53 Chroma422 8 bits Fast QP 51	1329	9343fcc8a16758a2
+extremes 70x53 Chroma422 8 bits Medium QP 51	1439	3f6a735e77c4afb0
+extremes 70x53 Chroma422 8 bits Slow QP 51	1526	5416ea3251aeeca4
+extremes 70x53 Chroma422 8 bits Fastest lossless	11466	320ff5ae4cc80372
+extremes 70x53 Chroma422 8 bits Fast lossless	11466	320ff5ae4cc80372
+extremes 70x53 Chroma422 8 bits Medium lossless	10207	0d5f42734da01e8f
+extremes 70x53 Chroma422 8 bits Slow lossless	8969	e461443c223ebe70
+extremes 70x53 Chroma422 10 bits Fastest QP 0	11685	2774cd585ede7055
+extremes 70x53 Chroma422 10 bits Fast QP 0	11685	2774cd585ede7055
+extremes 70x53 Chroma422 10 bits Medium QP 0	10965	c562d270dd473e10
+extremes 70x53 Chroma422 10 bits Slow QP 0	9878	12488586b15aece8
+extremes 70x53 Chroma422 10 bits Fastest QP 14	7792	50c1f28f418fc1fd
+extremes 70x53 Chroma422 10 bits Fast QP 14	7792	50c1f28f418fc1fd
+extremes 70x53 Chroma422 10 bits Medium QP 14	7617	4be135cf01738130
+extremes 70x53 Chroma422 10 bits Slow QP 14	7170	01d9810321863e39
+extremes 70x53 Chroma422 10 bits Fastest QP 26	5519	feab6a1a6da021a9
+extremes 70x53 Chroma422 10 bits Fast QP 26	5519	feab6a1a6da021a9
+extremes 70x53 Chroma422 10 bits Medium QP 26	5343	96b503e80d773f31
+extremes 70x53 Chroma422 10 bits Slow QP 26	5037	d17dc6da51aacd0b
+extremes 70x53 Chroma422 10 bits Fastest QP 38	3697	f13b2710a6e53857
+extremes 70x53 Chroma422 10 bits Fast QP 38	3697	f13b2710a6e53857
+extremes 70x53 Chroma422 10 bits Medium QP 38	3520	639832f1b99a7851
+extremes 70x53 Chroma422 10 bits Slow QP 38	3223	e1d6c17ff9be0304
+extremes 70x53 Chroma422 10 bits Fastest QP 51	1322	13f94fcad9e96c3d
+extremes 70x53 Chroma422 10 bits Fast QP 51	1322	13f94fcad9e96c3d
+extremes 70x53 Chroma422 10 bits Medium QP 51	1448	b7e33c18a0d39e5c
+extremes 70x53 Chroma422 10 bits Slow QP 51	1508	cab1069a3d9f24b7
+extremes 70x53 Chroma422 10 bits Fastest lossless	14663	1fb303b6e907aa23
+extremes 70x53 Chroma422 10 bits Fast lossless	14663	1fb303b6e907aa23
+extremes 70x53 Chroma422 10 bits Medium lossless	12935	5040088dfc75236f
+extremes 70x53 Chroma422 10 bits Slow lossless	10920	a0c599862914d903
+extremes 70x53 Chroma444 8 bits Fastest QP 0	20115	ff0294fefe466d46
+extremes 70x53 Chroma444 8 bits Fast QP 0	14857	b8d8bbb21e4cd443
+extremes 70x53 Chroma444 8 bits Medium QP 0	16562	9e9bc3c8814ea54f
+extremes 70x53 Chroma444 8 bits Slow QP 0	14210	34163d74cf0e82cf
+extremes 70x53 Chroma444 8 bits Fastest QP 14	13202	dd82aa9db3486871
+extremes 70x53 Chroma444 8 bits Fast QP 14	10820	b5c7c30446950b83
+extremes 70x53 Chroma444 8 bits Medium QP 14	11675	266f6a8109cd77d0
+extremes 70x53 Chroma444 8 bits Slow QP 14	10638	01482a4fefac3e8a
+extremes 70x53 Chroma444 8 bits Fastest QP 26	9153	8962a2b2d8810c61
+extremes 70x53 Chroma444 8 bits Fast QP 26	7646	d948301b96456b09
+extremes 70x53 Chroma444 8 bits Medium QP 26	8263	047e3481a4c7d0ea
+extremes 70x53 Chroma444 8 bits Slow QP 26	7582	c3ea2ea0e90b0d25
+extremes 70x53 Chroma444 8 bits Fastest QP 38	5620	eff582c4bd994370
+extremes 70x53 Chroma444 8 bits Fast QP 38	5031	4f9c190d11cac9e4
+extremes 70x53 Chroma444 8 bits Medium QP 38	5417	7d4d24566a88eb5a
+extremes 70x53 Chroma444 8 bits Slow QP 38	4899	59065f5f5dbb362e
+extremes 70x53 Chroma444 8 bits Fastest QP 51	2121	a2145e3ea74e6e02
+extremes 70x53 Chroma444 8 bits Fast QP 51	2110	9742f63bfee4a1e2
+extremes 70x53 Chroma444 8 bits Medium QP 51	2102	62e7f104f664f3ef
+extremes 70x53 Chroma444 8 bits Slow QP 51	2132	df772186bbb0dee9
+extremes 70x53 Chroma444 8 bits Fastest lossless	8936	a136fc0fc4100430
+extremes 70x53 Chroma444 8 bits Fast lossless	8936	a136fc0fc4100430
+extremes 70x53 Chroma444 8 bits Medium lossless	8936	a136fc0fc4100430
+extremes 70x53 Chroma444 8 bits Slow lossless	8936	a136fc0fc4100430
+extremes 70x53 Chroma444 10 bits Fastest QP 0	20373	b75f2118c57700eb
+extremes 70x53 Chroma444 10 bits Fast QP 0	15016	a616db3826d04bf5
+extremes 70x53 Chroma444 10 bits Medium QP 0	20185	4a7c31922f6eb5d5
+extremes 70x53 Chroma444 10 bits Slow QP 0	20100	32d31800dc61a87c
+extremes 70x53 Chroma444 10 bits Fastest QP 14	13160	c4f64fc183e86692
+extremes 70x53 Chroma444 10 bits Fast QP 14	10696	4ca92d6199fd0ba7
+extremes 70x53 Chroma444 10 bits Medium QP 14	11604	e1ec8ff750fc5d6d
+extremes 70x53 Chroma444 10 bits Slow QP 14	10594	6eabf41ac9222802
+extremes 70x53 Chroma444 10 bits Fastest QP 26	9139	d9038364cad8e99a
+extremes 70x53 Chroma444 10 bits Fast QP 26	7651	8b67cc89341f587d
+extremes 70x53 Chroma444 10 bits Medium QP 26	8295	f2c16d40e47b5d2b
+extremes 70x53 Chroma444 10 bits Slow QP 26	7583	b0f6b61224324532
+extremes 70x53 Chroma444 10 bits Fastest QP 38	5575	7aedb85bf0f90709
+extremes 70x53 Chroma444 10 bits Fast QP 38	5070	5334a78f78d1e3b2
+extremes 70x53 Chroma444 10 bits Medium QP 38	5445	8cdbd0dc184d04d7
+extremes 70x53 Chroma444 10 bits Slow QP 38	4876	239f359e6b3a5db1
+extremes 70x53 Chroma444 10 bits Fastest QP 51	2136	c627ebea29c4620d
+extremes 70x53 Chroma444 10 bits Fast QP 51	2109	2ebcbfa42ceb3b7d
+extremes 70x53 Chroma444 10 bits Medium QP 51	2053	96f94e5eee940096
+extremes 70x53 Chroma444 10 bits Slow QP 51	2090	4759f4f0645bdfce
+extremes 70x53 Chroma444 10 bits Fastest lossless	10464	87d45e30bb974b00
+extremes 70x53 Chroma444 10 bits Fast lossless	10464	87d45e30bb974b00
+extremes 70x53 Chroma444 10 bits Medium lossless	10464	87d45e30bb974b00
+extremes 70x53 Chroma444 10 bits Slow lossless	10464	87d45e30bb974b00
+extremes 70x53 Monochrome 8 bits Fastest QP 0	6781	288c652bd36916d3
+extremes 70x53 Monochrome 8 bits Fast QP 0	5287	e468e7022e229b27
+extremes 70x53 Monochrome 8 bits Medium QP 0	4902	f2b76d18a1630125
+extremes 70x53 Monochrome 8 bits Slow QP 0	4753	d4ab26fc50137664
+extremes 70x53 Monochrome 8 bits Fastest QP 14	4427	8776da91ded0f2d9
+extremes 70x53 Monochrome 8 bits Fast QP 14	3795	295e6be101453aa0
+extremes 70x53 Monochrome 8 bits Medium QP 14	3627	274b238da2de74ae
+extremes 70x53 Monochrome 8 bits Slow QP 14	3511	0b6865c6c6904f3a
+extremes 70x53 Monochrome 8 bits Fastest QP 26	3106	6389b99c2270005a
+extremes 70x53 Monochrome 8 bits Fast QP 26	2707	3d3fa2ccc76496bd
+extremes 70x53 Monochrome 8 bits Medium QP 26	2685	bf8057eaab86c8b2
+extremes 70x53 Monochrome 8 bits Slow QP 26	2496	3079bc52febbe082
+extremes 70x53 Monochrome 8 bits Fastest QP 38	1910	36ed48c462aa45a6
+extremes 70x53 Monochrome 8 bits Fast QP 38	1764	1d14843bf00b9752
+extremes 70x53 Monochrome 8 bits Medium QP 38	1764	866b84f3ec33c99e
+extremes 70x53 Monochrome 8 bits Slow QP 38	1617	4ef26e141153d3d7
+extremes 70x53 Monochrome 8 bits Fastest QP 51	733	572d21c2200f294d
+extremes 70x53 Monochrome 8 bits Fast QP 51	727	4ad3061f4f845f5a
+extremes 70x53 Monochrome 8 bits Medium QP 51	721	69ec9a5d2ed280be
+extremes 70x53 Monochrome 8 bits Slow QP 51	747	bb9b5b0422034f46
+extremes 70x53 Monochrome 8 bits Fastest lossless	3117	5ba75f07a9fd78f6
+extremes 70x53 Monochrome 8 bits Fast lossless	3117	5ba75f07a9fd78f6
+extremes 70x53 Monochrome 8 bits Medium lossless	3117	5ba75f07a9fd78f6
+extremes 70x53 Monochrome 8 bits Slow lossless	3117	5ba75f07a9fd78f6
+extremes 70x53 Monochrome 10 bits Fastest QP 0	6808	166ba5719d4d5563
+extremes 70x53 Monochrome 10 bits Fast QP 0	5292	cf6a5f653a61da59
+extremes 70x53 Monochrome 10 bits Medium QP 0	4855	ff10a8a019907bc0
+extremes 70x53 Monochrome 10 bits Slow QP 0	4780	df7e7f18c6e9860a
+extremes 70x53 Monochrome 10 bits Fastest QP 14	4412	b8c0fb51d11acfb4
+extremes 70x53 Monochrome 10 bits Fast QP 14	3773	3454002df2535a03
+extremes 70x53 Monochrome 10 bits Medium QP 14	3605	bc88f8c89496abed
+extremes 70x53 Monochrome 10 bits Slow QP 14	3498	602a14dffc14c2d9
+extremes 70x53 Monochrome 10 bits Fastest QP 26	3116	86a59536097bc90b
+extremes 70x53 Monochrome 10 bits Fast QP 26	2709	2e7082f88aec9bf1
+extremes 70x53 Monochrome 10 bits Medium QP 26	2691	69d2a394416e1ecb
+extremes 70x53 Monochrome 10 bits Slow QP 26	2487	853ccb4b01d7ddfe
+extremes 70x53 Monochrome 10 bits Fastest QP 38	1893	84fffd2bc1b17dbd
+extremes 70x53 Monochrome 10 bits Fast QP 38	1789	4de0997f1bb5079f
+extremes 70x53 Monochrome 10 bits Medium QP 38	1766	cd8b133a47145f72
+extremes 70x53 Monochrome 10 bits Slow QP 38	1632	547d28cdc061c85f
+extremes 70x53 Monochrome 10 bits Fastest QP 51	741	d2685c2977c45f2e
+extremes 70x53 Monochrome 10 bits Fast QP 51	727	0ea771f99192d9e6
+extremes 70x53 Monochrome 10 bits Medium QP 51	731	43c3de6dca9f999c
+extremes 70x53 Monochrome 10 bits Slow QP 51	746	eabae387d891aff9
+extremes 70x53 Monochrome 10 bits Fastest lossless	3654	3391fafbffb52209
+extremes 70x53 Monochrome 10 bits Fast lossless	3654	3391fafbffb52209
+extremes 70x53 Monochrome 10 bits Medium lossless	3654	3391fafbffb52209
+extremes 70x53 Monochrome 10 bits Slow lossless	3654	3391fafbffb52209
+checkerboard 1x1 Chroma422 8 bits Fastest lossless	179	a16335330e60ca50
+checkerboard 1x1 Chroma444 10 bits Fast QP 0	103	5b54656dd7e7e91e
+checkerboard 1x1 Monochrome 8 bits Medium QP 14	90	8255662ab6bbac91
+checkerboard 1x1 Chroma420 8 bits Slow QP 26	93	fdc58f9ab5040221
+checkerboard 1x2 Chroma444 10 bits Fastest QP 0	184	302a9b9e118123f0
+checkerboard 1x2 Monochrome 8 bits Fast QP 14	108	507e5b6cea6c6b24
+checkerboard 1x2 Chroma420 8 bits Medium QP 26	112	274232b222711861
+checkerboard 1x2 Chroma422 10 bits Slow QP 38	104	65cf13e0ee5d62dc
+checkerboard 2x1 Monochrome 8 bits Fastest QP 14	108	4d2902ee556a0b15
+checkerboard 2x1 Chroma420 8 bits Fast QP 26	109	57862b05603bc69a
+checkerboard 2x1 Chroma422 10 bits Medium QP 38	100	5002c4fbdbc9988c
+checkerboard 2x1 Chroma444 8 bits Slow QP 51	96	c0a92331c877061a
+checkerboard 3x3 Chroma420 8 bits Fastest QP 26	144	b7639e76f366c4ec
+checkerboard 3x3 Chroma422 10 bits Fast QP 38	133	73c27d05d66379b7
+checkerboard 3x3 Chroma444 8 bits Medium QP 51	106	8e5617682a9f3204
+checkerboard 3x3 Monochrome 8 bits Slow lossless	119	c15ad826f6415c51
+checkerboard 1x200 Chroma422 10 bits Fastest QP 51	365	f55d2f31c35ca0fd
+checkerboard 1x200 Chroma444 8 bits Fast lossless	859	36a6359bef3b08d5
+checkerboard 1x200 Monochrome 8 bits Medium QP 0	438	c2e084fc0a05e84a
+checkerboard 1x200 Chroma420 10 bits Slow QP 14	831	d68aaf3c00b3e57c
+checkerboard 200x1 Chroma444 8 bits Fastest lossless	635	4d6ec5f8a4984d1a
+checkerboard 200x1 Monochrome 8 bits Fast QP 0	437	267350bdc606042b
+checkerboard 200x1 Chroma420 10 bits Medium QP 14	671	b819c06d4fbb3d02
+checkerboard 200x1 Chroma422 8 bits Slow QP 26	619	7713bd554c575826
+checkerboard 7x9 Monochrome 8 bits Fastest QP 0	221	10896d872762539f
+checkerboard 7x9 Chroma420 10 bits Fast QP 14	206	b330dda8fe0ddff4
+checkerboard 7x9 Chroma422 8 bits Medium QP 26	198	ccb3e80d4a398850
+checkerboard 7x9 Chroma444 8 bits Slow QP 38	188	ab2ce4fd4d199bf7
+checkerboard 8x8 Chroma420 10 bits Fastest QP 14	150	00505d01ce4f1a4c
+checkerboard 8x8 Chroma422 8 bits Fast QP 26	146	de55c4e4593705c7
+checkerboard 8x8 Chroma444 8 bits Medium QP 38	133	c9e8beb8b92575b7
+checkerboard 8x8 Monochrome 10 bits Slow QP 51	94	8951c79db7825414
+checkerboard 9x7 Chroma422 8 bits Fastest QP 38	167	326e36bfeba2abb5
+checkerboard 9x7 Chroma444 8 bits Fast QP 51	145	fdf8df0173bf17fd
+checkerboard 9x7 Monochrome 10 bits Medium lossless	539	b5f33ed6b7c8827f
+checkerboard 9x7 Chroma420 8 bits Slow QP 0	225	e4e81ce3c0105616
+checkerboard 15x16 Chroma444 8 bits Fastest QP 51	189	1451122cf0c096a4
+checkerboard 15x16 Monochrome 10 bits Fast lossless	778	3e97fe1e375f27bf
+checkerboard 15x16 Chroma420 8 bits Medium QP 0	450	6f269d5dd2d18f0e
+checkerboard 15x16 Chroma422 8 bits Slow QP 14	331	199963e20eb52a07
+checkerboard 17x16 Monochrome 10 bits Fastest lossless	985	8ebe1816cd36462b
+checkerboard 17x16 Chroma420 8 bits Fast QP 0	420	154ed377db1c578d
+checkerboard 17x16 Chroma422 8 bits Medium QP 14	417	30029997437c537f
+checkerboard 17x16 Chroma444 10 bits Slow QP 26	282	2175a36f0becfd3f
+checkerboard 31x33 Chroma420 8 bits Fastest QP 0	1497	f1b06b093d308208
+checkerboard 31x33 Chroma422 8 bits Fast QP 14	1145	b5b1d1aef1e1d8ed
+checkerboard 31x33 Chroma444 10 bits Medium QP 26	650	3d93f67fbf03906a
+checkerboard 31x33 Monochrome 8 bits Slow QP 38	225	6cbdb17b8ac950b0
+checkerboard 32x32 Chroma422 8 bits Fastest QP 26	560	63150fcecaae1fbe
+checkerboard 32x32 Chroma444 10 bits Fast QP 38	356	f7cc5b74a3989871
+checkerboard 32x32 Monochrome 8 bits Medium QP 51	120	2febddb096bfd7ea
+checkerboard 32x32 Chroma420 8 bits Slow lossless	356	8c90e4988d5ab0ee
+checkerboard 33x31 Chroma444 10 bits Fastest QP 38	523	50da5c46afc047b0
+checkerboard 33x31 Monochrome 8 bits Fast QP 51	141	0c8ed8ff376a7e22
+checkerboard 33x31 Chroma420 8 bits Medium lossless	886	8853233db997904c
+checkerboard 33x31 Chroma422 10 bits Slow QP 0	1786	8b845f07cf0d80f8
+checkerboard 63x65 Monochrome 8 bits Fastest QP 51	268	d46d3a61af9dee13
+checkerboard 63x65 Chroma420 8 bits Fast lossless	1631	b098913fac13f775
+checkerboard 63x65 Chroma422 10 bits Medium QP 0	3832	e05a0a5fe9221b41
+checkerboard 63x65 Chroma444 8 bits Slow QP 14	1543	5bb25bc1ecd63c2b
+checkerboard 64x64 Chroma420 8 bits Fastest lossless	618	6fb29e099b2dd7e3
+checkerboard 64x64 Chroma422 10 bits Fast QP 0	3198	5d301d327f074927
+checkerboard 64x64 Chroma444 8 bits Medium QP 14	477	a4e92e5d93ff3206
+checkerboard 64x64 Monochrome 8 bits Slow QP 26	231	bf86c166329af57b
+checkerboard 65x63 Chroma422 10 bits Fastest QP 14	3204	00587af1532b140b
+checkerboard 65x63 Chroma444 8 bits Fast QP 26	3594	60dc3313e8643a54
+checkerboard 65x63 Monochrome 8 bits Medium QP 38	516	dd04a36d889a58aa
+checkerboard 65x63 Chroma420 10 bits Slow QP 51	338	f11dd226b7831f22
+checkerboard 127x5 Chroma444 8 bits Fastest QP 26	1818	782d97b62846f17a
+checkerboard 127x5 Monochrome 8 bits Fast QP 38	482	cd1745108ff6a22c
+checkerboard 127x5 Chroma420 10 bits Medium QP 51	462	37d55dc23e4313b4
+checkerboard 127x5 Chroma422 8 bits Slow lossless	2582	db0edd5d9b83cc0f
+checkerboard 5x129 Monochrome 8 bits Fastest QP 38	526	04aca06891596e01
+checkerboard 5x129 Chroma420 10 bits Fast QP 51	495	5f74a43c764431e8
+checkerboard 5x129 Chroma422 8 bits Medium lossless	2589	9a76626d4938a15b
+checkerboard 5x129 Chroma444 8 bits Slow QP 0	2943	d45691f502fa6134
+checkerboard 100x76 Chroma420 10 bits Fastest QP 51	1166	f13e508753d63b70
+checkerboard 100x76 Chroma422 8 bits Fast lossless	13005	161b991a6b87e045
+checkerboard 100x76 Chroma444 8 bits Medium QP 0	825	7f8962da03aa7145
+checkerboard 100x76 Monochrome 10 bits Slow QP 14	396	178cfc5cc8be8bf9
+checkerboard 255x257 Chroma422 8 bits Fastest QP 0	49519	b3ceec624fa65c34
+checkerboard 255x257 Chroma444 8 bits Fast QP 14	69024	3ea32254c3302878
+checkerboard 255x257 Monochrome 10 bits Medium QP 26	15241	a32b71c3664ecae2
+checkerboard 255x257 Chroma420 8 bits Slow QP 38	1512	7d1b9aa46f4b1583
+checkerboard 1025x3 Chroma444 8 bits Fastest QP 14	14255	0d7f369abae8b544
+checkerboard 1025x3 Monochrome 10 bits Fast QP 26	2576	09ca420abb0e1bdc
+checkerboard 1025x3 Chroma420 8 bits Medium QP 38	3758	b9551198d7c3fe15
+checkerboard 1025x3 Chroma422 8 bits Slow QP 51	1455	290fca1b11eae0b3
+checkerboard 3x1025 Monochrome 10 bits Fastest QP 26	4380	969c4be6a3ec9b1e
+checkerboard 3x1025 Chroma420 8 bits Fast QP 38	3270	a01fa6d95d3d8ecf
+checkerboard 3x1025 Chroma422 8 bits Medium QP 51	2155	cf8e612d11de7dc2
+checkerboard 3x1025 Chroma444 10 bits Slow lossless	12727	f9beeb68386713cf
+checkerboard 511x65 Chroma420 8 bits Fastest QP 38	6796	e17f2e4cb9fc1e71
+checkerboard 511x65 Chroma422 8 bits Fast QP 51	2918	f84129a5e90e1413
+checkerboard 511x65 Chroma444 10 bits Medium lossless	4732	1703713a3df74d0c
+checkerboard 511x65 Monochrome 8 bits Slow QP 0	4598	cf8cfdf77c61c30d
+checkerboard 320x240 Chroma422 8 bits Fastest lossless	129276	840fc4ec595f3b01
+checkerboard 320x240 Chroma444 10 bits Fast QP 0	119305	c4dd7886155019e8
+checkerboard 320x240 Monochrome 8 bits Medium QP 14	23164	1158b8d54ed0f724
+checkerboard 320x240 Chroma420 8 bits Slow QP 26	1106	f86311f89a36b9f1
+checkerboard 640x416 Chroma444 10 bits Fastest QP 0	406172	4def97db52312e72
+checkerboard 640x416 Monochrome 8 bits Fast QP 14	84130	35f729633d82055b
+checkerboard 640x416 Chroma420 8 bits Medium QP 26	64218	11817c900d9449e1
+checkerboard 640x416 Chroma422 10 bits Slow QP 38	49990	fc5956cd48700c60
+checkerboard 70x53 Chroma420 8 bits Fastest QP 0	4746	eab56f97c0aaa5da
+checkerboard 70x53 Chroma420 8 bits Fast QP 0	4352	bf72efef45d5c745
+checkerboard 70x53 Chroma420 8 bits Medium QP 0	3015	d85f314039b29337
+checkerboard 70x53 Chroma420 8 bits Slow QP 0	1346	cbb542d04f8eb39b
+checkerboard 70x53 Chroma420 8 bits Fastest QP 14	3270	9fbbbd4375df45a3
+checkerboard 70x53 Chroma420 8 bits Fast QP 14	3070	6da0b2c2ee0cea14
+checkerboard 70x53 Chroma420 8 bits Medium QP 14	2088	63940667281cac0b
+checkerboard 70x53 Chroma420 8 bits Slow QP 14	1060	1e6da78aea5a11ad
+checkerboard 70x53 Chroma420 8 bits Fastest QP 26	2332	974f981bb989371e
+checkerboard 70x53 Chroma420 8 bits Fast QP 26	2131	cd7def292e8ff69c
+checkerboard 70x53 Chroma420 8 bits Medium QP 26	1617	5eed013dc40adee7
+checkerboard 70x53 Chroma420 8 bits Slow QP 26	780	bcfc5857a4ca6f75
+checkerboard 70x53 Chroma420 8 bits Fastest QP 38	1478	5f7dda6e6f0a1386
+checkerboard 70x53 Chroma420 8 bits Fast QP 38	1321	343a5f9804e3942f
+checkerboard 70x53 Chroma420 8 bits Medium QP 38	907	86dbc384ded88a8f
+checkerboard 70x53 Chroma420 8 bits Slow QP 38	570	2f048b7dd98aa8b2
+checkerboard 70x53 Chroma420 8 bits Fastest QP 51	775	90f6abacca9197da
+checkerboard 70x53 Chroma420 8 bits Fast QP 51	646	7d6a8ed4989e563c
+checkerboard 70x53 Chroma420 8 bits Medium QP 51	602	4fee3bacb5525a49
+checkerboard 70x53 Chroma420 8 bits Slow QP 51	425	3c43d7a4809d3135
+checkerboard 70x53 Chroma420 8 bits Fastest lossless	1443	79c023f46aa14852
+checkerboard 70x53 Chroma420 8 bits Fast lossless	1443	79c023f46aa14852
+checkerboard 70x53 Chroma420 8 bits Medium lossless	1321	bfe75c4e7f84a6e0
+checkerboard 70x53 Chroma420 8 bits Slow lossless	1321	eb2a0114c703a7ce
+checkerboard 70x53 Chroma420 10 bits Fastest QP 0	4729	4e4c2c28a4e31bdd
+checkerboard 70x53 Chroma420 10 bits Fast QP 0	4406	ebf397c23bbd0a12
+checkerboard 70x53 Chroma420 10 bits Medium QP 0	3178	0a6d50f20bed38ab
+checkerboard 70x53 Chroma420 10 bits Slow QP 0	1389	afb191fd127bdfcf
+checkerboard 70x53 Chroma420 10 bits Fastest QP 14	3274	cd09319a9724684a
+checkerboard 70x53 Chroma420 10 bits Fast QP 14	3073	9df92f1ba09edbe3
+checkerboard 70x53 Chroma420 10 bits Medium QP 14	2196	f78800353e2a782b
+checkerboard 70x53 Chroma420 10 bits Slow QP 14	1062	276be597b31320ff
+checkerboard 70x53 Chroma420 10 bits Fastest QP 26	2340	ad770ca41cb17c5b
+checkerboard 70x53 Chroma420 10 bits Fast QP 26	2129	50c3389a03c6ae37
+checkerboard 70x53 Chroma420 10 bits Medium QP 26	1621	ac1eb69a3d4aec96
+checkerboard 70x53 Chroma420 10 bits Slow QP 26	783	5e2311db39cfb325
+checkerboard 70x53 Chroma420 10 bits Fastest QP 38	1480	1c509aba5a771bda
+checkerboard 70x53 Chroma420 10 bits Fast QP 38	1332	cf8f3311ad1abca8
+checkerboard 70x53 Chroma420 10 bits Medium QP 38	895	7fbbfcb99dd58590
+checkerboard 70x53 Chroma420 10 bits Slow QP 38	574	d83ae66796494b2d
+checkerboard 70x53 Chroma420 10 bits Fastest QP 51	776	c3b3a4c8a2a08e18
+checkerboard 70x53 Chroma420 10 bits Fast QP 51	651	6a81be750957353e
+checkerboard 70x53 Chroma420 10 bits Medium QP 51	607	2432d5e68b75f4b4
+checkerboard 70x53 Chroma420 10 bits Slow QP 51	397	6755aae229233f5a
+checkerboard 70x53 Chroma420 10 bits Fastest lossless	1753	aab03aeeeaa58178
+checkerboard 70x53 Chroma420 10 bits Fast lossless	1753	aab03aeeeaa58178
+checkerboard 70x53 Chroma420 10 bits Medium lossless	1575	1a5dfcba9ac8e5de
+checkerboard 70x53 Chroma420 10 bits Slow lossless	1572	205e894e1286eafa
+checkerboard 70x53 Chroma422 8 bits Fastest QP 0	3906	12476aaf3532e3d4
+checkerboard 70x53 Chroma422 8 bits Fast QP 0	3906	12476aaf3532e3d4
+checkerboard 70x53 Chroma422 8 bits Medium QP 0	3670	bb2d1c8e53be1238
+checkerboard 70x53 Chroma422 8 bits Slow QP 0	3672	94706e6e53a95fb0
+checkerboard 70x53 Chroma422 8 bits Fastest QP 14	2888	bc306b173db41490
+checkerboard 70x53 Chroma422 8 bits Fast QP 14	2888	bc306b173db41490
+checkerboard 70x53 Chroma422 8 bits Medium QP 14	2643	d0b9fe5db1c2b7a5
+checkerboard 70x53 Chroma422 8 bits Slow QP 14	2650	004d44f92622c1e7
+checkerboard 70x53 Chroma422 8 bits Fastest QP 26	2021	32a04a1b9f8124ac
+checkerboard 70x53 Chroma422 8 bits Fast QP 26	2021	32a04a1b9f8124ac
+checkerboard 70x53 Chroma422 8 bits Medium QP 26	1873	1ec93dee00caed63
+checkerboard 70x53 Chroma422 8 bits Slow QP 26	1885	1422df4eaa1958b9
+checkerboard 70x53 Chroma422 8 bits Fastest QP 38	1369	5053f9de5eb2491b
+checkerboard 70x53 Chroma422 8 bits Fast QP 38	1369	5053f9de5eb2491b
+checkerboard 70x53 Chroma422 8 bits Medium QP 38	1294	abdd1e58330fe447
+checkerboard 70x53 Chroma422 8 bits Slow QP 38	1244	2006132085a03f99
+checkerboard 70x53 Chroma422 8 bits Fastest QP 51	662	fae846e7aad9f066
+checkerboard 70x53 Chroma422 8 bits Fast QP 51	662	fae846e7aad9f066
+checkerboard 70x53 Chroma422 8 bits Medium QP 51	566	4f4e03cc728edf81
+checkerboard 70x53 Chroma422 8 bits Slow QP 51	566	4f4e03cc728edf81
+checkerboard 70x53 Chroma422 8 bits Fastest lossless	6790	ebb12aeddffc6058
+checkerboard 70x53 Chroma422 8 bits Fast lossless	6790	ebb12aeddffc6058
+checkerboard 70x53 Chroma422 8 bits Medium lossless	5225	ac866b911a5793d8
+checkerboard 70x53 Chroma422 8 bits Slow lossless	4910	8dea72079d745dd9
+checkerboard 70x53 Chroma422 10 bits Fastest QP 0	3859	81b5d1cec18bf0c9
+checkerboard 70x53 Chroma422 10 bits Fast QP 0	3859	81b5d1cec18bf0c9
+checkerboard 70x53 Chroma422 10 bits Medium QP 0	3671	e84a3a3719da843f
+checkerboard 70x53 Chroma422 10 bits Slow QP 0	5091	eb1354714e7d7c35
+checkerboard 70x53 Chroma422 10 bits Fastest QP 14	2876	ece7a622e214d9e5
+checkerboard 70x53 Chroma422 10 bits Fast QP 14	2876	ece7a622e214d9e5
+checkerboard 70x53 Chroma422 10 bits Medium QP 14	2647	905f0374a939dcaf
+checkerboard 70x53 Chroma422 10 bits Slow QP 14	2654	eb0a2168a54308c1
+checkerboard 70x53 Chroma422 10 bits Fastest QP 26	2147	c7d6c7093311616a
+checkerboard 70x53 Chroma422 10 bits Fast QP 26	2147	c7d6c7093311616a
+checkerboard 70x53 Chroma422 10 bits Medium QP 26	1894	9ea95dd2e9a23e24
+checkerboard 70x53 Chroma422 10 bits Slow QP 26	1895	253d12f055e868de
+checkerboard 70x53 Chroma422 10 bits Fastest QP 38	1431	3ad5af25b63d6700
+checkerboard 70x53 Chroma422 10 bits Fast QP 38	1431	3ad5af25b63d6700
+checkerboard 70x53 Chroma422 10 bits Medium QP 38	1278	0a574f242ff2cd27
+checkerboard 70x53 Chroma422 10 bits Slow QP 38	1235	d345157815413924
+checkerboard 70x53 Chroma422 10 bits Fastest QP 51	667	253754c6b0a1a971
+checkerboard 70x53 Chroma422 10 bits Fast QP 51	667	253754c6b0a1a971
+checkerboard 70x53 Chroma422 10 bits Medium QP 51	570	441050b635dca7a9
+checkerboard 70x53 Chroma422 10 bits Slow QP 51	570	441050b635dca7a9
+checkerboard 70x53 Chroma422 10 bits Fastest lossless	8714	79617694ad86cd05
+checkerboard 70x53 Chroma422 10 bits Fast lossless	8714	79617694ad86cd05
+checkerboard 70x53 Chroma422 10 bits Medium lossless	6472	7d43c26b03bf0307
+checkerboard 70x53 Chroma422 10 bits Slow lossless	6016	0cf75987e148ba5e
+checkerboard 70x53 Chroma444 8 bits Fastest QP 0	8454	bbad71e00b0a49f4
+checkerboard 70x53 Chroma444 8 bits Fast QP 0	8168	6747145cacc9edd1
+checkerboard 70x53 Chroma444 8 bits Medium QP 0	1711	391a89b68e87b07e
+checkerboard 70x53 Chroma444 8 bits Slow QP 0	1655	f0601f61e74a22ae
+checkerboard 70x53 Chroma444 8 bits Fastest QP 14	5761	855d2f006be1fe75
+checkerboard 70x53 Chroma444 8 bits Fast QP 14	5347	8304814a0e449702
+checkerboard 70x53 Chroma444 8 bits Medium QP 14	1351	21f2bc4bec0781ef
+checkerboard 70x53 Chroma444 8 bits Slow QP 14	1332	ca85abab34d82050
+checkerboard 70x53 Chroma444 8 bits Fastest QP 26	4032	f1b64bb1ca639419
+checkerboard 70x53 Chroma444 8 bits Fast QP 26	3796	af55da209be015bd
+checkerboard 70x53 Chroma444 8 bits Medium QP 26	1019	5c25d4d98fd60b57
+checkerboard 70x53 Chroma444 8 bits Slow QP 26	1020	36a816a13c69c9ee
+checkerboard 70x53 Chroma444 8 bits Fastest QP 38	2244	72b7913e1f89dae4
+checkerboard 70x53 Chroma444 8 bits Fast QP 38	1888	47d3544522f53f71
+checkerboard 70x53 Chroma444 8 bits Medium QP 38	839	83523b588fad4720
+checkerboard 70x53 Chroma444 8 bits Slow QP 38	718	ee349700b5cdc6dc
+checkerboard 70x53 Chroma444 8 bits Fastest QP 51	961	16993f67dc554462
+checkerboard 70x53 Chroma444 8 bits Fast QP 51	745	23b59578383a9ae4
+checkerboard 70x53 Chroma444 8 bits Medium QP 51	493	2be96d18ceb795c0
+checkerboard 70x53 Chroma444 8 bits Slow QP 51	494	4e93155c3656d19d
+checkerboard 70x53 Chroma444 8 bits Fastest lossless	9729	88856c70a9569f0c
+checkerboard 70x53 Chroma444 8 bits Fast lossless	3228	f170c376ebb9ea75
+checkerboard 70x53 Chroma444 8 bits Medium lossless	3152	2c70189e6cfb8704
+checkerboard 70x53 Chroma444 8 bits Slow lossless	1336	fc91d56ff5f97be4
+checkerboard 70x53 Chroma444 10 bits Fastest QP 0	8498	fd2eea33d622b273
+checkerboard 70x53 Chroma444 10 bits Fast QP 0	8252	79253d187e85abd5
+checkerboard 70x53 Chroma444 10 bits Medium QP 0	3572	f7b2bb6c330f61af
+checkerboard 70x53 Chroma444 10 bits Slow QP 0	3567	189ec4beb6f4e7fe
+checkerboard 70x53 Chroma444 10 bits Fastest QP 14	5783	ff8866d3325ac718
+checkerboard 70x53 Chroma444 10 bits Fast QP 14	5320	5895cc8665dc8663
+checkerboard 70x53 Chroma444 10 bits Medium QP 14	1369	d735c4593ac30fc0
+checkerboard 70x53 Chroma444 10 bits Slow QP 14	1373	d3a65a5a9ceb480e
+checkerboard 70x53 Chroma444 10 bits Fastest QP 26	4058	3b7a1e6972a781a4
+checkerboard 70x53 Chroma444 10 bits Fast QP 26	3760	c9feb424dfc5aa0a
+checkerboard 70x53 Chroma444 10 bits Medium QP 26	1020	a4c8cee7beb61c62
+checkerboard 70x53 Chroma444 10 bits Slow QP 26	1018	a44e1df2867ace02
+checkerboard 70x53 Chroma444 10 bits Fastest QP 38	2247	03d6eae91c0e3589
+checkerboard 70x53 Chroma444 10 bits Fast QP 38	1914	dd4e9ba7e6265e26
+checkerboard 70x53 Chroma444 10 bits Medium QP 38	870	4fa4bb2359f14bc8
+checkerboard 70x53 Chroma444 10 bits Slow QP 38	730	d97356594ba7eb28
+checkerboard 70x53 Chroma444 10 bits Fastest QP 51	963	a056bc87ec0fe2c3
+checkerboard 70x53 Chroma444 10 bits Fast QP 51	750	ec6963397d30e1a1
+checkerboard 70x53 Chroma444 10 bits Medium QP 51	491	792da1fd83e71934
+checkerboard 70x53 Chroma444 10 bits Slow QP 51	492	13d5c77cde87587d
+checkerboard 70x53 Chroma444 10 bits Fastest lossless	11705	79109b5faed1f259
+checkerboard 70x53 Chroma444 10 bits Fast lossless	3924	6f539017eff8d417
+checkerboard 70x53 Chroma444 10 bits Medium lossless	3852	90285accccc449a7
+checkerboard 70x53 Chroma444 10 bits Slow lossless	1606	695228107a558bbf
+checkerboard 70x53 Monochrome 8 bits Fastest QP 0	2928	7aa90645532ec6cb
+checkerboard 70x53 Monochrome 8 bits Fast QP 0	2846	a785b05d697b5242
+checkerboard 70x53 Monochrome 8 bits Medium QP 0	1797	d7f3ecc0f6e828ac
+checkerboard 70x53 Monochrome 8 bits Slow QP 0	854	7a695cc88e90f386
+checkerboard 70x53 Monochrome 8 bits Fastest QP 14	1985	a94af5a085950b56
+checkerboard 70x53 Monochrome 8 bits Fast QP 14	1910	56c812b95ea6b602
+checkerboard 70x53 Monochrome 8 bits Medium QP 14	1294	f2e63298f1776b95
+checkerboard 70x53 Monochrome 8 bits Slow QP 14	666	f7e28b998016d1c7
+checkerboard 70x53 Monochrome 8 bits Fastest QP 26	1419	36ec64e96c7024cd
+checkerboard 70x53 Monochrome 8 bits Fast QP 26	1348	348280bc5eaef494
+checkerboard 70x53 Monochrome 8 bits Medium QP 26	1021	7a397c07826108d5
+checkerboard 70x53 Monochrome 8 bits Slow QP 26	510	5a28a5b36cc2eaab
+checkerboard 70x53 Monochrome 8 bits Fastest QP 38	804	d6e39bd7447fb670
+checkerboard 70x53 Monochrome 8 bits Fast QP 38	697	eacba68ffb92dce6
+checkerboard 70x53 Monochrome 8 bits Medium QP 38	528	1bec1f9b37ade955
+checkerboard 70x53 Monochrome 8 bits Slow QP 38	362	c1f1cd01696ef83d
+checkerboard 70x53 Monochrome 8 bits Fastest QP 51	393	8db32afb78ffa941
+checkerboard 70x53 Monochrome 8 bits Fast QP 51	304	36478c5c070d02a3
+checkerboard 70x53 Monochrome 8 bits Medium QP 51	311	01718d2987c42bc7
+checkerboard 70x53 Monochrome 8 bits Slow QP 51	262	cd01edfdd9cd1786
+checkerboard 70x53 Monochrome 8 bits Fastest lossless	4909	49ed9f784069782d
+checkerboard 70x53 Monochrome 8 bits Fast lossless	1673	97bd7d465c4eb784
+checkerboard 70x53 Monochrome 8 bits Medium lossless	1636	603d49133783f86c
+checkerboard 70x53 Monochrome 8 bits Slow lossless	731	83289f4921bde7ad
+checkerboard 70x53 Monochrome 10 bits Fastest QP 0	2920	eb01f36472c133ce
+checkerboard 70x53 Monochrome 10 bits Fast QP 0	2838	71308932aecbf9d5
+checkerboard 70x53 Monochrome 10 bits Medium QP 0	1906	71f7fa2e55fad3a2
+checkerboard 70x53 Monochrome 10 bits Slow QP 0	843	a7a52af3c7defc2e
+checkerboard 70x53 Monochrome 10 bits Fastest QP 14	1982	c5e694b85896d6fd
+checkerboard 70x53 Monochrome 10 bits Fast QP 14	1935	8729644b2a2485fa
+checkerboard 70x53 Monochrome 10 bits Medium QP 14	1371	233779c190c85739
+checkerboard 70x53 Monochrome 10 bits Slow QP 14	679	bdab8098f45ff263
+checkerboard 70x53 Monochrome 10 bits Fastest QP 26	1424	05219c7400a35dd1
+checkerboard 70x53 Monochrome 10 bits Fast QP 26	1347	89f6203349dbb474
+checkerboard 70x53 Monochrome 10 bits Medium QP 26	1022	038ef94a215c37e8
+checkerboard 70x53 Monochrome 10 bits Slow QP 26	507	a494866683c5532d
+checkerboard 70x53 Monochrome 10 bits Fastest QP 38	802	9e9f7dac96988dc1
+checkerboard 70x53 Monochrome 10 bits Fast QP 38	706	3361fcdb316db001
+checkerboard 70x53 Monochrome 10 bits Medium QP 38	528	68700be103a64d55
+checkerboard 70x53 Monochrome 10 bits Slow QP 38	369	b9d132af0e8d6682
+checkerboard 70x53 Monochrome 10 bits Fastest QP 51	394	598875744c0832ac
+checkerboard 70x53 Monochrome 10 bits Fast QP 51	308	cd235d69dfba0fe1
+checkerboard 70x53 Monochrome 10 bits Medium QP 51	311	d84628164810e51a
+checkerboard 70x53 Monochrome 10 bits Slow QP 51	261	32b56ee2633a9eaf
+checkerboard 70x53 Monochrome 10 bits Fastest lossless	5897	263c992b307fd6f6
+checkerboard 70x53 Monochrome 10 bits Fast lossless	2022	afedd158280d8129
+checkerboard 70x53 Monochrome 10 bits Medium lossless	1986	d6591eee005c2cd6
+checkerboard 70x53 Monochrome 10 bits Slow lossless	887	4282341d652afeca
+text 1x1 Chroma444 10 bits Fastest QP 0	93	7cb16dec35138ebe
+text 1x1 Monochrome 8 bits Fast QP 14	90	5fb59863825701c0
+text 1x1 Chroma420 8 bits Medium QP 26	89	d35727e119fc3d90
+text 1x1 Chroma422 10 bits Slow QP 38	89	76a1b168a28c2a26
+text 1x2 Monochrome 8 bits Fastest QP 14	88	e5c1e61a33266c44
+text 1x2 Chroma420 8 bits Fast QP 26	89	c18ed5b792156bb5
+text 1x2 Chroma422 10 bits Medium QP 38	88	c0aba563ee35d67a
+text 1x2 Chroma444 8 bits Slow QP 51	88	0809ef1eb932ae02
+text 2x1 Chroma420 8 bits Fastest QP 26	88	b17317c83643a280
+text 2x1 Chroma422 10 bits Fast QP 38	89	76a1b168a28c2a26
+text 2x1 Chroma444 8 bits Medium QP 51	88	aa305deab70ec208
+text 2x1 Monochrome 8 bits Slow lossless	119	93661a5ba7b7b863
+text 3x3 Chroma422 10 bits Fastest QP 38	94	c32184a5a1cd05e3
+text 3x3 Chroma444 8 bits Fast QP 51	95	85f74088060a378f
+text 3x3 Monochrome 8 bits Medium lossless	177	09f9bf01405f4b80
+text 3x3 Chroma420 10 bits Slow QP 0	120	73acc21af3af5bf6
+text 1x200 Chroma444 8 bits Fastest lossless	313	7cc9d0eaab140700
+text 1x200 Monochrome 8 bits Fast QP 0	266	606212ba7cdbd83c
+text 1x200 Chroma420 10 bits Medium QP 14	225	3700b3af3296661b
+text 1x200 Chroma422 8 bits Slow QP 26	194	e80318a9a5ff3bee
+text 200x1 Monochrome 8 bits Fastest QP 0	631	9cee5974dc8c098c
+text 200x1 Chroma420 10 bits Fast QP 14	506	2c531475bf879eb3
+text 200x1 Chroma422 8 bits Medium QP 26	365	700819034e324a6f
+text 200x1 Chroma444 8 bits Slow QP 38	255	9c6dab217adeeefc
+text 7x9 Chroma420 10 bits Fastest QP 14	176	95241f4e633a2678
+text 7x9 Chroma422 8 bits Fast QP 26	132	2a2314ee09ac5d54
+text 7x9 Chroma444 8 bits Medium QP 38	113	1f0ea4126023c014
+text 7x9 Monochrome 10 bits Slow QP 51	92	bd44255841d2e9f6
+text 8x8 Chroma422 8 bits Fastest QP 26	116	db6475fcd3a181ca
+text 8x8 Chroma444 8 bits Fast QP 38	114	156255d65dd628d8
+text 8x8 Monochrome 10 bits Medium QP 51	96	c4b72698ec1dc48b
+text 8x8 Chroma420 8 bits Slow lossless	141	d0d769416f079284
+text 9x7 Chroma444 8 bits Fastest QP 51	103	3f7d469c01de30f0
+text 9x7 Monochrome 10 bits Fast lossless	349	736dacf0d2e28078
+text 9x7 Chroma420 8 bits Medium QP 0	180	40a2935dba2dd06e
+text 9x7 Chroma422 8 bits Slow QP 14	150	9b3c0f4928d1fcac
+text 15x16 Monochrome 10 bits Fastest lossless	240	36db2ef51f33fd7d
+text 15x16 Chroma420 8 bits Fast QP 0	244	35d0d84052b68dfc
+text 15x16 Chroma422 8 bits Medium QP 14	197	e0d7f51fce9a463d
+text 15x16 Chroma444 10 bits Slow QP 26	172	0d3205b88ec95e0b
+text 17x16 Chroma420 8 bits Fastest QP 0	508	ba2f667be5189085
+text 17x16 Chroma422 8 bits Fast QP 14	224	446ded58fd439962
+text 17x16 Chroma444 10 bits Medium QP 26	191	8770ee555a3a337d
+text 17x16 Monochrome 8 bits Slow QP 38	155	e0c389c5eef1ed64
+text 31x33 Chroma422 8 bits Fastest QP 14	588	301fb83fb94b69b9
+text 31x33 Chroma444 10 bits Fast QP 26	550	a576510e3e7c0aa4
+text 31x33 Monochrome 8 bits Medium QP 38	316	2339d3afda9cd3f2
+text 31x33 Chroma420 8 bits Slow QP 51	136	06d433b4741e2113
+text 32x32 Chroma444 10 bits Fastest QP 38	388	84a2115dc6480ed7
+text 32x32 Monochrome 8 bits Fast QP 51	117	d178fcacbba9a96e
+text 32x32 Chroma420 8 bits Medium lossless	568	7d2b493b58cc8840
+text 32x32 Chroma422 10 bits Slow QP 0	639	17283ba7024368f3
+text 33x31 Monochrome 8 bits Fastest QP 51	140	f93f56cc78fe1f75
+text 33x31 Chroma420 8 bits Fast lossless	649	eabd112a7b1e9240
+text 33x31 Chroma422 10 bits Medium QP 0	645	736ebf889fe56214
+text 33x31 Chroma444 8 bits Slow QP 14	525	9f41d552303b0f32
+text 63x65 Chroma420 8 bits Fastest lossless	2023	4a5956c102d54e82
+text 63x65 Chroma422 10 bits Fast QP 0	2015	40e6187cba7cbf53
+text 63x65 Chroma444 8 bits Medium QP 14	1408	fc3b72bddc1fe5ee
+text 63x65 Monochrome 8 bits Slow QP 26	994	10ef3864988bdf40
+text 64x64 Chroma422 10 bits Fastest QP 0	2131	0cdb29126e57338d
+text 64x64 Chroma444 8 bits Fast QP 14	1749	5916b7e74d0ff23b
+text 64x64 Monochrome 8 bits Medium QP 26	1242	dfc7de7da2dad2d0
+text 64x64 Chroma420 10 bits Slow QP 38	713	de82c877100d05d0
+text 65x63 Chroma444 8 bits Fastest QP 26	2251	fff3bf0a62239477
+text 65x63 Monochrome 8 bits Fast QP 38	899	b3265430a18220ec
+text 65x63 Chroma420 10 bits Medium QP 51	241	585bf0ec05c148d9
+text 65x63 Chroma422 8 bits Slow lossless	1768	cfc3576280b4b268
+text 127x5 Monochrome 8 bits Fastest QP 38	439	bf0a657bdedee40e
+text 127x5 Chroma420 10 bits Fast QP 51	172	9971bcf7bb1a4b76
+text 127x5 Chroma422 8 bits Medium lossless	625	7ed324ab17b7ae1e
+text 127x5 Chroma444 8 bits Slow QP 0	686	47fc14a246d88033
+text 5x129 Chroma420 10 bits Fastest QP 51	162	ea6ffb073ba14664
+text 5x129 Chroma422 8 bits Fast lossless	500	b28cc658a4c7fc65
+text 5x129 Chroma444 8 bits Medium QP 0	566	84ab52f4a561dbb3
+text 5x129 Monochrome 10 bits Slow QP 14	396	eed545a9902328a7
+text 100x76 Chroma422 8 bits Fastest lossless	3600	dbf025e25d69674e
+text 100x76 Chroma444 8 bits Fast QP 0	4021	6f7c2af731269d8d
+text 100x76 Monochrome 10 bits Medium QP 14	2712	1518e93165da85ed
+text 100x76 Chroma420 8 bits Slow QP 26	2092	267c34dfad25b08e
+text 255x257 Chroma444 8 bits Fastest QP 14	49724	21e2f574f5560066
+text 255x257 Monochrome 10 bits Fast QP 26	19280	34f383612a841a6d
+text 255x257 Chroma420 8 bits Medium QP 38	11626	2c5da344becc412b
+text 255x257 Chroma422 8 bits Slow QP 51	2277	4fd701c0ab31fbfd
+text 1025x3 Monochrome 10 bits Fastest QP 26	3334	0cafee9bd3febe90
+text 1025x3 Chroma420 8 bits Fast QP 38	1651	033d4f5391afccbc
+text 1025x3 Chroma422 8 bits Medium QP 51	492	82717e4aaf8f6102
+text 1025x3 Chroma444 10 bits Slow lossless	1273	29fba66acde098d5
+text 3x1025 Chroma420 8 bits Fastest QP 38	1786	17f33a282ebc1904
+text 3x1025 Chroma422 8 bits Fast QP 51	494	88417ba5ab5d7f57
+text 3x1025 Chroma444 10 bits Medium lossless	2354	3461af5c39e2ff76
+text 3x1025 Monochrome 8 bits Slow QP 0	2078	aeda1c95871d693c
+text 511x65 Chroma422 8 bits Fastest QP 51	1202	6f3660cc9b4ce599
+text 511x65 Chroma444 10 bits Fast lossless	8266	1c0ab0a0977f5743
+text 511x65 Monochrome 8 bits Medium QP 0	13518	d9fabe2a0726ff6c
+text 511x65 Chroma420 8 bits Slow QP 14	10948	32fbd0fed36de7ef
+text 320x240 Chroma444 10 bits Fastest QP 0	95364	0333ad371565a13b
+text 320x240 Monochrome 8 bits Fast QP 14	30557	021b914708f5c7dc
+text 320x240 Chroma420 8 bits Medium QP 26	21017	1c79140b4756fc1e
+text 320x240 Chroma422 10 bits Slow QP 38	11701	2259296b8805e16b
+text 640x416 Monochrome 8 bits Fastest QP 14	208336	7aada9d61f5aabc8
+text 640x416 Chroma420 8 bits Fast QP 26	83085	d7b9c1c925113465
+text 640x416 Chroma422 10 bits Medium QP 38	40869	380699c73a745c0b
+text 640x416 Chroma444 8 bits Slow QP 51	8522	f31fb6d938bf7a57
+text 70x53 Chroma420 8 bits Fastest QP 0	4568	95de7dc2ec2287df
+text 70x53 Chroma420 8 bits Fast QP 0	1950	d5a4ff2c7da46fb7
+text 70x53 Chroma420 8 bits Medium QP 0	1718	946d5e35d9f1c0b7
+text 70x53 Chroma420 8 bits Slow QP 0	1838	e0bd2bf62c61d25d
+text 70x53 Chroma420 8 bits Fastest QP 14	3016	88f9cf4f91c622e0
+text 70x53 Chroma420 8 bits Fast QP 14	1594	78a4c2aa218b097f
+text 70x53 Chroma420 8 bits Medium QP 14	1409	a0bbf3bbb2b47807
+text 70x53 Chroma420 8 bits Slow QP 14	1463	1ace1a8a70ac671d
+text 70x53 Chroma420 8 bits Fastest QP 26	1976	170bfa0f59fb8c31
+text 70x53 Chroma420 8 bits Fast QP 26	1262	8c0ce11c1ed23dc2
+text 70x53 Chroma420 8 bits Medium QP 26	1099	4623339612b28282
+text 70x53 Chroma420 8 bits Slow QP 26	1096	2bbfdf5b9229cc34
+text 70x53 Chroma420 8 bits Fastest QP 38	1019	2d32c3bf4c8bf0e7
+text 70x53 Chroma420 8 bits Fast QP 38	818	0ffd288cce36886a
+text 70x53 Chroma420 8 bits Medium QP 38	757	e8205ca4b75d122c
+text 70x53 Chroma420 8 bits Slow QP 38	692	5cf76e1c5b2c2d99
+text 70x53 Chroma420 8 bits Fastest QP 51	319	5cca79da4538cf34
+text 70x53 Chroma420 8 bits Fast QP 51	277	3f032e69380aa7ff
+text 70x53 Chroma420 8 bits Medium QP 51	272	a767807fbeb9b0f1
+text 70x53 Chroma420 8 bits Slow QP 51	249	d14ebad828965c5f
+text 70x53 Chroma420 8 bits Fastest lossless	1942	2b512f381abef093
+text 70x53 Chroma420 8 bits Fast lossless	1942	2b512f381abef093
+text 70x53 Chroma420 8 bits Medium lossless	1616	92d915e4be8ed6bf
+text 70x53 Chroma420 8 bits Slow lossless	1596	520d135ff152a4cb
+text 70x53 Chroma420 10 bits Fastest QP 0	4581	bdf866a3267cc988
+text 70x53 Chroma420 10 bits Fast QP 0	1892	35e02a79243f196e
+text 70x53 Chroma420 10 bits Medium QP 0	1721	ab6e3038e39bcb9e
+text 70x53 Chroma420 10 bits Slow QP 0	1864	4f35d35ef05a1e03
+text 70x53 Chroma420 10 bits Fastest QP 14	3018	c84d5e3ce45ad4f8
+text 70x53 Chroma420 10 bits Fast QP 14	1548	9caec98059aa0089
+text 70x53 Chroma420 10 bits Medium QP 14	1424	89124959adf2f4f3
+text 70x53 Chroma420 10 bits Slow QP 14	1468	77364d1f618dddc1
+text 70x53 Chroma420 10 bits Fastest QP 26	1977	1678c86e4bff8155
+text 70x53 Chroma420 10 bits Fast QP 26	1272	a06fc5e359d20aae
+text 70x53 Chroma420 10 bits Medium QP 26	1101	c750bda5e4924eae
+text 70x53 Chroma420 10 bits Slow QP 26	1108	0572286b0b3f5c02
+text 70x53 Chroma420 10 bits Fastest QP 38	1024	e4ae86983c3b383c
+text 70x53 Chroma420 10 bits Fast QP 38	815	508fa5d064a1ec15
+text 70x53 Chroma420 10 bits Medium QP 38	747	05a594d64ac94a13
+text 70x53 Chroma420 10 bits Slow QP 38	700	04a6ee5af615caf0
+text 70x53 Chroma420 10 bits Fastest QP 51	317	7233c2d381c66bc0
+text 70x53 Chroma420 10 bits Fast QP 51	277	24e8bb813cc6f76a
+text 70x53 Chroma420 10 bits Medium QP 51	275	58f664ba4e62bf61
+text 70x53 Chroma420 10 bits Slow QP 51	244	badda09addc58d89
+text 70x53 Chroma420 10 bits Fastest lossless	2347	d5903a15c4026ee0
+text 70x53 Chroma420 10 bits Fast lossless	2347	d5903a15c4026ee0
+text 70x53 Chroma420 10 bits Medium lossless	1881	4e15ebbc7a96efa7
+text 70x53 Chroma420 10 bits Slow lossless	1856	33d897e8d0e9413b
+text 70x53 Chroma422 8 bits Fastest QP 0	2062	fde89ebb6ead20ee
+text 70x53 Chroma422 8 bits Fast QP 0	2062	fde89ebb6ead20ee
+text 70x53 Chroma422 8 bits Medium QP 0	1859	91ab09ffed87a15a
+text 70x53 Chroma422 8 bits Slow QP 0	1839	74e4869b08a94441
+text 70x53 Chroma422 8 bits Fastest QP 14	1581	8f4a0b873cfae431
+text 70x53 Chroma422 8 bits Fast QP 14	1581	8f4a0b873cfae431
+text 70x53 Chroma422 8 bits Medium QP 14	1473	4cf44dbe9db35c16
+text 70x53 Chroma422 8 bits Slow QP 14	1466	0952bed790d97fc6
+text 70x53 Chroma422 8 bits Fastest QP 26	1201	c6157903c43872ba
+text 70x53 Chroma422 8 bits Fast QP 26	1201	c6157903c43872ba
+text 70x53 Chroma422 8 bits Medium QP 26	1102	12bd0bc249c9588d
+text 70x53 Chroma422 8 bits Slow QP 26	1097	0526ef7e07567f66
+text 70x53 Chroma422 8 bits Fastest QP 38	752	29441081a41c5d0c
+text 70x53 Chroma422 8 bits Fast QP 38	752	29441081a41c5d0c
+text 70x53 Chroma422 8 bits Medium QP 38	717	883db408d5769b1c
+text 70x53 Chroma422 8 bits Slow QP 38	700	edfe828e2e7dc2b1
+text 70x53 Chroma422 8 bits Fastest QP 51	246	54b0268c00b6a799
+text 70x53 Chroma422 8 bits Fast QP 51	246	54b0268c00b6a799
+text 70x53 Chroma422 8 bits Medium QP 51	249	fd5522fec1c48c1d
+text 70x53 Chroma422 8 bits Slow QP 51	246	00530a5f55ab6263
+text 70x53 Chroma422 8 bits Fastest lossless	1942	76c538a26374fceb
+text 70x53 Chroma422 8 bits Fast lossless	1942	76c538a26374fceb
+text 70x53 Chroma422 8 bits Medium lossless	1616	c1bbdfe6e0649db1
+text 70x53 Chroma422 8 bits Slow lossless	1597	9c435cca8ba3a7de
+text 70x53 Chroma422 10 bits Fastest QP 0	2085	66321923ae44651c
+text 70x53 Chroma422 10 bits Fast QP 0	2085	66321923ae44651c
+text 70x53 Chroma422 10 bits Medium QP 0	1901	06c1dd8d7f29f091
+text 70x53 Chroma422 10 bits Slow QP 0	1862	6d17d2407d958d0f
+text 70x53 Chroma422 10 bits Fastest QP 14	1584	a3b09a7ff039b950
+text 70x53 Chroma422 10 bits Fast QP 14	1584	a3b09a7ff039b950
+text 70x53 Chroma422 10 bits Medium QP 14	1482	e17af3558d293160
+text 70x53 Chroma422 10 bits Slow QP 14	1462	e80c4b6eaae4492b
+text 70x53 Chroma422 10 bits Fastest QP 26	1200	05c028b05bad4b62
+text 70x53 Chroma422 10 bits Fast QP 26	1200	05c028b05bad4b62
+text 70x53 Chroma422 10 bits Medium QP 26	1116	53e831eba531b7e2
+text 70x53 Chroma422 10 bits Slow QP 26	1108	d609beb8d04ad97e
+text 70x53 Chroma422 10 bits Fastest QP 38	761	0aa5d62863b6c66f
+text 70x53 Chroma422 10 bits Fast QP 38	761	0aa5d62863b6c66f
+text 70x53 Chroma422 10 bits Medium QP 38	734	ba71ea4cd1f37f02
+text 70x53 Chroma422 10 bits Slow QP 38	715	c7b7412748d8132b
+text 70x53 Chroma422 10 bits Fastest QP 51	240	92a7800944322996
+text 70x53 Chroma422 10 bits Fast QP 51	240	92a7800944322996
+text 70x53 Chroma422 10 bits Medium QP 51	245	131a5414e77c8382
+text 70x53 Chroma422 10 bits Slow QP 51	242	fdb49634915f1441
+text 70x53 Chroma422 10 bits Fastest lossless	2347	756f24a79b3387f7
+text 70x53 Chroma422 10 bits Fast lossless	2347	756f24a79b3387f7
+text 70x53 Chroma422 10 bits Medium lossless	1881	e65ea94fdb5dbdc4
+text 70x53 Chroma422 10 bits Slow lossless	1856	01d326afdc1699e3
+text 70x53 Chroma444 8 bits Fastest QP 0	4570	cea93bb91c9147e1
+text 70x53 Chroma444 8 bits Fast QP 0	1999	233c7d3be71f28e3
+text 70x53 Chroma444 8 bits Medium QP 0	1875	2d8d32f315cea7f7
+text 70x53 Chroma444 8 bits Slow QP 0	1862	d9db93e44bd4d9e8
+text 70x53 Chroma444 8 bits Fastest QP 14	3017	af0d30012e6d475c
+text 70x53 Chroma444 8 bits Fast QP 14	1595	acb9d70fee90fac0
+text 70x53 Chroma444 8 bits Medium QP 14	1479	485ab0da2a20c65c
+text 70x53 Chroma444 8 bits Slow QP 14	1465	e962398dbc668ccf
+text 70x53 Chroma444 8 bits Fastest QP 26	1978	2a96945758a3bc64
+text 70x53 Chroma444 8 bits Fast QP 26	1264	27ce2e58fee48f74
+text 70x53 Chroma444 8 bits Medium QP 26	1112	dc3064f9cd2a1d2d
+text 70x53 Chroma444 8 bits Slow QP 26	1101	56cf96d3a38a7e65
+text 70x53 Chroma444 8 bits Fastest QP 38	1020	58888c5d874e08fa
+text 70x53 Chroma444 8 bits Fast QP 38	820	52a71ebfb4dc9153
+text 70x53 Chroma444 8 bits Medium QP 38	706	c95b6a9a67c9d26c
+text 70x53 Chroma444 8 bits Slow QP 38	694	6752484f8b888605
+text 70x53 Chroma444 8 bits Fastest QP 51	321	0096b9b2bddd071d
+text 70x53 Chroma444 8 bits Fast QP 51	280	9a9376e8a38937d7
+text 70x53 Chroma444 8 bits Medium QP 51	242	7490f8c8346bf5fd
+text 70x53 Chroma444 8 bits Slow QP 51	250	f3d16459828f2ada
+text 70x53 Chroma444 8 bits Fastest lossless	807	29bb9fdf5e6be238
+text 70x53 Chroma444 8 bits Fast lossless	807	29bb9fdf5e6be238
+text 70x53 Chroma444 8 bits Medium lossless	807	29bb9fdf5e6be238
+text 70x53 Chroma444 8 bits Slow lossless	807	29bb9fdf5e6be238
+text 70x53 Chroma444 10 bits Fastest QP 0	4583	ed3564c12b5d9141
+text 70x53 Chroma444 10 bits Fast QP 0	1943	cc7d2bf7f71eb2de
+text 70x53 Chroma444 10 bits Medium QP 0	1931	e21bdea13a8c4bb1
+text 70x53 Chroma444 10 bits Slow QP 0	1891	dfb0279485efc5a1
+text 70x53 Chroma444 10 bits Fastest QP 14	3019	cd6ecf3536c72a76
+text 70x53 Chroma444 10 bits Fast QP 14	1549	45d5563e614379b1
+text 70x53 Chroma444 10 bits Medium QP 14	1492	37ebb73af00d72a5
+text 70x53 Chroma444 10 bits Slow QP 14	1472	d2ca86a3704c2617
+text 70x53 Chroma444 10 bits Fastest QP 26	1978	e179ae7137b1ca34
+text 70x53 Chroma444 10 bits Fast QP 26	1274	484e041864d65ccf
+text 70x53 Chroma444 10 bits Medium QP 26	1118	d6bb1cfcd26e2289
+text 70x53 Chroma444 10 bits Slow QP 26	1104	c653158b96ccc39b
+text 70x53 Chroma444 10 bits Fastest QP 38	1026	b73876a2eb1c1b0f
+text 70x53 Chroma444 10 bits Fast QP 38	816	e1302d507b37eed7
+text 70x53 Chroma444 10 bits Medium QP 38	715	e7a6c7f49069c8e7
+text 70x53 Chroma444 10 bits Slow QP 38	703	63f3bee6ea880244
+text 70x53 Chroma444 10 bits Fastest QP 51	320	02b58d4562dc6a2d
+text 70x53 Chroma444 10 bits Fast QP 51	280	b5f554268a0d033a
+text 70x53 Chroma444 10 bits Medium QP 51	239	a0f47bb8657552df
+text 70x53 Chroma444 10 bits Slow QP 51	246	be82485e639e03cb
+text 70x53 Chroma444 10 bits Fastest lossless	911	1b5c215e98441b92
+text 70x53 Chroma444 10 bits Fast lossless	911	1b5c215e98441b92
+text 70x53 Chroma444 10 bits Medium lossless	911	1b5c215e98441b92
+text 70x53 Chroma444 10 bits Slow lossless	911	1b5c215e98441b92
+text 70x53 Monochrome 8 bits Fastest QP 0	4558	67295cdaeba2afc0
+text 70x53 Monochrome 8 bits Fast QP 0	1923	bf46b98822e5e2f4
+text 70x53 Monochrome 8 bits Medium QP 0	1692	9679ad7b533f8c51
+text 70x53 Monochrome 8 bits Slow QP 0	1817	37010d9642c4988c
+text 70x53 Monochrome 8 bits Fastest QP 14	3008	3cdb72a1d0b5d357
+text 70x53 Monochrome 8 bits Fast QP 14	1584	3f8ce4d7f6e73627
+text 70x53 Monochrome 8 bits Medium QP 14	1400	a8ed71489523177d
+text 70x53 Monochrome 8 bits Slow QP 14	1451	68ea5d205dd2eea5
+text 70x53 Monochrome 8 bits Fastest QP 26	1972	f3ee4517d4e84f5c
+text 70x53 Monochrome 8 bits Fast QP 26	1257	0dc1f7c7a35d6c31
+text 70x53 Monochrome 8 bits Medium QP 26	1094	880959d1e5ce3273
+text 70x53 Monochrome 8 bits Slow QP 26	1088	cfe5119c2f5f4325
+text 70x53 Monochrome 8 bits Fastest QP 38	1016	0e616ff11611dbb6
+text 70x53 Monochrome 8 bits Fast QP 38	815	08b8cd6a72c1ef54
+text 70x53 Monochrome 8 bits Medium QP 38	754	fccbdf28c3ff7dd9
+text 70x53 Monochrome 8 bits Slow QP 38	682	533030f59fee7971
+text 70x53 Monochrome 8 bits Fastest QP 51	319	203e39ee2c16158c
+text 70x53 Monochrome 8 bits Fast QP 51	277	d9ae70d10004f70b
+text 70x53 Monochrome 8 bits Medium QP 51	272	f0f2f7f62578df67
+text 70x53 Monochrome 8 bits Slow QP 51	238	b126e30d63b63fec
+text 70x53 Monochrome 8 bits Fastest lossless	799	543f0930654bebd8
+text 70x53 Monochrome 8 bits Fast lossless	799	543f0930654bebd8
+text 70x53 Monochrome 8 bits Medium lossless	799	543f0930654bebd8
+text 70x53 Monochrome 8 bits Slow lossless	799	543f0930654bebd8
+text 70x53 Monochrome 10 bits Fastest QP 0	4570	6eb6f050bc7906d7
+text 70x53 Monochrome 10 bits Fast QP 0	1866	dab8d480a97584d7
+text 70x53 Monochrome 10 bits Medium QP 0	1694	6538633863279505
+text 70x53 Monochrome 10 bits Slow QP 0	1845	8198cf080045f26a
+text 70x53 Monochrome 10 bits Fastest QP 14	3009	c5412f4336ed70ce
+text 70x53 Monochrome 10 bits Fast QP 14	1539	16f3fd023c2d9b28
+text 70x53 Monochrome 10 bits Medium QP 14	1415	c937039c2a635099
+text 70x53 Monochrome 10 bits Slow QP 14	1456	1481ebc55490796a
+text 70x53 Monochrome 10 bits Fastest QP 26	1973	53851904b50b56f5
+text 70x53 Monochrome 10 bits Fast QP 26	1266	640bf3b0f5db0fdd
+text 70x53 Monochrome 10 bits Medium QP 26	1096	ca833159029c6a5d
+text 70x53 Monochrome 10 bits Slow QP 26	1094	0ea16f1b356bebb7
+text 70x53 Monochrome 10 bits Fastest QP 38	1021	33fb47a62290d322
+text 70x53 Monochrome 10 bits Fast QP 38	812	9bc02c2abbe825f4
+text 70x53 Monochrome 10 bits Medium QP 38	744	782880d9cde73ad0
+text 70x53 Monochrome 10 bits Slow QP 38	690	81bc91589ed1074c
+text 70x53 Monochrome 10 bits Fastest QP 51	316	7ce0b4ec064d48d7
+text 70x53 Monochrome 10 bits Fast QP 51	277	763a62b6005932c0
+text 70x53 Monochrome 10 bits Medium QP 51	274	ed9daea9e8776670
+text 70x53 Monochrome 10 bits Slow QP 51	234	14c3b99a820f669f
+text 70x53 Monochrome 10 bits Fastest lossless	903	b9ca8ea93beedefe
+text 70x53 Monochrome 10 bits Fast lossless	903	b9ca8ea93beedefe
+text 70x53 Monochrome 10 bits Medium lossless	903	b9ca8ea93beedefe
+text 70x53 Monochrome 10 bits Slow lossless	903	b9ca8ea93beedefe
+dots 1x1 Monochrome 8 bits Fastest QP 14	89	7556c8cf696f3d05
+dots 1x1 Chroma420 8 bits Fast QP 26	91	94c7b68e67a2100b
+dots 1x1 Chroma422 10 bits Medium QP 38	88	ab9a0131824b34fe
+dots 1x1 Chroma444 8 bits Slow QP 51	87	698d0712c4a939d7
+dots 1x2 Chroma420 8 bits Fastest QP 26	89	474825cfc61efd69
+dots 1x2 Chroma422 10 bits Fast QP 38	87	5619857848ad3799
+dots 1x2 Chroma444 8 bits Medium QP 51	87	c4db63e20e8f66e5
+dots 1x2 Monochrome 8 bits Slow lossless	110	853a25f592ae2bb1
+dots 2x1 Chroma422 10 bits Fastest QP 38	88	6d87564c276a461d
+dots 2x1 Chroma444 8 bits Fast QP 51	89	9a126b4db0c10979
+dots 2x1 Monochrome 8 bits Medium lossless	110	486051dc6202c0b1
+dots 2x1 Chroma420 10 bits Slow QP 0	93	4ab53f928b783b34
+dots 3x3 Chroma444 8 bits Fastest QP 51	87	82d1c9668fb9254b
+dots 3x3 Monochrome 8 bits Fast lossless	109	dfd52d0c53ab350a
+dots 3x3 Chroma420 10 bits Medium QP 0	96	94dd67a79d76bbab
+dots 3x3 Chroma422 8 bits Slow QP 14	92	26be4fffb3749be6
+dots 1x200 Monochrome 8 bits Fastest QP 0	106	97b368e62cb1d134
+dots 1x200 Chroma420 10 bits Fast QP 14	102	50b1e9f7ac37d71c
+dots 1x200 Chroma422 8 bits Medium QP 26	118	78ce74d2a69f227d
+dots 1x200 Chroma444 8 bits Slow QP 38	110	30775c298235149e
+dots 200x1 Chroma420 10 bits Fastest QP 14	100	864b9b0b0b2cdb1e
+dots 200x1 Chroma422 8 bits Fast QP 26	105	be644f17bf9202d7
+dots 200x1 Chroma444 8 bits Medium QP 38	100	02ba5ce0197ec2c5
+dots 200x1 Monochrome 10 bits Slow QP 51	95	6f8537091ae8c981
+dots 7x9 Chroma422 8 bits Fastest QP 26	98	d0ffbf7f2120120e
+dots 7x9 Chroma444 8 bits Fast QP 38	91	fec9c0c7cf5a1f08
+dots 7x9 Monochrome 10 bits Medium QP 51	88	1c237576dd4bdf02
+dots 7x9 Chroma420 8 bits Slow lossless	125	5f4a01debbe72934
+dots 8x8 Chroma444 8 bits Fastest QP 38	116	e3c743247e7449a9
+dots 8x8 Monochrome 10 bits Fast QP 51	88	33f50d780790f1fe
+dots 8x8 Chroma420 8 bits Medium lossless	120	0bf72ba98f269805
+dots 8x8 Chroma422 8 bits Slow QP 0	107	2e3ce3d7a5e2953b
+dots 9x7 Monochrome 10 bits Fastest lossless	116	72a949598c4c2f01
+dots 9x7 Chroma420 8 bits Fast QP 0	95	869ecea839bcd427
+dots 9x7 Chroma422 8 bits Medium QP 14	93	90de20d7ac3329dd
+dots 9x7 Chroma444 10 bits Slow QP 26	90	8a71f856df7b8839
+dots 15x16 Chroma420 8 bits Fastest QP 0	273	b792ed6d5c18f00c
+dots 15x16 Chroma422 8 bits Fast QP 14	145	ddf9019a2d67cbca
+dots 15x16 Chroma444 10 bits Medium QP 26	108	bda8e7d527ee6d5e
+dots 15x16 Monochrome 8 bits Slow QP 38	90	9318a388ab70e5a7
+dots 17x16 Chroma422 8 bits Fastest QP 14	149	f0454f35e65c0dd5
+dots 17x16 Chroma444 10 bits Fast QP 26	114	7f01205253989687
+dots 17x16 Monochrome 8 bits Medium QP 38	87	077e22cf6304b889
+dots 17x16 Chroma420 8 bits Slow QP 51	87	a34207ebd7d0e391
+dots 31x33 Chroma444 10 bits Fastest QP 26	153	c217d2bfdf7ea9ee
+dots 31x33 Monochrome 8 bits Fast QP 38	88	32bb73812236ee4d
+dots 31x33 Chroma420 8 bits Medium QP 51	89	978afd0fd1354493
+dots 31x33 Chroma422 10 bits Slow lossless	162	9fd1dda4950a1703
+dots 32x32 Monochrome 8 bits Fastest QP 51	84	f6d2e30be896a35c
+dots 32x32 Chroma420 8 bits Fast lossless	141	13113db91bc0742d
+dots 32x32 Chroma422 10 bits Medium QP 0	131	c2eb5d5bf61435e6
+dots 32x32 Chroma444 8 bits Slow QP 14	122	d6247e7582193cc2
+dots 33x31 Chroma420 8 bits Fastest lossless	147	1ab04a045efdc17c
+dots 33x31 Chroma422 10 bits Fast QP 0	179	197b00a0693c0dd2
+dots 33x31 Chroma444 8 bits Medium QP 14	127	ab59f7736e40750e
+dots 33x31 Monochrome 8 bits Slow QP 26	102	b30e46e33fbaf01a
+dots 63x65 Chroma422 10 bits Fastest QP 0	277	d85d4ac3c22f43eb
+dots 63x65 Chroma444 8 bits Fast QP 14	194	b448f3c97a385224
+dots 63x65 Monochrome 8 bits Medium QP 26	124	6392a3f2b54a9b55
+dots 63x65 Chroma420 10 bits Slow QP 38	121	bae0a90a479b3bfa
+dots 64x64 Chroma444 8 bits Fastest QP 14	474	401de816bd2a0a40
+dots 64x64 Monochrome 8 bits Fast QP 26	139	22ce497145f74233
+dots 64x64 Chroma420 10 bits Medium QP 38	114	a12695633ce5a034
+dots 64x64 Chroma422 8 bits Slow QP 51	90	4280cb83262c37f8
+dots 65x63 Monochrome 8 bits Fastest QP 38	113	39d18bd51517ead0
+dots 65x63 Chroma420 10 bits Fast QP 51	91	a521906c0a8f0462
+dots 65x63 Chroma422 8 bits Medium lossless	209	7f61ea2a7f2d3218
+dots 65x63 Chroma444 8 bits Slow QP 0	240	e38fca6840d9cbac
+dots 127x5 Chroma420 10 bits Fastest QP 51	88	01658db6d26eee45
+dots 127x5 Chroma422 8 bits Fast lossless	135	271680cd7745ba8e
+dots 127x5 Chroma444 8 bits Medium QP 0	112	75c58c6f6df49337
+dots 127x5 Monochrome 10 bits Slow QP 14	98	bd82af4f25eb95d7
+dots 5x129 Chroma422 8 bits Fastest lossless	152	86f98ce519c28645
+dots 5x129 Chroma444 8 bits Fast QP 0	104	027915ebafdb2794
+dots 5x129 Monochrome 10 bits Medium QP 14	94	fd3f44b1101b92be
+dots 5x129 Chroma420 8 bits Slow QP 26	108	e3981f804f37cf8d
+dots 100x76 Chroma444 8 bits Fastest QP 0	1005	c4ab44030764eb9f
+dots 100x76 Monochrome 10 bits Fast QP 14	211	ec05c24f39f9bfa8
+dots 100x76 Chroma420 8 bits Medium QP 26	239	1ba4b87e9347fede
+dots 100x76 Chroma422 8 bits Slow QP 38	157	20fe5116efa2b078
+dots 255x257 Monochrome 10 bits Fastest QP 26	1147	98839a4ee37642f7
+dots 255x257 Chroma420 8 bits Fast QP 38	225	f98d9703c0e7cea5
+dots 255x257 Chroma422 8 bits Medium QP 51	122	2acef1305cdeacf4
+dots 255x257 Chroma444 10 bits Slow lossless	984	e29dab7ee200b7d1
+dots 1025x3 Chroma420 8 bits Fastest QP 38	102	d315409135b10bf7
+dots 1025x3 Chroma422 8 bits Fast QP 51	120	b327170e940e1fdc
+dots 1025x3 Chroma444 10 bits Medium lossless	146	259439e97acce483
+dots 1025x3 Monochrome 8 bits Slow QP 0	128	0310f3c0ec25f9ad
+dots 3x1025 Chroma422 8 bits Fastest QP 51	175	a9995921cd3c5f5b
+dots 3x1025 Chroma444 10 bits Fast lossless	279	60ec70c29f35c666
+dots 3x1025 Monochrome 8 bits Medium QP 0	111	4a854e578458ae0e
+dots 3x1025 Chroma420 8 bits Slow QP 14	277	9c44435d25354217
+dots 511x65 Chroma444 10 bits Fastest lossless	732	116c67d1d32c68f4
+dots 511x65 Monochrome 8 bits Fast QP 0	463	9310ded6881c75da
+dots 511x65 Chroma420 8 bits Medium QP 14	652	80376ff9b1e0a5d2
+dots 511x65 Chroma422 10 bits Slow QP 26	418	51bff946309b6592
+dots 320x240 Monochrome 8 bits Fastest QP 14	1885	a0a47af83e421d48
+dots 320x240 Chroma420 8 bits Fast QP 26	1084	44d1e8e13cfcc3a4
+dots 320x240 Chroma422 10 bits Medium QP 38	469	61ff901d2a217df9
+dots 320x240 Chroma444 8 bits Slow QP 51	117	1ab2892bd50706d3
+dots 640x416 Chroma420 8 bits Fastest QP 26	7342	89097c20ac24fe46
+dots 640x416 Chroma422 10 bits Fast QP 38	174	5c05103d9451dbe7
+dots 640x416 Chroma444 8 bits Medium QP 51	140	d1e1535501fc513b
+dots 640x416 Monochrome 8 bits Slow lossless	1114	6b997cf21028aa09
+dots 70x53 Chroma420 8 bits Fastest QP 0	852	8ce4efaed744287d
+dots 70x53 Chroma420 8 bits Fast QP 0	642	858627e98127df01
+dots 70x53 Chroma420 8 bits Medium QP 0	630	35503d9f7e3e4333
+dots 70x53 Chroma420 8 bits Slow QP 0	205	bf6d3c24c64c00e5
+dots 70x53 Chroma420 8 bits Fastest QP 14	556	adb6436de40eb5cb
+dots 70x53 Chroma420 8 bits Fast QP 14	457	1261ff783882d629
+dots 70x53 Chroma420 8 bits Medium QP 14	431	d225a9d1b895108c
+dots 70x53 Chroma420 8 bits Slow QP 14	183	c65fafad7c0b227a
+dots 70x53 Chroma420 8 bits Fastest QP 26	347	916ca26ce29b7a32
+dots 70x53 Chroma420 8 bits Fast QP 26	264	19e6b46f12184c84
+dots 70x53 Chroma420 8 bits Medium QP 26	250	45dbaaa402567031
+dots 70x53 Chroma420 8 bits Slow QP 26	164	11eced79addd319b
+dots 70x53 Chroma420 8 bits Fastest QP 38	170	2a258b4507dd7625
+dots 70x53 Chroma420 8 bits Fast QP 38	161	2464c9822ba06095
+dots 70x53 Chroma420 8 bits Medium QP 38	157	2ca18f3f1a2de162
+dots 70x53 Chroma420 8 bits Slow QP 38	128	681a64474b0e197f
+dots 70x53 Chroma420 8 bits Fastest QP 51	107	f0fefea5a442bb3e
+dots 70x53 Chroma420 8 bits Fast QP 51	107	94faabb5e7b4236c
+dots 70x53 Chroma420 8 bits Medium QP 51	106	6d53d9419fbf16a9
+dots 70x53 Chroma420 8 bits Slow QP 51	96	174de6fab1529e3a
+dots 70x53 Chroma420 8 bits Fastest lossless	213	d2d371ecbf8fa755
+dots 70x53 Chroma420 8 bits Fast lossless	213	d2d371ecbf8fa755
+dots 70x53 Chroma420 8 bits Medium lossless	212	b26c73ee70da1e2d
+dots 70x53 Chroma420 8 bits Slow lossless	212	5b605438d8492307
+dots 70x53 Chroma420 10 bits Fastest QP 0	830	70ae2c4830ff0636
+dots 70x53 Chroma420 10 bits Fast QP 0	661	eb6da1d80b2f2a5b
+dots 70x53 Chroma420 10 bits Medium QP 0	632	7fc93b075e747368
+dots 70x53 Chroma420 10 bits Slow QP 0	206	acba57219d6768f2
+dots 70x53 Chroma420 10 bits Fastest QP 14	552	062e0b01720bd15f
+dots 70x53 Chroma420 10 bits Fast QP 14	462	52dcfec5eaf8a901
+dots 70x53 Chroma420 10 bits Medium QP 14	432	1104b3aa1d9e9f48
+dots 70x53 Chroma420 10 bits Slow QP 14	183	5b4510677d15efbe
+dots 70x53 Chroma420 10 bits Fastest QP 26	354	c6b85c7268dc0300
+dots 70x53 Chroma420 10 bits Fast QP 26	266	55b2f31af2e5ea81
+dots 70x53 Chroma420 10 bits Medium QP 26	252	ffedb4a736d0585e
+dots 70x53 Chroma420 10 bits Slow QP 26	160	78ce0f221467bc3c
+dots 70x53 Chroma420 10 bits Fastest QP 38	171	e9905db9d1f9703c
+dots 70x53 Chroma420 10 bits Fast QP 38	162	6f24cad5cd4064e5
+dots 70x53 Chroma420 10 bits Medium QP 38	158	c24e2ee0963dce08
+dots 70x53 Chroma420 10 bits Slow QP 38	128	28a6fc14a3ec91b0
+dots 70x53 Chroma420 10 bits Fastest QP 51	108	3f9d3044e5d48a68
+dots 70x53 Chroma420 10 bits Fast QP 51	108	9f48dd252227d494
+dots 70x53 Chroma420 10 bits Medium QP 51	107	0b6dc088995c13d6
+dots 70x53 Chroma420 10 bits Slow QP 51	96	cbd522badb8cfcf1
+dots 70x53 Chroma420 10 bits Fastest lossless	231	89a12fa3e6c40c56
+dots 70x53 Chroma420 10 bits Fast lossless	231	89a12fa3e6c40c56
+dots 70x53 Chroma420 10 bits Medium lossless	231	be78dbae11db734e
+dots 70x53 Chroma420 10 bits Slow lossless	231	dbb47b0431b549a3
+dots 70x53 Chroma422 8 bits Fastest QP 0	356	df62850c1703ddb0
+dots 70x53 Chroma422 8 bits Fast QP 0	356	df62850c1703ddb0
+dots 70x53 Chroma422 8 bits Medium QP 0	225	4ac3fcc33ef2b0dc
+dots 70x53 Chroma422 8 bits Slow QP 0	224	274e2fa3b3322bb4
+dots 70x53 Chroma422 8 bits Fastest QP 14	288	1eb579eae33f4f10
+dots 70x53 Chroma422 8 bits Fast QP 14	288	1eb579eae33f4f10
+dots 70x53 Chroma422 8 bits Medium QP 14	204	45848d9664e3a161
+dots 70x53 Chroma422 8 bits Slow QP 14	204	45848d9664e3a161
+dots 70x53 Chroma422 8 bits Fastest QP 26	235	ccb77dcdc8f1e675
+dots 70x53 Chroma422 8 bits Fast QP 26	235	ccb77dcdc8f1e675
+dots 70x53 Chroma422 8 bits Medium QP 26	180	87964d157876a11d
+dots 70x53 Chroma422 8 bits Slow QP 26	179	474e19e429411f75
+dots 70x53 Chroma422 8 bits Fastest QP 38	141	ab4ffa5a2ebcd722
+dots 70x53 Chroma422 8 bits Fast QP 38	141	ab4ffa5a2ebcd722
+dots 70x53 Chroma422 8 bits Medium QP 38	142	20161ebf0318358e
+dots 70x53 Chroma422 8 bits Slow QP 38	139	7a2c94f0d789e893
+dots 70x53 Chroma422 8 bits Fastest QP 51	95	d4f0800a022c1fc3
+dots 70x53 Chroma422 8 bits Fast QP 51	95	d4f0800a022c1fc3
+dots 70x53 Chroma422 8 bits Medium QP 51	95	d4f0800a022c1fc3
+dots 70x53 Chroma422 8 bits Slow QP 51	95	d4f0800a022c1fc3
+dots 70x53 Chroma422 8 bits Fastest lossless	234	75e90a02b4b514ff
+dots 70x53 Chroma422 8 bits Fast lossless	234	75e90a02b4b514ff
+dots 70x53 Chroma422 8 bits Medium lossless	239	814f239fd013c6ae
+dots 70x53 Chroma422 8 bits Slow lossless	238	39a0667899654592
+dots 70x53 Chroma422 10 bits Fastest QP 0	365	077906c5cd884204
+dots 70x53 Chroma422 10 bits Fast QP 0	365	077906c5cd884204
+dots 70x53 Chroma422 10 bits Medium QP 0	232	604fa5eb53cb86f3
+dots 70x53 Chroma422 10 bits Slow QP 0	231	d60e468c99192ea3
+dots 70x53 Chroma422 10 bits Fastest QP 14	287	876e632c906f0bf2
+dots 70x53 Chroma422 10 bits Fast QP 14	287	876e632c906f0bf2
+dots 70x53 Chroma422 10 bits Medium QP 14	203	adfa2da1844b0000
+dots 70x53 Chroma422 10 bits Slow QP 14	203	adfa2da1844b0000
+dots 70x53 Chroma422 10 bits Fastest QP 26	232	315ae86c014c4c7c
+dots 70x53 Chroma422 10 bits Fast QP 26	232	315ae86c014c4c7c
+dots 70x53 Chroma422 10 bits Medium QP 26	177	c9acbab0955a3904
+dots 70x53 Chroma422 10 bits Slow QP 26	177	bb8fdfb5fedfac1f
+dots 70x53 Chroma422 10 bits Fastest QP 38	138	ad14e3023c3a4c5c
+dots 70x53 Chroma422 10 bits Fast QP 38	138	ad14e3023c3a4c5c
+dots 70x53 Chroma422 10 bits Medium QP 38	139	906c3bfd837bad62
+dots 70x53 Chroma422 10 bits Slow QP 38	139	4d63798f3594998e
+dots 70x53 Chroma422 10 bits Fastest QP 51	95	d4917f47dd68e655
+dots 70x53 Chroma422 10 bits Fast QP 51	95	d4917f47dd68e655
+dots 70x53 Chroma422 10 bits Medium QP 51	95	d4917f47dd68e655
+dots 70x53 Chroma422 10 bits Slow QP 51	95	d4917f47dd68e655
+dots 70x53 Chroma422 10 bits Fastest lossless	256	de076d1ad42a51fe
+dots 70x53 Chroma422 10 bits Fast lossless	256	de076d1ad42a51fe
+dots 70x53 Chroma422 10 bits Medium lossless	260	cedb7a1c465aa23e
+dots 70x53 Chroma422 10 bits Slow lossless	260	a1dd318fdc425e82
+dots 70x53 Chroma444 8 bits Fastest QP 0	1006	de6234089ca08fff
+dots 70x53 Chroma444 8 bits Fast QP 0	259	400bd09f6e4d842f
+dots 70x53 Chroma444 8 bits Medium QP 0	240	2b0baac02dad0456
+dots 70x53 Chroma444 8 bits Slow QP 0	241	dc8f70c8e38145e5
+dots 70x53 Chroma444 8 bits Fastest QP 14	636	229f0b2e1f1b863f
+dots 70x53 Chroma444 8 bits Fast QP 14	229	660cd2d847dbd5fd
+dots 70x53 Chroma444 8 bits Medium QP 14	216	a25279e4715d1b03
+dots 70x53 Chroma444 8 bits Slow QP 14	216	d4f7df9d6607064d
+dots 70x53 Chroma444 8 bits Fastest QP 26	401	1d6bbd455e20148f
+dots 70x53 Chroma444 8 bits Fast QP 26	194	6b55648a96b8ab26
+dots 70x53 Chroma444 8 bits Medium QP 26	186	6263f38be9849398
+dots 70x53 Chroma444 8 bits Slow QP 26	188	4074c5e3820111b6
+dots 70x53 Chroma444 8 bits Fastest QP 38	168	30ea363b6302fdd4
+dots 70x53 Chroma444 8 bits Fast QP 38	138	2ad5838f8e58a3bf
+dots 70x53 Chroma444 8 bits Medium QP 38	118	43ae760c53c1cb4e
+dots 70x53 Chroma444 8 bits Slow QP 38	118	fbfb1c4b72370a11
+dots 70x53 Chroma444 8 bits Fastest QP 51	92	3327c646c3301a36
+dots 70x53 Chroma444 8 bits Fast QP 51	92	b767726febd5c5f7
+dots 70x53 Chroma444 8 bits Medium QP 51	96	94dfb23109e0598a
+dots 70x53 Chroma444 8 bits Slow QP 51	96	94dfb23109e0598a
+dots 70x53 Chroma444 8 bits Fastest lossless	236	3e2a41ca02a11dbd
+dots 70x53 Chroma444 8 bits Fast lossless	222	5bf0e4fdf5aaa99e
+dots 70x53 Chroma444 8 bits Medium lossless	222	5bf0e4fdf5aaa99e
+dots 70x53 Chroma444 8 bits Slow lossless	206	d8617a0476457eb2
+dots 70x53 Chroma444 10 bits Fastest QP 0	1000	e72611584e2d3dfa
+dots 70x53 Chroma444 10 bits Fast QP 0	262	18af1dc0e1e2de02
+dots 70x53 Chroma444 10 bits Medium QP 0	260	177c5f4536da192e
+dots 70x53 Chroma444 10 bits Slow QP 0	258	c4b3f8e2dca5b476
+dots 70x53 Chroma444 10 bits Fastest QP 14	630	b09957cee6370fb4
+dots 70x53 Chroma444 10 bits Fast QP 14	230	ab2556f2315d864f
+dots 70x53 Chroma444 10 bits Medium QP 14	218	95b60ea97ae2487f
+dots 70x53 Chroma444 10 bits Slow QP 14	218	3695fbbba6fc0d10
+dots 70x53 Chroma444 10 bits Fastest QP 26	409	608f6b258937399e
+dots 70x53 Chroma444 10 bits Fast QP 26	196	8ccf6612cc3cb112
+dots 70x53 Chroma444 10 bits Medium QP 26	187	cdfc1bb90dcada6f
+dots 70x53 Chroma444 10 bits Slow QP 26	188	ca3130d7734ff0d9
+dots 70x53 Chroma444 10 bits Fastest QP 38	171	611711f4f9991619
+dots 70x53 Chroma444 10 bits Fast QP 38	138	c23fd9317dd7f89a
+dots 70x53 Chroma444 10 bits Medium QP 38	120	fca529f3c14ffb7b
+dots 70x53 Chroma444 10 bits Slow QP 38	119	ec01f364aea11af7
+dots 70x53 Chroma444 10 bits Fastest QP 51	93	f396a4cab6301a93
+dots 70x53 Chroma444 10 bits Fast QP 51	93	05a35eabba2517d6
+dots 70x53 Chroma444 10 bits Medium QP 51	97	eeb7f20c3e4c14b0
+dots 70x53 Chroma444 10 bits Slow QP 51	97	eeb7f20c3e4c14b0
+dots 70x53 Chroma444 10 bits Fastest lossless	261	566b28dab9d50b3e
+dots 70x53 Chroma444 10 bits Fast lossless	242	1f6fb48eb04368c8
+dots 70x53 Chroma444 10 bits Medium lossless	242	1f6fb48eb04368c8
+dots 70x53 Chroma444 10 bits Slow lossless	224	52816d7273d125be
+dots 70x53 Monochrome 8 bits Fastest QP 0	288	90e11d34975d5fa0
+dots 70x53 Monochrome 8 bits Fast QP 0	175	d2e4da0b5fd91e08
+dots 70x53 Monochrome 8 bits Medium QP 0	164	4608b1152070571e
+dots 70x53 Monochrome 8 bits Slow QP 0	164	b4c9fe88c4f4ef59
+dots 70x53 Monochrome 8 bits Fastest QP 14	227	17f46413e3c806b7
+dots 70x53 Monochrome 8 bits Fast QP 14	164	38dd4fd626eba40e
+dots 70x53 Monochrome 8 bits Medium QP 14	153	534d4738c5800f80
+dots 70x53 Monochrome 8 bits Slow QP 14	152	3f47603be4c428bc
+dots 70x53 Monochrome 8 bits Fastest QP 26	177	fb79eb775590c3c5
+dots 70x53 Monochrome 8 bits Fast QP 26	142	c0ddc7e5f8ef4e58
+dots 70x53 Monochrome 8 bits Medium QP 26	134	72a54d453a64fd17
+dots 70x53 Monochrome 8 bits Slow QP 26	135	0c972adc401c0655
+dots 70x53 Monochrome 8 bits Fastest QP 38	113	3eedad8d196ecf01
+dots 70x53 Monochrome 8 bits Fast QP 38	109	ecae4208d653f001
+dots 70x53 Monochrome 8 bits Medium QP 38	114	e6422fb82e9b251e
+dots 70x53 Monochrome 8 bits Slow QP 38	108	181107a7c42fbc6e
+dots 70x53 Monochrome 8 bits Fastest QP 51	91	2b893f289c733770
+dots 70x53 Monochrome 8 bits Fast QP 51	90	ae558202857f978d
+dots 70x53 Monochrome 8 bits Medium QP 51	91	f5bbbd44c8dfa97b
+dots 70x53 Monochrome 8 bits Slow QP 51	94	158a8aa995831f8d
+dots 70x53 Monochrome 8 bits Fastest lossless	165	286f4103f8c37042
+dots 70x53 Monochrome 8 bits Fast lossless	158	e23701f9b58ce3b8
+dots 70x53 Monochrome 8 bits Medium lossless	158	e23701f9b58ce3b8
+dots 70x53 Monochrome 8 bits Slow lossless	149	82b7b0a30a99e611
+dots 70x53 Monochrome 10 bits Fastest QP 0	300	4a28f4f0f116b286
+dots 70x53 Monochrome 10 bits Fast QP 0	178	8780fc5e99fc4594
+dots 70x53 Monochrome 10 bits Medium QP 0	164	62a96c903041304f
+dots 70x53 Monochrome 10 bits Slow QP 0	166	c6902fce24d008fe
+dots 70x53 Monochrome 10 bits Fastest QP 14	226	7274b4ad3df6fa5c
+dots 70x53 Monochrome 10 bits Fast QP 14	164	f4b7aa4bf25ec094
+dots 70x53 Monochrome 10 bits Medium QP 14	151	70e5439ebc66d6a4
+dots 70x53 Monochrome 10 bits Slow QP 14	152	1dd9d51eb249c804
+dots 70x53 Monochrome 10 bits Fastest QP 26	179	cdb9d8cfd96fca24
+dots 70x53 Monochrome 10 bits Fast QP 26	143	7e44c185bd16bb19
+dots 70x53 Monochrome 10 bits Medium QP 26	135	e3abc945d6a8f497
+dots 70x53 Monochrome 10 bits Slow QP 26	135	cc088594f53eb17c
+dots 70x53 Monochrome 10 bits Fastest QP 38	115	f11feca9c555eb73
+dots 70x53 Monochrome 10 bits Fast QP 38	111	0cf950242c63829e
+dots 70x53 Monochrome 10 bits Medium QP 38	114	fb65741034a05e6b
+dots 70x53 Monochrome 10 bits Slow QP 38	107	c0c524230c5d916c
+dots 70x53 Monochrome 10 bits Fastest QP 51	92	568845185ced3bad
+dots 70x53 Monochrome 10 bits Fast QP 51	91	ded2f8fea085ac2a
+dots 70x53 Monochrome 10 bits Medium QP 51	91	8fa32c281409e4c8
+dots 70x53 Monochrome 10 bits Slow QP 51	94	1c13452d3a22acda
+dots 70x53 Monochrome 10 bits Fastest lossless	177	5cbc8bf211e7aaf7
+dots 70x53 Monochrome 10 bits Fast lossless	168	7f35d7a3afaae56e
+dots 70x53 Monochrome 10 bits Medium lossless	168	7f35d7a3afaae56e
+dots 70x53 Monochrome 10 bits Slow lossless	158	303b6459157dea6c
+stripes 1x1 Chroma420 8 bits Fastest QP 26	94	b0507a2427611d14
+stripes 1x1 Chroma422 10 bits Fast QP 38	92	9f8cab439b3b2705
+stripes 1x1 Chroma444 8 bits Medium QP 51	90	fcc144f2ea23cdaa
+stripes 1x1 Monochrome 8 bits Slow lossless	118	9a06480d16e4b0c6
+stripes 1x2 Chroma422 10 bits Fastest QP 38	91	98916095c0e5d9c9
+stripes 1x2 Chroma444 8 bits Fast QP 51	94	502b0de71d1adf8a
+stripes 1x2 Monochrome 8 bits Medium lossless	119	b18bf1f1baf4fb7f
+stripes 1x2 Chroma420 10 bits Slow QP 0	98	d80d046346ef5631
+stripes 2x1 Chroma444 8 bits Fastest QP 51	93	e223cf1a7edbc5b1
+stripes 2x1 Monochrome 8 bits Fast lossless	119	cd79bf54076a0a7f
+stripes 2x1 Chroma420 10 bits Medium QP 0	101	597a8ecfb03b9a2a
+stripes 2x1 Chroma422 8 bits Slow QP 14	96	01f0f83177e0d173
+stripes 3x3 Monochrome 8 bits Fastest lossless	118	a1f28d4199413ebe
+stripes 3x3 Chroma420 10 bits Fast QP 0	100	5b69294a33fc2a4d
+stripes 3x3 Chroma422 8 bits Medium QP 14	96	4992bbf457273be6
+stripes 3x3 Chroma444 8 bits Slow QP 26	93	613df26d094fec27
+stripes 1x200 Chroma420 10 bits Fastest QP 14	121	a0a7d09de991844b
+stripes 1x200 Chroma422 8 bits Fast QP 26	123	7a207286693ffeb0
+stripes 1x200 Chroma444 8 bits Medium QP 38	113	3065b7348f775b1a
+stripes 1x200 Monochrome 10 bits Slow QP 51	105	68993c097101c533
+stripes 200x1 Chroma422 8 bits Fastest QP 26	956	afb30cb26c90db33
+stripes 200x1 Chroma444 8 bits Fast QP 38	505	52edb4d4d60f01d6
+stripes 200x1 Monochrome 10 bits Medium QP 51	185	d03565e02e63ec57
+stripes 200x1 Chroma420 8 bits Slow lossless	2308	ae371e93c3edbb5d
+stripes 7x9 Chroma444 8 bits Fastest QP 38	116	b3963ee166e5d033
+stripes 7x9 Monochrome 10 bits Fast QP 51	93	ed0370055198d1ea
+stripes 7x9 Chroma420 8 bits Medium lossless	184	233d6487320e8b40
+stripes 7x9 Chroma422 8 bits Slow QP 0	134	ac0419d9b114c4e4
+stripes 8x8 Monochrome 10 bits Fastest QP 51	93	f1b5f468f88a3be3
+stripes 8x8 Chroma420 8 bits Fast lossless	180	422d297e3b62bc85
+stripes 8x8 Chroma422 8 bits Medium QP 0	150	304036367e9a419d
+stripes 8x8 Chroma444 10 bits Slow QP 14	133	fea99ee25a0b9aa5
+stripes 9x7 Chroma420 8 bits Fastest QP 0	141	41e818fd1cbeea51
+stripes 9x7 Chroma422 8 bits Fast QP 14	145	d6a70e3e083d0b12
+stripes 9x7 Chroma444 10 bits Medium QP 26	124	39187944552c5a35
+stripes 9x7 Monochrome 8 bits Slow QP 38	94	af0a85d286d4df7e
+stripes 15x16 Chroma422 8 bits Fastest QP 14	215	94a0b66852a2ed07
+stripes 15x16 Chroma444 10 bits Fast QP 26	154	850d909200d95d07
+stripes 15x16 Monochrome 8 bits Medium QP 38	104	2abbb68608fe7aa4
+stripes 15x16 Chroma420 8 bits Slow QP 51	101	d0418ed7a7f8285d
+stripes 17x16 Chroma444 10 bits Fastest QP 26	167	9071378e83d76b75
+stripes 17x16 Monochrome 8 bits Fast QP 38	106	6036c9df046014f1
+stripes 17x16 Chroma420 8 bits Medium QP 51	107	ff8cf41a5e7de368
+stripes 17x16 Chroma422 10 bits Slow lossless	340	7c8036e2996cda27
+stripes 31x33 Monochrome 8 bits Fastest QP 38	124	5ca36a5ed9d4173c
+stripes 31x33 Chroma420 8 bits Fast QP 51	122	06197f5a56fdcd54
+stripes 31x33 Chroma422 10 bits Medium lossless	789	e626e38be8b7e052
+stripes 31x33 Chroma444 8 bits Slow QP 0	345	d0e9f7630b49d98e
+stripes 32x32 Chroma420 8 bits Fastest lossless	512	f27516966e4edce3
+stripes 32x32 Chroma422 10 bits Fast QP 0	434	3be959a87e82dde1
+stripes 32x32 Chroma444 8 bits Medium QP 14	284	9b24c0490d1408d7
+stripes 32x32 Monochrome 8 bits Slow QP 26	129	4419252afeba2e75
+stripes 33x31 Chroma422 10 bits Fastest QP 0	441	92bfd221f776cbeb
+stripes 33x31 Chroma444 8 bits Fast QP 14	244	b215092945d61ec6
+stripes 33x31 Monochrome 8 bits Medium QP 26	124	ab5700dd57e5f507
+stripes 33x31 Chroma420 10 bits Slow QP 38	149	ba5ab67f39bfc7ce
+stripes 63x65 Chroma444 8 bits Fastest QP 14	491	7ded097968e0a39c
+stripes 63x65 Monochrome 8 bits Fast QP 26	179	b2238afdee03403a
+stripes 63x65 Chroma420 10 bits Medium QP 38	194	9db100e8eb2d6c25
+stripes 63x65 Chroma422 8 bits Slow QP 51	195	aac3ca851db78851
+stripes 64x64 Monochrome 8 bits Fastest QP 26	204	460314e85590b820
+stripes 64x64 Chroma420 10 bits Fast QP 38	190	aa1fade617a0d883
+stripes 64x64 Chroma422 8 bits Medium QP 51	179	bb12e591e0037900
+stripes 64x64 Chroma444 8 bits Slow lossless	348	dbae35d546630666
+stripes 65x63 Chroma420 10 bits Fastest QP 51	184	c2b6239f0c81b292
+stripes 65x63 Chroma422 8 bits Fast lossless	1284	a4738b7b241e1eee
+stripes 65x63 Chroma444 8 bits Medium QP 0	550	30a81d2d25e22bf8
+stripes 65x63 Monochrome 10 bits Slow QP 14	238	f8ad814b7860d09d
+stripes 127x5 Chroma422 8 bits Fastest lossless	2399	d9ad56ff0ebf268f
+stripes 127x5 Chroma444 8 bits Fast QP 0	926	5034a761fa694edd
+stripes 127x5 Monochrome 10 bits Medium QP 14	313	8b097b3851983cc6
+stripes 127x5 Chroma420 8 bits Slow QP 26	408	15352a877de146a0
+stripes 5x129 Chroma444 8 bits Fastest QP 0	186	24c4bdd8753efeb1
+stripes 5x129 Monochrome 10 bits Fast QP 14	115	8c3464e7cc75ca7a
+stripes 5x129 Chroma420 8 bits Medium QP 26	116	eed01436dffba868
+stripes 5x129 Chroma422 8 bits Slow QP 38	117	bb17b9ea44e34ace
+stripes 100x76 Monochrome 10 bits Fastest QP 14	351	5ed36dbf7877dd13
+stripes 100x76 Chroma420 8 bits Fast QP 26	349	80d1eddd5ba86cbd
+stripes 100x76 Chroma422 8 bits Medium QP 38	318	0e1a5c960d2bdf92
+stripes 100x76 Chroma444 10 bits Slow QP 51	224	43ea4327d7a96397
+stripes 255x257 Chroma420 8 bits Fastest QP 38	707	72db8a4cd18bffbb
+stripes 255x257 Chroma422 8 bits Fast QP 51	477	9a1d62e34d3c7b45
+stripes 255x257 Chroma444 10 bits Medium lossless	1031	337e259f853fef9e
+stripes 255x257 Monochrome 8 bits Slow QP 0	739	3ac9b8341d2db604
+stripes 1025x3 Chroma422 8 bits Fastest QP 51	637	d90f4835389a62cb
+stripes 1025x3 Chroma444 10 bits Fast lossless	3065	0c898fdb33a668a8
+stripes 1025x3 Monochrome 8 bits Medium QP 0	2257	a6fb8e17bc209d01
+stripes 1025x3 Chroma420 8 bits Slow QP 14	3512	aa8a9455a53cf130
+stripes 3x1025 Chroma444 10 bits Fastest lossless	334	9b9c177ff702cc55
+stripes 3x1025 Monochrome 8 bits Fast QP 0	111	3c9558a56611b98b
+stripes 3x1025 Chroma420 8 bits Medium QP 14	125	98aa255c8726a94f
+stripes 3x1025 Chroma422 10 bits Slow QP 26	250	2237ecb984618988
+stripes 511x65 Monochrome 8 bits Fastest QP 0	1281	d2efb5b0c60952d7
+stripes 511x65 Chroma420 8 bits Fast QP 14	2038	3b483ab65095a289
+stripes 511x65 Chroma422 10 bits Medium QP 26	1610	9016f585530c772f
+stripes 511x65 Chroma444 8 bits Slow QP 38	1309	e01881203ef292a5
+stripes 320x240 Chroma420 8 bits Fastest QP 26	1164	ac4a973754923ff1
+stripes 320x240 Chroma422 10 bits Fast QP 38	1130	e98459478f8bc794
+stripes 320x240 Chroma444 8 bits Medium QP 51	488	ebb0b35f5a233507
+stripes 320x240 Monochrome 8 bits Slow lossless	519	f77c15c9e8edce59
+stripes 640x416 Chroma422 10 bits Fastest QP 38	2087	3cdcf86093bf89cb
+stripes 640x416 Chroma444 8 bits Fast QP 51	911	5010621f7a818f0d
+stripes 640x416 Monochrome 8 bits Medium lossless	892	513e456ac4c4609a
+stripes 640x416 Chroma420 10 bits Slow QP 0	3366	478950463c4c6bec
+stripes 70x53 Chroma420 8 bits Fastest QP 0	451	5f3adcc2db53782a
+stripes 70x53 Chroma420 8 bits Fast QP 0	491	c2ccd5899a8b4803
+stripes 70x53 Chroma420 8 bits Medium QP 0	490	16869151f39841d6
+stripes 70x53 Chroma420 8 bits Slow QP 0	469	5d916dcce950f3b9
+stripes 70x53 Chroma420 8 bits Fastest QP 14	429	f331ab3a7de303fb
+stripes 70x53 Chroma420 8 bits Fast QP 14	360	cdf0114aa9610fd4
+stripes 70x53 Chroma420 8 bits Medium QP 14	358	87186c4fbbc50782
+stripes 70x53 Chroma420 8 bits Slow QP 14	409	eb14f5c9f57c6692
+stripes 70x53 Chroma420 8 bits Fastest QP 26	296	ea9889eaf14f8dca
+stripes 70x53 Chroma420 8 bits Fast QP 26	272	501da5b69ff638f5
+stripes 70x53 Chroma420 8 bits Medium QP 26	271	9830e89eed4614fd
+stripes 70x53 Chroma420 8 bits Slow QP 26	305	bc925095dccde14f
+stripes 70x53 Chroma420 8 bits Fastest QP 38	245	5a816f003aad44dd
+stripes 70x53 Chroma420 8 bits Fast QP 38	214	8cffefd910587cab
+stripes 70x53 Chroma420 8 bits Medium QP 38	217	166b43cf814ddd6e
+stripes 70x53 Chroma420 8 bits Slow QP 38	237	3a9e433b7fd25f98
+stripes 70x53 Chroma420 8 bits Fastest QP 51	202	21d8967f7fbe5347
+stripes 70x53 Chroma420 8 bits Fast QP 51	181	ec1021294bf9d0a5
+stripes 70x53 Chroma420 8 bits Medium QP 51	179	3f5dc5b89bfbf314
+stripes 70x53 Chroma420 8 bits Slow QP 51	171	8309a30b8a68e4e0
+stripes 70x53 Chroma420 8 bits Fastest lossless	1056	ba29a4312101c290
+stripes 70x53 Chroma420 8 bits Fast lossless	1056	ba29a4312101c290
+stripes 70x53 Chroma420 8 bits Medium lossless	933	0ee8f67b65abce7e
+stripes 70x53 Chroma420 8 bits Slow lossless	933	0ee8f67b65abce7e
+stripes 70x53 Chroma420 10 bits Fastest QP 0	521	77ea073c35a023b7
+stripes 70x53 Chroma420 10 bits Fast QP 0	498	f904e1eec191108b
+stripes 70x53 Chroma420 10 bits Medium QP 0	495	8b7f24d65af04dc1
+stripes 70x53 Chroma420 10 bits Slow QP 0	506	8da3c21795f6d5f2
+stripes 70x53 Chroma420 10 bits Fastest QP 14	421	acb1d2b0694398cb
+stripes 70x53 Chroma420 10 bits Fast QP 14	357	bd3d52678d9ca973
+stripes 70x53 Chroma420 10 bits Medium QP 14	362	7006741fa088f4f2
+stripes 70x53 Chroma420 10 bits Slow QP 14	403	5dfa08799982cb9a
+stripes 70x53 Chroma420 10 bits Fastest QP 26	299	2379ee5d5f41f3ae
+stripes 70x53 Chroma420 10 bits Fast QP 26	271	fbcba542f0b4595e
+stripes 70x53 Chroma420 10 bits Medium QP 26	270	ca6ede3c9de1812f
+stripes 70x53 Chroma420 10 bits Slow QP 26	311	493b8426df766d44
+stripes 70x53 Chroma420 10 bits Fastest QP 38	242	3c24340956c0db7d
+stripes 70x53 Chroma420 10 bits Fast QP 38	211	9744530be90da859
+stripes 70x53 Chroma420 10 bits Medium QP 38	211	2e40fc7c907e87b5
+stripes 70x53 Chroma420 10 bits Slow QP 38	238	7749b4dac271aa60
+stripes 70x53 Chroma420 10 bits Fastest QP 51	203	062e2e36e225c3d2
+stripes 70x53 Chroma420 10 bits Fast QP 51	182	9c3c250c38fbeced
+stripes 70x53 Chroma420 10 bits Medium QP 51	180	dafd94421fdd7b99
+stripes 70x53 Chroma420 10 bits Slow QP 51	169	21d7d9e331e69243
+stripes 70x53 Chroma420 10 bits Fastest lossless	1419	f6055677771a4426
+stripes 70x53 Chroma420 10 bits Fast lossless	1419	f6055677771a4426
+stripes 70x53 Chroma420 10 bits Medium lossless	1170	9c81a1d8bdf8e21d
+stripes 70x53 Chroma420 10 bits Slow lossless	1170	9c81a1d8bdf8e21d
+stripes 70x53 Chroma422 8 bits Fastest QP 0	773	602833853e1a6b25
+stripes 70x53 Chroma422 8 bits Fast QP 0	773	602833853e1a6b25
+stripes 70x53 Chroma422 8 bits Medium QP 0	736	1c4ffa027897c4cf
+stripes 70x53 Chroma422 8 bits Slow QP 0	476	b9699844cadbb93c
+stripes 70x53 Chroma422 8 bits Fastest QP 14	670	b13ae7703a86ad2e
+stripes 70x53 Chroma422 8 bits Fast QP 14	670	b13ae7703a86ad2e
+stripes 70x53 Chroma422 8 bits Medium QP 14	431	a7e410539269072d
+stripes 70x53 Chroma422 8 bits Slow QP 14	409	a11b5f8419371839
+stripes 70x53 Chroma422 8 bits Fastest QP 26	476	18db2bd1364ae4ad
+stripes 70x53 Chroma422 8 bits Fast QP 26	476	18db2bd1364ae4ad
+stripes 70x53 Chroma422 8 bits Medium QP 26	366	857b8bacfe75dd57
+stripes 70x53 Chroma422 8 bits Slow QP 26	307	2dd15c0d494770bc
+stripes 70x53 Chroma422 8 bits Fastest QP 38	322	eed1f9a331477b25
+stripes 70x53 Chroma422 8 bits Fast QP 38	322	eed1f9a331477b25
+stripes 70x53 Chroma422 8 bits Medium QP 38	242	83ce6e76fd94ff37
+stripes 70x53 Chroma422 8 bits Slow QP 38	242	83ce6e76fd94ff37
+stripes 70x53 Chroma422 8 bits Fastest QP 51	202	11633f7a30559c8c
+stripes 70x53 Chroma422 8 bits Fast QP 51	202	11633f7a30559c8c
+stripes 70x53 Chroma422 8 bits Medium QP 51	183	a0a579d741ca9fdc
+stripes 70x53 Chroma422 8 bits Slow QP 51	183	a0a579d741ca9fdc
+stripes 70x53 Chroma422 8 bits Fastest lossless	1438	59d826c2ab15e0ee
+stripes 70x53 Chroma422 8 bits Fast lossless	1438	59d826c2ab15e0ee
+stripes 70x53 Chroma422 8 bits Medium lossless	1286	6235ba96e2076ab2
+stripes 70x53 Chroma422 8 bits Slow lossless	942	2714fbc9b8c0e306
+stripes 70x53 Chroma422 10 bits Fastest QP 0	887	3c536e2e08422a1a
+stripes 70x53 Chroma422 10 bits Fast QP 0	887	3c536e2e08422a1a
+stripes 70x53 Chroma422 10 bits Medium QP 0	676	df9eee2eb0929958
+stripes 70x53 Chroma422 10 bits Slow QP 0	586	75c3d0c2b9adf337
+stripes 70x53 Chroma422 10 bits Fastest QP 14	678	4ddf4b8dd357b9ea
+stripes 70x53 Chroma422 10 bits Fast QP 14	678	4ddf4b8dd357b9ea
+stripes 70x53 Chroma422 10 bits Medium QP 14	479	839a4485c7a9c17b
+stripes 70x53 Chroma422 10 bits Slow QP 14	400	bb001df407787102
+stripes 70x53 Chroma422 10 bits Fastest QP 26	504	24e783f640b702de
+stripes 70x53 Chroma422 10 bits Fast QP 26	504	24e783f640b702de
+stripes 70x53 Chroma422 10 bits Medium QP 26	390	a2bb379c17022c92
+stripes 70x53 Chroma422 10 bits Slow QP 26	307	54bbeca3fcb88272
+stripes 70x53 Chroma422 10 bits Fastest QP 38	350	5e82b7fdf54f6948
+stripes 70x53 Chroma422 10 bits Fast QP 38	350	5e82b7fdf54f6948
+stripes 70x53 Chroma422 10 bits Medium QP 38	251	0fdd98aa8ce326af
+stripes 70x53 Chroma422 10 bits Slow QP 38	251	0fdd98aa8ce326af
+stripes 70x53 Chroma422 10 bits Fastest QP 51	200	d1ddd579c93af9db
+stripes 70x53 Chroma422 10 bits Fast QP 51	200	d1ddd579c93af9db
+stripes 70x53 Chroma422 10 bits Medium QP 51	181	cfb42491d0297e15
+stripes 70x53 Chroma422 10 bits Slow QP 51	181	cfb42491d0297e15
+stripes 70x53 Chroma422 10 bits Fastest lossless	1958	3a775deb2f2fd97d
+stripes 70x53 Chroma422 10 bits Fast lossless	1958	3a775deb2f2fd97d
+stripes 70x53 Chroma422 10 bits Medium lossless	1643	50b389f97d5bb286
+stripes 70x53 Chroma422 10 bits Slow lossless	1179	b1c4d4d3543220f7
+stripes 70x53 Chroma444 8 bits Fastest QP 0	612	50c3c1e82b74a06e
+stripes 70x53 Chroma444 8 bits Fast QP 0	648	38603a11f79998c8
+stripes 70x53 Chroma444 8 bits Medium QP 0	632	632e539ec2eac8e0
+stripes 70x53 Chroma444 8 bits Slow QP 0	632	6e6d4812bcf22c1d
+stripes 70x53 Chroma444 8 bits Fastest QP 14	589	a33ae3fae1ea2771
+stripes 70x53 Chroma444 8 bits Fast QP 14	475	01ee4b6d40ef79ac
+stripes 70x53 Chroma444 8 bits Medium QP 14	519	7c0c92ac66dd7999
+stripes 70x53 Chroma444 8 bits Slow QP 14	518	316fbbaf635dc6b7
+stripes 70x53 Chroma444 8 bits Fastest QP 26	375	8a9e4d96caeb2ba4
+stripes 70x53 Chroma444 8 bits Fast QP 26	346	3eaa1593b77d54d2
+stripes 70x53 Chroma444 8 bits Medium QP 26	383	cb652fba99d71354
+stripes 70x53 Chroma444 8 bits Slow QP 26	383	cb652fba99d71354
+stripes 70x53 Chroma444 8 bits Fastest QP 38	291	971b71d39b6905a5
+stripes 70x53 Chroma444 8 bits Fast QP 38	268	23acd58e80fa77af
+stripes 70x53 Chroma444 8 bits Medium QP 38	282	8ab402f330ff2aaf
+stripes 70x53 Chroma444 8 bits Slow QP 38	282	8ab402f330ff2aaf
+stripes 70x53 Chroma444 8 bits Fastest QP 51	223	a000ffc332d1ab4e
+stripes 70x53 Chroma444 8 bits Fast QP 51	201	990ddaea0a029cfc
+stripes 70x53 Chroma444 8 bits Medium QP 51	187	189727eb36c2c415
+stripes 70x53 Chroma444 8 bits Slow QP 51	187	189727eb36c2c415
+stripes 70x53 Chroma444 8 bits Fastest lossless	371	fd359a434bd0b644
+stripes 70x53 Chroma444 8 bits Fast lossless	371	fd359a434bd0b644
+stripes 70x53 Chroma444 8 bits Medium lossless	371	fd359a434bd0b644
+stripes 70x53 Chroma444 8 bits Slow lossless	371	fd359a434bd0b644
+stripes 70x53 Chroma444 10 bits Fastest QP 0	697	65133b5951afe4e7
+stripes 70x53 Chroma444 10 bits Fast QP 0	673	890bc31a8145a32b
+stripes 70x53 Chroma444 10 bits Medium QP 0	1662	328821770cd9d3bb
+stripes 70x53 Chroma444 10 bits Slow QP 0	1665	be72d042f18d4fe1
+stripes 70x53 Chroma444 10 bits Fastest QP 14	566	4f2106d501f8bdb4
+stripes 70x53 Chroma444 10 bits Fast QP 14	481	feca72fee70b0087
+stripes 70x53 Chroma444 10 bits Medium QP 14	514	01bb137b6cdeb171
+stripes 70x53 Chroma444 10 bits Slow QP 14	514	3c17677c6200bf79
+stripes 70x53 Chroma444 10 bits Fastest QP 26	372	dc3cf7ea17af1c3f
+stripes 70x53 Chroma444 10 bits Fast QP 26	345	5c4f04cc6f2d5806
+stripes 70x53 Chroma444 10 bits Medium QP 26	390	548bbb8679686216
+stripes 70x53 Chroma444 10 bits Slow QP 26	390	548bbb8679686216
+stripes 70x53 Chroma444 10 bits Fastest QP 38	287	c423ad0d595898b8
+stripes 70x53 Chroma444 10 bits Fast QP 38	250	f0c738475f11f5d9
+stripes 70x53 Chroma444 10 bits Medium QP 38	295	8585673031a96546
+stripes 70x53 Chroma444 10 bits Slow QP 38	295	8585673031a96546
+stripes 70x53 Chroma444 10 bits Fastest QP 51	225	a84b3c495dc84cf7
+stripes 70x53 Chroma444 10 bits Fast QP 51	200	45e627e34292b65a
+stripes 70x53 Chroma444 10 bits Medium QP 51	183	50cf48644c25088f
+stripes 70x53 Chroma444 10 bits Slow QP 51	183	50cf48644c25088f
+stripes 70x53 Chroma444 10 bits Fastest lossless	433	992968a4eee52600
+stripes 70x53 Chroma444 10 bits Fast lossless	433	992968a4eee52600
+stripes 70x53 Chroma444 10 bits Medium lossless	433	992968a4eee52600
+stripes 70x53 Chroma444 10 bits Slow lossless	433	992968a4eee52600
+stripes 70x53 Monochrome 8 bits Fastest QP 0	280	a0ee2e37f372e5ad
+stripes 70x53 Monochrome 8 bits Fast QP 0	294	cd8288142059f203
+stripes 70x53 Monochrome 8 bits Medium QP 0	296	2c4e7df5d190ae9c
+stripes 70x53 Monochrome 8 bits Slow QP 0	287	d0cf43286cc9dbfb
+stripes 70x53 Monochrome 8 bits Fastest QP 14	274	c18f45d253069410
+stripes 70x53 Monochrome 8 bits Fast QP 14	234	5fb54cc981b988bb
+stripes 70x53 Monochrome 8 bits Medium QP 14	236	f1b5873f4a55c5aa
+stripes 70x53 Monochrome 8 bits Slow QP 14	261	1794c13411216a23
+stripes 70x53 Monochrome 8 bits Fastest QP 26	194	0459f537127b0a68
+stripes 70x53 Monochrome 8 bits Fast QP 26	179	131e5e54aada4fa1
+stripes 70x53 Monochrome 8 bits Medium QP 26	182	76d3f167f9d89037
+stripes 70x53 Monochrome 8 bits Slow QP 26	199	31a202f2a130c4e2
+stripes 70x53 Monochrome 8 bits Fastest QP 38	170	214bf39d561f4fbb
+stripes 70x53 Monochrome 8 bits Fast QP 38	152	a5a9fffe6f314302
+stripes 70x53 Monochrome 8 bits Medium QP 38	152	a1740009088b908a
+stripes 70x53 Monochrome 8 bits Slow QP 38	162	5acb1dc64655b4c3
+stripes 70x53 Monochrome 8 bits Fastest QP 51	140	702c218c747a59ac
+stripes 70x53 Monochrome 8 bits Fast QP 51	132	6fb17b98d2214fbb
+stripes 70x53 Monochrome 8 bits Medium QP 51	134	12dda9b2b78d2ef0
+stripes 70x53 Monochrome 8 bits Slow QP 51	129	906bb3251f3c98fa
+stripes 70x53 Monochrome 8 bits Fastest lossless	229	d657c64cad147694
+stripes 70x53 Monochrome 8 bits Fast lossless	229	d657c64cad147694
+stripes 70x53 Monochrome 8 bits Medium lossless	229	d657c64cad147694
+stripes 70x53 Monochrome 8 bits Slow lossless	229	d657c64cad147694
+stripes 70x53 Monochrome 10 bits Fastest QP 0	326	680eb1fc77342825
+stripes 70x53 Monochrome 10 bits Fast QP 0	301	42f48864302dcbc8
+stripes 70x53 Monochrome 10 bits Medium QP 0	306	af8b2a985f49c886
+stripes 70x53 Monochrome 10 bits Slow QP 0	323	55a468b3f1dc7ca9
+stripes 70x53 Monochrome 10 bits Fastest QP 14	269	84351cba94d5d12d
+stripes 70x53 Monochrome 10 bits Fast QP 14	229	3103a9f891637033
+stripes 70x53 Monochrome 10 bits Medium QP 14	231	5bb30850c9338b15
+stripes 70x53 Monochrome 10 bits Slow QP 14	253	8d9758fc640627d5
+stripes 70x53 Monochrome 10 bits Fastest QP 26	192	d490992d97be0cd5
+stripes 70x53 Monochrome 10 bits Fast QP 26	180	137da43e57d927a8
+stripes 70x53 Monochrome 10 bits Medium QP 26	182	24350e57f252e4cc
+stripes 70x53 Monochrome 10 bits Slow QP 26	198	95aeda8cadeffa8b
+stripes 70x53 Monochrome 10 bits Fastest QP 38	167	3f05f618e1f731b9
+stripes 70x53 Monochrome 10 bits Fast QP 38	149	846a3f52306734da
+stripes 70x53 Monochrome 10 bits Medium QP 38	149	694235f8fa005cef
+stripes 70x53 Monochrome 10 bits Slow QP 38	163	f2167b0e7a5e3c96
+stripes 70x53 Monochrome 10 bits Fastest QP 51	142	473ba407a6a8b2bb
+stripes 70x53 Monochrome 10 bits Fast QP 51	133	e3ec6497f2b7c340
+stripes 70x53 Monochrome 10 bits Medium QP 51	134	00aba7825c1c0a71
+stripes 70x53 Monochrome 10 bits Slow QP 51	127	9e692c0b0170c133
+stripes 70x53 Monochrome 10 bits Fastest lossless	257	4dcfa9fcb59d4fe5
+stripes 70x53 Monochrome 10 bits Fast lossless	257	4dcfa9fcb59d4fe5
+stripes 70x53 Monochrome 10 bits Medium lossless	257	4dcfa9fcb59d4fe5
+stripes 70x53 Monochrome 10 bits Slow lossless	257	4dcfa9fcb59d4fe5
+photo 1x1 Chroma422 10 bits Fastest QP 38	93	136ff61d9908bffe
+photo 1x1 Chroma444 8 bits Fast QP 51	95	6fca671344bb7182
+photo 1x1 Monochrome 8 bits Medium lossless	119	2b24d1ae62bf3eda
+photo 1x1 Chroma420 10 bits Slow QP 0	99	51847c2818ce1df2
+photo 1x2 Chroma444 8 bits Fastest QP 51	93	c35c7f07b33d1222
+photo 1x2 Monochrome 8 bits Fast lossless	138	3504fe8460f87faa
+photo 1x2 Chroma420 10 bits Medium QP 0	119	fe51221793eeb2d9
+photo 1x2 Chroma422 8 bits Slow QP 14	102	dffd88c6f58a455c
+photo 2x1 Monochrome 8 bits Fastest lossless	162	80365d0e87525a38
+photo 2x1 Chroma420 10 bits Fast QP 0	120	7149e6b639734ffa
+photo 2x1 Chroma422 8 bits Medium QP 14	101	c09eec42e6508367
+photo 2x1 Chroma444 8 bits Slow QP 26	94	2adadddfc6f5a0a1
+photo 3x3 Chroma420 10 bits Fastest QP 0	151	00a758c89717812a
+photo 3x3 Chroma422 8 bits Fast QP 14	106	2f6d2b5233039718
+photo 3x3 Chroma444 8 bits Medium QP 26	94	ee03d259aa358eb2
+photo 3x3 Monochrome 10 bits Slow QP 38	88	7e8168f6bc800c7e
+photo 1x200 Chroma422 8 bits Fastest QP 26	150	ec6dfb567f0ae93f
+photo 1x200 Chroma444 8 bits Fast QP 38	117	c714a2b677389548
+photo 1x200 Monochrome 10 bits Medium QP 51	96	7be8c6c28e465dca
+photo 1x200 Chroma420 8 bits Slow lossless	919	be994c885f7f627d
+photo 200x1 Chroma444 8 bits Fastest QP 38	142	769bee745055462e
+photo 200x1 Monochrome 10 bits Fast QP 51	97	c7895a918679d1c8
+photo 200x1 Chroma420 8 bits Medium lossless	877	0353c59b1bcb529f
+photo 200x1 Chroma422 8 bits Slow QP 0	486	a60f917f794a8c29
+photo 7x9 Monochrome 10 bits Fastest QP 51	88	02966dd7fa9145d2
+photo 7x9 Chroma420 8 bits Fast lossless	215	b921bd1171d574f4
+photo 7x9 Chroma422 8 bits Medium QP 0	187	03346a20663cd5ed
+photo 7x9 Chroma444 10 bits Slow QP 14	147	6d3e4537438068eb
+photo 8x8 Chroma420 8 bits Fastest lossless	187	c4946bfd52867be0
+photo 8x8 Chroma422 8 bits Fast QP 0	163	ee6cde3686d1f833
+photo 8x8 Chroma444 10 bits Medium QP 14	132	0ce397c29a3f965a
+photo 8x8 Monochrome 8 bits Slow QP 26	85	cec1eb5e2987d7ef
+photo 9x7 Chroma422 8 bits Fastest QP 14	128	853210ff491a198c
+photo 9x7 Chroma444 10 bits Fast QP 26	102	b6c7bfc880dc5df0
+photo 9x7 Monochrome 8 bits Medium QP 38	88	e3d8504081d842a7
+photo 9x7 Chroma420 8 bits Slow QP 51	90	e7880c0df6896c81
+photo 15x16 Chroma444 10 bits Fastest QP 26	152	246ae15bbaec81a1
+photo 15x16 Monochrome 8 bits Fast QP 38	96	e9f595c37e27e1ed
+photo 15x16 Chroma420 8 bits Medium QP 51	93	5520ff72d82c7f30
+photo 15x16 Chroma422 10 bits Slow lossless	539	7ea67f07904afc8e
+photo 17x16 Monochrome 8 bits Fastest QP 38	101	7e9b59f7076c3034
+photo 17x16 Chroma420 8 bits Fast QP 51	96	5c48cbea0da4f187
+photo 17x16 Chroma422 10 bits Medium lossless	681	ac32416cd1f93661
+photo 17x16 Chroma444 8 bits Slow QP 0	529	e88f731cbb9997bc
+photo 31x33 Chroma420 8 bits Fastest QP 51	100	05d7f857f89d04e2
+photo 31x33 Chroma422 10 bits Fast lossless	1836	575934d50e85bf14
+photo 31x33 Chroma444 8 bits Medium QP 0	1649	c231e26ef4d84b6f
+photo 31x33 Monochrome 8 bits Slow QP 14	344	527db2ce3d05fb7c
+photo 32x32 Chroma422 10 bits Fastest QP 0	1159	a0565e8b888d58c2
+photo 32x32 Chroma444 8 bits Fast QP 14	484	0a76fba9fea2d98a
+photo 32x32 Monochrome 8 bits Medium QP 26	136	56c08f258454b5bf
+photo 32x32 Chroma420 10 bits Slow QP 38	110	200aa5ca75852be6
+photo 33x31 Chroma444 8 bits Fastest QP 14	745	a110a34e844a6b93
+photo 33x31 Monochrome 8 bits Fast QP 26	152	1b3948e61d69b1f6
+photo 33x31 Chroma420 10 bits Medium QP 38	125	cdba4f373f712e1c
+photo 33x31 Chroma422 8 bits Slow QP 51	99	4ba34104212cbde5
+photo 63x65 Monochrome 8 bits Fastest QP 26	285	5ddb28452dad4a0c
+photo 63x65 Chroma420 10 bits Fast QP 38	139	6d1c463769e432b7
+photo 63x65 Chroma422 8 bits Medium QP 51	114	021fba14e3ffa6e9
+photo 63x65 Chroma444 8 bits Slow lossless	5564	ff9f73fdb480eb0b
+photo 64x64 Chroma420 10 bits Fastest QP 38	158	f0a534bb98dc6ac7
+photo 64x64 Chroma422 8 bits Fast QP 51	106	8bf334e55d0776ba
+photo 64x64 Chroma444 8 bits Medium lossless	5401	f59e879f5dfffda2
+photo 64x64 Monochrome 10 bits Slow QP 0	2179	12cb8defb5a1420b
+photo 65x63 Chroma422 8 bits Fastest lossless	4103	154fdccfd99bb0ac
+photo 65x63 Chroma444 8 bits Fast QP 0	5706	60078ed528050cb7
+photo 65x63 Monochrome 10 bits Medium QP 14	835	98029ec1570aa34a
+photo 65x63 Chroma420 8 bits Slow QP 26	304	c9377ba3398e2560
+photo 127x5 Chroma444 8 bits Fastest QP 0	1535	5dc0d7a922c04386
+photo 127x5 Monochrome 10 bits Fast QP 14	299	400d09d8ca58a511
+photo 127x5 Chroma420 8 bits Medium QP 26	187	479178761461190e
+photo 127x5 Chroma422 8 bits Slow QP 38	115	2515baa930f166d5
+photo 5x129 Monochrome 10 bits Fastest QP 14	384	57ea657b23daa5fc
+photo 5x129 Chroma420 8 bits Fast QP 26	161	5ae6ed6d4f155a02
+photo 5x129 Chroma422 8 bits Medium QP 38	112	17bd378c14760169
+photo 5x129 Chroma444 10 bits Slow QP 51	106	4e53c1e7a566e0db
+photo 100x76 Chroma420 8 bits Fastest QP 26	574	5fa67503c0e8b97f
+photo 100x76 Chroma422 8 bits Fast QP 38	191	9c3af8426298d244
+photo 100x76 Chroma444 10 bits Medium QP 51	121	e50d10097b94d134
+photo 100x76 Monochrome 8 bits Slow lossless	3404	739f997123f1ff51
+photo 255x257 Chroma422 8 bits Fastest QP 51	226	a7b6b016d60605e4
+photo 255x257 Chroma444 10 bits Fast lossless	136278	551100f4b746823d
+photo 255x257 Monochrome 8 bits Medium QP 0	31176	38ae4090401ea2f9
+photo 255x257 Chroma420 8 bits Slow QP 14	18177	340a4835d01dc673
+photo 1025x3 Chroma444 10 bits Fastest lossless	6027	61978e12b2dd119d
+photo 1025x3 Monochrome 8 bits Fast QP 0	1395	e2411af7ee369fef
+photo 1025x3 Chroma420 8 bits Medium QP 14	1339	41549fed821f36d4
+photo 1025x3 Chroma422 10 bits Slow QP 26	249	8307f46ec45ca217
+photo 3x1025 Monochrome 8 bits Fastest QP 0	2610	e0ff4074b57bef7a
+photo 3x1025 Chroma420 8 bits Fast QP 14	1613	b356e82b513296e0
+photo 3x1025 Chroma422 10 bits Medium QP 26	346	68037a2f78bec134
+photo 3x1025 Chroma444 8 bits Slow QP 38	240	9148c1c6acacf281
+photo 511x65 Chroma420 8 bits Fastest QP 14	8714	b42f027fd64353ea
+photo 511x65 Chroma422 10 bits Fast QP 26	724	c63e05b3798b3ab9
+photo 511x65 Chroma444 8 bits Medium QP 38	249	431f37dcb6ded4c5
+photo 511x65 Monochrome 8 bits Slow QP 51	131	ed4b1c8ffdfbfed0
+photo 320x240 Chroma422 10 bits Fastest QP 38	477	00e11c0375634f88
+photo 320x240 Chroma444 8 bits Fast QP 51	192	dd4f64e8d7a49594
+photo 320x240 Monochrome 8 bits Medium lossless	31823	1cc92961d7735226
+photo 320x240 Chroma420 10 bits Slow QP 0	55598	527eba5f7f96f7f0
+photo 640x416 Chroma444 8 bits Fastest QP 51	446	705108f5fd4704d3
+photo 640x416 Monochrome 8 bits Fast lossless	82383	7c3289699e6e84bf
+photo 640x416 Chroma420 10 bits Medium QP 0	156720	51eaf76c90eaf95d
+photo 640x416 Chroma422 8 bits Slow QP 14	87026	e6708b27b2fb1b81
+photo 70x53 Chroma420 8 bits Fastest QP 0	3292	edc27d42a5f2c45f
+photo 70x53 Chroma420 8 bits Fast QP 0	3160	b44813afeb7b1ebb
+photo 70x53 Chroma420 8 bits Medium QP 0	3185	ec42290b4499e609
+photo 70x53 Chroma420 8 bits Slow QP 0	3064	a47069dfd419944c
+photo 70x53 Chroma420 8 bits Fastest QP 14	1513	8e56a4cdadccd197
+photo 70x53 Chroma420 8 bits Fast QP 14	1413	d52733c818fccd43
+photo 70x53 Chroma420 8 bits Medium QP 14	1355	a587cdeed931f1f7
+photo 70x53 Chroma420 8 bits Slow QP 14	1340	625c3ea554c7b575
+photo 70x53 Chroma420 8 bits Fastest QP 26	419	739a826443588622
+photo 70x53 Chroma420 8 bits Fast QP 26	358	b7ebd556112eb69e
+photo 70x53 Chroma420 8 bits Medium QP 26	328	ea4b402bde749ba7
+photo 70x53 Chroma420 8 bits Slow QP 26	295	dc64402cfbc1a495
+photo 70x53 Chroma420 8 bits Fastest QP 38	183	cae015b486bd5b5b
+photo 70x53 Chroma420 8 bits Fast QP 38	151	3986911fca1b996d
+photo 70x53 Chroma420 8 bits Medium QP 38	147	adbc9726c4358030
+photo 70x53 Chroma420 8 bits Slow QP 38	138	54a9e4ab5181de99
+photo 70x53 Chroma420 8 bits Fastest QP 51	122	bd16c6fd36c56615
+photo 70x53 Chroma420 8 bits Fast QP 51	116	8a0fdd29b2b64087
+photo 70x53 Chroma420 8 bits Medium QP 51	114	e9ff6c3559958084
+photo 70x53 Chroma420 8 bits Slow QP 51	111	f3de9062c3abc030
+photo 70x53 Chroma420 8 bits Fastest lossless	2833	71226d88c974e23f
+photo 70x53 Chroma420 8 bits Fast lossless	2833	71226d88c974e23f
+photo 70x53 Chroma420 8 bits Medium lossless	2797	dc37e41d0e0b31d4
+photo 70x53 Chroma420 8 bits Slow lossless	2792	9a5ec1db7d5f50f5
+photo 70x53 Chroma420 10 bits Fastest QP 0	3406	7880b56e1b348e68
+photo 70x53 Chroma420 10 bits Fast QP 0	3295	60f065097476469a
+photo 70x53 Chroma420 10 bits Medium QP 0	3321	5bf4fe575c599ada
+photo 70x53 Chroma420 10 bits Slow QP 0	3201	62f3a669e30038a1
+photo 70x53 Chroma420 10 bits Fastest QP 14	1524	93543be96701af53
+photo 70x53 Chroma420 10 bits Fast QP 14	1377	ea0de854caef31aa
+photo 70x53 Chroma420 10 bits Medium QP 14	1353	f2a78d25e742d657
+photo 70x53 Chroma420 10 bits Slow QP 14	1304	a75b0a57f812b7ad
+photo 70x53 Chroma420 10 bits Fastest QP 26	424	b6dc23d7302a874b
+photo 70x53 Chroma420 10 bits Fast QP 26	342	1b8dd99c47d022ba
+photo 70x53 Chroma420 10 bits Medium QP 26	326	52d257ce153e4c95
+photo 70x53 Chroma420 10 bits Slow QP 26	294	5bac93ea1de52300
+photo 70x53 Chroma420 10 bits Fastest QP 38	179	87637822c87a65eb
+photo 70x53 Chroma420 10 bits Fast QP 38	153	9634f8a3c64e92f1
+photo 70x53 Chroma420 10 bits Medium QP 38	147	ee11a618f743fea2
+photo 70x53 Chroma420 10 bits Slow QP 38	133	43a4268dcbcdb489
+photo 70x53 Chroma420 10 bits Fastest QP 51	124	bc402ca2698c31d3
+photo 70x53 Chroma420 10 bits Fast QP 51	117	65a77478d35a9b4b
+photo 70x53 Chroma420 10 bits Medium QP 51	114	5959878ff2d17449
+photo 70x53 Chroma420 10 bits Slow QP 51	111	3800ae2399a77591
+photo 70x53 Chroma420 10 bits Fastest lossless	4488	c97076688b72d1a6
+photo 70x53 Chroma420 10 bits Fast lossless	4488	c97076688b72d1a6
+photo 70x53 Chroma420 10 bits Medium lossless	4459	ebac4699d9b56f8d
+photo 70x53 Chroma420 10 bits Slow lossless	4459	755a9ba563983440
+photo 70x53 Chroma422 8 bits Fastest QP 0	4021	51d40ab99d07ac64
+photo 70x53 Chroma422 8 bits Fast QP 0	4021	51d40ab99d07ac64
+photo 70x53 Chroma422 8 bits Medium QP 0	3967	32bb38b9a1a39d1a
+photo 70x53 Chroma422 8 bits Slow QP 0	3950	28d97bab203aa4d3
+photo 70x53 Chroma422 8 bits Fastest QP 14	1664	ef5d41dffff2ebe4
+photo 70x53 Chroma422 8 bits Fast QP 14	1664	ef5d41dffff2ebe4
+photo 70x53 Chroma422 8 bits Medium QP 14	1717	2de4c89a024d62ea
+photo 70x53 Chroma422 8 bits Slow QP 14	1719	c01d5395fb812dce
+photo 70x53 Chroma422 8 bits Fastest QP 26	342	926cec5d063c1fe4
+photo 70x53 Chroma422 8 bits Fast QP 26	342	926cec5d063c1fe4
+photo 70x53 Chroma422 8 bits Medium QP 26	336	080ca9e830b42ed4
+photo 70x53 Chroma422 8 bits Slow QP 26	332	4cd726d23ee9035e
+photo 70x53 Chroma422 8 bits Fastest QP 38	159	1226cd929e802047
+photo 70x53 Chroma422 8 bits Fast QP 38	159	1226cd929e802047
+photo 70x53 Chroma422 8 bits Medium QP 38	153	a6688d0c52bb53f5
+photo 70x53 Chroma422 8 bits Slow QP 38	154	95186e48eb15b845
+photo 70x53 Chroma422 8 bits Fastest QP 51	112	314ea92b8eab0968
+photo 70x53 Chroma422 8 bits Fast QP 51	112	314ea92b8eab0968
+photo 70x53 Chroma422 8 bits Medium QP 51	111	c309f239919190f2
+photo 70x53 Chroma422 8 bits Slow QP 51	111	c309f239919190f2
+photo 70x53 Chroma422 8 bits Fastest lossless	3686	d7d0f5ea51437176
+photo 70x53 Chroma422 8 bits Fast lossless	3686	d7d0f5ea51437176
+photo 70x53 Chroma422 8 bits Medium lossless	3651	db18cbd2d2dcad36
+photo 70x53 Chroma422 8 bits Slow lossless	3633	e12a3e95d57385d8
+photo 70x53 Chroma422 10 bits Fastest QP 0	4076	4ccfd3997e1f77b2
+photo 70x53 Chroma422 10 bits Fast QP 0	4076	4ccfd3997e1f77b2
+photo 70x53 Chroma422 10 bits Medium QP 0	4121	7b160aed5a947468
+photo 70x53 Chroma422 10 bits Slow QP 0	4122	c4660d5cbb12559b
+photo 70x53 Chroma422 10 bits Fastest QP 14	1607	0c9569935f37e354
+photo 70x53 Chroma422 10 bits Fast QP 14	1607	0c9569935f37e354
+photo 70x53 Chroma422 10 bits Medium QP 14	1658	407d73ce1b001c15
+photo 70x53 Chroma422 10 bits Slow QP 14	1652	12715f001c2c998c
+photo 70x53 Chroma422 10 bits Fastest QP 26	344	a2472d23cf73f376
+photo 70x53 Chroma422 10 bits Fast QP 26	344	a2472d23cf73f376
+photo 70x53 Chroma422 10 bits Medium QP 26	336	393a757e14a4dcde
+photo 70x53 Chroma422 10 bits Slow QP 26	341	11d0603fd27c5e53
+photo 70x53 Chroma422 10 bits Fastest QP 38	145	ab2d22638b0c08d5
+photo 70x53 Chroma422 10 bits Fast QP 38	145	ab2d22638b0c08d5
+photo 70x53 Chroma422 10 bits Medium QP 38	147	b3fef76196093658
+photo 70x53 Chroma422 10 bits Slow QP 38	146	061279e572d33405
+photo 70x53 Chroma422 10 bits Fastest QP 51	112	8a47a4f1eef60c42
+photo 70x53 Chroma422 10 bits Fast QP 51	112	8a47a4f1eef60c42
+photo 70x53 Chroma422 10 bits Medium QP 51	111	1aef5ecb6870c3ef
+photo 70x53 Chroma422 10 bits Slow QP 51	111	1aef5ecb6870c3ef
+photo 70x53 Chroma422 10 bits Fastest lossless	5939	f2150d84b55b90e5
+photo 70x53 Chroma422 10 bits Fast lossless	5939	f2150d84b55b90e5
+photo 70x53 Chroma422 10 bits Medium lossless	5901	0b72e67b97e02f29
+photo 70x53 Chroma422 10 bits Slow lossless	5880	ec3b53728c5cdc09
+photo 70x53 Chroma444 8 bits Fastest QP 0	5531	67fd781e4e581212
+photo 70x53 Chroma444 8 bits Fast QP 0	5409	2fb099c1ad8fcdc3
+photo 70x53 Chroma444 8 bits Medium QP 0	5327	a6fb384429d24203
+photo 70x53 Chroma444 8 bits Slow QP 0	5321	a43a6bb74cb4261c
+photo 70x53 Chroma444 8 bits Fastest QP 14	1953	0902e39f2f566ba4
+photo 70x53 Chroma444 8 bits Fast QP 14	1559	6d4e2e63c1876ec0
+photo 70x53 Chroma444 8 bits Medium QP 14	1408	928035655f5fc82b
+photo 70x53 Chroma444 8 bits Slow QP 14	1516	0f8a98691970ce15
+photo 70x53 Chroma444 8 bits Fastest QP 26	382	cd6774b53fa1d9ff
+photo 70x53 Chroma444 8 bits Fast QP 26	348	564251583549cc8c
+photo 70x53 Chroma444 8 bits Medium QP 26	256	78c10a9a45622ca3
+photo 70x53 Chroma444 8 bits Slow QP 26	255	ae398b5b7c0d7f67
+photo 70x53 Chroma444 8 bits Fastest QP 38	167	e804348f420623c5
+photo 70x53 Chroma444 8 bits Fast QP 38	144	88c91b9a4bcabe15
+photo 70x53 Chroma444 8 bits Medium QP 38	148	865a1538c0de3f20
+photo 70x53 Chroma444 8 bits Slow QP 38	147	df92e20498c665ec
+photo 70x53 Chroma444 8 bits Fastest QP 51	118	14683c55fd32c6d1
+photo 70x53 Chroma444 8 bits Fast QP 51	114	f75b99ed9e4c18d9
+photo 70x53 Chroma444 8 bits Medium QP 51	110	e9a046f5441b9c63
+photo 70x53 Chroma444 8 bits Slow QP 51	110	e9a046f5441b9c63
+photo 70x53 Chroma444 8 bits Fastest lossless	5504	6a28808dfdae9ce8
+photo 70x53 Chroma444 8 bits Fast lossless	5402	6c5285c4dcbdd474
+photo 70x53 Chroma444 8 bits Medium lossless	5387	41ae0f34a8404b5d
+photo 70x53 Chroma444 8 bits Slow lossless	5259	5ad8da48249b599f
+photo 70x53 Chroma444 10 bits Fastest QP 0	5569	e60afe5fffaf6313
+photo 70x53 Chroma444 10 bits Fast QP 0	5508	ea0f85cc87e29894
+photo 70x53 Chroma444 10 bits Medium QP 0	5360	671b7f4290534a7c
+photo 70x53 Chroma444 10 bits Slow QP 0	5414	3021d7005caaee5f
+photo 70x53 Chroma444 10 bits Fastest QP 14	1873	973bb4e65ae4886c
+photo 70x53 Chroma444 10 bits Fast QP 14	1440	c56d2c694a713495
+photo 70x53 Chroma444 10 bits Medium QP 14	1328	208c3f52aa10dd07
+photo 70x53 Chroma444 10 bits Slow QP 14	1339	f01bd8619815eebf
+photo 70x53 Chroma444 10 bits Fastest QP 26	383	2260a26fefc0256d
+photo 70x53 Chroma444 10 bits Fast QP 26	346	e42a5ffd72b59c23
+photo 70x53 Chroma444 10 bits Medium QP 26	256	06578661a80c77af
+photo 70x53 Chroma444 10 bits Slow QP 26	262	a7e96e479077ed9e
+photo 70x53 Chroma444 10 bits Fastest QP 38	162	c2008ea965bbc592
+photo 70x53 Chroma444 10 bits Fast QP 38	146	a32d8b030c8d326e
+photo 70x53 Chroma444 10 bits Medium QP 38	141	37aea823ebd087e5
+photo 70x53 Chroma444 10 bits Slow QP 38	144	568a0ac1226afa81
+photo 70x53 Chroma444 10 bits Fastest QP 51	120	5ea5accf82756795
+photo 70x53 Chroma444 10 bits Fast QP 51	114	711b63e1b3e9f54e
+photo 70x53 Chroma444 10 bits Medium QP 51	111	69b30785360bbe7e
+photo 70x53 Chroma444 10 bits Slow QP 51	111	69b30785360bbe7e
+photo 70x53 Chroma444 10 bits Fastest lossless	8587	60c0737de2b899cf
+photo 70x53 Chroma444 10 bits Fast lossless	8493	53e53871b8a96d0c
+photo 70x53 Chroma444 10 bits Medium lossless	8482	bc934c3fd812564d
+photo 70x53 Chroma444 10 bits Slow lossless	8395	085e3af72a0c5f6b
+photo 70x53 Monochrome 8 bits Fastest QP 0	2153	7a98686d2053965e
+photo 70x53 Monochrome 8 bits Fast QP 0	2106	197e80a85bc818ce
+photo 70x53 Monochrome 8 bits Medium QP 0	2119	8f64ae8f3c374da4
+photo 70x53 Monochrome 8 bits Slow QP 0	2021	8f96e7a87349ef45
+photo 70x53 Monochrome 8 bits Fastest QP 14	956	875f8bd52a38903f
+photo 70x53 Monochrome 8 bits Fast QP 14	889	c8ee26c77d2aad5c
+photo 70x53 Monochrome 8 bits Medium QP 14	901	ad8a48f2def07647
+photo 70x53 Monochrome 8 bits Slow QP 14	857	b6e58560cb154d46
+photo 70x53 Monochrome 8 bits Fastest QP 26	269	e1c084eb388cdb61
+photo 70x53 Monochrome 8 bits Fast QP 26	223	be5adffbe3f35645
+photo 70x53 Monochrome 8 bits Medium QP 26	224	ed44e651978e36d7
+photo 70x53 Monochrome 8 bits Slow QP 26	196	97eb0bf3ce094d94
+photo 70x53 Monochrome 8 bits Fastest QP 38	143	599875501f354bc1
+photo 70x53 Monochrome 8 bits Fast QP 38	120	9fd3fc407fc533f6
+photo 70x53 Monochrome 8 bits Medium QP 38	124	ab5734399f3a3995
+photo 70x53 Monochrome 8 bits Slow QP 38	121	e2dc4002114e51a7
+photo 70x53 Monochrome 8 bits Fastest QP 51	107	66182d74c302757e
+photo 70x53 Monochrome 8 bits Fast QP 51	101	a25a0fb8921dd3c2
+photo 70x53 Monochrome 8 bits Medium QP 51	102	cea56edf4782a9d3
+photo 70x53 Monochrome 8 bits Slow QP 51	102	ac301c7f72cd1073
+photo 70x53 Monochrome 8 bits Fastest lossless	1961	08c308d886434f4b
+photo 70x53 Monochrome 8 bits Fast lossless	1912	bf7df21c8acbe5a0
+photo 70x53 Monochrome 8 bits Medium lossless	1896	04f27e204a3abae4
+photo 70x53 Monochrome 8 bits Slow lossless	1847	014bf67c798b7b74
+photo 70x53 Monochrome 10 bits Fastest QP 0	2216	815f41ab5f9cc418
+photo 70x53 Monochrome 10 bits Fast QP 0	2148	418e6ff3560d6d4d
+photo 70x53 Monochrome 10 bits Medium QP 0	2206	788a3699b89a4e91
+photo 70x53 Monochrome 10 bits Slow QP 0	2135	da2ad775b1846fb8
+photo 70x53 Monochrome 10 bits Fastest QP 14	945	1c39cb169bd3649a
+photo 70x53 Monochrome 10 bits Fast QP 14	853	dbbdc5ae2fd36e91
+photo 70x53 Monochrome 10 bits Medium QP 14	878	6869a38e93938edd
+photo 70x53 Monochrome 10 bits Slow QP 14	836	b50f8cd431b82f1a
+photo 70x53 Monochrome 10 bits Fastest QP 26	273	3d7b293cd2ceb409
+photo 70x53 Monochrome 10 bits Fast QP 26	220	b23b804fd8caeb8e
+photo 70x53 Monochrome 10 bits Medium QP 26	220	a787d301f4bd7a24
+photo 70x53 Monochrome 10 bits Slow QP 26	197	24216724a3cdd88f
+photo 70x53 Monochrome 10 bits Fastest QP 38	138	4218be88263c9752
+photo 70x53 Monochrome 10 bits Fast QP 38	122	f4f1e0e5b81d9a99
+photo 70x53 Monochrome 10 bits Medium QP 38	121	2e3428a5445ac002
+photo 70x53 Monochrome 10 bits Slow QP 38	123	ba103d69c3337f85
+photo 70x53 Monochrome 10 bits Fastest QP 51	108	6d4ceeb07d605100
+photo 70x53 Monochrome 10 bits Fast QP 51	102	2a55d5d7e58fad19
+photo 70x53 Monochrome 10 bits Medium QP 51	102	4b5f931ff2cf3eb6
+photo 70x53 Monochrome 10 bits Slow QP 51	103	1a680ee9967aa988
+photo 70x53 Monochrome 10 bits Fastest lossless	2961	9d043d4aff96710e
+photo 70x53 Monochrome 10 bits Fast lossless	2946	be9496b2194baa4f
+photo 70x53 Monochrome 10 bits Medium lossless	2935	5f38afdfcdb469ba
+photo 70x53 Monochrome 10 bits Slow lossless	2902	9cceb91bde8bf4e8
