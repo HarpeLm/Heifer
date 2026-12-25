@@ -43,7 +43,8 @@ pub fn encode_part(input: &[u8], start: usize, last: bool, level: Level, out: &m
     let mut blocks = Blocks::new(input, start, level, out);
     match level {
         Level::Fastest => single(&mut blocks),
-        _ => lazy(&mut blocks),
+        Level::Fast => chained(&mut blocks, &FAST),
+        _ => chained(&mut blocks, &MEDIUM),
     }
     blocks.finish(last);
 }
@@ -73,6 +74,8 @@ struct Blocks<'a, 'b> {
     block_start: usize,
     chunk_start: usize,
     matched: usize,
+    /// About what a literal costs in 16ths of a bit, as seen in the last chunk.
+    literal_price: i32,
     /// Literals and matches after which a chunk ends.
     chunk_tokens: usize,
     /// Literals and matches of the chunk, up to the last match.
@@ -91,6 +94,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
             block_start: start,
             chunk_start: start,
             matched: start,
+            literal_price: 6 * 16,
             chunk_tokens: if level == Level::Fastest {
                 1 << 16
             } else {
@@ -130,6 +134,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
             return;
         }
         let counts = Counts::new(&self.input[start..end], &self.sequences[self.chunk..]);
+        self.literal_price = counts.literal_price().unwrap_or(self.literal_price);
         self.counts = Some(match self.counts.take() {
             None => counts,
             Some(block) => {
@@ -195,6 +200,17 @@ impl Counts {
         sum
     }
 
+    /// The mean cost of a literal in 16ths of a bit, if there is one.
+    pub(crate) fn literal_price(&self) -> Option<i32> {
+        let total = log2(self.literals.iter().sum());
+        let (mut count, mut bits) = (0, 0);
+        for &literal in &self.literals[..256] {
+            count += i64::from(literal);
+            bits += i64::from(literal) * (total - log2(literal));
+        }
+        Some((bits.checked_div(count)? >> (LOG_BITS - 4)) as i32)
+    }
+
     /// About how many bits a block takes, without the extra bits of its matches.
     fn entropy(&self) -> u64 {
         let mut bits = 0;
@@ -245,15 +261,72 @@ pub(crate) fn log2(count: u32) -> i64 {
     i64::from(top << LOG_BITS | u32::from(LOGS[step]))
 }
 
+/// How the matches are searched.
+struct Search {
+    /// Earlier positions compared with each one.
+    depth: u32,
+    /// The same for the position after a match, where a better one may start; 0 skips it.
+    next_depth: u32,
+    /// After a match of this length, no better one is searched.
+    lazy: usize,
+    /// Literals in a row, as a power of two, after which one more position is left out at a time.
+    patience: u32,
+}
+
+const FAST: Search = Search {
+    depth: 4,
+    next_depth: 0,
+    lazy: 0,
+    patience: 4,
+};
+const MEDIUM: Search = Search {
+    depth: 32,
+    next_depth: 16,
+    lazy: 32,
+    patience: 5,
+};
+
+/// Positions left out at most, where there are only literals.
+const LONGEST_STEP: usize = 31;
+/// A match of this length is taken without looking for a better one.
+const NICE_MATCH: usize = 128;
+/// Farther, three bytes are not worth a match.
+const SHORT_DISTANCE: usize = 4096;
+/// What a match costs besides the logarithm of its distance, in 16ths of a bit.
+const MATCH_PRICE: i32 = 240;
+
+#[derive(Clone, Copy, Default)]
+struct Match {
+    length: usize,
+    distance: usize,
+    /// The 16ths of a bit that it saves.
+    gain: i32,
+}
+
+/// The 16ths of a bit that a match saves, if a literal costs `price` of them.
+#[inline(always)]
+pub(crate) fn gain(length: usize, distance: usize, price: i32) -> i32 {
+    length as i32 * price - MATCH_PRICE - distance.ilog2() as i32 * 16
+}
+
 /// The previous positions of the same bytes, in 16 bits: that is twice the window, so a position
 /// that is too old is seen as such or, as the bytes are compared, does no harm.
 struct Chains<'a> {
     input: &'a [u8],
-    /// Last position of each hash of four bytes, and before it that of each position.
+    /// Last position of each hash of five bytes, and before it that of each position.
     heads: Box<[u16; 1 << HASH_BITS]>,
     previous: Box<[u16; WINDOW]>,
-    /// Last position of each hash of three bytes.
+    /// Last position of each hash of four and of three bytes. Such short matches are only worth it
+    /// if they are near.
+    four_heads: Box<[u16; 1 << HASH_BITS]>,
     short_heads: Box<[u16; 1 << SHORT_HASH_BITS]>,
+}
+
+/// The last positions with the same five, four and three bytes.
+struct Last {
+    five: u16,
+    four: u16,
+    three: u16,
 }
 
 #[inline(always)]
@@ -268,68 +341,145 @@ pub(crate) fn hash(word: u32, bits: u32) -> usize {
     (word.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
 }
 
+#[inline(always)]
+fn long_hash(word: u64, bits: u32) -> usize {
+    (word.wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - bits)) as usize
+}
+
 impl<'a> Chains<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
             heads: Box::new([0; 1 << HASH_BITS]),
             previous: Box::new([0; WINDOW]),
+            four_heads: Box::new([0; 1 << HASH_BITS]),
             short_heads: Box::new([0; 1 << SHORT_HASH_BITS]),
         }
     }
 
-    /// Records `at`, and gives the last positions with the same four and three bytes.
+    /// Records the position `at`.
     #[inline(always)]
-    fn record(&mut self, at: usize) -> (u16, u16) {
-        let word = word(self.input, at);
-        let head = &mut self.heads[hash(word, HASH_BITS)];
-        let short_head = &mut self.short_heads[hash(word << 8, SHORT_HASH_BITS)];
+    fn record(&mut self, at: usize) -> Last {
+        let mark = at as u16;
+        let long = long_word(self.input, at);
+        let word = long as u32;
+        let head = &mut self.heads[long_hash(long << 24, HASH_BITS)];
         self.previous[at % WINDOW] = *head;
-        (
-            std::mem::replace(head, at as u16),
-            std::mem::replace(short_head, at as u16),
-        )
+        Last {
+            five: std::mem::replace(head, mark),
+            four: std::mem::replace(&mut self.four_heads[hash(word, HASH_BITS)], mark),
+            three: std::mem::replace(
+                &mut self.short_heads[hash(word << 8, SHORT_HASH_BITS)],
+                mark,
+            ),
+        }
     }
 
-    /// Records `at` and gives the length and distance of its longest match, if longer than
-    /// `best`.
+    /// Records `at`, at least 8 bytes before the end, and gives the match that saves the most, if
+    /// it is more than `least`. `price` is what a literal costs, in 16ths of a bit.
     #[inline]
-    fn find(&mut self, at: usize, mut best: usize, depth: u32) -> (usize, usize) {
-        let (mut candidate, short) = self.record(at);
-        let longest = MAX_MATCH.min(self.input.len() - at);
-        let mut found = 0;
-        if best >= longest {
-            return (0, 0);
+    fn find(&mut self, at: usize, least: i32, price: i32, depth: u32) -> Option<Match> {
+        let last = self.record(at);
+        let input = self.input;
+        let longest = MAX_MATCH.min(input.len() - at);
+        let mut best = Match {
+            gain: least,
+            ..Match::default()
+        };
+        let consider = |best: &mut Match, length: usize, distance: usize| {
+            let gain = gain(length, distance, price);
+            if gain > best.gain {
+                *best = Match {
+                    length,
+                    distance,
+                    gain,
+                };
+            }
+        };
+        let start = word(input, at);
+        let distance_to = |position: u16| usize::from((at as u16).wrapping_sub(position));
+
+        let distance = distance_to(last.three);
+        if distance.wrapping_sub(1) < SHORT_DISTANCE.min(at)
+            && word(input, at - distance) << 8 == start << 8
+        {
+            consider(&mut best, 3, distance);
         }
-        best = best.max(3);
-        let mut tail = word(self.input, at + best - 3);
-        let mut last = 0;
+        let distance = distance_to(last.four);
+        if distance.wrapping_sub(1) < (WINDOW - 1).min(at) && word(input, at - distance) == start {
+            let length = common_length(input, at - distance, at, longest);
+            consider(&mut best, length, distance);
+        }
+        let mut candidate = last.five;
+        let mut nearer = 0;
         for _ in 0..depth {
-            let distance = usize::from((at as u16).wrapping_sub(candidate));
-            if distance <= last || distance > WINDOW || distance > at {
+            let distance = distance_to(candidate);
+            if best.length >= NICE_MATCH.min(longest)
+                || distance <= nearer
+                || distance > WINDOW.min(at)
+            {
                 break;
             }
-            last = distance;
-            let from = at - distance;
+            nearer = distance;
             // Only a candidate that agrees one byte further can be longer.
-            if word(self.input, from + best - 3) == tail {
-                let length = common_length(self.input, from, at, longest);
-                if length > best {
-                    (best, found) = (length, distance);
-                    if length >= NICE_MATCH || length == longest {
-                        break;
-                    }
-                    tail = word(self.input, at + best - 3);
+            let from = at - distance;
+            let tail = best.length.max(4) - 3;
+            if word(input, from + tail) == word(input, at + tail) {
+                let length = common_length(input, from, at, longest);
+                if length > best.length {
+                    consider(&mut best, length, distance);
                 }
             }
             candidate = self.previous[from % WINDOW];
         }
-        let _ = short;
-        if found == 0 { (0, 0) } else { (best, found) }
+        (best.length != 0).then_some(best)
     }
 }
 
-const NICE_MATCH: usize = 128;
+/// Takes the match that saves the most at each position, unless the next one has a better one.
+fn chained(blocks: &mut Blocks<'_, '_>, search: &Search) {
+    let input = blocks.input;
+    let mut chains = Chains::new(input);
+    let mut at = blocks.matched;
+    for before in at.saturating_sub(WINDOW)..at {
+        chains.record(before);
+    }
+    let end = input.len().saturating_sub(8);
+    while at < end {
+        let price = blocks.literal_price;
+        let Some(mut found) = chains.find(at, 0, price, search.depth) else {
+            // Where there are no matches, as in photos, they are not worth the time.
+            let step = 1 + ((at - blocks.matched) >> search.patience).min(LONGEST_STEP);
+            at = (at + step).min(input.len());
+            blocks.literals(at);
+            continue;
+        };
+        let mut recorded = at + 1;
+        while found.length < search.lazy && at + 1 < end {
+            let next = chains.find(at + 1, found.gain, price, search.next_depth);
+            recorded = at + 2;
+            let Some(next) = next else {
+                break;
+            };
+            found = next;
+            at += 1;
+        }
+        // It may have started in the positions left out.
+        while found.length < MAX_MATCH
+            && at > blocks.matched
+            && at > found.distance
+            && input[at - 1] == input[at - 1 - found.distance]
+        {
+            at -= 1;
+            found.length += 1;
+        }
+        blocks.matched(at, found.length, found.distance);
+        for inside in recorded..(at + found.length).min(end) {
+            chains.record(inside);
+        }
+        at += found.length;
+    }
+}
 
 /// Eight bytes, the first one lowest.
 #[inline(always)]
@@ -350,7 +500,7 @@ fn single(blocks: &mut Blocks<'_, '_>) {
     let mut misses = 0;
     while at < end {
         let word = long_word(input, at);
-        let hash = ((word).wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - BITS)) as usize;
+        let hash = long_hash(word, BITS);
         let distance = usize::from((at as u16).wrapping_sub(heads[hash]));
         heads[hash] = at as u16;
         // A hash that is new gives the position 0, one window before the start of most parts.
@@ -387,39 +537,6 @@ fn single(blocks: &mut Blocks<'_, '_>) {
         at += 1 + (misses >> 2).min(32);
         misses += 1;
         blocks.literals(at.min(end));
-    }
-}
-
-fn lazy(blocks: &mut Blocks<'_, '_>) {
-    let input = blocks.input;
-    let mut chains = Chains::new(input);
-    let mut at = blocks.matched;
-    for before in at.saturating_sub(WINDOW)..at {
-        chains.record(before);
-    }
-    let end = input.len().saturating_sub(4);
-    while at < end {
-        let (mut length, mut distance) = chains.find(at, 0, 64);
-        if length == 0 {
-            at += 1;
-            blocks.literals(at);
-            continue;
-        }
-        let mut recorded = at + 1;
-        while length < 32 && at + 1 < end {
-            let next = chains.find(at + 1, length, 32);
-            recorded = at + 2;
-            if next.0 <= length {
-                break;
-            }
-            (length, distance) = next;
-            at += 1;
-        }
-        blocks.matched(at, length, distance);
-        for inside in recorded..(at + length).min(end) {
-            chains.record(inside);
-        }
-        at += length;
     }
 }
 
@@ -484,8 +601,14 @@ mod tests {
             assert!(round_trip(&noise, 100_000, level) < 150_100);
             let flat = round_trip(&vec![0; 1_000_000], 300_000, level);
             assert!(flat < 1_300, "{level:?} {flat}");
-            // The fastest level only tries a few positions of noise.
-            assert!(round_trip(&far, 200_000, level) < 82_000 || level == Level::Fastest);
+            // Only the slow level tries every position of noise.
+            let most = if level == Level::Slow {
+                82_000
+            } else {
+                112_000
+            };
+            let size = round_trip(&far, 200_000, level);
+            assert!(size < most, "{level:?} {size}");
             let whole = round_trip(&mixed, 300_000, level);
             let most = if level == Level::Fastest {
                 130_000
