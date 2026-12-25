@@ -83,6 +83,12 @@ impl NalHeader {
     }
 }
 
+/// Whether the decoders read this NAL unit: reserved and unspecified types are ignored
+/// (§7.4.2.2), even with a header that is not valid.
+pub(crate) fn is_read(nal: &[u8]) -> bool {
+    nal.first().is_none_or(|b| (b >> 1) & 0x3F <= 40)
+}
+
 /// A NAL unit: its header and its RBSP payload (emulation prevention bytes removed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NalUnit<'a> {
