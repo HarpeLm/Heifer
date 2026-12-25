@@ -122,11 +122,105 @@ fn checksum<T: Copy + Into<u32>>(samples: &[T], w: usize, h: usize, bit_depth: u
     sum
 }
 
-/// Parses an SEI RBSP and returns the decoded picture hash it contains, if any.
-pub fn parse_picture_hash(
+/// Source scan type from a `pic_timing` SEI message (H.265 §D.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceScanType {
+    /// `0`: interlaced source.
+    Interlaced,
+    /// `1`: progressive source.
+    Progressive,
+    /// `2`: unspecified.
+    Unspecified,
+    /// `3`: reserved.
+    Reserved,
+}
+
+/// Picture display structure from a `pic_timing` SEI message (H.265 Table D.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PicStruct {
+    /// `0`: frame.
+    Frame,
+    /// `1`: top field.
+    TopField,
+    /// `2`: bottom field.
+    BottomField,
+    /// `3`: top field, bottom field, in that order.
+    TopBottom,
+    /// `4`: bottom field, top field, in that order.
+    BottomTop,
+    /// `5`: top field, bottom field, top field repeated.
+    TopBottomTop,
+    /// `6`: bottom field, top field, bottom field repeated.
+    BottomTopBottom,
+    /// `7`: frame doubling.
+    FrameDoubling,
+    /// `8`: frame tripling.
+    FrameTripling,
+    /// `9`: top field paired with previous bottom field in output order.
+    TopPairedPrevBottom,
+    /// `10`: bottom field paired with previous top field in output order.
+    BottomPairedPrevTop,
+    /// `11`: top field paired with next bottom field in output order.
+    TopPairedNextBottom,
+    /// `12`: bottom field paired with next top field in output order.
+    BottomPairedNextTop,
+    /// `13..=15`: reserved.
+    Reserved(u8),
+}
+
+impl PicStruct {
+    /// Maps a 4-bit `pic_struct` value from Table D.2.
+    pub fn from_raw(v: u8) -> Self {
+        match v {
+            0 => Self::Frame,
+            1 => Self::TopField,
+            2 => Self::BottomField,
+            3 => Self::TopBottom,
+            4 => Self::BottomTop,
+            5 => Self::TopBottomTop,
+            6 => Self::BottomTopBottom,
+            7 => Self::FrameDoubling,
+            8 => Self::FrameTripling,
+            9 => Self::TopPairedPrevBottom,
+            10 => Self::BottomPairedPrevTop,
+            11 => Self::TopPairedNextBottom,
+            12 => Self::BottomPairedNextTop,
+            other => Self::Reserved(other),
+        }
+    }
+
+    /// Whether this picture represents a single field.
+    pub fn is_field(self) -> bool {
+        matches!(
+            self,
+            Self::TopField
+                | Self::BottomField
+                | Self::TopPairedPrevBottom
+                | Self::BottomPairedPrevTop
+                | Self::TopPairedNextBottom
+                | Self::BottomPairedNextTop
+        )
+    }
+}
+
+/// Frame/field information from a `pic_timing` SEI message (H.265 §D.2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PicTiming {
+    /// Display structure (`pic_struct`).
+    pub pic_struct: PicStruct,
+    /// Source scan type (`source_scan_type`).
+    pub source_scan_type: SourceScanType,
+    /// `duplicate_flag`.
+    pub duplicate_flag: bool,
+}
+
+/// Calls `on_msg(payload_type, payload)` for each SEI message in `rbsp` until one returns
+/// `Some(value)` or the RBSP trailing bits are reached.
+fn find_sei<T>(
     rbsp: &[u8],
-    num_components: usize,
-) -> Result<Option<PictureHash>, Error> {
+    mut on_msg: impl FnMut(usize, &[u8]) -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
     let mut i = 0;
     let read_var = |i: &mut usize| -> Result<usize, Error> {
         let mut v = 0;
@@ -139,7 +233,6 @@ pub fn parse_picture_hash(
             }
         }
     };
-    // Messages until the RBSP trailing bits (a 0x80 byte).
     while i < rbsp.len() && rbsp[i] != 0x80 {
         let payload_type = read_var(&mut i)?;
         let size = read_var(&mut i)?;
@@ -148,8 +241,51 @@ pub fn parse_picture_hash(
             .and_then(|end| rbsp.get(i..end))
             .ok_or(Error::UnexpectedEof)?;
         i += size;
+        if let Some(found) = on_msg(payload_type, payload)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Parses a `pic_timing` SEI message (payload type 1, §D.2.3) when
+/// `frame_field_info_present_flag` is set in the active SPS VUI.
+pub fn parse_pic_timing(
+    rbsp: &[u8],
+    frame_field_info_present: bool,
+) -> Result<Option<PicTiming>, Error> {
+    if !frame_field_info_present {
+        return Ok(None);
+    }
+    find_sei(rbsp, |payload_type, payload| {
+        if payload_type != 1 {
+            return Ok(None);
+        }
+        let &b = payload.first().ok_or(Error::UnexpectedEof)?;
+        let pic_struct = PicStruct::from_raw(b >> 4);
+        let source_scan_type = match (b >> 2) & 0x03 {
+            0 => SourceScanType::Interlaced,
+            1 => SourceScanType::Progressive,
+            2 => SourceScanType::Unspecified,
+            _ => SourceScanType::Reserved,
+        };
+        let duplicate_flag = (b & 0x02) != 0;
+        Ok(Some(PicTiming {
+            pic_struct,
+            source_scan_type,
+            duplicate_flag,
+        }))
+    })
+}
+
+/// Parses an SEI RBSP and returns the decoded picture hash it contains, if any.
+pub fn parse_picture_hash(
+    rbsp: &[u8],
+    num_components: usize,
+) -> Result<Option<PictureHash>, Error> {
+    find_sei(rbsp, |payload_type, payload| {
         if payload_type != 132 {
-            continue;
+            return Ok(None);
         }
         let (&hash_type, rest) = payload.split_first().ok_or(Error::UnexpectedEof)?;
         let need = |n: usize| -> Result<(), Error> {
@@ -159,7 +295,7 @@ pub fn parse_picture_hash(
                 Ok(())
             }
         };
-        return Ok(Some(match hash_type {
+        Ok(Some(match hash_type {
             0 => {
                 need(16)?;
                 PictureHash::Md5(
@@ -188,9 +324,8 @@ pub fn parse_picture_hash(
                 )
             }
             _ => return Err(Error::Invalid("unknown decoded picture hash type")),
-        }));
-    }
-    Ok(None)
+        }))
+    })
 }
 
 /// MD5 (RFC 1321).
@@ -284,5 +419,37 @@ mod tests {
     fn skips_other_messages() {
         let rbsp = [5, 2, 0xAA, 0xBB, 0x80];
         assert_eq!(parse_picture_hash(&rbsp, 3).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_pic_timing_fields_and_frame_doubling() {
+        // payload_type 1, size 1, byte = (pic_struct << 4) | (source_scan_type << 2) | (dup << 1)
+        let top_field = [1, 1, (1 << 4) | (0 << 2) | 0, 0x80];
+        let pt = parse_pic_timing(&top_field, true).unwrap().unwrap();
+        assert_eq!(pt.pic_struct, PicStruct::TopField);
+        assert!(pt.pic_struct.is_field());
+        assert_eq!(pt.source_scan_type, SourceScanType::Interlaced);
+        assert!(!pt.duplicate_flag);
+
+        let bottom_paired = [1, 1, (10 << 4) | (0 << 2) | 0b10, 0x80];
+        let pt = parse_pic_timing(&bottom_paired, true).unwrap().unwrap();
+        assert_eq!(pt.pic_struct, PicStruct::BottomPairedPrevTop);
+        assert!(pt.pic_struct.is_field());
+        assert!(pt.duplicate_flag);
+
+        let doubling = [1, 1, (7 << 4) | (1 << 2) | 0, 0x80];
+        let pt = parse_pic_timing(&doubling, true).unwrap().unwrap();
+        assert_eq!(pt.pic_struct, PicStruct::FrameDoubling);
+        assert!(!pt.pic_struct.is_field());
+        assert_eq!(pt.source_scan_type, SourceScanType::Progressive);
+
+        // Ignored when frame_field_info_present_flag is false.
+        assert_eq!(parse_pic_timing(&top_field, false).unwrap(), None);
+
+        // Empty payload is UnexpectedEof.
+        assert_eq!(
+            parse_pic_timing(&[1, 0, 0x80], true),
+            Err(Error::UnexpectedEof)
+        );
     }
 }
