@@ -67,6 +67,16 @@ impl<'a> Chunks<'a> {
             .ok_or(Error::NotPng)
     }
 
+    /// The chunks in the last `length` bytes of a file.
+    pub(crate) fn last(file: &'a [u8], length: usize) -> Self {
+        Self(&file[file.len() - length..])
+    }
+
+    /// The bytes that are left.
+    pub(crate) fn length(&self) -> usize {
+        self.0.len()
+    }
+
     /// Joins what `part` gives of the next chunks, as long as they are named `name`.
     pub(crate) fn join(
         &mut self,

@@ -21,6 +21,7 @@ heifer-hevc-dec = { workspace = true, optional = true }
 heifer-av1-dec = { workspace = true, optional = true }
 heifer-webp-dec = { workspace = true, optional = true }
 heifer-tiff = { workspace = true, optional = true }
+heifer-png = { workspace = true, optional = true }
 heifer-hevc-enc = { workspace = true, optional = true }
 heifer-av1-enc = { workspace = true, optional = true }
 heifer-webp-enc = { workspace = true, optional = true }
@@ -47,11 +48,16 @@ webp-encoder = ["encoder", "webp", "dep:heifer-webp-enc"]
 tiff = ["dep:heifer-tiff"]
 # TIFF encoding (the same crate), chosen with `EncodeOptions::codec` like AVIF.
 tiff-encoder = ["encoder", "tiff"]
+# PNG and APNG decoding (the `heifer-png` crate).
+png = ["dep:heifer-png"]
+# PNG and APNG encoding (the same crate), chosen with `EncodeOptions::codec` like AVIF.
+png-encoder = ["encoder", "png"]
 # Integration with the `image` crate (decoder, encoder, hooks for image::open).
 image = ["dep:image"]
 
 [dev-dependencies]
 heifer-tiff.workspace = true
+heifer-png.workspace = true
 image = { version = "0.25.8", default-features = false, features = ["png"] }
 
 [[test]]
@@ -115,6 +121,10 @@ required-features = ["webp-encoder"]
 [[test]]
 name = "tiff_encode"
 required-features = ["tiff-encoder"]
+
+[[test]]
+name = "png_encode"
+required-features = ["png-encoder"]
 
 [[test]]
 name = "dav1d_rgb"

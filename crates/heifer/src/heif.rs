@@ -192,7 +192,7 @@ pub enum FileTypeResult {
 /// [`FileTypeResult::Supported`], and a generic `mif1`/`mif2`/`msf1` file is
 /// [`FileTypeResult::MayBe`] even when it holds HEVC. WebP files are
 /// [`FileTypeResult::Supported`] with the `webp` feature, and [`FileTypeResult::No`] without it;
-/// the same for TIFF files and the `tiff` feature.
+/// the same for TIFF files and the `tiff` feature, and for PNG files and the `png` feature.
 ///
 /// ```
 /// # #[cfg(feature = "heic")]
@@ -220,6 +220,10 @@ pub fn check_file_type(data: &[u8]) -> FileTypeResult {
     }
     #[cfg(feature = "tiff")]
     if format::is_tiff(data) {
+        return FileTypeResult::Supported;
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(data) {
         return FileTypeResult::Supported;
     }
     if &data[4..8] != b"ftyp" {
@@ -265,6 +269,8 @@ pub enum FileKind {
     WebP,
     /// TIFF or BigTIFF file. Only with the `tiff` feature.
     Tiff,
+    /// PNG file, still or animated (see [`ImageInfo::has_sequence`]). Only with the `png` feature.
+    Png,
 }
 
 impl FileKind {
@@ -277,6 +283,7 @@ impl FileKind {
             Self::Avif => "avif",
             Self::WebP => "webp",
             Self::Tiff => "tiff",
+            Self::Png => "png",
         }
     }
 
@@ -289,6 +296,7 @@ impl FileKind {
             Self::Avif => "image/avif",
             Self::WebP => "image/webp",
             Self::Tiff => "image/tiff",
+            Self::Png => "image/png",
         }
     }
 }
@@ -307,17 +315,18 @@ pub struct ImageInfo {
     /// Whether the image carries an alpha channel or transparency.
     pub has_alpha: bool,
     /// Container kind ([`FileKind::Heic`], [`FileKind::Heif`], [`FileKind::Sequence`],
-    /// [`FileKind::Avif`], [`FileKind::WebP`] or [`FileKind::Tiff`]).
+    /// [`FileKind::Avif`], [`FileKind::WebP`], [`FileKind::Tiff`] or [`FileKind::Png`]).
     pub kind: FileKind,
-    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`), `WEBP` or `TIFF`.
+    /// Major brand from the `ftyp` box (e.g. `heic`, `mif1`, `msf1`), `WEBP`, `TIFF` or `PNG `.
     pub major_brand: FourCC,
     /// Primary item type (e.g. `hvc1`, `grid`, `iovl`, `unci`), or sequence sample coding
     /// (`hvc1` / `hev1`) when the file has no still image. For WebP, `VP8 ` (lossy) or `VP8L`
-    /// (lossless), the coding of the first frame. For TIFF, `TIFF`.
+    /// (lossless), the coding of the first frame. For TIFF, `TIFF`, and for PNG, `PNG `.
     pub item_type: FourCC,
     /// Whether the file has a still primary image item (`pitm` in `meta`).
     pub has_primary_image: bool,
-    /// Whether the file contains an image sequence track (`moov`/`trak`), or is an animated WebP.
+    /// Whether the file contains an image sequence track (`moov`/`trak`), or is an animated
+    /// WebP or PNG file.
     pub has_sequence: bool,
 }
 
@@ -346,6 +355,10 @@ pub fn read_info(bytes: &[u8]) -> Result<ImageInfo, Error> {
     #[cfg(feature = "tiff")]
     if format::is_tiff(bytes) {
         return tiff::read_info(bytes);
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return png::read_info(bytes);
     }
     format::refuse(bytes)?;
     match HeifFile::parse(bytes) {
@@ -849,7 +862,7 @@ impl OutputColor<'_> {
     pub(crate) const SRGB: Self = Self::Space(icc::TargetColorSpace::Srgb);
 }
 
-/// Decodes the primary image of a HEIF file, a WebP file, or the first page of a TIFF file.
+/// Decodes the primary image of a HEIF file, a WebP or PNG file, or the first page of a TIFF file.
 fn decode_primary<S: Sample>(
     bytes: &[u8],
     options: &Options,
@@ -866,6 +879,10 @@ fn decode_primary<S: Sample>(
     #[cfg(feature = "tiff")]
     if format::is_tiff(bytes) {
         return tiff::decode(bytes, options, color);
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return png::decode(bytes, options, color);
     }
     let file = format::heif(bytes)?;
     decode_item_to(&file, file.primary_id, options, control, color)
@@ -1351,6 +1368,10 @@ fn decode_all_images<S: Sample>(
     #[cfg(feature = "tiff")]
     if format::is_tiff(bytes) {
         return tiff::decode_all(bytes, options, color);
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return Ok(vec![png::decode(bytes, options, color)?]);
     }
     let file = &format::heif(bytes)?;
     // All images are held at once, and many small ones can each take a large decode.

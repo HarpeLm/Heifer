@@ -2,12 +2,12 @@
 //!
 //! The EXIF orientation is left to the caller, as for WebP.
 
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek};
 
 use heifer_isobmff::FourCC;
 use heifer_tiff::{Decoder, Photometric, Region};
 
-use crate::format::{is_tiff, peek};
+use crate::format::{self, is_for_pixels, is_tiff};
 use crate::heif::{DERIVED_PIXEL_MULTIPLIER, OutputColor, convert_icc};
 use crate::{
     Error, FileKind, Image, ImageInfo, Metadata, Options, PreviewOptions, Sample, icc, preview,
@@ -37,13 +37,7 @@ impl From<heifer_tiff::Error> for Error {
 // shortcut: also read whole for its size and metadata, until `heifer_tiff::Decoder` takes readers
 // that are not `Send`, which the functions of this crate accept.
 pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    if !is_tiff(&peek(reader)?) {
-        return Ok(None);
-    }
-    reader.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    format::read_whole(reader, is_tiff)
 }
 
 fn limits<S: Sample>(options: &Options) -> Result<heifer_tiff::Options, Error> {
@@ -67,15 +61,6 @@ fn usable(icc: Option<Vec<u8>>, photometric: Photometric) -> Option<Vec<u8>> {
     use Photometric::{BlackIsZero, WhiteIsZero};
     let gray = matches!(photometric, WhiteIsZero | BlackIsZero);
     icc.filter(|icc| is_for_pixels(icc, gray))
-}
-
-/// Whether the colour space of a profile is the one of RGB pixels, or of gray ones.
-pub(crate) fn is_for_pixels(icc: &[u8], gray: bool) -> bool {
-    match icc.get(16..20) {
-        Some(b"RGB ") => true,
-        Some(b"GRAY") => gray,
-        _ => false,
-    }
 }
 
 /// At least 8 bits per sample, as [`read_info`] says.

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**Added**
+
+- **PNG and APNG (`heifer-png`, `heifer` features `png` and `png-encoder`, off by default)**: the functions that take a whole file read PNG too, like TIFF, and its animations as sequences. Those about what only HEIF has, regions included, return `Error::Unsupported`. `EncodeCodec::Png` writes lossless files of 8 or 16 bits, and animations with `encode_sequence`, with ICC, EXIF and XMP. New `FileKind::Png` and `Error::Png`.
+- **`heifer-png`, new crate**: reads every PNG file, interlaced ones, animations and metadata included, and writes them in the smallest colour type that keeps every sample, on four levels and every core. Without `unsafe` or third-party dependencies.
+- **`heifer-deflate`, new crate**: the Deflate and zlib code of `heifer-tiff`, now shared with `heifer-png`. TIFF files do not change.
+
 ## 1.10.0 - 2026-12-24
 
 **Added**

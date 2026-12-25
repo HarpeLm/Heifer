@@ -19,13 +19,16 @@ mod decode;
 mod encode;
 mod error;
 mod expand;
+mod filter;
 mod metadata;
 mod parallel;
 mod read_metadata;
+mod reduce;
 mod rows;
 mod samples;
 mod unfilter;
 mod wave;
+mod write_metadata;
 
 pub use animation::Animation;
 pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};
@@ -121,9 +124,25 @@ pub struct Frame<S = u8> {
     pub delay: Duration,
 }
 
+/// Description of a frame of an animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameInfo {
+    /// How long to show the frame.
+    pub delay: Duration,
+    /// Whether nothing of the frames before it can be seen.
+    pub keyframe: bool,
+}
+
 /// Reads the description of a file.
 pub fn read_info(data: &[u8]) -> Result<ImageInfo, Error> {
     decode::read_info(data)
+}
+
+/// Reads the description of the frames of an animation, without decoding them. A file without
+/// animation has none.
+pub fn read_frames(data: &[u8]) -> Result<Vec<FrameInfo>, Error> {
+    animation::read_frames(data)
 }
 
 /// Reads the metadata of a file, of at most 256 MiB. Damaged ones are left out.
