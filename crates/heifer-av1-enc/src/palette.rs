@@ -310,6 +310,86 @@ impl Neighbours {
     }
 }
 
+/// The means of the groups of colors with the smallest squared error, for each number of groups
+/// from 2 to 8. Exact for Y; for U and V, exact along the plane that varies most. On 40 pictures of
+/// graphics, starting from them gave files 2.7% smaller than starting from the most common colors.
+struct Groups {
+    /// The sums of the samples of the points before each one, once sorted: their number, their
+    /// values in each plane and the squares of these.
+    sums: Vec<[f64; 4]>,
+    /// The error of the points before each one, in as many groups as there are `starts`.
+    errors: Vec<f64>,
+    /// Where the last group of the points before each one starts, for each number of groups.
+    starts: Vec<Vec<usize>>,
+}
+
+impl Groups {
+    fn new(points: &[([u16; 2], u32)], chroma: bool) -> Self {
+        let spread = |plane: usize| {
+            let values = || points.iter().map(|p| p.0[plane]);
+            values().max().zip(values().min()).map(|(a, b)| a - b)
+        };
+        let plane = usize::from(chroma && spread(1) > spread(0));
+        let mut points = points.to_vec();
+        points.sort_unstable_by_key(|p| (p.0[plane], p.0[1 - plane]));
+        let mut sums = vec![[0.0; 4]];
+        sums.extend(points.iter().scan([0.0; 4], |sums, &(color, count)| {
+            let ([a, b], n) = (color.map(f64::from), f64::from(count));
+            for (sum, v) in sums.iter_mut().zip([1.0, a, b, a * a + b * b]) {
+                *sum += n * v;
+            }
+            Some(*sums)
+        }));
+        let mut errors = vec![0.0];
+        errors.extend(sums[1..].iter().map(|to| Self::error(&sums[0], to)));
+        Self {
+            starts: vec![vec![0; sums.len()]],
+            sums,
+            errors,
+        }
+    }
+
+    /// The squared error of a group, from the sums before it and those with it.
+    fn error(from: &[f64; 4], to: &[f64; 4]) -> f64 {
+        let [n, a, b, squares] = std::array::from_fn(|i| to[i] - from[i]);
+        squares - (a * a + b * b) / n
+    }
+}
+
+impl Iterator for Groups {
+    type Item = Vec<[u16; 2]>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (points, groups) = (self.errors.len() - 1, self.starts.len() + 1);
+        if groups > points.min(MAX_COLORS) {
+            return None;
+        }
+        let mut errors = vec![0.0; points + 1];
+        let mut starts = vec![groups - 1; points + 1];
+        for end in groups..=points {
+            // With one more point, the last group never starts earlier.
+            let choices = (starts[end - 1]..end).map(|i| {
+                (
+                    self.errors[i] + Self::error(&self.sums[i], &self.sums[end]),
+                    i,
+                )
+            });
+            let least = choices.min_by(|a, b| a.0.total_cmp(&b.0));
+            (errors[end], starts[end]) = least.unwrap_or_default();
+        }
+        self.errors = errors;
+        self.starts.push(starts);
+        let mut end = points;
+        let mean = |starts: &Vec<usize>| {
+            let to = self.sums[end];
+            end = starts[end];
+            let from = self.sums[end];
+            [1, 2].map(|i| ((to[i] - from[i]) / (to[0] - from[0])).round() as u16)
+        };
+        Some(self.starts.iter().rev().map(mean).collect())
+    }
+}
+
 /// The distinct colors of a block.
 pub(crate) struct Colors {
     /// Each color and its number of samples, in order of appearance.
@@ -334,6 +414,8 @@ impl Colors {
         let mut points: Vec<([u16; 2], u32)> = Vec::with_capacity(MAX_DISTINCT);
         let mut samples = Vec::with_capacity(coded.0 * coded.1);
         let mut last = 0;
+        // Where to find a color first: 1 more than the last point of each hash.
+        let mut slots = [0u8; 256];
         for row in y..y + coded.1 {
             let first = &planes[0].data[planes[0].idx(x, row)..][..coded.0];
             let second = planes.last()?;
@@ -341,14 +423,19 @@ impl Colors {
             for (a, b) in first.iter().zip(second) {
                 let color = [a.to_u16(), if chroma { b.to_u16() } else { 0 }];
                 if points.get(last).is_none_or(|p| p.0 != color) {
-                    last = match points.iter().position(|p| p.0 == color) {
-                        Some(i) => i,
-                        None if points.len() == MAX_DISTINCT => return None,
-                        None => {
-                            points.push((color, 0));
-                            points.len() - 1
-                        }
+                    let slot = &mut slots[usize::from(color[0] ^ color[1].rotate_left(3)) % 256];
+                    let guess = usize::from(*slot).wrapping_sub(1);
+                    last = if points.get(guess).is_some_and(|p| p.0 == color) {
+                        guess
+                    } else if let Some(i) = points.iter().position(|p| p.0 == color) {
+                        i
+                    } else if points.len() == MAX_DISTINCT {
+                        return None;
+                    } else {
+                        points.push((color, 0));
+                        points.len() - 1
                     };
+                    *slot = last as u8 + 1;
                 }
                 points[last].1 += 1;
                 samples.push(last as u8);
@@ -378,7 +465,12 @@ impl Colors {
         }
         let mut best: Option<(Palette, f64, f64)> = None;
         // More colors until the cost rises.
-        for centers in self.groups() {
+        for centers in Groups::new(&self.points, self.chroma) {
+            let centers = if self.chroma {
+                self.settle(centers)
+            } else {
+                centers
+            };
             let best_cost = best.as_ref().map_or(f64::INFINITY, |b| b.2);
             let Some((centers, index, sse)) = self.assign(centers) else {
                 break;
@@ -395,73 +487,6 @@ impl Colors {
             best = Some((palette, bits, cost));
         }
         best
-    }
-
-    /// The means of the groups of colors with the smallest squared error, for each number of
-    /// groups from 2 to 8. Exact for Y; for U and V, exact along the plane that varies most, then
-    /// settled. On 40 pictures of graphics, this gave files 2.7% smaller than starting from the
-    /// most common colors.
-    fn groups(&self) -> impl Iterator<Item = Vec<[u16; 2]>> {
-        /// The sums of the samples of the points before one: their number, their values in each
-        /// plane and the squares of these.
-        type Sums = [f64; 4];
-        let sums_of = |points: &[([u16; 2], u32)]| -> Vec<Sums> {
-            let mut sums = vec![[0.0; 4]];
-            sums.extend(points.iter().scan([0.0; 4], |sums, &(color, count)| {
-                let ([a, b], n) = (color.map(f64::from), f64::from(count));
-                for (sum, v) in sums.iter_mut().zip([1.0, a, b, a * a + b * b]) {
-                    *sum += n * v;
-                }
-                Some(*sums)
-            }));
-            sums
-        };
-        let between = |from: &Sums, to: &Sums| -> Sums { std::array::from_fn(|i| to[i] - from[i]) };
-        let error = |from: &Sums, to: &Sums| {
-            let [n, a, b, squares] = between(from, to);
-            squares - (a * a + b * b) / n
-        };
-
-        let spread = |plane: usize| {
-            let values = || self.points.iter().map(|p| p.0[plane]);
-            values().max().zip(values().min()).map(|(a, b)| a - b)
-        };
-        let plane = usize::from(self.chroma && spread(1) > spread(0));
-        let mut points = self.points.clone();
-        points.sort_unstable_by_key(|p| (p.0[plane], p.0[1 - plane]));
-        let sums = sums_of(&points);
-        let n = points.len();
-        // For each number of groups, the error of the first points, and where the last group starts.
-        let mut errors: Vec<f64> = sums.iter().map(|to| error(&sums[0], to)).collect();
-        let mut starts = vec![vec![0; n + 1]];
-        for groups in 2..=n.min(MAX_COLORS) {
-            let mut next = vec![0.0; n + 1];
-            let mut start = vec![0; n + 1];
-            for end in groups..=n {
-                let choices =
-                    (groups - 1..end).map(|i| (errors[i] + error(&sums[i], &sums[end]), i));
-                (next[end], start[end]) = choices
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .unwrap_or_default();
-            }
-            errors = next;
-            starts.push(start);
-        }
-        (2..=starts.len()).map(move |groups| {
-            let mut end = n;
-            let mean = |start: &Vec<usize>| {
-                let last = end;
-                end = start[last];
-                let [n, a, b, _] = between(&sums[end], &sums[last]);
-                [a, b].map(|sum| (sum / n).round() as u16)
-            };
-            let centers = starts[..groups].iter().rev().map(mean).collect();
-            if self.chroma {
-                self.settle(centers)
-            } else {
-                centers
-            }
-        })
     }
 
     fn nearest(color: [u16; 2], centers: &[[u16; 2]]) -> (usize, u32) {
