@@ -17,9 +17,13 @@ fuzz_target!(|data: &[u8]| {
     // The same bytes as a sequence: inter prediction, reference pictures, POC, TMVP and bumping.
     let mut decoder = SequenceDecoder::new(options);
     let mut display_decoder = SequenceDecoder::new(options);
+    // And with every layer, for multi-view streams.
+    let mut layer_decoder = SequenceDecoder::new(options);
     for unit in access_units(data).into_iter().take(16) {
         let _ = decoder.decode(unit);
         let _ = display_decoder.decode_in_display_order(unit);
+        let _ = layer_decoder.decode_layers_in_display_order(unit);
     }
+    let _ = layer_decoder.flush_layers();
     let _ = display_decoder.flush();
 });
