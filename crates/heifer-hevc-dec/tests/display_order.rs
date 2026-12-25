@@ -8,10 +8,10 @@ use heifer_hevc_dec::sequence::SequenceDecoder;
 /// 24 frames by x265 (B frames, pyramid, weighted bi-prediction, keyframes at 0 and 12).
 /// Frame N has luma `(X + 2Y + 3N) mod 64 + 6N`, so the mean grows with the display index.
 /// The frames in display order were checked identical to ffmpeg's.
-fn stream() -> Vec<u8> {
-    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.hevc"))
-        .unwrap()
-}
+const PYRAMID: &str = "bframes.hevc";
+/// The same pictures with three temporal layers, which declare one picture buffer too few: a
+/// decoder that goes by it to the letter shows some pictures too early.
+const SMALL_DPB: &str = "small-dpb.hevc";
 
 fn mean(f: &Frame) -> f64 {
     f.planes[0].iter().map(|&v| f64::from(v)).sum::<f64>() / f.planes[0].len() as f64
@@ -19,7 +19,13 @@ fn mean(f: &Frame) -> f64 {
 
 #[test]
 fn raw_stream_comes_out_in_display_order() {
-    let data = stream();
+    in_display_order(PYRAMID);
+    in_display_order(SMALL_DPB);
+}
+
+fn in_display_order(name: &str) {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let data = std::fs::read(data.join(name)).unwrap();
     let options = DecodeOptions::default();
     let mut decoder = SequenceDecoder::new(options);
     let mut shown = Vec::new();
