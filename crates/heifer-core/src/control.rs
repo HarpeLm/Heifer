@@ -3,7 +3,7 @@
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Progress snapshot reported during grid or sequence decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,11 +27,14 @@ type ProgressCallback = AssertUnwindSafe<Arc<dyn Fn(DecodeProgress) + Send + Syn
 /// Cancellation handle and optional progress callback for long-running decodes.
 ///
 /// Cloning a `DecodeControl` shares the same cancellation state, so another thread can call
-/// [`cancel`](Self::cancel) while a grid or sequence decode is running.
+/// [`cancel`](Self::cancel) while a grid or sequence decode is running. It can also accept
+/// [damaged images](Self::with_damaged_tiles).
 #[derive(Default)]
 pub struct DecodeControl {
     cancelled: Arc<AtomicBool>,
     progress: Option<ProgressCallback>,
+    keep_damaged: bool,
+    damaged_tiles: Arc<AtomicUsize>,
 }
 
 impl Clone for DecodeControl {
@@ -42,6 +45,8 @@ impl Clone for DecodeControl {
                 .progress
                 .as_ref()
                 .map(|cb| AssertUnwindSafe(Arc::clone(&cb.0))),
+            keep_damaged: self.keep_damaged,
+            damaged_tiles: Arc::clone(&self.damaged_tiles),
         }
     }
 }
@@ -65,6 +70,35 @@ impl DecodeControl {
     /// The flag that [`cancel`](Self::cancel) sets, for decoders that only take one.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
+    }
+
+    /// Accepts photos that are truncated or damaged in part, as after an interrupted download: the
+    /// tiles that do not decode are black, and [`damaged_tiles`](Self::damaged_tiles) counts them.
+    /// An alpha plane that does not decode leaves the image opaque there. Without this, or when no
+    /// tile decodes, as in images made of a single one, decoding fails. It also fails if the
+    /// description of the grid is lost, which the files that heifer writes store after the tiles.
+    ///
+    /// Damaged data can also decode, to wrong pixels: nothing tells these.
+    #[must_use]
+    pub fn with_damaged_tiles(mut self) -> Self {
+        self.keep_damaged = true;
+        self
+    }
+
+    /// Whether [`with_damaged_tiles`](Self::with_damaged_tiles) was asked for.
+    pub fn accepts_damaged_tiles(&self) -> bool {
+        self.keep_damaged
+    }
+
+    /// How many tiles were missing or damaged in the images decoded with this handle or its clones,
+    /// those of alpha planes included. 0 if the images are complete.
+    pub fn damaged_tiles(&self) -> usize {
+        self.damaged_tiles.load(Ordering::Acquire)
+    }
+
+    /// Adds `count` to [`damaged_tiles`](Self::damaged_tiles). For decoders.
+    pub fn report_damaged_tiles(&self, count: usize) {
+        self.damaged_tiles.fetch_add(count, Ordering::AcqRel);
     }
 
     /// Attaches a progress callback invoked as tiles or frames finish decoding.
@@ -91,6 +125,8 @@ impl fmt::Debug for DecodeControl {
         f.debug_struct("DecodeControl")
             .field("cancelled", &self.is_cancelled())
             .field("has_progress", &self.progress.is_some())
+            .field("accepts_damaged_tiles", &self.keep_damaged)
+            .field("damaged_tiles", &self.damaged_tiles())
             .finish()
     }
 }
