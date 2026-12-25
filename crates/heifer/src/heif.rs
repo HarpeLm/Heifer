@@ -2031,9 +2031,11 @@ fn decode_region_at<S: Sample>(
     )?;
     debug_assert!(applied);
     if let Some(alpha) = plan.alpha {
-        let alpha = decode_region_at::<S>(file, alpha, depth + 1, region, options, control)?;
+        let alpha = decode_region_at::<S>(file, alpha, depth + 1, region, options, control);
         let size = (image.width, image.height);
-        attach_alpha_image(&mut image, &alpha, size)?;
+        if let Some(alpha) = Damage::alpha(control, alpha)? {
+            attach_alpha_image(&mut image, &alpha, size)?;
+        }
     }
     if image.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
         unpremultiply(&mut image);
@@ -2111,7 +2113,7 @@ pub(crate) fn decode_item_in<S: Sample>(
     };
     let mut image = match &item.item_type.0 {
         b"hvc1" => cut(decode_hvc1(file, id, options, control, within)?),
-        b"av01" => cut(decode_av01(file, id, options, within)?),
+        b"av01" => cut(decode_av01(file, id, options, control, within)?),
         b"unci" => cut(uncompressed::decode(file, id, options)?),
         b"grid" => {
             let grid = file.grid(id)?;
@@ -2156,8 +2158,11 @@ pub(crate) fn decode_item_in<S: Sample>(
     };
     let attach_alpha = |image: &mut Image<S>, size| -> Result<(), Error> {
         let Some(alpha) = alpha else { return Ok(()) };
-        let alpha = decode_item_controlled(file, alpha, depth + 1, options, control)?;
-        attach_alpha_image(image, &alpha, size)
+        let alpha = decode_item_controlled(file, alpha, depth + 1, options, control);
+        match Damage::alpha(control, alpha)? {
+            Some(alpha) => attach_alpha_image(image, &alpha, size),
+            None => Ok(()),
+        }
     };
     if !alpha_is_last {
         let size = full_size.unwrap_or((image.width, image.height));
@@ -2362,10 +2367,12 @@ fn decode_hvc1<S: Sample>(
     };
 
     if let Some(alpha) = direct_alpha_item(file, id)? {
-        let view = decode_hevc_item(file, alpha, hevc_options(alpha)?, &mut workspace)?;
-        // The alpha plane is the luma of the auxiliary image, with its own range.
-        let (range, _) = color_params_view(file, alpha, &view, None)?;
-        attach_alpha_view(&mut image, &view, range.full_range)?;
+        let view = decode_hevc_item(file, alpha, hevc_options(alpha)?, &mut workspace);
+        if let Some(view) = Damage::alpha(control, view)? {
+            // The alpha plane is the luma of the auxiliary image, with its own range.
+            let (range, _) = color_params_view(file, alpha, &view, None)?;
+            attach_alpha_view(&mut image, &view, range.full_range)?;
+        }
     }
     Ok((image, size))
 }
@@ -2376,6 +2383,7 @@ fn decode_av01<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
+    control: Option<&DecodeControl>,
     within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
     let max_pixels = options.max_canvas_for::<S>();
@@ -2391,9 +2399,9 @@ fn decode_av01<S: Sample>(
             let plane = worker
                 .join()
                 .map_err(|_| Error::Invalid("AV1 alpha worker panicked"))?;
-            Ok::<_, Error>((frame?, Some((alpha, plane?))))
+            Ok::<_, Error>((frame?, Some((alpha, plane))))
         })?,
-        Some(alpha) => (decode(id)?, Some((alpha, decode(alpha)?))),
+        Some(alpha) => (decode(id)?, Some((alpha, decode(alpha)))),
         None => (decode(id)?, None),
     };
     let view = frame.as_view();
@@ -2422,7 +2430,9 @@ fn decode_av01<S: Sample>(
         options.threads(),
         None,
     );
-    if let Some((id, alpha)) = alpha {
+    if let Some((id, alpha)) = alpha
+        && let Some(alpha) = Damage::alpha(control, alpha)?
+    {
         let view = alpha.as_view();
         // The alpha plane is the luma of the auxiliary image, with its own range.
         let (range, _) = color_params_view(file, id, &view, None)?;
@@ -2436,6 +2446,7 @@ fn decode_av01<S: Sample>(
     _file: &HeifFile<'_>,
     _id: ItemId,
     _options: &Options,
+    _control: Option<&DecodeControl>,
     _within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
     Err(Error::Unsupported(
@@ -2460,6 +2471,77 @@ fn decode_predicted(
         decoder.decode(&file.hevc_bitstream(item)?)?;
     }
     Ok(decoder.decode(&file.hevc_bitstream(id)?)?)
+}
+
+/// The parts of an image that do not decode, which [`DecodeControl::with_damaged_tiles`] accepts.
+#[derive(Default)]
+pub(crate) struct Damage<'a> {
+    control: Option<&'a DecodeControl>,
+    tiles: std::sync::atomic::AtomicUsize,
+    first: std::sync::Mutex<Option<Error>>,
+}
+
+impl<'a> Damage<'a> {
+    pub(crate) fn new(control: Option<&'a DecodeControl>) -> Self {
+        Self {
+            control: control.filter(|c| c.accepts_damaged_tiles()),
+            ..Self::default()
+        }
+    }
+
+    /// Counts a tile that failed with `error`, or gives the error back if it ends the decoding.
+    pub(crate) fn accept(&self, error: Error) -> Result<(), Error> {
+        if self.control.is_none() || matches!(error, Error::Cancelled | Error::LimitExceeded(_)) {
+            return Err(error);
+        }
+        self.tiles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut first = self.first.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert(error);
+        Ok(())
+    }
+
+    /// Reports the damaged tiles out of `total`. An error if none is left.
+    pub(crate) fn report(self, total: usize) -> Result<(), Error> {
+        let tiles = self.tiles.into_inner();
+        match self.first.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(error) if tiles >= total => Err(error),
+            _ => {
+                if let Some(control) = self.control {
+                    control.report_damaged_tiles(tiles);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The alpha plane of an image, or `None` for a damaged one: the image stays opaque.
+    pub(crate) fn alpha<T>(
+        control: Option<&'a DecodeControl>,
+        plane: Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let damage = Self::new(control);
+        plane.map(Some).or_else(|error| {
+            damage.accept(error)?;
+            damage.report(usize::MAX)?;
+            Ok(None)
+        })
+    }
+}
+
+/// What damaged tiles of a grid show: black, or opaque in an alpha plane.
+pub(crate) fn damaged_pixel<S: Sample>(
+    file: &HeifFile<'_>,
+    grid: ItemId,
+    bit_depth: u8,
+) -> Result<[S; 4], Error> {
+    let max = S::from_u16(((1u32 << bit_depth) - 1) as u16);
+    let colour = if is_alpha_item(file, grid)? {
+        max
+    } else {
+        S::default()
+    };
+    Ok([colour, colour, colour, max])
 }
 
 /// Decodes the picture of an `hvc1` item, whose data are only copied if the file scatters them.
@@ -2939,6 +3021,17 @@ fn decode_grid_controlled<S: Sample>(
         return Err(Error::Invalid("grid tile has an invalid size"));
     }
     let apply_xform = grid.cover && (!xform.is_identity() || crop.is_some());
+    let damage = Damage::new(control);
+    let accept_damage = |error: Error, tile: &std::sync::Mutex<Vec<&mut [S]>>| {
+        damage.accept(error)?;
+        let damaged_pixel = damaged_pixel::<S>(file, id, bit_depth)?;
+        for row in tile.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            for pixel in row.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&damaged_pixel);
+            }
+        }
+        Ok(())
+    };
     let has_alpha = std::sync::atomic::AtomicBool::new(false);
     // Plain tiles are converted straight into the canvas; others need an intermediate image, which
     // may stop at the part that shows.
@@ -3138,7 +3231,8 @@ fn decode_grid_controlled<S: Sample>(
                         );
                     }
                     Ok(())
-                })();
+                })()
+                .or_else(|e| accept_damage(e, &segments[job.slot]));
                 match step {
                     Ok(()) => {
                         if let Some(c) = control {
@@ -3170,6 +3264,7 @@ fn decode_grid_controlled<S: Sample>(
         if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(e);
         }
+        damage.report(total)?;
         canvas.has_alpha = has_alpha.into_inner();
         return Ok((canvas, true));
     }
@@ -3183,7 +3278,7 @@ fn decode_grid_controlled<S: Sample>(
     let stride = canvas_w as usize * 4;
     let total = tiles.len();
     let threads = options.threads().min(total);
-    if threads <= 1 && plain {
+    if threads <= 1 && plain && !control.is_some_and(DecodeControl::accepts_damaged_tiles) {
         let mut ws = GridWorkspace::<S>::default();
         let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         for (i, &tile_id) in tiles.iter().enumerate() {
@@ -3291,6 +3386,9 @@ fn decode_grid_controlled<S: Sample>(
         }
         Ok(())
     };
+    let place = |i: usize, ws: Option<&mut GridWorkspace<S>>| {
+        place(i, ws).or_else(|e| accept_damage(e, &segments[i]))
+    };
     // Tiles are independent HEVC streams: decode them on several threads.
     if threads <= 1 {
         let mut ws = plain.then(GridWorkspace::<S>::default);
@@ -3352,6 +3450,7 @@ fn decode_grid_controlled<S: Sample>(
         }
     }
     drop(segments);
+    damage.report(total)?;
     canvas.has_alpha = has_alpha.into_inner();
     Ok((canvas, false))
 }
