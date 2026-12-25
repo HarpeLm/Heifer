@@ -65,15 +65,16 @@ fn convert<S: Sample>(
         return Ok(image);
     }
     let metadata = heifer_png::read_metadata(bytes)?;
+    let icc = usable(bytes, metadata.icc);
+    // The matrix of RGB samples is always 0, and unspecified code points say nothing.
+    let cicp = metadata.cicp.filter(|c| c.matrix == 0);
+    let cicp = cicp.filter(|c| (c.primaries, c.transfer) != (2, 2));
     // The code points win over a profile. Without both, the pixels are taken as sRGB ones.
     // shortcut: gAMA and cHRM alone are not used, until a file that needs them shows up.
-    let (primaries, transfer) = match metadata.cicp {
-        Some(cicp) if cicp.matrix == 0 && cicp.full_range => (cicp.primaries, cicp.transfer),
-        _ => match usable(bytes, metadata.icc)? {
-            Some(icc) => return convert_icc(&icc, image, options, color),
-            None => (1, 13),
-        },
-    };
+    if let (None, Some(icc)) = (cicp, &icc) {
+        return convert_icc(icc, image, options, color);
+    }
+    let (primaries, transfer) = cicp.map_or((1, 13), |c| (c.primaries, c.transfer));
     let unspecified = |value: u8, default| if value == 2 { default } else { value.into() };
     let (primaries, transfer) = (unspecified(primaries, 1), unspecified(transfer, 13));
     let peak = [
@@ -84,6 +85,9 @@ fn convert<S: Sample>(
     let peak = peak.map(|value| value as f32 / 10_000.0);
     let converted = match color {
         OutputColor::Coded => Ok(()),
+        _ if cicp.is_some_and(|c| !c.full_range) => Err(Error::Unsupported(
+            "PNG samples that do not use their whole range".into(),
+        )),
         OutputColor::Space(target) => {
             icc::from_primaries_to(&mut image, primaries, transfer, peak, target)
         }
@@ -91,17 +95,20 @@ fn convert<S: Sample>(
             &mut image, primaries, transfer, peak, output, bpc,
         ),
     };
-    match converted {
-        Err(Error::Unsupported(_)) if options.fallback_to_coded_color => Ok(image),
-        converted => converted.map(|()| image),
+    match (converted, icc) {
+        // Nothing is converted yet.
+        (Err(Error::Unsupported(_)), Some(icc)) => convert_icc(&icc, image, options, color),
+        (Err(Error::Unsupported(_)), None) if options.fallback_to_coded_color => Ok(image),
+        (converted, _) => converted.map(|()| image),
     }
 }
 
-/// The profile, if it is one for the pixels.
-fn usable(bytes: &[u8], icc: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, Error> {
-    let color = heifer_png::read_info(bytes)?.color_type;
+/// The profile, if it is one for the pixels. A damaged image is no reason to hide other metadata.
+fn usable(bytes: &[u8], icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let icc = icc?;
+    let color = heifer_png::read_info(bytes).ok()?.color_type;
     let gray = matches!(color, ColorType::Gray | ColorType::GrayAlpha);
-    Ok(icc.filter(|icc| is_for_pixels(icc, gray)))
+    Some(icc).filter(|icc| is_for_pixels(icc, gray))
 }
 
 pub(crate) fn decode_preview(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
@@ -138,7 +145,7 @@ pub(crate) fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     Ok(Metadata {
         exif: metadata.exif,
         xmp: metadata.xmp,
-        icc_profile: usable(bytes, metadata.icc)?,
+        icc_profile: usable(bytes, metadata.icc),
         content_light_level: metadata.content_light.map(|light| {
             ContentLightLevel::new(nits(light.max_content), nits(light.max_frame_average))
         }),
@@ -195,9 +202,13 @@ impl<'a> Frames<'a> {
         options: &Options,
         control: Option<&DecodeControl>,
     ) -> Result<Option<Self>, Error> {
+        let bytes = bytes.into();
+        // The file may announce billions of frames, but each one takes 50 bytes at least: callers
+        // that make room for `len` frames must not run out of memory.
+        let most = bytes.len() / 50;
         let animation = Animation::new(bytes, &limits::<u16>(options)?)?;
         Ok(animation.map(|animation| Self {
-            count: animation.info().frames as usize,
+            count: most.min(animation.info().frames as usize),
             frames: Box::new(Mutex::new(animation)),
             done: 0,
             control: control.cloned(),

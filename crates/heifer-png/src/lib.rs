@@ -48,8 +48,8 @@ use std::time::Duration;
 pub struct Options {
     /// Maximum number of pixels in an image.
     pub max_pixels: u64,
-    /// Maximum memory used by the decoded image and its intermediate data, or by the metadata, in
-    /// bytes.
+    /// Maximum memory used by the decoded image and its intermediate data, in bytes. The metadata,
+    /// which [`read_metadata`] reads, have their own limit.
     pub max_alloc: u64,
     /// Threads to use at most; 0 uses every core. The pixels do not depend on it.
     pub max_threads: usize,
@@ -110,8 +110,9 @@ pub struct ImageInfo {
 
 /// Description of an animation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AnimationInfo {
-    /// Number of frames.
+    /// Number of frames, as the file announces it: a damaged one may have less.
     pub frames: u32,
     /// How many times to play them; 0 is for ever.
     pub plays: u32,

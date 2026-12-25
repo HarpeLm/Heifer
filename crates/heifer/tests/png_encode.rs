@@ -108,9 +108,18 @@ fn sequences_come_back_exactly() {
         let durations: Vec<_> = info.frames.iter().map(|frame| frame.duration).collect();
         assert_eq!(durations, [0.04, 1.5, 0.0]);
         let decoded = heifer::decode_sequence(&file).unwrap();
-        for (decoded, frame) in decoded.zip(&frames) {
-            assert_eq!(decoded.unwrap().data, frame.data);
-        }
+        let decoded: Vec<_> = decoded.map(|frame| frame.unwrap().data).collect();
+        assert!(decoded.iter().eq(frames.iter().map(|frame| &frame.data)));
+    }
+}
+
+#[test]
+fn long_frames_are_refused() {
+    let frames = [picture(8, false, false)];
+    let encode = |seconds| heifer::encode_sequence(&frames, &[seconds], &PNG);
+    assert!(encode(65_535.0).is_ok());
+    for seconds in [65_535.5, 1e6, 1e25] {
+        assert_unsupported(encode(seconds), "18 hours");
     }
 }
 
@@ -138,6 +147,9 @@ fn metadata_are_kept() {
     assert_eq!(read, metadata);
     let display = heifer_png::read_metadata(&file).unwrap().mastering_display;
     assert_eq!(display.unwrap().primaries[0], (34000, 16000));
+    let frames = [image.clone(), image.clone()];
+    let file = heifer::encode_sequence_with_metadata(&frames, &[0.1, 0.1], &metadata, &PNG);
+    assert_eq!(heifer::read_metadata(&file.unwrap()).unwrap(), metadata);
 
     // Data that cannot be read are no reason to fail.
     for (exif, kept) in [
@@ -149,6 +161,23 @@ fn metadata_are_kept() {
         let read = heifer::read_metadata(&file).unwrap();
         assert_eq!(read.exif.is_some(), kept);
     }
+    // The other formats keep these, some of which PNG does not have.
+    for (xmp, kept) in [
+        (&b"<x/>\0\0"[..], Some(&b"<x/>"[..])),
+        (b"\xFE\xFF\0<", None),
+        (b"a\0b", None),
+    ] {
+        let metadata = Metadata::default().with_xmp(xmp.to_vec());
+        let file = heifer::encode_with_metadata(&image, &metadata, &PNG).unwrap();
+        let read = heifer::read_metadata(&file).unwrap();
+        assert_eq!(read.xmp.as_deref(), kept);
+    }
+    let bright = heifer::MasteringDisplayColourVolume::new([(1, 2); 3], (3, 4), u32::MAX, 0);
+    let metadata = Metadata::default().with_mastering_display_colour_volume(bright);
+    let file = heifer::encode_with_metadata(&image, &metadata, &PNG).unwrap();
+    let read = heifer::read_metadata(&file).unwrap();
+    assert_eq!(read.mastering_display_colour_volume, None);
+
     let mut metadata = Metadata::default();
     metadata.iptc = Some(vec![0x1C, 2, 0, 0, 0]);
     let result = heifer::encode_with_metadata(&image, &metadata, &PNG);

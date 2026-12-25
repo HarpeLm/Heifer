@@ -16,7 +16,7 @@ The encoder is lossless:
 
 - gray or RGB images of 8 or 16 bits, with or without alpha, and animations;
 - in the smallest of the colour types that keep every sample, down to 1 bit per pixel;
-- on four levels, from `Fastest` to `Slow`, with the same metadata as the decoder reads;
+- on four levels, from `Fastest` to `Slow`, with the same kinds of metadata;
 - on every core (`max_threads` limits them); the file does not depend on their number.
 
 It does not write interlaced images, which are larger.

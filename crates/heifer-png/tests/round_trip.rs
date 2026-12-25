@@ -497,13 +497,9 @@ fn animations() {
             let mut options = at(speed);
             options.plays = plays;
             let file = encode_animation(&frames, &options).unwrap();
-            let expected = AnimationInfo {
-                frames: frames.len() as u32,
-                plays,
-            };
-            assert_eq!(read_info(&file).unwrap().animation, Some(expected));
             let (info, back) = read::<u8>(&file);
-            assert_eq!(info, expected);
+            assert_eq!((info.frames, info.plays), (frames.len() as u32, plays));
+            assert_eq!(read_info(&file).unwrap().animation, Some(info));
             same(&back, &frames, &format!("{speed:?}"));
             assert_eq!(decode_rgba8(&file).unwrap().data, frames[0].image.data);
         }

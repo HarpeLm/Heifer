@@ -51,7 +51,11 @@ fn settings(
             full_range: true,
         });
     }
-    png.metadata.xmp = metadata.xmp.clone();
+    // Other formats keep any bytes. PNG only has text without zeros, which often end XMP packets.
+    let xmp = metadata.xmp.as_deref();
+    let xmp = xmp.and_then(|xmp| std::str::from_utf8(xmp).ok());
+    let xmp = xmp.map(|xmp| xmp.trim_end_matches('\0'));
+    png.metadata.xmp = xmp.filter(|xmp| !xmp.contains('\0')).map(Into::into);
     // Other formats keep unreadable data, which PNG refuses, and the prefix of JPEG files.
     let exif = metadata.exif.as_deref();
     let exif = exif.map(|exif| exif.strip_prefix(b"Exif\0\0").unwrap_or(exif));
@@ -62,6 +66,11 @@ fn settings(
         max_frame_average: u32::from(light.max_pic_average_light_level) * 10_000,
     });
     let display = metadata.mastering_display_colour_volume;
+    // No display is above the largest integer of PNG files.
+    let display = display.filter(|display| {
+        let luminance = display.max_display_mastering_luminance;
+        luminance.max(display.min_display_mastering_luminance) < 1 << 31
+    });
     png.metadata.mastering_display = display.map(|display| {
         // HEIF starts with the green primary, and ends with the red one.
         let [green, blue, red] = display.display_primaries;
@@ -140,9 +149,12 @@ pub(super) fn encode_sequence(
             });
             Ok(Frame {
                 image: Image::new(frame.width, frame.height, bit_depth, frame.has_alpha, data),
-                delay: Duration::try_from_secs_f64(*duration).map_err(|_| {
-                    Error::Unsupported("PNG frames shown for more than 18 hours".into())
-                })?,
+                delay: Duration::try_from_secs_f64(*duration)
+                    .ok()
+                    .filter(|&delay| delay <= Duration::from_secs(65_535))
+                    .ok_or_else(|| {
+                        Error::Unsupported("PNG frames shown for more than 18 hours".into())
+                    })?,
             })
         });
         let frames: Vec<Frame<S>> = frames.collect::<Result<_, Error>>()?;
