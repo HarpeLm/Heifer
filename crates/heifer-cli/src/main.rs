@@ -48,7 +48,8 @@ Options:
       --near-lossless <0-100> smaller lossless WebP images: 100 is exact, and each 20 less about
                               doubles the differences allowed
       --keyframe-interval <n> max frames between keyframes in .heics sequences (default: 30)
-      --b-frames <n>          max consecutive B-frames in .heics sequences (default: 2)
+      --b-frames <n>          max consecutive B-frames in .heics sequences (default: 0): smaller
+                              files, which macOS does not show
       --fps <n>               frame rate for sequences from still images (default: 25)
   -s, --max-size <size>       HEIC/AVIF no larger than this (e.g. 500K, 2M): chooses quality
       --aux                   also write every auxiliary image as PNG
