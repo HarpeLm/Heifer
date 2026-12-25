@@ -167,8 +167,8 @@ pub struct EncodeOptions {
     /// image sequence. `0` uses the default (`30`); `1` codes every frame as a keyframe.
     pub keyframe_interval: usize,
     /// Maximum number of consecutive B-frames between reference pictures (IDR or P) in an
-    /// encoded image sequence. `0` disables B-frames and writes IDR + P-frames only.
-    /// Default: `2`.
+    /// encoded HEIC sequence. They make files smaller, but macOS does not show sequences that have
+    /// some, so the default is `0`: IDR and P-frames only. AVIF sequences choose their own.
     pub b_frames: usize,
     /// Speed/compression preset for intra and sequence encoding. Default: [`EncodeSpeed::Medium`].
     pub speed: EncodeSpeed,
@@ -209,14 +209,14 @@ impl Default for EncodeOptions {
 /// assert_eq!((options.quality, options.max_threads), (70, 2));
 /// ```
 impl EncodeOptions {
-    /// The default options: quality 80, all cores, keyframe every 30 frames, 2 consecutive
-    /// B-frames, medium speed, 4:2:0, HEVC.
+    /// The default options: quality 80, all cores, keyframe every 30 frames, no B-frames, medium
+    /// speed, 4:2:0, HEVC.
     pub const fn new() -> Self {
         Self {
             quality: 80,
             max_threads: 0,
             keyframe_interval: SEQUENCE_KEYFRAME_INTERVAL,
-            b_frames: 2,
+            b_frames: 0,
             speed: EncodeSpeed::Medium,
             format: EncodeFormat::Ycbcr420,
             codec: EncodeCodec::Hevc,
@@ -251,7 +251,7 @@ impl EncodeOptions {
     }
 
     /// Sets [`b_frames`](Self::b_frames): `0` disables B-frames; larger values allow hierarchical
-    /// B-frame runs between P/IDR references.
+    /// B-frame runs between P/IDR references, in smaller files that macOS does not show.
     #[must_use]
     pub const fn with_b_frames(mut self, b_frames: usize) -> Self {
         self.b_frames = b_frames;
