@@ -2,6 +2,7 @@
 
 use crate::deflate::{Counts, Sequence, Writer, common_length, write_counted_block};
 use crate::optimal;
+use crate::{DISTANCE_EXTRA, LENGTH_EXTRA};
 
 /// How much time to spend on smaller data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +84,8 @@ struct Blocks<'a, 'b> {
     matched: usize,
     /// About what a literal costs in 16ths of a bit, as seen in the last chunk.
     literal_price: i32,
+    /// About what a match costs besides its distance: less where matches are common.
+    match_price: i32,
     /// Literals and matches after which a chunk ends.
     chunk_tokens: usize,
     /// Literals and matches of the chunk, up to the last match.
@@ -102,6 +105,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
             chunk_start: start,
             matched: start,
             literal_price: 6 * 16,
+            match_price: MATCH_PRICE,
             chunk_tokens: if level == Level::Fastest {
                 1 << 16
             } else {
@@ -142,6 +146,14 @@ impl<'a, 'b> Blocks<'a, 'b> {
         }
         let counts = Counts::new(&self.input[start..end], &self.sequences[self.chunk..]);
         self.literal_price = counts.literal_price().unwrap_or(self.literal_price);
+        if self.level != Level::Fastest {
+            let literals =
+                Counts::new(&self.input[start..end], &[Sequence::new(end - start, 0, 0)]).entropy();
+            // How much shorter the matches make the chunk, in thousandths.
+            let gain = literals.saturating_sub(counts.entropy() + counts.extra_bits());
+            self.match_price =
+                (MATCH_PRICE - 4 * (gain * 1000 / literals) as i32).max(COMMON_MATCH_PRICE);
+        }
         self.counts = Some(match self.counts.take() {
             None => counts,
             Some(block) => {
@@ -216,6 +228,16 @@ impl Counts {
             bits += i64::from(literal) * (total - log2(literal));
         }
         Some((bits.checked_div(count)? >> (LOG_BITS - 4)) as i32)
+    }
+
+    /// The bits that follow the symbols of the matches.
+    fn extra_bits(&self) -> u64 {
+        let lengths = self.literals[257..].iter().zip(LENGTH_EXTRA);
+        let distances = self.distances.iter().zip(DISTANCE_EXTRA);
+        lengths
+            .chain(distances)
+            .map(|(&count, extra)| u64::from(count) * u64::from(extra))
+            .sum()
     }
 
     /// About how many bits a block takes, without the extra bits of its matches.
@@ -301,6 +323,8 @@ const NICE_MATCH: usize = 128;
 const SHORT_DISTANCE: usize = 4096;
 /// What a match costs besides the logarithm of its distance, in 16ths of a bit.
 const MATCH_PRICE: i32 = 240;
+/// The same at least, where matches are common.
+const COMMON_MATCH_PRICE: i32 = 176;
 
 #[derive(Clone, Copy, Default)]
 struct Match {
@@ -454,7 +478,8 @@ fn chained(blocks: &mut Blocks<'_, '_>, search: &Search) {
     let end = input.len().saturating_sub(8);
     while at < end {
         let price = blocks.literal_price;
-        let Some(mut found) = chains.find(at, 0, price, search.depth) else {
+        let least = blocks.match_price - MATCH_PRICE;
+        let Some(mut found) = chains.find(at, least, price, search.depth) else {
             // Where there are no matches, as in photos, they are not worth the time.
             let step = 1 + ((at - blocks.matched) >> search.patience).min(LONGEST_STEP);
             at = (at + step).min(input.len());
