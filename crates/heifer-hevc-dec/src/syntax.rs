@@ -2018,14 +2018,14 @@ impl Parser<'_, '_> {
             self.sps.bit_depth_chroma
         };
         let extended_precision = self.sps.range_extension.extended_precision_processing_flag;
-        let log2_tr = if extended_precision {
-            15u32.max(u32::from(bd) + 6)
+        let (log2_tr, max_short_remaining) = if extended_precision {
+            let log2_tr = 15u32.max(u32::from(bd) + 6);
+            (log2_tr, ArithmeticDecoder::max_short_remaining(log2_tr))
         } else {
-            15
+            (15, const { ArithmeticDecoder::max_short_remaining(15) })
         };
         let coeff_min = -(1i32 << log2_tr);
         let coeff_max = (1i32 << log2_tr) - 1;
-        let max_short_remaining = ArithmeticDecoder::max_short_remaining(log2_tr);
 
         for i in (0..=last_sub_block).rev() {
             let (xs, ys) = sb_scan[i];
