@@ -40,6 +40,7 @@ enum Disposal {
 }
 
 /// How a frame is written.
+#[derive(Clone, Copy)]
 struct Step {
     canvas: Canvas,
     area: Area,
@@ -105,7 +106,11 @@ pub fn encode_animation<S: Sample>(
         steps.iter_mut().enumerate().skip(1),
         || (),
         |(), (index, step)| {
-            step.over = animation.blends(index, step);
+            // FFmpeg shows holes in a frame that is blended, then cleared.
+            if !matches!(step.disposal, Disposal::Clear) {
+                let [plain, blended] = animation.costs(index, step);
+                step.over = blended < plain;
+            }
             Ok(())
         },
     )?;
@@ -272,7 +277,8 @@ impl<S: Sample> Animation<'_, S> {
         }
     }
 
-    /// The area of every frame, and the disposal of the one before that makes it the smallest.
+    /// The area of every frame, and the disposal of the one before that makes it the smallest,
+    /// unless that one is better blended than cleared.
     fn steps(&self) -> Vec<Step> {
         let Source { width, height, .. } = self.frames[0];
         let step = |canvas, area| Step {
@@ -305,17 +311,34 @@ impl<S: Sample> Animation<'_, S> {
                 cleared: Some(last.area),
                 ..kept
             };
-            let mut canvas = kept;
-            let mut area = self.changes(&kept, frame);
+            let mut best = (Disposal::Keep, step(kept, self.changes(&kept, frame)));
+            let mut not_cleared = best;
             // Nothing comes before the first frame that could be restored.
             let others = [(Disposal::Clear, cleared), (Disposal::Restore, last.canvas)];
-            for (disposal, other) in others.into_iter().take(if frame == 1 { 1 } else { 2 }) {
-                let changes = self.changes(&other, frame);
-                if changes.pixels() < area.pixels() {
-                    (last.disposal, canvas, area) = (disposal, other, changes);
+            for (disposal, canvas) in others.into_iter().take(if frame == 1 { 1 } else { 2 }) {
+                let other = step(canvas, self.changes(&canvas, frame));
+                if other.area.pixels() < best.1.area.pixels() {
+                    best = (disposal, other);
+                }
+                if matches!(disposal, Disposal::Restore)
+                    && other.area.pixels() < not_cleared.1.area.pixels()
+                {
+                    not_cleared = (disposal, other);
                 }
             }
-            steps.push(step(canvas, area));
+            if frame > 1 && matches!(best.0, Disposal::Clear) {
+                // The last frame cannot be cleared and blended: one of the two must be worth more.
+                let [plain, blended] = self.costs(frame - 1, last);
+                let next = |step: &Step| {
+                    let [plain, blended] = self.costs(frame, step);
+                    plain.min(blended)
+                };
+                if blended < plain && blended + next(&not_cleared.1) <= plain + next(&best.1) {
+                    best = not_cleared;
+                }
+            }
+            last.disposal = best.0;
+            steps.push(best.1);
         }
         steps
     }
@@ -392,8 +415,9 @@ impl<S: Sample> Animation<'_, S> {
         }))
     }
 
-    /// Whether a frame can be blended over its canvas, and has then less new pixels to compress.
-    fn blends(&self, frame: usize, step: &Step) -> bool {
+    /// How many new pixels a frame has to compress: as it is, and blended over its canvas. The
+    /// second number is the highest one if it cannot be blended.
+    fn costs(&self, frame: usize, step: &Step) -> [u64; 2] {
         let Area {
             x,
             y,
@@ -405,15 +429,14 @@ impl<S: Sample> Animation<'_, S> {
         let mut plain_above = vec![None; width];
         let mut clear_above = vec![Some([S::default(); 4]); width];
         let (mut plain_count, mut clear_count) = (0u64, 0u64);
+        let mut blends = true;
         for y in y..y + height {
             let before = &self.canvas_row(&step.canvas, y, &mut before)[x..][..width];
             let after = &self.row(frame, y, &mut after)[x..][..width];
             let (mut plain_left, mut clear_left) = (None, Some([S::default(); 4]));
             for (at, (before, &after)) in before.iter().zip(after).enumerate() {
                 let changed = *before != after;
-                if changed && after[3] != self.opaque {
-                    return false;
-                }
+                blends &= !changed || after[3] == self.opaque;
                 let plain = Some(after);
                 let blended = changed.then_some(after);
                 plain_count += u64::from(plain != plain_left && plain != plain_above[at]);
@@ -422,7 +445,7 @@ impl<S: Sample> Animation<'_, S> {
                 (clear_left, clear_above[at]) = (blended, blended);
             }
         }
-        clear_count < plain_count
+        [plain_count, if blends { clear_count } else { u64::MAX }]
     }
 
     /// The pixels to write for a frame, with `clear` where nothing changes if it is given.
@@ -607,6 +630,38 @@ mod tests {
                     disposals.collect::<Vec<_>>(),
                     [0, expected, expected, expected, 0]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn blended_frames_are_not_cleared() {
+        // Noise on the left, of which some pixels change before all of it goes. On the right, more
+        // noise comes at the same time, maybe behind some that never changes.
+        let noise = noise::<u8>(8, false).remove(0);
+        let frame = |number: usize, middle: bool| {
+            let mut image = noise.clone();
+            image.has_alpha = true;
+            for at in 0..64 * 64 {
+                let (x, y) = (at % 64, at / 64);
+                if number == 1 && x < 16 && (x + 5 * y) % 16 == 0 {
+                    image.data.copy_within(4 * at + 128..4 * at + 131, 4 * at);
+                }
+                let shown = match x {
+                    0..16 => number < 2,
+                    16..48 => middle,
+                    _ => middle && number == 2,
+                };
+                if !shown {
+                    image.data[4 * at..][..4].fill(0);
+                }
+            }
+            image
+        };
+        for speed in SPEEDS {
+            for (middle, expected) in [(false, (0, 1)), (true, (1, 0))] {
+                let frames = [0, 1, 2].map(|number| frame(number, middle));
+                assert_eq!(choices(&frames, speed), [(0, 0), expected, (0, 0)]);
             }
         }
     }
