@@ -206,6 +206,22 @@ pub struct HdrImage {
     /// highlights go up to `headroom`. The primaries are those of the image (Display P3 for
     /// iPhone photos).
     pub data: Vec<f32>,
+    /// Whether the file has a gain map that is damaged or not supported: `data` is then the image
+    /// without it. [`read_gain_map`] tells what is wrong.
+    pub gain_map_failed: bool,
+}
+
+/// What a gain map gave, or `None` with `failed` set if it is damaged: the image still shows
+/// without it. Cancelling and going over the limits stay errors.
+fn optional<T>(gain_map: Result<T, Error>, failed: &mut bool) -> Result<Option<T>, Error> {
+    match gain_map {
+        Ok(gain_map) => Ok(Some(gain_map)),
+        Err(e @ (Error::Cancelled | Error::LimitExceeded(_))) => Err(e),
+        Err(_) => {
+            *failed = true;
+            Ok(None)
+        }
+    }
 }
 
 /// Tone-mapping curve used by [`HdrImage::tone_map_with`] and HDR display conversions.
@@ -246,6 +262,7 @@ impl HdrImage {
             height,
             headroom,
             data,
+            gain_map_failed: false,
         }
     }
 
@@ -268,6 +285,7 @@ impl HdrImage {
         };
         if target.is_infinite() {
             return Self {
+                gain_map_failed: self.gain_map_failed,
                 width: self.width,
                 height: self.height,
                 headroom: self.headroom,
@@ -282,6 +300,7 @@ impl HdrImage {
             .fold(0.0f32, f32::max);
         if actual_max <= target && matches!(curve_kind, ToneMapCurve::SoftShoulder) {
             return Self {
+                gain_map_failed: self.gain_map_failed,
                 width: self.width,
                 height: self.height,
                 headroom: self.headroom.min(target),
@@ -331,6 +350,7 @@ impl HdrImage {
             data.extend_from_slice(&[rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]);
         }
         Self {
+            gain_map_failed: self.gain_map_failed,
             width: self.width,
             height: self.height,
             headroom: self.headroom.min(target),
@@ -532,7 +552,10 @@ pub(crate) fn decode_hdr_from_file(
     }
     // The linear pixels, 12 bytes each, are held next to the 16-bit image, 8 bytes each.
     let options = &options.with_memory_share(2, 5);
-    if let Some(hdr) = iso21496::decode_controlled(file, options, max_headroom, region, control)? {
+    let mut failed = false;
+    let iso =
+        iso21496::decode_controlled(file, options, max_headroom, region, control, &mut failed);
+    if let Some(hdr) = iso? {
         return Ok(hdr);
     }
     let transfer = Transfer::from_nclx(crate::nclx(file, file.primary_id)?.map(|(_, t)| t));
@@ -556,7 +579,8 @@ pub(crate) fn decode_hdr_from_file(
     if let Some(c) = control {
         c.check()?;
     }
-    let gain = gain_map(file, options)?.map(|mut g| {
+    let gain = optional(gain_map(file, options), &mut failed)?.flatten();
+    let gain = gain.map(|mut g| {
         g.headroom = g.headroom.min(max_headroom).max(1.0);
         g
     });
@@ -579,6 +603,7 @@ pub(crate) fn decode_hdr_from_file(
         headroom: gain
             .as_ref()
             .map_or(base_headroom, |g| base_headroom * g.headroom),
+        gain_map_failed: failed && gain.is_none(),
         data,
     })
 }
