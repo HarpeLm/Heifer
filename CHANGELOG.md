@@ -9,6 +9,7 @@
 - **`heifer-deflate`, new crate**: the Deflate and zlib code of `heifer-tiff`, now shared with `heifer-png`. TIFF files do not change.
 - **MV-HEVC (`heifer-hevc-dec`)**: `SequenceDecoder::decode_layers`, `decode_layers_in_display_order` and `flush_layers` return every view of a stream, with their `layer_id` and `view_id` (`LayerFrame`). The 9 official MV-HEVC streams match their MD5 on every view. `heifer` still shows the base view.
 - **Timing of HEVC streams (`heifer-hevc-dec`)**: the time scale and buffering parameters of the VPS and SPS (`TimingInfo`, `HrdParameters`), and the field or frame structure of each picture (`PicTiming`).
+- **`Error::LimitExceeded` (`heifer`)**: an image over `max_pixels` or `max_memory_bytes`, which gave the `Error::Invalid` of damaged files.
 - **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
 
 **Changed**
@@ -18,9 +19,16 @@
 - **`EncodeSpeed::Thorough` for AVIF**: `Medium` now does the search that it did; it adds every transform on photos: about 20% slower for files about 2% smaller. On drawings it is the same as `Medium`.
 - **AVIF sequences**: at equal PSNR, files of `Medium` are 5 to 8% smaller on three clips and 2% larger on a fourth; those of `Fast` 4 to 13% smaller on the four.
 - **AVIF thumbnails (`heifer`)**: like HEIC images, AVIF images of less than 4 megapixels no longer get a thumbnail, for which `decode_thumbnail` now returns `None`: `decode_preview` reads a small version of any image.
+- **`Options::max_memory_bytes` (`heifer`)**: HEIF images count for what is held with them, no longer for three times their size: 512 MiB now accept a photo of 48 megapixels at 16 bits, where 24 megapixels were refused.
+- **Regions and previews of grids with alpha (`heifer`)**: they only read and decode the tiles that they need, as without alpha: a 256×256 region of a 108-megapixel image takes 6 MB instead of 1.8 GB, and its preview 15 MB instead of 900 MB.
 
 **Fixed**
 
+- **Alpha of rotated, mirrored or cropped grids (`heifer`)**: when the alpha plane has its own transforms, as in files of Apple, it was turned twice, with wrong pixels or an error.
+- **Alpha planes of other layouts (`heifer`)**: grids lost the alpha of their tiles, which is how `heif-enc` writes it. A plane of another size than its image was cropped or refused, and is now scaled. A plane that is a grid or an `iden` image was refused when the image is a single picture.
+- **Colours of HEIC images (`heifer`)**: an `nclx` property with an unspecified matrix now leaves that of the HEVC stream, and the tiles of a grid or the source of an `iden` image take the `nclx` of that image when they have none. Matrix 0 with subsampled chroma, and colour primaries 0, are read as unspecified instead of giving green and purple pictures.
+- **Tiles of grids (`heifer`)**: tiles with a rotation or a crop that changes their size were refused. Tiles of several sizes, some of which showed only in part, are now an error.
+- **Memory of `decode_all` (`heifer`)**: files with many images are refused from their headers, before the first one is decoded.
 - **Chroma at the edges of AVIF pictures (`heifer-av1-enc`)**: when a transform split was tried and dropped, chroma predicted from luma could use the wrong area of a block that crosses the right or bottom edge. Files were valid, but the encoder judged, and in sequences predicted from, samples that decoders do not have.
 - **HEVC pictures with dependent slices (`heifer-hevc-dec`)**: when filtering across slices is off, deblocking and SAO also stopped at the start of every dependent slice segment, with slightly wrong pixels there (#106).
 - **HEVC with extended precision (`heifer-hevc-dec`)**: streams whose large coefficients use the limited binarization of `extended_precision_processing_flag` were refused.
