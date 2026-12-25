@@ -264,6 +264,8 @@ pub struct Inflate<'a> {
     distances: DistanceTable,
     /// Whether `literals` has pairs.
     pairs: bool,
+    /// Whether the tables are those of the fixed codes, which many short blocks may share.
+    fixed: bool,
     state: State,
     /// Whether the block is the last one.
     last: bool,
@@ -296,6 +298,7 @@ impl<'a> Inflate<'a> {
             literals: [0; 4096],
             distances: [0; 512],
             pairs: false,
+            fixed: false,
             state: State::Header,
             last: false,
             sum: zlib.then_some(1),
@@ -351,11 +354,15 @@ impl<'a> Inflate<'a> {
                         State::Stored(length.into())
                     }
                     1 => {
-                        self.pairs = build_literals(&mut self.literals, &fixed_lengths(), 0)?;
-                        build_distances(&mut self.distances, &[5; 30])?;
+                        if !self.fixed {
+                            self.pairs = build_literals(&mut self.literals, &fixed_lengths(), 0)?;
+                            build_distances(&mut self.distances, &[5; 30])?;
+                            self.fixed = true;
+                        }
                         State::Codes(0, 1)
                     }
                     2 => {
+                        self.fixed = false;
                         self.pairs =
                             read_tables(&mut self.bits, &mut self.literals, &mut self.distances)?;
                         State::Codes(0, 1)

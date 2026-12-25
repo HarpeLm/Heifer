@@ -286,7 +286,7 @@ mod tests {
         let noise: Vec<u8> = (0..90_000)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((state >> 16 & 7) * (state >> 24 & 31)) as u8
+                (state >> 24) as u8 % 28
             })
             .collect();
         let mut literals = Vec::new();
@@ -313,6 +313,22 @@ mod tests {
         let last = encoded.len() - 1;
         encoded[last] ^= 1;
         assert_eq!(decode_to_vec(&encoded, 1 << 20), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn fixed_codes_come_back_after_dynamic_ones() {
+        // Written by zlib: a fixed block, a dynamic one, and a fixed one.
+        let stream = "4a4c4a4e042100000000ffff2c8d8911002108036b4d50a0ff0a6ec173189e25448564cb778b7c54\
+            523be8a54b4eb9e16c79e9ed2ed1867731a3587d78101abbb2dfe9580e049d080cc76046d2dca40f\
+            eec4ff43bced070000ffff4b4c4a4e042100";
+        let stream: Vec<u8> = (0..stream.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&stream[at..at + 2], 16).unwrap())
+            .collect();
+        let middle = "acaabbabeaabbaabdagaahbcbaaaaebaafabhaababbbbbfbababbebbehbbhahgabafabbcbaacbbbh\
+            abfbbbgfhbaafabbaabbhabbbgdccaebbabaabbbaabcbaafbdhaahaaababbbbcbaabbb";
+        let data = format!("abcabcab{middle}abcabcab");
+        assert_eq!(decode_to_vec(&stream, 1000).unwrap(), data.as_bytes());
     }
 
     #[test]

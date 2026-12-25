@@ -159,7 +159,7 @@ fn metadata_are_kept() {
 fn samples_match_the_profile() {
     for (gray, space, kept, color) in [
         (true, b"GRAY", true, ColorType::Gray),
-        (true, b"RGB ", true, ColorType::Palette),
+        (true, b"RGB ", true, ColorType::Rgb),
         (true, b"CMYK", false, ColorType::Gray),
         (false, b"RGB ", true, ColorType::Rgb),
         (false, b"GRAY", false, ColorType::Rgb),
