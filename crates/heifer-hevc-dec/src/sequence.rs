@@ -10,7 +10,7 @@
 use crate::Error;
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck, picture_threads};
 use crate::inter::{MotionField, SliceRefs};
-use crate::nal::{NalUnit, NalUnitType, split_annex_b};
+use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, TimingInfo};
 use crate::recon::{Frame, Reconstructor};
 use crate::refs::{PocState, RefPic, build_ref_pic_list_multilayer};
@@ -110,7 +110,7 @@ impl SequenceDecoder {
     /// Adds the parameter sets (VPS, SPS, PPS) of an Annex B stream, such as the NAL units of
     /// an `hvcC` box. Other NAL units are ignored.
     pub fn add_parameter_sets(&mut self, stream: &[u8]) -> Result<(), Error> {
-        for nal in split_annex_b(stream) {
+        for nal in split_annex_b(stream).filter(|nal| is_read(nal)) {
             let nal = NalUnit::parse(nal)?;
             if !nal.header.unit_type.is_slice() {
                 self.sets.add(&nal)?;
@@ -217,7 +217,7 @@ impl SequenceDecoder {
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
         self.last_hash_check = None;
-        let units: Vec<&[u8]> = split_annex_b(stream).collect();
+        let units: Vec<&[u8]> = split_annex_b(stream).filter(|nal| is_read(nal)).collect();
         let nals: Vec<NalUnit<'_>> = units
             .iter()
             .map(|nal| NalUnit::parse(nal))
@@ -356,7 +356,7 @@ impl SequenceDecoder {
     /// bit depth or chroma format than the current layer (SHVC spatial resampling).
     pub fn decode_layers(&mut self, stream: &[u8]) -> Result<Vec<LayerFrame>, Error> {
         self.last_hash_check = None;
-        let units: Vec<&[u8]> = split_annex_b(stream).collect();
+        let units: Vec<&[u8]> = split_annex_b(stream).filter(|nal| is_read(nal)).collect();
         let nals: Vec<NalUnit<'_>> = units
             .iter()
             .map(|nal| NalUnit::parse(nal))
@@ -447,15 +447,14 @@ impl SequenceDecoder {
                 .vps_of(sps)
                 .and_then(|v| v.extension.as_ref())
                 .map_or(u16::from(layer_id), |e| e.view_id_of(layer_id));
-            let view_orders = self
+            let extension = self
                 .sets
                 .vps_of(sps)
                 .and_then(|v| v.extension.as_ref())
-                .map(|e| {
-                    let base = e.view_order_of(0);
-                    let curr = e.view_order_of(layer_id);
-                    (base, curr, e.clone())
-                });
+                .cloned();
+            if layer_id > 0 && extension.is_none() {
+                return Err(Error::Invalid("layer without a valid VPS extension"));
+            }
             if layer_id == 0 {
                 self.active_base_sps = Some(sps_id);
                 self.last_pic_timing = None;
@@ -496,15 +495,9 @@ impl SequenceDecoder {
                         "inter-layer spatial resampling (SHVC)",
                     ));
                 }
-                let in_il0 = match &view_orders {
-                    Some((base_vo, curr_vo, ext)) => {
-                        let ref_vo = ext.view_order_of(ref_lid);
-                        ref_vo == *curr_vo
-                            || (*curr_vo >= *base_vo && ref_vo < *curr_vo)
-                            || (*curr_vo < *base_vo && ref_vo > *curr_vo)
-                    }
-                    None => true,
-                };
+                let in_il0 = extension
+                    .as_ref()
+                    .is_none_or(|e| e.in_inter_layer0(layer_id, ref_lid));
                 il_refs.push((ref_lid, in_il0, ref_pic));
             }
             let il_slice: Vec<(bool, &DecodedPicture)> = il_refs
@@ -921,7 +914,16 @@ impl SequenceDecoder {
                 [0, 1].map(|l| {
                     lists[l]
                         .iter()
-                        .map(|r| (&all_pics[r.slot].frame, r.poc, r.long_term))
+                        .map(|r| {
+                            // The deblocking filter tells reference pictures apart by POC, which
+                            // all layers of an access unit share. Inter-layer ones are long-term,
+                            // whose POC is not used for anything else.
+                            let id = match r.slot.checked_sub(dpb.len()) {
+                                Some(layer) => i32::MIN + layer as i32,
+                                None => r.poc,
+                            };
+                            (&all_pics[r.slot].frame, id, r.long_term)
+                        })
                         .collect()
                 }),
                 [header.pred_weights.clone(), header.pred_weights_l1.clone()],
