@@ -42,6 +42,14 @@ fn bytes(count: usize) -> Vec<u8> {
         .collect()
 }
 
+/// A profile of RGB images, whose space is in its header, or of gray ones. The encoder refuses the
+/// others.
+fn profile(size: usize, space: &[u8; 4]) -> Vec<u8> {
+    let mut profile = bytes(size);
+    profile[16..20].copy_from_slice(space);
+    profile
+}
+
 /// Printable characters; their MD5 is known for 100000 of them.
 fn text(count: usize) -> Vec<u8> {
     (0..count)
@@ -88,7 +96,9 @@ fn exif(orientation: u16, big: bool) -> Vec<u8> {
 /// Encodes a picture with metadata, and checks the file.
 fn write(metadata: Metadata) -> Result<Vec<u8>, Error> {
     let mut files = Vec::new();
-    for (channels, progressive) in [(3, false), (1, true)] {
+    // A profile is for one kind of image.
+    let gray = if metadata.icc.is_none() { 1 } else { 3 };
+    for (channels, progressive) in [(3, false), (gray, true)] {
         let mut options = EncodeOptions::default();
         options.metadata = metadata.clone();
         options.progressive = progressive;
@@ -105,9 +115,9 @@ fn write(metadata: Metadata) -> Result<Vec<u8>, Error> {
 fn icc_round_trip() {
     // One segment has 14 bytes of its own before the profile.
     let part = MOST - 14;
-    for size in [1, 500, part - 1, part, part + 1, 2 * part, 3 * part + 7] {
+    for size in [129, 500, part - 1, part, part + 1, 2 * part, 3 * part + 7] {
         let mut metadata = Metadata::default();
-        metadata.icc = Some(bytes(size));
+        metadata.icc = Some(profile(size, b"RGB "));
         let file = write(metadata.clone()).unwrap();
         assert!(
             read_metadata(&file).unwrap().icc == metadata.icc,
@@ -122,12 +132,33 @@ fn icc_round_trip() {
     }
     // 255 parts at most.
     let mut metadata = Metadata::default();
-    metadata.icc = Some(vec![7; 255 * part]);
+    metadata.icc = Some(profile(255 * part, b"RGB "));
     let file = write(metadata.clone()).unwrap();
     assert!(read_metadata(&file).unwrap().icc == metadata.icc);
-    metadata.icc = Some(vec![7; 255 * part + 1]);
+    metadata.icc = Some(profile(255 * part + 1, b"RGB "));
     let result = write(metadata).map(|_| ());
     assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+}
+
+/// A decoder that applies the profile needs one with as many channels as the image.
+#[test]
+fn icc_of_another_kind_of_image() {
+    for (channels, space, expected) in [
+        (3, b"RGB ", true),
+        (1, b"GRAY", true),
+        (3, b"GRAY", false),
+        (1, b"RGB ", false),
+        (3, b"CMYK", false),
+    ] {
+        let mut options = EncodeOptions::default();
+        options.metadata.icc = Some(profile(200, space));
+        let result = encode_samples(&picture(9, 9, channels, Content::Photo), &options);
+        match result {
+            Ok(file) if expected => assert_eq!(strict::read(&file).map(|_| ()), Ok(())),
+            Err(Error::InvalidInput(_)) if !expected => {}
+            other => panic!("{channels} channels: {:?}", other.map(|_| ())),
+        }
+    }
 }
 
 #[test]
@@ -259,10 +290,15 @@ fn xmp_round_trip() {
         let file = write(metadata.clone()).unwrap();
         assert!(read_metadata(&file).unwrap().xmp == metadata.xmp, "{size}");
     }
+    // A longer one goes in the extended part, whole.
+    let mut long = text(most + 1);
+    long[0] = b'<';
+    long[most] = b'>';
     let mut metadata = Metadata::default();
-    metadata.xmp = Some(text(most + 1));
-    let result = write(metadata).map(|_| ());
-    assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    metadata.xmp = Some(long.clone());
+    let read = read_metadata(&write(metadata).unwrap()).unwrap();
+    assert!(read.extended_xmp == Some(long));
+    assert!(read.xmp.is_some_and(|packet| packet.len() < 1000));
 }
 
 #[test]
@@ -363,13 +399,12 @@ fn iptc_of_others() {
     let all = [&others[..], &[records.clone(), others[0].clone()]].concat();
     assert_eq!(iptc(&[jfif(), app13(&all)]), expected);
     // The last byte that makes the length even may be missing.
-    let mut cut = app13(&[records]);
+    let odd = &RECORDS[..9];
+    let mut cut = app13(&[resource(0x0404, b"", odd)]);
     assert_eq!(cut.pop(), Some(0));
     let length = cut.len() as u16 - 2;
     cut[2..4].copy_from_slice(&length.to_be_bytes());
-    if RECORDS.len() % 2 == 1 {
-        assert_eq!(iptc(&[cut]), expected);
-    }
+    assert_eq!(iptc(&[cut]).as_deref(), Some(odd));
     assert_eq!(iptc(&[app13(&others)]), None);
     assert_eq!(iptc(&[segment(0xED, PHOTOSHOP)]), None);
     // A size past the end.
@@ -428,7 +463,7 @@ fn density_of_others() {
 #[test]
 fn all_metadata() {
     let mut metadata = Metadata::default();
-    metadata.icc = Some(bytes(150_000));
+    metadata.icc = Some(profile(150_000, b"RGB "));
     metadata.exif = Some(exif(8, true));
     metadata.xmp = Some(main_packet());
     metadata.extended_xmp = Some(text(100_000));
