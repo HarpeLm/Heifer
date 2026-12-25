@@ -7,6 +7,9 @@
 - **PNG and APNG (`heifer-png`, `heifer` features `png` and `png-encoder`, off by default)**: the functions that take a whole file read PNG too, like TIFF, and its animations as sequences. Those about what only HEIF has, regions included, return `Error::Unsupported`. `EncodeCodec::Png` writes lossless files of 8 or 16 bits, and animations with `encode_sequence`, with ICC, EXIF and XMP. New `FileKind::Png` and `Error::Png`.
 - **`heifer-png`, new crate**: reads every PNG file, interlaced ones, animations and metadata included, and writes them in the smallest colour type that keeps every sample, on four levels and every core. Without `unsafe` or third-party dependencies.
 - **`heifer-deflate`, new crate**: the Deflate and zlib code of `heifer-tiff`, now shared with `heifer-png`. TIFF files do not change.
+- **MV-HEVC (`heifer-hevc-dec`)**: `SequenceDecoder::decode_layers`, `decode_layers_in_display_order` and `flush_layers` return every view of a stream, with their `layer_id` and `view_id` (`LayerFrame`). The 9 official MV-HEVC streams match their MD5 on every view. `heifer` still shows the base view.
+- **Timing of HEVC streams (`heifer-hevc-dec`)**: the time scale and buffering parameters of the VPS and SPS (`TimingInfo`, `HrdParameters`), and the field or frame structure of each picture (`PicTiming`).
+- **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
 
 **Changed**
 
@@ -19,6 +22,12 @@
 **Fixed**
 
 - **Chroma at the edges of AVIF pictures (`heifer-av1-enc`)**: when a transform split was tried and dropped, chroma predicted from luma could use the wrong area of a block that crosses the right or bottom edge. Files were valid, but the encoder judged, and in sequences predicted from, samples that decoders do not have.
+- **HEVC pictures with dependent slices (`heifer-hevc-dec`)**: when filtering across slices is off, deblocking and SAO also stopped at the start of every dependent slice segment, with slightly wrong pixels there (#106).
+- **HEVC with extended precision (`heifer-hevc-dec`)**: streams whose large coefficients use the limited binarization of `extended_precision_processing_flag` were refused.
+- **HEVC that heifer does not decode (`heifer-hevc-dec`)**: streams with screen content coding tools, separate colour planes or 3D-HEVC now give `Error::Unimplemented` with that name, instead of an unclear error or wrong pixels.
+- **HEVC streams with other layers (`heifer-hevc-dec`)**: a damaged VPS, damaged parameter sets of another layer (alpha, second view) and reserved NAL units no longer prevent the base picture from being decoded.
+- **Memory of Brotli `unci` images (`heifer`)**: decompression stops at the size limit instead of after it.
+- **`info` and metadata of TIFF files (`heifer`)**: read from a `Read + Seek` without loading the whole file.
 
 ## 1.10.0 - 2026-12-24
 
