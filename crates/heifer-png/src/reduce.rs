@@ -37,7 +37,7 @@ pub(crate) struct Source<'a, S> {
 }
 
 impl<'a, S: Sample> Source<'a, S> {
-    fn row(&self, y: usize) -> &'a [S] {
+    pub(crate) fn row(&self, y: usize) -> &'a [S] {
         let length = self.width * self.channels;
         &self.data[y * length..][..length]
     }
@@ -349,7 +349,7 @@ fn sort(list: &mut Vec<[u8; 4]>, indices: &mut [u8]) {
 /// The smallest format of images of the same kind, among gray and colour ones if they are
 /// allowed, and the indices of all their pixels if it has a palette. Unless `search` is set, only
 /// the alpha channel may go.
-fn smallest_format<S: Sample>(
+pub(crate) fn smallest_format<S: Sample>(
     sources: &[Source<'_, S>],
     (gray_allowed, colour_allowed): (bool, bool),
     search: bool,
@@ -448,6 +448,25 @@ impl<'a, S: Sample> Reduced<'a, S> {
         max_threads: usize,
     ) -> Result<Self, Error> {
         let (format, indices) = smallest_format(&[source], allowed, search, max_threads)?;
+        Ok(Self {
+            source,
+            format,
+            indices,
+        })
+    }
+
+    /// The image in a format that several share, found by [`smallest_format`].
+    pub(crate) fn with_format(source: Source<'a, S>, format: Format) -> Result<Self, Error> {
+        let mut indices = Vec::new();
+        if format.color == ColorType::Palette {
+            let mut colours = Colours::new(&format.palette);
+            let most = format.palette.len();
+            by_channels!(
+                source.channels,
+                add(&mut colours, &source, most, &mut indices)
+            )
+            .ok_or(Error::InvalidInput("a colour is not in the palette"))?;
+        }
         Ok(Self {
             source,
             format,
