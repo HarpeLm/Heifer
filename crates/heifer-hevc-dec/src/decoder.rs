@@ -300,13 +300,11 @@ fn decode_units_with_workspace<'n>(
     for (escaped, nal) in &nals {
         match nal.header.unit_type {
             // The hash of a picture is sent in a suffix SEI after its slices.
-            NalUnitType::SuffixSei if state.is_some() && hash.is_none() && options.verify_hash => {
-                let components = if sets.sps.iter().flatten().any(|s| s.chroma_format_idc == 0) {
-                    1
-                } else {
-                    3
-                };
-                hash = parse_picture_hash(&nal.rbsp, components)?;
+            NalUnitType::SuffixSei if hash.is_none() && options.verify_hash => {
+                if let Some((pic, _)) = &state {
+                    let components = if pic.sps.chroma_format_idc == 0 { 1 } else { 3 };
+                    hash = parse_picture_hash(&nal.rbsp, components)?;
+                }
                 continue;
             }
             t if !t.is_slice() => continue,
@@ -643,5 +641,91 @@ mod tests {
             assert_eq!(actual_check, expected_check, "rev {label} #{idx}");
             assert_eq!(view_to_frame(view), expected, "rev {label} #{idx}");
         }
+    }
+
+    #[test]
+    fn suffix_sei_hash_uses_active_sps_chroma_format() {
+        use crate::params::tests::ptl;
+        use crate::sei::md5;
+        use crate::testutil::BitWriter;
+
+        let path = format!(
+            "{}/../../tests/fixtures/single_image.heic",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let f = HeifFile::parse(&bytes).unwrap();
+        let primary = f.primary_item().unwrap().id;
+        let base_bs = f.hevc_bitstream(primary).unwrap();
+        let opts = DecodeOptions::new().with_verify_hash(false);
+        let frame = decode_picture(&base_bs, opts).unwrap();
+        assert_eq!(frame.chroma_format, 1);
+
+        // Compute 3-component MD5 matching H.265 §D.3.19 (single_image.heic is uncropped 8-bit 4:2:0).
+        let mut hashes: Vec<[u8; 16]> = (0..3)
+            .map(|c| {
+                let (w, h) = (frame.widths[c] as usize, frame.heights[c] as usize);
+                let plane_bytes: Vec<u8> =
+                    frame.planes[c][..w * h].iter().map(|&v| v as u8).collect();
+                md5(&plane_bytes)
+            })
+            .collect();
+
+        // Build an unused monochrome SPS (sps_id = 15, chroma_format_idc = 0).
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(0, 3).bit(true);
+        ptl(&mut w);
+        w.ue(15).ue(0).ue(16).ue(16);
+        w.bit(false); // conformance_window_flag
+        w.ue(0).ue(0).ue(4); // bit_depth_luma-8, bit_depth_chroma-8, log2_max_poc_lsb-4
+        w.bit(true).ue(0).ue(0).ue(0);
+        w.ue(0).ue(1).ue(0).ue(1).ue(0).ue(0);
+        w.bit(false).bit(false).bit(false).bit(false);
+        w.ue(0)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false)
+            .bit(false);
+        let mono_sps_rbsp = w.finish();
+
+        let append_nal = |dst: &mut Vec<u8>, nal_type: u8, rbsp: &[u8]| {
+            dst.extend_from_slice(&[0, 0, 0, 1, nal_type << 1, 1]);
+            let mut zeros = 0u8;
+            for &b in rbsp {
+                if zeros == 2 && b <= 3 {
+                    dst.push(3);
+                    zeros = 0;
+                }
+                dst.push(b);
+                zeros = if b == 0 { zeros + 1 } else { 0 };
+            }
+        };
+
+        let make_stream = |comp_hashes: &[[u8; 16]]| {
+            let mut s = Vec::new();
+            append_nal(&mut s, 33, &mono_sps_rbsp);
+            s.extend_from_slice(&base_bs);
+            let mut sei_rbsp = vec![132, 1 + 3 * 16, 0];
+            for h in comp_hashes {
+                sei_rbsp.extend_from_slice(h);
+            }
+            sei_rbsp.push(0x80);
+            append_nal(&mut s, 40, &sei_rbsp);
+            s
+        };
+
+        let verify_opts = DecodeOptions::new().with_verify_hash(true);
+        let (_, check) = decode_picture_checked(&make_stream(&hashes), verify_opts).unwrap();
+        assert_eq!(check, HashCheck::Verified("MD5"));
+
+        // Corrupt Cr (component 2): with the old `any(chroma_format_idc == 0)` bug this passed.
+        hashes[2][0] ^= 0xFF;
+        assert_eq!(
+            decode_picture_checked(&make_stream(&hashes), verify_opts),
+            Err(Error::HashMismatch("MD5"))
+        );
     }
 }
