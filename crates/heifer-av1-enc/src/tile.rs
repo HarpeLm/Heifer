@@ -666,8 +666,6 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     rdoq_eob_diff: Box<[f64; 1024]>,
     trellis_costs: [[Option<Box<TrellisCosts>>; 2]; 5],
     snap_pool: std::cell::RefCell<Vec<Snapshot<S>>>,
-    /// Lazy 40-bit reciprocals for 8-bit `qm` quantization, indexed by `[is_inter * 8 + seg]`.
-    qm_ac_recip: Box<[([u32; 65], bool); 16]>,
 }
 
 fn q_ctx(base_q_idx: u8) -> usize {
@@ -1127,7 +1125,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             rdoq_eob_diff: vec![0.0f64; 1024].into_boxed_slice().try_into().unwrap(),
             trellis_costs: Default::default(),
             snap_pool: std::cell::RefCell::new(Vec::with_capacity(32)),
-            qm_ac_recip: Box::new([([0u32; 65], false); 16]),
             f,
         }
     }
@@ -1168,6 +1165,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             &no_units,
             Some(&start),
         );
+        emitter.enc.dry = true;
         for r in (self.row_start..self.row_end).step_by(16) {
             for p in 0..3 {
                 self.left_level[p].fill(0);
@@ -4095,8 +4093,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         } else {
             &[]
         };
-        let (t, bits) = if others.is_empty() {
-            self.finish_block(at, tx_type, eob)
+        let (tx_type, eob, bits) = if others.is_empty() {
+            self.choose_levels(at, tx_type, eob)
         } else {
             // An estimate picks the two best types, which then get their exact costs. On 48
             // pictures, three gave files of the same size, and one gave files 0.3% larger.
@@ -4120,21 +4118,33 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 }
             }
             self.swap_kept(0);
-            let first = self.finish_block(at, best[0].1, best[0].2);
+            let first = self.choose_levels(at, best[0].1, best[0].2);
             if best[1].0 > 1.07 * best[0].0 {
                 first
             } else {
-                let error = self.estimated_cost(plane, tx, best[0].1, first.0.eob).0;
-                let cost = error + self.lambda * first.1;
+                let error = self.estimated_cost(plane, tx, best[0].1, first.1).0;
+                let cost = error + self.lambda * first.2;
                 self.swap_kept(1);
-                let second = self.finish_block(at, best[1].1, best[1].2);
-                let error = self.estimated_cost(plane, tx, best[1].1, second.0.eob).0;
-                if error + self.lambda * second.1 < cost {
+                let second = self.choose_levels(at, best[1].1, best[1].2);
+                let error = self.estimated_cost(plane, tx, best[1].1, second.1).0;
+                if error + self.lambda * second.2 < cost {
                     second
                 } else {
+                    self.swap_kept(1);
                     first
                 }
             }
+        };
+        let reach = Order::of(tx, tx_type).reach[eob];
+        let t = TxBlock {
+            plane,
+            start_x,
+            start_y,
+            tx,
+            // An empty block has no type in the file, and chroma takes its types from luma.
+            tx_type: if eob == 0 { DCT_DCT } else { tx_type },
+            eob,
+            levels: self.dequant_buf[..usize::from(reach)].to_vec(),
         };
         if t.eob > 0 {
             self.reconstruct(&t);
@@ -4286,10 +4296,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
     #[allow(clippy::too_many_arguments)]
     fn rdoq_trellis(
         &mut self,
-        plane: usize,
-        start_x: usize,
-        start_y: usize,
-        tx: usize,
+        (plane, start_x, start_y, tx): (usize, usize, usize, usize),
         tx_type: u8,
         eob: usize,
     ) -> (usize, f64) {
@@ -4486,20 +4493,24 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         (f64::from(scale * (errors.iter().sum::<f32>() + dc)), bits)
     }
 
-    /// The bits of `t` with the CDFs of the current superblock.
-    fn txb_bits(&mut self, t: &TxBlock) -> f64 {
-        let (plane, tx, eob) = (t.plane, t.tx, t.eob);
+    /// The bits of the levels in `dequant_buf` with the CDFs of the current superblock.
+    fn txb_bits(
+        &mut self,
+        (plane, start_x, start_y, tx): (usize, usize, usize, usize),
+        tx_type: u8,
+        eob: usize,
+    ) -> f64 {
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
         let ptype = usize::from(plane > 0);
-        let ctx = self.all_zero_ctx(plane, tx, t.start_x >> 2, t.start_y >> 2);
+        let ctx = self.all_zero_ctx(plane, tx, start_x >> 2, start_y >> 2);
         let mut bits = sym_bits(&self.cdf.txb_skip[tx_ctx][ctx], usize::from(eob == 0));
         if eob == 0 {
             return bits;
         }
         if plane == 0 && self.f.base_q_idx > 0 {
-            bits += self.tx_type_bits(tx, t.tx_type);
+            bits += self.tx_type_bits(tx, tx_type);
         }
-        let class = tx_class(t.tx_type);
+        let class = tx_class(tx_type);
         let costs = self.trellis_costs[tx_ctx][ptype]
             .get_or_insert_with(|| Box::new(TrellisCosts::new(&self.cdf, tx_ctx, ptype)));
         let eob_pt = eob_pt(eob);
@@ -4508,12 +4519,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let extra = eob - ((1 << (eob_pt - 2)) + 1);
             bits += costs.extra[eob_pt - 3][(extra >> (eob_pt - 3)) & 1] + (eob_pt - 3) as f64;
         }
-        let order = Order::of(tx, t.tx_type);
+        let order = Order::of(tx, tx_type);
+        let levels = &self.dequant_buf[..order.places.len()];
         let coded = &mut self.rdoq_coded[..order.coded];
         coded.fill(0);
         for (row, levels) in coded
             .chunks_exact_mut(order.stride)
-            .zip(t.levels.chunks(order.stride - 4))
+            .zip(levels.chunks(order.stride - 4))
         {
             for (packed, level) in row.iter_mut().zip(levels) {
                 *packed = Order::packed(level.unsigned_abs());
@@ -4521,7 +4533,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
         for (i, place) in order.places[..eob].iter().enumerate().rev() {
             let (base_ctx, br_ctx) = order.contexts(place, coded);
-            let level = t.levels[usize::from(place.pos)].unsigned_abs();
+            let level = levels[usize::from(place.pos)].unsigned_abs();
             bits += if i + 1 == eob {
                 costs.base_eob[eob_ctx(eob, order.places.len())][level.min(3) as usize - 1]
             } else {
@@ -4896,164 +4908,59 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
         let coeffs = &mut self.coeff_buf[..coeff_len];
         self.fwd.transform_q4(tx, tx_type, residual, coeffs);
-        let max_level = (1u64 << 19) as i32;
-        let mut any_nz = false;
-        let dequant_buf = &mut self.dequant_buf[..coeff_len];
-        let (q_mult, q_dz_mult, q_div_mult) = if self.b.is_inter && self.f.is_inter_frame {
-            (6u64, 16u64, 96u64)
+        // Levels are rounded up from 0.55 of a step, and from 0.83 on frames with motion.
+        let rounding = if self.b.is_inter && self.f.is_inter_frame {
+            1.0 / 6.0
         } else {
-            (5u64, 36u64, 80u64)
+            0.45
         };
-        let dc_q64 = u64::from(dc_q);
-        let ac_q64 = u64::from(ac_q);
-        let dc_dz = q_dz_mult * dc_q64;
-        let ac_dz = q_dz_mult * ac_q64;
-        let q_step = |pos: usize, qm: Option<&[u8]>| -> u64 {
-            let base = if pos == 0 { dc_q } else { ac_q };
-            u64::from(match qm {
-                Some(m) => (base * u32::from(m[pos]) + 16) >> 5,
-                None => base,
-            })
+        let scale = (1 << shift) as f32 / 16.0;
+        let level = |coeff: i32, base: u32, weight: u8| {
+            let step = (base * u32::from(weight) + 16) >> 5;
+            let level = coeff.unsigned_abs() as f32 * scale / step as f32 + rounding;
+            (level as i32).min(1 << 19) * coeff.signum()
         };
-        if let Some(m) = qm {
-            if self.f.bit_depth == 8 {
-                let slot = usize::from(self.b.is_inter) * 8 + usize::from(self.b.segment_id);
-                if !self.qm_ac_recip[slot].1 {
-                    let ac_q32 = ac_q;
-                    let q_div_mult64 = q_div_mult;
-                    for mi in 1..=64u32 {
-                        let step = u64::from((ac_q32 * mi + 16) >> 5).max(1);
-                        self.qm_ac_recip[slot].0[mi as usize] =
-                            (1u64 << 40).div_ceil(q_div_mult64 * step) as u32;
-                    }
-                    self.qm_ac_recip[slot].1 = true;
-                }
-                let recips = &self.qm_ac_recip[slot].0;
-                let q_mult32 = q_mult as u32;
-                let q_dz_mult32 = q_dz_mult as u32;
-                if let Some((&c0, rest_c)) = coeffs.split_first() {
-                    let step0 = q_step(0, Some(m));
-                    let dz0 = q_dz_mult * step0;
-                    let div0 = q_div_mult * step0;
-                    let num0 = q_mult * (u64::from(c0.unsigned_abs()) << shift) + dz0;
-                    let mag0 = (num0 / div0).min(max_level as u64) as i32;
-                    let l0 = if c0 < 0 { -mag0 } else { mag0 };
-                    any_nz |= l0 != 0;
-                    dequant_buf[0] = l0;
-                    for (&c_q4, (&mi, dst)) in
-                        rest_c.iter().zip(m[1..].iter().zip(&mut dequant_buf[1..]))
-                    {
-                        let mi = usize::from(mi).min(64);
-                        let step = (ac_q * mi as u32 + 16) >> 5;
-                        let dz32 = q_dz_mult32 * step;
-                        let recip = recips[mi];
-                        let num = q_mult32 * (c_q4.unsigned_abs() << shift) + dz32;
-                        let mag =
-                            (((u64::from(num) * u64::from(recip)) >> 40) as i32).min(max_level);
-                        let l = if c_q4 < 0 { -mag } else { mag };
-                        any_nz |= l != 0;
-                        *dst = l;
-                    }
-                }
-            } else {
-                for i in 0..coeff_len {
-                    let c_q4 = coeffs[i];
-                    let step = q_step(i, Some(m));
-                    let dz = q_dz_mult * step;
-                    let div = q_div_mult * step;
-                    let abs_q4 = u64::from(c_q4.unsigned_abs());
-                    let num = q_mult * (abs_q4 << shift) + dz;
-                    let mag = (num / div).min(max_level as u64) as i32;
-                    let l = if c_q4 < 0 { -mag } else { mag };
-                    any_nz |= l != 0;
-                    dequant_buf[i] = l;
-                }
-            }
-        } else if self.f.bit_depth == 8 {
-            // In 8-bit, `num < 2^23` and `div in [320, 175_488]`, so both `num` and the 40-bit
-            // reciprocal fit in `u32`, letting LLVM emit NEON `umull` (32x32->64) vector ops.
-            let q_mult32 = q_mult as u32;
-            let dc_dz32 = dc_dz as u32;
-            let ac_dz32 = ac_dz as u32;
-            let dc_recip = (1u64 << 40).div_ceil(q_div_mult * dc_q64) as u32;
-            let ac_recip = (1u64 << 40).div_ceil(q_div_mult * ac_q64) as u32;
-            if let Some((&c0, rest_c)) = coeffs.split_first() {
-                let abs_q4 = c0.unsigned_abs();
-                let num = q_mult32 * (abs_q4 << shift) + dc_dz32;
-                let mag = (((u64::from(num) * u64::from(dc_recip)) >> 40) as i32).min(max_level);
-                let l = if c0 < 0 { -mag } else { mag };
-                any_nz |= l != 0;
-                dequant_buf[0] = l;
-                for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
-                    let abs_q4 = c_q4.unsigned_abs();
-                    let num = q_mult32 * (abs_q4 << shift) + ac_dz32;
-                    let mag =
-                        (((u64::from(num) * u64::from(ac_recip)) >> 40) as i32).min(max_level);
-                    let l = if c_q4 < 0 { -mag } else { mag };
-                    any_nz |= l != 0;
-                    *dst = l;
-                }
+        let dc = coeffs[0];
+        let levels = &mut self.dequant_buf[..coeff_len];
+        // Eight at a time, which the compiler makes vectors of.
+        let chunks = coeffs.as_chunks::<8>().0.iter();
+        let chunks = levels.as_chunks_mut::<8>().0.iter_mut().zip(chunks);
+        // 32 is a weight of 1.
+        let mut dc_weight = 32;
+        if let Some(weights) = qm {
+            dc_weight = weights[0];
+            for ((levels, coeffs), weights) in chunks.zip(weights.as_chunks::<8>().0) {
+                *levels = std::array::from_fn(|i| level(coeffs[i], ac_q, weights[i]));
             }
         } else {
-            let dc_div = u128::from(q_div_mult * dc_q64);
-            let ac_div = u128::from(q_div_mult * ac_q64);
-            let dc_recip = (1u128 << 64).div_ceil(dc_div);
-            let ac_recip = (1u128 << 64).div_ceil(ac_div);
-            if let Some((&c0, rest_c)) = coeffs.split_first() {
-                let abs_q4 = u64::from(c0.unsigned_abs());
-                let num = q_mult * (abs_q4 << shift) + dc_dz;
-                let mag =
-                    (((u128::from(num) * dc_recip) >> 64) as u64).min(max_level as u64) as i32;
-                let l = if c0 < 0 { -mag } else { mag };
-                any_nz |= l != 0;
-                dequant_buf[0] = l;
-                for (&c_q4, dst) in rest_c.iter().zip(&mut dequant_buf[1..]) {
-                    let abs_q4 = u64::from(c_q4.unsigned_abs());
-                    let num = q_mult * (abs_q4 << shift) + ac_dz;
-                    let mag =
-                        (((u128::from(num) * ac_recip) >> 64) as u64).min(max_level as u64) as i32;
-                    let l = if c_q4 < 0 { -mag } else { mag };
-                    any_nz |= l != 0;
-                    *dst = l;
-                }
+            for (levels, coeffs) in chunks {
+                *levels = std::array::from_fn(|i| level(coeffs[i], ac_q, 32));
             }
         }
-        if any_nz { order.eob(dequant_buf) } else { 0 }
+        levels[0] = level(dc, dc_q, dc_weight);
+        order.eob(levels)
     }
 
-    /// Makes a block at `(plane, start_x, start_y, tx)` of the result of
-    /// [`quantize`](Self::quantize), with its bits.
-    fn finish_block(
+    /// Chooses the final levels of `dequant_buf`, the result of [`quantize`](Self::quantize), for
+    /// the block at `(plane, start_x, start_y, tx)`. Gives `tx_type`, the number of coefficients to
+    /// code and their bits.
+    fn choose_levels(
         &mut self,
-        (plane, start_x, start_y, tx): (usize, usize, usize, usize),
+        at: (usize, usize, usize, usize),
         tx_type: u8,
-        mut eob: usize,
-    ) -> (TxBlock, f64) {
+        eob: usize,
+    ) -> (u8, usize, f64) {
         let trellis = match self.f.speed {
             SpeedPreset::Slow => eob > 1,
-            SpeedPreset::Medium => {
-                plane == 0 && eob >= if self.f.base_q_idx >= 120 { 2 } else { 6 }
-            }
+            SpeedPreset::Medium => at.0 == 0 && eob >= if self.f.base_q_idx >= 120 { 2 } else { 6 },
             SpeedPreset::Fast | SpeedPreset::Thorough => false,
         };
-        let mut bits = None;
-        if trellis && self.f.base_q_idx > 0 {
-            let (last, cost) = self.rdoq_trellis(plane, start_x, start_y, tx, tx_type, eob);
-            (eob, bits) = (last, Some(cost));
-        }
-        let reach = Order::of(tx, tx_type).reach[eob];
-        let t = TxBlock {
-            plane,
-            start_x,
-            start_y,
-            tx,
-            // An empty block has no type in the file, and chroma takes its types from luma.
-            tx_type: if eob == 0 { DCT_DCT } else { tx_type },
-            eob,
-            levels: self.dequant_buf[..usize::from(reach)].to_vec(),
+        let (eob, bits) = if trellis && self.f.base_q_idx > 0 {
+            self.rdoq_trellis(at, tx_type, eob)
+        } else {
+            (eob, self.txb_bits(at, tx_type, eob))
         };
-        let bits = bits.unwrap_or_else(|| self.txb_bits(&t));
-        (t, bits)
+        (tx_type, eob, bits)
     }
 
     /// The decoder's reconstruct process for the levels of `t`.
