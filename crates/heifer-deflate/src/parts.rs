@@ -24,6 +24,8 @@ const SHORT_HASH_BITS: u32 = 12;
 pub(crate) const LONGEST_CODE: usize = 14;
 /// Literals and matches after which a block may end.
 const CHUNK_TOKENS: usize = 4096;
+/// Bytes that the slow level takes at once: the costs of more would not fit in 32 bits.
+const SLOW_BYTES: usize = 1 << 19;
 
 /// Compresses `input[start..]` as Deflate blocks that end on a byte, appended to `out`: the parts
 /// of some data, one after the other and with the `last` one marked, are a Deflate stream.
@@ -33,7 +35,12 @@ const CHUNK_TOKENS: usize = 4096;
 pub fn encode_part(input: &[u8], start: usize, last: bool, level: Level, out: &mut Vec<u8>) {
     if level == Level::Slow {
         let mut writer = Writer::new(out);
-        optimal::encode(input, start, last, &mut writer);
+        let mut from = start;
+        while input.len() - from > SLOW_BYTES {
+            optimal::encode(&input[..from + SLOW_BYTES], from, false, &mut writer);
+            from += SLOW_BYTES;
+        }
+        optimal::encode(input, from, last, &mut writer);
         if !last {
             // An empty stored block ends on a byte.
             writer.stored(&[], false);
@@ -616,9 +623,26 @@ mod tests {
                 110_000
             };
             assert!(whole < most, "{level:?} {whole}");
+            // Longer than what the slow level takes at once.
+            assert!(round_trip(&noise.repeat(5), 750_000, level) < 750_500);
             for size in [299_999, 70_000, 32_768, 1000] {
                 round_trip(&mixed, size, level);
             }
+        }
+    }
+
+    #[test]
+    fn slow_is_the_smallest_on_few_bytes() {
+        for side in 8..64 {
+            // Filtered rows: nothing, then a square in the lower right quarter.
+            let mut input = vec![0; side * (side + 1)];
+            for y in side / 2..side {
+                input[y * (side + 1)] = if y == side / 2 { 1 } else { 2 };
+            }
+            input[side / 2 * (side + 1) + 1 + side / 2] = 255;
+            let [fast, medium, slow] = [Level::Fast, Level::Medium, Level::Slow]
+                .map(|level| round_trip(&input, 1 << 20, level));
+            assert!(slow <= medium.min(fast), "{side}: {fast} {medium} {slow}");
         }
     }
 
