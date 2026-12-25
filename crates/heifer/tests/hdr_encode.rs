@@ -1,6 +1,8 @@
 //! Encoding of HDR images with an ISO 21496-1 gain map.
 
-use heifer::{EncodeOptions, HdrImage, Image, encode_hdr, encode_hdr_with_metadata};
+use heifer::{
+    EncodeOptions, Error, HdrImage, Image, Options, encode_hdr, encode_hdr_with_metadata,
+};
 use heifer_isobmff::HeifFile;
 
 fn load(name: &str) -> Option<Vec<u8>> {
@@ -94,6 +96,41 @@ fn gain_map_round_trips() {
                 );
             }
         }
+    }
+}
+
+/// The linear pixels count in the memory budget with the image that they come from.
+#[test]
+fn hdr_follows_the_memory_budget() {
+    let (base, hdr) = synthetic(64, 64);
+    let bytes = encode_hdr(&base, &hdr, &EncodeOptions::new()).unwrap();
+    let decode = |bytes_per_pixel: u64| {
+        let options = Options::new().with_max_memory_bytes(64 * 64 * bytes_per_pixel);
+        heifer::decode_hdr_with_options(&bytes, &options, 4.0)
+    };
+    assert!(decode(20).is_ok());
+    assert!(matches!(decode(19), Err(Error::LimitExceeded(_))));
+}
+
+/// Some iPhone photos have gain maps with damaged tiles: the image shows without them.
+#[test]
+fn damaged_gain_map_leaves_the_image() {
+    let (base, hdr) = synthetic(64, 48);
+    let mut bytes = encode_hdr(&base, &hdr, &EncodeOptions::new()).unwrap();
+    assert!(!heifer::decode_hdr(&bytes).unwrap().gain_map_failed);
+
+    // The gain map is the last item with an `hvcC` of its own.
+    let at = bytes.windows(4).rposition(|w| w == b"hvcC").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"free");
+    assert!(heifer::read_gain_map(&bytes).is_err());
+    let reader = || std::io::Cursor::new(&bytes);
+    for image in [
+        heifer::decode_hdr(&bytes).unwrap(),
+        heifer::decode_hdr_reader(reader()).unwrap(),
+    ] {
+        assert!(image.gain_map_failed);
+        assert_eq!((image.width, image.height, image.headroom), (64, 48, 1.0));
+        assert!(image.data.iter().all(|&v| v <= 1.0));
     }
 }
 
