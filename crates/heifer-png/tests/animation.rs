@@ -5,9 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{chunk, file, ihdr, sound, unfiltered, zlib};
-use heifer_png::{
-    Animation, AnimationInfo, Error, Options, decode, decode_rgba8, encode_animation, read_info,
-};
+use heifer_png::{Animation, Error, Options, decode, decode_rgba8, encode_animation, read_info};
 
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -252,11 +250,8 @@ fn a_default_image_outside_of_the_animation() {
         frame_data(3, &body(small, &[BLUE])),
         chunk(b"IEND", &[]),
     ]);
-    let expected = AnimationInfo {
-        frames: 2,
-        plays: 5,
-    };
-    assert_eq!(read_info(&data).unwrap().animation, Some(expected));
+    let info = read_info(&data).unwrap().animation.unwrap();
+    assert_eq!((info.frames, info.plays), (2, 5));
     assert_eq!(decode_rgba8(&data).unwrap().data, [GREEN; 8].concat());
     let (frames, error) = read(&data);
     assert_eq!(error, None);
