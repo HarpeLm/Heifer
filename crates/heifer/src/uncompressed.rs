@@ -1047,7 +1047,7 @@ fn compose<S: Sample>(
         let view = DecodedFrameView::U16(&frame, frame.full_window());
         let (end_x, end_y) = crate::aperture_end(file, id, width, height)?;
         let mut image: Image<S> =
-            frame_view_to_rgba_sized_with_transfer(&view, params, transfer, end_x, end_y, 1);
+            frame_view_to_rgba_sized_with_transfer(&view, params, transfer, end_x, end_y, 1, None);
         attach_alpha(&mut image, entries, planes)?;
         return Ok(image);
     }
