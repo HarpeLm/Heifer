@@ -421,7 +421,8 @@ impl HevcConfig {
     /// Parses the content of an `hvcC` box.
     pub fn parse(content: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(content);
-        if r.u8()? != 1 {
+        // 0 comes from writers older than the final standard, with the same fields.
+        if r.u8()? > 1 {
             return Err(invalid(b"hvcC", "configurationVersion must be 1"));
         }
         let profile_idc = r.u8()? & 0x1F;
@@ -1364,6 +1365,8 @@ mod tests {
         let config = HevcConfig::parse(&data).unwrap();
         assert_eq!(config.nal_length_size, 4);
         assert_eq!(config.nal_units, [vec![0x40, 0x01, 0x0C]]);
+        data[0] = 0; // the version of writers older than the standard
+        assert_eq!(HevcConfig::parse(&data).unwrap(), config);
     }
 
     #[test]
