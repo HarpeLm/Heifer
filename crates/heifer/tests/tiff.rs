@@ -223,7 +223,7 @@ mod with_the_feature {
         ] {
             let error = heifer::decode_with_options(&file, &options).unwrap_err();
             assert!(
-                matches!(error, Error::Invalid("image exceeds size limit")),
+                matches!(error, Error::LimitExceeded("image exceeds size limit")),
                 "{error}"
             );
             assert!(heifer::decode_all_with_options(&file, &options).is_err());
@@ -424,7 +424,7 @@ mod with_the_feature {
         check_reader(&file);
         let error = heifer::read_info(&file).unwrap_err();
         assert!(
-            matches!(error, Error::Invalid("image exceeds size limit")),
+            matches!(error, Error::LimitExceeded("image exceeds size limit")),
             "{error}"
         );
     }
