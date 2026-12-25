@@ -101,6 +101,20 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// Not a public conversion, which would make `heifer-jpeg` a part of the API.
+    pub(crate) fn from_jpeg(error: heifer_jpeg::Error) -> Self {
+        match error {
+            heifer_jpeg::Error::Unsupported(_) => Self::UnsupportedCompression(7),
+            heifer_jpeg::Error::UnsupportedPrecision(bits) => {
+                Self::UnsupportedBitsPerSample(bits.into())
+            }
+            heifer_jpeg::Error::Limits => Self::Limits,
+            _ => Self::Decompression,
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error.kind())
