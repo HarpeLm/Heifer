@@ -107,6 +107,10 @@ name = "hdr_transfer"
 required-features = ["encoder"]
 
 [[test]]
+name = "derived"
+required-features = ["encoder"]
+
+[[test]]
 name = "robustness"
 required-features = ["encoder"]
 
