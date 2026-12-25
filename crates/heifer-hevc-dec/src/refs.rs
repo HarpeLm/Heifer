@@ -131,6 +131,7 @@ pub fn build_ref_pic_list1(
 /// Builds `RefPicList0` (`list` 0) or `RefPicList1` (`list` 1): the short-term pictures of
 /// the RPS found among the short-term pictures of `dpb`, then `lt_curr`, the long-term
 /// pictures used by the current one (`RefPicSetLtCurr`).
+#[cfg(test)]
 pub fn build_ref_pic_list(
     list: usize,
     curr_poc: i32,
@@ -140,27 +141,60 @@ pub fn build_ref_pic_list(
     num_ref_idx_active: usize,
     list_entry: Option<&[u8]>,
 ) -> Result<Vec<RefPic>, Error> {
+    build_ref_pic_list_multilayer(
+        list,
+        curr_poc,
+        rps,
+        dpb,
+        lt_curr,
+        &[],
+        &[],
+        num_ref_idx_active,
+        list_entry,
+    )
+}
+
+/// Builds `RefPicList0` (`list` 0) or `RefPicList1` (`list` 1) with optional inter-layer
+/// reference sets (`RefPicSetInterLayer0`, `RefPicSetInterLayer1`) per §G.8.3.4:
+/// - L0: `[StCurrBefore, IL0, StCurrAfter, LtCurr, IL1]`
+/// - L1: `[StCurrAfter, IL1, StCurrBefore, LtCurr, IL0]`
+#[allow(clippy::too_many_arguments)]
+pub fn build_ref_pic_list_multilayer(
+    list: usize,
+    curr_poc: i32,
+    rps: &ShortTermRps,
+    dpb: &[RefPic],
+    lt_curr: &[RefPic],
+    il0: &[RefPic],
+    il1: &[RefPic],
+    num_ref_idx_active: usize,
+    list_entry: Option<&[u8]>,
+) -> Result<Vec<RefPic>, Error> {
     let after_first = list == 1;
-    // StCurrBefore (negative delta POC) and StCurrAfter (positive delta POC), each nearest
-    // first; RefPicList0 starts with StCurrBefore, RefPicList1 with StCurrAfter.
-    let (first, second) = if after_first {
-        (&rps.positive, &rps.negative)
+    let (first, second, il_first, il_second) = if after_first {
+        (&rps.positive, &rps.negative, il1, il0)
     } else {
-        (&rps.negative, &rps.positive)
+        (&rps.negative, &rps.positive, il0, il1)
     };
     let mut temp = Vec::with_capacity(8);
-    for pic in first.iter().chain(second).filter(|p| p.used_by_curr_pic) {
+    let find_st = |pic: &crate::params::ShortTermRefPic| -> Result<RefPic, Error> {
         let poc = curr_poc.wrapping_add(pic.delta_poc);
-        let entry = dpb
-            .iter()
+        dpb.iter()
             .find(|r| r.poc == poc && !r.long_term)
             .copied()
             .ok_or(Error::Invalid(
                 "reference picture of the RPS is not in the decoded picture buffer",
-            ))?;
-        temp.push(entry);
+            ))
+    };
+    for pic in first.iter().filter(|p| p.used_by_curr_pic) {
+        temp.push(find_st(pic)?);
+    }
+    temp.extend_from_slice(il_first);
+    for pic in second.iter().filter(|p| p.used_by_curr_pic) {
+        temp.push(find_st(pic)?);
     }
     temp.extend_from_slice(lt_curr);
+    temp.extend_from_slice(il_second);
     if temp.is_empty() {
         return Err(Error::Invalid(
             "inter slice without a used reference picture",
@@ -333,5 +367,47 @@ mod tests {
     fn missing_reference_is_rejected() {
         let rps = rps(&[(-3, true)], &[]);
         assert!(build_ref_pic_list0(5, &rps, &dpb(&[4]), 1, None).is_err());
+    }
+
+    #[test]
+    fn multilayer_list_order_matches_g834() {
+        let rps = rps(&[(-1, true)], &[(1, true)]);
+        let pics = [
+            RefPic {
+                slot: 0,
+                poc: 4,
+                long_term: false,
+            },
+            RefPic {
+                slot: 1,
+                poc: 6,
+                long_term: false,
+            },
+            RefPic {
+                slot: 2,
+                poc: 2,
+                long_term: true,
+            },
+        ];
+        let lt = [pics[2]];
+        let il0 = [RefPic {
+            slot: 10,
+            poc: 5,
+            long_term: true,
+        }];
+        let il1 = [RefPic {
+            slot: 11,
+            poc: 5,
+            long_term: true,
+        }];
+        let slots = |l: Vec<RefPic>| l.iter().map(|r| r.slot).collect::<Vec<_>>();
+        // L0: [StCurrBefore(0), IL0(10), StCurrAfter(1), LtCurr(2), IL1(11)]
+        let l0 =
+            build_ref_pic_list_multilayer(0, 5, &rps, &pics, &lt, &il0, &il1, 5, None).unwrap();
+        assert_eq!(slots(l0), [0, 10, 1, 2, 11]);
+        // L1: [StCurrAfter(1), IL1(11), StCurrBefore(0), LtCurr(2), IL0(10)]
+        let l1 =
+            build_ref_pic_list_multilayer(1, 5, &rps, &pics, &lt, &il0, &il1, 5, None).unwrap();
+        assert_eq!(slots(l1), [1, 11, 0, 2, 10]);
     }
 }
