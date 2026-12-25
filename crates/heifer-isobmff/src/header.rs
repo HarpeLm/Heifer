@@ -159,17 +159,20 @@ impl<'a> Iterator for BoxIter<'a> {
 
 /// The top-level boxes of a whole file. Like [`BoxIter`], except that fewer bytes than a box
 /// header (8) after the last box are ignored instead of being an error: such a tail (padding, a
-/// truncated copy) holds no box. An `mdat` box that runs past the end of the file stops there:
-/// items whose data is missing are errors of their own, and the others can be read. The
-/// reader-based API applies the same rules.
+/// truncated copy) holds no box. So are any bytes that are no box after a `meta`, `mini` or `moov`
+/// one: some cameras, tools and servers append data of their own. An `mdat` box that runs past the
+/// end of the file stops there: items whose data is missing are errors of their own, and the others
+/// can be read. The reader-based API applies the same rules.
 pub(crate) fn top_level_boxes(data: &[u8]) -> impl Iterator<Item = Result<RawBox<'_>, Error>> {
     let mut end = 0;
+    let mut described = false;
     BoxIter::new(data).map_while(move |b| match b {
         Ok(b) => {
             end = b.offset + b.header.header_size as usize + b.content.len();
+            described |= matches!(&b.header.box_type.0, b"meta" | b"mini" | b"moov");
             Some(Ok(b))
         }
-        Err(_) if data.len() - end < 8 => None,
+        Err(_) if described || data.len() - end < 8 => None,
         Err(e) => match read_box_header(&data[end..]) {
             Ok(h) if h.box_type.0 == *b"mdat" => None,
             _ => Some(Err(e)),
@@ -310,5 +313,24 @@ mod top_level_tests {
         let mut bad = file.clone();
         bad.extend_from_slice(b"\0\0\0\x02junk");
         assert!(boxes(&bad).is_err());
+    }
+
+    #[test]
+    fn what_follows_the_boxes_that_describe_the_file_may_be_junk() {
+        for junk in [
+            &b"<html>an error page</html>"[..],
+            b"\0\0\0\x04free",
+            &[0xFF; 64],
+        ] {
+            let mut file = b"\0\0\0\x0cftypheic".to_vec();
+            file.extend_from_slice(junk);
+            assert!(boxes(&file).is_err());
+            for kind in [b"meta", b"mini", b"moov"] {
+                let mut file = b"\0\0\0\x0cftypheic\0\0\0\x08".to_vec();
+                file.extend_from_slice(kind);
+                file.extend_from_slice(junk);
+                assert_eq!(boxes(&file).unwrap(), [*b"ftyp", *kind]);
+            }
+        }
     }
 }
