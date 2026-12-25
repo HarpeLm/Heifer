@@ -75,7 +75,7 @@ The goal is **functional parity**, not a drop-in replacement of `image`'s API.
 | PNG / APNG | being finalised | 2 | zlib, filters, palette, 16-bit, interlace, animation; see `crates/heifer-png/README.md` |
 | BMP, ICO, PNM, TGA, QOI, farbfeld, HDR | to write | 3 | small, mostly independent formats |
 | GIF | to write | 4 | LZW, palette, animation, colour quantisation |
-| JPEG | to write | 5 | baseline and progressive decode, quality/subsampling encode |
+| JPEG | being finalised | 5 | baseline and progressive, every sampling, metadata; see `crates/heifer-jpeg/README.md` |
 | OpenEXR, DDS/BCn, PCX | to write | 6 | larger or niche formats |
 
 Each codec must provide the equivalent of what `image` exposes for that format: decode, encode
