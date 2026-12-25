@@ -17,10 +17,11 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
-    DecodeControl, Error, GridTransform, GridWorkspace, Image, InGrid, MAX_DEPTH, MAX_PIXELS,
-    Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image, check_size, check_tiles,
-    colour_for_inputs, decode_item_controlled, decode_item_in, decode_plain_tile, format,
-    fusable_grid_transforms, grid_tiles, item_info, to_srgb_with_options, unpremultiply,
+    Damage, DecodeControl, Error, GridTransform, GridWorkspace, Image, InGrid, MAX_DEPTH,
+    MAX_PIXELS, Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image, check_size,
+    check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled, decode_item_in,
+    decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_info,
+    to_srgb_with_options, unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -433,6 +434,16 @@ fn decode_grid_preview(
         );
         Ok(src_w)
     };
+    let damage = Damage::new(control);
+    let decode_tile = |work: &TileWork, ws: &mut GridWorkspace<u8>| {
+        decode_tile(work, ws).or_else(|e| {
+            damage.accept(e)?;
+            let damaged_pixel = damaged_pixel::<u8>(file, id, bit_depth)?;
+            let (src_w, src_h) = (work.tx0 + work.w, work.ty0 + work.h);
+            ws.tile_rgba = damaged_pixel.repeat(src_w as usize * src_h as usize);
+            Ok(src_w)
+        })
+    };
 
     let mut accum = Accums::new(out_w, out_h, dst_w, dst_h);
     let threads = options.decode.threads();
@@ -557,19 +568,23 @@ fn decode_grid_preview(
         })?;
     }
 
+    damage.report(total)?;
     let data = with_accums!(accum, a => accum_to_rgba8(a));
     let mut preview = Image::new(dst_w, dst_h, 8, has_alpha.into_inner(), data);
     if let Some(alpha) = alpha {
         let size = (dst_w, dst_h);
-        let plane = match decode_grid_preview(file, alpha, depth + 1, size, options, control)? {
-            Some(plane) => plane,
+        let plane = decode_grid_preview(file, alpha, depth + 1, size, options, control);
+        let plane = plane.and_then(|plane| match plane {
+            Some(plane) => Ok(plane),
             None => {
                 let options = &options.decode;
                 let plane = decode_item_controlled(file, alpha, depth + 1, options, control)?;
-                downscale_rgba8(&plane, dst_w, dst_h)
+                Ok(downscale_rgba8(&plane, dst_w, dst_h))
             }
-        };
-        attach_alpha_image(&mut preview, &plane, size)?;
+        });
+        if let Some(plane) = Damage::alpha(control, plane)? {
+            attach_alpha_image(&mut preview, &plane, size)?;
+        }
     }
     if preview.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
         unpremultiply(&mut preview);
