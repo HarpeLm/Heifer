@@ -2,9 +2,12 @@
 
 use crate::chunks::{Chunks, Joined};
 use crate::expand::Format;
+use crate::parallel::threads;
 use crate::rows::{Pass, Rows};
 use crate::wave;
 use heifer_deflate::Inflate;
+use std::ops::Range;
+use std::sync::mpsc;
 
 use crate::{
     AnimationInfo, ColorType, Error, Image, ImageInfo, Options, Sample, SampleData, Samples,
@@ -23,6 +26,12 @@ const PASSES: [[u32; 4]; 7] = [
 
 /// The furthest that Deflate data copy from.
 const HISTORY: usize = 1 << 15;
+
+/// The least decompressed data for a second thread: 0.8 of the time from here on, but up to 1.3
+/// times as much for smaller images.
+const SHARED: u64 = 9 << 18;
+/// The buffers of two threads: one for each, and one between them.
+const BUFFERS: usize = 3;
 
 /// What a file says before its pixels.
 pub(crate) struct Png<'a> {
@@ -202,12 +211,21 @@ impl<'a> Png<'a> {
             .fold(0, u64::saturating_add)
     }
 
-    /// The size of the part of these data that is in memory at once.
+    /// The size of the pieces in which these data are decompressed: whole rows, if there is one
+    /// pass, and as many as go together.
+    fn piece_bytes(&self, width: u32) -> u64 {
+        let rows = wave::ROWS as u64 * (1 + self.row_bytes(width));
+        // Small enough to stay in the second-level cache.
+        rows * (1u64 << 17).div_ceil(rows)
+    }
+
+    /// The size of a piece, with what is kept of the one before: the history, or the rows of an
+    /// interlaced image that were not taken.
     fn buffer_bytes(&self, width: u32, height: u32) -> u64 {
-        // Enough to stay in the second-level cache, and for more rows than those left over.
-        let rows = (2 * wave::ROWS as u64) * (1 + self.row_bytes(width));
+        let rows = wave::ROWS as u64 * (1 + self.row_bytes(width));
+        let kept = rows.max(HISTORY as u64);
         self.filtered_bytes(width, height)
-            .min(HISTORY as u64 + rows.max(1 << 17))
+            .min(kept + self.piece_bytes(width))
     }
 
     /// The passes that have pixels: their place among `PASSES`, their width and their height.
@@ -234,6 +252,18 @@ impl<'a> Png<'a> {
         joined: &Joined<'_>,
         channels: usize,
     ) -> Result<Vec<S>, Error> {
+        self.pixels_shared(width, height, joined, channels, false)
+    }
+
+    /// The same, with a second thread if the image is `shared`: it must have one pass.
+    fn pixels_shared<S: Sample>(
+        &self,
+        width: u32,
+        height: u32,
+        joined: &Joined<'_>,
+        channels: usize,
+        shared: bool,
+    ) -> Result<Vec<S>, Error> {
         let size = self.filtered_bytes(width, height);
         // Deflate makes at most 258 bytes of 2 bits: a small file does not get much memory.
         if size > joined.data.len() as u64 * 1032 {
@@ -258,32 +288,29 @@ impl<'a> Png<'a> {
                 height: height as usize,
                 bytes: self.row_bytes(width) as usize,
             });
-        let mut rows = Rows::new(&self.format, channels, &mut out, stride, passes);
+        let rows = Rows::new(&self.format, channels, &mut out, stride, passes);
 
-        let mut buffer = vec![0; self.buffer_bytes(width, height) as usize];
+        let buffer = self.buffer_bytes(width, height) as usize;
+        let piece = self.piece_bytes(width) as usize;
         let mut stream = Inflate::new(&joined.data);
         let mut left = size as usize;
-        // In `buffer`, the start of the rows that are not done, and the end of the data.
-        let (mut done, mut end) = (0, 0);
-        loop {
-            let wanted = buffer.len().min(end + left);
-            let filled = stream.fill(&mut buffer[..wanted], end);
-            if filled != Ok(wanted) {
-                return Err(joined.error());
+        // Decompresses the next piece after what is before `at`, and gives its end.
+        let next = |buffer: &mut [u8], at: usize| {
+            let end = at + piece.min(left);
+            left -= end - at;
+            let filled = stream.fill(&mut buffer[..end], at);
+            if filled == Ok(end) {
+                Ok((end, left == 0))
+            } else {
+                Err(joined.error())
             }
-            left -= wanted - end;
-            end = wanted;
-            done += rows.take(&buffer[done..end], left == 0)?;
-            if left == 0 {
-                break;
-            }
-            let start = done.min(end.saturating_sub(HISTORY));
-            buffer.copy_within(start..end, 0);
-            (done, end) = (done - start, end - start);
+        };
+        if shared {
+            in_two_threads(next, buffer, rows)?;
+        } else {
+            in_one_thread(next, buffer, rows)?;
         }
-        stream
-            .finish(&mut buffer[..end])
-            .map_err(|_| joined.error())?;
+        stream.finish().map_err(|_| joined.error())?;
         Ok(out)
     }
 
@@ -291,7 +318,102 @@ impl<'a> Png<'a> {
     fn image<S: Sample>(mut self, channels: usize, options: &Options) -> Result<Vec<S>, Error> {
         let joined = self.image.join(b"IDAT", Ok)?;
         self.check_limits::<S>(channels, joined.memory(), options)?;
-        self.pixels(self.width, self.height, &joined, channels)
+        // Smaller images take less time than the threads need to pass them on.
+        let size = self.filtered_bytes(self.width, self.height);
+        let shared = !self.interlaced
+            && size >= SHARED.max(2 * self.piece_bytes(self.width))
+            && threads(options.max_threads, 2, usize::MAX) == 2
+            && {
+                let more = (BUFFERS as u64 - 1) * self.buffer_bytes(self.width, self.height);
+                self.check_limits::<S>(channels, joined.memory() + more, options)
+                    .is_ok()
+            };
+        self.pixels_shared(self.width, self.height, &joined, channels, shared)
+    }
+}
+
+/// Fills `rows` with the pieces that `next` puts in a buffer, after the 32 KB before them. It gets
+/// where to put a piece, and gives its end and whether it is the last one.
+fn in_one_thread<S: Sample>(
+    mut next: impl FnMut(&mut [u8], usize) -> Result<(usize, bool), Error>,
+    buffer: usize,
+    mut rows: Rows<'_, S, impl Iterator<Item = Pass>>,
+) -> Result<(), Error> {
+    let mut buffer = vec![0; buffer];
+    // The start of the rows that are not done, and the end of the data.
+    let (mut done, mut end) = (0, 0);
+    loop {
+        let last;
+        (end, last) = next(&mut buffer, end)?;
+        done += rows.take(&buffer[done..end], last)?;
+        if last {
+            return Ok(());
+        }
+        let start = done.min(end.saturating_sub(HISTORY));
+        buffer.copy_within(start..end, 0);
+        (done, end) = (done - start, end - start);
+    }
+}
+
+/// A buffer, and the place of a piece in it.
+type Piece = (Vec<u8>, Range<usize>);
+
+/// The same for pieces of whole rows, while a second thread fills `rows`.
+fn in_two_threads<S: Sample>(
+    next: impl FnMut(&mut [u8], usize) -> Result<(usize, bool), Error>,
+    buffer: usize,
+    mut rows: Rows<'_, S, impl Iterator<Item = Pass> + Send>,
+) -> Result<(), Error> {
+    std::thread::scope(|scope| {
+        let (filled, pieces) = mpsc::sync_channel::<Piece>(BUFFERS - 2);
+        let (done, free) = mpsc::channel();
+        let filler = scope.spawn(move || {
+            for (buffer, piece) in pieces {
+                rows.take(&buffer[piece], true)?;
+                // Nobody waits for the last buffers.
+                let _ = done.send(buffer);
+            }
+            Ok(())
+        });
+        let result = send_pieces(next, buffer, filled, free);
+        let filler = filler.join();
+        // Its error is about pieces before the one that `result` may be about.
+        filler
+            .unwrap_or(Err(Error::Corrupt("a thread stopped")))
+            .and(result)
+    })
+}
+
+/// Sends the pieces that `next` puts in buffers to the thread that gives these back.
+fn send_pieces(
+    mut next: impl FnMut(&mut [u8], usize) -> Result<(usize, bool), Error>,
+    buffer: usize,
+    filled: mpsc::SyncSender<Piece>,
+    free: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), Error> {
+    let mut unused = BUFFERS - 1;
+    let mut current = vec![0; buffer];
+    let mut at = 0;
+    loop {
+        let (end, last) = next(&mut current, at)?;
+        if last {
+            let _ = filled.send((current, at..end));
+            return Ok(());
+        }
+        let mut other = if unused > 0 {
+            unused -= 1;
+            vec![0; buffer]
+        } else if let Ok(buffer) = free.recv() {
+            buffer
+        } else {
+            // The other thread stopped at an error, which it gives.
+            return Ok(());
+        };
+        other[..HISTORY].copy_from_slice(&current[end - HISTORY..end]);
+        if filled.send((current, at..end)).is_err() {
+            return Ok(());
+        }
+        (current, at) = (other, HISTORY);
     }
 }
 
@@ -425,6 +547,42 @@ pub(crate) mod tests {
         let expected = [1, 2, 3, 9, 4, 5, 6, 255, 0, 0, 0, 255, 1, 2, 3, 9];
         assert_eq!(rgba(&palette), expected);
         assert_eq!(samples(&palette), (4, expected.map(u16::from).to_vec()));
+    }
+
+    #[test]
+    fn two_threads_give_the_same() {
+        let size = 1 + 3 * 1000;
+        let filtered: Vec<u8> = (0..900 * size)
+            .map(|i| match i % size {
+                0 => (i / size % 5) as u8,
+                x => (x * x / 700 + i / size) as u8,
+            })
+            .collect();
+        assert!(filtered.len() as u64 > SHARED);
+        let decode = |filtered: &[u8], max_threads, max_alloc| {
+            let options = Options {
+                max_threads,
+                max_alloc,
+                ..Options::default()
+            };
+            let file = image(&header(1000, 900, 8, 2, 0), &[], filtered);
+            crate::decode_with_options::<u8>(&file, &options).map(|image| image.data)
+        };
+        let expected = decode(&filtered, 1, 1 << 30).unwrap();
+        assert!(decode(&filtered, 2, 1 << 30).unwrap() == expected);
+        // One buffer fits, but not three.
+        let tight = 1000 * 900 * 4 + 300_000;
+        assert!(decode(&filtered, 2, tight).unwrap() == expected);
+        for row in [1, 60, 899] {
+            let mut damaged = filtered.clone();
+            damaged[row * size] = 5;
+            // Of two errors, the first one counts.
+            for length in [row * size + 1, 700 * size, 899 * size, 900 * size] {
+                let damaged = &damaged[..length];
+                let results = [1, 2].map(|threads| decode(damaged, threads, 1 << 30));
+                assert!(results[0].is_err() && results[0] == results[1], "{row}");
+            }
+        }
     }
 
     #[test]
