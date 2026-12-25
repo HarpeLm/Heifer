@@ -13,13 +13,17 @@
 #![forbid(unsafe_code)]
 
 mod animation;
+mod chunks;
 mod crc;
 mod decode;
 mod encode;
 mod error;
+mod expand;
 mod metadata;
 mod parallel;
+mod read_metadata;
 mod samples;
+mod unfilter;
 
 pub use animation::Animation;
 pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};
@@ -122,7 +126,7 @@ pub fn read_info(data: &[u8]) -> Result<ImageInfo, Error> {
 
 /// Reads the metadata of a file, of at most 256 MiB. Damaged ones are left out.
 pub fn read_metadata(data: &[u8]) -> Result<Metadata, Error> {
-    decode::read_metadata(data)
+    read_metadata::read_metadata(data)
 }
 
 /// Decodes the image to RGBA samples of 8 bits, or of 16 if the file has 16. For an animation, it
