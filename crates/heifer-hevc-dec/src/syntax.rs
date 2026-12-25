@@ -9,7 +9,6 @@
 
 use std::hint::select_unpredictable;
 
-use crate::Error;
 use crate::bitreader::BitReader;
 use crate::cabac::ArithmeticDecoder;
 use crate::contexts::{Contexts, ctx};
@@ -17,6 +16,7 @@ use crate::inter::{self, Motion, MotionSource, PartMode, PuGeom, SliceRefs};
 use crate::params::{Pps, Sps};
 use crate::scan::{CtbLayout, ScanType, scan_index, scan_order, sub_raster};
 use crate::slice::{SliceHeader, SliceType};
+use crate::{Cancel, Error};
 
 /// `ctxIdxMap` for `sig_coeff_flag` in a 4×4 transform block (Table 9-39), by raster position.
 const SIG_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
@@ -328,6 +328,8 @@ pub struct Picture<'a> {
     slice_mark: u8,
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
+    /// Checked at each row of CTBs.
+    pub(crate) cancel: Cancel,
 }
 
 /// Reusable backing storage for [`Picture`], avoiding allocations across repeated picture decodes.
@@ -409,6 +411,7 @@ impl<'a> Picture<'a> {
             slice_addr_rs: 0,
             slice_mark: 1,
             last_qp_y: 0,
+            cancel: Cancel::default(),
         }
     }
 
@@ -816,6 +819,9 @@ impl Parser<'_, '_> {
             let first_in_tile = ts == 0
                 || self.pic.layout.tile_id[ts as usize] != self.pic.layout.tile_id[ts as usize - 1];
             let row_start = cx == self.pic.layout.tile_column_start(cx);
+            if row_start {
+                self.pic.cancel.check()?;
+            }
 
             // Context initialization / synchronization (§9.3.1).
             if first_in_tile {
