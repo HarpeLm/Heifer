@@ -21,7 +21,8 @@ pub mod writer;
 
 pub use boxes::{ContentLightLevel, MasteringDisplayColourVolume};
 pub use file::{
-    HeifFile, Item, ItemId, hevc_annex_b, hevc_annex_b_into, hevc_nal_units, is_image_item,
+    HeifFile, Item, ItemId, exif_tiff, hevc_annex_b, hevc_annex_b_into, hevc_nal_units,
+    is_image_item,
 };
 pub use header::{BoxHeader, BoxIter, FourCC, RawBox, read_box_header};
 pub use remux::{
