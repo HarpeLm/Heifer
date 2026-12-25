@@ -424,20 +424,20 @@ mod tests {
     #[test]
     fn parses_pic_timing_fields_and_frame_doubling() {
         // payload_type 1, size 1, byte = (pic_struct << 4) | (source_scan_type << 2) | (dup << 1)
-        let top_field = [1, 1, (1 << 4) | (0 << 2) | 0, 0x80];
+        let top_field = [1, 1, 1 << 4, 0x80];
         let pt = parse_pic_timing(&top_field, true).unwrap().unwrap();
         assert_eq!(pt.pic_struct, PicStruct::TopField);
         assert!(pt.pic_struct.is_field());
         assert_eq!(pt.source_scan_type, SourceScanType::Interlaced);
         assert!(!pt.duplicate_flag);
 
-        let bottom_paired = [1, 1, (10 << 4) | (0 << 2) | 0b10, 0x80];
+        let bottom_paired = [1, 1, (10 << 4) | 0b10, 0x80];
         let pt = parse_pic_timing(&bottom_paired, true).unwrap().unwrap();
         assert_eq!(pt.pic_struct, PicStruct::BottomPairedPrevTop);
         assert!(pt.pic_struct.is_field());
         assert!(pt.duplicate_flag);
 
-        let doubling = [1, 1, (7 << 4) | (1 << 2) | 0, 0x80];
+        let doubling = [1, 1, (7 << 4) | (1 << 2), 0x80];
         let pt = parse_pic_timing(&doubling, true).unwrap().unwrap();
         assert_eq!(pt.pic_struct, PicStruct::FrameDoubling);
         assert!(!pt.pic_struct.is_field());
