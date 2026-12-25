@@ -1,5 +1,6 @@
 //! YCbCr to RGB conversion (ITU-T H.273 matrix coefficients).
 
+use crate::DecodeControl;
 use crate::hevc::{CropWindow, DecodedFrameView, Frame};
 
 use crate::image::{Image, Sample};
@@ -170,9 +171,10 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     height: u32,
     threads: usize,
 ) -> Image<S> {
-    frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads)
+    frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads, None)
 }
 
+/// Leaves the rows that are not converted yet once `control` is cancelled.
 pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
@@ -180,6 +182,7 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     width: u32,
     height: u32,
     threads: usize,
+    control: Option<&DecodeControl>,
 ) -> Image<S> {
     let (w, h) = (width.min(view.width()), height.min(view.height()));
     let mut data = vec![S::default(); w as usize * h as usize * 4];
@@ -192,7 +195,8 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
             view,
             params,
             transfer,
-            rows.chunks_exact_mut(stride),
+            rows.chunks_exact_mut(stride)
+                .take_while(|_| !control.is_some_and(DecodeControl::is_cancelled)),
             i * band,
             w as usize,
             h as usize,
@@ -1295,6 +1299,7 @@ mod tests {
                 test_rgb.len() as u32,
                 1,
                 1,
+                None,
             );
             for (px, &[r, g, b]) in decoded.data.chunks_exact(4).zip(test_rgb) {
                 for (c, &exp) in [r, g, b].iter().enumerate() {
