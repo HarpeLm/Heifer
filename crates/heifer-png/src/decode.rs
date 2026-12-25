@@ -485,11 +485,11 @@ pub(crate) mod tests {
             .collect();
         let good = image(&header, &[], &filtered);
         let pixels = rgba(&good);
-        // Without the checksum of the image data, there are still all the pixels.
+        // Only the end chunk may be missing.
         for length in 0..good.len() {
             let result = crate::decode_rgba8(&good[..length]);
             match result {
-                Ok(image) => assert!(length > good.len() - 24 && image.data == pixels),
+                Ok(image) => assert!(length >= good.len() - 12 && image.data == pixels),
                 Err(error) if length < 8 => assert_eq!(error, Error::NotPng),
                 Err(error) => assert_eq!(error, Error::UnexpectedEof, "{length}"),
             }
