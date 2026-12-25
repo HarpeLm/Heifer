@@ -417,16 +417,24 @@ impl Iterator for Groups {
         }
         let mut errors = vec![0.0; points + 1];
         let mut starts = vec![groups - 1; points + 1];
+        let mut choices = vec![0.0; points];
         for end in groups..=points {
             // With one more point, the last group never starts earlier.
-            let choices = (starts[end - 1]..end).map(|i| {
-                (
-                    self.errors[i] + Self::error(&self.sums[i], &self.sums[end]),
-                    i,
-                )
-            });
-            let least = choices.min_by(|a, b| a.0.total_cmp(&b.0));
-            (errors[end], starts[end]) = least.unwrap_or_default();
+            let from = starts[end - 1]..end;
+            let choices = &mut choices[from.clone()];
+            let before = self.errors[from.clone()]
+                .iter()
+                .zip(&self.sums[from.clone()]);
+            for (choice, (error, sums)) in choices.iter_mut().zip(before) {
+                *choice = error + Self::error(sums, &self.sums[end]);
+            }
+            let mut least = (f64::INFINITY, end - 1);
+            for (&choice, i) in choices.iter().zip(from) {
+                if choice < least.0 {
+                    least = (choice, i);
+                }
+            }
+            (errors[end], starts[end]) = least;
         }
         self.errors = errors;
         self.starts.push(starts);
