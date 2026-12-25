@@ -28,8 +28,10 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
 
 - `--format 420|422|444|lossless` picks the HEIC or `.heics` coding: 4:2:0 by default, 4:2:2
   (half width) or 4:4:4 for graphics and text, or lossless (4:4:4 GBR, no quantization, so 8-bit
-  input decodes unchanged). `--lossless` is a shortcut, and `-q` has no effect on lossless
-  output.
+  and 10-bit input decodes unchanged). `--lossless` is a shortcut, and `-q` has no effect on lossless
+  output. HEIC holds 10 bits per sample at most: lossless output of 16-bit input is an error, unless
+  `--bit-depth 10` accepts the loss. `.png` and `.tif` output keep 16 bits.
+- `--bit-depth 8|10|12` sets the bits per sample of HEIC (8 or 10) and AVIF output.
 - `.webp` output is lossless by default, and lossy with `-q`. `--sharp-yuv` keeps sharper edges between
   vivid colours in lossy files; `--near-lossless 60` makes lossless pictures smaller, with pixels that
   differ by at most 3 (1 at level 80, 7 at 40).
@@ -38,13 +40,14 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
 - `--speed fastest|fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
   `.heics` output (`thorough` codes HEIC like `medium`, `fastest` is for HEIC images).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
-  structure and timing (with `--b-frames >= 3` enabling hierarchical B-frames).
+  structure and timing. B-frames make `.heics` files smaller (`--b-frames >= 3` makes them
+  hierarchical), but macOS does not show these files: there are none by default.
 
 - `--aux` writes every auxiliary image next to the output as PNG: `photo.depth.png`,
   `photo.gain-map.png`, `photo.alpha.png`, and `photo.aux-<id>.png` for other refinements.
   `--depth` and `--gain-map` select one type and fail when the file has none. Depth maps, alpha
-  planes and gain maps are written in grayscale at their coded bit depth; other refinements keep
-  RGBA. `info` lists auxiliary images with their URN, size and bit depth, the depth representation
+  planes and gain maps are written in grayscale at their coded bit depth, ISO 21496-1 gain maps
+  (`--gain-map` only) on 16 bits with a gamma of 2.2; other refinements keep RGBA. `info` lists auxiliary images with their URN, size and bit depth, the depth representation
   information, the HDR gain map headroom when known, and reports IPTC presence.
 
 - `--frames` writes every frame of an image sequence (bursts, animations, `.heics`) in display
