@@ -40,7 +40,7 @@ pub(crate) fn decode_frame(
     max_pixels: u64,
 ) -> Result<Av1Frame, Error> {
     if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit"));
+        return Err(Error::LimitExceeded("image exceeds size limit"));
     }
     let max_pixels = crate::coded_pixels(file, id, max_pixels)?;
     let config = file
@@ -186,7 +186,7 @@ impl SampleDecoder {
     /// Adds the frames of a sample to `frames`, up to an error.
     fn parse<'a>(&mut self, data: &'a [u8], frames: &mut Vec<CodedFrame<'a>>) -> Result<(), Error> {
         if self.max_pixels == 0 {
-            return Err(Error::Invalid("image exceeds size limit"));
+            return Err(Error::LimitExceeded("image exceeds size limit"));
         }
         let sample = self.parser.parse(data)?;
         if sample.len() > 32 {
