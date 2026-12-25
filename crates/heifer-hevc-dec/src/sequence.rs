@@ -634,7 +634,8 @@ impl SequenceDecoder {
                     .filter(|p| !refs.iter().any(|r| r.poc == p.0))
                     .count();
                 let fullness = refs.len() + waiting_only;
-                if self.pending_layers.is_empty()
+                let mut waiting = self.pending_layers.iter();
+                if waiting.all(|p| last.output && p.0 > last.poc)
                     || !(self.pending_layers.len() > last.max_num_reorder
                         || self.layers_latency_exceeded(last.max_latency)
                         || fullness >= last.max_dec_pic_buffering)
@@ -753,7 +754,9 @@ impl SequenceDecoder {
             out = self.flush();
         } else {
             // Before the current picture is stored (§C.5.2.2). The DPB holds the reference
-            // pictures (the current one included, last) and the pictures waiting for output.
+            // pictures (the current one included, last) and the pictures waiting for output. Those
+            // that follow the current one stay, even if the DPB is too small for the stream, as
+            // some of x265 declare: they would be output before it.
             loop {
                 let refs = &self.dpb[..self.dpb.len() - 1];
                 let waiting_only = self
@@ -762,7 +765,8 @@ impl SequenceDecoder {
                     .filter(|p| !refs.iter().any(|r| r.poc == p.0))
                     .count();
                 let fullness = refs.len() + waiting_only;
-                if self.pending.is_empty()
+                let mut waiting = self.pending.iter();
+                if waiting.all(|p| last.output && p.0 > last.poc)
                     || !(self.pending.len() > last.max_num_reorder
                         || self.latency_exceeded(last.max_latency)
                         || fullness >= last.max_dec_pic_buffering)
