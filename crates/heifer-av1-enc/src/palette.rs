@@ -650,28 +650,67 @@ pub(crate) fn is_screen_content<S: Sample>(
     bit_depth: u32,
 ) -> bool {
     let (cols, rows) = (w / 16, h / 16);
-    let drawn = (0..cols * rows)
-        .filter(|i| {
-            let at = (i % cols * 16, i / cols * 16);
-            let colors = Colors::new(std::slice::from_ref(luma), at, (16, 16), (16, 16));
-            colors.is_some_and(|c| {
-                let values = c.points.iter().map(|p| p.0[0]);
-                let range = values
-                    .clone()
-                    .max()
-                    .zip(values.min())
-                    .map_or(0, |(a, b)| a - b);
-                c.points.len() <= MAX_COLORS && range >= 16 << (bit_depth - 8)
-            })
-        })
-        .count();
+    // Whether a block has few colors, far enough apart. Most blocks of photos have too many of
+    // them after one row.
+    let drawn = |i: &usize| {
+        let (x, y) = (i % cols * 16, i / cols * 16);
+        let (mut colors, mut n) = ([0; MAX_COLORS], 0);
+        for y in y..y + 16 {
+            for sample in &luma.data[luma.idx(x, y)..][..16] {
+                let sample = sample.to_i32();
+                if !colors[..n].contains(&sample) {
+                    if n == MAX_COLORS {
+                        return false;
+                    }
+                    colors[n] = sample;
+                    n += 1;
+                }
+            }
+        }
+        let colors = colors[..n].iter();
+        let range = colors.clone().max().zip(colors.min());
+        range.is_some_and(|(max, min)| max - min >= 16 << (bit_depth - 8))
+    };
     // 0 to 0.1 % of the blocks of photos, over 0.25 % of those of pictures that palettes shrink.
-    drawn * 400 > cols * rows
+    let blocks = cols * rows;
+    (0..blocks).filter(drawn).nth(blocks / 400).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One block in 400 is not enough, two are; a block has up to 8 colors, far enough apart.
+    #[test]
+    fn screen_content_has_blocks_of_few_colors() {
+        let picture = |blocks: usize, colors: usize, step: usize| Plane {
+            data: (0..320 * 320)
+                .map(|i| {
+                    let (x, y) = (i % 320, i / 320);
+                    let drawn = y < 16 && x < 16 * blocks;
+                    (if drawn { x % colors * step } else { i % 251 }) as u16
+                })
+                .collect(),
+            stride: 320,
+            x0: 0,
+            y0: 0,
+        };
+        for (blocks, colors, step, bit_depth, expected) in [
+            (1, 8, 20, 8, false),
+            (2, 8, 20, 8, true),
+            (2, 9, 20, 8, false),
+            (2, 2, 16, 8, true),
+            (2, 2, 15, 8, false),
+            (2, 2, 63, 10, false),
+            (2, 2, 64, 10, true),
+        ] {
+            assert_eq!(
+                is_screen_content(&picture(blocks, colors, step), (320, 320), bit_depth),
+                expected,
+                "{blocks} blocks of {colors} colors {step} apart, {bit_depth} bits"
+            );
+        }
+    }
 
     /// Colors that differ only in V, or only in U, are different, even with the same hash.
     #[test]
