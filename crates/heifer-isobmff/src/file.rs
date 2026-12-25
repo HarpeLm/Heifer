@@ -62,18 +62,19 @@ impl<'a> HeifFile<'a> {
     /// gives the items and properties that a `meta` box would declare for the same image.
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
         let mut file_type = None;
-        let mut meta = None;
+        let mut metas = Vec::new();
         let mut mini = None;
         for b in crate::header::top_level_boxes(data) {
             let b = b?;
             match &b.header.box_type.0 {
                 b"ftyp" => file_type = Some(FileType::parse(b.content)?),
-                b"meta" => meta = Some(b.content),
+                b"meta" => metas.push(b.content),
                 b"mini" => mini = Some(b.content),
                 _ => {}
             }
         }
         let file_type = file_type.ok_or(Error::MissingBox(FourCC(*b"ftyp")))?;
+        let meta = image_meta(&metas).map(|i| metas[i]);
         if let (None, Some(content)) = (meta, mini) {
             let Mini {
                 items,
@@ -87,8 +88,8 @@ impl<'a> HeifFile<'a> {
                 index: index_items(&items),
                 items,
                 auxiliary_type_data: vec![None; properties.len()],
-                properties,
                 malformed: BTreeMap::new(),
+                properties,
                 references,
                 idat: Some(content),
             });
@@ -104,8 +105,8 @@ impl<'a> HeifFile<'a> {
         let mut references = Vec::new();
         let mut properties = Vec::new();
         let mut auxiliary_type_data = Vec::new();
-        let mut associations = Vec::new();
         let mut malformed = BTreeMap::new();
+        let mut associations = Vec::new();
         let mut idat = None;
 
         for b in BoxIter::new(meta) {
@@ -127,8 +128,8 @@ impl<'a> HeifFile<'a> {
                                 )?;
                                 properties = parsed.properties;
                                 auxiliary_type_data = parsed.auxiliary_subtypes;
-                            }
                                 malformed = parsed.malformed;
+                            }
                             b"ipma" => associations
                                 .extend(boxes::parse_property_associations(child.content)?),
                             _ => {}
@@ -140,13 +141,6 @@ impl<'a> HeifFile<'a> {
         }
 
         let handler = handler.ok_or(Error::MissingBox(FourCC(*b"hdlr")))?;
-        if handler.0 != *b"pict" {
-            return Err(Error::InvalidBox {
-                box_type: FourCC(*b"hdlr"),
-                reason: "handler type is not `pict`",
-            });
-        }
-        let primary_id = primary_id.ok_or(Error::MissingBox(FourCC(*b"pitm")))?;
 
         // Index by ID, keeping the first entry as the linear search did: a lookup per item made
         // assembly quadratic in the number of `infe` boxes.
@@ -178,8 +172,18 @@ impl<'a> HeifFile<'a> {
             })
             .collect();
 
-        if !items.iter().any(|i| i.id == primary_id) {
-            return Err(Error::UnknownItem(primary_id));
+        // Some tools leave `pitm` out.
+        let primary_id = primary_id
+            .or_else(|| displayed_images(&items, &references).next())
+            .ok_or(Error::MissingBox(FourCC(*b"pitm")))?;
+        let primary = items.iter().find(|i| i.id == primary_id);
+        let primary = primary.ok_or(Error::UnknownItem(primary_id))?;
+        // Others leave the handler empty: what matters is that the items are images.
+        if handler.0 != *b"pict" && !is_image_item(primary.item_type) {
+            return Err(Error::InvalidBox {
+                box_type: FourCC(*b"hdlr"),
+                reason: "handler type is not `pict`",
+            });
         }
         for item in &items {
             for a in &item.properties {
@@ -202,13 +206,13 @@ impl<'a> HeifFile<'a> {
             references,
             idat,
             auxiliary_type_data,
+            malformed,
         })
     }
 
     /// Returns the item with the given ID.
     pub fn item(&self, id: ItemId) -> Result<&Item, Error> {
         // `items` is public: fall back to a search if it changed since parsing.
-            malformed,
         match self.index.get(&id).and_then(|&i| self.items.get(i)) {
             Some(item) if item.id == id => Ok(item),
             _ => self
@@ -228,16 +232,16 @@ impl<'a> HeifFile<'a> {
     /// parse, unless it only describes the image (`clli`, `mdcv`, `pixi`).
     pub fn item_properties(&self, id: ItemId) -> Result<impl Iterator<Item = &Property>, Error> {
         let item = self.item(id)?;
+        let mut indices = item.properties.iter().map(|a| usize::from(a.index));
+        if let Some(error) = indices.find_map(|i| self.malformed.get(&i.checked_sub(1)?)) {
+            return Err(error.clone());
+        }
         Ok(item
             .properties
             .iter()
             .filter(|a| a.index > 0)
             .map(|a| &self.properties[usize::from(a.index) - 1]))
     }
-        let mut indices = item.properties.iter().map(|a| usize::from(a.index));
-        if let Some(error) = indices.find_map(|i| self.malformed.get(&i.checked_sub(1)?)) {
-            return Err(error.clone());
-        }
 
     /// Image size from the `ispe` property.
     pub fn image_size(&self, id: ItemId) -> Result<Option<(u32, u32)>, Error> {
@@ -342,24 +346,7 @@ impl<'a> HeifFile<'a> {
     /// dynamic HEIF hold several. [`HeifFile::primary_id`] is always listed, first when the scan
     /// above did not already include it first.
     pub fn top_level_image_ids(&self) -> Vec<ItemId> {
-        let is_input = |id: ItemId| {
-            self.references
-                .iter()
-                .any(|r| r.ref_type.0 == *b"dimg" && r.to.contains(&id))
-        };
-        let is_helper = |id: ItemId| {
-            self.references
-                .iter()
-                .any(|r| r.from == id && (r.ref_type.0 == *b"thmb" || r.ref_type.0 == *b"auxl"))
-        };
-        let mut ids: Vec<ItemId> = self
-            .items
-            .iter()
-            .filter(|i| {
-                !i.hidden && is_image_item(i.item_type) && !is_input(i.id) && !is_helper(i.id)
-            })
-            .map(|i| i.id)
-            .collect();
+        let mut ids: Vec<ItemId> = displayed_images(&self.items, &self.references).collect();
         if !ids.contains(&self.primary_id) {
             ids.insert(0, self.primary_id);
         }
@@ -717,17 +704,6 @@ pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<
         let (nal, tail) = tail.split_at_checked(len).ok_or(Error::UnexpectedEof)?;
         rest = tail;
         // A NAL unit has at least a 2-byte header (H.265 §7.3.1), so a zero length prefix is
-/// The location of an item, without the empty extents of metadata: Apple gives them a length of 0,
-/// which otherwise means "to the end of the file".
-fn without_empty_metadata(mut location: ItemLocation, item_type: FourCC) -> ItemLocation {
-    if location.construction_method == ConstructionMethod::File
-        && matches!(&item_type.0, b"Exif" | b"mime" | b"iptc")
-    {
-        location.extents.retain(|e| e.length != 0);
-    }
-    location
-}
-
         // malformed. It occurs in practice: the `hvc1` item of Nokia conformance file C034 is 4
         // bytes too long and overlaps the following Exif item, whose leading zero
         // exif_tiff_header_offset reads as such a prefix. Tolerate it like ffmpeg, which skips
@@ -745,6 +721,49 @@ pub fn hevc_annex_b(config: &HevcConfig, data: &[u8]) -> Result<Vec<u8>, Error> 
     let mut out = Vec::new();
     hevc_annex_b_into(config, data, &mut out)?;
     Ok(out)
+}
+
+/// Which of the `meta` boxes of a file describes its images, from their contents: the first with a
+/// `pict` handler, or else the first.
+pub(crate) fn image_meta(metas: &[&[u8]]) -> Option<usize> {
+    let is_pict = |meta: &&[u8]| {
+        let boxes = BoxIter::new(meta.get(4..).unwrap_or_default());
+        let mut boxes = boxes.map_while(Result::ok);
+        boxes
+            .find(|b| b.header.box_type.0 == *b"hdlr")
+            .and_then(|b| boxes::parse_handler(b.content).ok())
+            .is_some_and(|handler| handler.0 == *b"pict")
+    };
+    let pict = metas.iter().position(is_pict);
+    pict.or((!metas.is_empty()).then_some(0))
+}
+
+/// The images meant to be displayed, see [`HeifFile::top_level_image_ids`].
+fn displayed_images(items: &[Item], references: &[ItemReference]) -> impl Iterator<Item = ItemId> {
+    // Sets: a search of the references for each item would be quadratic.
+    let mut not_displayed = HashSet::new();
+    for r in references {
+        match &r.ref_type.0 {
+            b"dimg" => not_displayed.extend(&r.to),
+            b"thmb" | b"auxl" => not_displayed.extend([r.from]),
+            _ => {}
+        }
+    }
+    items
+        .iter()
+        .filter(move |i| !i.hidden && is_image_item(i.item_type) && !not_displayed.contains(&i.id))
+        .map(|i| i.id)
+}
+
+/// The location of an item, without the empty extents of metadata: Apple gives them a length of 0,
+/// which otherwise means "to the end of the file".
+fn without_empty_metadata(mut location: ItemLocation, item_type: FourCC) -> ItemLocation {
+    if location.construction_method == ConstructionMethod::File
+        && matches!(&item_type.0, b"Exif" | b"mime" | b"iptc")
+    {
+        location.extents.retain(|e| e.length != 0);
+    }
+    location
 }
 
 fn index_items(items: &[Item]) -> HashMap<ItemId, usize> {
@@ -852,6 +871,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_meta_with_a_pict_handler_describes_the_images() {
+        let meta = |handler: &[u8; 4]| {
+            let mut meta = b"\0\0\0\0\0\0\0\x21hdlr\0\0\0\0\0\0\0\0".to_vec();
+            meta.extend_from_slice(handler);
+            meta.extend_from_slice(&[0; 13]);
+            meta
+        };
+        let (mdta, pict) = (meta(b"mdta"), meta(b"pict"));
+        assert_eq!(image_meta(&[&mdta, &pict, &pict]), Some(1));
+        assert_eq!(image_meta(&[&mdta, &mdta]), Some(0));
+        assert_eq!(image_meta(&[&[], &pict]), Some(1));
+        assert_eq!(image_meta(&[]), None);
+    }
+
+    #[test]
     fn icc_profile_breaks_dimg_cycles() {
         let item = |id: ItemId| Item {
             id,
@@ -886,9 +920,9 @@ mod tests {
             ],
             idat: None,
             auxiliary_type_data: Vec::new(),
+            malformed: BTreeMap::new(),
             index: HashMap::new(),
         };
         assert_eq!(file.icc_profile(1).unwrap(), None);
     }
 }
-            malformed: BTreeMap::new(),
