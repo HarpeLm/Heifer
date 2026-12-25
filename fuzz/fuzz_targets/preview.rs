@@ -21,7 +21,16 @@ fuzz_target!(|data: &[u8]| {
     if let (Ok(a), Ok(b)) = (&from_slice, &from_reader) {
         assert_eq!(a, b, "decode_preview_rgba8 and reader differ");
     }
+    // Accepting damaged tiles must change nothing in the files that decode without it.
+    let control = heifer::DecodeControl::new().with_damaged_tiles();
+    let partial = heifer::decode_preview_rgba8_with_control(data, &preview_opts, &control);
     if let Ok(img) = &from_slice {
+        assert_eq!(
+            partial.as_ref().ok(),
+            Some(img),
+            "damaged tiles in a whole file"
+        );
+        assert_eq!(control.damaged_tiles(), 0);
         assert!(img.width > 0 && img.width <= 128);
         assert!(img.height > 0 && img.height <= 128);
         assert_eq!(img.data.len(), img.width as usize * img.height as usize * 4);
