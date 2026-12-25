@@ -487,12 +487,9 @@ fn costly_gain_maps_are_rejected() {
     writer.add_tmap(base, map, 64, 32, None, &tmap_payload(true));
     writer.set_primary(base);
     let data = writer.finish();
-    for error in [
-        heifer::read_gain_map(&data).unwrap_err(),
-        heifer::decode_hdr(&data).unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("repeats its inputs"), "{error}");
-    }
+    let error = heifer::read_gain_map(&data).unwrap_err().to_string();
+    assert!(error.contains("repeats its inputs"), "{error}");
+    assert!(heifer::decode_hdr(&data).unwrap().gain_map_failed);
 }
 
 /// Found by review: `GainMap` documents linear gains, and held the stored logarithms. Unusable
