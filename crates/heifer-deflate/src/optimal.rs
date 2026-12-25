@@ -4,7 +4,7 @@
 use crate::deflate::{
     Counts, LENGTH_SYMBOLS, Sequence, Writer, common_length, distance_symbol, write_counted_block,
 };
-use crate::parts::{LOG_BITS, LONGEST_CODE, MAX_MATCH, WINDOW, hash, log2, word};
+use crate::parts::{LOG_BITS, LONGEST_CODE, MAX_MATCH, WINDOW, gain, hash, log2, word};
 use crate::{DISTANCE_EXTRA, LENGTH_EXTRA};
 
 const HASH_BITS: u32 = 16;
@@ -21,7 +21,7 @@ const CHUNK_TOKENS: usize = 2048;
 /// Writes `input[start..]`.
 pub(crate) fn encode(input: &[u8], start: usize, last: bool, writer: &mut Writer<'_>) {
     let matches = Matches::new(input, start);
-    let mut sequences = matches.greedy(input);
+    let mut sequences = matches.first(input);
     let mut blocks = split(&input[start..], &sequences);
     for _ in 0..PASSES {
         sequences = matches.cheapest(input, &blocks);
@@ -151,18 +151,34 @@ impl Matches {
         &self.list[self.starts[index] as usize..self.starts[index + 1] as usize]
     }
 
-    /// The longest match everywhere, for a first idea of the codes.
-    fn greedy(&self, input: &[u8]) -> Vec<Sequence> {
+    /// The match that saves the most everywhere, for a first idea of the codes. With too many short
+    /// matches at first, their codes would stay cheap in the next passes.
+    fn first(&self, input: &[u8]) -> Vec<Sequence> {
+        let literals = Counts::new(
+            &input[self.start..],
+            &[Sequence::new(input.len() - self.start, 0, 0)],
+        );
+        let price = literals.literal_price().unwrap_or(0);
+        let best = |at: usize| {
+            self.at(at)
+                .iter()
+                .map(|&found| {
+                    let (length, distance) = (found >> 16, found & 0xFFFF);
+                    (gain(length as usize, distance as usize, price), found)
+                })
+                .max()
+                .filter(|&(gain, _)| gain > 0)
+                .unwrap_or((0, 0))
+        };
         self.path(input, |at| {
-            let longest = |at: usize| self.at(at).last().copied().unwrap_or(0);
-            let found = longest(at);
-            // A longer match one byte later is worth a literal.
+            let (gain, found) = best(at);
+            // A better match one byte later is worth a literal.
             let next = if at + 2 < self.starts.len() {
-                longest(at + 1)
+                best(at + 1).0
             } else {
                 0
             };
-            if next >> 16 > found >> 16 { 0 } else { found }
+            if next > gain { 0 } else { found }
         })
     }
 
