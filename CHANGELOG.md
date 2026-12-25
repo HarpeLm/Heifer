@@ -13,10 +13,11 @@
 - **Cancelling inside a picture (`heifer`, `heifer-hevc-dec`, `heifer-core`)**: a cancelled `DecodeControl` stops a large HEVC picture, still or in a sequence, at the next row of blocks: a 16384×16384 image returned up to 0.7 s later. New `DecodeControl::cancel_flag`, and in `heifer-hevc-dec` `DecodeWorkspace::set_cancel`, `SequenceDecoder::set_cancel` and `Error::Cancelled`.
 - **Truncated and damaged photos (`heifer`, `heifer-core`, CLI)**: `DecodeControl::with_damaged_tiles`, off by default, keeps the tiles of a grid that decode, as after an interrupted download, with black in place of the others; `damaged_tiles` counts them. In the CLI, `--partial`. Images made of a single picture still give an error, and so do truncated grids whose description comes after the tiles, as in the files that heifer writes.
 - **`HdrImage::gain_map_failed` (`heifer`)**: see the damaged gain maps below.
-- **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
+- **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, on Linux (x86-64, 32-bit x86, ARM), Windows and macOS, and a missing stream fails the run.
 - **`--bit-depth 8|10|12` (CLI)**: for HEIC and AVIF files.
 - **`Exif::referenced_len` (`heifer`)**: where the data that the tags refer to ends. The `image` hooks open `.heics` and `.heifs` files.
 - **`exif_tiff`, `is_image_profile` and `HeifWriter::add_orientation` (`heifer-isobmff`)**: also, `Error` is `Clone`.
+- **Random HEVC streams on CI**: 130 small streams with random settings and data, from 8 to 16 bits, decode to the samples of the reference software.
 - **Test corpus on CI**: 1519 pictures of other projects and of our own, ordinary, odd and damaged ones, decode to the same samples on Linux (x86-64, 32-bit x86, ARM), Windows and macOS, and 2960 generated pictures encode to the same HEVC streams, which ffmpeg decodes to the same samples.
 - **av1-avif on CI**: the 210 AV1 items and 172 files of the test set are compared with dav1d. The counts given before, 238 and 180, counted 8 files twice.
 
@@ -45,6 +46,9 @@
 - **Chroma at the edges of AVIF pictures (`heifer-av1-enc`)**: when a transform split was tried and dropped, chroma predicted from luma could use the wrong area of a block that crosses the right or bottom edge. Files were valid, but the encoder judged, and in sequences predicted from, samples that decoders do not have.
 - **HEVC pictures with dependent slices (`heifer-hevc-dec`)**: when filtering across slices is off, deblocking and SAO also stopped at the start of every dependent slice segment, with slightly wrong pixels there (#106).
 - **HEVC with extended precision (`heifer-hevc-dec`)**: streams whose large coefficients use the limited binarization of `extended_precision_processing_flag` were refused.
+- **Order of HEVC pictures (`heifer-hevc-dec`)**: some videos of x265 declare one picture buffer too few, and two neighbouring pictures could come out swapped from `decode_in_display_order`.
+- **HEVC scaling lists (`heifer-hevc-dec`)**: those of a PPS were applied even when the SPS turns scaling off. The standard forbids such streams.
+- **`hvcC` boxes of version 0 (`heifer-isobmff`)**, written before the standard was final, are read.
 - **HEVC that heifer does not decode (`heifer-hevc-dec`)**: streams with screen content coding tools, separate colour planes or 3D-HEVC now give `Error::Unimplemented` with that name, instead of an unclear error or wrong pixels.
 - **HEVC streams with other layers (`heifer-hevc-dec`)**: a damaged VPS, damaged parameter sets of another layer (alpha, second view) and reserved NAL units no longer prevent the base picture from being decoded.
 - **Memory of Brotli `unci` images (`heifer`)**: decompression stops at the size limit instead of after it.
