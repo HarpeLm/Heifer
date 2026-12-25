@@ -450,8 +450,7 @@ impl Colors {
         let chroma = planes.len() == 2;
         let mut points: Vec<([u16; 2], u32)> = Vec::with_capacity(MAX_DISTINCT);
         let mut samples = Vec::with_capacity(coded.0 * coded.1);
-        let mut last = 0;
-        // Where to find a color first: 1 more than the last point of each hash.
+        // Where to find a color first: the last point of each hash.
         let mut slots = [0u8; 256];
         for row in y..y + coded.1 {
             let first = &planes[0].data[planes[0].idx(x, row)..][..coded.0];
@@ -459,23 +458,23 @@ impl Colors {
             let second = &second.data[second.idx(x, row)..][..coded.0];
             for (a, b) in first.iter().zip(second) {
                 let color = [a.to_u16(), if chroma { b.to_u16() } else { 0 }];
-                if points.get(last).is_none_or(|p| p.0 != color) {
-                    let slot = &mut slots[usize::from(color[0] ^ color[1].rotate_left(3)) % 256];
-                    let guess = usize::from(*slot).wrapping_sub(1);
-                    last = if points.get(guess).is_some_and(|p| p.0 == color) {
-                        guess
-                    } else if let Some(i) = points.iter().position(|p| p.0 == color) {
-                        i
-                    } else if points.len() == MAX_DISTINCT {
-                        return None;
-                    } else {
-                        points.push((color, 0));
-                        points.len() - 1
-                    };
-                    *slot = last as u8 + 1;
+                let slot = &mut slots[usize::from(color[0] ^ color[1].rotate_left(3)) % 256];
+                match points.get_mut(usize::from(*slot)) {
+                    Some(point) if point.0 == color => point.1 += 1,
+                    _ => {
+                        let known = points.iter().position(|p| p.0 == color);
+                        let i = known.unwrap_or(points.len());
+                        if i == MAX_DISTINCT {
+                            return None;
+                        }
+                        if known.is_none() {
+                            points.push((color, 0));
+                        }
+                        points[i].1 += 1;
+                        *slot = i as u8;
+                    }
                 }
-                points[last].1 += 1;
-                samples.push(last as u8);
+                samples.push(*slot);
             }
         }
         (points.len() > 1).then_some(Self {
