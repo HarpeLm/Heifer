@@ -1,16 +1,18 @@
-//! Official HEVC conformance bitstreams (ITU-T H.265.1).
+//! Official HEVC conformance bitstreams (ITU-T H.265.1), listed in `conformance.txt` with the MD5 of
+//! their decoded pictures.
 //!
 //! - `conformance_bitstreams` decodes the first picture of each stream and checks its in-stream
-//!   decoded picture hash (MD5/CRC/checksum) when present.
-//! - `conformance_sequences` decodes every picture of each stream in display order
-//!   (`decode_in_display_order` + `flush`) on 1 and 4 threads, checks every in-stream Suffix SEI
-//!   decoded picture hash, verifies determinism between 1 and 4 threads, and checks the full YUV
-//!   output MD5 against the reference `.md5` file shipped with the stream when available.
+//!   decoded picture hash (MD5/CRC/checksum) when present. The sequence decoder must give the same.
+//! - `conformance_sequences` decodes every picture of each stream, and every layer of the MV-HEVC
+//!   ones, in display order on 1 and 4 threads. It compares the pictures with the MD5 of the list,
+//!   and checks the hash of each picture that has one in a suffix SEI.
 //!
-//! Run `scripts/fetch-conformance.sh` first; skipped otherwise unless `HEIFER_REQUIRE_CONFORMANCE`
-//! is set (as in CI).
+//! Run `scripts/fetch-conformance.sh` first. Streams that are missing are skipped, unless
+//! `HEIFER_REQUIRE_CONFORMANCE` is set (as in CI): then each stream of the list must be there.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use heifer_hevc_dec::Error;
 use heifer_hevc_dec::decoder::{DecodeOptions, HashCheck, decode_picture_checked};
@@ -116,20 +118,17 @@ impl Md5Hasher {
     }
 }
 
-fn md5_hex(bytes: &[u8]) -> String {
-    let mut h = Md5Hasher::new();
-    h.update(bytes);
-    h.finish_hex()
-}
-
 fn feed_frame(hasher: &mut Md5Hasher, frame: &Frame, scratch: &mut Vec<u8>) {
     let num_planes = if frame.chroma_format == 0 { 1 } else { 3 };
+    // One size of sample for the whole file, even with 8 bits in luma only.
+    let wide = frame.bit_depth[..num_planes.min(2)]
+        .iter()
+        .any(|&bits| bits > 8);
     for c in 0..num_planes {
         let (w, h) = (frame.widths[c] as usize, frame.heights[c] as usize);
         let samples = &frame.planes[c][..w * h];
-        let bd = frame.bit_depth[usize::from(c > 0)];
         scratch.clear();
-        if bd > 8 {
+        if wide {
             scratch.reserve(samples.len() * 2);
             for &v in samples {
                 scratch.extend_from_slice(&v.to_le_bytes());
@@ -144,136 +143,83 @@ fn feed_frame(hasher: &mut Md5Hasher, frame: &Frame, scratch: &mut Vec<u8>) {
     }
 }
 
-fn conformance_streams() -> Option<Vec<(String, PathBuf)>> {
+/// A stream of `conformance.txt`.
+struct Stream {
+    name: &'static str,
+    path: PathBuf,
+    /// MD5 of the decoded pictures of each layer.
+    md5: Vec<&'static str>,
+}
+
+/// The `.bit` or `.bin` file somewhere in `dir`.
+fn find_stream(dir: &Path) -> Option<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    paths.sort();
+    paths.into_iter().find_map(|path| {
+        if path.is_dir() {
+            return find_stream(&path);
+        }
+        // Some archives hold the metadata files of macOS: `._name.bit`.
+        let hidden = path.file_name()?.to_str()?.starts_with('.');
+        let stream = matches!(path.extension()?.to_str()?, "bit" | "bin");
+        (stream && !hidden).then_some(path)
+    })
+}
+
+/// The streams of the list, or `None` to skip the test when there is none.
+fn conformance_streams() -> Option<Vec<Stream>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance");
-    let require = std::env::var_os("HEIFER_REQUIRE_CONFORMANCE").is_some();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => {
-            if require {
-                panic!(
-                    "HEIFER_REQUIRE_CONFORMANCE is set but {} was not found (run scripts/fetch-conformance.sh)",
-                    dir.display()
-                );
-            }
-            eprintln!(
-                "skipping: {} not found (run scripts/fetch-conformance.sh)",
-                dir.display()
-            );
-            return None;
-        }
-    };
     let mut streams = Vec::new();
-    for entry in entries.flatten().filter(|e| e.path().is_dir()) {
-        let mut stack = vec![entry.path()];
-        let mut found = None;
-        while let Some(p) = stack.pop() {
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                let path = f.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("bit" | "bin")
-                ) {
-                    found = Some(path);
-                }
-            }
+    let mut missing = Vec::new();
+    for line in include_str!("conformance.txt").lines() {
+        if line.starts_with('#') {
+            continue;
         }
-        if let Some(path) = found {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            streams.push((name, path));
+        let mut fields = line.split(' ');
+        let name = fields.next().unwrap().rsplit('/').next().unwrap();
+        let md5: Vec<&str> = fields.collect();
+        assert!(!md5.is_empty(), "{name}: no MD5 in the list");
+        match find_stream(&dir.join(name)) {
+            Some(path) => streams.push(Stream { name, path, md5 }),
+            None => missing.push(name),
         }
     }
-    streams.sort_by(|a, b| a.0.cmp(&b.0));
-    if require && streams.is_empty() {
-        panic!(
-            "HEIFER_REQUIRE_CONFORMANCE is set but no conformance bitstreams were found in {}",
-            dir.display()
+    if !missing.is_empty() {
+        let message = format!(
+            "{} of {} streams are not in {} (run scripts/fetch-conformance.sh): {}",
+            missing.len(),
+            missing.len() + streams.len(),
+            dir.display(),
+            missing.join(", ")
         );
+        assert!(
+            std::env::var_os("HEIFER_REQUIRE_CONFORMANCE").is_none(),
+            "{message}"
+        );
+        eprintln!("skipping: {message}");
     }
-    Some(streams)
+    (!streams.is_empty()).then_some(streams)
 }
 
-fn is_hex_md5(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn parse_md5_line(line: &str) -> Option<(String, &str)> {
-    // BSD format: MD5 (<file>) = <32hex>
-    if let Some(rest) = line.strip_prefix("MD5")
-        && let Some((fname_part, hash_part)) = rest.trim_start().split_once('=')
-        && let Some(fname) = fname_part
-            .trim()
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-    {
-        let h = hash_part.trim();
-        if is_hex_md5(h) {
-            return Some((h.to_ascii_lowercase(), fname.trim()));
+/// Runs `test` on every stream, a few at a time: some take seconds.
+fn for_each_stream<T: Send>(streams: &[Stream], test: impl Fn(&Stream) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(stream) = streams.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let result = test(stream);
+                    results.lock().unwrap().push(result);
+                }
+            });
         }
-    }
-    // GNU/bare format: <32hex> [ [*]<file>]
-    let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
-    let h = parts.next()?;
-    if !is_hex_md5(h) {
-        return None;
-    }
-    let fname = parts
-        .next()
-        .map(|s| s.trim().strip_prefix('*').unwrap_or(s.trim()))
-        .unwrap_or("");
-    Some((h.to_ascii_lowercase(), fname))
-}
-
-fn find_yuv_md5(dir: &Path, bit_md5: &str) -> Option<String> {
-    let mut md5_files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(p) = stack.pop() {
-        for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-            let path = f.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            // Skip macOS AppleDouble metadata files (e.g. ._PS_B_VIDYO_3_yuv.md5).
-            if name.starts_with("._") {
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) == Some("md5") {
-                md5_files.push(path);
-            }
-        }
-    }
-    md5_files.sort();
-    for path in md5_files {
-        let bytes = std::fs::read(&path).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((hex, fname)) = parse_md5_line(line) else {
-                continue;
-            };
-            if hex == bit_md5 {
-                continue;
-            }
-            let lower = fname.to_ascii_lowercase();
-            if [".bit", ".bin", ".zip", ".txt", ".265", ".hevc"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-            {
-                continue;
-            }
-            return Some(hex);
-        }
-    }
-    None
+    });
+    results.into_inner().unwrap()
 }
 
 #[test]
@@ -281,136 +227,133 @@ fn conformance_bitstreams() {
     let Some(streams) = conformance_streams() else {
         return;
     };
-    let (mut verified, mut unchecked, mut unsupported) = (0, 0, 0);
-    let mut failures = Vec::new();
-    for (name, path) in &streams {
-        let data = std::fs::read(path).unwrap();
-        let options = DecodeOptions::new()
-            .with_verify_hash(true)
-            .with_max_threads(4);
-        match decode_picture_checked(&data, options) {
-            Ok((_, HashCheck::Verified(_))) => verified += 1,
-            Ok((_, HashCheck::NotChecked)) => unchecked += 1,
-            Err(Error::Unimplemented(_)) => unsupported += 1,
-            Err(e) => failures.push(format!("{name}: {e}")),
+    let options = DecodeOptions::new()
+        .with_verify_hash(true)
+        .with_max_threads(4);
+    let results = for_each_stream(&streams, |stream| {
+        let data = std::fs::read(&stream.path).unwrap();
+        let (picture, check) =
+            decode_picture_checked(&data, options).map_err(|e| format!("{}: {e}", stream.name))?;
+        // The MD5 of the list are those of the sequence decoder: both must agree.
+        let first = SequenceDecoder::new(options)
+            .decode(access_units(&data)[0])
+            .map_err(|e| format!("{}: as a sequence: {e}", stream.name))?;
+        if picture.planes != first.planes {
+            return Err(format!("{}: not the picture of the sequence", stream.name));
         }
-    }
+        Ok(matches!(check, HashCheck::Verified(_)))
+    });
+    let failures: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    let verified = results.iter().filter(|r| **r == Ok(true)).count();
     eprintln!(
-        "conformance: {verified} verified by hash, {unchecked} without hash, {unsupported} unsupported"
-    );
-    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
-    assert_eq!(unsupported, 0, "unexpected unsupported bitstreams");
-    assert!(
-        verified > 0,
-        "expected at least one hash-verified bitstream"
+        "first pictures: {} decoded, {verified} of them verified by SEI hash",
+        results.len()
     );
 }
 
-/// Decodes every picture of each conformance bitstream in display order with `SequenceDecoder`,
-/// checking in-stream Suffix SEI hashes, 1T/4T determinism, and reference YUV `.md5` files.
+/// What [`decode`] found in a stream.
+struct Decoded {
+    /// MD5 of the pictures of each layer.
+    md5: Vec<String>,
+    /// Access units decoded, and those whose base layer has a hash, which matched.
+    pictures: usize,
+    verified: usize,
+}
+
+/// Decodes a stream in display order: its base layer, or `all_layers`.
+fn decode(data: &[u8], threads: usize, all_layers: bool) -> Result<Decoded, String> {
+    let options = DecodeOptions::new()
+        .with_verify_hash(true)
+        .with_max_threads(threads);
+    let mut decoder = SequenceDecoder::new(options);
+    let mut hashers: Vec<Md5Hasher> = Vec::new();
+    let mut scratch = Vec::new();
+    let mut feed = |layer: usize, frame: &Frame| {
+        while hashers.len() <= layer {
+            hashers.push(Md5Hasher::new());
+        }
+        feed_frame(&mut hashers[layer], frame, &mut scratch);
+    };
+    let (mut pictures, mut verified) = (0, 0);
+    for (i, unit) in access_units(data).into_iter().enumerate() {
+        let decoded = if all_layers {
+            decoder.decode_layers_in_display_order(unit).map(|units| {
+                for layer in units.iter().flatten() {
+                    feed(usize::from(layer.layer_id), &layer.frame);
+                }
+            })
+        } else {
+            decoder
+                .decode_in_display_order(unit)
+                .map(|frames| frames.iter().for_each(|frame| feed(0, frame)))
+        };
+        match decoded {
+            Ok(()) => {
+                pictures += 1;
+                verified += usize::from(decoder.last_hash_check() != HashCheck::NotChecked);
+            }
+            // RASL pictures of the first random access point are not output (§8.1.3).
+            Err(Error::Unimplemented(what)) if what.contains("RASL") => {}
+            Err(e) => return Err(format!("picture {i}: {e}")),
+        }
+    }
+    for layer in decoder.flush_layers().iter().flatten() {
+        feed(usize::from(layer.layer_id), &layer.frame);
+    }
+    for frame in decoder.flush() {
+        feed(0, &frame);
+    }
+    Ok(Decoded {
+        md5: hashers.into_iter().map(Md5Hasher::finish_hex).collect(),
+        pictures,
+        verified,
+    })
+}
+
 #[test]
+#[cfg_attr(debug_assertions, ignore = "takes too long without --release")]
 fn conformance_sequences() {
     let Some(streams) = conformance_streams() else {
         return;
     };
-    let (mut passed, mut md5_verified, mut unsupported) = (0usize, 0usize, 0usize);
-    let (mut pictures, mut sei_verified, mut sei_unchecked) = (0usize, 0usize, 0usize);
-    let mut failures = Vec::new();
-    let mut scratch = Vec::new();
-
-    for (name, path) in &streams {
-        let data = std::fs::read(path).unwrap();
-        let bit_md5 = md5_hex(&data);
-        let stream_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance")
-            .join(name);
-        let expected_yuv_md5 = find_yuv_md5(&stream_dir, &bit_md5);
-        let mut ok = true;
-        let mut hash_1t = None;
-        let mut md5_ok_all = expected_yuv_md5.is_some();
-
+    let results = for_each_stream(&streams, |stream| {
+        let data = std::fs::read(&stream.path).unwrap();
+        let mut counts = (0, 0);
         // The rows of CTBs of large pictures are decoded side by side on several threads.
         for threads in [1, 4] {
-            let mut decoder = SequenceDecoder::new(
-                DecodeOptions::new()
-                    .with_verify_hash(true)
-                    .with_max_threads(threads),
-            );
-            let mut hasher = Md5Hasher::new();
-            let mut output_frames = 0usize;
-            for (i, unit) in access_units(&data).into_iter().enumerate() {
-                match decoder.decode_in_display_order(unit) {
-                    Ok(frames) => {
-                        pictures += 1;
-                        match decoder.last_hash_check() {
-                            HashCheck::Verified(_) => sei_verified += 1,
-                            HashCheck::NotChecked => sei_unchecked += 1,
-                        }
-                        for frame in &frames {
-                            feed_frame(&mut hasher, frame, &mut scratch);
-                            output_frames += 1;
-                        }
-                    }
-                    // RASL pictures of the first random access point are not output (§8.1.3).
-                    Err(Error::Unimplemented(what)) if what.contains("RASL") => continue,
-                    Err(Error::Unimplemented(_)) => {
-                        unsupported += 1;
-                        ok = false;
-                        md5_ok_all = false;
-                        break;
-                    }
-                    Err(e) => {
-                        failures.push(format!("{name}: {threads} threads, picture {i}: {e}"));
-                        ok = false;
-                        md5_ok_all = false;
-                        break;
-                    }
+            for all_layers in [false, true] {
+                if all_layers && stream.md5.len() == 1 {
+                    continue;
                 }
-            }
-            if !ok {
-                break;
-            }
-            for frame in decoder.flush() {
-                feed_frame(&mut hasher, &frame, &mut scratch);
-                output_frames += 1;
-            }
-            if output_frames == 0 {
-                failures.push(format!("{name}: {threads} threads: no output frames"));
-                ok = false;
-                md5_ok_all = false;
-                break;
-            }
-            let actual_md5 = hasher.finish_hex();
-            if threads == 1 {
-                hash_1t = Some(actual_md5.clone());
-            } else if hash_1t.as_deref() != Some(actual_md5.as_str()) {
-                failures.push(format!(
-                    "{name}: 4 threads MD5 {actual_md5} != 1 thread MD5 {}",
-                    hash_1t.as_deref().unwrap_or("")
-                ));
-                ok = false;
-                md5_ok_all = false;
-            }
-            if let Some(expected) = &expected_yuv_md5
-                && actual_md5 != *expected
-            {
-                failures.push(format!(
-                    "{name}: {threads} threads: YUV MD5 mismatch ({output_frames} frames): got {actual_md5}, expected {expected}"
-                ));
-                ok = false;
-                md5_ok_all = false;
+                let context = format!(
+                    "{}, {threads} threads, all layers: {all_layers}",
+                    stream.name
+                );
+                let decoded =
+                    decode(&data, threads, all_layers).map_err(|e| format!("{context}: {e}"))?;
+                let expected = if all_layers {
+                    &stream.md5[..]
+                } else {
+                    &stream.md5[..1]
+                };
+                if decoded.md5 != expected {
+                    return Err(format!("{context}: {:?}, not {expected:?}", decoded.md5));
+                }
+                counts = (decoded.pictures, decoded.verified);
             }
         }
-        passed += usize::from(ok);
-        md5_verified += usize::from(ok && md5_ok_all);
-    }
+        Ok(counts)
+    });
+    let failures: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    let count = |of: fn(&(usize, usize)) -> usize| results.iter().flatten().map(of).sum::<usize>();
     eprintln!(
-        "sequences: {passed} streams ({md5_verified} verified by YUV MD5), {pictures} decoded pictures ({sei_verified} verified by SEI hash, {sei_unchecked} without SEI hash), {unsupported} unsupported"
-    );
-    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
-    assert_eq!(unsupported, 0, "unexpected unsupported sequences");
-    assert!(
-        md5_verified > 0,
-        "expected at least one YUV-MD5-verified stream"
+        "sequences: {} streams match their MD5 on 1 and on 4 threads, {} of them on every layer; \
+         {} access units, {} of them also verified by SEI hash",
+        streams.len(),
+        streams.iter().filter(|s| s.md5.len() > 1).count(),
+        count(|c| c.0),
+        count(|c| c.1),
     );
 }
