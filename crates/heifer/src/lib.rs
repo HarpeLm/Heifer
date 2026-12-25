@@ -68,8 +68,9 @@
 //!   8 or 16 bits, with alpha and metadata); implies `encoder` and `tiff`.
 //! - `png`: enables PNG and APNG decoding via `heifer_png`, in the same functions as WebP. An
 //!   animation is a sequence, and the still image is the one of viewers without support for them.
-//!   Colours follow the `cICP` chunk, else the ICC profile, else they are taken as sRGB: the
-//!   `gAMA` and `cHRM` chunks are not applied. The orientation is left to the caller too.
+//!   Colours follow the `cICP` chunk if its code points are known, else the ICC profile, else they
+//!   are taken as sRGB: the `gAMA` and `cHRM` chunks are not applied. The orientation is left to
+//!   the caller too.
 //! - `png-encoder`: enables lossless PNG encoding, chosen with `EncodeOptions::codec` (stills and
 //!   animations of 8 or 16 bits, with alpha and metadata); implies `encoder` and `png`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
