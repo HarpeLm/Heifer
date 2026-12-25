@@ -8,3 +8,4 @@ __pycache__/
 *.py[cod]
 repomix-*.xml
 .claude/settings.local.json
+tests/corpus/files/
