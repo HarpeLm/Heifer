@@ -2350,6 +2350,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let mut best_tx_depth = 0usize;
         let mut best_y_txbs: Vec<TxBlock> = Vec::new();
         let mut best_y_snap: Option<Snapshot<S>> = None;
+        // At the edges of the picture, it depends on the size of the transforms.
+        let mut best_max_luma = (0, 0);
 
         for (cand_idx, (y_mode, ad_y, fi_mode, palette)) in y_candidates.into_iter().enumerate() {
             let mut cur_tx = if lossless { 0 } else { max_rect };
@@ -2416,6 +2418,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_tx_size = cur_tx;
                     best_tx_depth = depth;
                     best_y_txbs = txbs;
+                    best_max_luma = (self.b.max_luma_w, self.b.max_luma_h);
                     if !single_luma {
                         if let Some(old) = best_y_snap.replace(self.snapshot_luma(r, c, bw4, bh4)) {
                             self.put_snap(old);
@@ -2450,6 +2453,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         self.b.palettes[0] = best_palette;
         self.b.tx_size = best_tx_size;
         self.b.tx_depth = best_tx_depth;
+        (self.b.max_luma_w, self.b.max_luma_h) = best_max_luma;
 
         // 3. Select chroma mode (including CfL) with luma reconstruction finalized.
         let mut all_txbs = best_y_txbs;
