@@ -453,6 +453,7 @@ pub fn encode_rgba8(
         8,
         has_alpha,
         None,
+        1,
         options,
         rgba_pixels(rgba, u16::from),
     )
@@ -466,7 +467,7 @@ pub fn encode_rgb8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, rgb.len(), 3)?;
-    encode_pixels(width, height, 8, false, None, options, |start, out| {
+    encode_pixels(width, height, 8, false, None, 1, options, |start, out| {
         for (out, p) in out.iter_mut().zip(rgb[start * 3..].chunks_exact(3)) {
             *out = [p[0], p[1], p[2], 255].map(u16::from);
         }
@@ -482,11 +483,20 @@ pub fn encode_bgra8(
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, bgra.len(), 4)?;
     let has_alpha = has_alpha8(bgra);
-    encode_pixels(width, height, 8, has_alpha, None, options, |start, out| {
-        for (out, p) in out.iter_mut().zip(bgra[start * 4..].chunks_exact(4)) {
-            *out = [p[2], p[1], p[0], p[3]].map(u16::from);
-        }
-    })
+    encode_pixels(
+        width,
+        height,
+        8,
+        has_alpha,
+        None,
+        1,
+        options,
+        |start, out| {
+            for (out, p) in out.iter_mut().zip(bgra[start * 4..].chunks_exact(4)) {
+                *out = [p[2], p[1], p[0], p[3]].map(u16::from);
+            }
+        },
+    )
 }
 
 /// Like [`encode_rgb8`], from blue, green and red samples in this order, as in OpenCV.
@@ -497,7 +507,7 @@ pub fn encode_bgr8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, bgr.len(), 3)?;
-    encode_pixels(width, height, 8, false, None, options, |start, out| {
+    encode_pixels(width, height, 8, false, None, 1, options, |start, out| {
         for (out, p) in out.iter_mut().zip(bgr[start * 3..].chunks_exact(3)) {
             *out = [p[2], p[1], p[0], 255].map(u16::from);
         }
@@ -513,7 +523,7 @@ pub fn encode_gray8(
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, Error> {
     check_input(width, height, gray.len(), 1)?;
-    encode_pixels(width, height, 8, false, None, options, |start, out| {
+    encode_pixels(width, height, 8, false, None, 1, options, |start, out| {
         for (out, &v) in out.iter_mut().zip(&gray[start..]) {
             *out = [v, v, v, 255].map(u16::from);
         }
@@ -555,6 +565,7 @@ pub fn encode_with_metadata(
 ) -> Result<Vec<u8>, Error> {
     check_image(image)?;
     let max = u32::from(image.max_value());
+    options.check_lossless(max, image.data.iter().copied())?;
     let bit_depth = options.target_bit_depth(image.bit_depth);
     let target = (1u32 << bit_depth) - 1;
     let scale = scaled(max, target);
@@ -564,8 +575,8 @@ pub fn encode_with_metadata(
         bit_depth,
         image.has_alpha,
         Some(metadata),
+        1,
         options,
-    options.check_lossless(max, image.data.iter().copied())?;
         rgba_pixels(&image.data, scale),
     )
 }
@@ -696,6 +707,8 @@ pub fn encode_sequence_with_metadata(
             has_alpha = true;
         }
     }
+    let samples = frames.iter().flat_map(|frame| frame.data.iter().copied());
+    options.check_lossless(src_max, samples)?;
     let pixel_at = |frame: &Image, i: usize| {
         let p = rgba_at(frame, i);
         let a = if frame.has_alpha {
@@ -707,8 +720,6 @@ pub fn encode_sequence_with_metadata(
     };
 
     #[cfg(feature = "webp-encoder")]
-    let samples = frames.iter().flat_map(|frame| frame.data.iter().copied());
-    options.check_lossless(src_max, samples)?;
     if options.codec == EncodeCodec::WebP {
         return webp::encode_sequence(frames, durations, metadata, options, pixel_at);
     }
@@ -736,6 +747,7 @@ pub fn encode_sequence_with_metadata(
         bit_depth,
         has_alpha,
         None,
+        1,
         options,
         one_by_one(|i| pixel_at(first, i)),
     )?;
@@ -1087,6 +1099,7 @@ pub fn encode_hdr_with_metadata(
     let payload = crate::hdr::tmap_payload(hdr.headroom)?;
 
     let max = u32::from(base.max_value());
+    options.check_lossless(max, base.data.iter().copied())?;
     let bit_depth = options.target_bit_depth(base.bit_depth);
     let target = (1u32 << bit_depth) - 1;
     let scale = scaled(max, target);
@@ -1098,8 +1111,8 @@ pub fn encode_hdr_with_metadata(
         bit_depth,
         base.has_alpha,
         Some(metadata),
+        1,
         options,
-    options.check_lossless(max, base.data.iter().copied())?;
         rgba_pixels(&base.data, scale),
     )?;
 
@@ -1107,6 +1120,7 @@ pub fn encode_hdr_with_metadata(
     let (width, height) = (base.width.div_ceil(2), base.height.div_ceil(2));
     let map = encode_monochrome(&mut writer, width, height, &map, options)?;
     let icc = metadata.icc_profile.as_deref();
+    let icc = icc.filter(|icc| is_image_profile(icc));
     let nclx = icc.is_none().then_some(&COLOR);
     let tmap = writer.add_tmap(image, map, base.width, base.height, nclx, &payload);
     if let Some(icc) = icc {
@@ -1150,7 +1164,6 @@ fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
                         ratio = ratio.max(r);
                     }
                     sum += ratio.max(1.0).log2().min(log2_headroom);
-    let icc = icc.filter(|icc| is_image_profile(icc));
                     count += 1;
                 }
             }
@@ -1264,7 +1277,8 @@ const COLOR_GBR: ColorInfo = ColorInfo::Nclx {
 };
 
 /// Encodes an image given by a function that fills RGBA pixels from an index on, of `bit_depth`
-/// (8, 10, 12 or 16) bits per sample, with its metadata.
+/// (8, 10, 12 or 16) bits per sample, with its metadata. HEIC and AVIF files show it as the EXIF
+/// `orientation` says (1 for upright pixels).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_pixels(
     width: u32,
@@ -1272,6 +1286,7 @@ pub(crate) fn encode_pixels(
     bit_depth: u8,
     has_alpha: bool,
     metadata: Option<&Metadata>,
+    orientation: u16,
     options: &EncodeOptions,
     pixels: impl Fn(usize, &mut [[u16; 4]]) + Sync,
 ) -> Result<Vec<u8>, Error> {
@@ -1306,6 +1321,7 @@ pub(crate) fn encode_pixels(
         bit_depth,
         has_alpha,
         metadata,
+        orientation,
         options,
         pixels,
     )?;
@@ -1321,6 +1337,7 @@ fn encode_into(
     bit_depth: u8,
     has_alpha: bool,
     metadata: Option<&Metadata>,
+    orientation: u16,
     options: &EncodeOptions,
     pixels: impl Fn(usize, &mut [[u16; 4]]) + Sync,
 ) -> Result<ItemId, Error> {
@@ -1333,6 +1350,7 @@ fn encode_into(
     // With an ICC profile the colour space is the profile's: it is attached to every image
     // item, and no `nclx` is written next to it (as in iPhone photos).
     let icc = metadata.and_then(|m| m.icc_profile.as_deref());
+    let icc = icc.filter(|icc| is_image_profile(icc));
     // A thumbnail, as in iPhone photos: viewers show it without decoding the whole image.
     let code_thumbnail = || {
         let (tw, th, pixels) = thumbnail(&source);
@@ -1380,7 +1398,6 @@ fn encode_into(
         let id = add_image(writer, coded, size, bit_depth, icc, options, format);
         writer.add_reference(*b"thmb", id, &[image]);
     }
-    let icc = icc.filter(|icc| is_image_profile(icc));
     if let Some(m) = metadata {
         if let Some(exif) = &m.exif {
             writer.add_exif(image, &crate::metadata::exif_upright(exif));
@@ -1398,6 +1415,7 @@ fn encode_into(
             writer.add_mastering_display_colour_volume(image, mdcv);
         }
     }
+    writer.add_orientation(image, orientation);
     Ok(image)
 }
 
