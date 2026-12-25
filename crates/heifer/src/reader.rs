@@ -1244,7 +1244,8 @@ impl Loaded {
 }
 
 /// The `ftyp` and `meta` or `mini` (and optionally `moov`) boxes of the file, read whole; every other
-/// top-level box is skipped.
+/// top-level box is skipped. What is no box after one that describes the file ends it, as when
+/// parsing a slice.
 fn top_level_boxes<R: Read + Seek>(
     reader: &mut R,
     end: u64,
@@ -1252,6 +1253,7 @@ fn top_level_boxes<R: Read + Seek>(
 ) -> Result<Vec<u8>, ReadError> {
     let mut head = Vec::new();
     let mut at = 0u64;
+    let mut described = false;
     for _ in 0..MAX_TOP_LEVEL_BOXES {
         if at >= end {
             break;
@@ -1269,6 +1271,9 @@ fn top_level_boxes<R: Read + Seek>(
             0 => end - at,
             1 => {
                 if available < 16 {
+                    if described {
+                        break;
+                    }
                     return Err(Error::Invalid("truncated box header").into());
                 }
                 reader.read_exact(&mut header[8..16])?;
@@ -1278,11 +1283,12 @@ fn top_level_boxes<R: Read + Seek>(
         };
         if size < 8 || at.checked_add(size).is_none_or(|stop| stop > end) {
             // The data of a truncated copy: each item says whether its own is there.
-            if size >= 8 && &kind == b"mdat" {
+            if described || (size >= 8 && &kind == b"mdat") {
                 break;
             }
             return Err(Error::Invalid("top-level box size out of range").into());
         }
+        described |= matches!(&kind, b"meta" | b"mini" | b"moov");
         let wanted = matches!(&kind, b"ftyp" | b"meta" | b"mini");
         if wanted || (include_moov && &kind == b"moov") {
             // A `mini` box holds the coded image too.
