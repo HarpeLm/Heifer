@@ -550,7 +550,7 @@ impl<'a, S: Sample> Reduced<'a, S> {
 
 /// A sample of `bits` bits, 8 to 16, extended to 16 bits with its own highest ones.
 #[inline(always)]
-fn scale<S: Sample>(sample: S, bits: u32) -> u16 {
+pub(crate) fn scale<S: Sample>(sample: S, bits: u32) -> u16 {
     let value = u32::from(sample.to_u16());
     (value << (16 - bits) | value >> (2 * bits - 16)) as u16
 }
