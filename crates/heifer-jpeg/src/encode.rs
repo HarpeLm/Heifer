@@ -1,7 +1,7 @@
-//! Baseline JPEG encoder for strips and tiles (compression 7): gray, or YCbCr with one chroma
-//! sample for 2x2 pixels. The tables are apart, in the `JPEGTables` tag.
+//! Baseline JPEG encoder: gray, or YCbCr with one chroma sample for 2x2 pixels. The tables are
+//! apart, as in the `JPEGTables` tag of TIFF.
 
-use crate::jpeg::{Square, ZIGZAG, transpose, transpose_bytes};
+use crate::decode::{Square, ZIGZAG, transpose, transpose_bytes};
 
 /// The tables of the JPEG standard for quality 50, row by row (T.81 annex K.1).
 #[rustfmt::skip]
@@ -94,7 +94,8 @@ impl Divisors {
     }
 }
 
-pub(crate) struct Encoder {
+/// Writes images without their tables, which are the same for all of them.
+pub struct Encoder {
     /// 1 for gray, or 3.
     channels: usize,
     quantization: [[u8; 64]; 2],
@@ -104,7 +105,7 @@ pub(crate) struct Encoder {
 
 /// Buffers of a thread.
 #[derive(Default)]
-pub(crate) struct Scratch {
+pub struct Scratch {
     /// A row of blocks of luma, and the chroma for it.
     luma: Vec<u8>,
     chroma: [Vec<u8>; 2],
@@ -125,8 +126,8 @@ struct Block {
 }
 
 impl Encoder {
-    /// `quality` is the scale of libjpeg, 1 to 100.
-    pub(crate) fn new(channels: usize, quality: u8) -> Self {
+    /// `channels` is 1 for gray, or 3 for RGB; `quality` is the scale of libjpeg, 1 to 100.
+    pub fn new(channels: usize, quality: u8) -> Self {
         let quality = i32::from(quality.clamp(1, 100));
         let scale = if quality < 50 {
             5000 / quality
@@ -156,8 +157,8 @@ impl Encoder {
         }
     }
 
-    /// The tables of every strip or tile, as the `JPEGTables` tag has them.
-    pub(crate) fn tables(&self) -> Vec<u8> {
+    /// The tables of every image, as a stream of their own: the content of a `JPEGTables` tag.
+    pub fn tables(&self) -> Vec<u8> {
         let kinds = if self.channels == 1 { 1 } else { 2 };
         let mut out = vec![0xFF, 0xD8];
         for (index, table) in (0..).zip(&self.quantization[..kinds]) {
@@ -174,14 +175,8 @@ impl Encoder {
         out
     }
 
-    /// Appends an image to `out`. Its width and height fit in 16 bits.
-    pub(crate) fn encode(
-        &self,
-        pixels: &[u8],
-        width: usize,
-        scratch: &mut Scratch,
-        out: &mut Vec<u8>,
-    ) {
+    /// Appends an image to `out`. Its width and height fit in 16 bits, and `pixels` has whole rows.
+    pub fn encode(&self, pixels: &[u8], width: usize, scratch: &mut Scratch, out: &mut Vec<u8>) {
         let height = pixels.len() / (width * self.channels);
         let colour = self.channels == 3;
         out.extend([0xFF, 0xD8, 0xFF, 0xC0, 0, 8 + 3 * self.channels as u8, 8]);
