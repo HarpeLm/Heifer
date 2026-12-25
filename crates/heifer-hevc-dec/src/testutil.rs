@@ -36,6 +36,9 @@ impl BitWriter {
             (-2 * v) as u32
         })
     }
+    pub(crate) fn is_aligned(&self) -> bool {
+        self.n % 8 == 0
+    }
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         self.bit(true);
         while self.n % 8 != 0 {
