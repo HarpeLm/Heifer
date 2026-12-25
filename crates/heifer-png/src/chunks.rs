@@ -29,10 +29,56 @@ impl Chunk<'_> {
     }
 }
 
+/// The chunks of the data of an image, checked but not joined yet.
+pub(crate) struct Parts<'a> {
+    /// The chunks from the first of them on.
+    chunks: Chunks<'a>,
+    name: [u8; 4],
+    /// The bytes of a chunk before its data.
+    skipped: usize,
+    /// The first data that are not empty.
+    first: &'a [u8],
+    /// The size of all the data.
+    size: usize,
+    /// Whether the file ends right after these chunks.
+    cut: bool,
+}
+
+impl<'a> Parts<'a> {
+    /// The memory that `join` takes.
+    pub(crate) fn memory(&self) -> u64 {
+        if self.first.len() == self.size {
+            0
+        } else {
+            self.size as u64
+        }
+    }
+
+    /// Joins the data.
+    pub(crate) fn join(self) -> Joined<'a> {
+        let data = if self.first.len() == self.size {
+            Cow::Borrowed(self.first)
+        } else {
+            let mut data = Vec::with_capacity(self.size);
+            for chunk in self.chunks.filter(|chunk| chunk.name == self.name) {
+                data.extend_from_slice(&chunk.data[self.skipped..]);
+                // The chunks after these ones were not checked.
+                if data.len() == self.size {
+                    break;
+                }
+            }
+            Cow::Owned(data)
+        };
+        Joined {
+            data,
+            cut: self.cut,
+        }
+    }
+}
+
 /// Image data that may come from several chunks.
 pub(crate) struct Joined<'a> {
     pub(crate) data: Cow<'a, [u8]>,
-    /// Whether the file ends right after these chunks.
     cut: bool,
 }
 
@@ -43,14 +89,6 @@ impl Joined<'_> {
             Error::UnexpectedEof
         } else {
             Error::Corrupt("image data")
-        }
-    }
-
-    /// The memory taken, besides that of the file.
-    pub(crate) fn memory(&self) -> u64 {
-        match &self.data {
-            Cow::Borrowed(_) => 0,
-            Cow::Owned(data) => data.len() as u64,
         }
     }
 }
@@ -77,30 +115,40 @@ impl<'a> Chunks<'a> {
         self.0.len()
     }
 
-    /// Joins what `part` gives of the next chunks, as long as they are named `name`.
-    pub(crate) fn join(
+    /// Finds the next chunks named `name`, whose data are what `part` gives. Those of the still
+    /// image must follow each other; other chunks may come between those of a frame.
+    pub(crate) fn parts(
         &mut self,
         name: &[u8; 4],
         mut part: impl FnMut(&'a [u8]) -> Result<&'a [u8], Error>,
-    ) -> Result<Joined<'a>, Error> {
-        let mut parts = Vec::new();
+    ) -> Result<Parts<'a>, Error> {
+        let mut parts = Parts {
+            chunks: self.clone(),
+            name: *name,
+            skipped: 0,
+            first: &[],
+            size: 0,
+            cut: false,
+        };
         let mut rest = self.clone();
         loop {
-            let chunk = rest.next();
-            let Some(chunk) = chunk.filter(|chunk| chunk.name == *name) else {
-                let data = match parts[..] {
-                    [] => Cow::Borrowed(&[][..]),
-                    [only] => Cow::Borrowed(only),
-                    _ => Cow::Owned(parts.concat()),
-                };
-                let cut = chunk.is_none();
-                return Ok(Joined { data, cut });
+            let Some(chunk) = rest.next() else {
+                parts.cut = true;
+                return Ok(parts);
             };
-            chunk.check()?;
-            let part = part(chunk.data)?;
-            if !part.is_empty() {
-                parts.push(part);
+            if chunk.name != *name {
+                if name == b"fdAT" && chunk.is_ancillary() && chunk.name != *b"fcTL" {
+                    continue;
+                }
+                return Ok(parts);
             }
+            chunk.check()?;
+            let data = part(chunk.data)?;
+            parts.skipped = chunk.data.len() - data.len();
+            if parts.size == 0 {
+                parts.first = data;
+            }
+            parts.size += data.len();
             *self = rest.clone();
         }
     }
@@ -154,14 +202,16 @@ pub(crate) mod tests {
             (b"IDAT", b"ef"),
         ]);
         let mut chunks = Chunks::new(&file).unwrap();
-        let joined = chunks.join(b"IDAT", Ok).unwrap();
+        let parts = chunks.parts(b"IDAT", Ok).unwrap();
+        assert_eq!(parts.memory(), 4);
+        let joined = parts.join();
         assert_eq!(*joined.data, *b"abcd");
-        assert_eq!(joined.memory(), 4);
         assert_eq!(joined.error(), Error::Corrupt("image data"));
         assert_eq!(chunks.next().unwrap().name, *b"tEXt");
-        let joined = chunks.join(b"IDAT", Ok).unwrap();
+        let parts = chunks.parts(b"IDAT", Ok).unwrap();
+        assert_eq!(parts.memory(), 0);
+        let joined = parts.join();
         assert_eq!(*joined.data, *b"ef");
-        assert_eq!(joined.memory(), 0);
         assert_eq!(joined.error(), Error::UnexpectedEof);
 
         // Without the end of the last checksum, then of the data.
@@ -181,7 +231,7 @@ pub(crate) mod tests {
         file[17] ^= 1;
         let mut chunks = Chunks::new(&file).unwrap();
         assert_eq!(
-            chunks.join(b"IDAT", Ok).err(),
+            chunks.parts(b"IDAT", Ok).err(),
             Some(Error::Checksum(*b"IDAT"))
         );
         assert!(Chunks::new(&file[1..]).is_err());
