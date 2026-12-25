@@ -467,7 +467,8 @@ pub struct MetadataPatch<'a> {
     pub strip_gps: bool,
     /// Lossless rotation (`irot`) update: `0` (0°), `1` (90° CCW), `2` (180°), `3` (270° CCW).
     pub rotation: TransformAction<u8>,
-    /// Lossless mirror (`imir`) update: `false` (top-to-bottom), `true` (left-to-right).
+    /// Lossless mirror (`imir`) update: `true` exchanges top and bottom, `false` left and
+    /// right.
     pub mirror: TransformAction<bool>,
     /// Lossless clean aperture (`clap`) crop update.
     pub clean_aperture: TransformAction<CleanAperture>,
