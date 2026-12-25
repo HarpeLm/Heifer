@@ -794,9 +794,10 @@ impl<R: Read + Seek> Iterator for TrackReader<R> {
             let pixels = u64::from(image.width) * u64::from(image.height);
             if self.pending_pixels + pixels > self.max_pixels {
                 self.shown = self.order.len();
-                return Some(Err(
-                    Error::Invalid("reorder buffer exceeds size limit").into()
-                ));
+                return Some(Err(Error::LimitExceeded(
+                    "reorder buffer exceeds size limit",
+                )
+                .into()));
             }
             self.pending_pixels += pixels;
             self.pending.push((sample, image));
@@ -819,7 +820,7 @@ fn open_track_reader<R: Read + Seek>(
     let track = main_track(&head)?.ok_or_else(no_sequence)?;
     let max_pixels = options.max_pixels_for::<u16>();
     if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit").into());
+        return Err(Error::LimitExceeded("image exceeds size limit").into());
     }
     let threads = options.threads();
     let config = TrackConfig::from_track(&track, "sequence")?;
@@ -1332,12 +1333,7 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
             add_metadata_items(file, primary, &mut wanted);
         }
         Need::Region(region) => {
-            if let Ok(Some(plan)) = grid_region_plan(file, primary, region) {
-                wanted.insert(primary);
-                wanted.extend(plan.tile_ids);
-            } else {
-                add_image_items(file, &links, primary, true, &mut wanted);
-            }
+            add_region_items(file, &links, primary, region, &mut wanted);
             add_metadata_items(file, primary, &mut wanted);
         }
         Need::Hdr => {
@@ -1349,23 +1345,13 @@ fn wanted_items(file: &HeifFile<'_>, need: Need) -> Vec<ItemId> {
             add_metadata_items(file, primary, &mut wanted);
         }
         Need::HdrRegion(region) => {
-            if let Ok(Some(plan)) = grid_region_plan(file, primary, region) {
-                wanted.insert(primary);
-                wanted.extend(plan.tile_ids);
-            } else {
-                add_image_items(file, &links, primary, true, &mut wanted);
-            }
+            add_region_items(file, &links, primary, region, &mut wanted);
             add_gain_map_items(file, &links, &mut wanted);
             let tmap_ids = tmap_item_ids(file);
             if tmap_ids.len() == 2 {
                 let (base_id, map_id) = (tmap_ids[0], tmap_ids[1]);
                 if base_id != primary {
-                    if let Ok(Some(plan)) = grid_region_plan(file, base_id, region) {
-                        wanted.insert(base_id);
-                        wanted.extend(plan.tile_ids);
-                    } else {
-                        add_image_items(file, &links, base_id, true, &mut wanted);
-                    }
+                    add_region_items(file, &links, base_id, region, &mut wanted);
                 }
                 add_image_items(file, &links, map_id, true, &mut wanted);
             }
@@ -1408,6 +1394,34 @@ fn linked<'a>(
         .flat_map(|r| r.to.iter().copied())
 }
 
+/// What a region of an image needs: only some tiles of a grid and of its alpha plane.
+fn add_region_items(
+    file: &HeifFile<'_>,
+    links: &Links<'_>,
+    mut image: ItemId,
+    region: Region,
+    wanted: &mut HashSet<ItemId>,
+) {
+    let (mut grids, mut inputs) = (Vec::new(), Vec::new());
+    for _ in 0..=MAX_DEPTH {
+        let Ok(Some(plan)) = grid_region_plan(file, image, region) else {
+            inputs.push(image);
+            break;
+        };
+        grids.push(image);
+        inputs.extend(plan.tile_ids);
+        match plan.alpha {
+            Some(alpha) => image = alpha,
+            None => break,
+        }
+    }
+    // Apart from the grids, whose auxiliary planes would come whole.
+    let mut items = HashSet::new();
+    add_items(file, links, inputs, true, &mut items);
+    wanted.extend(items);
+    wanted.extend(grids);
+}
+
 /// An image and, transitively, its inputs (`dimg`, `pred`) and with `planes` its auxiliary ones.
 fn add_image_items(
     file: &HeifFile<'_>,
@@ -1416,7 +1430,17 @@ fn add_image_items(
     planes: bool,
     wanted: &mut HashSet<ItemId>,
 ) {
-    let mut pending = vec![root];
+    add_items(file, links, vec![root], planes, wanted);
+}
+
+/// [`add_image_items`] of several images.
+fn add_items(
+    file: &HeifFile<'_>,
+    links: &Links<'_>,
+    mut pending: Vec<ItemId>,
+    planes: bool,
+    wanted: &mut HashSet<ItemId>,
+) {
     // Planes refer to their image, so each pass reads all references. Deeper ones do not decode.
     for _ in 0..=MAX_DEPTH + 1 {
         while let Some(id) = pending.pop() {
