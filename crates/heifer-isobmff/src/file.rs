@@ -707,9 +707,11 @@ pub fn hevc_annex_b(config: &HevcConfig, data: &[u8]) -> Result<Vec<u8>, Error> 
 }
 
 /// Whether an ICC profile can describe the pixels of an image: it is not empty, nor for another
-/// colour space than RGB or gray, such as the CMYK of a file made for printing.
+/// colour space than RGB or gray, such as the CMYK of a file made for printing. Data that are not
+/// an ICC profile count as one, so that who applies them gets an error.
 pub fn is_image_profile(icc: &[u8]) -> bool {
-    !icc.is_empty() && matches!(icc.get(16..20), None | Some(b"RGB " | b"GRAY"))
+    let is_icc = icc.get(36..40) == Some(b"acsp");
+    !icc.is_empty() && (!is_icc || matches!(&icc[16..20], b"RGB " | b"GRAY"))
 }
 
 /// The TIFF data (starting with `II*\0` or `MM\0*`) in the data of an `Exif` item, or `None` if it
