@@ -349,7 +349,8 @@ per sample at most: lossless coding of an image that needs more is an error, unl
 
 The pixels of a decoded image are already upright, so `encode_with_metadata` rewrites the
 EXIF orientation tag to `1`; no viewer will rotate the result twice. `HeifEncoder`, for the `image`
-crate, takes pixels as stored: its HEIC and AVIF files are shown as the EXIF orientation says.
+crate, takes pixels as stored: its HEIC and AVIF files are shown as the EXIF orientation says. If
+you already turned the pixels, reset the tag first with `Orientation::remove_from_exif_chunk`.
 
 ## The `image` crate hooks
 
