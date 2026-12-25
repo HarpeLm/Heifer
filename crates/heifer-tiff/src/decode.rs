@@ -6,12 +6,12 @@
 use std::borrow::Cow;
 
 use heifer_core::{Image, Sample};
+use heifer_jpeg::abbreviated as jpeg;
 
 use crate::Options;
 use crate::compression::{Context, decompress};
 use crate::error::Error;
 use crate::ifd::{Endian, Ifd, Tiff};
-use crate::jpeg;
 use crate::old_jpeg::{self, Source};
 use crate::parallel;
 use crate::samples::{Raw, SampleData, Samples};
@@ -233,7 +233,7 @@ fn parse_layout(tiff: &Tiff<'_>, ifd: &Ifd) -> Result<Layout, Error> {
         && tags.u32(tag::T4_OPTIONS, "T4Options")?.unwrap_or(0) & 1 != 0;
     let jpeg_tables = match ifd.entry(tag::JPEG_TABLES) {
         Some(entry) if compression == Compression::Jpeg => {
-            jpeg::Tables::parse(&entry.bytes(tiff.source)?)?
+            jpeg::Tables::parse(&entry.bytes(tiff.source)?).map_err(Error::from_jpeg)?
         }
         _ => jpeg::Tables::default(),
     };
