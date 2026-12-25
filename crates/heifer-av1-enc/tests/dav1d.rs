@@ -47,10 +47,10 @@ fn drawing(w: usize, h: usize, seed: u32) -> Vec<u16> {
         .collect()
 }
 
-/// A drawing where the same 40 rows come back, each time 3 samples further to the right.
+/// A drawing where the same 41 rows come back (so 4:2:0 chroma is copied from between two rows), each time 3 samples further to the right.
 fn repeated(w: usize, h: usize, seed: u32) -> Vec<u16> {
-    let rows = drawing(w, 40, seed);
-    let from = |x: usize, y: usize| y % 40 * w + (x + w - y / 40 * 3 % w) % w;
+    let rows = drawing(w, 41, seed);
+    let from = |x: usize, y: usize| y % 41 * w + (x + w - y / 41 * 3 % w) % w;
     (0..w * h).map(|i| rows[from(i % w, i / w)]).collect()
 }
 
@@ -262,10 +262,11 @@ fn dav1d_decodes_inter_sequence() {
     let dir = std::env::temp_dir().join(format!("heifer-av1-enc-inter-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    for &(w, h, bit_depth, speed, threads) in &[
-        (128usize, 96usize, 8u8, SpeedPreset::Medium, 1usize),
-        (128usize, 96usize, 10u8, SpeedPreset::Slow, 1usize),
-        (544usize, 300usize, 8u8, SpeedPreset::Fast, 2usize),
+    for &(w, h, bit_depth, speed, threads, copies) in &[
+        (128usize, 96usize, 8u8, SpeedPreset::Medium, 1usize, false),
+        (128usize, 96usize, 10u8, SpeedPreset::Slow, 1usize, false),
+        (544usize, 300usize, 8u8, SpeedPreset::Fast, 2usize, false),
+        (128usize, 200usize, 8u8, SpeedPreset::Medium, 1usize, true),
     ] {
         let cfg = EncoderConfig::default()
             .with_base_q_idx(55)
@@ -277,6 +278,7 @@ fn dav1d_decodes_inter_sequence() {
         let mut obus = Vec::new();
         let mut seq_hdr = Vec::new();
         let mut samples_raw = Vec::new();
+        let background = copies.then(|| repeated(w, h, 1));
 
         for t in 0..6usize {
             let mut y = vec![0u16; w * h];
@@ -288,6 +290,8 @@ fn dav1d_decodes_inter_sequence() {
                     let square = col.abs_diff(24 + t * 5) < 12 && row.abs_diff(20 + t * 3) < 12;
                     let base = if square {
                         215u16
+                    } else if let Some(background) = &background {
+                        background[row * w + col]
                     } else {
                         (35 + ((col + t * 2) * 3 + (row + t) * 2) % 150) as u16
                     };
