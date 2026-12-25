@@ -4310,8 +4310,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
     }
 
-    /// Trellis rate-distortion optimized quantization (RDOQ) over `scan_order[..eob]`.
-    #[allow(clippy::too_many_arguments)]
+    /// Trellis rate-distortion optimized quantization (RDOQ) of the first `eob` coefficients.
     fn rdoq_trellis(
         &mut self,
         (plane, start_x, start_y, tx): (usize, usize, usize, usize),
@@ -5148,7 +5147,7 @@ pub(crate) fn emit_tile(
 }
 
 impl<'a> TileEmitter<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Those of `emit_tile()`.
     fn new(
         rows: (usize, usize),
         cols: (usize, usize),
