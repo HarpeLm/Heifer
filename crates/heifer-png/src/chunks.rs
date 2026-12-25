@@ -32,7 +32,7 @@ impl Chunk<'_> {
 /// Image data that may come from several chunks.
 pub(crate) struct Joined<'a> {
     pub(crate) data: Cow<'a, [u8]>,
-    /// Whether the file ends in these chunks or right after them.
+    /// Whether the file ends right after these chunks.
     cut: bool,
 }
 
@@ -81,10 +81,7 @@ impl<'a> Chunks<'a> {
                 let cut = chunk.is_none();
                 return Ok(Joined { data, cut });
             };
-            // What is there of a chunk cut short may be enough.
-            if chunk.sum.is_some() {
-                chunk.check()?;
-            }
+            chunk.check()?;
             let part = part(chunk.data)?;
             if data.is_empty() {
                 data = Cow::Borrowed(part);
