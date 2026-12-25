@@ -18,6 +18,10 @@ pub(crate) fn is_tiff(bytes: &[u8]) -> bool {
     )
 }
 
+pub(crate) fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
 /// Why a file that is not HEIF is refused, by the functions that do not read its format.
 pub(crate) fn refused(bytes: &[u8]) -> Option<&'static str> {
     if is_webp(bytes) {
@@ -31,6 +35,12 @@ pub(crate) fn refused(bytes: &[u8]) -> Option<&'static str> {
             "this function reads HEIF items, which TIFF files do not have"
         } else {
             "TIFF decoding requires the `tiff` feature"
+        })
+    } else if is_png(bytes) {
+        Some(if cfg!(feature = "png") {
+            "this function reads HEIF items, which PNG files do not have"
+        } else {
+            "PNG decoding requires the `png` feature"
         })
     } else {
         None
@@ -57,4 +67,29 @@ pub(crate) fn peek<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     reader.seek(SeekFrom::Start(0))?;
     reader.by_ref().take(12).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The whole file if `is_format` recognises its first bytes.
+#[cfg(any(feature = "tiff", feature = "png"))]
+pub(crate) fn read_whole<R: Read + Seek>(
+    reader: &mut R,
+    is_format: fn(&[u8]) -> bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if !is_format(&peek(reader)?) {
+        return Ok(None);
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Whether the colour space of a profile is the one of RGB pixels, or of gray ones.
+#[cfg(any(feature = "tiff", feature = "png"))]
+pub(crate) fn is_for_pixels(icc: &[u8], gray: bool) -> bool {
+    match icc.get(16..20) {
+        Some(b"RGB ") => true,
+        Some(b"GRAY") => gray,
+        _ => false,
+    }
 }
