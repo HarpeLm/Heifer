@@ -55,7 +55,6 @@ mod write_blocks;
 mod write_huffman;
 mod write_md5;
 mod write_metadata;
-mod write_parallel;
 mod write_scans;
 
 pub use error::Error;
