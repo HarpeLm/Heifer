@@ -332,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn few_blocks_are_read_after_the_data() {
+        // A stored block of one byte, empty blocks, an empty last one and a wrong checksum.
+        let end = |empty: usize| {
+            let start = [0x78, 1, 0, 1, 0, 254, 255, 7];
+            let blocks = [0, 0, 0, 255, 255].repeat(empty);
+            let stream = [&start[..], &blocks, &[1, 0, 0, 255, 255, 0, 0, 0, 0]].concat();
+            let mut out = [0];
+            let result = decode(&stream, &mut out);
+            assert_eq!(out, [7]);
+            result
+        };
+        assert_eq!(end(0), Err(Error::Corrupt));
+        assert_eq!(end(40), Err(Error::Corrupt));
+        assert_eq!(end(1000), Ok(()));
+    }
+
+    #[test]
     fn unknown_lengths_have_a_limit() {
         for length in [0, 1, 1023, 1024, 1025, 70_000] {
             let input = vec![3; length];

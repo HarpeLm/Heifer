@@ -186,8 +186,8 @@ impl<'a> Png<'a> {
         options: &Options,
     ) -> Result<(), Error> {
         let pixels = u64::from(self.width) * u64::from(self.height);
-        // An interlaced image needs a row of samples too, and every image two in file form.
-        let samples = pixels + u64::from(self.width) * u64::from(self.interlaced);
+        // Every image may need a row of samples too, and two in file form.
+        let samples = pixels + u64::from(self.width);
         let memory = samples
             .saturating_mul((channels * size_of::<S>()) as u64)
             .saturating_add(self.buffer_bytes(self.width, self.height))
@@ -269,6 +269,8 @@ impl<'a> Png<'a> {
         if size > joined.data.len() as u64 * 1032 {
             return Err(joined.error());
         }
+        // The rows in the file may take more memory than the samples: 32 bits may not be enough.
+        let mut left = usize::try_from(size).map_err(|_| Error::Limits)?;
         // Unlike TIFF, PNG has no Deflate data without this header.
         let header = joined.data.first_chunk::<2>().ok_or(joined.error())?;
         if header[0] & 15 != 8
@@ -291,9 +293,8 @@ impl<'a> Png<'a> {
         let rows = Rows::new(&self.format, channels, &mut out, stride, passes);
 
         let buffer = self.buffer_bytes(width, height) as usize;
-        let piece = self.piece_bytes(width) as usize;
+        let piece = self.piece_bytes(width).min(size) as usize;
         let mut stream = Inflate::new(&joined.data);
-        let mut left = size as usize;
         // Decompresses the next piece after what is before `at`, and gives its end.
         let next = |buffer: &mut [u8], at: usize| {
             let end = at + piece.min(left);
@@ -316,8 +317,9 @@ impl<'a> Png<'a> {
 
     /// Decodes the still image.
     fn image<S: Sample>(mut self, channels: usize, options: &Options) -> Result<Vec<S>, Error> {
-        let joined = self.image.join(b"IDAT", Ok)?;
-        self.check_limits::<S>(channels, joined.memory(), options)?;
+        let parts = self.image.parts(b"IDAT", Ok)?;
+        let memory = parts.memory();
+        self.check_limits::<S>(channels, memory, options)?;
         // Smaller images take less time than the threads need to pass them on.
         let size = self.filtered_bytes(self.width, self.height);
         let shared = !self.interlaced
@@ -325,10 +327,10 @@ impl<'a> Png<'a> {
             && threads(options.max_threads, 2, usize::MAX) == 2
             && {
                 let more = (BUFFERS as u64 - 1) * self.buffer_bytes(self.width, self.height);
-                self.check_limits::<S>(channels, joined.memory() + more, options)
+                self.check_limits::<S>(channels, memory + more, options)
                     .is_ok()
             };
-        self.pixels_shared(self.width, self.height, &joined, channels, shared)
+        self.pixels_shared(self.width, self.height, &parts.join(), channels, shared)
     }
 }
 
@@ -756,8 +758,8 @@ pub(crate) mod tests {
             assert_eq!(crate::read_info(&file), Err(Error::Corrupt("colour type")));
         }
         let small = image(&header(2, 2, 8, 0, 0), &[], &[0; 6]);
-        // The image, the filtered data and two rows.
-        for (max_alloc, enough) in [(32 + 6 + 4, true), (32 + 6 + 3, false)] {
+        // The image and a row more, the filtered data and two rows.
+        for (max_alloc, enough) in [(48 + 6 + 4, true), (48 + 6 + 3, false)] {
             options.max_alloc = max_alloc;
             assert_eq!(decode(&small, options).is_ok(), enough);
         }
