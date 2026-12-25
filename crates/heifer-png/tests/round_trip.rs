@@ -279,9 +279,16 @@ fn small_samples() -> Samples {
     samples("gradient", 9, 7, 3, false)
 }
 
+/// A profile of which only the colour space can be read.
+fn icc(space: &[u8; 4]) -> Vec<u8> {
+    let mut profile = Random(4).bytes(3000);
+    profile[16..20].copy_from_slice(space);
+    profile
+}
+
 fn every_metadata() -> [Metadata; 5] {
     let mut profile = metadata();
-    profile.icc = Some(Random(4).bytes(3000));
+    profile.icc = Some(icc(b"RGB "));
     let mut srgb = metadata();
     srgb.srgb = Some(1);
     let mut shape = Metadata::default();
@@ -305,6 +312,39 @@ fn metadata_of_images() {
             assert_eq!(wide(&decode(&file).unwrap()), rgba(&samples));
         }
     }
+}
+
+/// A profile of RGB colours has no place in a gray file, nor one of gray levels in an RGB file.
+#[test]
+fn profiles_and_color_types() {
+    let gray = samples("gradient", 9, 7, 1, false);
+    let color = samples("gradient", 9, 7, 3, false);
+    // The levels of gray, on three channels.
+    let SampleData::U8(levels) = &gray.data else {
+        unreachable!()
+    };
+    let data = levels.iter().flat_map(|&level| [level; 3]).collect();
+    let gray_rgb = Samples::new(9, 7, 3, SampleData::U8(data));
+
+    let mut options = EncodeOptions::default();
+    options.metadata.icc = Some(icc(b"RGB "));
+    let file = encode_samples(&gray_rgb, &options).unwrap();
+    assert_eq!(rgba(&decode_samples(&file).unwrap()), rgba(&gray));
+    let color_type = read_info(&file).unwrap().color_type;
+    assert!(matches!(color_type, ColorType::Rgb | ColorType::Palette));
+    assert_eq!(read_metadata(&file).unwrap(), options.metadata);
+    assert!(invalid(encode_samples(&gray, &options)));
+
+    options.metadata.icc = Some(icc(b"GRAY"));
+    for samples in [&gray, &gray_rgb] {
+        let file = encode_samples(samples, &options).unwrap();
+        assert_eq!(read_info(&file).unwrap().color_type, ColorType::Gray);
+        assert_eq!(read_metadata(&file).unwrap(), options.metadata);
+    }
+    assert!(invalid(encode_samples(&color, &options)));
+
+    options.metadata.icc = Some(icc(b"CMYK"));
+    assert!(invalid(encode_samples(&color, &options)));
 }
 
 #[test]
