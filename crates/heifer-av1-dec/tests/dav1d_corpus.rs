@@ -118,5 +118,5 @@ fn pixels_match_dav1d() {
     for u in &unsupported {
         eprintln!("  {u}");
     }
-    assert!(matched > 0);
+    assert!(matched > 0 && unsupported.is_empty());
 }
