@@ -903,7 +903,7 @@ impl<'a> TrackFrames<'a> {
         let bytes = bytes.into();
         let max_pixels = options.max_pixels_for::<u16>();
         if max_pixels == 0 {
-            return Err(Error::Invalid("image exceeds size limit"));
+            return Err(Error::LimitExceeded("image exceeds size limit"));
         }
         let threads = options.threads();
         let config = TrackConfig::from_track(&track, "sequence")?;
