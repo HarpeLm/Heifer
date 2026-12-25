@@ -7,8 +7,10 @@ use crate::error::Error;
 /// The most threads that are useful for an image of `pixels` pixels. The limits on memory count
 /// the buffers of so many, whatever the number of cores.
 pub(crate) fn most_threads(pixels: usize) -> usize {
-    // Below 64K pixels, a thread costs more than its share of the work.
-    (1 + pixels / 65536).min(16)
+    // Below 64K pixels, a thread costs more than its share of the work. Fuzzing only has small
+    // images, and must use several threads too.
+    let part = if cfg!(fuzzing) { 1 << 8 } else { 1 << 16 };
+    (1 + pixels / part).min(16)
 }
 
 /// The number of threads to use for an image of `pixels` pixels, at most `most` (0: every core).
