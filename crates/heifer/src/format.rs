@@ -70,7 +70,7 @@ pub(crate) fn peek<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
 }
 
 /// The whole file if `is_format` recognises its first bytes.
-#[cfg(any(feature = "tiff", feature = "png"))]
+#[cfg(feature = "png")]
 pub(crate) fn read_whole<R: Read + Seek>(
     reader: &mut R,
     is_format: fn(&[u8]) -> bool,
@@ -78,10 +78,16 @@ pub(crate) fn read_whole<R: Read + Seek>(
     if !is_format(&peek(reader)?) {
         return Ok(None);
     }
+    read_all(reader).map(Some)
+}
+
+/// The whole file.
+#[cfg(any(feature = "tiff", feature = "png"))]
+pub(crate) fn read_all<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     reader.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Whether the colour space of a profile is the one of RGB pixels, or of gray ones.
