@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::encode::{PART_BYTES, SIGNATURE, check, image_source, write_header, write_pixels};
 use crate::filter::filter;
 use crate::parallel::{for_each, threads};
-use crate::reduce::{Format, Reduced, Source, smallest_format};
+use crate::reduce::{Format, Reduced, Source, scale, smallest_format};
 use crate::write_metadata::{MAX_INTEGER, allowed_colours, chunk};
 use crate::{ColorType, EncodeOptions, Error, Frame, Sample, Speed};
 
@@ -81,12 +81,7 @@ pub fn encode_animation<S: Sample>(
         .map(|frame| image_source(&frame.image))
         .collect::<Result<_, _>>()?;
     sources.iter().try_for_each(check)?;
-    let Source {
-        width,
-        height,
-        bits,
-        ..
-    } = sources[0];
+    let Source { width, height, .. } = sources[0];
 
     let search = options.speed != Speed::Fastest;
     let allowed = allowed_colours(&options.metadata)?;
@@ -96,27 +91,24 @@ pub fn encode_animation<S: Sample>(
         opaque: S::from_u16(first.image.max_value()),
     };
     let mut steps = animation.steps();
-    let clear = transparent(&format, bits);
     let pixels: usize = steps.iter().map(|step| step.area.pixels()).sum();
     let count = threads(options.max_threads, steps.len(), pixels);
-    if let Some(clear) = clear {
-        for_each(
-            count,
-            steps.iter_mut().enumerate().skip(1),
-            || (),
-            |(), (index, step)| {
-                step.over = animation.blends(index, step, clear);
-                Ok(())
-            },
-        )?;
+    for_each(
+        count,
+        steps.iter_mut().enumerate().skip(1),
+        || (),
+        |(), (index, step)| {
+            step.over = animation.blends(index, step);
+            Ok(())
+        },
+    )?;
+    let mut clear = None;
+    if steps.iter().any(|step| step.over) {
+        clear = animation.transparent(&steps, &mut format);
+        for step in &mut steps {
+            step.over &= clear.is_some();
+        }
     }
-    if format.color == ColorType::Palette
-        && format.palette[0][3] != 0
-        && steps.iter().any(|step| step.over)
-    {
-        format.palette.insert(0, [0; 4]);
-    }
-
     number(&mut steps, &format)?;
 
     // The frames share the threads, then the parts of each one share what is left.
@@ -196,28 +188,6 @@ fn number(steps: &mut [Step], format: &Format) -> Result<(), Error> {
             .ok_or(Error::InvalidInput("too many frames"))?;
     }
     Ok(())
-}
-
-/// A pixel that leaves the canvas as it is, if the format has one or has room for one.
-fn transparent<S: Sample>(format: &Format, bits: u32) -> Option<[S; 4]> {
-    let colour = match format.color {
-        ColorType::Rgba | ColorType::GrayAlpha => [0; 3],
-        ColorType::Palette => match format.palette[0] {
-            [r, g, b, 0] => [r, g, b].map(|value| (u16::from(value) * 257) >> (16 - bits)),
-            _ if format.palette.len() < 1 << format.depth => [0; 3],
-            _ => return None,
-        },
-        ColorType::Gray | ColorType::Rgb => format.key?.map(|value| {
-            let depth = format.depth as u32;
-            if depth < bits {
-                value << (bits - depth)
-            } else {
-                value >> (depth - bits)
-            }
-        }),
-    };
-    let [r, g, b] = colour.map(S::from_u16);
-    Some([r, g, b, S::default()])
 }
 
 struct Animation<'a, S> {
@@ -340,8 +310,80 @@ impl<S: Sample> Animation<'_, S> {
         steps
     }
 
+    /// A pixel that leaves the canvas as it is, for which the format may need one more colour.
+    fn transparent(&self, steps: &[Step], format: &mut Format) -> Option<[S; 4]> {
+        let bits = self.frames[0].bits;
+        let palette = format.color == ColorType::Palette;
+        if palette && format.palette[0][3] != 0 {
+            if format.palette.len() == 1 << format.depth {
+                return None;
+            }
+            format.palette.insert(0, [0; 4]);
+        }
+        let colour = match (palette, format.key) {
+            (true, _) => {
+                let [r, g, b, _] = format.palette[0];
+                [r, g, b].map(|value| u16::from(value) * 257)
+            }
+            // The highest bits are those of the sample.
+            (_, Some(key)) => key.map(|value| value << (16 - format.depth)),
+            _ if matches!(format.color, ColorType::GrayAlpha | ColorType::Rgba) => [0; 3],
+            _ => {
+                let colour = self.unused(steps, format)?;
+                format.key = Some(colour.map(|value| value >> (16 - format.depth)));
+                colour
+            }
+        };
+        let [r, g, b] = colour.map(|value| S::from_u16(value >> (16 - bits)));
+        Some([r, g, b, S::default()])
+    }
+
+    /// A colour of 16 bits per sample that no written pixel has, for a format without alpha.
+    fn unused(&self, steps: &[Step], format: &Format) -> Option<[u16; 3]> {
+        let bits = self.frames[0].bits;
+        let gray = format.color == ColorType::Gray;
+        // A bit for each gray, or for the highest 8 bits of each sample.
+        let mut used = vec![0u64; if gray { 1 << 10 } else { 1 << 18 }];
+        for (source, step) in self.frames.iter().zip(steps) {
+            let Area {
+                x,
+                y,
+                width,
+                height,
+            } = step.area;
+            for y in y..y + height {
+                for pixel in &source.row(y).as_chunks::<4>().0[x..][..width] {
+                    let [r, g, b] = [0, 1, 2].map(|at| usize::from(scale(pixel[at], bits)));
+                    let index = if gray {
+                        r
+                    } else {
+                        r >> 8 << 16 | g >> 8 << 8 | b >> 8
+                    };
+                    used[index / 64] |= 1 << (index % 64);
+                }
+            }
+        }
+        // The colour must be one that the samples and the format can both hold.
+        let held = |value: u16| scale(S::from_u16(value >> (16 - bits)), bits) == value;
+        if gray {
+            let step = 65535 / ((1 << format.depth) - 1);
+            let free = |value: &u16| used[usize::from(*value) / 64] >> (value % 64) & 1 == 0;
+            let mut values = (0..=u16::MAX).step_by(step);
+            return values
+                .find(|value| free(value) && held(*value))
+                .map(|value| [value; 3]);
+        }
+        let word = used.iter().position(|&word| word != u64::MAX)?;
+        let index = 64 * word as u32 + used[word].trailing_ones();
+        let [_, r, g, b] = index.to_be_bytes();
+        Some([r, g, b].map(|high| {
+            let value = u16::from(high) << 8;
+            scale(S::from_u16(value >> (16 - bits)), bits)
+        }))
+    }
+
     /// Whether a frame can be blended over its canvas, and has then less new pixels to compress.
-    fn blends(&self, frame: usize, step: &Step, clear: [S; 4]) -> bool {
+    fn blends(&self, frame: usize, step: &Step) -> bool {
         let Area {
             x,
             y,
@@ -349,21 +391,21 @@ impl<S: Sample> Animation<'_, S> {
             height,
         } = step.area;
         let (mut before, mut after) = (Vec::new(), Vec::new());
-        // The rows above, as they are and with the transparent pixels.
+        // The rows above, as they are and with nothing for the pixels that do not change.
         let mut plain_above = vec![None; width];
-        let mut clear_above = vec![None; width];
+        let mut clear_above = vec![Some([S::default(); 4]); width];
         let (mut plain_count, mut clear_count) = (0u64, 0u64);
         for y in y..y + height {
             let before = &self.canvas_row(&step.canvas, y, &mut before)[x..][..width];
             let after = &self.row(frame, y, &mut after)[x..][..width];
-            let (mut plain_left, mut clear_left) = (None, None);
+            let (mut plain_left, mut clear_left) = (None, Some([S::default(); 4]));
             for (at, (before, &after)) in before.iter().zip(after).enumerate() {
                 let changed = *before != after;
                 if changed && after[3] != self.opaque {
                     return false;
                 }
                 let plain = Some(after);
-                let blended = Some(if changed { after } else { clear });
+                let blended = changed.then_some(after);
                 plain_count += u64::from(plain != plain_left && plain != plain_above[at]);
                 clear_count += u64::from(blended != clear_left && blended != clear_above[at]);
                 (plain_left, plain_above[at]) = (plain, plain);
@@ -438,6 +480,126 @@ fn fraction(delay: Duration) -> Result<[u16; 2], Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Animation, Image, Options};
+
+    const SPEEDS: [Speed; 4] = [Speed::Fastest, Speed::Fast, Speed::Medium, Speed::Slow];
+
+    /// Encodes frames, checks that they come back, and gives the disposal and the blending of each.
+    fn choices<S: Sample + std::fmt::Debug>(frames: &[Image<S>], speed: Speed) -> Vec<(u8, u8)> {
+        let frames: Vec<_> = frames
+            .iter()
+            .map(|image| Frame {
+                image: image.clone(),
+                delay: Duration::from_millis(40),
+            })
+            .collect();
+        let options = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        let file = encode_animation(&frames, &options).unwrap();
+        let decoded = Animation::<S>::new(&file, &Options::new())
+            .unwrap()
+            .unwrap();
+        let mut count = 0;
+        for (decoded, frame) in decoded.zip(&frames) {
+            let Image {
+                bit_depth, data, ..
+            } = decoded.unwrap().image;
+            let own = u32::from(frame.image.bit_depth);
+            let shift = 16 - own;
+            assert!(
+                data.iter()
+                    .zip(&frame.image.data)
+                    .all(|(a, b)| if bit_depth == 8 {
+                        a.to_u16() == scale(*b, own) >> 8
+                    } else {
+                        a.to_u16() >> shift == b.to_u16()
+                    }),
+                "{speed:?}, frame {count}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, frames.len());
+        let mut rest = &file[8..];
+        let mut found = Vec::new();
+        while let Some((length, others)) = rest.split_first_chunk::<4>() {
+            let (data, others) = others[4..].split_at(u32::from_be_bytes(*length) as usize);
+            if rest[4..].starts_with(b"fcTL") {
+                found.push((data[24], data[25]));
+            }
+            rest = &others[4..];
+        }
+        found
+    }
+
+    /// Frames of noise of which one pixel out of 16 changes, opaque or with some clear pixels.
+    fn noise<S: Sample>(bit_depth: u8, gray: bool) -> Vec<Image<S>> {
+        let mut state = 5u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            // Some values are missing.
+            S::from_u16(((state >> 16) as u16 >> (16 - bit_depth)) & !1)
+        };
+        let top = S::from_u16(((1u32 << bit_depth) - 1) as u16);
+        let mut data = vec![top; 4 * 64 * 64];
+        let mut frames = Vec::new();
+        for frame in 0..4 {
+            for (at, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if frame == 0 || at % 16 == frame {
+                    let value = random();
+                    *pixel = [value, value, value, top];
+                    if !gray {
+                        (pixel[1], pixel[2]) = (random(), random());
+                    }
+                }
+            }
+            frames.push(Image::new(64, 64, bit_depth, false, data.clone()));
+        }
+        frames
+    }
+
+    #[test]
+    fn frames_without_alpha_are_blended_with_a_free_colour() {
+        for speed in SPEEDS {
+            let over = [(0, 0), (0, 1), (0, 1), (0, 1)];
+            for gray in [false, true] {
+                assert_eq!(choices(&noise::<u8>(8, gray), speed), over);
+                for bit_depth in [10, 16] {
+                    assert_eq!(choices(&noise::<u16>(bit_depth, gray), speed), over);
+                }
+            }
+        }
+        // Every gray has a use: nothing can mean a pixel that stays the same.
+        let mut frames = noise::<u8>(8, true);
+        for frame in &mut frames {
+            for value in 0..=255 {
+                frame.data[4 * usize::from(value)..][..3].fill(value);
+            }
+        }
+        assert_eq!(choices(&frames, Speed::Medium), [(0, 0); 4]);
+    }
+
+    #[test]
+    fn areas_are_cleared_or_restored() {
+        // A sprite that moves over nothing, then over noise that never changes.
+        let clear = vec![Image::new(64, 64, 8, true, vec![0; 4 * 64 * 64]); 5];
+        let noise = vec![noise::<u8>(8, false).remove(0); 5];
+        for (mut frames, expected) in [(clear, 1), (noise, 2)] {
+            for (at, frame) in frames.iter_mut().enumerate().skip(1) {
+                for y in 8 * at..8 * at + 20 {
+                    frame.data[4 * (64 * y + 10 * at)..][..80].fill(255);
+                }
+            }
+            for speed in SPEEDS {
+                let disposals = choices(&frames, speed).into_iter().map(|choice| choice.0);
+                assert_eq!(
+                    disposals.collect::<Vec<_>>(),
+                    [0, expected, expected, expected, 0]
+                );
+            }
+        }
+    }
 
     #[test]
     fn delays_take_the_closest_fraction() {
