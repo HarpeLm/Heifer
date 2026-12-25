@@ -1,9 +1,9 @@
 //! Encoding of whole files.
 
 use crate::encode::{quantization, write_frame, write_quantization};
+use crate::parallel::{for_each, threads};
 use crate::write_blocks::picture;
 use crate::write_metadata::{gray_profile, write_metadata};
-use crate::write_parallel::{for_each, threads};
 use crate::write_scans::{scans, write as write_scan};
 use crate::{Error, Image, Metadata, Sample, Samples};
 
@@ -146,14 +146,14 @@ fn write(
     // The scans do not depend on each other, only their order does.
     let scans = scans(channels == 3, options.progressive);
     let mut parts = vec![Vec::new(); scans.len()];
-    let several = threads(options.max_threads, scans.len(), size[0] * size[1]);
+    let several = threads(options.max_threads, size[0] * size[1]).min(scans.len());
     let inside = if several > 1 { 1 } else { options.max_threads };
     let optimize = options.optimize || options.progressive;
-    let items = scans.iter().zip(&mut parts);
+    let mut items = scans.iter().zip(&mut parts);
     for_each(
         several,
-        items,
         || (),
+        |()| items.next(),
         |(), (scan, part)| write_scan(&picture, scan, optimize, inside, part),
     )?;
     for part in parts {
