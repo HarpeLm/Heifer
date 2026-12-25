@@ -553,6 +553,22 @@ fn long_encoded_sequences_have_a_keyframe_every_30_frames() {
 }
 
 #[cfg(feature = "encoder")]
+/// macOS does not show the sequences that have B-frames.
+#[test]
+fn b_frames_are_only_written_when_asked_for() {
+    let frames: Vec<_> = (0..6)
+        .map(|i| heifer::Image::filled(64, 48, 8, [i * 40, 80, 120, 255]))
+        .collect();
+    let reordered = |options: &heifer::EncodeOptions| {
+        let bytes = heifer::encode_sequence(&frames, &[0.04; 6], options).unwrap();
+        // The composition offsets, which only reordered frames need.
+        bytes.windows(4).any(|w| w == b"ctts")
+    };
+    let options = heifer::EncodeOptions::new();
+    assert!(!reordered(&options));
+    assert!(reordered(&options.with_b_frames(2)));
+}
+
 #[test]
 fn b_frames_preserve_variable_durations_and_reorder() {
     // 8 frames with smooth linear motion and variable frame durations so `ctts` offsets
