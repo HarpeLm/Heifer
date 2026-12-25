@@ -28,7 +28,8 @@ pub struct EncodeOptions {
     pub quality: u8,
     /// Resolution of chroma. Default: [`ChromaSampling::Yuv420`].
     pub sampling: ChromaSampling,
-    /// Write a progressive file: smaller, and slower to decode. Default: `false`.
+    /// Write a progressive file, which shows a rough image first: often a little smaller, and slower
+    /// to decode. Default: `false`.
     pub progressive: bool,
     /// Make Huffman tables for the image: a smaller file, in more time. Progressive files always
     /// have them. Default: `true`.
