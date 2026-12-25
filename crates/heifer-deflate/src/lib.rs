@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn adler32_follows_its_definition() {
-        let noise: Vec<u8> = (0..12_000u32).map(|i| (i * i >> 7) as u8).collect();
+        let noise: Vec<u8> = (0..12_000u32).map(|i| ((i * i) >> 7) as u8).collect();
         for data in [vec![255; 12_000], noise] {
             for length in [0, 1, 31, 32, 511, 512, 513, 5535, 5536, 5537, 12_000] {
                 let (mut a, mut b) = (65_520, 65_520);
@@ -256,8 +256,8 @@ mod tests {
                     a = (a + u32::from(byte)) % 65_521;
                     b = (b + a) % 65_521;
                 }
-                let sum = adler32_from(65_520 << 16 | 65_520, &data[..length]);
-                assert_eq!(sum, b << 16 | a, "{length}");
+                let sum = adler32_from((65_520 << 16) | 65_520, &data[..length]);
+                assert_eq!(sum, (b << 16) | a, "{length}");
             }
         }
     }
@@ -307,7 +307,7 @@ mod tests {
                     assert_eq!(at, end);
                 }
                 assert!(out == input, "{piece}");
-                assert_eq!(stream.finish(&mut out), Ok(()));
+                assert_eq!(stream.finish(), Ok(()));
             }
         }
         let last = encoded.len() - 1;
