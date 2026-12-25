@@ -41,7 +41,7 @@ mod with_the_feature {
     use super::*;
     use heifer::{Error, FileKind, FourCC, Options};
     use heifer_tiff::Compression;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
 
     /// The profile, as one for the pixels of another colour space.
     fn profile_for(space: &[u8; 4]) -> Vec<u8> {
@@ -280,5 +280,205 @@ mod with_the_feature {
         }
         let error = heifer::decode(&file[..100]).unwrap_err();
         assert!(matches!(error, Error::Tiff(_)), "{error}");
+    }
+
+    /// A file that counts the bytes read from it.
+    struct Counting<'a> {
+        file: Cursor<&'a [u8]>,
+        read: usize,
+    }
+
+    impl<'a> Counting<'a> {
+        fn new(file: &'a [u8]) -> Self {
+            let file = Cursor::new(file);
+            Self { file, read: 0 }
+        }
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let length = self.file.read(buffer)?;
+            self.read += length;
+            Ok(length)
+        }
+    }
+
+    impl Seek for Counting<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    /// The information and the metadata are those of the file in memory, and leave the reader at
+    /// the end. Gives the number of bytes read for each one.
+    fn check_reader(file: &[u8]) -> [usize; 2] {
+        let mut reader = Counting::new(file);
+        let info = heifer::read_info_reader(&mut reader);
+        assert_eq!(debug(info), debug(heifer::read_info(file)));
+        assert_eq!(reader.file.position(), file.len() as u64);
+        let info = reader.read;
+        reader.read = 0;
+        let metadata = heifer::read_metadata_reader(&mut reader);
+        assert_eq!(debug(metadata), debug(heifer::read_metadata(file)));
+        assert_eq!(reader.file.position(), file.len() as u64);
+        [info, reader.read]
+    }
+
+    fn debug<T: std::fmt::Debug, E: std::fmt::Display>(result: Result<T, E>) -> String {
+        match result {
+            Ok(value) => format!("{value:?}"),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+
+    /// Three pages of 1.2 MB, uncompressed, with metadata after the pixels of the first one.
+    fn large(big_endian: bool, big_tiff: bool) -> Vec<u8> {
+        let mut options = with_profile(profile(1.8));
+        options.compression = Compression::None;
+        options.big_tiff = big_tiff;
+        if big_endian {
+            options.byte_order = heifer_tiff::ByteOrder::Big;
+        }
+        options.metadata.xmp = Some(vec![b' '; 30_000]);
+        options.metadata.make = Some("A maker with a long name".into());
+        let page = Samples::new(800, 500, 3, SampleData::U8(vec![7; 1_200_000]));
+        let mut file = Cursor::new(Vec::new());
+        let mut encoder = heifer_tiff::Encoder::new(&mut file, &options);
+        for _ in 0..3 {
+            encoder.start_page(500, &options.metadata).unwrap();
+            encoder.write_rows(&page).unwrap();
+        }
+        encoder.finish().unwrap();
+        file.into_inner()
+    }
+
+    #[test]
+    fn information_is_read_without_the_pixels() {
+        for (big_endian, big_tiff) in [(false, false), (false, true), (true, false), (true, true)] {
+            let file = large(big_endian, big_tiff);
+            assert!(file.len() > 3_600_000);
+            let [info, metadata] = check_reader(&file);
+            assert!(info < 64 << 10, "{info} bytes read for the information");
+            assert!(
+                metadata < 128 << 10,
+                "{metadata} bytes read for the metadata"
+            );
+        }
+    }
+
+    /// The offset of the first directory of a little-endian classic file, and its end.
+    fn first_directory(file: &[u8]) -> std::ops::Range<usize> {
+        let start = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        let entries = u16::from_le_bytes(file[start..start + 2].try_into().unwrap());
+        start..start + 2 + 12 * usize::from(entries) + 4
+    }
+
+    #[test]
+    fn a_directory_at_the_end_of_a_large_file() {
+        let mut file = large(false, false);
+        let directory = file[first_directory(&file)].to_vec();
+        let end = file.len() as u32;
+        file[4..8].copy_from_slice(&end.to_le_bytes());
+        file.extend(directory);
+        let [info, metadata] = check_reader(&file);
+        assert!(info < 64 << 10 && metadata < 128 << 10);
+    }
+
+    #[test]
+    fn damaged_large_files_give_the_same_information() {
+        let file = large(false, false);
+        let directory = first_directory(&file);
+        // Not the first bytes, without which it is not a TIFF file.
+        for at in (4..8).chain(directory.clone()) {
+            for value in [0, 1, 0x7F, 0xFF] {
+                let mut damaged = file.clone();
+                damaged[at] = value;
+                check_reader(&damaged);
+            }
+        }
+        for end in (4..file.len()).step_by(150_001).chain(directory) {
+            check_reader(&file[..end]);
+        }
+    }
+
+    /// An image that is too large for the address space, in a file that is not small.
+    #[test]
+    fn huge_sizes_give_the_same_information() {
+        let mut file = large(false, false);
+        for entry in first_directory(&file).skip(2).step_by(12) {
+            // ImageWidth, ImageLength, RowsPerStrip: as large as they can be. No other tag needs
+            // to change if there is a single strip.
+            let tag = u16::from_le_bytes([file[entry], file[entry + 1]]);
+            if matches!(tag, 256 | 257 | 278) {
+                file[entry + 2] = 4;
+                file[entry + 8..entry + 12].fill(0xFF);
+            }
+            if matches!(tag, 273 | 279) {
+                // LZW, whose strips may be of any size.
+                file[entry + 4..entry + 12].copy_from_slice(&[1, 0, 0, 0, 8, 0, 0, 0]);
+            }
+            if tag == 259 {
+                file[entry + 8] = 5;
+            }
+        }
+        check_reader(&file);
+        let error = heifer::read_info(&file).unwrap_err();
+        assert!(
+            matches!(error, Error::Invalid("image exceeds size limit")),
+            "{error}"
+        );
+    }
+
+    /// Each file of the tests of `heifer-tiff`, with bytes after it for it not to be small.
+    #[test]
+    fn files_of_other_encoders_give_the_same_information() {
+        let files = concat!(env!("CARGO_MANIFEST_DIR"), "/../heifer-tiff/tests/data");
+        let mut count = 0;
+        for entry in std::fs::read_dir(files).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "tif") {
+                let mut file = std::fs::read(&path).unwrap();
+                check_reader(&file);
+                file.resize(file.len() + (1 << 20), 0);
+                heifer::read_info(&file).unwrap();
+                let [info, metadata] = check_reader(&file);
+                assert!(info < 64 << 10 && metadata < 64 << 10, "{path:?}");
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn errors_of_the_reader_are_reported() {
+        /// Fails for the bytes from an offset on.
+        struct Failing<'a>(Cursor<&'a [u8]>, u64);
+        impl Read for Failing<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.position() + buffer.len() as u64 > self.1 {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                self.0.read(buffer)
+            }
+        }
+        impl Seek for Failing<'_> {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let file = large(false, false);
+        for from in [0, 12, 5000] {
+            let failing = || Failing(Cursor::new(&file), from);
+            for error in [
+                heifer::read_info_reader(failing()).unwrap_err(),
+                heifer::read_metadata_reader(failing()).unwrap_err(),
+                heifer::decode_reader(failing()).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, heifer::ReadError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+                    "{error}"
+                );
+            }
+        }
     }
 }
