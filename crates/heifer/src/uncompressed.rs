@@ -300,7 +300,7 @@ pub(crate) fn decode<S: Sample>(
     let (width, height) = file.image_size(id)?.ok_or(Error::Invalid(
         "uncompressed image without an `ispe` property",
     ))?;
-    check_size(width, height, options.max_pixels_for::<S>())?;
+    check_size(width, height, options.max_canvas_for::<S>())?;
 
     let raw_data = file.item_data(id)?;
     let max_output = (width as usize)
