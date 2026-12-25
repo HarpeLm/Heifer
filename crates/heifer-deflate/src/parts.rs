@@ -272,9 +272,9 @@ impl<'a> Chains<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             input,
-            heads: Box::new([0; _]),
-            previous: Box::new([0; _]),
-            short_heads: Box::new([0; _]),
+            heads: Box::new([0; 1 << HASH_BITS]),
+            previous: Box::new([0; WINDOW]),
+            short_heads: Box::new([0; 1 << SHORT_HASH_BITS]),
         }
     }
 

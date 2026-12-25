@@ -79,6 +79,13 @@ impl Format {
         }
     }
 
+    /// Bytes of a row of `width` pixels.
+    pub(crate) fn row_bytes(&self, width: usize) -> usize {
+        // Not above the size of the samples, but for the bits of the last byte.
+        let bits = self.bits_per_pixel();
+        width / 8 * bits + (width % 8 * bits).div_ceil(8)
+    }
+
     pub(crate) fn bits_per_pixel(&self) -> usize {
         self.channels() * self.depth
     }
@@ -257,7 +264,7 @@ impl Colours {
     fn new(list: &[[u8; 4]]) -> Self {
         let mut colours = Self {
             list: Vec::with_capacity(256),
-            slots: Box::new([0; _]),
+            slots: Box::new([0; 1 << SLOT_BITS]),
             last: ([0; 4], 0),
         };
         for &colour in list {
@@ -454,13 +461,6 @@ impl<'a, S: Sample> Reduced<'a, S> {
 
     pub(crate) fn height(&self) -> usize {
         self.source.height
-    }
-
-    /// Bytes of a row.
-    pub(crate) fn row_bytes(&self) -> usize {
-        // Not above the size of the samples, but for the bits of the last byte.
-        let bits = self.format.bits_per_pixel();
-        self.source.width / 8 * bits + (self.source.width % 8 * bits).div_ceil(8)
     }
 
     /// Writes the row `y` as in the file.

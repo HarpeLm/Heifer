@@ -4,7 +4,7 @@ use heifer_deflate::{Level, adler32, encode_part, join_adler32};
 
 use crate::filter::filter;
 use crate::parallel::{for_each, threads};
-use crate::reduce::{Reduced, Source};
+use crate::reduce::{Format, Reduced, Source};
 use crate::write_metadata::{MAX_INTEGER, allowed_colours, chunk, write_metadata};
 use crate::{ColorType, Error, Frame, Image, Metadata, Sample, SampleData, Samples};
 
@@ -37,30 +37,31 @@ pub struct EncodeOptions {
 }
 
 /// The first bytes of a file.
-const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+pub(crate) const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 /// Bytes that a thread compresses at once.
-const PART_BYTES: usize = 1 << 19;
+pub(crate) const PART_BYTES: usize = 1 << 19;
 /// Bytes that a match may refer to.
 const WINDOW: usize = 1 << 15;
 
 /// Encodes an RGBA image of 8 to 16 bits per sample. Depths between the two are extended to 16
 /// bits.
 pub fn encode<S: Sample>(image: &Image<S>, options: &EncodeOptions) -> Result<Vec<u8>, Error> {
+    encode_source(image_source(image)?, options)
+}
+
+pub(crate) fn image_source<S: Sample>(image: &Image<S>) -> Result<Source<'_, S>, Error> {
     let bits = image.bit_depth;
     if S::depth(bits) != bits {
         return Err(Error::InvalidInput("8-bit samples of another depth"));
     }
-    encode_source(
-        Source {
-            width: image.width as usize,
-            height: image.height as usize,
-            channels: 4,
-            bits: bits.into(),
-            alpha: image.has_alpha,
-            data: &image.data,
-        },
-        options,
-    )
+    Ok(Source {
+        width: image.width as usize,
+        height: image.height as usize,
+        channels: 4,
+        bits: bits.into(),
+        alpha: image.has_alpha,
+        data: &image.data,
+    })
 }
 
 /// Encodes an image of 1 to 4 channels.
@@ -107,15 +108,22 @@ fn encode_source<S: Sample>(
     let search = options.speed != Speed::Fastest;
     let colours = allowed_colours(&options.metadata)?;
     let image = Reduced::new(source, colours, search, options.max_threads)?;
-    write_header(&mut out, &image, &options.metadata)?;
+    let (width, height) = (source.width as u32, source.height as u32);
+    write_header(&mut out, width, height, &image.format, &options.metadata)?;
     let filtered = filter(&image, options.speed, options.max_threads)?;
     drop(image);
-    write_pixels(&mut out, &filtered, options)?;
+    write_pixels(
+        &mut out,
+        &filtered,
+        options.speed,
+        options.max_threads,
+        None,
+    )?;
     chunk(&mut out, b"IEND", &[])?;
     Ok(out)
 }
 
-fn check<S>(source: &Source<'_, S>) -> Result<(), Error> {
+pub(crate) fn check<S>(source: &Source<'_, S>) -> Result<(), Error> {
     let sides = 1..=MAX_INTEGER as usize;
     if !sides.contains(&source.width) || !sides.contains(&source.height) {
         return Err(Error::InvalidInput("a side is not 1 to 2^31 - 1 pixels"));
@@ -134,12 +142,13 @@ fn check<S>(source: &Source<'_, S>) -> Result<(), Error> {
 }
 
 /// Appends all the chunks before the pixels.
-fn write_header<S: Sample>(
+pub(crate) fn write_header(
     out: &mut Vec<u8>,
-    image: &Reduced<'_, S>,
+    width: u32,
+    height: u32,
+    format: &Format,
     metadata: &Metadata,
 ) -> Result<(), Error> {
-    let format = &image.format;
     let color = match format.color {
         ColorType::Gray => 0,
         ColorType::Rgb => 2,
@@ -147,7 +156,7 @@ fn write_header<S: Sample>(
         ColorType::GrayAlpha => 4,
         ColorType::Rgba => 6,
     };
-    let size = [image.width() as u32, image.height() as u32].map(u32::to_be_bytes);
+    let size = [width, height].map(u32::to_be_bytes);
     let rest = [format.depth as u8, color, 0, 0, 0];
     chunk(out, b"IHDR", &[size.as_flattened(), &rest])?;
     write_metadata(out, metadata)?;
@@ -179,11 +188,24 @@ fn write_header<S: Sample>(
     Ok(())
 }
 
-/// Appends the filtered rows as `IDAT` chunks, one for each part. The parts do not depend on the
-/// number of threads.
-fn write_pixels(out: &mut Vec<u8>, filtered: &[u8], options: &EncodeOptions) -> Result<(), Error> {
+/// Appends the filtered rows as `IDAT` chunks, or as `fdAT` chunks numbered from `sequence` on, one
+/// for each part. The parts do not depend on the number of threads.
+pub(crate) fn write_pixels(
+    out: &mut Vec<u8>,
+    filtered: &[u8],
+    speed: Speed,
+    max_threads: usize,
+    sequence: Option<u32>,
+) -> Result<(), Error> {
+    let write = |out: &mut Vec<u8>, index: usize, parts: [&[u8]; 2]| match sequence {
+        None => chunk(out, b"IDAT", &parts),
+        Some(sequence) => {
+            let number = (sequence + index as u32).to_be_bytes();
+            chunk(out, b"fdAT", &[&number, parts[0], parts[1]])
+        }
+    };
     // The zlib header says the size of the window and how much time was spent.
-    let (level, header) = match options.speed {
+    let (level, header) = match speed {
         Speed::Fastest => (Level::Fastest, [0x78, 0x01]),
         Speed::Fast => (Level::Fast, [0x78, 0x5E]),
         Speed::Medium => (Level::Medium, [0x78, 0x9C]),
@@ -192,7 +214,7 @@ fn write_pixels(out: &mut Vec<u8>, filtered: &[u8], options: &EncodeOptions) -> 
     let count = filtered.len().div_ceil(PART_BYTES);
     let mut parts = vec![(Vec::new(), 0); count];
     for_each(
-        threads(options.max_threads, count, filtered.len() / 3),
+        threads(max_threads, count, filtered.len() / 3),
         parts.iter_mut().enumerate(),
         || (),
         |(), (index, (part, checksum))| {
@@ -211,7 +233,7 @@ fn write_pixels(out: &mut Vec<u8>, filtered: &[u8], options: &EncodeOptions) -> 
                 *part = data;
                 return Ok(());
             }
-            chunk(part, b"IDAT", &[&data])
+            write(part, index, [&data, &[]])
         },
     )?;
     out.reserve(parts.iter().map(|(part, _)| part.len() + 32).sum());
@@ -220,7 +242,7 @@ fn write_pixels(out: &mut Vec<u8>, filtered: &[u8], options: &EncodeOptions) -> 
         let length = PART_BYTES.min(filtered.len() - index * PART_BYTES);
         whole = join_adler32(whole, *checksum, length);
         if index + 1 == count {
-            chunk(out, b"IDAT", &[part, &whole.to_be_bytes()])?;
+            write(out, index, [part, &whole.to_be_bytes()])?;
         } else {
             out.extend_from_slice(part);
         }
