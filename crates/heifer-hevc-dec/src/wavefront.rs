@@ -153,6 +153,7 @@ where
 {
     let (sps, pps, threads) = (picture.sps, picture.pps, picture.threads);
     let references = picture.references();
+    let cancel = &picture.cancel;
     let (frame, info) = (&mut picture.frame, &mut picture.filter_info);
     if refs.is_some() {
         info.motion.resize(info.w4 * info.h4, ColMotion::default());
@@ -230,52 +231,54 @@ where
                 start.min(width)..(start + size).min(width)
             };
             let mut imported = 0;
-            let result = decode_ctb_row(
-                &mut pic,
-                header,
-                slice_qp_y,
-                &unescape_rbsp(substreams[r]),
-                refs,
-                y_offset,
-                r + 1 == rows.len(),
-                &mut recon,
-                |cx, pic, recon| {
-                    let Some(above) = above else { return Ok(None) };
-                    // Prediction reads as far as the CTB above on the right.
-                    let needed = (cx + 2).min(ctbs as u32);
-                    let above = above.wait(needed)?;
-                    while imported < needed {
-                        pic.import_above(imported, &above.blocks);
-                        for (c, line) in above.lines.iter().enumerate() {
-                            let columns = columns(c, imported);
-                            if !columns.is_empty() {
-                                recon.import_above(c, columns.start, &line[columns]);
+            let result = cancel.check().and_then(|()| {
+                decode_ctb_row(
+                    &mut pic,
+                    header,
+                    slice_qp_y,
+                    &unescape_rbsp(substreams[r]),
+                    refs,
+                    y_offset,
+                    r + 1 == rows.len(),
+                    &mut recon,
+                    |cx, pic, recon| {
+                        let Some(above) = above else { return Ok(None) };
+                        // Prediction reads as far as the CTB above on the right.
+                        let needed = (cx + 2).min(ctbs as u32);
+                        let above = above.wait(needed)?;
+                        while imported < needed {
+                            pic.import_above(imported, &above.blocks);
+                            for (c, line) in above.lines.iter().enumerate() {
+                                let columns = columns(c, imported);
+                                if !columns.is_empty() {
+                                    recon.import_above(c, columns.start, &line[columns]);
+                                }
+                            }
+                            imported += 1;
+                        }
+                        Ok(above.contexts.filter(|_| cx == 0))
+                    },
+                    |cx, pic, recon, contexts| {
+                        let mut below = row.lock();
+                        let below = &mut *below;
+                        pic.export_above(cx, &mut below.blocks);
+                        for (c, line) in below.lines.iter_mut().enumerate() {
+                            let columns = columns(c, cx);
+                            let last = 2 * lines[c] - 1;
+                            let start = last * widths[c] as usize;
+                            // The last row may be shorter: none is below it.
+                            if let Some(samples) = recon.frame.plane(c).get(start..) {
+                                line[columns.clone()].copy_from_slice(&samples[columns]);
                             }
                         }
-                        imported += 1;
-                    }
-                    Ok(above.contexts.filter(|_| cx == 0))
-                },
-                |cx, pic, recon, contexts| {
-                    let mut below = row.lock();
-                    let below = &mut *below;
-                    pic.export_above(cx, &mut below.blocks);
-                    for (c, line) in below.lines.iter_mut().enumerate() {
-                        let columns = columns(c, cx);
-                        let last = 2 * lines[c] - 1;
-                        let start = last * widths[c] as usize;
-                        // The last row may be shorter: none is below it.
-                        if let Some(samples) = recon.frame.plane(c).get(start..) {
-                            line[columns.clone()].copy_from_slice(&samples[columns]);
+                        if cx == 1 {
+                            below.contexts = Some(*contexts);
                         }
-                    }
-                    if cx == 1 {
-                        below.contexts = Some(*contexts);
-                    }
-                    below.done = cx + 1;
-                    row.progress.notify_all();
-                },
-            );
+                        below.done = cx + 1;
+                        row.progress.notify_all();
+                    },
+                )
+            });
             let result = result.and_then(|()| recon.error.take().map_or(Ok(()), Err));
             if let Err(e) = result {
                 *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
