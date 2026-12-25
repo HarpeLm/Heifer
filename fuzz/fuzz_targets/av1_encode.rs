@@ -23,7 +23,8 @@ fuzz_target!(|data: &[u8]| {
         _ => ChromaFormat::Monochrome,
     };
     let speed = match (flags >> 4) & 3 {
-        0 | 1 => SpeedPreset::Fast,
+        0 => SpeedPreset::Fast,
+        1 => SpeedPreset::Thorough,
         2 => SpeedPreset::Medium,
         _ => SpeedPreset::Slow,
     };
@@ -40,7 +41,11 @@ fuzz_target!(|data: &[u8]| {
         (false, false) if drawing => 192,
         (false, false) => 64,
     };
-    let (w, h) = (usize::from(*w % limit) + 1, usize::from(*h % limit) + 1);
+    let (mut w, mut h) = (usize::from(*w % limit) + 1, usize::from(*h % limit) + 1);
+    // The smallest pictures that get several tiles.
+    if limit == 192 && extra & 1 != 0 {
+        (w, h) = (w % 64 + 384, h % 64 + 256);
+    }
     let monochrome = chroma_format == ChromaFormat::Monochrome;
     let (cw, ch) = match chroma_format {
         ChromaFormat::Yuv444 => (w, h),
