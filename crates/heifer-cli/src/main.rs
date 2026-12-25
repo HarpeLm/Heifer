@@ -68,6 +68,8 @@ Options:
                               animated WebP
       --region <x,y,w,h>      decode only a rectangular region (ROI) from HEIF/AVIF grids
       --color-space <space>   output color space for HEIC/AVIF/WebP/TIFF decode: srgb or display-p3
+      --partial               convert truncated or damaged HEIC and AVIF photos too, with black
+                              in place of the tiles that are lost
       --tone-map <curve>      HDR tone mapping curve: soft, reinhard, aces or hable
       --strip-gps             remove GPS EXIF tags (losslessly in `remux`, or when converting)
       --strip-exif            remove all EXIF metadata
@@ -126,6 +128,7 @@ struct Args {
     fps: Option<f64>,
     region: Option<Region>,
     color_space: Option<ColorSpace>,
+    partial: bool,
     tone_map: Option<ToneMapCurve>,
     frame: Option<usize>,
     strip_gps: bool,
@@ -327,6 +330,7 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
             }
             "--region" => args.region = Some(parse_region(&value(&arg)?)?),
             "--color-space" => args.color_space = Some(parse_color_space(&value(&arg)?)?),
+            "--partial" => args.partial = true,
             "--tone-map" => args.tone_map = Some(parse_tone_map(&value(&arg)?)?),
             "--strip-gps" => args.strip_gps = true,
             "--strip-exif" => args.strip_exif = true,
@@ -995,6 +999,9 @@ fn is_gray(image: &DynamicImage) -> bool {
 /// `--strip-*` options.
 fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
     let heif_like = is_heif(input) || is_avif(input) || is_heics(input) || is_avis(input);
+    if args.partial && heif_like {
+        return read_partial(input, args);
+    }
     if args.frame.is_none()
         && args.region.is_none()
         && args.color_space.is_none()
@@ -1113,6 +1120,53 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
     let mut exif = upright_exif(&bytes);
     apply_metadata_strips(&mut exif, args)?;
     Ok((image_u8_to_dynamic(out)?, p3_icc, exif))
+}
+
+/// Decodes what can be of a HEIC or AVIF photo, for `--partial`.
+fn read_partial(input: &Path, args: &Args) -> Result<Decoded, String> {
+    if args.frame.is_some()
+        || args.region.is_some()
+        || args.tone_map.is_some()
+        || matches!(args.color_space, Some(ColorSpace::DisplayP3))
+    {
+        return Err("--partial only goes with --color-space srgb".into());
+    }
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let options = Options::default();
+    let control = heifer::DecodeControl::new().with_damaged_tiles();
+    let info = heifer::read_info(&bytes).map_err(|e| e.to_string())?;
+    let srgb = args.color_space.is_some();
+    let image = if info.bit_depth > 8 {
+        let image = if srgb {
+            heifer::decode_srgb_with_control(&bytes, &options, &control)
+        } else {
+            heifer::decode_with_control(&bytes, &options, &control)
+        };
+        image_u16_to_dynamic(image.map_err(|e| e.to_string())?)?
+    } else {
+        let image = if srgb {
+            heifer::decode_srgb_rgba8_with_control(&bytes, &options, &control)
+        } else {
+            heifer::decode_rgba8_with_control(&bytes, &options, &control)
+        };
+        image_u8_to_dynamic(image.map_err(|e| e.to_string())?)?
+    };
+    let image = match (info.has_alpha, info.bit_depth > 8) {
+        (true, _) => image,
+        (false, true) => DynamicImage::ImageRgb16(image.into_rgb16()),
+        (false, false) => DynamicImage::ImageRgb8(image.into_rgb8()),
+    };
+    if control.damaged_tiles() > 0 {
+        let (input, tiles) = (input.display(), control.damaged_tiles());
+        eprintln!("{input}: incomplete image, {tiles} damaged or missing tiles");
+    }
+    // The metadata may be lost too.
+    let icc = heifer::read_metadata(&bytes)
+        .ok()
+        .and_then(|m| m.icc_profile);
+    let mut exif = upright_exif(&bytes);
+    apply_metadata_strips(&mut exif, args)?;
+    Ok((image, icc.filter(|_| !srgb), exif))
 }
 
 /// The EXIF data of a file whose decoded pixels are upright: no viewer must rotate them again.
