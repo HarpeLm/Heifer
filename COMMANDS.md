@@ -104,8 +104,8 @@ Files in `fuzz/regressions/` seed `scripts/fuzz.sh` and are replayed by tests
 ## Conformance
 
 ```bash
-# HEVC: reference picture hashes, then byte comparison with ffmpeg.
-./scripts/fetch-conformance.sh   # about 23 MB from itu.int
+# HEVC: reference MD5s, then byte comparison with ffmpeg.
+./scripts/fetch-conformance.sh   # about 195 MB from itu.int
 cargo test --release -p heifer-hevc-dec --test conformance
 cargo build --release -p heifer-hevc-dec --example decode
 ./scripts/conformance.py         # optional filter: ./scripts/conformance.py <name>
