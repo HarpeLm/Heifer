@@ -1,9 +1,8 @@
-//! JPEG strips and tiles (TIFF compression 7): Huffman-coded JPEG with 8-bit samples, sequential
-//! or progressive.
+//! Decoding of Huffman-coded JPEG data with 8-bit samples, sequential or progressive.
 //!
 //! The inverse transform and the chroma upsampling follow the integer arithmetic of the
 //! Independent JPEG Group's "islow" and "fancy" algorithms, so that the samples are those of
-//! libtiff.
+//! libjpeg-turbo.
 
 use std::borrow::Cow;
 use std::num::Wrapping;
@@ -63,14 +62,14 @@ impl Huffman {
         table
             .symbols
             .get_mut(..values.len())
-            .ok_or(Error::Decompression)?
+            .ok_or(Error::Corrupt("Huffman table"))?
             .copy_from_slice(values);
         let (mut code, mut index) = (0u32, 0u32);
         for (length, &count) in (1u32..).zip(counts) {
             table.offsets[length as usize] = index as i32 - code as i32;
             for _ in 0..count {
                 if code >> length != 0 {
-                    return Err(Error::Decompression);
+                    return Err(Error::Corrupt("Huffman table"));
                 }
                 if length <= LOOKUP_BITS {
                     let free = LOOKUP_BITS - length;
@@ -126,7 +125,7 @@ fn extend(bits: u32, size: u32) -> i32 {
 
 /// The tables of a stream. A TIFF file may store them once, in its `JPEGTables` tag.
 #[derive(Clone, Default)]
-pub(crate) struct Tables {
+pub struct Tables {
     /// In zigzag order.
     quantization: [Option<[u16; 64]>; 4],
     dc: [Option<Box<Huffman>>; 4],
@@ -135,8 +134,8 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
-    /// Reads the content of a `JPEGTables` tag.
-    pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
+    /// Reads a stream that only has tables, such as the content of a `JPEGTables` tag.
+    pub fn parse(data: &[u8]) -> Result<Self, Error> {
         let mut tables = Self::default();
         let mut reader = Reader { data, position: 0 };
         while let Some(marker) = reader.marker() {
@@ -159,7 +158,7 @@ impl Tables {
                 while let [kind, rest @ ..] = data {
                     let wide = kind >> 4 != 0;
                     let size = if wide { 128 } else { 64 };
-                    let values = rest.get(..size).ok_or(Error::Decompression)?;
+                    let values = rest.get(..size).ok_or(Error::Corrupt("tables"))?;
                     let mut table = [0u16; 64];
                     for (index, value) in table.iter_mut().enumerate() {
                         *value = if wide {
@@ -171,16 +170,17 @@ impl Tables {
                     *self
                         .quantization
                         .get_mut(usize::from(kind & 15))
-                        .ok_or(Error::Decompression)? = Some(table);
+                        .ok_or(Error::Corrupt("tables"))? = Some(table);
                     data = &rest[size..];
                 }
             }
             0xC4 => {
                 while let [kind, rest @ ..] = data {
-                    let (counts, rest) =
-                        rest.split_first_chunk::<16>().ok_or(Error::Decompression)?;
+                    let (counts, rest) = rest
+                        .split_first_chunk::<16>()
+                        .ok_or(Error::Corrupt("tables"))?;
                     let total = counts.iter().map(|&count| usize::from(count)).sum();
-                    let values = rest.get(..total).ok_or(Error::Decompression)?;
+                    let values = rest.get(..total).ok_or(Error::Corrupt("tables"))?;
                     let tables = if kind >> 4 == 0 {
                         &mut self.dc
                     } else {
@@ -188,13 +188,13 @@ impl Tables {
                     };
                     *tables
                         .get_mut(usize::from(kind & 15))
-                        .ok_or(Error::Decompression)? =
+                        .ok_or(Error::Corrupt("tables"))? =
                         Some(Box::new(Huffman::new(counts, values)?));
                     data = &rest[total..];
                 }
             }
             0xDD => {
-                let interval = data.first_chunk::<2>().ok_or(Error::Decompression)?;
+                let interval = data.first_chunk::<2>().ok_or(Error::Corrupt("tables"))?;
                 self.restart_interval = usize::from(u16::from_be_bytes(*interval));
             }
             _ => {}
@@ -255,19 +255,19 @@ impl<'a> Reader<'a> {
         let rest = self.data.get(self.position..).unwrap_or_default();
         // 0xFF may repeat before the code of the marker.
         let code = rest.iter().position(|&byte| byte != 0xFF);
-        let code = code.ok_or(Error::Decompression)?;
+        let code = code.ok_or(Error::Corrupt("restart marker"))?;
         if !matches!(rest[code], 0xD0..=0xD7) {
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("restart marker"));
         }
         self.position += code + 1;
         Ok(())
     }
 
     fn segment(&mut self) -> Result<&'a [u8], Error> {
-        let rest = self.data.get(self.position..).ok_or(Error::Decompression)?;
-        let length = rest.first_chunk::<2>().ok_or(Error::Decompression)?;
+        let rest = self.data.get(self.position..).ok_or(Error::UnexpectedEof)?;
+        let length = rest.first_chunk::<2>().ok_or(Error::UnexpectedEof)?;
         let length = usize::from(u16::from_be_bytes(*length));
-        let segment = rest.get(2..length).ok_or(Error::Decompression)?;
+        let segment = rest.get(2..length).ok_or(Error::UnexpectedEof)?;
         self.position += length;
         Ok(segment)
     }
@@ -305,7 +305,7 @@ const MAX_SCANS: usize = 100;
 /// Decodes a stream of `width` pixels per row into the interleaved components of `out`, with
 /// chroma upsampled, and converted from YCbCr to RGB if `rgb`. The stream may have more rows than
 /// `out`.
-pub(crate) fn decode(
+pub fn decode(
     input: &[u8],
     tables: &Tables,
     width: usize,
@@ -330,14 +330,14 @@ pub(crate) fn decode(
             0xC0..=0xC2 => {
                 let segment = reader.segment()?;
                 if !components.is_empty() {
-                    return Err(Error::Decompression);
+                    return Err(Error::Corrupt("frame"));
                 }
                 progressive = marker == 0xC2;
                 components = read_frame(segment, width, rows, channels, progressive)?;
             }
             // Lossless and arithmetic-coded frames.
             0xC3 | 0xC5..=0xCB | 0xCD..=0xCF => {
-                return Err(Error::UnsupportedCompression(7));
+                return Err(Error::Unsupported("lossless or arithmetic coding"));
             }
             0xDA => {
                 let segment = reader.segment()?;
@@ -365,7 +365,7 @@ pub(crate) fn decode(
             component.finish()?;
         }
     } else if scanned < channels {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("frame"));
     }
     interleave(&components, width, rgb, out);
     Ok(())
@@ -379,10 +379,10 @@ fn read_frame(
     progressive: bool,
 ) -> Result<Vec<Component>, Error> {
     let [precision, h1, h0, w1, w0, count, rest @ ..] = segment else {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("frame"));
     };
     if *precision != 8 {
-        return Err(Error::UnsupportedBitsPerSample(u16::from(*precision)));
+        return Err(Error::UnsupportedPrecision(*precision));
     }
     let frame_height = usize::from(u16::from_be_bytes([*h1, *h0]));
     let frame_width = usize::from(u16::from_be_bytes([*w1, *w0]));
@@ -393,7 +393,7 @@ fn read_frame(
         || usize::from(*count) != channels
         || rest.len() != 3 * channels
     {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("frame"));
     }
     let factors = |component: &[u8]| {
         (
@@ -405,7 +405,7 @@ fn read_frame(
     for component in rest.chunks_exact(3) {
         let (horizontal, vertical) = factors(component);
         if !(1..=4).contains(&horizontal) || !(1..=4).contains(&vertical) {
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("frame"));
         }
         widest = widest.max(horizontal);
         tallest = tallest.max(vertical);
@@ -416,7 +416,7 @@ fn read_frame(
         .map(|component| {
             let (horizontal, vertical) = factors(component);
             if widest % horizontal != 0 || tallest % vertical != 0 {
-                return Err(Error::Decompression);
+                return Err(Error::Corrupt("frame"));
             }
             let stride = across * horizontal * 8;
             let blocks = across * horizontal * down * vertical;
@@ -461,16 +461,16 @@ fn read_scan<'a, 'b>(
     tables: &'a Tables,
     components: &[Component],
 ) -> Result<(Vec<Selected<'a>>, &'b [u8]), Error> {
-    let (&count, rest) = segment.split_first().ok_or(Error::Decompression)?;
+    let (&count, rest) = segment.split_first().ok_or(Error::Corrupt("scan"))?;
     let (selectors, rest) = rest
         .split_at_checked(2 * usize::from(count))
-        .ok_or(Error::Decompression)?;
+        .ok_or(Error::Corrupt("scan"))?;
     let mut parts = Vec::new();
     for selector in selectors.chunks_exact(2) {
         let component = components
             .iter()
             .position(|component| component.id == selector[0])
-            .ok_or(Error::Decompression)?;
+            .ok_or(Error::Corrupt("scan"))?;
         parts.push(Selected {
             component,
             dc: tables.dc[usize::from(selector[1] >> 4 & 3)].as_deref(),
@@ -481,7 +481,7 @@ fn read_scan<'a, 'b>(
         });
     }
     if parts.is_empty() {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("scan"));
     }
     Ok((parts, rest))
 }
@@ -522,7 +522,7 @@ fn walk(
             if restart_interval > 0 {
                 if until_restart == 0 {
                     if bits.overrun() {
-                        return Err(Error::Decompression);
+                        return Err(Error::Corrupt("scan"));
                     }
                     reader.restart_marker()?;
                     reader.coefficients(&mut data);
@@ -549,7 +549,7 @@ fn walk(
             }
         }
         if bits.overrun() {
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("scan"));
         }
     }
     Ok(())
@@ -569,7 +569,7 @@ fn scan(
         let component = &mut components[part.component];
         component.factors = tables.quantization[component.quantization];
         if part.dc.is_none() || part.ac.is_none() || component.factors.is_none() {
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("scan"));
         }
     }
     let interval = tables.restart_interval;
@@ -580,7 +580,7 @@ fn scan(
         components,
         |bits, part, component, x, y| {
             let (Some(dc), Some(ac), Some(factors)) = (part.dc, part.ac, &component.factors) else {
-                return Err(Error::Decompression);
+                return Err(Error::Corrupt("scan"));
             };
             let mut block = [[[0; 2]; 8]; 8];
             let last = read_block(bits, dc, ac, factors, &mut part.previous, &mut block)?;
@@ -602,7 +602,7 @@ fn progressive_scan(
 ) -> Result<(), Error> {
     let (mut parts, parameters) = read_scan(segment, tables, components)?;
     let &[start, end, position, ..] = parameters else {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("scan"));
     };
     let (start, end) = (usize::from(start), usize::from(end));
     let (high, low) = (position >> 4, position & 15);
@@ -613,7 +613,7 @@ fn progressive_scan(
         start <= end && end < 64 && parts.len() == 1
     };
     if !band || low > 13 {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("scan"));
     }
     for part in &mut parts {
         let component = &mut components[part.component];
@@ -624,7 +624,7 @@ fn progressive_scan(
             Some(table) => table.codes(),
             // One more bit of the averages needs no code.
             None if start == 0 && high != 0 => Vec::new(),
-            None => return Err(Error::Decompression),
+            None => return Err(Error::Corrupt("scan")),
         };
     }
     let interval = tables.restart_interval;
@@ -637,7 +637,7 @@ fn progressive_scan(
             let block = &mut component.coefficients[y * (component.stride / 8) + x];
             let table = if start == 0 { part.dc } else { part.ac };
             if start > 0 {
-                let table = table.ok_or(Error::Decompression)?;
+                let table = table.ok_or(Error::Corrupt("coefficients"))?;
                 let decode = if high == 0 { first_bits } else { next_bit };
                 let band = start..end + 1;
                 return decode(bits, table, &part.codes, &mut part.empty, block, band, low);
@@ -646,10 +646,10 @@ fn progressive_scan(
                 block.values[0] |= (bits.take(1) << low) as i16;
                 return Ok(());
             }
-            let table = table.ok_or(Error::Decompression)?;
+            let table = table.ok_or(Error::Corrupt("coefficients"))?;
             let size = u32::from(bits.symbol(table, &part.codes)?);
             if size > 11 {
-                return Err(Error::Decompression);
+                return Err(Error::Corrupt("coefficients"));
             }
             let value = extend(bits.take(size), size);
             part.previous = part.previous.wrapping_add(value);
@@ -684,7 +684,7 @@ fn first_bits(
         index += run as usize;
         if size != 0 {
             if index >= band.end {
-                return Err(Error::Decompression);
+                return Err(Error::Corrupt("coefficients"));
             }
             block.values[index & 63] = (extend(bits.take(size), size) << low) as i16;
             block.present |= 1 << index;
@@ -736,7 +736,7 @@ fn next_bit(
                 0 => 0,
                 1 if bits.take(1) != 0 => one,
                 1 => -one,
-                _ => return Err(Error::Decompression),
+                _ => return Err(Error::Corrupt("coefficients")),
             };
             // Skip `run` zeros, and refine what is between them.
             let mut zeros = left & !block.present;
@@ -776,7 +776,7 @@ fn read_block(
     let (distance, value) = bits.coefficient(dc)?;
     // Without a run of zeros before it; a difference of 0 reads as the end of a block.
     if distance != 1 && distance != END_OF_BLOCK {
-        return Err(Error::Decompression);
+        return Err(Error::Corrupt("coefficients"));
     }
     *previous = previous.wrapping_add(value);
     let block = block.as_flattened_mut();
@@ -793,7 +793,7 @@ fn read_block(
             if index >= END_OF_BLOCK {
                 break;
             }
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("coefficients"));
         };
         block[usize::from(position & 63)] = scaled(value, factor);
         last = index;
@@ -887,7 +887,7 @@ impl<'a> Bits<'a> {
         let size = u32::from(symbol & 15);
         // The most that 8-bit samples need.
         if size > 11 {
-            return Err(Error::Decompression);
+            return Err(Error::Corrupt("coefficients"));
         }
         // In two steps, for a size of 0.
         let value = (self.buffer >> 1 >> (63 - size)) as u32;
@@ -926,13 +926,13 @@ impl<'a> Bits<'a> {
         let next = (self.buffer >> 48) as u32;
         let length = (LOOKUP_BITS + 1..=16)
             .find(|&length| next < table.limits[length as usize])
-            .ok_or(Error::Decompression)?;
+            .ok_or(Error::Corrupt("coefficients"))?;
         self.skip(length);
         let index = (next >> (16 - length)) as i32 + table.offsets[length as usize];
         usize::try_from(index)
             .ok()
             .and_then(|index| table.symbols.get(index).copied())
-            .ok_or(Error::Decompression)
+            .ok_or(Error::Corrupt("coefficients"))
     }
 }
 
@@ -1143,7 +1143,7 @@ fn ycbcr_part_to_rgb(y: &Part, cb: &Part, cr: &Part, out: &mut [[u8; 3]; PART]) 
 
 /// The conversion of JPEG, with the rounding of the IJG code.
 #[inline(always)]
-pub(crate) fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
+pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     let y = i16::from(y);
     let cb = i16::from(cb) - 128;
     let cr = i16::from(cr) - 128;
@@ -1179,7 +1179,7 @@ impl Component {
 
     /// Makes the samples of a progressive picture, after its last scan.
     fn finish(&mut self) -> Result<(), Error> {
-        let factors = self.factors.ok_or(Error::Decompression)?;
+        let factors = self.factors.ok_or(Error::Corrupt("coefficients"))?;
         let across = self.stride / 8;
         for (index, coefficients) in std::mem::take(&mut self.coefficients).iter().enumerate() {
             let mut block = [[[0; 2]; 8]; 8];
