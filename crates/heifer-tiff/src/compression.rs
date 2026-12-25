@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 
+use heifer_jpeg::abbreviated as jpeg;
 use heifer_webp_dec::container::{Bitstream, WebpFile};
 use heifer_webp_dec::vp8;
 
 use crate::error::Error;
 use crate::tags::Compression;
-use crate::{fax, jpeg, lzma, lzw, old_jpeg, zstd};
+use crate::{fax, lzma, lzw, old_jpeg, zstd};
 
 /// What some compressions need to know beyond their input.
 pub(crate) struct Context<'a> {
@@ -75,6 +76,7 @@ pub(crate) fn decompress(context: &Context<'_>, input: &[u8], out: &mut [u8]) ->
                 context.jpeg_rgb,
                 out,
             )
+            .map_err(Error::from_jpeg)
         }
         Compression::WebP => decode_webp(&input, context.width, context.channels, out),
         Compression::Other(value) => Err(Error::UnsupportedCompression(value)),
