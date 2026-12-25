@@ -154,6 +154,9 @@ with pixels that differ a little. The EXIF orientation is left to the caller, as
 regions, files larger than the memory, floating-point samples and other compressions, use
 `heifer-tiff` itself. heifer-js does not read TIFF.
 
+**PNG** too: `png` decodes (`heifer-png` crate), animations included, and `png-encoder` adds
+`EncodeCodec::Png`, which is lossless on 8 or 16 bits. heifer-js does not read PNG.
+
 **Out of scope:**
 - **H.264-in-HEIF (`avci`)** and **VVC (`vvc1`)**
 - **Live / real-time video streaming** (Heifer targets still images and HEIF/AVIF image sequences)
@@ -246,7 +249,9 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-av1-enc   AV1 encoder (AVIF)
 ├── heifer-webp-dec  WebP decoder
 ├── heifer-webp-enc  WebP encoder
-└── heifer-tiff      TIFF decoder and encoder
+├── heifer-tiff      TIFF decoder and encoder
+├── heifer-png       PNG and APNG decoder and encoder
+└── heifer-deflate   Deflate and zlib, for PNG and TIFF
 ```
 
 ## Stability & MSRV

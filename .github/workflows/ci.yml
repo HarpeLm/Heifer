@@ -42,6 +42,9 @@ jobs:
       # TIFF decoding, then encoding, alone.
       - run: cargo clippy -p heifer --no-default-features --features tiff --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features tiff-encoder --all-targets -- -D warnings
+      # PNG decoding, then encoding, alone.
+      - run: cargo clippy -p heifer --no-default-features --features png --all-targets -- -D warnings
+      - run: cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features heic,image
@@ -50,6 +53,8 @@ jobs:
       - run: cargo test -p heifer --no-default-features --features webp-encoder
       - run: cargo test -p heifer --no-default-features --features tiff
       - run: cargo test -p heifer --no-default-features --features tiff-encoder
+      - run: cargo test -p heifer --no-default-features --features png
+      - run: cargo test -p heifer --no-default-features --features png-encoder
   # The oldest supported Rust (`rust-version` in Cargo.toml) still builds everything.
   msrv:
     runs-on: ubuntu-latest
@@ -165,7 +170,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           set -euo pipefail
-          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-tiff heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+          for p in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-deflate heifer-tiff heifer-png heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
             cmp -s LICENSE-MIT "crates/$p/LICENSE-MIT"
             cmp -s LICENSE-APACHE "crates/$p/LICENSE-APACHE"
             cargo package -p "$p" --list --allow-dirty | grep -qx "LICENSE-MIT"

@@ -38,7 +38,11 @@ impl Metadata {
                 if !before_image => {}
             b"iCCP" if self.icc.is_none() => {
                 checked()?;
-                let (_, data) = keyword(data)?;
+                // Many profiles have a name that is not in Latin-1.
+                let (name, data) = until_zero(data)?;
+                if !(1..80).contains(&name.len()) {
+                    return None;
+                }
                 self.icc = Some(unpack(data.strip_prefix(&[0])?, room)?);
             }
             b"cICP" if self.cicp.is_none() => {
@@ -118,7 +122,7 @@ impl Metadata {
             }
             b"tEXt" => {
                 checked()?;
-                let (keyword, text) = keyword(data)?;
+                let (keyword, text) = keyword(data, room)?;
                 self.add(Text {
                     text: latin1(text, room)?,
                     keyword,
@@ -127,7 +131,7 @@ impl Metadata {
             }
             b"zTXt" => {
                 checked()?;
-                let (keyword, text) = keyword(data)?;
+                let (keyword, text) = keyword(data, room)?;
                 let text = unpack(text.strip_prefix(&[0])?, room)?;
                 self.add(Text {
                     text: latin1(&text, room)?,
@@ -137,7 +141,7 @@ impl Metadata {
             }
             b"iTXt" => {
                 checked()?;
-                let (keyword, rest) = keyword(data)?;
+                let (keyword, rest) = keyword(data, room)?;
                 let (compression, rest) = rest.split_first_chunk::<2>()?;
                 let (language, rest) = until_zero(rest)?;
                 let (translated, text) = until_zero(rest)?;
@@ -186,9 +190,14 @@ fn copy(data: &[u8], room: &mut usize) -> Option<Vec<u8>> {
 }
 
 fn unpack(data: &[u8], room: &mut usize) -> Option<Vec<u8>> {
-    let data = decode_to_vec(data, *room).ok()?;
-    take(room, data.len())?;
-    Some(data)
+    let Ok(unpacked) = decode_to_vec(data, *room) else {
+        // Data in vain cost time too, up to 1032 times their size: without this, a file full of
+        // them would take minutes.
+        *room -= data.len().saturating_mul(1032).min(*room) / 2;
+        return None;
+    };
+    take(room, unpacked.len())?;
+    Some(unpacked)
 }
 
 fn latin1(text: &[u8], room: &mut usize) -> Option<String> {
@@ -202,14 +211,18 @@ fn until_zero(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&data[..end], &data[end + 1..]))
 }
 
-/// Splits the keyword that starts a chunk from what follows.
-fn keyword(data: &[u8]) -> Option<(String, &[u8])> {
+/// Splits the keyword that starts a text chunk from what follows.
+fn keyword<'a>(data: &'a [u8], room: &mut usize) -> Option<(String, &'a [u8])> {
     let (keyword, rest) = until_zero(data)?;
     let valid = (1..80).contains(&keyword.len())
         && keyword
             .iter()
             .all(|&byte| matches!(byte, 32..=126 | 161..=255));
-    valid.then(|| (keyword.iter().map(|&byte| char::from(byte)).collect(), rest))
+    if !valid {
+        return None;
+    }
+    take(room, size_of::<Text>())?;
+    Some((latin1(keyword, room)?, rest))
 }
 
 /// Reads exactly `N` integers, of 31 bits like all those of PNG.
@@ -241,7 +254,7 @@ mod tests {
 
     #[test]
     fn colours() {
-        let icc = [b"name\0\0", &zlib(b"profile")[..]].concat();
+        let icc = ["Écran\0\0".as_bytes(), &zlib(b"profile")].concat();
         let chromaticities: Vec<u8> = (1..9u32).flat_map(u32::to_be_bytes).collect();
         let display: Vec<u8> = (1..13u16).flat_map(u16::to_be_bytes).collect();
         let chunks: [(&[u8; 4], &[u8]); 8] = [
@@ -370,10 +383,19 @@ mod tests {
         let file = file(&[(b"zTXt", &bomb), (b"tEXt", b"key\0text")]);
         let mut chunks = crate::chunks::Chunks::new(&file).unwrap();
         let (bomb, small) = (chunks.next().unwrap(), chunks.next().unwrap());
-        let mut room = 2500;
-        assert!(metadata.read(&bomb, true, &mut room).is_some());
-        assert!(metadata.read(&bomb, true, &mut room).is_none());
-        assert!(metadata.read(&small, true, &mut room).is_some());
-        assert_eq!(metadata.texts.len(), 2);
+        // Each time, the text before its conversion, and the text itself.
+        let text = size_of::<Text>() + 3;
+        let mut room = 2 * (text + 2000) + text + 4;
+        for _ in 0..2 {
+            assert!(metadata.read(&bomb, true, &mut room).is_some());
+        }
+        let mut enough = room;
+        assert!(metadata.read(&small, true, &mut enough).is_some());
+        assert_eq!(enough, 0);
+        for _ in 0..9 {
+            assert!(metadata.read(&bomb, true, &mut room).is_none());
+        }
+        assert!(metadata.read(&small, true, &mut room).is_none());
+        assert_eq!(metadata.texts.len(), 3);
     }
 }

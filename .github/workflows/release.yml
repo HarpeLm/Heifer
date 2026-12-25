@@ -328,7 +328,7 @@ jobs:
         run: |
           # Each crate has its own version: those that did not change are already published.
           meta=$(cargo metadata --no-deps --format-version 1)
-          for pkg in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-tiff heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
+          for pkg in heifer-core heifer-isobmff heifer-hevc-dec heifer-av1-dec heifer-webp-dec heifer-deflate heifer-tiff heifer-png heifer-hevc-enc heifer-av1-enc heifer-webp-enc heifer heifer-cli; do
             ver=$(jq -r --arg pkg "$pkg" '.packages[] | select(.name == $pkg).version' <<< "$meta")
             if curl -sfA "heifer-release-ci (https://github.com/HarpeLm/Heifer)" "https://crates.io/api/v1/crates/$pkg/$ver" >/dev/null; then
               echo "$pkg@$ver already published, skipping"

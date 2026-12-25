@@ -77,6 +77,9 @@ done
 for t in tiff decode info preview; do
   seed "$t" "$ROOT/crates/heifer-tiff/tests/data"
 done
+for t in png decode info preview; do
+  seed "$t" "$ROOT/crates/heifer-png/tests/data/pngsuite"
+done
 [ -n "$(ls corpus/tiff)" ] || printf 'II\x2a\x00\x08\x00\x00\x00' > corpus/tiff/seed
 
 # Keep corpora lean over long runs: merge redundant inputs once >4000 files accumulate.
