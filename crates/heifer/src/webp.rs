@@ -21,7 +21,7 @@ impl From<heifer_webp_dec::Error> for Error {
     fn from(e: heifer_webp_dec::Error) -> Self {
         match e {
             heifer_webp_dec::Error::Unsupported(what) => Self::Unsupported(format!("WebP {what}")),
-            heifer_webp_dec::Error::TooLarge => Self::Invalid("image size is zero or too large"),
+            heifer_webp_dec::Error::TooLarge => Self::LimitExceeded("image exceeds size limit"),
             heifer_webp_dec::Error::Cancelled => Self::Cancelled,
             e => Self::WebP(e),
         }
@@ -43,7 +43,7 @@ pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> std::io::Result<Option<Vec
 
 fn max_pixels<S: Sample>(options: &Options) -> Result<u64, Error> {
     match options.max_pixels_for::<S>() {
-        0 => Err(Error::Invalid("image exceeds size limit")),
+        0 => Err(Error::LimitExceeded("image exceeds size limit")),
         max => Ok(max),
     }
 }
