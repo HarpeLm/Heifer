@@ -5,7 +5,7 @@ use crate::deflate::{
     Counts, LENGTH_SYMBOLS, Sequence, Writer, common_length, distance_symbol, write_counted_block,
 };
 use crate::parts::{LOG_BITS, LONGEST_CODE, MAX_MATCH, WINDOW, gain, hash, log2, word};
-use crate::{DISTANCE_EXTRA, LENGTH_EXTRA};
+use crate::{DISTANCE_EXTRA, LENGTH_EXTRA, fixed_lengths};
 
 const HASH_BITS: u32 = 16;
 const SHORT_HASH_BITS: u32 = 14;
@@ -18,15 +18,34 @@ const PRICE_BITS: u32 = 8;
 /// Literals and matches after which a block may end.
 const CHUNK_TOKENS: usize = 2048;
 
+/// Up to this length, every way is tried: the fixed codes, and the matches inside the longest ones.
+const FEW_BYTES: usize = 4096;
+
 /// Writes `input[start..]`.
 pub(crate) fn encode(input: &[u8], start: usize, last: bool, writer: &mut Writer<'_>) {
     let matches = Matches::new(input, start);
-    let mut sequences = matches.first(input);
-    let mut blocks = split(&input[start..], &sequences);
-    for _ in 0..PASSES {
-        sequences = matches.cheapest(input, &blocks);
-        blocks = split(&input[start..], &sequences);
+    let bytes = &input[start..];
+    let mut best = (usize::MAX, Vec::new(), Vec::new());
+    let mut improve = |mut sequences: Vec<Sequence>| {
+        for pass in 0..=PASSES {
+            let blocks = split(bytes, &sequences);
+            let next = (pass < PASSES).then(|| matches.cheapest(input, &blocks));
+            let cost = blocks.iter().map(|block| block.cost).sum();
+            if cost < best.0 {
+                best = (cost, sequences, blocks);
+            }
+            match next {
+                Some(next) => sequences = next,
+                None => break,
+            }
+        }
+    };
+    improve(matches.first(input));
+    if bytes.len() <= FEW_BYTES {
+        let fixed = Block::new(Counts::new(&[], &[]), 0, bytes.len());
+        improve(matches.cheapest(input, &[fixed]));
     }
+    let (_, sequences, blocks) = best;
     let (mut at, mut sequence) = (start, 0);
     let count = blocks.len();
     for (index, block) in blocks.iter().enumerate() {
@@ -50,17 +69,28 @@ struct Block {
     counts: Counts,
     /// Its size in bits.
     cost: usize,
+    /// Whether the fixed codes are shorter than its own ones.
+    fixed: bool,
 }
 
 impl Block {
-    fn join(&self, next: &Self) -> Self {
-        let counts = self.counts.plus(&next.counts);
+    fn new(counts: Counts, sequences: usize, bytes: usize) -> Self {
+        let [fixed, own] = counts.sizes(LONGEST_CODE);
         Self {
-            sequences: self.sequences + next.sequences,
-            bytes: self.bytes + next.bytes,
-            cost: counts.size(LONGEST_CODE),
+            sequences,
+            bytes,
             counts,
+            cost: fixed.min(own),
+            fixed: fixed <= own,
         }
+    }
+
+    fn join(&self, next: &Self) -> Self {
+        Self::new(
+            self.counts.plus(&next.counts),
+            self.sequences + next.sequences,
+            self.bytes + next.bytes,
+        )
     }
 }
 
@@ -75,12 +105,7 @@ fn split(mut bytes: &[u8], mut sequences: &[Sequence]) -> Vec<Block> {
             count += 1;
         }
         let counts = Counts::new(&bytes[..length], &sequences[..count]);
-        blocks.push(Block {
-            sequences: count,
-            bytes: length,
-            cost: counts.size(LONGEST_CODE),
-            counts,
-        });
+        blocks.push(Block::new(counts, count, length));
         (bytes, sequences) = (&bytes[length..], &sequences[count..]);
     }
     // Join the two neighbours that gain the most from it, until none does.
@@ -139,7 +164,8 @@ impl Matches {
                 .list
                 .last()
                 .map_or(0, |found| (found >> 16) as usize);
-            if longest == MAX_MATCH && matches.starts.last() != Some(&(matches.list.len() as u32)) {
+            let found = matches.starts.last() != Some(&(matches.list.len() as u32));
+            if found && longest == MAX_MATCH && input.len() - start > FEW_BYTES {
                 covered = at + longest;
             }
         }
@@ -217,7 +243,7 @@ impl Matches {
         let mut choices = vec![0u32; bytes.len()];
         let mut end = bytes.len();
         for block in blocks.iter().rev() {
-            let prices = Prices::new(&block.counts);
+            let prices = Prices::new(block);
             let start = end - block.bytes;
             for at in (start..end).rev() {
                 let mut best = prices.literals[usize::from(bytes[at])] + costs[at + 1];
@@ -256,7 +282,7 @@ struct Prices {
 }
 
 impl Prices {
-    fn new(counts: &Counts) -> Self {
+    fn new(block: &Block) -> Self {
         fn prices<const N: usize>(counts: &[u32; N]) -> [u32; N] {
             let log2 = |count: u32| (log2(count) >> (LOG_BITS - PRICE_BITS)) as u32;
             let total = log2(counts.iter().sum());
@@ -266,8 +292,16 @@ impl Prices {
                 _ => (total - log2(count)).max(1 << PRICE_BITS >> 1),
             })
         }
-        let symbols = prices(&counts.literals);
-        let mut distances = prices(&counts.distances);
+        let (symbols, mut distances) = if block.fixed {
+            let bits = |length: u8| u32::from(length) << PRICE_BITS;
+            let literals = fixed_lengths();
+            (std::array::from_fn(|at| bits(literals[at])), [bits(5); 30])
+        } else {
+            (
+                prices(&block.counts.literals),
+                prices(&block.counts.distances),
+            )
+        };
         for (price, extra) in distances.iter_mut().zip(DISTANCE_EXTRA) {
             *price += u32::from(extra) << PRICE_BITS;
         }
