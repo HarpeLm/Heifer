@@ -4,8 +4,8 @@
 use heifer_tiff::{Orientation, SampleData, Samples};
 
 use super::EncodeOptions;
+use crate::format::is_for_pixels;
 use crate::metadata::exif_upright;
-use crate::tiff::is_for_pixels;
 use crate::{Error, Metadata};
 
 /// Refuses what other codecs keep and TIFF cannot.

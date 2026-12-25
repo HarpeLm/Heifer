@@ -128,6 +128,10 @@ fn decode_preview(
     if format::is_tiff(bytes) {
         return crate::tiff::decode_preview(bytes, options);
     }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return crate::png::decode_preview(bytes, options);
+    }
     let file = format::heif(bytes)?;
     decode_preview_from_file_controlled(&file, file.primary_id, options, control)
 }

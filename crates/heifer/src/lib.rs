@@ -66,12 +66,19 @@
 //!   for regions, use `heifer_tiff::Decoder`.
 //! - `tiff-encoder`: enables lossless TIFF encoding, chosen with `EncodeOptions::codec` (stills of
 //!   8 or 16 bits, with alpha and metadata); implies `encoder` and `tiff`.
+//! - `png`: enables PNG and APNG decoding via `heifer_png`, in the same functions as WebP. An
+//!   animation is a sequence, and the still image is the one of viewers without support for them.
+//!   Colours follow the `cICP` chunk if its code points are known, else the ICC profile, else they
+//!   are taken as sRGB: the `gAMA` and `cHRM` chunks are not applied. The orientation is left to
+//!   the caller too.
+//! - `png-encoder`: enables lossless PNG encoding, chosen with `EncodeOptions::codec` (stills and
+//!   animations of 8 or 16 bits, with alpha and metadata); implies `encoder` and `png`.
 //! - `image`: enables [`image`](https://docs.rs/image) crate integration (`image_crate::HeifDecoder`,
 //!   `image_crate::HeifSequenceDecoder`, `image_crate::HeifEncoder`, and `image::open` hooks).
 //!   It follows the releases of `image`, so it can change in a minor release of `heifer`.
 //!
 //! For decode-only builds without encoder dependencies, use `default-features = false` with the
-//! formats to decode, among `features = ["heic", "avif", "webp", "tiff"]` (and `"image"` if needed).
+//! formats to decode, among `features = ["heic", "avif", "webp", "tiff", "png"]` (and `"image"` if needed).
 //!
 //! ## Security & limits
 //!
@@ -117,6 +124,8 @@ mod image {
 pub mod image_crate;
 mod iptc;
 mod metadata;
+#[cfg(feature = "png")]
+mod png;
 mod preview;
 mod reader;
 mod sequence;
@@ -226,6 +235,9 @@ pub enum Error {
     /// A TIFF file could not be decoded, or encoded.
     #[cfg(feature = "tiff")]
     Tiff(heifer_tiff::Error),
+    /// A PNG file could not be decoded, or encoded.
+    #[cfg(feature = "png")]
+    Png(heifer_png::Error),
     /// An image could not be encoded.
     #[cfg(feature = "encoder")]
     Encode(heifer_hevc_enc::Error),
@@ -255,6 +267,8 @@ impl std::fmt::Display for Error {
             Self::WebP(err) => write!(f, "WebP: {err}"),
             #[cfg(feature = "tiff")]
             Self::Tiff(err) => write!(f, "TIFF: {err}"),
+            #[cfg(feature = "png")]
+            Self::Png(err) => write!(f, "PNG: {err}"),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => write!(f, "HEVC encoding: {err}"),
             #[cfg(feature = "avif-encoder")]
@@ -280,6 +294,8 @@ impl std::error::Error for Error {
             Self::WebP(err) => Some(err),
             #[cfg(feature = "tiff")]
             Self::Tiff(err) => Some(err),
+            #[cfg(feature = "png")]
+            Self::Png(err) => Some(err),
             #[cfg(feature = "encoder")]
             Self::Encode(err) => Some(err),
             #[cfg(feature = "avif-encoder")]

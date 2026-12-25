@@ -19,7 +19,6 @@ use std::io::{Read, Seek};
 
 mod compression;
 mod decode;
-mod deflate;
 mod encode;
 mod error;
 mod fax;

@@ -72,7 +72,7 @@ The goal is **functional parity**, not a drop-in replacement of `image`'s API.
 | AVIF | done | — | AV1 decode/encode, sequences |
 | WebP | being finalised | — | lossy, lossless, alpha, animation |
 | TIFF | being finalised | 1 | 1 to 64 bits, floating point, pages, BigTIFF; see `crates/heifer-tiff/README.md` |
-| PNG / APNG | to write | 2 | zlib, filters, palette, 16-bit, interlace, animation |
+| PNG / APNG | being finalised | 2 | zlib, filters, palette, 16-bit, interlace, animation; see `crates/heifer-png/README.md` |
 | BMP, ICO, PNM, TGA, QOI, farbfeld, HDR | to write | 3 | small, mostly independent formats |
 | GIF | to write | 4 | LZW, palette, animation, colour quantisation |
 | JPEG | to write | 5 | baseline and progressive decode, quality/subsampling encode |

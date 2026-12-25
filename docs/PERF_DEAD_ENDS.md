@@ -202,3 +202,36 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Réglages du choix des coefficients | aucun gain, 1,7 fois plus lent | | |
 | Blocs de 64×64 dans `Medium` ; poids fixe de la chroma | 0 sur les photos ; pas d'aide | | |
 | Baisser la qualité des couleurs pour les images de synthèse | pas fait | le retard ne vient que du SSIM de la luminance seule ; avec les couleurs, heifer est 14 à 24 % plus petit | |
+
+## PNG, décodeur
+
+Mesurer sur des fichiers écrits par libpng, `png` ou `oxipng`. Des images enregistrées par Pillow au niveau 1 n'ont que des codes fixes et ne disent rien des vrais fichiers.
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| Filtres défaits sur 4 lignes à la fois, au lieu de 16 | 5,2 cycles par pixel au lieu de 4 à 5, 7,3 quand les filtres sont mélangés | trop peu de pixels par vecteur | |
+| 8 lignes en deux groupes de 4 | 8,5 cycles par pixel dans le décodeur, contre 4,1 à 5,0 en essai isolé | LLVM revient au code sans vecteurs | |
+| 32 lignes à la fois | 3,1 à 3,6 en essai isolé, 0 dans le décodeur | sort du cache | |
+| Deflate : deux littéraux par entrée dans tous les blocs | 1,05 à 1,28 là où peu de codes tiennent à deux dans 11 bits | table plus chère à remplir | gardé seulement où les longueurs des codes disent que ça paie |
+| Les mêmes choisis selon la part de littéraux | TIFF sans prédicteur : +7 à +14 % | cette part ne dit pas si deux codes tiennent | |
+| Deflate : 9 bits pour les distances | 1,00 à 1,01 | | |
+| Tables : sans branche sur les symboles absents, chemin court pour les longueurs seules | 1,00 à 1,02 | | |
+| Deuxième thread sous 2,36 Mo | jusqu'à 1,29 fois plus lent | le passage des morceaux coûte plus que le travail | |
+
+## PNG, encodeur
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| `Fast` avec des chaînes de 4 positions | taille -2,8 %, 2,8 fois plus de cycles | | un réglage entre `Fast` et `Medium` est demandé |
+| `Fast` : deux positions par case, ou deux tables (8 et 5 octets) | taille +0,1 et +1,3 %, plus lent | | |
+| `Fast` : filtre choisi une ligne sur deux | taille +0,2 %, temps -2 % | | |
+| `Medium` : prix fixe d'une correspondance (10, 12,5 ou 15 bits) | ce qui aide les photos gonfle les textures | le bon prix dépend de ce que les correspondances font gagner | |
+| `Medium` : ce prix tiré du nombre de positions trouvées | photos +0,8 à +2 % | | |
+| `Medium` : chaînes sur 4 octets au lieu de 5 | même taille, +15 % de cycles | | |
+| `Medium` : profondeur doublée | taille -0,2 %, temps +34 % | | |
+| `Medium` : aucune position sautée dans le bruit | photos : taille -0,1 %, 2,4 fois plus de cycles | | |
+| `Slow` : 7 passes au lieu de 4 | taille -0,2 % | | |
+| `Slow` : arbre de profondeur 256 au lieu de 64 | taille -0,1 % | | |
+| `Slow` : correspondances trop chères écartées d'avance | temps -8 %, taille +0,15 % | | |
+| `Slow` : une seule façon de filtrer au lieu de huit | taille +1,7 % | | |
+| Palette rangée par couleurs voisines au lieu de la clarté | 4 images sur 13 plus petites (-6,6 % au mieux), 7 plus grosses (+53 % au pire) | | les deux ordres sont essayés et le meilleur gardé |

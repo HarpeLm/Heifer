@@ -1,0 +1,18 @@
+[package]
+name = "heifer-deflate"
+description = "Pure-Rust Deflate and zlib compression and decompression for the Heifer codecs — no dependencies, no unsafe code"
+readme = "README.md"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/heifer-deflate"
+keywords = ["deflate", "zlib", "compression"]
+categories = ["compression"]
+
+[dependencies]
+
+[lints]
+workspace = true

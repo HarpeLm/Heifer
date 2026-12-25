@@ -8,7 +8,10 @@
 //! output is identical.
 
 // Without one of these features, some functions do not look at the start of `reader` themselves.
-#![cfg_attr(not(all(feature = "webp", feature = "tiff")), allow(unused_mut))]
+#![cfg_attr(
+    not(all(feature = "webp", feature = "tiff", feature = "png")),
+    allow(unused_mut)
+)]
 
 use crate::control::ControlExt as _;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +21,8 @@ use heifer_isobmff::boxes::{ConstructionMethod, Extent, ItemReference, Property}
 use heifer_isobmff::track::Track;
 use heifer_isobmff::{HeifFile, ItemId};
 
+#[cfg(feature = "png")]
+use crate::png;
 #[cfg(feature = "tiff")]
 use crate::tiff;
 #[cfg(feature = "webp")]
@@ -82,7 +87,7 @@ impl From<Error> for ReadError {
     }
 }
 
-/// Decodes the primary image of a HEIF file, a WebP file, or the first page of a TIFF file.
+/// Decodes the primary image of a HEIF file, a WebP or PNG file, or the first page of a TIFF file.
 fn decode_primary<R: Read + Seek, S: Sample>(
     mut reader: R,
     options: &Options,
@@ -99,6 +104,10 @@ fn decode_primary<R: Read + Seek, S: Sample>(
     #[cfg(feature = "tiff")]
     if let Some(bytes) = tiff::read(&mut reader)? {
         return Ok(tiff::decode(&bytes, options, color)?);
+    }
+    #[cfg(feature = "png")]
+    if let Some(bytes) = png::read(&mut reader)? {
+        return Ok(png::decode(&bytes, options, color)?);
     }
     let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
     let file = loaded.file()?;
@@ -337,6 +346,10 @@ fn decode_preview<R: Read + Seek>(
     if let Some(bytes) = tiff::read(&mut reader)? {
         return Ok(tiff::decode_preview(&bytes, options)?);
     }
+    #[cfg(feature = "png")]
+    if let Some(bytes) = png::read(&mut reader)? {
+        return Ok(png::decode_preview(&bytes, options)?);
+    }
     let loaded = Loaded::read_controlled(reader, Need::PrimaryImage, control)?;
     let file = loaded.file()?;
     let id = file.primary_id;
@@ -406,6 +419,10 @@ pub fn read_metadata_reader<R: Read + Seek>(mut reader: R) -> Result<Metadata, R
     #[cfg(feature = "tiff")]
     if let Some(bytes) = tiff::read(&mut reader)? {
         return Ok(tiff::read_metadata(&bytes)?);
+    }
+    #[cfg(feature = "png")]
+    if let Some(bytes) = png::read(&mut reader)? {
+        return Ok(png::read_metadata(&bytes)?);
     }
     let loaded = Loaded::read(reader, Need::Metadata)?;
     let file = loaded.file()?;
@@ -535,6 +552,10 @@ pub fn read_sequence_reader<R: Read + Seek>(
     if format::is_tiff(&format::peek(&mut reader)?) {
         return Ok(None);
     }
+    #[cfg(feature = "png")]
+    if let Some(bytes) = png::read(&mut reader)? {
+        return Ok(png::read_sequence(&bytes)?);
+    }
     format::refuse(&format::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;
     let head = top_level_boxes(&mut reader, end, true)?;
@@ -562,14 +583,16 @@ fn read_sample_from_reader<R: Read + Seek>(
 }
 
 /// Streaming decoder for an image sequence (`.heics` / `.avis`) reading sample payloads lazily
-/// from a `Read + Seek` source without buffering the entire file. A WebP file, whose animations
-/// are much smaller, is read whole at first.
+/// from a `Read + Seek` source without buffering the entire file. WebP and PNG files,
+/// whose animations are much smaller, are read whole at first.
 pub struct SequenceReader<R>(Frames<R>);
 
 enum Frames<R> {
     Track(Box<TrackReader<R>>),
     #[cfg(feature = "webp")]
     WebP(webp::Frames),
+    #[cfg(feature = "png")]
+    Png(png::Frames<'static>),
 }
 
 impl<R> std::fmt::Debug for SequenceReader<R> {
@@ -581,6 +604,8 @@ impl<R> std::fmt::Debug for SequenceReader<R> {
                 .field("next", &frames.next),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => debug.field("len", &frames.len()),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => debug.field("len", &frames.len()),
         };
         debug.finish_non_exhaustive()
     }
@@ -600,6 +625,11 @@ impl<R: Read + Seek> SequenceReader<R> {
             let frames = webp::Frames::new(&bytes, options, control)?;
             return Ok(Self(Frames::WebP(frames.ok_or_else(no_sequence)?)));
         }
+        #[cfg(feature = "png")]
+        if let Some(bytes) = png::read(&mut reader)? {
+            let frames = png::Frames::new(bytes, options, control)?;
+            return Ok(Self(Frames::Png(frames.ok_or_else(no_sequence)?)));
+        }
         let frames = open_track_reader(reader, 0, options, control.cloned())?;
         Ok(Self(Frames::Track(Box::new(frames))))
     }
@@ -610,6 +640,8 @@ impl<R: Read + Seek> SequenceReader<R> {
             Frames::Track(frames) => frames.order.len(),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.len(),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.len(),
         }
     }
 
@@ -627,6 +659,8 @@ impl<R: Read + Seek> Iterator for SequenceReader<R> {
             Frames::Track(frames) => frames.next(),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.next().map(|frame| Ok(frame?)),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.next().map(|frame| Ok(frame?)),
         }
     }
 }
@@ -903,6 +937,11 @@ fn decode_sequence_reader_frame_inner<R: Read + Seek>(
         let frame = webp::decode_frame(&bytes, index, options, control.as_ref())?;
         return Ok(frame.ok_or_else(no_sequence)?);
     }
+    #[cfg(feature = "png")]
+    if let Some(bytes) = png::read(&mut reader)? {
+        let frame = png::decode_frame(&bytes, index, options, control.as_ref())?;
+        return Ok(frame.ok_or_else(no_sequence)?);
+    }
     let mut seq = open_track_reader(reader, 0, options, control)?;
     let target = *seq
         .order
@@ -935,6 +974,10 @@ fn read_info_reader_inner<R: Read + Seek>(
     #[cfg(feature = "tiff")]
     if !require_primary && let Some(bytes) = tiff::read(&mut reader)? {
         return Ok(tiff::read_info(&bytes)?);
+    }
+    #[cfg(feature = "png")]
+    if !require_primary && let Some(bytes) = png::read(&mut reader)? {
+        return Ok(png::read_info(&bytes)?);
     }
     format::refuse(&format::peek(&mut reader)?)?;
     let end = reader.seek(SeekFrom::End(0))?;

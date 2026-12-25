@@ -8,6 +8,8 @@ use heifer_isobmff::{
     MetadataAction, MetadataUpdate, RemuxError, TransformAction,
 };
 
+#[cfg(feature = "png")]
+use crate::png;
 #[cfg(feature = "tiff")]
 use crate::tiff;
 #[cfg(feature = "webp")]
@@ -107,6 +109,10 @@ pub fn read_metadata(bytes: &[u8]) -> Result<Metadata, Error> {
     if format::is_tiff(bytes) {
         return tiff::read_metadata(bytes);
     }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return png::read_metadata(bytes);
+    }
     let file = format::heif(bytes)?;
     item_metadata(&file, file.primary_id)
 }
@@ -165,6 +171,10 @@ pub fn read_iptc(bytes: &[u8]) -> Result<Option<Vec<u8>>, Error> {
     #[cfg(feature = "tiff")]
     if format::is_tiff(bytes) {
         return Ok(exif_iptc(tiff::read_metadata(bytes)?.exif));
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return Ok(exif_iptc(png::read_metadata(bytes)?.exif));
     }
     let file = format::heif(bytes)?;
     item_iptc(&file, file.primary_id)

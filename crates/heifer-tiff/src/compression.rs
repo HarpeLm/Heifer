@@ -7,7 +7,7 @@ use heifer_webp_dec::vp8;
 
 use crate::error::Error;
 use crate::tags::Compression;
-use crate::{deflate, fax, jpeg, lzma, lzw, old_jpeg, zstd};
+use crate::{fax, jpeg, lzma, lzw, old_jpeg, zstd};
 
 /// What some compressions need to know beyond their input.
 pub(crate) struct Context<'a> {
@@ -47,7 +47,9 @@ pub(crate) fn decompress(context: &Context<'_>, input: &[u8], out: &mut [u8]) ->
         }
         Compression::PackBits => decode_packbits(&input, out),
         Compression::Lzw => lzw::decode(&input, out),
-        Compression::Deflate => deflate::decode(&input, out),
+        Compression::Deflate => {
+            heifer_deflate::decode(&input, out).map_err(|_| Error::Decompression)
+        }
         Compression::Lzma => lzma::decode(&input, out),
         Compression::Zstd => zstd::decode(&input, out),
         Compression::CcittRle => fax(fax::Coding::Rows, out),
@@ -95,7 +97,7 @@ pub(crate) fn compress(
             }
         }
         Compression::Lzw => lzw::encode(input, out),
-        Compression::Deflate => deflate::encode(input, out),
+        Compression::Deflate => heifer_deflate::encode(input, out),
         other => return Err(Error::UnsupportedCompression(other.code())),
     }
     Ok(())

@@ -21,7 +21,9 @@ heifer-hevc-enc = { path = "crates/heifer-hevc-enc", version = "=1.10.0" }
 heifer-av1-enc = { path = "crates/heifer-av1-enc", version = "=1.10.0" }
 heifer-webp-dec = { path = "crates/heifer-webp-dec", version = "=1.0.0" }
 heifer-webp-enc = { path = "crates/heifer-webp-enc", version = "=1.0.0" }
+heifer-deflate = { path = "crates/heifer-deflate", version = "=1.0.0" }
 heifer-tiff = { path = "crates/heifer-tiff", version = "=1.0.0" }
+heifer-png = { path = "crates/heifer-png", version = "=1.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -58,6 +60,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.heifer-tiff]
+opt-level = 3
+
+[profile.dev.package.heifer-deflate]
+opt-level = 3
+
+[profile.dev.package.heifer-png]
 opt-level = 3
 
 # The profile that 'dist' will build with
