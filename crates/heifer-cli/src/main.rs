@@ -1320,7 +1320,16 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             let encoder = JpegEncoder::new_with_quality(&mut writer, args.quality.unwrap_or(90));
             // The encoder writes a damaged file if they are longer than a segment, as those of
             // TIFF files edited in Photoshop can be.
-            let fits = |exif: &Vec<u8>| exif.len() <= 65_527;
+            const MAX_EXIF: usize = 65_527;
+            let fits = |exif: &Vec<u8>| exif.len() <= MAX_EXIF;
+            let mut exif = exif;
+            // Sony cameras leave tens of kilobytes that no tag refers to at the end.
+            if let Some(exif) = &mut exif
+                && let Some(end) = heifer::Exif::parse(exif).and_then(|e| e.referenced_len())
+                && end <= MAX_EXIF
+            {
+                exif.truncate(MAX_EXIF);
+            }
             if exif.as_ref().is_some_and(|exif| !fits(exif)) {
                 eprintln!("{}: EXIF data too long for JPEG, left out", input.display());
             }
