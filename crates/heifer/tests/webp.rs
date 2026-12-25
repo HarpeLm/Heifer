@@ -329,12 +329,12 @@ mod with_the_feature {
             assert!(heifer::decode_with_options(&bytes, &exact).is_ok());
             let error = heifer::decode_with_options(&bytes, &small).unwrap_err();
             assert!(
-                matches!(error, Error::Invalid("image size is zero or too large")),
+                matches!(error, Error::LimitExceeded("image exceeds size limit")),
                 "{error}"
             );
             let error = heifer::decode_rgba8(&bytes, &no_memory).unwrap_err();
             assert!(
-                matches!(error, Error::Invalid("image exceeds size limit")),
+                matches!(error, Error::LimitExceeded("image exceeds size limit")),
                 "{error}"
             );
         }
