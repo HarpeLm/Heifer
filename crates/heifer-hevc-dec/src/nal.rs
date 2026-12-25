@@ -227,21 +227,32 @@ pub fn access_units(stream: &[u8]) -> Vec<&[u8]> {
     let mut units = Vec::new();
     let mut unit_start = 0;
     let mut has_slice = false;
+    let mut last_vcl_layer_id: Option<u8> = None;
     // Start of the first NAL unit after the slices that opens the next access unit.
     let mut next_start: Option<usize> = None;
     for &at in &starts {
         let Some(&b0) = stream.get(at + 3) else { break };
+        let b1 = stream.get(at + 4).copied().unwrap_or(1);
         let t = (b0 >> 1) & 63;
+        let layer_id = ((b0 & 1) << 5) | (b1 >> 3);
         if t <= 31 {
             let first = stream.get(at + 5).is_some_and(|b| b & 0x80 != 0);
-            if has_slice && (first || next_start.is_some()) {
+            if has_slice
+                && (next_start.is_some()
+                    || (first && last_vcl_layer_id.is_some_and(|prev| layer_id <= prev)))
+            {
                 let cut = next_start.unwrap_or(at);
                 units.push(&stream[unit_start..cut]);
                 unit_start = cut;
             }
             next_start = None;
             has_slice = true;
-        } else if has_slice && !matches!(t, 36..=38 | 40 | 45..=47) && next_start.is_none() {
+            last_vcl_layer_id = Some(layer_id);
+        } else if has_slice
+            && layer_id == 0
+            && !matches!(t, 36..=38 | 40 | 45..=47)
+            && next_start.is_none()
+        {
             next_start = Some(at);
         }
     }
@@ -272,6 +283,32 @@ mod tests {
         assert_eq!(units[0], &s[..18]);
         assert_eq!(units[1], &s[18..]);
         assert!(access_units(&[]).is_empty());
+    }
+
+    #[test]
+    fn access_units_keep_multilayer_slices_together() {
+        let nal = |t: u8, layer: u8, payload: u8| -> Vec<u8> {
+            let b0 = (t << 1) | (layer >> 5);
+            let b1 = (layer << 3) | 1;
+            vec![0, 0, 1, b0, b1, payload]
+        };
+        // AU 0: VPS(L0), IDR(L0, first), SPS(L1), PPS(L1), P(L1, first), suffix SEI(L1)
+        // AU 1: TRAIL(L0, first), TRAIL(L1, first)
+        let s: Vec<u8> = [
+            nal(32, 0, 0x00),
+            nal(19, 0, 0x80),
+            nal(33, 1, 0x00),
+            nal(34, 1, 0x00),
+            nal(1, 1, 0x80),
+            nal(40, 1, 0x55),
+            nal(1, 0, 0x80),
+            nal(1, 1, 0x80),
+        ]
+        .concat();
+        let units = access_units(&s);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0], &s[..36]);
+        assert_eq!(units[1], &s[36..]);
     }
 
     #[test]
