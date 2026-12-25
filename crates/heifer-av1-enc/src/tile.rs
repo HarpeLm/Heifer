@@ -2715,7 +2715,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let cache = self.palettes.cache(plane, row, col, b.avail_u, b.avail_l);
         let size_ctx = palette_size_ctx(b.size);
         // The estimate misses a part of what the indices cost.
-        colors.best_palette(self.lambda, |p| {
+        colors.best_palette(self.lambda, &cache, |p| {
             1.15 * p.bits(&self.cdf, size_ctx, &cache, self.f.bit_depth)
         })
     }
