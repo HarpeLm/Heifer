@@ -17,9 +17,11 @@
 
 mod deflate;
 mod inflate;
+mod parts;
 
 pub use deflate::encode;
 pub use inflate::{copy, decode, decode_to_vec};
+pub use parts::{Level, encode_part, join_adler32};
 
 /// Why data could not be decompressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +141,38 @@ mod tests {
         assert!(round_trip(&vec![0; 1_000_000]) < 1_200);
         let pattern: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
         assert!(round_trip(&pattern) < 1_500);
+    }
+
+    #[test]
+    fn encoded_bytes_do_not_change() {
+        // Lengths and checksums of what version 1.0.0 of heifer-tiff wrote.
+        let mut state = 1u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let noise: Vec<u8> = (0..70_000).map(|_| random()).collect();
+        let mixed: Vec<u8> = (0..400_000usize)
+            .map(|at| match at / 1000 % 4 {
+                0 => 0,
+                1 => random().leading_zeros() as u8,
+                2 => ((at * at) >> 9) as u8 & 31,
+                _ => (at % 37) as u8,
+            })
+            .collect();
+        let results = [&noise[..], &mixed, &noise[..5]].map(|input| {
+            let mut encoded = Vec::new();
+            encode(input, &mut encoded);
+            (encoded.len(), adler32(&encoded))
+        });
+        assert_eq!(
+            results,
+            [
+                (70_021, 3_627_357_906),
+                (47_864, 888_598_023),
+                (13, 760_546_783)
+            ]
+        );
     }
 
     #[test]

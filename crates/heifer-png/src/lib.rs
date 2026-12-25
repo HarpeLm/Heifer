@@ -19,11 +19,14 @@ mod decode;
 mod encode;
 mod error;
 mod expand;
+mod filter;
 mod metadata;
 mod parallel;
 mod read_metadata;
+mod reduce;
 mod samples;
 mod unfilter;
+mod write_metadata;
 
 pub use animation::Animation;
 pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};

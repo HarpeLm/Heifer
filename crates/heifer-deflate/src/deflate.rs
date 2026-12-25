@@ -23,13 +23,11 @@ const SHORT_HASH_BITS: u32 = 13;
 /// Compresses `input` as a zlib stream, appended to `out`.
 pub fn encode(input: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x78, 0x9C]);
-    let mut writer = Writer {
-        out,
-        buffer: 0,
-        bits: 0,
-    };
+    let mut writer = Writer::new(out);
     let mut finder = Finder::new(input);
-    let mut block = Block::new(0);
+    let mut sequences = Vec::with_capacity(BLOCK_TOKENS);
+    // Start of the block, end of the last match, and number of literals and matches of the block.
+    let (mut start, mut matched, mut tokens) = (0, 0, 0);
     let mut at = 0;
     let mut found = (0, 0);
     while at < input.len() {
@@ -39,8 +37,8 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) {
             finder.find(at, 0, SEARCH_DEPTH)
         };
         found = (0, 0);
+        tokens += 1;
         if length < MIN_MATCH {
-            block.literal(input[at]);
             at += 1;
         } else {
             // A longer match one byte later is worth a literal.
@@ -52,7 +50,6 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) {
                 };
                 let next = finder.find(at + 1, length, depth);
                 if next.0 > length {
-                    block.literal(input[at]);
                     at += 1;
                     found = next;
                     continue;
@@ -61,16 +58,20 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) {
             } else {
                 finder.insert(at + 1..at + length);
             }
-            block.matched(length, distance);
+            sequences.push(Sequence::new(at - matched, length, distance));
             at += length;
+            matched = at;
         }
-        if block.tokens.len() >= BLOCK_TOKENS && at < input.len() {
-            block.write(&mut writer, &input[block.start..at], false);
-            block = Block::new(at);
+        if tokens >= BLOCK_TOKENS && at < input.len() {
+            sequences.push(Sequence::new(at - matched, 0, 0));
+            write_block(&mut writer, &input[start..at], &sequences, false);
+            sequences.clear();
+            (start, matched, tokens) = (at, at, 0);
         }
     }
-    block.write(&mut writer, &input[block.start..], true);
-    writer.align();
+    sequences.push(Sequence::new(at - matched, 0, 0));
+    write_block(&mut writer, &input[start..], &sequences, true);
+    writer.finish();
     out.extend_from_slice(&adler32(input).to_be_bytes());
 }
 
@@ -167,7 +168,7 @@ impl<'a> Finder<'a> {
 
 /// How many bytes, up to `longest`, are the same from `a` and from `b`.
 #[inline(always)]
-fn common_length(input: &[u8], a: usize, b: usize, longest: usize) -> usize {
+pub(crate) fn common_length(input: &[u8], a: usize, b: usize, longest: usize) -> usize {
     let mut length = 0;
     while length + 8 <= longest {
         let word = |at: usize| {
@@ -213,116 +214,200 @@ fn distance_symbol(distance: usize) -> usize {
     (2 * top + (value >> (top - 1) & 1)) as usize
 }
 
-/// The symbols of a block, and how often each one occurs.
-struct Block {
-    /// Position of its first byte in the input.
-    start: usize,
-    /// A literal, or a length in the high 16 bits and a distance in the low ones.
-    tokens: Vec<u32>,
-    literal_counts: [u32; 286],
-    distance_counts: [u32; 30],
+/// Bytes that stay as they are, then a match, if `length` is not 0.
+#[derive(Clone, Copy)]
+pub(crate) struct Sequence {
+    pub(crate) literals: u32,
+    pub(crate) length: u16,
+    pub(crate) distance: u16,
 }
 
-impl Block {
-    fn new(start: usize) -> Self {
+impl Sequence {
+    #[inline(always)]
+    pub(crate) fn new(literals: usize, length: usize, distance: usize) -> Self {
         Self {
-            start,
-            tokens: Vec::with_capacity(BLOCK_TOKENS),
-            literal_counts: [0; 286],
-            distance_counts: [0; 30],
+            literals: literals as u32,
+            length: length as u16,
+            distance: distance as u16,
         }
     }
+}
 
-    #[inline]
-    fn literal(&mut self, byte: u8) {
-        self.tokens.push(u32::from(byte));
-        self.literal_counts[usize::from(byte)] += 1;
-    }
+/// How often each symbol occurs in a block.
+#[derive(Clone)]
+pub(crate) struct Counts {
+    pub(crate) literals: [u32; 286],
+    pub(crate) distances: [u32; 30],
+}
 
-    #[inline]
-    fn matched(&mut self, length: usize, distance: usize) {
-        self.tokens.push((length as u32) << 16 | distance as u32);
-        self.literal_counts[257 + usize::from(LENGTH_SYMBOLS[length - MIN_MATCH])] += 1;
-        self.distance_counts[distance_symbol(distance)] += 1;
-    }
-
-    /// Writes the block, which codes `bytes`, in the shortest of its three forms.
-    fn write(&mut self, writer: &mut Writer<'_>, bytes: &[u8], last: bool) {
-        self.literal_counts[256] = 1;
-        let last = u64::from(last);
-        let literal_lengths = code_lengths::<286>(&self.literal_counts, 15);
-        let distance_lengths = code_lengths::<30>(&self.distance_counts, 15);
-        let header = Header::new(&literal_lengths, &distance_lengths);
-        let cost = |literals: &[u8], distances: &[u8]| -> usize {
-            let mut bits = 0;
-            for (symbol, &count) in self.literal_counts.iter().enumerate() {
-                let extra = if symbol > 256 {
-                    LENGTH_EXTRA[symbol - 257]
-                } else {
-                    0
-                };
-                bits += count as usize * usize::from(literals[symbol] + extra);
-            }
-            for (symbol, &count) in self.distance_counts.iter().enumerate() {
-                bits += count as usize * usize::from(distances[symbol] + DISTANCE_EXTRA[symbol]);
-            }
-            bits
+impl Counts {
+    /// The counts of `sequences`, which code `bytes`, and of the end of the block.
+    pub(crate) fn new(bytes: &[u8], sequences: &[Sequence]) -> Self {
+        let mut counts = Self {
+            literals: [0; 286],
+            distances: [0; 30],
         };
-        let fixed = fixed_lengths();
-        let dynamic_cost = header.bits + cost(&literal_lengths, &distance_lengths);
-        let fixed_cost = cost(&fixed, &[5; 30]);
-        let stored_cost = (bytes.len() + 5 * bytes.len().div_ceil(65535).max(1)) * 8;
-        if stored_cost < dynamic_cost.min(fixed_cost) {
-            let mut parts = bytes.chunks(65535).peekable();
-            while let Some(part) = parts.next() {
-                writer.put(last & u64::from(parts.peek().is_none()), 3);
-                writer.align();
-                let length = part.len() as u16;
-                writer.out.extend_from_slice(&length.to_le_bytes());
-                writer.out.extend_from_slice(&(!length).to_le_bytes());
-                writer.out.extend_from_slice(part);
+        // Four tables: the same byte twice in a row would wait for its own count.
+        let mut tables = [[0u32; 256]; 4];
+        let mut rest = bytes;
+        for sequence in sequences {
+            let (literals, others) = rest.split_at(sequence.literals as usize);
+            let (rows, end) = literals.as_chunks::<4>();
+            for row in rows {
+                for (table, &byte) in tables.iter_mut().zip(row) {
+                    table[usize::from(byte)] += 1;
+                }
             }
-        } else if fixed_cost <= dynamic_cost {
-            writer.put(last | 1 << 1, 3);
-            // All 288 lengths: the two symbols nobody uses still shift the codes of 9 bits.
-            self.write_tokens(writer, &fixed, &[5; 30]);
-        } else {
-            writer.put(last | 2 << 1, 3);
-            header.write(writer);
-            self.write_tokens(writer, &literal_lengths, &distance_lengths);
+            for &byte in end {
+                tables[0][usize::from(byte)] += 1;
+            }
+            let length = usize::from(sequence.length);
+            if length != 0 {
+                counts.literals[257 + usize::from(LENGTH_SYMBOLS[length - MIN_MATCH])] += 1;
+                counts.distances[distance_symbol(usize::from(sequence.distance))] += 1;
+            }
+            rest = &others[length..];
         }
+        for (byte, count) in counts.literals[..256].iter_mut().enumerate() {
+            *count = tables.iter().map(|table| table[byte]).sum();
+        }
+        counts.literals[256] = 1;
+        counts
     }
 
-    fn write_tokens(&self, writer: &mut Writer<'_>, literals: &[u8], distances: &[u8]) {
-        let mut literal_codes = [(0, 0); 512];
-        codes(literals, &mut literal_codes);
-        let mut distance_codes = [(0, 0); 32];
-        codes(distances, &mut distance_codes);
-        writer.out.reserve(self.tokens.len() * 2);
-        for &token in &self.tokens {
-            if token < 256 {
-                let (code, bits) = literal_codes[token as usize];
-                writer.put(u64::from(code), bits);
-                continue;
-            }
-            // At most 15 + 5 + 15 + 13 bits.
-            let (length, distance) = ((token >> 16) as usize, (token & 0xFFFF) as usize);
-            let symbol = usize::from(LENGTH_SYMBOLS[length - MIN_MATCH]);
-            let (code, mut bits) = literal_codes[257 + symbol];
-            let mut value = u64::from(code);
-            value |= ((length - usize::from(LENGTH_BASE[symbol])) as u64) << bits;
-            bits += u32::from(LENGTH_EXTRA[symbol]);
-            let symbol = distance_symbol(distance);
-            let (code, code_bits) = distance_codes[symbol];
-            value |= u64::from(code) << bits;
-            bits += code_bits;
-            value |= ((distance - usize::from(DISTANCE_BASE[symbol])) as u64) << bits;
-            bits += u32::from(DISTANCE_EXTRA[symbol]);
-            writer.put(value, bits);
+    /// The bits of the symbols with codes of these lengths.
+    fn cost(&self, literals: &[u8], distances: &[u8]) -> usize {
+        let mut bits = 0;
+        for (symbol, &count) in self.literals.iter().enumerate() {
+            let extra = if symbol > 256 {
+                LENGTH_EXTRA[symbol - 257]
+            } else {
+                0
+            };
+            bits += count as usize * usize::from(literals[symbol] + extra);
         }
-        let (code, bits) = literal_codes[256];
-        writer.put(u64::from(code), bits);
+        for (symbol, &count) in self.distances.iter().enumerate() {
+            bits += count as usize * usize::from(distances[symbol] + DISTANCE_EXTRA[symbol]);
+        }
+        bits
     }
+}
+
+/// Writes `sequences`, which code `bytes`, in the shortest of the three forms of a block.
+pub(crate) fn write_block(
+    writer: &mut Writer<'_>,
+    bytes: &[u8],
+    sequences: &[Sequence],
+    last: bool,
+) {
+    write_counted_block(
+        writer,
+        bytes,
+        sequences,
+        &Counts::new(bytes, sequences),
+        last,
+    );
+}
+
+/// Like [`write_block`], with the counts of the block.
+pub(crate) fn write_counted_block(
+    writer: &mut Writer<'_>,
+    bytes: &[u8],
+    sequences: &[Sequence],
+    counts: &Counts,
+    last: bool,
+) {
+    let last = u64::from(last);
+    let literal_lengths = code_lengths::<286>(&counts.literals, 15);
+    let distance_lengths = code_lengths::<30>(&counts.distances, 15);
+    let header = Header::new(&literal_lengths, &distance_lengths);
+    let fixed = fixed_lengths();
+    let dynamic_cost = header.bits + counts.cost(&literal_lengths, &distance_lengths);
+    let fixed_cost = counts.cost(&fixed, &[5; 30]);
+    let stored_cost = (bytes.len() + 5 * bytes.len().div_ceil(65535).max(1)) * 8;
+    if stored_cost < dynamic_cost.min(fixed_cost) {
+        let mut parts = bytes.chunks(65535).peekable();
+        while let Some(part) = parts.next() {
+            writer.stored(part, last != 0 && parts.peek().is_none());
+        }
+    } else if fixed_cost <= dynamic_cost {
+        writer.reserve(3 + fixed_cost);
+        writer.put(last | 1 << 1, 3);
+        // All 288 lengths: the two symbols nobody uses still shift the codes of 9 bits.
+        write_sequences(writer, bytes, sequences, &fixed, &[5; 30]);
+    } else {
+        writer.reserve(3 + dynamic_cost);
+        writer.put(last | 2 << 1, 3);
+        header.write(writer);
+        write_sequences(
+            writer,
+            bytes,
+            sequences,
+            &literal_lengths,
+            &distance_lengths,
+        );
+    }
+}
+
+fn write_sequences(
+    writer: &mut Writer<'_>,
+    bytes: &[u8],
+    sequences: &[Sequence],
+    literals: &[u8],
+    distances: &[u8],
+) {
+    let mut literal_codes = [(0, 0); 512];
+    codes(literals, &mut literal_codes);
+    let mut distance_codes = [(0, 0); 32];
+    codes(distances, &mut distance_codes);
+    // The codes of the lengths with their extra bits.
+    let mut length_codes = [(0u32, 0u32); 256];
+    for ((entry, &symbol), length) in length_codes.iter_mut().zip(&LENGTH_SYMBOLS).zip(3u32..) {
+        let symbol = usize::from(symbol);
+        let (code, bits) = literal_codes[257 + symbol];
+        let extra = length - u32::from(LENGTH_BASE[symbol]);
+        *entry = (
+            u32::from(code) | extra << bits,
+            bits + u32::from(LENGTH_EXTRA[symbol]),
+        );
+    }
+    // Four codes of 14 bits fit in the writer with the 7 bits that may be left in it.
+    let short = literals[..256].iter().all(|&length| length <= 14);
+    let mut rest = bytes;
+    for sequence in sequences {
+        let (run, others) = rest.split_at(sequence.literals as usize);
+        let (rows, end) = if short {
+            run.as_chunks::<4>()
+        } else {
+            (&[][..], run)
+        };
+        for row in rows {
+            for &byte in row {
+                let (code, bits) = literal_codes[usize::from(byte)];
+                writer.add(u64::from(code), bits);
+            }
+            writer.flush();
+        }
+        for &byte in end {
+            let (code, bits) = literal_codes[usize::from(byte)];
+            writer.put(u64::from(code), bits);
+        }
+        let length = usize::from(sequence.length);
+        if length != 0 {
+            // At most 15 + 5 + 15 + 13 bits.
+            let (code, bits) = length_codes[length - MIN_MATCH];
+            writer.add(u64::from(code), bits);
+            let distance = usize::from(sequence.distance);
+            let symbol = distance_symbol(distance);
+            let (code, bits) = distance_codes[symbol];
+            writer.add(u64::from(code), bits);
+            let extra = distance - usize::from(DISTANCE_BASE[symbol]);
+            writer.put(extra as u64, u32::from(DISTANCE_EXTRA[symbol]));
+        }
+        rest = &others[length..];
+    }
+    let (code, bits) = literal_codes[256];
+    writer.put(u64::from(code), bits);
 }
 
 /// The code lengths of a dynamic block, run-length and Huffman coded.
@@ -491,39 +576,73 @@ fn codes(lengths: &[u8], table: &mut [(u16, u32)]) {
 }
 
 /// LSB-first bits.
-struct Writer<'a> {
+pub(crate) struct Writer<'a> {
     out: &'a mut Vec<u8>,
+    /// Where the next byte goes: `out` has some room after it.
+    at: usize,
     buffer: u64,
     bits: u32,
 }
 
-impl Writer<'_> {
-    /// Appends the low `bits` bits of `value`, at most 48.
-    #[inline(always)]
-    fn put(&mut self, value: u64, bits: u32) {
-        if self.bits + bits >= 64 {
-            self.flush();
+impl<'a> Writer<'a> {
+    pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            at: out.len(),
+            out,
+            buffer: 0,
+            bits: 0,
         }
+    }
+
+    /// Makes room for `bits` more bits.
+    fn reserve(&mut self, bits: usize) {
+        self.out.resize(self.at + bits / 8 + 16, 0);
+    }
+
+    /// Appends the low `bits` bits of `value`. No more than 63 may wait for [`Self::flush`].
+    #[inline(always)]
+    fn add(&mut self, value: u64, bits: u32) {
         self.buffer |= value << self.bits;
         self.bits += bits;
     }
 
     /// Writes the whole bytes, leaving less than 8 bits.
-    #[inline]
+    #[inline(always)]
     fn flush(&mut self) {
-        let bytes = self.bits as usize / 8;
-        self.out
-            .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
-        self.buffer >>= 8 * bytes;
-        self.bits %= 8;
+        self.out[self.at..self.at + 8].copy_from_slice(&self.buffer.to_le_bytes());
+        self.at += self.bits as usize / 8;
+        self.buffer >>= self.bits & !7;
+        self.bits &= 7;
     }
 
-    /// Pads with zeros to a whole byte.
-    fn align(&mut self) {
+    #[inline(always)]
+    fn put(&mut self, value: u64, bits: u32) {
+        self.add(value, bits);
         self.flush();
-        if self.bits > 0 {
-            self.out.push(self.buffer as u8);
-        }
+    }
+
+    /// Writes a stored block of at most 65535 bytes.
+    pub(crate) fn stored(&mut self, bytes: &[u8], last: bool) {
+        self.reserve(16);
+        self.put(u64::from(last), 3);
+        self.align();
+        let length = bytes.len() as u16;
+        self.out.truncate(self.at);
+        self.out.extend_from_slice(&length.to_le_bytes());
+        self.out.extend_from_slice(&(!length).to_le_bytes());
+        self.out.extend_from_slice(bytes);
+        self.at = self.out.len();
+    }
+
+    /// Pads with zeros to a whole byte. The bits left are in `out` already.
+    fn align(&mut self) {
+        self.at += usize::from(self.bits > 0);
         (self.buffer, self.bits) = (0, 0);
+    }
+
+    /// Ends the data on a whole byte.
+    pub(crate) fn finish(mut self) {
+        self.align();
+        self.out.truncate(self.at);
     }
 }
