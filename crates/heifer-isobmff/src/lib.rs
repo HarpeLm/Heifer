@@ -30,7 +30,7 @@ pub use remux::{
 };
 
 /// Errors produced while parsing or writing a container.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The input ended before a complete structure could be read.
