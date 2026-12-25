@@ -7,7 +7,9 @@
 //! supported, with short- and long-term reference pictures. Multi-view (MV-HEVC) access units
 //! are decoded with [`SequenceDecoder::decode_layers`].
 
-use crate::Error;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck, picture_threads};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
@@ -19,6 +21,7 @@ use crate::sei::{PicTiming, parse_pic_timing, parse_picture_hash};
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
 use crate::syntax::{Picture, decode_slice_segment};
 use crate::wavefront;
+use crate::{Cancel, Error};
 
 /// A decoded picture of one layer/view returned by [`SequenceDecoder::decode_layers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +84,7 @@ pub struct SequenceDecoder {
     pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
     /// Facts about the last decoded picture, for output in display order.
     last: LastPicture,
+    cancel: Cancel,
 }
 
 /// The last decoded picture: its POC, whether it started a new coded video sequence, whether
@@ -105,6 +109,12 @@ impl SequenceDecoder {
             options,
             ..Self::default()
         }
+    }
+
+    /// Decoding fails with [`Error::Cancelled`] soon after `flag` becomes `true`: it is read at
+    /// each row of coding tree blocks.
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = Cancel(Some(flag));
     }
 
     /// Adds the parameter sets (VPS, SPS, PPS) of an Annex B stream, such as the NAL units of
@@ -862,8 +872,12 @@ impl SequenceDecoder {
             let (pps, sps) = self
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
-            let (pic, recon) =
-                state.get_or_insert_with(|| (Picture::new(sps, pps), Reconstructor::new(sps, pps)));
+            let (pic, recon) = state.get_or_insert_with(|| {
+                let mut state = (Picture::new(sps, pps), Reconstructor::new(sps, pps));
+                state.0.cancel = self.cancel.clone();
+                state.1.cancel = self.cancel.clone();
+                state
+            });
             if !std::ptr::eq(pic.sps, sps) || !std::ptr::eq(pic.pps, pps) {
                 return Err(Error::Invalid(
                     "slices of one picture use different parameter sets",
@@ -974,7 +988,9 @@ impl SequenceDecoder {
         if !pic.is_complete() {
             return Err(Error::Invalid("picture is incomplete"));
         }
-        Ok(recon.finish_with_motion(self.options.skip_loop_filters, poc))
+        let finished = recon.finish_with_motion(self.options.skip_loop_filters, poc);
+        self.cancel.check()?;
+        Ok(finished)
     }
 }
 
