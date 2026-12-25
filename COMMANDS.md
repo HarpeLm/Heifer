@@ -112,6 +112,14 @@ cargo build --release -p heifer-hevc-dec --example decode
 ```
 
 ```bash
+# 1519 pictures read, 2960 encoded: the same results on every system.
+./scripts/fetch-corpus.sh        # about 240 MB from GitHub
+cargo test --release -p heifer -p heifer-hevc-enc --all-features --test corpus
+# HEIFER_FFMPEG=$(command -v ffmpeg) also checks that ffmpeg decodes what we encode.
+# After a change that is meant to change results, HEIFER_WRITE_CORPUS=1 records them again.
+```
+
+```bash
 # Regenerate the small AV1 test streams (needs ffmpeg, aomenc, aomdec).
 ./scripts/make-av1-streams.sh
 ```
