@@ -15,6 +15,8 @@ use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
 use crate::color::{ColorParams, effective_rgb_depth, frame_to_rgba_sized};
+#[cfg(feature = "png")]
+use crate::png;
 #[cfg(feature = "webp")]
 use crate::webp;
 use crate::{DecodeControl, Error, Image, Options, format};
@@ -25,7 +27,7 @@ use crate::{DecodeControl, Error, Image, Options, format};
 pub struct FrameInfo {
     /// How long the frame is shown, in seconds.
     pub duration: f64,
-    /// Whether the frame decodes on its own (a sync sample). For WebP, whether it is the first
+    /// Whether the frame decodes on its own (a sync sample). For WebP and PNG, whether it is the first
     /// one or replaces the whole canvas.
     pub keyframe: bool,
 }
@@ -34,7 +36,7 @@ pub struct FrameInfo {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SequenceInfo {
-    /// Track ID of the sequence; 0 for WebP, which has no tracks.
+    /// Track ID of the sequence; 0 for WebP and PNG, which have no tracks.
     pub track_id: u32,
     /// Picture width.
     pub width: u32,
@@ -49,7 +51,8 @@ pub struct SequenceInfo {
     /// WebP: see [`loop_count`](Self::loop_count).
     pub repeats_forever: bool,
     /// How many times to play the [`frames`](Self::frames), `0` for ever, as
-    /// `EncodeOptions::loop_count` takes it. Only WebP gives other values than 0 and 1.
+    /// `EncodeOptions::loop_count` takes it. Only WebP and PNG give other values than 0
+    /// and 1.
     pub loop_count: u16,
 }
 
@@ -150,7 +153,7 @@ pub(crate) fn sequence_summary(
 }
 
 /// The main image sequence of a HEIF file, or `None` if it has none. With the `webp` feature,
-/// also the animation of a WebP file. TIFF files have none.
+/// also the animation of a WebP file, and with `png`, of a PNG file. TIFF files have none.
 pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
     #[cfg(feature = "webp")]
     if format::is_webp(bytes) {
@@ -159,6 +162,10 @@ pub fn read_sequence(bytes: &[u8]) -> Result<Option<SequenceInfo>, Error> {
     #[cfg(feature = "tiff")]
     if format::is_tiff(bytes) {
         return Ok(None);
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return png::read_sequence(bytes);
     }
     let Some(track) = main_track(bytes)? else {
         return Ok(None);
@@ -256,6 +263,10 @@ fn decode_sequence_frame_impl(
     #[cfg(feature = "webp")]
     if format::is_webp(bytes) {
         return webp::decode_frame(bytes, index, options, control.as_ref())?.ok_or(NO_SEQUENCE);
+    }
+    #[cfg(feature = "png")]
+    if format::is_png(bytes) {
+        return png::decode_frame(bytes, index, options, control.as_ref())?.ok_or(NO_SEQUENCE);
     }
     let track = main_track(bytes)?.ok_or(NO_SEQUENCE)?;
     let (sample, _) = *track
@@ -397,6 +408,8 @@ enum Frames<'a> {
     Track(Box<TrackFrames<'a>>),
     #[cfg(feature = "webp")]
     WebP(webp::Frames),
+    #[cfg(feature = "png")]
+    Png(png::Frames<'a>),
 }
 
 impl<'a> SequenceFrames<'a> {
@@ -411,6 +424,11 @@ impl<'a> SequenceFrames<'a> {
             let frames = webp::Frames::new(&bytes, options, control)?.ok_or(NO_SEQUENCE)?;
             return Ok(Self(Frames::WebP(frames)));
         }
+        #[cfg(feature = "png")]
+        if format::is_png(&bytes) {
+            let frames = png::Frames::new(bytes, options, control)?.ok_or(NO_SEQUENCE)?;
+            return Ok(Self(Frames::Png(frames)));
+        }
         let track = main_track(&bytes)?.ok_or(NO_SEQUENCE)?;
         let frames = TrackFrames::new(bytes, track, 0, options, control.cloned())?;
         Ok(Self(Frames::Track(Box::new(frames))))
@@ -422,6 +440,8 @@ impl<'a> SequenceFrames<'a> {
             Frames::Track(frames) => frames.order.len(),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.len(),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.len(),
         }
     }
 
@@ -440,6 +460,8 @@ impl std::fmt::Debug for SequenceFrames<'_> {
                 .field("next", &frames.next),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => debug.field("len", &frames.len()),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => debug.field("len", &frames.len()),
         };
         debug.finish_non_exhaustive()
     }
@@ -453,6 +475,8 @@ impl Iterator for SequenceFrames<'_> {
             Frames::Track(frames) => frames.next(),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.next(),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.next(),
         }
     }
 
@@ -461,6 +485,8 @@ impl Iterator for SequenceFrames<'_> {
             Frames::Track(frames) => frames.size_hint(),
             #[cfg(feature = "webp")]
             Frames::WebP(frames) => frames.size_hint(),
+            #[cfg(feature = "png")]
+            Frames::Png(frames) => frames.size_hint(),
         }
     }
 }
