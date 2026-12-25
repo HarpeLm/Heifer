@@ -17,6 +17,7 @@
 
 use crate::ItemId;
 use crate::boxes::{Av1Config, ColorInfo, HevcConfig};
+use crate::mini::orientation_transforms;
 
 /// `auxC` type of alpha planes.
 pub const ALPHA_URN: &str = "urn:mpeg:hevc:2015:auxid:1";
@@ -1017,6 +1018,31 @@ impl HeifWriter {
         );
     }
 
+    /// Shows an image already added, with its thumbnails and auxiliary images, as an EXIF
+    /// orientation says (1 to 8, or else it changes nothing): with `irot` and `imir` properties.
+    /// To call after the other properties and the references of these images are added.
+    pub fn add_orientation(&mut self, image: ItemId, orientation: u16) {
+        let (quarters, mirror) = orientation_transforms(orientation);
+        let rotation = (quarters != 0).then(|| make_box(b"irot", |b| b.push(quarters)));
+        let mirror = mirror.map(|top_bottom| make_box(b"imir", |b| b.push(u8::from(!top_bottom))));
+        let mut images = vec![image];
+        let mut next = 0;
+        while let Some(&id) = images.get(next) {
+            next += 1;
+            for (kind, from, to) in &self.references {
+                if matches!(kind, b"thmb" | b"auxl") && to.contains(&id) && !images.contains(from) {
+                    images.push(*from);
+                }
+            }
+        }
+        for transform in rotation.into_iter().chain(mirror) {
+            let index = self.property(transform);
+            for item in self.items.iter_mut().filter(|i| images.contains(&i.id)) {
+                item.properties.push((index, true));
+            }
+        }
+    }
+
     /// Adds a reference of type `ref_type` from `from` to `to` (`iref`).
     pub fn add_reference(&mut self, ref_type: [u8; 4], from: ItemId, to: &[ItemId]) {
         self.references.push((ref_type, from, to.to_vec()));
@@ -1517,6 +1543,42 @@ mod tests {
         assert_eq!(file.image_size(grid).unwrap(), Some((1500, 1000)));
         // The tiles share one `hvcC` and one `ispe`.
         assert_eq!(file.properties.len(), 4);
+    }
+
+    #[test]
+    fn orientations_reach_the_thumbnail_and_the_alpha_plane() {
+        use Property::{Mirror, Rotation};
+        let slices = [vec![0x26, 1, 0xAA]];
+        let spec = || ImageSpec::new(64, 48, config(1), &slices);
+        for (orientation, expected) in [
+            (0, vec![]),
+            (1, vec![]),
+            (4, vec![Mirror(true)]),
+            (5, vec![Rotation(1), Mirror(true)]),
+            (6, vec![Rotation(3)]),
+            (7, vec![Rotation(1), Mirror(false)]),
+            (9, vec![]),
+        ] {
+            let mut w = HeifWriter::new();
+            let other = w.add_image(&spec());
+            let image = w.add_image(&spec());
+            let alpha = w.add_alpha(image, &spec());
+            let thumbnail = w.add_image(&spec());
+            w.add_reference(*b"thmb", thumbnail, &[image]);
+            let thumbnail_alpha = w.add_alpha(thumbnail, &spec());
+            w.add_orientation(image, orientation);
+            let bytes = w.finish();
+            let file = HeifFile::parse(&bytes).unwrap();
+            let transforms = |id| -> Vec<_> {
+                let properties = file.item_properties(id).unwrap();
+                let transforms = properties.filter(|p| matches!(p, Rotation(_) | Mirror(_)));
+                transforms.cloned().collect()
+            };
+            for id in [image, alpha, thumbnail, thumbnail_alpha] {
+                assert_eq!(transforms(id), expected, "{orientation}");
+            }
+            assert_eq!(transforms(other), []);
+        }
     }
 
     #[test]
