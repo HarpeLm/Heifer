@@ -226,6 +226,13 @@ mod tag {
     pub const GPS_IFD: u16 = 0x8825;
     pub const DATE_TIME_ORIGINAL: u16 = 0x9003;
     pub const MAKER_NOTE: u16 = 0x927C;
+    pub const INTEROP_IFD: u16 = 0xA005;
+    pub const SUB_IFDS: u16 = 0x014A;
+    pub const STRIP_OFFSETS: u16 = 0x0111;
+    pub const TILE_OFFSETS: u16 = 0x0144;
+    /// Position and length of the JPEG thumbnail.
+    pub const THUMBNAIL: u16 = 0x0201;
+    pub const THUMBNAIL_LEN: u16 = 0x0202;
     /// XMP packet, written into IFD0 by some tools (`0x02BC`).
     pub const XMP: u16 = 0x02BC;
     /// IPTC-NAA block, written into IFD0 by some tools.
@@ -434,6 +441,48 @@ impl<'a> Exif<'a> {
     /// Whether the image has GPS information.
     pub fn has_gps(&self) -> bool {
         self.long(self.ifd0, tag::GPS_IFD).is_some()
+    }
+
+    /// Length of the data up to the last byte that its tags refer to. What comes after it can be
+    /// cut, to fit in a JPEG file for example: some cameras leave tens of kilobytes there.
+    ///
+    /// `None` if a tag refers to missing data, or to data that this method does not follow.
+    pub fn referenced_len(&self) -> Option<usize> {
+        let mut ifds = vec![self.ifd0];
+        let (mut end, mut at) = (0, 0);
+        while let Some(&ifd) = ifds.get(at) {
+            let entries = usize::from(self.u16(ifd)?);
+            let entries_end = ifd.checked_add(2 + 12 * entries)?;
+            end = end.max(entries_end + 4);
+            // The one after the main image is for the thumbnail.
+            if at == 0 {
+                ifds.extend(Some(self.u32(entries_end)? as usize).filter(|&next| next != 0));
+            }
+            let (mut thumbnail, mut thumbnail_len) = (0, 0);
+            for entry in (ifd + 2..entries_end).step_by(12) {
+                let kind = self.u16(entry + 2)?;
+                let len = (self.u32(entry + 4)? as usize).checked_mul(tiff_type_size(kind))?;
+                let value = self.u32(entry + 8)? as usize;
+                if len > 4 {
+                    end = end.max(value.checked_add(len)?);
+                }
+                match self.u16(entry)? {
+                    tag::EXIF_IFD | tag::GPS_IFD | tag::INTEROP_IFD => ifds.push(value),
+                    tag::THUMBNAIL => thumbnail = value,
+                    tag::THUMBNAIL_LEN => thumbnail_len = value,
+                    tag::STRIP_OFFSETS | tag::TILE_OFFSETS | tag::SUB_IFDS => return None,
+                    _ if tiff_type_size(kind) == 0 => return None,
+                    _ => {}
+                }
+            }
+            end = end.max(thumbnail.checked_add(thumbnail_len)?);
+            at += 1;
+            // A file has five at most: malformed data could refer to them without end.
+            if ifds.len() > 8 {
+                return None;
+            }
+        }
+        (end <= self.data.len()).then_some(end)
     }
 }
 
@@ -813,7 +862,8 @@ fn read_exif_from_reader<R: Read + Seek>(reader: &mut R) -> Result<Option<Vec<u8
     if 4 + offset > raw.len() {
         return Ok(None);
     }
-    Ok(Some(raw[4 + offset..].to_vec()))
+    let tiff = heifer_isobmff::exif_tiff(&raw).unwrap_or(&raw[4 + offset..]);
+    Ok(Some(tiff.to_vec()))
 }
 
 /// Streaming variant of [`remux_metadata`] that reads top-level headers (`ftyp`, `meta`, `moov`)
@@ -922,6 +972,29 @@ mod tests {
         assert_eq!(e.make(), Some("Apple"));
         assert_eq!(e.model(), None);
         assert!(!e.has_gps());
+    }
+
+    #[test]
+    fn data_after_the_tags_is_not_referenced() {
+        // IFD0: a text of 6 bytes at 50, and the EXIF IFD at 56. Then an IFD with a thumbnail.
+        let mut t = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        t.extend(b"\x0F\x01\x02\0\x06\0\0\0\x32\0\0\0\x69\x87\x04\0\x01\0\0\0\x38\0\0\0");
+        t.extend(b"\x4A\0\0\0");
+        t.resize(50, 0);
+        t.extend(b"Maker\0\x01\0\0\x90\x07\0\x04\0\0\x000230\xFF\xFF\xFF\xFF");
+        t.extend(b"\x02\0\x01\x02\x04\0\x01\0\0\0\x64\0\0\0\x02\x02\x04\0\x01\0\0\0\x0A\0\0\0");
+        t.extend([0; 4]);
+        t.resize(300, 0xAA);
+        let len = |t: &[u8]| Exif::parse(t).unwrap().referenced_len();
+        assert_eq!(len(&t), Some(110));
+        assert_eq!(len(&t[..110]), Some(110));
+        assert_eq!(len(&t[..109]), None);
+        // Loops, and tags that are not followed.
+        let mut looped = t.clone();
+        looped[30] = 8;
+        assert_eq!(len(&looped), None);
+        t[10..12].copy_from_slice(&tag::STRIP_OFFSETS.to_le_bytes());
+        assert_eq!(len(&t), None);
     }
 
     #[test]
