@@ -116,7 +116,9 @@ impl Metadata {
             }
             b"eXIf" if self.exif.is_none() => {
                 checked()?;
-                if data.starts_with(b"II") || data.starts_with(b"MM") {
+                // Some writers keep the prefix that JPEG files need.
+                let data = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+                if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
                     self.exif = Some(copy(data, room)?);
                 }
             }
@@ -154,12 +156,13 @@ impl Metadata {
                     [1, 0] => unpack(text, room)?,
                     _ => return None,
                 };
+                let text = String::from_utf8(text).ok()?;
                 if xmp {
-                    self.xmp = Some(text);
+                    self.xmp = Some(text.into_bytes());
                 } else {
                     self.add(Text {
                         keyword,
-                        text: String::from_utf8(text).ok()?,
+                        text,
                         language: String::from_utf8(copy(language, room)?).ok()?,
                         translated_keyword: String::from_utf8(copy(translated, room)?).ok()?,
                     });
@@ -334,12 +337,14 @@ mod tests {
         };
         assert_eq!(read(&chunks, &[]), expected);
         assert_eq!(read(&[], &chunks), expected);
+        let prefixed = read(&[(b"eXIf", b"Exif\0\0MM\0*rest")], &[]);
+        assert_eq!(prefixed.exif, Some(b"MM\0*rest".to_vec()));
     }
 
     #[test]
     fn damaged_chunks_are_left_out() {
         let long = [&[b'a'; 80][..], b"\0text"].concat();
-        let chunks: [(&[u8; 4], &[u8]); 20] = [
+        let chunks: [(&[u8; 4], &[u8]); 23] = [
             (b"iCCP", b"name\0\0damaged"),
             (b"iCCP", b"name"),
             (b"cICP", &[1, 13, 0, 2]),
@@ -354,6 +359,9 @@ mod tests {
             (b"pHYs", &[1, 1, 1, 1, 1, 1, 1, 1, 2]),
             (b"pHYs", &[0, 0, 0, 0, 1, 1, 1, 1, 1]),
             (b"eXIf", b"nothing"),
+            (b"eXIf", b"II\0*"),
+            (b"eXIf", b"Exif\0\0"),
+            (b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0\xFF"),
             (b"tEXt", b"no end"),
             (b"tEXt", b"\0no keyword"),
             (b"tEXt", &long),

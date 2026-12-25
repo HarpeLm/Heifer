@@ -2,7 +2,10 @@
 
 use crate::chunks::{Chunks, Joined};
 use crate::expand::Format;
-use crate::unfilter::unfilter;
+use crate::rows::{Pass, Rows};
+use crate::wave;
+use heifer_deflate::Inflate;
+
 use crate::{
     AnimationInfo, ColorType, Error, Image, ImageInfo, Options, Sample, SampleData, Samples,
 };
@@ -17,6 +20,9 @@ const PASSES: [[u32; 4]; 7] = [
     [1, 0, 2, 2],
     [0, 1, 1, 2],
 ];
+
+/// The furthest that Deflate data copy from.
+const HISTORY: usize = 1 << 15;
 
 /// What a file says before its pixels.
 pub(crate) struct Png<'a> {
@@ -171,12 +177,12 @@ impl<'a> Png<'a> {
         options: &Options,
     ) -> Result<(), Error> {
         let pixels = u64::from(self.width) * u64::from(self.height);
-        // An interlaced image needs a row of samples too, and every image a row of zeros.
+        // An interlaced image needs a row of samples too, and every image two in file form.
         let samples = pixels + u64::from(self.width) * u64::from(self.interlaced);
         let memory = samples
             .saturating_mul((channels * size_of::<S>()) as u64)
-            .saturating_add(self.filtered_bytes(self.width, self.height))
-            .saturating_add(self.row_bytes(self.width))
+            .saturating_add(self.buffer_bytes(self.width, self.height))
+            .saturating_add(2 * self.row_bytes(self.width))
             .saturating_add(more);
         if pixels > options.max_pixels || memory > options.max_alloc.min(isize::MAX as u64) {
             return Err(Error::Limits);
@@ -194,6 +200,14 @@ impl<'a> Png<'a> {
         self.passes(width, height)
             .map(|(_, width, height)| u64::from(height).saturating_mul(1 + self.row_bytes(width)))
             .fold(0, u64::saturating_add)
+    }
+
+    /// The size of the part of these data that is in memory at once.
+    fn buffer_bytes(&self, width: u32, height: u32) -> u64 {
+        // Enough to stay in the second-level cache, and for more rows than those left over.
+        let rows = (2 * wave::ROWS as u64) * (1 + self.row_bytes(width));
+        self.filtered_bytes(width, height)
+            .min(HISTORY as u64 + rows.max(1 << 17))
     }
 
     /// The passes that have pixels: their place among `PASSES`, their width and their height.
@@ -234,38 +248,42 @@ impl<'a> Png<'a> {
         {
             return Err(Error::Corrupt("image data"));
         }
-        let mut filtered = vec![0; size as usize];
-        heifer_deflate::decode(&joined.data, &mut filtered).map_err(|_| joined.error())?;
-
         let stride = width as usize * channels;
         let mut out = vec![S::default(); height as usize * stride];
-        let pixel = usize::from(self.format.bits().div_ceil(8));
-        let zeros = vec![0; self.row_bytes(width) as usize];
-        let mut line = vec![S::default(); if self.interlaced { stride } else { 0 }];
-        let mut filtered = &mut filtered[..];
-        for (pass, width, height) in self.passes(width, height) {
-            let [x, y, across, down] = pass.map(|value| value as usize);
-            let bytes = self.row_bytes(width) as usize;
-            let (rows, rest) = filtered.split_at_mut((1 + bytes) * height as usize);
-            filtered = rest;
-            let mut previous = &zeros[..bytes];
-            let lines = out.chunks_exact_mut(stride).skip(y).step_by(down);
-            for (row, out) in rows.chunks_exact_mut(1 + bytes).zip(lines) {
-                let (filter, row) = row.split_at_mut(1);
-                unfilter(filter[0], pixel, previous, row)?;
-                if self.interlaced {
-                    let line = &mut line[..width as usize * channels];
-                    self.format.expand(row, channels, line);
-                    let out = out.chunks_exact_mut(channels).skip(x).step_by(across);
-                    for (out, pixel) in out.zip(line.chunks_exact(channels)) {
-                        out.copy_from_slice(pixel);
-                    }
-                } else {
-                    self.format.expand(row, channels, out);
-                }
-                previous = row;
+        let passes = self
+            .passes(width, height)
+            .map(|(place, width, height)| Pass {
+                place,
+                width: width as usize,
+                height: height as usize,
+                bytes: self.row_bytes(width) as usize,
+            });
+        let mut rows = Rows::new(&self.format, channels, &mut out, stride, passes);
+
+        let mut buffer = vec![0; self.buffer_bytes(width, height) as usize];
+        let mut stream = Inflate::new(&joined.data);
+        let mut left = size as usize;
+        // In `buffer`, the start of the rows that are not done, and the end of the data.
+        let (mut done, mut end) = (0, 0);
+        loop {
+            let wanted = buffer.len().min(end + left);
+            let filled = stream.fill(&mut buffer[..wanted], end);
+            if filled != Ok(wanted) {
+                return Err(joined.error());
             }
+            left -= wanted - end;
+            end = wanted;
+            done += rows.take(&buffer[done..end], left == 0)?;
+            if left == 0 {
+                break;
+            }
+            let start = done.min(end.saturating_sub(HISTORY));
+            buffer.copy_within(start..end, 0);
+            (done, end) = (done - start, end - start);
         }
+        stream
+            .finish(&mut buffer[..end])
+            .map_err(|_| joined.error())?;
         Ok(out)
     }
 
@@ -580,8 +598,8 @@ pub(crate) mod tests {
             assert_eq!(crate::read_info(&file), Err(Error::Corrupt("colour type")));
         }
         let small = image(&header(2, 2, 8, 0, 0), &[], &[0; 6]);
-        // The image, the filtered data and a row.
-        for (max_alloc, enough) in [(32 + 6 + 2, true), (32 + 6 + 1, false)] {
+        // The image, the filtered data and two rows.
+        for (max_alloc, enough) in [(32 + 6 + 4, true), (32 + 6 + 3, false)] {
             options.max_alloc = max_alloc;
             assert_eq!(decode(&small, options).is_ok(), enough);
         }

@@ -83,20 +83,23 @@ impl<'a> Chunks<'a> {
         name: &[u8; 4],
         mut part: impl FnMut(&'a [u8]) -> Result<&'a [u8], Error>,
     ) -> Result<Joined<'a>, Error> {
-        let mut data = Cow::Borrowed(&[][..]);
+        let mut parts = Vec::new();
         let mut rest = self.clone();
         loop {
             let chunk = rest.next();
             let Some(chunk) = chunk.filter(|chunk| chunk.name == *name) else {
+                let data = match parts[..] {
+                    [] => Cow::Borrowed(&[][..]),
+                    [only] => Cow::Borrowed(only),
+                    _ => Cow::Owned(parts.concat()),
+                };
                 let cut = chunk.is_none();
                 return Ok(Joined { data, cut });
             };
             chunk.check()?;
             let part = part(chunk.data)?;
-            if data.is_empty() {
-                data = Cow::Borrowed(part);
-            } else if !part.is_empty() {
-                data.to_mut().extend_from_slice(part);
+            if !part.is_empty() {
+                parts.push(part);
             }
             *self = rest.clone();
         }

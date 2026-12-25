@@ -25,8 +25,10 @@ mod metadata;
 mod parallel;
 mod read_metadata;
 mod reduce;
+mod rows;
 mod samples;
 mod unfilter;
+mod wave;
 mod write_metadata;
 
 pub use animation::Animation;
