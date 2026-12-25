@@ -38,8 +38,9 @@ anywhere Rust builds, with nothing to install.
 
 ## Features
 
-- **Correct.** Identical to ffmpeg on 62 of 62 HEVC conformance bitstreams. Every AV1 item of the
-  av1-avif test set (238 of 238) matches dav1d.
+- **Correct.** Every picture of the 205 official HEVC conformance bitstreams (version 1, Range
+  Extensions and MV-HEVC) matches its MD5. Every AV1 item of the av1-avif test set (238 of 238)
+  matches dav1d.
 - **Real photos.** iPhone grids, rotation and spatial photos. Samsung 200 MP, Xiaomi, Sony.
 - **Safe.** No `unsafe`, size limits against hostile files, fuzzed around the clock.
 - **Complete.** Alpha, overlays, crop, rotation, mirror, 8 to 12 bits, EXIF, XMP, ICC, IPTC,
@@ -133,7 +134,7 @@ Coming from `libheif-rs`? See the [migration guide](docs/MIGRATION.md). Compilin
 | | Supported |
 |---|---|
 | Container | `meta` and `mini` boxes, grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks |
-| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4 |
+| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4, every view of MV-HEVC streams (`heifer-hevc-dec`) |
 | AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices |
 | Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB, grey, CMYK and Lab ICC profiles to sRGB |
 | HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light, or tone-mapped to sRGB or to an HDR display's headroom |
@@ -168,8 +169,9 @@ and [resource-limit guidance](docs/RESOURCE_LIMITS.md) for services decoding unt
 
 | Check | Result |
 |---|---|
-| HEVC conformance streams identical to ffmpeg | 62 / 62 |
-| HEVC streams verified against the reference picture hash | 42 |
+| HEVC version 1 streams identical to their reference MD5, every picture | 147 / 147 |
+| HEVC Range Extensions streams, same check | 49 / 49 |
+| MV-HEVC streams, same check on every view | 9 / 9 |
 | AV1 items of the av1-avif test set identical to dav1d | 238 / 238 |
 | AVIF files identical to dav1d after RGB conversion | 180 / 180 |
 
@@ -283,8 +285,8 @@ cargo test --workspace --all-features
 <summary>Conformance, fuzzing, demo and releases</summary>
 
 ```sh
-./scripts/fetch-conformance.sh                                # about 23 MB from itu.int
-cargo test --release -p heifer-hevc-dec --test conformance    # reference picture hashes
+./scripts/fetch-conformance.sh                                # about 195 MB from itu.int
+cargo test --release -p heifer-hevc-dec --test conformance    # reference MD5s
 cargo build --release -p heifer-hevc-dec --example decode
 ./scripts/conformance.py                                      # comparison with ffmpeg
 
