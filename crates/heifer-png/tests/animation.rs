@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use common::{chunk, file, ihdr, sound, unfiltered, zlib};
 use heifer_png::{
-    Animation, AnimationInfo, Error, Options, decode, decode_rgba8, encode_animation, read_info,
+    Animation, AnimationInfo, Error, Options, decode, decode_rgba8, encode_animation, read_frames,
+    read_info,
 };
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -306,7 +307,7 @@ fn delays() {
     }
 }
 
-/// Frames in several chunks, with others between the frames.
+/// Frames in several chunks, with others between the frames, and between the parts of the second.
 #[test]
 fn data_in_pieces() {
     let whole = body(WHOLE, &[RED, BLUE, GREEN, HALF, HALF, GREEN, BLUE, RED]);
@@ -320,9 +321,12 @@ fn data_in_pieces() {
     chunks.push(control(1, WHOLE, (1, 10), NONE, SOURCE));
     let pieces = whole.iter().zip(2..);
     chunks.extend(pieces.map(|(byte, sequence)| frame_data(sequence, &[*byte])));
+    chunks.insert(chunks.len() - 5, chunk(b"tEXt", b"Title\0inside"));
     chunks.push(chunk(b"tEXt", b"Title\0after"));
     chunks.push(chunk(b"IEND", &[]));
-    let (frames, error) = read(&file(&chunks));
+    let data = file(&chunks);
+    assert_eq!(read_frames(&data).unwrap().len(), 2);
+    let (frames, error) = read(&data);
     assert_eq!(error, None);
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[0], frames[1]);
