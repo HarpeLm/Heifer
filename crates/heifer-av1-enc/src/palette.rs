@@ -1,6 +1,8 @@
 //! Palette blocks (AV1 §5.11.46 to §5.11.50): blocks drawn with 2 to 8 colors of their own and one
 //! index per sample, for the flat areas and the text of screenshots.
 
+use std::cmp::Ordering;
+
 use heifer_av1_dec::cdf_tables::Cdfs;
 use heifer_av1_dec::predict::{Plane, Sample};
 
@@ -101,76 +103,54 @@ impl Palette {
     fn index_counts(&self) -> [[u32; MAX_COLORS]; 5] {
         let mut counts = [[0; MAX_COLORS]; 5];
         let (w, h) = self.coded;
-        // The context, times 8, plus the symbol of each index of a row. The same as `context()`,
-        // without branches, for the compiler to make vectors of the loop.
+        // The context, times 8, plus the symbol of each index of a row.
         let mut keys = [0u8; 64];
-        let mut count = |keys: &[u8]| {
-            for &key in keys {
-                counts[usize::from(key / 8) % 5][usize::from(key % 8)] += 1;
-            }
-        };
-        let alone = |index: u8, only: u8| {
-            let rank = index + u8::from(only > index);
-            if only == index { 0 } else { rank }
-        };
         for y in 0..h {
             let row = &self.map[y * self.w..][..w];
+            let above = &self.map[y.saturating_sub(1) * self.w..][..w];
+            let alone = |index: u8, neighbour: u8| match index.cmp(&neighbour) {
+                Ordering::Less => index + 1,
+                Ordering::Equal => 0,
+                Ordering::Greater => index,
+            };
             if y == 0 {
                 for (key, i) in keys.iter_mut().zip(row.windows(2)) {
                     *key = alone(i[1], i[0]);
                 }
-                count(&keys[..w - 1]);
-                continue;
+            } else {
+                counts[0][usize::from(alone(row[0], above[0]))] += 1;
+                let neighbours = row.iter().zip(&above[1..]).zip(above);
+                let keys = keys.iter_mut().zip(&row[1..]).zip(neighbours);
+                for ((key, &index), ((&left, &top), &corner)) in keys {
+                    *key = Self::key(index, left, top, corner);
+                }
             }
-            let above = &self.map[(y - 1) * self.w..][..w];
-            count(&[alone(row[0], above[0])]);
-            let (index, left) = (&row[1..], &row[..w - 1]);
-            let (top, corner) = (&above[1..], &above[..w - 1]);
-            let keys = &mut keys[..w - 1];
-            for i in 0..w - 1 {
-                let (index, left, top, corner) = (index[i], left[i], top[i], corner[i]);
-                // The neighbours that come first, or `NO` when they repeat.
-                const NO: i8 = -1;
-                let (sides, tops, lefts) = (left == top, corner == top, corner == left);
-                let first = if sides | tops {
-                    top
-                } else if lefts {
-                    left
-                } else {
-                    left.min(top)
-                } as i8;
-                let second = if sides & tops {
-                    NO
-                } else if sides {
-                    corner as i8
-                } else if tops {
-                    left as i8
-                } else if lefts {
-                    top as i8
-                } else {
-                    left.max(top) as i8
-                };
-                let third = if sides | tops | lefts {
-                    NO
-                } else {
-                    corner as i8
-                };
-                let ctx = if sides {
-                    3 + u8::from(tops)
-                } else {
-                    1 + u8::from(tops | lefts)
-                };
-                let index = index as i8;
-                let after = |neighbour: i8| u8::from(neighbour > index);
-                let rank = index as u8 + after(first) + after(second) + after(third);
-                let rank = if index == third { 2 } else { rank };
-                let rank = if index == second { 1 } else { rank };
-                let rank = if index == first { 0 } else { rank };
-                keys[i] = ctx * 8 + rank;
+            for &key in &keys[..w - 1] {
+                counts[usize::from(key / 8) % 5][usize::from(key % 8)] += 1;
             }
-            count(keys);
         }
         counts
+    }
+
+    /// The context, times 8, plus the symbol of an index with three neighbours: [`context`] without
+    /// branches, for the compiler to make vectors of the loop.
+    fn key(index: u8, left: u8, top: u8, corner: u8) -> u8 {
+        let pick = |test: bool, yes: u8, no: u8| no ^ ((yes ^ no) & u8::from(test).wrapping_neg());
+        let [sides, tops, lefts] = [left == top, corner == top, corner == left].map(u8::from);
+        // The symbol of an index equal to each neighbour: how many go before it.
+        let at_top = (1 - sides) & (1 - tops) & (lefts | u8::from(top > left));
+        let at_left = tops | ((1 - lefts) & u8::from(left > top));
+        let at_corner = 2 - sides;
+        // Of another index: the neighbours after it move it.
+        let other = index
+            + u8::from(top > index)
+            + (u8::from(left > index) & (1 - sides))
+            + (u8::from(corner > index) & (1 - tops) & (1 - lefts));
+        let rank = pick(index == corner, at_corner, other);
+        let rank = pick(index == left, at_left, rank);
+        let rank = pick(index == top, at_top, rank);
+        let ctx = pick(left == top, 3 + tops, 1 + (tops | lefts));
+        ctx * 8 + rank
     }
 
     /// Calls `lit` with the length and the value of each literal of the colors.
@@ -417,24 +397,21 @@ impl Iterator for Groups {
         }
         let mut errors = vec![0.0; points + 1];
         let mut starts = vec![groups - 1; points + 1];
-        let mut choices = vec![0.0; points];
-        for end in groups..=points {
-            // With one more point, the last group never starts earlier.
-            let from = starts[end - 1]..end;
-            let choices = &mut choices[from.clone()];
-            let before = self.errors[from.clone()]
-                .iter()
-                .zip(&self.sums[from.clone()]);
-            for (choice, (error, sums)) in choices.iter_mut().zip(before) {
-                *choice = error + Self::error(sums, &self.sums[end]);
-            }
-            let mut least = (f64::INFINITY, end - 1);
-            for (&choice, i) in choices.iter().zip(from) {
-                if choice < least.0 {
-                    least = (choice, i);
+        for end in (groups..=points).rev() {
+            // With one more group, or one more point, the last group never starts earlier.
+            let first = self.starts[groups - 2][end].max(groups - 1);
+            let last = starts
+                .get(end + 1)
+                .map_or(end - 1, |&start| start.min(end - 1));
+            let mut least = f64::INFINITY;
+            for i in first..=last {
+                let error = self.errors[i] + Self::error(&self.sums[i], &self.sums[end]);
+                if error < least {
+                    least = error;
+                    starts[end] = i;
                 }
             }
-            (errors[end], starts[end]) = least;
+            errors[end] = least;
         }
         self.errors = errors;
         self.starts.push(starts);
