@@ -3,7 +3,6 @@
 
 use std::ops::{Add, Mul, Shr, Sub};
 
-use crate::Error;
 use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
 use crate::params::{Pps, ScalingList, Sps};
@@ -11,6 +10,7 @@ use crate::scan::CtbLayout;
 use crate::syntax::{
     CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, next_mark, reset_grid,
 };
+use crate::{Cancel, Error};
 
 /// A signed number, of which the compiler puts several in a vector.
 pub(crate) trait Lane:
@@ -1481,6 +1481,8 @@ pub struct Reconstructor<'a, F = Frame> {
     sao_scratch: SaoScratch,
     /// Number of threads of the in-loop filters.
     pub(crate) threads: usize,
+    /// Stops the in-loop filters, and the rows of CTBs decoded side by side.
+    pub(crate) cancel: Cancel,
     /// Deferred error (the sink interface cannot return errors).
     pub error: Option<Error>,
 }
@@ -1561,6 +1563,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         inter_scratch: buf.inter_scratch,
         sao_scratch,
         threads: 1,
+        cancel: Cancel::default(),
         error: None,
     }
 }
@@ -1826,6 +1829,7 @@ impl<'a, F> Reconstructor<'a, F> {
             pps: self.pps,
             layout: &self.layout,
             threads: self.threads,
+            cancel: &self.cancel,
         }
     }
 
