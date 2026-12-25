@@ -57,6 +57,9 @@ const EXTENSIONS: &[&str] = &[
     "heic",
     "heif",
     #[cfg(feature = "heic")]
+    "heics",
+    #[cfg(feature = "heic")]
+    "heifs",
     "hif",
     #[cfg(feature = "avif")]
     "avif",
@@ -95,9 +98,10 @@ const SIGNATURES: &[(&str, &[u8])] = &[
     ("avif", b"\0\0\0\0ftypmif3avif"),
 ];
 
-/// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions (and
-/// `.avif` and `.avis` with the `avif` feature) and for content detection of these files. Returns `false` if another decoder was
-/// already registered for one of these extensions.
+/// Registers heifer with the `image` crate, for the `.heic`, `.heif` and `.hif` extensions, those
+/// of image sequences (`.heics` and `.heifs`, read as their main image), `.avif` and `.avis` with
+/// the `avif` feature, and for content detection of these files. Returns `false` if another decoder
+/// was already registered for one of these extensions.
 ///
 /// After this call, `image::open`, `image::ImageReader` and `image::load_from_memory` decode
 /// HEIC files with heifer, reading dimensions and metadata from headers without decoding pixels
