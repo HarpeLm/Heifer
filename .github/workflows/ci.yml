@@ -136,6 +136,40 @@ jobs:
       - run: cargo test --release -p heifer-hevc-dec --test conformance -- --nocapture
         env:
           HEIFER_REQUIRE_CONFORMANCE: "1"
+  # Odd files of our own and test files of other projects, then pictures that are generated and
+  # encoded: the same results on every system. ffmpeg decodes what we encode, on Linux.
+  corpus:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-latest, target: i686-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    env:
+      HEIFER_REQUIRE_CORPUS: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v5
+        with:
+          path: tests/corpus/files
+          key: corpus-${{ runner.os }}-${{ hashFiles('tests/corpus/public.tsv', 'tests/corpus/synthetic.tar.xz') }}
+      - run: ./scripts/fetch-corpus.sh
+        shell: bash
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg gcc-multilib || sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "HEIFER_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+      - run: cargo test --release --target ${{ matrix.target }} -p heifer --all-features --test corpus -- --nocapture
+      - if: always()
+        run: cargo test --release --target ${{ matrix.target }} -p heifer-hevc-enc --test corpus -- --nocapture
   # The whole av1-avif test set against dav1d: the planes of each AV1 item, then the RGB images.
   av1-avif:
     runs-on: ubuntu-latest
