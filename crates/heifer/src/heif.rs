@@ -76,15 +76,18 @@ pub struct Options {
     /// Maximum size, in pixels, of any decoded or assembled image (protects against malicious
     /// files). `0` means the default, 2^28 pixels (e.g. a 16384×16384 image).
     pub max_pixels: u64,
-    /// Optional conservative byte budget for decoded output and derived-image (`grid`/`iovl`)
-    /// pixel buffers. `0` means no extra byte cap beyond [`max_pixels`](Self::max_pixels).
+    /// Optional byte budget for the pixel buffers of the decoded image and of the images it is
+    /// made of (tiles, overlay layers, alpha plane). `0` means no extra byte cap beyond
+    /// [`max_pixels`](Self::max_pixels).
     ///
-    /// When non-zero, `heifer` derives a stricter pixel cap from
-    /// `max_memory_bytes / (4 * size_of::<S>() * 3)` (12 bytes/pixel for 8-bit `rgba8` / preview
-    /// entry points; 24 bytes/pixel for 16-bit entry points) so derived-image graphs stay within
-    /// budget, and takes the minimum with `max_pixels`. Internal codec scratch/DPB buffers and
+    /// A HEIF image takes 4 bytes per pixel at 8-bit `rgba8` / preview entry points and 8 at
+    /// 16-bit ones, and those of its parts that are held with it as much: a photo made of tiles
+    /// counts its canvas and one tile. Linear HDR output takes 12 more. Image sequences, WebP,
+    /// TIFF and PNG images count three times their size. Internal codec scratch/DPB buffers and
     /// concurrent worker threads can allocate additional memory; pair with `with_max_threads(1)`
     /// when strict peak-RAM control matters.
+    ///
+    /// Beyond the budget, decoding fails with [`Error::LimitExceeded`].
     pub max_memory_bytes: u64,
     /// When `true`, sRGB-converting entry points ([`decode_srgb_with_options`],
     /// [`decode_srgb_rgba8`], [`decode_reader_srgb_rgba8`], [`decode_all_srgb_rgba8`],
@@ -143,6 +146,34 @@ impl Options {
 }
 
 impl Options {
+    /// Most pixels that the memory budget lets a HEIF image and what it is made of hold together.
+    pub(crate) fn max_held<S: Sample>(&self) -> u64 {
+        match self.max_memory_bytes {
+            0 => u64::MAX,
+            bytes => bytes / (4 * size_of::<S>() as u64),
+        }
+    }
+
+    /// Most pixels of one image or canvas of a HEIF file.
+    pub(crate) fn max_canvas_for<S: Sample>(&self) -> u64 {
+        let max_pixels = match self.max_pixels {
+            0 => MAX_PIXELS,
+            max_pixels => max_pixels,
+        };
+        max_pixels.min(self.max_held::<S>())
+    }
+
+    /// The same options with `part` out of `whole` of the memory budget, for a caller that holds
+    /// more than the image it decodes.
+    pub(crate) fn with_memory_share(self, part: u64, whole: u64) -> Self {
+        match self.max_memory_bytes {
+            0 => self,
+            // 0 would mean no budget.
+            bytes => self.with_max_memory_bytes((bytes / whole * part).max(1)),
+        }
+    }
+
+    /// Most pixels of a frame or image, with room for two more like it.
     pub(crate) fn max_pixels_for<S: Sample>(&self) -> u64 {
         let base = if self.max_pixels == 0 {
             MAX_PIXELS
@@ -522,12 +553,11 @@ pub(crate) fn av1_coding(
     Ok((config.bit_depth, None))
 }
 
-/// The matrix of an item's `nclx` property, which goes before that of its bitstream.
+/// The matrix of an item's `nclx` property, which goes before that of its bitstream if specified.
 fn nclx_matrix(file: &HeifFile<'_>, id: ItemId) -> Result<Option<u16>, Error> {
-    Ok(file.item_properties(id)?.find_map(|p| match p {
-        Property::Color(ColorInfo::Nclx { matrix, .. }) => Some(*matrix),
-        _ => None,
-    }))
+    Ok(nclx_params(file, id)?
+        .map(|params| params.matrix)
+        .filter(|&matrix| matrix != 2))
 }
 
 /// Bytes at the start of an AV1 item among which its sequence header is looked for.
@@ -568,19 +598,66 @@ pub(crate) fn coded_item_depth(file: &HeifFile<'_>, id: ItemId) -> Result<Option
 }
 
 fn has_alpha_aux(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
-    for aux in file.referencing_items(id, b"auxl") {
-        if is_alpha_item(file, aux)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(alpha_item(file, id)?.is_some())
 }
 
 /// Rejects derived images whose full walk, repeats included, would visit more than
 /// [`MAX_DERIVED_VISITS`] items, decode more than three times `max_pixels` or read more than
 /// twice the file. `MAX_DEPTH` bounds only the depth: a `dimg` list may name one item 65535
 /// times, at every level. Returns the pixels decoded.
-fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<u64, Error> {
+fn check_derived_graph(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    max_pixels: u64,
+    max_held: u64,
+) -> Result<Cost, Error> {
+    let alphas = alpha_planes(file);
+    let mut total = Cost::default();
+    // The image's own alpha plane has its own allowance: it is often as large as the image.
+    for (depth, root) in [Some(id), alphas.get(&id).copied()].into_iter().enumerate() {
+        let Some(root) = root else { continue };
+        let mut memo = HashMap::new();
+        let cost = derived_cost(file, root, depth as u32, max_pixels, &alphas, &mut memo)?;
+        cost.check(file, max_pixels)?;
+        total.add(cost);
+    }
+    if total.held > max_held {
+        return Err(Error::LimitExceeded(
+            "image needs more memory than the budget",
+        ));
+    }
+    Ok(total)
+}
+
+/// Rejects like [`check_derived_graph`] the tiles that a part of a grid needs.
+pub(crate) fn check_tiles(
+    file: &HeifFile<'_>,
+    tiles: impl Iterator<Item = ItemId>,
+    depth: u32,
+) -> Result<(), Error> {
+    let alphas = alpha_planes(file);
+    let mut memo = HashMap::new();
+    let mut total = Cost::default();
+    for tile in tiles {
+        for item in [Some(tile), alphas.get(&tile).copied()]
+            .into_iter()
+            .flatten()
+        {
+            total.add(derived_cost(
+                file,
+                item,
+                depth + 1,
+                MAX_PIXELS,
+                &alphas,
+                &mut memo,
+            )?);
+        }
+    }
+    total.check(file, MAX_PIXELS)
+}
+
+/// The alpha planes of a file, by image.
+fn alpha_planes(file: &HeifFile<'_>) -> HashMap<ItemId, ItemId> {
     let mut alphas = HashMap::new();
     for reference in file.references.iter().filter(|r| r.ref_type.0 == *b"auxl") {
         if is_alpha_item(file, reference.from).unwrap_or(false) {
@@ -589,26 +666,11 @@ fn check_derived_graph(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Resu
             }
         }
     }
-    let max_bytes = file.file_size().saturating_mul(2).max(MIN_DERIVED_BYTES);
-    let mut total = 0u64;
-    // The image's own alpha plane has its own allowance: it is often as large as the image.
-    for (depth, root) in [Some(id), alphas.get(&id).copied()].into_iter().enumerate() {
-        let Some(root) = root else { continue };
-        let mut memo = HashMap::new();
-        let cost = derived_cost(file, root, depth as u32, max_pixels, &alphas, &mut memo)?;
-        if cost.visits > MAX_DERIVED_VISITS
-            || cost.pixels > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER)
-            || cost.bytes > max_bytes
-        {
-            return Err(Error::Invalid("derived image repeats its inputs too often"));
-        }
-        total = total.saturating_add(cost.pixels);
-    }
-    Ok(total)
+    alphas
 }
 
 /// What decoding an image takes, its inputs included.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Cost {
     /// Items visited.
     visits: u64,
@@ -616,6 +678,33 @@ struct Cost {
     pixels: u64,
     /// Bytes of coded data read.
     bytes: u64,
+    /// Pixels of the image itself.
+    canvas: u64,
+    /// Pixels held at once.
+    held: u64,
+}
+
+impl Cost {
+    fn add(&mut self, other: Self) {
+        self.visits = self.visits.saturating_add(other.visits);
+        self.pixels = self.pixels.saturating_add(other.pixels);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.held = self.held.saturating_add(other.held);
+    }
+
+    fn check(&self, file: &HeifFile<'_>, max_pixels: u64) -> Result<(), Error> {
+        if self.canvas > max_pixels {
+            return Err(Error::LimitExceeded("image exceeds size limit"));
+        }
+        let max_bytes = file.file_size().saturating_mul(2).max(MIN_DERIVED_BYTES);
+        if self.visits > MAX_DERIVED_VISITS
+            || self.pixels > max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER)
+            || self.bytes > max_bytes
+        {
+            return Err(Error::Invalid("derived image repeats its inputs too often"));
+        }
+        Ok(())
+    }
 }
 
 /// The cost of a walk from `id`, with the alpha planes (`alphas`, by image) of its inputs,
@@ -659,18 +748,31 @@ fn derived_cost(
         visits: 1,
         pixels: own,
         bytes,
+        canvas: own,
+        held: own,
     };
-    if derived {
-        for input in inputs
-            .iter()
-            .flat_map(|i| [Some(i), alphas.get(i)])
-            .flatten()
-        {
-            let more = derived_cost(file, *input, depth + 1, max_pixels, alphas, memo)?;
-            cost.visits = cost.visits.saturating_add(more.visits);
-            cost.pixels = cost.pixels.saturating_add(more.pixels);
-            cost.bytes = cost.bytes.saturating_add(more.bytes);
+    // Only the layers of an overlay are held together.
+    let overlay = file.item(id)?.item_type.0 == *b"iovl";
+    let mut largest = 0;
+    for input in inputs.iter().filter(|_| derived) {
+        let mut held = 0u64;
+        for item in [Some(input), alphas.get(input)].into_iter().flatten() {
+            let more = derived_cost(file, *item, depth + 1, max_pixels, alphas, memo)?;
+            held = held.saturating_add(more.held);
+            cost.add(Cost { held: 0, ..more });
         }
+        if overlay {
+            cost.held = cost.held.saturating_add(held);
+        }
+        largest = largest.max(held);
+    }
+    if !overlay {
+        cost.held = cost.held.saturating_add(largest);
+    }
+    // Grids are turned while they are decoded, other images once they are.
+    let grid = file.item(id)?.item_type.0 == *b"grid";
+    if !grid && transforms(file, id)?.any(|p| !matches!(p, Property::CleanAperture { .. })) {
+        cost.held = cost.held.saturating_mul(2);
     }
     memo.insert(id, cost);
     Ok(cost)
@@ -681,7 +783,7 @@ fn item_has_alpha(file: &HeifFile<'_>, id: ItemId, depth: u32) -> Result<bool, E
         return Err(Error::Invalid("derived images nested too deeply"));
     }
     if depth == 0 {
-        check_derived_graph(file, id, MAX_PIXELS)?;
+        check_derived_graph(file, id, MAX_PIXELS, u64::MAX)?;
     }
     let item = file.item(id)?;
     if has_alpha_aux(file, id)? {
@@ -727,7 +829,7 @@ fn hvc1_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
         (None, None) => return Err(Error::Invalid("image has no size")),
     };
     if width == 0 || height == 0 {
-        return Err(Error::Invalid("image size is zero or too large"));
+        return Err(Error::Invalid("image size is zero"));
     }
     let bit_depth = coded_item_depth(file, id)?.unwrap_or(8);
     let has_alpha = has_alpha_aux(file, id)?;
@@ -749,7 +851,7 @@ fn av01_info(file: &HeifFile<'_>, id: ItemId) -> Result<(u32, u32, u8, bool), Er
         (None, None) => return Err(Error::Invalid("image has no size")),
     };
     if width == 0 || height == 0 {
-        return Err(Error::Invalid("image size is zero or too large"));
+        return Err(Error::Invalid("image size is zero"));
     }
     let bit_depth = coded_item_depth(file, id)?.unwrap_or(8);
     Ok((width, height, bit_depth, false))
@@ -764,7 +866,7 @@ fn item_core_info(
         return Err(Error::Invalid("derived images nested too deeply"));
     }
     if depth == 0 {
-        check_derived_graph(file, id, MAX_PIXELS)?;
+        check_derived_graph(file, id, MAX_PIXELS, u64::MAX)?;
     }
     let item = file.item(id)?;
     let (mut w, mut h, bit_depth, mut has_alpha) = match &item.item_type.0 {
@@ -781,7 +883,7 @@ fn item_core_info(
                 ));
             }
             if grid.output_width == 0 || grid.output_height == 0 {
-                return Err(Error::Invalid("image size is zero or too large"));
+                return Err(Error::Invalid("image size is zero"));
             }
             let bit_depth = match coded_item_depth(file, tiles[0])? {
                 Some(bit_depth) => bit_depth,
@@ -801,7 +903,7 @@ fn item_core_info(
             let inputs = file.referenced_items(id, b"dimg");
             let header = parse_iovl_header(&data, inputs.len())?;
             if header.width == 0 || header.height == 0 {
-                return Err(Error::Invalid("image size is zero or too large"));
+                return Err(Error::Invalid("image size is zero"));
             }
             // The deepest input, below 8 bits too, as `decode_overlay` does.
             let mut bit_depth = None;
@@ -1374,22 +1476,30 @@ fn decode_all_images<S: Sample>(
         return Ok(vec![png::decode(bytes, options, color)?]);
     }
     let file = &format::heif(bytes)?;
-    // All images are held at once, and many small ones can each take a large decode.
-    let max_pixels = options.max_pixels_for::<S>();
+    // All images are held at once, and many small ones can each take a large decode: their headers
+    // tell before the first one is decoded.
+    let max_pixels = options.max_canvas_for::<S>();
     let limit = max_pixels.saturating_mul(DERIVED_PIXEL_MULTIPLIER);
-    let (mut decoded, mut held) = (0u64, 0u64);
-    let mut images = Vec::new();
-    for id in file.top_level_image_ids() {
-        decoded = decoded.saturating_add(check_derived_graph(file, id, max_pixels)?);
-        if decoded > limit.saturating_mul(2) || held > limit {
-            return Err(Error::Invalid(
-                "images too large to decode together: decode them one by one",
-            ));
-        }
-        let image = decode_item_to(file, id, options, None, color)?;
-        held += u64::from(image.width) * u64::from(image.height);
-        images.push(image);
+    let max_held = options.max_held::<S>();
+    let ids = file.top_level_image_ids();
+    let (mut decoded, mut held, mut largest) = (0u64, 0u64, 0u64);
+    for &id in &ids {
+        let cost = check_derived_graph(file, id, max_pixels, max_held)?;
+        let (width, height, ..) = item_core_info(file, id, 1)?;
+        decoded = decoded.saturating_add(cost.pixels);
+        held = held.saturating_add(u64::from(width) * u64::from(height));
+        largest = largest.max(cost.held);
     }
+    // The last image to be decoded is also in `held`.
+    if decoded > limit.saturating_mul(2) || held > limit || held.max(largest) > max_held {
+        return Err(Error::LimitExceeded(
+            "images too large to decode together: decode them one by one",
+        ));
+    }
+    let images = ids
+        .into_iter()
+        .map(|id| decode_item_to(file, id, options, None, color))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(images)
 }
 
@@ -1439,6 +1549,8 @@ fn decode_color_item_controlled<S: Sample>(
         };
         return to_target_color_with_options(file, id, image, options, target);
     }
+    // The 16-bit image, then both 8-bit copies next to it.
+    let options = &options.with_memory_share(1, 2);
     let wide_raw = match region {
         Some(r) => decode_region_item::<u16>(file, id, r, options, control)?,
         None => decode_item_controlled::<u16>(file, id, 0, options, control)?,
@@ -1669,25 +1781,139 @@ pub fn decode_item(file: &HeifFile<'_>, id: ItemId, options: &Options) -> Result
     decode_item_with(file, id, 0, options)
 }
 
-fn find_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ItemId>, Error> {
-    let item = file.item(id)?;
-    // Coded images attach their alpha plane when decoded.
-    if !matches!(&item.item_type.0, b"hvc1" | b"av01") {
-        for aux in file.referencing_items(id, b"auxl") {
-            if is_alpha_item(file, aux)? {
-                return Ok(Some(aux));
-            }
+/// The alpha plane of an image: an auxiliary item of that type which refers to it.
+pub(crate) fn alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ItemId>, Error> {
+    for aux in file.referencing_items(id, b"auxl") {
+        if is_alpha_item(file, aux)? {
+            return Ok(Some(aux));
         }
     }
     Ok(None)
 }
 
+/// The properties that crop and turn an image, in the order in which they apply.
+fn transforms<'a>(
+    file: &'a HeifFile<'_>,
+    id: ItemId,
+) -> Result<impl Iterator<Item = &'a Property>, Error> {
+    Ok(file.item_properties(id)?.filter(|p| {
+        matches!(p, Property::CleanAperture { .. } | Property::Mirror(_))
+            || matches!(p, Property::Rotation(q) if *q != 0)
+    }))
+}
+
+/// The alpha plane of a coded image, if the decoder of the image attaches it: a single picture of
+/// the same codec and size, which the transforms of the image crop and turn. Any other plane is an
+/// image to decode on its own.
+fn direct_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ItemId>, Error> {
+    let Some(alpha) = alpha_item(file, id)? else {
+        return Ok(None);
+    };
+    let kind = file.item(id)?.item_type;
+    if file.item(alpha)?.item_type != kind || !file.referenced_items(alpha, b"pred").is_empty() {
+        return Ok(None);
+    }
+    let info = match &kind.0 {
+        b"hvc1" => hvc1_info,
+        b"av01" => av01_info,
+        _ => return Ok(None),
+    };
+    let size = |id| info(file, id).map(|(w, h, ..)| (w, h));
+    let mut own = transforms(file, alpha)?.peekable();
+    let same = own.peek().is_none() || own.eq(transforms(file, id)?);
+    Ok((same && size(id)? == size(alpha)?).then_some(alpha))
+}
+
+/// Whether the pixels of an image and of its alpha plane match once both are cropped and turned,
+/// so that a part of the image only needs the same part of the plane.
+pub(crate) fn alpha_is_aligned(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    alpha: ItemId,
+) -> Result<bool, Error> {
+    let size = |id| item_core_info(file, id, 1).map(|(w, h, ..)| (w, h));
+    Ok(
+        (transforms(file, id)?.next().is_none() || transforms(file, alpha)?.next().is_some())
+            && size(id)? == size(alpha)?,
+    )
+}
+
+/// The tiles of a grid.
+pub(crate) struct GridTiles<'a> {
+    pub(crate) items: &'a [ItemId],
+    pub(crate) columns: u32,
+    pub(crate) rows: u32,
+    /// Size of each tile, and of the grid.
+    pub(crate) tile: (u32, u32),
+    pub(crate) output: (u32, u32),
+    pub(crate) bit_depth: u8,
+    /// Whether the picture of each tile can be used as is, see [`is_plain_coded_image`].
+    pub(crate) plain: bool,
+    /// Whether the tiles leave no part of the grid empty.
+    pub(crate) cover: bool,
+}
+
+/// The tiles of a grid, from the headers of the first one: all have its size and bit depth.
+pub(crate) fn grid_tiles<'a>(
+    file: &'a HeifFile<'_>,
+    id: ItemId,
+    depth: u32,
+) -> Result<GridTiles<'a>, Error> {
+    let grid = file.grid(id)?;
+    let items = file.referenced_items(id, b"dimg");
+    let (columns, rows) = (u32::from(grid.columns), u32::from(grid.rows));
+    if items.is_empty() || items.len() != rows as usize * columns as usize {
+        return Err(Error::Invalid(
+            "grid tile count does not match its rows and columns",
+        ));
+    }
+    let plain = items
+        .iter()
+        .all(|&tile| is_plain_coded_image(file, tile).unwrap_or(false));
+    let size = file.image_size(items[0])?.filter(|_| plain);
+    let coded_depth = if plain {
+        coded_item_depth(file, items[0])?
+    } else {
+        None
+    };
+    let (tile, bit_depth) = match (size, coded_depth) {
+        (Some(size), Some(bit_depth)) => (size, bit_depth),
+        // Its size once cropped and turned.
+        _ => {
+            let (w, h, bit_depth, _) = item_core_info(file, items[0], depth + 1)?;
+            ((w, h), bit_depth)
+        }
+    };
+    if tile.0 == 0 || tile.1 == 0 {
+        return Err(Error::Invalid("grid tile size is zero"));
+    }
+    // Tile positions (column × tile width) are computed in u32.
+    let span = [(columns, tile.0), (rows, tile.1)].map(|(n, size)| u64::from(n) * u64::from(size));
+    if span.iter().any(|&span| span > u64::from(u32::MAX)) {
+        return Err(Error::Invalid("grid tiles span more than 2^32 samples"));
+    }
+    let output = (grid.output_width, grid.output_height);
+    Ok(GridTiles {
+        items,
+        columns,
+        rows,
+        tile,
+        output,
+        bit_depth,
+        plain,
+        cover: span[0] >= u64::from(output.0) && span[1] >= u64::from(output.1),
+    })
+}
+
+/// The part of a grid, and of its alpha plane if any, that a region needs.
 pub(crate) struct GridRegionPlan {
     pub(crate) crop: (u32, u32, u32, u32),
     pub(crate) xform: GridTransform,
     pub(crate) roi_size: (u32, u32),
     pub(crate) bit_depth: u8,
     pub(crate) tile_ids: Vec<ItemId>,
+    /// The alpha plane, of which the same region is needed.
+    pub(crate) alpha: Option<ItemId>,
 }
 
 pub(crate) fn grid_region_plan(
@@ -1695,44 +1921,25 @@ pub(crate) fn grid_region_plan(
     id: ItemId,
     region: Region,
 ) -> Result<Option<GridRegionPlan>, Error> {
-    if file.item(id)?.item_type.0 != *b"grid" || find_alpha_item(file, id)?.is_some() {
+    if file.item(id)?.item_type.0 != *b"grid" {
+        return Ok(None);
+    }
+    let alpha = alpha_item(file, id)?;
+    if let Some(alpha) = alpha
+        && !alpha_is_aligned(file, id, alpha)?
+    {
         return Ok(None);
     }
     let Some((base_crop, xform)) = fusable_grid_transforms(file, id)? else {
         return Ok(None);
     };
-    let grid = file.grid(id)?;
-    let tiles = file.referenced_items(id, b"dimg");
-    let columns = u32::from(grid.columns);
-    let rows = u32::from(grid.rows);
-    if tiles.is_empty() || tiles.len() != rows as usize * columns as usize {
-        return Err(Error::Invalid(
-            "grid tile count does not match its rows and columns",
-        ));
-    }
-    let Some((tw, th)) = file.image_size(tiles[0])? else {
-        return Ok(None);
-    };
-    if tw == 0 || th == 0 {
-        return Err(Error::Invalid("grid tile size is zero"));
-    }
-    let Some(bit_depth) = coded_item_depth(file, tiles[0])? else {
-        return Ok(None);
-    };
-    let max = u64::from(u32::MAX);
-    if u64::from(columns) * u64::from(tw) > max || u64::from(rows) * u64::from(th) > max {
-        return Err(Error::Invalid("grid tiles span more than 2^32 samples"));
-    }
-    let plain = tiles
-        .iter()
-        .all(|&t| is_plain_coded_image(file, t).unwrap_or(false));
-    let tiles_cover_grid = u64::from(columns) * u64::from(tw) >= u64::from(grid.output_width)
-        && u64::from(rows) * u64::from(th) >= u64::from(grid.output_height);
-    if !plain || !tiles_cover_grid {
+    let grid = grid_tiles(file, id, 0)?;
+    if !grid.cover {
         return Ok(None);
     }
+    let (tw, th) = grid.tile;
     let (base_x, base_y, base_w, base_h) =
-        base_crop.unwrap_or((0, 0, grid.output_width, grid.output_height));
+        base_crop.unwrap_or((0, 0, grid.output.0, grid.output.1));
     let (disp_w, disp_h) = xform.output_size(base_w, base_h);
     let rx = region.x.min(disp_w);
     let ry = region.y.min(disp_h);
@@ -1749,19 +1956,19 @@ pub(crate) fn grid_region_plan(
     let (cx, cy) = (base_x + sx0, base_y + sy0);
     let mut tile_ids = Vec::new();
     if cw > 0 && ch > 0 {
-        for r in 0..rows {
+        for r in 0..grid.rows {
             let y0 = r * th;
             let iy0 = y0.max(cy);
-            let iy1 = (y0 + th).min(grid.output_height).min(cy + ch);
+            let iy1 = (y0 + th).min(grid.output.1).min(cy + ch);
             if iy0 >= iy1 {
                 continue;
             }
-            for c in 0..columns {
+            for c in 0..grid.columns {
                 let x0 = c * tw;
                 let ix0 = x0.max(cx);
-                let ix1 = (x0 + tw).min(grid.output_width).min(cx + cw);
+                let ix1 = (x0 + tw).min(grid.output.0).min(cx + cw);
                 if ix0 < ix1 {
-                    tile_ids.push(tiles[r as usize * columns as usize + c as usize]);
+                    tile_ids.push(grid.items[(r * grid.columns + c) as usize]);
                 }
             }
         }
@@ -1770,8 +1977,9 @@ pub(crate) fn grid_region_plan(
         crop: (cx, cy, cw, ch),
         xform,
         roi_size: (rw, rh),
-        bit_depth,
+        bit_depth: grid.bit_depth,
         tile_ids,
+        alpha,
     }))
 }
 
@@ -1782,34 +1990,55 @@ pub(crate) fn decode_region_item<S: Sample>(
     options: &Options,
     control: Option<&DecodeControl>,
 ) -> Result<Image<S>, Error> {
+    decode_region_at(file, id, 0, region, options, control)
+}
+
+fn decode_region_at<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    depth: u32,
+    region: Region,
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Image<S>, Error> {
     if let Some(c) = control {
         c.check()?;
     }
-    if let Some(plan) = grid_region_plan(file, id, region)? {
-        let max_pixels = options.max_pixels_for::<S>();
-        if max_pixels == 0 {
-            return Err(Error::Invalid("image exceeds size limit"));
-        }
-        let bit_depth = S::depth(plan.bit_depth);
-        if plan.roi_size.0 == 0 || plan.roi_size.1 == 0 {
-            return Ok(Image::filled_samples(0, 0, bit_depth, [S::default(); 4]));
-        }
-        check_size(plan.roi_size.0, plan.roi_size.1, max_pixels)?;
-        let (img, applied) = decode_grid_controlled(
-            file,
-            id,
-            0,
-            options,
-            Some(plan.crop),
-            plan.xform,
-            control,
-            true,
-        )?;
-        debug_assert!(applied);
-        return Ok(img);
+    if depth > MAX_DEPTH {
+        return Err(Error::Invalid("derived images nested too deeply"));
     }
-    let full = decode_item_controlled::<S>(file, id, 0, options, control)?;
-    Ok(full.crop(region.x, region.y, region.width, region.height))
+    let Some(plan) = grid_region_plan(file, id, region)? else {
+        let full = decode_item_controlled::<S>(file, id, depth, options, control)?;
+        return Ok(full.crop(region.x, region.y, region.width, region.height));
+    };
+    let max_pixels = options.max_canvas_for::<S>();
+    let bit_depth = S::depth(plan.bit_depth);
+    if plan.roi_size.0 == 0 || plan.roi_size.1 == 0 {
+        return Ok(Image::filled_samples(0, 0, bit_depth, [S::default(); 4]));
+    }
+    check_size(plan.roi_size.0, plan.roi_size.1, max_pixels)?;
+    check_tiles(file, plan.tile_ids.iter().copied(), depth)?;
+    let (mut image, applied) = decode_grid_controlled(
+        file,
+        id,
+        depth,
+        options,
+        Some(plan.crop),
+        plan.xform,
+        control,
+        true,
+        None,
+    )?;
+    debug_assert!(applied);
+    if let Some(alpha) = plan.alpha {
+        let alpha = decode_region_at::<S>(file, alpha, depth + 1, region, options, control)?;
+        let size = (image.width, image.height);
+        attach_alpha_image(&mut image, &alpha, size)?;
+    }
+    if image.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
+        unpremultiply(&mut image);
+    }
+    Ok(image)
 }
 
 pub(crate) fn decode_item_with<S: Sample>(
@@ -1828,21 +2057,51 @@ pub(crate) fn decode_item_controlled<S: Sample>(
     options: &Options,
     control: Option<&DecodeControl>,
 ) -> Result<Image<S>, Error> {
+    decode_item_in(file, id, depth, options, control, InGrid::default())
+}
+
+/// What the tile of a grid takes from it, or the source of an `iden` item from this one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InGrid {
+    /// Part of the tile that shows: chroma is not interpolated with the samples past it. The
+    /// decoded image may end there.
+    pub(crate) visible: Option<(u32, u32)>,
+    /// The `nclx` colours of the derived image, and its item.
+    pub(crate) colour: Option<(ItemId, ColorParams)>,
+}
+
+pub(crate) fn decode_item_in<S: Sample>(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    depth: u32,
+    options: &Options,
+    control: Option<&DecodeControl>,
+    mut within: InGrid,
+) -> Result<Image<S>, Error> {
     if let Some(c) = control {
         c.check()?;
     }
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
-    let max_pixels = options.max_pixels_for::<S>();
-    if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit"));
-    }
+    let max_pixels = options.max_canvas_for::<S>();
     if depth == 0 {
-        check_derived_graph(file, id, max_pixels)?;
+        check_derived_graph(file, id, max_pixels, options.max_held::<S>())?;
     }
     let item = file.item(id)?;
-    let alpha_id = find_alpha_item(file, id)?;
+    if transforms(file, id)?.next().is_some() {
+        within.visible = None;
+    }
+    let alpha = match direct_alpha_item(file, id)? {
+        // Attached by the decoder of the image.
+        Some(_) => None,
+        None => alpha_item(file, id)?,
+    };
+    // A plane that is cropped or turned on its own goes with the image once that is done too.
+    let alpha_is_last = match alpha {
+        Some(alpha) => transforms(file, alpha)?.next().is_some(),
+        None => false,
+    };
     let mut fused_transforms = false;
     // Size before the leading `clap`, of an image that ends where the aperture does.
     let mut full_size = None;
@@ -1851,63 +2110,41 @@ pub(crate) fn decode_item_controlled<S: Sample>(
         image
     };
     let mut image = match &item.item_type.0 {
-        b"hvc1" => cut(decode_hvc1(file, id, options)?),
-        b"av01" => cut(decode_av01(file, id, options)?),
+        b"hvc1" => cut(decode_hvc1(file, id, options, within)?),
+        b"av01" => cut(decode_av01(file, id, options, within)?),
         b"unci" => cut(uncompressed::decode(file, id, options)?),
         b"grid" => {
             let grid = file.grid(id)?;
             full_size = Some((grid.output_width, grid.output_height));
-            if alpha_id.is_none() {
-                if let Some((crop, xform)) = fusable_grid_transforms(file, id)? {
-                    if !xform.is_identity() || crop.is_some() {
-                        let (img, applied) = decode_grid_controlled(
-                            file, id, depth, options, crop, xform, control, false,
-                        )?;
-                        fused_transforms = applied;
-                        img
-                    } else {
-                        decode_grid_controlled(
-                            file,
-                            id,
-                            depth,
-                            options,
-                            None,
-                            GridTransform::default(),
-                            control,
-                            false,
-                        )?
-                        .0
-                    }
-                } else {
-                    decode_grid_controlled(
-                        file,
-                        id,
-                        depth,
-                        options,
-                        None,
-                        GridTransform::default(),
-                        control,
-                        false,
-                    )?
-                    .0
-                }
+            let (crop, xform) = if alpha.is_none() || alpha_is_last {
+                fusable_grid_transforms(file, id)?.unwrap_or_default()
             } else {
-                decode_grid_controlled(
-                    file,
-                    id,
-                    depth,
-                    options,
-                    None,
-                    GridTransform::default(),
-                    control,
-                    false,
-                )?
-                .0
-            }
+                Default::default()
+            };
+            let (image, applied) = decode_grid_controlled(
+                file,
+                id,
+                depth,
+                options,
+                crop,
+                xform,
+                control,
+                false,
+                within.colour,
+            )?;
+            fused_transforms = applied;
+            image
         }
         b"iovl" => decode_overlay(file, id, depth, options, control)?,
         b"iden" => match file.referenced_items(id, b"dimg")[..] {
-            [source] => decode_item_controlled(file, source, depth + 1, options, control)?,
+            [source] => {
+                let colour = colour_for_inputs(file, id, within.colour)?;
+                let within = InGrid {
+                    visible: None,
+                    colour,
+                };
+                decode_item_in(file, source, depth + 1, options, control, within)?
+            }
             _ => return Err(Error::Invalid("iden item without exactly one source")),
         },
         _ => {
@@ -1917,70 +2154,114 @@ pub(crate) fn decode_item_controlled<S: Sample>(
             )));
         }
     };
-    // Alpha plane of a derived image (coded images handle theirs when decoded).
-    if let Some(aux) = alpha_id {
-        attach_alpha_image(
-            &mut image,
-            &decode_item_controlled(file, aux, depth + 1, options, control)?,
-        )?;
+    let attach_alpha = |image: &mut Image<S>, size| -> Result<(), Error> {
+        let Some(alpha) = alpha else { return Ok(()) };
+        let alpha = decode_item_controlled(file, alpha, depth + 1, options, control)?;
+        attach_alpha_image(image, &alpha, size)
+    };
+    if !alpha_is_last {
+        let size = full_size.unwrap_or((image.width, image.height));
+        attach_alpha(&mut image, size)?;
+    }
+    if !fused_transforms {
+        for property in transforms(file, id)? {
+            image = match *property {
+                Property::CleanAperture {
+                    width,
+                    height,
+                    horiz_offset,
+                    vert_offset,
+                } => {
+                    let (w, h) = full_size.take().unwrap_or((image.width, image.height));
+                    let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
+                    image.into_cropped(x, y, w, h)
+                }
+                Property::Rotation(q) => {
+                    full_size = None;
+                    image.rotate_ccw(q)
+                }
+                Property::Mirror(top_bottom) => {
+                    full_size = None;
+                    image.mirror(top_bottom)
+                }
+                _ => image,
+            };
+        }
+    }
+    if alpha_is_last {
+        let size = (image.width, image.height);
+        attach_alpha(&mut image, size)?;
     }
     if image.has_alpha && !file.referenced_items(id, b"prem").is_empty() {
         unpremultiply(&mut image);
     }
-    if fused_transforms {
-        return Ok(image);
-    }
-    // Transformative properties, in association order (clap, then irot, then imir).
-    for property in file.item_properties(id)? {
-        image = match *property {
-            Property::CleanAperture {
-                width,
-                height,
-                horiz_offset,
-                vert_offset,
-            } => {
-                let (w, h) = full_size.take().unwrap_or((image.width, image.height));
-                let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
-                image.into_cropped(x, y, w, h)
-            }
-            Property::Rotation(0) => image,
-            Property::Rotation(q) => {
-                full_size = None;
-                image.rotate_ccw(q)
-            }
-            Property::Mirror(top_bottom) => {
-                full_size = None;
-                image.mirror(top_bottom)
-            }
-            _ => image,
-        };
-    }
     Ok(image)
 }
 
+/// The `nclx` colours that the inputs of a derived image have when they do not tell their own.
+pub(crate) fn colour_for_inputs(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    outer: Option<(ItemId, ColorParams)>,
+) -> Result<Option<(ItemId, ColorParams)>, Error> {
+    Ok(nclx_params(file, id)?
+        .map(|params| (id, params))
+        // YCgCo-Re and YCgCo-Ro change the bit depth, which only the headers of the input tell.
+        .filter(|(_, params)| !matches!(params.matrix, 16 | 17))
+        .or(outer))
+}
+
+/// The matrix and range of the `nclx` property of an item.
+fn nclx_params(file: &HeifFile<'_>, id: ItemId) -> Result<Option<ColorParams>, Error> {
+    Ok(file.item_properties(id)?.find_map(|p| match p {
+        Property::Color(ColorInfo::Nclx {
+            matrix, full_range, ..
+        }) => Some(ColorParams {
+            matrix: *matrix,
+            full_range: *full_range,
+        }),
+        _ => None,
+    }))
+}
+
 /// Colour parameters of an item: its `colr` (nclx) property if present, otherwise those of the
-/// HEVC stream (ISO/IEC 23008-12 defers to the coded bitstream).
+/// HEVC stream (ISO/IEC 23008-12 defers to the coded bitstream), otherwise those of the derived
+/// image it is an input of. With the transfer code point when ICtCp (matrix 14) needs it.
 fn color_params_view(
     file: &HeifFile<'_>,
     id: ItemId,
     view: &DecodedFrameView<'_>,
-) -> Result<ColorParams, Error> {
-    let params = file
-        .item_properties(id)?
-        .find_map(|p| match p {
-            Property::Color(ColorInfo::Nclx {
-                matrix, full_range, ..
-            }) => Some(ColorParams {
-                matrix: *matrix,
-                full_range: *full_range,
-            }),
-            _ => None,
-        })
-        .unwrap_or_else(|| ColorParams::from_view(view));
-    if view.chroma_format() == 0 {
-        return Ok(params);
+    outer: Option<(ItemId, ColorParams)>,
+) -> Result<(ColorParams, Option<u16>), Error> {
+    let coded = ColorParams::from_view(view);
+    let (owner, mut params) = match (nclx_params(file, id)?, outer) {
+        (Some(params), _) => (id, params),
+        (None, Some((owner, params))) if coded.matrix == 2 => {
+            let full_range = params.full_range || coded.full_range;
+            (
+                owner,
+                ColorParams {
+                    full_range,
+                    ..params
+                },
+            )
+        }
+        _ => (id, coded),
+    };
+    // "Unspecified" does not hide what the stream says.
+    if params.matrix == 2 {
+        params.matrix = coded.matrix;
     }
-    resolve_matrix(file, id, params)
+    if view.chroma_format() == 0 {
+        return Ok((params, None));
+    }
+    let params = resolve_matrix(file, owner, params)?;
+    let transfer = if params.matrix == 14 {
+        nclx(file, owner)?.map(|(_, t)| t)
+    } else {
+        None
+    };
+    Ok((params, transfer))
 }
 
 /// Refuses colour matrices heifer cannot decode accurately.
@@ -1993,21 +2274,6 @@ pub(crate) fn check_matrix(matrix: u16) -> Result<(), Error> {
         15 => Err(Error::Unsupported(format!("colour matrix {matrix}"))),
         _ => Ok(()),
     }
-}
-
-/// Colour parameters plus the `nclx` transfer code point when needed by ICtCp (matrix 14).
-fn color_params_and_transfer_view(
-    file: &HeifFile<'_>,
-    id: ItemId,
-    view: &DecodedFrameView<'_>,
-) -> Result<(ColorParams, Option<u16>), Error> {
-    let params = color_params_view(file, id, view)?;
-    let transfer = if params.matrix == 14 {
-        nclx(file, id)?.map(|(_, t)| t)
-    } else {
-        None
-    };
-    Ok((params, transfer))
 }
 
 /// Replaces a matrix derived from the colour primaries, and refuses those heifer lacks.
@@ -2034,11 +2300,11 @@ fn decode_hvc1<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
+    within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
-    let max_pixels = options.max_pixels_for::<S>();
-    if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit"));
-    }
+    let max_pixels = options.max_canvas_for::<S>();
+    let (info_w, info_h, info_bd, _) = hvc1_info(file, id)?;
+    check_size(info_w, info_h, max_pixels)?;
     let hevc_options = |id| -> Result<_, Error> {
         Ok(DecodeOptions::new()
             .with_max_pixels(coded_pixels(file, id, max_pixels)?)
@@ -2060,18 +2326,19 @@ fn decode_hvc1<S: Sample>(
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
             None => (view.width(), view.height()),
         };
-        check_size(width, height, max_pixels)?;
-        let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
+        let (params, transfer) = color_params_view(file, id, &view, within.colour)?;
         let [luma, chroma, ..] = view.bit_depth();
         let bit_depth = effective_rgb_depth(luma.max(chroma), params.matrix);
         // Parameter sets in the data of the item, where they are not allowed, can contradict it.
-        let (info_w, info_h, info_bd, _) = hvc1_info(file, id)?;
         if (width, height, bit_depth) != (info_w, info_h, info_bd) {
             return Err(Error::Invalid(
                 "HEVC bitstream dimensions or bit depth do not match container header",
             ));
         }
-        let (end_x, end_y) = aperture_end(file, id, width, height)?;
+        let (end_x, end_y) = match within.visible {
+            Some((w, h)) => (w.min(width), h.min(height)),
+            None => aperture_end(file, id, width, height)?,
+        };
         let image = frame_view_to_rgba_sized_with_transfer(
             &view,
             params,
@@ -2083,22 +2350,11 @@ fn decode_hvc1<S: Sample>(
         (image, (width, height))
     };
 
-    // Alpha channel: an auxiliary image of type alpha referencing this item.
-    for aux in file.referencing_items(id, b"auxl") {
-        if !is_alpha_item(file, aux)? {
-            continue;
-        }
-        // An uncompressed alpha plane is samples, not an HEVC bitstream.
-        if file.item(aux)?.item_type.0 == *b"unci" {
-            let (alpha, _) = uncompressed::decode::<S>(file, aux, options)?;
-            attach_alpha_image(&mut image, &alpha)?;
-            break;
-        }
-        let alpha = decode_hevc_item(file, aux, hevc_options(aux)?, &mut workspace)?;
+    if let Some(alpha) = direct_alpha_item(file, id)? {
+        let view = decode_hevc_item(file, alpha, hevc_options(alpha)?, &mut workspace)?;
         // The alpha plane is the luma of the auxiliary image, with its own range.
-        let range = color_params_view(file, aux, &alpha)?;
-        attach_alpha_view(&mut image, &alpha, range.full_range)?;
-        break;
+        let (range, _) = color_params_view(file, alpha, &view, None)?;
+        attach_alpha_view(&mut image, &view, range.full_range)?;
     }
     Ok((image, size))
 }
@@ -2109,37 +2365,25 @@ fn decode_av01<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
+    within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
-    let max_pixels = options.max_pixels_for::<S>();
-    if max_pixels == 0 {
-        return Err(Error::Invalid("image exceeds size limit"));
-    }
-    let mut alpha_aux = None;
-    for aux in file.referencing_items(id, b"auxl") {
-        if is_alpha_item(file, aux)? {
-            alpha_aux = Some(aux);
-            break;
-        }
-    }
-    let alpha_is_av01 = matches!(
-        alpha_aux
-            .and_then(|aux| file.item(aux).ok())
-            .map(|i| i.item_type.0),
-        Some([b'a', b'v', b'0', b'1'])
-    );
+    let max_pixels = options.max_canvas_for::<S>();
+    let (info_w, info_h, info_bd, _) = av01_info(file, id)?;
+    check_size(info_w, info_h, max_pixels)?;
+    let alpha = direct_alpha_item(file, id)?;
+    let decode = |id| av1::decode_frame(file, id, options, max_pixels);
     // WebAssembly without threads cannot spawn; `options.threads()` returns 1 there.
-    let (frame, pre_decoded_alpha) = if alpha_is_av01 && options.threads() > 1 {
-        let aux = alpha_aux.unwrap();
-        std::thread::scope(|s| {
-            let alpha_handle = s.spawn(|| av1::decode_frame(file, aux, options, max_pixels));
-            let frame_res = av1::decode_frame(file, id, options, max_pixels);
-            let alpha_res = alpha_handle
+    let (frame, alpha) = match alpha {
+        Some(alpha) if options.threads() > 1 => std::thread::scope(|s| {
+            let worker = s.spawn(move || decode(alpha));
+            let frame = decode(id);
+            let plane = worker
                 .join()
                 .map_err(|_| Error::Invalid("AV1 alpha worker panicked"))?;
-            Ok::<_, Error>((frame_res?, Some((aux, alpha_res?))))
-        })?
-    } else {
-        (av1::decode_frame(file, id, options, max_pixels)?, None)
+            Ok::<_, Error>((frame?, Some((alpha, plane?))))
+        })?,
+        Some(alpha) => (decode(id)?, Some((alpha, decode(alpha)?))),
+        None => (decode(id)?, None),
     };
     let view = frame.as_view();
     // `ispe` is authoritative, within the decoded picture.
@@ -2147,16 +2391,17 @@ fn decode_av01<S: Sample>(
         Some((w, h)) => (w.min(view.width()), h.min(view.height())),
         None => (view.width(), view.height()),
     };
-    let (info_w, info_h, info_bd, _) = av01_info(file, id)?;
-    let (params, transfer) = color_params_and_transfer_view(file, id, &view)?;
+    let (params, transfer) = color_params_view(file, id, &view, within.colour)?;
     let bit_depth = effective_rgb_depth(view.bit_depth()[0].max(8), params.matrix);
     if (width, height, bit_depth) != (info_w, info_h, info_bd) {
         return Err(Error::Invalid(
             "AV1 bitstream dimensions or bit depth do not match container header",
         ));
     }
-    check_size(width, height, max_pixels)?;
-    let (end_x, end_y) = aperture_end(file, id, width, height)?;
+    let (end_x, end_y) = match within.visible {
+        Some((w, h)) => (w.min(width), h.min(height)),
+        None => aperture_end(file, id, width, height)?,
+    };
     let mut image = frame_view_to_rgba_sized_with_transfer(
         &view,
         params,
@@ -2165,30 +2410,11 @@ fn decode_av01<S: Sample>(
         end_y,
         options.threads(),
     );
-    if let Some((aux, alpha)) = pre_decoded_alpha {
+    if let Some((id, alpha)) = alpha {
         let view = alpha.as_view();
-        let range = color_params_view(file, aux, &view)?;
+        // The alpha plane is the luma of the auxiliary image, with its own range.
+        let (range, _) = color_params_view(file, id, &view, None)?;
         attach_alpha_view(&mut image, &view, range.full_range)?;
-    } else if let Some(aux) = alpha_aux {
-        match &file.item(aux)?.item_type.0 {
-            b"unci" => {
-                let (alpha, _) = uncompressed::decode::<S>(file, aux, options)?;
-                attach_alpha_image(&mut image, &alpha)?;
-            }
-            b"av01" => {
-                let alpha = av1::decode_frame(file, aux, options, max_pixels)?;
-                let view = alpha.as_view();
-                // The alpha plane is the luma of the auxiliary image, with its own range.
-                let range = color_params_view(file, aux, &view)?;
-                attach_alpha_view(&mut image, &view, range.full_range)?;
-            }
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "alpha plane of type `{}` for an AV1 image",
-                    FourCC(*other)
-                )));
-            }
-        }
     }
     Ok((image, (width, height)))
 }
@@ -2198,6 +2424,7 @@ fn decode_av01<S: Sample>(
     _file: &HeifFile<'_>,
     _id: ItemId,
     _options: &Options,
+    _within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
     Err(Error::Unsupported(
         "AVIF decoding requires the `avif` feature".into(),
@@ -2350,19 +2577,45 @@ pub(crate) fn unpremultiply<S: Sample>(image: &mut Image<S>) {
 }
 
 /// Uses the first channel of a decoded alpha image (e.g. a grid of monochrome tiles) as the
-/// alpha channel of `image`.
-fn attach_alpha_image<S: Sample>(image: &mut Image<S>, alpha: &Image<S>) -> Result<(), Error> {
-    if alpha.width < image.width || alpha.height < image.height {
-        return Err(Error::Unsupported(
-            "alpha plane smaller than the image".into(),
-        ));
+/// alpha channel of `image`, the top left part of an image of `size` to which the plane is scaled.
+pub(crate) fn attach_alpha_image<S: Sample>(
+    image: &mut Image<S>,
+    alpha: &Image<S>,
+    size: (u32, u32),
+) -> Result<(), Error> {
+    if alpha.width == 0 || alpha.height == 0 {
+        return Err(Error::Invalid("alpha plane without pixels"));
     }
     let (from, to) = (u32::from(alpha.max_value()), u32::from(image.max_value()));
-    for y in 0..image.height as usize {
-        for x in 0..image.width as usize {
-            let a = u32::from(alpha.data[(y * alpha.width as usize + x) * 4].to_u16());
-            image.data[(y * image.width as usize + x) * 4 + 3] =
-                S::from_u16(((a * to + from / 2) / from) as u16);
+    let to_depth = |a: u32| S::from_u16(((a * to + from / 2) / from) as u16);
+    let width = image.width as usize;
+    let rows = image.data.chunks_exact_mut((width * 4).max(1));
+    let sample = |x: usize, y: usize| alpha.data[(y * alpha.width as usize + x) * 4].to_u16();
+    if (alpha.width, alpha.height) == size {
+        for (y, row) in rows.enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                pixel[3] = to_depth(u32::from(sample(x, y)));
+            }
+        }
+    } else {
+        // Bilinear, between the centres of the samples: the two on each side and the weight of
+        // the second, out of 256.
+        let around = |i: usize, from: u32, to: u32| {
+            let (from, to) = (i64::from(from), i64::from(to));
+            let at = ((2 * i as i64 + 1) * from - to) * 128 / to;
+            let at = at.clamp(0, (from - 1) * 256) as usize;
+            let next = (at / 256 + 1).min(from as usize - 1);
+            (at / 256, next, at as u64 % 256)
+        };
+        let columns: Vec<_> = (0..width).map(|x| around(x, alpha.width, size.0)).collect();
+        for (y, row) in rows.enumerate() {
+            let (above, below, down) = around(y, alpha.height, size.1);
+            for (pixel, &(left, right, across)) in row.chunks_exact_mut(4).zip(&columns) {
+                let mix = |a: u64, b: u64, weight: u64| a * (256 - weight) + b * weight;
+                let on_row = |y| mix(sample(left, y).into(), sample(right, y).into(), across);
+                let a = mix(on_row(above), on_row(below), down);
+                pixel[3] = to_depth(((a + (1 << 15)) >> 16) as u32);
+            }
         }
     }
     image.has_alpha = true;
@@ -2370,8 +2623,11 @@ fn attach_alpha_image<S: Sample>(image: &mut Image<S>, alpha: &Image<S>) -> Resu
 }
 
 pub(crate) fn check_size(w: u32, h: u32, max_pixels: u64) -> Result<(), Error> {
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
-        return Err(Error::Invalid("image size is zero or too large"));
+    if w == 0 || h == 0 {
+        return Err(Error::Invalid("image size is zero"));
+    }
+    if u64::from(w) * u64::from(h) > max_pixels {
+        return Err(Error::LimitExceeded("image exceeds size limit"));
     }
     Ok(())
 }
@@ -2585,6 +2841,7 @@ pub(crate) fn decode_plain_tile<'w>(
     th: u32,
     bit_depth: u8,
     sample_depth: fn(u8) -> u8,
+    colour: Option<(ItemId, ColorParams)>,
     mut hevc_options: DecodeOptions,
     ws: &'w mut TileDecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, ColorParams, Option<u16>), Error> {
@@ -2607,8 +2864,11 @@ pub(crate) fn decode_plain_tile<'w>(
     };
     #[cfg(not(feature = "avif"))]
     let view = decode_hevc_item(file, tile_id, hevc_options, &mut ws.hevc)?;
-    let (params, transfer) = color_params_and_transfer_view(file, tile_id, &view)?;
-    if view.width() < tw
+    let (params, transfer) = color_params_view(file, tile_id, &view, colour)?;
+    if file
+        .image_size(tile_id)?
+        .is_some_and(|size| size != (tw, th))
+        || view.width() < tw
         || view.height() < th
         || sample_depth(effective_rgb_depth(
             view.bit_depth()[0].max(view.bit_depth()[1]),
@@ -2632,68 +2892,60 @@ fn decode_grid_controlled<S: Sample>(
     xform: GridTransform,
     control: Option<&DecodeControl>,
     allow_large_grid_roi: bool,
+    colour: Option<(ItemId, ColorParams)>,
 ) -> Result<(Image<S>, bool), Error> {
     if let Some(c) = control {
         c.check()?;
     }
-    let grid = file.grid(id)?;
-    let tiles = file.referenced_items(id, b"dimg");
-    let columns = u32::from(grid.columns);
-    let rows = u32::from(grid.rows);
-    if tiles.is_empty() || tiles.len() != rows as usize * columns as usize {
-        return Err(Error::Invalid(
-            "grid tile count does not match its rows and columns",
-        ));
-    }
-    let max_pixels = options.max_pixels_for::<S>();
+    let grid = grid_tiles(file, id, depth)?;
+    let (tiles, columns, rows, plain) = (grid.items, grid.columns, grid.rows, grid.plain);
+    let ((tw, th), (output_width, output_height)) = (grid.tile, grid.output);
+    let bit_depth = S::depth(grid.bit_depth);
+    let colour = colour_for_inputs(file, id, colour)?;
+    let max_pixels = options.max_canvas_for::<S>();
     if allow_large_grid_roi {
         if let Some((_, _, cw, ch)) = crop {
             if cw > 0 && ch > 0 {
                 check_size(cw, ch, max_pixels)?;
             }
         } else {
-            check_size(grid.output_width, grid.output_height, max_pixels)?;
+            check_size(output_width, output_height, max_pixels)?;
         }
     } else {
-        check_size(grid.output_width, grid.output_height, max_pixels)?;
+        check_size(output_width, output_height, max_pixels)?;
     }
 
-    // Tile size and bit depth come from the tiles' `ispe` and `hvcC`/`av1C` properties, so that
-    // all tiles can be decoded in parallel without reading out-of-ROI tiles first.
-    let mut first_tile = None;
-    let tile_depth = coded_item_depth(file, tiles[0])?.map(S::depth);
-    let (tw, th, bit_depth) = match (file.image_size(tiles[0])?, tile_depth) {
-        (Some((w, h)), Some(depth)) => (w, h, depth),
-        _ => {
-            let tile: Image<S> =
-                decode_item_controlled(file, tiles[0], depth + 1, options, control)?;
-            let size = (tile.width, tile.height, tile.bit_depth);
-            first_tile = Some(tile);
-            size
-        }
-    };
     // The tile size comes from the file: reject values no real picture could have, and keep the
     // row stride within the canvas so that it cannot overflow on 32-bit targets.
     let tile_pixels = u64::from(tw) * u64::from(th);
-    let (end_x, end_y) = aperture_end(file, id, grid.output_width, grid.output_height)?;
+    let (end_x, end_y) = aperture_end(file, id, output_width, output_height)?;
     if tile_pixels == 0 || tile_pixels > max_pixels {
         return Err(Error::Invalid("grid tile has an invalid size"));
     }
-    // Tile positions (column × tile width) are computed in u32 below.
-    let max = u64::from(u32::MAX);
-    if u64::from(columns) * u64::from(tw) > max || u64::from(rows) * u64::from(th) > max {
-        return Err(Error::Invalid("grid tiles span more than 2^32 samples"));
-    }
-    // Plain tiles are converted straight into the canvas, without an intermediate image.
-    let plain = first_tile.is_none()
-        && tiles
-            .iter()
-            .all(|&t| is_plain_coded_image(file, t).unwrap_or(false));
-    let tiles_cover_grid = u64::from(columns) * u64::from(tw) >= u64::from(grid.output_width)
-        && u64::from(rows) * u64::from(th) >= u64::from(grid.output_height);
-    let apply_xform = plain && tiles_cover_grid && (!xform.is_identity() || crop.is_some());
+    let apply_xform = grid.cover && (!xform.is_identity() || crop.is_some());
+    let has_alpha = std::sync::atomic::AtomicBool::new(false);
+    // Plain tiles are converted straight into the canvas; others need an intermediate image, which
+    // may stop at the part that shows.
+    let decode_tile = |tile_id: ItemId, visible: (usize, usize)| -> Result<Image<S>, Error> {
+        let visible = (visible.0 as u32, visible.1 as u32);
+        let within = InGrid {
+            visible: Some(visible),
+            colour,
+        };
+        let tile: Image<S> = decode_item_in(file, tile_id, depth + 1, options, control, within)?;
+        let size = (tile.width, tile.height);
+        if (size != (tw, th) && size != visible) || tile.bit_depth != bit_depth {
+            return Err(Error::Invalid(
+                "grid tiles have different sizes or bit depths",
+            ));
+        }
+        if tile.has_alpha {
+            has_alpha.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(tile)
+    };
     if apply_xform {
-        let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, grid.output_width, grid.output_height));
+        let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, output_width, output_height));
         let (final_w, final_h) = xform.output_size(cw, ch);
         if final_w == 0 || final_h == 0 {
             return Ok((
@@ -2708,7 +2960,7 @@ fn decode_grid_controlled<S: Sample>(
             .filter_map(|c| {
                 let x0 = c * tw;
                 let ix0 = x0.max(cx);
-                let ix1 = (x0 + tw).min(grid.output_width).min(cx + cw);
+                let ix1 = (x0 + tw).min(output_width).min(cx + cw);
                 (ix0 < ix1).then(|| (c, (ix0 - x0) as usize, (ix1 - ix0) as usize))
             })
             .collect();
@@ -2716,7 +2968,7 @@ fn decode_grid_controlled<S: Sample>(
             .filter_map(|r| {
                 let y0 = r * th;
                 let iy0 = y0.max(cy);
-                let iy1 = (y0 + th).min(grid.output_height).min(cy + ch);
+                let iy1 = (y0 + th).min(output_height).min(cy + ch);
                 (iy0 < iy1).then(|| (r, (iy0 - y0) as usize, (iy1 - iy0) as usize))
             })
             .collect();
@@ -2822,6 +3074,14 @@ fn decode_grid_controlled<S: Sample>(
                 }
                 let job = &jobs[i];
                 let step = (|| -> Result<(), Error> {
+                    if !plain {
+                        let tile = decode_tile(job.tile_id, (job.vis_w, job.vis_h))?;
+                        let stride = tile.width as usize * 4;
+                        let rows = &tile.data[job.ty0 * stride..(job.ty0 + job.h) * stride];
+                        let mut out = segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
+                        copy_transformed(rows, stride, (job.tx0, job.w), &mut out, 0, xform);
+                        return Ok(());
+                    }
                     let (view, params, transfer) = decode_plain_tile(
                         file,
                         job.tile_id,
@@ -2829,6 +3089,7 @@ fn decode_grid_controlled<S: Sample>(
                         th,
                         bit_depth,
                         S::depth,
+                        colour,
                         hevc_options,
                         &mut ws.decode,
                     )?;
@@ -2893,20 +3154,20 @@ fn decode_grid_controlled<S: Sample>(
         if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(e);
         }
+        canvas.has_alpha = has_alpha.into_inner();
         return Ok((canvas, true));
     }
 
     if allow_large_grid_roi {
-        check_size(grid.output_width, grid.output_height, max_pixels)?;
+        check_size(output_width, output_height, max_pixels)?;
     }
 
     let mut canvas = Image::filled_samples(end_x, end_y, bit_depth, [S::default(); 4]);
     let (canvas_w, canvas_h) = (canvas.width, canvas.height);
     let stride = canvas_w as usize * 4;
     let total = tiles.len();
-    let start = usize::from(first_tile.is_some());
-    let threads = options.threads().min(total - start);
-    if threads <= 1 && plain && first_tile.is_none() {
+    let threads = options.threads().min(total);
+    if threads <= 1 && plain {
         let mut ws = GridWorkspace::<S>::default();
         let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
         for (i, &tile_id) in tiles.iter().enumerate() {
@@ -2928,6 +3189,7 @@ fn decode_grid_controlled<S: Sample>(
                 th,
                 bit_depth,
                 S::depth,
+                colour,
                 hevc_options,
                 &mut ws.decode,
             )?;
@@ -2968,23 +3230,15 @@ fn decode_grid_controlled<S: Sample>(
     }
     let segments: Vec<std::sync::Mutex<Vec<&mut [S]>>> =
         segments.into_iter().map(std::sync::Mutex::new).collect();
-    let has_alpha = std::sync::atomic::AtomicBool::new(false);
-    let place = |i: usize,
-                 tile: Option<&Image<S>>,
-                 ws: Option<&mut GridWorkspace<S>>|
-     -> Result<(), Error> {
+    let place = |i: usize, ws: Option<&mut GridWorkspace<S>>| -> Result<(), Error> {
         let x0 = (u64::from(i as u32 % columns) * u64::from(tw)).min(u64::from(u32::MAX)) as u32;
         let y0 = (u64::from(i as u32 / columns) * u64::from(th)).min(u64::from(u32::MAX)) as u32;
         let (w, h) = (
             tw.min(canvas_w.saturating_sub(x0)) as usize,
             th.min(canvas_h.saturating_sub(y0)) as usize,
         );
-        if tile.is_none() && plain {
-            let mut fallback = None;
-            let ws = match ws {
-                Some(ws) => ws,
-                None => fallback.get_or_insert_with(GridWorkspace::<S>::default),
-            };
+        // Workers have a workspace when the tiles are plain.
+        if let Some(ws) = ws {
             let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
             let (view, params, transfer) = decode_plain_tile(
                 file,
@@ -2993,6 +3247,7 @@ fn decode_grid_controlled<S: Sample>(
                 th,
                 bit_depth,
                 S::depth,
+                colour,
                 hevc_options,
                 &mut ws.decode,
             )?;
@@ -3008,19 +3263,7 @@ fn decode_grid_controlled<S: Sample>(
             );
             return Ok(());
         }
-        let tile_storage;
-        let tile = match tile {
-            Some(t) => t,
-            None => {
-                tile_storage = decode_item_controlled(file, tiles[i], depth + 1, options, control)?;
-                &tile_storage
-            }
-        };
-        if (tile.width, tile.height, tile.bit_depth) != (tw, th, bit_depth) {
-            return Err(Error::Invalid(
-                "grid tiles have different sizes or bit depths",
-            ));
-        }
+        let tile = decode_tile(tiles[i], (w, h))?;
         let mut out = segments[i].lock().unwrap_or_else(|e| e.into_inner());
         // Copy rows (no blending): tiles are opaque unless they carry alpha.
         for (dst, src) in out
@@ -3030,33 +3273,23 @@ fn decode_grid_controlled<S: Sample>(
         {
             dst[..w * 4].copy_from_slice(&src[..w * 4]);
         }
-        if tile.has_alpha {
-            has_alpha.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         Ok(())
     };
-    if let Some(tile) = &first_tile {
-        place(0, Some(tile), None)?;
-        if let Some(c) = control {
-            c.report(1, total);
-        }
-    }
-
     // Tiles are independent HEVC streams: decode them on several threads.
     if threads <= 1 {
         let mut ws = plain.then(GridWorkspace::<S>::default);
-        for i in start..total {
+        for i in 0..total {
             if let Some(c) = control {
                 c.check()?;
             }
-            place(i, None, ws.as_mut())?;
+            place(i, ws.as_mut())?;
             if let Some(c) = control {
                 c.report(i + 1, total);
             }
         }
     } else {
-        let next = std::sync::atomic::AtomicUsize::new(start);
-        let completed = std::sync::atomic::AtomicUsize::new(start);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let completed = std::sync::atomic::AtomicUsize::new(0);
         let error = std::sync::Mutex::new(None);
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -3077,7 +3310,7 @@ fn decode_grid_controlled<S: Sample>(
                         if i >= total {
                             break;
                         }
-                        match place(i, None, ws.as_mut()) {
+                        match place(i, ws.as_mut()) {
                             Ok(()) => {
                                 if let Some(c) = control {
                                     let done = completed
@@ -3182,7 +3415,7 @@ fn decode_overlay<S: Sample>(
     let data = file.item_data(id)?;
     let inputs = file.referenced_items(id, b"dimg");
     let header = parse_iovl_header(&data, inputs.len())?;
-    let max_pixels = options.max_pixels_for::<S>();
+    let max_pixels = options.max_canvas_for::<S>();
     check_size(header.width, header.height, max_pixels)?;
     // All inputs are held at once: 16-bit samples count double against the same allowance.
     let cost = derived_cost(
@@ -3198,7 +3431,7 @@ fn decode_overlay<S: Sample>(
             .max_pixels_for::<u8>()
             .saturating_mul(DERIVED_PIXEL_MULTIPLIER)
     {
-        return Err(Error::Invalid("overlay needs too much memory"));
+        return Err(Error::LimitExceeded("overlay needs too much memory"));
     }
 
     let images = inputs
@@ -3306,6 +3539,7 @@ mod tests {
             xform,
             None,
             false,
+            None,
         );
         assert!(matches!(result, Err(Error::Invalid(_))));
     }
