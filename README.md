@@ -249,6 +249,7 @@ heifer               decode, encode, read_info, read_metadata, image integration
 ├── heifer-av1-enc   AV1 encoder (AVIF)
 ├── heifer-webp-dec  WebP decoder
 ├── heifer-webp-enc  WebP encoder
+├── heifer-jpeg      JPEG decoder and encoder
 ├── heifer-tiff      TIFF decoder and encoder
 ├── heifer-png       PNG and APNG decoder and encoder
 └── heifer-deflate   Deflate and zlib, for PNG and TIFF
