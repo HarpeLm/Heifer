@@ -390,8 +390,9 @@ impl<'a> ArithmeticDecoder<'a> {
     /// `32 - log2_range` ones. With fewer, there are at most this many bins at `rice` 0, and with
     /// as many, always more. No limit is needed at 15, the only range without
     /// `extended_precision_processing_flag`.
-    pub(crate) fn max_short_remaining(log2_range: u32) -> u32 {
-        PEEK.min(2 * (32 - log2_range) - 3)
+    pub(crate) const fn max_short_remaining(log2_range: u32) -> u32 {
+        let bins = 2 * (32 - log2_range) - 3;
+        if bins < PEEK { bins } else { PEEK }
     }
 
     /// Decodes `coeff_abs_level_remaining` (§9.3.3.11) when it has at most `max_bins` bins, as
