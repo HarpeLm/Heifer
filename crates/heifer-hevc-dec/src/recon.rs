@@ -1536,7 +1536,8 @@ fn init_reconstructor<'a, F: ReconFrame>(
     buf.scratch.clear();
     buf.scratch.resize(4 * 32 * 32 + 2 * (4 * 32 + 1), 0);
     buf.inter_scratch.clear();
-    match pps.scaling_list.as_ref().or(sps.scaling_list.as_ref()) {
+    // The lists of the PPS only replace those of an SPS that turns scaling on.
+    match (sps.scaling_list.as_ref()).map(|list| pps.scaling_list.as_ref().unwrap_or(list)) {
         Some(list) => scaling_factors(list, &mut buf.factors),
         None => buf.factors.clear(),
     }
@@ -3188,6 +3189,28 @@ mod tests {
         assert_eq!(first_pixels(10, true), [20, 20, 60, 60]);
         assert_eq!(first_pixels(26, false), [80, 100, 100, 100]);
         assert_eq!(first_pixels(26, true), [100; 4]);
+    }
+
+    /// The scaling lists of a PPS count only if its SPS turns scaling on, as in the reference
+    /// software.
+    #[test]
+    fn pps_scaling_lists_need_those_of_the_sps() {
+        let mut sps = Sps::parse(&crate::params::tests::small_sps()).unwrap();
+        let list = std::array::from_fn(|i| (i == 0).then(|| sps.clone()));
+        let mut w = crate::testutil::BitWriter::default();
+        w.ue(0).ue(0).bits(0, 7).ue(0).ue(0).se(0).bits(0, 3);
+        w.se(0).se(0).bits(0, 6 + 4).ue(0).bits(0, 2);
+        let mut pps = Pps::parse(&w.finish(), &list).unwrap();
+        let mut steep = ScalingList::default_lists();
+        steep.lists[0][0] = vec![99; 16];
+        let first = |sps: &_, pps: &_| Reconstructor::new(sps, pps).factors.first().copied();
+        assert_eq!(first(&sps, &pps), None);
+        pps.scaling_list = Some(steep);
+        assert_eq!(first(&sps, &pps), None);
+        sps.scaling_list = Some(ScalingList::default_lists());
+        assert_eq!(first(&sps, &pps), Some(99));
+        pps.scaling_list = None;
+        assert_eq!(first(&sps, &pps), Some(16));
     }
 
     /// The precomputed factors are those of §8.6.4.1, found through the diagonal scan.
