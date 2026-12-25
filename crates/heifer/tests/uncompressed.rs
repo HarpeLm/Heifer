@@ -33,6 +33,8 @@ struct Layout {
     rows: u32,
     block_size: u8,
     little_endian: bool,
+    /// Compression type of the `cmpC` box; `None` to omit it.
+    compression: Option<[u8; 4]>,
 }
 
 impl Layout {
@@ -51,6 +53,7 @@ impl Layout {
             rows: 1,
             block_size: 0,
             little_endian: false,
+            compression: None,
         }
     }
 }
@@ -130,7 +133,16 @@ fn uncompressed_file(layout: &Layout, data: &[u8]) -> Vec<u8> {
         ipco.extend(cmpd(&layout.types));
     }
     ipco.extend(uncc(layout));
-    let property_count = if layout.types.is_empty() { 2 } else { 3 };
+    let mut property_count = if layout.types.is_empty() { 2 } else { 3 };
+    if let Some(compression) = &layout.compression {
+        ipco.extend(full_box(
+            b"cmpC",
+            0,
+            0,
+            &[compression, &[0; 4][..]].concat(),
+        ));
+        property_count += 1;
+    }
     let mut ipma = 1u32.to_be_bytes().to_vec();
     ipma.extend_from_slice(&1u16.to_be_bytes());
     ipma.push(property_count);
@@ -621,4 +633,77 @@ fn cmyk_uncompressed_converts_to_srgb_via_icc() {
         "{p0:?}"
     );
     assert_eq!(rgba(&srgb, 1, 0), [0, 0, 0, 255]);
+}
+
+/// 1 MiB of zeros in Brotli, without the end of the stream. It starts and ends at the same bit of
+/// a byte, so repeating it gives more of them.
+///
+/// Made, like the endings below, from the output of `zlib.brotliCompressSync` of Node.js for
+/// 1 MiB + 4 zeros and 1 MiB + 5 zeros, at quality 11 with a window of 16 bits.
+#[cfg(feature = "unci-compression")]
+const BROTLI_MIB: [u8; 101] = [
+    0xF4, 0xFF, 0x1F, 0xF0, 0x4F, 0x00, 0xC4, 0x63, 0x81, 0x40, 0xEE, 0x7D, 0x80, 0xFE, 0xFF, 0x03,
+    0xFE, 0x09, 0x80, 0x38, 0x2C, 0x02, 0xD0, 0xBD, 0x0F, 0xD0, 0xFF, 0x7F, 0xC0, 0x3F, 0x01, 0x10,
+    0x87, 0x05, 0x00, 0xBA, 0xF7, 0x01, 0xFA, 0xFF, 0x0F, 0xF8, 0x27, 0x00, 0xE2, 0xB0, 0x00, 0x40,
+    0xF7, 0x3E, 0x40, 0xFF, 0xFF, 0x01, 0xFF, 0x04, 0x40, 0x1C, 0x16, 0x00, 0xE8, 0xDE, 0x07, 0xE8,
+    0xFF, 0x3F, 0xE0, 0x9F, 0x00, 0x88, 0xC3, 0x02, 0x00, 0xDD, 0xFB, 0x00, 0xFD, 0xFF, 0x07, 0xFC,
+    0x13, 0x00, 0x71, 0x58, 0x00, 0xA0, 0x7B, 0x1F, 0xA0, 0xFF, 0xFF, 0x80, 0x7F, 0x02, 0x20, 0x0E,
+    0x0B, 0x00, 0x74, 0xEF, 0x03,
+];
+
+/// The end of a stream after [`BROTLI_MIB`], with 4 or 5 more zeros.
+#[cfg(feature = "unci-compression")]
+const BROTLI_END_4: [u8; 8] = [0x30, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x03];
+#[cfg(feature = "unci-compression")]
+const BROTLI_END_5: [u8; 9] = [0x40, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03];
+
+/// Decodes one gray pixel from Brotli data, which may expand to 1 MiB + 4 bytes.
+#[cfg(feature = "unci-compression")]
+fn decode_brotli_pixel(data: &[u8]) -> Result<Image, Error> {
+    let mut layout = Layout::new(1, 1, &[c8()], &[0]);
+    layout.compression = Some(*b"brot");
+    heifer::decode(&uncompressed_file(&layout, data))
+}
+
+#[cfg(feature = "unci-compression")]
+#[test]
+fn brotli_data_may_expand_up_to_the_limit() {
+    let exact = [&BROTLI_MIB[..], &BROTLI_END_4].concat();
+    let image = decode_brotli_pixel(&exact).unwrap();
+    assert_eq!(rgba(&image, 0, 0), [0, 0, 0, 255]);
+
+    let one_more = [&BROTLI_MIB[..], &BROTLI_END_5].concat();
+    let error = decode_brotli_pixel(&one_more).unwrap_err();
+    assert!(
+        matches!(&error, Error::Unsupported(why) if why.contains("size limit")),
+        "{error}"
+    );
+}
+
+/// The data expand to 8 MiB and have no end: the decoder only finds out if it goes on after the
+/// limit.
+#[cfg(feature = "unci-compression")]
+#[test]
+fn brotli_data_are_not_expanded_past_the_limit() {
+    let error = decode_brotli_pixel(&BROTLI_MIB.repeat(8)).unwrap_err();
+    assert!(
+        matches!(&error, Error::Unsupported(why) if why.contains("size limit")),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "unci-compression")]
+#[test]
+fn truncated_brotli_data_are_invalid() {
+    let whole = [&BROTLI_MIB[..], &BROTLI_END_4].concat();
+    for end in 0..whole.len() {
+        let error = decode_brotli_pixel(&whole[..end]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Invalid("invalid brotli payload in `unci` item")
+            ),
+            "{end}: {error}"
+        );
+    }
 }
