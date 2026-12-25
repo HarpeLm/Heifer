@@ -322,7 +322,10 @@ impl From<heifer_isobmff::Error> for Error {
 #[cfg(feature = "heic")]
 impl From<heifer_hevc_dec::Error> for Error {
     fn from(err: heifer_hevc_dec::Error) -> Self {
-        Self::Hevc(err)
+        match err {
+            heifer_hevc_dec::Error::Cancelled => Self::Cancelled,
+            err => Self::Hevc(err),
+        }
     }
 }
 
