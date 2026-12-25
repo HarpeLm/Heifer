@@ -673,6 +673,24 @@ pub(crate) fn is_screen_content<S: Sample>(
 mod tests {
     use super::*;
 
+    /// Colors that differ only in V, or only in U, are different, even with the same hash.
+    #[test]
+    fn colors_differ_in_either_plane() {
+        let plane = |f: fn(usize) -> u16| Plane {
+            data: (0..64).map(f).collect(),
+            stride: 8,
+            x0: 0,
+            y0: 0,
+        };
+        let planes = [
+            plane(|i| if i % 4 == 3 { 264 } else { 8 }),
+            plane(|i| if i % 4 == 1 { 9 } else { 5 }),
+        ];
+        let colors = Colors::new(&planes, (0, 0), (8, 8), (8, 8)).unwrap();
+        assert_eq!(colors.points, [([8, 5], 32), ([8, 9], 16), ([264, 5], 16)]);
+        assert_eq!(colors.samples[..4], [0, 1, 0, 2]);
+    }
+
     /// The bounds of the search lose nothing: every start of every group gives no smaller error.
     #[test]
     fn groups_have_the_smallest_error() {
