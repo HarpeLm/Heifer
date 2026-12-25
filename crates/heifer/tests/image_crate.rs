@@ -1,6 +1,8 @@
 //! Integration with the `image` crate. Run with `--features image`.
 #![cfg(feature = "image")]
 
+use heifer::image_crate::HeifEncoder;
+use heifer::{EncodeFormat, EncodeOptions};
 use image::{ColorType, DynamicImage, GenericImageView, ImageDecoder};
 
 fn path(name: &str) -> Option<std::path::PathBuf> {
@@ -52,6 +54,22 @@ fn content_detection_with_other_major_brands() {
     }
 }
 
+#[cfg(feature = "heic")]
+#[test]
+fn heif_sequences_open_by_their_extension() {
+    heifer::image_crate::register_image_decoder_hooks();
+    let frames = [40, 200].map(|v| heifer::Image::filled(32, 16, 8, [v, v, v, 255]));
+    let bytes = heifer::encode_sequence(&frames, &[0.1; 2], &EncodeOptions::new()).unwrap();
+    for extension in ["heics", "heifs"] {
+        let name = format!("heifer-{}.{extension}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, &bytes).unwrap();
+        let image = image::open(&file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(image.unwrap().dimensions(), (32, 16), "{extension}");
+    }
+}
+
 /// AVIF image sequences (`avis` brand, `.avis` extension) decode to their primary image.
 #[cfg(feature = "avif")]
 #[test]
@@ -93,7 +111,9 @@ fn decoder_metadata_and_orientation() {
         dec.orientation().unwrap(),
         image::metadata::Orientation::NoTransforms
     );
-    assert!(dec.exif_metadata().unwrap().is_some());
+    let exif = dec.exif_metadata().unwrap().unwrap();
+    let exif = heifer::Exif::parse(&exif).unwrap();
+    assert_eq!(exif.orientation(), Some(1), "nor for who reads the tag");
     assert!(dec.icc_profile().unwrap().is_some());
 }
 
@@ -158,7 +178,6 @@ fn encoder_writes_every_colour_type() {
 
 #[test]
 fn encoder_with_format_codes_444_and_lossless() {
-    use heifer::EncodeFormat;
     use heifer::image_crate::HeifEncoder;
 
     let rgb = DynamicImage::ImageRgba8(gradient(64, 48)).to_rgb8();
@@ -212,7 +231,7 @@ fn encoder_stores_icc_and_exif() {
 
     let meta = heifer::read_metadata(&heic).unwrap();
     assert_eq!(meta.icc_profile.as_deref(), Some(&b"fake icc"[..]));
-    // Stored without the prefix, with the orientation reset to upright.
+    // Stored without the prefix, with the orientation reset to upright: the file rotates it.
     assert_eq!(meta.exif_fields().unwrap().orientation(), Some(1));
     assert_eq!(meta.exif.unwrap().len(), exif.len());
 
@@ -222,6 +241,166 @@ fn encoder_stores_icc_and_exif() {
         decoder.icc_profile().unwrap().as_deref(),
         Some(&b"fake icc"[..])
     );
+}
+
+/// Little-endian TIFF data whose only tag is an orientation.
+fn exif(orientation: u8) -> Vec<u8> {
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+    exif
+}
+
+fn encode_with_exif(img: &image::DynamicImage, options: EncodeOptions, exif: Vec<u8>) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut file = Vec::new();
+    let mut encoder = HeifEncoder::with_options(&mut file, options);
+    encoder.set_exif_metadata(exif).unwrap();
+    img.write_with_encoder(encoder).unwrap();
+    file
+}
+
+#[test]
+fn encoder_applies_the_exif_orientation() {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+    let options = EncodeOptions::new().with_format(EncodeFormat::Lossless);
+    #[cfg(feature = "avif-encoder")]
+    let codecs = [heifer::EncodeCodec::Hevc, heifer::EncodeCodec::Av1];
+    #[cfg(not(feature = "avif-encoder"))]
+    let codecs = [heifer::EncodeCodec::Hevc];
+    // With an alpha that changes too: it must be rotated with the colours.
+    let mut img = gradient(24, 16);
+    img.enumerate_pixels_mut()
+        .for_each(|(x, y, p)| p.0[3] = (x * 10 + y) as u8);
+    let img = image::DynamicImage::ImageRgba8(img);
+    for codec in codecs {
+        for orientation in 1..=8 {
+            let file = encode_with_exif(&img, options.with_codec(codec), exif(orientation));
+            let mut upright = img.clone();
+            upright.apply_orientation(Orientation::from_exif(orientation).unwrap());
+            let mut decoder = heifer::image_crate::HeifDecoder::new(&file[..]).unwrap();
+            let stored = decoder.exif_metadata().unwrap().unwrap();
+            assert_eq!(stored, exif(1));
+            let shown = image::DynamicImage::from_decoder(decoder).unwrap();
+            assert_eq!(shown, upright, "{codec:?} {orientation}");
+
+            // Written again from what the decoder gives: not rotated twice.
+            let again = encode_with_exif(&shown, options.with_codec(codec), stored);
+            let again = heifer::decode_rgba8(&again, &heifer::Options::default()).unwrap();
+            assert_eq!(again.data, upright.as_bytes(), "{codec:?} {orientation}");
+        }
+    }
+}
+
+#[test]
+fn encoder_rotates_the_thumbnail() {
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(2400, 1800));
+    let options = EncodeOptions::new().with_speed(heifer::EncodeSpeed::Fastest);
+    let file = encode_with_exif(&img, options, exif(6));
+    let info = heifer::read_info(&file).unwrap();
+    assert_eq!((info.width, info.height), (1800, 2400));
+    let thumbnail = heifer::decode_thumbnail(&file).unwrap().unwrap();
+    assert_eq!((thumbnail.width, thumbnail.height), (240, 320));
+}
+
+#[test]
+fn lossless_16_bit_images_are_not_reduced_silently() {
+    let write = |img: &image::DynamicImage, options: EncodeOptions| {
+        let mut file = Vec::new();
+        let options = options.with_format(EncodeFormat::Lossless);
+        img.write_with_encoder(HeifEncoder::with_options(&mut file, options))
+            .map(|()| file)
+    };
+    let picture = |sample: fn(u32) -> u16| {
+        let pixel = |x, y| image::Rgb([x, y, x + y].map(sample));
+        image::DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(40, 30, pixel))
+    };
+    let options = EncodeOptions::new();
+    let exact = picture(|v| (v * 901) as u16);
+    let error = write(&exact, options).unwrap_err().to_string();
+    assert!(
+        error.contains("a bit depth of 10") && error.contains("PNG or TIFF"),
+        "{error}"
+    );
+    // What it says to do works.
+    let reduced = heifer::decode(&write(&exact, options.with_bit_depth(10)).unwrap()).unwrap();
+    assert_eq!(reduced.bit_depth, 10);
+    #[cfg(feature = "tiff-encoder")]
+    {
+        let tiff = write(&exact, options.with_codec(heifer::EncodeCodec::Tiff)).unwrap();
+        let tiff = heifer::decode(&tiff).unwrap();
+        let samples = tiff.data.chunks_exact(4).flat_map(|p| &p[..3]);
+        assert!(samples.eq(exact.as_rgb16().unwrap().as_raw()));
+    }
+    #[cfg(feature = "png-encoder")]
+    {
+        let png = write(&exact, options.with_codec(heifer::EncodeCodec::Png)).unwrap();
+        let png = heifer::decode(&png).unwrap();
+        let samples = png.data.chunks_exact(4).flat_map(|p| &p[..3]);
+        assert!(samples.eq(exact.as_rgb16().unwrap().as_raw()));
+    }
+    // 10-bit samples widened to 16, as the decoder gives them, lose nothing.
+    let widened = picture(|v| ((v * 14 * 65535 + 511) / 1023) as u16);
+    let file = write(&widened, options).unwrap();
+    let decoder = heifer::image_crate::HeifDecoder::new(&file[..]).unwrap();
+    assert_eq!(image::DynamicImage::from_decoder(decoder).unwrap(), widened);
+
+    // The same with the images of heifer, alone or in a sequence.
+    let image = |bit_depth, value| heifer::Image::filled(16, 16, bit_depth, [value; 4]);
+    let options = options.with_format(EncodeFormat::Lossless);
+    for (bit_depth, value, fits) in [
+        (12, 1, false),
+        (16, 0x8001, false),
+        (16, 65535, true),
+        (10, 1, true),
+    ] {
+        let image = image(bit_depth, value);
+        assert_eq!(heifer::encode(&image, &options).is_ok(), fits);
+        let accepted = options.with_bit_depth(10);
+        assert!(heifer::encode(&image, &accepted).is_ok());
+        assert_eq!(
+            heifer::encode_sequence(std::slice::from_ref(&image), &[1.0], &options).is_ok(),
+            fits
+        );
+        assert!(heifer::encode_sequence(&[image], &[1.0], &accepted).is_ok());
+    }
+}
+
+#[test]
+fn profiles_of_other_colour_spaces_are_ignored() {
+    use image::ImageEncoder;
+    let profile = |space: &[u8; 4]| {
+        let mut icc = vec![0; 132];
+        icc[16..20].copy_from_slice(space);
+        icc
+    };
+    for (space, kept) in [
+        (b"CMYK", false),
+        (b"Lab ", false),
+        (b"RGB ", true),
+        (b"GRAY", true),
+    ] {
+        let mut file = Vec::new();
+        let mut encoder = HeifEncoder::new(&mut file);
+        encoder.set_icc_profile(profile(space)).unwrap();
+        let img = image::DynamicImage::ImageRgba8(gradient(16, 16));
+        img.write_with_encoder(encoder).unwrap();
+        let written = file.windows(4).any(|w| w == space);
+        assert_eq!(written, kept);
+        assert_eq!(
+            heifer::read_metadata(&file).unwrap().icc_profile.is_some(),
+            kept
+        );
+        // A file that has it: the profile is ignored, not the one of the pixels.
+        if kept {
+            let at = file.windows(4).position(|w| w == space).unwrap();
+            file[at..at + 4].copy_from_slice(b"CMYK");
+            assert_eq!(heifer::read_metadata(&file).unwrap().icc_profile, None);
+            let image = heifer::decode_srgb_rgba8(&file, &heifer::Options::default()).unwrap();
+            let stored = heifer::decode_rgba8(&file, &heifer::Options::default()).unwrap();
+            assert_eq!(image, stored);
+        }
+    }
 }
 
 #[test]
