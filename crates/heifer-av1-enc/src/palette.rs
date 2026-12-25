@@ -341,7 +341,7 @@ impl Neighbours {
     }
 }
 
-/// The means of the groups of colors with the smallest squared error, for each number of groups
+/// The smallest squared error of groups of colors and their means, for each number of groups
 /// from 2 to 8. Exact for Y; for U and V, exact along the plane that varies most. On 40 pictures of
 /// graphics, starting from them gave files 2.7% smaller than starting from the most common colors.
 struct Groups {
@@ -388,7 +388,7 @@ impl Groups {
 }
 
 impl Iterator for Groups {
-    type Item = Vec<[u16; 2]>;
+    type Item = (f64, Vec<[u16; 2]>);
 
     fn next(&mut self) -> Option<Self::Item> {
         let (points, groups) = (self.errors.len() - 1, self.starts.len() + 1);
@@ -422,7 +422,8 @@ impl Iterator for Groups {
             let from = self.sums[end];
             [1, 2].map(|i| ((to[i] - from[i]) / (to[0] - from[0])).round() as u16)
         };
-        Some(self.starts.iter().rev().map(mean).collect())
+        let centers = self.starts.iter().rev().map(mean).collect();
+        Some((self.errors[points], centers))
     }
 }
 
@@ -503,7 +504,15 @@ impl Colors {
         }
         let mut best: Option<(Palette, f64, f64)> = None;
         // More colors until the cost rises.
-        for centers in Groups::new(&self.points, self.chroma) {
+        let mut groups = Groups::new(&self.points, self.chroma).peekable();
+        while let Some((error, centers)) = groups.next() {
+            // About the most bits that one more color adds: no need to try this number of colors
+            // when the next one removes more error than that.
+            let grown = 1.0 + 1.0 / centers.len() as f64;
+            let more = 10.0 + self.samples.len() as f64 * grown.log2();
+            if matches!(groups.peek(), Some((next, _)) if error - next > lambda * more) {
+                continue;
+            }
             let mut centers = if self.chroma {
                 self.settle(centers)
             } else {
