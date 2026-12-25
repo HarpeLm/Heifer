@@ -116,6 +116,10 @@ impl DecodeOptions {
 #[derive(Default)]
 pub struct DecodeWorkspace {}
 
+impl DecodeWorkspace {
+    pub fn set_cancel(&mut self, _flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
+}
+
 pub fn decode_units_view_into<'w>(
     _units: Vec<&[u8]>,
     _options: DecodeOptions,
@@ -135,6 +139,7 @@ impl SequenceDecoder {
     pub fn new(_options: DecodeOptions) -> Self {
         Self
     }
+    pub fn set_cancel(&mut self, _flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {}
     pub fn add_parameter_sets(&mut self, _stream: &[u8]) -> Result<(), Error> {
         Err(Error)
     }
