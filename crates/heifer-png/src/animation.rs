@@ -1,18 +1,22 @@
 //! Frames of animated files.
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use crate::chunks::Joined;
+use crate::chunks::{Chunks, Joined};
 use crate::decode::Png;
 use crate::expand::to_u8;
-use crate::{AnimationInfo, Error, Frame, Image, Options, Sample};
+use crate::{AnimationInfo, Error, Frame, FrameInfo, Image, Options, Sample};
 
 /// The frames of an animated PNG file, decoded and composed one after the other.
 ///
 /// It stops after a frame that cannot be decoded, whose error it gives.
 pub struct Animation<'a, S = u8> {
-    png: Png<'a>,
+    data: Cow<'a, [u8]>,
+    /// Bytes of `data` after the last chunk that was read.
+    rest: usize,
+    png: Png<'static>,
     info: AnimationInfo,
     options: Options,
     /// Frames that are left.
@@ -30,14 +34,16 @@ enum Canvas {
 }
 
 impl<'a, S: Sample> Animation<'a, S> {
-    /// Opens a file, or gives `None` if it is a PNG file without animation.
-    pub fn new(data: &'a [u8], options: &Options) -> Result<Option<Self>, Error> {
-        let png = Png::new(data)?;
+    /// Opens a file, borrowed or not, or gives `None` if it is a PNG file without animation.
+    pub fn new(data: impl Into<Cow<'a, [u8]>>, options: &Options) -> Result<Option<Self>, Error> {
+        let data = data.into();
+        let png = Png::new(&data)?;
         let Some(info) = png.animation else {
             return Ok(None);
         };
         png.check_limits::<S>(4, layers_memory(&png), options)?;
         Ok(Some(Self {
+            rest: png.chunks.length(),
             info,
             options: *options,
             left: info.frames,
@@ -47,7 +53,8 @@ impl<'a, S: Sample> Animation<'a, S> {
             } else {
                 Canvas::Eight(Layers::new())
             },
-            png,
+            png: png.detach(),
+            data,
             sample: PhantomData,
         }))
     }
@@ -58,7 +65,9 @@ impl<'a, S: Sample> Animation<'a, S> {
     }
 
     fn next_frame(&mut self) -> Result<Frame<S>, Error> {
-        let (control, joined) = self.next_data()?;
+        let mut chunks = Chunks::last(&self.data, self.rest);
+        let (control, joined) = next_data(&self.png, &mut chunks, &mut self.sequence)?;
+        self.rest = chunks.length();
         let more = layers_memory(&self.png).saturating_add(joined.memory());
         self.png.check_limits::<S>(4, more, &self.options)?;
         let (data, transparent) = match &mut self.canvas {
@@ -76,41 +85,61 @@ impl<'a, S: Sample> Animation<'a, S> {
             delay: control.delay,
         })
     }
+}
 
-    /// Finds the next frame.
-    fn next_data(&mut self) -> Result<(Control, Joined<'a>), Error> {
-        let mut control = None;
-        loop {
-            let start = self.png.chunks.clone();
-            let chunk = self.png.chunks.next().ok_or(Error::UnexpectedEof)?;
-            match (&chunk.name, control.take()) {
-                (b"fcTL", None) => {
-                    chunk.check()?;
-                    let data = next_in_sequence(chunk.data, &mut self.sequence)?;
-                    let read = Control::read(data).filter(|control| control.fits(&self.png));
-                    control = Some(read.ok_or(Error::Corrupt("frame control"))?);
-                }
-                (b"IDAT", Some(control)) => {
-                    if !control.covers(&self.png) {
-                        return Err(Error::Corrupt("frame control"));
-                    }
-                    self.png.chunks = start;
-                    return Ok((control, self.png.chunks.join(b"IDAT", Ok)?));
-                }
-                (b"fdAT", Some(control)) => {
-                    self.png.chunks = start;
-                    let sequence = &mut self.sequence;
-                    let part = |data| next_in_sequence(data, sequence);
-                    return Ok((control, self.png.chunks.join(b"fdAT", part)?));
-                }
-                (b"fcTL" | b"fdAT", _) => return Err(Error::Corrupt("order of the frames")),
-                (b"IEND", _) => return Err(Error::Corrupt("fewer frames than announced")),
-                (b"IDAT" | b"PLTE", before) => control = before,
-                (_, before) if chunk.is_ancillary() => control = before,
-                _ => return Err(Error::Corrupt("unknown critical chunk")),
+/// Finds the next frame.
+fn next_data<'a>(
+    png: &Png<'_>,
+    chunks: &mut Chunks<'a>,
+    sequence: &mut u32,
+) -> Result<(Control, Joined<'a>), Error> {
+    let mut control = None;
+    loop {
+        let start = chunks.clone();
+        let chunk = chunks.next().ok_or(Error::UnexpectedEof)?;
+        match (&chunk.name, control.take()) {
+            (b"fcTL", None) => {
+                chunk.check()?;
+                let data = next_in_sequence(chunk.data, sequence)?;
+                let read = Control::read(data).filter(|control| control.fits(png));
+                control = Some(read.ok_or(Error::Corrupt("frame control"))?);
             }
+            (b"IDAT", Some(control)) => {
+                if !control.covers(png) {
+                    return Err(Error::Corrupt("frame control"));
+                }
+                *chunks = start;
+                return Ok((control, chunks.join(b"IDAT", Ok)?));
+            }
+            (b"fdAT", Some(control)) => {
+                *chunks = start;
+                let part = |data| next_in_sequence(data, sequence);
+                return Ok((control, chunks.join(b"fdAT", part)?));
+            }
+            (b"fcTL" | b"fdAT", _) => return Err(Error::Corrupt("order of the frames")),
+            (b"IEND", _) => return Err(Error::Corrupt("fewer frames than announced")),
+            (b"IDAT" | b"PLTE", before) => control = before,
+            (_, before) if chunk.is_ancillary() => control = before,
+            _ => return Err(Error::Corrupt("unknown critical chunk")),
         }
     }
+}
+
+pub(crate) fn read_frames(data: &[u8]) -> Result<Vec<FrameInfo>, Error> {
+    let png = Png::new(data)?;
+    let mut chunks = png.chunks.clone();
+    let mut sequence = 0;
+    let count = png.animation.map_or(0, |animation| animation.frames);
+    (0..count)
+        .map(|index| {
+            let (control, _) = next_data(&png, &mut chunks, &mut sequence)?;
+            let hides = control.covers(&png) && !(control.over && png.format.has_alpha);
+            Ok(FrameInfo {
+                delay: control.delay,
+                keyframe: index == 0 || hides,
+            })
+        })
+        .collect()
 }
 
 impl<S: Sample> Iterator for Animation<'_, S> {
@@ -438,6 +467,12 @@ mod tests {
             .collect();
         assert_eq!(delays, [250, 10, 0, 2000]);
         assert!(animation.next().is_none());
+        let read = crate::read_frames(&file).unwrap();
+        let read: Vec<_> = read
+            .iter()
+            .map(|frame| (frame.delay.as_millis(), frame.keyframe))
+            .collect();
+        assert_eq!(read, [(250, true), (10, false), (0, false), (2000, false)]);
 
         // The still image is not a frame, and what the first frame leaves out is transparent.
         let still = super::tests::animation(Some(&[0, 1, 2, 3, 4]), &frames[1..], 3);
