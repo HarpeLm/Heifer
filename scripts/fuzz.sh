@@ -46,7 +46,7 @@ for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/fuzz/seeds/libheif"
 done
 # Every input that ever crashed a target, reduced to the smallest set that keeps its coverage.
-for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff; do
+for t in decode container parallel hevc cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png; do
   seed "$t" "$ROOT/fuzz/regressions/$t"
 done
 [ -d "$ROOT/tests/conformance" ] && find "$ROOT/tests/conformance" \( -name '*.bit' -o -name '*.bin' \) -size -100k \
