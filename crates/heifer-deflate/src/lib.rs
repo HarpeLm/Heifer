@@ -286,7 +286,7 @@ mod tests {
         let noise: Vec<u8> = (0..90_000)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                ((state >> 16 & 7) * (state >> 24 & 31)) as u8
+                (state >> 24) as u8 % 28
             })
             .collect();
         let mut literals = Vec::new();
