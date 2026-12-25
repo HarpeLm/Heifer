@@ -321,7 +321,13 @@ impl<'a> Inflate<'a> {
     /// Checks the end of the stream, if it is there, once all the data that are wanted were given.
     pub fn finish(mut self) -> Result<(), Error> {
         // Whatever comes instead of the end has no meaning.
-        while self.go_on(&mut [], &mut 0) == Ok(true) {}
+        // shortcut: a wrong checksum after more than 50 empty blocks is not seen, as reading them
+        // takes much longer than the data may; raise it if a writer ends its streams so.
+        for _ in 0..100 {
+            if self.go_on(&mut [], &mut 0) != Ok(true) {
+                break;
+            }
+        }
         let (State::End, Some(sum)) = (self.state, self.sum) else {
             return Ok(());
         };
