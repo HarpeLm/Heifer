@@ -218,12 +218,20 @@ fn wrong_checksums() {
             chunks[index][end] ^= 1;
             let bad = file(&chunks);
             match &bytes[4..8] {
-                name @ (b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT") => {
+                name @ (b"IHDR" | b"PLTE" | b"IDAT") => {
                     let name = name.try_into().unwrap();
                     assert_eq!(decode(&bad), Err(Error::Checksum(name)));
                 }
                 b"IEND" => {
                     let _ = read_all(&bad, &small(1));
+                }
+                // Left out, like libpng does: the pixels become opaque.
+                b"tRNS" => {
+                    let image = decode(&bad).unwrap();
+                    assert!(whole.has_alpha && !image.has_alpha);
+                    for (pixel, whole) in image.data.chunks(4).zip(whole.data.chunks(4)) {
+                        assert_eq!(pixel, [&whole[..3], &[255]].concat());
+                    }
                 }
                 // The pixels do not need the others.
                 _ => {
