@@ -42,6 +42,8 @@ Options:
       --format <mode>         HEIC/AVIF coding: 420 (default), 422, 444 or lossless; WebP has 420
                               and lossless
       --lossless              same as --format lossless
+      --bit-depth <n>         bits per sample of HEIC (8 or 10) and AVIF (8, 10 or 12) output
+                              (default: as the input, up to 10 for HEIC)
       --speed <preset>        HEIC/AVIF/WebP speed preset: fastest (HEIC images), fast, medium
                               (default), thorough or slow
       --sharp-yuv             sharper edges between vivid colours in WebP with -q
@@ -115,6 +117,7 @@ struct Args {
     /// `--max-size`: largest HEIC file, in bytes.
     max_size: Option<usize>,
     format: Option<EncodeFormat>,
+    bit_depth: Option<u8>,
     speed: Option<EncodeSpeed>,
     sharp_yuv: bool,
     near_lossless: Option<u8>,
@@ -285,6 +288,15 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Option<Args>, Str
                             "keyframe interval must be at least 1, not `{raw_val}`"
                         ))?,
                 );
+            }
+            "--bit-depth" => {
+                let raw_val = value(&arg)?;
+                args.bit_depth = Some(match raw_val.as_str() {
+                    "8" => 8,
+                    "10" => 10,
+                    "12" => 12,
+                    _ => return Err(format!("bit depth must be 8, 10 or 12, not `{raw_val}`")),
+                });
             }
             "--b-frames" => {
                 let raw_val = value(&arg)?;
@@ -703,10 +715,13 @@ fn encode_options(args: &Args, output: &Path, quality: u8) -> EncodeOptions {
     if let Some(b_frames) = args.b_frames {
         options = options.with_b_frames(b_frames);
     }
+    if let Some(bit_depth) = args.bit_depth {
+        options = options.with_bit_depth(bit_depth);
+    }
     options
 }
 
-/// Converts a decoded `DynamicImage` into a 8-bit or 10-bit `heifer::Image`.
+/// Converts a decoded `DynamicImage` into a 8-bit or 16-bit `heifer::Image`.
 fn dynamic_to_heifer_image(image: &DynamicImage) -> heifer::Image {
     use image::ColorType;
     let is_16 = matches!(
@@ -717,12 +732,7 @@ fn dynamic_to_heifer_image(image: &DynamicImage) -> heifer::Image {
         let buf = image.to_rgba16();
         let (w, h) = buf.dimensions();
         let has_alpha = buf.pixels().any(|p| p.0[3] < u16::MAX);
-        let mut out = heifer::Image::filled(w, h, 10, [0, 0, 0, 1023]);
-        out.has_alpha = has_alpha;
-        for (o, p) in out.data.chunks_exact_mut(4).zip(buf.pixels()) {
-            o.copy_from_slice(&p.0.map(|v| (u32::from(v) * 1023 / 65535) as u16));
-        }
-        out
+        heifer::Image::new(w, h, 16, has_alpha, buf.into_raw())
     } else {
         let buf = image.to_rgba8();
         let (w, h) = buf.dimensions();
@@ -825,6 +835,10 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         let durations = vec![dur; images.len()];
         (images, durations)
     };
+    // The 12 bits of a still image would make the sequence larger.
+    if is_avis(output) && args.bit_depth.is_none() && images.iter().any(|i| i.bit_depth > 8) {
+        options = options.with_bit_depth(10);
+    }
     let (bytes, chosen_quality) = if let Some(max_bytes) = args.max_size {
         let (b, q) = heifer::encode_sequence_to_size(&images, &durations, max_bytes, &options)
             .map_err(|e| e.to_string())?;
@@ -1192,7 +1206,7 @@ fn read_with_heifer(input: &Path, color_space: Option<ColorSpace>) -> Result<Dec
 
 const MAX_SIZE_OUTPUTS: &str = "--max-size only applies to HEIC/HEICS/AVIF/AVIS output";
 
-/// Rejects the options of WebP files for other ones.
+/// Rejects the options of WebP files, and bit depths, for other ones.
 fn check_webp_only(args: &Args, output: &Path) -> Result<(), String> {
     let lossless = encode_options(args, output, 0).format == EncodeFormat::Lossless;
     if args.sharp_yuv && (!is_webp(output) || lossless) {
@@ -1200,6 +1214,12 @@ fn check_webp_only(args: &Args, output: &Path) -> Result<(), String> {
     }
     if args.near_lossless.is_some() && (!is_webp(output) || !lossless) {
         return Err("--near-lossless only applies to lossless WebP output".into());
+    }
+    let av1 = is_avif(output) || is_avis(output);
+    if let Some(depth) = args.bit_depth
+        && !(av1 || depth < 12 && (is_heif(output) || is_heics(output)))
+    {
+        return Err("--bit-depth only applies to HEIC and AVIF output, and 12 to AVIF".into());
     }
     Ok(())
 }
