@@ -5,9 +5,9 @@ use std::ops::Range;
 use crate::Error;
 use crate::decode::ZIGZAG;
 use crate::encode::{Bits, Block, Coder, Codes, HUFFMAN, Output, codes, write_huffman, write_scan};
+use crate::parallel::{for_each, threads};
 use crate::write_blocks::Picture;
 use crate::write_huffman::{Counts, table};
-use crate::write_parallel::{for_each, threads};
 
 /// A part of the coefficients (T.81 annex G.1.1).
 pub(crate) struct Scan {
@@ -122,7 +122,7 @@ fn parts(picture: &Picture, scan: &Scan, most_threads: usize) -> Vec<Range<usize
     let (rows, columns) = (picture.bands.len(), picture.columns);
     // The other scans have runs of blocks, which go from a row to the next one.
     let most = if scan.first == 0 { rows } else { 1 };
-    let threads = threads(most_threads, most, rows * columns * 64);
+    let threads = threads(most_threads, rows * columns * 64).min(most);
     let count = if threads > 1 {
         most.min(4 * threads)
     } else {
@@ -143,10 +143,11 @@ fn for_parts<T: Default + Send>(
     out.resize_with(parts.len(), T::default);
     // `parts` has four parts for each thread.
     let threads = parts.len().div_ceil(4);
+    let mut items = parts.iter().zip(&mut out);
     for_each(
         threads,
-        parts.iter().zip(&mut out),
         || (),
+        |()| items.next(),
         |(), (units, out)| {
             job(units.clone(), out);
             Ok(())
