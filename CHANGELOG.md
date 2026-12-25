@@ -10,6 +10,8 @@
 - **MV-HEVC (`heifer-hevc-dec`)**: `SequenceDecoder::decode_layers`, `decode_layers_in_display_order` and `flush_layers` return every view of a stream, with their `layer_id` and `view_id` (`LayerFrame`). The 9 official MV-HEVC streams match their MD5 on every view. `heifer` still shows the base view.
 - **Timing of HEVC streams (`heifer-hevc-dec`)**: the time scale and buffering parameters of the VPS and SPS (`TimingInfo`, `HrdParameters`), and the field or frame structure of each picture (`PicTiming`).
 - **`Error::LimitExceeded` (`heifer`)**: an image over `max_pixels` or `max_memory_bytes`, which gave the `Error::Invalid` of damaged files.
+- **Cancelling inside a picture (`heifer`, `heifer-hevc-dec`, `heifer-core`)**: a cancelled `DecodeControl` stops a large HEVC picture, still or in a sequence, at the next row of blocks: a 16384×16384 image returned up to 0.7 s later. New `DecodeControl::cancel_flag`, and in `heifer-hevc-dec` `DecodeWorkspace::set_cancel`, `SequenceDecoder::set_cancel` and `Error::Cancelled`.
+- **`HdrImage::gain_map_failed` (`heifer`)**: see the damaged gain maps below.
 - **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
 
 **Changed**
@@ -28,6 +30,7 @@
 - **Alpha planes of other layouts (`heifer`)**: grids lost the alpha of their tiles, which is how `heif-enc` writes it. A plane of another size than its image was cropped or refused, and is now scaled. A plane that is a grid or an `iden` image was refused when the image is a single picture.
 - **Colours of HEIC images (`heifer`)**: an `nclx` property with an unspecified matrix now leaves that of the HEVC stream, and the tiles of a grid or the source of an `iden` image take the `nclx` of that image when they have none. Matrix 0 with subsampled chroma, and colour primaries 0, are read as unspecified instead of giving green and purple pictures.
 - **Tiles of grids (`heifer`)**: tiles with a rotation or a crop that changes their size were refused. Tiles of several sizes, some of which showed only in part, are now an error.
+- **Damaged gain maps (`heifer`, CLI)**: `decode_hdr` and `--tone-map` gave an error for a photo whose gain map cannot be decoded, as some of the iPhone 15. They now give the image without it, with `gain_map_failed` set and a message.
 - **Memory of `decode_all` (`heifer`)**: files with many images are refused from their headers, before the first one is decoded.
 - **Chroma at the edges of AVIF pictures (`heifer-av1-enc`)**: when a transform split was tried and dropped, chroma predicted from luma could use the wrong area of a block that crosses the right or bottom edge. Files were valid, but the encoder judged, and in sequences predicted from, samples that decoders do not have.
 - **HEVC pictures with dependent slices (`heifer-hevc-dec`)**: when filtering across slices is off, deblocking and SAO also stopped at the start of every dependent slice segment, with slightly wrong pixels there (#106).
