@@ -325,7 +325,7 @@ pub(crate) struct TxBlock {
 }
 
 /// Decisions for one leaf prediction block.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct BlockDecision {
     row: usize,
     col: usize,
@@ -2127,19 +2127,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
 
-        if self.f.repeats.is_some() {
-            inter_flag_zero_bits = sym_bits(&self.cdf.intrabc, 0);
-            let entry_snap = self.snapshot_region(r, c, bw4, bh4);
-            if let Some((dec, rd)) = self.evaluate_block_copy((vis_w, vis_h)) {
-                let snap = self.snapshot_region(r, c, bw4, bh4);
-                self.restore_region(r, c, bw4, bh4, &entry_snap);
-                best_inter = Some((dec, rd, snap));
-            }
-            self.put_snap(entry_snap);
-            self.init_block(r, c, size);
-            self.b.segment_id = self.f.seg_for(r, c);
-        }
-
         let y_mode_cdf = if self.f.is_inter_frame {
             self.cdf.y_mode[usize::from(SIZE_GROUP[size])]
         } else {
@@ -2274,6 +2261,28 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
 
+        if self.f.repeats.is_some() {
+            inter_flag_zero_bits = sym_bits(&self.cdf.intrabc, 0);
+            let limit = if lossless {
+                f64::INFINITY
+            } else {
+                0.5 * y_candidates[0].3
+            };
+            if let Some((dv, vector_bits)) = self.find_copy((vis_w, vis_h), limit) {
+                let entry_snap = self.snapshot_region(r, c, bw4, bh4);
+                self.init_block(r, c, size);
+                self.b.segment_id = self.f.seg_for(r, c);
+                if let Some((dec, rd)) = self.evaluate_copy(dv, vector_bits, (vis_w, vis_h)) {
+                    let snap = self.snapshot_region(r, c, bw4, bh4);
+                    best_inter = Some((dec, rd, snap));
+                }
+                self.restore_region(r, c, bw4, bh4, &entry_snap);
+                self.put_snap(entry_snap);
+                self.init_block(r, c, size);
+                self.b.segment_id = self.f.seg_for(r, c);
+            }
+        }
+
         let mut y_candidates: Vec<_> = y_candidates
             .into_iter()
             .map(|(mode, ad, fi, _)| (mode, ad, fi, None))
@@ -2285,8 +2294,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let palette_flag = palette_ctx
             .filter(|_| palette_size(size))
             .map(|ctx| self.cdf.palette_y_mode[palette_size_ctx(size)][ctx]);
+        let mut palette_cost = f64::INFINITY;
         if palette_flag.is_some() {
-            if let Some((palette, bits)) = self.search_palette(false) {
+            if let Some((palette, bits, cost)) = self.search_palette(false) {
+                palette_cost = cost;
                 y_candidates.push((DC_PRED, 0, None, Some((Arc::new(palette), bits))));
             }
         }
@@ -2305,6 +2316,16 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             1
         };
 
+        // Medium gives up a block of 32x32 whose first try has a larger error, as its quarters
+        // nearly always do better. On the graphics of 5 pictures, 95% of these blocks are given up
+        // for files 0.1% larger.
+        let hasty = self.f.speed == SpeedPreset::Medium && !lossless && !self.f.is_inter_frame;
+        let far = if hasty && size == BLOCK_32X32 {
+            self.far_error() * (vis_w * vis_h) as f64
+        } else {
+            f64::INFINITY
+        };
+        let close_copy = matches!(&best_inter, Some((dec, ..)) if dec.luma_mse <= self.far_error());
         let single_luma = y_candidates.len() == 1 && max_tx_depth == 0;
         let blk_snap = (!single_luma).then(|| self.snapshot_luma(r, c, bw4, bh4));
         let mut best_luma_rd = f64::INFINITY;
@@ -2388,6 +2409,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                             self.put_snap(old);
                         }
                     }
+                }
+                let first = cand_idx == 0 && depth == 0;
+                if first && sse as f64 > far && !close_copy && palette_cost > rd {
+                    return (BlockDecision::default(), f64::INFINITY);
                 }
                 // A block of 32x32 that is far from the source will be split.
                 let coarse = size == BLOCK_32X32
@@ -2526,7 +2551,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
 
             let mut uv_candidates: Vec<_> = uv_candidates.into_iter().map(|m| (m, None)).collect();
             if palette_flag.is_some() {
-                if let Some((palette, bits)) = self.search_palette(true) {
+                if let Some((palette, bits, _)) = self.search_palette(true) {
                     uv_candidates.push(((DC_PRED, 0), Some((Arc::new(palette), bits))));
                 }
             }
@@ -2667,8 +2692,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         (dec, intra_rd)
     }
 
-    /// A palette to try for the current block, for U and V or for Y, with its bits.
-    fn search_palette(&self, chroma: bool) -> Option<(Palette, f64)> {
+    /// The squared error of a sample over which a large block is not worth its trials.
+    fn far_error(&self) -> f64 {
+        self.lambda * if self.f.screen_content { 0.3 } else { 1.0 }
+    }
+
+    /// A palette to try for the current block, for U and V or for Y, with its bits and its cost
+    /// without a residual.
+    fn search_palette(&self, chroma: bool) -> Option<(Palette, f64, f64)> {
         let b = &self.b;
         let plane = usize::from(chroma);
         let (sx, sy) = self.f.sub(plane);
@@ -3580,8 +3611,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         None
     }
 
-    /// The best copy of an earlier block of the picture, left in the planes, and its cost.
-    fn evaluate_block_copy(&mut self, vis: (usize, usize)) -> Option<(BlockDecision, f64)> {
+    /// The vector of the closest copy of an earlier block of the picture and its bits. `None` when
+    /// its absolute differences and its bits cost more than `limit`, on the scale of the scores of
+    /// the intra modes.
+    fn find_copy(&self, vis: (usize, usize), limit: f64) -> Option<([i32; 2], f64)> {
         let repeats = Arc::clone(self.f.repeats.as_ref()?);
         let (r, c, size, bw4, bh4) = (self.b.row, self.b.col, self.b.size, self.b.bw4, self.b.bh4);
         if bw4.min(bh4) < 2 {
@@ -3648,11 +3681,28 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 best = (cost, dv, bits);
             }
         }
-        let (_, dv, vector_bits) = best;
-        if dv == [0; 2] {
+        let (cost, dv, vector_bits) = best;
+        if dv == [0; 2] || cost > limit {
             return None;
         }
+        if self.f.speed == SpeedPreset::Medium && size >= BLOCK_32X32 && limit < f64::INFINITY {
+            let sad = (cost - bits_weight * vector_bits) / (vis.0 * vis.1) as f64;
+            if sad * sad > self.far_error() {
+                return None;
+            }
+        }
+        Some((dv, vector_bits))
+    }
 
+    /// The current block as the copy at `dv`, left in the planes, and its cost.
+    fn evaluate_copy(
+        &mut self,
+        dv: [i32; 2],
+        vector_bits: f64,
+        vis: (usize, usize),
+    ) -> Option<(BlockDecision, f64)> {
+        let (r, c, size, bw4, bh4) = (self.b.row, self.b.col, self.b.size, self.b.bw4, self.b.bh4);
+        let (rows, cols) = (self.row_start..self.row_end, self.col_start..self.col_end);
         let max_tx = if self.f.base_q_idx == 0 {
             0
         } else {
@@ -3772,7 +3822,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             avail_u,
             avail_l,
             is_inter: true,
-            ref_frame: copied,
+            ref_frame: [INTRA_FRAME, NONE],
             ref_mv_idx: 0,
             mvs: [dv.map(|v| v * 8), [0; 2]],
             y_mode: DC_PRED,
