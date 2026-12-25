@@ -2,6 +2,8 @@
 //!
 //! Each `parse` function takes the box *content* (everything after the box header).
 
+use std::collections::BTreeMap;
+
 use crate::reader::Reader;
 use crate::{Error, FourCC};
 
@@ -982,7 +984,11 @@ fn parse_auxiliary_type(content: &[u8]) -> Result<(String, Vec<u8>), Error> {
 
 /// `ipco`: the list of properties, in order (indices in `ipma` are 1-based into this list).
 pub fn parse_property_container(content: &[u8]) -> Result<Vec<Property>, Error> {
-    Ok(parse_property_container_with_aux_subtypes(content)?.properties)
+    let container = parse_property_container_with_aux_subtypes(content)?;
+    match container.malformed.into_iter().next() {
+        Some((_, error)) => Err(error),
+        None => Ok(container.properties),
+    }
 }
 
 /// An `ipco` property container: the properties, plus the subtype bytes of each `auxC` property
@@ -992,6 +998,10 @@ pub(crate) struct PropertyContainer {
     pub properties: Vec<Property>,
     /// Auxiliary subtype bytes of each property.
     pub auxiliary_subtypes: Vec<Option<Vec<u8>>>,
+    /// Properties kept as [`Property::Unknown`] because they do not parse, by index in
+    /// `properties`, and why. Those that only describe the image are left out: it decodes the
+    /// same without them.
+    pub malformed: BTreeMap<usize, Error>,
 }
 
 /// `ipco`, keeping the subtype bytes of the `auxC` properties.
@@ -1000,19 +1010,24 @@ pub(crate) fn parse_property_container_with_aux_subtypes(
 ) -> Result<PropertyContainer, Error> {
     let mut properties = Vec::new();
     let mut auxiliary_subtypes = Vec::new();
+    let mut malformed = BTreeMap::new();
     for b in crate::BoxIter::new(content) {
         let b = b?;
-        properties.push(Property::parse(b.header.box_type, b.content)?);
-        let subtypes = if &b.header.box_type.0 == b"auxC" {
-            Some(parse_auxiliary_type(b.content)?.1)
-        } else {
-            None
-        };
-        auxiliary_subtypes.push(subtypes);
+        let kind = b.header.box_type;
+        let property = Property::parse(kind, b.content).unwrap_or_else(|error| {
+            if !matches!(&kind.0, b"clli" | b"mdcv" | b"pixi") {
+                malformed.insert(properties.len(), error);
+            }
+            Property::Unknown(kind, b.content.to_vec())
+        });
+        properties.push(property);
+        let subtypes = (&kind.0 == b"auxC").then(|| parse_auxiliary_type(b.content).ok());
+        auxiliary_subtypes.push(subtypes.flatten().map(|(_, subtypes)| subtypes));
     }
     Ok(PropertyContainer {
         properties,
         auxiliary_subtypes,
+        malformed,
     })
 }
 
