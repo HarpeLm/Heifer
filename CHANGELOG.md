@@ -13,6 +13,10 @@
 - **Cancelling inside a picture (`heifer`, `heifer-hevc-dec`, `heifer-core`)**: a cancelled `DecodeControl` stops a large HEVC picture, still or in a sequence, at the next row of blocks: a 16384×16384 image returned up to 0.7 s later. New `DecodeControl::cancel_flag`, and in `heifer-hevc-dec` `DecodeWorkspace::set_cancel`, `SequenceDecoder::set_cancel` and `Error::Cancelled`.
 - **`HdrImage::gain_map_failed` (`heifer`)**: see the damaged gain maps below.
 - **Conformance on CI**: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC streams is compared with its reference MD5, and a missing stream fails the run.
+- **`--bit-depth 8|10|12` (CLI)**: for HEIC and AVIF files.
+- **`Exif::referenced_len` (`heifer`)**: where the data that the tags refer to ends. The `image` hooks open `.heics` and `.heifs` files.
+- **`exif_tiff`, `is_image_profile` and `HeifWriter::add_orientation` (`heifer-isobmff`)**: also, `Error` is `Clone`.
+- **av1-avif on CI**: the 210 AV1 items and 172 files of the test set are compared with dav1d. The counts given before, 238 and 180, counted 8 files twice.
 
 **Changed**
 
@@ -23,6 +27,9 @@
 - **AVIF thumbnails (`heifer`)**: like HEIC images, AVIF images of less than 4 megapixels no longer get a thumbnail, for which `decode_thumbnail` now returns `None`: `decode_preview` reads a small version of any image.
 - **`Options::max_memory_bytes` (`heifer`)**: HEIF images count for what is held with them, no longer for three times their size: 512 MiB now accept a photo of 48 megapixels at 16 bits, where 24 megapixels were refused.
 - **Regions and previews of grids with alpha (`heifer`)**: they only read and decode the tiles that they need, as without alpha: a 256×256 region of a 108-megapixel image takes 6 MB instead of 1.8 GB, and its preview 15 MB instead of 900 MB.
+- **EXIF orientation in `HeifEncoder` (`heifer`)**: HEIC and AVIF files get it as `irot` and `imir`, where the tag was reset and the photo stayed on its side. If you already turned the pixels, reset the tag first. The EXIF data that the `image` decoder gives now have an orientation of 1, as its pixels are upright.
+- **HEIC sequences (`heifer`, CLI)**: no B-frames by default: macOS does not open sequences that have some. Files are slightly larger; `EncodeOptions::with_b_frames` and `--b-frames` bring them back. AVIF sequences do not change.
+- **Lossless HEIC of more than 10 bits (`heifer`, CLI)**: an error instead of a silent reduction to 10 bits, unless a bit depth of 10 is asked for. 10-bit images widened to 16 bits are still written exactly.
 
 **Fixed**
 
@@ -39,6 +46,13 @@
 - **HEVC streams with other layers (`heifer-hevc-dec`)**: a damaged VPS, damaged parameter sets of another layer (alpha, second view) and reserved NAL units no longer prevent the base picture from being decoded.
 - **Memory of Brotli `unci` images (`heifer`)**: decompression stops at the size limit instead of after it.
 - **`info` and metadata of TIFF files (`heifer`)**: read from a `Read + Seek` without loading the whole file.
+- **Files that other readers open (`heifer`, `heifer-isobmff`)**: data after the last box, malformed properties that the image does not need, no `pitm`, another handler than `pict` and two `meta` boxes no longer refuse the file.
+- **Metadata extents of length 0 (`heifer-isobmff`)**: Apple writes them for empty metadata. `decode_reader` and the CLI refused such photos of the Vision Pro, and `read_metadata` could return megabytes of other data.
+- **EXIF data of Xiaomi and Sony photos (`heifer`, CLI)**: the data of the phone after the EXIF segment are left out, and both kinds of photos keep their EXIF data in JPEG files.
+- **`--color-space` and `--tone-map` (CLI)**: the pixels were turned but the EXIF orientation kept: viewers turned them twice.
+- **`--gain-map` (CLI)**: also writes ISO 21496-1 gain maps.
+- **CMYK profiles (`heifer`)**: neither written to nor used for RGB images: macOS did not open HEIC files made from CMYK JPEG ones.
+- **10-bit sequences (CLI)**: samples were rounded down.
 
 ## 1.10.0 - 2026-12-24
 
