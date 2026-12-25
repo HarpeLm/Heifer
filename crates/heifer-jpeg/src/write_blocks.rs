@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::encode::{BLUE, Block, Divisors, LUMA, RED, quantization, repeat_last, weigh};
-use crate::write_parallel::{for_each, threads};
+use crate::parallel::{for_each, threads};
 use crate::{ChromaSampling, EncodeOptions, Error};
 
 /// The coefficients of an image.
@@ -92,11 +92,12 @@ pub(crate) fn picture(
             [stride * rows, chroma, chroma].map(|size| vec![0; size]),
         )
     };
-    let threads = threads(options.max_threads, bands.len(), width * height);
+    let threads = threads(options.max_threads, width * height).min(bands.len());
+    let mut items = bands.iter_mut().enumerate();
     for_each(
         threads,
-        bands.iter_mut().enumerate(),
         state,
+        |_| items.next(),
         |(line, full, planes), (row, band)| {
             let first = row * rows;
             let count = rows.min(height - first);
