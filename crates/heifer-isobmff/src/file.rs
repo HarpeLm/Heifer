@@ -592,10 +592,16 @@ impl<'a> HeifFile<'a> {
 
     /// Embedded ICC profile of an image (`colr` property of type `prof`/`rICC`). For a grid
     /// without its own profile, the profile of its first tile is returned. Profiles that are empty
-    /// or not for RGB or gray pixels are ignored.
+    /// or not for the pixels are ignored: only uncompressed images can have others than RGB or gray
+    /// ones, such as CMYK.
     pub fn icc_profile(&self, image: ItemId) -> Result<Option<&[u8]>, Error> {
+        let uncompressed = self.find_property(image, |p| {
+            matches!(p, Property::UncompressedConfig(_)).then_some(())
+        })?;
         self.find_property(image, |p| match p {
-            Property::Color(boxes::ColorInfo::Icc(icc)) if is_image_profile(icc) => {
+            Property::Color(boxes::ColorInfo::Icc(icc))
+                if is_image_profile(icc) || uncompressed.is_some() && !icc.is_empty() =>
+            {
                 Some(icc.as_slice())
             }
             _ => None,
