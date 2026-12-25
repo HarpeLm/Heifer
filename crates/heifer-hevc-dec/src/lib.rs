@@ -47,6 +47,9 @@ pub mod syntax;
 mod testutil;
 mod wavefront;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Errors produced while decoding an HEVC bitstream.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -59,6 +62,26 @@ pub enum Error {
     Unimplemented(&'static str),
     /// The decoded picture differs from the hash sent in the stream.
     HashMismatch(&'static str),
+    /// The flag of [`decoder::DecodeWorkspace::set_cancel`] was raised.
+    Cancelled,
+}
+
+/// A flag that stops the decoding of a picture, if any: see [`DecodeWorkspace::set_cancel`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cancel(Option<Arc<AtomicBool>>);
+
+impl Cancel {
+    fn is_raised(&self) -> bool {
+        self.0.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.is_raised() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -68,6 +91,7 @@ impl std::fmt::Display for Error {
             Self::Invalid(msg) => write!(f, "invalid bitstream: {msg}"),
             Self::Unimplemented(msg) => write!(f, "not implemented: {msg}"),
             Self::HashMismatch(kind) => write!(f, "decoded picture does not match its {kind} hash"),
+            Self::Cancelled => f.write_str("decoding cancelled"),
         }
     }
 }
