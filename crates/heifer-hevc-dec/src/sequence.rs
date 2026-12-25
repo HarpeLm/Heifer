@@ -7,7 +7,7 @@
 //! supported, with short- and long-term reference pictures.
 
 use crate::Error;
-use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, picture_threads};
+use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck, picture_threads};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, split_annex_b};
 use crate::params::ParameterSets;
@@ -47,6 +47,8 @@ pub struct SequenceDecoder {
     pending: Vec<(i32, u32, Frame)>,
     /// Facts about the last decoded picture, for output in display order.
     last: LastPicture,
+    /// Kind of decoded picture hash verified for the most recently decoded picture, if any.
+    last_hash_check: Option<&'static str>,
 }
 
 /// The last decoded picture: its POC, whether it started a new coded video sequence, whether
@@ -90,6 +92,15 @@ impl SequenceDecoder {
         self.dpb.clear();
         self.poc = PocState::default();
         self.started = false;
+        self.last_hash_check = None;
+    }
+
+    /// Result of the decoded picture hash check for the most recently decoded picture.
+    pub fn last_hash_check(&self) -> HashCheck {
+        match self.last_hash_check {
+            Some(kind) => HashCheck::Verified(kind),
+            None => HashCheck::NotChecked,
+        }
     }
 
     /// Decodes the next picture. `stream` is an Annex B stream holding the NAL units of one
@@ -105,6 +116,7 @@ impl SequenceDecoder {
     /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
+        self.last_hash_check = None;
         let units: Vec<&[u8]> = split_annex_b(stream).collect();
         let nals: Vec<NalUnit<'_>> = units
             .iter()
@@ -227,6 +239,7 @@ impl SequenceDecoder {
                     if expected.compute_like(&frame) != expected {
                         return Err(Error::HashMismatch(expected.kind()));
                     }
+                    self.last_hash_check = Some(expected.kind());
                     break;
                 }
             }
