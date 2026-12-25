@@ -451,10 +451,12 @@ impl Colors {
     }
 
     /// The best palette by `lambda * bits` plus the squared error, with its bits and its cost.
-    /// `None` when 8 colors cover less than half of the block.
+    /// `None` when 8 colors cover less than half of the block. The colors of `cache` cost fewer
+    /// bits.
     pub(crate) fn best_palette(
         &self,
         lambda: f64,
+        cache: &[u16],
         bits: impl Fn(&Palette) -> f64,
     ) -> Option<(Palette, f64, f64)> {
         let mut counts: Vec<u32> = self.points.iter().map(|p| p.1).collect();
@@ -466,11 +468,12 @@ impl Colors {
         let mut best: Option<(Palette, f64, f64)> = None;
         // More colors until the cost rises.
         for centers in Groups::new(&self.points, self.chroma) {
-            let centers = if self.chroma {
+            let mut centers = if self.chroma {
                 self.settle(centers)
             } else {
                 centers
             };
+            self.reuse(&mut centers, cache, 10.0 * lambda);
             let best_cost = best.as_ref().map_or(f64::INFINITY, |b| b.2);
             let Some((centers, index, sse)) = self.assign(centers) else {
                 break;
@@ -522,6 +525,26 @@ impl Colors {
             }
         }
         centers
+    }
+
+    /// Replaces the centers by the closest colors of `cache` that add a squared error under `limit`.
+    fn reuse(&self, centers: &mut [[u16; 2]], cache: &[u16], limit: f64) {
+        if cache.is_empty() {
+            return;
+        }
+        let mut counts = [0; MAX_COLORS];
+        for &(color, count) in &self.points {
+            counts[Self::nearest(color, centers).0] += count;
+        }
+        for (center, count) in centers.iter_mut().zip(counts) {
+            let distance = |color: &&u16| color.abs_diff(center[0]);
+            if let Some(&closest) = cache.iter().min_by_key(distance) {
+                let distance = f64::from(distance(&&closest));
+                if f64::from(count) * distance * distance < limit {
+                    center[0] = closest;
+                }
+            }
+        }
     }
 
     /// Sorts `centers`, then gives the closest to each point and the squared error. `None` when
