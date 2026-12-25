@@ -17,6 +17,7 @@
 - **`--bit-depth 8|10|12` (CLI)**: for HEIC and AVIF files.
 - **`Exif::referenced_len` (`heifer`)**: where the data that the tags refer to ends. The `image` hooks open `.heics` and `.heifs` files.
 - **`exif_tiff`, `is_image_profile` and `HeifWriter::add_orientation` (`heifer-isobmff`)**: also, `Error` is `Clone`.
+- **Test corpus on CI**: 1519 pictures of other projects and of our own, ordinary, odd and damaged ones, decode to the same samples on Linux (x86-64, 32-bit x86, ARM), Windows and macOS, and 2960 generated pictures encode to the same HEVC streams, which ffmpeg decodes to the same samples.
 - **av1-avif on CI**: the 210 AV1 items and 172 files of the test set are compared with dav1d. The counts given before, 238 and 180, counted 8 files twice.
 
 **Changed**
@@ -34,6 +35,7 @@
 
 **Fixed**
 
+- **Same HEIC files on every system (`heifer-hevc-enc`)**: `Fast` and `Medium` could write slightly different files, all of them valid, from one system to another, when two choices cost almost the same.
 - **Alpha of rotated, mirrored or cropped grids (`heifer`)**: when the alpha plane has its own transforms, as in files of Apple, it was turned twice, with wrong pixels or an error.
 - **Alpha planes of other layouts (`heifer`)**: grids lost the alpha of their tiles, which is how `heif-enc` writes it. A plane of another size than its image was cropped or refused, and is now scaled. A plane that is a grid or an `iden` image was refused when the image is a single picture.
 - **Colours of HEIC images (`heifer`)**: an `nclx` property with an unspecified matrix now leaves that of the HEVC stream, and the tiles of a grid or the source of an `iden` image take the `nclx` of that image when they have none. Matrix 0 with subsampled chroma, and colour primaries 0, are read as unspecified instead of giving green and purple pictures.
