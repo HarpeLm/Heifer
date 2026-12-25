@@ -383,16 +383,28 @@ impl<'a> ArithmeticDecoder<'a> {
         bins >> (PEEK - n)
     }
 
-    /// Decodes `coeff_abs_level_remaining` (§9.3.3.11) when its bins fit in [`PEEK`], as nearly
-    /// all do: a unary prefix, then a Rice or Exp-Golomb suffix.
+    /// The `max_bins` of [`decode_short_remaining`](Self::decode_short_remaining) for levels of
+    /// `log2_range` bits (`log2TransformRange`, 15 to 22).
+    ///
+    /// The limited binarization of §9.3.3.12 differs only once the prefix has all its
+    /// `32 - log2_range` ones. With fewer, there are at most this many bins at `rice` 0, and with
+    /// as many, always more. No limit is needed at 15, the only range without
+    /// `extended_precision_processing_flag`.
+    pub(crate) fn max_short_remaining(log2_range: u32) -> u32 {
+        PEEK.min(2 * (32 - log2_range) - 3)
+    }
+
+    /// Decodes `coeff_abs_level_remaining` (§9.3.3.11) when it has at most `max_bins` bins, as
+    /// nearly all do: a unary prefix, then a Rice or Exp-Golomb suffix. `max_bins` comes from
+    /// [`max_short_remaining`](Self::max_short_remaining).
     #[inline(always)]
-    pub(crate) fn decode_short_remaining(&mut self, rice: u32) -> Option<u32> {
+    pub(crate) fn decode_short_remaining(&mut self, rice: u32, max_bins: u32) -> Option<u32> {
         let bins = self.peek_bypass();
         let prefix = (!(bins << (32 - PEEK))).leading_zeros();
         // The Rice suffix has `rice` bits; a prefix above 3 adds one bit each.
         let escape = prefix.saturating_sub(3);
         let n = prefix + 1 + rice + escape;
-        if n > PEEK {
+        if n > max_bins {
             return None;
         }
         self.consume_bypass(bins, n);
@@ -597,7 +609,7 @@ mod tests {
                 let mut b = a.clone();
                 let prefix = b.decode_bypass_unary_capped(32);
                 let extra = prefix.saturating_sub(3);
-                let Some(got) = a.decode_short_remaining(rice) else {
+                let Some(got) = a.decode_short_remaining(rice, PEEK) else {
                     assert!(prefix + 1 + rice + extra > PEEK);
                     long += 1;
                     continue;
