@@ -1055,8 +1055,7 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
         if let Some(r) = args.region {
             img = img.crop_imm(r.x, r.y, r.width, r.height);
         }
-        let meta = heifer::read_metadata(&bytes).ok();
-        let mut exif = meta.and_then(|m| m.exif);
+        let mut exif = upright_exif(&bytes);
         apply_metadata_strips(&mut exif, args)?;
         return Ok((img, p3_icc, exif));
     }
@@ -1096,10 +1095,16 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
             heifer::decode_srgb_rgba8(&bytes, &opts).map_err(|e| e.to_string())?
         }
     };
-    let meta = heifer::read_metadata(&bytes).ok();
-    let mut exif = meta.and_then(|m| m.exif);
+    let mut exif = upright_exif(&bytes);
     apply_metadata_strips(&mut exif, args)?;
     Ok((image_u8_to_dynamic(out)?, p3_icc, exif))
+}
+
+/// The EXIF data of a file whose decoded pixels are upright: no viewer must rotate them again.
+fn upright_exif(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut exif = heifer::read_metadata(bytes).ok()?.exif?;
+    let _ = Orientation::remove_from_exif_chunk(&mut exif);
+    Some(exif)
 }
 
 /// Decodes any supported file.
