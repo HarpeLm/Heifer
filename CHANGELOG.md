@@ -8,6 +8,18 @@
 - **`heifer-png`, new crate**: reads every PNG file, interlaced ones, animations and metadata included, and writes them in the smallest colour type that keeps every sample, on four levels and every core. Without `unsafe` or third-party dependencies.
 - **`heifer-deflate`, new crate**: the Deflate and zlib code of `heifer-tiff`, now shared with `heifer-png`. TIFF files do not change.
 
+**Changed**
+
+- **AVIF stills (`heifer-av1-enc`)**: drawings, screenshots and icons are coded with palettes of up to 8 colours and with copies of blocks already coded, transforms are chosen with their real cost, and `Medium` tries every intra mode. At equal SSIM, 4:2:0 files of `Medium` are 12% smaller than those of 1.10.0 on photos, 39% on screenshots, 34% on captures of games, 32% on cut-out images, 29% on icons and 9% on textures (62 pictures kept apart until the end); synthetic test patterns can grow. Those of `Fast` are 9% smaller on photos and 17 to 53% on the rest. Part of it is the thumbnail that images over 1024 pixels lose (see below): without this, photos would be 6% smaller with `Medium` and 2% with `Fast`, and screenshots and captures of games 5 or 6 points less. Lossless files are 2% smaller on photos and 11 to 38% on the rest.
+- **Time of AVIF stills**: `Medium` takes 8 to 12% longer on photos and about 30% on textures, but 50 to 80% longer on drawings, screenshots and captures of games, and lossless images 1.5 to 2.4 times longer. `Fast` runs 5% more instructions on photos and 21 to 49% more on the rest. `Slow` runs 34 to 43% of the instructions that it did, for files 13 to 28% smaller on 36 pictures.
+- **`EncodeSpeed::Thorough` for AVIF**: `Medium` now does the search that it did; it adds every transform on photos: about 20% slower for files about 2% smaller. On drawings it is the same as `Medium`.
+- **AVIF sequences**: at equal PSNR, files of `Medium` are 5 to 8% smaller on three clips and 2% larger on a fourth; those of `Fast` 4 to 13% smaller on the four.
+- **AVIF thumbnails (`heifer`)**: like HEIC images, AVIF images of less than 4 megapixels no longer get a thumbnail, for which `decode_thumbnail` now returns `None`: `decode_preview` reads a small version of any image.
+
+**Fixed**
+
+- **Chroma at the edges of AVIF pictures (`heifer-av1-enc`)**: when a transform split was tried and dropped, chroma predicted from luma could use the wrong area of a block that crosses the right or bottom edge. Files were valid, but the encoder judged, and in sequences predicted from, samples that decoders do not have.
+
 ## 1.10.0 - 2026-12-24
 
 **Added**
