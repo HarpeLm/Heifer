@@ -53,11 +53,8 @@ pub(crate) fn filter<S: Sample>(
             Choice::Always(4),
         ],
     };
-    // Slow compares the whole rows, with a level closer to its own.
-    let (level, part) = match speed {
-        Speed::Slow => (Level::Medium, 1),
-        _ => (Level::Fast, 4),
-    };
+    // Medium compares them on some of the rows.
+    let part = if speed == Speed::Slow { 1 } else { 4 };
     for_each(
         count,
         jobs,
@@ -72,17 +69,14 @@ pub(crate) fn filter<S: Sample>(
             let height = out.len() / (row_bytes + 1);
             let tried = height.div_ceil(part);
             let from = (height - tried) / 2;
-            let mut best = (usize::MAX, choices[0]);
             let mut sample = vec![0; tried * (row_bytes + 1)];
-            for &choice in choices {
+            let best = choices.iter().min_by_key(|&&choice| {
                 filter.rows(choice, first + from, &mut sample);
                 let mut compressed = Vec::new();
-                encode_part(&sample, 0, true, level, &mut compressed);
-                if compressed.len() < best.0 {
-                    best = (compressed.len(), choice);
-                }
-            }
-            filter.rows(best.1, first, out);
+                encode_part(&sample, 0, true, Level::Fast, &mut compressed);
+                compressed.len()
+            });
+            filter.rows(*best.unwrap_or(&Choice::Always(0)), first, out);
             Ok(())
         },
     )?;

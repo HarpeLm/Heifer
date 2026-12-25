@@ -22,6 +22,10 @@ const PIXELS: usize = 1 << 12;
 /// Pixels of the jobs that threads share.
 const JOB_PIXELS: usize = 1 << 17;
 
+/// Pixels for each colour from which a palette is worth its size, measured on small parts of
+/// pictures.
+const PIXELS_PER_COLOUR: usize = 16;
+
 /// The image to encode.
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'a, S> {
@@ -130,18 +134,19 @@ impl Traits {
         }
     }
 
-    /// The traits of some pixels of `C` channels and `bits` bits.
-    fn of<S: Sample, const C: usize>(samples: &[S], bits: u32) -> Self {
-        let has_alpha = C == 2 || C == 4;
+    /// The traits of some pixels of `C` channels and `bits` bits, with an alpha channel if `alpha`
+    /// is set. One that does not count is not looked at.
+    fn of<S: Sample, const C: usize>(samples: &[S], bits: u32, alpha: bool) -> Self {
+        let channels = if alpha || C % 2 == 1 { C } else { C - 1 };
         let (mut clear, mut soft, mut colour, mut used) = (0u16, 0u16, 0u16, 0u16);
         let mut lost = [0u16; 4];
         for pixel in samples.as_chunks::<C>().0 {
             let first = scale(pixel[0], bits);
-            for (channel, &sample) in pixel.iter().enumerate() {
+            for (channel, &sample) in pixel[..channels].iter().enumerate() {
                 used |= sample.to_u16();
                 let value = scale(sample, bits);
                 lost[0] |= (value >> 8 ^ value) & 0xFF;
-                if has_alpha && channel == C - 1 {
+                if alpha && channel == C - 1 {
                     clear |= !value;
                     soft |= if value == 0 { 0 } else { !value };
                 } else {
@@ -193,8 +198,9 @@ fn traits_of<S: Sample>(
                 if known(&traits) {
                     break;
                 }
-                let bits = source.bits;
-                traits = traits.and(by_channels!(source.channels, sample_traits(samples, bits)));
+                let (bits, alpha) = (source.bits, source.alpha);
+                let own = by_channels!(source.channels, sample_traits(samples, bits, alpha));
+                traits = traits.and(own);
             }
             let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
             *all = all.and(traits);
@@ -208,8 +214,8 @@ fn traits_of<S: Sample>(
     Ok(traits)
 }
 
-fn sample_traits<S: Sample, const C: usize>(samples: &[S], bits: u32) -> Traits {
-    Traits::of::<S, C>(samples, bits)
+fn sample_traits<S: Sample, const C: usize>(samples: &[S], bits: u32, alpha: bool) -> Traits {
+    Traits::of::<S, C>(samples, bits, alpha)
 }
 
 /// The colour of the transparent pixels, if they have only one and no other pixel has it.
@@ -360,11 +366,7 @@ pub(crate) fn smallest_format<S: Sample>(
     for source in sources {
         let own = traits_of(source, search || !colour_allowed, max_threads)?;
         has_alpha |= source.alpha && !own.opaque;
-        // Alpha samples that do not count may have any value, and are not all looked at.
-        traits = traits.and(Traits {
-            binary: own.binary || !source.alpha,
-            ..own
-        });
+        traits = traits.and(own);
     }
     let Source { channels, bits, .. } = sources[0];
     let is_gray = channels < 3;
@@ -427,7 +429,8 @@ pub(crate) fn smallest_format<S: Sample>(
         && sources.iter().all(|source| {
             by_channels!(channels, add(&mut colours, source, most, &mut indices)).is_some()
         });
-    if !few {
+    // Nothing compresses the palette, which is larger than what it saves in small images.
+    if !few || indices.len() < PIXELS_PER_COLOUR * colours.list.len() {
         return Ok((format, Vec::new()));
     }
     let mut palette = colours.list;

@@ -432,6 +432,34 @@ mod tests {
     }
 
     #[test]
+    fn small_images_have_no_large_palette() {
+        let mut random = noise();
+        let mut kind = |side: u32| {
+            let pixels: Vec<_> = (0..side * side)
+                .map(|_| [random(16) * 4369, random(16) * 4369, 0, 65535])
+                .collect();
+            check(side, &pixels)
+        };
+        assert_eq!((kind(16), kind(80)), ((8, 2), (8, 3)));
+    }
+
+    #[test]
+    fn alpha_that_does_not_count_changes_nothing() {
+        let mut random = noise();
+        let mut data: Vec<u16> = (0..64 * 64 * 4).map(|_| random(256) * 257).collect();
+        let file = |data: &[u16]| {
+            let image = Image::new(64, 64, 16, false, data.to_vec());
+            encode(&image, &EncodeOptions::default()).unwrap()
+        };
+        let before = file(&data);
+        data.iter_mut()
+            .skip(3)
+            .step_by(4)
+            .for_each(|alpha| *alpha = 3);
+        assert!(file(&data) == before);
+    }
+
+    #[test]
     fn a_colour_replaces_alpha_only_when_it_is_exact() {
         let mut random = noise();
         let mut pixels: Vec<[u16; 4]> = (0..80 * 50)
@@ -535,7 +563,7 @@ mod tests {
 
     #[test]
     fn metadata() {
-        let image = Image::filled_samples(3, 2, 8, [1u8, 2, 3, 4]);
+        let image = Image::filled_samples(4, 4, 8, [1u8, 2, 3, 4]);
         let write = |change: &dyn Fn(&mut Metadata)| {
             let mut options = EncodeOptions::default();
             change(&mut options.metadata);

@@ -280,11 +280,16 @@ impl Counts {
         counts
     }
 
-    /// The bits of a dynamic block with codes of at most `longest` bits.
-    pub(crate) fn size(&self, longest: usize) -> usize {
+    /// The bits of a block with the fixed codes, and of one with its own codes of at most
+    /// `longest` bits.
+    pub(crate) fn sizes(&self, longest: usize) -> [usize; 2] {
         let literals = code_lengths::<286>(&self.literals, longest);
         let distances = code_lengths::<30>(&self.distances, longest);
-        3 + Header::new(&literals, &distances).bits + self.cost(&literals, &distances)
+        let header = Header::new(&literals, &distances).bits;
+        [
+            3 + self.cost(&fixed_lengths(), &[5; 30]),
+            3 + header + self.cost(&literals, &distances),
+        ]
     }
 
     /// The bits of the symbols with codes of these lengths.
