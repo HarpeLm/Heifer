@@ -2,7 +2,7 @@
 
 use crate::parallel::{for_each, threads};
 use crate::reduce::Reduced;
-use crate::{ColorType, Error, Sample};
+use crate::{ColorType, Error, Sample, Speed};
 
 /// Filtered bytes of the jobs that threads share.
 const JOB_BYTES: usize = 1 << 18;
@@ -10,9 +10,16 @@ const JOB_BYTES: usize = 1 << 18;
 /// The filtered rows of the image, each after the number of its filter.
 pub(crate) fn filter<S: Sample>(
     image: &Reduced<'_, S>,
+    speed: Speed,
     max_threads: usize,
 ) -> Result<Vec<u8>, Error> {
     let row_bytes = image.row_bytes();
+    // The fastest speed tries the filters on one row out of four, and not the first one, that is of
+    // little use to it.
+    let (every, first_filter) = match speed {
+        Speed::Fastest => (4, 1),
+        _ => (1, 0),
+    };
     let size = (row_bytes + 1)
         .checked_mul(image.height())
         .ok_or(Error::Limits)?;
@@ -35,6 +42,7 @@ pub(crate) fn filter<S: Sample>(
         },
         |(above, row, tries), (job, out)| {
             let first = job * rows;
+            let mut chosen = 0;
             if first == 0 {
                 above.fill(0);
             } else {
@@ -47,23 +55,38 @@ pub(crate) fn filter<S: Sample>(
                     continue;
                 }
                 image.pack(y, &mut row[left..]);
-                let mut best = (u64::MAX, 0);
-                for (filter, out) in (0u8..).zip(tries.chunks_exact_mut(row_bytes)) {
-                    apply(filter, row, above, left, out);
-                    let sum = out
-                        .iter()
-                        .map(|&byte| u64::from((byte as i8).unsigned_abs()))
-                        .sum();
-                    best = best.min((sum, filter));
+                if (y - first) % every != 0 {
+                    apply(chosen, row, above, left, out);
+                } else {
+                    let mut best = u64::MAX;
+                    let rows = tries.chunks_exact_mut(row_bytes);
+                    for (filter, row_try) in (0..).zip(rows).skip(first_filter) {
+                        apply(filter, row, above, left, row_try);
+                        let distance = distance(row_try);
+                        if distance < best {
+                            (best, chosen) = (distance, filter);
+                        }
+                    }
+                    out.copy_from_slice(&tries[usize::from(chosen) * row_bytes..][..row_bytes]);
                 }
-                kind[0] = best.1;
-                out.copy_from_slice(&tries[usize::from(best.1) * row_bytes..][..row_bytes]);
+                kind[0] = chosen;
                 std::mem::swap(above, row);
             }
             Ok(())
         },
     )?;
     Ok(out)
+}
+
+/// The sum of the distances to 0 of some differences.
+fn distance(row: &[u8]) -> u64 {
+    // 256 times 128 fits in 16 bits, of which the compiler adds many at once.
+    let sum = |part: &[u8]| {
+        part.iter().fold(0u16, |sum, &byte| {
+            sum + u16::from((byte as i8).unsigned_abs())
+        })
+    };
+    row.chunks(256).map(|part| u64::from(sum(part))).sum()
 }
 
 /// Filters a row. `row` and `above`, the row before it, start with `left` bytes of 0.
