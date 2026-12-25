@@ -11,7 +11,7 @@ You usually switch for one of these reasons:
   It cross-compiles and builds for `wasm32-unknown-unknown` and `musl` out of the box.
 - **Safety and limits**: `heifer` uses `#![forbid(unsafe_code)]`, checks sizes before allocating,
   and protects against crafted derived-image cycles.
-- **Correctness**: bit-exact with `ffmpeg` on 62/62 HEVC conformance streams, and identical to
+- **Correctness**: bit-exact on the 205 HEVC conformance streams, and identical to
   `dav1d` on 238/238 `av1-avif` items (with film grain and quantizer matrices).
 
 The two APIs are shaped differently, so the switch is a rewrite of the call sites, not a
@@ -25,9 +25,9 @@ auxiliary images, and save a PNG with the `image` crate), see
 cargo run -p heifer --example from_libheif --features image -- photo.heic out.png
 ```
 
-> `heifer` decodes **HEIC/HEIF (HEVC)** and **AVIF (AV1)** and encodes **HEIC / `.heics`**.
-> It is not a drop-in for `libheif` pipelines that rely on AVIF encoding, VVC (`vvc1`),
-> H.264-in-HEIF (`avci`), JPEG/J2K-in-HEIF, multi-layer HEVC, or runtime plugins. See
+> `heifer` decodes **HEIC/HEIF (HEVC)** and **AVIF (AV1)** and encodes both.
+> It is not a drop-in for `libheif` pipelines that rely on VVC (`vvc1`), H.264-in-HEIF (`avci`),
+> JPEG/J2K-in-HEIF, multi-layer HEVC, or runtime plugins. See
 > [What you give up](#what-you-give-up) before you start.
 
 ## Contents
@@ -508,13 +508,13 @@ crate):
 |---|---|---|---|
 | HEIC / HEVC (8–12 bit, alpha, grids, overlays, transforms) | ✓ | ✓ | ready |
 | AVIF (AV1) decoding (8–12 bit, intra/inter, film grain, QM, `.avis`) | ✓ | ✓ (`avif` feature) | ready |
-| AVIF encoding | ✓ | — | out of scope (use `ravif` / `image`) |
+| AVIF encoding | ✓ | ✓ (`avif-encoder` feature) | ready |
 | VVC (`vvc1`), AVC (`avci`), JPEG-in-HEIF, JPEG 2000 / HTJ2K | ✓ | — | out of scope; different codecs |
 | Apple + ISO 21496-1 HDR gain maps | ✓ | ✓ | ready (decode + encode) |
 | EXIF / XMP / ICC / IPTC | ✓ | ✓ | ready (read + write) |
 | Multiple top-level images (burst, collection, dynamic HEIF) | ✓ | ✓ (`decode_all`) | ready |
 | Uncompressed (ISO/IEC 23001-17) | ✓ | ✓ (`unci` as primary and auxiliary images) | ready for the supported layouts |
-| 15/16-bit extended precision tools | ✓ | partial | 16-bit coding passes conformance; the extended-precision tool is not implemented |
+| 15/16-bit extended precision tools | ✓ | ✓ | ready |
 | Image sequences (tracks, bursts, animations, MP4 with HEVC, `.avis`) | ✓ | ✓ (`read_sequence`, `decode_sequence`, `encode_sequence*`) | ready: P and B frames, TMVP, `auxl` alpha tracks, long-term references, display order |
 | Depth maps, non-alpha auxiliary images | ✓ | ✓ (`auxiliary_images`, `decode_auxiliary`) | ready |
 | Region annotations / masks | ✓ | ✓ (`read_regions`, `add_region_item`) | ready |
