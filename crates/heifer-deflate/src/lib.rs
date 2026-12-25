@@ -19,7 +19,7 @@ mod deflate;
 mod inflate;
 
 pub use deflate::encode;
-pub use inflate::{copy, decode, decode_to_vec};
+pub use inflate::{Inflate, copy, decode, decode_to_vec};
 
 /// Why data could not be decompressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,10 +70,15 @@ pub(crate) fn fixed_lengths() -> [u8; 288] {
     lengths
 }
 
-/// Adler-32, in rows of 32 bytes so that the compiler vectorizes it.
+/// The Adler-32 checksum of `data`.
 pub fn adler32(data: &[u8]) -> u32 {
+    adler32_from(1, data)
+}
+
+/// Goes on with a checksum, in rows of 32 bytes so that the compiler vectorizes it.
+pub(crate) fn adler32_from(sum: u32, data: &[u8]) -> u32 {
     const MODULO: u32 = 65521;
-    let (mut a, mut b) = (1u32, 0u32);
+    let (mut a, mut b) = (sum & 0xFFFF, sum >> 16);
     // 5536 bytes: the most that cannot overflow `b`, rounded down to whole rows.
     for part in data.chunks(5536) {
         let (rows, rest) = part.as_chunks::<32>();
@@ -172,9 +177,68 @@ mod tests {
         let mut start = vec![0; 1234];
         decode(&encoded, &mut start).unwrap();
         assert_eq!(start, input[..1234]);
+        // What follows the wanted data is not looked at, whatever it is.
+        let first = [&encoded[..2], &[0, 3, 0, 252, 255, 1, 2, 3][..]].concat();
+        for rest in [
+            &[][..],
+            &[0xFF; 9],
+            &[0; 9],
+            &[5, 0, 0],
+            &[3],
+            &[0x63, 0xFF, 0xFF],
+        ] {
+            let stream = [&first[..], rest].concat();
+            let mut start = [0; 3];
+            decode(&stream, &mut start).unwrap();
+            assert_eq!(start, [1, 2, 3]);
+            assert!(decode(&stream, &mut [0; 99]).is_err());
+        }
+        // But a wrong checksum is, after an end.
+        let ended = [&first[..], &[3, 0, 0, 13, 0, 7]].concat();
+        assert!(decode(&ended, &mut [0; 3]).is_ok());
+        let ended = [&first[..], &[3, 0, 0, 13, 0, 8]].concat();
+        assert!(decode(&ended, &mut [0; 3]).is_err());
         // Without the zlib wrapper.
         decode(&encoded[2..encoded.len() - 4], &mut out).unwrap();
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn pieces_give_the_same_data() {
+        let input: Vec<u8> = (0..90_000u32)
+            .map(|i| {
+                if i % 700 < 300 {
+                    7
+                } else {
+                    ((i % 6000 * (i % 6000) * 77) >> 13) as u8
+                }
+            })
+            .collect();
+        let mut encoded = Vec::new();
+        encode(&input, &mut encoded);
+        let stored = [
+            &[0x78, 1, 1, 0xF4, 1, 0x0B, 0xFE],
+            &input[..500],
+            &adler32(&input[..500]).to_be_bytes(),
+        ]
+        .concat();
+        for (encoded, input) in [(&encoded, &input[..]), (&stored, &input[..500])] {
+            for piece in [1, 2, 7, 100, 291, 5000, 32768, 80_000] {
+                let mut stream = Inflate::new(encoded);
+                let mut out = vec![0; input.len()];
+                let mut at = 0;
+                while at < input.len() {
+                    let end = (at + piece).min(input.len());
+                    at = stream.fill(&mut out[..end], at).unwrap();
+                    assert_eq!(at, end);
+                }
+                assert!(out == input, "{piece}");
+                assert_eq!(stream.finish(&mut out), Ok(()));
+            }
+        }
+        let last = encoded.len() - 1;
+        encoded[last] ^= 1;
+        assert_eq!(decode_to_vec(&encoded, 1 << 20), Err(Error::Corrupt));
     }
 
     #[test]
