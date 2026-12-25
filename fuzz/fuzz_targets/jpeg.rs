@@ -10,9 +10,12 @@ use libfuzzer_sys::fuzz_target;
 /// Small budgets keep a small input from claiming gigabytes.
 const OPTIONS: Options = Options {
     max_pixels: 1 << 16,
-    max_alloc: 4 * 1024 * 1024,
+    max_alloc: 16 * 1024 * 1024,
     max_threads: 1,
 };
+
+/// A file that must decode within these budgets: otherwise the target would only test the limits.
+const KNOWN: &[u8] = include_bytes!("../../crates/heifer-jpeg/tests/data/progressive_420.jpg");
 
 /// The samples of an image as RGBA.
 fn expand(samples: &Samples) -> Vec<u8> {
@@ -30,7 +33,7 @@ fn expand(samples: &Samples) -> Vec<u8> {
         .collect()
 }
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(init: decode_samples_with_options(KNOWN, &OPTIONS).map(drop).expect("a file"), |data: &[u8]| {
     let info = read_info(data);
     let samples = decode_samples_with_options(data, &OPTIONS);
     for max_threads in [2, 5] {
