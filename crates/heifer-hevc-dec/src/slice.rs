@@ -484,14 +484,8 @@ impl SliceHeader {
                 if (pps.weighted_pred_flag && !is_b) || (pps.weighted_bipred_flag && is_b) {
                     let (mut il0_len, mut il1_len) = (0usize, 0usize);
                     if let Some(ext) = vps_ext {
-                        let base_vo = ext.view_order_of(0);
-                        let curr_vo = ext.view_order_of(nal.layer_id);
                         for &ref_lid in &active_ref_layer_ids {
-                            let ref_vo = ext.view_order_of(ref_lid);
-                            if ref_vo == curr_vo
-                                || (curr_vo >= base_vo && ref_vo < curr_vo)
-                                || (curr_vo < base_vo && ref_vo > curr_vo)
-                            {
+                            if ext.in_inter_layer0(nal.layer_id, ref_lid) {
                                 il0_len += 1;
                             } else {
                                 il1_len += 1;
