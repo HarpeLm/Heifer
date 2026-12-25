@@ -136,6 +136,21 @@ jobs:
       - run: cargo test --release -p heifer-hevc-dec --test conformance -- --nocapture
         env:
           HEIFER_REQUIRE_CONFORMANCE: "1"
+  # The whole av1-avif test set against dav1d: the planes of each AV1 item, then the RGB images.
+  av1-avif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: tests/av1-avif
+          key: av1-avif-${{ hashFiles('scripts/fetch-av1-avif.sh') }}
+      - run: ./scripts/fetch-av1-avif.sh
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dav1d
+      - run: |
+          export HEIFER_DAV1D="$(command -v dav1d)" HEIFER_AVIF_DIR="$PWD/tests/av1-avif"
+          cargo test --release --all-features -p heifer-av1-dec -p heifer --test dav1d_corpus --test dav1d_rgb -- --nocapture
   # Supply chain: RustSec advisories, licences, duplicate and banned crates, crate sources.
   deny:
     runs-on: ubuntu-latest
