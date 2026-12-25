@@ -49,8 +49,6 @@ struct Step {
     over: bool,
     /// The number of its first chunk.
     sequence: u32,
-    /// Its chunks.
-    chunks: Vec<u8>,
 }
 
 /// Encodes frames of the same size and depth as an animated PNG file, whose first frame is the
@@ -121,7 +119,7 @@ pub fn encode_animation<S: Sample>(
     number(&mut steps, &format)?;
 
     // The frames share the threads, then the parts of each one share what is left.
-    let inner_threads = threads(options.max_threads, usize::MAX, pixels).div_ceil(count);
+    let inner_threads = threads(options.max_threads, usize::MAX, pixels) / count;
     let encode = |index: usize, step: &Step, over: bool| -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         let area = step.area;
@@ -149,30 +147,34 @@ pub fn encode_animation<S: Sample>(
         write_pixels(&mut out, &filtered, options.speed, inner_threads, sequence)?;
         Ok(out)
     };
-    for_each(
-        count,
-        steps.iter_mut().enumerate(),
-        || (),
-        |(), (index, step)| {
-            step.chunks = encode(index, step, step.over)?;
-            if step.over && options.speed == Speed::Slow {
-                let whole = encode(index, step, false)?;
-                if whole.len() < step.chunks.len() {
-                    step.chunks = whole;
-                }
-            }
-            Ok(())
-        },
-    )?;
-
     let mut out = SIGNATURE.to_vec();
     let (width, height) = (width as u32, height as u32);
     write_header(&mut out, width, height, &format, &options.metadata)?;
     let numbers = [frames.len() as u32, options.plays].map(u32::to_be_bytes);
     chunk(&mut out, b"acTL", &[numbers.as_flattened()])?;
-    out.reserve(steps.iter().map(|step| step.chunks.len()).sum::<usize>() + 12);
-    for step in steps {
-        out.extend_from_slice(&step.chunks);
+    // A few frames at a time, so that they are not all in memory twice.
+    let batch = 4 * count;
+    for first in (0..steps.len()).step_by(batch) {
+        let last = steps.len().min(first + batch);
+        let mut files = vec![Vec::new(); last - first];
+        for_each(
+            count,
+            (first..).zip(&steps[first..last]).zip(&mut files),
+            || (),
+            |(), ((index, step), file)| {
+                *file = encode(index, step, step.over)?;
+                if step.over && options.speed == Speed::Slow {
+                    let whole = encode(index, step, false)?;
+                    if whole.len() < file.len() {
+                        *file = whole;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        for file in files {
+            out.extend_from_slice(&file);
+        }
     }
     chunk(&mut out, b"IEND", &[])?;
     Ok(out)
@@ -279,7 +281,6 @@ impl<S: Sample> Animation<'_, S> {
             disposal: Disposal::Keep,
             over: false,
             sequence: 0,
-            chunks: Vec::new(),
         };
         // The canvas of the first frame does not count, as it covers all of it.
         let nothing = Canvas {
