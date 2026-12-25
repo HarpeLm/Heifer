@@ -25,8 +25,9 @@ heifer-cli
     ├── heifer-av1-enc      AV1 encoder (depends on heifer-av1-dec)
     ├── heifer-webp-dec     WebP decoder (VP8, VP8L, alpha, animation)
     ├── heifer-webp-enc     WebP encoder (depends on heifer-webp-dec)
-    ├── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec, heifer-deflate)
+    ├── heifer-tiff         TIFF decoder and encoder (depends on heifer-webp-dec, heifer-deflate, heifer-jpeg)
     ├── heifer-png          PNG and APNG decoder and encoder (depends on heifer-deflate)
+    ├── heifer-jpeg         JPEG decoder and encoder, for heifer-tiff so far (depends on heifer-core)
     └── heifer-deflate      Deflate and zlib, both ways — no dependencies
 
 npm/                        wasm-bindgen wrapper around heifer, published as heifer-js
@@ -60,12 +61,14 @@ Each codec has a decoder crate and an encoder crate:
 - `heifer-webp-dec` / `heifer-webp-enc`
 
 `heifer-tiff` does both, and reads the WebP strips and tiles that TIFF files may have with
-`heifer-webp-dec`. `heifer-png` does both too. The Deflate data of the two are the work of
+`heifer-webp-dec`. `heifer-jpeg` and `heifer-png` do both too. `heifer-tiff` reads and writes its
+JPEG strips and tiles with `heifer-jpeg`. The Deflate data of TIFF and PNG are the work of
 `heifer-deflate`.
 
 A decoder crate owns only its bitstream and algorithm. An encoder crate may depend on
 its decoder for shared types and analysis (HEVC and AV1 do; WebP does too), but codec
-crates do not depend on `heifer-isobmff` or on another codec's encoder. The HEVC and
+crates do not depend on `heifer-isobmff` or on another codec's encoder, `heifer-tiff` on
+`heifer-jpeg` excepted. The HEVC and
 AV1 decoders pull `heifer-isobmff` only as a dev-dependency, for end-to-end tests.
 
 `heifer-core` is the only shared dependency, and only where a codec needs `Image`,
