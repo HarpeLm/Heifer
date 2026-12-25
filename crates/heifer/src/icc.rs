@@ -1083,6 +1083,86 @@ pub(crate) fn from_primaries_to_output_profile<S: Sample>(
     Ok(())
 }
 
+/// RGB samples coded with a power law, as the `gAMA` and `cHRM` chunks of PNG files describe them.
+#[cfg(feature = "png")]
+pub(crate) struct PowerLaw {
+    curve: Curve,
+    /// Linear RGB to D65 XYZ, or `None` for the primaries of sRGB.
+    to_xyz_d65: Option<[[f32; 3]; 3]>,
+}
+
+#[cfg(feature = "png")]
+impl PowerLaw {
+    /// `exponent` leads from samples to linear light. Without `to_xyz_d65`, the primaries are
+    /// those of sRGB.
+    pub(crate) fn new(exponent: f32, to_xyz_d65: Option<[[f32; 3]; 3]>) -> Self {
+        Self {
+            curve: Curve::Gamma(exponent),
+            to_xyz_d65,
+        }
+    }
+
+    pub(crate) fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
+        // The matrix of the code point is exact, so that neutral samples stay neutral.
+        let matrix = match self.to_xyz_d65 {
+            Some(to_xyz_d65) => compose(target.xyz_to_rgb(), to_xyz_d65),
+            None => primaries_matrix(1, target).unwrap_or(IDENTITY),
+        };
+        convert(image, matrix, target, |_, x| self.curve.apply(x));
+    }
+
+    pub(crate) fn to_output_profile<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        output: &OutputProfile,
+        bpc: bool,
+    ) {
+        let profile = MatrixTrc {
+            curves: std::array::from_fn(|_| self.curve.clone()),
+            to_xyz_d65: Some(self.to_xyz_d65.unwrap_or_else(|| inv3(XYZ_TO_SRGB))),
+        };
+        profile.to_output_profile(image, output, bpc);
+    }
+}
+
+/// The matrix from linear RGB to D65 XYZ for the CIE x and y of a white point and of the red,
+/// green and blue primaries, or `None` if they do not describe a colour space.
+#[cfg(feature = "png")]
+pub(crate) fn chromaticities_to_xyz(
+    white: [f32; 2],
+    primaries: [[f32; 2]; 3],
+) -> Option<[[f32; 3]; 3]> {
+    /// Twice the area of the smallest triangle of primaries, about 1/200 of the one of sRGB.
+    const MIN_AREA: f32 = 1e-3;
+    let unit = |[x, y]: [f32; 2]| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    let [wx, wy] = white;
+    if !unit(white) || wy == 0.0 || wx + wy > 1.0 || !primaries.into_iter().all(unit) {
+        return None;
+    }
+    let [[rx, ry], [gx, gy], [bx, by]] = primaries;
+    let area = (gx - rx) * (by - ry) - (bx - rx) * (gy - ry);
+    if area.abs() < MIN_AREA {
+        return None;
+    }
+    // Without a division by y, which is 0 for some primaries of real spaces (CIE XYZ).
+    let matrix = [
+        [rx, gx, bx],
+        [ry, gy, by],
+        [1.0 - rx - ry, 1.0 - gx - gy, 1.0 - bx - by],
+    ];
+    let white = [wx / wy, 1.0, (1.0 - wx - wy) / wy];
+    let scale = solve3(matrix, white);
+    // White is a mix of the three primaries, and every cone sees it.
+    let positive = |v: [f32; 3]| v.into_iter().all(|v| v > 0.0);
+    if !positive(scale) || !positive(mul(BRADFORD, white)) {
+        return None;
+    }
+    let to_xyz = matrix.map(|row| [row[0] * scale[0], row[1] * scale[1], row[2] * scale[2]]);
+    let adapted = compose(adapt(white, D65), to_xyz);
+    let finite = adapted.as_flattened().iter().all(|v| v.is_finite());
+    finite.then_some(adapted)
+}
+
 impl MatrixTrc {
     fn parse(data: &[u8], count: usize) -> Result<Self, Error> {
         if data.get(20..24) != Some(b"XYZ ") {
@@ -3184,6 +3264,40 @@ mod tests {
                 );
             }
             assert_eq!(fast[3], 255);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "png")]
+    fn chromaticities_match_the_code_points() {
+        let d65 = [0.3127, 0.3290];
+        let p3 = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
+        let rec2020 = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+        for (primaries, code) in [(p3, 12), (rec2020, 9)] {
+            let to_xyz = chromaticities_to_xyz(d65, primaries).unwrap();
+            let matrix = compose(XYZ_TO_SRGB, to_xyz);
+            let known = primaries_matrix(code, TargetColorSpace::Srgb).unwrap();
+            for (a, b) in matrix.as_flattened().iter().zip(known.as_flattened()) {
+                assert!((a - b).abs() < 1e-4, "{code}: {matrix:?} {known:?}");
+            }
+        }
+        // CIE XYZ, whose red and blue primaries have y = 0, then two spaces with virtual colours:
+        // ProPhoto RGB and ACES AP1. White stays the white of D65.
+        for (white, primaries) in [
+            ([1.0 / 3.0, 1.0 / 3.0], [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]),
+            (
+                [0.3457, 0.3585],
+                [[0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001]],
+            ),
+            (
+                [0.32168, 0.33767],
+                [[0.713, 0.293], [0.165, 0.830], [0.128, 0.044]],
+            ),
+        ] {
+            let to_xyz = chromaticities_to_xyz(white, primaries).unwrap();
+            for (a, b) in mul(to_xyz, [1.0; 3]).into_iter().zip(D65) {
+                assert!((a - b).abs() < 1e-3, "{to_xyz:?}");
+            }
         }
     }
 }
