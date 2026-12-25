@@ -149,6 +149,19 @@ impl<'a> Png<'a> {
         })
     }
 
+    /// The same without the chunks, to keep it with a file that it does not borrow.
+    pub(crate) fn detach(self) -> Png<'static> {
+        Png {
+            width: self.width,
+            height: self.height,
+            interlaced: self.interlaced,
+            format: self.format,
+            animation: self.animation,
+            chunks: Chunks::last(&[], 0),
+            image: Chunks::last(&[], 0),
+        }
+    }
+
     /// Checks the size of an image of `channels` samples of `S`, for which `more` bytes of memory
     /// are needed too.
     pub(crate) fn check_limits<S>(
