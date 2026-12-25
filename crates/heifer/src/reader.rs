@@ -740,9 +740,9 @@ impl<R: Read + Seek> TrackReader<R> {
                 is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _, _)| is_sync(t, i))
             })
             .ok_or(Error::Invalid("no keyframe before the frame"))?;
-        self.decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads)?;
+        self.decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads, None)?;
         if let Some((_, alpha_cfg, alpha_dec)) = &mut self.alpha {
-            *alpha_dec = new_sequence_decoder(alpha_cfg, self.max_pixels, self.threads)?;
+            *alpha_dec = new_sequence_decoder(alpha_cfg, self.max_pixels, self.threads, None)?;
         }
         self.pending.clear();
         self.pending_pixels = 0;
@@ -824,7 +824,7 @@ fn open_track_reader<R: Read + Seek>(
     }
     let threads = options.threads();
     let config = TrackConfig::from_track(&track, "sequence")?;
-    let decoder = new_sequence_decoder(&config, max_pixels, threads)?;
+    let decoder = new_sequence_decoder(&config, max_pixels, threads, None)?;
     let alpha_track = alpha_track(&head, &track)?;
     let order: Vec<usize> = track.presentation().into_iter().map(|(i, _)| i).collect();
     let mut rank = vec![usize::MAX; track.samples.len()];
@@ -834,7 +834,7 @@ fn open_track_reader<R: Read + Seek>(
     let alpha = match alpha_track {
         Some(alpha_track) => {
             let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
-            let mut alpha_dec = new_sequence_decoder(&alpha_cfg, max_pixels, threads)?;
+            let mut alpha_dec = new_sequence_decoder(&alpha_cfg, max_pixels, threads, None)?;
             if start_sample > 0 && !alpha_track.samples[start_sample].sync {
                 let alpha_start = alpha_track.samples[..=start_sample]
                     .iter()
