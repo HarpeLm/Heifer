@@ -24,48 +24,539 @@ pub struct ProfileTierLevel {
 
 fn profile_tier_level(
     r: &mut BitReader<'_>,
+    profile_present: bool,
     max_sub_layers_minus1: u32,
 ) -> Result<ProfileTierLevel, Error> {
-    let ptl = ProfileTierLevel {
-        general_profile_space: r.bits(2)? as u8,
-        general_tier_flag: r.flag()?,
-        general_profile_idc: r.bits(5)? as u8,
-        general_profile_compatibility_flags: r.bits(32)?,
-        general_level_idc: {
-            // progressive, interlaced, non_packed, frame_only + 43 constraint bits + 1 bit.
-            r.skip(4 + 43 + 1)?;
-            r.bits(8)? as u8
-        },
-    };
-    let mut profile_present = [false; 8];
-    let mut level_present = [false; 8];
+    let mut ptl = ProfileTierLevel::default();
+    if profile_present {
+        ptl.general_profile_space = r.bits(2)? as u8;
+        ptl.general_tier_flag = r.flag()?;
+        ptl.general_profile_idc = r.bits(5)? as u8;
+        ptl.general_profile_compatibility_flags = r.bits(32)?;
+        // progressive, interlaced, non_packed, frame_only + 43 constraint bits + 1 bit.
+        r.skip(4 + 43 + 1)?;
+    }
+    ptl.general_level_idc = r.bits(8)? as u8;
+    let mut profile_present_flags = [false; 8];
+    let mut level_present_flags = [false; 8];
     for i in 0..max_sub_layers_minus1 as usize {
-        profile_present[i] = r.flag()?;
-        level_present[i] = r.flag()?;
+        profile_present_flags[i] = r.flag()?;
+        level_present_flags[i] = r.flag()?;
     }
     if max_sub_layers_minus1 > 0 {
         r.skip(2 * (8 - max_sub_layers_minus1 as usize))?; // reserved_zero_2bits
     }
     for i in 0..max_sub_layers_minus1 as usize {
-        if profile_present[i] {
+        if profile_present_flags[i] {
             r.skip(88)?;
         }
-        if level_present[i] {
+        if level_present_flags[i] {
             r.skip(8)?;
         }
     }
     Ok(ptl)
 }
 
-/// Video parameter set. Only the fields useful to a single-layer still image decoder are kept.
+/// Representation format of a layer in a multi-layer VPS (`rep_format()`, §F.7.3.2.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepFormat {
+    /// `pic_width_vps_in_luma_samples`.
+    pub pic_width_in_luma_samples: u32,
+    /// `pic_height_vps_in_luma_samples`.
+    pub pic_height_in_luma_samples: u32,
+    /// `chroma_format_vps_idc`.
+    pub chroma_format_idc: u8,
+    /// `separate_colour_plane_vps_flag`.
+    pub separate_colour_plane_flag: bool,
+    /// `bit_depth_vps_luma_minus8 + 8`.
+    pub bit_depth_luma: u8,
+    /// `bit_depth_vps_chroma_minus8 + 8`.
+    pub bit_depth_chroma: u8,
+    /// Conformance window `[left, right, top, bottom]`, in chroma sample units.
+    pub conf_win_offsets: [u32; 4],
+}
+
+/// Multi-layer extension of a VPS (`vps_extension()`, §F.7.3.2.1.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VpsExtension {
+    /// `layer_id_in_nuh[0..=MaxLayersMinus1]`.
+    pub layer_ids: Vec<u8>,
+    /// `ViewOrderIdx` for each layer index `0..=MaxLayersMinus1`.
+    pub view_order_idx: Vec<u16>,
+    /// `view_id_val[view_order_idx]` (or `layer_id` when `view_id_len == 0`).
+    pub view_ids: Vec<u16>,
+    /// For each layer index `i`, the `layer_id`s of its direct reference layers.
+    pub direct_ref_layers: Vec<Vec<u8>>,
+    /// `default_ref_layers_active_flag`.
+    pub default_ref_layers_active_flag: bool,
+    /// `max_one_active_ref_layer_flag`.
+    pub max_one_active_ref_layer_flag: bool,
+    /// `vps_poc_lsb_aligned_flag`.
+    pub vps_poc_lsb_aligned_flag: bool,
+    /// `poc_lsb_not_present_flag` indexed by layer index.
+    pub poc_lsb_not_present: Vec<bool>,
+    /// Representation formats signalled in `vps_extension()`.
+    pub rep_formats: Vec<RepFormat>,
+    /// Index into `rep_formats` for each layer index.
+    pub layer_rep_format_idx: Vec<usize>,
+    /// `sub_layers_vps_max_minus1` for each layer index.
+    pub sub_layers_max_minus1: Vec<u8>,
+}
+
+impl VpsExtension {
+    /// Index of `layer_id` in `self.layer_ids`.
+    pub fn layer_idx(&self, layer_id: u8) -> Option<usize> {
+        self.layer_ids.iter().position(|&id| id == layer_id)
+    }
+
+    /// Direct reference layer IDs for `layer_id`.
+    pub fn direct_ref_layer_ids(&self, layer_id: u8) -> &[u8] {
+        self.layer_idx(layer_id)
+            .and_then(|i| self.direct_ref_layers.get(i))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// `ViewOrderIdx` of `layer_id` (0 when absent).
+    pub fn view_order_of(&self, layer_id: u8) -> u16 {
+        self.layer_idx(layer_id)
+            .and_then(|i| self.view_order_idx.get(i).copied())
+            .unwrap_or(0)
+    }
+
+    /// `ViewId` of `layer_id` (falls back to `layer_id` when absent).
+    pub fn view_id_of(&self, layer_id: u8) -> u16 {
+        let Some(idx) = self.layer_idx(layer_id) else {
+            return u16::from(layer_id);
+        };
+        let order = self.view_order_idx.get(idx).copied().unwrap_or(0) as usize;
+        self.view_ids
+            .get(order)
+            .copied()
+            .unwrap_or(u16::from(layer_id))
+    }
+
+    /// `poc_lsb_not_present_flag` for `layer_id`.
+    pub fn poc_lsb_not_present(&self, layer_id: u8) -> bool {
+        self.layer_idx(layer_id)
+            .and_then(|i| self.poc_lsb_not_present.get(i).copied())
+            .unwrap_or(false)
+    }
+
+    /// Active [`RepFormat`] for `layer_id`.
+    pub fn rep_format_for_layer(&self, layer_id: u8) -> Option<&RepFormat> {
+        let idx = self.layer_idx(layer_id)?;
+        let rf_idx = *self.layer_rep_format_idx.get(idx)?;
+        self.rep_formats.get(rf_idx)
+    }
+}
+
+fn ceil_log2(n: usize) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        usize::BITS - (n - 1).leading_zeros()
+    }
+}
+
+fn parse_rep_format(r: &mut BitReader<'_>, prev: Option<&RepFormat>) -> Result<RepFormat, Error> {
+    let pic_width_in_luma_samples = r.bits(16)?;
+    let pic_height_in_luma_samples = r.bits(16)?;
+    if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
+        return Err(Error::Invalid("rep_format picture size is 0"));
+    }
+    let chroma_and_bd_present = r.flag()?;
+    let (chroma_format_idc, separate_colour_plane_flag, bit_depth_luma, bit_depth_chroma) =
+        if chroma_and_bd_present {
+            let cf = r.bits(2)? as u8;
+            let sep = cf == 3 && r.flag()?;
+            let bd_y = r.bits(4)? as u8 + 8;
+            let bd_c = r.bits(4)? as u8 + 8;
+            (cf, sep, bd_y, bd_c)
+        } else if let Some(p) = prev {
+            (
+                p.chroma_format_idc,
+                p.separate_colour_plane_flag,
+                p.bit_depth_luma,
+                p.bit_depth_chroma,
+            )
+        } else {
+            return Err(Error::Invalid(
+                "rep_format[0] must specify chroma format and bit depth",
+            ));
+        };
+    let mut conf_win_offsets = [0u32; 4];
+    if r.flag()? {
+        for o in &mut conf_win_offsets {
+            *o = r.ue()?;
+        }
+    }
+    Ok(RepFormat {
+        pic_width_in_luma_samples,
+        pic_height_in_luma_samples,
+        chroma_format_idc,
+        separate_colour_plane_flag,
+        bit_depth_luma,
+        bit_depth_chroma,
+        conf_win_offsets,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_vps_extension(
+    r: &mut BitReader<'_>,
+    base_layer_internal_flag: bool,
+    vps_max_layers_minus1: u8,
+    max_sub_layers_minus1: u32,
+    vps_num_layer_sets_minus1: usize,
+    layer_id_included: &[Vec<bool>],
+) -> Result<VpsExtension, Error> {
+    // §7.4.3.1: MaxLayersMinus1 = Min(62, vps_max_layers_minus1).
+    let max_layers_minus1 = usize::from(vps_max_layers_minus1.min(62));
+    let num_layers = max_layers_minus1 + 1;
+
+    // Step 1: profile_tier_level(0, vps_max_sub_layers_minus1) when multi-layer + internal base.
+    if vps_max_layers_minus1 > 0 && base_layer_internal_flag {
+        profile_tier_level(r, false, max_sub_layers_minus1)?;
+    }
+
+    // Steps 2-6: splitting_flag, scalability mask, layer_id_in_nuh, dimension_id.
+    let splitting_flag = r.flag()?;
+    let mut scalability_mask_flag = [false; 16];
+    let mut sm_indices = Vec::new();
+    for (idx, flag) in scalability_mask_flag.iter_mut().enumerate() {
+        *flag = r.flag()?;
+        if *flag {
+            sm_indices.push(idx);
+        }
+    }
+    let num_scalability_types = sm_indices.len();
+    let len_entries = num_scalability_types.saturating_sub(usize::from(splitting_flag));
+    let mut dim_id_len = vec![0u32; num_scalability_types];
+    for len in dim_id_len.iter_mut().take(len_entries) {
+        *len = r.bits(3)? + 1;
+    }
+    if splitting_flag && num_scalability_types > 0 {
+        let used: u32 = dim_id_len.iter().take(len_entries).sum();
+        if used >= 6 {
+            return Err(Error::Invalid("VPS dimension_id lengths exceed 6 bits"));
+        }
+        dim_id_len[num_scalability_types - 1] = 6 - used;
+    }
+    let vps_nuh_layer_id_present_flag = r.flag()?;
+    let mut layer_ids = vec![0u8; num_layers];
+    let mut dim_ids = vec![vec![0u8; num_scalability_types]; num_layers];
+    let mut dim_bit_offset = vec![0u32; num_scalability_types + 1];
+    if splitting_flag {
+        for j in 0..num_scalability_types {
+            dim_bit_offset[j + 1] = dim_bit_offset[j] + dim_id_len[j];
+        }
+    }
+    for i in 1..=max_layers_minus1 {
+        let layer_id = if vps_nuh_layer_id_present_flag {
+            r.bits(6)? as u8
+        } else {
+            i as u8
+        };
+        layer_ids[i] = layer_id;
+        if !splitting_flag {
+            for (j, &bits) in dim_id_len.iter().enumerate() {
+                dim_ids[i][j] = r.bits(bits)? as u8;
+            }
+        } else {
+            for j in 0..num_scalability_types {
+                let lo = dim_bit_offset[j];
+                let hi = dim_bit_offset[j + 1];
+                let mask = (1u32 << hi) - 1;
+                dim_ids[i][j] = ((u32::from(layer_id) & mask) >> lo) as u8;
+            }
+        }
+    }
+
+    // Derive ViewOrderIdx (scalability mask index 1 per Table F-1).
+    let view_dim_idx = sm_indices.iter().position(|&sm| sm == 1);
+    let mut view_order_idx = vec![0u16; num_layers];
+    if let Some(dj) = view_dim_idx {
+        for i in 0..num_layers {
+            view_order_idx[i] = u16::from(dim_ids[i][dj]);
+        }
+    }
+    let mut distinct_views: Vec<u16> = Vec::new();
+    for &vo in &view_order_idx {
+        if !distinct_views.contains(&vo) {
+            distinct_views.push(vo);
+        }
+    }
+    let num_views = distinct_views.len();
+    let max_view_order = distinct_views.iter().copied().max().unwrap_or(0) as usize;
+
+    // Steps 7-8: view_id_len & view_id_val.
+    let view_id_len = r.bits(4)?;
+    let mut view_ids = vec![0u16; max_view_order + 1];
+    if view_id_len > 0 {
+        for i in 0..num_views {
+            let v = r.bits(view_id_len)? as u16;
+            if let Some(slot) = view_ids.get_mut(i) {
+                *slot = v;
+            }
+        }
+    } else {
+        for i in 0..num_layers {
+            let vo = view_order_idx[i] as usize;
+            if let Some(slot) = view_ids.get_mut(vo) {
+                *slot = u16::from(layer_ids[i]);
+            }
+        }
+    }
+
+    // Step 9: direct_dependency_flag[i][j].
+    let mut direct_dep = vec![vec![false; num_layers]; num_layers];
+    let mut direct_ref_layers = vec![Vec::new(); num_layers];
+    for i in 1..=max_layers_minus1 {
+        for j in 0..i {
+            if r.flag()? {
+                direct_dep[i][j] = true;
+                direct_ref_layers[i].push(layer_ids[j]);
+            }
+        }
+    }
+
+    // Derive layer dependency closure and tree partitions for step 10 (§F.7.4.3.1.1).
+    let mut dep = direct_dep.clone();
+    for i in 0..num_layers {
+        for j in 0..i {
+            if dep[i][j] {
+                for k in 0..j {
+                    if dep[j][k] {
+                        dep[i][k] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut independent_layers = Vec::new();
+    for (i, refs) in direct_ref_layers.iter().enumerate().take(num_layers) {
+        if refs.is_empty() {
+            independent_layers.push(i);
+        }
+    }
+    let num_independent_layers = independent_layers.len();
+    let mut num_layers_in_tree_partition = vec![0usize; num_independent_layers];
+    if num_independent_layers > 0 {
+        let mut assigned = vec![false; num_layers];
+        for (p, &root) in independent_layers.iter().enumerate() {
+            for (i, is_assigned) in assigned.iter_mut().enumerate().take(num_layers) {
+                if !*is_assigned && (i == root || dep[i][root]) {
+                    *is_assigned = true;
+                    num_layers_in_tree_partition[p] += 1;
+                }
+            }
+        }
+    }
+
+    // Build num_layers_in_id_list for base layer sets (0..=vps_num_layer_sets_minus1).
+    let base_layer_sets = vps_num_layer_sets_minus1 + 1;
+    let mut layer_set_layers: Vec<Vec<usize>> = Vec::with_capacity(base_layer_sets);
+    layer_set_layers.push(vec![0]);
+    for included in layer_id_included {
+        let mut set = Vec::new();
+        for (lidx, &lid) in layer_ids.iter().enumerate() {
+            if included.get(usize::from(lid)).copied().unwrap_or(false) {
+                set.push(lidx);
+            }
+        }
+        layer_set_layers.push(set);
+    }
+
+    // Step 10: additional layer sets.
+    let num_add_layer_sets = if num_independent_layers > 1 {
+        let n = r.ue_max(1023, "num_add_layer_sets")? as usize;
+        for _ in 0..n {
+            let mut set = Vec::new();
+            for &tree_size in num_layers_in_tree_partition.iter().skip(1) {
+                let bits = ceil_log2(tree_size + 1);
+                let _highest = r.bits(bits)?;
+            }
+            // Keep a conservative empty placeholder only if we need indexing later.
+            set.clear();
+            layer_set_layers.push(set);
+        }
+        n
+    } else {
+        0
+    };
+    let total_num_ls = base_layer_sets + num_add_layer_sets;
+
+    // Step 11: vps_sub_layers_max_minus1_present_flag.
+    let mut sub_layers_max_minus1 = vec![max_sub_layers_minus1 as u8; num_layers];
+    if r.flag()? {
+        for slot in &mut sub_layers_max_minus1 {
+            *slot = r.bits(3)? as u8;
+        }
+    }
+
+    // Step 12: max_tid_ref_present_flag.
+    if r.flag()? {
+        for i in 0..max_layers_minus1 {
+            for dep_row in direct_dep.iter().take(max_layers_minus1 + 1).skip(i + 1) {
+                if dep_row[i] {
+                    r.bits(3)?; // max_tid_il_ref_pics_plus1[i][j]
+                }
+            }
+        }
+    }
+
+    // Step 13: default_ref_layers_active_flag.
+    let default_ref_layers_active_flag = r.flag()?;
+
+    // Step 14: extra profile_tier_level entries.
+    let vps_num_ptl_minus1 = r.ue_max(63, "vps_num_profile_tier_level_minus1")? as usize;
+    let first_ptl = if base_layer_internal_flag { 2 } else { 1 };
+    for _ in first_ptl..=vps_num_ptl_minus1 {
+        let p_present = r.flag()?;
+        profile_tier_level(r, p_present, max_sub_layers_minus1)?;
+    }
+
+    // Step 15: output layer sets.
+    let (num_add_olss, default_output_layer_idc) = if total_num_ls > 1 {
+        (r.ue_max(1023, "num_add_olss")? as usize, r.bits(2)? as u8)
+    } else {
+        (0, 0)
+    };
+    let num_olss = num_add_olss + total_num_ls;
+    let ptl_idx_bits = if vps_num_ptl_minus1 > 0 {
+        ceil_log2(vps_num_ptl_minus1 + 1)
+    } else {
+        0
+    };
+    let ls_idx_bits = if total_num_ls > 2 {
+        ceil_log2(total_num_ls - 1)
+    } else {
+        0
+    };
+    for i in 1..num_olss {
+        let ls_idx = if total_num_ls > 2 && i >= total_num_ls {
+            r.bits(ls_idx_bits)? as usize + 1
+        } else if i < total_num_ls {
+            i
+        } else {
+            1
+        };
+        let ls = layer_set_layers
+            .get(ls_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let n_in_ls = ls.len();
+        let mut output_layer_flag = vec![false; n_in_ls];
+        if i > vps_num_layer_sets_minus1 || default_output_layer_idc == 2 {
+            for flag in &mut output_layer_flag {
+                *flag = r.flag()?;
+            }
+        } else if default_output_layer_idc == 0 {
+            output_layer_flag.fill(true);
+        } else if default_output_layer_idc == 1 && n_in_ls > 0 {
+            output_layer_flag[n_in_ls - 1] = true;
+        }
+        let mut necessary = output_layer_flag.clone();
+        for j in (0..n_in_ls).rev() {
+            if necessary[j] {
+                let curr_layer = ls[j];
+                for k in 0..j {
+                    if dep[curr_layer][ls[k]] {
+                        necessary[k] = true;
+                    }
+                }
+            }
+        }
+        if vps_num_ptl_minus1 > 0 {
+            for &nec in &necessary {
+                if nec {
+                    r.bits(ptl_idx_bits)?;
+                }
+            }
+        }
+        let num_out = output_layer_flag.iter().filter(|&&f| f).count();
+        if num_out == 1
+            && let Some(pos) = output_layer_flag.iter().position(|&f| f)
+            && !direct_ref_layers[ls[pos]].is_empty()
+        {
+            r.flag()?; // alt_output_layer_flag[i]
+        }
+    }
+
+    // Step 16: rep_format() list.
+    let vps_num_rep_formats_minus1 = r.ue_max(255, "vps_num_rep_formats_minus1")? as usize;
+    let mut rep_formats = Vec::with_capacity(vps_num_rep_formats_minus1 + 1);
+    for i in 0..=vps_num_rep_formats_minus1 {
+        let rf = parse_rep_format(r, rep_formats.last())?;
+        let _ = i;
+        rep_formats.push(rf);
+    }
+
+    // Step 17: vps_rep_format_idx.
+    let rep_format_idx_present_flag = vps_num_rep_formats_minus1 > 0 && r.flag()?;
+    let mut layer_rep_format_idx = vec![0usize; num_layers];
+    if rep_format_idx_present_flag {
+        let bits = ceil_log2(vps_num_rep_formats_minus1 + 1);
+        let start = usize::from(base_layer_internal_flag);
+        for slot in layer_rep_format_idx.iter_mut().skip(start) {
+            let idx = r.bits(bits)? as usize;
+            if idx >= rep_formats.len() {
+                return Err(Error::Invalid("vps_rep_format_idx out of range"));
+            }
+            *slot = idx;
+        }
+    }
+
+    // Steps 18-20: active ref layer cap, POC LSB alignment, poc_lsb_not_present_flag.
+    let max_one_active_ref_layer_flag = r.flag()?;
+    let vps_poc_lsb_aligned_flag = r.flag()?;
+    let mut poc_lsb_not_present = vec![false; num_layers];
+    for i in 1..=max_layers_minus1 {
+        if direct_ref_layers[i].is_empty() {
+            poc_lsb_not_present[i] = r.flag()?;
+        }
+    }
+
+    Ok(VpsExtension {
+        layer_ids,
+        view_order_idx,
+        view_ids,
+        direct_ref_layers,
+        default_ref_layers_active_flag,
+        max_one_active_ref_layer_flag,
+        vps_poc_lsb_aligned_flag,
+        poc_lsb_not_present,
+        rep_formats,
+        layer_rep_format_idx,
+        sub_layers_max_minus1,
+    })
+}
+
+/// Video parameter set (§7.3.2.1), including optional timing, HRD and multi-layer extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Vps {
     /// `vps_video_parameter_set_id`.
     pub vps_video_parameter_set_id: u8,
+    /// `vps_max_layers_minus1 + 1`.
+    pub max_layers: u8,
     /// `vps_max_sub_layers_minus1`.
     pub vps_max_sub_layers_minus1: u8,
     /// Profile, tier and level.
     pub profile_tier_level: ProfileTierLevel,
+    /// `vps_max_dec_pic_buffering_minus1 + 1` of the highest sub-layer.
+    pub max_dec_pic_buffering: u32,
+    /// `vps_max_num_reorder_pics` of the highest sub-layer.
+    pub max_num_reorder_pics: u32,
+    /// `vps_max_latency_increase_plus1` of the highest sub-layer.
+    pub max_latency_increase_plus1: u32,
+    /// Timing information, if `vps_timing_info_present_flag` is set.
+    pub timing_info: Option<TimingInfo>,
+    /// First HRD parameter set from the VPS, if present.
+    pub hrd: Option<HrdParameters>,
+    /// Multi-layer extension (`vps_extension()`), if `vps_extension_flag` is set.
+    pub extension: Option<VpsExtension>,
 }
 
 impl Vps {
@@ -73,8 +564,9 @@ impl Vps {
     pub fn parse(rbsp: &[u8]) -> Result<Self, Error> {
         let mut r = BitReader::new(rbsp);
         let vps_video_parameter_set_id = r.bits(4)? as u8;
-        r.skip(2)?; // base_layer_internal_flag, base_layer_available_flag
-        r.bits(6)?; // vps_max_layers_minus1
+        let base_layer_internal_flag = r.flag()?;
+        let _base_layer_available_flag = r.flag()?;
+        let vps_max_layers_minus1 = r.bits(6)? as u8;
         let max_sub_layers_minus1 = r.bits(3)?;
         if max_sub_layers_minus1 > 6 {
             return Err(Error::Invalid("vps_max_sub_layers_minus1 > 6"));
@@ -83,11 +575,78 @@ impl Vps {
         if r.bits(16)? != 0xFFFF {
             return Err(Error::Invalid("vps_reserved_0xffff_16bits"));
         }
-        let profile_tier_level = profile_tier_level(&mut r, max_sub_layers_minus1)?;
+        let profile_tier_level = profile_tier_level(&mut r, true, max_sub_layers_minus1)?;
+        let sub_layer_ordering_present = r.flag()?;
+        let first = if sub_layer_ordering_present {
+            0
+        } else {
+            max_sub_layers_minus1
+        };
+        let (mut max_dec_pic_buffering, mut max_num_reorder_pics, mut max_latency_increase_plus1) =
+            (1, 0, 0);
+        for _ in first..=max_sub_layers_minus1 {
+            max_dec_pic_buffering = r.ue_max(15, "vps_max_dec_pic_buffering_minus1")? + 1;
+            max_num_reorder_pics = r.ue_max(16, "vps_max_num_reorder_pics")?;
+            max_latency_increase_plus1 = r.ue()?;
+        }
+        let vps_max_layer_id = r.bits(6)? as usize;
+        let vps_num_layer_sets_minus1 = r.ue_max(1023, "vps_num_layer_sets_minus1")? as usize;
+        let mut layer_id_included = Vec::with_capacity(vps_num_layer_sets_minus1);
+        for _ in 1..=vps_num_layer_sets_minus1 {
+            let mut flags = vec![false; vps_max_layer_id + 1];
+            for f in &mut flags {
+                *f = r.flag()?;
+            }
+            layer_id_included.push(flags);
+        }
+        let mut timing_info = None;
+        let mut hrd = None;
+        if r.flag()? {
+            // vps_timing_info_present_flag
+            let num_units_in_tick = r.bits(32)?;
+            let time_scale = r.bits(32)?;
+            let num_ticks_poc_diff_one_minus1 = if r.flag()? { Some(r.ue()?) } else { None };
+            timing_info = Some(TimingInfo {
+                num_units_in_tick,
+                time_scale,
+                num_ticks_poc_diff_one_minus1,
+            });
+            let num_hrd = r.ue_max(1024, "vps_num_hrd_parameters")? as usize;
+            for i in 0..num_hrd {
+                r.ue_max(vps_num_layer_sets_minus1 as u32, "hrd_layer_set_idx")?;
+                let cprms_present = if i > 0 { r.flag()? } else { true };
+                let parsed = parse_hrd_parameters(&mut r, cprms_present, max_sub_layers_minus1)?;
+                if hrd.is_none() {
+                    hrd = Some(parsed);
+                }
+            }
+        }
+        let mut extension = None;
+        if r.flag()? {
+            // vps_extension_flag: alignment 1-bits up to a byte boundary (§7.3.2.1).
+            while !r.is_byte_aligned() {
+                r.flag()?;
+            }
+            extension = Some(parse_vps_extension(
+                &mut r,
+                base_layer_internal_flag,
+                vps_max_layers_minus1,
+                max_sub_layers_minus1,
+                vps_num_layer_sets_minus1,
+                &layer_id_included,
+            )?);
+        }
         Ok(Self {
             vps_video_parameter_set_id,
+            max_layers: vps_max_layers_minus1 + 1,
             vps_max_sub_layers_minus1: max_sub_layers_minus1 as u8,
             profile_tier_level,
+            max_dec_pic_buffering,
+            max_num_reorder_pics,
+            max_latency_increase_plus1,
+            timing_info,
+            hrd,
+            extension,
         })
     }
 }
@@ -347,13 +906,71 @@ fn skip_sub_layer_hrd(r: &mut BitReader<'_>, cpb_cnt: u32, sub_pic: bool) -> Res
     Ok(())
 }
 
-/// Skips `hrd_parameters(commonInfPresentFlag, maxNumSubLayersMinus1)` (§E.2.2).
-fn skip_hrd_parameters(
+/// Timing information from VUI (§E.2.1) or VPS (§7.3.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TimingInfo {
+    /// `num_units_in_tick` / `vps_num_units_in_tick`.
+    pub num_units_in_tick: u32,
+    /// `time_scale` / `vps_time_scale`.
+    pub time_scale: u32,
+    /// `num_ticks_poc_diff_one_minus1`, when `poc_proportional_to_timing_flag` is set.
+    pub num_ticks_poc_diff_one_minus1: Option<u32>,
+}
+
+impl TimingInfo {
+    /// Nominal frame rate as `(numerator, denominator)` (`time_scale / num_units_in_tick`),
+    /// or `None` when either field is zero.
+    pub fn frame_rate(&self) -> Option<(u32, u32)> {
+        (self.time_scale > 0 && self.num_units_in_tick > 0)
+            .then_some((self.time_scale, self.num_units_in_tick))
+    }
+}
+
+/// Per-sub-layer HRD flags (§E.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubLayerHrd {
+    /// `fixed_pic_rate_general_flag`.
+    pub fixed_pic_rate_general_flag: bool,
+    /// `fixed_pic_rate_within_cvs_flag`.
+    pub fixed_pic_rate_within_cvs_flag: bool,
+    /// `elemental_duration_in_tc_minus1`, when `fixed_pic_rate_within_cvs_flag` is set.
+    pub elemental_duration_in_tc_minus1: Option<u32>,
+    /// `low_delay_hrd_flag`.
+    pub low_delay_hrd_flag: bool,
+    /// `cpb_cnt_minus1`.
+    pub cpb_cnt_minus1: u8,
+}
+
+/// Hypothetical reference decoder parameters (`hrd_parameters()`, §E.2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HrdParameters {
+    /// `nal_hrd_parameters_present_flag`.
+    pub nal_hrd_parameters_present_flag: bool,
+    /// `vcl_hrd_parameters_present_flag`.
+    pub vcl_hrd_parameters_present_flag: bool,
+    /// `sub_pic_hrd_params_present_flag`.
+    pub sub_pic_hrd_params_present_flag: bool,
+    /// `initial_cpb_removal_delay_length_minus1` (default 23 per §E.3.2).
+    pub initial_cpb_removal_delay_length_minus1: u8,
+    /// `au_cpb_removal_delay_length_minus1` (default 23 per §E.3.2).
+    pub au_cpb_removal_delay_length_minus1: u8,
+    /// `dpb_output_delay_length_minus1` (default 23 per §E.3.2).
+    pub dpb_output_delay_length_minus1: u8,
+    /// Flags for each temporal sub-layer `0..=max_sub_layers_minus1`.
+    pub sub_layers: Vec<SubLayerHrd>,
+}
+
+/// Parses `hrd_parameters(commonInfPresentFlag, maxNumSubLayersMinus1)` (§E.2.2).
+fn parse_hrd_parameters(
     r: &mut BitReader<'_>,
     common: bool,
     max_sub_layers_minus1: u32,
-) -> Result<(), Error> {
+) -> Result<HrdParameters, Error> {
     let (mut nal, mut vcl, mut sub_pic) = (false, false, false);
+    let (mut init_len, mut au_len, mut dpb_len) = (23u8, 23u8, 23u8);
     if common {
         nal = r.flag()?;
         vcl = r.flag()?;
@@ -366,34 +983,55 @@ fn skip_hrd_parameters(
             if sub_pic {
                 r.skip(4)?; // cpb_size_du_scale
             }
-            r.skip(5 + 5 + 5)?;
+            init_len = r.bits(5)? as u8;
+            au_len = r.bits(5)? as u8;
+            dpb_len = r.bits(5)? as u8;
         }
     }
+    let mut sub_layers = Vec::with_capacity(max_sub_layers_minus1 as usize + 1);
     for _ in 0..=max_sub_layers_minus1 {
         let fixed_pic_rate_general_flag = r.flag()?;
         let fixed_pic_rate_within_cvs_flag = fixed_pic_rate_general_flag || r.flag()?;
+        let mut elemental_duration_in_tc_minus1 = None;
         let mut low_delay_hrd_flag = false;
         if fixed_pic_rate_within_cvs_flag {
-            r.ue()?; // elemental_duration_in_tc_minus1
+            elemental_duration_in_tc_minus1 = Some(r.ue()?);
         } else {
             low_delay_hrd_flag = r.flag()?;
         }
-        let mut cpb_cnt = 1;
+        let mut cpb_cnt_minus1 = 0u32;
         if !low_delay_hrd_flag {
-            cpb_cnt = r.ue_max(31, "cpb_cnt_minus1")? + 1;
+            cpb_cnt_minus1 = r.ue_max(31, "cpb_cnt_minus1")?;
         }
+        let cpb_cnt = cpb_cnt_minus1 + 1;
         if nal {
             skip_sub_layer_hrd(r, cpb_cnt, sub_pic)?;
         }
         if vcl {
             skip_sub_layer_hrd(r, cpb_cnt, sub_pic)?;
         }
+        sub_layers.push(SubLayerHrd {
+            fixed_pic_rate_general_flag,
+            fixed_pic_rate_within_cvs_flag,
+            elemental_duration_in_tc_minus1,
+            low_delay_hrd_flag,
+            cpb_cnt_minus1: cpb_cnt_minus1 as u8,
+        });
     }
-    Ok(())
+    Ok(HrdParameters {
+        nal_hrd_parameters_present_flag: nal,
+        vcl_hrd_parameters_present_flag: vcl,
+        sub_pic_hrd_params_present_flag: sub_pic,
+        initial_cpb_removal_delay_length_minus1: init_len,
+        au_cpb_removal_delay_length_minus1: au_len,
+        dpb_output_delay_length_minus1: dpb_len,
+        sub_layers,
+    })
 }
 
-/// Video usability information (§E.2.1). Only colour-related fields are kept.
+/// Video usability information (§E.2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct Vui {
     /// `video_full_range_flag`.
     pub video_full_range_flag: bool,
@@ -403,6 +1041,16 @@ pub struct Vui {
     pub transfer_characteristics: u8,
     /// `matrix_coeffs` (2 = unspecified).
     pub matrix_coeffs: u8,
+    /// `neutral_chroma_indication_flag`.
+    pub neutral_chroma_indication_flag: bool,
+    /// `field_seq_flag`.
+    pub field_seq_flag: bool,
+    /// `frame_field_info_present_flag`.
+    pub frame_field_info_present_flag: bool,
+    /// Timing information, if `vui_timing_info_present_flag` is set.
+    pub timing_info: Option<TimingInfo>,
+    /// HRD parameters, if `vui_hrd_parameters_present_flag` is set.
+    pub hrd: Option<HrdParameters>,
 }
 
 fn parse_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> Result<Vui, Error> {
@@ -435,7 +1083,9 @@ fn parse_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> Result<Vui, E
         r.ue()?; // chroma_sample_loc_type_top_field
         r.ue()?; // chroma_sample_loc_type_bottom_field
     }
-    r.skip(3)?; // neutral_chroma_indication_flag, field_seq_flag, frame_field_info_present_flag
+    vui.neutral_chroma_indication_flag = r.flag()?;
+    vui.field_seq_flag = r.flag()?;
+    vui.frame_field_info_present_flag = r.flag()?;
     if r.flag()? {
         // default_display_window_flag
         for _ in 0..4 {
@@ -444,12 +1094,16 @@ fn parse_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> Result<Vui, E
     }
     if r.flag()? {
         // vui_timing_info_present_flag
-        r.skip(64)?; // num_units_in_tick, time_scale
+        let num_units_in_tick = r.bits(32)?;
+        let time_scale = r.bits(32)?;
+        let num_ticks_poc_diff_one_minus1 = if r.flag()? { Some(r.ue()?) } else { None };
+        vui.timing_info = Some(TimingInfo {
+            num_units_in_tick,
+            time_scale,
+            num_ticks_poc_diff_one_minus1,
+        });
         if r.flag()? {
-            r.ue()?; // num_ticks_poc_diff_one_minus1
-        }
-        if r.flag()? {
-            skip_hrd_parameters(r, true, max_sub_layers_minus1)?;
+            vui.hrd = Some(parse_hrd_parameters(r, true, max_sub_layers_minus1)?);
         }
     }
     if r.flag()? {
@@ -575,54 +1229,140 @@ pub struct Sps {
     pub vui: Option<Vui>,
     /// Range extension flags (all false when absent).
     pub range_extension: SpsRangeExtension,
+    /// `inter_view_mv_vert_constraint_flag` from `sps_multilayer_extension()` (§F.7.3.2.2.2).
+    pub inter_view_mv_vert_constraint_flag: bool,
 }
 
 impl Sps {
-    /// Parses an SPS RBSP.
+    /// Parses an SPS RBSP for a base-layer (`layer_id == 0`) or self-contained SPS.
     pub fn parse(rbsp: &[u8]) -> Result<Self, Error> {
+        let empty: [Option<Vps>; 16] = Default::default();
+        Self::parse_with_vps(rbsp, 0, &empty)
+    }
+
+    /// Parses an SPS RBSP, resolving multi-layer inheritance (`MultiLayerExtSpsFlag`,
+    /// §F.7.3.2.2.1) from `vps_list` when `layer_id != 0` and
+    /// `sps_ext_or_max_sub_layers_minus1 == 7`.
+    pub fn parse_with_vps(
+        rbsp: &[u8],
+        layer_id: u8,
+        vps_list: &[Option<Vps>; 16],
+    ) -> Result<Self, Error> {
         let mut r = BitReader::new(rbsp);
         let sps_video_parameter_set_id = r.bits(4)? as u8;
-        let max_sub_layers_minus1 = r.bits(3)?;
-        if max_sub_layers_minus1 > 6 {
-            return Err(Error::Invalid("sps_max_sub_layers_minus1 > 6"));
-        }
-        r.flag()?; // sps_temporal_id_nesting_flag
-        let profile_tier_level = profile_tier_level(&mut r, max_sub_layers_minus1)?;
-        let sps_seq_parameter_set_id = r.ue_max(15, "sps_seq_parameter_set_id")? as u8;
-        let chroma_format_idc = r.ue_max(3, "chroma_format_idc")? as u8;
-        let separate_colour_plane_flag = chroma_format_idc == 3 && r.flag()?;
-        let pic_width_in_luma_samples = r.ue()?;
-        let pic_height_in_luma_samples = r.ue()?;
-        if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
-            return Err(Error::Invalid("picture size is 0"));
-        }
-        // Keeps PicSizeInCtbsY and tile counts within u32 before any size limit is checked.
-        if pic_width_in_luma_samples > 65536 || pic_height_in_luma_samples > 65536 {
-            return Err(Error::Invalid("picture size above 65536"));
-        }
-        let mut conf_win_offsets = [0; 4];
-        if r.flag()? {
-            for o in &mut conf_win_offsets {
-                *o = r.ue()?;
+        let ext_or_max_sub_layers_minus1 = r.bits(3)?;
+        let multi_layer_ext = layer_id != 0 && ext_or_max_sub_layers_minus1 == 7;
+        let vps_ref = if multi_layer_ext {
+            Some(
+                vps_list[usize::from(sps_video_parameter_set_id)]
+                    .as_ref()
+                    .ok_or(Error::Invalid("multilayer SPS refers to a missing VPS"))?,
+            )
+        } else {
+            None
+        };
+        let (max_sub_layers_minus1, profile_tier_level) = if let Some(vps) = vps_ref {
+            let max_sl = u32::from(vps.vps_max_sub_layers_minus1);
+            (max_sl, vps.profile_tier_level.clone())
+        } else {
+            if ext_or_max_sub_layers_minus1 > 6 {
+                return Err(Error::Invalid("sps_max_sub_layers_minus1 > 6"));
             }
-        }
-        let bit_depth_luma = r.ue_max(8, "bit_depth_luma_minus8")? as u8 + 8;
-        let bit_depth_chroma = r.ue_max(8, "bit_depth_chroma_minus8")? as u8 + 8;
+            r.flag()?; // sps_temporal_id_nesting_flag
+            let ptl = profile_tier_level(&mut r, true, ext_or_max_sub_layers_minus1)?;
+            (ext_or_max_sub_layers_minus1, ptl)
+        };
+        let sps_seq_parameter_set_id = r.ue_max(15, "sps_seq_parameter_set_id")? as u8;
+        let (
+            chroma_format_idc,
+            separate_colour_plane_flag,
+            pic_width_in_luma_samples,
+            pic_height_in_luma_samples,
+            conf_win_offsets,
+            bit_depth_luma,
+            bit_depth_chroma,
+        ) = if let Some(vps) = vps_ref {
+            let ext = vps
+                .extension
+                .as_ref()
+                .ok_or(Error::Invalid("multilayer SPS requires vps_extension"))?;
+            let rf = if r.flag()? {
+                // update_rep_format_flag
+                let idx = r.bits(8)? as usize;
+                ext.rep_formats
+                    .get(idx)
+                    .ok_or(Error::Invalid("sps_rep_format_idx out of range"))?
+            } else {
+                ext.rep_format_for_layer(layer_id)
+                    .or_else(|| ext.rep_formats.first())
+                    .ok_or(Error::Invalid("VPS has no rep_format for layer"))?
+            };
+            if rf.pic_width_in_luma_samples > 65536 || rf.pic_height_in_luma_samples > 65536 {
+                return Err(Error::Invalid("picture size above 65536"));
+            }
+            (
+                rf.chroma_format_idc,
+                rf.separate_colour_plane_flag,
+                rf.pic_width_in_luma_samples,
+                rf.pic_height_in_luma_samples,
+                rf.conf_win_offsets,
+                rf.bit_depth_luma,
+                rf.bit_depth_chroma,
+            )
+        } else {
+            let chroma_format_idc = r.ue_max(3, "chroma_format_idc")? as u8;
+            let separate_colour_plane_flag = chroma_format_idc == 3 && r.flag()?;
+            let pic_width_in_luma_samples = r.ue()?;
+            let pic_height_in_luma_samples = r.ue()?;
+            if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
+                return Err(Error::Invalid("picture size is 0"));
+            }
+            // Keeps PicSizeInCtbsY and tile counts within u32 before any size limit is checked.
+            if pic_width_in_luma_samples > 65536 || pic_height_in_luma_samples > 65536 {
+                return Err(Error::Invalid("picture size above 65536"));
+            }
+            let mut conf_win_offsets = [0; 4];
+            if r.flag()? {
+                for o in &mut conf_win_offsets {
+                    *o = r.ue()?;
+                }
+            }
+            let bit_depth_luma = r.ue_max(8, "bit_depth_luma_minus8")? as u8 + 8;
+            let bit_depth_chroma = r.ue_max(8, "bit_depth_chroma_minus8")? as u8 + 8;
+            (
+                chroma_format_idc,
+                separate_colour_plane_flag,
+                pic_width_in_luma_samples,
+                pic_height_in_luma_samples,
+                conf_win_offsets,
+                bit_depth_luma,
+                bit_depth_chroma,
+            )
+        };
         let log2_max_pic_order_cnt_lsb =
             r.ue_max(12, "log2_max_pic_order_cnt_lsb_minus4")? as u8 + 4;
-        let sub_layer_ordering_info_present_flag = r.flag()?;
-        let first = if sub_layer_ordering_info_present_flag {
-            0
-        } else {
-            max_sub_layers_minus1
-        };
-        let (mut max_num_reorder_pics, mut max_dec_pic_buffering) = (0, 1);
-        let mut max_latency_increase_plus1 = 0;
-        for _ in first..=max_sub_layers_minus1 {
-            max_dec_pic_buffering = r.ue_max(15, "sps_max_dec_pic_buffering_minus1")? + 1;
-            max_num_reorder_pics = r.ue_max(16, "sps_max_num_reorder_pics")?;
-            max_latency_increase_plus1 = r.ue()?;
-        }
+        let (max_num_reorder_pics, max_dec_pic_buffering, max_latency_increase_plus1) =
+            if let Some(vps) = vps_ref {
+                (
+                    vps.max_num_reorder_pics,
+                    vps.max_dec_pic_buffering,
+                    vps.max_latency_increase_plus1,
+                )
+            } else {
+                let sub_layer_ordering_info_present_flag = r.flag()?;
+                let first = if sub_layer_ordering_info_present_flag {
+                    0
+                } else {
+                    max_sub_layers_minus1
+                };
+                let (mut reorder, mut buffering, mut latency) = (0, 1, 0);
+                for _ in first..=max_sub_layers_minus1 {
+                    buffering = r.ue_max(15, "sps_max_dec_pic_buffering_minus1")? + 1;
+                    reorder = r.ue_max(16, "sps_max_num_reorder_pics")?;
+                    latency = r.ue()?;
+                }
+                (reorder, buffering, latency)
+            };
         let log2_min_cb = r.ue_max(3, "log2_min_luma_coding_block_size_minus3")? + 3;
         let log2_ctb = log2_min_cb + r.ue_max(3, "log2_diff_max_min_luma_coding_block_size")?;
         let log2_min_tb = r.ue_max(3, "log2_min_luma_transform_block_size_minus2")? + 2;
@@ -706,10 +1446,12 @@ impl Sps {
         };
 
         let mut range_extension = SpsRangeExtension::default();
+        let mut inter_view_mv_vert_constraint_flag = false;
         if r.flag()? {
             // sps_extension_present_flag
             let sps_range_extension_flag = r.flag()?;
-            r.skip(3 + 4)?; // multilayer, 3d, scc, extension_4bits: ignored
+            let sps_multilayer_extension_flag = r.flag()?;
+            r.skip(2 + 4)?; // 3d, scc, extension_4bits: ignored
             if sps_range_extension_flag {
                 range_extension = SpsRangeExtension {
                     transform_skip_rotation_enabled_flag: r.flag()?,
@@ -722,6 +1464,9 @@ impl Sps {
                     persistent_rice_adaptation_enabled_flag: r.flag()?,
                     cabac_bypass_alignment_enabled_flag: r.flag()?,
                 };
+            }
+            if sps_multilayer_extension_flag {
+                inter_view_mv_vert_constraint_flag = r.flag()?;
             }
         }
 
@@ -760,6 +1505,7 @@ impl Sps {
             strong_intra_smoothing_enabled_flag,
             vui,
             range_extension,
+            inter_view_mv_vert_constraint_flag,
         };
         let (w, h) = sps.output_size();
         if w == 0 || h == 0 {
@@ -909,6 +1655,8 @@ pub struct Pps {
     pub slice_segment_header_extension_present_flag: bool,
     /// Range extension (defaults when absent).
     pub range_extension: PpsRangeExtension,
+    /// `poc_reset_info_present_flag` from `pps_multilayer_extension()` (§F.7.3.2.3.2).
+    pub poc_reset_info_present_flag: bool,
 }
 
 impl Pps {
@@ -1021,10 +1769,12 @@ impl Pps {
             log2_max_transform_skip_block_size: 2,
             ..Default::default()
         };
+        let mut poc_reset_info_present_flag = false;
         if r.flag()? {
             // pps_extension_present_flag
             let pps_range_extension_flag = r.flag()?;
-            r.skip(3 + 4)?; // multilayer, 3d, scc, extension_4bits: ignored
+            let pps_multilayer_extension_flag = r.flag()?;
+            r.skip(2 + 4)?; // 3d, scc, extension_4bits: ignored
             if pps_range_extension_flag {
                 if transform_skip_enabled_flag {
                     range_extension.log2_max_transform_skip_block_size =
@@ -1049,6 +1799,9 @@ impl Pps {
                     r.ue_max(max_luma, "log2_sao_offset_scale_luma")? as u8;
                 range_extension.log2_sao_offset_scale_chroma =
                     r.ue_max(max_chroma, "log2_sao_offset_scale_chroma")? as u8;
+            }
+            if pps_multilayer_extension_flag {
+                poc_reset_info_present_flag = r.flag()?;
             }
         }
 
@@ -1084,6 +1837,7 @@ impl Pps {
             log2_parallel_merge_level,
             slice_segment_header_extension_present_flag,
             range_extension,
+            poc_reset_info_present_flag,
         })
     }
 }
@@ -1101,6 +1855,9 @@ pub struct ParameterSets {
     /// or changes: a PPS may be sent before its SPS, and is interpreted with the SPS active
     /// when it is used.
     pps_rbsp: Vec<Option<(u8, Vec<u8>)>>,
+    /// RBSP of each multilayer SPS with `(vps_id, layer_id)`, kept to re-parse it when its VPS
+    /// arrives or changes.
+    sps_rbsp: [Option<(u8, u8, Vec<u8>)>; 16],
 }
 
 impl ParameterSets {
@@ -1111,12 +1868,47 @@ impl ParameterSets {
         match nal.header.unit_type {
             NalUnitType::Vps => {
                 let vps = Vps::parse(&nal.rbsp)?;
-                let id = usize::from(vps.vps_video_parameter_set_id);
-                self.vps[id] = Some(vps);
+                let vps_id = vps.vps_video_parameter_set_id;
+                self.vps[usize::from(vps_id)] = Some(vps);
+                // Re-parse any multilayer SPS referring to this VPS.
+                for sps_id in 0..16 {
+                    let reparsed = if let Some((v_id, layer_id, rbsp)) = &self.sps_rbsp[sps_id]
+                        && *v_id == vps_id
+                        && *layer_id != 0
+                    {
+                        Sps::parse_with_vps(rbsp, *layer_id, &self.vps).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(sps) = reparsed {
+                        self.sps[sps_id] = Some(sps);
+                        for (pps_id, raw) in self.pps_rbsp.iter().enumerate() {
+                            if let Some((s_id, rbsp)) = raw
+                                && *s_id == sps_id as u8
+                            {
+                                self.pps[pps_id] = Pps::parse(rbsp, &self.sps).ok();
+                            }
+                        }
+                    }
+                }
             }
             NalUnitType::Sps => {
-                let sps = Sps::parse(&nal.rbsp)?;
+                let mut r = crate::bitreader::BitReader::new(&nal.rbsp);
+                let vps_id = r.bits(4)? as u8;
+                let ext_or_max_sl = r.bits(3)?;
+                let needs_vps = nal.header.layer_id != 0 && ext_or_max_sl == 7;
+                if needs_vps && self.vps[usize::from(vps_id)].is_none() {
+                    // Store RBSP to parse once the VPS arrives; record ID if available.
+                    if let Ok(id) = r.ue_max(15, "sps_seq_parameter_set_id") {
+                        self.sps_rbsp[id as usize] =
+                            Some((vps_id, nal.header.layer_id, nal.rbsp.to_vec()));
+                    }
+                    return Ok(true);
+                }
+                let sps = Sps::parse_with_vps(&nal.rbsp, nal.header.layer_id, &self.vps)?;
                 let id = sps.sps_seq_parameter_set_id;
+                self.sps_rbsp[usize::from(id)] =
+                    Some((vps_id, nal.header.layer_id, nal.rbsp.to_vec()));
                 self.sps[usize::from(id)] = Some(sps);
                 // The PPSs that refer to this SPS are read again against it.
                 for (pps_id, raw) in self.pps_rbsp.iter().enumerate() {
@@ -1146,6 +1938,11 @@ impl ParameterSets {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Returns the VPS referenced by `sps`, if present.
+    pub fn vps_of(&self, sps: &Sps) -> Option<&Vps> {
+        self.vps[usize::from(sps.sps_video_parameter_set_id)].as_ref()
     }
 
     /// Returns a PPS and the SPS it refers to.
@@ -1300,5 +2097,174 @@ pub(crate) mod tests {
         w.ue(0).ue(0).ue(4).bit(true).ue(0).ue(0).ue(0);
         w.ue(0).ue(0).ue(0).ue(1); // CTB 8x8: forbidden
         assert!(Sps::parse(&w.finish()).is_err());
+    }
+
+    #[test]
+    fn parses_vui_timing_hrd_and_field_flags() {
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(0, 3).bit(true);
+        ptl(&mut w);
+        w.ue(0).ue(1).ue(64).ue(48).bit(false);
+        w.ue(0).ue(0).ue(4);
+        w.bit(true).ue(0).ue(0).ue(0);
+        w.ue(0).ue(2).ue(0).ue(3).ue(1).ue(1);
+        w.bit(false).bit(false).bit(false).bit(false);
+        w.ue(0).bit(false).bit(false).bit(false);
+        // vui_parameters_present_flag = 1
+        w.bit(true);
+        w.bit(false).bit(false).bit(false).bit(false); // ar, overscan, video_sig, chroma_loc
+        w.bit(true).bit(true).bit(true); // neutral_chroma, field_seq, frame_field_info
+        w.bit(false); // default_display_window
+        // timing info: 1001 / 60000
+        w.bit(true).bits(1001, 32).bits(60000, 32);
+        w.bit(true).ue(0); // poc_proportional_to_timing, num_ticks_poc_diff_one_minus1
+        // hrd_parameters(common=1, max_sub_layers=0)
+        w.bit(true);
+        w.bit(true).bit(false).bit(false); // nal_hrd=1, vcl_hrd=0, sub_pic=0
+        w.bits(2, 4).bits(3, 4); // bit_rate_scale, cpb_size_scale
+        w.bits(15, 5).bits(7, 5).bits(5, 5); // init, au, dpb delay lengths
+        w.bit(true).ue(0).ue(0); // fixed_pic_rate_general, elemental_duration, cpb_cnt_minus1
+        w.ue(100).ue(200).bit(true); // sub_layer_hrd (1 entry, cbr=1)
+        w.bit(false); // bitstream_restriction_flag
+        w.bit(false); // sps_extension_present_flag
+
+        let sps = Sps::parse(&w.finish()).unwrap();
+        let vui = sps.vui.unwrap();
+        assert!(vui.neutral_chroma_indication_flag);
+        assert!(vui.field_seq_flag);
+        assert!(vui.frame_field_info_present_flag);
+        let timing = vui.timing_info.unwrap();
+        assert_eq!(timing.frame_rate(), Some((60000, 1001)));
+        assert_eq!(timing.num_ticks_poc_diff_one_minus1, Some(0));
+        let hrd = vui.hrd.unwrap();
+        assert!(hrd.nal_hrd_parameters_present_flag);
+        assert!(!hrd.vcl_hrd_parameters_present_flag);
+        assert_eq!(hrd.initial_cpb_removal_delay_length_minus1, 15);
+        assert_eq!(hrd.au_cpb_removal_delay_length_minus1, 7);
+        assert_eq!(hrd.dpb_output_delay_length_minus1, 5);
+        assert_eq!(hrd.sub_layers.len(), 1);
+        assert!(hrd.sub_layers[0].fixed_pic_rate_general_flag);
+    }
+
+    pub(crate) fn mv_hevc_vps(width: u32, height: u32, default_ref_active: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.bits(0, 4); // vps_id = 0
+        w.bit(true).bit(true); // base_layer_internal, base_layer_available
+        w.bits(1, 6); // vps_max_layers_minus1 = 1 (2 layers)
+        w.bits(0, 3); // vps_max_sub_layers_minus1 = 0
+        w.bit(true); // vps_temporal_id_nesting_flag
+        w.bits(0xFFFF, 16);
+        ptl(&mut w);
+        w.bit(true).ue(1).ue(0).ue(0); // ordering info: dpb=2, reorder=0, latency=0
+        w.bits(1, 6); // vps_max_layer_id = 1
+        w.ue(1); // vps_num_layer_sets_minus1 = 1 (2 layer sets: {0}, {0,1})
+        w.bit(true).bit(true); // layer_id_included_flag[1][0..=1]
+        // vps_timing_info_present_flag = 1
+        w.bit(true).bits(1, 32).bits(30, 32).bit(false).ue(0);
+        // vps_extension_flag = 1 + align with 1-bits (§7.3.2.1)
+        w.bit(true);
+        while !w.is_aligned() {
+            w.bit(true);
+        }
+        // vps_extension()
+        w.bits(93, 8); // profile_tier_level(0, 0): general_level_idc = 93
+        w.bit(false); // splitting_flag = 0
+        for sm in 0..16 {
+            w.bit(sm == 1); // scalability_mask_flag: view order index only
+        }
+        w.bits(0, 3); // dimension_id_len_minus1[0] = 0 -> 1 bit
+        w.bit(false); // vps_nuh_layer_id_present_flag = 0 (layer_id_in_nuh[1] = 1)
+        w.bits(1, 1); // dimension_id[1][0] = 1 (view order idx 1)
+        w.bits(2, 4); // view_id_len = 2
+        w.bits(0, 2).bits(1, 2); // view_id_val = [0, 1]
+        w.bit(true); // direct_dependency_flag[1][0] = 1
+        w.bit(false).bit(false).bit(default_ref_active);
+        w.ue(1); // vps_num_profile_tier_level_minus1 = 1
+        // num_add_olss = 0, default_output_layer_idc = 0 (all layers output)
+        w.ue(0).bits(0, 2);
+        // OLS 1 uses layer_set 1 (layers 0 and 1), both necessary -> 1 bit ptl idx each
+        w.bits(0, 1).bits(1, 1);
+        // vps_num_rep_formats_minus1 = 0
+        w.ue(0);
+        w.bits(width, 16).bits(height, 16);
+        w.bit(true).bits(1, 2).bits(0, 4).bits(0, 4); // 4:2:0, 8-bit
+        w.bit(false); // conformance_window_vps_flag
+        w.bit(false); // max_one_active_ref_layer_flag
+        w.bit(true); // vps_poc_lsb_aligned_flag
+        // dpb_size() (§F.7.3.2.1.3) for OLS 1 (max_sub_layers_minus1=0, 2 necessary layers)
+        w.bit(false); // sub_layer_flag_info_present_flag[1]
+        w.ue(1).ue(1); // max_vps_dec_pic_buffering_minus1[1][0..=1][0]
+        w.ue(0).ue(0); // max_vps_num_reorder_pics, max_vps_latency_increase_plus1
+        w.ue(0); // direct_dep_type_len_minus2 = 0 (2 bits)
+        w.bit(true).bits(2, 2); // direct_dependency_all_layers_flag=1, type=2
+        w.ue(0); // vps_non_vui_extension_length = 0
+        w.bit(false); // vps_vui_present_flag = 0
+        w.bit(false); // vps_extension2_flag = 0
+        w.finish()
+    }
+
+    #[test]
+    fn parses_mv_hevc_vps_and_multilayer_sps() {
+        let vps_rbsp = mv_hevc_vps(64, 48, false);
+        let vps = Vps::parse(&vps_rbsp).unwrap();
+        assert_eq!(vps.max_layers, 2);
+        assert_eq!(vps.timing_info.unwrap().frame_rate(), Some((30, 1)));
+        let ext = vps.extension.as_ref().unwrap();
+        assert_eq!(ext.layer_ids, vec![0, 1]);
+        assert_eq!(ext.direct_ref_layer_ids(1), &[0]);
+        assert_eq!(ext.view_order_of(1), 1);
+        assert_eq!(ext.view_id_of(0), 0);
+        assert_eq!(ext.view_id_of(1), 1);
+        assert!(ext.vps_poc_lsb_aligned_flag);
+
+        // Multilayer SPS (layer_id=1, sps_ext_or_max_sub_layers_minus1=7).
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(7, 3); // vps_id=0, MultiLayerExtSpsFlag=1
+        w.ue(1); // sps_seq_parameter_set_id = 1
+        w.bit(false); // update_rep_format_flag = 0
+        w.ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
+        w.ue(0).ue(2).ue(0).ue(3).ue(1).ue(1); // CB 8..32, TB 4..32
+        w.bit(false).bit(false).bit(true).bit(false); // scaling, amp, sao, pcm
+        w.ue(0).bit(false).bit(false).bit(false); // 0 st_rps, lt, tmvp, strong smoothing
+        w.bit(false); // vui = 0
+        w.bit(true).bit(false).bit(true).bits(0, 6); // sps_ext, range=0, multilayer=1
+        w.bit(true); // inter_view_mv_vert_constraint_flag = 1
+        let mut vps_list: [Option<Vps>; 16] = Default::default();
+        vps_list[0] = Some(vps);
+        let sps = Sps::parse_with_vps(&w.finish(), 1, &vps_list).unwrap();
+        assert_eq!(sps.sps_seq_parameter_set_id, 1);
+        assert_eq!(
+            (
+                sps.pic_width_in_luma_samples,
+                sps.pic_height_in_luma_samples
+            ),
+            (64, 48)
+        );
+        assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (8, 8));
+        assert_eq!(sps.max_dec_pic_buffering, 2);
+        assert!(sps.inter_view_mv_vert_constraint_flag);
+    }
+
+    #[test]
+    fn parses_pps_poc_reset_info_present_flag() {
+        let mut sps_list: [Option<Sps>; 16] = Default::default();
+        sps_list[0] = Some(Sps::parse(&small_sps()).unwrap());
+        let mut w = BitWriter::default();
+        w.ue(0)
+            .ue(0)
+            .bit(false)
+            .bit(false)
+            .bits(0, 3)
+            .bit(false)
+            .bit(false);
+        w.ue(0).ue(0).se(0).bit(false).bit(false).bit(false);
+        w.se(0).se(0).bit(false).bit(false).bit(false).bit(false);
+        w.bit(false).bit(false).bit(false).bit(false);
+        w.bit(false).bit(false).ue(0).bit(true); // slice_header_ext=1
+        w.bit(true).bit(false).bit(true).bits(0, 6); // pps_ext, range=0, multilayer=1
+        w.bit(true); // poc_reset_info_present_flag = 1
+        let pps = Pps::parse(&w.finish(), &sps_list).unwrap();
+        assert!(pps.slice_segment_header_extension_present_flag);
+        assert!(pps.poc_reset_info_present_flag);
     }
 }
