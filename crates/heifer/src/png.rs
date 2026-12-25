@@ -19,7 +19,7 @@ use crate::{
 impl From<heifer_png::Error> for Error {
     fn from(e: heifer_png::Error) -> Self {
         match e {
-            heifer_png::Error::Limits => Self::Invalid("image exceeds size limit"),
+            heifer_png::Error::Limits => Self::LimitExceeded("image exceeds size limit"),
             e => Self::Png(e),
         }
     }
@@ -33,7 +33,7 @@ pub(crate) fn read<R: Read + Seek>(reader: &mut R) -> std::io::Result<Option<Vec
 fn limits<S: Sample>(options: &Options) -> Result<heifer_png::Options, Error> {
     let mut limits = heifer_png::Options::new();
     limits.max_pixels = match options.max_pixels_for::<S>() {
-        0 => return Err(Error::Invalid("image exceeds size limit")),
+        0 => return Err(Error::LimitExceeded("image exceeds size limit")),
         max => max,
     };
     limits.max_alloc = match options.max_memory_bytes {
