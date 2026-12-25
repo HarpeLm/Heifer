@@ -2017,13 +2017,15 @@ impl Parser<'_, '_> {
         } else {
             self.sps.bit_depth_chroma
         };
-        let log2_tr = if self.sps.range_extension.extended_precision_processing_flag {
+        let extended_precision = self.sps.range_extension.extended_precision_processing_flag;
+        let log2_tr = if extended_precision {
             15u32.max(u32::from(bd) + 6)
         } else {
             15
         };
         let coeff_min = -(1i32 << log2_tr);
         let coeff_max = (1i32 << log2_tr) - 1;
+        let max_short_remaining = ArithmeticDecoder::max_short_remaining(log2_tr);
 
         for i in (0..=last_sub_block).rev() {
             let (xs, ys) = sb_scan[i];
@@ -2286,12 +2288,13 @@ impl Parser<'_, '_> {
             while escapes != 0 {
                 let k = escapes.trailing_zeros();
                 escapes &= escapes - 1;
-                let rem = match engine.decode_short_remaining(rice) {
+                let rem = match engine.decode_short_remaining(rice, max_short_remaining) {
                     Some(rem) => rem,
                     None => {
                         // By value: a reference would keep the engine in memory.
                         let rem;
-                        (engine, rem) = Self::coeff_abs_level_remaining(engine, rice);
+                        let limited = extended_precision.then_some(log2_tr);
+                        (engine, rem) = Self::coeff_abs_level_remaining(engine, rice, limited);
                         rem?
                     }
                 };
@@ -2310,7 +2313,8 @@ impl Parser<'_, '_> {
                 // Capped at 4 unless persistent Rice adaptation is enabled (§9.3.3.11).
                 let raised = rem + base > 3 * (1 << rice) && (rice < 4 || persistent_rice);
                 rice += u32::from(raised);
-                parity += rem;
+                // Only its lowest bit counts: the sum of forged levels may not fit.
+                parity ^= rem;
                 remaining[k as usize & 15] = rem as i32;
             }
             // The hidden sign is that of the last level: negative if the sum of all is odd.
@@ -2340,10 +2344,15 @@ impl Parser<'_, '_> {
     }
 
     /// `coeff_abs_level_remaining` (§9.3.3.11): Rice prefix/suffix, then Exp-Golomb escape.
+    ///
+    /// `limited` is `log2TransformRange` with `extended_precision_processing_flag`: the prefix
+    /// then has at most `32 - log2TransformRange` ones, the last without a zero after it, and the
+    /// longest one comes with a suffix of `log2TransformRange` bits (§9.3.3.12).
     #[cold]
     fn coeff_abs_level_remaining(
         mut engine: ArithmeticDecoder<'_>,
         rice: u32,
+        limited: Option<u32>,
     ) -> (ArithmeticDecoder<'_>, Result<u32, Error>) {
         let mut remaining = || {
             // Valid levels stay far below 2^28, and so does the Rice parameter that tracks them;
@@ -2351,14 +2360,17 @@ impl Parser<'_, '_> {
             if rice > 28 {
                 return Err(Error::Invalid("Rice parameter too large"));
             }
-            let prefix = engine.decode_bypass_unary_capped(32);
+            let prefix = engine.decode_bypass_unary_capped(limited.map_or(32, |range| 31 - range));
             if prefix > 32 {
                 return Err(Error::Invalid("coeff_abs_level_remaining prefix too long"));
             }
             if prefix <= 3 {
                 return Ok((prefix << rice) + engine.decode_bypass_bits(rice));
             }
-            let n = prefix - 3 + rice;
+            let n = match limited {
+                Some(range) if prefix == 32 - range => range,
+                _ => prefix - 3 + rice,
+            };
             if n > 32 {
                 return Err(Error::Invalid("coeff_abs_level_remaining suffix too long"));
             }
@@ -2448,6 +2460,7 @@ struct TreeCtx {
 mod tests {
     use super::{SIG_CTX_BY_SCAN, SIG_FLAT, SIG_MAP_4X4, SIG_PATTERN, chroma_qp_offset, next_mark};
     use crate::scan::{ScanType, sub_raster};
+    use crate::testutil::CabacWriter;
 
     /// With more slices than marks, blocks of an old slice never look like the current one's.
     #[test]
@@ -2580,5 +2593,279 @@ mod tests {
         let res_p =
             decode_slice_segment(&mut pic2, &hdr, 26, &[0u8; 4], Some(&refs), &mut NoopSink);
         assert!(!matches!(res_p, Err(Error::Unimplemented(_))), "{res_p:?}");
+    }
+
+    /// `coeff_abs_level_remaining` as §9.3.3.11 writes it: a prefix of at most four ones, then
+    /// Exp-Golomb, limited (§9.3.3.12) when `log2_range`, `log2TransformRange`, is given.
+    fn write_remaining(w: &mut CabacWriter, value: u32, rice: u32, log2_range: Option<u32>) {
+        let c_max = 4 << rice;
+        if value < c_max {
+            let prefix = value >> rice;
+            w.bypass((1 << (prefix + 1)) - 2, prefix + 1);
+            w.bypass(value, rice);
+            return;
+        }
+        w.bypass(0b1111, 4);
+        let (mut suffix, k) = (value - c_max, rice + 1);
+        let max_pre_ext_len = log2_range.map_or(32, |l| 28 - l);
+        let mut pre_ext_len = 0;
+        while pre_ext_len < max_pre_ext_len && suffix >> k > (2 << pre_ext_len) - 2 {
+            pre_ext_len += 1;
+            w.bypass(1, 1);
+        }
+        let escape_length = match log2_range {
+            Some(l) if pre_ext_len == max_pre_ext_len => l,
+            _ => {
+                w.bypass(0, 1);
+                pre_ext_len + k
+            }
+        };
+        suffix -= ((1 << pre_ext_len) - 1) << k;
+        assert!(suffix >> escape_length == 0);
+        w.bypass(suffix, escape_length);
+    }
+
+    /// Writes 4:4:4 (or, without `depths[1]`, 4:0:0) coding tree units of 16x16, whose transform
+    /// blocks each have two or three levels, and returns what the parser reads. `blocks` gives them
+    /// in coding order: at (1, 0) if there are three, (0, 1) and (0, 0).
+    fn levels_through_parser<const N: usize>(
+        depths: [Option<u32>; 2],
+        extended: bool,
+        persistent_rice: bool,
+        aligned: bool,
+        blocks: &[[i32; N]],
+    ) -> Result<Vec<[i32; N]>, crate::Error> {
+        use super::{Picture, Sink, TransformBlock, decode_slice_segment};
+        use crate::contexts::{Contexts, ctx};
+        use crate::nal::{NalHeader, NalUnit};
+        use crate::params::ParameterSets;
+        use crate::slice::SliceHeader;
+        use crate::testutil::BitWriter;
+
+        let luma_depth = depths[0].unwrap();
+        let components = if depths[1].is_some() { 3 } else { 1 };
+        let ctus = blocks.len() / components;
+        let mut sps = BitWriter::default();
+        sps.bits(0, 4).bits(0, 3).bit(true);
+        crate::params::tests::ptl(&mut sps);
+        sps.ue(0);
+        if components == 3 {
+            sps.ue(3).bit(false);
+        } else {
+            sps.ue(0);
+        }
+        sps.ue(16).ue(16 * ctus as u32).bit(false);
+        sps.ue(luma_depth - 8)
+            .ue(depths[1].unwrap_or(luma_depth) - 8)
+            .ue(0);
+        sps.bit(true).ue(0).ue(0).ue(0);
+        sps.ue(1).ue(0).ue(0).ue(2).ue(0).ue(0); // CB 16, TB 4..16
+        sps.bit(false).bit(false).bit(false).bit(false).ue(0);
+        sps.bit(false).bit(false).bit(false).bit(false);
+        sps.bit(true).bit(true).bits(0, 7); // range extension
+        sps.bits(0, 4).bit(extended).bits(0, 2);
+        sps.bit(persistent_rice).bit(aligned);
+        let mut pps = BitWriter::default();
+        pps.ue(0).ue(0).bit(false).bit(false).bits(0, 3);
+        pps.bit(false).bit(false).ue(0).ue(0).se(0);
+        pps.bit(false).bit(false).bit(false).se(0).se(0);
+        pps.bits(0, 8).bit(false).bit(false).ue(0).bits(0, 2);
+        let mut sets = ParameterSets::default();
+        for (unit_type, rbsp) in [(33u8, sps.finish()), (34, pps.finish())] {
+            let nal = [&[unit_type << 1, 1], &rbsp[..]].concat();
+            sets.add(&NalUnit::parse(&nal)?)?;
+        }
+        let mut header = BitWriter::default();
+        header.bit(true).bit(false).ue(0).ue(2).se(0);
+        let nal = NalHeader::parse(&[19 << 1, 1])?;
+        let header = SliceHeader::parse(&header.finish(), &nal, &sets, None)?;
+
+        let mut w = CabacWriter::new();
+        let mut models = Contexts::new(26);
+        let mut stat_coeff = [0u32; 2];
+        for (ctu, blocks) in blocks.chunks_exact(components).enumerate() {
+            w.bin(&mut models[ctx::PART_MODE], true); // 2Nx2N
+            w.bin(&mut models[ctx::PREV_INTRA_LUMA_PRED_FLAG], true);
+            w.bypass(0, 1); // mpm_idx: planar
+            if components == 3 {
+                w.bin(&mut models[ctx::INTRA_CHROMA_PRED_MODE], false);
+                w.bin(&mut models[ctx::CBF_CHROMA], true);
+                w.bin(&mut models[ctx::CBF_CHROMA], true);
+            }
+            w.bin(&mut models[ctx::CBF_LUMA + 1], true);
+            for (c, levels) in blocks.iter().enumerate() {
+                let luma = c == 0;
+                let chroma = |offset: usize| if luma { 0 } else { offset };
+                let last = if luma { 6 } else { 15 };
+                for (prefix, one) in [
+                    (ctx::LAST_SIG_COEFF_X_PREFIX, N == 3),
+                    (ctx::LAST_SIG_COEFF_Y_PREFIX, N == 2),
+                ] {
+                    w.bin(&mut models[prefix + last], one);
+                    if one {
+                        w.bin(&mut models[prefix + last], false);
+                    }
+                }
+                if N == 3 {
+                    w.bin(
+                        &mut models[ctx::SIG_COEFF_FLAG + if luma { 22 } else { 40 }],
+                        true,
+                    );
+                }
+                w.bin(&mut models[ctx::SIG_COEFF_FLAG + chroma(27)], true);
+                // All are above 1, and the first is above 2.
+                let greater1 = ctx::COEFF_ABS_LEVEL_GREATER1_FLAG + chroma(16);
+                for n in 0..N {
+                    w.bin(&mut models[greater1 + usize::from(n == 0)], true);
+                }
+                w.bin(
+                    &mut models[ctx::COEFF_ABS_LEVEL_GREATER2_FLAG + chroma(4)],
+                    true,
+                );
+                if aligned {
+                    w.align();
+                }
+                for level in levels {
+                    w.bypass(u32::from(*level < 0), 1);
+                }
+                let log2_range = extended.then(|| 15.max(depths[usize::from(!luma)].unwrap() + 6));
+                let stat = &mut stat_coeff[usize::from(luma)];
+                let mut rice = if persistent_rice { *stat / 4 } else { 0 };
+                let first = levels[0].unsigned_abs() - 3;
+                write_remaining(&mut w, first, rice, log2_range);
+                if first >= 3 << (*stat / 4) {
+                    *stat += 1;
+                } else if 2 * first < 1 << (*stat / 4) && *stat > 0 {
+                    *stat -= 1;
+                }
+                for pair in levels.windows(2) {
+                    let [last, level] = [pair[0], pair[1]].map(i32::unsigned_abs);
+                    if last > 3 << rice && (rice < 4 || persistent_rice) {
+                        rice += 1;
+                    }
+                    write_remaining(&mut w, level - 2, rice, log2_range);
+                }
+            }
+            if ctu + 1 < ctus {
+                w.go_on();
+            }
+        }
+
+        struct Levels<const N: usize>(Vec<[i32; N]>);
+        impl<const N: usize> Sink for Levels<N> {
+            fn transform_block(&mut self, tb: &TransformBlock<'_>) {
+                let at = |i: usize| tb.coeffs.map_or(0, |c| c[[0, 16, 1][i]]);
+                self.0.push(std::array::from_fn(|i| at(N - 1 - i)));
+            }
+        }
+        let (pps, sps) = sets.get(0)?;
+        let mut levels = Levels(Vec::new());
+        let data = w.stop(&[]);
+        let mut pic = Picture::new(sps, pps);
+        decode_slice_segment(&mut pic, &header, 26, &data, None, &mut levels)?;
+        Ok(levels.0)
+    }
+
+    /// With `extended_precision_processing_flag`, large levels have a limited prefix (§9.3.3.12),
+    /// which depends on the bit depth of the component.
+    #[test]
+    fn extended_precision_levels_are_read() {
+        // Without the flag, the prefix has no such limit.
+        let blocks = [[32767, -32768], [-32768, 32767], [3, 2], [-4, 30000]];
+        let got = levels_through_parser([Some(16), None], false, false, false, &blocks);
+        assert_eq!(got, Ok(blocks.to_vec()));
+        for depths in [
+            [Some(16), None],
+            [Some(16), Some(16)],
+            [Some(16), Some(8)],
+            [Some(8), Some(16)],
+            [Some(14), Some(13)],
+            [Some(12), Some(10)],
+        ] {
+            let components = if depths[1].is_some() { 3 } else { 1 };
+            // Around each power of two, up to the largest and smallest levels.
+            let mut blocks = Vec::new();
+            for i in 0..22 {
+                for d in [0, 1, 2, 3] {
+                    for c in 0..components {
+                        let depth = depths[c.min(1)].unwrap();
+                        let max = (1 << 15.max(depth + 6)) - 1;
+                        let level = |i: u32| ((1 << i) + d).clamp(3, max);
+                        let levels = [level(i), level(21 - i)];
+                        blocks.push(match (d, i % 2) {
+                            (0, _) => [-max - 1, max],
+                            (_, 0) => [levels[0], -levels[1]],
+                            _ => [-levels[0], levels[1]],
+                        });
+                    }
+                }
+            }
+            for (persistent_rice, aligned) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let got = levels_through_parser(depths, true, persistent_rice, aligned, &blocks);
+                assert!(
+                    got.as_ref() == Ok(&blocks),
+                    "{depths:?}, {persistent_rice}, {aligned}: {:?}",
+                    got.map(|got| {
+                        let wrong = got.into_iter().zip(blocks.iter().copied());
+                        wrong.enumerate().find(|(_, (got, want))| got != want)
+                    })
+                );
+            }
+        }
+    }
+
+    /// Forged levels may be far too large: they are clamped, and none overflows.
+    #[test]
+    fn huge_levels_are_clamped() {
+        let huge = [[1 << 30, -i32::MAX + 1, i32::MAX - 1]];
+        let got = levels_through_parser([Some(16), None], false, false, false, &huge);
+        assert_eq!(got, Ok(vec![[32767, -32768, 32767]]));
+    }
+
+    /// Whatever the bins, reading a level of any Rice parameter gives it, or an error.
+    #[test]
+    fn forged_remaining_levels_do_not_overflow() {
+        use super::Parser;
+        use crate::cabac::ArithmeticDecoder;
+
+        // From long runs of ones to about as many zeros.
+        let mut seed = 0x9E37_79B9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let (mut levels, mut errors) = (0, 0);
+        for round in 0..2000 {
+            let data: Vec<u8> = (0..16)
+                .map(|i| match (i, round % 3) {
+                    (0, _) => 0xfe,
+                    (_, 0) => 0xff,
+                    (_, 1) => (next() | next() | next()) as u8,
+                    _ => next() as u8,
+                })
+                .collect();
+            let engine = ArithmeticDecoder::new(&data).unwrap();
+            for rice in 0..40 {
+                for limited in [None, Some(15), Some(18), Some(22)] {
+                    let (_, level) =
+                        Parser::coeff_abs_level_remaining(engine.clone(), rice, limited);
+                    match level {
+                        Ok(level) => {
+                            assert!(level <= i32::MAX as u32 - 3);
+                            levels += 1;
+                        }
+                        Err(_) => errors += 1,
+                    }
+                    if rice > 28 {
+                        assert!(level.is_err());
+                    }
+                }
+            }
+        }
+        assert!(levels > 0 && errors > 0);
     }
 }
