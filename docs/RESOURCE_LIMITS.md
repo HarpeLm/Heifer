@@ -28,14 +28,20 @@ let options = heifer::Options::new()
 let image = heifer::decode_with_options(&bytes, &options)?;
 ```
 
-`max_memory_bytes` limits the decoded output and derived-image pixel buffers. Internal codec
-scratch space and the operating system still need headroom, so leave a margin below the process
-limit and avoid running many unconstrained decodes concurrently.
+`max_memory_bytes` limits the decoded output and derived-image pixel buffers that are held
+together: 4 bytes per pixel in 8-bit RGBA and 8 in 16-bit, so 512 MiB are enough for a photo of 48
+megapixels at 16 bits. Overlays add their layers, separate alpha planes their size, and rotations
+of single pictures a second copy. Image sequences, WebP, TIFF and PNG images count three times
+their size. Internal codec scratch space and the operating system still need headroom, so leave a
+margin below the process limit and avoid running many unconstrained decodes concurrently.
+
+An image over `max_pixels` or `max_memory_bytes` gives `Error::LimitExceeded`: the file can be
+valid, unlike with `Error::Invalid`. It can still be shown with a region or a preview, below.
 
 ## Large grids and previews
 
-Use `decode_preview` or `decode_region` for large camera grids when the application does not need
-the full canvas. These APIs avoid materialising unnecessary tiles, but their output and coded-data
+Use `decode_preview` or `decode_region` for large camera grids, with or without alpha, when the
+application does not need the full canvas. These APIs avoid materialising unnecessary tiles, but their output and coded-data
 work are still bounded by the configured options.
 
 The detailed hostile-input bounds, including derived-image walks, alpha, gain maps and sequences,
