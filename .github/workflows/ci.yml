@@ -121,21 +121,37 @@ jobs:
       - run: cargo test --release -p heifer --all-features --test fuzz_regressions --test robustness
       - run: cargo test --release -p heifer-hevc-dec --test fuzz_regressions
   # Official ITU-T H.265.1 HEVC conformance suite (205 streams, 1T and 4T, display order, SEI
-  # hashes and reference YUV MD5s). Cached so downloads only happen when the list changes.
+  # hashes and reference YUV MD5s) on every system, and once with the overflow checks of a debug
+  # build. Cached so downloads only happen when the list changes.
   conformance:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-latest, target: i686-unknown-linux-gnu, flags: -C overflow-checks=on -C debug-assertions=on }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    env:
+      HEIFER_REQUIRE_CONFORMANCE: "1"
+      RUSTFLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: actions/cache@v5
         with:
           path: tests/conformance
-          key: hevc-conformance-${{ hashFiles('crates/heifer-hevc-dec/tests/conformance.txt', 'scripts/fetch-conformance.sh') }}
+          key: hevc-conformance-${{ runner.os }}-${{ hashFiles('crates/heifer-hevc-dec/tests/conformance.txt', 'scripts/fetch-conformance.sh') }}
       - run: ./scripts/fetch-conformance.sh
         shell: bash
-      - run: cargo test --release -p heifer-hevc-dec --test conformance -- --nocapture
-        env:
-          HEIFER_REQUIRE_CONFORMANCE: "1"
+      - if: matrix.target == 'i686-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
+      # The long test is ignored in builds with debug assertions.
+      - run: cargo test --release --target ${{ matrix.target }} -p heifer-hevc-dec --test conformance -- --nocapture --include-ignored
   # Odd files of our own and test files of other projects, then pictures that are generated and
   # encoded: the same results on every system. ffmpeg decodes what we encode, on Linux.
   corpus:
