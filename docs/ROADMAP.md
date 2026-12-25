@@ -18,13 +18,13 @@ Items are ordered by user impact.
 - Decoding: HEVC still images (including `extended_precision_processing_flag` and 14–16-bit inter),
   AV1 still images and sequences (`decoder` + `FrameParser` + §7.16 superres), grids, overlays,
   alpha planes, depth maps, gain maps, uncompressed images (`unci`, incl. CMYK), `.heics`/`.avis`
-  sequences (114 HEVC conformance bitstreams match their MD5).
+  sequences (205 HEVC conformance bitstreams match their MD5, MV-HEVC ones included).
 - Encoding: HEIC (`4:2:0`, `4:2:2`, `4:4:4`, lossless, alpha, grids, HDR `tmap`/`clli`/`mdcv`,
   `.heics`) and AVIF (`4:2:0`, `4:2:2`, `4:4:4`, lossless GBR, 8/10/12-bit, alpha, RDO
   partitions/modes/transforms, deblocking/CDEF/Wiener+SGR, HDR `tmap`, `.avis` B-frame GOP pyramids
   with multi-ref/compound prediction).
-- Conformance: 66 official still HEVC bitstreams + 114 sequence bitstreams (7115 pictures), no
-  unsupported stream.
+- Conformance: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC
+  bitstreams. Not supported: screen content coding (SCC), SHVC and 3D-HEVC.
 
 ## Done
 
