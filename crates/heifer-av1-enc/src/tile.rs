@@ -431,7 +431,7 @@ impl<S: Sample> Default for RegionSnapshot<S> {
 /// The bits of the symbols of coefficients, with the CDFs of the current superblock.
 struct TrellisCosts {
     base: [[f64; 4]; 42],
-    /// `coeff_br` for each level from 3 to 15.
+    /// `coeff_br` for each level up to 15, and 0 under 3.
     high: [[f64; 16]; 21],
     base_eob: [[f64; 3]; 4],
     extra: [[f64; 2]; 9],
@@ -459,14 +459,20 @@ impl TrellisCosts {
         }
     }
 
-    /// The bits of `coeff_br` and of the escape code for `level`, over 2.
-    #[inline]
-    fn high(&self, ctx: usize, level: u32) -> f64 {
-        let mut bits = self.high[ctx][level.min(15) as usize];
+    /// The bits of `coeff_base` and `coeff_br` for `level`.
+    #[inline(always)]
+    fn level(&self, (base_ctx, br_ctx): (usize, usize), level: u32) -> f64 {
+        self.base[base_ctx][level.min(3) as usize] + self.high[br_ctx][level.min(15) as usize]
+    }
+
+    /// The bits of the escape code for `level`.
+    #[inline(always)]
+    fn escape(level: u32) -> f64 {
         if level > 14 {
-            bits += f64::from(2 * (32 - (level - 14).leading_zeros()) - 1);
+            f64::from(2 * (32 - (level - 14).leading_zeros()) - 1)
+        } else {
+            0.0
         }
-        bits
     }
 }
 
@@ -4312,14 +4318,15 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let (log2w, log2h) = (u32::from(TX_WIDTH_LOG2[tx]), u32::from(TX_HEIGHT_LOG2[tx]));
         let rect = u32::from(log2w.abs_diff(log2h) == 1);
         let rs = u32::from(TRANSFORM_ROW_SHIFT[tx]);
-        let sse_scale =
-            ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64);
         // Lower than `self.lambda`: dropping coefficients blurs more than the squared error says.
         let lambda = if self.f.base_q_idx >= 120 {
             0.14 * self.block_lambda()
         } else {
             0.28 * self.block_lambda()
         };
+        // From the squared error of a coefficient to bits, the unit of all the costs here.
+        let sse_scale =
+            ((1usize << (log2w + log2h)) as f64) / ((1u64 << (10 + 2 * rs + rect)) as f64 * lambda);
         let order = Order::of(tx, tx_type);
         let places = &order.places[..eob];
         let tx_ctx = usize::from(TX_SIZE_SQR[tx] + TX_SIZE_SQR_UP[tx]).div_ceil(2);
@@ -4350,9 +4357,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let c_abs = f64::from(c_raw.unsigned_abs()) * (1.0 / 16.0);
             let d0 = sse_scale * c_abs * c_abs;
 
-            let (base_ctx, br_ctx) = order.contexts(place, &self.rdoq_coded[..]);
-            let base_cost = &costs.base[base_ctx];
-
             let l_init = self.dequant_buf[p].unsigned_abs();
 
             let mut q = if p == 0 { dc_q } else { ac_q };
@@ -4365,37 +4369,35 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 1.0
             };
 
-            let rd_of = |level: u32, br_bits: f64| {
+            // The level and the one below, or 1, 2 and 0 up to 2. What does not depend on the
+            // levels chosen before comes first, not to wait for them, and the choice has no
+            // branches, which are hard to predict.
+            let low = l_init.max(2) - 1;
+            let fixed = |level: u32, tried: bool| {
                 let deq = f64::from((level.wrapping_mul(q) & 0xFF_FFFF) >> shift);
                 let diff = c_abs - deq;
-                let bits = base_cost[level.min(3) as usize] + sign_bits + br_bits;
-                sse_scale * diff * diff + lambda * bits
+                let bits = sign_bits + TrellisCosts::escape(level);
+                let rd = sse_scale * diff * diff + bits;
+                if tried { rd } else { f64::INFINITY }
             };
-            let zero_rd = d0 + lambda * base_cost[0];
-            let (best_rd, best_l) = if l_init <= 2 {
-                // Computing the two others even when they are not candidates costs less than
-                // the branches, which are hard to predict.
-                let one_rd = rd_of(1, 0.0);
-                let two_rd = rd_of(2, 0.0);
-                let one = l_init >= 1 && one_rd < zero_rd;
-                let (rd, level) = if one { (one_rd, 1) } else { (zero_rd, 0) };
-                let two = l_init == 2 && two_rd < rd;
-                if two { (two_rd, 2) } else { (rd, level) }
+            let zero_fixed = if l_init <= 2 { d0 } else { f64::INFINITY };
+            let low_fixed = fixed(low, l_init >= 1);
+            let high_fixed = fixed(low + 1, l_init >= 2);
+
+            let ctx = order.contexts(place, &self.rdoq_coded[..]);
+            let base_cost = &costs.base[ctx.0];
+            let zero_rd = zero_fixed + base_cost[0];
+            let low_rd = low_fixed + costs.level(ctx, low);
+            let high_rd = high_fixed + costs.level(ctx, low + 1);
+            let (rd, level) = if low_rd < zero_rd {
+                (low_rd, low)
             } else {
-                let high = |level: u32| {
-                    if level > 2 {
-                        costs.high(br_ctx, level)
-                    } else {
-                        0.0
-                    }
-                };
-                let lower_rd = rd_of(l_init - 1, high(l_init - 1));
-                let rd = rd_of(l_init, high(l_init));
-                if rd < lower_rd {
-                    (rd, l_init)
-                } else {
-                    (lower_rd, l_init - 1)
-                }
+                (zero_rd, 0)
+            };
+            let (best_rd, best_l) = if high_rd < rd {
+                (high_rd, low + 1)
+            } else {
+                (rd, level)
             };
 
             self.dequant_buf[p] = if c_raw < 0 {
@@ -4415,14 +4417,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             };
             ends += coded;
             kept_rd += best_rd;
-            kept_bits += base_cost[best_l.min(3) as usize] + [0.0, sign_bits][coded];
-            if best_l > 2 {
-                kept_bits += costs.high(br_ctx, best_l);
-            }
+            kept_bits +=
+                costs.level(ctx, best_l) + TrellisCosts::escape(best_l) + [0.0, sign_bits][coded];
             zero_total += d0;
         }
 
-        let mut best_rd = zero_total + lambda * skip_bits_1;
+        let mut best_rd = zero_total + skip_bits_1;
         let mut best_eob = 0usize;
         let mut best_bits = skip_bits_1;
         for end in self.rdoq_ends[..ends].iter().rev() {
@@ -4434,7 +4434,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 bits += costs.extra[eob_pt - 3][(extra >> (eob_pt - 3)) & 1];
                 bits += (eob_pt - 3) as f64;
             }
-            let rd = kept_rd + end.rd + lambda * bits;
+            let rd = kept_rd + end.rd + bits;
             if rd < best_rd {
                 best_rd = rd;
                 best_eob = eob;
@@ -4524,20 +4524,16 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
         for (i, place) in order.places[..eob].iter().enumerate().rev() {
-            let (base_ctx, br_ctx) = order.contexts(place, coded);
+            let ctx = order.contexts(place, coded);
             let level = levels[usize::from(place.pos)].unsigned_abs();
             bits += if i + 1 == eob {
                 costs.base_eob[eob_ctx(eob, order.places.len())][level.min(3) as usize - 1]
+                    + costs.high[ctx.1][level.min(15) as usize]
             } else {
-                costs.base[base_ctx][level.min(3) as usize]
+                costs.level(ctx, level)
             };
-            if level > 0 {
-                // The sign.
-                bits += 1.0;
-                if level > 2 {
-                    bits += costs.high(br_ctx, level);
-                }
-            }
+            // With the sign.
+            bits += TrellisCosts::escape(level) + f64::from(level.min(1));
         }
         bits
     }
