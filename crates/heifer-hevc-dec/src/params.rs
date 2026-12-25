@@ -136,6 +136,15 @@ impl VpsExtension {
             .unwrap_or(u16::from(layer_id))
     }
 
+    /// Whether the picture of `reference`, a direct reference layer of `layer_id`, belongs to
+    /// `RefPicSetInterLayer0` rather than `RefPicSetInterLayer1` (§G.8.1.3): the values of ViewId
+    /// tell, not the order in which the views are coded.
+    pub(crate) fn in_inter_layer0(&self, layer_id: u8, reference: u8) -> bool {
+        let view = |id| self.view_id_of(id);
+        let (current, base, reference) = (view(layer_id), view(0), view(reference));
+        (current <= base && current <= reference) || (current >= base && current >= reference)
+    }
+
     /// `poc_lsb_not_present_flag` for `layer_id`.
     pub fn poc_lsb_not_present(&self, layer_id: u8) -> bool {
         self.layer_idx(layer_id)
@@ -341,14 +350,15 @@ fn parse_vps_extension(
         }
     }
     let num_independent_layers = independent_layers.len();
-    let mut num_layers_in_tree_partition = vec![0usize; num_independent_layers];
+    // TreePartitionLayerIdList, as layer indices.
+    let mut tree_partitions: Vec<Vec<usize>> = vec![Vec::new(); num_independent_layers];
     if num_independent_layers > 0 {
         let mut assigned = vec![false; num_layers];
         for (p, &root) in independent_layers.iter().enumerate() {
             for (i, is_assigned) in assigned.iter_mut().enumerate().take(num_layers) {
                 if !*is_assigned && (i == root || dep[i][root]) {
                     *is_assigned = true;
-                    num_layers_in_tree_partition[p] += 1;
+                    tree_partitions[p].push(i);
                 }
             }
         }
@@ -373,12 +383,11 @@ fn parse_vps_extension(
         let n = r.ue_max(1023, "num_add_layer_sets")? as usize;
         for _ in 0..n {
             let mut set = Vec::new();
-            for &tree_size in num_layers_in_tree_partition.iter().skip(1) {
-                let bits = ceil_log2(tree_size + 1);
-                let _highest = r.bits(bits)?;
+            for tree in tree_partitions.iter().skip(1) {
+                // highest_layer_idx_plus1
+                let layers = r.bits(ceil_log2(tree.len() + 1))? as usize;
+                set.extend(tree.iter().take(layers));
             }
-            // Keep a conservative empty placeholder only if we need indexing later.
-            set.clear();
             layer_set_layers.push(set);
         }
         n
@@ -1312,6 +1321,10 @@ impl Sps {
         } else {
             let chroma_format_idc = r.ue_max(3, "chroma_format_idc")? as u8;
             let separate_colour_plane_flag = chroma_format_idc == 3 && r.flag()?;
+            // Three monochrome pictures in one: read as one, the last would hide the others.
+            if separate_colour_plane_flag {
+                return Err(Error::Unimplemented("separate colour planes"));
+            }
             let pic_width_in_luma_samples = r.ue()?;
             let pic_height_in_luma_samples = r.ue()?;
             if pic_width_in_luma_samples == 0 || pic_height_in_luma_samples == 0 {
@@ -1451,7 +1464,9 @@ impl Sps {
             // sps_extension_present_flag
             let sps_range_extension_flag = r.flag()?;
             let sps_multilayer_extension_flag = r.flag()?;
-            r.skip(2 + 4)?; // 3d, scc, extension_4bits: ignored
+            let sps_3d_extension_flag = r.flag()?;
+            let sps_scc_extension_flag = r.flag()?;
+            r.skip(4)?; // sps_extension_4bits: ignored
             if sps_range_extension_flag {
                 range_extension = SpsRangeExtension {
                     transform_skip_rotation_enabled_flag: r.flag()?,
@@ -1467,6 +1482,14 @@ impl Sps {
             }
             if sps_multilayer_extension_flag {
                 inter_view_mv_vert_constraint_flag = r.flag()?;
+            }
+            if sps_3d_extension_flag {
+                return Err(Error::Unimplemented("3D-HEVC"));
+            }
+            // sps_curr_pic_ref_enabled_flag, palette_mode_enabled_flag,
+            // motion_vector_resolution_control_idc and intra_boundary_filtering_disabled_flag.
+            if sps_scc_extension_flag && (r.flag()? || r.flag()? || r.bits(3)? != 0) {
+                return Err(Error::Unimplemented("screen content coding (SCC)"));
             }
         }
 
@@ -1774,7 +1797,9 @@ impl Pps {
             // pps_extension_present_flag
             let pps_range_extension_flag = r.flag()?;
             let pps_multilayer_extension_flag = r.flag()?;
-            r.skip(2 + 4)?; // 3d, scc, extension_4bits: ignored
+            let pps_3d_extension_flag = r.flag()?;
+            let pps_scc_extension_flag = r.flag()?;
+            r.skip(4)?; // pps_extension_4bits: ignored
             if pps_range_extension_flag {
                 if transform_skip_enabled_flag {
                     range_extension.log2_max_transform_skip_block_size =
@@ -1802,6 +1827,14 @@ impl Pps {
             }
             if pps_multilayer_extension_flag {
                 poc_reset_info_present_flag = r.flag()?;
+            }
+            if pps_3d_extension_flag {
+                return Err(Error::Unimplemented("3D-HEVC"));
+            }
+            // pps_curr_pic_ref_enabled_flag, residual_adaptive_colour_transform_enabled_flag and
+            // pps_palette_predictor_initializers_present_flag.
+            if pps_scc_extension_flag && r.bits(3)? != 0 {
+                return Err(Error::Unimplemented("screen content coding (SCC)"));
             }
         }
 
@@ -1864,6 +1897,19 @@ impl ParameterSets {
     /// Parses a parameter set NAL unit and stores it. Other NAL units are ignored.
     /// Returns whether the NAL unit was a parameter set.
     pub fn add(&mut self, nal: &crate::nal::NalUnit<'_>) -> Result<bool, Error> {
+        match self.add_checked(nal) {
+            // The base layer decodes without them: only `decode_layers` misses a damaged one.
+            Err(_)
+                if nal.header.unit_type == crate::nal::NalUnitType::Vps
+                    || nal.header.layer_id > 0 =>
+            {
+                Ok(true)
+            }
+            added => added,
+        }
+    }
+
+    fn add_checked(&mut self, nal: &crate::nal::NalUnit<'_>) -> Result<bool, Error> {
         use crate::nal::NalUnitType;
         match nal.header.unit_type {
             NalUnitType::Vps => {
@@ -2243,6 +2289,64 @@ pub(crate) mod tests {
         assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (8, 8));
         assert_eq!(sps.max_dec_pic_buffering, 2);
         assert!(sps.inter_view_mv_vert_constraint_flag);
+    }
+
+    #[test]
+    fn view_ids_split_the_inter_layer_references() {
+        let mut ext = Vps::parse(&mv_hevc_vps(64, 48, false))
+            .unwrap()
+            .extension
+            .unwrap();
+        // Left view, right view, then the middle one between them: its right reference is on the
+        // other side of the base view, so in the other set, though it is coded before.
+        ext.layer_ids = vec![0, 1, 2];
+        ext.view_order_idx = vec![0, 1, 2];
+        ext.view_ids = vec![0, 2, 1];
+        assert!(ext.in_inter_layer0(1, 0));
+        assert!(ext.in_inter_layer0(2, 0));
+        assert!(!ext.in_inter_layer0(2, 1));
+    }
+
+    #[test]
+    fn parses_an_apple_alpha_vps_with_an_added_layer_set() {
+        let nal = [
+            0x40, 0x01, 0x0c, 0x11, 0xff, 0xff, 0x01, 0x60, 0, 0, 3, 0, 0xb0, 0, 0, 3, 0, 0, 3, 0,
+            0x5a, 0x17, 0x06, 0xff, 0x5a, 0x08, 0x00, 0x08, 0x30, 0x28, 0x53, 0x81, 0x40, 0x00,
+            0xf0, 0x50, 0x07, 0x17, 0xa4,
+        ];
+        let nal = crate::nal::NalUnit::parse(&nal).unwrap();
+        let vps = Vps::parse(&nal.rbsp).unwrap();
+        assert_eq!(vps.extension.unwrap().layer_ids, [0, 1]);
+    }
+
+    #[test]
+    fn refuses_unsupported_extensions_by_name() {
+        // `small_sps` with its last flag, sps_extension_present_flag, set, and these extensions.
+        let sps = |flags: u32, tools: u32| {
+            let mut w = BitWriter::default();
+            w.bits(0, 4).bits(0, 3).bit(true);
+            ptl(&mut w);
+            w.ue(0).ue(1).ue(64).ue(48).bit(false).ue(0).ue(0).ue(4);
+            w.bit(true).ue(0).ue(0).ue(0);
+            w.ue(0).ue(2).ue(0).ue(3).ue(1).ue(1).bits(0b0010, 4);
+            w.ue(0).bits(0, 3).bit(false).bit(true);
+            w.bits(flags, 8).bits(tools, 5);
+            Sps::parse(&w.finish())
+        };
+        let unimplemented = |sps: Result<Sps, Error>, what: &str| match sps {
+            Err(Error::Unimplemented(name)) => assert!(name.contains(what), "{name}"),
+            other => panic!("{what}: {other:?}"),
+        };
+        unimplemented(sps(0b0010_0000, 0), "3D-HEVC");
+        // Current picture referencing; then the extension with every tool off, which decodes.
+        unimplemented(sps(0b0001_0000, 0b10000), "SCC");
+        sps(0b0001_0000, 0).unwrap();
+
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(0, 3).bit(true);
+        ptl(&mut w);
+        w.ue(0).ue(3).bit(true).ue(64).ue(48);
+        unimplemented(Sps::parse(&w.finish()), "separate colour planes");
     }
 
     #[test]
