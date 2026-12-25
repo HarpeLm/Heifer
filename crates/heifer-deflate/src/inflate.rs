@@ -8,6 +8,8 @@ use crate::{
 // Table entries. The low 6 bits are the bits to consume; an entry of 0 is a code nobody has.
 /// A literal in bits 8..16.
 const LITERAL: u32 = 1 << 31;
+/// Another one after it, in bits 16..24; the bits of the first one alone are in bits 24..28.
+const PAIR: u32 = 1 << 30;
 /// A second table at the index in bits 16..28, of `bits 8..12` bits.
 const NESTED: u32 = 1 << 15;
 const END_OF_BLOCK: u32 = 1 << 14;
@@ -16,6 +18,8 @@ const END_OF_BLOCK: u32 = 1 << 14;
 
 const LITERAL_BITS: u32 = 11;
 const DISTANCE_BITS: u32 = 8;
+/// Pairs of literals are worth their time if so many symbols of 32768 are literals.
+const SHARE: u32 = 26000;
 // The tables of 11- and 8-bit first levels never need more than 2342 and 402 entries. Powers of
 // two let the index be masked instead of checked.
 type LiteralTable = [u32; 4096];
@@ -107,13 +111,31 @@ fn build_table(
     Ok(())
 }
 
-fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<(), Error> {
+/// It gives whether the table has pairs of literals.
+fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<bool, Error> {
     build_table(table, LITERAL_BITS, lengths, |symbol, bits| match symbol {
         0..256 => LITERAL | (symbol as u32) << 8 | bits,
         256 => END_OF_BLOCK | bits,
         257..286 => with_extra(LENGTH_BASE[symbol - 257], LENGTH_EXTRA[symbol - 257], bits),
         _ => 0,
-    })
+    })?;
+    // How often the next symbol is a literal, if the code suits the data.
+    let share: u32 = lengths[..256].iter().map(|&length| 1 << 15 >> length).sum();
+    let zeros = lengths[..256].iter().filter(|&&length| length == 0).count() as u32;
+    let pairs = share - (zeros << 15) > SHARE;
+    if pairs {
+        // From the end on, since the second literal is at a lower index. The bits above it are
+        // zeros there, but a code that fits does not depend on them.
+        for index in (0..1 << LITERAL_BITS).rev() {
+            let entry = table[index];
+            let bits = entry & 63;
+            let second = table[index >> bits];
+            if entry & second & LITERAL != 0 && bits + (second & 63) <= LITERAL_BITS {
+                table[index] = (entry | PAIR | (second & 0xFF00) << 8 | bits << 24) + (second & 63);
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 fn build_distances(table: &mut DistanceTable, lengths: &[u8]) -> Result<(), Error> {
@@ -220,6 +242,8 @@ pub struct Inflate<'a> {
     bits: Bits<'a>,
     literals: LiteralTable,
     distances: DistanceTable,
+    /// Whether `literals` has pairs.
+    pairs: bool,
     state: State,
     /// Whether the block is the last one.
     last: bool,
@@ -251,6 +275,7 @@ impl<'a> Inflate<'a> {
             },
             literals: [0; 4096],
             distances: [0; 512],
+            pairs: false,
             state: State::Header,
             last: false,
             sum: zlib.then_some(1),
@@ -306,12 +331,13 @@ impl<'a> Inflate<'a> {
                         State::Stored(length.into())
                     }
                     1 => {
-                        build_literals(&mut self.literals, &fixed_lengths())?;
+                        self.pairs = build_literals(&mut self.literals, &fixed_lengths())?;
                         build_distances(&mut self.distances, &[5; 30])?;
                         State::Codes(0, 1)
                     }
                     2 => {
-                        read_tables(&mut self.bits, &mut self.literals, &mut self.distances)?;
+                        self.pairs =
+                            read_tables(&mut self.bits, &mut self.literals, &mut self.distances)?;
                         State::Codes(0, 1)
                     }
                     _ => return Err(Error::Corrupt),
@@ -340,6 +366,11 @@ impl<'a> Inflate<'a> {
                 let rest = if left > 0 {
                     Some((left, distance))
                 } else {
+                    let block = if self.pairs {
+                        block::<true>
+                    } else {
+                        block::<false>
+                    };
                     block(&mut self.bits, &self.literals, &self.distances, out, at)?
                 };
                 if self.bits.overrun() {
@@ -393,11 +424,12 @@ pub fn decode_to_vec(input: &[u8], most: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// It gives whether `literals` has pairs.
 fn read_tables(
     bits: &mut Bits<'_>,
     literals: &mut LiteralTable,
     distances: &mut DistanceTable,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let literal_count = bits.take(5) + 257;
     let distance_count = bits.take(5) + 1;
     let length_count = bits.take(4) + 4;
@@ -436,13 +468,13 @@ fn read_tables(
         lengths[index..index + repeat].fill(value);
         index += repeat;
     }
-    build_literals(literals, &lengths[..literal_count])?;
-    build_distances(distances, &lengths[literal_count..total])
+    build_distances(distances, &lengths[literal_count..total])?;
+    build_literals(literals, &lengths[..literal_count])
 }
 
 /// Decodes the symbols of a block until its end, or until `out` is full: then it gives the length
-/// and the distance of what is left of a match.
-fn block(
+/// and the distance of what is left of a match. `PAIRS`: whether `literals` has pairs.
+fn block<const PAIRS: bool>(
     bits: &mut Bits<'_>,
     literals: &LiteralTable,
     distances: &DistanceTable,
@@ -458,13 +490,22 @@ fn block(
         if entry & LITERAL != 0 {
             // Four lookups of literals take 44 bits, and leave the 11 of the next one.
             for _ in 0..4 {
-                let Some(target) = out.get_mut(at) else {
+                if PAIRS && let Some(target) = out.get_mut(at..at + 2) {
+                    target.copy_from_slice(&[(entry >> 8) as u8, (entry >> 16) as u8]);
+                    at += 1 + (entry >> 30 & 1) as usize;
+                    bits.skip_entry(entry);
+                } else if let Some(target) = out.get_mut(at) {
+                    *target = (entry >> 8) as u8;
+                    at += 1;
+                    bits.skip(if entry & PAIR != 0 {
+                        entry >> 24 & 15
+                    } else {
+                        entry & 63
+                    });
+                } else {
                     *position = at;
                     return Ok(Some((0, 1)));
-                };
-                *target = (entry >> 8) as u8;
-                at += 1;
-                bits.skip_entry(entry);
+                }
                 entry = first(bits);
                 if entry & LITERAL == 0 {
                     break;
