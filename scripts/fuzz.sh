@@ -39,7 +39,7 @@ else
 fi
 
 # Seed corpora (existing corpora are kept and grow across runs).
-mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff} logs artifacts
+mkdir -p corpus/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png} logs artifacts
 seed() { [ -e "$2" ] && find "$2" -type f -size -400k -exec cp -n {} "corpus/$1/" \; 2>/dev/null || true; }
 for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/tests/fixtures"
@@ -122,10 +122,12 @@ share() {
 # reach that where the encoders take 0.1 s without the fuzzer.
 # -malloc_limit_mb catches single huge allocations: zeroed pages that are never touched do not
 # count towards -rss_limit_mb, so a 2 GB canvas from a 100-byte file went unnoticed.
+started=
 run() {
   local target=$1 jobs=$2; shift 2
   [ -n "$only" ] && [ "$only" != "$target" ] && return
   compact_corpus "$target"
+  started=1
   echo "  $target: $jobs process(es)"
   cargo +nightly fuzz run -O -s none "$target" "corpus/$target" -- \
     -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
@@ -133,7 +135,7 @@ run() {
     -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
-mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff}
+mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png}
 run hevc          "$(share 4)" -dict=dicts/hevc.dict -max_len=200000
 run decode        "$(share 3)" -dict=dicts/heif.dict -max_len=400000
 run parallel      "$(share 1)" -dict=dicts/heif.dict -max_len=400000
@@ -149,6 +151,9 @@ run av1_encode    "$(share 1)" -max_len=8192
 run webp          "$(share 1)" -dict=dicts/webp.dict -max_len=400000
 run webp_encode   "$(share 1)" -max_len=8192
 run tiff          "$(share 1)" -max_len=65536
+run png           "$(share 1)" -max_len=65536
+# A target without a line above would pass without a single run.
+[ -n "$started" ] || { echo "nothing to run for target: $only"; exit 1; }
 
 # Why up to 5 problem inputs fail: in fork mode, libFuzzer only logs "deadly signal". The lines have
 # a prefix, for GitHub to take none as a command, and are cut, as an assertion can print whole images.
@@ -169,7 +174,7 @@ wait
 
 echo
 echo "Done. Corpus sizes:"
-for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff; do
+for t in hevc decode parallel container cabac encode info image_decoder preview gain_map av1 av1_encode webp webp_encode tiff png; do
   printf "  %-10s %6s inputs\n" "$t" "$(ls "corpus/$t" | wc -l | tr -d ' ')"
 done
 crashes=$(find artifacts -type f | wc -l | tr -d ' ')
