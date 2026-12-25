@@ -137,3 +137,83 @@ fn iso_gain_maps_are_written() {
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(errors.contains("no HDR gain map"), "{errors}");
 }
+
+#[test]
+fn lossless_16_bit_images_are_not_reduced_silently() {
+    let dir = folder("heic-lossless-16");
+    let save = |name: &str, sample: fn(u32) -> u16| {
+        let pixel = |x, y| image::Rgb([x, y, x + y].map(sample));
+        let img = image::ImageBuffer::from_fn(40, 30, pixel);
+        img.save(dir.join(name)).unwrap();
+        img
+    };
+    let deep = save("deep.png", |v| (v * 901) as u16);
+    let widened = save("widened.png", |v| ((v * 14 * 65535 + 511) / 1023) as u16);
+
+    for args in [
+        "deep.png out.heic --lossless",
+        "deep.png deep.png out.heics --lossless",
+    ] {
+        let output = heifer(&dir, args);
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{args}");
+        assert!(errors.contains("a bit depth of 10"), "{errors}");
+        assert!(!dir.join("out.heic").exists() && !dir.join("out.heics").exists());
+        // What it says to do works.
+        run(&dir, &format!("{args} --bit-depth 10 --force"));
+        let written = args
+            .split(' ')
+            .find(|name| name.starts_with("out"))
+            .unwrap();
+        std::fs::remove_file(dir.join(written)).unwrap();
+    }
+    run(&dir, "deep.png out.tif");
+    let tiff = heifer::decode(&std::fs::read(dir.join("out.tif")).unwrap()).unwrap();
+    let samples = tiff.data.chunks_exact(4).flat_map(|p| &p[..3]);
+    assert!(samples.eq(deep.as_raw()));
+
+    // The samples of a 10-bit image, which `image` widens to 16, lose nothing.
+    run(&dir, "widened.png out.heic --lossless");
+    run(&dir, "out.heic back.png");
+    assert_eq!(
+        image::open(dir.join("back.png")).unwrap().into_rgb16(),
+        widened
+    );
+    run(&dir, "widened.png widened.png out.heics --lossless");
+    let bytes = std::fs::read(dir.join("out.heics")).unwrap();
+    let frame = heifer::decode_sequence_frame(&bytes, 1).unwrap();
+    let still = heifer::decode(&std::fs::read(dir.join("out.heic")).unwrap()).unwrap();
+    assert_eq!(frame.data, still.data);
+}
+
+#[test]
+fn bit_depths_are_for_heic_and_avif() {
+    let dir = folder("heic-bit-depth");
+    let img = image::RgbImage::from_pixel(32, 32, image::Rgb([10, 200, 90]));
+    img.save(dir.join("in.png")).unwrap();
+    for (output, depth) in [
+        ("a.heic", 8),
+        ("b.heic", 10),
+        ("c.avif", 12),
+        ("d.avis", 10),
+    ] {
+        let args = if output == "d.avis" {
+            "in.png in.png"
+        } else {
+            "in.png"
+        };
+        run(&dir, &format!("{args} {output} --bit-depth {depth}"));
+        let info = heifer::read_info(&std::fs::read(dir.join(output)).unwrap()).unwrap();
+        assert_eq!(info.bit_depth, depth, "{output}");
+    }
+    for args in [
+        "e.heic --bit-depth 12",
+        "e.jpg --bit-depth 8",
+        "e.heic --bit-depth 9",
+    ] {
+        assert!(
+            !heifer(&dir, &format!("in.png {args}")).status.success(),
+            "{args}"
+        );
+    }
+}
