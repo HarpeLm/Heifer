@@ -147,8 +147,9 @@ pub enum EncodeCodec {
     ///
     /// Images of more than 8 bits per sample are stored on 16, unless 8 are enough. Colours other
     /// than sRGB ([`EncodeOptions::nclx`]) are written as code points if there is no ICC profile. A
-    /// profile that is neither for RGB nor for gray pixels is left out. [`Error::Unsupported`]:
-    /// gain maps and IPTC items. The `heifer-png` crate has more metadata, such as texts.
+    /// profile that is not for these pixels is left out, as is XMP that is not UTF-8 text.
+    /// [`Error::Unsupported`]: gain maps and IPTC items. The `heifer-png` crate has more metadata,
+    /// such as texts.
     #[cfg(feature = "png-encoder")]
     Png,
 }
@@ -603,7 +604,8 @@ const SEQUENCE_KEYFRAME_INTERVAL: usize = 30;
 ///
 /// WebP animations have no such groups: frames are coded one after the other, only where they
 /// change, and a frame like the one before only makes it last longer. Lossless ones do not keep the
-/// colours of fully transparent pixels.
+/// colours of fully transparent pixels. PNG animations also store only what changes, but keep every
+/// frame and every colour.
 ///
 /// ```
 /// let red = heifer::Image::filled(64, 48, 8, [255, 0, 0, 255]);
