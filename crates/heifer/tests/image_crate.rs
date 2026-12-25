@@ -292,6 +292,25 @@ fn encoder_applies_the_exif_orientation() {
     }
 }
 
+/// The alpha plane of a grid has its own transforms: it must not turn twice.
+#[test]
+fn encoder_rotates_a_grid_with_alpha() {
+    use image::metadata::Orientation;
+    let mut img = image::RgbaImage::new(2600, 600);
+    img.enumerate_pixels_mut().for_each(|(x, y, p)| {
+        p.0 = [(x / 11) as u8, (y / 3) as u8, 128, (x / 16 + y / 8) as u8];
+    });
+    let img = image::DynamicImage::ImageRgba8(img);
+    let options = EncodeOptions::new().with_format(EncodeFormat::Lossless);
+    for orientation in 2..=8 {
+        let file = encode_with_exif(&img, options, exif(orientation));
+        let mut upright = img.clone();
+        upright.apply_orientation(Orientation::from_exif(orientation).unwrap());
+        let shown = heifer::decode_rgba8(&file, &heifer::Options::default()).unwrap();
+        assert!(shown.data == upright.as_bytes(), "{orientation}");
+    }
+}
+
 /// A tag of the wrong type is not reset, so it must not turn the image either: it would again at
 /// each new encoding.
 #[test]
