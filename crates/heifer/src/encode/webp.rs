@@ -1,6 +1,7 @@
 //! Encoding of WebP files. Their only description of colours is an ICC profile: without one, they
 //! are sRGB.
 
+use heifer_isobmff::is_image_profile;
 use heifer_webp_enc::{AnimationEncoder, Config, SpeedPreset};
 
 use super::{EncodeFormat, EncodeOptions, EncodeSpeed, SEQUENCE_TIMESCALE};
@@ -48,7 +49,12 @@ fn config<'a>(
         .with_threads(options.threads())
         .with_sharp_yuv(options.sharp_yuv)
         .with_near_lossless(options.near_lossless.min(100))
-        .with_icc(metadata.icc_profile.as_deref())
+        .with_icc(
+            metadata
+                .icc_profile
+                .as_deref()
+                .filter(|icc| is_image_profile(icc)),
+        )
         .with_exif(exif)
         .with_xmp(metadata.xmp.as_deref())
 }
