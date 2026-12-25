@@ -12,6 +12,13 @@ fuzz_target!(|data: &[u8]| {
     if let (Ok(a), Ok(b)) = (&from_slice, &from_reader) {
         assert_eq!(a, b, "reader and slice decodes differ");
     }
+    // Accepting damaged tiles must change nothing in the files that decode without it.
+    let control = heifer::DecodeControl::new().with_damaged_tiles();
+    let partial = heifer::decode_with_control(data, &options, &control);
+    if let Ok(whole) = from_slice {
+        assert_eq!(partial.ok(), Some(whole), "damaged tiles in a whole file");
+        assert_eq!(control.damaged_tiles(), 0);
+    }
     // IPTC: from the file, and the bytes themselves as an IIM block.
     if let Ok(Some(seq)) = heifer::read_sequence(data) {
         // Frames are in display order: exercise frame 0, frame 1 (reordering / `ctts`), and
