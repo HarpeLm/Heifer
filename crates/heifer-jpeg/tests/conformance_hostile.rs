@@ -307,8 +307,6 @@ fn wrong_tables() {
     };
     let accepted = accepted([
         ("no quantization table", with(&[dht(0, 0), dht(1, 0)])),
-        ("no DC table", with(&[dqt(0, 1), dht(1, 0)])),
-        ("no AC table", with(&[dqt(0, 1), dht(0, 0)])),
         (
             "tables of other numbers",
             with(&[dqt(1, 1), dht(0, 1), dht(1, 1)]),
@@ -343,6 +341,29 @@ fn wrong_tables() {
         ("16 bytes", with(&[tables(1), segment(0xC4, &[0; 16])])),
     ]);
     assert!(accepted.is_empty(), "accepted: {accepted:?}");
+}
+
+/// A file without Huffman tables, like the frames of Motion JPEG. libjpeg-turbo takes those of annex
+/// K.3 for them, which these files were made with: the same, or an error.
+#[test]
+fn no_huffman_tables() {
+    let file = include_bytes!("data/baseline_420.jpg");
+    let whole = open("with tables", file).unwrap();
+    let mut without = file[..2].to_vec();
+    let mut at = 2;
+    while file[at + 1] != 0xDA {
+        let end = at + 2 + usize::from(u16::from_be_bytes([file[at + 2], file[at + 3]]));
+        if file[at + 1] != 0xC4 {
+            without.extend(&file[at..end]);
+        }
+        at = end;
+    }
+    without.extend(&file[at..]);
+    assert!(without.len() < file.len() - 400);
+    match open("without tables", &without) {
+        Ok(samples) => assert!(samples == whole),
+        Err(error) => assert!(matches!(error, Error::Corrupt(_)), "{error}"),
+    }
 }
 
 /// The headers of scans, for a gray picture and one of three components.
