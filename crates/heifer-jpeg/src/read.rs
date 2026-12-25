@@ -1,95 +1,211 @@
-//! Decoding of whole files: gray and YCbCr ones for now.
+//! Reading of whole files.
 
-use crate::decode::{Tables, decode as decode_stream};
+use std::mem::size_of;
+
+use crate::decode::{COEFFICIENTS, Picture, batch, decode_picture, unsupported};
+use crate::frame::Frame;
+use crate::output::{Colour, buffers, write_rgba, write_samples};
+use crate::parallel::{most_threads, threads};
+use crate::read_metadata::{exif, is_jfif, orientation};
+use crate::stream::{Reader, Tables};
 use crate::{ColorType, Error, Image, ImageInfo, Options, Sample, Samples};
 
-pub(crate) fn read_info(data: &[u8]) -> Result<ImageInfo, Error> {
-    if !data.starts_with(&[0xFF, 0xD8]) {
-        return Err(Error::NotJpeg);
-    }
-    let mut at = 2;
-    loop {
-        let rest = data.get(at..).unwrap_or_default();
-        let &[0xFF, marker, high, low] = rest.first_chunk().ok_or(Error::UnexpectedEof)? else {
-            return Err(Error::Corrupt("marker"));
-        };
-        let end = 2 + usize::from(u16::from_be_bytes([high, low]));
-        let segment = rest.get(4..end).ok_or(Error::UnexpectedEof)?;
-        at += end;
-        match marker {
-            0xC0..=0xC2 => return frame(segment, marker == 0xC2),
-            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Err(Error::Unsupported("lossless or arithmetic coding"));
-            }
-            0xDA => return Err(Error::Corrupt("no frame")),
-            _ => {}
+/// What a file says before its first scan.
+struct Header<'a> {
+    data: &'a [u8],
+    info: ImageInfo,
+    frame: Frame,
+    colour: Colour,
+    /// The bytes after the header of the first scan.
+    left: usize,
+}
+
+impl<'a> Header<'a> {
+    fn read(data: &'a [u8]) -> Result<Self, Error> {
+        if !data.starts_with(&[0xFF, 0xD8]) {
+            return Err(Error::NotJpeg);
         }
+        let mut reader = Reader::new(data, true);
+        let mut frame: Option<Frame> = None;
+        let mut jfif = false;
+        // The transform that an Adobe marker gives.
+        let mut adobe = None;
+        let mut turned = None;
+        let mut has_exif = false;
+        loop {
+            let marker = reader.marker().ok_or(Error::UnexpectedEof)?;
+            match marker {
+                0xD8 => continue,
+                0xD9 => return Err(Error::Corrupt("no image")),
+                _ => {}
+            }
+            if let Some(error) = unsupported(marker) {
+                return Err(error);
+            }
+            let segment = reader.segment()?;
+            match marker {
+                0xC0..=0xC2 => {
+                    if frame.is_some() {
+                        return Err(Error::Corrupt("frame"));
+                    }
+                    frame = Some(Frame::parse(segment, marker == 0xC2, true)?);
+                }
+                0xDA => break,
+                0xE0 => jfif |= is_jfif(segment),
+                0xE1 if !has_exif => {
+                    if let Some(exif) = exif(segment) {
+                        has_exif = true;
+                        turned = orientation(exif);
+                    }
+                }
+                0xEE if segment.starts_with(b"Adobe") && segment.len() >= 12 => {
+                    adobe = Some(segment[11]);
+                }
+                _ => {}
+            }
+        }
+        let mut frame = frame.ok_or(Error::Corrupt("no frame"))?;
+        let left = reader.left();
+        if frame.height == 0 {
+            frame.height = number_of_lines(reader)?;
+        }
+        let (color_type, colour) = colours(&frame, jfif, adobe)?;
+        let mut sampling = [(0, 0); 4];
+        for (sampling, part) in sampling.iter_mut().zip(&frame.components) {
+            *sampling = (part.horizontal as u8, part.vertical as u8);
+        }
+        let info = ImageInfo {
+            width: frame.width as u32,
+            height: frame.height as u32,
+            color_type,
+            sampling,
+            progressive: frame.progressive,
+            orientation: turned,
+        };
+        Ok(Self {
+            data,
+            info,
+            frame,
+            colour,
+            left,
+        })
+    }
+
+    /// Decodes the image, for an output of `sample` bytes per sample and `channels` channels. Gives
+    /// the number of threads to go on with too.
+    fn decode(
+        &self,
+        options: &Options,
+        channels: usize,
+        sample: usize,
+    ) -> Result<(Picture, usize), Error> {
+        let (width, height) = (self.frame.width, self.frame.height);
+        let pixels = width as u64 * height as u64;
+        // The coefficients are gone when the output comes.
+        let output = pixels * (channels * sample) as u64;
+        let (mut samples, mut coefficients, mut least) = (0, 0, 0);
+        for component in &self.frame.components {
+            let (across, down) = self.frame.padded(component);
+            samples += 64 * (across * down) as u64;
+            if self.frame.progressive {
+                coefficients += (across * down) as u64 * COEFFICIENTS as u64;
+            }
+            let (width, height) = self.frame.size(component);
+            least += (width.div_ceil(8) * height.div_ceil(8)) as u64;
+        }
+        // A row of units has this many blocks at most.
+        let padded = self.frame.components.iter().map(|part| {
+            let (across, _) = self.frame.padded(part);
+            across * part.vertical
+        });
+        let mut buffers = buffers(width, self.frame.components.len());
+        let most = most_threads(width * height);
+        if most > 1 {
+            buffers = most * (buffers + batch(padded.sum()));
+        }
+        let memory =
+            samples + coefficients.max(output) + buffers as u64 + self.data.len() as u64 + TABLES;
+        // No allocation can be larger than half of the address space.
+        let most = options.max_alloc.min(isize::MAX as u64);
+        if pixels > options.max_pixels || memory > most {
+            return Err(Error::Limits);
+        }
+        // Each block takes at least a bit for its average, and a sequential one another for its
+        // end. This keeps tiny files from allocating large images.
+        let blocks_per_byte = if self.frame.progressive { 8 } else { 4 };
+        if least > blocks_per_byte * self.left as u64 {
+            return Err(Error::UnexpectedEof);
+        }
+        let threads = threads(options.max_threads, width * height);
+        let accept = |frame: &mut Frame| {
+            frame.height = height;
+            Ok(())
+        };
+        let reader = Reader::new(self.data, true);
+        let picture = decode_picture(reader, Tables::standard(), threads, accept)?;
+        Ok((picture, threads))
     }
 }
 
-fn frame(segment: &[u8], progressive: bool) -> Result<ImageInfo, Error> {
-    let &[precision, h1, h0, w1, w0, count, ref components @ ..] = segment else {
-        return Err(Error::Corrupt("frame"));
-    };
-    if precision != 8 {
-        return Err(Error::UnsupportedPrecision(precision));
+/// More than the tables of the codes and the lists of what threads do.
+const TABLES: u64 = 1 << 18;
+
+/// The height that a `DNL` segment gives after the first scan.
+fn number_of_lines(mut reader: Reader<'_>) -> Result<usize, Error> {
+    // The next marker that is not between the coefficients.
+    if reader.marker().ok_or(Error::UnexpectedEof)? != 0xDC {
+        return Err(Error::Corrupt("height"));
     }
-    let color_type = match count {
-        1 => ColorType::Gray,
-        3 => ColorType::YCbCr,
+    match *reader.segment()? {
+        [high, low] if (high, low) != (0, 0) => Ok(u16::from_be_bytes([high, low]).into()),
+        _ => Err(Error::Corrupt("height")),
+    }
+}
+
+/// The colours that the components have, by the rules of libjpeg.
+fn colours(frame: &Frame, jfif: bool, adobe: Option<u8>) -> Result<(ColorType, Colour), Error> {
+    Ok(match frame.components.as_slice() {
+        [_] => (ColorType::Gray, Colour::Same),
+        [a, b, c] => {
+            let rgb = !jfif
+                && match adobe {
+                    Some(transform) => transform == 0,
+                    None => [a.id, b.id, c.id] == *b"RGB",
+                };
+            if rgb {
+                (ColorType::Rgb, Colour::Same)
+            } else {
+                (ColorType::YCbCr, Colour::YCbCr)
+            }
+        }
+        [_, _, _, _] => match adobe {
+            Some(2) => (ColorType::Ycck, Colour::Ycck),
+            Some(_) => (ColorType::Cmyk, Colour::InvertedCmyk),
+            None => (ColorType::Cmyk, Colour::Same),
+        },
         _ => return Err(Error::Unsupported("number of components")),
-    };
-    let mut sampling = [(0, 0); 4];
-    for (sampling, component) in sampling.iter_mut().zip(components.chunks_exact(3)) {
-        *sampling = (component[1] >> 4, component[1] & 15);
-    }
-    let (width, height) = (
-        u16::from_be_bytes([w1, w0]).into(),
-        u16::from_be_bytes([h1, h0]).into(),
-    );
-    if width == 0 || height == 0 {
-        return Err(Error::Corrupt("size"));
-    }
-    Ok(ImageInfo {
-        width,
-        height,
-        color_type,
-        sampling,
-        progressive,
-        orientation: None,
     })
 }
 
+pub(crate) fn read_info(data: &[u8]) -> Result<ImageInfo, Error> {
+    Ok(Header::read(data)?.info)
+}
+
 pub(crate) fn decode_samples(data: &[u8], options: &Options) -> Result<Samples, Error> {
-    let info = read_info(data)?;
-    let channels = if info.color_type == ColorType::Gray {
-        1
-    } else {
-        3
-    };
-    let pixels = u64::from(info.width) * u64::from(info.height);
-    // The samples, and at most 16 bits for each coefficient of a progressive file, with a margin
-    // for the blocks at the edges.
-    if pixels > options.max_pixels || (pixels + (1 << 20)) * channels * 4 > options.max_alloc {
-        return Err(Error::Limits);
-    }
-    let mut out = vec![0; (pixels * channels) as usize];
-    let (width, channels) = (info.width as usize, channels as usize);
-    decode_stream(data, &Tables::default(), width, channels, true, &mut out)?;
-    Ok(Samples::new(info.width, info.height, channels as u8, out))
+    let header = Header::read(data)?;
+    let (width, height) = (header.info.width, header.info.height);
+    let channels = header.frame.components.len();
+    let (picture, threads) = header.decode(options, channels, 1)?;
+    let mut out = vec![0; header.frame.width * header.frame.height * channels];
+    write_samples(&picture, header.colour, threads, &mut out)?;
+    Ok(Samples::new(width, height, channels as u8, out))
 }
 
 pub(crate) fn decode<S: Sample>(data: &[u8], options: &Options) -> Result<Image<S>, Error> {
-    let samples = decode_samples(data, options)?;
-    let sample = |value: u8| S::from_u16(value.into());
-    let opaque = sample(255);
-    let data = match samples.channels {
-        1 => (samples.data.iter())
-            .flat_map(|&gray| [sample(gray), sample(gray), sample(gray), opaque])
-            .collect(),
-        _ => (samples.data.as_chunks::<3>().0.iter())
-            .flat_map(|&[r, g, b]| [sample(r), sample(g), sample(b), opaque])
-            .collect(),
-    };
-    Ok(Image::new(samples.width, samples.height, 8, false, data))
+    let header = Header::read(data)?;
+    let (width, height) = (header.info.width, header.info.height);
+    let (picture, threads) = header.decode(options, 4, size_of::<S>())?;
+    let mut out = vec![S::default(); header.frame.width * header.frame.height * 4];
+    write_rgba(&picture, header.colour, threads, &mut out)?;
+    Ok(Image::new(width, height, 8, false, out))
 }
