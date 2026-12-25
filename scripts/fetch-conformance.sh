@@ -15,7 +15,12 @@ fetch() {
   curl -fsSL --retry 8 --retry-all-errors "$base/$1.zip" -o "$name.zip"
   # Without the decoded pictures and the traces, larger than the streams. Renamed once complete:
   # a run that stops must not pass for the archive.
-  unzip -oq "$name.zip" -d "$name.part" -x '*.yuv' '*.trc'
+  mkdir -p "$name.part"
+  if command -v unzip >/dev/null; then
+    unzip -oq "$name.zip" -d "$name.part" -x '*.yuv' '*.trc'
+  else # Windows: its own tar reads zip files.
+    "$SYSTEMROOT/System32/tar.exe" -xf "$name.zip" -C "$name.part" --exclude '*.yuv' --exclude '*.trc'
+  fi
   mv "$name.part" "$name"
   rm "$name.zip"
 }
