@@ -31,7 +31,7 @@ pub enum SpeedPreset {
     /// Thorough compression: full partitions (incl. AB & 4-way), angle deltas, filter intra, full tx set, CDEF & loop restoration.
     Slow,
     // Declared after Slow so the existing variants keep their discriminants.
-    /// Medium with every transform type on photos too: about 50% slower, files about 2% smaller.
+    /// Medium with every transform type on photos too: about 20% slower, files about 2% smaller.
     Thorough,
 }
 
@@ -1399,7 +1399,7 @@ fn encode_internal_typed<S: Sample>(
     let screen_content =
         !is_inter_frame && is_screen_content(&source[0], (w, h), u32::from(bit_depth));
     // Few blocks of graphics have coefficients: with every type, icons are 4% smaller for 3% more
-    // work, but photos 2% smaller for 50% more.
+    // work, but photos 2% smaller for 20% more.
     let every_tx_type = match speed {
         SpeedPreset::Fast => false,
         SpeedPreset::Medium => thorough || screen_content,
@@ -1844,10 +1844,10 @@ mod tests {
             .collect()
     }
 
-    /// A drawing where the same 40 rows come back, each time 3 samples further to the right.
+    /// A drawing where the same 41 rows come back, each time 3 samples further to the right.
     fn repeated(w: usize, h: usize, seed: u32) -> Vec<u16> {
-        let rows = drawing(w, 40, seed);
-        let from = |x: usize, y: usize| y % 40 * w + (x + w - y / 40 * 3 % w) % w;
+        let rows = drawing(w, 41, seed);
+        let from = |x: usize, y: usize| y % 41 * w + (x + w - y / 41 * 3 % w) % w;
         (0..w * h).map(|i| rows[from(i % w, i / w)]).collect()
     }
 
@@ -1984,6 +1984,38 @@ mod tests {
                 // as large.
                 let (part, all) = (size(128, q, speed), size(512, q, speed));
                 assert!(all < part * 2, "{speed:?} q {q}: {part}, then {all} bytes");
+            }
+        }
+    }
+
+    /// Luma copied from 41 rows above takes 4:2:0 chroma from between two rows. In sequences, the
+    /// next frames start from the probabilities that the copies of the key frame leave.
+    #[test]
+    fn copies_by_odd_vectors_match_the_decoder() {
+        let (w, h) = (128, 200);
+        let (y, u, v) = (
+            repeated(w, h, 1),
+            gradient(w / 2, h / 2, 3),
+            gradient(w / 2, h / 2, 5),
+        );
+        let planes = Planes {
+            y: &y,
+            chroma: Some((&u, &v)),
+            bit_depth: 8,
+        };
+        for q in [0, 60] {
+            let config = EncoderConfig::default().with_base_q_idx(q);
+            let mut encoder = SequenceEncoder::new(w as u32, h as u32, config);
+            let mut decoder = heifer_av1_dec::Decoder::new();
+            let mut parser = None;
+            for t in 0..3 {
+                let frame = encoder.encode_frame(planes).unwrap();
+                let parser = parser.get_or_insert_with(|| {
+                    heifer_av1_dec::FrameParser::from_config(&frame.sequence_header).unwrap()
+                });
+                let frames = parser.parse(&frame.frame_data).unwrap();
+                let picture = decoder.decode(&frames[0]).unwrap().unwrap();
+                assert!(picture.planes == frame.reconstruction, "q {q}, frame {t}");
             }
         }
     }
