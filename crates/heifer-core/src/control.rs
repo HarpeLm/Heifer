@@ -62,6 +62,11 @@ impl DecodeControl {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    /// The flag that [`cancel`](Self::cancel) sets, for decoders that only take one.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
     /// Attaches a progress callback invoked as tiles or frames finish decoding.
     #[must_use]
     pub fn with_progress<F>(mut self, callback: F) -> Self
