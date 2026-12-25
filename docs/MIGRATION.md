@@ -323,7 +323,8 @@ let bytes = heifer::encode(&image, &heifer::EncodeOptions::new().with_quality(80
 ```
 
 Build options with `EncodeOptions::new().with_*` (`quality`, `max_threads`, `keyframe_interval`,
-`b_frames`, `speed`). Keeping the original metadata is one more call:
+`b_frames`, `speed`). Sequences have no B-frames by default, as macOS does not show those that have
+some. Keeping the original metadata is one more call:
 
 ```rust
 let (image, meta) = (heifer::decode(&bytes)?, heifer::read_metadata(&bytes)?);
@@ -342,10 +343,13 @@ let exact = heifer::encode_rgb8(
     w, h, &rgb, &options.with_format(heifer::EncodeFormat::Lossless))?;
 ```
 
-Every encoding function follows `EncodeOptions::format`, 4:2:0 by default.
+Every encoding function follows `EncodeOptions::format`, 4:2:0 by default. HEIC files hold 10 bits
+per sample at most: lossless coding of an image that needs more is an error, unless
+`with_bit_depth(10)` accepts the loss. PNG and TIFF files keep 16 bits.
 
 The pixels of a decoded image are already upright, so `encode_with_metadata` rewrites the
-EXIF orientation tag to `1`; no viewer will rotate the result twice.
+EXIF orientation tag to `1`; no viewer will rotate the result twice. `HeifEncoder`, for the `image`
+crate, takes pixels as stored: its HEIC and AVIF files are shown as the EXIF orientation says.
 
 ## The `image` crate hooks
 
