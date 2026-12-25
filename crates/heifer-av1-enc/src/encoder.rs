@@ -1889,7 +1889,12 @@ mod tests {
                 if q == 0 && format == Yuv422 {
                     continue; // AV1 lossless uses 4:4:4, 4:2:0, or monochrome.
                 }
-                let speed = [SpeedPreset::Fast, SpeedPreset::Medium, SpeedPreset::Slow][i % 3];
+                let speed = [
+                    SpeedPreset::Fast,
+                    SpeedPreset::Medium,
+                    SpeedPreset::Slow,
+                    SpeedPreset::Thorough,
+                ][(i + usize::from(q) % 7) % 4];
                 let (cw, ch) = match format {
                     Yuv444 => (w, h),
                     Yuv422 => (w.div_ceil(2), h),
@@ -1981,6 +1986,61 @@ mod tests {
                 assert!(all < part * 2, "{speed:?} q {q}: {part}, then {all} bytes");
             }
         }
+    }
+
+    /// Chroma predicted from luma reads the area of the transforms chosen, not of the last tried.
+    #[test]
+    fn chroma_follows_the_chosen_luma_at_the_edges() {
+        let y: Vec<u16> = gradient(19, 144, 1).iter().map(|v| v * 4).collect();
+        let u: Vec<u16> = gradient(10, 144, 1).iter().map(|v| v * 4).collect();
+        for speed in [
+            SpeedPreset::Medium,
+            SpeedPreset::Thorough,
+            SpeedPreset::Slow,
+        ] {
+            for q in [200, 232, 240, 250] {
+                let planes = Planes {
+                    y: &y,
+                    chroma: Some((&u, &u)),
+                    bit_depth: 10,
+                };
+                let config = EncoderConfig::default()
+                    .with_base_q_idx(q)
+                    .with_chroma_format(ChromaFormat::Yuv422)
+                    .with_speed(speed);
+                let image = encode_image(19, 144, planes, &config).unwrap();
+                assert!(
+                    decode(&image).planes == image.reconstruction,
+                    "{speed:?} q {q}"
+                );
+            }
+        }
+    }
+
+    /// The nearest positions of a short pattern are too near to be copied.
+    #[test]
+    fn copies_shrink_short_patterns() {
+        let tile: Vec<u16> = (0..64).map(|i| i * i * 7 % 11 * 20).collect();
+        let size = |w: usize, h: usize| {
+            let y: Vec<u16> = (0..w * h)
+                .map(|i| tile[i / w % 8 * 8 + i % w % 8])
+                .collect();
+            let planes = Planes {
+                y: &y,
+                chroma: None,
+                bit_depth: 8,
+            };
+            let config = EncoderConfig::default()
+                .with_base_q_idx(0)
+                .with_chroma_format(ChromaFormat::Monochrome)
+                .with_speed(SpeedPreset::Medium)
+                .with_threads(1);
+            let image = encode_image(w as u32, h as u32, planes, &config).unwrap();
+            assert_eq!(decode(&image).planes[0], y);
+            image.data.len()
+        };
+        let (part, all) = (size(512, 64), size(512, 512));
+        assert!(all < part * 2, "{part}, then {all} bytes");
     }
 
     /// In the first superblocks, the vectors are predicted another way.
