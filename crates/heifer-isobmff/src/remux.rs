@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::boxes::ConstructionMethod;
+use crate::file::image_meta;
 use crate::track::parse_tracks;
 use crate::writer::{full_box, make_box};
 use crate::{BoxIter, Error, FourCC, HeifFile, ItemId};
@@ -430,10 +431,7 @@ fn remux_item_metadata_reader_inner<'a, R: Read + Seek, W: Write>(
                 .map_or(&[][..], |(a, b)| &header_buf[a..b]),
         })
         .collect();
-    let meta_idx = top_boxes
-        .iter()
-        .position(|b| b.box_type.0 == *b"meta")
-        .ok_or(Error::MissingBox(FourCC(*b"meta")))?;
+    let meta_idx = meta_position(&top_boxes)?;
 
     let mut kept_file_ranges = Vec::new();
     let mut kept_idat_ranges = Vec::new();
@@ -789,10 +787,7 @@ fn remux_item_metadata_parsed<'a>(
             raw: &data[b.offset..end],
         });
     }
-    let meta_idx = top_boxes
-        .iter()
-        .position(|b| b.box_type.0 == *b"meta")
-        .ok_or(Error::MissingBox(FourCC(*b"meta")))?;
+    let meta_idx = meta_position(&top_boxes)?;
 
     // Collect all byte ranges belonging to kept items and sequence tracks so we never scrub any
     // shared range even on adversarial inputs.
@@ -1068,6 +1063,21 @@ fn remux_item_metadata_parsed<'a>(
         out.extend_from_slice(&extra_mdat_payload);
     }
     Ok(out)
+}
+
+/// The position of the `meta` box that [`HeifFile::parse`] reads.
+fn meta_position(boxes: &[TopBox<'_>]) -> Result<usize, Error> {
+    let mut positions = Vec::new();
+    let mut metas = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        if b.box_type.0 == *b"meta" {
+            positions.push(i);
+            metas.push(&b.raw[crate::read_box_header(b.raw)?.header_size as usize..]);
+        }
+    }
+    image_meta(&metas)
+        .map(|i| positions[i])
+        .ok_or(Error::MissingBox(FourCC(*b"meta")))
 }
 
 fn resolved_extent_len(offset: u64, length: u64, file_len: u64) -> Result<u64, Error> {
