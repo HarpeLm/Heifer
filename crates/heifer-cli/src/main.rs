@@ -1044,6 +1044,9 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
         let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
         let hdr = heifer::decode_hdr_with_options(&bytes, &opts, f32::INFINITY)
             .map_err(|e| e.to_string())?;
+        if hdr.gain_map_failed {
+            eprintln!("{}: damaged HDR gain map, left out", input.display());
+        }
         let out = match args.color_space {
             Some(ColorSpace::DisplayP3) => hdr.to_display_p3_rgba8_with(curve),
             _ => hdr.to_srgb_rgba8_with(curve),
