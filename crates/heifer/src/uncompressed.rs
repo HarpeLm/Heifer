@@ -199,6 +199,43 @@ fn unsupported(reason: &str) -> Error {
     Error::Unsupported(format!("uncompressed image {reason}"))
 }
 
+/// Collects at most `limit` bytes: the first one over it is an error, which stops the
+/// decompression.
+#[cfg(feature = "unci-compression")]
+struct Bounded {
+    bytes: Vec<u8>,
+    limit: usize,
+    /// A write was refused.
+    full: bool,
+}
+
+#[cfg(feature = "unci-compression")]
+impl Bounded {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            full: false,
+        }
+    }
+}
+
+#[cfg(feature = "unci-compression")]
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            self.full = true;
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn decompress_cmpc(
     file: &HeifFile<'_>,
     id: ItemId,
@@ -226,16 +263,13 @@ fn decompress_cmpc(
             b"zlib" => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(raw, max_output)
                 .map_err(|_| Error::Invalid("invalid zlib payload in `unci` item"))?,
             b"brot" => {
-                let mut out = Vec::new();
-                let mut reader = std::io::Cursor::new(raw);
-                brotli_decompressor::BrotliDecompress(&mut reader, &mut out)
-                    .map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
-                if out.len() > max_output {
-                    return Err(Error::Unsupported(
-                        "uncompressed image exceeds decompressed size limit".into(),
-                    ));
+                let mut out = Bounded::new(max_output);
+                let result = brotli_decompressor::BrotliDecompress(&mut &raw[..], &mut out);
+                if out.full {
+                    return Err(unsupported("exceeds decompressed size limit"));
                 }
-                out
+                result.map_err(|_| Error::Invalid("invalid brotli payload in `unci` item"))?;
+                out.bytes
             }
             _ => return Err(unsupported("with unknown generic compression type")),
         };
@@ -1140,4 +1174,21 @@ fn color_params_and_transfer(
             },
             None,
         )))
+}
+
+#[cfg(all(test, feature = "unci-compression"))]
+mod tests {
+    use super::Bounded;
+    use std::io::Write as _;
+
+    #[test]
+    fn the_first_byte_over_the_limit_is_refused() {
+        let mut out = Bounded::new(4);
+        out.write_all(&[1, 2, 3]).unwrap();
+        out.write_all(&[4]).unwrap();
+        assert!(!out.full);
+        out.write_all(&[5]).unwrap_err();
+        assert!(out.full);
+        assert_eq!(out.bytes, [1, 2, 3, 4]);
+    }
 }
