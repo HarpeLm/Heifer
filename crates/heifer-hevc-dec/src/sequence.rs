@@ -4,20 +4,35 @@
 //!
 //! [`SequenceDecoder::decode`] returns pictures in decoding order, and
 //! [`SequenceDecoder::decode_in_display_order`] in display order. P and B slices are
-//! supported, with short- and long-term reference pictures.
+//! supported, with short- and long-term reference pictures. Multi-view (MV-HEVC) access units
+//! are decoded with [`SequenceDecoder::decode_layers`].
 
 use crate::Error;
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck, picture_threads};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, split_annex_b};
-use crate::params::ParameterSets;
+use crate::params::{HrdParameters, ParameterSets, TimingInfo};
 use crate::recon::{Frame, Reconstructor};
-use crate::refs::{PocState, RefPic, build_ref_pic_list};
+use crate::refs::{PocState, RefPic, build_ref_pic_list_multilayer};
 use crate::scan::tiles_fit;
-use crate::sei::parse_picture_hash;
+use crate::sei::{PicTiming, parse_pic_timing, parse_picture_hash};
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
 use crate::syntax::{Picture, decode_slice_segment};
 use crate::wavefront;
+
+/// A decoded picture of one layer/view returned by [`SequenceDecoder::decode_layers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LayerFrame {
+    /// `nuh_layer_id` of the decoded picture (`0` for the base view).
+    pub layer_id: u8,
+    /// `ViewId` from the VPS extension (falls back to `layer_id` when absent).
+    pub view_id: u16,
+    /// `PicOrderCntVal` of the picture.
+    pub poc: i32,
+    /// Decoded picture, cropped to its conformance window.
+    pub frame: Frame,
+}
 
 /// A decoded picture kept for reference.
 #[derive(Debug, Clone)]
@@ -31,6 +46,15 @@ struct DecodedPicture {
     long_term: bool,
 }
 
+/// Per-layer DPB and POC state for non-base layers (`nuh_layer_id > 0`).
+#[derive(Debug, Default)]
+struct LayerState {
+    poc: PocState,
+    dpb: Vec<DecodedPicture>,
+    started: bool,
+    skip_rasl: bool,
+}
+
 /// Decodes the pictures of an HEVC sequence one at a time, in decoding order.
 #[derive(Debug, Default)]
 pub struct SequenceDecoder {
@@ -42,13 +66,21 @@ pub struct SequenceDecoder {
     started: bool,
     /// The last IRAP picture started a new sequence, so its RASL pictures cannot be decoded.
     skip_rasl: bool,
+    /// Extra per-layer state for multi-view (MV-HEVC) streams; empty for single-layer.
+    extra_layers: Vec<(u8, LayerState)>,
+    /// Active base-layer SPS ID, for metadata getters.
+    active_base_sps: Option<u8>,
+    /// `pic_timing` SEI parsed from the most recently decoded base-layer picture.
+    last_pic_timing: Option<PicTiming>,
+    /// Result of the decoded picture hash check for the most recently decoded base-layer picture.
+    last_hash_check: Option<&'static str>,
     /// Decoded pictures waiting to be output in display order: POC, `PicLatencyCount` and
     /// cropped picture.
     pending: Vec<(i32, u32, Frame)>,
+    /// Decoded multi-layer access units waiting to be output in display order.
+    pending_layers: Vec<(i32, u32, Vec<LayerFrame>)>,
     /// Facts about the last decoded picture, for output in display order.
     last: LastPicture,
-    /// Kind of decoded picture hash verified for the most recently decoded picture, if any.
-    last_hash_check: Option<&'static str>,
 }
 
 /// The last decoded picture: its POC, whether it started a new coded video sequence, whether
@@ -92,6 +124,11 @@ impl SequenceDecoder {
         self.dpb.clear();
         self.poc = PocState::default();
         self.started = false;
+        self.skip_rasl = false;
+        self.extra_layers.clear();
+        self.pending.clear();
+        self.pending_layers.clear();
+        self.last_pic_timing = None;
         self.last_hash_check = None;
     }
 
@@ -103,9 +140,72 @@ impl SequenceDecoder {
         }
     }
 
+    fn base_sps(&self) -> Option<&crate::params::Sps> {
+        if let Some(id) = self.active_base_sps
+            && let Some(sps) = self.sets.sps[usize::from(id)].as_ref()
+        {
+            return Some(sps);
+        }
+        self.sets.sps.iter().find_map(Option::as_ref)
+    }
+
+    /// Timing information from the active SPS VUI, falling back to its VPS.
+    pub fn timing_info(&self) -> Option<TimingInfo> {
+        let sps = self.base_sps()?;
+        sps.vui
+            .as_ref()
+            .and_then(|v| v.timing_info)
+            .or_else(|| self.sets.vps_of(sps).and_then(|v| v.timing_info))
+    }
+
+    /// HRD parameters from the active SPS VUI, falling back to its VPS.
+    pub fn hrd_parameters(&self) -> Option<&HrdParameters> {
+        let sps = self.base_sps()?;
+        sps.vui
+            .as_ref()
+            .and_then(|v| v.hrd.as_ref())
+            .or_else(|| self.sets.vps_of(sps).and_then(|v| v.hrd.as_ref()))
+    }
+
+    /// `field_seq_flag` from the active SPS VUI (false when absent).
+    pub fn field_seq(&self) -> bool {
+        self.base_sps()
+            .and_then(|s| s.vui.as_ref())
+            .is_some_and(|v| v.field_seq_flag)
+    }
+
+    /// `frame_field_info_present_flag` from the active SPS VUI (false when absent).
+    pub fn frame_field_info_present(&self) -> bool {
+        self.base_sps()
+            .and_then(|s| s.vui.as_ref())
+            .is_some_and(|v| v.frame_field_info_present_flag)
+    }
+
+    /// `pic_timing` SEI parsed from the most recently decoded base-layer picture, if present.
+    pub fn last_pic_timing(&self) -> Option<PicTiming> {
+        self.last_pic_timing
+    }
+
+    /// Available `(layer_id, view_id)` pairs signalled in the active VPS extension.
+    pub fn view_ids(&self) -> Vec<(u8, u16)> {
+        let Some(sps) = self.base_sps() else {
+            return Vec::new();
+        };
+        let Some(ext) = self.sets.vps_of(sps).and_then(|v| v.extension.as_ref()) else {
+            return Vec::new();
+        };
+        ext.layer_ids
+            .iter()
+            .map(|&lid| (lid, ext.view_id_of(lid)))
+            .collect()
+    }
+
     /// Decodes the next picture. `stream` is an Annex B stream holding the NAL units of one
     /// picture (an access unit), parameter sets included if any; the picture is returned
     /// cropped to its conformance window.
+    ///
+    /// For multi-view (MV-HEVC) access units, decodes only the base layer (`layer_id == 0`);
+    /// use [`decode_layers`](Self::decode_layers) to decode all views.
     pub fn decode(&mut self, stream: &[u8]) -> Result<Frame, Error> {
         self.decode_or_skip(stream)?.ok_or(Error::Unimplemented(
             "RASL picture after a random access point (its references are missing)",
@@ -127,7 +227,7 @@ impl SequenceDecoder {
         }
         let first = nals
             .iter()
-            .find(|n| n.header.unit_type.is_slice())
+            .find(|n| n.header.unit_type.is_slice() && n.header.layer_id == 0)
             .ok_or(Error::Invalid("no slice in access unit"))?;
         let nal_type = match first.header.unit_type {
             NalUnitType::IrapSlice(t) | NalUnitType::OtherSlice(t) => t,
@@ -135,10 +235,8 @@ impl SequenceDecoder {
         };
         let irap = matches!(first.header.unit_type, NalUnitType::IrapSlice(_));
         let header = SliceHeader::parse(&first.rbsp, &first.header, &self.sets, None)?;
-        // IDR and BLA pictures always start a sequence; a CRA picture does at the start. A
-        // stream may also start at an intra picture that is not a random access point (image
-        // sequences mark such pictures as sync samples): its POC then serves as the origin.
-        let intra_start = !self.started && !irap && slices_are_intra(&nals, &self.sets, &header)?;
+        let intra_start =
+            !self.started && !irap && slices_are_intra_layer(&nals, &self.sets, &header, 0)?;
         let new_sequence = (irap && (nal_type != 21 || !self.started)) || intra_start;
         let output = header.pic_output_flag;
         if !self.started && !irap && !intra_start {
@@ -156,6 +254,7 @@ impl SequenceDecoder {
         let (pps, sps) = self
             .sets
             .get(usize::from(header.slice_pic_parameter_set_id))?;
+        self.active_base_sps = Some(sps.sps_seq_parameter_set_id);
         let max_pixels = if self.options.max_pixels == 0 {
             DEFAULT_MAX_PIXELS
         } else {
@@ -176,6 +275,23 @@ impl SequenceDecoder {
                 ));
             }
         }
+        let ff_present = sps
+            .vui
+            .as_ref()
+            .is_some_and(|v| v.frame_field_info_present_flag);
+        self.last_pic_timing = None;
+        if ff_present {
+            for nal in nals
+                .iter()
+                .take_while(|n| !n.header.unit_type.is_slice())
+                .filter(|n| n.header.unit_type == NalUnitType::PrefixSei && n.header.layer_id == 0)
+            {
+                if let Some(pt) = parse_pic_timing(&nal.rbsp, true)? {
+                    self.last_pic_timing = Some(pt);
+                    break;
+                }
+            }
+        }
         let poc = self.poc.next(
             header.slice_pic_order_cnt_lsb,
             sps.log2_max_pic_order_cnt_lsb,
@@ -183,67 +299,23 @@ impl SequenceDecoder {
             PocState::is_prev_tid0_candidate(nal_type, first.header.temporal_id),
         );
 
-        // Reference picture set (§8.3.2): keep only the pictures it lists, and mark its
-        // long-term pictures.
-        if new_sequence {
-            self.dpb.clear();
-        } else {
-            let mut long_term = Vec::new();
-            for lt in &header.long_term_refs {
-                match find_long_term(&self.dpb, lt, poc, &header, sps.log2_max_pic_order_cnt_lsb) {
-                    Some(slot) => long_term.push(slot),
-                    None if lt.used_by_curr_pic => {
-                        return Err(Error::Invalid(
-                            "long-term reference picture is not in the decoded picture buffer",
-                        ));
-                    }
-                    None => {}
-                }
-            }
-            let short_term: Vec<i32> = header
-                .st_rps
-                .negative
-                .iter()
-                .chain(&header.st_rps.positive)
-                .map(|r| poc.wrapping_add(r.delta_poc))
-                .collect();
-            let mut slot = 0;
-            self.dpb.retain_mut(|p| {
-                let lt = long_term.contains(&slot);
-                slot += 1;
-                p.long_term |= lt;
-                lt || (!p.long_term && short_term.contains(&p.poc))
-            });
-        }
-        if self.dpb.iter().any(|p| p.poc == poc) {
-            return Err(Error::Invalid("two pictures with the same POC"));
-        }
-        // MaxDpbSize is at most 16 (§A.4.2), the current picture included. Reference sets alone
-        // can keep up to 96 pictures, each up to the size limit.
-        if self.dpb.len() >= 16 {
-            return Err(Error::Invalid(
-                "more than 16 pictures in the decoded picture buffer",
-            ));
-        }
+        update_dpb(
+            &mut self.dpb,
+            new_sequence,
+            &header,
+            poc,
+            sps.log2_max_pic_order_cnt_lsb,
+        )?;
 
-        let (frame, motion) = self.decode_slices(&units, &nals, poc)?;
-        // The decoded picture hash, sent in a suffix SEI after the slices (uncropped picture).
-        if self.options.verify_hash && !self.options.skip_loop_filters {
-            let components = if sps.chroma_format_idc == 0 { 1 } else { 3 };
-            for nal in nals
-                .iter()
-                .skip_while(|n| !n.header.unit_type.is_slice())
-                .filter(|n| n.header.unit_type == NalUnitType::SuffixSei)
-            {
-                if let Some(expected) = parse_picture_hash(&nal.rbsp, components)? {
-                    if expected.compute_like(&frame) != expected {
-                        return Err(Error::HashMismatch(expected.kind()));
-                    }
-                    self.last_hash_check = Some(expected.kind());
-                    break;
-                }
-            }
-        }
+        let (frame, motion) = self.decode_slices(&units, &nals, poc, 0, &self.dpb, &[])?;
+        self.last_hash_check = verify_layer_hash(
+            &nals,
+            0,
+            sps.chroma_format_idc,
+            &frame,
+            self.options.verify_hash,
+            self.options.skip_loop_filters,
+        )?;
         let cropped = if sps.conf_win_offsets == [0; 4] {
             frame.clone()
         } else {
@@ -252,8 +324,6 @@ impl SequenceDecoder {
         self.last = LastPicture {
             poc,
             new_sequence,
-            // For an IRAP picture that starts a sequence: always for a CRA picture, else as
-            // signalled (§C.5.2.2).
             drop_prior: irap
                 && new_sequence
                 && (nal_type == 21 || header.no_output_of_prior_pics_flag),
@@ -270,7 +340,6 @@ impl SequenceDecoder {
             motion,
             long_term: false,
         });
-        // After an end of sequence NAL unit, the next picture starts a new sequence.
         if nals
             .iter()
             .any(|n| n.header.unit_type == NalUnitType::Other(36))
@@ -278,6 +347,390 @@ impl SequenceDecoder {
             self.started = false;
         }
         Ok(Some(cropped))
+    }
+
+    /// Decodes all layers/views of an access unit (MV-HEVC) in layer order.
+    ///
+    /// For single-layer access units, returns a single-element `Vec` with `layer_id == 0`.
+    /// Returns [`Error::Unimplemented`] if an inter-layer reference has different dimensions,
+    /// bit depth or chroma format than the current layer (SHVC spatial resampling).
+    pub fn decode_layers(&mut self, stream: &[u8]) -> Result<Vec<LayerFrame>, Error> {
+        self.last_hash_check = None;
+        let units: Vec<&[u8]> = split_annex_b(stream).collect();
+        let nals: Vec<NalUnit<'_>> = units
+            .iter()
+            .map(|nal| NalUnit::parse(nal))
+            .collect::<Result<_, _>>()?;
+        let mut layer_order: Vec<u8> = Vec::new();
+        for nal in &nals {
+            if nal.header.unit_type.is_slice() {
+                if !layer_order.contains(&nal.header.layer_id) {
+                    layer_order.push(nal.header.layer_id);
+                }
+            } else {
+                self.sets.add(nal)?;
+            }
+        }
+        if layer_order.is_empty() {
+            return Err(Error::Invalid("no slice in access unit"));
+        }
+
+        let mut au_decoded: Vec<(u8, DecodedPicture)> = Vec::with_capacity(layer_order.len());
+        let mut out: Vec<LayerFrame> = Vec::with_capacity(layer_order.len());
+        let mut last_from: Option<LastPicture> = None;
+
+        for layer_id in layer_order {
+            let first = nals
+                .iter()
+                .find(|n| n.header.unit_type.is_slice() && n.header.layer_id == layer_id)
+                .expect("layer has at least one slice");
+            let nal_type = match first.header.unit_type {
+                NalUnitType::IrapSlice(t) | NalUnitType::OtherSlice(t) => t,
+                _ => unreachable!("a slice NAL unit"),
+            };
+            let irap = matches!(first.header.unit_type, NalUnitType::IrapSlice(_));
+            let header = SliceHeader::parse(&first.rbsp, &first.header, &self.sets, None)?;
+            let started = self.layer_started(layer_id);
+            let intra_start =
+                !started && !irap && slices_are_intra_layer(&nals, &self.sets, &header, layer_id)?;
+            let new_sequence = (irap && (nal_type != 21 || !started)) || intra_start;
+            let output = header.pic_output_flag;
+            if !started && !irap && !intra_start {
+                return Err(Error::Invalid(
+                    "sequence does not start with a random access picture",
+                ));
+            }
+            if irap || intra_start {
+                self.set_layer_started(layer_id, true, new_sequence);
+            } else if (nal_type == 8 || nal_type == 9) && self.layer_skip_rasl(layer_id) {
+                continue;
+            }
+
+            let (pps, sps) = self
+                .sets
+                .get(usize::from(header.slice_pic_parameter_set_id))?;
+            let max_pixels = if self.options.max_pixels == 0 {
+                DEFAULT_MAX_PIXELS
+            } else {
+                self.options.max_pixels
+            };
+            if u64::from(sps.pic_width_in_luma_samples) * u64::from(sps.pic_height_in_luma_samples)
+                > max_pixels
+            {
+                return Err(Error::Unimplemented(
+                    "picture larger than the configured size limit",
+                ));
+            }
+            if let Some(tiles) = &pps.tiles {
+                let (width, height) = sps.pic_size_in_ctbs();
+                if !tiles_fit(tiles, width, height) {
+                    return Err(Error::Invalid(
+                        "tile layout does not match the picture size",
+                    ));
+                }
+            }
+            let sps_id = sps.sps_seq_parameter_set_id;
+            let ff_present = sps
+                .vui
+                .as_ref()
+                .is_some_and(|v| v.frame_field_info_present_flag);
+            let log2_max_poc_lsb = sps.log2_max_pic_order_cnt_lsb;
+            let conf_win = sps.conf_win_offsets;
+            let chroma_fmt = sps.chroma_format_idc;
+            let bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
+            let coded_size = (
+                sps.pic_width_in_luma_samples,
+                sps.pic_height_in_luma_samples,
+            );
+            let view_id = self
+                .sets
+                .vps_of(sps)
+                .and_then(|v| v.extension.as_ref())
+                .map_or(u16::from(layer_id), |e| e.view_id_of(layer_id));
+            let view_orders = self
+                .sets
+                .vps_of(sps)
+                .and_then(|v| v.extension.as_ref())
+                .map(|e| {
+                    let base = e.view_order_of(0);
+                    let curr = e.view_order_of(layer_id);
+                    (base, curr, e.clone())
+                });
+            if layer_id == 0 {
+                self.active_base_sps = Some(sps_id);
+                self.last_pic_timing = None;
+                if ff_present {
+                    for nal in nals.iter().filter(|n| {
+                        n.header.unit_type == NalUnitType::PrefixSei && n.header.layer_id == 0
+                    }) {
+                        if let Some(pt) = parse_pic_timing(&nal.rbsp, true)? {
+                            self.last_pic_timing = Some(pt);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let poc = self.layer_poc_next(
+                layer_id,
+                header.slice_pic_order_cnt_lsb,
+                log2_max_poc_lsb,
+                new_sequence,
+                PocState::is_prev_tid0_candidate(nal_type, first.header.temporal_id),
+            );
+
+            // Validate and collect inter-layer reference pictures decoded earlier in this AU.
+            let mut il_refs: Vec<(u8, bool, &DecodedPicture)> = Vec::new();
+            for &ref_lid in &header.active_ref_layer_ids {
+                let Some((_, ref_pic)) = au_decoded.iter().find(|(lid, _)| *lid == ref_lid) else {
+                    return Err(Error::Invalid(
+                        "inter-layer reference picture is not present in access unit",
+                    ));
+                };
+                if ref_pic.frame.widths[0] != coded_size.0
+                    || ref_pic.frame.heights[0] != coded_size.1
+                    || ref_pic.frame.bit_depth != bit_depth
+                    || ref_pic.frame.chroma_format != chroma_fmt
+                {
+                    return Err(Error::Unimplemented(
+                        "inter-layer spatial resampling (SHVC)",
+                    ));
+                }
+                let in_il0 = match &view_orders {
+                    Some((base_vo, curr_vo, ext)) => {
+                        let ref_vo = ext.view_order_of(ref_lid);
+                        ref_vo == *curr_vo
+                            || (*curr_vo >= *base_vo && ref_vo < *curr_vo)
+                            || (*curr_vo < *base_vo && ref_vo > *curr_vo)
+                    }
+                    None => true,
+                };
+                il_refs.push((ref_lid, in_il0, ref_pic));
+            }
+            let il_slice: Vec<(bool, &DecodedPicture)> = il_refs
+                .into_iter()
+                .map(|(_, in_il0, pic)| (in_il0, pic))
+                .collect();
+
+            let (frame, motion) = {
+                if layer_id == 0 {
+                    update_dpb(&mut self.dpb, new_sequence, &header, poc, log2_max_poc_lsb)?;
+                    self.decode_slices(&units, &nals, poc, 0, &self.dpb, &il_slice)?
+                } else {
+                    let pos = self.ensure_extra_layer(layer_id);
+                    update_dpb(
+                        &mut self.extra_layers[pos].1.dpb,
+                        new_sequence,
+                        &header,
+                        poc,
+                        log2_max_poc_lsb,
+                    )?;
+                    self.decode_slices(
+                        &units,
+                        &nals,
+                        poc,
+                        layer_id,
+                        &self.extra_layers[pos].1.dpb,
+                        &il_slice,
+                    )?
+                }
+            };
+            let verified = verify_layer_hash(
+                &nals,
+                layer_id,
+                chroma_fmt,
+                &frame,
+                self.options.verify_hash,
+                self.options.skip_loop_filters,
+            )?;
+            if layer_id == 0 {
+                self.last_hash_check = verified;
+            }
+
+            let (_, sps_ro) = self
+                .sets
+                .get(usize::from(header.slice_pic_parameter_set_id))?;
+            let cropped = if conf_win == [0; 4] {
+                frame.clone()
+            } else {
+                frame.cropped(sps_ro)
+            };
+            if layer_id == 0 || last_from.is_none() {
+                last_from = Some(LastPicture {
+                    poc,
+                    new_sequence,
+                    drop_prior: irap
+                        && new_sequence
+                        && (nal_type == 21 || header.no_output_of_prior_pics_flag),
+                    output,
+                    max_num_reorder: sps_ro.max_num_reorder_pics as usize,
+                    max_dec_pic_buffering: sps_ro.max_dec_pic_buffering as usize,
+                    max_latency: (sps_ro.max_latency_increase_plus1 != 0).then(|| {
+                        sps_ro
+                            .max_num_reorder_pics
+                            .saturating_add(sps_ro.max_latency_increase_plus1 - 1)
+                    }),
+                });
+            }
+            let stored = DecodedPicture {
+                poc,
+                frame,
+                motion,
+                long_term: false,
+            };
+            au_decoded.push((layer_id, stored.clone()));
+            if layer_id == 0 {
+                self.dpb.push(stored);
+            } else {
+                let pos = self.ensure_extra_layer(layer_id);
+                self.extra_layers[pos].1.dpb.push(stored);
+            }
+            out.push(LayerFrame {
+                layer_id,
+                view_id,
+                poc,
+                frame: cropped,
+            });
+        }
+
+        if let Some(last) = last_from {
+            self.last = last;
+        }
+        if nals
+            .iter()
+            .any(|n| n.header.unit_type == NalUnitType::Other(36))
+        {
+            self.started = false;
+            for (_, state) in &mut self.extra_layers {
+                state.started = false;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Like [`decode_layers`](Self::decode_layers), but outputs decoded multi-layer access units
+    /// in display order. Call [`flush_layers`](Self::flush_layers) after the last access unit.
+    pub fn decode_layers_in_display_order(
+        &mut self,
+        stream: &[u8],
+    ) -> Result<Vec<Vec<LayerFrame>>, Error> {
+        let layers = self.decode_layers(stream)?;
+        let last = self.last;
+        let mut out = Vec::new();
+        if last.drop_prior {
+            self.pending_layers.clear();
+        } else if last.new_sequence {
+            out = self.flush_layers();
+        } else {
+            loop {
+                let refs_len = self.dpb.len().saturating_sub(1);
+                let refs = &self.dpb[..refs_len];
+                let waiting_only = self
+                    .pending_layers
+                    .iter()
+                    .filter(|p| !refs.iter().any(|r| r.poc == p.0))
+                    .count();
+                let fullness = refs.len() + waiting_only;
+                if self.pending_layers.is_empty()
+                    || !(self.pending_layers.len() > last.max_num_reorder
+                        || self.layers_latency_exceeded(last.max_latency)
+                        || fullness >= last.max_dec_pic_buffering)
+                {
+                    break;
+                }
+                out.push(self.pop_first_layers());
+            }
+        }
+        if last.output && !layers.is_empty() {
+            for p in &mut self.pending_layers {
+                p.1 += 1;
+            }
+            self.pending_layers.push((last.poc, 0, layers));
+        }
+        while !self.pending_layers.is_empty()
+            && (self.pending_layers.len() > last.max_num_reorder
+                || self.layers_latency_exceeded(last.max_latency))
+        {
+            out.push(self.pop_first_layers());
+        }
+        Ok(out)
+    }
+
+    /// Outputs all multi-layer access units still waiting in display order.
+    pub fn flush_layers(&mut self) -> Vec<Vec<LayerFrame>> {
+        let mut out = Vec::with_capacity(self.pending_layers.len());
+        while !self.pending_layers.is_empty() {
+            out.push(self.pop_first_layers());
+        }
+        out
+    }
+
+    fn ensure_extra_layer(&mut self, layer_id: u8) -> usize {
+        if let Some(pos) = self
+            .extra_layers
+            .iter()
+            .position(|(lid, _)| *lid == layer_id)
+        {
+            pos
+        } else {
+            self.extra_layers.push((layer_id, LayerState::default()));
+            self.extra_layers.len() - 1
+        }
+    }
+
+    fn layer_started(&self, layer_id: u8) -> bool {
+        if layer_id == 0 {
+            self.started
+        } else {
+            self.extra_layers
+                .iter()
+                .find(|(lid, _)| *lid == layer_id)
+                .is_some_and(|(_, s)| s.started)
+        }
+    }
+
+    fn layer_skip_rasl(&self, layer_id: u8) -> bool {
+        if layer_id == 0 {
+            self.skip_rasl
+        } else {
+            self.extra_layers
+                .iter()
+                .find(|(lid, _)| *lid == layer_id)
+                .is_some_and(|(_, s)| s.skip_rasl)
+        }
+    }
+
+    fn set_layer_started(&mut self, layer_id: u8, started: bool, skip_rasl: bool) {
+        if layer_id == 0 {
+            self.started = started;
+            self.skip_rasl = skip_rasl;
+        } else {
+            let pos = self.ensure_extra_layer(layer_id);
+            self.extra_layers[pos].1.started = started;
+            self.extra_layers[pos].1.skip_rasl = skip_rasl;
+        }
+    }
+
+    fn layer_poc_next(
+        &mut self,
+        layer_id: u8,
+        poc_lsb: u32,
+        log2_max_poc_lsb: u8,
+        new_sequence: bool,
+        prev_tid0_candidate: bool,
+    ) -> i32 {
+        if layer_id == 0 {
+            self.poc
+                .next(poc_lsb, log2_max_poc_lsb, new_sequence, prev_tid0_candidate)
+        } else {
+            let pos = self.ensure_extra_layer(layer_id);
+            self.extra_layers[pos].1.poc.next(
+                poc_lsb,
+                log2_max_poc_lsb,
+                new_sequence,
+                prev_tid0_candidate,
+            )
+        }
     }
 
     /// Like [`decode`](Self::decode), but returns pictures in display order, with the output
@@ -337,6 +790,10 @@ impl SequenceDecoder {
         max_latency.is_some_and(|max| self.pending.iter().any(|p| p.1 >= max))
     }
 
+    fn layers_latency_exceeded(&self, max_latency: Option<u32>) -> bool {
+        max_latency.is_some_and(|max| self.pending_layers.iter().any(|p| p.1 >= max))
+    }
+
     /// The pictures still waiting for output, in display order (see
     /// [`decode_in_display_order`](Self::decode_in_display_order)).
     pub fn flush(&mut self) -> Vec<Frame> {
@@ -355,14 +812,23 @@ impl SequenceDecoder {
         self.pending.remove(i).2
     }
 
-    /// Decodes the slices of the current picture, whose POC is `poc`: `nals`, from `units`.
+    fn pop_first_layers(&mut self) -> Vec<LayerFrame> {
+        let i = (0..self.pending_layers.len())
+            .min_by_key(|&i| self.pending_layers[i].0)
+            .expect("a waiting access unit");
+        self.pending_layers.remove(i).2
+    }
+
+    /// Decodes the slices of `layer_id` in the current picture, whose POC is `poc`.
     fn decode_slices(
         &self,
         units: &[&[u8]],
         nals: &[NalUnit<'_>],
         poc: i32,
+        layer_id: u8,
+        dpb: &[DecodedPicture],
+        il_refs: &[(bool, &DecodedPicture)],
     ) -> Result<(Frame, MotionField), Error> {
-        let dpb = &self.dpb;
         let pictures: Vec<RefPic> = dpb
             .iter()
             .enumerate()
@@ -372,10 +838,27 @@ impl SequenceDecoder {
                 long_term: p.long_term,
             })
             .collect();
+        let all_pics: Vec<&DecodedPicture> =
+            dpb.iter().chain(il_refs.iter().map(|(_, p)| *p)).collect();
+        let mut il0: Vec<RefPic> = Vec::new();
+        let mut il1: Vec<RefPic> = Vec::new();
+        for (i, &(in_il0, _)) in il_refs.iter().enumerate() {
+            let rp = RefPic {
+                slot: dpb.len() + i,
+                poc,
+                long_term: true,
+            };
+            if in_il0 {
+                il0.push(rp);
+            } else {
+                il1.push(rp);
+            }
+        }
+
         let mut state: Option<(Picture<'_>, Reconstructor<'_>)> = None;
         let mut previous: Option<SliceHeader> = None;
         for (unit, nal) in units.iter().zip(nals) {
-            if !nal.header.unit_type.is_slice() {
+            if !nal.header.unit_type.is_slice() || nal.header.layer_id != layer_id {
                 continue;
             }
             let first_in_pic = nal.rbsp.first().is_some_and(|b| b & 0x80 != 0);
@@ -396,7 +879,7 @@ impl SequenceDecoder {
             recon.start_slice(&header);
             recon.threads = picture_threads(sps, self.options.max_threads);
 
-            // Reference picture lists (§8.3.4) and the collocated picture (§8.5.3.2.8).
+            // Reference picture lists (§8.3.4 / §G.8.3.4) and collocated picture (§8.5.3.2.8).
             let inter = header.slice_type != SliceType::I;
             let mut lists: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
             if inter {
@@ -421,12 +904,14 @@ impl SequenceDecoder {
                     1
                 };
                 for l in 0..used {
-                    lists[l] = build_ref_pic_list(
+                    lists[l] = build_ref_pic_list_multilayer(
                         l,
                         poc,
                         &header.st_rps,
                         &pictures,
                         &lt_curr,
+                        &il0,
+                        &il1,
                         num[l],
                         entries[l],
                     )?;
@@ -436,7 +921,7 @@ impl SequenceDecoder {
                 [0, 1].map(|l| {
                     lists[l]
                         .iter()
-                        .map(|r| (&dpb[r.slot].frame, r.poc, r.long_term))
+                        .map(|r| (&all_pics[r.slot].frame, r.poc, r.long_term))
                         .collect()
                 }),
                 [header.pred_weights.clone(), header.pred_weights_l1.clone()],
@@ -450,7 +935,7 @@ impl SequenceDecoder {
                 let r = lists[from]
                     .get(usize::from(header.collocated_ref_idx))
                     .ok_or(Error::Invalid("collocated_ref_idx out of range"))?;
-                col = Some(&dpb[r.slot].motion);
+                col = Some(&all_pics[r.slot].motion);
             }
             let refs = SliceRefs {
                 poc,
@@ -470,8 +955,6 @@ impl SequenceDecoder {
             let rows = (recon.threads > 1)
                 .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
                 .flatten();
-            // As for a still picture, decoding in order tells what is wrong with the rows, if
-            // anything.
             if rows.is_some_and(|rows| wavefront::decode(recon, &header, qp, &rows, refs).is_ok()) {
                 pic.decoded_ctbs = pic.layout.width * pic.layout.height;
             } else {
@@ -491,6 +974,83 @@ impl SequenceDecoder {
         }
         Ok(recon.finish_with_motion(self.options.skip_loop_filters, poc))
     }
+}
+
+/// Applies reference picture set marking (§8.3.2) to one layer's DPB.
+fn update_dpb(
+    dpb: &mut Vec<DecodedPicture>,
+    new_sequence: bool,
+    header: &SliceHeader,
+    poc: i32,
+    log2_max_poc_lsb: u8,
+) -> Result<(), Error> {
+    if new_sequence {
+        dpb.clear();
+    } else {
+        let mut long_term = Vec::new();
+        for lt in &header.long_term_refs {
+            match find_long_term(dpb, lt, poc, header, log2_max_poc_lsb) {
+                Some(slot) => long_term.push(slot),
+                None if lt.used_by_curr_pic => {
+                    return Err(Error::Invalid(
+                        "long-term reference picture is not in the decoded picture buffer",
+                    ));
+                }
+                None => {}
+            }
+        }
+        let short_term: Vec<i32> = header
+            .st_rps
+            .negative
+            .iter()
+            .chain(&header.st_rps.positive)
+            .map(|r| poc.wrapping_add(r.delta_poc))
+            .collect();
+        let mut slot = 0;
+        dpb.retain_mut(|p| {
+            let lt = long_term.contains(&slot);
+            slot += 1;
+            p.long_term |= lt;
+            lt || (!p.long_term && short_term.contains(&p.poc))
+        });
+    }
+    if dpb.iter().any(|p| p.poc == poc) {
+        return Err(Error::Invalid("two pictures with the same POC"));
+    }
+    if dpb.len() >= 16 {
+        return Err(Error::Invalid(
+            "more than 16 pictures in the decoded picture buffer",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies the suffix SEI decoded picture hash for `layer_id`, if requested.
+fn verify_layer_hash(
+    nals: &[NalUnit<'_>],
+    layer_id: u8,
+    chroma_format_idc: u8,
+    frame: &Frame,
+    verify_hash: bool,
+    skip_loop_filters: bool,
+) -> Result<Option<&'static str>, Error> {
+    if !verify_hash || skip_loop_filters {
+        return Ok(None);
+    }
+    let components = if chroma_format_idc == 0 { 1 } else { 3 };
+    for nal in nals
+        .iter()
+        .skip_while(|n| !n.header.unit_type.is_slice())
+        .filter(|n| n.header.unit_type == NalUnitType::SuffixSei && n.header.layer_id == layer_id)
+    {
+        if let Some(expected) = parse_picture_hash(&nal.rbsp, components)? {
+            if expected.compute_like(frame) != expected {
+                return Err(Error::HashMismatch(expected.kind()));
+            }
+            return Ok(Some(expected.kind()));
+        }
+    }
+    Ok(None)
 }
 
 /// The DPB slot of the long-term picture `lt` of the current picture (POC `poc`): the
@@ -513,11 +1073,12 @@ fn find_long_term(
     })
 }
 
-/// Whether every slice of the access unit is an I slice.
-fn slices_are_intra(
+/// Whether every slice of `layer_id` in the access unit is an I slice.
+fn slices_are_intra_layer(
     nals: &[NalUnit<'_>],
     sets: &ParameterSets,
     first: &SliceHeader,
+    layer_id: u8,
 ) -> Result<bool, Error> {
     if first.slice_type != SliceType::I {
         return Ok(false);
@@ -525,7 +1086,7 @@ fn slices_are_intra(
     let mut previous = first.clone();
     for nal in nals
         .iter()
-        .filter(|n| n.header.unit_type.is_slice())
+        .filter(|n| n.header.unit_type.is_slice() && n.header.layer_id == layer_id)
         .skip(1)
     {
         let header = SliceHeader::parse(&nal.rbsp, &nal.header, sets, Some(&previous))?;
