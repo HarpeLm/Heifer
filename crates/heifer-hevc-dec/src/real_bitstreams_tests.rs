@@ -364,6 +364,32 @@ fn decoding_matches_ffmpeg_with_loop_filters() {
     }
 }
 
+/// The flag stops a picture on one thread and on several, and only as long as it is raised.
+#[test]
+fn a_raised_flag_cancels_the_picture() {
+    use crate::DecodeOptions;
+    use crate::decoder::{DecodeWorkspace, decode_picture_view_into};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(stream) = bitstream("libheif_example.heic", 20004) else {
+        return;
+    };
+    let mut workspace = DecodeWorkspace::default();
+    let flag = std::sync::Arc::new(AtomicBool::new(true));
+    workspace.set_cancel(flag.clone());
+    for threads in [1, 4] {
+        let options = DecodeOptions::new().with_max_threads(threads);
+        flag.store(true, Ordering::Relaxed);
+        let cancelled = decode_picture_view_into(&stream, options, &mut workspace);
+        assert_eq!(cancelled.unwrap_err(), crate::Error::Cancelled);
+        let mut sequence = crate::SequenceDecoder::new(options);
+        sequence.set_cancel(flag.clone());
+        assert_eq!(sequence.decode(&stream), Err(crate::Error::Cancelled));
+        flag.store(false, Ordering::Relaxed);
+        assert!(sequence.decode(&stream).is_ok());
+        assert!(decode_picture_view_into(&stream, options, &mut workspace).is_ok());
+    }
+}
+
 /// Without the fallback of the decoder, which would hide a wavefront that never works.
 #[test]
 fn libheif_example_decodes_as_a_wavefront() {
