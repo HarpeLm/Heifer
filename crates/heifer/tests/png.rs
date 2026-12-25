@@ -281,7 +281,7 @@ mod with_the_feature {
             Options::default().with_max_pixels(16 * 12 - 1),
             Options::default().with_max_memory_bytes(1000),
         ] {
-            assert!(matches!(decode(options), Err(Error::Invalid(_))));
+            assert!(matches!(decode(options), Err(Error::LimitExceeded(_))));
         }
     }
 }
