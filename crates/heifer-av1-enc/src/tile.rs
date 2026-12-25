@@ -584,7 +584,8 @@ impl Order {
         let mut last = [0; 8];
         for (levels, ranks) in levels.iter().zip(ranks) {
             for i in 0..8 {
-                last[i] = last[i].max(if levels[i] == 0 { 0 } else { ranks[i] });
+                // With an `if`, the compiler makes branches instead of vectors.
+                last[i] = last[i].max(ranks[i] & -i32::from(levels[i] != 0));
             }
         }
         last.into_iter().max().unwrap_or(0) as usize
@@ -4454,40 +4455,43 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         let shifts = 18 + 2 * u32::from(TRANSFORM_ROW_SHIFT[tx]) + rect;
         let scale = (1u32 << (log2w + log2h)) as f32 / (1u32 << shifts) as f32;
         let (dc_q, ac_q, shift) = self.quantizer(tx);
-        let error = |coeff: i32, level: i32, base: u32, weight: u8| {
-            let step = (base * u32::from(weight) + 16) >> 5;
+        let error = |coeff: i32, level: i32, step: u32| {
             let value = (level.unsigned_abs().wrapping_mul(step) >> shift) << 4;
             let error = coeff.unsigned_abs() as f32 - value as f32;
             error * error
         };
+        // 32 is a weight of 1.
+        let step = |base: u32, weight: u8| (base * u32::from(weight) + 16) >> 5;
         // Eight sums, which the compiler makes vectors of.
         let mut errors = [0f32; 8];
         let (mut nonzero, mut lengths) = ([0; 8], [0; 8]);
-        let n = 1usize << (log2w.min(5) + log2h.min(5));
-        let coeffs = self.coeff_buf[..n].as_chunks::<8>().0;
-        let levels = self.dequant_buf[..n].as_chunks::<8>().0;
-        let mut add = |coeffs: &[i32; 8], levels: &[i32; 8], weights: &[u8; 8]| {
+        let mut add = |coeffs: &[i32; 8], levels: &[i32; 8], steps: [u32; 8]| {
             for i in 0..8 {
-                errors[i] += error(coeffs[i], levels[i], ac_q, weights[i]);
+                errors[i] += error(coeffs[i], levels[i], steps[i]);
+            }
+            for i in 0..8 {
                 nonzero[i] += u32::from(levels[i] != 0);
                 lengths[i] += 32 - levels[i].unsigned_abs().leading_zeros();
             }
         };
-        // 32 is a weight of 1.
+        let n = 1usize << (log2w.min(5) + log2h.min(5));
+        let coeffs = self.coeff_buf[..n].as_chunks::<8>().0;
+        let levels = self.dequant_buf[..n].as_chunks::<8>().0;
         let mut dc_weight = 32;
         if let Some(weights) = self.qm_slice(plane, tx, tx_type) {
             dc_weight = weights[0];
             let weights = weights.as_chunks::<8>().0;
             for ((coeffs, levels), weights) in coeffs.iter().zip(levels).zip(weights) {
-                add(coeffs, levels, weights);
+                add(coeffs, levels, weights.map(|weight| step(ac_q, weight)));
             }
         } else {
             for (coeffs, levels) in coeffs.iter().zip(levels) {
-                add(coeffs, levels, &[32; 8]);
+                add(coeffs, levels, [ac_q; 8]);
             }
         }
         let (coeff, level) = (self.coeff_buf[0], self.dequant_buf[0]);
-        let dc = error(coeff, level, dc_q, dc_weight) - error(coeff, level, ac_q, dc_weight);
+        let dc =
+            error(coeff, level, step(dc_q, dc_weight)) - error(coeff, level, step(ac_q, dc_weight));
         let nonzero: u32 = nonzero.iter().sum();
         let lengths: u32 = lengths.iter().sum();
         let bits = 1.7 * f64::from(nonzero) + f64::from(lengths) + 0.4 * eob as f64 + 5.0;
