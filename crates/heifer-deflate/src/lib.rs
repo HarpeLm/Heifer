@@ -88,10 +88,18 @@ pub(crate) fn adler32_from(sum: u32, data: &[u8]) -> u32 {
         // The sum of each column, and the sum of what it was before each row.
         let mut sums = [0u16; 32];
         let mut earlier = [0u32; 32];
-        for row in rows {
-            for ((sum, earlier), &byte) in sums.iter_mut().zip(&mut earlier).zip(row) {
-                *earlier += u32::from(*sum);
-                *sum += u16::from(byte);
+        for rows in rows.chunks(16) {
+            // Those of 16 rows alone fit in 16 bits.
+            let (mut new, mut before) = ([0u16; 32], [0u16; 32]);
+            for row in rows {
+                for ((new, before), &byte) in new.iter_mut().zip(&mut before).zip(row) {
+                    *before += *new;
+                    *new += u16::from(byte);
+                }
+            }
+            for i in 0..32 {
+                earlier[i] += rows.len() as u32 * u32::from(sums[i]) + u32::from(before[i]);
+                sums[i] += new[i];
             }
         }
         b += 32 * (a * rows.len() as u32 + earlier.iter().sum::<u32>());
@@ -239,6 +247,22 @@ mod tests {
     }
 
     #[test]
+    fn adler32_follows_its_definition() {
+        let noise: Vec<u8> = (0..12_000u32).map(|i| ((i * i) >> 7) as u8).collect();
+        for data in [vec![255; 12_000], noise] {
+            for length in [0, 1, 31, 32, 511, 512, 513, 5535, 5536, 5537, 12_000] {
+                let (mut a, mut b) = (65_520, 65_520);
+                for &byte in &data[..length] {
+                    a = (a + u32::from(byte)) % 65_521;
+                    b = (b + a) % 65_521;
+                }
+                let sum = adler32_from((65_520 << 16) | 65_520, &data[..length]);
+                assert_eq!(sum, (b << 16) | a, "{length}");
+            }
+        }
+    }
+
+    #[test]
     fn pieces_give_the_same_data() {
         let input: Vec<u8> = (0..90_000u32)
             .map(|i| {
@@ -283,7 +307,7 @@ mod tests {
                     assert_eq!(at, end);
                 }
                 assert!(out == input, "{piece}");
-                assert_eq!(stream.finish(&mut out), Ok(()));
+                assert_eq!(stream.finish(), Ok(()));
             }
         }
         let last = encoded.len() - 1;
