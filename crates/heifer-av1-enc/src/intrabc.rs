@@ -262,10 +262,21 @@ impl Repeats {
             .filter(|(_, before)| !before.is_empty())
             .min_by_key(|(_, before)| before.len())
             .unwrap_or((0, &[]));
-        before
-            .iter()
-            .rev()
-            .take(TRIES)
+        // When a pattern repeats often, the nearest are not decoded yet: from the last that surely
+        // are, right above the superblock or on the left.
+        let decoded = if before.len() <= TRIES {
+            None
+        } else if place.row / 16 > place.rows.start / 16 {
+            let down = at / self.w - place.row * 4;
+            let bottom = place.row / 16 * 64 - place.bh4 * 4;
+            Some((bottom + down) * self.w + at % self.w)
+        } else {
+            (at % self.w >= 64 + 256).then(|| at - (64 + 256))
+        };
+        let far = decoded.map_or(0, |last| before.partition_point(|&p| p as usize <= last));
+        let nearest = before.iter().rev().take(TRIES);
+        nearest
+            .chain(before[..far].iter().rev().take(TRIES))
             .map(move |&p| {
                 let (p, w) = (p as usize, self.w);
                 [
