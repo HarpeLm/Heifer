@@ -591,11 +591,13 @@ impl<'a> HeifFile<'a> {
     }
 
     /// Embedded ICC profile of an image (`colr` property of type `prof`/`rICC`). For a grid
-    /// without its own profile, the profile of its first tile is returned. Empty profiles are
-    /// ignored.
+    /// without its own profile, the profile of its first tile is returned. Profiles that are empty
+    /// or not for RGB or gray pixels are ignored.
     pub fn icc_profile(&self, image: ItemId) -> Result<Option<&[u8]>, Error> {
         self.find_property(image, |p| match p {
-            Property::Color(boxes::ColorInfo::Icc(icc)) if !icc.is_empty() => Some(icc.as_slice()),
+            Property::Color(boxes::ColorInfo::Icc(icc)) if is_image_profile(icc) => {
+                Some(icc.as_slice())
+            }
             _ => None,
         })
     }
@@ -702,6 +704,12 @@ pub fn hevc_annex_b(config: &HevcConfig, data: &[u8]) -> Result<Vec<u8>, Error> 
     let mut out = Vec::new();
     hevc_annex_b_into(config, data, &mut out)?;
     Ok(out)
+}
+
+/// Whether an ICC profile can describe the pixels of an image: it is not empty, nor for another
+/// colour space than RGB or gray, such as the CMYK of a file made for printing.
+pub fn is_image_profile(icc: &[u8]) -> bool {
+    !icc.is_empty() && matches!(icc.get(16..20), None | Some(b"RGB " | b"GRAY"))
 }
 
 /// The TIFF data (starting with `II*\0` or `MM\0*`) in the data of an `Exif` item, or `None` if it
