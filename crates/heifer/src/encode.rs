@@ -24,9 +24,9 @@ use heifer_hevc_enc::encoder::{
     ChromaFormat, CodingOptions, EncodedPicture, EncodedSequenceFrame, EncoderConfig, Planes16,
     Rows16, SequenceEncoder, SpareThreads, SpeedPreset, encode_rows16,
 };
-use heifer_isobmff::ItemId;
 use heifer_isobmff::boxes::{ColorInfo, HevcConfig};
 use heifer_isobmff::writer::{ALPHA_URN, HeifWriter, ImageSpec, SequenceTrack};
+use heifer_isobmff::{ItemId, is_image_profile};
 
 use crate::{Error, HdrImage, Image, Metadata};
 
@@ -510,7 +510,8 @@ pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>, Error> 
 }
 
 /// Like [`encode`], also storing EXIF, XMP, IPTC and the ICC profile, e.g. those read by
-/// [`read_metadata`](crate::read_metadata) from the original file:
+/// [`read_metadata`](crate::read_metadata) from the original file. A profile that is neither for
+/// RGB nor for gray pixels, such as a CMYK one, is left out:
 ///
 /// ```no_run
 /// let bytes = std::fs::read("photo.heic").unwrap();
@@ -1119,6 +1120,7 @@ fn gain_map(base: &Image, hdr: &HdrImage) -> Vec<u8> {
                         ratio = ratio.max(r);
                     }
                     sum += ratio.max(1.0).log2().min(log2_headroom);
+    let icc = icc.filter(|icc| is_image_profile(icc));
                     count += 1;
                 }
             }
@@ -1348,6 +1350,7 @@ fn encode_into(
         let id = add_image(writer, coded, size, bit_depth, icc, options, format);
         writer.add_reference(*b"thmb", id, &[image]);
     }
+    let icc = icc.filter(|icc| is_image_profile(icc));
     if let Some(m) = metadata {
         if let Some(exif) = &m.exif {
             writer.add_exif(image, &crate::metadata::exif_upright(exif));
