@@ -50,6 +50,7 @@ mod with_the_feature {
     use heifer::{DecodeControl, Error, FileKind, FourCC, Options};
     use heifer_png::{Cicp, ContentLight, MasteringDisplay};
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
 
     fn with_cicp(primaries: u8, transfer: u8) -> EncodeOptions {
         let mut options = EncodeOptions::default();
@@ -125,16 +126,58 @@ mod with_the_feature {
         assert!(heifer::decode_sequence(&file).is_err());
         assert!(heifer::decode_sequence_frame(&file, 0).is_err());
         assert!(heifer::decode_sequence_reader(Cursor::new(&file)).is_err());
+    }
 
-        let control = DecodeControl::default();
+    #[test]
+    fn sequences_report_their_progress_and_stop() {
+        let (file, options) = (animated(), Options::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let own = Arc::clone(&seen);
+        let control = DecodeControl::new()
+            .with_progress(move |now| own.lock().unwrap().push((now.completed, now.total)));
+        let frames = heifer::decode_sequence_with_control(&file, &options, &control).unwrap();
+        assert_eq!(frames.map(Result::unwrap).count(), 2);
+        heifer::decode_sequence_frame_with_control(&file, 0, &options, &control).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(1, 2), (2, 2), (1, 1)]);
+
+        let mut frames = heifer::decode_sequence_with_control(&file, &options, &control).unwrap();
+        let reader = Cursor::new(&file);
+        let read = heifer::decode_sequence_reader_with_control(reader, &options, &control);
+        let mut read = read.unwrap();
+        assert!(frames.next().unwrap().is_ok() && read.next().unwrap().is_ok());
         control.cancel();
-        let options = Options::default();
-        let frames = heifer::decode_sequence_with_control(&file, &options, &control);
-        let cancelled = match frames {
-            Ok(mut frames) => frames.next().unwrap().map(|_| ()),
-            Err(error) => Err(error),
-        };
-        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert!(matches!(frames.next(), Some(Err(Error::Cancelled))));
+        assert!(read.next().unwrap().is_err());
+        assert!(frames.next().is_none() && read.next().is_none());
+        let frame = heifer::decode_sequence_frame_with_control(&file, 0, &options, &control);
+        assert!(matches!(frame, Err(Error::Cancelled)));
+    }
+
+    /// The file with other data in its first chunk of a name.
+    fn with_chunk(mut file: Vec<u8>, name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let at = file.windows(4).position(|window| window == name).unwrap();
+        let end = at + 4 + data.len();
+        file[at + 4..end].copy_from_slice(data);
+        let crc = !file[at..end].iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
+        });
+        file[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        file
+    }
+
+    #[test]
+    fn the_number_of_frames_is_bounded_by_the_file() {
+        let file = with_chunk(animated(), b"acTL", &[127, 255, 255, 255, 0, 0, 0, 3]);
+        let mut frames = heifer::decode_sequence(&file).unwrap();
+        // Callers make room for them.
+        assert!((3..=file.len() / 50).contains(&frames.len()));
+        let read = heifer::decode_sequence_reader(Cursor::new(&file)).unwrap();
+        assert_eq!(read.len(), frames.len());
+        assert!(frames.next().unwrap().is_ok() && frames.next().unwrap().is_ok());
+        assert!(matches!(frames.next(), Some(Err(Error::Png(_)))));
+        assert!(heifer::read_sequence(&file).is_err());
     }
 
     #[test]
@@ -165,6 +208,20 @@ mod with_the_feature {
         let mut both = with_cicp(12, 13);
         both.metadata.icc = Some(profile(1.8));
         assert_eq!(srgb(&both), p3);
+
+        // Code points that say nothing, or nothing known, leave the colours to the profile.
+        for (primaries, transfer) in [(2, 2), (200, 13), (1, 3)] {
+            let mut both = with_cicp(primaries, transfer);
+            both.metadata.icc = Some(profile(1.8));
+            assert_eq!(srgb(&both), srgb(&profiled), "{primaries} {transfer}");
+        }
+        // Samples that do not use their whole range would come out with wrong colours.
+        let file = still(&rgb(), &with_cicp(12, 13));
+        let file = with_chunk(file, b"cICP", &[12, 13, 0, 0]);
+        assert!(matches!(
+            heifer::decode_srgb(&file),
+            Err(Error::Unsupported(_))
+        ));
 
         // Without a matrix for these primaries.
         let file = still(&rgb(), &with_cicp(200, 13));
@@ -202,6 +259,17 @@ mod with_the_feature {
         let display = metadata.mastering_display_colour_volume.unwrap();
         assert_eq!(display.display_primaries, [(3, 4), (5, 6), (1, 2)]);
         assert_eq!(display.white_point, (7, 8));
+    }
+
+    #[test]
+    fn metadata_of_a_damaged_image_are_read() {
+        let mut options = EncodeOptions::default();
+        options.metadata.xmp = Some(b"<x/>".to_vec());
+        options.metadata.icc = Some(profile(1.8));
+        let file = still(&rgb(), &options);
+        let image = file.windows(4).position(|name| name == b"IDAT").unwrap();
+        let metadata = heifer::read_metadata(&file[..image - 4]).unwrap();
+        assert_eq!(metadata.xmp, options.metadata.xmp);
     }
 
     #[test]
