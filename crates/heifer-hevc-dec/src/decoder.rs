@@ -1,8 +1,9 @@
 //! Decoding of a complete still picture from an HEVC Annex B bitstream.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crate::Error;
 use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, split_annex_b, unescape_rbsp};
 use crate::params::{ParameterSets, Sps};
 pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8};
@@ -12,6 +13,7 @@ use crate::sei::{PictureHash, parse_picture_hash};
 use crate::slice::SliceHeader;
 use crate::syntax::{Picture, PictureBuffers, decode_slice_segment};
 use crate::wavefront;
+use crate::{Cancel, Error};
 
 /// Options for [`decode_picture`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -94,6 +96,15 @@ pub struct DecodeWorkspace {
     cropped: Frame,
     frame8: Frame8,
     sao_scratch8: Vec<u8>,
+    cancel: Cancel,
+}
+
+impl DecodeWorkspace {
+    /// Decoding with this workspace fails with [`Error::Cancelled`] soon after `flag` becomes
+    /// `true`: it is read at each row of coding tree blocks.
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = Cancel(Some(flag));
+    }
 }
 
 /// The threads worth using for a picture, `max_threads` at most: they only pay for themselves on
@@ -125,6 +136,13 @@ enum ReconState<'a> {
 }
 
 impl<'a> ReconState<'a> {
+    fn set_cancel(&mut self, cancel: Cancel) {
+        match self {
+            Self::U8 { recon, .. } => recon.cancel = cancel,
+            Self::U16(recon) => recon.cancel = cancel,
+        }
+    }
+
     fn set_threads(&mut self, max_threads: usize) {
         match self {
             Self::U8 { recon, .. } => recon.threads = picture_threads(recon.sps, max_threads),
@@ -353,28 +371,31 @@ fn decode_units_with_workspace<'n>(
             }
         }
         let (pic, recon_state) = state.get_or_insert_with(|| {
-            let pic = Picture::from_buffers(sps, pps, std::mem::take(&mut ws.pic));
-            let recon_state = if allow_u8 && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8 {
-                let orig_frame = std::mem::take(&mut ws.recon.frame);
-                let orig_sao = std::mem::take(&mut ws.recon.sao_scratch);
-                ReconState::U8 {
-                    recon: Reconstructor::from_buffers_8(
+            let mut pic = Picture::from_buffers(sps, pps, std::mem::take(&mut ws.pic));
+            pic.cancel = ws.cancel.clone();
+            let mut recon_state =
+                if allow_u8 && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8 {
+                    let orig_frame = std::mem::take(&mut ws.recon.frame);
+                    let orig_sao = std::mem::take(&mut ws.recon.sao_scratch);
+                    ReconState::U8 {
+                        recon: Reconstructor::from_buffers_8(
+                            sps,
+                            pps,
+                            std::mem::take(&mut ws.frame8),
+                            std::mem::take(&mut ws.sao_scratch8),
+                            std::mem::take(&mut ws.recon),
+                        ),
+                        orig_frame,
+                        orig_sao,
+                    }
+                } else {
+                    ReconState::U16(Reconstructor::from_buffers(
                         sps,
                         pps,
-                        std::mem::take(&mut ws.frame8),
-                        std::mem::take(&mut ws.sao_scratch8),
                         std::mem::take(&mut ws.recon),
-                    ),
-                    orig_frame,
-                    orig_sao,
-                }
-            } else {
-                ReconState::U16(Reconstructor::from_buffers(
-                    sps,
-                    pps,
-                    std::mem::take(&mut ws.recon),
-                ))
-            };
+                    ))
+                };
+            recon_state.set_cancel(ws.cancel.clone());
             (pic, recon_state)
         });
         if !std::ptr::eq(pic.sps, sps) || !std::ptr::eq(pic.pps, pps) {
@@ -430,6 +451,7 @@ fn decode_units_with_workspace<'n>(
             if keep_buffers {
                 ws.recon = buf;
             }
+            ws.cancel.check()?;
             let check = check_hash(&hash, options.skip_loop_filters, |h| {
                 h.compute_like_8(&ws.frame8)
             })?;
@@ -443,6 +465,7 @@ fn decode_units_with_workspace<'n>(
         }
         ReconState::U16(recon) => {
             ws.recon = recon.finish_into_buffers(options.skip_loop_filters);
+            ws.cancel.check()?;
             if !keep_buffers {
                 let frame = std::mem::take(&mut ws.recon.frame);
                 ws.recon = ReconstructorBuffers::default();
