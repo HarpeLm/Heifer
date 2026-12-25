@@ -602,8 +602,20 @@ fn wrong_animations() {
     assert!(invalid(encode_animation(&[frame(2), short], &options)));
     // Longer than the format can say: it must not become a short one.
     let mut long = frame(2);
-    long.delay = Duration::from_secs(1_000_000);
-    if let Ok(file) = encode_animation(&[frame(2), long], &options) {
-        assert!(read::<u8>(&file).1[1].delay >= Duration::from_secs(65_535));
-    }
+    long.delay = Duration::from_secs(65_536);
+    assert!(invalid(encode_animation(
+        &[frame(2), long.clone()],
+        &options
+    )));
+    long.delay = Duration::from_secs(65_535);
+    let file = encode_animation(&[frame(2), long.clone()], &options).unwrap();
+    assert_eq!(read::<u8>(&file).1[1].delay, long.delay);
+    let mut forever = EncodeOptions::default();
+    forever.plays = 1 << 31;
+    assert!(invalid(encode_animation(&[frame(2)], &forever)));
+    let deep = |bit_depth| Frame {
+        image: Image::<u16>::filled_samples(2, 2, bit_depth, [1, 2, 3, 1023]),
+        delay: Duration::ZERO,
+    };
+    assert!(invalid(encode_animation(&[deep(10), deep(12)], &options)));
 }
