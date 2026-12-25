@@ -15,6 +15,7 @@ categories = ["multimedia::images", "parser-implementations"]
 [dependencies]
 heifer-core.workspace = true
 heifer-deflate.workspace = true
+heifer-jpeg.workspace = true
 heifer-webp-dec.workspace = true
 
 [lints]
