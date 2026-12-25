@@ -1,7 +1,7 @@
 //! High-level view of a HEIF file: items, their properties, references and data.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::boxes::{
     self, Av1Config, ComponentDescriptions, ConstructionMethod, FileType, Grid, HevcConfig,
@@ -50,6 +50,9 @@ pub struct HeifFile<'a> {
     idat: Option<&'a [u8]>,
     /// Subtype bytes of each `ipco` property (`Some` for `auxC` only), by property index - 1.
     auxiliary_type_data: Vec<Option<Vec<u8>>>,
+    /// Why some properties do not parse, by property index - 1: an error for the items that have
+    /// them only.
+    malformed: BTreeMap<usize, Error>,
     /// Position of each item in `items` when parsed: lookups were linear, and done per item.
     index: HashMap<ItemId, usize>,
 }
@@ -85,6 +88,7 @@ impl<'a> HeifFile<'a> {
                 items,
                 auxiliary_type_data: vec![None; properties.len()],
                 properties,
+                malformed: BTreeMap::new(),
                 references,
                 idat: Some(content),
             });
@@ -101,6 +105,7 @@ impl<'a> HeifFile<'a> {
         let mut properties = Vec::new();
         let mut auxiliary_type_data = Vec::new();
         let mut associations = Vec::new();
+        let mut malformed = BTreeMap::new();
         let mut idat = None;
 
         for b in BoxIter::new(meta) {
@@ -123,6 +128,7 @@ impl<'a> HeifFile<'a> {
                                 properties = parsed.properties;
                                 auxiliary_type_data = parsed.auxiliary_subtypes;
                             }
+                                malformed = parsed.malformed;
                             b"ipma" => associations
                                 .extend(boxes::parse_property_associations(child.content)?),
                             _ => {}
@@ -200,6 +206,7 @@ impl<'a> HeifFile<'a> {
     /// Returns the item with the given ID.
     pub fn item(&self, id: ItemId) -> Result<&Item, Error> {
         // `items` is public: fall back to a search if it changed since parsing.
+            malformed,
         match self.index.get(&id).and_then(|&i| self.items.get(i)) {
             Some(item) if item.id == id => Ok(item),
             _ => self
@@ -215,7 +222,8 @@ impl<'a> HeifFile<'a> {
         self.item(self.primary_id)
     }
 
-    /// Properties associated with an item, in association order.
+    /// Properties associated with an item, in association order. An error if one of them does not
+    /// parse, unless it only describes the image (`clli`, `mdcv`, `pixi`).
     pub fn item_properties(&self, id: ItemId) -> Result<impl Iterator<Item = &Property>, Error> {
         let item = self.item(id)?;
         Ok(item
@@ -224,6 +232,10 @@ impl<'a> HeifFile<'a> {
             .filter(|a| a.index > 0)
             .map(|a| &self.properties[usize::from(a.index) - 1]))
     }
+        let mut indices = item.properties.iter().map(|a| usize::from(a.index));
+        if let Some(error) = indices.find_map(|i| self.malformed.get(&i.checked_sub(1)?)) {
+            return Err(error.clone());
+        }
 
     /// Image size from the `ispe` property.
     pub fn image_size(&self, id: ItemId) -> Result<Option<(u32, u32)>, Error> {
@@ -861,3 +873,4 @@ mod tests {
         assert_eq!(file.icc_profile(1).unwrap(), None);
     }
 }
+            malformed: BTreeMap::new(),
