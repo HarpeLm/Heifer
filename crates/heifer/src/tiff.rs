@@ -21,7 +21,7 @@ impl From<heifer_tiff::Error> for Error {
     fn from(e: heifer_tiff::Error) -> Self {
         use heifer_tiff::Error as E;
         match e {
-            E::Limits => Self::Invalid("image exceeds size limit"),
+            E::Limits => Self::LimitExceeded("image exceeds size limit"),
             E::UnsupportedBigTiff
             | E::UnsupportedCompression(_)
             | E::UnsupportedPhotometric(_)
@@ -204,7 +204,7 @@ impl Seek for Parts<'_> {
 fn limits<S: Sample>(options: &Options) -> Result<heifer_tiff::Options, Error> {
     let mut limits = heifer_tiff::Options::new();
     limits.max_pixels = match options.max_pixels_for::<S>() {
-        0 => return Err(Error::Invalid("image exceeds size limit")),
+        0 => return Err(Error::LimitExceeded("image exceeds size limit")),
         max => max,
     };
     limits.max_alloc = match options.max_memory_bytes {
