@@ -266,7 +266,9 @@ impl EncodeOptions {
     }
 
     /// Sets [`format`](Self::format). With [`EncodeFormat::Lossless`], the decoded pixels are
-    /// exactly the input pixels, alpha included.
+    /// exactly the input pixels, alpha included. HEIC files hold 10 bits per sample at most:
+    /// images that need more are [`Error::Unsupported`], unless
+    /// [`with_bit_depth`](Self::with_bit_depth) accepts the loss. PNG and TIFF files hold 16.
     #[must_use]
     pub const fn with_format(mut self, format: EncodeFormat) -> Self {
         self.format = format;
@@ -387,6 +389,30 @@ impl EncodeOptions {
         } else {
             self.keyframe_interval
         }
+    }
+
+    /// An error if a lossless HEIC file would lose some of `samples`, of `0..=max`: 10 bits hold
+    /// the samples of a 10-bit image widened to 16, but not those of a true 16-bit one.
+    pub(crate) fn check_lossless(
+        &self,
+        max: u32,
+        mut samples: impl Iterator<Item = u16>,
+    ) -> Result<(), Error> {
+        const TOP: u32 = (1 << 10) - 1;
+        let accepted = self.bit_depth.is_some_and(|depth| depth <= 10);
+        let lossless = self.codec == EncodeCodec::Hevc && self.format == EncodeFormat::Lossless;
+        if !lossless || accepted || max <= TOP {
+            return Ok(());
+        }
+        let (narrow, widen) = (scaled(max, TOP), scaled(TOP, max));
+        if samples.all(|v| widen(narrow(v)) == v) {
+            return Ok(());
+        }
+        Err(Error::Unsupported(
+            "lossless HEIC files of more than 10 bits per sample: ask for a bit depth of 10 to \
+             accept the loss, or encode a PNG or TIFF file, which keeps 16 bits"
+                .into(),
+        ))
     }
 
     pub(crate) fn target_bit_depth(&self, source_bit_depth: u8) -> u8 {
@@ -539,6 +565,7 @@ pub fn encode_with_metadata(
         image.has_alpha,
         Some(metadata),
         options,
+    options.check_lossless(max, image.data.iter().copied())?;
         rgba_pixels(&image.data, scale),
     )
 }
@@ -680,6 +707,8 @@ pub fn encode_sequence_with_metadata(
     };
 
     #[cfg(feature = "webp-encoder")]
+    let samples = frames.iter().flat_map(|frame| frame.data.iter().copied());
+    options.check_lossless(src_max, samples)?;
     if options.codec == EncodeCodec::WebP {
         return webp::encode_sequence(frames, durations, metadata, options, pixel_at);
     }
@@ -1070,6 +1099,7 @@ pub fn encode_hdr_with_metadata(
         base.has_alpha,
         Some(metadata),
         options,
+    options.check_lossless(max, base.data.iter().copied())?;
         rgba_pixels(&base.data, scale),
     )?;
 
