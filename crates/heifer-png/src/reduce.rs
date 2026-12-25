@@ -366,11 +366,7 @@ pub(crate) fn smallest_format<S: Sample>(
     for source in sources {
         let own = traits_of(source, search || !colour_allowed, max_threads)?;
         has_alpha |= source.alpha && !own.opaque;
-        // Alpha samples that do not count may have any value, and are not all looked at.
-        traits = traits.and(Traits {
-            binary: own.binary || !source.alpha,
-            ..own
-        });
+        traits = traits.and(own);
     }
     let Source { channels, bits, .. } = sources[0];
     let is_gray = channels < 3;
