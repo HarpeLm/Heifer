@@ -293,6 +293,9 @@ cargo test --release -p heifer-hevc-dec --test conformance    # reference MD5s
 cargo build --release -p heifer-hevc-dec --example decode
 ./scripts/conformance.py                                      # comparison with ffmpeg
 
+./scripts/fetch-corpus.sh                                     # about 240 MB of odd and ordinary files
+cargo test --release -p heifer -p heifer-hevc-enc --all-features --test corpus
+
 ./scripts/fetch-fuzz-corpus.sh                                # nightly and cargo-fuzz
 ./scripts/fuzz.sh 8h
 
