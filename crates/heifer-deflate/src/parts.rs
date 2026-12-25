@@ -1,6 +1,7 @@
 //! Compression at several levels, of data cut in parts that several threads can share.
 
 use crate::deflate::{Counts, Sequence, Writer, common_length, write_counted_block};
+use crate::optimal;
 
 /// How much time to spend on smaller data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,10 +16,12 @@ pub enum Level {
     Slow,
 }
 
-const MAX_MATCH: usize = 258;
-const WINDOW: usize = 32768;
+pub(crate) const MAX_MATCH: usize = 258;
+pub(crate) const WINDOW: usize = 32768;
 const HASH_BITS: u32 = 15;
-const SHORT_HASH_BITS: u32 = 13;
+const SHORT_HASH_BITS: u32 = 12;
+/// Four codes of this length are written at once.
+pub(crate) const LONGEST_CODE: usize = 14;
 /// Literals and matches after which a block may end.
 const CHUNK_TOKENS: usize = 4096;
 
@@ -28,9 +31,20 @@ const CHUNK_TOKENS: usize = 4096;
 /// `input[..start]` is what comes before in the data: up to 32 KiB of it are of use. `input` must
 /// be shorter than 2 GiB.
 pub fn encode_part(input: &[u8], start: usize, last: bool, level: Level, out: &mut Vec<u8>) {
-    let _ = level;
-    let mut blocks = Blocks::new(input, start, out);
-    lazy(&mut blocks);
+    if level == Level::Slow {
+        let mut writer = Writer::new(out);
+        optimal::encode(input, start, last, &mut writer);
+        if !last {
+            // An empty stored block ends on a byte.
+            writer.stored(&[], false);
+        }
+        return writer.finish();
+    }
+    let mut blocks = Blocks::new(input, start, level, out);
+    match level {
+        Level::Fastest => single(&mut blocks),
+        _ => lazy(&mut blocks),
+    }
     blocks.finish(last);
 }
 
@@ -48,6 +62,7 @@ pub fn join_adler32(first: u32, second: u32, second_length: usize) -> u32 {
 
 /// The blocks of a part. A block ends when what comes next is better off with its own codes.
 struct Blocks<'a, 'b> {
+    level: Level,
     writer: Writer<'b>,
     input: &'a [u8],
     /// The sequences of the block and, from `chunk` on, of the chunk that may still leave it.
@@ -58,13 +73,16 @@ struct Blocks<'a, 'b> {
     block_start: usize,
     chunk_start: usize,
     matched: usize,
+    /// Literals and matches after which a chunk ends.
+    chunk_tokens: usize,
     /// Literals and matches of the chunk, up to the last match.
     tokens: usize,
 }
 
 impl<'a, 'b> Blocks<'a, 'b> {
-    fn new(input: &'a [u8], start: usize, out: &'b mut Vec<u8>) -> Self {
+    fn new(input: &'a [u8], start: usize, level: Level, out: &'b mut Vec<u8>) -> Self {
         Self {
+            level,
             writer: Writer::new(out),
             input,
             sequences: Vec::with_capacity(4 * CHUNK_TOKENS),
@@ -73,6 +91,11 @@ impl<'a, 'b> Blocks<'a, 'b> {
             block_start: start,
             chunk_start: start,
             matched: start,
+            chunk_tokens: if level == Level::Fastest {
+                1 << 16
+            } else {
+                CHUNK_TOKENS
+            },
             tokens: 0,
         }
     }
@@ -85,7 +108,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
             .push(Sequence::new(literals, length, distance));
         self.matched = at + length;
         self.tokens += literals + 1;
-        if self.tokens >= CHUNK_TOKENS {
+        if self.tokens >= self.chunk_tokens {
             self.end_chunk();
         }
     }
@@ -93,7 +116,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
     /// Ends a chunk of literals only, once they are enough.
     #[inline(always)]
     fn literals(&mut self, at: usize) {
-        if at - self.matched >= CHUNK_TOKENS {
+        if at - self.matched >= self.chunk_tokens {
             self.sequences.push(Sequence::new(at - self.matched, 0, 0));
             self.matched = at;
             self.end_chunk();
@@ -111,7 +134,9 @@ impl<'a, 'b> Blocks<'a, 'b> {
             None => counts,
             Some(block) => {
                 let both = block.plus(&counts);
-                if both.entropy() <= block.entropy() + counts.entropy() {
+                if self.level != Level::Fastest
+                    && both.entropy() <= block.entropy() + counts.entropy()
+                {
                     both
                 } else {
                     write_counted_block(
@@ -119,6 +144,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
                         &self.input[self.block_start..start],
                         &self.sequences[..self.chunk],
                         &block,
+                        LONGEST_CODE,
                         false,
                     );
                     self.sequences.drain(..self.chunk);
@@ -146,6 +172,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
             &self.input[self.block_start..],
             &self.sequences,
             &counts,
+            LONGEST_CODE,
             last,
         );
         if !last {
@@ -157,7 +184,7 @@ impl<'a, 'b> Blocks<'a, 'b> {
 }
 
 impl Counts {
-    fn plus(&self, other: &Self) -> Self {
+    pub(crate) fn plus(&self, other: &Self) -> Self {
         let mut sum = self.clone();
         for (count, other) in sum.literals.iter_mut().zip(&other.literals) {
             *count += other;
@@ -187,7 +214,7 @@ impl Counts {
 }
 
 /// Fractional bits of [`log2`].
-const LOG_BITS: u32 = 12;
+pub(crate) const LOG_BITS: u32 = 12;
 
 /// The logarithms of 1 to 2, by steps of 1/256.
 const LOGS: [u16; 256] = {
@@ -212,7 +239,7 @@ const LOGS: [u16; 256] = {
 
 /// The logarithm of a count, 0 for 0. In integers: every machine must write the same data.
 #[inline(always)]
-fn log2(count: u32) -> i64 {
+pub(crate) fn log2(count: u32) -> i64 {
     let top = (count | 1).ilog2();
     let step = (u64::from(count) << 8 >> top) as usize & 255;
     i64::from(top << LOG_BITS | u32::from(LOGS[step]))
@@ -230,14 +257,14 @@ struct Chains<'a> {
 }
 
 #[inline(always)]
-fn word(input: &[u8], at: usize) -> u32 {
+pub(crate) fn word(input: &[u8], at: usize) -> u32 {
     input[at..]
         .first_chunk::<4>()
         .map_or(0, |bytes| u32::from_le_bytes(*bytes))
 }
 
 #[inline(always)]
-fn hash(word: u32, bits: u32) -> usize {
+pub(crate) fn hash(word: u32, bits: u32) -> usize {
     (word.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
 }
 
@@ -303,6 +330,65 @@ impl<'a> Chains<'a> {
 }
 
 const NICE_MATCH: usize = 128;
+
+/// Eight bytes, the first one lowest.
+#[inline(always)]
+fn long_word(input: &[u8], at: usize) -> u64 {
+    input[at..]
+        .first_chunk::<8>()
+        .map_or(0, |bytes| u64::from_le_bytes(*bytes))
+}
+
+/// Tries the last position with the same six bytes, and looks at fewer and fewer positions where
+/// there are no matches.
+fn single(blocks: &mut Blocks<'_, '_>) {
+    const BITS: u32 = 12;
+    let input = blocks.input;
+    let mut heads = [0u16; 1 << BITS];
+    let mut at = blocks.matched;
+    let end = input.len().saturating_sub(8);
+    let mut misses = 0;
+    while at < end {
+        let word = long_word(input, at);
+        let hash = ((word).wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - BITS)) as usize;
+        let distance = usize::from((at as u16).wrapping_sub(heads[hash]));
+        heads[hash] = at as u16;
+        // A hash that is new gives the position 0, one window before the start of most parts.
+        if distance.wrapping_sub(1) < (WINDOW - 1).min(at) {
+            let same = (word ^ long_word(input, at - distance)).trailing_zeros() / 8;
+            if same >= 8 {
+                let longest = MAX_MATCH.min(input.len() - at);
+                let mut length = common_length(input, at - distance, at, longest);
+                // The positions that were left out may be part of it.
+                while at > blocks.matched
+                    && at > distance
+                    && length < MAX_MATCH
+                    && input[at - 1] == input[at - 1 - distance]
+                {
+                    at -= 1;
+                    length += 1;
+                }
+                blocks.matched(at, length, distance);
+                at += length;
+                // Large flat parts take many matches of the longest length.
+                while length == MAX_MATCH {
+                    let longest = MAX_MATCH.min(input.len() - at);
+                    length = common_length(input, at - distance, at, longest);
+                    if length < 8 {
+                        break;
+                    }
+                    blocks.matched(at, length, distance);
+                    at += length;
+                }
+                misses /= 2;
+                continue;
+            }
+        }
+        at += 1 + (misses >> 2).min(32);
+        misses += 1;
+        blocks.literals(at.min(end));
+    }
+}
 
 fn lazy(blocks: &mut Blocks<'_, '_>) {
     let input = blocks.input;
@@ -396,10 +482,17 @@ mod tests {
                 round_trip(&mixed[2000..2000 + length], 1 + length / 3, level);
             }
             assert!(round_trip(&noise, 100_000, level) < 150_100);
-            assert!(round_trip(&vec![0; 1_000_000], 300_000, level) < 1_300);
-            assert!(round_trip(&far, 200_000, level) < 82_000);
+            let flat = round_trip(&vec![0; 1_000_000], 300_000, level);
+            assert!(flat < 1_300, "{level:?} {flat}");
+            // The fastest level only tries a few positions of noise.
+            assert!(round_trip(&far, 200_000, level) < 82_000 || level == Level::Fastest);
             let whole = round_trip(&mixed, 300_000, level);
-            assert!(whole < 110_000, "{level:?} {whole}");
+            let most = if level == Level::Fastest {
+                130_000
+            } else {
+                110_000
+            };
+            assert!(whole < most, "{level:?} {whole}");
             for size in [299_999, 70_000, 32_768, 1000] {
                 round_trip(&mixed, size, level);
             }
