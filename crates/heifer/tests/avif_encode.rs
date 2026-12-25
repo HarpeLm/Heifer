@@ -67,6 +67,16 @@ fn avif_files_decode_close_to_the_source() {
 }
 
 #[test]
+fn thumbnails_start_at_four_megapixels() {
+    for (w, h, size) in [(1920, 1080, None), (2560, 1640, Some((320, 205)))] {
+        let options = avif().with_speed(EncodeSpeed::Fast);
+        let bytes = heifer::encode(&photo(w, h, false), &options).unwrap();
+        let thumb = heifer::decode_thumbnail(&bytes).unwrap();
+        assert_eq!(thumb.map(|t| (t.width, t.height)), size, "{w}x{h}");
+    }
+}
+
+#[test]
 fn lossless_and_12_bit_and_speeds_round_trip() {
     for alpha in [false, true] {
         let img8 = photo(64, 48, alpha);
