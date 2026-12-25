@@ -67,7 +67,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let metadata = &mut options.metadata;
     if flags & 32 != 0 {
-        metadata.icc = Some(pixels.to_vec());
+        // The profile must be of the same kind as the image.
+        let space = if channels == 1 { b"GRAY" } else { b"RGB " };
+        metadata.icc = Some([&[0; 16], &space[..], &[0; 109], pixels].concat());
         metadata.exif = Some([b"II*\0", pixels].concat());
         metadata.density = Some(Density {
             x: u16::from(*w) + 1,
@@ -75,12 +77,14 @@ fuzz_target!(|data: &[u8]| {
             unit: [DensityUnit::Aspect, DensityUnit::Inch][usize::from(h & 1)],
         });
     }
+    // XMP packets are text.
+    let text = || pixels.iter().map(|&byte| byte % 95 + 32).collect();
     if flags & 64 != 0 {
-        metadata.xmp = Some([b"x", pixels].concat());
+        metadata.xmp = Some(text());
         metadata.iptc = Some([b"\x1c", pixels].concat());
     }
     if flags & 128 != 0 {
-        metadata.extended_xmp = Some(pixels.to_vec());
+        metadata.extended_xmp = Some(text());
     }
 
     // Raw samples, runs of them, extreme ones, or shades with some noise.
@@ -105,9 +109,9 @@ fuzz_target!(|data: &[u8]| {
     let file = match file {
         Ok(file) => file,
         Err(Error::InvalidInput(_)) => {
-            // Any metadata but extended XMP, which needs a packet that names it, can be written.
+            // An extended part needs a packet that names it, or none.
             assert!(
-                flags & 128 != 0 || !(1..=100).contains(&options.quality),
+                flags & 192 == 192 || !(1..=100).contains(&options.quality),
                 "a valid image must encode"
             );
             return;
@@ -128,7 +132,10 @@ fuzz_target!(|data: &[u8]| {
     let written = &options.metadata;
     assert_eq!(read.icc, written.icc);
     assert_eq!(read.exif, written.exif);
-    assert_eq!(read.xmp, written.xmp);
+    assert_eq!(read.extended_xmp, written.extended_xmp);
+    if written.extended_xmp.is_none() {
+        assert_eq!(read.xmp, written.xmp);
+    }
     assert_eq!(read.iptc, written.iptc);
     if written.density.is_some() {
         assert_eq!(read.density, written.density);
