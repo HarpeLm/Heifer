@@ -42,6 +42,7 @@ use image::hooks::GenericReader;
 use image::metadata::Orientation;
 use image::{ColorType, ImageDecoder, ImageError, ImageResult, Limits};
 
+use crate::metadata::exif_upright;
 use crate::reader::{
     ReadError, decode_reader_rgba8, decode_reader_with_options, read_metadata_reader,
     read_still_info_reader,
@@ -55,11 +56,11 @@ pub use encoder::HeifEncoder;
 const EXTENSIONS: &[&str] = &[
     #[cfg(feature = "heic")]
     "heic",
-    "heif",
     #[cfg(feature = "heic")]
     "heics",
-    #[cfg(feature = "heic")]
+    "heif",
     "heifs",
+    #[cfg(feature = "heic")]
     "hif",
     #[cfg(feature = "avif")]
     "avif",
@@ -140,7 +141,7 @@ pub fn register_image_decoder_hooks_with_options(options: Options) -> bool {
 /// and limits (`set_limits`) are checked before pixels are decoded in `read_image`, and 8-bit
 /// images decode via the packed 8-bit path ([`decode_rgba8`](crate::decode_rgba8)).
 /// Crop, rotation and mirror transforms are applied by heifer, so [`ImageDecoder::orientation`]
-/// reports [`Orientation::NoTransforms`].
+/// reports [`Orientation::NoTransforms`], and the EXIF data given have an orientation of 1.
 pub struct HeifDecoder {
     bytes: Vec<u8>,
     info: ImageInfo,
@@ -447,7 +448,7 @@ impl ImageDecoder for HeifDecoder {
     }
 
     fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.exif.clone())
+        Ok(self.metadata()?.exif.as_deref().map(exif_upright))
     }
 
     fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
@@ -498,7 +499,7 @@ impl ImageDecoder for HookDecoder<'_> {
     }
 
     fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-        Ok(self.metadata()?.exif.clone())
+        Ok(self.metadata()?.exif.as_deref().map(exif_upright))
     }
 
     fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
@@ -548,8 +549,10 @@ mod encoder {
     ///
     /// Accepts 8- and 16-bit grey, grey + alpha, RGB and RGBA images (16-bit images are coded in
     /// 10 bits for HEVC, up to 12 bits for AV1, 8 bits for WebP, or 16 bits for TIFF and PNG). The ICC profile and EXIF metadata given by
-    /// `image` are stored in the file; the EXIF orientation is set to 1, since the pixels are
-    /// stored as given.
+    /// `image` are stored in the file. The pixels are stored as given: HEIC and AVIF files show them
+    /// as the EXIF orientation says, with a rotation and mirroring of their own, and the tag is set
+    /// to 1. It is also set to 1 in the other formats, which have no such transforms: apply the
+    /// orientation to the pixels first.
     #[derive(Debug)]
     pub struct HeifEncoder<W: Write> {
         writer: W,
@@ -649,6 +652,16 @@ mod encoder {
                     _ => [sample(p), sample(p + 1), sample(p + 2), sample(p + 3)],
                 }
             };
+            if wide {
+                let samples = buf.chunks_exact(2);
+                let samples = samples.map(|v| u16::from_ne_bytes([v[0], v[1]]));
+                self.options
+                    .check_lossless(u32::from(u16::MAX), samples)
+                    .map_err(|e| {
+                        ImageError::Encoding(EncodingError::new(hint(&self.options), e))
+                    })?;
+            }
+            let orientation = self.metadata.exif_fields().and_then(|e| e.orientation());
             let n = width as usize * height as usize;
             let has_alpha = channels % 2 == 0 && (0..n).any(|i| pixel(i)[3] != top);
             let heic = encode_pixels(
@@ -657,6 +670,7 @@ mod encoder {
                 bit_depth,
                 has_alpha,
                 Some(&self.metadata),
+                orientation.unwrap_or(1),
                 &self.options,
                 |start: usize, out: &mut [[u16; 4]]| match (wide, channels) {
                     // The usual ones, without a check for each sample.
