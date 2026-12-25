@@ -2110,7 +2110,7 @@ pub(crate) fn decode_item_in<S: Sample>(
         image
     };
     let mut image = match &item.item_type.0 {
-        b"hvc1" => cut(decode_hvc1(file, id, options, within)?),
+        b"hvc1" => cut(decode_hvc1(file, id, options, control, within)?),
         b"av01" => cut(decode_av01(file, id, options, within)?),
         b"unci" => cut(uncompressed::decode(file, id, options)?),
         b"grid" => {
@@ -2300,6 +2300,7 @@ fn decode_hvc1<S: Sample>(
     file: &HeifFile<'_>,
     id: ItemId,
     options: &Options,
+    control: Option<&DecodeControl>,
     within: InGrid,
 ) -> Result<(Image<S>, (u32, u32)), Error> {
     let max_pixels = options.max_canvas_for::<S>();
@@ -2311,16 +2312,22 @@ fn decode_hvc1<S: Sample>(
             .with_max_threads(options.threads()))
     };
     let mut workspace = DecodeWorkspace::default();
+    if let Some(control) = control {
+        workspace.set_cancel(control.cancel_flag());
+    }
     let predicted;
     let (mut image, size) = {
         let view = match file.referenced_items(id, b"pred") {
             [] => decode_hevc_item(file, id, hevc_options(id)?, &mut workspace)?,
             refs => {
-                predicted = decode_predicted(file, refs, id, hevc_options(id)?)?;
+                predicted = decode_predicted(file, refs, id, hevc_options(id)?, control)?;
                 let crop = CropWindow::full(predicted.widths, predicted.heights);
                 DecodedFrameView::U16(&predicted, crop)
             }
         };
+        if let Some(control) = control {
+            control.check()?;
+        }
         // `ispe` is authoritative; HEVC may code a slightly larger picture.
         let (width, height) = match file.image_size(id)? {
             Some((w, h)) => (w.min(view.width()), h.min(view.height())),
@@ -2346,7 +2353,11 @@ fn decode_hvc1<S: Sample>(
             end_x,
             end_y,
             options.threads(),
+            control,
         );
+        if let Some(control) = control {
+            control.check()?;
+        }
         (image, (width, height))
     };
 
@@ -2409,6 +2420,7 @@ fn decode_av01<S: Sample>(
         end_x,
         end_y,
         options.threads(),
+        None,
     );
     if let Some((id, alpha)) = alpha {
         let view = alpha.as_view();
@@ -2438,8 +2450,12 @@ fn decode_predicted(
     refs: &[ItemId],
     id: ItemId,
     options: DecodeOptions,
+    control: Option<&DecodeControl>,
 ) -> Result<Frame, Error> {
     let mut decoder = SequenceDecoder::new(options);
+    if let Some(control) = control {
+        decoder.set_cancel(control.cancel_flag());
+    }
     for &item in refs {
         decoder.decode(&file.hevc_bitstream(item)?)?;
     }
