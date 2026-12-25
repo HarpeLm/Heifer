@@ -10,6 +10,7 @@ use crate::{ColorType, Error, Image, Metadata, Sample, SampleData, Samples};
 
 /// How much time to spend on smaller files. They are all lossless.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Speed {
     /// The fastest, for files that do not stay.
     Fastest,
