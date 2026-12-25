@@ -170,13 +170,10 @@ impl<'a> Finder<'a> {
 #[inline(always)]
 pub(crate) fn common_length(input: &[u8], a: usize, b: usize, longest: usize) -> usize {
     let mut length = 0;
-    while length + 8 <= longest {
-        let word = |at: usize| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&input[at..at + 8]);
-            u64::from_le_bytes(bytes)
-        };
-        let difference = word(a + length) ^ word(b + length);
+    let (from, to) = (&input[a..][..longest], &input[b..][..longest]);
+    let (from_words, to_words) = (from.as_chunks::<8>().0, to.as_chunks::<8>().0);
+    for (from, to) in from_words.iter().zip(to_words) {
+        let difference = u64::from_le_bytes(*from) ^ u64::from_le_bytes(*to);
         if difference != 0 {
             return length + (difference.trailing_zeros() / 8) as usize;
         }
@@ -189,7 +186,7 @@ pub(crate) fn common_length(input: &[u8], a: usize, b: usize, longest: usize) ->
 }
 
 /// The symbol of a match length, less 257.
-const LENGTH_SYMBOLS: [u8; 256] = {
+pub(crate) const LENGTH_SYMBOLS: [u8; 256] = {
     let mut symbols = [0; 256];
     let mut symbol = 0;
     while symbol < 29 {
@@ -205,7 +202,8 @@ const LENGTH_SYMBOLS: [u8; 256] = {
     symbols
 };
 
-fn distance_symbol(distance: usize) -> usize {
+#[inline(always)]
+pub(crate) fn distance_symbol(distance: usize) -> usize {
     let value = distance as u32 - 1;
     if value < 4 {
         return value as usize;
@@ -252,11 +250,18 @@ impl Counts {
         let mut rest = bytes;
         for sequence in sequences {
             let (literals, others) = rest.split_at(sequence.literals as usize);
-            let (rows, end) = literals.as_chunks::<4>();
+            let (rows, end) = literals.as_chunks::<8>();
             for row in rows {
-                for (table, &byte) in tables.iter_mut().zip(row) {
-                    table[usize::from(byte)] += 1;
-                }
+                let row = u64::from_le_bytes(*row);
+                let byte = |index: u32| (row >> (8 * index)) as usize & 255;
+                tables[0][byte(0)] += 1;
+                tables[1][byte(1)] += 1;
+                tables[2][byte(2)] += 1;
+                tables[3][byte(3)] += 1;
+                tables[0][byte(4)] += 1;
+                tables[1][byte(5)] += 1;
+                tables[2][byte(6)] += 1;
+                tables[3][byte(7)] += 1;
             }
             for &byte in end {
                 tables[0][usize::from(byte)] += 1;
@@ -273,6 +278,13 @@ impl Counts {
         }
         counts.literals[256] = 1;
         counts
+    }
+
+    /// The bits of a dynamic block with codes of at most `longest` bits.
+    pub(crate) fn size(&self, longest: usize) -> usize {
+        let literals = code_lengths::<286>(&self.literals, longest);
+        let distances = code_lengths::<30>(&self.distances, longest);
+        3 + Header::new(&literals, &distances).bits + self.cost(&literals, &distances)
     }
 
     /// The bits of the symbols with codes of these lengths.
@@ -305,21 +317,23 @@ pub(crate) fn write_block(
         bytes,
         sequences,
         &Counts::new(bytes, sequences),
+        15,
         last,
     );
 }
 
-/// Like [`write_block`], with the counts of the block.
+/// Like [`write_block`], with the counts of the block, and codes of at most `longest` bits.
 pub(crate) fn write_counted_block(
     writer: &mut Writer<'_>,
     bytes: &[u8],
     sequences: &[Sequence],
     counts: &Counts,
+    longest: usize,
     last: bool,
 ) {
     let last = u64::from(last);
-    let literal_lengths = code_lengths::<286>(&counts.literals, 15);
-    let distance_lengths = code_lengths::<30>(&counts.distances, 15);
+    let literal_lengths = code_lengths::<286>(&counts.literals, longest);
+    let distance_lengths = code_lengths::<30>(&counts.distances, longest);
     let header = Header::new(&literal_lengths, &distance_lengths);
     let fixed = fixed_lengths();
     let dynamic_cost = header.bits + counts.cost(&literal_lengths, &distance_lengths);
@@ -332,12 +346,12 @@ pub(crate) fn write_counted_block(
         }
     } else if fixed_cost <= dynamic_cost {
         writer.reserve(3 + fixed_cost);
-        writer.put(last | 1 << 1, 3);
+        writer.bits.put(writer.out, last | 1 << 1, 3);
         // All 288 lengths: the two symbols nobody uses still shift the codes of 9 bits.
         write_sequences(writer, bytes, sequences, &fixed, &[5; 30]);
     } else {
         writer.reserve(3 + dynamic_cost);
-        writer.put(last | 2 << 1, 3);
+        writer.bits.put(writer.out, last | 2 << 1, 3);
         header.write(writer);
         write_sequences(
             writer,
@@ -364,15 +378,22 @@ fn write_sequences(
     let mut length_codes = [(0u32, 0u32); 256];
     for ((entry, &symbol), length) in length_codes.iter_mut().zip(&LENGTH_SYMBOLS).zip(3u32..) {
         let symbol = usize::from(symbol);
-        let (code, bits) = literal_codes[257 + symbol];
+        let (code, count) = literal_codes[257 + symbol];
         let extra = length - u32::from(LENGTH_BASE[symbol]);
         *entry = (
-            u32::from(code) | extra << bits,
-            bits + u32::from(LENGTH_EXTRA[symbol]),
+            u32::from(code) | extra << count,
+            count + u32::from(LENGTH_EXTRA[symbol]),
         );
     }
-    // Four codes of 14 bits fit in the writer with the 7 bits that may be left in it.
+    // Four codes of 14 bits fit with the 7 bits that may be left. Each code is after its length: a
+    // shift by both of them only takes the length, and lengths can be added together.
     let short = literals[..256].iter().all(|&length| length <= 14);
+    let packed: [u32; 256] = std::array::from_fn(|byte| {
+        let (code, count) = literal_codes[byte];
+        u32::from(code) << 8 | count
+    });
+    // On its own, the compiler keeps it in registers.
+    let (out, mut bits) = (&mut writer.out[..], writer.bits);
     let mut rest = bytes;
     for sequence in sequences {
         let (run, others) = rest.split_at(sequence.literals as usize);
@@ -382,32 +403,35 @@ fn write_sequences(
             (&[][..], run)
         };
         for row in rows {
-            for &byte in row {
-                let (code, bits) = literal_codes[usize::from(byte)];
-                writer.add(u64::from(code), bits);
-            }
-            writer.flush();
+            let [a, b, c, d] = row.map(|byte| packed[usize::from(byte)]);
+            // In pairs, so that the processor joins them at the same time.
+            let code = |packed: u32| u64::from(packed >> 8);
+            let first = code(a) | code(b).wrapping_shl(a);
+            let second = code(c) | code(d).wrapping_shl(c);
+            let value = first | second.wrapping_shl(a + b);
+            bits.put(out, value, (a + b + c + d) & 63);
         }
         for &byte in end {
-            let (code, bits) = literal_codes[usize::from(byte)];
-            writer.put(u64::from(code), bits);
+            let (code, count) = literal_codes[usize::from(byte)];
+            bits.put(out, u64::from(code), count);
         }
         let length = usize::from(sequence.length);
         if length != 0 {
             // At most 15 + 5 + 15 + 13 bits.
-            let (code, bits) = length_codes[length - MIN_MATCH];
-            writer.add(u64::from(code), bits);
+            let (code, count) = length_codes[length - MIN_MATCH];
+            bits.add(u64::from(code), count);
             let distance = usize::from(sequence.distance);
             let symbol = distance_symbol(distance);
-            let (code, bits) = distance_codes[symbol];
-            writer.add(u64::from(code), bits);
+            let (code, count) = distance_codes[symbol];
+            bits.add(u64::from(code), count);
             let extra = distance - usize::from(DISTANCE_BASE[symbol]);
-            writer.put(extra as u64, u32::from(DISTANCE_EXTRA[symbol]));
+            bits.put(out, extra as u64, u32::from(DISTANCE_EXTRA[symbol]));
         }
         rest = &others[length..];
     }
-    let (code, bits) = literal_codes[256];
-    writer.put(u64::from(code), bits);
+    let (code, count) = literal_codes[256];
+    bits.put(out, u64::from(code), count);
+    writer.bits = bits;
 }
 
 /// The code lengths of a dynamic block, run-length and Huffman coded.
@@ -478,18 +502,19 @@ impl Header {
     }
 
     fn write(&self, writer: &mut Writer<'_>) {
-        writer.put(self.literal_count as u64 - 257, 5);
-        writer.put(self.distance_count as u64 - 1, 5);
-        writer.put(self.length_count as u64 - 4, 4);
+        let (out, bits) = (&mut writer.out[..], &mut writer.bits);
+        bits.put(out, self.literal_count as u64 - 257, 5);
+        bits.put(out, self.distance_count as u64 - 1, 5);
+        bits.put(out, self.length_count as u64 - 4, 4);
         for &symbol in &LENGTH_ORDER[..self.length_count] {
-            writer.put(u64::from(self.lengths[symbol]), 3);
+            bits.put(out, u64::from(self.lengths[symbol]), 3);
         }
         let mut table = [(0, 0); 19];
         codes(&self.lengths, &mut table);
         for &(symbol, extra, extra_bits) in &self.symbols {
-            let (code, bits) = table[usize::from(symbol)];
-            writer.put(u64::from(code), bits);
-            writer.put(u64::from(extra), u32::from(extra_bits));
+            let (code, count) = table[usize::from(symbol)];
+            bits.put(out, u64::from(code), count);
+            bits.put(out, u64::from(extra), u32::from(extra_bits));
         }
     }
 }
@@ -575,74 +600,84 @@ fn codes(lengths: &[u8], table: &mut [(u16, u32)]) {
     }
 }
 
-/// LSB-first bits.
-pub(crate) struct Writer<'a> {
-    out: &'a mut Vec<u8>,
-    /// Where the next byte goes: `out` has some room after it.
+/// Bits that wait for the end of their byte, the first ones lowest.
+#[derive(Clone, Copy)]
+struct Bits {
+    /// Where that byte goes.
     at: usize,
     buffer: u64,
-    bits: u32,
+    count: u32,
+}
+
+impl Bits {
+    /// Appends the low `count` bits of `value`. No more than 63 may wait for [`Self::flush`].
+    #[inline(always)]
+    fn add(&mut self, value: u64, count: u32) {
+        self.buffer |= value << self.count;
+        self.count += count;
+    }
+
+    /// Writes the whole bytes in `out`, leaving less than 8 bits.
+    #[inline(always)]
+    fn flush(&mut self, out: &mut [u8]) {
+        out[self.at..][..8].copy_from_slice(&self.buffer.to_le_bytes());
+        self.at += self.count as usize / 8;
+        self.buffer >>= self.count & !7;
+        self.count &= 7;
+    }
+
+    #[inline(always)]
+    fn put(&mut self, out: &mut [u8], value: u64, count: u32) {
+        self.add(value, count);
+        self.flush(out);
+    }
+}
+
+/// Appends blocks to some data.
+pub(crate) struct Writer<'a> {
+    out: &'a mut Vec<u8>,
+    bits: Bits,
 }
 
 impl<'a> Writer<'a> {
     pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
         Self {
-            at: out.len(),
+            bits: Bits {
+                at: out.len(),
+                buffer: 0,
+                count: 0,
+            },
             out,
-            buffer: 0,
-            bits: 0,
         }
     }
 
-    /// Makes room for `bits` more bits.
+    /// Makes room for `bits` more bits, and for the 8 bytes that are written at a time.
     fn reserve(&mut self, bits: usize) {
-        self.out.resize(self.at + bits / 8 + 16, 0);
-    }
-
-    /// Appends the low `bits` bits of `value`. No more than 63 may wait for [`Self::flush`].
-    #[inline(always)]
-    fn add(&mut self, value: u64, bits: u32) {
-        self.buffer |= value << self.bits;
-        self.bits += bits;
-    }
-
-    /// Writes the whole bytes, leaving less than 8 bits.
-    #[inline(always)]
-    fn flush(&mut self) {
-        self.out[self.at..self.at + 8].copy_from_slice(&self.buffer.to_le_bytes());
-        self.at += self.bits as usize / 8;
-        self.buffer >>= self.bits & !7;
-        self.bits &= 7;
-    }
-
-    #[inline(always)]
-    fn put(&mut self, value: u64, bits: u32) {
-        self.add(value, bits);
-        self.flush();
+        self.out.resize(self.bits.at + bits / 8 + 16, 0);
     }
 
     /// Writes a stored block of at most 65535 bytes.
     pub(crate) fn stored(&mut self, bytes: &[u8], last: bool) {
-        self.reserve(16);
-        self.put(u64::from(last), 3);
+        self.reserve(3);
+        self.bits.put(self.out, u64::from(last), 3);
         self.align();
         let length = bytes.len() as u16;
-        self.out.truncate(self.at);
         self.out.extend_from_slice(&length.to_le_bytes());
         self.out.extend_from_slice(&(!length).to_le_bytes());
         self.out.extend_from_slice(bytes);
-        self.at = self.out.len();
+        self.bits.at = self.out.len();
     }
 
-    /// Pads with zeros to a whole byte. The bits left are in `out` already.
+    /// Pads with zeros to a whole byte, the last one of `out`.
     fn align(&mut self) {
-        self.at += usize::from(self.bits > 0);
-        (self.buffer, self.bits) = (0, 0);
+        // The bits left are in `out` already.
+        self.bits.at += usize::from(self.bits.count > 0);
+        (self.bits.buffer, self.bits.count) = (0, 0);
+        self.out.truncate(self.bits.at);
     }
 
     /// Ends the data on a whole byte.
     pub(crate) fn finish(mut self) {
         self.align();
-        self.out.truncate(self.at);
     }
 }

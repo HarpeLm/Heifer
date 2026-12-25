@@ -108,7 +108,7 @@ fn encode_source<S: Sample>(
     let colours = allowed_colours(&options.metadata)?;
     let image = Reduced::new(source, colours, search, options.max_threads)?;
     write_header(&mut out, &image, &options.metadata)?;
-    let filtered = filter(&image, options.max_threads)?;
+    let filtered = filter(&image, options.speed, options.max_threads)?;
     drop(image);
     write_pixels(&mut out, &filtered, options)?;
     chunk(&mut out, b"IEND", &[])?;
@@ -382,14 +382,17 @@ mod tests {
         }
     }
 
+    /// Makes a pixel from numbers below any limit.
+    type Pixel<'a> = &'a dyn Fn(&mut dyn FnMut(u32) -> u16) -> [u16; 4];
+
     #[test]
     fn the_smallest_format_is_found() {
         let mut random = noise();
-        let mut pixels = |pixel: &dyn Fn(&mut dyn FnMut(u32) -> u16) -> [u16; 4]| -> Vec<[u16; 4]> {
+        let mut pixels = |pixel: Pixel<'_>| -> Vec<[u16; 4]> {
             (0..67 * 61).map(|_| pixel(&mut random)).collect()
         };
         let gray = |g: u16| [g, g, g, 65535];
-        let cases: [(&dyn Fn(&mut dyn FnMut(u32) -> u16) -> [u16; 4], (u8, u8)); 12] = [
+        let cases: [(Pixel<'_>, (u8, u8)); 12] = [
             (&|r| gray(r(2) * 65535), (1, 0)),
             (&|r| gray(r(4) * 21845), (2, 0)),
             (&|r| gray(r(16) * 4369), (4, 0)),

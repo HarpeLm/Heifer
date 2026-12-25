@@ -17,6 +17,7 @@
 
 mod deflate;
 mod inflate;
+mod optimal;
 mod parts;
 
 pub use deflate::encode;

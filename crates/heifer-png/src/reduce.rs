@@ -65,6 +65,20 @@ impl Format {
         }
     }
 
+    fn of_palette(palette: Vec<[u8; 4]>) -> Self {
+        Self {
+            color: ColorType::Palette,
+            depth: match palette.len() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=16 => 4,
+                _ => 8,
+            },
+            palette,
+            key: None,
+        }
+    }
+
     pub(crate) fn bits_per_pixel(&self) -> usize {
         self.channels() * self.depth
     }
@@ -141,9 +155,9 @@ impl Traits {
     }
 }
 
-/// The traits of the image. Those that do not matter any more, as `search` is not set or as
+/// The traits of an image. Those that do not matter any more, as `search` is not set or as
 /// others are missing, may be wrong.
-fn traits<S: Sample>(
+fn traits_of<S: Sample>(
     source: &Source<'_, S>,
     search: bool,
     max_threads: usize,
@@ -173,7 +187,7 @@ fn traits<S: Sample>(
                     break;
                 }
                 let bits = source.bits;
-                traits = traits.and(by_channels!(source.channels, traits_of(samples, bits)));
+                traits = traits.and(by_channels!(source.channels, sample_traits(samples, bits)));
             }
             let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
             *all = all.and(traits);
@@ -187,92 +201,227 @@ fn traits<S: Sample>(
     Ok(traits)
 }
 
-fn traits_of<S: Sample, const C: usize>(samples: &[S], bits: u32) -> Traits {
+fn sample_traits<S: Sample, const C: usize>(samples: &[S], bits: u32) -> Traits {
     Traits::of::<S, C>(samples, bits)
 }
 
 /// The colour of the transparent pixels, if they have only one and no other pixel has it.
-fn key<S: Sample, const C: usize>(source: &Source<'_, S>) -> Option<[S; 3]> {
-    let pixels = source.data.as_chunks::<C>().0;
+fn key<S: Sample, const C: usize>(sources: &[Source<'_, S>]) -> Option<[S; 3]> {
     let clear = |pixel: &[S; C]| pixel[C - 1].to_u16() == 0;
     let colour = |pixel: &[S; C]| [0, 1, 2].map(|channel| pixel[channel.min(C - 2)]);
-    let key = pixels.iter().find(|pixel| clear(pixel)).map(colour)?;
-    let same = |pixel| clear(pixel) == (colour(pixel) == key);
-    pixels.iter().all(same).then_some(key)
+    // The images whose alpha channel does not count have no transparent pixel.
+    let mut with_alpha = sources.iter().filter(|source| source.alpha);
+    let key = with_alpha.find_map(|source| {
+        source
+            .data
+            .as_chunks::<C>()
+            .0
+            .iter()
+            .find(|pixel| clear(pixel))
+    })?;
+    let key = colour(key);
+    let same = |source: &Source<'_, S>| {
+        source
+            .data
+            .as_chunks::<C>()
+            .0
+            .iter()
+            .all(|pixel| (source.alpha && clear(pixel)) == (colour(pixel) == key))
+    };
+    sources.iter().all(same).then_some(key)
 }
 
-/// The colours of an image in the order in which they appear, and the one of each pixel.
+/// [`Colours::add`], for the macro.
+fn add<S: Sample, const C: usize>(
+    colours: &mut Colours,
+    source: &Source<'_, S>,
+    most: usize,
+    indices: &mut Vec<u8>,
+) -> Option<()> {
+    colours.add::<S, C>(source, most, indices)
+}
+
+const SLOT_BITS: u32 = 11;
+
+/// At most 256 colours, and where to find them.
 struct Colours {
     list: Vec<[u8; 4]>,
-    indices: Vec<u8>,
-}
-
-/// The colours of `source`, whose samples fit in 8 bits, or `None` if there are more than `most`,
-/// itself at most 256.
-fn colours<S: Sample, const C: usize>(source: &Source<'_, S>, most: usize) -> Option<Colours> {
-    const SLOT_BITS: u32 = 11;
-    // Index plus one of the colour of each hash. The next slots take the others with this hash.
-    let mut slots = [0u16; 1 << SLOT_BITS];
-    let mut list: Vec<[u8; 4]> = Vec::with_capacity(256);
-    let mut indices = Vec::new();
-    let mut last = ([0; 4], 0);
-    for y in 0..source.height {
-        for pixel in source.row(y).as_chunks::<C>().0 {
-            let at = |channel: usize| (scale(pixel[channel], source.bits) >> 8) as u8;
-            let alpha = if source.alpha { at(C - 1) } else { 255 };
-            let colour = if C < 3 {
-                [at(0), at(0), at(0), alpha]
-            } else {
-                [at(0), at(1), at(2), alpha]
-            };
-            if colour != last.0 || list.is_empty() {
-                let hash = u32::from_le_bytes(colour).wrapping_mul(0x9E37_79B1);
-                let mut slot = (hash >> (32 - SLOT_BITS)) as usize;
-                let index = loop {
-                    match usize::from(slots[slot]) {
-                        0 if list.len() == most => return None,
-                        0 => {
-                            list.push(colour);
-                            slots[slot] = list.len() as u16;
-                            break list.len() - 1;
-                        }
-                        index if list[index - 1] == colour => break index - 1,
-                        _ => slot = (slot + 1) % slots.len(),
-                    }
-                };
-                last = (colour, index as u8);
-            }
-            indices.push(last.1);
-        }
-        if y == 0 {
-            // The first row of a photo has too many colours already.
-            indices.reserve_exact(source.width * (source.height - 1));
-        }
-    }
-    Some(Colours { list, indices })
+    /// Index plus one of the colour of each hash. The next slots take the others with this hash.
+    slots: Box<[u16; 1 << SLOT_BITS]>,
+    /// The last colour asked for, and its index.
+    last: ([u8; 4], u8),
 }
 
 impl Colours {
-    /// Puts the colours in the order of the palette.
-    fn sort(&mut self) {
-        let mut order: Vec<u8> = (0..=255).take(self.list.len()).collect();
-        order.sort_by_key(|&index| {
-            let [r, g, b, a] = self.list[usize::from(index)];
-            let light = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
-            (a == 255, a, light)
-        });
-        let mut places = [0; 256];
-        for (place, &index) in (0..=255).zip(&order) {
-            places[usize::from(index)] = place;
+    /// The first colours are those of `list`.
+    fn new(list: &[[u8; 4]]) -> Self {
+        let mut colours = Self {
+            list: Vec::with_capacity(256),
+            slots: Box::new([0; _]),
+            last: ([0; 4], 0),
+        };
+        for &colour in list {
+            colours.index(colour, 256);
         }
-        self.list = order
-            .iter()
-            .map(|&index| self.list[usize::from(index)])
-            .collect();
-        for index in &mut self.indices {
-            *index = places[usize::from(*index)];
+        colours
+    }
+
+    /// The index of a colour, which is added if there are less than `most` before.
+    #[inline(always)]
+    fn index(&mut self, colour: [u8; 4], most: usize) -> Option<u8> {
+        if colour == self.last.0 && !self.list.is_empty() {
+            return Some(self.last.1);
+        }
+        let hash = u32::from_le_bytes(colour).wrapping_mul(0x9E37_79B1);
+        let mut slot = (hash >> (32 - SLOT_BITS)) as usize;
+        let index = loop {
+            match usize::from(self.slots[slot]) {
+                0 if self.list.len() == most => return None,
+                0 => {
+                    self.list.push(colour);
+                    self.slots[slot] = self.list.len() as u16;
+                    break self.list.len() - 1;
+                }
+                index if self.list[index - 1] == colour => break index - 1,
+                _ => slot = (slot + 1) % self.slots.len(),
+            }
+        };
+        self.last = (colour, index as u8);
+        Some(index as u8)
+    }
+
+    /// Adds the indices of the pixels of `source`, whose samples fit in 8 bits. Gives `None` if
+    /// there are more than `most` colours, itself at most 256.
+    fn add<S: Sample, const C: usize>(
+        &mut self,
+        source: &Source<'_, S>,
+        most: usize,
+        indices: &mut Vec<u8>,
+    ) -> Option<()> {
+        for y in 0..source.height {
+            for pixel in source.row(y).as_chunks::<C>().0 {
+                let at = |channel: usize| (scale(pixel[channel], source.bits) >> 8) as u8;
+                let alpha = if source.alpha { at(C - 1) } else { 255 };
+                let colour = if C < 3 {
+                    [at(0), at(0), at(0), alpha]
+                } else {
+                    [at(0), at(1), at(2), alpha]
+                };
+                indices.push(self.index(colour, most)?);
+            }
+            if y == 0 {
+                // The first row of a photo has too many colours already.
+                indices.reserve(source.width * (source.height - 1));
+            }
+        }
+        Some(())
+    }
+}
+
+/// Puts the colours of a palette in order, and changes the indices in the same way.
+fn sort(list: &mut Vec<[u8; 4]>, indices: &mut [u8]) {
+    let mut order: Vec<u8> = (0..=255).take(list.len()).collect();
+    order.sort_by_key(|&index| {
+        let [r, g, b, a] = list[usize::from(index)];
+        let light = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
+        (a == 255, a, light)
+    });
+    let mut places = [0; 256];
+    for (place, &index) in (0..=255).zip(&order) {
+        places[usize::from(index)] = place;
+    }
+    *list = order
+        .iter()
+        .map(|&index| list[usize::from(index)])
+        .collect();
+    for index in indices {
+        *index = places[usize::from(*index)];
+    }
+}
+
+/// The smallest format of images of the same kind, among gray and colour ones if they are
+/// allowed, and the indices of all their pixels if it has a palette. Unless `search` is set, only
+/// the alpha channel may go.
+fn smallest_format<S: Sample>(
+    sources: &[Source<'_, S>],
+    (gray_allowed, colour_allowed): (bool, bool),
+    search: bool,
+    max_threads: usize,
+) -> Result<(Format, Vec<u8>), Error> {
+    let mut traits = Traits::ALL;
+    let mut has_alpha = false;
+    for source in sources {
+        let own = traits_of(source, search || !colour_allowed, max_threads)?;
+        has_alpha |= source.alpha && !own.opaque;
+        traits = traits.and(own);
+    }
+    let Source { channels, bits, .. } = sources[0];
+    let is_gray = channels < 3;
+    if is_gray && !gray_allowed || !colour_allowed && !traits.gray {
+        return Err(Error::InvalidInput(
+            "the ICC profile is not that of these pixels",
+        ));
+    }
+    let gray = is_gray || !colour_allowed || search && gray_allowed && traits.gray;
+    let wide = bits > 8 && (!search || traits.lost[0] != 0);
+    let mut format = Format {
+        color: match (gray, has_alpha) {
+            (true, false) => ColorType::Gray,
+            (true, true) => ColorType::GrayAlpha,
+            (false, false) => ColorType::Rgb,
+            (false, true) => ColorType::Rgba,
+        },
+        depth: if wide { 16 } else { 8 },
+        palette: Vec::new(),
+        key: None,
+    };
+    if !search {
+        return Ok((format, Vec::new()));
+    }
+    if has_alpha && traits.binary {
+        let key = match channels {
+            2 => key::<S, 2>(sources),
+            _ => key::<S, 4>(sources),
+        };
+        if let Some(key) = key {
+            format.key = Some(key.map(|sample| scale(sample, bits)));
+            format.color = if gray {
+                ColorType::Gray
+            } else {
+                ColorType::Rgb
+            };
         }
     }
+    if format.color == ColorType::Gray && !wide {
+        format.depth = match traits.lost {
+            [_, _, _, 0] => 1,
+            [_, _, 0, _] => 2,
+            [_, 0, _, _] => 4,
+            _ => 8,
+        };
+    }
+    let depth = format.depth;
+    format.key = format.key.map(|key| key.map(|value| value >> (16 - depth)));
+    // Colours that an index of fewer bits can tell apart.
+    let most = match format.bits_per_pixel() {
+        _ if wide || !colour_allowed => 0,
+        0..=1 => 0,
+        2 => 2,
+        3..=4 => 4,
+        5..=8 => 16,
+        _ => 256,
+    };
+    let (mut colours, mut indices) = (Colours::new(&[]), Vec::new());
+    let few = most > 0
+        && sources.iter().all(|source| {
+            by_channels!(channels, add(&mut colours, source, most, &mut indices)).is_some()
+        });
+    if !few {
+        return Ok((format, Vec::new()));
+    }
+    let mut palette = colours.list;
+    sort(&mut palette, &mut indices);
+    Ok((Format::of_palette(palette), indices))
 }
 
 /// The pixels in the way in which they are written.
@@ -284,91 +433,14 @@ pub(crate) struct Reduced<'a, S> {
 }
 
 impl<'a, S: Sample> Reduced<'a, S> {
-    /// Looks for the smallest format of `source`, among gray and colour ones if they are allowed.
-    /// Unless `search` is set, only the alpha channel may go.
+    /// The image in the smallest format, found by [`smallest_format`].
     pub(crate) fn new(
         source: Source<'a, S>,
-        (gray_allowed, colour_allowed): (bool, bool),
+        allowed: (bool, bool),
         search: bool,
         max_threads: usize,
     ) -> Result<Self, Error> {
-        let traits = traits(&source, search || !colour_allowed, max_threads)?;
-        let has_alpha = source.alpha && !traits.opaque;
-        let is_gray = source.channels < 3;
-        if is_gray && !gray_allowed || !colour_allowed && !traits.gray {
-            return Err(Error::InvalidInput(
-                "the ICC profile is not that of these pixels",
-            ));
-        }
-        let gray = is_gray || !colour_allowed || search && gray_allowed && traits.gray;
-        let wide = source.bits > 8 && (!search || traits.lost[0] != 0);
-        let mut format = Format {
-            color: match (gray, has_alpha) {
-                (true, false) => ColorType::Gray,
-                (true, true) => ColorType::GrayAlpha,
-                (false, false) => ColorType::Rgb,
-                (false, true) => ColorType::Rgba,
-            },
-            depth: if wide { 16 } else { 8 },
-            palette: Vec::new(),
-            key: None,
-        };
-        let mut indices = Vec::new();
-        if search {
-            if has_alpha && traits.binary {
-                let key = match source.channels {
-                    2 => key::<S, 2>(&source),
-                    _ => key::<S, 4>(&source),
-                };
-                if let Some(key) = key {
-                    format.key = Some(key.map(|sample| scale(sample, source.bits)));
-                    format.color = if gray {
-                        ColorType::Gray
-                    } else {
-                        ColorType::Rgb
-                    };
-                }
-            }
-            if format.color == ColorType::Gray && !wide {
-                format.depth = match traits.lost {
-                    [_, _, _, 0] => 1,
-                    [_, _, 0, _] => 2,
-                    [_, 0, _, _] => 4,
-                    _ => 8,
-                };
-            }
-            let depth = format.depth;
-            format.key = format.key.map(|key| key.map(|value| value >> (16 - depth)));
-            // Colours that an index of fewer bits can tell apart.
-            let most = match format.bits_per_pixel() {
-                0..=1 => 0,
-                2 => 2,
-                3..=4 => 4,
-                5..=8 => 16,
-                _ => 256,
-            };
-            if !wide && colour_allowed && most > 0 {
-                let source = Source {
-                    alpha: has_alpha,
-                    ..source
-                };
-                if let Some(mut colours) = by_channels!(source.channels, colours(&source, most)) {
-                    colours.sort();
-                    format = Format {
-                        color: ColorType::Palette,
-                        depth: match colours.list.len() {
-                            0..=2 => 1,
-                            3..=4 => 2,
-                            5..=16 => 4,
-                            _ => 8,
-                        },
-                        palette: colours.list,
-                        key: None,
-                    };
-                    indices = colours.indices;
-                }
-            }
-        }
+        let (format, indices) = smallest_format(&[source], allowed, search, max_threads)?;
         Ok(Self {
             source,
             format,
