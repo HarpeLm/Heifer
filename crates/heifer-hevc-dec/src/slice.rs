@@ -22,13 +22,15 @@ pub struct PredWeight {
     pub log2_denom: [u8; 2],
 }
 
-/// `pred_weight_table()` (§7.3.6.3): the weights of `RefPicList0`, then those of
+/// `pred_weight_table()` (§7.3.6.3 / §F.7.3.6.3): the weights of `RefPicList0`, then those of
 /// `RefPicList1` (`num_l1` is 0 for P slices).
 fn parse_pred_weight_table(
     r: &mut BitReader<'_>,
     sps: &Sps,
     num_l0: usize,
     num_l1: usize,
+    is_il_l0: &[bool],
+    is_il_l1: &[bool],
 ) -> Result<(Vec<PredWeight>, Vec<PredWeight>), Error> {
     let luma_denom = r.ue_max(7, "luma_log2_weight_denom")? as u8;
     let chroma = sps.chroma_array_type() != 0;
@@ -49,17 +51,20 @@ fn parse_pred_weight_table(
     let half_y = 1i32 << if high { bd_y - 1 } else { 7 };
     let half_c = 1i32 << if high { bd_c - 1 } else { 7 };
     let (shift_y, shift_c) = if high { (0, 0) } else { (bd_y - 8, bd_c - 8) };
-    let mut list = |num: usize| -> Result<Vec<PredWeight>, Error> {
-        // Every entry of a list is another picture of the same layer, so both flags are
-        // coded for each one.
+    let mut list = |num: usize, is_il: &[bool]| -> Result<Vec<PredWeight>, Error> {
+        // Inter-layer reference entries omit weight flags (§F.7.3.6.3).
         let mut luma_flags = vec![false; num];
-        for f in &mut luma_flags {
-            *f = r.flag()?;
+        for (i, f) in luma_flags.iter_mut().enumerate() {
+            if !is_il.get(i).copied().unwrap_or(false) {
+                *f = r.flag()?;
+            }
         }
         let mut chroma_flags = vec![false; num];
         if chroma {
-            for f in &mut chroma_flags {
-                *f = r.flag()?;
+            for (i, f) in chroma_flags.iter_mut().enumerate() {
+                if !is_il.get(i).copied().unwrap_or(false) {
+                    *f = r.flag()?;
+                }
             }
         }
         let mut out = Vec::with_capacity(num);
@@ -87,9 +92,65 @@ fn parse_pred_weight_table(
         }
         Ok(out)
     };
-    let l0 = list(num_l0)?;
-    let l1 = list(num_l1)?;
+    let l0 = list(num_l0, is_il_l0)?;
+    let l1 = list(num_l1, is_il_l1)?;
     Ok((l0, l1))
+}
+
+fn ceil_log2(n: usize) -> u32 {
+    if n <= 1 {
+        0
+    } else {
+        usize::BITS - (n - 1).leading_zeros()
+    }
+}
+
+/// Derives per-entry `is_inter_layer` flags for `pred_weight_table()` in §G.8.3.4 list order.
+#[allow(clippy::too_many_arguments)]
+fn inter_layer_flags(
+    list: usize,
+    st_rps: &ShortTermRps,
+    lt_used: usize,
+    il0_len: usize,
+    il1_len: usize,
+    num_active: usize,
+    list_entry: Option<&[u8]>,
+) -> Vec<bool> {
+    if il0_len == 0 && il1_len == 0 {
+        return Vec::new();
+    }
+    let st_before = st_rps
+        .negative
+        .iter()
+        .filter(|p| p.used_by_curr_pic)
+        .count();
+    let st_after = st_rps
+        .positive
+        .iter()
+        .filter(|p| p.used_by_curr_pic)
+        .count();
+    let (first_st, first_il, second_st, second_il) = if list == 1 {
+        (st_after, il1_len, st_before, il0_len)
+    } else {
+        (st_before, il0_len, st_after, il1_len)
+    };
+    let mut temp = Vec::with_capacity(first_st + first_il + second_st + lt_used + second_il);
+    temp.extend(std::iter::repeat_n(false, first_st));
+    temp.extend(std::iter::repeat_n(true, first_il));
+    temp.extend(std::iter::repeat_n(false, second_st + lt_used));
+    temp.extend(std::iter::repeat_n(true, second_il));
+    if temp.is_empty() {
+        return Vec::new();
+    }
+    (0..num_active)
+        .map(|i| {
+            let idx = match list_entry {
+                Some(entries) => entries.get(i).map_or(i % temp.len(), |&e| usize::from(e)),
+                None => i % temp.len(),
+            };
+            temp.get(idx).copied().unwrap_or(false)
+        })
+        .collect()
 }
 
 /// `slice_type` (Table 7-7).
@@ -182,6 +243,10 @@ pub struct SliceHeader {
     /// `entry_point_offset_minus1[i] + 1`: sizes in bytes of each substream (tile or CTB row),
     /// counted in the NAL unit *including* emulation prevention bytes (§7.4.7.1).
     pub entry_point_offsets: Vec<u32>,
+    /// Active inter-layer reference layer IDs for this slice (empty for base layer).
+    pub active_ref_layer_ids: Vec<u8>,
+    /// `poc_reset_idc` from the slice segment header extension (0 when absent).
+    pub poc_reset_idc: u8,
     /// Size of the header in bytes, i.e. offset of the slice data in the RBSP.
     pub header_size: usize,
 }
@@ -255,14 +320,23 @@ impl SliceHeader {
                 0
             };
 
+            let vps_ext = (nal.layer_id > 0)
+                .then(|| sets.vps_of(sps).and_then(|v| v.extension.as_ref()))
+                .flatten();
             let mut slice_pic_order_cnt_lsb = 0;
             let mut st_rps = ShortTermRps::default();
             let mut st_rps_from_sps = false;
             let mut slice_temporal_mvp_enabled_flag = false;
             let mut long_term_refs = Vec::new();
+            let mut active_ref_layer_ids = Vec::new();
             let is_idr = nal_type == 19 || nal_type == 20;
-            if !is_idr {
+            let poc_lsb_present = !is_idr
+                || (nal.layer_id > 0
+                    && !vps_ext.is_some_and(|e| e.poc_lsb_not_present(nal.layer_id)));
+            if poc_lsb_present {
                 slice_pic_order_cnt_lsb = r.bits(u32::from(sps.log2_max_pic_order_cnt_lsb))?;
+            }
+            if !is_idr {
                 let num_sets = sps.st_rps.len();
                 st_rps_from_sps = r.flag()?;
                 if st_rps_from_sps {
@@ -285,6 +359,43 @@ impl SliceHeader {
                 }
                 if sps.sps_temporal_mvp_enabled_flag {
                     slice_temporal_mvp_enabled_flag = r.flag()?;
+                }
+            }
+            if let Some(ext) = vps_ext {
+                let direct = ext.direct_ref_layer_ids(nal.layer_id);
+                if !direct.is_empty() {
+                    if ext.default_ref_layers_active_flag {
+                        active_ref_layer_ids = direct.to_vec();
+                    } else if r.flag()? {
+                        // inter_layer_pred_enabled_flag
+                        if direct.len() == 1 {
+                            active_ref_layer_ids = direct.to_vec();
+                        } else {
+                            let bits = ceil_log2(direct.len());
+                            let num_active = if ext.max_one_active_ref_layer_flag {
+                                1
+                            } else {
+                                r.bits(bits)? as usize + 1
+                            };
+                            if num_active > direct.len() {
+                                return Err(Error::Invalid(
+                                    "num_inter_layer_ref_pics_minus1 out of range",
+                                ));
+                            }
+                            if num_active == direct.len() {
+                                active_ref_layer_ids = direct.to_vec();
+                            } else {
+                                active_ref_layer_ids.reserve(num_active);
+                                for _ in 0..num_active {
+                                    let idx = r.bits(bits)? as usize;
+                                    let &ref_id = direct.get(idx).ok_or(Error::Invalid(
+                                        "inter_layer_pred_layer_idc out of range",
+                                    ))?;
+                                    active_ref_layer_ids.push(ref_id);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -328,9 +439,9 @@ impl SliceHeader {
                 } else {
                     0
                 };
-                // NumPicTotalCurr (7-55): the short- and long-term pictures used by this one.
-                let total = st_rps.used_count()
-                    + long_term_refs.iter().filter(|l| l.used_by_curr_pic).count();
+                // NumPicTotalCurr (7-55 / F-69): short-term, long-term and active inter-layer.
+                let lt_used = long_term_refs.iter().filter(|l| l.used_by_curr_pic).count();
+                let total = st_rps.used_count() + lt_used + active_ref_layer_ids.len();
                 if pps.lists_modification_present_flag && total > 1 {
                     let bits = usize::BITS - (total - 1).leading_zeros();
                     let mut entries = |num: usize| -> Result<Option<Vec<u8>>, Error> {
@@ -371,7 +482,46 @@ impl SliceHeader {
                     }
                 }
                 if (pps.weighted_pred_flag && !is_b) || (pps.weighted_bipred_flag && is_b) {
-                    let (l0, l1) = parse_pred_weight_table(&mut r, sps, num_l0, num_l1)?;
+                    let (mut il0_len, mut il1_len) = (0usize, 0usize);
+                    if let Some(ext) = vps_ext {
+                        let base_vo = ext.view_order_of(0);
+                        let curr_vo = ext.view_order_of(nal.layer_id);
+                        for &ref_lid in &active_ref_layer_ids {
+                            let ref_vo = ext.view_order_of(ref_lid);
+                            if ref_vo == curr_vo
+                                || (curr_vo >= base_vo && ref_vo < curr_vo)
+                                || (curr_vo < base_vo && ref_vo > curr_vo)
+                            {
+                                il0_len += 1;
+                            } else {
+                                il1_len += 1;
+                            }
+                        }
+                    }
+                    let is_il_l0 = inter_layer_flags(
+                        0,
+                        &st_rps,
+                        lt_used,
+                        il0_len,
+                        il1_len,
+                        num_l0,
+                        list_entry_l0.as_deref(),
+                    );
+                    let is_il_l1 = if is_b {
+                        inter_layer_flags(
+                            1,
+                            &st_rps,
+                            lt_used,
+                            il0_len,
+                            il1_len,
+                            num_l1,
+                            list_entry_l1.as_deref(),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let (l0, l1) =
+                        parse_pred_weight_table(&mut r, sps, num_l0, num_l1, &is_il_l0, &is_il_l1)?;
                     pred_weights = Some(l0);
                     if is_b {
                         pred_weights_l1 = Some(l1);
@@ -456,6 +606,8 @@ impl SliceHeader {
                 slice_tc_offset_div2,
                 slice_loop_filter_across_slices_enabled_flag,
                 entry_point_offsets: Vec::new(),
+                active_ref_layer_ids,
+                poc_reset_idc: 0,
                 header_size: 0,
             }
         };
@@ -478,8 +630,27 @@ impl SliceHeader {
         }
 
         if pps.slice_segment_header_extension_present_flag {
-            let len = r.ue_max(256, "slice_segment_header_extension_length")?;
-            r.skip(len as usize * 8)?;
+            let len = r.ue_max(256, "slice_segment_header_extension_length")? as usize;
+            let ext_start = r.position();
+            let ext_bits = len * 8;
+            if ext_bits > r.bits_left() {
+                return Err(Error::UnexpectedEof);
+            }
+            let ext_end = ext_start + ext_bits;
+            if pps.poc_reset_info_present_flag && len > 0 {
+                let poc_reset_idc = r.bits(2)? as u8;
+                h.poc_reset_idc = poc_reset_idc;
+                if poc_reset_idc != 0 && r.position() + 6 <= ext_end {
+                    r.bits(6)?; // poc_reset_period_id
+                    if poc_reset_idc == 3
+                        && r.position() + 1 + usize::from(sps.log2_max_pic_order_cnt_lsb) <= ext_end
+                    {
+                        r.flag()?; // full_poc_reset_flag
+                        r.bits(u32::from(sps.log2_max_pic_order_cnt_lsb))?; // poc_lsb_val
+                    }
+                }
+            }
+            r.skip(ext_end - r.position())?;
         }
 
         // byte_alignment(): a one bit, then zero bits up to the byte boundary.
@@ -693,6 +864,54 @@ mod tests {
         assert_eq!(h.five_minus_max_num_merge_cand, 2);
         assert!(!h.slice_temporal_mvp_enabled_flag);
         assert!(h.list_entry_l0.is_none());
+    }
+
+    #[test]
+    fn parses_multilayer_idr_and_poc_reset() {
+        let vps_rbsp = crate::params::tests::mv_hevc_vps(64, 48, false);
+        let mut sets = ParameterSets::default();
+        let mut vps_nal = vec![32u8 << 1, 1];
+        vps_nal.extend_from_slice(&vps_rbsp);
+        sets.add(&NalUnit::parse(&vps_nal).unwrap()).unwrap();
+
+        let mut sps_nal = vec![33u8 << 1, 1];
+        sps_nal.extend_from_slice(&small_sps());
+        sets.add(&NalUnit::parse(&sps_nal).unwrap()).unwrap();
+
+        let mut w = BitWriter::default();
+        w.ue(0)
+            .ue(0)
+            .bit(false)
+            .bit(false)
+            .bits(0, 3)
+            .bit(false)
+            .bit(false);
+        w.ue(0).ue(0).se(0).bit(false).bit(false).bit(false);
+        w.se(0).se(0).bit(false).bit(false).bit(false).bit(false);
+        w.bit(false).bit(false).bit(false).bit(false);
+        w.bit(false).bit(false).ue(0).bit(true); // slice_header_ext=1
+        w.bit(true).bit(false).bit(true).bits(0, 6); // pps_multilayer_extension=1
+        w.bit(true); // poc_reset_info_present_flag=1
+        let mut pps_nal = vec![34u8 << 1, 1];
+        pps_nal.extend_from_slice(&w.finish());
+        sets.add(&NalUnit::parse(&pps_nal).unwrap()).unwrap();
+
+        // Layer-1 IDR_W_RADL (type 19, layer_id 1).
+        let hdr = NalHeader::parse(&[(19 << 1), (1 << 3) | 1]).unwrap();
+        let mut w = BitWriter::default();
+        w.bit(true).bit(false).ue(0).ue(1); // first, no_output, pps 0, P slice
+        w.bits(0, 8); // slice_pic_order_cnt_lsb (present on layer_id > 0 even for IDR!)
+        w.bit(true); // inter_layer_pred_enabled_flag = 1 (direct ref layer = [0])
+        w.bit(false).bit(false); // SAO luma/chroma off
+        w.bit(false); // num_ref_idx_active_override_flag
+        w.ue(0); // five_minus_max_num_merge_cand
+        w.se(0); // slice_qp_delta
+        // slice_segment_header_extension: 1 byte with poc_reset_idc=2, period_id=5
+        w.ue(1).bits(2, 2).bits(5, 6);
+        let h = SliceHeader::parse(&w.finish(), &hdr, &sets, None).unwrap();
+        assert_eq!(h.slice_type, SliceType::P);
+        assert_eq!(h.active_ref_layer_ids, vec![0]);
+        assert_eq!(h.poc_reset_idc, 2);
     }
 }
 
