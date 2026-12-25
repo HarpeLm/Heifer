@@ -73,6 +73,37 @@ fn upright_pixels_never_come_with_an_orientation() {
 }
 
 #[test]
+fn partial_converts_truncated_photos() {
+    let dir = folder("heic-partial");
+    let options = EncodeOptions::default().with_speed(heifer::EncodeSpeed::Fastest);
+    let image = Image::filled(2600, 600, 8, [200, 100, 50, 255]);
+    let mut bytes = heifer::encode(&image, &options).unwrap();
+    std::fs::write(dir.join("whole.heic"), &bytes).unwrap();
+    // The data of the first tile go past the end of the file.
+    let iloc = bytes.windows(4).position(|w| w == b"iloc").unwrap();
+    bytes[iloc + 22..iloc + 26].copy_from_slice(&0x7FFF_FFFF_u32.to_be_bytes());
+    std::fs::write(dir.join("cut.heic"), &bytes).unwrap();
+
+    run(&dir, "whole.heic whole.png");
+    let output = heifer(&dir, "whole.heic same.png --partial");
+    assert!(output.status.success() && output.stderr.is_empty());
+    let png = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    assert!(png("whole.png") == png("same.png"));
+
+    assert!(!heifer(&dir, "cut.heic cut.png").status.success());
+    let output = heifer(&dir, "cut.heic cut.png --partial");
+    assert!(output.status.success());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("incomplete image, 1 damaged"), "{message}");
+    assert!(png("cut.png") != png("whole.png"));
+    assert!(
+        !heifer(&dir, "cut.heic a.png --partial --tone-map soft")
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn exif_data_with_padding_fits_in_a_jpeg() {
     let dir = folder("heic-exif-padding");
     let convert = |item: &[u8]| {
