@@ -20,6 +20,8 @@ const LITERAL_BITS: u32 = 11;
 const DISTANCE_BITS: u32 = 8;
 /// Pairs of literals are worth their time if so many symbols of 32768 are literals.
 const SHARE: u32 = 26000;
+/// And if so many bytes are left to read.
+const INPUT: usize = 4096;
 // The tables of 11- and 8-bit first levels never need more than 2342 and 402 entries. Powers of
 // two let the index be masked instead of checked.
 type LiteralTable = [u32; 4096];
@@ -33,7 +35,6 @@ fn build_table(
     lengths: &[u8],
     entry: impl Fn(usize, u32) -> u32,
 ) -> Result<(), Error> {
-    table.fill(0);
     let mut counts = [0i32; 16];
     for &length in lengths {
         counts[usize::from(length)] += 1;
@@ -51,6 +52,10 @@ fn build_table(
             return Err(Error::Corrupt);
         }
         next[length + 1] = next[length] + counts[length] as usize;
+    }
+    if left > 0 {
+        // Nothing writes the entries of the codes that nobody has.
+        table.fill(0);
     }
     let mut sorted = [0u16; 288];
     for (symbol, &length) in lengths.iter().enumerate() {
@@ -111,8 +116,8 @@ fn build_table(
     Ok(())
 }
 
-/// It gives whether the table has pairs of literals.
-fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<bool, Error> {
+/// With pairs of literals if `input` bytes are enough for them; it gives whether it made them.
+fn build_literals(table: &mut LiteralTable, lengths: &[u8], input: usize) -> Result<bool, Error> {
     build_table(table, LITERAL_BITS, lengths, |symbol, bits| match symbol {
         0..256 => LITERAL | (symbol as u32) << 8 | bits,
         256 => END_OF_BLOCK | bits,
@@ -122,7 +127,7 @@ fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<bool, Erro
     // How often the next symbol is a literal, if the code suits the data.
     let share: u32 = lengths[..256].iter().map(|&length| 1 << 15 >> length).sum();
     let zeros = lengths[..256].iter().filter(|&&length| length == 0).count() as u32;
-    let pairs = share - (zeros << 15) > SHARE;
+    let pairs = share - (zeros << 15) > SHARE && input >= INPUT;
     if pairs {
         // From the end on, since the second literal is at a lower index. The bits above it are
         // zeros there, but a code that fits does not depend on them.
@@ -130,9 +135,11 @@ fn build_literals(table: &mut LiteralTable, lengths: &[u8]) -> Result<bool, Erro
             let entry = table[index];
             let bits = entry & 63;
             let second = table[index >> bits];
-            if entry & second & LITERAL != 0 && bits + (second & 63) <= LITERAL_BITS {
-                table[index] = (entry | PAIR | (second & 0xFF00) << 8 | bits << 24) + (second & 63);
-            }
+            // Without a branch, which would often be mispredicted.
+            let fits = bits + (second & 63) <= LITERAL_BITS;
+            let pair = entry & second & LITERAL != 0;
+            let both = (entry | PAIR | (second & 0xFF00) << 8 | bits << 24) + (second & 63);
+            table[index] = if pair & fits { both } else { entry };
         }
     }
     Ok(pairs)
@@ -334,7 +341,7 @@ impl<'a> Inflate<'a> {
                         State::Stored(length.into())
                     }
                     1 => {
-                        self.pairs = build_literals(&mut self.literals, &fixed_lengths())?;
+                        self.pairs = build_literals(&mut self.literals, &fixed_lengths(), 0)?;
                         build_distances(&mut self.distances, &[5; 30])?;
                         State::Codes(0, 1)
                     }
@@ -475,7 +482,8 @@ fn read_tables(
         index += repeat;
     }
     build_distances(distances, &lengths[literal_count..total])?;
-    build_literals(literals, &lengths[..literal_count])
+    let input = bits.input.len().saturating_sub(bits.position);
+    build_literals(literals, &lengths[..literal_count], input)
 }
 
 /// Decodes the symbols of a block until its end, or until `out` is full: then it gives the length
