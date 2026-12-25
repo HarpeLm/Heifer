@@ -1,6 +1,10 @@
 //! What a file says besides its pixels.
 
-/// Metadata of a PNG file. The decoder gives what the encoder takes.
+/// Metadata of a PNG file.
+///
+/// The encoder takes what the decoder gives, but it refuses values that break the rules of the
+/// format, which the decoder does not all check: a profile that is not for the pixels, a matrix
+/// other than 0, a keyword with useless spaces, a wrong language tag or an XMP packet with zeros.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Metadata {
