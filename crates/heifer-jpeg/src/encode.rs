@@ -1,5 +1,5 @@
 //! Baseline JPEG encoder: gray, or YCbCr with one chroma sample for 2x2 pixels. The tables are
-//! apart, as in the `JPEGTables` tag of TIFF.
+//! apart, as in the `JPEGTables` tag of TIFF. Its parts write whole files too.
 
 use crate::decode::{Square, ZIGZAG, transpose, transpose_bytes};
 
@@ -23,7 +23,7 @@ const QUANTIZATION: [[u8; 64]; 2] = [
 /// How many codes have each length, and their symbols: DC then AC, for luma then chroma
 /// (T.81 annex K.3).
 #[rustfmt::skip]
-const HUFFMAN: [([u8; 16], &[u8]); 4] = [
+pub(crate) const HUFFMAN: [([u8; 16], &[u8]); 4] = [
     ([0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
     ([0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7D], &[
         0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61,
@@ -55,10 +55,86 @@ const HUFFMAN: [([u8; 16], &[u8]); 4] = [
 ];
 
 /// The code of each symbol, and its length.
-type Codes = [(u16, u8); 256];
+pub(crate) type Codes = [(u16, u8); 256];
+
+/// The codes of a table (T.81 annex C).
+pub(crate) fn codes(counts: &[u8; 16], symbols: &[u8]) -> Codes {
+    let mut codes = [(0, 0); 256];
+    let mut symbols = symbols.iter();
+    // 16 bits are only full after the last code.
+    let mut code = 0u32;
+    for (length, &count) in (1..).zip(counts) {
+        for &symbol in symbols.by_ref().take(count.into()) {
+            codes[usize::from(symbol)] = (code as u16, length);
+            code += 1;
+        }
+        code <<= 1;
+    }
+    codes
+}
+
+/// The steps for luma and chroma, `quality` being the scale of libjpeg.
+pub(crate) fn quantization(quality: u8) -> [[u8; 64]; 2] {
+    let quality = i32::from(quality.clamp(1, 100));
+    let scale = if quality < 50 {
+        5000 / quality
+    } else {
+        200 - 2 * quality
+    };
+    QUANTIZATION
+        .map(|table| table.map(|step| ((i32::from(step) * scale + 50) / 100).clamp(1, 255) as u8))
+}
+
+/// Appends a quantization table (T.81 annex B.2.4.1).
+pub(crate) fn write_quantization(out: &mut Vec<u8>, index: u8, table: &[u8; 64]) {
+    out.extend([0xFF, 0xDB, 0, 67, index]);
+    out.extend(ZIGZAG.iter().map(|&at| table[usize::from(at)]));
+}
+
+/// Appends a Huffman table (T.81 annex B.2.4.2). `index` is 0 to 3: DC then AC, for luma then
+/// chroma.
+pub(crate) fn write_huffman(out: &mut Vec<u8>, index: u8, counts: &[u8; 16], symbols: &[u8]) {
+    out.extend([0xFF, 0xC4]);
+    // At most 256 symbols.
+    out.extend((19 + symbols.len() as u16).to_be_bytes());
+    out.push(((index % 2) << 4) | (index / 2));
+    out.extend(counts);
+    out.extend(symbols);
+}
+
+/// Appends the header of a frame (T.81 annex B.2.2), with the sampling of its components.
+pub(crate) fn write_frame(
+    out: &mut Vec<u8>,
+    marker: u8,
+    [width, height]: [u16; 2],
+    sampling: &[u8],
+) {
+    let count = sampling.len() as u8;
+    out.extend([0xFF, marker, 0, 8 + 3 * count, 8]);
+    out.extend(height.to_be_bytes());
+    out.extend(width.to_be_bytes());
+    out.push(count);
+    for (index, &sampling) in (0u8..).zip(sampling) {
+        out.extend([index + 1, sampling, index.min(1)]);
+    }
+}
+
+/// Appends the header of a scan (T.81 annex B.2.3) of `components`. `last` is its last three
+/// bytes: which coefficients it has, and which of their bits.
+pub(crate) fn write_scan(out: &mut Vec<u8>, components: std::ops::Range<u8>, last: [u8; 3]) {
+    let count = components.len() as u8;
+    out.extend([0xFF, 0xDA, 0, 6 + 2 * count, count]);
+    // The tables that the scan does not use are 0.
+    let dc = u8::from(last[0] == 0 && last[2] < 0x10);
+    let ac = u8::from(last[1] > 0);
+    for index in components {
+        out.extend([index + 1, index.min(1) * (dc << 4 | ac)]);
+    }
+    out.extend(last);
+}
 
 /// Divisions of 16-bit numbers, rounded to the nearest: `(n + half) * inverse >> 16 >> shift`.
-struct Divisors {
+pub(crate) struct Divisors {
     half: [u16; 64],
     inverse: [u16; 64],
     shift: [u16; 64],
@@ -66,7 +142,7 @@ struct Divisors {
 
 impl Divisors {
     /// Exact for all numbers that `transform` gives, like the same method in libjpeg-turbo.
-    fn new(quantization: &[u8; 64]) -> Self {
+    pub(crate) fn new(quantization: &[u8; 64]) -> Self {
         let mut divisors = Self {
             half: [0; 64],
             inverse: [0; 64],
@@ -109,51 +185,131 @@ pub struct Scratch {
     /// A row of blocks of luma, and the chroma for it.
     luma: Vec<u8>,
     chroma: [Vec<u8>; 2],
-    blocks: Vec<Block>,
+    blocks: Vec<Waiting>,
 }
+
+/// A block to code, its difference with the one before it, and 0 for luma or 1 for chroma.
+type Waiting = (Block, i32, usize);
 
 /// Blocks computed before they are coded. The branches of the coding are hard to predict: this way
 /// they do not wait for the computation, nor does the one of the next blocks wait for them.
 const BATCH: usize = 64;
 
-/// The quantized coefficients of a block, of which the first one is less that of the last block.
-struct Block {
-    values: [i16; 64],
-    /// The other ones that are not 0, in zigzag order.
-    present: u64,
-    /// 0 for luma and 1 for chroma.
-    kind: usize,
+/// The quantized coefficients of a block.
+pub(crate) struct Block {
+    /// Row by row.
+    pub(crate) values: [i16; 64],
+    /// Those that are not 0, except the first one, in zigzag order.
+    pub(crate) present: u64,
+}
+
+impl Block {
+    /// A flat block.
+    pub(crate) const EMPTY: Self = Self {
+        values: [0; 64],
+        present: 0,
+    };
+
+    /// Computes the block of 8x8 samples at `start`.
+    #[inline(always)]
+    pub(crate) fn new(plane: &[u8], stride: usize, start: usize, divisors: &Divisors) -> Self {
+        let mut samples = [0; 8];
+        for (row, source) in samples.iter_mut().zip(plane[start..].chunks(stride)) {
+            *row = u64::from_le_bytes(*source.first_chunk().expect("a whole block"));
+        }
+        let values = quantize(&transform(samples), divisors);
+
+        // A bit for each coefficient that is not 0, then the same in zigzag order.
+        let mut flags = [0u8; 64];
+        for (flag, &value) in flags.iter_mut().zip(&values) {
+            *flag = u8::from(value != 0);
+        }
+        let mut natural = 0u64;
+        for (index, &flags) in flags.as_chunks::<8>().0.iter().enumerate() {
+            let packed = u64::from_le_bytes(flags).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+            natural |= packed << (8 * index);
+        }
+        natural &= !1;
+        let mut present = 0u64;
+        for half in 0..16 {
+            present |= ZIGZAG_BITS[half][(natural >> (4 * half)) as usize & 15];
+        }
+        Self { values, present }
+    }
+
+    /// Gives the symbols of the block in a baseline file (T.81 annex F.1.2). `difference` is its
+    /// first coefficient less that of the block before it, and `kind` 0 for luma, 1 for chroma.
+    #[inline(always)]
+    pub(crate) fn code(&self, difference: i32, kind: usize, out: &mut impl Output) {
+        out.number(2 * kind, 0, difference);
+        let ac = 2 * kind + 1;
+        let mut present = self.present;
+        let mut done = 0;
+        while present != 0 {
+            let at = present.trailing_zeros() as usize;
+            let mut zeros = at - done - 1;
+            while zeros >= 16 {
+                out.symbol(ac, 0xF0, 0, 0);
+                zeros -= 16;
+            }
+            let value = self.values[usize::from(ZIGZAG[at & 63] & 63)];
+            out.number(ac, zeros << 4, value.into());
+            done = at;
+            present &= present - 1;
+        }
+        if done < 63 {
+            out.symbol(ac, 0, 0, 0);
+        }
+    }
+}
+
+/// What receives the symbols: a file, or their count.
+pub(crate) trait Output {
+    /// A symbol of a table, then `size` bits, at most 16.
+    fn symbol(&mut self, table: usize, symbol: usize, bits: u32, size: u32);
+
+    /// Bits without a symbol, at most 32.
+    fn bits(&mut self, bits: u32, size: u32);
+
+    /// The symbol for a number of `run` and its size, then the number.
+    #[inline(always)]
+    fn number(&mut self, table: usize, run: usize, number: i32) {
+        let size = 32 - number.unsigned_abs().leading_zeros();
+        // Negative numbers are stored minus 1, without their highest bits.
+        let bits = (number + (number >> 31)) as u32 & ((1 << size) - 1);
+        self.symbol(table, run | size as usize, bits, size);
+    }
+}
+
+/// Writes symbols with their codes.
+pub(crate) struct Coder<'a, const STREAM: bool = true> {
+    pub(crate) codes: &'a [Codes; 4],
+    pub(crate) bits: Bits<'a, STREAM>,
+}
+
+impl<const STREAM: bool> Output for Coder<'_, STREAM> {
+    #[inline(always)]
+    fn symbol(&mut self, table: usize, symbol: usize, bits: u32, size: u32) {
+        let (code, length) = self.codes[table & 3][symbol & 255];
+        self.bits
+            .put(u32::from(code) << size | bits, u32::from(length) + size);
+    }
+
+    #[inline(always)]
+    fn bits(&mut self, bits: u32, size: u32) {
+        self.bits.put(bits, size);
+    }
 }
 
 impl Encoder {
     /// `channels` is 1 for gray, or 3 for RGB; `quality` is the scale of libjpeg, 1 to 100.
     pub fn new(channels: usize, quality: u8) -> Self {
-        let quality = i32::from(quality.clamp(1, 100));
-        let scale = if quality < 50 {
-            5000 / quality
-        } else {
-            200 - 2 * quality
-        };
-        let quantization = QUANTIZATION.map(|table| {
-            table.map(|step| ((i32::from(step) * scale + 50) / 100).clamp(1, 255) as u8)
-        });
+        let quantization = quantization(quality);
         Self {
             channels,
             divisors: quantization.each_ref().map(Divisors::new),
             quantization,
-            codes: HUFFMAN.map(|(counts, symbols)| {
-                let mut codes = [(0, 0); 256];
-                let mut symbols = symbols.iter();
-                let mut code = 0;
-                for (length, &count) in (1..).zip(&counts) {
-                    for &symbol in symbols.by_ref().take(count.into()) {
-                        codes[usize::from(symbol)] = (code, length);
-                        code += 1;
-                    }
-                    code <<= 1;
-                }
-                codes
-            }),
+            codes: HUFFMAN.map(|(counts, symbols)| codes(&counts, symbols)),
         }
     }
 
@@ -162,14 +318,10 @@ impl Encoder {
         let kinds = if self.channels == 1 { 1 } else { 2 };
         let mut out = vec![0xFF, 0xD8];
         for (index, table) in (0..).zip(&self.quantization[..kinds]) {
-            out.extend([0xFF, 0xDB, 0, 67, index]);
-            out.extend(ZIGZAG.iter().map(|&at| table[usize::from(at)]));
+            write_quantization(&mut out, index, table);
         }
-        for (index, (counts, symbols)) in (0u8..).zip(&HUFFMAN[..2 * kinds]) {
-            let length = 19 + symbols.len() as u8;
-            out.extend([0xFF, 0xC4, 0, length, ((index % 2) << 4) | (index / 2)]);
-            out.extend(counts);
-            out.extend(*symbols);
+        for (index, (counts, symbols)) in (0..).zip(&HUFFMAN[..2 * kinds]) {
+            write_huffman(&mut out, index, counts, symbols);
         }
         out.extend([0xFF, 0xD9]);
         out
@@ -179,33 +331,18 @@ impl Encoder {
     pub fn encode(&self, pixels: &[u8], width: usize, scratch: &mut Scratch, out: &mut Vec<u8>) {
         let height = pixels.len() / (width * self.channels);
         let colour = self.channels == 3;
-        out.extend([0xFF, 0xD8, 0xFF, 0xC0, 0, 8 + 3 * self.channels as u8, 8]);
-        out.extend((height as u16).to_be_bytes());
-        out.extend((width as u16).to_be_bytes());
-        out.push(self.channels as u8);
-        for index in 0..self.channels as u8 {
-            let sampling = if colour && index == 0 { 0x22 } else { 0x11 };
-            out.extend([index + 1, sampling, index.min(1)]);
-        }
-        out.extend([
-            0xFF,
-            0xDA,
-            0,
-            6 + 2 * self.channels as u8,
-            self.channels as u8,
-        ]);
-        for index in 0..self.channels as u8 {
-            out.extend([index + 1, index.min(1) * 0x11]);
-        }
-        out.extend([0, 63, 0]);
+        out.extend([0xFF, 0xD8]);
+        let sampling = [0x22, 0x11, 0x11];
+        let sampling = if colour { &sampling } else { &sampling[2..] };
+        write_frame(out, 0xC0, [width as u16, height as u16], sampling);
+        write_scan(out, 0..self.channels as u8, [0, 63, 0]);
 
         // Pixels of a unit in each direction.
         let unit = if colour { 16 } else { 8 };
         let stride = width.next_multiple_of(unit);
-        let mut bits = Bits {
-            out,
-            buffer: 0,
-            count: 0,
+        let mut coder: Coder<'_> = Coder {
+            codes: &self.codes,
+            bits: Bits::new(out),
         };
         let mut last = [0; 3];
         scratch.luma.resize(stride * unit, 0);
@@ -246,7 +383,7 @@ impl Encoder {
                     let block = self.block(&scratch.luma, stride, x, 0, &mut last[0]);
                     scratch.blocks.push(block);
                     if scratch.blocks.len() >= BATCH {
-                        self.write(&mut scratch.blocks, &mut bits);
+                        write_blocks(&mut scratch.blocks, &mut coder);
                     }
                 }
                 continue;
@@ -255,11 +392,7 @@ impl Encoder {
                 for (x, y) in [(x, 0), (x + 8, 0), (x, 8), (x + 8, 8)] {
                     if x >= width || y >= rows {
                         // Outside the image: a flat block, which costs a few bits.
-                        scratch.blocks.push(Block {
-                            values: [0; 64],
-                            present: 0,
-                            kind: 0,
-                        });
+                        scratch.blocks.push((Block::EMPTY, 0, 0));
                         continue;
                     }
                     let start = y * stride + x;
@@ -271,17 +404,16 @@ impl Encoder {
                     scratch.blocks.push(block);
                 }
                 if scratch.blocks.len() >= BATCH {
-                    self.write(&mut scratch.blocks, &mut bits);
+                    write_blocks(&mut scratch.blocks, &mut coder);
                 }
             }
         }
-        self.write(&mut scratch.blocks, &mut bits);
-        bits.finish();
+        write_blocks(&mut scratch.blocks, &mut coder);
+        coder.bits.finish();
         out.extend([0xFF, 0xD9]);
     }
 
-    /// Computes the block of 8x8 samples at `start`. `last` is the first coefficient of the block
-    /// before it.
+    /// Computes the block at `start`. `last` is the first coefficient of the block before it.
     #[inline(always)]
     fn block(
         &self,
@@ -289,87 +421,48 @@ impl Encoder {
         stride: usize,
         start: usize,
         kind: usize,
-        last: &mut i16,
-    ) -> Block {
-        let mut samples = [0; 8];
-        for (row, source) in samples.iter_mut().zip(plane[start..].chunks(stride)) {
-            *row = u64::from_le_bytes(*source.first_chunk().expect("a whole block"));
-        }
-        let coefficients = transform(samples);
-        let mut values = quantize(&coefficients, &self.divisors[kind]);
-        let first = values[0];
-        // 8-bit samples give at most 12 bits.
-        values[0] = first - *last;
-        *last = first;
-
-        // A bit for each coefficient that is not 0, then the same in zigzag order.
-        let mut flags = [0u8; 64];
-        for (flag, &value) in flags.iter_mut().zip(&values) {
-            *flag = u8::from(value != 0);
-        }
-        let mut natural = 0u64;
-        for (index, &flags) in flags.as_chunks::<8>().0.iter().enumerate() {
-            let packed = u64::from_le_bytes(flags).wrapping_mul(0x0102_0408_1020_4080) >> 56;
-            natural |= packed << (8 * index);
-        }
-        natural &= !1;
-        let mut present = 0u64;
-        for half in 0..16 {
-            present |= ZIGZAG_BITS[half][(natural >> (4 * half)) as usize & 15];
-        }
-        Block {
-            values,
-            present,
-            kind,
-        }
-    }
-
-    /// Codes blocks, and removes them.
-    fn write(&self, blocks: &mut Vec<Block>, bits: &mut Bits<'_>) {
-        for block in &*blocks {
-            let values = &block.values;
-            let codes = &self.codes[2 * block.kind..][..2];
-            let (dc, ac) = (&codes[0], &codes[1]);
-            bits.number(dc, 0, values[0].into());
-            let mut present = block.present;
-            let mut done = 0;
-            while present != 0 {
-                let at = present.trailing_zeros() as usize;
-                let mut zeros = at - done - 1;
-                while zeros >= 16 {
-                    bits.symbol(ac[0xF0]);
-                    zeros -= 16;
-                }
-                let value = values[usize::from(ZIGZAG[at & 63] & 63)];
-                bits.number(ac, zeros << 4, value.into());
-                done = at;
-                present &= present - 1;
-            }
-            if done < 63 {
-                bits.symbol(ac[0]);
-            }
-        }
-        blocks.clear();
+        last: &mut i32,
+    ) -> Waiting {
+        let block = Block::new(plane, stride, start, &self.divisors[kind]);
+        let first = i32::from(block.values[0]);
+        (block, first - std::mem::replace(last, first), kind)
     }
 }
 
-struct Bits<'a> {
+/// Codes blocks, and removes them.
+fn write_blocks(blocks: &mut Vec<Waiting>, coder: &mut Coder<'_>) {
+    for (block, difference, kind) in &*blocks {
+        block.code(*difference, *kind, coder);
+    }
+    blocks.clear();
+}
+
+/// Writes bits, with a 0 after each byte 0xFF if it is for a stream.
+pub(crate) struct Bits<'a, const STREAM: bool = true> {
     out: &'a mut Vec<u8>,
     buffer: u64,
     count: u32,
 }
 
-impl Bits<'_> {
+impl<'a, const STREAM: bool> Bits<'a, STREAM> {
+    pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            buffer: 0,
+            count: 0,
+        }
+    }
+
     /// Writes at most 32 bits.
     #[inline(always)]
-    fn put(&mut self, value: u32, length: u32) {
+    pub(crate) fn put(&mut self, value: u32, length: u32) {
         self.buffer = self.buffer << length | u64::from(value);
         self.count += length;
         if self.count >= 32 {
             self.count -= 32;
             let word = (self.buffer >> self.count) as u32;
             // Whether a byte of the word may be 0xFF, which a 0 must follow.
-            if word & !word.wrapping_add(0x0101_0101) & 0x8080_8080 != 0 {
+            if STREAM && word & !word.wrapping_add(0x0101_0101) & 0x8080_8080 != 0 {
                 for byte in word.to_be_bytes() {
                     self.byte(byte);
                 }
@@ -379,9 +472,9 @@ impl Bits<'_> {
         }
     }
 
-    #[inline(always)]
-    fn symbol(&mut self, (code, length): (u16, u8)) {
-        self.put(code.into(), length.into());
+    /// The bits that are not written yet: at most 31, and their number.
+    pub(crate) fn rest(self) -> (u32, u32) {
+        (self.buffer as u32 & ((1 << self.count) - 1), self.count)
     }
 
     fn byte(&mut self, byte: u8) {
@@ -391,18 +484,8 @@ impl Bits<'_> {
         }
     }
 
-    /// Writes the code for a number of `run` and its size, then the number.
-    #[inline(always)]
-    fn number(&mut self, codes: &Codes, run: usize, number: i32) {
-        let size = 32 - number.unsigned_abs().leading_zeros();
-        // Negative numbers are stored minus 1, without their highest bits.
-        let value = (number + (number >> 31)) as u32 & ((1 << size) - 1);
-        let (code, length) = codes[(run | size as usize) & 255];
-        self.put(u32::from(code) << size | value, u32::from(length) + size);
-    }
-
     /// Fills the last byte with ones.
-    fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         let free = self.count.wrapping_neg() % 8;
         self.buffer = self.buffer << free | ((1 << free) - 1);
         self.count += free;
@@ -414,7 +497,7 @@ impl Bits<'_> {
 }
 
 /// Copies row `rows - 1` to the ones after it.
-fn repeat_last(plane: &mut [u8], stride: usize, rows: usize) {
+pub(crate) fn repeat_last(plane: &mut [u8], stride: usize, rows: usize) {
     for start in (rows * stride..plane.len()).step_by(stride) {
         plane.copy_within((rows - 1) * stride..rows * stride, start);
     }
@@ -457,6 +540,19 @@ fn to_ycbcr(rows: [&[u8]; 2], luma: [&mut [u8]; 2], chroma: [&mut [u8]; 2]) {
     }
 }
 
+/// The parts of red, green and blue in luma and in both chroma, in 65536ths. Those of chroma have no
+/// sign: the largest value less the channel takes the place of a negative one.
+pub(crate) const LUMA: [u16; 3] = [19595, 38470, 7471];
+pub(crate) const BLUE: [u16; 3] = [11059, 21709, 32768];
+pub(crate) const RED: [u16; 3] = [32768, 27439, 5329];
+
+/// The sum of the channels times `factors`, and `rest`.
+#[inline(always)]
+pub(crate) fn weigh(pixel: [u16; 3], factors: [u16; 3], rest: u32) -> u32 {
+    let product = |i: usize| u32::from(pixel[i]) * u32::from(factors[i]);
+    product(0) + product(1) + product(2) + rest
+}
+
 /// Converts two rows of 32 pixels, in fractions of 65536 like libjpeg.
 #[inline(always)]
 fn convert(
@@ -465,13 +561,9 @@ fn convert(
     [first, second]: [&mut [u8; 32]; 2],
     [blue, red]: [&mut [u8; 16]; 2],
 ) {
-    let sum = |x: [u16; 3], factors: [u16; 3], rest: u32| {
-        let product = |i: usize| u32::from(x[i]) * u32::from(factors[i]);
-        product(0) + product(1) + product(2) + rest
-    };
     let luma = |pixels: &[u8; 96], i: usize| {
         let pixel = [0, 1, 2].map(|channel| u16::from(pixels[3 * i + channel]));
-        (sum(pixel, [19595, 38470, 7471], 32768) >> 16) as u8
+        (weigh(pixel, LUMA, 32768) >> 16) as u8
     };
     let mut pairs = [[0; 32]; 3];
     for i in 0..32 {
@@ -485,8 +577,8 @@ fn convert(
         let [r, g, b] = [0, 1, 2].map(|channel| pairs[channel][2 * i] + pairs[channel][2 * i + 1]);
         // `-c * x` is `c * (1020 - x) - 1020 * c`: without a sign, 16 bits of each factor are
         // enough.
-        blue[i] = (sum([1020 - r, 1020 - g, b], [11059, 21709, 32768], 0x3FFFF) >> 18) as u8;
-        red[i] = (sum([r, 1020 - g, 1020 - b], [32768, 27439, 5329], 0x3FFFF) >> 18) as u8;
+        blue[i] = (weigh([1020 - r, 1020 - g, b], BLUE, 0x3FFFF) >> 18) as u8;
+        red[i] = (weigh([r, 1020 - g, 1020 - b], RED, 0x3FFFF) >> 18) as u8;
     }
 }
 
