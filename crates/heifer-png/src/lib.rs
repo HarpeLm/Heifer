@@ -22,8 +22,10 @@ mod expand;
 mod metadata;
 mod parallel;
 mod read_metadata;
+mod rows;
 mod samples;
 mod unfilter;
+mod wave;
 
 pub use animation::Animation;
 pub use encode::{EncodeOptions, Speed, encode, encode_animation, encode_samples};
