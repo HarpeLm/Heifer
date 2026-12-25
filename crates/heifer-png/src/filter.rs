@@ -13,7 +13,7 @@ pub(crate) fn filter<S: Sample>(
     speed: Speed,
     max_threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    let row_bytes = image.row_bytes();
+    let row_bytes = image.format.row_bytes(image.width());
     // The fastest speed tries the filters on one row out of four, and not the first one, that is of
     // little use to it.
     let (every, first_filter) = match speed {
