@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use crate::chunks::{Chunks, Joined};
+use crate::chunks::{Chunks, Joined, Parts};
 use crate::decode::Png;
 use crate::expand::to_u8;
 use crate::{AnimationInfo, Error, Frame, FrameInfo, Image, Options, Sample};
@@ -66,10 +66,11 @@ impl<'a, S: Sample> Animation<'a, S> {
 
     fn next_frame(&mut self) -> Result<Frame<S>, Error> {
         let mut chunks = Chunks::last(&self.data, self.rest);
-        let (control, joined) = next_data(&self.png, &mut chunks, &mut self.sequence)?;
+        let (control, parts) = next_data(&self.png, &mut chunks, &mut self.sequence)?;
         self.rest = chunks.length();
-        let more = layers_memory(&self.png).saturating_add(joined.memory());
+        let more = layers_memory(&self.png).saturating_add(parts.memory());
         self.png.check_limits::<S>(4, more, &self.options)?;
+        let joined = parts.join();
         let (data, transparent) = match &mut self.canvas {
             Canvas::Eight(layers) => layers.compose(&self.png, &control, &joined)?,
             Canvas::Sixteen(layers) => layers.compose(&self.png, &control, &joined)?,
@@ -92,7 +93,7 @@ fn next_data<'a>(
     png: &Png<'_>,
     chunks: &mut Chunks<'a>,
     sequence: &mut u32,
-) -> Result<(Control, Joined<'a>), Error> {
+) -> Result<(Control, Parts<'a>), Error> {
     let mut control = None;
     loop {
         let start = chunks.clone();
@@ -109,12 +110,12 @@ fn next_data<'a>(
                     return Err(Error::Corrupt("frame control"));
                 }
                 *chunks = start;
-                return Ok((control, chunks.join(b"IDAT", Ok)?));
+                return Ok((control, chunks.parts(b"IDAT", Ok)?));
             }
             (b"fdAT", Some(control)) => {
                 *chunks = start;
                 let part = |data| next_in_sequence(data, sequence);
-                return Ok((control, chunks.join(b"fdAT", part)?));
+                return Ok((control, chunks.parts(b"fdAT", part)?));
             }
             (b"fcTL" | b"fdAT", _) => return Err(Error::Corrupt("order of the frames")),
             (b"IEND", _) => return Err(Error::Corrupt("fewer frames than announced")),
@@ -565,9 +566,10 @@ mod tests {
     #[test]
     fn animations_have_limits() {
         let file = animation(Some(&[0; 5]), &[], u32::MAX >> 1);
-        // Three times the canvas and the frame to give, of 8 bytes, the data and two rows.
+        // Three times the canvas, the frame to give and a row more, of 8 bytes, the data and two
+        // rows.
         let mut options = Options {
-            max_alloc: 4 * 8 + 5 + 8,
+            max_alloc: 5 * 8 + 5 + 8,
             ..Options::default()
         };
         assert!(Animation::<u8>::new(&file, &options).is_ok());
