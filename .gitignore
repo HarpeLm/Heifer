@@ -2,6 +2,7 @@ target/
 tests/fixtures/*
 !tests/fixtures/.gitkeep
 tests/conformance/
+tests/av1-avif/
 .DS_Store
 __pycache__/
 *.py[cod]
