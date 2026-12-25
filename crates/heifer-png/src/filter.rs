@@ -54,7 +54,7 @@ pub(crate) fn filter<S: Sample>(
         ],
     };
     // Medium compares them on some of the rows.
-    let part = if speed == Speed::Slow { 1 } else { 4 };
+    let part = if speed == Speed::Slow { 1 } else { 8 };
     for_each(
         count,
         jobs,
@@ -73,7 +73,7 @@ pub(crate) fn filter<S: Sample>(
             let best = choices.iter().min_by_key(|&&choice| {
                 filter.rows(choice, first + from, &mut sample);
                 let mut compressed = Vec::new();
-                encode_part(&sample, 0, true, Level::Fast, &mut compressed);
+                encode_part(&sample, 0, true, Level::Medium, &mut compressed);
                 compressed.len()
             });
             filter.rows(*best.unwrap_or(&Choice::Always(0)), first, out);
