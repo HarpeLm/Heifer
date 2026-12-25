@@ -292,6 +292,18 @@ fn encoder_applies_the_exif_orientation() {
     }
 }
 
+/// A tag of the wrong type is not reset, so it must not turn the image either: it would again at
+/// each new encoding.
+#[test]
+fn encoder_ignores_a_malformed_orientation() {
+    let mut long = exif(6);
+    long[12] = 4;
+    let img = image::DynamicImage::ImageRgba8(gradient(24, 16));
+    let file = encode_with_exif(&img, EncodeOptions::new(), long);
+    let info = heifer::read_info(&file).unwrap();
+    assert_eq!((info.width, info.height), (24, 16));
+}
+
 #[test]
 fn encoder_rotates_the_thumbnail() {
     let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(2400, 1800));
@@ -372,6 +384,7 @@ fn profiles_of_other_colour_spaces_are_ignored() {
     let profile = |space: &[u8; 4]| {
         let mut icc = vec![0; 132];
         icc[16..20].copy_from_slice(space);
+        icc[36..40].copy_from_slice(b"acsp");
         icc
     };
     for (space, kept) in [
