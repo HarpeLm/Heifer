@@ -673,6 +673,50 @@ pub(crate) fn is_screen_content<S: Sample>(
 mod tests {
     use super::*;
 
+    /// The bounds of the search lose nothing: every start of every group gives no smaller error.
+    #[test]
+    fn groups_have_the_smallest_error() {
+        let mut seed = 7u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        for n in [2, 3, 5, 9, 20, 64] {
+            let mut value = 0;
+            let points: Vec<_> = (0..n)
+                .map(|_| {
+                    value += 1 + random(9) as u16;
+                    ([value, 0], 1 + random(200))
+                })
+                .collect();
+            let error = |group: &[([u16; 2], u32)]| {
+                let sum = |f: fn(f64) -> f64| -> f64 {
+                    let terms = group.iter().map(|p| f(f64::from(p.0[0])) * f64::from(p.1));
+                    terms.sum()
+                };
+                sum(|v| v * v) - sum(|v| v).powi(2) / sum(|_| 1.0)
+            };
+            let mut least: Vec<f64> = (1..=n).map(|end| error(&points[..end])).collect();
+            let mut found = Groups::new(&points, false);
+            for groups in 2..=n.min(MAX_COLORS) {
+                least = (0..n)
+                    .map(|end| {
+                        let starts = groups - 1..=end;
+                        let errors = starts.map(|i| least[i - 1] + error(&points[i..=end]));
+                        errors.fold(f64::INFINITY, f64::min)
+                    })
+                    .collect();
+                let (error, centers) = found.next().unwrap();
+                assert_eq!(centers.len(), groups);
+                assert!(
+                    (error - least[n - 1]).abs() < 1e-3,
+                    "{groups} groups of {n}"
+                );
+            }
+            assert!(found.next().is_none());
+        }
+    }
+
     /// The counts, made without branches, are those of the indices written.
     #[test]
     fn counts_match_the_indices_written() {
