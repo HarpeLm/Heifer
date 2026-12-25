@@ -316,6 +316,59 @@ fn coefficients_in_jpegtran() {
     });
 }
 
+/// The README promises the coefficients of `cjpeg -baseline`, with the same steps: those of every
+/// block, and so the same pixels in any decoder.
+#[test]
+fn coefficients_of_cjpeg() {
+    if !has("cjpeg") {
+        return;
+    }
+    let mut cases = cases(
+        [(1, 1), (2, 3), (17, 9), (40, 33), (131, 70)],
+        &[1, 30, 75, 90, 100],
+    );
+    for quality in 1..=100 {
+        for (sampling, channels) in [(0, 3), (1, 3), (2, 3), (0, 1)] {
+            cases.push(Case {
+                size: (45, 38),
+                channels,
+                content: CONTENTS[usize::from(quality) % 3],
+                quality,
+                sampling,
+                progressive: false,
+                optimize: true,
+            });
+        }
+    }
+    check_all(&cases, |case| {
+        let quality = case.quality.to_string();
+        let factors = SAMPLINGS[case.sampling].1;
+        let mut args = vec!["-baseline", "-quality", &quality];
+        if case.channels == 3 {
+            args.extend(["-sample", factors]);
+        }
+        let theirs = strict::read(&cjpeg(&args, &case.source())?)?;
+        let ours = strict::read(&case.encode()?).map_err(|error| format!("{case:?}: {error}"))?;
+        for (index, (a, b)) in ours.components.iter().zip(&theirs.components).enumerate() {
+            if a.quantization != b.quantization {
+                return Err(format!("{case:?}: other steps in component {index}"));
+            }
+            // The blocks that only complete the MCUs are nowhere in a scan of one component.
+            let (across, down) = (a.width.div_ceil(8), a.height.div_ceil(8));
+            for (at, (a, b)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+                let (x, y) = (
+                    at % theirs.components[index].across,
+                    at / theirs.components[index].across,
+                );
+                if a != b && x < across && y < down {
+                    return Err(format!("{case:?}: component {index}, block ({x}, {y})"));
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
 /// Tables made for the picture never give a larger file than those of the standard, but for the
 /// tables themselves, which are never much larger.
 #[test]
