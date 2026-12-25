@@ -32,6 +32,8 @@ use crate::{Error, HdrImage, Image, Metadata};
 
 #[cfg(feature = "avif-encoder")]
 mod avif;
+#[cfg(feature = "png-encoder")]
+mod png;
 #[cfg(feature = "tiff-encoder")]
 mod tiff;
 #[cfg(feature = "webp-encoder")]
@@ -140,6 +142,15 @@ pub enum EncodeCodec {
     /// `heifer-tiff` crate has more options, such as tiles and other compressions.
     #[cfg(feature = "tiff-encoder")]
     Tiff,
+    /// A PNG file (requires the `png-encoder` feature), animated for a sequence, always lossless:
+    /// the quality and the format have no effect, and a slower speed gives smaller files.
+    ///
+    /// Images of more than 8 bits per sample are stored on 16, unless 8 are enough. Colours other
+    /// than sRGB ([`EncodeOptions::nclx`]) are written as code points if there is no ICC profile. A
+    /// profile that is neither for RGB nor for gray pixels is left out. [`Error::Unsupported`]:
+    /// gain maps and IPTC items. The `heifer-png` crate has more metadata, such as texts.
+    #[cfg(feature = "png-encoder")]
+    Png,
 }
 
 /// Encoding options.
@@ -162,16 +173,16 @@ pub struct EncodeOptions {
     pub speed: EncodeSpeed,
     /// Chroma format and coding mode. Default: [`EncodeFormat::Ycbcr420`].
     pub format: EncodeFormat,
-    /// Codec, and so file type: HEIC, AVIF, WebP or TIFF. Default: [`EncodeCodec::Hevc`].
+    /// Codec, and so file type: HEIC, AVIF, WebP, TIFF or PNG. Default: [`EncodeCodec::Hevc`].
     pub codec: EncodeCodec,
     /// Optional explicit H.273 `nclx` `(primaries, transfer, matrix)` code points.
     /// When `None`, defaults to sRGB `(1, 13, 6)` (or `(1, 13, 0)` for lossless).
     pub nclx: Option<(u16, u16, u16)>,
-    /// Optional explicit coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF).
+    /// Optional explicit coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF and PNG).
     /// When `None`, matches the input bit depth (clamped to codec support).
     pub bit_depth: Option<u8>,
     /// How many times an encoded image sequence plays; `0` (the default) means forever. Only for
-    /// WebP: HEIC and AVIF sequences do not say it.
+    /// WebP and PNG: HEIC and AVIF sequences do not say it.
     pub loop_count: u16,
     /// Whether lossy WebP files keep sharper edges between vivid colours, such as red text on
     /// black, as `cwebp -sharp_yuv` does. Encoding takes longer. Only for WebP. Default: `false`.
@@ -275,7 +286,7 @@ impl EncodeOptions {
         self
     }
 
-    /// Sets an explicit target coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF).
+    /// Sets an explicit target coded bit depth (`8`, `10`, `12` for AV1, or `16` for TIFF and PNG).
     #[must_use]
     pub const fn with_bit_depth(mut self, bit_depth: u8) -> Self {
         self.bit_depth = Some(bit_depth);
@@ -350,8 +361,19 @@ impl EncodeOptions {
         false
     }
 
+    pub(crate) fn is_png(&self) -> bool {
+        #[cfg(feature = "png-encoder")]
+        return self.codec == EncodeCodec::Png;
+        #[cfg(not(feature = "png-encoder"))]
+        false
+    }
+
     /// Whether `nclx` says sRGB, or nothing.
-    #[cfg(any(feature = "webp-encoder", feature = "tiff-encoder"))]
+    #[cfg(any(
+        feature = "webp-encoder",
+        feature = "tiff-encoder",
+        feature = "png-encoder"
+    ))]
     fn is_srgb(&self) -> bool {
         self.nclx.is_none_or(|(primaries, transfer, _)| {
             matches!((primaries, transfer), (1 | 2, 0 | 2 | 13))
@@ -381,7 +403,7 @@ impl EncodeOptions {
         if self.is_webp() {
             return 8;
         }
-        if self.is_tiff() {
+        if self.is_tiff() || self.is_png() {
             return if wanted > 8 { 16 } else { 8 };
         }
         if wanted > 8 { 10 } else { 8 }
@@ -543,7 +565,7 @@ pub fn encode_to_size(
             },
         )
     };
-    if options.format == EncodeFormat::Lossless || options.is_tiff() {
+    if options.format == EncodeFormat::Lossless || options.is_tiff() || options.is_png() {
         let heic = encode(100)?;
         return if heic.len() <= max_bytes {
             Ok((heic, 100))
@@ -600,7 +622,7 @@ pub fn encode_sequence(
 }
 
 /// Like [`encode_sequence`], also storing EXIF, XMP and the ICC profile of the frames. Only WebP
-/// animations hold them: for the other codecs, metadata are [`Error::Unsupported`].
+/// and PNG animations hold them: for the other codecs, metadata are [`Error::Unsupported`].
 pub fn encode_sequence_with_metadata(
     frames: &[Image],
     durations: &[f64],
@@ -657,6 +679,10 @@ pub fn encode_sequence_with_metadata(
     #[cfg(feature = "webp-encoder")]
     if options.codec == EncodeCodec::WebP {
         return webp::encode_sequence(frames, durations, metadata, options, pixel_at);
+    }
+    #[cfg(feature = "png-encoder")]
+    if options.codec == EncodeCodec::Png {
+        return png::encode_sequence(frames, durations, bit_depth, metadata, options, pixel_at);
     }
     if *metadata != Metadata::default() {
         return Err(Error::Unsupported(
@@ -1012,6 +1038,9 @@ pub fn encode_hdr_with_metadata(
     if options.is_tiff() {
         return Err(Error::Unsupported("HDR gain maps in TIFF files".into()));
     }
+    if options.is_png() {
+        return Err(Error::Unsupported("HDR gain maps in PNG files".into()));
+    }
     if (base.width, base.height) != (hdr.width, hdr.height) {
         return Err(Error::Invalid(
             "HDR image size does not match the base image",
@@ -1226,6 +1255,14 @@ pub(crate) fn encode_pixels(
             metadata.unwrap_or(const { &Metadata::new() }),
         );
         return tiff::encode_pixels(size, bit_depth, has_alpha, metadata, options, pixel);
+    }
+    #[cfg(feature = "png-encoder")]
+    if options.codec == EncodeCodec::Png {
+        let (size, metadata) = (
+            (width, height),
+            metadata.unwrap_or(const { &Metadata::new() }),
+        );
+        return png::encode_pixels(size, bit_depth, has_alpha, metadata, options, pixels);
     }
     let mut writer = HeifWriter::new();
     encode_into(
