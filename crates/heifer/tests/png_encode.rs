@@ -186,21 +186,20 @@ fn metadata_are_kept() {
 
 #[test]
 fn samples_match_the_profile() {
-    for (gray, space, kept, written_gray) in [
-        (true, b"GRAY", true, true),
-        (true, b"RGB ", true, false),
-        (true, b"CMYK", false, true),
-        (false, b"RGB ", true, false),
-        (false, b"GRAY", false, false),
-        (false, b"CMYK", false, false),
+    for (gray, space, kept, color) in [
+        (true, b"GRAY", true, ColorType::Gray),
+        (true, b"RGB ", true, ColorType::Rgb),
+        (true, b"CMYK", false, ColorType::Gray),
+        (false, b"RGB ", true, ColorType::Rgb),
+        (false, b"GRAY", false, ColorType::Rgb),
+        (false, b"CMYK", false, ColorType::Rgb),
     ] {
         let metadata = Metadata::default().with_icc_profile(icc(space));
         let image = picture(8, gray, false);
         let file = heifer::encode_with_metadata(&image, &metadata, &PNG).unwrap();
         let read = heifer::read_metadata(&file).unwrap().icc_profile;
         assert_eq!(read.is_some(), kept, "{gray} {space:?}");
-        let color = heifer_png::read_info(&file).unwrap().color_type;
-        assert_eq!(color == ColorType::Gray, written_gray, "{gray} {space:?}");
+        assert_eq!(heifer_png::read_info(&file).unwrap().color_type, color);
         assert_eq!(heifer::decode(&file).unwrap(), image);
     }
 }
