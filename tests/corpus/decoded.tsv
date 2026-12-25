@@ -635,7 +635,7 @@ c-hvcc-chroma-wrong.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x6
 c-hvcc-dup.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
 c-hvcc-no-vps.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
 c-hvcc-order-reversed.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
-c-hvcc-version0.heic	error	error	error
+c-hvcc-version0.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
 c-hvcc-version2.heic	error	error	error
 c-icc+nclx.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
 c-icc-empty.heic	192x128:3eae0bf88b164be4	192x128:3eae0bf88b164be4	100x67:c9a9af4f6979dc5a
