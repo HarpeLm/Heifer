@@ -12,8 +12,8 @@ const LAMBDA: u32 = 360;
 /// Magnitudes, in 1/64 of a level, below which a level is zero without a comparison.
 const NOTHING: u16 = 38;
 
-/// How many modes are compared by their errors and bits, and how many `Medium` compares.
-const FULL: [usize; 2] = [4, 6];
+/// How many modes are compared by their errors and bits.
+const FULL: usize = 4;
 
 /// Modes whose Hadamard cost is above that of the best, in sixteenths, are not compared.
 const NEAR: [u32; 2] = [24, 28];
@@ -21,6 +21,10 @@ const NEAR: [u32; 2] = [24, 28];
 /// How many sizes above and below those chosen from the source are compared.
 const UP: u32 = 1;
 const DOWN: u32 = 1;
+
+/// From this gain of splitting the source on, the whole block is not tried: 44/32. With a smaller
+/// gain, only its best mode is.
+const SPLIT_FROM: u8 = 44;
 
 /// Bits below which a block is not split.
 const ENOUGH: u32 = 10;
@@ -497,6 +501,8 @@ pub(super) struct Search<'a> {
     sizes: [u8; 16],
     /// Their modes, per 4×4 samples.
     hints: [u8; 64],
+    /// Per size and 8×8 samples, what splitting the source gained.
+    gains: [[u8; 16]; 3],
     /// The levels of the units chosen, as 4×4 blocks in raster order over the tree block.
     pub(super) coded: Levels,
 }
@@ -517,6 +523,7 @@ impl<'a> Search<'a> {
             y0,
             sizes: [0; 16],
             hints: [0; 64],
+            gains: [[0; 16]; 3],
             coded: [[0; 16]; 64],
         }
     }
@@ -534,10 +541,19 @@ impl<'a> Search<'a> {
                     let (at_x, at_y) = ((u.x + x) % CTB / 4, (u.y + y) % CTB / 4);
                     let k = if u.four { y / 4 * 2 + x / 4 } else { 0 };
                     self.hints[at_y * 8 + at_x] = u.blocks[k].mode;
-                    self.sizes[at_y / 2 * 4 + at_x / 2] = if u.four { 2 } else { u.log2 };
+                    let place = at_y / 2 * 4 + at_x / 2;
+                    self.sizes[place] = if u.four { 2 } else { u.log2 };
+                    for (gains, gain) in self.gains.iter_mut().zip(u.gains) {
+                        gains[place] = gain;
+                    }
                 }
             }
         }
+    }
+
+    /// What splitting the source of the block at `(x, y)`, of 8×8 samples or more, gained.
+    fn gain(&self, x: usize, y: usize, log2: u8) -> u8 {
+        self.gains[usize::from(log2) - 3][y % CTB / 8 * 4 + x % CTB / 8]
     }
 }
 
@@ -560,7 +576,7 @@ impl Picture<'_> {
                 (least, most) = (least.min(size), most.max(size));
             }
         }
-        let whole = u32::from(most) + UP >= u32::from(log2);
+        let whole = u32::from(most) + UP >= u32::from(log2) && s.gain(x, y, log2) < SPLIT_FROM;
         let split = u32::from(least) < u32::from(log2) + DOWN;
         let first = units.len();
         let mut best = u32::MAX;
@@ -839,8 +855,9 @@ impl Picture<'_> {
         let step = (1u32 << (quantizer.shift + FRACTION)) / quantizer.scale;
         let step = step >> (15 - u32::from(self.bit_depth) - u32::from(log2));
         // The best modes by their Hadamard cost.
-        let mut ranked = [(u32::MAX, 0u8); FULL[1]];
-        let ranked = &mut ranked[..FULL[usize::from(self.thorough)]];
+        let mut ranked = [(u32::MAX, 0u8); FULL];
+        let doubtful = N > 4 && s.gain(x, y, log2) > 32;
+        let ranked = &mut ranked[..if doubtful { 1 } else { FULL }];
         let near = |least: u32| u64::from(least) * u64::from(NEAR[usize::from(self.thorough)]) / 16;
         let mut seen = 0u64;
         let mut attempt = |mode: u8| {
@@ -874,11 +891,11 @@ impl Picture<'_> {
         let hint = s.hints[y % CTB / 4 * 8 + x % CTB / 4];
         if only.is_none() {
             let angle = direction(&source);
-            for mode in [0, 1, hint, angle, 10, 26, likely[0], likely[1], likely[2]] {
+            for mode in [hint, likely[0], 0, 1, angle, 10, 26, likely[1], likely[2]] {
                 attempt(mode);
             }
             if self.thorough {
-                for mode in (2..35).step_by(2) {
+                for mode in (2..35).step_by(4) {
                     attempt(mode);
                 }
             }
