@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "heifer"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "brotli-decompressor",
  "heifer-av1-dec",
@@ -116,14 +116,14 @@ version = "1.10.0"
 
 [[package]]
 name = "heifer-av1-enc"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "heifer-av1-dec",
 ]
 
 [[package]]
 name = "heifer-core"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "heifer-deflate"
@@ -149,18 +149,18 @@ dependencies = [
 
 [[package]]
 name = "heifer-hevc-dec"
-version = "1.10.0"
+version = "1.11.0"
 
 [[package]]
 name = "heifer-hevc-enc"
-version = "1.10.0"
+version = "1.11.0"
 dependencies = [
  "heifer-hevc-dec",
 ]
 
 [[package]]
 name = "heifer-isobmff"
-version = "1.10.0"
+version = "1.11.0"
 
 [[package]]
 name = "heifer-png"
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "heifer-tiff"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "heifer-core",
  "heifer-deflate",
@@ -181,14 +181,14 @@ dependencies = [
 
 [[package]]
 name = "heifer-webp-dec"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "heifer-core",
 ]
 
 [[package]]
 name = "heifer-webp-enc"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "heifer-core",
  "heifer-webp-dec",
