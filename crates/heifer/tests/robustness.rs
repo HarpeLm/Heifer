@@ -1250,6 +1250,41 @@ fn adversarial_hvcc_vui_alpha_iovl_nested_and_pq_cancel() {
     }
 }
 
+/// The parameter sets (VPS, SPS, PPS) with 63 more PPS, each with explicit scaling lists.
+fn with_63_more_pps(sets: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    assert_eq!(sets.len(), 3);
+    let mut all = sets.to_vec();
+    for id in 1u32..64 {
+        let c = id + 1;
+        let l = 32 - c.leading_zeros();
+        let mut b = vec![0u8; (l - 1) as usize];
+        b.extend((0..l).rev().map(|i| ((c >> i) & 1) as u8));
+        b.extend([
+            1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        for size in 0..4 {
+            for _ in 0..(if size == 3 { 2 } else { 6 }) {
+                b.push(1);
+                if size > 1 {
+                    b.push(1);
+                }
+                b.extend(vec![1u8; if size == 0 { 16 } else { 64 }]);
+            }
+        }
+        b.extend([0, 1, 0, 0, 1]);
+        while b.len() % 8 != 0 {
+            b.push(0);
+        }
+        let mut o = sets[2][..2].to_vec();
+        o.extend(
+            b.chunks(8)
+                .map(|ch| ch.iter().fold(0u8, |a, &x| (a << 1) | x)),
+        );
+        all.push(o);
+    }
+    all
+}
+
 /// Regression for the 6 adversarial edge cases from the pre-1.11.0 re-review:
 /// 1. `badsps`: 4,096-tile grid sharing a bloated `hvcC` whose last SPS is invalid.
 /// 2. `slots`: 64 small shared `hvcC` boxes followed by one large `hvcC` used by 3,968 tiles.
@@ -1430,48 +1465,8 @@ fn adversarial_badsps_slots_nested_alpha_pred_and_scaling_lists() {
 
     // 6. `lists`: single 16×16 image with 63 explicit-scaling-list PPSs then 2,000 SPS copies.
     {
-        let is_type = |n: &Vec<u8>, t: u8| (n[0] >> 1) & 63 == t;
-        let sps = pic
-            .parameter_sets
-            .iter()
-            .find(|n| is_type(n, 33))
-            .unwrap()
-            .clone();
-        let pps = pic
-            .parameter_sets
-            .iter()
-            .find(|n| is_type(n, 34))
-            .unwrap()
-            .clone();
-        let mut v = vec![pic.parameter_sets[0].clone(), pps.clone()];
-        for id in 1u32..64 {
-            let c = id + 1;
-            let l = 32 - c.leading_zeros();
-            let mut b = vec![0u8; (l - 1) as usize];
-            b.extend((0..l).rev().map(|i| ((c >> i) & 1) as u8));
-            b.extend([
-                1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-            ]);
-            for size in 0..4 {
-                for _ in 0..(if size == 3 { 2 } else { 6 }) {
-                    b.push(1);
-                    if size > 1 {
-                        b.push(1);
-                    }
-                    b.extend(vec![1u8; if size == 0 { 16 } else { 64 }]);
-                }
-            }
-            b.extend([0, 1, 0, 0, 1]);
-            while b.len() % 8 != 0 {
-                b.push(0);
-            }
-            let mut o = pps[..2].to_vec();
-            o.extend(
-                b.chunks(8)
-                    .map(|ch| ch.iter().fold(0u8, |a, &x| (a << 1) | x)),
-            );
-            v.push(o);
-        }
+        let mut v = with_63_more_pps(&pic.parameter_sets);
+        let sps = v[1].clone();
         for _ in 0..2000 {
             v.push(sps.clone());
         }
@@ -1526,4 +1521,95 @@ fn adversarial_badsps_slots_nested_alpha_pred_and_scaling_lists() {
             t.elapsed()
         );
     }
+}
+
+/// A tile repeated in a grid costs what its own picture needs, whatever parameter sets come with
+/// it, and what its predicted images read counts in the budget.
+#[test]
+fn repeated_tiles_only_read_the_parameter_sets_they_use() {
+    use heifer::{Error, Options};
+    use std::time::Instant;
+
+    let pic = grey(16, 16);
+    let cfg = |nals: &[Vec<u8>]| {
+        HevcConfig::new(
+            pic.profile_idc,
+            pic.level_idc,
+            pic.chroma_format,
+            8,
+            nals.to_vec(),
+        )
+    };
+    let opts = Options::new().with_max_threads(2);
+    let hidden = |w: &mut HeifWriter, nals: &[Vec<u8>], data: &[Vec<u8>]| {
+        let mut s = ImageSpec::new(16, 16, cfg(nals), data);
+        s.hidden = true;
+        w.add_image(&s)
+    };
+    let grid = |mut w: HeifWriter, tile: u32| {
+        let g = w.add_grid(128, 128, 2048, 2048, &vec![tile; 128 * 128], None, None);
+        w.set_primary(g);
+        w.finish()
+    };
+    let decode = |name: &str, bytes: &[u8]| {
+        let t = Instant::now();
+        let image = heifer::decode_rgba8(bytes, &opts);
+        let elapsed = t.elapsed();
+        assert!(elapsed.as_secs() < 5, "{name} took {elapsed:?}");
+        image
+    };
+
+    let mut w = HeifWriter::new();
+    let tile = hidden(&mut w, &pic.parameter_sets, &pic.slices);
+    let expected = decode("plain", &grid(w, tile)).unwrap();
+
+    let many = with_63_more_pps(&pic.parameter_sets);
+    // The SPS again, with other trailing bytes: the PPSs of `hvcC` would all be read again.
+    let mut sps = pic.parameter_sets[1].clone();
+    sps.push(1);
+    let in_band = [vec![sps], pic.slices.clone()].concat();
+    let mut w = HeifWriter::new();
+    let tile = hidden(&mut w, &many, &in_band);
+    let image = decode("SPS in the tile", &grid(w, tile)).unwrap();
+    assert!(image.data == expected.data);
+
+    // A tile with no slice, then one with its own PPSs.
+    let in_band = [&many[..], &pic.slices[..]].concat();
+    let mut w = HeifWriter::new();
+    let tile = hidden(&mut w, &pic.parameter_sets, &in_band[..20]);
+    assert!(decode("cut tile", &grid(w, tile)).is_err());
+    let mut w = HeifWriter::new();
+    let tile = hidden(&mut w, &pic.parameter_sets, &in_band[60..]);
+    let image = decode("sets in the tile", &grid(w, tile)).unwrap();
+    assert!(image.data == expected.data);
+
+    // References that change `hvcC` at every picture.
+    let other = [&many[..], &[vec![0x4e, 1, 1, 1, 1]]].concat();
+    let mut w = HeifWriter::new();
+    let refs = [
+        hidden(&mut w, &other, &pic.slices),
+        hidden(&mut w, &many, &pic.slices),
+        hidden(&mut w, &other, &pic.slices),
+    ];
+    let tile = hidden(&mut w, &many, &pic.slices);
+    w.add_reference(*b"pred", tile, &refs);
+    let image = decode("predicted tile", &grid(w, tile)).unwrap();
+    assert!(image.data == expected.data);
+
+    // 16,384 times 64 KiB of SEI, in the picture that the tile is predicted from.
+    let long = [vec![vec![0x4e, 1, 5, 1, 2, 3, 4]; 6000], pic.slices.clone()].concat();
+    let mut w = HeifWriter::new();
+    let base = hidden(&mut w, &pic.parameter_sets, &long);
+    let tile = hidden(&mut w, &pic.parameter_sets, &pic.slices);
+    w.add_reference(*b"pred", tile, &[base]);
+    let refused = decode("long reference", &grid(w, tile));
+    assert!(matches!(refused, Err(Error::Invalid(_))));
+
+    // 16,384 × 8 pictures, over the number that a derived image may visit.
+    let mut w = HeifWriter::new();
+    let base = hidden(&mut w, &pic.parameter_sets, &pic.slices);
+    let tile = hidden(&mut w, &pic.parameter_sets, &pic.slices);
+    w.add_reference(*b"pred", tile, &[base; 8]);
+    let refused = decode("many references", &grid(w, tile));
+    assert!(matches!(refused, Err(Error::Invalid(_))));
 }
