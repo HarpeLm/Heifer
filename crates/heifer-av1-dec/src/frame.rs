@@ -723,7 +723,7 @@ impl FrameHeader {
             global_motion_params(&mut r, allow_high_precision_mv, &prev_gm)?
         };
         let film_grain = if seq.film_grain_params_present && (show_frame || showable_frame) {
-            film_grain_params(&mut r, seq, frame_type, &working_refs)?
+            film_grain_params(&mut r, seq, frame_type, &working_refs, &ref_frame_idx)?
         } else {
             None
         };
@@ -1316,6 +1316,7 @@ fn film_grain_params(
     seq: &SequenceHeader,
     frame_type: FrameType,
     refs: &RefHeaders,
+    ref_frame_idx: &[u8; 7],
 ) -> Result<Option<FilmGrain>, Error> {
     if !r.flag()? {
         return Ok(None); // apply_grain
@@ -1323,13 +1324,19 @@ fn film_grain_params(
     let grain_seed = r.f(16)? as u16;
     if frame_type == FrameType::Inter && !r.flag()? {
         // update_grain = 0: load_grain_params(film_grain_params_ref_idx), with this seed.
-        let idx = r.f(3)? as usize;
-        let mut grain = refs[idx]
+        let idx = r.f(3)? as u8;
+        if !ref_frame_idx.contains(&idx) {
+            return Err(Error::Invalid("film grain slot is not a frame reference"));
+        }
+        let header = refs[usize::from(idx)]
             .as_ref()
-            .and_then(|h| h.film_grain.clone())
-            .ok_or(Error::Invalid("film grain from a reference without grain"))?;
-        grain.grain_seed = grain_seed;
-        return Ok(Some(grain));
+            .ok_or(Error::Invalid("film grain from an empty slot"))?;
+        // §6.8.20: reset_grain_params also resets apply_grain.
+        let mut grain = header.film_grain.clone();
+        if let Some(g) = &mut grain {
+            g.grain_seed = grain_seed;
+        }
+        return Ok(grain);
     }
     let points = |r: &mut BitReader<'_>, max: u32| -> Result<Vec<(u8, u8)>, Error> {
         let n = r.f(4)?;
@@ -1506,6 +1513,29 @@ pub(crate) mod tests {
             (1, 1), // reduced_tx_set
         ]);
         fields
+    }
+
+    #[test]
+    fn inherit_reset_grain_only_from_an_active_reference() {
+        let seq = still_sequence();
+        let mut fields = lossless_fields();
+        fields.push((1, 1));
+        let (header, _) = FrameHeader::parse(&header_obu(&pack(&fields)), &seq).unwrap();
+        let mut refs = RefHeaders::default();
+        refs[3] = Some(header);
+        let inherit = |idx, active| {
+            let bits = pack(&[(1, 1), (123, 16), (0, 1), (idx, 3)]);
+            film_grain_params(
+                &mut BitReader::new(&bits),
+                &seq,
+                FrameType::Inter,
+                &refs,
+                &[active; 7],
+            )
+        };
+        assert_eq!(inherit(3, 3), Ok(None));
+        assert!(inherit(3, 2).is_err());
+        assert!(inherit(2, 2).is_err());
     }
 
     #[test]
