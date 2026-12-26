@@ -131,7 +131,9 @@ impl Value<false> for i16 {
 
     #[inline(always)]
     fn mul4(v: [Self; 4], m: [i32; 4]) -> Self {
-        round2((0..4).map(|i| i32::from(v[i]) * m[i]).sum(), 12) as i16
+        // §7.13.2.6 keeps the sum within 28 bits, which can still round up to 32768.
+        let v = round2((0..4).map(|i| i32::from(v[i]) * m[i]).sum(), 12);
+        v.clamp(i16::MIN.into(), i16::MAX.into()) as i16
     }
 }
 
@@ -1892,6 +1894,14 @@ mod tests {
         assert_eq!(narrow_identity(-24_000, 5, 2), -24_000);
         assert_eq!(narrow_identity(24_000, 3, 0), i16::MAX);
         assert_eq!(narrow_identity(i16::MIN, 2, 0), i16::MIN);
+    }
+
+    #[test]
+    fn a_sum_that_rounds_above_16_bits_stays_positive() {
+        let v = [i16::MAX, 2048, 0, 0];
+        assert_eq!(<i16 as Value<false>>::mul4(v, [4096, 1, 0, 0]), i16::MAX);
+        assert_eq!(<i16 as Value<false>>::mul4(v, [4096, 2, 0, 0]), i16::MAX);
+        assert_eq!(<i16 as Value<false>>::mul4(v, [-4096, 0, 0, 0]), -i16::MAX);
     }
 
     #[test]
