@@ -1,0 +1,74 @@
+name: HEVC against the reference software
+
+# Every week, new random streams: the decoder must give the samples of HM. The same ones after each
+# change to the decoder.
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      streams:
+        description: "Number of new random streams"
+        default: "100000"
+  push:
+    branches: [main]
+    paths: &paths
+      - crates/heifer-hevc-dec/src/**
+      - tools/random-hevc/**
+      - scripts/random-hevc.sh
+      - .github/workflows/hevc.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  random:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      ON_CHANGE: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: tools/random-hevc/hm
+          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh') }}
+      - run: ./scripts/random-hevc.sh 5000
+        if: env.ON_CHANGE == 'true'
+      - run: ./scripts/random-hevc.sh ${{ inputs.streams || 100000 }} ${{ github.run_number }}000000
+        if: env.ON_CHANGE != 'true'
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: different-streams
+          path: tools/random-hevc/different
+
+  # What the tests of the decoder and the official streams run. A report only: no threshold.
+  coverage:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      HEIFER_REQUIRE_CONFORMANCE: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+      - run: cargo install cargo-llvm-cov --locked
+      - uses: actions/cache@v5
+        with:
+          path: tests/conformance
+          key: hevc-conformance-${{ runner.os }}-${{ hashFiles('crates/heifer-hevc-dec/tests/conformance.txt', 'scripts/fetch-conformance.sh') }}
+      - run: ./scripts/fetch-conformance.sh
+      # On one core, which takes an hour: threads that share the counters are slower still.
+      - run: taskset -c 0 cargo llvm-cov --release -p heifer-hevc-dec --html
+      - name: Summary
+        run: |
+          { echo '```'; cargo llvm-cov report --release --summary-only | cut -c1-200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: target/llvm-cov/html
