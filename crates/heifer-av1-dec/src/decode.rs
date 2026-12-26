@@ -2739,7 +2739,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 let v = self.sym(|c| &mut c.segment_id[ctx])? as i32;
                 neg_deinterleave(v, pred, last + 1)
             };
-            if !(0..=last).contains(&id) {
+            // §6.10: LastActiveSegId bounds neg_deinterleave, not a skipped
+            // block's prediction, which may come from an older segment map.
+            let max_id = if self.b.skip { 7 } else { last };
+            if !(0..=max_id).contains(&id) {
                 return Err(Error::Invalid("segment_id"));
             }
             self.b.segment_id = id as usize;
@@ -3691,9 +3694,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 let step = signs.dq.step(signs.dq.dc_q, 0);
                 let (level, value) = signs.dq.value(&mut sd, at >> 10, step, sign)?;
                 signs.sum = level;
-                if level > 0 {
-                    dc_category = if sign { 1 } else { 2 };
-                }
+                // §5.11.39 sets dcCategory before masking the level to 20 bits.
+                dc_category = if sign { 1 } else { 2 };
                 let coef = if sign { -(value as i32) } else { value as i32 };
                 if size_of::<S>() == 2 {
                     narrow &= value <= signs.left;
@@ -4295,6 +4297,71 @@ fn clear_block_decoded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_test_tile(data: &[u8], check: impl FnOnce(TileDecoder<'_, u8>)) {
+        use crate::bits::pack;
+        use crate::frame::tests::{lossless_fields, still_sequence_fields};
+
+        let seq = SequenceHeader::parse(&pack(&still_sequence_fields())).unwrap();
+        let mut fields = lossless_fields();
+        fields.push((1, 1));
+        let obu = crate::Obu {
+            obu_type: crate::ObuType::FrameHeader,
+            temporal_id: 0,
+            spatial_id: 0,
+            has_extension: false,
+            payload: &pack(&fields),
+        };
+        let (mut fh, _) = FrameHeader::parse(&obu, &seq).unwrap();
+        fh.disable_cdf_update = true;
+        let f = FrameState::with_area(
+            &seq,
+            &fh,
+            Cdfs::new(0).into(),
+            0..fh.mi_rows as usize,
+            0..fh.mi_cols as usize,
+            false,
+            false,
+            &mut Spare::default(),
+        );
+        let tile = Tile {
+            row: 0,
+            col: 0,
+            data,
+        };
+        check(TileDecoder::new(Box::new(f), &tile, Painter::new(8, (1, 1))).unwrap());
+    }
+
+    #[test]
+    fn dc_sign_survives_a_level_masked_to_zero() {
+        // One 4x4 luma DC, negative, Golomb x = 2^20 - 14, default CDFs.
+        let data = [0x07, 0xaf, 0x78, 0xe0, 0x11, 0x20, 0xf1, 0x8c, 0x28, 0x00];
+        with_test_tile(&data, |mut tile| {
+            tile.b.lossless = true;
+            let block = tile.coeffs(0, 0, 0, 0).unwrap();
+            assert_eq!(block.eob, 1);
+            assert_eq!(tile.paint.dequant[0], 0);
+            assert_eq!(tile.above_coefs[0][0], 1 << 6);
+            assert_eq!(tile.left_coefs[0][0], 1 << 6);
+        });
+    }
+
+    #[test]
+    fn skipped_segment_may_inherit_an_inactive_id() {
+        with_test_tile(&[0xff; 8], |mut tile| {
+            tile.b.col = 1;
+            tile.b.avail_l = true;
+            tile.b.skip = true;
+            tile.f.segment_ids[0] = 6;
+            tile.read_segment_id().unwrap();
+            assert_eq!(tile.b.segment_id, 6);
+            tile.f.segment_ids[0] = 8;
+            assert!(tile.read_segment_id().is_err());
+            tile.b.skip = false;
+            tile.f.segment_ids[0] = 0;
+            assert!(tile.read_segment_id().is_err());
+        });
+    }
 
     #[test]
     fn places_match_the_positions_of_the_scan() {
