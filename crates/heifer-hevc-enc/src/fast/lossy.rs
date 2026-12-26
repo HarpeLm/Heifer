@@ -20,7 +20,7 @@ use crate::encoder::SpeedPreset;
 use crate::sao::{self, CtbSao};
 use deblock::Edges;
 use heifer_hevc_dec::syntax::SaoParams;
-use search::{AllRates, Costs, NEUTRAL, Search, TreeCosts};
+use search::{AllRates, Costs, Search, TreeCosts};
 
 mod deblock;
 mod search;
@@ -358,6 +358,11 @@ impl Survey {
     }
 }
 
+/// The cost of a block over that of its parts, in 1/32. A block that was not tried costs `u32::MAX`.
+fn gain(whole: u32, split: u32) -> u8 {
+    (u64::from(whole) * 32 / u64::from(split.max(1))).min(255) as u8
+}
+
 impl Picture<'_> {
     /// The QPs of the three planes for a luma QP, with the offset of the bit depth.
     fn plane_qps(&self, qp: i32) -> [i32; 3] {
@@ -446,14 +451,11 @@ impl Picture<'_> {
             let mut modes = decided_modes;
             let models = &coder.contexts.models;
             if let (Some(rates), Some(costs)) = (self.rates, &mut costs) {
-                let mut classes = [NEUTRAL; 16];
-                if self.thorough {
-                    let shift = self.bit_depth - 8;
-                    classes = search::classes(std::array::from_fn(|k| {
-                        let (x, y) = (i * CTB + k % 4 * 8, y0 + k / 4 * 8);
-                        energy(&self.src[0], x, y, shift)
-                    }));
-                }
+                let shift = self.bit_depth - 8;
+                let classes = search::classes(std::array::from_fn(|k| {
+                    let (x, y) = (i * CTB + k % 4 * 8, y0 + k / 4 * 8);
+                    energy(&self.src[0], x, y, shift)
+                }));
                 costs.update(rates, classes, models);
             }
             let mut chosen = None;
@@ -575,6 +577,11 @@ impl Picture<'_> {
             units.truncate(first);
             units.push(Unit::new(x, y, 5, whole.1));
             modes.set(x, y, 32, whole.1);
+        } else {
+            let gain = gain(whole.0, split);
+            for unit in &mut units[first..] {
+                unit.gains[2] = gain;
+            }
         }
     }
 
@@ -600,6 +607,10 @@ impl Picture<'_> {
                 units.push(unit);
             }
             if split < whole {
+                let gain = gain(whole, split);
+                for unit in &mut units[first..] {
+                    unit.gains[1] = gain;
+                }
                 return split;
             }
         }
@@ -664,6 +675,7 @@ impl Picture<'_> {
         }
         unit.four = true;
         unit.blocks = blocks;
+        unit.gains[0] = gain(cost, split);
         split
     }
 
