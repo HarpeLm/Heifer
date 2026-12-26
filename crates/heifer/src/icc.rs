@@ -278,12 +278,16 @@ impl Curve {
 }
 
 /// The `nclx` transfer characteristics of a code point, as a curve to linear light.
-fn transfer_curve(transfer: u16) -> Option<Curve> {
+///
+/// Phones write the video curves (Rec. 709, 601, 2020) for photos that are sRGB or Display P3: with
+/// these primaries they are read as sRGB, as Apple does, or the photo would come out too light.
+fn transfer_curve(primaries: u16, transfer: u16) -> Option<Curve> {
     match transfer {
         0 | 2 | 13 => Some(Curve::Srgb), // unspecified, sRGB, IEC 61966-2-1
+        1 | 6 | 14 | 15 if matches!(primaries, 0 | 1 | 2 | 12) => Some(Curve::Srgb),
         1 | 6 | 14 | 15 => Some(Curve::Rec709), // Rec. 709, 601, 2020 10/12-bit
-        7 => Some(Curve::Smpte240M),     // SMPTE ST 240
-        17 => Some(Curve::Smpte428),     // SMPTE ST 428-1
+        7 => Some(Curve::Smpte240M),            // SMPTE ST 240
+        17 => Some(Curve::Smpte428),            // SMPTE ST 428-1
         4 => Some(Curve::Gamma(2.2)),
         5 => Some(Curve::Gamma(2.8)),
         8 => Some(Curve::Identity),
@@ -716,7 +720,7 @@ pub(crate) fn from_primaries_to_controlled<S: Sample>(
             control,
         );
     }
-    let curve = transfer_curve(transfer)
+    let curve = transfer_curve(primaries, transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
     if matrix == IDENTITY
         && ((curve == Curve::Srgb
@@ -1226,7 +1230,7 @@ pub(crate) fn from_primaries_to_output_profile_controlled<S: Sample>(
         });
         return srgb.to_output_profile_controlled(image, output, bpc, control);
     }
-    let curve = transfer_curve(transfer)
+    let curve = transfer_curve(primaries, transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
     let to_srgb_m = primaries_matrix(primaries, TargetColorSpace::Srgb)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
@@ -2853,7 +2857,7 @@ mod tests {
 
     #[test]
     fn smpte_240m_transfer_round_trips_and_matches_h273() {
-        assert_eq!(transfer_curve(7), Some(Curve::Smpte240M));
+        assert_eq!(transfer_curve(1, 7), Some(Curve::Smpte240M));
         let curve = Curve::Smpte240M;
         // H.273 Table 3: encoded break 4 * 0.0228 = 0.0912, linear break 0.0228.
         for x in [0.0f32, 0.091_2, 1.0] {
@@ -2976,7 +2980,7 @@ mod tests {
 
     #[test]
     fn smpte_428_transfer_round_trips_and_matches_h273() {
-        assert_eq!(transfer_curve(17), Some(Curve::Smpte428));
+        assert_eq!(transfer_curve(1, 17), Some(Curve::Smpte428));
         let curve = Curve::Smpte428;
         // H.273 Table 3, code 17: V = (48 * L / 52.37)^(1/2.6), L = (52.37 / 48) * V^2.6.
         for x in [0.0f32, 0.05, 0.25, 0.5, 0.75, 0.967_07, 1.0] {
@@ -3339,7 +3343,7 @@ mod tests {
     #[test]
     fn q14_fast_path_matches_f32_reference_on_large_image() {
         let matrix = primaries_matrix(12, TargetColorSpace::Srgb).unwrap();
-        let curve = transfer_curve(13).unwrap();
+        let curve = transfer_curve(1, 13).unwrap();
         let w = 256u32;
         let h = 260u32; // 66,560 pixels -> exercises both Q14 fast path and multithreaded chunks
         let mut data = Vec::with_capacity((w * h * 4) as usize);
