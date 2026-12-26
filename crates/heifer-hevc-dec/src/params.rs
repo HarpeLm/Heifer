@@ -2833,11 +2833,13 @@ pub(crate) mod tests {
         // Transform blocks smaller than the coding blocks, of 32 samples at most.
         refused(Fields {
             transform: (1, 2),
+            depths: (0, 0),
             ..base()
         });
         refused(Fields {
             transform: (0, 3),
             coding: (0, 1),
+            depths: (0, 0),
             ..base()
         });
         accepted(Fields {
@@ -2889,8 +2891,9 @@ pub(crate) mod tests {
     struct PpsFields {
         init_qp_minus26: i32,
         cu_qp_delta_depth: Option<u32>,
-        /// Columns and rows, minus 1, then the width of the first column, minus 1.
-        tiles: Option<(u32, u32, u32)>,
+        /// Columns and rows, minus 1, then the width of the first column, minus 1, or `None` for
+        /// tiles of the same size.
+        tiles: Option<(u32, u32, Option<u32>)>,
         parallel_merge_level_minus2: u32,
         chroma_qp_offset_depth: Option<u32>,
         /// The three flags of `pps_scc_extension()`.
@@ -2920,12 +2923,14 @@ pub(crate) mod tests {
                 .bit(self.tiles.is_some())
                 .bit(false);
             if let Some((columns, rows, width)) = self.tiles {
-                w.ue(columns).ue(rows).bit(false);
-                for _ in 0..columns {
-                    w.ue(width);
-                }
-                for _ in 0..rows {
-                    w.ue(0);
+                w.ue(columns).ue(rows).bit(width.is_none());
+                if let Some(width) = width {
+                    for _ in 0..columns {
+                        w.ue(width);
+                    }
+                    for _ in 0..rows {
+                        w.ue(0);
+                    }
                 }
                 w.bit(false);
             }
@@ -2984,14 +2989,14 @@ pub(crate) mod tests {
         });
 
         let tiles = accepted(PpsFields {
-            tiles: Some((1, 1, 0)),
+            tiles: Some((1, 1, Some(0))),
             ..base()
         })
         .tiles
         .unwrap();
         assert_eq!(tiles.column_widths, Some(vec![1, 1]));
         // One column or row too many, then a column that leaves nothing for the next one.
-        for tiles in [(2, 0, 0), (0, 2, 0), (1, 0, 1)] {
+        for tiles in [(2, 0, None), (0, 2, None), (1, 0, Some(1))] {
             refused(PpsFields {
                 tiles: Some(tiles),
                 ..base()
@@ -3170,6 +3175,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scaling_lists_refuse_a_zero_and_a_missing_reference() {
+        let parse = |w: &mut BitWriter| ScalingList::parse(&mut BitReader::new(&w.finish()));
+        // 8, 128, then 128 + 128 = 256, which is 0.
+        let mut w = BitWriter::default();
+        w.bit(true).se(0).se(120).se(-128);
+        assert_eq!(
+            parse(&mut w),
+            Err(Error::Invalid("scaling list coefficient is 0"))
+        );
+        // 32×32: matrix 3 can only copy matrix 0, one step before it.
+        for (delta, valid) in [(1, true), (2, false)] {
+            for _ in 0..19 {
+                w.bit(false).ue(0);
+            }
+            w.bit(false).ue(delta);
+            assert_eq!(parse(&mut w).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn ceil_log2_is_the_bits_of_an_index() {
+        for (n, bits) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 3),
+            (8, 3),
+            (9, 4),
+        ] {
+            assert_eq!(ceil_log2(n), bits);
+        }
+    }
+
+    #[test]
     fn vps_with_several_sub_layers_and_hrds() {
         let vps = |max_sub_layers_minus1: u32| {
             let mut w = BitWriter::default();
@@ -3201,7 +3242,9 @@ pub(crate) mod tests {
             (parsed.max_dec_pic_buffering, parsed.max_num_reorder_pics),
             (3, 1)
         );
-        assert_eq!(parsed.hrd.unwrap().sub_layers.len(), 7);
+        let sub_layers = parsed.hrd.unwrap().sub_layers;
+        assert_eq!(sub_layers.len(), 7);
+        assert!(sub_layers.iter().all(|l| l.fixed_pic_rate_general_flag));
         assert!(vps(7).is_err());
     }
 }
