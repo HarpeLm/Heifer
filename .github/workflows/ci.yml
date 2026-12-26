@@ -120,6 +120,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release -p heifer --all-features --test fuzz_regressions --test robustness
       - run: cargo test --release -p heifer-hevc-dec --test fuzz_regressions
+      # With this cfg, the small pictures of these streams are decoded on several threads too.
+      - run: cargo test --release -p heifer-hevc-dec --test generated
+        env:
+          RUSTFLAGS: --cfg fuzzing
   # Official ITU-T H.265.1 HEVC conformance suite (205 streams, 1T and 4T, display order, SEI
   # hashes and reference YUV MD5s) on every system, and once with the overflow checks of a debug
   # build. Cached so downloads only happen when the list changes.
