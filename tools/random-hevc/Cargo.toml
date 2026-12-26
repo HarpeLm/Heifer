@@ -1,0 +1,17 @@
+[package]
+name = "random-hevc"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+heifer-hevc-dec = { path = "../../crates/heifer-hevc-dec" }
+random-hevc-generator = { path = "generator" }
+
+# Both decoders are checked too.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+
+# Kept out of the main workspace.
+[workspace]
