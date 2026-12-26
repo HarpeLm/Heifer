@@ -462,7 +462,7 @@ match heifer::decode(&bytes) {
 | `ctx.top_level_image_ids()` / `number_of_top_level_images()` | `heifer::decode_all(&bytes)` (`decode_all_srgb_rgba8`, or `HeifFile::top_level_image_ids()`) |
 | `lib_heif.decode(&handle, ColorSpace::Rgb(_), None)` | `decode` / `decode_rgba8` / `decode_srgb_rgba8` / `decode_reader_srgb_rgba8` |
 | `handle.width()` / `height()` / `has_alpha_channel()` | `heifer::read_info(&bytes)` / `read_info_reader(reader)` (no pixel decode) |
-| `handle.thumbnail_ids()` / `handle.thumbnail(id)` | `decode_thumbnail(&bytes)` / `HeifFile::referencing_items(id, b"thmb")` + `decode_item` |
+| `handle.thumbnail_ids()` / `handle.thumbnail(id)` | `decode_thumbnail(&bytes)` (smallest supported item; `Error::Unsupported` if JPEG-only) / `HeifFile::referencing_items(id, b"thmb")` + `decode_item` |
 | `check_file_type(&bytes)` / `FileTypeResult` | `heifer::check_file_type(&bytes)` / `heifer::FileTypeResult` |
 | `image.planes()` / `.interleaved` / `stride` | `image.data` (interleaved RGBA), `to_rgba8()`, `into_rgb8()` |
 | `handle.metadata_block_ids(...)` / `handle.metadata(id)` | `heifer::read_metadata(&bytes)` → `.exif` / `.xmp` / `.icc_profile` / `.iptc` |
@@ -499,9 +499,12 @@ match heifer::decode(&bytes) {
   `has_sequence` (`Some` when there is one) and gives the size, the track ID and each frame's
   duration in seconds (no `sequence_timescale` to divide by). `decode_sequence` iterates over the
   frames in display order (attaching any `auxl` alpha sequence track), and
-  `decode_sequence_frame` decodes one. Sequences are encoded with `encode_sequence`
-  and `encode_sequence_to_size`. Thumbnail tracks are not exposed, so there is no
-  `track_ids` list.
+  `decode_sequence_frame` decodes one. On sequence-only files without a `meta` box,
+  still-image functions return `Error::Unsupported` pointing to the sequence API. On multi-layer
+  Apple MOV/HEVC tracks (such as `hevc_alpha.mov` or MV-HEVC), the high-level sequence facade
+  decodes the base layer opaque; full multi-view decoding lives in `heifer-hevc-dec`. Sequences
+  are encoded with `encode_sequence` and `encode_sequence_to_size`. Thumbnail tracks are not
+  exposed, so there is no `track_ids` list.
 
 ## What you give up
 
@@ -514,7 +517,7 @@ crate):
 | HEIC / HEVC (8–12 bit, alpha, grids, overlays, transforms) | ✓ | ✓ | ready |
 | AVIF (AV1) decoding (8–12 bit, intra/inter, film grain, QM, `.avis`) | ✓ | ✓ (`avif` feature) | ready |
 | AVIF encoding | ✓ | ✓ (`avif-encoder` feature) | ready |
-| VVC (`vvc1`), AVC (`avci`), JPEG-in-HEIF, JPEG 2000 / HTJ2K | ✓ | — | out of scope; different codecs |
+| VVC (`vvc1`), AVC (`avci`), JPEG-in-HEIF, JPEG 2000 / HTJ2K | ✓ | — | out of scope; different codecs (`decode_thumbnail*` skips `jpeg` thumbnails when an HEVC/AV1 thumbnail exists, and returns `Error::Unsupported` if only `jpeg` thumbnails exist) |
 | Apple + ISO 21496-1 HDR gain maps | ✓ | ✓ | ready (decode + encode) |
 | EXIF / XMP / ICC / IPTC | ✓ | ✓ | ready (read + write) |
 | Multiple top-level images (burst, collection, dynamic HEIF) | ✓ | ✓ (`decode_all`) | ready |

@@ -9,9 +9,9 @@ Items are ordered by user impact.
 
 ## Status
 
-- Latest release: heifer 1.7.0 on crates.io and heifer-js 1.7.0 on npm (with the
+- Latest release: heifer 1.10.0 on crates.io and heifer-js 1.10.0 on npm (with the
   `heifer-js/heic2any` and `heifer-js/heic-to` drop-ins) — full HEIC + AVIF decoding and encoding
-  (`avif-encoder`), colour
+  (`avif-encoder`), WebP and TIFF (`webp`, `webp-encoder`, `tiff`, `tiff-encoder`), colour
   management (RGB/Gray/CMYK/Lab ICC profiles + `unci` CMYK), advanced HDR (`tmap`, `clli`, `mdcv`,
   `HdrImage::tone_map`), HEVC extended precision (up to 16-bit inter), bounded previews
   (`PreviewOptions`, `decode_preview_rgba8`), and WASM (`heifer-js`).
@@ -24,7 +24,9 @@ Items are ordered by user impact.
   partitions/modes/transforms, deblocking/CDEF/Wiener+SGR, HDR `tmap`, `.avis` B-frame GOP pyramids
   with multi-ref/compound prediction).
 - Conformance: every picture of the 205 official HEVC version 1, Range Extensions and MV-HEVC
-  bitstreams. Not supported: screen content coding (SCC), SHVC and 3D-HEVC.
+  bitstreams (all views decoded in `heifer-hevc-dec`; the high-level `heifer` sequence facade
+  decodes the base layer opaque for multi-layer MOV/HEVC tracks). Not supported: screen content
+  coding (SCC), SHVC, 3D-HEVC and `separate_colour_plane_flag`.
 
 ## Done
 

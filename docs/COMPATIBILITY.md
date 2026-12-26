@@ -36,3 +36,40 @@ file should become a fixture or regression test when it can be shared safely.
 The project does not promise identical encoder output to `libheif`, x265, libaom or rav1e. Encoder
 quality and size should be compared for the target workload, while decoder correctness is checked
 against conformance streams and reference decoders where available.
+
+## Specific container and HEVC boundaries
+
+- **Limited-range alpha:** Alpha auxiliary planes honour their own signal range (`colr` `nclx`
+  `full_range`, else bitstream VUI / AV1 sequence header) identically across single images, grids,
+  nested grids, `iden`, `iovl`, regions and previews. Standalone monochrome images and non-alpha
+  auxiliary planes keep ignoring `full_range` so they match macOS, `libheif` and `ffmpeg`.
+- **Clean apertures (`clap`) vs regions:** A file whose `clap` transform leaves zero pixels (zero
+  width/height, fractional rounding to zero, or fully outside the image) is rejected with
+  `Error::Invalid("clean aperture leaves no pixels")` across `read_info`, `decode`,
+  `decode_reader`, `decode_region`, `decode_preview_rgba8`, `decode_hdr` and `HeifDecoder`. By
+  contrast, requesting an out-of-bounds `Region` on a valid image clamps to the image bounds and
+  returns an empty image (`0 × 0`), matching `Image::crop`.
+- **Partial-tile alpha (`has_alpha`):** `decode_region` reports `has_alpha` for the image as a
+  whole (matching `read_info`, `decode` and `Image::crop`), even when the requested region only
+  intersects opaque tiles of a grid where another tile carries an alpha auxiliary plane.
+- **Contradictory `ispe` and coded dimensions:** When a faulty file declares an `ispe` size that
+  disagrees with (for example, transposes) the coded SPS/sequence size, Heifer clamps each axis to
+  `min(ispe, coded)` consistently across `read_info`, `decode`, `decode_reader` and
+  `decode_region` rather than reading past the decoded frame.
+- **JPEG thumbnails in camera HIF files:** `decode_thumbnail*` and `decode_thumbnail_reader*`
+  select the smallest decodable `thmb` item (`hvc1`, `av01`, `unci`, `grid`, `iovl` or `iden`).
+  Sony and Nikon HIF files that ship HEVC thumbnails alongside a tiny JPEG thumbnail therefore
+  decode their smallest HEVC thumbnail. Files whose thumbnails are exclusively `jpeg` items (such
+  as Fujifilm HIFs) return `Error::Unsupported`; callers can still decode the full image, use
+  `decode_preview_rgba8`, or extract the raw `jpeg` item bytes through `HeifFile`.
+- **Sequence-only files (`.heics` / MP4 without `meta`):** `read_info` and `read_info_reader`
+  succeed with `has_primary_image = false` and `has_sequence = true`, and frames are read through
+  `decode_sequence*` / `decode_sequence_reader*`. Still-image entry points (`decode`,
+  `decode_reader`, `decode_preview_rgba8`, etc.) return `Error::Unsupported` pointing to the
+  sequence API instead of a raw missing-`meta` container error.
+- **Multi-layer Apple tracks (`hevc_alpha.mov`, MV-HEVC):** The low-level `heifer-hevc-dec` crate
+  decodes and validates all views of the 9 official MV-HEVC conformance streams. The high-level
+  `heifer` sequence facade currently decodes only the base layer (opaque) of multi-layer HEVC
+  tracks in MOV/MP4 containers unless an auxiliary `auxl` alpha track is present.
+- **Out-of-scope HEVC tools and codecs:** SCC, SHVC, 3D-HEVC, `separate_colour_plane_flag`, AVC
+  (`avci`), VVC (`vvc1`), JPEG-in-HEIF and JPEG 2000 remain outside the supported HEIC scope.

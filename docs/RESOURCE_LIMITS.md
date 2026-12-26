@@ -30,19 +30,24 @@ let image = heifer::decode_with_options(&bytes, &options)?;
 
 `max_memory_bytes` limits the decoded output and derived-image pixel buffers that are held
 together: 4 bytes per pixel in 8-bit RGBA and 8 in 16-bit, so 512 MiB are enough for a photo of 48
-megapixels at 16 bits. Overlays add their layers, separate alpha planes their size, and rotations
-of single pictures a second copy. Image sequences, WebP, TIFF and PNG images count three times
-their size. Internal codec scratch space and the operating system still need headroom, so leave a
-margin below the process limit and avoid running many unconstrained decodes concurrently.
+megapixels at 16 bits. It applies across single images, grids (with or without alpha),
+`decode_all` (cumulative held images), `decode_hdr` / `decode_hdr_reader` (accounting for the
+linear RGB buffer alongside the decoded image), and sequences (both full iteration and single-frame
+random access). Overlays add their layers, separate alpha planes their size, and rotations of
+single pictures a second copy. Image sequences, WebP, TIFF and PNG images count three times their
+size. Internal codec scratch space, the DPB, parallel workers and the operating system still need
+headroom, so leave a margin below the process limit, pair with `with_max_threads(1)` for strict
+peak-RAM control, and avoid running many unconstrained decodes concurrently.
 
 An image over `max_pixels` or `max_memory_bytes` gives `Error::LimitExceeded`: the file can be
 valid, unlike with `Error::Invalid`. It can still be shown with a region or a preview, below.
 
 ## Large grids and previews
 
-Use `decode_preview` or `decode_region` for large camera grids, with or without alpha, when the
-application does not need the full canvas. These APIs avoid materialising unnecessary tiles, but their output and coded-data
-work are still bounded by the configured options.
+Use `decode_preview` / `decode_reader_preview_rgba8` or `decode_region` / `decode_reader_region`
+for large camera grids, including transparent and nested grids, when the application does not need
+the full canvas. These APIs skip unnecessary tiles and preserve partial reading on `Read + Seek`
+inputs while bounding their output and coded-data work by the configured options.
 
 The detailed hostile-input bounds, including derived-image walks, alpha, gain maps and sequences,
 are maintained in [SECURITY.md](../SECURITY.md). Keep that document authoritative when changing a
