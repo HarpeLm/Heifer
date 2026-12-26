@@ -2,7 +2,7 @@
 name = "heifer-tiff"
 description = "Pure-Rust TIFF decoder and encoder: classic and BigTIFF, PackBits, LZW, Deflate, Zstandard, LZMA, WebP, CCITT fax and JPEG, 1 to 64-bit and floating-point samples — no third-party dependency, no unsafe code"
 readme = "README.md"
-version = "1.0.0"
+version = "1.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
