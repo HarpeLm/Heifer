@@ -626,33 +626,40 @@ fn transform_1d_8bit<const N: usize>(
         t[used..1 << n].fill([0; N]);
         return;
     }
-    if kind == Kind::Dct && n == 6 {
-        // Compilers do not vectorize the loop on the rows or columns of these long transforms.
-        let t: &mut [[i16; N]; 64] = t.first_chunk_mut().expect("64 values");
-        if used <= 8 {
-            dct64_lanes::<N, 8>(t, used);
-        } else {
-            dct64_lanes::<N, 32>(t, used);
+    // On x86-64 even the 16- and 32-point DCTs leave the loop over rows or columns
+    // scalar. Run each step on all lanes together, as for the 64-point DCT.
+    if kind == Kind::Dct && (n == 6 || cfg!(target_arch = "x86_64")) {
+        match (n, used) {
+            (4, ..=4) => return dct_lanes::<16, N, 4>(t, used),
+            (4, ..=8) => return dct_lanes::<16, N, 8>(t, used),
+            (4, _) => return dct_lanes::<16, N, 16>(t, used),
+            (5, ..=4) => return dct_lanes::<32, N, 4>(t, used),
+            (5, ..=8) => return dct_lanes::<32, N, 8>(t, used),
+            (5, ..=16) => return dct_lanes::<32, N, 16>(t, used),
+            (5, _) => return dct_lanes::<32, N, 32>(t, used),
+            (6, ..=8) => return dct_lanes::<64, N, 8>(t, used),
+            (6, _) => return dct_lanes::<64, N, 32>(t, used),
+            _ => {}
         }
-        return;
     }
     transform_1d::<N, false, i16>(t, kind, n, used, 16);
 }
 
-/// The DCT of 64 values of `N` rows or columns at once, of which the first `used` are set and the
-/// others zero, `used` being at most `USED`.
+/// The DCT of `LEN` values of `N` rows or columns at once, of which the first `used` are set and
+/// the others zero, `used` being at most `USED`.
 #[inline(never)]
-fn dct64_lanes<const N: usize, const USED: usize>(t: &mut [[i16; N]; 64], used: usize) {
+fn dct_lanes<const LEN: usize, const N: usize, const USED: usize>(t: &mut [[i16; N]], used: usize) {
+    let t: &mut [[i16; N]; LEN] = t.first_chunk_mut().expect("LEN values");
     // Values from `USED` on are known zeros, whose steps compilers remove.
-    let mut v = [[0; N]; 64];
+    let mut v = [[0; N]; LEN];
     // In bit-reversed order at fixed indices: the permutation of `dct()` is a loop that compilers
     // keep, which would hide the zeros.
     for i in 0..USED {
         if i < used {
-            v[brev(6, i)] = t[i];
+            v[brev(LEN.ilog2(), i)] = t[i];
         }
     }
-    dct_steps::<64, false, [i16; N]>(&mut v, 16);
+    dct_steps::<LEN, false, [i16; N]>(&mut v, 16);
     *t = v;
 }
 
@@ -2206,11 +2213,11 @@ mod tests {
     }
 
     #[test]
-    fn dct64_lanes_match_the_general_path() {
-        fn check<const N: usize>(random: &mut impl FnMut(u32) -> u32) {
-            for used in 1..=32 {
+    fn dct_lanes_match_the_general_path() {
+        fn check<const N: usize, const LEN: usize>(random: &mut impl FnMut(u32) -> u32) {
+            for used in 1..=LEN.min(32) {
                 for round in 0..8 {
-                    let mut t = [[0i16; N]; 64];
+                    let mut t = [[0i16; N]; LEN];
                     for v in t.as_flattened_mut() {
                         // Values from `used` on are not read.
                         *v = match (round % 2, random(4)) {
@@ -2221,8 +2228,8 @@ mod tests {
                         };
                     }
                     let mut general = t;
-                    transform_1d_8bit::<N>(&mut t, Kind::Dct, 6, used, 0);
-                    transform_1d::<N, false, i16>(&mut general, Kind::Dct, 6, used, 16);
+                    transform_1d_8bit::<N>(&mut t, Kind::Dct, LEN.ilog2(), used, 0);
+                    transform_1d::<N, false, i16>(&mut general, Kind::Dct, LEN.ilog2(), used, 16);
                     assert_eq!(t, general, "{N} lanes, used {used}, round {round}");
                 }
             }
@@ -2232,7 +2239,11 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (seed >> 8) % n
         };
-        check::<8>(&mut random);
-        check::<4>(&mut random);
+        check::<8, 16>(&mut random);
+        check::<4, 16>(&mut random);
+        check::<8, 32>(&mut random);
+        check::<4, 32>(&mut random);
+        check::<8, 64>(&mut random);
+        check::<4, 64>(&mut random);
     }
 }
