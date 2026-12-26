@@ -808,12 +808,14 @@ mod tests {
     #[test]
     fn dependent_slice_copies_previous_header() {
         let sets = sets();
-        let first = SliceHeader::parse(&cra_slice(), &cra(), &sets, None).unwrap();
+        let mut first = SliceHeader::parse(&cra_slice(), &cra(), &sets, None).unwrap();
+        first.entry_point_offsets = vec![1]; // Only the slice data after it starts there.
         let mut w = BitWriter::default();
         w.bit(false).bit(false).ue(0).bit(true).bits(3, 2); // not first, dependent, address 3
         let h = SliceHeader::parse(&w.finish(), &cra(), &sets, Some(&first)).unwrap();
-        assert!(h.dependent_slice_segment_flag);
+        assert!(h.dependent_slice_segment_flag && !h.first_slice_segment_in_pic_flag);
         assert_eq!(h.slice_segment_address, 3);
+        assert_eq!(h.entry_point_offsets, []);
         assert_eq!(h.slice_qp_delta, -3);
         assert_eq!(h.slice_beta_offset_div2, 3);
         assert!(SliceHeader::parse(&w.finish(), &cra(), &sets, None).is_err());
