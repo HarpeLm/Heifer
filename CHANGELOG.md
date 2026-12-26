@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- **HEVC sequences after a damaged picture (`heifer-hevc-dec`)**: when a picture came with a new SPS and a damaged PPS, the other PPS kept values computed for the previous picture size, and the next pictures could decode wrongly.
+
 ## 1.11.0 - 2026-12-26
 
 **Added**
