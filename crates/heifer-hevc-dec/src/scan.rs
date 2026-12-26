@@ -292,6 +292,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tiles_fit_only_the_whole_picture() {
+        let fits = |columns: &[u32], rows: &[u32]| {
+            let tiles = Tiles {
+                column_widths: Some(columns.to_vec()),
+                row_heights: Some(rows.to_vec()),
+                num_columns: 2,
+                num_rows: 1,
+                loop_filter_across_tiles_enabled_flag: true,
+            };
+            tiles_fit(&tiles, 4, 3)
+        };
+        assert!(fits(&[1, 3], &[3]));
+        assert!(!fits(&[1, 2], &[3]) && !fits(&[1, 3], &[2]));
+        assert!(!fits(&[4, 0], &[3]) && !fits(&[4], &[3]));
+    }
+
+    #[test]
     fn diagonal_4x4() {
         let d = scan_order(2, ScanType::Diagonal);
         assert_eq!(&d[..6], &[(0, 0), (0, 1), (1, 0), (0, 2), (1, 1), (2, 0)]);
