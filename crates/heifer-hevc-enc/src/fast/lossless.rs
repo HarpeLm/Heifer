@@ -290,6 +290,7 @@ impl Picture<'_> {
             split: false,
             blocks: [choice; 4],
             skips: [false; 4],
+            gains: [0; 3],
         });
         modes.set(x, y, CTB, choice.mode);
     }
@@ -376,6 +377,7 @@ impl Picture<'_> {
             split: false,
             blocks: [choice; 4],
             skips: [false; 4],
+            gains: [0; 3],
         };
         if whole > 12 * BIT {
             let split = if log2 > 3 {
