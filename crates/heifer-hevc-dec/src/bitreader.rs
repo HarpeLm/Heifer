@@ -277,4 +277,12 @@ mod tests {
         r.align();
         assert_eq!(r.bits_left(), 0);
     }
+
+    #[test]
+    fn skips_up_to_the_last_bit() {
+        let mut r = BitReader::new(&[0xFF, 0x0F]);
+        assert_eq!(r.skip(17), Err(Error::UnexpectedEof));
+        assert_eq!(r.skip(16), Ok(()));
+        assert_eq!(r.skip(1), Err(Error::UnexpectedEof));
+    }
 }
