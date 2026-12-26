@@ -3181,17 +3181,63 @@ mod tests {
         }
     }
 
-    /// With implicit RDPCM, blocks without transform lose the edge filter of the horizontal and
-    /// vertical modes, not that of the DC mode.
-    #[test]
-    fn implicit_rdpcm_keeps_the_dc_filter() {
-        let mut sps = Sps::parse(&crate::params::tests::small_sps()).unwrap();
-        sps.range_extension.implicit_rdpcm_enabled_flag = true;
+    /// The parameter sets of a 4:2:0 picture of 64x48.
+    fn small_sets() -> (Sps, Pps) {
+        let sps = Sps::parse(&crate::params::tests::small_sps()).unwrap();
         let list = std::array::from_fn(|i| (i == 0).then(|| sps.clone()));
         let mut w = crate::testutil::BitWriter::default();
         w.ue(0).ue(0).bits(0, 7).ue(0).ue(0).se(0).bits(0, 3);
         w.se(0).se(0).bits(0, 6 + 4).ue(0).bits(0, 2);
-        let pps = Pps::parse(&w.finish(), &list).unwrap();
+        (sps, Pps::parse(&w.finish(), &list).unwrap())
+    }
+
+    /// §8.4.4.2.2: with constrained intra prediction, any neighbour of a block may be missing. All
+    /// the cases of the 8×8 block at (8, 8) and of its chroma, which has the same neighbours.
+    #[test]
+    fn missing_reference_samples_take_the_value_before_them() {
+        let (sps, pps) = small_sets();
+        let mut recon = Reconstructor::new(&sps, &pps);
+        for (c, stride) in [(0, 64), (1, 32)] {
+            for (i, sample) in recon.frame.plane_mut(c).iter_mut().enumerate() {
+                *sample = (i / stride * 64 + i % stride) as u16;
+            }
+        }
+        // The 4×4 luma blocks around it, from the bottom left to the top right.
+        let left = [20, 16, 12, 8, 4].map(|y| (4, y));
+        let top = [8, 12, 16, 20].map(|x| (x, 4));
+        for present in 0..1u32 << 9 {
+            for (i, &(x, y)) in left.iter().chain(&top).enumerate() {
+                recon.set_reconstructed(x, y, 4, 4, present >> i & 1 != 0);
+            }
+            for (c, n) in [(0, 8), (1, 4)] {
+                let samples = 4 * n / 8; // of this component along a 4×4 luma block
+                let value = |i: usize| {
+                    let (x, y, block) = match i.checked_sub(2 * n + 1) {
+                        Some(x) => (n + x, n - 1, 5 + x / samples),
+                        None => (n - 1, 3 * n - 1 - i, i / samples),
+                    };
+                    (present >> block & 1 != 0).then_some((y * 64 + x) as i32)
+                };
+                let mut last = (0..=4 * n).find_map(value).unwrap_or(128);
+                let expected: Vec<i32> = (0..=4 * n)
+                    .map(|i| {
+                        last = value(i).unwrap_or(last);
+                        last
+                    })
+                    .collect();
+                let mut refs = [0; 4 * 32 + 1];
+                recon.reference_samples_into(c, n as u32, n as u32, n, &mut refs);
+                assert_eq!(refs[..=4 * n], expected, "plane {c}, blocks {present:09b}");
+            }
+        }
+    }
+
+    /// With implicit RDPCM, blocks without transform lose the edge filter of the horizontal and
+    /// vertical modes, not that of the DC mode.
+    #[test]
+    fn implicit_rdpcm_keeps_the_dc_filter() {
+        let (mut sps, pps) = small_sets();
+        sps.range_extension.implicit_rdpcm_enabled_flag = true;
         let recon = Reconstructor::new(&sps, &pps);
         // The left column is 60 but 20 next to the block's first row, the top row is 100.
         let mut refs = [0; 4 * 32 + 1];
