@@ -34,7 +34,9 @@ cargo build --workspace --target wasm32-unknown-unknown
 ```
 
 The last command needs `rustup target add wasm32-unknown-unknown`. For a change to the HEVC
-decoder, also run the conformance suite (see "Conformance" in the README). For a change to the
+decoder, also run the conformance suite (see "Conformance" in the README) and `./scripts/random-hevc.sh`,
+which compares random streams with the reference software. When its patch of the parser no longer
+applies, adapt `tools/random-hevc/generator/syntax.patch`. For a change to the
 AV1 decoder, fuzz it with `./scripts/fuzz.sh 15m av1`, and compare its output with dav1d's by
 setting `HEIFER_DAV1D` to a `dav1d` binary before running the tests (the tests that need it skip
 without it). For a change to the WebP codecs, have `cwebp`, `dwebp`, `webpinfo` and `webpmux` in the
