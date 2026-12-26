@@ -1,0 +1,450 @@
+//! Random streams of a few small pictures: random headers, and slice data that the parser of
+//! `random-hevc-generator`, the decoder with another arithmetic decoder, draws.
+
+use random_hevc_generator::SequenceDecoder;
+use random_hevc_generator::cabac::{WRITER, Writer};
+use random_hevc_generator::decoder::DecodeOptions;
+use std::collections::BTreeSet;
+
+use crate::bits::{Bits, Random, escape, nal};
+use crate::params::{self, Pps, Sps};
+
+pub struct Stream {
+    pub data: Vec<u8>,
+    pub pictures: usize,
+    /// The settings, to describe a stream that gives wrong samples.
+    pub settings: String,
+}
+
+const B: u32 = 0;
+const P: u32 = 1;
+const I: u32 = 2;
+
+/// A picture that the current one keeps.
+#[derive(Debug, Clone, Copy)]
+struct Reference {
+    poc: i32,
+    used: bool,
+    long_term: bool,
+}
+
+/// What is common to the slices of a picture.
+struct Picture<'a> {
+    sps: &'a Sps,
+    pps: &'a Pps,
+    pps_id: u32,
+    poc: i32,
+    idr: bool,
+    output: bool,
+    temporal_mvp: bool,
+    references: Vec<Reference>,
+}
+
+/// A slice segment: its address in tile scan, and whether it depends on the one before it.
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    start: u32,
+    dependent: bool,
+}
+
+/// A stream made from `seed`. It has fewer pictures than planned, or none, when the draw comes to
+/// something that no stream may have.
+pub fn stream(seed: u64, wide: bool) -> Stream {
+    let r = &mut Random::new(seed);
+    let (sps, body) = params::sps(r, wide);
+    let mut sets = [nal(32, &params::vps()), nal(33, &body)].concat();
+    let mut settings = format!("{sps:?}");
+    let mut ppss = Vec::new();
+    for id in 0..=r.below(3) {
+        let (pps, body) = params::pps(r, &sps, id);
+        sets.extend(nal(34, &body));
+        settings += &format!("\n{pps:?}");
+        ppss.push(pps);
+    }
+
+    let count = if r.percent(40) { 1 } else { r.below(6) + 2 };
+    let pocs = &[0, 4, 2, 1, 3, 8, 6][..count as usize];
+    // The pictures kept, and those that became long-term references.
+    let (mut kept, mut long_term) = (Vec::new(), BTreeSet::new());
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    let mut data = sets.clone();
+    let mut pictures = 0;
+    for &poc in pocs {
+        let pps_id = r.below(ppss.len() as u32);
+        let pps = &ppss[pps_id as usize];
+        let idr = poc == 0;
+        let (addresses, segments) = segments(r, &sps, pps);
+        let references = if idr {
+            Vec::new()
+        } else {
+            references(r, &sps, &kept, &mut long_term)
+        };
+        kept = references.iter().map(|reference| reference.poc).collect();
+        let picture = Picture {
+            sps: &sps,
+            pps,
+            pps_id,
+            poc,
+            idr,
+            output: !pps.output_flag || r.percent(80),
+            temporal_mvp: !idr && sps.temporal_mvp && r.percent(75),
+            references,
+        };
+        let headers: Vec<Bits> = segments
+            .iter()
+            .map(|&segment| header(r, &picture, segment, &addresses))
+            .collect();
+        let extensions: Vec<Vec<u8>> = headers
+            .iter()
+            .map(|_| (0..r.below(4)).map(|_| r.below(256) as u8).collect())
+            .collect();
+        let end = |i: usize, substreams: &[usize]| {
+            end_header(&headers[i], pps, substreams, &extensions[i])
+        };
+
+        // The parser gets the headers, and makes the data.
+        let unit_type = if idr { 19 } else { 1 };
+        let mut unit = if idr { sets.clone() } else { Vec::new() };
+        for i in 0..segments.len() {
+            unit.extend(nal(unit_type, &[end(i, &[]), vec![0x80]].concat()));
+        }
+        let starts = segments[1..].iter().map(|segment| segment.start);
+        let ends = starts.chain([addresses.len() as u32]).collect();
+        WRITER.set(Writer::new(r.0, ends));
+        let decoded = decoder.decode(&unit);
+        let writer = WRITER.take();
+        r.0 = writer.random;
+        settings += &format!(
+            "\npoc {poc}, pps {pps_id}, {segments:?}, {:?}",
+            picture.references
+        );
+        if decoded.is_err() {
+            break;
+        }
+        for (i, segment) in writer.segments.iter().enumerate() {
+            // The sizes of the substreams count the bytes that prevent start codes.
+            let mut start = 0;
+            let sizes: Vec<usize> = segment
+                .substreams
+                .iter()
+                .map(|&next| {
+                    escape(&segment.bytes[std::mem::replace(&mut start, next)..next]).len()
+                })
+                .collect();
+            data.extend(nal(
+                unit_type,
+                &[&end(i, &sizes)[..], &segment.bytes].concat(),
+            ));
+        }
+        kept.push(poc);
+        pictures += 1;
+    }
+    Stream {
+        data,
+        pictures,
+        settings,
+    }
+}
+
+/// The addresses of the CTBs in coding order, and the slice segments that share them.
+fn segments(r: &mut Random, sps: &Sps, pps: &Pps) -> (Vec<u32>, Vec<Segment>) {
+    // Of each CTB: its tile, its row, and whether it starts a row of the tile.
+    let (mut addresses, mut places) = (Vec::new(), Vec::new());
+    let mut top = 0;
+    for (i, height) in pps.tile_rows.iter().enumerate() {
+        let mut left = 0;
+        for (j, width) in pps.tile_columns.iter().enumerate() {
+            for y in top..top + height {
+                for x in left..left + width {
+                    addresses.push(y * sps.columns + x);
+                    places.push(((i, j), y, x == left));
+                }
+            }
+            left += width;
+        }
+        top += height;
+    }
+    let mut segments = vec![Segment {
+        start: 0,
+        dependent: false,
+    }];
+    let several = r.percent(50);
+    // Either every slice is inside of a tile, or every slice has whole tiles.
+    let inside = r.percent(50);
+    let (mut slice, mut segment) = (0, 0);
+    for i in 1..places.len() {
+        if !several {
+            break;
+        }
+        let new_tile = places[i].0 != places[i - 1].0;
+        let new_row = new_tile || places[i].1 != places[i - 1].1;
+        // With wavefronts, what starts inside of a row ends with it.
+        let ends_with_row = |start: usize| pps.wavefronts && new_row && !places[start].2;
+        let slice_ends = (pps.tiles && inside && new_tile) || ends_with_row(slice);
+        let may_end = !pps.tiles || new_tile || inside;
+        if slice_ends || ends_with_row(segment) || (may_end && r.percent(25)) {
+            let dependent = pps.dependent_segments && !slice_ends && r.percent(50);
+            segments.push(Segment {
+                start: i as u32,
+                dependent,
+            });
+            segment = i;
+            if !dependent {
+                slice = i;
+            }
+        }
+    }
+    (addresses, segments)
+}
+
+/// Which of the pictures `kept` so far stay, and how.
+fn references(
+    r: &mut Random,
+    sps: &Sps,
+    kept: &[i32],
+    long_term: &mut BTreeSet<i32>,
+) -> Vec<Reference> {
+    let mut pocs: Vec<i32> = kept.iter().copied().filter(|_| r.percent(75)).collect();
+    if pocs.is_empty() {
+        pocs.extend(kept.last());
+    }
+    let mut references: Vec<Reference> = pocs
+        .into_iter()
+        .map(|poc| {
+            // A long-term reference stays one.
+            if sps.long_term && r.percent(30) {
+                long_term.insert(poc);
+            }
+            Reference {
+                poc,
+                used: r.percent(80),
+                long_term: long_term.contains(&poc),
+            }
+        })
+        .collect();
+    if references.iter().all(|reference| !reference.used) {
+        references[0].used = true;
+    }
+    references
+}
+
+/// `slice_segment_header` up to the entry points.
+fn header(r: &mut Random, picture: &Picture<'_>, segment: Segment, addresses: &[u32]) -> Bits {
+    let Picture { sps, pps, .. } = *picture;
+    let mut b = Bits::default();
+    b.flag(segment.start == 0);
+    if picture.idr {
+        b.flag(false); // no_output_of_prior_pics_flag
+    }
+    b.ue(picture.pps_id);
+    if segment.start > 0 {
+        if pps.dependent_segments {
+            b.flag(segment.dependent);
+        }
+        let last = addresses.len() as u32 - 1;
+        b.u(32 - last.leading_zeros(), addresses[segment.start as usize]);
+    }
+    if segment.dependent {
+        return b;
+    }
+    b.u(pps.extra_bits, 0);
+    let kind = if picture.idr {
+        I
+    } else {
+        r.one_of(&[B, B, B, P, P, I])
+    };
+    b.ue(kind);
+    if pps.output_flag {
+        b.flag(picture.output);
+    }
+    if !picture.idr {
+        b.u(8, picture.poc as u32 & 255);
+        reference_sets(&mut b, picture);
+        if sps.temporal_mvp {
+            b.flag(picture.temporal_mvp);
+        }
+    }
+    let (mut sao_luma, mut sao_chroma) = (false, false);
+    if sps.sao {
+        sao_luma = b.flag(r.percent(75));
+        sao_chroma = sps.chroma_format != 0 && b.flag(r.percent(75));
+    }
+    if kind != I {
+        inter(&mut b, r, picture, kind);
+    }
+    let qp = if r.percent(60) {
+        r.between(15, 40)
+    } else {
+        r.between(-6 * (sps.bits_luma as i32 - 8), 51)
+    };
+    b.se(qp - 26 - pps.init_qp);
+    if pps.slice_chroma_qp {
+        // Together with the offset of the PPS, from -12 to 12.
+        for offset in pps.chroma_qp {
+            b.se(r.between((-12 - offset).max(-12), (12 - offset).min(12)));
+        }
+    }
+    if pps.chroma_qp_offset_lists {
+        b.flag(r.percent(70)); // cu_chroma_qp_offset_enabled_flag
+    }
+    let mut deblocking_off = pps.deblocking_off;
+    if pps.deblocking_override && b.flag(r.percent(50)) {
+        deblocking_off = b.flag(r.percent(30));
+        if !deblocking_off {
+            b.se(r.between(-6, 6));
+            b.se(r.between(-6, 6));
+        }
+    }
+    if pps.filter_across_slices && (sao_luma || sao_chroma || !deblocking_off) {
+        b.flag(r.percent(50));
+    }
+    b
+}
+
+/// The short-term reference picture set, then the long-term one.
+fn reference_sets(b: &mut Bits, picture: &Picture<'_>) {
+    b.flag(false); // short_term_ref_pic_set_sps_flag
+    let short = |after: bool| {
+        let mut list: Vec<Reference> = picture.references.clone();
+        list.retain(|v| !v.long_term && (v.poc > picture.poc) == after);
+        list.sort_by_key(|v| v.poc.abs_diff(picture.poc));
+        list
+    };
+    let lists = [short(false), short(true)];
+    for list in &lists {
+        b.ue(list.len() as u32);
+    }
+    for list in &lists {
+        let mut last = picture.poc;
+        for reference in list {
+            b.ue(last.abs_diff(reference.poc) - 1);
+            b.flag(reference.used);
+            last = reference.poc;
+        }
+    }
+    if picture.sps.long_term {
+        let long: Vec<_> = picture.references.iter().filter(|v| v.long_term).collect();
+        b.ue(long.len() as u32);
+        for reference in long {
+            b.u(8, reference.poc as u32 & 255);
+            b.flag(reference.used);
+            b.flag(false); // delta_poc_msb_present_flag
+        }
+    }
+}
+
+/// What only P and B slices have.
+fn inter(b: &mut Bits, r: &mut Random, picture: &Picture<'_>, kind: u32) {
+    let Picture { sps, pps, .. } = *picture;
+    let lists = if kind == B { 2 } else { 1 };
+    let mut active = pps.refs.map(|n| n + 1);
+    if b.flag(r.percent(50)) {
+        for n in &mut active[..lists] {
+            *n = r.below(5) + 1;
+            b.ue(*n - 1);
+        }
+    }
+    let used = picture.references.iter().filter(|v| v.used).count() as u32;
+    if pps.list_modification && used > 1 {
+        for &n in &active[..lists] {
+            if b.flag(r.percent(60)) {
+                for _ in 0..n {
+                    b.u(32 - (used - 1).leading_zeros(), r.below(used));
+                }
+            }
+        }
+    }
+    if kind == B {
+        b.flag(r.percent(40)); // mvd_l1_zero_flag
+    }
+    if pps.cabac_init {
+        b.flag(r.percent(50));
+    }
+    if picture.temporal_mvp {
+        let from_l0 = kind == P || b.flag(r.percent(50));
+        let n = active[usize::from(!from_l0)];
+        if n > 1 {
+            b.ue(r.below(n)); // collocated_ref_idx
+        }
+    }
+    if if kind == B {
+        pps.weighted_bi
+    } else {
+        pps.weighted
+    } {
+        weights(b, r, sps, &active[..lists]);
+    }
+    b.ue(r.below(5)); // five_minus_max_num_merge_cand
+}
+
+/// `pred_weight_table`.
+fn weights(b: &mut Bits, r: &mut Random, sps: &Sps, active: &[u32]) {
+    let colour = sps.chroma_format != 0;
+    let denominator = r.below(8);
+    b.ue(denominator);
+    if colour {
+        b.se(r.below(8) as i32 - denominator as i32);
+    }
+    let half = |bits: u32| {
+        if sps.high_precision_offsets {
+            1 << (bits - 1)
+        } else {
+            128
+        }
+    };
+    let (luma, chroma) = (half(sps.bits_luma), half(sps.bits_chroma));
+    // A slice has 24 weights at most.
+    let mut left = 24;
+    for &n in active {
+        let mut flags = |b: &mut Bits, r: &mut Random, cost: u32| -> Vec<bool> {
+            (0..n)
+                .map(|_| {
+                    let present = b.flag(left >= cost && r.percent(60));
+                    left -= if present { cost } else { 0 };
+                    present
+                })
+                .collect()
+        };
+        let has_luma = flags(b, r, 1);
+        let has_chroma = if colour {
+            flags(b, r, 2)
+        } else {
+            vec![false; n as usize]
+        };
+        for (has_luma, has_chroma) in has_luma.into_iter().zip(has_chroma) {
+            if has_luma {
+                b.se(r.between(-128, 127));
+                b.se(r.between(-luma, luma - 1));
+            }
+            if has_chroma {
+                for _ in 0..2 {
+                    b.se(r.between(-128, 127));
+                    b.se(r.between(-4 * chroma, 4 * chroma - 1));
+                }
+            }
+        }
+    }
+}
+
+/// The header with its entry points, for substreams of these sizes but the last.
+fn end_header(header: &Bits, pps: &Pps, sizes: &[usize], extension: &[u8]) -> Vec<u8> {
+    let mut b = header.clone();
+    if pps.tiles || pps.wavefronts {
+        b.ue(sizes.len() as u32);
+        if let Some(&largest) = sizes.iter().max() {
+            let bits = (usize::BITS - (largest - 1).leading_zeros()).max(1);
+            b.ue(bits - 1);
+            for &size in sizes {
+                b.u(bits, size as u32 - 1);
+            }
+        }
+    }
+    if pps.header_extension {
+        b.ue(extension.len() as u32);
+        for &byte in extension {
+            b.u(8, byte.into());
+        }
+    }
+    b.end();
+    b.bytes
+}
