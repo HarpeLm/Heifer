@@ -112,6 +112,12 @@ cargo build --release -p heifer-hevc-dec --example decode
 ```
 
 ```bash
+# HEVC: new random streams against HM, the reference software, which it builds (cmake).
+./scripts/random-hevc.sh              # 2000 streams
+./scripts/random-hevc.sh 30000 5000   # 30000 streams, from seed 5000 on
+```
+
+```bash
 # 1519 pictures read, 2960 encoded: the same results on every system.
 ./scripts/fetch-corpus.sh        # about 240 MB from GitHub
 cargo test --release -p heifer -p heifer-hevc-enc --all-features --test corpus
