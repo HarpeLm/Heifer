@@ -1,7 +1,10 @@
 //! Streams of random settings and random data decode to the samples of the reference software.
 
-use heifer_hevc_dec::decoder::DecodeOptions;
+use heifer_hevc_dec::decoder::{
+    DecodeOptions, DecodeWorkspace, decode_picture, decode_picture_view_into,
+};
 use heifer_hevc_dec::nal::access_units;
+use heifer_hevc_dec::recon::{DecodedFrameView, Frame};
 use heifer_hevc_dec::sequence::SequenceDecoder;
 
 /// 130 streams of a few small pictures, together with nearly every pair of the options of HEVC
@@ -25,17 +28,38 @@ fn generated_streams_match_the_reference_software() {
                 frames.extend(decoder.decode_in_display_order(unit).unwrap());
             }
             frames.extend(decoder.flush());
-            let samples = frames.iter().flat_map(|f| {
-                let planes = if f.chroma_format == 0 { 1 } else { 3 };
-                f.planes[..planes].iter().flatten()
-            });
-            let found = samples.fold(0xcbf2_9ce4_8422_2325, |h: u64, &v| {
-                (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3)
-            });
             let expected = u64::from_be_bytes(*hash);
-            assert_eq!(found, expected, "stream {count}, {threads} threads");
+            assert_eq!(
+                hash_of(&frames),
+                expected,
+                "stream {count}, {threads} threads"
+            );
+            // A picture alone is decoded another way, into 8-bit samples when that is enough.
+            if frames.len() == 1 && access_units(stream).len() == 1 {
+                let picture = decode_picture(stream, options).unwrap();
+                assert_eq!(picture, frames[0], "stream {count}, {threads} threads");
+                let mut workspace = DecodeWorkspace::default();
+                let (view, _) = decode_picture_view_into(stream, options, &mut workspace).unwrap();
+                match view {
+                    DecodedFrameView::U8(frame, crop) => {
+                        assert_eq!(frame.to_frame_cropped(crop), picture, "stream {count}");
+                    }
+                    _ => assert!(picture.bit_depth.iter().any(|&bits| bits > 8)),
+                }
+            }
         }
         count += 1;
     }
     assert_eq!(count, 130);
+}
+
+/// The hash of the samples (FNV-1a).
+fn hash_of(frames: &[Frame]) -> u64 {
+    let samples = frames.iter().flat_map(|f| {
+        let planes = if f.chroma_format == 0 { 1 } else { 3 };
+        f.planes[..planes].iter().flatten()
+    });
+    samples.fold(0xcbf2_9ce4_8422_2325, |h, &v| {
+        (h ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
