@@ -743,6 +743,7 @@ mod tests {
     use super::*;
     use crate::nal::NalUnit;
     use crate::params::tests::small_sps;
+    use crate::params::{ShortTermRefPic, Tiles};
     use crate::testutil::BitWriter;
 
     /// SPS from the params tests (2×2 CTBs of 32, one short-term RPS, SAO on) and a PPS with
@@ -862,8 +863,9 @@ mod tests {
         assert!(h.list_entry_l0.is_none());
     }
 
-    #[test]
-    fn parses_multilayer_idr_and_poc_reset() {
+    /// The VPS of two layers and, for both, an SPS and a PPS whose slices may have an extension
+    /// that resets the POC.
+    fn layer_sets() -> ParameterSets {
         let vps_rbsp = crate::params::tests::mv_hevc_vps(64, 48, false);
         let mut sets = ParameterSets::default();
         let mut vps_nal = vec![32u8 << 1, 1];
@@ -891,7 +893,12 @@ mod tests {
         let mut pps_nal = vec![34u8 << 1, 1];
         pps_nal.extend_from_slice(&w.finish());
         sets.add(&NalUnit::parse(&pps_nal).unwrap()).unwrap();
+        sets
+    }
 
+    #[test]
+    fn parses_multilayer_idr_and_poc_reset() {
+        let sets = layer_sets();
         // Layer-1 IDR_W_RADL (type 19, layer_id 1).
         let hdr = NalHeader::parse(&[(19 << 1), (1 << 3) | 1]).unwrap();
         let mut w = BitWriter::default();
@@ -908,6 +915,307 @@ mod tests {
         assert_eq!(h.slice_type, SliceType::P);
         assert_eq!(h.active_ref_layer_ids, vec![0]);
         assert_eq!(h.poc_reset_idc, 2);
+    }
+
+    #[test]
+    fn a_layer_chooses_among_its_reference_layers() {
+        let mut sets = layer_sets();
+        // Three references, of which the second one is on the other side of the base view.
+        let extension = sets.vps[0].as_mut().unwrap().extension.as_mut().unwrap();
+        extension.layer_ids = vec![0, 1, 2, 3];
+        extension.view_order_idx = vec![0, 1, 2, 3];
+        extension.view_ids = vec![0, 3, 1, 2];
+        extension.direct_ref_layers = vec![vec![], vec![0], vec![0], vec![0, 1, 2]];
+        extension.poc_lsb_not_present = vec![false; 4];
+        sets.pps[0].as_mut().unwrap().weighted_pred_flag = true;
+        let hdr = NalHeader::parse(&[19 << 1, (3 << 3) | 1]).unwrap();
+        let parse = |num_active: u32, layers: &[u32]| {
+            let mut w = BitWriter::default();
+            w.bit(true).bit(false).ue(0).ue(1).bits(0, 8); // P slice
+            w.bit(true).bits(num_active - 1, 2); // inter_layer_pred_enabled_flag
+            for &layer in layers {
+                w.bits(layer, 2); // inter_layer_pred_layer_idc
+            }
+            w.bit(false).bit(false).bit(true).ue(num_active - 1); // SAO, active references
+            w.ue(0).se(0); // Weights: only denominators, no flag for a picture of another layer.
+            w.ue(3).se(-5).ue(0); // merge candidates, QP, extension
+            SliceHeader::parse(&w.finish(), &hdr, &sets, None)
+        };
+        for (num_active, layers, expected) in [
+            (3, &[][..], &[0, 1, 2][..]),
+            (2, &[0, 2], &[0, 2]),
+            (2, &[1, 2], &[1, 2]),
+            (1, &[1], &[1]),
+        ] {
+            let h = parse(num_active, layers).unwrap();
+            assert_eq!(h.active_ref_layer_ids, expected);
+            assert_eq!((h.five_minus_max_num_merge_cand, h.slice_qp_delta), (3, -5));
+        }
+        assert!(parse(4, &[]).is_err());
+        assert!(parse(1, &[3]).is_err());
+    }
+
+    /// The fields of a CRA slice whose values the tests below change.
+    #[derive(Default)]
+    struct Cra {
+        /// `short_term_ref_pic_set_idx` and its size in bits.
+        rps: Option<(u32, u32)>,
+        qp_delta: i32,
+        chroma_qp: (i32, i32),
+        entry_points: Vec<u32>,
+        extension: Vec<u8>,
+    }
+
+    impl Cra {
+        fn parse(&self, sets: &ParameterSets) -> Result<SliceHeader, Error> {
+            let pps = sets.pps[0].as_ref().unwrap();
+            let mut w = BitWriter::default();
+            w.bit(true).bit(false).ue(0).ue(2).bits(5, 8);
+            w.bit(self.rps.is_some());
+            if let Some((idx, bits)) = self.rps {
+                w.bits(idx, bits);
+            } else {
+                w.bit(false).ue(0).ue(0);
+            }
+            w.bit(false).bit(false); // SAO
+            w.se(self.qp_delta)
+                .se(self.chroma_qp.0)
+                .se(self.chroma_qp.1);
+            w.bit(false).bit(true); // deblocking override, filter across slices
+            if pps.tiles.is_some() || pps.entropy_coding_sync_enabled_flag {
+                w.ue(self.entry_points.len() as u32);
+                if !self.entry_points.is_empty() {
+                    w.ue(7); // offsets of 8 bits
+                }
+                for offset in &self.entry_points {
+                    w.bits(offset - 1, 8);
+                }
+            }
+            if pps.slice_segment_header_extension_present_flag {
+                w.ue(self.extension.len() as u32);
+                for &byte in &self.extension {
+                    w.bits(byte.into(), 8);
+                }
+            }
+            let data = w.finish();
+            let header = SliceHeader::parse(&data, &cra(), sets, None)?;
+            assert_eq!(header.header_size, data.len());
+            Ok(header)
+        }
+    }
+
+    #[test]
+    fn a_slice_names_a_reference_set_of_the_sps() {
+        let mut sets = sets();
+        let distances = |sets: &mut ParameterSets, count: i32| {
+            let set = |i: i32| ShortTermRps {
+                negative: vec![ShortTermRefPic {
+                    delta_poc: -i,
+                    used_by_curr_pic: true,
+                }],
+                positive: vec![],
+            };
+            sets.sps[0].as_mut().unwrap().st_rps = (1..=count).map(set).collect();
+        };
+        for (count, idx, bits) in [(1, 0, 0), (2, 1, 1), (3, 2, 2), (5, 4, 3)] {
+            distances(&mut sets, count);
+            let rps = Some((idx, bits));
+            let h = Cra {
+                rps,
+                ..Cra::default()
+            }
+            .parse(&sets)
+            .unwrap();
+            assert!(h.st_rps_from_sps);
+            assert_eq!(h.st_rps.negative[0].delta_poc, -count);
+        }
+        let rps = Some((5, 3));
+        assert!(
+            Cra {
+                rps,
+                ..Cra::default()
+            }
+            .parse(&sets)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn slice_qps_are_accepted_up_to_their_limit() {
+        let mut sets = sets();
+        let init_qp = 26 + i32::from(sets.pps[0].as_ref().unwrap().init_qp_minus26);
+        let qp = |qp: i32| {
+            let qp_delta = qp - init_qp;
+            Cra {
+                qp_delta,
+                ..Cra::default()
+            }
+            .parse(&sets)
+            .is_ok()
+        };
+        assert!(qp(0) && qp(51) && !qp(-1) && !qp(52));
+        // The offsets of the PPS and of the slice are added, for each component.
+        let pps = sets.pps[0].as_mut().unwrap();
+        (pps.pps_cb_qp_offset, pps.pps_cr_qp_offset) = (8, -8);
+        let chroma = |chroma_qp| {
+            Cra {
+                chroma_qp,
+                ..Cra::default()
+            }
+            .parse(&sets)
+            .is_ok()
+        };
+        assert!(chroma((4, -4)) && !chroma((5, 0)) && !chroma((0, -5)));
+    }
+
+    #[test]
+    fn entry_points_are_limited_by_the_tiles_and_rows() {
+        // The picture has 2×2 coding tree blocks.
+        let tiles = |num_columns, num_rows| Tiles {
+            column_widths: None,
+            row_heights: None,
+            num_columns,
+            num_rows,
+            loop_filter_across_tiles_enabled_flag: true,
+        };
+        for (tiles, wavefront, max) in [
+            (None, true, 1),
+            (Some(tiles(2, 1)), false, 1),
+            (Some(tiles(1, 2)), true, 1),
+            (Some(tiles(2, 1)), true, 3),
+        ] {
+            let mut sets = sets();
+            let pps = sets.pps[0].as_mut().unwrap();
+            (pps.tiles, pps.entropy_coding_sync_enabled_flag) = (tiles, wavefront);
+            for count in 0..=max + 1 {
+                let entry_points: Vec<u32> = (100..100 + count).collect();
+                let h = Cra {
+                    entry_points: entry_points.clone(),
+                    ..Cra::default()
+                }
+                .parse(&sets);
+                match h {
+                    Ok(h) if count <= max => assert_eq!(h.entry_point_offsets, entry_points),
+                    h => assert!(count > max && h.is_err()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_ends_after_its_extension() {
+        let mut sets = sets();
+        let mut parse = |poc_reset, extension: &[u8]| {
+            let pps = sets.pps[0].as_mut().unwrap();
+            pps.slice_segment_header_extension_present_flag = true;
+            pps.poc_reset_info_present_flag = poc_reset;
+            let extension = extension.to_vec();
+            Cra {
+                extension,
+                ..Cra::default()
+            }
+            .parse(&sets)
+            .unwrap()
+            .poc_reset_idc
+        };
+        for (extension, poc_reset_idc) in [
+            (&[][..], 0),
+            (&[0x3F], 0),
+            (&[0x85], 2),
+            // A full reset sends the POC bits too, here in more bytes than the extension has.
+            (&[0xC5, 0xFF], 3),
+            (&[0xC5, 0xFF, 0xFF], 3),
+        ] {
+            assert_eq!(parse(true, extension), poc_reset_idc);
+            assert_eq!(parse(false, extension), 0);
+        }
+    }
+
+    #[test]
+    fn weights_are_accepted_up_to_their_limit() {
+        let mut sps = Sps::parse(&small_sps()).unwrap();
+        (sps.bit_depth_luma, sps.bit_depth_chroma) = (10, 10);
+        let mut offsets = |high, luma, chroma| {
+            sps.range_extension.high_precision_offsets_enabled_flag = high;
+            let mut w = BitWriter::default();
+            w.ue(0).se(0).bit(true).bit(true); // denominators, flags
+            w.se(0).se(luma).se(0).se(chroma).se(0).se(0);
+            let data = w.finish();
+            let (l0, _) =
+                parse_pred_weight_table(&mut BitReader::new(&data), &sps, 1, 0, &[], &[])?;
+            Ok::<_, Error>(l0[0].offset)
+        };
+        // Eight bits scaled to the bit depth, or all the bits of the samples.
+        for (high, max, scale) in [(false, 128, 4), (true, 512, 1)] {
+            let lowest = offsets(high, -max, -4 * max).unwrap();
+            assert_eq!(lowest, [-max * scale, -max * scale, 0]);
+            let highest = offsets(high, max - 1, 4 * max - 1).unwrap();
+            assert_eq!(highest, [(max - 1) * scale, (max - 1) * scale, 0]);
+            for (luma, chroma) in [(-max - 1, 0), (max, 0), (0, -4 * max - 1), (0, 4 * max)] {
+                assert!(offsets(high, luma, chroma).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_of_other_layers_have_no_weights() {
+        let pic = |used_by_curr_pic| ShortTermRefPic {
+            delta_poc: 1,
+            used_by_curr_pic,
+        };
+        let rps = ShortTermRps {
+            negative: vec![pic(true), pic(false), pic(true)],
+            positive: vec![pic(true)],
+        };
+        // Two pictures before, one after, a long-term one, one and two of other layers.
+        let flags = |list, count, entries| inter_layer_flags(list, &rps, 1, 1, 2, count, entries);
+        let (f, t) = (false, true);
+        assert_eq!(flags(0, 8, None), [f, f, t, f, f, t, t, f]);
+        assert_eq!(flags(1, 8, None), [f, t, t, f, f, f, t, f]);
+        assert_eq!(flags(0, 3, Some(&[2])), [t, f, t]);
+        assert_eq!(flags(0, 4, Some(&[6, 3, 5, 1])), [t, f, t, f]);
+        assert_eq!(inter_layer_flags(0, &rps, 0, 0, 0, 3, None), []);
+        assert_eq!(inter_layer_flags(0, &rps, 0, 0, 1, 4, None), [f, f, f, t]);
+        assert_eq!(inter_layer_flags(0, &rps, 0, 1, 0, 4, None), [f, f, t, f]);
+    }
+
+    #[test]
+    fn long_term_pictures_of_the_sps_and_of_the_slice() {
+        let mut sps = Sps::parse(&small_sps()).unwrap();
+        sps.lt_ref_pics_sps = vec![(10, true), (11, false), (12, true)];
+        sps.num_long_term_ref_pics_sps = 3;
+        let mut w = BitWriter::default();
+        w.ue(2).ue(3);
+        w.bits(2, 2).bit(true).ue(1);
+        w.bits(1, 2).bit(true).ue(2); // cycles add up: 1 + 2
+        w.bits(7, 8).bit(true).bit(true).ue(5); // and start again with those of the slice
+        w.bits(8, 8).bit(true).bit(true).ue(1);
+        w.bits(9, 8).bit(false).bit(false);
+        let data = w.finish();
+        let refs = parse_long_term_refs(&mut BitReader::new(&data), &sps).unwrap();
+        let refs: Vec<_> = refs
+            .iter()
+            .map(|r| (r.poc_lsb, r.used_by_curr_pic, r.delta_poc_msb_cycle))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                (12, true, Some(1)),
+                (11, false, Some(3)),
+                (7, true, Some(5)),
+                (8, true, Some(6)),
+                (9, false, None)
+            ]
+        );
+        // The index of the only picture of the SPS is not sent.
+        sps.lt_ref_pics_sps.truncate(1);
+        sps.num_long_term_ref_pics_sps = 1;
+        let data = BitWriter::default().ue(1).ue(0).bit(true).ue(4).finish();
+        let refs = parse_long_term_refs(&mut BitReader::new(&data), &sps).unwrap();
+        assert_eq!(
+            (refs[0].poc_lsb, refs[0].delta_poc_msb_cycle),
+            (10, Some(4))
+        );
     }
 }
 
