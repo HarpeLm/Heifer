@@ -1,7 +1,7 @@
 name: Fuzz
 
 # Fuzzes almost continuously: every 6 hours, each target runs for 4h50 on its own machine (leaving
-# ~45m for cargo-fuzz install, target build, corpus compaction and cache upload under GitHub's 6h limit).
+# ~45m for cargo-fuzz install, target build and cache upload under GitHub's 6h limit).
 on:
   schedule:
     - cron: "23 1,7,13,19 * * *"
@@ -68,6 +68,13 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-${{ matrix.shard }}-
             fuzz-corpus-${{ matrix.target }}-
 
+      # The machines would ask GitHub for thousands of small files at once, and get errors 503.
+      - uses: actions/cache@v5
+        with:
+          path: |
+            tests/fixtures
+            fuzz/seeds/libheif
+          key: fuzz-seeds-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-real.sh', 'scripts/fetch-fuzz-corpus.sh') }}
       - name: Download seed files
         run: |
           ./scripts/fetch-fixtures.sh
