@@ -27,6 +27,8 @@ mod filters;
 pub mod inter;
 #[doc(hidden)]
 pub mod nal;
+#[cfg(test)]
+mod options_tests;
 #[doc(hidden)]
 pub mod params;
 #[cfg(test)]
