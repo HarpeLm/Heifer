@@ -1159,3 +1159,55 @@ fn slices_are_intra_layer(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nal::access_units;
+
+    /// Two pictures, one of I slices and one of P or B slices, with the decoder of the first.
+    fn two_pictures() -> (SequenceDecoder, [NalUnit<'static>; 2]) {
+        let units = access_units(include_bytes!("../tests/data/bframes.hevc"));
+        let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+        decoder.decode(units[0]).unwrap();
+        let slice = |unit| {
+            let mut nals = split_annex_b(unit).map(|nal| NalUnit::parse(nal).unwrap());
+            nals.find(|nal| nal.header.unit_type.is_slice()).unwrap()
+        };
+        (decoder, [slice(units[0]), slice(units[1])])
+    }
+
+    #[test]
+    fn long_term_pictures_are_found_by_their_low_bits() {
+        let (mut decoder, [_, slice]) = two_pictures();
+        let mut header =
+            SliceHeader::parse(&slice.rbsp, &slice.header, &decoder.sets, None).unwrap();
+        decoder.dpb[0].poc = 300;
+        let mut keeps = |poc_lsb, delta_poc_msb_cycle, used_by_curr_pic| {
+            header.long_term_refs = vec![LongTermRef {
+                poc_lsb,
+                delta_poc_msb_cycle,
+                used_by_curr_pic,
+            }];
+            let mut dpb = decoder.dpb.clone();
+            update_dpb(&mut dpb, false, &header, 600, 8).map(|()| dpb.len())
+        };
+        assert_eq!(keeps(300 - 256, None, true), Ok(1));
+        // A picture that is not there matters only if this one refers to it.
+        assert_eq!(keeps(45, None, false), Ok(0));
+        assert!(keeps(45, None, true).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_intra_when_all_its_slices_are() {
+        let (decoder, [intra, inter]) = two_pictures();
+        let mut other_layer = inter.clone();
+        other_layer.header.layer_id = 1;
+        let header = SliceHeader::parse(&intra.rbsp, &intra.header, &decoder.sets, None).unwrap();
+        for (second, expected) in [(&intra, true), (&inter, false), (&other_layer, true)] {
+            let nals = [intra.clone(), second.clone()];
+            let found = slices_are_intra_layer(&nals, &decoder.sets, &header, 0);
+            assert_eq!(found, Ok(expected));
+        }
+    }
+}
