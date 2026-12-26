@@ -2,13 +2,16 @@
 //! cancellation, reset, damaged data.
 
 use crate::Error;
+use crate::bitreader::BitReader;
 use crate::decoder::{
     DecodeOptions, DecodeWorkspace, HashCheck, decode_picture_checked, decode_picture_view_into,
     decode_units_with_sets_view_into, parse_base_parameter_sets,
 };
-use crate::nal::{access_units, split_annex_b};
+use crate::nal::{NalUnit, access_units, split_annex_b};
 use crate::sei::PictureHash;
 use crate::sequence::SequenceDecoder;
+use crate::slice::SliceHeader;
+use crate::testutil::BitWriter;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,8 +40,14 @@ fn hash_message(hash: &PictureHash) -> Vec<u8> {
         PictureHash::Crc(v) => (1, v.iter().flat_map(|h| h.to_be_bytes()).collect()),
         PictureHash::Checksum(v) => (2, v.iter().flat_map(|h| h.to_be_bytes()).collect()),
     };
-    let mut nal = vec![0, 0, 1, 40 << 1, 1, 132, 1 + bytes.len() as u8, kind];
-    for b in bytes.into_iter().chain([0x80]) {
+    let start = [132, 1 + bytes.len() as u8, kind];
+    unit(40, start.into_iter().chain(bytes).chain([0x80]))
+}
+
+/// A NAL unit of the base layer, after a start code.
+fn unit(unit_type: u8, rbsp: impl IntoIterator<Item = u8>) -> Vec<u8> {
+    let mut nal = vec![0, 0, 1, unit_type << 1, 1];
+    for b in rbsp {
         if nal.ends_with(&[0, 0]) && b <= 3 {
             nal.push(3);
         }
@@ -144,6 +153,61 @@ fn a_reset_decoder_needs_a_random_access_point() {
     decoder.add_parameter_sets(units[0]).unwrap();
     assert_eq!(decoder.decode(&slices).unwrap(), first);
     assert!(!decoder.field_seq() && !decoder.frame_field_info_present());
+}
+
+#[test]
+fn units_and_a_stream_give_the_same_picture() {
+    let picture = access_units(STREAM)[0];
+    let units: Vec<_> = split_annex_b(picture).collect();
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    let expected = decoder.decode(picture).unwrap();
+    assert_eq!(decoder.decode_units(None, units).unwrap(), expected);
+}
+
+/// Some files start with an intra picture that is not marked as a random access point.
+#[test]
+fn a_sequence_may_start_with_any_intra_picture() {
+    let picture = access_units(STREAM)[0];
+    let (slice, sets): (Vec<_>, Vec<_>) = split_annex_b(picture).partition(|nal| nal[0] >> 1 < 32);
+    let slice = NalUnit::parse(slice[0]).unwrap();
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    let expected = decoder.decode(picture).unwrap();
+    let owned: Vec<_> = sets.iter().map(|nal| nal.to_vec()).collect();
+    let parsed = parse_base_parameter_sets(&owned).unwrap();
+    let (_, sps) = parsed.get(0).unwrap();
+    let header = SliceHeader::parse(&slice.rbsp, &slice.header, &parsed, None).unwrap();
+
+    // The same slice as a trailing picture: the fields that an IDR picture does not have go
+    // after the first six bits, less the second one.
+    let mut old = BitReader::new(&slice.rbsp[..header.header_size]);
+    assert_eq!(old.bits(6), Ok(0b101011));
+    let mut new = BitWriter::default();
+    new.bits(0b11011, 5);
+    new.bits(7, sps.log2_max_pic_order_cnt_lsb.into())
+        .bit(false);
+    if !sps.st_rps.is_empty() {
+        new.bit(false);
+    }
+    new.ue(0).ue(0); // no reference picture
+    if sps.long_term_ref_pics_present_flag {
+        new.ue(0);
+    }
+    if sps.sps_temporal_mvp_enabled_flag {
+        new.bit(false);
+    }
+    while old.more_rbsp_data() {
+        new.bit(old.flag().unwrap());
+    }
+    let data = slice.rbsp[header.header_size..].iter().copied();
+    let trailing = unit(1, new.finish().into_iter().chain(data));
+
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    for set in sets {
+        decoder
+            .add_parameter_sets(&[&[0, 0, 1], set].concat())
+            .unwrap();
+    }
+    assert_eq!(decoder.decode(&trailing).unwrap().planes, expected.planes);
 }
 
 #[test]
