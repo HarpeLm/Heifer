@@ -1965,18 +1965,14 @@ fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES
         let row = d[k * stride..].first_chunk();
         *row.expect("16 rows of 16 samples")
     });
-    let mut half = [S::ZERO; LINES * LINES];
-    interleave::<4, 256, S>(lines.as_flattened(), &mut half);
-    interleave::<4, 256, S>(&half, columns.as_flattened_mut());
+    transpose_square(&lines, columns);
 }
 
 /// The reverse of [`load_square`].
 #[inline(never)]
 pub(crate) fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usize) {
-    let mut half = [S::ZERO; LINES * LINES];
     let mut lines = [[S::ZERO; LINES]; LINES];
-    interleave::<4, 256, S>(columns.as_flattened(), &mut half);
-    interleave::<4, 256, S>(&half, lines.as_flattened_mut());
+    transpose_square(columns, &mut lines);
     for (k, line) in lines.iter().enumerate() {
         d[k * stride..][..LINES].copy_from_slice(line);
     }
@@ -2510,6 +2506,22 @@ fn mask<S: Sample>(b: bool) -> S {
 #[inline(always)]
 fn any<S: Sample>(mask: &Lines<S>) -> bool {
     mask.iter().fold(S::ZERO, |any, &m| any | m) != S::ZERO
+}
+
+#[inline(always)]
+fn transpose_square<S: Sample>(from: &[Lines<S>; LINES], to: &mut [Lines<S>; LINES]) {
+    let (from, to) = (from.as_flattened(), to.as_flattened_mut());
+    let mut half = [S::ZERO; LINES * LINES];
+    if cfg!(target_arch = "x86_64") && size_of::<S>() == 1 {
+        // SSE2 can interleave two byte vectors at a time. Four at once goes byte by byte.
+        interleave::<2, 256, S>(from, &mut half);
+        interleave::<2, 256, S>(&half, to);
+        interleave::<2, 256, S>(to, &mut half);
+        interleave::<2, 256, S>(&half, to);
+    } else {
+        interleave::<4, 256, S>(from, &mut half);
+        interleave::<4, 256, S>(&half, to);
+    }
 }
 
 /// Takes one value of each of the `N` parts of `from` in turn, `LEN` in all.
