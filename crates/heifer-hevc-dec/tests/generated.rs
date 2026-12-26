@@ -35,6 +35,17 @@ fn generated_streams_match_the_reference_software() {
                 expected,
                 "stream {count}, {threads} threads"
             );
+            // The function for several layers gives the same pictures of a stream with only one.
+            if threads == 1 {
+                let mut decoder = SequenceDecoder::new(options);
+                let mut layers = Vec::new();
+                for unit in access_units(stream) {
+                    layers.extend(decoder.decode_layers_in_display_order(unit).unwrap());
+                }
+                layers.extend(decoder.flush_layers());
+                let layers: Vec<_> = layers.into_iter().flatten().map(|l| l.frame).collect();
+                assert_eq!(layers, frames, "stream {count}");
+            }
             // A picture alone is decoded another way, into 8-bit samples when that is enough.
             if frames.len() == 1 && access_units(stream).len() == 1 {
                 let picture = decode_picture(stream, options).unwrap();
