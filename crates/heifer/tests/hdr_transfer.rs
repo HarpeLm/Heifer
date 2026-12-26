@@ -225,6 +225,26 @@ fn nclx_transfer_wins_over_the_vui() {
     assert!(decode_srgb(&bytes).is_ok());
 }
 
+/// Phones declare the transfer of SDR video for photos that are sRGB or Display P3, in the VUI or in
+/// `nclx`: converted from it, they came out too light.
+#[test]
+fn sdr_video_transfers_of_photos_are_read_as_srgb() {
+    let srgb = |vui, nclx| decode_srgb(&encode_grey_vui(100, vui, nclx)).unwrap().data;
+    let coded = srgb((2, 2, 6), None);
+    // Older Samsung phones: only the VUI, of PAL video.
+    assert_eq!(srgb((5, 6, 6), None), coded);
+    for transfer in [1, 6, 14, 15] {
+        assert_eq!(srgb((2, 2, 6), Some((1, transfer))), coded, "{transfer}");
+        assert_eq!(
+            srgb((2, 2, 6), Some((12, transfer))),
+            srgb((2, 2, 6), Some((12, 13))),
+            "{transfer}"
+        );
+    }
+    // Video primaries that a container declares keep the video curve.
+    assert!(srgb((2, 2, 6), Some((9, 14)))[0] > coded[0] + 5);
+}
+
 #[test]
 fn clli_and_mdcv_metadata_round_trip_and_guide_pq_tone_map() {
     let clli = heifer::ContentLightLevel::new(400, 200);
