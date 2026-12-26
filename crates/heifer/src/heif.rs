@@ -778,7 +778,7 @@ fn derived_cost(
     Ok(cost)
 }
 
-fn item_has_alpha(file: &HeifFile<'_>, id: ItemId, depth: u32) -> Result<bool, Error> {
+pub(crate) fn item_has_alpha(file: &HeifFile<'_>, id: ItemId, depth: u32) -> Result<bool, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
@@ -1040,6 +1040,9 @@ pub(crate) fn convert_icc<S: Sample>(
 ///
 /// Samples are 16-bit whatever the bit depth. For 8-bit pictures, [`decode_rgba8`] writes
 /// half the bytes and is about 10% faster.
+///
+/// Files that contain only an image sequence track (without a `meta` box) return
+/// [`Error::Unsupported`] pointing to [`decode_sequence`] / [`decode_sequence_frame`].
 pub fn decode(bytes: &[u8]) -> Result<Image, Error> {
     decode_with_options(bytes, &Options::default())
 }
@@ -1195,6 +1198,11 @@ pub fn decode_to_icc_rgba8(
 /// For tiled grids (`grid`), only the tiles intersecting `region` are decoded, so cropping a small
 /// region from a 48–200 MP grid avoids decoding (and allocating) the full image. Non-grid and
 /// alpha-attached images fall back to decoding and cropping `region`.
+///
+/// [`Image::has_alpha`] describes whether the image as a whole carries an alpha channel (matching
+/// [`decode`] and [`Image::crop`]), even when `region` intersects only opaque tiles of a grid. An
+/// out-of-bounds `region` on a valid image clamps to its bounds and returns an empty `0 × 0` image;
+/// a file whose own `clap` clean aperture leaves zero pixels fails with [`Error::Invalid`].
 pub fn decode_region(bytes: &[u8], region: Region) -> Result<Image, Error> {
     decode_region_with_options(bytes, region, &Options::default())
 }
@@ -1732,20 +1740,42 @@ fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
     })
 }
 
-/// Decodes the thumbnail of the primary image (a `thmb` item, such as the 320×240 preview
-/// of iPhone photos), or `None` if the file has none: much faster than decoding the image.
+/// Decodes the smallest supported thumbnail of the primary image (a `thmb` item, such as the
+/// 320×240 preview of iPhone photos), or `None` if the file has none: much faster than decoding
+/// the image.
+///
+/// Unsupported thumbnail item types such as `jpeg` (common alongside HEVC thumbnails in Sony and
+/// Nikon HIF files) are skipped when a supported thumbnail is present. If every thumbnail item is
+/// unsupported (for example, JPEG-only thumbnails in Fujifilm HIF files), this returns
+/// [`Error::Unsupported`].
 pub fn decode_thumbnail(bytes: &[u8]) -> Result<Option<Image>, Error> {
     decode_thumbnail_with_options(bytes, &Options::default())
 }
 
+fn is_decodable_item_type(file: &HeifFile<'_>, id: ItemId) -> bool {
+    let Ok(item) = file.item(id) else {
+        return false;
+    };
+    matches!(
+        &item.item_type.0,
+        b"hvc1" if cfg!(feature = "heic")
+    ) || matches!(
+        &item.item_type.0,
+        b"av01" if cfg!(feature = "avif")
+    ) || matches!(&item.item_type.0, b"unci" | b"grid" | b"iovl" | b"iden")
+}
+
 pub(crate) fn smallest_thumbnail_id(file: &HeifFile<'_>) -> Option<ItemId> {
-    // The smallest one when there are several.
+    // Prefer the smallest decodable thumbnail (camera HIF files often include a tiny `jpeg`
+    // thumbnail alongside HEVC `hvc1` thumbnails).
     let thumbnails = file.referencing_items(file.primary_id, b"thmb");
     thumbnails.iter().copied().min_by_key(|&id| {
-        file.image_size(id)
+        let area = file
+            .image_size(id)
             .ok()
             .flatten()
-            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h))
+            .map_or(u64::MAX, |(w, h)| u64::from(w) * u64::from(h));
+        (!is_decodable_item_type(file, id), area)
     })
 }
 
@@ -1990,7 +2020,7 @@ pub(crate) fn decode_region_item<S: Sample>(
     options: &Options,
     control: Option<&DecodeControl>,
 ) -> Result<Image<S>, Error> {
-    decode_region_at(file, id, 0, region, options, control)
+    decode_region_at(file, id, 0, region, options, control, false)
 }
 
 fn decode_region_at<S: Sample>(
@@ -2000,6 +2030,7 @@ fn decode_region_at<S: Sample>(
     region: Region,
     options: &Options,
     control: Option<&DecodeControl>,
+    is_alpha: bool,
 ) -> Result<Image<S>, Error> {
     if let Some(c) = control {
         c.check()?;
@@ -2007,14 +2038,21 @@ fn decode_region_at<S: Sample>(
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
     }
+    let is_alpha = is_alpha || is_alpha_item(file, id)?;
     let Some(plan) = grid_region_plan(file, id, region)? else {
-        let full = decode_item_controlled::<S>(file, id, depth, options, control)?;
+        let within = InGrid {
+            alpha: is_alpha,
+            ..InGrid::default()
+        };
+        let full = decode_item_in::<S>(file, id, depth, options, control, within)?;
         return Ok(full.crop(region.x, region.y, region.width, region.height));
     };
     let max_pixels = options.max_canvas_for::<S>();
     let bit_depth = S::depth(plan.bit_depth);
     if plan.roi_size.0 == 0 || plan.roi_size.1 == 0 {
-        return Ok(Image::filled_samples(0, 0, bit_depth, [S::default(); 4]));
+        let mut empty = Image::filled_samples(0, 0, bit_depth, [S::default(); 4]);
+        empty.has_alpha = item_has_alpha(file, id, depth)?;
+        return Ok(empty);
     }
     check_size(plan.roi_size.0, plan.roi_size.1, max_pixels)?;
     check_tiles(file, plan.tile_ids.iter().copied(), depth)?;
@@ -2028,10 +2066,11 @@ fn decode_region_at<S: Sample>(
         control,
         true,
         None,
+        is_alpha,
     )?;
     debug_assert!(applied);
     if let Some(alpha) = plan.alpha {
-        let alpha = decode_region_at::<S>(file, alpha, depth + 1, region, options, control);
+        let alpha = decode_region_at::<S>(file, alpha, depth + 1, region, options, control, true);
         let size = (image.width, image.height);
         if let Some(alpha) = Damage::alpha(control, alpha)? {
             attach_alpha_image(&mut image, &alpha, size)?;
@@ -2070,6 +2109,18 @@ pub(crate) struct InGrid {
     pub(crate) visible: Option<(u32, u32)>,
     /// The `nclx` colours of the derived image, and its item.
     pub(crate) colour: Option<(ItemId, ColorParams)>,
+    /// Whether this item belongs to an alpha auxiliary plane (which honours its own signal range).
+    pub(crate) alpha: bool,
+}
+
+impl InGrid {
+    pub(crate) const fn alpha() -> Self {
+        Self {
+            visible: None,
+            colour: None,
+            alpha: true,
+        }
+    }
 }
 
 pub(crate) fn decode_item_in<S: Sample>(
@@ -2091,6 +2142,8 @@ pub(crate) fn decode_item_in<S: Sample>(
         check_derived_graph(file, id, max_pixels, options.max_held::<S>())?;
     }
     let item = file.item(id)?;
+    let is_alpha = within.alpha || is_alpha_item(file, id)?;
+    within.alpha = is_alpha;
     if transforms(file, id)?.next().is_some() {
         within.visible = None;
     }
@@ -2133,17 +2186,19 @@ pub(crate) fn decode_item_in<S: Sample>(
                 control,
                 false,
                 within.colour,
+                is_alpha,
             )?;
             fused_transforms = applied;
             image
         }
-        b"iovl" => decode_overlay(file, id, depth, options, control)?,
+        b"iovl" => decode_overlay(file, id, depth, options, control, is_alpha)?,
         b"iden" => match file.referenced_items(id, b"dimg")[..] {
             [source] => {
                 let colour = colour_for_inputs(file, id, within.colour)?;
                 let within = InGrid {
                     visible: None,
                     colour,
+                    alpha: is_alpha,
                 };
                 decode_item_in(file, source, depth + 1, options, control, within)?
             }
@@ -2158,7 +2213,7 @@ pub(crate) fn decode_item_in<S: Sample>(
     };
     let attach_alpha = |image: &mut Image<S>, size| -> Result<(), Error> {
         let Some(alpha) = alpha else { return Ok(()) };
-        let alpha = decode_item_controlled(file, alpha, depth + 1, options, control);
+        let alpha = decode_item_in(file, alpha, depth + 1, options, control, InGrid::alpha());
         match Damage::alpha(control, alpha)? {
             Some(alpha) => attach_alpha_image(image, &alpha, size),
             None => Ok(()),
@@ -2359,6 +2414,7 @@ fn decode_hvc1<S: Sample>(
             end_y,
             options.threads(),
             control,
+            within.alpha,
         );
         if let Some(control) = control {
             control.check()?;
@@ -2429,6 +2485,7 @@ fn decode_av01<S: Sample>(
         end_y,
         options.threads(),
         None,
+        within.alpha,
     );
     if let Some((id, alpha)) = alpha
         && let Some(alpha) = Damage::alpha(control, alpha)?
@@ -2575,7 +2632,7 @@ fn is_depth_urn(urn: &str) -> bool {
 }
 
 /// Whether an item is an auxiliary image of type alpha.
-fn is_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
+pub(crate) fn is_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Error> {
     Ok(file
         .item_properties(id)?
         .any(|p| matches!(p, Property::AuxiliaryType(t) if is_alpha_urn(t))))
@@ -2602,7 +2659,8 @@ fn copy_alpha_plane<P: Copy + Into<f64>, S: Sample>(
     let (offset, span) = if full_range {
         (0.0, f64::from((1u32 << bd) - 1))
     } else {
-        (f64::from(16u32 << (bd - 8)), f64::from(219u32 << (bd - 8)))
+        let unit = 2f64.powi(i32::from(bd) - 8);
+        (16.0 * unit, 219.0 * unit)
     };
     let max = f64::from(image.max_value());
     let img_w = image.width as usize;
@@ -2856,6 +2914,7 @@ fn convert_tile_transformed<S: Sample>(
     xform: GridTransform,
     color: &mut ColorScratch,
     buffer: &mut Vec<S>,
+    alpha_plane: bool,
 ) {
     const BAND: usize = 32;
     // The next chroma sample pair is all that interpolation needs past the pixels.
@@ -2867,7 +2926,17 @@ fn convert_tile_transformed<S: Sample>(
         let rows = BAND.min(h - y);
         let band = &mut buffer[..stride * rows];
         let out = band.chunks_exact_mut(stride);
-        view_to_rgba_rows(view, params, transfer, out, ty0 + y, src_w, src_h, color);
+        view_to_rgba_rows(
+            view,
+            params,
+            transfer,
+            out,
+            ty0 + y,
+            src_w,
+            src_h,
+            color,
+            alpha_plane,
+        );
         // Where the band goes among the rows of the tile, or columns once swapped.
         let at = if xform.flip_y { h - y - rows } else { y };
         copy_transformed(band, stride, (tx0, w), dst_rows, at, xform);
@@ -2991,6 +3060,7 @@ fn decode_grid_controlled<S: Sample>(
     control: Option<&DecodeControl>,
     allow_large_grid_roi: bool,
     colour: Option<(ItemId, ColorParams)>,
+    alpha_plane: bool,
 ) -> Result<(Image<S>, bool), Error> {
     if let Some(c) = control {
         c.check()?;
@@ -3040,6 +3110,7 @@ fn decode_grid_controlled<S: Sample>(
         let within = InGrid {
             visible: Some(visible),
             colour,
+            alpha: alpha_plane,
         };
         let tile: Image<S> = decode_item_in(file, tile_id, depth + 1, options, control, within)?;
         let size = (tile.width, tile.height);
@@ -3215,6 +3286,7 @@ fn decode_grid_controlled<S: Sample>(
                             job.w,
                             job.h,
                             &mut ws.color,
+                            alpha_plane,
                         );
                     } else {
                         convert_tile_transformed(
@@ -3228,6 +3300,7 @@ fn decode_grid_controlled<S: Sample>(
                             xform,
                             &mut ws.color,
                             &mut ws.tile_rgba,
+                            alpha_plane,
                         );
                     }
                     Ok(())
@@ -3265,7 +3338,13 @@ fn decode_grid_controlled<S: Sample>(
             return Err(e);
         }
         damage.report(total)?;
-        canvas.has_alpha = has_alpha.into_inner();
+        let mut grid_alpha = has_alpha.into_inner();
+        if !grid_alpha && !plain && crop.is_some() {
+            grid_alpha = tiles
+                .iter()
+                .any(|&t| item_has_alpha(file, t, depth + 1).unwrap_or(false));
+        }
+        canvas.has_alpha = grid_alpha;
         return Ok((canvas, true));
     }
 
@@ -3315,6 +3394,7 @@ fn decode_grid_controlled<S: Sample>(
                 w,
                 h,
                 &mut ws.color,
+                alpha_plane,
             );
             if let Some(c) = control {
                 c.report(i + 1, total);
@@ -3371,6 +3451,7 @@ fn decode_grid_controlled<S: Sample>(
                 w,
                 h,
                 &mut ws.color,
+                alpha_plane,
             );
             return Ok(());
         }
@@ -3526,6 +3607,7 @@ fn decode_overlay<S: Sample>(
     depth: u32,
     options: &Options,
     control: Option<&DecodeControl>,
+    alpha_plane: bool,
 ) -> Result<Image<S>, Error> {
     let data = file.item_data(id)?;
     let inputs = file.referenced_items(id, b"dimg");
@@ -3549,9 +3631,14 @@ fn decode_overlay<S: Sample>(
         return Err(Error::LimitExceeded("overlay needs too much memory"));
     }
 
+    let within = InGrid {
+        visible: None,
+        colour: None,
+        alpha: alpha_plane,
+    };
     let images = inputs
         .iter()
-        .map(|&i| decode_item_controlled::<S>(file, i, depth + 1, options, control))
+        .map(|&i| decode_item_in::<S>(file, i, depth + 1, options, control, within))
         .collect::<Result<Vec<_>, _>>()?;
     let bit_depth = images.iter().map(|i| i.bit_depth).max().unwrap_or(8);
     // canvas_fill_value is given on 16 bits.
@@ -3586,12 +3673,20 @@ fn clap_rect(
     let ch = f64::from(height.0) / f64::from(height.1);
     let cx = f64::from(horiz.0) / f64::from(horiz.1) + (f64::from(img_w) - 1.0) / 2.0;
     let cy = f64::from(vert.0) / f64::from(vert.1) + (f64::from(img_h) - 1.0) / 2.0;
-    let left = (cx - (cw - 1.0) / 2.0).round().max(0.0) as u32;
-    let top = (cy - (ch - 1.0) / 2.0).round().max(0.0) as u32;
-    let x = left.min(img_w);
-    let y = top.min(img_h);
-    let w = (cw.round() as u32).min(img_w - x);
-    let h = (ch.round() as u32).min(img_h - y);
+    let left_f = (cx - (cw - 1.0) / 2.0).round();
+    let top_f = (cy - (ch - 1.0) / 2.0).round();
+    let cw_r = cw.round();
+    let ch_r = ch.round();
+    if cw_r <= 0.0 || ch_r <= 0.0 || left_f + cw_r <= 0.0 || top_f + ch_r <= 0.0 {
+        return Err(Error::Invalid("clean aperture leaves no pixels"));
+    }
+    let x = (left_f.max(0.0) as u32).min(img_w);
+    let y = (top_f.max(0.0) as u32).min(img_h);
+    let w = (cw_r as u32).min(img_w - x);
+    let h = (ch_r as u32).min(img_h - y);
+    if w == 0 || h == 0 {
+        return Err(Error::Invalid("clean aperture leaves no pixels"));
+    }
     Ok((x, y, w, h))
 }
 
@@ -3617,9 +3712,7 @@ pub(crate) fn aperture_end(
     }) = first
     {
         let (x, y, w, h) = clap_rect(width, height, w, h, horiz_offset, vert_offset)?;
-        if w > 0 && h > 0 {
-            return Ok((x + w, y + h));
-        }
+        return Ok((x + w, y + h));
     }
     Ok((width, height))
 }
@@ -3655,6 +3748,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         assert!(matches!(result, Err(Error::Invalid(_))));
     }

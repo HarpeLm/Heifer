@@ -36,8 +36,8 @@ use crate::{
     metadata::item_metadata,
     preview::decode_preview_from_file_controlled,
     sequence::{
-        TrackConfig, TrackDecoder, alpha_track, decode_sample_frame, frame_image, main_track,
-        new_sequence_decoder,
+        TrackConfig, TrackDecoder, alpha_track, check_track_size, decode_sample_frame, frame_image,
+        main_track, new_sequence_decoder,
     },
 };
 
@@ -117,6 +117,10 @@ fn decode_primary<R: Read + Seek, S: Sample>(
 
 /// Like [`decode`](crate::decode), reading the file from `reader` (see the module
 /// documentation).
+///
+/// Files that contain only an image sequence track (without a `meta` box) return
+/// [`ReadError::Heif`] wrapping [`Error::Unsupported`] pointing to [`decode_sequence_reader`] /
+/// [`decode_sequence_reader_frame`].
 pub fn decode_reader<R: Read + Seek>(reader: R) -> Result<Image, ReadError> {
     decode_reader_with_options(reader, &Options::default())
 }
@@ -377,8 +381,11 @@ pub fn decode_reader_preview_rgba8_with_control<R: Read + Seek>(
 }
 
 /// Like [`decode_thumbnail`](crate::decode_thumbnail), reading only the container and the
-/// embedded thumbnail (`thmb`) item from `reader`, or returning `None` without reading the primary
-/// image bitstream when the file has no thumbnail.
+/// smallest supported embedded thumbnail (`thmb`) item from `reader`, or returning `None` without
+/// reading the primary image bitstream when the file has no thumbnail.
+///
+/// Unsupported thumbnail item types such as `jpeg` are skipped when a supported thumbnail exists;
+/// JPEG-only thumbnail sets return [`Error::Unsupported`].
 pub fn decode_thumbnail_reader<R: Read + Seek>(reader: R) -> Result<Option<Image>, ReadError> {
     decode_thumbnail_reader_with_options(reader, &Options::default())
 }
@@ -740,9 +747,19 @@ impl<R: Read + Seek> TrackReader<R> {
                 is_sync(&self.track, i) && self.alpha.as_ref().is_none_or(|(t, _, _)| is_sync(t, i))
             })
             .ok_or(Error::Invalid("no keyframe before the frame"))?;
-        self.decoder = new_sequence_decoder(&self.config, self.max_pixels, self.threads, None)?;
+        self.decoder = new_sequence_decoder(
+            &self.config,
+            self.max_pixels,
+            self.threads,
+            self.control.as_ref(),
+        )?;
         if let Some((_, alpha_cfg, alpha_dec)) = &mut self.alpha {
-            *alpha_dec = new_sequence_decoder(alpha_cfg, self.max_pixels, self.threads, None)?;
+            *alpha_dec = new_sequence_decoder(
+                alpha_cfg,
+                self.max_pixels,
+                self.threads,
+                self.control.as_ref(),
+            )?;
         }
         self.pending.clear();
         self.pending_pixels = 0;
@@ -819,12 +836,10 @@ fn open_track_reader<R: Read + Seek>(
     let head = top_level_boxes(&mut reader, end, true)?;
     let track = main_track(&head)?.ok_or_else(no_sequence)?;
     let max_pixels = options.max_pixels_for::<u16>();
-    if max_pixels == 0 {
-        return Err(Error::LimitExceeded("image exceeds size limit").into());
-    }
+    check_track_size(&track, max_pixels)?;
     let threads = options.threads();
     let config = TrackConfig::from_track(&track, "sequence")?;
-    let decoder = new_sequence_decoder(&config, max_pixels, threads, None)?;
+    let decoder = new_sequence_decoder(&config, max_pixels, threads, control.as_ref())?;
     let alpha_track = alpha_track(&head, &track)?;
     let order: Vec<usize> = track.presentation().into_iter().map(|(i, _)| i).collect();
     let mut rank = vec![usize::MAX; track.samples.len()];
@@ -833,8 +848,10 @@ fn open_track_reader<R: Read + Seek>(
     }
     let alpha = match alpha_track {
         Some(alpha_track) => {
+            check_track_size(&alpha_track, max_pixels)?;
             let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
-            let mut alpha_dec = new_sequence_decoder(&alpha_cfg, max_pixels, threads, None)?;
+            let mut alpha_dec =
+                new_sequence_decoder(&alpha_cfg, max_pixels, threads, control.as_ref())?;
             if start_sample > 0 && !alpha_track.samples[start_sample].sync {
                 let alpha_start = alpha_track.samples[..=start_sample]
                     .iter()
@@ -998,7 +1015,7 @@ fn read_info_reader_inner<R: Read + Seek>(
                 Err(err) => Err(err.into()),
             };
         }
-        Err(parse_err) => return Err(Error::from(parse_err).into()),
+        Err(_) => return Err(parse_heif_head(&head, &mut reader, end).unwrap_err()),
     };
     let loaded = Loaded::from_plan(&mut reader, end, head, &plan, None)?;
     let loaded_file = loaded.file()?;
@@ -1080,6 +1097,95 @@ enum Need {
     HdrRegion(Region),
 }
 
+/// Parses `head`, turning a missing `meta` box on a sequence-only file into an explicit
+/// [`Error::Unsupported`] pointing to the sequence API.
+fn parse_heif_head<'a, R: Read + Seek>(
+    head: &'a [u8],
+    reader: &mut R,
+    end: u64,
+) -> Result<HeifFile<'a>, ReadError> {
+    match HeifFile::parse(head) {
+        Ok(file) => Ok(file),
+        Err(heifer_isobmff::Error::MissingBox(box_type)) if box_type.0 == *b"meta" => {
+            let with_moov = top_level_boxes(reader, end, true)?;
+            if crate::sequence::has_sequence_track(&with_moov) {
+                return Err(Error::Unsupported(
+                    "file holds only an image sequence without a still primary image; \
+                     use decode_sequence_reader or decode_sequence_reader_frame"
+                        .into(),
+                )
+                .into());
+            }
+            Err(Error::from(heifer_isobmff::Error::MissingBox(box_type)).into())
+        }
+        Err(err) => Err(Error::from(err).into()),
+    }
+}
+
+type ReadPlan = Vec<(ItemId, Vec<Extent>)>;
+
+/// Geometry descriptors needed to plan regional reads on grids (including nested grids and
+/// `tmap` bases whose first `dimg` input is a grid).
+fn region_info_plan(file: &HeifFile<'_>, need: Need, end: u64) -> Result<Option<ReadPlan>, Error> {
+    let primary_is_grid = file
+        .item(file.primary_id)
+        .is_ok_and(|it| it.item_type.0 == *b"grid");
+    let tmap_ids: Vec<ItemId> = if matches!(need, Need::HdrRegion(_)) {
+        file.items
+            .iter()
+            .filter(|item| item.item_type.0 == *b"tmap")
+            .map(|item| item.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tmap_base_is_grid = tmap_ids.iter().any(|&id| {
+        file.referenced_items(id, b"dimg")
+            .first()
+            .is_some_and(|&b| file.item(b).is_ok_and(|item| item.item_type.0 == *b"grid"))
+    });
+    if !primary_is_grid && !tmap_base_is_grid {
+        return Ok(None);
+    }
+
+    let mut links = Links::new();
+    for reference in &file.references {
+        links.entry(reference.from).or_default().push(reference);
+    }
+    let mut info_ids = HashSet::new();
+    add_image_items(file, &links, file.primary_id, true, &mut info_ids);
+    for &tmap_id in &tmap_ids {
+        if let Some(&base_id) = file.referenced_items(tmap_id, b"dimg").first()
+            && base_id != file.primary_id
+        {
+            add_image_items(file, &links, base_id, true, &mut info_ids);
+        }
+    }
+    info_ids.retain(|&id| {
+        file.item(id)
+            .is_ok_and(|item| matches!(&item.item_type.0, b"grid" | b"iovl"))
+            || matrix_is_in_av1_data(file, id).unwrap_or(false)
+    });
+    info_ids.extend(tmap_ids);
+    let mut pending: Vec<ItemId> = info_ids.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        for source in linked(&links, id, &[b"iloc"]) {
+            if info_ids.insert(source) {
+                pending.push(source);
+            }
+        }
+    }
+    let mut sorted: Vec<ItemId> = info_ids.into_iter().collect();
+    sorted.sort_unstable();
+    let mut plan = plan_reads_for_items(file, &sorted)?;
+    for (id, extents) in &mut plan {
+        if file.item(*id)?.item_type.0 == *b"av01" {
+            *extents = first_bytes(extents, AV1_HEAD as u64, end);
+        }
+    }
+    Ok(Some(plan))
+}
+
 /// The `ftyp` and `meta` boxes, followed by an `mdat` box holding the needed item data, and
 /// where each needed item's extents now are.
 struct Loaded {
@@ -1106,33 +1212,34 @@ impl Loaded {
         let head = top_level_boxes(&mut reader, end, false)?;
 
         // `grid` descriptors live in `mdat` (not `meta`), so for `Need::Region` on a grid we
-        // read only the tiny `Need::Info` descriptor first to find intersecting tiles cleanly.
+        // read only the tiny geometry descriptors first to find intersecting tiles, then keep
+        // those descriptors in the final plan so nested grids and graph checks can inspect them.
         let plan = if matches!(need, Need::Region(_) | Need::HdrRegion(_)) {
-            let is_grid = {
-                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
-                head_file
-                    .item(head_file.primary_id)
-                    .is_ok_and(|it| it.item_type.0 == *b"grid")
+            let info_plan = {
+                let head_file = parse_heif_head(&head, &mut reader, end)?;
+                region_info_plan(&head_file, need, end)?
             };
-            if is_grid {
-                let info_plan = {
-                    let head_file = HeifFile::parse(&head).map_err(Error::from)?;
-                    plan_info_reads(&head_file, end)?
-                };
+            if let Some(info_plan) = info_plan {
                 let info_loaded =
                     Self::from_plan(&mut reader, end, head.clone(), &info_plan, control)?;
                 let wanted = {
                     let info_file = info_loaded.file()?;
                     wanted_items(&info_file, need)
                 };
-                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
-                plan_reads_for_items(&head_file, &wanted)?
+                let head_file = parse_heif_head(&head, &mut reader, end)?;
+                let mut plan = plan_reads_for_items(&head_file, &wanted)?;
+                for (id, extents) in info_plan {
+                    if wanted.binary_search(&id).is_err() {
+                        plan.push((id, extents));
+                    }
+                }
+                plan
             } else {
-                let head_file = HeifFile::parse(&head).map_err(Error::from)?;
+                let head_file = parse_heif_head(&head, &mut reader, end)?;
                 plan_reads(&head_file, need)?
             }
         } else {
-            let file = HeifFile::parse(&head).map_err(Error::from)?;
+            let file = parse_heif_head(&head, &mut reader, end)?;
             plan_reads(&file, need)?
         };
         Self::from_plan(&mut reader, end, head, &plan, control)

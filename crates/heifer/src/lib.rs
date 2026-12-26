@@ -324,6 +324,9 @@ impl From<heifer_hevc_dec::Error> for Error {
     fn from(err: heifer_hevc_dec::Error) -> Self {
         match err {
             heifer_hevc_dec::Error::Cancelled => Self::Cancelled,
+            heifer_hevc_dec::Error::Unimplemented(
+                msg @ "picture larger than the configured size limit",
+            ) => Self::LimitExceeded(msg),
             err => Self::Hevc(err),
         }
     }

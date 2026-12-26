@@ -6,6 +6,11 @@
 //!
 //! Frames are numbered in display order. With B frames, a file stores them in another
 //! (decoding) order, given by the composition offsets of the track (`ctts`).
+//!
+//! Auxiliary `auxl` alpha tracks are composited automatically when present. Multi-layer HEVC
+//! tracks without an `auxl` track (such as Apple `hevc_alpha.mov` or MV-HEVC videos) currently
+//! decode their base layer opaque through this facade; full multi-view decoding of MV-HEVC
+//! streams is exposed by `heifer_hevc_dec`.
 
 use crate::control::ControlExt as _;
 #[cfg(not(feature = "heic"))]
@@ -592,6 +597,16 @@ struct GroupJob {
     control: Option<DecodeControl>,
 }
 
+pub(crate) fn check_track_size(track: &Track, max_pixels: u64) -> Result<(), Error> {
+    if max_pixels == 0 {
+        return Err(Error::LimitExceeded("image exceeds size limit"));
+    }
+    if track.width > 0 && track.height > 0 {
+        crate::check_size(track.width, track.height, max_pixels)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn new_sequence_decoder(
     config: &TrackConfig,
     max_pixels: u64,
@@ -739,6 +754,7 @@ fn decode_setup_error(e: &Error) -> Error {
     match e {
         Error::Cancelled => Error::Cancelled,
         Error::Invalid(s) => Error::Invalid(s),
+        Error::LimitExceeded(s) => Error::LimitExceeded(s),
         Error::Unsupported(s) => Error::Unsupported(s.clone()),
         other => Error::Unsupported(other.to_string()),
     }
@@ -778,7 +794,13 @@ impl Parallel {
             2 * picture_pixels(track) * (4 + chroma_quarters) / 4
         };
         let frame_bytes = picture_bytes(track) + alpha.map_or(0, picture_bytes);
-        let running_max = threads.min((PARALLEL_BUDGET_BYTES / (longest * frame_bytes)) as usize);
+        let parallel_budget = if options.max_memory_bytes == 0 {
+            PARALLEL_BUDGET_BYTES
+        } else {
+            PARALLEL_BUDGET_BYTES.min(options.max_memory_bytes)
+        };
+        let group_bytes = longest.saturating_mul(frame_bytes).max(1);
+        let running_max = threads.min((parallel_budget / group_bytes) as usize);
         if running_max < 2 || groups.len() < 2 {
             return None;
         }
@@ -866,6 +888,9 @@ impl Parallel {
 #[cfg(feature = "heic")]
 fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     match e {
+        crate::hevc::Error::Unimplemented(
+            msg @ "picture larger than the configured size limit",
+        ) => Error::LimitExceeded(msg),
         crate::hevc::Error::Unimplemented(what) => {
             Error::Unsupported(format!("sequence frame {index}: {what}"))
         }
@@ -910,9 +935,7 @@ impl<'a> TrackFrames<'a> {
         }
         let bytes = bytes.into();
         let max_pixels = options.max_pixels_for::<u16>();
-        if max_pixels == 0 {
-            return Err(Error::LimitExceeded("image exceeds size limit"));
-        }
+        check_track_size(&track, max_pixels)?;
         let threads = options.threads();
         let config = TrackConfig::from_track(&track, "sequence")?;
         let decoder = new_sequence_decoder(&config, max_pixels, threads, control.as_ref())?;
@@ -931,6 +954,7 @@ impl<'a> TrackFrames<'a> {
         };
         let alpha = match alpha_track {
             Some(alpha_track) => {
+                check_track_size(&alpha_track, max_pixels)?;
                 let alpha_cfg = TrackConfig::from_track(&alpha_track, "alpha sequence")?;
                 let mut alpha_dec =
                     new_sequence_decoder(&alpha_cfg, max_pixels, threads, control.as_ref())?;

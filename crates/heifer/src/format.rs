@@ -58,7 +58,20 @@ pub(crate) fn refuse(bytes: &[u8]) -> Result<(), Error> {
 /// Parses a HEIF file, for the functions that read no other format.
 pub(crate) fn heif(bytes: &[u8]) -> Result<HeifFile<'_>, Error> {
     refuse(bytes)?;
-    Ok(HeifFile::parse(bytes)?)
+    match HeifFile::parse(bytes) {
+        Ok(file) => Ok(file),
+        Err(heifer_isobmff::Error::MissingBox(box_type)) if box_type.0 == *b"meta" => {
+            if crate::sequence::has_sequence_track(bytes) {
+                return Err(Error::Unsupported(
+                    "file holds only an image sequence without a still primary image; \
+                     use decode_sequence or decode_sequence_frame"
+                        .into(),
+                ));
+            }
+            Err(heifer_isobmff::Error::MissingBox(box_type).into())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// The first bytes of a file, enough to recognise its format.

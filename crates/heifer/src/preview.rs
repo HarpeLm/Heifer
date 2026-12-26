@@ -20,7 +20,7 @@ use crate::{
     Damage, DecodeControl, Error, GridTransform, GridWorkspace, Image, InGrid, MAX_DEPTH,
     MAX_PIXELS, Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image, check_size,
     check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled, decode_item_in,
-    decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_info,
+    decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_has_alpha, item_info,
     to_srgb_with_options, unpremultiply,
 };
 
@@ -156,7 +156,9 @@ pub(crate) fn decode_preview_from_file_controlled(
     );
     check_size(dst_w, dst_h, options.decode.max_pixels_for::<u8>())?;
 
-    if let Some(preview) = decode_grid_preview(file, id, 0, (dst_w, dst_h), options, control)? {
+    if let Some(preview) =
+        decode_grid_preview(file, id, 0, (dst_w, dst_h), options, control, false)?
+    {
         return finish_preview(file, id, preview, options);
     }
 
@@ -311,6 +313,7 @@ fn decode_grid_preview(
     (dst_w, dst_h): (u32, u32),
     options: &PreviewOptions,
     control: Option<&DecodeControl>,
+    is_alpha: bool,
 ) -> Result<Option<Image<u8>>, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Invalid("derived images nested too deeply"));
@@ -318,6 +321,7 @@ fn decode_grid_preview(
     if file.item(id)?.item_type != FourCC(*b"grid") {
         return Ok(None);
     }
+    let is_alpha = is_alpha || crate::is_alpha_item(file, id)?;
     let alpha = alpha_item(file, id)?;
     if let Some(alpha) = alpha
         && !alpha_is_aligned(file, id, alpha)?
@@ -392,6 +396,7 @@ fn decode_grid_preview(
             let within = InGrid {
                 visible: Some((src_w, src_h)),
                 colour,
+                alpha: is_alpha,
             };
             let (id, options) = (work.tile_id, &options.decode);
             let tile: Image<u8> = decode_item_in(file, id, depth + 1, options, control, within)?;
@@ -431,6 +436,7 @@ fn decode_grid_preview(
             width,
             height,
             &mut ws.color,
+            is_alpha,
         );
         Ok(src_w)
     };
@@ -570,15 +576,23 @@ fn decode_grid_preview(
 
     damage.report(total)?;
     let data = with_accums!(accum, a => accum_to_rgba8(a));
-    let mut preview = Image::new(dst_w, dst_h, 8, has_alpha.into_inner(), data);
+    let mut grid_alpha = has_alpha.into_inner();
+    if !grid_alpha && !grid.plain {
+        grid_alpha = grid
+            .items
+            .iter()
+            .any(|&t| item_has_alpha(file, t, depth + 1).unwrap_or(false));
+    }
+    let mut preview = Image::new(dst_w, dst_h, 8, grid_alpha, data);
     if let Some(alpha) = alpha {
         let size = (dst_w, dst_h);
-        let plane = decode_grid_preview(file, alpha, depth + 1, size, options, control);
+        let plane = decode_grid_preview(file, alpha, depth + 1, size, options, control, true);
         let plane = plane.and_then(|plane| match plane {
             Some(plane) => Ok(plane),
             None => {
                 let options = &options.decode;
-                let plane = decode_item_controlled(file, alpha, depth + 1, options, control)?;
+                let plane =
+                    decode_item_in(file, alpha, depth + 1, options, control, InGrid::alpha())?;
                 Ok(downscale_rgba8(&plane, dst_w, dst_h))
             }
         });

@@ -149,7 +149,7 @@ pub(crate) fn frame_to_rgba_into_with_scratch<S: Sample>(
     scratch: &mut ColorScratch,
 ) {
     let view = DecodedFrameView::U16(frame, frame.full_window());
-    frame_view_to_rgba_into_with_scratch(&view, params, None, out, width, height, scratch);
+    frame_view_to_rgba_into_with_scratch(&view, params, None, out, width, height, scratch, false);
 }
 
 /// Effective RGB bit depth decoded from a coded frame with `matrix_coefficients`.
@@ -171,10 +171,11 @@ pub(crate) fn frame_view_to_rgba_sized<S: Sample>(
     height: u32,
     threads: usize,
 ) -> Image<S> {
-    frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads, None)
+    frame_view_to_rgba_sized_with_transfer(view, params, None, width, height, threads, None, false)
 }
 
 /// Leaves the rows that are not converted yet once `control` is cancelled.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
@@ -183,6 +184,7 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     height: u32,
     threads: usize,
     control: Option<&DecodeControl>,
+    monochrome_range: bool,
 ) -> Image<S> {
     let (w, h) = (width.min(view.width()), height.min(view.height()));
     let mut data = vec![S::default(); w as usize * h as usize * 4];
@@ -201,6 +203,7 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
             w as usize,
             h as usize,
             &mut ColorScratch::default(),
+            monochrome_range,
         );
     };
     let mut bands = data.chunks_mut(band * stride).enumerate();
@@ -223,6 +226,7 @@ pub(crate) fn frame_view_to_rgba_sized_with_transfer<S: Sample>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
     view: &DecodedFrameView<'_>,
     params: ColorParams,
@@ -231,6 +235,7 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
+    monochrome_range: bool,
 ) {
     view_to_rgba_rows(
         view,
@@ -241,6 +246,7 @@ pub(crate) fn frame_view_to_rgba_into_with_scratch<S: Sample>(
         width,
         height,
         scratch,
+        monochrome_range,
     );
 }
 
@@ -256,6 +262,7 @@ pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
+    monochrome_range: bool,
 ) {
     if width == 0 || height == 0 || canvas_stride == 0 {
         return;
@@ -265,7 +272,17 @@ pub(crate) fn frame_view_to_rgba_strided_with_scratch<S: Sample>(
         .skip(y0)
         .take(height)
         .map(|row| &mut row[x0 * 4..]);
-    view_to_rgba_rows(view, params, transfer, rows, 0, width, height, scratch);
+    view_to_rgba_rows(
+        view,
+        params,
+        transfer,
+        rows,
+        0,
+        width,
+        height,
+        scratch,
+        monochrome_range,
+    );
 }
 
 /// Converts the rows of the image from `first_row` on into `out_rows`.
@@ -279,6 +296,7 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
+    monochrome_range: bool,
 ) {
     // One copy of the conversion for every caller: it is called once per row.
     let out_rows: &mut dyn Iterator<Item = &'o mut [S]> = &mut out_rows;
@@ -295,6 +313,7 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
             width,
             height,
             scratch,
+            monochrome_range,
         ),
         DecodedFrameView::U16(f, crop) => planes_to_rgba_into_with_scratch(
             [&f.planes[0], &f.planes[1], &f.planes[2]],
@@ -308,6 +327,7 @@ pub(crate) fn view_to_rgba_rows<'o, S: Sample + 'o>(
             width,
             height,
             scratch,
+            monochrome_range,
         ),
     }
 }
@@ -325,6 +345,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     width: usize,
     height: usize,
     scratch: &mut ColorScratch,
+    monochrome_range: bool,
 ) {
     let (w, h) = (crop.widths[0] as usize, crop.heights[0] as usize);
     let (width, height) = (width.min(w), height.min(h));
@@ -358,12 +379,22 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
     };
 
     if crop.widths[1] == 0 || crop.heights[1] == 0 {
-        // Monochrome: the range flag is ignored, as macOS, libheif and ffmpeg do.
-        let scale = max_out / f64::from((1u32 << bd_y) - 1);
-        for (y, out_row) in rows {
-            for (px, &v) in out_row[..width * 4].chunks_exact_mut(4).zip(luma_row(y)) {
-                let g = S::from_u16((f64::from(v.into()) * scale).round() as u16);
-                px.copy_from_slice(&[g, g, g, alpha]);
+        if monochrome_range {
+            // Alpha planes honour their own signal range across every container layout.
+            for (y, out_row) in rows {
+                for (px, &v) in out_row[..width * 4].chunks_exact_mut(4).zip(luma_row(y)) {
+                    let g = to_out_f(f64::from(v.into()));
+                    px.copy_from_slice(&[g, g, g, alpha]);
+                }
+            }
+        } else {
+            // Standalone monochrome: the range flag is ignored, as macOS, libheif and ffmpeg do.
+            let scale = max_out / f64::from((1u32 << bd_y) - 1);
+            for (y, out_row) in rows {
+                for (px, &v) in out_row[..width * 4].chunks_exact_mut(4).zip(luma_row(y)) {
+                    let g = S::from_u16((f64::from(v.into()) * scale).round() as u16);
+                    px.copy_from_slice(&[g, g, g, alpha]);
+                }
             }
         }
         return;
@@ -1074,6 +1105,7 @@ mod tests {
                 out_w as usize,
                 out_h as usize,
                 &mut scratch,
+                false,
             );
             for y in 0..out_h as usize {
                 let actual_row =
@@ -1300,6 +1332,7 @@ mod tests {
                 1,
                 1,
                 None,
+                false,
             );
             for (px, &[r, g, b]) in decoded.data.chunks_exact(4).zip(test_rgb) {
                 for (c, &exp) in [r, g, b].iter().enumerate() {
