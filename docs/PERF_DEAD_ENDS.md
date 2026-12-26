@@ -183,6 +183,12 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | AVX2 choisi à l'exécution avec `multiversion` 0.9.2 (x86-64, PR 101) | écriture -30 à -51 %, lecture -7 à -21 %, mais la lecture perd 1 % sans AVX2 | la macro écrit de l'`unsafe` dans nos crates | jamais avec elle : dépendance refusée le 24 décembre 2026 ; à refaire si Rust le permet sans `unsafe` |
 | `fearless_simd` 0.5.0 au lieu de `multiversion`, pour n'avoir aucun `unsafe` chez nous (x86-64) | +2 à +3 % sur les HEIC, +1 à +2,5 % sans AVX2, +4 % sur q20 avec un M5 | une fermeture perd la garantie que ses références ne se recouvrent pas | jamais : dépendance refusée le 24 décembre 2026 |
 | Attente active entre threads (`wavefront.rs`) | 4 threads -4 %, 10 threads 0, une photo +3 à +5 % | à 4 threads, la photo q20 atteint déjà le débit maximal du Mac | |
+| Filtre de contours des couleurs par blocs de 8 lignes, avec des vecteurs (4 variantes) | +1 à +8 % sur l'image | presque chaque bloc a ses propres seuils : les réunir coûte plus que le filtre | |
+| Le même par lignes entières, sans condition | bords verticaux deux fois plus lents en 4:4:4 ; bords horizontaux plus rapides, mais 0 sur l'image | les échantillons des bords verticaux sont rassemblés un par un | |
+| Filtres de luminance sans branche : le fort et le normal calculés, puis choisis | +25 à +80 % sur ces étapes | la plupart des blocs n'ont besoin que d'un des deux | |
+| Forces des contours calculées par lignes entières | 0 à +1 % | il faut les relire une par une | |
+| Blocs de luminance lus et écrits sans `chunks` ; décision prise avant la copie | +3 à +5 % sur q20 | LLVM range alors le bloc valeur par valeur au lieu de garder des vecteurs | SIMD explicite permis |
+| Transposition 8×8 des bords verticaux dans sa propre fonction, 5 formes (`zip` en trois tours, `st4` puis assemblage) | +1 à +4 % sur q20, même avec 3 % d'instructions en moins | LLVM défait les `zip` ; avec `st4`, de petites écritures sont relues d'un bloc | SIMD explicite permis |
 
 ## HEIC, encodeur
 
