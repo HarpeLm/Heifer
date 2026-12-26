@@ -169,26 +169,28 @@ fn units_and_a_stream_give_the_same_picture() {
     assert_eq!(decoder.decode_units(None, units).unwrap(), expected);
 }
 
-/// Some files start with an intra picture that is not marked as a random access point.
-#[test]
-fn a_sequence_may_start_with_any_intra_picture() {
+/// The parameter sets of `STREAM`, then its first slice, an IDR one, as a NAL unit of another type.
+fn first_slice_as(unit_type: u8) -> [Vec<u8>; 2] {
     let picture = access_units(STREAM)[0];
     let (slice, sets): (Vec<_>, Vec<_>) = split_annex_b(picture).partition(|nal| nal[0] >> 1 < 32);
     let slice = NalUnit::parse(slice[0]).unwrap();
-    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
-    let expected = decoder.decode(picture).unwrap();
     let owned: Vec<_> = sets.iter().map(|nal| nal.to_vec()).collect();
     let parsed = parse_base_parameter_sets(&owned).unwrap();
     let (_, sps) = parsed.get(0).unwrap();
     let header = SliceHeader::parse(&slice.rbsp, &slice.header, &parsed, None).unwrap();
 
-    // The same slice as a trailing picture: the fields that an IDR picture does not have go
-    // after the first six bits, less the second one.
+    // The fields that an IDR picture does not have go after the first six bits, less the second
+    // one.
     let mut old = BitReader::new(&slice.rbsp[..header.header_size]);
     assert_eq!(old.bits(6), Ok(0b101011));
     let mut new = BitWriter::default();
-    new.bits(0b11011, 5);
-    new.bits(7, sps.log2_max_pic_order_cnt_lsb.into())
+    let irap = unit_type >= 16;
+    new.bit(true);
+    if irap {
+        new.bit(false);
+    }
+    new.bits(0b1011, 4);
+    new.bits(0, sps.log2_max_pic_order_cnt_lsb.into())
         .bit(false);
     if !sps.st_rps.is_empty() {
         new.bit(false);
@@ -204,12 +206,18 @@ fn a_sequence_may_start_with_any_intra_picture() {
         new.bit(old.flag().unwrap());
     }
     let data = slice.rbsp[header.header_size..].iter().copied();
-    let trailing = unit(1, new.finish().into_iter().chain(data));
+    let slice = unit(unit_type, new.finish().into_iter().chain(data));
+    let sets = sets.iter().flat_map(|set| [&[0, 0, 1], *set].concat());
+    [sets.collect(), slice]
+}
 
-    let sets: Vec<u8> = sets
-        .iter()
-        .flat_map(|set| [&[0, 0, 1], *set].concat())
-        .collect();
+/// Some files start with an intra picture that is not marked as a random access point.
+#[test]
+fn a_sequence_may_start_with_any_intra_picture() {
+    let expected = SequenceDecoder::new(DecodeOptions::new())
+        .decode(access_units(STREAM)[0])
+        .unwrap();
+    let [sets, trailing] = first_slice_as(1);
     let new_decoder = || {
         let mut decoder = SequenceDecoder::new(DecodeOptions::new());
         decoder.add_parameter_sets(&sets).unwrap();
@@ -343,5 +351,37 @@ fn errors_say_what_is_wrong() {
         ),
     ] {
         assert_eq!(error.to_string(), text);
+    }
+}
+
+/// RASL pictures refer to pictures before their random access point: they are skipped when the
+/// sequence starts there, and only then (§8.1.3).
+#[test]
+fn leading_pictures_are_skipped_at_the_start_only() {
+    let [sets, cra] = first_slice_as(21);
+    let trailing = &first_slice_as(1)[1];
+    for rasl in [8, 9] {
+        // The second picture only needs an intra one with the POC of the first.
+        let mut leading = access_units(STREAM)[1].to_vec();
+        let header = leading.windows(3).position(|w| w == [0, 0, 1]).unwrap() + 3;
+        leading[header] = rasl << 1;
+        let idr = access_units(STREAM)[0];
+        for (pictures, decoded) in [
+            (vec![&cra[..], &leading], vec![true, false]),
+            (vec![idr, &leading], vec![true, false]),
+            (vec![idr, &cra, &leading], vec![true, true, true]),
+            (vec![idr, &cra, trailing, &leading], vec![true; 4]),
+        ] {
+            let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+            let mut layers = SequenceDecoder::new(DecodeOptions::new());
+            decoder.add_parameter_sets(&sets).unwrap();
+            layers.add_parameter_sets(&sets).unwrap();
+            for (picture, decoded) in pictures.into_iter().zip(decoded) {
+                let frame = decoder.decode_or_skip(picture).unwrap();
+                assert_eq!(frame.is_some(), decoded, "type {rasl}");
+                let views = layers.decode_layers(picture).unwrap();
+                assert_eq!(views.first().map(|view| &view.frame), frame.as_ref());
+            }
+        }
     }
 }
