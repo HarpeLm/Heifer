@@ -3325,6 +3325,64 @@ mod tests {
         }
     }
 
+    /// §8.6.4.1 with the largest factors and levels on both sides of what fits in 32 bits, on blocks
+    /// whose residual shows the scaled value: 4×4 without transform, and DC only.
+    #[test]
+    fn scaling_with_a_matrix_does_not_overflow() {
+        let (mut sps, pps) = small_sets();
+        sps.scaling_list = Some(ScalingList {
+            lists: std::array::from_fn(|_| std::array::from_fn(|_| vec![255; 64])),
+            dc: [[255; 6]; 2],
+        });
+        let (mut out, mut d, mut g_buf) = ([0; 1024], [0; 1024], [0; 1024]);
+        let mut coeffs = [0; 1024];
+        for bit_depth in 8..=16u8 {
+            sps.bit_depth_luma = bit_depth;
+            let recon = Reconstructor::new(&sps, &pps);
+            let depth = i32::from(bit_depth);
+            for (log2_size, transform_skip) in [(2, true), (2, false), (3, false), (5, false)] {
+                for qp_y in -6 * (depth - 8)..=51 {
+                    let qp = qp_y + 6 * (depth - 8);
+                    let scale = [40i64, 45, 51, 57, 64, 72][qp as usize % 6] << (qp / 6);
+                    let bd_shift = depth + i32::from(log2_size) - 5;
+                    for level in (0..16).flat_map(|k| [(1 << k) - 1, -(1 << k) + 1, -(1 << k)]) {
+                        coeffs[0] = level;
+                        let tb = TransformBlock {
+                            c_idx: 0,
+                            x: 0,
+                            y: 0,
+                            log2_size,
+                            intra_mode: 1,
+                            coeffs: Some(&coeffs),
+                            coeff_bounds: (1, 1),
+                            transform_skip,
+                            transquant_bypass: false,
+                            explicit_rdpcm: None,
+                            inter: true,
+                            qp_y,
+                            cu_qp_offset: 0,
+                            res_scale_val: 0,
+                        };
+                        recon.residual(&tb, &coeffs, &mut out, &mut d, &mut g_buf);
+                        let scaled = i64::from(level) * 255 * scale + (1 << (bd_shift - 1));
+                        let scaled = (scaled >> bd_shift).clamp(-32768, 32767);
+                        let before_shift = if transform_skip {
+                            scaled << 7
+                        } else {
+                            64 * ((64 * scaled + 64) >> 7)
+                        };
+                        let want = (before_shift + (1 << (19 - depth))) >> (20 - depth);
+                        assert_eq!(
+                            i64::from(out[0]),
+                            want,
+                            "{bit_depth} bits, size {log2_size}, QP {qp_y}, level {level}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The partial butterfly gives exactly the matrix product, for every size and number of
     /// non-zero inputs, including the 16-bit extremes.
     #[test]
