@@ -105,6 +105,8 @@ fn a_raised_flag_stops_the_decoding() {
     let view = decode_picture_view_into(picture, options, &mut workspace);
     assert_eq!(view.map(|_| ()), Err(Error::Cancelled));
     assert_eq!(sequence.decode(picture), Err(Error::Cancelled));
+    let sets = sequence.add_parameter_sets(picture);
+    assert_eq!(sets, Err(Error::Cancelled));
 
     // Raised once the units are read, with the parameter sets known before.
     let units: Vec<_> = split_annex_b(picture).map(<[u8]>::to_vec).collect();
