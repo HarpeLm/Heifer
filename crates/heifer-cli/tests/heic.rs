@@ -248,3 +248,121 @@ fn bit_depths_are_for_heic_and_avif() {
         );
     }
 }
+
+/// A lossless 10-bit sequence of two frames, whose samples do not fit in 8 bits.
+fn deep_sequence(dir: &Path) -> Vec<Image> {
+    let frames = [0u32, 300].map(|shift| {
+        let samples = (0..32 * 32).flat_map(|i| {
+            let (x, y) = (i % 32, i / 32);
+            [x * 33 + shift, y * 29 + 3, x * y + shift, 1023].map(|v| (v % 1024) as u16)
+        });
+        Image::new(32, 32, 10, false, samples.collect())
+    });
+    let options = EncodeOptions::default().with_format(heifer::EncodeFormat::Lossless);
+    let bytes = heifer::encode_sequence(&frames, &[0.5, 0.25], &options).unwrap();
+    std::fs::write(dir.join("deep.heics"), bytes).unwrap();
+    frames.into()
+}
+
+#[test]
+fn lossless_sequences_keep_every_bit() {
+    let dir = folder("heic-deep-sequence");
+    let expected = deep_sequence(&dir);
+    for args in [
+        "out.heics --lossless",
+        "ten.heics --lossless --bit-depth 10",
+        "out.avis --lossless",
+    ] {
+        run(&dir, &format!("deep.heics {args}"));
+        let bytes = std::fs::read(dir.join(args.split(' ').next().unwrap())).unwrap();
+        let frames: Result<Vec<_>, _> = heifer::decode_sequence(&bytes).unwrap().collect();
+        assert!(frames.unwrap() == expected, "{args}");
+        let sequence = heifer::read_sequence(&bytes).unwrap().unwrap();
+        let durations = sequence.frames.iter().map(|f| f.duration);
+        assert!(durations.eq([0.5, 0.25]), "{args}");
+    }
+    // The depth is also kept without --lossless, but WebP has 8 bits.
+    run(&dir, "deep.heics lossy.heics");
+    let lossy = std::fs::read(dir.join("lossy.heics")).unwrap();
+    assert_eq!(
+        heifer::decode_sequence_frame(&lossy, 0).unwrap().bit_depth,
+        10
+    );
+    let output = heifer(&dir, "deep.heics out.webp --frames --lossless");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && errors.contains("8 bits"));
+    run(&dir, "deep.heics out.webp --frames");
+    let webp = std::fs::read(dir.join("out.webp")).unwrap();
+    let frame = heifer::decode_sequence_frame(&webp, 1).unwrap();
+    assert!(frame.to_rgba8() == expected[1].to_rgba8());
+}
+
+#[test]
+fn regions_apply_to_every_frame() {
+    let dir = folder("heic-frames-region");
+    deep_sequence(&dir);
+    run(&dir, "deep.heics all.png --frames --region 4,6,8,10");
+    for frame in 0..2 {
+        let one = format!("one{frame}.png");
+        run(
+            &dir,
+            &format!("deep.heics {one} --frame {frame} --region 4,6,8,10"),
+        );
+        let all = image::open(dir.join(format!("all-00{}.png", frame + 1))).unwrap();
+        assert_eq!((all.width(), all.height()), (8, 10));
+        assert!(all == image::open(dir.join(one)).unwrap());
+    }
+    // What would be ignored is refused, before anything is written.
+    for args in [
+        "no.png --frames --region 32,0,8,8",
+        "no.png --frames --color-space display-p3",
+        "no.png --frames --frame 1",
+        "no.png --frame 0 --color-space display-p3",
+        "no.png --frame 0 --tone-map soft",
+        "no.gif --frames --region 0,0,8,8",
+        "no.webp --frames --region 0,0,8,8",
+        "no.heics --region 0,0,8,8",
+        "no.avis --color-space srgb",
+    ] {
+        let output = heifer(&dir, &format!("deep.heics {args}"));
+        assert!(!output.status.success(), "{args}");
+    }
+    let mut names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+    assert!(names.all(|path| {
+        !path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("no")
+    }));
+}
+
+#[test]
+fn neighbours_are_never_used_as_temporary_files() {
+    let dir = folder("heic-partial-neighbour");
+    deep_sequence(&dir);
+    std::fs::write(
+        dir.join("photo.heic"),
+        heic(&[&[0; 4], &exif()[..]].concat()),
+    )
+    .unwrap();
+    std::fs::write(dir.join("broken.heics"), b"\0\0\0\x18ftypheic").unwrap();
+    std::fs::write(dir.join("photo.partial"), "mine").unwrap();
+    for (args, works) in [
+        ("photo.heic photo.jpg", true),
+        ("remux photo.heic photo.heif --strip-exif", true),
+        ("deep.heics photo.gif --frames", true),
+        ("deep.heics photo.apng --frames", true),
+        ("deep.heics photo.heics", true),
+        ("photo.heic photo.xyz", false),
+        ("photo.heic photo.avif -s 1", false),
+        ("broken.heics photo.webp --frames", false),
+    ] {
+        assert_eq!(heifer(&dir, args).status.success(), works, "{args}");
+        assert_eq!(std::fs::read(dir.join("photo.partial")).unwrap(), b"mine");
+    }
+    let names = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+    let partial = names.filter(|p| p.extension().is_some_and(|e| e == "partial"));
+    assert_eq!(partial.count(), 1);
+}
