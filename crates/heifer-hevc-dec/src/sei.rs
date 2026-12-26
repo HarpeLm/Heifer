@@ -404,6 +404,41 @@ mod tests {
         );
     }
 
+    /// The hashes of 8-bit planes are those of the same samples stored in 16 bits.
+    #[test]
+    fn hashes_of_both_kinds_of_frames_agree() {
+        let sizes = ([300, 150, 150], [259, 130, 130]);
+        let samples = |n: u32, c: u32| (0..n).map(move |i| (i * 31 + i / 7 * 5 + c) as u8);
+        let planes = [0, 1, 2].map(|c| samples(sizes.0[c] * sizes.1[c], c as u32).collect());
+        let deep = Frame {
+            planes: planes
+                .each_ref()
+                .map(|p: &Vec<u8>| p.iter().map(|&v| v.into()).collect()),
+            widths: sizes.0,
+            heights: sizes.1,
+            bit_depth: [8, 8],
+            chroma_format: 1,
+            ..Frame::default()
+        };
+        let frame = Frame8 {
+            planes,
+            widths: sizes.0,
+            heights: sizes.1,
+            bit_depth: [8, 8],
+            chroma_format: 1,
+            ..Frame8::default()
+        };
+        for kind in [
+            PictureHash::Md5(vec![[0; 16]; 3]),
+            PictureHash::Crc(vec![0; 3]),
+            PictureHash::Checksum(vec![0; 3]),
+        ] {
+            let hash = kind.compute_like_8(&frame);
+            assert_ne!(hash, kind);
+            assert_eq!(hash, kind.compute_like(&deep));
+        }
+    }
+
     #[test]
     fn parses_md5_hash_message() {
         let mut rbsp = vec![132, 1 + 3 * 16, 0];
