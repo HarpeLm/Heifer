@@ -352,6 +352,27 @@ mod tests {
         }
     }
 
+    /// The random streams of `tests/generated.rs`, which checks them against the reference software
+    /// when decoded in order.
+    #[test]
+    fn generated_streams_decode_the_same_by_rows() {
+        let mut rest: &[u8] = include_bytes!("../tests/data/generated.bin");
+        super::DECODED.set(0);
+        while let Some((length, tail)) = rest.split_first_chunk() {
+            let (stream, tail) = tail[8..].split_at(u32::from_be_bytes(*length) as usize);
+            rest = tail;
+            let [in_order, by_rows] = [1, 4].map(|threads| {
+                let options = DecodeOptions::new().with_max_threads(threads);
+                let mut decoder = SequenceDecoder::new(options);
+                let units = access_units(stream).into_iter();
+                units.map(|u| decoder.decode(u)).collect::<Vec<_>>()
+            });
+            assert!(in_order.iter().all(Result::is_ok));
+            assert!(in_order == by_rows);
+        }
+        assert_eq!(super::DECODED.get(), 11);
+    }
+
     /// Damaged rows end as they do when decoded in order.
     #[test]
     fn damaged_inter_pictures_end_the_same_way() {
