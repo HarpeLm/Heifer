@@ -239,6 +239,37 @@ impl FilterContext<'_> {
     }
 }
 
+/// The thresholds of deblocking in a slice, by the mean `QpY` of the two sides of an edge, plus 64.
+struct Thresholds {
+    beta: [i16; 128],
+    /// For the boundary strengths 1 and 2.
+    tc: [[i16; 128]; 2],
+    /// For Cb and Cr, whose boundary strength is always 2.
+    chroma_tc: [[i16; 128]; 2],
+}
+
+impl Thresholds {
+    fn new(slice: &SliceFilterParams, sps: &Sps, pps: &Pps) -> Self {
+        let by_qp = |f: &dyn Fn(i32) -> i32, bit_depth: u8| {
+            std::array::from_fn(|i| (f(i as i32 - 64) << (bit_depth - 8)) as i16)
+        };
+        let beta_offset = i32::from(slice.beta_offset_div2) << 1;
+        let tc_offset = i32::from(slice.tc_offset_div2) << 1;
+        let tc = |q: i32| tc_prime((q + tc_offset).clamp(0, 53));
+        Self {
+            beta: by_qp(
+                &|q| beta_prime((q + beta_offset).clamp(0, 51)),
+                sps.bit_depth_luma,
+            ),
+            tc: [0, 2].map(|more| by_qp(&|q| tc(q + more), sps.bit_depth_luma)),
+            chroma_tc: [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset].map(|offset| {
+                let qp = |q| chroma_qp(q + i32::from(offset), sps.chroma_array_type());
+                by_qp(&|q| tc(qp(q) + 2), sps.bit_depth_chroma)
+            }),
+        }
+    }
+}
+
 /// Applies the deblocking filter to a picture in place (§8.7.2).
 ///
 /// Bands of rows are independent once cut half way between two horizontal edges of the 8×8
@@ -253,6 +284,8 @@ pub(crate) fn deblock<T: PlaneSample>(
         return;
     }
     let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
+    let thresholds = |slice| Thresholds::new(slice, ctx.sps, ctx.pps);
+    let thresholds: &Vec<_> = &ctx.info.slices.iter().map(thresholds).collect();
     let mut jobs = Vec::new();
     for (c, plane) in planes.iter_mut().enumerate() {
         let stride = widths[c] as usize;
@@ -268,11 +301,11 @@ pub(crate) fn deblock<T: PlaneSample>(
     }
     run_jobs(ctx, jobs, &mut (), |(), (c, first, rows)| {
         if c == 0 {
-            deblock_luma::<true, T>(rows, first, widths[0], ctx, has_no_filter);
-            deblock_luma::<false, T>(rows, first, widths[0], ctx, has_no_filter);
+            deblock_luma::<true, T>(rows, first, widths[0], ctx, thresholds, has_no_filter);
+            deblock_luma::<false, T>(rows, first, widths[0], ctx, thresholds, has_no_filter);
         } else {
-            deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, has_no_filter);
-            deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, has_no_filter);
+            deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
+            deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
         }
     });
 }
@@ -322,6 +355,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     first: u32,
     w: u32,
     ctx: FilterContext<'_>,
+    thresholds: &[Thresholds],
     has_no_filter: bool,
 ) {
     let FilterContext {
@@ -360,17 +394,14 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
         if bs == 0 {
             return None;
         }
-        let qpl = (i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1;
         let slice = if single_slice {
-            &info.slices[0]
+            0
         } else {
-            &info.slices[usize::from(info.slice[iq])]
+            usize::from(info.slice[iq])
         };
-        let beta = beta_prime((qpl + (i32::from(slice.beta_offset_div2) << 1)).clamp(0, 51))
-            << (bit_depth - 8);
-        let tc =
-            tc_prime((qpl + 2 * (bs - 1) + (i32::from(slice.tc_offset_div2) << 1)).clamp(0, 53))
-                << (bit_depth - 8);
+        let (table, qp) = (&thresholds[slice], mean_qp(info, ip, iq));
+        let beta = i32::from(table.beta[qp]);
+        let tc = i32::from(table.tc[usize::from(bs == 2)][qp]);
         let (no_p, no_q) = if has_no_filter {
             (info.no_filter[ip], info.no_filter[iq])
         } else {
@@ -601,6 +632,12 @@ fn transpose8x8<L: Copy>(m: [[L; 8]; 8]) -> [[L; 8]; 8] {
     round(round(round(m)))
 }
 
+/// The mean `QpY` of two units, rounded up, as [`Thresholds`] count it.
+#[inline(always)]
+fn mean_qp(info: &FilterInfo, ip: usize, iq: usize) -> usize {
+    (((i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1) + 64) as usize & 127
+}
+
 /// Applies the chroma deblocking filter across vertical (`VERTICAL`) or horizontal edges of the
 /// rows of component `c` from `first` on.
 fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
@@ -609,6 +646,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     first: u32,
     cw: u32,
     ctx: FilterContext<'_>,
+    thresholds: &[Thresholds],
     has_no_filter: bool,
 ) {
     let FilterContext {
@@ -625,7 +663,6 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     let max = (1 << bit_depth) - 1;
     let edge_bit = if VERTICAL { 1 } else { 2 };
     let any_edge = edge_bit | (edge_bit << 2);
-    let chroma_type = sps.chroma_array_type();
     let all_edges_filtered = ctx.single_area();
     let unit_y = (4 / sh).max(1) as usize;
     let unit_x = (4 / sw).max(1) as usize;
@@ -636,11 +673,6 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
         (first.next_multiple_of(8).max(8), 8, 0, unit_x)
     };
     {
-        let pic_offset = i32::from(if c == 1 {
-            pps.pps_cb_qp_offset
-        } else {
-            pps.pps_cr_qp_offset
-        });
         // Chroma edges lie on an 8×8 grid of chroma samples, traversed row-major in 4×4-luma groups.
         for yc in (yc_start..end).step_by(yc_step) {
             let y_count = if VERTICAL {
@@ -668,12 +700,8 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
                 if !info.intra[ip] && !info.intra[iq] {
                     continue;
                 }
-                let qpi =
-                    ((i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1) + pic_offset;
-                let qpc = chroma_qp(qpi, chroma_type);
-                let slice = &info.slices[usize::from(info.slice[iq])];
-                let tc = tc_prime((qpc + 2 + (i32::from(slice.tc_offset_div2) << 1)).clamp(0, 53))
-                    << (bit_depth - 8);
+                let slice = usize::from(info.slice[iq]);
+                let tc = i32::from(thresholds[slice].chroma_tc[c - 1][mean_qp(info, ip, iq)]);
                 if tc == 0 {
                     continue;
                 }
