@@ -19,18 +19,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// 24 pictures of 8 bits without a conformance window: see `display_order.rs`.
 const STREAM: &[u8] = include_bytes!("../tests/data/bframes.hevc");
 
-/// The first picture by each of the three ways to decode it.
-fn decode_all(stream: &[u8], options: DecodeOptions) -> [Result<HashCheck, Error>; 3] {
+/// The first picture by each of the four ways to decode it.
+fn decode_all(stream: &[u8], options: DecodeOptions) -> [Result<HashCheck, Error>; 4] {
     let mut workspace = DecodeWorkspace::default();
     let mut sequence = SequenceDecoder::new(options);
+    let mut layers = SequenceDecoder::new(options);
     [
         decode_picture_checked(stream, options).map(|(_, check)| check),
         decode_picture_view_into(stream, options, &mut workspace).map(|(_, check)| check),
         sequence.decode(stream).map(|_| sequence.last_hash_check()),
+        layers
+            .decode_layers(stream)
+            .map(|_| layers.last_hash_check()),
     ]
 }
 
-fn all(result: Result<HashCheck, Error>) -> [Result<HashCheck, Error>; 3] {
+fn all(result: Result<HashCheck, Error>) -> [Result<HashCheck, Error>; 4] {
     std::array::from_fn(|_| result.clone())
 }
 
@@ -202,13 +206,24 @@ fn a_sequence_may_start_with_any_intra_picture() {
     let data = slice.rbsp[header.header_size..].iter().copied();
     let trailing = unit(1, new.finish().into_iter().chain(data));
 
-    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
-    for set in sets {
+    let sets: Vec<u8> = sets
+        .iter()
+        .flat_map(|set| [&[0, 0, 1], *set].concat())
+        .collect();
+    let new_decoder = || {
+        let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+        decoder.add_parameter_sets(&sets).unwrap();
         decoder
-            .add_parameter_sets(&[&[0, 0, 1], set].concat())
-            .unwrap();
-    }
-    assert_eq!(decoder.decode(&trailing).unwrap().planes, expected.planes);
+    };
+    let frame = new_decoder().decode(&trailing).unwrap();
+    assert_eq!(frame.planes, expected.planes);
+    let views = new_decoder().decode_layers(&trailing).unwrap();
+    assert_eq!(views[0].frame.planes, expected.planes);
+
+    // An inter picture cannot start a sequence.
+    let inter = access_units(STREAM)[1];
+    assert!(new_decoder().decode(inter).is_err());
+    assert!(new_decoder().decode_layers(inter).is_err());
 }
 
 /// The display index of the pictures that come out after each one of `STREAM`, whose NAL units go
@@ -221,11 +236,16 @@ fn shown_after_each(change: impl Fn(usize, &[u8]) -> Vec<u8>) -> Vec<Vec<usize>>
     let mut lights: Vec<_> = decoded.map(|frame| light(&frame)).collect();
     lights.sort_unstable();
     decoder.reset();
+    let mut layers = SequenceDecoder::new(DecodeOptions::new());
     let mut shown = Vec::new();
     for (i, picture) in units.into_iter().enumerate() {
         let nals = split_annex_b(picture).flat_map(|nal| change(i, nal));
         let nals: Vec<_> = nals.collect();
         let frames = decoder.decode_in_display_order(&nals).unwrap();
+        // The function for several layers gives the same pictures of a stream with only one.
+        let views = layers.decode_layers_in_display_order(&nals).unwrap();
+        let views: Vec<_> = views.iter().flatten().map(|view| &view.frame).collect();
+        assert_eq!(views, frames.iter().collect::<Vec<_>>());
         let index = |frame| lights.binary_search(&light(frame)).unwrap();
         shown.push(frames.iter().map(index).collect());
     }
