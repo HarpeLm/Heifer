@@ -327,7 +327,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::nal::access_units;
+    use super::substreams;
+    use crate::decoder::parse_base_parameter_sets;
+    use crate::nal::{NalUnit, access_units, split_annex_b};
+    use crate::slice::SliceHeader;
     use crate::{DecodeOptions, SequenceDecoder};
 
     /// Seven 1024x512 frames of a test pattern by x265, with P and B pictures, weighted
@@ -363,5 +366,54 @@ mod tests {
             damaged[at] ^= 0x55;
             assert_eq!(decode(&damaged, 1), decode(&damaged, 4), "byte {at}");
         }
+    }
+
+    /// Zero words after the last row (§7.3.2.14) are not part of it.
+    #[test]
+    fn zero_words_after_the_slice_are_skipped() {
+        let mut data = Vec::new();
+        for nal in split_annex_b(include_bytes!("../tests/data/wavefront.hevc")) {
+            data.extend([0, 0, 1]);
+            data.extend(nal);
+            if NalUnit::parse(nal).unwrap().header.unit_type.is_slice() {
+                data.extend([0, 0, 3, 0, 0, 3]);
+            }
+        }
+        super::DECODED.set(0);
+        let options = DecodeOptions::new()
+            .with_verify_hash(true)
+            .with_max_threads(4);
+        let mut decoder = SequenceDecoder::new(options);
+        for unit in access_units(&data) {
+            decoder.decode(unit).unwrap();
+        }
+        assert_eq!(super::DECODED.get(), 7);
+    }
+
+    #[test]
+    fn rows_start_after_the_escaped_header() {
+        let data = include_bytes!("../tests/data/wavefront.hevc");
+        let units: Vec<Vec<u8>> = split_annex_b(data).map(<[u8]>::to_vec).collect();
+        let sets = parse_base_parameter_sets(&units).unwrap();
+        let slice = (units.iter().map(|nal| NalUnit::parse(nal).unwrap()))
+            .find(|nal| nal.header.unit_type.is_slice())
+            .unwrap();
+        let mut header = SliceHeader::parse(&slice.rbsp, &slice.header, &sets, None).unwrap();
+        let (pps, sps) = sets
+            .get(usize::from(header.slice_pic_parameter_set_id))
+            .unwrap();
+
+        // Six bytes of header once the two emulation prevention bytes are gone, then rows of one byte.
+        let rows = sps.pic_size_in_ctbs().1 as u8;
+        let mut payload = vec![0, 0, 3, 1, 0, 0, 3, 1];
+        payload.extend(1..=rows);
+        header.header_size = 6;
+        header.entry_point_offsets = vec![1; usize::from(rows) - 1];
+        let expected: Vec<Vec<u8>> = (1..=rows).map(|row| vec![row]).collect();
+        assert_eq!(substreams(&header, sps, pps, &payload).unwrap(), expected);
+
+        // As many entry points, but the slice starts inside the first row.
+        header.slice_segment_address = 1;
+        assert_eq!(substreams(&header, sps, pps, &payload), None);
     }
 }
