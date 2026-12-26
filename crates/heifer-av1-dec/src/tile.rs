@@ -43,6 +43,7 @@ pub struct CodedFrame<'a> {
 pub struct FrameParser {
     sequence: Option<SequenceHeader>,
     refs: RefHeaders,
+    ref_order_hints: [u32; 8],
     operating_point: usize,
 }
 
@@ -71,8 +72,10 @@ impl FrameParser {
     }
 
     /// Parses the frames of one temporal chunk (`data`), updating sequence and reference headers.
+    /// A chunk whose frames are all outside the selected operating point yields an empty vector.
     pub fn parse<'a>(&mut self, data: &'a [u8]) -> Result<Vec<CodedFrame<'a>>, Error> {
         let mut done = Vec::new();
+        let mut dropped_frame = false;
         let mut current: Option<CodedFrame<'a>> = None;
         for obu in obus(data) {
             let obu = obu?;
@@ -101,6 +104,7 @@ impl FrameParser {
                 && idc != 0
                 && (idc >> obu.temporal_id & 1 == 0 || idc >> (obu.spatial_id + 8) & 1 == 0)
             {
+                dropped_frame |= matches!(obu.obu_type, ObuType::FrameHeader | ObuType::Frame);
                 continue;
             }
             let tile_data = match (&current, obu.obu_type) {
@@ -116,7 +120,12 @@ impl FrameParser {
                 }
                 (Some(_), _) => obu.payload,
                 (None, obu_type) => {
-                    let (header, size) = FrameHeader::parse_with_refs(&obu, seq, &self.refs)?;
+                    let (header, size) = FrameHeader::parse_with_hints(
+                        &obu,
+                        seq,
+                        &self.refs,
+                        &self.ref_order_hints,
+                    )?;
                     let frame = CodedFrame {
                         sequence: seq.clone(),
                         header,
@@ -125,7 +134,7 @@ impl FrameParser {
                         tiles: Vec::new(),
                     };
                     if frame.header.show_existing_frame.is_some() {
-                        update_refs(&mut self.refs, &frame.header);
+                        self.update_refs(&frame.header);
                         done.push(frame);
                         continue;
                     }
@@ -138,17 +147,32 @@ impl FrameParser {
             };
             let frame = current.as_mut().expect("a frame is in progress");
             if read_tile_group(tile_data, &frame.header, &mut frame.tiles)? {
-                update_refs(&mut self.refs, &frame.header);
+                self.update_refs(&frame.header);
                 done.extend(current.take());
             }
         }
         if current.is_some() {
             return Err(Error::UnexpectedEof);
         }
-        if done.is_empty() {
+        if done.is_empty() && !dropped_frame {
             return Err(Error::Invalid("no frame"));
         }
         Ok(done)
+    }
+
+    /// The header part of the reference frame update process (§7.20).
+    fn update_refs(&mut self, header: &FrameHeader) {
+        for (i, slot) in self.refs.iter_mut().enumerate() {
+            if header.refresh_frame_flags >> i & 1 == 1 {
+                self.ref_order_hints[i] = header.order_hint;
+                let mut saved = header.clone();
+                saved.show_existing_frame = None;
+                saved.invalidated_slots = 0;
+                *slot = Some(saved);
+            } else if header.invalidated_slots >> i & 1 == 1 {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -157,21 +181,11 @@ impl FrameParser {
 /// `config_obus` are the OBUs of the `av1C` box. A sequence header in `data` wins over the one
 /// in `av1C`, as in dav1d.
 pub fn frames<'a>(data: &'a [u8], config_obus: &[u8]) -> Result<Vec<CodedFrame<'a>>, Error> {
-    FrameParser::from_config(config_obus)?.parse(data)
-}
-
-/// The header part of the reference frame update process (§7.20).
-fn update_refs(refs: &mut RefHeaders, header: &FrameHeader) {
-    for (i, slot) in refs.iter_mut().enumerate() {
-        if header.refresh_frame_flags >> i & 1 == 1 {
-            let mut saved = header.clone();
-            saved.show_existing_frame = None;
-            saved.invalidated_slots = 0;
-            *slot = Some(saved);
-        } else if header.invalidated_slots >> i & 1 == 1 {
-            *slot = None;
-        }
+    let frames = FrameParser::from_config(config_obus)?.parse(data)?;
+    if frames.is_empty() {
+        return Err(Error::Invalid("no frame"));
     }
+    Ok(frames)
 }
 
 /// `tile_group_obu()`: appends the group's tiles to `tiles`; returns whether it ends the frame.
@@ -290,6 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_keeps_the_order_hint_until_refresh() {
+        let (mut data, _) = stream_start();
+        data.extend(obu(4, &[0, 0, 0, 1, 2]));
+        let mut parser = FrameParser::default();
+        let mut header = parser.parse(&data).unwrap().remove(0).header;
+        header.order_hint = 17;
+        header.refresh_frame_flags = 1;
+        parser.update_refs(&header);
+        header.invalidated_slots = 1;
+        header.refresh_frame_flags = 0;
+        parser.update_refs(&header);
+        assert!(parser.refs[0].is_none());
+        assert_eq!(parser.ref_order_hints[0], 17);
+        header.order_hint = 21;
+        header.refresh_frame_flags = 1;
+        parser.update_refs(&header);
+        assert_eq!(parser.ref_order_hints[0], 21);
+    }
+
+    #[test]
     fn tile_groups_in_separate_obus() {
         let (start, _) = stream_start();
         // tile_start_and_end_present_flag = 1, tg_start and tg_end on one bit each.
@@ -344,6 +378,7 @@ mod tests {
         ];
         fields.extend([(0, 3), (0, 4), (0, 2), (0, 2)]); // no tool, 8-bit 4:2:0
         let mut data = obu(1, &pack(&fields));
+        let sequence_end = data.len();
         for spatial_id in 0..2u8 {
             // show_existing_frame, frame_type and show_frame of a key frame, then the fields that
             // the frame needs before its tiles: one tile, lossless.
@@ -372,5 +407,17 @@ mod tests {
         assert_eq!(layers(0), [0, 1]);
         assert_eq!(layers(1), [0]);
         assert_eq!(layers(2), [0, 1], "no such operating point");
+
+        let config = &data[..sequence_end];
+        let mut parser = FrameParser::from_config(config)
+            .unwrap()
+            .with_operating_point(1);
+        let second = sequence_end + (data.len() - sequence_end) / 2;
+        assert!(parser.parse(&data[second..]).unwrap().is_empty());
+        assert_eq!(parser.parse(&data[sequence_end..second]).unwrap().len(), 1);
+        assert!(parser.parse(&[]).is_err());
+        let mut excluded = data[second..].to_vec();
+        excluded[1] = 2 << 3; // spatial layer 2 is outside both points
+        assert_eq!(frames(&excluded, config), Err(Error::Invalid("no frame")));
     }
 }
