@@ -358,4 +358,39 @@ mod tests {
             vec![&[0x40, 0x01, 0xAA][..], &[0x42, 0x01], &[0x44, 0x01, 0xBB]]
         );
     }
+
+    #[test]
+    fn nal_types_and_layers() {
+        let header = |t: u8, layer: u8| NalHeader::parse(&[t << 1 | layer >> 5, layer << 3 | 2]);
+        for (t, expected) in [
+            (9, NalUnitType::OtherSlice(9)),
+            (10, NalUnitType::Other(10)),
+            (21, NalUnitType::IrapSlice(21)),
+            (35, NalUnitType::AccessUnitDelimiter),
+            (39, NalUnitType::PrefixSei),
+            (40, NalUnitType::SuffixSei),
+            (41, NalUnitType::Other(41)),
+        ] {
+            let h = header(t, 0b10_1011).unwrap();
+            assert_eq!(h.unit_type, expected);
+            assert_eq!((h.layer_id, h.temporal_id), (0b10_1011, 1));
+        }
+        assert!(is_read(&[40 << 1]) && !is_read(&[41 << 1]) && is_read(&[]));
+    }
+
+    #[test]
+    fn access_units_of_a_layer_over_31_are_not_split() {
+        // Layer 0, then layer 32, whose top bit is in the first byte of the header.
+        let slice = |layer: u8| [0, 0, 1, 1 << 1 | layer >> 5, layer << 3 | 1, 0x80];
+        let s = [slice(0), slice(32), slice(0), slice(32)].concat();
+        assert_eq!(access_units(&s), [&s[..12], &s[12..]]);
+        // Bytes after the last start code but no slice at all.
+        assert!(access_units(&[0, 0, 1, 32 << 1, 1, 0]).is_empty());
+    }
+
+    #[test]
+    fn a_nal_unit_may_be_empty() {
+        let nals: Vec<_> = split_annex_b(&[0, 0, 1, 0, 0, 1, 0x40, 0, 0]).collect();
+        assert_eq!(nals, [&[][..], &[0x40]]);
+    }
 }
