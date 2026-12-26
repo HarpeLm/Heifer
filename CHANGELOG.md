@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.11.0 - 2026-12-26
 
 **Added**
 
@@ -39,6 +39,7 @@
 - **Same HEIC files on every system (`heifer-hevc-enc`)**: `Fast` and `Medium` could write slightly different files, all of them valid, from one system to another, when two choices cost almost the same.
 - **Alpha of rotated, mirrored or cropped grids (`heifer`)**: when the alpha plane has its own transforms, as in files of Apple, it was turned twice, with wrong pixels or an error.
 - **Alpha planes of other layouts (`heifer`)**: grids lost the alpha of their tiles, which is how `heif-enc` writes it. A plane of another size than its image was cropped or refused, and is now scaled. A plane that is a grid or an `iden` image was refused when the image is a single picture.
+- **Photos too light in sRGB (`heifer`)**: `decode_srgb*`, `--color-space` and the previews in sRGB took photos of older Samsung phones, and others, for SDR video, and made them visibly lighter. The transfer characteristics 1, 6, 14 and 15 are now read as sRGB with the primaries of sRGB and Display P3, and ignored when only the HEVC stream has them, as macOS does. `decode` does not change.
 - **Colours of HEIC images (`heifer`)**: an `nclx` property with an unspecified matrix now leaves that of the HEVC stream, and the tiles of a grid or the source of an `iden` image take the `nclx` of that image when they have none. Matrix 0 with subsampled chroma, and colour primaries 0, are read as unspecified instead of giving green and purple pictures.
 - **Tiles of grids (`heifer`)**: tiles with a rotation or a crop that changes their size were refused. Tiles of several sizes, some of which showed only in part, are now an error.
 - **Damaged gain maps (`heifer`, CLI)**: `decode_hdr` and `--tone-map` gave an error for a photo whose gain map cannot be decoded, as some of the iPhone 15. They now give the image without it, with `gain_map_failed` set and a message.
