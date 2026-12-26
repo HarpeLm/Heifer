@@ -111,6 +111,7 @@ The code of commit 82a619f2 (23 December 2026) against `heic-rs` 0.2.0 and x265 
 
 - These are averages. On one thread `Medium` took 1.3 and 1.5 times as long as x265 `medium` on two busy pictures of the 18, and `Slow` 1.1 times as long as x265 `slow` on one.
 - `Medium` has moved to the engine of `Fast` since: for the same size on average, it is 1.2 to 1.6 times faster on one thread than in this table, and 1.8 to 2.2 times on ten, on seven pictures at quality 50 and 80.
+- After 1.11.0 (not released yet), `Medium` takes about 35% less time than in 1.11.0, for files 1.3% larger at equal SSIM: 8.1% smaller than those of x265 `medium` (2.6% on photos). `Fast` takes 18 to 20% less time, for the same size. On 1, 4 and 10 threads, in 4:2:0; the same 66 pictures for sizes, 12 of them for speeds.
 - The bits are shared differently between luma and colours than in 1.9.0: at equal PSNR of U and V, `Medium` and `Slow` files are about 15% larger than before, and still smaller than those of x265 on average.
 - Lossless files use tools of the Range Extensions that libheif, ffmpeg and macOS read, but `heic-rs`, `heic`, `heic-decoder` and `zune-heic` do not.
 
