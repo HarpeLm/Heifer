@@ -267,16 +267,17 @@ pub fn decode_units_view_into<'n, 'w>(
 /// as [`decode_units_view_into`], so a container can cache them across grid tiles.
 #[doc(hidden)]
 pub fn parse_base_parameter_sets(units: &[Vec<u8>]) -> Result<ParameterSets, Error> {
+    parse_base_parameter_sets_with_cancel(units, None)
+}
+
+/// Like [`parse_base_parameter_sets`], honouring an optional cancellation flag.
+#[doc(hidden)]
+pub fn parse_base_parameter_sets_with_cancel(
+    units: &[Vec<u8>],
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<ParameterSets, Error> {
     let mut sets = ParameterSets::default();
-    for nal in units {
-        if !is_read(nal) {
-            continue;
-        }
-        let nal = NalUnit::parse(nal)?;
-        if nal.header.layer_id == 0 {
-            sets.add(&nal)?;
-        }
-    }
+    sets.add_raw_units(units.iter().map(Vec::as_slice), true, cancel)?;
     Ok(sets)
 }
 
@@ -325,23 +326,25 @@ fn decode_units_with_workspace<'n>(
     ws: &mut DecodeWorkspace,
     allow_u8: bool,
 ) -> Result<DecodeMeta, Error> {
-    let mut nals: Vec<(&[u8], NalUnit<'_>)> = units
-        .into_iter()
-        .filter(|nal| is_read(nal))
-        .map(|nal| {
-            let header = NalHeader::parse(nal)?;
-            // The rows of a wavefront are unescaped one by one: the start tells if it is one.
-            let end = if header.unit_type.is_slice() {
-                nal.len().min(SLICE_START)
-            } else {
-                nal.len()
-            };
-            let rbsp = unescape_rbsp(&nal[2..end]);
-            Ok((nal, NalUnit { header, rbsp }))
-        })
-        .collect::<Result<_, _>>()?;
-    // Other layers hold an alpha plane or more views: a decoder of one layer drops them (§F.8.1).
-    nals.retain(|(_, nal)| nal.header.layer_id == 0);
+    let mut nals: Vec<(&[u8], NalUnit<'_>)> = Vec::new();
+    for (idx, nal) in units.into_iter().filter(|nal| is_read(nal)).enumerate() {
+        if idx & 255 == 0 {
+            ws.cancel.check()?;
+        }
+        let header = NalHeader::parse(nal)?;
+        // Other layers hold an alpha plane or more views: a decoder of one layer drops them (§F.8.1).
+        if header.layer_id != 0 {
+            continue;
+        }
+        // The rows of a wavefront are unescaped one by one: the start tells if it is one.
+        let end = if header.unit_type.is_slice() {
+            nal.len().min(SLICE_START)
+        } else {
+            nal.len()
+        };
+        let rbsp = unescape_rbsp(&nal[2..end]);
+        nals.push((nal, NalUnit { header, rbsp }));
+    }
     // Parameter sets are activated in stream order: those sent before the first slice are
     // used for the first picture (later ones may redefine the same IDs for following pictures).
     let has_leading_ps = nals
@@ -357,12 +360,12 @@ fn decode_units_with_workspace<'n>(
         (Some(base), false) => Cow::Borrowed(base),
         (base, _) => {
             let mut owned = base.cloned().unwrap_or_default();
-            for (_, nal) in nals
-                .iter()
-                .take_while(|(_, n)| !n.header.unit_type.is_slice())
-            {
-                owned.add(nal)?;
-            }
+            owned.add_nals_batch(
+                nals.iter()
+                    .take_while(|(_, n)| !n.header.unit_type.is_slice())
+                    .map(|(_, n)| n),
+                ws.cancel.flag(),
+            )?;
             Cow::Owned(owned)
         }
     };

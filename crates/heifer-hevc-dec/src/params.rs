@@ -1884,6 +1884,8 @@ pub struct ParameterSets {
     pub sps: [Option<Sps>; 16],
     /// PPS by `pps_pic_parameter_set_id`.
     pub pps: Vec<Option<Pps>>,
+    /// RBSP of each VPS, for skipping byte-identical repeats.
+    vps_rbsp: [Option<Vec<u8>>; 16],
     /// RBSP of each PPS with the ID of its SPS, kept to parse it again when that SPS arrives
     /// or changes: a PPS may be sent before its SPS, and is interpreted with the SPS active
     /// when it is used.
@@ -1893,11 +1895,225 @@ pub struct ParameterSets {
     sps_rbsp: [Option<(u8, u8, Vec<u8>)>; 16],
 }
 
+fn is_cancelled(cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn extract_vps_id(rbsp: &[u8]) -> Result<usize, Error> {
+    let mut r = BitReader::new(rbsp);
+    Ok(r.bits(4)? as usize)
+}
+
+fn extract_sps_id(rbsp: &[u8], layer_id: u8) -> Result<usize, Error> {
+    let mut r = BitReader::new(rbsp);
+    let _vps_id = r.bits(4)?;
+    let ext_or_max_sl = r.bits(3)?;
+    if layer_id != 0 && ext_or_max_sl == 7 {
+        return Ok(r.ue_max(15, "sps_seq_parameter_set_id")? as usize);
+    }
+    let _temporal_id_nesting = r.flag()?;
+    profile_tier_level(&mut r, true, ext_or_max_sl)?;
+    Ok(r.ue_max(15, "sps_seq_parameter_set_id")? as usize)
+}
+
+fn extract_pps_id(rbsp: &[u8]) -> Result<usize, Error> {
+    let mut r = BitReader::new(rbsp);
+    Ok(r.ue_max(63, "pps_pic_parameter_set_id")? as usize)
+}
+
 impl ParameterSets {
     /// Parses a parameter set NAL unit and stores it. Other NAL units are ignored.
     /// Returns whether the NAL unit was a parameter set.
     pub fn add(&mut self, nal: &crate::nal::NalUnit<'_>) -> Result<bool, Error> {
-        match self.add_checked(nal) {
+        let mut pending_sps = 0u16;
+        let mut pending_pps = 0u64;
+        let added = self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
+        self.resolve_pending(pending_sps, pending_pps, None)?;
+        Ok(added)
+    }
+
+    /// Parses a contiguous batch of raw NAL units (such as an `hvcC` array or Annex B header
+    /// prefix), keeping only the last VPS/SPS/PPS per ID so repeated or overwritten parameter
+    /// sets cannot trigger quadratic re-parsing, and honouring `cancel`.
+    #[doc(hidden)]
+    pub fn add_raw_units<'a>(
+        &mut self,
+        units: impl IntoIterator<Item = &'a [u8]>,
+        base_only: bool,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), Error> {
+        use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, unescape_rbsp};
+
+        let mut last_vps: [Option<&'a [u8]>; 16] = [None; 16];
+        let mut last_sps_base: [Option<&'a [u8]>; 16] = [None; 16];
+        let mut last_sps_ext: [Option<&'a [u8]>; 16] = [None; 16];
+        let mut last_pps_base: [Option<&'a [u8]>; 64] = [None; 64];
+        let mut last_pps_ext: [Option<&'a [u8]>; 64] = [None; 64];
+        let mut prev_sps: Option<&'a [u8]> = None;
+        let mut prev_pps: Option<&'a [u8]> = None;
+
+        for (idx, raw) in units.into_iter().enumerate() {
+            if idx & 255 == 0 && is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            if !is_read(raw) {
+                continue;
+            }
+            let header = NalHeader::parse(raw)?;
+            if base_only && header.layer_id != 0 {
+                continue;
+            }
+            match header.unit_type {
+                NalUnitType::Vps => {
+                    if let Some(&b) = raw.get(2) {
+                        last_vps[usize::from(b >> 4)] = Some(raw);
+                    }
+                }
+                NalUnitType::Sps => {
+                    if prev_sps == Some(raw) {
+                        continue;
+                    }
+                    prev_sps = Some(raw);
+                    let prefix = unescape_rbsp(&raw[2..raw.len().min(192)]);
+                    match extract_sps_id(&prefix, header.layer_id) {
+                        Ok(id) if header.layer_id == 0 => last_sps_base[id] = Some(raw),
+                        Ok(id) => last_sps_ext[id] = Some(raw),
+                        Err(_) if header.layer_id > 0 => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                NalUnitType::Pps => {
+                    if prev_pps == Some(raw) {
+                        continue;
+                    }
+                    prev_pps = Some(raw);
+                    let prefix = unescape_rbsp(&raw[2..raw.len().min(8)]);
+                    match extract_pps_id(&prefix) {
+                        Ok(id) if header.layer_id == 0 => last_pps_base[id] = Some(raw),
+                        Ok(id) => last_pps_ext[id] = Some(raw),
+                        Err(_) if header.layer_id > 0 => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut pending_sps = 0u16;
+        let mut pending_pps = 0u64;
+        for raw in last_vps.into_iter().flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let nal = NalUnit::parse(raw)?;
+            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        for raw in last_sps_base.into_iter().chain(last_sps_ext).flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let nal = NalUnit::parse(raw)?;
+            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        for raw in last_pps_base.into_iter().chain(last_pps_ext).flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let nal = NalUnit::parse(raw)?;
+            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        self.resolve_pending(pending_sps, pending_pps, cancel)
+    }
+
+    /// Parses a contiguous batch of already-unescaped NAL units (e.g. leading parameter sets
+    /// before the first slice of a picture), keeping only the last VPS/SPS/PPS per ID and
+    /// honouring `cancel`.
+    #[doc(hidden)]
+    pub fn add_nals_batch<'a>(
+        &mut self,
+        nals: impl IntoIterator<Item = &'a crate::nal::NalUnit<'a>>,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), Error> {
+        use crate::nal::NalUnitType;
+
+        let mut last_vps: [Option<&'a crate::nal::NalUnit<'a>>; 16] = [None; 16];
+        let mut last_sps_base: [Option<&'a crate::nal::NalUnit<'a>>; 16] = [None; 16];
+        let mut last_sps_ext: [Option<&'a crate::nal::NalUnit<'a>>; 16] = [None; 16];
+        let mut last_pps_base: [Option<&'a crate::nal::NalUnit<'a>>; 64] = [None; 64];
+        let mut last_pps_ext: [Option<&'a crate::nal::NalUnit<'a>>; 64] = [None; 64];
+        let mut prev_sps: Option<(u8, &'a [u8])> = None;
+        let mut prev_pps: Option<(u8, &'a [u8])> = None;
+
+        for (idx, nal) in nals.into_iter().enumerate() {
+            if idx & 255 == 0 && is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            match nal.header.unit_type {
+                NalUnitType::Vps => {
+                    if let Ok(id) = extract_vps_id(&nal.rbsp) {
+                        last_vps[id] = Some(nal);
+                    }
+                }
+                NalUnitType::Sps => {
+                    let key = (nal.header.layer_id, &*nal.rbsp);
+                    if prev_sps == Some(key) {
+                        continue;
+                    }
+                    prev_sps = Some(key);
+                    match extract_sps_id(&nal.rbsp, nal.header.layer_id) {
+                        Ok(id) if nal.header.layer_id == 0 => last_sps_base[id] = Some(nal),
+                        Ok(id) => last_sps_ext[id] = Some(nal),
+                        Err(_) if nal.header.layer_id > 0 => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                NalUnitType::Pps => {
+                    let key = (nal.header.layer_id, &*nal.rbsp);
+                    if prev_pps == Some(key) {
+                        continue;
+                    }
+                    prev_pps = Some(key);
+                    match extract_pps_id(&nal.rbsp) {
+                        Ok(id) if nal.header.layer_id == 0 => last_pps_base[id] = Some(nal),
+                        Ok(id) => last_pps_ext[id] = Some(nal),
+                        Err(_) if nal.header.layer_id > 0 => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut pending_sps = 0u16;
+        let mut pending_pps = 0u64;
+        for nal in last_vps.into_iter().flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        for nal in last_sps_base.into_iter().chain(last_sps_ext).flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        for nal in last_pps_base.into_iter().chain(last_pps_ext).flatten() {
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
+        }
+        self.resolve_pending(pending_sps, pending_pps, cancel)
+    }
+
+    fn add_deferred(
+        &mut self,
+        nal: &crate::nal::NalUnit<'_>,
+        pending_sps: &mut u16,
+        pending_pps: &mut u64,
+    ) -> Result<bool, Error> {
+        match self.add_checked_deferred(nal, pending_sps, pending_pps) {
             // The base layer decodes without them: only `decode_layers` misses a damaged one.
             Err(_)
                 if nal.header.unit_type == crate::nal::NalUnitType::Vps
@@ -1909,32 +2125,29 @@ impl ParameterSets {
         }
     }
 
-    fn add_checked(&mut self, nal: &crate::nal::NalUnit<'_>) -> Result<bool, Error> {
+    fn add_checked_deferred(
+        &mut self,
+        nal: &crate::nal::NalUnit<'_>,
+        pending_sps: &mut u16,
+        pending_pps: &mut u64,
+    ) -> Result<bool, Error> {
         use crate::nal::NalUnitType;
         match nal.header.unit_type {
             NalUnitType::Vps => {
+                let id = extract_vps_id(&nal.rbsp)?;
+                if self.vps[id].is_some() && self.vps_rbsp[id].as_deref() == Some(&*nal.rbsp) {
+                    return Ok(true);
+                }
                 let vps = Vps::parse(&nal.rbsp)?;
                 let vps_id = vps.vps_video_parameter_set_id;
                 self.vps[usize::from(vps_id)] = Some(vps);
-                // Re-parse any multilayer SPS referring to this VPS.
-                for sps_id in 0..16 {
-                    let reparsed = if let Some((v_id, layer_id, rbsp)) = &self.sps_rbsp[sps_id]
+                self.vps_rbsp[usize::from(vps_id)] = Some(nal.rbsp.to_vec());
+                for (sps_id, raw) in self.sps_rbsp.iter().enumerate() {
+                    if let Some((v_id, layer_id, _)) = raw
                         && *v_id == vps_id
                         && *layer_id != 0
                     {
-                        Sps::parse_with_vps(rbsp, *layer_id, &self.vps).ok()
-                    } else {
-                        None
-                    };
-                    if let Some(sps) = reparsed {
-                        self.sps[sps_id] = Some(sps);
-                        for (pps_id, raw) in self.pps_rbsp.iter().enumerate() {
-                            if let Some((s_id, rbsp)) = raw
-                                && *s_id == sps_id as u8
-                            {
-                                self.pps[pps_id] = Pps::parse(rbsp, &self.sps).ok();
-                            }
-                        }
+                        *pending_sps |= 1u16 << sps_id;
                     }
                 }
             }
@@ -1948,7 +2161,18 @@ impl ParameterSets {
                     if let Ok(id) = r.ue_max(15, "sps_seq_parameter_set_id") {
                         self.sps_rbsp[id as usize] =
                             Some((vps_id, nal.header.layer_id, nal.rbsp.to_vec()));
+                        *pending_sps &= !(1u16 << id);
                     }
+                    return Ok(true);
+                }
+                if let Ok(id) = extract_sps_id(&nal.rbsp, nal.header.layer_id)
+                    && self.sps[id].is_some()
+                    && let Some((prev_vps, prev_layer, prev_rbsp)) = &self.sps_rbsp[id]
+                    && *prev_vps == vps_id
+                    && *prev_layer == nal.header.layer_id
+                    && prev_rbsp.as_slice() == &*nal.rbsp
+                {
+                    *pending_sps &= !(1u16 << id);
                     return Ok(true);
                 }
                 let sps = Sps::parse_with_vps(&nal.rbsp, nal.header.layer_id, &self.vps)?;
@@ -1956,12 +2180,12 @@ impl ParameterSets {
                 self.sps_rbsp[usize::from(id)] =
                     Some((vps_id, nal.header.layer_id, nal.rbsp.to_vec()));
                 self.sps[usize::from(id)] = Some(sps);
-                // The PPSs that refer to this SPS are read again against it.
+                *pending_sps &= !(1u16 << id);
                 for (pps_id, raw) in self.pps_rbsp.iter().enumerate() {
-                    if let Some((sps_id, rbsp)) = raw
+                    if let Some((sps_id, _)) = raw
                         && *sps_id == id
                     {
-                        self.pps[pps_id] = Pps::parse(rbsp, &self.sps).ok();
+                        *pending_pps |= 1u64 << pps_id;
                     }
                 }
             }
@@ -1973,6 +2197,14 @@ impl ParameterSets {
                     self.pps.resize(id + 1, None);
                     self.pps_rbsp.resize(id + 1, None);
                 }
+                if self.pps[id].is_some()
+                    && (*pending_pps & (1u64 << id)) == 0
+                    && let Some((prev_sps, prev_rbsp)) = &self.pps_rbsp[id]
+                    && *prev_sps == sps_id
+                    && prev_rbsp.as_slice() == &*nal.rbsp
+                {
+                    return Ok(true);
+                }
                 // Without its SPS yet, the PPS is parsed when the SPS arrives.
                 self.pps[id] = if self.sps[usize::from(sps_id)].is_some() {
                     Some(Pps::parse(&nal.rbsp, &self.sps)?)
@@ -1980,10 +2212,56 @@ impl ParameterSets {
                     None
                 };
                 self.pps_rbsp[id] = Some((sps_id, nal.rbsp.to_vec()));
+                *pending_pps &= !(1u64 << id);
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn resolve_pending(
+        &mut self,
+        pending_sps: u16,
+        mut pending_pps: u64,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(), Error> {
+        for sps_id in 0..16 {
+            if (pending_sps & (1u16 << sps_id)) == 0 {
+                continue;
+            }
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            let reparsed = if let Some((_, layer_id, rbsp)) = &self.sps_rbsp[sps_id]
+                && *layer_id != 0
+            {
+                Sps::parse_with_vps(rbsp, *layer_id, &self.vps).ok()
+            } else {
+                None
+            };
+            if let Some(sps) = reparsed {
+                self.sps[sps_id] = Some(sps);
+                for (pps_id, raw) in self.pps_rbsp.iter().enumerate() {
+                    if let Some((s_id, _)) = raw
+                        && *s_id == sps_id as u8
+                    {
+                        pending_pps |= 1u64 << pps_id;
+                    }
+                }
+            }
+        }
+        for pps_id in 0..self.pps_rbsp.len().min(64) {
+            if (pending_pps & (1u64 << pps_id)) == 0 {
+                continue;
+            }
+            if is_cancelled(cancel) {
+                return Err(Error::Cancelled);
+            }
+            if let Some((_, rbsp)) = &self.pps_rbsp[pps_id] {
+                self.pps[pps_id] = Pps::parse(rbsp, &self.sps).ok();
+            }
+        }
+        Ok(())
     }
 
     /// Returns the VPS referenced by `sps`, if present.

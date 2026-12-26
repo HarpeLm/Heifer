@@ -51,7 +51,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Errors produced while decoding an HEVC bitstream.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The bitstream ended before a complete syntax element could be read.
@@ -71,16 +71,20 @@ pub enum Error {
 pub(crate) struct Cancel(Option<Arc<AtomicBool>>);
 
 impl Cancel {
-    fn is_raised(&self) -> bool {
+    pub(crate) fn is_raised(&self) -> bool {
         self.0.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if self.is_raised() {
             Err(Error::Cancelled)
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn flag(&self) -> Option<&Arc<AtomicBool>> {
+        self.0.as_ref()
     }
 }
 
