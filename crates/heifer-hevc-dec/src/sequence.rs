@@ -1178,6 +1178,20 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_picture_of_another_size_is_refused() {
+        let units = access_units(include_bytes!("../tests/data/bframes.hevc"));
+        for (width, height) in [(8, 0), (0, 8)] {
+            let (mut decoder, _) = two_pictures();
+            decoder.dpb[0].frame.widths[0] += width;
+            decoder.dpb[0].frame.heights[0] += height;
+            assert_eq!(
+                decoder.decode(units[1]),
+                Err(Error::Invalid("reference picture of another size"))
+            );
+        }
+    }
+
+    #[test]
     fn long_term_pictures_are_found_by_their_low_bits() {
         let (mut decoder, [_, slice]) = two_pictures();
         let mut header =
