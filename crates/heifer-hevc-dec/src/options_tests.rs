@@ -8,6 +8,7 @@ use crate::decoder::{
     decode_units_with_sets_view_into, parse_base_parameter_sets,
 };
 use crate::nal::{NalUnit, access_units, split_annex_b};
+use crate::recon::Frame;
 use crate::sei::PictureHash;
 use crate::sequence::SequenceDecoder;
 use crate::slice::SliceHeader;
@@ -208,6 +209,90 @@ fn a_sequence_may_start_with_any_intra_picture() {
             .unwrap();
     }
     assert_eq!(decoder.decode(&trailing).unwrap().planes, expected.planes);
+}
+
+/// The display index of the pictures that come out after each one of `STREAM`, whose NAL units go
+/// through `change`. The pictures get lighter from one to the next.
+fn shown_after_each(change: impl Fn(usize, &[u8]) -> Vec<u8>) -> Vec<Vec<usize>> {
+    let light = |frame: &Frame| frame.planes[0].iter().map(|&v| u64::from(v)).sum::<u64>();
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    let units = access_units(STREAM);
+    let decoded = units.iter().map(|unit| decoder.decode(unit).unwrap());
+    let mut lights: Vec<_> = decoded.map(|frame| light(&frame)).collect();
+    lights.sort_unstable();
+    decoder.reset();
+    let mut shown = Vec::new();
+    for (i, picture) in units.into_iter().enumerate() {
+        let nals = split_annex_b(picture).flat_map(|nal| change(i, nal));
+        let nals: Vec<_> = nals.collect();
+        let frames = decoder.decode_in_display_order(&nals).unwrap();
+        let index = |frame| lights.binary_search(&light(frame)).unwrap();
+        shown.push(frames.iter().map(index).collect());
+    }
+    shown
+}
+
+/// `sps` with other values for its last sub-layer: pictures in the buffer, minus 1, pictures that
+/// wait for output and `sps_max_latency_increase_plus1`.
+fn with_ordering(sps: &[u8], values: [u32; 3]) -> Vec<u8> {
+    let nal = NalUnit::parse(sps).unwrap();
+    let mut old = BitReader::new(&nal.rbsp);
+    let mut new = BitWriter::default();
+    new.bits(old.bits(8).unwrap(), 8); // A single sub-layer.
+    for _ in 0..12 {
+        new.bits(old.bits(8).unwrap(), 8); // profile_tier_level()
+    }
+    for _ in 0..4 {
+        new.ue(old.ue().unwrap()); // ID, chroma format, width, height
+    }
+    let window = old.flag().unwrap();
+    new.bit(window);
+    for _ in 0..if window { 7 } else { 3 } {
+        new.ue(old.ue().unwrap()); // conformance window, bit depths, POC bits
+    }
+    new.bit(old.flag().unwrap());
+    for value in values {
+        old.ue().unwrap();
+        new.ue(value);
+    }
+    while old.more_rbsp_data() {
+        new.bit(old.flag().unwrap());
+    }
+    unit(33, new.finish())
+}
+
+/// §C.5.2.3: a picture leaves once `SpsMaxLatencyPictures` others came after it, with those that
+/// go before it.
+#[test]
+fn a_picture_does_not_wait_longer_than_the_latency() {
+    let shown = |latency_plus1| {
+        shown_after_each(|_, nal| match nal[0] >> 1 {
+            33 => with_ordering(nal, [15, 4, latency_plus1]),
+            _ => [&[0, 0, 1], nal].concat(),
+        })
+    };
+    // Decoded as 0, 3, 2, 1, 7, 5, 4, 6, 9, 8, 10, 11, then a new sequence.
+    let none = Vec::<usize>::new;
+    let limited = shown(1);
+    assert_eq!(limited[..4], [none(), none(), none(), none()]);
+    assert_eq!(limited[4..8], [vec![0], vec![1, 2, 3], none(), none()]);
+    assert_eq!(limited[8..12], [vec![4, 5, 6, 7], none(), none(), none()]);
+    assert_eq!(limited[12], [8, 9, 10, 11]);
+    let unlimited = shown(0);
+    assert_eq!(unlimited[4..8], [vec![0], vec![1], vec![2], vec![3]]);
+}
+
+#[test]
+fn a_new_sequence_may_drop_the_waiting_pictures() {
+    let shown = shown_after_each(|i, nal| {
+        let mut nal = [&[0, 0, 1], nal].concat();
+        if i == 12 && nal[3] >> 1 < 32 {
+            nal[5] |= 0x40; // no_output_of_prior_pics_flag
+        }
+        nal
+    });
+    let shown: Vec<_> = shown.concat();
+    assert_eq!(shown[..12], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13]);
 }
 
 #[test]
