@@ -7,8 +7,9 @@ use heifer_hevc_dec::nal::access_units;
 use heifer_hevc_dec::recon::{DecodedFrameView, Frame};
 use heifer_hevc_dec::sequence::SequenceDecoder;
 
-/// 130 streams of a few small pictures, together with nearly every pair of the options of HEVC
+/// 161 streams of a few small pictures, together with nearly every pair of the options of HEVC
 /// version 1 and the Range Extensions: formats, 8 to 16 bits, tiles, wavefronts, slices, tools.
+/// The last 31 were chosen because they notice errors put into the decoder that the others miss.
 /// Each comes after its length (4 bytes) and the hash of its samples (FNV-1a, 8 bytes), which are
 /// the same with HM 20 built with `HIGH_BITDEPTH`.
 const STREAMS: &[u8] = include_bytes!("data/generated.bin");
@@ -50,7 +51,7 @@ fn generated_streams_match_the_reference_software() {
         }
         count += 1;
     }
-    assert_eq!(count, 130);
+    assert_eq!(count, 161);
 }
 
 /// The hash of the samples (FNV-1a).
