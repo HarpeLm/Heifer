@@ -1689,12 +1689,14 @@ impl Parser<'_, '_> {
                         .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
                 }
                 let negative = abs > 0 && self.bypass() == 1;
-                self.is_cu_qp_delta_coded = true;
-                self.cu_qp_delta_val = if negative { -(abs as i32) } else { abs as i32 };
-                let b = self.qp_bd_offset;
-                if !(-(26 + b / 2)..=25 + b / 2).contains(&self.cu_qp_delta_val) {
+                // `abs` may not fit in an `i32`.
+                let value = i64::from(abs) * if negative { -1 } else { 1 };
+                let b = i64::from(self.qp_bd_offset);
+                if !(-(26 + b / 2)..=25 + b / 2).contains(&value) {
                     return Err(Error::Invalid("CuQpDeltaVal out of range"));
                 }
+                self.is_cu_qp_delta_coded = true;
+                self.cu_qp_delta_val = value as i32;
             }
             if self.cu_chroma_qp_offset_enabled
                 && cbf_chroma
@@ -2885,5 +2887,198 @@ mod tests {
             }
         }
         assert!(levels > 0 && errors > 0);
+    }
+
+    /// The parameter sets and the first slice header of a 4:2:0 I picture of 64x48.
+    fn small_picture() -> (crate::params::Sps, crate::params::Pps, super::SliceHeader) {
+        use crate::nal::{NalHeader, NalUnit};
+        use crate::testutil::BitWriter;
+
+        let mut pps = BitWriter::default();
+        pps.ue(0).ue(0).bits(0, 7).ue(0).ue(0).se(0).bits(0, 3);
+        pps.se(0).se(0).bits(0, 6 + 4).ue(0).bits(0, 2);
+        let mut sets = crate::params::ParameterSets::default();
+        for (unit_type, rbsp) in [
+            (33u8, crate::params::tests::small_sps()),
+            (34, pps.finish()),
+        ] {
+            let nal = [&[unit_type << 1, 1], &rbsp[..]].concat();
+            sets.add(&NalUnit::parse(&nal).unwrap()).unwrap();
+        }
+        let mut header = BitWriter::default();
+        header.bit(true).bit(false).ue(0).ue(2).bits(0, 2).se(0);
+        let nal = NalHeader::parse(&[19 << 1, 1]).unwrap();
+        let header = super::SliceHeader::parse(&header.finish(), &nal, &sets, None).unwrap();
+        let (pps, sps) = sets.get(0).unwrap();
+        (sps.clone(), pps.clone(), header)
+    }
+
+    /// `value` as k-th order Exp-Golomb bypass bins (§9.3.3.5).
+    fn write_exp_golomb(w: &mut CabacWriter, mut value: u32, mut k: u32) {
+        while value >= 1 << k {
+            w.bypass(1, 1);
+            value -= 1 << k;
+            k += 1;
+        }
+        w.bypass(0, 1);
+        w.bypass(value, k);
+    }
+
+    /// `CuQpDeltaVal` goes from -(26 + QpBdOffset / 2) to 25 + QpBdOffset / 2 (§7.4.9.14), and
+    /// values that do not fit in 32 bits with a sign are not taken for small ones.
+    #[test]
+    fn cu_qp_delta_stays_in_its_range() {
+        use super::{Parser, Picture, Sink, TreeCtx};
+        use crate::Error;
+        use crate::contexts::{Contexts, ctx};
+
+        struct NoopSink;
+        impl Sink for NoopSink {}
+
+        let (mut sps, mut pps, header) = small_picture();
+        pps.diff_cu_qp_delta_depth = Some(0);
+        let tree = TreeCtx {
+            x_cu: 0,
+            y_cu: 0,
+            log2_cb: 3,
+            part_nxn: false,
+            luma_modes: [1; 4],
+            chroma_modes: [1; 4],
+            max_depth: 0,
+            inter: false,
+            inter_split: false,
+        };
+        for depth in [8, 9, 10, 12, 16] {
+            sps.bit_depth_luma = depth;
+            let half = 3 * (i64::from(depth) - 8);
+            let small = (-60 - half..=60 + half).collect::<Vec<_>>();
+            let large = [1 << 31, (1 << 31) + 1, (1 << 32) - 1, (1 << 31) - 1];
+            for value in small.into_iter().chain(large).chain(large.map(|v| -v)) {
+                let mut w = CabacWriter::new();
+                let mut models = Contexts::new(26);
+                let abs = value.unsigned_abs() as u32;
+                for i in 0..abs.min(5) {
+                    w.bin(&mut models[ctx::CU_QP_DELTA_ABS + usize::from(i > 0)], true);
+                }
+                if abs < 5 {
+                    let first = usize::from(abs > 0);
+                    w.bin(&mut models[ctx::CU_QP_DELTA_ABS + first], false);
+                } else {
+                    write_exp_golomb(&mut w, abs - 5, 0);
+                }
+                if abs > 0 {
+                    w.bypass(u32::from(value < 0), 1);
+                }
+                let data = w.stop(&[]);
+                let mut pic = Picture::new(&sps, &pps);
+                let mut p = Parser::new(&mut pic, &header, 26, &data, None).unwrap();
+                // What the residual then reads does not matter here.
+                let read = p.transform_unit(
+                    &tree,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3,
+                    0,
+                    true,
+                    [false; 2],
+                    [false; 2],
+                    [false; 2],
+                    [false; 2],
+                    &mut NoopSink,
+                );
+                let refused = read == Err(Error::Invalid("CuQpDeltaVal out of range"));
+                let valid = (-(26 + half)..=25 + half).contains(&value);
+                assert_eq!(refused, !valid, "{value} at {depth} bits");
+                if valid {
+                    assert_eq!(i64::from(p.cu_qp_delta_val), value, "{depth} bits");
+                }
+            }
+        }
+    }
+
+    /// A motion vector difference has 16 bits (§7.4.9.9). Only 32768, one too many, is let through:
+    /// it wraps to the same vector as -32768.
+    #[test]
+    fn motion_vector_differences_stay_in_their_range() {
+        use super::{Parser, Picture};
+        use crate::contexts::{Contexts, ctx};
+
+        let (sps, pps, header) = small_picture();
+        let values = [0, 1, -1, 2, -3, 32766, 32767, -32767, -32768, 32769, -32769];
+        let huge = [65536, -65535, i32::MAX, -i32::MAX];
+        for x in values.into_iter().chain(huge) {
+            for y in values.into_iter().chain(huge) {
+                let mvd = [x, y];
+                let mut w = CabacWriter::new();
+                let mut models = Contexts::new(26);
+                for v in mvd {
+                    w.bin(&mut models[ctx::ABS_MVD_GREATER0_FLAG], v != 0);
+                }
+                for v in mvd.into_iter().filter(|v| *v != 0) {
+                    w.bin(
+                        &mut models[ctx::ABS_MVD_GREATER1_FLAG + 1],
+                        v.unsigned_abs() > 1,
+                    );
+                }
+                for v in mvd.into_iter().filter(|v| *v != 0) {
+                    if v.unsigned_abs() > 1 {
+                        write_exp_golomb(&mut w, v.unsigned_abs() - 2, 1);
+                    }
+                    w.bypass(u32::from(v < 0), 1);
+                }
+                let data = w.stop(&[]);
+                let mut pic = Picture::new(&sps, &pps);
+                let mut p = Parser::new(&mut pic, &header, 26, &data, None).unwrap();
+                let valid = mvd.iter().all(|v| (-32768..=32767).contains(v));
+                assert_eq!(p.mvd_coding().ok(), valid.then_some(mvd), "{mvd:?}");
+            }
+        }
+    }
+
+    /// Each list of a slice has at least as many pictures as the slice can refer to.
+    #[test]
+    fn short_reference_lists_are_refused() {
+        use super::{Picture, Sink, SliceRefs, decode_slice_segment};
+        use crate::Error;
+        use crate::slice::SliceType;
+
+        struct NoopSink;
+        impl Sink for NoopSink {}
+
+        let (sps, pps, mut header) = small_picture();
+        header.num_ref_idx_l0_active_minus1 = 1;
+        header.num_ref_idx_l1_active_minus1 = 2;
+        for slice_type in [SliceType::P, SliceType::B] {
+            header.slice_type = slice_type;
+            for (len0, len1) in (0..5).flat_map(|a| (0..5).map(move |b| (a, b))) {
+                let refs = SliceRefs {
+                    poc: 1,
+                    lists: [&[0; 5][..len0], &[0; 5][..len1]],
+                    long_term: [&[false; 5][..len0], &[false; 5][..len1]],
+                    col: None,
+                    collocated_from_l0: true,
+                    no_backward_pred: true,
+                    pic_size: (64, 48),
+                    log2_ctb: 5,
+                };
+                let mut pic = Picture::new(&sps, &pps);
+                let read = decode_slice_segment(
+                    &mut pic,
+                    &header,
+                    26,
+                    &[0; 4],
+                    Some(&refs),
+                    &mut NoopSink,
+                );
+                let refused = read
+                    == Err(Error::Invalid(
+                        "reference list shorter than the active references",
+                    ));
+                let short = len0 < 2 || slice_type == SliceType::B && len1 < 3;
+                assert_eq!(refused, short, "{slice_type:?} {len0} {len1}");
+            }
+        }
     }
 }
