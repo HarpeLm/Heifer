@@ -1,0 +1,345 @@
+//! Random parameter sets.
+
+use crate::bits::{Bits, Random};
+
+/// What the PPS and the slice headers need of the SPS.
+#[derive(Debug)]
+pub struct Sps {
+    pub chroma_format: u32,
+    pub bits_luma: u32,
+    pub bits_chroma: u32,
+    pub log2_min_cb: u32,
+    pub log2_ctb: u32,
+    pub scaling_lists: bool,
+    pub sao: bool,
+    pub long_term: bool,
+    pub temporal_mvp: bool,
+    pub range_extensions: bool,
+    pub high_precision_offsets: bool,
+    /// Size in CTBs.
+    pub columns: u32,
+    pub rows: u32,
+}
+
+/// What the slice headers need of the PPS.
+#[derive(Debug)]
+pub struct Pps {
+    pub dependent_segments: bool,
+    pub output_flag: bool,
+    pub extra_bits: u32,
+    pub cabac_init: bool,
+    pub refs: [u32; 2],
+    pub init_qp: i32,
+    pub chroma_qp: [i32; 2],
+    pub slice_chroma_qp: bool,
+    pub weighted: bool,
+    pub weighted_bi: bool,
+    /// Widths of the tile columns and heights of the tile rows, in CTBs.
+    pub tile_columns: Vec<u32>,
+    pub tile_rows: Vec<u32>,
+    pub tiles: bool,
+    pub wavefronts: bool,
+    pub filter_across_slices: bool,
+    pub deblocking_override: bool,
+    pub deblocking_off: bool,
+    pub list_modification: bool,
+    pub header_extension: bool,
+    pub chroma_qp_offset_lists: bool,
+}
+
+/// `profile_tier_level`: the Range Extensions, at a level that allows every size here.
+fn profile(b: &mut Bits) {
+    b.u(8, 4);
+    b.u(32, 1 << 27);
+    b.u(24, 0);
+    b.u(24, 0);
+    b.u(8, 123);
+}
+
+pub fn vps() -> Vec<u8> {
+    let mut b = Bits::default();
+    b.u(4, 0);
+    b.u(2, 3);
+    b.u(6, 0); // vps_max_layers_minus1
+    b.u(3, 0);
+    b.flag(true);
+    b.u(16, 0xffff);
+    profile(&mut b);
+    b.flag(true);
+    b.ue(15);
+    b.ue(8);
+    b.ue(0);
+    b.u(6, 0);
+    b.ue(0);
+    b.flag(false); // vps_timing_info_present_flag
+    b.flag(false);
+    b.end();
+    b.bytes
+}
+
+/// `scaling_list_data`.
+fn scaling_lists(b: &mut Bits, r: &mut Random) {
+    for size in 0..4 {
+        for matrix in 0..if size == 3 { 2 } else { 6 } {
+            if !b.flag(r.percent(50)) {
+                b.ue(r.below(matrix + 1)); // The list to copy.
+                continue;
+            }
+            let mut last = 8;
+            if size > 1 {
+                last = r.between(1, 255);
+                b.se(last - 8);
+            }
+            for _ in 0..if size == 0 { 16 } else { 64 } {
+                let value = if r.percent(90) {
+                    (last + r.between(-9, 9)).clamp(1, 255)
+                } else {
+                    r.between(1, 255)
+                };
+                b.se((value - last + 128).rem_euclid(256) - 128);
+                last = value;
+            }
+        }
+    }
+}
+
+/// `wide`: any bit depth, up to 16 bits, and the tools for more than 12 bits.
+pub fn sps(r: &mut Random, wide: bool) -> (Sps, Vec<u8>) {
+    let mut b = Bits::default();
+    let range_extensions = r.percent(50);
+    let chroma_format = if range_extensions {
+        r.below(4)
+    } else {
+        r.one_of(&[1, 1, 1, 0, 2, 3])
+    };
+    let bits_luma = if wide {
+        r.between(8, 16) as u32
+    } else {
+        r.one_of(&[8, 8, 8, 9, 10, 12])
+    };
+    let bits_chroma = if wide && r.percent(60) {
+        r.between(8, 16) as u32
+    } else {
+        bits_luma
+    };
+    // Sizes of blocks, as logarithms.
+    let ctb = r.between(4, 6);
+    let min_cb = r.between(3, ctb);
+    let min_tb = r.between(2, (min_cb - 1).min(5));
+    let max_tb = r.between(min_tb, ctb.min(5));
+    let largest = if ctb == 6 { 200 } else { 130 };
+    let mut side = || ((r.between(8, largest) as u32) >> min_cb).max(1) << min_cb;
+    let (width, height) = (side(), side());
+
+    b.u(4, 0);
+    b.u(3, 0);
+    b.flag(true);
+    profile(&mut b);
+    b.ue(0);
+    b.ue(chroma_format);
+    if chroma_format == 3 {
+        b.flag(false); // separate_colour_plane_flag
+    }
+    b.ue(width);
+    b.ue(height);
+    if b.flag(r.percent(30)) {
+        // Conformance window: left, right, top, bottom.
+        let sub_width = if matches!(chroma_format, 1 | 2) { 2 } else { 1 };
+        let sub_height = if chroma_format == 1 { 2 } else { 1 };
+        for size in [width / sub_width, height / sub_height] {
+            b.ue(r.below(size.min(5)));
+            b.ue(r.below((size / 2).clamp(1, 3)));
+        }
+    }
+    b.ue(bits_luma - 8);
+    b.ue(bits_chroma - 8);
+    b.ue(4); // 8 bits of picture order count.
+    b.flag(true);
+    b.ue(15);
+    b.ue(8);
+    b.ue(0);
+    b.ue(min_cb as u32 - 3);
+    b.ue((ctb - min_cb) as u32);
+    b.ue(min_tb as u32 - 2);
+    b.ue((max_tb - min_tb) as u32);
+    b.ue(r.below((ctb - min_tb) as u32 + 1)); // Depths of the transform trees.
+    b.ue(r.below((ctb - min_tb) as u32 + 1));
+    let has_lists = b.flag(r.percent(30));
+    if has_lists && b.flag(r.percent(70)) {
+        scaling_lists(&mut b, r);
+    }
+    b.flag(r.percent(60)); // amp_enabled_flag
+    let sao = b.flag(r.percent(70));
+    if b.flag(r.percent(30)) {
+        b.u(4, r.below(bits_luma));
+        b.u(4, r.below(bits_chroma));
+        let smallest = r.between(min_cb.min(5), ctb.min(5));
+        b.ue(smallest as u32 - 3);
+        b.ue(r.below((ctb.min(5) - smallest) as u32 + 1));
+        b.flag(r.percent(50)); // pcm_loop_filter_disabled_flag
+    }
+    b.ue(0); // num_short_term_ref_pic_sets: they are in the slice headers.
+    let long_term = b.flag(r.percent(40));
+    if long_term {
+        b.ue(0);
+    }
+    let temporal_mvp = b.flag(r.percent(70));
+    b.flag(r.percent(60)); // strong_intra_smoothing_enabled_flag
+    b.flag(false); // vui_parameters_present_flag
+    let mut high_precision_offsets = false;
+    if b.flag(range_extensions) {
+        b.u(8, 0x80);
+        // transform_skip_rotation, transform_skip_context, implicit and explicit rdpcm.
+        for _ in 0..4 {
+            b.flag(r.percent(50));
+        }
+        b.flag(wide && r.percent(50)); // extended_precision_processing_flag
+        b.flag(r.percent(30)); // intra_smoothing_disabled_flag
+        high_precision_offsets = b.flag(r.percent(40));
+        b.flag(r.percent(50)); // persistent_rice_adaptation_enabled_flag
+        b.flag(wide && r.percent(50)); // cabac_bypass_alignment_enabled_flag
+    }
+    b.end();
+    let sps = Sps {
+        chroma_format,
+        bits_luma,
+        bits_chroma,
+        log2_min_cb: min_cb as u32,
+        log2_ctb: ctb as u32,
+        scaling_lists: has_lists,
+        sao,
+        long_term,
+        temporal_mvp,
+        range_extensions,
+        high_precision_offsets,
+        columns: width.div_ceil(1 << ctb),
+        rows: height.div_ceil(1 << ctb),
+    };
+    (sps, b.bytes)
+}
+
+/// Cuts `n` CTBs into at most 4 tiles.
+fn cut(r: &mut Random, n: u32, uniform: bool) -> Vec<u32> {
+    let count = r.below(n.min(4)) + 1;
+    if uniform {
+        return (0..count)
+            .map(|i| (i + 1) * n / count - i * n / count)
+            .collect();
+    }
+    let mut sizes = vec![1; count as usize];
+    for _ in count..n {
+        sizes[r.below(count) as usize] += 1;
+    }
+    sizes
+}
+
+pub fn pps(r: &mut Random, sps: &Sps, id: u32) -> (Pps, Vec<u8>) {
+    let mut b = Bits::default();
+    b.ue(id);
+    b.ue(0);
+    let dependent_segments = b.flag(r.percent(40));
+    let output_flag = b.flag(r.percent(10));
+    let extra_bits = if r.percent(15) { r.below(3) } else { 0 };
+    b.u(3, extra_bits);
+    b.flag(r.percent(50)); // sign_data_hiding_enabled_flag
+    let cabac_init = b.flag(r.percent(50));
+    let refs = [r.below(3), r.below(3)];
+    b.ue(refs[0]);
+    b.ue(refs[1]);
+    let init_qp = r.between(-(26 + 6 * (sps.bits_luma as i32 - 8)), 25);
+    b.se(init_qp);
+    b.flag(r.percent(25)); // constrained_intra_pred_flag
+    let transform_skip = b.flag(r.percent(50));
+    let depths = sps.log2_ctb - sps.log2_min_cb + 1;
+    if b.flag(r.percent(50)) {
+        b.ue(r.below(depths)); // diff_cu_qp_delta_depth
+    }
+    let chroma_qp = [r.between(-12, 12), r.between(-12, 12)];
+    b.se(chroma_qp[0]);
+    b.se(chroma_qp[1]);
+    let slice_chroma_qp = b.flag(sps.chroma_format != 0 && r.percent(40));
+    let weighted = b.flag(r.percent(40));
+    let weighted_bi = b.flag(r.percent(40));
+    b.flag(r.percent(30)); // transquant_bypass_enabled_flag
+    let tiles = b.flag(r.percent(45) && sps.columns * sps.rows > 1);
+    let wavefronts = b.flag(r.percent(35));
+    let (mut tile_columns, mut tile_rows) = (vec![sps.columns], vec![sps.rows]);
+    if tiles {
+        let uniform = r.percent(40);
+        while tile_columns.len() * tile_rows.len() == 1 {
+            tile_columns = cut(r, sps.columns, uniform);
+            tile_rows = cut(r, sps.rows, uniform);
+        }
+        b.ue(tile_columns.len() as u32 - 1);
+        b.ue(tile_rows.len() as u32 - 1);
+        if !b.flag(uniform) {
+            for sizes in [&tile_columns, &tile_rows] {
+                for size in &sizes[..sizes.len() - 1] {
+                    b.ue(size - 1);
+                }
+            }
+        }
+        b.flag(r.percent(60)); // loop_filter_across_tiles_enabled_flag
+    }
+    let filter_across_slices = b.flag(r.percent(60));
+    let (mut deblocking_override, mut deblocking_off) = (false, false);
+    if b.flag(r.percent(50)) {
+        deblocking_override = b.flag(r.percent(50));
+        deblocking_off = b.flag(r.percent(30));
+        if !deblocking_off {
+            b.se(r.between(-6, 6));
+            b.se(r.between(-6, 6));
+        }
+    }
+    if b.flag(sps.scaling_lists && r.percent(40)) {
+        scaling_lists(&mut b, r);
+    }
+    let list_modification = b.flag(r.percent(40));
+    b.ue(r.below(sps.log2_ctb - 1)); // log2_parallel_merge_level_minus2
+    let header_extension = b.flag(r.percent(15));
+    let mut chroma_qp_offset_lists = false;
+    if b.flag(sps.range_extensions && r.percent(80)) {
+        b.u(8, 0x80);
+        if transform_skip {
+            b.ue(r.below(4)); // log2_max_transform_skip_block_size_minus2
+        }
+        b.flag(sps.chroma_format == 3 && r.percent(60)); // cross_component_prediction
+        chroma_qp_offset_lists = b.flag(sps.chroma_format != 0 && r.percent(50));
+        if chroma_qp_offset_lists {
+            b.ue(r.below(depths));
+            let last = r.below(6);
+            b.ue(last);
+            for _ in 0..=last {
+                b.se(r.between(-12, 12));
+                b.se(r.between(-12, 12));
+            }
+        }
+        for bits in [sps.bits_luma, sps.bits_chroma] {
+            b.ue(r.below(bits.saturating_sub(10) + 1)); // log2_sao_offset_scale
+        }
+    }
+    b.end();
+    let pps = Pps {
+        dependent_segments,
+        output_flag,
+        extra_bits,
+        cabac_init,
+        refs,
+        init_qp,
+        chroma_qp,
+        slice_chroma_qp,
+        weighted,
+        weighted_bi,
+        tile_columns,
+        tile_rows,
+        tiles,
+        wavefronts,
+        filter_across_slices,
+        deblocking_override,
+        deblocking_off,
+        list_modification,
+        header_extension,
+        chroma_qp_offset_lists,
+    };
+    (pps, b.bytes)
+}
