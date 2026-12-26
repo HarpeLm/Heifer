@@ -17,11 +17,11 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
-    Damage, DecodeControl, Error, GridTransform, GridWorkspace, Image, InGrid, MAX_DEPTH,
-    MAX_PIXELS, Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image, check_size,
-    check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled, decode_item_in,
-    decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_has_alpha, item_info,
-    to_srgb_with_options, unpremultiply,
+    Damage, DecodeControl, Error, GridTransform, GridWorkspace, HevcConfigCache, Image, InGrid,
+    MAX_DEPTH, MAX_PIXELS, Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image,
+    check_size, check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled,
+    decode_item_in, decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_has_alpha,
+    item_info, to_srgb_with_options, unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -386,7 +386,14 @@ fn decode_grid_preview(
         }
     }
 
-    check_tiles(file, visible.iter().map(|work| work.tile_id), depth)?;
+    let cache = HevcConfigCache::new(file);
+    check_tiles(
+        file,
+        visible.iter().map(|work| work.tile_id),
+        depth,
+        control,
+        Some(&cache),
+    )?;
 
     let has_alpha = AtomicBool::new(false);
     // Leaves the pixels of a tile in the workspace, and returns their width.
@@ -397,6 +404,7 @@ fn decode_grid_preview(
                 visible: Some((src_w, src_h)),
                 colour,
                 alpha: is_alpha,
+                hevc_cache: Some(&cache),
             };
             let (id, options) = (work.tile_id, &options.decode);
             let tile: Image<u8> = decode_item_in(file, id, depth + 1, options, control, within)?;
@@ -422,6 +430,7 @@ fn decode_grid_preview(
             colour,
             hevc_options,
             &mut ws.decode,
+            &cache,
         )?;
         let (width, height) = (src_w as usize, src_h as usize);
         ws.tile_rgba.resize(width * 4 * height, 0);
@@ -457,6 +466,9 @@ fn decode_grid_preview(
     let total = visible.len();
     if threads <= 1 || total <= 1 {
         let mut ws = GridWorkspace::<u8>::default();
+        if let Some(c) = control {
+            ws.decode.hevc.set_cancel(c.cancel_flag());
+        }
         for (done, work) in visible.iter().enumerate() {
             if let Some(c) = control {
                 c.check()?;
@@ -499,6 +511,9 @@ fn decode_grid_preview(
                 let tx = tx.clone();
                 scope.spawn(move || {
                     let mut ws = GridWorkspace::<u8>::default();
+                    if let Some(c) = control {
+                        ws.decode.hevc.set_cancel(c.cancel_flag());
+                    }
                     loop {
                         if let Some(c) = control
                             && c.is_cancelled()

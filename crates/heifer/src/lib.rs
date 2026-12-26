@@ -101,7 +101,8 @@ mod hevc {
     #[cfg(feature = "avif")]
     pub use heifer_hevc_dec::decoder::Frame8;
     pub use heifer_hevc_dec::decoder::{
-        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, decode_units_view_into,
+        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame,
+        decode_units_view_into, decode_units_with_sets_view_into, parse_base_parameter_sets,
     };
     pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
 }

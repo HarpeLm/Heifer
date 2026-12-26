@@ -55,6 +55,13 @@ pub struct HeifFile<'a> {
     malformed: BTreeMap<usize, Error>,
     /// Position of each item in `items` when parsed: lookups were linear, and done per item.
     index: HashMap<ItemId, usize>,
+    /// First `references` entry for `(from, ref_type)`, matching `referenced_items`.
+    refs_from: HashMap<(ItemId, FourCC), usize>,
+    /// Sources referencing `(to, ref_type)` in declaration order, matching `referencing_items`.
+    refs_to: HashMap<(ItemId, FourCC), Vec<ItemId>>,
+    /// Length of `references` when `refs_from`/`refs_to` were built (falls back to linear scan
+    /// if the public `references` field is mutated after parsing).
+    refs_indexed_len: usize,
 }
 
 impl<'a> HeifFile<'a> {
@@ -81,11 +88,16 @@ impl<'a> HeifFile<'a> {
                 properties,
                 references,
             } = Mini::parse(content, &file_type)?;
+            let (refs_from, refs_to) = index_references(&references);
+            let refs_indexed_len = references.len();
             return Ok(Self {
                 data,
                 file_type,
                 primary_id: items[0].id,
                 index: index_items(&items),
+                refs_from,
+                refs_to,
+                refs_indexed_len,
                 items,
                 auxiliary_type_data: vec![None; properties.len()],
                 malformed: BTreeMap::new(),
@@ -196,11 +208,16 @@ impl<'a> HeifFile<'a> {
             }
         }
 
+        let (refs_from, refs_to) = index_references(&references);
+        let refs_indexed_len = references.len();
         Ok(Self {
             data,
             file_type,
             primary_id,
             index: index_items(&items),
+            refs_from,
+            refs_to,
+            refs_indexed_len,
             items,
             properties,
             references,
@@ -291,17 +308,35 @@ impl<'a> HeifFile<'a> {
 
     /// Items referenced by `from` with the given reference type (e.g. `dimg` for grid tiles).
     pub fn referenced_items(&self, from: ItemId, ref_type: &[u8; 4]) -> &[ItemId] {
+        let kind = FourCC(*ref_type);
+        if self.references.len() == self.refs_indexed_len {
+            return match self.refs_from.get(&(from, kind)) {
+                Some(&i) => match self.references.get(i) {
+                    Some(r) if r.from == from && r.ref_type == kind => &r.to,
+                    _ => self.referenced_items_linear(from, kind),
+                },
+                None => &[],
+            };
+        }
+        self.referenced_items_linear(from, kind)
+    }
+
+    fn referenced_items_linear(&self, from: ItemId, kind: FourCC) -> &[ItemId] {
         self.references
             .iter()
-            .find(|r| r.from == from && r.ref_type.0 == *ref_type)
+            .find(|r| r.from == from && r.ref_type == kind)
             .map_or(&[], |r| &r.to)
     }
 
     /// Items that reference `to` with the given reference type (e.g. `thmb` to find thumbnails of `to`).
     pub fn referencing_items(&self, to: ItemId, ref_type: &[u8; 4]) -> Vec<ItemId> {
+        let kind = FourCC(*ref_type);
+        if self.references.len() == self.refs_indexed_len {
+            return self.refs_to.get(&(to, kind)).cloned().unwrap_or_default();
+        }
         self.references
             .iter()
-            .filter(|r| r.ref_type.0 == *ref_type && r.to.contains(&to))
+            .filter(|r| r.ref_type == kind && r.to.contains(&to))
             .map(|r| r.from)
             .collect()
     }
@@ -677,11 +712,11 @@ pub fn hevc_annex_b_into(config: &HevcConfig, data: &[u8], out: &mut Vec<u8>) ->
     Ok(())
 }
 
-/// The NAL units of an HEVC picture, without copying them: the parameter sets of `config`, then
-/// the length-prefixed ones of `data` (an item's data or a track sample).
-pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<&'n [u8]>, Error> {
-    let mut units: Vec<&[u8]> = config.nal_units.iter().map(|nal| &nal[..]).collect();
-    let len_size = usize::from(config.nal_length_size);
+/// The length-prefixed NAL units of an HEVC item payload or track sample, without the parameter
+/// sets from `hvcC`.
+pub fn hevc_sample_nal_units(nal_length_size: u8, data: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let mut units = Vec::new();
+    let len_size = usize::from(nal_length_size);
     let mut rest: &[u8] = data;
     while !rest.is_empty() {
         let (len_bytes, tail) = rest
@@ -701,6 +736,14 @@ pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<
             units.push(nal);
         }
     }
+    Ok(units)
+}
+
+/// The NAL units of an HEVC picture, without copying them: the parameter sets of `config`, then
+/// the length-prefixed ones of `data` (an item's data or a track sample).
+pub fn hevc_nal_units<'n>(config: &'n HevcConfig, data: &'n [u8]) -> Result<Vec<&'n [u8]>, Error> {
+    let mut units: Vec<&[u8]> = config.nal_units.iter().map(|nal| &nal[..]).collect();
+    units.extend(hevc_sample_nal_units(config.nal_length_size, data)?);
     Ok(units)
 }
 
@@ -795,6 +838,34 @@ fn index_items(items: &[Item]) -> HashMap<ItemId, usize> {
         .enumerate()
         .map(|(i, item)| (item.id, i))
         .collect()
+}
+
+type RefIndex = (
+    HashMap<(ItemId, FourCC), usize>,
+    HashMap<(ItemId, FourCC), Vec<ItemId>>,
+);
+
+fn index_references(references: &[ItemReference]) -> RefIndex {
+    let mut from_map = HashMap::with_capacity(references.len());
+    let mut to_map: HashMap<(ItemId, FourCC), Vec<ItemId>> = HashMap::new();
+    for (i, r) in references.iter().enumerate() {
+        from_map.entry((r.from, r.ref_type)).or_insert(i);
+        match r.to.as_slice() {
+            [] => {}
+            [only] => {
+                to_map.entry((*only, r.ref_type)).or_default().push(r.from);
+            }
+            many => {
+                let mut seen = HashSet::with_capacity(many.len());
+                for &target in many {
+                    if seen.insert(target) {
+                        to_map.entry((target, r.ref_type)).or_default().push(r.from);
+                    }
+                }
+            }
+        }
+    }
+    (from_map, to_map)
 }
 
 /// Whether an item type is an image, coded or derived, as opposed to metadata (`Exif`, `mime`)
@@ -969,7 +1040,74 @@ mod tests {
             auxiliary_type_data: Vec::new(),
             malformed: BTreeMap::new(),
             index: HashMap::new(),
+            refs_from: HashMap::new(),
+            refs_to: HashMap::new(),
+            refs_indexed_len: 0,
         };
         assert_eq!(file.icc_profile(1).unwrap(), None);
+    }
+
+    #[test]
+    fn reference_index_matches_linear_lookup_including_duplicates() {
+        let refs = vec![
+            ItemReference {
+                ref_type: FourCC(*b"dimg"),
+                from: 10,
+                to: vec![1, 2, 1, 3],
+            },
+            ItemReference {
+                ref_type: FourCC(*b"dimg"),
+                from: 10,
+                to: vec![4],
+            },
+            ItemReference {
+                ref_type: FourCC(*b"auxl"),
+                from: 20,
+                to: vec![10],
+            },
+            ItemReference {
+                ref_type: FourCC(*b"auxl"),
+                from: 21,
+                to: vec![10, 10],
+            },
+        ];
+        let (refs_from, refs_to) = index_references(&refs);
+        let indexed = HeifFile {
+            data: &[],
+            file_type: FileType {
+                major_brand: FourCC(*b"heic"),
+                minor_version: 0,
+                compatible_brands: Vec::new(),
+            },
+            primary_id: 10,
+            items: Vec::new(),
+            properties: Vec::new(),
+            references: refs.clone(),
+            idat: None,
+            auxiliary_type_data: Vec::new(),
+            malformed: BTreeMap::new(),
+            index: HashMap::new(),
+            refs_from,
+            refs_to,
+            refs_indexed_len: refs.len(),
+        };
+        let linear = HeifFile {
+            refs_from: HashMap::new(),
+            refs_to: HashMap::new(),
+            refs_indexed_len: 0,
+            ..indexed.clone()
+        };
+        for id in [1, 2, 3, 4, 10, 20, 21, 99] {
+            for kind in [b"dimg", b"auxl", b"thmb"] {
+                assert_eq!(
+                    indexed.referenced_items(id, kind),
+                    linear.referenced_items(id, kind)
+                );
+                assert_eq!(
+                    indexed.referencing_items(id, kind),
+                    linear.referencing_items(id, kind)
+                );
+            }
+        }
     }
 }

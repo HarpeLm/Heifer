@@ -59,6 +59,7 @@
 - **`--color-space` and `--tone-map` (CLI)**: the pixels were turned but the EXIF orientation kept: viewers turned them twice.
 - **`--gain-map` (CLI)**: also writes ISO 21496-1 gain maps.
 - **CMYK profiles (`heifer`)**: neither written to nor used for RGB images: macOS did not open HEIC files made from CMYK JPEG ones.
+- **Many-tile grids (`heifer`, `heifer-isobmff`, `heifer-hevc-dec`)**: item references (`iref`) are now indexed at parse time instead of scanned linearly per tile, `hvcC` parameter sets are parsed once per `ipco` property instead of once per tile, and `DecodeControl` cancellation is propagated inside grid and preview tiles as well as derived-image graph checks.
 - **10-bit sequences (CLI)**: samples were rounded down.
 
 ## 1.10.0 - 2026-12-24

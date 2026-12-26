@@ -951,3 +951,76 @@ fn memory_budgets_cancellation_and_error_taxonomy() {
         Err(Error::Invalid(_))
     ));
 }
+
+/// Regression for pathological many-tile grids: a 64×64 grid (4,096 distinct tile items) sharing
+/// a large `hvcC` alongside thousands of `iref` entries must not degrade quadratically in
+/// `read_info`, full decoding, or cancellation.
+#[test]
+fn many_tile_grid_with_many_references_and_large_hvcc_stays_fast() {
+    use heifer::{DecodeControl, Error, Options, PreviewOptions};
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    let picture = grey(16, 16);
+    let mut bloated_nals = Vec::with_capacity(picture.parameter_sets.len() * 40);
+    for _ in 0..40 {
+        bloated_nals.extend(picture.parameter_sets.iter().cloned());
+    }
+    let config = HevcConfig::new(
+        picture.profile_idc,
+        picture.level_idc,
+        picture.chroma_format,
+        8,
+        bloated_nals,
+    );
+
+    let mut writer = HeifWriter::new();
+    let mut tiles = Vec::with_capacity(4096);
+    for _ in 0..4096 {
+        let mut s = ImageSpec::new(16, 16, config.clone(), &picture.slices);
+        s.hidden = true;
+        let id = writer.add_image(&s);
+        tiles.push(id);
+    }
+    let grid = writer.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+    // Add 4,096 extra `iref` entries to exercise indexed reference lookups (`O(1)` vs `O(N*R)`).
+    for &tile in &tiles {
+        writer.add_reference(*b"cdsc", tile, &[grid]);
+    }
+    writer.set_primary(grid);
+    let bytes = writer.finish();
+
+    let t_info = Instant::now();
+    let info = heifer::read_info(&bytes).unwrap();
+    let info_elapsed = t_info.elapsed();
+    assert_eq!((info.width, info.height, info.bit_depth), (1024, 1024, 8));
+    assert_eq!(heifer::read_info_reader(Cursor::new(&bytes)).unwrap(), info);
+    assert!(
+        info_elapsed.as_secs() < 5,
+        "read_info on 4096-tile grid took {info_elapsed:?}"
+    );
+
+    let cancelled = DecodeControl::new();
+    cancelled.cancel();
+    let opts = Options::new().with_max_threads(2);
+    assert!(matches!(
+        heifer::decode_with_control(&bytes, &opts, &cancelled),
+        Err(Error::Cancelled)
+    ));
+
+    let t_dec = Instant::now();
+    let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+    let dec_elapsed = t_dec.elapsed();
+    assert_eq!((img.width, img.height), (1024, 1024));
+    assert!(
+        dec_elapsed.as_secs() < 15,
+        "decode_rgba8 on 4096-tile grid took {dec_elapsed:?}"
+    );
+
+    let preview = heifer::decode_preview_rgba8(
+        &bytes,
+        &PreviewOptions::new(64, 64).with_decode_options(opts),
+    )
+    .unwrap();
+    assert_eq!((preview.width, preview.height), (64, 64));
+}

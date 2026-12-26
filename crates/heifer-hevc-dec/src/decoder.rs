@@ -210,7 +210,8 @@ pub fn decode_picture_checked(
     options: DecodeOptions,
 ) -> Result<(Frame, HashCheck), Error> {
     let mut workspace = DecodeWorkspace::default();
-    let meta = decode_units_with_workspace(split_annex_b(stream), options, &mut workspace, false)?;
+    let meta =
+        decode_units_with_workspace(None, split_annex_b(stream), options, &mut workspace, false)?;
     let frame = if meta.has_crop {
         workspace.cropped
     } else {
@@ -226,7 +227,7 @@ pub fn decode_picture_into<'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(&'w Frame, HashCheck), Error> {
-    let meta = decode_units_with_workspace(split_annex_b(stream), options, workspace, false)?;
+    let meta = decode_units_with_workspace(None, split_annex_b(stream), options, workspace, false)?;
     let frame = if meta.has_crop {
         &workspace.cropped
     } else {
@@ -253,7 +254,42 @@ pub fn decode_units_view_into<'n, 'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
-    let meta = decode_units_with_workspace(units, options, workspace, true)?;
+    let meta = decode_units_with_workspace(None, units, options, workspace, true)?;
+    let view = if meta.is_u8 {
+        DecodedFrameView::U8(&workspace.frame8, meta.crop)
+    } else {
+        DecodedFrameView::U16(&workspace.recon.frame, meta.crop)
+    };
+    Ok((view, meta.check))
+}
+
+/// Parses base-layer parameter sets from an `hvcC` NAL unit list using the same NAL filter
+/// as [`decode_units_view_into`], so a container can cache them across grid tiles.
+#[doc(hidden)]
+pub fn parse_base_parameter_sets(units: &[Vec<u8>]) -> Result<ParameterSets, Error> {
+    let mut sets = ParameterSets::default();
+    for nal in units {
+        if !is_read(nal) {
+            continue;
+        }
+        let nal = NalUnit::parse(nal)?;
+        if nal.header.layer_id == 0 {
+            sets.add(&nal)?;
+        }
+    }
+    Ok(sets)
+}
+
+/// Like [`decode_units_view_into`], starting from already-parsed parameter sets (such as a shared
+/// `hvcC` box across grid tiles) so they are not re-parsed for every tile.
+#[doc(hidden)]
+pub fn decode_units_with_sets_view_into<'n, 'w>(
+    base_sets: &ParameterSets,
+    units: impl IntoIterator<Item = &'n [u8]>,
+    options: DecodeOptions,
+    workspace: &'w mut DecodeWorkspace,
+) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
+    let meta = decode_units_with_workspace(Some(base_sets), units, options, workspace, true)?;
     let view = if meta.is_u8 {
         DecodedFrameView::U8(&workspace.frame8, meta.crop)
     } else {
@@ -283,6 +319,7 @@ fn check_hash(
 const SLICE_START: usize = 1 << 16;
 
 fn decode_units_with_workspace<'n>(
+    base_sets: Option<&ParameterSets>,
     units: impl IntoIterator<Item = &'n [u8]>,
     options: DecodeOptions,
     ws: &mut DecodeWorkspace,
@@ -307,13 +344,28 @@ fn decode_units_with_workspace<'n>(
     nals.retain(|(_, nal)| nal.header.layer_id == 0);
     // Parameter sets are activated in stream order: those sent before the first slice are
     // used for the first picture (later ones may redefine the same IDs for following pictures).
-    let mut sets = ParameterSets::default();
-    for (_, nal) in nals
+    let has_leading_ps = nals
         .iter()
         .take_while(|(_, n)| !n.header.unit_type.is_slice())
-    {
-        sets.add(nal)?;
-    }
+        .any(|(_, n)| {
+            matches!(
+                n.header.unit_type,
+                NalUnitType::Vps | NalUnitType::Sps | NalUnitType::Pps
+            )
+        });
+    let sets: Cow<'_, ParameterSets> = match (base_sets, has_leading_ps) {
+        (Some(base), false) => Cow::Borrowed(base),
+        (base, _) => {
+            let mut owned = base.cloned().unwrap_or_default();
+            for (_, nal) in nals
+                .iter()
+                .take_while(|(_, n)| !n.header.unit_type.is_slice())
+            {
+                owned.add(nal)?;
+            }
+            Cow::Owned(owned)
+        }
+    };
 
     let mut state: Option<(Picture<'_>, ReconState<'_>)> = None;
     let mut previous: Option<SliceHeader> = None;
