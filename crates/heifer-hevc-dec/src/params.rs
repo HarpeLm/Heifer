@@ -3251,6 +3251,103 @@ pub(crate) mod tests {
         assert!(vps(7).is_err());
     }
 
+    /// `profile_tier_level(0, 0)`: only a level.
+    const LEVEL: (u32, u32) = (93, 8);
+
+    /// Four layers of which 0 and 2 stand alone, with every optional part of the extension.
+    #[test]
+    fn vps_extension_with_four_layers_in_two_trees() {
+        let parse = |last_rep_format: u32| {
+            let mut w = BitWriter::default();
+            w.bits(LEVEL.0, LEVEL.1);
+            // The IDs of the layers hold their view in 2 bits, then the dependency in 4.
+            w.bit(true).bits(0b0110_0000_0000_0000, 16).bits(2 - 1, 3);
+            w.bit(true)
+                .bits(0b00_0101, 6)
+                .bits(0b00_1010, 6)
+                .bits(0b01_0011, 6);
+            w.bits(3, 4).bits(0, 3).bits(4, 3).bits(2, 3).bits(6, 3); // view IDs
+            // Dependencies: layer 1 on 0, layer 3 on 2.
+            w.bit(true).bits(0b00, 2).bits(0b001, 3);
+            w.ue(1).bits(2, 2); // one added layer set, with both layers of the second tree
+            w.bit(true).bits(0, 4 * 3); // sub_layers_vps_max_minus1
+            w.bit(true).bits(0, 2 * 3); // max_tid_il_ref_pics_plus1
+            w.bit(true); // default_ref_layers_active_flag
+            w.ue(2).bit(false).bits(LEVEL.0, LEVEL.1); // one more profile_tier_level()
+            w.ue(1).bits(1, 2); // one added output layer set; the highest layer is output
+            w.bits(0, 2 * 2).bit(false); // set 1: two layers needed, alt_output_layer_flag
+            w.bits(0b11, 2).bits(0, 2 * 2); // set 2: both are output
+            w.bit(true).bits(0b10, 2).bits(0, 2); // set 3, on the layers of set 2: the first one
+            w.ue(2); // three formats, the last two with the chroma and depths of the first
+            w.bits(64, 16)
+                .bits(48, 16)
+                .bit(true)
+                .bits(1, 2)
+                .bits(2, 4)
+                .bits(1, 4)
+                .bit(false);
+            w.bits(32, 16)
+                .bits(24, 16)
+                .bit(false)
+                .bit(true)
+                .ue(0)
+                .ue(1)
+                .ue(2)
+                .ue(3);
+            w.bits(16, 16).bits(12, 16).bit(false).bit(false);
+            w.bit(true).bits(2, 2).bits(1, 2).bits(last_rep_format, 2);
+            w.bit(false).bit(true).bit(true); // poc_lsb_not_present_flag of layer 2 only
+            w.bits(0x2A5, 10);
+            let data = w.finish();
+            let mut r = BitReader::new(&data);
+            let mut included = vec![false; 20];
+            (included[0], included[5]) = (true, true);
+            let extension = parse_vps_extension(&mut r, true, 3, 0, 1, &[included])?;
+            assert_eq!(r.bits(10), Ok(0x2A5));
+            Ok(extension)
+        };
+        let ext = parse(0).unwrap();
+        assert_eq!(ext.layer_ids, [0, 5, 10, 19]);
+        assert_eq!(ext.view_order_idx, [0, 1, 2, 3]);
+        assert_eq!(ext.view_ids, [0, 4, 2, 6]);
+        assert_eq!(ext.direct_ref_layers, [vec![], vec![0], vec![], vec![10]]);
+        assert!(ext.default_ref_layers_active_flag && ext.vps_poc_lsb_aligned_flag);
+        assert_eq!(ext.poc_lsb_not_present, [false, false, true, false]);
+        assert_eq!(ext.layer_rep_format_idx, [0, 2, 1, 0]);
+        let format = ext.rep_format_for_layer(10).unwrap();
+        assert_eq!(format.conf_win_offsets, [0, 1, 2, 3]);
+        assert_eq!((format.bit_depth_luma, format.bit_depth_chroma), (10, 9));
+        assert!(matches!(parse(3), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn vps_extension_with_an_output_set_added_to_two_layers() {
+        // Two kinds of dimensions in the 6 bits of the layer ID, the first one of `first` bits.
+        let parse = |first: u32| {
+            let mut w = BitWriter::default();
+            w.bits(LEVEL.0, LEVEL.1);
+            w.bit(true)
+                .bits(0b0110_0000_0000_0000, 16)
+                .bits(first - 1, 3);
+            w.bit(false).bits(0, 4); // no layer_id_in_nuh, no view ID
+            w.bit(true).bit(false).bit(false).bit(false); // layer 1 on layer 0
+            w.ue(1).ue(1).bits(2, 2); // one added output layer set, whose layers are told
+            w.bits(0b01, 2).bits(0, 2).bit(false); // the second one, which needs the first one
+            w.bits(0b10, 2).bits(0, 1); // the first one alone
+            w.ue(0).bits(64, 16).bits(48, 16).bit(true).bits(1, 2);
+            w.bits(0, 8).bit(false);
+            w.bit(false).bit(true).bits(0x2A5, 10);
+            let data = w.finish();
+            let mut r = BitReader::new(&data);
+            let extension = parse_vps_extension(&mut r, true, 1, 0, 1, &[vec![true, true]])?;
+            assert_eq!(r.bits(10), Ok(0x2A5));
+            Ok(extension)
+        };
+        // Without view IDs, those of the layers.
+        assert_eq!(parse(5).unwrap().view_ids, [0, 1]);
+        assert!(matches!(parse(6), Err(Error::Invalid(_))));
+    }
+
     const VPS: u8 = 32;
     const SPS: u8 = 33;
     const PPS: u8 = 34;
