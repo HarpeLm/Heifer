@@ -31,6 +31,16 @@ fn encode_grey(value: u16, transfer: u16) -> Vec<u8> {
 /// Encodes a uniform 32×32 grey picture whose colour information is written only in the HEVC
 /// VUI (as some HDR encoders do), with an optional `nclx` property.
 fn encode_grey_vui(value: u8, colour: (u8, u8, u8), nclx: Option<(u16, u16)>) -> Vec<u8> {
+    encode_grey_vui_in(value, colour, nclx, false)
+}
+
+/// The same picture, as the only tile of a grid if `grid` is true.
+fn encode_grey_vui_in(
+    value: u8,
+    colour: (u8, u8, u8),
+    nclx: Option<(u16, u16)>,
+    grid: bool,
+) -> Vec<u8> {
     const SIZE: u32 = 32;
     let luma = [value; (SIZE * SIZE) as usize];
     let chroma = [128u8; (SIZE / 2 * SIZE / 2) as usize];
@@ -55,7 +65,10 @@ fn encode_grey_vui(value: u8, colour: (u8, u8, u8), nclx: Option<(u16, u16)>) ->
         matrix: 6,
         full_range: true,
     });
-    let id = writer.add_image(&spec);
+    let mut id = writer.add_image(&spec);
+    if grid {
+        id = writer.add_grid(1, 1, SIZE, SIZE, &[id], None, None);
+    }
     writer.set_primary(id);
     writer.finish()
 }
@@ -231,8 +244,15 @@ fn nclx_transfer_wins_over_the_vui() {
 fn sdr_video_transfers_of_photos_are_read_as_srgb() {
     let srgb = |vui, nclx| decode_srgb(&encode_grey_vui(100, vui, nclx)).unwrap().data;
     let coded = srgb((2, 2, 6), None);
-    // Older Samsung phones: only the VUI, of PAL video.
-    assert_eq!(srgb((5, 6, 6), None), coded);
+    // Older Samsung phones: a grid, and only the VUI of its tiles, of PAL video.
+    let tile = |vui| {
+        let bytes = encode_grey_vui_in(100, vui, None, true);
+        decode_srgb(&bytes).unwrap().data
+    };
+    assert_eq!(tile((5, 6, 6)), coded);
+    // The VUI still counts for a single picture, and for HDR tiles.
+    assert!(srgb((9, 14, 9), None)[0] > coded[0] + 5);
+    assert_ne!(tile((9, 16, 9)), coded);
     for transfer in [1, 6, 14, 15] {
         assert_eq!(srgb((2, 2, 6), Some((1, transfer))), coded, "{transfer}");
         assert_eq!(
