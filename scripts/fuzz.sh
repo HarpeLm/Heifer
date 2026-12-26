@@ -61,6 +61,16 @@ done
 # Small x265 streams with B frames, lossless and AMP, and the test data of the crates.
 seed hevc "$ROOT/fuzz/inter-seeds"
 seed hevc "$ROOT/crates/heifer-hevc-dec/tests/data"
+# The random streams are one file, whose layout tests/generated.rs gives: one input for each.
+rm -f corpus/hevc/generated.bin
+python3 - "$ROOT/crates/heifer-hevc-dec/tests/data/generated.bin" corpus/hevc <<'EOF'
+import pathlib, sys
+data, n = pathlib.Path(sys.argv[1]).read_bytes(), 0
+while data:
+    end = 12 + int.from_bytes(data[:4], "big")
+    pathlib.Path(sys.argv[2], f"generated-{n}").write_bytes(data[12:end])
+    data, n = data[end:], n + 1
+EOF
 for t in decode container parallel info image_decoder preview gain_map; do
   seed "$t" "$ROOT/crates/heifer/tests/data"
 done
