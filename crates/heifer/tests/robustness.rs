@@ -1024,3 +1024,228 @@ fn many_tile_grid_with_many_references_and_large_hvcc_stays_fast() {
     .unwrap();
     assert_eq!((preview.width, preview.height), (64, 64));
 }
+
+/// Regression for the remaining `hvcC` / `auxl` / `iovl` quadratic paths found in pre-1.11 review:
+/// 1. 4,096-tile grid with VUI `matrix_coeffs = 12` (no `nclx`) and a bloated shared `hvcC`.
+/// 2. 4,096-tile grid with per-tile HEVC alpha (`direct_alpha_item`) and a bloated shared `hvcC`.
+/// 3. `iovl` repeating the same item 65,535 times in `read_info` and cancelled preview.
+/// 4. Repeated tile (4,096×) with 20,000 non-alpha `auxl` references.
+/// 5. 3-level nested grid with `max_threads = 6` (must not multiply threads).
+/// 6. Cancelled `DecodeControl` during PQ (`transfer = 16`) tone mapping and preview.
+#[test]
+fn adversarial_hvcc_vui_alpha_iovl_nested_and_pq_cancel() {
+    use heifer::{DecodeControl, Error, Options, PreviewOptions};
+    use std::time::Instant;
+
+    let bloat_config = |pic: &EncodedPicture| {
+        let mut nals = Vec::with_capacity(pic.parameter_sets.len() * 40);
+        for _ in 0..40 {
+            nals.extend(pic.parameter_sets.iter().cloned());
+        }
+        HevcConfig::new(pic.profile_idc, pic.level_idc, pic.chroma_format, 8, nals)
+    };
+
+    let opts = Options::new().with_max_threads(2);
+
+    // 1. VUI matrix_coeffs = 12 (chromaticity-derived), no `nclx`, 4,096 tiles, bloated `hvcC`.
+    {
+        let y = vec![128u8; 16 * 16];
+        let c = vec![128u8; 8 * 8];
+        let mut enc_cfg = EncoderConfig::default();
+        enc_cfg.colour = (1, 13, 12);
+        let pic = encode_picture(
+            16,
+            16,
+            Planes {
+                y: &y,
+                chroma: Some((&c, &c)),
+            },
+            &enc_cfg,
+        )
+        .unwrap();
+        let cfg = bloat_config(&pic);
+        let mut w = HeifWriter::new();
+        let mut tiles = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let mut s = ImageSpec::new(16, 16, cfg.clone(), &pic.slices);
+            s.hidden = true;
+            tiles.push(w.add_image(&s));
+        }
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(
+            t.elapsed().as_secs() < 15,
+            "VUI matrix 12 4096-tile decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 2. Per-tile HEVC alpha (`direct_alpha_item`) on 4,096 tiles with bloated shared `hvcC`.
+    {
+        let pic = grey(16, 16);
+        let cfg = bloat_config(&pic);
+        let mut w = HeifWriter::new();
+        let mut tile_spec = ImageSpec::new(16, 16, cfg.clone(), &pic.slices);
+        tile_spec.hidden = true;
+        let tile = w.add_image(&tile_spec);
+        let mut alpha_spec = ImageSpec::new(16, 16, cfg, &pic.slices);
+        alpha_spec.auxiliary_type = Some(ALPHA_URN);
+        alpha_spec.hidden = true;
+        w.add_alpha(tile, &alpha_spec);
+        let tiles = vec![tile; 4096];
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(img.has_alpha);
+        assert!(
+            t.elapsed().as_secs() < 15,
+            "per-tile alpha 4096-tile decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 3. `iovl` naming the same item 65,535 times: `read_info` fast, preview honours cancel.
+    {
+        let pic = grey(16, 16);
+        let cfg = bloat_config(&pic);
+        let mut w = HeifWriter::new();
+        let mut s = ImageSpec::new(16, 16, cfg, &pic.slices);
+        s.hidden = true;
+        let tile = w.add_image(&s);
+        let layers = vec![(tile, 0, 0); 65_535];
+        let _iovl = w.add_overlay(16, 16, [0, 0, 0, 65535], &layers, None);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let info = heifer::read_info(&bytes).unwrap();
+        assert_eq!((info.width, info.height, info.bit_depth), (16, 16, 8));
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "read_info on 65535-input iovl took {:?}",
+            t.elapsed()
+        );
+
+        let cancelled = DecodeControl::new();
+        cancelled.cancel();
+        let t_cancel = Instant::now();
+        let res = heifer::decode_preview_rgba8_with_control(
+            &bytes,
+            &PreviewOptions::new(16, 16).with_decode_options(opts),
+            &cancelled,
+        );
+        assert!(matches!(res, Err(Error::Cancelled)));
+        assert!(
+            t_cancel.elapsed().as_secs() < 2,
+            "cancelled preview on iovl took {:?}",
+            t_cancel.elapsed()
+        );
+    }
+
+    // 4. Repeated tile (4,096×) + 20,000 non-alpha `auxl` references: `alpha_item` cached.
+    {
+        let pic = grey(16, 16);
+        let cfg = HevcConfig::new(
+            pic.profile_idc,
+            pic.level_idc,
+            pic.chroma_format,
+            8,
+            pic.parameter_sets.clone(),
+        );
+        let mut w = HeifWriter::new();
+        let mut tile_spec = ImageSpec::new(16, 16, cfg.clone(), &pic.slices);
+        tile_spec.hidden = true;
+        let tile = w.add_image(&tile_spec);
+        let mut dummy_aux = ImageSpec::new(16, 16, cfg, &pic.slices);
+        dummy_aux.auxiliary_type = Some("urn:example:not-alpha");
+        dummy_aux.hidden = true;
+        let aux_id = w.add_image(&dummy_aux);
+        for _ in 0..20_000 {
+            w.add_reference(*b"auxl", aux_id, &[tile]);
+        }
+        let tiles = vec![tile; 4096];
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(!img.has_alpha);
+        assert!(
+            t.elapsed().as_secs() < 15,
+            "4096-tile + 20000 non-alpha auxl took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 5. 3-level nested grid with `max_threads = 6` must decode cleanly without thread explosion.
+    {
+        let pic = grey(16, 16);
+        let mut w = HeifWriter::new();
+        let mut s = spec(16, 16, &pic, None);
+        s.hidden = true;
+        let tile = w.add_image(&s);
+        let g1 = w.add_hidden_grid(2, 2, 32, 32, &[tile; 4], None);
+        let g2 = w.add_hidden_grid(2, 2, 64, 64, &[g1; 4], None);
+        let g3 = w.add_grid(2, 2, 128, 128, &[g2; 4], None, None);
+        w.set_primary(g3);
+        let bytes = w.finish();
+
+        let img = heifer::decode_rgba8(&bytes, &Options::new().with_max_threads(6)).unwrap();
+        assert_eq!((img.width, img.height), (128, 128));
+        let preview = heifer::decode_preview_rgba8(
+            &bytes,
+            &PreviewOptions::new(64, 64).with_decode_options(Options::new().with_max_threads(6)),
+        )
+        .unwrap();
+        assert_eq!((preview.width, preview.height), (64, 64));
+    }
+
+    // 6. Cancelled `DecodeControl` during PQ (`transfer = 16`) `decode_srgb_rgba8_with_control`.
+    {
+        let y = vec![128u8; 64 * 64];
+        let c = vec![128u8; 32 * 32];
+        let mut enc_cfg = EncoderConfig::default();
+        enc_cfg.colour = (9, 16, 9); // Rec.2020 + PQ
+        let pic = encode_picture(
+            64,
+            64,
+            Planes {
+                y: &y,
+                chroma: Some((&c, &c)),
+            },
+            &enc_cfg,
+        )
+        .unwrap();
+        let mut w = HeifWriter::new();
+        let id = w.add_image(&spec(64, 64, &pic, None));
+        w.set_primary(id);
+        let bytes = w.finish();
+
+        // Cancel once decode finishes, right before/during PQ tone mapping via progress callback
+        // or pre-cancelled control.
+        let cancelled = DecodeControl::new();
+        cancelled.cancel();
+        assert!(matches!(
+            heifer::decode_srgb_rgba8_with_control(&bytes, &opts, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            heifer::decode_preview_rgba8_with_control(
+                &bytes,
+                &PreviewOptions::new(32, 32).with_decode_options(opts),
+                &cancelled,
+            ),
+            Err(Error::Cancelled)
+        ));
+    }
+}

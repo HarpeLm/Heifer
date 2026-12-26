@@ -18,10 +18,11 @@ use heifer_isobmff::{FourCC, HeifFile, ItemId};
 use crate::color::frame_view_to_rgba_strided_with_scratch;
 use crate::{
     Damage, DecodeControl, Error, GridTransform, GridWorkspace, HevcConfigCache, Image, InGrid,
-    MAX_DEPTH, MAX_PIXELS, Options, Sample, alpha_is_aligned, alpha_item, attach_alpha_image,
-    check_size, check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled,
-    decode_item_in, decode_plain_tile, format, fusable_grid_transforms, grid_tiles, item_has_alpha,
-    item_info, to_srgb_with_options, unpremultiply,
+    MAX_DEPTH, MAX_PIXELS, Options, Sample, alpha_is_aligned_cached, alpha_item_cached,
+    attach_alpha_image, check_size, check_tiles, colour_for_inputs, damaged_pixel,
+    decode_item_controlled, decode_item_in, decode_plain_tile, format, fusable_grid_transforms,
+    grid_tiles_cached, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
+    unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -147,7 +148,7 @@ pub(crate) fn decode_preview_from_file_controlled(
     if let Some(c) = control {
         c.check()?;
     }
-    let info = item_info(file, id)?;
+    let info = item_info_controlled(file, id, control)?;
     let (dst_w, dst_h) = fit_dimensions(
         info.width,
         info.height,
@@ -159,11 +160,11 @@ pub(crate) fn decode_preview_from_file_controlled(
     if let Some(preview) =
         decode_grid_preview(file, id, 0, (dst_w, dst_h), options, control, false)?
     {
-        return finish_preview(file, id, preview, options);
+        return finish_preview(file, id, preview, options, control);
     }
 
     let decoded: Image<u8> = decode_item_controlled(file, id, 0, &options.decode, control)?;
-    finish_preview(file, id, shrink(decoded, options), options)
+    finish_preview(file, id, shrink(decoded, options), options, control)
 }
 
 /// Downscales an image to the size that `options` ask for.
@@ -186,9 +187,10 @@ fn finish_preview(
     id: ItemId,
     preview: Image<u8>,
     options: &PreviewOptions,
+    control: Option<&DecodeControl>,
 ) -> Result<Image<u8>, Error> {
     if options.to_srgb {
-        to_srgb_with_options(file, id, preview, &options.decode)
+        to_srgb_with_options_controlled(file, id, preview, &options.decode, control)
     } else {
         Ok(preview)
     }
@@ -321,17 +323,18 @@ fn decode_grid_preview(
     if file.item(id)?.item_type != FourCC(*b"grid") {
         return Ok(None);
     }
+    let cache = HevcConfigCache::new(file);
     let is_alpha = is_alpha || crate::is_alpha_item(file, id)?;
-    let alpha = alpha_item(file, id)?;
+    let alpha = alpha_item_cached(file, id, Some(&cache))?;
     if let Some(alpha) = alpha
-        && !alpha_is_aligned(file, id, alpha)?
+        && !alpha_is_aligned_cached(file, id, alpha, control, Some(&cache))?
     {
         return Ok(None);
     }
     let Some((crop, xform)) = fusable_grid_transforms(file, id)? else {
         return Ok(None);
     };
-    let grid = grid_tiles(file, id, depth)?;
+    let grid = grid_tiles_cached(file, id, depth, control, Some(&cache))?;
     let (tw, th) = grid.tile;
     let (grid_w, grid_h) = grid.output;
     check_size(grid_w, grid_h, options.max_canvas_pixels())?;
@@ -386,7 +389,6 @@ fn decode_grid_preview(
         }
     }
 
-    let cache = HevcConfigCache::new(file);
     check_tiles(
         file,
         visible.iter().map(|work| work.tile_id),
@@ -394,6 +396,14 @@ fn decode_grid_preview(
         control,
         Some(&cache),
     )?;
+
+    let threads = options.decode.threads();
+    let total = visible.len();
+    let tile_options = if threads > 1 && total > 1 {
+        options.decode.with_max_threads(1)
+    } else {
+        options.decode
+    };
 
     let has_alpha = AtomicBool::new(false);
     // Leaves the pixels of a tile in the workspace, and returns their width.
@@ -406,8 +416,14 @@ fn decode_grid_preview(
                 alpha: is_alpha,
                 hevc_cache: Some(&cache),
             };
-            let (id, options) = (work.tile_id, &options.decode);
-            let tile: Image<u8> = decode_item_in(file, id, depth + 1, options, control, within)?;
+            let tile: Image<u8> = decode_item_in(
+                file,
+                work.tile_id,
+                depth + 1,
+                &tile_options,
+                control,
+                within,
+            )?;
             let size = (tile.width, tile.height);
             if size != (tw, th) && size != (src_w, src_h) {
                 return Err(Error::Invalid(
@@ -461,9 +477,7 @@ fn decode_grid_preview(
     };
 
     let mut accum = Accums::new(out_w, out_h, dst_w, dst_h);
-    let threads = options.decode.threads();
 
-    let total = visible.len();
     if threads <= 1 || total <= 1 {
         let mut ws = GridWorkspace::<u8>::default();
         if let Some(c) = control {
@@ -593,10 +607,11 @@ fn decode_grid_preview(
     let data = with_accums!(accum, a => accum_to_rgba8(a));
     let mut grid_alpha = has_alpha.into_inner();
     if !grid_alpha && !grid.plain {
-        grid_alpha = grid
-            .items
-            .iter()
-            .any(|&t| item_has_alpha(file, t, depth + 1).unwrap_or(false));
+        let mut seen = std::collections::HashSet::new();
+        grid_alpha = grid.items.iter().any(|&t| {
+            seen.insert(t)
+                && item_has_alpha_inner(file, t, depth + 1, control, Some(&cache)).unwrap_or(false)
+        });
     }
     let mut preview = Image::new(dst_w, dst_h, 8, grid_alpha, data);
     if let Some(alpha) = alpha {

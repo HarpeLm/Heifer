@@ -59,7 +59,8 @@
 - **`--color-space` and `--tone-map` (CLI)**: the pixels were turned but the EXIF orientation kept: viewers turned them twice.
 - **`--gain-map` (CLI)**: also writes ISO 21496-1 gain maps.
 - **CMYK profiles (`heifer`)**: neither written to nor used for RGB images: macOS did not open HEIC files made from CMYK JPEG ones.
-- **Many-tile grids (`heifer`, `heifer-isobmff`, `heifer-hevc-dec`)**: item references (`iref`) are now indexed at parse time instead of scanned linearly per tile, `hvcC` parameter sets are parsed once per `ipco` property instead of once per tile, and `DecodeControl` cancellation is propagated inside grid and preview tiles as well as derived-image graph checks.
+- **Many-tile grids, overlays and `DecodeControl` (`heifer`, `heifer-isobmff`, `heifer-hevc-dec`)**: item references (`iref`) are indexed at parse time, shared `hvcC` parameter sets and per-item alpha lookups are cached with a strict memory cap (up to 64 `ParameterSets`, zero allocation for unshared `hvcC` boxes) across `read_info`, VUI matrix resolution (12/13/14), per-tile alpha and `iovl` inputs (deduplicated), nested grids no longer multiply `max_threads`, and `DecodeControl` cancellation and `max_threads` are honoured inside grid and preview tiles, `item_info` in previews, ICC conversions and PQ/HLG tone mapping.
+- **HEVC residual context and inverse transform attribution (`heifer-hevc-dec`)**: added `NOTICE` files crediting `heic-rs` (Copyright (c) 2026 Thomas Braun, MIT) for code introduced in commit `d7e70834` (shipped in `v0.3.17`–`v1.10.0`), and rewrote the affected `syntax.rs` and `recon.rs` code from ITU-T H.265.
 - **10-bit sequences (CLI)**: samples were rounded down.
 
 ## 1.10.0 - 2026-12-24

@@ -14,9 +14,19 @@
 //! Files that carry no ICC profile but `nclx` colour information are converted from those
 //! primaries and transfer function instead.
 
-use crate::Error;
+use crate::control::ControlExt as _;
 use crate::hdr::{Linearizer, Transfer};
 use crate::image::{Image, Sample};
+use crate::{DecodeControl, Error};
+
+/// Pixels processed between cancellation checks inside colour conversion loops.
+const CANCEL_CHECK_INTERVAL: usize = 16_384;
+
+fn default_color_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 16)
+}
 
 /// The sRGB white point (D65), as XYZ with Y = 1.
 const D65: [f32; 3] = [0.950_456, 1.0, 1.089_058];
@@ -524,8 +534,13 @@ fn convert<S: Sample>(
     image: &mut Image<S>,
     matrix: [[f32; 3]; 3],
     target: TargetColorSpace,
+    max_threads: usize,
+    control: Option<&DecodeControl>,
     curve: impl Fn(usize, f32) -> f32,
-) {
+) -> Result<(), Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let max = u32::from(image.max_value());
     let in_scale = 1.0 / max as f32;
     // Linearising the code values through a table is much cheaper than a power per sample,
@@ -543,9 +558,7 @@ fn convert<S: Sample>(
     });
 
     let threads = if image.data.len() >= 256 * 1024 {
-        std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .clamp(1, 16)
+        max_threads.clamp(1, 16)
     } else {
         1
     };
@@ -569,7 +582,12 @@ fn convert<S: Sample>(
             })
             .collect();
         let run_chunk = |chunk: &mut [S]| {
-            for pixel in chunk.chunks_exact_mut(4) {
+            for (i, pixel) in chunk.chunks_exact_mut(4).enumerate() {
+                if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                    && control.is_some_and(DecodeControl::is_cancelled)
+                {
+                    return;
+                }
                 let r = luts_q[0][usize::from(pixel[0].to_u16())];
                 let g = luts_q[1][usize::from(pixel[1].to_u16())];
                 let b = luts_q[2][usize::from(pixel[2].to_u16())];
@@ -595,12 +613,20 @@ fn convert<S: Sample>(
                 }
             });
         }
-        return;
+        if let Some(c) = control {
+            c.check()?;
+        }
+        return Ok(());
     }
 
     let encode = TargetEncoder::new(image.max_value(), target);
     let run_chunk = |chunk: &mut [S]| {
-        for pixel in chunk.chunks_exact_mut(4) {
+        for (i, pixel) in chunk.chunks_exact_mut(4).enumerate() {
+            if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                && control.is_some_and(DecodeControl::is_cancelled)
+            {
+                return;
+            }
             let linear = [
                 luts[0][usize::from(pixel[0].to_u16())],
                 luts[1][usize::from(pixel[1].to_u16())],
@@ -623,6 +649,10 @@ fn convert<S: Sample>(
             }
         });
     }
+    if let Some(c) = control {
+        c.check()?;
+    }
+    Ok(())
 }
 
 /// Converts an image to sRGB using `nclx` colour information, optionally using container
@@ -650,11 +680,41 @@ pub(crate) fn from_primaries_to<S: Sample>(
     peak_nits: Option<f32>,
     target: TargetColorSpace,
 ) -> Result<(), Error> {
+    from_primaries_to_controlled(
+        image,
+        primaries,
+        transfer,
+        peak_nits,
+        target,
+        default_color_threads(),
+        None,
+    )
+}
+
+pub(crate) fn from_primaries_to_controlled<S: Sample>(
+    image: &mut Image<S>,
+    primaries: u16,
+    transfer: u16,
+    peak_nits: Option<f32>,
+    target: TargetColorSpace,
+    max_threads: usize,
+    control: Option<&DecodeControl>,
+) -> Result<(), Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let matrix = primaries_matrix(primaries, target)
         .ok_or_else(|| Error::Unsupported(format!("colour primaries {primaries}")))?;
     if matches!(transfer, 16 | 18) {
-        tone_map(image, matrix, transfer, peak_nits, target);
-        return Ok(());
+        return tone_map(
+            image,
+            matrix,
+            transfer,
+            peak_nits,
+            target,
+            max_threads,
+            control,
+        );
     }
     let curve = transfer_curve(transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
@@ -666,8 +726,9 @@ pub(crate) fn from_primaries_to<S: Sample>(
         // Already in the target RGB space: do not pay for a conversion, leave samples untouched.
         return Ok(());
     }
-    convert(image, matrix, target, |_, x| curve.apply(x));
-    Ok(())
+    convert(image, matrix, target, max_threads, control, |_, x| {
+        curve.apply(x)
+    })
 }
 
 /// Converts a PQ (16) or HLG (18) image to sRGB for an SDR display: linearise on the scale where
@@ -683,19 +744,27 @@ fn tone_map<S: Sample>(
     transfer: u16,
     peak_nits: Option<f32>,
     target: TargetColorSpace,
-) {
+    max_threads: usize,
+    control: Option<&DecodeControl>,
+) -> Result<(), Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     const KNEE: f32 = 0.5;
     let max = image.max_value();
     let linearizer = Linearizer::new(Transfer::from_nclx(Some(transfer)), max);
     let peak = match peak_nits {
         Some(nits) if nits > 0.0 => nits / 203.0,
         _ => {
-            let brightest = image
-                .data
-                .chunks_exact(4)
-                .map(|p| p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()))
-                .max()
-                .unwrap_or(0);
+            let mut brightest = 0u16;
+            for (i, p) in image.data.chunks_exact(4).enumerate() {
+                if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                    && let Some(c) = control
+                {
+                    c.check()?;
+                }
+                brightest = brightest.max(p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()));
+            }
             linearizer.apply([brightest; 3])[0]
         }
     };
@@ -711,19 +780,47 @@ fn tone_map<S: Sample>(
         }
     };
     let encode = TargetEncoder::new(max, target);
-    for pixel in image.data.chunks_exact_mut(4) {
-        let linear = linearizer.apply([pixel[0].to_u16(), pixel[1].to_u16(), pixel[2].to_u16()]);
-        let largest = linear[0].max(linear[1]).max(linear[2]);
-        let scale = if largest > 0.0 {
-            curve(largest) / largest
-        } else {
-            0.0
-        };
-        let mixed = mul(matrix, linear.map(|v| v * scale));
-        pixel[0] = S::from_u16(encode.encode(mixed[0]));
-        pixel[1] = S::from_u16(encode.encode(mixed[1]));
-        pixel[2] = S::from_u16(encode.encode(mixed[2]));
+    let threads = if image.data.len() >= 256 * 1024 {
+        max_threads.clamp(1, 16)
+    } else {
+        1
+    };
+    let run_chunk = |chunk: &mut [S]| {
+        for (i, pixel) in chunk.chunks_exact_mut(4).enumerate() {
+            if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                && control.is_some_and(DecodeControl::is_cancelled)
+            {
+                return;
+            }
+            let linear =
+                linearizer.apply([pixel[0].to_u16(), pixel[1].to_u16(), pixel[2].to_u16()]);
+            let largest = linear[0].max(linear[1]).max(linear[2]);
+            let scale = if largest > 0.0 {
+                curve(largest) / largest
+            } else {
+                0.0
+            };
+            let mixed = mul(matrix, linear.map(|v| v * scale));
+            pixel[0] = S::from_u16(encode.encode(mixed[0]));
+            pixel[1] = S::from_u16(encode.encode(mixed[1]));
+            pixel[2] = S::from_u16(encode.encode(mixed[2]));
+        }
+    };
+    if threads <= 1 {
+        run_chunk(&mut image.data);
+    } else {
+        let pixels = image.data.len() / 4;
+        let chunk_pixels = pixels.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for chunk in image.data.chunks_mut(chunk_pixels * 4) {
+                scope.spawn(move || run_chunk(chunk));
+            }
+        });
     }
+    if let Some(c) = control {
+        c.check()?;
+    }
+    Ok(())
 }
 
 /// A parsed RGB, grey, CMYK or Lab ICC profile: matrix/TRC, or a LUT-based transform to the PCS.
@@ -827,26 +924,46 @@ impl Profile {
         self.to_target(image, TargetColorSpace::Srgb);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
+        let _ = self.to_target_controlled(image, target, default_color_threads(), None);
+    }
+
+    pub(crate) fn to_target_controlled<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        target: TargetColorSpace,
+        max_threads: usize,
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
         match self {
-            Self::MatrixTrc(profile) => profile.to_target(image, target),
-            Self::Lut(profile) => profile.to_target(image, target),
+            Self::MatrixTrc(profile) => {
+                profile.to_target_controlled(image, target, max_threads, control)
+            }
+            Self::Lut(profile) => profile.to_target_controlled(image, target, control),
         }
     }
 
-    pub(crate) fn to_output_profile<S: Sample>(
+    pub(crate) fn to_output_profile_controlled<S: Sample>(
         &self,
         image: &mut Image<S>,
         output: &OutputProfile,
         black_point_compensation: bool,
-    ) {
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
         match self {
-            Self::MatrixTrc(profile) => {
-                profile.to_output_profile(image, output, black_point_compensation);
-            }
-            Self::Lut(profile) => {
-                profile.to_output_profile(image, output, black_point_compensation);
-            }
+            Self::MatrixTrc(profile) => profile.to_output_profile_controlled(
+                image,
+                output,
+                black_point_compensation,
+                control,
+            ),
+            Self::Lut(profile) => profile.to_output_profile_controlled(
+                image,
+                output,
+                black_point_compensation,
+                control,
+            ),
         }
     }
 }
@@ -943,8 +1060,12 @@ impl OutputProfile {
         image: &mut Image<S>,
         src_bp_y: f32,
         bpc: bool,
+        control: Option<&DecodeControl>,
         to_xyz_d50: impl Fn(&[S]) -> [f32; 3],
-    ) {
+    ) -> Result<(), Error> {
+        if let Some(c) = control {
+            c.check()?;
+        }
         let max = image.max_value();
         let max_f = f32::from(max);
         let dst_bp_y = match self {
@@ -980,7 +1101,12 @@ impl OutputProfile {
                 } else {
                     *xyz_d50_to_rgb
                 };
-                for px in image.data.chunks_exact_mut(4) {
+                for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+                    if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                        && let Some(c) = control
+                    {
+                        c.check()?;
+                    }
                     let xyz = apply_bpc(to_xyz_d50(px));
                     let rgb = mul(m, xyz);
                     px[0] = S::from_u16(
@@ -995,7 +1121,12 @@ impl OutputProfile {
                 }
             }
             Self::Lut { lut, .. } => {
-                for px in image.data.chunks_exact_mut(4) {
+                for (i, px) in image.data.chunks_exact_mut(4).enumerate() {
+                    if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                        && let Some(c) = control
+                    {
+                        c.check()?;
+                    }
                     let xyz = apply_bpc(to_xyz_d50(px));
                     let mut value = match lut.pcs {
                         Pcs::Xyz => [
@@ -1040,9 +1171,14 @@ impl OutputProfile {
                 }
             }
         }
+        Ok(())
     }
 }
 
+#[cfg_attr(
+    not(any(feature = "tiff", feature = "webp", feature = "png")),
+    allow(dead_code)
+)]
 pub(crate) fn from_primaries_to_output_profile<S: Sample>(
     image: &mut Image<S>,
     primaries: u16,
@@ -1051,20 +1187,44 @@ pub(crate) fn from_primaries_to_output_profile<S: Sample>(
     output: &OutputProfile,
     bpc: bool,
 ) -> Result<(), Error> {
+    from_primaries_to_output_profile_controlled(
+        image,
+        primaries,
+        transfer,
+        peak_nits,
+        output,
+        bpc,
+        default_color_threads(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn from_primaries_to_output_profile_controlled<S: Sample>(
+    image: &mut Image<S>,
+    primaries: u16,
+    transfer: u16,
+    peak_nits: Option<f32>,
+    output: &OutputProfile,
+    bpc: bool,
+    max_threads: usize,
+    control: Option<&DecodeControl>,
+) -> Result<(), Error> {
     if matches!(transfer, 16 | 18) {
-        from_primaries_to(
+        from_primaries_to_controlled(
             image,
             primaries,
             transfer,
             peak_nits,
             TargetColorSpace::Srgb,
+            max_threads,
+            control,
         )?;
         let srgb = Profile::MatrixTrc(MatrixTrc {
             curves: [Curve::Srgb, Curve::Srgb, Curve::Srgb],
             to_xyz_d65: Some(inv3(XYZ_TO_SRGB)),
         });
-        srgb.to_output_profile(image, output, bpc);
-        return Ok(());
+        return srgb.to_output_profile_controlled(image, output, bpc, control);
     }
     let curve = transfer_curve(transfer)
         .ok_or_else(|| Error::Unsupported(format!("transfer characteristics {transfer}")))?;
@@ -1073,15 +1233,14 @@ pub(crate) fn from_primaries_to_output_profile<S: Sample>(
     let to_xyz_d50 = compose(adapt(D65, D50), compose(inv3(XYZ_TO_SRGB), to_srgb_m));
     let max_f = f32::from(image.max_value());
     let scale = 1.0 / max_f;
-    output.encode_from_xyz_d50(image, 0.0, bpc, |px| {
+    output.encode_from_xyz_d50(image, 0.0, bpc, control, |px| {
         let lin = [
             curve.apply(f32::from(px[0].to_u16()) * scale),
             curve.apply(f32::from(px[1].to_u16()) * scale),
             curve.apply(f32::from(px[2].to_u16()) * scale),
         ];
         mul(to_xyz_d50, lin)
-    });
-    Ok(())
+    })
 }
 
 impl MatrixTrc {
@@ -1124,20 +1283,29 @@ impl MatrixTrc {
     }
 
     /// Converts the image's samples to `target` in place.
-    fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
+    fn to_target_controlled<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        target: TargetColorSpace,
+        max_threads: usize,
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
         let matrix = match self.to_xyz_d65 {
             Some(to_xyz_d65) => compose(target.xyz_to_rgb(), to_xyz_d65),
             None => IDENTITY,
         };
-        convert(image, matrix, target, |c, x| self.curves[c].apply(x))
+        convert(image, matrix, target, max_threads, control, |c, x| {
+            self.curves[c].apply(x)
+        })
     }
 
-    fn to_output_profile<S: Sample>(
+    fn to_output_profile_controlled<S: Sample>(
         &self,
         image: &mut Image<S>,
         output: &OutputProfile,
         bpc: bool,
-    ) {
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
         let to_xyz_d50 = match self.to_xyz_d65 {
             Some(m) => compose(adapt(D65, D50), m),
             None => compose(adapt(D65, D50), inv3(XYZ_TO_SRGB)),
@@ -1152,14 +1320,14 @@ impl MatrixTrc {
                 self.curves[2].apply(0.0),
             ],
         );
-        output.encode_from_xyz_d50(image, black_xyz[1].clamp(0.0, 0.5), bpc, |px| {
+        output.encode_from_xyz_d50(image, black_xyz[1].clamp(0.0, 0.5), bpc, control, |px| {
             let lin = [
                 self.curves[0].apply(f32::from(px[0].to_u16()) * scale),
                 self.curves[1].apply(f32::from(px[1].to_u16()) * scale),
                 self.curves[2].apply(f32::from(px[2].to_u16()) * scale),
             ];
             mul(to_xyz_d50, lin)
-        });
+        })
     }
 }
 
@@ -1183,7 +1351,15 @@ pub(crate) struct LutProfile {
 
 impl LutProfile {
     /// Converts the image's samples to `target` in place.
-    fn to_target<S: Sample>(&self, image: &mut Image<S>, target: TargetColorSpace) {
+    fn to_target_controlled<S: Sample>(
+        &self,
+        image: &mut Image<S>,
+        target: TargetColorSpace,
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
+        if let Some(c) = control {
+            c.check()?;
+        }
         let max = image.max_value();
         let scale = 1.0 / f32::from(max);
         let encode = TargetEncoder::new(max, target);
@@ -1191,7 +1367,12 @@ impl LutProfile {
         let to_target = compose(target.xyz_to_rgb(), adapt(D50, D65));
         let is_cmyk = self.input_channels == 4;
 
-        for pixel in image.data.chunks_exact_mut(4) {
+        for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+            if i & (CANCEL_CHECK_INTERVAL - 1) == 0
+                && let Some(c) = control
+            {
+                c.check()?;
+            }
             let mut v4 = [
                 f32::from(pixel[0].to_u16()) * scale,
                 f32::from(pixel[1].to_u16()) * scale,
@@ -1235,6 +1416,7 @@ impl LutProfile {
         if is_cmyk {
             image.has_alpha = false;
         }
+        Ok(())
     }
 
     /// Decodes a PCS value from the LUT's normalized encoding.
@@ -1458,18 +1640,22 @@ impl LutProfile {
         self.pcs_to_xyz(value)
     }
 
-    fn to_output_profile<S: Sample>(
+    fn to_output_profile_controlled<S: Sample>(
         &self,
         image: &mut Image<S>,
         output: &OutputProfile,
         bpc: bool,
-    ) {
+        control: Option<&DecodeControl>,
+    ) -> Result<(), Error> {
         let scale = 1.0 / f32::from(image.max_value());
         let is_cmyk = self.input_channels == 4;
-        output.encode_from_xyz_d50(image, 0.0, bpc, |px| self.eval_to_xyz_d50(px, scale));
+        output.encode_from_xyz_d50(image, 0.0, bpc, control, |px| {
+            self.eval_to_xyz_d50(px, scale)
+        })?;
         if is_cmyk {
             image.has_alpha = false;
         }
+        Ok(())
     }
 }
 
@@ -3164,9 +3350,10 @@ mod tests {
             data.push(255);
         }
         let mut img = Image::<u8>::new(w, h, 8, false, data.clone());
-        super::convert(&mut img, matrix, TargetColorSpace::Srgb, |_, x| {
+        super::convert(&mut img, matrix, TargetColorSpace::Srgb, 4, None, |_, x| {
             curve.apply(x)
-        });
+        })
+        .unwrap();
 
         let encode = TargetEncoder::new(255, TargetColorSpace::Srgb);
         for (fast, orig) in img.data.chunks_exact(4).zip(data.chunks_exact(4)) {
@@ -3185,6 +3372,32 @@ mod tests {
                 );
             }
             assert_eq!(fast[3], 255);
+        }
+    }
+
+    #[test]
+    fn pq_tone_map_honours_cancel_single_and_multi_thread() {
+        let w = 256u32;
+        let h = 256u32;
+        let data = vec![512u16; (w * h * 4) as usize];
+        let control = DecodeControl::new();
+        control.cancel();
+        for threads in [1usize, 4] {
+            let mut img = Image::<u16>::new(w, h, 10, false, data.clone());
+            let err = from_primaries_to_controlled(
+                &mut img,
+                9,
+                16,
+                None,
+                TargetColorSpace::Srgb,
+                threads,
+                Some(&control),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Cancelled),
+                "threads={threads} returned {err:?}"
+            );
         }
     }
 }
