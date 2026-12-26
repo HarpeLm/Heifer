@@ -8,6 +8,10 @@
 
 **Fixed**
 
+- **A neighbour file could be lost (`heifer-cli`)**: converting to `photo.jpg` overwrote and removed an existing `photo.partial`, even without `--force`. Temporary files now have a name of their own and never replace a file.
+- **HEIF sequences keep their bit depth (`heifer-cli`)**: a 10-bit sequence written again as `.heics` or `.avis` went through 8 bits, even with `--lossless`. With `--lossless`, a `.webp` output, which has 8 bits, is refused.
+- **Options that `--frames` and `--frame` ignored (`heifer-cli`)**: `--region` crops every image of `--frames`. For an animated output, `--region` and `--frame` are now errors, like `--color-space` and `--tone-map` with `--frame`, `--frames` or a sequence output.
+- **Long delays in APNG (`heifer-cli`)**: those above 65.535 seconds were cut to it.
 - **Colours of 10-bit 4:4:4 HEIC at the best quality (`heifer-hevc-enc`)**: at QP 0, `Medium` and `Slow` quantized chroma for another QP than decoders use, which left larger errors than it should in very contrasted blocks.
 - **HEVC sequences after a damaged picture (`heifer-hevc-dec`)**: when a picture came with a new SPS and a damaged PPS, the other PPS kept values computed for the previous picture size, and the next pictures could decode wrongly.
 - **Forged QP changes in HEVC (`heifer-hevc-dec`)**: a `cu_qp_delta_abs` close to 2^32 was taken for a small negative value instead of being refused, and one of 2^31 panicked in builds with overflow checks.
