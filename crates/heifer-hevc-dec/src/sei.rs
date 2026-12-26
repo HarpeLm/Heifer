@@ -521,6 +521,14 @@ mod tests {
             assert_eq!(hash, PictureHash::Crc(crc.to_vec()));
             let hash = PictureHash::Checksum(vec![0; 3]).compute_like(&frame);
             assert_eq!(hash, PictureHash::Checksum(checksum.to_vec()));
+            // MD5 reads two bytes per sample above 8 bits, the low one first.
+            let bytes = |c| -> Vec<u8> {
+                let bytes = samples(c).flat_map(u16::to_le_bytes);
+                bytes.step_by(if bits > 8 { 1 } else { 2 }).collect()
+            };
+            let hash = PictureHash::Md5(vec![[0; 16]; 3]).compute_like(&frame);
+            let md5s = [0, 1, 2].map(|c| md5(&bytes(c)));
+            assert_eq!(hash, PictureHash::Md5(md5s.to_vec()));
             let mixed = Frame {
                 bit_depth: [8, bits],
                 ..frame
@@ -529,6 +537,7 @@ mod tests {
                 panic!()
             };
             assert_eq!(mixed[1..], crc[1..]);
+            assert_eq!(mixed[0] == crc[0], bits == 8);
         }
     }
 
