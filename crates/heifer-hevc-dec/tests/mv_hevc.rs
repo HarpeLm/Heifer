@@ -8,6 +8,7 @@ use heifer_hevc_dec::contexts::{Contexts, ctx};
 use heifer_hevc_dec::slice::SliceType;
 use heifer_hevc_dec::{
     DecodeOptions, Error, PicStruct, SequenceDecoder, SourceScanType, access_units, decode_picture,
+    split_annex_b,
 };
 
 #[derive(Default)]
@@ -298,6 +299,28 @@ fn build_pps(pps_id: u32, sps_id: u32) -> Vec<u8> {
 fn build_pcm_layer0_idr_rbsp(y: &[u8], cb: &[u8], cr: &[u8], qp: i32) -> Vec<u8> {
     let mut w = BitWriter::default();
     w.bit(true).bit(false).ue(0).ue(2); // first, no_output, pps=0, I slice
+    pcm_slice(w, y, cb, cr, qp)
+}
+
+/// An I slice of layer 0, or a P slice of layer 1 predicted from it, in a picture that is not an
+/// IDR one and refers to no other picture.
+fn build_later_rbsp(layer: u32, irap: bool, poc_lsb: u32) -> Vec<u8> {
+    let mut w = BitWriter::default();
+    w.bit(true); // first
+    if irap {
+        w.bit(false); // no_output
+    }
+    w.ue(layer).ue(2 - layer).bits(poc_lsb, 8); // pps, slice type, slice_pic_order_cnt_lsb
+    w.bit(false).ue(0).ue(0); // no short-term reference picture
+    if layer == 0 {
+        let (y, cb, cr) = sample_yuv_pattern(60);
+        pcm_slice(w, &y, &cb, &cr, 26)
+    } else {
+        skipped_slice(w, 26)
+    }
+}
+
+fn pcm_slice(mut w: BitWriter, y: &[u8], cb: &[u8], cr: &[u8], qp: i32) -> Vec<u8> {
     w.se(qp - 26);
     let mut rbsp = w.byte_align_one();
 
@@ -320,6 +343,10 @@ fn build_pskip_layer1_idr_rbsp(pps_id: u32, poc_lsb: u32, qp: i32) -> Vec<u8> {
     let mut w = BitWriter::default();
     w.bit(true).bit(false).ue(pps_id).ue(1); // first, no_output, pps, P slice
     w.bits(poc_lsb, 8); // slice_pic_order_cnt_lsb (present on layer 1 even for IDR!)
+    skipped_slice(w, qp)
+}
+
+fn skipped_slice(mut w: BitWriter, qp: i32) -> Vec<u8> {
     w.bit(true); // inter_layer_pred_enabled_flag = 1 (direct ref layer = [0])
     w.bit(false); // num_ref_idx_active_override_flag = 0 (l0 active = 1)
     w.ue(4); // five_minus_max_num_merge_cand = 4 -> max_num_merge_cand = 1
@@ -394,6 +421,41 @@ fn vui_timing_hrd_and_pic_timing_sei_metadata() {
     assert!(pt.pic_struct.is_field());
     assert_eq!(pt.source_scan_type, SourceScanType::Interlaced);
     assert!(!pt.duplicate_flag);
+
+    let mut layers = SequenceDecoder::new(DecodeOptions::new());
+    layers.decode_layers(&stream).unwrap();
+    assert_eq!(layers.last_pic_timing(), Some(pt));
+}
+
+/// The second view has its own state: it goes on after its random access point, whose leading
+/// pictures are skipped (§8.1.3).
+#[test]
+fn both_views_go_on_after_a_random_access_point() {
+    let stream = build_mv_hevc_stream(&[sample_yuv_pattern(40)]);
+    let sets = split_annex_b(&stream).filter(|nal| nal[0] >> 1 >= 32);
+    let sets: Vec<u8> = sets
+        .flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat())
+        .collect();
+    let picture = |unit_type: u8, poc: u32| {
+        let slice = |layer: u8| {
+            let rbsp = build_later_rbsp(layer.into(), unit_type >= 16, poc);
+            annex_b_nal(unit_type, layer, &rbsp)
+        };
+        [slice(0), slice(1)].concat()
+    };
+    let mut decoder = SequenceDecoder::new(DecodeOptions::new());
+    let first = decoder
+        .decode_layers(&[sets, picture(21, 5)].concat())
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    for leading in [8, 9] {
+        let views = decoder.decode_layers(&picture(leading, 3)).unwrap();
+        assert_eq!(views, []);
+    }
+    let views = decoder.decode_layers(&picture(1, 6)).unwrap();
+    let pocs: Vec<_> = views.iter().map(|view| (view.layer_id, view.poc)).collect();
+    assert_eq!(pocs, [(0, 6), (1, 6)]);
+    assert_eq!(views[0].frame.planes, views[1].frame.planes);
 }
 
 fn build_mv_hevc_stream(frames: &[(Vec<u8>, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
@@ -577,32 +639,40 @@ fn shvc_spatial_mismatch_is_unimplemented() {
     let vps = build_mv_hevc_vps(16, 16);
     let sps0 = build_sps_16x16_pcm(false);
     let pps0 = build_pps(0, 0);
-    // Layer 1 SPS explicitly claims 32×32 (different from layer 0's 16×16).
-    let mut w = BitWriter::default();
-    w.bits(0, 4).bits(0, 3).bit(true);
-    ptl(&mut w);
-    w.ue(1).ue(1).ue(32).ue(32).bit(false);
-    w.ue(0).ue(0).ue(4);
-    w.bit(true).ue(1).ue(0).ue(0);
-    w.ue(1).ue(0).ue(0).ue(1).ue(0).ue(0);
-    w.bit(false).bit(false).bit(false).bit(false);
-    w.ue(0).bit(false).bit(false).bit(false);
-    w.bit(false).bit(false);
-    let sps1_32 = w.byte_align_one();
-    let pps1 = build_pps(1, 1);
-    let idr0 = build_pcm_layer0_idr_rbsp(&y, &cb, &cr, 26);
-    let p1 = build_pskip_layer1_idr_rbsp(1, 0, 26);
+    // Layer 1 SPS explicitly claims another size, bit depth or chroma format than layer 0.
+    for (chroma, width, height, depth) in [
+        (1, 32, 32, 8),
+        (1, 32, 16, 8),
+        (1, 16, 32, 8),
+        (1, 16, 16, 9),
+        (0, 16, 16, 8),
+    ] {
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(0, 3).bit(true);
+        ptl(&mut w);
+        w.ue(1).ue(chroma).ue(width).ue(height).bit(false);
+        w.ue(depth - 8).ue(depth - 8).ue(4);
+        w.bit(true).ue(1).ue(0).ue(0);
+        w.ue(1).ue(0).ue(0).ue(1).ue(0).ue(0);
+        w.bit(false).bit(false).bit(false).bit(false);
+        w.ue(0).bit(false).bit(false).bit(false);
+        w.bit(false).bit(false);
+        let sps1 = w.byte_align_one();
+        let pps1 = build_pps(1, 1);
+        let idr0 = build_pcm_layer0_idr_rbsp(&y, &cb, &cr, 26);
+        let p1 = build_pskip_layer1_idr_rbsp(1, 0, 26);
 
-    let mut stream = Vec::new();
-    stream.extend_from_slice(&annex_b_nal(32, 0, &vps));
-    stream.extend_from_slice(&annex_b_nal(33, 0, &sps0));
-    stream.extend_from_slice(&annex_b_nal(34, 0, &pps0));
-    stream.extend_from_slice(&annex_b_nal(19, 0, &idr0));
-    stream.extend_from_slice(&annex_b_nal(33, 1, &sps1_32));
-    stream.extend_from_slice(&annex_b_nal(34, 1, &pps1));
-    stream.extend_from_slice(&annex_b_nal(19, 1, &p1));
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&annex_b_nal(32, 0, &vps));
+        stream.extend_from_slice(&annex_b_nal(33, 0, &sps0));
+        stream.extend_from_slice(&annex_b_nal(34, 0, &pps0));
+        stream.extend_from_slice(&annex_b_nal(19, 0, &idr0));
+        stream.extend_from_slice(&annex_b_nal(33, 1, &sps1));
+        stream.extend_from_slice(&annex_b_nal(34, 1, &pps1));
+        stream.extend_from_slice(&annex_b_nal(19, 1, &p1));
 
-    let mut dec = SequenceDecoder::new(DecodeOptions::new());
-    let err = dec.decode_layers(&stream).unwrap_err();
-    assert!(matches!(err, Error::Unimplemented(_)), "got {err:?}");
+        let mut dec = SequenceDecoder::new(DecodeOptions::new());
+        let err = dec.decode_layers(&stream).unwrap_err();
+        assert!(matches!(err, Error::Unimplemented(_)), "got {err:?}");
+    }
 }
