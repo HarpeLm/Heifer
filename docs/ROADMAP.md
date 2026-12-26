@@ -9,7 +9,7 @@ Items are ordered by user impact.
 
 ## Status
 
-- Latest release: heifer 1.10.0 on crates.io and heifer-js 1.10.0 on npm (with the
+- Latest release: heifer 1.11.0 on crates.io and heifer-js 1.11.0 on npm (with the
   `heifer-js/heic2any` and `heifer-js/heic-to` drop-ins) — full HEIC + AVIF decoding and encoding
   (`avif-encoder`), WebP and TIFF (`webp`, `webp-encoder`, `tiff`, `tiff-encoder`), colour
   management (RGB/Gray/CMYK/Lab ICC profiles + `unci` CMYK), advanced HDR (`tmap`, `clli`, `mdcv`,
