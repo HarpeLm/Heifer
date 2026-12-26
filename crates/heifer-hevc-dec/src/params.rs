@@ -2107,6 +2107,65 @@ impl ParameterSets {
         self.resolve_pending(pending_sps, pending_pps, cancel)
     }
 
+    /// The PPS that `slice` names and its SPS, from the parameter sets of the base layer sent
+    /// before it (`leading`), else from `base`. All slices of a picture name the same PPS (H.265
+    /// §7.4.7.1), so the others stay unparsed: a tiny picture, repeated in a grid, may come with a
+    /// long list of them.
+    pub(crate) fn of_picture<'a>(
+        base: Option<&Self>,
+        leading: impl Iterator<Item = &'a crate::nal::NalUnit<'a>> + Clone,
+        slice: &crate::nal::NalUnit<'_>,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, Error> {
+        use crate::nal::NalUnitType;
+
+        let last = |unit_type, id, id_of: fn(&[u8]) -> Result<usize, Error>| {
+            let mut found = None;
+            for (idx, nal) in leading.clone().enumerate() {
+                if idx & 255 == 0 && is_cancelled(cancel) {
+                    return Err(Error::Cancelled);
+                }
+                if nal.header.unit_type == unit_type && id_of(&nal.rbsp)? == id {
+                    found = Some(nal);
+                }
+            }
+            Ok(found)
+        };
+
+        let mut r = BitReader::new(&slice.rbsp);
+        r.flag()?; // first_slice_segment_in_pic_flag
+        if matches!(slice.header.unit_type, NalUnitType::IrapSlice(_)) {
+            r.flag()?; // no_output_of_prior_pics_flag
+        }
+        let pps_id = r.ue_max(63, "slice_pic_parameter_set_id")? as usize;
+        let new_pps = last(NalUnitType::Pps, pps_id, extract_pps_id)?;
+        let stored = base.and_then(|b| b.pps_rbsp.get(pps_id)?.as_ref());
+        let pps_rbsp = match (new_pps, stored) {
+            (Some(nal), _) => &nal.rbsp[..],
+            (None, Some((_, rbsp))) => &rbsp[..],
+            (None, None) => return Err(Error::Invalid("missing PPS")),
+        };
+        let mut r = BitReader::new(pps_rbsp);
+        r.ue_max(63, "pps_pic_parameter_set_id")?;
+        let sps_id = r.ue_max(15, "pps_seq_parameter_set_id")? as usize;
+        let new_sps = last(NalUnitType::Sps, sps_id, |rbsp| extract_sps_id(rbsp, 0))?;
+
+        let mut sets = Self::default();
+        sets.sps[sps_id] = match new_sps {
+            Some(nal) => Some(Sps::parse(&nal.rbsp)?),
+            None => base.and_then(|b| b.sps[sps_id].clone()),
+        };
+        if sets.sps[sps_id].is_none() {
+            return Err(Error::Invalid("missing SPS"));
+        }
+        sets.pps.resize(pps_id + 1, None);
+        sets.pps[pps_id] = match base.and_then(|b| b.pps.get(pps_id)?.as_ref()) {
+            Some(pps) if new_pps.is_none() && new_sps.is_none() => Some(pps.clone()),
+            _ => Some(Pps::parse(pps_rbsp, &sets.sps)?),
+        };
+        Ok(sets)
+    }
+
     fn add_deferred(
         &mut self,
         nal: &crate::nal::NalUnit<'_>,
