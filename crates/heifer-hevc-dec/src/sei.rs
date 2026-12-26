@@ -487,4 +487,77 @@ mod tests {
             Err(Error::UnexpectedEof)
         );
     }
+
+    /// The CRC of §D.3.19 is CRC-CCITT started at 0x1D0F, and its samples go low byte first.
+    #[test]
+    fn hashes_match_reference_values() {
+        for (bits, crc, checksum) in [
+            (
+                8,
+                [0x55ED, 0xEADB, 0x258D],
+                [0x97_603A, 0x25_E565, 0x25_ED0D],
+            ),
+            (
+                10,
+                [0x41B1, 0x381F, 0xAA65],
+                [0x12E_54B7, 0x3E_C134, 0x3E_C8DC],
+            ),
+        ] {
+            let sizes = [(300, 259), (150, 130), (150, 130)];
+            let samples = |c: usize| {
+                let (w, h) = sizes[c];
+                (0..w * h).map(move |i| (i * 31 + i / 7 * 5 + c as u32) as u16 & ((1 << bits) - 1))
+            };
+            let frame = Frame {
+                planes: [0, 1, 2].map(|c| samples(c).collect()),
+                widths: sizes.map(|s| s.0),
+                heights: sizes.map(|s| s.1),
+                // Only one depth is over 8 bits: each plane goes by its own.
+                bit_depth: [bits, bits],
+                chroma_format: 1,
+                ..Frame::default()
+            };
+            let hash = PictureHash::Crc(vec![0; 3]).compute_like(&frame);
+            assert_eq!(hash, PictureHash::Crc(crc.to_vec()));
+            let hash = PictureHash::Checksum(vec![0; 3]).compute_like(&frame);
+            assert_eq!(hash, PictureHash::Checksum(checksum.to_vec()));
+            let mixed = Frame {
+                bit_depth: [8, bits],
+                ..frame
+            };
+            let PictureHash::Crc(mixed) = PictureHash::Crc(vec![0; 3]).compute_like(&mixed) else {
+                panic!()
+            };
+            assert_eq!(mixed[1..], crc[1..]);
+        }
+    }
+
+    #[test]
+    fn parses_crc_and_checksum_messages() {
+        // After another message, as encoders send them.
+        let message = |kind: u8, size: usize| {
+            let mut rbsp = vec![5, 1, 0xAA, 132, 1 + size as u8, kind];
+            rbsp.extend(1..=size as u8);
+            rbsp.push(0x80);
+            rbsp
+        };
+        let crc = PictureHash::Crc(vec![0x0102, 0x0304, 0x0506]);
+        let sum = PictureHash::Checksum(vec![0x0102_0304, 0x0506_0708, 0x090A_0B0C]);
+        assert_eq!(parse_picture_hash(&message(1, 6), 3), Ok(Some(crc)));
+        assert_eq!(parse_picture_hash(&message(2, 12), 3), Ok(Some(sum)));
+        // One byte too few for the three components.
+        for (kind, size) in [(0, 47), (1, 5), (2, 11)] {
+            let short = parse_picture_hash(&message(kind, size), 3);
+            assert_eq!(short, Err(Error::UnexpectedEof));
+        }
+        assert!(parse_picture_hash(&message(3, 48), 3).is_err());
+    }
+
+    #[test]
+    fn a_message_may_end_the_data() {
+        assert_eq!(parse_picture_hash(&[5, 1, 0xAA], 3), Ok(None));
+        let unspecified = [1, 1, 2 << 2, 0x80];
+        let timing = parse_pic_timing(&unspecified, true).unwrap().unwrap();
+        assert_eq!(timing.source_scan_type, SourceScanType::Unspecified);
+    }
 }
