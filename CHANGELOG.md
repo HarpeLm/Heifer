@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+**Changed**
+
+- **Faster HEIC encoding (`heifer-hevc-enc`)**: blocks that are clearly better split in the source are no longer tried whole, and `Medium` compares fewer modes. In 4:2:0, `Medium` takes about 35% less time for still pictures, with files 1.3% larger at equal SSIM: they stay 8% smaller than those of x265 `medium`. `Fast` takes 18 to 20% less time for the same size at equal SSIM, 1% more at equal PSNR, and 16% less time in 4:4:4. Grey pictures change too. Apart from the fix below, `Fastest`, `Slow`, 4:2:2 and lossless pictures, sequences, and `Medium` in 4:4:4 do not.
+
 **Fixed**
 
+- **Colours of 10-bit 4:4:4 HEIC at the best quality (`heifer-hevc-enc`)**: at QP 0, `Medium` and `Slow` quantized chroma for another QP than decoders use, which left larger errors than it should in very contrasted blocks.
 - **HEVC sequences after a damaged picture (`heifer-hevc-dec`)**: when a picture came with a new SPS and a damaged PPS, the other PPS kept values computed for the previous picture size, and the next pictures could decode wrongly.
 - **Forged QP changes in HEVC (`heifer-hevc-dec`)**: a `cu_qp_delta_abs` close to 2^32 was taken for a small negative value instead of being refused, and one of 2^31 panicked in builds with overflow checks.
 
