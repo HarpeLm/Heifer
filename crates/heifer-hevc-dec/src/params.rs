@@ -1928,7 +1928,7 @@ impl ParameterSets {
         let mut pending_sps = 0u16;
         let mut pending_pps = 0u64;
         let added = self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
-        self.resolve_pending(pending_sps, pending_pps, None)?;
+        self.resolve_pending(pending_sps, pending_pps);
         Ok(added)
     }
 
@@ -2001,28 +2001,23 @@ impl ParameterSets {
 
         let mut pending_sps = 0u16;
         let mut pending_pps = 0u64;
-        for raw in last_vps.into_iter().flatten() {
+        let mut last = last_vps
+            .into_iter()
+            .chain(last_sps_base)
+            .chain(last_sps_ext)
+            .chain(last_pps_base)
+            .chain(last_pps_ext)
+            .flatten();
+        let added = last.try_for_each(|raw| {
             if is_cancelled(cancel) {
                 return Err(Error::Cancelled);
             }
-            let nal = NalUnit::parse(raw)?;
-            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        for raw in last_sps_base.into_iter().chain(last_sps_ext).flatten() {
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
-            }
-            let nal = NalUnit::parse(raw)?;
-            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        for raw in last_pps_base.into_iter().chain(last_pps_ext).flatten() {
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
-            }
-            let nal = NalUnit::parse(raw)?;
-            self.add_deferred(&nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        self.resolve_pending(pending_sps, pending_pps, cancel)
+            self.add_deferred(&NalUnit::parse(raw)?, &mut pending_sps, &mut pending_pps)
+                .map(|_| ())
+        });
+        // Even after an error: a PPS read with the SPS before would not fit the new one.
+        self.resolve_pending(pending_sps, pending_pps);
+        added
     }
 
     /// Parses a contiguous batch of already-unescaped NAL units (e.g. leading parameter sets
@@ -2086,25 +2081,23 @@ impl ParameterSets {
 
         let mut pending_sps = 0u16;
         let mut pending_pps = 0u64;
-        for nal in last_vps.into_iter().flatten() {
+        let mut last = last_vps
+            .into_iter()
+            .chain(last_sps_base)
+            .chain(last_sps_ext)
+            .chain(last_pps_base)
+            .chain(last_pps_ext)
+            .flatten();
+        let added = last.try_for_each(|nal| {
             if is_cancelled(cancel) {
                 return Err(Error::Cancelled);
             }
-            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        for nal in last_sps_base.into_iter().chain(last_sps_ext).flatten() {
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
-            }
-            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        for nal in last_pps_base.into_iter().chain(last_pps_ext).flatten() {
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
-            }
-            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)?;
-        }
-        self.resolve_pending(pending_sps, pending_pps, cancel)
+            self.add_deferred(nal, &mut pending_sps, &mut pending_pps)
+                .map(|_| ())
+        });
+        // Even after an error: a PPS read with the SPS before would not fit the new one.
+        self.resolve_pending(pending_sps, pending_pps);
+        added
     }
 
     /// The PPS that `slice` names and its SPS, from the parameter sets of the base layer sent
@@ -2278,18 +2271,11 @@ impl ParameterSets {
         Ok(true)
     }
 
-    fn resolve_pending(
-        &mut self,
-        pending_sps: u16,
-        mut pending_pps: u64,
-        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<(), Error> {
+    /// Reads again the sets that wait for another one, 16 SPS and 64 PPS at most.
+    fn resolve_pending(&mut self, pending_sps: u16, mut pending_pps: u64) {
         for sps_id in 0..16 {
             if (pending_sps & (1u16 << sps_id)) == 0 {
                 continue;
-            }
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
             }
             let reparsed = if let Some((_, layer_id, rbsp)) = &self.sps_rbsp[sps_id]
                 && *layer_id != 0
@@ -2313,14 +2299,10 @@ impl ParameterSets {
             if (pending_pps & (1u64 << pps_id)) == 0 {
                 continue;
             }
-            if is_cancelled(cancel) {
-                return Err(Error::Cancelled);
-            }
             if let Some((_, rbsp)) = &self.pps_rbsp[pps_id] {
                 self.pps[pps_id] = Pps::parse(rbsp, &self.sps).ok();
             }
         }
-        Ok(())
     }
 
     /// Returns the VPS referenced by `sps`, if present.
@@ -2586,6 +2568,23 @@ pub(crate) mod tests {
         w.finish()
     }
 
+    /// An SPS of layer 1, with ID 1, that takes its size from [`mv_hevc_vps`]
+    /// (`sps_ext_or_max_sub_layers_minus1` is 7).
+    fn layer_sps() -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.bits(0, 4).bits(7, 3); // vps_id=0, MultiLayerExtSpsFlag=1
+        w.ue(1); // sps_seq_parameter_set_id = 1
+        w.bit(false); // update_rep_format_flag = 0
+        w.ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
+        w.ue(0).ue(2).ue(0).ue(3).ue(1).ue(1); // CB 8..32, TB 4..32
+        w.bit(false).bit(false).bit(true).bit(false); // scaling, amp, sao, pcm
+        w.ue(0).bit(false).bit(false).bit(false); // 0 st_rps, lt, tmvp, strong smoothing
+        w.bit(false); // vui = 0
+        w.bit(true).bit(false).bit(true).bits(0, 6); // sps_ext, range=0, multilayer=1
+        w.bit(true); // inter_view_mv_vert_constraint_flag = 1
+        w.finish()
+    }
+
     #[test]
     fn parses_mv_hevc_vps_and_multilayer_sps() {
         let vps_rbsp = mv_hevc_vps(64, 48, false);
@@ -2600,21 +2599,9 @@ pub(crate) mod tests {
         assert_eq!(ext.view_id_of(1), 1);
         assert!(ext.vps_poc_lsb_aligned_flag);
 
-        // Multilayer SPS (layer_id=1, sps_ext_or_max_sub_layers_minus1=7).
-        let mut w = BitWriter::default();
-        w.bits(0, 4).bits(7, 3); // vps_id=0, MultiLayerExtSpsFlag=1
-        w.ue(1); // sps_seq_parameter_set_id = 1
-        w.bit(false); // update_rep_format_flag = 0
-        w.ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8 bits)
-        w.ue(0).ue(2).ue(0).ue(3).ue(1).ue(1); // CB 8..32, TB 4..32
-        w.bit(false).bit(false).bit(true).bit(false); // scaling, amp, sao, pcm
-        w.ue(0).bit(false).bit(false).bit(false); // 0 st_rps, lt, tmvp, strong smoothing
-        w.bit(false); // vui = 0
-        w.bit(true).bit(false).bit(true).bits(0, 6); // sps_ext, range=0, multilayer=1
-        w.bit(true); // inter_view_mv_vert_constraint_flag = 1
         let mut vps_list: [Option<Vps>; 16] = Default::default();
         vps_list[0] = Some(vps);
-        let sps = Sps::parse_with_vps(&w.finish(), 1, &vps_list).unwrap();
+        let sps = Sps::parse_with_vps(&layer_sps(), 1, &vps_list).unwrap();
         assert_eq!(sps.sps_seq_parameter_set_id, 1);
         assert_eq!(
             (
@@ -2711,6 +2698,7 @@ pub(crate) mod tests {
 
     /// An SPS whose fields next to a limit of §7.4.3.2 can be set.
     struct Fields {
+        id: u32,
         max_sub_layers_minus1: u32,
         size: (u32, u32),
         /// Conformance window: left, right, top, bottom.
@@ -2730,6 +2718,7 @@ pub(crate) mod tests {
     impl Default for Fields {
         fn default() -> Self {
             Self {
+                id: 0,
                 max_sub_layers_minus1: 0,
                 size: (64, 64),
                 window: [0; 4],
@@ -2746,13 +2735,21 @@ pub(crate) mod tests {
 
     impl Fields {
         fn parse(&self) -> Result<Sps, Error> {
+            Sps::parse(&self.rbsp())
+        }
+
+        fn rbsp(&self) -> Vec<u8> {
             let mut w = BitWriter::default();
             w.bits(0, 4).bits(self.max_sub_layers_minus1, 3).bit(true);
             ptl(&mut w);
             if self.max_sub_layers_minus1 > 0 {
                 w.bits(0, 16); // No sub-layer has a profile or a level.
             }
-            w.ue(0).ue(1).ue(self.size.0).ue(self.size.1).bit(true);
+            w.ue(self.id)
+                .ue(1)
+                .ue(self.size.0)
+                .ue(self.size.1)
+                .bit(true);
             for o in self.window {
                 w.ue(o);
             }
@@ -2772,7 +2769,7 @@ pub(crate) mod tests {
             if let Some(scc) = self.scc {
                 w.bits(0b0001_0000, 8).bits(scc, 5);
             }
-            Sps::parse(&w.finish())
+            w.finish()
         }
     }
 
@@ -2889,6 +2886,8 @@ pub(crate) mod tests {
     /// A PPS for an SPS of 2×2 coding tree blocks of 32 samples, coding blocks from 8 samples.
     #[derive(Default)]
     struct PpsFields {
+        id: u32,
+        sps_id: u32,
         init_qp_minus26: i32,
         cu_qp_delta_depth: Option<u32>,
         /// Columns and rows, minus 1, then the width of the first column, minus 1, or `None` for
@@ -2904,9 +2903,13 @@ pub(crate) mod tests {
         fn parse(&self) -> Result<Pps, Error> {
             let mut sps: [Option<Sps>; 16] = Default::default();
             sps[0] = Some(Sps::parse(&small_sps()).unwrap());
+            Pps::parse(&self.rbsp(), &sps)
+        }
+
+        fn rbsp(&self) -> Vec<u8> {
             let mut w = BitWriter::default();
-            w.ue(0)
-                .ue(0)
+            w.ue(self.id)
+                .ue(self.sps_id)
                 .bits(0, 7)
                 .ue(0)
                 .ue(0)
@@ -2941,7 +2944,7 @@ pub(crate) mod tests {
                 w.ue(depth).ue(0).se(0).se(0);
             }
             w.ue(0).ue(0).bits(self.scc, 3);
-            Pps::parse(&w.finish(), &sps)
+            w.finish()
         }
     }
 
@@ -3246,5 +3249,186 @@ pub(crate) mod tests {
         assert_eq!(sub_layers.len(), 7);
         assert!(sub_layers.iter().all(|l| l.fixed_pic_rate_general_flag));
         assert!(vps(7).is_err());
+    }
+
+    const VPS: u8 = 32;
+    const SPS: u8 = 33;
+    const PPS: u8 = 34;
+
+    fn unit(unit_type: u8, layer_id: u8, rbsp: &[u8]) -> Vec<u8> {
+        [&[unit_type << 1, layer_id << 3 | 1], rbsp].concat()
+    }
+
+    type AddUnits = fn(&mut ParameterSets, &[Vec<u8>]) -> Result<(), Error>;
+
+    /// Adds the units one by one, then by each of the two ways that keep the last of each ID.
+    const WAYS: [AddUnits; 3] = [
+        |sets, units| {
+            for unit in units {
+                sets.add(&crate::nal::NalUnit::parse(unit)?)?;
+            }
+            Ok(())
+        },
+        |sets, units| sets.add_raw_units(units.iter().map(Vec::as_slice), false, None),
+        |sets, units| {
+            let parse = |unit| crate::nal::NalUnit::parse(unit).unwrap();
+            let nals: Vec<_> = units.iter().map(|unit| parse(unit)).collect();
+            sets.add_nals_batch(&nals, None)
+        },
+    ];
+
+    /// SPS `id`, `width` wide with coding tree blocks of 32 samples.
+    fn sps_unit(id: u32, width: u32) -> Vec<u8> {
+        let size = (width, 64);
+        let fields = Fields {
+            id,
+            size,
+            ..Fields::default()
+        };
+        unit(SPS, 0, &fields.rbsp())
+    }
+
+    /// PPS `id` with two columns of tiles, the second one as wide as SPS `sps_id` leaves it.
+    fn pps_rbsp(id: u32, sps_id: u32) -> Vec<u8> {
+        let tiles = Some((1, 0, Some(0)));
+        PpsFields {
+            id,
+            sps_id,
+            tiles,
+            ..PpsFields::default()
+        }
+        .rbsp()
+    }
+
+    fn columns(sets: &ParameterSets, pps_id: usize) -> Option<Vec<u32>> {
+        let (pps, _) = sets.get(pps_id).ok()?;
+        pps.tiles.as_ref()?.column_widths.clone()
+    }
+
+    #[test]
+    fn a_pps_follows_its_sps() {
+        for add in WAYS {
+            // The PPS first: it waits for its SPS.
+            let mut sets = ParameterSets::default();
+            let pps = |id, sps_id| unit(PPS, 0, &pps_rbsp(id, sps_id));
+            add(&mut sets, &[pps(2, 1), pps(3, 4)]).unwrap();
+            assert_eq!(columns(&sets, 2), None);
+            add(&mut sets, &[sps_unit(1, 64), sps_unit(4, 96)]).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 1]));
+            assert_eq!(columns(&sets, 3), Some(vec![1, 2]));
+            // Another size, without the PPS then with it, and a PPS that changes.
+            add(&mut sets, &[sps_unit(1, 128)]).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 3]));
+            add(&mut sets, &[sps_unit(1, 160), pps(2, 1)]).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 4]));
+            assert_eq!(columns(&sets, 3), Some(vec![1, 2]));
+            add(&mut sets, &[pps(2, 4)]).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 2]));
+        }
+    }
+
+    #[test]
+    fn a_pps_follows_its_sps_when_another_one_is_damaged() {
+        for add in WAYS {
+            let mut sets = ParameterSets::default();
+            let pps = unit(PPS, 0, &pps_rbsp(2, 1));
+            add(&mut sets, &[sps_unit(1, 64), pps.clone()]).unwrap();
+            let damaged = unit(PPS, 0, &pps_rbsp(5, 1)[..3]);
+            assert!(add(&mut sets, &[sps_unit(1, 128), damaged]).is_err());
+            assert_eq!(columns(&sets, 2), Some(vec![1, 3]));
+            add(&mut sets, &[pps]).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 3]));
+        }
+    }
+
+    #[test]
+    fn the_sps_of_a_layer_follows_its_vps() {
+        for add in WAYS {
+            let mut sets = ParameterSets::default();
+            let vps = |width| unit(VPS, 0, &mv_hevc_vps(width, 64, false));
+            let layer = [unit(SPS, 1, &layer_sps()), unit(PPS, 1, &pps_rbsp(2, 1))];
+            add(&mut sets, &layer).unwrap();
+            assert!(sets.sps[1].is_none());
+            for (width, last_column) in [(64, 1), (128, 3)] {
+                add(&mut sets, &[vps(width)]).unwrap();
+                let sps = sets.sps[1].as_ref().unwrap();
+                assert_eq!(sps.pic_width_in_luma_samples, width);
+                assert_eq!(columns(&sets, 2), Some(vec![1, last_column]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_keeps_the_sets_of_every_id() {
+        for add in WAYS {
+            let mut sets = ParameterSets::default();
+            let mut other_vps = mv_hevc_vps(64, 64, false);
+            other_vps[0] |= 3 << 4;
+            let layer = |id| {
+                let fields = Fields {
+                    id,
+                    ..Fields::default()
+                };
+                unit(SPS, 1, &fields.rbsp())
+            };
+            let units = [
+                unit(VPS, 0, &mv_hevc_vps(64, 64, false)),
+                unit(VPS, 0, &other_vps),
+                sps_unit(1, 64),
+                sps_unit(2, 64),
+                layer(3),
+                layer(4),
+            ];
+            add(&mut sets, &units).unwrap();
+            assert!(sets.vps[0].is_some() && sets.vps[3].is_some());
+            assert!(sets.sps[1..5].iter().all(Option::is_some));
+        }
+    }
+
+    #[test]
+    fn damaged_sets_of_a_layer_leave_the_base_ones() {
+        for add in WAYS {
+            // Too short for an ID, or for the rest: they share the IDs of the base layer.
+            let damaged = |layer_id| {
+                [
+                    unit(SPS, layer_id, &[0]),
+                    unit(SPS, layer_id, &sps_unit(1, 64)[2..20]),
+                    unit(PPS, layer_id, &[0]),
+                    unit(PPS, layer_id, &pps_rbsp(2, 1)[..3]),
+                ]
+            };
+            let base = [sps_unit(1, 64), unit(PPS, 0, &pps_rbsp(2, 1))];
+            let mut sets = ParameterSets::default();
+            add(&mut sets, &[&base[..], &damaged(1)].concat()).unwrap();
+            assert_eq!(columns(&sets, 2), Some(vec![1, 1]));
+            for unit in damaged(0) {
+                assert!(add(&mut sets, &[unit]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_takes_the_sets_sent_with_it() {
+        let units = [sps_unit(1, 64), unit(PPS, 0, &pps_rbsp(2, 1))];
+        let mut base = ParameterSets::default();
+        WAYS[0](&mut base, &units).unwrap();
+        let mut w = BitWriter::default();
+        let slice = unit(19, 0, &w.bit(true).bit(false).ue(2).finish());
+        let columns_with = |leading: &[Vec<u8>]| {
+            let parse = |unit| crate::nal::NalUnit::parse(unit).unwrap();
+            let nals: Vec<_> = leading.iter().map(|unit| parse(unit)).collect();
+            let sets = ParameterSets::of_picture(Some(&base), nals.iter(), &parse(&slice), None);
+            columns(&sets.unwrap(), 2)
+        };
+        assert_eq!(columns_with(&[]), Some(vec![1, 1]));
+        assert_eq!(columns_with(&[sps_unit(1, 128)]), Some(vec![1, 3]));
+        let pps = unit(PPS, 0, &pps_rbsp(2, 4));
+        assert_eq!(columns_with(&[sps_unit(4, 96), pps]), Some(vec![1, 2]));
+        let one_tile = PpsFields {
+            id: 2,
+            sps_id: 1,
+            ..PpsFields::default()
+        };
+        assert_eq!(columns_with(&[unit(PPS, 0, &one_tile.rbsp())]), None);
     }
 }
