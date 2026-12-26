@@ -66,7 +66,8 @@ Options:
                               multiple input images as an image sequence
       --frame <index>         extract a single 0-based frame from a .heics/.avis sequence or an
                               animated WebP
-      --region <x,y,w,h>      decode only a rectangular region (ROI) from HEIF/AVIF grids
+      --region <x,y,w,h>      decode only a rectangular region (ROI) from HEIF/AVIF grids; with
+                              --frames, crop every image
       --color-space <space>   output color space for HEIC/AVIF/WebP/TIFF decode: srgb or display-p3
       --partial               convert truncated or damaged HEIC and AVIF photos too, with black
                               in place of the tiles that are lost
@@ -581,11 +582,76 @@ fn takes_frames(path: &Path) -> bool {
     is_sequence_output(path) || is_webp(path)
 }
 
-/// The frames of an animation (GIF, APNG, WebP, or a HEIF image sequence) and their durations in
-/// seconds, as 8-bit RGBA.
-fn animation_frames(input: &Path) -> Result<Vec<image::Frame>, String> {
-    use image::AnimationDecoder;
+/// A new file next to an output, which takes its place once complete: a failure leaves an existing
+/// output untouched, and the rename replaces a symbolic link instead of writing through it.
+/// Removed when dropped before that.
+struct Partial(PathBuf);
+
+impl Partial {
+    fn create(output: &Path) -> Result<(Self, std::io::BufWriter<std::fs::File>), String> {
+        let mut number = 0;
+        loop {
+            let name = format!(".heifer-{}-{number}.partial", std::process::id());
+            let path = output.with_file_name(name);
+            // Never a file that was there before.
+            match std::fs::File::create_new(&path) {
+                Ok(file) => return Ok((Self(path), std::io::BufWriter::new(file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+
+    /// Gives the file its name. Its writer must be closed.
+    fn publish(self, output: &Path) -> Result<(), String> {
+        std::fs::rename(&self.0, output).map_err(|e| format!("{}: {e}", output.display()))
+    }
+
+    /// Writes a whole output.
+    fn write(output: &Path, bytes: &[u8]) -> Result<(), String> {
+        let (partial, mut writer) = Self::create(output)?;
+        std::io::Write::write_all(&mut writer, bytes)
+            .and_then(|()| std::io::Write::flush(&mut writer))
+            .map_err(|e| format!("{}: {e}", output.display()))?;
+        drop(writer);
+        partial.publish(output)
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // Already gone once published.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The frames of an animation (GIF, APNG, WebP, or a HEIF image sequence), upright, and their
+/// durations in seconds. Those of a HEIF sequence keep their bit depth.
+fn animation_images(input: &Path) -> Result<(Vec<heifer::Image>, Vec<f64>), String> {
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let is_heif = bytes.get(4..8).is_some_and(|b| b == b"ftyp");
+    if is_heif && let Some(sequence) = heifer::read_sequence(&bytes).ok().flatten() {
+        let mut images = heifer::decode_sequence(&bytes)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| e.to_string())?;
+        for image in &mut images {
+            let max = image.max_value();
+            image.has_alpha &= image.data.chunks_exact(4).any(|p| p[3] < max);
+        }
+        return Ok((images, sequence.frames.iter().map(|f| f.duration).collect()));
+    }
+    let frames = animation_frames(bytes)?.into_iter().map(|frame| {
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let duration = f64::from(numer) / f64::from(denom.max(1)) / 1000.0;
+        let image = DynamicImage::ImageRgba8(frame.into_buffer());
+        (dynamic_to_heifer_image(&image), duration)
+    });
+    Ok(frames.unzip())
+}
+
+/// The frames of an animation, as 8-bit RGBA.
+fn animation_frames(bytes: Vec<u8>) -> Result<Vec<image::Frame>, String> {
+    use image::AnimationDecoder;
     let reader = std::io::Cursor::new(&bytes);
     let frames = match image::guess_format(&bytes).ok() {
         Some(ImageFormat::Gif) => image::codecs::gif::GifDecoder::new(reader)
@@ -759,6 +825,7 @@ fn write_sequence(input: &Path, output: &Path, args: &Args) -> Result<(), String
 /// Encodes one animated input or a sequence of still image files into a `.heics` file, or an
 /// animated `.webp` one.
 fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<(), String> {
+    check_animation(args)?;
     if inputs.is_empty() {
         return Err("no input frames given for .heics sequence".into());
     }
@@ -790,31 +857,36 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
     let mut options = encode_options(args, output, args.quality.unwrap_or(80));
     // HEIF sequences hold neither metadata nor a loop count.
     let mut metadata = heifer::Metadata::new();
+    let lossless = args.format == Some(EncodeFormat::Lossless);
     let (images, durations): (Vec<heifer::Image>, Vec<f64>) = if inputs.len() == 1 {
-        let frames = animation_frames(inputs[0])?;
+        let (mut images, mut durations) = animation_images(inputs[0])?;
         if is_webp(output) {
+            if images.iter().any(|image| image.bit_depth > 8) {
+                if lossless {
+                    return Err(
+                        "WebP holds 8 bits per sample, fewer than this sequence: leave out \
+                         --lossless to accept the loss"
+                            .into(),
+                    );
+                }
+                for image in &mut images {
+                    let eight = heifer::Image::new(
+                        image.width,
+                        image.height,
+                        8,
+                        image.has_alpha,
+                        image.to_rgba8().into_iter().map(u16::from).collect(),
+                    );
+                    *image = eight;
+                }
+            }
             let loops;
             (loops, metadata) = animation_details(inputs[0])?;
             apply_metadata_strips(&mut metadata.exif, args)?;
             options = options.with_loop_count(loops);
         }
-        let mut images = Vec::with_capacity(frames.len());
-        let mut durations = Vec::with_capacity(frames.len());
-        let override_dur = args.fps.map(|fps| 1.0 / fps);
-        for frame in &frames {
-            let (numer, denom) = frame.delay().numer_denom_ms();
-            let dur =
-                override_dur.unwrap_or_else(|| f64::from(numer) / f64::from(denom.max(1)) / 1000.0);
-            durations.push(dur);
-            let buffer = frame.buffer();
-            let (w, h) = buffer.dimensions();
-            let has_alpha = buffer.pixels().any(|p| p.0[3] < 255);
-            let mut image = heifer::Image::filled(w, h, 8, [0, 0, 0, 255]);
-            image.has_alpha = has_alpha;
-            for (o, p) in image.data.chunks_exact_mut(4).zip(buffer.pixels()) {
-                o.copy_from_slice(&p.0.map(u16::from));
-            }
-            images.push(image);
+        if let Some(fps) = args.fps {
+            durations.fill(1.0 / fps);
         }
         (images, durations)
     } else {
@@ -840,7 +912,11 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
         (images, durations)
     };
     // The 12 bits of a still image would make the sequence larger.
-    if is_avis(output) && args.bit_depth.is_none() && images.iter().any(|i| i.bit_depth > 8) {
+    if is_avis(output)
+        && args.bit_depth.is_none()
+        && images.iter().any(|i| i.bit_depth > 8)
+        && !(lossless && images.iter().any(|i| i.bit_depth == 12))
+    {
         options = options.with_bit_depth(10);
     }
     let (bytes, chosen_quality) = if let Some(max_bytes) = args.max_size {
@@ -854,7 +930,7 @@ fn write_sequence_paths(inputs: &[&Path], output: &Path, args: &Args) -> Result<
             None,
         )
     };
-    std::fs::write(output, &bytes).map_err(|e| format!("{}: {e}", output.display()))?;
+    Partial::write(output, &bytes)?;
     let total: f64 = durations.iter().sum();
     let quality_note = chosen_quality.map_or_else(String::new, |q| format!(", q={q}"));
     let label = if inputs.len() == 1 {
@@ -951,9 +1027,7 @@ fn remux_file(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
         patch = patch.with_iptc(MetadataAction::Remove);
     }
     let out_bytes = heifer::remux_metadata(&bytes, &patch).map_err(|e| e.to_string())?;
-    let partial = output.with_extension("partial");
-    std::fs::write(&partial, &out_bytes).map_err(|e| format!("{}: {e}", partial.display()))?;
-    std::fs::rename(&partial, output).map_err(|e| format!("{}: {e}", output.display()))?;
+    Partial::write(output, &out_bytes)?;
     println!(
         "{} → {} (remuxed, {}, {:.2?})",
         input.display(),
@@ -1035,6 +1109,7 @@ fn read_with_args(input: &Path, args: &Args) -> Result<Decoded, String> {
     let p3_icc = matches!(args.color_space, Some(ColorSpace::DisplayP3))
         .then(p3_profile::display_p3_profile);
     if let Some(frame_idx) = args.frame {
+        check_frame_colors(args)?;
         let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
         let seq = heifer::read_sequence(&bytes)
             .map_err(|e| e.to_string())?
@@ -1278,6 +1353,22 @@ fn check_webp_only(args: &Args, output: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects the options that change the colours of a photo where frames keep theirs.
+fn check_frame_colors(args: &Args) -> Result<(), String> {
+    if args.color_space.is_some() || args.tone_map.is_some() {
+        return Err("--color-space and --tone-map do not apply to the frames of a sequence".into());
+    }
+    Ok(())
+}
+
+/// Rejects the options of single images for an animated output.
+fn check_animation(args: &Args) -> Result<(), String> {
+    if args.region.is_some() || args.frame.is_some() {
+        return Err("--region and --frame do not apply to animated outputs".into());
+    }
+    check_frame_colors(args)
+}
+
 /// Rejects HEIC/HEICS options when the output format does not support them.
 fn check_heic_only(args: &Args, output: &Path) -> Result<(), String> {
     check_webp_only(args, output)?;
@@ -1335,15 +1426,10 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
         None
     };
     let (image, icc, exif) = read_with_args(input, args).map_err(|e| match sequence_frames(input) {
-        Some(n) => format!("{e} (the file holds an image sequence of {n} frames: use --frames or --frame <index>)"),
-        None => e,
+        Some(n) if args.frame.is_none() => format!("{e} (the file holds an image sequence of {n} frames: use --frames or --frame <index>)"),
+        _ => e,
     })?;
-    // Write to a temporary file first: a failure then leaves an existing output untouched, and
-    // the rename replaces a symbolic link instead of writing through it.
-    let partial = output.with_extension("partial");
-    let file =
-        std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
+    let (partial, mut writer) = Partial::create(output)?;
 
     // Encoders that keep the metadata, for the formats that store it; others through `image`.
     let format = if is_heif(output) || is_avif(output) {
@@ -1435,15 +1521,9 @@ fn convert(input: &Path, output: &Path, args: &Args) -> Result<(), String> {
             .write_to(&mut writer, format)
             .map_err(|e| e.to_string()),
     };
-    let result =
-        result.and_then(|()| std::io::Write::flush(&mut writer).map_err(|e| e.to_string()));
-    if let Err(e) = result {
-        drop(writer);
-        let _ = std::fs::remove_file(&partial); // no truncated file left behind
-        return Err(e);
-    }
+    result.and_then(|()| std::io::Write::flush(&mut writer).map_err(|e| e.to_string()))?;
     drop(writer);
-    std::fs::rename(&partial, output).map_err(|e| format!("{}: {e}", output.display()))?;
+    partial.publish(output)?;
     let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     let quality = fitted_quality.map_or(String::new(), |q| format!(", quality {q}"));
     println!(
@@ -1504,6 +1584,10 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
     if matches!(ext.as_deref(), Some("gif" | "apng")) {
         return write_animation(input, output, args, ext.as_deref() == Some("apng"));
     }
+    if args.frame.is_some() {
+        return Err("--frames writes them all: do not give --frame as well".into());
+    }
+    check_frame_colors(args)?;
     let format = ImageFormat::from_path(output)
         .map_err(|_| format!("unknown output format for {}", output.display()))?;
     let start = Instant::now();
@@ -1521,6 +1605,7 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
     }
     let orientation = exif_orientation(&bytes);
     let frames = heifer::decode_sequence(&bytes).map_err(|e| e.to_string())?;
+    let mut size = (seq.width, seq.height);
     for (frame, path) in frames.zip(&paths) {
         let frame = frame.map_err(|e| e.to_string())?;
         let buffer =
@@ -1528,6 +1613,13 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
                 .ok_or("frame of an unexpected size")?;
         let mut image = DynamicImage::ImageRgba8(buffer);
         image.apply_orientation(orientation);
+        if let Some(r) = args.region {
+            image = image.crop_imm(r.x, r.y, r.width, r.height);
+            if image.width() == 0 || image.height() == 0 {
+                return Err("--region is outside of the frames".into());
+            }
+        }
+        size = (image.width(), image.height());
         if matches!(format, ImageFormat::Jpeg) {
             image = DynamicImage::ImageRgb8(image.to_rgb8());
         }
@@ -1557,8 +1649,8 @@ fn write_frames(input: &Path, output: &Path, args: &Args) -> Result<(), String> 
         paths
             .last()
             .map_or(String::new(), |p| p.display().to_string()),
-        seq.width,
-        seq.height,
+        size.0,
+        size.1,
         seq.duration(),
         start.elapsed()
     );
@@ -1690,10 +1782,7 @@ fn auxiliary_kind(aux: &heifer::AuxiliaryImage) -> &'static str {
 /// other refinements, at the coded bit depth. Samples below 8 bits are widened to 8, above to 16,
 /// so that the PNG viewer sees the full range.
 fn write_auxiliary_png(path: &Path, grayscale: bool, image: &heifer::Image) -> Result<(), String> {
-    let partial = path.with_extension("partial");
-    let file =
-        std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
+    let (partial, mut writer) = Partial::create(path)?;
     let width = image.width;
     let height = image.height;
     let max = u32::from(image.max_value());
@@ -1756,17 +1845,12 @@ fn write_auxiliary_png(path: &Path, grayscale: bool, image: &heifer::Image) -> R
             )
         }
     };
-    let result = png
-        .write_to(&mut writer, ImageFormat::Png)
+    png.write_to(&mut writer, ImageFormat::Png)
         .map_err(|error| error.to_string())
-        .and_then(|()| std::io::Write::flush(&mut writer).map_err(|error| error.to_string()));
-    if let Err(error) = result {
-        drop(writer);
-        let _ = std::fs::remove_file(&partial); // no truncated file left behind
-        return Err(format!("{}: {error}", path.display()));
-    }
+        .and_then(|()| std::io::Write::flush(&mut writer).map_err(|error| error.to_string()))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     drop(writer);
-    std::fs::rename(&partial, path).map_err(|e| format!("{}: {e}", path.display()))
+    partial.publish(path)
 }
 
 fn write(
@@ -2084,28 +2168,23 @@ fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Resu
             output.display()
         ));
     }
+    check_animation(args)?;
     let start = Instant::now();
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let (count, frames) = heifer_frames(bytes)?;
-    // Write to a temporary file first, so that a failure leaves no partial output.
-    let partial = output.with_extension("partial");
-    let file =
-        std::fs::File::create(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
-    let writer = std::io::BufWriter::new(file);
-    let result = if apng {
-        write_apng(writer, frames, count)
+    let (partial, mut writer) = Partial::create(output)?;
+    if apng {
+        write_apng(&mut writer, frames, count)?;
     } else {
-        let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(writer, 10);
+        let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut writer, 10);
         encoder
             .set_repeat(image::codecs::gif::Repeat::Infinite)
             .and_then(|()| encoder.try_encode_frames(frames))
-            .map_err(|e| e.to_string())
-    };
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
+            .map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&partial, output).map_err(|e| format!("{}: {e}", output.display()))?;
+    std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+    drop(writer);
+    partial.publish(output)?;
     let size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     println!(
         "{} → {} ({count} frames, {}, {:.2?})",
@@ -2115,6 +2194,25 @@ fn write_animation(input: &Path, output: &Path, args: &Args, apng: bool) -> Resu
         start.elapsed()
     );
     Ok(())
+}
+
+/// A delay in milliseconds as the fraction of a second that APNG holds: thousandths if they fit in
+/// 16 bits, otherwise the closest one.
+fn apng_delay(ms: f64) -> Result<(u16, u16), String> {
+    const MOST: f64 = u16::MAX as f64;
+    if ms <= MOST {
+        return Ok((ms as u16, 1000));
+    }
+    let error = |(numer, denom): &(f64, f64)| (numer / denom * 1000.0 - ms).abs();
+    let fractions = (1..1000).map(|denom| {
+        let denom = f64::from(denom);
+        ((ms * denom / 1000.0).round(), denom)
+    });
+    fractions
+        .filter(|&(numer, _)| numer <= MOST)
+        .min_by(|a, b| error(a).total_cmp(&error(b)))
+        .map(|(numer, denom)| (numer as u16, denom as u16))
+        .ok_or_else(|| "APNG holds no delay above 65,535 seconds".into())
 }
 
 /// Writes animated PNG frames (RGBA 8-bit), each with its own delay, played in a loop.
@@ -2144,12 +2242,10 @@ fn write_apng(
     let mut png = encoder.write_header().map_err(|e| e.to_string())?;
     for frame in frames {
         let frame = frame.map_err(|e| e.to_string())?;
-        // The delay in milliseconds, as a fraction of a second.
         let (numer, denom) = frame.delay().numer_denom_ms();
-        let ms = (f64::from(numer) / f64::from(denom))
-            .round()
-            .clamp(0.0, 65535.0) as u16;
-        png.set_frame_delay(ms, 1000).map_err(|e| e.to_string())?;
+        let (numer, denom) = apng_delay((f64::from(numer) / f64::from(denom)).round())?;
+        png.set_frame_delay(numer, denom)
+            .map_err(|e| e.to_string())?;
         png.write_image_data(frame.buffer().as_raw())
             .map_err(|e| e.to_string())?;
     }
@@ -2935,8 +3031,18 @@ mod tests {
         // No overwrite without --force, and no partial file left behind.
         let err = write_frames(&bframes(), &gif, &args).unwrap_err();
         assert!(err.contains("exists"), "{err}");
-        assert!(!dir.join("a.partial").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_apng_delays_are_kept() {
+        assert_eq!(apng_delay(40.0), Ok((40, 1000)));
+        assert_eq!(apng_delay(65_535.0), Ok((65_535, 1000)));
+        assert_eq!(apng_delay(65_536.0), Ok((8192, 125)));
+        assert_eq!(apng_delay(100_000.0), Ok((100, 1)));
+        assert_eq!(apng_delay(65_535_000.0), Ok((65_535, 1)));
+        assert!(apng_delay(65_536_000.0).is_err());
     }
 
     #[test]
