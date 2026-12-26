@@ -121,7 +121,7 @@ impl Value<false> for i16 {
 
     #[inline(always)]
     fn neg(self) -> Self {
-        self.wrapping_neg()
+        self.saturating_neg()
     }
 
     #[inline(always)]
@@ -156,7 +156,7 @@ impl<const L: usize> Value<false> for [i16; L] {
 
     #[inline(always)]
     fn neg(self) -> Self {
-        self.map(i16::wrapping_neg)
+        self.map(i16::saturating_neg)
     }
 
     #[inline(always)]
@@ -504,6 +504,15 @@ fn identity<const WIDE: bool, V: Value<WIDE>>(v: V, n: u32) -> V {
     }
 }
 
+/// §7.13.3: an identity transform can exceed 16 bits before the row shift.
+/// For columns, either saturation limit already clips any 8- or 10-bit pixel
+/// after the final shift by four. Narrow 12-bit blocks are bounded by narrow_sum.
+#[inline(always)]
+fn narrow_identity(v: i16, n: u32, shift: u32) -> i16 {
+    let v = identity::<false, _>(i32::from(v), n);
+    round2(v, shift).clamp(i16::MIN.into(), i16::MAX.into()) as i16
+}
+
 fn wht(t: &mut [i32], shift: u32) {
     let mut a = t[0] >> shift;
     let mut c = t[1] >> shift;
@@ -603,7 +612,20 @@ fn transform_1d<const N: usize, const WIDE: bool, V: Value<WIDE>>(
 }
 
 /// [`transform_1d`] of 8-bit rows or columns.
-fn transform_1d_8bit<const N: usize>(t: &mut [[i16; N]], kind: Kind, n: u32, used: usize) {
+fn transform_1d_8bit<const N: usize>(
+    t: &mut [[i16; N]],
+    kind: Kind,
+    n: u32,
+    used: usize,
+    identity_shift: u32,
+) {
+    if kind == Kind::Identity {
+        for v in t[..used].as_flattened_mut() {
+            *v = narrow_identity(*v, n, identity_shift);
+        }
+        t[used..1 << n].fill([0; N]);
+        return;
+    }
     if kind == Kind::Dct && n == 6 {
         // Compilers do not vectorize the loop on the rows or columns of these long transforms.
         let t: &mut [[i16; N]; 64] = t.first_chunk_mut().expect("64 values");
@@ -868,12 +890,17 @@ pub(crate) fn add_inverse_2d_narrow<S: Sample>(
 /// The 1D transforms of `LEN` values of `L` rows or columns at once: `t[ i ]` holds value `i` of
 /// each, zero from `used` on.
 #[inline(always)]
-fn lanes<const LEN: usize, const L: usize>(t: &mut [[i16; L]; LEN], kind: Kind, used: usize) {
+fn lanes<const LEN: usize, const L: usize>(
+    t: &mut [[i16; L]; LEN],
+    kind: Kind,
+    used: usize,
+    identity_shift: u32,
+) {
     match (kind, LEN) {
         (Kind::Identity, _) => {
             let n = LEN.ilog2();
             for v in t.as_flattened_mut() {
-                *v = identity(*v, n);
+                *v = narrow_identity(*v, n, identity_shift);
             }
         }
         (Kind::Dct, 4) => for_each::<4, 4, L, false, i16>(t, |v| dct(v, 16)),
@@ -929,12 +956,12 @@ fn add_inverse_small<
                 *v = Value::mul(*v, 2896, 0, 0);
             }
         }
-        lanes(&mut t, row_kind, cols);
+        lanes(&mut t, row_kind, cols, SHIFT);
         for (strip, t) in strips.iter_mut().zip(t.as_chunks::<CL>().0) {
             let to: &mut [[i16; CL]; RL] = strip[g * RL..].first_chunk_mut().expect("RL rows");
             // `Round2( v, SHIFT )` without wider integers.
             transpose_lanes(t, to, |v| {
-                if SHIFT == 0 {
+                if SHIFT == 0 || row_kind == Kind::Identity {
                     v
                 } else {
                     (v >> SHIFT) + (v >> (SHIFT - 1) & 1)
@@ -943,7 +970,7 @@ fn add_inverse_small<
         }
     }
     for strip in &mut strips {
-        lanes(strip, col_kind, rows);
+        lanes(strip, col_kind, rows, 0);
         if out.flip_ud {
             strip.reverse();
         }
@@ -997,8 +1024,14 @@ fn add_inverse_line<const W: usize, const H: usize, const SHIFT: u32, S: Sample>
             let v = std::mem::take(&mut coefs[j][0]);
             [if rect { dc(v) } else { v }]
         });
-        lanes(&mut t, row_kind, cols);
-        row = t.map(|[v]| to_add(dc(round(v))));
+        lanes(&mut t, row_kind, cols, SHIFT);
+        row = t.map(|[v]| {
+            to_add(dc(if row_kind == Kind::Identity {
+                v
+            } else {
+                round(v)
+            }))
+        });
         if out.flip_lr {
             row.reverse();
         }
@@ -1007,7 +1040,7 @@ fn add_inverse_line<const W: usize, const H: usize, const SHIFT: u32, S: Sample>
             let v = std::mem::take(&mut coefs[0][i]);
             [round(dc(if rect { dc(v) } else { v }))]
         });
-        lanes(&mut t, col_kind, rows);
+        lanes(&mut t, col_kind, rows, 0);
         column = t.map(|[v]| to_add(v));
         if out.flip_ud {
             column.reverse();
@@ -1040,6 +1073,11 @@ fn add_inverse_2d<const N: usize, S: Sample>(
     let (w, h) = (1usize << log2w, 1usize << log2h);
     let th = h.min(32);
     let (row_kind, col_kind) = kinds(tx_type);
+    let shift = if row_kind == Kind::Identity {
+        0
+    } else {
+        row_shift
+    };
     let (strips, t) = scratch.split_at_mut(64 * 64);
     let t = &mut t.as_chunks_mut::<N>().0[..w];
     // The block as strips of `N` columns, which the column transforms change in place.
@@ -1059,10 +1097,10 @@ fn add_inverse_2d<const N: usize, S: Sample>(
                 *v = v.map(dc);
             }
         }
-        transform_1d_8bit::<N>(t, row_kind, log2w, cols);
+        transform_1d_8bit::<N>(t, row_kind, log2w, cols, row_shift);
         let mut row = [0; 64];
         for (r, t) in row.iter_mut().zip(&*t) {
-            *r = to_add(dc(round(t[0], row_shift)));
+            *r = to_add(dc(round(t[0], shift)));
         }
         if out.flip_lr {
             row[..w].reverse();
@@ -1078,7 +1116,7 @@ fn add_inverse_2d<const N: usize, S: Sample>(
             let v = std::mem::take(v);
             *s = [round(dc(if rect { dc(v) } else { v }), row_shift); N];
         }
-        transform_1d_8bit::<N>(strip, col_kind, log2h, rows);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, rows, 0);
         let mut column = [0; 64];
         for (c, s) in column.iter_mut().zip(&*strip) {
             *c = to_add(s[0]);
@@ -1102,14 +1140,14 @@ fn add_inverse_2d<const N: usize, S: Sample>(
                 *v = v.map(|v| Value::mul(v, 2896, 0, 0));
             }
         }
-        transform_1d_8bit::<N>(t, row_kind, log2w, cols);
+        transform_1d_8bit::<N>(t, row_kind, log2w, cols, row_shift);
         for (strip, t) in strips.chunks_exact_mut(h).zip(t.as_chunks::<N>().0) {
             let strip = strip[i..].first_chunk_mut().expect("N samples");
-            transpose16(t, strip, |v| round(v, row_shift));
+            transpose16(t, strip, |v| round(v, shift));
         }
     }
     for strip in strips.chunks_exact_mut(h) {
-        transform_1d_8bit::<N>(strip, col_kind, log2h, used);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, used, 0);
         if out.flip_ud {
             strip.reverse();
         }
@@ -1411,7 +1449,7 @@ fn add_inverse_2d_10bit_n<const N: usize, S: Sample>(
     }
     for strip in strips.chunks_exact_mut(h) {
         // Values from `used` on are zero: the transform clears those it reads.
-        transform_1d_8bit::<N>(strip, col_kind, log2h, used);
+        transform_1d_8bit::<N>(strip, col_kind, log2h, used, 0);
         if out.flip_ud {
             strip.reverse();
         }
@@ -1839,6 +1877,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_identity_values_are_shifted_before_narrowing() {
+        assert_eq!(narrow_identity(24_000, 3, 1), 24_000);
+        assert_eq!(narrow_identity(-24_000, 5, 2), -24_000);
+        assert_eq!(narrow_identity(24_000, 3, 0), i16::MAX);
+        assert_eq!(narrow_identity(i16::MIN, 2, 0), i16::MIN);
+    }
+
+    #[test]
+    fn adst_negation_of_the_minimum_stays_positive() {
+        let mut t = [i16::MIN; 8];
+        adst_out_permute(&mut t);
+        assert_eq!(t[1], i16::MAX);
+        assert_eq!(t[0], i16::MIN);
+    }
+
     /// The 16-bit transforms against the 32-bit ones, for every size and type.
     #[test]
     fn eight_bit_pictures_get_the_same_residual() {
@@ -2167,7 +2221,7 @@ mod tests {
                         };
                     }
                     let mut general = t;
-                    transform_1d_8bit::<N>(&mut t, Kind::Dct, 6, used);
+                    transform_1d_8bit::<N>(&mut t, Kind::Dct, 6, used, 0);
                     transform_1d::<N, false, i16>(&mut general, Kind::Dct, 6, used, 16);
                     assert_eq!(t, general, "{N} lanes, used {used}, round {round}");
                 }
