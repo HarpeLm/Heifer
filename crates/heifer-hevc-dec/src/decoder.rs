@@ -359,14 +359,16 @@ fn decode_units_with_workspace<'n>(
     let sets: Cow<'_, ParameterSets> = match (base_sets, has_leading_ps) {
         (Some(base), false) => Cow::Borrowed(base),
         (base, _) => {
-            let mut owned = base.cloned().unwrap_or_default();
-            owned.add_nals_batch(
-                nals.iter()
-                    .take_while(|(_, n)| !n.header.unit_type.is_slice())
-                    .map(|(_, n)| n),
-                ws.cancel.flag(),
-            )?;
-            Cow::Owned(owned)
+            let (_, first) = nals
+                .iter()
+                .find(|(_, n)| n.header.unit_type.is_slice())
+                .ok_or(Error::Invalid("no slice in bitstream"))?;
+            let leading = nals
+                .iter()
+                .map(|(_, n)| n)
+                .take_while(|n| !n.header.unit_type.is_slice());
+            let cancel = ws.cancel.flag();
+            Cow::Owned(ParameterSets::of_picture(base, leading, first, cancel)?)
         }
     };
 
