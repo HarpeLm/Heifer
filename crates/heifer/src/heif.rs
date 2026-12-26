@@ -2378,12 +2378,15 @@ fn vui_colour_cached(
 }
 
 /// The colour primaries and transfer characteristics declared by the VUI of a parsed SPS, when
-/// both are specified.
+/// both are specified and not those of SDR video.
 #[cfg(feature = "heic")]
 fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
     sets.sps.iter().flatten().find_map(|sps| {
         let vui = sps.vui.as_ref()?;
-        (vui.colour_primaries != 2 && vui.transfer_characteristics != 2).then_some((
+        // Those of SDR video (1, 6, 14, 15) are what phones leave there for sRGB photos, which MIAF
+        // says an image without colour information is.
+        let sdr_video = matches!(vui.transfer_characteristics, 1 | 6 | 14 | 15);
+        (vui.colour_primaries != 2 && vui.transfer_characteristics != 2 && !sdr_video).then_some((
             u16::from(vui.colour_primaries),
             u16::from(vui.transfer_characteristics),
         ))
