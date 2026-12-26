@@ -3146,6 +3146,41 @@ impl Sink for Reconstructor<'_, Frame8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_view_describes_the_cropped_picture() {
+        let crop = CropWindow {
+            x: [2, 1, 1],
+            y: [2, 1, 1],
+            widths: [12, 6, 6],
+            heights: [10, 5, 5],
+        };
+        let (deep, light) = (
+            Frame {
+                bit_depth: [10, 9],
+                chroma_format: 2,
+                full_range: true,
+                matrix_coeffs: 9,
+                ..Default::default()
+            },
+            Frame8 {
+                bit_depth: [8, 7],
+                chroma_format: 3,
+                matrix_coeffs: 6,
+                ..Default::default()
+            },
+        );
+        for (view, bit_depth, chroma_format, full_range, matrix_coeffs) in [
+            (DecodedFrameView::U16(&deep, crop), [10, 9], 2, true, 9),
+            (DecodedFrameView::U8(&light, crop), [8, 7], 3, false, 6),
+        ] {
+            assert_eq!((view.width(), view.height()), (12, 10));
+            assert_eq!(view.bit_depth(), bit_depth);
+            assert_eq!(view.chroma_format(), chroma_format);
+            assert_eq!(view.full_range(), full_range);
+            assert_eq!(view.matrix_coeffs(), matrix_coeffs);
+        }
+    }
+
     /// With implicit RDPCM, blocks without transform lose the edge filter of the horizontal and
     /// vertical modes, not that of the DC mode.
     #[test]
