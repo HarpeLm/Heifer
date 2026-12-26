@@ -163,6 +163,8 @@ struct Unit {
     blocks: [Choice; 4],
     /// Whether the luma of 4×4 blocks skips the transform.
     skips: [bool; 4],
+    /// Per size from 8×8 to 32×32, how much better the source is split, in 1/32: 0 where it is not.
+    gains: [u8; 3],
 }
 
 impl Unit {
@@ -177,6 +179,7 @@ impl Unit {
             split: false,
             blocks: [Choice { mode, scales }; 4],
             skips: [false; 4],
+            gains: [0; 3],
         }
     }
 
