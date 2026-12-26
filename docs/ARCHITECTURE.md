@@ -193,7 +193,8 @@ The release steps and verification commands are in
 
 - Unit tests live next to the code; end-to-end tests live in `crates/heifer/tests/`
   and in the codec crates.
-- HEVC conformance streams are compared bit-exactly; AV1 output is compared with
+- HEVC conformance streams are compared bit-exactly, and random streams of `tools/random-hevc`
+  with the reference software; AV1 output is compared with
   dav1d; WebP is compared with `cwebp`, `dwebp`, `webpinfo` and `webpmux`.
 - `fuzz/` holds the cargo-fuzz targets and `fuzz/regressions/` the minimized crashes;
   a parser change runs the affected target for at least 30 minutes.
