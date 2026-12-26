@@ -4,6 +4,8 @@
 //! - they decode to the source, or close to it;
 //! - ffmpeg decodes the same samples, if `HEIFER_FFMPEG` gives its path.
 //!
+//! Sequences with P and B pictures get the same checks, but are not recorded.
+//!
 //! Debug builds take one case in ten.
 
 use std::collections::HashSet;
@@ -14,10 +16,13 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use heifer_hevc_dec::decoder::{DecodeOptions, decode_picture};
+use heifer_hevc_dec::SequenceDecoder;
+use heifer_hevc_dec::decoder::{DecodeOptions, Frame, decode_picture};
 use heifer_hevc_enc::encoder::ChromaFormat::{self, Chroma420, Chroma422, Chroma444, Monochrome};
 use heifer_hevc_enc::encoder::SpeedPreset::{self, Fast, Fastest, Medium, Slow};
-use heifer_hevc_enc::encoder::{CodingOptions, EncoderConfig, Planes16, encode_picture16_with};
+use heifer_hevc_enc::encoder::{
+    CodingOptions, EncoderConfig, Planes16, SequenceEncoder, encode_picture16_with,
+};
 
 /// What a sample of plane `c` shows, on 16 bits. `noise` is random.
 type Content = fn(x: u32, y: u32, c: u32, noise: u32) -> u32;
@@ -150,37 +155,116 @@ fn cases() -> Vec<Case> {
     cases
 }
 
-fn source(case: &Case) -> [Vec<u16>; 3] {
-    let ((w, h), mut seed) = (case.size, 1u32);
+/// The size of plane `c` of the source.
+fn plane_size(case: &Case, c: u32) -> (usize, usize) {
+    let (w, h) = case.size;
+    match case.format {
+        Monochrome if c > 0 => (0, 0),
+        Chroma420 if c > 0 => (w.div_ceil(2), h.div_ceil(2)),
+        Chroma422 if c > 0 => (w.div_ceil(2), h),
+        _ => (w, h),
+    }
+}
+
+/// The planes of picture `n`: the content moves from one to the next.
+fn source(case: &Case, n: u32) -> [Vec<u16>; 3] {
+    let mut seed = 1u32;
     [0, 1, 2].map(|c| {
-        let (w, h) = match case.format {
-            Monochrome if c > 0 => (0, 0),
-            Chroma420 if c > 0 => (w.div_ceil(2), h.div_ceil(2)),
-            Chroma422 if c > 0 => (w.div_ceil(2), h),
-            _ => (w, h),
-        };
+        let (w, h) = plane_size(case, c);
         let sample = |i: usize| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let (x, y) = ((i % w) as u32, (i / w) as u32);
+            let (x, y) = ((i % w) as u32 + 3 * n, (i / w) as u32 + n);
             (CONTENTS[case.content].1(x, y, c, seed >> 16).min(0xFFFF) >> (16 - case.depth)) as u16
         };
         (0..w * h).map(sample).collect()
     })
 }
 
+impl Case {
+    fn config(&self, threads: usize) -> EncoderConfig {
+        let mut config = EncoderConfig::default();
+        (config.qp, config.speed, config.threads) = (self.qp.unwrap_or(0), self.speed, threads);
+        config
+    }
+
+    fn options(&self) -> CodingOptions {
+        CodingOptions::new(self.format, self.qp.is_none())
+    }
+
+    fn planes<'a>(&self, planes: &'a [Vec<u16>; 3]) -> Planes16<'a> {
+        Planes16 {
+            y: &planes[0],
+            chroma: (self.format != Monochrome).then_some((&planes[1], &planes[2])),
+            bit_depth: self.depth,
+        }
+    }
+}
+
+/// The rows of the part that shows of plane `c`: chroma covers whole samples.
+fn shown<'a>(case: &Case, frame: &'a Frame, c: usize) -> impl Iterator<Item = &'a [u16]> {
+    let (across, down) = match case.format {
+        Chroma420 => (2, 2),
+        Chroma422 => (2, 1),
+        _ => (1, 1),
+    };
+    let (w, h) = case.size;
+    let (w, h) = (w.next_multiple_of(across), h.next_multiple_of(down));
+    let (w, h) = if c > 0 {
+        (w / across, h / down)
+    } else {
+        (w, h)
+    };
+    let rows = frame.planes[c].chunks(frame.widths[c] as usize).take(h);
+    rows.map(move |row| &row[..w])
+}
+
+fn plane_count(case: &Case) -> usize {
+    if case.format == Monochrome { 1 } else { 3 }
+}
+
+/// What is wrong with a decoded picture, coded with a QP up to `more` above that of the case.
+fn compare(case: &Case, source: &[Vec<u16>; 3], frame: &Frame, more: u8) -> Result<(), String> {
+    for (c, source) in source.iter().enumerate().take(plane_count(case)) {
+        let width = plane_size(case, c as u32).0;
+        let mut error = 0.0;
+        for (row, source) in shown(case, frame, c).zip(source.chunks(width)) {
+            for (a, b) in row.iter().zip(source) {
+                error += f64::from(a.abs_diff(*b)).powi(2);
+            }
+        }
+        let error = (error / source.len() as f64).sqrt() / f64::from(1 << (case.depth - 8));
+        // Half the quantization step, and what the finest one rounds.
+        let most = case.qp.map_or(0.0, |qp| {
+            1.0 + 2f64.powf((f64::from(qp + more) + 8.0 - 4.0) / 6.0) / 2.0
+        });
+        if error > most {
+            return Err(format!(
+                "the error of plane {c} is {error:.1}, over {most:.1}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The planes as ffmpeg writes them.
+fn raw(case: &Case, frame: &Frame) -> Vec<u8> {
+    (0..plane_count(case))
+        .flat_map(|c| shown(case, frame, c).flatten())
+        .flat_map(|v| {
+            v.to_le_bytes()
+                .into_iter()
+                .take(if case.depth > 8 { 2 } else { 1 })
+        })
+        .collect()
+}
+
 /// The line of a case, or what is wrong with it.
 fn check(case: &Case, ffmpeg: Option<&str>) -> Result<String, String> {
-    let ((w, h), planes) = (case.size, source(case));
+    let ((w, h), source) = (case.size, source(case, 0));
     let encode = |threads| {
-        let mut config = EncoderConfig::default();
-        (config.qp, config.speed, config.threads) = (case.qp.unwrap_or(0), case.speed, threads);
-        let source = Planes16 {
-            y: &planes[0],
-            chroma: (case.format != Monochrome).then_some((&planes[1], &planes[2])),
-            bit_depth: case.depth,
-        };
-        let options = CodingOptions::new(case.format, case.qp.is_none());
-        encode_picture16_with(w as u32, h as u32, source, &options, &config)
+        let (planes, options, config) =
+            (case.planes(&source), case.options(), case.config(threads));
+        encode_picture16_with(w as u32, h as u32, planes, &options, &config)
             .map(|picture| picture.annex_b())
             .map_err(|e| e.to_string())
     };
@@ -189,63 +273,9 @@ fn check(case: &Case, ffmpeg: Option<&str>) -> Result<String, String> {
         return Err("depends on the number of threads".into());
     }
     let frame = decode_picture(&stream, DecodeOptions::default()).map_err(|e| e.to_string())?;
-    // The part that shows of each plane: chroma covers whole samples.
-    let shown = |c: usize| {
-        let (across, down) = match case.format {
-            Chroma420 => (2, 2),
-            Chroma422 => (2, 1),
-            _ => (1, 1),
-        };
-        let (w, h) = (w.next_multiple_of(across), h.next_multiple_of(down));
-        let (w, h) = if c > 0 {
-            (w / across, h / down)
-        } else {
-            (w, h)
-        };
-        let rows = frame.planes[c].chunks(frame.widths[c] as usize).take(h);
-        rows.map(move |row| &row[..w])
-    };
-    let count = if case.format == Monochrome { 1 } else { 3 };
-    let mut error = 0.0;
-    for (row, source) in shown(0).zip(planes[0].chunks(w)) {
-        for (a, b) in row.iter().zip(source) {
-            error += f64::from(a.abs_diff(*b)).powi(2);
-        }
-    }
-    let error = (error / (w * h) as f64).sqrt() / f64::from(1 << (case.depth - 8));
-    match case.qp {
-        Some(qp) => {
-            // Half the quantization step, and what the finest one rounds.
-            let most = 1.0 + 2f64.powf((f64::from(qp) + 8.0 - 4.0) / 6.0) / 2.0;
-            if error > most {
-                return Err(format!("the error is {error:.1}, over {most:.1}"));
-            }
-        }
-        None => {
-            let exact = (0..count).all(|c| {
-                let width = if c == 0 {
-                    w
-                } else {
-                    shown(c).next().unwrap().len()
-                };
-                let mut source = planes[c].chunks(width);
-                shown(c).zip(&mut source).all(|(a, b)| a[..width] == *b)
-            });
-            if !exact {
-                return Err("lossless, but not exact".into());
-            }
-        }
-    }
+    compare(case, &source, &frame, 0)?;
     if let Some(ffmpeg) = ffmpeg {
-        let ours: Vec<u8> = (0..count)
-            .flat_map(|c| shown(c).flatten())
-            .flat_map(|v| {
-                v.to_le_bytes()
-                    .into_iter()
-                    .take(if case.depth > 8 { 2 } else { 1 })
-            })
-            .collect();
-        if run(ffmpeg, &stream) != ours {
+        if run(ffmpeg, &stream) != raw(case, &frame) {
             return Err("ffmpeg decodes other samples".into());
         }
     }
@@ -259,7 +289,17 @@ fn check(case: &Case, ffmpeg: Option<&str>) -> Result<String, String> {
 fn run(ffmpeg: &str, stream: &[u8]) -> Vec<u8> {
     let mut child = Command::new(ffmpeg)
         .args([
-            "-v", "error", "-f", "hevc", "-i", "-", "-f", "rawvideo", "-",
+            "-v",
+            "error",
+            "-f",
+            "hevc",
+            "-i",
+            "-",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -272,12 +312,8 @@ fn run(ffmpeg: &str, stream: &[u8]) -> Vec<u8> {
     })
 }
 
-#[test]
-fn generated_pictures_encode_as_recorded() {
-    let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/encoded.tsv");
-    let ffmpeg = std::env::var("HEIFER_FFMPEG").ok();
-    let step = if cfg!(debug_assertions) { 10 } else { 1 };
-    let cases: Vec<_> = cases().into_iter().step_by(step).collect();
+/// Runs `check` on every case, on four threads.
+fn check_all<C: Sync, T: Send>(cases: &[C], check: impl Fn(&C) -> T + Sync) -> Vec<T> {
     let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -285,28 +321,39 @@ fn generated_pictures_encode_as_recorded() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(case) = cases.get(i) else { break };
-                    let Case {
-                        size: (w, h),
-                        format,
-                        depth,
-                        speed,
-                        ..
-                    } = case;
-                    let qp = case.qp.map_or("lossless".into(), |qp| format!("QP {qp}"));
-                    let content = CONTENTS[case.content].0;
-                    let name = format!("{content} {w}x{h} {format:?} {depth} bits {speed:?} {qp}");
-                    results
-                        .lock()
-                        .unwrap()
-                        .push((i, name, check(case, ffmpeg.as_deref())));
+                    let result = check(case);
+                    results.lock().unwrap().push((i, result));
                 }
             });
         }
     });
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
+    results.into_iter().map(|r| r.1).collect()
+}
+
+fn name(case: &Case) -> String {
+    let Case {
+        size: (w, h),
+        format,
+        depth,
+        speed,
+        ..
+    } = case;
+    let qp = case.qp.map_or("lossless".into(), |qp| format!("QP {qp}"));
+    let content = CONTENTS[case.content].0;
+    format!("{content} {w}x{h} {format:?} {depth} bits {speed:?} {qp}")
+}
+
+#[test]
+fn generated_pictures_encode_as_recorded() {
+    let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/encoded.tsv");
+    let ffmpeg = std::env::var("HEIFER_FFMPEG").ok();
+    let step = if cfg!(debug_assertions) { 10 } else { 1 };
+    let cases: Vec<_> = cases().into_iter().step_by(step).collect();
+    let results = check_all(&cases, |case| (name(case), check(case, ffmpeg.as_deref())));
     let (mut lines, mut report) = (Vec::new(), String::new());
-    for (_, name, result) in results {
+    for (name, result) in results {
         match result {
             Ok(result) => lines.push(format!("{name}\t{result}")),
             Err(error) => writeln!(report, "{name}: {error}").unwrap(),
@@ -326,4 +373,96 @@ fn generated_pictures_encode_as_recorded() {
         assert!(other.is_empty(), "other streams than recorded: {other:#?}");
     }
     println!("{} pictures", lines.len());
+}
+
+/// What is wrong with a sequence of 7 pictures.
+fn check_sequence(
+    case: &Case,
+    b_frames: usize,
+    interval: usize,
+    ffmpeg: Option<&str>,
+) -> Result<(), String> {
+    let (w, h) = case.size;
+    let sources: Vec<_> = (0..7).map(|n| source(case, n)).collect();
+    let encode = |threads| {
+        let (options, config) = (case.options(), case.config(threads));
+        let mut encoder = SequenceEncoder::new(w as u32, h as u32, options, config, interval)
+            .with_b_frames(b_frames);
+        let mut pictures = Vec::new();
+        for source in &sources {
+            pictures.extend(encoder.push(case.planes(source))?);
+        }
+        pictures.extend(encoder.flush()?);
+        Ok(pictures.iter().map(|p| p.picture.annex_b()).collect())
+    };
+    let encode = |threads| encode(threads).map_err(|e: heifer_hevc_enc::Error| e.to_string());
+    let stream: Vec<Vec<u8>> = encode(1)?;
+    if encode(5)? != stream {
+        return Err("depends on the number of threads".into());
+    }
+    let mut decoder = SequenceDecoder::new(DecodeOptions::default());
+    let mut frames = Vec::new();
+    for picture in &stream {
+        frames.extend(
+            decoder
+                .decode_in_display_order(picture)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    frames.extend(decoder.flush());
+    if frames.len() != sources.len() {
+        return Err(format!("{} pictures decoded", frames.len()));
+    }
+    for (n, (source, frame)) in sources.iter().zip(&frames).enumerate() {
+        // P and B pictures have a higher QP, by up to 3.
+        compare(case, source, frame, 3).map_err(|e| format!("picture {n}: {e}"))?;
+    }
+    if let Some(ffmpeg) = ffmpeg {
+        let ours: Vec<u8> = frames.iter().flat_map(|frame| raw(case, frame)).collect();
+        if run(ffmpeg, &stream.concat()) != ours {
+            return Err("ffmpeg decodes other samples".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_sequences_decode() {
+    const SIZES: [(usize, usize); 5] = [(70, 53), (64, 64), (33, 31), (130, 74), (8, 8)];
+    let ffmpeg = std::env::var("HEIFER_FFMPEG").ok();
+    let mut cases = Vec::new();
+    for format in FORMATS {
+        for (depth, qp) in [8, 10]
+            .into_iter()
+            .flat_map(|d| [Some(12), Some(28), Some(44), None].map(|qp| (d, qp)))
+        {
+            for speed in [Fast, Medium, Slow] {
+                for b_frames in [0, 1, 2, 3] {
+                    let i = cases.len();
+                    let case = Case {
+                        content: (i + i / 10) % CONTENTS.len(),
+                        size: SIZES[(i + i / 7) % SIZES.len()],
+                        format,
+                        depth,
+                        qp,
+                        speed,
+                    };
+                    cases.push((case, b_frames, 2 + i / 3 % 7));
+                }
+            }
+        }
+    }
+    let step = if cfg!(debug_assertions) { 7 } else { 1 };
+    let cases: Vec<_> = cases.into_iter().step_by(step).collect();
+    let results = check_all(&cases, |(case, b_frames, interval)| {
+        check_sequence(case, *b_frames, *interval, ffmpeg.as_deref()).map_err(|e| {
+            format!(
+                "{}, {b_frames} B, a key picture every {interval}: {e}",
+                name(case)
+            )
+        })
+    });
+    let wrong: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    println!("{} sequences", cases.len());
 }
