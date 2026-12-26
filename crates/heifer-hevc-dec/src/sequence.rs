@@ -124,20 +124,22 @@ impl SequenceDecoder {
             .add_raw_units(split_annex_b(stream), false, self.cancel.flag())
     }
 
-    /// Replaces the active parameter sets with already-parsed ones (for containers that cache
-    /// `hvcC` across predicted items).
-    #[doc(hidden)]
-    pub fn set_parameter_sets(&mut self, sets: ParameterSets) {
-        self.sets = sets;
-    }
-
-    /// Like [`decode`](Self::decode), from pre-split NAL units (without start codes).
+    /// Like [`decode`](Self::decode), from the NAL units (without start codes) of a picture whose
+    /// parameter sets are all in `base` or before its first slice: earlier ones are forgotten.
     #[doc(hidden)]
     pub fn decode_units<'n>(
         &mut self,
+        base: Option<&ParameterSets>,
         units: impl IntoIterator<Item = &'n [u8]>,
     ) -> Result<Frame, Error> {
-        self.decode_units_or_skip(units)?
+        let (units, nals) = self.parse_units(units)?;
+        let first = first_base_slice(&nals)?;
+        let leading = nals
+            .iter()
+            .take_while(|n| !n.header.unit_type.is_slice())
+            .filter(|n| n.header.layer_id == 0);
+        self.sets = ParameterSets::of_picture(base, leading, first, self.cancel.flag())?;
+        self.decode_nals_or_skip(&units, &nals)?
             .ok_or(Error::Unimplemented(
                 "RASL picture after a random access point (its references are missing)",
             ))
@@ -240,14 +242,20 @@ impl SequenceDecoder {
     /// an open-GOP random access point (`CRA` / `BLA`) is skipped because its references are
     /// unavailable.
     pub fn decode_or_skip(&mut self, stream: &[u8]) -> Result<Option<Frame>, Error> {
-        self.decode_units_or_skip(split_annex_b(stream))
+        let (units, nals) = self.parse_units(split_annex_b(stream))?;
+        self.sets.add_nals_batch(
+            nals.iter().take_while(|n| !n.header.unit_type.is_slice()),
+            self.cancel.flag(),
+        )?;
+        self.decode_nals_or_skip(&units, &nals)
     }
 
-    fn decode_units_or_skip<'n>(
-        &mut self,
+    /// The NAL units that are read, as sent and unescaped.
+    #[allow(clippy::type_complexity)] // a pair of lists that `decode_slices` takes apart
+    fn parse_units<'n>(
+        &self,
         raw_units: impl IntoIterator<Item = &'n [u8]>,
-    ) -> Result<Option<Frame>, Error> {
-        self.last_hash_check = None;
+    ) -> Result<(Vec<&'n [u8]>, Vec<NalUnit<'n>>), Error> {
         let mut units: Vec<&'n [u8]> = Vec::new();
         let mut nals: Vec<NalUnit<'n>> = Vec::new();
         for (idx, nal) in raw_units.into_iter().filter(|nal| is_read(nal)).enumerate() {
@@ -257,14 +265,16 @@ impl SequenceDecoder {
             units.push(nal);
             nals.push(NalUnit::parse(nal)?);
         }
-        self.sets.add_nals_batch(
-            nals.iter().take_while(|n| !n.header.unit_type.is_slice()),
-            self.cancel.flag(),
-        )?;
-        let first = nals
-            .iter()
-            .find(|n| n.header.unit_type.is_slice() && n.header.layer_id == 0)
-            .ok_or(Error::Invalid("no slice in access unit"))?;
+        Ok((units, nals))
+    }
+
+    fn decode_nals_or_skip(
+        &mut self,
+        units: &[&[u8]],
+        nals: &[NalUnit<'_>],
+    ) -> Result<Option<Frame>, Error> {
+        self.last_hash_check = None;
+        let first = first_base_slice(nals)?;
         let nal_type = match first.header.unit_type {
             NalUnitType::IrapSlice(t) | NalUnitType::OtherSlice(t) => t,
             _ => unreachable!("a slice NAL unit"),
@@ -272,7 +282,7 @@ impl SequenceDecoder {
         let irap = matches!(first.header.unit_type, NalUnitType::IrapSlice(_));
         let header = SliceHeader::parse(&first.rbsp, &first.header, &self.sets, None)?;
         let intra_start =
-            !self.started && !irap && slices_are_intra_layer(&nals, &self.sets, &header, 0)?;
+            !self.started && !irap && slices_are_intra_layer(nals, &self.sets, &header, 0)?;
         let new_sequence = (irap && (nal_type != 21 || !self.started)) || intra_start;
         let output = header.pic_output_flag;
         if !self.started && !irap && !intra_start {
@@ -343,9 +353,9 @@ impl SequenceDecoder {
             sps.log2_max_pic_order_cnt_lsb,
         )?;
 
-        let (frame, motion) = self.decode_slices(&units, &nals, poc, 0, &self.dpb, &[])?;
+        let (frame, motion) = self.decode_slices(units, nals, poc, 0, &self.dpb, &[])?;
         self.last_hash_check = verify_layer_hash(
-            &nals,
+            nals,
             0,
             sps.chroma_format_idc,
             &frame,
@@ -392,15 +402,7 @@ impl SequenceDecoder {
     /// bit depth or chroma format than the current layer (SHVC spatial resampling).
     pub fn decode_layers(&mut self, stream: &[u8]) -> Result<Vec<LayerFrame>, Error> {
         self.last_hash_check = None;
-        let mut units: Vec<&[u8]> = Vec::new();
-        let mut nals: Vec<NalUnit<'_>> = Vec::new();
-        for (idx, nal) in split_annex_b(stream).filter(|nal| is_read(nal)).enumerate() {
-            if idx & 255 == 0 {
-                self.cancel.check()?;
-            }
-            units.push(nal);
-            nals.push(NalUnit::parse(nal)?);
-        }
+        let (units, nals) = self.parse_units(split_annex_b(stream))?;
         let mut layer_order: Vec<u8> = Vec::new();
         for nal in &nals {
             if nal.header.unit_type.is_slice() && !layer_order.contains(&nal.header.layer_id) {
@@ -1123,6 +1125,12 @@ fn find_long_term(
             p.poc & mask == target
         }
     })
+}
+
+fn first_base_slice<'a, 'n>(nals: &'a [NalUnit<'n>]) -> Result<&'a NalUnit<'n>, Error> {
+    nals.iter()
+        .find(|n| n.header.unit_type.is_slice() && n.header.layer_id == 0)
+        .ok_or(Error::Invalid("no slice in access unit"))
 }
 
 /// Whether every slice of `layer_id` in the access unit is an I slice.
