@@ -730,6 +730,10 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
 ) {
     for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
         let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
+        // Keep the sign extension next to each multiply. Hoisting it out of the row loop
+        // hides the 16-bit operands from LLVM, which then uses pmuludq instead of pmaddwd.
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+        let taps = std::hint::black_box(taps);
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             // Compilers do better with the rounding here than after the sums.
             let mut acc = [round; N];
