@@ -5,6 +5,7 @@
 **Fixed**
 
 - **HEVC sequences after a damaged picture (`heifer-hevc-dec`)**: when a picture came with a new SPS and a damaged PPS, the other PPS kept values computed for the previous picture size, and the next pictures could decode wrongly.
+- **Forged QP changes in HEVC (`heifer-hevc-dec`)**: a `cu_qp_delta_abs` close to 2^32 was taken for a small negative value instead of being refused, and one of 2^31 panicked in builds with overflow checks.
 
 ## 1.11.0 - 2026-12-26
 
