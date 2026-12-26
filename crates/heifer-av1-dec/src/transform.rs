@@ -913,6 +913,8 @@ fn lanes<const LEN: usize, const L: usize>(
         (Kind::Dct, 4) => for_each::<4, 4, L, false, i16>(t, |v| dct(v, 16)),
         (Kind::Dct, 8) if used <= 4 => for_each::<8, 4, L, false, i16>(t, |v| dct(v, 16)),
         (Kind::Dct, 8) => for_each::<8, 8, L, false, i16>(t, |v| dct(v, 16)),
+        #[cfg(target_arch = "x86_64")]
+        (Kind::Dct, 16) => transform_1d_8bit(t, kind, 4, used, 0),
         (Kind::Dct, _) if used <= 4 => for_each::<16, 4, L, false, i16>(t, |v| dct(v, 16)),
         (Kind::Dct, _) if used <= 8 => for_each::<16, 8, L, false, i16>(t, |v| dct(v, 16)),
         (Kind::Dct, _) => for_each::<16, 16, L, false, i16>(t, |v| dct(v, 16)),
