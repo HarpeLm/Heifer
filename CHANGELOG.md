@@ -17,7 +17,7 @@
 - **`--bit-depth 8|10|12` (CLI)**: for HEIC and AVIF files.
 - **`Exif::referenced_len` (`heifer`)**: where the data that the tags refer to ends. The `image` hooks open `.heics` and `.heifs` files.
 - **`exif_tiff`, `is_image_profile` and `HeifWriter::add_orientation` (`heifer-isobmff`)**: also, `Error` is `Clone`.
-- **Random HEVC streams on CI**: 130 small streams with random settings and data, from 8 to 16 bits, decode to the samples of the reference software. New ones are compared with it every week, and 5000 after each change to the decoder (`scripts/random-hevc.sh`).
+- **Random HEVC streams on CI**: 161 small streams with random settings and data, from 8 to 16 bits, decode to the samples of the reference software. New ones are compared with it every week, and 5000 after each change to the decoder (`scripts/random-hevc.sh`).
 - **Test corpus on CI**: 1519 pictures of other projects and of our own, ordinary, odd and damaged ones, decode to the same samples on Linux (x86-64, 32-bit x86, ARM), Windows and macOS, and 2960 generated pictures encode to the same HEVC streams, which ffmpeg decodes to the same samples.
 - **av1-avif on CI**: the 210 AV1 items and 172 files of the test set are compared with dav1d. The counts given before, 238 and 180, counted 8 files twice.
 
