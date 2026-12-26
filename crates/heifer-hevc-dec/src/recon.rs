@@ -1210,16 +1210,13 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         return;
     }
     if FLAT_ROW && rows == 1 {
-        let mut row_in = [0i32; N];
-        for (dst, &c) in row_in.iter_mut().zip(b).take(cols) {
-            *dst = ((64 * c + 64) >> 7).clamp(-32768, 32767);
+        let mut stage1 = [0i32; N];
+        for k in 0..cols {
+            stage1[k] = ((64 * b[k] + 64) >> 7).clamp(-32768, 32767);
         }
-        let mut row = idct_1d::<N>(&row_in, cols);
-        for v in row.iter_mut() {
-            *v = (*v + rnd) >> bd_shift;
-        }
-        for o in out.chunks_exact_mut(N) {
-            o.copy_from_slice(&row);
+        let residual = idct_1d::<N>(&stage1, cols).map(|s| (s + rnd) >> bd_shift);
+        for dst_row in out.as_chunks_mut::<N>().0 {
+            *dst_row = residual;
         }
         return;
     }

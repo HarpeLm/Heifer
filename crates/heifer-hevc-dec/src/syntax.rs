@@ -154,7 +154,7 @@ fn sig_subblock_base(log2_size: u8, luma: bool, xs: usize, ys: usize, scan: Scan
 pub struct SaoParams {
     /// `SaoTypeIdx`: 0 = off, 1 = band offset, 2 = edge offset.
     pub type_idx: [u8; 3],
-    /// `SaoOffsetVal[1..=4]`, already signed and scaled.
+    /// Signed and scaled SAO offsets (`SaoOffsetVal[1..=4]`, §7.4.9.3).
     pub offsets: [[i16; 4]; 3],
     /// `sao_band_position` (band offset).
     pub band_position: [u8; 3],
