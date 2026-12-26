@@ -9,10 +9,7 @@ use color::{
     view_to_rgba_rows,
 };
 #[cfg(feature = "heic")]
-use heifer_hevc_dec::{
-    nal::{NalUnit, split_annex_b},
-    params::ParameterSets,
-};
+use heifer_hevc_dec::{nal::split_annex_b, params::ParameterSets};
 use heifer_isobmff::boxes::{ColorInfo, FileType, Property};
 use heifer_isobmff::hevc_nal_units;
 #[cfg(feature = "heic")]
@@ -22,7 +19,10 @@ use hevc::{
     decode_units_view_into,
 };
 #[cfg(feature = "heic")]
-use hevc::{decode_units_with_sets_view_into, parse_base_parameter_sets};
+use hevc::{
+    decode_units_with_sets_view_into, parse_base_parameter_sets,
+    parse_base_parameter_sets_with_cancel,
+};
 #[cfg(not(feature = "heic"))]
 pub(crate) use hevc::{sps_from_config, sps_pixels, vui_colour};
 use std::collections::{HashMap, HashSet};
@@ -499,12 +499,40 @@ pub(crate) struct HevcMeta {
     pub(crate) vui_colour: Option<(u16, u16)>,
 }
 
-/// Cached `hvcC` metadata and (for up to [`MAX_CACHED_HVCC_SETS`] shared entries during decode)
-/// parsed `ParameterSets` for one `ipco` property.
+/// Maximum number of compact [`HevcMeta`] entries retained in [`HevcConfigCache`] when a file has
+/// more than [`MAX_CACHED_HVCC_SETS`] distinct `hvcC` boxes (~160 KiB max).
+#[cfg(feature = "heic")]
+const MAX_CACHED_HVCC_META: usize = 4096;
+
+/// Cached `hvcC` metadata and (for up to [`MAX_CACHED_HVCC_SETS`] highest-impact shared entries
+/// during decode) parsed `ParameterSets` for one `ipco` property.
 #[cfg(feature = "heic")]
 pub(crate) struct CachedHevcConfig {
     pub(crate) meta: HevcMeta,
     pub(crate) sets: Option<Box<ParameterSets>>,
+}
+
+#[cfg(feature = "heic")]
+enum CachedEntry {
+    Parsed(CachedHevcConfig),
+    Failed(hevc::Error),
+}
+
+#[cfg(feature = "heic")]
+struct CacheSlot {
+    allow_sets: bool,
+    entry: std::sync::OnceLock<CachedEntry>,
+}
+
+#[cfg(feature = "heic")]
+enum CacheLookup<'a> {
+    Uncached,
+    Hit(
+        usize,
+        &'a heifer_isobmff::boxes::HevcConfig,
+        &'a CachedHevcConfig,
+    ),
+    Failed(hevc::Error),
 }
 
 #[cfg(feature = "heic")]
@@ -528,14 +556,20 @@ impl HevcMeta {
     }
 }
 
+#[cfg(feature = "heic")]
+fn hvcc_payload_bytes(config: &heifer_isobmff::boxes::HevcConfig) -> u64 {
+    config
+        .nal_units
+        .iter()
+        .fold(0u64, |acc, nal| acc.saturating_add(nal.len() as u64))
+}
+
 /// Lazily caches parsed `hvcC` parameter sets / SPS metadata per shared `ipco` property index and
 /// resolved alpha auxiliary item IDs across a derived-image graph, bounded in memory and safe to
 /// share across worker threads.
 pub(crate) struct HevcConfigCache {
     #[cfg(feature = "heic")]
-    slots: HashMap<usize, std::sync::OnceLock<Option<CachedHevcConfig>>>,
-    #[cfg(feature = "heic")]
-    sets_stored: std::sync::atomic::AtomicUsize,
+    slots: HashMap<usize, CacheSlot>,
     #[cfg(feature = "heic")]
     meta_only: bool,
     alpha_cache: std::sync::Mutex<HashMap<ItemId, Option<ItemId>>>,
@@ -560,27 +594,88 @@ impl HevcConfigCache {
                 .count();
             let mut slots = HashMap::new();
             if total_hvcc > 0 {
-                let cache_all = total_hvcc <= MAX_CACHED_HVCC_SETS;
-                if cache_all {
+                if total_hvcc <= MAX_CACHED_HVCC_SETS {
                     for (idx, prop) in file.properties.iter().enumerate() {
                         if matches!(prop, Property::HevcConfig(_)) {
-                            slots.insert(idx, std::sync::OnceLock::new());
+                            slots.insert(
+                                idx,
+                                CacheSlot {
+                                    allow_sets: !meta_only,
+                                    entry: std::sync::OnceLock::new(),
+                                },
+                            );
                         }
                     }
                 } else {
-                    // For files with many distinct `hvcC` boxes, only cache entries referenced
-                    // more than once (either shared across items or via repeated `dimg` entries)
-                    // so unshared `hvcC` properties allocate zero cache memory.
-                    let mut dimg_uses: HashMap<ItemId, u32> = HashMap::new();
+                    // For files with many distinct `hvcC` boxes, propagate item multiplicity
+                    // through nested `dimg`, `auxl` and `pred` edges without allocating map
+                    // entries for standalone items (so 32,400 unshared `hvcC`s take zero cache
+                    // memory). Prioritize full `ParameterSets` slots by `uses * hvcc_bytes` so
+                    // small shared `hvcC`s cannot crowd out a large one.
+                    let mut item_uses: HashMap<ItemId, u64> = HashMap::new();
                     for r in file.references.iter().filter(|r| r.ref_type.0 == *b"dimg") {
                         for &to in &r.to {
-                            let entry = dimg_uses.entry(to).or_insert(0);
-                            *entry = entry.saturating_add(1);
+                            let e = item_uses.entry(to).or_insert(0);
+                            *e = e.saturating_add(1);
                         }
                     }
-                    let mut counts: HashMap<usize, u32> = HashMap::new();
+                    let propagate_dimg = |uses: &mut HashMap<ItemId, u64>| {
+                        for _ in 0..MAX_DEPTH {
+                            let mut changed = false;
+                            for r in file.references.iter().filter(|r| r.ref_type.0 == *b"dimg") {
+                                let parent = uses.get(&r.from).copied().unwrap_or(0);
+                                if parent <= 1 {
+                                    continue;
+                                }
+                                let mut per_child: HashMap<ItemId, u64> = HashMap::new();
+                                for &to in &r.to {
+                                    let e = per_child.entry(to).or_insert(0);
+                                    *e = e.saturating_add(1);
+                                }
+                                for (to, mult) in per_child {
+                                    let needed = parent.saturating_mul(mult);
+                                    let entry = uses.entry(to).or_insert(0);
+                                    if needed > *entry {
+                                        *entry = needed;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                    };
+                    propagate_dimg(&mut item_uses);
+                    for r in file.references.iter().filter(|r| r.ref_type.0 == *b"auxl") {
+                        let mut total = 0u64;
+                        for &to in &r.to {
+                            total = total.saturating_add(item_uses.get(&to).copied().unwrap_or(1));
+                        }
+                        if total >= 2 {
+                            let entry = item_uses.entry(r.from).or_insert(0);
+                            if total > *entry {
+                                *entry = total;
+                            }
+                        }
+                    }
+                    for r in file.references.iter().filter(|r| r.ref_type.0 == *b"pred") {
+                        let parent = item_uses.get(&r.from).copied().unwrap_or(1);
+                        if parent >= 2 {
+                            for &to in &r.to {
+                                let entry = item_uses.entry(to).or_insert(0);
+                                if parent > *entry {
+                                    *entry = parent;
+                                }
+                            }
+                        }
+                    }
+                    // Propagate once more in case an alpha auxiliary plane is itself a grid.
+                    propagate_dimg(&mut item_uses);
+
+                    let mut counts: HashMap<usize, u64> = HashMap::new();
                     for item in &file.items {
-                        let uses = dimg_uses.get(&item.id).copied().unwrap_or(1).max(1);
+                        let uses = item_uses.get(&item.id).copied().unwrap_or(1).max(1);
                         for assoc in &item.properties {
                             if let Some(idx) = usize::from(assoc.index).checked_sub(1)
                                 && matches!(file.properties.get(idx), Some(Property::HevcConfig(_)))
@@ -590,16 +685,33 @@ impl HevcConfigCache {
                             }
                         }
                     }
-                    for (idx, count) in counts {
-                        if count >= 2 {
-                            slots.insert(idx, std::sync::OnceLock::new());
-                        }
+                    let mut ranked: Vec<(u64, usize)> = counts
+                        .into_iter()
+                        .filter(|&(_, count)| count >= 2)
+                        .map(|(idx, count)| {
+                            let bytes = match file.properties.get(idx) {
+                                Some(Property::HevcConfig(cfg)) => hvcc_payload_bytes(cfg).max(1),
+                                _ => 1,
+                            };
+                            (count.saturating_mul(bytes), idx)
+                        })
+                        .collect();
+                    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for (rank, (_, idx)) in
+                        ranked.into_iter().take(MAX_CACHED_HVCC_META).enumerate()
+                    {
+                        slots.insert(
+                            idx,
+                            CacheSlot {
+                                allow_sets: !meta_only && rank < MAX_CACHED_HVCC_SETS,
+                                entry: std::sync::OnceLock::new(),
+                            },
+                        );
                     }
                 }
             }
             Self {
                 slots,
-                sets_stored: std::sync::atomic::AtomicUsize::new(0),
                 meta_only,
                 alpha_cache: std::sync::Mutex::new(HashMap::new()),
             }
@@ -638,45 +750,63 @@ impl HevcConfigCache {
         Ok(found)
     }
 
+    /// Bytes of `hvcC` payload for `id` that are NOT cached for the current operation (and would
+    /// therefore be re-parsed on every visit of `id` in a derived graph).
+    #[cfg(feature = "heic")]
+    fn uncached_hvcc_bytes(&self, file: &HeifFile<'_>, id: ItemId) -> Result<u64, Error> {
+        let Some((idx, config)) = hevc_config_indexed(file, id)? else {
+            return Ok(0);
+        };
+        let cached = match self.slots.get(&idx) {
+            Some(_) if self.meta_only => true,
+            Some(slot) => slot.allow_sets,
+            None => false,
+        };
+        Ok(if cached {
+            0
+        } else {
+            hvcc_payload_bytes(config)
+        })
+    }
+
     #[cfg(feature = "heic")]
     fn get_with_config<'a>(
         &'a self,
         file: &'a HeifFile<'_>,
         id: ItemId,
-    ) -> Result<Option<(&'a heifer_isobmff::boxes::HevcConfig, &'a CachedHevcConfig)>, Error> {
+        control: Option<&DecodeControl>,
+    ) -> Result<CacheLookup<'a>, Error> {
         let Some((idx, config)) = hevc_config_indexed(file, id)? else {
-            return Ok(None);
+            return Ok(CacheLookup::Uncached);
         };
         let Some(slot) = self.slots.get(&idx) else {
-            return Ok(None);
+            return Ok(CacheLookup::Uncached);
         };
-        let cached = slot.get_or_init(|| {
-            let sets = parse_base_parameter_sets(&config.nal_units).ok()?;
-            let meta = HevcMeta::from_sets(&sets);
-            let mut keep_sets = false;
-            if !self.meta_only {
-                let mut current = self.sets_stored.load(std::sync::atomic::Ordering::Relaxed);
-                while current < MAX_CACHED_HVCC_SETS {
-                    match self.sets_stored.compare_exchange_weak(
-                        current,
-                        current + 1,
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    ) {
-                        Ok(_) => {
-                            keep_sets = true;
-                            break;
-                        }
-                        Err(actual) => current = actual,
-                    }
+        if let Some(entry) = slot.entry.get() {
+            return Ok(match entry {
+                CachedEntry::Parsed(c) => CacheLookup::Hit(idx, config, c),
+                CachedEntry::Failed(e) => CacheLookup::Failed(*e),
+            });
+        }
+        let cancel_flag = control.map(DecodeControl::cancel_flag);
+        let entry =
+            match parse_base_parameter_sets_with_cancel(&config.nal_units, cancel_flag.as_ref()) {
+                Ok(sets) => {
+                    let meta = HevcMeta::from_sets(&sets);
+                    CachedEntry::Parsed(CachedHevcConfig {
+                        meta,
+                        sets: slot.allow_sets.then(|| Box::new(sets)),
+                    })
                 }
-            }
-            Some(CachedHevcConfig {
-                meta,
-                sets: keep_sets.then(|| Box::new(sets)),
-            })
-        });
-        Ok(cached.as_ref().map(|c| (config, c)))
+                Err(hevc::Error::Cancelled) => return Err(Error::Cancelled),
+                Err(err) => CachedEntry::Failed(err),
+            };
+        let _ = slot.entry.set(entry);
+        let entry = slot.entry.get().expect("slot initialized");
+        Ok(match entry {
+            CachedEntry::Parsed(c) => CacheLookup::Hit(idx, config, c),
+            CachedEntry::Failed(e) => CacheLookup::Failed(*e),
+        })
     }
 }
 
@@ -737,18 +867,14 @@ pub(crate) fn sps_pixels(nal_units: &[Vec<u8>]) -> Option<u64> {
 
 #[cfg(feature = "heic")]
 fn parameter_sets(nal_units: &[Vec<u8>]) -> Result<ParameterSets, Error> {
-    let mut sets = ParameterSets::default();
-    for nal in nal_units {
-        sets.add(&NalUnit::parse(nal)?)?;
-    }
-    Ok(sets)
+    Ok(parse_base_parameter_sets(nal_units)?)
 }
 
 /// Pixels that decoding a coded item may take, at most `max_pixels`. Its parameter sets say how
 /// large it is, not `ispe`, which may lie. The decoders refuse larger pictures.
 #[cfg(feature = "avif")]
 pub(crate) fn coded_pixels(file: &HeifFile<'_>, id: ItemId, max_pixels: u64) -> Result<u64, Error> {
-    coded_pixels_cached(file, id, max_pixels, None)
+    coded_pixels_cached(file, id, max_pixels, None, None)
 }
 
 fn coded_pixels_cached(
@@ -756,21 +882,26 @@ fn coded_pixels_cached(
     id: ItemId,
     max_pixels: u64,
     cache: Option<&HevcConfigCache>,
+    control: Option<&DecodeControl>,
 ) -> Result<u64, Error> {
     let coded = match &file.item(id)?.item_type.0 {
         b"hvc1" => {
             #[cfg(feature = "heic")]
-            if let Some(cache) = cache
-                && let Some((_, cached)) = cache.get_with_config(file, id)?
-            {
-                cached.meta.sps_pixels
+            if let Some(cache) = cache {
+                match cache.get_with_config(file, id, control)? {
+                    CacheLookup::Hit(_, _, cached) => cached.meta.sps_pixels,
+                    CacheLookup::Failed(_) => None,
+                    CacheLookup::Uncached => file
+                        .hevc_config(id)?
+                        .and_then(|config| sps_pixels(&config.nal_units)),
+                }
             } else {
                 file.hevc_config(id)?
                     .and_then(|config| sps_pixels(&config.nal_units))
             }
             #[cfg(not(feature = "heic"))]
             {
-                let _ = cache;
+                let _ = (cache, control);
                 file.hevc_config(id)?
                     .and_then(|config| sps_pixels(&config.nal_units))
             }
@@ -843,12 +974,19 @@ fn coded_item_depth_cached(
     let (bit_depth, matrix) = match &file.item(id)?.item_type.0 {
         b"hvc1" => {
             #[cfg(feature = "heic")]
-            if let Some(cache) = cache
-                && let Some((config, cached)) = cache.get_with_config(file, id)?
-            {
-                match cached.meta.sps_info {
-                    Some((_, _, bit_depth, m)) => (bit_depth, Some(m)),
-                    None => (config.bit_depth_luma.max(config.bit_depth_chroma), Some(2)),
+            if let Some(cache) = cache {
+                match cache.get_with_config(file, id, None)? {
+                    CacheLookup::Hit(_, config, cached) => match cached.meta.sps_info {
+                        Some((_, _, bit_depth, m)) => (bit_depth, Some(m)),
+                        None => (config.bit_depth_luma.max(config.bit_depth_chroma), Some(2)),
+                    },
+                    CacheLookup::Failed(err) => return Err(err.into()),
+                    CacheLookup::Uncached => match file.hevc_config(id)? {
+                        Some(config) => {
+                            hevc_coding(config).map(|(bit_depth, m)| (bit_depth, Some(m)))?
+                        }
+                        None => return Ok(None),
+                    },
                 }
             } else {
                 match file.hevc_config(id)? {
@@ -1058,8 +1196,17 @@ fn derived_cost(
         _ => {
             bytes = file.stored_size(id)?;
             // Predicted images decode the items they refer to first.
-            let pictures = 1 + file.referenced_items(id, b"pred").len() as u64;
-            let pixels = coded_pixels_cached(file, id, max_pixels, Some(cache))?;
+            let pred_refs = file.referenced_items(id, b"pred");
+            let pictures = 1 + pred_refs.len() as u64;
+            // Count any uncached `hvcC` payload bytes that would be re-parsed on every visit.
+            #[cfg(feature = "heic")]
+            if file.item(id)?.item_type.0 == *b"hvc1" {
+                bytes = bytes.saturating_add(cache.uncached_hvcc_bytes(file, id)?);
+                for &pred in pred_refs {
+                    bytes = bytes.saturating_add(cache.uncached_hvcc_bytes(file, pred)?);
+                }
+            }
+            let pixels = coded_pixels_cached(file, id, max_pixels, Some(cache), control)?;
             (pixels.saturating_mul(pictures), false)
         }
     };
@@ -1164,10 +1311,17 @@ fn hvc1_info_cached(
 ) -> Result<(u32, u32, u8, bool), Error> {
     let (config, sps) = {
         #[cfg(feature = "heic")]
-        if let Some(cache) = cache
-            && let Some((config, cached)) = cache.get_with_config(file, id)?
-        {
-            (config, cached.meta.sps_info)
+        if let Some(cache) = cache {
+            match cache.get_with_config(file, id, None)? {
+                CacheLookup::Hit(_, config, cached) => (config, cached.meta.sps_info),
+                CacheLookup::Failed(err) => return Err(err.into()),
+                CacheLookup::Uncached => {
+                    let config = file
+                        .hevc_config(id)?
+                        .ok_or(heifer_isobmff::Error::MissingBox(FourCC(*b"hvcC")))?;
+                    (config, sps_from_config(config)?)
+                }
+            }
         } else {
             let config = file
                 .hevc_config(id)?
@@ -2185,25 +2339,30 @@ fn vui_colour_cached(
     if item_type != FourCC(*b"hvc1") && item_type != FourCC(*b"hev1") {
         return Ok(None);
     }
-    if let Some(cache) = cache
-        && let Some((_, cached)) = cache.get_with_config(file, id)?
-    {
-        if let Some(colour) = cached.meta.vui_colour {
-            return Ok(Some(colour));
-        }
-        if item_type == FourCC(*b"hvc1") {
-            return Ok(None);
+    let cached_hit = if let Some(cache) = cache {
+        match cache.get_with_config(file, id, None)? {
+            CacheLookup::Hit(_, _, cached) => {
+                if let Some(colour) = cached.meta.vui_colour {
+                    return Ok(Some(colour));
+                }
+                if item_type == FourCC(*b"hvc1") {
+                    return Ok(None);
+                }
+                true
+            }
+            CacheLookup::Failed(err) => return Err(err.into()),
+            CacheLookup::Uncached => false,
         }
     } else {
+        false
+    };
+    if !cached_hit {
         let Some(config) = file.hevc_config(id)? else {
             return Ok(None);
         };
         // Parameter sets are normally in `hvcC`; `hev1` streams may also carry them in-band, in
         // which case the reconstructed Annex B stream is the only place to find the SPS.
-        let mut sets = ParameterSets::default();
-        for nal in &config.nal_units {
-            sets.add(&NalUnit::parse(nal)?)?;
-        }
+        let sets = parse_base_parameter_sets(&config.nal_units)?;
         if let Some(colour) = sps_colour(&sets) {
             return Ok(Some(colour));
         }
@@ -2212,9 +2371,7 @@ fn vui_colour_cached(
         }
     }
     let mut sets = ParameterSets::default();
-    for nal in split_annex_b(&file.hevc_bitstream(id)?) {
-        sets.add(&NalUnit::parse(nal)?)?;
-    }
+    sets.add_raw_units(split_annex_b(&file.hevc_bitstream(id)?), true, None)?;
     Ok(sps_colour(&sets))
 }
 
@@ -2974,6 +3131,7 @@ fn decode_hvc1<S: Sample>(
                 id,
                 max_pixels,
                 within.hevc_cache,
+                control,
             )?)
             .with_max_threads(options.threads()))
     };
@@ -2990,9 +3148,17 @@ fn decode_hvc1<S: Sample>(
                 hevc_options(id)?,
                 &mut workspace,
                 within.hevc_cache,
+                control,
             )?,
             refs => {
-                predicted = decode_predicted(file, refs, id, hevc_options(id)?, control)?;
+                predicted = decode_predicted(
+                    file,
+                    refs,
+                    id,
+                    hevc_options(id)?,
+                    control,
+                    within.hevc_cache,
+                )?;
                 let crop = CropWindow::full(predicted.widths, predicted.heights);
                 DecodedFrameView::U16(&predicted, crop)
             }
@@ -3042,6 +3208,7 @@ fn decode_hvc1<S: Sample>(
             hevc_options(alpha)?,
             &mut workspace,
             within.hevc_cache,
+            control,
         );
         if let Some(view) = Damage::alpha(control, view)? {
             // The alpha plane is the luma of the auxiliary image, with its own range.
@@ -3138,15 +3305,42 @@ fn decode_predicted(
     id: ItemId,
     options: DecodeOptions,
     control: Option<&DecodeControl>,
+    cache: Option<&HevcConfigCache>,
 ) -> Result<Frame, Error> {
     let mut decoder = SequenceDecoder::new(options);
     if let Some(control) = control {
         decoder.set_cancel(control.cancel_flag());
     }
+    #[cfg(feature = "heic")]
+    let mut last_hvcc_idx: Option<usize> = None;
+    let mut decode_one = |item: ItemId| -> Result<Frame, Error> {
+        #[cfg(feature = "heic")]
+        if let Some(cache) = cache {
+            match cache.get_with_config(file, item, control)? {
+                CacheLookup::Hit(idx, config, cached) if cached.sets.is_some() => {
+                    if last_hvcc_idx != Some(idx) {
+                        decoder
+                            .set_parameter_sets(cached.sets.as_deref().expect("checked").clone());
+                        last_hvcc_idx = Some(idx);
+                    }
+                    let data = file.item_data(item)?;
+                    let units = hevc_sample_nal_units(config.nal_length_size, &data)?;
+                    return Ok(decoder.decode_units(units)?);
+                }
+                CacheLookup::Failed(err) => return Err(err.into()),
+                _ => {
+                    last_hvcc_idx = None;
+                }
+            }
+        }
+        #[cfg(not(feature = "heic"))]
+        let _ = cache;
+        Ok(decoder.decode(&file.hevc_bitstream(item)?)?)
+    };
     for &item in refs {
-        decoder.decode(&file.hevc_bitstream(item)?)?;
+        decode_one(item)?;
     }
-    Ok(decoder.decode(&file.hevc_bitstream(id)?)?)
+    decode_one(id)
 }
 
 /// The parts of an image that do not decode, which [`DecodeControl::with_damaged_tiles`] accepts.
@@ -3227,18 +3421,23 @@ fn decode_hevc_item_cached<'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
     cache: Option<&HevcConfigCache>,
+    control: Option<&DecodeControl>,
 ) -> Result<DecodedFrameView<'w>, Error> {
     #[cfg(feature = "heic")]
-    if let Some(cache) = cache
-        && let Some((config, cached)) = cache.get_with_config(file, id)?
-        && let Some(sets) = cached.sets.as_deref()
-    {
-        let data = file.item_data(id)?;
-        let units = hevc_sample_nal_units(config.nal_length_size, &data)?;
-        return Ok(decode_units_with_sets_view_into(sets, units, options, workspace)?.0);
+    if let Some(cache) = cache {
+        match cache.get_with_config(file, id, control)? {
+            CacheLookup::Hit(_, config, cached) if cached.sets.is_some() => {
+                let sets = cached.sets.as_deref().expect("checked");
+                let data = file.item_data(id)?;
+                let units = hevc_sample_nal_units(config.nal_length_size, &data)?;
+                return Ok(decode_units_with_sets_view_into(sets, units, options, workspace)?.0);
+            }
+            CacheLookup::Failed(err) => return Err(err.into()),
+            _ => {}
+        }
     }
     #[cfg(not(feature = "heic"))]
-    let _ = cache;
+    let _ = (cache, control);
     decode_hevc_item(file, id, options, workspace)
 }
 
@@ -3652,9 +3851,10 @@ pub(crate) fn decode_plain_tile<'w>(
     mut hevc_options: DecodeOptions,
     ws: &'w mut TileDecodeWorkspace,
     cache: &HevcConfigCache,
+    control: Option<&DecodeControl>,
 ) -> Result<(DecodedFrameView<'w>, ColorParams, Option<u16>), Error> {
     hevc_options.max_pixels =
-        coded_pixels_cached(file, tile_id, hevc_options.max_pixels, Some(cache))?;
+        coded_pixels_cached(file, tile_id, hevc_options.max_pixels, Some(cache), control)?;
     #[cfg(feature = "avif")]
     let view = if file.item(tile_id)?.item_type.0 == *b"av01" {
         // Grid tiles are decoded in parallel already.
@@ -3669,10 +3869,24 @@ pub(crate) fn decode_plain_tile<'w>(
         )?);
         frame.as_view()
     } else {
-        decode_hevc_item_cached(file, tile_id, hevc_options, &mut ws.hevc, Some(cache))?
+        decode_hevc_item_cached(
+            file,
+            tile_id,
+            hevc_options,
+            &mut ws.hevc,
+            Some(cache),
+            control,
+        )?
     };
     #[cfg(not(feature = "avif"))]
-    let view = decode_hevc_item_cached(file, tile_id, hevc_options, &mut ws.hevc, Some(cache))?;
+    let view = decode_hevc_item_cached(
+        file,
+        tile_id,
+        hevc_options,
+        &mut ws.hevc,
+        Some(cache),
+        control,
+    )?;
     let (params, transfer) = color_params_view(file, tile_id, &view, colour, Some(cache))?;
     if file
         .image_size(tile_id)?
@@ -3930,6 +4144,7 @@ fn decode_grid_controlled<S: Sample>(
                         hevc_options,
                         &mut ws.decode,
                         cache,
+                        control,
                     )?;
                     let mut out = segments[job.slot].lock().unwrap_or_else(|e| e.into_inner());
                     if xform.is_identity()
@@ -4047,6 +4262,7 @@ fn decode_grid_controlled<S: Sample>(
                 hevc_options,
                 &mut ws.decode,
                 cache,
+                control,
             )?;
             frame_view_to_rgba_strided_with_scratch(
                 &view,
@@ -4112,6 +4328,7 @@ fn decode_grid_controlled<S: Sample>(
                 hevc_options,
                 &mut ws.decode,
                 cache,
+                control,
             )?;
             let mut out = segments[i].lock().unwrap_or_else(|e| e.into_inner());
             frame_view_to_rgba_into_with_scratch(

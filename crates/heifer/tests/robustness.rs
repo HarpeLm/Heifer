@@ -1249,3 +1249,281 @@ fn adversarial_hvcc_vui_alpha_iovl_nested_and_pq_cancel() {
         ));
     }
 }
+
+/// Regression for the 6 adversarial edge cases from the pre-1.11.0 re-review:
+/// 1. `badsps`: 4,096-tile grid sharing a bloated `hvcC` whose last SPS is invalid.
+/// 2. `slots`: 64 small shared `hvcC` boxes followed by one large `hvcC` used by 3,968 tiles.
+/// 3. `nested1`: 65 unused `hvcC` boxes + 1×1 inner grid repeated 4,096×.
+/// 4. `alpha1`: 65 unused `hvcC` boxes + tile repeated 4,096× with bloated `hvcC` on its alpha.
+/// 5. `pred`: predicted tile (`pred`) repeated 4,096× with bloated `hvcC`.
+/// 6. `lists`: single 16×16 image with 63 explicit-scaling-list PPSs followed by 2,000 SPS copies.
+#[test]
+fn adversarial_badsps_slots_nested_alpha_pred_and_scaling_lists() {
+    use heifer::{Error, Options};
+    use std::time::Instant;
+
+    let pic = grey(16, 16);
+    let rep_nals = |times: usize| {
+        let mut nals = Vec::with_capacity(pic.parameter_sets.len() * times);
+        for _ in 0..times {
+            nals.extend(pic.parameter_sets.iter().cloned());
+        }
+        nals
+    };
+    let big_nals = rep_nals(400);
+    let cfg_with = |nals: Vec<Vec<u8>>| {
+        HevcConfig::new(pic.profile_idc, pic.level_idc, pic.chroma_format, 8, nals)
+    };
+    let small_nals = |i: usize| {
+        let mut n = pic.parameter_sets.clone();
+        n.push(vec![
+            0x4e,
+            1,
+            ((i >> 8) as u8) | 1,
+            (i & 255) as u8,
+            (i % 251) as u8 + 1,
+        ]);
+        n
+    };
+    let opts = Options::new().with_max_threads(2);
+
+    // 1. `badsps`: shared bloated `hvcC` whose last SPS is truncated/invalid.
+    {
+        let mut nals = big_nals.clone();
+        nals.push(vec![0x42, 1, 1]);
+        let cfg = cfg_with(nals);
+        let mut w = HeifWriter::new();
+        let mut tiles = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let mut s = ImageSpec::new(16, 16, cfg.clone(), &pic.slices);
+            s.hidden = true;
+            tiles.push(w.add_image(&s));
+        }
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        assert!(heifer::read_info(&bytes).is_err());
+        assert!(
+            t.elapsed().as_secs() < 2,
+            "badsps read_info took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 2. `slots`: 64 small shared `hvcC` boxes before a large one used by 3,968 tiles.
+    {
+        let mut w = HeifWriter::new();
+        let mut tiles = Vec::with_capacity(4096);
+        for i in 0..64 {
+            let cfg = cfg_with(small_nals(i));
+            for _ in 0..2 {
+                let mut s = ImageSpec::new(16, 16, cfg.clone(), &pic.slices);
+                s.hidden = true;
+                tiles.push(w.add_image(&s));
+            }
+        }
+        let big_cfg = cfg_with(big_nals.clone());
+        while tiles.len() < 4096 {
+            let mut s = ImageSpec::new(16, 16, big_cfg.clone(), &pic.slices);
+            s.hidden = true;
+            tiles.push(w.add_image(&s));
+        }
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "slots decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 3. `nested1`: 65 unused `hvcC` boxes + 1×1 inner grid repeated 4,096×.
+    {
+        let mut w = HeifWriter::new();
+        for i in 0..65 {
+            let mut s = ImageSpec::new(16, 16, cfg_with(small_nals(i)), &pic.slices);
+            s.hidden = true;
+            w.add_image(&s);
+        }
+        let mut s = ImageSpec::new(16, 16, cfg_with(big_nals.clone()), &pic.slices);
+        s.hidden = true;
+        let id = w.add_image(&s);
+        let inner = w.add_hidden_grid(1, 1, 16, 16, &[id], None);
+        let tiles = vec![inner; 4096];
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "nested1 decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 4. `alpha1`: 65 unused `hvcC` boxes + repeated tile whose alpha holds the bloated `hvcC`.
+    {
+        let mut w = HeifWriter::new();
+        for i in 0..65 {
+            let mut s = ImageSpec::new(16, 16, cfg_with(small_nals(i)), &pic.slices);
+            s.hidden = true;
+            w.add_image(&s);
+        }
+        let mut s = ImageSpec::new(16, 16, cfg_with(pic.parameter_sets.clone()), &pic.slices);
+        s.hidden = true;
+        let id = w.add_image(&s);
+        let mut a = ImageSpec::new(16, 16, cfg_with(big_nals.clone()), &pic.slices);
+        a.auxiliary_type = Some(ALPHA_URN);
+        a.hidden = true;
+        w.add_alpha(id, &a);
+        let tiles = vec![id; 4096];
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(img.has_alpha);
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "alpha1 decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 5. `pred`: predicted tile (`pred`) repeated 4,096× with bloated `hvcC`.
+    {
+        let big_cfg = cfg_with(big_nals);
+        let mut w = HeifWriter::new();
+        let mut bs = ImageSpec::new(16, 16, big_cfg.clone(), &pic.slices);
+        bs.hidden = true;
+        let base = w.add_image(&bs);
+        let mut is = ImageSpec::new(16, 16, big_cfg, &pic.slices);
+        is.hidden = true;
+        let id = w.add_image(&is);
+        w.add_reference(*b"pred", id, &[base]);
+        let tiles = vec![id; 4096];
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (1024, 1024));
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "pred decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 6. `lists`: single 16×16 image with 63 explicit-scaling-list PPSs then 2,000 SPS copies.
+    {
+        let is_type = |n: &Vec<u8>, t: u8| (n[0] >> 1) & 63 == t;
+        let sps = pic
+            .parameter_sets
+            .iter()
+            .find(|n| is_type(n, 33))
+            .unwrap()
+            .clone();
+        let pps = pic
+            .parameter_sets
+            .iter()
+            .find(|n| is_type(n, 34))
+            .unwrap()
+            .clone();
+        let mut v = vec![pic.parameter_sets[0].clone(), pps.clone()];
+        for id in 1u32..64 {
+            let c = id + 1;
+            let l = 32 - c.leading_zeros();
+            let mut b = vec![0u8; (l - 1) as usize];
+            b.extend((0..l).rev().map(|i| ((c >> i) & 1) as u8));
+            b.extend([
+                1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]);
+            for size in 0..4 {
+                for _ in 0..(if size == 3 { 2 } else { 6 }) {
+                    b.push(1);
+                    if size > 1 {
+                        b.push(1);
+                    }
+                    b.extend(vec![1u8; if size == 0 { 16 } else { 64 }]);
+                }
+            }
+            b.extend([0, 1, 0, 0, 1]);
+            while b.len() % 8 != 0 {
+                b.push(0);
+            }
+            let mut o = pps[..2].to_vec();
+            o.extend(
+                b.chunks(8)
+                    .map(|ch| ch.iter().fold(0u8, |a, &x| (a << 1) | x)),
+            );
+            v.push(o);
+        }
+        for _ in 0..2000 {
+            v.push(sps.clone());
+        }
+        let mut w = HeifWriter::new();
+        let id = w.add_image(&ImageSpec::new(16, 16, cfg_with(v), &pic.slices));
+        w.set_primary(id);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let info = heifer::read_info(&bytes).unwrap();
+        assert_eq!((info.width, info.height), (16, 16));
+        let img = heifer::decode_rgba8(&bytes, &opts).unwrap();
+        assert_eq!((img.width, img.height), (16, 16));
+        assert!(
+            t.elapsed().as_secs() < 2,
+            "lists read_info + decode took {:?}",
+            t.elapsed()
+        );
+    }
+
+    // 7. Budget check: 75 distinct large `hvcC` boxes (>64 cap) repeated across 4,096 tiles
+    // exceeds the uncached `hvcC` byte budget (~90 MB > 64 MB) and must fail fast.
+    {
+        let mut w = HeifWriter::new();
+        let mut tiles = Vec::with_capacity(4096);
+        let big75: Vec<_> = (0..75)
+            .map(|i| {
+                let mut n = rep_nals(2000);
+                n.push(vec![0x4e, 1, 1, i as u8, 1]);
+                let mut s = ImageSpec::new(16, 16, cfg_with(n), &pic.slices);
+                s.hidden = true;
+                w.add_image(&s)
+            })
+            .collect();
+        for i in 0..4096 {
+            tiles.push(big75[i % 75]);
+        }
+        let g = w.add_grid(64, 64, 1024, 1024, &tiles, None, None);
+        w.set_primary(g);
+        let bytes = w.finish();
+
+        let t = Instant::now();
+        let res = heifer::decode_rgba8(&bytes, &opts);
+        assert!(
+            matches!(res, Err(Error::Invalid(_))),
+            "expected Invalid, got {:?}",
+            res.as_ref().map(|img| (img.width, img.height))
+        );
+        assert!(
+            t.elapsed().as_secs() < 2,
+            "over-cap uncached hvcC rejection took {:?}",
+            t.elapsed()
+        );
+    }
+}

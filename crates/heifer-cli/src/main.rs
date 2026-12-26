@@ -1946,6 +1946,9 @@ fn file_json(input: &Path) -> Result<json::Value, String> {
             ("urn", Value::string(&aux.urn)),
         ];
         if aux.is_depth()
+            && file
+                .as_ref()
+                .is_none_or(|f| f.auxiliary_subtypes(aux.id).ok().flatten().is_some())
             && let Ok(Some(info)) = heifer::DepthInfo::read(&bytes, aux.id)
         {
             let mut depth = vec![(
@@ -2223,6 +2226,9 @@ fn info_lines(input: &Path) -> Result<Vec<String>, String> {
             aux.urn
         ));
         if aux.is_depth()
+            && file
+                .as_ref()
+                .is_none_or(|f| f.auxiliary_subtypes(aux.id).ok().flatten().is_some())
             && let Ok(Some(info)) = heifer::DepthInfo::read(&bytes, aux.id)
         {
             let mut parts = Vec::new();

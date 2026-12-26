@@ -164,11 +164,24 @@ pub(crate) fn decode_preview_from_file_controlled(
     }
 
     let decoded: Image<u8> = decode_item_controlled(file, id, 0, &options.decode, control)?;
-    finish_preview(file, id, shrink(decoded, options), options, control)
+    let shrunk = shrink_controlled(decoded, options, control)?;
+    finish_preview(file, id, shrunk, options, control)
 }
 
 /// Downscales an image to the size that `options` ask for.
+#[cfg(any(feature = "webp", feature = "tiff", feature = "png"))]
 pub(crate) fn shrink(image: Image<u8>, options: &PreviewOptions) -> Image<u8> {
+    shrink_controlled(image, options, None).expect("no control cannot cancel")
+}
+
+fn shrink_controlled(
+    image: Image<u8>,
+    options: &PreviewOptions,
+    control: Option<&DecodeControl>,
+) -> Result<Image<u8>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let (width, height) = fit_dimensions(
         image.width,
         image.height,
@@ -176,9 +189,9 @@ pub(crate) fn shrink(image: Image<u8>, options: &PreviewOptions) -> Image<u8> {
         options.max_height,
     );
     if (width, height) == (image.width, image.height) {
-        image
+        Ok(image)
     } else {
-        downscale_rgba8(&image, width, height)
+        downscale_rgba8_controlled(&image, width, height, control)
     }
 }
 
@@ -447,6 +460,7 @@ fn decode_grid_preview(
             hevc_options,
             &mut ws.decode,
             &cache,
+            control,
         )?;
         let (width, height) = (src_w as usize, src_h as usize);
         ws.tile_rgba.resize(width * 4 * height, 0);
@@ -623,7 +637,7 @@ fn decode_grid_preview(
                 let options = &options.decode;
                 let plane =
                     decode_item_in(file, alpha, depth + 1, options, control, InGrid::alpha())?;
-                Ok(downscale_rgba8(&plane, dst_w, dst_h))
+                downscale_rgba8_controlled(&plane, dst_w, dst_h, control)
             }
         });
         if let Some(plane) = Damage::alpha(control, plane)? {
@@ -682,25 +696,49 @@ fn accumulate_tile<S: AccumSum>(
 
 /// Area-averaging downscale of an 8-bit RGBA image to `dst_w × dst_h` (`dst_w <= src.width`,
 /// `dst_h <= src.height`).
+#[cfg(test)]
 pub(crate) fn downscale_rgba8(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Image<u8> {
+    downscale_rgba8_controlled(src, dst_w, dst_h, None).expect("no control cannot cancel")
+}
+
+fn downscale_rgba8_controlled(
+    src: &Image<u8>,
+    dst_w: u32,
+    dst_h: u32,
+    control: Option<&DecodeControl>,
+) -> Result<Image<u8>, Error> {
+    if let Some(c) = control {
+        c.check()?;
+    }
     let mut accum = Accums::new(src.width, src.height, dst_w, dst_h);
-    with_accums!(&mut accum, a => downscale_into(src, dst_w, dst_h, a));
-    Image::new(
+    with_accums!(&mut accum, a => downscale_into(src, dst_w, dst_h, a, control)?);
+    Ok(Image::new(
         dst_w,
         dst_h,
         8,
         src.has_alpha,
         with_accums!(accum, a => accum_to_rgba8(a)),
-    )
+    ))
 }
 
-fn downscale_into<S: AccumSum>(src: &Image<u8>, dst_w: u32, dst_h: u32, accum: &mut [Accum<S>]) {
+fn downscale_into<S: AccumSum>(
+    src: &Image<u8>,
+    dst_w: u32,
+    dst_h: u32,
+    accum: &mut [Accum<S>],
+    control: Option<&DecodeControl>,
+) -> Result<(), Error> {
     let src_w = src.width as usize;
     let dst_w_usize = dst_w as usize;
     let (sw64, sh64) = (u64::from(src.width), u64::from(src.height));
     let (dw64, dh64) = (u64::from(dst_w), u64::from(dst_h));
 
     for y in 0..src.height {
+        if y & 15 == 0
+            && let Some(c) = control
+        {
+            c.check()?;
+        }
         let oy = (u64::from(y) * dh64 / sh64) as usize;
         let src_row = y as usize * src_w;
         let dst_row = oy * dst_w_usize;
@@ -710,6 +748,7 @@ fn downscale_into<S: AccumSum>(src: &Image<u8>, dst_w: u32, dst_h: u32, accum: &
             accum[dst_row + ox].add(&src.data[s..s + 4]);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -719,7 +758,7 @@ mod tests {
     /// The accumulation before `Accum` was generic: `u64` sums for every output pixel.
     fn downscale_u64_reference(src: &Image<u8>, dst_w: u32, dst_h: u32) -> Vec<u8> {
         let mut accum = vec![Accum::<u64>::default(); dst_w as usize * dst_h as usize];
-        downscale_into(src, dst_w, dst_h, &mut accum);
+        downscale_into(src, dst_w, dst_h, &mut accum, None).unwrap();
         accum_to_rgba8(accum)
     }
 
@@ -816,7 +855,7 @@ mod tests {
                 Accums::U32(_)
             ));
             let mut narrow = vec![Accum::<u32>::default(); dst_w as usize * dst_h as usize];
-            downscale_into(&src, dst_w, dst_h, &mut narrow);
+            downscale_into(&src, dst_w, dst_h, &mut narrow, None).unwrap();
             let expected = downscale_u64_reference(&src, dst_w, dst_h);
             assert!(accum_to_rgba8(narrow) == expected, "{dst_w}x{dst_h}");
             let scaled = downscale_rgba8(&src, dst_w, dst_h);
