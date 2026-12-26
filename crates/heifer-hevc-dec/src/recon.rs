@@ -623,30 +623,21 @@ const DCT4: [[i32; 4]; 4] = dct_matrix();
 const DCT8: [[i32; 8]; 8] = dct_matrix();
 const DCT16: [[i32; 16]; 16] = dct_matrix();
 
-/// One 1-D inverse transform stage: `out[i] = sum_j m[j][i] * src[j]`, summing only the first
-/// `terms` entries of `src`.
-///
-/// Accumulating over `j` on the outside keeps the inner loop a fixed `N` multiply-accumulate
-/// over two contiguous slices, which the compiler vectorizes. A zero term inside that range is
-/// skipped; the skipped terms add nothing, so dropping them is exact.
-///
-/// Inputs are 16-bit and coefficients at most 90 in magnitude, so the sums fit in `i32`
-/// (`32 * 32768 * 90` is well inside it).
+/// Direct matrix-vector reference for a 1-D inverse transform (§8.6.4.2), used in unit tests
+/// to validate the factored butterfly and 4-column kernels.
 #[cfg(test)]
-#[inline]
-fn mul_1d<const N: usize>(m: &[[i32; N]; N], src: &[i32; N], terms: usize) -> [i32; N] {
-    let mut acc = [0i32; N];
-    for j in 0..terms.min(N) {
-        let c = src[j];
-        if c == 0 {
-            continue;
-        }
-        let row = &m[j];
-        for i in 0..N {
-            acc[i] += row[i] * c;
+fn reference_transform_1d<const N: usize>(
+    matrix: &[[i32; N]; N],
+    coeffs: &[i32; N],
+    limit: usize,
+) -> [i32; N] {
+    let mut out = [0i32; N];
+    for (k, &coeff) in coeffs.iter().enumerate().take(limit.min(N)) {
+        for (dst, &basis) in out.iter_mut().zip(&matrix[k]) {
+            *dst += basis * coeff;
         }
     }
-    acc
+    out
 }
 
 /// Odd half of the `N`-point DCT matrix: `odd[i][j] = DCT_N[2i + 1][j]` for `j < N / 2`,
@@ -759,8 +750,8 @@ fn idct32(src: &[i32; 32], terms: usize) -> [i32; 32] {
     butterfly(&ODD32, idct16(&e, t), src, terms)
 }
 
-/// One 1-D inverse DCT stage of size `N`, by partial butterfly: the same result as
-/// `mul_1d(&DCT_N, src, terms)` with about half the multiplications.
+/// One 1-D inverse DCT stage of size `N`, by partial butterfly (equivalent to the full §8.6.4.2
+/// matrix product with about half the multiplications).
 #[inline]
 fn idct_1d<const N: usize>(src: &[i32; N], terms: usize) -> [i32; N] {
     let mut out = [0i32; N];
@@ -3287,7 +3278,7 @@ mod tests {
                 for terms in 0..=N {
                     assert_eq!(
                         idct_1d::<N>(&src, terms),
-                        mul_1d::<N>(m, &src, terms),
+                        reference_transform_1d::<N>(m, &src, terms),
                         "N = {N}, terms = {terms}"
                     );
                 }
@@ -3311,7 +3302,10 @@ mod tests {
         for _ in 0..2000 {
             let src: [i32; 4] = core::array::from_fn(|_| i32::from(next() as i16));
             for terms in 0..=4 {
-                assert_eq!(idst4(&src, terms), mul_1d::<4>(&DST4, &src, terms));
+                assert_eq!(
+                    idst4(&src, terms),
+                    reference_transform_1d::<4>(&DST4, &src, terms)
+                );
             }
         }
         let d: Vec<i32> = (0..64).map(|_| i32::from(next() as i16)).collect();
@@ -3339,7 +3333,7 @@ mod tests {
                 for j in 0..rows {
                     col[j] = d[j * N + x];
                 }
-                let e = mul_1d::<N>(m, &col, rows);
+                let e = reference_transform_1d::<N>(m, &col, rows);
                 for y in 0..N {
                     g[y * N + x] = ((e[y] + 64) >> 7).clamp(-32768, 32767);
                 }
@@ -3347,7 +3341,7 @@ mod tests {
             let rnd = 1 << (bd_shift - 1);
             let mut out = vec![0i32; N * N];
             for (grow, o) in g.chunks_exact(N).zip(out.chunks_exact_mut(N)) {
-                let r = mul_1d::<N>(m, grow.try_into().unwrap(), cols);
+                let r = reference_transform_1d::<N>(m, grow.try_into().unwrap(), cols);
                 for (dst, &val) in o.iter_mut().zip(&r) {
                     *dst = (val + rnd) >> bd_shift;
                 }

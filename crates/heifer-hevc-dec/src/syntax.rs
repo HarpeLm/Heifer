@@ -18,20 +18,8 @@ use crate::scan::{CtbLayout, ScanType, scan_index, scan_order, sub_raster};
 use crate::slice::{SliceHeader, SliceType};
 use crate::{Cancel, Error};
 
-/// `ctxIdxMap` for `sig_coeff_flag` in a 4×4 transform block (Table 9-39), by raster position.
-const SIG_MAP_4X4: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
-
-/// `sigCtx` before the size and colour offsets, by `prevCsbf` and raster position `(yP << 2) |
-/// xP` inside the sub-block (clause 9.3.4.2.5).
-const SIG_PATTERN: [[u8; 16]; 4] = [
-    [2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
-    [2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    [2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0],
-    [2; 16],
-];
-
-/// Every position shares one context under `transform_skip_context_enabled_flag`.
-const SIG_FLAT: [u8; 16] = [0; 16];
+/// Normative 4×4 `ctxIdxMap` lookup (H.265 Table 9-39) indexed by `(y << 2) | x`.
+const TABLE_9_39: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
 
 /// Raster position `(y << 2) | x` of each 4×4 scan position for Diagonal (0), Horizontal (1),
 /// and Vertical (2) scan orders (§6.5.3–§6.5.5).
@@ -60,114 +48,104 @@ const fn sub_raster_4(scan: usize) -> [u8; 16] {
     }
 }
 
-/// Precomputed `sig_coeff_flag` context offsets (before adding `add`), indexed by
-/// `[scan as usize][pattern_id][scan_pos]`, where `pattern_id` is:
-/// - `0..4`: `SIG_PATTERN[prev_csbf]`
-/// - `4`: `SIG_MAP_4X4`
-/// - `5`: `SIG_FLAT`
-const SIG_CTX_BY_SCAN: [[[u8; 16]; 6]; 3] = {
-    let tables = [
-        SIG_PATTERN[0],
-        SIG_PATTERN[1],
-        SIG_PATTERN[2],
-        SIG_PATTERN[3],
-        SIG_MAP_4X4,
-        SIG_FLAT,
-    ];
-    let mut out = [[[0u8; 16]; 6]; 3];
+/// 4×4 `sig_coeff_flag` context offsets (Table 9-39) reindexed directly by `[scan][scan_pos]`.
+const SIG_4X4_SCAN: [[u8; 16]; 3] = {
+    let mut out = [[0u8; 16]; 3];
     let mut s = 0;
     while s < 3 {
         let sr = sub_raster_4(s);
-        let mut p = 0;
-        while p < 6 {
-            let mut n = 0;
-            while n < 16 {
-                out[s][p][n] = tables[p][(sr[n] & 15) as usize];
-                n += 1;
-            }
-            p += 1;
+        let mut n = 0;
+        while n < 16 {
+            out[s][n] = TABLE_9_39[(sr[n] & 15) as usize];
+            n += 1;
         }
         s += 1;
     }
     out
 };
 
-/// Same as `SIG_CTX_BY_SCAN[scan][prev_csbf]` for `prev_csbf in 0..4`, packed 2 bits per
-/// scan position (`n` at bits `2*n..2*n+2`) so the general `log2_size >= 3` loop reads the
-/// context index from a register without touching memory.
-const SIG_PAT_PACKED: [[u32; 4]; 3] = {
-    let mut out = [[0u32; 4]; 3];
-    let mut s = 0;
-    while s < 3 {
-        let mut p = 0;
-        while p < 4 {
-            let mut bits = 0u32;
-            let mut n = 0;
-            while n < 16 {
-                bits |= (SIG_CTX_BY_SCAN[s][p][n] as u32 & 3) << (n * 2);
-                n += 1;
+/// Evaluates the local `sigCtx` class (`0..=2`) from H.265 §9.3.4.2.5 eq. (9-24)–(9-27) for all
+/// 16 scan positions of a 4×4 sub-block and packs 2 bits per scan position into a `u32` register.
+const fn pack_sig_classes(scan: usize, prev_csbf: u8) -> u32 {
+    let sr = sub_raster_4(scan);
+    let mut bits = 0u32;
+    let mut n = 0;
+    while n < 16 {
+        let r = sr[n];
+        let xp = r & 3;
+        let yp = r >> 2;
+        let class: u32 = match prev_csbf {
+            0 => {
+                if xp + yp == 0 {
+                    2
+                } else if xp + yp < 3 {
+                    1
+                } else {
+                    0
+                }
             }
-            out[s][p] = bits;
-            p += 1;
-        }
-        s += 1;
+            1 => {
+                if yp == 0 {
+                    2
+                } else if yp == 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            2 => {
+                if xp == 0 {
+                    2
+                } else if xp == 1 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => 2,
+        };
+        bits |= class << (n * 2);
+        n += 1;
     }
-    out
-};
-
-/// `sig_coeff_flag` context derivation of one sub-block (clause 9.3.4.2.5).
-///
-/// Everything fixed across the coefficients of the sub-block is settled once here, leaving one
-/// direct scan-position lookup per coefficient.
-struct SigCtx {
-    table: &'static [u8; 16],
-    add: usize,
-    /// Context of the DC coefficient, where it does not follow the table.
-    dc: Option<usize>,
+    bits
 }
 
-impl SigCtx {
-    #[inline]
-    fn new(
-        log2_size: u8,
-        luma: bool,
-        xs: usize,
-        ys: usize,
-        prev_csbf: u8,
-        scan: ScanType,
-        ts_ctx: bool,
-    ) -> Self {
-        let s = scan as usize;
-        let chroma = if luma { 0 } else { 27 };
-        if ts_ctx {
-            return Self {
-                table: &SIG_CTX_BY_SCAN[s][5],
-                add: if luma { 42 } else { 43 },
-                dc: None,
-            };
-        }
-        if log2_size == 2 {
-            return Self {
-                table: &SIG_CTX_BY_SCAN[s][4],
-                add: chroma,
-                dc: None,
-            };
-        }
-        let add = if luma {
-            let size = if log2_size == 3 {
-                if scan == ScanType::Diagonal { 9 } else { 15 }
-            } else {
-                21
-            };
-            usize::from(xs + ys > 0) * 3 + size
-        } else {
-            chroma + if log2_size == 3 { 9 } else { 12 }
+/// Precomputed 2-bit-per-position `sigCtx` class masks indexed by `[scan][prev_csbf]`.
+const SIG_CLASS_PACKED: [[u32; 4]; 3] = [
+    [
+        pack_sig_classes(0, 0),
+        pack_sig_classes(0, 1),
+        pack_sig_classes(0, 2),
+        pack_sig_classes(0, 3),
+    ],
+    [
+        pack_sig_classes(1, 0),
+        pack_sig_classes(1, 1),
+        pack_sig_classes(1, 2),
+        pack_sig_classes(1, 3),
+    ],
+    [
+        pack_sig_classes(2, 0),
+        pack_sig_classes(2, 1),
+        pack_sig_classes(2, 2),
+        pack_sig_classes(2, 3),
+    ],
+];
+
+/// Base `ctxInc` offset for `sig_coeff_flag` in sub-blocks of 8×8 or larger TBs (§9.3.4.2.5).
+#[inline]
+fn sig_subblock_base(log2_size: u8, luma: bool, xs: usize, ys: usize, scan: ScanType) -> usize {
+    if luma {
+        let band = match (log2_size, scan) {
+            (3, ScanType::Diagonal) => 9,
+            (3, _) => 15,
+            _ => 21,
         };
-        Self {
-            table: &SIG_CTX_BY_SCAN[s][usize::from(prev_csbf & 3)],
-            add,
-            dc: if xs + ys == 0 { Some(chroma) } else { None },
-        }
+        band + if xs != 0 || ys != 0 { 3 } else { 0 }
+    } else if log2_size == 3 {
+        36
+    } else {
+        39
     }
 }
 
@@ -2061,7 +2039,6 @@ impl Parser<'_, '_> {
             }
             if is_coded {
                 let prev_csbf = u8::from(right) | (u8::from(below) << 1);
-                let sig_ctx = SigCtx::new(log2_size, luma, xs, ys, prev_csbf, scan, ts_ctx);
                 let start = if i == last_sub_block {
                     last_scan_pos as i32 - 1
                 } else {
@@ -2071,10 +2048,9 @@ impl Parser<'_, '_> {
                     let models = &mut self.ctx.models;
                     let sig_models = &mut models[ctx::SIG_COEFF_FLAG..ctx::SIG_COEFF_FLAG + 44];
                     let end = start as usize;
-                    let table = sig_ctx.table;
-                    let add = sig_ctx.add;
+                    let chroma_base = if luma { 0 } else { 27 };
                     if ts_ctx {
-                        let idx = add.min(43);
+                        let idx = if luma { 42 } else { 43 };
                         let mut c = sig_models[idx];
                         let before = n_sig;
                         for n in (1..=end).rev() {
@@ -2087,110 +2063,12 @@ impl Parser<'_, '_> {
                             n_sig += 1;
                         }
                         sig_models[idx] = c;
-                    } else if log2_size >= 3 && prev_csbf == 3 {
-                        let idx = (add + 2).min(43);
-                        let mut e = ArithmeticDecoder::context_entry(sig_models[idx]);
+                    } else if log2_size == 2 {
+                        // 4×4 blocks use Table 9-39 offsets in `chroma_base..chroma_base + 9`.
+                        let map = &SIG_4X4_SCAN[scan as usize];
+                        let sub = &mut sig_models[chroma_base..chroma_base + 16];
                         let before = n_sig;
-                        for n in (1..=end).rev() {
-                            let bin = usize::from(engine.decode_entry(&mut e));
-                            sig[n_sig & 15] = n as u8;
-                            n_sig += bin;
-                        }
-                        let infer_dc = infer_sb_dc && n_sig == before;
-                        let dc_sig = if infer_dc {
-                            true
-                        } else if sig_ctx.dc.is_none() {
-                            engine.decode_entry(&mut e) == 1
-                        } else {
-                            false
-                        };
-                        sig_models[idx] = ArithmeticDecoder::entry_state_mps(e);
-                        if !infer_dc && let Some(dc_idx) = sig_ctx.dc {
-                            if engine.decode_packed(&mut sig_models[dc_idx.min(43)]) == 1 {
-                                sig[n_sig & 15] = 0;
-                                n_sig += 1;
-                            }
-                        } else if dc_sig {
-                            sig[n_sig & 15] = 0;
-                            n_sig += 1;
-                        }
-                    } else if log2_size >= 3 && prev_csbf == 0 && scan == ScanType::Diagonal {
-                        // Diagonal `prev_csbf == 0` is contiguous: 15..=6 -> c0, 5..=1 -> c1, 0 -> c2/dc.
-                        let before = n_sig;
-                        if end >= 6 {
-                            let mut e0 = ArithmeticDecoder::context_entry(sig_models[add]);
-                            for n in (6..=end).rev() {
-                                let bin = usize::from(engine.decode_entry(&mut e0));
-                                sig[n_sig & 15] = n as u8;
-                                n_sig += bin;
-                            }
-                            sig_models[add] = ArithmeticDecoder::entry_state_mps(e0);
-                        }
-                        if end >= 1 {
-                            let mut e1 = ArithmeticDecoder::context_entry(sig_models[add + 1]);
-                            for n in (1..=end.min(5)).rev() {
-                                let bin = usize::from(engine.decode_entry(&mut e1));
-                                sig[n_sig & 15] = n as u8;
-                                n_sig += bin;
-                            }
-                            sig_models[add + 1] = ArithmeticDecoder::entry_state_mps(e1);
-                        }
-                        let infer_dc = infer_sb_dc && n_sig == before;
-                        if infer_dc {
-                            sig[n_sig & 15] = 0;
-                            n_sig += 1;
-                        } else {
-                            let idx = sig_ctx.dc.unwrap_or(add + 2).min(43);
-                            if engine.decode_packed(&mut sig_models[idx]) == 1 {
-                                sig[n_sig & 15] = 0;
-                                n_sig += 1;
-                            }
-                        }
-                    } else if log2_size >= 3 {
-                        // `add` is at most 39 and pattern values are in 0..=2. Pack all three
-                        // contexts in one `u32` register to avoid stack load/store forwarding stalls.
-                        let pat = SIG_PAT_PACKED[scan as usize][usize::from(prev_csbf & 3)];
-                        let mut c_pack = u32::from(sig_models[add])
-                            | (u32::from(sig_models[add + 1]) << 8)
-                            | (u32::from(sig_models[add + 2]) << 16);
-                        let before = n_sig;
-                        for n in (1..=end).rev() {
-                            let sh = ((pat >> (n * 2)) & 3) << 3;
-                            let mut cm = (c_pack >> sh) as u8;
-                            let bin = usize::from(engine.decode_packed(&mut cm));
-                            c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
-                            sig[n_sig & 15] = n as u8;
-                            n_sig += bin;
-                        }
-                        let infer_dc = infer_sb_dc && n_sig == before;
-                        let dc_sig = if infer_dc {
-                            true
-                        } else if sig_ctx.dc.is_none() {
-                            let sh = (pat & 3) << 3;
-                            let mut cm = (c_pack >> sh) as u8;
-                            let b = engine.decode_packed(&mut cm) == 1;
-                            c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
-                            b
-                        } else {
-                            false
-                        };
-                        sig_models[add] = c_pack as u8;
-                        sig_models[add + 1] = (c_pack >> 8) as u8;
-                        sig_models[add + 2] = (c_pack >> 16) as u8;
-                        if !infer_dc && let Some(dc_idx) = sig_ctx.dc {
-                            if engine.decode_packed(&mut sig_models[dc_idx.min(43)]) == 1 {
-                                sig[n_sig & 15] = 0;
-                                n_sig += 1;
-                            }
-                        } else if dc_sig {
-                            sig[n_sig & 15] = 0;
-                            n_sig += 1;
-                        }
-                    } else {
-                        // 4×4 blocks use contexts `add..add + 9` (`add` is 0 or 27, so `add + 16 <= 43`).
-                        let sub = &mut sig_models[add..add + 16];
-                        let before = n_sig;
-                        for (idx_m1, &ci_raw) in table[1..=end].iter().enumerate().rev() {
+                        for (idx_m1, &ci_raw) in map[1..=end].iter().enumerate().rev() {
                             let bin = usize::from(
                                 engine.decode_packed(&mut sub[usize::from(ci_raw) & 15]),
                             );
@@ -2198,10 +2076,113 @@ impl Parser<'_, '_> {
                             n_sig += bin;
                         }
                         if (infer_sb_dc && n_sig == before)
-                            || engine.decode_packed(&mut sub[usize::from(table[0]) & 15]) == 1
+                            || engine.decode_packed(&mut sub[usize::from(map[0]) & 15]) == 1
                         {
                             sig[n_sig & 15] = 0;
                             n_sig += 1;
+                        }
+                    } else {
+                        let base = sig_subblock_base(log2_size, luma, xs, ys, scan);
+                        let dc_ctx = (xs == 0 && ys == 0).then_some(chroma_base);
+                        if prev_csbf == 3 {
+                            let idx = (base + 2).min(43);
+                            let mut e = ArithmeticDecoder::context_entry(sig_models[idx]);
+                            let before = n_sig;
+                            for n in (1..=end).rev() {
+                                let bin = usize::from(engine.decode_entry(&mut e));
+                                sig[n_sig & 15] = n as u8;
+                                n_sig += bin;
+                            }
+                            let infer_dc = infer_sb_dc && n_sig == before;
+                            let dc_sig = if infer_dc {
+                                true
+                            } else if dc_ctx.is_none() {
+                                engine.decode_entry(&mut e) == 1
+                            } else {
+                                false
+                            };
+                            sig_models[idx] = ArithmeticDecoder::entry_state_mps(e);
+                            if !infer_dc && let Some(dc_idx) = dc_ctx {
+                                if engine.decode_packed(&mut sig_models[dc_idx]) == 1 {
+                                    sig[n_sig & 15] = 0;
+                                    n_sig += 1;
+                                }
+                            } else if dc_sig {
+                                sig[n_sig & 15] = 0;
+                                n_sig += 1;
+                            }
+                        } else if prev_csbf == 0 && scan == ScanType::Diagonal {
+                            // Diagonal `prev_csbf == 0` is contiguous: 15..=6 -> c0, 5..=1 -> c1, 0 -> c2/dc.
+                            let before = n_sig;
+                            if end >= 6 {
+                                let mut e0 = ArithmeticDecoder::context_entry(sig_models[base]);
+                                for n in (6..=end).rev() {
+                                    let bin = usize::from(engine.decode_entry(&mut e0));
+                                    sig[n_sig & 15] = n as u8;
+                                    n_sig += bin;
+                                }
+                                sig_models[base] = ArithmeticDecoder::entry_state_mps(e0);
+                            }
+                            if end >= 1 {
+                                let mut e1 = ArithmeticDecoder::context_entry(sig_models[base + 1]);
+                                for n in (1..=end.min(5)).rev() {
+                                    let bin = usize::from(engine.decode_entry(&mut e1));
+                                    sig[n_sig & 15] = n as u8;
+                                    n_sig += bin;
+                                }
+                                sig_models[base + 1] = ArithmeticDecoder::entry_state_mps(e1);
+                            }
+                            let infer_dc = infer_sb_dc && n_sig == before;
+                            if infer_dc {
+                                sig[n_sig & 15] = 0;
+                                n_sig += 1;
+                            } else {
+                                let idx = dc_ctx.unwrap_or(base + 2).min(43);
+                                if engine.decode_packed(&mut sig_models[idx]) == 1 {
+                                    sig[n_sig & 15] = 0;
+                                    n_sig += 1;
+                                }
+                            }
+                        } else {
+                            // `base` is at most 39 and classes are in 0..=2. Pack all three
+                            // contexts in one `u32` register to avoid stack load/store stalls.
+                            let pat = SIG_CLASS_PACKED[scan as usize][usize::from(prev_csbf & 3)];
+                            let mut c_pack = u32::from(sig_models[base])
+                                | (u32::from(sig_models[base + 1]) << 8)
+                                | (u32::from(sig_models[base + 2]) << 16);
+                            let before = n_sig;
+                            for n in (1..=end).rev() {
+                                let sh = ((pat >> (n * 2)) & 3) << 3;
+                                let mut cm = (c_pack >> sh) as u8;
+                                let bin = usize::from(engine.decode_packed(&mut cm));
+                                c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
+                                sig[n_sig & 15] = n as u8;
+                                n_sig += bin;
+                            }
+                            let infer_dc = infer_sb_dc && n_sig == before;
+                            let dc_sig = if infer_dc {
+                                true
+                            } else if dc_ctx.is_none() {
+                                let sh = (pat & 3) << 3;
+                                let mut cm = (c_pack >> sh) as u8;
+                                let b = engine.decode_packed(&mut cm) == 1;
+                                c_pack = (c_pack & !(0xffu32 << sh)) | (u32::from(cm) << sh);
+                                b
+                            } else {
+                                false
+                            };
+                            sig_models[base] = c_pack as u8;
+                            sig_models[base + 1] = (c_pack >> 8) as u8;
+                            sig_models[base + 2] = (c_pack >> 16) as u8;
+                            if !infer_dc && let Some(dc_idx) = dc_ctx {
+                                if engine.decode_packed(&mut sig_models[dc_idx]) == 1 {
+                                    sig[n_sig & 15] = 0;
+                                    n_sig += 1;
+                                }
+                            } else if dc_sig {
+                                sig[n_sig & 15] = 0;
+                                n_sig += 1;
+                            }
                         }
                     }
                 }
@@ -2276,8 +2257,8 @@ impl Parser<'_, '_> {
             let first_sig_pos = usize::from(sig[(n_sig - 1) & 15]);
             let sign_hidden = sign_hiding_allowed && last_sig_pos - first_sig_pos > 3;
 
-            // The sign flags come as one run of bypass bins, `sig[0]`'s first, with the hidden
-            // one (the lowest position) absent from the end.
+            // Read all coded `coeff_sign_flag` bins (§7.3.8.11) in a single bypass run; with sign
+            // data hiding, the last entry in `sig` (lowest scan index) has its sign inferred from parity.
             let coded_signs = n_sig - usize::from(sign_hidden);
             let mut signs = engine.decode_bypass_run(coded_signs as u32) << (32 - coded_signs);
 
@@ -2464,7 +2445,7 @@ struct TreeCtx {
 
 #[cfg(test)]
 mod tests {
-    use super::{SIG_CTX_BY_SCAN, SIG_FLAT, SIG_MAP_4X4, SIG_PATTERN, chroma_qp_offset, next_mark};
+    use super::{SIG_4X4_SCAN, SIG_CLASS_PACKED, TABLE_9_39, chroma_qp_offset, next_mark};
     use crate::scan::{ScanType, sub_raster};
     use crate::testutil::CabacWriter;
 
@@ -2493,14 +2474,45 @@ mod tests {
         for scan in [ScanType::Diagonal, ScanType::Horizontal, ScanType::Vertical] {
             let sr = sub_raster(scan);
             let s = scan as usize;
-            for (p, pat) in SIG_PATTERN.iter().enumerate() {
-                for n in 0..16 {
-                    assert_eq!(SIG_CTX_BY_SCAN[s][p][n], pat[usize::from(sr[n])]);
+            for prev_csbf in 0..4u8 {
+                let packed = SIG_CLASS_PACKED[s][usize::from(prev_csbf)];
+                for (n, &r) in sr.iter().enumerate() {
+                    let (xp, yp) = (r & 3, r >> 2);
+                    let expected = match prev_csbf {
+                        0 => {
+                            if xp + yp == 0 {
+                                2
+                            } else if xp + yp < 3 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        1 => {
+                            if yp == 0 {
+                                2
+                            } else if yp == 1 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        2 => {
+                            if xp == 0 {
+                                2
+                            } else if xp == 1 {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 2,
+                    };
+                    assert_eq!((packed >> (n * 2)) & 3, expected);
                 }
             }
             for n in 0..16 {
-                assert_eq!(SIG_CTX_BY_SCAN[s][4][n], SIG_MAP_4X4[usize::from(sr[n])]);
-                assert_eq!(SIG_CTX_BY_SCAN[s][5][n], SIG_FLAT[usize::from(sr[n])]);
+                assert_eq!(SIG_4X4_SCAN[s][n], TABLE_9_39[usize::from(sr[n])]);
             }
         }
     }
