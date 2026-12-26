@@ -1,0 +1,77 @@
+--- src/syntax.rs
++++ src/syntax.rs
+@@ -656,6 +656,7 @@
+         refs: Option<SliceRefs<'p>>,
+     ) -> Result<Self, Error> {
+         let (sps, pps) = (pic.sps, pic.pps);
++        crate::cabac::start_segment();
+         let init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
+         Ok(Self {
+             sps,
+@@ -853,6 +854,7 @@
+             ctus += 1;
+             self.pic.decoded_ctbs += 1;
+ 
++            crate::cabac::end_of_block(ts + 1);
+             let end_of_slice_segment = self.engine.decode_terminate() == 1;
+             if wpp && cx == self.pic.layout.tile_column_start(cx) + 1 {
+                 self.pic.wpp_saved = Some(self.ctx);
+@@ -878,9 +880,11 @@
+             if (self.pps.tiles.is_some() && new_tile)
+                 || (wpp && (next_x == self.pic.layout.tile_column_start(next_x) || new_tile))
+             {
++                crate::cabac::force_end();
+                 if self.engine.decode_terminate() != 1 {
+                     return Err(Error::Invalid("end_of_subset_one_bit must be 1"));
+                 }
++                crate::cabac::start_substream();
+                 self.pos += self.engine.aligned_position_after_terminate();
+                 let rest = self.data.get(self.pos..).ok_or(Error::UnexpectedEof)?;
+                 self.engine = ArithmeticDecoder::new(rest)?;
+@@ -1427,17 +1431,17 @@
+     ) -> Result<(), Error> {
+         let start = self.pos + self.engine.aligned_position_after_terminate();
+         let data = self.data.get(start..).ok_or(Error::UnexpectedEof)?;
+-        let mut r = BitReader::new(data);
++        let r = BitReader::new(data);
+         let n_luma = 1usize << (2 * log2_size);
+         let luma = (0..n_luma)
+-            .map(|_| r.bits(u32::from(params.bit_depth_luma)).map(|v| v as u16))
++            .map(|_| Ok(crate::cabac::raw(u32::from(params.bit_depth_luma))))
+             .collect::<Result<Vec<_>, _>>()?;
+         let (cb, cr) = if self.sps.chroma_array_type() != 0 {
+             let (sw, sh) = self.sps.chroma_subsampling();
+             let n = n_luma / (sw * sh) as usize;
+-            let mut read = || {
++            let read = || {
+                 (0..n)
+-                    .map(|_| r.bits(u32::from(params.bit_depth_chroma)).map(|v| v as u16))
++                    .map(|_| Ok(crate::cabac::raw(u32::from(params.bit_depth_chroma))))
+                     .collect::<Result<Vec<_>, _>>()
+             };
+             (read()?, read()?)
+@@ -1705,8 +1709,10 @@
+                     abs += 1;
+                 }
+                 if abs == 5 {
+-                    abs = self
+-                        .eg_bypass(0)?
++                    crate::cabac::set_calm(true);
++                    let suffix = self.eg_bypass(0);
++                    crate::cabac::set_calm(false);
++                    abs = suffix?
+                         .checked_add(abs)
+                         .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
+                 }
+@@ -2337,7 +2343,10 @@
+                 let level = ((1 + above as i32 + rem) ^ sign) - sign;
+                 // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
+                 // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
+-                sb[(raster >> 2) * size + (raster & 3)] = level.clamp(coeff_min, coeff_max);
++                if !(coeff_min..=coeff_max).contains(&level) {
++                    return Err(Error::Invalid("no stream may have this level"));
++                }
++                sb[(raster >> 2) * size + (raster & 3)] = level;
+             }
+             // Smallest rectangle holding the levels.
+             let columns = (positions | positions >> 4 | positions >> 8 | positions >> 12) & 15;
