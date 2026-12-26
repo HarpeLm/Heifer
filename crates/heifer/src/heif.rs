@@ -2291,7 +2291,11 @@ fn nclx_cached(
         if let Some(colour) = item_nclx(file, item)? {
             return Ok(Some(colour));
         }
-        if let Some(colour) = vui_colour_cached(file, item, cache)? {
+        // Phones leave the colours of SDR video (transfer 1, 6, 14, 15) in the stream of the tiles
+        // of sRGB photos: without `nclx`, those are sRGB, as MIAF says and macOS shows them.
+        if let Some(colour) = vui_colour_cached(file, item, cache)?
+            && (item == id || !matches!(colour.1, 1 | 6 | 14 | 15))
+        {
             return Ok(Some(colour));
         }
         #[cfg(feature = "avif")]
@@ -2378,15 +2382,12 @@ fn vui_colour_cached(
 }
 
 /// The colour primaries and transfer characteristics declared by the VUI of a parsed SPS, when
-/// both are specified and not those of SDR video.
+/// both are specified.
 #[cfg(feature = "heic")]
 fn sps_colour(sets: &ParameterSets) -> Option<(u16, u16)> {
     sets.sps.iter().flatten().find_map(|sps| {
         let vui = sps.vui.as_ref()?;
-        // Those of SDR video (1, 6, 14, 15) are what phones leave there for sRGB photos, which MIAF
-        // says an image without colour information is.
-        let sdr_video = matches!(vui.transfer_characteristics, 1 | 6 | 14 | 15);
-        (vui.colour_primaries != 2 && vui.transfer_characteristics != 2 && !sdr_video).then_some((
+        (vui.colour_primaries != 2 && vui.transfer_characteristics != 2).then_some((
             u16::from(vui.colour_primaries),
             u16::from(vui.transfer_characteristics),
         ))
