@@ -4,6 +4,7 @@
 //! strength of each edge (§8.7.2.4) comes from the prediction mode, the coded residual and the
 //! motion on both sides.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use crate::Cancel;
@@ -284,8 +285,16 @@ pub(crate) fn deblock<T: PlaneSample>(
         return;
     }
     let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
-    let thresholds = |slice| Thresholds::new(slice, ctx.sps, ctx.pps);
-    let thresholds: &Vec<_> = &ctx.info.slices.iter().map(thresholds).collect();
+    // A picture can have a slice per block: those of the same offsets share their thresholds.
+    let offsets = |slice: &SliceFilterParams| (slice.beta_offset_div2, slice.tc_offset_div2);
+    let mut by_offsets = BTreeMap::new();
+    for slice in &ctx.info.slices {
+        by_offsets
+            .entry(offsets(slice))
+            .or_insert_with(|| Thresholds::new(slice, ctx.sps, ctx.pps));
+    }
+    let slices = ctx.info.slices.iter();
+    let thresholds: &Vec<_> = &slices.map(|slice| &by_offsets[&offsets(slice)]).collect();
     let mut jobs = Vec::new();
     for (c, plane) in planes.iter_mut().enumerate() {
         let stride = widths[c] as usize;
@@ -355,7 +364,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
     first: u32,
     w: u32,
     ctx: FilterContext<'_>,
-    thresholds: &[Thresholds],
+    thresholds: &[&Thresholds],
     has_no_filter: bool,
 ) {
     let FilterContext {
@@ -646,7 +655,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     first: u32,
     cw: u32,
     ctx: FilterContext<'_>,
-    thresholds: &[Thresholds],
+    thresholds: &[&Thresholds],
     has_no_filter: bool,
 ) {
     let FilterContext {
