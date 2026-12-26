@@ -102,7 +102,7 @@ compact_corpus() {
   rm -rf "corpus/$target.min"
   mkdir -p "corpus/$target.min"
   if cargo +nightly fuzz run -O -s none "$target" "corpus/$target.min" "corpus/$target" -- \
-      -merge=1 -max_total_time=180 -rss_limit_mb=2048 -timeout=10 -malloc_limit_mb=1024 \
+      -merge=1 -rss_limit_mb=2048 -timeout=10 -malloc_limit_mb=1024 \
       > "logs/$target-merge.log" 2>&1 \
       && [ -n "$(ls -A "corpus/$target.min")" ]; then
     local after
@@ -137,14 +137,19 @@ run() {
   local target=$1 jobs=$2; shift 2
   [ -n "$only" ] && [ "$only" != "$target" ] && return
   compact_corpus "$target"
+  local left=$(( seconds - SECONDS ))
+  [ "$left" -lt 60 ] && left=60
   started=1
   echo "  $target: $jobs process(es)"
   cargo +nightly fuzz run -O -s none "$target" "corpus/$target" -- \
     -fork="$jobs" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
-    -max_total_time="$seconds" -rss_limit_mb=2048 -timeout=20 -report_slow_units=20 \
+    -max_total_time="$left" -rss_limit_mb=2048 -timeout=20 -report_slow_units=20 \
     -malloc_limit_mb=1024 \
     -artifact_prefix="artifacts/$target/" "$@" > "logs/$target.log" 2>&1 &
 }
+# Compaction counts in the duration: libFuzzer does not limit a merge, which has taken an hour for
+# `av1_encode`, and CI stops a job soon after the duration.
+SECONDS=0
 mkdir -p artifacts/{decode,container,parallel,hevc,cabac,encode,info,image_decoder,preview,gain_map,av1,av1_encode,webp,webp_encode,tiff,png}
 run hevc          "$(share 4)" -dict=dicts/hevc.dict -max_len=200000
 run decode        "$(share 3)" -dict=dicts/heif.dict -max_len=400000
