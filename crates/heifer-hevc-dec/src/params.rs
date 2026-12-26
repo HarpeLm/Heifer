@@ -2649,4 +2649,500 @@ pub(crate) mod tests {
         assert!(pps.slice_segment_header_extension_present_flag);
         assert!(pps.poc_reset_info_present_flag);
     }
+
+    /// An SPS whose fields next to a limit of §7.4.3.2 can be set.
+    struct Fields {
+        max_sub_layers_minus1: u32,
+        size: (u32, u32),
+        /// Conformance window: left, right, top, bottom.
+        window: [u32; 4],
+        bit_depths: (u32, u32),
+        buffering_minus1: u32,
+        /// Minimum size, minus 3 for coding blocks and 2 for transform blocks, then the maximum
+        /// size minus the minimum one.
+        coding: (u32, u32),
+        transform: (u32, u32),
+        depths: (u32, u32),
+        pcm_bit_depths: Option<(u32, u32)>,
+        /// The bits of `sps_scc_extension()`.
+        scc: Option<u32>,
+    }
+
+    impl Default for Fields {
+        fn default() -> Self {
+            Self {
+                max_sub_layers_minus1: 0,
+                size: (64, 64),
+                window: [0; 4],
+                bit_depths: (8, 8),
+                buffering_minus1: 0,
+                coding: (0, 2),
+                transform: (0, 3),
+                depths: (3, 3),
+                pcm_bit_depths: None,
+                scc: None,
+            }
+        }
+    }
+
+    impl Fields {
+        fn parse(&self) -> Result<Sps, Error> {
+            let mut w = BitWriter::default();
+            w.bits(0, 4).bits(self.max_sub_layers_minus1, 3).bit(true);
+            ptl(&mut w);
+            if self.max_sub_layers_minus1 > 0 {
+                w.bits(0, 16); // No sub-layer has a profile or a level.
+            }
+            w.ue(0).ue(1).ue(self.size.0).ue(self.size.1).bit(true);
+            for o in self.window {
+                w.ue(o);
+            }
+            w.ue(self.bit_depths.0 - 8).ue(self.bit_depths.1 - 8).ue(4);
+            w.bit(false).ue(self.buffering_minus1).ue(0).ue(0);
+            w.ue(self.coding.0).ue(self.coding.1);
+            w.ue(self.transform.0).ue(self.transform.1);
+            w.ue(self.depths.0).ue(self.depths.1);
+            w.bit(false).bit(false).bit(false); // scaling, amp, sao
+            w.bit(self.pcm_bit_depths.is_some());
+            if let Some((luma, chroma)) = self.pcm_bit_depths {
+                w.bits(luma - 1, 4).bits(chroma - 1, 4);
+                w.ue(0).ue(0).bit(false);
+            }
+            w.ue(0).bit(false).bit(false).bit(false).bit(false); // st_rps, lt, tmvp, strong, vui
+            w.bit(self.scc.is_some());
+            if let Some(scc) = self.scc {
+                w.bits(0b0001_0000, 8).bits(scc, 5);
+            }
+            Sps::parse(&w.finish())
+        }
+    }
+
+    #[test]
+    fn sps_values_are_accepted_up_to_their_limit() {
+        let base = Fields::default;
+        let accepted = |f: Fields| f.parse().unwrap();
+        let refused = |f: Fields| assert!(matches!(f.parse(), Err(Error::Invalid(_))));
+
+        let sps = accepted(Fields {
+            max_sub_layers_minus1: 6,
+            ..base()
+        });
+        assert_eq!(sps.max_dec_pic_buffering, 1);
+        refused(Fields {
+            max_sub_layers_minus1: 7,
+            ..base()
+        });
+        assert_eq!(
+            accepted(Fields {
+                buffering_minus1: 4,
+                ..base()
+            })
+            .max_dec_pic_buffering,
+            5
+        );
+
+        accepted(Fields {
+            size: (65536, 64),
+            ..base()
+        });
+        accepted(Fields {
+            size: (64, 65536),
+            ..base()
+        });
+        for size in [
+            (65544, 64),
+            (64, 65544),
+            (0, 64),
+            (64, 0),
+            (60, 64),
+            (64, 60),
+        ] {
+            refused(Fields { size, ..base() });
+        }
+        assert_eq!(
+            accepted(Fields {
+                window: [31, 0, 0, 31],
+                ..base()
+            })
+            .output_size(),
+            (2, 2)
+        );
+        for window in [[31, 1, 0, 0], [0, 0, 1, 31]] {
+            refused(Fields { window, ..base() });
+        }
+
+        // Transform blocks smaller than the coding blocks, of 32 samples at most.
+        refused(Fields {
+            transform: (1, 2),
+            ..base()
+        });
+        refused(Fields {
+            transform: (0, 3),
+            coding: (0, 1),
+            ..base()
+        });
+        accepted(Fields {
+            transform: (0, 2),
+            coding: (0, 1),
+            depths: (2, 2),
+            ..base()
+        });
+        refused(Fields {
+            depths: (4, 0),
+            ..base()
+        });
+        refused(Fields {
+            depths: (0, 4),
+            ..base()
+        });
+
+        for depths in [(9, 8), (8, 9)] {
+            let pcm_bit_depths = Some(depths);
+            refused(Fields {
+                pcm_bit_depths,
+                ..base()
+            });
+            accepted(Fields {
+                pcm_bit_depths,
+                bit_depths: depths,
+                ..base()
+            });
+        }
+
+        // The tools for screen content, one by one: current picture reference, palette and the
+        // two values that change motion vectors and intra borders.
+        accepted(Fields {
+            scc: Some(0),
+            ..base()
+        });
+        for scc in [0b10000, 0b01000, 0b00100, 0b00010, 0b00001] {
+            let sps = Fields {
+                scc: Some(scc),
+                ..base()
+            }
+            .parse();
+            assert!(matches!(sps, Err(Error::Unimplemented(_))));
+        }
+    }
+
+    /// A PPS for an SPS of 2×2 coding tree blocks of 32 samples, coding blocks from 8 samples.
+    #[derive(Default)]
+    struct PpsFields {
+        init_qp_minus26: i32,
+        cu_qp_delta_depth: Option<u32>,
+        /// Columns and rows, minus 1, then the width of the first column, minus 1.
+        tiles: Option<(u32, u32, u32)>,
+        parallel_merge_level_minus2: u32,
+        chroma_qp_offset_depth: Option<u32>,
+        /// The three flags of `pps_scc_extension()`.
+        scc: u32,
+    }
+
+    impl PpsFields {
+        fn parse(&self) -> Result<Pps, Error> {
+            let mut sps: [Option<Sps>; 16] = Default::default();
+            sps[0] = Some(Sps::parse(&small_sps()).unwrap());
+            let mut w = BitWriter::default();
+            w.ue(0)
+                .ue(0)
+                .bits(0, 7)
+                .ue(0)
+                .ue(0)
+                .se(self.init_qp_minus26);
+            w.bit(false)
+                .bit(false)
+                .bit(self.cu_qp_delta_depth.is_some());
+            if let Some(depth) = self.cu_qp_delta_depth {
+                w.ue(depth);
+            }
+            w.se(0)
+                .se(0)
+                .bits(0, 4)
+                .bit(self.tiles.is_some())
+                .bit(false);
+            if let Some((columns, rows, width)) = self.tiles {
+                w.ue(columns).ue(rows).bit(false);
+                for _ in 0..columns {
+                    w.ue(width);
+                }
+                for _ in 0..rows {
+                    w.ue(0);
+                }
+                w.bit(false);
+            }
+            w.bits(0, 4).ue(self.parallel_merge_level_minus2).bit(false);
+            w.bit(true).bits(0b1001_0000, 8).bit(false);
+            w.bit(self.chroma_qp_offset_depth.is_some());
+            if let Some(depth) = self.chroma_qp_offset_depth {
+                w.ue(depth).ue(0).se(0).se(0);
+            }
+            w.ue(0).ue(0).bits(self.scc, 3);
+            Pps::parse(&w.finish(), &sps)
+        }
+    }
+
+    #[test]
+    fn pps_values_are_accepted_up_to_their_limit() {
+        let base = PpsFields::default;
+        let accepted = |f: PpsFields| f.parse().unwrap();
+        let refused = |f: PpsFields| assert!(matches!(f.parse(), Err(Error::Invalid(_))));
+
+        for init_qp_minus26 in [-26, 25] {
+            accepted(PpsFields {
+                init_qp_minus26,
+                ..base()
+            });
+        }
+        for init_qp_minus26 in [-27, 26] {
+            refused(PpsFields {
+                init_qp_minus26,
+                ..base()
+            });
+        }
+        accepted(PpsFields {
+            cu_qp_delta_depth: Some(2),
+            ..base()
+        });
+        refused(PpsFields {
+            cu_qp_delta_depth: Some(3),
+            ..base()
+        });
+        accepted(PpsFields {
+            chroma_qp_offset_depth: Some(2),
+            ..base()
+        });
+        refused(PpsFields {
+            chroma_qp_offset_depth: Some(3),
+            ..base()
+        });
+        accepted(PpsFields {
+            parallel_merge_level_minus2: 3,
+            ..base()
+        });
+        refused(PpsFields {
+            parallel_merge_level_minus2: 4,
+            ..base()
+        });
+
+        let tiles = accepted(PpsFields {
+            tiles: Some((1, 1, 0)),
+            ..base()
+        })
+        .tiles
+        .unwrap();
+        assert_eq!(tiles.column_widths, Some(vec![1, 1]));
+        // One column or row too many, then a column that leaves nothing for the next one.
+        for tiles in [(2, 0, 0), (0, 2, 0), (1, 0, 1)] {
+            refused(PpsFields {
+                tiles: Some(tiles),
+                ..base()
+            });
+        }
+        for scc in [0b100, 0b010, 0b001] {
+            let pps = PpsFields { scc, ..base() }.parse();
+            assert!(matches!(pps, Err(Error::Unimplemented(_))));
+        }
+    }
+
+    #[test]
+    fn reference_sets_predicted_from_another_one() {
+        let pic = |delta_poc, used_by_curr_pic| ShortTermRefPic {
+            delta_poc,
+            used_by_curr_pic,
+        };
+        let reference = ShortTermRps {
+            negative: vec![pic(-1, true), pic(-4, false)],
+            positive: vec![pic(2, true)],
+        };
+        assert_eq!(reference.num_delta_pocs(), 3);
+        let predicted = |delta_rps: i32| {
+            let mut w = BitWriter::default();
+            w.bit(true)
+                .bit(delta_rps < 0)
+                .ue(delta_rps.unsigned_abs() - 1);
+            // The third picture is kept but not used, the others are used.
+            w.bit(true).bit(true).bit(false).bit(true).bit(true);
+            let data = w.finish();
+            parse_st_ref_pic_set(
+                &mut BitReader::new(&data),
+                1,
+                std::slice::from_ref(&reference),
+                false,
+            )
+            .unwrap()
+        };
+        // A picture that lands on the current one is dropped, the others are sorted again.
+        let set = predicted(-2);
+        assert_eq!(set.negative, [pic(-2, true), pic(-3, true), pic(-6, true)]);
+        assert_eq!(set.positive, []);
+        let set = predicted(4);
+        assert_eq!(set.negative, []);
+        assert_eq!(set.positive, [pic(3, true), pic(4, true), pic(6, false)]);
+    }
+
+    #[test]
+    fn hrd_of_both_kinds_with_sub_pictures() {
+        let mut w = BitWriter::default();
+        w.bit(true).bit(true).bit(true); // NAL, VCL, sub-pictures
+        w.bits(0x5_5555, 19).bits(0xA5, 8).bits(0b1010, 4);
+        w.bits(11, 5).bits(12, 5).bits(13, 5);
+        let values = |w: &mut BitWriter| {
+            // Two CPBs, each for the NAL then the VCL parameters.
+            for i in 0..4 {
+                w.ue(i).ue(i + 5).ue(i + 9).ue(i + 14).bit(i % 2 == 0);
+            }
+        };
+        w.bit(true).ue(3).ue(1); // fixed rate, duration, two CPBs
+        values(&mut w);
+        w.bit(false).bit(false).bit(false).ue(1); // neither fixed rate nor low delay
+        values(&mut w);
+        w.bit(false).bit(false).bit(true); // low delay: a single CPB
+        for i in 0..2 {
+            w.ue(i).ue(1).ue(2).ue(3).bit(true);
+        }
+        w.bits(0x2A5, 10);
+        let data = w.finish();
+        let mut r = BitReader::new(&data);
+        let hrd = parse_hrd_parameters(&mut r, true, 2).unwrap();
+        assert_eq!(r.bits(10), Ok(0x2A5));
+        assert!(hrd.sub_pic_hrd_params_present_flag);
+        assert_eq!(
+            (
+                hrd.initial_cpb_removal_delay_length_minus1,
+                hrd.au_cpb_removal_delay_length_minus1,
+                hrd.dpb_output_delay_length_minus1
+            ),
+            (11, 12, 13)
+        );
+        let layers = hrd.sub_layers.iter();
+        let layers: Vec<_> = layers
+            .map(|l| {
+                (
+                    l.elemental_duration_in_tc_minus1,
+                    l.low_delay_hrd_flag,
+                    l.cpb_cnt_minus1,
+                )
+            })
+            .collect();
+        assert_eq!(
+            layers,
+            [(Some(3), false, 1), (None, false, 1), (None, true, 0)]
+        );
+    }
+
+    #[test]
+    fn frame_rate_needs_both_values() {
+        let rate = |time_scale, num_units_in_tick| {
+            let num_ticks_poc_diff_one_minus1 = None;
+            TimingInfo {
+                num_units_in_tick,
+                time_scale,
+                num_ticks_poc_diff_one_minus1,
+            }
+            .frame_rate()
+        };
+        assert_eq!(rate(25, 1), Some((25, 1)));
+        assert_eq!((rate(0, 1), rate(25, 0)), (None, None));
+    }
+
+    #[test]
+    fn vui_colours_are_unspecified_unless_sent() {
+        let vui = |colours: Option<u32>| {
+            let mut w = BitWriter::default();
+            w.bit(true).bits(255, 8).bits(0x0004_0003, 32); // sample aspect ratio 4:3
+            w.bit(false)
+                .bit(true)
+                .bits(5, 3)
+                .bit(true)
+                .bit(colours.is_some());
+            if let Some(colours) = colours {
+                w.bits(colours, 24);
+            }
+            w.bits(0, 7);
+            parse_vui(&mut BitReader::new(&w.finish()), 0).unwrap()
+        };
+        let colours = |v: Vui| {
+            (
+                v.colour_primaries,
+                v.transfer_characteristics,
+                v.matrix_coeffs,
+            )
+        };
+        assert_eq!(colours(vui(None)), (2, 2, 2));
+        assert_eq!(colours(vui(Some(0x09_10_0A))), (9, 16, 10));
+    }
+
+    #[test]
+    fn scaling_lists_wrap_and_are_copied_from_any_earlier_one() {
+        let mut w = BitWriter::default();
+        for _ in 0..12 {
+            w.bit(false).ue(0); // 4×4 and 8×8: the default lists
+        }
+        // 16×16: matrix 0 with a DC, going 100, 200, then by steps that pass 256.
+        w.bit(true).se(42 - 8).se(58).se(100);
+        for _ in 2..64 {
+            w.se(57); // 200 + 57 = 257, which is 1, then 58, 115...
+        }
+        w.bit(false).ue(1).bit(false).ue(2); // 1 copies 0, 2 copies 0
+        for _ in 3..6 {
+            w.bit(false).ue(0);
+        }
+        w.bit(true).se(0);
+        for _ in 0..64 {
+            w.se(0); // 32×32: matrix 0 is 8 everywhere, matrix 3 copies it.
+        }
+        w.bit(false).ue(1);
+        let s = ScalingList::parse(&mut BitReader::new(&w.finish())).unwrap();
+        for matrix in 0..3 {
+            assert_eq!(s.lists[2][matrix][..5], [100, 200, 1, 58, 115]);
+            assert_eq!(s.dc[0][matrix], 42);
+            // Chroma of 32×32 blocks takes the lists of 16×16 ones.
+            if matrix > 0 {
+                assert_eq!(s.lists[3][matrix], s.lists[2][matrix]);
+                assert_eq!(s.dc[1][matrix], 42);
+            }
+        }
+        assert_eq!(s.lists[2][3], ScalingList::default_list(2, 3));
+        assert_eq!(
+            (s.lists[3][0].clone(), s.lists[3][3].clone()),
+            (vec![8; 64], vec![8; 64])
+        );
+        assert_eq!((s.dc[1][0], s.dc[1][3]), (8, 8));
+    }
+
+    #[test]
+    fn vps_with_several_sub_layers_and_hrds() {
+        let vps = |max_sub_layers_minus1: u32| {
+            let mut w = BitWriter::default();
+            w.bits(3, 4).bit(true).bit(true).bits(0, 6);
+            w.bits(max_sub_layers_minus1, 3).bit(true).bits(0xFFFF, 16);
+            ptl(&mut w);
+            w.bits(0, 16);
+            w.bit(false).ue(2).ue(1).ue(0); // ordering
+            w.bits(0, 6).ue(0); // one layer set
+            w.bit(true).bits(1, 32).bits(30, 32).bit(false);
+            w.ue(2); // two HRDs, of which only the second says if it has the common part
+            for common in [true, false] {
+                w.ue(0);
+                if !common {
+                    w.bit(false);
+                } else {
+                    w.bit(false).bit(false);
+                }
+                for _ in 0..=max_sub_layers_minus1 {
+                    w.bit(true).ue(7).ue(0);
+                }
+            }
+            w.bit(false);
+            Vps::parse(&w.finish())
+        };
+        let parsed = vps(6).unwrap();
+        assert_eq!(parsed.vps_video_parameter_set_id, 3);
+        assert_eq!(
+            (parsed.max_dec_pic_buffering, parsed.max_num_reorder_pics),
+            (3, 1)
+        );
+        assert_eq!(parsed.hrd.unwrap().sub_layers.len(), 7);
+        assert!(vps(7).is_err());
+    }
 }
