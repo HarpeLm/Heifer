@@ -2116,9 +2116,9 @@ impl<'a> Encoder<'a> {
         // The 4:2:0 table maps QPs only for 4:2:0 (§8.6.1).
         let chroma_qp_offset = i32::from(pps.pps_cb_qp_offset);
         let qp_c = if params.chroma_format != 1 {
-            (qp + chroma_qp_offset).clamp(0, 51)
+            (qp + chroma_qp_offset).clamp(-bd_offset, 51)
         } else {
-            chroma_qp((qp + chroma_qp_offset).clamp(0, 51))
+            chroma_qp((qp + chroma_qp_offset).clamp(-bd_offset, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
@@ -2212,9 +2212,9 @@ impl<'a> Encoder<'a> {
         }
         let bd_offset = 6 * i32::from(self.bit_depth - 8);
         let qp_c = if self.csy == 1 {
-            (qp + self.chroma_qp_offset).clamp(0, 51)
+            (qp + self.chroma_qp_offset).clamp(-bd_offset, 51)
         } else {
-            chroma_qp((qp + self.chroma_qp_offset).clamp(0, 51))
+            chroma_qp((qp + self.chroma_qp_offset).clamp(-bd_offset, 51))
         };
         let qp_luma = qp + bd_offset;
         let qp_c_eff = qp_c + bd_offset;
