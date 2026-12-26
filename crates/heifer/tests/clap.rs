@@ -123,3 +123,110 @@ fn chroma_stops_at_the_aperture() {
         check(&clapped(&file, 2 * SIZE, kept), kept, depth);
     }
 }
+
+#[test]
+fn empty_clean_apertures_are_rejected_everywhere() {
+    let single = tile(0, 0, 8);
+    let tiled = grid(8);
+    let cases = [
+        // Zero width
+        CleanAperture {
+            width: (0, 1),
+            height: (10, 1),
+            horiz_offset: (0, 1),
+            vert_offset: (0, 1),
+        },
+        // Fractional rounding to zero
+        CleanAperture {
+            width: (1, 3),
+            height: (1, 3),
+            horiz_offset: (0, 1),
+            vert_offset: (0, 1),
+        },
+        // Completely off the right edge
+        CleanAperture {
+            width: (20, 1),
+            height: (20, 1),
+            horiz_offset: (500, 1),
+            vert_offset: (0, 1),
+        },
+        // Completely off the left edge
+        CleanAperture {
+            width: (20, 1),
+            height: (20, 1),
+            horiz_offset: (-500, 1),
+            vert_offset: (0, 1),
+        },
+        // Completely off the bottom edge
+        CleanAperture {
+            width: (20, 1),
+            height: (20, 1),
+            horiz_offset: (0, 1),
+            vert_offset: (500, 1),
+        },
+    ];
+    for (kind, base) in [("single", &single), ("grid", &tiled)] {
+        for (i, clap) in cases.iter().enumerate() {
+            let patch = MetadataPatch::default().with_clean_aperture(TransformAction::Set(*clap));
+            let bytes = heifer::remux_metadata(base, &patch).unwrap();
+            let err = heifer::read_info(&bytes).unwrap_err();
+            assert!(
+                matches!(err, heifer::Error::Invalid(_)),
+                "{kind} case {i} read_info: {err}"
+            );
+            assert!(matches!(
+                heifer::read_info_reader(std::io::Cursor::new(&bytes)),
+                Err(heifer::ReadError::Heif(heifer::Error::Invalid(_)))
+            ));
+            assert!(matches!(
+                heifer::decode(&bytes),
+                Err(heifer::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                heifer::decode_reader(std::io::Cursor::new(&bytes)),
+                Err(heifer::ReadError::Heif(heifer::Error::Invalid(_)))
+            ));
+            assert!(matches!(
+                heifer::decode_rgba8(&bytes, &Options::new()),
+                Err(heifer::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                heifer::decode_srgb(&bytes),
+                Err(heifer::Error::Invalid(_))
+            ));
+            let r = Region::new(0, 0, 8, 8);
+            assert!(matches!(
+                heifer::decode_region(&bytes, r),
+                Err(heifer::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                heifer::decode_reader_region(std::io::Cursor::new(&bytes), r),
+                Err(heifer::ReadError::Heif(heifer::Error::Invalid(_)))
+            ));
+            assert!(matches!(
+                heifer::decode_preview_rgba8(&bytes, &heifer::PreviewOptions::new(32, 32)),
+                Err(heifer::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                heifer::decode_hdr(&bytes),
+                Err(heifer::Error::Invalid(_))
+            ));
+            #[cfg(feature = "image")]
+            assert!(
+                heifer::image_crate::HeifDecoder::new(std::io::Cursor::new(&bytes)).is_err(),
+                "{kind} case {i} HeifDecoder"
+            );
+        }
+
+        // User-requested out-of-bounds region on a valid image still clamps to 0x0.
+        let full = heifer::decode(base).unwrap();
+        let oob = Region::new(full.width + 50, full.height + 50, 16, 16);
+        let expected = full.crop(oob.x, oob.y, oob.width, oob.height);
+        assert_eq!((expected.width, expected.height), (0, 0));
+        assert_eq!(heifer::decode_region(base, oob).unwrap(), expected);
+        assert_eq!(
+            heifer::decode_reader_region(std::io::Cursor::new(base), oob).unwrap(),
+            expected
+        );
+    }
+}

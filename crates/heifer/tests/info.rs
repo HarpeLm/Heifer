@@ -253,6 +253,34 @@ fn read_info_clamps_oversized_ispe_to_sps() {
     );
 }
 
+#[cfg(feature = "encoder")]
+#[test]
+fn read_info_and_decode_clamp_transposed_ispe_to_sps() {
+    let src = heifer::Image::filled(64, 32, 8, [100, 120, 140, 255]);
+    let mut data = heifer::encode(&src, &heifer::EncodeOptions::default()).unwrap();
+    let needle = [b'i', b's', b'p', b'e', 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 32];
+    let pos = data
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("ispe box not found");
+    // Swap declared dimensions to 32x64 while coded SPS stays 64x32 -> min per axis is 32x32.
+    data[pos + 8..pos + 12].copy_from_slice(&32u32.to_be_bytes());
+    data[pos + 12..pos + 16].copy_from_slice(&64u32.to_be_bytes());
+
+    let info = read_info(&data).unwrap();
+    assert_eq!((info.width, info.height), (32, 32));
+    assert_eq!(read_info_reader(Cursor::new(&data)).unwrap(), info);
+
+    let decoded = heifer::decode(&data).unwrap();
+    assert_eq!((decoded.width, decoded.height), (32, 32));
+    assert_eq!(heifer::decode_reader(Cursor::new(&data)).unwrap(), decoded);
+    let region = heifer::Region::new(0, 0, 16, 16);
+    assert_eq!(
+        heifer::decode_region(&data, region).unwrap(),
+        decoded.crop(0, 0, 16, 16)
+    );
+}
+
 fn avif_fixture(name: &str) -> Option<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/avif")

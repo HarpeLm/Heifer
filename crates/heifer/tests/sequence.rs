@@ -767,3 +767,53 @@ fn reordering_keeps_few_frames_held() {
         assert_eq!(frames.len(), 24);
     }
 }
+
+#[test]
+fn sequence_only_file_gives_explicit_error_on_still_apis() {
+    let bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.mp4"),
+    )
+    .unwrap();
+    let info = heifer::read_info(&bytes).unwrap();
+    assert!(!info.has_primary_image && info.has_sequence);
+    assert_eq!(
+        heifer::read_info_reader(std::io::Cursor::new(&bytes)).unwrap(),
+        info
+    );
+    assert!(
+        heifer::decode_sequence(&bytes)
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        heifer::decode_sequence_reader(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_ok()
+    );
+
+    assert!(matches!(
+        heifer::decode(&bytes),
+        Err(heifer::Error::Unsupported(msg)) if msg.contains("decode_sequence")
+    ));
+    assert!(matches!(
+        heifer::decode_reader(std::io::Cursor::new(&bytes)),
+        Err(heifer::ReadError::Heif(heifer::Error::Unsupported(msg)))
+            if msg.contains("decode_sequence")
+    ));
+    assert!(matches!(
+        heifer::decode_preview_rgba8(&bytes, &heifer::PreviewOptions::new(64, 64)),
+        Err(heifer::Error::Unsupported(msg)) if msg.contains("decode_sequence")
+    ));
+    assert!(matches!(
+        heifer::decode_reader_preview_rgba8(
+            std::io::Cursor::new(&bytes),
+            &heifer::PreviewOptions::new(64, 64),
+        ),
+        Err(heifer::ReadError::Heif(heifer::Error::Unsupported(msg)))
+            if msg.contains("decode_sequence")
+    ));
+}

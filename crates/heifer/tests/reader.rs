@@ -202,3 +202,98 @@ fn overlapping_extents_are_not_read_many_times() {
     let error = heifer::decode_reader(std::io::Cursor::new(&file)).unwrap_err();
     assert!(error.to_string().contains("twice the file"), "{error}");
 }
+
+#[test]
+fn thumbnails_prefer_decodable_items_over_jpeg() {
+    use heifer_hevc_enc::encoder::{EncoderConfig, Planes, encode_picture};
+    use heifer_isobmff::boxes::HevcConfig;
+    use heifer_isobmff::writer::{HeifWriter, ImageSpec};
+
+    let encode_thumb = |w: u32, h: u32, luma: u8| {
+        let y = vec![luma; (w * h) as usize];
+        let c = vec![128u8; ((w / 2) * (h / 2)) as usize];
+        encode_picture(
+            w,
+            h,
+            Planes {
+                y: &y,
+                chroma: Some((&c, &c)),
+            },
+            &EncoderConfig::default(),
+        )
+        .unwrap()
+    };
+
+    let main = encode_thumb(64, 64, 120);
+    let hevc_thumb = encode_thumb(32, 32, 200);
+    let jpeg_placeholder = encode_thumb(16, 16, 60);
+
+    fn spec(pic: &heifer_hevc_enc::encoder::EncodedPicture) -> ImageSpec<'_> {
+        let cfg = HevcConfig::new(
+            pic.profile_idc,
+            pic.level_idc,
+            pic.chroma_format,
+            8,
+            pic.parameter_sets.clone(),
+        );
+        ImageSpec::new(pic.width, pic.height, cfg, &pic.slices)
+    }
+
+    // File with a tiny `jpeg` thumbnail (16x16) and a larger `hvc1` thumbnail (32x32):
+    // must pick the `hvc1` thumbnail.
+    let mut writer = HeifWriter::new();
+    let main_id = writer.add_image(&spec(&main));
+    let mut jpeg_spec = spec(&jpeg_placeholder);
+    jpeg_spec.hidden = true;
+    let jpeg_id = writer.add_image(&jpeg_spec);
+    let mut hevc_spec = spec(&hevc_thumb);
+    hevc_spec.hidden = true;
+    let hevc_id = writer.add_image(&hevc_spec);
+    writer.add_reference(*b"thmb", jpeg_id, &[main_id]);
+    writer.add_reference(*b"thmb", hevc_id, &[main_id]);
+    writer.set_primary(main_id);
+    let mut bytes = writer.finish();
+    // Relabel the second `hvc1` infe entry (item `jpeg_id`) to `jpeg`.
+    let first = bytes.windows(4).position(|w| w == b"hvc1").unwrap();
+    let second = first
+        + 4
+        + bytes[first + 4..]
+            .windows(4)
+            .position(|w| w == b"hvc1")
+            .unwrap();
+    bytes[second..second + 4].copy_from_slice(b"jpeg");
+
+    let slice_thumb = heifer::decode_thumbnail(&bytes).unwrap().unwrap();
+    let reader_thumb = heifer::decode_thumbnail_reader(Cursor::new(&bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!((slice_thumb.width, slice_thumb.height), (32, 32));
+    assert_eq!(slice_thumb, reader_thumb);
+
+    // File with ONLY a `jpeg` thumbnail: must fail with Unsupported.
+    let mut writer = HeifWriter::new();
+    let main_id = writer.add_image(&spec(&main));
+    let mut jpeg_spec = spec(&jpeg_placeholder);
+    jpeg_spec.hidden = true;
+    let jpeg_id = writer.add_image(&jpeg_spec);
+    writer.add_reference(*b"thmb", jpeg_id, &[main_id]);
+    writer.set_primary(main_id);
+    let mut jpeg_only = writer.finish();
+    let first = jpeg_only.windows(4).position(|w| w == b"hvc1").unwrap();
+    let second = first
+        + 4
+        + jpeg_only[first + 4..]
+            .windows(4)
+            .position(|w| w == b"hvc1")
+            .unwrap();
+    jpeg_only[second..second + 4].copy_from_slice(b"jpeg");
+
+    assert!(matches!(
+        heifer::decode_thumbnail(&jpeg_only),
+        Err(heifer::Error::Unsupported(msg)) if msg.contains("jpeg")
+    ));
+    assert!(matches!(
+        heifer::decode_thumbnail_reader(Cursor::new(&jpeg_only)),
+        Err(heifer::ReadError::Heif(heifer::Error::Unsupported(msg))) if msg.contains("jpeg")
+    ));
+}

@@ -621,3 +621,333 @@ fn empty_metadata_is_read_back_empty() {
     assert_eq!(read.xmp.unwrap_or_default(), []);
     assert_eq!(read.iptc, Some(vec![7; 40]));
 }
+
+/// Explicit memory budgets (`max_memory_bytes`), cancellation, and distinct error categories
+/// across transparent grids, HDR (`tmap`), `decode_all`, and sequences at 1 and 4 threads.
+#[test]
+fn memory_budgets_cancellation_and_error_taxonomy() {
+    use heifer::{DecodeControl, EncodeOptions, Error, Image, PreviewOptions, ReadError, Region};
+    use std::io::Cursor;
+
+    let make_rgba = |w: u32, h: u32, seed: u8| -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                let x = (i % w) as u8;
+                let y = (i / w) as u8;
+                [
+                    x.wrapping_add(seed),
+                    y.wrapping_add(seed),
+                    x ^ y,
+                    128u8.wrapping_add((i % 64) as u8),
+                ]
+            })
+            .collect()
+    };
+
+    // 1. Transparent grid (2x2 tiles of 64x64 color + 2x2 tiles of 64x64 alpha).
+    let (w, h) = (128u32, 128u32);
+    let tile_pic = |luma: u8, alpha: bool| {
+        let y = vec![luma; 64 * 64];
+        let c = vec![128u8; 32 * 32];
+        let coding = heifer_hevc_enc::encoder::CodingOptions::new(
+            if alpha {
+                heifer_hevc_enc::encoder::ChromaFormat::Monochrome
+            } else {
+                heifer_hevc_enc::encoder::ChromaFormat::Chroma420
+            },
+            false,
+        );
+        heifer_hevc_enc::encoder::encode_picture_with(
+            64,
+            64,
+            heifer_hevc_enc::encoder::Planes {
+                y: &y,
+                chroma: (!alpha).then_some((&c, &c)),
+            },
+            &coding,
+            &heifer_hevc_enc::encoder::EncoderConfig::default(),
+        )
+        .unwrap()
+    };
+    let mut gw = HeifWriter::new();
+    let mut c_ids = Vec::new();
+    let mut a_ids = Vec::new();
+    for i in 0..4u8 {
+        let c = tile_pic(60 + i * 20, false);
+        let a = tile_pic(120 + i * 20, true);
+        let mut cs = spec(64, 64, &c, None);
+        cs.hidden = true;
+        let mut aspec = spec(64, 64, &a, None);
+        aspec.hidden = true;
+        c_ids.push(gw.add_image(&cs));
+        a_ids.push(gw.add_image(&aspec));
+    }
+    let c_grid = gw.add_grid(2, 2, w, h, &c_ids, None, None);
+    let a_grid = gw.add_grid(2, 2, w, h, &a_ids, None, Some(ALPHA_URN));
+    gw.add_reference(*b"auxl", a_grid, &[c_grid]);
+    gw.set_primary(c_grid);
+    let alpha_grid_bytes = gw.finish();
+
+    // 2. ISO 21496-1 `tmap` HDR image.
+    let base = Image::new(
+        64,
+        64,
+        8,
+        false,
+        make_rgba(64, 64, 10).into_iter().map(u16::from).collect(),
+    );
+    let hdr_data: Vec<f32> = (0..64 * 64 * 3)
+        .map(|i| 0.2 + (i % 7) as f32 * 0.4)
+        .collect();
+    let hdr = heifer::HdrImage::new(64, 64, 4.0, hdr_data);
+    let hdr_bytes =
+        heifer::encode_hdr(&base, &hdr, &EncodeOptions::new().with_quality(75)).unwrap();
+
+    // 3. Multi-image file for `decode_all`.
+    let mut multi_w = HeifWriter::new();
+    let p = grey(64, 64);
+    for _ in 0..4 {
+        multi_w.add_image(&spec(64, 64, &p, None));
+    }
+    let multi_bytes = multi_w.finish();
+
+    // 4. Sequences with and without alpha auxiliary track.
+    let f0_rgb = Image::new(
+        64,
+        64,
+        8,
+        false,
+        make_rgba(64, 64, 0)
+            .chunks_exact(4)
+            .flat_map(|px| [u16::from(px[0]), u16::from(px[1]), u16::from(px[2]), 255])
+            .collect(),
+    );
+    let f1_rgb = Image::new(
+        64,
+        64,
+        8,
+        false,
+        make_rgba(64, 64, 40)
+            .chunks_exact(4)
+            .flat_map(|px| [u16::from(px[0]), u16::from(px[1]), u16::from(px[2]), 255])
+            .collect(),
+    );
+    let f0_a = Image::new(
+        64,
+        64,
+        8,
+        true,
+        make_rgba(64, 64, 0).into_iter().map(u16::from).collect(),
+    );
+    let f1_a = Image::new(
+        64,
+        64,
+        8,
+        true,
+        make_rgba(64, 64, 40).into_iter().map(u16::from).collect(),
+    );
+    let seq_plain =
+        heifer::encode_sequence(&[f0_rgb, f1_rgb], &[0.1, 0.1], &EncodeOptions::new()).unwrap();
+    let seq_alpha =
+        heifer::encode_sequence(&[f0_a, f1_a], &[0.1, 0.1], &EncodeOptions::new()).unwrap();
+    let odd_frame = |seed| {
+        Image::new(
+            61,
+            61,
+            8,
+            false,
+            make_rgba(61, 61, seed)
+                .chunks_exact(4)
+                .flat_map(|px| [u16::from(px[0]), u16::from(px[1]), u16::from(px[2]), 255])
+                .collect(),
+        )
+    };
+    let odd_seq = heifer::encode_sequence(
+        &[odd_frame(0), odd_frame(40)],
+        &[0.1, 0.1],
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+
+    for threads in [1, 4] {
+        // Transparent grid: full decode refused below budget, while region & preview succeed.
+        let tight_grid = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_memory_bytes(u64::from(w * h) * 4);
+        assert!(matches!(
+            heifer::decode_with_options(&alpha_grid_bytes, &tight_grid),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            heifer::decode_reader_with_options(Cursor::new(&alpha_grid_bytes), &tight_grid),
+            Err(ReadError::Heif(Error::LimitExceeded(_)))
+        ));
+        let roi = Region::new(4, 4, 24, 24);
+        assert!(heifer::decode_region_rgba8(&alpha_grid_bytes, roi, &tight_grid).is_ok());
+        assert!(
+            heifer::decode_reader_region_rgba8(Cursor::new(&alpha_grid_bytes), roi, &tight_grid)
+                .is_ok()
+        );
+        let preview_opts = PreviewOptions::new(32, 32).with_decode_options(tight_grid);
+        assert!(heifer::decode_preview_rgba8(&alpha_grid_bytes, &preview_opts).is_ok());
+        assert!(
+            heifer::decode_reader_preview_rgba8(Cursor::new(&alpha_grid_bytes), &preview_opts)
+                .is_ok()
+        );
+
+        let cancelled = DecodeControl::new();
+        cancelled.cancel();
+        let full_opts = heifer::Options::new().with_max_threads(threads);
+        assert!(matches!(
+            heifer::decode_region_with_control(&alpha_grid_bytes, roi, &full_opts, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            heifer::decode_reader_region_with_control(
+                Cursor::new(&alpha_grid_bytes),
+                roi,
+                &full_opts,
+                &cancelled
+            ),
+            Err(ReadError::Heif(Error::Cancelled))
+        ));
+        assert!(matches!(
+            heifer::decode_preview_rgba8_with_control(
+                &alpha_grid_bytes,
+                &PreviewOptions::new(32, 32).with_decode_options(full_opts),
+                &cancelled
+            ),
+            Err(Error::Cancelled)
+        ));
+
+        // HDR (`tmap`): tight budget -> LimitExceeded; adequate budget -> Ok; cancelled -> Cancelled.
+        let tight_hdr = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_memory_bytes(64 * 64 * 8);
+        assert!(matches!(
+            heifer::decode_hdr_with_options(&hdr_bytes, &tight_hdr, 4.0),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            heifer::decode_hdr_reader_with_options(Cursor::new(&hdr_bytes), &tight_hdr, 4.0),
+            Err(ReadError::Heif(Error::LimitExceeded(_)))
+        ));
+        let ok_hdr = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_memory_bytes(64 * 64 * 64);
+        assert!(heifer::decode_hdr_with_options(&hdr_bytes, &ok_hdr, 4.0).is_ok());
+        assert!(
+            heifer::decode_hdr_reader_with_options(Cursor::new(&hdr_bytes), &ok_hdr, 4.0).is_ok()
+        );
+        assert!(matches!(
+            heifer::decode_hdr_with_control(&hdr_bytes, &ok_hdr, 4.0, &cancelled),
+            Err(Error::Cancelled)
+        ));
+
+        // `decode_all`: cumulative budget across 4 images of 64x64.
+        let tight_all = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_memory_bytes(3 * 64 * 64 * 8);
+        assert!(matches!(
+            heifer::decode_all_with_options(&multi_bytes, &tight_all),
+            Err(Error::LimitExceeded(_))
+        ));
+        let ok_all = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_memory_bytes(5 * 64 * 64 * 8);
+        assert_eq!(
+            heifer::decode_all_with_options(&multi_bytes, &ok_all)
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // Sequences (plain and with alpha auxiliary track).
+        for seq in [&seq_plain, &seq_alpha] {
+            let tight_seq = heifer::Options::new()
+                .with_max_threads(threads)
+                .with_max_memory_bytes(1024);
+            assert!(matches!(
+                heifer::decode_sequence_with_options(seq, &tight_seq),
+                Err(Error::LimitExceeded(_))
+            ));
+            assert!(matches!(
+                heifer::decode_sequence_reader_with_options(Cursor::new(seq), &tight_seq),
+                Err(ReadError::Heif(Error::LimitExceeded(_)))
+            ));
+            assert!(matches!(
+                heifer::decode_sequence_frame_with_options(seq, 0, &tight_seq),
+                Err(Error::LimitExceeded(_))
+            ));
+            assert!(matches!(
+                heifer::decode_sequence_reader_frame_with_options(Cursor::new(seq), 0, &tight_seq),
+                Err(ReadError::Heif(Error::LimitExceeded(_)))
+            ));
+            let ok_seq = heifer::Options::new()
+                .with_max_threads(threads)
+                .with_max_memory_bytes(64 * 64 * 256);
+            assert_eq!(
+                heifer::decode_sequence_with_options(seq, &ok_seq)
+                    .unwrap()
+                    .count(),
+                2
+            );
+            assert_eq!(
+                heifer::decode_sequence_reader_with_options(Cursor::new(seq), &ok_seq)
+                    .unwrap()
+                    .count(),
+                2
+            );
+            assert!(heifer::decode_sequence_frame_with_options(seq, 1, &ok_seq).is_ok());
+            assert!(
+                heifer::decode_sequence_reader_frame_with_options(Cursor::new(seq), 1, &ok_seq)
+                    .is_ok()
+            );
+            assert!(matches!(
+                heifer::decode_sequence_with_control(seq, &ok_seq, &cancelled),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(
+                heifer::decode_sequence_reader_with_control(Cursor::new(seq), &ok_seq, &cancelled),
+                Err(ReadError::Heif(Error::Cancelled))
+            ));
+        }
+
+        // Track display size fits `max_pixels` (61x61), but coded HEVC picture is 64x64:
+        // decode-time size error maps to `Error::LimitExceeded`.
+        let odd_limit = heifer::Options::new()
+            .with_max_threads(threads)
+            .with_max_pixels(61 * 61);
+        assert!(matches!(
+            heifer::decode_sequence_with_options(&odd_seq, &odd_limit)
+                .unwrap()
+                .next(),
+            Some(Err(Error::LimitExceeded(_)))
+        ));
+        assert!(matches!(
+            heifer::decode_sequence_reader_with_options(Cursor::new(&odd_seq), &odd_limit)
+                .unwrap()
+                .next(),
+            Some(Err(ReadError::Heif(Error::LimitExceeded(_))))
+        ));
+    }
+
+    // Distinct error taxonomy: sequence-only -> Unsupported, malformed -> Invalid,
+    // over-budget valid file -> LimitExceeded, cancelled -> Cancelled.
+    let seq_only = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/bframes.mp4"),
+    )
+    .unwrap();
+    assert!(matches!(
+        heifer::decode(&seq_only),
+        Err(Error::Unsupported(_))
+    ));
+    let mut zw = HeifWriter::new();
+    let zt = zw.add_image(&spec(0, 0, &grey(64, 32), None));
+    let zg = zw.add_grid(1, 1, 64, 32, &[zt], None, None);
+    zw.set_primary(zg);
+    assert!(matches!(
+        heifer::decode(&zw.finish()),
+        Err(Error::Invalid(_))
+    ));
+}

@@ -464,3 +464,201 @@ fn fused_grid_transforms_match_unfused_and_preserve_real_photos() {
         }
     }
 }
+
+/// Independent checks on fetched real fixtures across alpha, transforms, HDR gain maps,
+/// depth/auxiliary items, metadata, thumbnails, and parity across all public entry points.
+#[test]
+fn real_fixtures_feature_checks_and_entry_point_parity() {
+    use std::io::Cursor;
+
+    let options = heifer::Options::new().with_max_threads(1);
+    let check_parity = |name: &str, bytes: &[u8]| {
+        let info = heifer::read_info(bytes).unwrap_or_else(|e| panic!("{name} info: {e}"));
+        let info_rdr = heifer::read_info_reader(Cursor::new(bytes))
+            .unwrap_or_else(|e| panic!("{name} info_reader: {e}"));
+        assert_eq!(info, info_rdr, "{name}: info parity");
+
+        let meta = heifer::read_metadata(bytes).unwrap_or_else(|e| panic!("{name} meta: {e}"));
+        let meta_rdr = heifer::read_metadata_reader(Cursor::new(bytes))
+            .unwrap_or_else(|e| panic!("{name} meta_reader: {e}"));
+        assert_eq!(meta, meta_rdr, "{name}: metadata parity");
+
+        let full = heifer::decode_with_options(bytes, &options)
+            .unwrap_or_else(|e| panic!("{name} decode: {e}"));
+        assert_eq!(
+            (info.width, info.height, info.bit_depth, info.has_alpha),
+            (full.width, full.height, full.bit_depth, full.has_alpha),
+            "{name}: info vs decode"
+        );
+        assert_eq!(
+            heifer::decode_reader_with_options(Cursor::new(bytes), &options).unwrap(),
+            full,
+            "{name}: reader parity"
+        );
+        let full_8 = heifer::decode_rgba8(bytes, &options).unwrap();
+        assert_eq!(
+            heifer::decode_reader_rgba8(Cursor::new(bytes), &options).unwrap(),
+            full_8,
+            "{name}: rgba8 reader parity"
+        );
+        let srgb_8 = heifer::decode_srgb_rgba8(bytes, &options).unwrap();
+        assert_eq!(
+            heifer::decode_reader_srgb_rgba8(Cursor::new(bytes), &options).unwrap(),
+            srgb_8,
+            "{name}: srgb_rgba8 reader parity"
+        );
+        let region = heifer::Region::new(
+            full.width / 4,
+            full.height / 4,
+            full.width.min(37),
+            full.height.min(29),
+        );
+        let expected_roi = full.crop(region.x, region.y, region.width, region.height);
+        assert_eq!(
+            heifer::decode_region_with_options(bytes, region, &options).unwrap(),
+            expected_roi,
+            "{name}: region parity"
+        );
+        assert_eq!(
+            heifer::decode_reader_region_with_options(Cursor::new(bytes), region, &options)
+                .unwrap(),
+            expected_roi,
+            "{name}: reader region parity"
+        );
+        let preview_opts = heifer::PreviewOptions::new(160, 160).with_decode_options(options);
+        assert_eq!(
+            heifer::decode_preview_rgba8(bytes, &preview_opts).unwrap(),
+            heifer::decode_reader_preview_rgba8(Cursor::new(bytes), &preview_opts).unwrap(),
+            "{name}: preview reader parity"
+        );
+        #[cfg(feature = "image")]
+        {
+            let decoder =
+                heifer::image_crate::HeifDecoder::with_options(Cursor::new(bytes), &options)
+                    .unwrap();
+            let img = image::DynamicImage::from_decoder(decoder).unwrap();
+            assert_eq!(img.width(), full.width, "{name}: image width");
+            assert_eq!(img.height(), full.height, "{name}: image height");
+            if full.bit_depth == 8 {
+                assert_eq!(
+                    img.to_rgba8().as_raw(),
+                    &full_8.data,
+                    "{name}: image pixels"
+                );
+            } else {
+                // On 10- and 12-bit images, `HeifDecoder` yields 16-bit samples while
+                // `decode_rgba8` converts directly at 8 bits (may differ by at most 1).
+                let rgba8 = img.to_rgba8();
+                assert!(
+                    rgba8
+                        .as_raw()
+                        .iter()
+                        .zip(&full_8.data)
+                        .all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "{name}: 10/12-bit image pixels differ by more than 1"
+                );
+            }
+        }
+        full
+    };
+
+    // Alpha, transforms, and metadata photos.
+    for name in [
+        "alpha.heic",
+        "mirrored.heic",
+        "iden_rotated.heic",
+        "real/heif__RGBA_8__128x128.heif",
+        "real/heif__RGBA_10__128x128.heif",
+        "real/heif__LA_8__128x128.heif",
+        "real/heif_other__arrow.heic",
+        "real/heif_other__spatial_photo.heic",
+        "real/heif_special__aux_YCbCr.heic",
+    ] {
+        let Some(bytes) = load(name) else { continue };
+        let img = check_parity(name, &bytes);
+        if name.contains("RGBA_") || name.contains("LA_") {
+            assert!(img.has_alpha, "{name}: expected alpha");
+        }
+    }
+
+    // ISO 21496-1 `tmap` gain map, HDR decoding, and embedded thumbnail on Samsung photo.
+    if let Some(samsung) = load("real/heif_special__aux_YCbCr.heic") {
+        let mt = heifer::Options::new().with_max_threads(4);
+        let gm = heifer::read_gain_map(&samsung)
+            .unwrap()
+            .expect("Samsung ISO 21496-1 gain map");
+        let gm_rdr = heifer::read_gain_map_reader(Cursor::new(&samsung), &mt)
+            .unwrap()
+            .expect("Samsung gain map reader");
+        assert_eq!(gm, gm_rdr);
+        assert!(gm.headroom > 1.0);
+        let hdr =
+            heifer::decode_hdr_with_options(&samsung, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
+        let hdr_rdr = heifer::decode_hdr_reader_with_options(
+            Cursor::new(&samsung),
+            &mt,
+            heifer::APPLE_MAX_HEADROOM,
+        )
+        .unwrap();
+        assert_eq!(hdr, hdr_rdr);
+        assert!(hdr.headroom > 1.0 && !hdr.gain_map_failed);
+        let roi = heifer::Region::new(100, 120, 64, 48);
+        assert_eq!(
+            heifer::decode_hdr_region_with_options(&samsung, roi, &mt, heifer::APPLE_MAX_HEADROOM)
+                .unwrap(),
+            heifer::decode_hdr_reader_region_with_options(
+                Cursor::new(&samsung),
+                roi,
+                &mt,
+                heifer::APPLE_MAX_HEADROOM,
+            )
+            .unwrap()
+        );
+        let thumb = heifer::decode_thumbnail_with_options(&samsung, &mt)
+            .unwrap()
+            .expect("Samsung thumbnail");
+        let thumb_rdr = heifer::decode_thumbnail_reader_with_options(Cursor::new(&samsung), &mt)
+            .unwrap()
+            .expect("Samsung thumbnail reader");
+        assert_eq!(thumb, thumb_rdr);
+    }
+
+    // Auxiliary depth/gain-map items, HDR, thumbnail, and reader parity on iPhone photo.
+    if let Some(pug) = load("real/heif_other__pug.heic") {
+        let mt = heifer::Options::new().with_max_threads(4);
+        assert_eq!(
+            heifer::read_gain_map(&pug).unwrap(),
+            heifer::read_gain_map_reader(Cursor::new(&pug), &mt).unwrap()
+        );
+        let hdr = heifer::decode_hdr_with_options(&pug, &mt, heifer::APPLE_MAX_HEADROOM).unwrap();
+        let hdr_rdr = heifer::decode_hdr_reader_with_options(
+            Cursor::new(&pug),
+            &mt,
+            heifer::APPLE_MAX_HEADROOM,
+        )
+        .unwrap();
+        assert_eq!(hdr, hdr_rdr);
+        let roi = heifer::Region::new(100, 120, 64, 48);
+        assert_eq!(
+            heifer::decode_hdr_region_with_options(&pug, roi, &mt, heifer::APPLE_MAX_HEADROOM)
+                .unwrap(),
+            heifer::decode_hdr_reader_region_with_options(
+                Cursor::new(&pug),
+                roi,
+                &mt,
+                heifer::APPLE_MAX_HEADROOM,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            heifer::decode_thumbnail_with_options(&pug, &mt).unwrap(),
+            heifer::decode_thumbnail_reader_with_options(Cursor::new(&pug), &mt).unwrap()
+        );
+        let aux = heifer::auxiliary_images(&pug).unwrap();
+        assert!(!aux.is_empty(), "expected auxiliary items on pug.heic");
+        for a in aux {
+            let decoded = heifer::decode_auxiliary_with_options(&pug, a.id, &mt).unwrap();
+            assert!(decoded.width > 0 && decoded.height > 0);
+        }
+    }
+}

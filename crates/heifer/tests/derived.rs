@@ -500,3 +500,367 @@ fn identity_images_keep_the_alpha_of_their_source() {
     bytes[at..at + 4].copy_from_slice(b"iden");
     check(&decode(&bytes), (W, H), alpha, |x, y| (x, y));
 }
+
+/// Nested 2×1 grid (256×128) of 2×2 64×64 tiles: regional decoding must keep sibling sub-grid
+/// descriptors available while still reading fewer bytes than a full decode.
+#[test]
+fn nested_grid_region_reader_matches_slice_and_skips_other_subgrid() {
+    let make_subgrid = |writer: &mut HeifWriter, x_off: u32| {
+        let mut tile_ids = Vec::new();
+        for (tx, ty) in [(0, 0), (64, 0), (0, 64), (64, 64)] {
+            let p = picture((x_off + tx, ty), (64, 64), false, luma);
+            let mut spec = p.spec();
+            spec.hidden = true;
+            tile_ids.push(writer.add_image(&spec));
+        }
+        writer.add_hidden_grid(2, 2, 128, 128, &tile_ids, None)
+    };
+    let build = |with_alpha: bool, with_tmap: bool| {
+        fn alpha_wide(x: u32, y: u32) -> u8 {
+            250u8.saturating_sub((x / 2 + y / 2) as u8)
+        }
+        let mut writer = HeifWriter::new();
+        let left = make_subgrid(&mut writer, 0);
+        let right = make_subgrid(&mut writer, 128);
+        let outer = writer.add_grid(1, 2, 256, 128, &[left, right], None, None);
+        if with_alpha {
+            let a = picture((0, 0), (256, 128), true, alpha_wide);
+            writer.add_alpha(outer, &a.spec());
+        }
+        if with_tmap {
+            let map = picture((0, 0), (128, 64), true, alpha_wide);
+            let map_id = writer.add_image(&map.spec());
+            let mut payload = Vec::with_capacity(62);
+            payload.push(0); // tmap version
+            payload.extend_from_slice(&0u16.to_be_bytes()); // min metadata version
+            payload.extend_from_slice(&0u16.to_be_bytes()); // writer version
+            payload.push(0x40); // single channel, use_base_color_space
+            payload.extend_from_slice(&0u32.to_be_bytes()); // base headroom 0/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&2u32.to_be_bytes()); // alternate headroom 2/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&0i32.to_be_bytes()); // min 0/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&2i32.to_be_bytes()); // max 2/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&1u32.to_be_bytes()); // gamma 1/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&0i32.to_be_bytes()); // base offset 0/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            payload.extend_from_slice(&0i32.to_be_bytes()); // alternate offset 0/1
+            payload.extend_from_slice(&1u32.to_be_bytes());
+            let tmap = writer.add_exif(outer, &payload);
+            writer.add_reference(*b"dimg", tmap, &[outer, map_id]);
+            writer.set_primary(outer);
+            let mut bytes = writer.finish();
+            let at = bytes.windows(4).position(|t| t == b"Exif").unwrap();
+            bytes[at..at + 4].copy_from_slice(b"tmap");
+            return bytes;
+        }
+        writer.set_primary(outer);
+        writer.finish()
+    };
+
+    let options = Options::new().with_max_threads(1);
+    let regions = [
+        Region::new(0, 0, 17, 13),
+        Region::new(239, 0, 17, 13),
+        Region::new(0, 115, 17, 13),
+        Region::new(239, 115, 17, 13),
+        Region::new(118, 56, 20, 16),
+    ];
+
+    for (with_alpha, with_tmap) in [(false, false), (true, false), (false, true)] {
+        let bytes = build(with_alpha, with_tmap);
+        let full = heifer::decode_with_options(&bytes, &options).unwrap();
+        let full_8 = heifer::decode_rgba8(&bytes, &options).unwrap();
+        let full_srgb = heifer::decode_srgb_with_options(&bytes, &options).unwrap();
+        let full_srgb8 = heifer::decode_srgb_rgba8(&bytes, &options).unwrap();
+        let full_hdr = heifer::decode_hdr_with_options(&bytes, &options, 4.0).unwrap();
+
+        let mut full_reader = Counted(Cursor::new(&bytes), 0);
+        assert_eq!(
+            heifer::decode_reader_with_options(&mut full_reader, &options).unwrap(),
+            full
+        );
+
+        for region in regions {
+            let expected = full.crop(region.x, region.y, region.width, region.height);
+            let expected_8 = full_8.crop(region.x, region.y, region.width, region.height);
+            let expected_srgb = full_srgb.crop(region.x, region.y, region.width, region.height);
+            let expected_srgb8 = full_srgb8.crop(region.x, region.y, region.width, region.height);
+
+            assert_eq!(
+                heifer::decode_region_with_options(&bytes, region, &options).unwrap(),
+                expected
+            );
+            let mut roi_reader = Counted(Cursor::new(&bytes), 0);
+            assert_eq!(
+                heifer::decode_reader_region_with_options(&mut roi_reader, region, &options)
+                    .unwrap(),
+                expected
+            );
+            if !with_alpha && region.x >= 128 {
+                assert!(
+                    roi_reader.1 < full_reader.1,
+                    "expected partial read on second sub-grid ({} vs {})",
+                    roi_reader.1,
+                    full_reader.1
+                );
+            }
+            assert_eq!(
+                heifer::decode_region_rgba8(&bytes, region, &options).unwrap(),
+                expected_8
+            );
+            assert_eq!(
+                heifer::decode_reader_region_rgba8(Cursor::new(&bytes), region, &options).unwrap(),
+                expected_8
+            );
+            assert_eq!(
+                heifer::decode_region_srgb_with_options(&bytes, region, &options).unwrap(),
+                expected_srgb
+            );
+            assert_eq!(
+                heifer::decode_reader_region_srgb_with_options(
+                    Cursor::new(&bytes),
+                    region,
+                    &options
+                )
+                .unwrap(),
+                expected_srgb
+            );
+            assert_eq!(
+                heifer::decode_region_srgb_rgba8(&bytes, region, &options).unwrap(),
+                expected_srgb8
+            );
+            assert_eq!(
+                heifer::decode_reader_region_srgb_rgba8(Cursor::new(&bytes), region, &options)
+                    .unwrap(),
+                expected_srgb8
+            );
+            let hdr_slice =
+                heifer::decode_hdr_region_with_options(&bytes, region, &options, 4.0).unwrap();
+            let hdr_reader = heifer::decode_hdr_reader_region_with_options(
+                Cursor::new(&bytes),
+                region,
+                &options,
+                4.0,
+            )
+            .unwrap();
+            assert_eq!(hdr_slice, hdr_reader);
+            assert_eq!(
+                (hdr_slice.width, hdr_slice.height),
+                (region.width, region.height)
+            );
+            if !with_tmap {
+                let mut cropped_hdr =
+                    Vec::with_capacity((region.width * region.height * 3) as usize);
+                for y in region.y..region.y + region.height {
+                    let row = (y as usize * full_hdr.width as usize + region.x as usize) * 3;
+                    cropped_hdr
+                        .extend_from_slice(&full_hdr.data[row..row + region.width as usize * 3]);
+                }
+                assert_eq!(hdr_slice.data, cropped_hdr);
+            }
+        }
+    }
+}
+
+/// Limited-range monochrome alpha planes must expand identically under single images, grids,
+/// nested grids, `iden` wrappers, premultiplied grids, regions and previews.
+#[test]
+fn limited_range_alpha_matches_across_all_layouts() {
+    use heifer_hevc_enc::encoder::{ChromaFormat, CodingOptions, encode_picture_with};
+
+    let limited_alpha = |at: (u32, u32), size: (u32, u32)| -> Picture {
+        let y: Vec<u8> = (0..size.0 * size.1)
+            .map(|i| {
+                let (x, y) = (at.0 + i % size.0, at.1 + i / size.0);
+                if x < 8 {
+                    16
+                } else if x >= W - 8 {
+                    235
+                } else {
+                    (57 + ((x + y) % 161)) as u8
+                }
+            })
+            .collect();
+        let coding = CodingOptions::new(ChromaFormat::Monochrome, true);
+        let config = EncoderConfig::default().with_full_range(false);
+        let picture = encode_picture_with(
+            size.0,
+            size.1,
+            Planes {
+                y: &y,
+                chroma: None,
+            },
+            &coding,
+            &config,
+        )
+        .unwrap();
+        Picture {
+            picture,
+            plane: true,
+        }
+    };
+    let alpha_tiles = |writer: &mut HeifWriter| -> Vec<ItemId> {
+        [(0, 0), (TILE.0, 0), (0, TILE.1), TILE]
+            .into_iter()
+            .map(|at| {
+                let tile = limited_alpha(at, TILE);
+                let mut spec = tile.spec();
+                spec.auxiliary_type = None;
+                spec.hidden = true;
+                writer.add_image(&spec)
+            })
+            .collect()
+    };
+
+    let whole = picture((0, 0), (W, H), false, luma);
+    let single_alpha = limited_alpha((0, 0), (W, H));
+
+    // 1. Single image + limited-range monochrome alpha.
+    let single_file = {
+        let mut writer = HeifWriter::new();
+        let img = writer.add_image(&whole.spec());
+        writer.add_alpha(img, &single_alpha.spec());
+        writer.set_primary(img);
+        writer.finish()
+    };
+    // 2. Grid image + single limited-range monochrome alpha.
+    let grid_single_alpha = {
+        let mut writer = HeifWriter::new();
+        let c_tiles = add_tiles(&mut writer, &tiles(false));
+        let grid = writer.add_grid(2, 2, W, H, &c_tiles, None, None);
+        writer.add_alpha(grid, &single_alpha.spec());
+        writer.set_primary(grid);
+        writer.finish()
+    };
+    // 3. Grid image + grid limited-range monochrome alpha.
+    let grid_grid_alpha = {
+        let mut writer = HeifWriter::new();
+        let c_tiles = add_tiles(&mut writer, &tiles(false));
+        let a_tiles = alpha_tiles(&mut writer);
+        let grid = writer.add_grid(2, 2, W, H, &c_tiles, None, None);
+        let a_grid = writer.add_grid(2, 2, W, H, &a_tiles, None, Some(ALPHA_URN));
+        writer.add_reference(*b"auxl", a_grid, &[grid]);
+        writer.set_primary(grid);
+        writer.finish()
+    };
+    // 4. `iden` primary wrapping a grid with a limited-range monochrome alpha grid.
+    let grid_iden_alpha = {
+        let mut writer = HeifWriter::new();
+        let c_tiles = add_tiles(&mut writer, &tiles(false));
+        let grid = writer.add_grid(2, 2, W, H, &c_tiles, None, None);
+        let a_tiles = alpha_tiles(&mut writer);
+        let a_grid = writer.add_grid(2, 2, W, H, &a_tiles, None, Some(ALPHA_URN));
+        let iden = writer.add_exif(grid, &[]);
+        writer.add_reference(*b"dimg", iden, &[grid]);
+        writer.add_reference(*b"auxl", a_grid, &[grid]);
+        writer.set_primary(iden);
+        let mut bytes = writer.finish();
+        let at = bytes.windows(4).position(|t| t == b"Exif").unwrap();
+        bytes[at..at + 4].copy_from_slice(b"iden");
+        bytes
+    };
+    // 5. Premultiplied grid + limited-range monochrome alpha.
+    let prem_grid = {
+        let mut writer = HeifWriter::new();
+        let c_tiles = add_tiles(&mut writer, &tiles(false));
+        let a_tiles = alpha_tiles(&mut writer);
+        let grid = writer.add_grid(2, 2, W, H, &c_tiles, None, None);
+        let a_grid = writer.add_grid(2, 2, W, H, &a_tiles, None, Some(ALPHA_URN));
+        writer.add_reference(*b"auxl", a_grid, &[grid]);
+        writer.add_reference(*b"prem", grid, &[a_grid]);
+        writer.set_primary(grid);
+        writer.finish()
+    };
+
+    let expected_alpha: Vec<u8> = heifer::decode_rgba8(&single_file, &Options::new())
+        .unwrap()
+        .data
+        .chunks_exact(4)
+        .map(|p| p[3])
+        .collect();
+    assert_eq!(expected_alpha.iter().copied().min(), Some(0));
+    assert_eq!(expected_alpha.iter().copied().max(), Some(255));
+
+    for (name, bytes) in [
+        ("single", &single_file),
+        ("grid+single_alpha", &grid_single_alpha),
+        ("grid+grid_alpha", &grid_grid_alpha),
+        ("iden(grid+grid_alpha)", &grid_iden_alpha),
+    ] {
+        for threads in [1, 4] {
+            let options = Options::new().with_max_threads(threads);
+            let img8 = heifer::decode_rgba8(bytes, &options).unwrap();
+            let got_alpha: Vec<u8> = img8.data.chunks_exact(4).map(|p| p[3]).collect();
+            assert_eq!(got_alpha, expected_alpha, "{name} ({threads}T)");
+            let region = Region::new(0, 0, W, H);
+            let roi = heifer::decode_region_rgba8(bytes, region, &options).unwrap();
+            assert_eq!(
+                roi.data.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(),
+                expected_alpha,
+                "{name} region ({threads}T)"
+            );
+            let roi_rdr =
+                heifer::decode_reader_region_rgba8(Cursor::new(bytes), region, &options).unwrap();
+            assert_eq!(roi_rdr.data, roi.data, "{name} reader region ({threads}T)");
+            let preview_opts = PreviewOptions::new(W, H)
+                .with_decode_options(options)
+                .with_to_srgb(false);
+            let preview = heifer::decode_preview_rgba8(bytes, &preview_opts).unwrap();
+            assert_eq!(
+                preview
+                    .data
+                    .chunks_exact(4)
+                    .map(|p| p[3])
+                    .collect::<Vec<_>>(),
+                expected_alpha,
+                "{name} preview ({threads}T)"
+            );
+        }
+    }
+
+    let prem = heifer::decode_rgba8(&prem_grid, &Options::new()).unwrap();
+    for px in prem.data.chunks_exact(4) {
+        if px[3] == 0 {
+            assert_eq!(
+                &px[..3],
+                &[0, 0, 0],
+                "transparent edge must unpremultiply to 0"
+            );
+        }
+    }
+    let prem_alpha: Vec<u8> = prem.data.chunks_exact(4).map(|p| p[3]).collect();
+    assert_eq!(prem_alpha, expected_alpha);
+}
+
+/// When only one tile of a grid carries an alpha plane, `decode_region` reports `has_alpha`
+/// for the whole image (matching `read_info`, `decode` and `Image::crop`).
+#[test]
+fn partial_tile_alpha_keeps_image_has_alpha_on_opaque_regions() {
+    let mut writer = HeifWriter::new();
+    let c_tiles = add_tiles(&mut writer, &tiles(false));
+    let a_tile = picture((0, 0), TILE, true, alpha);
+    writer.add_alpha(c_tiles[0], &a_tile.spec());
+    let grid = writer.add_grid(2, 2, W, H, &c_tiles, None, None);
+    writer.set_primary(grid);
+    let bytes = writer.finish();
+
+    let options = Options::new();
+    let full = heifer::decode_rgba8(&bytes, &options).unwrap();
+    assert!(full.has_alpha);
+    for region in [
+        Region::new(TILE.0 + 4, TILE.1 + 4, 20, 16),
+        Region::new(W + 10, H + 10, 10, 10),
+    ] {
+        let expected = full.crop(region.x, region.y, region.width, region.height);
+        assert!(expected.has_alpha);
+        let roi = heifer::decode_region_rgba8(&bytes, region, &options).unwrap();
+        let roi_rdr =
+            heifer::decode_reader_region_rgba8(Cursor::new(&bytes), region, &options).unwrap();
+        assert_eq!(roi, expected);
+        assert_eq!(roi_rdr, expected);
+    }
+}
