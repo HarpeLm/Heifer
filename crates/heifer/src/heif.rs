@@ -785,7 +785,7 @@ impl HevcConfigCache {
         if let Some(entry) = slot.entry.get() {
             return Ok(match entry {
                 CachedEntry::Parsed(c) => CacheLookup::Hit(idx, config, c),
-                CachedEntry::Failed(e) => CacheLookup::Failed(*e),
+                CachedEntry::Failed(e) => CacheLookup::Failed(e.clone()),
             });
         }
         let cancel_flag = control.map(DecodeControl::cancel_flag);
@@ -805,7 +805,7 @@ impl HevcConfigCache {
         let entry = slot.entry.get().expect("slot initialized");
         Ok(match entry {
             CachedEntry::Parsed(c) => CacheLookup::Hit(idx, config, c),
-            CachedEntry::Failed(e) => CacheLookup::Failed(*e),
+            CachedEntry::Failed(e) => CacheLookup::Failed(e.clone()),
         })
     }
 }
