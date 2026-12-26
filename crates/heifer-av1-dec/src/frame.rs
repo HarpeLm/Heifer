@@ -372,6 +372,17 @@ impl FrameHeader {
         seq: &SequenceHeader,
         refs: &RefHeaders,
     ) -> Result<(Self, usize), Error> {
+        let hints = std::array::from_fn(|i| refs[i].as_ref().map_or(0, |h| h.order_hint));
+        Self::parse_with_hints(obu, seq, refs, &hints)
+    }
+
+    /// §7.8 uses all eight order hints, even when mark_ref_frames cleared RefValid.
+    pub(crate) fn parse_with_hints(
+        obu: &Obu<'_>,
+        seq: &SequenceHeader,
+        refs: &RefHeaders,
+        ref_order_hints: &[u32; 8],
+    ) -> Result<(Self, usize), Error> {
         let mut r = BitReader::new(obu.payload);
         let end = |r: &mut BitReader<'_>| -> Result<usize, Error> {
             // A frame header OBU ends with trailing bits; in a frame OBU the tile group starts at
@@ -551,7 +562,7 @@ impl FrameHeader {
             let short_signaling = seq.enable_order_hint && r.flag()?;
             if short_signaling {
                 let (last, gold) = (r.f(3)? as u8, r.f(3)? as u8);
-                ref_frame_idx = set_frame_refs(seq, &working_refs, order_hint, last, gold);
+                ref_frame_idx = set_frame_refs(seq, ref_order_hints, order_hint, last, gold);
             }
             for (i, idx) in ref_frame_idx.iter_mut().enumerate() {
                 if !short_signaling {
@@ -791,7 +802,7 @@ impl FrameHeader {
 /// The set frame refs process (§7.8): `ref_frame_idx` from `last_frame_idx` and `gold_frame_idx`.
 fn set_frame_refs(
     seq: &SequenceHeader,
-    refs: &RefHeaders,
+    ref_order_hints: &[u32; 8],
     order_hint: u32,
     last: u8,
     gold: u8,
@@ -803,13 +814,7 @@ fn set_frame_refs(
     used[usize::from(last)] = true;
     used[usize::from(gold)] = true;
     let cur = 1i32 << (seq.order_hint_bits - 1);
-    let shifted: [i32; 8] = std::array::from_fn(|i| {
-        cur + relative_dist(
-            seq,
-            refs[i].as_ref().map_or(0, |h| h.order_hint),
-            order_hint,
-        )
-    });
+    let shifted = ref_order_hints.map(|hint| cur + relative_dist(seq, hint, order_hint));
     // The unused slot backward (hint >= cur) or forward of the current frame with the latest or
     // the earliest hint; ties go to the last slot when looking for the latest, the first otherwise.
     let find = |used: &[bool; 8], backward: bool, latest: bool| -> i32 {
@@ -1976,6 +1981,15 @@ pub(crate) mod tests {
             FrameHeader::parse_with_refs(&header_obu(&pack(&inter_stale)), &seq, &refs),
             Err(Error::Invalid("reference to an empty slot"))
         );
+    }
+
+    #[test]
+    fn short_signaling_uses_order_hints_before_slot_invalidation() {
+        let seq = error_resilient_sequence(false, 0, 0);
+        // At hint 130, 0 wraps to a future hint and would select slot 7 as ALTREF.
+        let hints = [129, 128, 127, 126, 125, 124, 123, 122];
+        let slots = set_frame_refs(&seq, &hints, 130, 0, 1);
+        assert_eq!(slots, [0, 2, 3, 1, 4, 5, 6]);
     }
 
     #[test]
