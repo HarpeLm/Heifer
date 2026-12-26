@@ -508,3 +508,23 @@ fn gif_loops_and_pixels_match_gif2webp() {
         );
     }
 }
+
+#[test]
+fn long_delays_reach_animated_png() {
+    let dir = folder("webp-long-delays");
+    for i in 0..2 {
+        picture(i * 9, false)
+            .save(dir.join(format!("f{i}.png")))
+            .unwrap();
+    }
+    run(&dir, "f0.png f1.png slow.webp --fps 0.01");
+    run(&dir, "slow.webp slow.apng --frames");
+    let file = std::io::BufReader::new(std::fs::File::open(dir.join("slow.apng")).unwrap());
+    let mut reader = png::Decoder::new(file).read_info().unwrap();
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+    for _ in 0..2 {
+        reader.next_frame(&mut buffer).unwrap();
+        let control = reader.info().frame_control().unwrap();
+        assert_eq!((control.delay_num, control.delay_den), (100, 1));
+    }
+}
