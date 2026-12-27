@@ -114,6 +114,9 @@ fn idct<const N: usize>(
 }
 
 /// Eight rows of four columns after the first pass, transposed.
+///
+/// Out of `black_box`, LLVM does not know that all of `e` can be read, and reads what it needs: or it
+/// reads four values from the second of a row, which waits for the writes of two rows.
 #[inline(never)]
 fn store_columns(
     e: &[V4; 8],
@@ -122,6 +125,7 @@ fn store_columns(
     g2: &mut [i16; 8],
     g3: &mut [i16; 8],
 ) {
+    let e = black_box(e);
     let (g0, g1) = (g0.as_chunks_mut::<4>().0, g1.as_chunks_mut::<4>().0);
     let (g2, g3) = (g2.as_chunks_mut::<4>().0, g3.as_chunks_mut::<4>().0);
     for (y, e) in e.as_chunks::<4>().0.iter().enumerate() {
