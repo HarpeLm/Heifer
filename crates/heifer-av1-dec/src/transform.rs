@@ -111,7 +111,9 @@ impl Value<false> for i16 {
 
     #[inline(always)]
     fn mul(a: Self, c: i32, b: Self, s: i32) -> Self {
-        round2(i32::from(a) * c + i32::from(b) * s, 12) as i16
+        // A valid stream never leaves 16 bits here; other decoders saturate those that do.
+        round2(i32::from(a) * c + i32::from(b) * s, 12).clamp(i16::MIN.into(), i16::MAX.into())
+            as i16
     }
 
     #[inline(always)]
@@ -1902,6 +1904,13 @@ mod tests {
         assert_eq!(<i16 as Value<false>>::mul4(v, [4096, 1, 0, 0]), i16::MAX);
         assert_eq!(<i16 as Value<false>>::mul4(v, [4096, 2, 0, 0]), i16::MAX);
         assert_eq!(<i16 as Value<false>>::mul4(v, [-4096, 0, 0, 0]), -i16::MAX);
+    }
+
+    #[test]
+    fn a_rotation_above_16_bits_saturates() {
+        let mul = <i16 as Value<false>>::mul;
+        assert_eq!(mul(i16::MAX, 2896, i16::MAX, 2896), i16::MAX);
+        assert_eq!(mul(i16::MIN, 2896, i16::MIN, 2896), i16::MIN);
     }
 
     #[test]
