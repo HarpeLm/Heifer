@@ -8,6 +8,7 @@
 //! and luma QPs (prediction of the QP from neighbours).
 
 use std::hint::select_unpredictable;
+use std::ops::Range;
 
 use crate::bitreader::BitReader;
 use crate::cabac::ArithmeticDecoder;
@@ -434,7 +435,7 @@ impl<'a> Picture<'a> {
         self.sao[cx as usize] = above.sao[cx as usize];
     }
 
-    fn above_columns(&self, cx: u32) -> std::ops::Range<usize> {
+    fn above_columns(&self, cx: u32) -> Range<usize> {
         let size = self.sps.ctb_size() as usize / 4;
         let start = cx as usize * size;
         start..(start + size).min(self.w4)
@@ -498,15 +499,38 @@ impl<'a> Picture<'a> {
             (size as usize).div_ceil(4),
         );
         let h4 = pic.slice_marks.len() / w4;
-        let x4_end = (x4 + n4).min(w4);
-        if x4 >= x4_end {
-            return;
+        let (columns, rows) = (x4..(x4 + n4).min(w4), y4..(y4 + n4).min(h4));
+        fill_units(grid_sel(pic), w4, columns, rows, v);
+    }
+}
+
+/// Writes `v` in some columns and rows of `grid`, which is `width` wide. The blocks are small: a loop
+/// by size is faster than a call to fill each row.
+pub(crate) fn fill_units<T: Copy>(
+    grid: &mut [T],
+    width: usize,
+    columns: Range<usize>,
+    rows: Range<usize>,
+    v: T,
+) {
+    fn fill<const N: usize, T: Copy>(rows: std::slice::ChunksMut<'_, T>, v: T) {
+        for row in rows {
+            *row.first_chunk_mut().expect("the columns of a row") = [v; N];
         }
-        let grid = grid_sel(pic);
-        for yy in y4..(y4 + n4).min(h4) {
-            let row = yy * w4;
-            grid[row + x4..row + x4_end].fill(v);
-        }
+    }
+    if columns.is_empty() || rows.is_empty() {
+        return;
+    }
+    let n = columns.len();
+    let first = rows.start * width + columns.start;
+    let rows = grid[first..(rows.end - 1) * width + columns.end].chunks_mut(width);
+    match n {
+        1 => fill::<1, T>(rows, v),
+        2 => fill::<2, T>(rows, v),
+        4 => fill::<4, T>(rows, v),
+        8 => fill::<8, T>(rows, v),
+        16 => fill::<16, T>(rows, v),
+        _ => rows.for_each(|row| row[..n].fill(v)),
     }
 }
 
