@@ -481,6 +481,18 @@ pub(crate) struct Scratch<S: Sample> {
     first: Vec<i16>,
     /// A block before it is stored as samples.
     block: Vec<i16>,
+    warp: WarpScratch<S>,
+}
+
+/// What [`warp`] makes of 8×8 samples, kept from block to block: setting it to 0 takes as long as
+/// a filter.
+#[derive(Default)]
+struct WarpScratch<S: Sample> {
+    /// 15 rows and columns, and a last one that nothing uses.
+    centered: [[S::Centered; 16]; 16],
+    columns: [[i16; 16]; 8],
+    first: [[i16; 8]; 15],
+    rows: [[i16; 8]; 8],
 }
 
 /// The rounding of a sequence's bit depth: `InterRound0`, and the bits that are left after both
@@ -1099,6 +1111,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
         window,
         first,
         block,
+        ..
     } = scratch;
     let round0 = 1 << (d.round0 - 2);
     let shift1 = K::round1(d) - 1;
@@ -1178,11 +1191,13 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
     out_stride: usize,
     scratch: &mut Scratch<S>,
 ) {
-    // 15 rows and columns, and a last one that nothing uses.
-    let mut centered = [[S::Centered::default(); 16]; 16];
-    let mut columns = [[0i16; 16]; 8];
-    let mut first = [[0i16; 8]; 15];
-    let mut rows = [[0; 8]; 8];
+    let Scratch { window, warp, .. } = scratch;
+    let WarpScratch {
+        centered,
+        columns,
+        first,
+        rows,
+    } = warp;
     let shift = K::round1(d);
     let round = (1 << (shift - 1)) - (K::BIAS << shift);
     for y8 in (0..h).step_by(8) {
@@ -1196,10 +1211,10 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             let near = |v: i64, last: i32| (v >> 16).clamp(-16, i64::from(last) + 16) as i32;
             let (ix4, sx4) = (near(x4, src.last_x), (x4 & 0xffff) as i32);
             let (iy4, sy4) = (near(y4, src.last_y), (y4 & 0xffff) as i32);
-            for rows in src.by_band(iy4 - 7, 15) {
-                let (y, h) = (iy4 - 7 + rows.start as i32, rows.len());
-                let (samples, stride) = src.window(ix4 - 7, y, 16, h, &mut scratch.window);
-                for (out, row) in centered[rows].iter_mut().zip(samples.chunks(stride)) {
+            for run in src.by_band(iy4 - 7, 15) {
+                let (y, h) = (iy4 - 7 + run.start as i32, run.len());
+                let (samples, stride) = src.window(ix4 - 7, y, 16, h, window);
+                for (out, row) in centered[run].iter_mut().zip(samples.chunks(stride)) {
                     let row: &[S; 16] = row.first_chunk().expect("16 samples");
                     *out = row.map(Lanes::centered);
                 }
@@ -1208,14 +1223,14 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             let sv = sy4 - 4 * delta - 4 * gamma;
             if beta == 0 && gamma == 0 {
                 let round0 = (1 << (d.round0 - 1), d.round0);
-                warp_horizontal_same::<S>(&centered, sh, alpha, round0, &mut first);
-                warp_vertical_same(&first, sv, delta, (round, shift), &mut rows);
+                warp_horizontal_same::<S>(centered, sh, alpha, round0, first);
+                warp_vertical_same(first, sv, delta, (round, shift), rows);
             } else {
-                warp_horizontal::<S>(&centered, sh, alpha, beta, d.round0, &mut columns);
-                warp_vertical(&columns, sv, gamma, delta, (round, shift), &mut rows);
+                warp_horizontal::<S>(centered, sh, alpha, beta, d.round0, columns);
+                warp_vertical(columns, sv, gamma, delta, (round, shift), rows);
             }
             let out = &mut out[y8 * out_stride + x8..];
-            K::put(&rows, d.max, out, out_stride);
+            K::put(rows, d.max, out, out_stride);
         }
     }
 }
