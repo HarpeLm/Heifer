@@ -23,10 +23,34 @@ pub(crate) trait Lane:
     + Mul<Output = Self>
     + Shr<u8, Output = Self>
 {
+    /// A sample, which fits.
+    fn of(v: i32) -> Self;
+    fn int(self) -> i32;
 }
 
-impl Lane for i16 {}
-impl Lane for i32 {}
+impl Lane for i16 {
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v as Self
+    }
+
+    #[inline(always)]
+    fn int(self) -> i32 {
+        self.into()
+    }
+}
+
+impl Lane for i32 {
+    #[inline(always)]
+    fn of(v: i32) -> Self {
+        v
+    }
+
+    #[inline(always)]
+    fn int(self) -> i32 {
+        self
+    }
+}
 
 /// A number for intra prediction: `u16` holds every sum up to 10 bits per sample, twice as many
 /// in a vector, `i32` those of any picture.
@@ -91,10 +115,6 @@ enum Prediction<'a> {
 
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
 pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
-    /// The narrowest type in which the filters of deblocking do not overflow.
-    type Lane: Lane;
-    fn lane(self) -> Self::Lane;
-    fn from_lane(v: Self::Lane) -> Self;
     fn to_i32(self) -> i32;
     fn from_clamped(v: i32, max: i32) -> Self;
     /// The sample of a prediction and of a residual, of at most `max`, less than 2^15.
@@ -139,18 +159,6 @@ fn sao_eo_row_scalar<T: PlaneSample>(
 }
 
 impl PlaneSample for u8 {
-    type Lane = i16;
-
-    #[inline(always)]
-    fn lane(self) -> i16 {
-        i16::from(self)
-    }
-
-    #[inline(always)]
-    fn from_lane(v: i16) -> Self {
-        v as u8
-    }
-
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -216,18 +224,6 @@ impl PlaneSample for u8 {
 }
 
 impl PlaneSample for u16 {
-    type Lane = i32;
-
-    #[inline(always)]
-    fn lane(self) -> i32 {
-        i32::from(self)
-    }
-
-    #[inline(always)]
-    fn from_lane(v: i32) -> Self {
-        v as u16
-    }
-
     #[inline(always)]
     fn to_i32(self) -> i32 {
         i32::from(self)
@@ -264,7 +260,29 @@ impl PlaneSample for u16 {
 
     #[inline]
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32) {
-        sao_eo_row_scalar(dst, src, a, b, eo, max);
+        if max >= 1 << 14 {
+            sao_eo_row_scalar(dst, src, a, b, eo, max);
+            return;
+        }
+        let ([e0, e1, e2, e3], max) = (eo, max as i16);
+        for (((d, &v), &av), &bv) in dst.iter_mut().zip(src).zip(a).zip(b) {
+            let [v, a, b] = [v, av, bv].map(|v| v as i16);
+            let c = (i16::from(v > a) - i16::from(v < a)) + (i16::from(v > b) - i16::from(v < b));
+            let mut off = 0;
+            if c == -2 {
+                off = e0;
+            }
+            if c == -1 {
+                off = e1;
+            }
+            if c == 1 {
+                off = e2;
+            }
+            if c == 2 {
+                off = e3;
+            }
+            *d = (v + off).clamp(0, max) as u16;
+        }
     }
 }
 
