@@ -10,7 +10,7 @@
 **Fixed**
 
 - **AV1 streams at the limits of the format (`heifer-av1-dec`)**: every stream of the Argon suite for the main, high and professional profiles, 2763 of them, now decodes to its reference MD5, on one thread, on four, and with `decode_ahead`. Before, 846 did: the others, made to reach the corners of the standard, gave wrong pixels or an error. This concerns very large coefficients, film grain taken from a picture that shows none, references that a stream drops, segment numbers of skipped blocks, and temporal units without a picture of the chosen layers, for which `FrameParser::parse` returns an empty vector.
-- **Coefficients out of range in AV1 (`heifer-av1-dec`)**: damaged streams, or streams of careless encoders, whose transforms overflow give the same pixels as dav1d and libaom.
+- **Coefficients out of range in AV1 (`heifer-av1-dec`)**: damaged streams, or streams of careless encoders, whose transforms overflow give the same pixels as dav1d on ARM, and nearly always as libaom. The standard forbids such streams, and dav1d itself gives other pixels on x86-64.
 - **Narrow AV1 pictures with super-resolution (`heifer-av1-dec`)**: those less than 32 samples wide came out wrong, in ordinary files of aomenc too.
 - **Frames lost without an error in damaged AV1 streams (`heifer-av1-dec`)**: a frame whose only header is marked as a copy was skipped. It is now read, as dav1d does.
 - **Same answer from memory and from a reader (`heifer`)**: in damaged files, a box too short for its own header ended the file in memory, but functions that take a reader went on after it, and could give another brand and file kind.
