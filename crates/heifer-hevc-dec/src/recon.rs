@@ -2192,79 +2192,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let shu = sh as usize;
             let x4_left = ((x0u - 1) * swu) >> 2;
             let y4_above = ((y0u - 1) * shu) >> 2;
-            let addr = self.slice_mark;
-            let try_fast = |refs: &mut [V]| -> bool {
-                if self.decoded[y4_above * self.w4 + x4_left] != addr {
-                    return false;
-                }
-                let tx0 = (x0u * swu) >> 2;
-                let tx1 = ((x0u + n - 1) * swu) >> 2;
-                let top_row_decoded = &self.decoded[y4_above * self.w4..];
-                if top_row_decoded[tx0..=tx1].iter().any(|&v| v != addr) {
-                    return false;
-                }
-                let ty0 = (y0u * shu) >> 2;
-                let ty1 = ((y0u + n - 1) * shu) >> 2;
-                for y4 in ty0..=ty1 {
-                    if self.decoded[y4 * self.w4 + x4_left] != addr {
-                        return false;
-                    }
-                }
-                let tx2 = ((x0u + n) * swu) >> 2;
-                let tx3 = ((x0u + 2 * n - 1) * swu) >> 2;
-                let mut tr_all = true;
-                let mut tr_none = true;
-                for &v in &top_row_decoded[tx2..=tx3] {
-                    let is = v == addr;
-                    tr_all &= is;
-                    tr_none &= !is;
-                }
-                if !tr_all && !tr_none {
-                    return false;
-                }
-                let ty2 = ((y0u + n) * shu) >> 2;
-                let ty3 = ((y0u + 2 * n - 1) * shu) >> 2;
-                let mut bl_all = true;
-                let mut bl_none = true;
-                for y4 in ty2..=ty3 {
-                    let is = self.decoded[y4 * self.w4 + x4_left] == addr;
-                    bl_all &= is;
-                    bl_none &= !is;
-                }
-                if !bl_all && !bl_none {
-                    return false;
-                }
-                let first = if bl_all { 0 } else { n };
-                let column = plane[y0u * stride + x0u - 1..].chunks(stride);
-                for (r, row) in refs[first..2 * n].iter_mut().rev().zip(column) {
-                    *r = V::new(row[0].to_i32());
-                }
-                if !bl_all {
-                    let fill_bl = refs[n];
-                    refs[..n].fill(fill_bl);
-                }
-                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
-                let row_above = (y0u - 1) * stride + x0u;
-                for (dst, &v) in refs[2 * n + 1..3 * n + 1]
-                    .iter_mut()
-                    .zip(&plane[row_above..row_above + n])
-                {
-                    *dst = V::new(v.to_i32());
-                }
-                if tr_all {
-                    for (dst, &v) in refs[3 * n + 1..4 * n + 1]
-                        .iter_mut()
-                        .zip(&plane[row_above + n..row_above + 2 * n])
-                    {
-                        *dst = V::new(v.to_i32());
-                    }
-                } else {
-                    let fill_tr = refs[3 * n];
-                    refs[3 * n + 1..4 * n + 1].fill(fill_tr);
-                }
-                true
+            let (at, sub) = ((x0u, y0u), (swu, shu));
+            let done = match n {
+                4 => self.near_references::<4, V>(plane, stride, at, sub, refs),
+                8 => self.near_references::<8, V>(plane, stride, at, sub, refs),
+                16 => self.near_references::<16, V>(plane, stride, at, sub, refs),
+                _ => self.near_references::<32, V>(plane, stride, at, sub, refs),
             };
-            if try_fast(refs) {
+            if done {
                 return;
             }
             let mut all_avail = true;
@@ -2389,6 +2324,69 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 }
             }
         }
+    }
+
+    /// The reference samples of an `N`×`N` block which has all those next to it, and on each side
+    /// all or none of the `N` that follow: most blocks. False for the others, `refs` being then
+    /// anything.
+    fn near_references<const N: usize, V: Sum>(
+        &self,
+        plane: &[F::Sample],
+        stride: usize,
+        (x0, y0): (usize, usize),
+        (sw, sh): (usize, usize),
+        refs: &mut [V],
+    ) -> bool {
+        let refs = &mut refs[..4 * N + 1];
+        let (x4, y4) = (|x: usize| (x * sw) >> 2, |y: usize| (y * sh) >> 2);
+        let present = |&mark: &u8| mark == self.slice_mark;
+        // Whether `count` units, one every `step`, are present, if they are alike.
+        let alike = |mut at: usize, step: usize, count: usize| {
+            let first = present(&self.decoded[at]);
+            for _ in 1..count {
+                at += step;
+                if present(&self.decoded[at]) != first {
+                    return None;
+                }
+            }
+            Some(first)
+        };
+        let (left, w4) = (x4(x0 - 1), self.w4);
+        let above = y4(y0 - 1) * w4;
+        let (top, right, end) = (x4(x0), x4(x0 + N), x4(x0 + 2 * N - 1) + 1);
+        let (side, below, bottom) = (y4(y0), y4(y0 + N), y4(y0 + 2 * N - 1) + 1);
+        if !present(&self.decoded[above + left])
+            || alike(above + top, 1, right - top) != Some(true)
+            || alike(side * w4 + left, w4, below - side) != Some(true)
+        {
+            return false;
+        }
+        let (Some(has_right), Some(has_below)) = (
+            alike(above + right, 1, end - right),
+            alike(below * w4 + left, w4, bottom - below),
+        ) else {
+            return false;
+        };
+
+        let row = &plane[(y0 - 1) * stride + x0 - 1..][..2 * N + 1];
+        for (r, v) in refs[2 * N..].iter_mut().zip(row) {
+            *r = V::new(v.to_i32());
+        }
+        if !has_right {
+            let last = refs[3 * N];
+            refs[3 * N + 1..].fill(last);
+        }
+        let first = if has_below { 0 } else { N };
+        let mut at = y0 * stride + x0 - 1;
+        for r in refs[first..2 * N].iter_mut().rev() {
+            *r = V::new(plane[at].to_i32());
+            at += stride;
+        }
+        if !has_below {
+            let last = refs[N];
+            refs[..N].fill(last);
+        }
+        true
     }
 
     /// Intra prediction from reference samples (§8.4.4.2.3 to §8.4.4.2.6).
