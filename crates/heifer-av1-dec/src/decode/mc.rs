@@ -460,6 +460,32 @@ impl<S: Sample> Mover<S> {
     }
 }
 
+/// The means of the squares of 2×2 entries of `mask`, `N` at a time, from `M`, its double.
+#[inline(never)]
+fn halve<const N: usize, const M: usize>(
+    mask: &[u8],
+    mask_w: usize,
+    sy: usize,
+    w: usize,
+    out: &mut [u8],
+) {
+    for (i, out) in out.chunks_exact_mut(w).enumerate() {
+        let top = &mask[(i << sy) * mask_w..][..2 * w];
+        // 4:2:2 counts its only row twice, which rounds the same.
+        let bottom = &mask[((i << sy) + sy) * mask_w..][..2 * w];
+        let rows = top.as_chunks::<M>().0.iter().zip(bottom.as_chunks().0);
+        for (out, (top, bottom)) in out.as_chunks_mut::<N>().0.iter_mut().zip(rows) {
+            // At most 64 each: two fit in a byte.
+            let bottom: &[u8; M] = bottom;
+            let sums: [u8; M] = std::array::from_fn(|i| top[i].wrapping_add(bottom[i]));
+            for (out, sum) in out.iter_mut().zip(sums.as_chunks().0) {
+                let sum = u16::from_le_bytes(*sum);
+                *out = (((sum & 255) + (sum >> 8) + 2) >> 2) as u8;
+            }
+        }
+    }
+}
+
 /// The mask of a plane from that of the luma (§7.11.3.14), `size.0` entries per row.
 fn subsampled_mask<'a>(
     mask: &'a [u8],
@@ -472,14 +498,10 @@ fn subsampled_mask<'a>(
         return mask;
     }
     let buf = at_least(buf, w * h);
-    for (i, out) in buf.chunks_exact_mut(w).enumerate() {
-        let top = mask[(i << sy) * mask_w..][..2 * w].chunks_exact(2);
-        let bottom = mask[((i << sy) + sy) * mask_w..][..2 * w].chunks_exact(2);
-        // 4:2:2 counts its only row twice, which rounds the same.
-        for ((out, t), b) in out.iter_mut().zip(top).zip(bottom) {
-            let sum: u16 = [t[0], t[1], b[0], b[1]].map(u16::from).iter().sum();
-            *out = ((sum + 2) >> 2) as u8;
-        }
+    if w % 8 == 0 {
+        halve::<8, 16>(mask, mask_w, sy, w, buf);
+    } else {
+        halve::<4, 8>(mask, mask_w, sy, w, buf);
     }
     buf
 }
