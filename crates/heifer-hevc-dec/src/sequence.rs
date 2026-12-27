@@ -1007,7 +1007,10 @@ impl SequenceDecoder {
             let rows = (recon.threads > 1)
                 .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
                 .flatten();
-            if rows.is_some_and(|rows| wavefront::decode(recon, &header, qp, &rows, refs).is_ok()) {
+            let deblock = !self.options.skip_loop_filters;
+            if rows.is_some_and(|rows| {
+                wavefront::decode(recon, &header, qp, &rows, refs, deblock).is_ok()
+            }) {
                 pic.decoded_ctbs = pic.layout.width * pic.layout.height;
             } else {
                 let data = &nal.rbsp[header.header_size..];
