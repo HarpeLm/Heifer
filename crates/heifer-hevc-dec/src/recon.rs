@@ -3802,6 +3802,15 @@ mod tests {
         assert_eq!(out_clean, out_dirty);
     }
 
+    /// The transforms may read zeros up to the next multiple of four columns.
+    fn padded<const N: usize>(levels: &[i32], cols: usize) -> Vec<i32> {
+        let mut d = levels.to_vec();
+        for row in d.chunks_exact_mut(N) {
+            row[cols..cols.next_multiple_of(4)].fill(0);
+        }
+        d
+    }
+
     #[test]
     fn vectorized_inverse_2d_matches_scalar_reference() {
         fn ref_2d<const N: usize>(
@@ -3842,8 +3851,9 @@ mod tests {
             };
             let mut g = vec![0x7777_7777_i32; N * N];
             let mut out = vec![0i32; N * N];
-            let d: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
+            let levels: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
             for &(rows, cols) in shapes {
+                let d = padded::<N>(&levels, cols);
                 inverse_2d::<N, FLAT>(m, &d, &mut g, rows, cols, 12, &mut out);
                 let expected = ref_2d::<N>(m, &d, rows, cols, 12);
                 assert_eq!(out, expected, "N={N} FLAT={FLAT} rows={rows} cols={cols}");
@@ -3891,8 +3901,9 @@ mod tests {
             let mut g_ext = vec![0i32; N * N];
             let mut out_std = vec![0i32; N * N];
             let mut out_ext = vec![0i32; N * N];
-            let d: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
+            let levels: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
             for &(rows, cols) in shapes {
+                let d = padded::<N>(&levels, cols);
                 inverse_2d::<N, FLAT>(m, &d, &mut g_std, rows, cols, 11, &mut out_std);
                 inverse_2d_extended::<N, FLAT>(
                     &d,
