@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="182" viewBox="0 0 440 182" role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<title>Reading HEIC in JavaScript. 12 MP photo, Node.js, milliseconds. heifer-js 117 ms, heic-decode 192 ms, libheif-js 353 ms</title>
+<rect x=".5" y=".5" width="439" height="181" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
+<text x="20" y="32" font-size="17" font-weight="600" fill="#191919">Reading HEIC in JavaScript</text>
+<text x="20" y="54" font-size="13" fill="#666666">12 MP photo, Node.js, milliseconds</text>
+<text x="118" y="91" font-size="14" text-anchor="end" font-weight="600" fill="#191919">heifer-js</text>
+<path d="M128 78h71.6a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-71.6z" fill="#257de0"/>
+<text x="211.6" y="91" font-size="14" font-weight="600" fill="#191919">117 ms</text>
+<text x="118" y="121" font-size="14" text-anchor="end" fill="#666666">heic-decode</text>
+<path d="M128 108h120.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-120.0z" fill="#c2c2c2"/>
+<text x="260.0" y="121" font-size="14" fill="#191919">192 ms</text>
+<text x="118" y="151" font-size="14" text-anchor="end" fill="#666666">libheif-js</text>
+<path d="M128 138h224.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-224.0z" fill="#c2c2c2"/>
+<text x="364.0" y="151" font-size="14" fill="#191919">353 ms</text>
+</svg>
