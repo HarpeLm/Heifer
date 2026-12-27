@@ -373,3 +373,33 @@ L'assembleur obtenu avec `--emit asm` n'est pas celui d'une compilation normale 
 
 - **x86-64, 1 thread** : heifer exécute 2 à 2,6 fois plus d'instructions sur les vidéos, faute d'AVX2. L'écart est réparti entre toutes les étapes.
 - **M5, vidéos sur 1 thread** : 9 % de plus en moyenne, de 0,97 à 1,23.
+
+## 27 décembre 2026, matin : 1 thread
+
+Même mesure que la nuit, avant → après la matinée, moyennes sur six placements du code au hasard pour x86-64. Ce matin, sur une autre machine du même modèle, le point de départ donnait 1,56 et 1,90 au lieu de 1,54 et 1,85.
+
+| 1 thread | x86-64 | M5 |
+|---|---:|---:|
+| Photos (x86-64), images fixes (M5) | 1,56 → 1,51 | inchangé |
+| Vidéos | 1,90 → 1,84 | 1,083 → 1,075 |
+
+Sur x86-64, avec 4 threads : photos 0,98 → 0,96, vidéos 0,84 → 0,81 ; avec 8, 1,05 → 1,01 et 0,93 → 0,94.
+
+Sur M5, en cycles et non plus en temps, six images fixes sur 87 sont entre 0,5 et 2,5 % plus lentes que dav1d, avant comme après.
+
+Ce qui a compté :
+
+1. **Symboles (x86-64)** : voies de 17 bits dans les petites CDF (photos 0,990) ; `leading_zeros()` par une table, car `bsr` coûte 8 opérations sur AMD (0,982) ; cible choisie avant l'adaptation (0,990).
+2. **Déformations et masques en 8 bits (x86-64)** : produits de `pmaddwd`, vidéos 0,986 puis 0,985.
+3. **Tampons des déformations gardés d'un bloc à l'autre** au lieu d'être remis à zéro : vidéos 0,987 sur M5, rien sur x86-64.
+4. **Mémoire de l'image précédente gardée** quand aucune image ne sort des références : vidéos 0,996 sur M5.
+
+Le M5 et l'EPYC ne demandent pas la même chose : le premier attend chaque symbole, et un calcul de moins mais plus tard le ralentit ; le second est limité par le nombre d'instructions.
+
+**Compilé pour des processeurs x86-64 plus récents** (1 thread, face à dav1d) : les formules pour `pmaddwd` ne servaient qu'à la compilation par défaut, et `-C target-cpu=x86-64-v3` ralentissait donc les vidéos. Elles servent maintenant à toutes.
+
+| `target-cpu` | Photos | Vidéos |
+|---|---:|---:|
+| par défaut (SSE2) | 1,51 | 1,84 |
+| `penryn` (SSE4.1, comme sur les Mac Intel) | 1,49 | 2,13 → 1,88 |
+| `x86-64-v3` (AVX2) | 1,39 | 1,93 → 1,75 |
