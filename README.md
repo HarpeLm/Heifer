@@ -53,9 +53,19 @@ It is made for files you do not trust, such as uploads: there is no `unsafe` cod
 an error, and you set the limits on size, memory and threads. The licence is MIT or Apache-2.0, with no
 copyleft, for open-source and commercial products alike.
 
-## Speed and size
+## Performance
 
-heifer 1.11.0 on an Apple M5, December 2026. Lower is better.
+| Codec | In short | Details |
+|---|---|---|
+| HEVC decoder (HEIC) | faster on average than 13 other decoders, ffmpeg included, on Apple, AMD and Intel processors¹ | [heatmap and method](docs/HEVC_DECODER.md) |
+| HEVC encoder (HEIC) | files 9% smaller than those of x265 `medium`, in less time | [against x265 and heic-rs](docs/BENCHMARKS.md#heic-encoding-in-1100) |
+| AV1 decoder (AVIF) | 20% less time than dav1d on all cores of an Apple M5; behind dav1d on one thread of x86-64 | [against dav1d](docs/BENCHMARKS.md#still-avif-decoding) |
+| AV1 encoder (AVIF) | files 9% smaller than those of `avifenc -s 6` | [against aom and SVT-AV1](docs/BENCHMARKS.md#still-avif-encoding-photopng) |
+| WebP | faster than `dwebp`, smaller files than `cwebp` at equal quality | [against libwebp](docs/BENCHMARKS.md#webp) |
+| JavaScript | 1.6 times faster than `heic-decode` | [in Node.js](docs/BENCHMARKS.md#in-javascript) |
+
+¹ With the code of `main`, to be released after 1.11.0. The figures below are those of heifer 1.11.0 on an
+Apple M5, December 2026. Lower is better.
 
 **Reading**
 
@@ -218,6 +228,7 @@ Also in [tako](https://github.com/tako-sh/tako), [infumap](https://github.com/in
 | [Compatibility](docs/COMPATIBILITY.md) | what is supported, and the differences from `libheif` |
 | [Resource limits](docs/RESOURCE_LIMITS.md) | memory, size and threads on a server |
 | [Benchmarks](docs/BENCHMARKS.md) | figures and method |
+| [HEVC decoder](docs/HEVC_DECODER.md) | speed against 13 other decoders, and what is checked |
 | [Architecture](docs/ARCHITECTURE.md) | the crates and how they fit together |
 | [Contributing](CONTRIBUTING.md) | tests, style and [commands](COMMANDS.md) |
 
