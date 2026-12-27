@@ -276,6 +276,49 @@ fn warp_horizontal_same<S: Lanes>(
     }
 }
 
+/// [`warp_vertical`] where `gamma` is 0. Every column uses the same taps.
+/// Loading them eight lanes wide saves eight scalar loads and broadcasts per row.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn warp_vertical_same(
+    rows: &[[i16; 8]; 15],
+    s: i32,
+    delta: i32,
+    (round, shift): (i32, u32),
+    out: &mut [[i16; 8]; 8],
+) {
+    #[repr(align(64))]
+    struct Taps8([[[i16; 8]; 8]; 256]);
+    static TAPS: Taps8 = {
+        let mut taps = [[[0; 8]; 8]; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut k = 0;
+            while k < 8 {
+                taps[i][k] = [WARP_TAPS[i][k] as i16; 8];
+                k += 1;
+            }
+            i += 1;
+        }
+        Taps8(taps)
+    };
+    let mut s = s + 512;
+    for (out, rows) in out.iter_mut().zip(rows.windows(8)) {
+        let taps = &TAPS.0[(s >> 10 & 255) as usize];
+        s += delta;
+        let mut sums = [round; 8];
+        for t in 0..8 {
+            for (i, sum) in sums.iter_mut().enumerate() {
+                *sum = sum.mla(rows[t][i], taps[t][i]);
+            }
+        }
+        for i in 0..8 {
+            out[i] = sums[i].shift(0, shift);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 /// [`warp_vertical`] where `gamma` is 0: every column has the same filters. From rows.
 #[inline(never)]
 fn warp_vertical_same(
