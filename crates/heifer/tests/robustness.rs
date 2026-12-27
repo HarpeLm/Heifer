@@ -143,6 +143,24 @@ fn slice_and_reader_agree_on_a_short_junk_tail() {
 }
 
 #[test]
+fn slice_and_reader_end_at_the_same_box() {
+    // Found by fuzzing: boxes too short for their header, which end the file for a slice, were
+    // skipped by the reader, which took the brand of the next `ftyp`.
+    let image = heifer::Image::new(16, 16, 8, false, vec![128; 16 * 16 * 4]);
+    let file = heifer::encode(&image, &Default::default()).unwrap();
+    let info = heifer::read_info(&file).unwrap();
+    for short in [
+        &b"\0\0\0\x0euuid\0\0\0\0\0\0"[..],
+        b"\0\0\0\x01free\0\0\0\0\0\0\0\x0c",
+    ] {
+        let data = [&file, short, b"\0\0\0\x10ftypavif\0\0\0\0"].concat();
+        assert_eq!(heifer::read_info(&data).unwrap(), info);
+        let reader = std::io::Cursor::new(&data);
+        assert_eq!(heifer::read_info_reader(reader).unwrap(), info);
+    }
+}
+
+#[test]
 fn a_truncated_copy_is_read_when_the_image_is_complete() {
     // The metadata comes last: the image does not need it.
     let samples = (0..64 * 64 * 4).map(|i| i % 251).collect();
