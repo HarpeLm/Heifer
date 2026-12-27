@@ -585,23 +585,50 @@ fn cfl_8bit<const W: usize, S: Sample>(
             }
         } else {
             // 4:2:2 counts its only row twice.
-            let top = &rows.as_chunks::<2>().0[..W];
-            let bottom = &rows[luma_stride * sy..].as_chunks::<2>().0[..W];
-            for k in 0..W {
-                let sum = |pair: [S; 2]| pair[0].to_i16() + pair[1].to_i16();
-                sums[k] = 2 * (sum(top[k]) + sum(bottom[k]));
-            }
+            let top = rows.as_chunks().0.first_chunk().expect("W pairs");
+            let bottom = rows[luma_stride * sy..].as_chunks().0;
+            cfl_sums(sums, top, bottom.first_chunk().expect("W pairs"));
         }
         total += sums.iter().map(|&v| i32::from(v)).sum::<i32>();
     }
     let average = round2(total, W.ilog2() + h.ilog2()) as i16;
     for (out, sums) in out.chunks_mut(stride).zip(sums) {
-        let out: &mut [S; W] = out.first_chunk_mut().expect("W samples");
-        for k in 0..W {
-            let scaled = alpha * (sums[k] - average);
-            let scaled = (scaled + 32 - i16::from(scaled < 0)) >> 6;
-            out[k] = S::from_i16((out[k].to_i16() + scaled).clamp(0, 255));
-        }
+        cfl_add(
+            out.first_chunk_mut().expect("W samples"),
+            sums,
+            average,
+            alpha,
+        );
+    }
+}
+
+/// The sums of a row of [`cfl_8bit`], from two rows of luma. Out of line on x86-64, where LLVM
+/// does not vectorize it inside of [`Painter::cfl_w`].
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+fn cfl_sums<const W: usize, S: Sample>(
+    sums: &mut [i16; W],
+    top: &[[S; 2]; W],
+    bottom: &[[S; 2]; W],
+) {
+    for k in 0..W {
+        // Both samples in one 16-bit lane, for the narrow blocks too.
+        let sum = |pair: [S; 2]| {
+            let pair = u16::from_le_bytes(pair.map(|v| v.to_i16() as u8));
+            ((pair & 255) + (pair >> 8)) as i16
+        };
+        sums[k] = 2 * (sum(top[k]) + sum(bottom[k]));
+    }
+}
+
+/// Adds a row of [`cfl_8bit`] to `out`. Out of line on x86-64, as [`cfl_sums`].
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+fn cfl_add<const W: usize, S: Sample>(out: &mut [S; W], sums: &[i16; W], average: i16, alpha: i16) {
+    for k in 0..W {
+        let scaled = alpha * (sums[k] - average);
+        let scaled = (scaled + 32 - i16::from(scaled < 0)) >> 6;
+        out[k] = S::from_i16((out[k].to_i16() + scaled).clamp(0, 255));
     }
 }
 
