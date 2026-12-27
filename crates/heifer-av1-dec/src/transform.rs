@@ -705,17 +705,30 @@ fn transform_1d_8bit<const N: usize>(
 #[inline(never)]
 fn dct_lanes<const LEN: usize, const N: usize, const USED: usize>(t: &mut [[i16; N]], used: usize) {
     let t: &mut [[i16; N]; LEN] = t.first_chunk_mut().expect("LEN values");
+    let mut from = [[0; N]; USED];
+    for (from, t) in from.iter_mut().zip(&t[..used]) {
+        *from = *t;
+    }
+    dct_lanes_of(&from, t);
+}
+
+/// The steps of [`dct_lanes`]. Out of line on x86-64: after the test of `used`, LLVM only knows
+/// integers of 32 bits, which SSE2 is slow to multiply.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+fn dct_lanes_of<const LEN: usize, const N: usize, const USED: usize>(
+    from: &[[i16; N]; USED],
+    to: &mut [[i16; N]; LEN],
+) {
     // Values from `USED` on are known zeros, whose steps compilers remove.
     let mut v = [[0; N]; LEN];
     // In bit-reversed order at fixed indices: the permutation of `dct()` is a loop that compilers
     // keep, which would hide the zeros.
     for i in 0..USED {
-        if i < used {
-            v[brev(LEN.ilog2(), i)] = t[i];
-        }
+        v[brev(LEN.ilog2(), i)] = from[i];
     }
     dct_steps::<LEN, false, [i16; N]>(&mut v, 16, N == 8 && (LEN == 64 || USED > 8));
-    *t = v;
+    *to = v;
 }
 
 #[inline(always)]
