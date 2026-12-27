@@ -151,13 +151,6 @@ fn warp_sum<A: Acc, V: Copy + Widen>(v: &[V], s: i32) -> A {
     sum
 }
 
-/// One warp filter of 8 taps, kept out of line so that SSE2 packs the products.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-#[inline(never)]
-fn warp_dot(v: &[i16; 8], s: i32) -> i32 {
-    warp_sum(v, s)
-}
-
 /// The horizontal filters of a warp over 15 rows (the last of `rows` is not used), column by
 /// column as the vertical filters read them. `s` is the position of the first filter, in the first
 /// row; `alpha` and `beta` its steps by column and by row.
@@ -193,6 +186,7 @@ fn warp_horizontal<S: Lanes>(
 }
 
 /// The vertical filters of a warp, to 8 rows.
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
 #[inline(never)]
 fn warp_vertical(
     columns: &[[i16; 16]; 8],
@@ -207,21 +201,35 @@ fn warp_vertical(
         let mut sums = [0i32; 8];
         let mut at = s;
         for (sum, column) in sums.iter_mut().zip(columns) {
-            // Each column has its own taps. Out of line, LLVM can keep the 8 products packed.
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-            {
-                *sum = warp_dot(column[r..].first_chunk().expect("8 values"), at);
-            }
-            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
-            {
-                *sum = warp_sum(&column[r..r + 8], at);
-            }
+            *sum = warp_sum(&column[r..r + 8], at);
             at += gamma;
         }
         s += delta;
         for (out, sum) in out.iter_mut().zip(&sums) {
             *out = sum.shift(round, shift);
         }
+    }
+}
+
+/// [`warp_vertical`] with the products of SSE2.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(never)]
+fn warp_vertical(
+    columns: &[[i16; 16]; 8],
+    s: i32,
+    gamma: i32,
+    delta: i32,
+    round: (i32, u32),
+    out: &mut [[i16; 8]; 8],
+) {
+    let mut s = s + 512;
+    for (r, out) in out.iter_mut().enumerate() {
+        let mut at = s;
+        for (out, columns) in out.as_chunks_mut().0.iter_mut().zip(columns.as_chunks().0) {
+            pairs::warp(columns, r, (at, gamma), round, out);
+            at += 4 * gamma;
+        }
+        s += delta;
     }
 }
 
@@ -846,6 +854,43 @@ mod pairs {
             for i in 0..8 {
                 out[i] = self::shift(acc[i / 4][i % 4], shift);
             }
+        }
+    }
+
+    /// `WARP_TAPS` in 16 bits.
+    static WARP_TAPS: [[i16; 8]; 256] = {
+        let mut taps = [[0; 8]; 256];
+        let mut i = 0;
+        while i < 8 * 256 {
+            taps[i / 8][i % 8] = super::WARP_TAPS[i / 8][i % 8] as i16;
+            i += 1;
+        }
+        taps
+    };
+
+    /// Four warp filters, at `at` and each `step`, over the 8 values from `x` of each line.
+    #[inline(always)]
+    pub fn warp(
+        lines: &[[i16; 16]; 4],
+        x: usize,
+        (at, step): (i32, i32),
+        (round, shift): (i32, u32),
+        out: &mut [i16; 4],
+    ) {
+        let mut sums = [[0; 4]; 4];
+        for i in 0..4 {
+            let taps = &WARP_TAPS[((at + i as i32 * step) >> 10 & 255) as usize];
+            let v: &[i16; 8] = lines[i][x..].first_chunk().expect("8 values");
+            for t in 0..4 {
+                sums[i][t] = i32::from(v[t]) * i32::from(taps[t])
+                    + i32::from(v[4 + t]) * i32::from(taps[4 + t]);
+            }
+        }
+        // The products are lost if LLVM sees them with the sums below.
+        let sums = std::hint::black_box(sums);
+        for i in 0..4 {
+            let [a, b, c, d] = sums[i];
+            out[i] = self::shift(a + b + c + d + round, shift);
         }
     }
 
