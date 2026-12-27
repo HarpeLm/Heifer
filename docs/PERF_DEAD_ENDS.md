@@ -41,6 +41,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Table du parcours cherchée plus tard | 0 | | |
 | Moins d'écritures dans les contextes de blocs | -0,8 % d'instructions, 0 en cycles | | |
 | x86-64, trois produits en un dans `symbol4`, voies de 17 bits | 1,011 sur 7 photos | le décalage des trois champs avant chaque produit coûte plus que le produit gagné | CDF déjà espacées de 17 bits en mémoire |
+| ARM, la même idée avec le biais et le masque chargés ensemble, ou l'addition avant le choix | 0,995 ± 0,003 et 1,002 ± 0,004 sur 3 extraits | seul le biais gagne à être chargé : ces voies de 17 bits sont gardées sur ARM, 0,995 sur 14 extraits | |
 | Bloc remis à zéro sans effacer ses couleurs de palette | dans le bruit | | |
 
 ### Transformées et résidu
@@ -86,6 +87,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | x86-64, filtre vertical par tranches de 16 dès 32 de large | -1,1 à +1,1 % d'instructions | 125 valeurs mises de côté sur la pile avec 8 coefficients, rien de changé avec 6 | |
 | x86-64, `masked` avec une fonction par largeur, comme `average_w` | plus lent | `pmaddwd` perdu, 33 `imul` à la place | |
 | x86-64, mélange par masque (`masked`) avec `pmaddwd` | 8 bits : 52 M d'instructions au lieu de 43 ; 10 bits : 61 au lieu de 64 | LLVM s'en sort déjà bien ; l'appel par ligne coûte ce que le produit gagne | |
+| Filtre vertical par groupes de 2 ou 4 lignes, dont les lignes d'entrée sont partagées | 0,995 à 0,997 sur les 2 extraits qui s'en servent le plus | un seul des deux en profite | |
+| 10 bits, coefficients du centre coupés en deux pour rester sur 16 bits | 0,986 sur 2 extraits, soit 0,998 sur l'ensemble | trop peu de vidéos en 10 bits s'en servent | gain doublé |
 
 ### Déformations (warp)
 
@@ -94,7 +97,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Autres découpages du noyau | gain en essai isolé, 0 ou perte dans le décodeur | non cherchée | |
 | Coefficients transposés dans les registres | +3 %, puis 0 une fois corrigé | | |
 | Sommes par paires | 0 | LLVM les remet comme avant | SIMD explicite permis |
-| Lignes déformées partagées entre blocs 8×8 superposés (trois variantes) | 0,94 à 1,07 selon l'extrait, et d'un passage à l'autre | les instructions augmentent presque partout : LLVM vectorise d'une ligne à l'autre quand leur nombre varie, et recentre à chacun des 8 chargements | nombre de lignes fixe et recentrage fait avant, essai non terminé |
+| Lignes déformées partagées entre blocs 8×8 superposés (trois variantes) | 0,94 à 1,07 selon l'extrait, et d'un passage à l'autre | les instructions augmentent presque partout : LLVM vectorise d'une ligne à l'autre quand leur nombre varie, et recentre à chacun des 8 chargements | |
+| Les mêmes, avec 8, 15 ou jusqu'à 135 lignes fixes et le recentrage fait avant | 1,007 à 1,026 sur 2 extraits | LLVM vectorise encore d'une ligne à l'autre ; copies et valeurs mises de côté sur la pile | sans copie ni choix en plus |
 | Ligne déformée recentrée une fois, à travers `black_box` | 0,97 à 1,03, pour 1 à 6 % d'instructions en moins | non établi ; sans doute la ligne écrite puis relue aussitôt | |
 | Coefficients de déformation sur 16 bits | 0,999 | | |
 | x86-64, `warp_sum` sur des tableaux de 8 | 0, même assembleur | 64 produits un par un restent | |
@@ -115,6 +119,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | `scan_row`, `scan_col` et `add_ref_mv_candidate` toujours en ligne | dans le bruit | LLVM garde `add_ref` hors ligne | |
 | `temporal_scan` avec des boucles comptées | +1,6 % sur un extrait | non cherchée | |
 | Sortie immédiate de `add_ref` pour un voisin intra | dans le bruit | | |
+| Recherche des vecteurs candidats : une seule fonction d'ajout, une version par nombre de références, ou la première correspondance d'abord | 0,996 ± 0,004, 0,999 ± 0,005 et 0,996 ± 0,003 sur les 3 extraits les plus concernés | moins d'instructions, qui ne coûtaient presque rien | |
 
 ### Déblocage
 
