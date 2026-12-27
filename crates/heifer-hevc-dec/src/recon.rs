@@ -125,6 +125,8 @@ pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
     fn mid(bit_depth: u8) -> Self;
     fn from_u16_sample(v: u16) -> Self;
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32);
+    /// Four samples, each in 16 bits.
+    fn lanes(samples: &[Self; 4]) -> u64;
     /// Adds the offsets of four bands of samples from `band` on (§8.7.3.2).
     fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], bit_depth: u8);
 }
@@ -218,6 +220,13 @@ impl PlaneSample for u8 {
         sao_eo_row_scalar(dst, src, a, b, eo, max);
     }
 
+    #[inline(always)]
+    fn lanes(samples: &[Self; 4]) -> u64 {
+        let v = u64::from(u32::from_le_bytes(*samples));
+        let v = (v | v << 16) & 0x0000_ffff_0000_ffff;
+        (v | v << 8) & 0x00ff_00ff_00ff_00ff
+    }
+
     fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], _bit_depth: u8) {
         // Of 8 values each. Offsets are at most 7.
         let bands = [0, 1, 2, 3].map(|k| (band.wrapping_add(k) & 31) << 3);
@@ -279,6 +288,12 @@ impl PlaneSample for u16 {
             let off = if_class(-2, e0) | if_class(-1, e1) | if_class(1, e2) | if_class(2, e3);
             *d = (v + off).clamp(0, max) as u16;
         }
+    }
+
+    #[inline(always)]
+    fn lanes(samples: &[Self; 4]) -> u64 {
+        let samples = samples.iter().rev();
+        samples.fold(0, |lanes, &v| lanes << 16 | u64::from(v))
     }
 
     fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], bit_depth: u8) {
@@ -372,23 +387,22 @@ fn reset_plane_storage<T: PlaneSample>(
     };
     *widths = [w, cw, cw];
     *heights = [h, ch, ch];
-    for (c, (len, fill)) in [
-        ((w * h) as usize, T::mid(sps.bit_depth_luma)),
-        ((cw * ch) as usize, T::mid(sps.bit_depth_chroma)),
-        ((cw * ch) as usize, T::mid(sps.bit_depth_chroma)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let plane = &mut planes[c];
+    let lens = [w * h, cw * ch, cw * ch].map(|len| len as usize);
+    for (c, (plane, len)) in planes.iter_mut().zip(lens).enumerate() {
         if c > 0 && sps.chroma_array_type() == 0 {
             // Colour planes coded apart are not decoded: they stay grey.
             plane.clear();
         } else if plane.capacity() < len {
-            *plane = vec![T::default(); len];
+            // These systems give zeroed memory for less than it costs to write it. Elsewhere, what a
+            // program freed is written again: `grow` does it in the cache.
+            *plane = if cfg!(any(target_vendor = "apple", windows)) {
+                vec![T::default(); len]
+            } else {
+                Vec::with_capacity(len)
+            };
         }
         // A picture is refused unless its blocks cover it: what the plane held is not cleared.
-        plane.resize(len, fill);
+        plane.truncate(len);
     }
     *bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
     *chroma_format = sps.chroma_format_idc;
@@ -674,6 +688,19 @@ const INTRA_PRED_ANGLE: [i32; 33] = [
 const INV_ANGLE: [i32; 15] = [
     -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096,
 ];
+
+/// For the modes 11 to 25, the neighbours of the other side before the corner that a 4×4 block may
+/// read, the furthest first, as distances from the corner. Those that it does not read are cut to 4.
+const SQUARE_SIDES: [[u8; 3]; 16] = {
+    let mut sides = [[1; 3]; 16];
+    let mut i = 0;
+    while i < 3 * INV_ANGLE.len() {
+        let at = ((i % 3) as i32 - 3) * INV_ANGLE[i / 3] + 128;
+        sides[i / 3][i % 3] = if at < 4 << 8 { (at >> 8) as u8 } else { 4 };
+        i += 1;
+    }
+    sides
+};
 
 /// Magnitudes of the 32-point DCT coefficients, indexed by `a = k(2n+1) mod 128` folded to 0..=32.
 const DCT_C: [i32; 33] = [
@@ -1542,24 +1569,146 @@ fn transpose<const N: usize, V: Sum>(block: &mut [[V; N]; N]) {
 /// one sample at a time, the next read of a row would wait for the writes of its four samples.
 #[inline(never)]
 fn turn_square<V: Sum>(block: &mut [V; 16]) {
-    const EVEN: u64 = 0x0000_ffff_0000_ffff;
-    const LOW: u64 = 0xffff_ffff;
     let rows = block.as_chunks_mut::<4>().0;
     let row = |i: usize| (0..4).fold(0, |row, x| row | (rows[i][x].int() as u64) << (16 * x));
-    let pair = |i: usize| {
-        let (a, b) = (row(i), row(i + 1));
-        (a & EVEN | (b & EVEN) << 16, a >> 16 & EVEN | b & !EVEN)
-    };
-    let ((a, b), (c, d)) = (pair(0), pair(2));
-    let columns = [
+    let columns = turn(std::array::from_fn(row));
+    for (row, column) in rows.iter_mut().zip(columns) {
+        *row = std::array::from_fn(|x| V::new((column >> (16 * x)) as i32));
+    }
+}
+
+/// The columns of four rows of four samples of 16 bits.
+#[inline(always)]
+fn turn(rows: [u64; 4]) -> [u64; 4] {
+    const EVEN: u64 = 0x0000_ffff_0000_ffff;
+    const LOW: u64 = 0xffff_ffff;
+    let pair = |a: u64, b: u64| (a & EVEN | (b & EVEN) << 16, a >> 16 & EVEN | b & !EVEN);
+    let ((a, b), (c, d)) = (pair(rows[0], rows[1]), pair(rows[2], rows[3]));
+    [
         a & LOW | c << 32,
         b & LOW | d << 32,
         a >> 32 | c & !LOW,
         b >> 32 | d & !LOW,
-    ];
-    for (row, column) in rows.iter_mut().zip(columns) {
-        *row = std::array::from_fn(|x| V::new((column >> (16 * x)) as i32));
+    ]
+}
+
+/// Intra prediction of the 4×4 block at (`x0`, `y0`) of a plane, from the samples next to it: its
+/// rows, of four samples of 16 bits. With `edges`, the largest sample, the modes 1, 10 and 26 smooth
+/// the first line and column. Most blocks of detailed photos are like this: everything stays in
+/// registers, for samples of at most 10 bits.
+#[inline]
+fn predict_square<T: PlaneSample>(
+    plane: &[T],
+    stride: usize,
+    (x0, y0): (usize, usize),
+    (has_right, has_below): (bool, bool),
+    mode: u8,
+    edges: Option<i32>,
+) -> [u64; 4] {
+    const ONES: u64 = 0x0001_0001_0001_0001;
+    let above = &plane[(y0 - 1) * stride + x0 - 1..][..9];
+    let four = |first: usize| T::lanes(above[first..].first_chunk().expect("4 of 9 samples"));
+    let column = &plane[y0 * stride + x0 - 1..];
+    let left = |y: usize| column[y * stride].to_i32() as u64;
+    let lefts = |rows: [usize; 4]| {
+        let rows = rows.into_iter().rev();
+        rows.fold(0, |lanes, y| lanes << 16 | left(y))
+    };
+    let after = |lanes: u64, there: bool, next: &dyn Fn() -> u64| {
+        if there { next() } else { (lanes >> 48) * ONES }
+    };
+    if mode == 0 {
+        let top = four(1);
+        let right = if has_right { above[5] } else { above[4] };
+        let below = left(if has_below { 4 } else { 3 });
+        let sides = right.to_i32() as u64 * 0x0004_0003_0002_0001 + 4 * ONES;
+        return std::array::from_fn(|y| {
+            let y1 = y as u64 + 1;
+            let sum = sides + left(y) * 0x0000_0001_0002_0003 + top * (4 - y1) + below * y1 * ONES;
+            sum >> 3 & (0x1fff * ONES)
+        });
     }
+    if matches!(mode, 1 | 10 | 26) {
+        const FIRST: u64 = 0xffff;
+        let (top, side) = (four(1), lefts([0, 1, 2, 3]));
+        let first = |lanes: u64| lanes & FIRST;
+        // The sample at one end, moved like those along the other side.
+        let moved = |from: u64, max: i32| {
+            let corner = above[0].to_i32();
+            move |v: u64| (from as i32 + ((v as i32 - corner) >> 1)).clamp(0, max) as u64
+        };
+        if mode == 26 {
+            let mut rows = [top; 4];
+            if let Some(max) = edges {
+                let moved = moved(first(top), max);
+                for (y, row) in rows.iter_mut().enumerate() {
+                    *row = top & !FIRST | moved(first(side >> (16 * y)));
+                }
+            }
+            return rows;
+        }
+        if mode == 10 {
+            let mut rows = std::array::from_fn(|y| first(side >> (16 * y)) * ONES);
+            if let Some(max) = edges {
+                let moved = moved(first(side), max);
+                rows[0] = (0..4).fold(0, |row, x| row | moved(first(top >> (16 * x))) << (16 * x));
+            }
+            return rows;
+        }
+        // Each lane of the product sums some of the lanes: the last one, all of them.
+        let dc = ((top + side).wrapping_mul(ONES) >> 48).wrapping_add(4) >> 3;
+        let mut rows = [dc * ONES; 4];
+        if edges.is_some() {
+            let smooth = |lanes: u64| (lanes + (3 * dc + 2) * ONES) >> 2 & (0x3fff * ONES);
+            let (above, left) = (smooth(top), smooth(side));
+            rows[0] = above;
+            for (y, row) in rows.iter_mut().enumerate() {
+                *row = *row & !FIRST | first(left >> (16 * y));
+            }
+            let corner = (first(side) + 2 * dc + first(top) + 2) >> 2;
+            rows[0] = rows[0] & !FIRST | corner;
+        }
+        return rows;
+    }
+    let (vertical, angle) = (mode >= 18, INTRA_PRED_ANGLE[usize::from(mode) - 2]);
+    // The neighbours along the lines: the eight after the corner, or for negative angles three of the
+    // other side, the corner and four.
+    let near = if vertical {
+        four(1)
+    } else {
+        lefts([0, 1, 2, 3])
+    };
+    let (low, high) = if angle >= 0 {
+        let far = if vertical {
+            after(near, has_right, &|| four(5))
+        } else {
+            after(near, has_below, &|| lefts([4, 5, 6, 7]))
+        };
+        (near, far)
+    } else {
+        let side = SQUARE_SIDES[usize::from(mode - 11) & 15].map(usize::from);
+        let other = |at: usize| {
+            if vertical {
+                left(at - 1)
+            } else {
+                above[at & 7].to_i32() as u64
+            }
+        };
+        let corner = above[0].to_i32() as u64;
+        let [a, b, c] = side.map(other);
+        (a | b << 16 | c << 32 | corner << 48, near)
+    };
+    let along = u128::from(low) | u128::from(high) << 64;
+    let first = if angle < 0 { 4 } else { 0 };
+    let lines = std::array::from_fn(|y| {
+        let step = (y as i32 + 1) * angle;
+        let (index, fact) = ((step >> 5) + first, (step & 31) as u64);
+        let near = along >> ((16 * index as u32) & 127);
+        let sum = (near as u64).wrapping_mul(32 - fact);
+        let next = ((near >> 16) as u64).wrapping_mul(fact);
+        sum.wrapping_add(next).wrapping_add(16 * ONES) >> 5 & (0x7ff * ONES)
+    });
+    if vertical { lines } else { turn(lines) }
 }
 
 /// Takes one sample of the first four rows and one of the last four in turn, from the columns
@@ -1874,7 +2023,8 @@ pub struct FilterState {
     no_filter: Vec<bool>,
 }
 
-/// The caller, or whoever decodes the first block, calls [`Reconstructor::set_grids`].
+/// The caller, or whoever decodes the first block, calls [`Reconstructor::set_grids`], and
+/// [`Reconstructor::grow`] before each row of CTBs.
 fn init_reconstructor<'a, F: ReconFrame>(
     sps: &'a Sps,
     pps: &'a Pps,
@@ -1940,6 +2090,7 @@ impl<'a> Reconstructor<'a, Frame> {
     pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, buf: ReconstructorBuffers) -> Self {
         let mut recon = Self::from_unset(sps, pps, buf);
         recon.set_grids();
+        recon.grow(u32::MAX);
         recon
     }
 
@@ -2180,6 +2331,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let mut recon =
             init_reconstructor(sps, pps, frame, RowFilters::U8(Default::default()), buf);
         recon.set_grids();
+        recon.grow(u32::MAX);
         recon
     }
 
@@ -2198,6 +2350,20 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             lists: self.refs.clone(),
             weights: self.weights.clone(),
             heights: self.ref_heights,
+        }
+    }
+
+    /// Makes the planes hold the first `lines` luma lines. New memory is written once here and once
+    /// by the blocks: row after row, it is still in the cache the second time.
+    pub(crate) fn grow(&mut self, lines: u32) {
+        let (widths, heights) = (*self.frame.widths(), *self.frame.heights());
+        let (bit_depth, sh) = (*self.frame.bit_depth(), self.sps.chroma_subsampling().1);
+        for (c, plane) in self.frame.planes_mut().iter_mut().enumerate() {
+            let lines = if c == 0 { lines } else { lines.div_ceil(sh) };
+            let len = widths[c] as usize * lines.min(heights[c]) as usize;
+            if plane.len() < len {
+                plane.resize(len, F::Sample::mid(bit_depth[usize::from(c > 0)]));
+            }
         }
     }
 
@@ -3018,8 +3184,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let coeff_max = (1i64 << log2_tr) - 1;
         let bd_shift = bit_depth + i32::from(tb.log2_size) + 10 - log2_tr;
         // Only the rectangle holding the non-zero coefficients is scaled, padded with zeros to
-        // the width the transform reads; transform skip uses the whole block.
-        let (cols, rows) = if tb.transform_skip {
+        // the width the transform reads; transform skip uses the whole block, and so does the DST: its
+        // few products cost less than choosing them.
+        let dst = c == 0 && n == 4 && !tb.inter;
+        let (cols, rows) = if tb.transform_skip || dst {
             (n, n)
         } else {
             let (c, r) = tb.coeff_bounds;
@@ -3124,7 +3292,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
 
         // Inverse transform (§8.6.4.2): columns, clip, then rows, over the non-zero rectangle.
-        let dst = c == 0 && n == 4 && !tb.inter;
         if cols == 1 && rows == 1 && !dst {
             // DC only: every DCT basis row 0 coefficient is 64, so the residual is constant.
             let t = ((64 * i64::from(d[0]) + 64) >> 7).clamp(coeff_min, coeff_max);
@@ -3152,13 +3319,74 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
         } else {
             match n {
-                4 if dst => inverse_2d::<4, false>(&DST4, d, g_buf, rows, cols, bd_shift2, out),
+                4 if dst => inverse_2d::<4, false>(&DST4, d, g_buf, 4, 4, bd_shift2, out),
                 4 => inverse_2d::<4, true>(&DCT4, d, g_buf, rows, cols, bd_shift2, out),
                 8 => inverse_2d::<8, true>(&DCT8, d, g_buf, rows, cols, bd_shift2, out),
                 16 => inverse_2d::<16, true>(&DCT16, d, g_buf, rows, cols, bd_shift2, out),
                 _ => inverse_2d::<32, true>(&DCT32, d, g_buf, rows, cols, bd_shift2, out),
             }
         }
+    }
+
+    /// [`predict_square`] of a transform block of 4×4, if it has the neighbours of most blocks.
+    #[inline]
+    fn square_rows(&self, tb: &TransformBlock<'_>, max: i32) -> Option<[u64; 4]> {
+        let (c, at) = (usize::from(tb.c_idx), (tb.x as usize, tb.y as usize));
+        let stride = self.frame.widths()[c] as usize;
+        let height = self.frame.heights()[c] as usize;
+        let inside = at.0 > 0 && at.1 > 0 && at.0 + 4 <= stride && at.1 + 4 <= height;
+        if !inside || !self.single_tile {
+            return None;
+        }
+        let (sw, sh) = if c == 0 {
+            (1, 1)
+        } else {
+            self.sps.chroma_subsampling()
+        };
+        let needs = self.neighbours(c, 4, tb.intra_mode, tb.transquant_bypass);
+        let sub = (sw as usize, sh as usize);
+        let sides = self.near_sides(4, (stride, height), at, sub, needs)?;
+        let plane = self.frame.plane(c);
+        let edges = self.smooths_edges(c, 4, tb.intra_mode, tb.transquant_bypass);
+        let edges = edges.then_some(max);
+        Some(predict_square(
+            plane,
+            stride,
+            at,
+            sides,
+            tb.intra_mode,
+            edges,
+        ))
+    }
+
+    /// Decodes an intra block of 4×4 as [`transform_block_impl`](Self::transform_block_impl), if it
+    /// is like most of them. The buffers and the loops of the other sizes cost it more than its samples.
+    #[inline(never)]
+    fn square_block(&mut self, tb: &TransformBlock<'_>, max: i32) -> bool {
+        let Some(rows) = self.square_rows(tb, max) else {
+            return false;
+        };
+        let (c, (x, y)) = (usize::from(tb.c_idx), (tb.x as usize, tb.y as usize));
+        let mut residual = [0; 16];
+        if let Some(coeffs) = tb.coeffs {
+            self.residual(tb, coeffs, &mut residual, &mut [0; 16], &mut [0; 16]);
+        }
+        let stride = self.frame.widths()[c] as usize;
+        let block = &mut self.frame.plane_mut(c)[y * stride + x..];
+        for (y, (row, r)) in rows.iter().zip(residual.as_chunks::<4>().0).enumerate() {
+            let p: [u16; 4] = std::array::from_fn(|x| (row >> (16 * x)) as u16);
+            let samples = &mut block[y * stride..][..4];
+            for x in 0..4 {
+                samples[x] = p[x].add_residual(r[x], max);
+            }
+        }
+        if c == 0 {
+            self.decoded[(y >> 2) * self.w4 + (x >> 2)] = self.slice_mark;
+            let info = &mut self.filter_info;
+            let at = (y >> 2) * info.w4 + (x >> 2);
+            info.edges[at] |= 3;
+        }
+        true
     }
 
     /// Intra prediction of a block without residual, `out` being a buffer.
@@ -3206,12 +3434,16 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             .pps
             .range_extension
             .cross_component_prediction_enabled_flag;
+        let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
+        let square = n == 4 && prediction.is_none() && !tb.inter && !ccp && max < 1 << 10;
+        if square && self.square_block(tb, max) {
+            return;
+        }
         if tb.coeffs.is_none() && (c == 0 || tb.res_scale_val == 0) {
             if c == 0 && ccp {
                 self.luma_residual[..n * n].fill(0);
             }
             if !(tb.inter && prediction.is_none()) {
-                let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
                 let stride = self.frame.widths()[c] as usize;
                 let start = tb.y as usize * stride + tb.x as usize;
                 if let Some(p) = prediction {
@@ -3241,7 +3473,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let (residual, rest) = rest.split_at_mut(32 * 32);
         let (d, g_buf) = rest.split_at_mut(32 * 32);
         let residual = &mut residual[..n * n];
-        let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
         let prediction = match prediction {
             Some(p) => Prediction::Wide(&p[..n * n]),
             None if tb.inter => {
@@ -3300,7 +3531,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
             }
             self.mark_edges(tb.x, tb.y, n as u32, n as u32);
-            if tb.coeffs.is_some() {
+            // The edges of intra blocks are filtered whatever their coefficients.
+            if tb.coeffs.is_some() && tb.inter {
                 let info = &mut self.filter_info;
                 let x4 = tb.x as usize >> 2;
                 let x4_end = (tb.x as usize + n).div_ceil(4).min(info.w4);
@@ -3544,6 +3776,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 }
 
 impl Sink for Reconstructor<'_, Frame> {
+    fn start_row(&mut self, ctb_y: u32) {
+        self.grow((ctb_y + 1) * self.sps.ctb_size());
+    }
+
     fn row_of_ctbs(&mut self, ctb_y: u32) {
         if !self.follow {
             return;
@@ -3581,6 +3817,10 @@ impl Sink for Reconstructor<'_, Frame> {
 }
 
 impl Sink for Reconstructor<'_, Frame8> {
+    fn start_row(&mut self, ctb_y: u32) {
+        self.grow((ctb_y + 1) * self.sps.ctb_size());
+    }
+
     fn row_of_ctbs(&mut self, ctb_y: u32) {
         if !self.follow {
             return;
@@ -3620,6 +3860,43 @@ impl Sink for Reconstructor<'_, Frame8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn square_blocks_are_predicted_as_the_others() {
+        const N: usize = 4;
+        for seed in 0..50 {
+            let plane: [u16; 144] = std::array::from_fn(|i| {
+                ((seed + 1) * (i + 3) * 7919 % 997 % 97 * 1023 / 96) as u16
+            });
+            for sides in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut refs = [0i32; 4 * 32 + 1];
+                near_references::<N, _, _>(&plane, 12, (2, 2), sides, Neighbours::ALL, &mut refs);
+                for (mode, edges) in (0..=34).flat_map(|m| [(m, None), (m, Some(1023))]) {
+                    let mut expected = [0i32; N * N];
+                    match mode {
+                        0 => {
+                            let left = |y: usize| refs[2 * N - 1 - y];
+                            let top = |x: usize| refs[2 * N + 1 + x];
+                            expected = std::array::from_fn(|i| {
+                                let (y, x) = (i / N, i % N);
+                                let across = (N - 1 - x) as i32 * left(y) + (x as i32 + 1) * top(N);
+                                let down = (N - 1 - y) as i32 * top(x) + (y as i32 + 1) * left(N);
+                                (across + down + N as i32) >> 3
+                            });
+                        }
+                        1 | 10 | 26 => {
+                            copy_neighbours(N, mode, &refs, edges, |v| v, &mut expected, N);
+                        }
+                        _ => predict_angular::<N, i32>(&refs, mode, &mut expected),
+                    }
+                    let rows = predict_square(&plane, 12, (2, 2), sides, mode, edges);
+                    let found: [i32; N * N] =
+                        std::array::from_fn(|i| (rows[i / N] >> (16 * (i % N))) as i32 & 0xffff);
+                    assert_eq!(found, expected, "mode {mode}, {sides:?}, {edges:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_view_describes_the_cropped_picture() {
