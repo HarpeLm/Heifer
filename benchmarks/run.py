@@ -63,7 +63,7 @@ def prepare():
 
 
 def apple_rgb(heic, size):
-    png = heic + ".apple.png"
+    png = os.path.join(WORK, os.path.basename(heic) + ".apple.png")  # the system folder is read-only
     run(["sips", "-s", "format", "png", heic, "--out", png])
     raw = run_bytes(["ffmpeg", "-loglevel", "error", "-i", png, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
     a = np.frombuffer(raw, np.uint8)
