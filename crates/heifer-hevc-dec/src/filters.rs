@@ -310,8 +310,42 @@ pub(crate) fn deblock<T: PlaneSample>(
     }
     run_jobs(ctx, jobs, &mut (), |(), (c, first, rows)| {
         if c == 0 {
-            deblock_luma::<true, T>(rows, first, widths[0], ctx, thresholds, has_no_filter);
-            deblock_luma::<false, T>(rows, first, widths[0], ctx, thresholds, has_no_filter);
+            // The filters do not overflow 16 bits up to 10 bits per sample.
+            if ctx.sps.bit_depth_luma <= 10 {
+                deblock_luma::<true, T, i16>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+                deblock_luma::<false, T, i16>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+            } else {
+                deblock_luma::<true, T, i32>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+                deblock_luma::<false, T, i32>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+            }
         } else {
             deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
             deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
@@ -359,7 +393,7 @@ fn edge_filtered(
 ///
 /// `VERTICAL` is a compile-time constant so both the sample addressing and the outer/inner
 /// cache-friendly row-major traversal collapse with no per-sample branch.
-fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
+fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     plane: &mut [T],
     first: u32,
     w: u32,
@@ -464,7 +498,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample>(
             for (to, row) in block.iter_mut().zip(plane[start..].chunks(stride)) {
                 to.copy_from_slice(&row[..8]);
             }
-            if filter_luma::<VERTICAL, T>(&mut block, &two, max) {
+            if filter_luma::<VERTICAL, T, L>(&mut block, &two, max) {
                 for (row, from) in plane[start..].chunks_mut(stride).zip(&block) {
                     row[..8].copy_from_slice(from);
                 }
@@ -485,7 +519,7 @@ struct Segment {
 /// Filters the eight lines across a luma edge in the middle of `block`, vertical or not, half of
 /// them by each segment (§8.7.2.5). Returns whether there was something to filter.
 #[inline(always)]
-fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
+fn filter_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     block: &mut [[T; 8]; 8],
     segments: &[Option<Segment>; 2],
     max: i32,
@@ -531,10 +565,10 @@ fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
         return false;
     }
 
-    let mut lines = [[T::Lane::from(0); 8]; 8];
+    let mut lines = [[L::from(0); 8]; 8];
     for (line, row) in lines.iter_mut().zip(block.iter()) {
         for (o, &v) in line.iter_mut().zip(row) {
-            *o = v.lane();
+            *o = L::of(v.to_i32());
         }
     }
     if VERTICAL {
@@ -546,7 +580,7 @@ fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
     }
     if normal != [[0; 3]; 2] {
         let limits = [0, 1, 2].map(|k| by_line(normal.map(|n| n[k])));
-        filter_normal(&mut lines, limits, T::from_in_range(max).lane());
+        filter_normal(&mut lines, limits, L::of(max));
     }
     for (i, s) in segments.iter().enumerate() {
         let Some(s) = s else { continue };
@@ -563,7 +597,7 @@ fn filter_luma<const VERTICAL: bool, T: PlaneSample>(
     }
     for (row, line) in block.iter_mut().zip(&lines) {
         for (o, &v) in row.iter_mut().zip(line) {
-            *o = T::from_lane(v);
+            *o = T::from_in_range(v.int());
         }
     }
     true
@@ -881,23 +915,13 @@ fn sao_ctb_row<T: PlaneSample>(
                 band_lut[usize::from(band.wrapping_add(k as u8) & 31)] = i32::from(off);
             }
             if clean {
-                let (xs, xe) = (x0 as usize, x1 as usize);
-                let lane = T::Lane::from;
-                // Four comparisons instead of a table: they work on many samples at a time.
-                let bands = [0, 1, 2, 3].map(|k| lane(i16::from(band.wrapping_add(k) & 31)));
-                let offsets = offsets.map(lane);
-                let (zero, max) = (lane(0), T::from_clamped(max, max).lane());
                 for y in y0..y1 {
                     let row = (y - y0) as usize * stride;
-                    for d in &mut dst[row + xs..row + xe] {
-                        let v = d.lane();
-                        let mut offset = zero;
-                        for k in 0..4 {
-                            if v >> shift == bands[k] {
-                                offset = offsets[k];
-                            }
-                        }
-                        *d = T::from_lane((v + offset).clamp(zero, max));
+                    let samples = &mut dst[row + x0 as usize..row + x1 as usize];
+                    if max < 1 << 14 {
+                        band_offset::<T, i16>(samples, shift, band, offsets, max);
+                    } else {
+                        band_offset::<T, i32>(samples, shift, band, offsets, max);
                     }
                 }
             } else {
@@ -999,6 +1023,31 @@ fn sao_ctb_row<T: PlaneSample>(
                 }
             }
         }
+    }
+}
+
+/// Adds the offsets of four bands of `1 << shift` values from `band` on (§8.7.3.2).
+#[inline(always)]
+fn band_offset<T: PlaneSample, L: Lane>(
+    samples: &mut [T],
+    shift: u8,
+    band: u8,
+    offsets: [i16; 4],
+    max: i32,
+) {
+    // Four comparisons instead of a table: they work on many samples at a time.
+    let bands = [0, 1, 2, 3].map(|k| L::from(i16::from(band.wrapping_add(k) & 31)));
+    let offsets = offsets.map(L::from);
+    let (zero, max) = (L::from(0), L::of(max));
+    for d in samples {
+        let v = L::of(d.to_i32());
+        let mut offset = zero;
+        for k in 0..4 {
+            if v >> shift == bands[k] {
+                offset = offsets[k];
+            }
+        }
+        *d = T::from_in_range((v + offset).clamp(zero, max).int());
     }
 }
 
