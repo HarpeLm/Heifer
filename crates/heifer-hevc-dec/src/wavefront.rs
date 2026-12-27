@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
-use crate::filters::Edges;
+use crate::filters::{Edges, FilterInfo, SaoRow, sao_row};
 use crate::inter::{ColMotion, SliceRefs};
 use crate::nal::{emulation_prevention_bytes, unescape_rbsp};
 use crate::params::{Pps, Sps};
@@ -129,22 +129,25 @@ impl<T: PlaneSample> Drop for CloseOnDrop<'_, T> {
 #[cfg(test)]
 thread_local!(pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// The part of the picture that one row of CTBs decodes.
+/// The part of the picture that one row of CTBs decodes, and what its filters read once the row
+/// below is there.
 struct Output<'f, T> {
     planes: [&'f mut [T]; 3],
-    edges: &'f mut [u8],
-    intra: &'f mut [bool],
-    coded: &'f mut [bool],
-    qp_y: &'f mut [i8],
-    no_filter: &'f mut [bool],
     /// Empty in I slices.
     motion: &'f mut [ColMotion],
-    sao: &'f mut [SaoParams],
+    last_units: FilterInfo,
+    sao: Vec<SaoParams>,
+    /// Empty if the filters change all samples.
+    no_filter: Vec<bool>,
+    /// The lines of samples above and below the row, before SAO.
+    around: [[Vec<T>; 3]; 2],
+    /// Number of borders with other rows still to be deblocked: SAO comes after the last.
+    borders: usize,
 }
 
 /// Decodes a picture from the [`substreams`] of its rows into `picture`, on as many threads as it
-/// may use. `refs` describes the reference pictures of a P or B slice. With `deblock`, each row goes
-/// through the deblocking filter where it was decoded: SAO is then the only filter left.
+/// may use. `refs` describes the reference pictures of a P or B slice. With `filter`, each row goes
+/// through the in-loop filters where it was decoded.
 ///
 /// An error leaves `picture` as before, but for its samples: decoding it in order may still work.
 pub(crate) fn decode<F>(
@@ -153,7 +156,7 @@ pub(crate) fn decode<F>(
     slice_qp_y: i32,
     substreams: &[&[u8]],
     refs: Option<&SliceRefs<'_>>,
-    deblock: bool,
+    filter: bool,
 ) -> Result<(), Error>
 where
     F: ReconFrame + Default,
@@ -163,11 +166,14 @@ where
     let references = picture.references();
     let cancel = &picture.cancel;
     let (frame, info) = (&mut picture.frame, &mut picture.filter_info);
-    let deblock = deblock && info.slices.len() == 1;
+    // Decoding in order tells what is wrong.
+    if info.slices.len() != 1 {
+        return Err(Error::Invalid("slice segments overlap or leave a gap"));
+    }
     if refs.is_some() {
         info.motion.resize(info.w4 * info.h4, ColMotion::default());
     }
-    let (widths, w4) = (*frame.widths(), info.w4);
+    let (widths, heights, w4) = (*frame.widths(), *frame.heights(), info.w4);
     let ctbs = sps.pic_size_in_ctbs().0 as usize;
     let ctb = sps.ctb_size() as usize;
     let sh = sps.chroma_subsampling().1 as usize;
@@ -178,24 +184,18 @@ where
     let [y, cb, cr] = frame.planes_mut();
     let mut planes = [(y, 0), (cb, 1), (cr, 2)]
         .map(|(p, c)| p.chunks_mut((lines[c] * widths[c] as usize).max(1)));
-    let mut edges = info.edges.chunks_mut(blocks);
-    let mut intra = info.intra.chunks_mut(blocks);
-    let mut coded = info.coded.chunks_mut(blocks);
-    let mut qp_y = info.qp_y.chunks_mut(blocks);
-    let mut no_filter = info.no_filter.chunks_mut(blocks);
     let mut motion = info.motion.chunks_mut(blocks);
-    let mut sao = info.sao.chunks_mut(ctbs);
-    let outputs: Vec<_> = (0..substreams.len())
-        .map(|_| {
+    let count = substreams.len();
+    let outputs: Vec<_> = (0..count)
+        .map(|r| {
             Mutex::new(Output {
                 planes: planes.each_mut().map(|p| p.next().unwrap_or_default()),
-                edges: edges.next().unwrap_or_default(),
-                intra: intra.next().unwrap_or_default(),
-                coded: coded.next().unwrap_or_default(),
-                qp_y: qp_y.next().unwrap_or_default(),
-                no_filter: no_filter.next().unwrap_or_default(),
                 motion: motion.next().unwrap_or_default(),
-                sao: sao.next().unwrap_or_default(),
+                last_units: FilterInfo::default(),
+                sao: Vec::new(),
+                no_filter: Vec::new(),
+                around: Default::default(),
+                borders: usize::from(r > 0) + usize::from(r + 1 < count),
             })
         })
         .collect();
@@ -209,6 +209,7 @@ where
         let mut row_frame = F::default();
         let mut buffers = Default::default();
         let mut grids = Default::default();
+        let mut scratch = Vec::new();
         loop {
             let r = next.fetch_add(1, Ordering::Relaxed);
             let Some(row) = rows.get(r) else { break };
@@ -295,60 +296,98 @@ where
                 break;
             }
 
-            if deblock {
+            if filter {
                 // The rows below have their own copy of the samples that they predict from.
                 recon.deblock(Edges::SecondRow);
             }
-            let mut own = lock(&outputs[r]);
-            let out = &mut *own;
-            for (c, plane) in out.planes.iter_mut().enumerate() {
-                let start = lines[c] * widths[c] as usize;
-                plane.copy_from_slice(&recon.frame.plane(c)[start..]);
+            {
+                let out = &mut *lock(&outputs[r]);
+                for (c, plane) in out.planes.iter_mut().enumerate() {
+                    let start = lines[c] * widths[c] as usize;
+                    plane.copy_from_slice(&recon.frame.plane(c)[start..]);
+                }
+                let done = &recon.filter_info;
+                // A row of intra blocks leaves no motion.
+                if let Some(motion) = done.motion.get(blocks..) {
+                    out.motion.copy_from_slice(motion);
+                }
+                if filter {
+                    out.last_units = done.last_units();
+                    out.sao = done.sao[ctbs..].to_vec();
+                    if done.no_filter.contains(&true) {
+                        out.no_filter = done.no_filter[blocks..].to_vec();
+                    }
+                }
             }
-            let done = &recon.filter_info;
-            out.edges.copy_from_slice(&done.edges[blocks..]);
-            out.intra.copy_from_slice(&done.intra[blocks..]);
-            out.coded.copy_from_slice(&done.coded[blocks..]);
-            out.qp_y.copy_from_slice(&done.qp_y[blocks..]);
-            out.no_filter.copy_from_slice(&done.no_filter[blocks..]);
-            // A row of intra blocks leaves no motion.
-            if let Some(motion) = done.motion.get(blocks..) {
-                out.motion.copy_from_slice(motion);
-            }
-            out.sao.copy_from_slice(&done.sao[ctbs..]);
-            drop(own);
             row.lock().done = ctbs as u32 + 1;
             row.progress.notify_all();
-            if let Some(above) = above.filter(|_| deblock)
+            if let Some(above) = above.filter(|_| filter)
                 && above.wait(ctbs as u32 + 1).is_ok()
             {
-                let mut above = lock(&outputs[r - 1]);
-                let last = |c: usize| {
+                // The border with the row above, four lines on each side.
+                let border = |c: usize| {
                     let width = widths[c] as usize;
-                    (lines[c] - 4) * width..lines[c] * width
+                    [
+                        (lines[c] - 4) * width..lines[c] * width,
+                        lines[c] * width..(lines[c] + 4) * width,
+                    ]
                 };
+                let mut guard = lock(&outputs[r - 1]);
+                let above = &mut *guard;
                 for (c, plane) in above.planes.iter().enumerate() {
-                    recon.frame.plane_mut(c)[last(c)].copy_from_slice(&plane[last(c)]);
+                    let [last, _] = border(c);
+                    recon.frame.plane_mut(c)[last.clone()].copy_from_slice(&plane[last]);
                 }
-                let info = &mut recon.filter_info;
-                let units = blocks - w4..blocks;
-                info.intra[units.clone()].copy_from_slice(&above.intra[units.clone()]);
-                info.coded[units.clone()].copy_from_slice(&above.coded[units.clone()]);
-                info.qp_y[units.clone()].copy_from_slice(&above.qp_y[units.clone()]);
-                info.no_filter[units.clone()].copy_from_slice(&above.no_filter[units.clone()]);
-                if let Some(motion) = info.motion.get_mut(units.clone()) {
-                    motion.copy_from_slice(&above.motion[units]);
-                }
+                recon.filter_info.set_units(blocks - w4, &above.last_units);
                 recon.deblock(Edges::Border);
+                let mut own_lines: [Vec<F::Sample>; 3] = Default::default();
                 for (c, plane) in above.planes.iter_mut().enumerate() {
-                    plane[last(c)].copy_from_slice(&recon.frame.plane(c)[last(c)]);
+                    let ([last, first], samples) = (border(c), recon.frame.plane(c));
+                    plane[last.clone()].copy_from_slice(&samples[last.clone()]);
+                    let width = widths[c] as usize;
+                    own_lines[c] = samples[last.end - width..last.end].to_vec();
+                    above.around[1][c] = samples[first.start..first.start + width].to_vec();
                 }
-                drop(above);
+                drop(guard);
                 let mut own = lock(&outputs[r]);
                 for (c, plane) in own.planes.iter_mut().enumerate() {
-                    let start = lines[c] * widths[c] as usize;
-                    let count = plane.len().min(4 * widths[c] as usize);
-                    plane[..count].copy_from_slice(&recon.frame.plane(c)[start..start + count]);
+                    let [_, first] = border(c);
+                    let from = &recon.frame.plane(c)[first.start..];
+                    let count = first.len().min(from.len());
+                    plane[..count].copy_from_slice(&from[..count]);
+                }
+                own.around[0] = own_lines;
+                drop(own);
+                for r in [r - 1, r] {
+                    let out = &mut *lock(&outputs[r]);
+                    out.borders -= 1;
+                    if out.borders > 0 {
+                        continue;
+                    }
+                    for (c, plane) in out.planes.iter_mut().enumerate() {
+                        if out.sao.iter().all(|p| p.type_idx[c] == 0) {
+                            continue;
+                        }
+                        let around = out
+                            .around
+                            .each_ref()
+                            .map(|lines| Some(&lines[c][..]).filter(|line| !line.is_empty()));
+                        let of = SaoRow {
+                            cy: r as u32,
+                            params: &out.sao,
+                            no_filter: &out.no_filter,
+                        };
+                        let size = (widths[c], heights[c]);
+                        sao_row(
+                            plane,
+                            around,
+                            c,
+                            of,
+                            size,
+                            recon.filter_context(),
+                            &mut scratch,
+                        );
+                    }
                 }
             }
             grids = pic.into_buffers();
@@ -363,12 +402,10 @@ where
     });
     drop(outputs);
     if let Some(e) = error.into_inner().unwrap_or_else(PoisonError::into_inner) {
-        let slices = std::mem::take(&mut info.slices);
-        info.reset(sps, &picture.layout);
-        info.slices = slices;
+        info.motion.clear();
         return Err(e);
     }
-    picture.deblocked = deblock;
+    picture.filtered = filter;
     #[cfg(test)]
     DECODED.with(|n| n.set(n.get() + 1));
     Ok(())
