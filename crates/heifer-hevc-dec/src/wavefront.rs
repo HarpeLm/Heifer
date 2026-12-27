@@ -162,6 +162,7 @@ where
     F: ReconFrame + Default,
     for<'r> Reconstructor<'r, F>: Sink,
 {
+    picture.grow(u32::MAX);
     let (sps, pps, threads) = (picture.sps, picture.pps, picture.threads);
     let references = picture.references();
     let cancel = &picture.cancel;
