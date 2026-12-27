@@ -323,9 +323,12 @@ impl Decoder {
                 current
             }
         };
-        // Frames decoded on several threads are not kept in this form.
+        // Frames decoded on several threads are not kept in this form. One that is shown again frees
+        // nothing: what is spare stays so.
         let old = self.references.refresh(frame, &current);
-        self.spare.planes = old.filter(|_| self.threads <= 1);
+        if self.threads <= 1 && old.is_some() {
+            self.spare.planes = old;
+        }
         if !fh.show_frame {
             return Ok(None);
         }
