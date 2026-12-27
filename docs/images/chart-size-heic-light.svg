@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="182" viewBox="0 0 440 182" role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<title>Size of HEIC files. same quality, heifer = 100. heifer 100, x265 medium 110, heic-rs 170</title>
+<rect x=".5" y=".5" width="439" height="181" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
+<text x="20" y="32" font-size="17" font-weight="600" fill="#191919">Size of HEIC files</text>
+<text x="20" y="54" font-size="13" fill="#666666">same quality, heifer = 100</text>
+<text x="118" y="91" font-size="14" text-anchor="end" font-weight="600" fill="#191919">heifer</text>
+<path d="M128 78h130.1a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-130.1z" fill="#257de0"/>
+<text x="270.1" y="91" font-size="14" font-weight="600" fill="#191919">100</text>
+<text x="118" y="121" font-size="14" text-anchor="end" fill="#666666">x265 medium</text>
+<path d="M128 108h143.5a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-143.5z" fill="#c2c2c2"/>
+<text x="283.5" y="121" font-size="14" fill="#191919">110</text>
+<text x="118" y="151" font-size="14" text-anchor="end" fill="#666666">heic-rs</text>
+<path d="M128 138h224.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-224.0z" fill="#c2c2c2"/>
+<text x="364.0" y="151" font-size="14" fill="#191919">170</text>
+</svg>
