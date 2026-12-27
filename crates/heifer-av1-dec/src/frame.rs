@@ -612,6 +612,8 @@ impl FrameHeader {
         };
         let frame_width =
             (upscaled_width * 8 + u32::from(superres_denom) / 2) / u32::from(superres_denom);
+        // Annex A asks for at least 16 samples: libaom encodes narrower frames with 16, or unscaled.
+        let frame_width = frame_width.max(upscaled_width.min(16));
         let mi_cols = 2 * frame_width.div_ceil(8);
         let mi_rows = 2 * frame_height.div_ceil(8);
         let (render_width, render_height) = match found_ref {
