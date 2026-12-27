@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="182" viewBox="0 0 440 182" role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<title>Reading an iPhone photo. HEIC, 12 MP, milliseconds, all cores. heifer 13 ms, heic-rs 30 ms, libheif 62 ms</title>
+<rect x=".5" y=".5" width="439" height="181" rx="8" fill="#191919" stroke="#303030"/>
+<text x="20" y="32" font-size="17" font-weight="600" fill="#efefef">Reading an iPhone photo</text>
+<text x="20" y="54" font-size="13" fill="#9c9c9c">HEIC, 12 MP, milliseconds, all cores</text>
+<text x="118" y="91" font-size="14" text-anchor="end" font-weight="600" fill="#efefef">heifer</text>
+<path d="M128 78h43.8a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-43.8z" fill="#338ced"/>
+<text x="183.8" y="91" font-size="14" font-weight="600" fill="#efefef">13 ms</text>
+<text x="118" y="121" font-size="14" text-anchor="end" fill="#9c9c9c">heic-rs</text>
+<path d="M128 108h106.3a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-106.3z" fill="#5c5c5c"/>
+<text x="246.3" y="121" font-size="14" fill="#efefef">30 ms</text>
+<text x="118" y="151" font-size="14" text-anchor="end" fill="#9c9c9c">libheif</text>
+<path d="M128 138h224.0a4.0 4.0 0 0 1 4.0 4.0v8.0a4.0 4.0 0 0 1 -4.0 4.0h-224.0z" fill="#5c5c5c"/>
+<text x="364.0" y="151" font-size="14" fill="#efefef">62 ms</text>
+</svg>
