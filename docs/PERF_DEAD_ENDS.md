@@ -203,13 +203,13 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
-| Prédiction intra en 16 bits, 4 variantes | 0 à +4 % | non cherchée | |
+| Prédiction intra en 16 bits, 4 variantes | 0 à +4 % | non cherchée | fait le 27 décembre 2026 : en `u16` jusqu'à 10 bits, voisins et lissage compris |
 | Référence lue par 4 | 0,5 %, dans le bruit | | testeur de placement disponible |
 | Conversion des couleurs réécrite | 0 | | |
 | Conversion des couleurs découpée en fonctions de ligne | +5,6 % | | |
 | Transformées écrites en boucles, 4 voies | +4,6 % | | |
 | Planar à taille constante | +2,4 % ; 0 avec AVX2 | | |
-| Entrées des transformées réduites à `i16` au chargement, pour `pmaddwd` (x86-64) | 0 | perdu en passant par les tableaux de la pile | tables en `i16` |
+| Entrées des transformées réduites à `i16` au chargement, pour `pmaddwd` (x86-64) | 0 | perdu en passant par les tableaux de la pile | fait le 27 décembre 2026 : module `pairs`, huit coefficients par noyau, chacun hors ligne |
 | AVX2 pour les bords verticaux de luminance (x86-64) | +12 % sur cette étape | les échantillons y sont transposés | |
 | AVX2 pour le filtre de contours des couleurs et le lissage des références (x86-64) | 0 | | |
 | Transformées à 8 voies avec AVX2 (x86-64) | -1,5 % sur q50, mais +4 % sur M5 | la forme en boucles perd sur ARM | deux versions du code acceptées |
@@ -217,12 +217,16 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | AVX2 choisi à l'exécution avec `multiversion` 0.9.2 (x86-64, PR 101) | écriture -30 à -51 %, lecture -7 à -21 %, mais la lecture perd 1 % sans AVX2 | la macro écrit de l'`unsafe` dans nos crates | jamais avec elle : dépendance refusée le 24 décembre 2026 ; à refaire si Rust le permet sans `unsafe` |
 | `fearless_simd` 0.5.0 au lieu de `multiversion`, pour n'avoir aucun `unsafe` chez nous (x86-64) | +2 à +3 % sur les HEIC, +1 à +2,5 % sans AVX2, +4 % sur q20 avec un M5 | une fermeture perd la garantie que ses références ne se recouvrent pas | jamais : dépendance refusée le 24 décembre 2026 |
 | Attente active entre threads (`wavefront.rs`) | 4 threads -4 %, 10 threads 0, une photo +3 à +5 % | à 4 threads, la photo q20 atteint déjà le débit maximal du Mac | |
-| Filtre de contours des couleurs par blocs de 8 lignes, avec des vecteurs (4 variantes) | +1 à +8 % sur l'image | presque chaque bloc a ses propres seuils : les réunir coûte plus que le filtre | |
+| Filtre de contours des couleurs par blocs de 8 lignes, avec des vecteurs (6 variantes) | +1 à +8 % sur l'image ; les deux dernières +1,5 % sur M5 et +2 % sur x86-64 | presque chaque bloc a ses propres seuils : les réunir coûte plus que le filtre, même réduit à 42 instructions | |
 | Le même par lignes entières, sans condition | bords verticaux deux fois plus lents en 4:4:4 ; bords horizontaux plus rapides, mais 0 sur l'image | les échantillons des bords verticaux sont rassemblés un par un | |
 | Filtres de luminance sans branche : le fort et le normal calculés, puis choisis | +25 à +80 % sur ces étapes | la plupart des blocs n'ont besoin que d'un des deux | |
 | Forces des contours calculées par lignes entières | 0 à +1 % | il faut les relire une par une | |
 | Blocs de luminance lus et écrits sans `chunks` ; décision prise avant la copie | +3 à +5 % sur q20 | LLVM range alors le bloc valeur par valeur au lieu de garder des vecteurs | SIMD explicite permis |
 | Transposition 8×8 des bords verticaux dans sa propre fonction, 5 formes (`zip` en trois tours, `st4` puis assemblage) | +1 à +4 % sur q20, même avec 3 % d'instructions en moins | LLVM défait les `zip` ; avec `st4`, de petites écritures sont relues d'un bloc | SIMD explicite permis |
+| Transposition 8×8 des bords verticaux dans des entiers de 64 bits | M5 +2 %, dont +4 % sur q20 ; x86-64 +43 % d'instructions sur cette étape | LLVM passe des vecteurs aux registres entiers | |
+| Voisins de la prédiction intra lus avec `step_by` et `skip` | M5 +2,4 % | des boucles par indice donnent -1 % | |
+| Prédictions horizontales transposées par carrés de 8×8, sur M5 | +1,4 %, dont +3,3 % sur q20 | la boucle simple y est déjà rapide ; gardé sur x86-64 : -3 % sur q20 | |
+| Remise à l'échelle des coefficients par produits de 16 bits | -0,4 % d'instructions sur x86-64, dans le bruit partout | les bornes coûtent plus que le produit | |
 
 ## HEIC, encodeur
 
