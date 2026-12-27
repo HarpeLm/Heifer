@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::Error;
+use crate::filters::Edges;
 use crate::inter::{ColMotion, SliceRefs};
 use crate::nal::{emulation_prevention_bytes, unescape_rbsp};
 use crate::params::{Pps, Sps};
@@ -58,9 +59,14 @@ pub(crate) fn substreams<'d>(
     Some(out)
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What a row of CTBs leaves to the one below.
 struct Below<T> {
-    /// Number of CTBs decoded, and whether there will be no more.
+    /// Number of CTBs decoded, and one more once the row is in the picture; whether there will be
+    /// no more.
     done: u32,
     closed: bool,
     contexts: Option<PackedContexts>,
@@ -90,7 +96,7 @@ impl<T: PlaneSample> Row<T> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Below<T>> {
-        self.below.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.below)
     }
 
     /// Waits until `count` CTBs are decoded: an error if the row stopped before.
@@ -137,7 +143,8 @@ struct Output<'f, T> {
 }
 
 /// Decodes a picture from the [`substreams`] of its rows into `picture`, on as many threads as it
-/// may use, without the in-loop filters. `refs` describes the reference pictures of a P or B slice.
+/// may use. `refs` describes the reference pictures of a P or B slice. With `deblock`, each row goes
+/// through the deblocking filter where it was decoded: SAO is then the only filter left.
 ///
 /// An error leaves `picture` as before, but for its samples: decoding it in order may still work.
 pub(crate) fn decode<F>(
@@ -146,6 +153,7 @@ pub(crate) fn decode<F>(
     slice_qp_y: i32,
     substreams: &[&[u8]],
     refs: Option<&SliceRefs<'_>>,
+    deblock: bool,
 ) -> Result<(), Error>
 where
     F: ReconFrame + Default,
@@ -155,6 +163,7 @@ where
     let references = picture.references();
     let cancel = &picture.cancel;
     let (frame, info) = (&mut picture.frame, &mut picture.filter_info);
+    let deblock = deblock && info.slices.len() == 1;
     if refs.is_some() {
         info.motion.resize(info.w4 * info.h4, ColMotion::default());
     }
@@ -281,13 +290,17 @@ where
             });
             let result = result.and_then(|()| recon.error.take().map_or(Ok(()), Err));
             if let Err(e) = result {
-                *error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                *lock(&error) = Some(e);
                 next.store(rows.len(), Ordering::Relaxed);
                 break;
             }
 
-            let mut out = outputs[r].lock().unwrap_or_else(PoisonError::into_inner);
-            let out = &mut *out;
+            if deblock {
+                // The rows below have their own copy of the samples that they predict from.
+                recon.deblock(Edges::SecondRow);
+            }
+            let mut own = lock(&outputs[r]);
+            let out = &mut *own;
             for (c, plane) in out.planes.iter_mut().enumerate() {
                 let start = lines[c] * widths[c] as usize;
                 plane.copy_from_slice(&recon.frame.plane(c)[start..]);
@@ -303,6 +316,41 @@ where
                 out.motion.copy_from_slice(motion);
             }
             out.sao.copy_from_slice(&done.sao[ctbs..]);
+            drop(own);
+            row.lock().done = ctbs as u32 + 1;
+            row.progress.notify_all();
+            if let Some(above) = above.filter(|_| deblock)
+                && above.wait(ctbs as u32 + 1).is_ok()
+            {
+                let mut above = lock(&outputs[r - 1]);
+                let last = |c: usize| {
+                    let width = widths[c] as usize;
+                    (lines[c] - 4) * width..lines[c] * width
+                };
+                for (c, plane) in above.planes.iter().enumerate() {
+                    recon.frame.plane_mut(c)[last(c)].copy_from_slice(&plane[last(c)]);
+                }
+                let info = &mut recon.filter_info;
+                let units = blocks - w4..blocks;
+                info.intra[units.clone()].copy_from_slice(&above.intra[units.clone()]);
+                info.coded[units.clone()].copy_from_slice(&above.coded[units.clone()]);
+                info.qp_y[units.clone()].copy_from_slice(&above.qp_y[units.clone()]);
+                info.no_filter[units.clone()].copy_from_slice(&above.no_filter[units.clone()]);
+                if let Some(motion) = info.motion.get_mut(units.clone()) {
+                    motion.copy_from_slice(&above.motion[units]);
+                }
+                recon.deblock(Edges::Border);
+                for (c, plane) in above.planes.iter_mut().enumerate() {
+                    plane[last(c)].copy_from_slice(&recon.frame.plane(c)[last(c)]);
+                }
+                drop(above);
+                let mut own = lock(&outputs[r]);
+                for (c, plane) in own.planes.iter_mut().enumerate() {
+                    let start = lines[c] * widths[c] as usize;
+                    let count = plane.len().min(4 * widths[c] as usize);
+                    plane[..count].copy_from_slice(&recon.frame.plane(c)[start..start + count]);
+                }
+            }
             grids = pic.into_buffers();
             (row_frame, buffers) = recon.into_unfiltered();
         }
@@ -320,6 +368,7 @@ where
         info.slices = slices;
         return Err(e);
     }
+    picture.deblocked = deblock;
     #[cfg(test)]
     DECODED.with(|n| n.set(n.get() + 1));
     Ok(())
