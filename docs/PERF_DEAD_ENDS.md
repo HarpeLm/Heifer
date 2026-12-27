@@ -248,6 +248,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Blocs 4×4 prédits dans des entiers de 64 bits, sans passer par la mémoire | 0 sur M5 et x86-64 | les lectures en attente évitées ne sont pas sur le chemin le plus long | |
 | Planar par taille, sommes par colonne | -4 millions d'instructions, mais M5 +0,6 %, x86-64 +1,3 % | | |
 | Voisins du dessus écrits 8 à la fois | 0 | | |
+| Marques de tranche posées par bloc de 64 au lieu de chaque unité de codage, dans les images intra | M5 -0,3 %, x86-64 +0,7 % (q20 +1,5 %) | | |
 | `TransformBlock` passé par valeur à une fonction hors ligne | 0 | | fait le 27 décembre 2026 : la fonction est en ligne |
 | Options de LLVM (x86-64) : `-inline-threshold` à 50 ou 120, `unroll-threshold`, `opt-level=2` | +0,9 à +2,7 %, +2,2 %, +52 % | | |
 | Tout le code compilé pour AVX2 (x86-64) | -1 % seulement | | |
