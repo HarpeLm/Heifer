@@ -3393,6 +3393,23 @@ fn cut<const N: usize, T>(mut rows: [&[T]; N], n: usize) -> [&[T]; N] {
 #[inline(always)]
 #[allow(clippy::needless_range_loop)] // An iterator over `out` leaves its last samples out of the vectors.
 fn convolve<T>(taps: [&[i16]; 7], f: &[i32; 4], out: &mut [T], round: impl Fn(i32) -> T) {
+    // In the loop on a row, LLVM forgets that the taps have 16 bits: SSE2 then multiplies 32 bits.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+    if out.len().is_multiple_of(LINES) {
+        let n = out.len() / LINES;
+        let [a, b, c, d, e, g, h] = cut(taps.map(|row| row.as_chunks::<LINES>().0), n);
+        let f = [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
+        for (k, out) in out.as_chunks_mut::<LINES>().0.iter_mut().enumerate() {
+            let (a, b, c, d) = (&a[k], &b[k], &c[k], &d[k]);
+            let (e, g, h, f) = (&e[k], &g[k], &h[k], std::hint::black_box(f));
+            let mul = |v: i16, f: i16| i32::from(v) * i32::from(f);
+            for i in 0..LINES {
+                let outer = mul(a[i].wrapping_add(h[i]), f[0]) + mul(b[i].wrapping_add(g[i]), f[1]);
+                out[i] = round(outer + mul(c[i].wrapping_add(e[i]), f[2]) + mul(d[i], f[3]));
+            }
+        }
+        return;
+    }
     let n = out.len();
     let [a, b, c, d, e, g, h] = cut(taps, n);
     let f = [f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16];
@@ -3634,11 +3651,19 @@ fn box_row<const D: usize, const DEEP: bool>(
             square = square.wrapping_add(squares[i][x]);
         }
         let d = round2_u32(total, bd_shift);
+        // At most 25 * 255: with the mask, x86-64 multiplies 16 bits.
+        let d = if cfg!(target_arch = "x86_64") {
+            d & 0x7fff
+        } else {
+            d
+        };
         let p = (round2_u32(square, 2 * bd_shift) * n).saturating_sub(d * d);
         let z = round2_u32(p.wrapping_mul(s), SGRPROJ_MTABLE_BITS) as i32;
         let inverse = one_over_z_plus_1(z);
         a[x] = inverse as i16;
-        b[x] = round2_u32(inverse as u32 * total * one_over_n, SGRPROJ_RECIP_BITS) as i32;
+        let total = if DEEP { total } else { d };
+        let scaled = inverse as u32 * total * one_over_n;
+        b[x] = round2_u32(scaled, SGRPROJ_RECIP_BITS) as i32;
     }
 }
 
@@ -3646,7 +3671,14 @@ fn box_row<const D: usize, const DEEP: bool>(
 /// table, a division has vector instructions; a test compares all the values.
 #[inline(always)]
 fn one_over_z_plus_1(z: i32) -> i32 {
-    let v = (256.0 / (z as f32 + 257.0 / 256.0) + 255.0 / 512.0) as i32;
+    let v = 256.0 / (z as f32 + 257.0 / 256.0);
+    let v = if cfg!(target_arch = "x86_64") {
+        // LLVM converts to an integer one value at a time there. The sum with 2^23 rounds to the
+        // nearest: its low bits are the integer.
+        ((v - 1.0 / 512.0 + 8_388_608.0).to_bits() & 0x1ff) as i32
+    } else {
+        (v + 255.0 / 512.0) as i32
+    };
     if z < 255 { v } else { 0 }
 }
 
