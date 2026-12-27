@@ -229,6 +229,9 @@ where
                 std::mem::take(&mut row_frame),
                 std::mem::take(&mut buffers),
             );
+            if r > 0 {
+                recon.set_in_order();
+            }
             recon.start_slice(header);
             let y_offset = (r as i32 - 1) * ctb as i32;
             recon.set_row_of(&references, y_offset);
