@@ -16,6 +16,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 3. **Mesurer avec le profil `release` par défaut** : un essai gagnait 9 % avec `lto = "fat"` et perdait 4 % par défaut.
 4. **Un gain sur M5 peut être une perte sur x86-64**, et l'inverse : NEON sépare les voisins en une instruction, SSE2 non.
 5. **Quand les threads sont occupés à 97 % ou plus**, l'ordre des tâches ne peut plus rien donner : seul compte le travail total.
+6. **`std::arch` ne sert à rien sans `unsafe`** : une fonction ordinaire n'a pas le droit d'appeler une fonction `#[target_feature]`, même pour NEON ou SSE2, toujours présents (rustc 1.100.1).
 
 ## AV1, décodeur
 
@@ -38,6 +39,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Contextes lus à leur taille exacte | +0,6 % | | |
 | Table du parcours cherchée plus tard | 0 | | |
 | Moins d'écritures dans les contextes de blocs | -0,8 % d'instructions, 0 en cycles | | |
+| x86-64, trois produits en un dans `symbol4`, voies de 17 bits | 1,011 sur 7 photos | le décalage des trois champs avant chaque produit coûte plus que le produit gagné | CDF déjà espacées de 17 bits en mémoire |
+| Bloc remis à zéro sans effacer ses couleurs de palette | dans le bruit | | |
 
 ### Transformées et résidu
 
@@ -48,6 +51,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | `zip` générique sur la largeur | photos +50 % | la version 8 bits n'est plus vectorisée | |
 | Tables de cosinus opaques | +0,7 % | | |
 | Une fonction de transformée par plan | +1,7 % | | |
+| x86-64, DCT par voies : zéros écrits avant la permutation | 1,003 sur 8 photos | moins de produits, mais une copie en plus | zéros déjà écrits en amont |
 
 ### Prédiction intra
 
@@ -74,6 +78,10 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Copie à part pour les échantillons entiers | 1,000 | | |
 | Bords des références réécrits | 1,003 | | |
 | Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
+| Copie de blocs entiers avec `chunks_exact` ou `first_chunk` | 0,995 à 1,001 | chaque ligne devient un `memcpy`, ou rien ne change | |
+| Bord répété par une copie de l'intérieur et un remplissage | dans le bruit, 1,023 sur un extrait | | |
+| x86-64, 10 bits : produits signés et coefficients gardés par ligne | 1,020 sur un extrait, pour 2,7 % d'instructions en moins | les coefficients sont rechargés à chaque produit | produits groupés sans rechargement |
+| x86-64, filtre vertical par tranches de 16 dès 32 de large | -1,1 à +1,1 % d'instructions | 125 valeurs mises de côté sur la pile avec 8 coefficients, rien de changé avec 6 | |
 
 ### Déformations (warp)
 
@@ -85,6 +93,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Lignes déformées partagées entre blocs 8×8 superposés (trois variantes) | 0,94 à 1,07 selon l'extrait, et d'un passage à l'autre | les instructions augmentent presque partout : LLVM vectorise d'une ligne à l'autre quand leur nombre varie, et recentre à chacun des 8 chargements | nombre de lignes fixe et recentrage fait avant, essai non terminé |
 | Ligne déformée recentrée une fois, à travers `black_box` | 0,97 à 1,03, pour 1 à 6 % d'instructions en moins | non établi ; sans doute la ligne écrite puis relue aussitôt | |
 | Coefficients de déformation sur 16 bits | 0,999 | | |
+| x86-64, `warp_sum` sur des tableaux de 8 | 0, même assembleur | 64 produits un par un restent | |
 
 ### Vecteurs de mouvement
 
@@ -96,6 +105,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Échantillons temporels répétés non relus | 0,998, dans le bruit | | testeur de placement disponible |
 | Tri de la pile de vecteurs sans branches | 1,001 ± 0,002 | la pile est trop courte | |
 | `mvs_to_save` sans branches | 1,004, avec le tri dans le même essai | | |
+| `scan_row`, `scan_col` et `add_ref_mv_candidate` toujours en ligne | dans le bruit | LLVM garde `add_ref` hors ligne | |
+| `temporal_scan` avec des boucles comptées | +1,6 % sur un extrait | non cherchée | |
+| Sortie immédiate de `add_ref` pour un voisin intra | dans le bruit | | |
 
 ### Déblocage
 
