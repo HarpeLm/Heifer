@@ -78,7 +78,12 @@ impl FrameParser {
         let mut dropped_frame = false;
         let mut current: Option<CodedFrame<'a>> = None;
         for obu in obus(data) {
-            let obu = obu?;
+            let mut obu = obu?;
+            // The first header of a frame marked as a copy is against the format. Read it, as dav1d
+            // does: skipped, the frame would be missing without an error.
+            if obu.obu_type == ObuType::RedundantFrameHeader {
+                obu.obu_type = ObuType::FrameHeader;
+            }
             if obu.obu_type == ObuType::SequenceHeader {
                 if current.is_some() {
                     return Err(Error::Invalid("sequence header inside a frame"));
@@ -91,7 +96,7 @@ impl FrameParser {
                 ObuType::FrameHeader | ObuType::Frame | ObuType::TileGroup
             );
             if !is_frame_obu {
-                continue; // temporal delimiters, metadata, padding, redundant frame headers
+                continue; // temporal delimiters, metadata, padding
             }
             let seq = self
                 .sequence
@@ -333,7 +338,9 @@ mod tests {
             obu(4, &p)
         };
         let mut data = start.clone();
+        data[start.len() - 6] = 7 << 3 | 0b10; // a first header marked as a copy is read
         data.extend(obu(3, &[0xFF])); // a frame header copy is skipped
+        data.extend(obu(7, &[0xFF]));
         data.extend(group(0, 0, 0x11));
         data.extend(group(1, 1, 0x22));
         let frames = frames(&data, &[]).unwrap();
