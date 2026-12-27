@@ -45,7 +45,8 @@ pub struct FilterInfo {
     pub edges: Vec<u8>,
     /// The unit belongs to an intra coding unit.
     pub intra: Vec<bool>,
-    /// The unit belongs to a luma transform block with non-zero coefficients.
+    /// The unit belongs to a luma transform block with non-zero coefficients of an inter coding unit:
+    /// the edges of the intra ones do not depend on it.
     pub coded: Vec<bool>,
     /// Motion of the unit, for the boundary strength of inter blocks.
     pub motion: Vec<EdgeMotion>,
@@ -635,7 +636,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
             }
             slice = usize::from(info.slice[iq]);
         }
-        thresholds[slice].luma[usize::from(bs == 2)][mean_qp(info, ip, iq)]
+        thresholds[slice].luma[usize::from(bs == 2)][mean_qp(info.qp_y[ip], info.qp_y[iq])]
     };
     // Whether samples before and after the edge at a unit keep their values.
     let kept =
@@ -1069,8 +1070,8 @@ fn filter_normal<L: Lane>(
 
 /// The mean `QpY` of two units, rounded up, as [`Thresholds`] count it.
 #[inline(always)]
-fn mean_qp(info: &FilterInfo, ip: usize, iq: usize) -> usize {
-    (((i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1) + 64) as usize & 127
+fn mean_qp(p: i8, q: i8) -> usize {
+    (((i32::from(p) + i32::from(q) + 1) >> 1) + 64) as usize & 127
 }
 
 /// Applies the chroma deblocking filter (§8.7.2.5.5) across vertical (`VERTICAL`) or horizontal
@@ -1119,7 +1120,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
             }
             slice = usize::from(info.slice[iq]);
         }
-        thresholds[slice].chroma_tc[c - 1][mean_qp(info, ip, iq)]
+        thresholds[slice].chroma_tc[c - 1][mean_qp(info.qp_y[ip], info.qp_y[iq])]
     };
 
     // Units of 4×4 luma samples along the eight lines of a place, from one of its lines on.
@@ -1168,6 +1169,8 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
         (first + 1).next_multiple_of(8)
     };
     let mut marks = vec![0; w4];
+    // The places with an edge, and the thresholds of their units.
+    let mut with_edge = vec![(0, [0; 4]); w4 / (2 * sw) + 2];
     for yc in (start..end).step_by(8) {
         let row = yc * sh / 4 * w4;
         // The units that the picture has here.
@@ -1195,28 +1198,52 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
             }
             padded.resize(height * stride, T::default());
         }
-        let mut count = 0;
+        let mut with_edges = 0;
         for (place, marks) in marks.chunks(2 * sw).enumerate().skip(usize::from(VERTICAL)) {
             let on = if VERTICAL {
                 marks[0]
             } else {
                 marks.iter().fold(0, |a, b| a | b)
             };
-            if on == 0 {
+            with_edge[with_edges] = (2 * sw * place, [0; 4]);
+            with_edges += usize::from(on != 0);
+        }
+        let mut count = 0;
+        let with_edge = &mut with_edge[..with_edges];
+        for k in 0..4 {
+            let u = k * units / 4;
+            if VERTICAL && u >= here {
+                break;
+            }
+            let (line, ahead) = if VERTICAL {
+                (row + u * w4, 0)
+            } else {
+                (row, u)
+            };
+            if !still {
+                for (at, limits) in &mut *with_edge {
+                    if *at + ahead < w4 {
+                        limits[k] = threshold(line + *at + ahead);
+                    }
+                }
                 continue;
             }
-            let iq = row + 2 * sw * place;
-            let of = |u: usize| if VERTICAL { u < here } else { u < marks.len() };
-            let mut limits = [0; 4];
-            for (k, limit) in limits.iter_mut().enumerate() {
-                let u = k * units / 4;
-                if of(u) {
-                    *limit = threshold(iq + u * next);
+            // Without a branch on the edge, which half of the units have.
+            let (edges, qp) = (&info.edges[line..][..w4], &info.qp_y[line..][..w4]);
+            let (above, left) = if VERTICAL { (0, 1) } else { (w4, 0) };
+            let before = &info.qp_y[line - above..][..w4];
+            let tc = &thresholds[0].chroma_tc[c - 1];
+            for (at, limits) in &mut *with_edge {
+                let at = *at + ahead;
+                if at < w4 {
+                    let on = -i16::from(edges[at] & any_edge != 0);
+                    limits[k] = tc[mean_qp(before[at - left], qp[at])] & on;
                 }
             }
-            if limits == [0; 4] {
-                continue;
-            }
+        }
+        for &mut (at, limits) in with_edge {
+            let (place, iq) = (at / (2 * sw), row + at);
+            let of = |u: usize| u < if VERTICAL { here } else { w4 - at };
             x[count] = 8 * place - if VERTICAL { 2 } else { 0 };
             tc[count] = [limits; 2];
             if has_no_filter {
@@ -1229,7 +1256,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
                     }
                 }
             }
-            count += 1;
+            count += usize::from(limits != [0; 4]);
             if count == PLACES {
                 filter(
                     &x,
