@@ -15,7 +15,7 @@ use crate::cabac::ArithmeticDecoder;
 use crate::contexts::{Contexts, ctx};
 use crate::inter::{self, Motion, MotionSource, PartMode, PuGeom, SliceRefs};
 use crate::params::{Pps, Sps};
-use crate::scan::{CtbLayout, ScanType, scan_index, scan_order, sub_raster};
+use crate::scan::{CtbLayout, ScanType, scan_index, scan_order, sub_places};
 use crate::slice::{SliceHeader, SliceType};
 use crate::{Cancel, Error};
 
@@ -205,8 +205,8 @@ pub struct TransformBlock<'a> {
 /// How the levels of a block become coefficients (§8.6.4.1).
 #[derive(Debug, Clone, Copy)]
 pub struct Scaling<'a> {
-    /// `ScalingFactor` of each coefficient, row-major. All 16 for a block of more than 4×4 with
-    /// `transform_skip_flag`, whatever this holds.
+    /// `ScalingFactor` of each coefficient, row-major. Empty if they are all 16, as they are anyway
+    /// for a block of more than 4×4 with `transform_skip_flag`.
     pub factors: &'a [u8],
     /// `levelScale[qP % 6] << (qP / 6)`.
     pub scale: i64,
@@ -214,13 +214,10 @@ pub struct Scaling<'a> {
     pub shift: u32,
 }
 
-/// The factors of a block without a scaling list.
-pub(crate) const FLAT: &[u8] = &[16; 32 * 32];
-
 impl Scaling<'_> {
     /// Leaves the levels as they are.
     const NONE: Self = Scaling {
-        factors: FLAT,
+        factors: &[],
         scale: 1,
         shift: 4,
     };
@@ -267,6 +264,8 @@ pub struct PredictionUnit {
 pub trait Sink {
     /// SAO parameters of a CTB.
     fn sao(&mut self, _ctb_x: u32, _ctb_y: u32, _params: &SaoParams) {}
+    /// A row of CTBs is complete, in a picture of one tile.
+    fn row_of_ctbs(&mut self, _ctb_y: u32) {}
     /// A transform block (prediction + optional residual).
     fn transform_block(&mut self, _tb: &TransformBlock<'_>) {}
     /// How to scale the levels of `tb`, not read yet, as they are read; `None` to receive them
@@ -909,6 +908,9 @@ impl Parser<'_, '_> {
             self.coding_tree_unit(x0, y0, cx, cy, rs, sink)?;
             ctus += 1;
             self.pic.decoded_ctbs += 1;
+            if cx + 1 == layout_w && self.pic.single_tile {
+                sink.row_of_ctbs(cy);
+            }
 
             let end_of_slice_segment = self.engine.decode_terminate() == 1;
             if wpp && cx == self.pic.layout.tile_column_start(cx) + 1 {
@@ -1545,10 +1547,11 @@ impl Parser<'_, '_> {
                 let mpm_idx = self.tr_bypass(2) as usize;
                 candidates[mpm_idx]
             } else {
-                let mut sorted = candidates;
-                sorted.sort_unstable();
+                // Sorted without branches: their order cannot be predicted.
+                let [a, b, c] = candidates;
+                let (low, high) = (a.min(b), a.max(b));
                 let mut mode = self.engine.decode_bypass_bits(5) as u8;
-                for c in sorted {
+                for c in [low.min(c), high.min(low.max(c)), high.max(c)] {
                     if mode >= c {
                         mode += 1;
                     }
@@ -1583,7 +1586,7 @@ impl Parser<'_, '_> {
             }
             let (xn, yn) = (xn as u32, yn as u32);
             let i = self.pic.idx(xn, yn);
-            if self.pic.pcm[i] {
+            if self.sps.pcm.is_some() && self.pic.pcm[i] {
                 return 1;
             }
             // The above candidate must be in the same CTB row.
@@ -1923,7 +1926,8 @@ impl Parser<'_, '_> {
         if cbf {
             let scaling = sink.scaling(&tb);
             tb.scaled = scaling.is_some();
-            let scaling = scaling.unwrap_or(Scaling::NONE);
+            // By reference: a copy, by 16 bytes, waits for the writes of its fields.
+            let scaling = scaling.as_ref().unwrap_or(&Scaling::NONE);
             tb.transform_skip =
                 self.residual_coding(tb.log2_size, tb.c_idx, tb.intra_mode, tb.inter, scaling)?;
             let (_, cols, rows) = self.coeff_bounds;
@@ -1980,7 +1984,7 @@ impl Parser<'_, '_> {
         c_idx: u8,
         intra_mode: u8,
         inter: bool,
-        scaling: Scaling<'_>,
+        scaling: &Scaling<'_>,
     ) -> Result<bool, Error> {
         let size = 1usize << log2_size;
         self.clear_coeffs();
@@ -2076,7 +2080,7 @@ impl Parser<'_, '_> {
         let last_sub_block =
             usize::from(scan_index(log2_sb, scan)[(last_y >> 2) * sb_width + (last_x >> 2)]);
         let last_scan_pos = usize::from(scan_index(2, scan)[(last_y & 3) * 4 + (last_x & 3)]);
-        let sr = sub_raster(scan);
+        let places = sub_places(log2_size, scan);
 
         let mut coded_sb: u64 = 0;
         // Implicit RDPCM (intra, horizontal/vertical, no transform) and explicit RDPCM disable
@@ -2117,11 +2121,12 @@ impl Parser<'_, '_> {
         let coeff_max = (1i32 << log2_tr) - 1;
 
         let factors = if transform_skip && size > 4 {
-            FLAT
+            &[]
         } else {
             scaling.factors
         };
         let (scale, shift) = (scaling.scale, scaling.shift & 63);
+        let flat_factor = 16 * scale;
         let round = 1i64 << shift >> 1;
 
         for i in (0..=last_sub_block).rev() {
@@ -2375,8 +2380,9 @@ impl Parser<'_, '_> {
             let coded_signs = n_sig - usize::from(sign_hidden);
             let mut signs = engine.decode_bypass_run(coded_signs as u32) << (32 - coded_signs);
 
-            // coeff_abs_level_remaining.
-            let mut remaining = [0i32; 16];
+            // Without their signs. The flags tell those that have no `coeff_abs_level_remaining`.
+            let mut levels = [1i32; 16];
+            levels[first_g1.trailing_zeros() as usize & 15] += i32::from(first_g1 != 0);
             let mut rice: u32 = if persistent_rice {
                 u32::from(self.ctx.stat_coeff[sb_type] / 4)
             } else {
@@ -2411,32 +2417,39 @@ impl Parser<'_, '_> {
                 }
                 let base = 1 + ((greater1_mask >> k) & 1) + ((greater2_mask >> k) & 1);
                 // Capped at 4 unless persistent Rice adaptation is enabled (§9.3.3.11).
-                let raised = rem + base > 3 * (1 << rice) && (rice < 4 || persistent_rice);
+                let level = rem + base;
+                let raised = level > 3 * (1 << rice) && (rice < 4 || persistent_rice);
                 rice += u32::from(raised);
                 // Only its lowest bit counts: the sum of forged levels may not fit.
                 parity ^= rem;
                 // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
                 // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
                 // A hidden sign is not known yet: `coeff_max + 1` stays for `coeff_min`.
-                remaining[k as usize & 15] = rem.min(coeff_max as u32 + 1 - base) as i32;
+                levels[k as usize & 15] = level.min(coeff_max as u32 + 1) as i32;
             }
             // The hidden sign is that of the last level: negative if the sum of all is odd.
             signs |= (parity & u32::from(sign_hidden)) << (32 - n_sig);
 
             let sb_base = (ys << 2) * size + (xs << 2);
             let sb = &mut self.coeffs[sb_base..][..3 * size + 4];
-            let factors = &factors[sb_base..][..3 * size + 4];
-            let mut positions = 0u32;
-            for (k, (&pos, rem)) in sig.iter().zip(remaining).enumerate().take(n_sig) {
-                let raster = usize::from(sr[usize::from(pos) & 15]) & 15;
-                positions |= 1 << raster;
-                let above = ((greater1_mask >> k) & 1) + ((greater2_mask >> k) & 1);
-                let sign = (signs << k) as i32 >> 31;
-                let level = ((1 + above as i32 + rem) ^ sign) - sign;
-                let at = (raster >> 2) * size + (raster & 3);
-                let v = (i64::from(level) * (i64::from(factors[at]) * scale) + round) >> shift;
-                sb[at] = v.clamp(i64::from(coeff_min), i64::from(coeff_max)) as i32;
-            }
+            let coeffs = Coefficients {
+                sig: &sig,
+                count: n_sig,
+                levels: &levels,
+                signs,
+                places,
+                round,
+                shift,
+            };
+            // One loop for each kind of block: this runs for each level.
+            let positions = if extended_precision {
+                coeffs.write(sb, (coeff_min, coeff_max), |_| flat_factor)
+            } else if factors.is_empty() {
+                coeffs.write(sb, (-32768, 32767), |_| flat_factor)
+            } else {
+                let factors = &factors[sb_base..][..sb.len()];
+                coeffs.write(sb, (-32768, 32767), |at| i64::from(factors[at]) * scale)
+            };
             // Smallest rectangle holding the levels.
             let columns = (positions | positions >> 4 | positions >> 8 | positions >> 12) & 15;
             let (cols, rows) = (columns.ilog2() as usize, positions.ilog2() as usize >> 2);
@@ -2488,6 +2501,46 @@ impl Parser<'_, '_> {
         };
         let result = remaining();
         (engine, result)
+    }
+}
+
+/// The levels of a 4×4 sub-block, in the order of the stream.
+struct Coefficients<'a> {
+    /// The scan position of each.
+    sig: &'a [u8; 16],
+    count: usize,
+    /// Their absolute values.
+    levels: &'a [i32; 16],
+    /// Their signs, from the highest bit.
+    signs: u32,
+    /// See [`sub_places`].
+    places: &'a [u32; 16],
+    round: i64,
+    shift: u32,
+}
+
+impl Coefficients<'_> {
+    /// Writes them at their place from the start of `block`, scaled by `factor`, and returns the
+    /// raster positions written, as bits.
+    #[inline(always)]
+    fn write(
+        self,
+        block: &mut [i32],
+        (min, max): (i32, i32),
+        factor: impl Fn(usize) -> i64,
+    ) -> u32 {
+        let (mut positions, mut signs) = (0, self.signs);
+        for k in 0..self.count.min(16) {
+            let place = self.places[usize::from(self.sig[k]) & 15];
+            positions |= place;
+            let at = (place >> 16) as usize;
+            let sign = signs as i32 >> 31;
+            signs <<= 1;
+            let level = i64::from((self.levels[k] ^ sign) - sign);
+            let v = (level * factor(at) + self.round) >> self.shift;
+            block[at] = v.max(i64::from(min)).min(i64::from(max)) as i32;
+        }
+        positions & 0xffff
     }
 }
 
