@@ -3,14 +3,15 @@
 
 use std::ops::{Add, Mul, Shr, Sub};
 
+use crate::decoder::picture_threads;
 use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
 use crate::pairs;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
 use crate::syntax::{
-    CodingUnit, FLAT, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock, fill_units,
-    next_mark, reset_grid, rows_in,
+    CodingUnit, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock, fill_units, next_mark,
+    reset_grid, rows_in,
 };
 use crate::{Cancel, Error};
 
@@ -1477,6 +1478,15 @@ fn predict_lines<const N: usize, V: Sum>(
 
 /// Swaps the rows and the columns of a block. Eight samples at a time is faster on x86-64 only.
 fn transpose<const N: usize, V: Sum>(block: &mut [[V; N]; N]) {
+    if N == 4 && size_of::<V>() == 2 {
+        turn_square(
+            block
+                .as_flattened_mut()
+                .first_chunk_mut()
+                .expect("16 samples"),
+        );
+        return;
+    }
     if N < 8 || !cfg!(target_arch = "x86_64") {
         for y in 0..N {
             for x in y + 1..N {
@@ -1490,7 +1500,7 @@ fn transpose<const N: usize, V: Sum>(block: &mut [[V; N]; N]) {
         for x in (y..N).step_by(8) {
             for ((y, x), square) in [(y, x), (x, y)].into_iter().zip(&mut squares) {
                 let mut half = [[V::default(); 8]; 8];
-                interleave(block[y..].first_chunk().expect("8 rows"), x, &mut half, 0);
+                interleave(&block[y..y + 8], x, &mut half, 0);
                 interleave(&half, 0, square, 0);
             }
             for ((y, x), square) in [(x, y), (y, x)].into_iter().zip(&squares) {
@@ -1500,12 +1510,37 @@ fn transpose<const N: usize, V: Sum>(block: &mut [[V; N]; N]) {
     }
 }
 
+/// Swaps the rows and the columns of a 4×4 block of samples of 16 bits, read and written by rows:
+/// one sample at a time, the next read of a row would wait for the writes of its four samples.
+#[inline(never)]
+fn turn_square<V: Sum>(block: &mut [V; 16]) {
+    const EVEN: u64 = 0x0000_ffff_0000_ffff;
+    const LOW: u64 = 0xffff_ffff;
+    let rows = block.as_chunks_mut::<4>().0;
+    let row = |i: usize| (0..4).fold(0, |row, x| row | (rows[i][x].int() as u64) << (16 * x));
+    let pair = |i: usize| {
+        let (a, b) = (row(i), row(i + 1));
+        (a & EVEN | (b & EVEN) << 16, a >> 16 & EVEN | b & !EVEN)
+    };
+    let ((a, b), (c, d)) = (pair(0), pair(2));
+    let columns = [
+        a & LOW | c << 32,
+        b & LOW | d << 32,
+        a >> 32 | c & !LOW,
+        b >> 32 | d & !LOW,
+    ];
+    for (row, column) in rows.iter_mut().zip(columns) {
+        *row = std::array::from_fn(|x| V::new((column >> (16 * x)) as i32));
+    }
+}
+
 /// Takes one sample of the first four rows and one of the last four in turn, from the columns
 /// `x..x + 8` to the columns `to_x..to_x + 8`: three times is a transposition. Out of line, or
-/// LLVM turns several in a row into moves of single samples.
+/// LLVM turns several in a row into moves of single samples. `rows`, eight of them, is a slice: LLVM
+/// would read an array by eight samples from the middle of a row, which waits for the writes of two.
 #[inline(never)]
 fn interleave<const N: usize, const M: usize, V: Sum>(
-    rows: &[[V; N]; 8],
+    rows: &[[V; N]],
     x: usize,
     to: &mut [[V; M]; 8],
     to_x: usize,
@@ -1608,6 +1643,46 @@ fn copy_neighbours_of<const N: usize, V: Sum, O: Copy>(
     }
 }
 
+/// The reference samples of an `N`×`N` block, from those next to it and, on each side, the `N` that
+/// follow when they are there.
+fn near_references<const N: usize, T: PlaneSample, V: Sum>(
+    plane: &[T],
+    stride: usize,
+    (x0, y0): (usize, usize),
+    (has_right, has_below): (bool, bool),
+    needs: Neighbours,
+    refs: &mut [V],
+) {
+    let refs = &mut refs[..4 * N + 1];
+    let row = &plane[(y0 - 1) * stride + x0 - 1..][..2 * N + 1];
+    let last = V::new(row[N].to_i32());
+    let (near, far) = refs[2 * N..].split_at_mut(N + 1);
+    for (r, v) in near.iter_mut().zip(row) {
+        *r = V::new(v.to_i32());
+    }
+    // Chosen without a branch: it changes at each block.
+    for (r, v) in far.iter_mut().zip(&row[N + 1..]) {
+        *r = if has_right { V::new(v.to_i32()) } else { last };
+    }
+    if !needs.left {
+        return;
+    }
+    let column = |first: usize, refs: &mut [V]| {
+        let mut at = first * stride + x0 - 1;
+        for r in refs[..N].iter_mut().rev() {
+            *r = V::new(plane[at].to_i32());
+            at += stride;
+        }
+    };
+    let (far, near) = refs[..2 * N].split_at_mut(N);
+    column(y0, near);
+    if has_below {
+        column(y0 + N, far);
+    } else if needs.below {
+        far.fill(near[0]);
+    }
+}
+
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
 fn store_block<T: PlaneSample, V: Sum>(
@@ -1665,9 +1740,9 @@ pub struct IntraReferences {
 }
 
 #[derive(Debug)]
-enum SaoScratch {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
+enum RowFilters {
+    U8(filters::FilteredRows<u8>),
+    U16(filters::FilteredRows<u16>),
 }
 
 /// Reconstructs a picture from the blocks emitted by the parser.
@@ -1708,12 +1783,14 @@ pub struct Reconstructor<'a, F = Frame> {
     ref_heights: [u32; 3],
     /// Prediction buffers of inter blocks (two lists), reused across blocks.
     inter_scratch: Vec<i32>,
-    /// Pre-SAO plane copy buffer, reused across components and frames.
-    sao_scratch: SaoScratch,
+    /// How far the in-loop filters are, and their buffers.
+    row_filters: RowFilters,
     /// Number of threads of the in-loop filters.
     pub(crate) threads: usize,
     /// Whether the in-loop filters were applied while decoding.
     pub(crate) filtered: bool,
+    /// Whether the in-loop filters follow the rows of CTBs, on one thread.
+    pub(crate) follow: bool,
     /// Whether the grids are those of this picture: see [`set_grids`](Self::set_grids).
     is_set: bool,
     /// Stops the in-loop filters, and the rows of CTBs decoded side by side.
@@ -1774,7 +1851,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
     sps: &'a Sps,
     pps: &'a Pps,
     mut frame: F,
-    sao_scratch: SaoScratch,
+    row_filters: RowFilters,
     mut buf: ReconstructorBuffers,
 ) -> Reconstructor<'a, F> {
     let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
@@ -1815,9 +1892,10 @@ fn init_reconstructor<'a, F: ReconFrame>(
         refs: [Vec::new(), Vec::new()],
         weights: [None, None],
         inter_scratch: buf.inter_scratch,
-        sao_scratch,
+        row_filters,
         threads: 1,
         filtered: false,
+        follow: false,
         is_set: false,
         cancel: Cancel::default(),
         error: None,
@@ -1842,7 +1920,13 @@ impl<'a> Reconstructor<'a, Frame> {
         let frame = std::mem::take(&mut buf.frame);
         let mut sao_scratch = std::mem::take(&mut buf.sao_scratch);
         sao_scratch.clear();
-        init_reconstructor(sps, pps, frame, SaoScratch::U16(sao_scratch), buf)
+        init_reconstructor(
+            sps,
+            pps,
+            frame,
+            RowFilters::U16(filters::FilteredRows::with(sao_scratch)),
+            buf,
+        )
     }
 
     /// Like [`finish`](Self::finish), also returning the motion of every 4×4 luma block, for
@@ -1868,22 +1952,32 @@ impl<'a> Reconstructor<'a, Frame> {
     /// Applies the in-loop filters (unless `skip_filters`) and returns all internal buffers
     /// (including `frame`) so callers can reuse their heap allocations across pictures.
     pub fn finish_into_buffers(mut self, skip_filters: bool) -> ReconstructorBuffers {
-        let mut sao_scratch =
-            match std::mem::replace(&mut self.sao_scratch, SaoScratch::U16(Vec::new())) {
-                SaoScratch::U16(v) => v,
-                SaoScratch::U8(_) => Vec::new(),
+        let mut rows =
+            match std::mem::replace(&mut self.row_filters, RowFilters::U16(Default::default())) {
+                RowFilters::U16(v) => v,
+                RowFilters::U8(_) => Default::default(),
             };
         if !skip_filters && !self.filtered {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
-            filters::sao(
-                &mut planes,
-                widths,
-                heights,
-                self.filter_context(),
-                &mut sao_scratch,
-            );
+            if self.follow {
+                rows.advance(
+                    &mut planes,
+                    widths,
+                    heights,
+                    self.filter_context(),
+                    u32::MAX,
+                );
+            } else {
+                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
+                filters::sao(
+                    &mut planes,
+                    widths,
+                    heights,
+                    self.filter_context(),
+                    &mut rows.scratch,
+                );
+            }
             self.frame.planes = planes;
         }
         ReconstructorBuffers {
@@ -1895,7 +1989,7 @@ impl<'a> Reconstructor<'a, Frame> {
             factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
-            sao_scratch,
+            sao_scratch: rows.scratch,
         }
     }
 
@@ -1986,7 +2080,13 @@ impl<'a> Reconstructor<'a, Frame8> {
         buf: ReconstructorBuffers,
     ) -> Self {
         sao_scratch8.clear();
-        init_reconstructor(sps, pps, frame8, SaoScratch::U8(sao_scratch8), buf)
+        init_reconstructor(
+            sps,
+            pps,
+            frame8,
+            RowFilters::U8(filters::FilteredRows::with(sao_scratch8)),
+            buf,
+        )
     }
 
     pub(crate) fn finish_into_buffers_8(
@@ -1995,22 +2095,32 @@ impl<'a> Reconstructor<'a, Frame8> {
         orig_frame: Frame,
         orig_sao: Vec<u16>,
     ) -> (Frame8, Vec<u8>, ReconstructorBuffers) {
-        let mut sao_scratch8 =
-            match std::mem::replace(&mut self.sao_scratch, SaoScratch::U8(Vec::new())) {
-                SaoScratch::U8(v) => v,
-                SaoScratch::U16(_) => Vec::new(),
+        let mut rows =
+            match std::mem::replace(&mut self.row_filters, RowFilters::U8(Default::default())) {
+                RowFilters::U8(v) => v,
+                RowFilters::U16(_) => Default::default(),
             };
         if !skip_filters && !self.filtered {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
-            filters::sao(
-                &mut planes,
-                widths,
-                heights,
-                self.filter_context(),
-                &mut sao_scratch8,
-            );
+            if self.follow {
+                rows.advance(
+                    &mut planes,
+                    widths,
+                    heights,
+                    self.filter_context(),
+                    u32::MAX,
+                );
+            } else {
+                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
+                filters::sao(
+                    &mut planes,
+                    widths,
+                    heights,
+                    self.filter_context(),
+                    &mut rows.scratch,
+                );
+            }
             self.frame.planes = planes;
         }
         let buf = ReconstructorBuffers {
@@ -2024,7 +2134,7 @@ impl<'a> Reconstructor<'a, Frame8> {
             inter_scratch: self.inter_scratch,
             sao_scratch: orig_sao,
         };
-        (self.frame, sao_scratch8, buf)
+        (self.frame, rows.scratch, buf)
     }
 }
 
@@ -2039,7 +2149,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         frame: F,
         buf: ReconstructorBuffers,
     ) -> Self {
-        let mut recon = init_reconstructor(sps, pps, frame, SaoScratch::U8(Vec::new()), buf);
+        let mut recon =
+            init_reconstructor(sps, pps, frame, RowFilters::U8(Default::default()), buf);
         recon.set_grids();
         recon
     }
@@ -2060,6 +2171,22 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             weights: self.weights.clone(),
             heights: self.ref_heights,
         }
+    }
+
+    /// Sets the threads of a picture to decode, `max_threads` at most. The in-loop filters, applied
+    /// if `filter`, follow the rows of CTBs when there is only one.
+    pub(crate) fn set_decoding_threads(&mut self, max_threads: usize, filter: bool) {
+        self.threads = picture_threads(self.sps, max_threads);
+        self.follow = filter && self.threads <= 1;
+    }
+
+    /// Filters what can be once the row of CTBs `ctb_y` is decoded.
+    fn follow(&mut self, ctb_y: u32, rows: &mut filters::FilteredRows<F::Sample>) {
+        let (widths, heights) = (*self.frame.widths(), *self.frame.heights());
+        let mut planes = std::mem::take(self.frame.planes_mut());
+        let decoded = (ctb_y + 1) * self.sps.ctb_size();
+        rows.advance(&mut planes, widths, heights, self.filter_context(), decoded);
+        *self.frame.planes_mut() = planes;
     }
 
     /// Applies the deblocking filter to `edges` of the picture.
@@ -2363,6 +2490,40 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         } else {
             self.sps.chroma_subsampling()
         };
+        let plane = self.frame.plane(c);
+        let stride = self.frame.widths()[c] as usize;
+        let ph_c = self.frame.heights()[c] as usize;
+        let (x0u, y0u) = (x0 as usize, y0 as usize);
+        if self.single_tile && x0u > 0 && y0u > 0 && x0u + n <= stride && y0u + n <= ph_c {
+            let (at, sub) = ((x0u, y0u), (sw as usize, sh as usize));
+            let size = (stride, ph_c);
+            if let Some(sides) = self.near_sides(n, size, at, sub, needs) {
+                return match n {
+                    4 => near_references::<4, _, V>(plane, stride, at, sides, needs, out),
+                    8 => near_references::<8, _, V>(plane, stride, at, sides, needs, out),
+                    16 => near_references::<16, _, V>(plane, stride, at, sides, needs, out),
+                    _ => near_references::<32, _, V>(plane, stride, at, sides, needs, out),
+                };
+            }
+        }
+        self.any_references(c, x0, y0, n, out);
+    }
+
+    /// [`Self::reference_samples_into`] whatever neighbours there are.
+    #[inline(never)]
+    fn any_references<V: Sum>(
+        &self,
+        c: usize,
+        x0: u32,
+        y0: u32,
+        n: usize,
+        out: &mut [V; 4 * 32 + 1],
+    ) {
+        let (sw, sh) = if c == 0 {
+            (1, 1)
+        } else {
+            self.sps.chroma_subsampling()
+        };
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let plane = self.frame.plane(c);
         let stride = self.frame.widths()[c] as usize;
@@ -2379,19 +2540,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         // samples of this component along the top row (left column).
         let (unit_x, unit_y) = ((4 / sw).max(1) as usize, (4 / sh).max(1) as usize);
         let (x0u, y0u) = (x0 as usize, y0 as usize);
-        if self.single_tile && x0u > 0 && y0u > 0 && x0u + n <= stride && y0u + n <= ph_c {
-            let (at, sub) = ((x0u, y0u), (sw as usize, sh as usize));
-            let size = (stride, ph_c);
-            let done = match n {
-                4 => self.near_references::<4, V>(plane, size, at, sub, needs, refs),
-                8 => self.near_references::<8, V>(plane, size, at, sub, needs, refs),
-                16 => self.near_references::<16, V>(plane, size, at, sub, needs, refs),
-                _ => self.near_references::<32, V>(plane, size, at, sub, needs, refs),
-            };
-            if done {
-                return;
-            }
-        }
         if self.single_tile && x0u > 0 && y0u > 0 && x0u + 2 * n <= stride && y0u + 2 * n <= ph_c {
             let x4_left = ((x0u - 1) * sw as usize) >> 2;
             let y4_above = ((y0u - 1) * sh as usize) >> 2;
@@ -2519,19 +2667,17 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
-    /// The reference samples of an `N`×`N` block which has all those next to it, and on each side
-    /// all or none of the `N` that follow: most blocks. False for the others, `refs` being then
-    /// anything.
-    fn near_references<const N: usize, V: Sum>(
+    /// Whether the samples after those above an `n`×`n` block, and after those on its left, are
+    /// there. `None` unless it has all those next to it, and on each side all or none of the `n`
+    /// that follow: most blocks do.
+    fn near_sides(
         &self,
-        plane: &[F::Sample],
+        n: usize,
         (stride, height): (usize, usize),
         (x0, y0): (usize, usize),
         (sw, sh): (usize, usize),
         needs: Neighbours,
-        refs: &mut [V],
-    ) -> bool {
-        let refs = &mut refs[..4 * N + 1];
+    ) -> Option<(bool, bool)> {
         let (x4, y4) = (|x: usize| (x * sw) >> 2, |y: usize| (y * sh) >> 2);
         // Blocks are decoded in z-order: one of this size next to it is there as a whole or not at
         // all, unless intra prediction leaves out the inter blocks.
@@ -2552,18 +2698,18 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         };
         let (left, w4) = (x4(x0 - 1), self.w4);
         let above = y4(y0 - 1) * w4;
-        let (top, right, end) = (x4(x0), x4(x0 + N), x4(x0 + 2 * N - 1) + 1);
-        let (side, below, bottom) = (y4(y0), y4(y0 + N), y4(y0 + 2 * N - 1) + 1);
+        let (top, right, end) = (x4(x0), x4(x0 + n), x4(x0 + 2 * n - 1) + 1);
+        let (side, below, bottom) = (y4(y0), y4(y0 + n), y4(y0 + 2 * n - 1) + 1);
         if self.decoded[above + left] != self.slice_mark
             || alike(above + top, 1, right - top) != Some(true)
             || alike(side * w4 + left, w4, below - side) != Some(true)
         {
-            return false;
+            return None;
         }
         // Nothing is present out of the picture, whose borders are often those of the block.
-        let (fits_right, fits_below) = (x0 + 2 * N <= stride, y0 + 2 * N <= height);
-        if !(fits_right || x0 + N == stride) || !(fits_below || y0 + N == height) {
-            return false;
+        let (fits_right, fits_below) = (x0 + 2 * n <= stride, y0 + 2 * n <= height);
+        if !(fits_right || x0 + n == stride) || !(fits_below || y0 + n == height) {
+            return None;
         }
         let has_right = if fits_right {
             alike(above + right, 1, end - right)
@@ -2575,38 +2721,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         } else {
             Some(false)
         };
-        let (Some(has_right), Some(has_below)) = (has_right, has_below) else {
-            return false;
-        };
-
-        let row = &plane[(y0 - 1) * stride + x0 - 1..][..2 * N + 1];
-        let last = V::new(row[N].to_i32());
-        let (near, far) = refs[2 * N..].split_at_mut(N + 1);
-        for (r, v) in near.iter_mut().zip(row) {
-            *r = V::new(v.to_i32());
-        }
-        // Chosen without a branch: it changes at each block.
-        for (r, v) in far.iter_mut().zip(&row[N + 1..]) {
-            *r = if has_right { V::new(v.to_i32()) } else { last };
-        }
-        if !needs.left {
-            return true;
-        }
-        let column = |first: usize, refs: &mut [V]| {
-            let mut at = first * stride + x0 - 1;
-            for r in refs[..N].iter_mut().rev() {
-                *r = V::new(plane[at].to_i32());
-                at += stride;
-            }
-        };
-        let (far, near) = refs[..2 * N].split_at_mut(N);
-        column(y0, near);
-        if has_below {
-            column(y0 + N, far);
-        } else if needs.below {
-            far.fill(near[0]);
-        }
-        true
+        Some((has_right?, has_below?))
     }
 
     /// Intra prediction from reference samples (§8.4.4.2.3 to §8.4.4.2.6).
@@ -2840,7 +2955,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let c = usize::from(tb.c_idx);
         Some(Scaling {
             factors: if self.factors.is_empty() {
-                FLAT
+                &[]
             } else {
                 &self.factors[factors_start(n, c + if tb.inter { 3 } else { 0 })..][..n * n]
             },
@@ -3401,6 +3516,17 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 }
 
 impl Sink for Reconstructor<'_, Frame> {
+    fn row_of_ctbs(&mut self, ctb_y: u32) {
+        if !self.follow {
+            return;
+        }
+        let empty = RowFilters::U16(Default::default());
+        if let RowFilters::U16(mut rows) = std::mem::replace(&mut self.row_filters, empty) {
+            self.follow(ctb_y, &mut rows);
+            self.row_filters = RowFilters::U16(rows);
+        }
+    }
+
     fn transform_block(&mut self, tb: &TransformBlock<'_>) {
         self.sink_transform_block(tb);
     }
@@ -3427,6 +3553,17 @@ impl Sink for Reconstructor<'_, Frame> {
 }
 
 impl Sink for Reconstructor<'_, Frame8> {
+    fn row_of_ctbs(&mut self, ctb_y: u32) {
+        if !self.follow {
+            return;
+        }
+        let empty = RowFilters::U8(Default::default());
+        if let RowFilters::U8(mut rows) = std::mem::replace(&mut self.row_filters, empty) {
+            self.follow(ctb_y, &mut rows);
+            self.row_filters = RowFilters::U8(rows);
+        }
+    }
+
     fn transform_block(&mut self, tb: &TransformBlock<'_>) {
         self.sink_transform_block(tb);
     }
