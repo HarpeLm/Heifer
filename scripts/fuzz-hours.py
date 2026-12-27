@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adds the fuzzing time of Fuzz workflow runs to docs/fuzz-stats.json and the README table.
+"""Adds the fuzzing time of Fuzz workflow runs to docs/fuzz-stats.json and docs/FUZZING.md.
 
 The time of a target is the duration of the "Fuzz" step of its job, read from the GitHub API.
 Each run is counted once (its id is kept in the stats file), so rerunning is harmless.
@@ -11,14 +11,15 @@ Usage (needs gh, authenticated):
 
 Fuzzing done elsewhere (your machine, a VPS) is declared, not measured, and kept apart from CI:
     scripts/fuzz-hours.py --add <target> <hours>   # e.g. --add hevc 8 after ./scripts/fuzz.sh 8h hevc
-The README sentence and badge count CI hours only; the table shows CI, local and total.
+The sentences (README and docs/FUZZING.md) and the badge count CI hours only; the table of
+docs/FUZZING.md shows CI, local and total.
 """
 import json, pathlib, re, subprocess, sys
 from datetime import datetime
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATS = ROOT / "docs/fuzz-stats.json"
-README = ROOT / "README.md"
+PAGES = [ROOT / "README.md", ROOT / "docs/FUZZING.md"]
 START, END = "<!-- fuzz-hours:start -->", "<!-- fuzz-hours:end -->"
 
 
@@ -80,11 +81,12 @@ def main(args):
     data.update(hours=total, message=f"{int(total):,}+ hours", runs=sorted(done))
     STATS.write_text(json.dumps(data, indent=2) + "\n")
 
-    text = README.read_text()
-    text = re.sub(r"\*\*[\d,]+\+ hours\*\* accumulated so far",
-                  f"**{int(total):,}+ hours** accumulated so far", text)
-    text = re.sub(f"{START}.*?{END}", f"{START}\n{table(targets, local)}\n{END}", text, flags=re.S)
-    README.write_text(text)
+    for page in PAGES:
+        text = page.read_text()
+        text = re.sub(r"\*\*[\d,]+\+ hours\*\* accumulated so far",
+                      f"**{int(total):,}+ hours** accumulated so far", text)
+        text = re.sub(f"{START}.*?{END}", f"{START}\n{table(targets, local)}\n{END}", text, flags=re.S)
+        page.write_text(text)
     print(f"{len(done)} runs, {total:.0f} hours")
 
 
