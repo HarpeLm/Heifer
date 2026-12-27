@@ -209,21 +209,12 @@ impl<'a> SymbolDecoder<'a> {
     pub(crate) fn symbol4(&mut self, cdf: &mut Cdf4) -> usize {
         let x = cdf.0;
         let value = self.value();
-        #[cfg(target_arch = "aarch64")]
         let (v1, v2, v3) = {
             // Three splits in one product: 511 * 255 + 24 fits in 17 bits.
             // Keep the inverses in place, then shift by 6 for the mask and 1 for split().
             let inv = x & ((511 << EC_PROB_SHIFT) * LANES);
             let scaled = inv * u64::from(self.range >> 24) + self.rates.bias;
             let v = |i: usize| (scaled >> (i * LANE + 7)) as u16 as u32;
-            (v(0), v(1), v(2))
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let (v1, v2, v3) = {
-            let v = |lane: u32| {
-                let inverse = (x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF;
-                self.split(inverse as u32, 3 - lane)
-            };
             (v(0), v(1), v(2))
         };
         // The new range, what leaves the window, the lanes that rise, and the symbol in the bits of
@@ -316,7 +307,7 @@ impl<'a> SymbolDecoder<'a> {
     /// The renormalization of `read_symbol()`, with the new `SymbolRange`.
     #[inline(always)]
     fn renormalize(&mut self, range: u32) {
-        let zeros = range.leading_zeros();
+        let zeros = leading_zeros(range);
         self.range = range << zeros;
         // 15 - FloorLog2(range), range being below 2^16.
         let bits = zeros - 16;
@@ -326,6 +317,25 @@ impl<'a> SymbolDecoder<'a> {
             self.refill();
         }
     }
+}
+
+/// `range.leading_zeros()`, `range` being below 2^16. Without `lzcnt`, x86-64 has `bsr`, which AMD
+/// processors run as 8 operations: a table is quicker, but for the ranges that are rare.
+#[inline(always)]
+fn leading_zeros(range: u32) -> u32 {
+    static ZEROS: [u8; 256] = {
+        let mut zeros = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            zeros[i] = (i as u32).leading_zeros() as u8 - 8;
+            i += 1;
+        }
+        zeros
+    };
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "lzcnt"))) && range >= 256 {
+        return u32::from(ZEROS[(range >> 8) as usize & 255]);
+    }
+    range.leading_zeros()
 }
 
 /// The bytes from `pos`, fewer than 8, then zeros. Out of line: a call inlined in every symbol
@@ -404,13 +414,9 @@ pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     cdf[n] += u16::from(count < 32);
 }
 
-// Arm can split the range at all three probabilities in one product if
-// each has room for a 9-bit inverse times the top 8 bits of the range.
-const LANE: usize = if cfg!(target_arch = "aarch64") {
-    17
-} else {
-    16
-};
+// One product splits the range at all three probabilities if each has room for a 9-bit inverse
+// times the top 8 bits of the range.
+const LANE: usize = 17;
 const COUNT: usize = 3 * LANE;
 const LANES: u64 = 1 | (1 << LANE) | (1 << (2 * LANE));
 
@@ -455,15 +461,23 @@ impl Cdf4 {
         // The counter, at most 32, over 16.
         let class = (x >> (COUNT + 4)) as usize & 3;
         let rate = &rates[class];
-        // Both ways before the symbol is known: the next one may wait for this CDF.
         let to = |target: u64| {
             let moved = (target.wrapping_sub(x) >> (5 + class)) & rate.kept;
             x.wrapping_add(rate.step).wrapping_add(moved)
         };
-        let (fallen, risen) = (to(rate.falling), to(rate.rising));
-        self.0 = fallen ^ ((fallen ^ risen) & rising);
+        self.0 = if CHOOSE_FIRST {
+            to(rate.falling ^ (rate.rising & rising))
+        } else {
+            let (fallen, risen) = (to(rate.falling), to(rate.rising));
+            fallen ^ ((fallen ^ risen) & rising)
+        };
     }
 }
+
+/// Whether [`Cdf4::adapt`] waits for the symbol, then moves the lanes one way: fewer instructions,
+/// which count more on x86-64. Elsewhere it moves them both ways before the symbol is known, for the
+/// next one may wait for this CDF.
+const CHOOSE_FIRST: bool = cfg!(target_arch = "x86_64");
 
 /// How [`Cdf4::adapt`] moves the lanes for a range of counters. With `n` the bits of the rate,
 /// `v - (v >> n)` is `v + ((2^15 - 1 - v) >> n) - c` and `v + ((2^15 - v) >> n)` is
@@ -471,7 +485,8 @@ impl Cdf4 {
 #[derive(Debug)]
 #[repr(align(32))]
 struct Rate {
-    /// What the lanes that fall and rise are subtracted from.
+    /// What the lanes that fall and rise are subtracted from. With [`CHOOSE_FIRST`], `rising` has
+    /// the bits that differ from `falling`.
     falling: u64,
     rising: u64,
     /// The bits of each lane that hold its own shifted value.
@@ -486,7 +501,6 @@ struct Rates {
     steps: [Rate; 4],
     /// The three minimum probabilities in the product. Loading them here
     /// saves building the same constant for every symbol.
-    #[cfg(target_arch = "aarch64")]
     bias: u64,
 }
 
@@ -495,16 +509,21 @@ static RATES: [Rates; 2] = {
     const fn rates(steps: [Rate; 4]) -> Rates {
         Rates {
             steps,
-            #[cfg(target_arch = "aarch64")]
             bias: (2 * EC_MIN_PROB as u64 * (3 + (2 << LANE) + (1 << (2 * LANE)))) << EC_PROB_SHIFT,
         }
     }
     const fn rate(class: u32) -> Rate {
         let n = 5 + class;
         let count = if class < 2 { 1 << COUNT } else { 0u64 };
+        let falling = (((1 << 15) - 1) * LANES) | (0x7FFF << COUNT);
+        let rising = (((1 << 16) - (1 << n)) * LANES) | (0xFFFF << COUNT);
         Rate {
-            falling: (((1 << 15) - 1) * LANES) | (0x7FFF << COUNT),
-            rising: (((1 << 16) - (1 << n)) * LANES) | (0xFFFF << COUNT),
+            falling,
+            rising: if CHOOSE_FIRST {
+                falling ^ rising
+            } else {
+                rising
+            },
             kept: ((1 << (16 - n)) - 1) * LANES,
             step: count.wrapping_sub(((1 << (15 - n)) - 1) * LANES),
         }
@@ -595,6 +614,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn leading_zeros_of_every_range() {
+        assert!((1..1 << 16).all(|range| leading_zeros(range) == range.leading_zeros()));
     }
 
     #[test]
