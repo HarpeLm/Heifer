@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="904" viewBox="0 0 820 904" role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="964" viewBox="0 0 820 964" role="img" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
 <title>Time of 13 HEVC decoders divided by that of heifer: all are above 1</title>
-<rect x=".5" y=".5" width="819" height="903" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
+<rect x=".5" y=".5" width="819" height="963" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
 <text x="20" y="34" font-size="17" text-anchor="start" fill="#191919" font-weight="600">HEVC decoding: time of the others ÷ time of heifer</text>
 <rect x="20" y="48" width="12" height="12" rx="3" fill="#6fb1f5"/>
 <text x="38" y="59" font-size="13" text-anchor="start" fill="#666666">above 1: heifer is faster</text>
@@ -166,7 +166,7 @@
 <rect x="602" y="486" width="86" height="28" rx="4" fill="#6fb1f5"/>
 <text x="645" y="505" font-size="13" text-anchor="middle" fill="#191919">11</text>
 <text x="734" y="505" font-size="13" text-anchor="middle" fill="#666666">–</text>
-<text x="20" y="552" font-size="14" text-anchor="start" fill="#191919" font-weight="600">ffmpeg by format, on 5,280 pictures</text>
+<text x="20" y="552" font-size="14" text-anchor="start" fill="#191919" font-weight="600">ffmpeg by format, on 5,280 pictures (320 under Windows)</text>
 <text x="294" y="574" font-size="12" text-anchor="middle" fill="#666666">CRF 40</text>
 <text x="382" y="574" font-size="12" text-anchor="middle" fill="#666666">CRF 25</text>
 <text x="470" y="574" font-size="12" text-anchor="middle" fill="#666666">CRF 8</text>
@@ -251,37 +251,63 @@
 <text x="645" y="751" font-size="13" text-anchor="middle" fill="#191919">1.14</text>
 <rect x="690" y="732" width="86" height="28" rx="4" fill="#cfe0f0"/>
 <text x="733" y="751" font-size="13" text-anchor="middle" fill="#191919">1.25</text>
-<text x="20" y="798" font-size="14" text-anchor="start" fill="#191919" font-weight="600">Whole HEIC photos of phones and cameras, to RGBA</text>
-<text x="294" y="820" font-size="12" text-anchor="middle" fill="#666666">M5, 1</text>
-<text x="382" y="820" font-size="12" text-anchor="middle" fill="#666666">M5, 10</text>
-<text x="470" y="820" font-size="12" text-anchor="middle" fill="#666666">AMD, 1</text>
-<text x="558" y="820" font-size="12" text-anchor="middle" fill="#666666">AMD, 4</text>
-<text x="646" y="820" font-size="12" text-anchor="middle" fill="#666666">Intel, 1</text>
-<text x="734" y="820" font-size="12" text-anchor="middle" fill="#666666">Intel, 4</text>
-<text x="20" y="847" font-size="13" fill="#191919">heic-rs<tspan dx="6" font-size="11" fill="#666666">Rust</tspan></text>
-<rect x="250" y="828" width="86" height="28" rx="4" fill="#abcef2"/>
-<text x="293" y="847" font-size="13" text-anchor="middle" fill="#191919">2.05</text>
-<rect x="338" y="828" width="86" height="28" rx="4" fill="#8ec0f4"/>
-<text x="381" y="847" font-size="13" text-anchor="middle" fill="#191919">3.04</text>
-<rect x="426" y="828" width="86" height="28" rx="4" fill="#accff2"/>
-<text x="469" y="847" font-size="13" text-anchor="middle" fill="#191919">2.01</text>
-<rect x="514" y="828" width="86" height="28" rx="4" fill="#9ac6f3"/>
-<text x="557" y="847" font-size="13" text-anchor="middle" fill="#191919">2.58</text>
-<rect x="602" y="828" width="86" height="28" rx="4" fill="#abcef2"/>
-<text x="645" y="847" font-size="13" text-anchor="middle" fill="#191919">2.04</text>
-<rect x="690" y="828" width="86" height="28" rx="4" fill="#97c4f3"/>
-<text x="733" y="847" font-size="13" text-anchor="middle" fill="#191919">2.68</text>
-<text x="20" y="877" font-size="13" fill="#191919">libheif<tspan dx="6" font-size="11" fill="#666666">C++</tspan></text>
-<rect x="250" y="858" width="86" height="28" rx="4" fill="#81baf4"/>
-<text x="293" y="877" font-size="13" text-anchor="middle" fill="#191919">3.62</text>
-<rect x="338" y="858" width="86" height="28" rx="4" fill="#6fb1f5"/>
-<text x="381" y="877" font-size="13" text-anchor="middle" fill="#191919">5.44</text>
-<rect x="426" y="858" width="86" height="28" rx="4" fill="#b2d2f2"/>
-<text x="469" y="877" font-size="13" text-anchor="middle" fill="#191919">1.85</text>
-<rect x="514" y="858" width="86" height="28" rx="4" fill="#91c1f3"/>
-<text x="557" y="877" font-size="13" text-anchor="middle" fill="#191919">2.90</text>
-<rect x="602" y="858" width="86" height="28" rx="4" fill="#bbd6f1"/>
-<text x="645" y="877" font-size="13" text-anchor="middle" fill="#191919">1.64</text>
-<rect x="690" y="858" width="86" height="28" rx="4" fill="#99c5f3"/>
-<text x="733" y="877" font-size="13" text-anchor="middle" fill="#191919">2.61</text>
+<text x="20" y="781" font-size="13" fill="#191919">AMD EPYC, Windows<tspan dx="6" font-size="11" fill="#666666">1 thread</tspan></text>
+<rect x="250" y="762" width="86" height="28" rx="4" fill="#dae5f0"/>
+<text x="293" y="781" font-size="13" text-anchor="middle" fill="#191919">1.08</text>
+<rect x="338" y="762" width="86" height="28" rx="4" fill="#dde7f0"/>
+<text x="381" y="781" font-size="13" text-anchor="middle" fill="#191919">1.03</text>
+<rect x="426" y="762" width="86" height="28" rx="4" fill="#d4e2f0"/>
+<text x="469" y="781" font-size="13" text-anchor="middle" fill="#191919">1.17</text>
+<rect x="514" y="762" width="86" height="28" rx="4" fill="#dde6f0"/>
+<text x="557" y="781" font-size="13" text-anchor="middle" fill="#191919">1.04</text>
+<rect x="602" y="762" width="86" height="28" rx="4" fill="#dde6f0"/>
+<text x="645" y="781" font-size="13" text-anchor="middle" fill="#191919">1.04</text>
+<rect x="690" y="762" width="86" height="28" rx="4" fill="#dbe5f0"/>
+<text x="733" y="781" font-size="13" text-anchor="middle" fill="#191919">1.07</text>
+<text x="20" y="811" font-size="13" fill="#191919">AMD EPYC, Windows<tspan dx="6" font-size="11" fill="#666666">4 threads</tspan></text>
+<rect x="250" y="792" width="86" height="28" rx="4" fill="#b7d4f2"/>
+<text x="293" y="811" font-size="13" text-anchor="middle" fill="#191919">1.74</text>
+<rect x="338" y="792" width="86" height="28" rx="4" fill="#c7dcf1"/>
+<text x="381" y="811" font-size="13" text-anchor="middle" fill="#191919">1.39</text>
+<rect x="426" y="792" width="86" height="28" rx="4" fill="#c8dcf1"/>
+<text x="469" y="811" font-size="13" text-anchor="middle" fill="#191919">1.38</text>
+<rect x="514" y="792" width="86" height="28" rx="4" fill="#c7dcf1"/>
+<text x="557" y="811" font-size="13" text-anchor="middle" fill="#191919">1.40</text>
+<rect x="602" y="792" width="86" height="28" rx="4" fill="#c9ddf1"/>
+<text x="645" y="811" font-size="13" text-anchor="middle" fill="#191919">1.35</text>
+<rect x="690" y="792" width="86" height="28" rx="4" fill="#c5dbf1"/>
+<text x="733" y="811" font-size="13" text-anchor="middle" fill="#191919">1.44</text>
+<text x="20" y="858" font-size="14" text-anchor="start" fill="#191919" font-weight="600">Whole HEIC photos of phones and cameras, to RGBA</text>
+<text x="294" y="880" font-size="12" text-anchor="middle" fill="#666666">M5, 1</text>
+<text x="382" y="880" font-size="12" text-anchor="middle" fill="#666666">M5, 10</text>
+<text x="470" y="880" font-size="12" text-anchor="middle" fill="#666666">AMD, 1</text>
+<text x="558" y="880" font-size="12" text-anchor="middle" fill="#666666">AMD, 4</text>
+<text x="646" y="880" font-size="12" text-anchor="middle" fill="#666666">Intel, 1</text>
+<text x="734" y="880" font-size="12" text-anchor="middle" fill="#666666">Intel, 4</text>
+<text x="20" y="907" font-size="13" fill="#191919">heic-rs<tspan dx="6" font-size="11" fill="#666666">Rust</tspan></text>
+<rect x="250" y="888" width="86" height="28" rx="4" fill="#abcef2"/>
+<text x="293" y="907" font-size="13" text-anchor="middle" fill="#191919">2.05</text>
+<rect x="338" y="888" width="86" height="28" rx="4" fill="#8ec0f4"/>
+<text x="381" y="907" font-size="13" text-anchor="middle" fill="#191919">3.04</text>
+<rect x="426" y="888" width="86" height="28" rx="4" fill="#accff2"/>
+<text x="469" y="907" font-size="13" text-anchor="middle" fill="#191919">2.01</text>
+<rect x="514" y="888" width="86" height="28" rx="4" fill="#9ac6f3"/>
+<text x="557" y="907" font-size="13" text-anchor="middle" fill="#191919">2.58</text>
+<rect x="602" y="888" width="86" height="28" rx="4" fill="#abcef2"/>
+<text x="645" y="907" font-size="13" text-anchor="middle" fill="#191919">2.04</text>
+<rect x="690" y="888" width="86" height="28" rx="4" fill="#97c4f3"/>
+<text x="733" y="907" font-size="13" text-anchor="middle" fill="#191919">2.68</text>
+<text x="20" y="937" font-size="13" fill="#191919">libheif<tspan dx="6" font-size="11" fill="#666666">C++</tspan></text>
+<rect x="250" y="918" width="86" height="28" rx="4" fill="#81baf4"/>
+<text x="293" y="937" font-size="13" text-anchor="middle" fill="#191919">3.62</text>
+<rect x="338" y="918" width="86" height="28" rx="4" fill="#6fb1f5"/>
+<text x="381" y="937" font-size="13" text-anchor="middle" fill="#191919">5.44</text>
+<rect x="426" y="918" width="86" height="28" rx="4" fill="#b2d2f2"/>
+<text x="469" y="937" font-size="13" text-anchor="middle" fill="#191919">1.85</text>
+<rect x="514" y="918" width="86" height="28" rx="4" fill="#91c1f3"/>
+<text x="557" y="937" font-size="13" text-anchor="middle" fill="#191919">2.90</text>
+<rect x="602" y="918" width="86" height="28" rx="4" fill="#bbd6f1"/>
+<text x="645" y="937" font-size="13" text-anchor="middle" fill="#191919">1.64</text>
+<rect x="690" y="918" width="86" height="28" rx="4" fill="#99c5f3"/>
+<text x="733" y="937" font-size="13" text-anchor="middle" fill="#191919">2.61</text>
 </svg>
