@@ -177,30 +177,30 @@ CI runs these checks, and fails if a file is missing.
 | AV1 items of the av1-avif test set identical to dav1d | 210 / 210 |
 | Files of the same set identical to dav1d after RGB conversion | 172 / 172 |
 
-Fifteen fuzz targets run continuously on CI (**11,507+ hours** accumulated so far). Corrupted and
+Fifteen fuzz targets run continuously on CI (**11,605+ hours** accumulated so far). Corrupted and
 truncated files return errors, never panics; `DecodeControl::with_damaged_tiles` keeps the tiles
 that are left of a photo.
 
 <!-- fuzz-hours:start -->
 | Fuzz target | CI | Local | Total |
 |---|---:|---:|---:|
-| `av1` | 1,259 | 25 | 1,284 |
-| `hevc` | 1,052 | 0 | 1,052 |
-| `decode` | 996 | 0 | 996 |
-| `container` | 993 | 0 | 993 |
-| `cabac` | 987 | 0 | 987 |
-| `parallel` | 986 | 0 | 986 |
-| `preview` | 866 | 21 | 888 |
-| `gain_map` | 845 | 21 | 866 |
-| `encode` | 859 | 0 | 859 |
-| `info` | 774 | 20 | 793 |
-| `image_decoder` | 773 | 16 | 789 |
-| `av1_encode` | 782 | 0 | 782 |
-| `webp` | 141 | 0 | 141 |
-| `webp_encode` | 91 | 0 | 91 |
-| `tiff` | 77 | 0 | 77 |
-| `png` | 25 | 0 | 25 |
-| **Total** | **11,508** | **104** | **11,612** |
+| `av1` | 1,269 | 25 | 1,294 |
+| `hevc` | 1,062 | 0 | 1,062 |
+| `decode` | 1,001 | 0 | 1,001 |
+| `container` | 998 | 0 | 998 |
+| `cabac` | 992 | 0 | 992 |
+| `parallel` | 991 | 0 | 991 |
+| `preview` | 871 | 21 | 892 |
+| `gain_map` | 850 | 21 | 871 |
+| `encode` | 869 | 0 | 869 |
+| `info` | 779 | 20 | 798 |
+| `image_decoder` | 778 | 16 | 794 |
+| `av1_encode` | 787 | 0 | 787 |
+| `webp` | 151 | 0 | 151 |
+| `webp_encode` | 96 | 0 | 96 |
+| `tiff` | 82 | 0 | 82 |
+| `png` | 29 | 0 | 29 |
+| **Total** | **11,605** | **104** | **11,709** |
 <!-- fuzz-hours:end -->
 
 ## Used by
