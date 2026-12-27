@@ -40,6 +40,25 @@ pub fn sub_raster(scan: ScanType) -> &'static [u8; 16] {
     &SUB_RASTER[scan as usize]
 }
 
+/// For each scan position of a 4×4 sub-block: the bit `(y << 2) | x`, then, from bit 16 on, its
+/// place `(y << log2_size) + x` in a transform block of `1 << log2_size` samples, 4 to 32.
+#[inline]
+pub(crate) fn sub_places(log2_size: u8, scan: ScanType) -> &'static [u32; 16] {
+    &SUB_PLACES[usize::from(log2_size - 2) & 3][scan as usize]
+}
+
+static SUB_PLACES: [[[u32; 16]; 3]; 4] = {
+    let mut t = [[[0; 16]; 3]; 4];
+    let mut i = 0;
+    while i < 4 * 3 * 16 {
+        let (log2_size, scan, n) = (i / 48 + 2, i / 16 % 3, i % 16);
+        let raster = SUB_RASTER[scan][n] as u32;
+        t[i / 48][scan][n] = 1 << raster | ((raster >> 2) << log2_size | raster & 3) << 16;
+        i += 1;
+    }
+    t
+};
+
 /// `[log2_size][scan type]` → positions (valid prefix of length `(1 << log2_size)²`).
 static SCAN_ORDERS: [[[(u8, u8); 64]; 3]; 4] = {
     let mut t = [[[(0u8, 0u8); 64]; 3]; 4];
