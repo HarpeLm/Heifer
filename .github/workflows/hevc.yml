@@ -16,6 +16,7 @@ on:
       - crates/heifer-hevc-dec/src/**
       - tools/random-hevc/**
       - scripts/random-hevc.sh
+      - scripts/speed-*
       - .github/workflows/hevc.yml
   pull_request:
     paths: *paths
@@ -45,6 +46,25 @@ jobs:
         with:
           name: different-streams
           path: tools/random-hevc/different
+
+  # The decoder must not run over 1 % more instructions than the commit in scripts/speed-reference.txt.
+  speed:
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: target/speed-check/pictures
+          key: speed-pictures-${{ matrix.os }}-${{ hashFiles('scripts/speed-check.sh') }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg valgrind
+      - run: ./scripts/speed-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
 
   # What the tests of the decoder and the official streams run. A report only: no threshold.
   coverage:
