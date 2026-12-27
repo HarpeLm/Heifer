@@ -40,9 +40,11 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Contextes lus à leur taille exacte | +0,6 % | | |
 | Table du parcours cherchée plus tard | 0 | | |
 | Moins d'écritures dans les contextes de blocs | -0,8 % d'instructions, 0 en cycles | | |
-| x86-64, trois produits en un dans `symbol4`, voies de 17 bits | 1,011 sur 7 photos | le décalage des trois champs avant chaque produit coûte plus que le produit gagné | CDF déjà espacées de 17 bits en mémoire |
+| x86-64, trois produits en un dans `symbol4`, voies de 17 bits | 1,011 sur 7 photos | le décalage des trois champs avant chaque produit coûte plus que le produit gagné | fait le 27 décembre : voies de 17 bits partout, 0,990 sur les photos |
 | ARM, la même idée avec le biais et le masque chargés ensemble, ou l'addition avant le choix | 0,995 ± 0,003 et 1,002 ± 0,004 sur 3 extraits | seul le biais gagne à être chargé : ces voies de 17 bits sont gardées sur ARM, 0,995 sur 14 extraits | |
 | Bloc remis à zéro sans effacer ses couleurs de palette | dans le bruit | | |
+| M5, cible choisie avant `adapt`, d'après la différence déjà calculée | 1,014, pour 1 % d'instructions en moins | le M5 attend le symbole : ce calcul le retarde ; gardé sur x86-64 (0,990 ± 0,005 sur les photos) | |
+| x86-64, la même idée avec un `xor` de plus au lieu de la différence déjà calculée | 0 | | |
 
 ### Transformées et résidu
 
@@ -89,6 +91,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | x86-64, mélange par masque (`masked`) avec `pmaddwd` | 8 bits : 52 M d'instructions au lieu de 43 ; 10 bits : 61 au lieu de 64 | LLVM s'en sort déjà bien ; l'appel par ligne coûte ce que le produit gagne | |
 | Filtre vertical par groupes de 2 ou 4 lignes, dont les lignes d'entrée sont partagées | 0,995 à 0,997 sur les 2 extraits qui s'en servent le plus | un seul des deux en profite | |
 | 10 bits, coefficients du centre coupés en deux pour rester sur 16 bits | 0,986 sur 2 extraits, soit 0,998 sur l'ensemble | trop peu de vidéos en 10 bits s'en servent | gain doublé |
+| x86-64, divisions retirées des boucles sur les blocs (`step_by`) | 1,005 ± 0,008 | | |
+| x86-64, bord des références (`RefPlane::pad`) : chemin à part pour les blocs dont les colonnes sont dans l'image | 1,002 ± 0,02, pour 0,4 % d'instructions en moins | | |
 
 ### Déformations (warp)
 
@@ -105,6 +109,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Fenêtre de 15 lignes fixes quand elles sont dans une seule bande | 0,998 ± 0,003 | jusqu'à 2,8 % d'instructions en moins, qui ne coûtaient rien | |
 | x86-64, un seul noyau pour tous les warps, sans les variantes à filtres égaux | 1,029 sur 4 extraits, 1,074 sur le pire | ces variantes prennent 6 à 13 instructions par valeur, le cas général 21 au mieux | |
 | x86-64, filtres horizontaux quatre par quatre, comme les verticaux | 104 M d'instructions au lieu de 101 | la boucle sur 15 lignes est déjà bien compilée | |
+| x86-64, sommes des quatre filtres gardées dans les registres (`& all`, comme dans `add`) au lieu de `black_box` | 18 % des instructions d'un extrait au lieu de 7 | `pmaddwd` perdu, 32 `imul` à la place, que le masque soit mis avant ou après la transposition | |
+| M5, coefficients tournés par entrelacement ou par mots de 64 bits | 1,019 et 1,016 | LLVM le fait déjà avec `tbl` | |
 
 ### Vecteurs de mouvement
 
@@ -184,6 +190,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Éviter la copie de la dernière image d'un flux non marqué fixe | 0 | | |
 | Opérations en attente plus petites | 1,003 | | |
 | État des blocs glissant pour les images inter | 1,003 | | |
+| Image montrée rendue sans copie (borne haute, essai non correct) | x86-64 0,998 ± 0,010, M5 0,99 | il faudrait une nouvelle fonction publique | |
+| x86-64, tableaux effacés à chaque image | environ 0,15 % à gagner, non essayé | callgrind en montre 3 à 5 %, mais il compte chaque octet de `rep stosb` comme une instruction | |
 
 ### Conversion des couleurs
 
