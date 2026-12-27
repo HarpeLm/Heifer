@@ -149,10 +149,10 @@ impl<'a> ReconState<'a> {
         }
     }
 
-    fn set_threads(&mut self, max_threads: usize) {
+    fn set_threads(&mut self, max_threads: usize, filter: bool) {
         match self {
-            Self::U8 { recon, .. } => recon.threads = picture_threads(recon.sps, max_threads),
-            Self::U16(recon) => recon.threads = picture_threads(recon.sps, max_threads),
+            Self::U8 { recon, .. } => recon.set_decoding_threads(max_threads, filter),
+            Self::U16(recon) => recon.set_decoding_threads(max_threads, filter),
         }
     }
 
@@ -470,13 +470,13 @@ fn decode_units_with_workspace<'n>(
         }
         recon_state.start_slice(&header);
         let qp = header.slice_qp_y(&sets)?;
-        recon_state.set_threads(options.max_threads);
+        let filter = !options.skip_loop_filters;
+        recon_state.set_threads(options.max_threads, filter);
         let rows = (recon_state.threads() > 1)
             .then(|| wavefront::substreams(&header, sps, pps, &escaped[2..]))
             .flatten();
         // A picture whose rows do not decode side by side is decoded in order, which tells what
         // is wrong with it, if anything.
-        let filter = !options.skip_loop_filters;
         if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows, filter)) {
             pic.decoded_ctbs = pic.layout.width * pic.layout.height;
         } else {
