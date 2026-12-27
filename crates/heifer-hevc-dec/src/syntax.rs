@@ -179,6 +179,8 @@ pub struct TransformBlock<'a> {
     pub intra_mode: u8,
     /// `TransCoeffLevel`, row-major (`[y * size + x]`), or `None` when the block has no residual.
     pub coeffs: Option<&'a [i32]>,
+    /// `coeffs` are already scaled, by what [`Sink::scaling`] gave.
+    pub scaled: bool,
     /// Number of columns and rows, from the top-left corner, that contain all the non-zero
     /// coefficients of `coeffs` (both at least 1 when `coeffs` is present).
     pub coeff_bounds: (u8, u8),
@@ -198,6 +200,30 @@ pub struct TransformBlock<'a> {
     pub cu_qp_offset: i8,
     /// `ResScaleVal` for cross-component prediction (chroma, 4:4:4 only), 0 when unused.
     pub res_scale_val: i8,
+}
+
+/// How the levels of a block become coefficients (§8.6.4.1).
+#[derive(Debug, Clone, Copy)]
+pub struct Scaling<'a> {
+    /// `ScalingFactor` of each coefficient, row-major. All 16 for a block of more than 4×4 with
+    /// `transform_skip_flag`, whatever this holds.
+    pub factors: &'a [u8],
+    /// `levelScale[qP % 6] << (qP / 6)`.
+    pub scale: i64,
+    /// `bdShift`, at least 1.
+    pub shift: u32,
+}
+
+/// The factors of a block without a scaling list.
+pub(crate) const FLAT: &[u8] = &[16; 32 * 32];
+
+impl Scaling<'_> {
+    /// Leaves the levels as they are.
+    const NONE: Self = Scaling {
+        factors: FLAT,
+        scale: 1,
+        shift: 4,
+    };
 }
 
 /// A coding unit, emitted once fully parsed (after its transform blocks).
@@ -243,6 +269,11 @@ pub trait Sink {
     fn sao(&mut self, _ctb_x: u32, _ctb_y: u32, _params: &SaoParams) {}
     /// A transform block (prediction + optional residual).
     fn transform_block(&mut self, _tb: &TransformBlock<'_>) {}
+    /// How to scale the levels of `tb`, not read yet, as they are read; `None` to receive them
+    /// as they are.
+    fn scaling(&self, _tb: &TransformBlock<'_>) -> Option<Scaling<'_>> {
+        None
+    }
     /// PCM samples of a coding unit (raw, at PCM bit depth), luma then Cb then Cr.
     fn pcm(&mut self, _cu_x: u32, _cu_y: u32, _log2_size: u8, _samples: [&[u16]; 3]) {}
     /// A coding unit is complete.
@@ -513,10 +544,16 @@ impl<'a> Picture<'a> {
             y as usize >> 2,
             (size as usize).div_ceil(4),
         );
-        let h4 = pic.slice_marks.len() / w4;
-        let (columns, rows) = (x4..(x4 + n4).min(w4), y4..(y4 + n4).min(h4));
+        let columns = x4..(x4 + n4).min(w4);
+        let rows = y4..rows_in(y4 + n4, w4, pic.slice_marks.len());
         fill_units(grid_sel(pic), w4, columns, rows, v);
     }
+}
+
+/// `end`, or the rows of a grid of `len` units if it has fewer: divides only then.
+#[inline]
+pub(crate) fn rows_in(end: usize, width: usize, len: usize) -> usize {
+    if end * width <= len { end } else { len / width }
 }
 
 /// Writes `v` in some columns and rows of `grid`, which is `width` wide. The blocks are small: a loop
@@ -1113,7 +1150,14 @@ impl Parser<'_, '_> {
 
     fn current_qp_y(&self) -> i32 {
         let b = self.qp_bd_offset;
-        ((self.qp_y_pred + self.cu_qp_delta_val + 52 + 2 * b) % (52 + b)) - b
+        let (qp, values) = (self.qp_y_pred + self.cu_qp_delta_val + 52 + 2 * b, 52 + b);
+        // Most are there: no division.
+        let qp = if (values..2 * values).contains(&qp) {
+            qp - values
+        } else {
+            qp % values
+        };
+        qp - b
     }
 
     /// `coding_unit()` (§7.3.8.5).
@@ -1760,7 +1804,7 @@ impl Parser<'_, '_> {
 
         let qp_y = self.current_qp_y();
         let luma_mode = self.pic.intra_mode[self.pic.idx(x0, y0)];
-        let b = BlockInfo {
+        let tb = TransformBlock {
             c_idx: 0,
             x: x0,
             y: y0,
@@ -1769,9 +1813,15 @@ impl Parser<'_, '_> {
             inter: t.inter,
             qp_y,
             cu_qp_offset: 0,
-            res_scale: 0,
+            res_scale_val: 0,
+            coeffs: None,
+            scaled: false,
+            coeff_bounds: (0, 0),
+            transform_skip: false,
+            transquant_bypass: self.cu_transquant_bypass,
+            explicit_rdpcm: None,
         };
-        self.block(b, cbf_luma, sink)?;
+        self.block(tb, cbf_luma, sink)?;
 
         if chroma_type == 0 {
             return Ok(());
@@ -1817,7 +1867,7 @@ impl Parser<'_, '_> {
             };
             for i in 0..n_sub {
                 let (x, y) = (xc / sw, yc / sh + (i << log2_c));
-                let b = BlockInfo {
+                let tb = TransformBlock {
                     c_idx: c,
                     x,
                     y,
@@ -1826,9 +1876,15 @@ impl Parser<'_, '_> {
                     inter: t.inter,
                     qp_y,
                     cu_qp_offset: offset,
-                    res_scale,
+                    res_scale_val: res_scale,
+                    coeffs: None,
+                    scaled: false,
+                    coeff_bounds: (0, 0),
+                    transform_skip: false,
+                    transquant_bypass: self.cu_transquant_bypass,
+                    explicit_rdpcm: None,
                 };
-                self.block(b, cbf[i as usize], sink)?;
+                self.block(tb, cbf[i as usize], sink)?;
             }
         }
         Ok(())
@@ -1850,29 +1906,33 @@ impl Parser<'_, '_> {
     }
 
     /// Parses the residual of one block if coded, then emits it.
-    fn block(&mut self, b: BlockInfo, cbf: bool, sink: &mut impl Sink) -> Result<(), Error> {
-        let n = 1usize << (2 * b.log2_size);
+    ///
+    /// Inlined: `tb`, just written field by field, would be copied by 16 bytes, which waits for all
+    /// the writes to end.
+    #[inline(always)]
+    fn block(
+        &mut self,
+        tb: TransformBlock<'static>,
+        cbf: bool,
+        sink: &mut impl Sink,
+    ) -> Result<(), Error> {
+        // For the lifetime of the coefficients.
+        let mut tb: TransformBlock<'_> = tb;
+        let n = 1usize << (2 * tb.log2_size);
         self.explicit_rdpcm = None;
-        let transform_skip =
-            cbf && self.residual_coding(b.log2_size, b.c_idx, b.intra_mode, b.inter)?;
+        if cbf {
+            let scaling = sink.scaling(&tb);
+            tb.scaled = scaling.is_some();
+            let scaling = scaling.unwrap_or(Scaling::NONE);
+            tb.transform_skip =
+                self.residual_coding(tb.log2_size, tb.c_idx, tb.intra_mode, tb.inter, scaling)?;
+            let (_, cols, rows) = self.coeff_bounds;
+            tb.coeff_bounds = (cols as u8, rows as u8);
+            tb.explicit_rdpcm = self.explicit_rdpcm;
+        }
         let coeffs = std::mem::take(&mut self.coeffs);
-        let (cols, rows) = (self.coeff_bounds.1, self.coeff_bounds.2);
-        sink.transform_block(&TransformBlock {
-            c_idx: b.c_idx,
-            x: b.x,
-            y: b.y,
-            log2_size: b.log2_size,
-            intra_mode: b.intra_mode,
-            coeffs: cbf.then(|| &coeffs[..n]),
-            coeff_bounds: (cols as u8, rows as u8),
-            transform_skip,
-            transquant_bypass: self.cu_transquant_bypass,
-            explicit_rdpcm: self.explicit_rdpcm,
-            inter: b.inter,
-            qp_y: b.qp_y,
-            cu_qp_offset: b.cu_qp_offset,
-            res_scale_val: b.res_scale,
-        });
+        tb.coeffs = cbf.then(|| &coeffs[..n]);
+        sink.transform_block(&tb);
         self.coeffs = coeffs;
         Ok(())
     }
@@ -1912,7 +1972,7 @@ impl Parser<'_, '_> {
         self.coeff_bounds = (size, 0, 0);
     }
 
-    /// `residual_coding()` (§7.3.8.11). Fills `self.coeffs[..size²]` and
+    /// `residual_coding()` (§7.3.8.11). Fills `self.coeffs[..size²]`, scaled by `scaling`, and
     /// `self.explicit_rdpcm`, and returns `transform_skip_flag`.
     fn residual_coding(
         &mut self,
@@ -1920,6 +1980,7 @@ impl Parser<'_, '_> {
         c_idx: u8,
         intra_mode: u8,
         inter: bool,
+        scaling: Scaling<'_>,
     ) -> Result<bool, Error> {
         let size = 1usize << log2_size;
         self.clear_coeffs();
@@ -2054,6 +2115,14 @@ impl Parser<'_, '_> {
         };
         let coeff_min = -(1i32 << log2_tr);
         let coeff_max = (1i32 << log2_tr) - 1;
+
+        let factors = if transform_skip && size > 4 {
+            FLAT
+        } else {
+            scaling.factors
+        };
+        let (scale, shift) = (scaling.scale, scaling.shift & 63);
+        let round = 1i64 << shift >> 1;
 
         for i in (0..=last_sub_block).rev() {
             let (xs, ys) = sb_scan[i];
@@ -2346,13 +2415,17 @@ impl Parser<'_, '_> {
                 rice += u32::from(raised);
                 // Only its lowest bit counts: the sum of forged levels may not fit.
                 parity ^= rem;
-                remaining[k as usize & 15] = rem as i32;
+                // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
+                // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
+                // A hidden sign is not known yet: `coeff_max + 1` stays for `coeff_min`.
+                remaining[k as usize & 15] = rem.min(coeff_max as u32 + 1 - base) as i32;
             }
             // The hidden sign is that of the last level: negative if the sum of all is odd.
             signs |= (parity & u32::from(sign_hidden)) << (32 - n_sig);
 
             let sb_base = (ys << 2) * size + (xs << 2);
-            let sb = &mut self.coeffs[sb_base..sb_base + 3 * size + 4];
+            let sb = &mut self.coeffs[sb_base..][..3 * size + 4];
+            let factors = &factors[sb_base..][..3 * size + 4];
             let mut positions = 0u32;
             for (k, (&pos, rem)) in sig.iter().zip(remaining).enumerate().take(n_sig) {
                 let raster = usize::from(sr[usize::from(pos) & 15]) & 15;
@@ -2360,9 +2433,9 @@ impl Parser<'_, '_> {
                 let above = ((greater1_mask >> k) & 1) + ((greater2_mask >> k) & 1);
                 let sign = (signs << k) as i32 >> 31;
                 let level = ((1 + above as i32 + rem) ^ sign) - sign;
-                // TransCoeffLevel is limited to CoeffMin..=CoeffMax (§7.4.9.11), widened when
-                // `extended_precision_processing_flag` is set (`max(15, bit_depth + 6)`).
-                sb[(raster >> 2) * size + (raster & 3)] = level.clamp(coeff_min, coeff_max);
+                let at = (raster >> 2) * size + (raster & 3);
+                let v = (i64::from(level) * (i64::from(factors[at]) * scale) + round) >> shift;
+                sb[at] = v.clamp(i64::from(coeff_min), i64::from(coeff_max)) as i32;
             }
             // Smallest rectangle holding the levels.
             let columns = (positions | positions >> 4 | positions >> 8 | positions >> 12) & 15;
@@ -2455,20 +2528,6 @@ impl MotionSource for Parser<'_, '_> {
         let m = self.pic.motion[self.pic.idx(xn as u32, yn as u32)];
         m.is_inter().then_some(m)
     }
-}
-
-/// Position and parameters of one transform block.
-#[derive(Clone, Copy)]
-struct BlockInfo {
-    c_idx: u8,
-    x: u32,
-    y: u32,
-    log2_size: u8,
-    intra_mode: u8,
-    inter: bool,
-    qp_y: i32,
-    cu_qp_offset: i8,
-    res_scale: i8,
 }
 
 /// Values shared by the transform tree of one coding unit.
