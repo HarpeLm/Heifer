@@ -528,6 +528,21 @@ impl<'a> Picture<'a> {
                     == self.layout.tile_of_rs(self.ctb_rs(x, y)))
     }
 
+    /// The unit on the left of (`x`, `y`), the start of a block, if it is available. Slices and tiles
+    /// are made of whole CTBs: it always is in the same CTB.
+    #[inline(always)]
+    fn left_unit(&self, x: u32, y: u32) -> Option<usize> {
+        (x & (self.sps.ctb_size() - 1) != 0 || self.available(x, y, i64::from(x) - 1, i64::from(y)))
+            .then(|| self.idx(x, y) - 1)
+    }
+
+    /// Like [`left_unit`](Self::left_unit), above.
+    #[inline(always)]
+    fn above_unit(&self, x: u32, y: u32) -> Option<usize> {
+        (y & (self.sps.ctb_size() - 1) != 0 || self.available(x, y, i64::from(x), i64::from(y) - 1))
+            .then(|| self.idx(x, y) - self.w4)
+    }
+
     #[inline]
     fn fill<T: Copy>(
         grid_sel: fn(&mut Self) -> &mut Vec<T>,
@@ -1064,17 +1079,10 @@ impl Parser<'_, '_> {
         let min_cb = self.sps.log2_min_luma_coding_block_size;
         let split = if x0 + size <= pw && y0 + size <= ph && log2_size > min_cb {
             // ctxInc from the depth of the left and above coding units (§9.3.4.2.2).
-            let mut inc = 0;
-            if self.pic.available(x0, y0, i64::from(x0) - 1, i64::from(y0))
-                && self.pic.ct_depth[self.pic.idx(x0 - 1, y0)] > depth
-            {
-                inc += 1;
-            }
-            if self.pic.available(x0, y0, i64::from(x0), i64::from(y0) - 1)
-                && self.pic.ct_depth[self.pic.idx(x0, y0 - 1)] > depth
-            {
-                inc += 1;
-            }
+            let units = [self.pic.left_unit(x0, y0), self.pic.above_unit(x0, y0)];
+            let deeper = |unit: Option<usize>| unit.is_some_and(|i| self.pic.ct_depth[i] > depth);
+            let inc = units.map(|unit| usize::from(deeper(unit)));
+            let inc = inc[0] + inc[1];
             self.flag(ctx::SPLIT_CU_FLAG + inc)
         } else {
             log2_size > min_cb
@@ -1127,23 +1135,15 @@ impl Parser<'_, '_> {
             self.last_qp_y
         };
         self.first_qg_in_substream = false;
-        let ctb_mask = !((1u32 << self.sps.log2_ctb_size) - 1);
-        let same_ctb = |xn: u32, yn: u32| {
-            (xn & ctb_mask) == (xq & ctb_mask) && (yn & ctb_mask) == (yq & ctb_mask)
-        };
-        let qp_a = if xq > 0
-            && self.pic.available(xq, yq, i64::from(xq) - 1, i64::from(yq))
-            && same_ctb(xq - 1, yq)
-        {
-            i32::from(self.pic.qp_y[self.pic.idx(xq - 1, yq)])
+        // Those of the same CTB, already decoded.
+        let (at, inside) = (self.pic.idx(xq, yq), self.sps.ctb_size() - 1);
+        let qp_a = if xq & inside != 0 {
+            i32::from(self.pic.qp_y[at - 1])
         } else {
             prev
         };
-        let qp_b = if yq > 0
-            && self.pic.available(xq, yq, i64::from(xq), i64::from(yq) - 1)
-            && same_ctb(xq, yq - 1)
-        {
-            i32::from(self.pic.qp_y[self.pic.idx(xq, yq - 1)])
+        let qp_b = if yq & inside != 0 {
+            i32::from(self.pic.qp_y[at - self.pic.w4])
         } else {
             prev
         };
@@ -1184,17 +1184,12 @@ impl Parser<'_, '_> {
         let inter_slice = self.refs.is_some();
         let skip = inter_slice && {
             // ctxInc: cu_skip_flag of the left and above neighbours (§9.3.4.2.2).
-            let mut inc = 0;
-            for (xn, yn) in [
-                (i64::from(x0) - 1, i64::from(y0)),
-                (i64::from(x0), i64::from(y0) - 1),
-            ] {
-                if self.pic.available(x0, y0, xn, yn)
-                    && self.pic.skip[self.pic.idx(xn as u32, yn as u32)]
-                {
-                    inc += 1;
-                }
-            }
+            let units = [self.pic.left_unit(x0, y0), self.pic.above_unit(x0, y0)];
+            let inc = units
+                .into_iter()
+                .flatten()
+                .filter(|&i| self.pic.skip[i])
+                .count();
             self.flag(ctx::CU_SKIP_FLAG + inc)
         };
         if skip {
@@ -1580,23 +1575,14 @@ impl Parser<'_, '_> {
 
     /// Most probable mode candidates (§8.4.2).
     fn mpm_candidates(&self, xp: u32, yp: u32) -> [u8; 3] {
-        let cand = |xn: i64, yn: i64, above: bool| -> u8 {
-            if !self.pic.available(xp, yp, xn, yn) {
-                return 1;
-            }
-            let (xn, yn) = (xn as u32, yn as u32);
-            let i = self.pic.idx(xn, yn);
-            if self.sps.pcm.is_some() && self.pic.pcm[i] {
-                return 1;
-            }
-            // The above candidate must be in the same CTB row.
-            if above && yn < ((yp >> self.sps.log2_ctb_size) << self.sps.log2_ctb_size) {
-                return 1;
-            }
-            self.pic.intra_mode[i]
+        let mode = |unit: Option<usize>| match unit {
+            Some(i) if self.sps.pcm.is_none() || !self.pic.pcm[i] => self.pic.intra_mode[i],
+            _ => 1,
         };
-        let a = cand(i64::from(xp) - 1, i64::from(yp), false);
-        let b = cand(i64::from(xp), i64::from(yp) - 1, true);
+        let a = mode(self.pic.left_unit(xp, yp));
+        // The one above must be in the same row of CTBs.
+        let same_row = yp & (self.sps.ctb_size() - 1) != 0;
+        let b = mode(same_row.then(|| self.pic.idx(xp, yp) - self.pic.w4));
         if a == b {
             if a < 2 {
                 [0, 1, 26]
