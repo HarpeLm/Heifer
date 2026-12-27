@@ -1290,6 +1290,14 @@ pub(crate) fn sao_row<T: PlaneSample>(
     ctx: FilterContext<'_>,
     scratch: &mut Vec<T>,
 ) {
+    let has_type = |kind| of.params.iter().any(|params| params.type_idx[c] == kind);
+    if !has_type(2) {
+        // Band offset alone reads no other sample.
+        if has_type(1) {
+            sao_ctb_row(&[], row, c, of, size, ctx);
+        }
+        return;
+    }
     let [above, below] = around;
     scratch.clear();
     match above {
