@@ -164,16 +164,10 @@ impl<'a> ReconState<'a> {
     }
 
     /// Decodes a picture by rows of CTBs, and tells whether it worked.
-    fn decode_rows(
-        &mut self,
-        header: &SliceHeader,
-        qp: i32,
-        rows: &[&[u8]],
-        deblock: bool,
-    ) -> bool {
+    fn decode_rows(&mut self, header: &SliceHeader, qp: i32, rows: &[&[u8]], filter: bool) -> bool {
         match self {
-            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows, None, deblock),
-            Self::U16(recon) => wavefront::decode(recon, header, qp, rows, None, deblock),
+            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows, None, filter),
+            Self::U16(recon) => wavefront::decode(recon, header, qp, rows, None, filter),
         }
         .is_ok()
     }
@@ -194,12 +188,14 @@ impl<'a> ReconState<'a> {
     ) -> Result<(), Error> {
         match self {
             Self::U8 { recon, .. } => {
+                recon.set_grids();
                 decode_slice_segment(pic, header, qp, data, None, recon)?;
                 if let Some(e) = recon.error.take() {
                     return Err(e);
                 }
             }
             Self::U16(recon) => {
+                recon.set_grids();
                 decode_slice_segment(pic, header, qp, data, None, recon)?;
                 if let Some(e) = recon.error.take() {
                     return Err(e);
@@ -440,14 +436,14 @@ fn decode_units_with_workspace<'n>(
             }
         }
         let (pic, recon_state) = state.get_or_insert_with(|| {
-            let mut pic = Picture::from_buffers(sps, pps, std::mem::take(&mut ws.pic));
+            let mut pic = Picture::from_unset(sps, pps, std::mem::take(&mut ws.pic));
             pic.cancel = ws.cancel.clone();
             let mut recon_state =
                 if allow_u8 && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8 {
                     let orig_frame = std::mem::take(&mut ws.recon.frame);
                     let orig_sao = std::mem::take(&mut ws.recon.sao_scratch);
                     ReconState::U8 {
-                        recon: Reconstructor::from_buffers_8(
+                        recon: Reconstructor::from_unset_8(
                             sps,
                             pps,
                             std::mem::take(&mut ws.frame8),
@@ -458,7 +454,7 @@ fn decode_units_with_workspace<'n>(
                         orig_sao,
                     }
                 } else {
-                    ReconState::U16(Reconstructor::from_buffers(
+                    ReconState::U16(Reconstructor::from_unset(
                         sps,
                         pps,
                         std::mem::take(&mut ws.recon),
@@ -480,8 +476,8 @@ fn decode_units_with_workspace<'n>(
             .flatten();
         // A picture whose rows do not decode side by side is decoded in order, which tells what
         // is wrong with it, if anything.
-        let deblock = !options.skip_loop_filters;
-        if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows, deblock)) {
+        let filter = !options.skip_loop_filters;
+        if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows, filter)) {
             pic.decoded_ctbs = pic.layout.width * pic.layout.height;
         } else {
             let rbsp = whole();
