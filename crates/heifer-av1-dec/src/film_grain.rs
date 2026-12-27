@@ -307,10 +307,28 @@ fn mix_chroma<S: Sample>(
     (luma_mult, mult, offset): (i32, i32, i32),
     pixel_max: i32,
 ) {
-    for (index, v) in index.iter_mut().zip(row) {
-        let combined = i32::from(*index) * luma_mult + v.to_i32() * mult;
+    let multipliers = [luma_mult as i16, mult as i16];
+    let mix = |index: &mut u16, v: S, [luma_mult, mult]: [i16; 2]| {
+        let wide = |v: i16, by: i16| i32::from(v) * i32::from(by);
+        let combined = wide(*index as i16, luma_mult) + wide(v.to_i16(), mult);
         // `clamp` checks its bounds each time, which keeps the loop from being vectorized.
         *index = ((combined >> 6) + offset).max(0).min(pixel_max) as u16;
+    };
+    let (indices, last) = index.as_chunks_mut::<16>();
+    let (rows, last_row) = row.as_chunks::<16>();
+    for (indices, row) in indices.iter_mut().zip(rows) {
+        // Read in the loop, or LLVM forgets that they have 16 bits, and SSE2 multiplies 32 bits.
+        let multipliers = if cfg!(target_arch = "x86_64") {
+            std::hint::black_box(multipliers)
+        } else {
+            multipliers
+        };
+        for (index, v) in indices.iter_mut().zip(row) {
+            mix(index, *v, multipliers);
+        }
+    }
+    for (index, v) in last.iter_mut().zip(last_row) {
+        mix(index, *v, multipliers);
     }
 }
 
