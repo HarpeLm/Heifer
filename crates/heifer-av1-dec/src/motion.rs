@@ -151,6 +151,13 @@ fn warp_sum<A: Acc, V: Copy + Widen>(v: &[V], s: i32) -> A {
     sum
 }
 
+/// One warp filter of 8 taps, kept out of line so that SSE2 packs the products.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(never)]
+fn warp_dot(v: &[i16; 8], s: i32) -> i32 {
+    warp_sum(v, s)
+}
+
 /// The horizontal filters of a warp over 15 rows (the last of `rows` is not used), column by
 /// column as the vertical filters read them. `s` is the position of the first filter, in the first
 /// row; `alpha` and `beta` its steps by column and by row.
@@ -200,7 +207,15 @@ fn warp_vertical(
         let mut sums = [0i32; 8];
         let mut at = s;
         for (sum, column) in sums.iter_mut().zip(columns) {
-            *sum = warp_sum(&column[r..r + 8], at);
+            // Each column has its own taps. Out of line, LLVM can keep the 8 products packed.
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+            {
+                *sum = warp_dot(column[r..].first_chunk().expect("8 values"), at);
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
+            {
+                *sum = warp_sum(&column[r..r + 8], at);
+            }
             at += gamma;
         }
         s += delta;
