@@ -819,12 +819,11 @@ impl MotionField {
             let &Projection {
                 ref from,
                 ref_to_cur,
-                dst_sign,
                 ref_offsets,
             } = projection;
-            let offset8 = |delta: i32| (dst_sign * (delta / 64)) as isize;
-            // Neighbours often have the same motion vector.
-            let mut last = (0, [0; 2]);
+            // All runs of a reference share the same projection factor.
+            let factors = ref_offsets
+                .map(|offset| ref_to_cur * i32::from(DIV_MULT[usize::from(offset & 31)]));
             // `ready()`
             let saved = from.saved_mvs[at].get().map_or(&[][..], |saved| saved);
             for &SavedMvs {
@@ -841,11 +840,8 @@ impl MotionField {
                     continue;
                 }
                 let entry = field_mv(mv, ref_offset);
-                if last.0 != entry {
-                    let proj = mv_projection(mv, ref_to_cur * dst_sign, ref_offset);
-                    last = (entry, proj.map(offset8));
-                }
-                let [dy, dx] = last.1;
+                let factor = factors[usize::from(ref_frame & 7)];
+                let [dy, dx] = mv.map(|v| projected_offset(v, factor));
                 // The row stays in its 64×64 block (MAX_OFFSET_HEIGHT is 0), and the column at
                 // most MAX_OFFSET_WIDTH (8) out of it.
                 let py = row as isize + dy;
@@ -875,7 +871,6 @@ impl MotionField {
 struct Projection {
     from: Arc<RefFrame>,
     ref_to_cur: i32,
-    dst_sign: i32,
     /// Per `MfRefFrames`: the distance to its frame, 0 if it is not used.
     ref_offsets: [u8; 8],
 }
@@ -1399,7 +1394,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         let hints = self.fh.order_hints;
         let dist = |a: u32| relative_dist(self.seq, a, self.fh.order_hint);
         let mut projections = Vec::new();
-        let mut project = |src: usize, dst_sign: i32| {
+        let mut project = |src: usize| {
             let same_size = |r: &&Arc<RefFrame>| {
                 r.mi_rows == self.mi_rows && r.mi_cols == self.mi_cols && !r.intra
             };
@@ -1411,7 +1406,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
                 projections.push(Projection {
                     from: Arc::clone(from),
                     ref_to_cur,
-                    dst_sign,
                     ref_offsets: std::array::from_fn(|r| {
                         let offset = relative_dist(self.seq, hints[src], from.order_hints[r]);
                         if r > 0 && (1..32).contains(&offset) {
@@ -1426,16 +1420,16 @@ impl<'h, S: Sample> FrameState<'h, S> {
         };
         let last_alt = self.refs[1].as_ref().map_or(0, |r| r.order_hints[7]);
         if last_alt != hints[4] {
-            project(1, -1);
+            project(1);
         }
         let mut stamp = 1; // MFMV_STACK_SIZE - 2
         for src in [5, 6, 7] {
-            if dist(hints[src]) > 0 && (src < 7 || stamp >= 0) && project(src, 1) {
+            if dist(hints[src]) > 0 && (src < 7 || stamp >= 0) && project(src) {
                 stamp -= 1;
             }
         }
         if stamp >= 0 {
-            project(2, -1);
+            project(2);
         }
         MotionField {
             projections,
@@ -1616,10 +1610,16 @@ fn round2(x: i32, n: u32) -> i32 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
 }
 
-/// The get MV projection process (§7.9.3).
-fn mv_projection(mv: [i16; 2], numerator: i32, denominator: u8) -> [i32; 2] {
-    let factor = numerator.clamp(-31, 31) * i32::from(DIV_MULT[usize::from(denominator & 31)]);
-    mv.map(|v| round2_signed(i32::from(v) * factor, 14).clamp(-(1 << 14) + 1, (1 << 14) - 1))
+/// The get MV projection process (§7.9.3), straight to an offset in units of 8×8 samples (§7.9.2).
+/// `dstSign`, which multiplies the vector before and after, cancels out: the roundings are
+/// symmetric. The clip to ±16383 only changes offsets that are too far anyway.
+#[inline(always)]
+fn projected_offset(v: i16, factor: i32) -> isize {
+    // At most 4095 * 31 * 16384, leaving room for both biases.
+    let n = i32::from(v) * factor;
+    // Round at bit 14, ties away from zero, then divide by 64 towards zero.
+    let bias = if n < 0 { (63 << 14) + 8191 } else { 8192 };
+    ((n + bias) >> 20) as isize
 }
 
 fn round2_signed(x: i32, n: u32) -> i32 {
@@ -4376,6 +4376,21 @@ mod tests {
                 let base = COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)];
                 assert_eq!(place >> 21 & 31, u32::from(base));
                 assert_eq!(place >> 26, if row < 2 && col < 2 { 7 } else { 14 });
+            }
+        }
+    }
+
+    #[test]
+    fn projected_offsets_match_the_two_roundings() {
+        for &inverse in &DIV_MULT[1..] {
+            for distance in -31..=31 {
+                let factor = distance * i32::from(inverse);
+                for v in -4095..=4095 {
+                    // `get_mv_projection()`, whose clip is at 255 units.
+                    let mv = round2_signed(i32::from(v) * factor, 14).clamp(-16383, 16383);
+                    let offset = projected_offset(v, factor);
+                    assert_eq!(offset.clamp(-255, 255), (mv / 64) as isize);
+                }
             }
         }
     }
