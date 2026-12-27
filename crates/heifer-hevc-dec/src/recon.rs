@@ -5,6 +5,7 @@ use std::ops::{Add, Mul, Shr, Sub};
 
 use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
+use crate::pairs;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
 use crate::syntax::{
@@ -1249,6 +1250,14 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
     }
     if N == 4 {
         inverse_2d_scalar::<N, FLAT_ROW>(b, g, rows, cols, bd_shift, out);
+        return;
+    }
+    if cfg!(target_arch = "x86_64") {
+        match N {
+            8 => pairs::inverse_2d::<8>(b, rows, cols, bd_shift, out),
+            16 => pairs::inverse_2d::<16>(b, rows, cols, bd_shift, out),
+            _ => pairs::inverse_2d::<32>(b, rows, cols, bd_shift, out),
+        }
         return;
     }
     match N {
@@ -3189,6 +3198,48 @@ mod tests {
         w.ue(0).ue(0).bits(0, 7).ue(0).ue(0).se(0).bits(0, 3);
         w.se(0).se(0).bits(0, 6 + 4).ue(0).bits(0, 2);
         (sps, Pps::parse(&w.finish(), &list).unwrap())
+    }
+
+    /// The transforms of x86-64, tested everywhere, give those of the other processors.
+    #[test]
+    fn transforms_by_pairs_are_the_same() {
+        fn check<const N: usize>(seed: &mut u64)
+        where
+            IdctDispatch: Idct4Col<N>,
+        {
+            let mut random = || {
+                *seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (*seed >> 48) as i16
+            };
+            for (rows, cols) in (1..=N).flat_map(|r| (1..=N).map(move |c| (r, c))) {
+                // Small values, any value, or the largest of both signs.
+                for kind in 0..3 {
+                    // What is outside the rectangle is not zero, but for the columns up to the
+                    // next multiple of four.
+                    let mut b = vec![i32::MAX; N * N];
+                    for row in b.chunks_exact_mut(N).take(rows) {
+                        row[..cols.next_multiple_of(4)].fill(0);
+                        row[..cols].fill_with(|| match kind {
+                            0 => i32::from(random() >> 6),
+                            1 => random().into(),
+                            _ if random() < 0 => -32768,
+                            _ => 32767,
+                        });
+                    }
+                    let (mut g, mut expected, mut out) =
+                        (vec![0; N * N], vec![0; N * N], vec![0; N * N]);
+                    for bd_shift in [12, 10, 8] {
+                        inverse_2d_dct_x4::<N>(&b, &mut g, rows, cols, bd_shift, &mut expected);
+                        pairs::inverse_2d::<N>(&b, rows, cols, bd_shift, &mut out);
+                        assert!(out == expected, "{N}: {rows}x{cols}, kind {kind}");
+                    }
+                }
+            }
+        }
+        let mut seed = 1;
+        check::<8>(&mut seed);
+        check::<16>(&mut seed);
+        check::<32>(&mut seed);
     }
 
     /// §8.4.4.2.2: with constrained intra prediction, any neighbour of a block may be missing. All
