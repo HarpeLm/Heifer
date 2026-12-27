@@ -1701,8 +1701,10 @@ pub struct Reconstructor<'a, F = Frame> {
     sao_scratch: SaoScratch,
     /// Number of threads of the in-loop filters.
     pub(crate) threads: usize,
-    /// Whether the deblocking filter was applied while decoding.
-    pub(crate) deblocked: bool,
+    /// Whether the in-loop filters were applied while decoding.
+    pub(crate) filtered: bool,
+    /// Whether the grids are those of this picture: see [`set_grids`](Self::set_grids).
+    is_set: bool,
     /// Stops the in-loop filters, and the rows of CTBs decoded side by side.
     pub(crate) cancel: Cancel,
     /// Deferred error (the sink interface cannot return errors).
@@ -1758,6 +1760,7 @@ pub struct FilterState {
     no_filter: Vec<bool>,
 }
 
+/// The caller, or whoever decodes the first block, calls [`Reconstructor::set_grids`].
 fn init_reconstructor<'a, F: ReconFrame>(
     sps: &'a Sps,
     pps: &'a Pps,
@@ -1766,11 +1769,9 @@ fn init_reconstructor<'a, F: ReconFrame>(
     mut buf: ReconstructorBuffers,
 ) -> Reconstructor<'a, F> {
     let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
-    let h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
     let layout = CtbLayout::new(sps, pps);
     frame.reset(sps);
-    buf.filter_info.reset(sps, &layout);
-    reset_grid(&mut buf.decoded, w4 * h4);
+    buf.filter_info.start(sps);
     buf.luma_residual.clear();
     buf.luma_residual.resize(32 * 32, 0);
     buf.scratch.clear();
@@ -1807,7 +1808,8 @@ fn init_reconstructor<'a, F: ReconFrame>(
         inter_scratch: buf.inter_scratch,
         sao_scratch,
         threads: 1,
-        deblocked: false,
+        filtered: false,
+        is_set: false,
         cancel: Cancel::default(),
         error: None,
     }
@@ -1820,7 +1822,14 @@ impl<'a> Reconstructor<'a, Frame> {
     }
 
     /// Creates a reconstructor for a picture, reusing heap allocations from `buf`.
-    pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, mut buf: ReconstructorBuffers) -> Self {
+    pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, buf: ReconstructorBuffers) -> Self {
+        let mut recon = Self::from_unset(sps, pps, buf);
+        recon.set_grids();
+        recon
+    }
+
+    /// Like [`from_buffers`](Self::from_buffers), before [`set_grids`](Self::set_grids).
+    pub(crate) fn from_unset(sps: &'a Sps, pps: &'a Pps, mut buf: ReconstructorBuffers) -> Self {
         let frame = std::mem::take(&mut buf.frame);
         let mut sao_scratch = std::mem::take(&mut buf.sao_scratch);
         sao_scratch.clear();
@@ -1855,12 +1864,10 @@ impl<'a> Reconstructor<'a, Frame> {
                 SaoScratch::U16(v) => v,
                 SaoScratch::U8(_) => Vec::new(),
             };
-        if !skip_filters {
+        if !skip_filters && !self.filtered {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            if !self.deblocked {
-                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
-            }
+            filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
             filters::sao(
                 &mut planes,
                 widths,
@@ -1961,7 +1968,8 @@ impl<'a> Reconstructor<'a, Frame> {
 }
 
 impl<'a> Reconstructor<'a, Frame8> {
-    pub(crate) fn from_buffers_8(
+    /// Like [`from_unset`](Self::from_unset), for 8-bit samples.
+    pub(crate) fn from_unset_8(
         sps: &'a Sps,
         pps: &'a Pps,
         frame8: Frame8,
@@ -1983,12 +1991,10 @@ impl<'a> Reconstructor<'a, Frame8> {
                 SaoScratch::U8(v) => v,
                 SaoScratch::U16(_) => Vec::new(),
             };
-        if !skip_filters {
+        if !skip_filters && !self.filtered {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            if !self.deblocked {
-                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
-            }
+            filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
             filters::sao(
                 &mut planes,
                 widths,
@@ -2024,7 +2030,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         frame: F,
         buf: ReconstructorBuffers,
     ) -> Self {
-        init_reconstructor(sps, pps, frame, SaoScratch::U8(Vec::new()), buf)
+        let mut recon = init_reconstructor(sps, pps, frame, SaoScratch::U8(Vec::new()), buf);
+        recon.set_grids();
+        recon
     }
 
     /// Decodes a row of CTBs of `picture`, `y_offset` luma lines below this one: its blocks refer
@@ -2087,7 +2095,19 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 }
 
 impl<'a, F> Reconstructor<'a, F> {
-    fn filter_context(&self) -> FilterContext<'_> {
+    /// Clears and sizes the grids that the blocks fill, once, before the first of them. A
+    /// wavefront has its own grids.
+    pub(crate) fn set_grids(&mut self) {
+        if !self.is_set {
+            let ctbs = (self.layout.width * self.layout.height) as usize;
+            self.filter_info.reset_grids(ctbs);
+            let units = self.filter_info.w4 * self.filter_info.h4;
+            reset_grid(&mut self.decoded, units);
+            self.is_set = true;
+        }
+    }
+
+    pub(crate) fn filter_context(&self) -> FilterContext<'_> {
         FilterContext {
             info: &self.filter_info,
             sps: self.sps,
