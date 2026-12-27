@@ -4,11 +4,11 @@
 use heifer_av1_dec::{Decoder, NativePicture, SamplePlanes, frames};
 use std::path::Path;
 
-/// 160 streams of a few small pictures, which reach together every line and branch of the decoder
-/// that the 1237 they were chosen from reach: 8 to 12 bits, every format, tiles,
+/// 200 streams of a few small pictures, which reach together every line and branch of the decoder
+/// that the 1554 they were chosen from reach: 8 to 12 bits, every format, tiles,
 /// super-resolution, resized references, film grain, screen content. Each comes after its length
 /// (4 bytes) and the hash of its samples (8 bytes).
-const COUNT: usize = 160;
+const COUNT: usize = 200;
 
 #[test]
 fn random_streams_match_the_reference_decoders() {
