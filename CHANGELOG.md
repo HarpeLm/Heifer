@@ -8,6 +8,8 @@
 
 **Fixed**
 
+- **AV1 streams at the limits of the format (`heifer-av1-dec`)**: every stream of the Argon suite for the main, high and professional profiles, 2763 of them, now decodes to its reference MD5, on one thread, on four, and with `decode_ahead`. Before, 846 did: the others, made to reach the corners of the standard, gave wrong pixels or an error. This concerns very large coefficients, film grain taken from a picture that shows none, references that a stream drops, segment numbers of skipped blocks, and temporal units without a picture of the chosen layers, for which `FrameParser::parse` returns an empty vector.
+- **Coefficients out of range in AV1 (`heifer-av1-dec`)**: damaged streams, or streams of careless encoders, whose transforms overflow give the same pixels as dav1d and libaom.
 - **A neighbour file could be lost (`heifer-cli`)**: converting to `photo.jpg` overwrote and removed an existing `photo.partial`, even without `--force`. Temporary files now have a name of their own and never replace a file.
 - **HEIF sequences keep their bit depth (`heifer-cli`)**: a 10-bit sequence written again as `.heics` or `.avis` went through 8 bits, even with `--lossless`. With `--lossless`, a `.webp` output, which has 8 bits, is refused.
 - **Options that `--frames` and `--frame` ignored (`heifer-cli`)**: `--region` crops every image of `--frames`. For an animated output, `--region` and `--frame` are now errors, like `--color-space` and `--tone-map` with `--frame`, `--frames` or a sequence output.
