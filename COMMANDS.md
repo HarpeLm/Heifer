@@ -118,6 +118,11 @@ cargo build --release -p heifer-hevc-dec --example decode
 ```
 
 ```bash
+# HEVC: instructions counted with valgrind, against the commit of scripts/speed-reference.txt (Linux).
+./scripts/speed-check.sh
+```
+
+```bash
 # 1519 pictures read, 2960 encoded: the same results on every system.
 ./scripts/fetch-corpus.sh        # about 240 MB from GitHub
 cargo test --release -p heifer -p heifer-hevc-enc --all-features --test corpus
