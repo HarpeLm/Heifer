@@ -249,18 +249,25 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Blocs 4×4 prédits dans des entiers de 64 bits, sans passer par la mémoire | 0 sur M5 et x86-64 | les lectures en attente évitées ne sont pas sur le chemin le plus long | fait le 27 décembre 2026 : q50 -3 % une fois le bloc décodé entier à part, résidu et marques compris |
 | Planar par taille, sommes par colonne | -4 millions d'instructions, mais M5 +0,6 %, x86-64 +1,3 % | | |
 | Voisins du dessus écrits 8 à la fois | 0 | | |
-| Marques de tranche posées par bloc de 64 au lieu de chaque unité de codage, dans les images intra | M5 -0,3 %, x86-64 +0,7 % (q20 +1,5 %) | | |
+| Marques de tranche posées par bloc de 64 au lieu de chaque unité de codage, dans les images intra | M5 -0,3 %, x86-64 +0,7 % (q20 +1,5 %) | | fait le 27 décembre 2026, sans marques du tout : l'ordre des blocs dit lesquels sont décodés, -2 à -3 % sur x86-64 |
 | `TransformBlock` passé par valeur à une fonction hors ligne | 0 | | fait le 27 décembre 2026 : la fonction est en ligne |
 | Options de LLVM (x86-64) : `-inline-threshold` à 50 ou 120, `unroll-threshold`, `opt-level=2` | +0,9 à +2,7 %, +2,2 %, +52 % | | |
 | Tout le code compilé pour AVX2 (x86-64) | -1 % seulement | | |
 | SAO ligne par ligne, avec deux lignes de copie au lieu de la rangée de blocs | M5 0, x86-64 +0,2 % | la copie de la rangée reste dans le cache de niveau 2 | |
 | Prédiction intra aiguillée une seule fois par taille (une fonction par taille, étapes intégrées) | M5 +1,3 % (q20 +2,6 %), x86-64 +1,8 % (q20 +4 %) | le processeur prévoit déjà ces choix ; le code est quatre fois plus gros | |
-| Blocs 4×4 aiguillés avant `transform_block_impl` | M5 -0,2 %, x86-64 +0,4 % | | |
+| Blocs 4×4 aiguillés avant `transform_block_impl` | M5 -0,2 %, x86-64 +0,4 % | | fait le 27 décembre 2026 avec `near_sides` en ligne : -0,4 à -0,6 % sur x86-64 |
 | Blocs 4×4 angulaires sans branches (direction, signe, voisins) | M5 0, x86-64 q50 +0,7 % | | |
 | `near_sides` en indices d'unités au lieu de positions | M5 +0,4 %, x86-64 +0,7 % | même nombre d'instructions | |
 | DCT de 8 et plus : sommes de 4 coefficients au lieu de 8 quand les autres sont nuls (x86-64) | +5,6 % | LLVM n'écrit plus `pmaddwd` ; en l'y forçant, 106 instructions au lieu de 126 seulement | |
-| DST 4×4 en vecteurs (x86-64) | 630 instructions au lieu de 322 | LLVM ne retrouve pas `pmaddwd` ni `packssdw` | |
+| DST 4×4 en vecteurs (x86-64) | 630 instructions au lieu de 322 | LLVM ne retrouve pas `pmaddwd` ni `packssdw` | fait le 27 décembre 2026 : -3 à -4 %, la passe hors ligne et tournée par paires donne `pmaddwd` |
 | Plans agrandis rangée par rangée sur macOS aussi | M5 +0,4 % (q20 +0,6 %) | macOS donne de la mémoire déjà effacée | |
+| Mémoire neuve des plans remplie de 0 au lieu du gris (x86-64) | AMD -0,5 %, Intel +0,3 % | le coût est de toucher la mémoire, pas d'écrire | |
+| Grilles des filtres inutiles aux images intra allouées seulement quand un bloc s'en sert (x86-64) | AMD 0 à -0,7 %, Intel -0,2 à -0,4 % | 5 octets par bloc de 4×4, peu de pages | la mémoire compte plus que le code en plus |
+| Somme des blocs rangée en colonnes avec un décalage variable (x86-64) | 0 | LLVM n'écrit plus de vecteurs : il faut une constante | |
+| Remplissage des grilles par boucles de longueur fixe (x86-64) | AMD -0,25 %, Intel +0,1 % | | |
+| `near_sides` simplifié et en ligne, avec les marques (x86-64) | AMD +0,7 %, Intel +1,2 % | | fait le 27 décembre 2026, sans les marques |
+| SAO d'un bloc hors ligne, avec largeurs connues (x86-64) | 0 | ffmpeg y a de l'AVX2 | |
+| `add_products` avec moins de masques, `store_columns` par trois `zip` ou par `black_box` (x86-64) | code plus long | LLVM perd `pmaddwd` ou les paires | |
 
 ## HEIC, encodeur
 
