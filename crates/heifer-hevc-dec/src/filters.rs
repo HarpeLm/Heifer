@@ -271,7 +271,17 @@ impl Thresholds {
     }
 }
 
-/// Applies the deblocking filter to a picture in place (§8.7.2).
+/// The edges that [`deblock`] filters.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Edges {
+    All,
+    /// Those of the second row of CTBs, but for its border with the first one.
+    SecondRow,
+    /// The border between the first two rows of CTBs.
+    Border,
+}
+
+/// Applies the deblocking filter to `edges` of a picture in place (§8.7.2).
 ///
 /// Bands of rows are independent once cut half way between two horizontal edges of the 8×8
 /// grid: filtering an edge reads 4 rows and changes 3 on both sides.
@@ -279,6 +289,7 @@ pub(crate) fn deblock<T: PlaneSample>(
     planes: &mut [Vec<T>; 3],
     widths: [u32; 3],
     ctx: FilterContext<'_>,
+    edges: Edges,
 ) {
     const BAND: usize = 64;
     if ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled {
@@ -301,6 +312,22 @@ pub(crate) fn deblock<T: PlaneSample>(
         if stride == 0 || (c > 0 && ctx.sps.chroma_array_type() == 0) {
             continue;
         }
+        if edges != Edges::All {
+            let sh = if c == 0 {
+                1
+            } else {
+                ctx.sps.chroma_subsampling().1
+            };
+            let height = (ctx.sps.ctb_size() / sh) as usize;
+            let (first, last) = if edges == Edges::Border {
+                (height - 4, height + 4)
+            } else {
+                (height, usize::MAX)
+            };
+            let end = last.saturating_mul(stride).min(plane.len());
+            jobs.push((c, first as u32, &mut plane[first * stride..end]));
+            continue;
+        }
         let first_band = ((BAND + 4) * stride).min(plane.len());
         let (head, rest) = plane.split_at_mut(first_band);
         jobs.push((c, 0, head));
@@ -309,7 +336,37 @@ pub(crate) fn deblock<T: PlaneSample>(
         }
     }
     run_jobs(ctx, jobs, &mut (), |(), (c, first, rows)| {
-        if c == 0 {
+        if edges == Edges::Border {
+            if c > 0 {
+                deblock_chroma::<false, T>(
+                    c,
+                    rows,
+                    first,
+                    widths[c],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+            } else if ctx.sps.bit_depth_luma <= 10 {
+                deblock_luma::<false, T, i16>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+            } else {
+                deblock_luma::<false, T, i32>(
+                    rows,
+                    first,
+                    widths[0],
+                    ctx,
+                    thresholds,
+                    has_no_filter,
+                );
+            }
+        } else if c == 0 {
             // The filters do not overflow 16 bits up to 10 bits per sample.
             if ctx.sps.bit_depth_luma <= 10 {
                 deblock_luma::<true, T, i16>(
@@ -462,7 +519,7 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     let (y_start, x_start) = if VERTICAL {
         (first, 8)
     } else {
-        (first.next_multiple_of(8).max(8), 0)
+        ((first + 1).next_multiple_of(8), 0)
     };
     for yq in (y_start..end).step_by(8) {
         let row = (yq as usize >> 2) * w4;
@@ -713,7 +770,7 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
     let (yc_start, yc_step, xc_start, xc_step) = if VERTICAL {
         (first, unit_y, 8, 8)
     } else {
-        (first.next_multiple_of(8).max(8), 8, 0, unit_x)
+        ((first + 1).next_multiple_of(8), 8, 0, unit_x)
     };
     {
         // Chroma edges lie on an 8×8 grid of chroma samples, traversed row-major in 4×4-luma groups.
