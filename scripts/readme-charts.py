@@ -78,7 +78,7 @@ HEATMAP = [
         ("go-avkit/h265", "Go", [7.30, NA, 6.70, NA, 6.87, NA]),
         ("hi265", "Go, 8-bit 4:2:0", [10.4, NA, 11.3, NA, 11.0, NA]),
     ]),
-    ("ffmpeg by format, on 5,280 pictures",
+    ("ffmpeg by format, on 5,280 pictures (320 under Windows)",
      ["CRF 40", "CRF 25", "CRF 8", "10-bit", "4:4:4", "all"], [
         ("Apple M5", "1 thread", [1.14, 1.31, 1.72, 1.48, 1.26, 1.37]),
         ("Apple M5", "10 threads", [1.46, 1.55, 1.90, 1.64, 1.47, 1.60]),
@@ -86,6 +86,8 @@ HEATMAP = [
         ("AMD EPYC", "4 threads", [1.49, 1.32, 1.37, 1.32, 1.29, 1.36]),
         ("Intel Xeon", "1 thread", [1.06, 1.01, 1.18, 1.08, 1.01, 1.06]),
         ("Intel Xeon", "4 threads", [1.36, 1.19, 1.30, 1.24, 1.14, 1.25]),
+        ("AMD EPYC, Windows", "1 thread", [1.08, 1.03, 1.17, 1.04, 1.04, 1.07]),
+        ("AMD EPYC, Windows", "4 threads", [1.74, 1.39, 1.38, 1.40, 1.35, 1.44]),
     ]),
     ("Whole HEIC photos of phones and cameras, to RGBA", SYSTEMS, [
         ("heic-rs", "Rust", [2.05, 3.04, 2.01, 2.58, 2.04, 2.68]),
