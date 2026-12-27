@@ -109,6 +109,7 @@ fn superres_matches_dav1d_bit_exact() {
         ("8b_420_odd201_denom11", 201, 101, 1, 8, false, 11, 1, 1),
         ("8b_420_denom9_no_cdef_lr", 192, 128, 1, 8, false, 9, 0, 1),
         ("8b_420_denom16_nofilt", 256, 128, 1, 8, false, 16, 0, 0),
+        ("8b_420_narrow_denom16", 24, 64, 1, 8, false, 16, 1, 1),
         ("8b_444_denom12", 160, 112, 1, 8, true, 12, 1, 1),
         ("10b_420_denom12", 192, 128, 1, 10, false, 12, 1, 1),
         ("inter_4frames_denom12", 192, 128, 4, 8, false, 12, 1, 1),
