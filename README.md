@@ -188,7 +188,7 @@ CI compares every picture with the reference, and fails if a file is missing.
 | AV1 items of the av1-avif test set, against dav1d | 210 / 210 |
 | Files of the same set after conversion to RGB, against dav1d | 172 / 172 |
 
-- **Fuzzing.** Sixteen targets run continuously on CI: [**11,605+ hours** accumulated so far](docs/FUZZING.md).
+- **Fuzzing.** Sixteen targets run continuously on CI: [**11,702+ hours** accumulated so far](docs/FUZZING.md).
 - **Damaged files** return an `Error`, never a panic. `DecodeControl::with_damaged_tiles` keeps the parts
   of a photo that can still be read.
 - **Limits** for services that receive files: [resource limits](docs/RESOURCE_LIMITS.md).
