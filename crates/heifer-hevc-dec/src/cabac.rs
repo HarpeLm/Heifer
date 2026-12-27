@@ -157,6 +157,28 @@ static INV_RANGE: [u64; 256] = {
 /// Bypass bins that can be decoded together: with the 9 bits of the offset, they fit in 32.
 const PEEK: u32 = 22;
 
+/// The leading zeros of a range of 6 to 510, by its 6 high bits: 6 for those below 8.
+const RANGE_SHIFT: [u8; 64] = {
+    let mut t = [6; 64];
+    let mut i = 1;
+    while i < 64 {
+        t[i as usize] = (i as u8).leading_zeros() as u8 - 2;
+        i += 1;
+    }
+    t
+};
+
+/// The shift that brings a scaled range back to 9 bits.
+#[inline(always)]
+fn shift_of(range: u64) -> u32 {
+    // Without `lzcnt`, x86-64 has only `bsr`, which takes 8 operations on many processors of AMD.
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "lzcnt"))) {
+        u32::from(RANGE_SHIFT[(range >> 58) as usize])
+    } else {
+        range.leading_zeros()
+    }
+}
+
 /// The arithmetic decoding engine (§9.3.4.3).
 ///
 /// Reads RBSP data (emulation prevention bytes already removed). Bits past the end of the
@@ -250,8 +272,8 @@ impl<'a> ArithmeticDecoder<'a> {
         // The 2 bits below the top one, times 8, choose the range.
         let lps = u64::from((e >> ((self.range >> 58) & 24)) as u8) << SHIFT;
         let range = self.range - lps;
-        let shift_mps = range.leading_zeros();
-        let shift_lps = lps.leading_zeros();
+        let shift_mps = shift_of(range);
+        let shift_lps = shift_of(lps);
         let range_mps = range << (shift_mps & 63);
         let range_lps = lps << (shift_lps & 63);
         // Not a branch: these bins are often close to random.
@@ -283,7 +305,7 @@ impl<'a> ArithmeticDecoder<'a> {
         let bin = (sm & 1) ^ u8::from(!is_mps);
         // Shift the range back to 9 bits: none or one bit after the most probable symbol, up to
         // seven after the least probable one.
-        let shift = range.leading_zeros();
+        let shift = shift_of(range);
         self.range = range << (shift & 63);
         self.value = value << (shift & 63);
         self.bits_needed += shift as i32;
