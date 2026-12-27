@@ -1,0 +1,25 @@
+# Heifer
+
+> Heifer reads and writes HEIC, HEIF and AVIF images in pure, safe Rust. It comes as a Rust crate (`heifer`), a WebAssembly package for browsers and Node.js (`heifer-js`) and a command-line tool (`heifer-cli`). No C, no libheif, no unsafe code. Licence: MIT or Apache-2.0.
+
+- Rust: `cargo add heifer`, then `heifer::decode(&bytes)?.to_rgba8()`. Writing: `heifer::encode_rgba8(width, height, &rgba, &options)`. HEIC reading and writing and AVIF reading are on by default; AVIF writing needs the `avif-encoder` feature. WebP, TIFF and PNG are optional features. `features = ["image"]` opens HEIC through the `image` crate.
+- JavaScript: `npm install heifer-js`, then `const { width, height, data } = await decode(bytes)`. It reads HEIC to sRGB RGBA and writes AVIF. `heifer-js/heic2any`, `heifer-js/heic-to` and `heifer-js/heic-decode` have the functions of these packages: change the import.
+- Command line: `cargo install heifer-cli`, then `heifer photo.heic photo.jpg`.
+- Files: iPhone, Samsung, Xiaomi and Sony photos, 8 to 16 bits, transparency, image sequences, depth maps, HDR gain maps, EXIF, XMP, ICC and IPTC.
+- Checks: the 205 official HEVC streams of version 1, Range Extensions and MV-HEVC decode to their reference checksums, and the av1-avif test set decodes as with dav1d.
+- Systems: macOS, Windows, Linux, WebAssembly. Rust 1.88 or later.
+
+## Documentation
+
+- [README](https://github.com/HarpeLm/Heifer/blob/main/README.md): what to use, speed and size figures, comparison with other libraries, examples
+- [Rust API](https://docs.rs/heifer)
+- [heifer-js](https://github.com/HarpeLm/Heifer/blob/main/npm/README.md): JavaScript API and replacement of heic2any, heic-to and heic-decode
+- [heifer-cli](https://github.com/HarpeLm/Heifer/blob/main/crates/heifer-cli/README.md): options of the command
+- [Migration from libheif-rs](https://github.com/HarpeLm/Heifer/blob/main/docs/MIGRATION.md)
+- [Benchmarks](https://github.com/HarpeLm/Heifer/blob/main/docs/BENCHMARKS.md)
+
+## Optional
+
+- [Compatibility](https://github.com/HarpeLm/Heifer/blob/main/docs/COMPATIBILITY.md): profiles, bit depths and codecs supported
+- [Resource limits](https://github.com/HarpeLm/Heifer/blob/main/docs/RESOURCE_LIMITS.md): files from untrusted sources
+- [WebAssembly](https://github.com/HarpeLm/Heifer/blob/main/docs/WASM.md): custom builds
