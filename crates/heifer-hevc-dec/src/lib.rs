@@ -29,6 +29,7 @@ pub mod inter;
 pub mod nal;
 #[cfg(test)]
 mod options_tests;
+mod pairs;
 #[doc(hidden)]
 pub mod params;
 #[cfg(test)]
