@@ -4024,6 +4024,7 @@ impl<'a> Encoder<'a> {
                 log2_size,
                 intra_mode: mode,
                 coeffs: (!levels.is_empty()).then_some(levels),
+                scaled: false,
                 coeff_bounds: (cols as u8, rows as u8),
                 transform_skip,
                 transquant_bypass: self.lossless,
