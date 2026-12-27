@@ -26,6 +26,13 @@ pub struct SliceFilterParams {
     pub loop_filter_across_slices: bool,
 }
 
+impl SliceFilterParams {
+    /// What its thresholds depend on.
+    fn offsets(&self) -> (i8, i8) {
+        (self.beta_offset_div2, self.tc_offset_div2)
+    }
+}
+
 /// Information collected during reconstruction, at 4×4 luma granularity.
 #[derive(Debug, Clone, Default)]
 pub struct FilterInfo {
@@ -269,6 +276,7 @@ impl FilterContext<'_> {
 }
 
 /// The thresholds of deblocking in a slice, by the mean `QpY` of the two sides of an edge, plus 64.
+#[derive(Debug)]
 struct Thresholds {
     /// β and tC of luma, for the boundary strengths 1 and 2.
     luma: [[[i16; 2]; 128]; 2],
@@ -311,6 +319,125 @@ pub(crate) enum Edges {
     Border,
 }
 
+/// The in-loop filters of a picture on one thread, which follow the rows of CTBs being decoded: the
+/// samples are still in the cache.
+#[derive(Debug, Default)]
+pub(crate) struct FilteredRows<T> {
+    planes: [FilteredPlane<T>; 3],
+    /// Those of the slices so far, by their offsets.
+    thresholds: BTreeMap<(i8, i8), Thresholds>,
+    pub(crate) scratch: Vec<T>,
+}
+
+#[derive(Debug, Default)]
+struct FilteredPlane<T> {
+    /// The lines deblocked.
+    lines: usize,
+    /// The rows of CTBs after SAO.
+    rows: usize,
+    /// The line above the next row of CTBs, before SAO.
+    above: Vec<T>,
+}
+
+impl<T: PlaneSample> FilteredRows<T> {
+    pub(crate) fn with(scratch: Vec<T>) -> Self {
+        Self {
+            scratch,
+            ..Self::default()
+        }
+    }
+
+    /// Filters what can be once `decoded` luma lines are, the last one of which intra prediction
+    /// still reads if there are more.
+    pub(crate) fn advance(
+        &mut self,
+        planes: &mut [Vec<T>; 3],
+        widths: [u32; 3],
+        heights: [u32; 3],
+        ctx: FilterContext<'_>,
+        decoded: u32,
+    ) {
+        const BAND: usize = 64;
+        let done = decoded >= ctx.sps.pic_height_in_luma_samples;
+        let disabled = ctx.info.slices.len() == 1 && ctx.info.slices[0].deblocking_disabled;
+        let has_no_filter = ctx.pps.transquant_bypass_enabled_flag || ctx.sps.pcm.is_some();
+        for slice in &ctx.info.slices {
+            self.thresholds
+                .entry(slice.offsets())
+                .or_insert_with(|| Thresholds::new(slice, ctx.sps, ctx.pps));
+        }
+        let slices = ctx.info.slices.iter();
+        let thresholds: &Vec<_> = &slices.map(|s| &self.thresholds[&s.offsets()]).collect();
+        let ctbs = ctx.layout.width as usize;
+        let units = ctx.info.w4 * (ctx.sps.ctb_size() / 4) as usize;
+        for (c, (plane, state)) in planes.iter_mut().zip(&mut self.planes).enumerate() {
+            let (stride, height) = (widths[c] as usize, heights[c] as usize);
+            if stride == 0 || (c > 0 && ctx.sps.chroma_array_type() == 0) {
+                continue;
+            }
+            let (sh, bit_depth) = if c == 0 {
+                (1, ctx.sps.bit_depth_luma)
+            } else {
+                (ctx.sps.chroma_subsampling().1, ctx.sps.bit_depth_chroma)
+            };
+            let filter = if bit_depth <= 10 {
+                deblock_rows::<T, i16>
+            } else {
+                deblock_rows::<T, i32>
+            };
+            let ctb = (ctx.sps.ctb_size() / sh) as usize;
+            while state.lines < height && !ctx.cancel.is_raised() {
+                let first = state.lines;
+                let end = first + if first == 0 { BAND + 4 } else { BAND };
+                if !done && end >= (decoded / sh) as usize {
+                    break;
+                }
+                let end = end.min(height);
+                if !disabled {
+                    let rows = &mut plane[first * stride..end * stride];
+                    let first = first as u32;
+                    filter(
+                        c,
+                        rows,
+                        first,
+                        widths[c],
+                        ctx,
+                        thresholds,
+                        has_no_filter,
+                        true,
+                    );
+                }
+                state.lines = end;
+                loop {
+                    let cy = state.rows;
+                    let (top, bottom) = (cy * ctb, ((cy + 1) * ctb).min(height));
+                    if top >= height || (end < height && bottom >= end) {
+                        break;
+                    }
+                    let (before, below) = plane.split_at_mut(bottom * stride);
+                    let row = &mut before[top * stride..];
+                    let last = row[row.len() - stride..].to_vec();
+                    let of = SaoRow {
+                        cy: cy as u32,
+                        params: &ctx.info.sao[cy * ctbs..][..ctbs],
+                        no_filter: if has_no_filter {
+                            &ctx.info.no_filter[cy * units..]
+                        } else {
+                            &[]
+                        },
+                    };
+                    let above = Some(&state.above[..]).filter(|line| !line.is_empty());
+                    let around = [above, below.get(..stride)];
+                    let size = (widths[c], heights[c]);
+                    sao_row(row, around, c, of, size, ctx, &mut self.scratch);
+                    state.above = last;
+                    state.rows += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Applies the deblocking filter to `edges` of a picture in place (§8.7.2).
 ///
 /// Bands of rows are independent once cut half way between two horizontal edges of the 8×8
@@ -327,15 +454,14 @@ pub(crate) fn deblock<T: PlaneSample>(
     }
     let has_no_filter = ctx.info.no_filter.iter().any(|&v| v);
     // A picture can have a slice per block: those of the same offsets share their thresholds.
-    let offsets = |slice: &SliceFilterParams| (slice.beta_offset_div2, slice.tc_offset_div2);
     let mut by_offsets = BTreeMap::new();
     for slice in &ctx.info.slices {
         by_offsets
-            .entry(offsets(slice))
+            .entry(slice.offsets())
             .or_insert_with(|| Thresholds::new(slice, ctx.sps, ctx.pps));
     }
     let slices = ctx.info.slices.iter();
-    let thresholds: &Vec<_> = &slices.map(|slice| &by_offsets[&offsets(slice)]).collect();
+    let thresholds: &Vec<_> = &slices.map(|slice| &by_offsets[&slice.offsets()]).collect();
     let mut jobs = Vec::new();
     for (c, plane) in planes.iter_mut().enumerate() {
         let stride = widths[c] as usize;
@@ -1427,8 +1553,11 @@ fn sao_ctb_row<T: PlaneSample>(
                         offsets,
                         max,
                     );
+                    if len == (x1 - x0) as usize {
+                        continue;
+                    }
                 }
-                let check_x = |x: u32| {
+                let mut check_x = |x: u32| {
                     let (xl, yl) = (x * sw, y * sh);
                     if has_no_filter && no_filter(xl, yl) {
                         return;
@@ -1474,11 +1603,10 @@ fn sao_ctb_row<T: PlaneSample>(
                         dst[i] = T::from_clamped(v + i32::from(off), max);
                     }
                 };
-                if interior {
-                    (x0..xs).chain(xe..x1).for_each(check_x);
-                } else {
-                    (x0..x1).for_each(check_x);
-                }
+                // Those before `xs`, then those from `xe` on.
+                let (xs, xe) = if interior { (xs, xe) } else { (x1, x1) };
+                (x0..xs).for_each(&mut check_x);
+                (xe..x1).for_each(check_x);
             }
         }
     }
