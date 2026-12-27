@@ -335,5 +335,41 @@ La liste complète, tous codecs et toutes campagnes réunis, est dans [`PERF_DEA
 - **Photos très filtrées, 1 thread** : une quinzaine d'images prises une à une restent entre 1,00 et 1,05. Le noyau CDEF en 8 bits occupe déjà les 4 unités vectorielles du M5.
 - **Images du web, 1 thread** : devant au total, mais 2 % derrière en moyenne géométrique : encore plus lent sur un peu plus de la moitié des images.
 - **Mémoire** : la plupart des vidéos en prennent plus que dav1d à 4 et 10 threads, et quelques images fixes de 0,4 à 1,7 Mo de plus.
-- **x86-64** : dav1d est 2 à 3,6 fois plus rapide (machines de GitHub, avant les derniers changements).
+- **x86-64** : dav1d est 2 à 3,6 fois plus rapide (machines de GitHub, avant les derniers changements). Mieux depuis : voir la partie suivante.
 - **Non mesuré** : la mémoire sous Linux.
+
+## Nuit du 26 au 27 décembre 2026 : x86-64
+
+Chaque valeur est le temps de heifer divisé par celui de dav1d 1.5.5, version 1.11.0 → maintenant ; sous 1, heifer est plus rapide. Moyennes géométriques.
+
+**x86-64** : AMD EPYC 7B12 (4 cœurs, 8 threads, machine Google Colab), compilation par défaut, donc SSE2 seul, face au code AVX2 de dav1d. 14 photos et 4 vidéos (`decode_ahead`).
+
+| x86-64 | 1T | 4T | 8T |
+|---|---:|---:|---:|
+| Photos | 2,22 → 1,54 | 1,27 → 1,01 | 1,35 → 1,07 |
+| Vidéos | 2,46 → 1,85 | 0,93 → 0,80 | 1,06 → 0,94 |
+
+**Apple M5** : 87 images fixes et 14 vidéos.
+
+| M5 | 1T | 4T | 10T |
+|---|---:|---:|---:|
+| Images fixes | 0,88 → 0,86 | 0,82 → 0,80 | 0,81 → 0,79 |
+| Vidéos | 1,10 → 1,09 | 0,80 → 0,79 | 0,85 → 0,85 |
+
+Sur 1 thread, sur M5, aucune image fixe n'est plus lente que dav1d ; avant, neuf l'étaient, de 3 % au plus.
+
+### Ce qui a compté sur x86-64
+
+SSE2 n'a qu'un produit rapide de deux nombres de 16 bits vers 32 bits, `pmaddwd`, qui en fait deux et les additionne. LLVM le trouve quand le code écrit ces sommes par paires de voisins, déjà entrelacés, et ne les défait pas (`black_box` entre les produits et les additions) :
+
+1. **Transformées** : DCT de 16 et 32 points sur toutes les voies ensemble, rotations en `i16`, transposition par entrelacements.
+2. **Prédiction entre images** : filtres horizontaux et verticaux, en 8 et 10 bits, déformations, moyennes pondérées.
+3. **Filtres d'image** : restauration en produits de 16 bits, transposition par paires d'octets avant le déblocage.
+4. **Prédiction intra** : couleurs prédites depuis la luminance, filtre récursif ; grain des couleurs par 16.
+
+L'assembleur obtenu avec `--emit asm` n'est pas celui d'une compilation normale : désassembler le programme lui-même.
+
+### Où dav1d reste devant
+
+- **x86-64, 1 thread** : heifer exécute 2 à 2,6 fois plus d'instructions sur les vidéos, faute d'AVX2. L'écart est réparti entre toutes les étapes.
+- **M5, vidéos sur 1 thread** : 9 % de plus en moyenne, de 0,97 à 1,23.
