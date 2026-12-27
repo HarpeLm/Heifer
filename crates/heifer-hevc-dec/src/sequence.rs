@@ -909,7 +909,10 @@ impl SequenceDecoder {
                 .sets
                 .get(usize::from(header.slice_pic_parameter_set_id))?;
             let (pic, recon) = state.get_or_insert_with(|| {
-                let mut state = (Picture::new(sps, pps), Reconstructor::new(sps, pps));
+                let mut state = (
+                    Picture::from_unset(sps, pps, Default::default()),
+                    Reconstructor::from_unset(sps, pps, Default::default()),
+                );
                 state.0.cancel = self.cancel.clone();
                 state.1.cancel = self.cancel.clone();
                 state
@@ -1007,13 +1010,14 @@ impl SequenceDecoder {
             let rows = (recon.threads > 1)
                 .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
                 .flatten();
-            let deblock = !self.options.skip_loop_filters;
+            let filter = !self.options.skip_loop_filters;
             if rows.is_some_and(|rows| {
-                wavefront::decode(recon, &header, qp, &rows, refs, deblock).is_ok()
+                wavefront::decode(recon, &header, qp, &rows, refs, filter).is_ok()
             }) {
                 pic.decoded_ctbs = pic.layout.width * pic.layout.height;
             } else {
                 let data = &nal.rbsp[header.header_size..];
+                recon.set_grids();
                 decode_slice_segment(pic, &header, qp, data, refs, recon)?;
                 if let Some(e) = recon.error.take() {
                     return Err(e);
