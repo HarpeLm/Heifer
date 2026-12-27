@@ -5,7 +5,7 @@
 - **Chercher d'abord ici** l'étape visée. Un essai déjà fait ne se refait que si la condition de la dernière colonne est remplie, ou avec une raison nouvelle, écrite dans la ligne.
 - **Une ligne par essai**, ajoutée le jour même : ce qui a été changé, l'effet mesuré, la cause si elle est connue (« non cherchée » sinon), et ce qui changerait la réponse.
 - **Effet** : temps ou cycles, sur 1 thread sauf mention contraire. `1,003` veut dire 0,3 % plus lent. Mesuré sur Apple M5 sauf mention contraire : sur x86-64, la réponse peut être différente.
-- **Sous 1 %, se méfier** : le même code, avec ses fonctions rangées autrement, varie de ± 1 % et parfois bien plus. Pour trancher, relier chaque version plusieurs fois avec un ordre de fonctions au hasard (`-order_file` sur macOS) et comparer les moyennes. Les lignes marquées « dans le bruit » n'ont pas de réponse sûre.
+- **Sous 1 %, se méfier** : le même code, avec ses fonctions rangées autrement, varie de ± 1 % et parfois bien plus. Pour trancher, relier chaque version plusieurs fois avec un ordre de fonctions au hasard (`-order_file` sur macOS) et comparer les moyennes. Les lignes marquées « dans le bruit » n'ont pas de réponse sûre. Sous Linux, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"` pour toutes les versions comparées suffit presque : un essai à +1,2 % y donne -0,2 %. Le chiffre final se mesure sans cette option.
 
 Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECODE_PERF_EXPERIMENTS.md) pour l'AV1, et dans [`CHANGELOG.md`](../CHANGELOG.md).
 
@@ -18,6 +18,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 5. **Quand les threads sont occupés à 97 % ou plus**, l'ordre des tâches ne peut plus rien donner : seul compte le travail total.
 6. **`std::arch` ne sert à rien sans `unsafe`** : une fonction ordinaire n'a pas le droit d'appeler une fonction `#[target_feature]`, même pour NEON ou SSE2, toujours présents (rustc 1.100.1).
 7. **L'assembleur de `cargo rustc -- --emit asm` n'est pas celui d'une compilation normale** : des boucles y sont vectorisées et ne le sont plus dans le vrai programme. Désassembler la bibliothèque construite par `cargo build --release`.
+8. **Compter sur la quatrième image, pas sur la première** : `vec![0; n]` est gratuit la première fois, puis glibc efface la mémoire rendue par l'image d'avant. 4,6 Mo par image de 2 Mpx sont restés cachés ainsi dans les profils de callgrind.
 
 ## AV1, décodeur
 
@@ -245,13 +246,21 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | CABAC : décalage du symbole probable tiré du bit de poids fort | M5 +0,2 %, x86-64 0 à +1 % | | |
 | Drapeaux des coefficients lus par une fonction hors ligne | -17 % de défauts du cache d'instructions, mais M5 +0,2 % et x86-64 -0,3 % | ce cache n'est pas ce qui freine | |
 | Blocs lus par lots de 2048 coefficients, puis décodés ensemble | deux fois moins de défauts du cache d'instructions ; x86-64 q50 -2,3 %, q20 +1,4 %, M5 +1,6 % | les coefficients passent par la mémoire | |
-| Blocs 4×4 prédits dans des entiers de 64 bits, sans passer par la mémoire | 0 sur M5 et x86-64 | les lectures en attente évitées ne sont pas sur le chemin le plus long | |
+| Blocs 4×4 prédits dans des entiers de 64 bits, sans passer par la mémoire | 0 sur M5 et x86-64 | les lectures en attente évitées ne sont pas sur le chemin le plus long | fait le 27 décembre 2026 : q50 -3 % une fois le bloc décodé entier à part, résidu et marques compris |
 | Planar par taille, sommes par colonne | -4 millions d'instructions, mais M5 +0,6 %, x86-64 +1,3 % | | |
 | Voisins du dessus écrits 8 à la fois | 0 | | |
 | Marques de tranche posées par bloc de 64 au lieu de chaque unité de codage, dans les images intra | M5 -0,3 %, x86-64 +0,7 % (q20 +1,5 %) | | |
 | `TransformBlock` passé par valeur à une fonction hors ligne | 0 | | fait le 27 décembre 2026 : la fonction est en ligne |
 | Options de LLVM (x86-64) : `-inline-threshold` à 50 ou 120, `unroll-threshold`, `opt-level=2` | +0,9 à +2,7 %, +2,2 %, +52 % | | |
 | Tout le code compilé pour AVX2 (x86-64) | -1 % seulement | | |
+| SAO ligne par ligne, avec deux lignes de copie au lieu de la rangée de blocs | M5 0, x86-64 +0,2 % | la copie de la rangée reste dans le cache de niveau 2 | |
+| Prédiction intra aiguillée une seule fois par taille (une fonction par taille, étapes intégrées) | M5 +1,3 % (q20 +2,6 %), x86-64 +1,8 % (q20 +4 %) | le processeur prévoit déjà ces choix ; le code est quatre fois plus gros | |
+| Blocs 4×4 aiguillés avant `transform_block_impl` | M5 -0,2 %, x86-64 +0,4 % | | |
+| Blocs 4×4 angulaires sans branches (direction, signe, voisins) | M5 0, x86-64 q50 +0,7 % | | |
+| `near_sides` en indices d'unités au lieu de positions | M5 +0,4 %, x86-64 +0,7 % | même nombre d'instructions | |
+| DCT de 8 et plus : sommes de 4 coefficients au lieu de 8 quand les autres sont nuls (x86-64) | +5,6 % | LLVM n'écrit plus `pmaddwd` ; en l'y forçant, 106 instructions au lieu de 126 seulement | |
+| DST 4×4 en vecteurs (x86-64) | 630 instructions au lieu de 322 | LLVM ne retrouve pas `pmaddwd` ni `packssdw` | |
+| Plans agrandis rangée par rangée sur macOS aussi | M5 +0,4 % (q20 +0,6 %) | macOS donne de la mémoire déjà effacée | |
 
 ## HEIC, encodeur
 
