@@ -227,6 +227,30 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Voisins de la prédiction intra lus avec `step_by` et `skip` | M5 +2,4 % | des boucles par indice donnent -1 % | |
 | Prédictions horizontales transposées par carrés de 8×8, sur M5 | +1,4 %, dont +3,3 % sur q20 | la boucle simple y est déjà rapide ; gardé sur x86-64 : -3 % sur q20 | |
 | Remise à l'échelle des coefficients par produits de 16 bits | -0,4 % d'instructions sur x86-64, dans le bruit partout | les bornes coûtent plus que le produit | |
+| Filtres de luminance appliqués à un emplacement à la fois, en noyaux à part (x86-64) | -13 % de l'étape sur x86-64, +3 % sur M5 | | fait le 27 décembre 2026 : par paquets de 32 emplacements |
+| Filtres de contours : marques lues 8 par 8, chemin simple à part, bandes de 16 ou 32 lignes, couleurs par 2 échantillons | 0 à -1 % | | |
+| Rangées qui attendent 4 ou 8 blocs d'avance au lieu d'un, à 4 threads | +4 % et +31 % | les threads s'attendent | |
+| Bords entre rangées filtrés après toutes les rangées, ou attente avant de filtrer | jusqu'à +19 % | les échantillons sont sortis du cache | |
+| Une seule image à 1 thread par le chemin des rangées parallèles | +2,7 % | rangées décodées à part puis recopiées | fait autrement le 27 décembre 2026 : les filtres suivent les rangées (`FilteredRows`) |
+| Filtres rangée par rangée, mais après le décodage de toute l'image | +4 % sur M5, +8 % sur x86-64 ; en partie dû à une mémoire non réutilisée | seul le décodage garde les échantillons dans le cache | |
+| Couleurs filtrées par bandes de 32 lignes, au lieu de 64, derrière le décodage | 0 ; +0,5 à +1 % sur 8 Mpx (x86-64) | | |
+| Grilles des blocs mises à zéro rangée par rangée | +0,4 % ; 0 à +1,4 % sur 8 Mpx (x86-64) | | |
+| Espace de travail réutilisé, donc sans rien remettre à zéro (borne haute) | -0,8 % sur x86-64 | | |
+| SAO : copie des seuls blocs à filtrer, 8 à 90 % de la rangée | M5 0, x86-64 +1,6 % | la copie d'un bloc suit l'image en colonne, celle d'une rangée la suit dans l'ordre de la mémoire | |
+| SAO par lignes, avec deux lignes gardées | M5 0, x86-64 +1 % | | |
+| Coefficients et résidu en 16 bits jusqu'à l'image | M5 +0,5 à +0,8 %, x86-64 -0,4 % | | |
+| Coefficients d'un sous-bloc écrits par groupes de 4, zéros compris | +0,8 % | | |
+| Remise à zéro des coefficients par longueurs connues | 0 | | |
+| CABAC avec un bit marqueur au lieu d'un compteur, tables et états regroupés (x86-64) | -20 millions d'instructions sur 233, mais -0,4 % ; M5 +0,5 % | le temps est dans les attentes, pas dans les instructions | |
+| CABAC : décalage du symbole probable tiré du bit de poids fort | M5 +0,2 %, x86-64 0 à +1 % | | |
+| Drapeaux des coefficients lus par une fonction hors ligne | -17 % de défauts du cache d'instructions, mais M5 +0,2 % et x86-64 -0,3 % | ce cache n'est pas ce qui freine | |
+| Blocs lus par lots de 2048 coefficients, puis décodés ensemble | deux fois moins de défauts du cache d'instructions ; x86-64 q50 -2,3 %, q20 +1,4 %, M5 +1,6 % | les coefficients passent par la mémoire | |
+| Blocs 4×4 prédits dans des entiers de 64 bits, sans passer par la mémoire | 0 sur M5 et x86-64 | les lectures en attente évitées ne sont pas sur le chemin le plus long | |
+| Planar par taille, sommes par colonne | -4 millions d'instructions, mais M5 +0,6 %, x86-64 +1,3 % | | |
+| Voisins du dessus écrits 8 à la fois | 0 | | |
+| `TransformBlock` passé par valeur à une fonction hors ligne | 0 | | fait le 27 décembre 2026 : la fonction est en ligne |
+| Options de LLVM (x86-64) : `-inline-threshold` à 50 ou 120, `unroll-threshold`, `opt-level=2` | +0,9 à +2,7 %, +2,2 %, +52 % | | |
+| Tout le code compilé pour AVX2 (x86-64) | -1 % seulement | | |
 
 ## HEIC, encodeur
 
