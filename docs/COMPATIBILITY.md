@@ -11,6 +11,38 @@ every codec that `libheif` can load.
 - services that need explicit pixel, memory and thread limits for untrusted input;
 - lossless metadata edits where pixel bitstreams must not be re-encoded.
 
+## What is supported
+
+| | Supported |
+|---|---|
+| Container | `meta` and `mini` boxes, grids, overlays, alpha, auxiliary images, `unci`, `clap` `irot` `imir`, thumbnails, sequence tracks |
+| HEVC | Main, Main 10, Main Still Picture, P and B frames, Range Extensions to 16 bits with extended precision, 4:0:0 to 4:4:4, every view of MV-HEVC streams (`heifer-hevc-dec`) |
+| AV1 | intra and inter frames, layered images, 8 to 12 bits, 4:0:0 to 4:4:4, every loop filter, film grain, quantizer matrices |
+| Colour | BT.601, 709, 2020, full and limited range, matrix and LUT RGB, grey, CMYK and Lab ICC profiles to sRGB |
+| HDR | Apple and ISO 21496-1 gain maps, PQ and HLG to linear light, or tone-mapped to sRGB or to an HDR display's headroom |
+| Metadata | EXIF, XMP, ICC, IPTC, region annotations |
+| Encoding | HEVC in 8 and 10 bits, AV1 in 8, 10 and 12 bits; 4:2:0 to lossless, sequences, alpha, gain maps, metadata |
+
+**AVIF encoding** is not in the default features: enable `avif-encoder` (`heifer-av1-enc` crate).
+dav1d decodes its files exactly as heifer does.
+
+**WebP** is not in the default features either: enable `webp` to decode (`heifer-webp-dec` crate) and
+`webp-encoder` to encode too (`heifer-webp-enc` crate). `heifer::decode` and the other functions that
+take a whole file then read it, and `EncodeCodec::WebP` writes it. `EncodeOptions::with_sharp_yuv` keeps
+sharper edges between vivid colours in lossy files, and `with_near_lossless` makes lossless ones smaller
+with pixels that differ a little. The EXIF orientation is left to the caller, as libwebp does. heifer-js does not read WebP.
+
+**TIFF** works the same way: `tiff` decodes (`heifer-tiff` crate), and `tiff-encoder` adds
+`EncodeCodec::Tiff`, which is lossless on 8 or 16 bits. `heifer::decode_all` gives every page. For
+regions, files larger than the memory, floating-point samples and other compressions, use
+`heifer-tiff` itself. heifer-js does not read TIFF.
+
+**PNG** too: `png` decodes (`heifer-png` crate), animations included, and `png-encoder` adds
+`EncodeCodec::Png`, which is lossless on 8 or 16 bits. heifer-js does not read PNG.
+
+`avci` (H.264 in HEIF) and `vvc1` (VVC) items are out of scope, and so is live video streaming: heifer
+targets still images and image sequences.
+
 ## Important differences from `libheif`
 
 | Area | Heifer | Migration consequence |
