@@ -125,6 +125,8 @@ pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
     fn mid(bit_depth: u8) -> Self;
     fn from_u16_sample(v: u16) -> Self;
     fn sao_eo_row(dst: &mut [Self], src: &[Self], a: &[Self], b: &[Self], eo: [i16; 4], max: i32);
+    /// Adds the offsets of four bands of samples from `band` on (§8.7.3.2).
+    fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], bit_depth: u8);
 }
 
 #[inline]
@@ -215,6 +217,17 @@ impl PlaneSample for u8 {
         }
         sao_eo_row_scalar(dst, src, a, b, eo, max);
     }
+
+    fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], _bit_depth: u8) {
+        // Of 8 values each. Offsets are at most 7.
+        let bands = [0, 1, 2, 3].map(|k| (band.wrapping_add(k) & 31) << 3);
+        let offsets = offsets.map(|offset| offset as i8);
+        for d in samples {
+            let if_band = |k: usize| -i8::from(*d & !7 == bands[k]) & offsets[k];
+            let offset = if_band(0) | if_band(1) | if_band(2) | if_band(3);
+            *d = ((*d ^ 128) as i8).saturating_add(offset) as u8 ^ 128;
+        }
+    }
 }
 
 impl PlaneSample for u16 {
@@ -265,6 +278,21 @@ impl PlaneSample for u16 {
             let if_class = |class: i16, offset: i16| -i16::from(c == class) & offset;
             let off = if_class(-2, e0) | if_class(-1, e1) | if_class(1, e2) | if_class(2, e3);
             *d = (v + off).clamp(0, max) as u16;
+        }
+    }
+
+    fn sao_bands(samples: &mut [Self], band: u8, offsets: [i16; 4], bit_depth: u8) {
+        let shift = bit_depth - 5;
+        let bands = [0, 1, 2, 3].map(|k| u16::from(band.wrapping_add(k) & 31) << shift);
+        let (mask, max) = (31 << shift, (1u32 << bit_depth) - 1);
+        for d in samples {
+            let if_band = |k: usize| -i16::from(*d & mask == bands[k]) & offsets[k];
+            let offset = if_band(0) | if_band(1) | if_band(2) | if_band(3);
+            *d = if max < 1 << 14 {
+                (*d as i16 + offset).clamp(0, max as i16) as Self
+            } else {
+                (i32::from(*d) + i32::from(offset)).clamp(0, max as i32) as Self
+            };
         }
     }
 }
