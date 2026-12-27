@@ -28,6 +28,67 @@ pub(crate) trait Lane:
 impl Lane for i16 {}
 impl Lane for i32 {}
 
+/// A number for intra prediction: `u16` holds every sum up to 10 bits per sample, twice as many
+/// in a vector, `i32` those of any picture.
+trait Sum: Copy + Default {
+    fn new(v: i32) -> Self;
+    fn int(self) -> i32;
+    fn plus(self, v: Self) -> Self;
+    fn minus(self, v: Self) -> Self;
+    fn times(self, v: Self) -> Self;
+    fn shift(self, n: u32) -> Self;
+    /// The sample of this prediction and of a residual, of at most `max`.
+    fn add_residual<T: PlaneSample>(self, residual: i32, max: i32) -> T;
+}
+
+macro_rules! sum {
+    ($t:ty, |$v:ident, $residual:ident, $max:ident| $sample:expr) => {
+        impl Sum for $t {
+            #[inline(always)]
+            fn new(v: i32) -> Self {
+                v as Self
+            }
+            #[inline(always)]
+            fn int(self) -> i32 {
+                self.into()
+            }
+            #[inline(always)]
+            fn plus(self, v: Self) -> Self {
+                self.wrapping_add(v)
+            }
+            #[inline(always)]
+            fn minus(self, v: Self) -> Self {
+                self.wrapping_sub(v)
+            }
+            #[inline(always)]
+            fn times(self, v: Self) -> Self {
+                self.wrapping_mul(v)
+            }
+            #[inline(always)]
+            fn shift(self, n: u32) -> Self {
+                self >> n
+            }
+            #[inline(always)]
+            fn add_residual<T: PlaneSample>(self, $residual: i32, $max: i32) -> T {
+                let $v = self;
+                $sample
+            }
+        }
+    };
+}
+sum!(u16, |v, residual, max| T::from_sum(v, residual, max));
+sum!(i32, |v, residual, max| T::from_clamped(v + residual, max));
+
+/// Values of a block of [`Reconstructor::predict_samples`]: the prediction, then its neighbours.
+const PREDICTED: usize = 32 * 32 + 2 * (4 * 32 + 1);
+
+/// The prediction of a block, made by an encoder or by the decoder.
+#[derive(Clone, Copy)]
+enum Prediction<'a> {
+    Wide(&'a [i32]),
+    Narrow(&'a [u16]),
+}
+
 /// Sample storage abstraction shared between 8-bit (`u8`) and wide (`u16`) decoded pictures.
 pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
     /// The narrowest type in which the filters of deblocking do not overflow.
@@ -36,6 +97,8 @@ pub(crate) trait PlaneSample: Copy + Default + Send + Sync + 'static {
     fn from_lane(v: Self::Lane) -> Self;
     fn to_i32(self) -> i32;
     fn from_clamped(v: i32, max: i32) -> Self;
+    /// The sample of a prediction and of a residual, of at most `max`, less than 2^15.
+    fn from_sum(prediction: u16, residual: i32, max: i32) -> Self;
     fn from_in_range(v: i32) -> Self;
     fn mid(bit_depth: u8) -> Self;
     fn from_u16_sample(v: u16) -> Self;
@@ -96,6 +159,11 @@ impl PlaneSample for u8 {
     #[inline(always)]
     fn from_clamped(v: i32, _max: i32) -> Self {
         v.clamp(0, 255) as u8
+    }
+
+    #[inline(always)]
+    fn from_sum(prediction: u16, residual: i32, _max: i32) -> Self {
+        (i32::from(prediction) + residual).clamp(0, 255) as u8
     }
 
     #[inline(always)]
@@ -168,6 +236,15 @@ impl PlaneSample for u16 {
     #[inline(always)]
     fn from_clamped(v: i32, max: i32) -> Self {
         v.clamp(0, max) as u16
+    }
+
+    #[inline(always)]
+    fn from_sum(prediction: u16, residual: i32, max: i32) -> Self {
+        // In 16 bits, the only size for which SSE2 has a minimum.
+        let residual = residual.clamp(-32768, 32767) as i16;
+        (prediction as i16)
+            .saturating_add(residual)
+            .clamp(0, max as i16) as u16
     }
 
     #[inline(always)]
@@ -1329,29 +1406,29 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
 
 /// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
 /// `transposed`, from the samples along them: `refs[base]` is the one before the first.
-fn predict_lines(
+fn predict_lines<V: Sum>(
     n: usize,
-    refs: &[i32],
+    refs: &[V],
     base: usize,
     angle: i32,
     transposed: bool,
-    pred: &mut [i32],
+    pred: &mut [V],
 ) {
     match n {
-        4 => predict_lines_of::<4>(refs, base, angle, transposed, pred),
-        8 => predict_lines_of::<8>(refs, base, angle, transposed, pred),
-        16 => predict_lines_of::<16>(refs, base, angle, transposed, pred),
-        _ => predict_lines_of::<32>(refs, base, angle, transposed, pred),
+        4 => predict_lines_of::<4, V>(refs, base, angle, transposed, pred),
+        8 => predict_lines_of::<8, V>(refs, base, angle, transposed, pred),
+        16 => predict_lines_of::<16, V>(refs, base, angle, transposed, pred),
+        _ => predict_lines_of::<32, V>(refs, base, angle, transposed, pred),
     }
 }
 
 /// [`predict_lines`] for one size, which the compiler vectorizes.
-fn predict_lines_of<const N: usize>(
-    refs: &[i32],
+fn predict_lines_of<const N: usize, V: Sum>(
+    refs: &[V],
     base: usize,
     angle: i32,
     transposed: bool,
-    pred: &mut [i32],
+    pred: &mut [V],
 ) {
     let pred = &mut pred.as_chunks_mut::<N>().0[..N];
     for (step, line) in (1..).zip(pred.iter_mut()) {
@@ -1362,8 +1439,10 @@ fn predict_lines_of<const N: usize>(
             line.copy_from_slice(&refs[start..start + N]);
         } else {
             let near = &refs[start..start + N + 1];
+            let (first, second, round) = (V::new(32 - fact), V::new(fact), V::new(16));
             for (x, o) in line.iter_mut().enumerate() {
-                *o = ((32 - fact) * near[x] + fact * near[x + 1] + 16) >> 5;
+                let sum = first.times(near[x]).plus(second.times(near[x + 1]));
+                *o = sum.plus(round).shift(5);
             }
         }
     }
@@ -1378,43 +1457,44 @@ fn predict_lines_of<const N: usize>(
 
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
-fn store_block<T: PlaneSample>(
+fn store_block<T: PlaneSample, V: Sum>(
     n: usize,
     block: &mut [T],
     stride: usize,
-    pred: &[i32],
+    pred: &[V],
     residual: Option<&[i32]>,
     max: i32,
 ) {
     match n {
-        4 => store_block_of::<4, T>(block, stride, pred, residual, max),
-        8 => store_block_of::<8, T>(block, stride, pred, residual, max),
-        16 => store_block_of::<16, T>(block, stride, pred, residual, max),
-        _ => store_block_of::<32, T>(block, stride, pred, residual, max),
+        4 => store_block_of::<4, T, V>(block, stride, pred, residual, max),
+        8 => store_block_of::<8, T, V>(block, stride, pred, residual, max),
+        16 => store_block_of::<16, T, V>(block, stride, pred, residual, max),
+        _ => store_block_of::<32, T, V>(block, stride, pred, residual, max),
     }
 }
 
 /// [`store_block`] for one size, which the compiler vectorizes.
-fn store_block_of<const N: usize, T: PlaneSample>(
+fn store_block_of<const N: usize, T: PlaneSample, V: Sum>(
     block: &mut [T],
     stride: usize,
-    pred: &[i32],
+    pred: &[V],
     residual: Option<&[i32]>,
     max: i32,
 ) {
-    let rows = block.chunks_mut(stride).zip(pred.as_chunks::<N>().0);
+    // `pred` may be a longer buffer.
+    let rows = block.chunks_mut(stride).zip(&pred.as_chunks::<N>().0[..N]);
     if let Some(residual) = residual {
         for ((row, p), r) in rows.zip(residual.as_chunks::<N>().0) {
             let row: &mut [T] = &mut row[..N];
             for x in 0..N {
-                row[x] = T::from_clamped(p[x] + r[x], max);
+                row[x] = p[x].add_residual(r[x], max);
             }
         }
     } else {
         for (row, p) in rows {
             let row: &mut [T] = &mut row[..N];
             for x in 0..N {
-                row[x] = T::from_clamped(p[x], max);
+                row[x] = T::from_in_range(p[x].int());
             }
         }
     }
@@ -1460,6 +1540,7 @@ pub struct Reconstructor<'a, F = Frame> {
     /// Scratch buffers reused across transform blocks (prediction, residual, dequantized
     /// coefficients, and 2-D inverse transform intermediate column pass), 32×32 each.
     scratch: Vec<i32>,
+    predicted: Vec<u16>,
     /// [`scaling_factors`] of the active scaling list; empty without one.
     factors: Vec<u8>,
     /// Information for the in-loop filters.
@@ -1498,6 +1579,7 @@ pub struct ReconstructorBuffers {
     decoded: Vec<u8>,
     luma_residual: Vec<i32>,
     scratch: Vec<i32>,
+    predicted: Vec<u16>,
     factors: Vec<u8>,
     filter_info: FilterInfo,
     inter_scratch: Vec<i32>,
@@ -1531,7 +1613,9 @@ fn init_reconstructor<'a, F: ReconFrame>(
     buf.luma_residual.clear();
     buf.luma_residual.resize(32 * 32, 0);
     buf.scratch.clear();
-    buf.scratch.resize(4 * 32 * 32 + 2 * (4 * 32 + 1), 0);
+    buf.scratch.resize(3 * 32 * 32 + PREDICTED, 0);
+    buf.predicted.clear();
+    buf.predicted.resize(PREDICTED, 0);
     buf.inter_scratch.clear();
     // The lists of the PPS only replace those of an SPS that turns scaling on.
     match (sps.scaling_list.as_ref()).map(|list| pps.scaling_list.as_ref().unwrap_or(list)) {
@@ -1555,6 +1639,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         slice_cr_qp_offset: 0,
         luma_residual: buf.luma_residual,
         scratch: buf.scratch,
+        predicted: buf.predicted,
         factors: buf.factors,
         refs: [Vec::new(), Vec::new()],
         weights: [None, None],
@@ -1626,6 +1711,7 @@ impl<'a> Reconstructor<'a, Frame> {
             decoded: self.decoded,
             luma_residual: self.luma_residual,
             scratch: self.scratch,
+            predicted: self.predicted,
             factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
@@ -1746,6 +1832,7 @@ impl<'a> Reconstructor<'a, Frame8> {
             decoded: self.decoded,
             luma_residual: self.luma_residual,
             scratch: self.scratch,
+            predicted: self.predicted,
             factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
@@ -1794,6 +1881,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             decoded: self.decoded,
             luma_residual: self.luma_residual,
             scratch: self.scratch,
+            predicted: self.predicted,
             factors: self.factors,
             filter_info: self.filter_info,
             inter_scratch: self.inter_scratch,
@@ -2052,13 +2140,13 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     /// Reference samples of a block, substituted where unavailable (§8.4.4.2.2): index 0 =
     /// p[-1][2n-1] (bottom of the left column) ... index 2n = p[-1][-1] ... index 4n =
     /// p[2n-1][-1] (right end of the top row). Writes `out[..4 * n + 1]`.
-    fn reference_samples_into(
+    fn reference_samples_into<V: Sum>(
         &self,
         c: usize,
         x0: u32,
         y0: u32,
         n: usize,
-        out: &mut [i32; 4 * 32 + 1],
+        out: &mut [V; 4 * 32 + 1],
     ) {
         let (sw, sh) = if c == 0 {
             (1, 1)
@@ -2087,7 +2175,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let x4_left = ((x0u - 1) * swu) >> 2;
             let y4_above = ((y0u - 1) * shu) >> 2;
             let addr = self.slice_mark;
-            let try_fast = |refs: &mut [i32]| -> bool {
+            let try_fast = |refs: &mut [V]| -> bool {
                 if self.decoded[y4_above * self.w4 + x4_left] != addr {
                     return false;
                 }
@@ -2131,26 +2219,26 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let first = if bl_all { 0 } else { n };
                 let column = plane[y0u * stride + x0u - 1..].chunks(stride);
                 for (r, row) in refs[first..2 * n].iter_mut().rev().zip(column) {
-                    *r = row[0].to_i32();
+                    *r = V::new(row[0].to_i32());
                 }
                 if !bl_all {
                     let fill_bl = refs[n];
                     refs[..n].fill(fill_bl);
                 }
-                refs[2 * n] = plane[(y0u - 1) * stride + x0u - 1].to_i32();
+                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
                 let row_above = (y0u - 1) * stride + x0u;
                 for (dst, &v) in refs[2 * n + 1..3 * n + 1]
                     .iter_mut()
                     .zip(&plane[row_above..row_above + n])
                 {
-                    *dst = v.to_i32();
+                    *dst = V::new(v.to_i32());
                 }
                 if tr_all {
                     for (dst, &v) in refs[3 * n + 1..4 * n + 1]
                         .iter_mut()
                         .zip(&plane[row_above + n..row_above + 2 * n])
                     {
-                        *dst = v.to_i32();
+                        *dst = V::new(v.to_i32());
                     }
                 } else {
                     let fill_tr = refs[3 * n];
@@ -2168,7 +2256,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let len = (unit_y - y % unit_y).min(2 * n - k);
                 if self.decoded[((y * sh as usize) >> 2) * self.w4 + x4_left] == self.slice_mark {
                     for j in 0..len {
-                        refs[2 * n - 1 - k - j] = plane[(y + j) * stride + x0u - 1].to_i32();
+                        refs[2 * n - 1 - k - j] =
+                            V::new(plane[(y + j) * stride + x0u - 1].to_i32());
                     }
                     avail_lo |= ((1u128 << len) - 1) << (2 * n - k - len);
                 } else {
@@ -2177,7 +2266,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 k += len;
             }
             if self.decoded[y4_above * self.w4 + x4_left] == self.slice_mark {
-                refs[2 * n] = plane[(y0u - 1) * stride + x0u - 1].to_i32();
+                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
                 avail_lo |= 1u128 << (2 * n);
             } else {
                 all_avail = false;
@@ -2193,7 +2282,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                         .iter_mut()
                         .zip(&plane[row..row + len])
                     {
-                        *r = v.to_i32();
+                        *r = V::new(v.to_i32());
                     }
                     let end = start + len;
                     if end == 129 {
@@ -2222,7 +2311,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let len = (unit_y - y % unit_y).min(2 * n - k);
                 if available(i64::from(x0) - 1, y as i64) {
                     for j in 0..len {
-                        refs[2 * n - 1 - k - j] = plane[(y + j) * stride + x0u - 1].to_i32();
+                        refs[2 * n - 1 - k - j] =
+                            V::new(plane[(y + j) * stride + x0u - 1].to_i32());
                     }
                     avail_lo |= ((1u128 << len) - 1) << (2 * n - k - len);
                 }
@@ -2230,7 +2320,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
             // Corner.
             if available(i64::from(x0) - 1, i64::from(y0) - 1) {
-                refs[2 * n] = plane[(y0u - 1) * stride + x0u - 1].to_i32();
+                refs[2 * n] = V::new(plane[(y0u - 1) * stride + x0u - 1].to_i32());
                 avail_lo |= 1u128 << (2 * n);
             }
             // Top row, columns x0..x0+2n, contiguous in the plane.
@@ -2245,7 +2335,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                         .iter_mut()
                         .zip(&plane[row..row + len])
                     {
-                        *r = v.to_i32();
+                        *r = V::new(v.to_i32());
                     }
                     let end = start + len;
                     if end == 129 {
@@ -2260,7 +2350,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
         }
         if avail_lo == 0 && !avail_hi {
-            refs.fill(1 << (bit_depth - 1));
+            refs.fill(V::new(1 << (bit_depth - 1)));
         } else {
             if (avail_lo & 1) == 0 {
                 let first = if avail_lo != 0 {
@@ -2285,15 +2375,15 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     /// Intra prediction from reference samples (§8.4.4.2.3 to §8.4.4.2.6).
     #[allow(clippy::too_many_arguments)]
-    fn predict_with(
+    fn predict_with<V: Sum>(
         &self,
         c: usize,
         n: usize,
         mode: u8,
         transquant_bypass: bool,
-        all_refs: &[i32; 4 * 32 + 1],
-        smoothed: &mut [i32; 4 * 32 + 1],
-        pred: &mut [i32],
+        all_refs: &[V; 4 * 32 + 1],
+        smoothed: &mut [V; 4 * 32 + 1],
+        pred: &mut [V],
     ) {
         let mut refs = all_refs;
         if self.takes_smoothed(c, n, mode) {
@@ -2322,19 +2412,19 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     }
 
     /// Filters the reference samples (§8.4.4.2.3).
-    fn smooth_references(
+    fn smooth_references<V: Sum>(
         &self,
         c: usize,
         n: usize,
-        refs: &[i32; 4 * 32 + 1],
-        smoothed: &mut [i32; 4 * 32 + 1],
+        refs: &[V; 4 * 32 + 1],
+        smoothed: &mut [V; 4 * 32 + 1],
     ) {
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let total = 4 * n + 1;
         let refs = &refs[..total];
-        let left = |r: &[i32], y: i32| r[(2 * n as i32 - 1 - y) as usize];
-        let top = |r: &[i32], x: i32| r[(2 * n as i32 + 1 + x) as usize];
-        let corner = refs[2 * n];
+        let left = |r: &[V], y: i32| r[(2 * n as i32 - 1 - y) as usize].int();
+        let top = |r: &[V], x: i32| r[(2 * n as i32 + 1 + x) as usize].int();
+        let corner = refs[2 * n].int();
         let n2 = 2 * n as i32;
         let bi_int = self.sps.strong_intra_smoothing_enabled_flag
             && c == 0
@@ -2347,30 +2437,31 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         f[0] = refs[0];
         f[total - 1] = refs[total - 1];
         if bi_int {
-            f[2 * n] = corner;
+            f[2 * n] = refs[2 * n];
             let (l63, t63) = (left(refs, 63), top(refs, 63));
             for y in 0..63 {
-                f[(63 - y) as usize] = ((63 - y) * corner + (y + 1) * l63 + 32) >> 6;
+                f[(63 - y) as usize] = V::new(((63 - y) * corner + (y + 1) * l63 + 32) >> 6);
             }
             for x in 0..63 {
-                f[(65 + x) as usize] = ((63 - x) * corner + (x + 1) * t63 + 32) >> 6;
+                f[(65 + x) as usize] = V::new(((63 - x) * corner + (x + 1) * t63 + 32) >> 6);
             }
         } else {
             for (dst, w) in f[1..total - 1].iter_mut().zip(refs.windows(3)) {
-                *dst = (w[0] + 2 * w[1] + w[2] + 2) >> 2;
+                let sum = w[0].plus(w[1]).plus(w[1]).plus(w[2]);
+                *dst = sum.plus(V::new(2)).shift(2);
             }
         }
     }
 
     /// Intra prediction from the reference samples of the mode, filtered or not.
-    fn predict_mode(
+    fn predict_mode<V: Sum>(
         &self,
         c: usize,
         n: usize,
         mode: u8,
         transquant_bypass: bool,
-        refs: &[i32; 4 * 32 + 1],
-        pred: &mut [i32],
+        refs: &[V; 4 * 32 + 1],
+        pred: &mut [V],
     ) {
         // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
         // the DC mode (§8.4.4.2.5) keeps its filter.
@@ -2381,8 +2472,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let total = 4 * n + 1;
         let refs = &refs[..total];
         // p[-1][y] = left(y), p[x][-1] = top(x), with -1 meaning the corner.
-        let left = |r: &[i32], y: i32| r[(2 * n as i32 - 1 - y) as usize];
-        let top = |r: &[i32], x: i32| r[(2 * n as i32 + 1 + x) as usize];
+        let left = |r: &[V], y: i32| r[(2 * n as i32 - 1 - y) as usize];
+        let top = |r: &[V], x: i32| r[(2 * n as i32 + 1 + x) as usize];
 
         let max = (1 << bit_depth) - 1;
         let n_i = n as i32;
@@ -2395,26 +2486,30 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 for (y, row) in pred.chunks_exact_mut(n).enumerate() {
                     let y = y as i32;
                     let l = left(refs, y);
-                    let row_base = (n_i - 1) * l + tr + (y + 1) * bl + n_i;
-                    let dl = tr - l;
-                    let ym = n_i - 1 - y;
+                    let sides = V::new(n_i - 1).times(l).plus(V::new(y + 1).times(bl));
+                    let row_base = sides.plus(tr).plus(V::new(n_i));
+                    let dl = tr.minus(l);
+                    let ym = V::new(n_i - 1 - y);
                     for (x, (o, &t)) in row.iter_mut().zip(tops).enumerate() {
-                        *o = (row_base + (x as i32) * dl + ym * t) >> (log2n + 1);
+                        let sum = row_base.plus(V::new(x as i32).times(dl));
+                        *o = sum.plus(ym.times(t)).shift(log2n + 1);
                     }
                 }
             }
             1 => {
                 // DC.
-                let sum: i32 = (0..n_i).map(|i| top(refs, i) + left(refs, i)).sum();
+                let sum: i32 = (0..n_i)
+                    .map(|i| top(refs, i).int() + left(refs, i).int())
+                    .sum();
                 let dc = (sum + n_i) >> (log2n + 1);
-                pred[..n * n].fill(dc);
+                pred[..n * n].fill(V::new(dc));
                 if dc_filter {
-                    pred[0] = (left(refs, 0) + 2 * dc + top(refs, 0) + 2) >> 2;
+                    pred[0] = V::new((left(refs, 0).int() + 2 * dc + top(refs, 0).int() + 2) >> 2);
                     for x in 1..n_i {
-                        pred[x as usize] = (top(refs, x) + 3 * dc + 2) >> 2;
+                        pred[x as usize] = V::new((top(refs, x).int() + 3 * dc + 2) >> 2);
                     }
                     for y in 1..n_i {
-                        pred[(y * n_i) as usize] = (left(refs, y) + 3 * dc + 2) >> 2;
+                        pred[(y * n_i) as usize] = V::new((left(refs, y).int() + 3 * dc + 2) >> 2);
                     }
                 }
             }
@@ -2424,10 +2519,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     line.copy_from_slice(top_row);
                 }
                 if boundary_filters {
-                    let corner = refs[2 * n];
-                    let top0 = top_row[0];
+                    let corner = refs[2 * n].int();
+                    let top0 = top_row[0].int();
                     for y in 0..n {
-                        pred[y * n] = (top0 + ((refs[2 * n - 1 - y] - corner) >> 1)).clamp(0, max);
+                        let left = refs[2 * n - 1 - y].int();
+                        pred[y * n] = V::new((top0 + ((left - corner) >> 1)).clamp(0, max));
                     }
                 }
             }
@@ -2436,11 +2532,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     line.fill(refs[2 * n - 1 - y]);
                 }
                 if boundary_filters {
-                    let corner = refs[2 * n];
-                    let left0 = refs[2 * n - 1];
+                    let corner = refs[2 * n].int();
+                    let left0 = refs[2 * n - 1].int();
                     let top_row = &refs[2 * n + 1..3 * n + 1];
                     for (o, &t) in pred[..n].iter_mut().zip(top_row) {
-                        *o = (left0 + ((t - corner) >> 1)).clamp(0, max);
+                        *o = V::new((left0 + ((t.int() - corner) >> 1)).clamp(0, max));
                     }
                 }
             }
@@ -2452,7 +2548,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if vertical && angle >= 0 {
                     predict_lines(n, refs, 2 * n, angle, false, pred);
                 } else {
-                    let mut r = [0i32; 3 * 32 + 1];
+                    let mut r = [V::default(); 3 * 32 + 1];
                     let main = |i: i32| {
                         if vertical {
                             top(refs, i - 1)
@@ -2723,6 +2819,20 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
+    /// The intra prediction of a transform block, at the start of `out`, of [`PREDICTED`] values
+    /// at least.
+    fn predict_samples<V: Sum>(&self, tb: &TransformBlock<'_>, out: &mut [V]) {
+        let (n, c) = (1usize << tb.log2_size, usize::from(tb.c_idx));
+        let (pred, neighbours) = out[..PREDICTED].split_at_mut(32 * 32);
+        let [refs, smoothed] = neighbours.as_chunks_mut::<{ 4 * 32 + 1 }>().0 else {
+            unreachable!("a buffer of `PREDICTED` values");
+        };
+        self.reference_samples_into(c, tb.x, tb.y, n, refs);
+        let pred = &mut pred[..n * n];
+        let bypass = tb.transquant_bypass;
+        self.predict_with(c, n, tb.intra_mode, bypass, refs, smoothed, pred);
+    }
+
     fn transform_block_impl(&mut self, tb: &TransformBlock<'_>, prediction: Option<&[i32]>) {
         let n = 1usize << tb.log2_size;
         let c = usize::from(tb.c_idx);
@@ -2737,33 +2847,21 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             if !(tb.inter && prediction.is_none()) {
                 let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
                 let stride = self.frame.widths()[c] as usize;
+                let start = tb.y as usize * stride + tb.x as usize;
                 if let Some(p) = prediction {
-                    let plane = self.frame.plane_mut(c);
-                    let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
+                    let block = &mut self.frame.plane_mut(c)[start..];
                     store_block(n, block, stride, &p[..n * n], None, max);
+                } else if max < 1 << 10 {
+                    let mut pred = std::mem::take(&mut self.predicted);
+                    self.predict_samples(tb, &mut pred);
+                    let block = &mut self.frame.plane_mut(c)[start..];
+                    store_block(n, block, stride, &pred, None, max);
+                    self.predicted = pred;
                 } else {
                     let mut scratch = std::mem::take(&mut self.scratch);
-                    let (pred_buf, rest) = scratch.split_at_mut(32 * 32);
-                    let (_, rest) = rest.split_at_mut(3 * 32 * 32);
-                    let (refs_buf, smooth_buf) = rest.split_at_mut(4 * 32 + 1);
-                    let pred = &mut pred_buf[..n * n];
-                    let refs_arr: &mut [i32; 4 * 32 + 1] =
-                        (&mut refs_buf[..4 * 32 + 1]).try_into().unwrap();
-                    let smooth_arr: &mut [i32; 4 * 32 + 1] =
-                        (&mut smooth_buf[..4 * 32 + 1]).try_into().unwrap();
-                    self.reference_samples_into(c, tb.x, tb.y, n, refs_arr);
-                    self.predict_with(
-                        c,
-                        n,
-                        tb.intra_mode,
-                        tb.transquant_bypass,
-                        refs_arr,
-                        smooth_arr,
-                        pred,
-                    );
-                    let plane = self.frame.plane_mut(c);
-                    let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
-                    store_block(n, block, stride, pred, None, max);
+                    self.predict_samples(tb, &mut scratch);
+                    let block = &mut self.frame.plane_mut(c)[start..];
+                    store_block(n, block, stride, &scratch, None, max);
                     self.scratch = scratch;
                 }
             }
@@ -2776,42 +2874,33 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             return;
         }
         let mut scratch = std::mem::take(&mut self.scratch);
-        let (pred, rest) = scratch.split_at_mut(32 * 32);
+        let mut predicted = std::mem::take(&mut self.predicted);
+        let (pred, rest) = scratch.split_at_mut(PREDICTED);
         let (residual, rest) = rest.split_at_mut(32 * 32);
-        let (d, rest) = rest.split_at_mut(32 * 32);
-        let (g_buf, rest) = rest.split_at_mut(32 * 32);
-        let (refs_buf, smooth_buf) = rest.split_at_mut(4 * 32 + 1);
-        let (pred, residual) = (&mut pred[..n * n], &mut residual[..n * n]);
-        let pred_slice: &[i32] = match prediction {
-            Some(p) => &p[..n * n],
+        let (d, g_buf) = rest.split_at_mut(32 * 32);
+        let residual = &mut residual[..n * n];
+        let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
+        let prediction = match prediction {
+            Some(p) => Prediction::Wide(&p[..n * n]),
             None if tb.inter => {
                 // Motion compensation already wrote the prediction into the picture.
                 let stride = self.frame.widths()[c] as usize;
                 let plane = self.frame.plane(c);
-                for (y, row) in pred.chunks_exact_mut(n).enumerate() {
+                for (y, row) in pred[..n * n].chunks_exact_mut(n).enumerate() {
                     let start = (tb.y as usize + y) * stride + tb.x as usize;
                     for (o, &v) in row.iter_mut().zip(&plane[start..start + n]) {
                         *o = v.to_i32();
                     }
                 }
-                pred
+                Prediction::Wide(pred)
+            }
+            None if max < 1 << 10 => {
+                self.predict_samples(tb, &mut predicted);
+                Prediction::Narrow(&predicted)
             }
             None => {
-                let refs_arr: &mut [i32; 4 * 32 + 1] =
-                    (&mut refs_buf[..4 * 32 + 1]).try_into().unwrap();
-                let smooth_arr: &mut [i32; 4 * 32 + 1] =
-                    (&mut smooth_buf[..4 * 32 + 1]).try_into().unwrap();
-                self.reference_samples_into(c, tb.x, tb.y, n, refs_arr);
-                self.predict_with(
-                    c,
-                    n,
-                    tb.intra_mode,
-                    tb.transquant_bypass,
-                    refs_arr,
-                    smooth_arr,
-                    pred,
-                );
-                pred
+                self.predict_samples(tb, pred);
+                Prediction::Wide(pred)
             }
         };
 
@@ -2835,12 +2924,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
         }
 
-        let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
         let stride = self.frame.widths()[c] as usize;
         let plane = self.frame.plane_mut(c);
         let block = &mut plane[tb.y as usize * stride + tb.x as usize..];
-        store_block(n, block, stride, pred_slice, Some(residual), max);
-        self.scratch = scratch;
+        match prediction {
+            Prediction::Wide(p) => store_block(n, block, stride, p, Some(residual), max),
+            Prediction::Narrow(p) => store_block(n, block, stride, p, Some(residual), max),
+        }
+        (self.scratch, self.predicted) = (scratch, predicted);
         if c == 0 {
             // With constrained intra prediction, inter samples are never intra references.
             if !(tb.inter && self.pps.constrained_intra_pred_flag) {
