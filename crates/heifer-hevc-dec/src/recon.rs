@@ -6,9 +6,9 @@ use std::ops::{Add, Mul, Shr, Sub};
 use crate::decoder::picture_threads;
 use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
-use crate::pairs;
+use crate::pairs::{self, Residual};
 use crate::params::{Pps, ScalingList, Sps};
-use crate::scan::CtbLayout;
+use crate::scan::{CtbLayout, is_before};
 use crate::syntax::{
     CodingUnit, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock, fill_units, next_mark,
     reset_grid, rows_in,
@@ -177,7 +177,7 @@ impl PlaneSample for u8 {
 
     #[inline(always)]
     fn from_sum(prediction: u16, residual: i32, _max: i32) -> Self {
-        (i32::from(prediction) + residual).clamp(0, 255) as u8
+        u16::from_sum(prediction, residual, 255) as u8
     }
 
     #[inline(always)]
@@ -1101,13 +1101,13 @@ fn load_col_tile<const N: usize>(b: &[i32], x: usize, rows: usize, cols: usize, 
 }
 
 #[inline]
-fn inverse_2d_dct_x4<const N: usize>(
+fn inverse_2d_dct_x4<const N: usize, R: Residual>(
     b: &[i32],
     g: &mut [i32],
     rows: usize,
     cols: usize,
     bd_shift: i32,
-    out: &mut [i32],
+    out: &mut [R],
 ) where
     IdctDispatch: Idct4Col<N>,
 {
@@ -1145,10 +1145,10 @@ fn inverse_2d_dct_x4<const N: usize>(
                 vshift(r[x0 + 2], rnd, bd_shift),
                 vshift(r[x0 + 3], rnd, bd_shift),
             ]);
-            out[y0 * N + x0..y0 * N + x0 + 4].copy_from_slice(&tile[0]);
-            out[(y0 + 1) * N + x0..(y0 + 1) * N + x0 + 4].copy_from_slice(&tile[1]);
-            out[(y0 + 2) * N + x0..(y0 + 2) * N + x0 + 4].copy_from_slice(&tile[2]);
-            out[(y0 + 3) * N + x0..(y0 + 3) * N + x0 + 4].copy_from_slice(&tile[3]);
+            out[y0 * N + x0..y0 * N + x0 + 4].copy_from_slice(&tile[0].map(R::new));
+            out[(y0 + 1) * N + x0..(y0 + 1) * N + x0 + 4].copy_from_slice(&tile[1].map(R::new));
+            out[(y0 + 2) * N + x0..(y0 + 2) * N + x0 + 4].copy_from_slice(&tile[2].map(R::new));
+            out[(y0 + 3) * N + x0..(y0 + 3) * N + x0 + 4].copy_from_slice(&tile[3].map(R::new));
         }
     }
 }
@@ -1167,13 +1167,13 @@ fn inverse_1d_scalar<const N: usize, const FLAT_ROW: bool>(
     }
 }
 
-fn inverse_2d_scalar<const N: usize, const FLAT_ROW: bool>(
+fn inverse_2d_scalar<const N: usize, const FLAT_ROW: bool, R: Residual>(
     b: &[i32],
     g: &mut [i32],
     rows: usize,
     cols: usize,
     bd_shift: i32,
-    out: &mut [i32],
+    out: &mut [R],
 ) {
     let rnd = 1 << (bd_shift - 1);
     let mut col = [0i32; N];
@@ -1189,7 +1189,7 @@ fn inverse_2d_scalar<const N: usize, const FLAT_ROW: bool>(
     for (grow, o) in g.chunks_exact(N).zip(out.chunks_exact_mut(N)) {
         let r = inverse_1d_scalar::<N, FLAT_ROW>(grow.try_into().expect("N elements"), cols);
         for (dst, &val) in o.iter_mut().zip(&r) {
-            *dst = (val + rnd) >> bd_shift;
+            *dst = R::new((val + rnd) >> bd_shift);
         }
     }
 }
@@ -1331,23 +1331,22 @@ fn inverse_2d_extended<const N: usize, const FLAT_ROW: bool>(
 /// 2-D inverse transform (§8.6.4.2) of an `N`×`N` block (`N` in `{4, 8, 16, 32}`) whose
 /// non-zero scaled coefficients lie in `rows`×`cols`, dispatching sparse/4×4 blocks to their own
 /// kernels and dense `N >= 8` blocks (`cols >= 3`) to 4-column vectorized kernels.
-fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
+fn inverse_2d<const N: usize, const FLAT_ROW: bool, R: Residual>(
     m: &[[i32; N]; N],
     d: &[i32],
     g: &mut [i32],
     rows: usize,
     cols: usize,
     bd_shift: i32,
-    out: &mut [i32],
+    out: &mut [R],
 ) {
     let (rows, cols) = (rows.min(N), cols.min(N));
     let b = &d[..N * N];
-    let g = &mut g[..N * N];
     let out = &mut out[..N * N];
     let rnd = 1 << (bd_shift - 1);
     if FLAT_ROW && rows == 1 && cols == 1 {
         let g0 = ((64 * b[0] + 64) >> 7).clamp(-32768, 32767);
-        out.fill((64 * g0 + rnd) >> bd_shift);
+        out.fill(R::new((64 * g0 + rnd) >> bd_shift));
         return;
     }
     if FLAT_ROW && rows == 1 {
@@ -1355,7 +1354,7 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         for k in 0..cols {
             stage1[k] = ((64 * b[k] + 64) >> 7).clamp(-32768, 32767);
         }
-        let residual = idct_1d::<N>(&stage1, cols).map(|s| (s + rnd) >> bd_shift);
+        let residual = idct_1d::<N>(&stage1, cols).map(|s| R::new((s + rnd) >> bd_shift));
         for dst_row in out.as_chunks_mut::<N>().0 {
             *dst_row = residual;
         }
@@ -1369,7 +1368,7 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         let e = idct_1d::<N>(&col, rows);
         for (&ev, o) in e.iter().zip(out.chunks_exact_mut(N)) {
             let g0 = ((ev + 64) >> 7).clamp(-32768, 32767);
-            o.fill((64 * g0 + rnd) >> bd_shift);
+            o.fill(R::new((64 * g0 + rnd) >> bd_shift));
         }
         return;
     }
@@ -1382,28 +1381,33 @@ fn inverse_2d<const N: usize, const FLAT_ROW: bool>(
         let [even, odd] =
             col.map(|c| idct_1d::<N>(&c, rows).map(|v| ((v + 64) >> 7).clamp(-32768, 32767)));
         for ((o, even), odd) in out.as_chunks_mut::<N>().0.iter_mut().zip(even).zip(odd) {
+            // Clamped above: a product of 16 bits costs much less than one of 32 with SSE2.
+            let odd = odd as i16;
             for x in 0..N {
-                o[x] = (64 * even + odd * m[1][x] + rnd) >> bd_shift;
+                let product = i32::from(odd) * i32::from(m[1][x] as i16);
+                o[x] = R::new((64 * even + product + rnd) >> bd_shift);
             }
         }
         return;
     }
     if N == 4 {
-        inverse_2d_scalar::<N, FLAT_ROW>(b, g, rows, cols, bd_shift, out);
+        let g = &mut g[..N * N];
+        inverse_2d_scalar::<N, FLAT_ROW, R>(b, g, rows, cols, bd_shift, out);
         return;
     }
     if cfg!(target_arch = "x86_64") {
         match N {
-            8 => pairs::inverse_2d::<8>(b, rows, cols, bd_shift, out),
-            16 => pairs::inverse_2d::<16>(b, rows, cols, bd_shift, out),
-            _ => pairs::inverse_2d::<32>(b, rows, cols, bd_shift, out),
+            8 => pairs::inverse_2d::<8, R>(b, rows, cols, bd_shift, out),
+            16 => pairs::inverse_2d::<16, R>(b, rows, cols, bd_shift, out),
+            _ => pairs::inverse_2d::<32, R>(b, rows, cols, bd_shift, out),
         }
         return;
     }
+    let g = &mut g[..N * N];
     match N {
-        8 => inverse_2d_dct_x4::<8>(b, g, rows, cols, bd_shift, out),
-        16 => inverse_2d_dct_x4::<16>(b, g, rows, cols, bd_shift, out),
-        _ => inverse_2d_dct_x4::<32>(b, g, rows, cols, bd_shift, out),
+        8 => inverse_2d_dct_x4::<8, R>(b, g, rows, cols, bd_shift, out),
+        16 => inverse_2d_dct_x4::<16, R>(b, g, rows, cols, bd_shift, out),
+        _ => inverse_2d_dct_x4::<32, R>(b, g, rows, cols, bd_shift, out),
     }
 }
 
@@ -1686,8 +1690,9 @@ fn predict_square<T: PlaneSample>(
         };
         (near, far)
     } else {
-        let side = SQUARE_SIDES[usize::from(mode - 11) & 15].map(usize::from);
-        let other = |at: usize| {
+        let [a, b, c] = SQUARE_SIDES[usize::from(mode - 11) & 15];
+        let other = |at: u8| {
+            let at = usize::from(at);
             if vertical {
                 left(at - 1)
             } else {
@@ -1695,7 +1700,7 @@ fn predict_square<T: PlaneSample>(
             }
         };
         let corner = above[0].to_i32() as u64;
-        let [a, b, c] = side.map(other);
+        let (a, b, c) = (other(a), other(b), other(c));
         (a | b << 16 | c << 32 | corner << 48, near)
     };
     let along = u128::from(low) | u128::from(high) << 64;
@@ -1860,30 +1865,37 @@ fn near_references<const N: usize, T: PlaneSample, V: Sum>(
     }
 }
 
+/// The samples of a prediction and of a residual. Out of line, LLVM reads whole vectors.
+#[inline(never)]
+fn add_square<T: PlaneSample>(pred: &[u16; 16], residual: &[[i16; 8]; 2], max: i32) -> [T; 16] {
+    let residual = residual.as_flattened();
+    std::array::from_fn(|i| T::from_sum(pred[i], residual[i].into(), max))
+}
+
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
-fn store_block<T: PlaneSample, V: Sum>(
+fn store_block<T: PlaneSample, V: Sum, R: Residual>(
     n: usize,
     block: &mut [T],
     stride: usize,
     pred: &[V],
-    residual: Option<&[i32]>,
+    residual: Option<&[R]>,
     max: i32,
 ) {
     match n {
-        4 => store_block_of::<4, T, V>(block, stride, pred, residual, max),
-        8 => store_block_of::<8, T, V>(block, stride, pred, residual, max),
-        16 => store_block_of::<16, T, V>(block, stride, pred, residual, max),
-        _ => store_block_of::<32, T, V>(block, stride, pred, residual, max),
+        4 => store_block_of::<4, T, V, R>(block, stride, pred, residual, max),
+        8 => store_block_of::<8, T, V, R>(block, stride, pred, residual, max),
+        16 => store_block_of::<16, T, V, R>(block, stride, pred, residual, max),
+        _ => store_block_of::<32, T, V, R>(block, stride, pred, residual, max),
     }
 }
 
 /// [`store_block`] for one size, which the compiler vectorizes.
-fn store_block_of<const N: usize, T: PlaneSample, V: Sum>(
+fn store_block_of<const N: usize, T: PlaneSample, V: Sum, R: Residual>(
     block: &mut [T],
     stride: usize,
     pred: &[V],
-    residual: Option<&[i32]>,
+    residual: Option<&[R]>,
     max: i32,
 ) {
     // `pred` may be a longer buffer. Rows by hand: an iterator of chunks divides by `stride`.
@@ -1892,7 +1904,7 @@ fn store_block_of<const N: usize, T: PlaneSample, V: Sum>(
         for (y, (p, r)) in pred.iter().zip(residual.as_chunks::<N>().0).enumerate() {
             let row = &mut block[y * stride..][..N];
             for x in 0..N {
-                row[x] = p[x].add_residual(r[x], max);
+                row[x] = p[x].add_residual(r[x].into(), max);
             }
         }
     } else {
@@ -1934,6 +1946,9 @@ pub struct Reconstructor<'a, F = Frame> {
     pub frame: F,
     /// Mark of the slice that reconstructed each 4×4 luma block (0 = not yet).
     decoded: Vec<u8>,
+    /// Whether the blocks before the current one, in decoding order, are those that intra
+    /// prediction may read: `decoded` is then left alone.
+    in_order: bool,
     w4: usize,
     slice_addr: u32,
     /// What the current slice writes in `decoded`.
@@ -2058,6 +2073,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         layout,
         frame,
         decoded: buf.decoded,
+        in_order: false,
         w4,
         slice_addr: 0,
         slice_mark: 1,
@@ -2089,6 +2105,8 @@ impl<'a> Reconstructor<'a, Frame> {
     /// Creates a reconstructor for a picture, reusing heap allocations from `buf`.
     pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, buf: ReconstructorBuffers) -> Self {
         let mut recon = Self::from_unset(sps, pps, buf);
+        // An encoder codes areas several times.
+        recon.in_order = false;
         recon.set_grids();
         recon.grow(u32::MAX);
         recon
@@ -2099,13 +2117,10 @@ impl<'a> Reconstructor<'a, Frame> {
         let frame = std::mem::take(&mut buf.frame);
         let mut sao_scratch = std::mem::take(&mut buf.sao_scratch);
         sao_scratch.clear();
-        init_reconstructor(
-            sps,
-            pps,
-            frame,
-            RowFilters::U16(filters::FilteredRows::with(sao_scratch)),
-            buf,
-        )
+        let filters = RowFilters::U16(filters::FilteredRows::with(sao_scratch));
+        let mut recon = init_reconstructor(sps, pps, frame, filters, buf);
+        recon.set_in_order();
+        recon
     }
 
     /// Like [`finish`](Self::finish), also returning the motion of every 4×4 luma block, for
@@ -2259,13 +2274,10 @@ impl<'a> Reconstructor<'a, Frame8> {
         buf: ReconstructorBuffers,
     ) -> Self {
         sao_scratch8.clear();
-        init_reconstructor(
-            sps,
-            pps,
-            frame8,
-            RowFilters::U8(filters::FilteredRows::with(sao_scratch8)),
-            buf,
-        )
+        let filters = RowFilters::U8(filters::FilteredRows::with(sao_scratch8));
+        let mut recon = init_reconstructor(sps, pps, frame8, filters, buf);
+        recon.set_in_order();
+        recon
     }
 
     pub(crate) fn finish_into_buffers_8(
@@ -2425,6 +2437,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 }
 
 impl<'a, F> Reconstructor<'a, F> {
+    /// The blocks of the first slice will come in decoding order, from the top left corner.
+    pub(crate) fn set_in_order(&mut self) {
+        self.in_order = self.single_tile && !self.pps.constrained_intra_pred_flag;
+    }
+
     /// Clears and sizes the grids that the blocks fill, once, before the first of them. A
     /// wavefront has its own grids.
     pub(crate) fn set_grids(&mut self) {
@@ -2432,7 +2449,7 @@ impl<'a, F> Reconstructor<'a, F> {
             let ctbs = (self.layout.width * self.layout.height) as usize;
             self.filter_info.reset_grids(ctbs);
             let units = self.filter_info.w4 * self.filter_info.h4;
-            reset_grid(&mut self.decoded, units);
+            reset_grid(&mut self.decoded, if self.in_order { 0 } else { units });
             self.is_set = true;
         }
     }
@@ -2454,6 +2471,9 @@ impl<'a, F> Reconstructor<'a, F> {
             // An encoder may start the same slice again.
             if self.slice_addr != header.slice_segment_address {
                 self.slice_addr = header.slice_segment_address;
+                if std::mem::take(&mut self.in_order) {
+                    reset_grid(&mut self.decoded, self.w4 * self.filter_info.h4);
+                }
                 next_mark(&mut self.slice_mark, &mut self.decoded);
             }
         }
@@ -2602,6 +2622,9 @@ impl<'a, F> Reconstructor<'a, F> {
 
     #[inline]
     fn mark_decoded(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if self.in_order {
+            return;
+        }
         let x4 = x as usize >> 2;
         let x4_end = ((x + w) as usize).div_ceil(4).min(self.w4);
         let end = ((y + h) as usize).div_ceil(4);
@@ -2633,6 +2656,9 @@ impl<'a, F> Reconstructor<'a, F> {
             return false;
         }
         let (xn, yn) = (xn as u32, yn as u32);
+        if self.in_order {
+            return is_before((xn >> 2, yn >> 2), (x >> 2, y >> 2), self.sps.log2_ctb_size);
+        }
         if self.decoded[(yn as usize >> 2) * self.w4 + (xn as usize >> 2)] != self.slice_mark {
             return false;
         }
@@ -2734,7 +2760,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         // samples of this component along the top row (left column).
         let (unit_x, unit_y) = ((4 / sw).max(1) as usize, (4 / sh).max(1) as usize);
         let (x0u, y0u) = (x0 as usize, y0 as usize);
-        if self.single_tile && x0u > 0 && y0u > 0 && x0u + 2 * n <= stride && y0u + 2 * n <= ph_c {
+        let inside = x0u > 0 && y0u > 0 && x0u + 2 * n <= stride && y0u + 2 * n <= ph_c;
+        if inside && self.single_tile && !self.in_order {
             let x4_left = ((x0u - 1) * sw as usize) >> 2;
             let y4_above = ((y0u - 1) * sh as usize) >> 2;
             let mut all_avail = true;
@@ -2864,6 +2891,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     /// Whether the samples after those above an `n`×`n` block, and after those on its left, are
     /// there. `None` unless it has all those next to it, and on each side all or none of the `n`
     /// that follow: most blocks do.
+    #[inline]
     fn near_sides(
         &self,
         n: usize,
@@ -2871,6 +2899,40 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         (x0, y0): (usize, usize),
         (sw, sh): (usize, usize),
         needs: Neighbours,
+    ) -> Option<(bool, bool)> {
+        let (x4, y4) = (|x: usize| (x * sw) >> 2, |y: usize| (y * sh) >> 2);
+        // Nothing is present out of the picture, whose borders are often those of the block.
+        let (fits_right, fits_below) = (x0 + 2 * n <= stride, y0 + 2 * n <= height);
+        if !(fits_right || x0 + n == stride) || !(fits_below || y0 + n == height) {
+            return None;
+        }
+        if self.in_order {
+            let at = (x4(x0) as u32, y4(y0) as u32);
+            let before = |x: usize, y: usize| {
+                is_before((x4(x) as u32, y4(y) as u32), at, self.sps.log2_ctb_size)
+            };
+            return Some((
+                fits_right && before(x0 + n, y0 - 1),
+                fits_below && needs.below && before(x0 - 1, y0 + n),
+            ));
+        }
+        self.marked_sides(
+            n,
+            (fits_right, fits_below && needs.below),
+            (x0, y0),
+            (sw, sh),
+        )
+    }
+
+    /// [`near_sides`](Self::near_sides) from the marks on the decoded blocks, for the sides that
+    /// `reads` tells.
+    #[inline(never)]
+    fn marked_sides(
+        &self,
+        n: usize,
+        reads: (bool, bool),
+        (x0, y0): (usize, usize),
+        (sw, sh): (usize, usize),
     ) -> Option<(bool, bool)> {
         let (x4, y4) = (|x: usize| (x * sw) >> 2, |y: usize| (y * sh) >> 2);
         // Blocks are decoded in z-order: one of this size next to it is there as a whole or not at
@@ -2900,17 +2962,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         {
             return None;
         }
-        // Nothing is present out of the picture, whose borders are often those of the block.
-        let (fits_right, fits_below) = (x0 + 2 * n <= stride, y0 + 2 * n <= height);
-        if !(fits_right || x0 + n == stride) || !(fits_below || y0 + n == height) {
-            return None;
-        }
-        let has_right = if fits_right {
+        let has_right = if reads.0 {
             alike(above + right, 1, end - right)
         } else {
             Some(false)
         };
-        let has_below = if fits_below && needs.below {
+        let has_below = if reads.1 {
             alike(below * w4 + left, w4, bottom - below)
         } else {
             Some(false)
@@ -3319,13 +3376,29 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             }
         } else {
             match n {
-                4 if dst => inverse_2d::<4, false>(&DST4, d, g_buf, 4, 4, bd_shift2, out),
-                4 => inverse_2d::<4, true>(&DCT4, d, g_buf, rows, cols, bd_shift2, out),
-                8 => inverse_2d::<8, true>(&DCT8, d, g_buf, rows, cols, bd_shift2, out),
-                16 => inverse_2d::<16, true>(&DCT16, d, g_buf, rows, cols, bd_shift2, out),
-                _ => inverse_2d::<32, true>(&DCT32, d, g_buf, rows, cols, bd_shift2, out),
+                4 if dst => inverse_2d::<4, false, _>(&DST4, d, g_buf, 4, 4, bd_shift2, out),
+                4 => inverse_2d::<4, true, _>(&DCT4, d, g_buf, rows, cols, bd_shift2, out),
+                8 => inverse_2d::<8, true, _>(&DCT8, d, g_buf, rows, cols, bd_shift2, out),
+                16 => inverse_2d::<16, true, _>(&DCT16, d, g_buf, rows, cols, bd_shift2, out),
+                _ => inverse_2d::<32, true, _>(&DCT32, d, g_buf, rows, cols, bd_shift2, out),
             }
         }
+    }
+
+    /// The residual of an intra block of 4×4, two rows after the other. In 16 bits: beyond, the sample
+    /// is the smallest or the largest anyway.
+    #[inline(always)]
+    fn square_residual(&self, tb: &TransformBlock<'_>, coeffs: &[i32]) -> [[i16; 8]; 2] {
+        if cfg!(target_arch = "x86_64") && tb.scaled && !tb.transform_skip {
+            let coeffs = coeffs.first_chunk().expect("16 coefficients");
+            let bit_depth = self.frame.bit_depth()[usize::from(tb.c_idx > 0)];
+            return pairs::inverse_square(coeffs, tb.c_idx == 0, 20 - i32::from(bit_depth));
+        }
+        let mut residual = [0; 16];
+        self.residual(tb, coeffs, &mut residual, &mut [0; 16], &mut [0; 16]);
+        let two =
+            |y: usize| std::array::from_fn(|i| residual[8 * y + i].clamp(-32768, 32767) as i16);
+        [two(0), two(1)]
     }
 
     /// [`predict_square`] of a transform block of 4×4, if it has the neighbours of most blocks.
@@ -3367,21 +3440,20 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             return false;
         };
         let (c, (x, y)) = (usize::from(tb.c_idx), (tb.x as usize, tb.y as usize));
-        let mut residual = [0; 16];
-        if let Some(coeffs) = tb.coeffs {
-            self.residual(tb, coeffs, &mut residual, &mut [0; 16], &mut [0; 16]);
-        }
+        let residual = tb
+            .coeffs
+            .map_or([[0; 8]; 2], |coeffs| self.square_residual(tb, coeffs));
+        let pred = std::array::from_fn(|i| (rows[i / 4] >> (16 * (i % 4))) as u16);
+        let samples = add_square::<F::Sample>(&pred, &residual, max);
         let stride = self.frame.widths()[c] as usize;
         let block = &mut self.frame.plane_mut(c)[y * stride + x..];
-        for (y, (row, r)) in rows.iter().zip(residual.as_chunks::<4>().0).enumerate() {
-            let p: [u16; 4] = std::array::from_fn(|x| (row >> (16 * x)) as u16);
-            let samples = &mut block[y * stride..][..4];
-            for x in 0..4 {
-                samples[x] = p[x].add_residual(r[x], max);
-            }
+        for (y, row) in samples.as_chunks::<4>().0.iter().enumerate() {
+            block[y * stride..][..4].copy_from_slice(row);
         }
         if c == 0 {
-            self.decoded[(y >> 2) * self.w4 + (x >> 2)] = self.slice_mark;
+            if !self.in_order {
+                self.decoded[(y >> 2) * self.w4 + (x >> 2)] = self.slice_mark;
+            }
             let info = &mut self.filter_info;
             let at = (y >> 2) * info.w4 + (x >> 2);
             info.edges[at] |= 3;
@@ -3398,7 +3470,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         if !matches!(mode, 1 | 10 | 26) {
             self.predict_samples(tb, out);
             let block = &mut self.frame.plane_mut(c)[start..];
-            store_block(n, block, stride, out, None, max);
+            store_block(n, block, stride, out, None::<&[i32]>, max);
             return;
         }
         let refs = out
@@ -3427,6 +3499,37 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         self.predict_with(c, n, tb.intra_mode, bypass, refs, smoothed, pred);
     }
 
+    /// Predicts an intra block of at most 10 bits and adds its residual, in 16 bits: beyond, the
+    /// samples are the smallest or the largest anyway.
+    fn transformed_block<const N: usize>(&mut self, tb: &TransformBlock<'_>, d: &[i32], max: i32) {
+        let mut predicted = std::mem::take(&mut self.predicted);
+        self.predict_samples(tb, &mut predicted);
+        let mut residual = [[0i16; N]; N];
+        let out = residual.as_flattened_mut();
+        let c = usize::from(tb.c_idx);
+        let shift = 20 - i32::from(self.frame.bit_depth()[usize::from(c > 0)]);
+        let [cols, rows] =
+            [tb.coeff_bounds.0, tb.coeff_bounds.1].map(|n| usize::from(n).clamp(1, N));
+        match N {
+            4 if c == 0 => inverse_2d::<4, false, _>(&DST4, d, &mut [0; 16], 4, 4, shift, out),
+            4 => inverse_2d::<4, true, _>(&DCT4, d, &mut [0; 16], rows, cols, shift, out),
+            8 => inverse_2d::<8, true, _>(&DCT8, d, &mut [], rows, cols, shift, out),
+            16 => inverse_2d::<16, true, _>(&DCT16, d, &mut [], rows, cols, shift, out),
+            _ => inverse_2d::<32, true, _>(&DCT32, d, &mut [], rows, cols, shift, out),
+        }
+        let stride = self.frame.widths()[c] as usize;
+        let block = &mut self.frame.plane_mut(c)[tb.y as usize * stride + tb.x as usize..];
+        store_block_of::<N, _, _, _>(
+            block,
+            stride,
+            &predicted,
+            Some(residual.as_flattened()),
+            max,
+        );
+        self.predicted = predicted;
+    }
+
+    #[inline(never)]
     fn transform_block_impl(&mut self, tb: &TransformBlock<'_>, prediction: Option<&[i32]>) {
         let n = 1usize << tb.log2_size;
         let c = usize::from(tb.c_idx);
@@ -3435,10 +3538,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             .range_extension
             .cross_component_prediction_enabled_flag;
         let max = (1i32 << self.frame.bit_depth()[usize::from(c > 0)]) - 1;
-        let square = n == 4 && prediction.is_none() && !tb.inter && !ccp && max < 1 << 10;
-        if square && self.square_block(tb, max) {
-            return;
-        }
         if tb.coeffs.is_none() && (c == 0 || tb.res_scale_val == 0) {
             if c == 0 && ccp {
                 self.luma_residual[..n * n].fill(0);
@@ -3448,7 +3547,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let start = tb.y as usize * stride + tb.x as usize;
                 if let Some(p) = prediction {
                     let block = &mut self.frame.plane_mut(c)[start..];
-                    store_block(n, block, stride, &p[..n * n], None, max);
+                    store_block(n, block, stride, &p[..n * n], None::<&[i32]>, max);
                 } else if max < 1 << 10 {
                     let mut pred = std::mem::take(&mut self.predicted);
                     self.predict_in_picture(tb, &mut pred, max);
@@ -3463,6 +3562,25 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 if !(tb.inter && self.pps.constrained_intra_pred_flag) {
                     self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
                 }
+                self.mark_edges(tb.x, tb.y, n as u32, n as u32);
+            }
+            return;
+        }
+        if let Some(coeffs) = tb.coeffs
+            && cfg!(target_arch = "x86_64")
+            && prediction.is_none()
+            && !(tb.inter || ccp || tb.transform_skip)
+            && tb.scaled
+            && max < 1 << 10
+        {
+            match n {
+                4 => self.transformed_block::<4>(tb, coeffs, max),
+                8 => self.transformed_block::<8>(tb, coeffs, max),
+                16 => self.transformed_block::<16>(tb, coeffs, max),
+                _ => self.transformed_block::<32>(tb, coeffs, max),
+            }
+            if c == 0 {
+                self.mark_decoded(tb.x, tb.y, n as u32, n as u32);
                 self.mark_edges(tb.x, tb.y, n as u32, n as u32);
             }
             return;
@@ -3681,7 +3799,15 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     }
 
     fn sink_transform_block(&mut self, tb: &TransformBlock<'_>) {
-        if self.error.is_none() {
+        if self.error.is_some() {
+            return;
+        }
+        let range = &self.pps.range_extension;
+        let max = (1i32 << self.frame.bit_depth()[usize::from(tb.c_idx > 0)]) - 1;
+        let square = tb.log2_size == 2
+            && !(tb.inter || range.cross_component_prediction_enabled_flag)
+            && max < 1 << 10;
+        if !(square && self.square_block(tb, max)) {
             self.transform_block_impl(tb, None);
         }
     }
@@ -3971,10 +4097,17 @@ mod tests {
                     }
                     let (mut g, mut expected, mut out) =
                         (vec![0; N * N], vec![0; N * N], vec![0; N * N]);
-                    for bd_shift in [12, 10, 8] {
-                        inverse_2d_dct_x4::<N>(&b, &mut g, rows, cols, bd_shift, &mut expected);
-                        pairs::inverse_2d::<N>(&b, rows, cols, bd_shift, &mut out);
+                    for bd_shift in [12, 11, 10] {
+                        inverse_2d_dct_x4::<N, _>(&b, &mut g, rows, cols, bd_shift, &mut expected);
+                        pairs::inverse_2d::<N, _>(&b, rows, cols, bd_shift, &mut out);
                         assert!(out == expected, "{N}: {rows}x{cols}, kind {kind}");
+                        let mut out = vec![0i16; N * N];
+                        pairs::inverse_2d::<N, _>(&b, rows, cols, bd_shift, &mut out);
+                        let expected = expected.iter().map(|&v: &i32| i16::new(v));
+                        assert!(
+                            out.into_iter().eq(expected),
+                            "{N}: {rows}x{cols}, kind {kind}"
+                        );
                     }
                 }
             }
@@ -4037,6 +4170,55 @@ mod tests {
                 let mut refs = [0; 4 * 32 + 1];
                 recon.reference_samples_into(c, n as u32, n as u32, n, Neighbours::ALL, &mut refs);
                 assert_eq!(refs[..=4 * n], expected, "plane {c}, blocks {present:09b}");
+            }
+        }
+    }
+
+    /// The decoding order of the blocks tells which neighbours are there, as marks on those decoded
+    /// do.
+    #[test]
+    fn decoding_order_tells_the_neighbours() {
+        let (mut sps, pps) = small_sets();
+        for (log2_ctb, (sw, sh)) in [4, 5, 6].into_iter().flat_map(|l| {
+            let formats = [(1, 1), (2, 1), (2, 2)];
+            formats.map(|format| (l, format))
+        }) {
+            sps.log2_ctb_size = log2_ctb;
+            let mut marked = Reconstructor::new(&sps, &pps);
+            let mut ordered = Reconstructor::new(&sps, &pps);
+            ordered.set_in_order();
+            assert!(ordered.in_order);
+            let ctb = 1u32 << log2_ctb;
+            let (w, h) = (64 / sw as usize, 48 / sh as usize);
+            for (cy, cx) in (0..48 / ctb.min(48)).flat_map(|y| (0..64 / ctb).map(move |x| (y, x))) {
+                for z in 0..(ctb * ctb / 16) {
+                    let bits = |z: u32| (0..4).fold(0, |v, i| v | (z >> (2 * i) & 1) << i);
+                    let (x, y) = (cx * ctb + 4 * bits(z), cy * ctb + 4 * bits(z >> 1));
+                    if y >= 48 {
+                        continue;
+                    }
+                    for n in [4, 8, 16, 32] {
+                        // The luma area of a block of this component.
+                        let (xc, yc) = (x / sw, y / sh);
+                        if (xc % n, yc % n) != (0, 0) || xc == 0 || yc == 0 || n * sw > ctb {
+                            continue;
+                        }
+                        let at = (xc as usize, yc as usize);
+                        if at.0 + n as usize > w || at.1 + n as usize > h {
+                            continue;
+                        }
+                        let sides = |recon: &Reconstructor<'_, Frame>| {
+                            let sub = (sw as usize, sh as usize);
+                            recon.near_sides(n as usize, (w, h), at, sub, Neighbours::ALL)
+                        };
+                        assert_eq!(sides(&ordered), sides(&marked), "{log2_ctb} {n} {x} {y}");
+                    }
+                    for (xn, yn) in (0..12).flat_map(|yn| (0..16).map(move |xn| (4 * xn, 4 * yn))) {
+                        let [a, b] = [&ordered, &marked].map(|r| r.available(x, y, xn, yn));
+                        assert_eq!(a, b, "{log2_ctb}: ({x}, {y}) reads ({xn}, {yn})");
+                    }
+                    marked.mark_decoded(x, y, 4, 4);
+                }
             }
         }
     }
@@ -4259,8 +4441,8 @@ mod tests {
         let mut dirty_g = vec![0x1234_5678_i32; 64];
         let mut out_clean = vec![0i32; 64];
         let mut out_dirty = vec![0i32; 64];
-        inverse_2d::<8, true>(&DCT8, &d, &mut zero_g, 3, 5, 12, &mut out_clean);
-        inverse_2d::<8, true>(&DCT8, &d, &mut dirty_g, 3, 5, 12, &mut out_dirty);
+        inverse_2d::<8, true, _>(&DCT8, &d, &mut zero_g, 3, 5, 12, &mut out_clean);
+        inverse_2d::<8, true, _>(&DCT8, &d, &mut dirty_g, 3, 5, 12, &mut out_dirty);
         assert_eq!(out_clean, out_dirty);
     }
 
@@ -4316,7 +4498,7 @@ mod tests {
             let levels: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
             for &(rows, cols) in shapes {
                 let d = padded::<N>(&levels, cols);
-                inverse_2d::<N, FLAT>(m, &d, &mut g, rows, cols, 12, &mut out);
+                inverse_2d::<N, FLAT, _>(m, &d, &mut g, rows, cols, 12, &mut out);
                 let expected = ref_2d::<N>(m, &d, rows, cols, 12);
                 assert_eq!(out, expected, "N={N} FLAT={FLAT} rows={rows} cols={cols}");
             }
@@ -4366,7 +4548,7 @@ mod tests {
             let levels: Vec<i32> = (0..N * N).map(|_| i32::from(next() as i16)).collect();
             for &(rows, cols) in shapes {
                 let d = padded::<N>(&levels, cols);
-                inverse_2d::<N, FLAT>(m, &d, &mut g_std, rows, cols, 11, &mut out_std);
+                inverse_2d::<N, FLAT, _>(m, &d, &mut g_std, rows, cols, 11, &mut out_std);
                 inverse_2d_extended::<N, FLAT>(
                     &d,
                     &mut g_ext,
