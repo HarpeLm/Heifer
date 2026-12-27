@@ -5,12 +5,14 @@
 **Changed**
 
 - **Faster HEIC encoding (`heifer-hevc-enc`)**: blocks that are clearly better split in the source are no longer tried whole, and `Medium` compares fewer modes. In 4:2:0, `Medium` takes about 35% less time for still pictures, with files 1.3% larger at equal SSIM: they stay 8% smaller than those of x265 `medium`. `Fast` takes 18 to 20% less time for the same size at equal SSIM, 1% more at equal PSNR, and 16% less time in 4:4:4. Grey pictures change too. Apart from the fix below, `Fastest`, `Slow`, 4:2:2 and lossless pictures, sequences, and `Medium` in 4:4:4 do not.
+- **Faster AV1 decoding, above all on x86-64 (`heifer-av1-dec`)**: on an AMD EPYC, 14 photos take 30% less time on one thread and 21% less on four and eight, and 4 videos 25%, 14% and 12% less. Against dav1d, which has AVX2 code, that is 1.54 times its time for photos and 1.85 for videos on one thread, 1.01 and 0.80 on four. On an Apple M5, still pictures take 2 to 3% less time and videos about 1% less.
 
 **Fixed**
 
 - **AV1 streams at the limits of the format (`heifer-av1-dec`)**: every stream of the Argon suite for the main, high and professional profiles, 2763 of them, now decodes to its reference MD5, on one thread, on four, and with `decode_ahead`. Before, 846 did: the others, made to reach the corners of the standard, gave wrong pixels or an error. This concerns very large coefficients, film grain taken from a picture that shows none, references that a stream drops, segment numbers of skipped blocks, and temporal units without a picture of the chosen layers, for which `FrameParser::parse` returns an empty vector.
 - **Coefficients out of range in AV1 (`heifer-av1-dec`)**: damaged streams, or streams of careless encoders, whose transforms overflow give the same pixels as dav1d and libaom.
 - **Narrow AV1 pictures with super-resolution (`heifer-av1-dec`)**: those less than 32 samples wide came out wrong, in ordinary files of aomenc too.
+- **Frames lost without an error in damaged AV1 streams (`heifer-av1-dec`)**: a frame whose only header is marked as a copy was skipped. It is now read, as dav1d does.
 - **Same answer from memory and from a reader (`heifer`)**: in damaged files, a box too short for its own header ended the file in memory, but functions that take a reader went on after it, and could give another brand and file kind.
 - **A neighbour file could be lost (`heifer-cli`)**: converting to `photo.jpg` overwrote and removed an existing `photo.partial`, even without `--force`. Temporary files now have a name of their own and never replace a file.
 - **HEIF sequences keep their bit depth (`heifer-cli`)**: a 10-bit sequence written again as `.heics` or `.avis` went through 8 bits, even with `--lossless`. With `--lossless`, a `.webp` output, which has 8 bits, is refused.
