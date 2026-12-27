@@ -1148,6 +1148,9 @@ pub(crate) fn weighted<S: Sample>(
     let (fwd, bck, shift) = (fwd as i16, bck as i16, d.post + 4);
     let round = 16 * S::BIAS + (1 << (shift - 1));
     rows(a, b, w, out, out_stride, |_, a, b, out| {
+        // As in the vertical filters: the 16 bits of the weights stay known in the loop.
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+        let (fwd, bck) = std::hint::black_box((fwd, bck));
         for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
             let v = i32::from(a) * i32::from(fwd) + i32::from(b) * i32::from(bck);
             *out = S::from_i32_clamped((v + round) >> shift, i32::from(d.max));
