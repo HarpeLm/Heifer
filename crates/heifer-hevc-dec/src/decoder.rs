@@ -164,10 +164,16 @@ impl<'a> ReconState<'a> {
     }
 
     /// Decodes a picture by rows of CTBs, and tells whether it worked.
-    fn decode_rows(&mut self, header: &SliceHeader, qp: i32, rows: &[&[u8]]) -> bool {
+    fn decode_rows(
+        &mut self,
+        header: &SliceHeader,
+        qp: i32,
+        rows: &[&[u8]],
+        deblock: bool,
+    ) -> bool {
         match self {
-            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows, None),
-            Self::U16(recon) => wavefront::decode(recon, header, qp, rows, None),
+            Self::U8 { recon, .. } => wavefront::decode(recon, header, qp, rows, None, deblock),
+            Self::U16(recon) => wavefront::decode(recon, header, qp, rows, None, deblock),
         }
         .is_ok()
     }
@@ -474,7 +480,8 @@ fn decode_units_with_workspace<'n>(
             .flatten();
         // A picture whose rows do not decode side by side is decoded in order, which tells what
         // is wrong with it, if anything.
-        if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows)) {
+        let deblock = !options.skip_loop_filters;
+        if rows.is_some_and(|rows| recon_state.decode_rows(&header, qp, &rows, deblock)) {
             pic.decoded_ctbs = pic.layout.width * pic.layout.height;
         } else {
             let rbsp = whole();
