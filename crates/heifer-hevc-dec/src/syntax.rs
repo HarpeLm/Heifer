@@ -264,6 +264,8 @@ pub struct PredictionUnit {
 pub trait Sink {
     /// SAO parameters of a CTB.
     fn sao(&mut self, _ctb_x: u32, _ctb_y: u32, _params: &SaoParams) {}
+    /// The next CTB is the first one of a row of its tile.
+    fn start_row(&mut self, _ctb_y: u32) {}
     /// A row of CTBs is complete, in a picture of one tile.
     fn row_of_ctbs(&mut self, _ctb_y: u32) {}
     /// A transform block (prediction + optional residual).
@@ -579,24 +581,28 @@ pub(crate) fn fill_units<T: Copy>(
     rows: Range<usize>,
     v: T,
 ) {
-    fn fill<const N: usize, T: Copy>(rows: std::slice::ChunksMut<'_, T>, v: T) {
-        for row in rows {
-            *row.first_chunk_mut().expect("the columns of a row") = [v; N];
+    fn fill<const N: usize, T: Copy>(grid: &mut [T], width: usize, rows: usize, v: T) {
+        let mut at = 0;
+        for _ in 0..rows {
+            *grid[at..].first_chunk_mut().expect("the columns of a row") = [v; N];
+            at += width;
         }
     }
     if columns.is_empty() || rows.is_empty() {
         return;
     }
-    let n = columns.len();
-    let first = rows.start * width + columns.start;
-    let rows = grid[first..(rows.end - 1) * width + columns.end].chunks_mut(width);
+    let grid = &mut grid[rows.start * width + columns.start..];
+    let (n, rows) = (columns.len(), rows.len());
     match n {
-        1 => fill::<1, T>(rows, v),
-        2 => fill::<2, T>(rows, v),
-        4 => fill::<4, T>(rows, v),
-        8 => fill::<8, T>(rows, v),
-        16 => fill::<16, T>(rows, v),
-        _ => rows.for_each(|row| row[..n].fill(v)),
+        1 => fill::<1, T>(grid, width, rows, v),
+        2 => fill::<2, T>(grid, width, rows, v),
+        4 => fill::<4, T>(grid, width, rows, v),
+        8 => fill::<8, T>(grid, width, rows, v),
+        16 => fill::<16, T>(grid, width, rows, v),
+        _ => grid
+            .chunks_mut(width)
+            .take(rows)
+            .for_each(|row| row[..n].fill(v)),
     }
 }
 
@@ -892,6 +898,7 @@ impl Parser<'_, '_> {
             let row_start = cx == self.pic.layout.tile_column_start(cx);
             if row_start {
                 self.pic.cancel.check()?;
+                sink.start_row(cy);
             }
 
             // Context initialization / synchronization (§9.3.1).
