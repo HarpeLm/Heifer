@@ -51,6 +51,11 @@ trait Value<const WIDE: bool>: Copy {
     const ZERO: Self;
     /// `Round2( a * c + b * s, 12 )`.
     fn mul(a: Self, c: i32, b: Self, s: i32) -> Self;
+    /// The two values of a butterfly rotation: `a * c - b * s` and `a * s + b * c`, as [`Value::mul`].
+    #[inline(always)]
+    fn rotate(a: Self, b: Self, c: i32, s: i32) -> (Self, Self) {
+        (Self::mul(a, c, b, -s), Self::mul(a, s, b, c))
+    }
     /// `a + b` and `a - b`, limited to `r` bits.
     fn hadamard(a: Self, b: Self, r: u32) -> (Self, Self);
     fn neg(self) -> Self;
@@ -150,6 +155,13 @@ impl<const L: usize> Value<false> for [i16; L] {
         std::array::from_fn(|k| Value::mul(a[k], c, b[k], s))
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn rotate(mut a: Self, mut b: Self, c: i32, s: i32) -> (Self, Self) {
+        rotate_lanes(&mut a, &mut b, [c as i16, s as i16, -s as i16, 0]);
+        (a, b)
+    }
+
     #[inline(always)]
     fn hadamard(a: Self, b: Self, _: u32) -> (Self, Self) {
         (
@@ -174,6 +186,21 @@ impl<const L: usize> Value<false> for [i16; L] {
     }
 }
 
+/// [`Value::rotate`] of `L` lanes. Out of line: inside of a long transform, LLVM multiplies the
+/// lanes one by one.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn rotate_lanes<const L: usize>(a: &mut [i16; L], b: &mut [i16; L], m: [i16; 4]) {
+    let (x, y) = (*a, *b);
+    let [c, s, minus_s, _] = m.map(i32::from);
+    for k in 0..L {
+        a[k] = Value::mul(x[k], c, y[k], minus_s);
+    }
+    for k in 0..L {
+        b[k] = Value::mul(x[k], s, y[k], c);
+    }
+}
+
 /// The butterfly rotation `B( a, b, angle, flip )`.
 #[inline(always)]
 fn bf<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, angle: i32, flip: bool) {
@@ -182,6 +209,24 @@ fn bf<const WIDE: bool, V: Value<WIDE>>(t: &mut [V], a: usize, b: usize, angle: 
     let (a, b) = if flip { (b, a) } else { (a, b) };
     t[a] = V::mul(ta, c, tb, -s);
     t[b] = V::mul(ta, s, tb, c);
+}
+
+/// [`bf`], with [`Value::rotate`] if `full`.
+#[inline(always)]
+fn bf_or_rotate<const WIDE: bool, V: Value<WIDE>>(
+    t: &mut [V],
+    a: usize,
+    b: usize,
+    angle: i32,
+    flip: bool,
+    full: bool,
+) {
+    if full {
+        let v = V::rotate(t[a], t[b], cos128(angle), sin128(angle));
+        (t[a], t[b]) = if flip { (v.1, v.0) } else { v };
+    } else {
+        bf(t, a, b, angle, flip);
+    }
 }
 
 /// The Hadamard rotation `H( a, b, flip, r )`.
@@ -211,15 +256,21 @@ fn dct<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: 
     for (i, v) in t.iter_mut().enumerate() {
         *v = copy[brev(LEN.ilog2(), i)];
     }
-    dct_steps(t, r);
+    dct_steps(t, r, false);
 }
 
-/// [`dct`] of values already in bit-reversed order.
+/// [`dct`] of values already in bit-reversed order. `full`: with [`Value::rotate`], which does not
+/// see the zeros of short blocks.
 #[inline(always)]
-fn dct_steps<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(t: &mut [V; LEN], r: u32) {
+fn dct_steps<const LEN: usize, const WIDE: bool, V: Value<WIDE>>(
+    t: &mut [V; LEN],
+    r: u32,
+    full: bool,
+) {
     let n = LEN.ilog2();
-    let b =
-        |t: &mut [V], a: usize, b: usize, angle: usize, flip: bool| bf(t, a, b, angle as i32, flip);
+    let b = |t: &mut [V], a: usize, b: usize, angle: usize, flip: bool| {
+        bf_or_rotate(t, a, b, angle as i32, flip, full);
+    };
     if n == 6 {
         unroll!(16, |i| {
             b(t, 32 + i, 63 - i, 63 - 4 * brev(4, i), false);
@@ -663,7 +714,7 @@ fn dct_lanes<const LEN: usize, const N: usize, const USED: usize>(t: &mut [[i16;
             v[brev(LEN.ilog2(), i)] = t[i];
         }
     }
-    dct_steps::<LEN, false, [i16; N]>(&mut v, 16);
+    dct_steps::<LEN, false, [i16; N]>(&mut v, 16, N == 8 && (LEN == 64 || USED > 8));
     *t = v;
 }
 
