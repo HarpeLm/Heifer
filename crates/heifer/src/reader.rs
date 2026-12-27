@@ -1388,9 +1388,11 @@ fn top_level_boxes<R: Read + Seek>(
             }
             n => u64::from(n),
         };
-        if size < 8 || at.checked_add(size).is_none_or(|stop| stop > end) {
+        let header_size =
+            8 + if size32 == 1 { 8 } else { 0 } + if &kind == b"uuid" { 16 } else { 0 };
+        if size < header_size || at.checked_add(size).is_none_or(|stop| stop > end) {
             // The data of a truncated copy: each item says whether its own is there.
-            if described || (size >= 8 && &kind == b"mdat") {
+            if described || (size >= header_size && &kind == b"mdat") {
                 break;
             }
             return Err(Error::Invalid("top-level box size out of range").into());
