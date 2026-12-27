@@ -463,6 +463,12 @@ pub fn predict_intra<S: Sample>(plane: &mut Plane<S>, b: &IntraBlock, scratch: &
     let start = plane.idx(x, y);
     let (out, stride) = (&mut plane.data[start..], plane.stride);
     if let Some(mode) = b.filter_intra_mode {
+        // Only SSE2 gains from 16 bits: it has no multiplication of 32.
+        let recursive = if cfg!(target_arch = "x86_64") && b.bit_depth <= 10 {
+            recursive::<i16, S>
+        } else {
+            recursive::<i32, S>
+        };
         recursive(
             out,
             stride,
@@ -638,9 +644,10 @@ fn smooth_or_paeth<const W: usize, S: Sample>(
     }
 }
 
-/// The recursive intra prediction process (filter intra).
+/// The recursive intra prediction process (filter intra), in `V`: 16 bits hold the sums of samples
+/// of up to 10 bits, whose positive taps add up to at most 28.
 #[inline(never)]
-fn recursive<S: Sample>(
+fn recursive<V, S: Sample>(
     out: &mut [S],
     stride: usize,
     above: &Edge,
@@ -648,42 +655,52 @@ fn recursive<S: Sample>(
     (w, h): (usize, usize),
     mode: usize,
     bit_depth: u32,
-) {
-    let max = (1i32 << bit_depth) - 1;
+) where
+    V: Copy
+        + From<i16>
+        + Into<i32>
+        + Ord
+        + Add<Output = V>
+        + Mul<Output = V>
+        + Shr<u32, Output = V>,
+{
+    let of = |v: u16| V::from(v as i16);
+    let (zero, half, max) = (V::from(0), V::from(8), V::from((1 << bit_depth) - 1));
     // The taps of each neighbour, on the 8 samples of a 4×2 block.
-    let taps: [[i32; 8]; 7] =
-        std::array::from_fn(|i| std::array::from_fn(|k| i32::from(INTRA_FILTER_TAPS[mode][k][i])));
-    let mut top = [0; 33];
+    let taps: [[V; 8]; 7] = std::array::from_fn(|i| {
+        std::array::from_fn(|k| V::from(INTRA_FILTER_TAPS[mode][k][i].into()))
+    });
+    let mut top = [zero; 33];
     for (top, v) in top.iter_mut().zip(&above[OFF - 1..][..=w]) {
-        *top = i32::from(*v);
+        *top = of(*v);
     }
     let sides = left[OFF..][..h].as_chunks::<2>().0;
     for (rows, sides) in out.chunks_mut(2 * stride).zip(sides) {
-        let (mut row0, mut row1) = ([0; 32], [0; 32]);
-        let mut side = sides.map(i32::from);
+        let (mut row0, mut row1) = ([zero; 32], [zero; 32]);
+        let mut side = sides.map(of);
         let blocks = row0[..w].as_chunks_mut::<4>().0.iter_mut();
         let blocks = blocks.zip(row1[..w].as_chunks_mut::<4>().0);
         for (j4, (out0, out1)) in blocks.enumerate() {
-            let p: &[i32; 5] = top[j4 << 2..].first_chunk().expect("5 samples above");
+            let p: &[V; 5] = top[j4 << 2..].first_chunk().expect("5 samples above");
             let p = [p[0], p[1], p[2], p[3], p[4], side[0], side[1]];
-            let mut sum = [0; 8];
+            let mut sum = [zero; 8];
             for (taps, p) in taps.iter().zip(p) {
                 for (sum, tap) in sum.iter_mut().zip(taps) {
-                    *sum += tap * p;
+                    *sum = *sum + *tap * p;
                 }
             }
             // Round2Signed( pr, INTRA_FILTER_SCALE_BITS ): the negative ones are clamped to 0.
-            let v = sum.map(|pr| round2(pr, 4).max(0).min(max));
+            let v = sum.map(|pr| ((pr + half) >> 4).max(zero).min(max));
             out0.copy_from_slice(&v[..4]);
             out1.copy_from_slice(&v[4..]);
             side = [v[3], v[7]];
         }
         for (out, row) in rows.chunks_mut(stride).zip([&row0, &row1]) {
             for (out, v) in out[..w].iter_mut().zip(row) {
-                *out = S::from_i32(*v);
+                *out = S::from_i32((*v).into());
             }
         }
-        top[0] = i32::from(sides[1]);
+        top[0] = of(sides[1]);
         top[1..=w].copy_from_slice(&row1[..w]);
     }
 }
