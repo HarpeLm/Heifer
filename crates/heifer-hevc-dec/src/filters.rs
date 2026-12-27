@@ -270,9 +270,8 @@ impl FilterContext<'_> {
 
 /// The thresholds of deblocking in a slice, by the mean `QpY` of the two sides of an edge, plus 64.
 struct Thresholds {
-    beta: [i16; 128],
-    /// For the boundary strengths 1 and 2.
-    tc: [[i16; 128]; 2],
+    /// β and tC of luma, for the boundary strengths 1 and 2.
+    luma: [[[i16; 2]; 128]; 2],
     /// For Cb and Cr, whose boundary strength is always 2.
     chroma_tc: [[i16; 128]; 2],
 }
@@ -285,12 +284,15 @@ impl Thresholds {
         let beta_offset = i32::from(slice.beta_offset_div2) << 1;
         let tc_offset = i32::from(slice.tc_offset_div2) << 1;
         let tc = |q: i32| tc_prime((q + tc_offset).clamp(0, 53));
+        let beta = by_qp(
+            &|q| beta_prime((q + beta_offset).clamp(0, 51)),
+            sps.bit_depth_luma,
+        );
         Self {
-            beta: by_qp(
-                &|q| beta_prime((q + beta_offset).clamp(0, 51)),
-                sps.bit_depth_luma,
-            ),
-            tc: [0, 2].map(|more| by_qp(&|q| tc(q + more), sps.bit_depth_luma)),
+            luma: [0, 2].map(|more| {
+                let tc = by_qp(&|q| tc(q + more), sps.bit_depth_luma);
+                std::array::from_fn(|i| [beta[i], tc[i]])
+            }),
             chroma_tc: [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset].map(|offset| {
                 let qp = |q| chroma_qp(q + i32::from(offset), sps.chroma_array_type());
                 by_qp(&|q| tc(qp(q) + 2), sps.bit_depth_chroma)
@@ -364,78 +366,55 @@ pub(crate) fn deblock<T: PlaneSample>(
         }
     }
     run_jobs(ctx, jobs, &mut (), |(), (c, first, rows)| {
-        if edges == Edges::Border {
-            if c > 0 {
-                deblock_chroma::<false, T>(
-                    c,
-                    rows,
-                    first,
-                    widths[c],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-            } else if ctx.sps.bit_depth_luma <= 10 {
-                deblock_luma::<false, T, i16>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-            } else {
-                deblock_luma::<false, T, i32>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-            }
-        } else if c == 0 {
-            // The filters do not overflow 16 bits up to 10 bits per sample.
-            if ctx.sps.bit_depth_luma <= 10 {
-                deblock_luma::<true, T, i16>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-                deblock_luma::<false, T, i16>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-            } else {
-                deblock_luma::<true, T, i32>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-                deblock_luma::<false, T, i32>(
-                    rows,
-                    first,
-                    widths[0],
-                    ctx,
-                    thresholds,
-                    has_no_filter,
-                );
-            }
+        let bit_depth = if c == 0 {
+            ctx.sps.bit_depth_luma
         } else {
-            deblock_chroma::<true, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
-            deblock_chroma::<false, T>(c, rows, first, widths[c], ctx, thresholds, has_no_filter);
-        }
+            ctx.sps.bit_depth_chroma
+        };
+        // The filters do not overflow 16 bits up to 10 bits per sample.
+        let filter = if bit_depth <= 10 {
+            deblock_rows::<T, i16>
+        } else {
+            deblock_rows::<T, i32>
+        };
+        let vertical = edges != Edges::Border;
+        filter(
+            c,
+            rows,
+            first,
+            widths[c],
+            ctx,
+            thresholds,
+            has_no_filter,
+            vertical,
+        );
     });
+}
+
+/// Filters the horizontal edges of the rows of component `c` from `first` on, after the vertical
+/// ones if `vertical`.
+#[allow(clippy::too_many_arguments)] // what the four filters take
+fn deblock_rows<T: PlaneSample, L: Lane>(
+    c: usize,
+    rows: &mut [T],
+    first: u32,
+    width: u32,
+    ctx: FilterContext<'_>,
+    thresholds: &[&Thresholds],
+    has_no_filter: bool,
+    vertical: bool,
+) {
+    if c == 0 {
+        if vertical {
+            deblock_luma::<true, T, L>(rows, first, width, ctx, thresholds, has_no_filter);
+        }
+        deblock_luma::<false, T, L>(rows, first, width, ctx, thresholds, has_no_filter);
+    } else {
+        if vertical {
+            deblock_chroma::<true, T, L>(c, rows, first, width, ctx, thresholds, has_no_filter);
+        }
+        deblock_chroma::<false, T, L>(c, rows, first, width, ctx, thresholds, has_no_filter);
+    }
 }
 
 /// Whether the edge between unit `p` (left/above) and unit `q` (the current block) at luma
@@ -504,260 +483,462 @@ fn deblock_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     let w4 = info.w4;
     let single_slice = info.slices.len() == 1;
 
-    // The filter of the four lines at a place of the edge grid.
-    let segment = |xq: u32, yq: u32| -> Option<Segment> {
-        let iq = (yq as usize >> 2) * w4 + (xq as usize >> 2);
+    // From a unit to the one on the other side of its edge.
+    let back = if VERTICAL { 1 } else { w4 };
+    // An intra picture that nothing divides, as photos are: all edges have the same strength.
+    let still = all_edges_filtered && single_slice && info.motion.is_empty();
+    // The thresholds β and tC of the four lines at a unit, 0 if they are not filtered.
+    let segment = |iq: usize| -> [i16; 2] {
         let edge = info.edges[iq];
         if edge & any_edge == 0 {
-            return None;
+            return [0; 2];
         }
-        if !all_edges_filtered {
-            let (xp, yp) = if VERTICAL { (xq - 1, yq) } else { (xq, yq - 1) };
-            if !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp) {
-                return None;
+        let ip = iq - back;
+        let (mut slice, mut bs) = (0, 2);
+        if !still {
+            if !all_edges_filtered {
+                let at = |i: usize| ((i % w4) as u32 * 4, (i / w4) as u32 * 4);
+                let ((xq, yq), (xp, yp)) = (at(iq), at(ip));
+                if !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp) {
+                    return [0; 2];
+                }
             }
+            bs = boundary_strength(info, ip, iq, edge & edge_bit != 0);
+            if bs == 0 {
+                return [0; 2];
+            }
+            slice = usize::from(info.slice[iq]);
         }
-        let ip = if VERTICAL { iq - 1 } else { iq - w4 };
-        let bs = boundary_strength(info, ip, iq, edge & edge_bit != 0);
-        if bs == 0 {
-            return None;
-        }
-        let slice = if single_slice {
-            0
-        } else {
-            usize::from(info.slice[iq])
-        };
-        let (table, qp) = (&thresholds[slice], mean_qp(info, ip, iq));
-        let beta = i32::from(table.beta[qp]);
-        let tc = i32::from(table.tc[usize::from(bs == 2)][qp]);
-        let (no_p, no_q) = if has_no_filter {
-            (info.no_filter[ip], info.no_filter[iq])
-        } else {
-            (false, false)
-        };
-        (beta != 0 && tc != 0).then_some(Segment {
-            beta,
-            tc,
-            no_p,
-            no_q,
-        })
+        thresholds[slice].luma[usize::from(bs == 2)][mean_qp(info, ip, iq)]
     };
+    // Whether samples before and after the edge at a unit keep their values.
+    let kept =
+        |iq: usize| [iq - back, iq].map(|i| info.no_filter.get(i).copied().unwrap_or_default());
 
     // Two segments at a time along the edges of the 8×8 grid.
-    let (y_start, x_start) = if VERTICAL {
-        (first, 8)
+    let (y_start, first_place) = if VERTICAL {
+        (first, 1)
     } else {
         ((first + 1).next_multiple_of(8), 0)
     };
+    let mut places = Places::<T, L>::default();
+    let mut padded = Vec::new();
+    let mut with_edge = vec![0; w4 / 2 + 1];
     for yq in (y_start..end).step_by(8) {
         let row = (yq as usize >> 2) * w4;
-        // Most places have no edge: whether the two segments of each have one.
         let near = &info.edges[row..row + w4];
         let far = match info.edges.get(row + w4..row + 2 * w4) {
             Some(far) if VERTICAL => far,
             _ => near,
         };
-        for xq in (x_start..w).step_by(8) {
-            let x4 = xq as usize >> 2;
-            let edges = near[x4] | if VERTICAL { far[x4] } else { near[x4 + 1] };
-            if edges & any_edge == 0 {
-                continue;
+        // Most places have no edge.
+        let mut with_edges = 0;
+        for (i, (near, far)) in near
+            .chunks_exact(2)
+            .zip(far.chunks_exact(2))
+            .enumerate()
+            .skip(first_place)
+        {
+            with_edge[with_edges] = i as u32;
+            let edges = near[0] | if VERTICAL { far[0] } else { near[1] };
+            with_edges += usize::from(edges & any_edge != 0);
+        }
+        let top = (yq - first) as usize - if VERTICAL { 0 } else { 4 };
+        let mut rows = &mut plane[top * stride..];
+        // Some bands end with half a row of the grid.
+        let short = rows.len() < 8 * stride;
+        if short {
+            padded.clear();
+            padded.extend_from_slice(rows);
+            padded.resize(8 * stride, T::default());
+            rows = &mut padded;
+        }
+        let mut count = 0;
+        for &place in &with_edge[..with_edges] {
+            let place = place as usize;
+            let iq = row + 2 * place;
+            let next = if VERTICAL { iq + w4 } else { iq + 1 };
+            let [a, b] = [
+                segment(iq),
+                if VERTICAL && short {
+                    [0; 2]
+                } else {
+                    segment(next)
+                },
+            ];
+            places.x[count] = 8 * place - if VERTICAL { 4 } else { 0 };
+            places.beta[count] = [a[0], b[0]];
+            places.tc[count] = [a[1], b[1]];
+            let filtered = (a[0].min(a[1]) | b[0].min(b[1])) != 0;
+            if has_no_filter && filtered {
+                let kept = [kept(iq), kept(next)];
+                if kept != [[false; 2]; 2] {
+                    places.kept.push((count, kept));
+                }
             }
-            let two = if VERTICAL {
-                [
-                    segment(xq, yq),
-                    (yq + 4 < end).then(|| segment(xq, yq + 4)).flatten(),
-                ]
-            } else {
-                [segment(xq, yq), segment(xq + 4, yq)]
-            };
-            if two.iter().all(Option::is_none) {
-                continue;
+            count += usize::from(filtered);
+            if count == PLACES {
+                places.filter::<VERTICAL>(count, rows, stride, max);
+                count = 0;
             }
-            let start = if VERTICAL {
-                (yq - first) as usize * stride + xq as usize - 4
-            } else {
-                (yq - first - 4) as usize * stride + xq as usize
-            };
-            let mut block = [[T::default(); 8]; 8];
-            for (to, row) in block.iter_mut().zip(plane[start..].chunks(stride)) {
-                to.copy_from_slice(&row[..8]);
+        }
+        places.filter::<VERTICAL>(count, rows, stride, max);
+        if short {
+            let rows = &mut plane[top * stride..];
+            rows.copy_from_slice(&padded[..rows.len()]);
+        }
+    }
+}
+
+/// Number of [`Places`] filtered together.
+const PLACES: usize = 32;
+
+/// Places of a row of the 8×8 grid with a luma edge: eight lines across it, half of them filtered
+/// by each segment (§8.7.2.5).
+///
+/// Each step of the filter goes through all places before the next one: the compiler turns these
+/// loops into vectors, and what the samples decide costs no mispredicted branch.
+struct Places<T, L> {
+    /// Column of the first sample of each.
+    x: [usize; PLACES],
+    /// Thresholds of the two segments, 0 for those that are not filtered.
+    beta: [[i16; 2]; PLACES],
+    tc: [[i16; 2]; PLACES],
+    /// Places with samples that keep their values, on the sides `p` and `q` of each segment.
+    kept: Vec<(usize, [[bool; 2]; 2])>,
+    /// The samples, by distance to the edge, `p3` to `q3`.
+    lines: [[[L; 8]; 8]; PLACES],
+    /// Samples on the way to `lines` and back, for vertical edges.
+    turned: [[[T; 64]; PLACES]; 2],
+    /// The largest changes by the strong filter, and by the normal one: of `p0` and `q0`, of `p1`,
+    /// and of `q1`.
+    strong: [[L; 8]; PLACES],
+    normal: [[[L; 8]; 3]; PLACES],
+}
+
+impl<T: PlaneSample, L: Lane> Default for Places<T, L> {
+    fn default() -> Self {
+        Self {
+            x: [0; PLACES],
+            beta: [[0; 2]; PLACES],
+            tc: [[0; 2]; PLACES],
+            kept: Vec::new(),
+            lines: [[[L::from(0); 8]; 8]; PLACES],
+            turned: [[[T::default(); 64]; PLACES]; 2],
+            strong: [[L::from(0); 8]; PLACES],
+            normal: [[[L::from(0); 8]; 3]; PLACES],
+        }
+    }
+}
+
+impl<T: PlaneSample, L: Lane> Places<T, L> {
+    /// Filters the first `count` places, in eight `rows` of samples.
+    fn filter<const VERTICAL: bool>(
+        &mut self,
+        count: usize,
+        rows: &mut [T],
+        stride: usize,
+        max: i32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let (x, lines) = (&self.x[..count], &mut self.lines[..count]);
+        let [turned, half] = &mut self.turned;
+        if VERTICAL {
+            load_turned(rows, stride, x, turned);
+            interleave(&turned[..count], half);
+            interleave(&half[..count], turned);
+            widen(turned, lines);
+        } else {
+            load(rows, stride, x, lines);
+        }
+        decide(
+            lines,
+            &self.beta,
+            &self.tc,
+            &mut self.strong,
+            &mut self.normal,
+        );
+        // The places that each filter changes.
+        let (mut strong, mut normal, mut changed) = ([0; PLACES], [0; PLACES], [0; PLACES]);
+        let mut counts = [0; 3];
+        for i in 0..count {
+            let on = |limits: &[L; 8]| limits[0].int() | limits[4].int() != 0;
+            let (on_strong, on_normal) = (on(&self.strong[i]), on(&self.normal[i][0]));
+            let on = [on_strong, on_normal, on_strong | on_normal];
+            for ((list, n), on) in [&mut strong, &mut normal, &mut changed]
+                .into_iter()
+                .zip(&mut counts)
+                .zip(on)
+            {
+                list[*n % PLACES] = i as u8;
+                *n += usize::from(on);
             }
-            if filter_luma::<VERTICAL, T, L>(&mut block, &two, max) {
-                for (row, from) in plane[start..].chunks_mut(stride).zip(&block) {
-                    row[..8].copy_from_slice(from);
+        }
+        filter_strong(lines, &strong[..counts[0]], &self.strong);
+        filter_normal(lines, &normal[..counts[1]], &self.normal, L::of(max));
+        for (i, kept) in self.kept.drain(..) {
+            for (y, row) in split::<T, 8>(rows, stride).into_iter().enumerate() {
+                for (k, &v) in row[self.x[i]..][..8].iter().enumerate() {
+                    let (distance, line) = if VERTICAL { (k, y) } else { (y, k) };
+                    if kept[line / 4][distance / 4] {
+                        lines[i][distance][line] = L::of(v.to_i32());
+                    }
                 }
             }
         }
-    }
-}
-
-/// How four lines across a luma edge are filtered.
-struct Segment {
-    beta: i32,
-    tc: i32,
-    /// Samples before (`p`) or after (`q`) the edge that keep their values.
-    no_p: bool,
-    no_q: bool,
-}
-
-/// Filters the eight lines across a luma edge in the middle of `block`, vertical or not, half of
-/// them by each segment (§8.7.2.5). Returns whether there was something to filter.
-#[inline(always)]
-fn filter_luma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
-    block: &mut [[T; 8]; 8],
-    segments: &[Option<Segment>; 2],
-    max: i32,
-) -> bool {
-    // The largest changes of the samples, 0 in the lines that a filter leaves as they are: by the
-    // strong filter, then by the normal one, whose second samples have their own on each side.
-    let mut strong = [0; 2];
-    let mut normal = [[0; 3]; 2];
-    for (i, s) in segments.iter().enumerate() {
-        let Some(s) = s else { continue };
-        let line = |k: usize| -> [i32; 8] {
-            if VERTICAL {
-                block[4 * i + k].map(T::to_i32)
-            } else {
-                block.each_ref().map(|row| row[4 * i + k].to_i32())
-            }
-        };
-        let (first, last) = (line(0), line(3));
-        let bends = |l: &[i32; 8]| {
-            (
-                (l[1] - 2 * l[2] + l[3]).abs(),
-                (l[6] - 2 * l[5] + l[4]).abs(),
-            )
-        };
-        let ((dp0, dq0), (dp3, dq3)) = (bends(&first), bends(&last));
-        if dp0 + dq0 + dp3 + dq3 >= s.beta {
-            continue;
-        }
-        let flat = |l: &[i32; 8], bend: i32| {
-            2 * bend < (s.beta >> 2)
-                && (l[0] - l[3]).abs() + (l[4] - l[7]).abs() < (s.beta >> 3)
-                && (l[3] - l[4]).abs() < ((5 * s.tc + 1) >> 1)
-        };
-        if flat(&first, dp0 + dq0) && flat(&last, dp3 + dq3) {
-            strong[i] = 2 * s.tc;
+        let changed = &changed[..counts[2]];
+        if VERTICAL {
+            narrow(lines, changed, turned);
+            interleave(&turned[..changed.len()], half);
+            interleave(&half[..changed.len()], turned);
+            store_turned(turned, changed, rows, stride, x);
         } else {
-            let side = (s.beta + (s.beta >> 1)) >> 3;
-            let second = |bend: i32| if bend < side { s.tc >> 1 } else { 0 };
-            normal[i] = [s.tc, second(dp0 + dp3), second(dq0 + dq3)];
+            store(lines, changed, rows, stride, x);
         }
     }
-    if strong == [0; 2] && normal == [[0; 3]; 2] {
-        return false;
-    }
+}
 
-    let mut lines = [[L::from(0); 8]; 8];
-    for (line, row) in lines.iter_mut().zip(block.iter()) {
-        for (o, &v) in line.iter_mut().zip(row) {
+/// The first rows of `stride` samples.
+#[inline(always)]
+fn split<T, const ROWS: usize>(rows: &[T], stride: usize) -> [&[T]; ROWS] {
+    let mut rows = rows.chunks_exact(stride);
+    std::array::from_fn(|_| rows.next().expect("enough rows"))
+}
+
+#[inline(always)]
+fn split_mut<T, const ROWS: usize>(rows: &mut [T], stride: usize) -> [&mut [T]; ROWS] {
+    let mut rows = rows.chunks_exact_mut(stride);
+    std::array::from_fn(|_| rows.next().expect("enough rows"))
+}
+
+/// Reads the samples on both sides of horizontal edges.
+#[inline(never)]
+fn load<T: PlaneSample, L: Lane, const ROWS: usize>(
+    rows: &[T],
+    stride: usize,
+    x: &[usize],
+    lines: &mut [[[L; 8]; ROWS]],
+) {
+    let rows: [_; ROWS] = split(rows, stride);
+    for (&x, lines) in x.iter().zip(lines) {
+        for (row, line) in rows.iter().zip(lines) {
+            for (o, &v) in line.iter_mut().zip(&row[x..x + 8]) {
+                *o = L::of(v.to_i32());
+            }
+        }
+    }
+}
+
+/// Reads eight rows of samples across vertical edges and does the first of the three rounds of
+/// their transposition, each of which takes one sample of the first half and one of the last in
+/// turn.
+#[inline(never)]
+fn load_turned<T: PlaneSample, const N: usize>(
+    rows: &[T],
+    stride: usize,
+    x: &[usize],
+    to: &mut [[T; N]],
+) {
+    let rows: [_; 8] = split(rows, stride);
+    let width = N / 8;
+    for (&x, to) in x.iter().zip(to) {
+        for (i, to) in to.chunks_exact_mut(2 * width).enumerate() {
+            let (a, b) = (&rows[i][x..x + width], &rows[i + 4][x..x + width]);
+            for k in 0..width {
+                (to[2 * k], to[2 * k + 1]) = (a[k], b[k]);
+            }
+        }
+    }
+}
+
+/// Another round.
+#[inline(never)]
+fn interleave<T: PlaneSample, const N: usize>(squares: &[[T; N]], to: &mut [[T; N]]) {
+    for (square, to) in squares.iter().zip(to) {
+        for k in 0..N / 2 {
+            (to[2 * k], to[2 * k + 1]) = (square[k], square[N / 2 + k]);
+        }
+    }
+}
+
+#[inline(never)]
+fn widen<T: PlaneSample, L: Lane, const N: usize, const D: usize>(
+    squares: &[[T; N]],
+    lines: &mut [[[L; 8]; D]],
+) {
+    for (square, lines) in squares.iter().zip(lines) {
+        for (o, &v) in lines.as_flattened_mut().iter_mut().zip(square) {
             *o = L::of(v.to_i32());
         }
     }
-    if VERTICAL {
-        lines = transpose8x8(lines);
+}
+
+/// The first round of the way back.
+#[inline(never)]
+fn narrow<T: PlaneSample, L: Lane>(lines: &[[[L; 8]; 8]], places: &[u8], squares: &mut [[T; 64]]) {
+    for (&i, square) in places.iter().zip(squares) {
+        let from = lines[usize::from(i)].as_flattened();
+        for k in 0..32 {
+            (square[2 * k], square[2 * k + 1]) = (
+                T::from_in_range(from[k].int()),
+                T::from_in_range(from[32 + k].int()),
+            );
+        }
     }
-    let before = lines;
-    if strong != [0; 2] {
-        filter_strong(&mut lines, by_line(strong));
+}
+
+#[inline(never)]
+fn store_turned<T: PlaneSample>(
+    squares: &[[T; 64]],
+    places: &[u8],
+    rows: &mut [T],
+    stride: usize,
+    x: &[usize],
+) {
+    let mut rows: [_; 8] = split_mut(rows, stride);
+    for (&i, square) in places.iter().zip(squares) {
+        let x = x[usize::from(i)];
+        for (row, from) in rows.iter_mut().zip(square.as_chunks::<8>().0) {
+            row[x..x + 8].copy_from_slice(from);
+        }
     }
-    if normal != [[0; 3]; 2] {
-        let limits = [0, 1, 2].map(|k| by_line(normal.map(|n| n[k])));
-        filter_normal(&mut lines, limits, L::of(max));
-    }
-    for (i, s) in segments.iter().enumerate() {
-        let Some(s) = s else { continue };
-        for (side, kept) in [s.no_p, s.no_q].into_iter().enumerate() {
-            if kept {
-                for (line, before) in lines.iter_mut().zip(&before).skip(4 * side).take(4) {
-                    line[4 * i..][..4].copy_from_slice(&before[4 * i..][..4]);
-                }
+}
+
+#[inline(never)]
+fn store<T: PlaneSample, L: Lane>(
+    lines: &[[[L; 8]; 8]],
+    places: &[u8],
+    rows: &mut [T],
+    stride: usize,
+    x: &[usize],
+) {
+    let mut rows: [_; 8] = split_mut(rows, stride);
+    for &i in places {
+        let (lines, x) = (&lines[usize::from(i)], x[usize::from(i)]);
+        for (row, line) in rows[1..7].iter_mut().zip(&lines[1..7]) {
+            for (o, &v) in row[x..x + 8].iter_mut().zip(line) {
+                *o = T::from_in_range(v.int());
             }
         }
     }
-    if VERTICAL {
-        lines = transpose8x8(lines);
-    }
-    for (row, line) in block.iter_mut().zip(&lines) {
-        for (o, &v) in row.iter_mut().zip(line) {
-            *o = T::from_in_range(v.int());
+}
+
+/// Chooses the filter of each segment from its first and last lines (§8.7.2.5.6).
+#[inline(never)]
+fn decide<L: Lane>(
+    lines: &[[[L; 8]; 8]],
+    beta: &[[i16; 2]],
+    tc: &[[i16; 2]],
+    strong: &mut [[L; 8]],
+    normal: &mut [[[L; 8]; 3]],
+) {
+    // What the first or the last line of each segment has, for all its lines.
+    let first = |v: [L; 8]| [v[0], v[0], v[0], v[0], v[4], v[4], v[4], v[4]];
+    let last = |v: [L; 8]| [v[3], v[3], v[3], v[3], v[7], v[7], v[7], v[7]];
+    let zero = L::from(0);
+    let abs = |v: L| v.max(zero - v);
+    for ((((lines, beta), tc), strong), normal) in
+        lines.iter().zip(beta).zip(tc).zip(strong).zip(normal)
+    {
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = lines;
+        let (beta, tc) = (by_line::<L>(*beta), by_line::<L>(*tc));
+        let [mut dp, mut dq, mut rough] = [[zero; 8]; 3];
+        for k in 0..8 {
+            dp[k] = abs(p2[k] - p1[k] - p1[k] + p0[k]);
+            dq[k] = abs(q2[k] - q1[k] - q1[k] + q0[k]);
+            // Above 0 if the line is not flat.
+            let bend = dp[k] + dq[k];
+            let slope = abs(p3[k] - p0[k]) + abs(q0[k] - q3[k]);
+            let step = abs(p0[k] - q0[k]);
+            let limit = (L::from(5) * tc[k] + L::from(1)) >> 1;
+            rough[k] = (bend + bend - (beta[k] >> 2))
+                .max(slope - (beta[k] >> 3))
+                .max(step - limit);
+        }
+        let (dp0, dp3, dq0, dq3) = (first(dp), last(dp), first(dq), last(dq));
+        let (rough0, rough3) = (first(rough), last(rough));
+        for k in 0..8 {
+            let (dp, dq) = (dp0[k] + dp3[k], dq0[k] + dq3[k]);
+            let tc = if dp + dq < beta[k] { tc[k] } else { zero };
+            let flat = rough0[k].max(rough3[k]) < zero;
+            let side = (beta[k] + (beta[k] >> 1)) >> 3;
+            strong[k] = if flat { tc + tc } else { zero };
+            let tc = if flat { zero } else { tc };
+            normal[0][k] = tc;
+            normal[1][k] = if dp < side { tc >> 1 } else { zero };
+            normal[2][k] = if dq < side { tc >> 1 } else { zero };
         }
     }
-    true
 }
 
 /// The value of each segment for its four lines. They are small enough for any lane.
 #[inline(always)]
-fn by_line<L: Lane>(of: [i32; 2]) -> [L; 8] {
-    let [a, b] = of.map(|v| L::from(v as i16));
-    [a, a, a, a, b, b, b, b]
+fn by_line<L: Lane>(of: [i16; 2]) -> [L; 8] {
+    let mut lines = [L::from(0); 8];
+    for k in 0..4 {
+        (lines[k], lines[4 + k]) = (of[0].into(), of[1].into());
+    }
+    lines
 }
 
-/// The strong filter (§8.7.2.5.7) of the lines given by distance to the edge, `p3` to `q3`, which
-/// changes samples by `limit` at most.
-#[inline(always)]
-fn filter_strong<L: Lane>(lines: &mut [[L; 8]; 8], limit: [L; 8]) {
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = *lines;
+/// The strong filter (§8.7.2.5.7) of `places`, which changes samples by their limit at most, 0 in
+/// the segments that it leaves alone.
+#[inline(never)]
+fn filter_strong<L: Lane>(lines: &mut [[[L; 8]; 8]], places: &[u8], limits: &[[L; 8]; PLACES]) {
     let (two, three, four) = (L::from(2), L::from(3), L::from(4));
-    for k in 0..8 {
-        let (edge, limit) = (p0[k] + q0[k], limit[k]);
-        let near = |v: L, f: L| f.max(v - limit).min(v + limit);
-        let (p, q) = (p1[k] + edge, q1[k] + edge);
-        lines[1][k] = near(p2[k], (two * p3[k] + three * p2[k] + p + four) >> 3);
-        lines[2][k] = near(p1[k], (p2[k] + p + two) >> 2);
-        lines[3][k] = near(p0[k], (p2[k] + two * p + q1[k] + four) >> 3);
-        lines[4][k] = near(q0[k], (p1[k] + two * q + q2[k] + four) >> 3);
-        lines[5][k] = near(q1[k], (q + q2[k] + two) >> 2);
-        lines[6][k] = near(q2[k], (q + three * q2[k] + two * q3[k] + four) >> 3);
+    for &i in places {
+        let i = usize::from(i) % PLACES;
+        let (lines, limit) = (&mut lines[i], &limits[i]);
+        let [p3, p2, p1, p0, q0, q1, q2, q3] = *lines;
+        for k in 0..8 {
+            let (edge, limit) = (p0[k] + q0[k], limit[k]);
+            let near = |v: L, f: L| f.max(v - limit).min(v + limit);
+            let (p, q) = (p1[k] + edge, q1[k] + edge);
+            lines[1][k] = near(p2[k], (two * p3[k] + three * p2[k] + p + four) >> 3);
+            lines[2][k] = near(p1[k], (p2[k] + p + two) >> 2);
+            lines[3][k] = near(p0[k], (p2[k] + two * p + q1[k] + four) >> 3);
+            lines[4][k] = near(q0[k], (p1[k] + two * q + q2[k] + four) >> 3);
+            lines[5][k] = near(q1[k], (q + q2[k] + two) >> 2);
+            lines[6][k] = near(q2[k], (q + three * q2[k] + two * q3[k] + four) >> 3);
+        }
     }
 }
 
-/// The normal filter (§8.7.2.5.7) of the lines given by distance to the edge. `limits` are the
-/// largest changes of `p0` and `q0`, of `p1`, and of `q1`.
-#[inline(always)]
-fn filter_normal<L: Lane>(lines: &mut [[L; 8]; 8], limits: [[L; 8]; 3], max: L) {
-    let [_, p2, p1, p0, q0, q1, q2, _] = *lines;
-    let [tc, tc_p, tc_q] = limits;
+/// The normal filter (§8.7.2.5.7) of `places`. `limits` are the largest changes of `p0` and `q0`,
+/// of `p1`, and of `q1`, 0 in the segments that it leaves alone.
+#[inline(never)]
+fn filter_normal<L: Lane>(
+    lines: &mut [[[L; 8]; 8]],
+    places: &[u8],
+    limits: &[[[L; 8]; 3]; PLACES],
+    max: L,
+) {
     let (zero, one) = (L::from(0), L::from(1));
-    for k in 0..8 {
-        let delta = (L::from(9) * (q0[k] - p0[k]) - L::from(3) * (q1[k] - p1[k]) + L::from(8)) >> 4;
-        // A line with a larger step is a real edge.
-        let step = L::from(10) * tc[k];
-        let on = delta < step && zero - delta < step;
-        let within = |v: L, limit: L| {
-            let v = v.max(zero - limit).min(limit);
-            if on { v } else { zero }
-        };
-        let change = within(delta, tc[k]);
-        let dp = (((p2[k] + p0[k] + one) >> 1) - p1[k] + change) >> 1;
-        let dq = (((q2[k] + q0[k] + one) >> 1) - q1[k] - change) >> 1;
-        lines[2][k] = (p1[k] + within(dp, tc_p[k])).max(zero).min(max);
-        lines[3][k] = (p0[k] + change).max(zero).min(max);
-        lines[4][k] = (q0[k] - change).max(zero).min(max);
-        lines[5][k] = (q1[k] + within(dq, tc_q[k])).max(zero).min(max);
+    for &i in places {
+        let i = usize::from(i) % PLACES;
+        let (lines, [tc, tc_p, tc_q]) = (&mut lines[i], &limits[i]);
+        let [_, p2, p1, p0, q0, q1, q2, _] = *lines;
+        for k in 0..8 {
+            let delta =
+                (L::from(9) * (q0[k] - p0[k]) - L::from(3) * (q1[k] - p1[k]) + L::from(8)) >> 4;
+            // A line with a larger step is a real edge.
+            let step = L::from(10) * tc[k];
+            let on = delta < step && zero - delta < step;
+            let within = |v: L, limit: L| {
+                let v = v.max(zero - limit).min(limit);
+                if on { v } else { zero }
+            };
+            let change = within(delta, tc[k]);
+            let dp = (((p2[k] + p0[k] + one) >> 1) - p1[k] + change) >> 1;
+            let dq = (((q2[k] + q0[k] + one) >> 1) - q1[k] - change) >> 1;
+            lines[2][k] = (p1[k] + within(dp, tc_p[k])).max(zero).min(max);
+            lines[3][k] = (p0[k] + change).max(zero).min(max);
+            lines[4][k] = (q0[k] - change).max(zero).min(max);
+            lines[5][k] = (q1[k] + within(dq, tc_q[k])).max(zero).min(max);
+        }
     }
-}
-
-/// Swaps rows and columns, in three rounds of interleaving that are one instruction each.
-#[inline(always)]
-fn transpose8x8<L: Copy>(m: [[L; 8]; 8]) -> [[L; 8]; 8] {
-    let round = |m: [[L; 8]; 8]| {
-        let low = |a: [L; 8], b: [L; 8]| [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]];
-        let high = |a: [L; 8], b: [L; 8]| [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]];
-        [
-            low(m[0], m[4]),
-            high(m[0], m[4]),
-            low(m[1], m[5]),
-            high(m[1], m[5]),
-            low(m[2], m[6]),
-            high(m[2], m[6]),
-            low(m[3], m[7]),
-            high(m[3], m[7]),
-        ]
-    };
-    round(round(round(m)))
 }
 
 /// The mean `QpY` of two units, rounded up, as [`Thresholds`] count it.
@@ -766,9 +947,9 @@ fn mean_qp(info: &FilterInfo, ip: usize, iq: usize) -> usize {
     (((i32::from(info.qp_y[iq]) + i32::from(info.qp_y[ip]) + 1) >> 1) + 64) as usize & 127
 }
 
-/// Applies the chroma deblocking filter across vertical (`VERTICAL`) or horizontal edges of the
-/// rows of component `c` from `first` on.
-fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
+/// Applies the chroma deblocking filter (§8.7.2.5.5) across vertical (`VERTICAL`) or horizontal
+/// edges of the rows of component `c` from `first` on, several places of the 8×8 grid at a time.
+fn deblock_chroma<const VERTICAL: bool, T: PlaneSample, L: Lane>(
     c: usize,
     plane: &mut [T],
     first: u32,
@@ -785,92 +966,240 @@ fn deblock_chroma<const VERTICAL: bool, T: PlaneSample>(
         ..
     } = ctx;
     let (sw, sh) = sps.chroma_subsampling();
-    let stride = cw as usize;
-    let end = first + (plane.len() / stride) as u32;
-    let bit_depth = i32::from(sps.bit_depth_chroma);
-    let max = (1 << bit_depth) - 1;
+    let (width, sw, sh) = (cw as usize, sw as usize, sh as usize);
+    let max = (1 << sps.bit_depth_chroma) - 1;
     let edge_bit = if VERTICAL { 1 } else { 2 };
     let any_edge = edge_bit | (edge_bit << 2);
     let all_edges_filtered = ctx.single_area();
-    let unit_y = (4 / sh).max(1) as usize;
-    let unit_x = (4 / sw).max(1) as usize;
+    let w4 = info.w4;
+    let back = if VERTICAL { 1 } else { w4 };
+    let still = all_edges_filtered && info.slices.len() == 1 && info.motion.is_empty();
 
-    let (yc_start, yc_step, xc_start, xc_step) = if VERTICAL {
-        (first, unit_y, 8, 8)
-    } else {
-        ((first + 1).next_multiple_of(8), 8, 0, unit_x)
+    // The threshold tC of the lines at a unit, 0 if they are not filtered.
+    let threshold = |iq: usize| -> i16 {
+        if info.edges[iq] & any_edge == 0 {
+            return 0;
+        }
+        let ip = iq - back;
+        let mut slice = 0;
+        if !still {
+            let at = |i: usize| ((i % w4) as u32 * 4, (i / w4) as u32 * 4);
+            let ((xq, yq), (xp, yp)) = (at(iq), at(ip));
+            // Chroma is only filtered across edges of intra blocks (bS = 2).
+            if !(info.intra[ip] || info.intra[iq])
+                || !(all_edges_filtered || edge_filtered(info, sps, pps, layout, xq, yq, xp, yp))
+            {
+                return 0;
+            }
+            slice = usize::from(info.slice[iq]);
+        }
+        thresholds[slice].chroma_tc[c - 1][mean_qp(info, ip, iq)]
     };
-    {
-        // Chroma edges lie on an 8×8 grid of chroma samples, traversed row-major in 4×4-luma groups.
-        for yc in (yc_start..end).step_by(yc_step) {
-            let y_count = if VERTICAL {
-                (end - yc).min(unit_y as u32) as usize
+
+    // Units of 4×4 luma samples along the eight lines of a place, from one of its lines on.
+    let units = 2 * if VERTICAL { sh } else { sw };
+    let next = if VERTICAL { w4 } else { 1 };
+    // Rows that the filter reads.
+    let height = if VERTICAL { 8 } else { 4 };
+    let stride = width.next_multiple_of(8);
+    let mut padded = Vec::new();
+
+    let mut x = [0; PLACES];
+    let mut tc = [[[0; 4]; 2]; PLACES];
+    let mut lines = [[[L::from(0); 8]; 4]; PLACES];
+    let mut limits = [[[L::from(0); 8]; 2]; PLACES];
+    let all: [u8; PLACES] = std::array::from_fn(|i| i as u8);
+    let mut turned = [[[T::default(); 32]; PLACES]; 2];
+    let mut filter = |x: &[usize], tc: &[[[i16; 4]; 2]], rows: &mut [T], stride: usize| {
+        if x.is_empty() {
+            return;
+        }
+        let [turned, half] = &mut turned;
+        if VERTICAL {
+            load_turned(rows, stride, x, turned);
+            interleave(&turned[..x.len()], half);
+            interleave(&half[..x.len()], turned);
+            widen(turned, &mut lines[..x.len()]);
+        } else {
+            load(rows, stride, x, &mut lines);
+        }
+        by_pair(tc, &mut limits);
+        filter_chroma(&mut lines, &all[..x.len()], &limits, L::of(max));
+        if VERTICAL {
+            let mut pairs = [[T::default(); 16]; PLACES];
+            narrow_pairs(&lines[..x.len()], &mut pairs);
+            store_pairs(&pairs, rows, stride, x);
+        } else {
+            store_middle(&lines, rows, stride, x);
+        }
+    };
+
+    let end = first as usize + plane.len() / width;
+    let first = first as usize;
+    let start = if VERTICAL {
+        first
+    } else {
+        (first + 1).next_multiple_of(8)
+    };
+    let mut marks = vec![0; w4];
+    for yc in (start..end).step_by(8) {
+        let row = yc * sh / 4 * w4;
+        // The units that the picture has here.
+        let here = if VERTICAL {
+            units.min(((end - yc) * sh).div_ceil(4))
+        } else {
+            1
+        };
+        marks.fill(0);
+        for u in 0..here {
+            for (mark, &edges) in marks.iter_mut().zip(&info.edges[row + u * w4..][..w4]) {
+                *mark |= edges & any_edge;
+            }
+        }
+        let top = yc - first - if VERTICAL { 0 } else { 2 };
+        let rows = &mut plane[top * width..];
+        let rows_here = (rows.len() / width).min(height);
+        // The filter reads whole places.
+        let whole = rows_here == height && stride == width;
+        if !whole {
+            padded.clear();
+            for row in rows.chunks_exact(width).take(rows_here) {
+                padded.extend_from_slice(row);
+                padded.resize(padded.len().next_multiple_of(stride), T::default());
+            }
+            padded.resize(height * stride, T::default());
+        }
+        let mut count = 0;
+        for (place, marks) in marks.chunks(2 * sw).enumerate().skip(usize::from(VERTICAL)) {
+            let on = if VERTICAL {
+                marks[0]
             } else {
-                1
+                marks.iter().fold(0, |a, b| a | b)
             };
-            for xc in (xc_start..cw).step_by(xc_step) {
-                let x_count = if VERTICAL {
-                    1
-                } else {
-                    (cw - xc).min(unit_x as u32) as usize
-                };
-                let (xq, yq) = (xc * sw, yc * sh);
-                let (xp, yp) = if VERTICAL { (xq - 1, yq) } else { (xq, yq - 1) };
-                let iq = info.at(xq, yq);
-                if info.edges[iq] & any_edge == 0
-                    || (!all_edges_filtered
-                        && !edge_filtered(info, sps, pps, layout, xq, yq, xp, yp))
-                {
-                    continue;
+            if on == 0 {
+                continue;
+            }
+            let iq = row + 2 * sw * place;
+            let of = |u: usize| if VERTICAL { u < here } else { u < marks.len() };
+            let mut limits = [0; 4];
+            for (k, limit) in limits.iter_mut().enumerate() {
+                let u = k * units / 4;
+                if of(u) {
+                    *limit = threshold(iq + u * next);
                 }
-                let ip = info.at(xp, yp);
-                // Chroma is only filtered across edges of intra blocks (bS = 2).
-                if !info.intra[ip] && !info.intra[iq] {
-                    continue;
-                }
-                let slice = usize::from(info.slice[iq]);
-                let tc = i32::from(thresholds[slice].chroma_tc[c - 1][mean_qp(info, ip, iq)]);
-                if tc == 0 {
-                    continue;
-                }
-                let (no_p, no_q) = if has_no_filter {
-                    (info.no_filter[ip], info.no_filter[iq])
-                } else {
-                    (false, false)
-                };
-                if VERTICAL {
-                    for dy in 0..y_count {
-                        let base = ((yc - first) as usize + dy) * stride + (xc as usize - 2);
-                        let s = &plane[base..base + 4];
-                        let (p1, p0, q0, q1) =
-                            (s[0].to_i32(), s[1].to_i32(), s[2].to_i32(), s[3].to_i32());
-                        let delta = ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
-                        if !no_p {
-                            plane[base + 1] = T::from_clamped(p0 + delta, max);
-                        }
-                        if !no_q {
-                            plane[base + 2] = T::from_clamped(q0 - delta, max);
-                        }
-                    }
-                } else {
-                    let base = (yc - first - 2) as usize * stride + xc as usize;
-                    let (p1, rest) = plane[base..].split_at_mut(stride);
-                    let (p0, rest) = rest.split_at_mut(stride);
-                    let (q0, q1) = rest.split_at_mut(stride);
-                    let p = p1[..x_count].iter().zip(&mut p0[..x_count]);
-                    let q = q0[..x_count].iter_mut().zip(&q1[..x_count]);
-                    for ((p1, p0), (q0, q1)) in p.zip(q) {
-                        let (p, q) = (p0.to_i32(), q0.to_i32());
-                        let delta = (((q - p) << 2) + p1.to_i32() - q1.to_i32() + 4) >> 3;
-                        let delta = delta.clamp(-tc, tc);
-                        if !no_p {
-                            *p0 = T::from_clamped(p + delta, max);
-                        }
-                        if !no_q {
-                            *q0 = T::from_clamped(q - delta, max);
+            }
+            if limits == [0; 4] {
+                continue;
+            }
+            x[count] = 8 * place - if VERTICAL { 2 } else { 0 };
+            tc[count] = [limits; 2];
+            if has_no_filter {
+                for (k, back) in [back, 0].into_iter().enumerate() {
+                    for (j, limit) in tc[count][k].iter_mut().enumerate() {
+                        let u = j * units / 4;
+                        if of(u) && info.no_filter[iq + u * next - back] {
+                            *limit = 0;
                         }
                     }
                 }
+            }
+            count += 1;
+            if count == PLACES {
+                filter(
+                    &x,
+                    &tc,
+                    if whole { &mut *rows } else { &mut padded },
+                    stride,
+                );
+                count = 0;
+            }
+        }
+        filter(
+            &x[..count],
+            &tc,
+            if whole { &mut *rows } else { &mut padded },
+            stride,
+        );
+        if !whole {
+            for (row, from) in rows
+                .chunks_exact_mut(width)
+                .zip(padded.chunks_exact(stride))
+                .take(rows_here)
+            {
+                row.copy_from_slice(&from[..width]);
+            }
+        }
+    }
+}
+
+/// Gives each of the eight lines the value of its pair.
+#[inline(never)]
+fn by_pair<L: Lane>(pairs: &[[[i16; 4]; 2]], lines: &mut [[[L; 8]; 2]]) {
+    for (pairs, lines) in pairs.iter().zip(lines) {
+        for (pairs, lines) in pairs.iter().zip(lines) {
+            for k in 0..4 {
+                (lines[2 * k], lines[2 * k + 1]) = (pairs[k].into(), pairs[k].into());
+            }
+        }
+    }
+}
+
+/// The chroma filter of `p1` to `q1` at `places`, which changes `p0` and `q0` by their limits at
+/// most. Without a list, LLVM would make vectors of several places, sample by sample.
+#[inline(never)]
+fn filter_chroma<L: Lane>(
+    lines: &mut [[[L; 8]; 4]; PLACES],
+    places: &[u8],
+    limits: &[[[L; 8]; 2]; PLACES],
+    max: L,
+) {
+    let (zero, four) = (L::from(0), L::from(4));
+    for &i in places {
+        let i = usize::from(i) % PLACES;
+        let (lines, [limit_p, limit_q]) = (&mut lines[i], &limits[i]);
+        let [p1, p0, q0, q1] = *lines;
+        for k in 0..8 {
+            let delta = (four * (q0[k] - p0[k]) + p1[k] - q1[k] + four) >> 3;
+            let within = |limit: L| delta.max(zero - limit).min(limit);
+            lines[1][k] = (p0[k] + within(limit_p[k])).max(zero).min(max);
+            lines[2][k] = (q0[k] - within(limit_q[k])).max(zero).min(max);
+        }
+    }
+}
+
+/// `p0` and `q0` of each line in turn.
+#[inline(never)]
+fn narrow_pairs<T: PlaneSample, L: Lane>(lines: &[[[L; 8]; 4]], pairs: &mut [[T; 16]]) {
+    for ([_, p0, q0, _], pairs) in lines.iter().zip(pairs) {
+        for k in 0..8 {
+            (pairs[2 * k], pairs[2 * k + 1]) =
+                (T::from_in_range(p0[k].int()), T::from_in_range(q0[k].int()));
+        }
+    }
+}
+
+#[inline(never)]
+fn store_pairs<T: PlaneSample>(pairs: &[[T; 16]], rows: &mut [T], stride: usize, x: &[usize]) {
+    let mut rows: [_; 8] = split_mut(rows, stride);
+    for (&x, pairs) in x.iter().zip(pairs) {
+        for (row, pair) in rows.iter_mut().zip(pairs.as_chunks::<2>().0) {
+            row[x + 1..x + 3].copy_from_slice(pair);
+        }
+    }
+}
+
+#[inline(never)]
+fn store_middle<T: PlaneSample, L: Lane>(
+    lines: &[[[L; 8]; 4]],
+    rows: &mut [T],
+    stride: usize,
+    x: &[usize],
+) {
+    let [_, p0, q0, _] = split_mut(rows, stride);
+    for (&x, lines) in x.iter().zip(lines) {
+        for (row, line) in [&mut *p0, &mut *q0].into_iter().zip(&lines[1..3]) {
+            for (o, &v) in row[x..x + 8].iter_mut().zip(line) {
+                *o = T::from_in_range(v.int());
             }
         }
     }
