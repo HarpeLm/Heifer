@@ -279,18 +279,9 @@ fn warp_vertical_same(
 ) {
     let mut s = s + 512;
     for (out, rows) in out.iter_mut().zip(rows.windows(8)) {
-        let rows: &[[i16; 8]; 8] = rows.try_into().expect("8 rows");
         let taps = &WARP_TAPS[(s >> 10 & 255) as usize];
         s += delta;
-        let mut sums = [round; 8];
-        for t in 0..8 {
-            for k in 0..8 {
-                sums[k] = sums[k].mla(rows[t][k], taps[t].into());
-            }
-        }
-        for k in 0..8 {
-            out[k] = sums[k].shift(0, shift);
-        }
+        vertical_by::<8, 8, 8>(rows, taps, round, shift, std::slice::from_mut(out));
     }
 }
 
@@ -644,19 +635,6 @@ fn filter_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
     }
 }
 
-/// [`filter_row`] kept out of line. 10-bit rows of 8 stay scalar when this is inlined.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-#[inline(never)]
-fn filter_row_outlined<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
-    v: &[&[S; W]; T],
-    taps: &[u8; T],
-    start: S::Acc,
-    shift: u32,
-    out: &mut [i16; W],
-) {
-    filter_row::<S, W, T, SIGNS>(v, taps, start, shift, out);
-}
-
 /// A filter along rows, or along columns if `DOWN`, of samples as they are in a frame: the sums of
 /// the `T` half taps in the middle of `taps` and of `round`, shifted by `shift`.
 #[inline(never)]
@@ -668,35 +646,55 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
     shift: u32,
     out: &mut [[i16; W]],
 ) {
+    let taps = *middle::<_, T>(taps);
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+    if size_of::<S>() == 2 {
+        let signed: [i16; T] = std::array::from_fn(|t| {
+            let minus = SIGNS >> (t + (8 - T) / 2) & 1 != 0;
+            let tap = i16::from(taps[t]);
+            if minus { -tap } else { tap }
+        });
+        let (taps, all) = (pairs::taps(&signed), std::hint::black_box(-1));
+        filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+            pairs::row(|t| v[t], S::to_i16, T, &taps, all, (round, shift), out);
+        });
+        return;
+    }
+    let start = S::Acc::new(round);
     // The shifts of 8-bit samples: before a vertical filter, and of one filter alone.
     match shift {
         2 if size_of::<S>() == 1 => {
-            filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, 2, out);
+            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                filter_row::<S, W, T, SIGNS>(v, &taps, start, 2, out);
+            });
         }
         6 if size_of::<S>() == 1 => {
-            filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, 6, out);
+            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                filter_row::<S, W, T, SIGNS>(v, &taps, start, 6, out);
+            });
         }
-        _ => filter_by::<S, W, T, SIGNS, DOWN>(src, stride, taps, round, shift, out),
+        _ => {
+            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                filter_row::<S, W, T, SIGNS>(v, &taps, start, shift, out);
+            });
+        }
     }
 }
 
+/// Calls `row` with the samples of each row of `out`: those of each of the `T` taps.
 #[inline(always)]
-fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
+fn filter_by<S: Sample, const W: usize, const T: usize, const DOWN: bool>(
     src: &[S],
     stride: usize,
-    taps: &[u8; 8],
-    round: i32,
-    shift: u32,
     out: &mut [[i16; W]],
+    filter_row: impl Fn(&[&[S; W]; T], &mut [i16; W]),
 ) {
-    let taps = *middle::<_, T>(taps);
-    let start = S::Acc::new(round);
     // Rows found by a product: `chunks()` starts with a division.
     if DOWN {
         let row = |r: usize| src.get(r * stride..).and_then(|row| row.first_chunk());
         let mut v: [&[S; W]; T] = std::array::from_fn(|t| row(t).expect("T - 1 more rows"));
         for (r, out) in out.iter_mut().enumerate() {
-            filter_row_for::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
+            filter_row(&v, out);
             if let Some(next) = row(r + T) {
                 v.copy_within(1.., 0);
                 v[T - 1] = next;
@@ -706,25 +704,9 @@ fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const D
         for (r, out) in out.iter_mut().enumerate() {
             let row = &src[r * stride..][..W + T - 1];
             let v = std::array::from_fn(|t| row[t..].first_chunk().expect("T - 1 more samples"));
-            filter_row_for::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
+            filter_row(&v, out);
         }
     }
-}
-
-#[inline(always)]
-fn filter_row_for<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
-    v: &[&[S; W]; T],
-    taps: &[u8; T],
-    start: S::Acc,
-    shift: u32,
-    out: &mut [i16; W],
-) {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-    if W == 8 && size_of::<S>() == 2 {
-        filter_row_outlined::<S, W, T, SIGNS>(v, taps, start, shift, out);
-        return;
-    }
-    filter_row::<S, W, T, SIGNS>(v, taps, start, shift, out);
 }
 
 /// [`filter()`] with the kernel for `taps`.
@@ -764,6 +746,7 @@ fn vertical<S: Sample, const W: usize, const N: usize, const T: usize>(
     }
 }
 
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
 #[inline(always)]
 fn vertical_by<const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
@@ -774,23 +757,6 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
 ) {
     for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
         let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
-        // Keep the sign extension next to each multiply. Hoisting it out of the row loop
-        // hides the 16-bit operands from LLVM, which then uses pmuludq instead of pmaddwd.
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-        let taps = std::hint::black_box(taps);
-        // Rows of 32 and more keep a chunk loop, and that loop widens with pmuludq.
-        // An outlined 8-wide kernel is compiled like the 8-wide rows, which use pmaddwd.
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-        if N == 8 && W >= 32 {
-            for (k, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                let cols = std::array::from_fn(|t| {
-                    let col: &[i16; 8] = &rows[t].as_chunks().0[k];
-                    col
-                });
-                vertical_eight::<T>(&cols, taps, round, shift, out);
-            }
-            continue;
-        }
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             // Compilers do better with the rounding here than after the sums.
             let mut acc = [round; N];
@@ -807,24 +773,107 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
     }
 }
 
-/// Eight columns of a vertical filter. Out of line so that LLVM keeps the packed word products.
+/// The same with the rows two by two, for `pmaddwd`.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
-#[inline(never)]
-fn vertical_eight<const T: usize>(
-    rows: &[&[i16; 8]; T],
-    taps: &[i8; T],
+#[inline(always)]
+fn vertical_by<const W: usize, const N: usize, const T: usize>(
+    rows: &[[i16; W]],
+    taps: &[impl Copy + Into<i16>; T],
     round: i32,
     shift: u32,
-    out: &mut [i16; 8],
+    out: &mut [[i16; W]],
 ) {
-    let mut acc = [round; 8];
-    for t in 0..T {
-        for i in 0..8 {
-            acc[i] = acc[i].mla(rows[t][i], taps[t].into());
+    let (taps, all) = (pairs::taps(taps), std::hint::black_box(-1));
+    for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
+        let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
+        pairs::row(|t| &rows[t], |v| v, T, &taps, all, (round, shift), out);
+    }
+}
+
+/// Sums of products in the form that LLVM turns into `pmaddwd`, the only fast multiplication of
+/// SSE2 whose results have 32 bits: it adds two products of 16-bit values in each lane.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+mod pairs {
+    /// The taps two by two, the second first: LLVM exchanges the operands, and would the taps too.
+    ///
+    /// To be read again through `black_box` in each loop: once out of it, their extension to 32
+    /// bits hides from LLVM that they have 16.
+    #[inline(always)]
+    pub fn taps<const T: usize>(taps: &[impl Copy + Into<i16>; T]) -> [[i16; 8]; 4] {
+        std::array::from_fn(|p| {
+            std::array::from_fn(|i| taps.get(2 * p + 1 - i % 2).map_or(0, |&v| v.into()))
+        })
+    }
+
+    /// A filter of `long` taps, over what `line` gives for each: `round` and the sums, shifted.
+    #[inline(always)]
+    pub fn row<'a, V: Copy + 'a, const W: usize>(
+        line: impl Fn(usize) -> &'a [V; W],
+        value: impl Fn(V) -> i16,
+        long: usize,
+        taps: &[[i16; 8]; 4],
+        all: i32,
+        (round, shift): (i32, u32),
+        out: &mut [i16; W],
+    ) {
+        if W == 4 {
+            let taps = std::hint::black_box(taps);
+            let mut acc = [round; 4];
+            for (p, taps) in taps.iter().enumerate().take(long / 2) {
+                let (a, b) = (line(2 * p), line(2 * p + 1));
+                add(&mut acc, |i| value(a[i]), |i| value(b[i]), taps, all);
+            }
+            for i in 0..4 {
+                out[i] = self::shift(acc[i], shift);
+            }
+            return;
+        }
+        for (k, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let taps = std::hint::black_box(taps);
+            let line = |t: usize| -> &[V; 8] { &line(t).as_chunks().0[k] };
+            let mut acc = [[round; 4]; 2];
+            for (p, taps) in taps.iter().enumerate().take(long / 2) {
+                let (a, b) = (line(2 * p), line(2 * p + 1));
+                add(&mut acc[0], |i| value(a[i]), |i| value(b[i]), taps, all);
+                add(
+                    &mut acc[1],
+                    |i| value(a[4 + i]),
+                    |i| value(b[4 + i]),
+                    taps,
+                    all,
+                );
+            }
+            for i in 0..8 {
+                out[i] = self::shift(acc[i / 4][i % 4], shift);
+            }
         }
     }
-    for i in 0..8 {
-        out[i] = acc[i].shift(0, shift);
+
+    /// Adds `a * taps[1] + b * taps[0]` to the four values of `acc`.
+    ///
+    /// `all`, -1 through `black_box`, keeps LLVM from adding the products to `acc` one by one.
+    #[inline(always)]
+    fn add(
+        acc: &mut [i32; 4],
+        a: impl Fn(usize) -> i16,
+        b: impl Fn(usize) -> i16,
+        taps: &[i16; 8],
+        all: i32,
+    ) {
+        let v: [i16; 8] = std::array::from_fn(|i| if i % 2 == 0 { a(i / 2) } else { b(i / 2) });
+        let sums: [i32; 4] = std::array::from_fn(|i| {
+            i32::from(v[2 * i]) * i32::from(taps[2 * i + 1])
+                + i32::from(v[2 * i + 1]) * i32::from(taps[2 * i])
+        });
+        for i in 0..4 {
+            acc[i] += sums[i] & all;
+        }
+    }
+
+    /// `v >> shift`, which fits in 16 bits: with the limits, LLVM uses `packssdw` alone.
+    #[inline(always)]
+    pub fn shift(v: i32, shift: u32) -> i16 {
+        (v >> shift).clamp(i16::MIN.into(), i16::MAX.into()) as i16
     }
 }
 
