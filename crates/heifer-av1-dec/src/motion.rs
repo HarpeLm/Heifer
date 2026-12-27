@@ -734,6 +734,19 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
         // hides the 16-bit operands from LLVM, which then uses pmuludq instead of pmaddwd.
         #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
         let taps = std::hint::black_box(taps);
+        // Rows of 32 and more keep a chunk loop, and that loop widens with pmuludq.
+        // An outlined 8-wide kernel is compiled like the 8-wide rows, which use pmaddwd.
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+        if N == 8 && W >= 32 {
+            for (k, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let cols = std::array::from_fn(|t| {
+                    let col: &[i16; 8] = &rows[t].as_chunks().0[k];
+                    col
+                });
+                vertical_eight::<T>(&cols, taps, round, shift, out);
+            }
+            continue;
+        }
         for (k, out) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             // Compilers do better with the rounding here than after the sums.
             let mut acc = [round; N];
@@ -747,6 +760,27 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
                 out[i] = acc[i].shift(0, shift);
             }
         }
+    }
+}
+
+/// Eight columns of a vertical filter. Out of line so that LLVM keeps the packed word products.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(never)]
+fn vertical_eight<const T: usize>(
+    rows: &[&[i16; 8]; T],
+    taps: &[i8; T],
+    round: i32,
+    shift: u32,
+    out: &mut [i16; 8],
+) {
+    let mut acc = [round; 8];
+    for t in 0..T {
+        for i in 0..8 {
+            acc[i] = acc[i].mla(rows[t][i], taps[t].into());
+        }
+    }
+    for i in 0..8 {
+        out[i] = acc[i].shift(0, shift);
     }
 }
 
