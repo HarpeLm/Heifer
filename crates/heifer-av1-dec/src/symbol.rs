@@ -26,7 +26,7 @@ pub struct SymbolDecoder<'a> {
     range: u32,
     disable_update: bool,
     /// For [`Cdf4`]: steps of 0 when `disable_update` is set.
-    rates: &'static [Rate; 4],
+    rates: &'static Rates,
 }
 
 impl<'a> SymbolDecoder<'a> {
@@ -209,28 +209,44 @@ impl<'a> SymbolDecoder<'a> {
     pub(crate) fn symbol4(&mut self, cdf: &mut Cdf4) -> usize {
         let x = cdf.0;
         let value = self.value();
-        let v = |lane: u32| {
-            let inverse = (x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF;
-            self.split(inverse as u32, 3 - lane)
+        #[cfg(target_arch = "aarch64")]
+        let (v1, v2, v3) = {
+            // Three splits in one product: 511 * 255 + 24 fits in 17 bits.
+            // Keep the inverses in place, then shift by 6 for the mask and 1 for split().
+            let inv = x & ((511 << EC_PROB_SHIFT) * LANES);
+            let scaled = inv * u64::from(self.range >> 24) + self.rates.bias;
+            let v = |i: usize| (scaled >> (i * LANE + 7)) as u16 as u32;
+            (v(0), v(1), v(2))
         };
-        let (v1, v2, v3) = (v(0), v(1), v(2));
+        #[cfg(not(target_arch = "aarch64"))]
+        let (v1, v2, v3) = {
+            let v = |lane: u32| {
+                let inverse = (x >> (16 * lane + EC_PROB_SHIFT)) & 0x3FF;
+                self.split(inverse as u32, 3 - lane)
+            };
+            (v(0), v(1), v(2))
+        };
         // The new range, what leaves the window, the lanes that rise, and the symbol in the bits of
         // the counter: one choice for all four.
         let low = if value >= v1 {
             ((self.range >> 16).wrapping_sub(v1), v1, 0)
         } else {
-            (v1.wrapping_sub(v2), v2, 0x0001_0000_0000_FFFF)
+            (v1.wrapping_sub(v2), v2, (1 << COUNT) | ((1 << LANE) - 1))
         };
         let high = if value >= v3 {
-            (v2.wrapping_sub(v3), v3, 0x0002_0000_FFFF_FFFF)
+            (
+                v2.wrapping_sub(v3),
+                v3,
+                (2 << COUNT) | ((1 << (2 * LANE)) - 1),
+            )
         } else {
-            (v3, 0, 0x0003_FFFF_FFFF_FFFF)
+            (v3, 0, (4 << COUNT) - 1)
         };
         let (range, cur, rising) = if value >= v2 { low } else { high };
         self.window -= u64::from(cur) << 48;
         self.renormalize(range);
-        cdf.adapt(rising, self.rates);
-        (rising >> 48) as usize
+        cdf.adapt(rising, &self.rates.steps);
+        (rising >> COUNT) as usize
     }
 
     /// The end of `read_symbol()`: `symbol` takes the values from `cur` to `prev`.
@@ -388,6 +404,16 @@ pub fn adapt<const L: usize>(cdf: &mut [u16; L], symbol: usize) {
     cdf[n] += u16::from(count < 32);
 }
 
+// Arm can split the range at all three probabilities in one product if
+// each has room for a 9-bit inverse times the top 8 bits of the range.
+const LANE: usize = if cfg!(target_arch = "aarch64") {
+    17
+} else {
+    16
+};
+const COUNT: usize = 3 * LANE;
+const LANES: u64 = 1 | (1 << LANE) | (1 << (2 * LANE));
+
 /// A CDF of 4 symbols: 32768 minus each of its 3 first values, then its counter, from the low bits.
 #[derive(Debug, Clone, Copy)]
 pub struct Cdf4(u64);
@@ -396,20 +422,28 @@ impl Cdf4 {
     /// Packs `cdf`, whose 4th value is 32768.
     pub const fn new(cdf: [u16; 5]) -> Self {
         const fn inverse(v: u16, i: usize) -> u64 {
-            ((1 << 15) - v as u64) << (16 * i)
+            ((1 << 15) - v as u64) << (LANE * i)
         }
-        Self(inverse(cdf[0], 0) | inverse(cdf[1], 1) | inverse(cdf[2], 2) | (cdf[4] as u64) << 48)
+        Self(
+            inverse(cdf[0], 0) | inverse(cdf[1], 1) | inverse(cdf[2], 2) | (cdf[4] as u64) << COUNT,
+        )
     }
 
     /// The reverse of [`Cdf4::new`].
     pub fn unpacked(self) -> [u16; 5] {
-        let value = |i: usize| (1 << 15) - (self.0 >> (16 * i)) as u16;
-        [value(0), value(1), value(2), 1 << 15, (self.0 >> 48) as u16]
+        let value = |i: usize| (1 << 15) - (self.0 >> (LANE * i)) as u16;
+        [
+            value(0),
+            value(1),
+            value(2),
+            1 << 15,
+            (self.0 >> COUNT) as u16,
+        ]
     }
 
     /// Sets the counter to 0.
     pub fn clear_counter(&mut self) {
-        self.0 &= 0x0000_FFFF_FFFF_FFFF;
+        self.0 &= (1 << COUNT) - 1;
     }
 
     /// `adapt()`: the lanes of `rising` go towards 32768 and the others towards 0. The bits of the
@@ -419,7 +453,7 @@ impl Cdf4 {
     fn adapt(&mut self, rising: u64, rates: &[Rate; 4]) {
         let x = self.0;
         // The counter, at most 32, over 16.
-        let class = (x >> 52) as usize & 3;
+        let class = (x >> (COUNT + 4)) as usize & 3;
         let rate = &rates[class];
         // Both ways before the symbol is known: the next one may wait for this CDF.
         let to = |target: u64| {
@@ -446,15 +480,31 @@ struct Rate {
     step: u64,
 }
 
-/// By counter over 16, for CDFs that adapt, then for those that do not.
-static RATES: [[Rate; 4]; 2] = {
-    const LANES: u64 = 0x0000_0001_0001_0001;
+#[derive(Debug)]
+struct Rates {
+    /// Indexed by the counter over 16.
+    steps: [Rate; 4],
+    /// The three minimum probabilities in the product. Loading them here
+    /// saves building the same constant for every symbol.
+    #[cfg(target_arch = "aarch64")]
+    bias: u64,
+}
+
+/// For CDFs that adapt, then for those that do not.
+static RATES: [Rates; 2] = {
+    const fn rates(steps: [Rate; 4]) -> Rates {
+        Rates {
+            steps,
+            #[cfg(target_arch = "aarch64")]
+            bias: (2 * EC_MIN_PROB as u64 * (3 + (2 << LANE) + (1 << (2 * LANE)))) << EC_PROB_SHIFT,
+        }
+    }
     const fn rate(class: u32) -> Rate {
         let n = 5 + class;
-        let count = if class < 2 { 1 << 48 } else { 0u64 };
+        let count = if class < 2 { 1 << COUNT } else { 0u64 };
         Rate {
-            falling: ((1 << 15) - 1) * (LANES | 1 << 48),
-            rising: (((1 << 16) - (1 << n)) * LANES) | (0xFFFF << 48),
+            falling: (((1 << 15) - 1) * LANES) | (0x7FFF << COUNT),
+            rising: (((1 << 16) - (1 << n)) * LANES) | (0xFFFF << COUNT),
             kept: ((1 << (16 - n)) - 1) * LANES,
             step: count.wrapping_sub(((1 << (15 - n)) - 1) * LANES),
         }
@@ -467,8 +517,8 @@ static RATES: [[Rate; 4]; 2] = {
     };
     // The counter never gives the last class.
     [
-        [rate(0), rate(1), rate(2), rate(2)],
-        [FIXED, FIXED, FIXED, FIXED],
+        rates([rate(0), rate(1), rate(2), rate(2)]),
+        rates([FIXED, FIXED, FIXED, FIXED]),
     ]
 };
 
