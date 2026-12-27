@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck, picture_threads};
+use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, TimingInfo};
@@ -923,7 +923,8 @@ impl SequenceDecoder {
                 ));
             }
             recon.start_slice(&header);
-            recon.threads = picture_threads(sps, self.options.max_threads);
+            let filter = !self.options.skip_loop_filters;
+            recon.set_decoding_threads(self.options.max_threads, filter);
 
             // Reference picture lists (§8.3.4 / §G.8.3.4) and collocated picture (§8.5.3.2.8).
             let inter = header.slice_type != SliceType::I;
@@ -1010,7 +1011,6 @@ impl SequenceDecoder {
             let rows = (recon.threads > 1)
                 .then(|| wavefront::substreams(&header, sps, pps, &unit[2..]))
                 .flatten();
-            let filter = !self.options.skip_loop_filters;
             if rows.is_some_and(|rows| {
                 wavefront::decode(recon, &header, qp, &rows, refs, filter).is_ok()
             }) {
