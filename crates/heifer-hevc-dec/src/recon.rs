@@ -9,7 +9,7 @@ use crate::pairs;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
 use crate::syntax::{
-    CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, next_mark, reset_grid,
+    CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, fill_units, next_mark, reset_grid,
 };
 use crate::{Cancel, Error};
 
@@ -369,8 +369,15 @@ fn reset_plane_storage<T: PlaneSample>(
     .into_iter()
     .enumerate()
     {
-        planes[c].clear();
-        planes[c].resize(len, fill);
+        let plane = &mut planes[c];
+        if c > 0 && sps.chroma_array_type() == 0 {
+            // Colour planes coded apart are not decoded: they stay grey.
+            plane.clear();
+        } else if plane.capacity() < len {
+            *plane = vec![T::default(); len];
+        }
+        // A picture is refused unless its blocks cover it: what the plane held is not cleared.
+        plane.resize(len, fill);
     }
     *bit_depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
     *chroma_format = sps.chroma_format_idc;
@@ -1465,10 +1472,53 @@ fn predict_lines_of<const N: usize, V: Sum>(
         }
     }
     if transposed {
+        transpose(pred.first_chunk_mut().expect("N lines"));
+    }
+}
+
+/// Swaps the rows and the columns of a block. Eight samples at a time is faster on x86-64 only.
+fn transpose<const N: usize, V: Sum>(block: &mut [[V; N]; N]) {
+    if N < 8 || !cfg!(target_arch = "x86_64") {
         for y in 0..N {
             for x in y + 1..N {
-                (pred[y][x], pred[x][y]) = (pred[x][y], pred[y][x]);
+                (block[y][x], block[x][y]) = (block[x][y], block[y][x]);
             }
+        }
+        return;
+    }
+    let mut squares = [[[V::default(); 8]; 8]; 2];
+    for y in (0..N).step_by(8) {
+        for x in (y..N).step_by(8) {
+            for ((y, x), square) in [(y, x), (x, y)].into_iter().zip(&mut squares) {
+                let mut half = [[V::default(); 8]; 8];
+                interleave(block[y..].first_chunk().expect("8 rows"), x, &mut half, 0);
+                interleave(&half, 0, square, 0);
+            }
+            for ((y, x), square) in [(x, y), (y, x)].into_iter().zip(&squares) {
+                interleave(square, 0, block[y..].first_chunk_mut().expect("8 rows"), x);
+            }
+        }
+    }
+}
+
+/// Takes one sample of the first four rows and one of the last four in turn, from the columns
+/// `x..x + 8` to the columns `to_x..to_x + 8`: three times is a transposition. Out of line, or
+/// LLVM turns several in a row into moves of single samples.
+#[inline(never)]
+fn interleave<const N: usize, const M: usize, V: Sum>(
+    rows: &[[V; N]; 8],
+    x: usize,
+    to: &mut [[V; M]; 8],
+    to_x: usize,
+) {
+    let (first, last) = rows.split_at(4);
+    let to = to.as_chunks_mut::<2>().0;
+    for ((a, b), [low, high]) in first.iter().zip(last).zip(to) {
+        let (a, b) = (&a[x..x + 8], &b[x..x + 8]);
+        let (low, high) = (&mut low[to_x..to_x + 8], &mut high[to_x..to_x + 8]);
+        for k in 0..4 {
+            (low[2 * k], low[2 * k + 1]) = (a[k], b[k]);
+            (high[2 * k], high[2 * k + 1]) = (a[4 + k], b[4 + k]);
         }
     }
 }
@@ -2094,13 +2144,14 @@ impl<'a, F> Reconstructor<'a, F> {
         let h4 = self.decoded.len() / self.w4;
         let x4 = x as usize >> 2;
         let x4_end = ((x + w) as usize).div_ceil(4).min(self.w4);
-        if x4 >= x4_end {
-            return;
-        }
-        for yy in (y as usize >> 2)..((y + h) as usize).div_ceil(4).min(h4) {
-            let row = yy * self.w4;
-            self.decoded[row + x4..row + x4_end].fill(self.slice_mark);
-        }
+        let rows = y as usize >> 2..((y + h) as usize).div_ceil(4).min(h4);
+        fill_units(
+            &mut self.decoded,
+            self.w4,
+            x4..x4_end,
+            rows,
+            self.slice_mark,
+        );
     }
 
     /// Availability of a luma sample position for intra prediction of the block at (`x`, `y`).
@@ -2958,12 +3009,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let info = &mut self.filter_info;
                 let x4 = tb.x as usize >> 2;
                 let x4_end = (tb.x as usize + n).div_ceil(4).min(info.w4);
-                if x4 < x4_end {
-                    for yy in (tb.y as usize >> 2)..((tb.y as usize + n).div_ceil(4)).min(info.h4) {
-                        let row = yy * info.w4;
-                        info.coded[row + x4..row + x4_end].fill(true);
-                    }
-                }
+                let rows = tb.y as usize >> 2..(tb.y as usize + n).div_ceil(4).min(info.h4);
+                fill_units(&mut info.coded, info.w4, x4..x4_end, rows, true);
             }
         }
     }
@@ -3153,13 +3200,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let x4 = x as usize >> 2;
         let x4_end = ((x + size) as usize).div_ceil(4).min(info.w4);
         let y4_end = ((y + size) as usize).div_ceil(4).min(info.h4);
-        if x4 >= x4_end {
-            return;
-        }
         let qp = qp_y as i8;
-        for yy in (y as usize >> 2)..y4_end {
-            info.qp_y[yy * info.w4 + x4..yy * info.w4 + x4_end].fill(qp);
-        }
+        fill_units(
+            &mut info.qp_y,
+            info.w4,
+            x4..x4_end,
+            y as usize >> 2..y4_end,
+            qp,
+        );
     }
 
     fn sink_coding_unit(&mut self, cu: &CodingUnit) {
@@ -3172,32 +3220,18 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let info = &mut self.filter_info;
         let x4 = cu.x as usize >> 2;
         let x4_end = ((cu.x + size) as usize).div_ceil(4).min(info.w4);
-        if x4 >= x4_end {
-            return;
-        }
         let y4_end = ((cu.y + size) as usize).div_ceil(4).min(info.h4);
         let qp = cu.qp_y as i8;
-        for yy in (cu.y as usize >> 2)..y4_end {
-            let range = yy * info.w4 + x4..yy * info.w4 + x4_end;
-            info.qp_y[range].fill(qp);
-        }
+        let (w4, columns, rows) = (info.w4, x4..x4_end, cu.y as usize >> 2..y4_end);
+        fill_units(&mut info.qp_y, w4, columns.clone(), rows.clone(), qp);
         if !intra {
-            for yy in (cu.y as usize >> 2)..y4_end {
-                let range = yy * info.w4 + x4..yy * info.w4 + x4_end;
-                info.intra[range].fill(false);
-            }
+            fill_units(&mut info.intra, w4, columns.clone(), rows.clone(), false);
         }
         if no_filter {
-            for yy in (cu.y as usize >> 2)..y4_end {
-                let range = yy * info.w4 + x4..yy * info.w4 + x4_end;
-                info.no_filter[range].fill(true);
-            }
+            fill_units(&mut info.no_filter, w4, columns.clone(), rows.clone(), true);
         }
         if slice != 0 {
-            for yy in (cu.y as usize >> 2)..y4_end {
-                let range = yy * info.w4 + x4..yy * info.w4 + x4_end;
-                info.slice[range].fill(slice);
-            }
+            fill_units(&mut info.slice, w4, columns, rows, slice);
         }
     }
 
