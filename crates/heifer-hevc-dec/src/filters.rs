@@ -1502,11 +1502,7 @@ fn sao_ctb_row<T: PlaneSample>(
                 for y in y0..y1 {
                     let row = (y - y0) as usize * stride;
                     let samples = &mut dst[row + x0 as usize..row + x1 as usize];
-                    if max < 1 << 14 {
-                        band_offset::<T, i16>(samples, shift, band, offsets, max);
-                    } else {
-                        band_offset::<T, i32>(samples, shift, band, offsets, max);
-                    }
+                    T::sao_bands(samples, band, offsets, bit_depth);
                 }
             } else {
                 for y in y0..y1 {
@@ -1609,31 +1605,6 @@ fn sao_ctb_row<T: PlaneSample>(
                 (xe..x1).for_each(check_x);
             }
         }
-    }
-}
-
-/// Adds the offsets of four bands of `1 << shift` values from `band` on (§8.7.3.2).
-#[inline(always)]
-fn band_offset<T: PlaneSample, L: Lane>(
-    samples: &mut [T],
-    shift: u8,
-    band: u8,
-    offsets: [i16; 4],
-    max: i32,
-) {
-    // Four comparisons instead of a table: they work on many samples at a time.
-    let bands = [0, 1, 2, 3].map(|k| L::from(i16::from(band.wrapping_add(k) & 31)));
-    let offsets = offsets.map(L::from);
-    let (zero, max) = (L::from(0), L::of(max));
-    for d in samples {
-        let v = L::of(d.to_i32());
-        let mut offset = zero;
-        for k in 0..4 {
-            if v >> shift == bands[k] {
-                offset = offsets[k];
-            }
-        }
-        *d = T::from_in_range((v + offset).clamp(zero, max).int());
     }
 }
 
