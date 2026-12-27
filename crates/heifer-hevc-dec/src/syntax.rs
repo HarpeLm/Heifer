@@ -309,6 +309,8 @@ pub struct Picture<'a> {
     last_qp_y: i32,
     /// Checked at each row of CTBs.
     pub(crate) cancel: Cancel,
+    /// Whether the grids are those of this picture: see [`from_unset`](Self::from_unset).
+    is_set: bool,
 }
 
 /// Reusable backing storage for [`Picture`], avoiding allocations across repeated picture decodes.
@@ -355,21 +357,18 @@ impl<'a> Picture<'a> {
     }
 
     /// Creates the state for a new picture, reusing heap allocations from `buf`.
-    pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, mut buf: PictureBuffers) -> Self {
+    pub fn from_buffers(sps: &'a Sps, pps: &'a Pps, buf: PictureBuffers) -> Self {
+        let mut picture = Self::from_unset(sps, pps, buf);
+        picture.set_grids();
+        picture
+    }
+
+    /// Like [`from_buffers`](Self::from_buffers), leaving its grids to the first slice segment
+    /// decoded in order: a wavefront has its own.
+    pub(crate) fn from_unset(sps: &'a Sps, pps: &'a Pps, buf: PictureBuffers) -> Self {
         let layout = CtbLayout::new(sps, pps);
         let single_tile = layout.col_bd.len() == 2 && layout.row_bd.len() == 2;
         let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
-        let h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
-        let n = w4 * h4;
-        reset_grid(&mut buf.sao, (layout.width * layout.height) as usize);
-        reset_grid(&mut buf.slice_marks, n);
-        reset_grid(&mut buf.ct_depth, n);
-        buf.intra_mode.clear();
-        buf.intra_mode.resize(n, 1);
-        reset_grid(&mut buf.pcm, n);
-        reset_grid(&mut buf.qp_y, n);
-        reset_grid(&mut buf.skip, n);
-        buf.motion.clear();
         Self {
             sao: buf.sao,
             layout,
@@ -391,7 +390,23 @@ impl<'a> Picture<'a> {
             slice_mark: 1,
             last_qp_y: 0,
             cancel: Cancel::default(),
+            is_set: false,
         }
+    }
+
+    fn set_grids(&mut self) {
+        let n = self.w4 * self.sps.pic_height_in_luma_samples.div_ceil(4) as usize;
+        let ctbs = (self.layout.width * self.layout.height) as usize;
+        reset_grid(&mut self.sao, ctbs);
+        reset_grid(&mut self.slice_marks, n);
+        reset_grid(&mut self.ct_depth, n);
+        self.intra_mode.clear();
+        self.intra_mode.resize(n, 1);
+        reset_grid(&mut self.pcm, n);
+        reset_grid(&mut self.qp_y, n);
+        reset_grid(&mut self.skip, n);
+        self.motion.clear();
+        self.is_set = true;
     }
 
     /// Releases the internal grid allocations for reuse by [`from_buffers`](Self::from_buffers).
@@ -590,6 +605,9 @@ pub fn decode_slice_segment(
             Some(*refs)
         }
     };
+    if !pic.is_set {
+        pic.set_grids();
+    }
     if refs.is_some() && pic.motion.is_empty() {
         pic.motion.resize(pic.slice_marks.len(), Motion::NONE);
     }
