@@ -12,12 +12,12 @@ heifer = { path = "../crates/heifer" }
 heifer-av1-dec = { path = "../crates/heifer-av1-dec" }
 heifer-webp-dec = { path = "../crates/heifer-webp-dec" }
 heifer-webp-enc = { path = "../crates/heifer-webp-enc" }
-heic-rs = "=0.1.5"
+heic-rs = "=0.2.0"
 heic = { version = "=0.2.1", features = ["backend-rust"] }
 heic-decoder = "=0.1.1"
-zune-heic = "=0.5.1"
-still265 = "=0.6.1"
-heif-oxide = "=0.2.0"
+zune-heic = "=0.5.3"
+still265 = "=0.6.2"
+heif-oxide = "=0.4.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 imgalifier-heif = "=0.1.0"
 imgalifier-avif = "=0.1.0"
