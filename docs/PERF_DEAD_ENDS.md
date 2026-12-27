@@ -80,6 +80,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
 | Copie de blocs entiers avec `chunks_exact` ou `first_chunk` | 0,995 à 1,001 | chaque ligne devient un `memcpy`, ou rien ne change | |
 | Bord répété par une copie de l'intérieur et un remplissage | dans le bruit, 1,023 sur un extrait | | |
+| Référence en une bande cherchée une fois par bloc, au lieu d'une fois par fenêtre, warp compris | 0,995 ± 0,007 sur 14 vidéos | 3 % de gagné sur deux vidéos, 2 % de perdu sur une autre, pour 60 lignes | cause des pertes trouvée |
 | x86-64, 10 bits : produits signés et coefficients gardés par ligne | 1,020 sur un extrait, pour 2,7 % d'instructions en moins | les coefficients sont rechargés à chaque produit | produits groupés sans rechargement |
 | x86-64, filtre vertical par tranches de 16 dès 32 de large | -1,1 à +1,1 % d'instructions | 125 valeurs mises de côté sur la pile avec 8 coefficients, rien de changé avec 6 | |
 
@@ -94,6 +95,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Ligne déformée recentrée une fois, à travers `black_box` | 0,97 à 1,03, pour 1 à 6 % d'instructions en moins | non établi ; sans doute la ligne écrite puis relue aussitôt | |
 | Coefficients de déformation sur 16 bits | 0,999 | | |
 | x86-64, `warp_sum` sur des tableaux de 8 | 0, même assembleur | 64 produits un par un restent | |
+| Fenêtre de 15 lignes fixes quand elles sont dans une seule bande | 0,998 ± 0,003 | jusqu'à 2,8 % d'instructions en moins, qui ne coûtaient rien | |
 
 ### Vecteurs de mouvement
 
