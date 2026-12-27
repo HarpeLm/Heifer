@@ -20,7 +20,7 @@ pub trait Lanes: Copy {
     /// What `Raw` predictions made of these samples are less by: with 10 and 12 bits they go from
     /// -20588 to 36956.
     const BIAS: i32;
-    /// A sample less `CENTER`: 8 signed bits, which are multiplied faster than 16.
+    /// A sample less `CENTER`: 8 signed bits, which are multiplied faster than 16, but not with SSE2.
     type Centered: Copy + Default + Widen + Send + Sync;
     const CENTER: i32;
     fn centered(self) -> Self::Centered;
@@ -31,11 +31,14 @@ pub trait Lanes: Copy {
 impl Lanes for u8 {
     type Acc = i16;
     const BIAS: i32 = 0;
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
     type Centered = i8;
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+    type Centered = i16;
     const CENTER: i32 = 128;
     #[inline(always)]
-    fn centered(self) -> i8 {
-        (self ^ 128) as i8
+    fn centered(self) -> Self::Centered {
+        (self ^ 128) as i8 as Self::Centered
     }
     #[inline(always)]
     fn mla(self, sum: i16, tap: u8, minus: bool) -> i16 {
@@ -140,6 +143,7 @@ static WARP_TAPS: [[i8; 8]; 256] = {
 };
 
 /// The sum of the filter at `s` over `v`.
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
 #[inline(always)]
 fn warp_sum<A: Acc, V: Copy + Widen>(v: &[V], s: i32) -> A {
     let v: &[V; 8] = v.try_into().expect("8 values");
@@ -158,6 +162,7 @@ fn warp_sum<A: Acc, V: Copy + Widen>(v: &[V], s: i32) -> A {
 /// Compilers vectorize it, and [`warp_vertical`], only out of line, when the filters that follow
 /// each other read values that do not overlap and when their sums go to memory before they are
 /// rounded.
+#[cfg(not(all(target_arch = "x86_64", not(target_feature = "sse4.1"))))]
 #[inline(never)]
 fn warp_horizontal<S: Lanes>(
     rows: &[[S::Centered; 16]; 16],
@@ -182,6 +187,29 @@ fn warp_horizontal<S: Lanes>(
         for (out, sum) in column.iter_mut().zip(&sums) {
             *out = sum.shift(round, shift) + center;
         }
+    }
+}
+
+/// [`warp_horizontal`] with the products of SSE2.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(never)]
+fn warp_horizontal<S: Lanes>(
+    rows: &[[S::Centered; 16]; 16],
+    s: i32,
+    alpha: i32,
+    beta: i32,
+    shift: u32,
+    columns: &mut [[i16; 16]; 8],
+) {
+    let round = (S::CENTER << 7) + (1 << (shift - 1));
+    let mut s = s + 512;
+    for (k, column) in columns.iter_mut().enumerate() {
+        let mut at = s;
+        for (out, rows) in column.as_chunks_mut().0.iter_mut().zip(rows.as_chunks().0) {
+            pairs::warp(rows, k, (at, beta), (round, shift), out);
+            at += 4 * beta;
+        }
+        s += alpha;
     }
 }
 
@@ -900,12 +928,14 @@ mod pairs {
         }
     }
 
-    /// `WARP_TAPS` in 16 bits.
+    /// `WARP_TAPS` in 16 bits, each of the last four before the one it is added to.
     static WARP_TAPS: [[i16; 8]; 256] = {
         let mut taps = [[0; 8]; 256];
         let mut i = 0;
         while i < 8 * 256 {
-            taps[i / 8][i % 8] = super::WARP_TAPS[i / 8][i % 8] as i16;
+            let t = i % 8;
+            taps[i / 8][if t < 4 { 2 * t + 1 } else { 2 * t - 8 }] =
+                super::WARP_TAPS[i / 8][t] as i16;
             i += 1;
         }
         taps
@@ -913,8 +943,8 @@ mod pairs {
 
     /// Four warp filters, at `at` and each `step`, over the 8 values from `x` of each line.
     #[inline(always)]
-    pub fn warp(
-        lines: &[[i16; 16]; 4],
+    pub fn warp<V: Copy + super::Widen>(
+        lines: &[[V; 16]; 4],
         x: usize,
         (at, step): (i32, i32),
         (round, shift): (i32, u32),
@@ -923,10 +953,10 @@ mod pairs {
         let mut sums = [[0; 4]; 4];
         for i in 0..4 {
             let taps = &WARP_TAPS[((at + i as i32 * step) >> 10 & 255) as usize];
-            let v: &[i16; 8] = lines[i][x..].first_chunk().expect("8 values");
+            let v: &[V; 8] = lines[i][x..].first_chunk().expect("8 values");
             for t in 0..4 {
-                sums[i][t] = i32::from(v[t]) * i32::from(taps[t])
-                    + i32::from(v[4 + t]) * i32::from(taps[4 + t]);
+                sums[i][t] = i32::from(v[t].widen()) * i32::from(taps[2 * t + 1])
+                    + i32::from(v[4 + t].widen()) * i32::from(taps[2 * t]);
             }
         }
         // The products are lost if LLVM sees them with the sums below.
@@ -1309,7 +1339,20 @@ pub(crate) fn masked<S: Sample>(
     let shift = d.post + 6;
     let round = 64 * S::BIAS + (1 << (shift - 1));
     rows(a, b, w, out, out_stride, |r, a, b, out| {
-        let mask = &mask[r * w..][..w];
+        let mask = &mask[r * w..][..out.len()];
+        #[cfg(target_arch = "x86_64")]
+        if size_of::<S>() == 1 {
+            // `b + ((a - b) * m >> 6)`, in 16 bits: the high half of an unsigned product, of the
+            // difference plus 2^14 to be positive.
+            for (((out, &a), &b), &m) in out.iter_mut().zip(a).zip(b).zip(mask) {
+                let m = u16::from(m);
+                let difference = (a.wrapping_sub(b) as u16).wrapping_add(1 << 14) << 1;
+                let part = (u32::from(difference) * u32::from(m << 9)) >> 16;
+                let v = (part as u16).wrapping_sub(m << 8).wrapping_add(b as u16);
+                *out = S::from_i16((v.wrapping_add(8) as i16 >> 4).clamp(0, 255));
+            }
+            return;
+        }
         for (((out, &a), &b), &m) in out.iter_mut().zip(a).zip(b).zip(mask) {
             let m = i16::from(m);
             let v = i32::from(a) * i32::from(m) + i32::from(b) * i32::from(64 - m);
