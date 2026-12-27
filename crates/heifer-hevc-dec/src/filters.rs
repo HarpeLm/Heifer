@@ -56,27 +56,55 @@ pub struct FilterInfo {
 }
 
 impl FilterInfo {
-    /// Clears and sizes all filter arrays for `sps` and `layout`, keeping existing allocations.
-    pub fn reset(&mut self, sps: &Sps, layout: &CtbLayout) {
-        let w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
-        let h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
-        let n = w4 * h4;
-        self.w4 = w4;
-        self.h4 = h4;
+    /// Starts a picture. [`reset_grids`](Self::reset_grids) follows, before the first block.
+    pub(crate) fn start(&mut self, sps: &Sps) {
+        self.w4 = sps.pic_width_in_luma_samples.div_ceil(4) as usize;
+        self.h4 = sps.pic_height_in_luma_samples.div_ceil(4) as usize;
+        self.motion.clear();
+        self.slices.clear();
+    }
+
+    /// Clears and sizes what each block sets, for a picture of `ctbs` CTBs.
+    pub(crate) fn reset_grids(&mut self, ctbs: usize) {
+        let n = self.w4 * self.h4;
         reset_grid(&mut self.edges, n);
         self.intra.clear();
         self.intra.resize(n, true);
         reset_grid(&mut self.coded, n);
-        self.motion.clear();
         reset_grid(&mut self.qp_y, n);
         reset_grid(&mut self.no_filter, n);
         reset_grid(&mut self.slice, n);
-        self.slices.clear();
-        reset_grid(&mut self.sao, (layout.width * layout.height) as usize);
+        reset_grid(&mut self.sao, ctbs);
     }
 
     fn at(&self, x: u32, y: u32) -> usize {
         (y as usize >> 2) * self.w4 + (x as usize >> 2)
+    }
+
+    /// The last line of units: what deblocking the edge below them reads.
+    pub(crate) fn last_units(&self) -> Self {
+        let start = self.qp_y.len() - self.w4;
+        Self {
+            intra: self.intra[start..].to_vec(),
+            coded: self.coded[start..].to_vec(),
+            motion: self.motion.get(start..).unwrap_or_default().to_vec(),
+            qp_y: self.qp_y[start..].to_vec(),
+            no_filter: self.no_filter[start..].to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// Puts the units given by [`last_units`](Self::last_units) from unit `start` on.
+    pub(crate) fn set_units(&mut self, start: usize, units: &Self) {
+        let line = start..start + self.w4;
+        self.intra[line.clone()].copy_from_slice(&units.intra);
+        self.coded[line.clone()].copy_from_slice(&units.coded);
+        self.qp_y[line.clone()].copy_from_slice(&units.qp_y);
+        self.no_filter[line.clone()].copy_from_slice(&units.no_filter);
+        // Only P and B blocks have motion.
+        if !self.motion.is_empty() && !units.motion.is_empty() {
+            self.motion[line].copy_from_slice(&units.motion);
+        }
     }
 }
 
@@ -898,18 +926,50 @@ pub(crate) fn sao<T: PlaneSample>(
             above = next_above;
         }
     }
+    let units = ctx.info.w4 * (ctx.sps.ctb_size() / 4) as usize;
     run_jobs(ctx, jobs, scratch, |scratch, (c, cy, row, above, below)| {
-        let stride = widths[c] as usize;
-        scratch.clear();
-        match above {
-            Some(line) => scratch.extend_from_slice(&line),
-            None => scratch.resize(stride, T::default()),
-        }
-        scratch.extend_from_slice(row);
-        scratch.extend_from_slice(&below.unwrap_or_default());
-        let size = (widths[c], heights[c]);
-        sao_ctb_row(scratch, row, c, cy, size, ctx, has_no_filter);
+        let of = SaoRow {
+            cy,
+            params: &ctx.info.sao[cy as usize * ctbs..][..ctbs],
+            no_filter: if has_no_filter {
+                &ctx.info.no_filter[cy as usize * units..]
+            } else {
+                &[]
+            },
+        };
+        let around = [above.as_deref(), below.as_deref()];
+        sao_row(row, around, c, of, (widths[c], heights[c]), ctx, scratch);
     });
+}
+
+/// What SAO reads of a row of CTBs.
+pub(crate) struct SaoRow<'a> {
+    pub(crate) cy: u32,
+    pub(crate) params: &'a [SaoParams],
+    /// Units that SAO leaves as they are; empty if there are none.
+    pub(crate) no_filter: &'a [bool],
+}
+
+/// Applies SAO to a row of CTBs of component `c`, on a copy in `scratch`. `around` has the lines
+/// above and below it, before SAO.
+pub(crate) fn sao_row<T: PlaneSample>(
+    row: &mut [T],
+    around: [Option<&[T]>; 2],
+    c: usize,
+    of: SaoRow<'_>,
+    size: (u32, u32),
+    ctx: FilterContext<'_>,
+    scratch: &mut Vec<T>,
+) {
+    let [above, below] = around;
+    scratch.clear();
+    match above {
+        Some(line) => scratch.extend_from_slice(line),
+        None => scratch.resize(size.0 as usize, T::default()),
+    }
+    scratch.extend_from_slice(row);
+    scratch.extend_from_slice(below.unwrap_or_default());
+    sao_ctb_row(scratch, row, c, of, size, ctx);
 }
 
 /// Applies SAO to `dst`, the row `cy` of CTBs of a colour plane. `src` holds the same samples
@@ -919,11 +979,16 @@ fn sao_ctb_row<T: PlaneSample>(
     src: &[T],
     dst: &mut [T],
     c: usize,
-    cy: u32,
+    of: SaoRow<'_>,
     (pw, ph): (u32, u32),
     ctx: FilterContext<'_>,
-    has_no_filter: bool,
 ) {
+    let SaoRow {
+        cy,
+        params,
+        no_filter,
+    } = of;
+    let has_no_filter = !no_filter.is_empty();
     let FilterContext {
         info,
         sps,
@@ -945,8 +1010,9 @@ fn sao_ctb_row<T: PlaneSample>(
     };
     let max = (1i32 << bit_depth) - 1;
     let all_neighbours_ok = ctx.single_area();
-    for cx in 0..layout.width {
-        let params = &info.sao[(cy * layout.width + cx) as usize];
+    let first_unit = (cy * ctb) as usize / 4 * info.w4;
+    let no_filter = |x: u32, y: u32| no_filter[info.at(x, y) - first_unit];
+    for (cx, params) in (0..layout.width).zip(params) {
         let type_idx = params.type_idx[c];
         if type_idx == 0 {
             continue;
@@ -959,11 +1025,9 @@ fn sao_ctb_row<T: PlaneSample>(
         let y0 = cy * ctb / sh;
         let (x1, y1) = ((x0 + ctb / sw).min(pw), (y0 + ctb / sh).min(ph));
         let clean = !has_no_filter
-            || (y0 * sh..y1 * sh).step_by(4).all(|yl| {
-                (x0 * sw..x1 * sw)
-                    .step_by(4)
-                    .all(|xl| !info.no_filter[info.at(xl, yl)])
-            });
+            || (y0 * sh..y1 * sh)
+                .step_by(4)
+                .all(|yl| (x0 * sw..x1 * sw).step_by(4).all(|xl| !no_filter(xl, yl)));
         if type_idx == 1 {
             let shift = bit_depth - 5;
             let band = params.band_position[c];
@@ -984,7 +1048,7 @@ fn sao_ctb_row<T: PlaneSample>(
             } else {
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        if info.no_filter[info.at(x * sw, y * sh)] {
+                        if no_filter(x * sw, y * sh) {
                             continue;
                         }
                         let i = (y - y0) as usize * stride + x as usize;
@@ -1029,7 +1093,7 @@ fn sao_ctb_row<T: PlaneSample>(
                 }
                 let check_x = |x: u32| {
                     let (xl, yl) = (x * sw, y * sh);
-                    if has_no_filter && info.no_filter[info.at(xl, yl)] {
+                    if has_no_filter && no_filter(xl, yl) {
                         return;
                     }
                     let (ax, ay) = (x as i32 - dx, y as i32 - dy);
