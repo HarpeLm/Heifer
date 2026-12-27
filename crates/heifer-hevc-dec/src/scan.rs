@@ -265,6 +265,19 @@ impl CtbLayout {
     }
 }
 
+/// Whether the 4×4 luma block (`xn`, `yn`) comes before (`x`, `y`) in the decoding order of a
+/// picture of a single tile (§6.5.2): CTBs line by line, and z-order inside.
+#[inline]
+pub(crate) fn is_before((xn, yn): (u32, u32), (x, y): (u32, u32), log2_ctb_size: u8) -> bool {
+    let (dx, dy) = (x ^ xn, y ^ yn);
+    // The highest bit that differs decides, y before x; across lines of CTBs, only y.
+    if dy >> (log2_ctb_size - 2) != 0 || dy >= dx || dy >= dx ^ dy {
+        yn < y
+    } else {
+        xn < x
+    }
+}
+
 /// Uniform tile spacing (6-3, 6-4).
 fn uniform(n: u32, total: u32) -> Vec<u32> {
     (0..n)
