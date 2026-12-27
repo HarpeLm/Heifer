@@ -310,17 +310,17 @@ mod tests {
         let mut parser = FrameParser::default();
         let mut header = parser.parse(&data).unwrap().remove(0).header;
         header.order_hint = 17;
-        header.refresh_frame_flags = 1;
+        header.refresh_frame_flags = 1 << 2;
         parser.update_refs(&header);
-        header.invalidated_slots = 1;
+        header.invalidated_slots = 1 << 2;
         header.refresh_frame_flags = 0;
         parser.update_refs(&header);
-        assert!(parser.refs[0].is_none());
-        assert_eq!(parser.ref_order_hints[0], 17);
+        assert!(parser.refs[2].is_none());
+        assert_eq!(parser.ref_order_hints[2], 17);
         header.order_hint = 21;
-        header.refresh_frame_flags = 1;
+        header.refresh_frame_flags = 1 << 2;
         parser.update_refs(&header);
-        assert_eq!(parser.ref_order_hints[0], 21);
+        assert_eq!(parser.ref_order_hints[2], 21);
     }
 
     #[test]
