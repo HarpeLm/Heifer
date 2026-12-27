@@ -759,6 +759,14 @@ fn interleave2(from: &[i16], to: &mut [i16], f: impl Fn(i16) -> i16) {
     }
 }
 
+/// [`interleave2`] of `LEN` samples. Out of line for x86-64, where LLVM turns several in a row into
+/// moves of single samples.
+#[inline(never)]
+fn interleave_out_of_line<const LEN: usize>(from: &[i16], to: &mut [i16; LEN]) {
+    let from: &[i16; LEN] = from.first_chunk().expect("LEN samples");
+    interleave2(from, to, |v| v);
+}
+
 /// Turns 4 rows of 8 samples into columns. It is not inlined: compilers would mix its moves with
 /// those of its caller, and make many more of them.
 #[inline(never)]
@@ -773,6 +781,14 @@ fn transpose4x8(rows: &[[i16; 8]; 4], columns: &mut [[i16; 4]; 8]) {
 /// Turns 4 columns of 8 samples into rows, as [`transpose4x8`].
 #[inline(never)]
 fn transpose8x4(columns: &[[i16; 4]; 8], rows: &mut [[i16; 8]; 4]) {
+    if cfg!(target_arch = "x86_64") {
+        let (mut a, mut b) = ([0; 32], [0; 32]);
+        let rows: &mut [i16; 32] = rows.as_flattened_mut().try_into().expect("4 rows of 8");
+        interleave_out_of_line(columns.as_flattened(), &mut a);
+        interleave_out_of_line(&a, &mut b);
+        interleave_out_of_line(&b, rows);
+        return;
+    }
     for i in 0..8 {
         for k in 0..4 {
             rows[k][i] = columns[i][k];
@@ -824,6 +840,17 @@ fn transpose16<const N: usize>(
     to: &mut [[i16; N]; N],
     f: impl Fn(i16) -> i16,
 ) {
+    if N == 8 && cfg!(target_arch = "x86_64") {
+        let (mut a, mut b) = ([0; 64], [0; 64]);
+        interleave_out_of_line(from.as_flattened(), &mut a);
+        interleave_out_of_line(&a, &mut b);
+        let to: &mut [i16; 64] = to.as_flattened_mut().try_into().expect("8 rows of 8");
+        interleave_out_of_line(&b, to);
+        for v in to {
+            *v = f(*v);
+        }
+        return;
+    }
     if N == 8 {
         let (first, last) = from.as_flattened().split_at(32);
         let (mut left, mut right) = ([[0; 4]; 8], [[0; 4]; 8]);
