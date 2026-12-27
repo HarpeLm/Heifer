@@ -3,7 +3,7 @@
 
 use std::ops::{Add, Mul, Shr, Sub};
 
-use crate::filters::{self, EdgeMotion, FilterContext, FilterInfo, SliceFilterParams};
+use crate::filters::{self, EdgeMotion, Edges, FilterContext, FilterInfo, SliceFilterParams};
 use crate::inter;
 use crate::pairs;
 use crate::params::{Pps, ScalingList, Sps};
@@ -1522,6 +1522,80 @@ fn interleave<const N: usize, const M: usize, V: Sum>(
         }
     }
 }
+/// The intra modes that copy neighbours along lines, DC (1), horizontal (10) and vertical (26), into
+/// a block of `out`. With `edges`, the largest sample, the first line and column are smoothed.
+fn copy_neighbours<V: Sum, O: Copy>(
+    n: usize,
+    mode: u8,
+    refs: &[V],
+    edges: Option<i32>,
+    put: impl Fn(i32) -> O,
+    out: &mut [O],
+    stride: usize,
+) {
+    match n {
+        4 => copy_neighbours_of::<4, V, O>(mode, refs, edges, put, out, stride),
+        8 => copy_neighbours_of::<8, V, O>(mode, refs, edges, put, out, stride),
+        16 => copy_neighbours_of::<16, V, O>(mode, refs, edges, put, out, stride),
+        _ => copy_neighbours_of::<32, V, O>(mode, refs, edges, put, out, stride),
+    }
+}
+
+#[inline(always)]
+fn copy_neighbours_of<const N: usize, V: Sum, O: Copy>(
+    mode: u8,
+    refs: &[V],
+    edges: Option<i32>,
+    put: impl Fn(i32) -> O,
+    out: &mut [O],
+    stride: usize,
+) {
+    let (left, corner) = (&refs[..2 * N], refs[2 * N].int());
+    let left = |y: usize| left[2 * N - 1 - y].int();
+    let top: &[V; N] = refs[2 * N + 1..].first_chunk().expect("N neighbours");
+    let sum = || (0..N).map(|i| top[i].int() + left(i)).sum::<i32>();
+    let dc = if mode == 1 {
+        (sum() + N as i32) >> (N.trailing_zeros() + 1)
+    } else {
+        0
+    };
+    let mut line = [put(dc); N];
+    if mode == 26 {
+        for x in 0..N {
+            line[x] = put(top[x].int());
+        }
+    }
+    for y in 0..N {
+        if mode == 10 {
+            line = [put(left(y)); N];
+        }
+        out[y * stride..][..N].copy_from_slice(&line);
+    }
+    let Some(max) = edges else { return };
+    match mode {
+        26 => {
+            for y in 0..N {
+                let v = top[0].int() + ((left(y) - corner) >> 1);
+                out[y * stride] = put(v.clamp(0, max));
+            }
+        }
+        10 => {
+            for x in 0..N {
+                let v = left(0) + ((top[x].int() - corner) >> 1);
+                out[x] = put(v.clamp(0, max));
+            }
+        }
+        _ => {
+            for x in 0..N {
+                out[x] = put((top[x].int() + 3 * dc + 2) >> 2);
+            }
+            for y in 1..N {
+                out[y * stride] = put((left(y) + 3 * dc + 2) >> 2);
+            }
+            out[0] = put((left(0) + 2 * dc + top[0].int() + 2) >> 2);
+        }
+    }
+}
 
 /// Writes an `n`×`n` prediction, plus its residual if any, at the start of `block`, whose rows are
 /// `stride` samples apart.
@@ -1627,10 +1701,29 @@ pub struct Reconstructor<'a, F = Frame> {
     sao_scratch: SaoScratch,
     /// Number of threads of the in-loop filters.
     pub(crate) threads: usize,
+    /// Whether the deblocking filter was applied while decoding.
+    pub(crate) deblocked: bool,
     /// Stops the in-loop filters, and the rows of CTBs decoded side by side.
     pub(crate) cancel: Cancel,
     /// Deferred error (the sink interface cannot return errors).
     pub error: Option<Error>,
+}
+
+/// The neighbours that an intra prediction reads: the samples on the left of the block, and those
+/// that follow them below or the samples above on the right.
+#[derive(Clone, Copy)]
+struct Neighbours {
+    left: bool,
+    below: bool,
+    right: bool,
+}
+
+impl Neighbours {
+    const ALL: Self = Self {
+        left: true,
+        below: true,
+        right: true,
+    };
 }
 
 /// The reference pictures of a slice, for the rows of CTBs decoded side by side.
@@ -1714,6 +1807,7 @@ fn init_reconstructor<'a, F: ReconFrame>(
         inter_scratch: buf.inter_scratch,
         sao_scratch,
         threads: 1,
+        deblocked: false,
         cancel: Cancel::default(),
         error: None,
     }
@@ -1764,7 +1858,9 @@ impl<'a> Reconstructor<'a, Frame> {
         if !skip_filters {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            filters::deblock(&mut planes, widths, self.filter_context());
+            if !self.deblocked {
+                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
+            }
             filters::sao(
                 &mut planes,
                 widths,
@@ -1797,7 +1893,12 @@ impl<'a> Reconstructor<'a, Frame> {
     /// on it.
     pub fn deblocked(&self) -> Frame {
         let mut frame = self.frame.clone();
-        filters::deblock(&mut frame.planes, frame.widths, self.filter_context());
+        filters::deblock(
+            &mut frame.planes,
+            frame.widths,
+            self.filter_context(),
+            Edges::All,
+        );
         frame
     }
 
@@ -1832,7 +1933,7 @@ impl<'a> Reconstructor<'a, Frame> {
         n: usize,
     ) {
         (refs.c, refs.n) = (c, n);
-        self.reference_samples_into(c, x0, y0, n, &mut refs.samples);
+        self.reference_samples_into(c, x0, y0, n, Neighbours::ALL, &mut refs.samples);
         if n != 4 && self.smooths_references(c) {
             self.smooth_references(c, n, &refs.samples, &mut refs.smoothed);
         }
@@ -1885,7 +1986,9 @@ impl<'a> Reconstructor<'a, Frame8> {
         if !skip_filters {
             let (widths, heights) = (self.frame.widths, self.frame.heights);
             let mut planes = std::mem::take(&mut self.frame.planes);
-            filters::deblock(&mut planes, widths, self.filter_context());
+            if !self.deblocked {
+                filters::deblock(&mut planes, widths, self.filter_context(), Edges::All);
+            }
             filters::sao(
                 &mut planes,
                 widths,
@@ -1940,6 +2043,14 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             weights: self.weights.clone(),
             heights: self.ref_heights,
         }
+    }
+
+    /// Applies the deblocking filter to `edges` of the picture.
+    pub(crate) fn deblock(&mut self, edges: Edges) {
+        let widths = *self.frame.widths();
+        let mut planes = std::mem::take(self.frame.planes_mut());
+        filters::deblock(&mut planes, widths, self.filter_context(), edges);
+        *self.frame.planes_mut() = planes;
     }
 
     /// The picture without in-loop filters, and the buffers.
@@ -2202,7 +2313,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     ) {
         let mut refs = [0i32; 4 * 32 + 1];
         let mut smooth = [0i32; 4 * 32 + 1];
-        self.reference_samples_into(c, x0, y0, n, &mut refs);
+        self.reference_samples_into(c, x0, y0, n, Neighbours::ALL, &mut refs);
         self.predict_with(c, n, mode, transquant_bypass, &refs, &mut smooth, pred);
     }
 
@@ -2215,6 +2326,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         x0: u32,
         y0: u32,
         n: usize,
+        needs: Neighbours,
         out: &mut [V; 4 * 32 + 1],
     ) {
         let (sw, sh) = if c == 0 {
@@ -2238,21 +2350,22 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         // samples of this component along the top row (left column).
         let (unit_x, unit_y) = ((4 / sw).max(1) as usize, (4 / sh).max(1) as usize);
         let (x0u, y0u) = (x0 as usize, y0 as usize);
-        if self.single_tile && x0u > 0 && y0u > 0 && x0u + 2 * n <= stride && y0u + 2 * n <= ph_c {
-            let swu = sw as usize;
-            let shu = sh as usize;
-            let x4_left = ((x0u - 1) * swu) >> 2;
-            let y4_above = ((y0u - 1) * shu) >> 2;
-            let (at, sub) = ((x0u, y0u), (swu, shu));
+        if self.single_tile && x0u > 0 && y0u > 0 && x0u + n <= stride && y0u + n <= ph_c {
+            let (at, sub) = ((x0u, y0u), (sw as usize, sh as usize));
+            let size = (stride, ph_c);
             let done = match n {
-                4 => self.near_references::<4, V>(plane, stride, at, sub, refs),
-                8 => self.near_references::<8, V>(plane, stride, at, sub, refs),
-                16 => self.near_references::<16, V>(plane, stride, at, sub, refs),
-                _ => self.near_references::<32, V>(plane, stride, at, sub, refs),
+                4 => self.near_references::<4, V>(plane, size, at, sub, needs, refs),
+                8 => self.near_references::<8, V>(plane, size, at, sub, needs, refs),
+                16 => self.near_references::<16, V>(plane, size, at, sub, needs, refs),
+                _ => self.near_references::<32, V>(plane, size, at, sub, needs, refs),
             };
             if done {
                 return;
             }
+        }
+        if self.single_tile && x0u > 0 && y0u > 0 && x0u + 2 * n <= stride && y0u + 2 * n <= ph_c {
+            let x4_left = ((x0u - 1) * sw as usize) >> 2;
+            let y4_above = ((y0u - 1) * sh as usize) >> 2;
             let mut all_avail = true;
             let mut k = 0;
             while k < 2 * n {
@@ -2383,9 +2496,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     fn near_references<const N: usize, V: Sum>(
         &self,
         plane: &[F::Sample],
-        stride: usize,
+        (stride, height): (usize, usize),
         (x0, y0): (usize, usize),
         (sw, sh): (usize, usize),
+        needs: Neighbours,
         refs: &mut [V],
     ) -> bool {
         let refs = &mut refs[..4 * N + 1];
@@ -2393,6 +2507,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let present = |&mark: &u8| mark == self.slice_mark;
         // Whether `count` units, one every `step`, are present, if they are alike.
         let alike = |mut at: usize, step: usize, count: usize| {
+            if count == 0 {
+                return Some(false);
+            }
             let first = present(&self.decoded[at]);
             for _ in 1..count {
                 at += step;
@@ -2412,9 +2529,30 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         {
             return false;
         }
+        // Nothing is present out of the picture, whose borders are often those of the block.
+        let (fits_right, fits_below) = (x0 + 2 * N <= stride, y0 + 2 * N <= height);
+        if !(fits_right || x0 + N == stride) || !(fits_below || y0 + N == height) {
+            return false;
+        }
         let (Some(has_right), Some(has_below)) = (
-            alike(above + right, 1, end - right),
-            alike(below * w4 + left, w4, bottom - below),
+            alike(
+                above + right,
+                1,
+                if fits_right && needs.right {
+                    end - right
+                } else {
+                    0
+                },
+            ),
+            alike(
+                below * w4 + left,
+                w4,
+                if fits_below && needs.below {
+                    bottom - below
+                } else {
+                    0
+                },
+            ),
         ) else {
             return false;
         };
@@ -2427,13 +2565,16 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let last = refs[3 * N];
             refs[3 * N + 1..].fill(last);
         }
+        if !needs.left {
+            return true;
+        }
         let first = if has_below { 0 } else { N };
         let mut at = y0 * stride + x0 - 1;
         for r in refs[first..2 * N].iter_mut().rev() {
             *r = V::new(plane[at].to_i32());
             at += stride;
         }
-        if !has_below {
+        if needs.below && !has_below {
             let last = refs[N];
             refs[..N].fill(last);
         }
@@ -2520,6 +2661,26 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
+    /// What a mode reads of the neighbours, besides those above the block.
+    fn neighbours(&self, c: usize, n: usize, mode: u8, transquant_bypass: bool) -> Neighbours {
+        if self.takes_smoothed(c, n, mode) {
+            return Neighbours::ALL;
+        }
+        Neighbours {
+            left: mode < 26 || mode == 26 && self.smooths_edges(c, n, mode, transquant_bypass),
+            below: mode == 0 || (2..10).contains(&mode),
+            right: mode == 0 || mode > 26,
+        }
+    }
+
+    /// Whether the DC (1), horizontal (10) or vertical (26) mode smooths the first line and column.
+    fn smooths_edges(&self, c: usize, n: usize, mode: u8, transquant_bypass: bool) -> bool {
+        // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
+        // the DC mode (§8.4.4.2.5) keeps its filter.
+        let implicit_rdpcm = self.sps.range_extension.implicit_rdpcm_enabled_flag;
+        c == 0 && n < 32 && (mode == 1 || !(implicit_rdpcm && transquant_bypass))
+    }
+
     /// Intra prediction from the reference samples of the mode, filtered or not.
     fn predict_mode<V: Sum>(
         &self,
@@ -2530,11 +2691,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         refs: &[V; 4 * 32 + 1],
         pred: &mut [V],
     ) {
-        // disableIntraBoundaryFilter (range extension) is about modes 10 and 26 (§8.4.4.2.6):
-        // the DC mode (§8.4.4.2.5) keeps its filter.
-        let dc_filter = c == 0 && n < 32;
-        let boundary_filters = dc_filter
-            && !(self.sps.range_extension.implicit_rdpcm_enabled_flag && transquant_bypass);
         let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
         let total = 4 * n + 1;
         let refs = &refs[..total];
@@ -2563,49 +2719,9 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     }
                 }
             }
-            1 => {
-                // DC.
-                let sum: i32 = (0..n_i)
-                    .map(|i| top(refs, i).int() + left(refs, i).int())
-                    .sum();
-                let dc = (sum + n_i) >> (log2n + 1);
-                pred[..n * n].fill(V::new(dc));
-                if dc_filter {
-                    pred[0] = V::new((left(refs, 0).int() + 2 * dc + top(refs, 0).int() + 2) >> 2);
-                    for x in 1..n_i {
-                        pred[x as usize] = V::new((top(refs, x).int() + 3 * dc + 2) >> 2);
-                    }
-                    for y in 1..n_i {
-                        pred[(y * n_i) as usize] = V::new((left(refs, y).int() + 3 * dc + 2) >> 2);
-                    }
-                }
-            }
-            26 => {
-                let top_row = &refs[2 * n + 1..3 * n + 1];
-                for line in pred.chunks_exact_mut(n) {
-                    line.copy_from_slice(top_row);
-                }
-                if boundary_filters {
-                    let corner = refs[2 * n].int();
-                    let top0 = top_row[0].int();
-                    for y in 0..n {
-                        let left = refs[2 * n - 1 - y].int();
-                        pred[y * n] = V::new((top0 + ((left - corner) >> 1)).clamp(0, max));
-                    }
-                }
-            }
-            10 => {
-                for (y, line) in pred.chunks_exact_mut(n).enumerate() {
-                    line.fill(refs[2 * n - 1 - y]);
-                }
-                if boundary_filters {
-                    let corner = refs[2 * n].int();
-                    let left0 = refs[2 * n - 1].int();
-                    let top_row = &refs[2 * n + 1..3 * n + 1];
-                    for (o, &t) in pred[..n].iter_mut().zip(top_row) {
-                        *o = V::new((left0 + ((t.int() - corner) >> 1)).clamp(0, max));
-                    }
-                }
+            1 | 10 | 26 => {
+                let edges = self.smooths_edges(c, n, mode, transquant_bypass);
+                copy_neighbours(n, mode, refs, edges.then_some(max), V::new, pred, n);
             }
             _ => {
                 let angle = INTRA_PRED_ANGLE[usize::from(mode) - 2];
@@ -2886,6 +3002,29 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
+    /// Intra prediction of a block without residual, `out` being a buffer.
+    fn predict_in_picture<V: Sum>(&mut self, tb: &TransformBlock<'_>, out: &mut [V], max: i32) {
+        let (n, c) = (1usize << tb.log2_size, usize::from(tb.c_idx));
+        let stride = self.frame.widths()[c] as usize;
+        let start = tb.y as usize * stride + tb.x as usize;
+        let mode = tb.intra_mode;
+        if !matches!(mode, 1 | 10 | 26) {
+            self.predict_samples(tb, out);
+            let block = &mut self.frame.plane_mut(c)[start..];
+            store_block(n, block, stride, out, None, max);
+            return;
+        }
+        let refs = out
+            .first_chunk_mut()
+            .expect("a buffer of `PREDICTED` values");
+        let needs = self.neighbours(c, n, mode, tb.transquant_bypass);
+        self.reference_samples_into(c, tb.x, tb.y, n, needs, refs);
+        let edges = self.smooths_edges(c, n, mode, tb.transquant_bypass);
+        let block = &mut self.frame.plane_mut(c)[start..];
+        let put = F::Sample::from_in_range;
+        copy_neighbours(n, mode, refs, edges.then_some(max), put, block, stride);
+    }
+
     /// The intra prediction of a transform block, at the start of `out`, of [`PREDICTED`] values
     /// at least.
     fn predict_samples<V: Sum>(&self, tb: &TransformBlock<'_>, out: &mut [V]) {
@@ -2894,7 +3033,8 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let [refs, smoothed] = neighbours.as_chunks_mut::<{ 4 * 32 + 1 }>().0 else {
             unreachable!("a buffer of `PREDICTED` values");
         };
-        self.reference_samples_into(c, tb.x, tb.y, n, refs);
+        let needs = self.neighbours(c, n, tb.intra_mode, tb.transquant_bypass);
+        self.reference_samples_into(c, tb.x, tb.y, n, needs, refs);
         let pred = &mut pred[..n * n];
         let bypass = tb.transquant_bypass;
         self.predict_with(c, n, tb.intra_mode, bypass, refs, smoothed, pred);
@@ -2920,15 +3060,11 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                     store_block(n, block, stride, &p[..n * n], None, max);
                 } else if max < 1 << 10 {
                     let mut pred = std::mem::take(&mut self.predicted);
-                    self.predict_samples(tb, &mut pred);
-                    let block = &mut self.frame.plane_mut(c)[start..];
-                    store_block(n, block, stride, &pred, None, max);
+                    self.predict_in_picture(tb, &mut pred, max);
                     self.predicted = pred;
                 } else {
                     let mut scratch = std::mem::take(&mut self.scratch);
-                    self.predict_samples(tb, &mut scratch);
-                    let block = &mut self.frame.plane_mut(c)[start..];
-                    store_block(n, block, stride, &scratch, None, max);
+                    self.predict_in_picture(tb, &mut scratch, max);
                     self.scratch = scratch;
                 }
             }
@@ -3418,7 +3554,7 @@ mod tests {
                     })
                     .collect();
                 let mut refs = [0; 4 * 32 + 1];
-                recon.reference_samples_into(c, n as u32, n as u32, n, &mut refs);
+                recon.reference_samples_into(c, n as u32, n as u32, n, Neighbours::ALL, &mut refs);
                 assert_eq!(refs[..=4 * n], expected, "plane {c}, blocks {present:09b}");
             }
         }
