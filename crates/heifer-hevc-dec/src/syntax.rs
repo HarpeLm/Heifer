@@ -15,7 +15,7 @@ use crate::cabac::ArithmeticDecoder;
 use crate::contexts::{Contexts, ctx};
 use crate::inter::{self, Motion, MotionSource, PartMode, PuGeom, SliceRefs};
 use crate::params::{Pps, Sps};
-use crate::scan::{CtbLayout, ScanType, scan_index, scan_order, sub_places};
+use crate::scan::{CtbLayout, ScanType, is_before, scan_index, scan_order, sub_places};
 use crate::slice::{SliceHeader, SliceType};
 use crate::{Cancel, Error};
 
@@ -322,21 +322,18 @@ pub struct Picture<'a> {
     pub decoded_ctbs: u32,
     // Grids at 4×4 luma granularity.
     w4: usize,
-    /// `SliceAddrRs` of the slice that decoded each 4×4 block (`u32::MAX` = not decoded yet).
-    slice_marks: Vec<u8>,
     ct_depth: Vec<u8>,
     intra_mode: Vec<u8>,
+    /// Empty if the SPS has no PCM.
     pcm: Vec<bool>,
     qp_y: Vec<i8>,
-    /// `cu_skip_flag` of each 4×4 block.
+    /// `cu_skip_flag` of each 4×4 block, empty as `motion` before a slice with references.
     skip: Vec<bool>,
     /// Motion of each 4×4 block ([`Motion::NONE`] for intra blocks).
     pub motion: Vec<Motion>,
     wpp_saved: Option<PackedContexts>,
     ds_saved: Option<PackedContexts>,
     slice_addr_rs: u32,
-    /// What the current slice writes in `slice_marks`.
-    slice_mark: u8,
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
     /// Checked at each row of CTBs.
@@ -349,7 +346,6 @@ pub struct Picture<'a> {
 #[derive(Debug, Default)]
 pub struct PictureBuffers {
     sao: Vec<SaoParams>,
-    slice_marks: Vec<u8>,
     ct_depth: Vec<u8>,
     intra_mode: Vec<u8>,
     pcm: Vec<bool>,
@@ -409,7 +405,6 @@ impl<'a> Picture<'a> {
             pps,
             decoded_ctbs: 0,
             w4,
-            slice_marks: buf.slice_marks,
             ct_depth: buf.ct_depth,
             intra_mode: buf.intra_mode,
             pcm: buf.pcm,
@@ -419,7 +414,6 @@ impl<'a> Picture<'a> {
             wpp_saved: None,
             ds_saved: None,
             slice_addr_rs: 0,
-            slice_mark: 1,
             last_qp_y: 0,
             cancel: Cancel::default(),
             is_set: false,
@@ -430,13 +424,12 @@ impl<'a> Picture<'a> {
         let n = self.w4 * self.sps.pic_height_in_luma_samples.div_ceil(4) as usize;
         let ctbs = (self.layout.width * self.layout.height) as usize;
         reset_grid(&mut self.sao, ctbs);
-        reset_grid(&mut self.slice_marks, n);
         reset_grid(&mut self.ct_depth, n);
         self.intra_mode.clear();
         self.intra_mode.resize(n, 1);
-        reset_grid(&mut self.pcm, n);
+        reset_grid(&mut self.pcm, if self.sps.pcm.is_some() { n } else { 0 });
         reset_grid(&mut self.qp_y, n);
-        reset_grid(&mut self.skip, n);
+        self.skip.clear();
         self.motion.clear();
         self.is_set = true;
     }
@@ -445,7 +438,6 @@ impl<'a> Picture<'a> {
     pub fn into_buffers(self) -> PictureBuffers {
         PictureBuffers {
             sao: self.sao,
-            slice_marks: self.slice_marks,
             ct_depth: self.ct_depth,
             intra_mode: self.intra_mode,
             pcm: self.pcm,
@@ -476,9 +468,8 @@ impl<'a> Picture<'a> {
         self.ct_depth[row..][columns.clone()].copy_from_slice(&above.depth[columns.clone()]);
         if !self.motion.is_empty() {
             self.skip[row..][columns.clone()].copy_from_slice(&above.skip[columns.clone()]);
-            self.motion[row..][columns.clone()].copy_from_slice(&above.motion[columns.clone()]);
+            self.motion[row..][columns.clone()].copy_from_slice(&above.motion[columns]);
         }
-        self.slice_marks[row..][columns].fill(self.slice_mark);
         self.sao[cx as usize] = above.sao[cx as usize];
     }
 
@@ -490,10 +481,7 @@ impl<'a> Picture<'a> {
 
     /// Sets the address of the current slice.
     pub(crate) fn set_slice_address(&mut self, address: u32) {
-        if address != self.slice_addr_rs {
-            self.slice_addr_rs = address;
-            next_mark(&mut self.slice_mark, &mut self.slice_marks);
-        }
+        self.slice_addr_rs = address;
     }
 
     /// Whether all CTBs of the picture have been decoded.
@@ -524,10 +512,15 @@ impl<'a> Picture<'a> {
             return false;
         }
         let (xn, yn) = (xn as u32, yn as u32);
-        self.slice_marks[self.idx(xn, yn)] == self.slice_mark
-            && (self.single_tile
-                || self.layout.tile_of_rs(self.ctb_rs(xn, yn))
-                    == self.layout.tile_of_rs(self.ctb_rs(x, y)))
+        let (ctb, ctb_n) = (self.ctb_rs(x, y), self.ctb_rs(xn, yn));
+        if ctb == ctb_n {
+            return is_before((xn >> 2, yn >> 2), (x >> 2, y >> 2), self.sps.log2_ctb_size);
+        }
+        // Slices are made of whole CTBs, decoded one after the other.
+        let [ts, ts_n, start] =
+            [ctb, ctb_n, self.slice_addr_rs].map(|rs| self.layout.rs_to_ts[rs as usize]);
+        (start..ts).contains(&ts_n)
+            && (self.single_tile || self.layout.tile_of_rs(ctb_n) == self.layout.tile_of_rs(ctb))
     }
 
     /// The unit on the left of (`x`, `y`), the start of a block, if it is available. Slices and tiles
@@ -561,7 +554,7 @@ impl<'a> Picture<'a> {
             (size as usize).div_ceil(4),
         );
         let columns = x4..(x4 + n4).min(w4);
-        let rows = y4..rows_in(y4 + n4, w4, pic.slice_marks.len());
+        let rows = y4..rows_in(y4 + n4, w4, pic.qp_y.len());
         fill_units(grid_sel(pic), w4, columns, rows, v);
     }
 }
@@ -666,7 +659,8 @@ pub fn decode_slice_segment(
         pic.set_grids();
     }
     if refs.is_some() && pic.motion.is_empty() {
-        pic.motion.resize(pic.slice_marks.len(), Motion::NONE);
+        pic.motion.resize(pic.qp_y.len(), Motion::NONE);
+        pic.skip.resize(pic.qp_y.len(), false);
     }
     let mut p = Parser::new(pic, header, slice_qp_y, data, refs)?;
     if header.dependent_slice_segment_flag {
@@ -799,7 +793,8 @@ pub(crate) fn decode_ctb_row<K: Sink>(
     mut after: impl FnMut(u32, &Picture<'_>, &K, &PackedContexts),
 ) -> Result<(), Error> {
     if refs.is_some() {
-        pic.motion.resize(pic.slice_marks.len(), Motion::NONE);
+        pic.motion.resize(pic.qp_y.len(), Motion::NONE);
+        pic.skip.resize(pic.qp_y.len(), false);
     }
     let mut p = Parser::new(pic, header, slice_qp_y, data, refs.copied())?;
     p.y_offset = y_offset;
@@ -1179,9 +1174,6 @@ impl Parser<'_, '_> {
         sink: &mut impl Sink,
     ) -> Result<(), Error> {
         let size = 1u32 << log2_size;
-        // Mark the area as decoded by this slice (neighbours inside the CU are decoded in z-order).
-        let mark = self.pic.slice_mark;
-        Picture::fill(|p| &mut p.slice_marks, self.pic, x0, y0, size, mark);
         Picture::fill(|p| &mut p.ct_depth, self.pic, x0, y0, size, depth);
 
         self.predict_qp(x0, y0);
