@@ -644,6 +644,19 @@ fn filter_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
     }
 }
 
+/// [`filter_row`] kept out of line. 10-bit rows of 8 stay scalar when this is inlined.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+#[inline(never)]
+fn filter_row_outlined<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
+    v: &[&[S; W]; T],
+    taps: &[u8; T],
+    start: S::Acc,
+    shift: u32,
+    out: &mut [i16; W],
+) {
+    filter_row::<S, W, T, SIGNS>(v, taps, start, shift, out);
+}
+
 /// A filter along rows, or along columns if `DOWN`, of samples as they are in a frame: the sums of
 /// the `T` half taps in the middle of `taps` and of `round`, shifted by `shift`.
 #[inline(never)]
@@ -683,7 +696,7 @@ fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const D
         let row = |r: usize| src.get(r * stride..).and_then(|row| row.first_chunk());
         let mut v: [&[S; W]; T] = std::array::from_fn(|t| row(t).expect("T - 1 more rows"));
         for (r, out) in out.iter_mut().enumerate() {
-            filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
+            filter_row_for::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
             if let Some(next) = row(r + T) {
                 v.copy_within(1.., 0);
                 v[T - 1] = next;
@@ -693,9 +706,25 @@ fn filter_by<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const D
         for (r, out) in out.iter_mut().enumerate() {
             let row = &src[r * stride..][..W + T - 1];
             let v = std::array::from_fn(|t| row[t..].first_chunk().expect("T - 1 more samples"));
-            filter_row::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
+            filter_row_for::<S, W, T, SIGNS>(&v, &taps, start, shift, out);
         }
     }
+}
+
+#[inline(always)]
+fn filter_row_for<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
+    v: &[&[S; W]; T],
+    taps: &[u8; T],
+    start: S::Acc,
+    shift: u32,
+    out: &mut [i16; W],
+) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.1")))]
+    if W == 8 && size_of::<S>() == 2 {
+        filter_row_outlined::<S, W, T, SIGNS>(v, taps, start, shift, out);
+        return;
+    }
+    filter_row::<S, W, T, SIGNS>(v, taps, start, shift, out);
 }
 
 /// [`filter()`] with the kernel for `taps`.
