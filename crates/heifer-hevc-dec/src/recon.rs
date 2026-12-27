@@ -9,7 +9,8 @@ use crate::pairs;
 use crate::params::{Pps, ScalingList, Sps};
 use crate::scan::CtbLayout;
 use crate::syntax::{
-    CodingUnit, PredictionUnit, SaoParams, Sink, TransformBlock, fill_units, next_mark, reset_grid,
+    CodingUnit, FLAT, PredictionUnit, SaoParams, Scaling, Sink, TransformBlock, fill_units,
+    next_mark, reset_grid, rows_in,
 };
 use crate::{Cancel, Error};
 
@@ -198,23 +199,15 @@ impl PlaneSample for u8 {
                 i8::try_from(eo[2]),
                 i8::try_from(eo[3]),
             ) {
+                // Written for SSE2: no comparison without equality, no choice, and no signed
+                // addition to unsigned bytes.
                 for (((d, &v), &av), &bv) in dst.iter_mut().zip(src).zip(a).zip(b) {
-                    let c = (i8::from(v > av) - i8::from(v < av))
-                        + (i8::from(v > bv) - i8::from(v < bv));
-                    let mut off = 0i8;
-                    if c == -2 {
-                        off = e0;
-                    }
-                    if c == -1 {
-                        off = e1;
-                    }
-                    if c == 1 {
-                        off = e2;
-                    }
-                    if c == 2 {
-                        off = e3;
-                    }
-                    *d = v.saturating_add_signed(off);
+                    let c = (i8::from(v >= av) - i8::from(v <= av))
+                        + (i8::from(v >= bv) - i8::from(v <= bv));
+                    let if_class = |class: i8, offset: i8| -i8::from(c == class) & offset;
+                    let off =
+                        if_class(-2, e0) | if_class(-1, e1) | if_class(1, e2) | if_class(2, e3);
+                    *d = ((v ^ 128) as i8).saturating_add(off) as u8 ^ 128;
                 }
                 return;
             }
@@ -268,19 +261,8 @@ impl PlaneSample for u16 {
         for (((d, &v), &av), &bv) in dst.iter_mut().zip(src).zip(a).zip(b) {
             let [v, a, b] = [v, av, bv].map(|v| v as i16);
             let c = (i16::from(v > a) - i16::from(v < a)) + (i16::from(v > b) - i16::from(v < b));
-            let mut off = 0;
-            if c == -2 {
-                off = e0;
-            }
-            if c == -1 {
-                off = e1;
-            }
-            if c == 1 {
-                off = e2;
-            }
-            if c == 2 {
-                off = e3;
-            }
+            let if_class = |class: i16, offset: i16| -i16::from(c == class) & offset;
+            let off = if_class(-2, e0) | if_class(-1, e1) | if_class(1, e2) | if_class(2, e3);
             *d = (v + off).clamp(0, max) as u16;
         }
     }
@@ -1429,26 +1411,43 @@ fn factors_start(n: usize, matrix_id: usize) -> usize {
     2 * (n * n - 16) + matrix_id * n * n
 }
 
-/// Directional prediction (§8.4.4.2.6) of the lines of an `n`×`n` block, columns when
-/// `transposed`, from the samples along them: `refs[base]` is the one before the first.
-fn predict_lines<V: Sum>(
-    n: usize,
-    refs: &[V],
-    base: usize,
-    angle: i32,
-    transposed: bool,
-    pred: &mut [V],
-) {
-    match n {
-        4 => predict_lines_of::<4, V>(refs, base, angle, transposed, pred),
-        8 => predict_lines_of::<8, V>(refs, base, angle, transposed, pred),
-        16 => predict_lines_of::<16, V>(refs, base, angle, transposed, pred),
-        _ => predict_lines_of::<32, V>(refs, base, angle, transposed, pred),
+/// Directional prediction (§8.4.4.2.6) of an `N`×`N` block from `refs`, its `4 * N + 1` neighbours.
+fn predict_angular<const N: usize, V: Sum>(refs: &[V], mode: u8, pred: &mut [V]) {
+    let angle = INTRA_PRED_ANGLE[usize::from(mode) - 2];
+    let vertical = mode >= 18;
+    let refs = &refs[..4 * N + 1];
+    // Lines run along the prediction direction: rows for vertical modes. They are computed one
+    // after the other (vectorizable), then transposed for horizontal modes.
+    if vertical && angle >= 0 {
+        predict_lines::<N, V>(refs, 2 * N, angle, false, pred);
+        return;
     }
+    // The neighbours along the lines, from the corner in `r[N]`, and before them those of the other
+    // side that negative angles reach.
+    let mut r = [V::default(); 3 * 32 + 1];
+    let along = &mut r[N..][..2 * N + 1];
+    if vertical {
+        along.copy_from_slice(&refs[2 * N..]);
+    } else {
+        for (r, &v) in along.iter_mut().zip(refs[..2 * N + 1].iter().rev()) {
+            *r = v;
+        }
+    }
+    let last = (N as i32 * angle) >> 5;
+    if last < -1 {
+        let inv = INV_ANGLE[usize::from(mode) - 11];
+        for x in last..=-1 {
+            let at = ((x * inv + 128) >> 8) as usize;
+            let at = if vertical { 2 * N - at } else { 2 * N + at };
+            r[(x + N as i32) as usize] = refs[at];
+        }
+    }
+    predict_lines::<N, V>(&r, N, angle, !vertical, pred);
 }
 
-/// [`predict_lines`] for one size, which the compiler vectorizes.
-fn predict_lines_of<const N: usize, V: Sum>(
+/// The lines of [`predict_angular`], columns of the block when `transposed`, from the samples along
+/// them: `refs[base]` is the one before the first.
+fn predict_lines<const N: usize, V: Sum>(
     refs: &[V],
     base: usize,
     angle: i32,
@@ -1522,6 +1521,18 @@ fn interleave<const N: usize, const M: usize, V: Sum>(
         }
     }
 }
+
+/// The modes, as bits, further than `threshold` from the horizontal (10) and the vertical (26).
+const fn smoothed(threshold: u8) -> u64 {
+    let (mut modes, mut mode) = (1, 2);
+    while mode < 35u8 {
+        let far = mode.abs_diff(10) > threshold && mode.abs_diff(26) > threshold;
+        modes |= (far as u64) << mode;
+        mode += 1;
+    }
+    modes
+}
+
 /// The intra modes that copy neighbours along lines, DC (1), horizontal (10) and vertical (26), into
 /// a block of `out`. With `edges`, the largest sample, the first line and column are smoothed.
 fn copy_neighbours<V: Sum, O: Copy>(
@@ -1623,18 +1634,18 @@ fn store_block_of<const N: usize, T: PlaneSample, V: Sum>(
     residual: Option<&[i32]>,
     max: i32,
 ) {
-    // `pred` may be a longer buffer.
-    let rows = block.chunks_mut(stride).zip(&pred.as_chunks::<N>().0[..N]);
+    // `pred` may be a longer buffer. Rows by hand: an iterator of chunks divides by `stride`.
+    let pred = &pred.as_chunks::<N>().0[..N];
     if let Some(residual) = residual {
-        for ((row, p), r) in rows.zip(residual.as_chunks::<N>().0) {
-            let row: &mut [T] = &mut row[..N];
+        for (y, (p, r)) in pred.iter().zip(residual.as_chunks::<N>().0).enumerate() {
+            let row = &mut block[y * stride..][..N];
             for x in 0..N {
                 row[x] = p[x].add_residual(r[x], max);
             }
         }
     } else {
-        for (row, p) in rows {
-            let row: &mut [T] = &mut row[..N];
+        for (y, p) in pred.iter().enumerate() {
+            let row = &mut block[y * stride..][..N];
             for x in 0..N {
                 row[x] = T::from_in_range(p[x].int());
             }
@@ -1712,19 +1723,17 @@ pub struct Reconstructor<'a, F = Frame> {
 }
 
 /// The neighbours that an intra prediction reads: the samples on the left of the block, and those
-/// that follow them below or the samples above on the right.
+/// that follow them below.
 #[derive(Clone, Copy)]
 struct Neighbours {
     left: bool,
     below: bool,
-    right: bool,
 }
 
 impl Neighbours {
     const ALL: Self = Self {
         left: true,
         below: true,
-        right: true,
     };
 }
 
@@ -2272,10 +2281,10 @@ impl<'a, F> Reconstructor<'a, F> {
 
     #[inline]
     fn mark_decoded(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let h4 = self.decoded.len() / self.w4;
         let x4 = x as usize >> 2;
         let x4_end = ((x + w) as usize).div_ceil(4).min(self.w4);
-        let rows = y as usize >> 2..((y + h) as usize).div_ceil(4).min(h4);
+        let end = ((y + h) as usize).div_ceil(4);
+        let rows = y as usize >> 2..rows_in(end, self.w4, self.decoded.len());
         fill_units(
             &mut self.decoded,
             self.w4,
@@ -2524,16 +2533,18 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
     ) -> bool {
         let refs = &mut refs[..4 * N + 1];
         let (x4, y4) = (|x: usize| (x * sw) >> 2, |y: usize| (y * sh) >> 2);
-        let present = |&mark: &u8| mark == self.slice_mark;
+        // Blocks are decoded in z-order: one of this size next to it is there as a whole or not at
+        // all, unless intra prediction leaves out the inter blocks.
+        let whole = !self.pps.constrained_intra_pred_flag;
         // Whether `count` units, one every `step`, are present, if they are alike.
         let alike = |mut at: usize, step: usize, count: usize| {
-            if count == 0 {
-                return Some(false);
+            let first = self.decoded[at] == self.slice_mark;
+            if whole {
+                return Some(first);
             }
-            let first = present(&self.decoded[at]);
             for _ in 1..count {
                 at += step;
-                if present(&self.decoded[at]) != first {
+                if (self.decoded[at] == self.slice_mark) != first {
                     return None;
                 }
             }
@@ -2543,7 +2554,7 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         let above = y4(y0 - 1) * w4;
         let (top, right, end) = (x4(x0), x4(x0 + N), x4(x0 + 2 * N - 1) + 1);
         let (side, below, bottom) = (y4(y0), y4(y0 + N), y4(y0 + 2 * N - 1) + 1);
-        if !present(&self.decoded[above + left])
+        if self.decoded[above + left] != self.slice_mark
             || alike(above + top, 1, right - top) != Some(true)
             || alike(side * w4 + left, w4, below - side) != Some(true)
         {
@@ -2554,49 +2565,46 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         if !(fits_right || x0 + N == stride) || !(fits_below || y0 + N == height) {
             return false;
         }
-        let (Some(has_right), Some(has_below)) = (
-            alike(
-                above + right,
-                1,
-                if fits_right && needs.right {
-                    end - right
-                } else {
-                    0
-                },
-            ),
-            alike(
-                below * w4 + left,
-                w4,
-                if fits_below && needs.below {
-                    bottom - below
-                } else {
-                    0
-                },
-            ),
-        ) else {
+        let has_right = if fits_right {
+            alike(above + right, 1, end - right)
+        } else {
+            Some(false)
+        };
+        let has_below = if fits_below && needs.below {
+            alike(below * w4 + left, w4, bottom - below)
+        } else {
+            Some(false)
+        };
+        let (Some(has_right), Some(has_below)) = (has_right, has_below) else {
             return false;
         };
 
         let row = &plane[(y0 - 1) * stride + x0 - 1..][..2 * N + 1];
-        for (r, v) in refs[2 * N..].iter_mut().zip(row) {
+        let last = V::new(row[N].to_i32());
+        let (near, far) = refs[2 * N..].split_at_mut(N + 1);
+        for (r, v) in near.iter_mut().zip(row) {
             *r = V::new(v.to_i32());
         }
-        if !has_right {
-            let last = refs[3 * N];
-            refs[3 * N + 1..].fill(last);
+        // Chosen without a branch: it changes at each block.
+        for (r, v) in far.iter_mut().zip(&row[N + 1..]) {
+            *r = if has_right { V::new(v.to_i32()) } else { last };
         }
         if !needs.left {
             return true;
         }
-        let first = if has_below { 0 } else { N };
-        let mut at = y0 * stride + x0 - 1;
-        for r in refs[first..2 * N].iter_mut().rev() {
-            *r = V::new(plane[at].to_i32());
-            at += stride;
-        }
-        if needs.below && !has_below {
-            let last = refs[N];
-            refs[..N].fill(last);
+        let column = |first: usize, refs: &mut [V]| {
+            let mut at = first * stride + x0 - 1;
+            for r in refs[..N].iter_mut().rev() {
+                *r = V::new(plane[at].to_i32());
+                at += stride;
+            }
+        };
+        let (far, near) = refs[..2 * N].split_at_mut(N);
+        column(y0, near);
+        if has_below {
+            column(y0 + N, far);
+        } else if needs.below {
+            far.fill(near[0]);
         }
         true
     }
@@ -2629,14 +2637,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
 
     /// Whether `mode` takes the filtered samples.
     fn takes_smoothed(&self, c: usize, n: usize, mode: u8) -> bool {
-        let mode = i32::from(mode);
-        let thres = match n {
-            4 => return false,
-            8 => 7,
-            16 => 1,
-            _ => 0,
-        };
-        mode != 1 && (mode - 26).abs().min((mode - 10).abs()) > thres && self.smooths_references(c)
+        // The modes that do for 4×4, 8×8, 16×16 and 32×32 blocks.
+        const SMOOTHED: [u64; 4] = [0, smoothed(7), smoothed(1), smoothed(0)];
+        SMOOTHED[(n.trailing_zeros() as usize - 2) & 3] >> mode & 1 != 0
+            && self.smooths_references(c)
     }
 
     /// Filters the reference samples (§8.4.4.2.3).
@@ -2689,7 +2693,6 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         Neighbours {
             left: mode < 26 || mode == 26 && self.smooths_edges(c, n, mode, transquant_bypass),
             below: mode == 0 || (2..10).contains(&mode),
-            right: mode == 0 || mode > 26,
         }
     }
 
@@ -2743,48 +2746,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
                 let edges = self.smooths_edges(c, n, mode, transquant_bypass);
                 copy_neighbours(n, mode, refs, edges.then_some(max), V::new, pred, n);
             }
-            _ => {
-                let angle = INTRA_PRED_ANGLE[usize::from(mode) - 2];
-                let vertical = mode >= 18;
-                // j runs along the prediction direction: rows for vertical modes. Rows are
-                // computed contiguously (vectorizable), then transposed for horizontal modes.
-                if vertical && angle >= 0 {
-                    predict_lines(n, refs, 2 * n, angle, false, pred);
-                } else {
-                    let mut r = [V::default(); 3 * 32 + 1];
-                    let main = |i: i32| {
-                        if vertical {
-                            top(refs, i - 1)
-                        } else {
-                            left(refs, i - 1)
-                        }
-                    };
-                    let side = |i: i32| {
-                        if vertical {
-                            left(refs, i - 1)
-                        } else {
-                            top(refs, i - 1)
-                        }
-                    };
-                    for x in 0..=n_i {
-                        r[(x + n_i) as usize] = main(x);
-                    }
-                    if angle < 0 {
-                        let inv = INV_ANGLE[usize::from(mode) - 11];
-                        let last = (n_i * angle) >> 5;
-                        if last < -1 {
-                            for x in last..=-1 {
-                                r[(x + n_i) as usize] = side((x * inv + 128) >> 8);
-                            }
-                        }
-                    } else {
-                        for x in n_i + 1..=2 * n_i {
-                            r[(x + n_i) as usize] = main(x);
-                        }
-                    }
-                    predict_lines(n, &r, n, angle, !vertical, pred);
-                }
-            }
+            _ => match n {
+                4 => predict_angular::<4, V>(refs, mode, pred),
+                8 => predict_angular::<8, V>(refs, mode, pred),
+                16 => predict_angular::<16, V>(refs, mode, pred),
+                _ => predict_angular::<32, V>(refs, mode, pred),
+            },
         }
     }
 
@@ -2826,26 +2793,10 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
-    /// Computes the residual of a block from its coefficients (§8.6.2 to §8.6.4).
-    /// `d` and `g_buf` are scratch buffers of at least `n * n` values.
-    fn residual(
-        &self,
-        tb: &TransformBlock<'_>,
-        coeffs: &[i32],
-        out: &mut [i32],
-        d: &mut [i32],
-        g_buf: &mut [i32],
-    ) {
-        let n = 1usize << tb.log2_size;
+    /// `levelScale[qP % 6] << (qP / 6)` (§8.6.4.1), with the quantization parameter of §8.6.1.
+    fn level_scale(&self, tb: &TransformBlock<'_>) -> i64 {
+        const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
         let c = usize::from(tb.c_idx);
-        if tb.transquant_bypass {
-            out[..n * n].copy_from_slice(&coeffs[..n * n]);
-            self.rotate_and_rdpcm(tb, &mut out[..n * n]);
-            return;
-        }
-        let bit_depth = i32::from(self.frame.bit_depth()[usize::from(c > 0)]);
-
-        // Quantization parameter (§8.6.1).
         let qp_bd_y = 6 * (i32::from(self.sps.bit_depth_luma) - 8);
         let qp_bd_c = 6 * (i32::from(self.sps.bit_depth_chroma) - 8);
         let qp = if c == 0 {
@@ -2876,18 +2827,53 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             };
             qpc + qp_bd_c
         };
+        LEVEL_SCALE[(qp % 6) as usize] << (qp / 6)
+    }
 
-        // Scaling (§8.6.4.1).
-        const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
+    /// See [`Sink::scaling`]. Levels not to scale, or with more than 16 bits, stay for `residual`.
+    fn sink_scaling(&self, tb: &TransformBlock<'_>) -> Option<Scaling<'_>> {
+        let extended = self.sps.range_extension.extended_precision_processing_flag;
+        if tb.transquant_bypass || extended {
+            return None;
+        }
+        let n = 1usize << tb.log2_size;
+        let c = usize::from(tb.c_idx);
+        Some(Scaling {
+            factors: if self.factors.is_empty() {
+                FLAT
+            } else {
+                &self.factors[factors_start(n, c + if tb.inter { 3 } else { 0 })..][..n * n]
+            },
+            scale: self.level_scale(tb),
+            shift: u32::from(self.frame.bit_depth()[usize::from(c > 0)] + tb.log2_size) - 5,
+        })
+    }
+
+    /// Computes the residual of a block from its coefficients (§8.6.2 to §8.6.4).
+    /// `d` and `g_buf` are scratch buffers of at least `n * n` values.
+    fn residual(
+        &self,
+        tb: &TransformBlock<'_>,
+        coeffs: &[i32],
+        out: &mut [i32],
+        d: &mut [i32],
+        g_buf: &mut [i32],
+    ) {
+        let n = 1usize << tb.log2_size;
+        let c = usize::from(tb.c_idx);
+        if tb.transquant_bypass {
+            out[..n * n].copy_from_slice(&coeffs[..n * n]);
+            self.rotate_and_rdpcm(tb, &mut out[..n * n]);
+            return;
+        }
+        let bit_depth = i32::from(self.frame.bit_depth()[usize::from(c > 0)]);
+
+        // Scaling (§8.6.4.1), if it was not done as the levels were read.
         let extended = self.sps.range_extension.extended_precision_processing_flag;
         let log2_tr = if extended { 15.max(bit_depth + 6) } else { 15 };
         let coeff_min = -(1i64 << log2_tr);
         let coeff_max = (1i64 << log2_tr) - 1;
         let bd_shift = bit_depth + i32::from(tb.log2_size) + 10 - log2_tr;
-        let scale = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
-        let flat = self.factors.is_empty() || (tb.transform_skip && n > 4);
-        // matrixId: intra Y, Cb, Cr then inter Y, Cb, Cr (Table 7-4).
-        let matrix_id = c + if tb.inter { 3 } else { 0 };
         // Only the rectangle holding the non-zero coefficients is scaled, padded with zeros to
         // the width the transform reads; transform skip uses the whole block.
         let (cols, rows) = if tb.transform_skip {
@@ -2896,78 +2882,88 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             let (c, r) = tb.coeff_bounds;
             (usize::from(c).clamp(1, n), usize::from(r).clamp(1, n))
         };
-        let width = if tb.transform_skip {
-            n
+        let d = if tb.scaled {
+            &coeffs[..n * n]
         } else {
-            (cols.div_ceil(4) * 4).min(n)
-        };
-        let d = &mut d[..n * n];
-        let rnd = 1i64 << (bd_shift - 1);
-        let flat_factor = 16 * scale;
-        if flat {
-            if !extended && flat_factor <= 65000 {
-                let ff = flat_factor as i32;
-                let rnd32 = rnd as i32;
-                for (src, dst) in coeffs.chunks_exact(n).zip(d.chunks_exact_mut(n)).take(rows) {
-                    dst[cols..width].fill(0);
-                    for (&level, o) in src[..cols].iter().zip(&mut dst[..cols]) {
-                        *o = ((level * ff + rnd32) >> bd_shift).clamp(-32768, 32767);
-                    }
-                }
+            let flat = self.factors.is_empty() || (tb.transform_skip && n > 4);
+            // matrixId: intra Y, Cb, Cr then inter Y, Cb, Cr (Table 7-4).
+            let matrix_id = c + if tb.inter { 3 } else { 0 };
+            let width = if tb.transform_skip {
+                n
             } else {
-                for (src, dst) in coeffs.chunks_exact(n).zip(d.chunks_exact_mut(n)).take(rows) {
-                    dst[cols..width].fill(0);
-                    for (&level, o) in src[..cols].iter().zip(&mut dst[..cols]) {
-                        *o = ((i64::from(level) * flat_factor + rnd) >> bd_shift)
-                            .clamp(coeff_min, coeff_max) as i32;
-                    }
-                }
-            }
-        } else {
-            let factors = &self.factors[factors_start(n, matrix_id)..][..n * n];
-            // Past `cols`, coefficients are zero, and so is their scaled value.
-            let blocks = || {
-                coeffs
-                    .chunks_exact(n)
-                    .zip(factors.chunks_exact(n))
-                    .take(rows)
-                    .map(|(src, m)| src[..width].chunks_exact(4).zip(m.chunks_exact(4)))
+                (cols.div_ceil(4) * 4).min(n)
             };
-            if !extended {
-                let (scale32, rnd32) = (scale as i32, rnd as i32);
-                let mut bits = 0;
-                for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
-                    for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
-                        for k in 0..4 {
-                            bits |= level[k] ^ (level[k] >> 31);
-                            let factor = i32::from(m[k]).wrapping_mul(scale32);
-                            let v = level[k].wrapping_mul(factor).wrapping_add(rnd32);
-                            o[k] = (v >> bd_shift).clamp(-32768, 32767);
+            let d = &mut d[..n * n];
+            let rnd = 1i64 << (bd_shift - 1);
+            let scale = self.level_scale(tb);
+            let flat_factor = 16 * scale;
+            if flat {
+                if !extended && flat_factor <= 65000 {
+                    let ff = flat_factor as i32;
+                    let rnd32 = rnd as i32;
+                    for (src, dst) in coeffs.chunks_exact(n).zip(d.chunks_exact_mut(n)).take(rows) {
+                        dst[cols..width].fill(0);
+                        for (&level, o) in src[..cols].iter().zip(&mut dst[..cols]) {
+                            *o = ((level * ff + rnd32) >> bd_shift).clamp(-32768, 32767);
+                        }
+                    }
+                } else {
+                    for (src, dst) in coeffs.chunks_exact(n).zip(d.chunks_exact_mut(n)).take(rows) {
+                        dst[cols..width].fill(0);
+                        for (&level, o) in src[..cols].iter().zip(&mut dst[..cols]) {
+                            *o = ((i64::from(level) * flat_factor + rnd) >> bd_shift)
+                                .clamp(coeff_min, coeff_max)
+                                as i32;
                         }
                     }
                 }
-                // Levels this large are rare: 32 bits may not have been enough.
-                if (i64::from(bits) + 1) * 255 * scale + rnd > i64::from(i32::MAX) {
+            } else {
+                let factors = &self.factors[factors_start(n, matrix_id)..][..n * n];
+                // Past `cols`, coefficients are zero, and so is their scaled value.
+                let blocks = || {
+                    coeffs
+                        .chunks_exact(n)
+                        .zip(factors.chunks_exact(n))
+                        .take(rows)
+                        .map(|(src, m)| src[..width].chunks_exact(4).zip(m.chunks_exact(4)))
+                };
+                if !extended {
+                    let (scale32, rnd32) = (scale as i32, rnd as i32);
+                    let mut bits = 0;
+                    for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                        for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                            for k in 0..4 {
+                                bits |= level[k] ^ (level[k] >> 31);
+                                let factor = i32::from(m[k]).wrapping_mul(scale32);
+                                let v = level[k].wrapping_mul(factor).wrapping_add(rnd32);
+                                o[k] = (v >> bd_shift).clamp(-32768, 32767);
+                            }
+                        }
+                    }
+                    // Levels this large are rare: 32 bits may not have been enough.
+                    if (i64::from(bits) + 1) * 255 * scale + rnd > i64::from(i32::MAX) {
+                        for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
+                            for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
+                                for k in 0..4 {
+                                    let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
+                                    o[k] = (v >> bd_shift).clamp(-32768, 32767) as i32;
+                                }
+                            }
+                        }
+                    }
+                } else {
                     for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
                         for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
                             for k in 0..4 {
                                 let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
-                                o[k] = (v >> bd_shift).clamp(-32768, 32767) as i32;
+                                o[k] = (v >> bd_shift).clamp(coeff_min, coeff_max) as i32;
                             }
                         }
                     }
                 }
-            } else {
-                for (dst, row) in d.chunks_exact_mut(n).zip(blocks()) {
-                    for (o, (level, m)) in dst.chunks_exact_mut(4).zip(row) {
-                        for k in 0..4 {
-                            let v = i64::from(level[k]) * (i64::from(m[k]) * scale) + rnd;
-                            o[k] = (v >> bd_shift).clamp(coeff_min, coeff_max) as i32;
-                        }
-                    }
-                }
             }
-        }
+            d
+        };
 
         let bd_shift2 = (20 - bit_depth).max(if extended { 11 } else { 0 });
         let rnd2 = if bd_shift2 > 0 {
@@ -3409,6 +3405,10 @@ impl Sink for Reconstructor<'_, Frame> {
         self.sink_transform_block(tb);
     }
 
+    fn scaling(&self, tb: &TransformBlock<'_>) -> Option<Scaling<'_>> {
+        self.sink_scaling(tb)
+    }
+
     fn pcm(&mut self, cu_x: u32, cu_y: u32, log2_size: u8, samples: [&[u16]; 3]) {
         self.sink_pcm(cu_x, cu_y, log2_size, samples);
     }
@@ -3429,6 +3429,10 @@ impl Sink for Reconstructor<'_, Frame> {
 impl Sink for Reconstructor<'_, Frame8> {
     fn transform_block(&mut self, tb: &TransformBlock<'_>) {
         self.sink_transform_block(tb);
+    }
+
+    fn scaling(&self, tb: &TransformBlock<'_>) -> Option<Scaling<'_>> {
+        self.sink_scaling(tb)
     }
 
     fn pcm(&mut self, cu_x: u32, cu_y: u32, log2_size: u8, samples: [&[u16]; 3]) {
@@ -3539,12 +3543,20 @@ mod tests {
         check::<32>(&mut seed);
     }
 
-    /// §8.4.4.2.2: with constrained intra prediction, any neighbour of a block may be missing. All
-    /// the cases of the 8×8 block at (8, 8) and of its chroma, which has the same neighbours.
+    /// §8.4.4.2.2: with constrained intra prediction, any neighbour of a block may be missing,
+    /// without it those of a whole block. All the cases of the 8×8 block at (8, 8) and of its
+    /// chroma, which has the same neighbours.
     #[test]
     fn missing_reference_samples_take_the_value_before_them() {
-        let (sps, pps) = small_sets();
-        let mut recon = Reconstructor::new(&sps, &pps);
+        let (sps, mut pps) = small_sets();
+        for constrained in [false, true] {
+            pps.constrained_intra_pred_flag = constrained;
+            check_missing_reference_samples(&sps, &pps);
+        }
+    }
+
+    fn check_missing_reference_samples(sps: &Sps, pps: &Pps) {
+        let mut recon = Reconstructor::new(sps, pps);
         for (c, stride) in [(0, 64), (1, 32)] {
             for (i, sample) in recon.frame.plane_mut(c).iter_mut().enumerate() {
                 *sample = (i / stride * 64 + i % stride) as u16;
@@ -3553,7 +3565,14 @@ mod tests {
         // The 4×4 luma blocks around it, from the bottom left to the top right.
         let left = [20, 16, 12, 8, 4].map(|y| (4, y));
         let top = [8, 12, 16, 20].map(|x| (x, 4));
-        for present in 0..1u32 << 9 {
+        // The two of each 8×8 block, but for the corner.
+        let whole = |present: u32| {
+            [0, 2, 5, 7]
+                .iter()
+                .all(|i| [0, 3].contains(&(present >> i & 3)))
+        };
+        let cases = (0..1 << 9).filter(|&p| pps.constrained_intra_pred_flag || whole(p));
+        for present in cases {
             for (i, &(x, y)) in left.iter().chain(&top).enumerate() {
                 recon.set_reconstructed(x, y, 4, 4, present >> i & 1 != 0);
             }
@@ -3702,6 +3721,7 @@ mod tests {
                             log2_size,
                             intra_mode: 1,
                             coeffs: Some(&coeffs),
+                            scaled: false,
                             coeff_bounds: (1, 1),
                             transform_skip,
                             transquant_bypass: false,
