@@ -17,6 +17,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 4. **Un gain sur M5 peut être une perte sur x86-64**, et l'inverse : NEON sépare les voisins en une instruction, SSE2 non.
 5. **Quand les threads sont occupés à 97 % ou plus**, l'ordre des tâches ne peut plus rien donner : seul compte le travail total.
 6. **`std::arch` ne sert à rien sans `unsafe`** : une fonction ordinaire n'a pas le droit d'appeler une fonction `#[target_feature]`, même pour NEON ou SSE2, toujours présents (rustc 1.100.1).
+7. **L'assembleur de `cargo rustc -- --emit asm` n'est pas celui d'une compilation normale** : des boucles y sont vectorisées et ne le sont plus dans le vrai programme. Désassembler la bibliothèque construite par `cargo build --release`.
 
 ## AV1, décodeur
 
@@ -83,6 +84,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Référence en une bande cherchée une fois par bloc, au lieu d'une fois par fenêtre, warp compris | 0,995 ± 0,007 sur 14 vidéos | 3 % de gagné sur deux vidéos, 2 % de perdu sur une autre, pour 60 lignes | cause des pertes trouvée |
 | x86-64, 10 bits : produits signés et coefficients gardés par ligne | 1,020 sur un extrait, pour 2,7 % d'instructions en moins | les coefficients sont rechargés à chaque produit | produits groupés sans rechargement |
 | x86-64, filtre vertical par tranches de 16 dès 32 de large | -1,1 à +1,1 % d'instructions | 125 valeurs mises de côté sur la pile avec 8 coefficients, rien de changé avec 6 | |
+| x86-64, `masked` avec une fonction par largeur, comme `average_w` | plus lent | `pmaddwd` perdu, 33 `imul` à la place | |
+| x86-64, mélange par masque (`masked`) avec `pmaddwd` | 8 bits : 52 M d'instructions au lieu de 43 ; 10 bits : 61 au lieu de 64 | LLVM s'en sort déjà bien ; l'appel par ligne coûte ce que le produit gagne | |
 
 ### Déformations (warp)
 
@@ -96,6 +99,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Coefficients de déformation sur 16 bits | 0,999 | | |
 | x86-64, `warp_sum` sur des tableaux de 8 | 0, même assembleur | 64 produits un par un restent | |
 | Fenêtre de 15 lignes fixes quand elles sont dans une seule bande | 0,998 ± 0,003 | jusqu'à 2,8 % d'instructions en moins, qui ne coûtaient rien | |
+| x86-64, un seul noyau pour tous les warps, sans les variantes à filtres égaux | 1,029 sur 4 extraits, 1,074 sur le pire | ces variantes prennent 6 à 13 instructions par valeur, le cas général 21 au mieux | |
+| x86-64, filtres horizontaux quatre par quatre, comme les verticaux | 104 M d'instructions au lieu de 101 | la boucle sur 15 lignes est déjà bien compilée | |
 
 ### Vecteurs de mouvement
 
@@ -133,6 +138,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Fenêtre bornée ; listes de blocs | 0,995 à 1,011 ; 1,000 à 1,012 | | |
 | Recherche des blocs et copie des bords réécrites | 0,997 ± 0,004 | le `+3` à `+15 %` mesuré d'abord sur quatre vidéos venait sans doute du placement du code : il disparaît sur la moyenne de six placements | |
 | Recherche des blocs sans branches | 0,998 ± 0,003 | dans le bruit | les indicateurs `skip` changent de disposition |
+| x86-64, voisins de même poids additionnés avant la multiplication | photos 0,994, vidéos 1,02 ; +2 % d'instructions sur M5 | | |
+| x86-64, les deux boucles des voisins en une seule | photos 1,000, vidéos 0,987 ± 0,029 ; +0,2 % d'instructions sur M5 | dans le bruit | mesure x86 plus stable |
 | Filtrer juste derrière le décodage, une rangée de superblocs à la fois (1 thread) | 1,009 | non cherchée : le cache du M5 contient sans doute déjà l'image | x86-64 ou 4K |
 
 ### Restauration
@@ -216,7 +223,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Thread bloqué qui prend une autre ligne | pas codé | à 10 threads, on est à 13 % du débit maximal du Mac ; à 4, à 2 % | |
 | `interpolate` appelée une seule fois sur une tranche réunie | M5 : `Fast` +4,3 %, `Medium` +6,3 % ; perte aussi sur x86-64 | non cherchée | |
 | Transformée par lignes entières en 16×16, sur M5 | +70 % | bonne pour le 32×32 seulement | |
-| `pmaddwd` par lignes appariées à la main (x86-64) | plus lent | LLVM ne le trouve pas | SIMD explicite permis |
+| `pmaddwd` par lignes appariées à la main (x86-64) | plus lent | LLVM ne le trouve pas | oui : le module `pairs` de `heifer-av1-dec/src/motion.rs` a trouvé une forme que LLVM garde |
 | `Slow` avec les 35 directions | taille -0,9 %, calculs +60 % | | |
 | Poids plus forts sur les zones lisses | jusqu'à +8 % de taille à luminance égale sur les photos | | |
 | Réglages du choix des coefficients | aucun gain, 1,7 fois plus lent | | |
