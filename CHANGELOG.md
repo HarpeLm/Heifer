@@ -5,7 +5,7 @@
 **Changed**
 
 - **Faster HEIC encoding (`heifer-hevc-enc`)**: blocks that are clearly better split in the source are no longer tried whole, and `Medium` compares fewer modes. In 4:2:0, `Medium` takes about 35% less time for still pictures, with files 1.3% larger at equal SSIM: they stay 8% smaller than those of x265 `medium`. `Fast` takes 18 to 20% less time for the same size at equal SSIM, 1% more at equal PSNR, and 16% less time in 4:4:4. Grey pictures change too. Apart from the fix below, `Fastest`, `Slow`, 4:2:2 and lossless pictures, sequences, and `Medium` in 4:4:4 do not.
-- **Faster AV1 decoding, above all on x86-64 (`heifer-av1-dec`)**: on an AMD EPYC, 14 photos take 30% less time on one thread and 21% less on four and eight, and 4 videos 25%, 14% and 12% less. Against dav1d, which has AVX2 code, that is 1.54 times its time for photos and 1.85 for videos on one thread, 1.01 and 0.80 on four. On an Apple M5, still pictures take 2 to 3% less time and videos about 1% less.
+- **Faster AV1 decoding, above all on x86-64 (`heifer-av1-dec`)**: on an AMD EPYC, 14 photos take about 32% less time on one thread and 21% less on four and eight, and 4 videos 27%, 14% and 12% less. Against dav1d, which has AVX2 code, that is 1.5 times its time for photos and 1.8 for videos on one thread, about the same and 0.8 on four. Built with `-C target-cpu=x86-64-v3`, for processors with AVX2, it is 1.4 times for photos and 1.75 for videos on one thread. On an Apple M5, still pictures take 2 to 3% less time and videos about 2% less.
 
 **Fixed**
 
