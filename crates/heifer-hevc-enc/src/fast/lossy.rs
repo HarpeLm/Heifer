@@ -148,6 +148,11 @@ pub(crate) fn encode_lossy(
         };
         params.wpp &= busy as f64 > SMALL as f64 * 2f64.powf(f64::from(coarse) / 6.0);
     }
+    #[cfg(test)]
+    let kept = Mutex::new([0, 1, 2].map(|c| {
+        let half = if c > 0 { half } else { 0 };
+        vec![0; (params.width >> half) as usize * ((rows * CTB) >> half)]
+    }));
     let picture = Picture {
         width: params.width as usize,
         height: rows * CTB,
@@ -168,6 +173,8 @@ pub(crate) fn encode_lossy(
             SpeedPreset::Medium => &Reach::MEDIUM,
             _ => &Reach::FAST,
         },
+        #[cfg(test)]
+        kept: &kept,
     };
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
@@ -204,6 +211,8 @@ pub(crate) fn encode_lossy(
             )
         },
     );
+    #[cfg(test)]
+    DECODED.set(kept.into_inner().unwrap());
     substreams.retain(|s| !s.is_empty());
     encoded(&params, substreams)
 }
@@ -244,6 +253,17 @@ struct Picture<'a> {
     /// Whether to search as `Medium` and the slower presets do.
     thorough: bool,
     reach: &'a Reach,
+    #[cfg(test)]
+    kept: &'a Mutex<[Vec<u16>; 3]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The planes of the last picture coded by this thread as its encoder decoded them, before the
+    /// in-loop filters.
+    pub(super) static DECODED: std::cell::RefCell<[Vec<u16>; 3]> = const {
+        std::cell::RefCell::new([const { Vec::new() }; 3])
+    };
 }
 
 /// Quantization with a QP, for blocks of a size.
@@ -515,6 +535,17 @@ impl Picture<'_> {
                 }
                 written.push(coded);
                 first += 1 << (2 * (unit.log2 - 2));
+            }
+            #[cfg(test)]
+            for (c, kept) in self.kept.lock().unwrap().iter_mut().enumerate() {
+                if c < self.src.len() {
+                    let half = if c > 0 { self.half } else { 0 };
+                    let (n, stride) = (CTB >> half, self.width >> half);
+                    for y in 0..n {
+                        kept[(row * n + y) * stride + i * n..][..n]
+                            .copy_from_slice(&block.decoded[c][(y + 1) * stride + i * n..][..n]);
+                    }
+                }
             }
             let mut sao = SaoParams::default();
             if self.rates.is_some() {
