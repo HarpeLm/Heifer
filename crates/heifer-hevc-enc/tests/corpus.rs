@@ -6,7 +6,7 @@
 //!
 //! Sequences with P and B pictures get the same checks, but are not recorded.
 //!
-//! Debug builds take one case in ten.
+//! Debug builds take one case in eleven: with ten, they would only see half of the presets.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -349,7 +349,7 @@ fn name(case: &Case) -> String {
 fn generated_pictures_encode_as_recorded() {
     let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/encoded.tsv");
     let ffmpeg = std::env::var("HEIFER_FFMPEG").ok();
-    let step = if cfg!(debug_assertions) { 10 } else { 1 };
+    let step = if cfg!(debug_assertions) { 11 } else { 1 };
     let cases: Vec<_> = cases().into_iter().step_by(step).collect();
     let results = check_all(&cases, |case| (name(case), check(case, ffmpeg.as_deref())));
     let (mut lines, mut report) = (Vec::new(), String::new());
