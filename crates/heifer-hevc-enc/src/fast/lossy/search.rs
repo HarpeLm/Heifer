@@ -12,19 +12,52 @@ const LAMBDA: u32 = 360;
 /// Magnitudes, in 1/64 of a level, below which a level is zero without a comparison.
 const NOTHING: u16 = 38;
 
-/// How many modes are compared by their errors and bits.
-const FULL: usize = 4;
+/// The most modes that are compared by their errors and bits.
+const FULL: usize = 8;
 
-/// Modes whose Hadamard cost is above that of the best, in sixteenths, are not compared.
-const NEAR: [u32; 2] = [24, 28];
+/// How far a preset searches around the decisions made from the source.
+pub(super) struct Reach {
+    /// How many modes are compared by their errors and bits.
+    modes: usize,
+    /// The same where splitting the source gained something.
+    doubtful: usize,
+    /// Modes whose Hadamard cost is above that of the best, in sixteenths, are not compared.
+    near: u32,
+    /// The step between the angular modes that are all tried by their Hadamard cost.
+    step: Option<usize>,
+    /// How many sizes below those chosen from the source are compared; above, it is one.
+    down: u8,
+    /// From this gain of splitting the source on, in 1/32, the whole block is not tried.
+    split_from: Option<u8>,
+    /// Whether the errors and bits of chroma count in the choice of sizes, in 4:2:0.
+    pub(super) colour: bool,
+}
 
-/// How many sizes above and below those chosen from the source are compared.
-const UP: u32 = 1;
-const DOWN: u32 = 1;
-
-/// From this gain of splitting the source on, the whole block is not tried: 44/32. With a smaller
-/// gain, only its best mode is.
-const SPLIT_FROM: u8 = 44;
+impl Reach {
+    pub(super) const FAST: Self = Self {
+        modes: 4,
+        doubtful: 1,
+        near: 24,
+        step: None,
+        down: 1,
+        split_from: Some(44),
+        colour: false,
+    };
+    pub(super) const MEDIUM: Self = Self {
+        near: 28,
+        step: Some(4),
+        ..Self::FAST
+    };
+    pub(super) const SLOW: Self = Self {
+        modes: FULL,
+        doubtful: 2,
+        near: 32,
+        step: Some(2),
+        down: 3,
+        split_from: None,
+        colour: true,
+    };
+}
 
 /// Bits below which a block is not split.
 const ENOUGH: u32 = 10;
@@ -492,9 +525,12 @@ impl Costs {
 /// What the search of a tree block works with.
 pub(super) struct Search<'a> {
     costs: &'a TreeCosts,
-    quantizers: &'a [Quantizer; 4],
-    /// The decoded luma of the row, below the last line of the row above.
-    decoded: &'a mut [u16],
+    quantizers: &'a [[Quantizer; 4]; 3],
+    /// The decoded samples of the row, below the last line of the row above.
+    decoded: &'a mut [Vec<u16>; 3],
+    /// Of chroma, in the order of coding, where it counts in the choice of sizes.
+    levels: &'a mut [Levels; 3],
+    exact: &'a mut [[u16; 16]; 64],
     modes: &'a mut Modes,
     y0: usize,
     /// Per 8×8 samples, the logarithm of the size of the blocks chosen from the source, 2 for 4×4.
@@ -505,13 +541,19 @@ pub(super) struct Search<'a> {
     gains: [[u8; 16]; 3],
     /// The levels of the units chosen, as 4×4 blocks in raster order over the tree block.
     pub(super) coded: Levels,
+    /// The chroma of the units chosen, where it counts in the choice.
+    pub(super) colours: Vec<Coded>,
 }
 
 impl<'a> Search<'a> {
     pub(super) fn new(
         costs: &'a TreeCosts,
-        quantizers: &'a [Quantizer; 4],
-        decoded: &'a mut [u16],
+        quantizers: &'a [[Quantizer; 4]; 3],
+        (decoded, levels, exact): (
+            &'a mut [Vec<u16>; 3],
+            &'a mut [Levels; 3],
+            &'a mut [[u16; 16]; 64],
+        ),
         modes: &'a mut Modes,
         y0: usize,
     ) -> Self {
@@ -519,12 +561,15 @@ impl<'a> Search<'a> {
             costs,
             quantizers,
             decoded,
+            levels,
+            exact,
             modes,
             y0,
             sizes: [0; 16],
             hints: [0; 64],
             gains: [[0; 16]; 3],
             coded: [[0; 16]; 64],
+            colours: Vec::new(),
         }
     }
 
@@ -557,6 +602,13 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The decoded chroma of a unit of 4:2:0.
+struct Colour {
+    samples: [[[u16; CTB / 2]; CTB / 2]; 2],
+    levels: [[[i16; 16]; 16]; 2],
+    coded: Coded,
+}
+
 impl Picture<'_> {
     /// Chooses the units of the block at `(x, y)` and decodes its luma; returns its cost,
     /// or `u32::MAX` when it reaches `limit`, with nothing decoded.
@@ -576,8 +628,10 @@ impl Picture<'_> {
                 (least, most) = (least.min(size), most.max(size));
             }
         }
-        let whole = u32::from(most) + UP >= u32::from(log2) && s.gain(x, y, log2) < SPLIT_FROM;
-        let split = u32::from(least) < u32::from(log2) + DOWN;
+        let gain = s.gain(x, y, log2);
+        let whole = most + 1 >= log2 && self.reach.split_from.is_none_or(|from| gain < from);
+        let split = least < log2 + self.reach.down;
+        let colour = self.reach.colour && self.src.len() == 3;
         let first = units.len();
         let mut best = u32::MAX;
         let mut mode = 0;
@@ -604,12 +658,19 @@ impl Picture<'_> {
         let mut unit = Unit::new(x, y, log2, mode);
         unit.split = tree.is_some();
         unit.skips = tree.unwrap_or_default();
+        // The chroma of 8×8 samples hardly depends on how their luma is split.
+        let mut kept_colour = None;
+        if colour && log2 > 3 && best < u32::MAX {
+            let (paid, coded) = self.colour(&unit, s);
+            best = best.saturating_add(paid);
+            kept_colour = Some(self.keep_colour(&unit, s, coded));
+        }
         if split && best > ENOUGH * LAMBDA {
             let at = (y - s.y0 + 1) * self.width + x;
             let mut kept = [[0u16; CTB]; CTB];
             for (kept, line) in kept
                 .iter_mut()
-                .zip(s.decoded[at..].chunks(self.width))
+                .zip(s.decoded[0][at..].chunks(self.width))
                 .take(n)
             {
                 kept[..n].copy_from_slice(&line[..n]);
@@ -645,23 +706,105 @@ impl Picture<'_> {
                 if log2 == 3 {
                     parts.four = true;
                     units.push(parts);
+                    if colour {
+                        let (paid, coded) = self.colour(&parts, s);
+                        cost = cost.saturating_add(paid);
+                        s.colours.push(coded);
+                    }
                 }
                 return cost;
             }
             for (kept, line) in kept
                 .iter()
-                .zip(s.decoded[at..].chunks_mut(self.width))
+                .zip(s.decoded[0][at..].chunks_mut(self.width))
                 .take(n)
             {
                 line[..n].copy_from_slice(&kept[..n]);
             }
             s.coded = coded;
+            if let Some(kept) = &kept_colour {
+                self.put_colour(&unit, s, kept);
+            }
         }
         units.truncate(first);
-        unit.log2 = log2;
         units.push(unit);
+        if colour && best < u32::MAX {
+            s.colours.truncate(first);
+            let coded = if let Some(kept) = kept_colour {
+                kept.coded
+            } else {
+                let (paid, coded) = self.colour(&unit, s);
+                best = best.saturating_add(paid);
+                coded
+            };
+            s.colours.push(coded);
+        }
         s.modes.set(x, y, n, mode);
         best
+    }
+
+    /// Decodes the chroma of a unit; returns its errors and bits, and what there is to code.
+    fn colour(&self, unit: &Unit, s: &mut Search<'_>) -> (u32, Coded) {
+        let mut block = Block {
+            quantizers: *s.quantizers,
+            delta: None,
+            modes: s.modes,
+            decoded: s.decoded,
+            levels: s.levels,
+            exact: s.exact,
+            costs: Some(s.costs.chroma()),
+            chosen: None,
+            paid: Some(0),
+            y0: s.y0,
+        };
+        // Units come in the order of coding: the bits of the coordinates, interleaved.
+        let (x, y) = (unit.x % CTB / 4, unit.y % CTB / 4);
+        let first = (0..3).fold(0, |a, i| {
+            a | (x >> i & 1) << (2 * i) | (y >> i & 1) << (2 * i + 1)
+        });
+        let mut coded = Coded::new(unit, first);
+        self.decode_colour(unit, &mut coded, &mut block);
+        (block.paid.unwrap_or(u32::MAX), coded)
+    }
+
+    /// The first sample of the chroma of a unit, and the samples of its side.
+    fn colour_place(&self, unit: &Unit, s: &Search<'_>) -> (usize, usize) {
+        let at = ((unit.y - s.y0) / 2 + 1) * (self.width / 2) + unit.x / 2;
+        (at, 1 << (unit.log2 - 1))
+    }
+
+    /// Copies the chroma of a unit of 4:2:0, which smaller units are about to replace.
+    fn keep_colour(&self, unit: &Unit, s: &Search<'_>, coded: Coded) -> Colour {
+        let (at, n) = self.colour_place(unit, s);
+        let mut kept = Colour {
+            samples: [[[0; CTB / 2]; CTB / 2]; 2],
+            levels: [[[0; 16]; 16]; 2],
+            coded,
+        };
+        for c in 0..2 {
+            let lines = s.decoded[c + 1][at..].chunks(self.width / 2);
+            for (kept, line) in kept.samples[c].iter_mut().zip(lines).take(n) {
+                kept[..n].copy_from_slice(&line[..n]);
+            }
+            let blocks = n * n / 16;
+            let from = kept.coded.first / 4;
+            kept.levels[c][..blocks].copy_from_slice(&s.levels[c + 1][from..][..blocks]);
+        }
+        kept
+    }
+
+    /// Puts it back.
+    fn put_colour(&self, unit: &Unit, s: &mut Search<'_>, kept: &Colour) {
+        let (at, n) = self.colour_place(unit, s);
+        for c in 0..2 {
+            let lines = s.decoded[c + 1][at..].chunks_mut(self.width / 2);
+            for (kept, line) in kept.samples[c].iter().zip(lines).take(n) {
+                line[..n].copy_from_slice(&kept[..n]);
+            }
+            let blocks = n * n / 16;
+            let from = kept.coded.first / 4;
+            s.levels[c + 1][from..][..blocks].copy_from_slice(&kept.levels[c][..blocks]);
+        }
     }
 
     /// Tries four transforms in the block at `(x, y)`, just decoded with `mode` and one, whose cost
@@ -680,7 +823,7 @@ impl Picture<'_> {
         let mut kept = [[0u16; CTB]; CTB];
         for (kept, line) in kept
             .iter_mut()
-            .zip(s.decoded[at..].chunks(self.width))
+            .zip(s.decoded[0][at..].chunks(self.width))
             .take(n)
         {
             kept[..n].copy_from_slice(&line[..n]);
@@ -712,7 +855,7 @@ impl Picture<'_> {
         }
         for (kept, line) in kept
             .iter()
-            .zip(s.decoded[at..].chunks_mut(self.width))
+            .zip(s.decoded[0][at..].chunks_mut(self.width))
             .take(n)
         {
             line[..n].copy_from_slice(&kept[..n]);
@@ -809,11 +952,11 @@ impl Picture<'_> {
         } else {
             ((u64::from(limit) << 8) / u64::from(weight)).min(u64::from(u32::MAX - 1)) as u32
         };
-        let quantizer = s.quantizers[usize::from(log2) - 2];
+        let quantizer = s.quantizers[0][usize::from(log2) - 2];
         let at = (y - s.y0 + 1) * self.width + x;
         let mut sharp = Refs::EMPTY;
         let around = Around::new(x, y, N, self.width);
-        sharp.read(s.decoded, self.width, at, N, around, self.bit_depth);
+        sharp.read(&s.decoded[0], self.width, at, N, around, self.bit_depth);
         let mut smoothed = Refs::EMPTY;
         if N < 32 || !sharp.strong(self.bit_depth, &mut smoothed) {
             sharp.smooth(N, &mut smoothed);
@@ -857,8 +1000,13 @@ impl Picture<'_> {
         // The best modes by their Hadamard cost.
         let mut ranked = [(u32::MAX, 0u8); FULL];
         let doubtful = N > 4 && s.gain(x, y, log2) > 32;
-        let ranked = &mut ranked[..if doubtful { 1 } else { FULL }];
-        let near = |least: u32| u64::from(least) * u64::from(NEAR[usize::from(self.thorough)]) / 16;
+        let compared = if doubtful {
+            self.reach.doubtful
+        } else {
+            self.reach.modes
+        };
+        let ranked = &mut ranked[..compared];
+        let near = |least: u32| u64::from(least) * u64::from(self.reach.near) / 16;
         let mut seen = 0u64;
         let mut attempt = |mode: u8| {
             if mode > 34 || seen >> mode & 1 != 0 {
@@ -894,8 +1042,8 @@ impl Picture<'_> {
             for mode in [hint, likely[0], 0, 1, angle, 10, 26, likely[1], likely[2]] {
                 attempt(mode);
             }
-            if self.thorough {
-                for mode in (2..35).step_by(4) {
+            if let Some(step) = self.reach.step {
+                for mode in (2..35).step_by(step) {
                     attempt(mode);
                 }
             }
@@ -1002,7 +1150,7 @@ impl Picture<'_> {
         let pred = self.predicted::<N>(0, refs, best.1);
         let r = self.restore::<N, H>(true, best.2, &from_blocks(levels), &quantizer);
         for (j, (r, p)) in r.iter().zip(&pred).enumerate() {
-            let row = &mut s.decoded[at + j * self.width..][..N];
+            let row = &mut s.decoded[0][at + j * self.width..][..N];
             for ((d, &r), &p) in row.iter_mut().zip(r).zip(p) {
                 *d = (i32::from(p) + r).clamp(0, i32::from(max)) as u16;
             }
