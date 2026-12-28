@@ -8,7 +8,7 @@ while read -r name path; do
   curl -fsSL --retry 4 -o "$out/$name.heic" "$base/$path"
   heif-convert -q 100 "$out/$name.heic" "$out/$name.png" > /dev/null
   avifenc -s 6 -q 60 -d 8 -y 420 "$out/$name.png" "$out/$name.avif" > /dev/null
-  avifenc -s 6 -q 60 -d 8 -y 420 --autotiling "$out/$name.png" "$out/$name-tiles.avif" > /dev/null
+  avifenc -s 6 -q 60 -d 8 -y 420 --tilerowslog2 1 --tilecolslog2 1 "$out/$name.png" "$out/$name-tiles.avif" > /dev/null
   avifenc -s 6 -q 60 -d 10 -y 420 "$out/$name.png" "$out/$name-10bit.avif" > /dev/null
   rm "$out/$name.png"
 done < "$(dirname "$0")/photos.txt"
