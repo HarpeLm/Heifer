@@ -4174,6 +4174,37 @@ mod tests {
         }
     }
 
+    /// With constrained intra prediction, every unit around a block counts: one inter block is
+    /// enough for a side not to be there as a whole.
+    #[test]
+    fn one_missing_unit_is_seen_on_every_side() {
+        let (sps, mut pps) = small_sets();
+        pps.constrained_intra_pred_flag = true;
+        let mut recon = Reconstructor::new(&sps, &pps);
+        for (n, at) in [(4, (4, 4)), (8, (8, 8)), (16, (16, 16)), (16, (32, 16))] {
+            let (x, y) = (at.0 as u32, at.1 as u32);
+            let units = 2 * n as u32 / 4;
+            let top = (0..units).map(|k| (x + 4 * k, y - 4));
+            let left = (0..units).map(|k| (x - 4, y + 4 * k));
+            let around: Vec<_> = top.chain(left).chain([(x - 4, y - 4)]).collect();
+            for (i, &(xm, ym)) in around.iter().enumerate() {
+                for present in [false, true] {
+                    for &(xn, yn) in &around {
+                        recon.set_reconstructed(xn, yn, 4, 4, present);
+                    }
+                    recon.set_reconstructed(xm, ym, 4, 4, !present);
+                    let sides = recon.near_sides(n, (64, 48), at, (1, 1), Neighbours::ALL);
+                    // Those after the first half of a side, which may also be missing together.
+                    let after = i < 2 * units as usize && i as u32 % units >= units / 2;
+                    let alone = after && units == 2;
+                    let want =
+                        (present && alone).then_some((i as u32 >= units, (i as u32) < units));
+                    assert_eq!(sides, want, "{n}×{n} at {at:?}, {present} but ({xm}, {ym})");
+                }
+            }
+        }
+    }
+
     /// The decoding order of the blocks tells which neighbours are there, as marks on those decoded
     /// do.
     #[test]
@@ -4336,7 +4367,11 @@ mod tests {
                     let qp = qp_y + 6 * (depth - 8);
                     let scale = [40i64, 45, 51, 57, 64, 72][qp as usize % 6] << (qp / 6);
                     let bd_shift = depth + i32::from(log2_size) - 5;
-                    for level in (0..16).flat_map(|k| [(1 << k) - 1, -(1 << k) + 1, -(1 << k)]) {
+                    // The last level whose product holds in 32 bits, and the next ones.
+                    let last = (i64::from(i32::MAX) / (255 * scale)).min(32766) as i32;
+                    let edge = [last, last + 1, -last, -last - 1];
+                    let powers = (0..16).flat_map(|k| [(1 << k) - 1, -(1 << k) + 1, -(1 << k)]);
+                    for level in powers.chain(edge) {
                         coeffs[0] = level;
                         let tb = TransformBlock {
                             c_idx: 0,
@@ -4370,6 +4405,25 @@ mod tests {
                             "{bit_depth} bits, size {log2_size}, QP {qp_y}, level {level}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Band offsets of 16-bit samples, up to the largest and smallest sample (§8.7.3.2).
+    #[test]
+    fn bands_of_wide_samples_stay_in_range() {
+        for bit_depth in 9..=16u8 {
+            let max = (1i32 << bit_depth) - 1;
+            for (band, offsets) in [(29, [-7, 7, 7, -7]), (30, [7, 7, -7, 7])] {
+                let samples: Vec<u16> = (0..=max as u16).collect();
+                let mut out = samples.clone();
+                u16::sao_bands(&mut out, band, offsets, bit_depth);
+                for (&v, &got) in samples.iter().zip(&out) {
+                    let k = ((v >> (bit_depth - 5)) as u8).wrapping_sub(band) & 31;
+                    let offset = offsets.get(usize::from(k)).map_or(0, |&o| i32::from(o));
+                    let want = (i32::from(v) + offset).clamp(0, max);
+                    assert_eq!(i32::from(got), want, "{bit_depth} bits, sample {v}");
                 }
             }
         }
