@@ -12,7 +12,7 @@ while read -r name path; do
   avifenc -s 6 -q 60 -d 10 -y 420 "$out/$name.png" "$out/$name-10bit.avif" > /dev/null
   rm "$out/$name.png"
 done < "$(dirname "$0")/photos.txt"
-for size in 12800x10000 20000x16000; do
+for size in 12800x10000 13000x13000; do
   ffmpeg -v error -y -f lavfi -i testsrc2=size=$size -frames:v 1 "$out/$size.png"
   avifenc -s 10 -q 60 -d 8 -y 420 "$out/$size.png" "$out/$size.avif" > /dev/null
   rm "$out/$size.png"
