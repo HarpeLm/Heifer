@@ -14,6 +14,7 @@
 //! `Medium` compares more modes, and transforms of half the size, weighs the errors of 8×8 blocks by
 //! their activity, and chooses SAO on deblocked samples. `Thorough` always tries the larger
 //! sizes, and counts chroma in the choice of sizes. `Slow` also compares more modes and all sizes.
+//! All of them count errors in fine details less than in the mean of a block, as the eye does.
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
