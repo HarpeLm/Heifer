@@ -508,7 +508,7 @@ fn random_pictures_and_sequences_decode() {
             },
             size: (1 + random.below(most), 1 + random.below(most)),
             format: FORMATS[random.below(4)],
-            depth: [8, 10][random.below(2)],
+            depth: 8 + random.below(3) as u8,
             qp: Some(random.below(56) as u8).filter(|qp| *qp < 52),
             speed: SPEEDS[random.below(5)],
         };
