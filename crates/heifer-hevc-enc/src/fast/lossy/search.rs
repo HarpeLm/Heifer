@@ -657,10 +657,10 @@ impl<'a> Search<'a> {
 /// The decoded luma of a block, and its levels as 4×4 blocks.
 type Luma<const N: usize, const B: usize> = ([[u16; N]; N], [[[i16; 16]; B]; B]);
 
-/// The decoded chroma of a unit of 4:2:0.
+/// The decoded chroma of a unit.
 struct Colour {
-    samples: [[[u16; CTB / 2]; CTB / 2]; 2],
-    levels: [[[i16; 16]; 16]; 2],
+    samples: [[[u16; CTB]; CTB]; 2],
+    levels: [[[i16; 16]; 64]; 2],
     coded: Coded,
 }
 
@@ -765,9 +765,10 @@ impl Picture<'_> {
         let mut unit = Unit::new(x, y, log2, mode);
         unit.split = tree.is_some();
         unit.skips = tree.unwrap_or_default();
-        // The chroma of 8×8 samples hardly depends on how their luma is split.
+        // In 4:2:0, the chroma of 8×8 samples hardly depends on how their luma is split.
+        let early = colour && (log2 > 3 || self.half == 0);
         let mut kept_colour = None;
-        if colour && log2 > 3 && best < u32::MAX {
+        if early && best < u32::MAX {
             let (paid, coded) = self.colour(&unit, s);
             best = best.saturating_add(paid);
             kept_colour = Some(self.keep_colour(&unit, s, coded));
@@ -800,17 +801,18 @@ impl Picture<'_> {
                     break;
                 }
             }
-            if cost < limit {
-                if log2 == 3 {
-                    parts.four = true;
-                    units.push(parts);
-                    if colour {
-                        let (paid, coded) = self.colour(&parts, s);
-                        cost = cost.saturating_add(paid);
-                        s.colours.push(coded);
-                    }
-                }
+            if cost < limit && log2 > 3 {
                 return cost;
+            }
+            if cost < limit {
+                parts.four = true;
+                let coded = colour.then(|| self.colour(&parts, s));
+                cost = cost.saturating_add(coded.as_ref().map_or(0, |c| c.0));
+                if !early || cost < limit {
+                    units.push(parts);
+                    s.colours.extend(coded.map(|c| c.1));
+                    return cost;
+                }
             }
             self.put_luma((x, y), s, &kept);
             if let Some(kept) = &kept_colour {
@@ -860,25 +862,26 @@ impl Picture<'_> {
 
     /// The first sample of the chroma of a unit, and the samples of its side.
     fn colour_place(&self, unit: &Unit, s: &Search<'_>) -> (usize, usize) {
-        let at = ((unit.y - s.y0) / 2 + 1) * (self.width / 2) + unit.x / 2;
-        (at, 1 << (unit.log2 - 1))
+        let half = self.half;
+        let at = (((unit.y - s.y0) >> half) + 1) * (self.width >> half) + (unit.x >> half);
+        (at, 1 << (usize::from(unit.log2) - half))
     }
 
-    /// Copies the chroma of a unit of 4:2:0, which smaller units are about to replace.
+    /// Copies the chroma of a unit, which smaller units are about to replace.
     fn keep_colour(&self, unit: &Unit, s: &Search<'_>, coded: Coded) -> Colour {
         let (at, n) = self.colour_place(unit, s);
         let mut kept = Colour {
-            samples: [[[0; CTB / 2]; CTB / 2]; 2],
-            levels: [[[0; 16]; 16]; 2],
+            samples: [[[0; CTB]; CTB]; 2],
+            levels: [[[0; 16]; 64]; 2],
             coded,
         };
         for c in 0..2 {
-            let lines = s.decoded[c + 1][at..].chunks(self.width / 2);
+            let lines = s.decoded[c + 1][at..].chunks(self.width >> self.half);
             for (kept, line) in kept.samples[c].iter_mut().zip(lines).take(n) {
                 kept[..n].copy_from_slice(&line[..n]);
             }
             let blocks = n * n / 16;
-            let from = kept.coded.first / 4;
+            let from = kept.coded.first >> (2 * self.half);
             kept.levels[c][..blocks].copy_from_slice(&s.levels[c + 1][from..][..blocks]);
         }
         kept
@@ -888,12 +891,12 @@ impl Picture<'_> {
     fn put_colour(&self, unit: &Unit, s: &mut Search<'_>, kept: &Colour) {
         let (at, n) = self.colour_place(unit, s);
         for c in 0..2 {
-            let lines = s.decoded[c + 1][at..].chunks_mut(self.width / 2);
+            let lines = s.decoded[c + 1][at..].chunks_mut(self.width >> self.half);
             for (kept, line) in kept.samples[c].iter().zip(lines).take(n) {
                 line[..n].copy_from_slice(&kept[..n]);
             }
             let blocks = n * n / 16;
-            let from = kept.coded.first / 4;
+            let from = kept.coded.first >> (2 * self.half);
             s.levels[c + 1][from..][..blocks].copy_from_slice(&kept.levels[c][..blocks]);
         }
     }
