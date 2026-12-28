@@ -16,7 +16,7 @@ println!("{}×{}, {}-bit", frame.widths[0], frame.heights[0], frame.bit_depth[0]
 ```
 
 On average it is faster than ffmpeg and twelve other software decoders, on Apple, AMD and Intel processors
-(code to be released after 1.11.0; [method and limits](https://github.com/HarpeLm/Heifer/blob/main/docs/HEVC_DECODER.md)):
+(since 1.12.0; [method and limits](https://github.com/HarpeLm/Heifer/blob/main/docs/HEVC_DECODER.md)):
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/heatmap-hevc-decoder-dark.svg"><img src="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/heatmap-hevc-decoder-light.svg" alt="Time of thirteen HEVC decoders divided by that of heifer: all the averages are above 1"></picture>
 
