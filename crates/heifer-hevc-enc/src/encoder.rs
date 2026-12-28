@@ -512,11 +512,10 @@ fn has_fast_engine(options: &CodingOptions, config: &EncoderConfig) -> bool {
             options.chroma_format != ChromaFormat::Chroma422
         }
         // In 4:4:4 the other engine keeps the colours better.
-        SpeedPreset::Medium => matches!(
+        SpeedPreset::Medium | SpeedPreset::Slow => matches!(
             options.chroma_format,
             ChromaFormat::Monochrome | ChromaFormat::Chroma420
         ),
-        SpeedPreset::Slow => false,
     }
 }
 
@@ -1262,6 +1261,7 @@ fn encode_kind_sharing(
         wpp: WPP
             && matches!(kind, Kind::Still)
             && height.next_multiple_of(8).div_ceil(1 << LOG2_CTB) > 1,
+        tc_offset: 0,
         chroma_qp_offset: if matches!(kind, Kind::Still) {
             let details = match planes.chroma {
                 Some((cb, cr)) if options.chroma_format == ChromaFormat::Chroma444 => {
