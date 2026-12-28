@@ -48,7 +48,7 @@ const fn by_frequency(ratio: u64) -> [ByFrequency; 4] {
 }
 
 static LUMA_WEIGHTS: [ByFrequency; 4] = by_frequency(63918);
-static CHROMA_WEIGHTS: [ByFrequency; 4] = by_frequency(60801);
+static CHROMA_WEIGHTS: [ByFrequency; 4] = by_frequency(62340);
 static EVEN_WEIGHTS: ByFrequency = EVEN;
 
 /// The most modes that are compared by their errors and bits.
