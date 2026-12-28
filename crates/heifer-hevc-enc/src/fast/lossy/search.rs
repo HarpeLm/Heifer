@@ -602,6 +602,9 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The decoded luma of a block, and its levels as 4×4 blocks.
+type Luma<const N: usize, const B: usize> = ([[u16; N]; N], [[[i16; 16]; B]; B]);
+
 /// The decoded chroma of a unit of 4:2:0.
 struct Colour {
     samples: [[[u16; CTB / 2]; CTB / 2]; 2],
@@ -614,13 +617,65 @@ impl Picture<'_> {
     /// or `u32::MAX` when it reaches `limit`, with nothing decoded.
     pub(super) fn search(
         &self,
-        (x, y): (usize, usize),
+        at: (usize, usize),
         log2: u8,
         s: &mut Search<'_>,
         units: &mut Vec<Unit>,
         limit: u32,
     ) -> u32 {
-        let n = 1usize << log2;
+        match log2 {
+            5 => self.search_sized::<32, 8>(at, s, units, limit),
+            4 => self.search_sized::<16, 4>(at, s, units, limit),
+            _ => self.search_sized::<8, 2>(at, s, units, limit),
+        }
+    }
+
+    /// Copies the decoded luma of a block of `B` 4×4 blocks a side, and its levels.
+    #[inline(always)]
+    fn keep_luma<const N: usize, const B: usize>(
+        &self,
+        (x, y): (usize, usize),
+        s: &Search<'_>,
+    ) -> Luma<N, B> {
+        let mut kept = ([[0; N]; N], [[[0; 16]; B]; B]);
+        let lines = s.decoded[0][(y - s.y0 + 1) * self.width + x..].chunks(self.width);
+        for (kept, line) in kept.0.iter_mut().zip(lines) {
+            kept.copy_from_slice(&line[..N]);
+        }
+        let lines = s.coded[y % CTB / 4 * 8 + x % CTB / 4..].chunks(8);
+        for (kept, line) in kept.1.iter_mut().zip(lines) {
+            kept.copy_from_slice(&line[..B]);
+        }
+        kept
+    }
+
+    /// Puts them back.
+    #[inline(always)]
+    fn put_luma<const N: usize, const B: usize>(
+        &self,
+        (x, y): (usize, usize),
+        s: &mut Search<'_>,
+        kept: &Luma<N, B>,
+    ) {
+        let lines = s.decoded[0][(y - s.y0 + 1) * self.width + x..].chunks_mut(self.width);
+        for (kept, line) in kept.0.iter().zip(lines) {
+            line[..N].copy_from_slice(kept);
+        }
+        let lines = s.coded[y % CTB / 4 * 8 + x % CTB / 4..].chunks_mut(8);
+        for (kept, line) in kept.1.iter().zip(lines) {
+            line[..B].copy_from_slice(kept);
+        }
+    }
+
+    /// [`search`](Self::search) for a block of `N` samples a side, of `B` 4×4 blocks.
+    fn search_sized<const N: usize, const B: usize>(
+        &self,
+        (x, y): (usize, usize),
+        s: &mut Search<'_>,
+        units: &mut Vec<Unit>,
+        limit: u32,
+    ) -> u32 {
+        let (n, log2) = (N, N.ilog2() as u8);
         let (mut least, mut most) = (5, 2);
         for j in 0..n / 8 {
             for i in 0..n / 8 {
@@ -646,7 +701,7 @@ impl Picture<'_> {
                 let flag = ctx::SPLIT_TRANSFORM_FLAG + 5 - usize::from(log2);
                 best = best.saturating_add(s.neutral().bin(flag, false));
                 if best > ENOUGH * LAMBDA {
-                    (best, tree) = self.transforms((x, y), log2, mode, s, best);
+                    (best, tree) = self.transforms::<N, B>((x, y), mode, s, best);
                 }
             }
             if log2 > 3 {
@@ -666,16 +721,7 @@ impl Picture<'_> {
             kept_colour = Some(self.keep_colour(&unit, s, coded));
         }
         if split && best > ENOUGH * LAMBDA {
-            let at = (y - s.y0 + 1) * self.width + x;
-            let mut kept = [[0u16; CTB]; CTB];
-            for (kept, line) in kept
-                .iter_mut()
-                .zip(s.decoded[0][at..].chunks(self.width))
-                .take(n)
-            {
-                kept[..n].copy_from_slice(&line[..n]);
-            }
-            let coded = s.coded;
+            let kept = self.keep_luma::<N, B>((x, y), s);
             let flag = if log2 > 3 {
                 ctx::SPLIT_CU_FLAG + 1
             } else {
@@ -714,14 +760,7 @@ impl Picture<'_> {
                 }
                 return cost;
             }
-            for (kept, line) in kept
-                .iter()
-                .zip(s.decoded[0][at..].chunks_mut(self.width))
-                .take(n)
-            {
-                line[..n].copy_from_slice(&kept[..n]);
-            }
-            s.coded = coded;
+            self.put_luma((x, y), s, &kept);
             if let Some(kept) = &kept_colour {
                 self.put_colour(&unit, s, kept);
             }
@@ -810,25 +849,15 @@ impl Picture<'_> {
     /// Tries four transforms in the block at `(x, y)`, just decoded with `mode` and one, whose cost
     /// is `best`. Returns the lower cost, and, if it is that of the four, then
     /// decoded, which 4×4 ones are skipped.
-    fn transforms(
+    fn transforms<const N: usize, const B: usize>(
         &self,
         (x, y): (usize, usize),
-        log2: u8,
         mode: u8,
         s: &mut Search<'_>,
         best: u32,
     ) -> (u32, Option<[bool; 4]>) {
-        let n = 1usize << log2;
-        let at = (y - s.y0 + 1) * self.width + x;
-        let mut kept = [[0u16; CTB]; CTB];
-        for (kept, line) in kept
-            .iter_mut()
-            .zip(s.decoded[0][at..].chunks(self.width))
-            .take(n)
-        {
-            kept[..n].copy_from_slice(&line[..n]);
-        }
-        let coded = s.coded;
+        let (n, log2) = (N, N.ilog2() as u8);
+        let kept = self.keep_luma::<N, B>((x, y), s);
         let costs = s.neutral();
         let place = s.modes.likely(x, y).iter().position(|&m| m == mode);
         let bits = [5, 1, 2, 2][place.map_or(0, |p| p + 1)];
@@ -853,14 +882,7 @@ impl Picture<'_> {
         if cost < best {
             return (cost, Some(skips));
         }
-        for (kept, line) in kept
-            .iter()
-            .zip(s.decoded[0][at..].chunks_mut(self.width))
-            .take(n)
-        {
-            line[..n].copy_from_slice(&kept[..n]);
-        }
-        s.coded = coded;
+        self.put_luma((x, y), s, &kept);
         s.modes.set(x, y, n, mode);
         (best, None)
     }
