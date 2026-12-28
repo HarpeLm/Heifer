@@ -1,0 +1,15 @@
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+heifer = { version = "=1.12.0", default-features = false, features = ["avif", "heic"] }
+windows = { version = "0.101", features = ["Foundation", "Foundation_Collections", "Graphics_Imaging", "Storage", "Storage_Streams", "Win32_System_Com"] }
+
+# Glint's own release profile.
+[profile.release]
+lto = "thin"
+
+[workspace]
