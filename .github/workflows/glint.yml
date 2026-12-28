@@ -4,21 +4,100 @@ on:
     branches: ['bench/glint']
 permissions:
   contents: read
+env:
+  GLINT: 64ad357a0015cb6582ebc5b918239e9dc9ae1518
 jobs:
-  probe:
+  pictures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libavif-bin libheif-examples
+      - run: bench/pictures.sh pictures
+      - uses: actions/upload-artifact@v4
+        with: { name: pictures, path: pictures, retention-days: 7 }
+  measure:
+    needs: pictures
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix: { os: [windows-2025, windows-2022, windows-11-arm] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+      matrix:
+        os: [windows-2025, windows-11-arm]
+        machine: [1, 2]
     steps:
-      - shell: powershell
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with: { name: pictures, path: pictures }
+      - name: Microsoft's extensions
+        if: matrix.os == 'windows-2025'
+        shell: pwsh
         continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          foreach ($id in '9MVZQVXJBQ9V', '9PMMSR1CGPWG') {
+            winget install --id $id --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
+          }
+      - name: What is here
+        shell: powershell
         run: |
           (Get-CimInstance Win32_OperatingSystem).Caption
           (Get-CimInstance Win32_Processor).Name
-          Get-AppxPackage -AllUsers | Where-Object { $_.Name -match 'HEIF|HEVC|AV1|VP9|Webp|Store|DesktopAppInstaller' } | Select-Object Name,Version,Architecture | Format-Table -Auto | Out-String -Width 200
-          Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -match 'HEIF|HEVC|AV1|Store' } | Select-Object DisplayName,Version | Format-Table -Auto | Out-String -Width 200
-          winget --version
-          winget source list
-          winget search "AV1 Video Extension" --source msstore --accept-source-agreements
+          Get-AppxPackage | Where-Object { $_.Name -match 'HEIF|HEVC|AV1' } | Select-Object Name,Version,Architecture | Format-Table -Auto | Out-String -Width 200
+      - run: cargo build --release
+        working-directory: bench
+      - run: python bench/measure.py bench/target/release/bench.exe pictures
+        env: { PYTHONIOENCODING: utf-8 }
+  size:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        formats: ['none', '"avif"', '"heic"', '"avif", "heic"']
+    defaults:
+      run: { shell: bash }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with: { path: bench }
+      - uses: actions/checkout@v6
+        with: { repository: shadijhade/glint, ref: '${{ env.GLINT }}', path: glint }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Glint.exe
+        working-directory: glint
+        env:
+          FORMATS: ${{ matrix.formats }}
+        run: |
+          node scripts/fetch-tools.mjs
+          if [ "$FORMATS" != none ]; then
+            git apply ../bench/bench/glint.patch
+            sed -i "s/^\(heifer = .*features = \)\[\"avif\"\]/\1[$FORMATS]/" crates/glint-views/Cargo.toml
+            grep '^heifer' crates/glint-views/Cargo.toml
+            cargo metadata --format-version 1 > /dev/null
+            git diff Cargo.lock
+          fi
+          cargo build --release --locked -p glint -p glint-index
+          echo "SIZE $FORMATS $(stat -c %s target/ui/release/Glint.exe)"
+          node scripts/check-imports.mjs
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run: { shell: bash }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with: { path: bench }
+      - uses: actions/checkout@v6
+        with: { repository: shadijhade/glint, ref: '${{ env.GLINT }}', path: glint }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - name: The preview's tests and clippy
+        working-directory: glint
+        run: |
+          node scripts/fetch-tools.mjs
+          git apply ../bench/bench/glint.patch
+          cargo test -p glint-views picture
+          cargo clippy -p glint-views --all-targets -- -D warnings
