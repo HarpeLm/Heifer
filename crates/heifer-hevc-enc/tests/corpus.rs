@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use heifer_hevc_dec::SequenceDecoder;
 use heifer_hevc_dec::decoder::{DecodeOptions, Frame, decode_picture};
 use heifer_hevc_enc::encoder::ChromaFormat::{self, Chroma420, Chroma422, Chroma444, Monochrome};
-use heifer_hevc_enc::encoder::SpeedPreset::{self, Fast, Fastest, Medium, Slow};
+use heifer_hevc_enc::encoder::SpeedPreset::{self, Fast, Fastest, Medium, Slow, Thorough};
 use heifer_hevc_enc::encoder::{
     CodingOptions, EncoderConfig, Planes16, SequenceEncoder, encode_picture16_with,
 };
@@ -103,7 +103,7 @@ const SIZES: [(usize, usize); 26] = [
 ];
 
 const FORMATS: [ChromaFormat; 4] = [Chroma420, Chroma422, Chroma444, Monochrome];
-const SPEEDS: [SpeedPreset; 4] = [Fastest, Fast, Medium, Slow];
+const SPEEDS: [SpeedPreset; 5] = [Fastest, Fast, Medium, Slow, Thorough];
 /// The QPs, and `None` for lossless.
 const QPS: [Option<u8>; 6] = [Some(0), Some(14), Some(26), Some(38), Some(51), None];
 
