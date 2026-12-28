@@ -1,18 +1,16 @@
-name: Glint measures
+name: Glint speed
 on:
   push:
-    branches: ['bench/glint']
+    branches: ['bench/glint-speed']
 permissions:
   contents: read
-env:
-  GLINT: 64ad357a0015cb6582ebc5b918239e9dc9ae1518
 jobs:
   pictures:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libavif-bin libheif-examples
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libavif-bin libheif-examples libheif-plugin-libde265
       - run: bench/pictures.sh pictures
       - uses: actions/upload-artifact@v4
         with: { name: pictures, path: pictures, retention-days: 7 }
@@ -49,55 +47,3 @@ jobs:
         working-directory: bench
       - run: python bench/measure.py bench/target/release/bench.exe pictures
         env: { PYTHONIOENCODING: utf-8 }
-  size:
-    runs-on: windows-2025
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        formats: ['none', '"avif"', '"heic"', '"avif", "heic"']
-    defaults:
-      run: { shell: bash }
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
-        with: { path: bench }
-      - uses: actions/checkout@v6
-        with: { repository: shadijhade/glint, ref: '${{ env.GLINT }}', path: glint }
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Glint.exe
-        working-directory: glint
-        env:
-          FORMATS: ${{ matrix.formats }}
-        run: |
-          node scripts/fetch-tools.mjs
-          if [ "$FORMATS" != none ]; then
-            git apply ../bench/bench/glint.patch
-            sed -i "s/^\(heifer = .*features = \)\[\"avif\"\]/\1[$FORMATS]/" crates/glint-views/Cargo.toml
-            grep '^heifer' crates/glint-views/Cargo.toml
-            cargo metadata --format-version 1 > /dev/null
-            git diff Cargo.lock
-          fi
-          cargo build --release --locked -p glint -p glint-index
-          echo "SIZE $FORMATS $(stat -c %s target/ui/release/Glint.exe)"
-          node scripts/check-imports.mjs
-  test:
-    runs-on: windows-2025
-    timeout-minutes: 90
-    defaults:
-      run: { shell: bash }
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
-        with: { path: bench }
-      - uses: actions/checkout@v6
-        with: { repository: shadijhade/glint, ref: '${{ env.GLINT }}', path: glint }
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: clippy }
-      - name: The preview's tests and clippy
-        working-directory: glint
-        run: |
-          node scripts/fetch-tools.mjs
-          git apply ../bench/bench/glint.patch
-          cargo test -p glint-views picture
-          cargo clippy -p glint-views --all-targets -- -D warnings
