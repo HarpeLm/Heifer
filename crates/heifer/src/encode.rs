@@ -88,12 +88,15 @@ pub enum EncodeSpeed {
     /// Balanced speed and compression efficiency (default).
     #[default]
     Medium,
-    /// Thorough search: wider motion search window and full partition trials.
+    /// The widest search. HEIC images in 4:2:0: files about 2% smaller than with
+    /// [`Medium`](Self::Medium), for nearly twice its time.
     Slow,
     // Declared after Slow so the existing variants keep their discriminants.
     /// AVIF: [`Medium`](Self::Medium) with a wider search of transforms, about 20% slower on photos
     /// for files about 2% smaller. WebP: between [`Medium`](Self::Medium) and
-    /// [`Slow`](Self::Slow). HEIC: same as [`Medium`](Self::Medium).
+    /// [`Slow`](Self::Slow). HEIC images in 4:2:0 or grey: about a third slower than
+    /// [`Medium`](Self::Medium), for files 1 to 2% smaller with better colours; the same as
+    /// [`Medium`](Self::Medium) in 4:2:2, in 4:4:4 and for sequences.
     Thorough,
     /// HEIC images: the quickest encoding, for larger files than [`Fast`](Self::Fast). The same as
     /// [`Fast`](Self::Fast) for 4:2:2 images, sequences, AVIF and WebP.
@@ -104,7 +107,8 @@ impl EncodeSpeed {
     const fn preset(self) -> SpeedPreset {
         match self {
             Self::Fast => SpeedPreset::Fast,
-            Self::Medium | Self::Thorough => SpeedPreset::Medium,
+            Self::Medium => SpeedPreset::Medium,
+            Self::Thorough => SpeedPreset::Thorough,
             Self::Slow => SpeedPreset::Slow,
             Self::Fastest => SpeedPreset::Fastest,
         }
