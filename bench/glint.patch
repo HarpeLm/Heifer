@@ -12,7 +12,7 @@ index 3fd8ae75..3de5eac5 100644
  # glint-ui built these before, so the build's features don't change.
  windows = { workspace = true, features = [
 diff --git a/crates/glint-views/src/components/preview/picture/decode.rs b/crates/glint-views/src/components/preview/picture/decode.rs
-index dd405318..c292ed9f 100644
+index dd405318..9390cd3a 100644
 --- a/crates/glint-views/src/components/preview/picture/decode.rs
 +++ b/crates/glint-views/src/components/preview/picture/decode.rs
 @@ -285,7 +285,10 @@ pub(crate) async fn open(
@@ -27,7 +27,7 @@ index dd405318..c292ed9f 100644
      Ok(Whole {
          made_of: MadeOf::Thumbnail {
              image,
-@@ -320,6 +323,35 @@ async fn by_codecs(path: &Path, permits: &Permits, codecs: &Codecs, background:
+@@ -320,6 +323,37 @@ async fn by_codecs(path: &Path, permits: &Permits, codecs: &Codecs, background:
      reading.await
  }
  
@@ -46,7 +46,9 @@ index dd405318..c292ed9f 100644
 +    let reading = while_waited_for(background, move |waited_for| {
 +        let bytes = read_file(&path, waited_for).ok()?;
 +        let limits = heifer::Options::new().with_max_memory_bytes(MAX_DECODED);
-+        let heifer::Image { width, height, data, .. } = heifer::decode_srgb_rgba8(&bytes, &limits).ok()?;
++        let heifer::Image {
++            width, height, data, ..
++        } = heifer::decode_srgb_rgba8(&bytes, &limits).ok()?;
 +        Some(Whole {
 +            made_of: MadeOf::Pixels {
 +                picture: RgbaImage::from_raw(width, height, data)?.into(),
