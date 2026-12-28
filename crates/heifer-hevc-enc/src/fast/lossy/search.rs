@@ -48,14 +48,18 @@ impl Reach {
         step: Some(4),
         ..Self::FAST
     };
+    pub(super) const THOROUGH: Self = Self {
+        split_from: None,
+        colour: true,
+        ..Self::MEDIUM
+    };
     pub(super) const SLOW: Self = Self {
         modes: FULL,
         doubtful: 2,
         near: 32,
         step: Some(2),
         down: 3,
-        split_from: None,
-        colour: true,
+        ..Self::THOROUGH
     };
 }
 
