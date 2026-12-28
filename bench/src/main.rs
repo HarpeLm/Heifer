@@ -1,4 +1,4 @@
-//! bench windows|heifer FILE THREADS RUNS [LIMIT_MIB]: milliseconds from the file on disk to sRGB pixels, 8 bits, turned.
+//! bench windows|heifer FILE THREADS RUNS [LIMIT_MIB [LIMIT_MPX]]: milliseconds from the file on disk to sRGB pixels, 8 bits, turned.
 //! bench same FILE: how far apart the pixels of both are.
 //! bench idle FILE: reads nothing (memory of the program alone).
 use std::{path::Path, time::Instant};
@@ -39,10 +39,11 @@ fn by_windows(path: &Path) -> windows::core::Result<Pixels> {
     Ok((width, height, data))
 }
 
-fn by_heifer(path: &Path, threads: usize, limit_mib: u64) -> Result<Pixels, heifer::Error> {
+fn by_heifer(path: &Path, threads: usize, (limit_mib, limit_mpx): (u64, u64)) -> Result<Pixels, heifer::Error> {
     let bytes = std::fs::read(path).expect("the file");
     let options = heifer::Options::new()
         .with_max_threads(threads)
+        .with_max_pixels(limit_mpx << 20)
         .with_max_memory_bytes(limit_mib << 20);
     let image = heifer::decode_srgb_rgba8(&bytes, &options)?;
     Ok((image.width, image.height, image.data))
@@ -56,7 +57,7 @@ fn main() {
     let path = Path::new(&path);
     let number = |at: usize, other: u64| args.get(at).map_or(other, |text| text.parse().expect("a number"));
     let threads = number(2, 0) as usize;
-    let limit = number(4, 512);
+    let limit = (number(4, 512), number(5, 0));
     match args[0].as_str() {
         "idle" => println!("idle"),
         "same" => match (by_windows(path), by_heifer(path, 0, limit)) {
