@@ -147,6 +147,8 @@ pub(crate) struct StreamParams {
     pub wpp: bool,
     /// `pps_cb_qp_offset`, the same for Cr.
     pub chroma_qp_offset: i32,
+    /// `pps_tc_offset_div2`: below 0, deblocking changes the samples less.
+    pub tc_offset: i32,
     /// Size of the coding tree blocks (log2).
     pub log2_ctb: u8,
     /// `max_transform_hierarchy_depth_intra` (and inter).
@@ -333,6 +335,9 @@ impl StreamParams {
         if self.lossless {
             // Deblocking filter control present, overrides disabled, filter disabled.
             w.bit(true).bit(false).bit(true);
+        } else if self.tc_offset != 0 {
+            // The same, but enabled, with the offsets of beta and tC.
+            w.bit(true).bit(false).bit(false).se(0).se(self.tc_offset);
         } else {
             w.bit(false); // deblocking_filter_control_present_flag: deblocking on, offsets 0
         }
