@@ -93,7 +93,7 @@ pub(crate) fn encode_lossless(
     match config.speed {
         SpeedPreset::Fastest => encode(&FASTEST, true),
         SpeedPreset::Fast => encode(&FAST, true),
-        SpeedPreset::Medium => encode(&MEDIUM, true),
+        SpeedPreset::Medium | SpeedPreset::Thorough => encode(&MEDIUM, true),
         _ => {
             // Costs are estimates: the search of Medium wins at times. Drawings may do better with
             // every mode in every block than with RDPCM.
