@@ -403,7 +403,7 @@ pub fn encode_picture16_sharing(
     config: &EncoderConfig,
     spare: Option<&SpareThreads>,
 ) -> Result<EncodedPicture, Error> {
-    if has_fast_engine(options, config) {
+    if has_fast_engine(options) {
         check_planes(width, height, &planes, options.chroma_format, config.qp)?;
         let half = usize::from(options.chroma_format == ChromaFormat::Chroma420);
         let (cb, cr) = planes.chroma.unwrap_or_default();
@@ -450,7 +450,7 @@ pub fn encode_rows16(
     spare: Option<&SpareThreads>,
 ) -> Result<EncodedPicture, Error> {
     check_picture(width, height, rows.bit_depth, config.qp)?;
-    if has_fast_engine(options, config) {
+    if has_fast_engine(options) {
         // The engine relies on the depth: larger samples are cut, then reported.
         let used = std::sync::atomic::AtomicU16::new(0);
         let read = |first: usize, mut out: [&mut [u16]; 3]| {
@@ -505,23 +505,14 @@ pub fn encode_rows16(
 }
 
 /// Whether the fast engine codes such pictures.
-fn has_fast_engine(options: &CodingOptions, config: &EncoderConfig) -> bool {
+fn has_fast_engine(options: &CodingOptions) -> bool {
     if options.lossless {
         return matches!(
             options.chroma_format,
             ChromaFormat::Monochrome | ChromaFormat::Chroma444
         );
     }
-    match config.speed {
-        SpeedPreset::Fastest | SpeedPreset::Fast => {
-            options.chroma_format != ChromaFormat::Chroma422
-        }
-        // In 4:4:4 the other engine keeps the colours better.
-        SpeedPreset::Medium | SpeedPreset::Thorough | SpeedPreset::Slow => matches!(
-            options.chroma_format,
-            ChromaFormat::Monochrome | ChromaFormat::Chroma420
-        ),
-    }
+    options.chroma_format != ChromaFormat::Chroma422
 }
 
 fn encode_fast(
