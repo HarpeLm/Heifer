@@ -121,14 +121,23 @@ pub(crate) fn stats<T: Copy + Into<i32>>(
     for (band, total) in s.band.iter_mut().enumerate() {
         *total = unpack(bands.iter().map(|b| b[band]).sum());
     }
-    for shape in 0..625 {
-        let packed = shapes.iter().map(|t| t[shape]).sum();
-        if packed != 0 {
-            let (count, sum) = unpack(packed);
-            for (class, digit) in [125, 25, 5, 1].into_iter().enumerate() {
-                let e = &mut edge[class][CATEGORY[shape / digit % 5]];
-                e.0 += count;
-                e.1 += sum;
+    let [mut all, b, c, d] = shapes;
+    for (((all, b), c), d) in all.iter_mut().zip(&b).zip(&c).zip(&d) {
+        *all += b + c + d;
+    }
+    // Each class has a digit: its categories are fifths, then added up for the next digit.
+    let mut n = all.len();
+    for edge in &mut edge {
+        n /= 5;
+        for (fifth, category) in all.chunks_exact(n).zip(CATEGORY) {
+            let (count, sum) = unpack(fifth.iter().sum());
+            edge[category].0 += count;
+            edge[category].1 += sum;
+        }
+        let (first, others) = all.split_at_mut(n);
+        for fifth in others.chunks_exact(n).take(4) {
+            for (total, v) in first.iter_mut().zip(fifth) {
+                *total += v;
             }
         }
     }
