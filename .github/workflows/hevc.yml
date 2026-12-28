@@ -1,7 +1,7 @@
 name: HEVC against the reference software
 
 # Every week, new random streams: the decoder must give the samples of HM. The same ones after each
-# change to the decoder.
+# change to the decoder. The other way round, HM must read what the encoder writes.
 on:
   schedule:
     - cron: "41 4 * * 1"
@@ -14,8 +14,10 @@ on:
     branches: [main]
     paths: &paths
       - crates/heifer-hevc-dec/src/**
+      - crates/heifer-hevc-enc/**
       - tools/random-hevc/**
       - scripts/random-hevc.sh
+      - scripts/hm-as-ffmpeg.sh
       - scripts/speed-*
       - .github/workflows/hevc.yml
   pull_request:
@@ -46,6 +48,23 @@ jobs:
         with:
           name: different-streams
           path: tools/random-hevc/different
+
+  encoder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: tools/random-hevc/hm
+          key: hm-${{ runner.os }}-${{ hashFiles('scripts/random-hevc.sh') }}
+      # Builds HM.
+      - run: ./scripts/random-hevc.sh 1
+      - run: cargo test --release -p heifer-hevc-enc --test corpus -- --nocapture
+        env:
+          HEIFER_FFMPEG: ${{ github.workspace }}/scripts/hm-as-ffmpeg.sh
+          HEIFER_RANDOM: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '5000' || format('50000 {0}000000', github.run_number) }}
 
   # The decoder must not run over 1 % more instructions than the commit in scripts/speed-reference.txt.
   speed:
