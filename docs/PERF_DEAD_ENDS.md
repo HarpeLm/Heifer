@@ -337,7 +337,7 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Probabilités rafraîchies à l'intérieur d'un bloc de 32×32 pendant la recherche | 0, temps +5 % | celles du début du bloc suffisent | |
 | Deuxième mode essayé avec les transformées coupées (`Slow`) | taille -0,1 %, temps +2 % | | |
 | `Slow` avec les 35 modes comparés en entier | taille -0,1 % par rapport à 8 modes, temps environ doublé | | |
-| β du filtre anti-blocs abaissé, ou tC de 3 crans et plus | SSIM +0,1 à +0,6 % | seul tC abaissé de 2 gagne partout : gardé | |
+| β du filtre anti-blocs abaissé, ou tC de 3 crans et plus | SSIM +0,1 à +0,6 % | seul tC abaissé de 2 gagne : gardé, sauf dans `Fastest` (sans SAO, 0) | |
 
 ## PNG, décodeur
 
