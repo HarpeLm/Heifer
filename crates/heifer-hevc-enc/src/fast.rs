@@ -631,6 +631,26 @@ mod tests {
                     };
                     let stream = encode(1);
                     assert_eq!(stream, encode(5));
+                    // Without in-loop filters, the decoder has the samples the encoder predicted from.
+                    let options = DecodeOptions::new().with_skip_loop_filters(true);
+                    let frame = decode_picture(&stream, options).unwrap();
+                    // The other presets code 4:4:4 with the other engine.
+                    let fast = matches!(speed, SpeedPreset::Fastest | SpeedPreset::Fast)
+                        || format != ChromaFormat::Chroma444;
+                    let planes_here = if source.chroma.is_some() { 3 } else { 1 };
+                    lossy::DECODED.with_borrow(|decoded| {
+                        for c in 0..if fast { planes_here } else { 0 } {
+                            let half = usize::from(c > 0 && format == ChromaFormat::Chroma420);
+                            let stride = w.next_multiple_of(CTB) >> half;
+                            let width = frame.widths[c] as usize;
+                            for (y, line) in frame.planes[c].chunks(width).enumerate() {
+                                assert!(
+                                    line == &decoded[c][y * stride..][..width],
+                                    "{w}x{h} {depth} {format:?} {speed:?} {qp}: plane {c}, line {y}"
+                                );
+                            }
+                        }
+                    });
                     let frame = decode_picture(&stream, DecodeOptions::default()).unwrap();
                     let stride = frame.widths[0] as usize;
                     let (mut sum, mut count) = (0.0, 0.0);
