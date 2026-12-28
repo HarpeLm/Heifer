@@ -124,7 +124,12 @@ pub(crate) fn encode_lossy(
         sao: config.speed != SpeedPreset::Fastest,
         transform_skip: config.speed != SpeedPreset::Fastest,
         qp_delta_depth: 0,
-        tc_offset: TC_OFFSET,
+        // Without SAO, it gains nothing.
+        tc_offset: if config.speed == SpeedPreset::Fastest {
+            0
+        } else {
+            TC_OFFSET
+        },
         // One less in 4:2:0: sizes are chosen for luma only, which costs chroma quality. With more
         // sizes and modes, only nearly grey pictures need it, where it costs few bits.
         chroma_qp_offset: chroma_qp_offset(&survey.details, bit_depth, options)
