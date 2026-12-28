@@ -123,7 +123,7 @@ cargo build --release -p heifer-hevc-dec --example decode
 ```
 
 ```bash
-# 1519 pictures read, 2960 encoded: the same results on every system.
+# 1519 pictures read, 3700 encoded: the same results on every system.
 ./scripts/fetch-corpus.sh        # about 240 MB from GitHub
 cargo test --release -p heifer -p heifer-hevc-enc --all-features --test corpus
 # HEIFER_FFMPEG=$(command -v ffmpeg) also checks that ffmpeg decodes what we encode.
