@@ -338,6 +338,11 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Deuxième mode essayé avec les transformées coupées (`Slow`) | taille -0,1 %, temps +2 % | | |
 | `Slow` avec les 35 modes comparés en entier | taille -0,1 % par rapport à 8 modes, temps environ doublé | | |
 | β du filtre anti-blocs abaissé, ou tC de 3 crans et plus | SSIM +0,1 à +0,6 % | seul tC abaissé de 2 gagne : gardé, sauf dans `Fastest` (sans SAO, 0) | |
+| Chroma plus fine en 4:2:0 (décalage du QP de -1 à -6) | SSIMULACRA2 -0,5 % au mieux, SSIM +1 à +8 % | l'avance de hpvca en SSIMULACRA2 ne vient pas des couleurs, mais du poids des erreurs par fréquence, repris depuis | |
+| QP adaptatif plus fort ou plus faible (1,0 à 2,8 au lieu de 1,6), `SPREAD` 0,08 ou 0,22, bit de chroma à 95 ou 125 % | dans le bruit, ou ce qu'une mesure gagne, l'autre le perd | déjà au bon endroit, avec ou sans poids par fréquence | |
+| Poids par fréquence plus marqués (`exp(-0,3 r)`, `exp(-0,6 r)`) | SSIMULACRA2 -1,5 à -2,5 % de plus, SSIM +2 à +7 % | un choix entre les mesures, pas un gain | l'œil est préféré au SSIM |
+| Poids par fréquence dans le choix du signe caché | 0,0 à -0,1 % | | |
+| 4:4:4 : chroma plus grossière (+2, +4) | SSIM -1,8 et -3,5 %, SSIMULACRA2 +1,6 et +3,4 %, ColorVideoVDP -0,4 % | un déplacement entre luma et couleurs | |
 
 ## PNG, décodeur
 
