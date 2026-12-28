@@ -51,6 +51,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let speed = match flags >> 6 {
         0 => SpeedPreset::Fast,
+        1 if *qp >= 156 => SpeedPreset::Thorough,
         1 => SpeedPreset::Medium,
         2 => SpeedPreset::Slow,
         _ => SpeedPreset::Fastest,
