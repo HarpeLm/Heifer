@@ -1,6 +1,6 @@
 //! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest),
 //! [`SpeedPreset::Fast`](crate::SpeedPreset::Fast) and, but in 4:4:4,
-//! [`SpeedPreset::Medium`](crate::SpeedPreset::Medium).
+//! [`SpeedPreset::Medium`](crate::SpeedPreset::Medium) and [`SpeedPreset::Slow`](crate::SpeedPreset::Slow).
 //!
 //! Sizes and modes of the blocks are decided from the source, for all rows at once; rows are then
 //! predicted from what was decoded, transformed, quantized and coded in one pass, each two tree
@@ -10,7 +10,8 @@
 //! `Fast` takes these decisions as hints: before a tree block is coded, [`search`] compares sizes
 //! and modes around them on what was decoded, by their errors and bits, and chooses levels and SAO.
 //! `Medium` compares more modes, and transforms of half the size, weighs the errors of 8×8 blocks by
-//! their activity, and chooses SAO on deblocked samples.
+//! their activity, and chooses SAO on deblocked samples. `Slow` compares more modes and all sizes,
+//! and counts chroma in the choice of sizes.
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
@@ -20,7 +21,7 @@ use crate::encoder::SpeedPreset;
 use crate::sao::{self, CtbSao};
 use deblock::Edges;
 use heifer_hevc_dec::syntax::SaoParams;
-use search::{AllRates, Costs, Search, TreeCosts};
+use search::{AllRates, Costs, Reach, Search, TreeCosts};
 
 mod deblock;
 mod search;
@@ -69,6 +70,9 @@ const MODE_BIT: u32 = 32;
 /// What hiding a sign pays for a level that comes or saves for one that goes, in 1/64 of a level.
 const HIDE: i32 = 16;
 
+/// `pps_tc_offset_div2`: SSIMULACRA2 and SSIM both prefer a deblocking weaker than the default.
+const TC_OFFSET: i32 = -2;
+
 /// Of the variance of luma, what that of chroma is at least in pictures that are not nearly grey.
 const COLOURED: f64 = 0.01;
 
@@ -93,7 +97,7 @@ pub(crate) fn encode_lossy(
         mono: chroma_format == 0,
     };
     let components = if source.mono { 1 } else { 3 };
-    let thorough = config.speed == SpeedPreset::Medium;
+    let thorough = matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
     let rates = (config.speed != SpeedPreset::Fastest).then(|| AllRates::new(thorough));
     let survey = Survey::new(source, config);
     let coloured = {
@@ -120,6 +124,7 @@ pub(crate) fn encode_lossy(
         sao: config.speed != SpeedPreset::Fastest,
         transform_skip: config.speed != SpeedPreset::Fastest,
         qp_delta_depth: 0,
+        tc_offset: TC_OFFSET,
         // One less in 4:2:0: sizes are chosen for luma only, which costs chroma quality. With more
         // sizes and modes, only nearly grey pictures need it, where it costs few bits.
         chroma_qp_offset: chroma_qp_offset(&survey.details, bit_depth, options)
@@ -150,6 +155,11 @@ pub(crate) fn encode_lossy(
         wpp: params.wpp,
         rates: rates.as_ref(),
         thorough,
+        reach: match config.speed {
+            SpeedPreset::Slow => &Reach::SLOW,
+            SpeedPreset::Medium => &Reach::MEDIUM,
+            _ => &Reach::FAST,
+        },
     };
     let starts: Vec<OnceLock<Contexts>> = (0..=rows).map(|_| OnceLock::new()).collect();
     let _ = starts[0].set(picture.initial);
@@ -223,8 +233,9 @@ struct Picture<'a> {
     wpp: bool,
     /// For the presets that compare modes and levels by their bits.
     rates: Option<&'a AllRates>,
-    /// Whether to search as `Medium` does.
+    /// Whether to search as `Medium` and `Slow` do.
     thorough: bool,
+    reach: &'a Reach,
 }
 
 /// Quantization with a QP, for blocks of a size.
@@ -295,7 +306,7 @@ impl Survey {
         let columns = source.width.div_ceil(CTB);
         let rows = source.height.div_ceil(CTB);
         let shift = source.rows.bit_depth - 8;
-        let thorough = config.speed == SpeedPreset::Medium;
+        let thorough = matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
         let planes = if source.mono || source.half > 0 && !thorough {
             1
         } else {
@@ -459,12 +470,15 @@ impl Picture<'_> {
                 costs.update(rates, classes, models);
             }
             let mut chosen = None;
+            let mut colours = Vec::new();
             if let (Some(costs), Some(searched)) = (&costs, &mut searched) {
                 found.clear();
-                let mut search = Search::new(costs, &quantizers[0], &mut decoded[0], searched, y0);
+                let buffers = (&mut *decoded, &mut levels, &mut exact);
+                let mut search = Search::new(costs, &quantizers, buffers, searched, y0);
                 search.hint(units);
                 self.search((i * CTB, y0), LOG2_CTB, &mut search, &mut found, u32::MAX);
                 chosen = Some(search.coded);
+                colours = search.colours;
                 depths.set(&found);
                 (units, modes) = (&found, searched);
             }
@@ -478,13 +492,20 @@ impl Picture<'_> {
                 exact: &mut exact,
                 costs: costs.as_ref().map(TreeCosts::chroma),
                 chosen,
+                paid: None,
                 y0,
             };
             let at = (i * CTB, y0);
             written.clear();
             let mut first = 0;
+            let mut colours = colours.into_iter();
             for unit in units {
-                written.push(self.decode_unit(unit, first, &mut block));
+                let mut coded = colours.next().unwrap_or_else(|| Coded::new(unit, first));
+                self.decode_luma(unit, &mut coded, &mut block);
+                if !self.reach.colour {
+                    self.decode_colour(unit, &mut coded, &mut block);
+                }
+                written.push(coded);
                 first += 1 << (2 * (unit.log2 - 2));
             }
             let mut sao = SaoParams::default();
@@ -768,29 +789,32 @@ impl Picture<'_> {
         (rate_distortion(&c, quantizer) + bits * BIT, mode)
     }
 
-    /// Decodes a unit; its levels go from the 4×4 block `first` of those of the tree block.
-    fn decode_unit(&self, unit: &Unit, first: usize, block: &mut Block<'_>) -> Coded {
-        let colour = self.src.len() == 3;
+    /// [`code_block`](Self::code_block) for a size only known as a number.
+    fn code_sized(
+        &self,
+        at: (usize, usize, usize, u8, bool),
+        first: usize,
+        log2: u8,
+        block: &mut Block<'_>,
+    ) -> bool {
+        match log2 {
+            2 => self.code_block::<4, 2>(at, first, block),
+            3 => self.code_block::<8, 4>(at, first, block),
+            4 => self.code_block::<16, 8>(at, first, block),
+            _ => self.code_block::<32, 16>(at, first, block),
+        }
+    }
+
+    /// Decodes the luma of a unit, or takes the levels that the search has chosen.
+    fn decode_luma(&self, unit: &Unit, unit_coded: &mut Coded, block: &mut Block<'_>) {
         let (blocks, log2) = unit.transforms();
-        let (chroma_blocks, log2_chroma) = self.chroma_transforms(unit);
-        // The chroma modes, and their `intra_chroma_pred_mode`: 4 is the mode of luma.
-        let mut chroma_modes = unit.blocks.map(|b| (b.mode, 4, [false; 2]));
-        let mut coded = [[false; 3]; 4];
-        let code = |at: (usize, usize, usize, u8, bool), k, log2, block: &mut Block<'_>| match log2
-        {
-            2 => self.code_block::<4, 2>(at, k, block),
-            3 => self.code_block::<8, 4>(at, k, block),
-            4 => self.code_block::<16, 8>(at, k, block),
-            _ => self.code_block::<32, 16>(at, k, block),
-        };
-        let place = |k: usize| (unit.x + ((k & 1) << log2), unit.y + ((k >> 1) << log2));
+        let first = unit_coded.first;
         let of_luma = 1 << (2 * (log2 - 2));
-        let of_chroma = 1 << (2 * (log2_chroma - 2));
-        for (k, coded) in coded.iter_mut().enumerate().take(blocks) {
-            let (x, y) = place(k);
+        for (k, coded) in unit_coded.coded.iter_mut().enumerate().take(blocks) {
+            let (x, y) = (unit.x + ((k & 1) << log2), unit.y + ((k >> 1) << log2));
             let Some(chosen) = &block.chosen else {
                 let at = (0, x, y, unit.blocks[k].mode, unit.skips[k]);
-                coded[0] = code(at, first + k * of_luma, log2, block);
+                coded[0] = self.code_sized(at, first + k * of_luma, log2, block);
                 continue;
             };
             let n = 1 << (log2 - 2);
@@ -803,9 +827,24 @@ impl Picture<'_> {
             }
             coded[0] = any != 0;
         }
+    }
+
+    /// Chooses the chroma modes of a unit and decodes its chroma.
+    fn decode_colour(&self, unit: &Unit, unit_coded: &mut Coded, block: &mut Block<'_>) {
+        if self.src.len() < 3 {
+            return;
+        }
+        let (_, log2) = unit.transforms();
+        let (chroma_blocks, log2_chroma) = self.chroma_transforms(unit);
+        let of_chroma = 1 << (2 * (log2_chroma - 2));
+        let Coded {
+            first,
+            chroma_modes,
+            coded,
+        } = unit_coded;
         // Block by block: the choice of a chroma mode reads the decoded neighbours of both planes.
-        for k in 0..if colour { chroma_blocks } else { 0 } {
-            let (x, y) = place(k);
+        for k in 0..chroma_blocks {
+            let (x, y) = (unit.x + ((k & 1) << log2), unit.y + ((k >> 1) << log2));
             if unit.split && k > 0 {
                 chroma_modes[k] = chroma_modes[0];
             } else if let Some(costs) = block.costs {
@@ -825,18 +864,9 @@ impl Picture<'_> {
             for c in 1..3 {
                 let (mode, _, skips) = chroma_modes[k];
                 let at = (c, x, y, mode, skips[c - 1]);
-                coded[k][c] = code(
-                    at,
-                    (first >> (2 * self.half)) + k * of_chroma,
-                    log2_chroma,
-                    block,
-                );
+                let from = (*first >> (2 * self.half)) + k * of_chroma;
+                coded[k][c] = self.code_sized(at, from, log2_chroma, block);
             }
-        }
-        Coded {
-            first,
-            chroma_modes,
-            coded,
         }
     }
 
@@ -1141,7 +1171,11 @@ impl Picture<'_> {
         let sum: u32 = r.as_flattened().iter().map(|v| v.unsigned_abs()).sum();
         let scale = 2 * N.ilog2() + u32::from(self.bit_depth) - 3;
         let bound = ((u64::from(sum) * 90 * 90) >> scale) + 2;
-        if !skip && bound < 1 << 15 && quantizer.exact(bound as i32) + ROUND < 1 << FRACTION {
+        if block.paid.is_none()
+            && !skip
+            && bound < 1 << 15
+            && quantizer.exact(bound as i32) + ROUND < 1 << FRACTION
+        {
             for (j, p) in pred.iter().enumerate() {
                 decoded[at + j * stride..][..N].copy_from_slice(p);
             }
@@ -1162,7 +1196,10 @@ impl Picture<'_> {
         let out = &mut block.levels[c][first..][..N * N / 16];
         let fine = &mut block.exact[..N * N / 16];
         if let Some(costs) = block.costs {
-            costs.choose(&coefficients, &quantizer, (c, scan), out, fine, u32::MAX);
+            let cost = costs.choose(&coefficients, &quantizer, (c, scan), out, fine, u32::MAX);
+            if let Some(paid) = &mut block.paid {
+                *paid = paid.saturating_add(cost.unwrap_or(u32::MAX));
+            }
             levels = from_blocks(out);
         } else {
             for ((l, e), &c) in levels
@@ -1206,9 +1243,20 @@ type ChromaMode = (u8, u32, [bool; 2]);
 struct Coded {
     /// Its first 4×4 block among those of luma of the tree block.
     first: usize,
+    /// The chroma modes, and their `intra_chroma_pred_mode`: 4 is the mode of luma.
     chroma_modes: [ChromaMode; 4],
     /// Per block and plane, whether it has levels.
     coded: [[bool; 3]; 4],
+}
+
+impl Coded {
+    fn new(unit: &Unit, first: usize) -> Self {
+        Self {
+            first,
+            chroma_modes: unit.blocks.map(|b| (b.mode, 4, [false; 2])),
+            coded: [[false; 3]; 4],
+        }
+    }
 }
 
 /// What the units of a tree block share.
@@ -1224,6 +1272,8 @@ struct Block<'a> {
     costs: Option<&'a Costs>,
     /// The levels of luma, where the search has decoded it.
     chosen: Option<Levels>,
+    /// The errors and bits of the blocks coded so far, where they are asked for.
+    paid: Option<u32>,
     /// First line of the row.
     y0: usize,
 }
