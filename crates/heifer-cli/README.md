@@ -38,7 +38,7 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
 - `.tif` output is lossless, on 8 or 16 bits per sample, compressed with LZW. Of a `.tif` input with
   several pages, the first one is converted; floating-point samples become 16-bit ones.
 - `--speed fastest|fast|medium|thorough|slow` selects the speed/compression preset for HEIC, AVIF, WebP and
-  `.heics` output (`thorough` codes HEIC like `medium`, `fastest` is for HEIC images).
+  `.heics` output (for HEIC, `thorough` and `fastest` only concern images).
 - `--keyframe-interval <n>`, `--b-frames <n>` and `--fps <n>` control `.heics` sequence GOP
   structure and timing. B-frames make `.heics` files smaller (`--b-frames >= 3` makes them
   hierarchical), but macOS does not show these files: there are none by default.
