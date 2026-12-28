@@ -1,49 +1,49 @@
-name: Glint speed
+name: Glint limits
 on:
   push:
-    branches: ['bench/glint-speed']
+    branches: ['bench/glint-limits']
 permissions:
   contents: read
 jobs:
   pictures:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libavif-bin libheif-examples libheif-plugin-libde265
-      - run: bench/pictures.sh pictures
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg libavif-bin
+      - run: bench/limits.sh pictures
       - uses: actions/upload-artifact@v4
         with: { name: pictures, path: pictures, retention-days: 7 }
-  measure:
+  limits:
     needs: pictures
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-11-arm]
-        machine: [1, 2]
+    runs-on: windows-2025
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with: { name: pictures, path: pictures }
-      - name: Microsoft's extensions
-        if: matrix.os == 'windows-2025'
-        shell: pwsh
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          foreach ($id in '9MVZQVXJBQ9V', '9PMMSR1CGPWG') {
-            winget install --id $id --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity
-          }
-      - name: What is here
-        shell: powershell
-        run: |
-          (Get-CimInstance Win32_OperatingSystem).Caption
-          (Get-CimInstance Win32_Processor).Name
-          Get-AppxPackage | Where-Object { $_.Name -match 'HEIF|HEVC|AV1' } | Select-Object Name,Version,Architecture | Format-Table -Auto | Out-String -Width 200
       - run: cargo build --release
         working-directory: bench
-      - run: python bench/measure.py bench/target/release/bench.exe pictures
-        env: { PYTHONIOENCODING: utf-8 }
+      - run: python bench/limits.py bench/target/release/bench.exe pictures
+  probe:
+    needs: pictures
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run: { shell: bash }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v6
+        with: { path: bench }
+      - uses: actions/checkout@v6
+        with: { repository: shadijhade/glint, ref: 64ad357a0015cb6582ebc5b918239e9dc9ae1518, path: glint }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with: { name: pictures, path: pictures }
+      - name: What Glint gets from a Windows without the extensions
+        working-directory: glint
+        run: |
+          node scripts/fetch-tools.mjs
+          cat ../bench/bench/probe.rs >> crates/glint-core/src/thumbs/win.rs
+          PROBE="$(cygpath -w "$PWD/../pictures/small.avif")" cargo test -p glint-core --lib an_avif_here -- --nocapture
