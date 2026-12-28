@@ -1,6 +1,8 @@
 //! Pictures with loss, for [`SpeedPreset::Fastest`](crate::SpeedPreset::Fastest),
 //! [`SpeedPreset::Fast`](crate::SpeedPreset::Fast) and, but in 4:4:4,
-//! [`SpeedPreset::Medium`](crate::SpeedPreset::Medium) and [`SpeedPreset::Slow`](crate::SpeedPreset::Slow).
+//! [`SpeedPreset::Medium`](crate::SpeedPreset::Medium),
+//! [`SpeedPreset::Thorough`](crate::SpeedPreset::Thorough) and
+//! [`SpeedPreset::Slow`](crate::SpeedPreset::Slow).
 //!
 //! Sizes and modes of the blocks are decided from the source, for all rows at once; rows are then
 //! predicted from what was decoded, transformed, quantized and coded in one pass, each two tree
@@ -10,8 +12,8 @@
 //! `Fast` takes these decisions as hints: before a tree block is coded, [`search`] compares sizes
 //! and modes around them on what was decoded, by their errors and bits, and chooses levels and SAO.
 //! `Medium` compares more modes, and transforms of half the size, weighs the errors of 8×8 blocks by
-//! their activity, and chooses SAO on deblocked samples. `Slow` compares more modes and all sizes,
-//! and counts chroma in the choice of sizes.
+//! their activity, and chooses SAO on deblocked samples. `Thorough` always tries the larger
+//! sizes, and counts chroma in the choice of sizes. `Slow` also compares more modes and all sizes.
 
 use super::coder::ResidualTools;
 use super::intra::{Around, Refs, predict, smooths};
@@ -97,7 +99,7 @@ pub(crate) fn encode_lossy(
         mono: chroma_format == 0,
     };
     let components = if source.mono { 1 } else { 3 };
-    let thorough = matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+    let thorough = !matches!(config.speed, SpeedPreset::Fastest | SpeedPreset::Fast);
     let rates = (config.speed != SpeedPreset::Fastest).then(|| AllRates::new(thorough));
     let survey = Survey::new(source, config);
     let coloured = {
@@ -162,6 +164,7 @@ pub(crate) fn encode_lossy(
         thorough,
         reach: match config.speed {
             SpeedPreset::Slow => &Reach::SLOW,
+            SpeedPreset::Thorough => &Reach::THOROUGH,
             SpeedPreset::Medium => &Reach::MEDIUM,
             _ => &Reach::FAST,
         },
@@ -238,7 +241,7 @@ struct Picture<'a> {
     wpp: bool,
     /// For the presets that compare modes and levels by their bits.
     rates: Option<&'a AllRates>,
-    /// Whether to search as `Medium` and `Slow` do.
+    /// Whether to search as `Medium` and the slower presets do.
     thorough: bool,
     reach: &'a Reach,
 }
@@ -311,7 +314,7 @@ impl Survey {
         let columns = source.width.div_ceil(CTB);
         let rows = source.height.div_ceil(CTB);
         let shift = source.rows.bit_depth - 8;
-        let thorough = matches!(config.speed, SpeedPreset::Medium | SpeedPreset::Slow);
+        let thorough = !matches!(config.speed, SpeedPreset::Fastest | SpeedPreset::Fast);
         let planes = if source.mono || source.half > 0 && !thorough {
             1
         } else {
