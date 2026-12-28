@@ -57,12 +57,17 @@ pub enum SpeedPreset {
     /// Balanced speed and compression efficiency (default).
     #[default]
     Medium,
-    /// Thorough local search: wider motion search window and full partition trials.
+    /// The widest search: more modes and sizes of blocks and, in sequences, a wider motion search
+    /// window and full partition trials.
     Slow,
     /// The fastest encoding of still pictures, all decided from the source and coded in one pass.
     /// Lossless pictures try fewer modes than with [`Fast`](Self::Fast); sequences and 4:2:2
     /// pictures are the same.
     Fastest,
+    /// Between [`Medium`](Self::Medium) and [`Slow`](Self::Slow) for still pictures in 4:2:0 or
+    /// grey: more sizes of blocks are tried, and chroma counts in their choice. Everything else is
+    /// the same as with [`Medium`](Self::Medium).
+    Thorough,
 }
 
 /// Whether any block of a transform tree has a residual.
@@ -512,7 +517,7 @@ fn has_fast_engine(options: &CodingOptions, config: &EncoderConfig) -> bool {
             options.chroma_format != ChromaFormat::Chroma422
         }
         // In 4:4:4 the other engine keeps the colours better.
-        SpeedPreset::Medium | SpeedPreset::Slow => matches!(
+        SpeedPreset::Medium | SpeedPreset::Thorough | SpeedPreset::Slow => matches!(
             options.chroma_format,
             ChromaFormat::Monochrome | ChromaFormat::Chroma420
         ),
@@ -2168,6 +2173,7 @@ impl<'a> Encoder<'a> {
             // Fastest comes here only for what its own engine leaves out.
             speed: match speed {
                 SpeedPreset::Fastest => SpeedPreset::Fast,
+                SpeedPreset::Thorough => SpeedPreset::Medium,
                 speed => speed,
             },
             poc: 0,
@@ -3260,7 +3266,7 @@ impl<'a> Encoder<'a> {
         // gets lost in textures, whose cost has no slope to follow.
         let search_range: i16 = match self.speed {
             SpeedPreset::Fast | SpeedPreset::Fastest => 16,
-            SpeedPreset::Medium => 32,
+            SpeedPreset::Medium | SpeedPreset::Thorough => 32,
             SpeedPreset::Slow => 48,
         };
         for dy in (-search_range..=search_range).step_by(4) {
@@ -3275,7 +3281,10 @@ impl<'a> Encoder<'a> {
         }
         let steps: &[i16] = match self.speed {
             SpeedPreset::Slow => &[64, 32, 16, 8, 4],
-            SpeedPreset::Fast | SpeedPreset::Fastest | SpeedPreset::Medium => &[32, 16, 8, 4],
+            SpeedPreset::Fast
+            | SpeedPreset::Fastest
+            | SpeedPreset::Medium
+            | SpeedPreset::Thorough => &[32, 16, 8, 4],
         };
         for &step in steps {
             loop {
@@ -3525,7 +3534,7 @@ impl<'a> Encoder<'a> {
                 split_threshold(log2_size) * 2.5
             }
             SpeedPreset::Fast | SpeedPreset::Fastest => split_threshold(log2_size) * 1.5,
-            SpeedPreset::Medium => split_threshold(log2_size) * 0.5,
+            SpeedPreset::Medium | SpeedPreset::Thorough => split_threshold(log2_size) * 0.5,
             SpeedPreset::Slow => split_threshold(log2_size) * 0.3,
         };
         // Without residual, smaller blocks may still predict better: worth it in still pictures.
@@ -4097,7 +4106,7 @@ impl<'a> Encoder<'a> {
         }
         let tried = match self.speed {
             SpeedPreset::Fast | SpeedPreset::Fastest => 1,
-            SpeedPreset::Medium => 2,
+            SpeedPreset::Medium | SpeedPreset::Thorough => 2,
             SpeedPreset::Slow => 3,
         };
         // The best few by SATD are coded (as one transform block per component), and the
@@ -4368,7 +4377,7 @@ impl<'a> Encoder<'a> {
         let mpm = self.mpm_candidates(x0, y0);
         let mode_count = match self.speed {
             SpeedPreset::Fast | SpeedPreset::Fastest => 1,
-            SpeedPreset::Medium => 4,
+            SpeedPreset::Medium | SpeedPreset::Thorough => 4,
             SpeedPreset::Slow => 6,
         };
         let modes = match self.mode_cache.take() {
@@ -4441,7 +4450,7 @@ impl<'a> Encoder<'a> {
                 SpeedPreset::Fast | SpeedPreset::Fastest => {
                     best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
                 }
-                SpeedPreset::Medium => {
+                SpeedPreset::Medium | SpeedPreset::Thorough => {
                     best.as_ref().is_some_and(|b| b.2 == CuKind::SplitTransform)
                         || per_pixel >= small_thresh * 8.0
                 }
