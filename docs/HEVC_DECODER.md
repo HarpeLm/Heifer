@@ -1,8 +1,8 @@
 # HEVC decoder: speed and checks
 
 heifer decodes HEVC, the codec of HEIC photos, faster on average than the thirteen other software decoders
-measured here, on each processor and in each format. Measured on 27 December 2026 with the code that will
-follow 1.11.0, which takes about a third less time than 1.11.0 on x86-64, and a quarter less on an Apple M5.
+measured here, on each processor and in each format. Measured on 27 December 2026 with the code of
+1.12.0, which takes about a third less time than 1.11.0 on x86-64, and a quarter less on an Apple M5.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HarpeLm/Heifer/main/docs/images/heatmap-hevc-decoder-dark.svg"><img src="images/heatmap-hevc-decoder-light.svg" alt="Time of thirteen HEVC decoders divided by that of heifer, on an Apple M5, an AMD EPYC and an Intel Xeon. All the averages are above 1. The closest: ffmpeg, 1.06 on one thread of the Xeon, 1.10 on the EPYC, 1.36 on the M5, and hpvcd, 1.28 on the M5. Under Windows, ffmpeg: 1.07 on one thread, 1.44 on four."></picture>
 
