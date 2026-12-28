@@ -115,6 +115,9 @@ cargo build --release -p heifer-hevc-dec --example decode
 # HEVC: new random streams against HM, the reference software, which it builds (cmake).
 ./scripts/random-hevc.sh              # 2000 streams
 ./scripts/random-hevc.sh 30000 5000   # 30000 streams, from seed 5000 on
+# What the encoder writes, read by the same HM: recorded pictures, sequences and 20000 random ones.
+HEIFER_FFMPEG=$PWD/scripts/hm-as-ffmpeg.sh HEIFER_RANDOM="20000 0" \
+  cargo test --release -p heifer-hevc-enc --test corpus
 ```
 
 ```bash
