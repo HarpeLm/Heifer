@@ -4,7 +4,8 @@
 //! - they decode to the source, or close to it;
 //! - ffmpeg decodes the same samples, if `HEIFER_FFMPEG` gives its path.
 //!
-//! Sequences with P and B pictures get the same checks, but are not recorded.
+//! Sequences with P and B pictures get the same checks, but are not recorded, like random pictures
+//! and sequences: `HEIFER_RANDOM="20000 7000"` takes 20000 of them, from seed 7000 on.
 //!
 //! Debug builds take one case in eleven: with ten, they would only see half of the presets.
 
@@ -109,6 +110,7 @@ const QPS: [Option<u8>; 6] = [Some(0), Some(14), Some(26), Some(38), Some(51), N
 
 #[derive(Clone, Copy)]
 struct Case {
+    /// An index in `CONTENTS`, or a seed above, for a random one in each square of the picture.
     content: usize,
     size: (usize, usize),
     format: ChromaFormat,
@@ -155,6 +157,18 @@ fn cases() -> Vec<Case> {
     cases
 }
 
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ z >> 31) % n as u64) as usize
+    }
+}
+
 /// The size of plane `c` of the source.
 fn plane_size(case: &Case, c: u32) -> (usize, usize) {
     let (w, h) = case.size;
@@ -174,7 +188,12 @@ fn source(case: &Case, n: u32) -> [Vec<u16>; 3] {
         let sample = |i: usize| {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let (x, y) = ((i % w) as u32 + 3 * n, (i / w) as u32 + n);
-            (CONTENTS[case.content].1(x, y, c, seed >> 16).min(0xFFFF) >> (16 - case.depth)) as u16
+            let content = CONTENTS.get(case.content).unwrap_or_else(|| {
+                let mut square =
+                    Random(((case.content as u64) << 32) | u64::from(((y / 24) << 16) | (x / 24)));
+                &CONTENTS[square.below(CONTENTS.len())]
+            });
+            (content.1(x, y, c, seed >> 16).min(0xFFFF) >> (16 - case.depth)) as u16
         };
         (0..w * h).map(sample).collect()
     })
@@ -341,7 +360,7 @@ fn name(case: &Case) -> String {
         ..
     } = case;
     let qp = case.qp.map_or("lossless".into(), |qp| format!("QP {qp}"));
-    let content = CONTENTS[case.content].0;
+    let content = CONTENTS.get(case.content).map_or("mosaic", |c| c.0);
     format!("{content} {w}x{h} {format:?} {depth} bits {speed:?} {qp}")
 }
 
@@ -465,4 +484,44 @@ fn generated_sequences_decode() {
     let wrong: Vec<_> = results.into_iter().filter_map(Result::err).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
     println!("{} sequences", cases.len());
+}
+
+#[test]
+fn random_pictures_and_sequences_decode() {
+    let ffmpeg = std::env::var("HEIFER_FFMPEG").ok();
+    let asked = std::env::var("HEIFER_RANDOM").unwrap_or_default();
+    let mut asked = asked.split_whitespace().map(|n| n.parse().unwrap());
+    let count = asked
+        .next()
+        .unwrap_or(if cfg!(debug_assertions) { 30 } else { 300 });
+    let first = asked.next().unwrap_or(0);
+    let seeds: Vec<u64> = (first..first + count).collect();
+    let results = check_all(&seeds, |&seed| {
+        let mut random = Random(seed);
+        // One picture in four is a sequence, of smaller pictures.
+        let sequence = random.below(4) == 0;
+        let most = [20, 80, if sequence { 140 } else { 500 }][random.below(3)];
+        let case = Case {
+            content: match random.below(2 * CONTENTS.len()) {
+                plain if plain < CONTENTS.len() => plain,
+                _ => CONTENTS.len() + seed as usize,
+            },
+            size: (1 + random.below(most), 1 + random.below(most)),
+            format: FORMATS[random.below(4)],
+            depth: [8, 10][random.below(2)],
+            qp: Some(random.below(56) as u8).filter(|qp| *qp < 52),
+            speed: SPEEDS[random.below(5)],
+        };
+        let result = if sequence {
+            let (b_frames, interval) = (random.below(6), 1 + random.below(9));
+            check_sequence(&case, b_frames, interval, ffmpeg.as_deref())
+                .map_err(|e| format!("{b_frames} B, a key picture every {interval}: {e}"))
+        } else {
+            check(&case, ffmpeg.as_deref()).map(drop)
+        };
+        result.map_err(|e| format!("seed {seed}, {}: {e}", name(&case)))
+    });
+    let wrong: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    println!("{count} random pictures and sequences");
 }
