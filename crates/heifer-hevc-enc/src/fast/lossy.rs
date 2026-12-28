@@ -1235,7 +1235,14 @@ impl Picture<'_> {
         let out = &mut block.levels[c][first..][..N * N / 16];
         let fine = &mut block.exact[..N * N / 16];
         if let Some(costs) = block.costs {
-            let cost = costs.choose(&coefficients, &quantizer, (c, scan), out, fine, u32::MAX);
+            let cost = costs.choose(
+                &coefficients,
+                &quantizer,
+                (c, scan, skip),
+                out,
+                fine,
+                u32::MAX,
+            );
             if let Some(paid) = &mut block.paid {
                 *paid = paid.saturating_add(cost.unwrap_or(u32::MAX));
             }
