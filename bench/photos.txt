@@ -1,0 +1,5 @@
+iphone-13 thorsted/digicam_corpus/5a2e75001373095357bad33c5eac1086d0880d51/Apple/iPhone%2013%20Pro/IMG_8563.HEIC
+iphone-15 photoprism/photoprism/6b5bce44b3f22e43835151008ad28aa1f339e314/assets/samples/iphone_15_pro.heic
+iphone-7 sdsykes/fastimage/22b06927a147e6c76ab5b77192c814dffad3898a/test/fixtures/heic/heic-iphone7.heic
+samsung-s20 NightMean/MotionPhotoSamples/f2f1f93db1d01bbdb8d71122d3bbe2dba59a2a78/Samsung%20Motion%20Photo/Galaxy%20S20%20-%20MP%2C%20no%20HDR%2C%20Only%20Samsung%20versionless%20trailer.heic
+samsung-s23 NightMean/MotionPhotoSamples/f2f1f93db1d01bbdb8d71122d3bbe2dba59a2a78/Samsung%20Motion%20Photo/Galaxy%20S23%20Ultra%20-%20MP%2C%20no%20HDR%2C%20Google%20MP%20header%2C%20Samsung%20mpv3%20trailer.heic
