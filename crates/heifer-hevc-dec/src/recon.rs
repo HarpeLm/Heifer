@@ -4347,18 +4347,19 @@ mod tests {
         }
     }
 
-    /// §8.6.4.1 with the largest factors and levels on both sides of what fits in 32 bits, on blocks
-    /// whose residual shows the scaled value: 4×4 without transform, and DC only.
+    /// §8.6.4.1 with the largest factors and with none, and levels on both sides of what fits in 32
+    /// bits, on blocks whose residual shows the scaled value: 4×4 without transform, and DC only.
     #[test]
-    fn scaling_with_a_matrix_does_not_overflow() {
+    fn scaling_does_not_overflow() {
         let (mut sps, pps) = small_sets();
-        sps.scaling_list = Some(ScalingList {
-            lists: std::array::from_fn(|_| std::array::from_fn(|_| vec![255; 64])),
-            dc: [[255; 6]; 2],
-        });
         let (mut out, mut d, mut g_buf) = ([0; 1024], [0; 1024], [0; 1024]);
         let mut coeffs = [0; 1024];
-        for bit_depth in 8..=16u8 {
+        for (bit_depth, factor) in (8..=16u8).flat_map(|b| [(b, 255), (b, 16)]) {
+            // 16 everywhere is no matrix.
+            sps.scaling_list = (factor != 16).then(|| ScalingList {
+                lists: std::array::from_fn(|_| std::array::from_fn(|_| vec![255; 64])),
+                dc: [[255; 6]; 2],
+            });
             sps.bit_depth_luma = bit_depth;
             let recon = Reconstructor::new(&sps, &pps);
             let depth = i32::from(bit_depth);
@@ -4368,7 +4369,7 @@ mod tests {
                     let scale = [40i64, 45, 51, 57, 64, 72][qp as usize % 6] << (qp / 6);
                     let bd_shift = depth + i32::from(log2_size) - 5;
                     // The last level whose product holds in 32 bits, and the next ones.
-                    let last = (i64::from(i32::MAX) / (255 * scale)).min(32766) as i32;
+                    let last = (i64::from(i32::MAX) / (factor * scale)).min(32766) as i32;
                     let edge = [last, last + 1, -last, -last - 1];
                     let powers = (0..16).flat_map(|k| [(1 << k) - 1, -(1 << k) + 1, -(1 << k)]);
                     for level in powers.chain(edge) {
@@ -4391,7 +4392,8 @@ mod tests {
                             res_scale_val: 0,
                         };
                         recon.residual(&tb, &coeffs, &mut out, &mut d, &mut g_buf);
-                        let scaled = i64::from(level) * 255 * scale + (1 << (bd_shift - 1));
+                        assert_eq!(d[1], 0, "a level of 0 next to {level}");
+                        let scaled = i64::from(level) * factor * scale + (1 << (bd_shift - 1));
                         let scaled = (scaled >> bd_shift).clamp(-32768, 32767);
                         let before_shift = if transform_skip {
                             scaled << 7
