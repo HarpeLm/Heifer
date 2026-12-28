@@ -3,6 +3,7 @@
 //! out: what they need of those is not at hand.
 
 use super::super::{CTB, Unit};
+use super::TC_OFFSET;
 
 /// `β′` for QPs from 16 (Table 8-12).
 const BETA: [i32; 36] = [
@@ -55,7 +56,10 @@ impl Edges {
             Ok(at) => table[at.min(35)] << depth,
             Err(_) => 0,
         };
-        let (beta, tc) = (limit(&BETA, qp - 16), limit(&TC, qp + 2 - 18));
+        let (beta, tc) = (
+            limit(&BETA, qp - 16),
+            limit(&TC, qp + 2 + 2 * TC_OFFSET - 18),
+        );
         if tc == 0 {
             return;
         }
