@@ -610,6 +610,12 @@ mod tests {
                     (SpeedPreset::Medium, 0, 1.5),
                     (SpeedPreset::Medium, 30, 30.0),
                     (SpeedPreset::Medium, 51, 120.0),
+                    (SpeedPreset::Thorough, 0, 1.5),
+                    (SpeedPreset::Thorough, 30, 30.0),
+                    (SpeedPreset::Thorough, 51, 120.0),
+                    (SpeedPreset::Slow, 0, 1.5),
+                    (SpeedPreset::Slow, 30, 30.0),
+                    (SpeedPreset::Slow, 51, 120.0),
                 ] {
                     let options = CodingOptions::new(format, false);
                     let encode = |threads| {
