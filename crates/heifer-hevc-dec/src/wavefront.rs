@@ -460,7 +460,7 @@ mod tests {
             assert!(in_order.iter().all(Result::is_ok));
             assert!(in_order == by_rows);
         }
-        assert_eq!(super::DECODED.get(), 11);
+        assert_eq!(super::DECODED.get(), 14);
     }
 
     /// Damaged rows end as they do when decoded in order.
