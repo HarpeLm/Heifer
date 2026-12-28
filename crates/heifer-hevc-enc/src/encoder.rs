@@ -64,8 +64,8 @@ pub enum SpeedPreset {
     /// Lossless pictures try fewer modes than with [`Fast`](Self::Fast); sequences and 4:2:2
     /// pictures are the same.
     Fastest,
-    /// Between [`Medium`](Self::Medium) and [`Slow`](Self::Slow) for still pictures in 4:2:0 or
-    /// grey: more sizes of blocks are tried, and chroma counts in their choice. Everything else is
+    /// Between [`Medium`](Self::Medium) and [`Slow`](Self::Slow) for still pictures, but in
+    /// 4:2:2: more sizes of blocks are tried, and chroma counts in their choice. Everything else is
     /// the same as with [`Medium`](Self::Medium).
     Thorough,
 }
