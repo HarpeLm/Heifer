@@ -1,0 +1,24 @@
+name: Glint measures
+on:
+  push:
+    branches: ['bench/glint']
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-2022, windows-11-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - shell: powershell
+        continue-on-error: true
+        run: |
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          (Get-CimInstance Win32_Processor).Name
+          Get-AppxPackage -AllUsers | Where-Object { $_.Name -match 'HEIF|HEVC|AV1|VP9|Webp|Store|DesktopAppInstaller' } | Select-Object Name,Version,Architecture | Format-Table -Auto | Out-String -Width 200
+          Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -match 'HEIF|HEVC|AV1|Store' } | Select-Object DisplayName,Version | Format-Table -Auto | Out-String -Width 200
+          winget --version
+          winget source list
+          winget search "AV1 Video Extension" --source msstore --accept-source-agreements
