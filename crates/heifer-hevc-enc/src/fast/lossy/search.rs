@@ -12,6 +12,45 @@ const LAMBDA: u32 = 360;
 /// Magnitudes, in 1/64 of a level, below which a level is zero without a comparison.
 const NOTHING: u16 = 38;
 
+/// The weights of the errors of the coefficients of a block, in 1/256, as 4×4 blocks.
+type ByFrequency = [[u32; 16]; 64];
+
+/// Those of blocks that skip the transform.
+const EVEN: ByFrequency = [[256; 16]; 64];
+
+/// Those of the sizes of transforms: 1.3 for the mean of a block, less for finer details, which
+/// the eye sees less. `ratio`, in 1/65536, is the change over a 32nd of the finest line or column.
+const fn by_frequency(ratio: u64) -> [ByFrequency; 4] {
+    let mut curve = [0u32; 63];
+    let (mut i, mut w) = (0, (13 << 24) / 10);
+    while i < 63 {
+        curve[i] = (w >> 16) as u32;
+        // Never below 0.2.
+        if curve[i] < 51 {
+            curve[i] = 51;
+        }
+        w = (w * ratio) >> 16;
+        i += 1;
+    }
+    let mut all = [EVEN; 4];
+    let mut size = 0;
+    while size < 4 {
+        let n = 4 << size;
+        let mut k = 0;
+        while k < n * n {
+            let (x, y) = (k % n, k / n);
+            all[size][(y / 4) * (n / 4) + x / 4][(y % 4) * 4 + x % 4] = curve[(x + y) * 32 / n];
+            k += 1;
+        }
+        size += 1;
+    }
+    all
+}
+
+static LUMA_WEIGHTS: [ByFrequency; 4] = by_frequency(63918);
+static CHROMA_WEIGHTS: [ByFrequency; 4] = by_frequency(60801);
+static EVEN_WEIGHTS: ByFrequency = EVEN;
+
 /// The most modes that are compared by their errors and bits.
 const FULL: usize = 8;
 
@@ -238,13 +277,13 @@ impl Costs {
         self.bins[index & 255][usize::from(bin)]
     }
 
-    /// Chooses the levels of a block from its magnitudes `exact` in 1/64 of a level, both as 4×4
-    /// blocks in raster order: each one is rounded up, down or to zero, 4×4 blocks may be left
+    /// Chooses the levels of a block from its magnitudes `exact` in 1/64 of a level, whose errors
+    /// count as `weights` says, all as 4×4 blocks in raster order: each one is rounded up, down or to zero, 4×4 blocks may be left
     /// out, and the last levels too. Returns the errors and bits, with those of the coded block
     /// flag, or `None` as soon as they are sure to reach `limit`.
     pub(super) fn quantize(
         &self,
-        exact: &[[u16; 16]],
+        (exact, weights): (&[[u16; 16]], &ByFrequency),
         log2_blocks: u8,
         luma: bool,
         scan: ScanType,
@@ -271,13 +310,13 @@ impl Costs {
         for (i, block) in exact.iter().enumerate() {
             let most = block.iter().fold(0, |a, &e| a.max(e));
             let (mut sum, mut floor) = (0, 0);
-            for &e in block {
+            for (&e, &weight) in block.iter().zip(&weights[i & 63]) {
                 // Large magnitudes are never left out: a limit keeps the sums small.
-                let square = u32::from(e.min(1023)).pow(2);
+                let square = (u32::from(e.min(1023)).pow(2) * weight) >> 8;
                 // Each one costs its square, or a level and at least the distance to the nearest.
                 let away = u32::from((e.wrapping_add(32) & 63).abs_diff(32));
                 sum += square;
-                floor += square.min(away * away + level);
+                floor += square.min(((away * away * weight) >> 8) + level);
             }
             squares[i] = sum;
             total += sum;
@@ -336,6 +375,7 @@ impl Costs {
             let (mut state, mut count, mut above1, mut rice) = (1u8, 0, false, 0u32);
             let mut block_cost = if flagged { self.bin(flag, true) } else { 0 };
             let started = (after, best, searching);
+            let weights = &weights[at & 63];
             let out = &mut levels[at];
             // What the positions from each one to the last cost without levels, and their errors
             // alone; only the sums are needed once the last level is known.
@@ -343,9 +383,11 @@ impl Costs {
             let mut free = squares[at];
             if searching {
                 for n in (0..16).rev() {
-                    let e = u32::from(exact[at][usize::from(raster[n] & 15)].min(1023));
-                    errors[n] = errors[n + 1] + e * e;
-                    zeros[n] = zeros[n + 1] + e * e + self.bins[usize::from(sigs[n])][0];
+                    let p = usize::from(raster[n] & 15);
+                    let e = u32::from(exact[at][p].min(1023));
+                    let square = (e * e * weights[p]) >> 8;
+                    errors[n] = errors[n + 1] + square;
+                    zeros[n] = zeros[n + 1] + square + self.bins[usize::from(sigs[n])][0];
                 }
                 free = zeros[0];
             } else {
@@ -362,7 +404,7 @@ impl Costs {
                 likely &= !(1 << n);
                 let p = usize::from(raster[n & 15] & 15);
                 let e = i32::from(exact[at][p]);
-                let square = (e.min(1023) * e.min(1023)) as u32;
+                let square = ((e.min(1023) * e.min(1023)) as u32 * weights[p]) >> 8;
                 let sig = usize::from(sigs[n & 15]);
                 let zero = square + self.bin(sig, false);
                 let mut choice = (zero, 0i32, 0u32);
@@ -372,7 +414,7 @@ impl Costs {
                     if level < 1 {
                         continue;
                     }
-                    let error = (e - (level << 6)).pow(2) as u32;
+                    let error = ((e - (level << 6)).pow(2) as u32 * weights[p]) >> 8;
                     let mut bits = self.lambda;
                     let mut threshold = 1;
                     if count < 8 {
@@ -480,7 +522,7 @@ impl Costs {
         &self,
         coefficients: &[[i32; N]; N],
         quantizer: &Quantizer,
-        (c, scan): (usize, ScanType),
+        (c, scan, skip): (usize, ScanType, bool),
         levels: &mut [[i16; 16]],
         exact: &mut [[u16; 16]],
         limit: u32,
@@ -511,7 +553,13 @@ impl Costs {
             return Some(rate_distortion(coefficients, quantizer)).filter(|&cost| cost < limit);
         }
         let log2 = N.ilog2() as u8;
-        let cost = self.quantize(exact, log2 - 2, c == 0, scan, levels, limit)?;
+        let size = usize::from(log2) - 2;
+        let weights = match (skip, c) {
+            (true, _) => &EVEN_WEIGHTS,
+            (_, 0) => &LUMA_WEIGHTS[size],
+            _ => &CHROMA_WEIGHTS[size],
+        };
+        let cost = self.quantize((exact, weights), log2 - 2, c == 0, scan, levels, limit)?;
         for (k, block) in levels.iter_mut().enumerate() {
             let (j, i) = (k / (N / 4) * 4, k % (N / 4) * 4);
             for (l, row) in block.chunks_exact_mut(4).zip(&coefficients[j..j + 4]) {
@@ -938,8 +986,14 @@ impl Picture<'_> {
                     let (levels, exact) =
                         (&mut levels[..N * N / 16], &mut block.exact[..N * N / 16]);
                     let limit = least.saturating_sub(flag);
-                    let chosen =
-                        costs.choose(&coefficients, &quantizer, (c, scan), levels, exact, limit);
+                    let chosen = costs.choose(
+                        &coefficients,
+                        &quantizer,
+                        (c, scan, skip),
+                        levels,
+                        exact,
+                        limit,
+                    );
                     if let Some(chosen) = chosen {
                         paid = chosen + flag;
                         least = paid;
@@ -1134,7 +1188,7 @@ impl Picture<'_> {
                     header += costs.bin(ctx::TRANSFORM_SKIP_FLAG_LUMA, skip);
                 }
                 let limit = best.0.saturating_sub(header);
-                let cost = costs.choose(&c, &quantizer, (0, scan), levels, exact, limit);
+                let cost = costs.choose(&c, &quantizer, (0, scan, skip), levels, exact, limit);
                 if let Some(cost) = cost {
                     let cost = cost + header;
                     found = true;
@@ -1253,6 +1307,20 @@ fn remaining(value: u32, rice: u32) -> u32 {
 mod tests {
     use super::*;
 
+    /// The mean of a block counts more than its finest details, in every size.
+    #[test]
+    fn errors_count_less_in_finer_details() {
+        for all in [&LUMA_WEIGHTS, &CHROMA_WEIGHTS] {
+            for (size, weights) in all.iter().enumerate() {
+                let n = 4 << size;
+                let last = weights[n * n / 16 - 1];
+                assert_eq!(weights[0][0], 332);
+                assert!((51..=100).contains(&last[15]), "{n}: {}", last[15]);
+                assert!(last[15] <= last[0] && weights[0][15] <= weights[0][1]);
+            }
+        }
+    }
+
     /// A limit only stops blocks that would reach it, whatever their size and levels.
     #[test]
     fn a_limit_keeps_the_costs_below_it() {
@@ -1280,7 +1348,8 @@ mod tests {
                 .collect();
             let (mut all, mut some) = (vec![[0; 16]; blocks], vec![[0; 16]; blocks]);
             let quantize = |levels: &mut Vec<[i16; 16]>, limit| {
-                costs.quantize(&exact, log2_blocks, true, ScanType::Diagonal, levels, limit)
+                let block = (&exact[..], &LUMA_WEIGHTS[usize::from(log2_blocks)]);
+                costs.quantize(block, log2_blocks, true, ScanType::Diagonal, levels, limit)
             };
             let cost = quantize(&mut all, u32::MAX).expect("no limit");
             assert_eq!(quantize(&mut some, cost + 1), Some(cost));
