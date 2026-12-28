@@ -331,6 +331,13 @@ Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR d
 | Réglages du choix des coefficients | aucun gain, 1,7 fois plus lent | | |
 | Blocs de 64×64 dans `Medium` ; poids fixe de la chroma | 0 sur les photos ; pas d'aide | | |
 | Baisser la qualité des couleurs pour les images de synthèse | pas fait | le retard ne vient que du SSIM de la luminance seule ; avec les couleurs, heifer est 14 à 24 % plus petit | |
+| Matrices de quantification par défaut du HEVC, mesurées avec x265 `slow` | SSIM +1,0 %, SSIMULACRA2 -0,3 % | | |
+| Un QP par bloc de 16×16 au lieu de 32×32 (ancien moteur) | SSIM -0,2 %, SSIMULACRA2 +0,8 %, PSNR +2 % | les poids par bloc de 8×8 font déjà ce travail | |
+| Force du QP adaptatif et des poids, λ, coût des bits de chroma, QP de chroma ±1, coût du SAO dans `Medium`, balayés sur 36 images | une mesure gagne ce qu'une autre perd | déjà à l'optimum | une autre mesure de qualité |
+| Probabilités rafraîchies à l'intérieur d'un bloc de 32×32 pendant la recherche | 0, temps +5 % | celles du début du bloc suffisent | |
+| Deuxième mode essayé avec les transformées coupées (`Slow`) | taille -0,1 %, temps +2 % | | |
+| `Slow` avec les 35 modes comparés en entier | taille -0,1 % par rapport à 8 modes, temps environ doublé | | |
+| β du filtre anti-blocs abaissé, ou tC de 3 crans et plus | SSIM +0,1 à +0,6 % | seul tC abaissé de 2 gagne partout : gardé | |
 
 ## PNG, décodeur
 
