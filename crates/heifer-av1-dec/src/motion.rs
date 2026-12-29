@@ -536,8 +536,10 @@ pub(crate) type Bands = [OnceLock<SamplePlanes>];
 
 /// A plane of a reference frame and its last valid coordinates.
 #[derive(Clone, Copy)]
-pub(crate) struct RefPlane<'a> {
+pub(crate) struct RefPlane<'a, S: Sample> {
     pub bands: &'a Bands,
+    /// The whole plane when stored in a single band (`WHOLE`), avoiding `OnceLock` and band checks.
+    pub whole: Option<&'a [S]>,
     /// Every band but the last has 2 to this power rows of the plane. All but the first start with
     /// another row.
     pub band_log2: u32,
@@ -547,10 +549,10 @@ pub(crate) struct RefPlane<'a> {
     pub last_y: i32,
 }
 
-impl<'a> RefPlane<'a> {
+impl<'a, S: Sample> RefPlane<'a, S> {
     /// The rows of a band: none if it is not there, or has samples of another type.
     #[inline(always)]
-    fn band<S: Sample>(&self, band: usize) -> &'a [S] {
+    fn band(&self, band: usize) -> &'a [S] {
         let planes = self.bands.get(band).and_then(OnceLock::get);
         let samples = planes.and_then(S::planes).map(|planes| &planes[self.plane]);
         let start = if band > 0 { self.stride } else { 0 };
@@ -559,23 +561,31 @@ impl<'a> RefPlane<'a> {
 
     /// The rows of a block, `h` from `y`, in runs that each are in one band: `window()` then has
     /// nothing to copy.
-    #[inline]
+    #[inline(always)]
     fn by_band(&self, y: i32, h: usize) -> impl Iterator<Item = Range<usize>> {
+        let whole = self.whole.is_some();
         let rows = 1 << self.band_log2;
         let mut next = 0;
         std::iter::from_fn(move || {
             let start = next;
-            // Those above the plane are a run too.
-            let before = (y + start as i32) as u32 as usize & (rows - 1);
-            next = h.min(start + rows - before);
-            (start < h).then_some(start..next)
+            if start >= h {
+                return None;
+            }
+            if whole {
+                next = h;
+            } else {
+                // Those above the plane are a run too.
+                let before = (y + start as i32) as u32 as usize & (rows - 1);
+                next = h.min(start + rows - before);
+            }
+            Some(start..next)
         })
     }
 
     /// The `w`×`h` samples at `x`, `y` and their stride: in place, or in `buf` when they are in two
     /// bands or when some are outside of the plane, whose edges are repeated.
-    #[inline]
-    pub fn window<'b, S: Sample>(
+    #[inline(always)]
+    pub fn window<'b>(
         &self,
         x: i32,
         y: i32,
@@ -588,12 +598,20 @@ impl<'a> RefPlane<'a> {
     {
         let (right, bottom) = (x + w as i32 - 1, y + h as i32 - 1);
         if x >= 0 && y >= 0 && right <= self.last_x && bottom <= self.last_y {
-            let band = y >> self.band_log2;
-            if bottom >> self.band_log2 == band {
-                let start = (y - (band << self.band_log2)) as usize * self.stride + x as usize;
+            if let Some(whole) = self.whole {
+                let start = y as usize * self.stride + x as usize;
                 let end = start + (h - 1) * self.stride + w;
-                if let Some(samples) = self.band(band as usize).get(start..end) {
+                if let Some(samples) = whole.get(start..end) {
                     return (samples, self.stride);
+                }
+            } else {
+                let band = y >> self.band_log2;
+                if bottom >> self.band_log2 == band {
+                    let start = (y - (band << self.band_log2)) as usize * self.stride + x as usize;
+                    let end = start + (h - 1) * self.stride + w;
+                    if let Some(samples) = self.band(band as usize).get(start..end) {
+                        return (samples, self.stride);
+                    }
                 }
             }
         }
@@ -603,20 +621,24 @@ impl<'a> RefPlane<'a> {
 
     #[cold]
     #[inline(never)]
-    fn pad<S: Sample>(&self, x: i32, y: i32, w: usize, h: usize, buf: &mut Vec<S>) {
+    fn pad(&self, x: i32, y: i32, w: usize, h: usize, buf: &mut Vec<S>) {
         // Written 16 samples at a time, over the start of the next row: calls to `memcpy` cost more.
         const STEP: usize = 16;
         let buf = at_least(buf, w * h + STEP);
         let left = (-x).clamp(0, w as i32) as usize;
         let inside = (self.last_x + 1 - x).clamp(0, w as i32) as usize;
-        let (mut band, mut samples) = (usize::MAX, &[][..]);
+        let (mut band, mut samples) = (usize::MAX, self.whole.unwrap_or_default());
         for r in 0..h {
             let row = (y + r as i32).clamp(0, self.last_y);
-            let of = (row >> self.band_log2) as usize;
-            if of != band {
-                (band, samples) = (of, self.band(of));
-            }
-            let start = (row - ((of as i32) << self.band_log2)) as usize * self.stride;
+            let start = if self.whole.is_some() {
+                row as usize * self.stride
+            } else {
+                let of = (row >> self.band_log2) as usize;
+                if of != band {
+                    (band, samples) = (of, self.band(of));
+                }
+                (row - ((of as i32) << self.band_log2)) as usize * self.stride
+            };
             let row = samples.get(start..).unwrap_or_default();
             // Never 0: what a block needs is there before it is predicted.
             let edge = |x: i32| [row.get(x as usize).copied().unwrap_or(S::ZERO); STEP];
@@ -1622,7 +1644,7 @@ fn middle<V, const T: usize>(taps: &[V; 8]) -> &[V; T] {
 /// `Raw` blocks are packed: their stride is `w`.
 #[allow(clippy::too_many_arguments)] // The block, its source, its destination.
 pub(crate) fn translate<S: Sample, K: Kind<S>>(
-    src: &RefPlane<'_>,
+    src: &RefPlane<'_, S>,
     at: (i32, i32),
     size: (usize, usize),
     filters: [u8; 2],
@@ -1644,7 +1666,7 @@ pub(crate) fn translate<S: Sample, K: Kind<S>>(
 /// [`translate()`] of a block `W` samples wide (2 in 4), whose second filter makes `N` at a time.
 #[allow(clippy::too_many_arguments)] // As `translate()`.
 fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
-    src: &RefPlane<'_>,
+    src: &RefPlane<'_, S>,
     (x, y): (i32, i32),
     (w, h): (usize, usize),
     filters: [u8; 2],
@@ -1681,11 +1703,16 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     let (size, max) = ((w, h), d.max);
     match (fx != 0, fy != 0) {
         (false, false) => {
-            for rows in src.by_band(y, h) {
-                let (y, h) = (y + rows.start as i32, rows.len());
+            if src.whole.is_some() {
                 let (src, stride) = src.window(x, y, W, h, window);
-                let out = &mut out[rows.start * out_stride..];
                 K::copy::<W>(src, stride, (w, h), d, out, out_stride);
+            } else {
+                for rows in src.by_band(y, h) {
+                    let (y, h) = (y + rows.start as i32, rows.len());
+                    let (src, stride) = src.window(x, y, W, h, window);
+                    let out = &mut out[rows.start * out_stride..];
+                    K::copy::<W>(src, stride, (w, h), d, out, out_stride);
+                }
             }
         }
         (true, false) => {
@@ -1704,20 +1731,27 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
                 }
             });
             #[cfg(not(target_arch = "x86_64"))]
-            for rows in src.by_band(y, h) {
-                let y = y + rows.start as i32;
-                let src = src.window(x_left, y, cols, rows.len(), window);
-                let out = &mut out[rows.start * out_stride..];
+            if src.whole.is_some() {
+                let src = src.window(x_left, y, cols, h, window);
                 K::filter_samples::<W, false>(
-                    src,
-                    taps_h,
-                    round,
-                    one_shift,
-                    (w, rows.len()),
-                    max,
-                    out,
-                    out_stride,
+                    src, taps_h, round, one_shift, size, max, out, out_stride,
                 );
+            } else {
+                for rows in src.by_band(y, h) {
+                    let y = y + rows.start as i32;
+                    let src = src.window(x_left, y, cols, rows.len(), window);
+                    let out = &mut out[rows.start * out_stride..];
+                    K::filter_samples::<W, false>(
+                        src,
+                        taps_h,
+                        round,
+                        one_shift,
+                        (w, rows.len()),
+                        max,
+                        out,
+                        out_stride,
+                    );
+                }
             }
         }
         (false, true) => {
@@ -1732,16 +1766,21 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
         }
         (true, true) => {
             let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
-            for rows in src.by_band(y_above, rows) {
-                let y = y_above + rows.start as i32;
-                let src = src.window(x_left, y, cols, rows.len(), window);
-                filter_samples::<S, W, false>(
-                    src,
-                    taps_h,
-                    round0,
-                    d.round0 - 1,
-                    &mut filtered[rows],
-                );
+            if src.whole.is_some() {
+                let src = src.window(x_left, y_above, cols, rows, window);
+                filter_samples::<S, W, false>(src, taps_h, round0, d.round0 - 1, filtered);
+            } else {
+                for rows in src.by_band(y_above, rows) {
+                    let y = y_above + rows.start as i32;
+                    let src = src.window(x_left, y, cols, rows.len(), window);
+                    filter_samples::<S, W, false>(
+                        src,
+                        taps_h,
+                        round0,
+                        d.round0 - 1,
+                        &mut filtered[rows],
+                    );
+                }
             }
             let round = (1 << (shift1 - 1)) - (K::BIAS << shift1);
             #[cfg(target_arch = "x86_64")]
@@ -1791,7 +1830,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
 /// `shear` are the parameters of the setup shear process for the warp `p`.
 #[allow(clippy::too_many_arguments)] // The block, its source, its destination, the warp.
 pub(crate) fn warp<S: Sample, K: Kind<S>>(
-    src: &RefPlane<'_>,
+    src: &RefPlane<'_, S>,
     (sx, sy): (usize, usize),
     (x, y): (usize, usize),
     (w, h): (usize, usize),
@@ -1812,23 +1851,50 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
     } = warp;
     let shift = K::round1(d);
     let round = (1 << (shift - 1)) - (K::BIAS << shift);
+    let step_x = (8 << sx) as i64;
+    let dx_x = i64::from(p[2]) * step_x;
+    let dy_x = i64::from(p[4]) * step_x;
+    let x0 = ((x + 4) << sx) as i64;
+    let x0_p2 = i64::from(p[2]) * x0 + i64::from(p[0]);
+    let x0_p4 = i64::from(p[4]) * x0 + i64::from(p[1]);
+    let near = |v: i64, last: i32| (v >> 16).clamp(-16, i64::from(last) + 16) as i32;
     for y8 in (0..h).step_by(8) {
+        let src_y = ((y + y8 + 4) << sy) as i64;
+        let mut wx = x0_p2 + i64::from(p[3]) * src_y;
+        let mut wy = x0_p4 + i64::from(p[5]) * src_y;
         for x8 in (0..w).step_by(8) {
-            let src_x = ((x + x8 + 4) << sx) as i64;
-            let src_y = ((y + y8 + 4) << sy) as i64;
-            let at =
-                |a: i32, b: i32, c: i32| i64::from(a) * src_x + i64::from(b) * src_y + i64::from(c);
-            let (x4, y4) = (at(p[2], p[3], p[0]) >> sx, at(p[4], p[5], p[1]) >> sy);
+            let (x4, y4) = (wx >> sx, wy >> sy);
+            wx += dx_x;
+            wy += dy_x;
             // Further out, all samples are those of the edge.
-            let near = |v: i64, last: i32| (v >> 16).clamp(-16, i64::from(last) + 16) as i32;
             let (ix4, sx4) = (near(x4, src.last_x), (x4 & 0xffff) as i32);
             let (iy4, sy4) = (near(y4, src.last_y), (y4 & 0xffff) as i32);
-            for run in src.by_band(iy4 - 7, 15) {
-                let (y, h) = (iy4 - 7 + run.start as i32, run.len());
-                let (samples, stride) = src.window(ix4 - 7, y, 16, h, window);
-                for r in 0..h {
+            let fast = if let Some(whole) = src.whole
+                && ix4 >= 7
+                && iy4 >= 7
+                && ix4 + 8 <= src.last_x
+                && iy4 + 7 <= src.last_y
+            {
+                let start = (iy4 - 7) as usize * src.stride + (ix4 - 7) as usize;
+                whole.get(start..start + 14 * src.stride + 16)
+            } else {
+                None
+            };
+            if let Some(samples) = fast {
+                let stride = src.stride;
+                for r in 0..15 {
                     let row: &[S; 16] = samples[r * stride..].first_chunk().expect("16 samples");
-                    centered[run.start + r] = row.map(Lanes::centered);
+                    centered[r] = row.map(Lanes::centered);
+                }
+            } else {
+                for run in src.by_band(iy4 - 7, 15) {
+                    let (y, h) = (iy4 - 7 + run.start as i32, run.len());
+                    let (samples, stride) = src.window(ix4 - 7, y, 16, h, window);
+                    for r in 0..h {
+                        let row: &[S; 16] =
+                            samples[r * stride..].first_chunk().expect("16 samples");
+                        centered[run.start + r] = row.map(Lanes::centered);
+                    }
                 }
             }
             let sh = sx4 - 7 * beta - 4 * alpha;
@@ -1924,6 +1990,132 @@ fn average_whole_w<S: Sample, const W: usize>(
         let out: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("a row");
         for i in 0..W {
             out[i] = S::from_i32((a[i].to_i32() + b[i].to_i32() + 1) >> 1);
+        }
+    }
+}
+
+/// [`weighted()`] of two whole-pel sample blocks without widening to 16-bit `Raw`.
+pub(crate) fn weighted_whole<S: Sample>(
+    a: (&[S], usize),
+    b: (&[S], usize),
+    weights: (i32, i32),
+    (w, h): (usize, usize),
+    out: &mut [S],
+    out_stride: usize,
+) {
+    match w {
+        4 => weighted_whole_w::<S, 4>(a, b, weights, h, out, out_stride),
+        8 => weighted_whole_w::<S, 8>(a, b, weights, h, out, out_stride),
+        16 => weighted_whole_w::<S, 16>(a, b, weights, h, out, out_stride),
+        32 => weighted_whole_w::<S, 32>(a, b, weights, h, out, out_stride),
+        64 => weighted_whole_w::<S, 64>(a, b, weights, h, out, out_stride),
+        _ => weighted_whole_w::<S, 128>(a, b, weights, h, out, out_stride),
+    }
+}
+
+#[inline(never)]
+fn weighted_whole_w<S: Sample, const W: usize>(
+    (a, a_stride): (&[S], usize),
+    (b, b_stride): (&[S], usize),
+    (fwd, bck): (i32, i32),
+    h: usize,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let (fwd, bck) = (fwd as u16, bck as u16);
+    for r in 0..h {
+        let a: &[S; W] = a[r * a_stride..].first_chunk().expect("a row");
+        let b: &[S; W] = b[r * b_stride..].first_chunk().expect("a row");
+        let out: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("a row");
+        for i in 0..W {
+            // `fwd + bck == 16`, max sample is 4095: `16 * 4095 + 8 = 65528 <= u16::MAX`.
+            let v = a[i]
+                .to_u16()
+                .wrapping_mul(fwd)
+                .wrapping_add(b[i].to_u16().wrapping_mul(bck))
+                .wrapping_add(8);
+            out[i] = S::from_u16(v >> 4);
+        }
+    }
+}
+
+/// [`masked()`] of two whole-pel sample blocks without widening to 16-bit `Raw`.
+pub(crate) fn masked_whole<S: Sample>(
+    a: (&[S], usize),
+    b: (&[S], usize),
+    mask: &[u8],
+    (w, h): (usize, usize),
+    out: &mut [S],
+    out_stride: usize,
+) {
+    match w {
+        4 => masked_whole_w::<S, 4>(a, b, mask, h, out, out_stride),
+        8 => masked_whole_w::<S, 8>(a, b, mask, h, out, out_stride),
+        16 => masked_whole_w::<S, 16>(a, b, mask, h, out, out_stride),
+        32 => masked_whole_w::<S, 32>(a, b, mask, h, out, out_stride),
+        64 => masked_whole_w::<S, 64>(a, b, mask, h, out, out_stride),
+        _ => masked_whole_w::<S, 128>(a, b, mask, h, out, out_stride),
+    }
+}
+
+#[inline(never)]
+fn masked_whole_w<S: Sample, const W: usize>(
+    (a, a_stride): (&[S], usize),
+    (b, b_stride): (&[S], usize),
+    mask: &[u8],
+    h: usize,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    for r in 0..h {
+        let a: &[S; W] = a[r * a_stride..].first_chunk().expect("a row");
+        let b: &[S; W] = b[r * b_stride..].first_chunk().expect("a row");
+        let m: &[u8; W] = mask[r * W..].first_chunk().expect("a mask row");
+        let out: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("a row");
+        if size_of::<S>() == 1 {
+            for i in 0..W {
+                let mi = u16::from(m[i]);
+                let v = a[i]
+                    .to_u16()
+                    .wrapping_mul(mi)
+                    .wrapping_add(b[i].to_u16().wrapping_mul(64 - mi))
+                    .wrapping_add(32);
+                out[i] = S::from_u16(v >> 6);
+            }
+        } else {
+            for i in 0..W {
+                let mi = u32::from(m[i]);
+                let v = u32::from(a[i].to_u16()) * mi + u32::from(b[i].to_u16()) * (64 - mi) + 32;
+                out[i] = S::from_u16((v >> 6) as u16);
+            }
+        }
+    }
+}
+
+/// [`difference_mask()`] of two whole-pel sample blocks without widening to 16-bit `Raw`.
+pub(crate) fn difference_mask_whole<S: Sample>(
+    (a, a_stride): (&[S], usize),
+    (b, b_stride): (&[S], usize),
+    (w, h): (usize, usize),
+    bit_depth: u32,
+    inverse: bool,
+    mask: &mut Vec<u8>,
+) {
+    if mask.len() < w * h {
+        mask.resize(w * h, 0);
+    }
+    mask.truncate(w * h);
+    let bd = bit_depth - 8;
+    let round = if bd == 0 { 0u16 } else { 1u16 << (bd - 1) };
+    let shift = bd + 4;
+    for r in 0..h {
+        let a = &a[r * a_stride..][..w];
+        let b = &b[r * b_stride..][..w];
+        let dst = &mut mask[r * w..][..w];
+        for i in 0..w {
+            let diff = a[i].to_u16().abs_diff(b[i].to_u16()).saturating_add(round) >> shift;
+            let m = (38 + diff).min(64) as u8;
+            dst[i] = if inverse { 64 - m } else { m };
         }
     }
 }
@@ -2123,6 +2315,7 @@ mod tests {
             let (bands, band_log2) = bands(&data, round / 6);
             let src = RefPlane {
                 bands: &bands,
+                whole: (band_log2 == 31).then_some(data.as_slice()),
                 band_log2,
                 plane: 0,
                 stride: 71,
@@ -2185,7 +2378,7 @@ mod tests {
         }
     }
 
-    /// Averages of samples are those of the 16-bit predictions that copy them.
+    /// Averages, weighted blends, masks and difference masks of whole-pel samples match 16-bit `Raw`.
     #[test]
     fn whole_averages_match_the_others() {
         fn check<S: Sample>(bit_depth: u32) {
@@ -2196,10 +2389,25 @@ mod tests {
                     let one = |v: &S| ((v.to_i32() << d.post) - S::BIAS) as i16;
                     v.iter().map(one).collect()
                 };
+                let (ra, rb) = (raw(&a), raw(&b));
                 let (mut got, mut want) = (vec![S::ZERO; w * 8], vec![S::ZERO; w * 8]);
                 average_whole((&a, w), (&b, w), (w, 8), &mut got, w);
-                average(&raw(&a), &raw(&b), w, d, &mut want, w);
-                assert!(got == want, "{bit_depth} bits, {w} wide");
+                average(&ra, &rb, w, d, &mut want, w);
+                assert!(got == want, "average {bit_depth} bits, {w} wide");
+                for weights in [(9, 7), (13, 3), (4, 12)] {
+                    weighted_whole((&a, w), (&b, w), weights, (w, 8), &mut got, w);
+                    weighted((&ra, &rb), weights, w, d, &mut want, w);
+                    assert!(got == want, "weighted {bit_depth} bits, {w} wide");
+                }
+                let (mut got_m, mut want_m) = (Vec::new(), Vec::new());
+                for inverse in [false, true] {
+                    difference_mask_whole((&a, w), (&b, w), (w, 8), bit_depth, inverse, &mut got_m);
+                    difference_mask(&ra, &rb, bit_depth, d.post, inverse, &mut want_m);
+                    assert_eq!(got_m, want_m, "diff_mask {bit_depth} bits, {w} wide");
+                    masked_whole((&a, w), (&b, w), &got_m, (w, 8), &mut got, w);
+                    masked((&ra, &rb), &want_m, w, d, &mut want, w);
+                    assert!(got == want, "masked {bit_depth} bits, {w} wide");
+                }
             }
         }
         check::<u8>(8);
@@ -2219,7 +2427,7 @@ mod tests {
     /// The block warp process as §7.11.3.5 writes it, for one 8×8 block.
     fn spec_warp<S: Sample>(
         data: &[S],
-        src: &RefPlane<'_>,
+        src: &RefPlane<'_, S>,
         (x, y): (usize, usize),
         p: &[i32; 6],
         [alpha, beta, gamma, delta]: [i32; 4],
@@ -2269,6 +2477,7 @@ mod tests {
             let (bands, band_log2) = bands(&data, round / 6);
             let src = RefPlane {
                 bands: &bands,
+                whole: (band_log2 == 31).then_some(data.as_slice()),
                 band_log2,
                 plane: 0,
                 stride: 71,
