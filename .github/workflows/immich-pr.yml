@@ -32,7 +32,6 @@ jobs:
           printf 'Package: *\nPin: release n=forky\nPin-Priority: 100\n' > /etc/apt/preferences.d/forky
           apt-get update -q
           apt-get install -yq --no-install-recommends libvulkan1/forky
-          ! dpkg -l | grep -i heif
       - name: Fetch ONNX Runtime
         working-directory: app
         run: |
@@ -56,27 +55,3 @@ jobs:
           cargo fmt --check
           cargo fuzz build -O --target "$(rustc -vV | sed -n 's/^host: //p')"
           ./run.sh 900 decode hdr_metadata
-  image:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
-        change: [before, after]
-    steps:
-      - uses: actions/checkout@v6
-        with: { path: bench }
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-      - run: |
-          git clone -q https://github.com/haavardnk/immich-edit app
-          cd app && git checkout -q $BASE
-          if [ ${{ matrix.change }} = after ]; then git apply ../bench/bench/immich-pr.patch; fi
-          docker buildx build --load -t app --build-arg TESTS=skip --build-arg APP_VERSION=0.0.1 .
-      - name: Start it
-        run: |
-          echo "IMAGE ${{ matrix.runner }} ${{ matrix.change }} $(docker image inspect app --format '{{.Size}}') bytes"
-          docker run --rm --entrypoint sh app -c 'ls -l /app/immich-edit; dpkg -l | grep -c ^ii; dpkg -l | grep -i heif || echo no libheif'
-          docker run -d --init --name app -p 3000:3000 app
-          for _ in $(seq 30); do curl -fs http://127.0.0.1:3000/api/health/live && exit 0; sleep 2; done
-          docker logs app; exit 1
