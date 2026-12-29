@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use crate::hevc::DecodeOptions;
+use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
@@ -20,9 +21,9 @@ use crate::{
     Damage, DecodeControl, Error, GridTransform, GridWorkspace, HevcConfigCache, Image, InGrid,
     MAX_DEPTH, MAX_PIXELS, Options, Sample, alpha_is_aligned_cached, alpha_item_cached,
     attach_alpha_image, check_size, check_tiles, colour_for_inputs, damaged_pixel,
-    decode_item_controlled, decode_item_in, decode_plain_tile, format, fusable_grid_transforms,
-    grid_tiles_cached, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
-    unpremultiply,
+    decode_item_controlled, decode_item_in, decode_plain_tile, format, grid_tiles_cached,
+    grid_transforms, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
+    transforms, unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -344,9 +345,15 @@ fn decode_grid_preview(
     {
         return Ok(None);
     }
-    let Some((crop, xform)) = fusable_grid_transforms(file, id)? else {
+    // An aperture after a turn: averaging the whole image gives slightly other pixels, kept as is.
+    let aperture = |p: &&Property| matches!(p, Property::CleanAperture { .. });
+    if transforms(file, id)?
+        .skip_while(aperture)
+        .any(|p| aperture(&p))
+    {
         return Ok(None);
-    };
+    }
+    let (crop, xform) = grid_transforms(file, id)?;
     let grid = grid_tiles_cached(file, id, depth, control, Some(&cache))?;
     let (tw, th) = grid.tile;
     let (grid_w, grid_h) = grid.output;

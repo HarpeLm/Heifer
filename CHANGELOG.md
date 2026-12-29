@@ -6,6 +6,29 @@
 
 - **Faster AVIF encoding (`heifer-av1-enc`)**: `Medium`, the default, takes less time for lossy still pictures, on 13 photos of 3 to 39 megapixels 37% less on one thread and 32% on ten, and 22 to 34% fewer instructions on textures, drawings, icons and screenshots: no block is cut in two halves any more, and it tries fewer chroma modes and transform sizes. At equal quality, files are on average 1.5% larger in 4:2:0 and 1.9% in 4:4:4: they are now 7.4% smaller than those of `avifenc -s 6` at equal SSIM, 3.8% on photos. On these photos and an Apple M5, it takes 0.84 times as long as libheif with its default settings (libaom, speed 6) on one thread and as long on ten, where it took 1.3 and 1.4 times as long. Everything else gives the same files as before, in less time: about 9% less for `Fast` on one thread.
 
+## 1.12.1 - 2026-12-29
+
+**Security**
+
+Four ways for a small HEIC or AVIF file to crash a decode or make it very expensive, reported by Lockbook. Times are those of a picture of 16384x16384 from a file of 60 KB, on ten threads of an Apple M5.
+
+- A grid with a tile outside the image, whose tiles have an alpha plane, panicked. New in 1.11.0. Such tiles are now skipped.
+- Each rotation or mirror of an image copied it, and a file can ask for 255 of them: 250 took 62 s. They are now added up and done in one or two copies: 0.4 s.
+- Overlays held all their layers in memory: they now hold one at a time. An overlay of eight 67-megapixel layers takes 0.4 GB instead of 2.3 GB.
+- ICtCp pictures computed the curves of PQ and HLG for each pixel: they now read them from tables. A PQ picture takes 0.7 s instead of 5.7 s. Colours differ by at most 0.2 of a 16-bit step, 1.1 in the eight darkest.
+
+## 1.11.1 - 2026-12-29
+
+**Security**
+
+Five ways for a small HEIC or AVIF file to crash a decode or make it very expensive, reported by Lockbook. Times are those of a picture of 16384x16384 from a file of 60 KB, on ten threads of an Apple M5.
+
+- A grid with a tile outside the image, whose tiles have an alpha plane, panicked. New in 1.11.0. Such tiles are now skipped.
+- Each rotation or mirror of an image copied it, and a file can ask for 255 of them: 250 took 62 s. They are now added up and done in one or two copies: 0.4 s.
+- Overlays held all their layers in memory: they now hold one at a time. An overlay of eight 67-megapixel layers takes 0.4 GB instead of 2.3 GB.
+- ICtCp pictures computed the curves of PQ and HLG for each pixel: they now read them from tables. A PQ picture takes 0.7 s instead of 5.7 s. Colours differ by at most 0.2 of a 16-bit step, 1.1 in the eight darkest.
+- A forged `cu_qp_delta_abs` of 2^31 in HEVC panicked in builds with overflow checks, and one close to 2^32 was taken for a small negative value: both are now refused, as in 1.12.0.
+
 ## 1.12.0 - 2026-12-28
 
 **Changed**

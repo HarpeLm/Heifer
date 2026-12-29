@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 # The version of the release: heifer, heifer-cli and heifer-js. The other crates have their own.
-version = "1.12.0"
+version = "1.12.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
