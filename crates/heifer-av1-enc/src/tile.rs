@@ -5141,6 +5141,9 @@ pub(crate) struct TileEmitter<'a> {
     lr_units: &'a [Vec<LrUnit>; 3],
     ref_lr_wiener: [[[i32; 3]; 2]; 3],
     ref_sgr_xqd: [[i32; 2]; 3],
+    /// For [`write_coeffs`](Self::write_coeffs): the levels already coded.
+    coded: Box<[u8; 1296]>,
+    nonzero: Box<[u16; 1024]>,
     lr_emitted: [Vec<bool>; 3],
 }
 
@@ -5227,6 +5230,8 @@ impl<'a> TileEmitter<'a> {
             ref_lr_wiener: [[[3, -7, 15]; 2]; 3],
             ref_sgr_xqd: [[-32, 31]; 3],
             lr_emitted,
+            coded: Box::new([0; 1296]),
+            nonzero: Box::new([0; 1024]),
             f,
         }
     }
@@ -6130,24 +6135,19 @@ impl<'a> TileEmitter<'a> {
                 self.write_tx_type(tx, t.tx_type);
             }
             let class = tx_class(t.tx_type);
-            let scan = &scan(tx, t.tx_type)[..t.eob];
-            let multisize = u32::from(TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5)) - 4;
-            let ctx = usize::from(class != TX_CLASS_2D);
+            let order = Order::of(tx, t.tx_type);
             let eob = t.eob;
-            let eob_pt = if eob <= 2 {
-                eob
-            } else {
-                (eob - 1).ilog2() as usize + 2
-            };
+            let c = &mut *self.cdf;
+            let eob_pt = eob_pt(eob);
             let s = eob_pt - 1;
-            let c = &mut self.cdf;
-            match multisize {
-                0 => self.enc.symbol(&mut c.eob_pt_16[ptype][ctx], s),
-                1 => self.enc.symbol(&mut c.eob_pt_32[ptype][ctx], s),
-                2 => self.enc.symbol(&mut c.eob_pt_64[ptype][ctx], s),
-                3 => self.enc.symbol(&mut c.eob_pt_128[ptype][ctx], s),
-                4 => self.enc.symbol(&mut c.eob_pt_256[ptype][ctx], s),
-                5 => self.enc.symbol(&mut c.eob_pt_512[ptype], s),
+            let ctx = usize::from(class != TX_CLASS_2D);
+            match TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5) {
+                4 => self.enc.symbol(&mut c.eob_pt_16[ptype][ctx], s),
+                5 => self.enc.symbol(&mut c.eob_pt_32[ptype][ctx], s),
+                6 => self.enc.symbol(&mut c.eob_pt_64[ptype][ctx], s),
+                7 => self.enc.symbol(&mut c.eob_pt_128[ptype][ctx], s),
+                8 => self.enc.symbol(&mut c.eob_pt_256[ptype][ctx], s),
+                9 => self.enc.symbol(&mut c.eob_pt_512[ptype], s),
                 _ => self.enc.symbol(&mut c.eob_pt_1024[ptype], s),
             }
             if eob_pt >= 3 {
@@ -6160,72 +6160,26 @@ impl<'a> TileEmitter<'a> {
                     self.enc.bool(extra >> (eob_pt - 3 - i) & 1 == 1);
                 }
             }
-            let bwl = u32::from(TX_WIDTH_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])]);
-            let txh = 1usize << TX_HEIGHT_LOG2[usize::from(ADJUSTED_TX_SIZE[tx])];
-            let txw = 1usize << bwl;
-            let stride = txw + 4;
-            let mut coded = vec![0u8; stride * (txh + 4)];
-            let abs = |pos: usize| t.levels[pos].unsigned_abs();
-            let eob_ctx = {
-                let area = txh * txw;
-                let c = eob - 1;
-                if c == 0 {
-                    0
-                } else if c <= area / 8 {
-                    1
-                } else if c <= area / 4 {
-                    2
-                } else {
-                    3
-                }
-            };
-            for (i, &pos) in scan.iter().enumerate().rev() {
-                let p = usize::from(pos);
-                let (row, col) = (p >> bwl, p & (txw - 1));
-                let level = abs(p).min(15);
-                let at = |r: usize, c: usize| u32::from(coded[(row + r) * stride + col + c]);
-                let (close, far, first) = match class {
-                    TX_CLASS_2D => (
-                        [(0, 1), (1, 0), (1, 1)],
-                        [(0, 2), (2, 0)],
-                        row < 2 && col < 2,
-                    ),
-                    TX_CLASS_HORIZ => ([(0, 1), (1, 0), (0, 2)], [(0, 3), (0, 4)], col == 0),
-                    _ => ([(0, 1), (1, 0), (2, 0)], [(3, 0), (4, 0)], row == 0),
-                };
+            let coded = &mut self.coded[..order.coded];
+            coded.fill(0);
+            // The places of the levels other than 0, last first. Which ones are is hard to predict:
+            // no branch depends on it.
+            let mut nonzero = 0;
+            for (i, place) in order.places[..eob].iter().enumerate().rev() {
+                let level = t.levels[usize::from(place.pos)].unsigned_abs();
+                let (base_ctx, br_ctx) = order.contexts(place, coded);
+                let base = level.min(3) as usize;
                 if i == eob - 1 {
-                    self.enc.symbol(
-                        &mut c.coeff_base_eob[tx_ctx][ptype][eob_ctx],
-                        level.min(3) as usize - 1,
-                    );
-                } else {
-                    let mag: u32 = close
-                        .iter()
-                        .chain(&far)
-                        .map(|&(r, c)| at(r, c).min(3))
-                        .sum();
-                    let ctx = ((mag + 1) >> 1).min(4) as usize;
-                    let ctx = match class {
-                        TX_CLASS_2D if p == 0 => 0,
-                        TX_CLASS_2D => {
-                            ctx + usize::from(COEFF_BASE_CTX_OFFSET[tx][row.min(4)][col.min(4)])
-                        }
-                        TX_CLASS_HORIZ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[col.min(2)]),
-                        _ => ctx + usize::from(COEFF_BASE_POS_CTX_OFFSET[row.min(2)]),
-                    };
+                    let ctx = usize::from(place.last);
                     self.enc
-                        .symbol4(&mut c.coeff_base[tx_ctx][ptype][ctx], level.min(3) as usize);
+                        .symbol(&mut c.coeff_base_eob[tx_ctx][ptype][ctx], base - 1);
+                } else {
+                    self.enc
+                        .symbol4(&mut c.coeff_base[tx_ctx][ptype][base_ctx], base);
                 }
                 if level > 2 {
-                    let mag: u32 = close.iter().map(|&(r, c)| at(r, c)).sum();
-                    let mag = ((mag + 1) >> 1).min(6) as usize;
-                    let ctx = match (p, first) {
-                        (0, _) => mag,
-                        (_, true) => mag + 7,
-                        _ => mag + 14,
-                    };
-                    let cdf = &mut c.coeff_br[tx_ctx.min(3)][ptype][ctx];
-                    let mut rest = level - 3;
+                    let cdf = &mut c.coeff_br[tx_ctx.min(3)][ptype][br_ctx];
+                    let mut rest = level.min(15) - 3;
                     for _ in 0..4 {
                         let br = rest.min(3);
                         self.enc.symbol4(cdf, br as usize);
@@ -6235,33 +6189,28 @@ impl<'a> TileEmitter<'a> {
                         }
                     }
                 }
-                coded[row * stride + col] = level as u8;
+                coded[usize::from(place.at)] = Order::packed(level);
+                cul_level += level;
+                self.nonzero[nonzero] = place.pos;
+                nonzero += usize::from(level > 0);
             }
-            let dc_ctx = self.dc_sign_ctx(plane, tx, x4, y4);
-            for &pos in scan {
-                let p = usize::from(pos);
-                let v = t.levels[p];
-                if v == 0 {
-                    continue;
-                }
-                let q = v.unsigned_abs();
-                if p == 0 {
-                    self.enc
-                        .symbol(&mut self.cdf.dc_sign[ptype][dc_ctx], usize::from(v < 0));
-                    dc_category = if v < 0 { 1 } else { 2 };
-                } else {
-                    self.enc.bool(v < 0);
-                }
-                if q > 14 {
-                    let x = q - 14;
-                    let length = 32 - x.leading_zeros();
-                    for _ in 1..length {
-                        self.enc.bool(false);
+            let dc = t.levels[0];
+            if dc != 0 {
+                let ctx = self.dc_sign_ctx(plane, tx, x4, y4);
+                self.enc
+                    .symbol(&mut self.cdf.dc_sign[ptype][ctx], usize::from(dc < 0));
+                self.enc.escape(dc.unsigned_abs());
+                dc_category = if dc < 0 { 1 } else { 2 };
+            }
+            // The other signs have no CDF.
+            if !self.enc.dry {
+                for &p in self.nonzero[..nonzero].iter().rev() {
+                    if p > 0 {
+                        let level = t.levels[usize::from(p)];
+                        self.enc.bool(level < 0);
+                        self.enc.escape(level.unsigned_abs());
                     }
-                    self.enc.bool(true);
-                    self.enc.literal(length - 1, x);
                 }
-                cul_level += q;
             }
             cul_level = cul_level.min(63);
         }
