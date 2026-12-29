@@ -1,6 +1,7 @@
 //! AV1 image items (`av01`, the AVIF format), decoded by `heifer-av1-dec`.
 
-use crate::hevc::{DecodedFrameView, Frame, Frame8};
+use crate::color::NativeFrame;
+use crate::hevc::{Frame, Frame8};
 use crate::{Error, Options, check_size};
 use heifer_av1_dec::{CodedFrame, ObuType, SamplePlanes, SequenceHeader};
 use heifer_isobmff::boxes::Property;
@@ -16,21 +17,6 @@ impl From<heifer_av1_dec::Error> for Error {
     }
 }
 
-/// Decoded AV1 planes in their native sample width (`u8` for 8-bit, `u16` for 10/12-bit).
-pub(crate) enum Av1Frame {
-    U8(Frame8),
-    U16(Frame),
-}
-
-impl Av1Frame {
-    pub(crate) fn as_view(&self) -> DecodedFrameView<'_> {
-        match self {
-            Self::U8(f) => DecodedFrameView::U8(f, f.full_window()),
-            Self::U16(f) => DecodedFrameView::U16(f, f.full_window()),
-        }
-    }
-}
-
 /// Decodes an `av01` item into a frame like the HEVC decoder's, with the colour description of
 /// its sequence header.
 pub(crate) fn decode_frame(
@@ -38,7 +24,7 @@ pub(crate) fn decode_frame(
     id: ItemId,
     options: &Options,
     max_pixels: u64,
-) -> Result<Av1Frame, Error> {
+) -> Result<NativeFrame, Error> {
     if max_pixels == 0 {
         return Err(Error::LimitExceeded("image exceeds size limit"));
     }
@@ -99,7 +85,7 @@ pub(crate) struct SampleDecoder {
     max_pixels: u64,
     threads: usize,
     /// What `decode_ahead()` decoded: the last shown picture of each sample, up to an error.
-    ready: VecDeque<Result<Option<Frame>, Error>>,
+    ready: VecDeque<Result<Option<NativeFrame>, Error>>,
     /// Samples to decode at once next time: few at first, not to delay the first picture.
     batch: usize,
 }
@@ -124,7 +110,7 @@ impl SampleDecoder {
     }
 
     /// The last picture that the next sample, `data`, shows.
-    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Option<Frame>, Error> {
+    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Option<NativeFrame>, Error> {
         if self.ready.is_empty() {
             self.decode_batch(&[data]);
         }
@@ -162,7 +148,7 @@ impl SampleDecoder {
         self.batch = (2 * samples.len()).min(BATCH).min(room as usize).max(1);
         let ready = &mut self.ready;
         let (mut ends, mut shown) = (ends.into_iter().peekable(), None);
-        let mut end = |at: usize, shown: &mut Option<Frame>| {
+        let mut end = |at: usize, shown: &mut Option<NativeFrame>| {
             while ends.next_if_eq(&at).is_some() {
                 ready.push_back(Ok(shown.take()));
             }
@@ -174,7 +160,7 @@ impl SampleDecoder {
                 return;
             };
             if let Some(picture) = picture {
-                shown = Some(picture_to_frame(picture.into(), &frame.sequence));
+                shown = Some(native_picture_to_frame(picture, &frame.sequence));
             }
             end(at + 1, &mut shown);
         });
@@ -205,11 +191,11 @@ fn pixels(header: &heifer_av1_dec::FrameHeader) -> u64 {
     u64::from(header.upscaled_width) * u64::from(header.frame_height)
 }
 
-/// Converts a decoded AV1 `NativePicture` and its sequence header into `Av1Frame`.
+/// Converts a decoded AV1 `NativePicture` and its sequence header into `NativeFrame`.
 pub(crate) fn native_picture_to_frame(
     picture: heifer_av1_dec::NativePicture,
     seq: &SequenceHeader,
-) -> Av1Frame {
+) -> NativeFrame {
     let color = &seq.color;
     let plane_count = match &picture.planes {
         SamplePlanes::U8(p) => p.len(),
@@ -234,7 +220,7 @@ pub(crate) fn native_picture_to_frame(
         SamplePlanes::U8(planes) => {
             let mut planes = planes.into_iter();
             let mut next = || planes.next().unwrap_or_default();
-            Av1Frame::U8(Frame8 {
+            NativeFrame::U8(Frame8 {
                 widths: [w, cw, cw],
                 heights: [h, ch, ch],
                 planes: [next(), next(), next()],
@@ -247,7 +233,7 @@ pub(crate) fn native_picture_to_frame(
         SamplePlanes::U16(planes) => {
             let mut planes = planes.into_iter();
             let mut next = || planes.next().unwrap_or_default();
-            Av1Frame::U16(Frame {
+            NativeFrame::U16(Frame {
                 widths: [w, cw, cw],
                 heights: [h, ch, ch],
                 planes: [next(), next(), next()],
@@ -257,41 +243,6 @@ pub(crate) fn native_picture_to_frame(
                 matrix_coeffs: color.matrix_coefficients,
             })
         }
-    }
-}
-
-/// Converts a decoded AV1 `Picture` and its sequence header into the crate's YUV `Frame`.
-pub(crate) fn picture_to_frame(picture: heifer_av1_dec::Picture, seq: &SequenceHeader) -> Frame {
-    let color = &seq.color;
-    let chroma_format = match (
-        picture.planes.len(),
-        color.subsampling_x,
-        color.subsampling_y,
-    ) {
-        (1, ..) => 0,
-        (_, true, true) => 1,
-        (_, true, false) => 2,
-        _ => 3,
-    };
-    let (w, h) = (picture.width, picture.height);
-    let (cw, ch) = if chroma_format == 0 {
-        (0, 0)
-    } else {
-        (
-            (w + u32::from(color.subsampling_x)) >> u32::from(color.subsampling_x),
-            (h + u32::from(color.subsampling_y)) >> u32::from(color.subsampling_y),
-        )
-    };
-    let mut planes = picture.planes.into_iter();
-    let mut next = || planes.next().unwrap_or_default();
-    Frame {
-        widths: [w, cw, cw],
-        heights: [h, ch, ch],
-        planes: [next(), next(), next()],
-        bit_depth: [picture.bit_depth; 2],
-        chroma_format,
-        full_range: color.full_range,
-        matrix_coeffs: color.matrix_coefficients,
     }
 }
 
@@ -353,7 +304,8 @@ mod tests {
             decoder.decode_ahead(samples[i..].iter().copied());
             assert!(decoder.ready.len() as u64 <= BATCH_PIXELS >> 24);
             let frame = decoder.decode(samples[i]).unwrap().unwrap();
-            assert_eq!((frame.widths[0], frame.heights[0]), (4096, 4096));
+            let view = frame.as_view();
+            assert_eq!((view.width(), view.height()), (4096, 4096));
         }
     }
 }
