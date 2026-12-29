@@ -331,9 +331,9 @@ fn parse_track(
     r.bytes(skip_times)?;
     let id = r.u32()?;
     r.bytes(4)?; // reserved
-    // All ones: indefinite.
+    // All ones: indefinite. FFmpeg writes `i64::MAX` for an animation that loops forever.
     let duration = match version {
-        1 => Some(r.u64()?).filter(|&d| d != u64::MAX),
+        1 => Some(r.u64()?).filter(|&d| d < i64::MAX as u64),
         _ => Some(r.u32()?).filter(|&d| d != u32::MAX).map(u64::from),
     };
     r.bytes(8 + 2 + 2 + 2 + 2 + 36)?; // reserved, layer, group, volume, reserved, matrix
@@ -793,19 +793,57 @@ mod tests {
         assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
+    fn bx(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
+        let mut b = (content.len() as u32 + 8).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(content);
+        b
+    }
+
+    /// A box with a version, no flags, and `entries`.
+    fn table(entries: &[u32]) -> Vec<u8> {
+        let all = [0].iter().chain(entries);
+        all.flat_map(|v: &u32| v.to_be_bytes()).collect()
+    }
+
+    /// The loop used to be unrolled, up to 262144 frames.
+    #[test]
+    fn loops_of_ffmpeg_are_endless() {
+        let trak = |duration: u64| {
+            let (high, low) = ((duration >> 32) as u32, duration as u32);
+            let stbl = [
+                bx(b"stsd", &table(&[0])),
+                bx(b"stsz", &table(&[1, 1])),
+                bx(b"stco", &table(&[1, 0])),
+                bx(b"stsc", &table(&[1, 1, 1, 1])),
+                bx(b"stts", &table(&[1, 1, 10])),
+            ];
+            let mdia = [
+                bx(b"mdhd", &table(&[0, 0, 10, 10, 0])),
+                bx(b"hdlr", &table(&[0; 6])),
+                bx(b"minf", &bx(b"stbl", &stbl.concat())),
+            ];
+            // Version 1, then flag 1: the edit list repeats.
+            let mut tkhd = table(&[&[0, 0, 0, 0, 1, 0, high, low][..], &[0; 15]].concat());
+            tkhd[0] = 1;
+            let mut elst = table(&[1, 1, 0, 1 << 16]);
+            elst[3] = 1;
+            let edts = bx(b"edts", &bx(b"elst", &elst));
+            [bx(b"tkhd", &tkhd), edts, bx(b"mdia", &mdia.concat())].concat()
+        };
+        for duration in [i64::MAX as u64, u64::MAX] {
+            let t = parse_track(&trak(duration), 1, 10).unwrap();
+            assert!(t.repeats_forever());
+            assert_eq!(t.presentation(), [(0, 10)]);
+        }
+        let t = parse_track(&trak(3), 1, 10).unwrap();
+        assert!(!t.repeats_forever());
+        assert_eq!(t.presentation(), [(0, 10); 3]);
+    }
+
     /// Found by review: each chunk used to search every `stsc` run.
     #[test]
     fn many_chunks_and_runs_are_fast() {
-        let bx = |kind: &[u8; 4], content: &[u8]| {
-            let mut b = (content.len() as u32 + 8).to_be_bytes().to_vec();
-            b.extend_from_slice(kind);
-            b.extend_from_slice(content);
-            b
-        };
-        let table = |entries: &[u32]| -> Vec<u8> {
-            let all = [0].iter().chain(entries);
-            all.flat_map(|v: &u32| v.to_be_bytes()).collect()
-        };
         let trak = |runs: &[u32]| {
             let chunks = 400_000u32;
             let mut stco = vec![chunks];
