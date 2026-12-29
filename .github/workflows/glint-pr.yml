@@ -1,0 +1,64 @@
+name: Glint PR
+on:
+  push:
+    branches: ['bench/glint-pr']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, core, window, docs, deny, exe-before, exe-after]
+    defaults:
+      run: { shell: bash }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { path: bench }
+      - uses: actions/checkout@v6
+        with: { repository: shadijhade/glint, ref: 52b5b37470cbb9d4fc89c4eb0dedfcef100b5aaf, path: glint }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: 'clippy, rustfmt' }
+      - run: node scripts/fetch-tools.mjs
+        working-directory: glint
+      - name: Apply the change
+        if: matrix.part != 'exe-before'
+        working-directory: glint
+        run: tr -d '\r' < ../bench/bench/glint-pr.patch > ../p.patch && git apply --ignore-whitespace ../p.patch && git status -s
+      - if: matrix.part == 'lint'
+        working-directory: glint
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --locked -- -D warnings
+      - if: matrix.part == 'core'
+        working-directory: glint
+        run: cargo test -p glint-model -p glint-query -p glint-num -p glint-win -p glint-core -p glint-index --locked --no-fail-fast
+      - if: matrix.part == 'window'
+        working-directory: glint
+        run: cargo test -p glint-kit -p glint-explorer -p glint-views -p glint-ui --locked --no-fail-fast
+      - if: matrix.part == 'docs'
+        working-directory: glint
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
+      - if: matrix.part == 'deny'
+        working-directory: glint
+        run: |
+          mkdir tools
+          for t in cargo-deny/0.20.2 cargo-about/0.9.3; do
+            n=${t%/*} v=${t#*/}
+            gh release download $v --repo EmbarkStudios/$n --pattern "$n-$v-x86_64-pc-windows-msvc.tar.gz" --dir tools
+            tar xzf tools/$n-$v-x86_64-pc-windows-msvc.tar.gz -C tools --strip-components 1
+          done
+          export PATH="$PWD/tools:$PATH"
+          cargo deny check
+          node scripts/licenses.mjs --check
+      - if: startsWith(matrix.part, 'exe')
+        working-directory: glint
+        run: |
+          cargo build --release --locked -p glint -p glint-index
+          echo "SIZE $(stat -c %s target/ui/release/Glint.exe)"
+          node scripts/check-imports.mjs
