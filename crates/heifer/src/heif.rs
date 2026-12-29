@@ -3446,16 +3446,6 @@ pub(crate) fn is_alpha_item(file: &HeifFile<'_>, id: ItemId) -> Result<bool, Err
         .any(|p| matches!(p, Property::AuxiliaryType(t) if is_alpha_urn(t))))
 }
 
-/// Attaches the luma plane of a decoded auxiliary `alpha` frame to `image`.
-pub(crate) fn attach_alpha_frame<S: Sample>(
-    image: &mut Image<S>,
-    alpha: &Frame,
-    full_range: bool,
-) -> Result<(), Error> {
-    let view = DecodedFrameView::U16(alpha, alpha.full_window());
-    attach_alpha_view(image, &view, full_range)
-}
-
 fn copy_alpha_plane<P: Copy + Into<f64>, S: Sample>(
     image: &mut Image<S>,
     plane: &[P],
@@ -3712,7 +3702,7 @@ pub(crate) fn grid_transforms(
 pub(crate) struct TileDecodeWorkspace {
     pub(crate) hevc: DecodeWorkspace,
     #[cfg(feature = "avif")]
-    pub(crate) av1: Option<av1::Av1Frame>,
+    pub(crate) av1: Option<crate::color::NativeFrame>,
 }
 
 /// Reusable per-worker buffers for plain grid tiles (`48`–`768` tiles per photo).
