@@ -20,8 +20,8 @@ use crate::{
     Damage, DecodeControl, Error, GridTransform, GridWorkspace, HevcConfigCache, Image, InGrid,
     MAX_DEPTH, MAX_PIXELS, Options, Sample, alpha_is_aligned_cached, alpha_item_cached,
     attach_alpha_image, check_size, check_tiles, colour_for_inputs, damaged_pixel,
-    decode_item_controlled, decode_item_in, decode_plain_tile, format, fusable_grid_transforms,
-    grid_tiles_cached, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
+    decode_item_controlled, decode_item_in, decode_plain_tile, format, grid_tiles_cached,
+    grid_transforms, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
     unpremultiply,
 };
 
@@ -344,9 +344,7 @@ fn decode_grid_preview(
     {
         return Ok(None);
     }
-    let Some((crop, xform)) = fusable_grid_transforms(file, id)? else {
-        return Ok(None);
-    };
+    let (crop, xform) = grid_transforms(file, id)?;
     let grid = grid_tiles_cached(file, id, depth, control, Some(&cache))?;
     let (tw, th) = grid.tile;
     let (grid_w, grid_h) = grid.output;
