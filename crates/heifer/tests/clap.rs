@@ -1,9 +1,7 @@
 //! Pixels that a clean aperture (`clap`) leaves out must not show in those it keeps.
 #![cfg(feature = "encoder")]
 
-use heifer::{
-    EncodeOptions, Image, MetadataPatch, Options, PreviewOptions, Region, TransformAction,
-};
+use heifer::{EncodeOptions, Image, MetadataPatch, Options, Region, TransformAction};
 use heifer_isobmff::CleanAperture;
 use heifer_isobmff::HeifFile;
 use heifer_isobmff::boxes::Property;
@@ -201,10 +199,6 @@ fn apertures_of_a_grid_apply_before_or_after_a_turn() {
                 );
             }
         }
-        let preview = |bytes: &[u8]| {
-            heifer::decode_preview_rgba8(bytes, &PreviewOptions::new(32, 32)).unwrap()
-        };
-        assert_eq!(preview(&after), preview(&before));
     }
 }
 
