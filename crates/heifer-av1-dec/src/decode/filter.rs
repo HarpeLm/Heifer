@@ -302,18 +302,18 @@ impl<S: Sample> FrameState<'_, S> {
         for c0 in (0..self.mi_cols).step_by(16) {
             let mut blocks = [(0, 0); 64];
             let mut n = 0;
-            let idx = self.cdef_idx[(first / 16 - self.mi_row0 / 16) * stride + (c0 >> 4)];
+            let at = (first / 16 - self.mi_row0 / 16) * stride + (c0 >> 4);
+            let idx = self.cdef_idx[at];
             if idx != -1 {
-                for r in (first..end).step_by(2) {
-                    for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
-                        let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
-                            .iter()
-                            .all(|&(r, c)| self.skips[self.mi(r, c)]);
-                        if !skip {
-                            blocks[n] = (r, c);
-                            n += 1;
-                        }
-                    }
+                let rows8 = (end - first) >> 1;
+                let cols8 = ((c0 + 16).min(self.mi_cols) - c0) >> 1;
+                let valid = super::CDEF_ROW_REP[rows8] * ((1u64 << cols8) - 1);
+                let mut mask = self.cdef_noskip[at] & valid;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    blocks[n] = (first + ((bit >> 3) << 1), c0 + ((bit & 7) << 1));
+                    n += 1;
                 }
             }
             if n == 0 {
@@ -657,18 +657,18 @@ impl<S: Sample> FrameState<'_, S> {
             for c0 in (0..self.mi_cols).step_by(16) {
                 let mut blocks = [(0, 0); 64];
                 let mut n = 0;
-                let idx = self.cdef_idx[(first >> 4) * stride + (c0 >> 4)];
+                let at = (first >> 4) * stride + (c0 >> 4);
+                let idx = self.cdef_idx[at];
                 if idx != -1 {
-                    for r in (first..end).step_by(2) {
-                        for c in (c0..(c0 + 16).min(self.mi_cols)).step_by(2) {
-                            let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
-                                .iter()
-                                .all(|&(r, c)| self.skips[self.mi(r, c)]);
-                            if !skip {
-                                blocks[n] = (r, c);
-                                n += 1;
-                            }
-                        }
+                    let rows8 = (end - first) >> 1;
+                    let cols8 = ((c0 + 16).min(self.mi_cols) - c0) >> 1;
+                    let valid = super::CDEF_ROW_REP[rows8] * ((1u64 << cols8) - 1);
+                    let mut mask = self.cdef_noskip[at] & valid;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        blocks[n] = (first + ((bit >> 3) << 1), c0 + ((bit & 7) << 1));
+                        n += 1;
                     }
                 }
                 let cdef = self.fh.cdef;
@@ -1567,9 +1567,53 @@ fn same_chroma_levels(fh: &FrameHeader) -> bool {
                 && (seg.feature_data.iter()).all(|d| d[feature] == d[feature + 1]))
 }
 
+/// Precomputes [`block_levels`] for all `[segment][ref_frame][mode_type]` at `delta_lf`.
+pub(super) fn build_lf_lut(fh: &FrameHeader, delta_lf: [i32; 4]) -> [[[[u8; 4]; 2]; 8]; 8] {
+    let (lf, seg) = (&fh.loop_filter, &fh.segmentation);
+    let n_segs = if seg.enabled { 8 } else { 1 };
+    let mut lut = [[[[0u8; 4]; 2]; 8]; 8];
+    for (s, seg_row) in lut[..n_segs].iter_mut().enumerate() {
+        let base: [i32; 4] = std::array::from_fn(|i| {
+            let delta = if fh.delta_lf_present {
+                delta_lf[if fh.delta_lf_multi { i } else { 0 }]
+            } else {
+                0
+            };
+            let mut lvl = (delta + i32::from(lf.level[i])).clamp(0, MAX_LOOP_FILTER);
+            if seg.enabled && seg.feature_enabled[s][SEG_LVL_ALT_LF_Y_V + i] {
+                let data = i32::from(seg.feature_data[s][SEG_LVL_ALT_LF_Y_V + i]);
+                lvl = (lvl + data).clamp(0, MAX_LOOP_FILTER);
+            }
+            lvl
+        });
+        for (r, ref_row) in seg_row.iter_mut().enumerate() {
+            for (m, out) in ref_row.iter_mut().enumerate() {
+                let mut deltas = 0;
+                if lf.delta_enabled {
+                    deltas = i32::from(lf.ref_deltas[r]);
+                    if r > 0 {
+                        deltas += i32::from(lf.mode_deltas[m]);
+                    }
+                }
+                *out = std::array::from_fn(|i| {
+                    let lvl = base[i];
+                    (lvl + (deltas << (lvl >> 5))).clamp(0, MAX_LOOP_FILTER) as u8
+                });
+            }
+        }
+    }
+    lut
+}
+
+/// `modeType` index (0 or 1) into the LUT returned by [`build_lf_lut`].
+#[inline(always)]
+pub(super) fn lf_mode_type(mode: u8) -> usize {
+    usize::from(mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV)
+}
+
 /// The adaptive filter strength selection process (§7.14.4, §7.14.5) for a block: `lvl` for the
 /// vertical and the horizontal edges of luma, then for U and V.
-pub(super) fn block_levels(
+fn block_levels(
     fh: &FrameHeader,
     segment: usize,
     reference: i8,
@@ -1582,9 +1626,7 @@ pub(super) fn block_levels(
     if lf.delta_enabled {
         deltas = i32::from(lf.ref_deltas[reference]);
         if reference > 0 {
-            // modeType: 1 for the inter modes other than GLOBALMV and GLOBAL_GLOBALMV.
-            let mode_type = mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV;
-            deltas += i32::from(lf.mode_deltas[usize::from(mode_type)]);
+            deltas += i32::from(lf.mode_deltas[lf_mode_type(mode)]);
         }
     }
     std::array::from_fn(|i| {
@@ -1963,9 +2005,14 @@ const fn changed_by<const H: usize>() -> usize {
 /// function, its loops are not vectorized.
 #[inline(never)]
 fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES]) {
+    assert!((LINES - 1).saturating_mul(stride) + LINES <= d.len());
+    let mut rest = d;
     let lines: [Lines<S>; LINES] = std::array::from_fn(|k| {
-        let row = d[k * stride..].first_chunk();
-        *row.expect("16 rows of 16 samples")
+        let row = *rest.first_chunk().expect("16 samples");
+        if k + 1 < LINES {
+            rest = &rest[stride..];
+        }
+        row
     });
     transpose_square(&lines, columns);
 }
@@ -1973,11 +2020,16 @@ fn load_square<S: Sample>(d: &[S], stride: usize, columns: &mut [Lines<S>; LINES
 /// The reverse of [`load_square`].
 #[inline(never)]
 pub(crate) fn store_square<S: Sample>(columns: &[Lines<S>; LINES], d: &mut [S], stride: usize) {
+    assert!(stride >= LINES && (LINES - 1).saturating_mul(stride) + LINES <= d.len());
     let mut lines = [[S::ZERO; LINES]; LINES];
     transpose_square(columns, &mut lines);
-    for (k, line) in lines.iter().enumerate() {
-        d[k * stride..][..LINES].copy_from_slice(line);
+    let mut rest = d;
+    for line in &lines[..LINES - 1] {
+        let (row, tail) = rest.split_at_mut(stride);
+        row[..LINES].copy_from_slice(line);
+        rest = tail;
     }
+    rest[..LINES].copy_from_slice(&lines[LINES - 1]);
 }
 
 /// Deblocks the horizontal seam between the bottom rows of `above` and top rows of `below`.
@@ -2520,6 +2572,13 @@ fn transpose_square<S: Sample>(from: &[Lines<S>; LINES], to: &mut [Lines<S>; LIN
         interleave::<2, 256, S>(&half, to);
         interleave::<2, 256, S>(to, &mut half);
         interleave::<2, 256, S>(&half, to);
+    } else if size_of::<S>() == 1 {
+        // 4× 2-way interleave through local buffers stays in NEON registers with pure zip1/zip2.
+        let mut mid = [S::ZERO; LINES * LINES];
+        interleave::<2, 256, S>(from, &mut half);
+        interleave::<2, 256, S>(&half, &mut mid);
+        interleave::<2, 256, S>(&mid, &mut half);
+        interleave::<2, 256, S>(&half, to);
     } else {
         interleave::<4, 256, S>(from, &mut half);
         interleave::<4, 256, S>(&half, to);
@@ -2924,7 +2983,7 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S
     load: impl Fn(&[F; ROWS]) -> [F; CDEF_LANES],
     [pri, sec]: [(F, u32, [i16; 2]); 2],
 ) -> [S; CDEF_LANES] {
-    // What the taps add and take away: at most 12 × 15 + 12 × 4, so these sums fit in 8 bits.
+    // What the taps add and take away: at most 12 × 15 + 12 × 4 = 228, so these sums fit in 8 bits.
     let (mut more, mut less) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
     let (mut max, mut min) = (v, v);
     if cfg!(target_arch = "x86_64") {
@@ -2972,45 +3031,64 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S
                 }
             }
         }
-    } else if PRI && !SEC {
-        // Sum the two symmetric primary taps at distance `k` before multiplying by `weight`,
-        // halving NEON `mul`/`mla` count.
-        let (strength, adj, weights) = pri;
-        for (k, around) in around.iter().enumerate() {
-            let weight = F::from_i16(weights[k]);
-            let (mut m, mut l) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
-            for p in [load(around[0][0]), load(around[0][1])] {
-                for j in 0..CDEF_LANES {
-                    let up = p[j].saturating_sub(v[j]);
-                    let down = v[j].saturating_sub(p[j]);
-                    let limit = strength.saturating_sub((up | down) >> adj);
-                    m[j] = m[j] + up.min(limit);
-                    l[j] = l[j] + down.min(limit);
-                }
-            }
-            for j in 0..CDEF_LANES {
-                more[j] = more[j] + m[j] * weight;
-                less[j] = less[j] + l[j] * weight;
-            }
-        }
     } else {
-        for (k, around) in around.iter().enumerate() {
-            for (t, sides) in around.iter().enumerate() {
-                if if t == 0 { !PRI } else { !SEC } {
-                    continue;
-                }
-                // Copied out, or the loop below does not vectorize.
-                let (strength, adj, weights) = if t == 0 { pri } else { sec };
+        if PRI {
+            // Sum the two symmetric primary taps at distance `k` before multiplying by `weight`.
+            let (strength, adj, weights) = pri;
+            for (k, around) in around.iter().enumerate() {
                 let weight = F::from_i16(weights[k]);
-                for p in [load(sides[0]), load(sides[1])] {
+                let (mut m, mut l) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
+                for p in [load(around[0][0]), load(around[0][1])] {
                     for j in 0..CDEF_LANES {
-                        // constrain(), where one of `up` and `down` is 0.
                         let up = p[j].saturating_sub(v[j]);
                         let down = v[j].saturating_sub(p[j]);
                         let limit = strength.saturating_sub((up | down) >> adj);
-                        more[j] = more[j] + up.min(limit) * weight;
-                        less[j] = less[j] + down.min(limit) * weight;
-                        // With one kind of taps, the result stays in the range of the samples.
+                        m[j] = m[j] + up.min(limit);
+                        l[j] = l[j] + down.min(limit);
+                        if PRI && SEC {
+                            max[j] = max[j].max(p[j]);
+                            min[j] = min[j].min(p[j]);
+                        }
+                    }
+                }
+                for j in 0..CDEF_LANES {
+                    more[j] = more[j] + m[j] * weight;
+                    less[j] = less[j] + l[j] * weight;
+                }
+            }
+        }
+        if SEC {
+            // Secondary tap weights are always `[2, 1]` (`CDEF_SEC_TAPS`): sum the 4 taps at distance 0
+            // and double once, then add the 4 taps at distance 1 directly with no multiplies.
+            let (strength, adj, _) = sec;
+            let (mut m0, mut l0) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
+            for sides in &around[0][1..] {
+                for p in [load(sides[0]), load(sides[1])] {
+                    for j in 0..CDEF_LANES {
+                        let up = p[j].saturating_sub(v[j]);
+                        let down = v[j].saturating_sub(p[j]);
+                        let limit = strength.saturating_sub((up | down) >> adj);
+                        m0[j] = m0[j] + up.min(limit);
+                        l0[j] = l0[j] + down.min(limit);
+                        if PRI && SEC {
+                            max[j] = max[j].max(p[j]);
+                            min[j] = min[j].min(p[j]);
+                        }
+                    }
+                }
+            }
+            for j in 0..CDEF_LANES {
+                more[j] = more[j] + m0[j] + m0[j];
+                less[j] = less[j] + l0[j] + l0[j];
+            }
+            for sides in &around[1][1..] {
+                for p in [load(sides[0]), load(sides[1])] {
+                    for j in 0..CDEF_LANES {
+                        let up = p[j].saturating_sub(v[j]);
+                        let down = v[j].saturating_sub(p[j]);
+                        let limit = strength.saturating_sub((up | down) >> adj);
+                        more[j] = more[j] + up.min(limit);
+                        less[j] = less[j] + down.min(limit);
                         if PRI && SEC {
                             max[j] = max[j].max(p[j]);
                             min[j] = min[j].min(p[j]);
@@ -3047,21 +3125,57 @@ fn cdef_wide<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S: 
 ) -> [S; CDEF_LANES] {
     let mut sum = [0i16; CDEF_LANES];
     let (mut max, mut min) = (v, v);
-    for (k, around) in around.iter().enumerate() {
-        for (t, sides) in around.iter().enumerate() {
-            if if t == 0 { !PRI } else { !SEC } {
-                continue;
-            }
-            let (strength, adj, weights) = if t == 0 { pri } else { sec };
+    if PRI {
+        let (strength, adj, weights) = pri;
+        for (k, around) in around.iter().enumerate() {
             let weight = weights[k];
-            for p in [load(sides[0]), load(sides[1])] {
+            let mut s = [0i16; CDEF_LANES];
+            for p in [load(around[0][0]), load(around[0][1])] {
                 for j in 0..CDEF_LANES {
                     // constrain(), where the limit of UNAVAILABLE is 0.
                     let far = p[j].abs_diff(v[j]) >> adj;
                     let limit = strength.saturating_sub(far).to_i16();
                     let diff = p[j].to_i16().wrapping_sub(v[j].to_i16());
-                    sum[j] += diff.max(-limit).min(limit) * weight;
+                    s[j] += diff.max(-limit).min(limit);
                     // With one kind of taps, the result stays in the range of the samples.
+                    if PRI && SEC {
+                        max[j] = F::from_i16(max[j].to_i16().max(p[j].to_i16()));
+                        min[j] = min[j].min(p[j]);
+                    }
+                }
+            }
+            for j in 0..CDEF_LANES {
+                sum[j] += s[j] * weight;
+            }
+        }
+    }
+    if SEC {
+        let (strength, adj, _) = sec;
+        let mut s0 = [0i16; CDEF_LANES];
+        for sides in &around[0][1..] {
+            for p in [load(sides[0]), load(sides[1])] {
+                for j in 0..CDEF_LANES {
+                    let far = p[j].abs_diff(v[j]) >> adj;
+                    let limit = strength.saturating_sub(far).to_i16();
+                    let diff = p[j].to_i16().wrapping_sub(v[j].to_i16());
+                    s0[j] += diff.max(-limit).min(limit);
+                    if PRI && SEC {
+                        max[j] = F::from_i16(max[j].to_i16().max(p[j].to_i16()));
+                        min[j] = min[j].min(p[j]);
+                    }
+                }
+            }
+        }
+        for j in 0..CDEF_LANES {
+            sum[j] += s0[j] + s0[j];
+        }
+        for sides in &around[1][1..] {
+            for p in [load(sides[0]), load(sides[1])] {
+                for j in 0..CDEF_LANES {
+                    let far = p[j].abs_diff(v[j]) >> adj;
+                    let limit = strength.saturating_sub(far).to_i16();
+                    let diff = p[j].to_i16().wrapping_sub(v[j].to_i16());
+                    sum[j] += diff.max(-limit).min(limit);
                     if PRI && SEC {
                         max[j] = F::from_i16(max[j].to_i16().max(p[j].to_i16()));
                         min[j] = min[j].min(p[j]);
