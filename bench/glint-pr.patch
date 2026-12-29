@@ -215,10 +215,10 @@ index c908526f..31d8f4ad 100644
  /// which are read here. A camera's RAW file may begin as a TIFF does: the picture read here would be the stamp in front
  /// of the photo.
 diff --git a/crates/glint-views/src/components/preview/tests/picture.rs b/crates/glint-views/src/components/preview/tests/picture.rs
-index 2c8e6144..0a928258 100644
+index 2c8e6144..1492af3b 100644
 --- a/crates/glint-views/src/components/preview/tests/picture.rs
 +++ b/crates/glint-views/src/components/preview/tests/picture.rs
-@@ -885,6 +885,59 @@ fn a_picture_gpui_cannot_decode_is_shown_from_windows_thumbnail(cx: &mut TestApp
+@@ -885,6 +885,76 @@ fn a_picture_gpui_cannot_decode_is_shown_from_windows_thumbnail(cx: &mut TestApp
      assert_eq!(env.fake.count("thumbnail"), 1);
  }
  
@@ -262,17 +262,34 @@ index 2c8e6144..0a928258 100644
 +#[gpui_kit::test]
 +fn an_avif_windows_cannot_read_is_read_here(cx: &mut TestAppContext) {
 +    let _guard = testing::lock();
-+    let mut env = setup(cx);
-+    std::fs::write(env.dir.join("shot.avif"), AVIF).expect("written");
-+    let entry = file(&env.folder, "shot.avif", AVIF.len() as u64, 20);
-+    let view = env
-+        .visual
-+        .update(|window, cx| cx.new(|cx| PictureView::new(entry, window, cx)));
-+    env.until("the picture is there", |env| {
-+        view.read_with(&env.visual, |p, _| p.dimensions().is_some())
-+    });
-+    assert_eq!(view.read_with(&env.visual, |p, _| p.dimensions()), Some((48., 32.)));
-+    assert_eq!(env.fake.count("thumbnail"), 1, "Windows is asked first");
++    let mut picture = Picture::open(cx, "shot.avif", AVIF);
++    assert_eq!(picture.read(PictureView::dimensions), Some((48., 32.)));
++    assert_eq!(picture.env.fake.count("thumbnail"), 1, "Windows is asked first");
++    picture.click("preview-colors");
++    let placed = picture.placed();
++    for (x, y, color) in [
++        (39., 13., 0xFF0000),
++        (32., 12., 0x00FF00),
++        (8., 14., 0x00FFFF),
++        (15., 11., 0xFF00FF),
++    ] {
++        let at = placed.origin
++            + point(
++                placed.size.width * ((x + 0.5) / 48.),
++                placed.size.height * ((y + 0.5) / 32.),
++            );
++        picture.env.visual.simulate_mouse_move(at, None, Modifiers::default());
++        picture.env.visual.simulate_click(at, Modifiers::default());
++        let copied = testing::clipboard_text(&mut picture.env.visual).expect("a color is copied");
++        let read = u32::from_str_radix(copied.trim_start_matches('#'), 16).expect("it is a color");
++        // AVIF is lossy: another decoder may round a color otherwise.
++        let is_close = read
++            .to_be_bytes()
++            .iter()
++            .zip(u32::to_be_bytes(color))
++            .all(|(a, b)| a.abs_diff(b) <= 4);
++        assert!(is_close, "{copied} at {x}, {y}, not #{color:06X}");
++    }
 +}
 +
  /// A photo of 2400 x 1800 that only Windows' codecs read, with a thumbnail of `small`.
