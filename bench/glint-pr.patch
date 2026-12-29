@@ -215,7 +215,7 @@ index c908526f..31d8f4ad 100644
  /// which are read here. A camera's RAW file may begin as a TIFF does: the picture read here would be the stamp in front
  /// of the photo.
 diff --git a/crates/glint-views/src/components/preview/tests/picture.rs b/crates/glint-views/src/components/preview/tests/picture.rs
-index 2c8e6144..1492af3b 100644
+index 2c8e6144..3c167096 100644
 --- a/crates/glint-views/src/components/preview/tests/picture.rs
 +++ b/crates/glint-views/src/components/preview/tests/picture.rs
 @@ -885,6 +885,76 @@ fn a_picture_gpui_cannot_decode_is_shown_from_windows_thumbnail(cx: &mut TestApp
@@ -268,10 +268,10 @@ index 2c8e6144..1492af3b 100644
 +    picture.click("preview-colors");
 +    let placed = picture.placed();
 +    for (x, y, color) in [
-+        (39., 13., 0xFF0000),
-+        (32., 12., 0x00FF00),
-+        (8., 14., 0x00FFFF),
-+        (15., 11., 0xFF00FF),
++        (39., 13., 0x00FF_0000),
++        (32., 12., 0x0000_FF00),
++        (8., 14., 0x0000_FFFF),
++        (15., 11., 0x00FF_00FF),
 +    ] {
 +        let at = placed.origin
 +            + point(
