@@ -874,7 +874,38 @@ fn vertical_by<const W: usize, const N: usize, const T: usize>(
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    let (taps, all) = (pairs::taps(taps), std::hint::black_box(-1));
+    let all = std::hint::black_box(-1);
+    if W >= 16 {
+        // Sums of 8 values take less time than [`pairs::row`] where there are 16 values or more.
+        let taps: [[i16; 16]; 4] = pairs::taps(taps);
+        let taps = std::hint::black_box(&taps);
+        for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
+            let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
+            for (k, out) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                for (h, out) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let line = |t: usize| -> &[i16; 8] { &rows[t].as_chunks().0[2 * k + h] };
+                    let mut acc = [round; 8];
+                    for p in 0..T / 2 {
+                        let (a, b, taps) = (line(2 * p), line(2 * p + 1), &taps[p]);
+                        let v: [i16; 16] =
+                            std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] });
+                        let sums: [i32; 8] = std::array::from_fn(|i| {
+                            i32::from(v[2 * i]) * i32::from(taps[2 * i + 1])
+                                + i32::from(v[2 * i + 1]) * i32::from(taps[2 * i])
+                        });
+                        for i in 0..8 {
+                            acc[i] += sums[i] & all;
+                        }
+                    }
+                    for i in 0..8 {
+                        out[i] = pairs::shift(acc[i], shift);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let taps = pairs::taps(taps);
     for (out, rows) in out.iter_mut().zip(rows.windows(T)) {
         let rows: &[[i16; W]; T] = rows.try_into().expect("T rows");
         pairs::row(|t| &rows[t], |v| v, T, &taps, all, (round, shift), out);
@@ -891,7 +922,9 @@ mod pairs {
     /// To be read again through `black_box` in each loop: once out of it, their extension to 32
     /// bits hides from LLVM that they have 16.
     #[inline(always)]
-    pub fn taps<const T: usize>(taps: &[impl Copy + Into<i16>; T]) -> [[i16; 8]; 4] {
+    pub fn taps<const T: usize, const N: usize>(
+        taps: &[impl Copy + Into<i16>; T],
+    ) -> [[i16; N]; 4] {
         std::array::from_fn(|p| {
             std::array::from_fn(|i| taps.get(2 * p + 1 - i % 2).map_or(0, |&v| v.into()))
         })
