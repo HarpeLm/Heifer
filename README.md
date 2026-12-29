@@ -60,7 +60,7 @@ copyleft, for open-source and commercial products alike.
 | HEVC decoder (HEIC) | faster on average than 13 other decoders, ffmpeg included, on Apple, AMD and Intel processors¹ | [heatmap and method](docs/HEVC_DECODER.md) |
 | HEVC encoder (HEIC) | files 8% smaller than those of x265 `medium`, in less time | [against x265 and heic-rs](docs/BENCHMARKS.md#heic-encoding-in-1100) |
 | AV1 decoder (AVIF) | 20% less time than dav1d on all cores of an Apple M5; behind dav1d on one thread of x86-64 | [against dav1d](docs/BENCHMARKS.md#still-avif-decoding) |
-| AV1 encoder (AVIF) | files 9% smaller than those of `avifenc -s 6` | [against aom and SVT-AV1](docs/BENCHMARKS.md#still-avif-encoding-photopng) |
+| AV1 encoder (AVIF) | files 7% smaller than those of `avifenc -s 6` | [against aom and SVT-AV1](docs/BENCHMARKS.md#still-avif-encoding-photopng) |
 | WebP | faster than `dwebp`, smaller files than `cwebp` at equal quality | [against libwebp](docs/BENCHMARKS.md#webp) |
 | JavaScript | 1.6 times faster than `heic-decode` | [in Node.js](docs/BENCHMARKS.md#in-javascript) |
 
@@ -83,7 +83,7 @@ copyleft, for open-source and commercial products alike.
 |---|---|---|
 | HEIC, default speed, against x265 `medium` | **9% smaller**, 4% on photos | more than 1.4 times faster on average |
 | HEIC, `Fastest`, against heic-rs | **21% smaller** | twice as fast |
-| AVIF, default speed, against `avifenc -s 6` (aom) | **9% smaller**, 5% on photos | |
+| AVIF, default speed, against `avifenc -s 6` (aom) | **7% smaller**, 4% on photos | |
 
 On Linux and Windows PCs (x86-64, 4 threads), iPhone photos are read 1.6 to 1.8 times faster than with
 libheif, and about 1.6 times faster than with heic-rs.
