@@ -1295,7 +1295,11 @@ impl<S: Sample> RowFilters<S> {
         if !self.cdef {
             return;
         }
-        let none: Seam<S> = row.iter().map(|b| vec![S::ZERO; 4 * b.stride]).collect();
+        let none: Seam<S> = if before.is_none() || after.is_none() {
+            row.iter().map(|b| vec![S::ZERO; 4 * b.stride]).collect()
+        } else {
+            Vec::new()
+        };
         // 64 rows of luma at a time: the seams inside, before it changes them.
         let bands = row[0].rows() / 64;
         let inside: Vec<Seam<S>> = (1..bands)
