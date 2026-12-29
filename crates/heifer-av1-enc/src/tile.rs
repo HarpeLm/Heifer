@@ -106,7 +106,7 @@ pub(crate) struct FrameState<S: Sample = u16> {
     pub(crate) repeats: Option<Arc<Repeats>>,
     pub(crate) speed: SpeedPreset,
     /// Lossy still picture on Medium, which skips the halves of blocks, the transforms of half the
-    /// size in blocks of 32x32 and some chroma modes: 40% less time for files 1.5% larger.
+    /// size in blocks of 32x32 and some chroma modes: about a third less work for files 1.5% larger.
     pub(crate) quick: bool,
     /// Try every transform type on luma intra blocks.
     pub(crate) every_tx_type: bool,
