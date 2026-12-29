@@ -15,11 +15,11 @@
 use crate::control::ControlExt as _;
 #[cfg(not(feature = "heic"))]
 use crate::hevc::decode_error;
-use crate::hevc::{DecodeOptions, Frame, SequenceDecoder};
+use crate::hevc::{DecodeOptions, SequenceDecoder};
 use heifer_isobmff::track::{Track, parse_tracks};
 use heifer_isobmff::{FourCC, hevc_annex_b};
 
-use crate::color::{ColorParams, effective_rgb_depth, frame_to_rgba_sized};
+use crate::color::{ColorParams, NativeFrame, effective_rgb_depth, frame_view_to_rgba_sized};
 #[cfg(feature = "png")]
 use crate::png;
 #[cfg(feature = "webp")]
@@ -537,7 +537,7 @@ struct TrackFrames<'a> {
 const PARALLEL_BUDGET_BYTES: u64 = 1 << 30;
 
 /// A frame sent back by a group-of-pictures thread: its sample index and decoded plane(s).
-type DecodedFrame = (usize, Result<(Frame, Option<Frame>), Error>);
+type DecodedFrame = (usize, Result<(NativeFrame, Option<NativeFrame>), Error>);
 
 /// A frame in decoding order, with its sample index, converted to an image.
 type Decoded = (usize, Result<Image, Error>);
@@ -640,7 +640,7 @@ pub(crate) fn decode_sample_frame(
     data: &[u8],
     index: usize,
     max_pixels: u64,
-) -> Result<Frame, Error> {
+) -> Result<NativeFrame, Error> {
     decode_sample_frame_or_skip(config, decoder, data, index, max_pixels)?.ok_or(
         Error::Unsupported(
             "RASL picture after a random access point (its references are missing)".into(),
@@ -654,7 +654,7 @@ pub(crate) fn decode_sample_frame_or_skip(
     data: &[u8],
     index: usize,
     max_pixels: u64,
-) -> Result<Option<Frame>, Error> {
+) -> Result<Option<NativeFrame>, Error> {
     match (config, decoder) {
         (TrackConfig::Hevc(cfg), TrackDecoder::Hevc(dec)) => {
             let _ = max_pixels;
@@ -662,8 +662,9 @@ pub(crate) fn decode_sample_frame_or_skip(
             let mut picture_config = cfg.clone();
             picture_config.nal_units.clear();
             let stream = hevc_annex_b(&picture_config, data)?;
-            dec.decode_or_skip(&stream)
-                .map_err(|e| decode_error(e, index))
+            let frame = dec.decode_or_skip(&stream);
+            let frame = frame.map_err(|e| decode_error(e, index))?;
+            Ok(frame.map(NativeFrame::U16))
         }
         #[cfg(feature = "avif")]
         (TrackConfig::Av1(_), TrackDecoder::Av1(decoder)) => {
@@ -898,23 +899,27 @@ fn decode_error(e: crate::hevc::Error, index: usize) -> Error {
     }
 }
 
-/// The image of a decoded frame of `track`, at its display size, with optional alpha plane.
+/// The image of a decoded frame of `track`, at its display size, with optional alpha plane,
+/// converted on up to `threads` threads.
 pub(crate) fn frame_image(
-    frame: &Frame,
-    alpha: Option<&Frame>,
+    frame: &NativeFrame,
+    alpha: Option<&NativeFrame>,
     track: &Track,
+    threads: usize,
 ) -> Result<Image, Error> {
+    let frame = frame.as_view();
     // The track size is the display size; HEVC may code a slightly larger picture.
     let size = |track: u32, coded: u32| if track == 0 { coded } else { track.min(coded) };
-    let width = size(track.width, frame.widths[0]);
-    let height = size(track.height, frame.heights[0]);
-    let params = ColorParams::from_frame(frame);
-    if frame.chroma_format != 0 {
+    let width = size(track.width, frame.width());
+    let height = size(track.height, frame.height());
+    let params = ColorParams::from_view(&frame);
+    if frame.chroma_format() != 0 {
         crate::check_matrix(params.matrix)?;
     }
-    let mut image = frame_to_rgba_sized(frame, params, width, height);
+    let mut image = frame_view_to_rgba_sized(&frame, params, width, height, threads);
     if let Some(alpha) = alpha {
-        crate::attach_alpha_frame(&mut image, alpha, ColorParams::from_frame(alpha).full_range)?;
+        let alpha = alpha.as_view();
+        crate::attach_alpha_view(&mut image, &alpha, alpha.full_range())?;
         if track.references.iter().any(|(kind, _)| kind.0 == *b"prem") {
             crate::unpremultiply(&mut image);
         }
@@ -1095,6 +1100,7 @@ impl<'a> TrackFrames<'a> {
                 &frame,
                 alpha_frame.as_ref(),
                 &self.track,
+                self.threads,
             )?))
         } else {
             Ok(None)
@@ -1120,7 +1126,7 @@ impl<'a> TrackFrames<'a> {
             )?;
             return Some((
                 index,
-                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), &self.track)),
+                result.and_then(|(f, a)| frame_image(&f, a.as_ref(), &self.track, self.threads)),
             ));
         }
         if self.next >= self.track.samples.len() {
