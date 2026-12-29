@@ -250,16 +250,35 @@ struct Area {
 
 impl Area {
     /// The plane of a reference frame.
-    fn source<'a>(&self, rf: &'a RefFrame) -> RefPlane<'a> {
+    fn source<'a, S: Sample>(&self, rf: &'a RefFrame) -> RefPlane<'a, S> {
         let (sx, sy) = self.sub;
+        let whole = if rf.band_log2 == WHOLE {
+            rf.bands
+                .first()
+                .and_then(OnceLock::get)
+                .and_then(S::planes)
+                .map(|planes| planes[self.plane].as_slice())
+        } else {
+            None
+        };
         RefPlane {
             bands: &rf.bands,
+            whole,
             band_log2: rf.band_log2 - if rf.band_log2 == WHOLE { 0 } else { sy as u32 },
             plane: self.plane,
             stride: (rf.stride + sx) >> sx,
             last_x: ((rf.upscaled_width as usize + sx) >> sx) as i32 - 1,
             last_y: ((rf.frame_height as usize + sy) >> sy) as i32 - 1,
         }
+    }
+
+    /// Whether a reference translates by whole samples without scaling.
+    #[inline(always)]
+    fn is_whole_pel(reference: &Reference) -> bool {
+        matches!(
+            reference.motion,
+            Motion::Translate([x, y, 1024, 1024], _) if (x | y) >> 6 & 15 == 0
+        )
     }
 
     /// The samples that the prediction from a reference copies, if it filters none.
@@ -277,7 +296,7 @@ impl Area {
         }
         let rf = refs[usize::from(reference.frame)].as_deref()?;
         let (x, y, (w, h)) = (x >> 10, y >> 10, self.size);
-        Some(self.source(rf).window(x, y, w, h, buf))
+        Some(self.source::<S>(rf).window(x, y, w, h, buf))
     }
 
     /// The prediction of the block from one reference, into `out`.
@@ -293,7 +312,7 @@ impl Area {
         let Some(rf) = refs[usize::from(reference.frame)].as_deref() else {
             return;
         };
-        let src = self.source(rf);
+        let src = self.source::<S>(rf);
         let (d, (w, h)) = (self.depth, self.size);
         match reference.motion {
             Motion::Warp(p, shear) => {
@@ -409,11 +428,43 @@ impl<S: Sample> Mover<S> {
             }
             Blend::Average | Blend::Distance(_) | Blend::Masked(_) => {
                 let both = &op.references;
-                if matches!(op.blend, Blend::Average)
+                if Area::is_whole_pel(&both[0])
+                    && Area::is_whole_pel(&both[1])
                     && let Some(a) = area.copied(refs, &both[0], &mut scratch.window)
                     && let Some(b) = area.copied(refs, &both[1], pixels)
                 {
-                    return motion::average_whole(a, b, (w, h), out, stride);
+                    match op.blend {
+                        Blend::Average => {
+                            return motion::average_whole(a, b, (w, h), out, stride);
+                        }
+                        Blend::Distance(weights) => {
+                            return motion::weighted_whole(a, b, weights, (w, h), out, stride);
+                        }
+                        Blend::Masked(from) => {
+                            if area.plane == 0 {
+                                match from {
+                                    Mask::Wedge { size, sign, index } => {
+                                        wedge_mask(size, sign, index, mask);
+                                    }
+                                    Mask::Difference(inverse) => {
+                                        motion::difference_mask_whole(
+                                            a,
+                                            b,
+                                            (w, h),
+                                            *bit_depth,
+                                            inverse,
+                                            mask,
+                                        );
+                                    }
+                                }
+                                *mask_w = w;
+                            }
+                            let mask =
+                                subsampled_mask(mask, *mask_w, area.sub, (w, h), chroma_mask);
+                            return motion::masked_whole(a, b, mask, (w, h), out, stride);
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 let [a, b] = raw.each_mut().map(|raw| at_least(raw, w * h));
                 area.predict::<S, Raw>(refs, &both[0], (a, w), scratch, wide);
