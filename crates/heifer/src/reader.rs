@@ -733,6 +733,7 @@ impl<R: Read + Seek> TrackReader<R> {
                 &frame,
                 alpha_frame.as_ref(),
                 &self.track,
+                self.threads,
             )?))
         } else {
             Ok(None)
