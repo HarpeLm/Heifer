@@ -156,12 +156,12 @@ fn warp_sum<A: Acc, V: Copy + Widen>(v: &[V], s: i32) -> A {
 }
 
 /// The horizontal filters of a warp over 15 rows (the last of `rows` is not used), column by
-/// column as the vertical filters read them. `s` is the position of the first filter, in the first
-/// row; `alpha` and `beta` its steps by column and by row.
+/// column as the vertical filters read them. `s` is the position of the first filter, in the
+/// first row; `alpha` and `beta` its steps by column and by row.
 ///
-/// Compilers vectorize it, and [`warp_vertical`], only out of line, when the filters that follow
-/// each other read values that do not overlap and when their sums go to memory before they are
-/// rounded.
+/// Compilers vectorize it, and [`warp_vertical_pixels`], only out of line, when the filters that
+/// follow each other read values that do not overlap and when their sums go to memory before they
+/// are rounded.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
 fn warp_horizontal<S: Lanes>(
@@ -172,21 +172,35 @@ fn warp_horizontal<S: Lanes>(
     shift: u32,
     columns: &mut [[i16; 16]; 8],
 ) {
-    // The taps add up to 128.
-    let center = (S::CENTER << 7 >> shift) as i16;
-    let round = 1 << (shift - 1);
-    let mut s = s + 512;
-    for (k, column) in columns.iter_mut().enumerate() {
-        let mut sums = [S::Acc::default(); 16];
-        let mut at = s;
-        for (sum, row) in sums.iter_mut().zip(&rows[..15]) {
-            *sum = warp_sum(&row[k..k + 8], at);
-            at += beta;
+    #[inline(always)]
+    fn run<S: Lanes, const SHIFT: u32>(
+        rows: &[[S::Centered; 16]; 16],
+        s: i32,
+        alpha: i32,
+        beta: i32,
+        columns: &mut [[i16; 16]; 8],
+    ) {
+        // The taps add up to 128.
+        let center = (S::CENTER << 7 >> SHIFT) as i16;
+        let round = 1 << (SHIFT - 1);
+        let mut s = s + 512;
+        for (k, column) in columns.iter_mut().enumerate() {
+            let mut sums = [S::Acc::default(); 16];
+            let mut at = s;
+            for (sum, row) in sums.iter_mut().zip(&rows[..15]) {
+                *sum = warp_sum(&row[k..k + 8], at);
+                at += beta;
+            }
+            s += alpha;
+            for (out, sum) in column.iter_mut().zip(&sums) {
+                *out = sum.shift(round, SHIFT) + center;
+            }
         }
-        s += alpha;
-        for (out, sum) in column.iter_mut().zip(&sums) {
-            *out = sum.shift(round, shift) + center;
-        }
+    }
+    if size_of::<S>() == 1 || shift == 3 {
+        run::<S, 3>(rows, s, alpha, beta, columns);
+    } else {
+        run::<S, 5>(rows, s, alpha, beta, columns);
     }
 }
 
@@ -213,29 +227,91 @@ fn warp_horizontal<S: Lanes>(
     }
 }
 
-/// The vertical filters of a warp, to 8 rows.
+/// The vertical filters of a warp, from column-major horizontal outputs straight to clamped pixels.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
-fn warp_vertical(
+#[allow(clippy::too_many_arguments)]
+fn warp_vertical_pixels<S: Sample>(
     columns: &[[i16; 16]; 8],
     s: i32,
     gamma: i32,
     delta: i32,
     (round, shift): (i32, u32),
-    out: &mut [[i16; 8]; 8],
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
 ) {
+    #[inline(always)]
+    fn run<S: Sample, const SHIFT: u32>(
+        columns: &[[i16; 16]; 8],
+        s: i32,
+        gamma: i32,
+        delta: i32,
+        round: i32,
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        let max = if size_of::<S>() == 1 { 255 } else { max };
+        let mut rows = [[S::ZERO; 8]; 8];
+        let mut s = s + 512;
+        for (r, dst) in rows.iter_mut().enumerate() {
+            let mut sums = [0i32; 8];
+            let mut at = s;
+            for (sum, column) in sums.iter_mut().zip(columns) {
+                *sum = warp_sum::<i32, _>(&column[r..r + 8], at);
+                at += gamma;
+            }
+            s += delta;
+            for (dst, &sum) in dst.iter_mut().zip(&sums) {
+                *dst = S::from_i16((((sum + round) >> SHIFT) as i16).max(0).min(max));
+            }
+        }
+        assert!(out_stride >= 8 && 7 * out_stride + 8 <= out.len());
+        for (r, row) in rows.iter().enumerate() {
+            *out[r * out_stride..]
+                .first_chunk_mut::<8>()
+                .expect("8 samples") = *row;
+        }
+    }
+    if size_of::<S>() == 1 || shift == 11 {
+        run::<S, 11>(columns, s, gamma, delta, round, max, out, out_stride);
+    } else {
+        run::<S, 9>(columns, s, gamma, delta, round, max, out, out_stride);
+    }
+}
+
+/// The vertical filters of a warp, from column-major horizontal outputs straight to `Raw` outputs.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(never)]
+fn warp_vertical_raw(
+    columns: &[[i16; 16]; 8],
+    s: i32,
+    gamma: i32,
+    delta: i32,
+    round: i32,
+    out: &mut [i16],
+    out_stride: usize,
+) {
+    let mut rows = [[0i16; 8]; 8];
     let mut s = s + 512;
-    for (r, out) in out.iter_mut().enumerate() {
+    for (r, dst) in rows.iter_mut().enumerate() {
         let mut sums = [0i32; 8];
         let mut at = s;
         for (sum, column) in sums.iter_mut().zip(columns) {
-            *sum = warp_sum(&column[r..r + 8], at);
+            *sum = warp_sum::<i32, _>(&column[r..r + 8], at);
             at += gamma;
         }
         s += delta;
-        for (out, sum) in out.iter_mut().zip(&sums) {
-            *out = sum.shift(round, shift);
+        for (dst, &sum) in dst.iter_mut().zip(&sums) {
+            *dst = ((sum + round) >> 7) as i16;
         }
+    }
+    assert!(out_stride >= 8 && 7 * out_stride + 8 <= out.len());
+    for (r, row) in rows.iter().enumerate() {
+        *out[r * out_stride..]
+            .first_chunk_mut::<8>()
+            .expect("8 samples") = *row;
     }
 }
 
@@ -304,49 +380,140 @@ fn warp_horizontal_same<S: Lanes>(
     }
 }
 
-/// [`warp_vertical`] where `gamma` is 0. Every column uses the same taps.
+/// `WARP_TAPS` broadcast across 8 lanes per tap for [`warp_vertical_same_pixels`] and
+/// [`warp_vertical_same_raw`].
+#[cfg(target_arch = "aarch64")]
+#[repr(align(64))]
+struct WarpTaps8([[[i16; 8]; 8]; 256]);
+
+#[cfg(target_arch = "aarch64")]
+static WARP_TAPS8: WarpTaps8 = {
+    let mut taps = [[[0; 8]; 8]; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut k = 0;
+        while k < 8 {
+            taps[i][k] = [WARP_TAPS[i][k] as i16; 8];
+            k += 1;
+        }
+        i += 1;
+    }
+    WarpTaps8(taps)
+};
+
+/// [`warp_vertical_pixels`] where `gamma` is 0. Every column uses the same taps.
 /// Loading them eight lanes wide saves eight scalar loads and broadcasts per row.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn warp_vertical_same(
+fn warp_vertical_same_pixels<S: Sample>(
     rows: &[[i16; 8]; 15],
     s: i32,
     delta: i32,
     (round, shift): (i32, u32),
-    out: &mut [[i16; 8]; 8],
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
 ) {
-    #[repr(align(64))]
-    struct Taps8([[[i16; 8]; 8]; 256]);
-    static TAPS: Taps8 = {
-        let mut taps = [[[0; 8]; 8]; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut k = 0;
-            while k < 8 {
-                taps[i][k] = [WARP_TAPS[i][k] as i16; 8];
-                k += 1;
+    let max = if size_of::<S>() == 1 { 255 } else { max };
+    let run = |shift: u32, out: &mut [S]| {
+        let mut s = s + 512;
+        for (r, win) in rows.windows(8).enumerate() {
+            let taps = &WARP_TAPS8.0[(s >> 10 & 255) as usize];
+            s += delta;
+            let mut sums = [round; 8];
+            for t in 0..8 {
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    *sum = sum.mla(win[t][i], taps[t][i]);
+                }
             }
-            i += 1;
+            let dst: &mut [S; 8] = out[r * out_stride..].first_chunk_mut().expect("8 samples");
+            for i in 0..8 {
+                dst[i] = S::from_i16(((sums[i] >> shift) as i16).max(0).min(max));
+            }
         }
-        Taps8(taps)
     };
+    if size_of::<S>() == 1 || shift == 11 {
+        run(11, out);
+    } else {
+        run(9, out);
+    }
+}
+
+/// [`warp_vertical_raw`] where `gamma` is 0.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn warp_vertical_same_raw(
+    rows: &[[i16; 8]; 15],
+    s: i32,
+    delta: i32,
+    round: i32,
+    out: &mut [i16],
+    out_stride: usize,
+) {
     let mut s = s + 512;
-    for (out, rows) in out.iter_mut().zip(rows.windows(8)) {
-        let taps = &TAPS.0[(s >> 10 & 255) as usize];
+    for (r, win) in rows.windows(8).enumerate() {
+        let taps = &WARP_TAPS8.0[(s >> 10 & 255) as usize];
         s += delta;
         let mut sums = [round; 8];
         for t in 0..8 {
             for (i, sum) in sums.iter_mut().enumerate() {
-                *sum = sum.mla(rows[t][i], taps[t][i]);
+                *sum = sum.mla(win[t][i], taps[t][i]);
             }
         }
+        let dst: &mut [i16; 8] = out[r * out_stride..].first_chunk_mut().expect("8 samples");
         for i in 0..8 {
-            out[i] = sums[i].shift(0, shift);
+            dst[i] = (sums[i] >> 7) as i16;
         }
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(never)]
+fn warp_vertical_same_pixels<S: Sample>(
+    rows: &[[i16; 8]; 15],
+    s: i32,
+    delta: i32,
+    (round, shift): (i32, u32),
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let max = if size_of::<S>() == 1 { 255 } else { max };
+    let mut s = s + 512;
+    for (r, win) in rows.windows(8).enumerate() {
+        let taps = &WARP_TAPS[(s >> 10 & 255) as usize];
+        s += delta;
+        let mut row = [[0i16; 8]; 1];
+        vertical_by::<8, 8, 8>(win, taps, round, shift, &mut row);
+        let dst: &mut [S; 8] = out[r * out_stride..].first_chunk_mut().expect("8 samples");
+        for i in 0..8 {
+            dst[i] = S::from_i16(row[0][i].max(0).min(max));
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+#[inline(never)]
+fn warp_vertical_same_raw(
+    rows: &[[i16; 8]; 15],
+    s: i32,
+    delta: i32,
+    round: i32,
+    out: &mut [i16],
+    out_stride: usize,
+) {
+    let mut s = s + 512;
+    for (r, win) in rows.windows(8).enumerate() {
+        let taps = &WARP_TAPS[(s >> 10 & 255) as usize];
+        s += delta;
+        let mut row = [[0i16; 8]; 1];
+        vertical_by::<8, 8, 8>(win, taps, round, 7, &mut row);
+        let dst: &mut [i16; 8] = out[r * out_stride..].first_chunk_mut().expect("8 samples");
+        *dst = row[0];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 /// [`warp_vertical`] where `gamma` is 0: every column has the same filters. From rows.
 #[inline(never)]
 fn warp_vertical_same(
@@ -479,7 +646,8 @@ pub(crate) struct Scratch<S: Sample> {
     pub window: Vec<S>,
     /// What the first pass of a filter leaves to the second.
     first: Vec<i16>,
-    /// A block before it is stored as samples.
+    /// A block before it is stored as samples (used on x86-64).
+    #[cfg(target_arch = "x86_64")]
     block: Vec<i16>,
     warp: WarpScratch<S>,
 }
@@ -492,6 +660,7 @@ struct WarpScratch<S: Sample> {
     centered: [[S::Centered; 16]; 16],
     columns: [[i16; 16]; 8],
     first: [[i16; 8]; 15],
+    #[cfg(target_arch = "x86_64")]
     rows: [[i16; 8]; 8],
 }
 
@@ -534,9 +703,11 @@ pub(crate) trait Kind<S: Sample> {
     /// From a value after both rounds.
     fn rounded(v: i32, max: i16) -> Self::Out;
     /// Stores values after both rounds less [`Self::BIAS`].
+    #[cfg(target_arch = "x86_64")]
     fn put(rows: &[[i16; 8]; 8], max: i16, out: &mut [Self::Out], out_stride: usize);
     /// `block( rows )` fills the rows of a `W` samples wide block, `h` of them, with values after
     /// both rounds less [`Self::BIAS`].
+    #[cfg(target_arch = "x86_64")]
     fn store<const W: usize>(
         size: (usize, usize),
         max: i16,
@@ -544,6 +715,57 @@ pub(crate) trait Kind<S: Sample> {
         out_stride: usize,
         buf: &mut Vec<i16>,
         block: impl FnOnce(&mut [[i16; W]]),
+    );
+    /// One-pass filter along rows or columns, straight into `out`.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn filter_samples<const W: usize, const DOWN: bool>(
+        src: (&[S], usize),
+        taps: &Taps,
+        round: i32,
+        shift: u32,
+        size: (usize, usize),
+        max: i16,
+        out: &mut [Self::Out],
+        out_stride: usize,
+    );
+    /// Vertical second pass of a 2D filter, straight into `out`.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn vertical<const W: usize, const N: usize, const T: usize>(
+        rows: &[[i16; W]],
+        taps: &[i8; T],
+        round: i32,
+        shift: u32,
+        size: (usize, usize),
+        max: i16,
+        out: &mut [Self::Out],
+        out_stride: usize,
+    );
+    /// Vertical warp pass, straight into `out`.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn warp_vertical(
+        columns: &[[i16; 16]; 8],
+        s: i32,
+        gamma: i32,
+        delta: i32,
+        round_shift: (i32, u32),
+        max: i16,
+        out: &mut [Self::Out],
+        out_stride: usize,
+    );
+    /// Vertical warp pass where `gamma == 0`, straight into `out`.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn warp_vertical_same(
+        rows: &[[i16; 8]; 15],
+        s: i32,
+        delta: i32,
+        round_shift: (i32, u32),
+        max: i16,
+        out: &mut [Self::Out],
+        out_stride: usize,
     );
     /// A block that is not filtered.
     fn copy<const W: usize>(
@@ -570,10 +792,12 @@ impl<S: Sample> Kind<S> for Pixels {
     fn rounded(v: i32, max: i16) -> S {
         S::from_i32_clamped(v, i32::from(max))
     }
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn put(rows: &[[i16; 8]; 8], max: i16, out: &mut [S], out_stride: usize) {
         store_pixels(rows, 8, max, out, out_stride);
     }
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn store<const W: usize>(
         (w, h): (usize, usize),
@@ -587,6 +811,61 @@ impl<S: Sample> Kind<S> for Pixels {
         block(rows);
         store_pixels(rows, w, max, out, out_stride);
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn filter_samples<const W: usize, const DOWN: bool>(
+        src: (&[S], usize),
+        taps: &Taps,
+        round: i32,
+        _shift: u32,
+        size: (usize, usize),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        filter_samples_pixels::<S, W, DOWN>(src, taps, round, size, max, out, out_stride);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn vertical<const W: usize, const N: usize, const T: usize>(
+        rows: &[[i16; W]],
+        taps: &[i8; T],
+        round: i32,
+        shift: u32,
+        size: (usize, usize),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        vertical_pixels::<S, W, N, T>(rows, taps, round, shift, size, max, out, out_stride);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn warp_vertical(
+        columns: &[[i16; 16]; 8],
+        s: i32,
+        gamma: i32,
+        delta: i32,
+        round_shift: (i32, u32),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        warp_vertical_pixels(columns, s, gamma, delta, round_shift, max, out, out_stride);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn warp_vertical_same(
+        rows: &[[i16; 8]; 15],
+        s: i32,
+        delta: i32,
+        round_shift: (i32, u32),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        warp_vertical_same_pixels(rows, s, delta, round_shift, max, out, out_stride);
+    }
     /// Out of line, as `average_w()`.
     #[inline(never)]
     fn copy<const W: usize>(
@@ -597,11 +876,14 @@ impl<S: Sample> Kind<S> for Pixels {
         out: &mut [S],
         out_stride: usize,
     ) {
-        for (out, row) in out.chunks_mut(out_stride).zip(src.chunks(stride)).take(h) {
-            if w < W {
+        for r in 0..h {
+            let row = &src[r * stride..];
+            let out = &mut out[r * out_stride..];
+            if W == 4 && w < W {
                 out[..w].copy_from_slice(&row[..w]);
             } else {
-                out[..W].copy_from_slice(&row[..W]);
+                *out.first_chunk_mut::<W>().expect("W samples") =
+                    *row.first_chunk::<W>().expect("W samples");
             }
         }
     }
@@ -617,12 +899,14 @@ impl<S: Sample> Kind<S> for Raw {
     fn rounded(v: i32, _: i16) -> i16 {
         (v - S::BIAS) as i16
     }
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn put(rows: &[[i16; 8]; 8], _: i16, out: &mut [i16], out_stride: usize) {
         for (out, row) in out.chunks_mut(out_stride).zip(rows) {
             out[..8].copy_from_slice(row);
         }
     }
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn store<const W: usize>(
         (_, h): (usize, usize),
@@ -634,6 +918,73 @@ impl<S: Sample> Kind<S> for Raw {
     ) {
         // The blocks of a compound are packed, and at least 4 samples wide.
         block(&mut out.as_chunks_mut::<W>().0[..h]);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn filter_samples<const W: usize, const DOWN: bool>(
+        src: (&[S], usize),
+        taps: &Taps,
+        round: i32,
+        shift: u32,
+        (_, h): (usize, usize),
+        _: i16,
+        out: &mut [i16],
+        _: usize,
+    ) {
+        filter_samples::<S, W, DOWN>(
+            src,
+            taps,
+            round,
+            shift,
+            &mut out.as_chunks_mut::<W>().0[..h],
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn vertical<const W: usize, const N: usize, const T: usize>(
+        rows: &[[i16; W]],
+        taps: &[i8; T],
+        round: i32,
+        shift: u32,
+        (_, h): (usize, usize),
+        _: i16,
+        out: &mut [i16],
+        _: usize,
+    ) {
+        vertical::<W, N, T>(
+            rows,
+            taps,
+            round,
+            shift,
+            &mut out.as_chunks_mut::<W>().0[..h],
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn warp_vertical(
+        columns: &[[i16; 16]; 8],
+        s: i32,
+        gamma: i32,
+        delta: i32,
+        (round, _): (i32, u32),
+        _: i16,
+        out: &mut [i16],
+        out_stride: usize,
+    ) {
+        warp_vertical_raw(columns, s, gamma, delta, round, out, out_stride);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    fn warp_vertical_same(
+        rows: &[[i16; 8]; 15],
+        s: i32,
+        delta: i32,
+        (round, _): (i32, u32),
+        _: i16,
+        out: &mut [i16],
+        out_stride: usize,
+    ) {
+        warp_vertical_same_raw(rows, s, delta, round, out, out_stride);
     }
     fn copy<const W: usize>(
         src: &[S],
@@ -661,6 +1012,7 @@ pub(crate) fn at_least<T: Copy + Default>(buf: &mut Vec<T>, len: usize) -> &mut 
     &mut buf[..len]
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn store_pixels<S: Sample, const W: usize>(
     rows: &[[i16; W]],
@@ -693,8 +1045,8 @@ fn widen<S: Sample, const W: usize>(
     bias: i32,
     out: &mut [[i16; W]],
 ) {
-    for (out, row) in out.iter_mut().zip(src.chunks(stride)) {
-        let row: &[S; W] = row.first_chunk().expect("W samples");
+    for (r, out) in out.iter_mut().enumerate() {
+        let row: &[S; W] = src[r * stride..].first_chunk().expect("W samples");
         for (out, v) in out.iter_mut().zip(row) {
             *out = (v.to_i16() << shift).wrapping_sub(bias as i16);
         }
@@ -767,14 +1119,14 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
     #[cfg(not(target_arch = "x86_64"))]
     {
         let start = S::Acc::new(round);
-        // The shifts of 8-bit samples: before a vertical filter, and of one filter alone.
+        // The shifts of 8-bit and 10-bit samples: before a vertical filter (2), and of one filter alone (6).
         match shift {
-            2 if size_of::<S>() == 1 => {
+            2 => {
                 filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
                     filter_row::<S, W, T, SIGNS>(v, &taps, start, 2, out);
                 });
             }
-            6 if size_of::<S>() == 1 => {
+            6 => {
                 filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
                     filter_row::<S, W, T, SIGNS>(v, &taps, start, 6, out);
                 });
@@ -786,6 +1138,96 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
             }
         }
     }
+}
+
+/// [`filter`] writing clamped samples straight to `out` (one-pass `Pixels` shift is always 6).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn filter_pixels<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
+    src: &[S],
+    stride: usize,
+    taps: &[u8; 8],
+    round: i32,
+    (w, h): (usize, usize),
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let taps = *middle::<_, T>(taps);
+    let start = S::Acc::new(round);
+    let max = if size_of::<S>() == 1 { 255 } else { max };
+    #[inline(always)]
+    fn write_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
+        v: &[&[S; W]; T],
+        taps: &[u8; T],
+        start: S::Acc,
+        max: i16,
+        dst: &mut [S; W],
+    ) {
+        for i in 0..W {
+            let mut sum = start;
+            for t in 0..T {
+                let minus = SIGNS >> (t + (8 - T) / 2) & 1 != 0;
+                sum = v[t][i].mla(sum, taps[t], minus);
+            }
+            dst[i] = S::from_i16(sum.shift(0, 6).max(0).min(max));
+        }
+    }
+    if DOWN {
+        let row = |r: usize| src.get(r * stride..).and_then(|row| row.first_chunk());
+        let mut v: [&[S; W]; T] = std::array::from_fn(|t| row(t).expect("T - 1 more rows"));
+        for r in 0..h {
+            if W == 4 && w < W {
+                let mut tmp = [S::ZERO; W];
+                write_row::<S, W, T, SIGNS>(&v, &taps, start, max, &mut tmp);
+                out[r * out_stride..][..w].copy_from_slice(&tmp[..w]);
+            } else {
+                let dst: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("W samples");
+                write_row::<S, W, T, SIGNS>(&v, &taps, start, max, dst);
+            }
+            if let Some(next) = row(r + T) {
+                v.copy_within(1.., 0);
+                v[T - 1] = next;
+            }
+        }
+    } else {
+        for r in 0..h {
+            let row = &src[r * stride..][..W + T - 1];
+            let v = std::array::from_fn(|t| row[t..].first_chunk().expect("T - 1 more samples"));
+            if W == 4 && w < W {
+                let mut tmp = [S::ZERO; W];
+                write_row::<S, W, T, SIGNS>(&v, &taps, start, max, &mut tmp);
+                out[r * out_stride..][..w].copy_from_slice(&tmp[..w]);
+            } else {
+                let dst: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("W samples");
+                write_row::<S, W, T, SIGNS>(&v, &taps, start, max, dst);
+            }
+        }
+    }
+}
+
+/// [`filter_pixels()`] with the kernel for `taps`.
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn filter_samples_pixels<S: Sample, const W: usize, const DOWN: bool>(
+    (src, stride): (&[S], usize),
+    taps: &Taps,
+    round: i32,
+    size: (usize, usize),
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let kernel = match (taps.long, taps.signs) {
+        (8, _) => filter_pixels::<S, W, 8, SHARP, DOWN>,
+        (6, SHARP) => filter_pixels::<S, W, 6, SHARP, DOWN>,
+        (6, SMOOTH) => filter_pixels::<S, W, 6, SMOOTH, DOWN>,
+        (6, _) => filter_pixels::<S, W, 6, POSITIVE, DOWN>,
+        (_, SHARP) => filter_pixels::<S, W, 4, SHARP, DOWN>,
+        _ => filter_pixels::<S, W, 4, POSITIVE, DOWN>,
+    };
+    kernel(src, stride, &taps.sizes, round, size, max, out, out_stride);
 }
 
 /// Calls `row` with the samples of each row of `out`: those of each of the `T` taps.
@@ -838,18 +1280,82 @@ fn filter_samples<S: Sample, const W: usize, const DOWN: bool>(
 /// A filter along columns of what one along rows made, `N` at a time: the sums of the half taps
 /// `taps` and of `round`, shifted by `shift`.
 #[inline(never)]
-fn vertical<S: Sample, const W: usize, const N: usize, const T: usize>(
+fn vertical<const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: &[i8; T],
     round: i32,
     shift: u32,
     out: &mut [[i16; W]],
 ) {
-    // The shifts of 8-bit samples.
+    // The shifts of 8-bit and 10-bit samples.
     match shift {
-        10 if size_of::<S>() == 1 => vertical_by::<W, N, T>(rows, taps, round, 10, out),
-        6 if size_of::<S>() == 1 => vertical_by::<W, N, T>(rows, taps, round, 6, out),
+        10 => vertical_by::<W, N, T>(rows, taps, round, 10, out),
+        6 => vertical_by::<W, N, T>(rows, taps, round, 6, out),
         _ => vertical_by::<W, N, T>(rows, taps, round, shift, out),
+    }
+}
+
+/// [`vertical`] writing clamped samples straight to `out`.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn vertical_pixels<S: Sample, const W: usize, const N: usize, const T: usize>(
+    rows: &[[i16; W]],
+    taps: &[i8; T],
+    round: i32,
+    shift: u32,
+    (w, h): (usize, usize),
+    max: i16,
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let max = if size_of::<S>() == 1 { 255 } else { max };
+    #[inline(always)]
+    fn run<S: Sample, const W: usize, const N: usize, const T: usize>(
+        rows: &[[i16; W]],
+        taps: &[i8; T],
+        round: i32,
+        shift: u32,
+        (w, h): (usize, usize),
+        max: i16,
+        out: &mut [S],
+        out_stride: usize,
+    ) {
+        let taps = taps.map(i16::from);
+        for (r, win) in rows.windows(T).take(h).enumerate() {
+            let win: &[[i16; W]; T] = win.try_into().expect("T rows");
+            if W == 4 && w < W {
+                let mut acc = [round; 4];
+                for t in 0..T {
+                    for i in 0..4 {
+                        acc[i] = acc[i].mla(win[t][i], taps[t]);
+                    }
+                }
+                let dst = &mut out[r * out_stride..][..w];
+                for i in 0..w {
+                    dst[i] = S::from_i16(((acc[i] >> shift) as i16).max(0).min(max));
+                }
+                continue;
+            }
+            let dst: &mut [S; W] = out[r * out_stride..].first_chunk_mut().expect("W samples");
+            for (k, dst) in dst.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+                let mut acc = [round; N];
+                for t in 0..T {
+                    let v: &[i16; N] = &win[t].as_chunks().0[k];
+                    for i in 0..N {
+                        acc[i] = acc[i].mla(v[i], taps[t]);
+                    }
+                }
+                for i in 0..N {
+                    dst[i] = S::from_i16(((acc[i] >> shift) as i16).max(0).min(max));
+                }
+            }
+        }
+    }
+    if size_of::<S>() == 1 || shift == 10 {
+        run::<S, W, N, T>(rows, taps, round, 10, (w, h), max, out, out_stride);
+    } else {
+        run::<S, W, N, T>(rows, taps, round, 8, (w, h), max, out, out_stride);
     }
 }
 
@@ -1061,7 +1567,7 @@ mod pairs {
 
 /// A filter of `Subpel_Filters`, and what each block would find out about it again.
 #[derive(Clone, Copy)]
-struct Taps {
+pub(crate) struct Taps {
     /// The taps, which are all even, halved.
     half: [i8; 8],
     sizes: [u8; 8],
@@ -1162,6 +1668,7 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
     let Scratch {
         window,
         first,
+        #[cfg(target_arch = "x86_64")]
         block,
         ..
     } = scratch;
@@ -1187,21 +1694,41 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
             if one_shift + 1 > d.round0 {
                 round += round0;
             }
+            let round = round - (K::BIAS << one_shift);
+            #[cfg(target_arch = "x86_64")]
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                let round = round - (K::BIAS << one_shift);
                 for rows in src.by_band(y, h) {
                     let y = y + rows.start as i32;
                     let src = src.window(x_left, y, cols, rows.len(), window);
                     filter_samples::<S, W, false>(src, taps_h, round, one_shift, &mut out[rows]);
                 }
             });
+            #[cfg(not(target_arch = "x86_64"))]
+            for rows in src.by_band(y, h) {
+                let y = y + rows.start as i32;
+                let src = src.window(x_left, y, cols, rows.len(), window);
+                let out = &mut out[rows.start * out_stride..];
+                K::filter_samples::<W, false>(
+                    src,
+                    taps_h,
+                    round,
+                    one_shift,
+                    (w, rows.len()),
+                    max,
+                    out,
+                    out_stride,
+                );
+            }
         }
         (false, true) => {
+            let round = (1 << (one_shift - 1)) - (K::BIAS << one_shift);
+            let src = src.window(x, y_above, W, rows, window);
+            #[cfg(target_arch = "x86_64")]
             K::store::<W>(size, max, out, out_stride, block, |out| {
-                let round = (1 << (one_shift - 1)) - (K::BIAS << one_shift);
-                let src = src.window(x, y_above, W, rows, window);
                 filter_samples::<S, W, true>(src, taps_v, round, one_shift, out);
             });
+            #[cfg(not(target_arch = "x86_64"))]
+            K::filter_samples::<W, true>(src, taps_v, round, one_shift, size, max, out, out_stride);
         }
         (true, true) => {
             let filtered = at_least(first, W * rows).as_chunks_mut::<W>().0;
@@ -1216,14 +1743,46 @@ fn translate_w<S: Sample, K: Kind<S>, const W: usize, const N: usize>(
                     &mut filtered[rows],
                 );
             }
-            K::store::<W>(size, max, out, out_stride, block, |out| {
-                let round = (1 << (shift1 - 1)) - (K::BIAS << shift1);
-                match long_v {
-                    8 => vertical::<S, W, N, 8>(filtered, &taps_v.half, round, shift1, out),
-                    6 => vertical::<S, W, N, 6>(filtered, middle(&taps_v.half), round, shift1, out),
-                    _ => vertical::<S, W, N, 4>(filtered, middle(&taps_v.half), round, shift1, out),
-                }
+            let round = (1 << (shift1 - 1)) - (K::BIAS << shift1);
+            #[cfg(target_arch = "x86_64")]
+            K::store::<W>(size, max, out, out_stride, block, |out| match long_v {
+                8 => vertical::<W, N, 8>(filtered, &taps_v.half, round, shift1, out),
+                6 => vertical::<W, N, 6>(filtered, middle(&taps_v.half), round, shift1, out),
+                _ => vertical::<W, N, 4>(filtered, middle(&taps_v.half), round, shift1, out),
             });
+            #[cfg(not(target_arch = "x86_64"))]
+            match long_v {
+                8 => K::vertical::<W, N, 8>(
+                    filtered,
+                    &taps_v.half,
+                    round,
+                    shift1,
+                    size,
+                    max,
+                    out,
+                    out_stride,
+                ),
+                6 => K::vertical::<W, N, 6>(
+                    filtered,
+                    middle(&taps_v.half),
+                    round,
+                    shift1,
+                    size,
+                    max,
+                    out,
+                    out_stride,
+                ),
+                _ => K::vertical::<W, N, 4>(
+                    filtered,
+                    middle(&taps_v.half),
+                    round,
+                    shift1,
+                    size,
+                    max,
+                    out,
+                    out_stride,
+                ),
+            }
         }
     }
 }
@@ -1248,6 +1807,7 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
         centered,
         columns,
         first,
+        #[cfg(target_arch = "x86_64")]
         rows,
     } = warp;
     let shift = K::round1(d);
@@ -1266,23 +1826,46 @@ pub(crate) fn warp<S: Sample, K: Kind<S>>(
             for run in src.by_band(iy4 - 7, 15) {
                 let (y, h) = (iy4 - 7 + run.start as i32, run.len());
                 let (samples, stride) = src.window(ix4 - 7, y, 16, h, window);
-                for (out, row) in centered[run].iter_mut().zip(samples.chunks(stride)) {
-                    let row: &[S; 16] = row.first_chunk().expect("16 samples");
-                    *out = row.map(Lanes::centered);
+                for r in 0..h {
+                    let row: &[S; 16] = samples[r * stride..].first_chunk().expect("16 samples");
+                    centered[run.start + r] = row.map(Lanes::centered);
                 }
             }
             let sh = sx4 - 7 * beta - 4 * alpha;
             let sv = sy4 - 4 * delta - 4 * gamma;
-            if beta == 0 && gamma == 0 {
-                let round0 = (1 << (d.round0 - 1), d.round0);
-                warp_horizontal_same::<S>(centered, sh, alpha, round0, first);
-                warp_vertical_same(first, sv, delta, (round, shift), rows);
-            } else {
-                warp_horizontal::<S>(centered, sh, alpha, beta, d.round0, columns);
-                warp_vertical(columns, sv, gamma, delta, (round, shift), rows);
-            }
             let out = &mut out[y8 * out_stride + x8..];
-            K::put(rows, d.max, out, out_stride);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if beta == 0 && gamma == 0 {
+                    let round0 = (1 << (d.round0 - 1), d.round0);
+                    warp_horizontal_same::<S>(centered, sh, alpha, round0, first);
+                    warp_vertical_same(first, sv, delta, (round, shift), rows);
+                } else {
+                    warp_horizontal::<S>(centered, sh, alpha, beta, d.round0, columns);
+                    warp_vertical(columns, sv, gamma, delta, (round, shift), rows);
+                }
+                K::put(rows, d.max, out, out_stride);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                if beta == 0 && gamma == 0 {
+                    let round0 = (1 << (d.round0 - 1), d.round0);
+                    warp_horizontal_same::<S>(centered, sh, alpha, round0, first);
+                    K::warp_vertical_same(first, sv, delta, (round, shift), d.max, out, out_stride);
+                } else {
+                    warp_horizontal::<S>(centered, sh, alpha, beta, d.round0, columns);
+                    K::warp_vertical(
+                        columns,
+                        sv,
+                        gamma,
+                        delta,
+                        (round, shift),
+                        d.max,
+                        out,
+                        out_stride,
+                    );
+                }
+            }
         }
     }
 }
@@ -1357,8 +1940,8 @@ fn average_w<S: Sample, const W: usize>(
     let d = d.known::<S>();
     let round = (S::BIAS + (1 << (d.post - 1))) as i16;
     let ab = a.as_chunks::<W>().0.iter().zip(b.as_chunks::<W>().0);
-    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
-        let out = out.first_chunk_mut::<W>().expect("a row");
+    for (r, (a, b)) in ab.enumerate() {
+        let out = out[r * out_stride..].first_chunk_mut::<W>().expect("a row");
         for i in 0..W {
             // The two rounds of a halving sum give those of the whole; what saturates is over `max`.
             let half = ((i32::from(a[i]) + i32::from(b[i])) >> 1) as i16;
@@ -1445,14 +2028,14 @@ fn rows<S>(
             match w {
                 $($w => {
                     let ab = a.as_chunks::<$w>().0.iter().zip(b.as_chunks::<$w>().0);
-                    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
-                        f(a, b, out.first_chunk_mut::<$w>().expect("a row"));
+                    for (r, (a, b)) in ab.enumerate() {
+                        f(a, b, out[r * out_stride..].first_chunk_mut::<$w>().expect("a row"));
                     }
                 })*
                 _ => {
                     let ab = a.chunks_exact(w).zip(b.chunks_exact(w));
-                    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
-                        f(a, b, &mut out[..w]);
+                    for (r, (a, b)) in ab.enumerate() {
+                        f(a, b, &mut out[r * out_stride..][..w]);
                     }
                 }
             }
