@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use crate::Error;
 use crate::cdf_tables::Cdfs;
@@ -266,9 +266,8 @@ impl PainterSlot for u16 {
     }
 }
 
-/// Memory of the last frames for the next one, which writes all of it: clearing it took as long as a
-/// copy of the picture.
-/// What a 1-thread decoder keeps between frames to reuse allocations.
+/// Memory of the last frames, or of the last tiles, for the next ones, which write all of it:
+/// clearing it took as long as a copy of the picture.
 #[derive(Default)]
 struct Spare {
     /// Those of the last frame that left the reference slots.
@@ -347,6 +346,19 @@ impl Spare {
         if !v.is_empty() {
             *slot = std::mem::take(v);
         }
+    }
+
+    /// Keeps the memory of a state that is over.
+    fn keep<S: Sample>(&mut self, f: &mut FrameState<'_, S>) {
+        Self::put(&mut self.units, &mut f.units);
+        Self::put(&mut self.tx_sizes, &mut f.tx_sizes);
+        Self::put(&mut self.uv_modes, &mut f.uv_modes);
+        Self::put(&mut self.segment_ids, &mut f.segment_ids);
+        Self::put(&mut self.lf_levels, &mut f.lf_levels);
+        Self::put(&mut self.lf_sizes[0], &mut f.lf_sizes[0]);
+        Self::put(&mut self.lf_sizes[1], &mut f.lf_sizes[1]);
+        Self::put(&mut self.cdef_idx, &mut f.cdef_idx);
+        Self::put(&mut self.cdef_noskip, &mut f.cdef_noskip);
     }
 
     /// The memory of a plane for `len` samples, of any value.
@@ -529,6 +541,36 @@ struct RefFrame {
     intra: bool,
     /// `SavedOrderHints`.
     order_hints: [u32; 8],
+    /// Where its samples go once nothing refers to it.
+    stash: Weak<Stash>,
+}
+
+/// Memory of what is over, for the next frames, which write all of it: new memory costs a page fault
+/// every few rows.
+#[derive(Default)]
+struct Stash {
+    /// Samples of frames that nothing refers to any more.
+    bands: Mutex<Vec<SamplePlanes>>,
+    tiles: Mutex<Vec<Spare>>,
+    /// Of what the filters need of the blocks of a row.
+    rows: Mutex<Vec<Spare>>,
+    /// Lists of changes, empty.
+    moves: Mutex<Vec<paint::Moves>>,
+    batches: Mutex<Vec<paint::Batch>>,
+}
+
+impl Drop for RefFrame {
+    fn drop(&mut self) {
+        if let Some(stash) = self.stash.upgrade() {
+            let bands = self.bands.iter_mut().filter_map(OnceLock::take);
+            lock(&stash.bands).extend(bands);
+        }
+    }
+}
+
+/// Locks `part`, which no task keeps for long.
+fn lock<T>(part: &Mutex<T>) -> MutexGuard<'_, T> {
+    part.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Units of 8×8 samples next to each other whose block keeps a motion vector.
@@ -577,6 +619,7 @@ impl RefFrame {
             mi_cols: fh.mi_cols as usize,
             intra: fh.is_intra(),
             order_hints,
+            stash: Weak::new(),
         }
     }
 
@@ -826,17 +869,9 @@ fn decode_coded_typed<S: PainterSlot>(
         }
     }
     f.save_symbols(out, saved.or(initial_cdfs));
-    Spare::put(&mut spare.units, &mut f.units);
-    Spare::put(&mut spare.tx_sizes, &mut f.tx_sizes);
-    Spare::put(&mut spare.uv_modes, &mut f.uv_modes);
-    Spare::put(&mut spare.segment_ids, &mut f.segment_ids);
     S::put_painter(&mut spare.painter, paint);
     f.apply_filters(1);
-    Spare::put(&mut spare.lf_levels, &mut f.lf_levels);
-    Spare::put(&mut spare.lf_sizes[0], &mut f.lf_sizes[0]);
-    Spare::put(&mut spare.lf_sizes[1], &mut f.lf_sizes[1]);
-    Spare::put(&mut spare.cdef_idx, &mut f.cdef_idx);
-    Spare::put(&mut spare.cdef_noskip, &mut f.cdef_noskip);
+    spare.keep(&mut f);
     Ok(f.picture())
 }
 
@@ -1062,6 +1097,17 @@ struct LrUnit {
     sgr_xqd: [i32; 2],
 }
 
+/// Planes to use again: those of another sample width are of no use.
+fn owned_planes<S: Sample>(planes: SamplePlanes) -> Vec<Vec<S>> {
+    let planes: Box<dyn Any> = match planes {
+        SamplePlanes::U8(planes) => Box::new(planes),
+        SamplePlanes::U16(planes) => Box::new(planes),
+    };
+    planes
+        .downcast()
+        .map_or_else(|_| Vec::new(), |planes| *planes)
+}
+
 #[allow(clippy::too_many_arguments)] // The format, the area, then memory to use again.
 fn alloc_area_planes<S: Sample>(
     num_planes: usize,
@@ -1073,14 +1119,7 @@ fn alloc_area_planes<S: Sample>(
     area_cols: &std::ops::Range<usize>,
     spare: Option<SamplePlanes>,
 ) -> Vec<Plane<S>> {
-    let spare: Option<Box<dyn Any>> = spare.map(|planes| match planes {
-        SamplePlanes::U8(planes) => Box::new(planes) as _,
-        SamplePlanes::U16(planes) => Box::new(planes) as _,
-    });
-    // Those of another sample width are of no use.
-    let mut spare: Vec<Vec<S>> = spare
-        .and_then(|planes| planes.downcast().ok())
-        .map_or_else(Vec::new, |planes| *planes);
+    let mut spare = spare.map_or_else(Vec::new, owned_planes);
     (0..num_planes)
         .map(|p| {
             let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
@@ -1227,6 +1266,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         cdfs: Option<Arc<Cdfs>>,
         area_rows: std::ops::Range<usize>,
         area_cols: std::ops::Range<usize>,
+        spare: &mut Spare,
     ) -> Self {
         let (mi_rows, mi_cols) = (fh.mi_rows as usize, fh.mi_cols as usize);
         let mi_stride = area_cols.len().next_multiple_of(32);
@@ -1274,12 +1314,16 @@ impl<'h, S: Sample> FrameState<'h, S> {
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
-            cdef_idx: vec![-1; cdef_units],
-            cdef_noskip: vec![0; cdef_units],
-            lf_levels: vec![[0; 4]; level_units],
+            cdef_idx: Spare::filled(&mut spare.cdef_idx, cdef_units, -1),
+            cdef_noskip: Spare::filled(&mut spare.cdef_noskip, cdef_units, 0),
+            lf_levels: Spare::reuse(&mut spare.lf_levels, level_units, [0; 4]),
             lf_sizes: [
-                vec![0; if deblocks { units } else { 0 }],
-                vec![0; if deblocks_uv { units >> sub_y } else { 0 }],
+                Spare::reuse(&mut spare.lf_sizes[0], if deblocks { units } else { 0 }, 0),
+                Spare::reuse(
+                    &mut spare.lf_sizes[1],
+                    if deblocks_uv { units >> sub_y } else { 0 },
+                    0,
+                ),
             ],
             lr_units: Default::default(),
             lr_written: Vec::new(),
@@ -1402,7 +1446,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
     }
 
     /// An empty state for a tile: see `with_area()`.
-    fn tile_state(&self, tile: &Tile<'h>, rolls: bool) -> Self {
+    fn tile_state(&self, tile: &Tile<'h>, rolls: bool, spare: &mut Spare) -> Self {
         let info = &self.fh.tile_info;
         let (row, col) = (tile.row as usize, tile.col as usize);
         let at = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
@@ -1414,7 +1458,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             at(&info.mi_col_starts, col),
             false,
             rolls,
-            &mut Spare::default(),
+            spare,
         );
         // Whole-frame unit tables in every tile multiplied memory by the tile count.
         t.lr_units = Default::default();
@@ -1568,7 +1612,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
         });
         let (start, cols) = (16 * at, self.mi_col_end - self.mi_col0);
         let end = (start + 16).min(self.mi_rows);
-        let mut mvs: Vec<SavedMvs> = Vec::new();
+        let mut mvs: Vec<SavedMvs> = Vec::with_capacity(cols);
         for (row, y) in (start + 1..end).step_by(2).enumerate() {
             let units = &self.units[(y - self.mi_row0) * self.mi_stride..][..cols];
             let mut x = 1;
@@ -1831,7 +1875,7 @@ struct TileDecoder<'h, S: Sample = u16> {
     /// Precomputed `relative_dist(order_hints[r], order_hint).abs()` per reference.
     ref_dist_abs: [i32; 8],
     /// Precomputed `(FwdWeight, BckWeight)` per `(ref0, ref1)` pair.
-    dist_weights: [[(i32, i32); 8]; 8],
+    dist_weights: [[(u8, u8); 8]; 8],
     /// Bitmask of references whose `gm_type > TRANSLATION`.
     gm_warped: u8,
     /// See `global_warps()`.
@@ -2228,8 +2272,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         }
     }
 
-    /// `decode_tile()`; returns the state, the tile's final CDFs and the painter, for the next tile,
-    /// returning scratch buffers to `spare`.
+    /// `decode_tile()`; returns what [`into_spare`](Self::into_spare) does.
     #[allow(clippy::type_complexity)] // What the decoder was made of.
     fn decode_to_spare(
         mut self,
@@ -2239,6 +2282,16 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         for r in (self.row_start..self.row_end).step_by(sb4) {
             self.decode_row(r, sb4)?;
         }
+        self.into_spare(spare)
+    }
+
+    /// Once all the rows are read: returns the state, the tile's final CDFs and the painter, for the
+    /// next tile, returning scratch buffers to `spare`.
+    #[allow(clippy::type_complexity)] // What the decoder was made of.
+    fn into_spare(
+        mut self,
+        spare: &mut Spare,
+    ) -> Result<(Box<FrameState<'h, S>>, Box<Cdfs>, Painter<S>), Error> {
         self.sd.finish()?;
         spare.levels = Some(self.levels);
         spare.nonzero = Some(self.nonzero);
