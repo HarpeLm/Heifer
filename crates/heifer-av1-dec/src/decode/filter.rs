@@ -1549,9 +1549,11 @@ fn edges_between<const SHIFT: u8>(
 }
 
 /// Whether all the blocks of a frame have the same levels, and all their transforms have edges:
-/// `lf_levels` is not needed. Intra frames only use the delta of `INTRA_FRAME`.
+/// `lf_levels` is not needed. Intra frames only use the delta of `INTRA_FRAME`, and frames without
+/// deblocking need no levels at all.
 pub(super) fn same_levels(fh: &FrameHeader) -> bool {
-    fh.is_intra() && !fh.delta_lf_present && !fh.segmentation.enabled
+    (fh.loop_filter.level[0] == 0 && fh.loop_filter.level[1] == 0)
+        || (fh.is_intra() && !fh.delta_lf_present && !fh.segmentation.enabled)
 }
 
 /// Whether [`block_levels`] gives U and V the same level in every block.
