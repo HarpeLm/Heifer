@@ -374,8 +374,18 @@ If you use `libheif-rs`'s `ImageEncoder`, the equivalent is
 
 ```rust
 use heifer::image_crate::HeifEncoder;
-use image::ImageEncoder;
+use image::{ExtendedColorType, ImageEncoder};
+
+let mut out = Vec::new();
+let mut encoder = HeifEncoder::with_options(&mut out, heifer::EncodeOptions::new());
+encoder.set_icc_profile(icc)?;
+encoder.set_exif_metadata(exif)?;
+encoder.write_image(&rgb, width, height, ExtendedColorType::Rgb8)?;
 ```
+
+It borrows the pixels, so prefer it to `encode_with_metadata` for large RGB images: the latter takes
+an `Image`, of 16-bit RGBA samples. For 16-bit RGB, give the samples as bytes in native order (e.g.
+`bytemuck::cast_slice(&rgb16)`) and `ExtendedColorType::Rgb16`.
 
 ## HDR gain maps
 
