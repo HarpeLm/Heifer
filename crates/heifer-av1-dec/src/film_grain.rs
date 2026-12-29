@@ -451,7 +451,7 @@ fn auto_regression(
     coeffs: &[i32],
     extra: &[i32],
     shift: u32,
-    (min, max): (i32, i32),
+    range: (i32, i32),
 ) {
     let width = grain.width;
     let (above, row) = grain.samples.split_at_mut(y * width);
@@ -466,16 +466,51 @@ fn auto_regression(
             *sum += i32::from(v) * c;
         }
     }
-    for (x, &sum) in sums.iter().enumerate() {
-        let left = &row[x + 3 - lag..x + 3];
-        let left: i32 = left
-            .iter()
-            .zip(on_left)
-            .map(|(&v, c)| i32::from(v) * c)
-            .sum();
-        let v = i32::from(row[x + 3]) + round2(sum + left, shift);
-        row[x + 3] = v.clamp(min, max) as i16;
+    match lag {
+        0 => add_from_left::<0>(row, sums, on_left, shift, range),
+        1 => add_from_left::<1>(row, sums, on_left, shift, range),
+        2 => add_from_left::<2>(row, sums, on_left, shift, range),
+        _ => add_from_left::<3>(row, sums, on_left, shift, range),
     }
+}
+
+/// Adds to the samples of a row, from the fourth on, their `sums` and the `LAG` samples on the left
+/// of each, which are known one after the other: they stay in registers.
+fn add_from_left<const LAG: usize>(
+    row: &mut [i16],
+    sums: &[i32],
+    coeffs: &[i32],
+    shift: u32,
+    (min, max): (i32, i32),
+) {
+    let coeffs: &[i32; LAG] = coeffs.first_chunk().expect("a coefficient per sample");
+    let (left, row) = row.split_at_mut(3);
+    let mut left: [i32; LAG] = std::array::from_fn(|i| i32::from(left[3 - LAG + i]));
+    for (v, &sum) in row.iter_mut().zip(sums) {
+        let sum = sum + left.iter().zip(coeffs).map(|(v, c)| v * c).sum::<i32>();
+        let new = (i32::from(*v) + round2(sum, shift)).clamp(min, max);
+        *v = new as i16;
+        left = std::array::from_fn(|i| left.get(i + 1).copied().unwrap_or(new));
+    }
+}
+
+/// `len` samples of white noise from the random numbers of `seed`, four at a time: the register
+/// already holds all the bits that the next four new ones come from.
+fn white_noise(seed: u16, len: usize, shift: u32) -> Vec<i16> {
+    let mut samples = vec![0; len.next_multiple_of(4)];
+    let mut register = u32::from(seed);
+    for four in samples.as_chunks_mut::<4>().0 {
+        let r = register;
+        let bits = (r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 15;
+        let all = r | bits << 16;
+        for (i, v) in four.iter_mut().enumerate() {
+            let noise = GAUSSIAN_SEQUENCE[(all >> (6 + i) & 2047) as usize];
+            *v = round2(i32::from(noise), shift) as i16;
+        }
+        register = all >> 4;
+    }
+    samples.truncate(len);
+    samples
 }
 
 /// The generate grain process (§7.18.3.3): white noise shaped by the auto-regressive filter.
@@ -500,20 +535,13 @@ fn generate_grain(
             .collect()
     };
     let white = |seed: u16, width: usize, height: usize, enabled: bool| {
-        let mut random = Random(seed);
-        Grain {
-            width,
-            samples: if enabled {
-                (0..width * height)
-                    .map(|_| {
-                        let v = i32::from(GAUSSIAN_SEQUENCE[random.next(11)]);
-                        round2(v, noise_shift) as i16
-                    })
-                    .collect()
-            } else {
-                vec![0; width * height]
-            },
-        }
+        let len = width * height;
+        let samples = if enabled {
+            white_noise(seed, len, noise_shift)
+        } else {
+            vec![0; len]
+        };
+        Grain { width, samples }
     };
 
     let has_luma = !grain.y_points.is_empty();
@@ -614,6 +642,17 @@ mod tests {
         assert_eq!(random.0, 0x8000);
         // r = 0x8000: bit = 0 (bit 12 is 0), r becomes 0x4000.
         assert_eq!(random.next(11), 0x4000 >> 5);
+    }
+
+    #[test]
+    fn white_noise_follows_the_random_numbers() {
+        for seed in [0, 1, 0x8000, 0xb524, 0xffff] {
+            let mut random = Random(seed);
+            let expected: Vec<i16> = (0..5986)
+                .map(|_| round2(GAUSSIAN_SEQUENCE[random.next(11)].into(), 2) as i16)
+                .collect();
+            assert_eq!(white_noise(seed, expected.len(), 2), expected);
+        }
     }
 
     fn grain() -> FilmGrain {
