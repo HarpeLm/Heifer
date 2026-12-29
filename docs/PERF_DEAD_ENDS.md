@@ -209,6 +209,23 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 |---|---|---|---|
 | `row_terms` en une passe (`color-02`) ; boucle 4:4:4 fusionnée (`color-03`) | -0,4 %, +2,2 % à 10 threads ; dans le bruit | | |
 
+## AV1, encodeur
+
+Taille : moyenne de quatre mesures à qualité égale (SSIM, SSIMULACRA2, PSNR de la luminance, RGB) sur 28 photos de réglage, `Medium`, 4:2:0. Calculs : instructions sur 1 thread. Essais du 29 décembre 2026.
+
+| Essai | Effet | Pourquoi | À refaire si |
+|---|---|---|---|
+| S'arrêter au bloc entier dès que son erreur est faible (0,005, 0,015 ou 0,05 fois le carré du pas) | taille +2,5, +8,4 ou +16 % ; calculs -11, -35 ou -65 % | l'erreur seule ne dit pas ce que quatre quarts gagneraient en bits | |
+| Abandonner les quarts dès que leur coût extrapolé dépasse 1,2 ou 1,05 fois celui du bloc entier | taille +2,3 ou +5,0 % ; calculs -12 ou -29 % | les quatre quarts d'un bloc sont trop différents | |
+| Ne pas essayer le bloc entier de 64×64, 32×32 ou 16×16 quand sa variance est grande | taille 0 à +0,1 % ; calculs -0 à -3 % | ces blocs s'arrêtent déjà à leur premier essai | |
+| Seuil d'arrêt d'un bloc vide doublé | 0 | | |
+| 7 modes de luminance au lieu de 13 ; 5 modes | taille +2,0 ou +3,7 % ; calculs -9 ou -15 % | | |
+| Sans les angles des modes ; seulement ±2 | taille +2,7 ou +0,6 % ; calculs -7 ou -3 % | | |
+| Sans le second mode candidat ; sans matrices de quantification | taille +0,1 ou +0,2 % ; calculs -1 % | | |
+| Sans treillis ; sans essai de l'ADST | taille +2,6 ou +0,6 % ; calculs -8 ou -5 % | | |
+| Demi-blocs avec le mode du bloc entier et `DC_PRED` seuls | taille +0,35 % ; calculs -7 % | pas mieux que d'essayer moins de demi-blocs | |
+| Hadamard du SATD par blocs de 8×4 (tableaux de 8, `from_fn`, `map` de tableaux) | temps total +1 à +9 % | `map` n'est pas intégrée, et LLVM ne garde pas de vecteurs entiers | non : la forme par lignes entières, sur 16 bits, est 1,5 à 2 fois plus rapide que l'ancienne |
+
 ## HEIC, décodeur
 
 | Essai | Effet | Pourquoi | À refaire si |
