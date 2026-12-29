@@ -805,7 +805,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         }
         let mut reading = lock(&self.reading);
         if let Some(state) = &mut reading.state {
-            if !state.skips.is_empty() {
+            if state.mi_row_end > state.mi_row0 {
                 state.merge(&tile.f);
             }
         } else {
