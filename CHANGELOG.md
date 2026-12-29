@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Changed**
+
+- **Faster AVIF encoding (`heifer-av1-enc`)**: `Medium`, the default, takes 35 to 40% less time on one thread for lossy still pictures: no block is cut in two halves any more, and it tries fewer chroma modes and transform sizes. At equal quality, files are on average 1.5% larger in 4:2:0 and 1.9% in 4:4:4: they are now 7.4% smaller than those of `avifenc -s 6` at equal SSIM, 3.8% on photos. On 13 photos of 3 to 39 megapixels on an Apple M5, it takes 0.84 times as long as libheif with its default settings (libaom, speed 6) on one thread and as long on ten, where it took 1.3 and 1.4 times as long. Everything else gives the same files as before, in less time: 9% less for `Fast` on one thread.
+
 ## 1.12.0 - 2026-12-28
 
 **Changed**
