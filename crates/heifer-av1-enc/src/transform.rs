@@ -441,6 +441,8 @@ fn ftransform_1d<const L: usize>(t: &mut [[f32; L]], kind: Kind, n: u32) {
 pub(crate) struct Forward {
     /// Intermediate `th × w` buffer reused across blocks (heap-backed once per tile).
     tmp: Vec<f32>,
+    /// The lines being transformed, 64 of 8 or 4 values.
+    line: Vec<f32>,
     /// The size and the kind of the columns in `tmp`, which rows of several kinds share.
     columns: Option<(usize, Kind)>,
 }
@@ -449,6 +451,7 @@ impl Forward {
     pub(crate) fn new() -> Self {
         Self {
             tmp: vec![0.0; 64 * 32],
+            line: vec![0.0; 64 * 8],
             columns: None,
         }
     }
@@ -493,7 +496,7 @@ impl Forward {
             1 | 3 | 4 | 6..=8 | 12 | 14 => Kind::Adst,
             _ => Kind::Identity,
         };
-        let mut line = [[0.0; L]; 64];
+        let line = self.line.as_chunks_mut::<L>().0;
         let columns = Some((tx, col_kind));
         let done = std::mem::replace(&mut self.columns, columns) == columns;
         for x in (0..if done { 0 } else { w }).step_by(L) {
@@ -524,7 +527,7 @@ impl Forward {
             }
             ftransform_1d(&mut line[..w], row_kind, log2w);
             for (i, row) in out.chunks_exact_mut(tw).enumerate() {
-                for (o, v) in row.iter_mut().zip(&line) {
+                for (o, v) in row.iter_mut().zip(&*line) {
                     let v = v[i] * scale;
                     *o = (v + 0.5f32.copysign(v)) as i32;
                 }
