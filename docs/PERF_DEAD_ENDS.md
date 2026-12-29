@@ -46,6 +46,9 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Bloc remis à zéro sans effacer ses couleurs de palette | dans le bruit | | |
 | M5, cible choisie avant `adapt`, d'après la différence déjà calculée | 1,014, pour 1 % d'instructions en moins | le M5 attend le symbole : ce calcul le retarde ; gardé sur x86-64 (0,990 ± 0,005 sur les photos) | |
 | x86-64, la même idée avec un `xor` de plus au lieu de la différence déjà calculée | 0 | | |
+| M5, symbole choisi avant `adapt` (`CHOOSE_FIRST`), essayé à nouveau dans `LevelReader` | +3,5 à +4 % | deux lectures de suite dans le même contexte attendent plus longtemps | |
+| M5, `read_br` hors ligne | +2 % | le décodeur de symboles passe par la pile, et quatre constantes sont refaites à chaque appel | |
+| M5, `Signs::read` en version par cas, table des quantificateurs, `levels` effacé seulement où il a servi | légère perte | effacer un nombre fixe d'octets coûte moins que des boucles ; six copies de la fonction | |
 
 ### Transformées et résidu
 
@@ -87,7 +90,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Filtre vertical au demi-pixel qui additionne les lignes symétriques | 0,997 | dans le bruit, pour une cinquantaine de lignes | |
 | Copie de blocs entiers avec `chunks_exact` ou `first_chunk` | 0,995 à 1,001 | chaque ligne devient un `memcpy`, ou rien ne change | |
 | Bord répété par une copie de l'intérieur et un remplissage | dans le bruit, 1,023 sur un extrait | | |
-| Référence en une bande cherchée une fois par bloc, au lieu d'une fois par fenêtre, warp compris | 0,995 ± 0,007 sur 14 vidéos | 3 % de gagné sur deux vidéos, 2 % de perdu sur une autre, pour 60 lignes | cause des pertes trouvée |
+| Référence en une bande cherchée une fois par bloc, au lieu d'une fois par fenêtre, warp compris | 0,995 ± 0,007 sur 14 vidéos | 3 % de gagné sur deux vidéos, 2 % de perdu sur une autre, pour 60 lignes | fait le 29 décembre 2026, avec les mélanges de blocs entiers sans passage en 16 bits : 0,989 ensemble |
 | x86-64, 10 bits : produits signés et coefficients gardés par ligne | 1,020 sur un extrait, pour 2,7 % d'instructions en moins | les coefficients sont rechargés à chaque produit | produits groupés sans rechargement |
 | x86-64, filtre vertical par tranches de 16 dès 32 de large | -1,1 à +1,1 % d'instructions | 125 valeurs mises de côté sur la pile avec 8 coefficients, rien de changé avec 6 | |
 | x86-64, filtre vertical : chaque paire de lignes entrelacée une seule fois, 8 colonnes à la fois | +5 à +7 % d'instructions sur l'extrait qui s'en sert le plus, avec deux ordres des coefficients ; temps non mesuré | LLVM range les coefficients dans l'autre ordre et ajoute 16 à 24 permutations par boucle ; la meilleure forme isolée n'en gagnait que 10 % (50 instructions au lieu de 56), et sans `& all` les `pmaddwd` disparaissent | fait le 29 décembre 2026 dès 16 de large : huit colonnes par somme, coefficients passés une fois par `black_box` et `& all` ; vidéos en AVX2 -5 %, 0 à -2 % sinon |
@@ -147,6 +150,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges | 1,008 ; 1,003 ; 0,993 à 1,005 | | |
 | Débloquer et garder les vecteurs après chaque rangée de superblocs (1 thread) | 1,010 | même raison supposée que pour CDEF | x86-64 ou 4K |
 | x86-64, partie centrale du filtre dans sa propre fonction | 1,001 ± 0,005 ; vidéos 0,995 ± 0,010 | | |
+| M5, sortie anticipée quand aucun échantillon ne change (`filter_group`) | +2,6 % sur un extrait en 1080p | branches mal prédites | |
+| M5, calcul de `flat` retardé, tampons gardés par thread, déblocage par bandes contiguës sur 1 thread | 0,9995 sur 14 vidéos : -1 % sur deux, +1,3 et +0,7 % sur deux autres | retarder `flat` coûte sur les images pleines d'arêtes | les bandes contiguës et les tampons, sans toucher à `filter_group` |
 
 ### CDEF
 
@@ -162,6 +167,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | x86-64, les deux boucles des voisins en une seule | photos 1,000, vidéos 0,987 ± 0,029 ; +0,2 % d'instructions sur M5 | dans le bruit | mesure x86 plus stable |
 | Filtrer juste derrière le décodage, une rangée de superblocs à la fois (1 thread) | 1,009 | non cherchée : le cache du M5 contient sans doute déjà l'image | x86-64 ou 4K |
 | x86-64, poids en additions choisis par un masque d'octets | photos 1,08, vidéos 1,21 | LLVM passe un filtre en scalaire : 40 317 instructions au lieu de 2 495 | fait le 29 décembre 2026 avec un choix par `min` |
+| M5, voisins de même poids additionnés avant la multiplication, et masque des blocs, seuls | 0,998 sur 5 vidéos | CDEF ne prend que 1,5 % du temps d'une vidéo | gardé le 29 décembre 2026 avec d'autres changements (contextes en masques, tampons réutilisés) : 0,990 ensemble |
 
 ### Restauration
 
@@ -176,6 +182,8 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
 | Indices lus par mots de 64 bits | 8 bits +6 %, 16 bits -2 % | non cherchée | une version par profondeur vaut son code |
+| M5, grain calculé bloc par bloc sans allocation | 0,973 sur la seule vidéo avec du grain sur 14, soit 0,998 en moyenne | trop peu de vidéos en ont | les vidéos avec du grain comptent davantage |
+| M5, grain écrit sans copier d'abord l'image | +0,5 % sur la même vidéo | mémoire neuve à chaque image et deux fois plus de données en cache | l'image rendue peut être réutilisée |
 
 ### Threads
 
@@ -194,7 +202,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 
 | Essai | Effet | Pourquoi | À refaire si |
 |---|---|---|---|
-| Réutiliser aussi `uv_modes`, `tx_sizes`, `lf_levels` et `lf_sizes` d'une image à l'autre | 1,004 ± 0,011, jusqu'à 1,4 Mo de plus | les plans et `units`, eux, sont réutilisés sur 1 thread (0,992 ± 0,006) ; un premier essai avait donné 0 | |
+| Réutiliser aussi `uv_modes`, `tx_sizes`, `lf_levels` et `lf_sizes` d'une image à l'autre | 1,004 ± 0,011, jusqu'à 1,4 Mo de plus | les plans et `units`, eux, sont réutilisés sur 1 thread (0,992 ± 0,006) ; un premier essai avait donné 0 | fait le 29 décembre 2026 avec d'autres changements, voir CDEF |
 | Tampons par bande ou réserve de tampons | 111 Mo sur la photo de 21 Mpx, contre 75 | macOS garde les blocs libérés | autre système que macOS |
 | Tasser les lignes de l'image sur 1 thread | +2 à +4 % | | |
 | Éviter la copie de la dernière image d'un flux non marqué fixe | 0 | | |
