@@ -857,54 +857,33 @@ pub(crate) fn sym_bits(cdf: &[u16], sym: usize) -> f64 {
     (15.0 - fast_log2_u32(prob)).max(0.0)
 }
 
-/// Fast 4×4 Hadamard SATD summed over `w × h` samples (handles any multiple-of-4 dimensions).
+/// Fast 4×4 Hadamard SATD summed over `w × h` samples, at most 64 wide (handles any multiple-of-4
+/// dimensions). With samples of up to 12 bits, nothing here goes over 8 * 4095, which fits.
 fn satd<S: Sample>(a: &Plane<S>, x0: usize, y0: usize, b: &Plane<S>, w: usize, h: usize) -> u64 {
-    let mut sum = 0u64;
-    let a_stride = a.stride;
-    let b_stride = b.stride;
-    let a_base = a.idx(x0, y0);
-    let b_base = b.idx(x0, y0);
-    #[inline(always)]
-    fn hadamard4(r: [i32; 4]) -> [i32; 4] {
-        let t0 = r[0] + r[1];
-        let t1 = r[0] - r[1];
-        let t2 = r[2] + r[3];
-        let t3 = r[2] - r[3];
-        [t0 + t2, t1 + t3, t0 - t2, t1 - t3]
-    }
-    #[inline(always)]
-    fn row_diff<S: Sample>(ra: &[S], rb: &[S]) -> [i32; 4] {
-        [
-            ra[0].to_i32() - rb[0].to_i32(),
-            ra[1].to_i32() - rb[1].to_i32(),
-            ra[2].to_i32() - rb[2].to_i32(),
-            ra[3].to_i32() - rb[3].to_i32(),
-        ]
-    }
-    for by in (0..h).step_by(4) {
-        let a_r0 = &a.data[a_base + by * a_stride..][..w];
-        let a_r1 = &a.data[a_base + (by + 1) * a_stride..][..w];
-        let a_r2 = &a.data[a_base + (by + 2) * a_stride..][..w];
-        let a_r3 = &a.data[a_base + (by + 3) * a_stride..][..w];
-        let b_r0 = &b.data[b_base + by * b_stride..][..w];
-        let b_r1 = &b.data[b_base + (by + 1) * b_stride..][..w];
-        let b_r2 = &b.data[b_base + (by + 2) * b_stride..][..w];
-        let b_r3 = &b.data[b_base + (by + 3) * b_stride..][..w];
-        for bx in (0..w).step_by(4) {
-            let m0 = hadamard4(row_diff(&a_r0[bx..][..4], &b_r0[bx..][..4]));
-            let m1 = hadamard4(row_diff(&a_r1[bx..][..4], &b_r1[bx..][..4]));
-            let m2 = hadamard4(row_diff(&a_r2[bx..][..4], &b_r2[bx..][..4]));
-            let m3 = hadamard4(row_diff(&a_r3[bx..][..4], &b_r3[bx..][..4]));
-            for j in 0..4 {
-                let c = hadamard4([m0[j], m1[j], m2[j], m3[j]]);
-                sum += u64::from(
-                    c[0].unsigned_abs()
-                        + c[1].unsigned_abs()
-                        + c[2].unsigned_abs()
-                        + c[3].unsigned_abs(),
-                );
+    let mut sum = 0;
+    let mut rows = [0i16; 4 * 64];
+    let rows = &mut rows[..4 * w];
+    for y in (y0..y0 + h).step_by(4) {
+        for (i, row) in rows.chunks_exact_mut(w).enumerate() {
+            let a = &a.data[a.idx(x0, y + i)..][..w];
+            let b = &b.data[b.idx(x0, y + i)..][..w];
+            for ((d, a), b) in row.iter_mut().zip(a).zip(b) {
+                *d = (a.to_i32() - b.to_i32()) as i16;
             }
         }
+        let (top, bottom) = rows.split_at_mut(2 * w);
+        let ((r0, r1), (r2, r3)) = (top.split_at_mut(w), bottom.split_at_mut(w));
+        for (((r0, r1), r2), r3) in r0.iter_mut().zip(r1).zip(r2).zip(r3) {
+            let (s0, s1, t0, t1) = (*r0 + *r1, *r2 + *r3, *r0 - *r1, *r2 - *r3);
+            (*r0, *r1, *r2, *r3) = (s0 + s1, s0 - s1, t0 + t1, t0 - t1);
+        }
+        let mut half = 0;
+        for c in rows.as_chunks::<4>().0 {
+            // `|x + y| + |x - y|` is twice the larger of `|x|` and `|y|`.
+            let larger = |x: i16, y: i16| u32::from(x.unsigned_abs().max(y.unsigned_abs()));
+            half += larger(c[0] + c[1], c[2] + c[3]) + larger(c[0] - c[1], c[2] - c[3]);
+        }
+        sum += u64::from(2 * half);
     }
     sum
 }
