@@ -2,8 +2,6 @@
 //! filters of a band of 64 rows once every tile has given its part. A tile keeps its own samples,
 //! before the filters, for the prediction of its next row.
 
-use std::sync::MutexGuard;
-
 use super::filter::{Band, Limits, StripeEdges};
 use super::*;
 
@@ -119,10 +117,6 @@ struct Still<'a, 'h, S: Sample> {
     edges: Vec<Mutex<Option<Arc<StripeEdges<S>>>>>,
     lr_units: Mutex<[Vec<LrUnit>; 3]>,
     cdfs: Mutex<Option<Box<Cdfs>>>,
-}
-
-fn lock<T>(part: &Mutex<T>) -> MutexGuard<'_, T> {
-    part.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The samples of a tile: those of a row of superblocks, and the line before them. Intra block copy
@@ -741,7 +735,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             Some(tile) => tile,
             None => {
                 let tile = &self.frame.tiles[num];
-                let f = Box::new(self.f.tile_state(tile, !self.whole));
+                let f = Box::new(self.f.tile_state(tile, !self.whole, &mut Spare::default()));
                 *lock(&self.tiles[num].planes) = tile_planes(&f, self.sb4);
                 let painter = Painter::new(f.bit_depth, (f.sub_x, f.sub_y));
                 TileDecoder::new(f, tile, painter)?
@@ -783,7 +777,9 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
         for band in self.bands_of(row) {
             let new = || {
                 let rows = band * BAND4..((band + 1) * BAND4).min(self.f.mi_rows);
-                FrameState::for_row_merge(self.f.seq, self.f.fh, None, rows, 0..self.f.mi_cols)
+                let cols = 0..self.f.mi_cols;
+                let spare = &mut Spare::default();
+                FrameState::for_row_merge(self.f.seq, self.f.fh, None, rows, cols, spare)
             };
             let f = &mut lock(&self.bands[band]).f;
             f.get_or_insert_with(new).merge_filter_only(&tile.f);
@@ -823,9 +819,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
             };
             drop(state);
             painter.batch(&mut planes, &mc::Refs::default(), &batch);
-            batch.ops.clear();
-            batch.coefs.clear();
-            batch.indices.clear();
+            batch.clear();
             if let Some(row) = ends {
                 self.give(num, row, &mut planes);
             }
