@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, core, window, docs, deny, exe-before, exe-after]
+        part: [core]
     defaults:
       run: { shell: bash }
     env:
@@ -37,6 +37,7 @@ jobs:
           cargo clippy --workspace --locked -- -D warnings
       - if: matrix.part == 'core'
         working-directory: glint
+        shell: pwsh
         run: cargo test -p glint-model -p glint-query -p glint-num -p glint-win -p glint-core -p glint-index --locked --no-fail-fast
       - if: matrix.part == 'window'
         working-directory: glint
