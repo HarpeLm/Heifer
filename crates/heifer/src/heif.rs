@@ -2481,7 +2481,7 @@ pub(crate) fn alpha_item_cached(
 }
 
 /// The properties that crop and turn an image, in the order in which they apply.
-fn transforms<'a>(
+pub(crate) fn transforms<'a>(
     file: &'a HeifFile<'_>,
     id: ItemId,
 ) -> Result<impl Iterator<Item = &'a Property>, Error> {
