@@ -1034,8 +1034,10 @@ struct Unit {
     size: u8,
     /// `InterpFilters`.
     filters: [u8; 2],
-    comp_group_idx: u8,
-    compound_idx: u8,
+    /// Packed `comp_group_idx | (compound_idx << 1)`.
+    comp_ctx: u8,
+    /// Motion-field flags: bit 0 = globalmv on block >= 8×8, bit 1 = `has_newmv(mode)`.
+    mf: u8,
 }
 
 /// [`predict::fill_rect`], with the unit in memory: inlined, it is written field by field.
@@ -1824,6 +1826,14 @@ struct TileDecoder<'h, S: Sample = u16> {
     delta_lf: [i32; 4],
     /// Precomputed `block_levels` per `[segment][ref_frame][mode_type]`, updated on `delta_lf`.
     lf_lut: [[[[u8; 4]; 2]; 8]; 8],
+    /// Precomputed `relative_dist(order_hint, order_hints[r]).clamp(-31, 31)` per reference.
+    ref_dist_cur: [i32; 8],
+    /// Precomputed `relative_dist(order_hints[r], order_hint).abs()` per reference.
+    ref_dist_abs: [i32; 8],
+    /// Precomputed `(FwdWeight, BckWeight)` per `(ref0, ref1)` pair.
+    dist_weights: [[(i32, i32); 8]; 8],
+    /// Bitmask of references whose `gm_type > TRANSLATION`.
+    gm_warped: u8,
     /// See `global_warps()`.
     global_warps: [Option<([i32; 6], [i32; 4])>; 8],
     read_deltas: bool,
@@ -2125,6 +2135,19 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         } else {
             filter::build_lf_lut(f.fh, [0; 4])
         };
+        let ref_dist_cur = std::array::from_fn(|r| {
+            relative_dist(f.seq, f.fh.order_hint, f.fh.order_hints[r]).clamp(-31, 31)
+        });
+        let ref_dist_abs = std::array::from_fn(|r| {
+            relative_dist(f.seq, f.fh.order_hints[r], f.fh.order_hint).abs()
+        });
+        let dist_weights = mc::build_dist_weights(&ref_dist_abs);
+        let mut gm_warped = 0u8;
+        for (r, &typ) in f.fh.gm_types.iter().enumerate().skip(1) {
+            if typ > inter::TRANSLATION {
+                gm_warped |= 1 << r;
+            }
+        }
         Ok(Self {
             sd: SymbolDecoder::new(tile.data, f.fh.disable_cdf_update)?,
             cdf,
@@ -2135,6 +2158,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             current_q_index: i32::from(q),
             delta_lf: [0; 4],
             lf_lut,
+            ref_dist_cur,
+            ref_dist_abs,
+            dist_weights,
+            gm_warped,
             global_warps: f.global_warps(),
             read_deltas: false,
             ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
@@ -2621,8 +2648,11 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
                 // Those of valid streams have 15 bits.
                 unit.mvs = b.mv.map(|mv| mv.map(|v| v as i16));
                 unit.filters = b.interp_filter;
-                unit.comp_group_idx = b.comp_group_idx;
-                unit.compound_idx = b.compound_idx;
+                unit.comp_ctx = b.comp_group_idx | (b.compound_idx << 1);
+                let global_large = (b.y_mode == inter::GLOBALMV
+                    || b.y_mode == inter::GLOBAL_GLOBALMV)
+                    && bw4.min(bh4) >= 2;
+                unit.mf = u8::from(global_large) | (u8::from(inter::has_newmv(b.y_mode)) << 1);
             }
             fill_units(&mut f.units, start, stride, wh, &unit);
         } else {
