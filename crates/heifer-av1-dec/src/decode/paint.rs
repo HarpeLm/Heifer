@@ -18,7 +18,7 @@ pub(super) enum Op {
     },
     Residual(Residual),
     /// The inter half of an inter-intra block, over the intra one.
-    InterIntra(Box<mc::Inter>),
+    InterIntra(Box<(mc::Inter, mc::Reference)>),
 }
 
 /// An [`IntraBlock`] in small fields, but for its bit depth.
@@ -150,6 +150,12 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.coefs.clear();
+        self.indices.clear();
+    }
+
     /// An empty batch, with room for as much as this one has.
     pub fn like(&self) -> Self {
         Self {
@@ -167,8 +173,18 @@ impl Batch {
 #[derive(Default)]
 pub(super) struct Moves {
     pub ops: Vec<mc::Move>,
+    /// Those of the `Move::Block`, one or two each, and of the `Move::Overlap`.
+    pub references: Vec<mc::Reference>,
     /// The coefficients of the `Move::Residual`.
     pub coefs: Coefs,
+}
+
+impl Moves {
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.references.clear();
+        self.coefs.clear();
+    }
 }
 
 /// The changes of a row of superblocks.
@@ -201,6 +217,19 @@ pub(super) struct Painter<S: Sample> {
     transform_scratch: Box<transform::Scratch>,
     pub intra: Box<predict::Scratch>,
     pub(super) inter: mc::Mover<S>,
+}
+
+/// [`mc::corner`] in the `bands` of the planes, whose first columns are `x0`.
+fn band_corner<'b, S: Sample>(
+    bands: &'b mut [filter::Band<'_, S>],
+    x0: &[usize],
+    plane: usize,
+    x: u16,
+    y: u16,
+) -> (&'b mut [S], usize) {
+    let band = &mut bands[plane];
+    let start = (usize::from(y) - band.first) * band.stride + usize::from(x) - x0[plane];
+    (&mut band.data[start..], band.stride)
 }
 
 impl<S: Sample> Painter<S> {
@@ -270,8 +299,11 @@ impl<S: Sample> Painter<S> {
                     self.residual(out, r);
                 }
                 Op::InterIntra(op) => {
-                    let out = mc::corner(&mut planes[usize::from(op.plane)], op.x, op.y);
-                    self.inter.block(out, refs, op);
+                    let (op, reference) = &**op;
+                    let plane = &mut planes[usize::from(op.plane)];
+                    let out = mc::corner(plane, op.x.into(), op.y.into());
+                    self.inter
+                        .block(out, refs, op, std::slice::from_ref(reference));
                 }
             }
         }
@@ -285,23 +317,30 @@ impl<S: Sample> Painter<S> {
         refs: &mc::Refs,
         moves: &Moves,
     ) {
-        let mut coefs = moves.coefs.left();
+        let (mut coefs, mut references) = (moves.coefs.left(), &moves.references[..]);
         for op in &moves.ops {
-            let (plane, x, y) = match op {
-                mc::Move::Block(op) => (op.plane, op.x, op.y),
-                mc::Move::Overlap(op) => (op.plane, op.x, op.y),
-                mc::Move::Residual(r) => (r.plane, r.x.into(), r.y.into()),
-            };
-            let plane = usize::from(plane);
-            let band = &mut bands[plane];
-            let start = (y - band.first) * band.stride + x - x0[plane];
-            let out = (&mut band.data[start..], band.stride);
-            match op {
-                mc::Move::Block(op) => self.inter.block(out, refs, op),
-                mc::Move::Overlap(op) => self.inter.overlap(out, refs, op),
-                mc::Move::Residual(r) => {
+            match *op {
+                mc::Move::Block(mut op) => {
+                    let (first, rest) = references.split_at(op.blend.references());
+                    references = rest;
+                    for plane in mc::alike(op.plane.into()) {
+                        op.plane = plane as u8;
+                        let out = band_corner(bands, x0, plane, op.x, op.y);
+                        self.inter.block(out, refs, &op, first);
+                    }
+                }
+                mc::Move::Overlap(mut op) => {
+                    let (first, rest) = references.split_at(1);
+                    references = rest;
+                    for plane in mc::alike(op.plane.into()) {
+                        op.plane = plane as u8;
+                        let out = band_corner(bands, x0, plane, op.x, op.y);
+                        self.inter.overlap(out, refs, &op, &first[0]);
+                    }
+                }
+                mc::Move::Residual(ref r) => {
                     self.take_coefs(r, &mut coefs);
-                    self.residual(out, r);
+                    self.residual(band_corner(bands, x0, r.plane.into(), r.x, r.y), r);
                 }
             }
         }
