@@ -677,7 +677,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             &mut Spare::default(),
         )?;
         if frame.header.disable_frame_end_update_cdf {
-            let _ = self.out.cdfs.set(Box::new(Cdfs::clone(&state.cdfs)));
+            let _ = self.out.cdfs.set(Box::new(Cdfs::clone(state.cdfs())));
         }
         let _ = self
             .begun
@@ -703,7 +703,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     /// the header tells what they may need.
     fn row_filters(f: &FrameState<'a, S>) -> Option<(FrameState<'a, S>, filter::RowFilters<S>)> {
         let (fh, cdef) = (f.fh, &f.fh.cdef);
-        let mut state = FrameState::for_row_merge(f.seq, fh, Arc::clone(&f.cdfs), 0..0, 0..0);
+        let mut state = FrameState::for_row_merge(f.seq, fh, None, 0..0, 0..0);
         let strengths = [
             cdef.y_pri_strength,
             cdef.y_sec_strength,
@@ -736,7 +736,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             let mut blocks = lock(&self.blocks[row]);
             let state = blocks.get_or_insert_with(|| {
                 let cols = 0..tile.mi_cols;
-                FrameState::for_row_merge(tile.seq, tile.fh, tile.cdfs.clone(), rows, cols)
+                FrameState::for_row_merge(tile.seq, tile.fh, None, rows, cols)
             });
             state.merge_filter_only(tile);
         }
