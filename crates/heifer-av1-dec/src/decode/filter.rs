@@ -187,6 +187,7 @@ impl<S: Sample> FrameState<'_, S> {
         levels: &Option<[i32; 4]>,
         limits: &[Limits<S>; 64],
     ) {
+        let mut strip = [[S::ZERO; LINES]; STRIP];
         for group in self.filter_planes(levels) {
             let plane = group.start;
             let bands = &mut bands[group];
@@ -197,7 +198,17 @@ impl<S: Sample> FrameState<'_, S> {
             if first >= end {
                 continue;
             }
-            self.deblock_area(plane, 0, first..end, 0..self.mi_cols, bands, levels, limits);
+            let cols = 0..self.mi_cols;
+            self.deblock_area(
+                plane,
+                0,
+                first..end,
+                cols,
+                bands,
+                levels,
+                limits,
+                &mut strip,
+            );
             let skip = if first > 0 { 1 << sy } else { 0 };
             self.deblock_area(
                 plane,
@@ -207,6 +218,7 @@ impl<S: Sample> FrameState<'_, S> {
                 bands,
                 levels,
                 limits,
+                &mut strip,
             );
         }
     }
@@ -465,11 +477,12 @@ impl<S: Sample> FrameState<'_, S> {
         let fh = self.fh;
         let levels = self.deblock_uniform_levels();
         let limits = Limits::table(fh.loop_filter.sharpness, self.bit_depth);
-        let run_edges =
-            |plane: usize, pass: usize, bands: &mut [Band<'_, S>], rows: std::ops::Range<usize>| {
-                self.deblock_area(plane, pass, rows, 0..self.mi_cols, bands, &levels, &limits);
-            };
+        let run_edges = |plane, pass, bands: &mut [Band<'_, S>], rows, strip: &mut Strip<S>| {
+            let cols = 0..self.mi_cols;
+            self.deblock_area(plane, pass, rows, cols, bands, &levels, &limits, strip);
+        };
         run(self.bands(&mut planes, &starts), threads, |mut bands| {
+            let mut strip = [[S::ZERO; LINES]; STRIP];
             for group in self.filter_planes(&levels) {
                 let plane = group.start;
                 let bands = &mut bands[group];
@@ -477,20 +490,21 @@ impl<S: Sample> FrameState<'_, S> {
                 let sy = self.sub(plane).1;
                 let first = (band.first << sy) / 4;
                 let end = (((band.first + band.rows()) << sy) / 4).min(self.mi_rows);
-                run_edges(plane, 0, bands, first..end);
+                run_edges(plane, 0, bands, first..end, &mut strip);
                 let skip = if first > 0 { 1 << sy } else { 0 };
-                run_edges(plane, 1, bands, first + skip..end);
+                run_edges(plane, 1, bands, first + skip..end, &mut strip);
             }
         });
         let around: Vec<usize> = starts.iter().map(|y| y.saturating_sub(32)).collect();
         run(self.bands(&mut planes, &around), 1, |mut bands| {
+            let mut strip = [[S::ZERO; LINES]; STRIP];
             for group in self.filter_planes(&levels) {
                 let plane = group.start;
                 let bands = &mut bands[group];
                 let band = &bands[0];
                 let row = ((band.first << self.sub(plane).1) + 32) / 4;
                 if band.first > 0 && row < self.mi_rows {
-                    run_edges(plane, 1, bands, row..row + 1);
+                    run_edges(plane, 1, bands, row..row + 1, &mut strip);
                 }
             }
         });
@@ -508,6 +522,7 @@ impl<S: Sample> FrameState<'_, S> {
         bands: &mut [Band<'_, S>],
         levels: &Option<[i32; 4]>,
         limits: &[Limits<S>; 64],
+        strip: &mut Strip<S>,
     ) {
         let (sx, sy) = self.sub(plane);
         let edges = TransformEdges {
@@ -532,7 +547,6 @@ impl<S: Sample> FrameState<'_, S> {
         };
         let same_levels = same_levels(self.fh);
         let find = |row, col, units| edges.find(row, col, units, 0);
-        let mut strip = [[S::ZERO; LINES]; STRIP];
         for_each_group(
             pass,
             rows,
@@ -547,12 +561,10 @@ impl<S: Sample> FrameState<'_, S> {
                 let y = (row * 4) >> sy;
                 let bit_depth = self.bit_depth;
                 deblock_groups(
-                    band, x, y, pass, plane, groups, edges, limits, bit_depth, &mut strip,
+                    band, x, y, pass, plane, groups, edges, limits, bit_depth, strip,
                 );
                 if let Some((v, limits)) = &mut chroma_v {
-                    deblock_groups(
-                        v, x, y, pass, 2, groups, edges, *limits, bit_depth, &mut strip,
-                    );
+                    deblock_groups(v, x, y, pass, 2, groups, edges, *limits, bit_depth, strip);
                 }
             },
         );
