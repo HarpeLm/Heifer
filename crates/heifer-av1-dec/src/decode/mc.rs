@@ -341,6 +341,12 @@ impl<S: Sample> Mover<S> {
         }
     }
 
+    pub fn reset(&mut self, bit_depth: u32, sub: (usize, usize)) {
+        self.bit_depth = bit_depth;
+        self.sub = sub;
+        self.mask_w = 0;
+    }
+
     fn area(&self, plane: u8, at: (usize, usize), w: u8, h: u8) -> Area {
         Area {
             plane: usize::from(plane),
