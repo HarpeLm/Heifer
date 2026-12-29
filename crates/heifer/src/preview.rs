@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use crate::hevc::DecodeOptions;
+use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
 use crate::color::frame_view_to_rgba_strided_with_scratch;
@@ -22,7 +23,7 @@ use crate::{
     attach_alpha_image, check_size, check_tiles, colour_for_inputs, damaged_pixel,
     decode_item_controlled, decode_item_in, decode_plain_tile, format, grid_tiles_cached,
     grid_transforms, item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled,
-    unpremultiply,
+    transforms, unpremultiply,
 };
 
 /// Options for bounded-memory preview decoding ([`decode_preview_rgba8`] and
@@ -341,6 +342,14 @@ fn decode_grid_preview(
     let alpha = alpha_item_cached(file, id, Some(&cache))?;
     if let Some(alpha) = alpha
         && !alpha_is_aligned_cached(file, id, alpha, control, Some(&cache))?
+    {
+        return Ok(None);
+    }
+    // An aperture after a turn: averaging the whole image gives slightly other pixels, kept as is.
+    let aperture = |p: &&Property| matches!(p, Property::CleanAperture { .. });
+    if transforms(file, id)?
+        .skip_while(aperture)
+        .any(|p| aperture(&p))
     {
         return Ok(None);
     }
