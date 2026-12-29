@@ -25,7 +25,7 @@ fn round2_signed_128(x: i128, n: u32) -> i128 {
 }
 
 /// Precomputes the distance weights table (§7.11.3.15) for all `(ref0, ref1)` pairs.
-pub(super) fn build_dist_weights(ref_dist_abs: &[i32; 8]) -> [[(i32, i32); 8]; 8] {
+pub(super) fn build_dist_weights(ref_dist_abs: &[i32; 8]) -> [[(u8, u8); 8]; 8] {
     std::array::from_fn(|r0| {
         let d1 = ref_dist_abs[r0].clamp(0, 31);
         std::array::from_fn(|r1| {
@@ -46,10 +46,7 @@ pub(super) fn build_dist_weights(ref_dist_abs: &[i32; 8]) -> [[(i32, i32); 8]; 8
                     })
                     .unwrap_or(3)
             };
-            (
-                i32::from(QUANT_DIST_LOOKUP[i][order]),
-                i32::from(QUANT_DIST_LOOKUP[i][1 - order]),
-            )
+            (QUANT_DIST_LOOKUP[i][order], QUANT_DIST_LOOKUP[i][1 - order])
         })
     })
 }
@@ -117,7 +114,7 @@ pub(super) enum Blend {
     Single,
     Average,
     /// With `FwdWeight` and `BckWeight`.
-    Distance((i32, i32)),
+    Distance((u8, u8)),
     /// With the mask that the luma of the block made.
     Masked(Mask),
     /// Over the intra prediction already painted: `interintra_mode`.
@@ -137,39 +134,48 @@ pub(super) enum Mask {
     Difference(bool),
 }
 
-/// The inter prediction of a block of a plane.
+impl Blend {
+    /// How many references it takes.
+    pub fn references(&self) -> usize {
+        match self {
+            Self::Average | Self::Distance(_) | Self::Masked(_) => 2,
+            Self::Single | Self::InterIntra(_) | Self::InterIntraWedge(_) => 1,
+        }
+    }
+}
+
+/// The inter prediction of a block of a plane, but for its references.
 #[derive(Clone, Copy)]
 pub(super) struct Inter {
     pub plane: u8,
-    pub x: usize,
-    pub y: usize,
+    pub x: u16,
+    pub y: u16,
     pub w: u8,
     pub h: u8,
-    /// Filled in place: copies of what was just written part by part are slow. Only a compound has
-    /// the second.
-    pub references: [Reference; 2],
     pub blend: Blend,
 }
 
-/// Overlapped prediction from the motion of a neighbour, over what the block has.
+/// Overlapped prediction from the motion of a neighbour, its reference, over what the block has.
 #[derive(Clone, Copy)]
 pub(super) struct Overlap {
     pub plane: u8,
-    pub x: usize,
-    pub y: usize,
+    pub x: u16,
+    pub y: u16,
     pub w: u8,
     pub h: u8,
     pub from_left: bool,
-    pub reference: Reference,
 }
 
-/// A change of an inter frame that needs the samples of its block alone.
+/// A change of an inter frame that needs the samples of its block alone. The references come from the
+/// same [`paint::Moves`], and what is of the first plane of chroma is of the second too.
 pub(super) enum Move {
     Block(Inter),
     Overlap(Overlap),
     /// The coefficients come from the same [`paint::Moves`].
     Residual(Residual),
 }
+
+const _: () = assert!(size_of::<Move>() <= 20);
 
 pub(super) type Refs = [Option<Arc<RefFrame>>; 8];
 
@@ -364,7 +370,7 @@ impl Area {
 }
 
 /// The planes that `plane` stands for: both of chroma have the same predictions.
-fn alike(plane: usize) -> std::ops::Range<usize> {
+pub(super) fn alike(plane: usize) -> std::ops::Range<usize> {
     plane..plane + 1 + usize::from(plane > 0)
 }
 
@@ -395,10 +401,10 @@ impl<S: Sample> Mover<S> {
         self.mask_w = 0;
     }
 
-    fn area(&self, plane: u8, at: (usize, usize), w: u8, h: u8) -> Area {
+    fn area(&self, plane: u8, (x, y): (u16, u16), w: u8, h: u8) -> Area {
         Area {
             plane: usize::from(plane),
-            at,
+            at: (x.into(), y.into()),
             size: (usize::from(w), usize::from(h)),
             sub: if plane > 0 { self.sub } else { (0, 0) },
             depth: Depth::new(self.bit_depth),
@@ -407,7 +413,13 @@ impl<S: Sample> Mover<S> {
 
     /// The inter prediction process (§7.11.3.1), without the overlapped prediction, into `out`:
     /// samples from the corner of the block, and their stride.
-    pub fn block(&mut self, (out, stride): (&mut [S], usize), refs: &Refs, op: &Inter) {
+    pub fn block(
+        &mut self,
+        (out, stride): (&mut [S], usize),
+        refs: &Refs,
+        op: &Inter,
+        references: &[Reference],
+    ) {
         let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
         let ((w, h), d) = (area.size, area.depth);
         let Self {
@@ -423,11 +435,11 @@ impl<S: Sample> Mover<S> {
         } = self;
         match &op.blend {
             Blend::Single => {
-                let r = &op.references[0];
+                let r = &references[0];
                 area.predict::<S, Pixels>(refs, r, (out, stride), scratch, wide);
             }
             Blend::Average | Blend::Distance(_) | Blend::Masked(_) => {
-                let both = &op.references;
+                let both = [references[0], references[1]];
                 if Area::is_whole_pel(&both[0])
                     && Area::is_whole_pel(&both[1])
                     && let Some(a) = area.copied(refs, &both[0], &mut scratch.window)
@@ -437,7 +449,8 @@ impl<S: Sample> Mover<S> {
                         Blend::Average => {
                             return motion::average_whole(a, b, (w, h), out, stride);
                         }
-                        Blend::Distance(weights) => {
+                        Blend::Distance((fwd, bck)) => {
+                            let weights = (fwd.into(), bck.into());
                             return motion::weighted_whole(a, b, weights, (w, h), out, stride);
                         }
                         Blend::Masked(from) => {
@@ -470,8 +483,8 @@ impl<S: Sample> Mover<S> {
                 area.predict::<S, Raw>(refs, &both[0], (a, w), scratch, wide);
                 area.predict::<S, Raw>(refs, &both[1], (b, w), scratch, wide);
                 match op.blend {
-                    Blend::Distance(weights) => {
-                        motion::weighted((a, b), weights, w, d, out, stride);
+                    Blend::Distance((fwd, bck)) => {
+                        motion::weighted((a, b), (fwd.into(), bck.into()), w, d, out, stride);
                     }
                     Blend::Masked(from) => {
                         if area.plane == 0 {
@@ -492,7 +505,7 @@ impl<S: Sample> Mover<S> {
                 }
             }
             Blend::InterIntra(_) | Blend::InterIntraWedge(_) => {
-                let r = &op.references[0];
+                let r = &references[0];
                 let pred = at_least(pixels, w * h);
                 area.predict::<S, Pixels>(refs, r, (pred, w), scratch, wide);
                 let rows = out.chunks_mut(stride).zip(pred.chunks_exact(w)).enumerate();
@@ -527,12 +540,18 @@ impl<S: Sample> Mover<S> {
     }
 
     /// `predict_overlap()` and the overlap blending process (§7.11.3.10).
-    pub fn overlap(&mut self, (out, stride): (&mut [S], usize), refs: &Refs, op: &Overlap) {
+    pub fn overlap(
+        &mut self,
+        (out, stride): (&mut [S], usize),
+        refs: &Refs,
+        op: &Overlap,
+        reference: &Reference,
+    ) {
         let area = self.area(op.plane, (op.x, op.y), op.w, op.h);
         let (w, h) = area.size;
         let pred = at_least(&mut self.pixels, w * h);
         let (scratch, wide) = (&mut self.scratch, &mut self.wide);
-        area.predict::<S, Pixels>(refs, &op.reference, (pred, w), scratch, wide);
+        area.predict::<S, Pixels>(refs, reference, (pred, w), scratch, wide);
         let rows = out.chunks_mut(stride);
         let mask = obmc_mask(if op.from_left { w } else { h });
         for (i, (out, pred)) in rows.zip(pred.chunks_exact(w)).enumerate() {
@@ -882,15 +901,16 @@ impl<S: Sample> TileDecoder<'_, S> {
         let global = self.b.y_mode == GLOBALMV || self.b.y_mode == GLOBAL_GLOBALMV;
         let mut op = Inter {
             plane: plane as u8,
-            x,
-            y,
+            x: x as u16,
+            y: y as u16,
             w: w as u8,
             h: h as u8,
-            references: [Reference::NONE; 2],
             blend: Blend::Single,
         };
+        // Filled in place: copies of what was just written part by part are slow.
+        let mut references = [Reference::NONE; 2];
         let used = 1 + usize::from(compound);
-        for (list, out) in op.references[..used].iter_mut().enumerate() {
+        for (list, out) in references[..used].iter_mut().enumerate() {
             let rf = refs[list];
             let warp = if w < 8 || h < 8 || fh.force_integer_mv {
                 None
@@ -918,7 +938,7 @@ impl<S: Sample> TileDecoder<'_, S> {
             // of 4 have other filters, and warps make 8 at a time.
             let rows = 4 * (self.f.mi_rows - b.row);
             let warps = |r: &Reference| matches!(r.motion, Motion::Warp(..));
-            let rows = if op.references[..used].iter().any(warps) {
+            let rows = if references[..used].iter().any(warps) {
                 rows.next_multiple_of(16)
             } else {
                 rows.max(16)
@@ -945,22 +965,24 @@ impl<S: Sample> TileDecoder<'_, S> {
             Blend::InterIntra(b.interintra_mode)
         };
         if let Some(queue) = &mut self.queue {
-            let (refs, sub) = (&op.references[..used], self.f.sub(plane));
+            let (refs, sub) = (&references[..used], self.f.sub(plane));
             let size = (w, usize::from(op.h));
             queue.row.needs(&self.f.refs, refs, sub, (x, y), size);
-            for plane in alike(plane) {
-                op.plane = plane as u8;
-                if self.b.ref_frame[1] == INTRA_FRAME {
-                    queue.row.batch.ops.push(Op::InterIntra(Box::new(op)));
-                } else {
-                    queue.row.moves.ops.push(Move::Block(op));
+            if self.b.ref_frame[1] == INTRA_FRAME {
+                for plane in alike(plane) {
+                    op.plane = plane as u8;
+                    let op = Box::new((op, references[0]));
+                    queue.row.batch.ops.push(Op::InterIntra(op));
                 }
+            } else {
+                queue.row.moves.ops.push(Move::Block(op));
+                queue.row.moves.references.extend_from_slice(refs);
             }
         } else {
             for plane in alike(plane) {
                 op.plane = plane as u8;
                 let out = corner(&mut self.f.planes[plane], x, y);
-                self.paint.inter.block(out, &self.f.refs, &op);
+                self.paint.inter.block(out, &self.f.refs, &op, &references);
             }
         }
         if self.b.motion_mode == OBMC {
@@ -971,7 +993,7 @@ impl<S: Sample> TileDecoder<'_, S> {
 
     /// The distance weights process (§7.11.3.15): `(FwdWeight, BckWeight)`.
     #[inline(always)]
-    fn distance_weights(&self, cand: usize) -> (i32, i32) {
+    fn distance_weights(&self, cand: usize) -> (u8, u8) {
         let refs = self.f.units[cand].refs;
         self.dist_weights[refs[0] as usize & 7][refs[1] as usize & 7]
     }
@@ -1083,29 +1105,26 @@ impl<S: Sample> TileDecoder<'_, S> {
         let (x, y) = ((x4 * 4) >> sx, (y4 * 4) >> sy);
         let mut op = Overlap {
             plane: plane as u8,
-            x,
-            y,
+            x: x as u16,
+            y: y as u16,
             w: w as u8,
             h: h as u8,
             from_left,
-            reference: Reference::NONE,
         };
-        self.f
-            .translation(plane, x, y, cand, 0, &mut op.reference)?;
+        let mut reference = Reference::NONE;
+        self.f.translation(plane, x, y, cand, 0, &mut reference)?;
         if let Some(queue) = &mut self.queue {
-            let refs = std::slice::from_ref(&op.reference);
+            let refs = std::slice::from_ref(&reference);
             queue
                 .row
                 .needs(&self.f.refs, refs, (sx, sy), (x, y), (w, h));
-            for plane in alike(plane) {
-                op.plane = plane as u8;
-                queue.row.moves.ops.push(Move::Overlap(op));
-            }
+            queue.row.moves.ops.push(Move::Overlap(op));
+            queue.row.moves.references.push(reference);
         } else {
             for plane in alike(plane) {
                 op.plane = plane as u8;
                 let out = corner(&mut self.f.planes[plane], x, y);
-                self.paint.inter.overlap(out, &self.f.refs, &op);
+                self.paint.inter.overlap(out, &self.f.refs, &op, &reference);
             }
         }
         Ok(())
