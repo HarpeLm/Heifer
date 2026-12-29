@@ -57,6 +57,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Tables de cosinus opaques | +0,7 % | | |
 | Une fonction de transformée par plan | +1,7 % | | |
 | x86-64, DCT par voies : zéros écrits avant la permutation | 1,003 sur 8 photos | moins de produits, mais une copie en plus | zéros déjà écrits en amont |
+| x86-64, ordre de départ de la DCT 64 écrit en entier, comme pour les DCT 16 et 32 | 5398 instructions au lieu de 2438 et une boucle de 800 | non cherchée ; avec `array::from_fn`, la boucle reste | |
 
 ### Prédiction intra
 
@@ -68,6 +69,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Filtre des bords et suréchantillonnage ensemble, en vecteurs entiers | +0,8 % | chacun seul : 0 | |
 | Bord gauche par carrés de 8×8 | 0 | les carrés de 16×16 gagnent 0,6 % | |
 | Plans remplis d'avance | +0,4 % | | |
+| x86-64, sommes du DC déroulées pour les blocs carrés | 1,002 ± 0,006, pour 0,6 % d'instructions en moins | | |
 
 ### Compensation de mouvement
 
@@ -98,6 +100,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | 10 bits, coefficients du centre coupés en deux pour rester sur 16 bits | 0,986 sur 2 extraits, soit 0,998 sur l'ensemble | trop peu de vidéos en 10 bits s'en servent | gain doublé |
 | x86-64, divisions retirées des boucles sur les blocs (`step_by`) | 1,005 ± 0,008 | | |
 | x86-64, bord des références (`RefPlane::pad`) : chemin à part pour les blocs dont les colonnes sont dans l'image | 1,002 ± 0,02, pour 0,4 % d'instructions en moins | | |
+| x86-64, préparation de chaque bloc (`predict_inter`, `translation`, `translate`, `window`) : plafond mesuré en sautant les calculs de pixels | 5 % d'une vidéo en tout, rien réécrit | déjà étalé sur des centaines de lignes | une forme qui prédit les deux plans de couleur ensemble |
 
 ### Déformations (warp)
 
@@ -143,6 +146,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | Sauter un groupe de lignes plates | 0 | | |
 | Sauter les filtres réécrits ensuite ; sorties anticipées ; sommes des filtres larges | 1,008 ; 1,003 ; 0,993 à 1,005 | | |
 | Débloquer et garder les vecteurs après chaque rangée de superblocs (1 thread) | 1,010 | même raison supposée que pour CDEF | x86-64 ou 4K |
+| x86-64, partie centrale du filtre dans sa propre fonction | 1,001 ± 0,005 ; vidéos 0,995 ± 0,010 | | |
 
 ### CDEF
 
@@ -157,6 +161,7 @@ Ce qui a marché est décrit dans [`AVIF_DECODE_PERF_EXPERIMENTS.md`](AVIF_DECOD
 | x86-64, voisins de même poids additionnés avant la multiplication | photos 0,994, vidéos 1,02 ; +2 % d'instructions sur M5 | | |
 | x86-64, les deux boucles des voisins en une seule | photos 1,000, vidéos 0,987 ± 0,029 ; +0,2 % d'instructions sur M5 | dans le bruit | mesure x86 plus stable |
 | Filtrer juste derrière le décodage, une rangée de superblocs à la fois (1 thread) | 1,009 | non cherchée : le cache du M5 contient sans doute déjà l'image | x86-64 ou 4K |
+| x86-64, poids en additions choisis par un masque d'octets | photos 1,08, vidéos 1,21 | LLVM passe un filtre en scalaire : 40 317 instructions au lieu de 2 495 | fait le 29 décembre 2026 avec un choix par `min` |
 
 ### Restauration
 
