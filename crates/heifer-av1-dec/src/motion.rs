@@ -230,7 +230,7 @@ fn warp_horizontal<S: Lanes>(
 /// The vertical filters of a warp, from column-major horizontal outputs straight to clamped pixels.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
 fn warp_vertical_pixels<S: Sample>(
     columns: &[[i16; 16]; 8],
     s: i32,
@@ -740,7 +740,7 @@ pub(crate) trait Kind<S: Sample> {
     );
     /// One-pass filter along rows or columns, straight into `out`.
     #[cfg(not(target_arch = "x86_64"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
     fn filter_samples<const W: usize, const DOWN: bool>(
         src: (&[S], usize),
         taps: &Taps,
@@ -753,7 +753,7 @@ pub(crate) trait Kind<S: Sample> {
     );
     /// Vertical second pass of a 2D filter, straight into `out`.
     #[cfg(not(target_arch = "x86_64"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
     fn vertical<const W: usize, const N: usize, const T: usize>(
         rows: &[[i16; W]],
         taps: &[i8; T],
@@ -766,7 +766,7 @@ pub(crate) trait Kind<S: Sample> {
     );
     /// Vertical warp pass, straight into `out`.
     #[cfg(not(target_arch = "x86_64"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
     fn warp_vertical(
         columns: &[[i16; 16]; 8],
         s: i32,
@@ -779,7 +779,7 @@ pub(crate) trait Kind<S: Sample> {
     );
     /// Vertical warp pass where `gamma == 0`, straight into `out`.
     #[cfg(not(target_arch = "x86_64"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
     fn warp_vertical_same(
         rows: &[[i16; 8]; 15],
         s: i32,
@@ -1165,7 +1165,7 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
 /// [`filter`] writing clamped samples straight to `out` (one-pass `Pixels` shift is always 6).
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
 fn filter_pixels<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN: bool>(
     src: &[S],
     stride: usize,
@@ -1231,7 +1231,7 @@ fn filter_pixels<S: Sample, const W: usize, const T: usize, const SIGNS: u8, con
 
 /// [`filter_pixels()`] with the kernel for `taps`.
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
 fn filter_samples_pixels<S: Sample, const W: usize, const DOWN: bool>(
     (src, stride): (&[S], usize),
     taps: &Taps,
@@ -1320,7 +1320,7 @@ fn vertical<const W: usize, const N: usize, const T: usize>(
 /// [`vertical`] writing clamped samples straight to `out`.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // The source, the filter, the destination.
 fn vertical_pixels<S: Sample, const W: usize, const N: usize, const T: usize>(
     rows: &[[i16; W]],
     taps: &[i8; T],
