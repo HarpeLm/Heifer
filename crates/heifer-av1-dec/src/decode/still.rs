@@ -783,13 +783,7 @@ impl<'h, S: Sample> Still<'_, 'h, S> {
         for band in self.bands_of(row) {
             let new = || {
                 let rows = band * BAND4..((band + 1) * BAND4).min(self.f.mi_rows);
-                FrameState::for_row_merge(
-                    self.f.seq,
-                    self.f.fh,
-                    self.f.cdfs.clone(),
-                    rows,
-                    0..self.f.mi_cols,
-                )
+                FrameState::for_row_merge(self.f.seq, self.f.fh, None, rows, 0..self.f.mi_cols)
             };
             let f = &mut lock(&self.bands[band]).f;
             f.get_or_insert_with(new).merge_filter_only(&tile.f);
