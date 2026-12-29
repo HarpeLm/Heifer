@@ -460,6 +460,9 @@ pub fn encode_rgba8(
 }
 
 /// Encodes 8-bit RGB pixels (row-major, 3 bytes per pixel) as a HEIC file.
+///
+/// To store an ICC profile or EXIF too, or for 16-bit RGB pixels, use `image_crate::HeifEncoder`
+/// (feature `image`), which also borrows the pixels.
 pub fn encode_rgb8(
     width: u32,
     height: u32,
@@ -558,6 +561,9 @@ pub fn encode(image: &Image, options: &EncodeOptions) -> Result<Vec<u8>, Error> 
 ///
 /// The pixels of a decoded image are already upright: the EXIF orientation tag, if any, is set
 /// to 1 so that no viewer rotates them again.
+///
+/// An [`Image`] holds 16-bit RGBA samples. For RGB pixels of 8 or 16 bits that you already hold,
+/// `image_crate::HeifEncoder` (feature `image`) stores the ICC profile and EXIF without that copy.
 pub fn encode_with_metadata(
     image: &Image,
     metadata: &Metadata,
