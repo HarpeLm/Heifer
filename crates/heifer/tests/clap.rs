@@ -1,9 +1,12 @@
 //! Pixels that a clean aperture (`clap`) leaves out must not show in those it keeps.
 #![cfg(feature = "encoder")]
 
-use heifer::{EncodeOptions, Image, MetadataPatch, Options, Region, TransformAction};
+use heifer::{
+    EncodeOptions, Image, MetadataPatch, Options, PreviewOptions, Region, TransformAction,
+};
 use heifer_isobmff::CleanAperture;
 use heifer_isobmff::HeifFile;
+use heifer_isobmff::boxes::Property;
 use heifer_isobmff::writer::{HeifWriter, ImageSpec};
 
 /// Size of the coded pictures, and the grey pixels of the whole image. The others are red.
@@ -29,6 +32,10 @@ fn tile(x0: u32, y0: u32, depth: u8) -> Vec<u8> {
 
 /// A grid of 2×2 tiles.
 fn grid(depth: u8) -> Vec<u8> {
+    turned_grid(depth, 1)
+}
+
+fn turned_grid(depth: u8, orientation: u16) -> Vec<u8> {
     let mut writer = HeifWriter::new();
     let mut ids = Vec::new();
     for i in 0..4 {
@@ -49,7 +56,29 @@ fn grid(depth: u8) -> Vec<u8> {
     }
     let grid = writer.add_grid(2, 2, 2 * SIZE, 2 * SIZE, &ids, None, None);
     writer.set_primary(grid);
+    writer.add_orientation(grid, orientation);
     writer.finish()
+}
+
+/// Exchanges the `clap` and the `irot` of the primary image.
+fn swap_turn_and_aperture(bytes: &mut [u8]) {
+    let find = |kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap();
+    let (mut at, ipma) = (find(b"ipco") + 4, find(b"ipma"));
+    let (mut clap, mut irot) = (0, 0);
+    for index in 0x81.. {
+        match &bytes[at + 4..at + 8] {
+            b"clap" => clap = index,
+            b"irot" => irot = index,
+            b"ipma" => break,
+            _ => {}
+        }
+        at += u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    let pair = bytes[ipma..]
+        .windows(2)
+        .position(|w| w == [clap, irot] || w == [irot, clap]);
+    let pair = ipma + pair.unwrap();
+    bytes.swap(pair, pair + 1);
 }
 
 /// Sets the aperture `kept` of an image of `size`×`size`.
@@ -121,6 +150,61 @@ fn chroma_stops_at_the_aperture() {
         // Odd edges.
         let kept = Region::new(25, 41, 69, 53);
         check(&clapped(&file, 2 * SIZE, kept), kept, depth);
+    }
+}
+
+/// An aperture that comes after a turn is one that comes before it, elsewhere in the picture.
+#[test]
+fn apertures_of_a_grid_apply_before_or_after_a_turn() {
+    let size = 2 * SIZE;
+    let file = turned_grid(8, 6);
+    let first = |bytes: &[u8]| {
+        let file = HeifFile::parse(bytes).unwrap();
+        let mut properties = file.item_properties(file.primary_id).unwrap();
+        properties.find_map(|p| match p {
+            Property::CleanAperture { .. } => Some("clap"),
+            Property::Rotation(_) => Some("irot"),
+            _ => None,
+        })
+    };
+    let with = |kept, order| {
+        let mut bytes = clapped(&file, size, kept);
+        if first(&bytes) != Some(order) {
+            swap_turn_and_aperture(&mut bytes);
+        }
+        assert_eq!(first(&bytes), Some(order));
+        bytes
+    };
+    let whole = heifer::decode(&file).unwrap();
+    for kept in [
+        Region::new(24, 40, 72, 56),
+        Region::new(65, 3, 61, 50),
+        Region::new(5, 70, 40, 58),
+    ] {
+        let after = with(kept, "irot");
+        // The same pixels of the picture before its clockwise turn.
+        let source = Region::new(kept.y, size - kept.x - kept.width, kept.height, kept.width);
+        let before = with(source, "clap");
+        let image = whole.crop(kept.x, kept.y, kept.width, kept.height);
+        for file in [&after, &before] {
+            for threads in [1, 4] {
+                let options = Options::new().with_max_threads(threads);
+                let decoded = heifer::decode_with_options(file, &options).unwrap();
+                // The chroma at the edges depends on which side the aperture is.
+                assert_eq!((decoded.width, decoded.height), (kept.width, kept.height));
+                let inner = |i: &Image| i.crop(2, 2, kept.width - 4, kept.height - 4);
+                assert_eq!(inner(&decoded), inner(&image));
+                let region = Region::new(7, 9, 30, 21);
+                assert_eq!(
+                    heifer::decode_region_with_options(file, region, &options).unwrap(),
+                    decoded.crop(region.x, region.y, region.width, region.height)
+                );
+            }
+        }
+        let preview = |bytes: &[u8]| {
+            heifer::decode_preview_rgba8(bytes, &PreviewOptions::new(32, 32)).unwrap()
+        };
+        assert_eq!(preview(&after), preview(&before));
     }
 }
 
