@@ -1,5 +1,7 @@
 //! YCbCr to RGB conversion (ITU-T H.273 matrix coefficients).
 
+use std::sync::LazyLock;
+
 use crate::DecodeControl;
 use crate::hevc::{CropWindow, DecodedFrameView, Frame};
 
@@ -50,6 +52,89 @@ impl ChromaTerms {
         }
     }
 }
+
+/// A transfer function and its inverse, from tables: six powers a pixel took a minute on the
+/// largest images. Within 0.2 of a 16-bit step of the exact values, and 1.1 for the first 8.
+struct Curves {
+    linear: Box<[f64]>,
+    coded: Box<[f64]>,
+}
+
+impl Curves {
+    /// Even steps of the coded values, from 0 to 1.
+    const STEPS: u32 = 1 << 14;
+    /// 2^-48 as the bits of an `f32`, below which light counts as black. From there on, every
+    /// power of two has 128 steps: the curves are steep near black.
+    const BLACK: u32 = (127 - 48) << 23;
+    const SHIFT: u32 = 23 - 7;
+
+    fn new(linear: fn(f64) -> f64, coded: fn(f64) -> f64) -> Self {
+        let light = |i: u32| f64::from(f32::from_bits(Self::BLACK + (i << Self::SHIFT)));
+        // One more step than there are, to interpolate the last value with.
+        Self {
+            linear: (0..=Self::STEPS + 1)
+                .map(|i| linear((f64::from(i) / f64::from(Self::STEPS)).min(1.0)))
+                .collect(),
+            coded: (0..=48 * 128 + 1)
+                .map(|i| coded(light(i).min(1.0)))
+                .collect(),
+        }
+    }
+
+    fn linear(&self, coded: f64) -> f64 {
+        let at = coded.clamp(0.0, 1.0) * f64::from(Self::STEPS);
+        let i = at as usize;
+        self.linear[i] + (self.linear[i + 1] - self.linear[i]) * (at - i as f64)
+    }
+
+    fn coded(&self, linear: f64) -> f64 {
+        let bits = (linear.clamp(0.0, 1.0) as f32).to_bits();
+        let bits = bits.saturating_sub(Self::BLACK);
+        let i = (bits >> Self::SHIFT) as usize;
+        let part = f64::from(bits % (1 << Self::SHIFT)) / f64::from(1 << Self::SHIFT);
+        self.coded[i] + (self.coded[i + 1] - self.coded[i]) * part
+    }
+}
+
+/// SMPTE ST 2084, with 1 for 10000 cd/m².
+static PQ: LazyLock<Curves> = LazyLock::new(|| {
+    const M1: f64 = 0.159_301_757_812_5;
+    const M2: f64 = 78.843_75;
+    const C1: f64 = 0.835_937_5;
+    const C2: f64 = 18.851_562_5;
+    const C3: f64 = 18.687_5;
+    let linear = |coded: f64| {
+        let n = coded.powf(1.0 / M2);
+        ((n - C1).max(0.0) / (C2 - C3 * n)).powf(1.0 / M1)
+    };
+    let coded = |linear: f64| {
+        let n = linear.powf(M1);
+        ((C1 + C2 * n) / (1.0 + C3 * n)).powf(M2)
+    };
+    Curves::new(linear, coded)
+});
+
+/// The OETF of Rec. ITU-R BT.2100 for HLG.
+static HLG: LazyLock<Curves> = LazyLock::new(|| {
+    const A: f64 = 0.178_832_77;
+    const B: f64 = 0.284_668_92;
+    const C: f64 = 0.559_910_73;
+    let linear = |coded: f64| {
+        if coded <= 0.5 {
+            coded * coded / 3.0
+        } else {
+            (((coded - C) / A).exp() + B) / 12.0
+        }
+    };
+    let coded = |linear: f64| {
+        if linear <= 1.0 / 12.0 {
+            (3.0 * linear).sqrt()
+        } else {
+            A * (12.0 * linear - B).ln() + C
+        }
+    };
+    Curves::new(linear, coded)
+});
 
 /// Reusable per-thread row buffers for [`frame_to_rgba_into_with_scratch`].
 #[derive(Debug, Default)]
@@ -503,52 +588,7 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
             .map(|x| (x / sx).min(cw - 1) as usize)
             .collect();
         let is_hlg = params.matrix == 14 && transfer == Some(18);
-        let pq_eotf = |v: f64| -> f64 {
-            const M1: f64 = 0.159_301_757_812_5;
-            const M2: f64 = 78.843_75;
-            const C1: f64 = 0.835_937_5;
-            const C2: f64 = 18.851_562_5;
-            const C3: f64 = 18.687_5;
-            let n = v.clamp(0.0, 1.0).powf(1.0 / M2);
-            let num = (n - C1).max(0.0);
-            let den = C2 - C3 * n;
-            if den <= 0.0 {
-                1.0
-            } else {
-                (num / den).powf(1.0 / M1)
-            }
-        };
-        let pq_oetf = |l: f64| -> f64 {
-            const M1: f64 = 0.159_301_757_812_5;
-            const M2: f64 = 78.843_75;
-            const C1: f64 = 0.835_937_5;
-            const C2: f64 = 18.851_562_5;
-            const C3: f64 = 18.687_5;
-            let lm = l.clamp(0.0, 1.0).powf(M1);
-            ((C1 + C2 * lm) / (1.0 + C3 * lm)).powf(M2)
-        };
-        let hlg_inv_oetf = |v: f64| -> f64 {
-            const A: f64 = 0.178_832_77;
-            const B: f64 = 0.284_668_92;
-            const C: f64 = 0.559_910_73;
-            let v = v.clamp(0.0, 1.0);
-            if v <= 0.5 {
-                v * v / 3.0
-            } else {
-                (((v - C) / A).exp() + B) / 12.0
-            }
-        };
-        let hlg_oetf = |e: f64| -> f64 {
-            const A: f64 = 0.178_832_77;
-            const B: f64 = 0.284_668_92;
-            const C: f64 = 0.559_910_73;
-            let e = e.clamp(0.0, 1.0);
-            if e <= 1.0 / 12.0 {
-                (3.0 * e).sqrt()
-            } else {
-                A * (12.0 * e - B).ln() + C
-            }
-        };
+        let curves = if is_hlg { &*HLG } else { &*PQ };
         for (y, out_row) in rows {
             let yc = (y as u32 / sy).min(chh - 1) as usize;
             let cb_start = (cb_y0 + yc) * cb_stride + cb_x0;
@@ -588,17 +628,12 @@ fn planes_to_rgba_into_with_scratch<'o, P: Copy + Into<i32>, S: Sample + 'o>(
                         i + 0.032_615 * c1 - 0.676_887 * c2,
                     )
                 };
-                let (l, m, s) = if is_hlg {
-                    (hlg_inv_oetf(lp), hlg_inv_oetf(mp), hlg_inv_oetf(sp))
-                } else {
-                    (pq_eotf(lp), pq_eotf(mp), pq_eotf(sp))
-                };
+                let [l, m, s] = [lp, mp, sp].map(|v| curves.linear(v));
                 let r = 3.436_606_694 * l - 2.506_452_118 * m + 0.069_845_424 * s;
                 let g = -0.791_329_555 * l + 1.983_600_451 * m - 0.192_270_896 * s;
                 let b = -0.025_949_899 * l - 0.098_913_714 * m + 1.124_863_613 * s;
                 let to_s = |v: f64| {
-                    let enc = if is_hlg { hlg_oetf(v) } else { pq_oetf(v) };
-                    S::from_u16((enc * max_out).round().clamp(0.0, max_out) as u16)
+                    S::from_u16((curves.coded(v) * max_out).round().clamp(0.0, max_out) as u16)
                 };
                 px.copy_from_slice(&[to_s(r), to_s(g), to_s(b), alpha]);
             }
@@ -1137,6 +1172,26 @@ mod tests {
         assert_eq!(pixel([1, 2, 3], 0, true), [3, 1, 2]);
         // Y = (R + 2G + B) / 4, Cg = (2G - R - B) / 4, Co = (R - B) / 2, from 128.
         assert_eq!(pixel([100, 78, 178], 8, true), [200, 50, 100]);
+    }
+
+    #[test]
+    fn curve_tables_are_close_to_the_exact_curves() {
+        let pq = |linear: f64| {
+            let n = linear.powf(2610.0 / 16384.0);
+            ((3424.0 + 2413.0 * 32.0 * n) / (4096.0 + 2392.0 * 32.0 * n)).powf(2523.0 / 32.0)
+        };
+        for i in 0..=1_000_003u32 {
+            let v = f64::from(i) / 1_000_003.0;
+            // Both ways, light as small as 2^-60 included.
+            let light = 2f64.powf(-60.0 * v);
+            assert!(
+                (PQ.coded(light) - pq(light)).abs() * 65535.0 < 0.2,
+                "{light}"
+            );
+            let most = if v * 65536.0 < 8.0 { 1.1 } else { 0.2 };
+            assert!((pq(PQ.linear(v)) - v).abs() * 65535.0 < most, "{v}");
+            assert!((HLG.coded(HLG.linear(v)) - v).abs() * 65535.0 < most, "{v}");
+        }
     }
 
     #[test]
