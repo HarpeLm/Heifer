@@ -1406,6 +1406,7 @@ fn encode_internal_typed<S: Sample>(
         SpeedPreset::Thorough | SpeedPreset::Slow => true,
     };
     let reduced_tx_set = !every_tx_type || is_inter_frame;
+    let quick = still_picture && !lossless && config.speed == SpeedPreset::Medium;
     let tiling = Tiling::new(mi_cols, mi_rows, tiles);
     let tile_bounds: Vec<(usize, usize, usize, usize)> = tiling
         .row_starts
@@ -1459,6 +1460,7 @@ fn encode_internal_typed<S: Sample>(
         screen_content,
         repeats: repeats.clone(),
         speed,
+        quick,
         every_tx_type,
         is_inter_frame,
         reference_select: plan.reference_select && is_inter_frame,
@@ -1545,6 +1547,7 @@ fn encode_internal_typed<S: Sample>(
                 screen_content,
                 repeats: repeats.clone(),
                 speed,
+                quick,
                 every_tx_type,
                 is_inter_frame,
                 reference_select: plan.reference_select && is_inter_frame,
