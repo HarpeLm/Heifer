@@ -38,6 +38,7 @@
 //! | `metadata_block_ids` / `metadata` | [`read_metadata`] / [`read_metadata_reader`] / [`read_iptc`] |
 //! | HDR gain maps & PQ/HLG | [`read_gain_map`] / [`read_gain_map_reader`] / [`decode_hdr`] |
 //! | `HeifContext::new` + `encode_image` | `encode` / `encode_with_metadata` / `encode_rgb8` / `encode_rgba8` |
+//! | RGB pixels of 8 or 16 bits with ICC and EXIF, without a copy | `image_crate::HeifEncoder` (feature `image`) |
 //! | Image sequences (`.heics` / `.avis`) | [`read_sequence`] / [`decode_sequence`] / `encode_sequence` |
 //! | `integration::image::register_all_decoding_hooks` | `image_crate::register_image_decoder_hooks` |
 //!
