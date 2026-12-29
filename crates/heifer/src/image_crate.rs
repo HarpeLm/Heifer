@@ -555,6 +555,33 @@ mod encoder {
     /// [`Orientation::remove_from_exif_chunk`](image::metadata::Orientation::remove_from_exif_chunk).
     /// The other formats have no such transforms, and their tag is also set to 1: turn the pixels
     /// first.
+    ///
+    /// `write_image` borrows the pixels. To store an ICC profile or EXIF with RGB pixels of 8 or 16
+    /// bits, it thus takes 8 bytes less per pixel than making an [`Image`](crate::Image), of 16-bit
+    /// RGBA samples, for [`encode_with_metadata`](crate::encode_with_metadata).
+    ///
+    /// ```
+    /// use heifer::EncodeOptions;
+    /// use heifer::image_crate::HeifEncoder;
+    /// use image::{ExtendedColorType, ImageEncoder};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (width, height) = (64, 48);
+    /// let rgb = vec![200u8; width * height * 3];
+    /// let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0"; // from the original file
+    ///
+    /// let mut heic = Vec::new();
+    /// let mut encoder = HeifEncoder::with_options(&mut heic, EncodeOptions::new().with_quality(90));
+    /// encoder.set_exif_metadata(tiff.to_vec())?; // and `set_icc_profile`
+    /// encoder.write_image(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)?;
+    /// assert_eq!(heifer::read_metadata(&heic)?.exif.as_deref(), Some(&tiff[..]));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// 16-bit samples are given as bytes in native order, for example with `bytemuck::cast_slice`,
+    /// and `ExtendedColorType::Rgb16`. With
+    /// [`EncodeOptions::with_hdr_pq`](crate::EncodeOptions::with_hdr_pq), they make a 10-bit PQ file.
     #[derive(Debug)]
     pub struct HeifEncoder<W: Write> {
         writer: W,
