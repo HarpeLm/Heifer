@@ -2927,7 +2927,52 @@ fn cdef_narrow<const PRI: bool, const SEC: bool, const ROWS: usize, F: Sample, S
     // What the taps add and take away: at most 12 × 15 + 12 × 4, so these sums fit in 8 bits.
     let (mut more, mut less) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
     let (mut max, mut min) = (v, v);
-    if PRI && !SEC {
+    if cfg!(target_arch = "x86_64") {
+        // SSE2 has no product of bytes: the weights, 4 and 2 or 3 and 3, then 2 and 1, are made of
+        // additions.
+        for (primary, (strength, adj, weights)) in [(true, pri), (false, sec)] {
+            if if primary { !PRI } else { !SEC } {
+                continue;
+            }
+            let mut sums = [[[F::ZERO; CDEF_LANES]; 2]; 2];
+            for (sums, around) in sums.iter_mut().zip(around) {
+                let (mut m, mut l) = ([F::ZERO; CDEF_LANES], [F::ZERO; CDEF_LANES]);
+                for sides in if primary { &around[..1] } else { &around[1..] } {
+                    for p in [load(sides[0]), load(sides[1])] {
+                        for j in 0..CDEF_LANES {
+                            let up = p[j].saturating_sub(v[j]);
+                            let down = v[j].saturating_sub(p[j]);
+                            let limit = strength.saturating_sub((up | down) >> adj);
+                            m[j] = m[j] + up.min(limit);
+                            l[j] = l[j] + down.min(limit);
+                            if PRI && SEC {
+                                max[j] = max[j].max(p[j]);
+                                min[j] = min[j].min(p[j]);
+                            }
+                        }
+                    }
+                }
+                *sums = [m, l];
+            }
+            let [[am, al], [bm, bl]] = sums;
+            let [ka, kb] = [4, 3].map(|w| F::from_i16(255 * i16::from(weights[0] == w)));
+            if primary {
+                for j in 0..CDEF_LANES {
+                    let both = am[j] + bm[j];
+                    more[j] = both + both + am[j] + am[j].min(ka) + bm[j].min(kb);
+                }
+                for j in 0..CDEF_LANES {
+                    let both = al[j] + bl[j];
+                    less[j] = both + both + al[j] + al[j].min(ka) + bl[j].min(kb);
+                }
+            } else {
+                for j in 0..CDEF_LANES {
+                    more[j] = more[j] + am[j] + am[j] + bm[j];
+                    less[j] = less[j] + al[j] + al[j] + bl[j];
+                }
+            }
+        }
+    } else if PRI && !SEC {
         // Sum the two symmetric primary taps at distance `k` before multiplying by `weight`,
         // halving NEON `mul`/`mla` count.
         let (strength, adj, weights) = pri;
