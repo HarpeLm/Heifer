@@ -84,7 +84,27 @@ impl SymbolEncoder {
     /// `read_bool()`'s inverse: one bit with even odds.
     #[inline]
     pub(crate) fn bool(&mut self, bit: bool) {
-        self.encode(&[16384, 32768, 0], usize::from(bit));
+        if self.dry {
+            return;
+        }
+        // `encode()` with a CDF of `[16384, 32768]`.
+        let v = ((self.rng >> 8) << 7) + EC_MIN_PROB;
+        if bit {
+            self.normalize(self.low + u64::from(self.rng - v), v);
+        } else {
+            self.normalize(self.low, self.rng - v);
+        }
+    }
+
+    /// The part of `level` over 14, as an Exp-Golomb code.
+    #[inline]
+    pub(crate) fn escape(&mut self, level: u32) {
+        if level > 14 {
+            let x = level - 14;
+            let length = 32 - x.leading_zeros();
+            self.literal(length - 1, 0);
+            self.literal(length, x);
+        }
     }
 
     /// `read_literal(n)`'s inverse: `n` bits of `value`, most significant first.
