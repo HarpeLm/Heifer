@@ -99,10 +99,8 @@ mod av1;
 /// The HEVC decoder and its picture types, which the other codecs use too.
 #[cfg(feature = "heic")]
 mod hevc {
-    #[cfg(feature = "avif")]
-    pub use heifer_hevc_dec::decoder::Frame8;
     pub use heifer_hevc_dec::decoder::{
-        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame,
+        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, Frame8,
         decode_units_view_into, decode_units_with_sets_view_into, parse_base_parameter_sets,
         parse_base_parameter_sets_with_cancel,
     };
