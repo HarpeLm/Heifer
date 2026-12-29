@@ -708,6 +708,7 @@ const SMOOTH: u8 = 0b0100_0010;
 const POSITIVE: u8 = 0;
 
 /// The sums of a row: `v` has the samples of each of the middle `T` taps.
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 fn filter_row<S: Sample, const W: usize, const T: usize, const SIGNS: u8>(
     v: &[&[S; W]; T],
@@ -739,35 +740,50 @@ fn filter<S: Sample, const W: usize, const T: usize, const SIGNS: u8, const DOWN
 ) {
     let taps = *middle::<_, T>(taps);
     #[cfg(target_arch = "x86_64")]
-    if size_of::<S>() == 2 {
-        let signed: [i16; T] = std::array::from_fn(|t| {
+    {
+        let signed: [i16; T] = std::hint::black_box(std::array::from_fn(|t| {
             let minus = SIGNS >> (t + (8 - T) / 2) & 1 != 0;
             let tap = i16::from(taps[t]);
             if minus { -tap } else { tap }
-        });
-        let (taps, all) = (pairs::taps(&signed), std::hint::black_box(-1));
-        filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
-            pairs::row(|t| v[t], S::to_i16, T, &taps, all, (round, shift), out);
-        });
-        return;
+        }));
+        if size_of::<S>() == 1 {
+            // Additions alone: to subtract some products, LLVM shuffles the samples of rows of 8.
+            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                for i in 0..W {
+                    let mut sum = round as i16;
+                    for t in 0..T {
+                        sum = sum.wrapping_add(v[t][i].to_i16().wrapping_mul(signed[t]));
+                    }
+                    out[i] = sum >> shift;
+                }
+            });
+        } else {
+            let (taps, all) = (pairs::taps(&signed), std::hint::black_box(-1));
+            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                pairs::row(|t| v[t], S::to_i16, T, &taps, all, (round, shift), out);
+            });
+        }
     }
-    let start = S::Acc::new(round);
-    // The shifts of 8-bit samples: before a vertical filter, and of one filter alone.
-    match shift {
-        2 if size_of::<S>() == 1 => {
-            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
-                filter_row::<S, W, T, SIGNS>(v, &taps, start, 2, out);
-            });
-        }
-        6 if size_of::<S>() == 1 => {
-            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
-                filter_row::<S, W, T, SIGNS>(v, &taps, start, 6, out);
-            });
-        }
-        _ => {
-            filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
-                filter_row::<S, W, T, SIGNS>(v, &taps, start, shift, out);
-            });
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let start = S::Acc::new(round);
+        // The shifts of 8-bit samples: before a vertical filter, and of one filter alone.
+        match shift {
+            2 if size_of::<S>() == 1 => {
+                filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                    filter_row::<S, W, T, SIGNS>(v, &taps, start, 2, out);
+                });
+            }
+            6 if size_of::<S>() == 1 => {
+                filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                    filter_row::<S, W, T, SIGNS>(v, &taps, start, 6, out);
+                });
+            }
+            _ => {
+                filter_by::<S, W, T, DOWN>(src, stride, out, |v, out| {
+                    filter_row::<S, W, T, SIGNS>(v, &taps, start, shift, out);
+                });
+            }
         }
     }
 }
@@ -1365,7 +1381,7 @@ pub(crate) fn weighted<S: Sample>(
     let d = d.known::<S>();
     let (fwd, bck, shift) = (fwd as i16, bck as i16, d.post + 4);
     let round = 16 * S::BIAS + (1 << (shift - 1));
-    rows(a, b, w, out, out_stride, |_, a, b, out| {
+    rows(a, b, w, out, out_stride, |a, b, out| {
         // As in the vertical filters: the 16 bits of the weights stay known in the loop.
         #[cfg(target_arch = "x86_64")]
         let (fwd, bck) = std::hint::black_box((fwd, bck));
@@ -1389,8 +1405,10 @@ pub(crate) fn masked<S: Sample>(
     let d = d.known::<S>();
     let shift = d.post + 6;
     let round = 64 * S::BIAS + (1 << (shift - 1));
-    rows(a, b, w, out, out_stride, |r, a, b, out| {
-        let mask = &mask[r * w..][..out.len()];
+    let mut masks = mask;
+    rows(a, b, w, out, out_stride, |a, b, out| {
+        let (mask, next) = masks.split_at(out.len());
+        masks = next;
         #[cfg(target_arch = "x86_64")]
         if size_of::<S>() == 1 {
             // `b + ((a - b) * m >> 6)`, in 16 bits: the high half of an unsigned product, of the
@@ -1419,7 +1437,7 @@ fn rows<S>(
     w: usize,
     out: &mut [S],
     out_stride: usize,
-    f: impl Fn(usize, &[i16], &[i16], &mut [S]),
+    mut f: impl FnMut(&[i16], &[i16], &mut [S]),
 ) {
     // Rows of a known length need no loop, or one without a remainder.
     macro_rules! widths {
@@ -1427,14 +1445,14 @@ fn rows<S>(
             match w {
                 $($w => {
                     let ab = a.as_chunks::<$w>().0.iter().zip(b.as_chunks::<$w>().0);
-                    for (r, (out, (a, b))) in out.chunks_mut(out_stride).zip(ab).enumerate() {
-                        f(r, a, b, out.first_chunk_mut::<$w>().expect("a row"));
+                    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
+                        f(a, b, out.first_chunk_mut::<$w>().expect("a row"));
                     }
                 })*
                 _ => {
                     let ab = a.chunks_exact(w).zip(b.chunks_exact(w));
-                    for (r, (out, (a, b))) in out.chunks_mut(out_stride).zip(ab).enumerate() {
-                        f(r, a, b, &mut out[..w]);
+                    for (out, (a, b)) in out.chunks_mut(out_stride).zip(ab) {
+                        f(a, b, &mut out[..w]);
                     }
                 }
             }
