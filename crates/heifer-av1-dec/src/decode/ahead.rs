@@ -4,7 +4,6 @@
 //! only need the rows of the others that its blocks point to.
 
 use std::any::Any;
-use std::sync::MutexGuard;
 
 use super::*;
 
@@ -174,6 +173,7 @@ struct Shared<'a> {
     /// Threads for a task that is alone.
     spare: usize,
     max_pixels: u64,
+    stash: Arc<Stash>,
 }
 
 impl Decoder {
@@ -229,6 +229,7 @@ impl Decoder {
             ahead,
             spare: if alone { threads } else { 1 },
             max_pixels: self.max_pixels(),
+            stash: Arc::default(),
         };
         std::thread::scope(|scope| {
             // On an error, or a panic of `done`: the threads stop.
@@ -277,9 +278,10 @@ impl<'a> Shared<'a> {
             if let Some((decoded, current)) =
                 first.and_then(|f| Some((f.decoded.take()?, f.current.take())))
             {
-                state.flights.pop_front();
+                let over = state.flights.pop_front();
                 state.given += 1;
                 drop(state);
+                drop(over);
                 // For the frame that can begin.
                 self.changed.notify_one();
                 return (current, decoded);
@@ -317,10 +319,12 @@ impl<'a> Shared<'a> {
             let flight = &mut state.flights[at];
             flight.progress.start(task);
             let work = flight.work.clone();
-            if state.idle > 0 && state.next().is_some() {
+            let more = state.idle > 0 && state.next().is_some();
+            drop(state);
+            // Without the lock, that the thread takes as it wakes up.
+            if more {
                 self.changed.notify_one();
             }
-            drop(state);
             let outcome = work.map_or(Err(MISSING), |work| work.run(task, &mut tools));
             state = self.lock();
             // It is not there any more if it failed.
@@ -336,15 +340,19 @@ impl<'a> Shared<'a> {
                 }
                 Err(error) => Err(error),
             };
-            flight.work = None;
+            let over = flight.work.take();
             flight.decoded.get_or_insert(decoded);
             if self.frames.len() == 1 {
                 state.stop = true;
                 self.changed.notify_all();
             }
+            drop(state);
             if at == Some(0) {
                 self.decoded.notify_one();
             }
+            // Freeing what the frame needed takes long.
+            drop(over);
+            state = self.lock();
         }
         drop(state);
         // Only a panic stops the others.
@@ -363,7 +371,9 @@ impl<'a> Shared<'a> {
                 Some(idx) => state.references.existing(idx),
                 None => {
                     let sb_log2 = 6 + u32::from(frame.sequence.use_128x128_superblock);
-                    Ok(Arc::new(RefFrame::new(frame, sb_log2)))
+                    let mut current = RefFrame::new(frame, sb_log2);
+                    current.stash = Arc::downgrade(&self.stash);
+                    Ok(Arc::new(current))
                 }
             };
             state.flights.push_back(match current {
@@ -535,6 +545,7 @@ struct Coded<'a, S: Sample> {
     max_pixels: u64,
     /// Threads for a task that is alone.
     spare: usize,
+    stash: Arc<Stash>,
     /// What `Task::Begin` finds out: the reference frames, and the motion field.
     begun: OnceLock<(mc::Refs, Arc<MotionField>)>,
     tiles: Vec<Mutex<Option<TileDecoder<'a, S>>>>,
@@ -586,12 +597,7 @@ impl<S: Sample> RowSamples<S> {
     }
 }
 
-/// Only one task at a time uses what it locks: this never waits long.
-fn lock<T>(part: &Mutex<T>) -> MutexGuard<'_, T> {
-    part.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl<'a, S: Sample + 'static> Coded<'a, S> {
+impl<'a, S: PainterSlot + 'static> Coded<'a, S> {
     fn new(
         frame: &'a CodedFrame<'a>,
         slots: [Option<Arc<RefFrame>>; 8],
@@ -610,6 +616,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             out,
             max_pixels: shared.max_pixels,
             spare: shared.spare,
+            stash: Arc::clone(&shared.stash),
             begun: OnceLock::new(),
             tiles: frame.tiles.iter().map(|_| Mutex::new(None)).collect(),
             reading: Mutex::new(Reading {
@@ -668,14 +675,17 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         // What the filters read of the blocks is put together row by row, unless the frame is upscaled.
         let by_rows = fh.upscaled_width == fh.frame_width;
         let whole = frame.tiles.len() == 1 || !by_rows || fh.segmentation.enabled;
-        let mut state = begin::<S>(
+        let mut spare = lock(&self.stash.tiles).pop().unwrap_or_default();
+        let begun = begin::<S>(
             frame,
             &self.slots,
             self.max_pixels,
             false,
             whole,
-            &mut Spare::default(),
-        )?;
+            &mut spare,
+        );
+        lock(&self.stash.tiles).push(spare);
+        let mut state = begun?;
         if frame.header.disable_frame_end_update_cdf {
             let _ = self.out.cdfs.set(Box::new(Cdfs::clone(state.cdfs())));
         }
@@ -703,7 +713,8 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     /// the header tells what they may need.
     fn row_filters(f: &FrameState<'a, S>) -> Option<(FrameState<'a, S>, filter::RowFilters<S>)> {
         let (fh, cdef) = (f.fh, &f.fh.cdef);
-        let mut state = FrameState::for_row_merge(f.seq, fh, None, 0..0, 0..0);
+        let mut state =
+            FrameState::for_row_merge(f.seq, fh, None, 0..0, 0..0, &mut Spare::default());
         let strengths = [
             cdef.y_pri_strength,
             cdef.y_sec_strength,
@@ -736,7 +747,8 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             let mut blocks = lock(&self.blocks[row]);
             let state = blocks.get_or_insert_with(|| {
                 let cols = 0..tile.mi_cols;
-                FrameState::for_row_merge(tile.seq, tile.fh, None, rows, cols)
+                let mut spare = lock(&self.stash.rows).pop().unwrap_or_default();
+                FrameState::for_row_merge(tile.seq, tile.fh, None, rows, cols, &mut spare)
             });
             state.merge_filter_only(tile);
         }
@@ -751,30 +763,37 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     /// The decoder of a tile that nothing is read of.
     fn tile(&self, num: usize) -> Result<TileDecoder<'a, S>, Error> {
         let tile = &self.frame.tiles[num];
-        let mut reading = lock(&self.reading);
+        let mut spare = lock(&self.stash.tiles).pop().unwrap_or_default();
         let state = if self.tiles.len() == 1 {
-            reading.state.take()
+            lock(&self.reading).state.take()
         } else {
+            let reading = lock(&self.reading);
             let state = reading.state.as_ref();
-            state.map(|state| Box::new(state.tile_state(tile, false)))
+            state.map(|state| Box::new(state.tile_state(tile, false, &mut spare)))
         };
-        drop(reading);
-        let painter = Painter::new(self.frame.sequence.color.bit_depth.into(), self.sub());
-        TileDecoder::new(state.ok_or(MISSING)?, tile, painter)
+        let state = state.ok_or(MISSING)?;
+        let painter = spare.painter(state.bit_depth, self.sub());
+        let cdfs = Box::new(Cdfs::clone(state.cdfs()));
+        TileDecoder::with_spare(state, tile, painter, cdfs, &mut spare)
     }
 
     fn read(&self, num: usize, row: usize) -> Result<Outcome, Error> {
         let mut slot = lock(&self.tiles[num]);
-        let mut tile = match slot.take() {
-            Some(tile) => tile,
-            None => self.tile(num)?,
-        };
+        // Not moved out: it is large, and a tile has many rows.
+        if slot.is_none() {
+            *slot = Some(self.tile(num)?);
+        }
+        let tile = slot.as_mut().ok_or(MISSING)?;
         let sb4 = superblock(self.frame);
         let end = (row + 1) * sb4;
-        tile.queue.get_or_insert_default();
+        let mut queue = Queue::default();
+        // Lists that grow would copy what they have.
+        queue.row.moves = lock(&self.stash.moves).pop().unwrap_or_default();
+        queue.row.batch = lock(&self.stash.batches).pop().unwrap_or_default();
+        tile.queue = Some(queue);
         tile.decode_row(row * sb4, sb4)?;
         let read = tile.queue.take().unwrap_or_default().row;
-        let (needs, moves) = (read.needs, read.moves.ops.len());
+        let needs = read.needs;
         if self.filters.get().is_some() {
             self.keep_blocks(&mut tile.f, row);
         }
@@ -792,33 +811,38 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         }
         drop(samples);
         if end < tile.row_end {
-            // The next row has about as many: growing would copy them.
-            let mut queue = Queue::default();
-            queue.row.moves.ops.reserve(moves);
-            tile.queue = Some(queue);
-            *slot = Some(tile);
             return Ok(Outcome::Read(needs));
         }
-        tile.sd.finish()?;
+        let tile = slot.take().ok_or(MISSING)?;
+        let mut spare = Spare::default();
+        let (f, cdfs, painter) = tile.into_spare(&mut spare)?;
+        S::put_painter(&mut spare.painter, painter);
         if keeps_cdfs(&self.frame.header, num) {
-            let _ = self.out.cdfs.set(tile.cdf);
+            let _ = self.out.cdfs.set(cdfs);
         }
+        let mut over = None;
         let mut reading = lock(&self.reading);
         if let Some(state) = &mut reading.state {
             if state.mi_row_end > state.mi_row0 {
-                state.merge(&tile.f);
+                state.merge(&f);
             }
+            over = Some(f);
         } else {
-            reading.state = Some(tile.f);
+            reading.state = Some(f);
         }
         reading.left -= 1;
         if reading.left == 0 {
             let state = reading.state.as_ref().ok_or(MISSING)?;
             state.save_symbols(&self.out, None);
             if self.filters.get().is_some() {
-                reading.state = None;
+                over = over.or(reading.state.take());
             }
         }
+        drop(reading);
+        if let Some(f) = &mut over {
+            spare.keep(f);
+        }
+        lock(&self.stash.tiles).push(spare);
         Ok(Outcome::Read(needs))
     }
 
@@ -845,11 +869,16 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         let mono = self.frame.sequence.color.monochrome;
         let width = 4 * (self.frame.header.mi_cols as usize).next_multiple_of(32);
         let before = usize::from(row > 0);
+        let old = lock(&self.stash.bands).pop();
+        let mut old = old.map_or_else(Vec::new, owned_planes);
         let planes = (0..if mono { 1 } else { 3 }).map(|plane| {
             let (sx, sy) = if plane > 0 { self.sub() } else { (0, 0) };
             let (stride, rows) = (width >> sx, (4 * superblock(self.frame)) >> sy);
+            // Room for the line that the first row does not have.
+            let mut data = Spare::plane(&mut old, plane, stride * (rows + 1));
+            data.truncate(stride * (rows + before));
             Plane {
-                data: vec![S::ZERO; stride * (rows + before)],
+                data,
                 stride,
                 x0: 0,
                 y0: row * rows - before,
@@ -858,7 +887,9 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
         samples.planes = planes.collect();
         for mut read in std::mem::take(&mut samples.read) {
             painter.moves(&mut samples.bands(row), &[0; 3], refs, &read.moves);
-            read.moves = paint::Moves::default();
+            let mut moves = std::mem::take(&mut read.moves);
+            moves.clear();
+            lock(&self.stash.moves).push(moves);
             samples.read.push(read);
         }
         if samples.read.iter().any(|tile| !tile.batch.ops.is_empty()) {
@@ -877,8 +908,9 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
                 plane.data[..line.len()].copy_from_slice(line);
             }
         }
-        for tile in std::mem::take(&mut samples.read) {
-            painter.batch(&mut samples.planes, refs, &tile.batch);
+        let RowSamples { read, planes, .. } = &mut *samples;
+        for tile in read {
+            painter.batch(planes, refs, &tile.batch);
         }
         self.painted(row, &mut samples);
         Ok(Outcome::Done)
@@ -886,7 +918,11 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
 
     /// Lets the next row be predicted from `row`.
     fn painted(&self, row: usize, samples: &mut RowSamples<S>) {
-        samples.read = Vec::new();
+        for tile in samples.read.drain(..) {
+            let mut batch = tile.batch;
+            batch.clear();
+            lock(&self.stash.batches).push(batch);
+        }
         let planes = samples.planes.iter();
         let lines = planes.map(|p| p.data[p.data.len() - p.stride..].to_vec());
         let _ = self.last_lines[row].set(lines.collect());
@@ -927,12 +963,15 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
             false => None,
         };
         let mut samples = lock(&self.rows[row]);
-        let blocks = lock(&self.blocks[row]).take().ok_or(MISSING)?;
+        let mut blocks = lock(&self.blocks[row]).take().ok_or(MISSING)?;
         let mut bands = samples.bands(row);
         if filters.restores {
             let _ = self.edges[row].set(state.row_edges(&bands));
         }
         filters.cdef(&blocks, &mut bands, before, after);
+        let mut spare = Spare::default();
+        spare.keep(&mut blocks);
+        lock(&self.stash.rows).push(spare);
         if !filters.restores {
             self.give(row, &mut samples);
         }
@@ -1007,7 +1046,7 @@ impl<'a, S: Sample + 'static> Coded<'a, S> {
     }
 }
 
-impl<S: Sample + 'static> Work for Coded<'_, S> {
+impl<S: PainterSlot + 'static> Work for Coded<'_, S> {
     fn urgent(&self, progress: &Progress) -> Option<Task> {
         let fh = &self.frame.header;
         if progress.alone || fh.show_existing_frame.is_some() {
