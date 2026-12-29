@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.11.1 - 2026-12-29
+
+**Security**
+
+Five ways for a small HEIC or AVIF file to crash a decode or make it very expensive, reported by Lockbook. Times are those of a picture of 16384x16384 from a file of 60 KB, on ten threads of an Apple M5.
+
+- A grid with a tile outside the image, whose tiles have an alpha plane, panicked. New in 1.11.0. Such tiles are now skipped.
+- Each rotation or mirror of an image copied it, and a file can ask for 255 of them: 250 took 62 s. They are now added up and done in one or two copies: 0.4 s.
+- Overlays held all their layers in memory: they now hold one at a time. An overlay of eight 67-megapixel layers takes 0.4 GB instead of 2.3 GB.
+- ICtCp pictures computed the curves of PQ and HLG for each pixel: they now read them from tables. A PQ picture takes 0.7 s instead of 5.7 s. Colours differ by at most 0.2 of a 16-bit step, 1.1 in the eight darkest.
+- A forged `cu_qp_delta_abs` of 2^31 in HEVC panicked in builds with overflow checks, and one close to 2^32 was taken for a small negative value: both are now refused, as in 1.12.0.
+
 ## 1.11.0 - 2026-12-26
 
 **Added**
