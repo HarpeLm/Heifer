@@ -17,6 +17,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       # Tests that need a real file skip silently when it is missing: fetch them so that the
       # conformance and Nokia cases actually run.
+      - uses: actions/cache@v5
+        with:
+          path: tests/fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       # Install reference codecs on Linux so the dav1d, aom-tools, webp and ffmpeg tests run
@@ -56,6 +60,10 @@ jobs:
       # PNG decoding, then encoding, alone.
       - run: cargo clippy -p heifer --no-default-features --features png --all-targets -- -D warnings
       - run: cargo clippy -p heifer --no-default-features --features png-encoder --all-targets -- -D warnings
+      - uses: actions/cache@v5
+        with:
+          path: tests/fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - run: cargo test -p heifer --no-default-features --features heic,image
@@ -251,6 +259,10 @@ jobs:
           rust_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
           npm_version=$(node -p "JSON.parse(require('fs').readFileSync('npm/package.json', 'utf8')).version")
           test "$rust_version" = "$npm_version"
+      - uses: actions/cache@v5
+        with:
+          path: tests/fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('scripts/fetch-fixtures.sh') }}
       - run: ./scripts/fetch-fixtures.sh
         shell: bash
       - name: Build and test npm package
