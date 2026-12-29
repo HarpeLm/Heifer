@@ -486,24 +486,15 @@ struct Coeff {
     base: u8,
     /// What its place adds to the context of `coeff_br`.
     br: u8,
+    /// Its [`eob_ctx`] as the last coefficient.
+    last: u8,
+    /// Its [`eob_class`] as the last coefficient.
+    class: u8,
 }
 
 impl Coeff {
     /// The context of `coeff_base` is 0, whatever the levels around.
     const FIXED: u8 = u8::MAX;
-}
-
-/// What changes when a transform block ends at a coefficient instead of coding all of them.
-#[derive(Clone, Copy, Default)]
-struct End {
-    /// The index of the coefficient in the coding order.
-    index: usize,
-    /// The cost, without `bits`.
-    rd: f64,
-    /// The bits of the coefficients after it, less than 0.
-    after: f64,
-    /// The bits of its level, which is coded another way as the last one.
-    bits: f64,
 }
 
 /// The coding order of a transform block, with what depends only on places.
@@ -539,7 +530,7 @@ impl Order {
             usize::from(TX_HEIGHT[adjusted]),
         );
         let stride = w + 4;
-        let place = |&pos: &u16| {
+        let place = |(i, &pos): (usize, &u16)| {
             let (row, col) = (usize::from(pos) / w, usize::from(pos) % w);
             let (base, first) = match class {
                 TX_CLASS_2D if pos == 0 => (Coeff::FIXED, true),
@@ -559,6 +550,8 @@ impl Order {
                     (_, true) => 7,
                     _ => 14,
                 },
+                last: eob_ctx(i + 1, scan.len()) as u8,
+                class: eob_class(i + 1) as u8,
             }
         };
         let mut rank = vec![0; scan.len()];
@@ -573,7 +566,7 @@ impl Order {
             _ => [1, stride, 2 * stride, 3 * stride, 4 * stride],
         };
         Self {
-            places: scan.iter().map(place).collect(),
+            places: scan.iter().enumerate().map(place).collect(),
             rank,
             reach,
             near,
@@ -644,6 +637,17 @@ fn eob_pt(eob: usize) -> usize {
     }
 }
 
+/// Twice `eob_pt(eob) - 1`, plus the first bit of `eob_extra`: what the bits of `eob` depend on.
+fn eob_class(eob: usize) -> usize {
+    let eob_pt = eob_pt(eob);
+    2 * (eob_pt - 1)
+        + if eob_pt >= 3 {
+            (eob - 1) >> (eob_pt - 3) & 1
+        } else {
+            0
+        }
+}
+
 /// The context of `coeff_base_eob` in a block of `area` coefficients.
 fn eob_ctx(eob: usize, area: usize) -> usize {
     match eob - 1 {
@@ -680,7 +684,6 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     /// `coeff_buf` and `dequant_buf` of the two best transform types.
     kept: [[Box<[i32; 1024]>; 2]; 2],
     rdoq_coded: Box<[u8; 1296]>,
-    rdoq_ends: Box<[End; 1024]>,
     trellis_costs: [[Option<Box<TrellisCosts>>; 2]; 5],
     snap_pool: std::cell::RefCell<Vec<Snapshot<S>>>,
 }
@@ -1136,7 +1139,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             dequant_buf: Box::new([0; 1024]),
             kept: std::array::from_fn(|_| std::array::from_fn(|_| Box::new([0; 1024]))),
             rdoq_coded: vec![0u8; 1296].into_boxed_slice().try_into().unwrap(),
-            rdoq_ends: Box::new([End::default(); 1024]),
             trellis_costs: Default::default(),
             snap_pool: std::cell::RefCell::new(Vec::with_capacity(32)),
             f,
@@ -2003,14 +2005,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     }
                 };
                 if let Some((ch, rd)) = completed {
-                    try_part(
-                        &mut best_cost,
-                        &mut best_node,
-                        &mut placed,
-                        part,
-                        ch,
-                        rd,
-                    );
+                    try_part(&mut best_cost, &mut best_node, &mut placed, part, ch, rd);
                 }
             }
 
@@ -2051,14 +2046,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                         }
                     }
                     if !aborted {
-                        try_part(
-                            &mut best_cost,
-                            &mut best_node,
-                            &mut placed,
-                            part,
-                            ch,
-                            rd,
-                        );
+                        try_part(&mut best_cost, &mut best_node, &mut placed, part, ch, rd);
                     }
                 }
             }
@@ -4389,60 +4377,77 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         };
         let dc_ctx = self.dc_sign_ctx(plane, tx, start_x >> 2, start_y >> 2);
         let eob_pt_cdf = eob_pt_cdf(&self.cdf, tx, ptype, class);
-        let area = order.places.len();
-        let qm = self.qm_slice(plane, tx, tx_type);
+        // 32 is a weight of 1.
+        let weights = self.qm_slice(plane, tx, tx_type).unwrap_or(&[32; 1024]);
         let costs = self.trellis_costs[tx_ctx][ptype]
             .get_or_insert_with(|| Box::new(TrellisCosts::new(&self.cdf, tx_ctx, ptype)));
+        // The bits of ending at a coefficient, by its `class`.
+        let mut end_bits = [0.0f64; 22];
+        for pt in 1..=eob_pt(eob) {
+            let bits = skip_bits_0 + tx_type_bits + sym_bits(eob_pt_cdf, pt - 1);
+            end_bits[2 * pt - 2] = bits;
+            if let Some(rest) = pt.checked_sub(3) {
+                let extra = costs.extra[rest].map(|extra| bits + extra + rest as f64);
+                end_bits[2 * pt - 2..2 * pt].copy_from_slice(&extra);
+            }
+        }
+        let coeffs = &self.coeff_buf[..];
+        let dc_sign = sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(coeffs[0] < 0));
         // The costs of the coefficients seen, with their levels and without any.
         let (mut kept_rd, mut kept_bits, mut zero_total) = (0.0f64, 0.0f64, 0.0f64);
-        let mut ends = 0;
+        // What changes when the block ends at the best coefficient instead of coding all of them,
+        // with the bits of the coefficients after it, less than 0, and those of this end.
+        let (mut end_rd, mut end_after, mut end_cost) = (f64::INFINITY, 0.0, 0.0);
+        let mut best_eob = 0usize;
         for (i, place) in places.iter().enumerate().rev() {
             let p = usize::from(place.pos);
-            let c_raw = self.coeff_buf[p];
+            let c_raw = coeffs[p];
             let c_abs = f64::from(c_raw.unsigned_abs()) * (1.0 / 16.0);
             let d0 = sse_scale * c_abs * c_abs;
-
             let l_init = self.dequant_buf[p].unsigned_abs();
-
-            let mut q = if p == 0 { dc_q } else { ac_q };
-            if let Some(m) = qm {
-                q = (q * u32::from(m[p]) + 16) >> 5;
+            if l_init == 0 {
+                let ctx = order.contexts(place, &self.rdoq_coded[..]);
+                let bits = costs.base[ctx.0][0];
+                kept_rd += d0 + bits;
+                kept_bits += bits;
+                zero_total += d0;
+                continue;
             }
-            let sign_bits = if p == 0 {
-                sym_bits(&self.cdf.dc_sign[ptype][dc_ctx], usize::from(c_raw < 0))
-            } else {
-                1.0
-            };
+
+            let (q, sign_bits) = if i == 0 { (dc_q, dc_sign) } else { (ac_q, 1.0) };
+            let q = (q * u32::from(weights[p]) + 16) >> 5;
 
             // The level and the one below, or 1, 2 and 0 up to 2. What does not depend on the
             // levels chosen before comes first, not to wait for them, and the choice has no
             // branches, which are hard to predict.
             let low = l_init.max(2) - 1;
-            let fixed = |level: u32, tried: bool| {
+            let fixed = |level: u32| {
                 let deq = f64::from((level.wrapping_mul(q) & 0xFF_FFFF) >> shift);
                 let diff = c_abs - deq;
-                let bits = sign_bits + TrellisCosts::escape(level);
-                let rd = sse_scale * diff * diff + bits;
-                if tried { rd } else { f64::INFINITY }
+                sse_scale * diff * diff + (sign_bits + TrellisCosts::escape(level))
             };
             let zero_fixed = if l_init <= 2 { d0 } else { f64::INFINITY };
-            let low_fixed = fixed(low, l_init >= 1);
-            let high_fixed = fixed(low + 1, l_init >= 2);
+            let low_fixed = fixed(low);
+            let high_fixed = if l_init >= 2 {
+                fixed(low + 1)
+            } else {
+                f64::INFINITY
+            };
 
             let ctx = order.contexts(place, &self.rdoq_coded[..]);
             let base_cost = &costs.base[ctx.0];
             let zero_rd = zero_fixed + base_cost[0];
-            let low_rd = low_fixed + costs.level(ctx, low);
-            let high_rd = high_fixed + costs.level(ctx, low + 1);
-            let (rd, level) = if low_rd < zero_rd {
-                (low_rd, low)
+            let (low_bits, high_bits) = (costs.level(ctx, low), costs.level(ctx, low + 1));
+            let (low_rd, high_rd) = (low_fixed + low_bits, high_fixed + high_bits);
+            let (rd, bits, level) = if low_rd < zero_rd {
+                (low_rd, low_bits, low)
             } else {
-                (zero_rd, 0)
+                (zero_rd, base_cost[0], 0)
             };
-            let (best_rd, best_l) = if high_rd < rd {
-                (high_rd, low + 1)
+            let (best_rd, bits, best_l) = if high_rd < rd {
+                (high_rd, high_bits, low + 1)
             } else {
-                (rd, level)
+                (rd, bits, level)
             };
 
             self.dequant_buf[p] = if c_raw < 0 {
@@ -4451,41 +4456,28 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 best_l as i32
             };
             self.rdoq_coded[usize::from(place.at)] = Order::packed(best_l);
+            // Its level is coded another way as the last one.
+            let last = (best_l.min(3) as usize).max(1);
+            let cost = end_bits[usize::from(place.class)]
+                + (costs.base_eob[usize::from(place.last)][last - 1] - base_cost[last]);
+            let rd = (zero_total - kept_rd) + cost;
+            if best_l > 0 && rd <= end_rd {
+                (end_rd, end_after, end_cost) = (rd, -kept_bits, cost);
+                best_eob = i + 1;
+            }
+            kept_rd += best_rd;
             // Which levels are 0 is hard to predict: no branch depends on it.
             let coded = usize::from(best_l > 0);
-            let last = (best_l.min(3) as usize).max(1);
-            self.rdoq_ends[ends] = End {
-                index: i,
-                rd: zero_total - kept_rd,
-                after: -kept_bits,
-                bits: costs.base_eob[eob_ctx(i + 1, area)][last - 1] - base_cost[last],
-            };
-            ends += coded;
-            kept_rd += best_rd;
-            kept_bits +=
-                costs.level(ctx, best_l) + TrellisCosts::escape(best_l) + [0.0, sign_bits][coded];
+            kept_bits += bits + TrellisCosts::escape(best_l) + [0.0, sign_bits][coded];
             zero_total += d0;
         }
 
-        let mut best_rd = zero_total + skip_bits_1;
-        let mut best_eob = 0usize;
-        let mut best_bits = skip_bits_1;
-        for end in self.rdoq_ends[..ends].iter().rev() {
-            let eob = end.index + 1;
-            let eob_pt = eob_pt(eob);
-            let mut bits = skip_bits_0 + tx_type_bits + sym_bits(eob_pt_cdf, eob_pt - 1) + end.bits;
-            if eob_pt >= 3 {
-                let extra = eob - ((1 << (eob_pt - 2)) + 1);
-                bits += costs.extra[eob_pt - 3][(extra >> (eob_pt - 3)) & 1];
-                bits += (eob_pt - 3) as f64;
-            }
-            let rd = kept_rd + end.rd + bits;
-            if rd < best_rd {
-                best_rd = rd;
-                best_eob = eob;
-                best_bits = kept_bits + end.after + bits;
-            }
-        }
+        let best_bits = if best_eob > 0 && kept_rd + end_rd < zero_total + skip_bits_1 {
+            kept_bits + end_after + end_cost
+        } else {
+            best_eob = 0;
+            skip_bits_1
+        };
         for place in &places[best_eob..] {
             self.dequant_buf[usize::from(place.pos)] = 0;
         }
