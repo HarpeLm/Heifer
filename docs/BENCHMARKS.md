@@ -207,6 +207,8 @@ BD-rate against `heifer-medium` (negative: smaller files at equal quality), medi
 
 On 65 test pictures that were not used to tune the encoder, `Medium` files are 9.2% smaller than those of `avifenc -s 6` (libaom) at equal SSIM, 6.4% in SSIMULACRA2 and 12.4% in PSNR. By kind, in SSIM: photos -5.0%, textures -5.1%, cutouts -10.2%, icons -10.3%, games -11.7%, screenshots -12.0%, synthetic -29.1%. One thread, 4:2:0.
 
+Since 1.12.0, `Medium` takes 35 to 40% less time on one thread for lossy still pictures. On the same 65 pictures its files are 7.4% smaller than those of `avifenc -s 6` at equal SSIM, 4.5% in SSIMULACRA2 and 10.9% in PSNR. By kind, in SSIM: photos -3.8%, textures -4.3%, cutouts -7.0%, icons -8.9%, games -9.5%, screenshots -10.5%, synthetic -25.8%. The table above is older.
+
 ### `.avis` animated sequence (10 frames, 640×360)
 
 | Encoder | Size | Encode time | `heifer` decode | Mean PSNR |
