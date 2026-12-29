@@ -253,8 +253,8 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             return self.read_segment_id();
         }
         if seg.temporal_update {
-            let ctx =
-                usize::from(self.left_seg_pred[self.b.row & 31] + self.above_seg_pred[self.b.col]);
+            let ctx = ((self.left_seg_pred >> (self.b.row & 31)) & 1) as usize
+                + usize::from(self.above_seg_pred[self.b.col]);
             let flag = self.sym(|c| &mut c.segment_id_predicted[ctx])? as u8;
             if flag == 1 {
                 self.b.segment_id = predicted;
@@ -273,8 +273,8 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             return;
         }
         let b = &self.b;
-        self.above_seg_pred[b.col..b.col + b.bw4].fill(flag);
-        self.left_seg_pred[b.row & 31..(b.row & 31) + b.bh4].fill(flag);
+        predict::fill(&mut self.above_seg_pred[b.col..b.col + b.bw4], flag);
+        set_bits(&mut self.left_seg_pred, b.row & 31, b.bh4, flag != 0);
     }
 
     /// `get_segment_id()`: the smallest segment of the previous map under the block.
@@ -314,7 +314,7 @@ impl<S: super::Sample> TileDecoder<'_, S> {
             ctx += usize::from(self.above_skip_mode[self.b.col]);
         }
         if self.b.avail_l {
-            ctx += usize::from(self.left_skip_mode[self.b.row & 31]);
+            ctx += ((self.left_skip_mode >> (self.b.row & 31)) & 1) as usize;
         }
         self.b.skip_mode = self.sym(|c| &mut c.skip_mode[ctx])? == 1;
         Ok(())
