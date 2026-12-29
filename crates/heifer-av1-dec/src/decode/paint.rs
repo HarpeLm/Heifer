@@ -217,6 +217,12 @@ impl<S: Sample> Painter<S> {
         }
     }
 
+    pub fn reset(&mut self, bit_depth: u32, sub: (usize, usize)) {
+        self.bit_depth = bit_depth;
+        self.sub = sub;
+        self.inter.reset(bit_depth, sub);
+    }
+
     /// Moves the coefficients at `positions` from `coefs_narrow` to `dequant`, for a transform
     /// block of `1 << bwl` by `1 << bhl` coefficients.
     #[cold]
