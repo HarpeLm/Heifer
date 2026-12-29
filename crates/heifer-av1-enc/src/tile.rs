@@ -399,7 +399,7 @@ struct RegionSnapshot<S: Sample> {
     left_level: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
     palettes: Neighbours,
-    block_decoded: [[[bool; 34]; 34]; 3],
+    block_decoded: [[u32; 18]; 3],
 }
 
 /// Boxed: a snapshot has some 20 vectors, and moves between blocks and `snap_pool` all the time.
@@ -423,7 +423,7 @@ impl<S: Sample> Default for RegionSnapshot<S> {
             left_level: Default::default(),
             left_dc: Default::default(),
             palettes: Neighbours::default(),
-            block_decoded: [[[false; 34]; 34]; 3],
+            block_decoded: [[0; 18]; 3],
         }
     }
 }
@@ -666,8 +666,8 @@ pub(crate) struct TileEncoder<'f, S: Sample = u16> {
     left_level: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
     palettes: Neighbours,
-    /// `BlockDecoded`, offset by one so that index 0 is the spec's -1.
-    block_decoded: [[[bool; 34]; 34]; 3],
+    /// `BlockDecoded`, offset by one so that index 0 is the spec's -1, with a bit for each column.
+    block_decoded: [[u32; 18]; 3],
     b: Block,
     scratch: Box<Scratch>,
     fwd: &'f mut Forward,
@@ -1124,7 +1124,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             } else {
                 Neighbours::default()
             },
-            block_decoded: [[[false; 34]; 34]; 3],
+            block_decoded: [[0; 18]; 3],
             b: Block::default(),
             scratch: Scratch::new(),
             fwd,
@@ -1213,12 +1213,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let sb_h4 = ((self.row_end - r) >> sy) as isize;
             let flags = &mut self.block_decoded[plane];
             for y in -1..=(sb4 >> sy) as isize {
-                for x in -1..=(sb4 >> sx) as isize {
-                    flags[(y + 1) as usize][(x + 1) as usize] =
-                        (y < 0 && x < sb_w4) || (x < 0 && y < sb_h4);
-                }
+                flags[(y + 1) as usize] = (-1..=(sb4 >> sx) as isize)
+                    .filter(|&x| (y < 0 && x < sb_w4) || (x < 0 && y < sb_h4))
+                    .map(|x| 1 << (x + 1))
+                    .sum();
             }
-            flags[(sb4 >> sy) + 1][0] = false;
+            flags[(sb4 >> sy) + 1] &= !1;
         }
     }
 
@@ -1345,6 +1345,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 let idx = p.idx(px, yy);
                 buf.extend_from_slice(&p.data[idx..][..pw]);
             }
+            let lftx = &mut snap.lf_tx_sizes[plane];
+            lftx.clear();
+            lftx.reserve(pw4 * ph4);
+            for yy in r >> sy..(r >> sy) + ph4 {
+                let start = self.f.lf_mi(plane, yy, c >> sx);
+                lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw4]);
+            }
         }
         let mr = bh4.min(self.f.mi_rows.saturating_sub(r));
         let mc = bw4.min(self.f.mi_cols.saturating_sub(c));
@@ -1381,6 +1388,29 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
             snap.tx_sizes.extend_from_slice(&self.f.tx_sizes[i..i + mc]);
         }
+        self.save_contexts(r, c, bw4, bh4, &mut snap);
+        snap
+    }
+
+    /// Saves what the trials of a block start from. Without vectors, that is only the contexts and
+    /// which blocks are decoded: the rest is written before it is read.
+    fn snapshot_start(&self, r: usize, c: usize, bw4: usize, bh4: usize) -> Snapshot<S> {
+        if self.f.has_vectors() {
+            return self.snapshot_region(r, c, bw4, bh4);
+        }
+        let mut snap = self.snap_pool.borrow_mut().pop().unwrap_or_default();
+        self.save_contexts(r, c, bw4, bh4, &mut snap);
+        snap
+    }
+
+    fn save_contexts(
+        &self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &mut RegionSnapshot<S>,
+    ) {
         for plane in 0..self.f.num_planes {
             let (sx, sy) = self.f.sub(plane);
             let r0 = r >> sy;
@@ -1397,13 +1427,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             snap.left_level[plane].extend_from_slice(&self.left_level[plane][ll_r0..ll_r0 + ph]);
             snap.left_dc[plane].clear();
             snap.left_dc[plane].extend_from_slice(&self.left_dc[plane][ll_r0..ll_r0 + ph]);
-            let lftx = &mut snap.lf_tx_sizes[plane];
-            lftx.clear();
-            lftx.reserve(pw * ph);
-            for yy in r0..r0 + ph {
-                let start = self.f.lf_mi(plane, yy, c0);
-                lftx.extend_from_slice(&self.f.lf_tx_sizes[plane][start..][..pw]);
-            }
         }
         if self.f.screen_content {
             let (c0, r0) = (c - self.col_start, r - self.row_start);
@@ -1416,7 +1439,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
         snap.block_decoded = self.block_decoded;
-        snap
     }
 
     fn restore_region(
@@ -1437,6 +1459,11 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 let idx = p.idx(px, py + dy);
                 p.data[idx..][..pw].copy_from_slice(row);
             }
+            for dy in 0..ph4 {
+                let start = self.f.lf_mi(plane, (r >> sy) + dy, c >> sx);
+                self.f.lf_tx_sizes[plane][start..][..pw4]
+                    .copy_from_slice(&snap.lf_tx_sizes[plane][dy * pw4..][..pw4]);
+            }
         }
         let mr = bh4.min(self.f.mi_rows.saturating_sub(r));
         let mc = bw4.min(self.f.mi_cols.saturating_sub(c));
@@ -1454,6 +1481,32 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
             self.f.tx_sizes[i..i + mc].copy_from_slice(&snap.tx_sizes[src]);
         }
+        self.restore_contexts(r, c, bw4, bh4, snap);
+    }
+
+    fn restore_start(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &RegionSnapshot<S>,
+    ) {
+        if self.f.has_vectors() {
+            self.restore_region(r, c, bw4, bh4, snap);
+        } else {
+            self.restore_contexts(r, c, bw4, bh4, snap);
+        }
+    }
+
+    fn restore_contexts(
+        &mut self,
+        r: usize,
+        c: usize,
+        bw4: usize,
+        bh4: usize,
+        snap: &RegionSnapshot<S>,
+    ) {
         for plane in 0..self.f.num_planes {
             let (sx, sy) = self.f.sub(plane);
             let r0 = r >> sy;
@@ -1466,11 +1519,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             self.above_dc[plane][al_c0..al_c0 + pw].copy_from_slice(&snap.above_dc[plane]);
             self.left_level[plane][ll_r0..ll_r0 + ph].copy_from_slice(&snap.left_level[plane]);
             self.left_dc[plane][ll_r0..ll_r0 + ph].copy_from_slice(&snap.left_dc[plane]);
-            for dy in 0..ph {
-                let start = self.f.lf_mi(plane, r0 + dy, c0);
-                self.f.lf_tx_sizes[plane][start..][..pw]
-                    .copy_from_slice(&snap.lf_tx_sizes[plane][dy * pw..][..pw]);
-            }
         }
         if self.f.screen_content {
             let (c0, r0) = (c - self.col_start, r - self.row_start);
@@ -1568,7 +1616,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             );
         }
 
-        let initial_snap = self.snapshot_region(r, c, num4x4, num4x4);
+        let initial_snap = self.snapshot_start(r, c, num4x4, num4x4);
         let mut best_cost = f64::INFINITY;
         let mut best_node = None;
         let mut best_snap = None;
@@ -1624,7 +1672,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     return (best_node.unwrap(), best_cost);
                 }
                 best_snap = Some(self.snapshot_region(r, c, num4x4, num4x4));
-                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
+                self.restore_start(r, c, num4x4, num4x4, &initial_snap);
             }
 
             let split_sub = usize::from(PARTITION_SUBSIZE[PARTITION_SPLIT][bsize]);
@@ -1676,15 +1724,26 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             p_cdf[..s.len()].copy_from_slice(s);
         }
 
-        let try_part = |this: &Self,
-                        best_cost: &mut f64,
+        let lambda = self.lambda;
+        // Whether the best partition is the last one tried, still in place.
+        let mut placed = false;
+        // Before each trial but the first, which starts from the initial state.
+        let rewind = |this: &mut Self, best_snap: &mut Option<Snapshot<S>>, placed: &mut bool| {
+            if std::mem::take(placed) {
+                if let Some(old) = best_snap.replace(this.snapshot_region(r, c, num4x4, num4x4)) {
+                    this.put_snap(old);
+                }
+            }
+            this.restore_start(r, c, num4x4, num4x4, &initial_snap);
+        };
+        let try_part = |best_cost: &mut f64,
                         best_node: &mut Option<PartitionNode>,
-                        best_snap: &mut Option<Snapshot<S>>,
+                        placed: &mut bool,
                         part: usize,
                         children: Vec<PartitionNode>,
                         child_cost: f64| {
             let bits = sym_bits(&p_cdf, part);
-            let total = child_cost + this.lambda * bits;
+            let total = child_cost + lambda * bits;
             if total < *best_cost {
                 *best_cost = total;
                 *best_node = Some(PartitionNode::Branch {
@@ -1697,9 +1756,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     has_cols,
                     children,
                 });
-                if let Some(old) = best_snap.replace(this.snapshot_region(r, c, num4x4, num4x4)) {
-                    this.put_snap(old);
-                }
+                *placed = true;
             }
         };
 
@@ -1745,10 +1802,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             };
             none_allow_4x4 = !leaf.skip && leaf.luma_mse > allow_4x4_thresh;
             try_part(
-                self,
                 &mut best_cost,
                 &mut best_node,
-                &mut best_snap,
+                &mut placed,
                 PARTITION_NONE,
                 vec![PartitionNode::Leaf(Box::new(leaf))],
                 rd,
@@ -1756,12 +1812,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             none_cost = best_cost;
             if none_skipped_clean {
                 self.put_snap(initial_snap);
-                if let Some(snap) = best_snap {
-                    self.put_snap(snap);
-                }
                 return (best_node.unwrap(), best_cost);
             }
-            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
         }
 
         // 2. PARTITION_SPLIT (with branch-and-bound pruning)
@@ -1774,6 +1826,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let split_overhead = self.lambda * sym_bits(&p_cdf, PARTITION_SPLIT);
             let mut children = Vec::with_capacity(4);
             let mut sum_rd = 0.0;
+            rewind(self, &mut best_snap, &mut placed);
             for (dr, dc) in [(0, 0), (0, half), (half, 0), (half, half)] {
                 let (child, rd) = self.choose_partition(r + dr, c + dc, split_sub);
                 children.push(child);
@@ -1785,16 +1838,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
             if children.len() == 4 {
                 try_part(
-                    self,
                     &mut best_cost,
                     &mut best_node,
-                    &mut best_snap,
+                    &mut placed,
                     PARTITION_SPLIT,
                     children,
                     sum_rd,
                 );
             }
-            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
         }
 
         // 3. PARTITION_HORZ and PARTITION_VERT. Medium tries the one whose halves vary less, when
@@ -1827,6 +1878,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 continue;
             }
             let p_overhead = self.lambda * sym_bits(&p_cdf, part);
+            rewind(self, &mut best_snap, &mut placed);
             let (l0, rd0) = self.encode_block(r, c, sub);
             if rd0 + p_overhead < best_cost {
                 let (l1, rd1) = if part == PARTITION_HORZ {
@@ -1835,10 +1887,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     self.encode_block(r, c + half, sub)
                 };
                 try_part(
-                    self,
                     &mut best_cost,
                     &mut best_node,
-                    &mut best_snap,
+                    &mut placed,
                     part,
                     vec![
                         PartitionNode::Leaf(Box::new(l0)),
@@ -1847,7 +1898,6 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     rd0 + rd1,
                 );
             }
-            self.restore_region(r, c, num4x4, num4x4, &initial_snap);
         }
 
         // 4. 3-way (HORZ_A/B, VERT_A/B) and 4-way (HORZ_4, VERT_4) on Slow when splitting helped
@@ -1865,6 +1915,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     continue;
                 }
                 let p_overhead = self.lambda * sym_bits(&p_cdf, part);
+                rewind(self, &mut best_snap, &mut placed);
                 let completed: Option<(Vec<PartitionNode>, f64)> = match part {
                     PARTITION_HORZ_A => {
                         let (l0, r0) = self.encode_block(r, c, split_sub);
@@ -1953,16 +2004,14 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 };
                 if let Some((ch, rd)) = completed {
                     try_part(
-                        self,
                         &mut best_cost,
                         &mut best_node,
-                        &mut best_snap,
+                        &mut placed,
                         part,
                         ch,
                         rd,
                     );
                 }
-                self.restore_region(r, c, num4x4, num4x4, &initial_snap);
             }
 
             if quarter > 0 {
@@ -1975,6 +2024,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     let mut ch = Vec::with_capacity(4);
                     let mut rd = 0.0;
                     let mut aborted = false;
+                    rewind(self, &mut best_snap, &mut placed);
                     for i in 0..4 {
                         let (rr, cc, inside) = if part == PARTITION_HORZ_4 {
                             (
@@ -2002,23 +2052,23 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     }
                     if !aborted {
                         try_part(
-                            self,
                             &mut best_cost,
                             &mut best_node,
-                            &mut best_snap,
+                            &mut placed,
                             part,
                             ch,
                             rd,
                         );
                     }
-                    self.restore_region(r, c, num4x4, num4x4, &initial_snap);
                 }
             }
         }
 
         self.put_snap(initial_snap);
         if let Some(snap) = best_snap {
-            self.restore_region(r, c, num4x4, num4x4, &snap);
+            if !placed {
+                self.restore_region(r, c, num4x4, num4x4, &snap);
+            }
             self.put_snap(snap);
         }
         (
@@ -2338,8 +2388,9 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             f64::INFINITY
         };
         let close_copy = matches!(&best_inter, Some((dec, ..)) if dec.luma_mse <= self.far_error());
-        let single_luma = y_candidates.len() == 1 && max_tx_depth == 0;
-        let blk_snap = (!single_luma).then(|| self.snapshot_luma(r, c, bw4, bh4));
+        let decoded = self.block_decoded;
+        // Whether the best candidate is the last one tried, still in place.
+        let mut placed = false;
         let mut best_luma_rd = f64::INFINITY;
         let mut best_luma_sse = 0u64;
         let mut best_y_mode = DC_PRED;
@@ -2359,9 +2410,12 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                 if depth > 0 {
                     cur_tx = usize::from(SPLIT_TX_SIZE[cur_tx]);
                 }
-                if !single_luma && (cand_idx > 0 || depth > 0) {
-                    self.restore_luma(r, c, bw4, bh4, blk_snap.as_ref().unwrap());
+                if std::mem::take(&mut placed) {
+                    if let Some(old) = best_y_snap.replace(self.snapshot_luma(r, c, bw4, bh4)) {
+                        self.put_snap(old);
+                    }
                 }
+                self.block_decoded = decoded;
                 self.b.y_mode = y_mode;
                 self.b.angle_delta_y = ad_y;
                 self.b.filter_intra_mode = fi_mode;
@@ -2419,11 +2473,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_tx_depth = depth;
                     best_y_txbs = txbs;
                     best_max_luma = (self.b.max_luma_w, self.b.max_luma_h);
-                    if !single_luma {
-                        if let Some(old) = best_y_snap.replace(self.snapshot_luma(r, c, bw4, bh4)) {
-                            self.put_snap(old);
-                        }
-                    }
+                    placed = true;
                 }
                 let first = cand_idx == 0 && depth == 0;
                 if first && sse as f64 > far && !close_copy && palette_cost > rd {
@@ -2440,11 +2490,10 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             }
         }
 
-        if let Some(snap) = blk_snap {
-            self.put_snap(snap);
-        }
         if let Some(snap) = best_y_snap {
-            self.restore_luma(r, c, bw4, bh4, &snap);
+            if !placed {
+                self.restore_luma(r, c, bw4, bh4, &snap);
+            }
             self.put_snap(snap);
         }
         self.b.y_mode = best_y_mode;
@@ -2571,17 +2620,19 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     uv_candidates.push(((DC_PRED, 0), Some((Arc::new(palette), bits))));
                 }
             }
-            let single_uv = uv_candidates.len() == 1;
-            let after_y_snap = (!single_uv).then(|| self.snapshot_chroma(r, c, bw4, bh4));
+            let decoded = self.block_decoded;
+            let mut placed = false;
             let mut best_uv_rd = f64::INFINITY;
             let mut best_uv_txbs = Vec::new();
             let mut best_uv_snap: Option<Snapshot<S>> = None;
-            let n_uv = uv_candidates.len();
 
-            for (uv_idx, ((uv_mode, delta), palette)) in uv_candidates.into_iter().enumerate() {
-                if !single_uv && uv_idx > 0 {
-                    self.restore_chroma(r, c, bw4, bh4, after_y_snap.as_ref().unwrap());
+            for ((uv_mode, delta), palette) in uv_candidates {
+                if std::mem::take(&mut placed) {
+                    if let Some(old) = best_uv_snap.replace(self.snapshot_chroma(r, c, bw4, bh4)) {
+                        self.put_snap(old);
+                    }
                 }
+                self.block_decoded = decoded;
                 self.b.uv_mode = uv_mode;
                 self.b.angle_delta_uv = delta;
                 self.b.palettes[1] = palette.as_ref().map(|(p, _)| Arc::clone(p));
@@ -2632,22 +2683,13 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     best_cfl_u = self.b.cfl_alpha_u;
                     best_cfl_v = self.b.cfl_alpha_v;
                     best_uv_txbs = uv_txbs;
-                    if !single_uv && uv_idx + 1 < n_uv {
-                        if let Some(old) =
-                            best_uv_snap.replace(self.snapshot_chroma(r, c, bw4, bh4))
-                        {
-                            self.put_snap(old);
-                        }
-                    } else if let Some(old) = best_uv_snap.take() {
-                        self.put_snap(old);
-                    }
+                    placed = true;
                 }
             }
-            if let Some(snap) = after_y_snap {
-                self.put_snap(snap);
-            }
             if let Some(snap) = best_uv_snap {
-                self.restore_chroma(r, c, bw4, bh4, &snap);
+                if !placed {
+                    self.restore_chroma(r, c, bw4, bh4, &snap);
+                }
                 self.put_snap(snap);
             }
             all_txbs.extend(best_uv_txbs);
@@ -2776,7 +2818,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             let sr0 = dec.row & 15;
             let sc0 = dec.col & 15;
             for row in &mut self.block_decoded[0][sr0 + 1..sr0 + 1 + dec.bh4] {
-                row[sc0 + 1..sc0 + 1 + dec.bw4].fill(true);
+                *row |= ((1 << dec.bw4) - 1) << (sc0 + 1);
             }
             if dec.has_chroma {
                 for plane in 1..=2 {
@@ -2799,7 +2841,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
                     let sr = (dec.row & 15) >> sy;
                     let sc = (dec.col & 15) >> sx;
                     for row in &mut self.block_decoded[plane][sr + 1..sr + 1 + ph] {
-                        row[sc + 1..sc + 1 + pw].fill(true);
+                        *row |= ((1 << pw) - 1) << (sc + 1);
                     }
                     for dy in 0..ph {
                         let start = self.f.lf_mi(plane, r0 + dy, c0);
@@ -3877,8 +3919,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             log2h: u32::from(TX_HEIGHT_LOG2[tx]),
             have_left: b.avail_l,
             have_above: b.avail_u,
-            have_above_right: flags[sub_row][sub_col + step_x + 1],
-            have_below_left: flags[sub_row + step_y + 1][sub_col],
+            have_above_right: flags[sub_row] >> (sub_col + step_x + 1) & 1 == 1,
+            have_below_left: flags[sub_row + step_y + 1] >> sub_col & 1 == 1,
             mode: b.y_mode,
             angle_delta: b.angle_delta_y,
             filter_intra_mode: b.filter_intra_mode,
@@ -4169,7 +4211,7 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
         }
 
         for row in &mut self.block_decoded[plane][sub_row + 1..sub_row + 1 + step_y] {
-            row[sub_col + 1..sub_col + 1 + step_x].fill(true);
+            *row |= ((1 << step_x) - 1) << (sub_col + 1);
         }
         for i in 0..step_y {
             if plane == 0 {
@@ -4642,8 +4684,8 @@ impl<'f, S: Sample> TileEncoder<'f, S> {
             } else {
                 b.avail_u_chroma
             }) || y > 0,
-            have_above_right: flags[sub_row][sub_col + step_x + 1],
-            have_below_left: flags[sub_row + step_y + 1][sub_col],
+            have_above_right: flags[sub_row] >> (sub_col + step_x + 1) & 1 == 1,
+            have_below_left: flags[sub_row + step_y + 1] >> sub_col & 1 == 1,
             mode,
             angle_delta: if plane == 0 {
                 b.angle_delta_y
