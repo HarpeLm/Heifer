@@ -724,8 +724,14 @@ fn dct_lanes_of<const LEN: usize, const N: usize, const USED: usize>(
     let mut v = [[0; N]; LEN];
     // In bit-reversed order at fixed indices: the permutation of `dct()` is a loop that compilers
     // keep, which would hide the zeros.
-    for i in 0..USED {
+    unroll!(32, |i| if i < USED && LEN < 64 {
         v[brev(LEN.ilog2(), i)] = from[i];
+    });
+    if LEN == 64 {
+        // Written out, it makes the steps longer.
+        for i in 0..USED {
+            v[brev(LEN.ilog2(), i)] = from[i];
+        }
     }
     dct_steps::<LEN, false, [i16; N]>(&mut v, 16, N == 8 && (LEN == 64 || USED > 8));
     *to = v;
