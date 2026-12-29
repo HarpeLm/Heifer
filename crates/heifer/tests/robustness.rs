@@ -253,8 +253,8 @@ fn overlay(layers: usize) -> Vec<u8> {
     bytes
 }
 
-/// An overlay holds its canvas and every layer at once: they stay within three 8-bit images of
-/// `max_pixels`, and 16-bit samples count double.
+/// The canvas and the layers of an overlay stay within three 8-bit images of `max_pixels`
+/// together, and 16-bit samples count double.
 #[test]
 fn overlay_memory_follows_max_pixels() {
     let options = heifer::Options::new().with_max_pixels(64 * 32);
@@ -394,6 +394,48 @@ fn a_grid_wider_than_its_tiles_is_the_same_with_threads() {
         heifer::decode_with_options(&data, &options).map_err(|e| e.to_string())
     };
     assert_eq!(decode(1), decode(4));
+}
+
+/// Reported by Lockbook: a tile outside the image panicked when it had an alpha plane.
+#[test]
+fn tiles_outside_of_a_grid_are_skipped() {
+    let picture = grey(64, 32);
+    // As large as its first tile, and one of three columns that is wider than the first.
+    for (columns, width) in [(2, 64), (2, 10), (3, 70)] {
+        for (rows, height) in [(1, 32), (3, 32), (3, 40)] {
+            let mut writer = HeifWriter::new();
+            let tile = writer.add_image(&spec(64, 32, &picture, None));
+            writer.add_alpha(tile, &spec(64, 32, &picture, None));
+            let count = usize::from(rows * columns);
+            let grid =
+                writer.add_grid(rows, columns, width, height, &vec![tile; count], None, None);
+            writer.set_primary(grid);
+            let data = writer.finish();
+            for threads in [1, 4] {
+                let options = heifer::Options::new().with_max_threads(threads);
+                let image = heifer::decode_with_options(&data, &options).unwrap();
+                assert_eq!((image.width, image.height), (width, height));
+                assert!(image.data.chunks_exact(4).all(|p| p == &image.data[..4]));
+            }
+        }
+    }
+}
+
+/// Reported by Lockbook: each of the turns that an image asks for, up to 255, copied it.
+#[test]
+fn stacked_turns_are_those_of_their_sum() {
+    let picture = grey(64, 32);
+    let turned = |orientations: &[u16]| {
+        let mut writer = HeifWriter::new();
+        let id = writer.add_image(&spec(64, 32, &picture, None));
+        for &orientation in orientations {
+            writer.add_orientation(id, orientation);
+        }
+        writer.set_primary(id);
+        heifer::decode(&writer.finish()).unwrap()
+    };
+    assert_eq!(turned(&[6; 81]), turned(&[6]));
+    assert_eq!(turned(&[6; 80]), turned(&[]));
 }
 
 /// Found by review: a large tile repeated many times was copied each time, without any limit.
