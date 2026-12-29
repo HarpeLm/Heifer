@@ -655,6 +655,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn each_sample_reads_those_on_its_left() {
+        let row: [i16; 40] = std::array::from_fn(|i| (i as i16 * 37) % 101 - 50);
+        let sums: [i32; 34] = std::array::from_fn(|i| i as i32 * 91 - 1500);
+        let coeffs = [-70, 45, 113];
+        for lag in 0..=3 {
+            let mut expected = row;
+            for x in 3..37 {
+                let left = expected[x - lag..x].iter().zip(&coeffs);
+                let left: i32 = left.map(|(&v, c)| i32::from(v) * c).sum();
+                let v = i32::from(expected[x]) + round2(sums[x - 3] + left, 7);
+                expected[x] = v.clamp(-128, 127) as i16;
+            }
+            let (mut new, range) = (row, (-128, 127));
+            match lag {
+                0 => add_from_left::<0>(&mut new, &sums, &coeffs, 7, range),
+                1 => add_from_left::<1>(&mut new, &sums, &coeffs, 7, range),
+                2 => add_from_left::<2>(&mut new, &sums, &coeffs, 7, range),
+                _ => add_from_left::<3>(&mut new, &sums, &coeffs, 7, range),
+            }
+            assert_eq!(new, expected, "lag {lag}");
+        }
+    }
+
     fn grain() -> FilmGrain {
         FilmGrain {
             grain_seed: 4321,
