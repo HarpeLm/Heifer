@@ -1210,8 +1210,6 @@ fn derived_cost(
         canvas: own,
         held: own,
     };
-    // Only the layers of an overlay are held together.
-    let overlay = file.item(id)?.item_type.0 == *b"iovl";
     let mut largest = 0;
     for input in inputs.iter().filter(|_| derived) {
         let mut held = 0u64;
@@ -1229,14 +1227,10 @@ fn derived_cost(
             held = held.saturating_add(more.held);
             cost.add(Cost { held: 0, ..more });
         }
-        if overlay {
-            cost.held = cost.held.saturating_add(held);
-        }
         largest = largest.max(held);
     }
-    if !overlay {
-        cost.held = cost.held.saturating_add(largest);
-    }
+    // Inputs are decoded one after the other.
+    cost.held = cost.held.saturating_add(largest);
     // Grids are turned while they are decoded, other images once they are.
     let grid = file.item(id)?.item_type.0 == *b"grid";
     if !grid && transforms(file, id)?.any(|p| !matches!(p, Property::CleanAperture { .. })) {
@@ -2662,9 +2656,7 @@ fn grid_region_plan_cached(
     {
         return Ok(None);
     }
-    let Some((base_crop, xform)) = fusable_grid_transforms(file, id)? else {
-        return Ok(None);
-    };
+    let (base_crop, xform) = grid_transforms(file, id)?;
     let grid = grid_tiles_cached(file, id, 0, control, cache)?;
     if !grid.cover {
         return Ok(None);
@@ -2905,7 +2897,7 @@ pub(crate) fn decode_item_in<S: Sample>(
             let grid = file.grid(id)?;
             full_size = Some((grid.output_width, grid.output_height));
             let (crop, xform) = if alpha.is_none() || alpha_is_last {
-                fusable_grid_transforms(file, id)?.unwrap_or_default()
+                grid_transforms(file, id)?
             } else {
                 Default::default()
             };
@@ -2969,29 +2961,12 @@ pub(crate) fn decode_item_in<S: Sample>(
         attach_alpha(&mut image, size)?;
     }
     if !fused_transforms {
-        for property in transforms(file, id)? {
-            image = match *property {
-                Property::CleanAperture {
-                    width,
-                    height,
-                    horiz_offset,
-                    vert_offset,
-                } => {
-                    let (w, h) = full_size.take().unwrap_or((image.width, image.height));
-                    let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
-                    image.into_cropped(x, y, w, h)
-                }
-                Property::Rotation(q) => {
-                    full_size = None;
-                    image.rotate_ccw(q)
-                }
-                Property::Mirror(top_bottom) => {
-                    full_size = None;
-                    image.mirror(top_bottom)
-                }
-                _ => image,
-            };
+        let size = full_size.unwrap_or((image.width, image.height));
+        let (crop, xform) = fold_transforms(size, transforms(file, id)?)?;
+        if let Some((x, y, w, h)) = crop {
+            image = image.into_cropped(x, y, w, h);
         }
+        image = xform.apply(image);
     }
     if alpha_is_last {
         let size = (image.width, image.height);
@@ -3621,6 +3596,9 @@ pub(crate) fn check_size(w: u32, h: u32, max_pixels: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Left, top, width and height.
+pub(crate) type Crop = (u32, u32, u32, u32);
+
 /// Any composition of 90° rotations and reflections (`D4`) applied as flip-then-swap from
 /// source `(sx, sy)` to destination `(dx, dy)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3655,6 +3633,20 @@ impl GridTransform {
         }
     }
 
+    /// Turns a whole image, in at most two copies.
+    fn apply<S: Sample>(self, image: Image<S>) -> Image<S> {
+        match (self.swap_xy, self.flip_x, self.flip_y) {
+            (false, false, false) => image,
+            (false, true, false) => image.mirror(false),
+            (false, false, true) => image.mirror(true),
+            (false, true, true) => image.rotate_ccw(2),
+            (true, true, false) => image.rotate_ccw(1),
+            (true, false, true) => image.rotate_ccw(3),
+            (true, false, false) => image.rotate_ccw(1).mirror(true),
+            (true, true, true) => image.rotate_ccw(1).mirror(false),
+        }
+    }
+
     pub(crate) fn output_size(self, w: u32, h: u32) -> (u32, u32) {
         if self.swap_xy { (h, w) } else { (w, h) }
     }
@@ -3666,18 +3658,15 @@ impl GridTransform {
     }
 }
 
-/// Leading `clap` rectangle (before any rotation/mirror) followed by composed `irot`/`imir`
-/// transforms for a grid item, or `None` if a `clap` follows a non-identity rotation/mirror.
-#[allow(clippy::type_complexity)]
-pub(crate) fn fusable_grid_transforms(
-    file: &HeifFile<'_>,
-    id: ItemId,
-) -> Result<Option<(Option<(u32, u32, u32, u32)>, GridTransform)>, Error> {
-    let grid = file.grid(id)?;
-    let (mut cw, mut ch) = (grid.output_width, grid.output_height);
-    let mut crop: Option<(u32, u32, u32, u32)> = None;
+/// The transforms of an image of `size` as one crop, if any, then one turn: a file can ask for
+/// hundreds of them, which would each copy the image.
+fn fold_transforms<'a>(
+    size: (u32, u32),
+    transforms: impl Iterator<Item = &'a Property>,
+) -> Result<(Option<Crop>, GridTransform), Error> {
+    let mut crop = None;
     let mut xform = GridTransform::default();
-    for property in file.item_properties(id)? {
+    for property in transforms {
         match *property {
             Property::CleanAperture {
                 width,
@@ -3685,23 +3674,37 @@ pub(crate) fn fusable_grid_transforms(
                 horiz_offset,
                 vert_offset,
             } => {
-                if !xform.is_identity() {
-                    return Ok(None);
-                }
-                let (x, y, w, h) = clap_rect(cw, ch, width, height, horiz_offset, vert_offset)?;
-                crop = Some(match crop {
-                    Some((cx, cy, _, _)) => (cx + x, cy + y, w, h),
-                    None => (x, y, w, h),
-                });
-                cw = w;
-                ch = h;
+                let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, size.0, size.1));
+                let (w, h) = xform.output_size(cw, ch);
+                let (x, y, w, h) = clap_rect(w, h, width, height, horiz_offset, vert_offset)?;
+                // The same rectangle before the turns.
+                let (x, y, w, h) = if xform.swap_xy {
+                    (y, x, h, w)
+                } else {
+                    (x, y, w, h)
+                };
+                let x = if xform.flip_x { cw - x - w } else { x };
+                let y = if xform.flip_y { ch - y - h } else { y };
+                crop = Some((cx + x, cy + y, w, h));
             }
             Property::Rotation(q) => xform.then_rotate_ccw(q),
             Property::Mirror(top_bottom) => xform.then_mirror(top_bottom),
             _ => {}
         }
     }
-    Ok(Some((crop, xform)))
+    Ok((crop, xform))
+}
+
+/// The crop and the turn of a grid item.
+pub(crate) fn grid_transforms(
+    file: &HeifFile<'_>,
+    id: ItemId,
+) -> Result<(Option<Crop>, GridTransform), Error> {
+    let grid = file.grid(id)?;
+    fold_transforms(
+        (grid.output_width, grid.output_height),
+        transforms(file, id)?,
+    )
 }
 
 /// Reusable per-worker decode buffers for plain grid tiles (`48`–`768` tiles per photo).
@@ -4245,6 +4248,13 @@ fn decode_grid_controlled<S: Sample>(
                 tw.min(canvas_w.saturating_sub(x0)) as usize,
                 th.min(canvas_h.saturating_sub(y0)) as usize,
             );
+            // Nothing shows of a tile outside the image.
+            if w == 0 || h == 0 {
+                if let Some(c) = control {
+                    c.report(i + 1, total);
+                }
+                continue;
+            }
             let (view, params, transfer) = decode_plain_tile(
                 file,
                 tile_id,
@@ -4308,6 +4318,10 @@ fn decode_grid_controlled<S: Sample>(
             tw.min(canvas_w.saturating_sub(x0)) as usize,
             th.min(canvas_h.saturating_sub(y0)) as usize,
         );
+        // Nothing shows of a tile outside the image.
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         // Workers have a workspace when the tiles are plain.
         if let Some(ws) = ws {
             let hevc_options = DecodeOptions::new().with_max_pixels(max_pixels);
@@ -4509,7 +4523,7 @@ fn decode_overlay<S: Sample>(
     let header = parse_iovl_header(&data, inputs.len())?;
     let max_pixels = options.max_canvas_for::<S>();
     check_size(header.width, header.height, max_pixels)?;
-    // All inputs are held at once: 16-bit samples count double against the same allowance.
+    // 16-bit samples count double against the same allowance.
     let cost = derived_cost(
         file,
         id,
@@ -4534,11 +4548,16 @@ fn decode_overlay<S: Sample>(
         alpha: alpha_plane,
         hevc_cache: Some(cache),
     };
-    let images = inputs
-        .iter()
-        .map(|&i| decode_item_in::<S>(file, i, depth + 1, options, control, within))
-        .collect::<Result<Vec<_>, _>>()?;
-    let bit_depth = images.iter().map(|i| i.bit_depth).max().unwrap_or(8);
+    // The depth of the deepest input, before any is decoded: they are held one at a time.
+    let mut bit_depth = 0;
+    let mut seen = HashSet::new();
+    for &input in inputs {
+        if seen.insert(input) {
+            let info = item_core_info_inner(file, input, depth + 1, control, Some(cache))?;
+            bit_depth = bit_depth.max(S::depth(info.2));
+        }
+    }
+    let bit_depth = if bit_depth == 0 { 8 } else { bit_depth };
     // canvas_fill_value is given on 16 bits.
     let scale = |v: u16| ((u32::from(v) * ((1u32 << bit_depth) - 1) + 32767) / 65535) as u16;
     let mut canvas = Image::filled_samples(
@@ -4548,8 +4567,9 @@ fn decode_overlay<S: Sample>(
         header.fill.map(|v| S::from_u16(scale(v))),
     );
     canvas.has_alpha = header.fill[3] != 65535;
-    for (img, (x, y)) in images.iter().zip(header.offsets) {
-        canvas.draw(img, x, y);
+    for (&input, (x, y)) in inputs.iter().zip(header.offsets) {
+        let image = decode_item_in::<S>(file, input, depth + 1, options, control, within)?;
+        canvas.draw(&image, x, y);
     }
     let opaque = canvas.max_value();
     canvas.has_alpha = canvas.data.chunks_exact(4).any(|p| p[3].to_u16() != opaque);
@@ -4675,6 +4695,62 @@ mod tests {
         assert_eq!(cache.slots.len(), 0);
         let meta_cache = HevcConfigCache::new_meta_only(&file);
         assert_eq!(meta_cache.slots.len(), 0);
+    }
+
+    /// Reported by Lockbook: hundreds of transforms each copied the image.
+    #[test]
+    fn folded_transforms_match_one_after_the_other() {
+        let base = Image::<u8>::new(
+            61,
+            47,
+            8,
+            false,
+            (0..61 * 47u32)
+                .flat_map(|i| [i as u8, (i >> 8) as u8, 40, 255])
+                .collect(),
+        );
+        let mut seed = 1u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for _ in 0..500 {
+            let (mut image, mut properties) = (base.clone(), Vec::new());
+            for _ in 0..random(9) {
+                match random(4) {
+                    0 => {
+                        let q = random(4) as u8;
+                        properties.push(Property::Rotation(q));
+                        image = image.rotate_ccw(q);
+                    }
+                    1 | 2 => {
+                        let top_bottom = random(2) == 0;
+                        properties.push(Property::Mirror(top_bottom));
+                        image = image.mirror(top_bottom);
+                    }
+                    _ => {
+                        // Off centre, and past the edges at times.
+                        let width = (image.width.saturating_sub(random(9)).max(1), 1);
+                        let height = (image.height.saturating_sub(random(9)).max(1), 1);
+                        let horiz_offset = (random(9) as i32 - 4, 2);
+                        let vert_offset = (random(9) as i32 - 4, 2);
+                        properties.push(Property::CleanAperture {
+                            width,
+                            height,
+                            horiz_offset,
+                            vert_offset,
+                        });
+                        let (w, h) = (image.width, image.height);
+                        let kept = clap_rect(w, h, width, height, horiz_offset, vert_offset);
+                        let (x, y, w, h) = kept.unwrap();
+                        image = image.crop(x, y, w, h);
+                    }
+                }
+            }
+            let (crop, xform) = fold_transforms((61, 47), properties.iter()).unwrap();
+            let (x, y, w, h) = crop.unwrap_or((0, 0, 61, 47));
+            assert_eq!(xform.apply(base.crop(x, y, w, h)), image, "{properties:?}");
+        }
     }
 
     #[test]
