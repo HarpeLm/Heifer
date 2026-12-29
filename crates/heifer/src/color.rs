@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use crate::DecodeControl;
-use crate::hevc::{CropWindow, DecodedFrameView, Frame};
+use crate::hevc::{CropWindow, DecodedFrameView, Frame, Frame8};
 
 use crate::image::{Image, Sample};
 
@@ -135,6 +135,22 @@ static HLG: LazyLock<Curves> = LazyLock::new(|| {
     };
     Curves::new(linear, coded)
 });
+
+/// Decoded planes in their native sample width: `u8` for 8 bits, where the decoder gives them so.
+pub(crate) enum NativeFrame {
+    #[cfg_attr(not(feature = "avif"), allow(dead_code))] // Only the AV1 decoder gives them.
+    U8(Frame8),
+    U16(Frame),
+}
+
+impl NativeFrame {
+    pub(crate) fn as_view(&self) -> DecodedFrameView<'_> {
+        match self {
+            Self::U8(f) => DecodedFrameView::U8(f, f.full_window()),
+            Self::U16(f) => DecodedFrameView::U16(f, f.full_window()),
+        }
+    }
+}
 
 /// Reusable per-thread row buffers for [`frame_to_rgba_into_with_scratch`].
 #[derive(Debug, Default)]
