@@ -152,6 +152,13 @@ With the `image` crate:
 ```rust
 heifer::image_crate::register_image_decoder_hooks();
 let img = image::open("photo.heic")?;
+
+// RGB pixels of 8 or 16 bits to HEIC or AVIF, with ICC and EXIF, without copying the image
+let mut heic = Vec::new();
+let mut encoder = heifer::image_crate::HeifEncoder::with_options(&mut heic, options);
+encoder.set_icc_profile(icc)?;    // these methods are those of `image::ImageEncoder`
+encoder.set_exif_metadata(exif)?;
+encoder.write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)?;
 ```
 
 Photos sent by strangers, with limits:
