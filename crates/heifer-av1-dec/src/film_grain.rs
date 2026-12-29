@@ -60,20 +60,10 @@ impl Noise<'_> {
         i: usize,
         out: &mut [i16],
     ) {
-        let (sx, sy) = self.sub;
-        let offset = |v: u8, sub: usize| {
-            let v = usize::from(v);
-            if sub == 1 { 6 + v } else { 9 + 2 * v }
-        };
-        // Every row that a block can start from.
-        let rows = &self.template.samples[i * self.template.width..];
-        let block = |rand: u8| {
-            let start = offset(rand & 15, sy) * self.template.width + offset(rand >> 4, sx);
-            let row = rows[start..][..W + T].split_first_chunk::<W>();
-            row.expect("a row of a block")
-        };
+        let sx = self.sub.0;
+        let block = |rand| self.block_row::<W, T>(rand, i);
         // The samples of the previous block past its width, blended with the first ones.
-        let mut tail: Option<&[i16]> = None;
+        let mut tail: Option<&[i16; T]> = None;
         let (whole, last) = out.as_chunks_mut::<W>();
         for (out, &rand) in whole.iter_mut().zip(blocks) {
             let (row, next) = block(rand);
@@ -95,6 +85,62 @@ impl Noise<'_> {
         }
     }
 
+    /// Adds to `row` the noise of row `i` of a stripe, that nothing of the stripe above overlaps:
+    /// [`Self::stripe_row`] and [`add_noise`] at once, without the noise in memory between them.
+    #[inline(never)]
+    fn add_row_of<S: Sample, const W: usize, const T: usize>(
+        &self,
+        blocks: &[u8],
+        i: usize,
+        row: &mut [S],
+        scaling: &[u8],
+        shift: u32,
+        limits: (i32, i32),
+    ) {
+        let sx = self.sub.0;
+        let mut tail: Option<&[i16; T]> = None;
+        let (whole, last) = row.as_chunks_mut::<W>();
+        let (scales, last_scales) = scaling.as_chunks::<W>();
+        for ((out, scales), &rand) in whole.iter_mut().zip(scales).zip(blocks) {
+            let (noise, next) = self.block_row::<W, T>(rand, i);
+            let mut noise = *noise;
+            if let Some(tail) = tail.filter(|_| self.overlap) {
+                for j in 0..T {
+                    noise[j] = self.overlapped(tail[j], noise[j], sx, j);
+                }
+            }
+            add_noise_of(out, scales, &noise, shift, limits);
+            tail = Some(next);
+        }
+        if let (Some(&rand), false) = (blocks.get(whole.len()), last.is_empty()) {
+            let mut noise = *self.block_row::<W, T>(rand, i).0;
+            if let Some(tail) = tail.filter(|_| self.overlap) {
+                for j in 0..T {
+                    noise[j] = self.overlapped(tail[j], noise[j], sx, j);
+                }
+            }
+            add_noise_of(last, last_scales, &noise, shift, limits);
+        }
+    }
+
+    /// Row `i` of the block that has the random number `rand`: its samples, and those past its width.
+    #[inline(always)]
+    fn block_row<const W: usize, const T: usize>(
+        &self,
+        rand: u8,
+        i: usize,
+    ) -> (&[i16; W], &[i16; T]) {
+        let offset = |v: u8, sub: usize| {
+            let v = usize::from(v);
+            if sub == 1 { 6 + v } else { 9 + 2 * v }
+        };
+        let (sx, sy) = self.sub;
+        let start = (i + offset(rand & 15, sy)) * self.template.width + offset(rand >> 4, sx);
+        let row = self.template.samples[start..][..W + T].split_first_chunk::<W>();
+        let (row, tail) = row.expect("a row of a block");
+        (row, tail.first_chunk().expect("what overlaps"))
+    }
+
     /// Sample `at` after the start of a block or stripe, where the previous one has `old`.
     #[inline(always)]
     fn overlapped(&self, old: i16, new: i16, sub: usize, at: usize) -> i16 {
@@ -105,6 +151,30 @@ impl Noise<'_> {
         };
         let v = round2(i32::from(old) * a + i32::from(new) * b, 5);
         v.max(self.min).min(self.max) as i16
+    }
+
+    /// Adds to `row`, row `i` of a stripe, its noise, scaled by `scaling`. `above` are the blocks of
+    /// the stripe above, `old` and `new` memory for a row.
+    #[allow(clippy::too_many_arguments)] // The row and its noise, then the memory.
+    fn add<S: Sample>(
+        &self,
+        (blocks, above): (&[u8], Option<&[u8]>),
+        i: usize,
+        row: &mut [S],
+        scaling: &[u8],
+        shift: u32,
+        limits: (i32, i32),
+        [new, old]: &mut [Vec<i16>; 2],
+    ) {
+        if above.is_some() && i < 2 - self.sub.1 {
+            let (new, old) = (&mut new[..row.len()], &mut old[..row.len()]);
+            self.row(blocks, above, i, new, old);
+            add_noise(row, scaling, new, shift, limits);
+        } else if self.sub.0 == 0 {
+            self.add_row_of::<S, 32, 2>(blocks, i, row, scaling, shift, limits);
+        } else {
+            self.add_row_of::<S, 16, 1>(blocks, i, row, scaling, shift, limits);
+        }
     }
 
     /// Row `i` of the noise image in a stripe. `above` are the blocks of the stripe above.
@@ -149,6 +219,17 @@ fn scale_row<S: Sample>(scaling: &mut [u8], index: &[S], lut: &[u8; 4096]) {
 /// Adds to a row its noise, scaled by `scaling` (§7.18.3.5).
 #[inline(never)]
 fn add_noise<S: Sample>(
+    row: &mut [S],
+    scaling: &[u8],
+    noise: &[i16],
+    shift: u32,
+    limits: (i32, i32),
+) {
+    add_noise_of(row, scaling, noise, shift, limits);
+}
+
+#[inline(always)]
+fn add_noise_of<S: Sample>(
     row: &mut [S],
     scaling: &[u8],
     noise: &[i16],
@@ -249,7 +330,7 @@ pub(crate) fn apply<S: Sample>(
         let blocks = |stripe| stripe_blocks(grain.grain_seed, stripe, w.div_ceil(32));
         let above = (stripe > 0 && grain.overlap).then(|| blocks(stripe - 1));
         let (blocks, above) = (blocks(stripe), above.as_deref());
-        let (mut noise_row, mut old) = (vec![0i16; w], vec![0i16; w]);
+        let mut memory = [vec![0i16; w], vec![0i16; w]];
         let mut scaling = vec![0u8; w];
         let (luma, chroma) = planes.split_at_mut(1);
         let luma = &mut *luma[0];
@@ -263,7 +344,7 @@ pub(crate) fn apply<S: Sample>(
             let offset = (i32::from(offset) - 256) << (bit_depth - 8);
             let noise = noise(plane + 1);
             let lut: &[u8; 4096] = &luts[plane + 1];
-            let (noise_row, scaling) = (&mut noise_row[..chroma_w], &mut scaling[..chroma_w]);
+            let scaling = &mut scaling[..chroma_w];
             for (i, row) in samples.chunks_exact_mut(chroma_w).enumerate() {
                 let luma = &luma[(i << sub_y) * w..][..w];
                 if sub_x == 1 {
@@ -283,8 +364,16 @@ pub(crate) fn apply<S: Sample>(
                     mix_chroma(&mut index, row, (luma_mult, mult, offset), pixel_max);
                 }
                 scale_row(scaling, &index, lut);
-                noise.row(&blocks, above, i, noise_row, &mut old[..chroma_w]);
-                add_noise(row, scaling, noise_row, shift, (min_value, max_chroma));
+                let limits = (min_value, max_chroma);
+                noise.add(
+                    (&blocks, above),
+                    i,
+                    row,
+                    scaling,
+                    shift,
+                    limits,
+                    &mut memory,
+                );
             }
         }
         if !grain.y_points.is_empty() {
@@ -292,8 +381,16 @@ pub(crate) fn apply<S: Sample>(
             let lut: &[u8; 4096] = &luts[0];
             for (i, row) in luma.chunks_exact_mut(w).enumerate() {
                 scale_row(&mut scaling, row, lut);
-                noise.row(&blocks, above, i, &mut noise_row, &mut old);
-                add_noise(row, &scaling, &noise_row, shift, (min_value, max_luma));
+                let limits = (min_value, max_luma);
+                noise.add(
+                    (&blocks, above),
+                    i,
+                    row,
+                    &scaling,
+                    shift,
+                    limits,
+                    &mut memory,
+                );
             }
         }
     });
