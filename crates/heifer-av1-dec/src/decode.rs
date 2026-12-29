@@ -268,32 +268,64 @@ impl PainterSlot for u16 {
 
 /// Memory of the last frames for the next one, which writes all of it: clearing it took as long as a
 /// copy of the picture.
+/// What a 1-thread decoder keeps between frames to reuse allocations.
 #[derive(Default)]
 struct Spare {
     /// Those of the last frame that left the reference slots.
     planes: Option<SamplePlanes>,
     /// `FrameState::units`, read only once written.
     units: Vec<Unit>,
+    /// `FrameState` per-unit arrays reused across 1-thread frames.
+    lf_levels: Vec<[u8; 4]>,
+    lf_sizes: [Vec<u8>; 2],
+    tx_sizes: Vec<u8>,
+    uv_modes: Vec<u8>,
+    segment_ids: Vec<u8>,
+    cdef_idx: Vec<i8>,
+    cdef_noskip: Vec<u64>,
     /// `Painter<S>` reused across 1-thread frames to avoid per-frame scratch allocations.
     painter: Option<SparePainter>,
     /// `TileDecoder::levels`, always cleared back to 0 after each transform block.
     levels: Option<Box<[u8; LEVELS]>>,
     /// `TileDecoder::nonzero`, overwritten before read in each transform block.
     nonzero: Option<Box<[u16; 1024]>>,
-    /// `TileDecoder::above_coefs` and `left_coefs`.
+    /// `TileDecoder` 1D row/col contexts reused across tiles and frames.
     above_coefs: [Vec<u8>; 3],
     left_coefs: [Vec<u8>; 3],
+    above_skip: Vec<u8>,
+    above_skip_mode: Vec<u8>,
+    above_seg_pred: Vec<u8>,
 }
 
 impl Spare {
+    /// `len` items of any value, reusing `slot`'s buffer without zeroing when `len > 0`.
+    fn reuse<T: Clone>(slot: &mut Vec<T>, len: usize, fill: T) -> Vec<T> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut v = std::mem::take(slot);
+        if v.len() >= len {
+            v.truncate(len);
+        } else {
+            v.resize(len, fill);
+        }
+        v
+    }
+
+    /// Reuses `slot`, resized to `len` and filled with `fill`, keeping `slot` untouched if `len == 0`.
+    fn filled<T: Clone>(slot: &mut Vec<T>, len: usize, fill: T) -> Vec<T> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut v = std::mem::take(slot);
+        v.clear();
+        v.resize(len, fill);
+        v
+    }
+
     /// `len` units, of any value.
     fn units(&mut self, len: usize) -> Vec<Unit> {
-        let units = std::mem::take(&mut self.units);
-        if units.len() == len {
-            return units;
-        }
-        drop(units);
-        vec![Unit::default(); len]
+        Self::reuse(&mut self.units, len, Unit::default())
     }
 
     /// Reuses a [`Painter`] of the same sample type if available, else creates one.
@@ -307,10 +339,14 @@ impl Spare {
 
     /// Reuses a `Vec<u8>` buffer, resized to `len` and zeroed.
     fn zero_vec(slot: &mut Vec<u8>, len: usize) -> Vec<u8> {
-        let mut v = std::mem::take(slot);
-        v.clear();
-        v.resize(len, 0);
-        v
+        Self::filled(slot, len, 0)
+    }
+
+    /// Returns a non-empty buffer to `slot` for reuse by the next frame.
+    fn put<T>(slot: &mut Vec<T>, v: &mut Vec<T>) {
+        if !v.is_empty() {
+            *slot = std::mem::take(v);
+        }
     }
 
     /// The memory of a plane for `len` samples, of any value.
@@ -790,9 +826,17 @@ fn decode_coded_typed<S: PainterSlot>(
         }
     }
     f.save_symbols(out, saved.or(initial_cdfs));
-    spare.units = std::mem::take(&mut f.units);
+    Spare::put(&mut spare.units, &mut f.units);
+    Spare::put(&mut spare.tx_sizes, &mut f.tx_sizes);
+    Spare::put(&mut spare.uv_modes, &mut f.uv_modes);
+    Spare::put(&mut spare.segment_ids, &mut f.segment_ids);
     S::put_painter(&mut spare.painter, paint);
     f.apply_filters(1);
+    Spare::put(&mut spare.lf_levels, &mut f.lf_levels);
+    Spare::put(&mut spare.lf_sizes[0], &mut f.lf_sizes[0]);
+    Spare::put(&mut spare.lf_sizes[1], &mut f.lf_sizes[1]);
+    Spare::put(&mut spare.cdef_idx, &mut f.cdef_idx);
+    Spare::put(&mut spare.cdef_noskip, &mut f.cdef_noskip);
     Ok(f.picture())
 }
 
@@ -842,7 +886,6 @@ struct FrameState<'h, S: Sample = u16> {
     y_modes: Vec<u8>,
     uv_modes: Vec<u8>,
     mi_sizes: Vec<u8>,
-    skips: Vec<bool>,
     segment_ids: Vec<u8>,
     /// `InterTxSizes`.
     tx_sizes: Vec<u8>,
@@ -856,6 +899,8 @@ struct FrameState<'h, S: Sample = u16> {
     motion_field: Arc<MotionField>,
     /// `cdef_idx` per 64×64 block.
     cdef_idx: Vec<i8>,
+    /// Bitmask of non-skip 8×8 blocks per 64×64 CDEF block (bit `br * 8 + bc`).
+    cdef_noskip: Vec<u64>,
     /// The [`filter::block_levels`] of the blocks: empty when the whole frame has the same.
     lf_levels: Vec<[u8; 4]>,
     /// `LoopfilterTxSizes` per 4×4 unit of luma, then of chroma where V has those of U, `mi_stride`
@@ -1051,7 +1096,7 @@ fn alloc_area_planes<S: Sample>(
 impl<'h, S: Sample> FrameState<'h, S> {
     /// The state of the units `rows` × `cols`, rounded up to whole 128×128 superblocks. If it
     /// `rolls`, it only has room for two rows of superblocks, one after the other, but for the
-    /// planes: see `start_row()`.
+    /// planes.
     #[allow(clippy::too_many_arguments)] // The frame, the area, then how to keep it.
     fn with_area(
         seq: &'h SequenceHeader,
@@ -1138,21 +1183,28 @@ impl<'h, S: Sample> FrameState<'h, S> {
             mi_mask,
             planes,
             y_modes: vec![0; intra_units],
-            uv_modes: vec![0; if num_planes > 1 { near_units } else { 0 }],
+            uv_modes: Spare::zero_vec(
+                &mut spare.uv_modes,
+                if num_planes > 1 { near_units } else { 0 },
+            ),
             mi_sizes: vec![0; intra_units],
-            skips: vec![false; units],
-            segment_ids: vec![0; seg_units],
-            tx_sizes: vec![0; near_units],
+            segment_ids: Spare::zero_vec(&mut spare.segment_ids, seg_units),
+            tx_sizes: Spare::reuse(&mut spare.tx_sizes, near_units, 0),
             is_inters: vec![false; intrabc_units],
             units: spare.units(inter_units),
             refs: Default::default(),
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
-            cdef_idx: vec![-1; cdef_units],
-            lf_levels: vec![[0; 4]; level_units],
+            cdef_idx: Spare::filled(&mut spare.cdef_idx, cdef_units, -1),
+            cdef_noskip: Spare::filled(&mut spare.cdef_noskip, cdef_units, 0),
+            lf_levels: Spare::reuse(&mut spare.lf_levels, level_units, [0; 4]),
             lf_sizes: [
-                vec![0; if deblocks { units } else { 0 }],
-                vec![0; if deblocks_uv { units >> sub_y } else { 0 }],
+                Spare::reuse(&mut spare.lf_sizes[0], if deblocks { units } else { 0 }, 0),
+                Spare::reuse(
+                    &mut spare.lf_sizes[1],
+                    if deblocks_uv { units >> sub_y } else { 0 },
+                    0,
+                ),
             ],
             lr_units: Default::default(),
             lr_written: Vec::new(),
@@ -1213,7 +1265,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
             y_modes: Vec::new(),
             uv_modes: Vec::new(),
             mi_sizes: Vec::new(),
-            skips: vec![false; units],
             segment_ids: Vec::new(),
             tx_sizes: Vec::new(),
             is_inters: Vec::new(),
@@ -1222,6 +1273,7 @@ impl<'h, S: Sample> FrameState<'h, S> {
             prev_segment_ids: Arc::default(),
             motion_field: Arc::default(),
             cdef_idx: vec![-1; cdef_units],
+            cdef_noskip: vec![0; cdef_units],
             lf_levels: vec![[0; 4]; level_units],
             lf_sizes: [
                 vec![0; if deblocks { units } else { 0 }],
@@ -1242,7 +1294,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
             (self.mi_stride, self.mi_row0, self.mi_col0),
             (t.mi_stride, row0, t.mi_col0),
         );
-        copy_rect(&mut self.skips, dst, &t.skips, src, &rows, &cols);
         if !filter::same_levels(self.fh) {
             copy_rect(&mut self.lf_levels, dst, &t.lf_levels, src, &rows, &cols);
         }
@@ -1262,13 +1313,25 @@ impl<'h, S: Sample> FrameState<'h, S> {
             );
         }
         if !self.cdef_idx.is_empty() {
+            let dst_cdef = (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16);
+            let src_cdef = (t.mi_stride / 16, row0 / 16, t.mi_col0 / 16);
+            let r16 = scaled(&rows, 16);
+            let c16 = scaled(&cols, 16);
             copy_rect(
                 &mut self.cdef_idx,
-                (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16),
+                dst_cdef,
                 &t.cdef_idx,
-                (t.mi_stride / 16, row0 / 16, t.mi_col0 / 16),
-                &scaled(&rows, 16),
-                &scaled(&cols, 16),
+                src_cdef,
+                &r16,
+                &c16,
+            );
+            copy_rect(
+                &mut self.cdef_noskip,
+                dst_cdef,
+                &t.cdef_noskip,
+                src_cdef,
+                &r16,
+                &c16,
             );
         }
     }
@@ -1374,7 +1437,6 @@ impl<'h, S: Sample> FrameState<'h, S> {
             )*};
         }
         // The other arrays only serve the blocks of the tile.
-        copy!(skips);
         if !self.segment_ids.is_empty() {
             copy!(segment_ids);
         }
@@ -1406,13 +1468,25 @@ impl<'h, S: Sample> FrameState<'h, S> {
             }
         }
         if !self.cdef_idx.is_empty() {
+            let dst_cdef = (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16);
+            let src_cdef = (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16);
+            let r16 = scaled(&rows, 16);
+            let c16 = scaled(&cols, 16);
             copy_rect(
                 &mut self.cdef_idx,
-                (self.mi_stride / 16, self.mi_row0 / 16, self.mi_col0 / 16),
+                dst_cdef,
                 &t.cdef_idx,
-                (t.mi_stride / 16, t.mi_row0 / 16, t.mi_col0 / 16),
-                &scaled(&rows, 16),
-                &scaled(&cols, 16),
+                src_cdef,
+                &r16,
+                &c16,
+            );
+            copy_rect(
+                &mut self.cdef_noskip,
+                dst_cdef,
+                &t.cdef_noskip,
+                src_cdef,
+                &r16,
+                &c16,
             );
         }
     }
@@ -1440,12 +1514,30 @@ impl<'h, S: Sample> FrameState<'h, S> {
         row * (self.mi_stride / 16) + col16 - self.mi_col0 / 16
     }
 
-    /// Makes the arrays ready for the row of superblocks that starts at `r`: the blocks only write
-    /// what is not 0 there.
-    fn start_row(&mut self, r: usize, sb4: usize) {
-        if self.mi_mask != usize::MAX {
-            let start = self.mi(r, self.mi_col0);
-            self.skips[start..start + sb4 * self.mi_stride].fill(false);
+    /// Marks the 8×8 blocks covered by `(r, c, bw4, bh4)` as non-skip in `cdef_noskip`.
+    #[inline(always)]
+    fn mark_cdef_noskip(&mut self, r: usize, c: usize, bw4: usize, bh4: usize) {
+        let bw8 = (bw4.min(16) + 1) >> 1;
+        let bh8 = (bh4.min(16) + 1) >> 1;
+        let col_bits = ((1u64 << bw8) - 1) << ((c & 15) >> 1);
+        let mask = (CDEF_ROW_REP[bh8] * col_bits) << (((r & 15) >> 1) * 8);
+        let r16 = r >> 4;
+        let c16 = c >> 4;
+        let at = self.cdef_at(r16, c16);
+        self.cdef_noskip[at] |= mask;
+        if bw4 > 16 || bh4 > 16 {
+            if bw4 > 16 {
+                let at = self.cdef_at(r16, c16 + 1);
+                self.cdef_noskip[at] |= mask;
+            }
+            if bh4 > 16 {
+                let at = self.cdef_at(r16 + 1, c16);
+                self.cdef_noskip[at] |= mask;
+                if bw4 > 16 {
+                    let at = self.cdef_at(r16 + 1, c16 + 1);
+                    self.cdef_noskip[at] |= mask;
+                }
+            }
         }
     }
 
@@ -1690,6 +1782,30 @@ struct Block {
     max_luma_h: usize,
 }
 
+/// Bitmask repeating an 8-bit row pattern across `0..=8` rows of a 64×64 CDEF block's 8×8 grid.
+const CDEF_ROW_REP: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0101,
+    0x0000_0000_0001_0101,
+    0x0000_0000_0101_0101,
+    0x0000_0001_0101_0101,
+    0x0000_0101_0101_0101,
+    0x0001_0101_0101_0101,
+    0x0101_0101_0101_0101,
+];
+
+/// Sets or clears `len` (in `1..=32`) bits starting at `start` in `bits`.
+#[inline(always)]
+fn set_bits(bits: &mut u32, start: usize, len: usize, v: bool) {
+    let mask = (u32::MAX >> (32 - len)) << start;
+    if v {
+        *bits |= mask;
+    } else {
+        *bits &= !mask;
+    }
+}
+
 /// Luma samples of an inter frame for which one more thread is worth starting.
 const INTER_AREA: usize = 1 << 17;
 
@@ -1706,6 +1822,8 @@ struct TileDecoder<'h, S: Sample = u16> {
     col_end: usize,
     current_q_index: i32,
     delta_lf: [i32; 4],
+    /// Precomputed `block_levels` per `[segment][ref_frame][mode_type]`, updated on `delta_lf`.
+    lf_lut: [[[[u8; 4]; 2]; 8]; 8],
     /// See `global_warps()`.
     global_warps: [Option<([i32; 6], [i32; 4])>; 8],
     read_deltas: bool,
@@ -1729,12 +1847,15 @@ struct TileDecoder<'h, S: Sample = u16> {
     nonzero: Box<[u16; 1024]>,
     /// `ColorMapY` and `ColorMapUV`, 64 entries per row; empty when screen content tools are off.
     color_maps: [Vec<u8>; 2],
-    /// `AboveSegPredContext` and `LeftSegPredContext` (within the current superblock row).
+    /// `AboveSegPredContext` and `LeftSegPredContext` (bitmask for rows `0..32` of current SB).
     above_seg_pred: Vec<u8>,
-    left_seg_pred: [u8; 32],
+    left_seg_pred: u32,
     /// `SkipModes` context for above and left neighbours; empty when `skip_mode_frames` is none.
     above_skip_mode: Vec<u8>,
-    left_skip_mode: [u8; 32],
+    left_skip_mode: u32,
+    /// `Skips` context for above and left neighbours (bitmask for rows `0..32` of current SB).
+    above_skip: Vec<u8>,
+    left_skip: u32,
     /// Luma transform types within the current 64×64 residual chunk (`(y & 15) * 16 + (x & 15)`),
     /// read by the chroma transforms of the same inter block.
     tx_types: [u8; 16 * 16],
@@ -1999,6 +2120,11 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         let seg = &f.fh.segmentation;
         let seg_pred = seg.enabled && seg.update_map && seg.temporal_update;
         let skip_mode = f.fh.skip_mode_frames.is_some();
+        let lf_lut = if filter::same_levels(f.fh) {
+            [[[[0; 4]; 2]; 8]; 8]
+        } else {
+            filter::build_lf_lut(f.fh, [0; 4])
+        };
         Ok(Self {
             sd: SymbolDecoder::new(tile.data, f.fh.disable_cdf_update)?,
             cdf,
@@ -2008,6 +2134,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             col_end: info.mi_col_starts[col + 1] as usize,
             current_q_index: i32::from(q),
             delta_lf: [0; 4],
+            lf_lut,
             global_warps: f.global_warps(),
             read_deltas: false,
             ref_lr_wiener: [[WIENER_TAPS_MID; 2]; 3],
@@ -2027,10 +2154,18 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             } else {
                 [Vec::new(), Vec::new()]
             },
-            above_seg_pred: vec![0; if seg_pred { above } else { 0 }],
-            left_seg_pred: [0; 32],
-            above_skip_mode: vec![0; if skip_mode { above } else { 0 }],
-            left_skip_mode: [0; 32],
+            above_seg_pred: Spare::zero_vec(
+                &mut spare.above_seg_pred,
+                if seg_pred { above } else { 0 },
+            ),
+            left_seg_pred: 0,
+            above_skip_mode: Spare::zero_vec(
+                &mut spare.above_skip_mode,
+                if skip_mode { above } else { 0 },
+            ),
+            left_skip_mode: 0,
+            above_skip: Spare::zero_vec(&mut spare.above_skip, above),
+            left_skip: 0,
             tx_types: [0; 16 * 16],
             tx_types_dirty: false,
             above_palettes: palettes(width.next_multiple_of(32) + 32),
@@ -2082,6 +2217,9 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         spare.nonzero = Some(self.nonzero);
         spare.above_coefs = self.above_coefs;
         spare.left_coefs = self.left_coefs;
+        Spare::put(&mut spare.above_skip, &mut self.above_skip);
+        Spare::put(&mut spare.above_skip_mode, &mut self.above_skip_mode);
+        Spare::put(&mut spare.above_seg_pred, &mut self.above_seg_pred);
         Ok((self.f, self.cdf, self.paint))
     }
 
@@ -2098,13 +2236,13 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         mut read: impl FnMut(&mut Self),
     ) -> Result<(), Error> {
         self.f.project_rows(r, sb4);
-        self.f.start_row(r, sb4);
         let sb_size = self.sb_size();
         for left in &mut self.left_coefs {
             left.fill(0);
         }
-        self.left_seg_pred = [0; 32];
-        self.left_skip_mode = [0; 32];
+        self.left_seg_pred = 0;
+        self.left_skip_mode = 0;
+        self.left_skip = 0;
         for c in (self.col_start..self.col_end).step_by(sb4) {
             self.read_deltas = self.f.fh.delta_q_present;
             self.clear_cdef(r, c);
@@ -2129,6 +2267,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             for j in 0..n {
                 let at = self.f.cdef_at((r >> 4) + i, (c >> 4) + j);
                 self.f.cdef_idx[at] = -1;
+                self.f.cdef_noskip[at] = 0;
             }
         }
     }
@@ -2419,19 +2558,43 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         } else {
             (avail_u_chroma, avail_l_chroma) = (false, false);
         }
-        self.b = Block {
-            row: r,
-            col: c,
-            size,
-            bw4,
-            bh4,
-            has_chroma,
-            avail_u,
-            avail_l,
-            avail_u_chroma,
-            avail_l_chroma,
-            ..Block::default()
-        };
+        let b = &mut self.b;
+        b.row = r;
+        b.col = c;
+        b.size = size;
+        b.bw4 = bw4;
+        b.bh4 = bh4;
+        b.has_chroma = has_chroma;
+        b.avail_u = avail_u;
+        b.avail_l = avail_l;
+        b.avail_u_chroma = avail_u_chroma;
+        b.avail_l_chroma = avail_l_chroma;
+        b.skip = false;
+        b.segment_id = 0;
+        b.lossless = false;
+        b.y_mode = 0;
+        b.uv_mode = 0;
+        b.angle_delta_y = 0;
+        b.angle_delta_uv = 0;
+        b.cfl_alpha_u = 0;
+        b.cfl_alpha_v = 0;
+        b.filter_intra_mode = None;
+        b.palette_size_y = 0;
+        b.palette_size_uv = 0;
+        b.tx_size = 0;
+        b.is_inter = false;
+        b.ref_frame = [INTRA_FRAME, NONE];
+        b.skip_mode = false;
+        b.ref_mv_idx = 0;
+        b.motion_mode = 0;
+        b.interintra = false;
+        b.interintra_mode = 0;
+        b.wedge_interintra = false;
+        b.compound_type = 0;
+        b.comp_group_idx = 0;
+        b.compound_idx = 0;
+        b.max_luma_w = 0;
+        b.max_luma_h = 0;
         let intra_frame = self.f.fh.is_intra();
         if intra_frame {
             self.intra_frame_mode_info()?;
@@ -2486,12 +2649,13 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             predict::fill_rect(&mut f.is_inters, start, stride, wh, true);
         }
         if !self.above_skip_mode.is_empty() {
-            let v = u8::from(b.skip_mode);
-            self.above_skip_mode[c..c + bw4].fill(v);
-            self.left_skip_mode[r & 31..(r & 31) + bh4].fill(v);
+            predict::fill(&mut self.above_skip_mode[c..c + bw4], u8::from(b.skip_mode));
+            set_bits(&mut self.left_skip_mode, r & 31, bh4, b.skip_mode);
         }
-        if b.skip {
-            predict::fill_rect(&mut f.skips, start, stride, wh, true);
+        predict::fill(&mut self.above_skip[c..c + bw4], u8::from(b.skip));
+        set_bits(&mut self.left_skip, r & 31, bh4, b.skip);
+        if !b.skip && !f.cdef_noskip.is_empty() {
+            f.mark_cdef_noskip(r, c, bw4, bh4);
         }
         if f.units.is_empty() {
             predict::fill_rect(&mut f.mi_sizes, near, stride, wh, size as u8);
@@ -2500,8 +2664,8 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             predict::fill_rect(&mut f.segment_ids, start, stride, wh, b.segment_id as u8);
         }
         if !filter::same_levels(f.fh) {
-            let levels =
-                filter::block_levels(f.fh, b.segment_id, b.ref_frame[0], b.y_mode, self.delta_lf);
+            let r_idx = b.ref_frame[0].max(INTRA_FRAME) as usize;
+            let levels = self.lf_lut[b.segment_id][r_idx][filter::lf_mode_type(b.y_mode)];
             // Only the edges of prediction blocks are filtered in a skipped inter block, whose
             // transforms are as large as itself but without loss or over 64 samples, 32 in chroma.
             let largest = if sx & sy == 1 { 16 } else { 8 };
@@ -2538,8 +2702,14 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             } else {
                 (0, 0)
             };
-            self.above_coefs[plane][b.col >> sx..(b.col + b.bw4) >> sx].fill(0);
-            self.left_coefs[plane][b.row >> sy..(b.row + b.bh4) >> sy].fill(0);
+            predict::fill(
+                &mut self.above_coefs[plane][b.col >> sx..(b.col + b.bw4) >> sx],
+                0,
+            );
+            predict::fill(
+                &mut self.left_coefs[plane][b.row >> sy..(b.row + b.bh4) >> sy],
+                0,
+            );
         }
     }
 
@@ -2595,10 +2765,10 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
         } else {
             let mut ctx = 0;
             if self.b.avail_u {
-                ctx += usize::from(self.f.skips[self.f.mi(self.b.row - 1, self.b.col)]);
+                ctx += usize::from(self.above_skip[self.b.col]);
             }
             if self.b.avail_l {
-                ctx += usize::from(self.f.skips[self.f.mi(self.b.row, self.b.col - 1)]);
+                ctx += ((self.left_skip >> (self.b.row & 31)) & 1) as usize;
             }
             self.sym(|c| &mut c.skip[ctx])? == 1
         };
@@ -2991,6 +3161,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             (true, true) => 4,
             (true, false) => 2,
         };
+        let mut changed = false;
         for i in 0..count {
             let d = if fh.delta_lf_multi {
                 self.read_delta(|c| &mut c.delta_lf_multi[i])?
@@ -3000,7 +3171,11 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             if d != 0 {
                 let res = u32::from(fh.delta_lf_res);
                 self.delta_lf[i] = (self.delta_lf[i] + (d << res)).clamp(-63, 63);
+                changed = true;
             }
+        }
+        if changed && !filter::same_levels(fh) {
+            self.lf_lut = filter::build_lf_lut(fh, self.delta_lf);
         }
         Ok(())
     }
@@ -3098,8 +3273,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             if !self.b.avail_u {
                 return 64;
             }
-            let i = self.f.mi(row - 1, col);
-            if self.f.skips[i] && self.f.is_inter(i) {
+            if self.above_skip[col] != 0 && self.f.is_inter(self.f.mi(row - 1, col)) {
                 return 4 * usize::from(NUM_4X4_BLOCKS_WIDE[self.f.mi_size(row - 1, col)]);
             }
         }
@@ -3112,8 +3286,7 @@ impl<'h, S: Sample> TileDecoder<'h, S> {
             if !self.b.avail_l {
                 return 64;
             }
-            let i = self.f.mi(row, col - 1);
-            if self.f.skips[i] && self.f.is_inter(i) {
+            if (self.left_skip >> (row & 31)) & 1 != 0 && self.f.is_inter(self.f.mi(row, col - 1)) {
                 return 4 * usize::from(NUM_4X4_BLOCKS_HIGH[self.f.mi_size(row, col - 1)]);
             }
         }
