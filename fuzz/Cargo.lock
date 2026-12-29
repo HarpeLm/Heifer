@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "heifer"
-version = "1.12.0"
+version = "1.12.1"
 dependencies = [
  "brotli-decompressor",
  "heifer-av1-dec",
