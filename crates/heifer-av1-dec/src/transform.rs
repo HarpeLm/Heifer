@@ -1286,8 +1286,8 @@ fn add_inverse_2d<const N: usize, S: Sample>(
 #[inline(always)]
 fn add_residual<const N: usize, S: Sample>(px: &mut [S; N], v: &[i16; N], max: i16) {
     let sum: [i16; N] = std::array::from_fn(|k| {
-        let v = (v[k] >> 4) + (v[k] >> 3 & 1);
-        px[k].to_i16().saturating_add(v)
+        // Only values that give the largest or the smallest sample saturate.
+        px[k].to_i16().saturating_add(v[k].saturating_add(8) >> 4)
     });
     for (px, sum) in px.iter_mut().zip(sum) {
         *px = S::from_i16(sum.clamp(0, max));
@@ -1326,7 +1326,7 @@ fn add_strip<const N: usize, S: Sample>(
     for (px, v) in data.chunks_mut(stride).zip(strip) {
         let px: &mut [S; N] = px.first_chunk_mut().expect("N samples");
         // One array per step: a single loop is only half vectorized.
-        let v = flip(v.map(|v| (v >> 4) + (v >> 3 & 1)));
+        let v = flip(v.map(|v| v.saturating_add(8) >> 4));
         let sum: [i16; N] = std::array::from_fn(|k| px[k].to_i16().saturating_add(v[k]));
         for (px, sum) in px.iter_mut().zip(sum) {
             *px = S::from_i16(sum.clamp(0, max));
