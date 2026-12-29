@@ -1005,7 +1005,9 @@ mod pairs {
                     + i32::from(v[4 + t].widen()) * i32::from(taps[2 * t]);
             }
         }
-        // The products are lost if LLVM sees them with the sums below.
+        // The products are lost if LLVM sees them with the sums below, but not with AVX2, which is
+        // faster without this.
+        #[cfg(not(target_feature = "avx2"))]
         let sums = std::hint::black_box(sums);
         for i in 0..4 {
             let [a, b, c, d] = sums[i];
