@@ -1,0 +1,2077 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 8c32e7f..b9b5498 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -41,8 +41,6 @@ jobs:
+           apt-get update
+           apt-get install -y --no-install-recommends \
+             nasm cmake ninja-build pkg-config libclang-dev \
+-            libheif-dev libheif-plugin-aomenc libheif-plugin-dav1d \
+-            libheif-plugin-libde265 libheif-plugin-x265 \
+             libimage-exiftool-perl libio-compress-brotli-perl qemu-user \
+             mesa-vulkan-drivers
+           # Trixie's Vulkan loader crashes when devices come and go in parallel: https://github.com/KhronosGroup/Vulkan-Loader/pull/1866
+@@ -64,7 +62,7 @@ jobs:
+           key: brew-${{ runner.os }}-v1
+       - name: Install macOS deps
+         if: runner.os == 'macOS'
+-        run: brew install nasm ninja jpeg-turbo libheif exiftool
++        run: brew install nasm ninja jpeg-turbo exiftool
+       - name: Lint on macOS
+         if: runner.os == 'macOS' && github.event_name != 'pull_request'
+         run: |
+@@ -93,7 +91,7 @@ jobs:
+         run: |
+           apt-get update
+           apt-get install -y --no-install-recommends \
+-            nasm cmake ninja-build pkg-config libclang-dev libheif-dev
++            nasm cmake ninja-build pkg-config libclang-dev
+       - name: Fetch ONNX Runtime
+         run: |
+           crates/ml/onnxruntime/fetch.sh "$RUNNER_TEMP/onnxruntime"
+@@ -129,7 +127,7 @@ jobs:
+         with:
+           path: ~/Library/Caches/Homebrew/downloads
+           key: brew-${{ runner.os }}-v1
+-      - run: brew install nasm ninja jpeg-turbo libheif exiftool
++      - run: brew install nasm ninja jpeg-turbo exiftool
+       - run: 'cargo test -p raw-pipeline --lib --test gpu_tiles -- sensor_tiles:: display_tiles:: renderer::working_set::tests'
+ 
+   wasm:
+diff --git a/.github/workflows/fuzz.yml b/.github/workflows/fuzz.yml
+index 661205c..5c5503b 100644
+--- a/.github/workflows/fuzz.yml
++++ b/.github/workflows/fuzz.yml
+@@ -45,8 +45,6 @@ jobs:
+           apt-get update
+           apt-get install -y --no-install-recommends \
+             nasm cmake ninja-build pkg-config libclang-dev \
+-            libheif-dev libheif-plugin-aomenc libheif-plugin-dav1d \
+-            libheif-plugin-libde265 libheif-plugin-x265 \
+             libimage-exiftool-perl gh
+       - run: rustup toolchain install
+       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+diff --git a/Cargo.lock b/Cargo.lock
+index 0c7f007..d55b001 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -491,16 +491,6 @@ dependencies = [
+  "shlex",
+ ]
+ 
+-[[package]]
+-name = "cfg-expr"
+-version = "0.20.11"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "edd44d82755fb9210fb10d9daf8dd7e522da0efe1d5f263cffc5db07725663ff"
+-dependencies = [
+- "smallvec",
+- "target-lexicon",
+-]
+-
+ [[package]]
+ name = "cfg-if"
+ version = "1.0.5"
+@@ -1218,12 +1208,6 @@ dependencies = [
+  "thiserror 1.0.69",
+ ]
+ 
+-[[package]]
+-name = "four-cc"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "795cbfc56d419a7ce47ccbb7504dd9a5b7c484c083c356e797de08bd988d9629"
+-
+ [[package]]
+ name = "fs_extra"
+ version = "1.3.0"
+@@ -1577,6 +1561,65 @@ version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+ 
++[[package]]
++name = "heifer"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "245b3988994964e620e7fad76db4c62babb4d0fcab56228e2860f958157219db"
++dependencies = [
++ "brotli-decompressor 5.0.3",
++ "heifer-av1-dec",
++ "heifer-av1-enc",
++ "heifer-core",
++ "heifer-hevc-dec",
++ "heifer-hevc-enc",
++ "heifer-isobmff",
++ "image",
++ "miniz_oxide 0.8.9",
++]
++
++[[package]]
++name = "heifer-av1-dec"
++version = "1.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9a49bd81d688dbe52a1bdf6d9782c8d6acac058b46fbefb1dbf71fecb7603732"
++
++[[package]]
++name = "heifer-av1-enc"
++version = "1.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f4a5cdb7728e5ccbee42140c75d2e3bd54dc830ff55a90986cd3a2d98561603d"
++dependencies = [
++ "heifer-av1-dec",
++]
++
++[[package]]
++name = "heifer-core"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "69f566f7f2ffc36fd7b038bcef0eccbec2a1175aad786059c39c25ef67244bba"
++
++[[package]]
++name = "heifer-hevc-dec"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d6448f7c2cd2a7753c34ad2607877676e6271ec4a9fc20ef05ffed6ac95701ca"
++
++[[package]]
++name = "heifer-hevc-enc"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b9565c55c02c0373feeb827d0af037148882d4e8933b2c60d0cbdb4a691dd77b"
++dependencies = [
++ "heifer-hevc-dec",
++]
++
++[[package]]
++name = "heifer-isobmff"
++version = "1.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2740bc52818f80ac96d600fda537464079201bad0d18bacb58458dee868d9bae"
++
+ [[package]]
+ name = "hermit-abi"
+ version = "0.5.3"
+@@ -2354,32 +2397,6 @@ dependencies = [
+  "rle-decode-fast",
+ ]
+ 
+-[[package]]
+-name = "libheif-rs"
+-version = "3.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "eeba013228b7f744e2ede32bbc4ea9056a9a27910e2ff61fdb146f94ed89f7ea"
+-dependencies = [
+- "cfg-if",
+- "enumn",
+- "four-cc",
+- "libc",
+- "libheif-sys",
+-]
+-
+-[[package]]
+-name = "libheif-sys"
+-version = "5.3.2+1.23.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dca804ade472040762aaf6fb27ee772a15c1fa9a8e19c46f92d8e024a44b280a"
+-dependencies = [
+- "cfg-if",
+- "libc",
+- "system-deps",
+- "vcpkg",
+- "walkdir",
+-]
+-
+ [[package]]
+ name = "libloading"
+ version = "0.8.9"
+@@ -3551,14 +3568,14 @@ dependencies = [
+  "flate2",
+  "futures-channel",
+  "half",
++ "heifer",
++ "heifer-isobmff",
+  "hex",
+  "image",
+  "jpeg-encoder",
+  "jpegxl-rs",
+  "jpegxl-sys",
+  "kamadak-exif",
+- "libheif-rs",
+- "libheif-sys",
+  "lru",
+  "moxcms 0.9.3",
+  "multiversion",
+@@ -4507,25 +4524,6 @@ dependencies = [
+  "libc",
+ ]
+ 
+-[[package]]
+-name = "system-deps"
+-version = "9.0.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
+-dependencies = [
+- "cfg-expr",
+- "heck",
+- "pkg-config",
+- "toml 1.2.3+spec-1.1.0",
+- "version-compare",
+-]
+-
+-[[package]]
+-name = "target-lexicon"
+-version = "0.13.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+-
+ [[package]]
+ name = "tempfile"
+ version = "3.27.0"
+@@ -5177,12 +5175,6 @@ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
+-[[package]]
+-name = "version-compare"
+-version = "0.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+-
+ [[package]]
+ name = "version_check"
+ version = "0.9.5"
+diff --git a/Dockerfile b/Dockerfile
+index e7b24db..2b9a357 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -49,11 +49,6 @@ RUN apt-get update && \
+     apt-get install -y --no-install-recommends \
+     cmake \
+     libclang-dev \
+-    libheif-dev \
+-    libheif-plugin-aomenc \
+-    libheif-plugin-dav1d \
+-    libheif-plugin-libde265 \
+-    libheif-plugin-x265 \
+     nasm \
+     pkg-config && \
+     rm -rf /var/lib/apt/lists/*
+@@ -116,11 +111,6 @@ RUN apt-get update && \
+     apt-get install -y --no-install-recommends \
+     ca-certificates \
+     curl \
+-    libheif1 \
+-    libheif-plugin-aomenc \
+-    libheif-plugin-dav1d \
+-    libheif-plugin-libde265 \
+-    libheif-plugin-x265 \
+     libvulkan1 \
+     mesa-vulkan-drivers && \
+     rm -rf /var/lib/apt/lists/*
+diff --git a/contributing/development.md b/contributing/development.md
+index 3ddb1da..7b4a94c 100644
+--- a/contributing/development.md
++++ b/contributing/development.md
+@@ -7,14 +7,14 @@ Install Rust from `rust-toolchain.toml`, Node 26, and the native image libraries
+ macOS:
+ 
+ ```shell
+-brew install nasm ninja jpeg-turbo libheif exiftool
++brew install nasm ninja jpeg-turbo exiftool
+ ```
+ 
+ Debian or Ubuntu:
+ 
+ ```shell
+ sudo apt-get install -y nasm cmake ninja-build pkg-config libclang-dev \
+-  libturbojpeg0-dev libheif-dev libimage-exiftool-perl libio-compress-brotli-perl
++  libturbojpeg0-dev libimage-exiftool-perl libio-compress-brotli-perl
+ ```
+ 
+ The `export_metadata` test reads every export back with ExifTool 12.50 or newer. On Linux it also
+diff --git a/crates/backend/src/routes/health.rs b/crates/backend/src/routes/health.rs
+index 2afd406..e4f1ff9 100644
+--- a/crates/backend/src/routes/health.rs
++++ b/crates/backend/src/routes/health.rs
+@@ -23,7 +23,6 @@ pub struct Health {
+     pub gpu_software: bool,
+     pub gpu_memory: Option<GpuMemory>,
+     pub host: &'static HostInfo,
+-    pub heif_codecs: raw_pipeline::encode::codecs::HeifCodecs,
+     pub immich_reachable: bool,
+     pub immich_status: ImmichConnectionStatus,
+     pub immich_version: Option<String>,
+@@ -96,7 +95,6 @@ pub async fn health(State(state): State<AppState>, ctx: AuthCtx) -> Json<Health>
+         gpu_software: state.render.software_gpu(),
+         gpu_memory: state.render.gpu_memory(),
+         host: host_info(),
+-        heif_codecs: raw_pipeline::encode::codecs::heif_codecs(),
+         immich_reachable: immich_status.ok,
+         immich_status,
+         immich_version,
+diff --git a/crates/raw-pipeline/Cargo.toml b/crates/raw-pipeline/Cargo.toml
+index 72bec7a..bae4ce0 100644
+--- a/crates/raw-pipeline/Cargo.toml
++++ b/crates/raw-pipeline/Cargo.toml
+@@ -12,8 +12,8 @@ native = [
+     "dep:turbojpeg",
+     "dep:jpegxl-rs",
+     "dep:jpegxl-sys",
+-    "dep:libheif-rs",
+-    "dep:libheif-sys",
++    "dep:heifer",
++    "dep:heifer-isobmff",
+     "dep:webp",
+     "dep:png",
+     "dep:tiff",
+@@ -69,9 +69,9 @@ brotli-decompressor = { version = "6", optional = true }
+ jpegxl-rs = { version = "0.17", features = ["vendored"], optional = true }
+ jpegxl-sys = { version = "0.14", optional = true }
+ image = { version = "0.25", default-features = false, features = ["gif", "bmp"], optional = true }
+-libheif-rs = { version = "3.0", default-features = false, features = ["v1_19"], optional = true }
++heifer = { version = "1.12", features = ["avif", "avif-encoder", "image"], optional = true }
++heifer-isobmff = { version = "1.11", optional = true }
+ roxmltree = { version = "=0.21.3", optional = true }
+-libheif-sys = { version = "5.3", default-features = false, features = ["v1_19"], optional = true }
+ futures-channel = { version = "0.3", optional = true }
+ jpeg-encoder = { version = "=0.7.1", default-features = false, features = ["std"], optional = true }
+ 
+diff --git a/crates/raw-pipeline/src/decode/bitmap/hdr.rs b/crates/raw-pipeline/src/decode/bitmap/hdr.rs
+index 1e3abcd..576b0e4 100644
+--- a/crates/raw-pipeline/src/decode/bitmap/hdr.rs
++++ b/crates/raw-pipeline/src/decode/bitmap/hdr.rs
+@@ -2,7 +2,6 @@ mod apple;
+ #[cfg(fuzzing)]
+ mod fuzz;
+ pub(super) mod heif;
+-mod heif_items;
+ mod jpeg;
+ pub(super) mod jxl;
+ mod orient;
+diff --git a/crates/raw-pipeline/src/decode/bitmap/hdr/heif.rs b/crates/raw-pipeline/src/decode/bitmap/hdr/heif.rs
+index bb7b6ce..72543e7 100644
+--- a/crates/raw-pipeline/src/decode/bitmap/hdr/heif.rs
++++ b/crates/raw-pipeline/src/decode/bitmap/hdr/heif.rs
+@@ -1,76 +1,99 @@
+ use std::sync::Arc;
+ 
+ use half::f16;
++use heifer::{APPLE_GAIN_MAP, HeifFile, Image, ItemId};
++use heifer_isobmff::boxes::{ColorInfo, Property};
+ use kamadak_exif::{In, Reader, Tag, Value};
+-use libheif_rs::{ColorSpace, HeifContext, ImageHandle, RgbChroma};
+ 
+ use super::apple;
+-use super::heif_items::Items;
+-use super::orient::like_primary;
++use super::orient::{Transform, like_primary};
+ use super::params::GainMapParams;
+ use super::plane::{GainImage, SdrBase, source_gain};
+ use super::transfer::HdrEncoding;
++use crate::decode::bitmap::heif::options;
+ use crate::hdr::{SourceGain, SourceHdr, SourceHdrKind};
+ use crate::math::srgb_to_linear;
+ 
+-const APPLE_GAIN_MAP: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
+ const TMAP_VERSION: u8 = 0;
+-const EXIF_OFFSET: usize = 4;
++const MAX_TRANSFORMS: usize = 8;
+ 
+-pub(in crate::decode) fn hdr_encoding(handle: &ImageHandle) -> Option<HdrEncoding> {
+-    if let Some(nclx) = handle.color_profile_nclx() {
+-        return HdrEncoding::from_cicp(
+-            nclx.color_primaries() as u8,
+-            nclx.transfer_characteristics() as u8,
+-        );
+-    }
+-    HdrEncoding::from_icc(&handle.color_profile_raw()?.data)
++fn properties<'a>(file: &'a HeifFile, id: ItemId) -> impl Iterator<Item = &'a Property> {
++    file.item_properties(id).into_iter().flatten()
+ }
+ 
+-fn decode_rgb8(handle: &ImageHandle) -> Option<(usize, usize, Vec<u8>)> {
+-    let image = crate::libheif::libheif()
+-        .decode(handle, ColorSpace::Rgb(RgbChroma::Rgb), None)
+-        .ok()?;
+-    let (width, height) = (image.width() as usize, image.height() as usize);
+-    let planes = image.planes();
+-    let plane = planes.interleaved?;
+-    let mut rgb = Vec::with_capacity(width * height * 3);
+-    for y in 0..height {
+-        let at = y * plane.stride;
+-        rgb.extend_from_slice(plane.data.get(at..at + width * 3)?);
++pub(in crate::decode) fn hdr_encoding(file: &HeifFile) -> Option<HdrEncoding> {
++    let nclx = properties(file, file.primary_id).find_map(|p| match p {
++        Property::Color(ColorInfo::Nclx {
++            primaries,
++            transfer,
++            ..
++        }) => Some((*primaries, *transfer)),
++        _ => None,
++    });
++    if let Some((primaries, transfer)) = nclx {
++        return HdrEncoding::from_cicp(primaries.try_into().ok()?, transfer.try_into().ok()?);
+     }
+-    Some((width, height, rgb))
++    HdrEncoding::from_icc(file.icc_profile(file.primary_id).ok()??)
+ }
+ 
+-fn decode_gain(handle: &ImageHandle) -> Option<GainImage> {
+-    let (width, height, rgb) = decode_rgb8(handle)?;
+-    GainImage::from_u8(width, height, 3, &rgb)
++pub(in crate::decode) fn unit_rgb(image: &Image) -> Vec<f32> {
++    let max = f32::from(image.max_value());
++    let pixels = image.data.as_chunks::<4>().0.iter();
++    pixels
++        .flat_map(|&[r, g, b, _]| [r, g, b])
++        .map(|v| f32::from(v) / max)
++        .collect()
+ }
+ 
+-fn within(handle: &ImageHandle, base: &SdrBase) -> bool {
+-    handle.width() as usize <= base.width && handle.height() as usize <= base.height
++fn decode_gain(file: &HeifFile, id: ItemId, base: &SdrBase) -> Option<GainImage> {
++    let info = heifer::item_info(file, id).ok()?;
++    if info.width as usize > base.width || info.height as usize > base.height {
++        return None;
++    }
++    let image = heifer::decode_item(file, id, &options()).ok()?;
++    let gain = GainImage {
++        width: image.width as usize,
++        height: image.height as usize,
++        channels: 3,
++        recovery: unit_rgb(&image),
++    };
++    Some(like_primary(
++        gain,
++        &transforms(file, file.primary_id),
++        &transforms(file, id),
++    ))
+ }
+ 
+-fn iso(data: &[u8], ctx: &HeifContext, base: &SdrBase) -> Option<SourceHdr> {
+-    let items = Items::read(data)?;
+-    let tone_map = items.tone_map()?;
+-    if Some(tone_map.base) != items.primary() {
+-        return None;
++fn transforms(file: &HeifFile, id: ItemId) -> Vec<Transform> {
++    properties(file, id)
++        .filter_map(|p| match p {
++            Property::Rotation(0) => None,
++            Property::Rotation(quarters) => Some(Transform::RotateCcw(90 * u16::from(*quarters))),
++            Property::Mirror(true) => Some(Transform::MirrorTopBottom),
++            Property::Mirror(false) => Some(Transform::MirrorLeftRight),
++            _ => None,
++        })
++        .take(MAX_TRANSFORMS)
++        .collect()
++}
++
++fn tone_map(file: &HeifFile) -> Option<(ItemId, ItemId)> {
++    let tmap = file.items.iter().find(|i| i.item_type.0 == *b"tmap")?.id;
++    match file.referenced_items(tmap, b"dimg") {
++        [base, gain_map] if *base == file.primary_id => Some((tmap, *gain_map)),
++        _ => None,
+     }
+-    let (version, metadata) = tone_map.metadata.split_first()?;
++}
++
++fn iso(file: &HeifFile, base: &SdrBase) -> Option<SourceHdr> {
++    let (tmap, gain_map) = tone_map(file)?;
++    let data = file.item_data(tmap).ok()?;
++    let (version, metadata) = data.split_first()?;
+     if *version != TMAP_VERSION {
+         return None;
+     }
+     let params = GainMapParams::from_iso(metadata)?;
+-    let handle = ctx.image_handle(tone_map.gain_map).ok()?;
+-    if !within(&handle, base) {
+-        return None;
+-    }
+-    let image = like_primary(
+-        decode_gain(&handle)?,
+-        &items.transforms(tone_map.base),
+-        &items.transforms(tone_map.gain_map),
+-    );
++    let image = decode_gain(file, gain_map, base)?;
+     let gain = source_gain(&params, &image, base);
+     Some(SourceHdr {
+         kind: SourceHdrKind::GainMap,
+@@ -79,40 +102,28 @@ fn iso(data: &[u8], ctx: &HeifContext, base: &SdrBase) -> Option<SourceHdr> {
+     })
+ }
+ 
+-fn maker_note(primary: &ImageHandle) -> Option<Vec<u8>> {
+-    let count = usize::try_from(primary.number_of_metadata_blocks(b"Exif")).ok()?;
+-    let mut ids = vec![0; count];
+-    let found = primary.metadata_block_ids(&mut ids, b"Exif");
+-    ids.truncate(found);
+-    let block = ids.into_iter().find_map(|id| primary.metadata(id).ok())?;
+-    let skip = u32::from_be_bytes(block.get(..EXIF_OFFSET)?.try_into().ok()?) as usize;
+-    let tiff = block.get(EXIF_OFFSET.checked_add(skip)?..)?;
+-    let exif = Reader::new().read_raw(tiff.to_vec()).ok()?;
++fn maker_note(file: &HeifFile) -> Option<Vec<u8>> {
++    let exif = Reader::new()
++        .read_raw(file.exif(file.primary_id).ok()??)
++        .ok()?;
+     match &exif.get_field(Tag::MakerNote, In::PRIMARY)?.value {
+         Value::Undefined(bytes, _) => Some(bytes.clone()),
+         _ => None,
+     }
+ }
+ 
+-fn apple_gain_map(primary: &ImageHandle) -> Option<ImageHandle> {
+-    primary
+-        .auxiliary_images(None)
++fn apple_gain_map(file: &HeifFile) -> Option<ItemId> {
++    file.auxiliary_items(file.primary_id)
+         .into_iter()
+-        .find(|aux| aux.auxiliary_type().is_ok_and(|t| t == APPLE_GAIN_MAP))
++        .find(|&aux| {
++            properties(file, aux)
++                .any(|p| matches!(p, Property::AuxiliaryType(urn) if urn == APPLE_GAIN_MAP))
++        })
+ }
+ 
+-fn apple(data: &[u8], primary: &ImageHandle, base: &SdrBase) -> Option<SourceHdr> {
+-    let stops = apple::headroom_stops(&maker_note(primary)?)?;
+-    let handle = apple_gain_map(primary)?;
+-    if !within(&handle, base) {
+-        return None;
+-    }
+-    let items = Items::read(data)?;
+-    let image = like_primary(
+-        decode_gain(&handle)?,
+-        &items.transforms(primary.item_id()),
+-        &items.transforms(handle.item_id()),
+-    );
++fn apple(file: &HeifFile, base: &SdrBase) -> Option<SourceHdr> {
++    let stops = apple::headroom_stops(&maker_note(file)?)?;
++    let image = decode_gain(file, apple_gain_map(file)?, base)?;
+     let scale = stops.exp2() - 1.0;
+     let log2 = image
+         .recovery
+@@ -133,23 +144,15 @@ fn apple(data: &[u8], primary: &ImageHandle, base: &SdrBase) -> Option<SourceHdr
+     })
+ }
+ 
+-pub(in crate::decode) fn gain_map(
+-    data: &[u8],
+-    ctx: &HeifContext,
+-    primary: &ImageHandle,
+-    base: &SdrBase,
+-) -> Option<SourceHdr> {
+-    iso(data, ctx, base).or_else(|| apple(data, primary, base))
++pub(in crate::decode) fn gain_map(file: &HeifFile, base: &SdrBase) -> Option<SourceHdr> {
++    iso(file, base).or_else(|| apple(file, base))
+ }
+ 
+ pub(in crate::decode) fn announced(meta: &[u8]) -> Option<SourceHdrKind> {
+-    crate::libheif::libheif();
+-    let ctx = HeifContext::read_from_bytes(meta).ok()?;
+-    let primary = ctx.primary_image_handle().ok()?;
+-    if let Some(encoding) = hdr_encoding(&primary) {
++    let file = HeifFile::parse(meta).ok()?;
++    if let Some(encoding) = hdr_encoding(&file) {
+         return Some(encoding.kind());
+     }
+-    let gain_map = apple_gain_map(&primary).is_some()
+-        || Items::read(meta).is_some_and(|items| items.tone_maps_primary());
++    let gain_map = apple_gain_map(&file).is_some() || tone_map(&file).is_some();
+     gain_map.then_some(SourceHdrKind::GainMap)
+ }
+diff --git a/crates/raw-pipeline/src/decode/bitmap/hdr/heif_items.rs b/crates/raw-pipeline/src/decode/bitmap/hdr/heif_items.rs
+deleted file mode 100644
+index 7f92a4d..0000000
+--- a/crates/raw-pipeline/src/decode/bitmap/hdr/heif_items.rs
++++ /dev/null
+@@ -1,185 +0,0 @@
+-use std::ffi::c_int;
+-
+-use libheif_sys as lh;
+-
+-const DIMG: u32 = u32::from_be_bytes(*b"dimg");
+-const TMAP: u32 = u32::from_be_bytes(*b"tmap");
+-const MAX_TRANSFORMS: usize = 8;
+-
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub(in crate::decode) enum Transform {
+-    RotateCcw(u16),
+-    MirrorLeftRight,
+-    MirrorTopBottom,
+-}
+-
+-pub(in crate::decode) struct Items<'a> {
+-    ctx: *mut lh::heif_context,
+-    _data: &'a [u8],
+-}
+-
+-impl Drop for Items<'_> {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_context_free(self.ctx) }
+-    }
+-}
+-
+-pub(in crate::decode) struct ToneMap {
+-    pub base: lh::heif_item_id,
+-    pub gain_map: lh::heif_item_id,
+-    pub metadata: Vec<u8>,
+-}
+-
+-impl<'a> Items<'a> {
+-    pub fn read(data: &'a [u8]) -> Option<Self> {
+-        crate::libheif::libheif();
+-        let ctx = unsafe { lh::heif_context_alloc() };
+-        if ctx.is_null() {
+-            return None;
+-        }
+-        let items = Self { ctx, _data: data };
+-        let err = unsafe {
+-            lh::heif_context_read_from_memory_without_copy(
+-                ctx,
+-                data.as_ptr().cast(),
+-                data.len(),
+-                std::ptr::null(),
+-            )
+-        };
+-        (err.code == lh::heif_error_code_heif_error_Ok).then_some(items)
+-    }
+-
+-    fn ids(&self) -> Vec<lh::heif_item_id> {
+-        let count = unsafe { lh::heif_context_get_number_of_items(self.ctx) };
+-        let Ok(len) = usize::try_from(count) else {
+-            return Vec::new();
+-        };
+-        let mut ids = vec![0; len];
+-        let found =
+-            unsafe { lh::heif_context_get_list_of_item_IDs(self.ctx, ids.as_mut_ptr(), count) };
+-        ids.truncate(usize::try_from(found).unwrap_or(0));
+-        ids
+-    }
+-
+-    pub fn primary(&self) -> Option<lh::heif_item_id> {
+-        let mut id = 0;
+-        let err = unsafe { lh::heif_context_get_primary_image_ID(self.ctx, &raw mut id) };
+-        (err.code == lh::heif_error_code_heif_error_Ok).then_some(id)
+-    }
+-
+-    fn data(&self, id: lh::heif_item_id) -> Option<Vec<u8>> {
+-        let mut compression = lh::heif_metadata_compression_heif_metadata_compression_off;
+-        let mut data: *mut u8 = std::ptr::null_mut();
+-        let mut size = 0usize;
+-        let err = unsafe {
+-            lh::heif_item_get_item_data(
+-                self.ctx,
+-                id,
+-                &raw mut compression,
+-                &raw mut data,
+-                &raw mut size,
+-            )
+-        };
+-        if err.code != lh::heif_error_code_heif_error_Ok || data.is_null() {
+-            return None;
+-        }
+-        let copy = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
+-        unsafe { lh::heif_release_item_data(self.ctx, &raw mut data) };
+-        (compression == lh::heif_metadata_compression_heif_metadata_compression_off).then_some(copy)
+-    }
+-
+-    fn references(&self, from: lh::heif_item_id, kind: u32) -> Vec<lh::heif_item_id> {
+-        (0..)
+-            .map_while(|index: c_int| {
+-                let mut found = 0u32;
+-                let mut ids: *mut lh::heif_item_id = std::ptr::null_mut();
+-                let n = unsafe {
+-                    lh::heif_context_get_item_references(
+-                        self.ctx,
+-                        from,
+-                        index,
+-                        &raw mut found,
+-                        &raw mut ids,
+-                    )
+-                };
+-                if n == 0 || ids.is_null() {
+-                    return None;
+-                }
+-                let list = unsafe { std::slice::from_raw_parts(ids, n) }.to_vec();
+-                unsafe { lh::heif_release_item_references(self.ctx, &raw mut ids) };
+-                Some((found, list))
+-            })
+-            .find(|(found, _)| *found == kind)
+-            .map(|(_, list)| list)
+-            .unwrap_or_default()
+-    }
+-
+-    fn tone_map_items(&self) -> Option<[lh::heif_item_id; 3]> {
+-        let tmap = self
+-            .ids()
+-            .into_iter()
+-            .find(|&id| unsafe { lh::heif_item_get_item_type(self.ctx, id) } == TMAP)?;
+-        let [base, gain_map] = self.references(tmap, DIMG)[..] else {
+-            return None;
+-        };
+-        Some([tmap, base, gain_map])
+-    }
+-
+-    pub fn tone_map(&self) -> Option<ToneMap> {
+-        let [tmap, base, gain_map] = self.tone_map_items()?;
+-        Some(ToneMap {
+-            base,
+-            gain_map,
+-            metadata: self.data(tmap)?,
+-        })
+-    }
+-
+-    pub fn tone_maps_primary(&self) -> bool {
+-        self.tone_map_items()
+-            .is_some_and(|[_, base, _]| Some(base) == self.primary())
+-    }
+-
+-    pub fn transforms(&self, id: lh::heif_item_id) -> Vec<Transform> {
+-        let mut props = [0 as lh::heif_property_id; MAX_TRANSFORMS];
+-        let n = unsafe {
+-            lh::heif_item_get_transformation_properties(
+-                self.ctx,
+-                id,
+-                props.as_mut_ptr(),
+-                MAX_TRANSFORMS as c_int,
+-            )
+-        };
+-        let n = usize::try_from(n).unwrap_or(0).min(MAX_TRANSFORMS);
+-        props[..n]
+-            .iter()
+-            .filter_map(|&prop| self.transform(id, prop))
+-            .collect()
+-    }
+-
+-    fn transform(&self, id: lh::heif_item_id, prop: lh::heif_property_id) -> Option<Transform> {
+-        let kind = unsafe { lh::heif_item_get_property_type(self.ctx, id, prop) };
+-        match kind {
+-            lh::heif_item_property_type_heif_item_property_type_transform_rotation => {
+-                let ccw = unsafe {
+-                    lh::heif_item_get_property_transform_rotation_ccw(self.ctx, id, prop)
+-                };
+-                u16::try_from(ccw)
+-                    .ok()
+-                    .filter(|turn| turn % 360 != 0)
+-                    .map(Transform::RotateCcw)
+-            }
+-            lh::heif_item_property_type_heif_item_property_type_transform_mirror => {
+-                match unsafe { lh::heif_item_get_property_transform_mirror(self.ctx, id, prop) } {
+-                    lh::heif_transform_mirror_direction_heif_transform_mirror_direction_vertical => {
+-                        Some(Transform::MirrorLeftRight)
+-                    }
+-                    lh::heif_transform_mirror_direction_heif_transform_mirror_direction_horizontal => {
+-                        Some(Transform::MirrorTopBottom)
+-                    }
+-                    _ => None,
+-                }
+-            }
+-            _ => None,
+-        }
+-    }
+-}
+diff --git a/crates/raw-pipeline/src/decode/bitmap/hdr/orient.rs b/crates/raw-pipeline/src/decode/bitmap/hdr/orient.rs
+index ea820c5..acd1ad5 100644
+--- a/crates/raw-pipeline/src/decode/bitmap/hdr/orient.rs
++++ b/crates/raw-pipeline/src/decode/bitmap/hdr/orient.rs
+@@ -1,6 +1,12 @@
+-use super::heif_items::Transform;
+ use super::plane::GainImage;
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(in crate::decode) enum Transform {
++    RotateCcw(u16),
++    MirrorLeftRight,
++    MirrorTopBottom,
++}
++
+ fn remap(
+     gain: &GainImage,
+     width: usize,
+diff --git a/crates/raw-pipeline/src/decode/bitmap/heif.rs b/crates/raw-pipeline/src/decode/bitmap/heif.rs
+index c0781c7..f4dc8f0 100644
+--- a/crates/raw-pipeline/src/decode/bitmap/heif.rs
++++ b/crates/raw-pipeline/src/decode/bitmap/heif.rs
+@@ -1,72 +1,39 @@
+-use libheif_rs::{ColorSpace, HeifContext, HeifError, HeifErrorCode, ImageHandle, RgbChroma};
++use heifer::{HeifFile, Options};
+ 
++use super::channels::rgba8_to_rgb8;
+ use super::hdr::{self, HdrEncoding, SdrBase};
+ use super::{Admit, Bitmap};
+ use crate::PipelineError;
+ 
+-const PLUGIN_HINT: &str = "; codec plugin missing (install libheif-plugin-libde265 for HEIC, libheif-plugin-dav1d for AVIF)";
++const MAX_PIXELS: u64 = 1 << 30;
+ 
+-fn decode_error(e: HeifError) -> PipelineError {
+-    let hint = match e.code {
+-        HeifErrorCode::DecoderPluginError
+-        | HeifErrorCode::PluginLoadingError
+-        | HeifErrorCode::UnsupportedFileType => PLUGIN_HINT,
+-        _ => "",
+-    };
+-    PipelineError::Decode(format!("heif decode: {e}{hint}"))
++pub(super) fn options() -> Options {
++    Options::new().with_max_pixels(MAX_PIXELS)
+ }
+ 
+-fn interleaved_rows<T: Copy>(data: &[T], stride: usize, row: usize, height: usize) -> Vec<T> {
+-    let mut out = Vec::with_capacity(row * height);
+-    for y in 0..height {
+-        out.extend_from_slice(&data[y * stride..y * stride + row]);
+-    }
+-    out
++fn decode_error(e: heifer::Error) -> PipelineError {
++    PipelineError::Decode(format!("heif decode: {e}"))
+ }
+ 
+-fn decode_sdr(
+-    data: &[u8],
+-    ctx: &HeifContext,
+-    handle: &ImageHandle,
+-) -> crate::PipelineResult<Bitmap> {
+-    let image = crate::libheif::libheif()
+-        .decode(handle, ColorSpace::Rgb(RgbChroma::Rgb), None)
+-        .map_err(decode_error)?;
+-    let width = image.width() as usize;
+-    let height = image.height() as usize;
+-    let planes = image.planes();
+-    let plane = planes
+-        .interleaved
+-        .ok_or_else(|| PipelineError::Decode("heif: no interleaved plane".into()))?;
+-    let rgb = interleaved_rows(plane.data, plane.stride, width * 3, height);
++fn decode_sdr(data: &[u8], file: &HeifFile) -> crate::PipelineResult<Bitmap> {
++    let image = heifer::decode_rgba8(data, &options()).map_err(decode_error)?;
++    let (width, height) = (image.width as usize, image.height as usize);
++    let rgb = rgba8_to_rgb8(&image.data);
++    drop(image);
+     let base = SdrBase {
+         width,
+         height,
+         rgb8: &rgb,
+     };
+-    let source = hdr::heif::gain_map(data, ctx, handle, &base);
++    let source = hdr::heif::gain_map(file, &base);
+     Ok(Bitmap::rgb8(rgb, width, height).oriented().with_hdr(source))
+ }
+ 
+-fn decode_hdr(handle: &ImageHandle, encoding: HdrEncoding) -> crate::PipelineResult<Bitmap> {
+-    let image = crate::libheif::libheif()
+-        .decode(handle, ColorSpace::Rgb(RgbChroma::HdrRgbLe), None)
+-        .map_err(decode_error)?;
+-    let width = image.width() as usize;
+-    let height = image.height() as usize;
+-    let planes = image.planes();
+-    let plane = planes
+-        .interleaved
+-        .ok_or_else(|| PipelineError::Decode("heif: no interleaved plane".into()))?;
+-    let max = ((1u32 << plane.bits_per_pixel.clamp(8, 16)) - 1) as f32;
+-    let samples: Vec<f32> = plane
+-        .data
+-        .as_chunks::<2>()
+-        .0
+-        .iter()
+-        .map(|b| f32::from(u16::from_le_bytes(*b)) / max)
+-        .collect();
+-    let signal = interleaved_rows(&samples, plane.stride / 2, width * 3, height);
++fn decode_hdr(file: &HeifFile, encoding: HdrEncoding) -> crate::PipelineResult<Bitmap> {
++    let image = heifer::decode_item(file, file.primary_id, &options()).map_err(decode_error)?;
++    let (width, height) = (image.width as usize, image.height as usize);
++    let signal = hdr::heif::unit_rgb(&image);
++    drop(image);
+     let (rgb, source) = hdr::linear(encoding, &signal);
+     Ok(Bitmap::linear(rgb, width, height)
+         .oriented()
+@@ -74,15 +41,12 @@ fn decode_hdr(handle: &ImageHandle, encoding: HdrEncoding) -> crate::PipelineRes
+ }
+ 
+ pub(super) fn decode_heif(data: &[u8], admit: Admit) -> crate::PipelineResult<Bitmap> {
+-    crate::libheif::libheif();
+-    let ctx = HeifContext::read_from_bytes(data)
++    let file = HeifFile::parse(data).map_err(|e| PipelineError::Decode(format!("heif: {e}")))?;
++    let info = heifer::item_info(&file, file.primary_id)
+         .map_err(|e| PipelineError::Decode(format!("heif: {e}")))?;
+-    let handle = ctx
+-        .primary_image_handle()
+-        .map_err(|e| PipelineError::Decode(format!("heif handle: {e}")))?;
+-    admit(handle.width() as usize, handle.height() as usize)?;
+-    match hdr::heif::hdr_encoding(&handle) {
+-        Some(encoding) => decode_hdr(&handle, encoding),
+-        None => decode_sdr(data, &ctx, &handle),
++    admit(info.width as usize, info.height as usize)?;
++    match hdr::heif::hdr_encoding(&file) {
++        Some(encoding) => decode_hdr(&file, encoding),
++        None => decode_sdr(data, &file),
+     }
+ }
+diff --git a/crates/raw-pipeline/src/encode.rs b/crates/raw-pipeline/src/encode.rs
+index 5745b7e..8b4ccfb 100644
+--- a/crates/raw-pipeline/src/encode.rs
++++ b/crates/raw-pipeline/src/encode.rs
+@@ -1,4 +1,3 @@
+-pub mod codecs;
+ mod heif;
+ pub mod jpeg;
+ mod jxl;
+diff --git a/crates/raw-pipeline/src/encode/codecs.rs b/crates/raw-pipeline/src/encode/codecs.rs
+deleted file mode 100644
+index d9d00a7..0000000
+--- a/crates/raw-pipeline/src/encode/codecs.rs
++++ /dev/null
+@@ -1,29 +0,0 @@
+-use libheif_rs::CompressionFormat;
+-
+-use crate::libheif::libheif;
+-
+-#[derive(Debug, Clone, Copy, serde::Serialize)]
+-pub struct HeifCodecs {
+-    pub hevc_decode: bool,
+-    pub hevc_encode: bool,
+-    pub av1_decode: bool,
+-    pub av1_encode: bool,
+-}
+-
+-pub fn heif_codecs() -> HeifCodecs {
+-    let lib = libheif();
+-    HeifCodecs {
+-        hevc_decode: !lib
+-            .decoder_descriptors(1, Some(CompressionFormat::Hevc))
+-            .is_empty(),
+-        hevc_encode: !lib
+-            .encoder_descriptors(1, Some(CompressionFormat::Hevc), None)
+-            .is_empty(),
+-        av1_decode: !lib
+-            .decoder_descriptors(1, Some(CompressionFormat::Av1))
+-            .is_empty(),
+-        av1_encode: !lib
+-            .encoder_descriptors(1, Some(CompressionFormat::Av1), None)
+-            .is_empty(),
+-    }
+-}
+diff --git a/crates/raw-pipeline/src/encode/heif.rs b/crates/raw-pipeline/src/encode/heif.rs
+index 2b5da0e..a621b74 100644
+--- a/crates/raw-pipeline/src/encode/heif.rs
++++ b/crates/raw-pipeline/src/encode/heif.rs
+@@ -1,73 +1,73 @@
+-use libheif_rs::{
+-    Channel, ColorProfileRaw, ColorSpace, CompressionFormat, EncoderQuality, HeifContext,
+-    Image as HeifImage, RgbChroma, color_profile_types,
+-};
+-
+-mod pq;
++use heifer::image_crate::HeifEncoder;
++use heifer::{EncodeCodec, EncodeOptions};
++use image::{ExtendedColorType, ImageEncoder};
+ 
+ use super::ImageRgb8;
+ use crate::PipelineError;
+ use crate::frame::OutputColorSpace;
+-use crate::libheif::libheif;
+ use crate::metadata::exif::ExifBlock;
+ 
+-fn heif_encoder_hint(format: CompressionFormat) -> &'static str {
+-    match format {
+-        CompressionFormat::Hevc => "HEVC encoder plugin missing (install libheif-plugin-x265)",
+-        CompressionFormat::Av1 => {
+-            "AV1 encoder plugin missing (install libheif-plugin-aomenc or libheif-plugin-rav1e)"
+-        }
+-        _ => "libheif encoder plugin missing for this format",
++fn encode(
++    pixels: &[u8],
++    (width, height): (u32, u32),
++    color: ExtendedColorType,
++    options: EncodeOptions,
++    icc: Option<&[u8]>,
++    exif: Option<&ExifBlock>,
++) -> crate::PipelineResult<Vec<u8>> {
++    let mut out = Vec::new();
++    let mut encoder = HeifEncoder::with_options(&mut out, options);
++    if let Some(icc) = icc {
++        encoder
++            .set_icc_profile(icc.to_vec())
++            .map_err(|e| PipelineError::Encode(format!("heif icc: {e}")))?;
++    }
++    if let Some(exif) = exif {
++        encoder
++            .set_exif_metadata(exif.tiff.clone())
++            .map_err(|e| PipelineError::Encode(format!("heif exif: {e}")))?;
+     }
++    encoder
++        .write_image(pixels, width, height, color)
++        .map_err(|e| PipelineError::Encode(format!("heif encode: {e}")))?;
++    Ok(out)
+ }
+ 
+-fn encode_heif_rgb(
++fn encode_rgb(
+     img: ImageRgb8<'_>,
+     quality: u8,
+-    format: CompressionFormat,
++    codec: EncodeCodec,
+     cs: OutputColorSpace,
+     exif: Option<&ExifBlock>,
+ ) -> crate::PipelineResult<Vec<u8>> {
+-    let mut heif_image = HeifImage::new(img.width, img.height, ColorSpace::Rgb(RgbChroma::Rgb))
+-        .map_err(|e| PipelineError::Encode(format!("heif image: {e}")))?;
+-    heif_image
+-        .create_plane(Channel::Interleaved, img.width, img.height, 8)
+-        .map_err(|e| PipelineError::Encode(format!("heif plane: {e}")))?;
+-    let icc_profile = ColorProfileRaw::new(color_profile_types::PROF, cs.icc_profile().to_vec());
+-    heif_image
+-        .set_color_profile_raw(&icc_profile)
+-        .map_err(|e| PipelineError::Encode(format!("heif icc: {e}")))?;
+-    {
+-        let planes = heif_image.planes_mut();
+-        let plane = planes
+-            .interleaved
+-            .ok_or_else(|| PipelineError::Encode("heif: no interleaved plane".into()))?;
+-        let stride = plane.stride;
+-        let row_bytes = img.width as usize * 3;
+-        for y in 0..img.height as usize {
+-            let dst_off = y * stride;
+-            let src_off = y * row_bytes;
+-            plane.data[dst_off..dst_off + row_bytes]
+-                .copy_from_slice(&img.rgb[src_off..src_off + row_bytes]);
+-        }
+-    }
+-    let mut encoder = libheif().encoder_for_format(format).map_err(|e| {
+-        PipelineError::Encode(format!("heif encoder: {e}; {}", heif_encoder_hint(format)))
+-    })?;
+-    encoder
+-        .set_quality(EncoderQuality::Lossy(quality))
+-        .map_err(|e| PipelineError::Encode(format!("heif quality: {e}")))?;
+-    let mut ctx =
+-        HeifContext::new().map_err(|e| PipelineError::Encode(format!("heif ctx: {e}")))?;
+-    let handle = ctx
+-        .encode_image(&heif_image, &mut encoder, None)
+-        .map_err(|e| PipelineError::Encode(format!("heif encode: {e}")))?;
+-    if let Some(exif) = exif {
+-        ctx.add_exif_metadata(&handle, &exif.tiff)
+-            .map_err(|e| PipelineError::Encode(format!("heif exif: {e}")))?;
+-    }
+-    ctx.write_to_bytes()
+-        .map_err(|e| PipelineError::Encode(format!("heif write: {e}")))
++    encode(
++        img.rgb,
++        (img.width, img.height),
++        ExtendedColorType::Rgb8,
++        EncodeOptions::new().with_quality(quality).with_codec(codec),
++        Some(cs.icc_profile()),
++        exif,
++    )
++}
++
++fn encode_pq(
++    pq: &[u16],
++    size: (u32, u32),
++    quality: u8,
++    codec: EncodeCodec,
++    exif: Option<&ExifBlock>,
++) -> crate::PipelineResult<Vec<u8>> {
++    encode(
++        bytemuck::cast_slice(pq),
++        size,
++        ExtendedColorType::Rgb16,
++        EncodeOptions::new()
++            .with_quality(quality)
++            .with_codec(codec)
++            .with_hdr_pq(),
++        None,
++        exif,
++    )
+ }
+ 
+ pub fn encode_avif_rgb(
+@@ -76,7 +76,7 @@ pub fn encode_avif_rgb(
+     cs: OutputColorSpace,
+     exif: Option<&ExifBlock>,
+ ) -> crate::PipelineResult<Vec<u8>> {
+-    encode_heif_rgb(img, quality, CompressionFormat::Av1, cs, exif)
++    encode_rgb(img, quality, EncodeCodec::Av1, cs, exif)
+ }
+ 
+ pub fn encode_heic_rgb(
+@@ -85,7 +85,7 @@ pub fn encode_heic_rgb(
+     cs: OutputColorSpace,
+     exif: Option<&ExifBlock>,
+ ) -> crate::PipelineResult<Vec<u8>> {
+-    encode_heif_rgb(img, quality, CompressionFormat::Hevc, cs, exif)
++    encode_rgb(img, quality, EncodeCodec::Hevc, cs, exif)
+ }
+ 
+ pub fn encode_avif_pq(
+@@ -95,7 +95,7 @@ pub fn encode_avif_pq(
+     quality: u8,
+     exif: Option<&ExifBlock>,
+ ) -> crate::PipelineResult<Vec<u8>> {
+-    pq::encode_heif_pq(pq, width, height, quality, CompressionFormat::Av1, exif)
++    encode_pq(pq, (width, height), quality, EncodeCodec::Av1, exif)
+ }
+ 
+ pub fn encode_heic_pq(
+@@ -105,5 +105,5 @@ pub fn encode_heic_pq(
+     quality: u8,
+     exif: Option<&ExifBlock>,
+ ) -> crate::PipelineResult<Vec<u8>> {
+-    pq::encode_heif_pq(pq, width, height, quality, CompressionFormat::Hevc, exif)
++    encode_pq(pq, (width, height), quality, EncodeCodec::Hevc, exif)
+ }
+diff --git a/crates/raw-pipeline/src/encode/heif/pq.rs b/crates/raw-pipeline/src/encode/heif/pq.rs
+deleted file mode 100644
+index c6672a4..0000000
+--- a/crates/raw-pipeline/src/encode/heif/pq.rs
++++ /dev/null
+@@ -1,280 +0,0 @@
+-use std::ffi::{CStr, c_int, c_void};
+-use std::ptr;
+-
+-use libheif_rs::CompressionFormat;
+-use libheif_sys as lh;
+-
+-use super::heif_encoder_hint;
+-use crate::PipelineError;
+-use crate::libheif::libheif;
+-use crate::metadata::exif::ExifBlock;
+-
+-const BITS: u8 = 10;
+-const NCLX_FULL_RANGE: u8 = 1;
+-const WRITER_API_VERSION: c_int = 1;
+-const MAX_ENCODERS: usize = 8;
+-
+-fn check(err: lh::heif_error, what: &str) -> crate::PipelineResult<()> {
+-    if err.code == lh::heif_error_code_heif_error_Ok {
+-        return Ok(());
+-    }
+-    let message = if err.message.is_null() {
+-        String::new()
+-    } else {
+-        unsafe { CStr::from_ptr(err.message) }
+-            .to_string_lossy()
+-            .into_owned()
+-    };
+-    Err(PipelineError::Encode(format!("heif {what}: {message}")))
+-}
+-
+-struct Context(*mut lh::heif_context);
+-
+-impl Drop for Context {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_context_free(self.0) }
+-    }
+-}
+-
+-struct Image(*mut lh::heif_image);
+-
+-impl Drop for Image {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_image_release(self.0) }
+-    }
+-}
+-
+-struct Encoder(*mut lh::heif_encoder);
+-
+-impl Drop for Encoder {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_encoder_release(self.0) }
+-    }
+-}
+-
+-struct Handle(*mut lh::heif_image_handle);
+-
+-impl Drop for Handle {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_image_handle_release(self.0) }
+-    }
+-}
+-
+-struct Options(*mut lh::heif_encoding_options);
+-
+-impl Drop for Options {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_encoding_options_free(self.0) }
+-    }
+-}
+-
+-struct Nclx(*mut lh::heif_color_profile_nclx);
+-
+-impl Drop for Nclx {
+-    fn drop(&mut self) {
+-        unsafe { lh::heif_nclx_color_profile_free(self.0) }
+-    }
+-}
+-
+-fn dimension(v: u32) -> crate::PipelineResult<c_int> {
+-    c_int::try_from(v).map_err(|_| PipelineError::Encode(format!("heif: {v} px is too large")))
+-}
+-
+-fn pq_nclx() -> crate::PipelineResult<Nclx> {
+-    let nclx = Nclx(unsafe { lh::heif_nclx_color_profile_alloc() });
+-    if nclx.0.is_null() {
+-        return Err(PipelineError::Encode("heif: nclx alloc failed".into()));
+-    }
+-    unsafe {
+-        let profile = &mut *nclx.0;
+-        profile.color_primaries =
+-            lh::heif_color_primaries_heif_color_primaries_ITU_R_BT_2020_2_and_2100_0;
+-        profile.transfer_characteristics =
+-            lh::heif_transfer_characteristics_heif_transfer_characteristic_ITU_R_BT_2100_0_PQ;
+-        profile.matrix_coefficients =
+-            lh::heif_matrix_coefficients_heif_matrix_coefficients_ITU_R_BT_2020_2_non_constant_luminance;
+-        profile.full_range_flag = NCLX_FULL_RANGE;
+-    }
+-    Ok(nclx)
+-}
+-
+-fn pq_options(nclx: &Nclx) -> crate::PipelineResult<Options> {
+-    let options = Options(unsafe { lh::heif_encoding_options_alloc() });
+-    if options.0.is_null() {
+-        return Err(PipelineError::Encode("heif: options alloc failed".into()));
+-    }
+-    unsafe {
+-        let opts = &mut *options.0;
+-        opts.output_nclx_profile = nclx.0;
+-        opts.macOS_compatibility_workaround_no_nclx_profile = 0;
+-    }
+-    Ok(options)
+-}
+-
+-fn pq_image(pq: &[u16], width: u32, height: u32) -> crate::PipelineResult<Image> {
+-    let (w, h) = (dimension(width)?, dimension(height)?);
+-    let mut raw = ptr::null_mut();
+-    check(
+-        unsafe {
+-            lh::heif_image_create(
+-                w,
+-                h,
+-                lh::heif_colorspace_heif_colorspace_RGB,
+-                lh::heif_chroma_heif_chroma_interleaved_RRGGBB_LE,
+-                &raw mut raw,
+-            )
+-        },
+-        "image",
+-    )?;
+-    let image = Image(raw);
+-    check(
+-        unsafe {
+-            lh::heif_image_add_plane(
+-                image.0,
+-                lh::heif_channel_heif_channel_interleaved,
+-                w,
+-                h,
+-                c_int::from(BITS),
+-            )
+-        },
+-        "plane",
+-    )?;
+-    let mut stride: c_int = 0;
+-    let data = unsafe {
+-        lh::heif_image_get_plane(
+-            image.0,
+-            lh::heif_channel_heif_channel_interleaved,
+-            &raw mut stride,
+-        )
+-    };
+-    if data.is_null() {
+-        return Err(PipelineError::Encode("heif: no interleaved plane".into()));
+-    }
+-    let row_bytes = width as usize * 6;
+-    let stride = usize::try_from(stride).unwrap_or(0);
+-    if stride < row_bytes {
+-        return Err(PipelineError::Encode("heif: plane stride too small".into()));
+-    }
+-    let plane = unsafe { std::slice::from_raw_parts_mut(data, stride * height as usize) };
+-    let (shift, max) = (16 - BITS, (1u32 << BITS) - 1);
+-    plane
+-        .chunks_exact_mut(stride)
+-        .zip(pq.chunks_exact(width as usize * 3))
+-        .for_each(|(dst, src)| {
+-            dst[..row_bytes]
+-                .as_chunks_mut::<2>()
+-                .0
+-                .iter_mut()
+-                .zip(src)
+-                .for_each(|(d, &v)| {
+-                    let sample = ((u32::from(v) + (1 << (shift - 1))) >> shift).min(max);
+-                    *d = (sample as u16).to_le_bytes();
+-                });
+-        });
+-    Ok(image)
+-}
+-
+-unsafe extern "C" fn collect(
+-    _ctx: *mut lh::heif_context,
+-    data: *const c_void,
+-    size: usize,
+-    userdata: *mut c_void,
+-) -> lh::heif_error {
+-    let out = unsafe { &mut *userdata.cast::<Vec<u8>>() };
+-    out.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) });
+-    lh::heif_error {
+-        code: lh::heif_error_code_heif_error_Ok,
+-        subcode: lh::heif_suberror_code_heif_suberror_Unspecified,
+-        message: c"".as_ptr(),
+-    }
+-}
+-
+-pub(super) fn encode_heif_pq(
+-    pq: &[u16],
+-    width: u32,
+-    height: u32,
+-    quality: u8,
+-    format: CompressionFormat,
+-    exif: Option<&ExifBlock>,
+-) -> crate::PipelineResult<Vec<u8>> {
+-    libheif();
+-    let nclx = pq_nclx()?;
+-    let image = pq_image(pq, width, height)?;
+-    let options = pq_options(&nclx)?;
+-    let mut failure = None;
+-    for descriptor in encoders(format) {
+-        match encode_with(descriptor, &image, &options, quality, exif) {
+-            Ok(bytes) => return Ok(bytes),
+-            Err(e) => failure = Some(e),
+-        }
+-    }
+-    let hint = heif_encoder_hint(format);
+-    Err(match failure {
+-        Some(e) => PipelineError::Encode(format!("{e}; {hint}")),
+-        None => PipelineError::Encode(hint.into()),
+-    })
+-}
+-
+-fn encoders(format: CompressionFormat) -> Vec<*const lh::heif_encoder_descriptor> {
+-    let mut found = [ptr::null(); MAX_ENCODERS];
+-    let count = unsafe {
+-        lh::heif_get_encoder_descriptors(
+-            format as _,
+-            ptr::null(),
+-            found.as_mut_ptr(),
+-            MAX_ENCODERS as c_int,
+-        )
+-    };
+-    found[..usize::try_from(count).unwrap_or(0).min(MAX_ENCODERS)].to_vec()
+-}
+-
+-fn encode_with(
+-    descriptor: *const lh::heif_encoder_descriptor,
+-    image: &Image,
+-    options: &Options,
+-    quality: u8,
+-    exif: Option<&ExifBlock>,
+-) -> crate::PipelineResult<Vec<u8>> {
+-    let ctx = Context(unsafe { lh::heif_context_alloc() });
+-    if ctx.0.is_null() {
+-        return Err(PipelineError::Encode("heif: context alloc failed".into()));
+-    }
+-    let mut raw = ptr::null_mut();
+-    check(
+-        unsafe { lh::heif_context_get_encoder(ctx.0, descriptor, &raw mut raw) },
+-        "encoder",
+-    )?;
+-    let encoder = Encoder(raw);
+-    check(
+-        unsafe { lh::heif_encoder_set_lossy_quality(encoder.0, c_int::from(quality)) },
+-        "quality",
+-    )?;
+-    let mut raw = ptr::null_mut();
+-    check(
+-        unsafe {
+-            lh::heif_context_encode_image(ctx.0, image.0, encoder.0, options.0, &raw mut raw)
+-        },
+-        "encode",
+-    )?;
+-    let handle = Handle(raw);
+-    if let Some(exif) = exif {
+-        let size = c_int::try_from(exif.tiff.len())
+-            .map_err(|_| PipelineError::Encode("heif exif: too large".into()))?;
+-        check(
+-            unsafe {
+-                lh::heif_context_add_exif_metadata(ctx.0, handle.0, exif.tiff.as_ptr().cast(), size)
+-            },
+-            "exif",
+-        )?;
+-    }
+-    let mut out = Vec::new();
+-    let mut writer = lh::heif_writer {
+-        writer_api_version: WRITER_API_VERSION,
+-        write: Some(collect),
+-    };
+-    check(
+-        unsafe { lh::heif_context_write(ctx.0, &raw mut writer, (&raw mut out).cast()) },
+-        "write",
+-    )?;
+-    Ok(out)
+-}
+diff --git a/crates/raw-pipeline/src/lib.rs b/crates/raw-pipeline/src/lib.rs
+index 57e2b59..a719a19 100644
+--- a/crates/raw-pipeline/src/lib.rs
++++ b/crates/raw-pipeline/src/lib.rs
+@@ -23,8 +23,6 @@ pub mod hdr;
+ pub mod histogram;
+ pub mod icc;
+ pub mod jpeg;
+-#[cfg(feature = "native")]
+-mod libheif;
+ pub mod lut;
+ pub mod mask_raster;
+ pub mod math;
+diff --git a/crates/raw-pipeline/src/libheif.rs b/crates/raw-pipeline/src/libheif.rs
+deleted file mode 100644
+index a30c3f3..0000000
+--- a/crates/raw-pipeline/src/libheif.rs
++++ /dev/null
+@@ -1,8 +0,0 @@
+-use std::sync::OnceLock;
+-
+-use libheif_rs::LibHeif;
+-
+-pub(crate) fn libheif() -> &'static LibHeif {
+-    static LIB: OnceLock<LibHeif> = OnceLock::new();
+-    LIB.get_or_init(LibHeif::new)
+-}
+diff --git a/crates/raw-pipeline/src/metadata/source/heif.rs b/crates/raw-pipeline/src/metadata/source/heif.rs
+index 85aee92..797fedc 100644
+--- a/crates/raw-pipeline/src/metadata/source/heif.rs
++++ b/crates/raw-pipeline/src/metadata/source/heif.rs
+@@ -1,24 +1,8 @@
+-use crate::metadata::Tags;
+-use libheif_rs::{HeifContext, ImageHandle, ItemId};
++use heifer::HeifFile;
+ 
+-use super::exif_after_offset;
+-use crate::libheif::libheif;
++use crate::metadata::Tags;
+ 
+ pub(super) fn read(data: &[u8]) -> Option<Tags> {
+-    libheif();
+-    let context = HeifContext::read_from_bytes(data).ok()?;
+-    let handle = context.primary_image_handle().ok()?;
+-    blocks(&handle, b"Exif").find_map(|block| exif_after_offset(&block))
+-}
+-
+-fn blocks<'a>(
+-    handle: &'a ImageHandle,
+-    kind: &'static [u8; 4],
+-) -> impl Iterator<Item = Vec<u8>> + 'a {
+-    let count = usize::try_from(handle.number_of_metadata_blocks(kind)).unwrap_or(0);
+-    let mut ids: Vec<ItemId> = vec![0; count];
+-    let found = handle.metadata_block_ids(&mut ids, kind);
+-    ids.truncate(found);
+-    ids.into_iter()
+-        .filter_map(move |id| handle.metadata(id).ok())
++    let file = HeifFile::parse(data).ok()?;
++    Tags::parse(&file.exif(file.primary_id).ok()??)
+ }
+diff --git a/crates/raw-pipeline/tests/hdr_pq.rs b/crates/raw-pipeline/tests/hdr_pq.rs
+index e489ba2..0195ac5 100644
+--- a/crates/raw-pipeline/tests/hdr_pq.rs
++++ b/crates/raw-pipeline/tests/hdr_pq.rs
+@@ -1,7 +1,6 @@
+ use half::f16;
+-use libheif_rs::{
+-    ColorPrimaries, ColorSpace, HeifContext, LibHeif, RgbChroma, TransferCharacteristics,
+-};
++use heifer::HeifFile;
++use heifer_isobmff::boxes::{ColorInfo, Property};
+ use moxcms::{CicpColorPrimaries, ColorProfile, TransferCharacteristics as IccTransfer};
+ use raw_pipeline::edits::Edits;
+ use raw_pipeline::encode::pq::{SDR_WHITE_NITS, encode_pq, pq_decode, pq_encode, pq_rec2020};
+@@ -80,6 +79,9 @@ fn check_levels(label: &str, signal_at: impl Fn(u32, u32) -> [f32; 3]) {
+     }
+ }
+ 
++const BT2020: u16 = 9;
++const PQ: u16 = 16;
++
+ struct Decoded {
+     width: u32,
+     signal: Vec<f32>,
+@@ -93,35 +95,35 @@ impl Decoded {
+ }
+ 
+ fn decode_heif(label: &str, bytes: &[u8]) -> Decoded {
+-    let ctx = HeifContext::read_from_bytes(bytes).unwrap();
+-    let handle = ctx.primary_image_handle().unwrap();
+-    let nclx = handle
+-        .color_profile_nclx()
++    let file = HeifFile::parse(bytes).unwrap();
++    let tags = file
++        .item_properties(file.primary_id)
++        .unwrap()
++        .find_map(|p| match p {
++            Property::Color(ColorInfo::Nclx {
++                primaries,
++                transfer,
++                ..
++            }) => Some((*primaries, *transfer)),
++            _ => None,
++        })
+         .unwrap_or_else(|| panic!("{label}: no nclx"));
+-    let tags = (nclx.color_primaries(), nclx.transfer_characteristics());
+-    let want = (
+-        ColorPrimaries::ITU_R_BT_2020_2_and_2100_0,
+-        TransferCharacteristics::ITU_R_BT_2100_0_PQ,
+-    );
+-    if tags != want || handle.luma_bits_per_pixel() != 10 {
+-        panic!(
+-            "{label}: nclx {tags:?}, {} bits",
+-            handle.luma_bits_per_pixel()
+-        );
++    let image = heifer::decode(bytes).unwrap();
++    if tags != (BT2020, PQ) || image.bit_depth != 10 {
++        panic!("{label}: nclx {tags:?}, {} bits", image.bit_depth);
+     }
+-    let image = LibHeif::new()
+-        .decode(&handle, ColorSpace::Rgb(RgbChroma::HdrRgbLe), None)
+-        .unwrap();
+-    let (width, height) = (handle.width(), handle.height());
+-    let plane = image.planes().interleaved.unwrap();
+-    let signal = plane
++    let signal = image
+         .data
+-        .chunks(plane.stride)
+-        .take(height as usize)
+-        .flat_map(|row| row[..width as usize * 6].as_chunks::<2>().0.iter())
+-        .map(|b| f32::from(u16::from_le_bytes(*b)) / 1023.0)
++        .as_chunks::<4>()
++        .0
++        .iter()
++        .flat_map(|px| &px[..3])
++        .map(|&v| f32::from(v) / 1023.0)
+         .collect();
+-    Decoded { width, signal }
++    Decoded {
++        width: image.width,
++        signal,
++    }
+ }
+ 
+ fn decode_jxl(label: &str, bytes: &[u8], peak_nits: Option<f32>) -> Decoded {
+diff --git a/crates/raw-pipeline/tests/heif_roundtrip.rs b/crates/raw-pipeline/tests/heif_roundtrip.rs
+index 7a1653f..c44057d 100644
+--- a/crates/raw-pipeline/tests/heif_roundtrip.rs
++++ b/crates/raw-pipeline/tests/heif_roundtrip.rs
+@@ -20,9 +20,9 @@ fn roundtrip(encode_fn: EncodeFn) {
+         OutputColorSpace::SRgb,
+         None,
+     )
+-    .expect("encode failed; the libheif codec plugin is missing");
++    .unwrap();
+ 
+-    let frame = decode(&encoded).expect("decode failed; the libheif codec plugin is missing");
++    let frame = decode(&encoded).unwrap();
+     assert_split_tone(&frame);
+ }
+ 
+diff --git a/dev.sh b/dev.sh
+index 757d1b8..9e25d1d 100755
+--- a/dev.sh
++++ b/dev.sh
+@@ -19,7 +19,7 @@ export WASM_PROFILE="${WASM_PROFILE:-release}"
+ 
+ if [[ "$(uname -s)" == Darwin ]] && command -v brew >/dev/null; then
+   brew_prefix="$(brew --prefix)"
+-  export PKG_CONFIG_PATH="${brew_prefix}/opt/jpeg-turbo/lib/pkgconfig:${brew_prefix}/opt/libheif/lib/pkgconfig:${brew_prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
++  export PKG_CONFIG_PATH="${brew_prefix}/opt/jpeg-turbo/lib/pkgconfig:${brew_prefix}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+ fi
+ 
+ if ! cargo watch --version >/dev/null 2>&1; then
+diff --git a/docs/src/content/docs/hosting/administration.md b/docs/src/content/docs/hosting/administration.md
+index 70befda..818b47b 100644
+--- a/docs/src/content/docs/hosting/administration.md
++++ b/docs/src/content/docs/hosting/administration.md
+@@ -11,7 +11,7 @@ Open **Settings** from the avatar menu. Press `/` inside Settings to search any
+   **Export presets**.
+ - **Administration** (Immich admins only): **Server**, **Map**, **External libraries**, **Users**, and
+   **Models**.
+-- **Diagnostics**: live server, GPU, browser renderer, codec, latency, cache, and redacted config
++- **Diagnostics**: live server, GPU, browser renderer, latency, cache, and redacted config
+   status, with **Copy support bundle** for bug reports.
+ 
+ <!-- SCREENSHOT: capture.cjs admin-desktop + compose.cjs admin-desktop -->
+diff --git a/docs/src/content/docs/hosting/deployment.md b/docs/src/content/docs/hosting/deployment.md
+index 43b5bfd..baf0c9d 100644
+--- a/docs/src/content/docs/hosting/deployment.md
++++ b/docs/src/content/docs/hosting/deployment.md
+@@ -75,7 +75,7 @@ HTTP the browser's upload dialog opens instead, and importing still works.
+ | Endpoint | Auth | Purpose |
+ | --- | --- | --- |
+ | `GET /api/health/live` | None | Liveness probe (used by Docker `HEALTHCHECK`) |
+-| `GET /api/health` | Session | Renderer, Immich, DB, codec, and redacted config state |
++| `GET /api/health` | Session | Renderer, Immich, DB, and redacted config state |
+ | `GET /api/immich/ping` | Session | `204` when Immich responds; `502`/`504` otherwise |
+ 
+ Third-party license notices for the Docker image are served under `/licenses/`.
+diff --git a/docs/src/content/docs/hosting/troubleshooting.md b/docs/src/content/docs/hosting/troubleshooting.md
+index c534640..7a62cb5 100644
+--- a/docs/src/content/docs/hosting/troubleshooting.md
++++ b/docs/src/content/docs/hosting/troubleshooting.md
+@@ -35,7 +35,6 @@ Start with **Settings** > **Diagnostics** (**Copy support bundle** for bug repor
+ | Symptom | Cause and fix |
+ | --- | --- |
+ | `unsupported_format` | The camera's sensor type or the file type is unsupported; check [Supported formats](../reference/formats.md). |
+-| HEIC / AVIF missing | Native builds need `libheif` plugins; official Docker image includes all four codecs. |
+ | Export `408 Request Timeout` | Large RAW or slow link; raise `ORIGINAL_TIMEOUT_SECS` / `EXPORT_TIMEOUT_SECS` and proxy `proxy_read_timeout`. |
+ | `… is over the upload limit of a proxy in front of Immich` | The proxy between immich-edit and Immich refused the file. Set the Immich URL to its internal address, or raise the proxy's body size limit. |
+ | `This photo is too large for the server's memory` | Exceeds host RAM budget on CPU fallback; raise container memory limit or lower `RAW_FRAME_CACHE_MB`. |
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+index 9f51e03..d68c64f 100644
+--- a/fuzz/Cargo.lock
++++ b/fuzz/Cargo.lock
+@@ -257,16 +257,6 @@ dependencies = [
+  "shlex",
+ ]
+ 
+-[[package]]
+-name = "cfg-expr"
+-version = "0.20.11"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "edd44d82755fb9210fb10d9daf8dd7e522da0efe1d5f263cffc5db07725663ff"
+-dependencies = [
+- "smallvec",
+- "target-lexicon",
+-]
+-
+ [[package]]
+ name = "cfg-if"
+ version = "1.0.5"
+@@ -569,12 +559,6 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+ 
+-[[package]]
+-name = "four-cc"
+-version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "795cbfc56d419a7ce47ccbb7504dd9a5b7c484c083c356e797de08bd988d9629"
+-
+ [[package]]
+ name = "futures-core"
+ version = "0.3.34"
+@@ -717,10 +701,63 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "heck"
+-version = "0.5.0"
++name = "heifer"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "245b3988994964e620e7fad76db4c62babb4d0fcab56228e2860f958157219db"
++dependencies = [
++ "brotli-decompressor 5.0.3",
++ "heifer-av1-dec",
++ "heifer-av1-enc",
++ "heifer-core",
++ "heifer-hevc-dec",
++ "heifer-hevc-enc",
++ "heifer-isobmff",
++ "image",
++ "miniz_oxide 0.8.9",
++]
++
++[[package]]
++name = "heifer-av1-dec"
++version = "1.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9a49bd81d688dbe52a1bdf6d9782c8d6acac058b46fbefb1dbf71fecb7603732"
++
++[[package]]
++name = "heifer-av1-enc"
++version = "1.11.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f4a5cdb7728e5ccbee42140c75d2e3bd54dc830ff55a90986cd3a2d98561603d"
++dependencies = [
++ "heifer-av1-dec",
++]
++
++[[package]]
++name = "heifer-core"
++version = "1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
++checksum = "69f566f7f2ffc36fd7b038bcef0eccbec2a1175aad786059c39c25ef67244bba"
++
++[[package]]
++name = "heifer-hevc-dec"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d6448f7c2cd2a7753c34ad2607877676e6271ec4a9fc20ef05ffed6ac95701ca"
++
++[[package]]
++name = "heifer-hevc-enc"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b9565c55c02c0373feeb827d0af037148882d4e8933b2c60d0cbdb4a691dd77b"
++dependencies = [
++ "heifer-hevc-dec",
++]
++
++[[package]]
++name = "heifer-isobmff"
++version = "1.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2740bc52818f80ac96d600fda537464079201bad0d18bacb58458dee868d9bae"
+ 
+ [[package]]
+ name = "hex"
+@@ -1151,32 +1188,6 @@ dependencies = [
+  "cc",
+ ]
+ 
+-[[package]]
+-name = "libheif-rs"
+-version = "3.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "eeba013228b7f744e2ede32bbc4ea9056a9a27910e2ff61fdb146f94ed89f7ea"
+-dependencies = [
+- "cfg-if",
+- "enumn",
+- "four-cc",
+- "libc",
+- "libheif-sys",
+-]
+-
+-[[package]]
+-name = "libheif-sys"
+-version = "5.3.2+1.23.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dca804ade472040762aaf6fb27ee772a15c1fa9a8e19c46f92d8e024a44b280a"
+-dependencies = [
+- "cfg-if",
+- "libc",
+- "system-deps",
+- "vcpkg",
+- "walkdir",
+-]
+-
+ [[package]]
+ name = "libloading"
+ version = "0.8.9"
+@@ -1792,13 +1803,13 @@ dependencies = [
+  "fast_image_resize",
+  "flate2",
+  "half",
++ "heifer",
++ "heifer-isobmff",
+  "hex",
+  "image",
+  "jpegxl-rs",
+  "jpegxl-sys",
+  "kamadak-exif",
+- "libheif-rs",
+- "libheif-sys",
+  "lru",
+  "multiversion",
+  "objc2-metal",
+@@ -1881,7 +1892,7 @@ dependencies = [
+  "rustc_version",
+  "serde",
+  "thiserror 2.0.21",
+- "toml 0.8.23",
++ "toml",
+  "uuid",
+  "weezl",
+  "zerocopy",
+@@ -1992,15 +2003,6 @@ dependencies = [
+  "twox-hash",
+ ]
+ 
+-[[package]]
+-name = "same-file"
+-version = "1.0.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+-dependencies = [
+- "winapi-util",
+-]
+-
+ [[package]]
+ name = "scopeguard"
+ version = "1.2.0"
+@@ -2065,15 +2067,6 @@ dependencies = [
+  "serde",
+ ]
+ 
+-[[package]]
+-name = "serde_spanned"
+-version = "1.1.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+-dependencies = [
+- "serde_core",
+-]
+-
+ [[package]]
+ name = "sha2"
+ version = "0.11.3"
+@@ -2161,25 +2154,6 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
+-[[package]]
+-name = "system-deps"
+-version = "9.0.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
+-dependencies = [
+- "cfg-expr",
+- "heck",
+- "pkg-config",
+- "toml 1.2.3+spec-1.1.0",
+- "version-compare",
+-]
+-
+-[[package]]
+-name = "target-lexicon"
+-version = "0.13.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+-
+ [[package]]
+ name = "thiserror"
+ version = "1.0.69"
+@@ -2250,26 +2224,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+ dependencies = [
+  "serde",
+- "serde_spanned 0.6.9",
++ "serde_spanned",
+  "toml_datetime 0.6.11",
+  "toml_edit 0.22.27",
+ ]
+ 
+-[[package]]
+-name = "toml"
+-version = "1.2.3+spec-1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+-dependencies = [
+- "indexmap",
+- "serde_core",
+- "serde_spanned 1.1.3",
+- "toml_datetime 1.1.3+spec-1.1.0",
+- "toml_parser",
+- "toml_writer",
+- "winnow 1.0.5",
+-]
+-
+ [[package]]
+ name = "toml_datetime"
+ version = "0.6.11"
+@@ -2296,7 +2255,7 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+ dependencies = [
+  "indexmap",
+  "serde",
+- "serde_spanned 0.6.9",
++ "serde_spanned",
+  "toml_datetime 0.6.11",
+  "toml_write",
+  "winnow 0.7.15",
+@@ -2329,12 +2288,6 @@ version = "0.1.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+ 
+-[[package]]
+-name = "toml_writer"
+-version = "1.2.0+spec-1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+-
+ [[package]]
+ name = "tracing"
+ version = "0.1.45"
+@@ -2426,34 +2379,12 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
+-[[package]]
+-name = "vcpkg"
+-version = "0.2.15"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+-
+-[[package]]
+-name = "version-compare"
+-version = "0.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+-
+ [[package]]
+ name = "version_check"
+ version = "0.9.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+ 
+-[[package]]
+-name = "walkdir"
+-version = "2.5.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+-dependencies = [
+- "same-file",
+- "winapi-util",
+-]
+-
+ [[package]]
+ name = "wasm-bindgen"
+ version = "0.2.130"
+@@ -2752,15 +2683,6 @@ dependencies = [
+  "web-sys",
+ ]
+ 
+-[[package]]
+-name = "winapi-util"
+-version = "0.1.11"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+-dependencies = [
+- "windows-sys",
+-]
+-
+ [[package]]
+ name = "windows"
+ version = "0.62.2"
+diff --git a/web/e2e/diagnosticsMocks.ts b/web/e2e/diagnosticsMocks.ts
+index 53c779f..6b7b657 100644
+--- a/web/e2e/diagnosticsMocks.ts
++++ b/web/e2e/diagnosticsMocks.ts
+@@ -27,7 +27,6 @@ const HEALTH = {
+     memory_total_bytes: null,
+     memory_limit_bytes: null
+   },
+-  heif_codecs: { hevc_decode: true, hevc_encode: true, av1_decode: true, av1_encode: true },
+   immich_reachable: true,
+   immich_status: { ok: true, kind: 'ok', message: 'Connected', status_code: null },
+   immich_version: '3.2.2',
+diff --git a/web/src/lib/api/diagnostics.ts b/web/src/lib/api/diagnostics.ts
+index 94ed1d9..58338cc 100644
+--- a/web/src/lib/api/diagnostics.ts
++++ b/web/src/lib/api/diagnostics.ts
+@@ -1,12 +1,5 @@
+ import { getJson } from './client';
+ 
+-export interface HeifCodecs {
+-  hevc_decode: boolean;
+-  hevc_encode: boolean;
+-  av1_decode: boolean;
+-  av1_encode: boolean;
+-}
+-
+ export interface RedactedConfig {
+   bind_addr: string;
+   data_dir: string;
+@@ -67,7 +60,6 @@ export interface HealthInfo {
+   gpu_software: boolean;
+   gpu_memory: GpuMemory | null;
+   host: HostInfo;
+-  heif_codecs: HeifCodecs;
+   immich_reachable: boolean;
+   immich_status: ImmichConnectionStatus;
+   immich_version: string | null;
+diff --git a/web/src/lib/components/settings/pages/DiagnosticsPage.svelte b/web/src/lib/components/settings/pages/DiagnosticsPage.svelte
+index 7ca341f..87502f0 100644
+--- a/web/src/lib/components/settings/pages/DiagnosticsPage.svelte
++++ b/web/src/lib/components/settings/pages/DiagnosticsPage.svelte
+@@ -9,13 +9,7 @@
+   import Notice from '#lib/components/Notice.svelte';
+   import RenderPlans from '#lib/components/settings/RenderPlans.svelte';
+   import RenderStages from '#lib/components/settings/RenderStages.svelte';
+-  import {
+-    codecLabel,
+-    formatBytes,
+-    formatUs,
+-    gpuMemoryRows,
+-    perMegapixel
+-  } from '#lib/diagnostics/format.ts';
++  import { formatBytes, formatUs, gpuMemoryRows, perMegapixel } from '#lib/diagnostics/format.ts';
+   import { buildSupportBundle } from '#lib/diagnostics/supportBundle.ts';
+   import { docsUrl } from '#lib/docs.ts';
+   import { renderer } from '#lib/stores/renderer.svelte.ts';
+@@ -233,34 +227,6 @@
+     </dl>
+   </section>
+ 
+-  <section class="space-y-2 pt-5">
+-    <Heading tag="h2" size="tiny" color="muted" fontWeight="medium">HEIF codecs</Heading>
+-    <dl class="grid grid-cols-[160px_1fr] gap-y-1 text-xs">
+-      <dt class="text-dark/65">HEIC decode</dt>
+-      <dd class={health.heif_codecs.hevc_decode ? 'text-emerald-400' : 'text-red-400'}>
+-        {codecLabel(health.heif_codecs.hevc_decode)}
+-      </dd>
+-      <dt class="text-dark/65">HEIC export</dt>
+-      <dd class={health.heif_codecs.hevc_encode ? 'text-emerald-400' : 'text-red-400'}>
+-        {codecLabel(health.heif_codecs.hevc_encode)}
+-      </dd>
+-      <dt class="text-dark/65">AVIF decode</dt>
+-      <dd class={health.heif_codecs.av1_decode ? 'text-emerald-400' : 'text-red-400'}>
+-        {codecLabel(health.heif_codecs.av1_decode)}
+-      </dd>
+-      <dt class="text-dark/65">AVIF export</dt>
+-      <dd class={health.heif_codecs.av1_encode ? 'text-emerald-400' : 'text-red-400'}>
+-        {codecLabel(health.heif_codecs.av1_encode)}
+-      </dd>
+-    </dl>
+-    {#if !health.heif_codecs.hevc_decode || !health.heif_codecs.hevc_encode || !health.heif_codecs.av1_decode || !health.heif_codecs.av1_encode}
+-      <Text size="tiny" color="muted">
+-        Missing codecs come from libheif plugin packages: libheif-plugin-libde265 and
+-        libheif-plugin-x265 for HEIC, libheif-plugin-dav1d and libheif-plugin-aomenc for AVIF.
+-      </Text>
+-    {/if}
+-  </section>
+-
+   {#if timings}
+     <section class="space-y-2 pt-5" data-setting-anchor="render-latency">
+       <Heading tag="h2" size="tiny" color="muted" fontWeight="medium">Render latency</Heading>
+diff --git a/web/src/lib/diagnostics/format.ts b/web/src/lib/diagnostics/format.ts
+index 719d761..fedf994 100644
+--- a/web/src/lib/diagnostics/format.ts
++++ b/web/src/lib/diagnostics/format.ts
+@@ -13,10 +13,6 @@ export function formatBytes(b: number): string {
+   return `${(b / 1024 / 1024 / 1024).toFixed(2)}GiB`;
+ }
+ 
+-export function codecLabel(ok: boolean): string {
+-  return ok ? 'yes' : 'missing';
+-}
+-
+ export function hitRate(hits: number, misses: number): string {
+   const total = hits + misses;
+   if (total === 0) return '—';
+diff --git a/web/src/lib/diagnostics/supportBundle.test.ts b/web/src/lib/diagnostics/supportBundle.test.ts
+index ca73620..a569b05 100644
+--- a/web/src/lib/diagnostics/supportBundle.test.ts
++++ b/web/src/lib/diagnostics/supportBundle.test.ts
+@@ -27,7 +27,6 @@ const health = {
+     memory_total_bytes: null,
+     memory_limit_bytes: null
+   },
+-  heif_codecs: { hevc_decode: true, hevc_encode: true, av1_decode: true, av1_encode: true },
+   immich_reachable: true,
+   immich_status: { ok: true, kind: 'ok', message: 'Connected', status_code: null },
+   immich_version: '3.2.2',
+diff --git a/web/src/lib/diagnostics/supportBundle.ts b/web/src/lib/diagnostics/supportBundle.ts
+index 7d9e591..7062d29 100644
+--- a/web/src/lib/diagnostics/supportBundle.ts
++++ b/web/src/lib/diagnostics/supportBundle.ts
+@@ -5,7 +5,7 @@ import type {
+   PlanStats,
+   StageStats
+ } from '#lib/api/diagnostics.ts';
+-import { codecLabel, formatBytes, formatUs, gpuMemoryRows, hitRate, planLabel } from './format';
++import { formatBytes, formatUs, gpuMemoryRows, hitRate, planLabel } from './format';
+ 
+ function latencyRow(name: string, s: LatencyStats): string {
+   return `| ${name} | ${s.count} | ${formatUs(s.p50_us)} | ${formatUs(s.p95_us)} | ${formatUs(s.p99_us)} | ${formatUs(s.max_us)} |`;
+@@ -125,9 +125,6 @@ export function buildSupportBundle(
+   if (h.gpu_memory) {
+     lines.push(...gpuMemoryRows(h.gpu_memory).map(([label, value]) => `- ${label}: ${value}`));
+   }
+-  lines.push(
+-    `- HEIF codecs: hevc decode ${codecLabel(h.heif_codecs.hevc_decode)}, hevc encode ${codecLabel(h.heif_codecs.hevc_encode)}, av1 decode ${codecLabel(h.heif_codecs.av1_decode)}, av1 encode ${codecLabel(h.heif_codecs.av1_encode)}`
+-  );
+   lines.push(`- Immich status: ${h.immich_status.kind}${statusCode} (${h.immich_status.message})`);
+   lines.push(`- Immich version: ${h.immich_version ?? 'unknown'}`);
+   lines.push(`- DB ready: ${h.db_ready} (migration ${h.db_migration_version ?? '—'})`);
