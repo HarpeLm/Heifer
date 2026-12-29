@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 
 use super::inter::*;
 use super::*;
-use crate::frame::relative_dist;
 use crate::motion::{self, Depth, Kind, Pixels, Raw, RefPlane, at_least};
 
 fn round2_64(x: i64, n: u32) -> i64 {
@@ -23,6 +22,36 @@ fn round2_signed_64(x: i64, n: u32) -> i64 {
 fn round2_signed_128(x: i128, n: u32) -> i128 {
     let r = |x: i128| if n == 0 { x } else { (x + (1 << (n - 1))) >> n };
     if x >= 0 { r(x) } else { -r(-x) }
+}
+
+/// Precomputes the distance weights table (§7.11.3.15) for all `(ref0, ref1)` pairs.
+pub(super) fn build_dist_weights(ref_dist_abs: &[i32; 8]) -> [[(i32, i32); 8]; 8] {
+    std::array::from_fn(|r0| {
+        let d1 = ref_dist_abs[r0].clamp(0, 31);
+        std::array::from_fn(|r1| {
+            let d0 = ref_dist_abs[r1].clamp(0, 31);
+            let order = usize::from(d0 <= d1);
+            let i = if d0 == 0 || d1 == 0 {
+                3
+            } else {
+                (0..3)
+                    .find(|&i| {
+                        let c0 = i32::from(QUANT_DIST_WEIGHT[i][order]);
+                        let c1 = i32::from(QUANT_DIST_WEIGHT[i][1 - order]);
+                        if order == 1 {
+                            d0 * c0 > d1 * c1
+                        } else {
+                            d0 * c0 < d1 * c1
+                        }
+                    })
+                    .unwrap_or(3)
+            };
+            (
+                i32::from(QUANT_DIST_LOOKUP[i][order]),
+                i32::from(QUANT_DIST_LOOKUP[i][1 - order]),
+            )
+        })
+    })
 }
 
 /// The resolve divisor process (§7.11.3.7): `(divShift, divFactor)`.
@@ -890,35 +919,10 @@ impl<S: Sample> TileDecoder<'_, S> {
     }
 
     /// The distance weights process (§7.11.3.15): `(FwdWeight, BckWeight)`.
+    #[inline(always)]
     fn distance_weights(&self, cand: usize) -> (i32, i32) {
         let refs = self.f.units[cand].refs;
-        let fh = self.f.fh;
-        let dist = |l: usize| {
-            relative_dist(self.f.seq, fh.order_hints[refs[l] as usize], fh.order_hint)
-                .abs()
-                .clamp(0, 31)
-        };
-        let (d0, d1) = (dist(1), dist(0));
-        let order = usize::from(d0 <= d1);
-        let i = if d0 == 0 || d1 == 0 {
-            3
-        } else {
-            (0..3)
-                .find(|&i| {
-                    let c0 = i32::from(QUANT_DIST_WEIGHT[i][order]);
-                    let c1 = i32::from(QUANT_DIST_WEIGHT[i][1 - order]);
-                    if order == 1 {
-                        d0 * c0 > d1 * c1
-                    } else {
-                        d0 * c0 < d1 * c1
-                    }
-                })
-                .unwrap_or(3)
-        };
-        (
-            i32::from(QUANT_DIST_LOOKUP[i][order]),
-            i32::from(QUANT_DIST_LOOKUP[i][1 - order]),
-        )
+        self.dist_weights[refs[0] as usize & 7][refs[1] as usize & 7]
     }
 
     /// The warp estimation process (§7.11.3.8): `LocalWarpParams` when `LocalValid`.
