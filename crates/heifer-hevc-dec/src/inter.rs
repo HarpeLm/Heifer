@@ -6,7 +6,7 @@
 //! [`SliceRefs`]. Only short-term reference pictures exist (long-term ones are rejected while
 //! parsing the slice header), so every `LongTermRefPic()` test of the spec is false.
 
-use crate::recon::Frame;
+use crate::recon::{Frame, PlaneSample};
 
 /// A motion vector, in quarter luma samples.
 pub type Mv = [i16; 2];
@@ -546,8 +546,8 @@ const CHROMA_FILTER: [[i32; 4]; 8] = [
 /// Core interpolation over a buffer already valid for all `sw × sh` source positions.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn interpolate_block<const TAPS: usize>(
-    src: &[u16],
+fn interpolate_block<const TAPS: usize, T: PlaneSample>(
+    src: &[T],
     src_stride: usize,
     sw: usize,
     sh: usize,
@@ -563,11 +563,11 @@ fn interpolate_block<const TAPS: usize>(
 ) {
     let row = |r: usize| &src[r * src_stride..r * src_stride + sw];
     let (cx, cy) = (&filters[fx], &filters[fy]);
-    let horizontal = |row: &[u16], out: &mut [i32]| {
+    let horizontal = |row: &[T], out: &mut [i32]| {
         for (o, taps) in out.iter_mut().zip(row.windows(TAPS)) {
             let mut s = 0i32;
             for i in 0..TAPS {
-                s += cx[i] * i32::from(taps[i]);
+                s += cx[i] * taps[i].to_i32();
             }
             *o = s >> shift1;
         }
@@ -576,7 +576,7 @@ fn interpolate_block<const TAPS: usize>(
         (0, 0) => {
             for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
                 for (o, &v) in out.iter_mut().zip(&row(yy + b)[b..b + w]) {
-                    *o = i32::from(v) << shift3;
+                    *o = v.to_i32() << shift3;
                 }
             }
         }
@@ -593,7 +593,7 @@ fn interpolate_block<const TAPS: usize>(
                         continue;
                     }
                     for (o, &v) in out.iter_mut().zip(&row(yy + t)[b..b + w]) {
-                        *o += c * i32::from(v);
+                        *o += c * v.to_i32();
                     }
                 }
                 for o in out.iter_mut() {
@@ -630,8 +630,8 @@ fn interpolate_block<const TAPS: usize>(
 /// (falling back to heap only if larger than a 64×64 CTU).
 #[allow(clippy::too_many_arguments)]
 #[cold]
-fn interpolate_clamped<const TAPS: usize>(
-    plane: &[u16],
+fn interpolate_clamped<const TAPS: usize, T: PlaneSample>(
+    plane: &[T],
     stride: usize,
     plane_h: usize,
     x0: i64,
@@ -650,12 +650,12 @@ fn interpolate_clamped<const TAPS: usize>(
 ) {
     let (max_x, max_y) = (stride as i64 - 1, plane_h as i64 - 1);
     let inside_x = x0 >= 0 && x0 as usize + sw <= stride;
-    let mut stack_buf = [0u16; (64 + 7) * (64 + 7)];
+    let mut stack_buf = [T::default(); (64 + 7) * (64 + 7)];
     let mut heap_buf;
-    let buf: &mut [u16] = if sw * sh <= stack_buf.len() {
+    let buf: &mut [T] = if sw * sh <= stack_buf.len() {
         &mut stack_buf[..sw * sh]
     } else {
-        heap_buf = vec![0u16; sw * sh];
+        heap_buf = vec![T::default(); sw * sh];
         &mut heap_buf
     };
     for (r, dst) in buf.chunks_exact_mut(sw).enumerate() {
@@ -668,7 +668,7 @@ fn interpolate_clamped<const TAPS: usize>(
             }
         }
     }
-    interpolate_block::<TAPS>(
+    interpolate_block::<TAPS, _>(
         buf, sw, sw, sh, b, fx, fy, w, h, shift1, shift3, filters, out,
     );
 }
@@ -680,8 +680,8 @@ fn interpolate_clamped<const TAPS: usize>(
 /// block in the reference plane and (`fx`, `fy`) the fraction. Positions outside the plane are
 /// clamped to its edges, as the spec does.
 #[allow(clippy::too_many_arguments)]
-fn interpolate<const TAPS: usize>(
-    plane: &[u16],
+fn interpolate<const TAPS: usize, T: PlaneSample>(
+    plane: &[T],
     stride: usize,
     plane_h: usize,
     xi: i64,
@@ -704,7 +704,7 @@ fn interpolate<const TAPS: usize>(
     let (x0, y0) = (xi - before, yi - before);
     if x0 >= 0 && y0 >= 0 && x0 as usize + sw <= stride && y0 as usize + sh <= plane_h {
         let src = &plane[y0 as usize * stride + x0 as usize..];
-        interpolate_block::<TAPS>(
+        interpolate_block::<TAPS, _>(
             src,
             stride,
             sw,
@@ -720,7 +720,7 @@ fn interpolate<const TAPS: usize>(
             out,
         );
     } else {
-        interpolate_clamped::<TAPS>(
+        interpolate_clamped::<TAPS, _>(
             plane,
             stride,
             plane_h,
@@ -756,12 +756,35 @@ pub fn predict_component(
     sub: (u32, u32),
     out: &mut [i32],
 ) {
-    let stride = reference.widths[c] as usize;
-    let plane_h = reference.heights[c] as usize;
-    let plane = &reference.planes[c];
+    let size = (reference.widths[c] as usize, reference.heights[c] as usize);
+    let bit_depth = reference.bit_depth[usize::from(c > 0)];
+    predict_from_plane(
+        &reference.planes[c],
+        size,
+        bit_depth,
+        c,
+        (x, y, w, h),
+        mv,
+        sub,
+        out,
+    );
+}
+
+/// [`predict_component`] from a plane of `stride` by `plane_h` samples.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_from_plane<T: PlaneSample>(
+    plane: &[T],
+    (stride, plane_h): (usize, usize),
+    bit_depth: u8,
+    c: usize,
+    (x, y, w, h): (u32, u32, u32, u32),
+    mv: Mv,
+    sub: (u32, u32),
+    out: &mut [i32],
+) {
     if c == 0 {
         let (mx, my) = (i64::from(mv[0]), i64::from(mv[1]));
-        interpolate::<8>(
+        interpolate::<8, _>(
             plane,
             stride,
             plane_h,
@@ -771,7 +794,7 @@ pub fn predict_component(
             (my & 3) as usize,
             w as usize,
             h as usize,
-            reference.bit_depth[0],
+            bit_depth,
             &LUMA_FILTER,
             out,
         );
@@ -780,7 +803,7 @@ pub fn predict_component(
         // Chroma vectors are in 1/8 chroma samples (8-228, 8-229).
         let mx = i64::from(mv[0]) * 2 / i64::from(sw);
         let my = i64::from(mv[1]) * 2 / i64::from(sh);
-        interpolate::<4>(
+        interpolate::<4, _>(
             plane,
             stride,
             plane_h,
@@ -790,7 +813,7 @@ pub fn predict_component(
             (my & 7) as usize,
             (w / sw) as usize,
             (h / sh) as usize,
-            reference.bit_depth[1],
+            bit_depth,
             &CHROMA_FILTER,
             out,
         );
