@@ -108,8 +108,13 @@ fn fallback_to_coded_color_returns_coded_pixels_for_unsupported_icc() {
 }
 
 #[test]
-fn grid_preview_matches_full_decode_downscale_and_reader() {
+fn preview_matches_full_decode_downscale_and_reader() {
     for name in [
+        "single_image.heic",
+        "mirrored.heic",
+        "predicted.heic",
+        "alpha.heic",
+        "iden_rotated.heic",
         "grid.heic",
         "real/heif_other__pug.heic",
         "real/heif_other__arrow.heic",
@@ -143,7 +148,7 @@ fn grid_preview_matches_full_decode_downscale_and_reader() {
                 .find(|(_, (a, b))| a != b)
                 .unwrap();
             panic!(
-                "{name} tile-by-tile preview ({}x{}) differs from full decode ({}x{}) + downscale at byte {i} (px {},{} ch {}): got {a}, expected {b}",
+                "{name} preview ({}x{}) differs from full decode ({}x{}) + downscale at byte {i} (px {},{} ch {}): got {a}, expected {b}",
                 preview_par.width,
                 preview_par.height,
                 full.width,
@@ -255,6 +260,35 @@ fn grid_preview_matches_u64_reference_at_many_sizes() {
             assert!(preview.data == expected.data, "{max_w}x{max_h}");
         }
     }
+}
+
+/// A single picture that is cropped, as its size is odd, and large enough to be drawn as its rows
+/// are decoded.
+#[cfg(feature = "encoder")]
+#[test]
+fn single_preview_is_the_mean_of_the_picture() {
+    let (width, height) = (1301, 901);
+    let pixels = (0..height).flat_map(|y| {
+        (0..width).flat_map(move |x| [(x * 7 + y) as u8, (x ^ y) as u8, (y * 3) as u8, 255])
+    });
+    let pixels: Vec<u8> = pixels.collect();
+    let options = heifer::EncodeOptions::new();
+    let bytes = heifer::encode_rgba8(width, height, &pixels, &options).unwrap();
+    let full = decode_rgba8(&bytes, &Options::new()).unwrap();
+    for size in [1, 97, 640, 1300, 1301] {
+        for threads in [1, 4] {
+            let options = PreviewOptions::new(size, 0)
+                .with_to_srgb(false)
+                .with_decode_options(Options::new().with_max_threads(threads));
+            let preview = decode_preview_rgba8(&bytes, &options).unwrap();
+            assert_eq!(preview.width, size);
+            let expected = reference_downscale(&full, preview.width, preview.height);
+            assert!(preview.data == expected.data, "{size}, {threads} threads");
+        }
+    }
+    // A picture cut short has no preview.
+    let cut = &bytes[..bytes.len() - 100];
+    assert!(decode_preview_rgba8(cut, &PreviewOptions::new(97, 0)).is_err());
 }
 
 #[cfg(feature = "encoder")]
