@@ -19,6 +19,8 @@ use crate::scan::{CtbLayout, ScanType, is_before, scan_index, scan_order, sub_pl
 use crate::slice::{SliceHeader, SliceType};
 use crate::{Cancel, Error};
 
+mod palette;
+
 /// Normative 4×4 `ctxIdxMap` lookup (H.265 Table 9-39) indexed by `(y << 2) | x`.
 const TABLE_9_39: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
 
@@ -281,6 +283,23 @@ pub trait Sink {
     fn coding_unit(&mut self, _cu: &CodingUnit) {}
     /// An inter prediction block.
     fn prediction_unit(&mut self, _pu: &PredictionUnit) {}
+    /// Whether the residual of the transform blocks that follow is in another colour space
+    /// (`tu_residual_act_flag`). Only called with pictures that may change it.
+    fn colour_transform(&mut self, _on: bool) {}
+    /// The samples of one component of a coding unit in palette mode, at the place of `tb`, which
+    /// also tells how they are quantized. Its `log2_size` is that of the coding unit.
+    fn palette(&mut self, _tb: &TransformBlock<'_>, _samples: &PaletteSamples<'_>) {}
+}
+
+/// The samples of a component of a coding unit in palette mode, row by row.
+#[derive(Debug, Clone, Copy)]
+pub struct PaletteSamples<'a> {
+    /// Samples per row.
+    pub width: usize,
+    /// The samples, or their `palette_escape_val`.
+    pub values: &'a [u32],
+    /// Whether each value is a `palette_escape_val`.
+    pub coded: &'a [bool],
 }
 
 /// Packed CABAC context table for [`Parser`]: each context is kept as `(state << 1) | mps`
@@ -333,6 +352,8 @@ pub struct Picture<'a> {
     pub motion: Vec<Motion>,
     wpp_saved: Option<PackedContexts>,
     ds_saved: Option<PackedContexts>,
+    /// The palette predictors that go with `wpp_saved` and `ds_saved`.
+    palettes_saved: [Vec<palette::Colour>; 2],
     slice_addr_rs: u32,
     /// `QpY` of the last coding unit, carried to dependent slice segments.
     last_qp_y: i32,
@@ -413,6 +434,7 @@ impl<'a> Picture<'a> {
             motion: buf.motion,
             wpp_saved: None,
             ds_saved: None,
+            palettes_saved: Default::default(),
             slice_addr_rs: 0,
             last_qp_y: 0,
             cancel: Cancel::default(),
@@ -716,6 +738,12 @@ struct Parser<'p, 'a> {
     /// Luma lines from `pic` to the picture whose row of CTBs it is: only motion vector prediction
     /// needs places of the whole picture.
     y_offset: i32,
+    /// `PredictorPaletteEntries`.
+    palette_predictor: Vec<palette::Colour>,
+    /// `use_integer_mv_flag`.
+    integer_mv: bool,
+    /// The picture may be its own reference (`pps_curr_pic_ref_enabled_flag`).
+    own_reference: bool,
 }
 
 impl<'p, 'a> Parser<'p, 'a> {
@@ -728,7 +756,7 @@ impl<'p, 'a> Parser<'p, 'a> {
     ) -> Result<Self, Error> {
         let (sps, pps) = (pic.sps, pic.pps);
         let init_type = Contexts::init_type(header.slice_type, header.cabac_init_flag);
-        Ok(Self {
+        let mut parser = Self {
             sps,
             pps,
             pic,
@@ -766,7 +794,12 @@ impl<'p, 'a> Parser<'p, 'a> {
             mvd_l1_zero: header.mvd_l1_zero_flag,
             explicit_rdpcm: None,
             y_offset: 0,
-        })
+            palette_predictor: Vec::new(),
+            integer_mv: header.use_integer_mv_flag,
+            own_reference: pps.scc_extension.curr_pic_ref_enabled_flag,
+        };
+        parser.reset_palette_predictor();
+        Ok(parser)
     }
 }
 
@@ -900,6 +933,7 @@ impl Parser<'_, '_> {
             if first_in_tile {
                 if !first_in_segment {
                     self.ctx = PackedContexts::new_with_type(self.slice_qp_y, self.init_type);
+                    self.reset_palette_predictor();
                 }
                 self.first_qg_in_substream = true;
             } else if wpp && row_start {
@@ -911,13 +945,22 @@ impl Parser<'_, '_> {
                 );
                 // The availability check needs this CTB marked as part of the current slice.
                 self.ctx = match (tr_available, self.pic.wpp_saved) {
-                    (true, Some(saved)) => saved,
-                    _ => PackedContexts::new_with_type(self.slice_qp_y, self.init_type),
+                    (true, Some(saved)) => {
+                        self.palette_predictor
+                            .clone_from(&self.pic.palettes_saved[0]);
+                        saved
+                    }
+                    _ => {
+                        self.reset_palette_predictor();
+                        PackedContexts::new_with_type(self.slice_qp_y, self.init_type)
+                    }
                 };
                 self.first_qg_in_substream = true;
             } else if first_in_segment && header.dependent_slice_segment_flag {
                 if let Some(saved) = self.pic.ds_saved {
                     self.ctx = saved;
+                    self.palette_predictor
+                        .clone_from(&self.pic.palettes_saved[1]);
                 }
             }
             first_in_segment = false;
@@ -932,11 +975,13 @@ impl Parser<'_, '_> {
             let end_of_slice_segment = self.engine.decode_terminate() == 1;
             if wpp && cx == self.pic.layout.tile_column_start(cx) + 1 {
                 self.pic.wpp_saved = Some(self.ctx);
+                self.pic.palettes_saved[0].clone_from(&self.palette_predictor);
             }
             ts += 1;
             if end_of_slice_segment {
                 if self.pps.dependent_slice_segments_enabled_flag {
                     self.pic.ds_saved = Some(self.ctx);
+                    self.pic.palettes_saved[1].clone_from(&self.palette_predictor);
                 }
                 self.engine.check_overrun()?;
                 return Ok(SliceStats {
@@ -1202,6 +1247,12 @@ impl Parser<'_, '_> {
             // A skipped CU is one merge-predicted block without residual.
             let g = self.geom(x0, y0, size, PartMode::Part2Nx2N, 0);
             self.prediction_unit(&g, true, sink)?;
+        } else if intra
+            && self.sps.scc_extension.palette.is_some()
+            && log2_size <= self.sps.log2_max_luma_transform_block_size
+            && self.flag(ctx::PALETTE_MODE_FLAG)
+        {
+            self.palette_coding(x0, y0, log2_size, sink)?;
         } else if intra {
             // part_mode: one bin, only at the minimum CB size (1 = 2Nx2N, 0 = NxN).
             part_nxn =
@@ -1401,9 +1452,21 @@ impl Parser<'_, '_> {
                 let mvp_flag = self.flag(ctx::MVP_LX_FLAG);
                 let mvp = inter::amvp(&*self, &refs, &placed, ref_idx, list)[usize::from(mvp_flag)];
                 motion.ref_idx[list] = ref_idx;
+                // In whole samples if need be (8-98 to 8-101).
+                let bits = if self.whole_samples(&refs, list, ref_idx) {
+                    2
+                } else {
+                    0
+                };
                 // (mvp + mvd) wrapped to 16 bits (8-197 to 8-200).
-                motion.mv[list] = [0, 1].map(|k| (i32::from(mvp[k]) + mvd[k]) as u16 as i16);
+                motion.mv[list] =
+                    [0, 1].map(|k| (((i32::from(mvp[k]) >> bits) + mvd[k]) << bits) as u16 as i16);
             }
+            motion
+        };
+        let motion = if self.own_reference || self.integer_mv {
+            self.screen_motion(&refs, g, motion)?
+        } else {
             motion
         };
         let (w4, x4, y4) = (self.pic.w4, g.x as usize >> 2, g.y as usize >> 2);
@@ -1423,6 +1486,74 @@ impl Parser<'_, '_> {
             motion,
         });
         Ok(merge)
+    }
+
+    /// Whether a reference index stands for the current picture.
+    fn is_own_reference(&self, refs: &SliceRefs<'_>, list: usize, ref_idx: i8) -> bool {
+        // No other picture has its POC.
+        self.own_reference
+            && usize::try_from(ref_idx).is_ok_and(|i| refs.lists[list].get(i) == Some(&refs.poc))
+    }
+
+    /// Whether the vectors to a reference picture are in whole samples.
+    fn whole_samples(&self, refs: &SliceRefs<'_>, list: usize, ref_idx: i8) -> bool {
+        self.integer_mv || self.is_own_reference(refs, list, ref_idx)
+    }
+
+    /// The motion of a prediction block with the tools for screen content (§8.5.3.2.1): vectors in
+    /// whole samples, 8×8 blocks predicted from one picture, and copies of what the current
+    /// picture already holds.
+    #[inline(never)]
+    fn screen_motion(
+        &self,
+        refs: &SliceRefs<'_>,
+        g: &PuGeom,
+        mut m: Motion,
+    ) -> Result<Motion, Error> {
+        for list in 0..2 {
+            if m.uses(list) && self.whole_samples(refs, list, m.ref_idx[list]) {
+                m.mv[list] = m.mv[list].map(|v| v >> 2 << 2);
+            }
+        }
+        // TwoVersionsOfCurrDecPicFlag (7-40).
+        let two_versions = self.own_reference
+            && (self.sps.sample_adaptive_offset_enabled_flag
+                || !self.pps.pps_deblocking_filter_disabled_flag
+                || self.pps.deblocking_filter_override_enabled_flag);
+        if two_versions && (g.w, g.h) == (8, 8) && m.uses(0) && m.uses(1) {
+            let whole = m.mv.map(|mv| (mv[0] | mv[1]) & 3 == 0);
+            let poc = |list: usize| refs.lists[list].get(m.ref_idx[list] as usize);
+            if whole == [false; 2] && !(m.mv[0] == m.mv[1] && poc(0) == poc(1)) {
+                m = Motion::l0(m.mv[0], m.ref_idx[0]);
+            }
+        }
+        for list in 0..2 {
+            if self.is_own_reference(refs, list, m.ref_idx[list]) && !self.is_decoded(g, m.mv[list])
+            {
+                return Err(Error::Invalid(
+                    "a block is copied from samples that are not decoded yet",
+                ));
+            }
+        }
+        Ok(m)
+    }
+
+    /// Whether the samples that `mv` points at in the current picture, and those that interpolate
+    /// its chroma, are there and may be used (8-104 to 8-106).
+    fn is_decoded(&self, g: &PuGeom, mv: inter::Mv) -> bool {
+        // Of the chroma planes, only smaller ones have vectors between samples.
+        let (sw, sh) = self.sps.chroma_subsampling();
+        let around = |v: i16, sub: u32| if v & (4 * sub as i16 - 1) != 0 { 2 } else { 0 };
+        let (dx, dy) = (i64::from(mv[0] >> 2), i64::from(mv[1] >> 2));
+        let (ox, oy) = (around(mv[0], sw), around(mv[1], sh));
+        let (x, y) = (i64::from(g.x) + dx, i64::from(g.y) + dy);
+        let (right, bottom) = (x + i64::from(g.w) - 1 + ox, y + i64::from(g.h) - 1 + oy);
+        let (x_cb, y_cb) = (i64::from(g.x_cb), i64::from(g.y_cb));
+        let ctb = |v: i64| v >> self.sps.log2_ctb_size;
+        self.pic.available(g.x_cb, g.y_cb, x - ox, y - oy)
+            && self.pic.available(g.x_cb, g.y_cb, right, bottom)
+            && (right < x_cb || bottom < y_cb)
+            && ctb(right) - ctb(x_cb) <= ctb(y_cb) - ctb(bottom)
     }
 
     /// `ref_idx_lX` (§7.3.8.6): truncated Rice with cMax = `num_ref_idx_active - 1`, two
@@ -1722,6 +1853,52 @@ impl Parser<'_, '_> {
         }
     }
 
+    /// `delta_qp()` (§7.3.8.14).
+    #[inline]
+    fn delta_qp(&mut self) -> Result<(), Error> {
+        if self.pps.diff_cu_qp_delta_depth.is_none() || self.is_cu_qp_delta_coded {
+            return Ok(());
+        }
+        let mut abs = 0;
+        while abs < 5 && self.flag(ctx::CU_QP_DELTA_ABS + usize::from(abs > 0)) {
+            abs += 1;
+        }
+        if abs == 5 {
+            abs = self
+                .eg_bypass(0)?
+                .checked_add(abs)
+                .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
+        }
+        let negative = abs > 0 && self.bypass() == 1;
+        // `abs` may not fit in an `i32`.
+        let value = i64::from(abs) * if negative { -1 } else { 1 };
+        let b = i64::from(self.qp_bd_offset);
+        if !(-(26 + b / 2)..=25 + b / 2).contains(&value) {
+            return Err(Error::Invalid("CuQpDeltaVal out of range"));
+        }
+        self.is_cu_qp_delta_coded = true;
+        self.cu_qp_delta_val = value as i32;
+        Ok(())
+    }
+
+    /// `chroma_qp_offset()` (§7.3.8.14).
+    #[inline]
+    fn chroma_qp_offset(&mut self) {
+        if !self.cu_chroma_qp_offset_enabled || self.is_cu_chroma_qp_offset_coded {
+            return;
+        }
+        let list = &self.pps.range_extension.chroma_qp_offset_list;
+        let flag = self.flag(ctx::CU_CHROMA_QP_OFFSET_FLAG);
+        let mut idx = 0;
+        if flag && list.len() > 1 {
+            while idx < list.len() - 1 && self.flag(ctx::CU_CHROMA_QP_OFFSET_IDX) {
+                idx += 1;
+            }
+        }
+        self.is_cu_chroma_qp_offset_coded = true;
+        self.cu_qp_offset = chroma_qp_offset(list, flag, idx);
+    }
+
     /// `transform_unit()` (§7.3.8.10).
     #[allow(clippy::too_many_arguments)]
     fn transform_unit(
@@ -1751,43 +1928,26 @@ impl Parser<'_, '_> {
         let cbf_chroma = chroma_type != 0 && (eff_cb[0] || eff_cr[0] || eff_cb[1] || eff_cr[1]);
 
         if cbf_luma || cbf_chroma {
-            if self.pps.diff_cu_qp_delta_depth.is_some() && !self.is_cu_qp_delta_coded {
-                let mut abs = 0;
-                while abs < 5 && self.flag(ctx::CU_QP_DELTA_ABS + usize::from(abs > 0)) {
-                    abs += 1;
+            if self.pps.scc_extension.act_qp_offsets.is_some() {
+                // Intra blocks have the same mode in all planes (intra_chroma_pred_mode 4).
+                let allowed = t.inter || t.chroma_modes == t.luma_modes;
+                let on = allowed && self.flag(ctx::TU_RESIDUAL_ACT_FLAG);
+                if on
+                    && self.cu_transquant_bypass
+                    && self.sps.bit_depth_luma != self.sps.bit_depth_chroma
+                {
+                    return Err(Error::Invalid(
+                        "lossless colour transform with two bit depths",
+                    ));
                 }
-                if abs == 5 {
-                    abs = self
-                        .eg_bypass(0)?
-                        .checked_add(abs)
-                        .ok_or(Error::Invalid("cu_qp_delta_abs out of range"))?;
-                }
-                let negative = abs > 0 && self.bypass() == 1;
-                // `abs` may not fit in an `i32`.
-                let value = i64::from(abs) * if negative { -1 } else { 1 };
-                let b = i64::from(self.qp_bd_offset);
-                if !(-(26 + b / 2)..=25 + b / 2).contains(&value) {
-                    return Err(Error::Invalid("CuQpDeltaVal out of range"));
-                }
-                self.is_cu_qp_delta_coded = true;
-                self.cu_qp_delta_val = value as i32;
+                sink.colour_transform(on);
             }
-            if self.cu_chroma_qp_offset_enabled
-                && cbf_chroma
-                && !self.cu_transquant_bypass
-                && !self.is_cu_chroma_qp_offset_coded
-            {
-                let list = &self.pps.range_extension.chroma_qp_offset_list;
-                let flag = self.flag(ctx::CU_CHROMA_QP_OFFSET_FLAG);
-                let mut idx = 0;
-                if flag && list.len() > 1 {
-                    while idx < list.len() - 1 && self.flag(ctx::CU_CHROMA_QP_OFFSET_IDX) {
-                        idx += 1;
-                    }
-                }
-                self.is_cu_chroma_qp_offset_coded = true;
-                self.cu_qp_offset = chroma_qp_offset(list, flag, idx);
+            self.delta_qp()?;
+            if cbf_chroma && !self.cu_transquant_bypass {
+                self.chroma_qp_offset();
             }
+        } else if self.pps.scc_extension.act_qp_offsets.is_some() {
+            sink.colour_transform(false);
         }
 
         let qp_y = self.current_qp_y();
