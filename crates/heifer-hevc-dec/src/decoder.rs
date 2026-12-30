@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use crate::inter::SliceRefs;
 use crate::nal::{NalHeader, NalUnit, NalUnitType, is_read, split_annex_b, unescape_rbsp};
 use crate::params::{ParameterSets, Pps, Sps};
-pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8};
-use crate::recon::{Reconstructor, ReconstructorBuffers};
+pub use crate::recon::{CropWindow, DecodedFrameView, Frame, Frame8, TakeRows};
+use crate::recon::{Reconstructor, ReconstructorBuffers, RowTaker};
 use crate::refs::{RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{PictureHash, parse_picture_hash};
@@ -257,8 +257,14 @@ pub fn decode_picture_checked(
     options: DecodeOptions,
 ) -> Result<(Frame, HashCheck), Error> {
     let mut workspace = DecodeWorkspace::default();
-    let meta =
-        decode_units_with_workspace(None, split_annex_b(stream), options, &mut workspace, false)?;
+    let meta = decode_units_with_workspace(
+        None,
+        split_annex_b(stream),
+        options,
+        &mut workspace,
+        false,
+        None,
+    )?;
     let frame = if meta.has_crop {
         workspace.cropped
     } else {
@@ -274,7 +280,8 @@ pub fn decode_picture_into<'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(&'w Frame, HashCheck), Error> {
-    let meta = decode_units_with_workspace(None, split_annex_b(stream), options, workspace, false)?;
+    let meta =
+        decode_units_with_workspace(None, split_annex_b(stream), options, workspace, false, None)?;
     let frame = if meta.has_crop {
         &workspace.cropped
     } else {
@@ -301,7 +308,7 @@ pub fn decode_units_view_into<'n, 'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
-    let meta = decode_units_with_workspace(None, units, options, workspace, true)?;
+    let meta = decode_units_with_workspace(None, units, options, workspace, true, None)?;
     let view = if meta.is_u8 {
         DecodedFrameView::U8(&workspace.frame8, meta.crop)
     } else {
@@ -337,13 +344,38 @@ pub fn decode_units_with_sets_view_into<'n, 'w>(
     options: DecodeOptions,
     workspace: &'w mut DecodeWorkspace,
 ) -> Result<(DecodedFrameView<'w>, HashCheck), Error> {
-    let meta = decode_units_with_workspace(Some(base_sets), units, options, workspace, true)?;
+    let meta = decode_units_with_workspace(Some(base_sets), units, options, workspace, true, None)?;
     let view = if meta.is_u8 {
         DecodedFrameView::U8(&workspace.frame8, meta.crop)
     } else {
         DecodedFrameView::U16(&workspace.recon.frame, meta.crop)
     };
     Ok((view, meta.check))
+}
+
+/// Like [`decode_units_with_sets_view_into`], for who reads the picture from the top down: `rows`
+/// takes some as soon as they are decoded, if they are decoded in order, and the memory of a large
+/// picture is then not needed. The last call gives all that are left. An error may come after some.
+#[doc(hidden)]
+pub fn decode_units_by_rows<'n>(
+    base_sets: Option<&ParameterSets>,
+    units: impl IntoIterator<Item = &'n [u8]>,
+    options: DecodeOptions,
+    workspace: &mut DecodeWorkspace,
+    rows: &mut TakeRows<'_>,
+) -> Result<(), Error> {
+    let meta =
+        decode_units_with_workspace(base_sets, units, options, workspace, true, Some(&mut *rows))?;
+    let view = if meta.is_u8 {
+        DecodedFrameView::U8(&workspace.frame8, meta.crop)
+    } else {
+        DecodedFrameView::U16(&workspace.recon.frame, meta.crop)
+    };
+    if rows(&view, view.height()) {
+        Ok(())
+    } else {
+        Err(Error::Cancelled)
+    }
 }
 
 fn check_hash(
@@ -372,6 +404,7 @@ fn decode_units_with_workspace<'n>(
     options: DecodeOptions,
     ws: &mut DecodeWorkspace,
     allow_u8: bool,
+    mut rows_to: Option<&mut TakeRows<'_>>,
 ) -> Result<DecodeMeta, Error> {
     let mut nals: Vec<(&[u8], NalUnit<'_>)> = Vec::new();
     for (idx, nal) in units.into_iter().filter(|nal| is_read(nal)).enumerate() {
@@ -481,6 +514,18 @@ fn decode_units_with_workspace<'n>(
         let (pic, recon_state) = state.get_or_insert_with(|| {
             let mut pic = Picture::from_unset(sps, pps, std::mem::take(&mut ws.pic));
             pic.cancel = ws.cancel.clone();
+            // Tiles of 512×512 fit in the cache: moving their lines only costs time.
+            let large = u64::from(sps.pic_width_in_luma_samples)
+                * u64::from(sps.pic_height_in_luma_samples)
+                >= 1 << 20;
+            let in_order = (large || cfg!(any(test, fuzzing)))
+                && picture_threads(sps, options.max_threads) <= 1
+                && !options.skip_loop_filters
+                && !options.verify_hash
+                && !pps.scc_extension.curr_pic_ref_enabled_flag
+                && pps.tiles.is_none();
+            let rows = rows_to.take().filter(|_| in_order);
+            let rows = rows.map(RowTaker::new);
             let mut recon_state =
                 if allow_u8 && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8 {
                     let orig_frame = std::mem::take(&mut ws.recon.frame);
@@ -492,6 +537,7 @@ fn decode_units_with_workspace<'n>(
                             std::mem::take(&mut ws.frame8),
                             std::mem::take(&mut ws.sao_scratch8),
                             std::mem::take(&mut ws.recon),
+                            rows,
                         ),
                         orig_frame,
                         orig_sao,
@@ -501,6 +547,7 @@ fn decode_units_with_workspace<'n>(
                         sps,
                         pps,
                         std::mem::take(&mut ws.recon),
+                        rows,
                     ))
                 };
             recon_state.set_cancel(ws.cancel.clone());
@@ -553,6 +600,7 @@ fn decode_units_with_workspace<'n>(
             orig_frame,
             orig_sao,
         } => {
+            let crop = recon.window();
             let (frame8, sao8, buf) =
                 recon.finish_into_buffers_8(options.skip_loop_filters, orig_frame, orig_sao);
             ws.frame8 = frame8;
@@ -564,7 +612,6 @@ fn decode_units_with_workspace<'n>(
             let check = check_hash(&hash, options.skip_loop_filters, |h| {
                 h.compute_like_8(&ws.frame8)
             })?;
-            let crop = ws.frame8.crop_window(sps);
             Ok(DecodeMeta {
                 is_u8: true,
                 crop,
@@ -573,6 +620,7 @@ fn decode_units_with_workspace<'n>(
             })
         }
         ReconState::U16(recon) => {
+            let crop = recon.window();
             ws.recon = recon.finish_into_buffers(options.skip_loop_filters);
             ws.cancel.check()?;
             if !keep_buffers {
@@ -583,7 +631,6 @@ fn decode_units_with_workspace<'n>(
             let check = check_hash(&hash, options.skip_loop_filters, |h| {
                 h.compute_like(&ws.recon.frame)
             })?;
-            let crop = ws.recon.frame.crop_window(sps);
             if has_crop {
                 ws.recon.frame.cropped_into(sps, &mut ws.cropped);
             }
