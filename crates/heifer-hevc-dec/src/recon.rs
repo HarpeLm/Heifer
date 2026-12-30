@@ -2189,15 +2189,11 @@ impl<'a> Reconstructor<'a, Frame> {
     /// Like [`finish`](Self::finish), also returning the motion of every 4×4 luma block, for
     /// the pictures that use this one as collocated picture.
     pub fn finish_with_motion(self, skip_filters: bool, poc: i32) -> (Frame, inter::MotionField) {
-        let w4 = self.filter_info.w4;
-        let mut motion = self.filter_info.motion.clone();
-        if motion.is_empty() {
-            motion.resize(w4 * self.filter_info.h4, EdgeMotion::default());
-        }
-        (
-            self.finish(skip_filters),
-            inter::MotionField::from_blocks(w4, motion, poc),
-        )
+        let mut buf = self.finish_into_buffers(skip_filters);
+        let (w4, h4) = (buf.filter_info.w4, buf.filter_info.h4);
+        let mut motion = std::mem::take(&mut buf.filter_info.motion);
+        motion.resize(w4 * h4, EdgeMotion::default());
+        (buf.frame, inter::MotionField::from_blocks(w4, motion, poc))
     }
 
     /// Applies the in-loop filters (unless `skip_filters`) and returns the decoded picture,
@@ -4049,13 +4045,12 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
             ref_poc: used.map(|u| u.map(|(_, poc, _)| poc)),
             ref_lt,
         };
+        let end = ((pu.x + pu.w) as usize).div_ceil(4).min(info.w4);
         for yy in y4..((pu.y + pu.h) as usize).div_ceil(4).min(info.h4) {
             info.edges[yy * info.w4 + x4] |= 4;
-            for xx in x4..((pu.x + pu.w) as usize).div_ceil(4).min(info.w4) {
-                info.motion[yy * info.w4 + xx] = motion;
-            }
+            info.motion[yy * info.w4 + x4..yy * info.w4 + end].fill(motion);
         }
-        for xx in x4..((pu.x + pu.w) as usize).div_ceil(4).min(info.w4) {
+        for xx in x4..end {
             info.edges[y4 * info.w4 + xx] |= 8;
         }
         Ok(())
