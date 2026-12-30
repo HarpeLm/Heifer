@@ -151,6 +151,9 @@ fn boundary_strength(info: &FilterInfo, ip: usize, iq: usize, transform_edge: bo
 /// integer sample apart; 0 otherwise.
 #[inline]
 fn motion_strength(p: EdgeMotion, q: EdgeMotion) -> i32 {
+    if p == q && p.ref_poc != [None; 2] {
+        return 0;
+    }
     let far = |a: [i16; 2], b: [i16; 2]| {
         (i32::from(a[0]) - i32::from(b[0])).abs() >= 4
             || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
