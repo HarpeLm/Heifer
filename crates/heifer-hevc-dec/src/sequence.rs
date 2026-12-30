@@ -15,7 +15,7 @@ use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
 use crate::params::{HrdParameters, ParameterSets, TimingInfo, VpsExtension};
 use crate::recon::{Frame, Reconstructor};
-use crate::refs::{PocState, RefPic, build_ref_pic_list_multilayer};
+use crate::refs::{PocState, RefPic, slice_lists};
 use crate::scan::tiles_fit;
 use crate::sei::{
     AlphaChannelInfo, PicTiming, parse_alpha_channel_info, parse_pic_timing, parse_picture_hash,
@@ -986,42 +986,24 @@ impl SequenceDecoder {
 
             // Reference picture lists (§8.3.4 / §G.8.3.4) and collocated picture (§8.5.3.2.8).
             let inter = header.slice_type != SliceType::I;
-            let mut lists: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
+            let with_current = pps.scc_extension.curr_pic_ref_enabled_flag;
+            let mut lt_curr = Vec::new();
             if inter {
-                let mut lt_curr = Vec::new();
                 for lt in header.long_term_refs.iter().filter(|l| l.used_by_curr_pic) {
                     let slot =
                         find_long_term(dpb, lt, poc, &header, sps.log2_max_pic_order_cnt_lsb)
                             .ok_or(Error::Invalid("long-term reference picture is missing"))?;
                     lt_curr.push(pictures[slot]);
                 }
-                let num = [
-                    usize::from(header.num_ref_idx_l0_active_minus1) + 1,
-                    usize::from(header.num_ref_idx_l1_active_minus1) + 1,
-                ];
-                let entries = [
-                    header.list_entry_l0.as_deref(),
-                    header.list_entry_l1.as_deref(),
-                ];
-                let used = if header.slice_type == SliceType::B {
-                    2
-                } else {
-                    1
-                };
-                for l in 0..used {
-                    lists[l] = build_ref_pic_list_multilayer(
-                        l,
-                        poc,
-                        &header.st_rps,
-                        &pictures,
-                        &lt_curr,
-                        &il0,
-                        &il1,
-                        num[l],
-                        entries[l],
-                    )?;
-                }
+                // The current picture, in no slot, is a long-term one until it is decoded.
+                lt_curr.extend(with_current.then_some(RefPic {
+                    slot: all_pics.len(),
+                    poc,
+                    long_term: true,
+                }));
             }
+            let il = [&il0[..], &il1[..]];
+            let lists = slice_lists(&header, poc, &pictures, &lt_curr, il, with_current)?;
             recon.set_references(
                 [0, 1].map(|l| {
                     lists[l]
@@ -1030,11 +1012,12 @@ impl SequenceDecoder {
                             // The deblocking filter tells reference pictures apart by POC, which
                             // all layers of an access unit share. Inter-layer ones are long-term,
                             // whose POC is not used for anything else.
+                            let picture = all_pics.get(r.slot).map(|p| &p.frame);
                             let id = match r.slot.checked_sub(dpb.len()) {
-                                Some(layer) => i32::MIN + layer as i32,
-                                None => r.poc,
+                                Some(layer) if picture.is_some() => i32::MIN + layer as i32,
+                                _ => r.poc,
                             };
-                            (&all_pics[r.slot].frame, id, r.long_term)
+                            (picture, id, r.long_term)
                         })
                         .collect()
                 }),
@@ -1049,7 +1032,10 @@ impl SequenceDecoder {
                 let r = lists[from]
                     .get(usize::from(header.collocated_ref_idx))
                     .ok_or(Error::Invalid("collocated_ref_idx out of range"))?;
-                col = Some(&all_pics[r.slot].motion);
+                let picture = all_pics
+                    .get(r.slot)
+                    .ok_or(Error::Invalid("the collocated picture is the current one"))?;
+                col = Some(&picture.motion);
             }
             let refs = SliceRefs {
                 poc,
