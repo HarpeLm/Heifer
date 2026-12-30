@@ -29,6 +29,9 @@ pub(crate) fn substreams<'d>(
     let rows = sps.pic_size_in_ctbs().1 as usize;
     if !pps.entropy_coding_sync_enabled_flag
         || pps.tiles.is_some()
+        // These read more than the row above.
+        || pps.scc_extension.curr_pic_ref_enabled_flag
+        || sps.scc_extension.palette.is_some()
         // Intra prediction then reads which blocks above are inter ones.
         || (header.slice_type != SliceType::I && pps.constrained_intra_pred_flag)
         || header.slice_segment_address != 0
