@@ -15,7 +15,7 @@
 //! primaries and transfer function instead.
 
 use crate::control::ControlExt as _;
-use crate::hdr::{Linearizer, Transfer};
+use crate::hdr::{HLG_PEAK, Linearizer, REFERENCE_WHITE, Transfer};
 use crate::image::{Image, Sample};
 use crate::{DecodeControl, Error};
 
@@ -739,9 +739,9 @@ pub(crate) fn from_primaries_to_controlled<S: Sample>(
 /// 1.0 is the BT.2408 reference white, compress the highlights into SDR, mix, encode with sRGB.
 ///
 /// The curve leaves values up to half the reference white unchanged and rolls the rest off
-/// smoothly, so that `peak` (`MaxCLL` from `clli`, `mdcv` max mastering luminance, or the
-/// image's brightest code) lands on SDR white; the scale applies to the largest channel of each
-/// pixel, which keeps hues. An image no brighter than SDR white is only converted.
+/// smoothly, so that `peak` (`MaxCLL` from `clli`, `mdcv` max mastering luminance, or 1,000 cd/m²)
+/// lands on SDR white; the scale applies to the largest channel of each pixel, which keeps hues.
+/// It never comes from the pixels, or a region would not look like the same part of the image.
 fn tone_map<S: Sample>(
     image: &mut Image<S>,
     matrix: [[f32; 3]; 3],
@@ -757,21 +757,7 @@ fn tone_map<S: Sample>(
     const KNEE: f32 = 0.5;
     let max = image.max_value();
     let linearizer = Linearizer::new(Transfer::from_nclx(Some(transfer)), max);
-    let peak = match peak_nits {
-        Some(nits) if nits > 0.0 => nits / 203.0,
-        _ => {
-            let mut brightest = 0u16;
-            for (i, p) in image.data.chunks_exact(4).enumerate() {
-                if i & (CANCEL_CHECK_INTERVAL - 1) == 0
-                    && let Some(c) = control
-                {
-                    c.check()?;
-                }
-                brightest = brightest.max(p[0].to_u16().max(p[1].to_u16()).max(p[2].to_u16()));
-            }
-            linearizer.apply([brightest; 3])[0]
-        }
-    };
+    let peak = peak_nits.filter(|&nits| nits > 0.0).unwrap_or(HLG_PEAK) / REFERENCE_WHITE;
     // Shoulder above the knee: `h(t) = a·t / (1 + (a − 1)·t)` has slope 1 at the knee and maps
     // the peak to 1.
     let slope = (peak - KNEE) / (1.0 - KNEE);
