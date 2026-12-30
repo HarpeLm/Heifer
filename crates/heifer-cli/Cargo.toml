@@ -8,7 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://github.com/HarpeLm/Heifer/tree/main/crates/heifer-cli"
+documentation = "https://github.com/memsafe-codecs/Heifer/tree/main/crates/heifer-cli"
 keywords = ["heic", "heif", "converter", "cli", "image"]
 categories = ["command-line-utilities", "multimedia::images"]
 
