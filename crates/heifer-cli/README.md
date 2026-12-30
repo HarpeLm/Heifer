@@ -64,9 +64,9 @@ heifer info IMG_1234.heic --json              # the same fields, as one JSON arr
 - Existing files are never overwritten unless you pass `--force`.
 - Grid photos (iPhone, Samsung…) are decoded and encoded on all cores.
 
-Part of [Heifer](https://github.com/HarpeLm/Heifer), which also provides the
+Part of [Heifer](https://github.com/memsafe-codecs/Heifer), which also provides the
 [`heifer`](https://crates.io/crates/heifer) library and an
-[in-browser converter](https://harpelm.github.io/Heifer/).
+[in-browser converter](https://memsafe-codecs.github.io/Heifer/).
 
 HEVC is covered by patents; you are responsible for any licensing your use requires.
 
