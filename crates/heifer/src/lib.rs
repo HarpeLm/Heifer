@@ -101,9 +101,9 @@ mod av1;
 #[cfg(feature = "heic")]
 mod hevc {
     pub use heifer_hevc_dec::decoder::{
-        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, Frame8,
-        decode_units_view_into, decode_units_with_sets_view_into, parse_base_parameter_sets,
-        parse_base_parameter_sets_with_cancel,
+        CropWindow, DecodeOptions, DecodeWorkspace, DecodedFrameView, Frame, Frame8, TakeRows,
+        decode_units_by_rows, decode_units_view_into, decode_units_with_sets_view_into,
+        parse_base_parameter_sets, parse_base_parameter_sets_with_cancel,
     };
     pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
 
