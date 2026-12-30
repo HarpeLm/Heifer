@@ -44,8 +44,8 @@ Each number is the time of the other decoder divided by that of heifer. `1.36` m
 ## What is checked
 
 - CI fails when a change makes the decoder run over 1% more instructions, on x86-64 or ARM.
-- The 205 official streams (version 1, Range Extensions, MV-HEVC) decode exactly, on five systems, on each
-  change.
+- The 220 official streams (version 1, Range Extensions, MV-HEVC, Screen Content Coding) decode exactly, on
+  five systems, on each change.
 - Random streams, made to mix the options of the format, give the samples of the reference software: 5,000 on
   each change to the decoder, 100,000 new ones each week.
 - Damaged files return an error. Fuzzing runs [several times a day](FUZZING.md), and there is no `unsafe` code.
