@@ -99,7 +99,8 @@ fn gain_map_round_trips() {
     }
 }
 
-/// The linear pixels count in the memory budget with the image that they come from.
+/// The linear pixels, 12 bytes each, count in the memory budget with the image that they come from:
+/// 4 more for 8-bit samples.
 #[test]
 fn hdr_follows_the_memory_budget() {
     let (base, hdr) = synthetic(64, 64);
@@ -108,8 +109,26 @@ fn hdr_follows_the_memory_budget() {
         let options = Options::new().with_max_memory_bytes(64 * 64 * bytes_per_pixel);
         heifer::decode_hdr_with_options(&bytes, &options, 4.0)
     };
-    assert!(decode(20).is_ok());
-    assert!(matches!(decode(19), Err(Error::LimitExceeded(_))));
+    assert!(decode(16).is_ok());
+    assert!(matches!(decode(15), Err(Error::LimitExceeded(_))));
+}
+
+/// Samples of more than 8 bits keep them all.
+#[test]
+fn deep_images_are_not_decoded_in_8_bits() {
+    let mut image = Image::filled(64, 64, 10, [0, 0, 0, 1023]);
+    for (i, pixel) in image.data.chunks_exact_mut(4).enumerate() {
+        pixel[..3].fill(300 + (i % 64) as u16);
+    }
+    let options = EncodeOptions::new().with_quality(100);
+    let bytes = heifer::encode(&image, &options).unwrap();
+    let decoded = heifer::decode(&bytes).unwrap();
+    assert_eq!(decoded.bit_depth, 10);
+    let hdr = heifer::decode_hdr(&bytes).unwrap();
+    let samples = decoded.data.chunks_exact(4).flat_map(|p| &p[..3]);
+    for (&sample, &got) in samples.zip(&hdr.data) {
+        assert!((got - srgb_to_linear(f32::from(sample) / 1023.0)).abs() < 1e-6);
+    }
 }
 
 /// Some iPhone photos have gain maps with damaged tiles: the image shows without them.
