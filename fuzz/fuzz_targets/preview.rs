@@ -53,4 +53,24 @@ fuzz_target!(|data: &[u8]| {
             "decode_srgb_rgba8 and decode_reader_srgb_rgba8 differ"
         );
     }
+
+    // A `Viewer` shows the same pixels, from its tiles, then from those it kept.
+    if let (Ok(whole), Ok(mut viewer)) = (
+        &srgb_slice,
+        heifer::Viewer::open_with_options(data.to_vec(), decode),
+    ) {
+        let all = heifer::Region::new(0, 0, u32::MAX, u32::MAX);
+        let part = heifer::Region::new(whole.width / 3, whole.height / 3, 100, 100);
+        for _ in 0..2 {
+            let control = heifer::DecodeControl::new();
+            if let Ok(view) = viewer.view(part, (0, 0), &control) {
+                let (w, h) = (view.width, view.height);
+                assert_eq!(view, whole.crop(part.x, part.y, w, h), "part of a view");
+            }
+            if let Ok(view) = viewer.view(all, (0, 0), &control) {
+                assert_eq!(&view, whole, "Viewer and decode_srgb_rgba8 differ");
+            }
+            let _ = viewer.view(all, (7, 5), &control);
+        }
+    }
 });
