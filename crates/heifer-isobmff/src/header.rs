@@ -134,6 +134,10 @@ impl<'a> Iterator for BoxIter<'a> {
             return None;
         }
         let rest = &self.data[self.pos..];
+        // QuickTime ends some lists of boxes with a 32-bit zero.
+        if rest == [0; 4] {
+            return None;
+        }
         let result = read_box_header(rest).and_then(|header| {
             let end = match header.size {
                 None => rest.len(),
@@ -258,6 +262,13 @@ mod tests {
         assert_eq!(boxes[0].content, &[1, 2]);
         assert_eq!(boxes[1].offset, 10);
         assert_eq!(boxes[1].content, &[3, 4, 5]);
+    }
+
+    #[test]
+    fn a_zero_ends_the_list() {
+        let data = [0, 0, 0, 8, b'f', b'r', b'e', b'e', 0, 0, 0, 0];
+        assert_eq!(BoxIter::new(&data).map(Result::unwrap).count(), 1);
+        assert!(BoxIter::new(&data[..10]).last().unwrap().is_err());
     }
 
     #[test]
