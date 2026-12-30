@@ -14,7 +14,7 @@ pub use decoder::{
 pub use nal::{access_units, split_annex_b};
 pub use params::{HrdParameters, SubLayerHrd, TimingInfo};
 pub use recon::Frame;
-pub use sei::{PicStruct, PicTiming, SourceScanType};
+pub use sei::{AlphaChannelInfo, PicStruct, PicTiming, SourceScanType};
 pub use sequence::{LayerFrame, SequenceDecoder};
 
 mod bitreader;
