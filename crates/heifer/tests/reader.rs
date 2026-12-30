@@ -270,7 +270,7 @@ fn thumbnails_prefer_decodable_items_over_jpeg() {
     assert_eq!((slice_thumb.width, slice_thumb.height), (32, 32));
     assert_eq!(slice_thumb, reader_thumb);
 
-    // File with ONLY a `jpeg` thumbnail: must fail with Unsupported.
+    // File with ONLY a `jpeg` thumbnail: it is used, and here it is not JPEG data.
     let mut writer = HeifWriter::new();
     let main_id = writer.add_image(&spec(&main));
     let mut jpeg_spec = spec(&jpeg_placeholder);
@@ -288,12 +288,15 @@ fn thumbnails_prefer_decodable_items_over_jpeg() {
             .unwrap();
     jpeg_only[second..second + 4].copy_from_slice(b"jpeg");
 
-    assert!(matches!(
-        heifer::decode_thumbnail(&jpeg_only),
-        Err(heifer::Error::Unsupported(msg)) if msg.contains("jpeg")
-    ));
-    assert!(matches!(
-        heifer::decode_thumbnail_reader(Cursor::new(&jpeg_only)),
-        Err(heifer::ReadError::Heif(heifer::Error::Unsupported(msg))) if msg.contains("jpeg")
-    ));
+    let refused = |error: heifer::Error| match error {
+        #[cfg(feature = "jpeg")]
+        heifer::Error::Jpeg(_) => true,
+        heifer::Error::Unsupported(msg) => !cfg!(feature = "jpeg") && msg.contains("jpeg"),
+        _ => false,
+    };
+    assert!(refused(heifer::decode_thumbnail(&jpeg_only).unwrap_err()));
+    match heifer::decode_thumbnail_reader(Cursor::new(&jpeg_only)) {
+        Err(heifer::ReadError::Heif(error)) => assert!(refused(error)),
+        other => panic!("{other:?}"),
+    }
 }
