@@ -11,7 +11,7 @@ minor series (e.g. 0.4.x while 0.5 is current) for six months after a new minor 
 
 Please **do not open a public issue** for a vulnerability.
 Report it privately through GitHub instead: go to the
-[Security tab](https://github.com/HarpeLm/Heifer/security) and click **Report a vulnerability**.
+[Security tab](https://github.com/memsafe-codecs/Heifer/security) and click **Report a vulnerability**.
 If you cannot use GitHub, write to HarpeLm@proton.me.
 
 Please include:
@@ -43,7 +43,7 @@ In scope:
 - any memory-safety issue (heifer forbids `unsafe` code, so this would most likely be in a dependency or the compiler).
 
 Out of scope: decoding mistakes on valid files with no security impact. Please report those as
-normal [issues](https://github.com/HarpeLm/Heifer/issues).
+normal [issues](https://github.com/memsafe-codecs/Heifer/issues).
 
 ## Maintainers
 
