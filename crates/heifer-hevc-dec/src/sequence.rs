@@ -463,6 +463,11 @@ impl SequenceDecoder {
                     "picture larger than the configured size limit",
                 ));
             }
+            if pps.changes_reference_layers && !header.active_ref_layer_ids.is_empty() {
+                return Err(Error::Unimplemented(
+                    "inter-layer resampling or colour mapping (SHVC)",
+                ));
+            }
             if let Some(tiles) = &pps.tiles {
                 let (width, height) = sps.pic_size_in_ctbs();
                 if !tiles_fit(tiles, width, height) {
