@@ -2011,7 +2011,7 @@ pub struct Reconstructor<'a, F = Frame> {
     y_offset: i32,
     ref_heights: [u32; 3],
     /// Prediction buffers of inter blocks (two lists), reused across blocks.
-    inter_scratch: Vec<i32>,
+    inter_scratch: InterScratch,
     /// How far the in-loop filters are, and their buffers.
     row_filters: RowFilters,
     /// The first line that each plane still holds, once [`give_rows`](Self::give_rows) dropped some.
@@ -2055,6 +2055,16 @@ pub(crate) struct References<'a> {
     heights: [u32; 3],
 }
 
+/// Predictions of inter blocks, in 16 bits or for samples of over 12 bits.
+#[derive(Debug, Default)]
+struct InterScratch {
+    narrow: Vec<i16>,
+    wide: Vec<i32>,
+}
+
+/// A reference picture (none for the current one), its POC and its explicit weights.
+type UsedReference<'a> = (Option<&'a Frame>, i32, Option<crate::slice::PredWeight>);
+
 /// Reusable backing storage for [`Reconstructor`], avoiding allocations across repeated decodes.
 #[derive(Debug, Default)]
 pub struct ReconstructorBuffers {
@@ -2065,7 +2075,7 @@ pub struct ReconstructorBuffers {
     predicted: Vec<u16>,
     factors: Vec<u8>,
     filter_info: FilterInfo,
-    inter_scratch: Vec<i32>,
+    inter_scratch: InterScratch,
     pub(crate) sao_scratch: Vec<u16>,
 }
 
@@ -2100,7 +2110,6 @@ fn init_reconstructor<'a, F: ReconFrame>(
     buf.scratch.resize(3 * 32 * 32 + PREDICTED, 0);
     buf.predicted.clear();
     buf.predicted.resize(PREDICTED, 0);
-    buf.inter_scratch.clear();
     // The lists of the PPS only replace those of an SPS that turns scaling on.
     match (sps.scaling_list.as_ref()).map(|list| pps.scaling_list.as_ref().unwrap_or(list)) {
         Some(list) => scaling_factors(list, &mut buf.factors),
@@ -3923,6 +3932,62 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         }
     }
 
+    /// Predicts component `c` of an inter block from the pictures `used` by each list.
+    fn predict_plane<P: inter::Prediction>(
+        &mut self,
+        pu: &PredictionUnit,
+        c: usize,
+        sub: (u32, u32),
+        used: &[Option<UsedReference<'_>>; 2],
+        buf: &mut Vec<P>,
+    ) {
+        let (x, y, w, h) = if c == 0 {
+            (pu.x, pu.y, pu.w, pu.h)
+        } else {
+            (pu.x / sub.0, pu.y / sub.1, pu.w / sub.0, pu.h / sub.1)
+        };
+        let (w, h) = (w as usize, h as usize);
+        buf.resize(2 * 64 * 64 + inter::ROWS, P::default());
+        let (rows, out) = buf.split_at_mut(inter::ROWS);
+        let (out0, out1) = out.split_at_mut(64 * 64);
+        let mut out = [&mut out0[..w * h], &mut out1[..w * h]];
+        let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
+        let stride = self.frame.widths()[c] as usize;
+        for ((used, out), &mv) in used.iter().zip(&mut out).zip(&pu.motion.mv) {
+            match used {
+                Some((Some(reference), _, _)) => {
+                    let y = pu.y.wrapping_add_signed(self.y_offset);
+                    let plane = &reference.planes[c];
+                    let size = (stride, reference.heights[c] as usize);
+                    let block = (pu.x, y, pu.w, pu.h);
+                    let depth = reference.bit_depth[usize::from(c > 0)];
+                    inter::predict_from_plane(plane, size, depth, c, block, mv, sub, rows, out);
+                }
+                Some((None, _, _)) => {
+                    // The parser checked that the samples are there: only the edges of the picture
+                    // need more, and the lines that `grow` has yet to add do not.
+                    let plane = self.frame.plane(c);
+                    let size = (stride, plane.len() / stride);
+                    let block = (pu.x, pu.y, pu.w, pu.h);
+                    inter::predict_from_plane(plane, size, bit_depth, c, block, mv, sub, rows, out);
+                }
+                None => {}
+            }
+        }
+        let weights = used.map(|used| {
+            used.and_then(|(_, _, w)| w).map(|w| inter::Weight {
+                weight: w.weight[c],
+                offset: w.offset[c],
+                log2_denom: w.log2_denom[usize::from(c > 0)],
+            })
+        });
+        let plane = &mut self.frame.plane_mut(c)[y as usize * stride + x as usize..];
+        for (y, dst) in plane.chunks_mut(stride).take(h).enumerate() {
+            let row = |l: usize| used[l].is_some().then(|| &out[l][y * w..][..w]);
+            P::weight(&mut dst[..w], [row(0), row(1)], weights, bit_depth);
+        }
+    }
+
     /// Motion compensated prediction of an inter block (§8.5.3.3), written into the picture.
     fn predict_inter(&mut self, pu: &PredictionUnit) -> Result<(), Error> {
         let m = pu.motion;
@@ -3961,96 +4026,15 @@ impl<'a, F: ReconFrame> Reconstructor<'a, F> {
         } else {
             3
         };
-        let n = (pu.w * pu.h) as usize;
-        let mut buf = std::mem::take(&mut self.inter_scratch);
-        buf.resize(2 * n, 0);
-        let (buf0, buf1) = buf.split_at_mut(n);
+        let mut scratch = std::mem::take(&mut self.inter_scratch);
         for c in 0..planes {
-            let (x, y, w, h) = if c == 0 {
-                (pu.x, pu.y, pu.w, pu.h)
+            if self.frame.bit_depth()[usize::from(c > 0)] <= 12 {
+                self.predict_plane(pu, c, sub, &used, &mut scratch.narrow);
             } else {
-                (pu.x / sub.0, pu.y / sub.1, pu.w / sub.0, pu.h / sub.1)
-            };
-            let len = (w * h) as usize;
-            let (out0, out1) = (&mut buf0[..len], &mut buf1[..len]);
-            for (list, out) in [(0, &mut *out0), (1, &mut *out1)] {
-                if let Some((Some(reference), _, _)) = used[list] {
-                    let y = pu.y.wrapping_add_signed(self.y_offset);
-                    inter::predict_component(
-                        reference, c, pu.x, y, pu.w, pu.h, m.mv[list], sub, out,
-                    );
-                } else if used[list].is_some() {
-                    // The parser checked that the samples are there: only the edges of the picture
-                    // need more, and the lines that `grow` has yet to add do not.
-                    let (plane, stride) = (self.frame.plane(c), self.frame.widths()[c] as usize);
-                    inter::predict_from_plane(
-                        plane,
-                        (stride, plane.len() / stride),
-                        self.frame.bit_depth()[usize::from(c > 0)],
-                        c,
-                        (pu.x, pu.y, pu.w, pu.h),
-                        m.mv[list],
-                        sub,
-                        out,
-                    );
-                }
-            }
-            let bit_depth = self.frame.bit_depth()[usize::from(c > 0)];
-            let denom_c = usize::from(c > 0);
-            let stride = self.frame.widths()[c] as usize;
-            let plane = self.frame.plane_mut(c);
-            for yy in 0..h as usize {
-                let start = (y as usize + yy) * stride + x as usize;
-                let dst = &mut plane[start..start + w as usize];
-                let row = yy * w as usize..(yy + 1) * w as usize;
-                let (r0, r1) = (&out0[row.clone()], &out1[row]);
-                match (used[0], used[1]) {
-                    (Some((_, _, w0)), Some((_, _, w1))) => match (w0, w1) {
-                        (Some(w0), Some(w1)) => {
-                            for (o, (&p0, &p1)) in dst.iter_mut().zip(r0.iter().zip(r1)) {
-                                *o = F::Sample::from_u16_sample(inter::weight_explicit_bi(
-                                    [p0, p1],
-                                    bit_depth,
-                                    [w0.weight[c], w1.weight[c]],
-                                    [w0.offset[c], w1.offset[c]],
-                                    w0.log2_denom[denom_c],
-                                ));
-                            }
-                        }
-                        _ => {
-                            for (o, (&p0, &p1)) in dst.iter_mut().zip(r0.iter().zip(r1)) {
-                                *o =
-                                    F::Sample::from_u16_sample(inter::weight_bi(p0, p1, bit_depth));
-                            }
-                        }
-                    },
-                    (Some((_, _, wt)), None) | (None, Some((_, _, wt))) => {
-                        let r = if used[0].is_some() { r0 } else { r1 };
-                        match wt {
-                            None => {
-                                for (o, &p) in dst.iter_mut().zip(r) {
-                                    *o =
-                                        F::Sample::from_u16_sample(inter::weight_uni(p, bit_depth));
-                                }
-                            }
-                            Some(wt) => {
-                                for (o, &p) in dst.iter_mut().zip(r) {
-                                    *o = F::Sample::from_u16_sample(inter::weight_explicit(
-                                        p,
-                                        bit_depth,
-                                        wt.weight[c],
-                                        wt.offset[c],
-                                        wt.log2_denom[denom_c],
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    (None, None) => unreachable!("checked above"),
-                }
+                self.predict_plane(pu, c, sub, &used, &mut scratch.wide);
             }
         }
-        self.inter_scratch = buf;
+        self.inter_scratch = scratch;
         if !self.pps.constrained_intra_pred_flag {
             self.mark_decoded(pu.x, pu.y, pu.w, pu.h);
         }
