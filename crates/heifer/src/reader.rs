@@ -384,8 +384,7 @@ pub fn decode_reader_preview_rgba8_with_control<R: Read + Seek>(
 /// smallest supported embedded thumbnail (`thmb`) item from `reader`, or returning `None` without
 /// reading the primary image bitstream when the file has no thumbnail.
 ///
-/// Unsupported thumbnail item types such as `jpeg` are skipped when a supported thumbnail exists;
-/// JPEG-only thumbnail sets return [`Error::Unsupported`].
+/// JPEG thumbnails are used only without others, as there.
 pub fn decode_thumbnail_reader<R: Read + Seek>(reader: R) -> Result<Option<Image>, ReadError> {
     decode_thumbnail_reader_with_options(reader, &Options::default())
 }
@@ -397,10 +396,7 @@ pub fn decode_thumbnail_reader_with_options<R: Read + Seek>(
 ) -> Result<Option<Image>, ReadError> {
     let loaded = Loaded::read(reader, Need::Thumbnail)?;
     let file = loaded.file()?;
-    match crate::smallest_thumbnail_id(&file) {
-        Some(id) => Ok(Some(crate::decode_item(&file, id, options)?)),
-        None => Ok(None),
-    }
+    Ok(crate::decode_thumbnail_item(&file, options, false)?)
 }
 
 /// Like [`decode_thumbnail_reader_with_options`], converting the thumbnail to 8-bit sRGB.
@@ -410,10 +406,7 @@ pub fn decode_thumbnail_reader_srgb_rgba8<R: Read + Seek>(
 ) -> Result<Option<Image<u8>>, ReadError> {
     let loaded = Loaded::read(reader, Need::Thumbnail)?;
     let file = loaded.file()?;
-    match crate::smallest_thumbnail_id(&file) {
-        Some(id) => Ok(Some(crate::decode_srgb_item(&file, id, options)?)),
-        None => Ok(None),
-    }
+    Ok(crate::decode_thumbnail_item(&file, options, true)?)
 }
 
 /// Like [`read_metadata`](crate::read_metadata), reading only the container and the metadata
