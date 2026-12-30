@@ -2,6 +2,7 @@
 //! decoded picture, written by the encoder so that decoders can check bit-exactness.
 
 use crate::Error;
+use crate::bitreader::BitReader;
 use crate::recon::{Frame, Frame8};
 
 /// A decoded picture hash, one value per colour component.
@@ -275,6 +276,66 @@ pub fn parse_pic_timing(
             source_scan_type,
             duplicate_flag,
         }))
+    })
+}
+
+/// How the samples of an alpha layer are read, from an alpha channel information SEI message
+/// (§F.14.2.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AlphaChannelInfo {
+    /// `alpha_channel_use_idc` is 1: the colours are already multiplied by alpha.
+    pub premultiplied: bool,
+    /// Bit depth of the two values below.
+    pub bit_depth: u8,
+    /// `alpha_transparent_value`: the sample of a transparent pixel.
+    pub transparent: u16,
+    /// `alpha_opaque_value`: the sample of an opaque pixel.
+    pub opaque: u16,
+    /// `alpha_channel_incr_flag`: samples above the lower of these two values count one more.
+    pub increment: bool,
+}
+
+/// The alpha channel information of an SEI RBSP (payload type 165), if any.
+pub(crate) fn parse_alpha_channel_info(rbsp: &[u8]) -> Result<Option<AlphaChannelInfo>, Error> {
+    find_sei(rbsp, |payload_type, payload| {
+        let mut r = BitReader::new(payload);
+        // alpha_channel_cancel_flag
+        if payload_type != 165 || r.flag()? {
+            return Ok(None);
+        }
+        let premultiplied = r.bits(3)? == 1;
+        let bit_depth = r.bits(3)? as u8 + 8;
+        let mut value = || r.bits(u32::from(bit_depth) + 1).map(|v| v as u16);
+        Ok(Some(AlphaChannelInfo {
+            premultiplied,
+            bit_depth,
+            transparent: value()?,
+            opaque: value()?,
+            increment: r.flag()?,
+        }))
+    })
+}
+
+/// `ViewId` of the left and right views, for the first display of a three-dimensional reference
+/// displays information SEI message (payload type 176, §G.14.2.3), if any.
+pub(crate) fn parse_stereo_views(rbsp: &[u8]) -> Result<Option<(u16, u16)>, Error> {
+    find_sei(rbsp, |payload_type, payload| {
+        if payload_type != 176 {
+            return Ok(None);
+        }
+        let mut r = BitReader::new(payload);
+        r.ue_max(31, "prec_ref_display_width")?;
+        // ref_viewing_distance_flag
+        if r.flag()? {
+            r.ue_max(31, "prec_ref_viewing_dist")?;
+        }
+        r.ue_max(31, "num_ref_displays_minus1")?;
+        let mut view = || {
+            r.ue_max(1023, "left_view_id or right_view_id")
+                .map(|v| v as u16)
+        };
+        Ok(Some((view()?, view()?)))
     })
 }
 
@@ -568,5 +629,31 @@ mod tests {
         let unspecified = [1, 1, 2 << 2, 0x80];
         let timing = parse_pic_timing(&unspecified, true).unwrap().unwrap();
         assert_eq!(timing.source_scan_type, SourceScanType::Unspecified);
+    }
+
+    #[test]
+    fn reads_the_messages_of_apple_videos() {
+        let straight = [0xa5, 4, 0, 0, 0x7f, 0x90, 0x80];
+        let info = parse_alpha_channel_info(&straight).unwrap().unwrap();
+        assert_eq!(
+            info,
+            AlphaChannelInfo {
+                premultiplied: false,
+                bit_depth: 8,
+                transparent: 0,
+                opaque: 255,
+                increment: false,
+            }
+        );
+        let premultiplied = [0xa5, 4, 0x10, 0, 0x7f, 0x90, 0x80];
+        let info = parse_alpha_channel_info(&premultiplied).unwrap().unwrap();
+        assert!(info.premultiplied);
+        // Cancelled, and cut.
+        assert_eq!(parse_alpha_channel_info(&[0xa5, 1, 0x80, 0x80]), Ok(None));
+        assert!(parse_alpha_channel_info(&[0xa5, 2, 0, 0, 0x80]).is_err());
+
+        let displays = [0xb0, 4, 4, 0x0d, 0, 0x20, 0x80];
+        assert_eq!(parse_stereo_views(&displays), Ok(Some((0, 1))));
+        assert_eq!(parse_stereo_views(&straight), Ok(None));
     }
 }
