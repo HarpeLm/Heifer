@@ -1043,7 +1043,7 @@ impl SequenceDecoder {
             let (pic, recon) = state.get_or_insert_with(|| {
                 let mut state = (
                     Picture::from_unset(sps, pps, Default::default()),
-                    Reconstructor::from_unset(sps, pps, Default::default()),
+                    Reconstructor::from_unset(sps, pps, Default::default(), None),
                 );
                 state.0.cancel = self.cancel.clone();
                 state.1.cancel = self.cancel.clone();
