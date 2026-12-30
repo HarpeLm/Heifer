@@ -587,42 +587,49 @@ fn interpolate_block<const TAPS: usize, T: PlaneSample>(
         }
         (0, _) => {
             for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                out.fill(0);
-                for (t, &c) in cy.iter().enumerate() {
-                    if c == 0 {
-                        continue;
-                    }
-                    for (o, &v) in out.iter_mut().zip(&row(yy + t)[b..b + w]) {
-                        *o += c * v.to_i32();
-                    }
-                }
-                for o in out.iter_mut() {
-                    *o >>= shift1;
-                }
+                let rows: [&[T]; TAPS] = std::array::from_fn(|t| &row(yy + t)[b..b + w]);
+                vertical(rows, T::to_i32, cy, shift1, out);
             }
         }
         _ => {
             // Horizontal pass over the rows the vertical filter needs, then vertical pass.
-            let mut tmp = [0i32; 64 * (64 + 7)];
-            let tmp = &mut tmp[..sh * w];
+            // Clearing the largest buffer costs more than the filters of a small block.
+            let (mut small, mut large);
+            let tmp: &mut [i32] = if sh * w <= 16 * (16 + 7) {
+                small = [0i32; 16 * (16 + 7)];
+                &mut small[..sh * w]
+            } else {
+                large = [0i32; 64 * (64 + 7)];
+                &mut large[..sh * w]
+            };
             for (r, t) in tmp.chunks_exact_mut(w).enumerate() {
                 horizontal(row(r), t);
             }
             for (yy, out) in out.chunks_exact_mut(w).take(h).enumerate() {
-                out.fill(0);
-                for (t, &c) in cy.iter().enumerate() {
-                    if c == 0 {
-                        continue;
-                    }
-                    for (o, &v) in out.iter_mut().zip(&tmp[(yy + t) * w..(yy + t + 1) * w]) {
-                        *o += c * v;
-                    }
-                }
-                for o in out.iter_mut() {
-                    *o >>= 6;
-                }
+                let rows: [&[i32]; TAPS] =
+                    std::array::from_fn(|t| &tmp[(yy + t) * w..(yy + t + 1) * w]);
+                vertical(rows, |v| v, cy, 6, out);
             }
         }
+    }
+}
+
+/// Filters `TAPS` rows into one, all the taps of a sample at once.
+#[inline]
+fn vertical<const TAPS: usize, T: Copy>(
+    rows: [&[T]; TAPS],
+    to_i32: impl Fn(T) -> i32,
+    taps: &[i32; TAPS],
+    shift: i32,
+    out: &mut [i32],
+) {
+    let rows = rows.map(|row| &row[..out.len()]);
+    for (x, o) in out.iter_mut().enumerate() {
+        let mut s = 0i32;
+        for t in 0..TAPS {
+            s += taps[t] * to_i32(rows[t][x]);
+        }
+        *o = s >> shift;
     }
 }
 
