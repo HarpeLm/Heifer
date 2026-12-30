@@ -3641,12 +3641,6 @@ impl GridTransform {
     pub(crate) fn output_size(self, w: u32, h: u32) -> (u32, u32) {
         if self.swap_xy { (h, w) } else { (w, h) }
     }
-
-    pub(crate) fn map_point(self, cx: u32, cy: u32, crop_w: u32, crop_h: u32) -> (u32, u32) {
-        let fx = if self.flip_x { crop_w - 1 - cx } else { cx };
-        let fy = if self.flip_y { crop_h - 1 - cy } else { cy };
-        if self.swap_xy { (fy, fx) } else { (fx, fy) }
-    }
 }
 
 /// The transforms of an image of `size` as one crop, if any, then one turn: a file can ask for
