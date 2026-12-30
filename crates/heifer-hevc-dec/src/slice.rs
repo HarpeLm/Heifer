@@ -272,6 +272,9 @@ impl SliceHeader {
             matches!(nal.unit_type, NalUnitType::IrapSlice(_)) && r.flag()?;
         let pps_id = r.ue_max(63, "slice_pic_parameter_set_id")?;
         let (pps, sps) = sets.get(pps_id as usize)?;
+        if nal.layer_id > 0 && (sps.sps_3d_extension_flag || pps.pps_3d_extension_flag) {
+            return Err(Error::Unimplemented("3D-HEVC"));
+        }
 
         let mut dependent_slice_segment_flag = false;
         let mut slice_segment_address = 0;
