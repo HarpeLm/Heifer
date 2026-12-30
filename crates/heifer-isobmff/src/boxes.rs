@@ -437,21 +437,7 @@ impl HevcConfig {
         if nal_length_size == 3 {
             return Err(invalid(b"hvcC", "NAL length size of 3 bytes is forbidden"));
         }
-        let arrays = r.u8()?;
-        let mut nal_units = Vec::new();
-        for _ in 0..arrays {
-            r.u8()?; // array_completeness + NAL_unit_type
-            let n = r.u16()?;
-            for _ in 0..n {
-                let len = r.u16()?;
-                let nal = r.bytes(usize::from(len))?;
-                // A NAL unit has at least a 2-byte header (H.265 §7.3.1), so an empty entry is
-                // malformed; drop it rather than emit a bare start code for it.
-                if !nal.is_empty() {
-                    nal_units.push(nal.to_vec());
-                }
-            }
-        }
+        let nal_units = nal_arrays(&mut r)?;
         Ok(Self {
             profile_idc,
             level_idc,
@@ -462,6 +448,36 @@ impl HevcConfig {
             nal_units,
         })
     }
+}
+
+/// The parameter sets of the layers above the base one, from the content of an `lhvC` box (ISO/IEC
+/// 14496-15 §9.6.3): MV-HEVC tracks have one next to `hvcC`.
+pub(crate) fn layer_nal_units(content: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut r = Reader::new(content);
+    // Version, min_spatial_segmentation_idc, parallelismType, then temporal layers and the length
+    // size of `hvcC` again.
+    r.bytes(1 + 2 + 1 + 1)?;
+    nal_arrays(&mut r)
+}
+
+/// The NAL units that end an `hvcC` or `lhvC` box.
+fn nal_arrays(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, Error> {
+    let arrays = r.u8()?;
+    let mut nal_units = Vec::new();
+    for _ in 0..arrays {
+        r.u8()?; // array_completeness + NAL_unit_type
+        let n = r.u16()?;
+        for _ in 0..n {
+            let len = r.u16()?;
+            let nal = r.bytes(usize::from(len))?;
+            // A NAL unit has at least a 2-byte header (H.265 §7.3.1), so an empty entry is
+            // malformed; drop it rather than emit a bare start code for it.
+            if !nal.is_empty() {
+                nal_units.push(nal.to_vec());
+            }
+        }
+    }
+    Ok(nal_units)
 }
 
 /// `av1C`: AV1 codec configuration (AV1 Codec ISO Media File Format Binding §2.3).
