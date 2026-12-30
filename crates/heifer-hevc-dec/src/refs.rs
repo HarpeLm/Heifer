@@ -4,6 +4,7 @@
 
 use crate::Error;
 use crate::params::ShortTermRps;
+use crate::slice::{SliceHeader, SliceType};
 
 /// A picture kept for reference, identified by its slot in the decoder's DPB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,13 +152,37 @@ pub fn build_ref_pic_list(
         &[],
         num_ref_idx_active,
         list_entry,
+        false,
     )
+}
+
+/// The place in `RefPicListTempX`, of `total` pictures, of entry `i` of `RefPicListX`, which has
+/// `active` entries (8-9, 8-11): `None` if `list_entry` is wrong.
+///
+/// With `current_last`, for `RefPicList0` when the temporary list ends with the current picture,
+/// that picture is the last entry if the list is too short for all of them.
+pub(crate) fn place_in_temp_list(
+    i: usize,
+    total: usize,
+    active: usize,
+    list_entry: Option<&[u8]>,
+    current_last: bool,
+) -> Option<usize> {
+    let place = match list_entry {
+        Some(entries) => usize::from(*entries.get(i)?),
+        None if current_last && total > active && i + 1 == active => total - 1,
+        None => i % total,
+    };
+    (place < total).then_some(place)
 }
 
 /// Builds `RefPicList0` (`list` 0) or `RefPicList1` (`list` 1) with optional inter-layer
 /// reference sets (`RefPicSetInterLayer0`, `RefPicSetInterLayer1`) per §G.8.3.4:
 /// - L0: `[StCurrBefore, IL0, StCurrAfter, LtCurr, IL1]`
 /// - L1: `[StCurrAfter, IL1, StCurrBefore, LtCurr, IL0]`
+///
+/// `with_current` (`pps_curr_pic_ref_enabled_flag`) tells that `lt_curr` ends with the current
+/// picture, which no other set then follows.
 #[allow(clippy::too_many_arguments)]
 pub fn build_ref_pic_list_multilayer(
     list: usize,
@@ -169,6 +194,7 @@ pub fn build_ref_pic_list_multilayer(
     il1: &[RefPic],
     num_ref_idx_active: usize,
     list_entry: Option<&[u8]>,
+    with_current: bool,
 ) -> Result<Vec<RefPic>, Error> {
     let after_first = list == 1;
     let (first, second, il_first, il_second) = if after_first {
@@ -201,25 +227,59 @@ pub fn build_ref_pic_list_multilayer(
         ));
     }
 
-    let mut list = Vec::with_capacity(num_ref_idx_active);
-    for i in 0..num_ref_idx_active {
-        let index = match list_entry {
-            Some(entries) => {
-                let entry = usize::from(
-                    *entries
-                        .get(i)
-                        .ok_or(Error::Invalid("list_entry out of range"))?,
-                );
-                if entry >= temp.len() {
-                    return Err(Error::Invalid("list_entry out of range"));
-                }
-                entry
-            }
-            None => i % temp.len(),
-        };
-        list.push(temp[index]);
-    }
-    Ok(list)
+    let current_last = with_current && list == 0;
+    (0..num_ref_idx_active)
+        .map(|i| {
+            place_in_temp_list(i, temp.len(), num_ref_idx_active, list_entry, current_last)
+                .map(|place| temp[place])
+                .ok_or(Error::Invalid("list_entry out of range"))
+        })
+        .collect()
+}
+
+/// `RefPicList0` and `RefPicList1` of a slice (§8.3.4), empty when it does not use them. The other
+/// arguments are those of [`build_ref_pic_list_multilayer`].
+pub(crate) fn slice_lists(
+    header: &SliceHeader,
+    curr_poc: i32,
+    dpb: &[RefPic],
+    lt_curr: &[RefPic],
+    [il0, il1]: [&[RefPic]; 2],
+    with_current: bool,
+) -> Result<[Vec<RefPic>; 2], Error> {
+    let list = |list, active_minus1, entries: &Option<Vec<u8>>| {
+        build_ref_pic_list_multilayer(
+            list,
+            curr_poc,
+            &header.st_rps,
+            dpb,
+            lt_curr,
+            il0,
+            il1,
+            usize::from(active_minus1) + 1,
+            entries.as_deref(),
+            with_current,
+        )
+    };
+    let l0 = || {
+        list(
+            0,
+            header.num_ref_idx_l0_active_minus1,
+            &header.list_entry_l0,
+        )
+    };
+    let l1 = || {
+        list(
+            1,
+            header.num_ref_idx_l1_active_minus1,
+            &header.list_entry_l1,
+        )
+    };
+    Ok(match header.slice_type {
+        SliceType::I => [Vec::new(), Vec::new()],
+        SliceType::P => [l0()?, Vec::new()],
+        SliceType::B => [l0()?, l1()?],
+    })
 }
 
 #[cfg(test)]
@@ -402,12 +462,12 @@ mod tests {
         }];
         let slots = |l: Vec<RefPic>| l.iter().map(|r| r.slot).collect::<Vec<_>>();
         // L0: [StCurrBefore(0), IL0(10), StCurrAfter(1), LtCurr(2), IL1(11)]
-        let l0 =
-            build_ref_pic_list_multilayer(0, 5, &rps, &pics, &lt, &il0, &il1, 5, None).unwrap();
+        let l0 = build_ref_pic_list_multilayer(0, 5, &rps, &pics, &lt, &il0, &il1, 5, None, false)
+            .unwrap();
         assert_eq!(slots(l0), [0, 10, 1, 2, 11]);
         // L1: [StCurrAfter(1), IL1(11), StCurrBefore(0), LtCurr(2), IL0(10)]
-        let l1 =
-            build_ref_pic_list_multilayer(1, 5, &rps, &pics, &lt, &il0, &il1, 5, None).unwrap();
+        let l1 = build_ref_pic_list_multilayer(1, 5, &rps, &pics, &lt, &il0, &il1, 5, None, false)
+            .unwrap();
         assert_eq!(slots(l1), [1, 11, 0, 2, 10]);
     }
 }
