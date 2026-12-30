@@ -8,20 +8,22 @@
 //! galleries, and upload servers.
 
 use crate::control::ControlExt as _;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use crate::hevc::DecodeOptions;
+use crate::hevc::{DecodeOptions, DecodeWorkspace};
 use heifer_isobmff::boxes::Property;
 use heifer_isobmff::{FourCC, HeifFile, ItemId};
 
-use crate::canvas::Canvas;
-use crate::color::view_to_rgba_rows;
+use crate::canvas::{Canvas, each};
+use crate::color::ColorScratch;
 use crate::{
     Damage, DecodeControl, Error, GridWorkspace, HevcConfigCache, Image, InGrid, MAX_DEPTH,
-    MAX_PIXELS, Options, Sample, alpha_is_aligned_cached, alpha_item_cached, attach_alpha_image,
-    check_size, check_tiles, colour_for_inputs, damaged_pixel, decode_item_controlled,
-    decode_item_in, decode_plain_tile, format, grid_tiles_cached, grid_transforms,
+    MAX_PIXELS, Options, Sample, TileRows, alpha_is_aligned_cached, alpha_item_cached,
+    attach_alpha_image, check_derived_graph, check_size, check_tiles, colour_for_inputs,
+    damaged_pixel, decode_hvc1_rows, decode_item_controlled, decode_item_in, decode_plain_tile,
+    fold_transforms, format, grid_tiles_cached, grid_transforms, hvc1_info_cached,
     item_has_alpha_inner, item_info_controlled, to_srgb_with_options_controlled, transforms,
     unpremultiply,
 };
@@ -104,8 +106,8 @@ impl PreviewOptions {
 ///
 /// For grids (iPhone 12 MP / 48 MP, Galaxy 200 MP, etc.), tiles are decoded into the preview
 /// accumulator directly — skipping out-of-crop tiles and never allocating the full-resolution
-/// canvas — and so are those of an alpha plane of the same size. Single images, overlays and
-/// uncompressed items are decoded under `options.decode` and downscaled.
+/// canvas — and so are those of an alpha plane of the same size. So is a single HEVC picture
+/// without an alpha plane. Other images are decoded under `options.decode` and downscaled.
 pub fn decode_preview_rgba8(bytes: &[u8], options: &PreviewOptions) -> Result<Image<u8>, Error> {
     decode_preview(bytes, options, None)
 }
@@ -163,6 +165,13 @@ pub(crate) fn decode_preview_from_file_controlled(
 
     if let Some(preview) =
         decode_grid_preview(file, id, 0, (dst_w, dst_h), options, control, false)?
+    {
+        return finish_preview(file, id, preview, options, control);
+    }
+
+    if (dst_w, dst_h) != (info.width, info.height)
+        && let Some(preview) =
+            decode_single_preview(file, id, (dst_w, dst_h), &options.decode, control)?
     {
         return finish_preview(file, id, preview, options, control);
     }
@@ -235,6 +244,94 @@ pub(crate) fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> 
             .clamp(1, u64::from(lim_w)) as u32;
         (w, lim_h.max(1))
     }
+}
+
+/// The preview of a single HEVC picture, drawn from its rows as they come; `None` for another image
+/// or one with an alpha plane. Smaller than the image.
+fn decode_single_preview(
+    file: &HeifFile<'_>,
+    id: ItemId,
+    size: (u32, u32),
+    options: &Options,
+    control: Option<&DecodeControl>,
+) -> Result<Option<Image<u8>>, Error> {
+    let cache = HevcConfigCache::new(file);
+    if file.item(id)?.item_type != FourCC(*b"hvc1")
+        || alpha_item_cached(file, id, Some(&cache))?.is_some()
+    {
+        return Ok(None);
+    }
+    let max_pixels = options.max_canvas_for::<u8>();
+    let held = options.max_held::<u8>();
+    check_derived_graph(file, id, max_pixels, held, control, Some(&cache))?;
+    let (width, height, ..) = hvc1_info_cached(file, id, Some(&cache))?;
+    let (crop, xform) = fold_transforms((width, height), transforms(file, id)?)?;
+    let (x, y, crop_w, crop_h) = crop.unwrap_or((0, 0, width, height));
+    let within = InGrid {
+        alpha: crate::is_alpha_item(file, id)?,
+        hevc_cache: Some(&cache),
+        ..InGrid::default()
+    };
+    let never = DecodeControl::new();
+    let draw_control = control.unwrap_or(&never);
+    let ((canvas, _), _) = decode_hvc1_rows(
+        file,
+        id,
+        options,
+        max_pixels,
+        &mut DecodeWorkspace::default(),
+        control,
+        within,
+        |end, _| {
+            let canvas = Canvas::turned((x, y), (crop_w, crop_h), size, xform);
+            Ok((canvas, end))
+        },
+        |(canvas, end), part| {
+            let rows = part.rows.start..part.rows.end.min(end.1 as usize);
+            each(rows.len().div_ceil(TILE_ROWS), options.threads(), |band| {
+                let start = rows.start + band * TILE_ROWS;
+                let rows = start..rows.end.min(start + TILE_ROWS);
+                let (color, rgba) = (&mut ColorScratch::default(), &mut Vec::new());
+                draw_rows(
+                    canvas,
+                    part,
+                    rows,
+                    (0, 0),
+                    *end,
+                    color,
+                    rgba,
+                    within.alpha,
+                    draw_control,
+                );
+            });
+        },
+    )?;
+    draw_control.check()?;
+    Ok(Some(canvas.finish(false)))
+}
+
+/// Draws some rows of a tile that is `at` this place of its image and shows up to `size`.
+#[allow(clippy::too_many_arguments)] // The tile, where it goes, and buffers to use again.
+fn draw_rows(
+    canvas: &Canvas,
+    part: &TileRows<'_, '_>,
+    rows: Range<usize>,
+    at: (u32, u32),
+    size: (u32, u32),
+    color: &mut ColorScratch,
+    rgba: &mut Vec<u8>,
+    is_alpha: bool,
+    control: &DecodeControl,
+) {
+    let stride = size.0 as usize * 4;
+    let mut data = std::mem::take(rgba);
+    data.resize(stride * rows.len(), 0);
+    let out = data.chunks_exact_mut(stride);
+    let shown = (size.0 as usize, size.1 as usize);
+    part.convert(out, rows.start, shown, color, is_alpha);
+    let image = Image::new(size.0, rows.len() as u32, 8, false, data);
+    canvas.draw(&[(&image, (at.0, at.1 + rows.start as u32))], 1, control);
+    *rgba = image.data;
 }
 
 /// `None` for an image that is not a grid, or one to decode whole.
@@ -370,7 +467,10 @@ fn decode_grid_preview(
             draw_whole(&tile, work);
             return Ok(());
         }
-        let (view, params, transfer) = decode_plain_tile(
+        // Pixels are not taken out of the sums once a tile turns out to be damaged.
+        let whole = control.is_some_and(DecodeControl::accepts_damaged_tiles);
+        let (color, tile_rgba) = (&mut ws.color, &mut ws.tile_rgba);
+        decode_plain_tile(
             file,
             work.tile_id,
             tw,
@@ -382,29 +482,26 @@ fn decode_grid_preview(
             &mut ws.decode,
             &cache,
             control,
-        )?;
-        // A few rows at a time: a whole tile would take more memory than the sums it is part of.
-        let stride = src_w as usize * 4;
-        for first in (0..src_h).step_by(TILE_ROWS) {
-            let rows = (src_h - first).min(TILE_ROWS as u32);
-            let mut data = std::mem::take(&mut ws.tile_rgba);
-            data.resize(stride * rows as usize, 0);
-            view_to_rgba_rows(
-                &view,
-                params,
-                transfer,
-                data.chunks_exact_mut(stride),
-                first as usize,
-                src_w as usize,
-                src_h as usize,
-                &mut ws.color,
-                is_alpha,
-            );
-            let part = Image::new(src_w, rows, 8, false, data);
-            canvas.draw(&[(&part, (work.at.0, work.at.1 + first))], 1, draw_control);
-            ws.tile_rgba = part.data;
-        }
-        Ok(())
+            whole,
+            &mut |part| {
+                // A few rows at a time: a tile would take more memory than the sums it is part of.
+                let end = part.rows.end.min(src_h as usize);
+                for first in (part.rows.start..end).step_by(TILE_ROWS) {
+                    let rows = first..end.min(first + TILE_ROWS);
+                    draw_rows(
+                        &canvas,
+                        part,
+                        rows,
+                        work.at,
+                        work.size,
+                        color,
+                        tile_rgba,
+                        is_alpha,
+                        draw_control,
+                    );
+                }
+            },
+        )
     };
     let damage = Damage::new(control);
     // Nothing of a damaged tile is drawn yet.
