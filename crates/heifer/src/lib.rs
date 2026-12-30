@@ -105,6 +105,8 @@ mod hevc {
         parse_base_parameter_sets_with_cancel,
     };
     pub use heifer_hevc_dec::{Error, SequenceDecoder, nal::unescape_rbsp};
+
+    pub(crate) use crate::layers::{decode_sample, layers_of};
 }
 #[doc(hidden)]
 pub mod color;
@@ -118,6 +120,8 @@ mod hdr;
 #[path = "no_hevc.rs"]
 mod hevc;
 mod icc;
+#[cfg(feature = "heic")]
+mod layers;
 mod image {
     pub use heifer_core::{Image, Sample};
 }
@@ -213,8 +217,9 @@ pub use reader::{
     read_metadata_reader, read_sequence_reader,
 };
 pub use sequence::{
-    FrameInfo, SequenceFrames, SequenceInfo, decode_sequence, decode_sequence_frame,
-    decode_sequence_frame_with_control, decode_sequence_frame_with_options,
+    Eye, FrameInfo, SequenceFrames, SequenceInfo, SequenceViews, decode_sequence,
+    decode_sequence_frame, decode_sequence_frame_with_control, decode_sequence_frame_with_options,
+    decode_sequence_views, decode_sequence_views_with_control, decode_sequence_views_with_options,
     decode_sequence_with_control, decode_sequence_with_options, read_sequence,
 };
 
