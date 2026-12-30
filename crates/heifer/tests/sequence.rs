@@ -817,3 +817,87 @@ fn sequence_only_file_gives_explicit_error_on_still_apis() {
             if msg.contains("decode_sequence")
     ));
 }
+
+/// Videos of generated pictures, made by the encoder of a Mac: a new group, that refers to the one
+/// before, every fifth frame.
+fn apple_video(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    std::fs::read(path.join(name)).unwrap()
+}
+
+/// Every way to decode a video gives the frames of `decode_sequence`, which are returned.
+fn decode_every_way(bytes: &[u8]) -> Vec<heifer::Image> {
+    let reader = || std::io::Cursor::new(bytes);
+    let all: Vec<_> = heifer::decode_sequence(bytes)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(all.len(), 12);
+    let read = heifer::decode_sequence_reader(reader()).unwrap();
+    assert_eq!(read.map(Result::unwrap).collect::<Vec<_>>(), all);
+    for (i, image) in all.iter().enumerate() {
+        let alone = heifer::decode_sequence_frame(bytes, i).unwrap();
+        assert_eq!(&alone, image, "frame {i}");
+        let alone = heifer::decode_sequence_reader_frame(reader(), i).unwrap();
+        assert_eq!(&alone, image, "frame {i}");
+    }
+    all
+}
+
+#[test]
+fn both_views_of_a_spatial_video() {
+    use heifer::Eye;
+    let bytes = apple_video("mv_hevc.mov");
+    let info = heifer::read_sequence(&bytes).unwrap().unwrap();
+    assert_eq!(info.views, [Some(Eye::Left), Some(Eye::Right)]);
+    let left = decode_every_way(&bytes);
+    let frames = heifer::decode_sequence_views(&bytes).unwrap();
+    let frames: Vec<_> = frames.map(Result::unwrap).collect();
+    assert_eq!(frames.len(), left.len());
+    for (views, left) in frames.iter().zip(&left) {
+        assert_eq!(views.len(), 2);
+        assert_eq!(&views[0], left);
+        // The right eye sees the left picture moved by 12 pixels.
+        let (width, height) = (left.width as usize, left.height as usize);
+        let difference = |shift: usize| {
+            let mut sum = 0u64;
+            for y in 0..height {
+                for x in 0..width - 12 {
+                    let at = |image: &heifer::Image, x| image.data[(y * width + x) * 4];
+                    sum += u64::from(at(&views[1], x).abs_diff(at(left, x + shift)));
+                }
+            }
+            sum / ((width - 12) * height) as u64
+        };
+        let (moved, still) = (difference(12), difference(0));
+        assert!(moved < 8 && still > 16, "{moved} {still}");
+    }
+}
+
+#[test]
+fn the_transparency_of_apple_videos() {
+    let straight = decode_every_way(&apple_video("hevc_alpha.mov"));
+    let premultiplied = decode_every_way(&apple_video("hevc_alpha_premultiplied.mov"));
+    for images in [&straight, &premultiplied] {
+        assert!(images.iter().all(|image| image.has_alpha));
+    }
+    // A disc of colours that moves on a transparent ground.
+    for (i, (a, b)) in straight.iter().zip(&premultiplied).enumerate() {
+        let pixel = |image: &heifer::Image, x: usize, y: usize| {
+            let at = (y * image.width as usize + x) * 4;
+            [0, 1, 2, 3].map(|c| image.data[at + c])
+        };
+        assert_eq!((pixel(a, 1, 1)[3], pixel(b, 1, 1)[3]), (0, 0));
+        let center = 96 + 4 * i;
+        assert!(pixel(a, center, 64)[3] > 230 && pixel(b, center, 64)[3] > 230);
+        // The colours under half transparency are the same, once divided by alpha.
+        let (mut sum, mut count) = (0, 0);
+        for (a, b) in a.data.chunks_exact(4).zip(b.data.chunks_exact(4)) {
+            if a[3] > 96 && b[3] > 96 {
+                sum += (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>();
+                count += 3;
+            }
+        }
+        assert!(count > 10_000 && sum / count < 10, "{sum} {count}");
+    }
+}
