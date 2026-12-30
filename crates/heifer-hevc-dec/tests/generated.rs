@@ -7,11 +7,13 @@ use heifer_hevc_dec::nal::access_units;
 use heifer_hevc_dec::recon::{DecodedFrameView, Frame};
 use heifer_hevc_dec::sequence::SequenceDecoder;
 
-/// 167 streams of a few small pictures, together with nearly every pair of the options of HEVC
+/// 214 streams of a few small pictures, together with nearly every pair of the options of HEVC
 /// version 1 and the Range Extensions: formats, 8 to 16 bits, tiles, wavefronts, slices, tools.
-/// The last 37 were chosen because they notice errors put into the decoder that the others miss.
+/// 37 were chosen because they notice errors put into the decoder that the others miss. The last 47
+/// have the tools for screen content, and 14 of these colour planes coded apart.
 /// Each comes after its length (4 bytes) and the hash of its samples (FNV-1a, 8 bytes), which are
-/// the same with HM 20 built with `HIGH_BITDEPTH`.
+/// the same with HM 20 built with `HIGH_BITDEPTH`, and those of the last 47 with the version of
+/// `scripts/random-hevc.sh`, which gets the colour planes coded apart one by one.
 const STREAMS: &[u8] = include_bytes!("data/generated.bin");
 
 #[test]
@@ -56,13 +58,14 @@ fn generated_streams_match_the_reference_software() {
                     DecodedFrameView::U8(frame, crop) => {
                         assert_eq!(frame.to_frame_cropped(crop), picture, "stream {count}");
                     }
-                    _ => assert!(picture.bit_depth.iter().any(|&bits| bits > 8)),
+                    // Streams from the 200th on: colour planes coded apart.
+                    _ => assert!(picture.bit_depth.iter().any(|&bits| bits > 8) || count >= 200),
                 }
             }
         }
         count += 1;
     }
-    assert_eq!(count, 167);
+    assert_eq!(count, 214);
 }
 
 /// The hash of the samples (FNV-1a).
