@@ -16,9 +16,21 @@ pub struct Sps {
     pub temporal_mvp: bool,
     pub range_extensions: bool,
     pub high_precision_offsets: bool,
+    /// The tools for screen content, if any.
+    pub screen: Option<Screen>,
     /// Size in CTBs.
     pub columns: u32,
     pub rows: u32,
+}
+
+/// `sps_scc_extension`.
+#[derive(Debug, Clone, Copy)]
+pub struct Screen {
+    pub own_reference: bool,
+    /// The largest size of the palettes and of their predictor.
+    pub palette: Option<[u32; 2]>,
+    /// `motion_vector_resolution_control_idc`.
+    pub vector_resolution: u32,
 }
 
 /// What the slice headers need of the PPS.
@@ -45,6 +57,10 @@ pub struct Pps {
     pub list_modification: bool,
     pub header_extension: bool,
     pub chroma_qp_offset_lists: bool,
+    /// The picture may be its own reference.
+    pub own_reference: bool,
+    /// The offsets of the colour transform, when the slices have others too.
+    pub transform_qp: Option<[i32; 3]>,
 }
 
 /// `profile_tier_level`: the Range Extensions, at a level that allows every size here.
@@ -103,11 +119,48 @@ fn scaling_lists(b: &mut Bits, r: &mut Random) {
     }
 }
 
-/// `wide`: any bit depth, up to 16 bits, and the tools for more than 12 bits.
-pub fn sps(r: &mut Random, wide: bool) -> (Sps, Vec<u8>) {
+/// Entries of a palette predictor, component after component.
+fn palette(b: &mut Bits, r: &mut Random, sps_bits: &[u32], entries: u32) {
+    for &bits in sps_bits {
+        for _ in 0..entries {
+            b.u(bits, r.below(1 << bits));
+        }
+    }
+}
+
+/// `sps_scc_extension`.
+fn screen(b: &mut Bits, r: &mut Random, bits: &[u32]) -> Screen {
+    let own_reference = b.flag(r.percent(70));
+    let palette_mode = b.flag(r.percent(70)).then(|| {
+        let largest = r.one_of(&[63, 31, 8, 2, 1, 0]);
+        let more = if largest > 0 { r.below(65) } else { 0 };
+        b.ue(largest);
+        b.ue(more);
+        if b.flag(largest > 0 && r.percent(40)) {
+            let last = r.below(largest + more);
+            b.ue(last);
+            palette(b, r, bits, last + 1);
+        }
+        [largest, largest + more]
+    });
+    let vector_resolution = r.below(3);
+    b.u(2, vector_resolution);
+    b.flag(r.percent(40)); // intra_boundary_filtering_disabled_flag
+    Screen {
+        own_reference,
+        palette: palette_mode,
+        vector_resolution,
+    }
+}
+
+/// `wide`: any bit depth, up to 16 bits, and the tools for more than 12 bits. `with_screen`: the
+/// tools for screen content.
+pub fn sps(r: &mut Random, wide: bool, with_screen: bool) -> (Sps, Vec<u8>) {
     let mut b = Bits::default();
     let range_extensions = r.percent(50);
-    let chroma_format = if range_extensions {
+    let chroma_format = if with_screen {
+        r.one_of(&[3, 3, 3, 1, 1, 2, 0])
+    } else if range_extensions {
         r.below(4)
     } else {
         r.one_of(&[1, 1, 1, 0, 2, 3])
@@ -187,8 +240,13 @@ pub fn sps(r: &mut Random, wide: bool) -> (Sps, Vec<u8>) {
     b.flag(r.percent(60)); // strong_intra_smoothing_enabled_flag
     b.flag(false); // vui_parameters_present_flag
     let mut high_precision_offsets = false;
-    if b.flag(range_extensions) {
-        b.u(8, 0x80);
+    if b.flag(range_extensions || with_screen) {
+        b.u(
+            8,
+            u32::from(range_extensions) << 7 | u32::from(with_screen) << 4,
+        );
+    }
+    if range_extensions {
         // transform_skip_rotation, transform_skip_context, implicit and explicit rdpcm.
         for _ in 0..4 {
             b.flag(r.percent(50));
@@ -199,6 +257,9 @@ pub fn sps(r: &mut Random, wide: bool) -> (Sps, Vec<u8>) {
         b.flag(r.percent(50)); // persistent_rice_adaptation_enabled_flag
         b.flag(wide && r.percent(50)); // cabac_bypass_alignment_enabled_flag
     }
+    let planes = if chroma_format == 0 { 1 } else { 3 };
+    let bits = &[bits_luma, bits_chroma, bits_chroma][..planes];
+    let screen = with_screen.then(|| screen(&mut b, r, bits));
     b.end();
     let sps = Sps {
         chroma_format,
@@ -212,6 +273,7 @@ pub fn sps(r: &mut Random, wide: bool) -> (Sps, Vec<u8>) {
         temporal_mvp,
         range_extensions,
         high_precision_offsets,
+        screen,
         columns: width.div_ceil(1 << ctb),
         rows: height.div_ceil(1 << ctb),
     };
@@ -298,8 +360,15 @@ pub fn pps(r: &mut Random, sps: &Sps, id: u32) -> (Pps, Vec<u8>) {
     b.ue(r.below(sps.log2_ctb - 1)); // log2_parallel_merge_level_minus2
     let header_extension = b.flag(r.percent(15));
     let mut chroma_qp_offset_lists = false;
-    if b.flag(sps.range_extensions && r.percent(80)) {
-        b.u(8, 0x80);
+    let range_extensions = sps.range_extensions && r.percent(80);
+    let screen = sps.screen.filter(|_| r.percent(90));
+    if b.flag(range_extensions || screen.is_some()) {
+        b.u(
+            8,
+            u32::from(range_extensions) << 7 | u32::from(screen.is_some()) << 4,
+        );
+    }
+    if range_extensions {
         if transform_skip {
             b.ue(r.below(4)); // log2_max_transform_skip_block_size_minus2
         }
@@ -316,6 +385,32 @@ pub fn pps(r: &mut Random, sps: &Sps, id: u32) -> (Pps, Vec<u8>) {
         }
         for bits in [sps.bits_luma, sps.bits_chroma] {
             b.ue(r.below(bits.saturating_sub(10) + 1)); // log2_sao_offset_scale
+        }
+    }
+    let (mut own_reference, mut transform_qp) = (false, None);
+    if let Some(screen) = screen {
+        own_reference = b.flag(screen.own_reference && r.percent(80));
+        if b.flag(sps.chroma_format == 3 && r.percent(70)) {
+            let in_slices = b.flag(r.percent(50));
+            let offsets = [0; 3].map(|_| r.between(-12, 12));
+            for (offset, plus) in offsets.iter().zip([5, 5, 3]) {
+                b.se(offset + plus);
+            }
+            transform_qp = in_slices.then_some(offsets);
+        }
+        let predictor = screen.palette.map_or(0, |[_, predictor]| predictor);
+        if b.flag(predictor > 0 && r.percent(40)) {
+            let entries = r.below(predictor + 1);
+            b.ue(entries);
+            if entries > 0 {
+                let grey = b.flag(sps.chroma_format == 0);
+                b.ue(sps.bits_luma - 8);
+                if !grey {
+                    b.ue(sps.bits_chroma - 8);
+                }
+                let bits = [sps.bits_luma, sps.bits_chroma, sps.bits_chroma];
+                palette(&mut b, r, &bits[..if grey { 1 } else { 3 }], entries);
+            }
         }
     }
     b.end();
@@ -340,6 +435,8 @@ pub fn pps(r: &mut Random, sps: &Sps, id: u32) -> (Pps, Vec<u8>) {
         list_modification,
         header_extension,
         chroma_qp_offset_lists,
+        own_reference,
+        transform_qp,
     };
     (pps, b.bytes)
 }
