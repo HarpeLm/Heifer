@@ -13,11 +13,14 @@ use std::sync::atomic::AtomicBool;
 use crate::decoder::{DEFAULT_MAX_PIXELS, DecodeOptions, HashCheck};
 use crate::inter::{MotionField, SliceRefs};
 use crate::nal::{NalUnit, NalUnitType, is_read, split_annex_b};
-use crate::params::{HrdParameters, ParameterSets, TimingInfo};
+use crate::params::{HrdParameters, ParameterSets, TimingInfo, VpsExtension};
 use crate::recon::{Frame, Reconstructor};
 use crate::refs::{PocState, RefPic, build_ref_pic_list_multilayer};
 use crate::scan::tiles_fit;
-use crate::sei::{PicTiming, parse_pic_timing, parse_picture_hash};
+use crate::sei::{
+    AlphaChannelInfo, PicTiming, parse_alpha_channel_info, parse_pic_timing, parse_picture_hash,
+    parse_stereo_views,
+};
 use crate::slice::{LongTermRef, SliceHeader, SliceType};
 use crate::syntax::{Picture, decode_slice_segment};
 use crate::wavefront;
@@ -75,6 +78,10 @@ pub struct SequenceDecoder {
     active_base_sps: Option<u8>,
     /// `pic_timing` SEI parsed from the most recently decoded base-layer picture.
     last_pic_timing: Option<PicTiming>,
+    /// The last alpha channel information.
+    alpha_info: Option<AlphaChannelInfo>,
+    /// `ViewId` of the left and right views, as last told.
+    stereo_views: Option<(u16, u16)>,
     /// Result of the decoded picture hash check for the most recently decoded base-layer picture.
     last_hash_check: Option<&'static str>,
     /// Decoded pictures waiting to be output in display order: POC, `PicLatencyCount` and
@@ -118,8 +125,14 @@ impl SequenceDecoder {
     }
 
     /// Adds the parameter sets (VPS, SPS, PPS) of an Annex B stream, such as the NAL units of
-    /// an `hvcC` box. Other NAL units are ignored.
+    /// an `hvcC` box. Of the other NAL units, only the messages about
+    /// [transparency](Self::alpha_channel_info) and [stereo views](Self::stereo_view_ids) are read.
     pub fn add_parameter_sets(&mut self, stream: &[u8]) -> Result<(), Error> {
+        for nal in split_annex_b(stream).filter(|nal| is_read(nal)) {
+            if let Ok(nal) = NalUnit::parse(nal) {
+                self.read_layer_messages(&nal);
+            }
+        }
         self.sets
             .add_raw_units(split_annex_b(stream), false, self.cancel.flag())
     }
@@ -214,16 +227,55 @@ impl SequenceDecoder {
 
     /// Available `(layer_id, view_id)` pairs signalled in the active VPS extension.
     pub fn view_ids(&self) -> Vec<(u8, u16)> {
-        let Some(sps) = self.base_sps() else {
-            return Vec::new();
-        };
-        let Some(ext) = self.sets.vps_of(sps).and_then(|v| v.extension.as_ref()) else {
+        let Some(ext) = self.vps_extension() else {
             return Vec::new();
         };
         ext.layer_ids
             .iter()
             .map(|&lid| (lid, ext.view_id_of(lid)))
             .collect()
+    }
+
+    /// The layer of [`decode_layers`](Self::decode_layers) that holds the alpha plane of the base
+    /// one, as its luma: videos with transparency made by Apple devices have one.
+    pub fn alpha_layer(&self) -> Option<u8> {
+        self.vps_extension()?.alpha_layer()
+    }
+
+    /// The layers of [`decode_layers`](Self::decode_layers) that show the scene from another side,
+    /// the base layer first: two for a stereo video. Alpha planes and depth maps are left out.
+    pub fn view_layers(&self) -> Vec<u8> {
+        self.vps_extension()
+            .map_or_else(|| vec![0], |ext| ext.view_layers())
+    }
+
+    /// How to read the samples of [`alpha_layer`](Self::alpha_layer), if the stream tells.
+    pub fn alpha_channel_info(&self) -> Option<AlphaChannelInfo> {
+        self.alpha_info
+    }
+
+    /// `ViewId` of the views for the left eye and for the right one, if the stream tells:
+    /// [`view_ids`](Self::view_ids) gives those of the layers.
+    pub fn stereo_view_ids(&self) -> Option<(u16, u16)> {
+        self.stereo_views
+    }
+
+    fn vps_extension(&self) -> Option<&VpsExtension> {
+        self.sets.vps_of(self.base_sps()?)?.extension.as_ref()
+    }
+
+    /// Reads what tells how to show the layers together. The pictures decode without it: a damaged
+    /// message is left out.
+    fn read_layer_messages(&mut self, nal: &NalUnit<'_>) {
+        if nal.header.unit_type != NalUnitType::PrefixSei {
+            return;
+        }
+        if let Ok(Some(info)) = parse_alpha_channel_info(&nal.rbsp) {
+            self.alpha_info = Some(info);
+        }
+        if let Ok(Some(views)) = parse_stereo_views(&nal.rbsp) {
+            self.stereo_views = Some(views);
+        }
     }
 
     /// Decodes the next picture. `stream` is an Annex B stream holding the NAL units of one
@@ -405,6 +457,7 @@ impl SequenceDecoder {
         let (units, nals) = self.parse_units(split_annex_b(stream))?;
         let mut layer_order: Vec<u8> = Vec::new();
         for nal in &nals {
+            self.read_layer_messages(nal);
             if nal.header.unit_type.is_slice() && !layer_order.contains(&nal.header.layer_id) {
                 layer_order.push(nal.header.layer_id);
             }
